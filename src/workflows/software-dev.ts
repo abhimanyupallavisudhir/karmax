@@ -42,7 +42,7 @@ import {
   participantLabel, participantRole, reviewerKey, selectorAgent,
 } from '../domain/participants.js';
 import { resetAtFromHint } from '../agent/limits.js';
-import { innermostMessage } from '../domain/failure-text.js';
+import { describeFailure, innermostMessage } from '../domain/failure-text.js';
 import { coordinatorSetting, coordinatorCheckIn, coordinatorRetryMinutes, wakeIntervalText } from '../domain/coordinator.js';
 import { isCapacityFailure, isInfraFailure, limitFailureClassification, providerOutage, providerOutageGiveUp, jitteredWait, CAPACITY_WAIT_MS, CAPACITY_WAIT_LIMIT_MS, INFRA_BACKOFF_MS, PROVIDER_WAIT_MS, PROVIDER_RECOVERED_MS, PROVIDER_UNAVAILABLE, WORLD_WAIT_MS, WORLD_WAIT_LIMIT_MS, DISK_MOVE_WAIT_MS, DISK_MOVE_WAITS, MOVING_TO_BIGGER_COMPUTER } from './failures.js';
 import {
@@ -9023,14 +9023,10 @@ function conflictGuide(err: any): string | undefined {
   return undefined;
 }
 
+// A timed-out activity is named ("Activity runAgentTurn timed out → …"),
+// tavya-error 33f6295a8ac41d4a; failed ones read as before.
 function describeError(err: any): string {
-  const parts: string[] = [];
-  let e: any = err;
-  for (let depth = 0; e && depth < 6; depth++) {
-    if (e.message && !parts.includes(e.message)) parts.push(e.message);
-    e = e.cause;
-  }
-  return parts.join(' → ') || String(err);
+  return describeFailure(err);
 }
 
 /** Every typed classification along a failure's cause chain. */
