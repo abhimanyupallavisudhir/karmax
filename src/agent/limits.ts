@@ -537,9 +537,36 @@ export function isResourceKill(message: string): boolean {
     /\bsigkill\b/.test(lc) ||
     /terminated by signal\s+9\b/.test(lc) ||
     /\bsignal\s+9\b/.test(lc) ||
+    // 128 + 9: a wrapper (a shell, the sandbox relay) reporting its child's SIGKILL.
+    /\bexited with code 137\b/.test(lc) ||
     /\benomem\b/.test(lc) ||
     /out of memory|cannot allocate memory|memory exhausted|oom[\s-]?kill(?:ed|er)?/.test(lc)
   );
+}
+
+/** Exit statuses of a process ended by a signal it handled (128 + N), as
+ * Claude Code reports SIGTERM: it exits 143 rather than dying by the signal. */
+const STOP_EXIT_CODES: Record<string, NodeJS.Signals> = { 129: 'SIGHUP', 130: 'SIGINT', 131: 'SIGQUIT', 143: 'SIGTERM' };
+
+/**
+ * The signal that stopped an agent's harness from outside, read from how its
+ * adapter reports the end ("Claude Code process exited with code 143",
+ * "… terminated by signal SIGTERM", Codex's "(signal SIGTERM)"), or undefined.
+ *
+ * A turn that tavya or a person stops never gets here (a cancelled turn
+ * rethrows its abort before classification, and the adapter ends a harness
+ * it stopped itself with what it reported), so a stop signal that does was
+ * sent by nobody's decision about this turn: another launcher's pidfile reaper
+ * (#1079), a sandbox or VM shutting down, a command of the agent's own. Like
+ * SIGKILL (isResourceKill), it is infrastructure: the turn retries and
+ * resumes its session. SIGKILL stays with isResourceKill, which names memory.
+ */
+export function agentStopSignal(message: string): NodeJS.Signals | undefined {
+  const text = String(message ?? '');
+  const named = /(?:terminated by signal|killed by signal|\(signal)\s+(SIGTERM|SIGHUP|SIGINT|SIGQUIT)\b/i.exec(text)?.[1];
+  if (named) return named.toUpperCase() as NodeJS.Signals;
+  const code = /\bprocess exited with code (\d+)\b|\(exit (\d+)\)/i.exec(text);
+  return code ? STOP_EXIT_CODES[code[1] ?? code[2]!] : undefined;
 }
 
 /** Detect + classify a usage/session-limit error from its message. Pure. */

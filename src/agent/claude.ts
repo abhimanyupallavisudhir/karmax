@@ -451,7 +451,8 @@ export class ClaudeAdapter implements AgentAdapter {
     await startupActivity('updated', 'prepare-environment');
     const remoteHome = remote
       ? await timed('bootstrap.home', () => seedRemoteAgentHome(runtimeWorld, 'claude', configHome ?? '', input.session,
-        input.profile.mcpConnections === undefined && !platformOnly ? undefined : 'none', step => startupActivity('updated', step), input.toolsOptional))
+        input.profile.mcpConnections === undefined && !platformOnly ? undefined : 'none', step => startupActivity('updated', step), input.toolsOptional,
+        input.writer))
       : undefined;
     // The SDK sees a hangup when the sandbox stream drops; the process knows
     // the agent may still be running there (task 348).
@@ -819,6 +820,7 @@ export class ClaudeAdapter implements AgentAdapter {
               cwd: worldWorkingDirectory(runtimeWorld.handle),
               env: remoteEnv,
               signal: o.signal,
+              ...(input.writer ? { writer: input.writer } : {}),
             });
             const spawned = remoteProcess;
             spawned.once('exit', () => expectStreamEnd(() => spawned.lost

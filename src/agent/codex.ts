@@ -525,7 +525,7 @@ export class CodexAdapter implements AgentAdapter {
     // login). scrubbedEnv also strips OPENAI_API_KEY so a stray key can't shadow it.
     const remote = isRemoteAgentWorld(runtimeWorld);
     const remoteHome = remote
-      ? await timed('bootstrap.home', () => seedRemoteAgentHome(runtimeWorld, 'codex', input.resolvedAuth?.configHome ?? '', input.session, input.profile.mcpConnections === undefined && !platformOnly ? undefined : 'none', undefined, input.toolsOptional))
+      ? await timed('bootstrap.home', () => seedRemoteAgentHome(runtimeWorld, 'codex', input.resolvedAuth?.configHome ?? '', input.session, input.profile.mcpConnections === undefined && !platformOnly ? undefined : 'none', undefined, input.toolsOptional, input.writer))
       : undefined;
     const surface = codexToolSurface({ platformOnly, remote });
     const dynamicTools = surface.dynamicTools;
@@ -567,7 +567,8 @@ export class CodexAdapter implements AgentAdapter {
     // Detached group is the fallback; the inherited custody marker crosses groups.
     const startupEnd = (await (await currentTiming())?.start('process.startup'));
     const child: any = remote
-      ? spawnRemoteAgentProcess({ world: runtimeWorld, provider: 'codex', command: cmd, args: ['app-server', ...mcpFlags, ...gatewayFlags], cwd, env, signal: ctx.signal })
+      ? spawnRemoteAgentProcess({ world: runtimeWorld, provider: 'codex', command: cmd, args: ['app-server', ...mcpFlags, ...gatewayFlags], cwd, env, signal: ctx.signal,
+        ...(input.writer ? { writer: input.writer } : {}) })
       : spawn(cmd, ['app-server', ...mcpFlags, ...gatewayFlags], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
     if (child.pid) registerAgent({ pid: child.pid, cmd: path.basename(cmd), provider: 'codex', taskId: input.world.handle.id, role: input.role, owner: process.pid, ...(custody ? { custodyId: custody.custodyId } : {}), startedAt: Date.now() });
     const client = new CodexAppServerClient(child.stdin!, child.stdout!);

@@ -648,6 +648,33 @@ describe('software-dev pipeline: follow-ups, confirmation modes and recovery (re
     expect((await handle.result()).stage).toBe('done');
   });
 
+  // #1079 (2026-11-28): another agent's launcher SIGTERMed a working Do agent
+  // ("Claude Code process exited with code 143"), and the task stopped for a
+  // person who could only press Retry. With Resolve off, an agent error asks a
+  // person at once (above); an outside stop must not: it resumes the session.
+  it('resumes a turn whose agent was stopped by SIGTERM from outside, asking nobody', async () => {
+    const repo = await h.makeRepo('app-agent-sigterm');
+    const taskId = newId('task');
+    const handle = await h.client.workflow.start('softwareDev', {
+      taskQueue: TASK_QUEUE,
+      workflowId: taskId,
+      args: [input({ taskId, repo, title: 'Stopped from outside', prompt: '@write ok.txt :: hi\n@sigtermonce',
+        resolveAgentEnabled: false })],
+    });
+    await expect.poll(async () => (await view(handle)).stage, { timeout: 45_000 }).toBe('review');
+    const v = await view(handle);
+    expect(v.error).toBeUndefined();
+    const events = await h.store.eventsSince(taskId, 0);
+    expect(events.some((e) => e.type === 'resolve.auto')).toBe(false);
+    expect(events.filter((e) => e.type === 'turn.resumed')).toEqual([
+      expect.objectContaining({ payload: expect.objectContaining({ role: 'do', attempt: 2 }) })]);
+    // Review waits for a person by design; Do never did.
+    expect(events.filter((e) => e.type === 'view.updated').map((e) => e.payload as any)
+      .some((p) => p.stage === 'escalated' || (p.stage === 'do' && p.waitingFor === 'human'))).toBe(false);
+    await handle.signal('confirm');
+    expect((await handle.result()).stage).toBe('done');
+  }, 90_000);
+
   it('escalates when the Resolve agent itself fails instead of failing the workflow', async () => {
     const repo = await h.makeRepo('app-resolver-fail');
     const taskId = newId('task');

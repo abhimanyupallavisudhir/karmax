@@ -82,7 +82,7 @@ export interface RemoteAgentHome {
  * byte is not sent again (AD-13). */
 export async function seedRemoteAgentHome(world: World, provider: Provider, localHome: string,
   session?: string, browserOverride?: 'none', onStartupStep?: (step: string) => Promise<void>,
-  toolsOptional = false): Promise<RemoteAgentHome> {
+  toolsOptional = false, writer?: string): Promise<RemoteAgentHome> {
   if (!localHome) throw new Error(`${provider} subscription has no config home to seed`);
   const relative = remoteAgentHomeRelative(provider, localHome);
   const absolute = path.posix.join(world.handle.root, relative);
@@ -100,7 +100,7 @@ export async function seedRemoteAgentHome(world: World, provider: Provider, loca
     const content = controlledAuth ? remoteAuthProjection(provider, file.relative, file.content) : file.content;
     await world.writeFileBuffer(target, content);
   }
-  const request = bootstrapRequest(world, provider, absolute, session, history);
+  const request = bootstrapRequest(world, provider, absolute, session, history, writer);
   // The bootstrap also stops a previous writer and protects the home, so
   // nothing below lands before either. One prewarmed for this very home,
   // session and history is used once; a failed one is rerun at once, and one
@@ -167,7 +167,7 @@ export async function seedRemoteAgentHome(world: World, provider: Provider, loca
  * turn's browser smoke test. The seed reuses the home half when provider,
  * home and session match; connection preparation reuses the rest. */
 export function prewarmRemoteAgentHome(world: World, provider: Provider, localHome: string | undefined, session?: string,
-  mcpConnections?: readonly string[]): void {
+  mcpConnections?: readonly string[], writer?: string): void {
   const runtimeWorld = world.withoutProjectEnvironment?.() ?? world;
   if (!isRemoteAgentWorld(runtimeWorld) || bootstraps.has(runtimeWorld)) return;
   const browser = mcpConnections ? mcpConnections.some((id) => id.startsWith('browser:')) : !!localHome && !!configuredBrowser(localHome, provider);
@@ -179,7 +179,7 @@ export function prewarmRemoteAgentHome(world: World, provider: Provider, localHo
       ? acpBootstrapRequest(runtimeWorld, provider, path.posix.join(runtimeWorld.handle.root, remoteAcpHomeRelative(provider, localHome)), session)
       : localHome
       ? bootstrapRequest(runtimeWorld, provider, path.posix.join(runtimeWorld.handle.root, remoteAgentHomeRelative(provider, localHome)),
-        session, hostHistoryFiles(localHome, provider, session))
+        session, hostHistoryFiles(localHome, provider, session), writer)
       : { key: '' };
     const bootstrap = runBootstrap(runtimeWorld, { ...request, browser });
     bootstrap.catch(() => undefined);
@@ -260,6 +260,8 @@ interface BootstrapRequest {
   /** The agent home: its previous writer is stopped (Codex) and it is made private. */
   home?: string;
   quiesce?: boolean;
+  /** Whose previous agent the quiesce stops (agentPidFile). */
+  writer?: string;
   inventory?: HistoryInventoryRequest;
   systemCodexConfig?: boolean;
   /** Probe the browser tools' readiness (LT-22). */
@@ -274,13 +276,13 @@ interface BootstrapRequest {
 interface HistoryInventoryRequest { home: string; provider: Provider; session: string; known: Record<string, number> }
 
 function bootstrapRequest(world: World, provider: Provider, absolute: string, session: string | undefined,
-  history: Array<{ relative: string; content: Buffer }>): BootstrapRequest {
+  history: Array<{ relative: string; content: Buffer }>, writer?: string): BootstrapRequest {
   const known: Record<string, number> = {};
   for (const file of history) known[historyKey(provider, file.relative)] = file.content.length;
   return {
-    key: JSON.stringify([world.handle.root, provider, absolute, session ?? null, known]),
+    key: JSON.stringify([world.handle.root, provider, absolute, session ?? null, known, writer ?? null]),
     home: absolute,
-    ...(provider === 'codex' ? { quiesce: true, systemCodexConfig: true } : {}),
+    ...(provider === 'codex' ? { quiesce: true, systemCodexConfig: true, ...(writer ? { writer } : {}) } : {}),
     ...(session ? { inventory: { home: absolute, provider, session, known } } : {}),
   };
 }
@@ -308,6 +310,23 @@ function syncedCodexHistory(relative: string, history: Array<{ relative: string;
   }
   return copies.every(copy => copy.id && synced.has(copy.id)) ? synced : undefined;
 }
+
+/** The record of the agent a writer last launched in a sandbox home. A home
+ * is per login (remoteAgentHomeRelative), and one world can run several agents
+ * on one login at once: a task's Do agent and the Reviewer of the pull request
+ * it just opened (a branch's pull request waits in its task's world), or
+ * another participant. A launcher stops only an earlier agent of its own
+ * writer (`<task>:<participant>`: a retried attempt's, one a crashed worker
+ * left), never another's: one pidfile per home let a Reviewer's launcher
+ * SIGTERM the Do agent working beside it (#1079, exit 143). */
+function agentPidFile(home: string, writer?: string): string {
+  return path.posix.join(home, writer
+    ? `karmax-agent-${crypto.createHash('sha256').update(writer).digest('hex').slice(0, 16)}.pid` : LEGACY_PID_FILE);
+}
+/** The one pidfile per home of releases before #1079. It names only an agent
+ * launched before this release: stopped as before (every such agent's turn was
+ * retried by the deploy that brought this one), then never written again. */
+const LEGACY_PID_FILE = 'karmax-agent.pid';
 
 /** Shell function: `identity PID` prints which process PID is, as
  * `<boot id>:<start tick>`. A pid alone names a process only within one boot:
@@ -371,7 +390,7 @@ async function runBootstrap(world: World, request: Omit<BootstrapRequest, 'key'>
     // A single-repo world's root is itself a checkout. Keep injected auth out of
     // `git add -A` without modifying the user's tracked .gitignore.
     "exclude=$(git rev-parse --git-path info/exclude 2>/dev/null) && mkdir -p \"$(dirname \"$exclude\")\" && { grep -qxF '.karmax-injection/' \"$exclude\" 2>/dev/null || printf '%s\\n' '.karmax-injection/' >> \"$exclude\"; } || true",
-    ...(request.home && request.quiesce ? [`( ${quiesceCommand(request.home, issued)} ) || exit ${BOOTSTRAP_QUIESCE}`] : []),
+    ...(request.home && request.quiesce ? [`( ${quiesceCommand(request.home, issued, request.writer)} ) || exit ${BOOTSTRAP_QUIESCE}`] : []),
     // Credentials land only inside private directories: upload creates files
     // and directories with the sandbox's default modes.
     ...(request.home ? [`( mkdir -p ${quote(request.home)} && find ${quote(request.home)} -type d -exec chmod 700 {} + && find ${quote(request.home)} -type f -exec chmod 600 {} + ) || exit ${BOOTSTRAP_PROTECT}`,
@@ -967,10 +986,13 @@ export function spawnRemoteAgentProcess(opts: {
   relay?: { script: string; socket: string };
   /** Shell run once the CLI is resolved (as "$bin"), before it is started. */
   prelude?: string;
+  /** Who this agent is (`<task>:<participant>`, TurnInput.writer): the
+   * launcher stops only an earlier agent of the same writer (agentPidFile). */
+  writer?: string;
 }): RemoteSpawnedProcess {
   const executable = remoteAgentCommand(opts.provider, opts.command, opts.args);
   const home = opts.home ?? opts.env[opts.provider === 'codex' ? 'CODEX_HOME' : 'CLAUDE_CONFIG_DIR']!;
-  const pidFile = path.posix.join(home, 'karmax-agent.pid');
+  const pidFile = agentPidFile(home, opts.writer);
   const stderr = path.posix.join(home, 'agent-stderr.log');
   const startupTrace = path.posix.join(home, `startup-${crypto.randomUUID()}.log`);
   // Separate per-spawn journal: a retry cannot overwrite the failed launch's
@@ -1036,13 +1058,15 @@ export function spawnRemoteAgentProcess(opts: {
   const shell = [
     'stty raw -echo',
     `(umask 077; ${trace('shell-started')})`,
-    `pidfile=${quote(pidFile)}`,
     PROCESS_IDENTITY,
     trace('previous-process-check'),
-    // Only the very process a previous launcher recorded: a pidfile without an
-    // identity (from an older release) or from another boot names no process.
-    `if [ -s "$pidfile" ]; then read -r old launched id < "$pidfile"; case "$old" in ''|*[!0-9]*) ;; *) if [ -n "\${id:-}" ] && [ "$(identity "$old")" = "$id" ]; then kill -TERM -- "-$old" 2>/dev/null || kill -TERM "$old" 2>/dev/null || true; i=0; while kill -0 "$old" 2>/dev/null && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i+1)); done; kill -KILL -- "-$old" 2>/dev/null || kill -KILL "$old" 2>/dev/null || true; fi;; esac; rm -f "$pidfile"; fi`,
+    // Only the very process a previous launcher of this writer recorded: a
+    // pidfile without an identity (from an older release) or from another boot
+    // names no process. The legacy shared pidfile too, while one may remain.
+    ...[...new Set([pidFile, path.posix.join(home, LEGACY_PID_FILE)])].map((file) =>
+      `pidfile=${quote(file)}; if [ -s "$pidfile" ]; then read -r old launched id < "$pidfile"; case "$old" in ''|*[!0-9]*) ;; *) if [ -n "\${id:-}" ] && [ "$(identity "$old")" = "$id" ]; then kill -TERM -- "-$old" 2>/dev/null || kill -TERM "$old" 2>/dev/null || true; i=0; while kill -0 "$old" 2>/dev/null && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i+1)); done; kill -KILL -- "-$old" 2>/dev/null || kill -KILL "$old" 2>/dev/null || true; fi;; esac; rm -f "$pidfile"; fi`),
     // With the host's launch time: a bootstrap requested before it never stops it.
+    `pidfile=${quote(pidFile)}`,
     `printf '%s %s %s\\n' "$$" ${Date.now()} "$(identity $$)" > "$pidfile"`,
     trace('previous-process-stopped'),
     // The seed uploads config and credentials with the sandbox's default modes
@@ -1409,7 +1433,7 @@ export async function ensureRemoteCodexSessionTools(world: World, home: RemoteAg
 /** Copy a native session and its physical history dependencies between worlds.
  * The source remains untouched; unrelated conversations are never copied. */
 export async function materializeRemoteSession(source: World, destination: World,
-  provider: Provider, session: string, destinationLocalHome: string): Promise<boolean> {
+  provider: Provider, session: string, destinationLocalHome: string, writer?: string): Promise<boolean> {
   if (!destination.writeFileBuffer) return false;
   const budget: HistoryBudget = { bytes: 0, files: 0 };
   const prefix = `${REMOTE_ROOT}/${provider}/`;
@@ -1454,7 +1478,7 @@ export async function materializeRemoteSession(source: World, destination: World
     }
     const destinationPrefix = `${remoteAgentHomeRelative(provider, destinationLocalHome)}/`;
     const runtimeBin = provider === 'codex' ? await ensureRemoteNode(destination) : undefined;
-    if (provider === 'codex') await quiesceRemoteCodexHome(destination, path.posix.join(destination.handle.root, destinationPrefix));
+    if (provider === 'codex') await quiesceRemoteCodexHome(destination, path.posix.join(destination.handle.root, destinationPrefix), writer);
     for (const entry of pending.reverse()) {
       if (provider === 'codex') {
         const id = path.posix.basename(entry.file).match(/([0-9a-f-]{36})\.jsonl$/i)?.[1]
@@ -1477,8 +1501,8 @@ export async function materializeRemoteSession(source: World, destination: World
 
 /** Reap an interrupted attempt before any history publication, not merely
  * before starting its replacement. The pid belongs to this account/task home. */
-async function quiesceRemoteCodexHome(world: World, absolute: string): Promise<void> {
-  const result = await world.exec('bash', ['-lc', quiesceCommand(absolute, Date.now())]);
+async function quiesceRemoteCodexHome(world: World, absolute: string, writer?: string): Promise<void> {
+  const result = await world.exec('bash', ['-lc', quiesceCommand(absolute, Date.now(), writer)]);
   if (result.code !== 0) throw new CodexHistoryError(`could not stop previous writer: ${result.stderr || result.stdout}`);
 }
 
@@ -1486,12 +1510,14 @@ async function quiesceRemoteCodexHome(world: World, absolute: string): Promise<v
  * for this command (`issued`, host milliseconds, as the launcher records its
  * own launch). A provider may run a command whose stream it already dropped
  * long after: that late command must never stop a newer turn's agent. */
-function quiesceCommand(absolute: string, issued: number): string {
-  return `pidfile=${quote(path.posix.join(absolute, 'karmax-agent.pid'))};
+function quiesceCommand(absolute: string, issued: number, writer?: string): string {
+  // This writer's record, and the legacy shared one while it may remain (agentPidFile).
+  const files = [...new Set([agentPidFile(absolute, writer), path.posix.join(absolute, LEGACY_PID_FILE)])];
+  return `${PROCESS_IDENTITY}
+for pidfile in ${files.map(quote).join(' ')}; do
 if [ -s "$pidfile" ]; then
   read -r old launched id < "$pidfile" || [ -n "$old" ]; case "$old" in ''|*[!0-9]*) exit 1;; esac
-  case "$launched" in ''|*[!0-9]*) ;; *) [ "$launched" -ge ${issued} ] && exit 0;; esac
-  ${PROCESS_IDENTITY}
+  case "$launched" in ''|*[!0-9]*) ;; *) [ "$launched" -ge ${issued} ] && continue;; esac
   if [ -n "\${id:-}" ] && [ "$(identity "$old")" = "$id" ]; then
     kill -TERM -- "-$old" 2>/dev/null || kill -TERM "$old" 2>/dev/null || true
     i=0; while kill -0 "$old" 2>/dev/null && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i+1)); done
@@ -1500,7 +1526,8 @@ if [ -s "$pidfile" ]; then
     if kill -0 "$old" 2>/dev/null; then echo 'previous Codex writer did not stop' >&2; exit 1; fi
   fi
   rm -f "$pidfile"
-fi`;
+fi
+done`;
 }
 
 function claudeCwdSlug(worldPath: string): string { return worldPath.replace(/[^a-zA-Z0-9]/g, '-'); }

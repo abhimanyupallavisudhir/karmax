@@ -33,6 +33,7 @@
   "tests/agent-slots.test.ts": 1.6,
   "tests/agent-start-parking.test.ts": 3.2,
   "tests/agent-startup-diagnostics.test.ts": 0.2,
+  "tests/agent-stop-signal.test.ts": 0.6,
   "tests/agent-stream-close.test.ts": 2.7,
   "tests/agent-streaming.test.ts": 2,
   "tests/agent-task-grants.test.ts": 0.6,

@@ -13,6 +13,7 @@ function platformToolHandlers(world: World, ctx: PlatformToolContext) {
 }
 import { SUB_TASK_ACTIONS, type SubTaskAction } from '../domain/types.js';
 import { readFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 
 /**
  * Deterministic mock agent for hermetic tests. It executes simple directives
@@ -51,6 +52,9 @@ import { readFileSync } from 'node:fs';
  *   @fail <message>                 throw (exercises Resolve)
  *   @failonce <message>             throw only the FIRST time per world (exercises the
  *                                   transient-infra retry path — no Resolve)
+ *   @sigtermonce                    the FIRST time per world, SIGTERM a stand-in harness
+ *                                   process from outside mid-turn, failing as Claude Code
+ *                                   does ("process exited with code 143"; #1079)
  *   @failworld <message>            throw on this and every later turn in this world, the
  *                                   retries' resume prompts included (a fault that persists)
  *   @capacityfull <n> <message>     fail this and the next n-1 turns in this world as a
@@ -96,6 +100,18 @@ const stickySubagents = new Map<string, number>();
 // `@shells N` ledger: same draining model, for backgrounded shells (run_in_background
 // Bash) the turn returned while still running — held in Do, but with a smaller budget.
 const stickyShells = new Map<string, number>();
+
+/** A stand-in harness that exits 143 on SIGTERM, as Claude Code does, sent
+ * SIGTERM by another process once it runs (#1079: another agent's launcher);
+ * the turn then fails with the Agent SDK's words for that exit. */
+async function stoppedFromOutside(): Promise<Error> {
+  const harness = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => process.exit(143)); console.log('working'); setInterval(() => {}, 1000)"],
+    { stdio: ['ignore', 'pipe', 'ignore'] });
+  await new Promise<void>((resolve) => harness.stdout!.once('data', () => resolve()));
+  const exited = new Promise<number | null>((resolve) => harness.once('exit', (code) => resolve(code)));
+  process.kill(harness.pid!, 'SIGTERM');
+  return new Error(`Claude Code process exited with code ${await exited}`);
+}
 
 export class MockAdapter implements AgentAdapter {
   readonly provider = 'mock' as const;
@@ -376,6 +392,12 @@ export class MockAdapter implements AgentAdapter {
           const told = input.messages.some((m) => m.text.includes('Your previous session ended'));
           outputs.push(told ? 'fresh session, told why' : 'fresh session');
           break;
+        }
+        case 'sigtermonce': {
+          const key = `${input.world.handle.id}:sigterm`;
+          if (failedOnce.has(key)) break;
+          failedOnce.add(key);
+          throw await stoppedFromOutside();
         }
         case 'failworld':
           failingWorlds.set(input.world.handle.id, rest || 'mock persistent failure');
