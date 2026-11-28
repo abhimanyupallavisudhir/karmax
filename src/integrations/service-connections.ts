@@ -68,6 +68,10 @@ export interface ServiceConnection {
   instant?: boolean;
   /** Changes on every sign-in, so a stale OAuth exchange cannot overwrite it. */
   revision?: string;
+  /** On an expired connection: its sign-in was started and never finished
+   * (nobody came back from the provider's page, which may have shown an error),
+   * so nothing was connected. Absent when an account that worked stopped working. */
+  unfinished?: boolean;
   notifiedAt?: number;
   /** An open request a person ignored: it no longer notifies anyone, but stays open. */
   dismissed?: { by: string; at: number };
@@ -76,6 +80,30 @@ export interface ServiceConnection {
   audience?: string[];
   /** A sub-task's request: the parent it came through, and its agent's note. */
   via?: Via;
+}
+/**
+ * What a task's agent is told once its connection request settles. `account`
+ * is the account a sign-in again was for (`reconnects`), as it is now. It must
+ * not mislead: an unfinished sign-in is not an expired token (admin_docs #6 went
+ * looking for a refresh-token bug after Google refused the redirect URI), and an
+ * account that never worked does not "work as before".
+ */
+export function connectionOutcome(c: ServiceConnection, account?: ServiceConnection): string {
+  const minutes = TTL / 60_000;
+  if (c.status === 'active') return c.reconnects
+    ? `${c.label} was signed in again. Retry with connection ${c.id}: it and every connection to this account now use the new sign-in.`
+    : `${c.label} is connected. Use list_connections, search_connection_tools, and execute_connection_tool with connection ${c.id}. The account is authorized for this task; continue the requested work.`;
+  const notFinished = `nobody came back from ${c.label}'s sign-in page within ${minutes} minutes, so nothing was connected and no token expired; the page may have shown an error`;
+  if (c.reconnects) {
+    const why = c.status === 'expired' ? notFinished : 'the sign-in was declined';
+    if (account?.status === 'active') return `${c.label} was not signed in again (${why}); the account works as before. Continue without the missing access or explain what it needs.`;
+    const state = !account ? 'no longer exists' : account.status === 'expired' && account.unfinished ? 'was never signed in either' : `is ${account.status}`;
+    return `${c.label} was not signed in again (${why}), and the account it was for ${state}, so it cannot be used. Ask for it again with request_connection, or continue without it.`;
+  }
+  if (c.status === 'expired') return c.unfinished
+    ? `${c.label} was not connected: ${notFinished}. Ask for it again with request_connection, or continue without it.`
+    : `${c.label} stopped working: the provider no longer accepts the account. Ask for it to be signed in again with request_connection({reconnect: "${c.id}"}), or continue without it.`;
+  return `${c.label} connection is ${c.status}. Continue without it or explain the remaining connection step.`;
 }
 /** `github`: the server authorizes through GitHub, so the owner signs in with
  * the installation's GitHub App; `githubAccountId` pins the account used. */
@@ -246,6 +274,7 @@ export class ServiceConnections {
     c.updatedAt = Date.now();
     // Ignoring silences one open request; an account that later needs attention asks afresh.
     if (!OPEN.includes(c.status)) delete c.dismissed;
+    if (c.status !== 'expired' || !c.unfinished) delete c.unfinished;
     if (!c.taskId) { (await this.store.kvSet(PREFIX + c.id, JSON.stringify(c))); return c; }
     // A task's request is announced on the task with the write that changed it,
     // whichever path changed it: its conversation and inbox follow the events.
@@ -608,7 +637,7 @@ export class ServiceConnections {
         // MCP sign-in completes only through its callback (or, for GitHub, the
         // owner's GitHub sign-in); abandoned sign-ins expire.
         if (c.status === 'connecting' && c.mcp.auth === 'github' && this.githubUser(c) && await this.signedInWithGitHub(c)) return this.signedIn(c);
-        if (c.status === 'connecting' && Date.now() - c.updatedAt > TTL) { c.status = 'expired'; c.notifiedAt = undefined; (await this.save(c)); }
+        if (c.status === 'connecting' && Date.now() - c.updatedAt > TTL) { Object.assign(c, { status: 'expired', unfinished: true, notifiedAt: undefined }); (await this.save(c)); }
         return c;
       }
       if (!['connecting', 'active'].includes(c.status) || !c.accountId) return c;
@@ -620,7 +649,7 @@ export class ServiceConnections {
         (await this.save(c));
         return this.signedIn(c);
       } else if (!active && (c.status === 'active' || Date.now() - c.updatedAt > TTL)) {
-        c.status = 'expired'; c.sessionId = undefined; c.notifiedAt = undefined;
+        Object.assign(c, { status: 'expired', unfinished: c.status === 'connecting' || undefined, sessionId: undefined, notifiedAt: undefined });
         (await this.broker.deleteHandle(PREFIX + c.id)); (await this.save(c));
       }
       return c;
@@ -680,6 +709,8 @@ export class ServiceConnections {
     } else if (!c.ownerId || !(await this.store.organizationMembership(org, c.ownerId))) throw new ConnectionError('The account owner is no longer a member of this organization', 403);
     if (!this.canUse(c, await this.taskChain(taskId), projectId)) throw new ConnectionError('This account has not been shared with this task or project', 403);
     const account = c.grantedConnectionId && c.status === 'active' ? (await this.get(org, c.grantedConnectionId)) : c;
+    if (account.status === 'expired' && account.unfinished)
+      throw new ConnectionError(`${account.label} was never connected: its sign-in was not finished. Ask for it again with request_connection`, 409);
     if (c.status !== 'active' || account.ownerId !== c.ownerId || account.status !== 'active' || !(account.mcp || account.sessionId))
       throw new ConnectionError(`Reconnect this account in ${c.ownerProjectId ? 'Project settings' : 'Settings'} → Connected apps before using it`, 409);
     return account;
@@ -714,7 +745,7 @@ export class ServiceConnections {
       if (!await timed('service.account-check.remote', () => this.remote(async () => (await this.backend()).active(c.accountId!, c.toolkit)))) {
         // Unless a sign-in again replaced the account meanwhile (`adopt`).
         const current = (await this.get(c.organizationId, c.id));
-        if (current.accountId === c.accountId) { current.status = 'expired'; current.sessionId = undefined; (await this.save(current)); }
+        if (current.accountId === c.accountId) { Object.assign(current, { status: 'expired', unfinished: undefined, sessionId: undefined }); (await this.save(current)); }
         throw new ConnectionError(`Account access expired; reconnect it in ${c.ownerProjectId ? 'Project settings' : 'Settings'} → Connected apps`, 409);
       }
       // Membership may have changed while checking the provider account.

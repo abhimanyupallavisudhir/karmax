@@ -36,7 +36,7 @@ import { OAuthRoutes, appGrantRouteCapability } from './oauth-routes.js';
 import { publicModelFetch, publicUrl } from '../mcp/connections/http.js';
 import { sharingPolicy, currentShare, createShare, revokeShare, publicShare, publicConversationHtml } from './conversation-sharing.js';
 import http from 'node:http';
-import { ServiceConnections, ConnectionError } from '../integrations/service-connections.js';
+import { ServiceConnections, ConnectionError, connectionOutcome } from '../integrations/service-connections.js';
 import { OPEN_CONNECTION } from '../integrations/connection-requests.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -1229,13 +1229,7 @@ export class Gateway {
     this.connectionSweep = this.connections()!.reconcile(async (c) => {
       const task = (await this.deps.store.getTask(c.taskId!));
       if (!task || ['done', 'cancelled', 'failed'].includes(task.lastView?.status ?? '')) return true;
-      const message = c.status === 'active' && c.reconnects
-        ? `${c.label} was signed in again. Retry with connection ${c.id}: it and every connection to this account now use the new sign-in.`
-        : c.status === 'active'
-        ? `${c.label} is connected. Use list_connections, search_connection_tools, and execute_connection_tool with connection ${c.id}. The account is authorized for this task; continue the requested work.`
-        : c.reconnects
-        ? `${c.label} was not signed in again (${c.status === 'expired' ? 'the sign-in was not finished' : 'declined'}); the account works as before. Continue without the missing access or explain what it needs.`
-        : `${c.label} connection is ${c.status}. Continue without it or explain the remaining connection step.`;
+      const message = connectionOutcome(c, c.reconnects ? await this.connections()!.get(c.organizationId, c.reconnects).catch(() => undefined) : undefined);
       const result = await this.deps.api.resumeAfterCredentialDecision(c.taskId!, message, c.role ?? 'do');
       if (result.resumed) (await this.emitTaskEvent({ taskId: c.taskId!, type: 'connection.resolved', ts: Date.now(),
         payload: { requestId: c.id, connectionId: c.id, status: c.status } }));

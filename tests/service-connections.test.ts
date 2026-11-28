@@ -5,7 +5,7 @@ import path from 'node:path';
 import { Store } from '../src/store/db.js';
 import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
-import { ServiceConnections, ComposioBackend, type ConnectionBackend } from '../src/integrations/service-connections.js';
+import { ServiceConnections, ComposioBackend, connectionOutcome, type ConnectionBackend } from '../src/integrations/service-connections.js';
 import * as network from '../src/mcp/connections/http.js';
 
 describe('service connections', () => {
@@ -297,6 +297,9 @@ describe('service connections', () => {
     const id = await connected(); vi.mocked(backend.active).mockResolvedValue(false);
     await expect(service.execute(org, id, 'task_a', project, 'GMAIL_FETCH_EMAILS', {})).rejects.toThrow('expired');
     expect(backend.execute).not.toHaveBeenCalled();
+    // An account that worked and stopped is not an unfinished sign-in.
+    expect((await service.get(org, id)).unfinished).toBeUndefined();
+    expect(connectionOutcome(await service.get(org, id))).toBe(`gmail stopped working: the provider no longer accepts the account. Ask for it to be signed in again with request_connection({reconnect: "${id}"}), or continue without it.`);
     await service.connect(org, 'alice', { id });
     expect(backend.disconnect).toHaveBeenCalledWith('ca_exact');
     vi.mocked(backend.active).mockResolvedValue(true); await service.refresh(org, id);
@@ -308,7 +311,12 @@ describe('service connections', () => {
     await service.connect(org, 'alice', { id: request.id });
     vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 31 * 60_000);
     const resume = vi.fn(async () => true); await service.reconcile(resume);
-    expect(resume).toHaveBeenCalledWith(expect.objectContaining({ status: 'expired' }));
+    expect(resume).toHaveBeenCalledWith(expect.objectContaining({ status: 'expired', unfinished: true }));
+    // Told as an unfinished sign-in, never as an account whose access ran out.
+    const told = connectionOutcome(await service.get(org, request.id));
+    expect(told).toMatch(/not connected: nobody came back from gmail's sign-in page within 30 minutes/);
+    expect(told).toMatch(/no token expired/);
+    await expect(service.execute(org, request.id, 'task_a', project, 'GMAIL_FETCH_EMAILS', {})).rejects.toThrow('never connected');
   });
   it('rejects an unexpected authorization host without saving the link', async () => {
     vi.mocked(backend.authorize).mockResolvedValue({ id: 'ca_bad', url: 'https://attacker.example/login' });
@@ -474,6 +482,35 @@ describe('native MCP connections', () => {
     await service.connect(org, 'alice', { id: oauth.id, redirect: 'https://tavya.example/mcp-callback' });
     vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 31 * 60_000);
     expect((await service.refresh(org, oauth.id)).status).toBe('expired');
+  });
+
+  it('tells a task its sign-in was never finished, not that a token expired, and a sign-in again of it never "works as before"', async () => {
+    // admin_docs #6: the owner clicked Connect, Google refused the redirect URI,
+    // 30 minutes later the agent read "connection is expired" and blamed refresh tokens.
+    const server = await service.resolveMcp('https://mail.example/mcp');
+    const redirect = 'https://tavya.example/mcp-callback';
+    const first = (await service.requestMcp(org, server, 'task_a', 'do', 'Create filters'));
+    await service.connect(org, 'alice', { id: first.id, redirect });
+    const later = Date.now() + 31 * 60_000; vi.spyOn(Date, 'now').mockReturnValue(later);
+    const resume = vi.fn(async () => true); await service.reconcile(resume);
+    const expired = await service.get(org, first.id);
+    expect(expired).toMatchObject({ status: 'expired', unfinished: true, ownerId: 'alice' });
+    expect(connectionOutcome(expired)).toBe('mail.example was not connected: nobody came back from mail.example\'s sign-in page within 30 minutes, '
+      + 'so nothing was connected and no token expired; the page may have shown an error. Ask for it again with request_connection, or continue without it.');
+    await expect(service.execute(org, first.id, 'task_a', project, 'search_emails', {})).rejects.toThrow('mail.example was never connected');
+
+    // Signing that never-connected account in again, and abandoning that too.
+    const again = await service.requestReconnect(org, first.id, 'task_a', project, 'do', 'Finish the sign-in');
+    await service.connect(org, 'alice', { id: again.id, redirect });
+    vi.mocked(Date.now).mockReturnValue(later + 31 * 60_000); await service.reconcile(resume);
+    const told = connectionOutcome(await service.get(org, again.id), await service.get(org, first.id));
+    expect(told).not.toMatch(/works as before/);
+    expect(told).toMatch(/and the account it was for was never signed in either, so it cannot be used/);
+
+    // A fresh sign-in of it clears the marker.
+    await service.connect(org, 'alice', { id: first.id, redirect, restart: true });
+    expect((await service.get(org, first.id))).toMatchObject({ status: 'connecting' });
+    expect((await service.get(org, first.id)).unfinished).toBeUndefined();
   });
 });
 
