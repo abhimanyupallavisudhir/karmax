@@ -176,7 +176,7 @@ it('turns an imported checkout into its workspace, then adds and untracks ignore
   const status = await f.tavya(checkout, ['status']);
   expect(status.stdout).toMatch(/site-wiki\s+not in this folder/);
   expect(status.stdout).toMatch(/raw_data\s+up to date/);
-  expect(json(await f.tavya(checkout, ['pull', '--json'])).repositories).toMatchObject({ site: 'updated', 'site-wiki': 'not in this folder (tavya clone has the full layout)' });
+  expect(json(await f.tavya(checkout, ['pull', '--json'])).repositories).toMatchObject({ site: 'up to date', 'site-wiki': 'not in this folder (tavya clone has the full layout)' });
   expect(fs.existsSync(path.join(checkout, 'site-wiki'))).toBe(false);
   expect(await gitOrThrow(checkout, ['status', '--porcelain'])).toBe('');
 

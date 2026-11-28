@@ -5,7 +5,8 @@ import type { Api } from '../api.js';
 import { HttpError } from '../api.js';
 import { aheadBehind, currentBranch, dirty, git, isRepository } from '../git.js';
 import { resolveTarget } from '../refs.js';
-import { changed, localChanges, pullResource, pushProjectResource, saveResource } from '../resources.js';
+import { bytes, type Phase } from '../progress.js';
+import { changed, eachLimited, localChanges, pullResources, pushResources, tally } from '../resources.js';
 import { writeSecretFiles } from '../secrets.js';
 import { CliError, EXIT, shellQuote, table, type Output } from '../util.js';
 import { fingerprint, Workspace, type Manifest } from '../workspace.js';
@@ -46,50 +47,156 @@ export function latestGitProgress(records: string[]): string | undefined {
   return undefined;
 }
 
-/** Git's progress on one terminal line, as restic's is shown; nothing with --json or without a terminal. */
-function cloneProgress(out: Output, label: string) {
-  if (out.json || !process.stderr.isTTY) return undefined;
-  let pending = '';
-  return {
-    onStderr: (chunk: string) => {
-      const records = (pending + chunk).split(/[\r\n]/);
-      pending = records.pop()!;
-      const record = latestGitProgress(records);
-      if (record) process.stderr.write(`\r${`${label}: ${record}`.slice(0, (process.stderr.columns || 80) - 1)}\x1b[K`);
-    },
-    done: () => process.stderr.write('\r\x1b[K'),
-  };
+/** Git commands run at once: repositories are fetched and cloned side by side. */
+const GIT_AT_ONCE = 6;
+
+/**
+ * How many Git commands may run at once. ssh asks for a key's passphrase on the
+ * terminal itself, so on a terminal without an ssh agent, repositories reached
+ * over ssh go one at a time (as before); elsewhere nothing can prompt.
+ */
+export function gitAtOnce(urls: string[], options: { terminal: boolean; env?: Record<string, string | undefined> }): number {
+  const env = options.env ?? process.env;
+  const ssh = urls.some((url) => /^ssh:\/\/|^[\w.-]+@[\w.-]+:/.test(url));
+  return options.terminal && ssh && !env.SSH_AUTH_SOCK && !env.GIT_SSH_COMMAND ? 1 : GIT_AT_ONCE;
+}
+
+/** Run `work` on each repository, {@link gitAtOnce} at a time; on a terminal the first goes alone,
+ * so a one-time prompt (a host key, a credential helper's sign-in) is answered once. */
+async function eachRepository(repositories: Manifest['repositories'], work: (repository: Manifest['repositories'][number]) => Promise<void>) {
+  const terminal = Boolean(process.stdin.isTTY);
+  const limit = gitAtOnce(repositories.map((repository) => repository.sshUrl), { terminal });
+  const [first, ...rest] = repositories;
+  if (terminal && limit > 1 && first) { await work(first); await eachLimited(rest, limit, work); }
+  else await eachLimited(repositories, limit, work);
+}
+
+/** Git's own words about a failure, without its progress records. */
+function gitReason(output: string): string {
+  return output.trim().split(/[\r\n]+/).filter((line) => line && !latestGitProgress([line]) && !line.startsWith('Cloning into '))
+    .slice(-2).join(' ');
+}
+
+/** Repositories cloned or fetched side by side, as one "Repositories" phase. */
+class GitPhase {
+  private readonly running = new Map<string, string | undefined>();
+  private finished = 0;
+  readonly live: boolean;
+
+  constructor(readonly phase: Phase, out: Output, private readonly verb: string) { this.live = out.progress.mode === 'live'; }
+
+  /** Git's options for its progress (records only when they are drawn), and where its stderr goes. */
+  start(name: string): { flag: string; onStderr?: (chunk: string) => void } {
+    this.running.set(name, undefined);
+    this.refresh();
+    if (!this.live) return { flag: '--quiet' };
+    let pending = '';
+    return {
+      flag: '--progress',
+      onStderr: (chunk) => {
+        const records = (pending + chunk).split(/[\r\n]/);
+        pending = records.pop()!;
+        const record = latestGitProgress(records);
+        if (record) { this.running.set(name, record); this.refresh(); }
+      },
+    };
+  }
+
+  end(name: string): void {
+    this.running.delete(name);
+    this.finished++;
+    this.phase.update({ items: this.finished });
+    this.refresh();
+  }
+
+  private refresh(): void {
+    const names = [...this.running.keys()];
+    const first = names[0];
+    if (!first) { this.phase.detail(undefined); this.phase.waiting(undefined); return; }
+    const record = this.running.get(names.at(-1)!);
+    const shown = `${first}${names.length > 1 ? ` +${names.length - 1}` : ''}`;
+    this.phase.detail(record ? `${shown}: ${record}` : shown);
+    this.phase.waiting(`git (${this.verb} ${shown})`);
+  }
 }
 
 async function cloneRepository(destination: string, repository: Manifest['repositories'][number], out: Output, viaTavya: boolean,
-  server: string): Promise<boolean> {
+  server: string, git_: GitPhase): Promise<boolean> {
   const root = path.dirname(destination);
   fs.mkdirSync(root, { recursive: true });
-  out.info(`Cloning ${repository.name} (${repository.branch})…`);
   // `--config` is written into the new repository before it fetches, so the clone itself uses it.
   // A repository tavya hosts has no credentials but tavya's: its own sign-in, always.
   const hosted = hostedCloneUrl(repository.sshUrl, server);
   const config = (hosted ? tavyaCredentialConfig(new URL(server).origin) : viaTavya ? tavyaCredentialConfig() : [])
     .flatMap((entry) => ['--config', entry]);
   const url = hosted ?? (viaTavya ? httpsUrl(repository.sshUrl) : repository.sshUrl);
-  const progress = cloneProgress(out, `Cloning ${repository.name}`);
+  const progress = git_.start(repository.name);
   // Blobless: every commit and tree, but only the files of the checked-out commit; Git fetches older
   // files when something (log -p, blame, checking out another commit) first needs them.
-  const cloneAt = (branch: string) => git(root, ['clone', progress ? '--progress' : '--quiet', '--filter=blob:none', ...config,
-    '--branch', branch, url, destination], progress ? { onStderr: progress.onStderr } : {});
+  const cloneAt = (branch: string) => git(root, ['clone', progress.flag, '--filter=blob:none', ...config,
+    '--branch', branch, url, destination], progress.onStderr ? { onStderr: progress.onStderr } : {});
   let result = await cloneAt(repository.branch);
   if (result.code !== 0 && repository.base && repository.base !== repository.branch) {
     // A task's wiki branch exists only once the task changed its wiki.
     result = await cloneAt(repository.base);
   }
-  progress?.done();
-  if (result.code === 0) return true;
+  git_.end(repository.name);
+  if (result.code === 0) { out.progress.detail(`${repository.name}: cloned (${repository.branch})`); return true; }
   const output = (result.stderr || result.stdout).trim();
-  const reason = output.split(/[\r\n]+/).filter((line) => !latestGitProgress([line]) && !line.startsWith('Cloning into '))
-    .slice(-2).join(' ');
+  const reason = gitReason(output);
   if (repository.role === 'project-wiki') { out.warn(`project wiki not cloned: ${reason}`); return false; }
   throw new CliError(`cloning ${repository.sshUrl} failed: ${reason}\n${hosted ? `Check that you can reach ${server} and see this project.` : !viaTavya && /access rights|Repository not found|Permission denied/i.test(output)
     ? aliasHint(repository.sshUrl) ?? GENERIC_HINT : GENERIC_HINT}`);
+}
+
+/**
+ * Clone or update every repository, a few at a time. `update` brings an existing checkout up to date
+ * (pull); without it, every repository is cloned (clone).
+ */
+async function syncRepositories(workspace: Workspace, out: Output, update: boolean): Promise<Record<string, string>> {
+  const repositories = workspace.manifest.repositories;
+  const results: Record<string, string> = Object.fromEntries(repositories.map((repository) => [repository.name, '']));
+  if (!repositories.length) return results;
+  const phase = out.progress.phase('Repositories', { total: { items: repositories.length }, unit: 'repositories', waitingOn: 'git' });
+  const tracker = new GitPhase(phase, out, update ? 'fetching' : 'cloning');
+  const one = async (repository: Manifest['repositories'][number]) => {
+    const dir = workspace.checkout(repository.name);
+    if (!isRepository(dir)) {
+      if (workspace.nested(repository.name)) { results[repository.name] = NOT_HERE; tracker.end(repository.name); return; }
+      results[repository.name] = await cloneRepository(dir, repository, out, Boolean(workspace.gitViaTavya), workspace.server, tracker)
+        ? 'cloned' : 'skipped';
+      return;
+    }
+    results[repository.name] = await updateRepository(dir, repository, out, tracker);
+    out.progress.detail(`${repository.name}: ${results[repository.name]}`);
+  };
+  try { await eachRepository(repositories, one); } catch (error) { phase.fail((error as Error).message.split('\n')[0]!); throw error; }
+  phase.finish(tally(Object.fromEntries(Object.entries(results).map(([name, state]) => [name, state.split(' (')[0]!]))));
+  return results;
+}
+
+/** Fetch the branch and fast-forward to it when it is checked out. */
+async function updateRepository(dir: string, repository: Manifest['repositories'][number], out: Output, tracker: GitPhase): Promise<string> {
+  const progress = tracker.start(repository.name);
+  const fetch = (branch: string) => git(dir, ['fetch', progress.flag, 'origin', branch], progress.onStderr ? { onStderr: progress.onStderr } : {});
+  try {
+    let fetched = await fetch(repository.branch);
+    let branch = repository.branch;
+    if (fetched.code !== 0 && repository.base) { branch = repository.base; fetched = await fetch(branch); }
+    if (fetched.code !== 0) { out.warn(`${repository.name}: fetch failed: ${gitReason(fetched.stderr)}`); return 'failed'; }
+    const current = await currentBranch(dir);
+    if (current !== branch) {
+      if (current) out.info(`${repository.name}: on ${current}; fetched ${branch} without changing your checkout`);
+      return `fetched (on ${current ?? 'a detached HEAD'}, not ${branch})`;
+    }
+    const before = (await git(dir, ['rev-parse', 'HEAD'])).stdout.trim();
+    const merged = await git(dir, ['merge', '--ff-only', '--quiet', `origin/${branch}`]);
+    if (merged.code !== 0) {
+      out.warn(`${repository.name}: ${branch} has diverged from origin/${branch}; merge or rebase it yourself`);
+      return 'diverged';
+    }
+    return (await git(dir, ['rev-parse', 'HEAD'])).stdout.trim() === before ? 'up to date' : 'updated';
+  } finally { tracker.end(repository.name); }
 }
 
 const GENERIC_HINT = 'Git uses your own GitHub credentials: check that you can access this repository.';
@@ -125,104 +232,82 @@ function aliasHint(sshUrl: string): string | undefined {
 
 export async function clone(api: Api, ref: string, directory: string | undefined, out: Output,
   options: { resources: boolean; secrets: boolean; gitViaTavya?: boolean }) {
+  const project = out.progress.phase('Project', { waitingOn: new URL(api.server).host });
   const target = await resolveTarget(api, ref);
   const manifest = await fetchManifest(api, { projectId: target.project.id, ...(target.taskId ? { taskId: target.taskId } : {}) });
   const root = path.resolve(directory ?? manifest.directory);
-  if (fs.existsSync(root) && fs.readdirSync(root).length) throw new CliError(`${root} already exists and is not empty`, EXIT.usage);
+  if (fs.existsSync(root) && fs.readdirSync(root).length) { project.fail(`${root} is not empty`); throw new CliError(`${root} already exists and is not empty`, EXIT.usage); }
+  project.finish(describeManifest(manifest));
   fs.mkdirSync(root, { recursive: true });
   const workspace = Workspace.create(root, api.server, manifest);
   if (options.gitViaTavya) workspace.gitViaTavya = true;
-  for (const repository of manifest.repositories) await cloneRepository(workspace.checkout(repository.name), repository, out, Boolean(options.gitViaTavya), api.server);
+  await syncRepositories(workspace, out, false);
   const report = await syncData(api, workspace, out, { resources: options.resources, secrets: options.secrets, force: false });
   const where = path.relative(process.cwd(), workspace.workdir) || '.';
-  out.result({ root, workdir: workspace.workdir, manifest, ...report },
-    `Cloned ${manifest.organization.slug ?? manifest.organization.name}/${manifest.project.name}${manifest.task ? ` #${manifest.task.number ?? manifest.task.id}` : ''} into ${path.relative(process.cwd(), root) || '.'}\n`
+  out.result({ root, workdir: workspace.workdir, manifest, ...report }, out.quiet ? undefined
+    : `Cloned ${manifest.organization.slug ?? manifest.organization.name}/${manifest.project.name}${manifest.task ? ` #${manifest.task.number ?? manifest.task.id}` : ''} into ${path.relative(process.cwd(), root) || '.'}\n`
     + `  cd ${shellQuote(where)}${manifest.install.length ? '\n  tavya setup     # install dependencies' : ''}`);
 }
 
+/** "personal/thesis: 15 repositories, 16 data resources (2.2 GB)". */
+function describeManifest(manifest: Manifest): string {
+  const data = manifest.resources.reduce((sum, resource) => sum + (resource.bytes ?? 0), 0);
+  const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+  return `${manifest.organization.slug ?? manifest.organization.name}/${manifest.project.name}${manifest.task ? ` #${manifest.task.number ?? manifest.task.id}` : ''}: `
+    + [plural(manifest.repositories.length, 'repository').replace('repositorys', 'repositories'),
+      manifest.resources.length ? `${plural(manifest.resources.length, 'data resource')} (${bytes(data)})` : ''].filter(Boolean).join(', ');
+}
+
 async function syncData(api: Api, workspace: Workspace, out: Output, options: { resources: boolean; secrets: boolean; force: boolean }) {
-  const resources: Record<string, string> = {};
-  if (options.resources) for (const resource of workspace.manifest.resources)
-    resources[resource.name] = await pullResource(api, workspace, resource, out, options.force);
-  const secrets = options.secrets ? await writeSecretFiles(api, workspace, out, options.force) : false;
+  const resources = options.resources ? await pullResources(api, workspace, out, options.force) : {};
+  const declared = workspace.manifest.secrets.filter((secret) => (secret.file || secret.dotenv) && secret.configured);
+  let secrets = false;
+  if (options.secrets) {
+    const phase = declared.length ? out.progress.phase('Secret files', { waitingOn: new URL(api.server).host }) : undefined;
+    secrets = await writeSecretFiles(api, workspace, out, options.force);
+    const files = [...new Set(declared.map((secret) => secret.dotenv ?? secret.file!))];
+    phase?.[secrets ? 'finish' : 'fail'](secrets ? files.join(', ') : 'not written');
+  }
   return { resources, secretFiles: secrets };
 }
 
 export async function pull(api: Api, workspace: Workspace, out: Output, options: { force: boolean; resources: boolean; secrets: boolean }) {
+  const project = out.progress.phase('Project', { waitingOn: new URL(api.server).host });
   const manifest = await fetchManifest(api, { projectId: workspace.manifest.project.id,
     ...(workspace.manifest.task ? { taskId: workspace.manifest.task.id } : {}) });
+  project.finish(describeManifest(manifest));
   workspace.manifest = manifest;
   workspace.save();
-  const repositories: Record<string, string> = {};
-  for (const repository of manifest.repositories) {
-    const dir = workspace.checkout(repository.name);
-    if (!isRepository(dir)) {
-      repositories[repository.name] = workspace.nested(repository.name) ? NOT_HERE
-        : await cloneRepository(dir, repository, out, Boolean(workspace.gitViaTavya), workspace.server) ? 'cloned' : 'skipped';
-      continue;
-    }
-    let fetched = await git(dir, ['fetch', '--quiet', 'origin', repository.branch]);
-    let branch = repository.branch;
-    if (fetched.code !== 0 && repository.base) { branch = repository.base; fetched = await git(dir, ['fetch', '--quiet', 'origin', branch]); }
-    if (fetched.code !== 0) { out.warn(`${repository.name}: fetch failed: ${fetched.stderr.trim()}`); repositories[repository.name] = 'failed'; continue; }
-    const current = await currentBranch(dir);
-    if (current !== branch) {
-      repositories[repository.name] = `fetched (on ${current ?? 'a detached HEAD'}, not ${branch})`;
-      if (current) out.info(`${repository.name}: on ${current}; fetched ${branch} without changing your checkout`);
-      continue;
-    }
-    const merged = await git(dir, ['merge', '--ff-only', '--quiet', `origin/${branch}`]);
-    if (merged.code !== 0) {
-      out.warn(`${repository.name}: ${branch} has diverged from origin/${branch}; merge or rebase it yourself`);
-      repositories[repository.name] = 'diverged';
-    } else repositories[repository.name] = 'updated';
-  }
+  const repositories = await syncRepositories(workspace, out, true);
   const data = await syncData(api, workspace, out, options);
-  out.result({ repositories, ...data }, summarize(repositories, data.resources));
+  out.result({ repositories, ...data }, out.quiet ? undefined : summarize(repositories, data.resources));
 }
 
+/** What the phases' summaries do not say: each repository or resource not simply up to date. */
 function summarize(repositories: Record<string, string>, resources: Record<string, string>): string {
-  return table([...Object.entries(repositories), ...Object.entries(resources)].map(([name, state]) => [name, state]));
+  const rows = [...Object.entries(repositories), ...Object.entries(resources)]
+    .filter(([, state]) => !['up to date', 'current', 'empty', 'unchanged'].includes(state));
+  return rows.length ? table(rows) : 'Everything is up to date.';
 }
 
 export async function push(api: Api, workspace: Workspace, out: Output, options: { overwrite: boolean; git: boolean; resources: boolean }) {
   const manifest = workspace.manifest;
   const task = manifest.task;
-  const repositories: Record<string, string> = {};
-  let pushedGit = false;
-  if (options.git) for (const repository of manifest.repositories) {
-    const dir = workspace.checkout(repository.name);
-    if (!isRepository(dir)) continue;
-    const uncommitted = (await dirty(dir)).length;
-    if (uncommitted) out.warn(`${repository.name}: ${uncommitted} uncommitted change${uncommitted === 1 ? '' : 's'} not pushed; commit them first`);
-    const branch = await currentBranch(dir);
-    if (!branch) { repositories[repository.name] = 'detached HEAD'; continue; }
-    if (task && branch !== repository.branch) {
-      out.warn(`${repository.name}: on ${branch}; a task workspace pushes ${repository.branch}`);
-      repositories[repository.name] = 'skipped';
-      continue;
-    }
-    const counts = await aheadBehind(dir, `origin/${branch}`);
-    if (counts && counts.ahead === 0) { repositories[repository.name] = 'up to date'; continue; }
-    out.info(`Pushing ${repository.name} (${branch})…`);
-    const pushed = await git(dir, ['push', '--quiet', ...(counts ? [] : ['-u']), 'origin', `${branch}:${branch}`]);
-    if (pushed.code !== 0) throw new CliError(`pushing ${repository.name} failed: ${(pushed.stderr || pushed.stdout).trim().split('\n').slice(-2).join(' ')}`);
-    repositories[repository.name] = 'pushed';
-    pushedGit = true;
-  }
-  const resources: Record<string, string> = {};
-  const snapshots: Array<{ id: string; snapshot: string }> = [];
-  if (options.resources) for (const resource of manifest.resources) {
-    if (!changed(localChanges(workspace, resource))) continue;
-    if (resource.access !== 'write' && task) { out.warn(`${resource.name}: read-only in tasks; local changes are not pushed`); continue; }
-    if (task) {
-      const snapshot = await saveResource(api, workspace, resource, out);
-      if (snapshot) { snapshots.push({ id: resource.id, snapshot }); resources[resource.name] = 'saved'; }
-    } else resources[resource.name] = await pushProjectResource(api, workspace, resource, out, options.overwrite);
+  const repositories = options.git ? await pushRepositories(workspace, out) : {};
+  const pushedGit = Object.values(repositories).includes('pushed');
+  let resources: Record<string, string> = {};
+  let snapshots: Array<{ id: string; snapshot: string }> = [];
+  if (options.resources) {
+    const wanted = manifest.resources.filter((resource) => {
+      if (!changed(localChanges(workspace, resource))) return false;
+      if (resource.access !== 'write' && task) { out.warn(`${resource.name}: read-only in tasks; local changes are not pushed`); return false; }
+      return true;
+    });
+    ({ results: resources, snapshots } = await pushResources(api, workspace, wanted, out, { task: Boolean(task), overwrite: options.overwrite }));
   }
   let imported: unknown;
   if (task && (pushedGit || snapshots.length)) {
-    out.info('Bringing it into the task\'s cloud world…');
+    const phase = out.progress.phase('Task world', { waitingOn: `${new URL(api.server).host} (bringing it into the task's cloud world)` });
     try {
       imported = await api.post(`/api/tasks/${encodeURIComponent(task.id)}/import-local`, { git: pushedGit, resources: snapshots });
       for (const entry of snapshots) {
@@ -231,13 +316,53 @@ export async function push(api: Api, workspace: Workspace, out: Output, options:
           fingerprint: fingerprint(workspace.path(resource.path)) });
         resources[resource.name] = 'pushed';
       }
+      phase.finish(`imported into #${task.number ?? task.id}`);
     } catch (error) {
       if (!(error instanceof HttpError)) throw error;
+      phase.fail('not imported');
       out.warn(`${pushedGit ? 'pushed to GitHub, but ' : ''}not brought into the cloud world: ${error.message}. Run \`tavya push\` again when the task waits for review.`);
     }
   }
+  const rows = [...Object.entries(repositories), ...Object.entries(resources)].filter(([, state]) => state !== 'up to date');
   out.result({ repositories, resources, ...(imported ? { imported } : {}) },
-    summarize(repositories, resources) || 'Nothing to push.');
+    out.quiet ? undefined : rows.length ? table(rows) : 'Nothing to push.');
+}
+
+/** Push each repository's branch where it has commits GitHub lacks, as one "Repositories" phase. */
+async function pushRepositories(workspace: Workspace, out: Output): Promise<Record<string, string>> {
+  const manifest = workspace.manifest;
+  const task = manifest.task;
+  const repositories: Record<string, string> = {};
+  const present = manifest.repositories.filter((repository) => isRepository(workspace.checkout(repository.name)));
+  if (!present.length) return repositories;
+  const phase = out.progress.phase('Repositories', { total: { items: present.length }, unit: 'repositories', waitingOn: 'git' });
+  const tracker = new GitPhase(phase, out, 'pushing');
+  const one = async (repository: Manifest['repositories'][number]) => {
+    const dir = workspace.checkout(repository.name);
+    const progress = tracker.start(repository.name);
+    try {
+      const uncommitted = (await dirty(dir)).length;
+      if (uncommitted) out.warn(`${repository.name}: ${uncommitted} uncommitted change${uncommitted === 1 ? '' : 's'} not pushed; commit them first`);
+      const branch = await currentBranch(dir);
+      if (!branch) { repositories[repository.name] = 'detached HEAD'; return; }
+      if (task && branch !== repository.branch) {
+        out.warn(`${repository.name}: on ${branch}; a task workspace pushes ${repository.branch}`);
+        repositories[repository.name] = 'skipped';
+        return;
+      }
+      const counts = await aheadBehind(dir, `origin/${branch}`);
+      if (counts && counts.ahead === 0) { repositories[repository.name] = 'up to date'; return; }
+      const pushed = await git(dir, ['push', progress.flag, ...(counts ? [] : ['-u']), 'origin', `${branch}:${branch}`],
+        progress.onStderr ? { onStderr: progress.onStderr } : {});
+      if (pushed.code !== 0) throw new CliError(`pushing ${repository.name} failed: ${gitReason(pushed.stderr || pushed.stdout)}`);
+      repositories[repository.name] = 'pushed';
+      out.progress.detail(`${repository.name}: pushed ${branch}`);
+    } finally { tracker.end(repository.name); }
+  };
+  for (const repository of present) repositories[repository.name] = '';
+  try { await eachRepository(present, one); } catch (error) { phase.fail((error as Error).message.split('\n')[0]!); throw error; }
+  phase.finish(tally(repositories));
+  return repositories;
 }
 
 export async function status(api: Api | undefined, workspace: Workspace, out: Output) {

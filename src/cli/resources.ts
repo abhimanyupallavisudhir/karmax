@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import process from 'node:process';
 import type { Api } from './api.js';
 import { HttpError } from './api.js';
-import { backupArgs, restic, resticError, summaryOf } from './restic.js';
+import type { Phase, Progress } from './progress.js';
+import { backupArgs, restic, resticError, summaryOf, type ResticItem, type ResticStatus } from './restic.js';
 import { excludeFromGit } from './git.js';
 import { bytes, CliError, EXIT, type Output } from './util.js';
 import { compareFingerprints, fingerprint, type Manifest, type Workspace } from './workspace.js';
@@ -24,22 +24,65 @@ export function changed(changes: ResourceChanges): number {
   return changes.added.length + changes.modified.length + changes.deleted.length;
 }
 
-function progress(out: Output, label: string) {
-  if (out.json || !process.stderr.isTTY) return undefined;
-  let last = -1;
-  return ({ percent, bytesDone, totalBytes }: { percent: number; bytesDone: number; totalBytes: number }) => {
-    const shown = Math.floor(percent * 100);
-    if (shown === last) return;
-    last = shown;
-    process.stderr.write(`\r${label} ${bytes(bytesDone)} of ${bytes(totalBytes)} (${shown}%)\x1b[K`);
-  };
+/** Resources transferred at once. Each restic run spends most of its time on a dozen round trips
+ * to tavya's storage (~0.2 s each, ~5 s a resource), so small resources overlap well. */
+export const RESOURCES_AT_ONCE = 4;
+/** restic's connections per restore (its default is 5), as worlds restore. */
+const RESTORE_CONNECTIONS = 16;
+
+/** Where a transfer reports to: restic's status lines and (with --verbose) each file. */
+export interface Meter { status(status: ResticStatus): void; item?(item: ResticItem): void }
+
+/**
+ * One progress phase over several resources transferring at once: each
+ * resource's share is its expected size and file count (from the manifest or
+ * the local files), scaled by how far restic says it has got.
+ */
+export class Transfers {
+  private readonly shares = new Map<string, { bytes: number; files: number; expected: { bytes: number; files: number } }>();
+  private readonly running = new Set<string>();
+
+  constructor(readonly phase: Phase, private readonly progress: Progress, private readonly verb: string) {}
+
+  /** Start one resource's transfer; the returned meter feeds the phase. */
+  start(label: string, expected: { bytes: number; files: number }): Meter & { done(): void } {
+    const share = { bytes: 0, files: 0, expected };
+    this.shares.set(label, share);
+    this.running.add(label);
+    this.refresh();
+    return {
+      status: (status) => {
+        const scale = (done: number, total: number, want: number) =>
+          Math.min(want || done, total > 0 ? Math.round(done / total * (want || total)) : done);
+        share.bytes = Math.max(share.bytes, scale(status.bytesDone, status.totalBytes, expected.bytes));
+        share.files = Math.max(share.files, scale(status.filesDone, status.totalFiles, expected.files));
+        this.refresh();
+      },
+      item: (item) => this.progress.detail(`${item.action === 'deleted' ? '-' : item.action === 'updated' || item.action === 'changed' ? 'M' : '+'} ${label}${item.item}`),
+      done: () => {
+        share.bytes = Math.max(share.bytes, expected.bytes);
+        share.files = Math.max(share.files, expected.files);
+        this.running.delete(label);
+        this.refresh();
+      },
+    };
+  }
+
+  private refresh(): void {
+    let bytes = 0; let files = 0;
+    for (const share of this.shares.values()) { bytes += share.bytes; files += share.files; }
+    this.phase.update({ bytes, files });
+    const names = [...this.running];
+    const shown = names.length ? `${names[0]}${names.length > 1 ? ` +${names.length - 1}` : ''}` : undefined;
+    this.phase.detail(shown);
+    this.phase.waiting(shown ? `tavya storage (${this.verb} ${shown})` : 'tavya storage');
+  }
 }
 
-function done(out: Output) { if (!out.json && process.stderr.isTTY) process.stderr.write('\r\x1b[K'); }
+type PullPlan = 'current' | 'empty' | 'skipped' | 'pull';
 
-/** Make the resource's files the version the workspace's project or task is on. */
-export async function pullResource(api: Api, workspace: Workspace, resource: Resource, out: Output, force: boolean):
-  Promise<'pulled' | 'current' | 'empty' | 'skipped'> {
+/** What pulling the resource needs, from local files only: one walk of its folder. */
+function planPull(workspace: Workspace, resource: Resource, out: Output, force: boolean): PullPlan {
   const target = workspace.path(resource.path);
   const state = workspace.resource(resource.id);
   const repository = workspace.repositoryOf(resource.path);
@@ -51,26 +94,83 @@ export async function pullResource(api: Api, workspace: Workspace, resource: Res
     return 'empty';
   }
   const present = fs.existsSync(target);
-  if (state.revisionId === resource.revisionId && present && !changed(localChanges(workspace, resource))) return 'current';
-  if (!force && present) {
-    const edits = state.fingerprint ? changed(localChanges(workspace, resource)) : Object.keys(fingerprint(target)).length;
-    if (edits) {
-      out.warn(`${resource.name}: ${edits} local change${edits === 1 ? '' : 's'} not pulled over; push them, or pull with --force to discard them`);
-      return 'skipped';
-    }
+  const edits = present ? changed(localChanges(workspace, resource)) : 0;
+  if (state.revisionId === resource.revisionId && present && !edits) return 'current';
+  if (!force && edits) {
+    out.warn(`${resource.name}: ${edits} local change${edits === 1 ? '' : 's'} not pulled over; push them, or pull with --force to discard them`);
+    return 'skipped';
   }
   if (!resource.transferable) {
     out.warn(`${resource.name}: still being converted to the current storage format; pull again in an hour`);
     return 'skipped';
   }
+  return 'pull';
+}
+
+/**
+ * Make every resource's files the version the workspace's project or task is
+ * on, a few at a time, as one "Data" phase. Results by resource name, in
+ * manifest order: pulled, current, empty or skipped.
+ */
+export async function pullResources(api: Api, workspace: Workspace, out: Output, force: boolean): Promise<Record<string, string>> {
+  const resources = workspace.manifest.resources;
+  const results: Record<string, string> = {};
+  if (!resources.length) return results;
+  const phase = out.progress.phase('Data');
+  phase.detail('checking local files');
+  const wanted: Resource[] = [];
+  for (const resource of resources) {
+    const plan = planPull(workspace, resource, out, force);
+    results[resource.name] = plan;
+    if (plan === 'pull') wanted.push(resource);
+  }
+  phase.setTotal({ bytes: wanted.reduce((sum, resource) => sum + (resource.bytes ?? 0), 0),
+    files: wanted.reduce((sum, resource) => sum + (resource.files ?? 0), 0) });
+  const transfers = new Transfers(phase, out.progress, 'pulling');
+  try {
+    await eachLimited(wanted, RESOURCES_AT_ONCE, async (resource) => {
+      const meter = transfers.start(resource.path, { bytes: resource.bytes ?? 0, files: resource.files ?? 0 });
+      await transferResource(api, workspace, resource, meter);
+      meter.done();
+      results[resource.name] = 'pulled';
+    });
+  } catch (error) { phase.fail(`${(error as Error).message.split('\n')[0]}`); throw error; }
+  const counts = tally(results);
+  phase.finish([wanted.length ? `${bytes(phase.done.bytes)}, ${phase.done.files.toLocaleString('en-US')} files` : '',
+    counts].filter(Boolean).join('; '));
+  return results;
+}
+
+/** "2 pulled, 13 up to date, 1 skipped". */
+export function tally(results: Record<string, string>): string {
+  const names: Record<string, string> = { current: 'up to date', empty: 'empty' };
+  const counts = new Map<string, number>();
+  for (const value of Object.values(results)) counts.set(names[value] ?? value, (counts.get(names[value] ?? value) ?? 0) + 1);
+  return [...counts].map(([name, n]) => `${n} ${name}`).join(', ');
+}
+
+/** Run `work` over `items`, `limit` at a time. After a failure nothing new starts; the first error is thrown once the rest settle. */
+export async function eachLimited<T>(items: T[], limit: number, work: (item: T) => Promise<void>): Promise<void> {
+  let next = 0; let failure: { error: unknown } | undefined;
+  const lane = async () => {
+    while (!failure && next < items.length) {
+      const item = items[next++]!;
+      try { await work(item); } catch (error) { failure ??= { error }; }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane));
+  if (failure) throw failure.error;
+}
+
+/** Restore one resource's version into its place and record it. */
+async function transferResource(api: Api, workspace: Workspace, resource: Resource, meter: Meter): Promise<void> {
+  const target = workspace.path(resource.path);
   const grant = await api.post<Grant>(`${workspace.apiBase}/resources/${encodeURIComponent(resource.id)}/read-grant`, { revisionId: resource.revisionId });
-  const label = `Pulling ${resource.name}`;
-  out.info(`${label} (${bytes(resource.bytes)}, ${resource.files ?? 0} files)…`);
+  const options = { progress: meter.status, ...(meter.item ? { onItem: meter.item } : {}) };
   if (resource.shape === 'file') {
     const scratch = workspace.scratch('restore');
     try {
-      const run = await restic(['restore', grant.snapshot!, '--target', scratch, '--no-lock', '--json'], grant.env, { progress: progress(out, label) });
-      done(out);
+      const run = await restic(['restore', grant.snapshot!, '--target', scratch, ...RESTORE_OPTIONS], grant.env, options);
       if (run.code !== 0) throw resticError(run, `pulling ${resource.name}`);
       const entries = fs.readdirSync(scratch);
       if (entries.length !== 1) throw new CliError(`pulling ${resource.name}: expected one file`);
@@ -82,27 +182,36 @@ export async function pullResource(api: Api, workspace: Workspace, resource: Res
     fs.mkdirSync(target, { recursive: true });
     // --delete makes the folder exactly the version, but never inside a checkout's own .git.
     const mirror = !fs.existsSync(path.join(target, '.git'));
-    if (grant.parts) await restoreParts(grant, target, mirror, resource.name, progress(out, label));
+    if (grant.parts) await restoreParts(grant, target, mirror, resource.name, options);
     else {
-      const run = await restic(['restore', grant.snapshot!, '--target', target, '--no-lock', '--json', ...(mirror ? ['--delete'] : [])],
-        grant.env, { progress: progress(out, label) });
-      if (run.code !== 0) { done(out); throw resticError(run, `pulling ${resource.name}`); }
+      const run = await restic(['restore', grant.snapshot!, '--target', target, ...RESTORE_OPTIONS, ...(mirror ? ['--delete'] : [])],
+        grant.env, options);
+      if (run.code !== 0) throw resticError(run, `pulling ${resource.name}`);
     }
-    done(out);
   }
   workspace.setResource(resource.id, { revisionId: grant.revisionId ?? resource.revisionId, snapshot: grant.snapshot, fingerprint: fingerprint(target) });
-  return 'pulled';
 }
+
+/** A restore into a folder that may hold an older version: files whose size and mtime match the
+ * version's are taken as current (the test `pull` already applied to find local edits) instead of
+ * being read back and hashed; only the rest are downloaded. */
+const RESTORE_OPTIONS = ['--no-lock', '--json', '-o', `rest.connections=${RESTORE_CONNECTIONS}`, '--overwrite', 'if-changed'];
 
 /** Restore every part of an on-demand version into `target`. With `mirror`,
  * what no part holds goes: each folder is restored with --delete inside it,
  * and top-level entries of no part are removed. */
 async function restoreParts(grant: Grant, target: string, mirror: boolean, name: string,
-  onProgress?: (status: { percent: number; bytesDone: number; totalBytes: number }) => void): Promise<void> {
+  options: { progress: (status: ResticStatus) => void; onItem?: (item: ResticItem) => void }): Promise<void> {
   const parts = grant.parts!;
+  // Each part is its own restic run: progress adds the parts already done.
+  let base = { bytes: 0, files: 0 }; let last = base;
   const run = async (args: string[]) => {
-    const result = await restic(args, grant.env, { progress: onProgress });
+    const result = await restic(args, grant.env, { ...options, progress: (status) => {
+      last = { bytes: base.bytes + status.bytesDone, files: base.files + status.filesDone };
+      options.progress({ ...status, bytesDone: last.bytes, filesDone: last.files, totalBytes: 0, totalFiles: 0 });
+    } });
     if (result.code !== 0) throw resticError(result, `pulling ${name}`);
+    base = last;
     return result;
   };
   let loose = new Set<string>();
@@ -118,34 +227,33 @@ async function restoreParts(grant: Grant, target: string, mirror: boolean, name:
   for (const [part, snapshot] of Object.entries(parts)) {
     if (part === '.') continue;
     fs.mkdirSync(path.join(target, part), { recursive: true });
-    await run(['restore', `${snapshot}:/${part}`, '--target', path.join(target, part), '--no-lock', '--json', ...(mirror ? ['--delete'] : [])]);
+    await run(['restore', `${snapshot}:/${part}`, '--target', path.join(target, part), ...RESTORE_OPTIONS, ...(mirror ? ['--delete'] : [])]);
   }
-  if (parts['.']) await run(['restore', parts['.'], '--target', target, '--no-lock', '--json']);
+  if (parts['.']) await run(['restore', parts['.'], '--target', target, ...RESTORE_OPTIONS]);
 }
 
 /** Save the resource's files as a snapshot in its repository (an append grant
- * for the project, or for the task's own copy). Undefined when nothing changed. */
-export async function saveResource(api: Api, workspace: Workspace, resource: Resource, out: Output): Promise<string | undefined> {
+ * for the project, or for the task's own copy). */
+export async function saveResource(api: Api, workspace: Workspace, resource: Resource, meter?: Meter): Promise<{ snapshot: string; uploaded: number }> {
   const target = workspace.path(resource.path);
   if (!fs.existsSync(target)) throw new CliError(`${resource.name}: ${resource.path} does not exist`);
   const state = workspace.resource(resource.id);
   const grant = await api.post<Grant>(`${workspace.apiBase}/resources/${encodeURIComponent(resource.id)}/append-grant`,
     state.revisionId ? { baseRevisionId: state.revisionId } : {});
   const file = resource.shape === 'file' ? fs.realpathSync(target) : undefined;
-  const label = `Pushing ${resource.name}`;
-  out.info(`${label}…`);
   const run = await restic([...backupArgs(grant.parent), file ? path.basename(file) : '.'], grant.env,
-    { cwd: file ? path.dirname(file) : target, progress: progress(out, label) });
-  done(out);
+    { cwd: file ? path.dirname(file) : target, ...(meter ? { progress: meter.status } : {}), ...(meter?.item ? { onItem: meter.item } : {}) });
   if (run.code !== 0) throw resticError(run, `pushing ${resource.name}`);
-  return String(summaryOf(run.stdout).snapshot_id);
+  const summary = summaryOf(run.stdout);
+  return { snapshot: String(summary.snapshot_id), uploaded: Number(summary.data_added_packed ?? summary.data_added ?? 0) };
 }
 
 /** Push a project resource: a new current version, unless someone else's
  * version came first (then `overwrite` replaces it, else pull first). */
-export async function pushProjectResource(api: Api, workspace: Workspace, resource: Resource, out: Output, overwrite: boolean):
-  Promise<'pushed' | 'unchanged'> {
-  const snapshot = await saveResource(api, workspace, resource, out);
+export async function pushProjectResource(api: Api, workspace: Workspace, resource: Resource, overwrite: boolean, meter?: Meter,
+  saved?: (uploaded: number) => void): Promise<'pushed' | 'unchanged'> {
+  const { snapshot, uploaded } = await saveResource(api, workspace, resource, meter);
+  saved?.(uploaded);
   const state = workspace.resource(resource.id);
   const adopt = (baseRevisionId: string | null) => api.post<{ unchanged: boolean; revision?: { id: string } }>(
     `/api/projects/${encodeURIComponent(workspace.manifest.project.id)}/resources/${encodeURIComponent(resource.id)}/revisions`,
@@ -161,4 +269,39 @@ export async function pushProjectResource(api: Api, workspace: Workspace, resour
   const target = workspace.path(resource.path);
   workspace.setResource(resource.id, { revisionId: adopted.revision?.id, snapshot, fingerprint: fingerprint(target) });
   return adopted.unchanged ? 'unchanged' : 'pushed';
+}
+
+/**
+ * Push resources, a few at a time, as one "Data" phase: project resources
+ * become new versions (`pushed`/`unchanged`); in a task (`task`) they are only
+ * saved (`saved`), and their snapshots returned for the task's world to import.
+ */
+export async function pushResources(api: Api, workspace: Workspace, resources: Resource[], out: Output,
+  options: { task?: boolean; overwrite: boolean }): Promise<{ results: Record<string, string>; snapshots: Array<{ id: string; snapshot: string }> }> {
+  const results: Record<string, string> = {};
+  const snapshots: Array<{ id: string; snapshot: string }> = [];
+  if (!resources.length) return { results, snapshots };
+  const sizes = new Map(resources.map((resource) => {
+    const local = Object.values(fingerprint(workspace.path(resource.path)));
+    return [resource.id, { bytes: local.reduce((sum, [size]) => sum + size, 0), files: local.length }];
+  }));
+  const phase = out.progress.phase('Data', { total: { bytes: [...sizes.values()].reduce((sum, size) => sum + size.bytes, 0),
+    files: [...sizes.values()].reduce((sum, size) => sum + size.files, 0) } });
+  const transfers = new Transfers(phase, out.progress, 'pushing');
+  let uploaded = 0;
+  try {
+    await eachLimited(resources, RESOURCES_AT_ONCE, async (resource) => {
+      const meter = transfers.start(resource.path, sizes.get(resource.id)!);
+      if (options.task) {
+        const saved = await saveResource(api, workspace, resource, meter);
+        uploaded += saved.uploaded;
+        snapshots.push({ id: resource.id, snapshot: saved.snapshot });
+        results[resource.name] = 'saved';
+      } else results[resource.name] = await pushProjectResource(api, workspace, resource, options.overwrite, meter, (added) => { uploaded += added; });
+      meter.done();
+    });
+  } catch (error) { phase.fail(`${(error as Error).message.split('\n')[0]}`); throw error; }
+  // restic reads every file but uploads only what the repository lacks.
+  phase.finish(`${tally(results)}; ${bytes(uploaded)} uploaded (${bytes(phase.done.bytes)}, ${phase.done.files.toLocaleString('en-US')} files checked)`);
+  return { results, snapshots };
 }

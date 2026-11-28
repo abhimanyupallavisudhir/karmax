@@ -6,6 +6,7 @@ import { parseRef, resolveTarget } from '../src/cli/refs.js';
 import type { Api } from '../src/cli/api.js';
 import { githubSshAliases, latestGitProgress } from '../src/cli/commands/sync.js';
 import { cliFixture, files } from './helpers/cli-fixture.js';
+import { hostResticBinary } from '../src/world/restic.js';
 import { VERSION } from '../src/cli/version.js';
 import { MIN_CLI_VERSION } from '../src/world/workspace.js';
 
@@ -81,9 +82,32 @@ it('pushes commits and data, pulls them into another workspace, and refuses a st
 
   // Laptop two: status sees the newer version; pull brings code and data.
   expect(JSON.parse((await f.tavya(two, ['status', '--json'])).stdout).resources.raw_data.newerOnServer).toBe(true);
-  const pulled = await f.tavya(two, ['pull', '--json']);
+  // restic, watched: what each pull runs.
+  const log = path.join(f.laptop, 'restic.log');
+  const watched = path.join(f.laptop, 'restic-watched');
+  fs.writeFileSync(watched, `#!/bin/sh\necho "$*" >> ${JSON.stringify(log)}\nexec ${JSON.stringify(hostResticBinary())} "$@"\n`, { mode: 0o755 });
+  const pulled = await f.tavya(two, ['pull', '--json'], { env: { TAVYA_RESTIC: watched } });
   expect(pulled.code, pulled.stderr).toBe(0);
   expect(JSON.parse(pulled.stdout)).toMatchObject({ repositories: { site: 'updated' }, resources: { raw_data: 'pulled' } });
+  // Into the folder holding the older version: files whose size and mtime match are not read back
+  // and hashed; restic's cache (index, directories) is kept from the clone instead of re-read.
+  const restore = fs.readFileSync(log, 'utf8').trim().split('\n').find((line) => line.includes(' restore '))!;
+  expect(restore).toContain('--overwrite if-changed');
+  expect(restore).toContain(`--cache-dir ${path.join(f.dir, 'cache', 'restic-cache')}`);
+  expect(restore).not.toContain('--no-cache');
+  expect(fs.readdirSync(path.join(f.dir, 'cache', 'restic-cache')).length).toBeGreaterThan(0);
+  // Nothing new: nothing is transferred, and the report says so.
+  fs.rmSync(log);
+  const again = await f.tavya(two, ['pull'], { env: { TAVYA_RESTIC: watched } });
+  expect(again.code, again.stderr).toBe(0);
+  expect(fs.existsSync(log)).toBe(false);
+  expect(again.stdout.trim()).toBe('Everything is up to date.');
+  // Piped, progress is plain lines: a summary per phase, no carriage returns.
+  expect(again.stderr).not.toMatch(/\r|\x1b/);
+  expect(again.stderr).toMatch(/^Project: .*: 2 repositories, 1 data resource \(.*\) \(\d/m);
+  expect(again.stderr).toMatch(/^Repositories: 2 up to date \(\d/m);
+  expect(again.stderr).toMatch(/^Data: 1 up to date \(\d/m);
+  expect((await f.tavya(two, ['pull', '--quiet'])).stderr).toBe('');
   expect(fs.readFileSync(path.join(two, 'site', 'CHANGELOG.md'), 'utf8')).toBe('change\n');
   expect(files(path.join(two, 'site', 'data'))).toEqual(files(path.join(one, 'site', 'data')));
   expect(fs.existsSync(path.join(two, 'site', 'data', 'pages', '0.txt'))).toBe(false);

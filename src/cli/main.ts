@@ -65,12 +65,12 @@ Account
   api <METHOD> <path> [-d <json>|@file]  Any API call (--list prints the catalog)
   git-credential                         Git credential helper (organizations that allow it)
 
-Options: --url <server>  --json  --help  --version
+Options: --url <server>  --json  --quiet (-q: no progress)  --verbose (each file)  --help  --version
 Inside a task world, KARMAX_GATEWAY_URL and KARMAX_TOKEN already sign tavya in.
 `;
 
 const OPTIONS = {
-  url: { type: 'string' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
+  url: { type: 'string' }, json: { type: 'boolean' }, quiet: { type: 'boolean', short: 'q' }, verbose: { type: 'boolean' }, help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
   resources: { type: 'boolean' }, secrets: { type: 'boolean' }, git: { type: 'boolean' }, force: { type: 'boolean' },
   overwrite: { type: 'boolean' }, name: { type: 'string' }, browser: { type: 'boolean' }, format: { type: 'string' },
   file: { type: 'string' }, value: { type: 'string' }, level: { type: 'string' }, project: { type: 'string', multiple: true },
@@ -94,7 +94,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   catch (error) { throw new CliError(`${(error as Error).message}\nRun \`tavya --help\`.`, EXIT.usage); }
   const flags = parsed.values as Record<string, any>;
   const [command, ...args] = parsed.positionals;
-  const out = output(Boolean(flags.json));
+  const out = output(Boolean(flags.json), process.stdout, process.stderr, { quiet: Boolean(flags.quiet), verbose: Boolean(flags.verbose) });
   if (flags.version) { out.result({ version: VERSION }, VERSION); return 0; }
   if (!command || flags.help || command === 'help') { process.stdout.write(HELP); return command || flags.help ? 0 : EXIT.usage; }
 

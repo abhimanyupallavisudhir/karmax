@@ -1,5 +1,8 @@
 import process from 'node:process';
 import readline from 'node:readline/promises';
+import { modeFor, Progress, type ProgressStream } from './progress.js';
+
+export { bytes } from './progress.js';
 
 /** A failure the user can act on. `code` is the process exit code:
  * 1 failed, 2 usage, 3 not signed in, 4 conflict, 5 not found. */
@@ -11,19 +14,29 @@ export const EXIT = { failed: 1, usage: 2, auth: 3, conflict: 4, notFound: 5 } a
 
 export interface Output {
   json: boolean;
-  /** Progress and notes for people; silent with --json. */
+  /** --quiet: no progress or notes, and commands whose result is a report (pull, push, clone) print none. */
+  quiet: boolean;
+  /** Progress phases and notes for people, on stderr: live on a terminal, plain lines elsewhere, off with --quiet or --json. */
+  progress: Progress;
+  /** Notes for people; silent with --json or --quiet. */
   info(message: string): void;
   warn(message: string): void;
   /** The command's result: JSON with --json, else `text`. */
   result(value: unknown, text?: string): void;
 }
 
-export function output(json: boolean, stdout = process.stdout, stderr = process.stderr): Output {
+export function output(json: boolean, stdout: NodeJS.WritableStream & { isTTY?: boolean } = process.stdout,
+  stderr: ProgressStream = process.stderr, options: { quiet?: boolean; verbose?: boolean } = {}): Output {
+  const progress = new Progress({ stream: stderr, mode: modeFor(stderr, { json, ...(options.quiet ? { quiet: true } : {}) }),
+    verbose: Boolean(options.verbose) });
   return {
     json,
-    info: (message) => { if (!json) stderr.write(`${message}\n`); },
-    warn: (message) => { stderr.write(`warning: ${message}\n`); },
+    quiet: Boolean(options.quiet),
+    progress,
+    info: (message) => { if (!json && !options.quiet) progress.print(message); },
+    warn: (message) => { progress.print(`warning: ${message}`); },
     result: (value, text) => {
+      progress.close();
       if (json) stdout.write(`${JSON.stringify(value, null, 2)}\n`);
       else if (text !== undefined) stdout.write(text.endsWith('\n') || !text ? text : `${text}\n`);
     },
@@ -46,14 +59,6 @@ export async function readStdin(): Promise<string> {
   const chunks: Buffer[] = [];
   for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk));
   return Buffer.concat(chunks).toString('utf8');
-}
-
-export function bytes(value: number | undefined): string {
-  if (!value) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  let index = 0; let n = value;
-  while (n >= 1000 && index < units.length - 1) { n /= 1000; index++; }
-  return `${n >= 10 || index === 0 ? Math.round(n) : n.toFixed(1)} ${units[index]}`;
 }
 
 export function table(rows: string[][]): string {
