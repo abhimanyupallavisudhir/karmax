@@ -4429,7 +4429,9 @@ export class KarmaxApi {
       const creator = await this.taskCreatorView(token, task);
       // Its to-do list, as this reader sees it (wiki features/task-todos): on
       // the view, so every re-read the page makes (events, change notices) keeps it current.
-      const todos = await this.todos.list(taskId, this.todoCaller(viewer, taskId), { ...view, subTaskSummaries }).catch(() => undefined);
+      // (A viewer the token check did not name reads it without "mine" or its Reviews.)
+      const todos = await (async () => this.todos.list(taskId, viewer ? this.todoCaller(viewer, taskId) : undefined, { ...view, subTaskSummaries }))()
+        .catch(() => undefined);
       return {
         ...view,
         ...(creator ? { creator } : {}),
