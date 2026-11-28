@@ -84,8 +84,11 @@ eval(extractConst('ACTIVE_VIEW_QUERY'));
 eval(extractConst('ACTIVE_VIEW'));
 eval(extractConst('FOR_ME_VIEW'));
 eval(extractConst('STORE_VIEW'));
+eval(extractConst('REQUESTED_VIEW'));
+eval(extractConst('REQUESTED_VIEW_QUERY'));
 eval(extractConst('STORE_VIEW_QUERY'));
 eval(extractFn('isStoreQuery'));
+eval(extractFn('isRequestedQuery'));
 eval(extractFn('viewIdForQuery'));
 global.location = { pathname: '/', search: '' };
 

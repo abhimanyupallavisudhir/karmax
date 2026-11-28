@@ -44,7 +44,8 @@ import {
 import { templateContent, templateName, templateParams, templateAuthorization } from '../domain/task-templates.js';
 import { derivedTaskTitle, isDerivedTaskTitle } from '../domain/task-title.js';
 import { landsByPushOnTavya } from '../domain/hosted-repository.js';
-import { assertMessageForms } from '../domain/message-forms.js';
+import { assertMessageForms, checkForm } from '../domain/message-forms.js';
+import { clipTitle, compareAsks, firstSentence, requestTitle, rollUpRequest, ASK_TITLE_MAX, type Ask, type AskAction, type RequestStatus, type WorkRequest } from '../domain/asks.js';
 import { TaskRecord, TaskView, AttentionAsk, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskCreatedVia, type TaskCreator, type ConfirmConfig } from '../domain/types.js';
 import { hasActiveTriggers, cloneParamsWithoutTriggers, normalizeTriggers, validateTriggers, forcesRepeatable, awaitsSuccessOf, isSeries,
   normalizeFollowUpTriggers, validateFollowUpTriggers, followUpTriggerSummary, followUpsAfterFiring, taskUnstarted, type FollowUpTrigger, type TaskTrigger, isTrigger } from '../domain/triggers.js';
@@ -1584,7 +1585,98 @@ export class KarmaxApi {
     }
   }
 
+  /** Create a task (createTaskInner), then record it as what a person asked
+   * for, or as work done for the request its creating agent is answering
+   * (wiki features/asks-and-requests). */
   async createTask(
+    token: string,
+    args: {
+      projectId: string;
+      title?: string;
+      prompt?: string;
+      /** Images attached to the initial prompt (references, never inline bytes). */
+      images?: ImageRef[];
+      /** Files attached to the initial prompt (references, never inline bytes). */
+      files?: FileRef[];
+      /** Wiki context to inline, as `[[proj:…]]`/`[[org:…]]` references (see TaskParams.wikiContext). */
+      wikiContext?: string[];
+      workflow?: string;
+      base?: string;
+      target?: string;
+      command?: string;
+      branch?: string;
+      profiles?: Record<string, string>;
+      /** Full task-form field values (SPEC §10.4); takes precedence over the flat fields. */
+      params?: ValueMap;
+      /** Free-form human notes (cosmetic, UI-only — stored off `params` so they never reach the agent). */
+      notes?: string;
+      /** Save without starting the workflow (SPEC §10.4 drafts). */
+      draft?: boolean;
+      /** Job-shaped permission profile for every agent spawned by this workflow. */
+      authorizationProfile?: string;
+      /** Who the task is for, when it is made on their behalf (a follow-up trigger's fork keeps its source's). */
+      createdBy?: PrincipalRef;
+      /** Canonical level plus its project-list / organization / global scope. */
+      authorization?: AuthorizationSelection;
+      /** Act with the creator's own level and scope (their membership), not the
+       * project's default: how the console's "Ask" starts a task for its person. */
+      ownAuthority?: boolean;
+      /** A task without a computer holds back the irreversible capabilities
+       * (IRREVERSIBLE_CAPABILITIES); these are the ones its creator keeps. */
+      keepIrreversible?: Capability[];
+      /** Draft auto-save may preserve an over-broad selection as an explicitly
+       * unaccepted attenuated package. `acceptAttenuation` is the user's choice
+       * to run with that limited package. */
+      allowAttenuation?: boolean;
+      /** `true` accepts the limited package for the task and every agent; a
+       * list accepts it for those participants (`do` is the task's own). */
+      acceptAttenuation?: boolean | string[];
+      /** Instead of refusing what the caller cannot grant, hold the task for it:
+       * the request goes to whoever can grant it and approval starts the task
+       * (a deliberate `draft` is only held, and says whom to ask). How agents create tasks. */
+      holdForAuthorization?: boolean;
+      /** With holdForAuthorization: whom to ask for what the caller cannot grant
+       * (default: the lowest level that can grant it all), and why. */
+      authorizationAudience?: string[];
+      authorizationReason?: string;
+      /** Per-task vault item grants (wiki plans/PLAN-passwords §6): `use-credential:item:…`
+       *  / `:tag:…` / `:domain:…` caps layered onto the profile package. */
+      credentialGrants?: string[];
+      /** Sparse blind-use/plaintext policy overrides for the credentials this
+       * task was granted. Missing values inherit organization defaults. */
+      credentialPolicies?: VaultTaskPolicyOverrides;
+      /** Capabilities the main agent starts with as if approved through
+       *  `request_permission`: what a source task's agent was approved for,
+       *  carried on (`endedTaskGrants`). The caller must hold each. */
+      permissionGrants?: string[];
+      /** Total mutually-exclusive attempts to create and queue up front. */
+      attempts?: number;
+      /** Ordinal priority (index into PRIORITY_NAMES). Part of the creation
+       *  payload, so it is applied under `task:create` — see `applyTagPatch`. */
+      priority?: number;
+      /** Tag names or `a/b` paths, created on demand. Applied under
+       *  `task:create` for the same reason as `priority`. */
+      tags?: string[];
+      assignee?: PrincipalRef;
+      delegate?: PrincipalRef;
+      confirmationPolicy?: ConfirmationPolicy;
+      /** Start from this task template (the project's or its organization's);
+       *  every other argument overrides it, `params` field by field. */
+      templateId?: string;
+    },
+    receivedAt?: { monoMs: number; wallMs: number },
+    /** Platform-internal: the role an Avatār called in from a route plays
+     * (callAvatar). Never taken from a request. */
+    internal: { avatarRole?: AvatarRole } = {},
+  ):  Promise<TaskRecord & { authorizationGap?: AuthorizationGap & { participant?: string };
+    authorizationRequest?: { id: string; audience: string[] } }> {
+    const task = await this.createTaskInner(token, args, receivedAt, internal);
+    try { await this.recordTaskRequest(token, task, args.prompt ?? task.title); }
+    catch (error) { console.warn(`[requests] ${task.id}: ${error instanceof Error ? error.message : String(error)}`); }
+    return task;
+  }
+
+  private async createTaskInner(
     token: string,
     args: {
       projectId: string;
@@ -7012,11 +7104,19 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
   async countAuthorizedOrganization(projects: Project[], query: string | TaskQuery, principalId: string, now = Date.now()) {
     const { result, ceos } = await this.evaluateProjects(projects, query, principalId, now, 'organization');
     const counts: Record<string, number> = {};
-    // A CEO is in every For me list for good, so it would put a 1 by every
-    // project for ever: the numbers count what came to wait on someone instead.
-    const counted = result.tasks.filter((task) => !isCeo(task, { ceos }));
-    for (const task of counted) counts[task.projectId] = (counts[task.projectId] ?? 0) + 1;
-    return { total: counted.length, counts };
+    // Every count of what needs someone counts For me's rows: each ask is one
+    // (a task asking three things is three), and a row without one — an unread
+    // mention, a draft — is one. A CEO is in every For me list for good, so it
+    // counts only the asks it makes.
+    let total = 0;
+    for (const task of result.tasks) {
+      const asks = result.asks?.[task.id]?.length ?? 0;
+      const n = asks || (isCeo(task, { ceos }) ? 0 : 1);
+      if (!n) continue;
+      counts[task.projectId] = (counts[task.projectId] ?? 0) + n;
+      total += n;
+    }
+    return { total, counts };
   }
 
   /** Evaluate one query across already-authorized projects — an organization's,
@@ -7038,6 +7138,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       ...result, tasks, total: result.total, offset, limit,
       ...(result.groups ? { groups: prune(result.groups) } : {}),
       ...(result.reasons ? { reasons: Object.fromEntries(Object.entries(result.reasons).filter(([id]) => ids.has(id))) } : {}),
+      ...(result.asks ? { asks: Object.fromEntries(Object.entries(result.asks).filter(([id]) => ids.has(id))) } : {}),
       ...(result.pullRequestAsks ? { pullRequestAsks: Object.fromEntries(Object.entries(result.pullRequestAsks).filter(([id]) => ids.has(id))) } : {}),
       ...(result.mine ? { mine: Object.fromEntries(Object.entries(result.mine).filter(([id]) => ids.has(id))) } : {}),
       ...(result.updated ? { updated: Object.fromEntries(Object.entries(result.updated).filter(([id]) => ids.has(id))) } : {}),
@@ -7122,6 +7223,27 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const result = evaluateQuery(tasks, q, { ...ctx, tags });
     const series = result.tasks.filter((task) => isSeries(task.params)).map((task) => task.id);
     if (series.length) result.runCounts = Object.fromEntries(await this.deps.store.runCounts(series));
+    // For me lists asks, one row each: the caller's open asks on each row's
+    // task (only theirs — an ask is seen by the people it asks).
+    const callerAsked = ctx.userId && result.reasons && forClauseValues(q).some((value) => {
+      const lower = value.toLowerCase();
+      return lower === 'me' || lower === `user:${ctx.userId}`.toLowerCase() || ctx.people?.get(value.trim().toLowerCase()) === ctx.userId;
+    });
+    if (callerAsked && ctx.userId) {
+      const organizations = [...new Set(projects.map((project) => project.organizationId ?? 'org_personal'))];
+      const mine = (await Promise.all(organizations.map((id) => this.deps.store.openAsksFor(ctx.userId!, id)))).flat();
+      if (mine.length) {
+        const shown = new Set(result.tasks.map((task) => task.id));
+        const intents = new Map(result.tasks.filter((task) => task.intentId).map((task) => [task.intentId!, task.id]));
+        const headers = await this.deps.store.taskHeaders(mine.map((ask) => ask.taskId));
+        const views = await this.askViews(mine.sort(compareAsks));
+        for (const view of views) {
+          const owner = headers.get(view.taskId)?.id ?? view.taskId;
+          const rowId = shown.has(owner) ? owner : intents.get(owner);
+          if (rowId) ((result.asks ??= {})[rowId] ??= []).push(view);
+        }
+      }
+    }
     return { result, tags, ceos: ctx.ceos };
   }
 
@@ -7675,6 +7797,317 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       ...(args.agents?.length ? { agents } : {}), ...(args.urgency ? { urgency: args.urgency } : {}) });
   }
 
+  // ─── Asks and requests (src/domain/asks.ts, wiki features/asks-and-requests) ─
+
+  /** An ask as its recipients see it: its task's header, and what it holds up. */
+  private async askViews(asks: Ask[]): Promise<AskView[]> {
+    const headers = await this.deps.store.taskHeaders([...new Set(asks.flatMap((ask) => [ask.taskId, ...(ask.blocksTaskId ? [ask.blocksTaskId] : [])]))]);
+    return asks.map((ask) => {
+      const task = headers.get(ask.taskId);
+      const blocks = ask.blocksTaskId && ask.blocksTaskId !== ask.taskId ? headers.get(ask.blocksTaskId) : undefined;
+      return { ...ask, ...(task ? { task: { id: task.id, num: task.num, title: task.title, projectId: task.projectId,
+        ...(task.status ? { status: task.status } : {}), ...(task.stage ? { stage: task.stage } : {}) } } : {}),
+        ...(blocks ? { blocks: { id: blocks.id, num: blocks.num, title: blocks.title, projectId: blocks.projectId } } : {}) };
+    });
+  }
+
+  /** The person whose ask this call is about (a browser session, a person's token), or a refusal. */
+  private async askingPerson(token: string): Promise<{ userId: string; principal: string }> {
+    const caller = await this.deps.tokens.verify(token);
+    const userId = caller ? speakingUser(caller) : undefined;
+    if (!caller || !userId) throw new CapabilityError('only the person asked can answer an ask');
+    return { userId, principal: `user:${userId}` };
+  }
+
+  /**
+   * `add_ask`: something a person must do, without pausing — a step outside the
+   * platform ("Add the redirect URI in the Google console"), or a question as a
+   * form. It is a row of their For me until they tick it (or answer it), its
+   * asker withdraws or supersedes it, or its task ends. The same `key` (by
+   * default its title) restates the open ask instead of adding another.
+   */
+  async addAsk(token: string, input: { taskId?: string; title: string; detail?: string; link?: string; steps?: string[];
+    form?: string | Record<string, unknown>; audience?: string[]; blocks?: string; urgency?: Urgency; key?: string; supersedes?: string[] }): Promise<{ ask: AskView; created: boolean; superseded: string[]; asked: string[] }> {
+    const verified = await this.deps.tokens.verify(token);
+    const taskId = verified?.kind === 'agent' && verified.taskId && verified.taskId !== '*' ? input.taskId ?? verified.taskId : input.taskId;
+    if (!taskId) throw new ValidationError('add_ask needs the task that asks (task_id)');
+    const task = await this.deps.store.getTask(taskId);
+    if (!task) throw new NotFoundError(`no task ${taskId}`);
+    const caller = await this.require(token, 'add_ask', { projectId: task.projectId, taskId });
+    const title = String(input.title ?? '').replace(/\s+/g, ' ').trim();
+    if (!title) throw new ValidationError('an ask needs a title: what the person must do, as a short imperative ("Add the redirect URI in Google")');
+    if ([...title].length > ASK_TITLE_MAX + 20)
+      throw new ValidationError(`an ask's title is at most ${ASK_TITLE_MAX} characters, an imperative ("Connect Gmail in #7"); put the rest in detail or steps`);
+    const link = input.link ? String(input.link).trim() : undefined;
+    if (link && !/^https:\/\/\S+$/.test(link) && !link.startsWith('/')) throw new ValidationError('link must be an https:// URL or a path of this console');
+    const steps = (input.steps ?? []).map((step) => String(step).trim()).filter(Boolean);
+    if (steps.length > 12 || steps.some((step) => step.length > 300)) throw new ValidationError('at most 12 steps of 300 characters');
+    let form: string | undefined;
+    if (input.form !== undefined) {
+      form = typeof input.form === 'string' ? input.form.trim().replace(/^```form\s*\n?|```\s*$/g, '').trim() : JSON.stringify(input.form);
+      const verdict = checkForm(form);
+      if (!verdict.ok) throw new ValidationError(`the form: ${'reason' in verdict ? verdict.reason : 'it could not be read'}. Nothing was asked: fix the form and try again.`);
+    }
+    const audience = [...new Set((input.audience?.length ? input.audience : ['@creator']).map((selector) => String(selector).trim()).filter(Boolean))];
+    if (audience.some((selector) => selector.startsWith('avatar:') || selector.startsWith('agent:') || selector.startsWith('task:')))
+      throw new ValidationError('an ask is for people: name people, teams or groups (call an Avatār or agent with notify instead)');
+    const users = await this.deps.store.humanAudience(task.id, audience);
+    if (!users.length) throw new ValidationError(unnamedAudienceError(await this.escalationTargets(task), !!task.parentTaskId));
+    let blocksTaskId: string | undefined;
+    let unblocks: string | undefined;
+    if (input.blocks) {
+      const ref = String(input.blocks).trim();
+      const num = ref.match(/^#?(\d+)$/)?.[1];
+      const blocked = num ? await this.deps.store.getTaskByNum(task.projectId, Number(num)) : await this.deps.store.getTask(ref);
+      if (blocked && (await this.deps.tokens.check(token, 'task:read', { projectId: blocked.projectId, taskId: blocked.id })).ok) blocksTaskId = blocked.id;
+      else unblocks = clipTitle(ref, 120);
+    }
+    const ownAgent = caller.kind === 'agent' && caller.taskId === task.id;
+    const askedBy = ownAgent ? (caller.participant ?? (caller.role && isParticipantKey(caller.role) ? caller.role : MAIN_AGENT))
+      : speakingUser(caller) ? `user:${speakingUser(caller)}` : caller.principal;
+    const action: AskAction = form ? { kind: 'form', form } : { kind: 'step', ...(link ? { link } : {}), ...(steps.length ? { steps } : {}) };
+    const key = (input.key ? String(input.key) : title).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 80) || 'ask';
+    const [request] = await this.deps.store.requestsInTask(task.id, 1);
+    const result = await this.deps.store.addAgentAsk({ taskId: task.id, key, title, ...(input.detail?.trim() ? { detail: input.detail.trim().slice(0, 4000) } : {}),
+      action, askedBy, ...(blocksTaskId ? { blocksTaskId } : {}), ...(unblocks ? { unblocks } : {}), blocking: !!input.blocks,
+      urgency: normalizeUrgency(input.urgency), audience, users, ...(request ? { requestId: request.id } : {}),
+      supersedes: (input.supersedes ?? []).map(String) });
+    // A new ask reaches them as one (push, e-mail by their settings); a restated one does not.
+    const event = { taskId: task.id, type: result.created ? 'ask.added' : 'ask.updated', ts: Date.now(),
+      payload: { askId: result.ask.id, title, users, urgency: result.ask.urgency, superseded: result.superseded } };
+    this.deps.bus?.emit({ ...event, seq: await this.deps.store.appendEvent(event) });
+    return { ask: (await this.askViews([result.ask]))[0]!, created: result.created, superseded: result.superseded, asked: users };
+  }
+
+  /**
+   * Take an ask back: its asker (an agent of its task, or the person who added
+   * it) when it no longer applies, or a person it asks when they will not do
+   * it — the asking agent is told. Holds close by themselves: they are
+   * answered on the task (its Review, its question, its request).
+   */
+  async withdrawAsk(token: string, askId: string, note?: string): Promise<{ ask: AskView }> {
+    const ask = await this.deps.store.getAsk(askId);
+    if (!ask) throw new NotFoundError(`no ask ${askId}`);
+    const caller = await this.deps.tokens.verify(token);
+    if (!caller) throw new CapabilityError('unauthorized');
+    const ownAgent = caller.kind === 'agent' && caller.taskId === ask.taskId;
+    const userId = speakingUser(caller);
+    const recipient = !!userId && (await this.deps.store.askRecipients(ask.id)).includes(userId);
+    if (!ownAgent && !recipient && !(userId && ask.askedBy === `user:${userId}`))
+      throw new CapabilityError(`not yours: only ${ask.taskId}'s agents, the person who added it, or a person it asks may withdraw it`);
+    if (ask.source !== 'agent') throw new ValidationError('this ask is the task\'s own (a Review, a question, a request): answer it on the task, and it closes');
+    if (ask.state !== 'open') return { ask: (await this.askViews([ask]))[0]! };
+    const by = ownAgent ? (caller.participant ?? MAIN_AGENT) : `user:${userId}`;
+    await this.deps.store.closeAsk(ask.id, 'withdrawn', by, note?.trim().slice(0, 500) || (ownAgent ? undefined : 'dismissed'));
+    const event = { taskId: ask.taskId, type: 'ask.closed', ts: Date.now(), payload: { askId: ask.id, state: 'withdrawn', by } };
+    this.deps.bus?.emit({ ...event, seq: await this.deps.store.appendEvent(event) });
+    if (!ownAgent && userId) await this.tellAsker(ask, userId, `Won't do: ${ask.title}${note?.trim() ? `\n\n${note.trim()}` : ''}`);
+    return { ask: (await this.askViews([(await this.deps.store.getAsk(ask.id))!]))[0]! };
+  }
+
+  /**
+   * A person did what an agent asked ("I did it"), or answered its form: the
+   * ask closes, done, by them, and the asking agent hears it as their message.
+   */
+  async completeAsk(token: string, askId: string, input: { answer?: string } = {}): Promise<{ ask: AskView; message?: string }> {
+    const { userId, principal } = await this.askingPerson(token);
+    const ask = await this.deps.store.getAsk(askId);
+    if (!ask || !(await this.deps.store.askRecipients(ask.id)).includes(userId)) throw new NotFoundError(`no ask ${askId} for you`);
+    if (ask.source !== 'agent') throw new ValidationError('this ask is the task\'s own (a Review, a question, a request): answer it on the task, and it closes');
+    const answer = String(input.answer ?? '').trim();
+    if (ask.action.kind === 'form' && !answer) throw new ValidationError('this ask is a form: send its answer');
+    if (answer.length > 20_000) throw new ValidationError('an answer is at most 20000 characters');
+    if (!(await this.deps.store.closeAsk(ask.id, 'done', principal, answer ? clipTitle(answer, 200) : undefined)))
+      return { ask: (await this.askViews([(await this.deps.store.getAsk(ask.id))!]))[0]! };
+    const event = { taskId: ask.taskId, type: 'ask.closed', ts: Date.now(), payload: { askId: ask.id, state: 'done', by: principal } };
+    this.deps.bus?.emit({ ...event, seq: await this.deps.store.appendEvent(event) });
+    const text = answer ? `> ${ask.title}\n\n${answer}` : `Done: ${ask.title}`;
+    const sent = await this.tellAsker(ask, userId, text);
+    return { ask: (await this.askViews([(await this.deps.store.getAsk(ask.id))!]))[0]!, ...(sent ? { message: sent } : {}) };
+  }
+
+  /** Say to the agent that asked, as the person (who may answer an ask even without the right to message the task). */
+  private async tellAsker(ask: Ask, userId: string, text: string): Promise<string | undefined> {
+    const agent = ask.askedBy && !ask.askedBy.includes(':') ? ask.askedBy : MAIN_AGENT;
+    const { token } = await this.deps.tokens.mintPrincipal('system:asks', ['task:conversation:message', 'task:read'], undefined, 5 * 60_000);
+    try {
+      const posted = await this.postTaskMessage(token, ask.taskId, { text, to: [agentSelector(agent)], onBehalfOf: userId });
+      return posted.message?.id;
+    } catch (error) {
+      console.warn(`[asks] could not tell ${ask.taskId} that ${ask.id} closed: ${error instanceof Error ? error.message : String(error)}`);
+      return undefined;
+    } finally {
+      await this.deps.tokens.revoke(token).catch(() => {});
+    }
+  }
+
+  /** What a person is asked to do in an organization (or every one of theirs), most urgent first (For me's rows, the bell). */
+  async listMyAsks(token: string, organizationId?: string): Promise<AskView[]> {
+    const { userId } = await this.askingPerson(token);
+    const organizations = organizationId ? [organizationId] : (await this.deps.store.listOrganizations(userId)).map((o) => o.id);
+    const asks = (await Promise.all(organizations.map((id) => this.deps.store.openAsksFor(userId, id)))).flat();
+    return this.askViews(asks.sort(compareAsks));
+  }
+
+  /** A task's asks: all of them to its own agents, else those that ask the caller. `state`: open (default) or all. */
+  async taskAsks(token: string, taskId: string, state: 'open' | 'all' = 'open'): Promise<AskView[]> {
+    const task = await this.deps.store.getTask(taskId);
+    const caller = await this.require(token, 'get_task', { projectId: task?.projectId, taskId });
+    if (!task) throw new NotFoundError(`no task ${taskId}`);
+    const asks = await this.deps.store.asksOfTask(taskId, { state });
+    const userId = speakingUser(caller);
+    const visible = caller.kind === 'agent' && caller.taskId === taskId ? asks
+      : userId ? (await Promise.all(asks.map(async (ask) => ((await this.deps.store.askRecipients(ask.id)).includes(userId) ? ask : undefined))))
+        .filter((ask): ask is Ask => !!ask) : [];
+    return this.askViews(visible);
+  }
+
+  /** A person's new task is a request of theirs; a task an agent creates is work for the request its task is answering. */
+  private async recordTaskRequest(token: string, task: TaskRecord, text: string): Promise<void> {
+    const caller = await this.deps.tokens.verify(token);
+    if (!caller) return;
+    const project = await this.deps.store.getProject(task.projectId);
+    if (!project?.organizationId) return;
+    if (caller.kind === 'agent' && caller.taskId && caller.taskId !== '*' && caller.taskId !== task.id) {
+      const linked = new Set<string>();
+      // What the creating task is answering now, else what it is itself the work for.
+      const [current] = await this.deps.store.requestsInTask(caller.taskId, 1);
+      const requests = current ? [current] : await this.deps.store.requestsOfTask(caller.taskId);
+      const parentRequests = task.parentTaskId ? new Set((await this.deps.store.requestsOfTask(task.parentTaskId)).map((r) => r.id)) : new Set<string>();
+      for (const request of requests) {
+        // A sub-task of work already listed is part of that work.
+        if (parentRequests.has(request.id) || linked.has(request.id)) continue;
+        await this.deps.store.linkRequestTask(request.id, task.id);
+        linked.add(request.id);
+      }
+      return;
+    }
+    const userId = speakingUser(caller);
+    if (!userId || task.params?.draft || task.parentTaskId || coordinatorSetting(task.params)) return;
+    await this.deps.store.createRequest({ organizationId: project.organizationId, projectId: project.id, userId, taskId: task.id,
+      messageId: 'm0', title: clipTitle(task.title || requestTitle(text)), selfLinked: true, createdAt: task.createdAt ?? Date.now() });
+  }
+
+  /**
+   * A person's message that sets work going: a request. Not an answer to an
+   * ask (checked by the caller), nor a word or two ("ok", "thanks"). Said to
+   * a co-ordinator, it lists the tasks the co-ordinator makes for it; said
+   * to any other task, that task is its work.
+   */
+  private async recordMessageRequest(task: TaskRecord, userId: string, messageId: string, text: string): Promise<void> {
+    if (String(text).trim().split(/\s+/).filter(Boolean).length < 3) return;
+    const project = await this.deps.store.getProject(task.projectId);
+    if (!project?.organizationId) return;
+    await this.deps.store.createRequest({ organizationId: project.organizationId, projectId: project.id, userId, taskId: task.id,
+      messageId, title: requestTitle(text), selfLinked: !coordinatorSetting(task.params), createdAt: Date.now() });
+  }
+
+  /**
+   * `link_request`: an agent says which tasks are the work for a request, splits
+   * a message that asked several things into several requests (a numbered
+   * list), retitles one, gives its one-line outcome, or declines it. Without
+   * `request_id`, the request its task is answering now.
+   */
+  async linkRequest(token: string, input: { requestId?: string; title?: string; taskIds?: string[]; unlinkTaskIds?: string[];
+    split?: Array<{ title: string; taskIds?: string[] }>; outcome?: string; declined?: boolean }): Promise<{ requests: RequestView[] }> {
+    const caller = await this.deps.tokens.verify(token);
+    if (!caller) throw new CapabilityError('unauthorized');
+    const own = caller.kind === 'agent' && caller.taskId && caller.taskId !== '*' ? caller.taskId : undefined;
+    const request = input.requestId ? await this.deps.store.getRequest(input.requestId)
+      : own ? (await this.deps.store.requestsInTask(own, 1))[0] : undefined;
+    if (!request) throw new NotFoundError(input.requestId ? `no request ${input.requestId}` : 'no request in this task yet: a person has not asked it for anything');
+    const userId = speakingUser(caller);
+    const task = await this.deps.store.getTask(request.taskId);
+    if (!task) throw new NotFoundError(`no task ${request.taskId}`);
+    (await this.require(token, 'link_request', { projectId: task.projectId, taskId: task.id }));
+    const linkedToOwn = own ? (await this.deps.store.requestsOfTask(own)).some((r) => r.id === request.id) : false;
+    if (own !== request.taskId && !linkedToOwn && userId !== request.userId)
+      throw new CapabilityError('only the task it was asked in, a task doing its work, or the person who asked may change a request');
+    const checkTask = async (id: string) => {
+      const ref = String(id).trim();
+      const num = ref.match(/^#?(\d+)$/)?.[1];
+      const found = num ? await this.deps.store.getTaskByNum(task.projectId, Number(num)) : await this.deps.store.getTask(ref);
+      if (!found || !(await this.deps.tokens.check(token, 'task:read', { projectId: found.projectId, taskId: found.id })).ok)
+        throw new NotFoundError(`no task ${ref} you can read`);
+      return found.id;
+    };
+    const touched: WorkRequest[] = [request];
+    if (input.split?.length) {
+      if (input.split.length > 12) throw new ValidationError('split into at most 12 requests');
+      const parts = await this.deps.store.requestsOfMessage(request.taskId, request.messageId);
+      let next = Math.max(...parts.map((p) => p.part)) + 1;
+      for (const [index, part] of input.split.entries()) {
+        const title = clipTitle(String(part.title ?? ''));
+        if (!title) throw new ValidationError('each part needs a title');
+        const target = index === 0 ? (await this.deps.store.updateRequest(request.id, { title }))!
+          : await this.deps.store.createRequest({ organizationId: request.organizationId, projectId: request.projectId, userId: request.userId,
+            taskId: request.taskId, messageId: request.messageId, part: next++, title, createdAt: request.createdAt });
+        for (const id of part.taskIds ?? []) {
+          const linked = await checkTask(id);
+          for (const other of parts) if (other.id !== target.id) await this.deps.store.unlinkRequestTask(other.id, linked);
+          await this.deps.store.linkRequestTask(target.id, linked);
+        }
+        if (index) touched.push(target);
+      }
+    }
+    for (const id of input.taskIds ?? []) await this.deps.store.linkRequestTask(request.id, await checkTask(id));
+    for (const id of input.unlinkTaskIds ?? []) await this.deps.store.unlinkRequestTask(request.id, await checkTask(id));
+    if (input.title !== undefined || input.outcome !== undefined || input.declined !== undefined) {
+      const title = input.title !== undefined ? clipTitle(String(input.title)) : undefined;
+      if (input.title !== undefined && !title) throw new ValidationError('a request needs a title');
+      await this.deps.store.updateRequest(request.id, { ...(title ? { title } : {}),
+        ...(input.outcome !== undefined ? { outcome: clipTitle(String(input.outcome), 160) || null } : {}),
+        ...(input.declined !== undefined ? { declined: !!input.declined } : {}) });
+    }
+    return { requests: await this.requestViews(request.userId, await Promise.all(touched.map(async (r) => {
+      const fresh = (await this.deps.store.getRequest(r.id))!;
+      const [withTasks] = (await this.deps.store.requestsFor(fresh.userId, fresh.organizationId, 500)).filter((x) => x.id === fresh.id);
+      return withTasks ?? { ...fresh, taskIds: [] };
+    }))) };
+  }
+
+  /** What a person asked for in an organization, newest first, each with its tasks and rolled-up status (Requested). */
+  async listMyRequests(token: string, organizationId: string, opts: { limit?: number; projectId?: string } = {}): Promise<RequestView[]> {
+    const { userId } = await this.askingPerson(token);
+    let requests = await this.deps.store.requestsFor(userId, organizationId, opts.limit ?? 100);
+    if (opts.projectId) requests = requests.filter((r) => r.projectId === opts.projectId);
+    return this.requestViews(userId, requests);
+  }
+
+  private async requestViews(userId: string, requests: Array<WorkRequest & { taskIds: string[] }>): Promise<RequestView[]> {
+    const headers = await this.deps.store.taskHeaders([...new Set(requests.flatMap((r) => [r.taskId, ...r.taskIds]))]);
+    const conversations = new Map<string, Message[]>();
+    const messagesOf = async (taskId: string) => {
+      if (!conversations.has(taskId)) conversations.set(taskId, (await this.deps.store.getTask(taskId))?.lastView?.messages ?? []);
+      return conversations.get(taskId)!;
+    };
+    const lastWord = async (taskId: string, after = 0) => {
+      const said = (await messagesOf(taskId)).filter((m) => m.role === 'agent' && (m.ts ?? 0) > after && String(m.text ?? '').trim());
+      return said.at(-1)?.text;
+    };
+    const out: RequestView[] = [];
+    for (const request of requests) {
+      const tasks = request.taskIds.map((id) => headers.get(id)).filter((t): t is NonNullable<typeof t> => !!t);
+      const asks = await this.deps.store.openAsksForRequest(userId, request.id, request.taskIds);
+      const answeredBy = !tasks.length ? await lastWord(request.taskId, request.createdAt) : undefined;
+      const status: RequestStatus = rollUpRequest({ ...(request.declined ? { declined: true } : {}),
+        tasks: tasks.map((t) => ({ status: t.status, stage: t.stage })), openAsks: asks.length, answered: !!answeredBy });
+      let outcome = request.outcome;
+      if (!outcome && status === 'done') {
+        const done = tasks.filter((t) => t.status === 'done');
+        const word = answeredBy ?? (done.length === 1 ? await lastWord(done[0]!.id) : undefined);
+        outcome = word ? firstSentence(word, 120) : done.length > 1 ? `${done.length} tasks done` : undefined;
+      }
+      const target = headers.get(request.taskId);
+      out.push({ ...request, status, ...(outcome ? { outcome } : {}),
+        ...(target ? { target: { id: target.id, num: target.num, title: target.title, projectId: target.projectId } } : {}),
+        tasks: tasks.map((t) => ({ id: t.id, num: t.num, title: t.title, projectId: t.projectId,
+          ...(t.status ? { status: t.status } : {}), ...(t.stage ? { stage: t.stage } : {}) })),
+        asks: asks.map((ask) => ({ id: ask.id, title: ask.title, taskId: ask.taskId })) });
+    }
+    return out;
+  }
+
   /** The agents a task lists, its main agent first. */
   private taskAgentKeys(task: TaskRecord): string[] {
     return [...new Set([MAIN_AGENT, ...(task.lastView?.participants ?? []).map((participant) => participant.key)])];
@@ -7732,7 +8165,10 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     const sender = (await this.deps.tokens.verify(token));
     if (!sender) throw new CapabilityError('who sends this message is unknown');
     if (input.files?.length) (await this.validatePromptFiles(task.projectId, input.files));
-    return this.keepMessage(taskId, input, sender.principal, await this.speaker(sender));
+    const kept = await this.keepMessage(taskId, input, sender.principal, await this.speaker(sender));
+    const requester = speakingUser(sender);
+    if (requester) await this.recordMessageRequest(task, requester, kept.id, input.text).catch(() => {});
+    return kept;
   }
 
   /**
@@ -7995,7 +8431,14 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     if (signal === SIG.followUp) {
       const message: Message = { id: `u${randomUUID()}`, role: 'user', text: text ?? '', ts: Date.now(),
         ...(images?.length ? { images } : {}), ...(files?.length ? { files } : {}), ...addressed };
-      return this.sendOrQueueFollowUp(scopedTask, role, message, caller, receivedAt);
+      // What a person says to set work going is a request (Requested); an
+      // answer to something the task asked them is not. Read before sending:
+      // the answer is what closes the ask.
+      const requester = addressed?.role === 'agent' ? undefined : speakingUser(caller);
+      const answering = requester ? await this.deps.store.hasOpenAskOn(requester, scopedTask.id) : true;
+      const sent = await this.sendOrQueueFollowUp(scopedTask, role, message, caller, receivedAt);
+      if (requester && !answering && sent) await this.recordMessageRequest(scopedTask, requester, sent.id, text ?? '');
+      return sent;
     }
     const heldView = scopedTask?.lastView;
     // The same decision again, before the workflow has acted on the first one
@@ -10304,3 +10747,10 @@ export type WebhookView = IncomingWebhook & { linked?: Array<LinkedPerson & { na
 /** A person's linked chat account, with the bot it was made with. */
 export type ChatLinkView = Omit<ChatLink, 'hookId' | 'projectId' | 'organizationId'> & { bot: { id: string; name: string; username?: string } };
 
+
+type TaskBrief = { id: string; num?: number; title: string; projectId: string; status?: string; stage?: string };
+/** An ask as the API serves it: its task, and the task it holds up. */
+export type AskView = Ask & { task?: TaskBrief; blocks?: TaskBrief };
+/** A request as the API serves it (the Requested view). */
+export type RequestView = WorkRequest & { taskIds: string[]; status: RequestStatus; target?: TaskBrief; tasks: TaskBrief[];
+  asks: Array<{ id: string; title: string; taskId: string }> };

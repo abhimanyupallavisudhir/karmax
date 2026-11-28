@@ -5360,13 +5360,17 @@ async function loadInbox() {
   // The inbox belongs to the signed-in person, independent of the current route.
   // Keep organization-scoped requests so each inbox retains its authorization check.
   // Publish the complete snapshot together; a failed request preserves the old one.
-  const inboxes = await Promise.all(S.organizations.map((organization) =>
-    api(`/api/inbox?organizationId=${encodeURIComponent(organization.id)}`)));
+  // With it, the asks: what the bell counts (wiki features/asks-and-requests).
+  const [inboxes, asks] = await Promise.all([
+    Promise.all(S.organizations.map((organization) => api(`/api/inbox?organizationId=${encodeURIComponent(organization.id)}`))),
+    api('/api/asks').catch(() => []),
+  ]);
   if (S.inboxLoadEpoch !== epoch) return;
   const seen = S.announcedInbox;
   const before = S.inboxState;
   S.inbox = inboxes.flat();
-  S.inboxState = inboxState(S.inbox);
+  S.asks = Array.isArray(asks) ? asks : [];
+  S.inboxState = `${inboxState(S.inbox)} ${S.asks.map((ask) => ask.id).sort().join(' ')}`;
   S.announcedInbox = new Map(S.inbox.map((item) => [item.id, urgencyRank(item.urgency)]));
   // What arrives about the task in front of the person is read as it arrives,
   // and is not announced to someone already looking at it.
@@ -5396,7 +5400,7 @@ function inboxEventChanges(ev) {
   if (ev.type === 'view.updated') return ['done', 'failed', 'cancelled'].includes(ev.payload?.status)
     || ['human', 'confirm', 'responder'].includes(ev.payload?.waitingFor)
     || (S.inbox || []).some(item => item.taskId === ev.taskId);
-  return ev.type.includes('escalat')
+  return ev.type.includes('escalat') || ev.type.startsWith('ask.')
     || /(^|-)review-requested$/.test(ev.type.replace(/[._]/g, '-'))
     || ['task.responsibility-changed', 'task.assigned', 'task.mentioned',
       'credential.approval-requested', 'credential.approval-resolved', 'credential.approval-dismissed',
@@ -5627,7 +5631,7 @@ async function runSearch() {
   const scopeOf = () => (S.tab === 'inbox' ? 'all' : S.tab === 'home' ? `org:${S.organizationId}` : S.projectId);
   const scope = scopeOf();
   if (S.tab === 'home' ? !organizationId : S.tab !== 'inbox' && !projectId) return false;
-  const store = taskStoreForQuery();
+  const store = taskStoreForQuery() || requestedForQuery();
   if (store) { S.searchPending = false; S.searchFailed = false; return store; }
   const isCurrent = () => scopeOf() === scope;
   const q = effectiveQuery(S.search); // adds the default -is:folded unless overridden
@@ -6365,7 +6369,7 @@ function consolePageTitle() {
 }
 function syncDocumentTitle() {
   if (!$('#main')) return; // public pages and sign-in set their own
-  const unread = inboxUnreadCount();
+  const unread = bellCount();
   const title = [...consolePageTitle(), siteName()].filter(Boolean).join(' · ');
   document.title = unread ? `(${unread}) ${title}` : title;
 }
@@ -6925,7 +6929,7 @@ function railProjectRows(projectScoped) {
 // rail repaints when it lands. Coalesced: inbox and list refreshes come in bursts.
 function forMeCountHtml(projectId) {
   const n = S.forMeCounts?.organizationId === S.organizationId ? S.forMeCounts.counts[projectId] : 0;
-  return n ? `<span class="count" title="${n} ${n === 1 ? 'task' : 'tasks'} for you">${n > 99 ? '99+' : n}</span>` : '';
+  return n ? `<span class="count" title="${n} for you to do">${n > 99 ? '99+' : n}</span>` : '';
 }
 let forMeCountTimer = null;
 function refreshForMeCounts(delay = 300) {
@@ -7398,6 +7402,7 @@ function viewIdForQuery(q) {
   const s = normalizeQuery(q);
   if (!s) return null;
   if (isStoreQuery(s)) return STORE_VIEW;
+  if (isRequestedQuery(s)) return REQUESTED_VIEW;
   if (s === normalizeQuery(ACTIVE_VIEW_QUERY)) return ACTIVE_VIEW;
   if (s === normalizeQuery(DEFAULT_LIST_QUERY)) return FOR_ME_VIEW;
   return BUILTIN_VIEWS.find((v) => normalizeQuery(v.query) === s)?.id
@@ -7425,6 +7430,7 @@ async function loadOrgViews(organizationId = S.organizationId) {
 function listViewChips(tab = S.tab) {
   return [
     { id: FOR_ME_VIEW, name: 'For me', query: DEFAULT_LIST_QUERY },
+    { id: REQUESTED_VIEW, name: 'Requested', query: REQUESTED_VIEW_QUERY },
     { id: ACTIVE_VIEW, name: 'Active', query: ACTIVE_VIEW_QUERY },
     ...BUILTIN_VIEWS,
     ...(tab === 'inbox' ? [] : [{ id: STORE_VIEW, name: 'Task store', query: STORE_VIEW_QUERY }]),
@@ -7441,12 +7447,13 @@ function listViewChips(tab = S.tab) {
 function viewsBar() {
   const exact = viewIdForQuery(S.search);
   const active = exact || queryView(S.search)?.id;
-  const title = { [FOR_ME_VIEW]: 'Waiting on you: reviews, questions, approvals, mentions — and your drafts',
+  const title = { [FOR_ME_VIEW]: 'What you need to do: reviews, questions, approvals, steps agents asked of you — one row each',
+    [REQUESTED_VIEW]: 'What you asked for, and what became of it',
     [STORE_VIEW]: 'Ready-made tasks: run one now, or install one that runs itself' };
   const chips = listViewChips().map((v, i) => {
     const label = `${v.icon ? esc(v.icon) + ' ' : ''}${esc(v.name)}${v.saved ? `<span class="view-x" data-delview="${esc(v.id)}" title="Delete view">✕</span>` : ''}`;
     const tip = title[v.id] || (v.saved ? '' : v.query);
-    return `<a class="view-chip${BUILTIN_VIEWS.includes(v) || v.id === STORE_VIEW ? ' builtin' : ''}${active === v.id ? ' active' : ''}" data-view="${esc(v.id)}" href="${esc(listQueryRoute(v.query))}"${tip ? ` title="${esc(tip)}"` : ''}${i < 9 ? ` data-shortcut="view.${i + 1}"` : ''}>${label}</a>`;
+    return `<a class="view-chip${BUILTIN_VIEWS.includes(v) || v.id === STORE_VIEW || v.id === REQUESTED_VIEW ? ' builtin' : ''}${active === v.id ? ' active' : ''}" data-view="${esc(v.id)}" href="${esc(listQueryRoute(v.query))}"${tip ? ` title="${esc(tip)}"` : ''}${i < 9 ? ` data-shortcut="view.${i + 1}"` : ''}>${label}</a>`;
   }).join('');
   // Saving is offered once the query is not already a view.
   const save = canSaveViews() && S.search.trim() && !exact
@@ -7458,6 +7465,7 @@ function viewsBar() {
 function viewQuery(id) {
   if (id === ACTIVE_VIEW) return ACTIVE_VIEW_QUERY;
   if (id === STORE_VIEW) return STORE_VIEW_QUERY;
+  if (id === REQUESTED_VIEW) return REQUESTED_VIEW_QUERY;
   if (id === FOR_ME_VIEW) return DEFAULT_LIST_QUERY;
   const builtin = BUILTIN_VIEWS.find((x) => x.id === id);
   if (builtin) return builtin.query;
@@ -7581,16 +7589,23 @@ function tasksView() {
     ? r.tasks
     : preview ? S.tasks.filter((t) => taskMatches(t, S.search) && !t.params?.archived && !nestedRun(t) && !t.parentTaskId)
       .slice().sort(byLastUpdate) : [];
-  const row = (t, opts = {}) => taskRow(t, { ...opts, ...(across ? { showTags: false, project: true } : {}) });
+  // For me's rows are asks: a task asking several things is several rows.
+  const row = (t, opts = {}) => {
+    const asks = rowAsksOf(t);
+    const options = { ...opts, ...(across ? { showTags: false, project: true } : {}) };
+    return asks.length && !t.params?.archived ? asks.map((ask) => askRowHtml(t, ask, options)).join('') : taskRow(t, options);
+  };
   const groups = r && r.groups ? r.groups : null;
-  const count = flat.length;
   const notices = inboxNoticesHtml();
   const store = isStoreQuery(S.search);
+  const requested = isRequestedQuery(S.search);
   let body;
   // Rows sit on one surface, ruled between (`.task-list`): a list, not a stack of cards.
   const list = (rows) => (rows ? `<div class="task-list">${rows}</div>` : '');
   if (store) {
     body = storeViewHtml();
+  } else if (requested) {
+    body = requestedViewHtml();
   } else if (groups) {
     body = r.hierarchical
       ? [
@@ -7635,7 +7650,7 @@ function tasksView() {
         <span class="search-ic">⌕</span>
         <input id="task-search" class="task-search" data-shortcut="nav.search" spellcheck="false" autocomplete="off" value="${esc(boxText)}"
           placeholder="Search tasks" aria-label="Search and filter tasks" />
-        ${S.searchPending ? '<span class="search-pending" role="status">Searching…</span>' : store ? '' : `<span class="search-count">${count} task${count === 1 ? '' : 's'}</span>`}
+        ${S.searchPending ? '<span class="search-pending" role="status">Searching…</span>' : store ? '' : `<span class="search-count">${listCountText(flat, requested)}</span>`}
         ${policyTip('Type words to search, or filters: status:active  -tag:bug  priority:>=2  group:stage  sort:updated-desc')}
         ${boxText ? `<button class="search-x" id="q-clear" title="Clear (Esc)">✕</button>` : ''}
       </div>
@@ -8275,8 +8290,8 @@ function rowQuickQuestion(t) {
   const before = String(text).slice(0, blocks.at(-1).index).trim().split('\n').filter(Boolean).at(-1) || '';
   return { field, question: field.label || before.replace(/[*_`#>]/g, '').trim() };
 }
-function rowAskHtml(t) {
-  const kind = rowOwnAsk(t);
+function rowAskHtml(t, only) {
+  const kind = only ? 'approval-requested' : rowOwnAsk(t);
   if (kind === 'escalated') {
     const quick = rowQuickQuestion(t);
     if (!quick) return '';
@@ -8288,7 +8303,9 @@ function rowAskHtml(t) {
   }
   if (kind !== 'approval-requested') return '';
   const loaded = rowDecisions.get(t.id);
-  if (!loaded) return `<div class="row-ask" data-row-decisions="${esc(t.id)}" data-loading></div>`;
+  // An ask's row (For me) answers its one request; a task's row, all of them.
+  const onlyAttr = only ? ` data-only="${esc(only)}"` : '';
+  if (!loaded) return `<div class="row-ask" data-row-decisions="${esc(t.id)}"${onlyAttr} data-loading></div>`;
   const stale = loaded.key !== rowDecisionKey(t);
   const signedIn = typeof S.user === 'string' ? S.user : S.user?.id;
   const pending = (list) => (list || []).filter((request) => request.status === 'pending' && !request.dismissed && !rowAnswered.has(request.id));
@@ -8323,16 +8340,16 @@ function rowAskHtml(t) {
     ...pending(loaded.repository).filter((request) => request.recipients?.includes(signedIn)).map((request) => `<div class="row-decision" data-raccess="${esc(request.id)}">
       <span class="row-ask-q">Give <span class="mono">${esc(request.login)}</span> access to <span class="mono">${esc(request.slug)}</span>?</span>
       <span class="row-ask-actions"><button type="button" class="btn sm primary" data-raccess-act="approve">Give access</button><button type="button" class="btn sm" data-raccess-act="deny">Deny</button></span></div>`),
-  ];
+  ].filter((html) => !only || html.includes(`="${esc(only)}"`));
   // Out of date and with nothing to show, it still holds its place: the reload
   // it asks for may bring a new ask (#955: the row's next request never showed).
-  if (!decisions.length) return stale ? `<div class="row-ask" data-row-decisions="${esc(t.id)}" data-stale></div>` : '';
+  if (!decisions.length) return stale ? `<div class="row-ask" data-row-decisions="${esc(t.id)}"${onlyAttr} data-stale></div>` : '';
   // An answer on its way keeps its buttons pressed through a repaint.
   const shown = decisions.slice(0, 2).map((html) => {
     const id = html.match(/data-(?:vreq|preq|areq|raccess)="([^"]*)"/)?.[1];
     return id && rowAnswering.has(id) ? html.replace(/<button /g, '<button disabled ') : html;
   });
-  return `<div class="row-ask" data-row-decisions="${esc(t.id)}"${stale ? ' data-stale' : ''}>${shown.join('')}${decisions.length > 2 ? `<span class="task-sub">${decisions.length - 2} more — open the task</span>` : ''}</div>`;
+  return `<div class="row-ask" data-row-decisions="${esc(t.id)}"${onlyAttr}${stale ? ' data-stale' : ''}>${shown.join('')}${decisions.length > 2 ? `<span class="task-sub">${decisions.length - 2} more — open the task</span>` : ''}</div>`;
 }
 async function loadRowDecisions(t) {
   const key = rowDecisionKey(t);
@@ -8366,19 +8383,21 @@ function wireRowAsks(root = $('#main')) {
   // Show a row's asks as they are now: its box, re-drawn only when that changes
   // anything, and never under a press (the repaint after it will).
   const redraw = (id) => {
-    const live = root.querySelector(`[data-row-decisions="${CSS.escape(id)}"]`);
     const t = taskOf(id);
-    if (!live || !t) return;
+    const boxes = [...root.querySelectorAll(`[data-row-decisions="${CSS.escape(id)}"]`)];
+    if (!boxes.length || !t) return;
     if (mainPointerDown) { bgRenderQueued = true; return; }
-    const html = rowAskHtml(t) || '';
-    const next = document.createElement('template');
-    next.innerHTML = html;
-    const box = next.content.firstElementChild;
-    if (box && !box.hasAttribute('data-loading') && live.innerHTML === box.innerHTML) {
-      live.toggleAttribute('data-stale', box.hasAttribute('data-stale'));
-      live.removeAttribute('data-loading');
-    } else {
-      live.outerHTML = html;
+    for (const live of boxes) {
+      const html = rowAskHtml(t, live.dataset.only) || '';
+      const next = document.createElement('template');
+      next.innerHTML = html;
+      const box = next.content.firstElementChild;
+      if (box && !box.hasAttribute('data-loading') && live.innerHTML === box.innerHTML) {
+        live.toggleAttribute('data-stale', box.hasAttribute('data-stale'));
+        live.removeAttribute('data-loading');
+      } else {
+        live.outerHTML = html;
+      }
     }
     wireRowAsks(root);
   };
@@ -8442,6 +8461,264 @@ function wireRowAsks(root = $('#main')) {
         toast(plainError(error), true);
       } finally { finishActionFeedback(feedback, ok); }
     }));
+  });
+}
+
+// ── asks: For me's rows (wiki features/asks-and-requests) ─────────────────────
+// For me lists asks — one thing to do each — not tasks: a task that owes you
+// three things is three rows, each labelled with its project and task and
+// answered in place where it can be (a decision, a quick answer, a reply, Retry,
+// "Done" for a step outside tavya). The search attaches the asks to their rows
+// (`asks`); a row of For me without one (an unread mention, a draft) stays a
+// task row.
+const ASK_CHIPS = {
+  review: ['Review', 'Its work waits for your review: open it'],
+  input: ['Question', 'Its agent asks you this'],
+  error: ['Stopped', 'It stopped: retry it, or open it to see why'],
+  access: ['Access', 'It needs an authorization you can grant'],
+  merge: ['Merge', 'It waits for you to merge'],
+  approval: ['Approval', 'Its agent asks for this'],
+  credential: ['Sign-in', 'Its agent asks to use a saved sign-in'],
+  repository: ['Access', 'Access to a repository it must open a pull request on'],
+  connection: ['App', 'Its agent needs an app account'],
+  assigned: ['Assigned', 'Assigned to you'],
+  agent: ['To do', 'Its agent asks you to do this; it hears when you tick it'],
+};
+function rowAsksOf(t) { return S.searchResult?.asks?.[t.id] || []; }
+function askWhen(ask, now = Date.now()) {
+  const full = new Date(ask.createdAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  return `<time class="row-when" datetime="${new Date(ask.createdAt).toISOString()}" title="Asked ${esc(full)}">${esc(fmtWhen(ask.createdAt, now))}</time>`;
+}
+function askForm(ask) {
+  if (ask.action?.kind !== 'form' || !ask.action.form) return null;
+  return KarmaxMarkdown.parseForm(ask.action.form).form || null;
+}
+// The buttons at the row's end: what answering it takes, in one click where it can.
+function askActionsHtml(t, ask) {
+  const kind = ask.action?.kind;
+  if (kind === 'retry') return `<button type="button" class="btn sm" data-ask-retry="${esc(t.id)}">Retry</button>`;
+  if (ask.source !== 'agent') return '';
+  const link = ask.action?.link;
+  const external = link?.startsWith('https://');
+  const open = link ? `<a class="btn sm" href="${esc(link)}"${external ? ' target="_blank" rel="noopener"' : ' data-spa'} title="${esc(link)}">Open${external ? ' ↗' : ''}</a>` : '';
+  const form = askForm(ask);
+  const main = form ? (form.quick ? '' : `<button type="button" class="btn sm primary" data-ask-answer="${esc(ask.id)}">Answer</button>`)
+    : `<button type="button" class="btn sm primary" data-ask-done="${esc(ask.id)}" title="I did it — tell the agent">Done</button>`;
+  return `${open}${main}<button type="button" class="icon-btn" data-ask-dismiss="${esc(ask.id)}" title="Won’t do — tell the agent" aria-label="Won’t do">${ICON.close}</button>`;
+}
+// What answers it below the row: its one decision, a quick answer, a reply, its steps or its form.
+function askAnswerHtml(t, ask) {
+  const kind = ask.action?.kind;
+  if ((kind === 'decide' || kind === 'connect') && ask.action.requestId) return rowAskHtml(t, ask.action.requestId);
+  if (ask.source === 'input') {
+    const quick = rowQuickQuestion(t);
+    if (quick) return `<div class="row-ask" data-row-quick="${esc(t.id)}"><span class="row-ask-actions">${quick.field.options.map((option) =>
+      `<button type="button" class="btn sm" data-row-answer="${esc(option.value)}"${option.hint ? ` title="${esc(option.hint)}"` : ''}>${esc(option.label)}</button>`).join('')}</span></div>`;
+    if (kind === 'form') return `<div class="row-ask"><a class="btn sm" data-spa href="${esc(taskUrl(t.id, t))}">Answer</a></div>`;
+    return `<form class="row-ask ask-reply" data-ask-reply="${esc(t.id)}"><input type="text" name="reply" placeholder="Reply…" aria-label="Reply to ${esc(t.title)}" autocomplete="off"><button type="submit" class="btn sm">Send</button></form>`;
+  }
+  if (ask.source !== 'agent') return '';
+  const steps = ask.action?.steps?.length ? `<ol class="ask-steps">${ask.action.steps.map((step) => `<li>${esc(step)}</li>`).join('')}</ol>` : '';
+  const form = askForm(ask);
+  const formHtml = !form ? '' : form.quick
+    ? `<div class="row-ask" data-ask-form="${esc(ask.id)}">${KarmaxMarkdown.renderForm({ ...form, title: undefined, fields: [{ ...form.fields[0], label: '' }] }, { key: `ask-${ask.id}`, live: true })}</div>`
+    : `<div class="row-ask" data-ask-form="${esc(ask.id)}" hidden>${KarmaxMarkdown.renderForm(form, { key: `ask-${ask.id}`, live: true })}</div>`;
+  return steps || formHtml ? `${steps ? `<div class="row-ask">${steps}</div>` : ''}${formHtml}` : '';
+}
+function askRowHtml(t, ask, { project = false } = {}) {
+  const [label, tip] = ask.source === 'agent' && ask.action?.kind === 'form' ? ASK_CHIPS.input : ASK_CHIPS[ask.source] || ASK_CHIPS.agent;
+  const where = project ? projectLabel(t) : '';
+  const blocks = ask.blocks
+    ? `<a class="ask-blocks" data-spa href="${esc(taskUrl(ask.blocks.id, ask.blocks))}" title="Holds up ${esc(numberedTaskTitle(ask.blocks))}">→ ${ask.blocks.num != null ? `#${ask.blocks.num}` : esc(ask.blocks.title)}</a>`
+    : ask.unblocks ? `<span class="ask-blocks" title="Holds up">→ ${esc(ask.unblocks)}</span>` : '';
+  const urgent = ask.urgency === 'high' || ask.urgency === 'critical';
+  return `
+    <div class="task-row ask-row${urgent ? ` urgent ${esc(ask.urgency)}` : ''}${taskHasUnreadAsk(t.id) ? ' unread' : ''}" data-id="${esc(t.id)}" data-ask="${esc(ask.id)}" tabindex="0" role="group" aria-label="${esc(ask.title)}">
+      ${statusHtml('', 'human', { className: 'task-lead', ...(urgent ? { title: ask.urgency === 'critical' ? 'Critical' : 'Urgent' } : {}) })}
+      <div class="task-main">
+        <div class="task-title"${ask.detail ? ` title="${esc(String(ask.detail).slice(0, 600))}"` : ''}>${esc(ask.title)}</div>
+        <div class="task-sub">${where}<span class="ask-from" title="${esc(`Asked by ${numberedTaskTitle(t)}`)}">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)}</span>${blocks}</div>
+      </div>
+      <div class="task-state">${statusHtml(label, 'human', { title: tip, className: `attention askkind-${esc(ask.source)}` })}</div>
+      <div class="task-right">${askActionsHtml(t, ask)}${askWhen(ask)}</div>
+      ${askAnswerHtml(t, ask)}
+    </div>`;
+}
+// What the search box says it found: requests, For me's rows, or tasks.
+function listCountText(flat, requested) {
+  if (requested) {
+    const n = S.requested?.scope === requestsScope() ? S.requested.rows.length : 0;
+    return `${n} request${n === 1 ? '' : 's'}`;
+  }
+  if (S.searchResult?.asks) {
+    const n = forMeRowCount(flat);
+    return `${n} for you`;
+  }
+  return `${flat.length} task${flat.length === 1 ? '' : 's'}`;
+}
+// For me's rows count: each ask is one, a row without one (a mention, a draft) one.
+function forMeRowCount(tasks) {
+  return (tasks || []).reduce((n, t) => n + (rowAsksOf(t).length || 1), 0);
+}
+// Act on an ask from its row: tick it, decline it, answer its form, reply, retry.
+function wireAskRows(root = $('#main')) {
+  if (!root) return;
+  const done = async () => { await Promise.all([loadInbox().catch(() => {}), refreshTasks()]); if (isCrossProjectList()) scheduleHomeRefresh(); };
+  const act = (button, run, message) => button.addEventListener('click', async (ev) => {
+    ev.preventDefault(); ev.stopPropagation();
+    if (button.disabled) return;
+    button.disabled = true;
+    const feedback = beginActionFeedback(button);
+    let ok = false;
+    try { await run(); ok = true; if (message) toast(message); await done(); }
+    catch (error) { button.disabled = false; toast(plainError(error), true); }
+    finally { finishActionFeedback(feedback, ok); }
+  });
+  root.querySelectorAll('[data-ask-done]:not([data-wired])').forEach((button) => {
+    button.dataset.wired = '1';
+    act(button, () => api(`/api/asks/${encodeURIComponent(button.dataset.askDone)}/done`, { method: 'POST', body: '{}' }), 'Done — the agent is told');
+  });
+  root.querySelectorAll('[data-ask-dismiss]:not([data-wired])').forEach((button) => {
+    button.dataset.wired = '1';
+    act(button, () => api(`/api/asks/${encodeURIComponent(button.dataset.askDismiss)}/withdraw`, { method: 'POST', body: '{}' }), 'Dismissed — the agent is told');
+  });
+  root.querySelectorAll('[data-ask-retry]:not([data-wired])').forEach((button) => {
+    button.dataset.wired = '1';
+    act(button, () => api(`/api/tasks/${encodeURIComponent(button.dataset.askRetry)}/signal`, { method: 'POST', body: JSON.stringify({ signal: 'retry' }) }), 'Retrying');
+  });
+  root.querySelectorAll('[data-ask-answer]:not([data-wired])').forEach((button) => {
+    button.dataset.wired = '1';
+    button.addEventListener('click', (ev) => {
+      ev.preventDefault(); ev.stopPropagation();
+      const box = root.querySelector(`[data-ask-form="${CSS.escape(button.dataset.askAnswer)}"]`);
+      if (box) { box.hidden = !box.hidden; if (!box.hidden) box.querySelector('input, textarea, select, button')?.focus(); }
+    });
+  });
+  root.querySelectorAll('[data-ask-form] form.ask-form:not([data-wired])').forEach((formEl) => {
+    formEl.dataset.wired = '1';
+    const askId = formEl.closest('[data-ask-form]').dataset.askForm;
+    const ask = Object.values(S.searchResult?.asks || {}).flat().find((candidate) => candidate.id === askId);
+    const form = ask && askForm(ask);
+    if (!form) return;
+    formEl.addEventListener('click', (ev) => ev.stopPropagation());
+    formEl.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      if (formEl.getAttribute('aria-busy') === 'true' || !formEl.reportValidity()) return;
+      const values = messageFormValues(formEl, form, ev.submitter);
+      const target = form.save ? settingsTarget(form.save) : null;
+      formEl.setAttribute('aria-busy', 'true');
+      formEl.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+      const feedback = beginActionFeedback(ev.submitter || formEl.querySelector('button'));
+      let ok = false;
+      try {
+        if (form.save) await api('/api/message-forms/save', { method: 'POST', body: JSON.stringify({ form: form.source || ask.action.form, values }) });
+        await api(`/api/asks/${encodeURIComponent(askId)}/done`, { method: 'POST', body: JSON.stringify({ answer: messageFormAnswer({ ...form, quote: '' }, values, target) }) });
+        ok = true;
+        toast(form.save ? 'Saved — the agent is told' : 'Sent');
+        await done();
+      } catch (error) {
+        formEl.removeAttribute('aria-busy');
+        formEl.querySelectorAll('button').forEach((b) => { b.disabled = false; });
+        toast(plainError(error), true);
+      } finally { finishActionFeedback(feedback, ok); }
+    });
+  });
+  root.querySelectorAll('form[data-ask-reply]:not([data-wired])').forEach((formEl) => {
+    formEl.dataset.wired = '1';
+    formEl.addEventListener('click', (ev) => ev.stopPropagation());
+    formEl.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const input = formEl.querySelector('input');
+      const text = input.value.trim();
+      if (!text) return input.focus();
+      const taskId = formEl.dataset.askReply;
+      const t = (S.searchResult?.tasks || []).find((row) => row.id === taskId) || taskRecord(taskId);
+      const button = formEl.querySelector('button');
+      button.disabled = true;
+      const feedback = beginActionFeedback(button);
+      let ok = false;
+      try {
+        await postReply({ taskId, participants: t?.lastView?.participants }, 'do', { text, to: ['agent:do'] });
+        ok = true;
+        input.value = '';
+        toast(`Sent to #${t?.num ?? ''}`);
+        await done();
+      } catch (error) { button.disabled = false; toast(plainError(error), true); }
+      finally { finishActionFeedback(feedback, ok); }
+    });
+  });
+}
+
+// ── Requested: what you asked for ────────────────────────────────────────────
+// A view chip beside For me: every message of yours that set work going (a new
+// task, a follow-up, an Ask, a message to a CEO), the tasks it became with their
+// live status, and its status rolled up. The console answers `requested:me`
+// itself, as it does the Task store's `is:store`.
+const REQUESTED_VIEW = '__requested__';
+const REQUESTED_VIEW_QUERY = 'requested:me';
+function isRequestedQuery(q) { return /(^|\s)requested:me(\s|$)/i.test(q || ''); }
+const REQUEST_STATUS = {
+  'in-progress': ['In progress', 'working', 'Its work is under way'],
+  'needs-you': ['Needs you', 'human', 'Something in it waits on you'],
+  'in-review': ['In review', 'waiting', 'Its work waits for review'],
+  done: ['Done', 'done', 'Done'],
+  declined: ['Declined', 'stopped', 'Not done: declined or cancelled'],
+};
+function requestsScope() {
+  return S.tab === 'inbox' ? 'all' : S.tab === 'home' ? `org:${S.organizationId}` : `project:${S.projectId}`;
+}
+async function loadRequests() {
+  const scope = requestsScope();
+  const organizations = S.tab === 'inbox' ? (S.organizations || []).map((o) => o.id)
+    : [S.tab === 'home' ? S.organizationId : projectById(S.projectId)?.organizationId].filter(Boolean);
+  const project = S.tab === 'tasks' ? `&projectId=${encodeURIComponent(S.projectId)}` : '';
+  try {
+    const lists = await Promise.all(organizations.map((id) => api(`/api/requests?organizationId=${encodeURIComponent(id)}${project}`)));
+    if (requestsScope() !== scope) return false;
+    S.requested = { scope, rows: lists.flat().sort((a, b) => b.createdAt - a.createdAt || a.part - b.part) };
+    return true;
+  } catch { return false; }
+}
+function requestedForQuery() {
+  return isRequestedQuery(S.search) ? loadRequests() : null;
+}
+function requestTaskChip(task) {
+  const tone = statusTone({ status: task.status, stage: task.stage });
+  return `<a class="request-task" data-spa href="${esc(taskUrl(task.id, task))}" title="${esc(`${numberedTaskTitle(task)} · ${stageLabel({ status: task.status, stage: task.stage })}`)}">${statusHtml('', tone)}${task.num != null ? `#${task.num}` : esc(task.title)}</a>`;
+}
+function requestRowHtml(request) {
+  const [label, tone, tip] = REQUEST_STATUS[request.status] || REQUEST_STATUS['in-progress'];
+  const project = (S.tab !== 'tasks' && request.target) ? projectLabel(request.target) : '';
+  const asks = request.asks || [];
+  const needs = request.status === 'needs-you' && asks.length
+    ? `<a class="request-needs" data-spa href="${esc(listQueryRoute(DEFAULT_LIST_QUERY))}" title="${esc(asks.map((ask) => ask.title).join('\n'))}">${statusHtml(label, tone)}</a>`
+    : statusHtml(label, tone, { title: tip });
+  const said = request.target ? `<a class="request-said" data-spa href="${esc(taskUrl(request.target.id, request.target))}" title="${esc(`Said to ${numberedTaskTitle(request.target)}`)}">${request.target.num != null ? `#${request.target.num}` : esc(request.target.title)}</a>` : '';
+  const tasks = (request.tasks || []).filter((task) => !request.selfLinked || task.id !== request.taskId);
+  const full = new Date(request.createdAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  return `
+    <div class="task-row request-row" data-request="${esc(request.id)}" data-href="${esc(request.target ? taskUrl(request.target.id, request.target) : '')}" tabindex="0" role="group" aria-label="${esc(request.title)}">
+      ${statusHtml('', tone, { className: 'task-lead' })}
+      <div class="task-main">
+        <div class="task-title">${esc(request.title)}</div>
+        <div class="task-sub">${project}${said}${tasks.map(requestTaskChip).join('')}${request.status === 'done' && request.outcome ? `<span class="request-outcome" title="${esc(request.outcome)}">${esc(request.outcome)}</span>` : ''}</div>
+      </div>
+      <div class="task-state">${needs}</div>
+      <div class="task-right"><time class="row-when" datetime="${new Date(request.createdAt).toISOString()}" title="Asked ${esc(full)}">${esc(fmtWhen(request.createdAt))}</time></div>
+    </div>`;
+}
+function requestedViewHtml() {
+  const rows = S.requested?.scope === requestsScope() ? S.requested.rows : null;
+  if (!rows) return '';
+  const words = (S.search || '').replace(/(^|\s)-?[\w.#-]+:\S*/g, ' ').toLowerCase().split(/\s+/).filter(Boolean);
+  const shown = rows.filter((r) => words.every((word) => r.title.toLowerCase().includes(word)));
+  return shown.length ? `<div class="task-list">${shown.map(requestRowHtml).join('')}</div>`
+    : `<div class="card queue-empty">${rows.length ? 'No matching requests' : 'Nothing asked yet'}</div>`;
+}
+function wireRequestRows(root = $('#main')) {
+  root?.querySelectorAll('.request-row[data-href]:not([data-wired])').forEach((row) => {
+    row.dataset.wired = '1';
+    if (row.dataset.href) wireRowLink(row, row.dataset.href);
   });
 }
 
@@ -9164,6 +9441,8 @@ function wireTasksView() {
   const home = isCrossProjectList();
   $('#main').querySelectorAll('.task-row[data-id]').forEach((e) => wireTaskNav(e, () => e.dataset.id));
   wireRowAsks();
+  wireAskRows();
+  wireRequestRows();
   // A draft or armed row links to its task page, where it opens in the task form.
   // In its own project's list a plain click opens that form in place instead
   // (below); on the organization home (and the bell's page) it may belong to any
@@ -27900,11 +28179,11 @@ function updateBell() {
   syncDocumentTitle();
   const badge = $('#bell-badge');
   if (!badge) return;
-  const n = inboxUnreadCount();
+  const n = bellCount();
   badge.textContent = n;
   badge.classList.toggle('hidden', n === 0);
   // Its name includes the count it shows, so a screen reader hears what is seen.
-  $('#bell')?.setAttribute('aria-label', n ? `Inbox, ${n} new` : 'Inbox');
+  $('#bell')?.setAttribute('aria-label', n ? `Inbox, ${n} for you` : 'Inbox');
   $('#bell')?.classList.toggle('active', S.tab === 'inbox');
   // A phone's sidebar is off screen: its ☰ carries a dot while something waits.
   $('#mobile-menu')?.classList.toggle('has-unread', n > 0);
@@ -27914,9 +28193,11 @@ function markInboxItemReadLocally(item) {
   item.unread = false;
   updateBell();
 }
-// Routine updates (outcomes of tasks you follow) never count toward the badge.
-function inboxUnreadCount() {
-  return (S.inbox || []).filter((item) => item.unread && item.kind !== 'update').length;
+// The bell counts what waits on you in every organization: each open ask, and
+// each unread notice no ask stands for (a mention, a sign-in to renew).
+function bellCount() {
+  const asked = new Set((S.asks || []).map((ask) => ask.taskId));
+  return (S.asks || []).length + (S.inbox || []).filter((item) => item.unread && item.kind !== 'update' && !asked.has(item.taskId)).length;
 }
 function taskHasUnreadAsk(taskId) {
   return (S.inbox || []).some((item) => item.unread && item.kind !== 'update' && item.taskId === taskId);
@@ -32549,7 +32830,7 @@ function focusFollowup() {
 function cursorRows() {
   return [...document.querySelectorAll('#main .task-row, #main .queue-item')];
 }
-function rowKey(r) { return r.dataset.id || r.dataset.draft || r.dataset.inbox || r.dataset.storeTask; }
+function rowKey(r) { return r.dataset.ask || r.dataset.request || r.dataset.id || r.dataset.draft || r.dataset.inbox || r.dataset.storeTask; }
 function applyCursor() {
   cursorRows().forEach((r) => r.classList.toggle('cursor', rowKey(r) === S.cursorId));
 }

@@ -1249,6 +1249,10 @@ export interface AttentionAsk {
   at: number;
   /** Asks only the task's pull requests make (SPEC §11.1): the task itself is not waiting on them. */
   pullRequests?: Array<{ checkout: string; kind: string }>;
+  /** How many open asks (src/domain/asks.ts) it has for them: For me's rows, and every count. */
+  asks?: number;
+  /** The most urgent of them, as a rank (urgencyRank). */
+  urgency?: number;
 }
 
 /** The persisted index record for a task. The live view comes from the workflow query. */

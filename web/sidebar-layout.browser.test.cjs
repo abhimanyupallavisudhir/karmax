@@ -110,7 +110,7 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     await page.locator('.project-row[data-id="p"] .count').waitFor();
     assert.equal((await page.locator('.project-row[data-id="p"] .count').innerText()).trim(), '3');
     assert.equal(await page.locator('.project-row[data-id="q"] .count').count(), 0, 'no number when nothing is for you');
-    assert.match(await page.locator('.project-row[data-id="p"] .count').getAttribute('title'), /3 tasks? for you/);
+    assert.match(await page.locator('.project-row[data-id="p"] .count').getAttribute('title'), /3 for you to do/);
     assert.ok(countQueries.includes('for:me -is:archived'), `counts the For me query (${countQueries.join(' | ')})`);
 
     // Docs opens in its own tab; the others route in place.

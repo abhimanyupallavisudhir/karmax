@@ -5259,3 +5259,31 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 
 /* A co-ordinator's prompt resets to its role (web/app.js wireRolePrompt), not to the inherited prompt. */
 .field-reset[data-role-shadowed] { display: none !important; }
+
+/* Asks: For me's rows, one thing to do each (wiki features/asks-and-requests).
+   The title says what to do; beneath it, the task that asks and what it holds
+   up; its answer is on the row. Its decision's question would repeat the title. */
+.ask-row .ask-from { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 34ch; }
+.ask-row .ask-from .task-num { margin-right: 1px; }
+.ask-blocks { font-variant-numeric: tabular-nums; color: var(--ink-3); white-space: nowrap; text-decoration: none; position: relative; z-index: 1; }
+a.ask-blocks:hover { color: var(--ink); text-decoration: underline; }
+.ask-row .row-decision > .row-ask-q { display: none; }
+.ask-row .row-ask-actions { margin-left: 0; }
+.ask-row.urgent > .task-lead { color: var(--danger, #c0392b); }
+.ask-row > .row-ask { position: relative; z-index: 1; cursor: auto; }
+.ask-row .task-right > a.btn { text-decoration: none; }
+.ask-steps { margin: 0; padding-left: 1.3em; font-size: var(--fs-13); color: var(--ink-2, var(--ink)); display: grid; gap: 2px; }
+.ask-reply { display: flex; gap: 6px; align-items: center; max-width: 36rem; }
+.ask-reply > input { flex: 1; min-width: 0; height: 28px; padding: 0 8px; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--surface); color: var(--ink); font: inherit; font-size: var(--fs-13); }
+.ask-row .ask-form { margin: 0; max-width: 36rem; }
+.ask-row .ask-form.quick .ask-quick { margin: 0; }
+/* Requested: what you asked for, the tasks it became, how it stands. */
+.request-row .task-sub { gap: 4px 8px; }
+.request-said, .request-task { position: relative; z-index: 1; display: inline-flex; align-items: center; gap: 3px; color: var(--ink-3); text-decoration: none; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.request-task > .status > svg, .request-task > svg { width: 11px; height: 11px; }
+.request-task > .status .status-label { display: none; }
+.request-said:hover, .request-task:hover { color: var(--ink); text-decoration: underline; }
+.request-said::after { content: '→'; margin-left: 4px; color: var(--ink-3); }
+.request-said:last-child::after { content: none; }
+.request-outcome { color: var(--ink-2, var(--ink-3)); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 48ch; }
+.request-needs { position: relative; z-index: 1; text-decoration: none; }

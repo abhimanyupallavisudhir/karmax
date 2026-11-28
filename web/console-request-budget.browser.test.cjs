@@ -190,9 +190,12 @@ const report = process.env.REQUEST_BUDGET_REPORT === '1';
       // recommendations (none once dismissed).
       // 26: the sidebar's For me counts are one count-only search, sent alongside
       // the rest (no extra round trip in sequence).
-      budget('boot', 26, 5);
-      budget('boot (other organization)', 26, 5);
-      budget('boot (home)', 26, 5);
+      // 27: the bell counts asks (wiki features/asks-and-requests): one read of
+      // them across every organization, alongside the inbox.
+      budget('boot', 27, 5);
+      budget('boot (other organization)', 27, 5);
+      budget('boot (home)', 27, 5);
+      assert.equal(results.boot.counts['GET /api/asks'], 1, 'the bell reads asks once, for every organization');
       assert.equal(results.boot.counts['GET /api/organizations/o/search?countBy=project'], 1, 'the sidebar counts For me once');
       assert.equal(results.boot.counts['GET /api/projects/p/task-store'], 1, 'the default view reads the task store once');
       assert.equal(results.boot.counts['GET /api/user/preferences'], undefined, 'preferences come with the session');

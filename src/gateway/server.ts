@@ -525,6 +525,19 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (p === '/api/permission-requests' || /^\/api\/permission-requests\/[^/]+\/resolve$/.test(p)) return 'task:read';
   if (p === '/api/repository-access-requests' || /^\/api\/repository-access-requests\/[^/]+\/resolve$/.test(p)) return 'task:read';
   if (p === '/api/agent/notify') return 'task:conversation:message';
+  // Asks and requests (wiki features/asks-and-requests). A person's own — what
+  // they are asked, what they asked for — are theirs alone: the handlers serve
+  // only the asks that name them and the requests they made, as /api/inbox does.
+  if (p === '/api/agent/asks' || /^\/api\/agent\/asks\/[^/]+\/withdraw$/.test(p) || p === '/api/agent/requests/link') return 'task:conversation:message';
+  if (/^\/api\/tasks\/[^/]+\/asks$/.test(p)) return read ? 'task:read' : 'task:conversation:message';
+  // What a person is asked, in every organization of theirs (the bell): only
+  // their own, which the handler serves to their human subject alone.
+  if (p === '/api/asks' && read) return 'none';
+  if (p === '/api/requests') return 'inbox:read';
+  // Whoever an ask names may answer it, whatever their level (a Viewer asked to
+  // do something can say they did): the handler checks they are among its people,
+  // and that a request is theirs.
+  if (/^\/api\/asks\/[^/]+\/(?:done|withdraw)$/.test(p) || /^\/api\/requests\/[^/]+$/.test(p)) return 'none';
   if (p === '/api/agent/collaboration/request'
     || /^\/api\/agent\/collaboration\/[^/]+\/cancel$/.test(p)) return 'task:conversation:message';
   if (/\/(?:file|open-command|file-checkout)$/.test(p)) return 'task:conversation:read';
@@ -7081,6 +7094,70 @@ export class Gateway {
           ...(Array.isArray(b.agents) ? { agents: b.agents } : {}),
         }));
       }
+      // ── Asks and requests (wiki features/asks-and-requests) ──
+      if ((p === '/api/agent/asks' || /^\/api\/tasks\/[^/]+\/asks$/.test(p)) && method === 'POST') {
+        const b = await this.body(req);
+        const taskMatch = p.match(/^\/api\/tasks\/([^/]+)\/asks$/);
+        try {
+          return this.json(res, 200, await api.addAsk(token, {
+            ...(taskMatch ? { taskId: taskMatch[1]! } : {}),
+            title: String(b.title ?? ''),
+            ...(typeof b.detail === 'string' ? { detail: b.detail } : {}),
+            ...(typeof b.link === 'string' ? { link: b.link } : {}),
+            ...(Array.isArray(b.steps) ? { steps: b.steps.map(String) } : {}),
+            ...(b.form !== undefined && b.form !== null ? { form: b.form } : {}),
+            ...(Array.isArray(b.audience) ? { audience: b.audience.map(String) } : {}),
+            ...(b.blocks !== undefined && b.blocks !== null ? { blocks: String(b.blocks) } : {}),
+            ...(b.urgency ? { urgency: normalizeUrgency(b.urgency) } : {}),
+            ...(typeof b.key === 'string' ? { key: b.key } : {}),
+            ...(Array.isArray(b.supersedes) ? { supersedes: b.supersedes.map(String) } : {}),
+          }));
+        } catch (e) { return this.badRequest(res, e); }
+      }
+      const taskAsksMatch = p.match(/^\/api\/tasks\/([^/]+)\/asks$/);
+      if (taskAsksMatch && method === 'GET') {
+        try { return this.json(res, 200, await api.taskAsks(token, taskAsksMatch[1]!, url.searchParams.get('state') === 'all' ? 'all' : 'open')); }
+        catch (e) { return this.badRequest(res, e); }
+      }
+      if (p === '/api/asks' && method === 'GET') {
+        // No organization: every one of theirs (the bell's one request).
+        try { return this.json(res, 200, await api.listMyAsks(token, requestedScope.organizationId)); }
+        catch (e) { return this.badRequest(res, e); }
+      }
+      const askAction = p.match(/^\/api\/(?:agent\/)?asks\/([^/]+)\/(done|withdraw)$/);
+      if (askAction && method === 'POST') {
+        const b = await this.body(req);
+        const id = decodeURIComponent(askAction[1]!);
+        try {
+          return this.json(res, 200, askAction[2] === 'done'
+            ? await api.completeAsk(token, id, typeof b.answer === 'string' ? { answer: b.answer } : {})
+            : await api.withdrawAsk(token, id, typeof b.note === 'string' ? b.note : undefined));
+        } catch (e) { return this.badRequest(res, e); }
+      }
+      if (p === '/api/requests' && method === 'GET') {
+        if (!requestedScope.organizationId) return this.json(res, 400, { error: 'organizationId is required' });
+        try {
+          return this.json(res, 200, await api.listMyRequests(token, requestedScope.organizationId, {
+            ...(url.searchParams.get('limit') ? { limit: Number(url.searchParams.get('limit')) } : {}),
+            ...(requestedScope.projectId ? { projectId: requestedScope.projectId } : {}) }));
+        } catch (e) { return this.badRequest(res, e); }
+      }
+      const requestMatch = p.match(/^\/api\/requests\/([^/]+)$/);
+      if ((p === '/api/agent/requests/link' && method === 'POST') || (requestMatch && method === 'PATCH')) {
+        const b = await this.body(req);
+        const ids = (value: unknown) => (Array.isArray(value) ? value.map(String) : undefined);
+        try {
+          return this.json(res, 200, await api.linkRequest(token, {
+            ...(requestMatch ? { requestId: decodeURIComponent(requestMatch[1]!) } : typeof b.requestId === 'string' ? { requestId: b.requestId } : {}),
+            ...(typeof b.title === 'string' ? { title: b.title } : {}),
+            ...(ids(b.taskIds) ? { taskIds: ids(b.taskIds) } : {}),
+            ...(ids(b.unlinkTaskIds) ? { unlinkTaskIds: ids(b.unlinkTaskIds) } : {}),
+            ...(Array.isArray(b.split) ? { split: b.split.map((part: any) => ({ title: String(part?.title ?? ''), ...(ids(part?.taskIds) ? { taskIds: ids(part.taskIds) } : {}) })) } : {}),
+            ...(typeof b.outcome === 'string' ? { outcome: b.outcome } : {}),
+            ...(typeof b.declined === 'boolean' ? { declined: b.declined } : {}),
+          }));
+        } catch (e) { return this.badRequest(res, e); }
+      }
       if (p === '/api/agent/permission-requests' && method === 'POST') {
         const b = await this.body(req);
         try {
@@ -12362,7 +12439,13 @@ export class Gateway {
     const artifactRecord = artifact ? (await this.deps.store.getPromotedArtifact(artifact)) : undefined;
     const previewId = pathname.match(/^\/api\/preview-leases\/([^/]+)/)?.[1];
     const previewRecord = previewId ? (await this.deps.store.previewLease(previewId)) : undefined;
+    // An ask or a request belongs to its task (wiki features/asks-and-requests).
+    const askId = pathname.match(/^\/api\/(?:agent\/)?asks\/([^/]+)/)?.[1];
+    const askRecord = askId ? (await this.deps.store.getAsk(decodeURIComponent(askId))) : undefined;
+    const requestId = pathname.match(/^\/api\/requests\/([^/]+)/)?.[1];
+    const requestRecord = requestId ? (await this.deps.store.getRequest(decodeURIComponent(requestId))) : undefined;
     const taskId = pathname.match(/^\/api\/tasks\/([^/]+)/)?.[1] ?? artifactRecord?.taskId ?? previewRecord?.taskId
+      ?? askRecord?.taskId ?? requestRecord?.taskId
       ?? url.searchParams.get('taskId') ?? undefined;
     // A record the request addresses decides its own tenant. `?projectId=` and
     // `?organizationId=` only name a scope for routes that address none: letting

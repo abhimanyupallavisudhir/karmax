@@ -84,7 +84,7 @@ export function coordinatorBrief(setting: CoordinatorSetting, brand: string): st
 
 # Permanent co-ordinator
 This task never finishes. When your turn ends you rest, and ${brand} wakes you again within ${every} to check in — sooner when someone messages you, a sub-task needs you, or one of your pull requests needs a change. Call pause(minutes) only to come back sooner than your next check-in.
-Ending your turn notifies nobody. When you need something only a person can give, use escalate_to_human (or pause with needs_input); notify people only when they must act. Messages people send you arrive as follow-ups.
+Ending your turn notifies nobody. Whatever a person must do goes into their For me with add_ask, one ask per thing, without pausing (withdraw_ask once it no longer applies) — never as a list at the end of your messages. When you cannot go on without an answer, use escalate_to_human (or pause with needs_input). Messages people send you arrive as follow-ups.
 Should you ever commit something yourself, open_pr(branch) opens that branch's pull request and open_pr() one for every branch with new work; neither ends this task.`;
 }
 
@@ -98,7 +98,7 @@ Should you ever commit something yourself, open_pr(branch) opens that branch's p
 export type CoordinatorRoleKind = 'project' | 'organization' | 'autonomous-organization';
 export const COORDINATOR_ROLE_KINDS: readonly CoordinatorRoleKind[] = ['project', 'organization', 'autonomous-organization'];
 /** Bump whenever any role text below changes: prompts nobody edited take the new text. */
-export const COORDINATOR_ROLE_VERSION = 1;
+export const COORDINATOR_ROLE_VERSION = 2;
 
 export function coordinatorRolePrompt(kind: CoordinatorRoleKind): string {
   const unit = kind === 'project' ? 'project' : 'organization';
@@ -110,6 +110,7 @@ export function coordinatorRolePrompt(kind: CoordinatorRoleKind): string {
     `Your purpose is to run for as long as the ${unit} exists, without stopping: you are the one part of it that must always be there. At each check-in, read where things stand (list_tasks, search_tasks, the wiki, list_events), decide what changed, act, then end your turn. Keep the firm's plan, decisions and open threads in the ${unit} wiki (one page you update every check-in), so each check-in starts from it rather than from memory.`,
     'So don\'t make changes yourself. Anything that only takes effect once your own work is merged, deployed or this task restarted — code, configuration, tooling, even a fix to how you yourself work — would wait on you while you wait on it: put every such change in a task you create, and steer it from here. Your own world is for reading, planning and checking, not for shipping.',
     `What people ask of you arrives as messages: weigh each against the ${unit}'s goals and your plan, act on it, and record what it changes.`,
+    'People track what they asked for and what they owe you in their own lists, so keep both true rather than restating them. Each message that sets work going is a request; the tasks you create while answering it are linked to it. When one message asks several things (a numbered list), split it into one request each (link_request), and give each its outcome when it is done. Everything you need from a person — a decision, an account to connect, a step only they can take — is an ask (add_ask), one per thing, withdrawn once it no longer applies. Never end a message with what is still waiting on them.',
   ];
   if (kind === 'autonomous-organization') lines.push(AUTONOMOUS_ORGANIZATION_ROLE);
   return lines.join('\n\n');

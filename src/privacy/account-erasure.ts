@@ -220,6 +220,9 @@ export class AccountErasureService {
       const db = this.store.db, principal = `user:${userId}`;
       for (const org of await this.store.listOrganizations(userId)) await this.store.removeOrganizationMembership(org.id, userId);
       await db.prepare('DELETE FROM delivery_outbox WHERE inboxId IN (SELECT id FROM inbox WHERE userId=?)').run(userId);
+      // What they asked for goes; asks addressed to them stay their tasks', minus them.
+      await db.prepare('DELETE FROM request_tasks WHERE requestId IN (SELECT id FROM requests WHERE userId=?)').run(userId);
+      for (const table of ['ask_recipients', 'requests']) await db.prepare(`DELETE FROM ${table} WHERE userId=?`).run(userId);
       for (const table of ['inbox', 'delivery_preferences', 'user_preferences', 'push_subscriptions', 'team_memberships', 'github_install_states', 'payment_oauth_states'])
         await db.prepare(`DELETE FROM ${table} WHERE userId=?`).run(userId);
       for (const table of ['project_memberships', 'task_subscribers']) await db.prepare(`DELETE FROM ${table} WHERE principalKey=?`).run(principal);

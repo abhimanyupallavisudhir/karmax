@@ -659,6 +659,9 @@ export interface EvalResult {
   groups?: TaskGroup[];
   /** Tells clients that `groups` is a tag forest with nested `children`. */
   hierarchical?: boolean;
+  /** For a `for:` query naming the caller: task id → their open asks on it
+   *  (src/domain/asks.ts), each a row of For me. Filled by the API. */
+  asks?: Record<string, unknown[]>;
   /** For a query with a positive `for:` clause: task id → why it needs the people
    *  named (inbox kinds, or `draft`), so a list can say why each row is there. */
   reasons?: Record<string, string[]>;
@@ -731,6 +734,15 @@ export function evaluateQuery(tasks: SearchTask[], query: TaskQuery, ctx: EvalCo
 
   const sort = query.sort?.length ? query.sort : DEFAULT_SORT;
   out = sortTasks(out, sort, ectx);
+  // What needs a person leads with its most urgent asks (an approval before a
+  // question), newest first within a level, unless the query sorts itself.
+  if (!query.sort?.length && ectx.askedOf?.length) {
+    const urgency = (t: SearchTask) => Math.max(0, ...ectx.askedOf!.map((asks) =>
+      Math.max(asks.get(t.id)?.urgency ?? 0, (t.intentId && asks.get(t.intentId)?.urgency) || 0)));
+    const ranked = out.map((t, i) => ({ t, i, ceo: isCeo(t, ectx), u: urgency(t) }));
+    ranked.sort((a, b) => Number(b.ceo) - Number(a.ceo) || b.u - a.u || a.i - b.i);
+    out = ranked.map((x) => x.t);
+  }
 
   let groups: TaskGroup[] | undefined;
   const groupField = query.group ? fieldByKey(query.group) : undefined;

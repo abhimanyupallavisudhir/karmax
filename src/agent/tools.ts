@@ -916,7 +916,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     description:
       'Tell or call people and agents of this task without ending your turn. ' +
       'Notify a person only when you need them to do something; never for updates on your work. ' +
-      'It leaves their list once they have read it: when you cannot go on without them, ask instead (pause with needs_input, or escalate_to_human). ' +
+      'It leaves their list once they have read it: for something they must do, add_ask (it stays until done); when you cannot go on without them, pause with needs_input or escalate_to_human. ' +
       'People (user:<id>, @team:<slug>, @creator, ' +
       '@owners, @project, @maintainers, @admins, @all) and Avatārs (avatar:<task id>) are notified now; agents of this task ' +
       '(agent:do for the main agent, agent:responder, agent:confirm, agent:agent-<n>) are called when your turn ends, in order. ' +
@@ -931,6 +931,57 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         agents: NEW_AGENTS_PARAMETER,
       },
       required: ['message'],
+    },
+  },
+  {
+    name: 'add_ask',
+    description:
+      'Put one thing a person must do into their For me, without pausing: a step outside ' + BRAND + ' (a short imperative title, and a link or steps; they tick it when done), ' +
+      'or a question as a form (a message form\'s JSON). Use it for everything you need from a person that is not already asked: ' +
+      'your Review, a question you pause on (pause with needs_input, escalate_to_human), and permission, app and credential requests are asks by themselves. ' +
+      'One ask per thing; the title says what to do in at most 60 characters ("Add the redirect URI in Google Cloud"). ' +
+      'It stays until they do it, you withdraw it, or this task ends; the same key (default: the title) updates the open ask instead of adding one. ' +
+      'You hear as a message when they tick it or answer. Never list what people still have to do in your messages (no "Still waiting on you" recaps): For me lists it.',
+    parameters: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', minLength: 1, maxLength: 80, description: 'What to do, as a short imperative (at most 60 characters).' },
+        detail: { type: 'string', maxLength: 4_000, description: 'Why, or anything else they need to know.' },
+        link: { type: 'string', description: 'Where to do it (https://…).' },
+        steps: { type: 'array', items: { type: 'string' }, maxItems: 12, description: 'How, one short line each.' },
+        form: { type: 'string', description: 'A question instead of a step: a message form (```form JSON); their answer reaches you.' },
+        audience: { type: 'array', items: { type: 'string' }, maxItems: 32, description: 'Who must do it (person/team selectors as for escalate_to_human); default @creator.' },
+        blocks: { type: 'string', description: 'What it holds up: a task (#N or id), or a few words.' },
+        urgency: URGENCY_PARAMETER,
+        key: { type: 'string', description: 'Stable key: asking again with it updates the open ask.' },
+        supersedes: { type: 'array', items: { type: 'string' }, description: 'Ids of your open asks this one replaces (they are withdrawn).' },
+      },
+      required: ['title'],
+    },
+  },
+  {
+    name: 'withdraw_ask',
+    description: 'Withdraw an ask you added that no longer applies (to replace one, pass supersedes to add_ask).',
+    parameters: { type: 'object', properties: { ask_id: { type: 'string' }, note: { type: 'string', maxLength: 500 } }, required: ['ask_id'] },
+  },
+  {
+    name: 'link_request',
+    description:
+      'Say what became of what a person asked for (their Requested view). Tasks you create while answering their message are linked to it automatically; ' +
+      'use this to link other tasks, to split one message that asked several things (a numbered list) into one request each, to retitle it, ' +
+      'to give its one-line outcome once it is done, or to decline it. Without request_id: the request you are answering now.',
+    parameters: {
+      type: 'object',
+      properties: {
+        request_id: { type: 'string' },
+        title: { type: 'string', maxLength: 80 },
+        task_ids: { type: 'array', items: { type: 'string' }, description: 'Tasks (#N or id) that are its work.' },
+        unlink_task_ids: { type: 'array', items: { type: 'string' } },
+        split: { type: 'array', maxItems: 12, items: { type: 'object', properties: { title: { type: 'string' }, task_ids: { type: 'array', items: { type: 'string' } } }, required: ['title'] },
+          description: 'One entry per thing the message asked; the first keeps this request.' },
+        outcome: { type: 'string', maxLength: 160, description: 'What came of it, in one line.' },
+        declined: { type: 'boolean', description: 'You will not do it (say why in your reply).' },
+      },
     },
   },
   {
@@ -1858,6 +1909,36 @@ export function platformToolHandlers(
         message: String(args?.message ?? ''),
         ...(args?.urgency ? { urgency: String(args.urgency) } : {}),
         ...(Array.isArray(args?.agents) && args.agents.length ? { agents: args.agents } : {}),
+      }));
+    },
+    async add_ask(args) {
+      return JSON.stringify(await platformRequest('POST', '/api/agent/asks', {
+        title: String(args?.title ?? ''),
+        ...(args?.detail ? { detail: String(args.detail) } : {}),
+        ...(args?.link ? { link: String(args.link) } : {}),
+        ...(Array.isArray(args?.steps) ? { steps: args.steps.map(String) } : {}),
+        ...(args?.form ? { form: args.form } : {}),
+        ...(Array.isArray(args?.audience) && args.audience.length ? { audience: args.audience.map(String) } : {}),
+        ...(args?.blocks ? { blocks: String(args.blocks) } : {}),
+        ...(args?.urgency ? { urgency: String(args.urgency) } : {}),
+        ...(args?.key ? { key: String(args.key) } : {}),
+        ...(Array.isArray(args?.supersedes) ? { supersedes: args.supersedes.map(String) } : {}),
+      }));
+    },
+    async withdraw_ask(args) {
+      return JSON.stringify(await platformRequest('POST', `/api/agent/asks/${encodeURIComponent(String(args?.ask_id ?? ''))}/withdraw`,
+        args?.note ? { note: String(args.note) } : {}));
+    },
+    async link_request(args) {
+      const ids = (value: unknown) => (Array.isArray(value) ? value.map(String) : undefined);
+      return JSON.stringify(await platformRequest('POST', '/api/agent/requests/link', {
+        ...(args?.request_id ? { requestId: String(args.request_id) } : {}),
+        ...(typeof args?.title === 'string' ? { title: args.title } : {}),
+        ...(ids(args?.task_ids) ? { taskIds: ids(args.task_ids) } : {}),
+        ...(ids(args?.unlink_task_ids) ? { unlinkTaskIds: ids(args.unlink_task_ids) } : {}),
+        ...(Array.isArray(args?.split) ? { split: args.split.map((part: any) => ({ title: String(part?.title ?? ''), ...(ids(part?.task_ids) ? { taskIds: ids(part.task_ids) } : {}) })) } : {}),
+        ...(typeof args?.outcome === 'string' ? { outcome: args.outcome } : {}),
+        ...(typeof args?.declined === 'boolean' ? { declined: args.declined } : {}),
       }));
     },
     async escalate(args) {

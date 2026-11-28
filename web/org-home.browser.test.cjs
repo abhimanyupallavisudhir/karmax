@@ -71,7 +71,7 @@ const { fakeConsole, launch, taskView } = require('../tests/helpers/fake-console
     assert.deepEqual(await rows(), ['t1', 't2', 't4', 't6'], 'what waits on you — a sub-task too — and your draft');
     assert.ok(searches.includes('for:me -is:archived'), `a for: search keeps sub-tasks: ${searches}`);
     const chips = await page.locator('.view-chip[data-view]').evaluateAll((els) => els.map((el) => el.dataset.view));
-    assert.deepEqual(chips.slice(0, 2), ['__for_me__', '__active__'], 'For me, then Active');
+    assert.deepEqual(chips.slice(0, 3), ['__for_me__', '__requested__', '__active__'], 'For me, Requested, then Active');
     assert.equal(await page.locator('.view-chip[data-view="__active__"]').innerText(), 'Active');
     assert.equal(await page.locator('.view-chip[data-view="__active__"]').getAttribute('title'), '-is:archived', 'its query is on hover');
     assert.equal(await page.locator('#save-view').count(), 0, 'a search that is already a view offers no Save view');

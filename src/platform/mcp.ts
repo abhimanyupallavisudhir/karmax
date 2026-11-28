@@ -67,6 +67,9 @@ export interface PlatformOps {
   stopAgent(taskId: string, agent: string): Promise<unknown>;
   escalateToHuman(a: { taskId?: string; audience: string[]; message: string; urgency?: Urgency }): Promise<unknown>;
   notify(a: { to?: string[]; message: string; urgency?: Urgency; agents?: AgentSpec[] }): Promise<unknown>;
+  addAsk(a: { title: string; detail?: string; link?: string; steps?: string[]; form?: string; audience?: string[]; blocks?: string; urgency?: Urgency; key?: string; supersedes?: string[] }): Promise<unknown>;
+  withdrawAsk(a: { askId: string; note?: string }): Promise<unknown>;
+  linkRequest(a: { requestId?: string; title?: string; taskIds?: string[]; unlinkTaskIds?: string[]; split?: Array<{ title: string; taskIds?: string[] }>; outcome?: string; declined?: boolean }): Promise<unknown>;
   requestPermission(a: { capabilities?: string[]; projectIds?: string[]; taskId?: string; audience?: string[]; reason: string; urgency?: Urgency }): Promise<unknown>;
   requestAgentAction(a: { taskId: string; role?: string; action: 'publish_branch'; message?: string }): Promise<unknown>;
   withdrawPermissionRequest(a: { requestId: string; reason?: string }): Promise<unknown>;
@@ -151,6 +154,9 @@ export function apiOps(api: KarmaxApi, getToken: () => string): PlatformOps {
     stopAgent: (id, agent) => api.stopAgent(getToken(), id, agent),
     escalateToHuman: (a) => api.escalateToHuman(getToken(), a),
     notify: (a) => api.notify(getToken(), a),
+    addAsk: (a) => api.addAsk(getToken(), a),
+    withdrawAsk: (a) => api.withdrawAsk(getToken(), a.askId, a.note),
+    linkRequest: (a) => api.linkRequest(getToken(), a),
     requestPermission: (a) => api.requestPermission(getToken(), a),
     requestAgentAction: (a) => api.requestAgentAction(getToken(), a),
     withdrawPermissionRequest: (a) => api.withdrawPermissionRequest(getToken(), a),
@@ -258,6 +264,9 @@ export function httpOps(baseUrl: string, token: string | (() => Promise<string |
     stopAgent: (id, agent) => req(`/api/tasks/${id}/agents/${encodeURIComponent(agent)}/stop`, { method: 'POST' }),
     escalateToHuman: (a) => req('/api/agent/escalate', { method: 'POST', body: JSON.stringify(a) }),
     notify: (a) => req('/api/agent/notify', { method: 'POST', body: JSON.stringify(a) }),
+    addAsk: (a) => req('/api/agent/asks', { method: 'POST', body: JSON.stringify(a) }),
+    withdrawAsk: (a) => req(`/api/agent/asks/${encodeURIComponent(a.askId)}/withdraw`, { method: 'POST', body: JSON.stringify(a.note ? { note: a.note } : {}) }),
+    linkRequest: (a) => req('/api/agent/requests/link', { method: 'POST', body: JSON.stringify(a) }),
     requestPermission: (a) => req('/api/agent/permission-requests', { method: 'POST', body: JSON.stringify(a) }),
     requestAgentAction: (a) => req('/api/agent/collaboration/request', { method: 'POST', body: JSON.stringify(a) }),
     withdrawPermissionRequest: (a) => req(`/api/agent/permission-requests/${encodeURIComponent(a.requestId)}/withdraw`, {
@@ -556,7 +565,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
       description:
         'Tell or call people and agents of this task without ending your turn. ' +
         'Notify a person only when you need them to do something; never for updates on your work. ' +
-        'It leaves their list once they have read it: when you cannot go on without them, ask instead (pause with needs_input, or escalate_to_human). ' +
+        'It leaves their list once they have read it: for something they must do, add_ask (it stays until done); when you cannot go on without them, pause with needs_input or escalate_to_human. ' +
         'People (user:<id>, @team:<slug>, ' +
         '@creator, @owners, @project, @maintainers, @admins, @all) and Avatārs (avatar:<task id>) are notified now and keep ' +
         'their own pace; agents of this task (agent:do for the main agent, agent:responder, agent:confirm, ' +
@@ -577,6 +586,64 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
       },
     },
     async (a) => wrap(async () => (await ops.notify(a as Parameters<typeof ops.notify>[0]))),
+  );
+  server.registerTool(
+    'add_ask',
+    {
+      description:
+        'Put one thing a person must do into their For me, without pausing: a step outside tavya (a short imperative title, and a link or steps; they tick it when done), ' +
+        'or a question as a form (a message form\'s JSON). Use it for everything you need from a person that is not already asked: ' +
+        'your Review, a question you pause on (pause with needs_input, escalate_to_human), and permission, app and credential requests are asks by themselves. ' +
+        'One ask per thing; the title says what to do in at most 60 characters ("Add the redirect URI in Google Cloud"). ' +
+        'It stays until they do it, you withdraw it, or this task ends; the same key (default: the title) updates the open ask instead of adding one. ' +
+        'You hear as a message when they tick it or answer. Never list what people still have to do in your messages (no "Still waiting on you" recaps): For me lists it.',
+      inputSchema: {
+        title: z.string().trim().min(1).max(80).describe('What to do, as a short imperative (at most 60 characters).'),
+        detail: z.string().max(4_000).optional().describe('Why, or anything else they need to know.'),
+        link: z.string().optional().describe('Where to do it (https://…).'),
+        steps: z.array(z.string()).max(12).optional().describe('How, one short line each.'),
+        form: z.string().optional().describe('A question instead of a step: a message form (```form JSON); their answer reaches you.'),
+        audience: z.array(z.string()).max(32).optional().describe('Who must do it (person/team selectors as for escalate_to_human); default @creator.'),
+        blocks: z.string().optional().describe('What it holds up: a task (#N or id), or a few words.'),
+        urgency: z.enum(URGENCY_LEVELS as [Urgency, ...Urgency[]]).optional(),
+        key: z.string().optional().describe('Stable key: asking again with it updates the open ask.'),
+        supersedes: z.array(z.string()).optional().describe('Ids of your open asks this one replaces (they are withdrawn).'),
+      },
+    },
+    async (a) => wrap(async () => (await ops.addAsk(a))),
+  );
+  server.registerTool(
+    'withdraw_ask',
+    {
+      description: 'Withdraw an ask you added that no longer applies (to replace one, pass supersedes to add_ask).',
+      inputSchema: { ask_id: z.string().min(1), note: z.string().max(500).optional() },
+    },
+    async (a) => wrap(async () => (await ops.withdrawAsk({ askId: a.ask_id, ...(a.note ? { note: a.note } : {}) }))),
+  );
+  server.registerTool(
+    'link_request',
+    {
+      description:
+        'Say what became of what a person asked for (their Requested view). Tasks you create while answering their message are linked to it automatically; ' +
+        'use this to link other tasks, to split one message that asked several things (a numbered list) into one request each, to retitle it, ' +
+        'to give its one-line outcome once it is done, or to decline it. Without request_id: the request you are answering now.',
+      inputSchema: {
+        request_id: z.string().optional(),
+        title: z.string().max(80).optional(),
+        task_ids: z.array(z.string()).optional().describe('Tasks (#N or id) that are its work.'),
+        unlink_task_ids: z.array(z.string()).optional(),
+        split: z.array(z.object({ title: z.string().min(1), task_ids: z.array(z.string()).optional() })).max(12).optional()
+          .describe('One entry per thing the message asked; the first keeps this request.'),
+        outcome: z.string().max(160).optional().describe('What came of it, in one line.'),
+        declined: z.boolean().optional().describe('You will not do it (say why in your reply).'),
+      },
+    },
+    async (a) => wrap(async () => (await ops.linkRequest({
+      ...(a.request_id ? { requestId: a.request_id } : {}), ...(a.title !== undefined ? { title: a.title } : {}),
+      ...(a.task_ids ? { taskIds: a.task_ids } : {}), ...(a.unlink_task_ids ? { unlinkTaskIds: a.unlink_task_ids } : {}),
+      ...(a.split ? { split: a.split.map((part) => ({ title: part.title, ...(part.task_ids ? { taskIds: part.task_ids } : {}) })) } : {}),
+      ...(a.outcome !== undefined ? { outcome: a.outcome } : {}), ...(a.declined !== undefined ? { declined: a.declined } : {}),
+    }))),
   );
   server.registerTool(
     'escalate',
