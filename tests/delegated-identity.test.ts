@@ -116,16 +116,16 @@ describe('delegated human identity authority', () => {
     })))()).rejects.toThrow(/requires an interactive human/i);
   });
 
-  it('attenuates derived tokens and invalidates them with parent revocation or delegation expiry', async () => {
+  it('attenuates derived tokens and invalidates them with parent revocation, never with time', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
     const human = (await tokens.mintPrincipal('user:alice', ['repository:write'], 'p1', 60_000, 'o1'));
-    const root = (await tokens.delegateHuman(human.token, { taskId: 't1', projectId: 'p1', organizationId: 'o1', ttlMs: 5_000 }))!;
+    const root = (await tokens.delegateHuman(human.token, { taskId: 't1', projectId: 'p1', organizationId: 'o1' }))!;
     const parent = (await tokens.mint({ taskId: 't1', profileId: 'do', role: 'do', principal: 'user:alice',
       projectId: 'p1', organizationId: 'o1', ceiling: ['repository:write'], grantorCaps: ['repository:write'],
       delegationId: root.id, ttlMs: 5_000 }));
     const childDelegation = (await tokens.deriveHumanDelegation(root.id, {
-      taskId: 't2', projectId: 'p1', organizationId: 'o1', ttlMs: 10_000,
+      taskId: 't2', projectId: 'p1', organizationId: 'o1',
     }));
     expect(childDelegation.expiresAt).toBe(root.expiresAt);
     const child = (await tokens.mint({ taskId: 't2', profileId: 'do', role: 'do', principal: 'task:t1',
@@ -140,8 +140,12 @@ describe('delegated human identity authority', () => {
     const replacement = (await tokens.mint({ taskId: 't1', profileId: 'do', principal: 'user:alice', projectId: 'p1', organizationId: 'o1',
       ceiling: ['repository:write'], grantorCaps: ['repository:write'], delegationId: root.id, ttlMs: 10_000 }));
     expect((await tokens.verify(replacement.token))).toBeDefined();
-    vi.advanceTimersByTime(5_001);
+    // The token's own lifetime ends it; the delegation it stands on has none.
+    vi.advanceTimersByTime(10_001);
     expect((await tokens.verify(replacement.token))).toBeUndefined();
+    vi.advanceTimersByTime(365 * 86_400_000);
+    expect((await tokens.mint({ taskId: 't1', profileId: 'do', principal: 'user:alice', projectId: 'p1', organizationId: 'o1',
+      ceiling: ['repository:write'], grantorCaps: ['repository:write'], delegationId: root.id })).record.humanSubject?.userId).toBe('alice');
   });
 
   // Task #618: deleting a throwaway project an agent had also been granted revoked the

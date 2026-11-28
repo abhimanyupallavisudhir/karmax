@@ -5796,8 +5796,14 @@ export class Gateway {
           : projectMember[2] === 'team' ? { kind: 'team' as const, teamId: projectMember[3]! }
           : { kind: 'organization' as const, organizationId: projectMember[3]! };
         (await store.removeProjectMembership(projectMember[1]!, principal));
-        if (principal.kind === 'user') (await this.deps.authorization?.revoke(actorPrincipal(callerIdentity.actor),
-          `user:${principal.userId}`, `project:${projectMember[1]!}`));
+        if (principal.kind === 'user') {
+          (await this.deps.authorization?.revoke(actorPrincipal(callerIdentity.actor),
+            `user:${principal.userId}`, `project:${projectMember[1]!}`));
+          // Left with no access to the project (not an organization admin, say):
+          // tasks there stop acting for them, for good (Store.revokePersonDelegations).
+          if (this.deps.authorization && !(await this.deps.authorization.capabilities(`user:${principal.userId}`, projectMember[1]!)).length)
+            (await store.revokePersonDelegations(principal.userId, { projectId: projectMember[1]! }));
+        }
         return this.json(res, 200, { ok: true });
       }
       const projectRepositories = p.match(/^\/api\/projects\/([^/]+)\/repositories$/);
@@ -6855,6 +6861,13 @@ export class Gateway {
       const runAgainMatch = p.match(/^\/api\/tasks\/([^/]+)\/run-again$/);
       if (runAgainMatch && method === 'POST') {
         return this.json(res, 200, await api.runAgain(token, runAgainMatch[1]!));
+      }
+      const delegationMatch = p.match(/^\/api\/tasks\/([^/]+)\/delegation$/);
+      if (delegationMatch && method === 'DELETE') {
+        return this.json(res, 200, await api.revokeTaskDelegation(token, delegationMatch[1]!));
+      }
+      if (delegationMatch && method === 'GET') {
+        return this.json(res, 200, await api.taskDelegationState(token, delegationMatch[1]!));
       }
       const runsMatch = p.match(/^\/api\/tasks\/([^/]+)\/runs$/);
       if (runsMatch && method === 'GET') {

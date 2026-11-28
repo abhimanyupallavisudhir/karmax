@@ -12,7 +12,8 @@ import { WorldRegistry } from '../world/registry.js';
 import { WorktreeProvider } from '../world/worktree.js';
 import { buildAdapters } from '../agent/adapters.js';
 import { ProfileResolver, seedProfiles } from '../agent/profiles.js';
-import { TokenAuthority } from '../platform/tokens.js';
+import { TokenAuthority, connectLiveAuthority } from '../platform/tokens.js';
+import { AuthorizationService } from '../platform/authorization.js';
 import { CLOUD_WORLD_PROVIDERS, WorldProviderConnectionService } from '../world/connections.js';
 import { E2BWorldProvider } from '../world/e2b.js';
 import { DaytonaWorldProvider } from '../world/daytona.js';
@@ -54,6 +55,9 @@ export async function createExecutionServices(input: {
   const profiles = new ProfileResolver(store, provider);
   if (bootstrap) await seedProfiles(store, provider);
   const tokens = new TokenAuthority(store);
+  // Every delegation is as strong as its person's live authority: each mint and
+  // use checks they still hold access where its task acts (SPEC §8.2).
+  connectLiveAuthority(tokens, await AuthorizationService.create(store));
   const providerConnections = new WorldProviderConnectionService(store, broker);
   if (bootstrap) await providerConnections.importEnvironment();
   const referenceKeys = await WorldReferenceKeys.create(broker, bootstrap);

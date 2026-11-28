@@ -309,9 +309,15 @@ export const STORE_LOCK_ORDER = [
 /** Advisory lock namespaces registering in-flight seqs per table (PostgreSQL); see migrate(). */
 const SEQ_KEYS = { events: 1802661240, audit_log: 1802661340 } as const;
 
-/** What the retention sweep leaves of a lapsed human delegation, and for how long. */
+/** What the retention sweep leaves of a revoked human delegation: nothing of
+ * the person or what they allowed, only its task's id (`{"taskId":…}`; `{}` for
+ * those purged before 2026-11-28), kept while that task exists so that its
+ * revocation is never mistaken for a lapse and restored (delegation-restore.ts). */
 const PURGED_DELEGATION = '{}';
-const PURGED_DELEGATION_KEPT_MS = 365 * 86_400_000;
+const purgedDelegation = (json: string): boolean => {
+  if (json === PURGED_DELEGATION) return true;
+  try { return !(JSON.parse(json) as { humanUserId?: unknown }).humanUserId; } catch { return true; }
+};
 
 export class Store {
   /** Compound service mutations must include their reads in this boundary. */
@@ -3553,7 +3559,8 @@ export class Store {
       (await this.db.prepare('DELETE FROM principal_grants WHERE principalId=? AND scopeKey=?').run(`user:${userId}`, `organization:${organizationId}`));
       (await this.db.prepare('UPDATE scoped_tokens SET revokedAt=? WHERE principal=? AND revokedAt IS NULL')
         .run(Date.now(), `user:${userId}`));
-      (await this.revokeHumanDelegations({ humanUserId: userId }));
+      // Theirs in this organization only: elsewhere they still act.
+      (await this.revokePersonDelegations(userId, { organizationId }));
       (await this.db.exec('COMMIT'));
     } catch (error) {
       (await this.db.exec('ROLLBACK'));
@@ -11130,6 +11137,7 @@ export class Store {
       .all(PURGED_DELEGATION)) as Array<{ id: string; json: string }>;
     let extended = 0;
     for (const row of rows) {
+      if (purgedDelegation(row.json)) continue;
       let record: Record<string, unknown>;
       try { record = JSON.parse(row.json); } catch { continue; }
       (await this.db.prepare('UPDATE human_delegations SET json=?, expiresAt=? WHERE id=? AND revokedAt IS NULL')
@@ -11140,10 +11148,12 @@ export class Store {
     });
   }
 
+  /** A delegation that holds by the store's lights: kept and not revoked. It
+   * does not expire (tokens.ts DELEGATION_NO_EXPIRY); its person's live
+   * authority is TokenAuthority's to check. */
   async getHumanDelegation(id: string): Promise<Record<string, unknown> | undefined> {
-    const r = (await this.db.prepare('SELECT json FROM human_delegations WHERE id=? AND revokedAt IS NULL AND expiresAt>?')
-      .get(id, Date.now())) as any;
-    return r ? JSON.parse(r.json) : undefined;
+    const r = (await this.db.prepare('SELECT json FROM human_delegations WHERE id=? AND revokedAt IS NULL').get(id)) as { json: string } | undefined;
+    return r && !purgedDelegation(r.json) ? JSON.parse(r.json) : undefined;
   }
 
   /** A delegation's row whatever its state (revoked, expired): why it lapsed. */
@@ -11152,7 +11162,7 @@ export class Store {
   async humanDelegationRow(id: string): Promise<{ record?: Record<string, unknown>; expiresAt: number; revokedAt?: number } | undefined> {
     const r = (await this.db.prepare('SELECT json, expiresAt, revokedAt FROM human_delegations WHERE id=?').get(id)) as any;
     if (!r) return undefined;
-    const record = r.json === PURGED_DELEGATION ? undefined : JSON.parse(r.json) as Record<string, unknown>;
+    const record = purgedDelegation(r.json) ? undefined : JSON.parse(r.json) as Record<string, unknown>;
     return { ...(record ? { record } : {}), expiresAt: Number(r.expiresAt), ...(r.revokedAt == null ? {} : { revokedAt: Number(r.revokedAt) }) };
   }
 
@@ -11200,6 +11210,46 @@ export class Store {
     return (await this.revokeHumanDelegations({ taskId }));
   
     });
+  }
+
+  /**
+   * A person no longer acts somewhere (removed from an organization or a
+   * project, deprovisioned by its identity provider): every delegation of
+   * theirs whose task is there is revoked at once. The live check
+   * (TokenAuthority `personActs`) would refuse them at the next mint anyway;
+   * revoking makes it durable, so their access coming back later does not
+   * restart tasks they had stopped acting for. Elsewhere theirs stand.
+   */
+  async revokePersonDelegations(userId: string, where: { organizationId?: string; projectId?: string }): Promise<number> {
+    return this.db.transaction(async () => {
+    const update = this.db.prepare('UPDATE human_delegations SET revokedAt=? WHERE id=? AND revokedAt IS NULL');
+    const gone = new Map<string, Record<string, unknown>>();
+    for (const row of (await this.db.prepare(`SELECT id, json FROM human_delegations WHERE revokedAt IS NULL
+      AND json_extract(json, '$.humanUserId')=?`).all(userId)) as Array<{ id: string; json: string }>) {
+      try {
+        const record = JSON.parse(row.json) as Record<string, unknown>;
+        const task = typeof record.taskId === 'string'
+          ? (await this.db.prepare('SELECT projectId FROM tasks WHERE id=?').get(record.taskId)) as { projectId: string } | undefined : undefined;
+        const projectId = task?.projectId ?? (typeof record.projectId === 'string' ? record.projectId : undefined);
+        const organizationId = projectId ? (await this.getProject(projectId))?.organizationId : record.organizationId;
+        const there = (where.projectId && projectId === where.projectId)
+          || (where.organizationId && (organizationId === where.organizationId || record.organizationId === where.organizationId));
+        if (there && Number((await update.run(Date.now(), row.id)).changes)) gone.set(String(row.id), record);
+      } catch { /* malformed historical state is unusable, but must not block revocation */ }
+    }
+    (await this.handDerivedDelegationsUp(gone));
+    return gone.size;
+    });
+  }
+
+  /** The tasks that hold a human delegation and may act again: open ones,
+   *  series and tasks waiting for a trigger (`KarmaxApi.repairLapsedDelegations`). */
+  async tasksWithDelegations(): Promise<TaskRecord[]> {
+    const rows = (await this.db.prepare(`SELECT id FROM tasks WHERE params LIKE ?
+      AND COALESCE(json_extract(lastView, '$.status'), '') NOT IN ('done', 'cancelled', 'failed')`).all('%"delegationId"%')) as Array<{ id: string }>;
+    const out: TaskRecord[] = [];
+    for (const row of rows) { const task = await this.getTask(String(row.id)); if (task) out.push(task); }
+    return out;
   }
 
   async revokeHumanDelegations(scope: { taskId?: string; projectId?: string; organizationId?: string; humanUserId?: string }): Promise<number> {
@@ -11319,7 +11369,7 @@ export class Store {
     });
   }
 
-  async purgeHumanDelegations(now = Date.now()): Promise<number> {
+  async purgeHumanDelegations(): Promise<number> {
     return this.db.transaction(async () => {
 
     // Before this sweep forgets them: a live delegation whose source was
@@ -11328,7 +11378,7 @@ export class Store {
     const rows = (await this.db.prepare('SELECT id, json, revokedAt FROM human_delegations').all()) as any[];
     const records = new Map<string, { record: Record<string, unknown>; revoked: boolean }>();
     for (const row of rows) {
-      if (row.json === PURGED_DELEGATION) continue; // purged: as good as gone
+      if (purgedDelegation(row.json)) continue; // purged: as good as gone
       try { records.set(String(row.id), { record: JSON.parse(row.json), revoked: row.revokedAt != null }); } catch { /* unusable */ }
     }
     const lapsed = new Map<string, Record<string, unknown>>();
@@ -11338,13 +11388,23 @@ export class Store {
       if (!revoked && parent && !records.has(parent)) lapsed.set(parent, {});
     }
     (await this.handDerivedDelegationsUp(lapsed));
-    // A lapsed delegation keeps only how it lapsed (its expiry, its revocation),
-    // nothing of the person or what they allowed, so that a task holding it can
-    // still say "expired on …" (theirs to renew) rather than "withdrawn" (a
-    // fault to look into). That too is forgotten after a year.
-    (await this.db.prepare('DELETE FROM human_delegations WHERE json=? AND COALESCE(revokedAt, expiresAt)<=?').run(PURGED_DELEGATION, now - PURGED_DELEGATION_KEPT_MS));
-    return Number((await this.db.prepare('UPDATE human_delegations SET json=? WHERE (expiresAt<=? OR revokedAt IS NOT NULL) AND json<>?')
-      .run(PURGED_DELEGATION, now, PURGED_DELEGATION)).changes);
+    // A revoked delegation keeps only that it was revoked, and for which task,
+    // nothing of the person or what they allowed: while its task exists, a
+    // revocation must never read as a lapse to restore. Delegations do not
+    // expire, so nothing else is purged; tombstones of the old expiry stay
+    // (they are restored from their task's grant either way).
+    (await this.db.prepare(`DELETE FROM human_delegations WHERE revokedAt IS NOT NULL AND json<>?
+      AND json_extract(json, '$.humanUserId') IS NULL AND json_extract(json, '$.taskId') IS NOT NULL
+      AND json_extract(json, '$.taskId') NOT IN (SELECT id FROM tasks)`).run(PURGED_DELEGATION));
+    let purged = 0;
+    for (const row of (await this.db.prepare(`SELECT id, json FROM human_delegations WHERE revokedAt IS NOT NULL
+      AND json_extract(json, '$.humanUserId') IS NOT NULL`).all()) as Array<{ id: string; json: string }>) {
+      let taskId: unknown;
+      try { taskId = (JSON.parse(row.json) as { taskId?: unknown }).taskId; } catch { taskId = undefined; }
+      purged += Number((await this.db.prepare('UPDATE human_delegations SET json=? WHERE id=? AND revokedAt IS NOT NULL')
+        .run(typeof taskId === 'string' ? JSON.stringify({ taskId }) : PURGED_DELEGATION, row.id)).changes);
+    }
+    return purged;
   
     });
   }
@@ -11461,7 +11521,7 @@ export class Store {
 
     return {
       scopedTokens: (await this.purgeScopedTokens(now)),
-      humanDelegations: (await this.purgeHumanDelegations(now)),
+      humanDelegations: (await this.purgeHumanDelegations()),
       githubDeliveries: (await this.purgeGithubDeliveries(Store.GITHUB_DELIVERY_RETENTION_MS, now)),
       githubPrObservations: Number((await this.db.prepare(`DELETE FROM github_pr_observations WHERE digest IN
         (SELECT digest FROM github_pr_observations WHERE createdAt<? ORDER BY createdAt LIMIT 10000)`)

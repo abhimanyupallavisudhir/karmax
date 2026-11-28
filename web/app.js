@@ -16247,10 +16247,26 @@ function mainAuthorityParams(v) {
         ${payments}
       </div>
       <div class="params-save-bar" data-save-state="saved">
+        ${stored.revokedBy ? `<span class="task-sub" id="tp-auth-revoked" title="${esc(new Date(stored.revokedBy.at).toLocaleString())}">Revoked by ${esc(revokerLabel(stored.revokedBy.principal))}</span>`
+          : stored.delegationId && !delegationWithdrawn(v) ? `<button class="btn sm" id="tp-auth-revoke" type="button" hidden
+          title="Stop this task acting for the person who authorized it, for good. Someone can authorize it again to carry it on.">Revoke</button>` : ''}
         <span class="save-state" id="tp-auth-status" role="status"></span>
-        <button class="btn sm primary" id="tp-auth-save" disabled>Save authorization</button>
+        <button class="btn sm primary" id="tp-auth-save" disabled>${delegationWithdrawn(v) ? 'Authorize again' : 'Save authorization'}</button>
       </div>
     </div>` };
+}
+
+// The task stopped because its permission to act for its person was withdrawn
+// (tokens.ts HumanDelegationWithdrawn): saving its authorization, unchanged,
+// authorizes it again as you.
+function delegationWithdrawn(v) {
+  return !!taskRecord(v?.taskId)?.params?._authorization?.revokedBy
+    || /permission to act for the person who authorized it|can no longer act for the person who authorized it/.test(v?.error || '');
+}
+
+// Who revoked a task's authorization by hand (`_authorization.revokedBy.principal`).
+function revokerLabel(principal) {
+  return String(principal || '').startsWith('user:') ? principalLabel({ kind: 'user', userId: principal.slice(5) }) : 'an agent';
 }
 
 // Fill + wire the in-flight authorization controls (profiles + vault items load
@@ -16292,7 +16308,7 @@ async function wireTaskAuthorization(v) {
     const dirty = !sameJson(draft.saved, draft.values) || paymentsDirty();
     if (!sameJson(draft.saved, draft.values) || draft.saving) edits[v.taskId] = draft;
     else delete edits[v.taskId];
-    saveBtn.disabled = draft.saving || !dirty;
+    saveBtn.disabled = draft.saving || (!dirty && !delegationWithdrawn(v));
     const bar = saveBtn.closest('.params-save-bar');
     const state = draft.saving ? 'saving' : dirty ? 'dirty' : 'saved';
     // "Saved" shows once, as a save lands; an untouched form says nothing.
@@ -16306,8 +16322,20 @@ async function wireTaskAuthorization(v) {
   // After the payments control has recorded the edit.
   paymentsBox?.addEventListener('input', () => queueMicrotask(() => syncAuthorization()));
   paymentsBox?.addEventListener('change', () => queueMicrotask(() => syncAuthorization()));
+  // Revoke shows only to who may use it: the person, or whoever may edit the task.
+  const revokeBtn = document.getElementById('tp-auth-revoke');
+  if (revokeBtn) api(`/api/tasks/${encodeURIComponent(v.taskId)}/delegation`)
+    .then((state) => { revokeBtn.hidden = !state?.revocable; }, () => undefined);
+  revokeBtn?.addEventListener('click', async () => {
+    if (!confirm('Stop this task acting for the person who authorized it? It stops at its next turn; a waiting trigger goes back to a draft.')) return;
+    try {
+      await api(`/api/tasks/${encodeURIComponent(v.taskId)}/delegation`, { method: 'DELETE' });
+      toast('Revoked');
+      setTimeout(refreshTasks, 400);
+    } catch (e) { toast(e.message, true); }
+  });
   saveBtn.addEventListener('click', async () => {
-    const authorizationDirty = !sameJson(draft.saved, draft.values);
+    const authorizationDirty = !sameJson(draft.saved, draft.values) || delegationWithdrawn(v);
     if (draft.saving || (!authorizationDirty && !paymentsDirty())) return;
     const submitted = structuredClone(draft.values);
     draft.saving = true; draft.sync();

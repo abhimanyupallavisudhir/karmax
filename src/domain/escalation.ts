@@ -45,17 +45,25 @@ export function isCapacityEscalation(error: string | undefined): boolean {
   return typeof error === 'string' && error.startsWith(NO_MACHINE_FOR_A_DAY);
 }
 
-/** How a task's human delegation that lapsed on its own says so
- * (platform/tokens.ts HumanDelegationLapsed): it expired, or it was purged
- * long enough ago that how is not known. The person it acts for renews it by
- * acting on the task: theirs to do, not a defect of tavya's, so it is not
- * reported as an error. One "withdrawn" (a revoked row) is still reported:
- * nothing tavya does should withdraw a live task's (wiki incidents/lessons,
- * 8209137dc12067d1). */
-export const DELEGATION_LAPSED_OF_ITS_OWN = /permission to act for the person who authorized it (?:expired on \d{4}-\d{2}-\d{2}|has lapsed)\b/;
+/** How a task says its permission to act for its person was withdrawn, or
+ * that the person no longer has access where it acts
+ * (platform/tokens.ts HumanDelegationWithdrawn): a person's or an
+ * administrator's doing — a deletion, a deprovisioning, a closed account, a
+ * stop by hand — never a defect of tavya's, so it is not reported as an error.
+ * One whose grant is "no longer on record" still is: a delegation that only
+ * lapsed by the old clock should have been restored (platform/delegation-restore.ts). */
+export const DELEGATION_WITHDRAWN = /can no longer act for the person who authorized it|permission to act for the person who authorized it was (?:withdrawn|revoked by )/;
 
-export function isDelegationLapseOfItsOwn(error: string | undefined): boolean {
-  return typeof error === 'string' && DELEGATION_LAPSED_OF_ITS_OWN.test(error);
+export function isDelegationWithdrawal(error: string | undefined): boolean {
+  return typeof error === 'string' && DELEGATION_WITHDRAWN.test(error);
+}
+
+/** Any stop on a task's permission to act for its person, including the
+ * messages of releases before delegations stopped lapsing ("expired on …",
+ * "has lapsed"): what a task blocked on it shows (delegation-restore.ts). */
+export function isDelegationStop(error: string | undefined): boolean {
+  return typeof error === 'string' && (/permission to act for the person who authorized it/.test(error)
+    || DELEGATION_WITHDRAWN.test(error) || /invalid, expired, or task-mismatched human delegation/.test(error));
 }
 
 /** A task refused a computer that can never serve its world: an account with

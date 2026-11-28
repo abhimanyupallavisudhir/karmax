@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { bootHarness, type Harness } from './helpers/harness.js';
+import { TriggerScheduler, createTriggerFire } from '../src/platform/trigger-scheduler.js';
+import { connectLiveAuthority } from '../src/platform/tokens.js';
 
 /**
  * task_mwhwdr1i47e5d65f20 (2026-11-15), end to end: "Run again" on a series
@@ -62,5 +64,73 @@ describe('a run of a deleted series', () => {
     expect(String(view.error ?? '')).not.toMatch(/delegation|permission to act/);
     // The same delegation, handed up when its series' went.
     expect(((await h.store.getTask(run))!.params._authorization as { delegationId: string }).delegationId).toBe(runDelegation);
+  }, 180_000);
+
+  // #1078/#1080 (2026-11-28), end to end, with production's live check on every
+  // mint: an armed series whose delegation the sweep deleted when the old 30 days
+  // ran out. An event's run, and a run already stopped on it, both work as their
+  // person — the first at once, the second once boot's repair retries it.
+  it('runs the events of a series whose delegation lapsed by the old clock, and resumes a run that stopped on it', async () => {
+    connectLiveAuthority(h.tokens, h.authorization);
+    const scheduler = new TriggerScheduler({ store: h.store, bus: h.bus, fire: createTriggerFire(h.api, h.tokens), inboxSweepMs: 0, reconcileMs: 0 });
+    h.api.setTriggerArmer(scheduler);
+    try {
+      const repo = await h.makeRepo('series-lapse');
+      const project = await h.store.createProject('Repair', { repos: [repo], defaultBase: 'main', defaultTarget: 'main', openGithubPr: false });
+      await h.store.setProjectMembership(project.id, { kind: 'user', userId: 'a' }, 'owner');
+      const person = (await h.tokens.mintPrincipal('user:a', ['*'], undefined, undefined, project.organizationId)).token;
+      const series = await h.api.createTask(person, { projectId: project.id, title: 'Repair GitHub workflow {{workflow}}', draft: true,
+        params: { 'agent:do': { provider: 'mock' } }, prompt: '@incomplete' } as any);
+      const delegation = (await h.tokens.delegateHuman(person, { taskId: series.id, organizationId: project.organizationId }))!;
+      const stored = (await h.store.getTask(series.id))!.params;
+      const grant = { ...stored._authorization as object, principal: 'user:a', scope: 'organization', organizationId: project.organizationId,
+        delegationId: delegation.id, capabilities: ['task:*', 'project:read', 'signal-completion', 'merge-into:*'] };
+      await h.store.updateTaskParams(series.id, { ...stored, draft: undefined, repeatable: true, triggerState: 'armed',
+        triggers: [{ kind: 'event', type: 'github.workflow.failed', recurring: true }], _authorization: grant });
+      await h.store.db.prepare('DELETE FROM human_delegations WHERE id=?').run(delegation.id);
+      await scheduler.start();
+
+      const turned = (run: string) => vi.waitFor(async () => {
+        const events = await h.store.eventsSince(run, 0);
+        expect(events.some((e) => e.type === 'token.minted')).toBe(true);
+        expect(events.some((e) => e.type === 'turn.result')).toBe(true);
+      }, { timeout: 90_000, interval: 250 });
+
+      const { event } = await h.store.recordProjectEvent({ organizationId: project.organizationId!, projectId: project.id, source: 'github',
+        type: 'github.workflow.failed', key: 'run-46172427692-2', occurredAt: Date.now(), receivedAt: Date.now(), origin: 'external', hops: 0,
+        payload: { workflow: 'Production check', headSha: '5b7d3421' } });
+      scheduler.projectEventRecorded(event);
+      await scheduler.drain();
+      const [run] = await h.store.runsOf(series.id);
+      expect(run?.title).toBe('Repair GitHub workflow Production check');
+      await turned(run!.id);
+      const view = (await h.store.getTask(run!.id))!.lastView!;
+      expect(view.status).not.toBe('blocked');
+      expect(String(view.error ?? '')).not.toMatch(/permission to act|delegation/);
+
+      // A run stranded as #1078 was: stopped for its person on a lapsed delegation
+      // (here, while its grant is off the record, so nothing restores it yet).
+      const { startedTaskId: stranded } = await h.api.runAgain(person, series.id);
+      await turned(stranded);
+      const purged = (await h.tokens.delegateHuman(person, { taskId: stranded, organizationId: project.organizationId }))!;
+      await h.store.db.prepare('DELETE FROM human_delegations WHERE id=?').run(purged.id);
+      const recorded = (await h.store.getTask(stranded))!.params._authorization as Record<string, unknown>;
+      await h.store.patchTaskParams(stranded, { _authorization: { ...recorded, delegationId: purged.id, capabilities: null } });
+      const system = (await h.tokens.mintPrincipal('system:test', ['*'])).token;
+      await h.api.signalTask(system, stranded, 'followUp', '@incomplete again');
+      await vi.waitFor(async () => expect((await h.store.getTask(stranded))?.lastView?.status).toBe('blocked'), { timeout: 90_000, interval: 250 });
+      expect((await h.store.getTask(stranded))!.lastView!.error).toMatch(/permission to act for the person who authorized it/);
+      await h.store.patchTaskParams(stranded, { _authorization: { ...recorded, delegationId: purged.id } });
+      const minted = (await h.store.eventsSince(stranded, 0)).filter((e) => e.type === 'token.minted').length;
+
+      const repaired = await h.api.repairLapsedDelegations();
+      expect(repaired.retried).toContain(stranded);
+      await vi.waitFor(async () => expect((await h.store.eventsSince(stranded, 0)).filter((e) => e.type === 'token.minted').length)
+        .toBeGreaterThan(minted), { timeout: 90_000, interval: 250 });
+      await vi.waitFor(async () => expect((await h.store.getTask(stranded))?.lastView?.status).not.toBe('blocked'), { timeout: 90_000, interval: 250 });
+    } finally {
+      await scheduler.stop();
+      h.tokens.connectPersonAuthority(async () => true);
+    }
   }, 180_000);
 });
