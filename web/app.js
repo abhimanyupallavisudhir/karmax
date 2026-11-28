@@ -652,7 +652,7 @@ function parseRoute(url) {
 }
 
 function filesViewFromQuery(query) {
-  return query.get('task') ? `task:${query.get('task')}` : query.get('branch') ? `branch:${query.get('branch')}` : '';
+  return query.get('task') ? `task:${query.get('task')}` : query.get('branch') ? `branch:${query.get('branch')}` : query.has('offline') ? 'offline' : '';
 }
 
 // Which branch the project wiki shows is part of the page, so it lives in the
@@ -685,6 +685,7 @@ function orgFilesRoute(org = currentOrg()) { return globalRoute('orgfiles', org)
 function filesProjectId() { return S.tab === 'orgfiles' ? S.filesProjectId || null : S.projectId; }
 function isFilesTab(tab = S.tab) { return tab === 'files' || tab === 'orgfiles'; }
 function filesViewQuery(view, lead = '&') {
+  if (view === 'offline') return `${lead}offline`;
   const [kind, ...rest] = String(view || '').split(':');
   const value = rest.join(':');
   return (kind === 'task' || kind === 'branch') && value ? `${lead}${kind}=${encodeURIComponent(value)}` : '';
@@ -4429,11 +4430,15 @@ function wireAttachmentPicker(input, getImages, getFiles, onChange, projectOf = 
     event.preventDefault();
     input.click();
   });
+  // Files from outside the page (Share to tavya) take the same way as picked ones.
+  input._attach = (selected) => {
+    for (const file of selected)
+      attachToPrompt(file, { images: getImages(), files: getFiles(), onChange, projectId: projectOf(), fromClipboard: false });
+  };
   input.addEventListener('change', () => {
     const selected = [...(input.files || [])];
     input.value = '';
-    for (const file of selected)
-      attachToPrompt(file, { images: getImages(), files: getFiles(), onChange, projectId: projectOf(), fromClipboard: false });
+    input._attach(selected);
   });
 }
 
@@ -5142,7 +5147,8 @@ async function boot() {
   S.pendingInvite = location.pathname === '/invite' && !!new URLSearchParams(location.search).get('token');
   if (session.authRequired && !session.authenticated && !session.token) {
     // The phone app signs in through the system browser (wiki features/phone-apps).
-    if (nativeApp()) return renderAppSignIn();
+    // Signed out (or its app revoked): nothing of the last person stays on the device.
+    if (nativeApp()) { offlineFiles()?.wipe().catch(() => {}); return renderAppSignIn(); }
     // The public root explains the product before asking for an account. Auth
     // callbacks, invitations and explicit auth routes still land directly on
     // the form they need, so a person following a link never has to hunt.
@@ -5157,6 +5163,7 @@ async function boot() {
   S.user = session.user || null;
   forgetOldDrafts();
   wireNativeApp().catch(() => {});
+  startOfflineFiles(S.user).catch(() => {});
   if (location.pathname === '/mcp-callback') return finishMcpCallback();
   if (location.pathname === '/device') return renderDeviceApproval();
   if (location.pathname === '/link/chat') return renderChatLink();
@@ -5236,6 +5243,7 @@ async function boot() {
   if (S.justVerified) { toast('✓ Email confirmed', false); S.justVerified = false; }
   installShellListeners();
   await applyRoute(); // honor the initial URL (deep link / bookmark)
+  markConsoleReady();
   if (S.inviteWelcome) { toast(`Welcome to ${organizationById(S.inviteWelcome)?.name || 'the team'}`); S.inviteWelcome = null; }
 }
 
@@ -6038,6 +6046,8 @@ function connectWs() {
     let ev;
     try { ev = JSON.parse(m.data); } catch { return; }
     if (ev.type === 'pong') return;
+    // The desktop app's push (desktop-push.ts): shown even while the window is hidden, that is when it matters.
+    if (ev.type === 'push') { showDesktopPush(ev); return; }
     noteRowAskEvent(ev);
     if (ev.type === 'timing.setting') { applyTimingSetting(ev.enabled); return; }
     if (ev.type === 'timing' && !S.meta?.timingEnabled) return;
@@ -6050,7 +6060,7 @@ function connectWs() {
       if (ev.type === 'changed' ? ev.own && ev.area === 'inbox' : inboxEventChanges(ev)) scheduleInboxReload();
       return;
     }
-    if (ev.type === 'changed') { applyChangeNotice(ev); return; }
+    if (ev.type === 'changed') { noteOfflineFilesChange(ev); applyChangeNotice(ev); return; }
     // Streamed text chunks are the live bubble's, not activity (LT-5).
     if (S.tab === 'activity' && !liveOnlyEvent(ev.type) && (!ev.projectId || ev.projectId === S.projectId)) {
       S.activity.unshift(ev);
@@ -6143,6 +6153,7 @@ function connectWs() {
     wsHeardAt = Date.now();
     setWsOnline(true);
     syncLiveWatch();
+    announceDesktopPush();
     if (wsHadDropped) checkConsoleRevision();
     // Approval events may have been missed: every list row reloads its asks.
     if (wsHadDropped) rowAskEpoch++;
@@ -6928,6 +6939,7 @@ function refreshForMeCounts(delay = 300) {
       const before = JSON.stringify(S.forMeCounts);
       S.forMeCounts = { organizationId, counts: counts || {} };
       if (JSON.stringify(S.forMeCounts) !== before) renderRail();
+      syncAppBadge(forMeTotal());
     } catch {}
   }, delay);
 }
@@ -9296,7 +9308,13 @@ if (typeof window !== 'undefined') window.addEventListener('storage', (event) =>
 // Someone whose authority covers only some projects asks in one of those.
 // Enter is a new line and ⌘/Ctrl+Enter asks, as in every message box; what is
 // typed is kept as a draft until an Ask goes through.
-function askTavya() {
+// `listen`: dictation starts at once (the phone's assistant gesture, the tile, the widget's mic).
+function askTavya({ listen = false } = {}) {
+  // Opened again (a second gesture while it is open): the open one stays.
+  if (document.querySelector('dialog.ask-dialog[open]')) {
+    if (listen && S.dictation?.key !== 'ask') toggleDictation('ask');
+    return;
+  }
   const organizationId = S.organizationId;
   const draftKey = `ask:${organizationId}`;
   const previousFocus = document.activeElement;
@@ -9364,6 +9382,7 @@ function askTavya() {
   dialog.showModal();
   input.focus();
   input.setSelectionRange(input.value.length, input.value.length); // a kept draft goes on where it stopped
+  if (listen) toggleDictation('ask');
 }
 /** Focus what a page is about to render (a task page's message box). */
 function focusWhenReady(selector, deadline = Date.now() + 8000) {
@@ -10522,6 +10541,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
           </nav>` : ''}
           <div class="tf-head-end">
             <span class="tf-savestate save-state quiet" id="tf-savestate" role="status"></span>
+            ${opts?.share ? '<button type="button" class="btn sm" id="tf-add-to-task" title="Send it to one of your tasks instead">Add to task…</button>' : ''}
             ${templatePickable ? `<button type="button" class="tf-template" id="tf-template" title="Start from a template" aria-label="Template${opts?.template ? `: ${esc(opts.template.name)}` : ''}">${ICON.template}${opts?.template ? `<span class="tf-template-label">${esc(opts.template.name)}</span>` : ''}</button>` : ''}
           </div>
         </div>
@@ -10608,15 +10628,35 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       removeDeletedTaskLocally(autoSaved);
     }
     // Attachments are uploaded into a project; they cannot follow the task elsewhere.
-    if (hadAttachments) toast('Attachments removed — attach them again for this project');
+    // What was shared to the app is attached again there.
+    const shared = opts?.share?.files?.length || 0;
+    if (hadAttachments && formImages.length + formFiles.length > shared) toast('Attachments removed — attach them again for this project');
     if (store) {
       // Its route is that project's: whether it is installed there, and where Back goes.
       root.innerHTML = '';
       carriedStoreForm = { projectId: nextProjectId, id: store.id, params: storeParams };
       return go(storeTaskRoute(nextProjectId, store.id), { replace: true });
     }
-    openTaskForm(wf, undefined, carried.trim(), undefined, { projectId: nextProjectId });
+    openTaskForm(wf, undefined, carried.trim(), undefined, { projectId: nextProjectId,
+      ...(opts?.share ? { share: { ...opts.share, text: carried.trim() } } : {}) });
   });
+  // Add to task…: what was shared goes to a task's message box instead; the draft made here goes.
+  $('#tf-add-to-task')?.addEventListener('click', () => chooseTaskForShare(async (task) => {
+    const promptName = consumingField(fields)?.name;
+    const text = (promptName ? $('#tf-body')?.querySelector(`[data-field="${CSS.escape(promptName)}"]`)?.value || '' : '').trim();
+    clearTimeout(saveTimer);
+    releaseFormKeys();
+    await saveChain;
+    if (draftId) {
+      const autoSaved = draftId;
+      draftId = null;
+      await api(`/api/tasks/${autoSaved}`, { method: 'DELETE' }).catch(() => {});
+      removeDeletedTaskLocally(autoSaved);
+    }
+    root.innerHTML = '';
+    if (activeFormToken === formToken) activeFormToken = null;
+    await addShareToTask(task, { text, files: opts.share.files || [] });
+  }));
   // Another template: the form starts over from it, keeping what you wrote
   // (an untouched prompt is the old template's, so the new one's replaces it)
   // and your attachments. The draft auto-saved here gives way to the new form.
@@ -11383,6 +11423,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     else closeForm();
   };
   document.addEventListener('keydown', taskFormKeydown, { capture: true, signal: formKeyController.signal });
+  // Shared to the app (Share to tavya): its files upload like picked ones, once the form is whole.
+  if (opts?.share?.files?.length) $('#tf-files')?._attach?.(opts.share.files);
 }
 
 // ── task page ─────────────────────────────────────────────────────────────────
@@ -20524,6 +20566,7 @@ function filesBarHtml({ pid, view, crumbs, tools = '' }) {
 
 function filesView(proj) {
   if (!proj) return '<div class="empty">No project.</div>';
+  if (S.filesView === 'offline') return offlineViewHtml({ pid: proj.id });
   const filePath = S.filesPath || '';
   const parts = FV.parts(filePath);
   const sharing = filesState().sharing.get(proj.id);
@@ -20660,8 +20703,9 @@ function installFilesKeys() {
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Backspace' || event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented) return;
     const page = $('#files-page');
-    if (!isFilesTab() || !page || document.querySelector('dialog[open]')) return;
+    if (!(isFilesTab() || S.tab === 'offline') || !page || document.querySelector('dialog[open], .files-menu')) return;
     if (event.target.closest?.('input, textarea, select, [contenteditable], dialog, .modal-overlay')) return;
+    if (page.dataset.view === 'offline') { if (offlineUp()) event.preventDefault(); return; }
     const up = filesUpRoute(page.dataset.project, page.dataset.path);
     if (!up) return;
     event.preventDefault();
@@ -20671,6 +20715,7 @@ function installFilesKeys() {
 
 async function wireFilesView(proj) {
   if (!proj) return;
+  if (S.filesView === 'offline') return wireOfflineView();
   const pid = proj.id;
   const filePath = S.filesPath || '';
   const bar = $('#files-address');
@@ -20699,6 +20744,9 @@ async function wireFilesView(proj) {
   try { node = await filesLoad(pid, filePath); }
   catch (error) {
     if (!shows()) return;
+    // Out of reach, and this device keeps it: its copy.
+    const held = KarmaxOffline.unreachable(error) && offlineViewable() ? offlineFiles()?.covering(pid, S.filesView || '', filePath) : null;
+    if (held) { S.offlineAt = { pin: held.pin.id, sub: held.sub }; return go(filesRoute(pid, '', 'offline')); }
     $('#files-body').innerHTML = `<div class="files-status error" role="alert"><span>${esc(plainError(error.message))}</span>
       <button class="btn sm" id="files-retry">Try again</button></div>`;
     $('#files-retry')?.addEventListener('click', () => { filesState().cache.clear(); $('#files-page').dataset.path = '\u0000'; renderMain(); });
@@ -20720,6 +20768,7 @@ async function wireFilesView(proj) {
     ...(node.kind === 'file' && node.writable ? { textTools: filesEditButtonHtml(), onText: (body, text) => wireFilesEditButton(pid, node, body, text) } : {}),
   });
   wireFileManager(pid, node);
+  paintOfflineState();
 }
 
 // ── Files: the file manager (wiki features/project-files) ──
@@ -21315,7 +21364,7 @@ function openFilesMenu(at, items) {
   menu.className = 'files-menu';
   menu.setAttribute('role', 'menu');
   menu.innerHTML = items.map((item, i) => item === '-' ? '<div class="files-menu-sep" role="separator"></div>'
-    : `<button type="button" role="menuitem" data-i="${i}"${item.disabled ? ' disabled' : ''}><span>${esc(item.label)}</span>${item.keys ? `<kbd>${esc(item.keys)}</kbd>` : ''}</button>`).join('');
+    : `<button type="button" role="${item.checked === undefined ? 'menuitem' : 'menuitemcheckbox'}" data-i="${i}"${item.checked === undefined ? '' : ` aria-checked="${!!item.checked}"`}${item.title ? ` title="${esc(item.title)}"` : ''}${item.disabled ? ' disabled' : ''}><span>${esc(item.label)}</span>${item.keys ? `<kbd>${esc(item.keys)}</kbd>` : ''}${item.checked ? '<span class="files-menu-check" aria-hidden="true">✓</span>' : ''}</button>`).join('');
   document.body.appendChild(menu);
   const box = at instanceof Element ? at.getBoundingClientRect() : { left: at.x, bottom: at.y, top: at.y };
   const width = menu.offsetWidth, height = menu.offsetHeight;
@@ -21355,6 +21404,7 @@ function filesItemMenu(pid) {
     '-',
     { label: 'Rename', keys: FILES_KEYS.rename, disabled: !writable || mounted || targets.length !== 1, run: () => renameFilesTarget(pid) },
     { label: 'Delete', keys: FILES_KEYS.del, disabled: !writable || mounted, run: () => deleteFilesTargets(pid) },
+    ...offlineMenuItems(pid),
   ];
 }
 function filesFolderMenu(pid) {
@@ -21491,7 +21541,8 @@ function wireFilesEditButton(pid, node, body, text) {
   body.querySelector('#files-edit')?.addEventListener('click', () => openFilesEditor(pid, node, text));
   if (S.filesEditOnOpen === node.path) { S.filesEditOnOpen = null; openFilesEditor(pid, node, text); }
 }
-function openFilesEditor(pid, node, text) {
+// `offline`: saved on this device instead (the Offline view): content → Promise, then `close()`.
+function openFilesEditor(pid, node, text, offline = null) {
   const body = $('#files-body');
   if (!body || body.querySelector('#files-editor')) return;
   const name = FV.parts(node.path).pop();
@@ -21510,17 +21561,20 @@ function openFilesEditor(pid, node, text) {
   const paint = () => { state.textContent = saving ? 'Saving…' : dirty() ? 'Edited' : ''; };
   const guard = (event) => { if (dirty()) { event.preventDefault(); event.returnValue = ''; } };
   addEventListener('beforeunload', guard);
-  const close = () => { removeEventListener('beforeunload', guard); refreshFilesPage(); };
+  const close = () => { removeEventListener('beforeunload', guard); if (offline) offline.close(); else refreshFilesPage(); };
   const save = async (overwrite = false) => {
     if (saving) return;
     if (!dirty()) return close();
     saving = true; paint();
     try {
-      await applyFileChanges(pid, [{ op: 'write', path: node.path, text: area.value, ...(overwrite ? {} : { expect: version ?? null }) }], `Saved ${name}`, { refresh: false });
+      if (offline) await offline.save(area.value);
+      else await applyFileChanges(pid, [{ op: 'write', path: node.path, text: area.value, ...(overwrite ? {} : { expect: version ?? null }) }], `Saved ${name}`, { refresh: false });
       text = area.value;
       close();
     } catch (error) {
       if (error.status === 409) toast(error.message, true, { label: 'Overwrite', fn: () => save(true) });
+      // tavya out of reach (or failing): kept on this device, uploaded once it answers.
+      else if (!offline && version && (KarmaxOffline.unreachable(error) || error.status >= 500) && await saveEditOffline(pid, node, area.value, version)) { text = area.value; close(); }
       else filesFail(error);
     } finally { saving = false; if (area.isConnected) paint(); }
   };
@@ -21537,6 +21591,18 @@ function openFilesEditor(pid, node, text) {
   });
   body.querySelector('#files-edit-save').addEventListener('click', () => save());
   body.querySelector('#files-edit-cancel').addEventListener('click', () => { if (!dirty() || confirm('Discard your changes?')) close(); });
+}
+
+// An edit tavya couldn't take now, kept in this device's outbox (wiki features/offline-files § Offline edits).
+async function saveEditOffline(pid, node, content, base) {
+  const engine = offlineFiles();
+  if (!engine || !offlineViewable()) return false;
+  try {
+    await engine.saveEdit({ projectId: pid, view: S.filesView || '', path: node.path, base, content, data: node.source?.kind === 'data',
+      name: FV.parts(node.path).pop(), projectName: projectById(pid)?.name || '' });
+  } catch { return false; }
+  toast('Saved on this device · uploads when online');
+  return true;
 }
 
 // ── the terminal ──
@@ -21725,6 +21791,470 @@ function artifactGalleryLinks(item) {
   return `${task}${where ? `<a class="btn sm" data-spa data-viewer-leave href="${esc(where)}" title="${esc(item.path)}">Show in Files</a>` : ''}`;
 }
 
+// ── Files: available offline (wiki features/offline-files) ──
+// In the phone and desktop apps (a shell with the TavyaOfflineFiles plugin):
+// "Available offline" in a row's ⋯ and right-click menus keeps a file or a
+// folder of the default or a branch view on this device. web/offline-files.js
+// is the one engine (pins in IndexedDB, bytes by the plugin); this is its UI:
+// marks on pinned rows, the Offline view (pins, the meter and the limit), the
+// offline shell the app opens into without a network, and its triggers (start,
+// coming back, `online`, a `files` change notice, every 15 minutes).
+const OFFLINE_SYNC_MS = 15 * 60_000;
+const OFFLINE_LIMITS = [1, 2, 5, 10, 20, 50].map((gb) => gb * 1024 ** 3);
+function offlineFiles() {
+  if (offlineFiles.engine !== undefined) return offlineFiles.engine;
+  const plugin = nativePlugin('TavyaOfflineFiles');
+  const Offline = globalThis.KarmaxOffline;
+  offlineFiles.engine = plugin && Offline ? Offline.create({ plugin, request: (path, opts) => api(path, opts), origin: location.origin,
+    kind: desktopShell() ? 'desktop' : 'phone', device: offlineDeviceName, told: offlineEditTold }) : null;
+  offlineFiles.engine?.on(() => paintOfflineState());
+  return offlineFiles.engine;
+}
+// The device, as a copy kept beside a file names it: "notes (offline edit, iPhone 2026-11-28 14.05).md".
+function offlineDeviceName() {
+  if (desktopShell()) return desktopOsName();
+  if (nativePlatform() === 'ios') return /iPad/.test(navigator.userAgent || '') ? 'iPad' : 'iPhone';
+  return nativePlatform() === 'android' ? 'Android' : '';
+}
+// An offline edit reached tavya: said once, as it lands.
+function offlineEditTold(result, edit) {
+  const name = edit.name || FV.parts(edit.path).pop();
+  if (result.result === 'merged') toast('Merged with newer changes', false, { label: 'Show', fn: () => go(filesRoute(edit.projectId, edit.path, edit.view)) });
+  else if (result.result === 'kept') toast(`Kept both: ${FV.parts(result.path).pop()}`, false, { label: 'Show', fn: () => go(filesRoute(edit.projectId, result.path, edit.view)) });
+  else toast(`Uploaded ${name}`);
+  if (isFilesTab() && S.filesView !== 'offline' && filesProjectId() === edit.projectId && !$('#files-editor')) refreshFilesPage();
+}
+// Offline copies are one person's: another account, signing out or a revoked app wipes them (never an edit not uploaded yet).
+async function startOfflineFiles(user) {
+  const engine = offlineFiles();
+  if (!engine) return;
+  await engine.ensureOwner(typeof user === 'object' ? user?.id : user);
+  if (!startOfflineFiles.wired) {
+    startOfflineFiles.wired = true;
+    window.addEventListener('online', () => offlineSync());
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && Date.now() - (offlineSync.at || 0) > 60_000) offlineSync(); });
+    nativePlugin('App')?.addListener?.('resume', () => offlineSync());
+    setInterval(() => offlineSync(), OFFLINE_SYNC_MS);
+  }
+  offlineSync();
+}
+function offlineSync() {
+  const engine = offlineFiles();
+  if (!engine) return Promise.resolve();
+  offlineSync.at = Date.now();
+  return engine.sync().catch(() => {});
+}
+// A project's files changed on tavya: its pins are checked again (once, for a burst of notices).
+function noteOfflineFilesChange(notice) {
+  const engine = offlineFiles();
+  if (!engine || notice.area !== 'files' || !engine.pins().some((pin) => pin.projectId === notice.projectId)) return;
+  clearTimeout(noteOfflineFilesChange.timer);
+  noteOfflineFilesChange.timer = setTimeout(() => offlineSync(), 1500);
+}
+
+const OFFLINE_ICON = '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="currentColor"/><path d="M8 4.6v5.2m-2.4-2.3L8 9.9l2.4-2.4" fill="none" stroke="var(--surface, #fff)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const OFFLINE_REASONS = { limit: 'over this device’s limit', offline: 'offline', failed: 'couldn’t download' };
+function offlineClock(at) {
+  if (!at) return 'never';
+  const date = new Date(at);
+  return Date.now() - at < 86_400_000 ? date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : date.toLocaleDateString();
+}
+// A pin's state, as the mark on its row shows it.
+function offlineMarkState(pin) {
+  const engine = offlineFiles();
+  if (engine?.updating(pin.id) || pin.state === 'updating') return 'updating';
+  return pin.state === 'gone' ? 'gone' : pin.state === 'stale' || pin.pending ? 'stale' : 'current';
+}
+function offlineMarkTitle(pin) {
+  const state = offlineMarkState(pin);
+  if (state === 'updating') return 'Updating…';
+  if (state === 'gone') return 'Not on tavya any more';
+  if (state === 'stale') return `Out of date${pin.reason && OFFLINE_REASONS[pin.reason] ? `: ${OFFLINE_REASONS[pin.reason]}` : ''} · checked ${offlineClock(pin.checkedAt)}`;
+  return `Available offline · checked ${offlineClock(pin.checkedAt)}`;
+}
+function offlineMarkHtml(pin) {
+  return `<span class="offline-mark" data-state="${offlineMarkState(pin)}" title="${esc(offlineMarkTitle(pin))}" role="img" aria-label="${esc(offlineMarkTitle(pin))}">${OFFLINE_ICON}</span>`;
+}
+// Views that can be kept: the default and branches (a task's world is ephemeral).
+function offlineViewable(view = S.filesView || '') { return !view || view.startsWith('branch:'); }
+
+// The marks on the Files page: pinned rows, and the place itself when a pin holds it.
+function paintOfflineState() {
+  const engine = offlineFiles();
+  if (!engine || !(isFilesTab() || S.tab === 'offline')) return;
+  const page = $('#files-page');
+  if (!page) return;
+  if (page.dataset.view === 'offline') return paintOfflineView();
+  const pid = page.dataset.project, view = page.dataset.view || '', here = page.dataset.path || '';
+  if (!pid || !offlineViewable(view)) return;
+  document.querySelectorAll('#files-body .files-row').forEach((row) => {
+    row.querySelectorAll('.offline-mark, .offline-edit-chip').forEach((old) => old.remove());
+    const at = FV.join(here, row.dataset.name);
+    const held = engine.covering(pid, view, at);
+    if (held?.exact) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', offlineMarkHtml(held.pin));
+    const edit = engine.editFor(pid, view, at);
+    if (edit) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', offlineEditChipHtml(edit));
+  });
+  const source = $('#files-source');
+  source?.querySelector('.offline-mark')?.remove();
+  const held = engine.covering(pid, view, here);
+  if (held && source) source.insertAdjacentHTML('afterbegin', offlineMarkHtml(held.pin));
+  // A file with an edit waiting here: what became of it, and what can be done.
+  const edit = S.filesNode?.kind === 'file' && S.filesNode.path === here && !$('#files-editor') ? engine.editFor(pid, view, here) : null;
+  paintOfflineEditBar(edit);
+}
+
+// ── offline edits: the outbox's marks and bar (wiki features/offline-files § Offline edits) ──
+function offlineEditTitle(edit) {
+  if (edit.state === 'refused') return `Not on tavya: ${edit.reason || 'you can’t change this file'}`;
+  if (edit.state === 'failed') return `Not on tavya yet: ${edit.reason || 'it failed'} · tries again`;
+  return 'Saved on this device · uploads when tavya can be reached';
+}
+function offlineEditChipHtml(edit) {
+  return `<span class="offline-edit-chip" data-state="${esc(edit.state || 'queued')}" title="${esc(offlineEditTitle(edit))}">Edited offline</span>`;
+}
+// Above the file (outside what the viewer redraws): the chip and, once tavya
+// refused it, Save a copy / Download; Discard always. No edit: none.
+function paintOfflineEditBar(edit) {
+  $('#offline-edit-bar')?.remove();
+  const body = $('#files-body');
+  if (!body || !edit) return;
+  const engine = offlineFiles();
+  const refused = edit.state === 'refused';
+  const opens = engine.canOpenEdit() && !desktopShell();
+  body.insertAdjacentHTML('beforebegin', `<div class="offline-edit-bar" id="offline-edit-bar" role="status">${offlineEditChipHtml(edit)}
+    ${refused ? '<span class="offline-edit-why">You can’t change this file</span>' : ''}<span class="files-spacer"></span>
+    ${refused ? `<button type="button" class="btn sm" data-edit-act="copy" title="Save it as a new file">Save a copy…</button>
+      <button type="button" class="btn sm" data-edit-act="download">${opens ? 'Open in…' : 'Download'}</button>` : ''}
+    <button type="button" class="btn sm" data-edit-act="discard" title="Throw this edit away">Discard</button></div>`);
+  const bar = $('#offline-edit-bar');
+  bar.querySelectorAll('[data-edit-act]').forEach((button) => button.addEventListener('click', () => offlineEditAction(button.dataset.editAct, edit, opens)));
+}
+async function offlineEditAction(act, edit, opens) {
+  const engine = offlineFiles();
+  const name = edit.name || FV.parts(edit.path).pop();
+  try {
+    if (act === 'discard') {
+      if (!confirm(`Discard your offline edit of ${name}?`)) return;
+      await engine.discardEdit(edit.id);
+    } else if (act === 'download') {
+      if (opens) return await engine.openEdit(edit.id, name);
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(new Blob([edit.content], { type: 'text/plain;charset=utf-8' }));
+      link.download = name;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
+      return;
+    } else if (act === 'copy') {
+      const to = (await promptText('Save a copy as', edit.path))?.trim();
+      if (!to) return;
+      await engine.saveEditCopy(edit.id, to);
+      toast(`Saved ${FV.parts(to).pop()}`, false, { label: 'Show', fn: () => go(filesRoute(edit.projectId, to, edit.view)) });
+    }
+  } catch (error) { return filesFail(error); }
+  if ($('#files-editor')) return;
+  if ($('#files-page')?.dataset.view === 'offline') { delete $('#files-body').dataset.shows; paintOfflineView(); }
+  else if (isFilesTab()) refreshFilesPage();
+}
+
+// ⋯ and right-click: keep the targets offline, or stop.
+function offlineMenuItems(pid) {
+  const engine = offlineFiles();
+  const view = S.filesView || '';
+  const targets = filesTargets();
+  if (!engine || !offlineViewable(view) || targets.length !== 1 || !['file', 'directory'].includes(targets[0].kind)) return [];
+  const [target] = targets;
+  const held = engine.covering(pid, view, target.path);
+  const file = held && target.kind === 'file' ? engine.node(held.pin, held.sub) : null;
+  return ['-',
+    held && !held.exact
+      ? { label: 'Available offline', checked: true, disabled: true, title: 'In a folder kept offline', run: () => {} }
+      : { label: 'Available offline', checked: !!held, run: () => held ? engine.unpin(held.pin.id) : keepOffline(pid, view, target) },
+    ...(file?.hash && engine.open ? [{ label: 'Open in…', run: () => openOfflineExternally(file, target.path) }] : [])];
+}
+
+// Keep a place offline: a folder first says what it takes (and refuses past the limit).
+async function keepOffline(pid, view, target) {
+  const engine = offlineFiles();
+  const name = FV.parts(target.path).pop() || projectSlug(projectById(pid));
+  let prepared;
+  try { prepared = await engine.prepare({ projectId: pid, view, path: target.path }); }
+  catch (error) { return toast(plainError(error.message), true); }
+  if (prepared.manifest.kind === 'directory') { if (!(await confirmKeepOffline(name, prepared))) return; }
+  else if (!prepared.fits) return toast(prepared.message, true);
+  const proj = projectById(pid);
+  engine.pin({ projectId: pid, view, path: target.path, info: { name, projectName: proj?.name || '', organizationId: proj?.organizationId || '' } }, prepared)
+    .catch((error) => toast(plainError(error.message), true));
+}
+function confirmKeepOffline(name, prepared) {
+  return new Promise((resolve) => {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'modal-card offline-keep-dialog';
+    dialog.setAttribute('aria-labelledby', 'offline-keep-title');
+    const count = prepared.manifest.files.length;
+    dialog.innerHTML = `<h2 id="offline-keep-title">Keep <code>${esc(name)}</code> offline?</h2>
+      <p class="offline-keep-meta">${count.toLocaleString()} file${count === 1 ? '' : 's'} · ${esc(FV.formatBytes(prepared.manifest.bytes))}</p>
+      ${prepared.fits ? '' : `<p class="offline-keep-refused" role="alert">${esc(prepared.message)}</p>`}
+      <div class="offline-keep-actions"><button class="btn primary" type="button" data-keep${prepared.fits ? '' : ' disabled'}>Keep offline</button><button class="btn" type="button" data-cancel>Cancel</button></div>`;
+    document.body.appendChild(dialog);
+    const done = (value) => { dialog.close(); dialog.remove(); resolve(value); };
+    dialog.querySelector('[data-keep]').addEventListener('click', () => done(true));
+    dialog.querySelector('[data-cancel]').addEventListener('click', () => done(false));
+    dialog.addEventListener('cancel', (event) => { event.preventDefault(); done(false); });
+    dialog.addEventListener('click', (event) => { if (event.target === dialog) done(false); });
+    dialog.showModal();
+    dialog.querySelector(prepared.fits ? '[data-keep]' : '[data-cancel]').focus();
+  });
+}
+async function openOfflineExternally(file, filePath) {
+  try { await offlineFiles().open(file.hash, FV.parts(filePath).pop() || 'file'); }
+  catch (error) { toast(plainError(error?.message || 'Couldn’t open it'), true); }
+}
+
+// ── the Offline view: what this device keeps (online in Files' view picker; offline, the whole app) ──
+// Pins first; inside one, its files as they were last downloaded, shown from
+// this device's copies. Where it is lives in S.offlineAt ({pin, sub}), not the URL.
+function offlineState() { return (S.offlineAt ||= { pin: null, sub: '' }); }
+function offlinePinName(pin) { return pin.name || FV.parts(pin.path).pop() || pin.projectName || 'project'; }
+function offlinePinMeta(pin) {
+  const branch = KarmaxOffline.branchOf(pin.view);
+  return [pin.projectName, FV.parts(pin.path).slice(0, -1).join('/'), branch && `branch ${branch}`].filter(Boolean).join(' · ');
+}
+function offlinePinSize(pin) {
+  const seen = new Map();
+  for (const file of pin.files || []) seen.set(file.version, file.size);
+  let total = 0; for (const size of seen.values()) total += size;
+  return total;
+}
+function offlineViewHtml({ shell = false, pid = null } = {}) {
+  return `<div class="files-page offline-view" id="files-page" data-scope="${shell ? 'offline' : 'project'}" data-project="${esc(pid || '')}" data-path="" data-view="offline">
+    ${filesBarHtml({ pid: shell ? null : pid, view: 'offline', crumbs: '<nav class="files-crumbs" aria-label="Path" id="offline-crumbs"></nav>',
+      tools: '<span class="files-actions" id="files-actions"></span><span class="offline-meter" id="offline-meter"></span>' })}
+    <div class="files-body" id="files-body"><div class="files-status" role="status" aria-busy="true">Loading…</div></div>
+  </div>`;
+}
+async function wireOfflineView({ shell = false } = {}) {
+  const engine = offlineFiles();
+  if (!engine) { $('#files-body').innerHTML = '<div class="files-status muted">Files are kept offline in the tavya apps.</div>'; return; }
+  const pid = $('#files-page')?.dataset.project;
+  if (pid) $('#files-view')?.addEventListener('click', () => openFilesViewPicker(pid));
+  installFilesKeys();
+  await engine.load();
+  paintOfflineView({ shell });
+}
+async function paintOfflineView({ shell = $('#files-page')?.dataset.scope === 'offline' } = {}) {
+  const engine = offlineFiles();
+  const body = $('#files-body');
+  // Never under someone typing: the editor repaints the view when it closes.
+  if (!engine || !body || $('#files-page')?.dataset.view !== 'offline' || body.querySelector('#files-editor')) return;
+  const at = offlineState();
+  // An edit no pin holds any more (let go, or a cleared WebView): shown on its own.
+  const loose = String(at.pin || '').startsWith('edit:') ? engine.edits().find((edit) => `edit:${edit.id}` === at.pin) : null;
+  if (loose) return paintLooseEdit(body, loose);
+  const shown = at.pin ? engine.get(at.pin) : null;
+  if (!shown || engine.node(shown, at.sub)?.kind !== 'file') paintOfflineEditBar(null);
+  const pin = at.pin ? engine.get(at.pin) : null;
+  if (at.pin && !pin) { at.pin = null; at.sub = ''; }
+  const crumbs = $('#offline-crumbs');
+  const segments = pin ? FV.parts(at.sub) : [];
+  if (crumbs) crumbs.innerHTML = [`<a class="files-crumb files-crumb-root" href="#" data-offline-go="" ${pin ? '' : 'aria-current="page"'} title="What this device keeps">This device</a>`,
+    ...(pin ? [`<span class="files-sep" aria-hidden="true">/</span><a class="files-crumb" href="#" data-offline-go="${esc(pin.id)}\n"${segments.length ? '' : ' aria-current="page"'}>${esc(offlinePinName(pin))}</a>`] : []),
+    ...segments.map((part, i) => `<span class="files-sep" aria-hidden="true">/</span><a class="files-crumb" href="#" data-offline-go="${esc(pin.id)}\n${esc(segments.slice(0, i + 1).join('/'))}"${i === segments.length - 1 ? ' aria-current="page"' : ''}>${esc(part)}</a>`)].join('');
+  crumbs?.querySelectorAll('[data-offline-go]').forEach((link) => link.addEventListener('click', (event) => {
+    event.preventDefault();
+    const [id, sub = ''] = link.dataset.offlineGo.split('\n');
+    offlineGo(id || null, sub);
+  }));
+  paintOfflineMeter(shell);
+  const actions = $('#files-actions');
+  if (actions) actions.innerHTML = '';
+  if (!pin) {
+    const pins = [...engine.pins()].sort((a, b) => (a.projectName || '').localeCompare(b.projectName || '') || offlinePinName(a).localeCompare(offlinePinName(b)));
+    const edits = engine.edits();
+    const loose = edits.filter((edit) => !engine.covering(edit.projectId, edit.view, edit.path));
+    const editsIn = (p) => edits.filter((edit) => engine.covering(edit.projectId, edit.view, edit.path)?.pin.id === p.id);
+    const shows = `root\n${pins.map((p) => `${p.id}:${offlineMarkState(p)}:${p.checkedAt}`).join(',')}\n${edits.map((edit) => `${edit.id}:${edit.rev}:${edit.state}`).join(',')}`;
+    if (body.dataset.shows === shows) return;
+    body.dataset.shows = shows;
+    body.innerHTML = pins.length || loose.length ? `<ul class="files-list" role="list">${loose.map((edit) => `<li class="files-row kind-file" data-edit="${esc(edit.id)}" data-name="${esc(edit.name)}">
+        <a class="files-link" href="#" data-offline-go="edit:${esc(edit.id)}\n"><span class="files-icon">${FV.ICONS.file}</span>
+          <span class="files-name">${esc(edit.name)}</span><span class="offline-pin-meta">${esc([edit.projectName, FV.parts(edit.path).slice(0, -1).join('/'), KarmaxOffline.branchOf(edit.view) && `branch ${KarmaxOffline.branchOf(edit.view)}`].filter(Boolean).join(' · '))}</span>${offlineEditChipHtml(edit)}</a>
+        <span class="files-size">${esc(FV.formatBytes(new Blob([edit.content]).size))}</span></li>`).join('')}${pins.map((p) => `<li class="files-row kind-${p.kind === 'directory' ? 'directory' : 'file'}" data-pin="${esc(p.id)}" data-name="${esc(offlinePinName(p))}">
+        <a class="files-link" href="#" data-offline-go="${esc(p.id)}\n"><span class="files-icon">${p.kind === 'directory' ? FV.ICONS.directory : FV.ICONS.file}</span>
+          <span class="files-name">${esc(offlinePinName(p))}</span><span class="offline-pin-meta">${esc(offlinePinMeta(p))}</span>${offlineMarkHtml(p)}${editsIn(p).length ? offlineEditChipHtml(editsIn(p)[0]) : ''}</a>
+        <span class="files-size">${esc(FV.formatBytes(offlinePinSize(p)))}</span>
+        <button type="button" class="files-more" title="More" aria-label="More for ${esc(offlinePinName(p))}" aria-haspopup="menu" tabindex="-1">${FM_ICON.more}</button></li>`).join('')}</ul>`
+      : `<div class="files-status muted">${shell ? 'You’re offline. Files you keep offline show here.' : 'Nothing yet. Choose Available offline in a file’s or folder’s ⋯ menu.'}</div>`;
+    body.querySelectorAll('[data-offline-go]').forEach((link) => link.addEventListener('click', (event) => { event.preventDefault(); offlineGo(link.dataset.offlineGo.split('\n')[0], ''); }));
+    const menu = (row, at) => {
+      const p = engine.get(row.dataset.pin || '');
+      if (!p) return;
+      const file = p.kind === 'file' ? engine.node(p, '') : null;
+      openFilesMenu(at, [
+        ...(!shell && projectById(p.projectId) ? [{ label: 'Show on tavya', run: () => { S.offlineAt = null; go(filesRoute(p.projectId, p.path, p.view)); } }] : []),
+        ...(file?.hash ? [{ label: 'Open in…', run: () => openOfflineExternally(file, p.path) }] : []),
+        { label: 'Remove from this device', run: () => engine.unpin(p.id) },
+      ]);
+    };
+    body.querySelectorAll('.files-more').forEach((button) => button.addEventListener('click', () => menu(button.closest('.files-row'), button)));
+    body.querySelector('.files-list')?.addEventListener('contextmenu', (event) => {
+      const row = event.target.closest('.files-row');
+      if (!row) return;
+      event.preventDefault();
+      menu(row, { x: event.clientX, y: event.clientY });
+    });
+    wireOfflineListKeys(body);
+    return;
+  }
+  const node = engine.node(pin, at.sub);
+  const key = `${pin.id}\n${at.sub}\n${pin.revision}\n${offlineMarkState(pin)}\n${engine.edits().map((edit) => `${edit.id}:${edit.rev}:${edit.state}`).join(',')}`;
+  if (body.dataset.shows === key) return;
+  body.dataset.shows = key;
+  if (!node) { body.innerHTML = `<div class="files-status muted">Nothing here on this device.</div>`; return; }
+  const status = `<div class="offline-place">${offlineMarkHtml(pin)}<span>${esc(offlineMarkTitle(pin))}</span></div>`;
+  if (node.kind === 'directory') {
+    body.innerHTML = `${status}<div id="offline-listing"></div>`;
+    FV.render(body.querySelector('#offline-listing'), { ...node, path: at.sub }, { href: () => '#', raw: () => '', emptyRoot: 'Empty folder', shows: () => true });
+    body.querySelectorAll('#offline-listing .files-row').forEach((row) => {
+      const edit = engine.editFor(pin.projectId, pin.view, FV.join(pin.path, FV.join(at.sub, row.dataset.name)));
+      if (edit) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', offlineEditChipHtml(edit));
+    });
+    body.querySelectorAll('.files-link').forEach((link) => link.addEventListener('click', (event) => {
+      event.preventDefault();
+      offlineGo(pin.id, FV.join(at.sub, link.closest('.files-row').dataset.name));
+    }));
+    wireOfflineListKeys(body);
+    return;
+  }
+  await showOfflineFile(body, pin, node, status);
+}
+function wireOfflineListKeys(body) {
+  const links = [...body.querySelectorAll('.files-link')];
+  body.querySelector('.files-list')?.addEventListener('keydown', (event) => {
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+    event.preventDefault();
+    const at = links.indexOf(document.activeElement);
+    links[Math.max(0, Math.min(links.length - 1, at < 0 ? 0 : at + (event.key === 'ArrowDown' ? 1 : -1)))]?.focus();
+  });
+}
+function offlineGo(pinId, sub = '') {
+  const at = offlineState();
+  at.pin = pinId || null;
+  at.sub = pinId ? sub : '';
+  const body = $('#files-body');
+  if (body) delete body.dataset.shows;
+  paintOfflineView();
+}
+// Backspace on the Offline view: one folder up, then the pins.
+function offlineUp() {
+  const at = offlineState();
+  if (!at.pin) return false;
+  if (at.sub) offlineGo(at.pin, FV.parent(at.sub)); else offlineGo(null);
+  return true;
+}
+// A file from this device's copy, in the Files viewer; "Open in…" hands it to the OS.
+async function showOfflineFile(body, pin, node, status) {
+  const engine = offlineFiles();
+  const shows = () => body.isConnected && offlineState().pin === pin.id && body.dataset.shows?.startsWith(`${pin.id}\n${offlineState().sub}\n`);
+  // An edit waiting to upload is what this device shows of the file.
+  const edit = engine.editFor(pin.projectId, pin.view, node.path);
+  let bytes;
+  try { bytes = edit ? { blob: new Blob([edit.content]) } : await engine.bytes(node.hash); }
+  catch (error) { body.innerHTML = `${status}<div class="files-status error" role="alert">${esc(plainError(error?.message || 'Couldn’t read the copy'))}</div>`; return; }
+  if (!shows()) return;
+  renderOfflineText(body, { projectId: pin.projectId, view: pin.view, path: node.path, version: node.version, projectName: pin.projectName,
+    node: { ...node, size: edit ? bytes.blob.size : node.size } }, edit, bytes, status, shows);
+}
+// An edit no pin holds: its own place in the Offline view, until it uploads or is discarded.
+function paintLooseEdit(body, edit) {
+  const crumbs = $('#offline-crumbs');
+  if (crumbs) {
+    crumbs.innerHTML = `<a class="files-crumb files-crumb-root" href="#" data-offline-go="" title="What this device keeps">This device</a><span class="files-sep" aria-hidden="true">/</span><a class="files-crumb" href="#" aria-current="page">${esc(edit.name)}</a>`;
+    crumbs.querySelector('[data-offline-go]').addEventListener('click', (event) => { event.preventDefault(); offlineGo(null); });
+  }
+  const key = `edit:${edit.id}\n\n${edit.rev}:${edit.state}`;
+  if (body.dataset.shows === key) return;
+  body.dataset.shows = key;
+  const shows = () => body.isConnected && body.dataset.shows === key;
+  const bytes = { blob: new Blob([edit.content]) };
+  renderOfflineText(body, { projectId: edit.projectId, view: edit.view, path: edit.path, version: edit.base, projectName: edit.projectName,
+    node: { path: edit.path, kind: 'file', size: bytes.blob.size, version: edit.base } }, edit, bytes, '', shows);
+}
+// A file of the Offline view in the Files viewer, from the device's copy or its
+// waiting edit; text gets Edit (saved here, uploaded when tavya answers).
+function renderOfflineText(body, place, edit, bytes, status, shows) {
+  const engine = offlineFiles();
+  const node = place.node;
+  const name = FV.parts(place.path).pop();
+  const actions = $('#files-actions');
+  const opensEdit = edit && engine.canOpenEdit();
+  // An edit's text gets a URL of its own (Raw, Download), the last one let go.
+  if (bytes.blob && !bytes.url) {
+    if (renderOfflineText.url) URL.revokeObjectURL(renderOfflineText.url);
+    bytes.url = renderOfflineText.url = URL.createObjectURL(bytes.blob);
+  }
+  if (actions && (node.hash || opensEdit)) {
+    actions.innerHTML = `<button type="button" class="btn sm" id="offline-open" title="Open in another app">Open in…</button>`;
+    $('#offline-open').addEventListener('click', () => opensEdit ? engine.openEdit(edit.id, name).catch((error) => filesFail(error)) : openOfflineExternally(node, node.path));
+  }
+  body.innerHTML = `${status}<div id="offline-file"></div>`;
+  paintOfflineEditBar(edit);
+  const offline = {
+    save: async (content) => {
+      await engine.saveEdit({ projectId: place.projectId, view: place.view, path: place.path, base: edit?.base || place.version, content, name, projectName: place.projectName });
+      toast('Saved on this device · uploads when online');
+      offlineSync();
+    },
+    close: () => { body.querySelector('#files-editor')?.remove(); delete body.dataset.shows; paintOfflineView(); },
+  };
+  FV.render(body.querySelector('#offline-file'), { ...node, path: node.path }, {
+    href: () => '#', raw: () => bytes.url || '', shows, from: null,
+    // The copy's bytes; text unless the first 8 KB hold a NUL, as files/raw decides.
+    fetch: async () => {
+      const blob = bytes.blob || await (await fetch(bytes.url)).blob();
+      const head = new Uint8Array(await blob.slice(0, 8192).arrayBuffer());
+      return new Response(blob, { headers: { 'content-type': head.includes(0) ? 'application/octet-stream' : 'text/plain; charset=utf-8' } });
+    },
+    markdown: (el, text, after) => mountMarkdownSurface(el, (math) => renderMarkdown(text, { math }), after),
+    markdownTools: texToggleHtml(), wireTools: wireTexToggles, copy: (text) => copyToClipboard(text).then(() => toast('Copied')), errorText: plainError,
+    ...(place.version ? { textTools: filesEditButtonHtml(), onText: (target, text) => {
+      target.querySelector('#files-edit')?.addEventListener('click', () => openFilesEditor(place.projectId, node, text, offline));
+    } } : {}),
+  });
+}
+// "1.2 GB of 2 GB", the limit chosen beside it.
+async function paintOfflineMeter(shell) {
+  const engine = offlineFiles();
+  const meter = $('#offline-meter');
+  if (!engine || !meter) return;
+  if (shell) {
+    const { checkedAt } = engine.status();
+    meter.innerHTML = `<span class="offline-pill" title="Shows what this device keeps. Reconnects by itself.">Offline · checked ${esc(checkedAt ? fmtAgo(checkedAt) : 'never')}</span>`;
+    return;
+  }
+  const { used, limit } = await engine.usage();
+  const options = [...new Set([...OFFLINE_LIMITS, limit])].sort((a, b) => a - b);
+  meter.innerHTML = `<span class="offline-meter-bar" aria-hidden="true"><span style="width:${Math.min(100, Math.round(used / limit * 100))}%"></span></span>
+    <span>${esc(FV.formatBytes(used))} of</span>
+    <select id="offline-limit" class="offline-limit" aria-label="Limit on this device" title="Space this device may use for offline files">${options.map((bytes) =>
+      `<option value="${bytes}"${bytes === limit ? ' selected' : ''}>${esc(FV.formatBytes(bytes))}</option>`).join('')}</select>`;
+  meter.querySelector('#offline-limit').addEventListener('change', (event) => engine.setLimit(Number(event.target.value)).catch(() => {}));
+}
+
+// Without a network the app opens here instead of the offline page: Files, pins only.
+async function renderOfflineShell() {
+  document.body.classList.remove('landing-active');
+  document.title = `Offline · ${siteName()}`;
+  S.tab = 'offline';
+  $('#app').innerHTML = `<div class="offline-shell">${offlineViewHtml({ shell: true })}</div>`;
+  await wireOfflineView({ shell: true });
+  // Back online: the console proper (the service worker never serves a stale one online).
+  window.addEventListener('online', () => location.reload(), { once: true });
+  offlineFiles()?.on(() => paintOfflineMeter(true));
+}
+
 // ── Files: which tree (the view picker) ──
 // Default: the branches tasks start from. A branch: each repository on it
 // where it has one, else its default. A task: its world, live while it runs,
@@ -21743,6 +22273,7 @@ function filesViewLabelHtml(pid, view) {
     return `${FV.ICONS.directory}<span class="files-view-name">#${esc(value)} ${esc(info?.title || task?.title || '')}</span>${mode}${caret}`;
   }
   if (kind === 'branch') return `${branchIcon}<span class="files-view-name">${esc(value)}</span>${caret}`;
+  if (view === 'offline') return `${OFFLINE_ICON}<span class="files-view-name">Available offline</span>${caret}`;
   const views = filesState().views.get(pid)?.data;
   const defaults = [...new Set((views?.repositories || []).filter((r) => r.role !== 'project-wiki').map((r) => r.default))];
   return `${branchIcon}<span class="files-view-name">${esc(defaults.length === 1 ? defaults[0] : 'Default branches')}</span>${caret}`;
@@ -21789,7 +22320,8 @@ async function openFilesViewPicker(pid) {
   const close = () => { menu.remove(); button.setAttribute('aria-expanded', 'false'); document.removeEventListener('pointerdown', outside, true); };
   const outside = (event) => { if (!menu.contains(event.target) && event.target !== button && !button.contains(event.target)) close(); };
   document.addEventListener('pointerdown', outside, true);
-  const pick = (value) => { close(); go(filesRoute(pid, S.filesPath, value)); };
+  // The Offline view starts at what the device keeps; other views keep the place.
+  const pick = (value) => { close(); go(filesRoute(pid, value === 'offline' ? '' : S.filesPath, value)); };
   const paint = () => {
     const query = input.value.trim().toLowerCase();
     const shown = options.filter((option) => !query || option.search.includes(query));
@@ -21832,6 +22364,9 @@ async function openFilesViewPicker(pid) {
           note: repos.length > 1 && inRepos.length < repos.length ? inRepos.join(', ') : '' })),
     ];
     if (views.error) options.push({ group: 'Branches', value: S.filesView || '', search: '', html: `<span class="files-view-note">${esc(plainError(views.error))}</span>` });
+    // What this device keeps (the apps).
+    if (offlineFiles()) options.push({ group: 'This device', value: 'offline', search: 'available offline device', html: 'Available offline',
+      note: `${offlineFiles().pins().length} kept` });
     active = Math.max(0, options.findIndex((option) => option.value === (S.filesView || '')));
     paint();
     const label = $('#files-view');
@@ -27503,10 +28038,14 @@ function wireInboxNotices() {
 }
 
 // ── the phone apps (wiki features/phone-apps) ────────────────────────────────
-// The Android and iOS apps (mobile/) are this console in a WebView, plus what
-// a website does badly on a phone: speech recognition, push and the sign-in.
-// Their native code reaches the page as window.Capacitor; nothing here is
-// bundled into the app, so the console stays one codebase.
+// The Android and iOS apps (mobile/) and the desktop apps (desktop/, wiki
+// features/desktop-apps) are this console in a WebView, plus what a website
+// does badly there: speech recognition, push, the sign-in, a badge. Their
+// native code reaches the page as window.Capacitor — Capacitor's own on
+// phones, the same shape from the Electron preload (getPlatform 'electron';
+// wiki planned/native-apps-round-2 § contracts) — so nothing here is bundled
+// into an app and the console stays one codebase. Code asks for a plugin
+// (nativePlugin), never a platform name, except in words people read.
 function nativeApp() {
   try { return typeof window !== 'undefined' && window.Capacitor?.isNativePlatform?.() === true; } catch { return false; }
 }
@@ -27517,6 +28056,14 @@ function nativePlugin(name) {
   return cap.Plugins?.[name] || null;
 }
 function nativePlatform() { return nativeApp() ? window.Capacitor.getPlatform?.() || '' : ''; }
+// The desktop shell's own jobs: badge, Ask hotkey, open at login, updates, raising its window.
+function desktopShell() { return nativePlugin('TavyaDesktop'); }
+// Which computer, in words: "Mac" or "Linux".
+function desktopOsName() { return /Mac/i.test(navigator.platform || navigator.userAgent || '') ? 'Mac' : /Win/i.test(navigator.platform || '') ? 'Windows' : 'Linux'; }
+// Store rules (App Store 3.1.1, Google Play payments) bind the phone apps, so
+// they sell nothing: Plan & billing is read-only there. The desktop apps are
+// downloaded from tavya.io, not a store, and keep the website's Plan & billing.
+function storeApp() { return nativeApp() && !desktopShell(); }
 
 // The platform's speech recognizer behind the browser's SpeechRecognition
 // interface, so dictation (toggleDictation) is the same code in a browser and
@@ -27562,6 +28109,172 @@ function nativeRecognitionClass() {
   };
 }
 
+// ── dictation on the server (wiki features/push-and-voice § Server-side dictation)
+// Where neither the app nor the browser recognizes speech (the desktop app's
+// Electron, Firefox), the microphone is recorded here and each phrase, cut at a
+// pause, is sent to POST /api/speech/transcriptions, which answers its words on
+// the organization's credit. Same SpeechRecognition interface, so dictation
+// (toggleDictation) is the same code: each phrase's words arrive as a final
+// result, in the order spoken, while "…" by the mic says one is on its way.
+const SERVER_SPEECH = {
+  frameMs: 50,
+  /** Silence that ends a phrase: a breath between words is shorter. */
+  pauseMs: 700,
+  /** Less voice than this is a click or a cough, not sent. */
+  minVoiceMs: 250,
+  /** A phrase never runs past this (the server takes ≤ 30 s). */
+  maxPhraseMs: 25_000,
+  /** A recording that heard nothing restarts, so a phrase starts at most this much before its first word. */
+  idleMs: 2_000,
+  /** Voice is this much louder than the room's quiet (and above an absolute floor). */
+  voiceOverFloor: 3,
+  minVoiceLevel: 0.01,
+  /** The room's quiet: a quiet moment of the last few seconds (speech has many), at most this. */
+  floorFrames: 100,
+  maxFloor: 0.02,
+  timeoutMs: 20_000,
+};
+function serverRecognitionClass() {
+  if (typeof window === 'undefined' || !S.meta?.serverDictation || !S.organizationId) return null;
+  if (!navigator.mediaDevices?.getUserMedia || typeof window.MediaRecorder !== 'function' || !(window.AudioContext || window.webkitAudioContext)) return null;
+  return ServerSpeechRecognition;
+}
+class ServerSpeechRecognition {
+  constructor() {
+    this.lang = 'en-US'; this.interimResults = true; this.continuous = false;
+    this.onresult = this.onerror = this.onend = null;
+    /** Called with how many phrases are being transcribed (the mic's "…"). */
+    this.onpending = null;
+    /** Results may land after stop(): the phrase being transcribed when dictation ended. */
+    this.flushes = true;
+    this.results = []; this.queue = []; this.segment = null; this.listening = false; this.ended = false; this.failed = false;
+  }
+  start() {
+    this.listening = true;
+    this.run().catch((error) => this.fail(error?.error || (/NotAllowed|Security/.test(error?.name) ? 'not-allowed'
+      : /NotFound|NotReadable|Overconstrained|Abort/.test(error?.name) ? 'audio-capture' : 'network'), error?.message));
+  }
+  async run() {
+    if (navigator.onLine === false) throw { error: 'network' };
+    this.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    if (!this.listening) return this.release(); // stopped while the browser asked
+    this.context = new (window.AudioContext || window.webkitAudioContext)();
+    this.analyser = this.context.createAnalyser();
+    this.analyser.fftSize = 1024;
+    this.context.createMediaStreamSource(this.stream).connect(this.analyser);
+    this.samples = new Float32Array(this.analyser.fftSize);
+    this.type = ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus', 'audio/webm', 'audio/mp4'].find((type) => MediaRecorder.isTypeSupported?.(type)) || '';
+    this.record();
+    this.timer = setInterval(() => this.listen(), SERVER_SPEECH.frameMs);
+  }
+  /** Start recording the next phrase. */
+  record() {
+    const recorder = new MediaRecorder(this.stream, { ...(this.type ? { mimeType: this.type } : {}), audioBitsPerSecond: 32_000 });
+    const segment = { recorder, chunks: [], startedAt: performance.now(), voicedMs: 0, lastVoiceAt: 0 };
+    recorder.ondataavailable = (event) => { if (event.data?.size) segment.chunks.push(event.data); };
+    recorder.start();
+    this.segment = segment;
+  }
+  /** Each frame: is someone speaking? A pause after enough voice ends the phrase. */
+  listen() {
+    const segment = this.segment;
+    if (!segment || !this.analyser) return;
+    this.analyser.getFloatTimeDomainData(this.samples);
+    let sum = 0;
+    for (const sample of this.samples) sum += sample * sample;
+    const level = Math.sqrt(sum / this.samples.length), now = performance.now();
+    // The room's quiet: the 10th percentile of the last 5 s, so a steady hum or
+    // fan is quiet, while speech, which pauses between syllables, is not; capped,
+    // so someone who starts talking at once is heard.
+    const levels = this.levels ||= [];
+    levels.push(level);
+    if (levels.length > SERVER_SPEECH.floorFrames) levels.shift();
+    const floor = Math.min(SERVER_SPEECH.maxFloor, [...levels].sort((a, b) => a - b)[Math.floor(levels.length / 10)]);
+    if (level > Math.max(SERVER_SPEECH.minVoiceLevel, floor * SERVER_SPEECH.voiceOverFloor)) {
+      segment.voicedMs += SERVER_SPEECH.frameMs;
+      segment.lastVoiceAt = now;
+    }
+    const spoke = segment.voicedMs >= SERVER_SPEECH.minVoiceMs;
+    if (spoke && (now - segment.lastVoiceAt >= SERVER_SPEECH.pauseMs || now - segment.startedAt >= SERVER_SPEECH.maxPhraseMs)) this.cut(true);
+    else if (!spoke && now - Math.max(segment.startedAt, segment.lastVoiceAt) >= SERVER_SPEECH.idleMs) this.cut(false);
+  }
+  /** End the phrase being recorded (sending it when it held speech) and record the next. */
+  cut(send) {
+    const segment = this.segment;
+    this.segment = null;
+    if (!segment) return;
+    if (send && !this.continuous) this.listening = false; // one phrase, like a browser's recognizer
+    if (this.listening) this.record();
+    segment.recorder.onstop = () => {
+      if (send) this.send(new Blob(segment.chunks, { type: segment.recorder.mimeType || this.type || 'audio/webm' }));
+      if (!this.listening) this.release();
+      this.settle();
+    };
+    try { segment.recorder.stop(); } catch { segment.recorder.onstop(); }
+  }
+  async send(blob) {
+    const entry = { done: false, text: '' };
+    this.queue.push(entry);
+    this.onpending?.(this.queue.length);
+    try {
+      const language = encodeURIComponent(String(this.lang || '').split('-')[0] || 'en');
+      const response = await fetch(`/api/speech/transcriptions?organizationId=${encodeURIComponent(S.organizationId)}&language=${language}`, {
+        method: 'POST', body: blob, signal: AbortSignal.timeout(SERVER_SPEECH.timeoutMs),
+        headers: { 'content-type': blob.type, ...(S.token ? { authorization: `Bearer ${S.token}` } : {}), ...(S.clientId ? { 'x-tavya-client': S.clientId } : {}) },
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const message = { 402: 'Out of credits to dictate.', 429: 'Dictating too fast: try again in a minute.',
+          409: 'Dictation isn’t set up here.' }[response.status] || 'Dictation failed: try again.';
+        this.fail('service', message);
+      } else entry.text = String(body.text || '').trim();
+    } catch {
+      this.fail('network');
+    }
+    entry.done = true;
+    // Words in the order spoken, whichever phrase came back first.
+    while (this.queue[0]?.done) {
+      const { text } = this.queue.shift();
+      if (text && !this.failed) {
+        this.results.push(Object.assign([{ transcript: text, confidence: 1 }], { isFinal: true }));
+        this.onresult?.({ resultIndex: this.results.length - 1, results: this.results });
+      }
+    }
+    this.onpending?.(this.queue.length);
+    this.settle();
+  }
+  /** A refusal ends dictation, with one message. */
+  fail(error, message) {
+    if (this.failed) return;
+    this.failed = true;
+    this.onerror?.({ error, message });
+    this.stop();
+  }
+  stop() {
+    if (!this.listening && !this.segment) return this.settle();
+    this.listening = false;
+    // What was said before the stop is still sent; a recording of silence is not.
+    if (this.segment) this.cut(!this.failed && this.segment.voicedMs >= SERVER_SPEECH.minVoiceMs);
+    else this.release();
+    this.settle();
+  }
+  abort() { this.failed = true; this.stop(); }
+  release() {
+    clearInterval(this.timer);
+    this.timer = null;
+    this.stream?.getTracks().forEach((track) => track.stop());
+    this.context?.close().catch(() => {});
+    this.stream = this.context = this.analyser = null;
+  }
+  /** Ended once nothing is recorded or on its way. */
+  settle() {
+    if (this.ended || this.listening || this.segment || this.queue.length) return;
+    this.ended = true;
+    this.release();
+    this.onend?.();
+  }
+}
+
 // ── voice input (wiki features/push-and-voice) ──────────────────────────────
 // A mic in a prompt field's bottom row: the browser's speech recognition types
 // into the field (interim words as they come), where they can be edited before
@@ -27570,9 +28283,10 @@ function nativeRecognitionClass() {
 // Any prompt field gets one with micButtonHtml(key) in its `.prompt-attach-row`.
 function speechRecognitionClass() {
   if (typeof window === 'undefined') return null;
-  // In the phone app the platform's recognizer (the Android WebView has none of its own).
-  if (nativeApp()) return nativeRecognitionClass();
-  return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+  // In the phone app the platform's recognizer (the Android WebView has none of
+  // its own); where there is none (the desktop app, Firefox), the server's.
+  if (nativeApp()) return nativeRecognitionClass() || serverRecognitionClass();
+  return window.SpeechRecognition || window.webkitSpeechRecognition || serverRecognitionClass();
 }
 function micButtonHtml(key) {
   if (typeof speechRecognitionClass() !== 'function') return '';
@@ -27617,8 +28331,8 @@ function beforeStopPhrase(text) {
 }
 // Chrome on Android repeats earlier words in each result of a continuous
 // session, so there each sentence is a recognizer of its own.
-function continuousDictation() {
-  return nativeApp() || !/Android/i.test(navigator.userAgent || '');
+function continuousDictation(Recognition) {
+  return !!nativePlugin('SpeechRecognition') || Recognition === ServerSpeechRecognition || !/Android/i.test(navigator.userAgent || '');
 }
 function joinHeard(...parts) {
   return parts.reduce((text, part) => (!part ? text : !text || /\s$/.test(text) || /^\s/.test(part) ? text + part : `${text} ${part}`), '').trim();
@@ -27640,7 +28354,7 @@ function toggleDictation(key) {
   const ours = () => { const target = micField(key).field; return target && !target.disabled && target.value === state.written ? target : null; };
   const write = (text) => {
     const target = ours();
-    if (!target) return stopDictation();
+    if (!target) { if (S.dictation === state) stopDictation(); return; }
     const lead = before && text && !/\s$/.test(before) ? ' ' : '';
     const tail = after && text && !/^\s/.test(after) ? ' ' : '';
     target.value = state.written = `${before}${lead}${text}${tail}${after}`;
@@ -27651,6 +28365,7 @@ function toggleDictation(key) {
   // The stop phrase said: what came before it stays, and dictation ends.
   const stopBySpeech = (kept) => { write(kept); if (S.dictation === state) stopDictation(); };
   const quiet = () => {
+    if (S.dictation !== state) return;
     clearTimeout(state.silence);
     state.silence = setTimeout(() => { if (S.dictation === state) stopDictation(); }, DICTATION_SILENCE_MS);
   };
@@ -27660,9 +28375,13 @@ function toggleDictation(key) {
     let session = '', fatal = false;
     recognition.lang = document.documentElement.lang || navigator.language || 'en-US';
     recognition.interimResults = true;
-    recognition.continuous = continuousDictation();
+    recognition.continuous = continuousDictation(Recognition);
+    // The server's recognizer: "…" by the mic while a phrase is on its way.
+    recognition.onpending = (count) => micField(key).button?.classList.toggle('transcribing', count > 0);
     recognition.onresult = (event) => {
-      if (S.dictation !== state || state.recognition !== recognition) return;
+      // A recognizer that flushes (the server's) still brings the phrase it was
+      // transcribing when dictation ended; it lands only in a field left as it was.
+      if (state.recognition !== recognition || (S.dictation !== state && !recognition.flushes)) return;
       session = joinHeard(...[...event.results].map((result) => result[0]?.transcript || ''));
       state.heard = joinHeard(state.said, session);
       quiet();
@@ -27677,9 +28396,10 @@ function toggleDictation(key) {
       // Silence and our own stop are part of dictating; anything else ends it.
       if (event.error === 'no-speech' || event.error === 'aborted') return;
       fatal = true;
-      const blocked = nativeApp() ? `Allow the microphone and speech recognition for ${siteName()} in your phone’s settings to dictate.` : 'Allow the microphone for this site to dictate.';
+      const blocked = nativePlugin('SpeechRecognition') ? `Allow the microphone and speech recognition for ${siteName()} in your phone’s settings to dictate.`
+        : desktopShell() ? `Allow the microphone for ${siteName()} in your computer’s settings to dictate.` : 'Allow the microphone for this site to dictate.';
       const message = { 'not-allowed': blocked, 'service-not-allowed': blocked,
-        'audio-capture': 'No microphone found.', network: 'Dictation needs a connection.' }[event.error];
+        'audio-capture': 'No microphone found.', network: 'Dictation needs a connection.', service: event.message }[event.error];
       if (message) toast(message, true);
     };
     recognition.onend = () => {
@@ -27691,7 +28411,7 @@ function toggleDictation(key) {
       state.quickEnds = !session && Date.now() - startedAt < 1500 ? state.quickEnds + 1 : 0;
       if (fatal || state.quickEnds >= 3 || !ours() || document.visibilityState === 'hidden') return stopDictation();
       // Android's own recognizer is busy for a moment after it ends; a browser's starts again at once.
-      if (!nativeApp()) return listen();
+      if (!nativePlugin('SpeechRecognition')) return listen();
       setTimeout(() => { if (S.dictation === state && state.recognition === recognition) listen(); }, 250);
     };
     state.recognition = recognition;
@@ -27771,6 +28491,8 @@ if (typeof document !== 'undefined') document.addEventListener('keydown', (event
 // device a person turned push on for. Turning it on asks for the browser's
 // permission then, never before.
 function pushSupported() {
+  // In the desktop app: over its own live connection, shown with the Notification API (Electron makes it native).
+  if (desktopShell()) return typeof Notification !== 'undefined' && !!S.meta?.deliveryChannels?.includes('push');
   // In the phone app: native push, once the installation has its Firebase key (never a switch that cannot work).
   if (nativeApp()) return !!S.meta?.nativePush && !!nativePlugin('PushNotifications');
   return typeof navigator !== 'undefined' && 'serviceWorker' in navigator && typeof window.PushManager !== 'undefined'
@@ -27779,6 +28501,7 @@ function pushSupported() {
 // "Chrome on Android": what a person recognises a device by in their list.
 function deviceLabel() {
   const ua = navigator.userAgent || '';
+  if (desktopShell()) return `${siteName()} on ${desktopOsName()}`;
   if (nativeApp()) return `${siteName()} on ${nativePlatform() === 'ios' ? (/iPad/.test(ua) ? 'iPad' : 'iPhone') : 'Android'}`;
   const browser = /Edg\//.test(ua) ? 'Edge' : /OPR\//.test(ua) ? 'Opera' : /Firefox\//.test(ua) ? 'Firefox'
     : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'Browser';
@@ -27797,12 +28520,14 @@ function madeWithKey(subscription, publicKey) {
 }
 // This browser's subscription, if it is one of the person's devices on the server and can carry our pushes.
 async function thisPushDevice(devices) {
+  if (desktopShell()) return devices.find((entry) => entry.id === desktopPushState().deviceId) || null;
   if (nativeApp()) return devices.find((entry) => entry.id === nativePushDeviceId()) || null;
   const subscription = await (await pushRegistration())?.pushManager.getSubscription();
   const device = subscription && devices.find((entry) => entry.endpoint === subscription.endpoint);
   return device && madeWithKey(subscription, (await api('/api/push/key')).publicKey) ? device : null;
 }
 async function enablePush() {
+  if (desktopShell()) return enableDesktopPush();
   if (nativeApp()) return enableNativePush();
   if (await Notification.requestPermission() !== 'granted') throw new Error('Allow notifications for this site to turn push on.');
   const { publicKey } = await api('/api/push/key');
@@ -27814,6 +28539,7 @@ async function enablePush() {
   return api('/api/user/push-subscriptions', { method: 'POST', body: JSON.stringify({ ...subscription.toJSON(), label: deviceLabel() }) });
 }
 async function disablePush(devices) {
+  if (desktopShell()) return disableDesktopPush();
   if (nativeApp()) return disableNativePush();
   const subscription = await (await pushRegistration())?.pushManager.getSubscription();
   const device = subscription && devices.find((entry) => entry.endpoint === subscription.endpoint);
@@ -27822,6 +28548,7 @@ async function disablePush(devices) {
 }
 // Signing out stops this device receiving that person's pushes (a shared computer).
 async function forgetPushDevice() {
+  if (desktopShell()) return disableDesktopPush().catch(() => {});
   if (nativeApp()) return disableNativePush().catch(() => {});
   if (!pushSupported()) return;
   try {
@@ -27887,12 +28614,213 @@ async function disableNativePush() {
   await nativePlugin('PushNotifications')?.unregister().catch(() => {});
 }
 
-// Once per app start, signed in: a tapped notification opens its page, and a
-// phone with push on registers again, so a rotated FCM token replaces the old one.
+// Push in the desktop app (src/collaboration/desktop-push.ts): Electron runs
+// no service worker, so the server sends this app's pushes over its live
+// connection while it runs. The app keeps a random key (registering again keeps
+// the device) and the device's id, which it names on every connection.
+const DESKTOP_PUSH = 'karmax-desktop-push';
+function desktopPushState() {
+  try { return JSON.parse(localStorage.getItem(DESKTOP_PUSH) || '{}') || {}; } catch { return {}; }
+}
+function saveDesktopPushState(state) { try { localStorage.setItem(DESKTOP_PUSH, JSON.stringify(state)); } catch {} }
+async function enableDesktopPush() {
+  if (Notification.permission !== 'granted' && await Notification.requestPermission() !== 'granted')
+    throw new Error(`Allow notifications for ${siteName()} in your computer’s settings to turn push on.`);
+  const state = desktopPushState();
+  const key = /^[A-Za-z0-9_-]{16,64}$/.test(state.key || '') ? state.key : base64url(crypto.getRandomValues(new Uint8Array(24)));
+  const device = await api('/api/user/push-subscriptions', { method: 'POST', body: JSON.stringify({ kind: 'desktop', key, label: deviceLabel() }) });
+  saveDesktopPushState({ key, deviceId: device.id });
+  announceDesktopPush();
+  return device;
+}
+async function disableDesktopPush() {
+  const { key, deviceId } = desktopPushState();
+  saveDesktopPushState({ key });
+  if (deviceId) await api(`/api/user/push-subscriptions/${encodeURIComponent(deviceId)}`, { method: 'DELETE' }).catch((error) => { if (error.status !== 404) throw error; });
+  announceDesktopPush();
+}
+// Name this app's device on the open connection (every connect, and after turning push on or off).
+function announceDesktopPush() {
+  if (!desktopShell() || S.ws?.readyState !== WebSocket.OPEN) return;
+  S.ws.send(JSON.stringify({ type: 'push-device', deviceId: desktopPushState().deviceId || null }));
+}
+// A push for this app: the system's notification, its tag replacing an earlier
+// one for the same ask (the console's own popup has the same tag). Not when it
+// is about the page already in front of the person.
+function showDesktopPush(push) {
+  if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+  let path = '';
+  try { const url = new URL(push.url || '/', location.origin); if (url.origin === location.origin) path = url.pathname; } catch {}
+  if (path && path === location.pathname && document.visibilityState === 'visible' && document.hasFocus()) return;
+  try {
+    const notification = new Notification(push.title || siteName(), { body: push.body || '', tag: push.tag,
+      silent: !['high', 'critical'].includes(push.urgency), requireInteraction: push.urgency === 'critical' });
+    notification.onclick = () => {
+      desktopShell()?.show?.().catch?.(() => {});
+      window.focus();
+      notification.close();
+      openPushedUrl(push.url);
+    };
+  } catch {}
+}
+
+// Signing out: the shell forgets its device token (it dies with the session
+// anyway) and its badge.
+async function forgetAppIdentity() {
+  await nativePlugin('TavyaSignIn')?.clearDeviceToken?.().catch(() => {});
+  await offlineFiles()?.wipe().catch(() => {});
+  syncAppBadge(0);
+  // The widget and Siri say "Sign in" until the app is signed in again.
+  await nativePlugin('TavyaPhone')?.setContext({ organizationId: null, forMe: 0 }).catch(() => {});
+  phoneContextShown = null;
+}
+
+// The For-me count on the app's icon (the dock badge, the tray's title), and
+// what the phone shows outside the app: the Android widget's count, and the
+// organization Siri asks in and reads For me from (TavyaPhone.setContext).
+let appBadgeShown = null, phoneContextShown = null;
+function syncAppBadge(count) {
+  const phone = S.user && nativePlugin('TavyaPhone');
+  const context = { organizationId: S.organizationId || null, forMe: count };
+  if (phone && JSON.stringify(context) !== phoneContextShown) {
+    phoneContextShown = JSON.stringify(context);
+    phone.setContext(context).catch(() => {});
+  }
+  const shell = desktopShell();
+  if (!shell || count === appBadgeShown) return;
+  appBadgeShown = count;
+  shell.setBadge({ count }).catch(() => {});
+}
+function forMeTotal() {
+  return S.forMeCounts?.organizationId === S.organizationId ? Object.values(S.forMeCounts.counts || {}).reduce((sum, n) => sum + (Number(n) || 0), 0) : 0;
+}
+
+// A link into the console from outside it: io.tavya.app://open?path=/… (any
+// shell), a verified https link to this console (App Links, universal links),
+// the desktop tray's items and its Ask hotkey ({ask: true}). Only a path of
+// this console opens. The phones' OS entry points (wiki features/phone-apps
+// § Entry points) arrive as links too, so a cold start or a signed-out app
+// handles them once it is signed in (Capacitor's App plugin keeps them):
+// io.tavya.app://ask[?voice=1] (Siri, the assistant gesture, the tile, the
+// widget's mic), io.tavya.app://new, io.tavya.app://for-me (the widget's
+// count) and io.tavya.app://share (Share to tavya).
+function openAppLink({ url, path, ask } = {}) {
+  if (ask) return askTavya();
+  let target = typeof path === 'string' ? path : '';
+  try {
+    const link = url ? new URL(url) : null;
+    if (link?.protocol === 'io.tavya.app:') {
+      if (link.host === 'ask') return askTavya({ listen: link.searchParams.get('voice') === '1' });
+      if (link.host === 'new') return openNewTaskForm();
+      if (link.host === 'for-me') return spaNavigate(homeRoute(currentOrg(), DEFAULT_LIST_QUERY));
+      if (link.host === 'share') return receiveShare();
+      if (link.host === 'open') target = link.searchParams.get('path') || '/';
+    } else if (link && link.origin === location.origin) target = `${link.pathname}${link.search}${link.hash}`;
+  } catch { return; }
+  if (!target.startsWith('/') || target.startsWith('//') || target.startsWith('/\\')) return;
+  openPushedUrl(target);
+}
+
+// Share to tavya (Android's share sheet, the iOS Share Extension): the shell
+// keeps what was shared until the console takes it, then it opens the new
+// task form with the text in the prompt and the files attached through the
+// form's own upload — or, with Add to task…, a recent task's message box. The
+// bytes cross the bridge in chunks (base64), so a large file never sits in one
+// message. Files past the prompt's limits are left out, said so.
+const SHARE_CHUNK_BYTES = 512 * 1024;
+const SHARE_FILE_LIMIT_BYTES = 50 * 1024 * 1024;
+let shareTaking = null;
+function receiveShare() {
+  const phone = nativePlugin('TavyaPhone');
+  if (!phone) return null;
+  shareTaking ||= (async () => {
+    const { share } = (await phone.takeShare()) || {};
+    if (!share) return;
+    const files = [];
+    try {
+      for (const [index, entry] of (share.files || []).entries()) {
+        if (Number(entry.size) > SHARE_FILE_LIMIT_BYTES) { toast(`${entry.name || 'A file'} is too large to attach`, true); continue; }
+        files.push(await readSharedFile(phone, share.id, index, entry));
+      }
+    } finally { await phone.finishShare({ id: share.id }).catch(() => {}); }
+    await openSharedTaskForm({ text: String(share.text || '').trim(), files });
+  })().catch((error) => toast(plainError(error), true)).finally(() => { shareTaking = null; });
+  return shareTaking;
+}
+async function readSharedFile(phone, id, index, entry) {
+  const parts = [];
+  for (let offset = 0, total = 0; total <= SHARE_FILE_LIMIT_BYTES;) {
+    const { data, eof } = await phone.readShareFile({ id, index, offset, length: SHARE_CHUNK_BYTES });
+    const bytes = Uint8Array.from(atob(data || ''), (c) => c.charCodeAt(0));
+    parts.push(bytes);
+    offset += bytes.length; total += bytes.length;
+    if (eof || !bytes.length) break;
+  }
+  return new File(parts, entry.name || 'shared', { type: entry.type || 'application/octet-stream' });
+}
+// The new task form in the project a new task goes to, holding what was shared.
+function openSharedTaskForm(share, projectId = newTaskProjectId()) {
+  if (!projectId) return withNewTaskProject((chosen) => openSharedTaskForm(share, chosen));
+  return openTaskForm(NEW_TASK_WORKFLOW, undefined, share.text, undefined, { projectId, share });
+}
+// Add to task…: the organization's recently updated tasks; the chosen one's
+// page opens with the shared text and files in its message box, ready to send.
+function chooseTaskForShare(onPick) {
+  const organizationId = S.organizationId;
+  const entries = (tasks) => tasks.map((task, i) => ({ n: i + 1, name: task.title || `#${task.num}`,
+    sub: projectById(task.projectId)?.name || '', search: `${task.title || ''} ${task.num ?? ''}`, task }));
+  const picker = openNumberedPicker({ id: 'share-task', label: 'Add to task', placeholder: 'Add to task…',
+    inputLabel: 'Task title or number', empty: 'No such task', entries: [], loading: true, pick: (entry) => onPick(entry.task) });
+  api(`/api/organizations/${encodeURIComponent(organizationId)}/search?q=${encodeURIComponent('-is:archived -is:draft -is:series sort:updated-desc')}&limit=9`)
+    .then((result) => picker.setEntries(entries((result?.tasks || []).filter((task) => task.projectId))))
+    .catch((error) => { picker.close(); toast(plainError(error), true); });
+}
+async function addShareToTask(task, { text, files }) {
+  await spaNavigate(`${projectBase(task.projectId)}/tasks/${task.num ?? task.id}`);
+  const box = await whenOnPage('.followup-box');
+  const input = box?.querySelector('.followup-input');
+  if (!input) return toast('This task takes no messages now', true);
+  if (text) {
+    input.value = input.value.trim() ? `${input.value.trimEnd()}\n\n${text}` : text;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  if (files.length) box.querySelector('.followup-files')?._attach?.(files);
+  input.focus();
+}
+/** Resolves with the first element matching `selector` once the page shows it (or null after `ms`). */
+function whenOnPage(selector, ms = 8000) {
+  const deadline = Date.now() + ms;
+  return new Promise((resolve) => {
+    const look = () => {
+      const el = document.querySelector(selector);
+      if (el || Date.now() > deadline) return resolve(el || null);
+      setTimeout(look, 100);
+    };
+    look();
+  });
+}
+
+// Once per app start, signed in: links and the tray open their pages, a tapped
+// notification opens its page, and a phone with push on registers again, so a
+// rotated FCM token replaces the old one.
 let nativeAppWired = false;
+// Links that arrive while the console boots (the one an app was started by) wait for its first page.
+let markConsoleReady;
+const consoleReady = new Promise((resolve) => { markConsoleReady = resolve; });
 async function wireNativeApp() {
   if (nativeAppWired || !nativeApp()) return;
   nativeAppWired = true;
+  await desktopShell()?.addListener('open', (link) => consoleReady.then(() => openAppLink(link || {})));
+  await desktopShell()?.addListener('updateStatus', (status) => paintAppUpdate(status));
+  // Capacitor's App plugin, where a phone shell has it, hands over the links it was opened with.
+  await nativePlugin('App')?.addListener('appUrlOpen', ({ url }) => consoleReady.then(() => openAppLink({ url })));
+  // A share the shell could not announce (iOS's Share Extension may be unable to
+  // open the app) is taken when the app starts or comes back to the front.
+  if (nativePlugin('TavyaPhone')) {
+    consoleReady.then(() => receiveShare());
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') consoleReady.then(() => receiveShare()); });
+  }
+  syncAppBadge(forMeTotal());
   const push = nativePlugin('PushNotifications');
   if (!push) return;
   await push.addListener('pushNotificationActionPerformed', ({ notification }) => openPushedUrl(notification?.data?.url));
@@ -27901,11 +28829,18 @@ async function wireNativeApp() {
 }
 
 // Signing the app in: the system browser (Google and GitHub refuse sign-in
-// inside an app's WebView) runs the authorization code flow with PKCE for the
-// first-party client tavya-app and returns to io.tavya.app://signed-in; this
-// page then trades the code for its own session cookie (POST /oauth/app-session).
+// inside an app's WebView) runs the authorization code flow with PKCE for a
+// first-party client — tavya-app returning to io.tavya.app://signed-in on
+// phones, tavya-desktop to the shell's one-shot loopback listener (it picks
+// the port) — and this page trades the code for its own session cookie
+// (POST /oauth/app-session). A shell that can keep a device token for its
+// native surfaces (TavyaSignIn.saveDeviceToken) is handed one, never stored here.
 const APP_CLIENT_ID = 'tavya-app';
 const APP_REDIRECT_URI = 'io.tavya.app://signed-in';
+const DESKTOP_CLIENT_ID = 'tavya-desktop';
+const DESKTOP_REDIRECT_URI = 'http://127.0.0.1/signed-in';
+// The apps' clients, as the consent page and Apps and tokens name them.
+const APP_CLIENTS = { [APP_CLIENT_ID]: { label: 'Phone', where: 'on your phone' }, [DESKTOP_CLIENT_ID]: { label: 'Desktop', where: 'on your computer' } };
 function renderAppSignIn(error = '') {
   document.body.classList.remove('landing-active');
   document.title = `Sign in · ${siteName()}`;
@@ -27924,10 +28859,13 @@ async function appSignIn() {
   const random = (bytes) => base64url(crypto.getRandomValues(new Uint8Array(bytes)));
   const verifier = random(32), state = random(16);
   const challenge = base64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
-  const authorize = `${location.origin}/oauth/authorize?${new URLSearchParams({ response_type: 'code', client_id: APP_CLIENT_ID,
-    redirect_uri: APP_REDIRECT_URI, code_challenge: challenge, code_challenge_method: 'S256', state })}`;
+  const desktop = !!desktopShell();
+  const clientId = desktop ? DESKTOP_CLIENT_ID : APP_CLIENT_ID;
+  const authorize = `${location.origin}/oauth/authorize?${new URLSearchParams({ response_type: 'code', client_id: clientId,
+    redirect_uri: desktop ? DESKTOP_REDIRECT_URI : APP_REDIRECT_URI, code_challenge: challenge, code_challenge_method: 'S256', state })}`;
+  const signIn = nativePlugin('TavyaSignIn');
   let back;
-  try { back = new URL((await nativePlugin('TavyaSignIn').open({ url: authorize, callbackScheme: 'io.tavya.app' })).url); }
+  try { back = new URL((await signIn.open({ url: authorize, callbackScheme: 'io.tavya.app' })).url); }
   catch (error) {
     if (error?.code === 'cancelled') return renderAppSignIn();
     throw error;
@@ -27939,10 +28877,14 @@ async function appSignIn() {
     if (back.searchParams.get('error') === 'access_denied') return renderAppSignIn();
     throw new Error(back.searchParams.get('error_description') || 'Sign-in failed. Try again.');
   }
+  // The loopback redirect carries the port the shell listened on: the code is bound to it.
+  const keepsToken = typeof signIn.saveDeviceToken === 'function';
   const response = await fetch('/oauth/app-session', { method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ client_id: APP_CLIENT_ID, code: back.searchParams.get('code') || '', code_verifier: verifier,
-      redirect_uri: APP_REDIRECT_URI, name: deviceLabel() }) });
-  if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error_description || 'Sign-in failed. Try again.');
+    body: JSON.stringify({ client_id: clientId, code: back.searchParams.get('code') || '', code_verifier: verifier,
+      redirect_uri: desktop ? `${back.origin}${back.pathname}` : APP_REDIRECT_URI, name: deviceLabel(), ...(keepsToken ? { device_token: true } : {}) }) });
+  const answer = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(answer.error_description || 'Sign-in failed. Try again.');
+  if (keepsToken && answer.deviceToken) await signIn.saveDeviceToken({ token: answer.deviceToken }).catch(() => {});
   return boot();
 }
 function pushDevicesHtml(devices, current, blocked = false) {
@@ -27950,7 +28892,7 @@ function pushDevicesHtml(devices, current, blocked = false) {
   return `<div class="setting-row" id="push-device-row">
       <span class="setting-label nowrap"><label for="push-this-device">Push to this device</label> ${policyTip('Notifications reach this device even when the app is closed. The Push column chooses which.')}</span>
       <span class="setting-value"></span>
-      <span class="setting-actions"><input class="toggle" type="checkbox" id="push-this-device" ${current ? 'checked' : ''} ${blocked ? `disabled title="${esc(nativeApp() ? `Notifications are off for ${siteName()} in this phone’s settings.` : 'Notifications are blocked in this browser’s site settings.')}"` : ''}/></span>
+      <span class="setting-actions"><input class="toggle" type="checkbox" id="push-this-device" ${current ? 'checked' : ''} ${blocked ? `disabled title="${esc(desktopShell() ? `Notifications are off for ${siteName()} in your computer’s settings.` : nativeApp() ? `Notifications are off for ${siteName()} in this phone’s settings.` : 'Notifications are blocked in this browser’s site settings.')}"` : ''}/></span>
     </div>${others.map((device) => `<div class="setting-row push-device">
       <span class="setting-label">${esc(device.label || 'Device')}</span>
       <span class="setting-value setting-muted">${device.lastPushedAt ? `Last push ${esc(fmtAgo(device.lastPushedAt))}` : `Added ${esc(fmtAgo(device.createdAt))}`}</span>
@@ -27964,7 +28906,7 @@ async function wirePushDevices() {
   const paint = async () => {
     devices = await api('/api/user/push-subscriptions');
     const current = await thisPushDevice(devices).catch(() => null);
-    const blocked = nativeApp() ? await nativePushBlocked() : Notification.permission === 'denied';
+    const blocked = storeApp() ? await nativePushBlocked() : Notification.permission === 'denied';
     if (!slot.isConnected) return;
     slot.innerHTML = pushDevicesHtml(devices, current, blocked);
     slot.querySelector('#push-this-device')?.addEventListener('change', async (event) => {
@@ -28441,6 +29383,7 @@ function profileView() {
         ${profileWalkthroughRow(u?.id)}
       </div>
     </div>
+    ${desktopShell() ? thisAppCard() : nativePlugin('TavyaPhone') ? phoneAppCard() : ''}
     ${notificationsCard()}
     ${S.meta?.hosted ? '<div class="card" id="profile-plans-card"><div class="section-h">Plans &amp; billing</div><div id="profile-plans" aria-live="polite"><span class="task-sub">Loading…</span></div></div>' : ''}
     ${u ? appGrantsCard() : ''}
@@ -28477,7 +29420,7 @@ function notificationsCard() {
   // Push is a column wherever this installation sends it; the device switch below only where this browser can receive it.
   // In the phone app, push is offered only once it can reach the phone.
   const behaviours = NOTIFY_BEHAVIOURS.filter((behaviour) => behaviour.key !== 'push'
-    || (S.meta?.deliveryChannels?.includes('push') && (!nativeApp() || S.meta?.nativePush)));
+    || (S.meta?.deliveryChannels?.includes('push') && (!storeApp() || S.meta?.nativePush)));
   const permission = typeof Notification === 'undefined' ? 'unsupported' : Notification.permission;
   const permissionNote = {
     denied: '<p class="notify-note">System notifications are blocked in this browser’s site settings.</p>',
@@ -28659,6 +29602,138 @@ async function hydrateProfilePlans() {
   });
 }
 
+// The desktop app's own settings (its shell, TavyaDesktop): the Ask shortcut,
+// opening at login, and its version and updates. Each row is filled from the
+// shell when Profile opens, so the tray's switch and this one agree.
+function thisAppCard() {
+  return `<div class="card" id="this-app">
+    <div class="section-h">This app</div>
+    <div class="setting-rows">
+      <div class="setting-row">
+        <span class="setting-label">Ask shortcut ${policyTip(`Opens Ask from anywhere, even when ${siteName()} is in the background. Click, then press the keys.`)}</span>
+        <span class="setting-value setting-muted" id="app-hotkey-note"></span>
+        <span class="setting-actions"><button class="btn sm" type="button" id="app-hotkey" aria-label="Ask shortcut">…</button></span>
+      </div>
+      <label class="setting-row" for="app-login">
+        <span class="setting-label">Open at login</span>
+        <span class="setting-value"></span>
+        <span class="setting-actions"><input class="toggle" type="checkbox" id="app-login" /></span>
+      </label>
+      <div class="setting-row" id="app-update"><span class="setting-label">Version</span><span class="setting-value setting-muted">…</span><span class="setting-actions"></span></div>
+    </div>
+  </div>`;
+}
+// A phone app's own settings: on Android, whether tavya is the phone's digital
+// assistant (the system's setting; the app can only open it). Hidden where the
+// phone has no such role (iOS: Siri asks tavya through App Shortcuts).
+function phoneAppCard() {
+  return `<div class="card" id="this-app" hidden>
+    <div class="section-h">This app</div>
+    <div class="setting-rows">
+      <div class="setting-row" id="app-assistant">
+        <span class="setting-label">Digital assistant ${policyTip(`Long-press the power or home button to ask ${siteName()}. Choosing ${siteName()} replaces Google’s assistant and “Hey Google” on this phone.`)}</span>
+        <span class="setting-value setting-muted"></span>
+        <span class="setting-actions"><button class="btn sm" type="button" id="app-assistant-open">Change</button></span>
+      </div>
+    </div>
+  </div>`;
+}
+async function wirePhoneApp() {
+  const phone = nativePlugin('TavyaPhone'), card = $('#this-app');
+  if (!phone || !card || desktopShell()) return;
+  const paint = async () => {
+    const state = await phone.assistant().catch(() => null);
+    if (!card.isConnected) return;
+    card.hidden = !state?.available;
+    card.querySelector('#app-assistant .setting-value').textContent = state?.held ? siteName() : 'Another app';
+  };
+  card.querySelector('#app-assistant-open').addEventListener('click', () => phone.openAssistantSettings().catch((error) => toast(plainError(error), true)));
+  // Back from the system's settings: show what was chosen there.
+  const onVisible = () => { if (!card.isConnected) return document.removeEventListener('visibilitychange', onVisible); if (document.visibilityState === 'visible') paint(); };
+  document.addEventListener('visibilitychange', onVisible);
+  await paint();
+}
+// Electron's names for keys (its accelerators), from a keydown.
+function acceleratorOf(event) {
+  const named = { ' ': 'Space', ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right', Enter: 'Return', Escape: 'Esc' };
+  if (['Control', 'Shift', 'Alt', 'Meta'].includes(event.key)) return null;
+  const key = named[event.key] || (/^F\d{1,2}$/.test(event.key) ? event.key : event.code?.startsWith('Key') ? event.code.slice(3)
+    : event.code?.startsWith('Digit') ? event.code.slice(5) : event.key.length === 1 ? event.key.toUpperCase() : null);
+  const modifiers = [event.ctrlKey && 'Control', event.metaKey && (desktopOsName() === 'Mac' ? 'Command' : 'Super'), event.altKey && 'Alt', event.shiftKey && 'Shift'].filter(Boolean);
+  return key && modifiers.length ? [...modifiers, key].join('+') : null;
+}
+function acceleratorLabel(accelerator) {
+  const mac = desktopOsName() === 'Mac';
+  return String(accelerator || '').split('+').map((part) => mac ? { Command: '⌘', CommandOrControl: '⌘', Control: '⌃', Alt: '⌥', Option: '⌥', Shift: '⇧' }[part] || part
+    : { Control: 'Ctrl', CommandOrControl: 'Ctrl', Command: 'Super' }[part] || part).join(mac ? '' : '+');
+}
+function paintAppHotkey(state) {
+  const button = $('#app-hotkey'), note = $('#app-hotkey-note');
+  if (!button) return;
+  button.textContent = state?.accelerator ? acceleratorLabel(state.accelerator) : 'Set';
+  button.dataset.accelerator = state?.accelerator || '';
+  if (note) note.textContent = state && state.registered === false ? state.reason || 'Another app uses it.' : '';
+}
+// The update row: what is installed, and what to do about a newer one.
+function paintAppUpdate(status) {
+  const row = $('#app-update');
+  if (!row || !status) return;
+  const value = row.querySelector('.setting-value'), actions = row.querySelector('.setting-actions');
+  const said = { checking: 'Checking…', downloading: 'Downloading…', none: 'Up to date', available: `${status.version || 'A new version'} available`,
+    ready: `${status.version || 'Update'} ready`, error: 'Couldn’t check' }[status.state] || '';
+  value.innerHTML = `${esc(status.current || '')}${said ? ` · <span${status.state === 'error' && status.error ? ` title="${esc(status.error)}"` : ''}>${esc(said)}</span>` : ''}`;
+  actions.innerHTML = status.state === 'ready' ? '<button class="btn sm primary" type="button" id="app-update-install">Restart to update</button>'
+    : status.state === 'available' && status.url ? `<a class="btn sm" id="app-update-download" href="${esc(status.url)}" target="_blank" rel="noopener">Download</a>`
+    : status.state === 'unsupported' || status.state === 'checking' || status.state === 'downloading' ? ''
+    : '<button class="btn sm" type="button" id="app-update-check">Check for updates</button>';
+  actions.querySelector('#app-update-install')?.addEventListener('click', () => desktopShell()?.installUpdate?.().catch((error) => toast(plainError(error), true)));
+  actions.querySelector('#app-update-check')?.addEventListener('click', async (event) => {
+    event.currentTarget.disabled = true;
+    paintAppUpdate({ ...status, state: 'checking' });
+    try { paintAppUpdate(await desktopShell().checkForUpdates()); }
+    catch (error) { paintAppUpdate({ ...status, state: 'error', error: plainError(error) }); }
+  });
+}
+async function wireThisApp() {
+  const shell = desktopShell();
+  if (!shell || !$('#this-app')) return;
+  const [hotkey, login, update] = await Promise.all([shell.getHotkey().catch(() => null), shell.getLaunchAtLogin().catch(() => null),
+    shell.getUpdateStatus().catch(() => null)]);
+  paintAppHotkey(hotkey);
+  const toggle = $('#app-login');
+  if (toggle) {
+    toggle.checked = !!login?.enabled;
+    toggle.addEventListener('change', async () => {
+      try { await shell.setLaunchAtLogin({ enabled: toggle.checked }); }
+      catch (error) { toggle.checked = !toggle.checked; toast(plainError(error), true); }
+    });
+  }
+  paintAppUpdate(update);
+  const button = $('#app-hotkey');
+  button?.addEventListener('click', () => {
+    if (button.classList.contains('recording')) return;
+    button.classList.add('recording');
+    button.textContent = 'Press keys…';
+    const finish = async (accelerator) => {
+      document.removeEventListener('keydown', record, true);
+      button.removeEventListener('blur', cancel);
+      button.classList.remove('recording');
+      if (!accelerator) return paintAppHotkey({ accelerator: button.dataset.accelerator, registered: true });
+      try { paintAppHotkey(await shell.setHotkey({ accelerator })); }
+      catch (error) { toast(plainError(error), true); paintAppHotkey({ accelerator: button.dataset.accelerator, registered: true }); }
+    };
+    const cancel = () => finish(null);
+    const record = (event) => {
+      event.preventDefault(); event.stopPropagation();
+      if (event.key === 'Escape') return finish(null);
+      const accelerator = acceleratorOf(event);
+      if (accelerator) finish(accelerator);
+    };
+    document.addEventListener('keydown', record, true);
+    button.addEventListener('blur', cancel);
+  });
+}
+
 function wireProfileView() {
   const reset = $('#profile-reset-onboarding');
   reset?.addEventListener('click', async () => {
@@ -28674,6 +29749,8 @@ function wireProfileView() {
   });
   if (S.profileUserId && S.profileUserId !== S.user?.id) return;
   wireNotificationsCard();
+  wireThisApp().catch(() => {});
+  wirePhoneApp().catch(() => {});
   void hydrateProfilePlans();
   void hydrateAppGrants();
   void hydrateChatLinks();
@@ -28818,6 +29895,7 @@ function wireProfileView() {
   $('#export-user-data')?.addEventListener('click', () => location.assign('/api/user/export'));
   $('#profile-logout')?.addEventListener('click', async () => {
     await forgetPushDevice();
+    await forgetAppIdentity();
     forgetMyDrafts();
     try { await api('/api/logout', { method: 'POST', body: '{}' }); } catch {}
     location.reload();
@@ -29218,7 +30296,7 @@ function installationView() {
       <div class="settings-section-title" id="installation-paid-launch"><div>Paid launch</div></div>${paidLaunchCard()}
       <div class="settings-section-title" id="installation-stripe"><div>Agent cards ${policyTip(`Optional: the Stripe Connect application behind the cards agents spend from. Not used for plan subscriptions.`)}</div></div>${stripePlatformCard()}
       <div class="settings-section-title" id="installation-email"><div>Email</div></div>${outboundEmailCard()}
-      <div class="settings-section-title" id="installation-phone-apps"><div>Phone apps ${policyTip(`The ${siteName()} apps for Android and iOS`)}</div></div><div class="card" id="native-push-card"><span class="task-sub">Loading…</span></div>
+      <div class="settings-section-title" id="installation-phone-apps"><div>Phone apps ${policyTip(`The ${siteName()} apps for Android and iOS`)}</div></div><div class="card" id="native-push-card"><span class="task-sub">Loading…</span></div><div class="card" id="app-links-card"><span class="task-sub">Loading…</span></div>
       <div class="settings-section-title" id="installation-access"><div>Phone access ${policyTip(`Open ${siteName()} from your phone over a private Tailscale network`)}</div></div>${phone}
       ${S.meta.hosted ? `<div class="settings-section-title" id="installation-users"><div>Users ${policyTip('Close a person’s account and erase their data. Closing removes sign-in and access, not shared work. Erasure reviews need a documented decision per item; replacing a name is not anonymisation.')}</div></div><div class="card" id="installation-users-card"><span class="task-sub">Loading…</span></div>` : ''}
     </div>
@@ -29320,6 +30398,63 @@ async function wireNativePushCard() {
     catch (error) { toast(error.message, true); }
     await wireNativePushCard();
   });
+}
+// Verified links and store listings (src/platform/app-links.ts): what
+// /.well-known/assetlinks.json and apple-app-site-association name, and the
+// listings /download shows.
+async function wireAppLinksCard() {
+  const card = $('#app-links-card');
+  if (!card) return;
+  let settings;
+  try { ({ settings } = await api('/api/settings/app-links')); }
+  catch (error) { if (card.isConnected) paneError(card, error, () => wireAppLinksCard()); return; }
+  settings = { androidCertFingerprints: [], ...settings };
+  if (!card.isConnected) return;
+  const on = (set, label) => `<span class="chip${set ? ' done' : ''}">${label}</span>`;
+  const store = (url, label) => url ? `<a href="${esc(url)}" target="_blank" rel="noopener">${label}</a>` : '';
+  const listings = [store(settings.appStoreUrl, 'App Store'), store(settings.playStoreUrl, 'Google Play')].filter(Boolean).join(' · ');
+  card.innerHTML = `<div class="setting-rows">
+    <div class="setting-row" id="app-links-row">
+      <span class="setting-label">Links ${policyTip(`Opens ${siteName()} links in the apps instead of the browser. Needs the apps’ signing certificates (Android) and Team ID (iOS).`)}</span>
+      <span class="setting-value">${on(settings.androidCertFingerprints.length, 'Android')} ${on(settings.appleTeamId, 'iOS')}</span>
+      <span class="setting-actions"><button class="btn sm" type="button" data-app-links-edit>Edit</button></span></div>
+    <div class="setting-row" id="app-stores-row">
+      <span class="setting-label">Store listings ${policyTip('Shown on the download page once set.')}</span>
+      <span class="setting-value">${listings || '<span class="setting-muted">None yet</span>'}</span>
+      <span class="setting-actions"><button class="btn sm" type="button" data-app-links-edit>Edit</button></span></div></div>`;
+  card.querySelectorAll('[data-app-links-edit]').forEach((button) => button.addEventListener('click', () => openAppLinksDialog(settings, wireAppLinksCard)));
+}
+function openAppLinksDialog(settings, onSaved) {
+  const overlay = document.createElement('div'); overlay.className = 'modal-overlay';
+  overlay.innerHTML = `<div class="modal-card computer-dialog" role="dialog" aria-modal="true" aria-label="Phone app links">
+    <div class="modal-head"><b>Links and listings</b><span class="label-row-fill"></span><button class="icon-btn app-links-close" type="button" aria-label="Close">×</button></div>
+    <div class="settings-grid">
+      <label class="form-row"><span>Android certificates ${policyTip('SHA-256 fingerprints, one per line: Play Console → Test and release → App integrity (the app signing key, and the upload key).')}</span>
+        <textarea class="app-links-fingerprints" rows="3" autocomplete="off" spellcheck="false" placeholder="AB:CD:…">${esc(settings.androidCertFingerprints.join('\n'))}</textarea></label>
+      <label class="form-row"><span>Apple Team ID ${policyTip('Apple Developer → Membership.')}</span>
+        <input class="app-links-team" autocomplete="off" spellcheck="false" maxlength="10" value="${esc(settings.appleTeamId || '')}" placeholder="ABCDE12345"></label>
+      <label class="form-row"><span>App Store URL</span><input class="app-links-ios" type="url" value="${esc(settings.appStoreUrl || '')}" placeholder="https://apps.apple.com/…"></label>
+      <label class="form-row"><span>Google Play URL</span><input class="app-links-android" type="url" value="${esc(settings.playStoreUrl || '')}" placeholder="https://play.google.com/…"></label></div>
+    <div class="modal-actions"><span class="label-row-fill"></span><button class="btn app-links-cancel" type="button">Cancel</button><button class="btn primary app-links-save" type="button" data-submit>Save</button></div></div>`;
+  const close = () => { document.removeEventListener('keydown', keydown); overlay.remove(); };
+  const keydown = (event) => { if (event.key === 'Escape') close(); };
+  const value = (selector) => overlay.querySelector(selector).value.trim();
+  overlay.addEventListener('click', (event) => { if (event.target === overlay) close(); });
+  overlay.querySelector('.app-links-close').addEventListener('click', close);
+  overlay.querySelector('.app-links-cancel').addEventListener('click', close);
+  overlay.querySelector('.app-links-save').addEventListener('click', async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      await api('/api/settings/app-links', { method: 'PUT', body: JSON.stringify({
+        androidCertFingerprints: value('.app-links-fingerprints').split(/[\s,]+/).filter(Boolean),
+        appleTeamId: value('.app-links-team') || null, appStoreUrl: value('.app-links-ios') || null, playStoreUrl: value('.app-links-android') || null }) });
+    } catch (error) { toast(error.message, true); button.disabled = false; return; }
+    close(); toast('Saved'); onSaved?.();
+  });
+  document.addEventListener('keydown', keydown);
+  document.body.appendChild(overlay);
+  overlay.querySelector('.app-links-fingerprints').focus();
 }
 function openNativePushDialog(onSaved) {
   const overlay = document.createElement('div'); overlay.className = 'modal-overlay';
@@ -29814,9 +30949,9 @@ function planBillingMarkup(e, state) {
 async function hydratePlanAndBilling(organizationId, box = $('#org-plan')) {
   if (!box) return;
   const base = `/api/organizations/${encodeURIComponent(organizationId)}`;
-  // The phone apps sell nothing (App Store 3.1.1, Play's payments policy): the plan and its limits, read-only, with no checkout.
+  // The phone apps sell nothing (App Store 3.1.1, Play's payments policy): the plan and its limits, read-only, with no checkout (storeApp).
   const [entitlements, state] = await Promise.all([api(`${base}/entitlements`).catch(() => null),
-    nativeApp() ? null : api(`${base}/subscription/status`).catch(() => null)]);
+    storeApp() ? null : api(`${base}/subscription/status`).catch(() => null)]);
   if (!box.isConnected || (box.id === 'org-plan' && S.organizationId !== organizationId)) return;
   const giftsOpen = box.querySelector('.plan-operator')?.open;
   box.innerHTML = planBillingMarkup(entitlements, state?.managed ? state : null);
@@ -30110,6 +31245,7 @@ function wireInstallationSettings() {
   wireServiceLimitsCard();
   wireManagedComputeCard();
   wireNativePushCard();
+  wireAppLinksCard();
   wireHostCapacityCard();
   $('#timing-enabled')?.addEventListener('change', async event => {
     const control = event.currentTarget; control.disabled = true;
@@ -31233,7 +32369,7 @@ const HOST_COMMANDS = [
   { id: 'files.newFile', title: 'New file', key: 'T', group: 'Files', available: () => isFilesTab() && !!$('#files-new-file'), run: () => $('#files-new-file')?.click() },
   { id: 'files.newFolder', title: 'New folder', key: 'F', group: 'Files', available: () => isFilesTab() && !!$('#files-new-folder'), run: () => $('#files-new-folder')?.click() },
   { id: 'files.upload', title: 'Upload files', key: 'U', group: 'Files', available: () => isFilesTab() && !!$('#files-upload'), run: () => pickFilesToUpload(filesProjectId(), false) },
-  { id: 'files.edit', title: 'Edit file', key: 'e', group: 'Files', available: () => isFilesTab() && !!$('#files-edit'), run: () => $('#files-edit')?.click() },
+  { id: 'files.edit', title: 'Edit file', key: 'e', group: 'Files', available: () => (isFilesTab() || S.tab === 'offline') && !!$('#files-edit'), run: () => $('#files-edit')?.click() },
   { id: 'files.terminal', title: 'Terminal', key: 'ctrl+`', group: 'Files', available: () => isFilesTab() && !!$('#files-terminal'), run: () => $('#files-terminal')?.click() },
   { id: 'nav.orgfiles', title: 'Go to organization files', key: 'g F', ...navCommand(() => orgFilesRoute()) },
   { id: 'nav.orgwiki', title: 'Go to organization wiki', key: 'g W', ...navCommand(() => globalRoute('orgwiki')) },
@@ -31968,7 +33104,7 @@ function readPolicyAcceptance(context) {
 }
 
 function legalFooter() {
-  return `<footer class="legal-footer"><a href="/">${siteNameMarkup()}</a><a href="/docs">Docs</a><a href="/pricing">Pricing</a><a href="/legal">Policies</a>
+  return `<footer class="legal-footer"><a href="/">${siteNameMarkup()}</a><a href="/docs">Docs</a><a href="/pricing">Pricing</a><a href="/download">Download</a><a href="/legal">Policies</a>
     <a href="/legal/security">Security</a><a href="/legal/dpa">DPA requests</a></footer>`;
 }
 
@@ -31978,7 +33114,8 @@ function legalFooter() {
 // under one sidebar. `{{origin}}` in a page is this server, so the commands it
 // shows work on a self-hosted installation too.
 const sitePages = () => globalThis.KarmaxSite?.pages || [];
-const PUBLIC_PATH = /^\/(docs|pricing|legal|compare|about|changelog)(\/|$)/;
+// /download is a page; /download/desktop/<file> are files the gateway serves.
+const PUBLIC_PATH = /^\/(?:(docs|pricing|legal|compare|about|changelog)(\/|$)|download\/?$)/;
 
 function docsAnchor(text) { return text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''); }
 
@@ -32060,6 +33197,7 @@ async function renderSitePage(path = '/docs') {
   article.className = 'docs-page';
   article.append(template.content);
   renderPublicShell(page.path, `<main>${article.outerHTML}</main>`);
+  if (page.path === '/download') enhanceDownloadPage();
   for (const button of document.querySelectorAll('.docs-copy')) button.addEventListener('click', async () => {
     try {
       await navigator.clipboard.writeText(button.previousElementSibling.textContent);
@@ -32067,6 +33205,47 @@ async function renderSitePage(path = '/docs') {
       setTimeout(() => button.classList.remove('copied'), 1200);
     } catch { /* the text stays selectable */ }
   });
+}
+
+// /download (web/download.md; wiki features/desktop-apps): the button for this
+// computer first, with the version it gets (/download/desktop/latest.json), and
+// the phone stores once the installation has their links (/api/launch appStores).
+function downloadTarget(agent = navigator.userAgent, platform = navigator.platform || '') {
+  if (/iPhone|iPad|Android/i.test(agent)) return null;
+  if (/Macintosh|Mac OS X/.test(agent)) return { file: 'tavya-mac.dmg', label: 'Download for Mac' };
+  if (!/Linux|X11/.test(agent)) return null;
+  const arch = /aarch64|arm64|armv8/i.test(`${platform} ${agent}`) ? 'arm64' : 'x64';
+  // Debian and Ubuntu say so in some browsers' user agent; otherwise the AppImage runs anywhere.
+  return /Ubuntu|Debian/i.test(agent) ? { file: `tavya-linux-${arch}.deb`, label: 'Download for Linux', detail: '.deb' }
+    : { file: `tavya-linux-${arch}.AppImage`, label: 'Download for Linux', detail: 'AppImage' };
+}
+async function enhanceDownloadPage() {
+  const article = $('.docs-page');
+  if (!article) return;
+  const stores = S.launch?.appStores || {};
+  const badges = [stores.ios && `<a href="${esc(stores.ios)}" class="store-badge" target="_blank" rel="noopener noreferrer"><img src="/media/badges/app-store.svg" alt="Download on the App Store" height="40"></a>`,
+    stores.android && `<a href="${esc(stores.android)}" class="store-badge" target="_blank" rel="noopener noreferrer"><img src="/media/badges/google-play.png" alt="Get it on Google Play" height="58"></a>`].filter(Boolean);
+  if (badges.length) {
+    const using = article.querySelector('#using-it');
+    const section = `<h2 id="phones">Phones</h2><div class="store-badges">${badges.join('')}</div>`;
+    if (using) using.insertAdjacentHTML('beforebegin', section);
+    else article.insertAdjacentHTML('beforeend', section);
+  }
+  const lede = article.querySelector('h1 + .md-p') || article.querySelector('h1');
+  // The app itself, in the visitor's look (shot from the demo organization: tests/store-screens.browser.test.ts).
+  if (!article.querySelector('.download-shot')) lede.insertAdjacentHTML('afterend', `<figure class="download-shot">${['light', 'dark'].map((look) =>
+    `<img class="lp-${look}" src="/media/download/desktop-${look}.webp" alt="${look === 'light' ? 'The tavya desktop app: the tasks waiting for you' : ''}"${look === 'dark' ? ' aria-hidden="true"' : ''} width="1600" height="1000" decoding="async">`).join('')}</figure>`);
+  const target = downloadTarget();
+  if (!target) return;
+  lede.insertAdjacentHTML('afterend', `<div class="download-hero"><a class="landing-start lp-large" id="download-this" href="/download/desktop/${target.file}">${esc(target.label)}</a>
+    <span class="download-version" id="download-version">${target.detail ? esc(target.detail) : ''}</span></div>`);
+  const latest = await fetch('/download/desktop/latest.json').then((response) => response.ok ? response.json() : null).catch(() => null);
+  const version = $('#download-version');
+  if (!version) return;
+  if (latest && !latest.version) {
+    $('#download-this')?.replaceWith(Object.assign(document.createElement('span'), { className: 'landing-sign-in lp-large', textContent: 'Coming soon' }));
+    version.textContent = '';
+  } else if (latest?.version) version.textContent = [`Version ${latest.version}`, target.detail].filter(Boolean).join(' · ');
 }
 
 async function renderLegalPage(slug) {
@@ -32204,6 +33383,7 @@ function renderLanding() {
       <nav class="landing-nav-actions" aria-label="Site">
         <a href="/docs" class="landing-text-link">Docs</a>
         <a href="/pricing" class="landing-text-link">Pricing</a>
+        <a href="/download" class="landing-text-link">Download</a>
         <a href="${source}" class="landing-text-link">GitHub</a>
         <a class="landing-sign-in" id="landing-sign-in" href="/login">Sign in</a>
         <a class="landing-start" id="landing-start" href="/signup">Get started</a>
@@ -32608,6 +33788,8 @@ fitToVisualViewport();
 // The console could not start (the server restarting, the network down): say
 // so plainly, keep the exact error one hover away, and offer to try again.
 function bootFailed(e) {
+  // No network in an app that keeps files offline: open into them (wiki features/offline-files).
+  if (offlineFiles() && KarmaxOffline.unreachable(e)) return renderOfflineShell().catch(() => {});
   console.error(e);
   document.getElementById('app').innerHTML = `<div class="empty boot-failed" role="alert"><div class="big">Couldn’t load</div>
     <p title="${esc(String(e?.message ?? e))}">${esc(plainError(e))}</p><button class="btn primary" id="boot-retry" type="button">Try again</button></div>`;
@@ -33281,9 +34463,10 @@ async function renderOAuthConsent() {
   try { [request, projects] = await Promise.all([api(`/api/oauth/authorizations/${encodeURIComponent(id)}`), grantLimitOptions()]); }
   catch (error) { return grantDone('Sign-in expired', error.message); }
   const client = request.client || {};
-  // The phone app is the person's own console: no limit to choose.
-  const phone = client.id === APP_CLIENT_ID;
-  grantFrame(`<h1 class="grant-title">${phone ? `${siteNameMarkup()} on your phone` : esc(client.name || 'An app')}</h1>
+  // The apps are the person's own console: no limit to choose.
+  const app = APP_CLIENTS[client.id];
+  const phone = !!app;
+  grantFrame(`<h1 class="grant-title">${phone ? `${siteNameMarkup()} ${app.where}` : esc(client.name || 'An app')}</h1>
     <p class="grant-who">${grantClientChip(client)} <span class="task-sub" title="${esc(`Returns to ${request.redirectHost || ''}`)}">${phone ? 'Sign the app in as you' : `will act as you${client.kind === 'metadata' ? '' : ` · ${esc(request.redirectHost || '')}`}`}</span></p>
     <div id="consent-limit">${phone ? '' : grantLimitMarkup(request.levels || [], projects, request.requested || {})}</div>
     <div class="grant-actions"><button class="btn primary" id="consent-allow">Allow</button><button class="btn" id="consent-deny">Deny</button></div>
@@ -33371,7 +34554,7 @@ async function hydrateAppGrants() {
   const levels = result.levels || [];
   const day = (epoch) => new Date(epoch).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
   box.innerHTML = result.grants.length ? result.grants.map((grant) => `<div class="member-row app-grant-row" data-grant="${esc(grant.id)}">
-      <div><b>${esc(grant.name)}</b> <span class="chip">${GRANT_KIND_LABEL[grant.kind] || esc(grant.kind)}</span>${grant.current ? ' <span class="chip active">This one</span>' : ''}
+      <div><b>${esc(grant.name)}</b> <span class="chip">${(grant.kind === 'app' && APP_CLIENTS[grant.clientId]?.label) || GRANT_KIND_LABEL[grant.kind] || esc(grant.kind)}</span>${grant.current ? ' <span class="chip active">This one</span>' : ''}
         <p class="task-sub">${esc(grantLimitSummary(levels, projects, grant.ceiling || {}))}${grant.limitedByCreator ? ` ${policyTip('Created by an agent: also limited to what that agent could do.')}` : ''}
           · ${grant.lastUsedAt ? `used ${esc(fmtAgo(grant.lastUsedAt))}` : 'never used'}
           · <span title="${esc(`Created ${new Date(grant.createdAt).toLocaleString()}`)}">${grant.kind === 'token' ? 'expires' : 'expires if unused by'} ${esc(day(grant.expiresAt))}</span></p></div>

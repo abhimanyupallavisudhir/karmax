@@ -195,11 +195,11 @@ describe('paid-launch policies', () => {
     expect(billing).toContain('files Git ignores (such as installed dependencies, build output and caches) and running processes are deleted and not restored');
     expect(JSON.stringify(policyDocument('billing'))).toContain('compute top-ups are charged when bought');
     // A changed disclosure is a new version: acceptance evidence names the text a person saw.
-    expect(policyDocument('billing')!.version).toBe('2026-11-17.1');
-    expect(policyDocument('billing')!.effectiveDate).toBe('November 17, 2026');
+    expect(policyDocument('billing')!.version).toBe('2026-11-28.2');
+    expect(policyDocument('billing')!.effectiveDate).toBe('November 28, 2026');
   });
 
-  it('says what the phone apps collect, and names FCM as a subprocessor, as a new policy version (2026-11-17.1)', () => {
+  it('says what the phone apps collect, and names FCM as a subprocessor (2026-11-17.1)', () => {
     const privacy = policyDocument('privacy')!;
     const apps = privacy.sections.find((section) => section.heading === 'Phone apps')!;
     const text = [...apps.paragraphs, ...(apps.bullets ?? [])].join(' ');
@@ -207,7 +207,42 @@ describe('paid-launch policies', () => {
     expect(text).toContain('tavya receives and keeps no audio');
     expect(text).toContain('never your password');
     expect(JSON.stringify(policyDocument('subprocessors'))).toContain('Google (Firebase Cloud Messaging)');
-    expect(privacy.version).toBe('2026-11-17.1');
+  });
+
+  it('says where dictation without a recognizer sends the audio, and that tavya keeps none, as a new policy version (2026-11-28.1)', () => {
+    const privacy = policyDocument('privacy')!;
+    const dictation = privacy.sections.find((section) => section.heading === 'Dictation')!.paragraphs.join(' ');
+    expect(dictation).toContain('through OpenRouter to AssemblyAI');
+    expect(dictation).toContain('tavya does not store the audio');
+    const openRouter = (policyDocument('subprocessors')!.sections.flatMap((section) => section.bullets ?? [])).find((bullet) => bullet.startsWith('OpenRouter'))!;
+    expect(openRouter).toContain('the audio of dictated phrases');
+    expect(privacy.version).toBe('2026-11-28.2');
+  });
+
+  it('says what the desktop app and the apps’ offline copies keep, and names GitHub for desktop downloads (2026-11-28.2)', () => {
+    const privacy = policyDocument('privacy')!;
+    const section = (heading: string) => {
+      const found = privacy.sections.find((entry) => entry.heading === heading)!;
+      return [...found.paragraphs, ...(found.bullets ?? [])].join(' ');
+    };
+    const phones = section('Phone apps');
+    expect(phones).toContain('Available offline');
+    expect(phones).toContain('never included in the phone’s backups');
+    expect(phones).toContain('deleted when you sign out');
+    expect(phones).toContain('tavya is not told which files you keep');
+    expect(phones).toContain('until you upload or discard it');
+    const desktop = section('Desktop app');
+    expect(desktop).toContain('over the app’s own connection to tavya');
+    expect(desktop).toContain('the computer’s keychain');
+    expect(desktop).toContain('GitHub');
+    expect(desktop).toContain('no advertising, analytics or crash-reporting code');
+    expect(desktop).toContain('Available offline');
+    expect(desktop).not.toContain('read-only');
+    expect(desktop).toContain('until you upload or discard it');
+    const github = (policyDocument('subprocessors')!.sections.flatMap((entry) => entry.bullets ?? [])).find((bullet) => bullet.startsWith('GitHub'))!;
+    expect(github).toContain('the desktop app’s installers and updates');
+    expect(github).toContain('IP address');
+    expect(privacy.version).toBe('2026-11-28.2');
   });
 
   it('states the free trial and the included model, as a new policy version (2026-11-06.1)', () => {

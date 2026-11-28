@@ -2753,6 +2753,15 @@ html[data-theme="dark"] .lp-light { display: none; }
 .docs-content .legal-document h1,.docs-content .legal-index h1,.docs-content .pricing-page h1 { margin-top:12px; }
 .docs-page { max-width:720px; color:var(--l-text); font-size:16px; line-height:1.7; }
 .docs-page h1 { color:var(--l-ink); }
+.download-shot { margin:20px 0 8px; }
+.download-shot img { width:100%; height:auto; border:1px solid var(--l-line); border-radius:calc(var(--r) + 4px); box-shadow:var(--l-frame-shadow); }
+.download-hero { display:flex; flex-wrap:wrap; align-items:center; gap:10px 16px; margin:20px 0 8px; }
+.docs-page .download-hero a.landing-start { color:var(--l-primary-ink); text-decoration:none; }
+.docs-page .download-hero span.landing-sign-in { color:var(--l-ink-3); cursor:default; }
+.download-version { color:var(--l-ink-3); font-size:14px; }
+.store-badges { display:flex; flex-wrap:wrap; align-items:center; gap:4px 12px; }
+.store-badge { display:inline-flex; }
+.store-badge img { display:block; width:auto; }
 .docs-page h2 { margin:40px 0 10px; color:var(--l-ink); font-size:20px; line-height:1.3; letter-spacing:-.02em; scroll-margin-top:16px; }
 .docs-page h3 { margin:28px 0 8px; color:var(--l-ink); font-size:16px; scroll-margin-top:16px; }
 .docs-page h1 + .md-p { color:var(--l-ink-2); font-size:18px; }
@@ -3352,6 +3361,13 @@ html[data-theme="dark"] .github-signin-btn:active,
 }
 @keyframes mic-breathe { from { transform: scale(1); opacity: .55; } to { transform: scale(1.7); opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .mic-button.listening::after { animation: none; opacity: .35; transform: scale(1.25); } }
+/* A phrase on its way to the server's recognizer (Electron, Firefox): its words follow. */
+.mic-button.transcribing::before {
+  content: '…'; position: absolute; right: 100%; margin-right: 2px; color: var(--ink-3); font-size: 15px; line-height: 1;
+  animation: mic-wait 1.2s ease-in-out infinite; pointer-events: none;
+}
+@keyframes mic-wait { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .mic-button.transcribing::before { animation: none; } }
 @media (pointer: coarse) { .mic-button { width: 40px; height: 40px; } }
 .setting-label.nowrap { width: auto; white-space: nowrap; }
 #push-devices:empty { border: 0; }
@@ -5173,7 +5189,7 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 .secret-textarea { -webkit-text-security: disc; font-family: var(--mono, ui-monospace, monospace); font-size: 12px; resize: vertical; }
 .native-push-file { justify-self: start; cursor: pointer; }
 .app-sign-in { display: grid; gap: 14px; justify-items: center; text-align: center; }
-.app-sign-in #app-sign-in { min-width: 200px; }
+.app-sign-in #app-sign-in { min-width: 200px; justify-content: center; text-align: center; }
 
 /* ── Installation → Site traffic (wiki features/site-analytics): the Insights
    chart and tables, compact enough for a settings card ─────────────────── */
@@ -5200,6 +5216,46 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
   .traffic-stats { gap: 6px 20px; }
   .traffic-stat b { font-size: 18px; }
 }
+
+/* ── Offline files (wiki features/offline-files): marks, the Offline view, the offline shell ── */
+.offline-mark { display: inline-flex; flex: none; color: var(--merged); line-height: 0; }
+.offline-mark[data-state="stale"] { color: var(--attention); }
+.offline-mark[data-state="gone"] { color: var(--ink-3); opacity: .7; }
+.offline-mark[data-state="updating"] svg { animation: offline-spin 1.1s linear infinite; color: var(--ink-3); }
+.offline-mark[data-state="updating"] svg circle { fill: none; stroke: currentColor; stroke-width: 2; stroke-dasharray: 26 14; }
+.offline-mark[data-state="updating"] svg path { display: none; }
+@keyframes offline-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .offline-mark[data-state="updating"] svg { animation: none; } }
+.files-source .offline-mark { margin-right: 8px; align-self: center; }
+.files-menu-check { flex: none !important; color: var(--ink-2); }
+.offline-pin-meta { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-3); font-size: var(--fs-11); }
+.offline-place { display: flex; align-items: center; gap: 8px; padding: 6px 16px 10px; color: var(--ink-3); font-size: var(--fs-11); }
+.offline-edit-chip { display: inline-flex; align-items: center; flex: none; height: 18px; padding: 0 7px; border-radius: 999px; background: var(--working-weak); color: var(--working); font-size: var(--fs-11); font-weight: 500; white-space: nowrap; }
+.offline-edit-chip[data-state="refused"] { background: var(--danger-weak); color: var(--danger); }
+.files-link .offline-edit-chip { margin-left: 6px; }
+.offline-edit-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 16px; border-bottom: 1px solid var(--line); font-size: var(--fs-12, 12px); }
+.offline-edit-why { color: var(--ink-3); }
+.offline-meter { display: inline-flex; align-items: center; gap: 6px; color: var(--ink-3); font-size: var(--fs-11); white-space: nowrap; }
+.offline-meter-bar { width: 56px; height: 4px; border-radius: 2px; background: var(--surface-2); overflow: hidden; }
+.offline-meter-bar span { display: block; height: 100%; background: var(--accent); }
+/* On a phone the bar wraps: the address keeps its words and the meter takes the next line;
+   the narrowest screens leave out a pin's project and folder so its name fits. */
+@media (max-width: 720px) {
+  .offline-view .files-bar { flex-wrap: wrap; row-gap: 6px; }
+  .offline-view .files-address { flex: 1 1 8em; min-width: 8em; }
+  .offline-view .offline-meter { margin-left: auto; }
+}
+@media (max-width: 480px) { .offline-view .offline-pin-meta { display: none; } }
+.offline-limit { height: 26px; padding: 0 6px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface); color: var(--ink-2); font: inherit; }
+.offline-pill { display: inline-flex; align-items: center; height: 26px; padding: 0 10px; border-radius: 999px; background: var(--working-weak); color: var(--working); font-weight: 500; }
+.offline-keep-dialog { width: min(420px, calc(100vw - 32px)); display: flex; flex-direction: column; gap: 10px; }
+.offline-keep-dialog::backdrop { background: rgb(0 0 0 / .35); }
+.offline-keep-dialog h2 { margin: 0; font-size: var(--h3); }
+.offline-keep-meta { margin: 0; color: var(--ink-3); }
+.offline-keep-refused { margin: 0; color: var(--danger); }
+.offline-keep-actions { display: flex; gap: 8px; margin-top: 4px; }
+.offline-shell { min-height: 100vh; padding: calc(var(--inset-top, 0px) + 12px) 12px 12px; background: var(--paper); box-sizing: border-box; }
+.offline-shell .files-page { max-width: 960px; margin: 0 auto; }
 
 /* A co-ordinator's prompt resets to its role (web/app.js wireRolePrompt), not to the inherited prompt. */
 .field-reset[data-role-shadowed] { display: none !important; }

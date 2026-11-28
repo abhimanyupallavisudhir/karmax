@@ -43,6 +43,8 @@ const PERSONAL = /^\/api\/(?:inbox|user)(?:\/|$)/;
  * Review asks for its files' signed URLs with a POST; were that a change, two
  * tabs on one task would re-read each other's renders. */
 const READ_ONLY_CAPABILITIES = new Set(['task:review:execute']);
+/** POSTs that only read: an app checking its offline pins (many at once, so a body). */
+const READ_ONLY_PATHS = new Set(['/api/offline-files/check']);
 
 const CLIENT_ID = /^[A-Za-z0-9_-]{8,64}$/;
 export const clientId = (value: unknown): string | undefined =>
@@ -71,7 +73,7 @@ export function changeNoticeFor(request: {
   /** The `x-tavya-client` header, as received. */
   client?: unknown;
 }): ChangeNotice | undefined {
-  if (['GET', 'HEAD', 'OPTIONS'].includes(request.method) || request.status >= 400) return undefined;
+  if (['GET', 'HEAD', 'OPTIONS'].includes(request.method) || request.status >= 400 || READ_ONLY_PATHS.has(request.path)) return undefined;
   const capability = request.capability && request.capability !== 'none' ? request.capability : undefined;
   if (capability && (capability.endsWith(':read') || READ_ONLY_CAPABILITIES.has(capability))) return undefined;
   const area = capability?.split(':')[0] ?? request.path.split('/')[2] ?? '';
@@ -89,6 +91,36 @@ export function changeNoticeFor(request: {
     ...(request.scope.projectId ? { projectId: request.scope.projectId } : {}),
     ...(request.scope.taskId ? { taskId: request.scope.taskId } : {}),
     ...(client ? { client } : {}) };
+}
+
+/**
+ * A project's files changed (wiki features/live-updates, features/offline-files):
+ * the apps' offline copies re-check their pins on `{type: 'changed', area:
+ * 'files', projectId}`. These routes write what project Files shows — a Files
+ * change, a resource version, a wiki page. (Uploads only stage bytes; the
+ * change that commits them is the write.)
+ */
+const FILES_ROUTES = [
+  /^\/api\/projects\/[^/]+\/files\/changes$/,
+  /^\/api\/projects\/[^/]+\/resources(?:\/[^/]+(?:\/(?:import|revisions))?)?$/,
+  /^\/api\/tasks\/[^/]+\/resources\/[^/]+\/promote$/,
+  /^\/api\/projects\/[^/]+\/wiki\/page$/,
+];
+export function filesChangedByRequest(request: { method: string; path: string; status: number }): boolean {
+  return !['GET', 'HEAD', 'OPTIONS'].includes(request.method) && request.status < 400 && FILES_ROUTES.some((route) => route.test(request.path));
+}
+
+/** Durable events after which a project's files may differ: a branch moved
+ * (a merge landed, a branch was pushed) or a task finished (its code or data
+ * landed). The gateway turns them into the same notice for the task's project. */
+export function filesChangedByEvent(event: { type: string; payload?: unknown }): boolean {
+  const payload = (event.payload ?? {}) as Record<string, unknown>;
+  switch (event.type) {
+    case 'merge.result': return payload.merged === true;
+    case 'github.pr.merged': case 'push.head': case 'push.branch': return true;
+    case 'view.updated': return payload.status === 'done';
+    default: return false;
+  }
 }
 
 export class ChangeNotices {

@@ -18,6 +18,7 @@ import { GatewayMetrics, type MemorySource } from './metrics.js';
 import { MIME, ARTIFACT_MIME } from '../store/artifact-mime.js';
 import { assetExists, MATHJAX_SCRIPT_SOURCE, serveStaticAsset, staticAssetRevision, unpublishedAsset } from './static-assets.js';
 import { announceChangedPages, indexNowKeyFile } from './indexnow.js';
+import { DesktopReleases, serveDesktopDownload } from './desktop-downloads.js';
 import { LANDING_TAGLINE, llmsFullText, llmsPageList, markdownSource, policySlugOf, publicBody, publicEntries, publicHead, publicPath, resolvePublicRoute, robotsTxt, sitemapXml, type PublicPageContext, type PublicRoute } from './public-pages.js';
 import { SwrCache } from '../util/swr-cache.js';
 import { MAX_REVIEW_ARTIFACT_BYTES, savedReviewArtifact } from '../store/review-artifacts.js';
@@ -94,8 +95,9 @@ import { HOSTED_GIT_ROUTE, hostedRepositoryUrl, isHostedRepository, isValidHoste
 import { materializeGitCredential } from '../world/git-credential.js';
 type Repository = import('../domain/types.js').Repository;
 import { projectArtifactGallery, type GalleryArtifact } from '../platform/artifact-gallery.js';
-import { FileAccessError, FileNotFoundError, ProjectFiles, projectRepositoryCredential, splitPath, type FileNode, type FileView, type OpenedFile } from '../world/project-files.js';
-import { CHANGE_LIMITS, FileConflictError, ProjectFileChanges, type FileChange, type FileKeeping } from '../world/project-file-changes.js';
+import { checkOfflinePins, OFFLINE_CHECK_MAX } from '../world/offline-files.js';
+import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, projectRepositoryCredential, splitPath, type FileNode, type FileView, type OpenedFile } from '../world/project-files.js';
+import { CHANGE_LIMITS, FileConflictError, ProjectFileChanges, type FileChange, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
 import { createFileShare, currentFileShare, projectFileShares, publicFileShare, publicFilesHtml, revokeFileShare, type FileShare } from './file-sharing.js';
 import { cliVersionOf, olderVersion } from '../domain/cli-version.js';
 import { ResourceTooLargeError, WorkspaceConflict, WorldNotRunningError } from '../world/resources.js';
@@ -122,7 +124,9 @@ import type { AccessMode, AccessStatus, VaultFieldName, VaultItem, VaultItemType
 import { localTaskBrowserUrl, WORLD_CDP_URL } from '../autonomy/task-browser.js';
 import { newId } from '../util/id.js';
 import { DurableEventFanout, type FanoutAudience } from './fanout.js';
-import { ChangeNotices, changeNoticeFor, clientId, writtenScope } from './change-notices.js';
+import { APPLE_APP_SITE_ASSOCIATION_PATH, ASSET_LINKS_PATH, appLinkSettings, appStores, appleAppSiteAssociation, assetLinks, parseAppLinkSettings,
+  saveAppLinkSettings } from '../platform/app-links.js';
+import { ChangeNotices, changeNoticeFor, clientId, filesChangedByEvent, filesChangedByRequest, writtenScope } from './change-notices.js';
 import { affects, authorityChanged, authoritySeq, changedSince, onAuthorityChange, type AuthorityChange, type AuthoritySubject } from '../store/authorization-epoch.js';
 import { AGENT_MAIL_MAX_BYTES, MAIL_FROM_HEADER, MAIL_SIGNATURE_HEADER, MAIL_TO_HEADER, verifyMail } from '../edge/agent-mail-signature.js';
 import { configuredPreviewOrigin, hashPreviewToken, newPreviewToken, previewCookieHeader,
@@ -235,9 +239,13 @@ export interface GatewayDeps {
   pushKeys?: () => Promise<import('../collaboration/web-push.js').VapidKeyPair>;
   /** The phone apps' native push (FCM; src/collaboration/native-push.ts): usable once its Firebase key is set. */
   nativePush?: import('../collaboration/native-push.js').NativePush;
+  /** The desktop apps' push over their `/ws` connections (src/collaboration/desktop-push.ts), shared with the push adapter. */
+  desktopPush?: import('../collaboration/desktop-push.js').DesktopPushSockets;
   remoteAccess?: RemoteAccessController;
   /** Fetches OAuth client ID metadata documents (default: the outbound SSRF guard). */
   oauthMetadataFetch?: typeof fetch;
+  /** The desktop apps' releases behind /download/desktop/ (default: GitHub, KARMAX_DESKTOP_RELEASES_REPO). */
+  desktopReleases?: DesktopReleases;
   /** Model benchmarks for the model picker (default: the bundled snapshot,
    *  refreshed daily when ARTIFICIAL_ANALYSIS_API_KEY is set). */
   artificialAnalysis?: ArtificialAnalysis;
@@ -361,6 +369,10 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // OpenRouter connection: the capability of using a connected app.
   if (/^\/api\/organizations\/[^/]+\/generations(?:\/|$)/.test(p)) return 'connection:use';
   if (p === '/api/generation-models' && read) return 'none';
+  // Dictation (wiki features/push-and-voice § Server-side dictation): anyone of
+  // the organization, since it only turns their own voice into their own words;
+  // its few cents a minute are on the organization's credit, rate-limited per person.
+  if (p === '/api/speech/transcriptions') return 'organization:read';
   if (/^\/api\/projects\/[^/]+\/wiki(?:\/|$)/.test(p)) return read ? 'project:read' : 'skill:write';
   if (/^\/api\/projects\/[^/]+\/avatar-settings$/.test(p)) return read ? 'project:read' : 'project:settings:write';
   if (/^\/api\/projects\/[^/]+\/avatars(?:\/[^/]+)?$/.test(p)) return read ? 'project:read' : 'task:create';
@@ -455,7 +467,9 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // read, whatever the method; saving one is a settings write (or a task edit).
   if (/^\/api\/projects\/[^/]+\/workspace$/.test(p) || /^\/api\/projects\/[^/]+\/git-credential$/.test(p)) return 'repository:read';
   // The Files page: data under it also needs project:settings:read, checked there.
-  if (/^\/api\/projects\/[^/]+\/files(?:\/raw|\/views)?$/.test(p)) return 'repository:read';
+  if (/^\/api\/projects\/[^/]+\/files(?:\/raw|\/views|\/manifest)?$/.test(p)) return 'repository:read';
+  // The apps' offline files (wiki features/offline-files): each pin's project is authorized in the handler.
+  if (p === '/api/offline-files/check' && method === 'POST') return 'none';
   // Changing Files: who may write where (a task's world, a branch) is decided there.
   if (/^\/api\/projects\/[^/]+\/files\/(?:changes|uploads(?:\/[^/]+)?|plan)$/.test(p)) return 'repository:read';
   if (/^\/api\/tasks\/[^/]+\/file-location$/.test(p)) return 'task:read';
@@ -779,6 +793,8 @@ const LIVE_OUTPUT_BUFFER_BYTES = 64 * 1024;
 const WATCHED_TASK_EVENTS = new Set(['agent.output', 'timing']);
 /** …and these only from its own project; lifecycle events still reach inbox and insights. */
 const TASK_DETAIL_EVENTS = new Set([...WATCHED_TASK_EVENTS, 'agent.activity', 'conversation.message', 'conversation.explanation']);
+/** The longest an Ask waits for its reply (`waitMs`): a voice assistant's patience. */
+const ASK_REPLY_WAIT_MAX_MS = 10_000;
 const EXPLANATIONS_OFF = 'Explanations are turned off';
 
 const USER_CAPS = ['*'];
@@ -836,6 +852,17 @@ function ssoSession(identity: { oidcProviderId?: string; ssoAvailable: boolean }
     ? { providerId: identity.oidcProviderId, ...(identity.ssoAvailable ? {} : { unavailable: true }) } : null;
 }
 
+/** `merge` of an offline edit's write: where and when it was made, for a copy's name; undefined when malformed. */
+function offlineEditOrigin(raw: unknown): OfflineEditOrigin | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw === true ? {} : undefined;
+  const value = raw as Record<string, unknown>;
+  if (value.device !== undefined && typeof value.device !== 'string') return undefined;
+  if (value.at !== undefined && !Number.isFinite(value.at)) return undefined;
+  if (value.tz !== undefined && !Number.isFinite(value.tz)) return undefined;
+  return { ...(value.device ? { device: String(value.device).slice(0, 80) } : {}), ...(value.at !== undefined ? { at: Number(value.at) } : {}),
+    ...(value.tz !== undefined ? { tz: Number(value.tz) } : {}) };
+}
+
 export class Gateway {
   private sessions = new Map<string, Session>();
   private passwordlessSession?: Promise<{ sid: string; session: Session }>;
@@ -881,6 +908,7 @@ export class Gateway {
   /** App grants and the OAuth server they come from (`oauth-routes.ts`). */
   private appGrants!: AppGrants;
   private oauthRoutes!: OAuthRoutes;
+  private desktopReleases!: DesktopReleases;
   /** Marks the remote MCP server's loopback `/api` calls as this gateway's own. */
   private loopbackSecret = crypto.randomBytes(24).toString('hex');
   private loopbackUrl?: string;
@@ -912,6 +940,7 @@ export class Gateway {
     const identity = deps.identity;
     this.appGrants = new AppGrants(deps.store, identity ? { sessions: {
       state: (id) => identity.sessionState(id), end: (id) => identity.endSession(id) } } : {});
+    this.desktopReleases = deps.desktopReleases ?? new DesktopReleases({ repo: process.env.KARMAX_DESKTOP_RELEASES_REPO });
     this.oauthRoutes = new OAuthRoutes({ store: deps.store, grants: this.appGrants, authorization: deps.authorization,
       oauth: new OAuthServer(deps.store, this.appGrants, { fetchMetadata: deps.oauthMetadataFetch }),
       hostLocal: () => this.hostLocal,
@@ -939,6 +968,11 @@ export class Gateway {
     this.reviewActions = new ReviewActionRunner(deps.worlds, deps.store, deps.runners, deps.worldAccess, deps.resources,
       (taskId) => this.taskSecrets(taskId));
     this.fanout = (await DurableEventFanout.create(deps.store, deps.bus));
+    // A task landing or a branch moving changes its project's files (change-notices.ts):
+    // one listener for the whole gateway, whichever process recorded the event.
+    this.fanout.on((event, projectId) => {
+      if (projectId && filesChangedByEvent(event)) return this.filesChanged([projectId]);
+    });
     // Device OAuth finishes in the provider CLI after `/accounts/connect` has
     // returned. Refreshing only in that request races the eventual auth.json and
     // leaves a visibly connected login absent from the runnable coordinator pool.
@@ -993,6 +1027,16 @@ export class Gateway {
     };
   }
 
+  /** Tell the projects' readers their files changed (`area: 'files'`; wiki
+   * features/live-updates): the apps' offline copies re-check their pins. */
+  private async filesChanged(projectIds: Iterable<string>, client?: unknown): Promise<void> {
+    for (const projectId of new Set(projectIds)) {
+      const organizationId = await this.deps.store.projectOrganizationAsync(projectId).catch(() => undefined);
+      const tab = clientId(client);
+      if (organizationId) this.changes.publish({ area: 'files', organizationId, projectId, ...(tab ? { client: tab } : {}) });
+    }
+  }
+
   /** The live event stream (`/ws`): every durable event the caller may read. */
   private async eventStream(ws: import('ws').WebSocket, req: http.IncomingMessage): Promise<void> {
     const lifetime = socketLifetime(ws);
@@ -1024,6 +1068,8 @@ export class Gateway {
     // What this tab shows (RQ-16). Until it says, it gets every readable event.
     let watch: { projectId: string | null; taskId: string | null } | undefined;
     let answered = true;
+    let forgetPushDevice: (() => void) | undefined;
+    lifetime.add(() => forgetPushDevice?.());
     ws.on('pong', () => { answered = true; });
     const pinger = setInterval(() => {
       try {
@@ -1040,6 +1086,21 @@ export class Gateway {
         const message = JSON.parse(data.toString());
         if (message?.type === 'ping') {
           if (ws.readyState === WebSocketClient.OPEN) ws.send('{"type":"pong"}');
+          return;
+        }
+        // The desktop app's console names its push device (desktop-push.ts): only its person's own, one per socket.
+        if (message?.type === 'push-device') {
+          const sockets = this.deps.desktopPush;
+          if (!sockets || !person || typeof message.deviceId !== 'string') return;
+          const device = (await this.deps.store.listPushSubscriptions(auth.userId!)).find((entry) => entry.id === message.deviceId);
+          forgetPushDevice?.();
+          forgetPushDevice = undefined;
+          if (device?.kind !== 'desktop' || lifetime.closed) return;
+          forgetPushDevice = sockets.announce(device.id, auth.userId!, (push) => {
+            if (ws.readyState !== WebSocketClient.OPEN || ws.bufferedAmount > 2 * 1024 * 1024) return false;
+            ws.send(JSON.stringify(push));
+            return true;
+          });
           return;
         }
         if (message?.type === 'watch') {
@@ -1499,6 +1560,9 @@ export class Gateway {
     }
     const recorded = await this.githubEvents.ingest(result);
     for (const event of result.vaultPushes ?? []) await this.enqueueGitPassPush(event);
+    // A push to a project's repository (or its wiki's) changes what its Files shows.
+    for (const push of result.pushes ?? []) await this.filesChanged([...await this.deps.store.projectIdsForRepository(push.repositoryId),
+      ...await this.deps.store.projectIdsForWikiRepository(push.repositoryId)]).catch(() => undefined);
     return recorded;
   }
 
@@ -1917,9 +1981,15 @@ export class Gateway {
     if (p.startsWith(REPOSITORY_ROUTE) && this.deps.resources?.repositoryServer)
       return this.deps.resources.repositoryServer.handle(req, res, p.slice(REPOSITORY_ROUTE.length) + url.search);
     // Repositories tavya hosts: Git clients with a token as the password, never a session.
-    if (p.startsWith(HOSTED_GIT_ROUTE) && this.deps.hostedGit)
-      return this.deps.hostedGit.handle(req, res, p.slice(HOSTED_GIT_ROUTE.length) + url.search,
+    if (p.startsWith(HOSTED_GIT_ROUTE) && this.deps.hostedGit) {
+      await this.deps.hostedGit.handle(req, res, p.slice(HOSTED_GIT_ROUTE.length) + url.search,
         (token, repository, access) => this.hostedGitAllows(token, repository, access));
+      // A push to a hosted repository changes the Files of the projects that use it.
+      const pushed = p.match(/\/(repo_[a-z0-9]+)\/[A-Za-z0-9._-]+?(?:\.git)?\/git-receive-pack$/)?.[1];
+      if (pushed && res.statusCode < 400) await this.filesChanged([...await this.deps.store.projectIdsForRepository(pushed),
+        ...await this.deps.store.projectIdsForWikiRepository(pushed)]).catch(() => undefined);
+      return;
+    }
     const sensitiveNavigation = /^\/api\/tasks\/[^/]+\/(desktop|preview\/)/.test(p);
     if (p.startsWith('/api/') && (!['GET', 'HEAD', 'OPTIONS'].includes(req.method ?? 'GET') || sensitiveNavigation)
       && !this.sameOriginRequest(req)) return this.json(res, 403, { error: 'cross-origin request forbidden' });
@@ -1956,6 +2026,15 @@ export class Gateway {
     if (this.deps.hosted && !loopback && !p.startsWith('/api/health/') && !this.requestLimits.allow(this.clientAddress(req), p))
       return this.json(res, 429, { error: 'too many requests; try again later' });
     if (await this.oauthRoutes.handlePublic(req, res, url)) return;
+    // Verified links for the phone apps (src/platform/app-links.ts): JSON at these exact paths, never a redirect.
+    if ((p === ASSET_LINKS_PATH || p === APPLE_APP_SITE_ASSOCIATION_PATH) && (req.method === 'GET' || req.method === 'HEAD')) {
+      const settings = await appLinkSettings(this.deps.store);
+      const document = p === ASSET_LINKS_PATH ? assetLinks(settings) : appleAppSiteAssociation(settings);
+      if (!document) return this.json(res, 404, { error: 'not found' });
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'public, max-age=300' });
+      res.end(req.method === 'HEAD' ? undefined : JSON.stringify(document));
+      return;
+    }
     if (p.startsWith('/share/conversations/')) {
       const share = req.method === 'GET' ? (await publicShare(this.deps.store, p.slice('/share/conversations/'.length))) : undefined;
       const signedIn = !!(await this.deps.identity?.session(requestHeaders(req.headers)).catch(() => null));
@@ -1980,6 +2059,8 @@ export class Gateway {
     if (sharedFiles && (req.method === 'GET' || req.method === 'HEAD')) return this.serveSharedFiles(req, res, url, sharedFiles[1]!, !!sharedFiles[2]);
     if (p.startsWith('/scim/v2/')) return this.scim(req, res, url);
     if (p.startsWith('/brand/')) return this.brand(p, res, req);
+    // The desktop apps' downloads and update feed (wiki features/desktop-apps).
+    if (await serveDesktopDownload(req, res, p, this.desktopReleases)) return;
     if (p === '/app.webmanifest' && req.method === 'GET') return (await this.webManifest(res));
     // A CLI older than this server speaks to is told to update, not left to misread a newer API.
     const cliVersion = cliVersionOf(req.headers['user-agent']);
@@ -2062,7 +2143,9 @@ export class Gateway {
     if (p === '/api/launch' && method === 'GET') {
       const info = (await this.deps.paidLaunchSettings?.publicLaunchInfo((await this.siteName)))
         ?? publicLaunchInfo(process.env, undefined, (await this.siteName));
-      return this.json(res, 200, { ...info, managedCompute: await this.managedComputeProviders() });
+      return this.json(res, 200, { ...info, managedCompute: await this.managedComputeProviders(),
+        // The phone apps' store listings (Installation → Phone apps), for /download.
+        appStores: await appStores(this.deps.store) });
     }
     const legalMatch = p.match(/^\/api\/legal\/([^/]+)$/);
     if (legalMatch && method === 'GET') {
@@ -2569,6 +2652,10 @@ export class Gateway {
         modelBenchmarks: this.artificialAnalysis.available,
         // The phone apps register for native push only once the installation's Firebase key is set (wiki features/phone-apps).
         nativePush: (await this.deps.nativePush?.available()) ?? false,
+        // Dictation where the browser has no recognizer of its own (Electron,
+        // Firefox) needs an OpenRouter key to pay for it (wiki features/push-and-voice).
+        serverDictation: Boolean(process.env.OPENROUTER_API_KEY)
+          || Boolean(this.deps.broker && await includedModel(this.deps.store, this.deps.broker).catch(() => undefined)),
         // Whether an error shown in the console can be reported (wiki features/error-reports).
         errorReports: Boolean(await errorReporter()?.destination().catch(() => undefined)),
         // Where an agent's form may save: the console draws forms by this, the
@@ -2679,6 +2766,10 @@ export class Gateway {
           scope: await writtenScope(requestedScope, authRecord, store),
           userId: callerIdentity.humanSubject?.userId, client: req.headers[CONSOLE_CLIENT_HEADER] });
         if (notice) this.changes.publish(notice);
+        if (filesChangedByRequest({ method, path: p, status: res.statusCode })) {
+          const scope = await writtenScope(requestedScope, authRecord, store);
+          if (scope.projectId) await this.filesChanged([scope.projectId], req.headers[CONSOLE_CLIENT_HEADER]);
+        }
       })().catch(() => { /* a page that missed it reads again when it next comes into view */ });
     });
     if (decision.required) {
@@ -3189,6 +3280,18 @@ export class Gateway {
           }
         } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
         return this.json(res, 405, { error: 'method not allowed' });
+      }
+      // Verified links for the phone apps (src/platform/app-links.ts): GET the
+      // signing details the .well-known files name, PUT replaces them.
+      if (p === '/api/settings/app-links') {
+        if (method === 'GET') return this.json(res, 200, { settings: await appLinkSettings(store) });
+        if (method !== 'PUT') return this.json(res, 405, { error: 'method not allowed' });
+        const settings = parseAppLinkSettings(await this.body(req));
+        if (typeof settings === 'string') return this.json(res, 400, { error: settings });
+        await saveAppLinkSettings(store, settings);
+        await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'app-links.save', 'installation:app-links',
+          { ...settings, ...identityAuditDetail(callerIdentity) });
+        return this.json(res, 200, { settings });
       }
       // Native push for the phone apps (wiki features/phone-apps): GET whether
       // the Firebase service account is set (never the key), PUT {serviceAccount}
@@ -4234,19 +4337,34 @@ export class Gateway {
         const b = await this.body(req);
         const prompt = typeof b.prompt === 'string' ? b.prompt.trim() : '';
         if (!prompt) return this.json(res, 400, { error: 'prompt is required' });
+        // `waitMs`: hold the answer until the agent's reply, for at most that long
+        // (a voice assistant speaks it; wiki features/phone-apps § Siri).
+        if (b.waitMs !== undefined && (typeof b.waitMs !== 'number' || !Number.isFinite(b.waitMs) || b.waitMs < 0))
+          return this.json(res, 400, { error: `waitMs is a number of milliseconds (at most ${ASK_REPLY_WAIT_MAX_MS})` });
+        const waitMs = Math.min(Number(b.waitMs ?? 0), ASK_REPLY_WAIT_MAX_MS);
         // Every organization has one; one older than that gets it now.
         const { project } = await store.ensureOrganizationCoordinatorProject(organizationId);
         await this.wikiForTaskStart(project, callerIdentity.humanSubject?.userId);
         const images = Array.isArray(b.images) ? b.images : undefined, files = Array.isArray(b.files) ? b.files : undefined;
-        if (askTarget(await store.getSettings(`organization:${organizationId}`, ASK_SETTINGS)) === 'ceo') {
-          const ceo = await this.askCeo(token, callerIdentity, project.id, prompt, images, files);
-          // Someone the CEO holds more than asks a quick task of their own instead.
-          if (ceo) return this.json(res, 200, { ...ceo, project, ceo: true });
-        }
-        const task = await api.createTask(token, { projectId: project.id, workflow: 'software-dev', prompt, ownAuthority: true,
-          ...(images ? { images } : {}), ...(files ? { files } : {}),
-          params: { computer: { provider: NO_COMPUTER } } }, receivedAt);
-        return this.json(res, 200, { ...task, project });
+        // Watching starts before the question is sent, so only a reply to it counts.
+        const replies = waitMs > 0 ? await this.watchReplies(organizationId) : undefined;
+        // Only a quick task's reply is the answer: a CEO may be mid-turn on another
+        // person's message, and its next turn's output would answer that instead.
+        const answer = async (asked: TaskRecord & { awaitingApproval?: unknown }, extra: Record<string, unknown>) => {
+          const reply = replies && !extra.ceo && !asked.awaitingApproval ? await replies.next(asked.id, waitMs) : undefined;
+          return this.json(res, 200, { ...asked, ...extra, ...(reply ? { reply } : {}) });
+        };
+        try {
+          if (askTarget(await store.getSettings(`organization:${organizationId}`, ASK_SETTINGS)) === 'ceo') {
+            const ceo = await this.askCeo(token, callerIdentity, project.id, prompt, images, files);
+            // Someone the CEO holds more than asks a quick task of their own instead.
+            if (ceo) return await answer(ceo, { project, ceo: true });
+          }
+          const task = await api.createTask(token, { projectId: project.id, workflow: 'software-dev', prompt, ownAuthority: true,
+            ...(images ? { images } : {}), ...(files ? { files } : {}),
+            params: { computer: { provider: NO_COMPUTER } } }, receivedAt);
+          return await answer(task, { project });
+        } finally { replies?.close(); }
       }
       // Where the organization's Ask goes (wiki features/computerless-tasks § Ask).
       const askSettings = p.match(/^\/api\/organizations\/([^/]+)\/ask-settings$/);
@@ -4491,10 +4609,11 @@ export class Gateway {
       const pushSubscription = p.match(/^\/api\/user\/push-subscriptions(?:\/([^/]+))?$/);
       if (pushSubscription) {
         const subject = requireHumanSubject(callerIdentity);
-        // Neither a browser's keys nor a phone's FCM token is read back: each is how the server reaches that device.
+        // Neither a browser's keys, a phone's FCM token nor a desktop's key is read back: each is how the server reaches that device.
         const shown = (device: PushSubscriptionRecord) => {
           const { userId: _userId, ...rest } = device;
           if (rest.kind === 'fcm') { const { token: _token, ...phone } = rest; return phone; }
+          if (rest.kind === 'desktop') { const { key: _key, ...desktop } = rest; return desktop; }
           const { keys: _keys, ...browser } = rest;
           return browser;
         };
@@ -4514,7 +4633,14 @@ export class Gateway {
             return this.json(res, 200, shown(await store.savePushSubscription(subject.userId,
               { kind: 'fcm', token, platform: b.platform, label: b.label, ...(b.replaces ? { replaces: b.replaces } : {}) })));
           }
-          if (b.kind !== undefined && b.kind !== 'web') return this.json(res, 400, { error: 'kind must be web or fcm' });
+          // A desktop app (wiki features/desktop-apps): reached over its own /ws connection while it runs.
+          if (b.kind === 'desktop') {
+            if (!this.deps.desktopPush) return this.json(res, 404, { error: 'Push to the desktop app is not available on this installation.' });
+            const key = typeof b.key === 'string' ? b.key : '';
+            if (!/^[A-Za-z0-9_-]{16,64}$/.test(key)) return this.json(res, 400, { error: 'key must be 16–64 letters, digits, - or _ that the app keeps' });
+            return this.json(res, 200, shown(await store.savePushSubscription(subject.userId, { kind: 'desktop', key, label: b.label })));
+          }
+          if (b.kind !== undefined && b.kind !== 'web') return this.json(res, 400, { error: 'kind must be web, fcm or desktop' });
           if (!this.deps.pushKeys) return this.json(res, 404, { error: 'Push notifications are not available on this installation.' });
           const endpoint = typeof b.endpoint === 'string' ? b.endpoint : '';
           if (endpoint.length > 2048 || !pushEndpointAllowed(endpoint))
@@ -5850,12 +5976,23 @@ export class Gateway {
           const refusal = view.kind === 'task' && !(await this.sessionMay(session, 'task:edit', projectId, view.taskId))
             ? 'Changing a task’s files needs task:edit on it.' : undefined;
           if (refusal) return this.json(res, 403, { error: refusal });
+          // An edit made offline (wiki features/offline-files § Offline edits): one write, merged if it changed meanwhile.
+          const merging = list.some((raw: any) => raw?.merge !== undefined);
+          const origin = merging ? offlineEditOrigin(list[0]?.merge) : undefined;
+          if (merging && (list.length !== 1 || changes[0]!.op !== 'write' || typeof (changes[0] as { expect?: unknown }).expect !== 'string' || !origin || view.kind === 'task'))
+            return this.json(res, 400, { error: 'merge is one write of the default or a branch view, with expect: the version it started from, and merge: {device?, at?, tz?}' });
           const data = (await this.deps.tokens.check(session.apiToken, 'project:settings:read', { projectId })).ok;
-          const result = await this.fileChanges(() => actorPrincipal(callerIdentity.actor)).apply(projectId, view, changes, await this.commitAuthor(session), {
-            data, mayCommit: async (branch) => (await this.deps.tokens.check(session.apiToken, `merge-into:${branch}`, { projectId })).ok,
-            mayKeep: async () => (await this.deps.tokens.check(session.apiToken, 'project:settings:write', { projectId })).ok });
+          const applyOptions = {
+            data, mayCommit: async (branch: string) => (await this.deps.tokens.check(session.apiToken, `merge-into:${branch}`, { projectId })).ok,
+            mayKeep: async () => (await this.deps.tokens.check(session.apiToken, 'project:settings:write', { projectId })).ok };
+          const changer = this.fileChanges(() => actorPrincipal(callerIdentity.actor));
+          const author = await this.commitAuthor(session);
+          const result = origin
+            ? await changer.applyOffline(projectId, view, changes[0] as Extract<FileChange, { op: 'write' }>, origin, author, applyOptions)
+            : await changer.apply(projectId, view, changes, author, applyOptions);
           await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'files.change', `project:${projectId}`,
-            { view, changes: changes.map((change) => ({ op: change.op, ...('path' in change ? { path: change.path } : { from: change.from, to: change.to }) })), commits: result.commits });
+            { view, changes: changes.map((change) => ({ op: change.op, ...('path' in change ? { path: change.path } : { from: change.from, to: change.to }) })), commits: result.commits,
+              ...('merge' in result ? { merge: result.merge } : {}) });
           return this.json(res, 200, result);
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
@@ -5867,7 +6004,25 @@ export class Gateway {
         }
       }
       // The project as a file tree (wiki features/project-files).
-      const projectFiles = p.match(/^\/api\/projects\/([^/]+)\/files(\/raw|\/views)?$/);
+      // The apps' offline files: many pins checked in one call (wiki features/offline-files).
+      if (p === '/api/offline-files/check' && method === 'POST') {
+        const body = await this.body(req);
+        const pins = Array.isArray(body.pins) ? body.pins : undefined;
+        if (!pins || pins.length > OFFLINE_CHECK_MAX) return this.json(res, 400, { error: `pins must list up to ${OFFLINE_CHECK_MAX} pins` });
+        const access = new Map<string, Promise<{ read: boolean; data: boolean } | undefined>>();
+        const accessTo = (projectId: string) => access.get(projectId) ?? access.set(projectId, (async () => {
+          if (!(await store.getProject(projectId))) return undefined;
+          const [read, data] = await Promise.all([this.deps.tokens.check(session.apiToken, 'repository:read', { projectId }),
+            this.deps.tokens.check(session.apiToken, 'project:settings:read', { projectId })]);
+          return { read: read.ok, data: data.ok };
+        })()).get(projectId)!;
+        const checkedAt = Date.now();
+        const results = await checkOfflinePins(pins, { access: accessTo, revision: (pin, data) => this.projectFiles().revision(pin.projectId, pin.path,
+          { data, view: pin.branch ? { kind: 'branch', name: pin.branch } : { kind: 'default' } }) });
+        res.setHeader('cache-control', 'private, no-store');
+        return this.json(res, 200, { checkedAt, results });
+      }
+      const projectFiles = p.match(/^\/api\/projects\/([^/]+)\/files(\/raw|\/views|\/manifest)?$/);
       if (projectFiles && (method === 'GET' || method === 'HEAD')) {
         const projectId = projectFiles[1]!;
         if (projectFiles[2] === '/views') {
@@ -5893,13 +6048,17 @@ export class Gateway {
             const node = await this.projectFiles().stat(projectId, relative, { data, view });
             return this.json(res, 200, { ...node, writable: await this.filesWritable(session, projectId, view, node) });
           }
+          if (projectFiles[2] === '/manifest') {
+            res.setHeader('cache-control', 'private, no-cache');
+            return this.json(res, 200, await this.projectFiles().manifest(projectId, relative, { data, view }));
+          }
           return await this.projectFiles().open(projectId, relative, { data, view },
             (file) => this.sendProjectFile(req, res, file, url.searchParams.has('download')));
         } catch (error) {
           if (res.headersSent) return void res.destroy();
           const message = error instanceof Error ? error.message : String(error);
           return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403
-            : /project not found/.test(message) ? 404 : 502, { error: message });
+            : error instanceof ManifestTooLargeError ? 413 : /project not found/.test(message) ? 404 : 502, { error: message });
         }
       }
       const projectWorkspace = p.match(/^\/api\/projects\/([^/]+)\/workspace$/);
@@ -9079,6 +9238,36 @@ export class Gateway {
           return this.json(res, 400, { error: `kind must be one of ${generation.GENERATION_KINDS.join(', ')}` });
         return this.json(res, 200, { kind, models: await generation.generationModels(kind as typeof generation.GENERATION_KINDS[number]) });
       }
+      // A phrase of dictation → its words (src/agent/transcription.ts): the
+      // audio is the body, read into memory, sent on and dropped; never stored.
+      if (p === '/api/speech/transcriptions') {
+        if (method !== 'POST') return this.json(res, 405, { error: 'POST the audio of one phrase (≤ 30 s) as the body, Content-Type audio/webm, audio/ogg or audio/wav' });
+        const organizationId = requestedScope.organizationId ?? authRecord.organizationId;
+        if (!organizationId) return this.json(res, 400, { error: 'organizationId is required: the organization whose credit pays' });
+        const transcription = await import('../agent/transcription.js');
+        if (!(this.transcriptionAdmission ??= new transcription.TranscriptionAdmission()).admit(actorPrincipal(callerIdentity.actor)))
+          return this.json(res, 429, { error: 'Too much dictation at once; try again in a minute.' });
+        const { GenerationRequestError, GenerationUnavailable } = await import('../agent/generation.js');
+        const { ComputeCreditExhausted } = await import('../world/managed-compute.js');
+        let audio: Buffer;
+        try { audio = await this.rawBody(req, transcription.TRANSCRIPTION_MAX_BYTES); }
+        catch (error) {
+          if (error instanceof AttachmentError) return this.json(res, 413, { error: `send at most ${transcription.TRANSCRIPTION_MAX_SECONDS} s of audio a request (a phrase at a time)` });
+          throw error;
+        }
+        try {
+          const result = await transcription.transcribe({ store, broker: this.deps.broker, configHomes: this.deps.configHomes }, organizationId,
+            { audio, contentType: String(req.headers['content-type'] ?? ''), ...(url.searchParams.get('language') ? { language: url.searchParams.get('language')! } : {}) });
+          return this.json(res, 200, { text: result.text, ...(result.costUsd !== undefined ? { costUsd: result.costUsd } : {}),
+            ...(result.seconds !== undefined ? { seconds: result.seconds } : {}) });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (error instanceof ComputeCreditExhausted) return this.json(res, 402, { error: message });
+          if (error instanceof GenerationUnavailable) return this.json(res, 409, { error: message });
+          if (error instanceof GenerationRequestError) return this.json(res, error.status, { error: message });
+          throw error;
+        }
+      }
       const orgGeneration = p.match(/^\/api\/organizations\/([^/]+)\/generations(?:\/([^/]+)(\/content)?)?$/);
       if (orgGeneration) {
         const organizationId = decodeURIComponent(orgGeneration[1]!);
@@ -10143,6 +10332,34 @@ export class Gateway {
       await api.keepMessageFor(token, ceo.id, ask);
       return { ...((await store.getTask(ceo.id)) ?? ceo), awaitingApproval: { requestId: asked.id, audience: asked.audience } };
     }
+  }
+
+  /** Agents' replies (a turn's output) in one organization from now on, so a
+   *  request can wait a bounded time for the reply to what it just asked. */
+  private async watchReplies(organizationId: string): Promise<{ next(taskId: string, ms: number): Promise<string | undefined>; close(): void }> {
+    const outputs = new Map<string, string>();
+    let wake: (() => void) | undefined;
+    // The fan-out may still hold events from before: only later ones are replies.
+    const after = await this.deps.store.latestEventSeq();
+    const close = this.fanout.on((event) => {
+      if (event.type !== 'turn.result' || (event.seq ?? 0) <= after) return;
+      const output = (event.payload as { output?: unknown } | undefined)?.output;
+      if (typeof output !== 'string' || !output.trim()) return;
+      outputs.set(event.taskId, output.trim());
+      wake?.();
+    }, undefined, new Set([organizationId]));
+    return {
+      close,
+      next: async (taskId, ms) => {
+        const deadline = Date.now() + ms;
+        while (!outputs.has(taskId)) {
+          const left = deadline - Date.now();
+          if (left <= 0) return undefined;
+          await new Promise<void>((resolve) => { const timer = setTimeout(resolve, left); wake = () => { clearTimeout(timer); resolve(); }; });
+        }
+        return outputs.get(taskId);
+      },
+    };
   }
 
   /** The project's CEO draft (src/platform/ceo.ts), for the person who made the
@@ -11654,6 +11871,13 @@ export class Gateway {
   private async sendProjectFile(req: http.IncomingMessage, res: http.ServerResponse, file: OpenedFile, download: boolean): Promise<void> {
     const etag = file.node.version ? `"${file.node.version}"` : undefined;
     if (etag && req.headers['if-none-match'] === etag) { file.stop(); file.done.catch(() => {}); res.writeHead(304, { etag }).end(); return; }
+    // Only the version asked for (an app keeping it offline: wiki features/offline-files), never newer bytes under its name.
+    const wanted = req.headers['if-match'];
+    if (typeof wanted === 'string' && wanted.trim() !== '*' && !wanted.split(',').some((tag) => tag.trim().replace(/^W\//, '') === etag)) {
+      file.stop(); file.done.catch(() => {});
+      res.writeHead(412, { ...(etag ? { etag } : {}), 'cache-control': 'private, no-cache' }).end();
+      return;
+    }
     const name = path.posix.basename(file.node.path) || 'file';
     const extension = path.extname(name).toLowerCase();
     // Media the browser shows as itself; everything else is shown as text
@@ -12391,6 +12615,8 @@ export class Gateway {
   private badRequest(res: http.ServerResponse, e: unknown) {
     return this.json(res, errorStatus(e, 400), { error: e instanceof Error ? e.message : String(e) });
   }
+  /** Phrases of dictation a person may send (src/agent/transcription.ts). */
+  private transcriptionAdmission?: import('../agent/transcription.js').TranscriptionAdmission;
   /** Reports a person may file: 20 an hour each. Each is one write to a counted event. */
   private errorReportAdmission = (() => {
     const recent = new Map<string, number[]>();
