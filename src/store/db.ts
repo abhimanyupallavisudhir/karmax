@@ -6565,6 +6565,18 @@ export class Store {
     return { state: withdrawn ? 'withdrawn' : 'done', ...(by ? { by } : {}) };
   }
 
+  /**
+   * Whether an event can open or close an ask. A working agent publishes its
+   * view several times a second: those ticks change nothing unless the task
+   * now waits on a person, stopped or ended — or had a hold that may be over.
+   */
+  private async mayChangeAsks(ev: KarmaxEvent): Promise<boolean> {
+    if (ev.type !== 'view.updated') return true;
+    const p = ev.payload ?? {};
+    if (p.waitingFor === 'human' || p.stage === 'escalated' || ['failed', 'blocked', 'done', 'cancelled'].includes(String(p.status ?? ''))) return true;
+    return Boolean(await this.readRow<{ one: number }>("SELECT 1 one FROM asks WHERE taskId=? AND state='open' AND source<>'agent' LIMIT 1", [ev.taskId]));
+  }
+
   /** The people a hold asks, by its rule (the inbox's own routing). */
   private async holdRecipients(task: TaskRecord, organizationId: string, desired: DesiredAsk, wait?: HoldTask['waitingFor']): Promise<string[]> {
     const rule = desired.audience;
@@ -7901,7 +7913,7 @@ export class Store {
         (await this.db.prepare('UPDATE tasks SET completedAt=? WHERE id=? AND completedAt IS NULL').run(ev.ts, ev.taskId));
       (await this.materializeInbox(seq, ev));
       // Its holds are asks too (src/domain/asks.ts): reconciled from what it now waits on.
-      if (ASK_SYNC_EVENTS.has(ev.type)) (await this.syncTaskAsks(ev.taskId, { by: eventActor(ev), at: ev.ts }));
+      if (ASK_SYNC_EVENTS.has(ev.type) && (await this.mayChangeAsks(ev))) (await this.syncTaskAsks(ev.taskId, { by: eventActor(ev), at: ev.ts }));
       for (const listener of this.recordedEventListeners) this.db.afterCommit(() => listener({ ...ev, seq }));
       if (!nested) (await this.db.exec('COMMIT'));
       return seq;
