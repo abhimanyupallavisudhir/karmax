@@ -13535,24 +13535,23 @@ async function openReviewGallery(v, index) {
 // the same Confirm its page offers, from its row under Branches.
 function wirePullRequestApprovals() {
   document.querySelectorAll('[data-approve-pr]').forEach((btn) =>
-    btn.addEventListener('click', async () => {
-      const id = btn.dataset.approvePr;
-      // Shown approved at once (rail row and conversation box); the record's
-      // own updates take over as it lands.
-      (S.prApprovals ||= {})[id] = Date.now();
-      scheduleTaskPageRender();
-      try {
-        await api(`/api/tasks/${encodeURIComponent(id)}/signal`, {
-          method: 'POST',
-          body: JSON.stringify({ signal: 'confirm' }),
-        });
-      } catch (e) {
-        delete S.prApprovals[id];
-        scheduleTaskPageRender();
-        toast(e?.message || 'Could not approve that pull request', true);
-      }
-    }),
-  );
+    btn.addEventListener('click', () => approvePullRequest(btn.dataset.approvePr)));
+}
+async function approvePullRequest(id) {
+  // Shown approved at once (rail row, conversation box, to-do card); the
+  // record's own updates take over as it lands.
+  (S.prApprovals ||= {})[id] = Date.now();
+  scheduleTaskPageRender();
+  try {
+    await api(`/api/tasks/${encodeURIComponent(id)}/signal`, {
+      method: 'POST',
+      body: JSON.stringify({ signal: 'confirm' }),
+    });
+  } catch (e) {
+    delete S.prApprovals[id];
+    scheduleTaskPageRender();
+    toast(e?.message || 'Could not approve that pull request', true);
+  }
 }
 
 function wireReviewActions(v) {
@@ -14133,7 +14132,9 @@ function taskRail(v, rec = taskRecord(v.taskId)) {
     freeComputerButton(v),
   ].filter(Boolean).join('');
   const attempts = S.attemptGroup?.attempts?.length || 0;
+  const todos = todoSection(v);
   return `<div class="rail-inner">
+    ${todos}
     ${branches}
     ${attempts > 1 ? section('Attempts', taskAttempts(v)) : attempts === 1 ? `<div class="rail-sec rail-new-attempt">${addAttemptButton('rail-link')}</div>` : ''}
     ${subTasksSection(v)}
@@ -14143,6 +14144,7 @@ function taskRail(v, rec = taskRecord(v.taskId)) {
     ${renderWidgetGroups(S.widgets)}
     ${notesSection(v)}
     <div class="rail-links">
+      ${rec?.params?.draft || todos ? '' : '<button type="button" class="btn tool rail-link" id="todo-plus" title="Add a to-do">+ To-do</button>'}
       ${rec?.params?.draft ? '' : approvalHistoryLink(v)}
       ${railDesktop(v)}
       ${railTerminal(v)}
@@ -14250,6 +14252,8 @@ function wireTaskRail(v) {
   });
   wireTaskOrg(v);
   wireNotes(v);
+  wireTodos();
+  restoreTodoFocus();
   wirePullRequestApprovals();
   $('#desktop-open')?.addEventListener('click', () => openTaskDesktop(v));
   $('#tp-rail [data-open-terminal]')?.addEventListener('click', () => {
@@ -17067,6 +17071,253 @@ function wireNotes(v) {
   ta.addEventListener('blur', save);
 }
 
+// ── to-do list (wiki features/task-todos) ──
+// One compact card at the top of the rail: what the agent still has to do and
+// what it needs from the person, which anyone who may message the task ticks.
+// Emptied out while a Review waits on the reader, it turns into the one
+// button that confirms: the same Confirm the Review uses.
+
+// What the card's Confirm would act on: the task's own proposal in Review and
+// each pull request of its own (several branches) not confirmed yet. `mine`:
+// it waits on this person; `blocked`: it cannot be confirmed now, and why.
+function todoConfirmTargets(v) {
+  const mine = new Set(v.todos?.reviewsForYou || []);
+  const targets = [];
+  const rows = pullRequestRows(v);
+  const ownBranch = new Set(rows.map((row) => row.lane.checkout));
+  if (v.stage === 'review' && !['done', 'cancelled', 'failed'].includes(v.status)) {
+    const confirm = (v.actions || []).find((action) => action.name === 'confirm' && action.enabled);
+    const prs = (v.checkouts || []).filter((c) => !ownBranch.has(c.name) && c.pr && c.pr.state === 'open' && !c.pr.merged)
+      .map((c) => ({ ...c.pr, checkout: c.name }));
+    const pending = v.acceptedAction?.name === 'confirm';
+    targets.push({ kind: 'own', id: v.taskId, prs, label: prs.map((pr) => pr.checkout).join(', ') || 'This task',
+      mine: !!confirm && mine.has(v.taskId), pending, other: !pending && (!confirm || !mine.has(v.taskId)),
+      action: confirm, waiting: v.waitingFor?.summary || v.waitingFor?.detail || '' });
+  }
+  for (const row of rows) {
+    if (['Approved', 'Landing', 'Landed', 'Closed'].includes(row.label) || row.lane.state !== 'open') continue;
+    const id = row.lane.childTaskId;
+    const reviewing = row.label === 'In review';
+    targets.push({ kind: 'branch', id, prs: row.pr ? [{ ...row.pr, checkout: row.lane.checkout }] : [], label: row.lane.checkout,
+      target: row.lane.target, mine: row.approvable && mine.has(id), other: reviewing && !(row.approvable && mine.has(id)),
+      blocked: reviewing ? '' : row.detail || row.label, waiting: row.detail });
+  }
+  return targets;
+}
+
+// "Confirm PR", or "Confirm N PRs" for more than one.
+function todoConfirmLabel(targets) {
+  const count = targets.reduce((sum, target) => sum + Math.max(1, target.prs.length), 0);
+  if (count > 1) return `Confirm ${count} PRs`;
+  const only = targets[0];
+  return only?.kind === 'own' && !only.prs.length && !/\bPR\b/.test(only.action?.label || '') ? 'Confirm' : 'Confirm PR';
+}
+
+function todoItemHtml(item) {
+  const by = [item.createdByLabel && `Added by ${item.createdByLabel}`,
+    item.done && item.doneByLabel && `Done by ${item.doneByLabel}${item.doneAt ? `, ${fmtWhen(item.doneAt)}` : ''}`].filter(Boolean).join(' · ');
+  const editing = S.todoEdit?.taskId === S.view?.taskId && S.todoEdit?.id === item.id;
+  const text = editing
+    ? `<input class="todo-input" data-todo-edit="${esc(item.id)}" value="${esc(S.todoEdit.text ?? item.text)}" maxlength="200" aria-label="Edit to-do">`
+    : `<span class="todo-text"${item.mine && !item.done ? ` data-todo-edit-open="${esc(item.id)}"` : ''}>${esc(item.text)}</span>`;
+  return `<li class="todo-item${item.done ? ' done' : ''}" data-todo-id="${esc(item.id)}"${by ? ` title="${esc(by)}"` : ''}>
+    <input type="checkbox" data-todo-tick="${esc(item.id)}" ${item.done ? 'checked' : ''} aria-label="${esc(item.done ? `Untick: ${item.text}` : `Done: ${item.text}`)}">
+    ${text}
+    ${item.mine && !editing ? `<button type="button" class="todo-delete" data-todo-delete="${esc(item.id)}" title="Delete" aria-label="Delete: ${esc(item.text)}">×</button>` : ''}
+  </li>`;
+}
+
+// The "All done" line: the Confirm the Review would offer this person, or —
+// when it is someone else's — just "All done".
+function todoAllDoneHtml(v, targets) {
+  const mine = targets.filter((target) => target.mine);
+  const blocked = targets.filter((target) => target.blocked);
+  const pending = targets.some((target) => target.pending);
+  const waiting = targets.filter((target) => target.other).map((target) => target.waiting).filter(Boolean);
+  if (!mine.length) {
+    const tip = pending ? 'Confirming…' : waiting[0] || 'Someone else confirms this';
+    return `<div class="todo-alldone" id="todo-alldone"><span class="todo-alldone-text" title="${esc(tip)}">All done</span>${pending
+      ? '<button type="button" class="btn sm primary action-pending" disabled aria-busy="true">Confirming…</button>' : ''}</div>`;
+  }
+  const label = todoConfirmLabel(mine);
+  const reasons = blocked.map((target) => `${target.label}: ${target.blocked}`).join('\n');
+  const several = targets.length > 1;
+  const open = S.todoPrsOpen === v.taskId;
+  const prLink = (pr) => pr?.url ? `<a href="${esc(safeHref(pr.url))}" target="_blank" rel="noopener" class="todo-pr-link">#${esc(pr.number)}</a>` : '';
+  const rows = targets.map((target) => `<li class="todo-pr" data-todo-target="${esc(target.id)}">
+      <span class="todo-pr-name" title="${esc(target.label)}">${esc(target.label)}</span>${target.prs.map(prLink).join(' ')}
+      ${target.mine ? `<button type="button" class="btn sm" data-todo-confirm-one="${esc(target.id)}">Confirm</button>`
+        : `<span class="chip ${target.blocked ? 'blocked' : 'waiting'}" title="${esc(target.blocked || target.waiting || 'Someone else confirms this')}">${esc(target.blocked ? 'Blocked' : 'Not yours')}</span>`}
+    </li>`).join('');
+  return `<div class="todo-alldone" id="todo-alldone">
+      <span class="todo-alldone-text">All done</span>
+      <span class="todo-confirm-wrap"${blocked.length ? ` title="${esc(`Can't confirm yet:\n${reasons}`)}"` : ''}>
+        <button type="button" class="btn sm primary" id="todo-confirm" data-label="Confirm PR" ${blocked.length ? 'disabled' : ''}>${esc(label)}</button>
+      </span>
+      ${several ? `<button type="button" class="btn sm ghost todo-prs-toggle" id="todo-prs-toggle" aria-expanded="${open}" title="Each pull request">${open ? '▴' : '▾'}</button>` : ''}
+    </div>
+    ${several && open ? `<ul class="todo-prs" id="todo-prs">${rows}</ul>` : ''}`;
+}
+
+function todoSection(v) {
+  const items = v.todos?.items || [];
+  const targets = todoConfirmTargets(v);
+  // Someone else's Review reads "All done" only on a list that had items: a
+  // card that never had one shows only for a Confirm that is the reader's.
+  const allDone = !items.some((item) => !item.done)
+    && targets.some((target) => target.mine || (items.length && (target.other || target.pending)));
+  const adding = S.todoDraft?.taskId === v.taskId ? S.todoDraft : null;
+  if (!items.length && !allDone && !adding) return '';
+  const open = (owner) => items.filter((item) => !item.done && item.owner === owner);
+  const done = items.filter((item) => item.done);
+  const group = (owner, title) => open(owner).length ? `<div class="todo-group" data-owner="${owner}"><div class="todo-gh">${title}</div>
+      <ul class="todo-list">${open(owner).map(todoItemHtml).join('')}</ul></div>` : '';
+  const showDone = S.todoDoneOpen === v.taskId;
+  // Its own live key: an item arriving while one is typed keeps the field, its text and caret.
+  const add = adding ? `<div class="todo-add-row" id="todo-add-row" data-live-key="${esc(adding.owner)}">
+      <button type="button" class="todo-owner" id="todo-owner" data-owner="${adding.owner}" title="Who does it">${adding.owner === 'you' ? 'You' : 'Agent'}</button>
+      <input class="todo-input" id="todo-new" value="${esc(adding.text || '')}" maxlength="200" placeholder="Add a to-do" aria-label="New to-do">
+    </div>` : '';
+  const key = JSON.stringify([items.map((item) => [item.id, item.text, item.done, item.owner]), targets, adding?.owner ?? null, S.todoEdit?.id, showDone, S.todoPrsOpen === v.taskId]);
+  return `<section class="rail-sec todo-card" id="task-todos" data-live-key="${esc(key)}">
+    <div class="rail-h">To-do<button type="button" class="todo-plus" id="todo-plus" title="Add a to-do" aria-label="Add a to-do">+</button></div>
+    ${group('you', 'You')}${group('agent', 'Agent')}${add}
+    ${done.length ? `<button type="button" class="todo-done-toggle" id="todo-done-toggle" aria-expanded="${showDone}">${done.length} done</button>
+      ${showDone ? `<ul class="todo-list todo-done-list">${done.map(todoItemHtml).join('')}</ul>` : ''}` : ''}
+    ${allDone ? todoAllDoneHtml(v, targets) : ''}
+  </section>`;
+}
+
+// A to-do write, then the page reads the task again (this tab's own write
+// brings no change notice back to it).
+async function todoRequest(v, method, itemId, body) {
+  const base = `/api/tasks/${encodeURIComponent(v.taskId)}/todos`;
+  try {
+    await api(itemId ? `${base}/${encodeURIComponent(itemId)}` : base, { method, ...(body ? { body: JSON.stringify(body) } : {}) });
+  } catch (e) { toast(e.message, true); }
+  await refreshTask('todos');
+}
+
+// Patch the list in hand at once, so a tick shows before the server answers.
+function todoPatchLocal(v, id, change) {
+  const items = v.todos?.items;
+  const item = items?.find((candidate) => candidate.id === id);
+  if (item) Object.assign(item, change);
+  scheduleTaskPageRender();
+}
+
+function wireTodos() {
+  const card = document.getElementById('task-todos');
+  const plus = document.getElementById('todo-plus');
+  if (!card && !plus) return;
+  // Kept across repaints while its state is unchanged (data-live-key): wired
+  // once, so its handlers read the page's current view, not this render's.
+  const view = () => S.view;
+  if (card?.todoWired) return;
+  if (card) card.todoWired = true;
+  const startAdding = () => {
+    S.todoDraft = { taskId: view().taskId, owner: S.todoDraft?.owner || 'agent', text: '' };
+    S.todoFocus = 'new';
+    scheduleTaskPageRender();
+  };
+  plus?.addEventListener('click', startAdding);
+  if (!card) return;
+  card.addEventListener('change', (event) => {
+    const id = event.target.dataset?.todoTick;
+    if (!id) return;
+    const done = event.target.checked;
+    todoPatchLocal(view(), id, { done });
+    todoRequest(view(), 'PATCH', id, { done });
+  });
+  card.addEventListener('click', async (event) => {
+    const target = event.target.closest('button, [data-todo-edit-open]');
+    if (!target) return;
+    if (target.id === 'todo-owner') {
+      S.todoDraft = { ...S.todoDraft, owner: S.todoDraft?.owner === 'you' ? 'agent' : 'you', text: document.getElementById('todo-new')?.value || '' };
+      S.todoFocus = 'new';
+      scheduleTaskPageRender();
+    } else if (target.id === 'todo-done-toggle') {
+      S.todoDoneOpen = S.todoDoneOpen === view().taskId ? null : view().taskId;
+      scheduleTaskPageRender();
+    } else if (target.id === 'todo-prs-toggle') {
+      S.todoPrsOpen = S.todoPrsOpen === view().taskId ? null : view().taskId;
+      scheduleTaskPageRender();
+    } else if (target.dataset.todoDelete) {
+      const id = target.dataset.todoDelete;
+      view().todos.items = view().todos.items.filter((item) => item.id !== id);
+      scheduleTaskPageRender();
+      await todoRequest(view(), 'DELETE', id);
+    } else if (target.dataset.todoEditOpen) {
+      S.todoEdit = { taskId: view().taskId, id: target.dataset.todoEditOpen };
+      S.todoFocus = 'edit';
+      scheduleTaskPageRender();
+    } else if (target.id === 'todo-confirm') {
+      await confirmFromTodos(view(), target, todoConfirmTargets(view()).filter((t) => t.mine));
+    } else if (target.dataset.todoConfirmOne) {
+      await confirmFromTodos(view(), target, todoConfirmTargets(view()).filter((t) => t.mine && t.id === target.dataset.todoConfirmOne));
+    }
+  });
+  card.addEventListener('keydown', async (event) => {
+    const input = event.target.closest?.('.todo-input');
+    if (!input) return;
+    if (event.key === 'Escape') {
+      event.preventDefault(); event.stopPropagation();
+      S.todoDraft = null; S.todoEdit = null;
+      scheduleTaskPageRender();
+      return;
+    }
+    if (event.key !== 'Enter' || event.isComposing) return;
+    event.preventDefault();
+    const text = input.value.trim();
+    if (input.id === 'todo-new') {
+      if (!text) return;
+      const owner = S.todoDraft?.owner || 'agent';
+      // The row stays open for the next one; the new item shows as it is saved.
+      S.todoDraft = { taskId: view().taskId, owner, text: '' };
+      S.todoFocus = 'new';
+      input.value = '';
+      (view().todos ||= { items: [], reviewsForYou: [] }).items.push({ id: `pending-${Date.now()}`, text, owner, done: false, mine: true });
+      scheduleTaskPageRender();
+      await todoRequest(view(), 'POST', null, { text, owner });
+    } else if (input.dataset.todoEdit) {
+      const id = input.dataset.todoEdit;
+      S.todoEdit = null;
+      if (text) todoPatchLocal(view(), id, { text }); else scheduleTaskPageRender();
+      if (text) await todoRequest(view(), 'PATCH', id, { text });
+    }
+  });
+  card.addEventListener('input', (event) => {
+    if (event.target.id === 'todo-new' && S.todoDraft) S.todoDraft.text = event.target.value;
+    if (event.target.dataset?.todoEdit && S.todoEdit) S.todoEdit.text = event.target.value;
+  });
+  card.addEventListener('focusout', (event) => {
+    // Leaving an empty new-item row (not for its owner chip) closes it.
+    if (event.target.id === 'todo-new' && !event.target.value.trim() && event.relatedTarget?.id !== 'todo-owner') {
+      setTimeout(() => { if (S.todoDraft && !S.todoDraft.text && document.activeElement?.id !== 'todo-new') { S.todoDraft = null; scheduleTaskPageRender(); } }, 0);
+    }
+  });
+}
+
+// Put the caret back in the row being typed in after a repaint built it anew.
+function restoreTodoFocus() {
+  const focus = S.todoFocus;
+  if (!focus) return;
+  S.todoFocus = null;
+  const input = focus === 'new' ? document.getElementById('todo-new') : document.querySelector('#task-todos [data-todo-edit]');
+  if (!input || document.activeElement === input) return;
+  input.focus();
+  input.setSelectionRange(input.value.length, input.value.length);
+}
+
+// The card's Confirm runs exactly what the Review offers: the footer's Confirm
+// for the task's own proposal, each pull request's own Approve for those of
+// several branches — never a second path.
+async function confirmFromTodos(v, button, targets) {
+  for (const target of targets.filter((t) => t.kind === 'branch')) await approvePullRequest(target.id);
+  const own = targets.find((t) => t.kind === 'own');
+  if (own) await runTaskAction(v, 'confirm', button);
+}
+
 // The fields the Parameters tab shows: the workflow's task fields plus one
 // agent field per agent called into the task with `@` (`agent:agent-N`, its spec
 // in params; listed by `v.participants`, or by the params of a task whose view
@@ -17682,34 +17933,38 @@ function wireActions(v) {
     }
   });
   $('#tp-foot').querySelectorAll('[data-act]').forEach((btn) =>
-    btn.addEventListener('click', async () => {
-      const act = btn.dataset.act;
-      if (btn.disabled || !confirmTaskAction(act, v)) return;
-      const feedback = beginActionFeedback(btn);
-      let succeeded = false;
-      const cancelling = act === 'cancel';
-      const label = btn.innerHTML;
-      btn.disabled = true;
-      btn.textContent = cancelling ? 'Cancelling…' : 'Sending…';
-      try {
-        if (!(await confirmMergeRights(act, v))) return;
-        const choice = await otherAttemptsConfirmation(act, v.taskId);
-        if (choice === null) return;
-        if (act === 'confirm' || act === 'openPr') await waitResourceChoices(v.taskId);
-        await api(`/api/tasks/${v.taskId}/signal`, { method: 'POST', body: JSON.stringify({ signal: act, ...choice }) });
-        succeeded = true;
-        reflectAcceptedTaskAction(v.taskId, act);
-        toast(actionToast(act, btn.dataset.label));
-        setTimeout(refreshTask, 250);
-        setTimeout(refreshTasks, 400);
-      } catch (e) {
-        toast(e.message, true);
-      } finally {
-        if (!cancelling || !succeeded) { btn.disabled = false; btn.innerHTML = label; }
-        finishActionFeedback(feedback, succeeded);
-      }
-    }),
+    btn.addEventListener('click', () => runTaskAction(v, btn.dataset.act, btn)),
   );
+}
+
+// A task's declared action, as its footer button runs it — and every other
+// button that offers the same action (the to-do card's Confirm): the same
+// checks, dialogs, signal and feedback.
+async function runTaskAction(v, act, btn) {
+  if (btn.disabled || !confirmTaskAction(act, v)) return;
+  const feedback = beginActionFeedback(btn);
+  let succeeded = false;
+  const cancelling = act === 'cancel';
+  const label = btn.innerHTML;
+  btn.disabled = true;
+  btn.textContent = cancelling ? 'Cancelling…' : 'Sending…';
+  try {
+    if (!(await confirmMergeRights(act, v))) return;
+    const choice = await otherAttemptsConfirmation(act, v.taskId);
+    if (choice === null) return;
+    if (act === 'confirm' || act === 'openPr') await waitResourceChoices(v.taskId);
+    await api(`/api/tasks/${v.taskId}/signal`, { method: 'POST', body: JSON.stringify({ signal: act, ...choice }) });
+    succeeded = true;
+    reflectAcceptedTaskAction(v.taskId, act);
+    toast(actionToast(act, btn.dataset.label));
+    setTimeout(refreshTask, 250);
+    setTimeout(refreshTasks, 400);
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    if (!cancelling || !succeeded) { btn.disabled = false; btn.innerHTML = label; }
+    finishActionFeedback(feedback, succeeded);
+  }
 }
 
 function wireFollowupSizing(ta, key) {
