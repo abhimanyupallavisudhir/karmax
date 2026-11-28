@@ -10,7 +10,8 @@ const src = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
 function extractFn(name) {
   const start = src.indexOf(`function ${name}(`);
   if (start < 0) throw new Error(`${name} not found`);
-  let depth = 0, i = src.indexOf('{', start);
+  // The body's brace follows the parameter list, which may hold a destructured `{ … } = {}`.
+  let depth = 0, i = src.indexOf(') {', start) + 2;
   for (let j = i; j < src.length; j++) {
     if (src[j] === '{') depth++;
     else if (src[j] === '}' && --depth === 0) return src.slice(start, j + 1);
