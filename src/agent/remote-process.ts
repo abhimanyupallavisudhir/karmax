@@ -27,7 +27,8 @@ import { OPENCODE_PACKAGE as PINNED_OPENCODE_PACKAGE } from './acp-packages.js';
 
 // CheckpointService already excludes this injection surface. Keep it under the
 // world root only because every remote provider exposes that portable write API.
-const REMOTE_ROOT = '.karmax-injection/agent';
+/** Where every agent home (and the memory guard) lives in a cloud world. */
+export const REMOTE_ROOT = '.karmax-injection/agent';
 const CODEX_PACKAGE = process.env.KARMAX_REMOTE_CODEX_PACKAGE ?? PINNED_CODEX_PACKAGE;
 const opencodePackage = () => process.env.KARMAX_REMOTE_OPENCODE_PACKAGE ?? PINNED_OPENCODE_PACKAGE;
 const REMOTE_NODE_VERSION = process.env.KARMAX_REMOTE_NODE_VERSION ?? PINNED_REMOTE_NODE_VERSION;
@@ -346,8 +347,14 @@ const STOP_RECORDED = `stop_recorded() { [ -s "$1" ] || return 0; read -r old la
  * agent (exit 143, tavya-error a4e530f886122123), so each agent has its own.
  * `agent` is `<task id>:<participant>` (TurnInput.agent). */
 export function remoteAgentProcessFiles(home: string, agent: string): { pidFile: string; stderr: string } {
-  const id = crypto.createHash('sha256').update(agent).digest('hex').slice(0, 16);
+  const id = agentRecordId(agent);
   return { pidFile: path.posix.join(home, `karmax-agent-${id}.pid`), stderr: path.posix.join(home, `agent-stderr-${id}.log`) };
+}
+
+/** The id an agent's process files carry (`karmax-agent-<id>.pid`,
+ * `agent-stderr-<id>.log`) for `agent` = `<task id>:<participant>`. */
+export function agentRecordId(agent: string): string {
+  return crypto.createHash('sha256').update(agent).digest('hex').slice(0, 16);
 }
 
 /** This turn's agent, as {@link remoteAgentProcessFiles} names it: the
@@ -359,7 +366,7 @@ export function turnAgent(input: { agent?: string; role: string; world: World },
 /** The one record per home that releases before {@link remoteAgentProcessFiles}
  * kept. No launcher writes it now, so a process it still names was started by
  * a worker that a deploy replaced: an orphan, whichever agent it was. */
-const LEGACY_PID_FILE = 'karmax-agent.pid';
+export const LEGACY_PID_FILE = 'karmax-agent.pid';
 
 /** The launcher's status when the agent's CLI still does not run after
  * {@link REMOTE_CLI_INSTALLS} fresh installs (sysexits' EX_UNAVAILABLE). */

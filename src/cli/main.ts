@@ -11,7 +11,7 @@ import { env, run, secrets, setup } from './commands/env.js';
 import { attach, openUrl, projects, projectUrl, resolveTask, resume, task, taskUrl } from './commands/tasks.js';
 import { importProject } from './commands/import.js';
 import { add, untrack } from './commands/track.js';
-import { exec, preview } from './commands/world.js';
+import { diagnose, exec, preview } from './commands/world.js';
 import { gitCredential } from './commands/git-credential.js';
 import { emit } from './commands/events.js';
 import { updateCheck, updateCheckWanted } from './update.js';
@@ -53,6 +53,8 @@ Tasks
   emit <type> [-d <json>|@file|@-]       Record a project event; tasks waiting on it start runs
                                          (--key collapses repeats, --subject links what it is about)
   attach [<task>]                        A terminal in the task's cloud world
+  diagnose [<task>]                      Read what its agents left in its world (startup journals,
+                                         processes, stderr): read-only, before reaching for exec
   exec [<task>] -- <command>             Run one command in the task's cloud world
   preview [<task>] [--port <n>]          Open a port of the task's world in the browser
   resume [<task>] [--fork]               Continue the task's agent conversation here (Claude Code, Codex)
@@ -173,6 +175,11 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       }
       const taskId = args[0] && /^task[_-]/.test(args[0]) ? args[0] : (await resolveTask(client, args[0], workspace)).taskId;
       return attach(server, taskId, { token: await client.token() });
+    }
+    case 'diagnose': {
+      const client = await api();
+      await diagnose(client, (await resolveTask(client, args[0], workspace)).taskId, out);
+      return 0;
     }
     case 'exec': {
       const client = await api();
