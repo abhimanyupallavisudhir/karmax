@@ -568,6 +568,13 @@ export class IdentityService {
     return result.rows.map(row => String(row.providerId));
   }
 
+  /** How many signed-in sessions a person has (browsers, the desktop and phone apps). */
+  async userSessionCount(userId: string): Promise<number> {
+    const rows = await this.db.prepare('SELECT expiresAt FROM session WHERE userId=?').all(userId) as Array<{ expiresAt: number | string | Date }>;
+    const now = Date.now();
+    return rows.filter(({ expiresAt }) => (typeof expiresAt === 'number' ? expiresAt : new Date(expiresAt).getTime()) > now).length;
+  }
+
   async revokeUserSessions(userId: string): Promise<void> {
     (await this.db.transaction(async () => {
       (await this.db.prepare('DELETE FROM session WHERE userId=?').run(userId));

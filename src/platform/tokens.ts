@@ -65,6 +65,14 @@ export class HumanDelegationWithdrawn extends Error {
   }
 }
 
+/** Who stopped a task acting for its person, kept on the task as
+ * `_authorization.revokedBy` (and on an agent's entry): a principal, when, and
+ * — when it was "Sign out everywhere" — whom that signed out (`user:<id>`). */
+export interface RevokedBy { principal: string; at: number; signedOut?: string;
+  /** A run stopped with its series (`runOf`): its series stands for it, in For
+   * me and when it is authorized again (`KarmaxApi.carryRunsOn`). */
+  series?: string }
+
 /** Why a delegation does not hold (`TokenAuthority.withdrawal`): `revoked`,
  * `no-access` (its person's account is closed, or they hold nothing where its
  * task acts), or `unrecorded` (it lapsed by the old clock, or was purged, and
@@ -265,9 +273,15 @@ export class TokenAuthority {
    * named as people see them now; undefined when it was not revoked by hand. */
   private async revokedByName(taskId: string | undefined): Promise<string | undefined> {
     if (!this.store || !taskId || taskId === '*') return undefined;
-    const by = ((await this.store.getTask(taskId))?.params?._authorization as { revokedBy?: { principal?: string } } | undefined)?.revokedBy?.principal;
-    if (!by?.startsWith('user:')) return by ? 'an agent' : undefined;
-    return (await this.store.userDisplayName(by.slice(5))) ?? 'someone';
+    const revokedBy = ((await this.store.getTask(taskId))?.params?._authorization as { revokedBy?: RevokedBy } | undefined)?.revokedBy;
+    const name = async (principal: string | undefined) => !principal?.startsWith('user:') ? 'an agent'
+      : (await this.store!.userDisplayName(principal.slice(5))) ?? 'someone';
+    if (!revokedBy?.principal) return undefined;
+    const who = await name(revokedBy.principal);
+    // "Sign out everywhere" says so, and whom it signed out when that was someone else.
+    if (!revokedBy.signedOut) return who;
+    return `${who} (${revokedBy.signedOut === revokedBy.principal ? 'signed out everywhere'
+      : `signed ${await name(revokedBy.signedOut)} out everywhere`})`;
   }
 
   async withdrawal(id: string): Promise<DelegationWithdrawal | 'lapsed' | undefined> {

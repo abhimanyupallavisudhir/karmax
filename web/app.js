@@ -16247,7 +16247,7 @@ function mainAuthorityParams(v) {
         ${payments}
       </div>
       <div class="params-save-bar" data-save-state="saved">
-        ${stored.revokedBy ? `<span class="task-sub" id="tp-auth-revoked" title="${esc(new Date(stored.revokedBy.at).toLocaleString())}">Revoked by ${esc(revokerLabel(stored.revokedBy.principal))}</span>`
+        ${stored.revokedBy ? `<span class="task-sub" id="tp-auth-revoked" title="${esc(new Date(stored.revokedBy.at).toLocaleString())}">Revoked by ${esc(revokerLabel(stored.revokedBy.principal, stored.revokedBy.signedOut))}</span>`
           : stored.delegationId && !delegationWithdrawn(v) ? `<button class="btn sm" id="tp-auth-revoke" type="button" hidden
           title="Stop this task acting for the person who authorized it, for good. Someone can authorize it again to carry it on.">Revoke</button>` : ''}
         <span class="save-state" id="tp-auth-status" role="status"></span>
@@ -16265,8 +16265,10 @@ function delegationWithdrawn(v) {
 }
 
 // Who revoked a task's authorization by hand (`_authorization.revokedBy.principal`).
-function revokerLabel(principal) {
-  return String(principal || '').startsWith('user:') ? principalLabel({ kind: 'user', userId: principal.slice(5) }) : 'an agent';
+function revokerLabel(principal, signedOut) {
+  const who = (p) => String(p || '').startsWith('user:') ? principalLabel({ kind: 'user', userId: p.slice(5) }) : 'an agent';
+  if (!signedOut) return who(principal);
+  return `${who(principal)} (${signedOut === principal ? 'signed out everywhere' : `signed ${who(signedOut)} out everywhere`})`;
 }
 
 // Fill + wire the in-flight authorization controls (profiles + vault items load
@@ -29367,6 +29369,8 @@ function profileView() {
                 <input id="profile-confirm-password" type="password" autocomplete="new-password" minlength="10" required />
               </label>
             </div>
+            <label class="profile-password-everywhere" for="profile-password-everywhere" title="Also ends your app sign-ins (CLI, MCP, tokens) and stops every task acting for you. You sign in again with the new password.">
+              <input id="profile-password-everywhere" type="checkbox" /> Also sign out everywhere</label>
             <p class="profile-password-error" id="profile-password-error" role="alert" aria-live="polite"></p>
             <div class="profile-edit-actions">
               <button class="btn primary" id="profile-password-save" type="submit">Update password</button>
@@ -29427,7 +29431,8 @@ function profileView() {
         ${u ? `<div class="setting-row">
           <span class="setting-label">Session</span>
           <span class="setting-value"></span>
-          <span class="setting-actions"><button class="btn sm" id="profile-logout">Sign out</button></span>
+          <span class="setting-actions"><button class="btn sm" id="profile-logout">Sign out</button><button class="btn sm danger" id="profile-sign-out-everywhere" type="button"
+            title="Every device and app, this one too, and every task acting for you">Sign out everywhere</button></span>
         </div>` : ''}
         <div class="setting-row danger">
           <span class="setting-label">Delete account ${policyTip(`Permanent. We verify ownership and any organization or resource transfer, then confirm what is removed or kept. Cancel active subscriptions first. Account compromised? Contact ${incident || 'security'}.`)}</span>
@@ -29892,10 +29897,14 @@ function wireProfileView() {
         const body = await response.json().catch(() => ({}));
         throw new Error(body.message || body.error || 'Couldn’t change the password.');
       }
+      // Also everywhere: what changing it does not end (app sign-ins, the tasks
+      // acting for you) — after a look at what stops, as from Session.
+      const everywhere = $('#profile-password-everywhere')?.checked;
       form.reset();
       setProfileEditor(null);
       actionSucceeded = true;
       toast('Password changed. Other signed-in sessions were closed.');
+      if (everywhere) openSignOutEverywhere({ path: '/api/user/sign-out-everywhere', self: true });
     } catch (cause) {
       error.textContent = cause.message || 'Couldn’t change the password.';
     } finally {
@@ -29921,6 +29930,7 @@ function wireProfileView() {
     if (!e.target.checked) speechSynthesis.cancel();
   });
   $('#export-user-data')?.addEventListener('click', () => location.assign('/api/user/export'));
+  $('#profile-sign-out-everywhere')?.addEventListener('click', () => openSignOutEverywhere({ path: '/api/user/sign-out-everywhere', self: true }));
   $('#profile-logout')?.addEventListener('click', async () => {
     await forgetPushDevice();
     await forgetAppIdentity();
@@ -29928,6 +29938,53 @@ function wireProfileView() {
     try { await api('/api/logout', { method: 'POST', body: '{}' }); } catch {}
     location.reload();
   });
+}
+
+// "Sign out everywhere" (wiki features/sign-out-everywhere): what ends and what
+// stops, then one button. `self`: the person's own (this device too, so the
+// page goes to sign-in); otherwise an administrator's, for `name`.
+const STOPPING_KIND = { series: 'series', trigger: 'trigger', task: '' };
+async function openSignOutEverywhere({ path, self = false, name = '' }) {
+  let preview;
+  try { preview = await api(path); } catch (error) { return toast(plainError(error.message), true); }
+  const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+  const previousFocus = document.activeElement;
+  const dialog = document.createElement('dialog');
+  dialog.className = 'modal-card sign-out-dialog';
+  dialog.setAttribute('aria-labelledby', 'sign-out-title');
+  const ends = `${plural(preview.sessions, 'session')}${self && preview.sessions ? ' (this one too)' : ''} and ${plural(preview.apps, 'app sign-in')}`;
+  const rows = preview.stopping.map((item) => `<li><a data-spa data-goto href="${esc(projectRoute(item.projectId, item.num ? `tasks/${item.num}` : `tasks/${item.id}`))}">${item.num ? `<span class="mono">#${item.num}</span> ` : ''}${esc(item.title)}</a>`
+    + `${STOPPING_KIND[item.kind] ? ` <span class="chip">${STOPPING_KIND[item.kind]}</span>` : ''}${item.inside ? ` <span class="task-sub">+${plural(item.inside, item.kind === 'series' ? 'run' : 'sub-task')}</span>` : ''}</li>`).join('');
+  dialog.innerHTML = `<header class="files-share-head"><h2 id="sign-out-title">Sign ${self ? 'out' : `${esc(name)} out`} everywhere?</h2>
+      ${policyTip(self ? 'For when someone else may have used your account. Afterwards, sign in again and authorize again what you want to keep.'
+        : 'For a compromised account. Their sessions and sign-ins end on every device; their tasks stop in this organization only. They are emailed.')}
+      <span class="files-spacer"></span><button class="icon-btn" data-close aria-label="Close" title="Close (Esc)">${ICON.close}</button></header>
+    <p class="sign-out-ends">Ends ${ends}.</p>
+    ${preview.total ? `<details class="sign-out-stopping"><summary>Stops ${plural(preview.total, 'task')} acting for ${self ? 'you' : 'them'}</summary><ul>${rows}</ul></details>`
+      : `<p class="task-sub">No tasks act for ${self ? 'you' : 'them'}${self ? '' : ' here'}.</p>`}
+    <div class="sign-out-actions"><button class="btn" data-close type="button">Cancel</button><button class="btn danger" data-submit type="button">Sign out everywhere</button></div>`;
+  dialog.querySelectorAll('[data-close]').forEach((button) => { button.onclick = () => dialog.close(); });
+  dialog.querySelectorAll('[data-goto]').forEach((anchor) => anchor.addEventListener('click', () => dialog.close()));
+  dialog.querySelector('[data-submit]').addEventListener('click', async (event) => {
+    event.currentTarget.disabled = true;
+    try {
+      const result = await api(path, { method: 'POST', body: '{}' });
+      if (self) {
+        await forgetPushDevice().catch(() => undefined);
+        await forgetAppIdentity().catch(() => undefined);
+        forgetMyDrafts();
+        return location.assign('/');
+      }
+      dialog.close();
+      toast(`${name || 'They'} signed out everywhere · ${plural(result.stopped.length, 'task')} stopped`);
+    } catch (error) { event.currentTarget.disabled = false; toast(plainError(error.message), true); }
+  });
+  dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
+  dialog.addEventListener('keydown', (event) => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); dialog.close(); } });
+  dialog.addEventListener('close', () => { dialog.remove(); if (previousFocus?.isConnected) previousFocus.focus(); }, { once: true });
+  document.body.appendChild(dialog);
+  dialog.showModal();
+  dialog.querySelector('[data-close]').focus();
 }
 
 // The settings rail is real navigation, not a scroll-spy: exactly one section is
@@ -31770,7 +31827,7 @@ async function hydrateOrganizationView(panes = ORGANIZATION_PANES) {
       renderOrganizationRoles();
       $('#org-members').innerHTML = S.organizationMembers.length ? S.organizationMembers.map((m) => {
         const current = m.authorization || { level: m.profileId || 'viewer', scope: 'organization' };
-        return `<div class="member-row authz-member-row" data-org-member="${esc(m.userId)}">${personMarkup(m.userId, m.user)}${m.protectedOwner ? '<span class="chip" title="Recovery ownership is protected; authorization remains editable">Owner</span>' : ''}${authorizationEditorHtml(`org-authorization-${m.userId}`, current, authorizationProjects)}<button class="icon-btn org-member-remove" type="button" title="Remove from organization" aria-label="Remove ${esc(userName(m.userId, m.user))}">×</button></div>`;
+        return `<div class="member-row authz-member-row" data-org-member="${esc(m.userId)}">${personMarkup(m.userId, m.user)}${m.protectedOwner ? '<span class="chip" title="Recovery ownership is protected; authorization remains editable">Owner</span>' : ''}${authorizationEditorHtml(`org-authorization-${m.userId}`, current, authorizationProjects)}${m.userId === S.user?.id ? '' : `<button class="btn sm org-member-sign-out" type="button" title="Ends their sessions and sign-ins everywhere, and stops their tasks here (a compromised account)">Sign out</button>`}<button class="icon-btn org-member-remove" type="button" title="Remove from organization" aria-label="Remove ${esc(userName(m.userId, m.user))}">×</button></div>`;
       }).join('') : '<span class="task-sub">No members.</span>';
       const [teamMembers, invitationList] = await Promise.all([
         Promise.all(S.teams.map((team) => read(`teams/${team.id}/members`).catch(() => []).then((members) => ({ team, members })))),
@@ -31788,6 +31845,9 @@ async function hydrateOrganizationView(panes = ORGANIZATION_PANES) {
           try { await api(`/api/organizations/${S.organizationId}/members`, { method: 'POST', body: JSON.stringify({ userId: row.dataset.orgMember, authorization }) }); }
           catch (e) { toast(e.message, true); await refresh('people'); }
         });
+        row.querySelector('.org-member-sign-out')?.addEventListener('click', () => openSignOutEverywhere({
+          path: `/api/organizations/${encodeURIComponent(S.organizationId)}/members/${encodeURIComponent(row.dataset.orgMember)}/sign-out-everywhere`,
+          name: userName(row.dataset.orgMember) }));
         row.querySelector('.org-member-remove')?.addEventListener('click', async () => { if (!confirm('Remove this member from the organization?')) return; try { await api(`/api/organizations/${S.organizationId}/members/${encodeURIComponent(row.dataset.orgMember)}`, { method: 'DELETE' }); await refresh('people'); } catch (e) { toast(e.message, true); } });
       });
       $('#org-teams')?.querySelectorAll('[data-team]').forEach((block) => {

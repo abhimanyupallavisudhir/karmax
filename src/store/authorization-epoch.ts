@@ -104,6 +104,11 @@ const SCOPED = new Map(([
   ['UPDATE scoped_tokens SET revokedAt=? WHERE tokenId=?', (p) => ({ tokens: [text(p[1])] })],
   ['UPDATE scoped_tokens SET revokedAt=? WHERE principal=? AND revokedAt IS NULL', (p) => ({ principals: [text(p[1])] })],
   ['UPDATE scoped_tokens SET revokedAt=? WHERE revokedAt IS NULL AND organizationId=?', (p) => ({ organizations: [text(p[1])] })],
+  // Sign out everywhere: the tokens acting for a person (Store.revokeUserScopedTokens).
+  [`UPDATE scoped_tokens SET revokedAt=? WHERE revokedAt IS NULL
+        AND (json_extract(json, '$.humanSubject.userId')=? OR json_extract(json, '$.actor.userId')=?)`, (p) => ({ principals: [`user:${text(p[1])}`] })],
+  [`UPDATE scoped_tokens SET revokedAt=? WHERE revokedAt IS NULL
+        AND (json_extract(json, '$.humanSubject.userId')=? OR json_extract(json, '$.actor.userId')=?) AND organizationId=?`, (p) => ({ principals: [`user:${text(p[1])}`] })],
   ['UPDATE scoped_tokens SET revokedAt=? WHERE revokedAt IS NULL AND tokenHash IN(SELECT tokenHash FROM scoped_token_projects WHERE projectId=?)', (p) => ({ projects: [text(p[1])] })],
   ['UPDATE human_delegations SET revokedAt=? WHERE id=?', (p) => ({ delegations: [text(p[1])] })],
   ['UPDATE human_delegations SET revokedAt=? WHERE id=? AND revokedAt IS NULL', (p) => ({ delegations: [text(p[1])] })],

@@ -2,6 +2,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { bootHarness, type Harness } from './helpers/harness.js';
 import { TriggerScheduler, createTriggerFire } from '../src/platform/trigger-scheduler.js';
 import { connectLiveAuthority } from '../src/platform/tokens.js';
+import { AppGrants } from '../src/auth/app-grants.js';
+import { SignOutEverywhere } from '../src/platform/sign-out-everywhere.js';
 
 /**
  * task_mwhwdr1i47e5d65f20 (2026-11-15), end to end: "Run again" on a series
@@ -132,5 +134,46 @@ describe('a run of a deleted series', () => {
       await scheduler.stop();
       h.tokens.connectPersonAuthority(async () => true);
     }
+  }, 180_000);
+
+  // Sign out everywhere (wiki features/sign-out-everywhere), end to end: a run
+  // of a series at work stops at its next mint, naming who and why, asks
+  // nobody of its own (its series stands for it), and carries on — retried —
+  // once its person authorizes the series again.
+  it('stops a working run at its next mint when its person signs out everywhere, and carries it on with its series', async () => {
+    const repo = await h.makeRepo('sign-out-everywhere');
+    const project = await h.store.createProject('Everywhere', { repos: [repo], defaultBase: 'main', defaultTarget: 'main', openGithubPr: false });
+    await h.store.setProjectMembership(project.id, { kind: 'user', userId: 'a' }, 'owner');
+    h.store.connectUserNames(() => [{ id: 'a', name: 'Ada' }]);
+    const person = (await h.tokens.mintPrincipal('user:a', ['*'], undefined, undefined, project.organizationId)).token;
+    const series = await h.api.createTask(person, { projectId: project.id, title: 'Weekly', draft: true,
+      params: { 'agent:do': { provider: 'mock' } }, prompt: '@incomplete' } as any);
+    const stored = (await h.store.getTask(series.id))!.params;
+    await h.store.updateTaskParams(series.id, { ...stored, draft: undefined, repeatable: true });
+    await h.api.setTaskAuthorization(person, series.id, 'maintainer');
+    const { startedTaskId: run } = await h.api.runAgain(person, series.id);
+    const minted = (count: number) => vi.waitFor(async () => {
+      const events = await h.store.eventsSince(run, 0);
+      expect(events.filter((event) => event.type === 'token.minted').length).toBeGreaterThanOrEqual(count);
+      expect(events.some((event) => event.type === 'turn.result' && events.indexOf(event) > events.findLastIndex((e) => e.type === 'token.minted'))).toBe(true);
+    }, { timeout: 90_000, interval: 250 });
+    await minted(1);
+
+    const result = await new SignOutEverywhere({ store: h.store, api: h.api, grants: new AppGrants(h.store) }).run({ userId: 'a', by: 'user:a' });
+    expect(result.stopped).toEqual(expect.arrayContaining([series.id, run]));
+    const system = (await h.tokens.mintPrincipal('system:test', ['*'])).token;
+    await h.api.signalTask(system, run, 'followUp', '@incomplete again');
+    await vi.waitFor(async () => expect((await h.store.getTask(run))?.lastView?.status).toBe('blocked'), { timeout: 90_000, interval: 250 });
+    expect((await h.store.getTask(run))!.lastView!.error).toMatch(/was revoked by Ada \(signed out everywhere\)/);
+    // No ask of its own: the series is the one row in For me.
+    expect((await h.store.listInbox('a', project.organizationId!)).filter((item) => item.taskId === run && item.actionable)).toEqual([]);
+
+    const before = (await h.store.eventsSince(run, 0)).filter((e) => e.type === 'token.minted').length;
+    const again = (await h.tokens.mintPrincipal('user:a', ['*'], undefined, undefined, project.organizationId)).token;
+    await h.api.setTaskAuthorization(again, series.id, 'maintainer');
+    await minted(before + 1);
+    const view = (await h.store.getTask(run))!.lastView!;
+    expect(view.status).not.toBe('blocked');
+    expect(String(view.error ?? '')).not.toMatch(/revoked/);
   }, 180_000);
 });
