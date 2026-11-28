@@ -2,7 +2,7 @@
 
 What to paste into Google Play Console and App Store Connect, and the desktop app's words for tavya.io/download. Each field is the fenced block under its heading; the number in the heading is the store's limit in characters (Unicode characters, as both stores count), checked by `tests/store-listing.test.ts`. Screenshots: `screenshots/` (README there). Privacy answers: `privacy.md`. Review notes and the demo account: `review-notes.md`.
 
-Rules for these words: say only what the app does today (offline is read-and-keep, not editing; no wake word; the phone apps sell nothing), no other companies' trademarks in keywords, no prices or links to buy (App Store 3.1.1, Play payments policy).
+Rules for these words: say only what the app does today (offline is reading and editing kept text files, which upload when back online; no wake word; the phone apps sell nothing), no other companies' trademarks in keywords, no prices or links to buy (App Store 3.1.1, Play payments policy).
 
 ## Both stores
 
@@ -58,7 +58,7 @@ ON YOUR PHONE
 • Get a notification when an agent needs you or a task is ready for review.
 • Share links, text, photos and files from any app into a new task, or add them to one you already have.
 • Ask hands-free: make tavya your digital assistant app, or use its Quick Settings tile or home-screen widget, which also shows how many tasks wait on you.
-• Keep project files available offline and read them without a connection.
+• Keep project files available offline: read them, and edit text, without a connection.
 • Sign in with your existing account in your phone's browser.
 
 The work keeps running in the cloud while your phone is in your pocket. You need a tavya account; you can create one when you sign in.
@@ -67,7 +67,7 @@ The work keeps running in the cloud while your phone is in your pocket. You need
 ### Release notes (500)
 
 ```
-First release: tasks, review and notifications on your phone; dictation; Share to tavya; tavya as your assistant app, with a Quick Settings tile and a home-screen widget; project files available offline.
+First release: tasks, review and notifications on your phone; dictation; Share to tavya; tavya as your assistant app, with a Quick Settings tile and a home-screen widget; project files available offline, with offline edits.
 ```
 
 ### Graphics
@@ -118,7 +118,7 @@ ON YOUR IPHONE AND IPAD
 • Get a notification when an agent needs you or a task is ready for review.
 • Share links, text, photos and files from any app into a new task, or add them to one you already have.
 • Ask hands-free: “Hey Siri, ask tavya”, “New task in tavya” and “What’s for me in tavya” work from Siri, Spotlight and the Shortcuts app.
-• Keep project files available offline and read them without a connection.
+• Keep project files available offline: read them, and edit text, without a connection.
 • Sign in with your existing account in the system's sign-in sheet.
 
 The work keeps running in the cloud while your phone is in your pocket. You need a tavya account; you can create one when you sign in.

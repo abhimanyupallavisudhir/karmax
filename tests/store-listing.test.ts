@@ -46,8 +46,8 @@ describe('store texts', () => {
     const words = [...listing, ...fields('review-notes.md')].map((field) => field.text).join('\n');
     expect(words).not.toMatch(/[$€£]\s?\d|\bper month\b|\bsubscribe\b|\bupgrade\b/i);
     expect(words).not.toMatch(/hey tavya|wake word/i);
-    // Offline is read-and-keep until offline edits land (sub-task F adds its own line then).
-    expect(words).not.toMatch(/edit[^.\n]*offline|offline[^.\n]*edit/i);
+    // Offline edits landed with sub-task F: the listing says text can be edited offline.
+    expect(words).toMatch(/offline[^.\n]*edit text/i);
   });
 });
 

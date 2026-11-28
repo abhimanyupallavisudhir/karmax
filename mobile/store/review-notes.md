@@ -11,7 +11,7 @@ tavya is a to-do list where AI agents do the tasks (code changes, account setup,
 2. Push notifications when an agent needs an answer or a task is ready for review (Safari delivers web push only to Home Screen web apps).
 3. Share to tavya: a Share Extension that turns links, text, photos and files from any app into a task.
 4. Siri, Spotlight and Shortcuts (App Intents): "Ask tavya", "New task in tavya", "What's for me in tavya".
-5. Available offline: project files kept on the device, readable without a connection; the app opens into them when offline.
+5. Available offline: project files kept on the device, readable without a connection, and text files editable offline (the edit uploads when back online, merged with newer changes or kept beside them); the app opens into them when offline.
 6. Sign-in in the system sheet (ASWebAuthenticationSession), so passkeys and Google or GitHub sign-in work; the app never sees a password.
 
 SIGN IN
@@ -32,7 +32,7 @@ BACKGROUND MODES
 None. Notifications are alerts the system shows; the app runs no code in the background.
 
 PRIVACY
-Speech is turned into text by Apple; only the text reaches tavya, never audio. Shared items stay on the device until the app opens them. Offline copies are excluded from backups and deleted at sign-out. No tracking, ads or analytics.
+Speech is turned into text by Apple; only the text reaches tavya, never audio. Shared items stay on the device until the app opens them. Offline copies are excluded from backups and deleted at sign-out; an unsent offline edit stays until it uploads or is discarded. No tracking, ads or analytics.
 ```
 
 ## Play Console → App content → App access (500)

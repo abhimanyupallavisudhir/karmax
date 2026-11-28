@@ -230,12 +230,15 @@ describe('paid-launch policies', () => {
     expect(phones).toContain('never included in the phone’s backups');
     expect(phones).toContain('deleted when you sign out');
     expect(phones).toContain('tavya is not told which files you keep');
+    expect(phones).toContain('until you upload or discard it');
     const desktop = section('Desktop app');
     expect(desktop).toContain('over the app’s own connection to tavya');
     expect(desktop).toContain('the computer’s keychain');
     expect(desktop).toContain('GitHub');
     expect(desktop).toContain('no advertising, analytics or crash-reporting code');
     expect(desktop).toContain('Available offline');
+    expect(desktop).not.toContain('read-only');
+    expect(desktop).toContain('until you upload or discard it');
     const github = (policyDocument('subprocessors')!.sections.flatMap((entry) => entry.bullets ?? [])).find((bullet) => bullet.startsWith('GitHub'))!;
     expect(github).toContain('the desktop app’s installers and updates');
     expect(github).toContain('IP address');
