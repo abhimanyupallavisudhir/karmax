@@ -68,6 +68,7 @@ import { gateFollowUps } from './follow-up-gate.js';
 import { FOLLOW_UP_JOURNAL_TYPES, followUpMark } from './follow-up-wakes.js';
 import { acquireAgentSlot, awaitAgentResources, AgentResourcesUnavailableError } from './agent-slots.js';
 import { assemblePrompt } from '../agent/prompt.js';
+import { TaskTodos } from '../platform/task-todos.js';
 import { consoleOrigin, organizationPath, projectPath, taskPath } from '../domain/console-links.js';
 import { GLOBAL_INSTRUCTIONS } from '../agent/instructions.js';
 import { jobStatuses, listJobs, startJob, startJobWaiter, stopJobs, describeJobs } from '../world/jobs.js';
@@ -4028,6 +4029,17 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           const last = messages.length - 1;
           messages = messages.map((message, index) => index === last ? { ...message, text: `${message.text}\n\n(${notice})` } : message);
           await store.kvDelete(formNoticeKey);
+        }
+      }
+      // What people changed on the task's to-do list since the agent was last
+      // told: a quiet note on the newest message it has not read, never a wake
+      // of its own (wiki features/task-todos). Read once: a retried attempt
+      // resumes a session that already has it.
+      if (args.role === 'do' && !resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
+        const notice = await new TaskTodos(store).takeNotice(args.taskId).catch(() => undefined);
+        if (notice) {
+          const last = messages.length - 1;
+          messages = messages.map((message, index) => index === last ? { ...message, text: `${message.text}\n\n(${notice})` } : message);
         }
       }
       // What the agent should know about its disk rides on the newest message it

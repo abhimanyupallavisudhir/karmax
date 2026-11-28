@@ -8,7 +8,7 @@ import { Workspace } from './workspace.js';
 import { login, logout, token, whoami } from './commands/auth.js';
 import { clone, diff, pull, push, status } from './commands/sync.js';
 import { env, run, secrets, setup } from './commands/env.js';
-import { attach, openUrl, projects, projectUrl, resolveTask, resume, task, taskUrl } from './commands/tasks.js';
+import { attach, openUrl, projects, projectUrl, resolveTask, resume, task, taskUrl, todo } from './commands/tasks.js';
 import { importProject } from './commands/import.js';
 import { add, untrack } from './commands/track.js';
 import { exec, preview } from './commands/world.js';
@@ -50,6 +50,9 @@ Tasks
            [--network full|basic]        … basic: registries, Git, AI APIs are enough
   task list|templates|show|open|logs [-f]|say   Follow and steer tasks; list the templates
   task confirm|cancel|retry [<task>]
+  todo [<task>]                          The task's to-do list: what its agent does, what it needs from you
+  todo add [<task>] <text> [--you]       Add one (for the agent; --you: for you)
+  todo done|undo|rm [<task>] <id>        Tick it off, untick it, or delete one you added
   emit <type> [-d <json>|@file|@-]       Record a project event; tasks waiting on it start runs
                                          (--key collapses repeats, --subject links what it is about)
   attach [<task>]                        A terminal in the task's cloud world
@@ -80,7 +83,7 @@ const OPTIONS = {
   data: { type: 'string', short: 'd', multiple: true }, list: { type: 'boolean' }, yes: { type: 'boolean', short: 'y' }, port: { type: 'string' },
   cwd: { type: 'string' }, 'git-via-tavya': { type: 'boolean' }, secret: { type: 'string', multiple: true },
   skip: { type: 'string', multiple: true }, github: { type: 'string' }, 'dry-run': { type: 'boolean' }, repository: { type: 'string' },
-  key: { type: 'string' }, subject: { type: 'string' }, template: { type: 'string' },
+  key: { type: 'string' }, subject: { type: 'string' }, template: { type: 'string' }, you: { type: 'boolean' },
   computer: { type: 'string' }, cpu: { type: 'string' }, memory: { type: 'string' }, disk: { type: 'string' }, region: { type: 'string' }, network: { type: 'string' },
 } as const;
 
@@ -164,6 +167,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       return 0;
     }
     case 'task': case 'tasks': return task(await api(), args, out, { ...flags, project: flags.project?.[0] }, workspace);
+    case 'todo': case 'todos': return todo(await api(), args, out, flags, workspace);
     case 'emit': return emit(await api(), args, out, { ...flags, project: flags.project?.[0] }, workspace);
     case 'attach': {
       const client = await api();

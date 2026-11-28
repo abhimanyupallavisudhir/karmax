@@ -500,6 +500,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (p === '/api/events' && !read) return 'task:create';
   if (/^\/api\/project-events\/[^/]+$/.test(p)) return 'task:event:read';
   if (/^\/api\/tasks\/[^/]+\/follow-up-triggers(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:edit';
+  // A task's to-do list (wiki features/task-todos): whoever may message it may change it.
+  if (/^\/api\/tasks\/[^/]+\/todos(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:conversation:message';
   // A series' keys: a run of the series may correct them, so the API decides who may write.
   if (/^\/api\/tasks\/[^/]+\/keys$/.test(p)) return 'task:read';
   if (/^\/api\/projects\/[^/]+\/(?:task-store|automations)(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:create';
@@ -6299,6 +6301,21 @@ export class Gateway {
         if (storeMatch[2] && method === 'POST') {
           const { projectId: _project, templateId: _template, ...overrides } = await this.body(req);
           return this.json(res, 201, await api.runStoreTask(token, storeMatch[1]!, storeMatch[2], overrides));
+        }
+      }
+      const todosMatch = p.match(/^\/api\/tasks\/([^/]+)\/todos(?:\/([^/]+))?$/);
+      if (todosMatch) {
+        const taskId = todosMatch[1]!;
+        const itemId = todosMatch[2] ? decodeURIComponent(todosMatch[2]) : undefined;
+        if (!itemId && method === 'GET') return this.json(res, 200, await api.listTodos(token, taskId));
+        if (!itemId && method === 'POST') {
+          const added = await api.addTodo(token, taskId, await this.body(req));
+          return this.json(res, added.created ? 201 : 200, added.item);
+        }
+        if (itemId && method === 'PATCH') return this.json(res, 200, await api.updateTodo(token, taskId, itemId, await this.body(req)));
+        if (itemId && method === 'DELETE') {
+          await api.deleteTodo(token, taskId, itemId);
+          return this.json(res, 200, { ok: true });
         }
       }
       const followUpsMatch = p.match(/^\/api\/tasks\/([^/]+)\/follow-up-triggers(?:\/([^/]+))?$/);

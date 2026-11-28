@@ -110,6 +110,7 @@ import {
 } from '../domain/entitlements.js';
 import { newId } from '../util/id.js';
 import type { TaskTemplateContent } from '../domain/task-templates.js';
+import type { TodoChange, TodoRow } from '../domain/todos.js';
 import { normalizeFollowUpTriggers, taskUnstarted, type FollowUpTrigger } from '../domain/triggers.js';
 import { EVENT_RETENTION_MS as PROJECT_EVENT_RETENTION_MS, EVENT_DISTINCT_VALUES, EVENT_OCCURRENCE_BYTES, EVENT_RECENT_OCCURRENCES,
   boundEventPayload, valuesAtPath, type EventFollow, type EventOccurrence, type KeyedRun, type ProjectEvent, type ProjectEventClaim, type ProjectEventRecord,
@@ -1214,6 +1215,16 @@ export class Store {
         id TEXT PRIMARY KEY, projectId TEXT NOT NULL, name TEXT NOT NULL,
         parentId TEXT, color TEXT, kind TEXT, description TEXT, createdAt INTEGER NOT NULL
       );
+      -- A task's to-do list (wiki features/task-todos): rows keyed by an id the
+      -- agent or the console picks. A deleted row stays (deletedAt) until the
+      -- agent was told of it (notice, by noticeBy); the agent's own changes need no notice.
+      CREATE TABLE IF NOT EXISTS task_todos (
+        taskId TEXT NOT NULL, id TEXT NOT NULL, text TEXT NOT NULL, owner TEXT NOT NULL,
+        done INTEGER NOT NULL DEFAULT 0, doneBy TEXT, doneAt INTEGER,
+        createdBy TEXT NOT NULL, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL,
+        deletedAt INTEGER, notice TEXT, noticeBy TEXT,
+        PRIMARY KEY (taskId, id)
+      );
       CREATE TABLE IF NOT EXISTS task_tags (
         taskId TEXT NOT NULL, tagId TEXT NOT NULL, PRIMARY KEY (taskId, tagId)
       );
@@ -2273,6 +2284,7 @@ export class Store {
       (await deleteRows(this.db, 'task_confirmation', 'taskId', taskIds));
       (await deleteRows(this.db, 'confirmation_votes', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_tags', 'taskId', taskIds));
+      (await deleteRows(this.db, 'task_todos', 'taskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
@@ -2926,6 +2938,7 @@ export class Store {
       events: (await rowsFor(this.db, 'events', 'taskId', taskIds)).filter(row => includeTiming || row.type !== 'timing'),
       tags: (await rowsFor(this.db, 'tags', 'projectId', projectIds)),
       task_tags: (await rowsFor(this.db, 'task_tags', 'taskId', taskIds)),
+      task_todos: (await rowsFor(this.db, 'task_todos', 'taskId', taskIds)),
       saved_views: [...(await rowsFor(this.db, 'saved_views', 'projectId', projectIds)),
         ...(await selectRows(this.db, 'saved_views', "organizationId=? AND projectId=''", [organizationId]))],
       task_templates: (await selectRows(this.db, 'task_templates', 'organizationId=?', [organizationId])),
@@ -3237,6 +3250,7 @@ export class Store {
       (await deleteRows(this.db, 'task_confirmation', 'taskId', taskIds));
       (await deleteRows(this.db, 'confirmation_votes', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_tags', 'taskId', taskIds));
+      (await deleteRows(this.db, 'task_todos', 'taskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
@@ -5588,6 +5602,7 @@ export class Store {
       (await this.db.prepare('DELETE FROM inbox WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM events WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_tags WHERE taskId = ?').run(taskId));
+      (await this.db.prepare('DELETE FROM task_todos WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_subscribers WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_follows WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_confirmation WHERE taskId = ?').run(taskId));
@@ -6739,6 +6754,69 @@ export class Store {
     (await this.db.prepare('DELETE FROM task_tags WHERE taskId = ? AND tagId = ?').run(taskId, tagId));
   
     });
+  }
+
+  // ─── To-do lists (wiki features/task-todos) ───────────────────────────────────
+
+  /** A task's to-do rows, oldest first; deleted ones only when asked for. */
+  async todoRows(taskId: string, opts: { deleted?: boolean } = {}): Promise<TodoRow[]> {
+    const rows = (await this.db.prepare(`SELECT * FROM task_todos WHERE taskId=?${opts.deleted ? '' : ' AND deletedAt IS NULL'}
+      ORDER BY createdAt, id`).all(taskId)) as TodoDbRow[];
+    return rows.map(rowToTodo);
+  }
+
+  async todoRow(taskId: string, id: string): Promise<TodoRow | undefined> {
+    const row = (await this.db.prepare('SELECT * FROM task_todos WHERE taskId=? AND id=?').get(taskId, id)) as TodoDbRow | undefined;
+    return row ? rowToTodo(row) : undefined;
+  }
+
+  /**
+   * Write one row as `change` makes it, under the task's lock so a person's
+   * tick and an agent's update of the same list never interleave. `change`
+   * gets the current row (a deleted one too: re-adding an id revives it) and
+   * returns the row to keep, or undefined to remove it outright.
+   */
+  async changeTodo(taskId: string, id: string, change: (current: TodoRow | undefined, live: TodoRow[]) => TodoRow | undefined | null): Promise<TodoRow | undefined> {
+    return this.db.transaction(async () => {
+      (await this.db.lock(`task-todos:${taskId}`));
+      const current = (await this.todoRow(taskId, id));
+      const next = change(current, (await this.todoRows(taskId)));
+      if (next === null) return current;
+      if (!next) {
+        (await this.db.prepare('DELETE FROM task_todos WHERE taskId=? AND id=?').run(taskId, id));
+        return undefined;
+      }
+      (await this.db.prepare(`INSERT INTO task_todos (taskId, id, text, owner, done, doneBy, doneAt, createdBy, createdAt, updatedAt, deletedAt, notice, noticeBy)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (taskId, id) DO UPDATE SET text=excluded.text, owner=excluded.owner, done=excluded.done, doneBy=excluded.doneBy,
+          doneAt=excluded.doneAt, createdBy=excluded.createdBy, createdAt=excluded.createdAt, updatedAt=excluded.updatedAt,
+          deletedAt=excluded.deletedAt, notice=excluded.notice, noticeBy=excluded.noticeBy`)
+        .run(taskId, id, next.text, next.owner, next.done ? 1 : 0, next.doneBy ?? null, next.doneAt ?? null, next.createdBy,
+          next.createdAt, next.updatedAt, next.deletedAt ?? null, next.notice ?? null, next.noticeBy ?? null));
+      return next;
+    });
+  }
+
+  /** What people changed that the agent has not been told, cleared as it is
+   *  read: rows with a notice (deleted ones are then gone for good). */
+  async takeTodoNotices(taskId: string): Promise<TodoRow[]> {
+    return this.db.transaction(async () => {
+      (await this.db.lock(`task-todos:${taskId}`));
+      const rows = (await this.todoRows(taskId, { deleted: true })).filter((row) => row.notice);
+      if (!rows.length) return rows;
+      (await this.db.prepare('UPDATE task_todos SET notice=NULL, noticeBy=NULL WHERE taskId=? AND notice IS NOT NULL').run(taskId));
+      (await this.db.prepare('DELETE FROM task_todos WHERE taskId=? AND deletedAt IS NOT NULL').run(taskId));
+      return rows;
+    });
+  }
+
+  /** Which of `taskIds` wait on this person's Review now: a live review ask of theirs. */
+  async reviewAsksFor(userId: string, taskIds: string[]): Promise<string[]> {
+    if (!taskIds.length) return [];
+    const ids = [...new Set(taskIds)].slice(0, 500);
+    const rows = (await this.db.prepare(`SELECT DISTINCT taskId FROM inbox WHERE userId=? AND kind='review-requested' AND actionable=1
+      AND taskId IN (${ids.map(() => '?').join(',')})`).all(userId, ...ids)) as Array<{ taskId: string }>;
+    return rows.map((row) => String(row.taskId));
   }
 
   // ─── Saved views (a view is a saved query) ────────────────────────────────────
@@ -12063,6 +12141,16 @@ function rowToPushSubscription(r: PushSubscriptionRow): PushSubscriptionRecord {
   if (r.kind === 'fcm') return { ...base, kind: 'fcm', token: String(r.endpoint), platform: r.platform === 'ios' ? 'ios' : 'android' };
   if (r.kind === 'desktop') return { ...base, kind: 'desktop', key: String(r.endpoint).replace(/^desktop:/, '') };
   return { ...base, kind: 'web', endpoint: String(r.endpoint), keys: { p256dh: String(r.p256dh), auth: String(r.auth) } };
+}
+
+/** A task_todos row as SQLite or PostgreSQL returns it. */
+type TodoDbRow = Record<keyof TodoRow, string | number | null>;
+function rowToTodo(row: TodoDbRow): TodoRow {
+  return { id: String(row.id), text: String(row.text), owner: row.owner === 'you' ? 'you' : 'agent', done: !!Number(row.done),
+    ...(row.doneBy ? { doneBy: String(row.doneBy) } : {}), ...(row.doneAt != null ? { doneAt: Number(row.doneAt) } : {}),
+    createdBy: String(row.createdBy), createdAt: Number(row.createdAt), updatedAt: Number(row.updatedAt),
+    ...(row.deletedAt != null ? { deletedAt: Number(row.deletedAt) } : {}),
+    ...(row.notice ? { notice: String(row.notice) as TodoChange } : {}), ...(row.noticeBy ? { noticeBy: String(row.noticeBy) } : {}) };
 }
 
 function rowToInbox(r: any): InboxItem {

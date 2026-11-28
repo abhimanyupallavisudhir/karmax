@@ -134,6 +134,8 @@ import { BRAND } from '../domain/brand.js';
 import { withPullRequestStates } from '../integrations/github-pr.js';
 import { canMergeAll, mergeCapableUsers } from '../integrations/github-merge-rights.js';
 import { throughYouText, viaParent, type Via } from './sub-task-asks.js';
+import { TaskTodos, type TodoCaller, type TodoInput } from './task-todos.js';
+import { OWN_AGENT, type TodoItemView, type TodoList } from '../domain/todos.js';
 
 export { CapabilityError, NotFoundError, ValidationError } from './errors.js';
 
@@ -3860,6 +3862,82 @@ export class KarmaxApi {
     return normalizeFollowUpTriggers(task.params);
   }
 
+  // ─── To-do list (wiki features/task-todos) ─────────────────────────────────
+  // Who may message a task may change its list (task:conversation:message);
+  // who may read the task reads it. No workflow is involved: the list is rows
+  // of the database, so it works whatever the task's stage or workflow.
+
+  private todoService?: TaskTodos;
+  private get todos(): TaskTodos { return this.todoService ??= new TaskTodos(this.deps.store); }
+
+  /** A caller as the list names it: a person, the task's own agents (one
+   *  "Agent"), or another task's agent. */
+  private todoCaller(caller: ScopedToken, taskId: string): TodoCaller {
+    const userId = speakingUser(caller);
+    const actor = userId ? `user:${userId}`
+      : caller.kind === 'agent' ? (caller.taskId === taskId ? OWN_AGENT : `task:${caller.taskId}`)
+      : caller.principal;
+    return { actor, principal: caller.principal, ...(userId ? { userId } : {}) };
+  }
+
+  private async todoTask(token: string, taskId: string, write: boolean): Promise<{ task: TaskRecord; caller: TodoCaller }> {
+    const task = (await this.deps.store.getTask(taskId));
+    const record = (await this.require(token, write ? 'update_todo' : 'get_task', { projectId: task?.projectId ?? '__missing__', taskId }));
+    if (!task) throw new NotFoundError(`no task ${taskId}`);
+    return { task, caller: this.todoCaller(record, taskId) };
+  }
+
+  /** `GET /api/tasks/:id/todos`: the items, and which Reviews of it wait on the caller. */
+  async listTodos(token: string, taskId: string): Promise<TodoList> {
+    const { caller } = await this.todoTask(token, taskId, false);
+    return this.todos.list(taskId, caller, (await this.deps.store.taskSnapshotAsync(taskId)) ?? undefined);
+  }
+
+  /** `POST /api/tasks/:id/todos`: add an item, or update the one with that `id`. */
+  async addTodo(token: string, taskId: string, input: TodoInput): Promise<{ item: TodoItemView; created: boolean }> {
+    const { task, caller } = await this.todoTask(token, taskId, true);
+    const result = await this.todos.add(taskId, task.projectId, caller, input);
+    if (result.lastYouTicked) await this.todoWake(token, task, result.item);
+    return { item: result.item, created: !!result.created };
+  }
+
+  /** `PATCH /api/tasks/:id/todos/:itemId`: tick, untick, or edit one's own. */
+  async updateTodo(token: string, taskId: string, itemId: string, patch: TodoInput & Record<string, unknown>): Promise<TodoItemView> {
+    const { task, caller } = await this.todoTask(token, taskId, true);
+    const result = await this.todos.update(taskId, task.projectId, caller, itemId, patch);
+    if (result.lastYouTicked) await this.todoWake(token, task, result.item);
+    return result.item;
+  }
+
+  /** `DELETE /api/tasks/:id/todos/:itemId`: only whoever added it. */
+  async deleteTodo(token: string, taskId: string, itemId: string): Promise<void> {
+    const { task, caller } = await this.todoTask(token, taskId, true);
+    await this.todos.remove(taskId, task.projectId, caller, itemId);
+  }
+
+  /** What people changed on the list since the agent was last told (its turn's quiet note). Platform-internal. */
+  async takeTodoNotice(taskId: string): Promise<string | undefined> {
+    return this.todos.takeNotice(taskId);
+  }
+
+  /**
+   * A person ticked the last open "you" item: the main agent hears it now,
+   * as a message from them, while the task is in Do — waiting on them, paused
+   * or resting, the agent reads it at once; working, mid-turn. In Review and
+   * after, it stays a note for the next turn: a message would take the work
+   * back from the person deciding on it.
+   */
+  private async todoWake(token: string, task: TaskRecord, item: TodoItemView): Promise<void> {
+    const view = task.lastView;
+    if (!view || view.stage !== 'do' || ['done', 'cancelled', 'failed'].includes(view.status)) return;
+    if (!view.actions?.some((action) => action.name === SIG.followUp)) return;
+    try {
+      const text = await this.todos.wakeMessage(task.id, item);
+      await this.deliverSignal('message_agent', token, task.id, SIG.followUp, text, undefined,
+        undefined, undefined, undefined, undefined, await this.speaker(await this.require(token, 'message_agent', { projectId: task.projectId, taskId: task.id })));
+    } catch { /* the tick stands; the agent reads it on its next turn */ }
+  }
+
   /**
    * A follow-up trigger fired: say so to the task. Every firing goes through
    * the queue, durably, first: whether it reaches the agent now, waits, or
@@ -4349,9 +4427,13 @@ export class KarmaxApi {
       if (parent && parent.projectId !== task?.projectId)
         parent = await this.require(token, 'get_task', { projectId: parent.projectId, taskId: parent.id }).then(() => parent, () => undefined);
       const creator = await this.taskCreatorView(token, task);
+      // Its to-do list, as this reader sees it (wiki features/task-todos): on
+      // the view, so every re-read the page makes (events, change notices) keeps it current.
+      const todos = await this.todos.list(taskId, this.todoCaller(viewer, taskId), { ...view, subTaskSummaries }).catch(() => undefined);
       return {
         ...view,
         ...(creator ? { creator } : {}),
+        ...(todos && (todos.items.length || todos.reviewsForYou.length) ? { todos } : {}),
         ...(subTaskSummaries.length ? { subTaskSummaries } : {}),
         ...(forkSummaries.length ? { forkSummaries } : {}),
         ...(forkSourceSummaries.length ? { forkSourceSummaries } : {}),

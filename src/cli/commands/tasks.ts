@@ -190,6 +190,44 @@ export async function task(api: Api, args: string[], out: Output, flags: Record<
   }
 }
 
+interface TodoItem { id: string; text: string; owner: 'you' | 'agent'; done: boolean; doneByLabel?: string }
+
+/** `tavya todo`: a task's to-do list (wiki features/task-todos) — what its
+ * agent still does and what it needs from you; ticking it is as in the console. */
+export async function todo(api: Api, args: string[], out: Output, flags: Record<string, any>, workspace?: Workspace): Promise<number> {
+  const actions = new Set(['list', 'ls', 'add', 'done', 'undo', 'rm']);
+  const [action, ...rest] = actions.has(args[0] ?? '') ? args : ['list', ...args];
+  // A task named first (#12, org/project#12), else the workspace's own.
+  const [ref, ...words] = /^#?\d+$|[/#]/.test(rest[0] ?? '') && (action === 'list' || action === 'ls' || rest.length > 1) ? rest : [undefined, ...rest];
+  const target = await resolveTask(api, ref, workspace);
+  const base = `/api/tasks/${encodeURIComponent(target.taskId)}/todos`;
+  const show = async () => {
+    const { items } = await api.get<{ items: TodoItem[] }>(base);
+    const line = (item: TodoItem) => [item.done ? '[x]' : '[ ]', item.owner === 'you' ? 'you' : 'agent', item.id, item.text];
+    out.result(items, table(items.map(line)) || 'No to-dos.');
+  };
+  switch (action) {
+    case 'list': case 'ls': await show(); return 0;
+    case 'add': {
+      const text = words.join(' ').trim();
+      if (!text) throw new CliError('usage: tavya todo add [<task>] <text> [--you]', EXIT.usage);
+      const item = await api.post<TodoItem>(base, { text, owner: flags.you ? 'you' : 'agent' });
+      out.result(item, `Added ${item.id}.`);
+      return 0;
+    }
+    case 'done': case 'undo': case 'rm': {
+      const id = words[0];
+      if (!id) throw new CliError(`usage: tavya todo ${action} [<task>] <id>`, EXIT.usage);
+      const at = `${base}/${encodeURIComponent(id)}`;
+      if (action === 'rm') { await api.request('DELETE', at); out.result({ deleted: id }, `Deleted ${id}.`); return 0; }
+      const item = await api.request<TodoItem>('PATCH', at, { done: action === 'done' });
+      out.result(item, `${action === 'done' ? 'Ticked off' : 'Unticked'} ${id}.`);
+      return 0;
+    }
+    default: throw new CliError('usage: tavya todo [list|add|done|undo|rm]', EXIT.usage);
+  }
+}
+
 function summary(payload: Record<string, unknown> | undefined): string {
   if (!payload) return '';
   const text = payload.text ?? payload.message ?? payload.summary ?? payload.title ?? payload.error;
