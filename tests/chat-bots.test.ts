@@ -564,7 +564,10 @@ describe('chat accounts linked to people', () => {
   it('a person’s links are read from their own index, which follows re-linking and removal', async () => {
     const f = await fixture();
     const { hook } = await f.connect();
-    const links = new ChatLinks(f.store);
+    // Links are listed oldest first; two made in the same millisecond have no
+    // order, so each reading of the clock is a later instant.
+    let clock = Date.now();
+    const links = new ChatLinks(f.store, () => clock++);
     const first = await links.redeem((await links.offer(hook, { id: '7', name: 'Ada' })).token, 'dev');
     await links.redeem((await links.offer(hook, { id: '8', name: 'Grace' })).token, 'maint');
     expect((await links.forUser('dev')).map((link) => link.id)).toEqual([first.id]);
