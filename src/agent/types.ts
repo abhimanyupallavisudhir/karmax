@@ -142,6 +142,12 @@ export interface TurnInput {
   /** Assembled system prompt (role template + bindings + instructions), snapshotted upstream. */
   systemPrompt: string;
   role: AgentRole;
+  /** Who this agent is in its world: `<task id>:<participant>`. Several agents
+   *  of one login may work in one world at once (a task's Do agent and its pull
+   *  request's Reviewer, a Responder, an @-called agent); a cloud world's launcher
+   *  stops only this agent's earlier process (remoteAgentProcessFiles). Absent:
+   *  the turn's task and role. */
+  agent?: string;
   /** Max tool/agent iterations for this turn. */
   maxTurns?: number;
   /** Credentials resolved JIT by the broker (never journaled); preferred over env. */
