@@ -627,6 +627,11 @@ async function main() {
     await refreshCoordinatorPrompts(store, {
       keepMessage: (taskId, message, userId) => api.keepMessageFromPerson(taskId, message, userId) });
   });
+  // What people asked for in the last week, once, so Requested does not start empty (wiki features/asks-and-requests).
+  startupJobs.push(async () => {
+    const made = await store.backfillRequests();
+    if (made) console.log(`  • Recorded ${made} recent request(s) for the Requested view`);
+  });
   // Every organization's wiki is a Git repository, published where tavya hosts repositories.
   startupJobs.push(async () => {
     const { ensureEveryOrganizationWiki } = await import('./wiki/organization-wiki.js');

@@ -230,4 +230,36 @@ describe.each(storeBackends)('requests ($name)', ({ open: openStore }) => {
     expect(second.part).toBe(1);
     expect(await store.requestsFor('bob', organization.id)).toEqual([]);
   });
+
+  it('backfills last week\'s requests once: people\'s own tasks, and messages to a co-ordinator with the tasks it made after each', async () => {
+    const store = await openStore();
+    const { organization, project, make } = await setup(store);
+    const now = Date.now();
+    const ceo = await make('CEO', { params: { prompt: 'Run it', coordinator: { wakeHours: 24 } } });
+    await store.saveView(ceo.id, { taskId: ceo.id, title: 'CEO', workflow: 'software-dev', stage: 'do', status: 'waiting', state: {}, actions: [], updatedAt: now,
+      messages: [
+        { id: 'm0', role: 'user', text: 'Run it', ts: now - 5000 },
+        { id: 'u1', role: 'user', author: 'user:owner', text: 'Fix the changed files list please', ts: now - 4000 },
+        { id: 'u2', role: 'user', author: 'task:other', text: 'Task #9 is ready for your review', ts: now - 3500 },
+        { id: 'u3', role: 'user', author: 'user:owner', text: 'Then build the desktop app', ts: now - 3000 },
+        { id: 'u4', role: 'user', author: 'user:owner', text: 'ok thanks', ts: now - 2000 },
+      ] } as any, undefined, undefined, undefined, { lifecycleEvent: false });
+    const byCeo = async (title: string, createdAt: number) => {
+      const task = await store.createTask({ projectId: project.id, title, workflow: 'software-dev', workflowVersion: '1.0.0',
+        params: { prompt: title }, createdBy: { kind: 'task-agent', taskId: ceo.id } as any });
+      await store.db.prepare('UPDATE tasks SET createdAt=? WHERE id=?').run(createdAt, task.id);
+      return task;
+    };
+    const fix = await byCeo('Changed files fix', now - 3800);
+    const app = await byCeo('Desktop app', now - 2500);
+    await make('Write the release notes');
+    expect(await store.backfillRequests(now - 86_400_000)).toBe(3);
+    const listed = await store.requestsFor('owner', organization.id);
+    expect(listed.map((r) => [r.title, r.taskIds.length])).toEqual(expect.arrayContaining([
+      ['Fix the changed files list please', 1], ['Then build the desktop app', 1], ['Write the release notes', 1]]));
+    expect(listed.find((r) => r.title === 'Then build the desktop app')!.taskIds).toEqual([app.id]);
+    expect(listed.find((r) => r.title.startsWith('Fix'))!.taskIds).toEqual([fix.id]);
+    // Once.
+    expect(await store.backfillRequests(now - 86_400_000)).toBe(0);
+  });
 });

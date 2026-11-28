@@ -5,7 +5,7 @@ export interface TaskHeader { id: string; num?: number; title: string; projectId
   /** Set when the row is a pull request of its task (SPEC §11.1): the header is its task's. */
   pullRequest?: { taskId: string; checkout: string } }
 import { CEO_PROJECT_NAME, LEGACY_CEO_PROJECT_NAME, RESERVED_PROJECT_SLUGS } from '../domain/coordinator.js';
-import { desiredHoldAsks, type Ask, type AskAction, type AskSource, type AskState, type DesiredAsk, type HoldTask, type PendingApproval, type WorkRequest } from '../domain/asks.js';
+import { clipTitle, desiredHoldAsks, requestTitle, type Ask, type AskAction, type AskSource, type AskState, type DesiredAsk, type HoldTask, type PendingApproval, type WorkRequest } from '../domain/asks.js';
 import { ANY_PROVIDER, applyComputer, normalizeComputer, LOCAL_WORLD_KINDS, runsOnHost, defaultLoginSandboxes, type ComputerSpec } from '../domain/computer.js';
 /** The local world kinds as an SQL list (`NOT IN (…)`): constants, never input. */
 const LOCAL_KINDS_SQL = LOCAL_WORLD_KINDS.map((kind) => `'${kind}'`).join(',');
@@ -6809,6 +6809,56 @@ export class Store {
 
   async unlinkRequestTask(requestId: string, taskId: string): Promise<void> {
     (await this.db.prepare('DELETE FROM request_tasks WHERE requestId=? AND taskId=?').run(requestId, taskId));
+  }
+
+  /**
+   * One-time, at the first boot with requests: what people asked for lately,
+   * so Requested does not start empty. The tasks people created themselves
+   * (not drafts, sub-tasks or co-ordinators), and every message of theirs to a
+   * co-ordinator, each with the tasks its agent created before the next one.
+   * Older work, and messages to other tasks, are not backfilled.
+   */
+  async backfillRequests(since = Date.now() - 7 * 86_400_000): Promise<number> {
+    const key = 'migration:requests-backfill:v1';
+    if (await this.kvGet(key)) return 0;
+    let made = 0;
+    const organizationOf = new Map<string, string | undefined>();
+    const organization = async (projectId: string) => {
+      if (!organizationOf.has(projectId)) organizationOf.set(projectId, (await this.getProject(projectId))?.organizationId);
+      return organizationOf.get(projectId);
+    };
+    const parse = (value: unknown) => (typeof value === 'string' ? JSON.parse(value) : value ?? {}) as Record<string, any>;
+    for (const row of await this.readRows<{ id: string; projectId: string; title: string; createdBy: unknown; createdAt: number; params: unknown; parentTaskId: string | null }>(
+      'SELECT id, projectId, title, createdBy, createdAt, params, parentTaskId FROM tasks WHERE createdAt >= ? ORDER BY createdAt', [since])) {
+      const by = parse(row.createdBy), params = parse(row.params);
+      const organizationId = await organization(row.projectId);
+      if (by.kind !== 'user' || !organizationId || row.parentTaskId || params.draft || coordinatorSetting(params)) continue;
+      await this.createRequest({ organizationId, projectId: row.projectId, userId: String(by.userId), taskId: row.id, messageId: 'm0',
+        title: clipTitle(row.title || requestTitle(String(params.prompt ?? ''))), selfLinked: true, createdAt: Number(row.createdAt) });
+      made++;
+    }
+    for (const coordinator of await this.coordinatorTasks()) {
+      const organizationId = await organization(coordinator.projectId);
+      const messages = (await this.getTask(coordinator.id))?.lastView?.messages ?? [];
+      if (!organizationId) continue;
+      const asked: WorkRequest[] = [];
+      for (const message of messages) {
+        const author = String(message.author ?? '');
+        const text = String(message.text ?? '');
+        if (message.role !== 'user' || !author.startsWith('user:') || (message.ts ?? 0) < since || text.trim().split(/\s+/).length < 3) continue;
+        asked.push(await this.createRequest({ organizationId, projectId: coordinator.projectId, userId: author.slice(5), taskId: coordinator.id,
+          messageId: message.id, title: requestTitle(text), createdAt: Number(message.ts) }));
+        made++;
+      }
+      if (!asked.length) continue;
+      for (const task of await this.readRows<{ id: string; createdAt: number; parentTaskId: string | null }>(`SELECT id, createdAt, parentTaskId FROM tasks
+        WHERE json_extract(createdBy, '$.kind')='task-agent' AND json_extract(createdBy, '$.taskId')=? AND createdAt >= ? ORDER BY createdAt`, [coordinator.id, since])) {
+        const request = asked.filter((r) => r.createdAt <= Number(task.createdAt)).at(-1);
+        if (request && !task.parentTaskId) await this.linkRequestTask(request.id, task.id);
+      }
+    }
+    await this.kvSet(key, String(Date.now()));
+    return made;
   }
 
   /** Requests whose work includes a task. */
