@@ -37,7 +37,7 @@ import { PLATFORM_TOOL_SCHEMAS, platformToolHandlers } from './tools.js';
 import { CONTROL_SERVER_NAME, CONTROL_SOCKET_ENV, CONTROL_TOKEN_ENV, controlMcpServerSpec, remoteControlBridge,
   startControlBridge, type ControlBridge, type RemoteControlBridge } from './control-bridge.js';
 import { trackProcess } from '../util/processes.js';
-import { isRemoteAgentWorld, remoteAgentEnv, spawnRemoteAgentProcess, type RemoteSpawnedProcess } from './remote-process.js';
+import { isRemoteAgentWorld, remoteAgentEnv, spawnRemoteAgentProcess, turnAgent, type RemoteSpawnedProcess } from './remote-process.js';
 import { exportRemoteAcpSession, multiplexAcpChannel, prepareRemoteAcpTurn, remoteAcpSupported, type RemoteAcpTurn } from './remote-acp.js';
 import { worldWorkingDirectory } from '../world/types.js';
 import type { AdapterTurn, AgentAdapter, PlatformToolContext, TurnInput } from './types.js';
@@ -448,9 +448,9 @@ export class AcpAdapter implements AgentAdapter {
         KARMAX_GATEWAY_URL: process.env.KARMAX_PUBLIC_URL ?? process.env.KARMAX_GATEWAY_URL,
       }, credentialEnv ? [credentialEnv] : []);
       remoteEnv.PATH = `${remoteTurn!.home.runtimeBin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`;
-      remoteProcess = spawnRemoteAgentProcess({ world: runtimeWorld, provider: this.provider, command: this.provider,
+      remoteProcess = spawnRemoteAgentProcess({ world: runtimeWorld, provider: this.provider, agent: turnAgent(input, ctx), command: this.provider,
         args: spec.args, cwd, env: remoteEnv, home: remoteTurn!.home.absolute, relay: remoteTurn!.relay,
-        ...(remoteTurn!.prelude ? { prelude: remoteTurn!.prelude } : {}), ...(input.writer ? { writer: input.writer } : {}), signal: ctx.signal });
+        ...(remoteTurn!.prelude ? { prelude: remoteTurn!.prelude } : {}), signal: ctx.signal });
       remoteProcess.on('error', () => {});
       const channel = multiplexAcpChannel(remoteProcess, (frame) => remoteBridge?.serve(frame, (reply) => channel.sendControl(reply)));
       child = remoteProcess;

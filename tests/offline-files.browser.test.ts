@@ -6,6 +6,7 @@ import type { Browser, BrowserContext, Page } from 'playwright';
 import { launchChromium, openConsole } from './helpers/browser.js';
 import { capsOf, projectFilesFixture, sh } from './helpers/project-files-fixture.js';
 import { fakeOfflineApp } from './helpers/offline-app.js';
+import { productionProxy } from './helpers/production-proxy.js';
 
 // Offline files in the apps (wiki features/offline-files), driven in the
 // shipped console against a real gateway (real Git remotes and restic data),
@@ -183,7 +184,10 @@ it('opens without a network into what the device keeps (the service worker’s o
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
 
-  await page.goto(`${f.server.url}/personal/site-builder/files/site`);
+  // Behind production's proxy, which gives an answer without a policy `default-src 'none'`:
+  // the worker's own script is one, and its policy governs every fetch it makes.
+  const origin = await productionProxy(f.server.url, cleanups);
+  await page.goto(`${origin}/personal/site-builder/files/site`);
   await page.locator('.files-row', { hasText: 'README.md' }).waitFor();
   // The app registers the worker in shell mode (it has the plugin); once it controls the page, a load keeps the console.
   await expect.poll(() => page.evaluate(async () => !!(await navigator.serviceWorker.getRegistration())?.active?.scriptURL.endsWith('/service-worker.js?shell=1')), { timeout: 15_000 }).toBe(true);

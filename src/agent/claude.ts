@@ -40,7 +40,7 @@ import { trackProcess } from '../util/processes.js';
 import { activityDetail, claudeToolActivity, toolActivityDetail } from './activity.js';
 import { hasClaudeNativeCredential, platformMcpSpec } from '../autonomy/config-homes.js';
 import { isRemoteAgentWorld, remoteAgentEnv, seedRemoteAgentHome, spawnRemoteAgentProcess, type RemoteSpawnedProcess,
-  syncRemoteAgentHomeBestEffort } from './remote-process.js';
+  syncRemoteAgentHomeBestEffort, turnAgent } from './remote-process.js';
 import { worldWorkingDirectory } from '../world/types.js';
 import { recoverClaudeToolInputs } from './claude-history.js';
 import { ensureClaudeAccessTokenFresh, refreshClaudeAccessToken } from './usage.js';
@@ -450,9 +450,9 @@ export class ClaudeAdapter implements AgentAdapter {
     }
     await startupActivity('updated', 'prepare-environment');
     const remoteHome = remote
-      ? await timed('bootstrap.home', () => seedRemoteAgentHome(runtimeWorld, 'claude', configHome ?? '', input.session,
-        input.profile.mcpConnections === undefined && !platformOnly ? undefined : 'none', step => startupActivity('updated', step), input.toolsOptional,
-        input.writer))
+      ? await timed('bootstrap.home', () => seedRemoteAgentHome(runtimeWorld, 'claude', configHome ?? '', input.session, {
+        ...(input.profile.mcpConnections === undefined && !platformOnly ? {} : { browser: 'none' as const }),
+        onStartupStep: step => startupActivity('updated', step), toolsOptional: input.toolsOptional, agent: turnAgent(input, ctx) }))
       : undefined;
     // The SDK sees a hangup when the sandbox stream drops; the process knows
     // the agent may still be running there (task 348).
@@ -815,12 +815,12 @@ export class ClaudeAdapter implements AgentAdapter {
             remoteProcess = spawnRemoteAgentProcess({
               world: runtimeWorld,
               provider: 'claude',
+              agent: turnAgent(input, ctx),
               command: o.command,
               args: o.args,
               cwd: worldWorkingDirectory(runtimeWorld.handle),
               env: remoteEnv,
               signal: o.signal,
-              ...(input.writer ? { writer: input.writer } : {}),
             });
             const spawned = remoteProcess;
             spawned.once('exit', () => expectStreamEnd(() => spawned.lost

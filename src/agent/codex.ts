@@ -41,7 +41,7 @@ import {
 import { CodexAppServerClient } from './codex-app-server-client.js';
 import { activityDetail, codexItemActivity, toolActivityDetail } from './activity.js';
 import { ensureRemoteCodexSessionTools, isRemoteAgentWorld, remoteAgentEnv, seedRemoteAgentHome,
-  spawnRemoteAgentProcess, syncRemoteAgentHomeBestEffort } from './remote-process.js';
+  spawnRemoteAgentProcess, syncRemoteAgentHomeBestEffort, turnAgent } from './remote-process.js';
 import { worldWorkingDirectory } from '../world/types.js';
 import { prepareCodexHistory } from './codex-history.js';
 import { readLocalCodexHistory, installLocalCodexSnapshot, publishLocalCodexHistory } from './codex-history-files.js';
@@ -525,7 +525,9 @@ export class CodexAdapter implements AgentAdapter {
     // login). scrubbedEnv also strips OPENAI_API_KEY so a stray key can't shadow it.
     const remote = isRemoteAgentWorld(runtimeWorld);
     const remoteHome = remote
-      ? await timed('bootstrap.home', () => seedRemoteAgentHome(runtimeWorld, 'codex', input.resolvedAuth?.configHome ?? '', input.session, input.profile.mcpConnections === undefined && !platformOnly ? undefined : 'none', undefined, input.toolsOptional, input.writer))
+      ? await timed('bootstrap.home', () => seedRemoteAgentHome(runtimeWorld, 'codex', input.resolvedAuth?.configHome ?? '', input.session, {
+        ...(input.profile.mcpConnections === undefined && !platformOnly ? {} : { browser: 'none' as const }),
+        toolsOptional: input.toolsOptional, agent: turnAgent(input, ctx) }))
       : undefined;
     const surface = codexToolSurface({ platformOnly, remote });
     const dynamicTools = surface.dynamicTools;
@@ -567,8 +569,7 @@ export class CodexAdapter implements AgentAdapter {
     // Detached group is the fallback; the inherited custody marker crosses groups.
     const startupEnd = (await (await currentTiming())?.start('process.startup'));
     const child: any = remote
-      ? spawnRemoteAgentProcess({ world: runtimeWorld, provider: 'codex', command: cmd, args: ['app-server', ...mcpFlags, ...gatewayFlags], cwd, env, signal: ctx.signal,
-        ...(input.writer ? { writer: input.writer } : {}) })
+      ? spawnRemoteAgentProcess({ world: runtimeWorld, provider: 'codex', agent: turnAgent(input, ctx), command: cmd, args: ['app-server', ...mcpFlags, ...gatewayFlags], cwd, env, signal: ctx.signal })
       : spawn(cmd, ['app-server', ...mcpFlags, ...gatewayFlags], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
     if (child.pid) registerAgent({ pid: child.pid, cmd: path.basename(cmd), provider: 'codex', taskId: input.world.handle.id, role: input.role, owner: process.pid, ...(custody ? { custodyId: custody.custodyId } : {}), startedAt: Date.now() });
     const client = new CodexAppServerClient(child.stdin!, child.stdout!);

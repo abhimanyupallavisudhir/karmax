@@ -5,8 +5,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { CodexAdapter } from '../src/agent/codex.js';
 import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { ensureRemoteBrowser, ensureRemoteNode, prewarmRemoteAgentHome, remoteAgentHomeRelative, seedRemoteAgentHome, spawnRemoteAgentProcess,
-  syncRemoteAgentHome } from '../src/agent/remote-process.js';
+import { ensureRemoteBrowser, ensureRemoteNode, prewarmRemoteAgentHome, remoteAgentHomeRelative, remoteAgentProcessFiles, seedRemoteAgentHome,
+  spawnRemoteAgentProcess, syncRemoteAgentHome } from '../src/agent/remote-process.js';
 import { CodexHistoryError } from '../src/agent/codex-history.js';
 import { KARMAX_TOKEN_FILE, PLAYWRIGHT_VERSION } from '../src/autonomy/config-homes.js';
 import type { ExecResult, World } from '../src/world/types.js';
@@ -37,7 +37,7 @@ function codexFixture(options: { growth?: number; latency?: SandboxLatency; conf
     const connection = { execs: [] as string[], writes: [] as string[] };
     let agentMcp: unknown[] | undefined;
     if (options.tools) {
-      prewarmRemoteAgentHome(world, 'codex', localHome, session, options.tools);
+      prewarmRemoteAgentHome(world, 'codex', localHome, session, options.tools, 'task:do');
       await new Promise((resolve) => setTimeout(resolve, promptMs));
       const [execs, writes] = [meter.execs.length, meter.writes.length];
       agentMcp = await prepareConnections(undefined, world, options.tools, 'project', 'task', () => {});
@@ -45,7 +45,7 @@ function codexFixture(options: { growth?: number; latency?: SandboxLatency; conf
     }
     const result = await new CodexAdapter().runTurn({
       profile: { id: 'p', name: 'codex', provider: 'codex', role: 'do', capabilities: [], mcpConnections: options.tools ?? [] },
-      world, messages: [{ id: 'm', role: 'user', text: 'continue', ts: 0 }], systemPrompt: 'Do the task.', role: 'do',
+      world, messages: [{ id: 'm', role: 'user', text: 'continue', ts: 0 }], systemPrompt: 'Do the task.', role: 'do', agent: 'task:do',
       resolvedAuth: { configHome: localHome }, ...(session ? { session } : {}), ...(agentMcp ? { agentMcp } : {}), ...extra,
     } as any, { emit() {}, emitActivity() {}, platformRequest: async () => [] } as any);
     expect(result.termination).toMatchObject({ kind: 'success' });
@@ -365,7 +365,7 @@ it.each([
     fs.rmSync(path.join(root, '.usr-local-bin'), { recursive: true }); fs.writeFileSync(path.join(root, '.usr-local-bin'), '');
   }],
   ['the previous writer cannot be stopped', /could not stop previous writer/, (root: string, home: string) => {
-    write(path.join(home, 'karmax-agent.pid'), 'not-a-pid\n');
+    write(remoteAgentProcessFiles(home, 'task:do').pidFile, 'not-a-pid\n');
   }],
   ['the agent home cannot be protected', /could not protect remote subscription files/, (root: string) => {
     fs.mkdirSync(path.join(root, '.karmax-injection/agent'), { recursive: true });
@@ -376,7 +376,7 @@ it.each([
   stageRemoteRuntime(root);
   const world = directorySandbox(root, newMeter());
   breakWorld(root, path.join(root, remoteAgentHomeRelative('codex', localHome)));
-  await expect(seedRemoteAgentHome(world, 'codex', localHome)).rejects.toThrow(message);
+  await expect(seedRemoteAgentHome(world, 'codex', localHome, undefined, { agent: 'task:do' })).rejects.toThrow(message);
 });
 
 it('reports any other bootstrap failure by its status, not as a Node problem', async () => {
@@ -528,10 +528,10 @@ it('never lets an orphaned prewarm stop the agent launched after it was requeste
     return Promise.reject(Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }));
   } });
   let orphanDone = false;
-  prewarmRemoteAgentHome(world, 'codex', localHome, THREAD);
-  const home = await seedRemoteAgentHome(world, 'codex', localHome);
+  prewarmRemoteAgentHome(world, 'codex', localHome, THREAD, undefined, 'task:do');
+  const home = await seedRemoteAgentHome(world, 'codex', localHome, undefined, { agent: 'task:do' });
   // Launch the agent through the real launcher, with the agent itself stubbed.
-  spawnRemoteAgentProcess({ world, provider: 'codex', command: 'codex', args: ['app-server'], cwd: root, env: { CODEX_HOME: home.absolute } });
+  spawnRemoteAgentProcess({ world, provider: 'codex', agent: 'task:do', command: 'codex', args: ['app-server'], cwd: root, env: { CODEX_HOME: home.absolute } });
   await new Promise((resolve) => setTimeout(resolve, 100));
   const stubs = temp('karmax-stubs-');
   fs.writeFileSync(path.join(stubs, 'stty'), '#!/bin/bash\nexit 0\n', { mode: 0o755 });
@@ -545,7 +545,7 @@ it('never lets an orphaned prewarm stop the agent launched after it was requeste
     expect(alive(agent.pid!)).toBe(true);
     // A bootstrap requested after the launch (the next turn, a retry) still stops it.
     const exited = new Promise((resolve) => agent.once('exit', resolve));
-    await seedRemoteAgentHome(directorySandbox(root, newMeter()), 'codex', localHome);
+    await seedRemoteAgentHome(directorySandbox(root, newMeter()), 'codex', localHome, undefined, { agent: 'task:do' });
     await expect(Promise.race([exited.then(() => 'stopped'), new Promise((resolve) => setTimeout(() => resolve('running'), 5000))])).resolves.toBe('stopped');
   } finally { agent.kill('SIGKILL'); }
 });
@@ -562,6 +562,8 @@ const exited = (child: ReturnType<typeof spawn>, ms: number) => new Promise<bool
   child.once('exit', () => { clearTimeout(timer); resolve(true); });
 });
 
+const DO_AGENT = 'task_parent:do';
+
 function claudeLauncher() {
   const root = temp('karmax-sandbox-');
   const home = path.join(root, '.karmax-injection/agent/claude/0123456789abcdef0123');
@@ -574,10 +576,9 @@ function claudeLauncher() {
   // `exec sh -c <select CLI; exec agent>` becomes a long-running stand-in agent.
   fs.writeFileSync(path.join(stubs, 'sh'), '#!/bin/bash\n[ "$1" = -c ] && exec -a claude-agent sleep 30\nexit 0\n', { mode: 0o755 });
   const children: ReturnType<typeof spawn>[] = [];
-  /** Run a fresh launcher as the PTY would, `prefix` first in the same process. */
-  const launch = async (prefix = '', writer?: string) => {
-    spawnRemoteAgentProcess({ world, provider: 'claude', command: 'claude', args: [], cwd: root, env: { CLAUDE_CONFIG_DIR: home },
-      ...(writer ? { writer } : {}) });
+  /** Run a fresh launcher of `agent` as the PTY would, `prefix` first in the same process. */
+  const launch = async (prefix = '', agent = DO_AGENT) => {
+    spawnRemoteAgentProcess({ world, provider: 'claude', agent, command: 'claude', args: [], cwd: root, env: { CLAUDE_CONFIG_DIR: home } });
     await new Promise((resolve) => setTimeout(resolve, 0));
     const launcher = path.join(home, `launch-${children.length}.sh`);
     fs.writeFileSync(launcher, scripts.at(-1)!);
@@ -587,20 +588,15 @@ function claudeLauncher() {
     children.push(child);
     return child;
   };
-  const pidfile = path.join(home, 'karmax-agent.pid');
-  const recorded = async () => {
-    for (let i = 0; i < 100 && !fs.existsSync(pidfile); i++) await new Promise((resolve) => setTimeout(resolve, 20));
-    return fs.readFileSync(pidfile, 'utf8');
-  };
-  /** Wait until a launcher has recorded itself, in whichever pidfile it keeps. */
-  const recordedBy = async (launcher: ReturnType<typeof spawn>) => {
-    const mine = () => fs.readdirSync(home).filter((file) => /^karmax-agent.*\.pid$/.test(file))
-      .some((file) => fs.readFileSync(path.join(home, file), 'utf8').startsWith(`${launcher.pid} `));
-    for (let i = 0; i < 250 && !mine(); i++) await new Promise((resolve) => setTimeout(resolve, 20));
-    return mine();
+  const pidfileOf = (agent: string) => remoteAgentProcessFiles(home, agent).pidFile;
+  const pidfile = pidfileOf(DO_AGENT);
+  /** What `agent`'s launcher recorded, once it has. */
+  const recorded = async (agent = DO_AGENT) => {
+    for (let i = 0; i < 100 && !fs.existsSync(pidfileOf(agent)); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    return fs.readFileSync(pidfileOf(agent), 'utf8');
   };
   const cleanup = () => { for (const child of children) { try { process.kill(-child.pid!, 'SIGKILL'); } catch { /* gone */ } } };
-  return { home, pidfile, launch, recorded, recordedBy, cleanup };
+  return { home, pidfile, legacyPidfile: path.join(home, 'karmax-agent.pid'), launch, recorded, cleanup };
 }
 
 it.each([
@@ -642,82 +638,58 @@ it('stops the agent the previous launcher started, identified by its boot and st
   } finally { fixture.cleanup(); }
 });
 
-// #1079 (2026-11-28): a task's Do agent opened a branch's pull request, and
-// that pull request's Reviewer started in the same world (a branch's pull
-// request waits in its task's world) on the same login, so in the same agent
-// home. The home had one pidfile: the Reviewer's launcher found the Do agent
-// recorded there and SIGTERMed it mid-turn ("Claude Code process exited with
-// code 143"; the sandbox's journals: the Do agent's child-exited 143 in the
-// second the Reviewer's launcher logged previous-process-check). A launcher
-// stops only an earlier agent of its own writer, `<task>:<participant>`.
-it("never stops another writer's agent working in the same home (#1079)", async () => {
+// Several agents of one login work in one world at once: a task's Do agent
+// and its pull request's Reviewer (tavya-error a4e530f886122123, 2026-11-28:
+// the Reviewer's launch stopped the working Do agent, exit 143), a Responder,
+// an @-called agent. A launcher stops only its own agent's earlier process.
+it('never stops another agent of the same login working in the same world', async () => {
   const fixture = claudeLauncher();
   try {
-    const doAgent = await fixture.launch('', 'task_parent:do');
-    expect(await fixture.recordedBy(doAgent)).toBe(true);
+    const working = await fixture.launch();
+    await fixture.recorded();
     const reviewer = await fixture.launch('', 'task_pull_request:confirm');
-    expect(await fixture.recordedBy(reviewer)).toBe(true);
-    expect(await exited(doAgent, 1500)).toBe(false);
-    expect(await exited(reviewer, 0)).toBe(false);
+    await fixture.recorded('task_pull_request:confirm');
+    expect(await exited(working, 1500)).toBe(false);
+    // The Do agent's retry still stops its own earlier process, and only that.
+    const retry = await fixture.launch();
+    expect(await exited(working, 5000)).toBe(true);
+    expect(await exited(reviewer, 500)).toBe(false);
+    expect(await exited(retry, 0)).toBe(false);
   } finally { fixture.cleanup(); }
 });
 
-it('still stops the earlier agent of its own writer (a retried attempt)', async () => {
+it('stops an agent a release before per-agent records left running, whichever agent it was', async () => {
   const fixture = claudeLauncher();
   try {
-    const interrupted = await fixture.launch('', 'task_parent:do');
-    expect(await fixture.recordedBy(interrupted)).toBe(true);
-    const beside = await fixture.launch('', 'task_parent:responder');
-    expect(await fixture.recordedBy(beside)).toBe(true);
-    const retry = await fixture.launch('', 'task_parent:do');
-    expect(await exited(interrupted, 5000)).toBe(true);
-    expect(await exited(retry, 500)).toBe(false);
-    expect(await exited(beside, 0)).toBe(false);
-  } finally { fixture.cleanup(); }
-});
-
-it('stops an agent the release before writers recorded in the shared pidfile', async () => {
-  const fixture = claudeLauncher();
-  try {
-    // Launched before the deploy: its turn is retried, and the retry must not leave it writing.
-    const previous = await fixture.launch();
-    expect(await fixture.recorded()).toMatch(new RegExp(`^${previous.pid} `));
-    const next = await fixture.launch('', 'task_parent:do');
-    expect(await exited(previous, 5000)).toBe(true);
+    // A launcher of the earlier release recorded itself in the login's one shared file.
+    const orphan = await fixture.launch();
+    const line = await fixture.recorded();
+    fs.rmSync(fixture.pidfile);
+    fs.writeFileSync(fixture.legacyPidfile, line);
+    const next = await fixture.launch('', 'task_other:responder');
+    expect(await exited(orphan, 5000)).toBe(true);
+    await fixture.recorded('task_other:responder');
+    expect(fs.existsSync(fixture.legacyPidfile)).toBe(false);
     expect(await exited(next, 500)).toBe(false);
-    expect(fs.existsSync(fixture.pidfile)).toBe(false);
   } finally { fixture.cleanup(); }
 });
 
-it("never lets a Codex bootstrap stop another writer's agent in the same home (#1079)", async () => {
+it('never lets a Codex bootstrap stop another agent of the same login', async () => {
   const root = temp('karmax-sandbox-'), localHome = temp('karmax-codex-home-');
   stageRemoteRuntime(root);
-  const meter = newMeter();
-  const world = directorySandbox(root, meter);
-  const seed = (writer: string) => seedRemoteAgentHome(directorySandbox(root, newMeter()), 'codex', localHome,
-    undefined, undefined, undefined, false, writer);
-  const home = await seed('task_parent:do');
-  spawnRemoteAgentProcess({ world, provider: 'codex', command: 'codex', args: ['app-server'], cwd: root,
-    env: { CODEX_HOME: home.absolute }, writer: 'task_parent:do' });
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  const stubs = temp('karmax-stubs-');
-  fs.writeFileSync(path.join(stubs, 'stty'), '#!/bin/bash\nexit 0\n', { mode: 0o755 });
-  fs.writeFileSync(path.join(stubs, 'sh'), '#!/bin/bash\n[ "$1" = -c ] && exec -a codex-app-server sleep 30\nexit 0\n', { mode: 0o755 });
-  const launcher = path.join(stubs, 'launch.sh');
-  fs.writeFileSync(launcher, meter.launches[0]!);
-  const agent = spawn('/bin/bash', [launcher], { env: { PATH: `${stubs}:${process.env.PATH}` }, detached: true, stdio: 'ignore' });
+  const home = path.join(root, remoteAgentHomeRelative('codex', localHome));
+  const working = spawn('/bin/bash', ['-c', 'exec -a codex-app-server sleep 30'], { detached: true, stdio: 'ignore' });
   try {
-    const recorded = () => fs.readdirSync(home.absolute).some((file) => /^karmax-agent.*\.pid$/.test(file)
-      && fs.readFileSync(path.join(home.absolute, file), 'utf8').startsWith(`${agent.pid} `));
-    for (let i = 0; i < 250 && !recorded(); i++) await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(recorded()).toBe(true);
-    // The pull request's Reviewer prepares the same home.
-    await seed('task_pull_request:confirm');
-    expect(await exited(agent, 1000)).toBe(false);
-    // The Do agent's own retry still stops it before touching its history.
-    await seed('task_parent:do');
-    expect(await exited(agent, 5000)).toBe(true);
-  } finally { agent.kill('SIGKILL'); }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const identity = `${fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()}:${startTick(working.pid!)}`;
+    write(remoteAgentProcessFiles(home, DO_AGENT).pidFile, `${working.pid} 1 ${identity}\n`);
+    // Another agent's turn: its bootstrap, and a fork's session copy into this world.
+    await seedRemoteAgentHome(directorySandbox(root, newMeter()), 'codex', localHome, undefined, { agent: 'task_pull_request:confirm' });
+    expect(await exited(working, 500)).toBe(false);
+    // This agent's next turn stops it.
+    await seedRemoteAgentHome(directorySandbox(root, newMeter()), 'codex', localHome, undefined, { agent: DO_AGENT });
+    expect(await exited(working, 5000)).toBe(true);
+  } finally { working.kill('SIGKILL'); }
 });
 
 it('never lets a Codex bootstrap stop a process that reuses a pid from another boot', async () => {
@@ -726,10 +698,11 @@ it('never lets a Codex bootstrap stop a process that reuses a pid from another b
   const stranger = spawn('/bin/bash', ['-c', 'exec -a codex-unrelated sleep 30'], { detached: true, stdio: 'ignore' });
   try {
     await new Promise((resolve) => setTimeout(resolve, 100));
-    const pidfile = path.join(root, remoteAgentHomeRelative('codex', localHome), 'karmax-agent.pid');
+    const home = path.join(root, remoteAgentHomeRelative('codex', localHome));
+    for (const pidfile of [remoteAgentProcessFiles(home, DO_AGENT).pidFile, path.join(home, 'karmax-agent.pid')])
     for (const identity of ['', ` ${OTHER_BOOT}:${startTick(stranger.pid!)}`]) {
       write(pidfile, `${stranger.pid} 1${identity}\n`);
-      await seedRemoteAgentHome(directorySandbox(root, newMeter()), 'codex', localHome);
+      await seedRemoteAgentHome(directorySandbox(root, newMeter()), 'codex', localHome, undefined, { agent: DO_AGENT });
       expect(await exited(stranger, 0)).toBe(false);
       expect(fs.existsSync(pidfile)).toBe(false);
     }

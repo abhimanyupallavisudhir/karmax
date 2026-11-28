@@ -60,7 +60,7 @@ export async function benchmarkRemoteBootstrap(turns = 8, growthKiB = 512, laten
         // As runAgentTurn: the sandbox bootstrap starts beside prompt preparation,
         // then the turn's tools are prepared and the adapter runs.
         if (promptMs > 0) {
-          prewarmRemoteAgentHome(world, 'codex', localHome, session, TOOLS);
+          prewarmRemoteAgentHome(world, 'codex', localHome, session, TOOLS, 'benchmark:do');
           await new Promise((resolve) => setTimeout(resolve, promptMs));
         }
         const connecting = performance.now();
@@ -69,7 +69,7 @@ export async function benchmarkRemoteBootstrap(turns = 8, growthKiB = 512, laten
         return new CodexAdapter().runTurn({
           profile: { id: 'benchmark', name: 'codex', provider: 'codex', role: 'do', capabilities: [], mcpConnections: TOOLS },
           world, messages: [{ id: `m${turn}`, role: 'user', text: 'continue', ts: 0 }], systemPrompt: 'Do the task.',
-          role: 'do', resolvedAuth: { configHome: localHome }, agentMcp, ...(session ? { session } : {}),
+          role: 'do', agent: 'benchmark:do', resolvedAuth: { configHome: localHome }, agentMcp, ...(session ? { session } : {}),
         } as any, { emit() {}, emitActivity() {}, platformRequest: async () => [] } as any);
       });
       const finished = performance.now();

@@ -3157,10 +3157,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // materializing the source session needs this turn's config home + world path.
       // The agent speaking (v1.27 shared conversation), else the historical role.
       const speaker = args.participant ?? args.role;
-      // Who this agent is in its world: its launcher stops only an earlier
-      // agent of this writer, never another task's or participant's sharing the
-      // world and login (agentPidFile; #1079).
-      const writer = `${args.taskId}:${speaker}`;
+      // Who this agent is in its world, which other tasks' agents may share (a
+      // pull request's Reviewer works in its task's world): what a cloud
+      // world's launcher records, and the only earlier process it may stop.
+      const agent = `${args.taskId}:${speaker}`;
       const sharedConversation = !!args.participant;
       const conversationTaskId = args.role === 'confirm' && !sharedConversation ? (args.task.intentId ?? args.taskId) : args.taskId;
       let session = args.session;
@@ -3663,7 +3663,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                 if (sourceHandle && isRemote(sourceHandle.kind) && (sourceState === 'ready' || sourceState === 'parked')) {
                   try {
                     const sourceWorld = await openWorld(sourceHandle, spec.resumeFrom.taskId, { recover: false });
-                    prepared = await materializeRemoteSession(sourceWorld, world, profile.provider, srcSession, forkHome, writer);
+                    prepared = await materializeRemoteSession(sourceWorld, world, profile.provider, srcSession, forkHome, agent);
                   } catch (error) {
                     if (error instanceof CodexHistoryError) throw error;
                     /* Source world may have expired; try the durable local home. */
@@ -3757,7 +3757,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           } }).then(async (opened) => {
           if (queued) await record(args.taskId, 'agent.activity', { id: 'login-sandbox-wait', kind: 'status', phase: 'completed',
             title: 'Cloud computer ready', role: args.role, attempt: activityAttempt, workflowRunId, ...(turnId ? { turnId } : {}) });
-          prewarmRemoteAgentHome(opened.world, profile.provider, resolvedAuth?.configHome, session, [], writer);
+          prewarmRemoteAgentHome(opened.world, profile.provider, resolvedAuth?.configHome, session, [], agent);
           return opened;
         });
         loginSandboxOpening.catch(() => undefined);
@@ -3774,7 +3774,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       prewarmRemoteAgentHome(world, profile.provider, profile.provider === 'opencode'
         ? (resolvedAuth?.apiKey ? undefined : resolvedAuth?.configHome)
         : remoteSubscriptionRail && (profile.provider === 'codex' || profile.provider === 'claude')
-          ? resolvedAuth?.configHome : undefined, session, profile.mcpConnections, writer);
+          ? resolvedAuth?.configHome : undefined, session, profile.mcpConnections, agent);
 
       // Self-healing loop (SPEC §3.4): show the Resolve agent the INDEX of prior saved
       // resolutions (`{{skills}}`) so it reuses a known fix rather than rediscovering
@@ -4357,7 +4357,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           session,
           deliveredMessages,
           fork,
-          writer,
+          agent,
           systemPrompt: systemPrompt + diskPromptNotice + skippedEnvNotice(skippedEnv) + (unreadyTools.length ? `\n\n${toolsUnavailableNotice(unreadyTools)}` : '') + (profile.mcpConnections?.some(id => id.startsWith('composio:')) ? '\nSelected app accounts (use list_connections and the connection tools; existing sharing permissions still apply): ' + profile.mcpConnections.filter(id => id.startsWith('composio:')).map(id => id.slice(9)).join(', ') : ''),
           role: args.role,
           maxTurns: profile.maxTurns,
