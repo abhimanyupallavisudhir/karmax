@@ -72,6 +72,17 @@ export function consoleContentSecurityPolicy(host?: string, edge = artifactEdgeO
 /** The policy with no socket host named (every browser but older Safari). */
 export const CONSOLE_CONTENT_SECURITY_POLICY = consoleContentSecurityPolicy();
 
+const SERVICE_WORKER = 'service-worker.js';
+/**
+ * A service worker runs under its own script's policy. Without one, tavya.io's
+ * proxy gives every answer that has none `default-src 'none'` (deploy/Caddyfile),
+ * so the offline shell's fetches were all refused and the desktop app opened
+ * its offline page from its second launch on (task #1079). Same origin only:
+ * the console's own files, and the notification icon.
+ */
+export const SERVICE_WORKER_CONTENT_SECURITY_POLICY =
+  "default-src 'none'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
 /** `host` is the request's Host header, for the console shell's policy. */
 export function staticAssetHeaders(file: string, host?: string): Record<string, string> {
   const headers: Record<string, string> = {
@@ -89,6 +100,8 @@ export function staticAssetHeaders(file: string, host?: string): Record<string, 
       ? "default-src 'none'; script-src 'self' https://cdn.paddle.com; connect-src 'self' https://*.paddle.com; frame-src https://*.paddle.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://*.paddle.com; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
       : consoleContentSecurityPolicy(host);
     headers['x-frame-options'] = 'SAMEORIGIN';
+  } else if (path.basename(file) === SERVICE_WORKER) {
+    headers['content-security-policy'] = SERVICE_WORKER_CONTENT_SECURITY_POLICY;
   }
   return headers;
 }
