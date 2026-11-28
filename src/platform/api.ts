@@ -12,8 +12,8 @@ import { recordHumanConfirmation } from './review-confirmation.js';
 import { notifyChildSettlement } from './child-settlement.js';
 import { WorkflowExecutionAlreadyStartedError, WorkflowNotFoundError, type Client, type WorkflowExecutionDescription } from '@temporalio/client';
 import { WorkflowIdReusePolicy } from '@temporalio/common';
-import { Store, slugify, type CollaborationRequest } from '../store/db.js';
-import { TokenAuthority, type HumanDelegationArgs, type ScopedToken } from './tokens.js';
+import { Store, slugify, type CollaborationRequest, type PersonDelegationScope } from '../store/db.js';
+import { TokenAuthority, type HumanDelegationArgs, type RevokedBy, type ScopedToken } from './tokens.js';
 import { TOOL_CAPABILITY, Capability, ORGANIZATION_WIKI_WRITE_DENIED, allows, attenuate, heldBackCapabilities, withoutCapabilities } from './capabilities.js';
 import { ownerAuthority } from './owner-authority.js';
 import { AppGrants, sessionCapabilities } from '../auth/app-grants.js';
@@ -551,6 +551,12 @@ function withCoordinator(input: TaskInput, params: Record<string, unknown>): voi
 /** How recently a task must have stopped on a lapsed delegation for boot to
  * retry it once the delegation is restored (`repairLapsedDelegations`). */
 export const LAPSE_RETRY_WINDOW_MS = 7 * 24 * 3600_000;
+
+/** One row of what "Sign out everywhere" stops (`KarmaxApi.personAutomations`):
+ * a series, a task waiting for its trigger, or a task under way; `inside`
+ * counts the runs or sub-tasks folded into it. */
+export interface StoppingTask { id: string; num?: number; title: string; projectId: string; kind: 'series' | 'trigger' | 'task'; inside?: number }
+export interface PersonAutomations { stopping: StoppingTask[]; total: number }
 
 export class KarmaxApi {
   private remoteWikiReadCache?: RemoteWikiSnapshots;
@@ -2630,20 +2636,142 @@ export class KarmaxApi {
     (await this.require(token, 'get_task', { projectId: task.projectId, taskId }));
     const caller = (await this.mayRevokeTaskDelegation(token, task));
     if (!caller) throw new CapabilityError('only the person this task acts for, or someone who may edit it (task:edit), can revoke its authorization');
-    const revoked = (await this.deps.tokens.revokeTaskDelegation(taskId));
     // Who, not their name: the name is read when shown, so it stays current.
-    const by = { principal: caller.principal, at: Date.now() };
-    const armed = task.params?.triggerState === 'armed';
-    const { triggerState: _s, triggerLastFiredAt: _f, triggerPending: _p, ...rest } = task.params as Record<string, unknown>;
-    const authorization = { ...(task.params?._authorization as Record<string, unknown> | undefined), revokedBy: by };
-    if (armed) this.armer?.disarm(taskId);
-    (await this.deps.store.updateTaskParams(taskId, { ...(armed ? { ...rest, draft: true } : task.params), _authorization: authorization } as TaskRecord['params']));
-    (await this.deps.store.appendAudit({ principalId: caller.principal, action: 'task.delegation.revoked', scopeKey: `project:${task.projectId}`,
-      detail: { taskId, revoked, disarmed: armed, by: by.principal } }));
-    const event = { taskId, type: 'delegation.revoked', ts: by.at, payload: { by: by.principal, revoked, disarmed: armed } };
+    const by: RevokedBy = { principal: caller.principal, at: Date.now() };
+    const { disarmed } = (await this.markDelegationWithdrawn(task, by, { main: true, agents: [] }));
+    const revoked = (await this.deps.tokens.revokeTaskDelegation(taskId));
+    (await this.recordDelegationWithdrawn(task, by, revoked, disarmed));
+    return { revoked, disarmed };
+  }
+
+  /**
+   * Record on a task that it no longer acts for its person, before the
+   * revocation itself (so a turn minting in between already names who): who
+   * revoked it (`_authorization.revokedBy`, or an agent's entry's), and a
+   * series or task waiting for its trigger is disarmed, back to a draft, so
+   * nothing starts runs that could not act — noting that it was armed
+   * (`_authorization.armedWhenWithdrawn`), so that authorizing it again arms it
+   * again (`setTaskAuthorization`): it undoes exactly what this did, and a
+   * draft its person had left disarmed stays a draft. Used by a revocation by hand
+   * (`revokeTaskDelegation`) and by "Sign out everywhere"
+   * (`withdrawPersonDelegations`): one path.
+   */
+  private async markDelegationWithdrawn(task: TaskRecord, by: RevokedBy, which: { main: boolean; agents: string[] }): Promise<{ disarmed: boolean }> {
+    const current = (await this.deps.store.getTask(task.id)) ?? task;
+    const armed = which.main && current.params?.triggerState === 'armed';
+    const { triggerState: _s, triggerLastFiredAt: _f, triggerPending: _p, ...rest } = current.params as Record<string, unknown>;
+    const params: Record<string, unknown> = armed ? { ...rest, draft: true } : { ...current.params };
+    if (which.main) params._authorization = { ...(current.params?._authorization as Record<string, unknown> | undefined), revokedBy: by,
+      ...(armed ? { armedWhenWithdrawn: true } : {}) };
+    if (which.agents.length) {
+      const agents = this.storedAgentAuthorizations(current) as unknown as Record<string, Record<string, unknown>>;
+      for (const key of which.agents) if (agents[key]) agents[key] = { ...agents[key], revokedBy: by };
+      params._agentAuthorization = agents;
+    }
+    if (armed) this.armer?.disarm(task.id);
+    (await this.deps.store.updateTaskParams(task.id, params as TaskRecord['params']));
+    return { disarmed: armed };
+  }
+
+  /** The audit entry and task event of a withdrawal `markDelegationWithdrawn` recorded. */
+  private async recordDelegationWithdrawn(task: TaskRecord, by: RevokedBy, revoked: number, disarmed: boolean): Promise<void> {
+    const signedOut = { ...(by.signedOut ? { signedOut: by.signedOut } : {}), ...(by.organizationId ? { organizationId: by.organizationId } : {}) };
+    (await this.deps.store.appendAudit({ principalId: by.principal, action: 'task.delegation.revoked', scopeKey: `project:${task.projectId}`,
+      detail: { taskId: task.id, revoked, disarmed, by: by.principal, ...signedOut } }));
+    const event = { taskId: task.id, type: 'delegation.revoked', ts: by.at, payload: { by: by.principal, revoked, disarmed, ...signedOut } };
     const seq = (await this.deps.store.appendEventIfTaskExists(event));
     if (seq !== undefined) this.deps.bus?.emit({ ...event, seq });
-    return { revoked, disarmed: armed };
+  }
+
+  /**
+   * What "Sign out everywhere" would stop of the tasks acting for `userId`
+   * (`where`: everywhere, or one organization for its administrator): the
+   * series, the tasks waiting for a trigger and the tasks under way whose
+   * permission to act for them is theirs. A series' runs and a task's
+   * sub-tasks are counted with it, not listed. Drafts and finished tasks lose
+   * their permission too, but nothing of theirs is running to stop.
+   */
+  async personAutomations(userId: string, where: PersonDelegationScope): Promise<PersonAutomations> {
+    const { tasks } = (await this.personDelegationTasks(userId, where));
+    const listed = new Map<string, StoppingTask>();
+    const kindOf = (task: TaskRecord): StoppingTask['kind'] | undefined => {
+      if (isSeries(task.params)) return 'series';
+      if (task.params?.draft) return undefined;
+      if (task.params?.triggerState === 'armed') return 'trigger';
+      return ['done', 'cancelled', 'failed'].includes(String(task.lastView?.status ?? '')) ? undefined : 'task';
+    };
+    for (const { task } of tasks) {
+      const kind = kindOf(task);
+      if (kind) listed.set(task.id, { id: task.id, ...(task.num ? { num: task.num } : {}), title: task.title, projectId: task.projectId, kind });
+    }
+    // A run under its series, a sub-task under its parent (and theirs): one row each.
+    const records = new Map(tasks.map(({ task }) => [task.id, task]));
+    const holderOf = (task: TaskRecord): string | undefined => typeof task.params?.runOf === 'string' && listed.get(task.params.runOf)?.kind === 'series'
+      ? task.params.runOf : task.parentTaskId && listed.has(task.parentTaskId) ? task.parentTaskId : undefined;
+    const top = (id: string, seen = new Set<string>()): string => {
+      const holder = holderOf(records.get(id)!);
+      return holder && !seen.has(holder) ? top(holder, seen.add(id)) : id;
+    };
+    const folded = new Map<string, number>();
+    for (const id of listed.keys()) { const root = top(id); if (root !== id) folded.set(root, (folded.get(root) ?? 0) + 1); }
+    const order = { series: 0, trigger: 1, task: 2 } as const;
+    const stopping = Array.from(listed.values()).filter((item) => top(item.id) === item.id)
+      .map((item) => folded.get(item.id) ? { ...item, inside: folded.get(item.id) } : item)
+      .sort((a, b) => order[a.kind] - order[b.kind] || (b.num ?? 0) - (a.num ?? 0));
+    return { stopping, total: listed.size };
+  }
+
+  /** The tasks holding a live delegation of `userId` in `where`, with which of
+   * its entries are theirs (the task's own, and its agents'). */
+  private async personDelegationTasks(userId: string, where: PersonDelegationScope): Promise<{
+    tasks: Array<{ task: TaskRecord; main: boolean; agents: string[] }>; delegations: number }> {
+    const rows = (await this.deps.store.livePersonDelegations(userId, where));
+    const theirs = new Set(rows.map((row) => row.id));
+    const tasks: Array<{ task: TaskRecord; main: boolean; agents: string[] }> = [];
+    for (const taskId of new Set(rows.map((row) => row.taskId).filter((id): id is string => !!id && id !== '*'))) {
+      const task = (await this.deps.store.getTask(taskId));
+      if (!task) continue;
+      const main = theirs.has(String((task.params?._authorization as { delegationId?: string } | undefined)?.delegationId ?? ''));
+      const agents = Object.entries(this.storedAgentAuthorizations(task) as Record<string, { delegationId?: string }>)
+        .filter(([, entry]) => !!entry.delegationId && theirs.has(entry.delegationId)).map(([key]) => key);
+      if (main || agents.length) tasks.push({ task, main, agents });
+    }
+    return { tasks, delegations: rows.length };
+  }
+
+  /**
+   * "Sign out everywhere", for the tasks: every delegation `userId` issued in
+   * `where` is revoked, for good — so every task, series and armed trigger
+   * acting for them stops at its next token mint, saying "revoked by <who>
+   * (signed out everywhere)". The same path as a revocation by hand
+   * (`markDelegationWithdrawn`): who and why are recorded on each task and in
+   * the audit log, and series and armed tasks are disarmed. Only their
+   * delegations: a task's agent that acts for someone else carries on. A run
+   * stopped with its series is marked so (`revokedBy.series`): the series
+   * stands for it in For me, and authorizing the series again carries it on.
+   */
+  async withdrawPersonDelegations(userId: string, byPrincipal: string, where: PersonDelegationScope): Promise<{
+    delegations: number; stopped: string[]; disarmed: string[] }> {
+    const { tasks } = (await this.personDelegationTasks(userId, where));
+    const at = Date.now();
+    const seriesStopping = new Set(tasks.filter((entry) => entry.main && entry.task.params?.repeatable).map((entry) => entry.task.id));
+    const marked: Array<{ task: TaskRecord; by: RevokedBy; disarmed: boolean }> = [];
+    for (const { task, main, agents } of tasks) {
+      const runOf = typeof task.params?.runOf === 'string' && seriesStopping.has(task.params.runOf) ? task.params.runOf : undefined;
+      const by: RevokedBy = { principal: byPrincipal, at, signedOut: `user:${userId}`, ...(runOf ? { series: runOf } : {}),
+        ...(where !== 'everywhere' && where.organizationId ? { organizationId: where.organizationId } : {}) };
+      const { disarmed } = (await this.markDelegationWithdrawn(task, by, { main, agents }));
+      marked.push({ task, by, disarmed });
+    }
+    const delegations = (await this.deps.store.revokePersonDelegations(userId, where));
+    const stopped: string[] = [], disarmed: string[] = [];
+    for (const { task, by, disarmed: wasArmed } of marked) {
+      (await this.recordDelegationWithdrawn(task, by, 1, wasArmed));
+      if (wasArmed) disarmed.push(task.id);
+      if (wasArmed || isSeries(task.params) || (!task.params?.draft
+        && !['done', 'cancelled', 'failed'].includes(String(task.lastView?.status ?? '')))) stopped.push(task.id);
+    }
+    return { delegations, stopped, disarmed };
   }
 
   /**
@@ -3199,7 +3327,9 @@ export class KarmaxApi {
         throw new Error(unwrapCause(e));
       }
     }
-    const { delegationId: _staleDelegationId, ...priorAuthorizationWithoutDelegation } = priorAuthorization ?? {};
+    // Authorizing it again is a fresh delegation: what revoked the last one is history.
+    const { delegationId: _staleDelegationId, revokedBy: priorRevokedBy, armedWhenWithdrawn, ...priorAuthorizationWithoutDelegation }
+      = (priorAuthorization ?? {}) as typeof priorAuthorization & { revokedBy?: RevokedBy; armedWhenWithdrawn?: boolean };
     (await this.deps.store.patchTaskParams(taskId, {
       _authorization: { ...priorAuthorizationWithoutDelegation, ...authorization, profileAttenuated,
         principal: caller.principal, credentialPolicies: policies,
@@ -3235,7 +3365,55 @@ export class KarmaxApi {
         (await requests.release(request.id, claim));
       }
     }
-    return updated;
+    if (priorRevokedBy && updated.params?.repeatable)
+      (await this.carryRunsOn(token, updated, requested, credentialGrants, credentialPolicies, options));
+    return armedWhenWithdrawn ? (await this.rearmWithdrawn(updated)) : updated;
+  }
+
+  /**
+   * Authorizing again undoes what withdrawing the task's permission did
+   * (`markDelegationWithdrawn`, `refuseWithdrawnSeries`): a series or task
+   * that was armed then is armed again, on the triggers it kept, so nobody has
+   * to re-arm a dozen automations by hand after "Sign out everywhere" — and
+   * none forgotten stops for good. One armed again since, or stripped of its
+   * triggers, is left as it is. Missed schedule occurrences are not replayed:
+   * it is armed afresh, as when first queued. A trigger that no longer
+   * validates (a dependency deleted meanwhile) leaves it an authorized draft,
+   * and the caller is told why, to fix its triggers and queue it.
+   */
+  private async rearmWithdrawn(task: TaskRecord): Promise<TaskRecord> {
+    if (task.params?.triggerState === 'armed' || !task.params?.draft || !hasActiveTriggers(task.params)) return task;
+    try {
+      return (await this.armStoredTask(task.id));
+    } catch (error) {
+      throw new ValidationError(`Authorized again, but it could not be armed again: ${error instanceof Error ? error.message : String(error)}. `
+        + 'Fix its triggers and queue it.');
+    }
+  }
+
+  /**
+   * A series authorized again carries on the runs stopped with it ("Sign out
+   * everywhere" marks them `revokedBy.series`): each is authorized again the
+   * same way, by the same caller, and one that stopped on it is retried. They
+   * were listed once, as the series (For me), so they are carried on once.
+   * A run the caller may not authorize stays stopped, with its own Authorize again.
+   */
+  private async carryRunsOn(token: string, series: TaskRecord, requested: string | AuthorizationSelection,
+    credentialGrants: string[] | undefined, credentialPolicies: VaultTaskPolicyOverrides | undefined,
+    options: { allowAttenuation?: boolean; acceptAttenuation?: boolean }): Promise<void> {
+    for (const run of (await this.deps.store.runsOf(series.id))) {
+      const revokedBy = (run.params?._authorization as { revokedBy?: RevokedBy } | undefined)?.revokedBy;
+      if (revokedBy?.series !== series.id || ['done', 'cancelled', 'failed'].includes(String(run.lastView?.status ?? ''))) continue;
+      try {
+        (await this.setTaskAuthorization(token, run.id, requested, credentialGrants, credentialPolicies,
+          { acceptAttenuation: options.acceptAttenuation, allowAttenuation: options.allowAttenuation, preserveCredentialGrants: credentialGrants === undefined }));
+        const view = (await this.deps.store.getTask(run.id))?.lastView;
+        if (view?.status === 'blocked' && isDelegationStop(view.error) && view.actions?.some((action) => action.name === SIG.retry))
+          (await this.signalTask(token, run.id, SIG.retry));
+      } catch (error) {
+        console.warn(`  • could not carry on run ${run.id} of ${series.id}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
   }
 
   /**
@@ -3645,8 +3823,8 @@ export class KarmaxApi {
   /** A series whose permission to act for its person was withdrawn (revoked,
    * or its person no longer has access) can start no run that could act: it is
    * disarmed (back to a draft, its triggers kept) and the start refused, for
-   * good — the dispatcher skips the event. Authorizing it again and re-arming
-   * it carries it on. */
+   * good — the dispatcher skips the event. Authorizing it again arms it again
+   * (`armedWhenWithdrawn`) and carries it on. */
   private async refuseWithdrawnSeries(series: TaskRecord): Promise<void> {
     const delegationId = (series.params?._authorization as { delegationId?: string } | undefined)?.delegationId;
     // (One that only lapsed was restored first, if its grant was on record.)
@@ -3655,7 +3833,8 @@ export class KarmaxApi {
     if (series.params?.triggerState === 'armed') {
       this.armer?.disarm(series.id);
       const { triggerState: _s, triggerLastFiredAt: _f, triggerPending: _p, ...rest } = series.params as Record<string, unknown>;
-      if (!rest.draft) (await this.deps.store.updateTaskParams(series.id, { ...rest, draft: true } as TaskRecord['params']));
+      const authorization = { ...(rest._authorization as Record<string, unknown> | undefined), armedWhenWithdrawn: true };
+      if (!rest.draft) (await this.deps.store.updateTaskParams(series.id, { ...rest, _authorization: authorization, draft: true } as unknown as TaskRecord['params']));
     }
     throw new EventRunRefused(withdrawal === 'no-access'
       ? `"${series.title}" can no longer act for the person who authorized it: they no longer have access here. Authorize it again to run it.`
@@ -4253,6 +4432,11 @@ export class KarmaxApi {
     // occurrence — so it fired once immediately on being re-queued. Pausing is
     // not missing: a task that was deliberately not armed has nothing to catch up.
     const { triggerState: _s, triggerLastFiredAt: _f, triggerPending: _p, ...rest } = task.params as Record<string, unknown>;
+    // Disarmed by hand: authorizing it again leaves it so (`rearmWithdrawn`).
+    if ((rest._authorization as { armedWhenWithdrawn?: boolean } | undefined)?.armedWhenWithdrawn) {
+      const { armedWhenWithdrawn: _a, ...authorization } = rest._authorization as Record<string, unknown>;
+      rest._authorization = authorization;
+    }
     (await this.deps.store.updateTaskParams(taskId, { ...rest, draft: true } as any));
     return (await this.deps.store.getTask(taskId))!;
   }

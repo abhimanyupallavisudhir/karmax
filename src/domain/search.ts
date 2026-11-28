@@ -302,7 +302,16 @@ function personFor(value: string, ctx?: EvalContext): string | undefined {
   return ctx?.people?.get(v.toLowerCase());
 }
 const ownDraft = (t: SearchTask, userId: string): boolean =>
-  !!t.params?.draft && !awaitingApproval(t) && !restingAvatar(t) && !projectsCeoDraft(t) && t.createdBy?.kind === 'user' && t.createdBy.userId === userId;
+  !!t.params?.draft && !awaitingApproval(t) && !restingAvatar(t) && !projectsCeoDraft(t)
+  && (t.createdBy?.kind === 'user' && t.createdBy.userId === userId || stoppedAutomationOf(t) === userId);
+/** The person whose "Sign out everywhere" disarmed this series or trigger
+ * (`_authorization.revokedBy.signedOut`): theirs to authorize again, whoever
+ * created it, so it is in their For me like a draft of their own — once. */
+const stoppedAutomationOf = (t: SearchTask): string | undefined => {
+  const signedOut = (t.params?._authorization as { revokedBy?: { signedOut?: unknown } } | undefined)?.revokedBy?.signedOut;
+  return typeof signedOut === 'string' && signedOut.startsWith('user:') && (t.params?.repeatable || normalizeTriggers(t.params).length)
+    ? signedOut.slice(5) : undefined;
+};
 /** Why `t` needs `userId`: the kinds of the live asks routed to them (matched on
  *  the attempt or its logical task), plus `draft` for their own draft. */
 function attentionReasons(t: SearchTask, userId: string, ctx?: EvalContext): string[] {

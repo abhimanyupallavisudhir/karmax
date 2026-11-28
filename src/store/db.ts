@@ -13,6 +13,7 @@ import { ConflictError, ValidationError } from '../platform/errors.js';
 import { utf8Tail } from '../util/utf8-tail.js';
 import * as __asyncCollections from '../util/async-collections.js';
 import { DELEGATION_NO_EXPIRY } from '../domain/delegation-expiry.js';
+import { isDelegationWithdrawal } from '../domain/escalation.js';
 import { humanAudience, reviewAudience, runAudience, runAudienceAsync } from './task-audience.js';
 import { credentialIds, taskSelectionTimes, decayVaultUsage, type VaultSelectionUsage, type VaultUsage } from '../util/vault-usage.js';
 import { assertAccountNameAllowed, canonicalAccountName } from '../domain/account-names.js';
@@ -144,6 +145,9 @@ function foreignRows(rows: any[]): { seqs: number[]; events: Array<KarmaxEvent &
 }
 
 export type CollaborationRequestStatus = 'pending' | 'completed' | 'failed';
+
+/** Where a person's delegations are looked for (`Store.revokePersonDelegations`). */
+export type PersonDelegationScope = { organizationId?: string; projectId?: string } | 'everywhere';
 
 export interface CollaborationRequest {
   id: string;
@@ -6271,6 +6275,14 @@ export class Store {
       (await this.deleteInbox(`taskId=? AND kind IN (${stale.join(', ')})`, [task.id]));
     }
 
+    // A run stopped with its series ("Sign out everywhere", `revokedBy.series`)
+    // asks nothing of its own: its series stands for it, so For me lists it once
+    // and authorizing the series again carries the run on (KarmaxApi.carryRunsOn).
+    if (ev.type === 'view.updated' && stoppedWithItsSeries(task)) {
+      (await this.deleteInbox("taskId=? AND kind IN ('escalated', 'review-requested')", [task.id]));
+      return;
+    }
+
     // ── Classify: what is this event asking of whom ─────────────────────────
     let kind: InboxItem['kind'] | undefined;
     let actionable = false;
@@ -6461,6 +6473,8 @@ export class Store {
     const task = (await this.getTaskShallow(taskId));
     const project = task && (await this.getProject(task.projectId));
     if (!task || !project?.organizationId) return;
+    // A run stopped with its series asks nothing of its own (materializeInbox).
+    if (stoppedWithItsSeries(task)) return;
     const kind: InboxItem['kind'] = state.stage === 'review' ? 'review-requested' : 'escalated';
     const createdAt = at ?? (Number(state.updatedAt) || Date.now());
     for (const userId of new Set(await this.escalationAudience(task))) {
@@ -11298,26 +11312,73 @@ export class Store {
    * revoking makes it durable, so their access coming back later does not
    * restart tasks they had stopped acting for. Elsewhere theirs stand.
    */
-  async revokePersonDelegations(userId: string, where: { organizationId?: string; projectId?: string }): Promise<number> {
+  async revokePersonDelegations(userId: string, where: PersonDelegationScope): Promise<number> {
     return this.db.transaction(async () => {
     const update = this.db.prepare('UPDATE human_delegations SET revokedAt=? WHERE id=? AND revokedAt IS NULL');
     const gone = new Map<string, Record<string, unknown>>();
+    for (const { id, record } of (await this.personDelegationRows(userId, where)))
+      if (Number((await update.run(Date.now(), id)).changes)) gone.set(id, record);
+    (await this.handDerivedDelegationsUp(gone));
+    return gone.size;
+    });
+  }
+
+  /** The live delegations `userId` issued (each task acting for them, its
+   * agents', its runs' and sub-tasks') whose task is `where`: an organization,
+   * a project, or `everywhere` ("Sign out everywhere"). */
+  async livePersonDelegations(userId: string, where: PersonDelegationScope): Promise<Array<{ id: string; taskId?: string }>> {
+    return (await this.personDelegationRows(userId, where))
+      .map(({ id, record }) => ({ id, ...(typeof record.taskId === 'string' ? { taskId: record.taskId } : {}) }));
+  }
+
+  private async personDelegationRows(userId: string, where: PersonDelegationScope): Promise<Array<{ id: string; record: Record<string, unknown> }>> {
+    const out: Array<{ id: string; record: Record<string, unknown> }> = [];
     for (const row of (await this.db.prepare(`SELECT id, json FROM human_delegations WHERE revokedAt IS NULL
       AND json_extract(json, '$.humanUserId')=?`).all(userId)) as Array<{ id: string; json: string }>) {
       try {
         const record = JSON.parse(row.json) as Record<string, unknown>;
+        if (where === 'everywhere') { out.push({ id: String(row.id), record }); continue; }
         const task = typeof record.taskId === 'string'
           ? (await this.db.prepare('SELECT projectId FROM tasks WHERE id=?').get(record.taskId)) as { projectId: string } | undefined : undefined;
         const projectId = task?.projectId ?? (typeof record.projectId === 'string' ? record.projectId : undefined);
         const organizationId = projectId ? (await this.getProject(projectId))?.organizationId : record.organizationId;
         const there = (where.projectId && projectId === where.projectId)
           || (where.organizationId && (organizationId === where.organizationId || record.organizationId === where.organizationId));
-        if (there && Number((await update.run(Date.now(), row.id)).changes)) gone.set(String(row.id), record);
+        if (there) out.push({ id: String(row.id), record });
       } catch { /* malformed historical state is unusable, but must not block revocation */ }
     }
-    (await this.handDerivedDelegationsUp(gone));
-    return gone.size;
+    return out;
+  }
+
+  /**
+   * Every API token that acts as `userId` stops working ("Sign out
+   * everywhere"): the tokens their sessions, CLI logins and apps were given
+   * (principal `user:<id>`), and the ones minted for tasks acting for them
+   * (`humanSubject`). With `organizationId` (an organization's administrator)
+   * only those scoped to that organization: a token of theirs that reaches
+   * elsewhere, a session's included, is not the organization's to end.
+   * Returns how many were live.
+   */
+  async revokeUserScopedTokens(userId: string, organizationId?: string): Promise<number> {
+    return this.db.transaction(async () => {
+      const now = Date.now();
+      const own = 'UPDATE scoped_tokens SET revokedAt=? WHERE principal=? AND revokedAt IS NULL';
+      let revoked = Number((await (organizationId
+        ? this.db.prepare(`${own} AND organizationId=?`).run(now, `user:${userId}`, organizationId)
+        : this.db.prepare(own).run(now, `user:${userId}`))).changes);
+      const acting = `UPDATE scoped_tokens SET revokedAt=? WHERE revokedAt IS NULL
+        AND (json_extract(json, '$.humanSubject.userId')=? OR json_extract(json, '$.actor.userId')=?)`;
+      revoked += Number((await (organizationId
+        ? this.db.prepare(`${acting} AND organizationId=?`).run(now, userId, userId, organizationId)
+        : this.db.prepare(acting).run(now, userId, userId))).changes);
+      return revoked;
     });
+  }
+
+  /** A person's push devices are forgotten (web, phone, desktop): a device
+   * signed out everywhere receives no more of their notifications. */
+  async deletePushSubscriptionsOf(userId: string): Promise<number> {
+    return Number((await this.db.prepare('DELETE FROM push_subscriptions WHERE userId=?').run(userId)).changes);
   }
 
   /** The tasks that hold a human delegation and may act again: open ones,
@@ -11955,6 +12016,13 @@ function redactWorldHandle(value: string): Record<string, unknown> {
       generation: handle.generation, runnerPoolId: handle.runnerPoolId, environmentDigest: handle.environmentDigest,
       checkpointId: handle.checkpointId };
   } catch { return { redacted: true }; }
+}
+
+/** A run that "Sign out everywhere" stopped together with its series
+ * (`_authorization.revokedBy.series`), blocked on it: its series stands for it. */
+function stoppedWithItsSeries(task: TaskRecord): boolean {
+  return !!(task.params?._authorization as { revokedBy?: { series?: string } } | undefined)?.revokedBy?.series
+    && isDelegationWithdrawal(task.lastView?.error);
 }
 
 function jsonOrNull(value: unknown): string | null {

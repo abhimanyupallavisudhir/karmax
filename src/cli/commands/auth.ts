@@ -3,7 +3,7 @@ import os from 'node:os';
 import process from 'node:process';
 import { Api, CLI_CLIENT_ID, HttpError, tokenCredential } from '../api.js';
 import { Credentials } from '../config.js';
-import { CliError, EXIT, interactive, table, type Output } from '../util.js';
+import { CliError, EXIT, confirm, interactive, table, type Output } from '../util.js';
 
 interface DeviceCode { device_code: string; user_code: string; verification_uri: string; verification_uri_complete?: string;
   expires_in: number; interval?: number }
@@ -56,6 +56,27 @@ export async function logout(server: string, out: Output) {
       body: new URLSearchParams({ token, client_id: credential.clientId ?? CLI_CLIENT_ID }) }).catch(() => undefined);
   credentials.remove(server);
   out.result({ server, signedIn: false }, `Signed out of ${server}.`);
+}
+
+/**
+ * `tavya logout --everywhere`: end every session and sign-in of yours, on
+ * every device, and stop every task acting for you (wiki
+ * features/sign-out-everywhere). Says what stops and asks first, unless --yes.
+ */
+export async function logoutEverywhere(api: Api, out: Output, options: { yes: boolean }) {
+  const preview = await api.get<{ sessions: number; apps: number; total: number;
+    stopping: Array<{ num?: number; title: string; kind: string; inside?: number }> }>('/api/user/sign-out-everywhere');
+  const lines = preview.stopping.slice(0, 20).map((item) => `  ${item.num ? `#${item.num} ` : ''}${item.title}${item.kind === 'task' ? '' : ` (${item.kind})`}${item.inside ? ` +${item.inside}` : ''}`);
+  process.stderr.write(`Ends ${preview.sessions} session${preview.sessions === 1 ? '' : 's'} and ${preview.apps} app sign-in${preview.apps === 1 ? '' : 's'} (this one too)`
+    + ` and stops ${preview.total} task${preview.total === 1 ? '' : 's'} acting for you${lines.length ? ':' : '.'}\n${lines.join('\n')}${lines.length ? '\n' : ''}`
+    + `${preview.stopping.length > 20 ? `  … and ${preview.stopping.length - 20} more\n` : ''}`);
+  if (!options.yes) {
+    if (!interactive()) throw new CliError('pass --yes to sign out everywhere without a terminal', EXIT.usage);
+    if (!(await confirm('Sign out everywhere?'))) return out.result({ signedOut: false }, 'Nothing changed.');
+  }
+  const result = await api.post<{ stopped: string[] }>('/api/user/sign-out-everywhere', {});
+  new Credentials().remove(api.server);
+  out.result(result, `Signed out everywhere. ${result.stopped.length} task${result.stopped.length === 1 ? '' : 's'} stopped; sign in again and authorize again what you want to keep.`);
 }
 
 export interface Me { id?: string; name?: string; email?: string }

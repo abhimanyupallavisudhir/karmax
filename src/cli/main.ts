@@ -5,7 +5,7 @@ import { Credentials } from './config.js';
 import { parseRef, type Target } from './refs.js';
 import { CliError, EXIT, interactive, output, readStdin, type Output } from './util.js';
 import { Workspace } from './workspace.js';
-import { login, logout, token, whoami } from './commands/auth.js';
+import { login, logout, logoutEverywhere, token, whoami } from './commands/auth.js';
 import { clone, diff, pull, push, status } from './commands/sync.js';
 import { env, run, secrets, setup } from './commands/env.js';
 import { attach, openUrl, projects, projectUrl, resolveTask, resume, task, taskUrl, todo } from './commands/tasks.js';
@@ -66,6 +66,7 @@ Account
   projects [--organization <org>]        Projects you can open
   open [<org>/<project>[#<task>]]        Open the workspace's project or task in the browser
   login [--url <server>] | logout | whoami
+  logout --everywhere [--yes]            End every session and sign-in of yours, and stop the tasks acting for you
   token create|list|revoke               Tokens for CI and scripts (--level, --project, --expires <days>)
   api <METHOD> <path> [-d <json>|@file]  Any API call (--list prints the catalog)
   git-credential                         Git credential helper (organizations that allow it)
@@ -85,7 +86,7 @@ const OPTIONS = {
   data: { type: 'string', short: 'd', multiple: true }, list: { type: 'boolean' }, yes: { type: 'boolean', short: 'y' }, port: { type: 'string' },
   cwd: { type: 'string' }, 'git-via-tavya': { type: 'boolean' }, secret: { type: 'string', multiple: true },
   skip: { type: 'string', multiple: true }, github: { type: 'string' }, 'dry-run': { type: 'boolean' }, repository: { type: 'string' },
-  key: { type: 'string' }, subject: { type: 'string' }, template: { type: 'string' }, you: { type: 'boolean' },
+  key: { type: 'string' }, subject: { type: 'string' }, template: { type: 'string' }, everywhere: { type: 'boolean' }, you: { type: 'boolean' },
   computer: { type: 'string' }, cpu: { type: 'string' }, memory: { type: 'string' }, disk: { type: 'string' }, region: { type: 'string' }, network: { type: 'string' },
 } as const;
 
@@ -120,7 +121,10 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
 
   switch (command) {
     case 'login': await login(server, out, { ...(flags.name ? { name: flags.name } : {}), browser: flags.browser !== false }); return 0;
-    case 'logout': await logout(server, out); return 0;
+    case 'logout':
+      if (flags.everywhere) await logoutEverywhere(await api(), out, { yes: Boolean(flags.yes) });
+      else await logout(server, out);
+      return 0;
     case 'whoami': await whoami(await api(), out); return 0;
     case 'token': case 'tokens': await token(await api(), args, out, flags); return 0;
     case 'clone':
