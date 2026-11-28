@@ -39,7 +39,7 @@ struct NewTaskIntent: AppIntent {
 @available(iOS 16.0, *)
 struct ForMeIntent: AppIntent {
     static let title: LocalizedStringResource = "What's for me"
-    static let description: IntentDescription? = IntentDescription("How many tasks wait on you in tavya, and the first of them.")
+    static let description: IntentDescription? = IntentDescription("How many things wait on you in tavya, and the first of them.")
     static let openAppWhenRun = false
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
@@ -80,18 +80,27 @@ enum TavyaAsk {
         return (answer["reply"] as? String).flatMap { $0.isEmpty ? nil : $0 }
     }
 
+    /// For me as the console counts it: each ask is one thing (a task asking three things is three),
+    /// named by what to do; a row without an ask (a mention, a draft) by its task.
     static func forMe() async throws -> (Int, [String]) {
         let organization = try await organizationId()
         let query = "for:me -is:archived".addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
+        let counted = try await TavyaServer.shared.get("/api/organizations/\(escaped(organization))/search?q=\(query)&countBy=project")
         let list = try await TavyaServer.shared.get("/api/organizations/\(escaped(organization))/search?q=\(query)&limit=3")
         let tasks = (list["tasks"] as? [[String: Any]]) ?? []
-        let total = (list["total"] as? Int) ?? tasks.count
-        return (total, tasks.compactMap { $0["title"] as? String }.filter { !$0.isEmpty })
+        let asks = (list["asks"] as? [String: [[String: Any]]]) ?? [:]
+        let titles = tasks.flatMap { task -> [String] in
+            let id = task["id"] as? String ?? ""
+            let own = (asks[id] ?? []).compactMap { $0["title"] as? String }
+            return own.isEmpty ? [task["title"] as? String ?? ""] : own
+        }.filter { !$0.isEmpty }
+        let total = (counted["total"] as? Int) ?? titles.count
+        return (total, Array(titles.prefix(3)))
     }
 
     static func forMeSentence(total: Int, titles: [String]) -> String {
         if total == 0 { return "Nothing is waiting on you." }
-        let count = total == 1 ? "One task is waiting on you" : "\(total) tasks are waiting on you"
+        let count = total == 1 ? "One thing is waiting on you" : "\(total) things are waiting on you"
         guard !titles.isEmpty else { return "\(count)." }
         let named = titles.count == 1 ? titles[0] : titles.dropLast().joined(separator: ", ") + " and " + titles.last!
         return total > titles.count ? "\(count), first: \(named)." : "\(count): \(named)."

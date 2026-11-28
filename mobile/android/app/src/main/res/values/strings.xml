@@ -12,7 +12,7 @@
     <string name="widget_sign_in">Sign in</string>
     <string name="widget_ask_by_voice">Ask by voice</string>
     <plurals name="widget_for_me_count">
-        <item quantity="one">%d task for you</item>
-        <item quantity="other">%d tasks for you</item>
+        <item quantity="one">%d thing for you</item>
+        <item quantity="other">%d things for you</item>
     </plurals>
 </resources>
