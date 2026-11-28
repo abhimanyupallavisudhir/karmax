@@ -546,6 +546,10 @@ function withCoordinator(input: TaskInput, params: Record<string, unknown>): voi
   input.project = { ...input.project, multiPr: true };
 }
 
+/** How recently a task must have stopped on a lapsed delegation for boot to
+ * retry it once the delegation is restored (`repairLapsedDelegations`). */
+export const LAPSE_RETRY_WINDOW_MS = 7 * 24 * 3600_000;
+
 export class KarmaxApi {
   private remoteWikiReadCache?: RemoteWikiSnapshots;
   private get remoteWikiReads(): RemoteWikiSnapshots {
@@ -2579,33 +2583,62 @@ export class KarmaxApi {
    * in it; otherwise an administrator's draft is a privilege-escalation template.
    */
   /**
+   * Whether `token`'s holder may stop `task` acting for its person
+   * (`revokeTaskDelegation`): that person themselves, signed in, or someone who
+   * may already manage the task — `task:edit` in its project (a maintainer, an
+   * admin, or a developer on a task of their own through `task:manage-own`).
+   * Merely being able to create tasks there is not enough: that would let any
+   * member quietly stop someone else's automations.
+   */
+  private async mayRevokeTaskDelegation(token: string, task: TaskRecord): Promise<ScopedToken | undefined> {
+    const caller = (await this.deps.tokens.verify(token));
+    if (!caller) return undefined;
+    const person = (task.params?._authorization as { principal?: string } | undefined)?.principal;
+    const own = !!caller.humanSubject && caller.humanSubject.presence === 'interactive' && person === `user:${caller.humanSubject.userId}`;
+    const scope = { projectId: task.projectId, taskId: task.id };
+    return (await this.deps.tokens.check(token, own ? 'task:read' : 'task:edit', scope)).ok ? caller : undefined;
+  }
+
+  /** GET /api/tasks/:id/delegation: whether the task acts for a person now,
+   * and whether the caller may revoke that (the console shows Revoke only then). */
+  async taskDelegationState(token: string, taskId: string): Promise<{ active: boolean; revocable: boolean }> {
+    const task = (await this.deps.store.getTask(taskId));
+    if (!task) throw new NotFoundError(`no task ${taskId}`);
+    (await this.require(token, 'get_task', { projectId: task.projectId, taskId }));
+    const stored = task.params?._authorization as { delegationId?: string; revokedBy?: unknown } | undefined;
+    const active = !!stored?.delegationId && !stored.revokedBy
+      && !(await this.deps.tokens.withdrawal(stored.delegationId).then((w) => w === 'revoked', () => false));
+    return { active, revocable: active && !!(await this.mayRevokeTaskDelegation(token, task)) };
+  }
+
+  /**
    * Stop a task acting for its person, by hand (DELETE /api/tasks/:id/delegation):
    * its permission to act for the person who authorized it — its own and each
-   * agent's — is revoked, for good. That person may do it, and so may anyone
-   * who may change the task's authorization. A series or a task waiting for
-   * its trigger is disarmed too (back to a draft), so nothing starts runs that
-   * could not act; a started task stops at its next turn, saying so. Someone
+   * agent's — is revoked, for good (`mayRevokeTaskDelegation` says who may). A
+   * series or a task waiting for its trigger is disarmed too (back to a draft),
+   * so nothing starts runs that could not act; a started task stops at its next
+   * turn, naming who revoked it. Who did is kept in the audit log and on the
+   * task (`_authorization.revokedBy`, shown on its Authorization row). Someone
    * who may work in the project carries it on by authorizing it again, as
-   * themselves (`setTaskAuthorization`, a fresh delegation).
+   * themselves (`setTaskAuthorization`, a fresh delegation, which clears it).
    */
   async revokeTaskDelegation(token: string, taskId: string): Promise<{ revoked: number; disarmed: boolean }> {
     const task = (await this.deps.store.getTask(taskId));
-    const caller = (await this.deps.tokens.verify(token));
-    if (!task || !caller) throw new NotFoundError(`no task ${taskId}`);
-    const person = (task.params?._authorization as { principal?: string } | undefined)?.principal;
-    const own = !!caller.humanSubject && caller.humanSubject.presence === 'interactive' && person === `user:${caller.humanSubject.userId}`;
-    if (!own) (await this.require(token, 'create_task', { projectId: task.projectId, taskId }));
-    else (await this.require(token, 'get_task', { projectId: task.projectId, taskId }));
+    if (!task) throw new NotFoundError(`no task ${taskId}`);
+    (await this.require(token, 'get_task', { projectId: task.projectId, taskId }));
+    const caller = (await this.mayRevokeTaskDelegation(token, task));
+    if (!caller) throw new CapabilityError('only the person this task acts for, or someone who may edit it (task:edit), can revoke its authorization');
     const revoked = (await this.deps.tokens.revokeTaskDelegation(taskId));
+    // Who, not their name: the name is read when shown, so it stays current.
+    const by = { principal: caller.principal, at: Date.now() };
     const armed = task.params?.triggerState === 'armed';
-    if (armed) {
-      this.armer?.disarm(taskId);
-      const { triggerState: _s, triggerLastFiredAt: _f, triggerPending: _p, ...rest } = task.params as Record<string, unknown>;
-      (await this.deps.store.updateTaskParams(taskId, { ...rest, draft: true } as TaskRecord['params']));
-    }
+    const { triggerState: _s, triggerLastFiredAt: _f, triggerPending: _p, ...rest } = task.params as Record<string, unknown>;
+    const authorization = { ...(task.params?._authorization as Record<string, unknown> | undefined), revokedBy: by };
+    if (armed) this.armer?.disarm(taskId);
+    (await this.deps.store.updateTaskParams(taskId, { ...(armed ? { ...rest, draft: true } : task.params), _authorization: authorization } as TaskRecord['params']));
     (await this.deps.store.appendAudit({ principalId: caller.principal, action: 'task.delegation.revoked', scopeKey: `project:${task.projectId}`,
-      detail: { taskId, revoked, disarmed: armed } }));
-    const event = { taskId, type: 'delegation.revoked', ts: Date.now(), payload: { by: caller.principal, revoked, disarmed: armed } };
+      detail: { taskId, revoked, disarmed: armed, by: by.principal } }));
+    const event = { taskId, type: 'delegation.revoked', ts: by.at, payload: { by: by.principal, revoked, disarmed: armed } };
     const seq = (await this.deps.store.appendEventIfTaskExists(event));
     if (seq !== undefined) this.deps.bus?.emit({ ...event, seq });
     return { revoked, disarmed: armed };
@@ -2616,11 +2649,15 @@ export class KarmaxApi {
    * its person lapsed only by the old 30-day clock (deleted by the retention
    * sweep before tombstones, or kept as an expired tombstone) gets it re-made
    * from its recorded grant while that person still acts there
-   * (`restoreLapsedDelegations`), and a task that stopped on it — #1078, #1080 —
-   * is retried, with nobody having to act. Returns the tasks restored and retried.
+   * (`restoreLapsedDelegations`). A task that the lapse stopped is retried only
+   * if it stopped within `LAPSE_RETRY_WINDOW_MS` (#1078, #1080): an older one
+   * answers an event long stale, and restarting it unwatched could act on
+   * outdated state, so it keeps its restored delegation and waits — its
+   * person's Retry now just works. Returns the tasks restored, retried and
+   * held (stopped on the lapse, but too long ago to retry by themselves).
    */
-  async repairLapsedDelegations(): Promise<{ restored: string[]; retried: string[] }> {
-    const restored: string[] = [], retried: string[] = [];
+  async repairLapsedDelegations(now = Date.now()): Promise<{ restored: string[]; retried: string[]; held: string[] }> {
+    const restored: string[] = [], retried: string[] = [], held: string[] = [];
     const system = (await this.deps.tokens.mintPrincipal('system:delegations', ['*'], undefined, 10 * 60_000)).token;
     try {
       for (const candidate of (await this.deps.store.tasksWithDelegations())) {
@@ -2630,13 +2667,15 @@ export class KarmaxApi {
         restored.push(task.id);
         if (task.lastView?.status !== 'blocked' || !isDelegationStop(task.lastView.error)
           || !task.lastView.actions?.some((action) => action.name === SIG.retry)) continue;
+        // When it stopped: its list state last changed then (blocked on the stop).
+        if (!task.statusChangedAt || now - task.statusChangedAt > LAPSE_RETRY_WINDOW_MS) { held.push(task.id); continue; }
         try { await this.signalTask(system, task.id, SIG.retry); retried.push(task.id); }
         catch (error) { console.warn(`  • could not retry ${task.id} after restoring its delegation: ${error instanceof Error ? error.message : String(error)}`); }
       }
     } finally {
       await this.deps.tokens.revoke(system);
     }
-    return { restored, retried };
+    return { restored, retried, held };
   }
 
   private async assertStoredGrantQueueable(token: string, caller: ScopedToken, task: TaskRecord): Promise<void> {

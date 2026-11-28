@@ -52,14 +52,14 @@ export interface HumanDelegation {
  * mints (platform/delegation-restore.ts), never reported as this.
  */
 export class HumanDelegationWithdrawn extends Error {
-  constructor(readonly delegationId: string, readonly reason: DelegationWithdrawal = 'revoked') {
+  constructor(readonly delegationId: string, readonly reason: DelegationWithdrawal = 'revoked', readonly revokedBy?: string) {
     super(reason === 'no-access'
       ? 'This task can no longer act for the person who authorized it: they no longer have access here. '
         + 'Someone who may work in this project can authorize it again (Parameters → Authorization) to continue.'
       : reason === 'unrecorded'
         ? 'This task\'s permission to act for the person who authorized it is no longer on record. '
           + 'Someone who may work in this project can authorize it again (Parameters → Authorization) to continue.'
-        : 'This task\'s permission to act for the person who authorized it was withdrawn. '
+        : `This task's permission to act for the person who authorized it was ${revokedBy ? `revoked by ${revokedBy}` : 'withdrawn'}. `
           + 'Someone who may work in this project can authorize it again (Parameters → Authorization) to continue.');
     this.name = 'HumanDelegationWithdrawn';
   }
@@ -261,6 +261,15 @@ export class TokenAuthority {
    * expiry. Only a `lapsed` one is restored from its task's recorded grant.
    * Undefined when every link holds, so that what fails is a scope or identity
    * the chain does not allow. */
+  /** Who revoked `taskId`'s permission by hand (`_authorization.revokedBy`),
+   * named as people see them now; undefined when it was not revoked by hand. */
+  private async revokedByName(taskId: string | undefined): Promise<string | undefined> {
+    if (!this.store || !taskId || taskId === '*') return undefined;
+    const by = ((await this.store.getTask(taskId))?.params?._authorization as { revokedBy?: { principal?: string } } | undefined)?.revokedBy?.principal;
+    if (!by?.startsWith('user:')) return by ? 'an agent' : undefined;
+    return (await this.store.userDisplayName(by.slice(5))) ?? 'someone';
+  }
+
   async withdrawal(id: string): Promise<DelegationWithdrawal | 'lapsed' | undefined> {
     const seen = new Set<string>();
     let lapsed = false;
@@ -411,7 +420,8 @@ export class TokenAuthority {
     const delegation = delegationId ? (await this.delegation(delegationId)) : undefined;
     if (delegationId && (!delegation || delegation.taskId !== args.taskId)) {
       const withdrawal = delegation ? undefined : (await this.withdrawal(delegationId));
-      if (withdrawal) throw new HumanDelegationWithdrawn(delegationId, withdrawal === 'lapsed' ? 'unrecorded' : withdrawal);
+      if (withdrawal) throw new HumanDelegationWithdrawn(delegationId, withdrawal === 'lapsed' ? 'unrecorded' : withdrawal,
+        withdrawal === 'revoked' ? (await this.revokedByName(args.taskId)) : undefined);
       throw new Error('invalid or task-mismatched human delegation');
     }
     if (delegation) this.assertScopeWithin(delegation, args);

@@ -188,7 +188,7 @@ export const PLATFORM_API_CATALOG = {
     'PUT /api/tasks/:taskId/tags|priority', 'POST /api/tasks/:taskId/tag|archive|signal|target',
     'POST /api/tasks/:taskId/escalate (body {audience, message}; pauses at the current stage and notifies the selected principals)',
     'POST /api/tasks/:taskId/cancel-trigger|run-now|run-again',
-    'DELETE /api/tasks/:taskId/delegation (stop the task acting for the person who authorized it, for good: revokes its and its agents\' delegations; a series or armed task is disarmed to a draft. The person themselves, or anyone with task:create there. To carry it on, PATCH /api/tasks/:taskId/authorization as yourself; returns {revoked, disarmed})', 'GET /api/tasks/:taskId/runs|widgets',
+    'GET|DELETE /api/tasks/:taskId/delegation (GET → {active, revocable}: whether the task acts for a person now, and whether you may revoke it. DELETE stops the task acting for the person who authorized it, for good: revokes its and its agents\' delegations; a series or armed task is disarmed to a draft; who revoked is audited and kept on the task as _authorization.revokedBy {principal, at}. Only the person themselves, or someone with task:edit on the task (a maintainer or admin there, or a developer on their own task). To carry it on, PATCH /api/tasks/:taskId/authorization as yourself; returns {revoked, disarmed})', 'GET /api/tasks/:taskId/runs|widgets',
     'GET /api/tasks/:taskId/checkout', 'POST /api/tasks/:taskId/materialize-local', 'POST /api/tasks/:taskId/open-command',
     'POST /api/tasks/:taskId/file-checkout',
     'POST /api/tasks/:taskId/terminal-ticket', 'POST /api/tasks/:taskId/refresh-from-github',

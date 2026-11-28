@@ -52,7 +52,7 @@ export function isCapacityEscalation(error: string | undefined): boolean {
  * stop by hand — never a defect of tavya's, so it is not reported as an error.
  * One whose grant is "no longer on record" still is: a delegation that only
  * lapsed by the old clock should have been restored (platform/delegation-restore.ts). */
-export const DELEGATION_WITHDRAWN = /can no longer act for the person who authorized it|permission to act for the person who authorized it was withdrawn/;
+export const DELEGATION_WITHDRAWN = /can no longer act for the person who authorized it|permission to act for the person who authorized it was (?:withdrawn|revoked by )/;
 
 export function isDelegationWithdrawal(error: string | undefined): boolean {
   return typeof error === 'string' && DELEGATION_WITHDRAWN.test(error);

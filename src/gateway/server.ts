@@ -6862,6 +6862,9 @@ export class Gateway {
       if (delegationMatch && method === 'DELETE') {
         return this.json(res, 200, await api.revokeTaskDelegation(token, delegationMatch[1]!));
       }
+      if (delegationMatch && method === 'GET') {
+        return this.json(res, 200, await api.taskDelegationState(token, delegationMatch[1]!));
+      }
       const runsMatch = p.match(/^\/api\/tasks\/([^/]+)\/runs$/);
       if (runsMatch && method === 'GET') {
         return this.json(res, 200, (await store.runsOf(runsMatch[1]!)));

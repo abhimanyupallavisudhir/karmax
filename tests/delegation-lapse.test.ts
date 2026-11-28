@@ -111,14 +111,22 @@ describe.each(storeBackends)('a task\'s human delegation ($name)', ({ open }) =>
     const expired = await authorized(waiting);
     await store.db.prepare('UPDATE human_delegations SET json=?, expiresAt=? WHERE id=?').run('{}', Date.parse('2026-11-01'), expired.id);
 
+    // Stopped on the lapse over a week ago: its event is stale, so it is restored but left for its person's Retry.
+    const stale = await task('Repair GitHub workflow Deploy', { runOf: series.id, _githubAccountId: '42',
+      _authorization: (await store.getTask(series.id))!.params._authorization });
+    await blocked(stale.id, 'Activity task failed → This task\'s permission to act for the person who authorized it has lapsed. '
+      + 'It is renewed when that person presses Retry or sends the task a message.');
+    await store.db.prepare('UPDATE tasks SET statusChangedAt=? WHERE id=?').run(Date.now() - 8 * 24 * 3600_000, stale.id);
+
     const repaired = await api.repairLapsedDelegations();
 
-    expect(repaired.restored.sort()).toEqual([series.id, stranded.id, waiting.id].sort());
+    expect(repaired.restored.sort()).toEqual([series.id, stranded.id, stale.id, waiting.id].sort());
     expect(repaired.retried).toEqual([stranded.id]);
+    expect(repaired.held).toEqual([stale.id]);
     expect(signals).toEqual([{ taskId: stranded.id, name: 'retry' }]);
-    for (const id of [stranded.id, waiting.id]) expect((await turn(id, await delegationOf(id))).record.humanSubject?.userId).toBe('alice');
+    for (const id of [stranded.id, stale.id, waiting.id]) expect((await turn(id, await delegationOf(id))).record.humanSubject?.userId).toBe('alice');
     // Idempotent: nothing more to do at the next boot.
-    expect(await api.repairLapsedDelegations()).toEqual({ restored: [], retried: [] });
+    expect(await api.repairLapsedDelegations()).toEqual({ restored: [], retried: [], held: [] });
   });
 
   it('never re-makes one that was withdrawn, whose person lost access, or whose grant was not recorded', async () => {
@@ -209,27 +217,45 @@ describe.each(storeBackends)('a task\'s human delegation ($name)', ({ open }) =>
     expect((await api.repairLapsedDelegations()).restored).toEqual([]);
   });
 
-  it('can be stopped by hand by its person or by someone who may authorize the task, and a series is disarmed', async () => {
+  it('can be stopped by hand by its person or by someone who may edit the task, who is recorded, and a series is disarmed', async () => {
     await store.setOrganizationMembership(organizationId, 'carol', 'member');
+    store.connectUserNames(() => [{ id: 'alice', name: 'Alice' }, { id: 'bob', name: 'Bob' }]);
     const series = await task('Nightly report', { repeatable: true, triggerState: 'armed', triggers: [{ kind: 'schedule', cron: '0 3 * * *' }] });
     const delegation = await authorized(series);
-    await expect(api.revokeTaskDelegation(await person('carol', ['task:read']), series.id)).rejects.toThrow();
+    // Being able to create tasks there is not enough to stop someone else's automation.
+    for (const caps of [['task:read'], ['task:read', 'task:create', 'task:signal'], ['task:read', 'task:create', 'task:manage-own']]) {
+      expect(await api.taskDelegationState(await person('carol', caps), series.id)).toEqual({ active: true, revocable: false });
+      await expect(api.revokeTaskDelegation(await person('carol', caps), series.id)).rejects.toThrow(/task:edit/);
+    }
     expect((await store.humanDelegationRow(delegation.id))?.revokedAt).toBeUndefined();
 
-    expect(await api.revokeTaskDelegation(await person('alice'), series.id)).toEqual({ revoked: 1, disarmed: true });
+    // Its person may, with nothing more than reading it.
+    expect(await api.taskDelegationState(await person('alice', ['task:read']), series.id)).toEqual({ active: true, revocable: true });
+    expect(await api.revokeTaskDelegation(await person('alice', ['task:read']), series.id)).toEqual({ revoked: 1, disarmed: true });
     const after = (await store.getTask(series.id))!;
     expect(after.params.draft).toBe(true);
     expect(after.params.triggerState).toBeUndefined();
+    expect(after.params._authorization).toMatchObject({ principal: 'user:alice', revokedBy: { principal: 'user:alice' } });
     expect((await store.humanDelegationRow(delegation.id))?.revokedAt).toBeDefined();
+    expect(await api.taskDelegationState(await person('alice', ['task:read']), series.id)).toEqual({ active: false, revocable: false });
+    const [audit] = await store.auditRecentByActionPrefix('task.delegation.revoked');
+    expect(audit).toMatchObject({ principalId: 'user:alice', detail: { taskId: series.id, by: 'user:alice', disarmed: true } });
     // Nothing starts from it until someone authorizes it again.
     const dispatcher = (await tokens.mintPrincipal('system:triggers', ['*'])).token;
     await expect(api.fireTriggeredTask(dispatcher, series.id, 'clone')).rejects.toThrow(EventRunRefused);
 
-    // An administrator stops another person's task.
+    // Someone who may edit the task (a maintainer or admin there) stops another person's, and the task says who.
     const other = await task('Alice\'s other');
     await authorized(other);
-    expect((await api.revokeTaskDelegation(await person('bob', ['task:read', 'task:create']), other.id)).revoked).toBe(1);
-    await expect(turn(other.id, await delegationOf(other.id))).rejects.toThrow(/was withdrawn/);
+    expect(await api.taskDelegationState(await person('bob', ['task:read', 'task:edit']), other.id)).toEqual({ active: true, revocable: true });
+    expect((await api.revokeTaskDelegation(await person('bob', ['task:read', 'task:edit']), other.id)).revoked).toBe(1);
+    await expect(turn(other.id, await delegationOf(other.id))).rejects.toThrow(/was revoked by Bob\./);
+
+    // A developer may on a task of their own (task:manage-own), even one someone else authorized.
+    const carols = await store.createTask({ projectId, title: 'Carol\'s', workflow: 'software-dev', workflowVersion: '1.30.0',
+      createdBy: { kind: 'user', userId: 'carol' }, params: { prompt: 'x' } });
+    await authorized(carols);
+    expect((await api.revokeTaskDelegation(await person('carol', ['task:read', 'task:create', 'task:manage-own']), carols.id)).revoked).toBe(1);
   });
 
   it('never lapses by the clock, and a run derived from it acts as long', async () => {
