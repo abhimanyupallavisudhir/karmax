@@ -18,6 +18,8 @@ import { TOOL_CAPABILITY, Capability, ORGANIZATION_WIKI_WRITE_DENIED, allows, at
 import { ownerAuthority } from './owner-authority.js';
 import { AppGrants, sessionCapabilities } from '../auth/app-grants.js';
 import { WORKFLOW_TYPE, SIG, pinnedType, TASK_WORKFLOW_TASK_TIMEOUT } from '../workflows/names.js';
+import { isDelegationStop } from '../domain/escalation.js';
+import { restoreLapsedDelegations } from './delegation-restore.js';
 import { bundledStart, StartResolution } from './resolve-start.js';
 import { MANIFESTS, RETIRED_WORKFLOWS, RETIRED_WORKFLOW_HINT, WorkflowManifest, eventCatalog } from '../contrib/manifests.js';
 import { organizationSkillsDir, projectSkillsDir } from '../resolve/skills.js';
@@ -2577,55 +2579,64 @@ export class KarmaxApi {
    * in it; otherwise an administrator's draft is a privilege-escalation template.
    */
   /**
-   * A person acting on a task (a Retry, a message, Run again on a series)
-   * renews its permission to act for them when it lapsed or is about to: the
-   * task's own delegation and each agent's. A delegation tavya minted must
-   * never strand a task (one from before delegations stopped expiring may
-   * have lapsed, and a turn mints from one), and
-   * the person it acts for, here now, is the consent it needs. Only that
-   * person, and only while they still hold the task's stored authority;
-   * anyone else leaves it as it is (the turn then says who renews it).
-   * A run acts through its series' permission, so acting on a run renews the
-   * series' too: otherwise each of its later runs stops the same way (#982).
+   * Stop a task acting for its person, by hand (DELETE /api/tasks/:id/delegation):
+   * its permission to act for the person who authorized it — its own and each
+   * agent's — is revoked, for good. That person may do it, and so may anyone
+   * who may change the task's authorization. A series or a task waiting for
+   * its trigger is disarmed too (back to a draft), so nothing starts runs that
+   * could not act; a started task stops at its next turn, saying so. Someone
+   * who may work in the project carries it on by authorizing it again, as
+   * themselves (`setTaskAuthorization`, a fresh delegation).
    */
-  private async renewLapsedDelegations(token: string, caller: ScopedToken, task: TaskRecord): Promise<TaskRecord> {
-    if (caller.kind !== 'human' || caller.humanSubject?.presence !== 'interactive') return task;
-    const seriesId = typeof task.params?.runOf === 'string' && task.params.runOf !== task.id ? task.params.runOf : undefined;
-    const series = seriesId ? (await this.deps.store.getTask(seriesId)) : undefined;
-    if (series) (await this.renewOwnLapsedDelegations(token, caller, series));
-    return this.renewOwnLapsedDelegations(token, caller, task);
+  async revokeTaskDelegation(token: string, taskId: string): Promise<{ revoked: number; disarmed: boolean }> {
+    const task = (await this.deps.store.getTask(taskId));
+    const caller = (await this.deps.tokens.verify(token));
+    if (!task || !caller) throw new NotFoundError(`no task ${taskId}`);
+    const person = (task.params?._authorization as { principal?: string } | undefined)?.principal;
+    const own = !!caller.humanSubject && caller.humanSubject.presence === 'interactive' && person === `user:${caller.humanSubject.userId}`;
+    if (!own) (await this.require(token, 'create_task', { projectId: task.projectId, taskId }));
+    else (await this.require(token, 'get_task', { projectId: task.projectId, taskId }));
+    const revoked = (await this.deps.tokens.revokeTaskDelegation(taskId));
+    const armed = task.params?.triggerState === 'armed';
+    if (armed) {
+      this.armer?.disarm(taskId);
+      const { triggerState: _s, triggerLastFiredAt: _f, triggerPending: _p, ...rest } = task.params as Record<string, unknown>;
+      (await this.deps.store.updateTaskParams(taskId, { ...rest, draft: true } as TaskRecord['params']));
+    }
+    (await this.deps.store.appendAudit({ principalId: caller.principal, action: 'task.delegation.revoked', scopeKey: `project:${task.projectId}`,
+      detail: { taskId, revoked, disarmed: armed } }));
+    const event = { taskId, type: 'delegation.revoked', ts: Date.now(), payload: { by: caller.principal, revoked, disarmed: armed } };
+    const seq = (await this.deps.store.appendEventIfTaskExists(event));
+    if (seq !== undefined) this.deps.bus?.emit({ ...event, seq });
+    return { revoked, disarmed: armed };
   }
 
-  private async renewOwnLapsedDelegations(token: string, caller: ScopedToken, task: TaskRecord): Promise<TaskRecord> {
-    type Entry = { delegationId?: string; principal?: string; scope?: AuthorizationSelection['scope']; projectIds?: string[]; organizationId?: string };
-    const own = task.params?._authorization as Entry | undefined;
-    const agents = this.storedAgentAuthorizations(task) as Record<string, Entry>;
-    const entries: Array<[string | undefined, Entry]> = [[undefined, own ?? {}], ...Object.entries(agents)];
-    const lapsing: Array<[string | undefined, Entry]> = [];
-    for (const [key, entry] of entries)
-      if (entry.delegationId && (await this.deps.tokens.delegationLapsing(entry.delegationId, task.id))) lapsing.push([key, entry]);
-    if (!lapsing.length) return task;
-    try { await this.assertStoredGrantQueueable(token, caller, task); } catch { return task; }
-    const organizationId = (await this.deps.store.getProject(task.projectId))?.organizationId;
-    const githubAccountId = typeof task.params?._githubAccountId === 'string' ? task.params._githubAccountId : undefined;
-    const renewed = new Map<string | undefined, string>();
-    for (const [key, entry] of lapsing) {
-      const delegation = await this.deps.tokens.renewHumanDelegation(token, { taskId: task.id, delegationId: entry.delegationId!,
-        humanUserId: entry.principal?.startsWith('user:') ? entry.principal.slice(5) : undefined,
-        scope: tokenScopeOf(entry, task.projectId, organizationId),
-        externalIdentities: githubAccountId ? { githubAccountId } : undefined });
-      if (delegation) renewed.set(key, delegation.id);
+  /**
+   * At boot: every open task, series or armed task whose permission to act for
+   * its person lapsed only by the old 30-day clock (deleted by the retention
+   * sweep before tombstones, or kept as an expired tombstone) gets it re-made
+   * from its recorded grant while that person still acts there
+   * (`restoreLapsedDelegations`), and a task that stopped on it — #1078, #1080 —
+   * is retried, with nobody having to act. Returns the tasks restored and retried.
+   */
+  async repairLapsedDelegations(): Promise<{ restored: string[]; retried: string[] }> {
+    const restored: string[] = [], retried: string[] = [];
+    const system = (await this.deps.tokens.mintPrincipal('system:delegations', ['*'], undefined, 10 * 60_000)).token;
+    try {
+      for (const candidate of (await this.deps.store.tasksWithDelegations())) {
+        const before = JSON.stringify([candidate.params?._authorization, candidate.params?._agentAuthorization]);
+        const task = (await restoreLapsedDelegations(this.deps.store, this.deps.tokens, candidate));
+        if (JSON.stringify([task.params?._authorization, task.params?._agentAuthorization]) === before) continue;
+        restored.push(task.id);
+        if (task.lastView?.status !== 'blocked' || !isDelegationStop(task.lastView.error)
+          || !task.lastView.actions?.some((action) => action.name === SIG.retry)) continue;
+        try { await this.signalTask(system, task.id, SIG.retry); retried.push(task.id); }
+        catch (error) { console.warn(`  • could not retry ${task.id} after restoring its delegation: ${error instanceof Error ? error.message : String(error)}`); }
+      }
+    } finally {
+      await this.deps.tokens.revoke(system);
     }
-    if (!renewed.size) return task;
-    const current = (await this.deps.store.getTask(task.id)) ?? task;
-    const patch: Record<string, unknown> = {};
-    if (renewed.has(undefined)) patch._authorization = { ...current.params._authorization as object, delegationId: renewed.get(undefined) };
-    const agentEntries = this.storedAgentAuthorizations(current);
-    let agentsChanged = false;
-    for (const [key, id] of renewed) if (key && agentEntries[key]) { agentEntries[key] = { ...agentEntries[key], delegationId: id }; agentsChanged = true; }
-    if (agentsChanged) patch._agentAuthorization = agentEntries;
-    await this.deps.store.patchTaskParams(task.id, patch);
-    return (await this.deps.store.getTask(task.id)) ?? current;
+    return { restored, retried };
   }
 
   private async assertStoredGrantQueueable(token: string, caller: ScopedToken, task: TaskRecord): Promise<void> {
@@ -2939,14 +2950,7 @@ export class KarmaxApi {
     const parent = (await this.deps.tokens.deriveHumanDelegation(sourceDelegation, {
       taskId: target.id, ...tokenScopeOf(sourceAuthorization, target.projectId,
         (await this.deps.store.getProject(target.projectId))?.organizationId),
-    }).catch(async (error: unknown) => {
-      // The source's lapsed (one from before delegations stopped expiring): the copy
-      // keeps naming it, so its first turn says so and the person's Retry
-      // renews it (renewLapsedDelegations), instead of the copy never starting.
-      if (await this.deps.tokens.delegationLapsing(sourceDelegation, source.id)) return undefined;
-      throw error;
     }));
-    if (!parent) return target;
     (await this.deps.store.updateTaskParams(target.id, { ...target.params,
       _authorization: { ...(target.params._authorization as object), delegationId: parent.id },
       ...(parent.externalIdentities?.githubAccountId
@@ -3553,8 +3557,10 @@ export class KarmaxApi {
     (await this.assertStoredGrantQueueable(token, caller, series));
     // A run a linked chat sender started acts as them (wiki planned/assistant §3).
     const asker = (await this.eventAsker(caller, trigger, series.projectId));
-    // Run again by the person it acts for keeps the series' permission current.
-    const source = (await this.renewLapsedDelegations(token, caller, series));
+    // A series' permission that lapsed only by the old clock is re-made first
+    // (#1078/#1080); one withdrawn starts nothing: the series is disarmed.
+    const source = (await restoreLapsedDelegations(this.deps.store, this.deps.tokens, series));
+    if (!asker) (await this.refuseWithdrawnSeries(source));
     // A run an event started carries that event (wiki features/events-and-automations).
     // Each run listens for the series' follow-up triggers; the series never runs.
     const followUpTriggers = normalizeFollowUpTriggers(series.params);
@@ -3593,6 +3599,27 @@ export class KarmaxApi {
     run = (await this.deps.store.getTask(run.id)) ?? run;
     (await this.armer?.armFollowUps?.(run));
     return run;
+  }
+
+  /** A series whose permission to act for its person was withdrawn (revoked,
+   * or its person no longer has access) can start no run that could act: it is
+   * disarmed (back to a draft, its triggers kept) and the start refused, for
+   * good — the dispatcher skips the event. Authorizing it again and re-arming
+   * it carries it on. */
+  private async refuseWithdrawnSeries(series: TaskRecord): Promise<void> {
+    const delegationId = (series.params?._authorization as { delegationId?: string } | undefined)?.delegationId;
+    // (One that only lapsed was restored first, if its grant was on record.)
+    const withdrawal = delegationId ? (await this.deps.tokens.withdrawal(delegationId)) : undefined;
+    if (!withdrawal) return;
+    if (series.params?.triggerState === 'armed') {
+      this.armer?.disarm(series.id);
+      const { triggerState: _s, triggerLastFiredAt: _f, triggerPending: _p, ...rest } = series.params as Record<string, unknown>;
+      if (!rest.draft) (await this.deps.store.updateTaskParams(series.id, { ...rest, draft: true } as TaskRecord['params']));
+    }
+    throw new EventRunRefused(withdrawal === 'no-access'
+      ? `"${series.title}" can no longer act for the person who authorized it: they no longer have access here. Authorize it again to run it.`
+      : withdrawal === 'lapsed' ? `"${series.title}"'s permission to act for the person who authorized it is no longer on record. Authorize it again to run it.`
+        : `"${series.title}"'s permission to act for the person who authorized it was withdrawn. Authorize it again to run it.`);
   }
 
   /** "Run again": spawn a fresh run from a series on demand. */
@@ -7981,8 +8008,6 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       (await this.require(token, 'project:settings:write', { projectId: scopedTask?.projectId, taskId }));
       if (!attemptChoice.otherAttempts) throw new ValidationError('choose keep or cancel before saving a default');
     }
-    // The person a task acts for, acting on it, renews a permission that lapsed.
-    if (signal !== SIG.cancel) (await this.renewLapsedDelegations(token, caller, scopedTask));
     // A run stopped on a pull request its project can no longer have: started
     // again from Working, as moving it back there does, before a Retry or a
     // message reaches it (staleTavyaPullRequestPolicy).

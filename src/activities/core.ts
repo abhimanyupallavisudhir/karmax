@@ -83,6 +83,7 @@ import { PermissionRequests } from '../platform/permission-requests.js';
 import { authorizingAvatar, avatarAllows, avatarAuthorizationCapabilities, avatarForRole, avatarPrincipal, avatarRoleFor } from '../platform/avatars.js';
 import { DELEGATED_PROFILE, delegatedFromParent } from '../platform/delegation.js';
 import { baseTaskAuthority, delegationReaching, personGrantNow, taskAuthorityNow, tokenScopeOf } from '../platform/task-authority.js';
+import { restoreLapsedDelegations } from '../platform/delegation-restore.js';
 import { GitProfiles, userGitScope } from '../autonomy/git-profiles.js';
 import { recordedBase, worldRepos, worldRepoSource, worldRepoTarget } from '../world/types.js';
 import { pullRequestHandle, pullRequestView, isPullRequestView, proposalCheckouts } from '../world/pr-view.js';
@@ -182,7 +183,7 @@ import {
 import { lifecycleReplacementKey, lifecycleReplacementMatches } from '../platform/lifecycle-replacement.js';
 import { BRAND } from '../domain/brand.js';
 import { ERROR_EVENT_TYPE, reportError, taskFailure } from '../platform/error-reports.js';
-import { isCapacityEscalation, isComputerChoiceEscalation, isDelegationLapseOfItsOwn } from '../domain/escalation.js';
+import { isCapacityEscalation, isComputerChoiceEscalation, isDelegationWithdrawal } from '../domain/escalation.js';
 import { screenEnvironment, skippedEnvNotice, type SkippedEnv } from '../util/work-env.js';
 
 /** How often staging records its progress as a task event. */
@@ -716,8 +717,8 @@ async function commitInto(world: World, root: string, head: string, source: stri
  * was already stopped on the same error, the failure is the organization's to
  * fix (a credential, a hard limit: its audience is only the admins), a
  * provider account's limit stayed full for its whole wait for a machine
- * (people's to free or raise), its permission to act for a person expired
- * (theirs to renew), its computer cannot reach tavya for the project's data
+ * (people's to free or raise), its permission to act for a person was
+ * withdrawn (a person's doing), its computer cannot reach tavya for the project's data
  * (another computer is theirs to choose), or the task is itself fixing a reported error
  * (it would report itself in a loop).
  */
@@ -726,7 +727,7 @@ function reportEscalation(task: { id: string; projectId: string; params: Record<
   if (before?.status === 'blocked' && before.error === view.error) return;
   const audience = (view.waitingFor as { audience?: string[] } | undefined)?.audience;
   if (audience?.length === 1 && audience[0] === '@admins') return;
-  if (isCapacityEscalation(view.error) || isDelegationLapseOfItsOwn(view.error) || isComputerChoiceEscalation(view.error)) return;
+  if (isCapacityEscalation(view.error) || isDelegationWithdrawal(view.error) || isComputerChoiceEscalation(view.error)) return;
   if ((task.params?.trigger as { type?: string } | undefined)?.type === ERROR_EVENT_TYPE) return;
   // The task says what failed; the activity that failed says where (its stack),
   // which is what tells one bug from another.
@@ -1691,7 +1692,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     // Requesting human input is a non-removable safety valve for every task
     // agent. The API restricts task-scoped callers to their own task, so this
     // cannot be used to interrupt peer work or widen the agent's authority.
-    const preparationTask = await store.getTask(args.taskId);
+    // A delegation that lapsed only by the old 30-day clock is re-made from the
+    // task's recorded grant while its person still acts here (#1078/#1080).
+    let preparationTask = await store.getTask(args.taskId);
+    if (preparationTask && deps.tokens) preparationTask = await restoreLapsedDelegations(store, deps.tokens, preparationTask);
     // An agent other than the main one acts with its own authority when it has
     // one (wiki features/collaboration-model); otherwise with the task's.
     const agentAuthorization = participantAuthorization(preparationTask?.params, participant);
@@ -1766,7 +1770,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         : (storedAuthorization?.delegationId ?? args.task.delegationId),
       externalIdentities: avatar?.githubAccountId ? { githubAccountId: avatar.githubAccountId } : undefined,
     };
-    if (delegated && deps.tokens) Object.assign(mintScope, await delegationReaching(store, deps.tokens, preparationTask!, mintScope));
+    if (delegated && deps.tokens) {
+      // A sub-task's delegation derives from its parent's: that one first.
+      const parentTask = await store.getTask(preparationTask!.parentTaskId!);
+      if (parentTask) await restoreLapsedDelegations(store, deps.tokens, parentTask);
+      Object.assign(mintScope, await delegationReaching(store, deps.tokens, preparationTask!, mintScope));
+    }
     return { participant, preparationTask, orgVaultItems, grant, ceiling, effective, mintScope };
   }
 

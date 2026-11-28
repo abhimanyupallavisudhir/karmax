@@ -23,7 +23,7 @@ const context = vm.createContext({
   paymentsLiveKey: () => 'payments',
   fromMinorUnits: (minor) => String(minor),
 });
-vm.runInContext(['normalizedAuthorization', 'authorizationSummary', 'authorizationLiveKey', 'agentAuthoritySummary', 'mainAuthorityParams'].map(fn).join('\n'), context);
+vm.runInContext(['normalizedAuthorization', 'authorizationSummary', 'authorizationLiveKey', 'agentAuthoritySummary', 'delegationWithdrawn', 'mainAuthorityParams'].map(fn).join('\n'), context);
 
 // The main agent's Authorization row on the Parameters tab.
 const done = context.mainAuthorityParams({ taskId: 'task', stage: 'done', status: 'done' });

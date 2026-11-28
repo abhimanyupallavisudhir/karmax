@@ -225,7 +225,14 @@ export class AccountErasureService {
       for (const table of ['project_memberships', 'task_subscribers']) await db.prepare(`DELETE FROM ${table} WHERE principalKey=?`).run(principal);
       await db.prepare('DELETE FROM principal_grants WHERE principalId=?').run(principal);
       await db.prepare('UPDATE preview_leases SET revokedAt=? WHERE createdBy IN (?,?)').run(Date.now(), userId, principal);
-      await db.prepare("DELETE FROM human_delegations WHERE json_extract(json, '$.humanUserId')=?").run(userId);
+      // Every task's permission to act for them is revoked, keeping nothing of
+      // them but that it was (a tombstone naming its task: never restored).
+      for (const row of await db.prepare("SELECT id, json FROM human_delegations WHERE json_extract(json, '$.humanUserId')=?").all(userId) as Array<{ id: string; json: string }>) {
+        let taskId: unknown;
+        try { taskId = (JSON.parse(row.json) as { taskId?: unknown }).taskId; } catch { taskId = undefined; }
+        await db.prepare('UPDATE human_delegations SET revokedAt=COALESCE(revokedAt, ?), json=? WHERE id=?')
+          .run(Date.now(), typeof taskId === 'string' ? JSON.stringify({ taskId }) : '{}', row.id);
+      }
       await db.prepare(`DELETE FROM scoped_tokens WHERE json_extract(json, '$.principal')=? OR
         json_extract(json, '$.humanSubject.userId')=? OR json_extract(json, '$.actor.userId')=?`).run(principal, userId, userId);
       for (const row of await this.store.kvEntries(`hosted:onboarding:${userId}:`))

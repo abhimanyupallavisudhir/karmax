@@ -41,26 +41,48 @@ export interface HumanDelegation {
   expiresAt: number;
 }
 
-/** How long before it expires a person acting on a task renews its delegation. */
-export const DELEGATION_RENEW_WITHIN_MS = 7 * 24 * 60 * 60 * 1000;
-
 /**
- * A task's human delegation that lapsed on its own: it expired (one made
- * before delegations stopped expiring, or with an explicit TTL), or it was
- * withdrawn. Said so that whoever reads it knows what to
- * do: the person it acts for renews it by acting on the task (a Retry, a
- * message: `KarmaxApi.renewLapsedDelegations`).
+ * A task's permission to act for the person who authorized it no longer holds,
+ * for a reason that needs a person: it was withdrawn (revoked — the task, its
+ * project or organization deleted, the person deprovisioned or their account
+ * closed, or stopped by hand), the person no longer has access where the task
+ * acts, or the grant it stood on was never recorded so it cannot be restored.
+ * Delegations do not expire (domain/delegation-expiry.ts): one that lapsed only
+ * by the old clock is restored from its task's recorded grant before a turn
+ * mints (platform/delegation-restore.ts), never reported as this.
  */
-export class HumanDelegationLapsed extends Error {
-  /** `lapsed`: when it expired; `withdrawn` (revoked, or its person's account
-   *  closed); or `forgotten`, its row purged before purges kept how it lapsed
-   *  (2026-11-17) or over a year ago, which shows no withdrawal. */
-  constructor(readonly delegationId: string, readonly lapsed: number | 'withdrawn' | 'forgotten' = 'withdrawn') {
-    super(`This task's permission to act for the person who authorized it ${typeof lapsed === 'number'
-      ? `expired on ${new Date(lapsed).toISOString().slice(0, 10)}` : lapsed === 'withdrawn' ? 'was withdrawn' : 'has lapsed'}. `
-      + 'It is renewed when that person presses Retry or sends the task a message.');
-    this.name = 'HumanDelegationLapsed';
+export class HumanDelegationWithdrawn extends Error {
+  constructor(readonly delegationId: string, readonly reason: DelegationWithdrawal = 'revoked') {
+    super(reason === 'no-access'
+      ? 'This task can no longer act for the person who authorized it: they no longer have access here. '
+        + 'Someone who may work in this project can authorize it again (Parameters → Authorization) to continue.'
+      : reason === 'unrecorded'
+        ? 'This task\'s permission to act for the person who authorized it is no longer on record. '
+          + 'Someone who may work in this project can authorize it again (Parameters → Authorization) to continue.'
+        : 'This task\'s permission to act for the person who authorized it was withdrawn. '
+          + 'Someone who may work in this project can authorize it again (Parameters → Authorization) to continue.');
+    this.name = 'HumanDelegationWithdrawn';
   }
+}
+
+/** Why a delegation does not hold (`TokenAuthority.withdrawal`): `revoked`,
+ * `no-access` (its person's account is closed, or they hold nothing where its
+ * task acts), or `unrecorded` (it lapsed by the old clock, or was purged, and
+ * its task's grant is not recorded to restore it from). */
+export type DelegationWithdrawal = 'revoked' | 'no-access' | 'unrecorded';
+
+/** Whether a person may still act where a task acts: their live authority. */
+export type PersonAuthorityCheck = (userId: string, scope: { taskId: string; projectId?: string }) => Promise<boolean>;
+
+/** The live check production makes: the person holds any capability in the
+ * task's project now — their own grant, a project membership, a team's, the
+ * organization's — which removal from the project or organization ends. What
+ * the task may do is then the intersection of its stored grant with what they
+ * hold (`personGrantNow`). */
+export function connectLiveAuthority(tokens: TokenAuthority,
+  authorization: { capabilities(principalId: string, projectId?: string): Promise<Capability[]> }): void {
+  tokens.connectPersonAuthority(async (userId, { projectId }) =>
+    !projectId || (await authorization.capabilities(`user:${userId}`, projectId)).length > 0);
 }
 
 export interface HumanDelegationArgs {
@@ -74,7 +96,6 @@ export interface HumanDelegationArgs {
    * input: an agent creating a task for them may then name it although its own
    * delegation pinned another of their accounts. */
   githubAccountChosenByPerson?: boolean;
-  ttlMs?: number;
 }
 
 /**
@@ -163,7 +184,34 @@ export class TokenAuthority {
     return this.sessionValidator ? this.sessionValidator(sessionId, userId) : true;
   }
 
+  /** The live check every delegation passes on each mint and use: its person's
+   * account is open (always) and they still hold access where its task acts
+   * (`connectPersonAuthority`; production wires it in createExecutionServices). */
+  private personAuthority?: PersonAuthorityCheck;
+  private personAuthorityCache = new Map<string, { at: number; acts: Promise<boolean> }>();
+  connectPersonAuthority(check: PersonAuthorityCheck): void {
+    this.personAuthority = check;
+    this.personAuthorityCache.clear();
+  }
+
   constructor(private store?: Store) {}
+
+  /** Does the person a delegation acts for still act here? Answers are kept
+   * five seconds: a token is verified on every call its agent makes, and an
+   * event revocation (`Store.revokeHumanDelegations`) needs no cache to bite. */
+  private async personActs(record: Pick<HumanDelegation, 'humanUserId' | 'taskId' | 'projectId' | 'projectIds'>): Promise<boolean> {
+    if (await this.store?.kvGet(`account-closed:${record.humanUserId}`)) return false;
+    if (!this.personAuthority) return true;
+    const key = `${record.humanUserId}\u0000${record.taskId}`;
+    const now = Date.now();
+    const cached = this.personAuthorityCache.get(key);
+    if (cached && now - cached.at < 5_000) return cached.acts;
+    const projectId = (await this.store?.taskMetadata(record.taskId))?.projectId ?? record.projectId ?? record.projectIds?.[0];
+    const acts = this.personAuthority(record.humanUserId, { taskId: record.taskId, projectId }).catch(() => false);
+    if (this.personAuthorityCache.size > 5_000) this.personAuthorityCache.clear();
+    this.personAuthorityCache.set(key, { at: now, acts });
+    return acts;
+  }
 
   private digest(token: string): string {
     return crypto.createHash('sha256').update(token).digest('hex');
@@ -188,8 +236,7 @@ export class TokenAuthority {
     visited.add(id);
     const record = ((await this.store?.getHumanDelegation(id)) as unknown as HumanDelegation | undefined)
       ?? this.delegations.get(id);
-    if (!record || record.expiresAt <= Date.now()) return undefined;
-    if (await this.store?.kvGet(`account-closed:${record.humanUserId}`)) return undefined;
+    if (!record || !(await this.personActs(record))) return undefined;
     if (record.parentDelegationId) {
       const parent = (await this.delegation(record.parentDelegationId, visited));
       if (!parent || parent.humanUserId !== record.humanUserId) return undefined;
@@ -203,64 +250,47 @@ export class TokenAuthority {
         || recordProjects.some((projectId) => !parentProjects.includes(projectId)))) return undefined;
       if (!record.githubAccountChosenByPerson
         && record.externalIdentities?.githubAccountId !== parent.externalIdentities?.githubAccountId) return undefined;
-      if (record.expiresAt > parent.expiresAt) return undefined;
     }
     return record;
   }
 
-  /** Why the delegation `id` no longer holds, when it lapsed on its own: it,
-   * or one it was derived from, expired, was withdrawn (revoked, its person's
-   * account closed) or is no longer known (purged). Undefined when every link is live, so that what
-   * fails is a scope or identity the chain does not allow: never renewable. */
-  private async lapse(id: string): Promise<HumanDelegationLapsed | undefined> {
+  /** How the delegation `id` lapsed, walking up what it was derived from:
+   * `revoked` (any link revoked), `no-access` (its person no longer acts here),
+   * or `lapsed` — no sign of a withdrawal: a link is missing (purged before
+   * tombstones, 2026-11-17) or kept only as a tombstone of the old 30-day
+   * expiry. Only a `lapsed` one is restored from its task's recorded grant.
+   * Undefined when every link holds, so that what fails is a scope or identity
+   * the chain does not allow. */
+  async withdrawal(id: string): Promise<DelegationWithdrawal | 'lapsed' | undefined> {
     const seen = new Set<string>();
-    let expiredAt: number | undefined;
+    let lapsed = false;
     for (let next: string | undefined = id; next && !seen.has(next);) {
       seen.add(next);
       const held = this.delegations.get(next);
       const row = this.store ? (await this.store.humanDelegationRow(next))
         : held ? { record: held as unknown as Record<string, unknown>, expiresAt: held.expiresAt, revokedAt: undefined } : undefined;
-      const record = row?.record as unknown as HumanDelegation | undefined;
-      if (!row) return new HumanDelegationLapsed(id, expiredAt ?? 'forgotten');
-      if (row.revokedAt || (record && (await this.store?.kvGet(`account-closed:${record.humanUserId}`))))
-        return new HumanDelegationLapsed(id);
-      if (row.expiresAt <= Date.now()) expiredAt = Math.min(expiredAt ?? row.expiresAt, row.expiresAt);
-      // Purged after it expired: how it lapsed is all that is left of it.
-      if (!record) { if (expiredAt === undefined) return new HumanDelegationLapsed(id); break; }
+      if (!row) { lapsed = true; break; }
+      if (row.revokedAt) return 'revoked';
+      const record = row.record as unknown as HumanDelegation | undefined;
+      if (!record) { lapsed = true; break; }
+      if (next === id && !(await this.personActs(record))) return 'no-access';
       next = record.parentDelegationId;
     }
-    return expiredAt === undefined ? undefined : new HumanDelegationLapsed(id, expiredAt);
+    return lapsed ? 'lapsed' : undefined;
   }
 
-  /** Whether the task `taskId` should have its delegation `id` renewed: it
-   * lapsed, or expires within `DELEGATION_RENEW_WITHIN_MS`. */
-  async delegationLapsing(id: string, taskId: string): Promise<boolean> {
-    const delegation = await this.delegation(id);
-    if (delegation) return delegation.taskId === taskId && delegation.expiresAt - Date.now() < DELEGATION_RENEW_WITHIN_MS;
-    return !!(await this.lapse(id));
-  }
-
-  /**
-   * Give a task a new delegation in place of `delegationId`, which lapsed or
-   * is about to (`delegationLapsing`), from the person it acts for, acting
-   * through an interactive session now. Same scope and pinned external
-   * identity, for this task (a copy of a series or attempt may name its
-   * source's, which lapsed before it could derive its own); a root of its
-   * own, since that person's presence is the consent.
-   * Undefined for anyone else, or when nothing needs renewing. The caller has
-   * checked that the person still holds the task's stored authority.
-   */
-  async renewHumanDelegation(token: string, args: { taskId: string; delegationId: string; humanUserId?: string;
-    scope: { projectId?: string; projectIds?: string[]; organizationId?: string }; externalIdentities?: ExternalIdentityClaims }): Promise<HumanDelegation | undefined> {
-    const caller = await this.verify(token);
-    if (caller?.kind !== 'human' || caller.humanSubject?.presence !== 'interactive') return undefined;
-    if (!(await this.delegationLapsing(args.delegationId, args.taskId))) return undefined;
-    const previous = (this.store ? (await this.store.humanDelegationRow(args.delegationId))?.record
-      : this.delegations.get(args.delegationId)) as unknown as HumanDelegation | undefined;
-    if (caller.humanSubject.userId !== (previous?.humanUserId ?? args.humanUserId)) return undefined;
-    const scope = previous ? { projectId: previous.projectId, projectIds: previous.projectIds, organizationId: previous.organizationId } : args.scope;
-    return (await this.issueDelegation({ ...scope, taskId: args.taskId, humanUserId: caller.humanSubject.userId,
-      externalIdentities: previous?.externalIdentities ?? args.externalIdentities }));
+  /** A root delegation for a task in place of one that `lapsed` (`withdrawal`),
+   * re-made from what its task recorded when the person authorized it — its
+   * person, scope and pinned GitHub account — and only while that person still
+   * acts there (the live check). Undefined otherwise. The task's stored grant
+   * still bounds each turn, attenuated to what the person can do now. */
+  async restoreDelegation(args: { taskId: string; previousDelegationId: string; humanUserId: string;
+    projectId?: string; projectIds?: string[]; organizationId?: string; externalIdentities?: ExternalIdentityClaims }): Promise<HumanDelegation | undefined> {
+    if ((await this.withdrawal(args.previousDelegationId)) !== 'lapsed') return undefined;
+    if (!(await this.personActs({ humanUserId: args.humanUserId, taskId: args.taskId, projectId: args.projectId, projectIds: args.projectIds })))
+      return undefined;
+    const { previousDelegationId: _previous, ...rest } = args;
+    return this.issueDelegation(rest);
   }
 
   /** Whether a token for this scope may carry the human delegation `id`. */
@@ -312,8 +342,7 @@ export class TokenAuthority {
     return (await this.issueDelegation({ ...delegated, humanUserId: parent.humanSubject.userId,
       ...(chosenByPerson ? { githubAccountChosenByPerson: true as const } : {}),
       externalIdentities: args.externalIdentities ?? parent.externalIdentities,
-      parentDelegationId: parent.delegationId,
-      maxExpiresAt: parent.delegationId ? (await this.delegation(parent.delegationId))?.expiresAt : undefined }));
+      parentDelegationId: parent.delegationId }));
   }
 
   /** Pin the subject of a live human session to a scope already authorized by
@@ -346,22 +375,21 @@ export class TokenAuthority {
   /** Derive a child-task delegation from durable parent provenance. This is used
    * by workflow activities after the short-lived parent bearer is gone. */
   async deriveHumanDelegation(parentDelegationId: string, args: {
-    taskId: string; projectId?: string; projectIds?: string[]; organizationId?: string; ttlMs?: number;
+    taskId: string; projectId?: string; projectIds?: string[]; organizationId?: string;
   }): Promise<HumanDelegation> {
     const parent = (await this.delegation(parentDelegationId));
-    if (!parent) throw new Error('invalid or expired human delegation');
+    if (!parent) throw new Error('invalid or withdrawn human delegation');
     this.assertScopeWithin(parent, args);
     return (await this.issueDelegation({ ...args, humanUserId: parent.humanUserId,
-      externalIdentities: parent.externalIdentities, parentDelegationId, maxExpiresAt: parent.expiresAt }));
+      externalIdentities: parent.externalIdentities, parentDelegationId }));
   }
 
   private async issueDelegation(args: {
     taskId: string; humanUserId: string; projectId?: string; projectIds?: string[]; organizationId?: string;
     externalIdentities?: ExternalIdentityClaims; githubAccountChosenByPerson?: true; parentDelegationId?: string;
-    ttlMs?: number; maxExpiresAt?: number;
   }): Promise<HumanDelegation> {
     const issuedAt = Date.now();
-    const expiresAt = Math.min(args.ttlMs ? issuedAt + args.ttlMs : DELEGATION_NO_EXPIRY, args.maxExpiresAt ?? DELEGATION_NO_EXPIRY);
+    const expiresAt = DELEGATION_NO_EXPIRY;
     const record: HumanDelegation = {
       id: `dlg_${crypto.randomBytes(12).toString('hex')}`, taskId: args.taskId, humanUserId: args.humanUserId,
       projectId: args.projectId, projectIds: args.projectIds?.length ? [...new Set(args.projectIds)] : undefined,
@@ -382,9 +410,9 @@ export class TokenAuthority {
     const delegationId = args.delegationId ?? parent?.delegationId;
     const delegation = delegationId ? (await this.delegation(delegationId)) : undefined;
     if (delegationId && (!delegation || delegation.taskId !== args.taskId)) {
-      const lapsed = delegation ? undefined : (await this.lapse(delegationId));
-      if (lapsed) throw lapsed;
-      throw new Error('invalid, expired, or task-mismatched human delegation');
+      const withdrawal = delegation ? undefined : (await this.withdrawal(delegationId));
+      if (withdrawal) throw new HumanDelegationWithdrawn(delegationId, withdrawal === 'lapsed' ? 'unrecorded' : withdrawal);
+      throw new Error('invalid or task-mismatched human delegation');
     }
     if (delegation) this.assertScopeWithin(delegation, args);
     if (parent && delegation && (!parent.humanSubject
@@ -392,8 +420,7 @@ export class TokenAuthority {
       || parent.delegationId && !(await this.delegationDescendsFrom(delegation, parent.delegationId))))
       throw new Error('child token human delegation does not descend from its parent token');
     const grantorCaps = parent ? attenuate(args.grantorCaps, parent.caps) : args.grantorCaps;
-    const expiresAt = Math.min(Date.now() + (args.ttlMs ?? 24 * 60 * 60 * 1000),
-      parent?.expiresAt ?? Number.MAX_SAFE_INTEGER, delegation?.expiresAt ?? Number.MAX_SAFE_INTEGER);
+    const expiresAt = Math.min(Date.now() + (args.ttlMs ?? 24 * 60 * 60 * 1000), parent?.expiresAt ?? Number.MAX_SAFE_INTEGER);
     const record: ScopedToken = {
       id,
       taskId: args.taskId,

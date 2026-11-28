@@ -548,6 +548,14 @@ async function main() {
   const retentionTimer = new AsyncInterval(sweepRetention, 3600_000);
   retentionTimer.unref();
   startupJobs.push(() => retentionTimer.run());
+  // Delegations that lapsed only by the old 30-day clock are re-made from their
+  // tasks' recorded grants, and the tasks that stopped on them retried
+  // (#1078/#1080, wiki incidents/lessons); nobody has to act.
+  startupJobs.push(async () => {
+    const repaired = await api.repairLapsedDelegations();
+    if (repaired.restored.length) console.log(`  • Restored ${repaired.restored.length} task(s)' permission to act for their person`
+      + `${repaired.retried.length ? `; retried ${repaired.retried.length} that had stopped on it` : ''}`);
+  });
   // Managed storage: expire finished tasks' saved workspaces, delete leaked
   // park-time data captures, and apply the over-quota policy (hosted).
   const managedStorageTimer = new AsyncInterval(async () => {

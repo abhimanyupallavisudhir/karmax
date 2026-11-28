@@ -111,9 +111,11 @@ const SCOPED = new Map(([
   ['UPDATE human_delegations SET json=? WHERE id=? AND revokedAt IS NULL', (p) => ({ delegations: [text(p[1])] })],
   // A delegation made to last (extendDelegationsWithoutExpiry) widens nothing it held.
   ['UPDATE human_delegations SET json=?, expiresAt=? WHERE id=? AND revokedAt IS NULL', (p) => ({ delegations: [text(p[2])] })],
-  // Purges empty or delete rows that already authorize nothing (expired or revoked).
-  ['UPDATE human_delegations SET json=? WHERE(expiresAt<=? OR revokedAt IS NOT NULL)AND json<>?', () => undefined],
-  ['DELETE FROM human_delegations WHERE json=? AND COALESCE(revokedAt,expiresAt)<=?', () => undefined],
+  // Purges empty or delete rows already revoked: they authorize nothing.
+  ['UPDATE human_delegations SET json=? WHERE id=? AND revokedAt IS NOT NULL', () => undefined],
+  [`DELETE FROM human_delegations WHERE revokedAt IS NOT NULL AND json<>?
+      AND json_extract(json, '$.humanUserId') IS NULL AND json_extract(json, '$.taskId') IS NOT NULL
+      AND json_extract(json, '$.taskId') NOT IN (SELECT id FROM tasks)`, () => undefined],
   ['UPDATE preview_leases SET tlsRequestedAt=? WHERE hostname=? AND tlsRequestedAt IS NULL', () => undefined],
   // A person's access: their grants and memberships, and their groups'.
   ['INSERT INTO principal_grants(principalId,scopeKey,json)VALUES(?,?,?)ON CONFLICT(principalId,scopeKey)DO UPDATE SET json=excluded.json', (p) => ({ principals: [text(p[0])] })],
