@@ -176,4 +176,53 @@ describe('a run of a deleted series', () => {
     expect(view.status).not.toBe('blocked');
     expect(String(view.error ?? '')).not.toMatch(/revoked/);
   }, 180_000);
+
+  // The review of #1088: Authorize again undoes what the sign-out did. An armed
+  // series is disarmed by it (an event then starts nothing) and armed again by
+  // authorizing it again, in the same click: the next event starts a run.
+  it('arms again a series the sign-out disarmed when it is authorized again, and its next event starts a run', async () => {
+    connectLiveAuthority(h.tokens, h.authorization);
+    const scheduler = new TriggerScheduler({ store: h.store, bus: h.bus, fire: createTriggerFire(h.api, h.tokens), inboxSweepMs: 0, reconcileMs: 0 });
+    h.api.setTriggerArmer(scheduler);
+    try {
+      const repo = await h.makeRepo('sign-out-rearm');
+      const project = await h.store.createProject('Rearm', { repos: [repo], defaultBase: 'main', defaultTarget: 'main', openGithubPr: false });
+      await h.store.setProjectMembership(project.id, { kind: 'user', userId: 'a' }, 'owner');
+      h.store.connectUserNames(() => [{ id: 'a', name: 'Ada' }]);
+      const person = (await h.tokens.mintPrincipal('user:a', ['*'], undefined, undefined, project.organizationId)).token;
+      const series = await h.api.createTask(person, { projectId: project.id, title: 'On deploy', draft: true,
+        params: { 'agent:do': { provider: 'mock' }, repeatable: true, triggers: [{ kind: 'event', type: 'deploy.done', recurring: true }] },
+        prompt: '@incomplete' } as any);
+      await h.api.setTaskAuthorization(person, series.id, 'maintainer');
+      await scheduler.start();
+      await h.api.queueTask(person, series.id);
+      expect((await h.store.getTask(series.id))!.params.triggerState).toBe('armed');
+      const deploy = async (key: string) => {
+        const { event } = await h.store.recordProjectEvent({ organizationId: project.organizationId!, projectId: project.id, source: 'test',
+          type: 'deploy.done', key, occurredAt: Date.now(), receivedAt: Date.now(), origin: 'external', hops: 0, payload: {} });
+        scheduler.projectEventRecorded(event);
+        await scheduler.drain();
+      };
+
+      await new SignOutEverywhere({ store: h.store, api: h.api, grants: new AppGrants(h.store) }).run({ userId: 'a', by: 'user:a' });
+      await deploy('deploy-1');
+      expect(await h.store.runsOf(series.id)).toEqual([]);
+
+      const again = (await h.tokens.mintPrincipal('user:a', ['*'], undefined, undefined, project.organizationId)).token;
+      await h.api.setTaskAuthorization(again, series.id, 'maintainer');
+      expect((await h.store.getTask(series.id))!.params).toMatchObject({ triggerState: 'armed' });
+      await deploy('deploy-2');
+      const [run] = await h.store.runsOf(series.id);
+      expect(run).toBeDefined();
+      await vi.waitFor(async () => {
+        const events = await h.store.eventsSince(run!.id, 0);
+        expect(events.some((e) => e.type === 'token.minted')).toBe(true);
+        expect(events.some((e) => e.type === 'turn.result')).toBe(true);
+      }, { timeout: 90_000, interval: 250 });
+      expect(String((await h.store.getTask(run!.id))!.lastView?.error ?? '')).not.toMatch(/revoked|permission to act/);
+    } finally {
+      await scheduler.stop();
+      h.tokens.connectPersonAuthority(async () => true);
+    }
+  }, 180_000);
 });

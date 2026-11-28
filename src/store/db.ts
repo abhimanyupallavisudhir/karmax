@@ -11276,15 +11276,18 @@ export class Store {
    * Every API token that acts as `userId` stops working ("Sign out
    * everywhere"): the tokens their sessions, CLI logins and apps were given
    * (principal `user:<id>`), and the ones minted for tasks acting for them
-   * (`humanSubject`), in `organizationId` only when given — an administrator
-   * of one organization stops their tasks there, not elsewhere. Returns how
-   * many were live.
+   * (`humanSubject`). With `organizationId` (an organization's administrator)
+   * only those scoped to that organization: a token of theirs that reaches
+   * elsewhere, a session's included, is not the organization's to end.
+   * Returns how many were live.
    */
   async revokeUserScopedTokens(userId: string, organizationId?: string): Promise<number> {
     return this.db.transaction(async () => {
       const now = Date.now();
-      let revoked = Number((await this.db.prepare('UPDATE scoped_tokens SET revokedAt=? WHERE principal=? AND revokedAt IS NULL')
-        .run(now, `user:${userId}`)).changes);
+      const own = 'UPDATE scoped_tokens SET revokedAt=? WHERE principal=? AND revokedAt IS NULL';
+      let revoked = Number((await (organizationId
+        ? this.db.prepare(`${own} AND organizationId=?`).run(now, `user:${userId}`, organizationId)
+        : this.db.prepare(own).run(now, `user:${userId}`))).changes);
       const acting = `UPDATE scoped_tokens SET revokedAt=? WHERE revokedAt IS NULL
         AND (json_extract(json, '$.humanSubject.userId')=? OR json_extract(json, '$.actor.userId')=?)`;
       revoked += Number((await (organizationId

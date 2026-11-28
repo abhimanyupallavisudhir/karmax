@@ -2647,7 +2647,10 @@ export class KarmaxApi {
    * revocation itself (so a turn minting in between already names who): who
    * revoked it (`_authorization.revokedBy`, or an agent's entry's), and a
    * series or task waiting for its trigger is disarmed, back to a draft, so
-   * nothing starts runs that could not act. Used by a revocation by hand
+   * nothing starts runs that could not act — noting that it was armed
+   * (`_authorization.armedWhenWithdrawn`), so that authorizing it again arms it
+   * again (`setTaskAuthorization`): it undoes exactly what this did, and a
+   * draft its person had left disarmed stays a draft. Used by a revocation by hand
    * (`revokeTaskDelegation`) and by "Sign out everywhere"
    * (`withdrawPersonDelegations`): one path.
    */
@@ -2656,7 +2659,8 @@ export class KarmaxApi {
     const armed = which.main && current.params?.triggerState === 'armed';
     const { triggerState: _s, triggerLastFiredAt: _f, triggerPending: _p, ...rest } = current.params as Record<string, unknown>;
     const params: Record<string, unknown> = armed ? { ...rest, draft: true } : { ...current.params };
-    if (which.main) params._authorization = { ...(current.params?._authorization as Record<string, unknown> | undefined), revokedBy: by };
+    if (which.main) params._authorization = { ...(current.params?._authorization as Record<string, unknown> | undefined), revokedBy: by,
+      ...(armed ? { armedWhenWithdrawn: true } : {}) };
     if (which.agents.length) {
       const agents = this.storedAgentAuthorizations(current) as unknown as Record<string, Record<string, unknown>>;
       for (const key of which.agents) if (agents[key]) agents[key] = { ...agents[key], revokedBy: by };
@@ -2669,7 +2673,7 @@ export class KarmaxApi {
 
   /** The audit entry and task event of a withdrawal `markDelegationWithdrawn` recorded. */
   private async recordDelegationWithdrawn(task: TaskRecord, by: RevokedBy, revoked: number, disarmed: boolean): Promise<void> {
-    const signedOut = by.signedOut ? { signedOut: by.signedOut } : {};
+    const signedOut = { ...(by.signedOut ? { signedOut: by.signedOut } : {}), ...(by.organizationId ? { organizationId: by.organizationId } : {}) };
     (await this.deps.store.appendAudit({ principalId: by.principal, action: 'task.delegation.revoked', scopeKey: `project:${task.projectId}`,
       detail: { taskId: task.id, revoked, disarmed, by: by.principal, ...signedOut } }));
     const event = { taskId: task.id, type: 'delegation.revoked', ts: by.at, payload: { by: by.principal, revoked, disarmed, ...signedOut } };
@@ -2752,7 +2756,8 @@ export class KarmaxApi {
     const marked: Array<{ task: TaskRecord; by: RevokedBy; disarmed: boolean }> = [];
     for (const { task, main, agents } of tasks) {
       const runOf = typeof task.params?.runOf === 'string' && seriesStopping.has(task.params.runOf) ? task.params.runOf : undefined;
-      const by: RevokedBy = { principal: byPrincipal, at, signedOut: `user:${userId}`, ...(runOf ? { series: runOf } : {}) };
+      const by: RevokedBy = { principal: byPrincipal, at, signedOut: `user:${userId}`, ...(runOf ? { series: runOf } : {}),
+        ...(where !== 'everywhere' && where.organizationId ? { organizationId: where.organizationId } : {}) };
       const { disarmed } = (await this.markDelegationWithdrawn(task, by, { main, agents }));
       marked.push({ task, by, disarmed });
     }
@@ -3321,8 +3326,8 @@ export class KarmaxApi {
       }
     }
     // Authorizing it again is a fresh delegation: what revoked the last one is history.
-    const { delegationId: _staleDelegationId, revokedBy: priorRevokedBy, ...priorAuthorizationWithoutDelegation }
-      = (priorAuthorization ?? {}) as typeof priorAuthorization & { revokedBy?: RevokedBy };
+    const { delegationId: _staleDelegationId, revokedBy: priorRevokedBy, armedWhenWithdrawn, ...priorAuthorizationWithoutDelegation }
+      = (priorAuthorization ?? {}) as typeof priorAuthorization & { revokedBy?: RevokedBy; armedWhenWithdrawn?: boolean };
     (await this.deps.store.patchTaskParams(taskId, {
       _authorization: { ...priorAuthorizationWithoutDelegation, ...authorization, profileAttenuated,
         principal: caller.principal, credentialPolicies: policies,
@@ -3360,7 +3365,28 @@ export class KarmaxApi {
     }
     if (priorRevokedBy && updated.params?.repeatable)
       (await this.carryRunsOn(token, updated, requested, credentialGrants, credentialPolicies, options));
-    return updated;
+    return armedWhenWithdrawn ? (await this.rearmWithdrawn(updated)) : updated;
+  }
+
+  /**
+   * Authorizing again undoes what withdrawing the task's permission did
+   * (`markDelegationWithdrawn`, `refuseWithdrawnSeries`): a series or task
+   * that was armed then is armed again, on the triggers it kept, so nobody has
+   * to re-arm a dozen automations by hand after "Sign out everywhere" — and
+   * none forgotten stops for good. One armed again since, or stripped of its
+   * triggers, is left as it is. Missed schedule occurrences are not replayed:
+   * it is armed afresh, as when first queued. A trigger that no longer
+   * validates (a dependency deleted meanwhile) leaves it an authorized draft,
+   * and the caller is told why, to fix its triggers and queue it.
+   */
+  private async rearmWithdrawn(task: TaskRecord): Promise<TaskRecord> {
+    if (task.params?.triggerState === 'armed' || !task.params?.draft || !hasActiveTriggers(task.params)) return task;
+    try {
+      return (await this.armStoredTask(task.id));
+    } catch (error) {
+      throw new ValidationError(`Authorized again, but it could not be armed again: ${error instanceof Error ? error.message : String(error)}. `
+        + 'Fix its triggers and queue it.');
+    }
   }
 
   /**
@@ -3795,8 +3821,8 @@ export class KarmaxApi {
   /** A series whose permission to act for its person was withdrawn (revoked,
    * or its person no longer has access) can start no run that could act: it is
    * disarmed (back to a draft, its triggers kept) and the start refused, for
-   * good — the dispatcher skips the event. Authorizing it again and re-arming
-   * it carries it on. */
+   * good — the dispatcher skips the event. Authorizing it again arms it again
+   * (`armedWhenWithdrawn`) and carries it on. */
   private async refuseWithdrawnSeries(series: TaskRecord): Promise<void> {
     const delegationId = (series.params?._authorization as { delegationId?: string } | undefined)?.delegationId;
     // (One that only lapsed was restored first, if its grant was on record.)
@@ -3805,7 +3831,8 @@ export class KarmaxApi {
     if (series.params?.triggerState === 'armed') {
       this.armer?.disarm(series.id);
       const { triggerState: _s, triggerLastFiredAt: _f, triggerPending: _p, ...rest } = series.params as Record<string, unknown>;
-      if (!rest.draft) (await this.deps.store.updateTaskParams(series.id, { ...rest, draft: true } as TaskRecord['params']));
+      const authorization = { ...(rest._authorization as Record<string, unknown> | undefined), armedWhenWithdrawn: true };
+      if (!rest.draft) (await this.deps.store.updateTaskParams(series.id, { ...rest, _authorization: authorization, draft: true } as unknown as TaskRecord['params']));
     }
     throw new EventRunRefused(withdrawal === 'no-access'
       ? `"${series.title}" can no longer act for the person who authorized it: they no longer have access here. Authorize it again to run it.`
@@ -4327,6 +4354,11 @@ export class KarmaxApi {
     // occurrence — so it fired once immediately on being re-queued. Pausing is
     // not missing: a task that was deliberately not armed has nothing to catch up.
     const { triggerState: _s, triggerLastFiredAt: _f, triggerPending: _p, ...rest } = task.params as Record<string, unknown>;
+    // Disarmed by hand: authorizing it again leaves it so (`rearmWithdrawn`).
+    if ((rest._authorization as { armedWhenWithdrawn?: boolean } | undefined)?.armedWhenWithdrawn) {
+      const { armedWhenWithdrawn: _a, ...authorization } = rest._authorization as Record<string, unknown>;
+      rest._authorization = authorization;
+    }
     (await this.deps.store.updateTaskParams(taskId, { ...rest, draft: true } as any));
     return (await this.deps.store.getTask(taskId))!;
   }

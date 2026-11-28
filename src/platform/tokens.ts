@@ -67,8 +67,12 @@ export class HumanDelegationWithdrawn extends Error {
 
 /** Who stopped a task acting for its person, kept on the task as
  * `_authorization.revokedBy` (and on an agent's entry): a principal, when, and
- * — when it was "Sign out everywhere" — whom that signed out (`user:<id>`). */
+ * — when it was "Sign out everywhere" — whom that signed out (`user:<id>`),
+ * and the organization when only its administrator's part of it. */
 export interface RevokedBy { principal: string; at: number; signedOut?: string;
+  /** An organization's administrator stopped what acted for `signedOut` there
+   * only (their sessions stay: they are personal). */
+  organizationId?: string;
   /** A run stopped with its series (`runOf`): its series stands for it, in For
    * me and when it is authorized again (`KarmaxApi.carryRunsOn`). */
   series?: string }
@@ -280,6 +284,8 @@ export class TokenAuthority {
     const who = await name(revokedBy.principal);
     // "Sign out everywhere" says so, and whom it signed out when that was someone else.
     if (!revokedBy.signedOut) return who;
+    if (revokedBy.organizationId) return `${who} (stopped ${await name(revokedBy.signedOut)}'s tasks in ${
+      (await this.store.getOrganization(revokedBy.organizationId))?.name ?? 'their organization'})`;
     return `${who} (${revokedBy.signedOut === revokedBy.principal ? 'signed out everywhere'
       : `signed ${await name(revokedBy.signedOut)} out everywhere`})`;
   }

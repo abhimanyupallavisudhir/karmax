@@ -16247,7 +16247,7 @@ function mainAuthorityParams(v) {
         ${payments}
       </div>
       <div class="params-save-bar" data-save-state="saved">
-        ${stored.revokedBy ? `<span class="task-sub" id="tp-auth-revoked" title="${esc(new Date(stored.revokedBy.at).toLocaleString())}">Revoked by ${esc(revokerLabel(stored.revokedBy.principal, stored.revokedBy.signedOut))}</span>`
+        ${stored.revokedBy ? `<span class="task-sub" id="tp-auth-revoked" title="${esc(new Date(stored.revokedBy.at).toLocaleString())}">Revoked by ${esc(revokerLabel(stored.revokedBy.principal, stored.revokedBy.signedOut, stored.revokedBy.organizationId))}</span>`
           : stored.delegationId && !delegationWithdrawn(v) ? `<button class="btn sm" id="tp-auth-revoke" type="button" hidden
           title="Stop this task acting for the person who authorized it, for good. Someone can authorize it again to carry it on.">Revoke</button>` : ''}
         <span class="save-state" id="tp-auth-status" role="status"></span>
@@ -16265,9 +16265,10 @@ function delegationWithdrawn(v) {
 }
 
 // Who revoked a task's authorization by hand (`_authorization.revokedBy.principal`).
-function revokerLabel(principal, signedOut) {
+function revokerLabel(principal, signedOut, organizationId) {
   const who = (p) => String(p || '').startsWith('user:') ? principalLabel({ kind: 'user', userId: p.slice(5) }) : 'an agent';
   if (!signedOut) return who(principal);
+  if (organizationId) return `${who(principal)} (stopped ${who(signedOut)}'s tasks here)`;
   return `${who(principal)} (${signedOut === principal ? 'signed out everywhere' : `signed ${who(signedOut)} out everywhere`})`;
 }
 
@@ -16329,7 +16330,7 @@ async function wireTaskAuthorization(v) {
   if (revokeBtn) api(`/api/tasks/${encodeURIComponent(v.taskId)}/delegation`)
     .then((state) => { revokeBtn.hidden = !state?.revocable; }, () => undefined);
   revokeBtn?.addEventListener('click', async () => {
-    if (!confirm('Stop this task acting for the person who authorized it? It stops at its next turn; a waiting trigger goes back to a draft.')) return;
+    if (!confirm('Stop this task acting for the person who authorized it? It stops at its next turn; a waiting trigger pauses until it is authorized again.')) return;
     try {
       await api(`/api/tasks/${encodeURIComponent(v.taskId)}/delegation`, { method: 'DELETE' });
       toast('Revoked');
@@ -29942,9 +29943,11 @@ function wireProfileView() {
 
 // "Sign out everywhere" (wiki features/sign-out-everywhere): what ends and what
 // stops, then one button. `self`: the person's own (this device too, so the
-// page goes to sign-in); otherwise an administrator's, for `name`.
+// page goes to sign-in); `organization`: an organization's administrator stops
+// what acts for `name` there only (their sessions are personal: they stay);
+// otherwise an installation administrator's, everywhere.
 const STOPPING_KIND = { series: 'series', trigger: 'trigger', task: '' };
-async function openSignOutEverywhere({ path, self = false, name = '' }) {
+async function openSignOutEverywhere({ path, self = false, organization = false, name = '' }) {
   let preview;
   try { preview = await api(path); } catch (error) { return toast(plainError(error.message), true); }
   const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
@@ -29952,17 +29955,23 @@ async function openSignOutEverywhere({ path, self = false, name = '' }) {
   const dialog = document.createElement('dialog');
   dialog.className = 'modal-card sign-out-dialog';
   dialog.setAttribute('aria-labelledby', 'sign-out-title');
-  const ends = `${plural(preview.sessions, 'session')}${self && preview.sessions ? ' (this one too)' : ''} and ${plural(preview.apps, 'app sign-in')}`;
+  const whom = self ? 'you' : 'them';
+  const ends = organization ? (preview.apps ? `<p class="sign-out-ends">Ends ${plural(preview.apps, 'app sign-in')} limited to this organization.</p>` : '')
+    : `<p class="sign-out-ends">Ends ${plural(preview.sessions, 'session')}${self && preview.sessions ? ' (this one too)' : ''} and ${plural(preview.apps, 'app sign-in')}.</p>`;
   const rows = preview.stopping.map((item) => `<li><a data-spa data-goto href="${esc(projectRoute(item.projectId, item.num ? `tasks/${item.num}` : `tasks/${item.id}`))}">${item.num ? `<span class="mono">#${item.num}</span> ` : ''}${esc(item.title)}</a>`
     + `${STOPPING_KIND[item.kind] ? ` <span class="chip">${STOPPING_KIND[item.kind]}</span>` : ''}${item.inside ? ` <span class="task-sub">+${plural(item.inside, item.kind === 'series' ? 'run' : 'sub-task')}</span>` : ''}</li>`).join('');
-  dialog.innerHTML = `<header class="files-share-head"><h2 id="sign-out-title">Sign ${self ? 'out' : `${esc(name)} out`} everywhere?</h2>
-      ${policyTip(self ? 'For when someone else may have used your account. Afterwards, sign in again and authorize again what you want to keep.'
-        : 'For a compromised account. Their sessions and sign-ins end on every device; their tasks stop in this organization only. They are emailed.')}
+  const title = self ? 'Sign out everywhere?' : organization ? `Stop what acts for ${esc(name)} here?` : `Sign ${esc(name)} out everywhere?`;
+  const tip = self ? 'For when someone else may have used your account. Afterwards, sign in again and authorize again what you want to keep.'
+    : organization ? 'Stops their tasks, series and triggers in this organization and revokes their tokens for it. They are emailed.'
+      : 'For a compromised account. Ends their sessions and sign-ins on every device and stops every task acting for them. They are emailed.';
+  dialog.innerHTML = `<header class="files-share-head"><h2 id="sign-out-title">${title}</h2>
+      ${policyTip(tip)}
       <span class="files-spacer"></span><button class="icon-btn" data-close aria-label="Close" title="Close (Esc)">${ICON.close}</button></header>
-    <p class="sign-out-ends">Ends ${ends}.</p>
-    ${preview.total ? `<details class="sign-out-stopping"><summary>Stops ${plural(preview.total, 'task')} acting for ${self ? 'you' : 'them'}</summary><ul>${rows}</ul></details>`
-      : `<p class="task-sub">No tasks act for ${self ? 'you' : 'them'}${self ? '' : ' here'}.</p>`}
-    <div class="sign-out-actions"><button class="btn" data-close type="button">Cancel</button><button class="btn danger" data-submit type="button">Sign out everywhere</button></div>`;
+    ${ends}
+    ${preview.total ? `<details class="sign-out-stopping"><summary>Stops ${plural(preview.total, 'task')} acting for ${whom}</summary><ul>${rows}</ul></details>`
+      : `<p class="task-sub">No tasks act for ${whom}${organization ? ' here' : ''}.</p>`}
+    ${organization ? `<p class="task-sub">They stay signed in: sessions are personal. To lock a compromised account out, remove them.</p>` : ''}
+    <div class="sign-out-actions"><button class="btn" data-close type="button">Cancel</button><button class="btn danger" data-submit type="button">${organization ? 'Stop their tasks' : 'Sign out everywhere'}</button></div>`;
   dialog.querySelectorAll('[data-close]').forEach((button) => { button.onclick = () => dialog.close(); });
   dialog.querySelectorAll('[data-goto]').forEach((anchor) => anchor.addEventListener('click', () => dialog.close()));
   dialog.querySelector('[data-submit]').addEventListener('click', async (event) => {
@@ -29976,7 +29985,7 @@ async function openSignOutEverywhere({ path, self = false, name = '' }) {
         return location.assign('/');
       }
       dialog.close();
-      toast(`${name || 'They'} signed out everywhere · ${plural(result.stopped.length, 'task')} stopped`);
+      toast(`${organization ? '' : `${name || 'They'} signed out everywhere · `}${plural(result.stopped.length, 'task')} stopped`);
     } catch (error) { event.currentTarget.disabled = false; toast(plainError(error.message), true); }
   });
   dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
@@ -30120,8 +30129,10 @@ async function wireInstallationUsers() {
       return [request && !record ? tipChip('Deletion requested', `Requested ${new Date(request.requestedAt).toLocaleString()}`, 'waiting') : '',
         record ? erasureStateChip(record) : ''].join('');
     };
-    const action = (userId) => !reviews ? ''
+    const erasure = (userId) => !reviews ? ''
       : `<button class="btn sm" data-erasure-user="${esc(userId)}">${cases.has(userId) ? 'Review' : 'Close account…'}</button>`;
+    // A compromised account: everything, everywhere (wiki features/sign-out-everywhere).
+    const action = (userId) => `${known.has(userId) && userId !== S.user?.id ? `<button class="btn sm" data-sign-out-user="${esc(userId)}" title="End their sessions and sign-ins everywhere and stop every task acting for them">Sign out</button>` : ''}${erasure(userId)}`;
     const known = new Set(users.map((user) => user.id));
     // A closed account has left the user directory; its case still needs review.
     const closed = [...cases.values()].filter((record) => !known.has(record.userId)).map((record) => {
@@ -30135,6 +30146,9 @@ async function wireInstallationUsers() {
       ${reviews ? '<div id="account-erasure-panel" aria-live="polite"></div>' : ''}`;
     box.querySelectorAll('[data-erasure-user]').forEach(button => button.addEventListener('click', () =>
       loadAccountErasure(button.dataset.erasureUser).catch(error => toast(error.message, true))));
+    box.querySelectorAll('[data-sign-out-user]').forEach(button => button.addEventListener('click', () => openSignOutEverywhere({
+      path: `/api/users/${encodeURIComponent(button.dataset.signOutUser)}/sign-out-everywhere`,
+      name: users.find((user) => user.id === button.dataset.signOutUser)?.name || '' })));
   } catch (error) { box.innerHTML = `<p class="task-sub">${inlineErrorHtml(error)}</p>`; }
 }
 
@@ -31827,7 +31841,7 @@ async function hydrateOrganizationView(panes = ORGANIZATION_PANES) {
       renderOrganizationRoles();
       $('#org-members').innerHTML = S.organizationMembers.length ? S.organizationMembers.map((m) => {
         const current = m.authorization || { level: m.profileId || 'viewer', scope: 'organization' };
-        return `<div class="member-row authz-member-row" data-org-member="${esc(m.userId)}">${personMarkup(m.userId, m.user)}${m.protectedOwner ? '<span class="chip" title="Recovery ownership is protected; authorization remains editable">Owner</span>' : ''}${authorizationEditorHtml(`org-authorization-${m.userId}`, current, authorizationProjects)}${m.userId === S.user?.id ? '' : `<button class="btn sm org-member-sign-out" type="button" title="Ends their sessions and sign-ins everywhere, and stops their tasks here (a compromised account)">Sign out</button>`}<button class="icon-btn org-member-remove" type="button" title="Remove from organization" aria-label="Remove ${esc(userName(m.userId, m.user))}">×</button></div>`;
+        return `<div class="member-row authz-member-row" data-org-member="${esc(m.userId)}">${personMarkup(m.userId, m.user)}${m.protectedOwner ? '<span class="chip" title="Recovery ownership is protected; authorization remains editable">Owner</span>' : ''}${authorizationEditorHtml(`org-authorization-${m.userId}`, current, authorizationProjects)}${m.userId === S.user?.id ? '' : `<button class="btn sm org-member-sign-out" type="button" title="Stop every task acting for them here and revoke their tokens for this organization">Stop tasks</button>`}<button class="icon-btn org-member-remove" type="button" title="Remove from organization" aria-label="Remove ${esc(userName(m.userId, m.user))}">×</button></div>`;
       }).join('') : '<span class="task-sub">No members.</span>';
       const [teamMembers, invitationList] = await Promise.all([
         Promise.all(S.teams.map((team) => read(`teams/${team.id}/members`).catch(() => []).then((members) => ({ team, members })))),
@@ -31847,7 +31861,7 @@ async function hydrateOrganizationView(panes = ORGANIZATION_PANES) {
         });
         row.querySelector('.org-member-sign-out')?.addEventListener('click', () => openSignOutEverywhere({
           path: `/api/organizations/${encodeURIComponent(S.organizationId)}/members/${encodeURIComponent(row.dataset.orgMember)}/sign-out-everywhere`,
-          name: userName(row.dataset.orgMember) }));
+          organization: true, name: userName(row.dataset.orgMember) }));
         row.querySelector('.org-member-remove')?.addEventListener('click', async () => { if (!confirm('Remove this member from the organization?')) return; try { await api(`/api/organizations/${S.organizationId}/members/${encodeURIComponent(row.dataset.orgMember)}`, { method: 'DELETE' }); await refresh('people'); } catch (e) { toast(e.message, true); } });
       });
       $('#org-teams')?.querySelectorAll('[data-team]').forEach((block) => {

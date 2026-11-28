@@ -67,31 +67,69 @@ describe('signing out everywhere through the API', () => {
     expect((await f.call('GET', '/api/user/app-grants', { cookie: f.cookie })).body.grants).toEqual([]);
   });
 
-  it('lets an administrator sign a member out, and only someone who may change them', async () => {
+  it('lets an organization\'s administrator stop what acts for a member there, never end their sessions; removing them cuts them off', async () => {
     await f.g.store.setOrganizationPlan(f.organization.id, 'team');
     const bob = await f.g.identity.createUser({ name: 'Bob', email: 'bob@example.test', password: 'long-bob-password' });
     await f.g.store.setOrganizationMembership(f.organization.id, bob.id, 'member');
     await f.g.authorization.grant('system:test', { principalId: `user:${bob.id}`, scopeKey: `organization:${f.organization.id}`, profileId: 'developer' });
+    const carol = await f.g.identity.createUser({ name: 'Carol', email: 'carol@example.test', password: 'long-carol-password' });
+    await f.g.store.setOrganizationMembership(f.organization.id, carol.id, 'admin');
+    await f.g.authorization.grant('system:test', { principalId: `user:${carol.id}`, scopeKey: `organization:${f.organization.id}`, profileId: 'administrator' });
     const bobCookie = await signIn(bob.email, 'long-bob-password');
+    const carolCookie = await signIn(carol.email, 'long-carol-password');
     const bobs = await delegatedTask(bob.id, 'Bob\'s report');
     const adas = await delegatedTask(f.user.id, 'Ada\'s report');
     const path = (userId: string) => `/api/organizations/${f.organization.id}/members/${userId}/sign-out-everywhere`;
+    const projectRead = (cookie: string) => f.call('GET', `/api/projects/${f.site.id}`, { cookie });
+    expect((await projectRead(bobCookie)).status).toBe(200);
 
-    // A member may neither look at nor sign out the owner.
+    // A member may neither look at nor stop the owner.
     expect((await f.call('GET', path(f.user.id), { cookie: bobCookie })).status).toBe(403);
     expect((await f.call('POST', path(f.user.id), { cookie: bobCookie }, {})).status).toBe(403);
+    // An organization's administrator may not sign anyone out everywhere: that is the installation's.
+    expect((await f.call('GET', `/api/users/${bob.id}/sign-out-everywhere`, { cookie: carolCookie })).status).toBe(403);
+    expect((await f.call('POST', `/api/users/${bob.id}/sign-out-everywhere`, { cookie: carolCookie }, {})).status).toBe(403);
 
-    const preview = await f.call('GET', path(bob.id), { cookie: f.cookie });
-    expect(preview.body).toMatchObject({ sessions: 1, total: 1, stopping: [{ id: bobs.task.id }] });
-    const done = await f.call('POST', path(bob.id), { cookie: f.cookie }, {});
+    const preview = await f.call('GET', path(bob.id), { cookie: carolCookie });
+    expect(preview.body).toMatchObject({ sessions: 0, total: 1, stopping: [{ id: bobs.task.id }] });
+    const done = await f.call('POST', path(bob.id), { cookie: carolCookie }, {});
     expect(done.status).toBe(200);
-    expect((await me({ cookie: bobCookie })).status).toBe(401);
-    expect((await me({ cookie: f.cookie })).status).toBe(200);
-    await expect(mint(bobs.task.id, bob.id, bobs.delegationId)).rejects.toThrow(/revoked by Ada \(signed Bob out everywhere\)/);
+    expect(done.body).toMatchObject({ sessions: 0, stopped: [bobs.task.id] });
+    // Bob stays signed in (his session is his, and spans organizations); his task here stops.
+    expect((await me({ cookie: bobCookie })).status).toBe(200);
+    await expect(mint(bobs.task.id, bob.id, bobs.delegationId)).rejects.toThrow(/revoked by Carol \(stopped Bob's tasks in Acme\)/);
     await expect(mint(adas.task.id, f.user.id, adas.delegationId)).resolves.toBeDefined();
     expect((await f.g.store.auditRecentByActionPrefix('user.signed-out-everywhere')).find((entry) => entry.detail.userId === bob.id))
-      .toMatchObject({ principalId: `user:${f.user.id}`, scopeKey: `organization:${f.organization.id}`, detail: { userId: bob.id } });
-    // Bob is told, by email.
-    expect(f.g.mailer.sent.at(-1)).toMatchObject({ to: bob.email, subject: expect.stringMatching(/signed out .* everywhere/) });
+      .toMatchObject({ principalId: `user:${carol.id}`, scopeKey: `organization:${f.organization.id}`, detail: { userId: bob.id, sessions: 0 } });
+    expect(f.g.mailer.sent.at(-1)).toMatchObject({ to: bob.email, subject: 'Your tasks in Acme were stopped' });
+
+    // What cuts a compromised session off from this organization: removing the
+    // member. Every request is authorized against live membership.
+    expect((await f.call('DELETE', `/api/organizations/${f.organization.id}/members/${bob.id}`, { cookie: carolCookie })).status).toBe(200);
+    expect((await me({ cookie: bobCookie })).status).toBe(200);
+    expect((await projectRead(bobCookie)).status).toBe(403);
+  });
+
+  it('lets an installation\'s administrator sign someone out everywhere', async () => {
+    const dan = await f.g.identity.createUser({ name: 'Dan', email: 'dan@example.test', password: 'long-dan-password' });
+    await f.g.store.setOrganizationMembership(f.organization.id, dan.id, 'member');
+    await f.g.authorization.grant('system:test', { principalId: `user:${dan.id}`, scopeKey: `organization:${f.organization.id}`, profileId: 'developer' });
+    const dansCookie = await signIn(dan.email, 'long-dan-password');
+    // The installation's operator (`user:write` across the installation).
+    await f.g.authorization.grant('system:test', { principalId: `user:${f.user.id}`, scopeKey: 'global', profileId: 'god' });
+    const dans = await delegatedTask(dan.id, 'Dan\'s report');
+    const path = `/api/users/${dan.id}/sign-out-everywhere`;
+    // Not someone else's to do, even for themselves through this route.
+    expect((await f.call('POST', path, { cookie: dansCookie }, {})).status).toBe(403);
+    expect((await f.call('GET', path, { cookie: f.cookie })).body).toMatchObject({ sessions: 1, total: 1 });
+    const done = await f.call('POST', path, { cookie: f.cookie }, {});
+    expect(done.status, JSON.stringify(done.body)).toBe(200);
+    expect(done.body).toMatchObject({ sessions: 1, stopped: [dans.task.id] });
+    expect((await me({ cookie: dansCookie })).status).toBe(401);
+    expect((await me({ cookie: f.cookie })).status).toBe(200);
+    await expect(mint(dans.task.id, dan.id, dans.delegationId)).rejects.toThrow(/revoked by Ada \(signed Dan out everywhere\)/);
+    expect((await f.g.store.auditRecentByActionPrefix('user.signed-out-everywhere')).find((entry) => entry.detail.userId === dan.id))
+      .toMatchObject({ principalId: `user:${f.user.id}`, detail: { userId: dan.id, sessions: 1 } });
+    expect(f.g.mailer.sent.at(-1)).toMatchObject({ to: dan.email, subject: expect.stringMatching(/signed out .* everywhere/) });
   });
 });

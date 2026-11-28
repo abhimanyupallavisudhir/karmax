@@ -224,21 +224,92 @@ describe.each(storeBackends)('signing out everywhere ($name)', ({ open }) => {
     expect(signals).toContainEqual({ taskId: run.id, name: 'retry' });
   });
 
-  it('as an administrator: ends their sessions and sign-ins everywhere, but stops their work only in that organization', async () => {
+  it('as an organization\'s administrator: stops only what is that organization\'s, and leaves their sessions', async () => {
     const { underWay, elsewhere, bobs } = await automations();
+    const scopedHere = await grants.create({ userId: 'alice', kind: 'token', clientId: 'personal-token', name: 'Acme CI', expiresAt: Date.now() + 86_400_000,
+      ceiling: { organizationId } });
     const scopedElsewhere = await grants.create({ userId: 'alice', kind: 'token', clientId: 'personal-token', name: 'side CI', expiresAt: Date.now() + 86_400_000,
       ceiling: { organizationId: otherOrganizationId } });
     const cli = await grants.create({ userId: 'alice', kind: 'cli', clientId: 'tavya-cli', name: 'laptop' });
+    const browser = (await tokens.mintPrincipal('user:alice', ['task:read'], undefined, 60_000, undefined, 'session-laptop')).token;
+    const acmeToken = (await tokens.mintPrincipal('user:alice', ['task:read'], projectId, 60_000, organizationId)).token;
+    await store.savePushSubscription('alice', { endpoint: 'https://push.example/alice', keys: { p256dh: 'k', auth: 'a' } } as any);
+
+    expect(await signOut.preview({ userId: 'alice', by: 'user:bob', organizationId })).toMatchObject({ sessions: 0, apps: 1 });
     const result = await signOut.run({ userId: 'alice', by: 'user:bob', organizationId });
-    expect(result.sessions).toBe(2);
-    expect([...sessions.values()]).toEqual(['bob']);
-    expect(await grants.get(cli.id)).toBeUndefined();
+    expect(result).toMatchObject({ sessions: 0, apps: 1, devices: 0 });
+    // Her sessions, unscoped sign-ins, devices and other organizations' tokens are hers, not Acme's.
+    expect([...sessions.values()].filter((owner) => owner === 'alice')).toHaveLength(2);
+    expect(await tokens.verify(browser)).toBeDefined();
+    expect(await grants.get(cli.id)).toBeDefined();
     expect(await grants.get(scopedElsewhere.id)).toBeDefined();
-    expect(await mintError(underWay.id)).toMatch(/was revoked by Bob \(signed Alice out everywhere\)\./);
+    expect(await store.listPushSubscriptions('alice')).toHaveLength(1);
+    // What is Acme's ends.
+    expect(await grants.get(scopedHere.id)).toBeUndefined();
+    expect(await tokens.verify(acmeToken)).toBeUndefined();
+    expect(await mintError(underWay.id)).toMatch(/was revoked by Bob \(stopped Alice's tasks in Acme\)\./);
     await expect(turn(elsewhere.id, 'alice', otherProjectId, otherOrganizationId)).resolves.toBeDefined();
     await expect(turn(bobs.id, 'bob')).resolves.toBeDefined();
     const [summary] = await store.auditRecentByActionPrefix('user.signed-out-everywhere');
-    expect(summary).toMatchObject({ principalId: 'user:bob', scopeKey: `organization:${organizationId}`, detail: { userId: 'alice', organizationId } });
+    expect(summary).toMatchObject({ principalId: 'user:bob', scopeKey: `organization:${organizationId}`, detail: { userId: 'alice', organizationId, sessions: 0 } });
+    expect((await store.auditRecentByActionPrefix('task.delegation.revoked')).find((entry) => entry.detail.taskId === underWay.id))
+      .toMatchObject({ principalId: 'user:bob', detail: { signedOut: 'user:alice', organizationId } });
+  });
+
+  it('as an installation\'s administrator: everything, everywhere', async () => {
+    const { underWay, elsewhere } = await automations();
+    const cli = await grants.create({ userId: 'alice', kind: 'cli', clientId: 'tavya-cli', name: 'laptop' });
+    const result = await signOut.run({ userId: 'alice', by: 'user:bob' });
+    expect(result.sessions).toBe(2);
+    expect([...sessions.values()]).toEqual(['bob']);
+    expect(await grants.get(cli.id)).toBeUndefined();
+    expect(await mintError(underWay.id)).toMatch(/was revoked by Bob \(signed Alice out everywhere\)\./);
+    expect(await turn(elsewhere.id, 'alice', otherProjectId, otherOrganizationId).then(() => '', (error: Error) => error.message))
+      .toMatch(/signed Alice out everywhere/);
+  });
+
+  it('authorizing again arms again what the revocation disarmed, and leaves what its person disarmed', async () => {
+    const { series, trigger, draft } = await automations();
+    const pausedByHand = await task('Paused', { draft: true, triggers: [{ kind: 'event', type: 'deploy.done' }] });
+    await authorized(pausedByHand);
+    await signOut.run({ userId: 'alice', by: 'user:alice' });
+    expect((await store.getTask(series.id))!.params).toMatchObject({ draft: true, _authorization: { armedWhenWithdrawn: true } });
+    expect((await store.getTask(pausedByHand.id))!.params._authorization).not.toHaveProperty('armedWhenWithdrawn');
+
+    const alice = await person('alice', ['*']);
+    for (const id of [series.id, trigger.id, draft.id, pausedByHand.id]) await api.setTaskAuthorization(alice, id, 'developer');
+    for (const id of [series.id, trigger.id]) {
+      const after = (await store.getTask(id))!.params;
+      expect(after.triggerState, id).toBe('armed');
+      expect(after.draft).toBeFalsy();
+      expect(after._authorization).not.toHaveProperty('armedWhenWithdrawn');
+      expect(after._authorization).not.toHaveProperty('revokedBy');
+    }
+    // Drafts before stay drafts.
+    for (const id of [draft.id, pausedByHand.id]) expect((await store.getTask(id))!.params, id).toMatchObject({ draft: true });
+    expect((await store.getTask(pausedByHand.id))!.params.triggerState).toBeUndefined();
+
+    // The next trigger starts a run again, acting for her.
+    const dispatcher = (await tokens.mintPrincipal('system:triggers', ['*'])).token;
+    const fired = await api.fireTriggeredTask(dispatcher, series.id, 'clone');
+    const runId = fired.startedTaskId;
+    expect((await store.runsOf(series.id)).map((t) => t.id)).toContain(runId);
+    await expect(turn(runId)).resolves.toBeDefined();
+  });
+
+  it('a revocation by hand, too: Authorize again arms it again; disarming it meanwhile keeps it disarmed', async () => {
+    const one = await task('Hourly', { repeatable: true, triggerState: 'armed', triggers: [{ kind: 'schedule', cron: '0 * * * *' }] });
+    await authorized(one);
+    const two = await task('On deploy', { triggerState: 'armed', triggers: [{ kind: 'event', type: 'deploy.done' }] });
+    await authorized(two);
+    const alice = await person('alice', ['*']);
+    for (const id of [one.id, two.id]) expect(await api.revokeTaskDelegation(alice, id)).toMatchObject({ disarmed: true });
+    // She returns the second to a draft herself before authorizing it again.
+    await api.cancelTrigger(alice, two.id);
+    for (const id of [one.id, two.id]) await api.setTaskAuthorization(alice, id, 'developer');
+    expect((await store.getTask(one.id))!.params.triggerState).toBe('armed');
+    expect((await store.getTask(two.id))!.params).toMatchObject({ draft: true });
+    expect((await store.getTask(two.id))!.params.triggerState).toBeUndefined();
   });
 
   it('stops only the agent that acts for them when a task\'s main agent acts for someone else', async () => {

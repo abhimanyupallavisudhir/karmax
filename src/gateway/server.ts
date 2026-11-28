@@ -286,6 +286,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (p === '/api/metrics') return 'diagnostic:read';
   if (p.startsWith('/api/processes')) return read ? 'process:read' : 'process:kill';
   if (p === '/api/users/erasure-cases' || /^\/api\/users\/[^/]+\/erasure(?:\/export)?$/.test(p)) return 'user:write';
+  // What it would stop lists someone's tasks everywhere: as much as doing it.
+  if (/^\/api\/users\/[^/]+\/sign-out-everywhere$/.test(p)) return 'user:write';
   if (p.startsWith('/api/users')) return read ? 'user:read' : 'user:write';
   // Anyone signed in may report an error they saw (wiki features/error-reports);
   // a task's is read from the task, which the handler checks they can see.
@@ -922,22 +924,28 @@ export class Gateway {
       identity: this.deps.identity });
   }
 
-  /** An administrator signed someone out everywhere: they are told by email,
-   * as a security notice (their next sign-in shows nothing else of it). */
-  private async tellSignedOut(req: http.IncomingMessage, userId: string, organizationId: string, by: string): Promise<void> {
+  /** An administrator signed someone out everywhere (an installation's) or
+   * stopped what acts for them in `organizationId` (an organization's): they
+   * are told by email, as a security notice. */
+  private async tellSignedOut(req: http.IncomingMessage, userId: string, by: string, organizationId?: string): Promise<void> {
     try {
       if (!this.deps.email || !(await this.deps.email.configured())) return;
       const user = (await this.deps.identity?.userById(userId));
       if (!user?.email) return;
       const site = (await this.siteName);
-      const organization = (await this.deps.store.getOrganization(organizationId))?.name ?? 'an organization';
+      const organization = organizationId ? (await this.deps.store.getOrganization(organizationId))?.name ?? 'an organization' : undefined;
       const who = by.startsWith('user:') ? ((await this.deps.identity?.userById(by.slice(5)))?.name ?? 'An administrator') : 'An administrator\'s agent';
       const link = `${this.publicUrl(req)}/`;
       const { emailHtml } = await import('../auth/identity.js');
-      const text = `${who}, an administrator of ${organization}, signed you out of ${site} everywhere. Your tasks there that acted for you have stopped.`;
-      await this.deps.email.send({ to: user.email, subject: `You were signed out of ${site} everywhere`,
-        text: `${text}\n\nSign in again to carry on, and authorize again what you want to keep:\n\n${link}`,
-        html: emailHtml('You were signed out everywhere', text, 'Sign in', link,
+      const [subject, heading, text, next] = organization
+        ? [`Your tasks in ${organization} were stopped`, 'Your tasks were stopped',
+          `${who}, an administrator of ${organization}, stopped every task there that acted for you and revoked your tokens for it.`,
+          'Authorize again what you want to keep:']
+        : [`You were signed out of ${site} everywhere`, 'You were signed out everywhere',
+          `${who}, an administrator of ${site}, signed you out everywhere. Your tasks that acted for you have stopped.`,
+          'Sign in again to carry on, and authorize again what you want to keep:'];
+      await this.deps.email.send({ to: user.email, subject, text: `${text}\n\n${next}\n\n${link}`,
+        html: emailHtml(heading, text, organization ? 'Open' : 'Sign in', link,
           'If you did not expect this, reply to your administrator.', site) });
     } catch (error) { console.error('[sign-out] notice failed:', error instanceof Error ? error.message : error); }
   }
@@ -2936,8 +2944,24 @@ export class Gateway {
         res.setHeader('set-cookie', this.sessionCookie(req, ''));
         return this.json(res, 200, result);
       }
-      // An administrator signs a member out everywhere (a compromised account):
-      // their sessions and sign-ins end everywhere, their work stops here.
+      // An installation administrator signs someone out everywhere (a
+      // compromised account): all of it, as if they had done it themselves.
+      const userSignOut = p.match(/^\/api\/users\/([^/]+)\/sign-out-everywhere$/);
+      if (userSignOut && (method === 'GET' || method === 'POST')) {
+        const userId = userSignOut[1]!;
+        if (!(await this.deps.identity?.userById(userId))) return this.json(res, 404, { error: 'no such user' });
+        const by = actorPrincipal(callerIdentity.actor);
+        const scope = { userId, by };
+        if (method === 'GET') return this.json(res, 200, await this.signOutEverywhere().preview(scope));
+        const result = await this.signOutEverywhere().run(scope);
+        if (by !== `user:${userId}`) void this.tellSignedOut(req, userId, by);
+        else res.setHeader('set-cookie', this.sessionCookie(req, ''));
+        return this.json(res, 200, result);
+      }
+      // An organization's administrator stops what acts for a member here (its
+      // tasks, tokens and sign-ins limited to it, chat links through its bots).
+      // Their sessions are personal and span organizations, so they stay;
+      // removing the member is what cuts a compromised account off from here.
       const memberSignOut = p.match(/^\/api\/organizations\/([^/]+)\/members\/([^/]+)\/sign-out-everywhere$/);
       if (memberSignOut && (method === 'GET' || method === 'POST')) {
         const [, organizationId, userId] = memberSignOut as unknown as [string, string, string];
@@ -2949,7 +2973,7 @@ export class Gateway {
         const scope = { userId, by, organizationId };
         if (method === 'GET') return this.json(res, 200, await this.signOutEverywhere().preview(scope));
         const result = await this.signOutEverywhere().run(scope);
-        if (by !== `user:${userId}`) void this.tellSignedOut(req, userId, organizationId, by);
+        if (by !== `user:${userId}`) void this.tellSignedOut(req, userId, by, organizationId);
         return this.json(res, 200, result);
       }
       if (p === '/api/logout' && method === 'POST') {
