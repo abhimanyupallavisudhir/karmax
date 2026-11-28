@@ -18,6 +18,13 @@ describe('console static assets', () => {
     });
   });
 
+  it('lets the service worker fetch its own origin, whatever the proxy adds to answers without a policy', () => {
+    const policy = staticAssetHeaders('/srv/krmax/web/service-worker.js')['content-security-policy'];
+    expect(policy).toContain("connect-src 'self'");
+    expect(policy).toContain("img-src 'self'");
+    expect(policy).toContain("default-src 'none'");
+  });
+
   it('changes the console revision when a deploy replaces app.js', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-static-revision-'));
     dirs.push(dir);
