@@ -61,7 +61,7 @@ describe('progress on a terminal', () => {
     h.advance(9_000);
     expect(h.screen().at(-1)).not.toContain('waiting on');
     h.advance(3_000);
-    expect(h.screen().at(-1)).toContain('waiting on tavya storage (pulling solib-code/experiments/results), no progress for 12 s');
+    expect(h.screen().at(-1)).toContain('no progress for 12 s, waiting on tavya storage (pulling solib-code/experiments/results)');
     phase.update({ bytes: 2000 });
     h.advance(100);
     expect(h.screen().at(-1)).not.toContain('waiting on');

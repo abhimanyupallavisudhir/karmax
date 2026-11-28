@@ -159,7 +159,8 @@ export class Phase {
   pace(now: number): string {
     const stalled = this.stalledFor(now);
     if (stalled >= this.progress.stallMs) {
-      return `${this.waitingFor ? `waiting on ${this.waitingFor}` : 'waiting'}, no progress for ${duration(stalled).replace(/\.\d/, '')}`;
+      // The duration first: a narrow terminal cuts the end of the line.
+      return `no progress for ${duration(stalled).replace(/\.\d/, '')}${this.waitingFor ? `, waiting on ${this.waitingFor}` : ''}`;
     }
     const rate = this.rate(now);
     const total = this.total.bytes;

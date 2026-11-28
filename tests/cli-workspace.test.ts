@@ -160,6 +160,25 @@ it('clones, pulls and pushes an on-demand resource whole, part by part', async (
   expect(fs.existsSync(path.join(two, 'pages', '0.txt'))).toBe(false);
 });
 
+it('counts what every resource pulled at once already had in place', async () => {
+  const f = await fixture();
+  const notes = await f.store.createResourceAttachment({ organizationId: f.project.organizationId!, projectId: f.project.id,
+    name: 'notes', driver: 'volume@1', target: { kind: 'path', path: 'notes' }, access: 'write', isolation: 'fork',
+    source: {}, credentialHandles: [], publish: 'review' });
+  await f.resources.importFiles(notes.id, [{ path: 'scan.bin', data: Buffer.alloc(1_000_000, 7) }]);
+  expect((await f.tavya(f.laptop, ['clone', f.project.id, 'one'])).code).toBe(0);
+  const root = path.join(f.laptop, 'one');
+  // The server has newer versions of both, holding the same files: each restore finds everything in place.
+  const state = path.join(root, '.tavya', 'workspace.json');
+  const workspace = JSON.parse(fs.readFileSync(state, 'utf8'));
+  for (const resource of Object.values(workspace.resources) as Array<{ revisionId?: string }>) resource.revisionId = 'revision_older';
+  fs.writeFileSync(state, JSON.stringify(workspace));
+  const pulled = await f.tavya(root, ['pull']);
+  expect(pulled.code, pulled.stderr).toBe(0);
+  // raw_data is 2.1 MB and notes 1.0 MB: both restores ran side by side and both count.
+  expect(pulled.stderr).toMatch(/^Data: 3\.1 MB, 14 files \(3\.1 MB of it already here\); 2 pulled \(/m);
+});
+
 it('resolves a renamed organization\'s old slug in references and console URLs', async () => {
   const responses: Record<string, unknown> = {
     '/api/organizations': [{ id: 'org_a', name: 'Acme Labs', slug: 'acme-labs', previousSlugs: ['acme'] }],

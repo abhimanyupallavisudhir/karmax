@@ -134,7 +134,9 @@ export async function pullResources(api: Api, workspace: Workspace, out: Output,
   try {
     await eachLimited(wanted, RESOURCES_AT_ONCE, async (resource) => {
       const meter = transfers.start(resource.path, { bytes: resource.bytes ?? 0, files: resource.files ?? 0 }, resource.shape === 'file');
-      present += await transferResource(api, workspace, resource, meter);
+      // Not `present += await …`: that reads `present` before the await, losing what the other lanes add meanwhile.
+      const here = await transferResource(api, workspace, resource, meter);
+      present += here;
       meter.done();
       results[resource.name] = 'pulled';
     });
