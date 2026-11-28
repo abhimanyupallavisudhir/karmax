@@ -82,6 +82,7 @@ import type { AgentWait, CheckoutApprovals } from './contract.js';
 import { SIG, SIG_AGENT_TURN_STATE, TASK_WORKFLOW_TASK_TIMEOUT } from './names.js';
 import { agentTurnId } from './turn-id.js';
 import { taskBranch } from '../domain/brand.js';
+import { withChangedFiles } from '../domain/changed-files.js';
 import { conversationPublisher, OUT_OF_CREDITS, type TurnConversationBase } from '../domain/view-publication.js';
 import { unattendedJobsReminder, waitForAgent } from './agent-wait.js';
 import { ADOPT_ATTACHED_REPOSITORIES, KEEP_FINAL_WORKSPACE, adoptedProjectConfig, adoptedRepositoriesNote, keptWorkspaceNote } from '../domain/adopted-repositories.js';
@@ -191,8 +192,11 @@ const turnPreparation = proxyActivities<TurnPreparationActivities>({
 // (and the other single-agent workflows) keep working unchanged.
 export const followUpSignal = defineSignal<[Message, string?]>('followUp');
 /** Escalate: redirect the request this task is waiting on to other people
- * (v1.27). A Responder agent's own escalation takes effect when its turn ends. */
-export const rerouteSignal = defineSignal<[{ audience: string[]; detail?: string }]>('reroute');
+ * (v1.27). A Responder agent's own escalation takes effect when its turn ends.
+ * `message`: the new wording, said in the conversation as its author's own (the
+ * task's agent rewording its question); histories before it carry none, so
+ * their replay is unchanged. */
+export const rerouteSignal = defineSignal<[{ audience: string[]; detail?: string; message?: Message }]>('reroute');
 /** Stop one agent, like Ctrl+C (v1.27): its turn ends now — working, or still
  * waiting for a credential, host capacity, a retry or people — or, if it is
  * only queued, it does not run. The task goes on; a stopped main agent waits
@@ -388,6 +392,9 @@ const STAGES_WAIT_FOR_CAPACITY = 'stages-wait-for-capacity-v1';
 const CAPACITY_WAIT_ENDS_IN_ASK = 'stages-capacity-wait-ends-in-ask-v1';
 /** A pause a message interrupted goes on after the turn that answered it. */
 const PAUSE_GOES_ON = 'pause-goes-on-after-interruption-v1';
+/** A `needs_input` question asked only through pause's `message` is said in
+ * the conversation, so it (and its form) outlives the wait (#1060). */
+const ASK_IN_CONVERSATION = 'needs-input-asked-in-conversation-v1';
 /** A task whose branches all landed as their own pull requests still reviews
  * the data it changed, instead of finishing and losing it with its world. */
 const SEVERAL_BRANCHES_DATA_REVIEW = 'several-branches-data-review-v1';
@@ -2196,11 +2203,25 @@ async function softwareDevImpl(
     if (responsiveHumanHold && humanPauseActive)
       humanPauseWake = { kind: 'followUp', role };
   });
-  setHandler(rerouteSignal, async ({ audience, detail }) => {
+  setHandler(rerouteSignal, async ({ audience, detail, message }) => {
     if (!multiAgent || !Array.isArray(audience) || !audience.length) return;
-    if (runningParticipant === 'responder') { pendingReroute = { audience: [...audience], ...(detail ? { detail } : {}) }; return; }
+    // A redirect's new wording is said in the conversation, once: addressed to
+    // the people asked, it wakes no agent, and its author has seen its own words.
+    const say = () => whenLoaded(() => {
+      if (!message?.text?.trim() || msgs.some((m) => m.id === message.id)) return;
+      if (msgs.findLast((m) => m.role === 'agent')?.text.trim() === message.text.trim()) return;
+      const caughtUp = !mainUnread();
+      msgs.push({ ...message, role: 'agent', ts: message.ts || Date.now() });
+      if (caughtUp && messageAuthor(message) === MAIN_AGENT) seen = msgs.length;
+    });
+    if (runningParticipant === 'responder') {
+      pendingReroute = { audience: [...audience], ...(detail ? { detail } : {}) };
+      say();
+      return;
+    }
     if (waitingFor?.kind !== 'human' && waitingFor?.kind !== 'parent') return;
     waitingFor = { ...waitingFor, kind: 'human', audience: [...audience], ...(detail ? { detail } : {}) };
+    say();
     await publish();
   });
   setHandler(stopAgentSignal, async ({ key, by, byLabel }) => {
@@ -2844,7 +2865,7 @@ async function softwareDevImpl(
       if (manual && world && patched('software-dev-manual-error-proposal-v1')) {
         const preserved = await core.buildReview(world as any, base).catch(() => undefined);
         if (preserved?.changedFiles.length) {
-          reviewInfo = { ...reviewInfo, changedFiles: preserved.changedFiles };
+          reviewInfo = withChangedFiles(reviewInfo, preserved);
           escalationAction = manual.action;
         }
       }
@@ -4296,7 +4317,7 @@ Inspect the complete current diff and specifically compare its delta from the re
     if (!whole || cancelled) return;
     const fresh = await core.buildReview(whole as WorldHandle, base, landedHeads()).catch(() => undefined);
     if (!fresh) return;
-    reviewInfo = { ...reviewInfo, changedFiles: fresh.changedFiles };
+    reviewInfo = withChangedFiles(reviewInfo, fresh);
     await publish();
   }
 
@@ -5223,6 +5244,17 @@ Inspect the complete current diff and specifically compare its delta from the re
       const needsInput = pauseWait.needsInput;
       if (!needsInput) await replyUnasked();
       const question = needsInput?.message ?? (turn.output?.trim() || 'The agent paused for your input.');
+      // A question asked only through pause's `message` is said in the
+      // conversation as the main agent's own words, once: there it stays after
+      // the wait, and a form in it shows as answered (ASK_IN_CONVERSATION).
+      let questionSaid = false;
+      const sayQuestion = () => {
+        if (questionSaid || !needsInput?.message || needsInput.message.trim() === turn.output?.trim()) return;
+        questionSaid = true;
+        const caughtUp = !mainUnread();
+        msgs.push({ id: `ask-${msgs.length}`, role: 'agent', text: needsInput.message, ts: Date.now() });
+        if (caughtUp) seen = msgs.length;
+      };
       const routed = !!needsInput && !needsInput.audience?.length;
       const askedParent = routed && await notifyParent('needs_info', question);
       const route = routed && !askedParent && routedInputResponder ? liveResponder : undefined;
@@ -5232,11 +5264,7 @@ Inspect the complete current diff and specifically compare its delta from the re
         waitingFor = { kind: 'responder', detail: question };
         // The Responder reads the conversation, so a question asked only through
         // pause's `message` is said there as the main agent's own words.
-        if (multiAgent && needsInput.message && needsInput.message.trim() !== turn.output?.trim()) {
-          const caughtUp = !mainUnread();
-          msgs.push({ id: `ask-${msgs.length}`, role: 'agent', text: needsInput.message, ts: Date.now() });
-          if (caughtUp) seen = msgs.length;
-        }
+        if (multiAgent) sayQuestion();
         await publish();
         const answer = await responderTurn(route, question);
         waitingFor = undefined;
@@ -5248,6 +5276,7 @@ Inspect the complete current diff and specifically compare its delta from the re
       }
       const rerouted = pendingReroute;
       pendingReroute = undefined;
+      if (needsInput && patched(ASK_IN_CONVERSATION)) sayQuestion();
       // A paused agent can be stopped too: its pause ends without resuming it.
       if (multiAgent) turnOwners.push(MAIN_AGENT);
       const note = await waitForAgent(pauseWait, {
@@ -5545,11 +5574,15 @@ Inspect the complete current diff and specifically compare its delta from the re
       if (landedSoFar) changedFilesStale = false;
       const auto = await (landedSoFar ? core.buildReview(world as any, base, landedSoFar) : core.buildReview(world as any, base)).catch(() => undefined);
       if (auto) {
+        // The list, its count and a summary that only counts files come from
+        // this one build, so the conversation and the rail never disagree.
+        const rebuilt = withChangedFiles(reviewInfo, auto);
         reviewInfo = {
           // Prefer the agent's terse caption; fall back to the git-derived summary.
           caption: reviewInfo?.caption,
-          summary: reviewInfo?.summary ?? auto.summary,
-          changedFiles: auto.changedFiles,
+          summary: rebuilt.summary,
+          changedFiles: rebuilt.changedFiles,
+          changedFileCount: rebuilt.changedFileCount,
           ...(reviewInfo?.actions ? { actions: reviewInfo.actions } : {}),
           ...(reviewInfo?.links ? { links: reviewInfo.links } : {}),
           ...(reviewInfo?.html ? { html: reviewInfo.html } : {}),
@@ -6977,7 +7010,7 @@ Inspect the complete current diff and specifically compare its delta from the re
   status = 'done';
   // What it proposed has landed: "Changed files" no longer lists it.
   changedFilesStale = false;
-  if (reviewInfo?.changedFiles?.length && patched(CHANGED_FILES_AFTER_LANDING)) reviewInfo = { ...reviewInfo, changedFiles: [] };
+  if (reviewInfo?.changedFiles?.length && patched(CHANGED_FILES_AFTER_LANDING)) reviewInfo = { ...reviewInfo, changedFiles: [], ...(reviewInfo.changedFileCount !== undefined ? { changedFileCount: 0 } : {}) };
   // The landing adds to the work summary; it never replaces it.
   const landed = landedNote(world, target, sha);
   if (landed) reviewInfo = { ...reviewInfo, summary: reviewInfo?.summary ? `${reviewInfo.summary}\n\n${landed}` : landed };

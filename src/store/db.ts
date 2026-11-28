@@ -5039,6 +5039,17 @@ export class Store {
     });
   }
 
+  /** Every permanent co-ordinator, with its params (wiki features/coordinator
+   * § Role prompt: the boot refresh of role prompts nobody edited). */
+  async coordinatorTasks(): Promise<Array<{ id: string; projectId: string; params: Record<string, unknown>; status?: string }>> {
+    const rows = (await this.db.prepare(`SELECT id, projectId, params, json_extract(lastView, '$.status') AS status FROM tasks
+      WHERE json_extract(params, '$.coordinator') IS NOT NULL ORDER BY createdAt`).all()) as Array<{ id: string; projectId: string; params: unknown; status?: string | null }>;
+    return rows.flatMap((row) => {
+      const params = (typeof row.params === 'string' ? JSON.parse(row.params) : row.params) as Record<string, unknown>;
+      return coordinatorSetting(params) ? [{ id: row.id, projectId: row.projectId, params, ...(row.status ? { status: row.status } : {}) }] : [];
+    });
+  }
+
   /** Runs spawned from a series (repeatable template), newest first, archived
    *  ones included. Filtered in SQL, and without their conversations: a daily
    *  series has hundreds of runs, and its lists need each one's status only. */
@@ -5738,6 +5749,18 @@ export class Store {
   async listInbox(userId: string, organizationId: string, opts: { unreadOnly?: boolean; limit?: number } = {}): Promise<InboxItem[]> {
     const sql = `SELECT * FROM inbox WHERE userId=? AND organizationId=?${opts.unreadOnly ? ' AND unread=1' : ''} ORDER BY urgency DESC, createdAt DESC LIMIT ?`;
     return ((await this.db.prepare(sql).all(userId, organizationId, Math.max(1, Math.min(opts.limit ?? 200, 1000)))) as any[]).map(rowToInbox);
+  }
+
+  /** What each approval row asks, in words, where its event says
+   * (`payload.ask`: src/domain/permission-ask.ts): inbox id → text. */
+  async inboxAsks(items: readonly InboxItem[]): Promise<Map<string, string>> {
+    const out = new Map<string, string>();
+    for (const item of items) {
+      if (item.kind !== 'approval-requested' || item.subject) continue;
+      const ask = (await this.eventBySeq(item.taskId, item.eventSeq))?.payload?.ask;
+      if (typeof ask === 'string' && ask) out.set(item.id, ask);
+    }
+    return out;
   }
 
   /**

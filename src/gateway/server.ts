@@ -1,12 +1,13 @@
 import { computerDefaults, saveOrganizationComputer, saveProjectComputer, splitComputerValues } from '../platform/computer-settings.js';
-import { ASK_SETTINGS, ASK_TARGETS, askTarget } from '../domain/coordinator.js';
-import { CEO_CREDENTIAL_GRANTS, CEO_PRINCIPAL, ceoAuthorization, ceoScopeOf, ensureCeo } from '../platform/ceo.js';
+import { ASK_SETTINGS, ASK_TARGETS, askTarget, coordinatorRolePrompt, COORDINATOR_ROLE_VERSION } from '../domain/coordinator.js';
+import { CEO_CREDENTIAL_GRANTS, CEO_PRINCIPAL, ceoAuthorization, ceoScopeOf, coordinatorRoleKind, ensureCeo } from '../platform/ceo.js';
 import { type AutonomyScope, type ProjectAutonomy } from '../domain/autonomous-projects.js';
 import { machineWaits, type MachineWait } from '../world/machine-wait.js';
 import { REPOSITORY_ROUTE } from '../world/resource-repository.js';
 import { clientAddress, ClientRequestLimits } from './client-address.js';
 import { parseDay, SiteAnalytics, siteAnalyticsReport } from '../platform/site-analytics.js';
 import { beaconSource, crawlerOf } from '../domain/site-analytics.js';
+import { checkForm, fillFormTemplate, formValues, messageFormPolicy } from '../domain/message-forms.js';
 import { keepAuthorized, socketLifetime } from './socket-lifetime.js';
 import type { PasskeyCredential } from '../autonomy/passkey.js';
 import { ExecutionOutput } from './execution-output.js';
@@ -144,6 +145,7 @@ import { ensureProjectWikiRemote, moveProjectWikiToGithub } from '../wiki/projec
 import { worldRepos, worldWorkingDirectory, worldWorkingRelativePath, type WorldHandle } from '../world/types.js';
 import { enumerateCredentials, normalizePolicy, resolveCredentials } from '../platform/credentials.js';
 import { clientWentAway, errorStatus } from './error-status.js';
+import { decidedText, withDecisionMaker } from '../platform/decision-maker.js';
 import { defaultAgentProfile, projectReadiness, usableAgentCredentials, type ReadinessDeps } from '../platform/readiness.js';
 import { errorReporter, reportError, reportFromPerson } from '../platform/error-reports.js';
 import { errorReportSettings, saveErrorReportSettings } from '../platform/error-fixer.js';
@@ -286,6 +288,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // Anyone signed in may report an error they saw (wiki features/error-reports);
   // a task's is read from the task, which the handler checks they can see.
   if (p === '/api/error-reports' && !read) return 'none';
+  // The save it relays is checked as its own request (Gateway.asCaller).
+  if (p === '/api/message-forms/save' && !read) return 'none';
   if (p === '/api/user/export' || p === '/api/user/default-organization' || p === '/api/user/preferences' || p === '/api/user/paid-subscriptions' || p === '/api/user/plans'
     || p === '/api/user/onboarding' || p === '/api/user/onboarding/reset' || p === '/api/user/account-deletion-request') return 'none';
   // A signed-in person always owns their own Git identity. It is not an
@@ -488,6 +492,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/projects\/[^/]+\/readiness$/.test(p)) return 'task:read';
   // Making a project run itself rewrites its Task defaults (wiki features/autonomy).
   if (/^\/api\/projects\/[^/]+\/autonomy$/.test(p)) return read ? 'project:read' : 'project:settings:write';
+  // A co-ordinator's default role text, for the task form (wiki features/coordinator § Role prompt).
+  if (/^\/api\/projects\/[^/]+\/coordinator-role$/.test(p)) return 'project:read';
   if (/^\/api\/projects\/[^/]+\/tasks/.test(p)) return read ? 'task:read' : 'task:create';
   // Project events: reading needs the event stream; emitting can start runs.
   if (/^\/api\/projects\/[^/]+\/events$/.test(p)) return read ? 'task:event:read' : 'task:create';
@@ -526,6 +532,7 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/\/artifacts(?:\/promote)?$/.test(p) || /^\/api\/artifacts\//.test(p)) return read ? 'task:read' : 'task:review:execute';
   if (/\/preview-leases$/.test(p) || /^\/api\/preview-leases\//.test(p)) return read ? 'task:read' : 'task:review:execute';
   if (/\/signal$/.test(p) || /^\/api\/tasks\/[^/]+\/agents\/[^/]+\/stop$/.test(p)) return 'task:signal';
+  if (/^\/api\/tasks\/[^/]+\/pending-messages$/.test(p)) return 'task:conversation:read';
   if (/^\/api\/tasks\/[^/]+\/messages(?:\/[^/]+)?$/.test(p)) return 'task:conversation:message';
   if (/\/escalate$/.test(p)) return 'task:escalate';
   if (p.startsWith('/api/tasks/')) return read ? 'task:read' : method === 'DELETE' ? 'task:delete' : 'task:edit';
@@ -1364,7 +1371,7 @@ export class Gateway {
     const task = (await this.deps.store.getTask(request.taskId));
     const project = task && (await this.deps.store.getProject(task.projectId));
     if (!task || project?.organizationId !== organizationId) return request;
-    return { ...request, task: { id: task.id, ...(task.num != null ? { num: task.num } : {}),
+    return { ...(await withDecisionMaker(this.deps.store, request)), task: { id: task.id, ...(task.num != null ? { num: task.num } : {}),
       title: task.title, projectId: task.projectId } };
   }
 
@@ -2651,6 +2658,9 @@ export class Gateway {
           || Boolean(this.deps.broker && await includedModel(this.deps.store, this.deps.broker).catch(() => undefined)),
         // Whether an error shown in the console can be reported (wiki features/error-reports).
         errorReports: Boolean(await errorReporter()?.destination().catch(() => undefined)),
+        // Where an agent's form may save: the console draws forms by this, the
+        // server's own list, so a tab open across a deploy reads the new one (wiki features/message-forms).
+        messageForms: messageFormPolicy(),
       });
     }
     // The serving commit (public: the repository is) lets a deploy, the
@@ -2995,6 +3005,19 @@ export class Gateway {
       if (chatLinkMatch && method === 'DELETE') {
         requireHumanSubject(callerIdentity);
         return this.json(res, 200, await api.deleteChatLink(token, decodeURIComponent(chatLinkMatch[1]!)));
+      }
+      // A person's answer to an agent's secure form (wiki features/message-forms):
+      // the form as the agent wrote it, and what they entered. Its save is made
+      // here — checked against the one list of settings a form may write, and
+      // filled from the form's own fields — then as the caller, through the
+      // gateway's own front door, so it changes only what they could in Settings.
+      if (p === '/api/message-forms/save' && method === 'POST') {
+        const b = await this.body(req);
+        const verdict = checkForm(String(b.form ?? ''));
+        if (!verdict.ok) return this.json(res, 400, { error: `This form may not save: ${verdict.problem}.` });
+        const save = verdict.form.save;
+        if (!save) return this.json(res, 400, { error: 'This form saves nothing.' });
+        return this.asCaller(req, res, save.method, save.path, fillFormTemplate(save.body, formValues(verdict.form, b.values)));
       }
       // Report an error seen in the console (wiki features/error-reports): a
       // task's current error ({taskId}), or one in the caller's words
@@ -4540,8 +4563,9 @@ export class Gateway {
         const items = (await store.listInbox(subject.userId, requestedScope.organizationId,
           { unreadOnly: url.searchParams.get('unread') === '1', limit: Number(url.searchParams.get('limit') ?? 200) }));
         const headers = await store.taskHeaders(items.map((item) => item.taskId));
+        const asks = await store.inboxAsks(items);
         return this.json(res, 200, (await __asyncCollections.map(items, async (item) => {
-          return { ...item, task: headers.get(item.taskId) };
+          return { ...item, task: headers.get(item.taskId), ...(asks.has(item.id) ? { ask: asks.get(item.id) } : {}) };
         })));
       }
       if (p === '/api/inbox' && method === 'PATCH') {
@@ -4974,6 +4998,16 @@ export class Gateway {
           return this.json(res, 200, { autonomy: await api.makeAutonomous(token, projectId, b.scope ?? 'project') });
         }
         return this.json(res, 405, { error: 'Method not allowed.' });
+      }
+      const coordinatorRole = p.match(/^\/api\/projects\/([^/]+)\/coordinator-role$/);
+      if (coordinatorRole) {
+        if (method !== 'GET') return this.json(res, 405, { error: 'Method not allowed.' });
+        const project = await store.getProject(coordinatorRole[1]!);
+        if (!project) return this.json(res, 404, { error: 'Project not found.' });
+        const taskId = url.searchParams.get('taskId');
+        const task = taskId ? await store.getTask(taskId) : undefined;
+        const kind = await coordinatorRoleKind(store, project, task?.projectId === project.id ? task.params : undefined);
+        return this.json(res, 200, { kind, version: COORDINATOR_ROLE_VERSION, prompt: coordinatorRolePrompt(kind) });
       }
       const projectTransfer = p.match(/^\/api\/projects\/([^/]+)\/transfer$/);
       if (projectTransfer) {
@@ -6745,6 +6779,10 @@ export class Gateway {
       const stopAgentMatch = p.match(/^\/api\/tasks\/([^/]+)\/agents\/([^/]+)\/stop$/);
       if (stopAgentMatch && method === 'POST')
         return this.json(res, 200, { ok: true, ...(await api.stopAgent(token, stopAgentMatch[1]!, decodeURIComponent(stopAgentMatch[2]!))) });
+      // What waits for a task not started yet: a draft's form shows it (wiki features/queued-messages).
+      const pendingMatch = p.match(/^\/api\/tasks\/([^/]+)\/pending-messages$/);
+      if (pendingMatch && method === 'GET')
+        return this.json(res, 200, { pendingMessages: await api.pendingMessagesOf(token, pendingMatch[1]!) });
       // Take back a message that is still waiting for its task (wiki features/queued-messages).
       const unsendMatch = p.match(/^\/api\/tasks\/([^/]+)\/messages\/([^/]+)$/);
       if (unsendMatch && method === 'DELETE')
@@ -7204,8 +7242,8 @@ export class Gateway {
             action,
           }));
         } catch (error) {
-          return this.json(res, error instanceof CapabilityError ? 403 : 400,
-            { error: error instanceof Error ? error.message : String(error) });
+          // 403 not routed to you, 404 no such request, 409 already decided.
+          return this.json(res, errorStatus(error, 400), { error: error instanceof Error ? error.message : String(error) });
         }
       }
       if (p === '/api/agent/collaboration/request' && method === 'POST') {
@@ -7777,8 +7815,10 @@ export class Gateway {
       if (widgetsMatch && method === 'GET') {
         const id = widgetsMatch[1]!;
         const t = (await store.getTask(id));
-        const view = (await api.getTaskView(token, id).catch(liveViewUnavailable)) ?? t?.lastView;
-        if (!t || !view) return this.json(res, 200, []);
+        const live = (await api.getTaskView(token, id).catch(liveViewUnavailable)) ?? t?.lastView;
+        if (!t || !live) return this.json(res, 200, []);
+        const { cleanedReviewFiles } = await import('../domain/changed-files.js');
+        const view = { ...live, reviewInfo: cleanedReviewFiles(live.reviewInfo) };
         const { resolveWidgets } = await import('../contrib/widgets.js');
         const slot = (url.searchParams.get('slot') ?? 'task-detail') as any;
         const groups = this.deps.contributions
@@ -8862,6 +8902,9 @@ export class Gateway {
           const action = String(b.action ?? '');
           if (!['once', 'task', 'always', 'deny', 'dismiss'].includes(action)) return this.json(res, 400, { error: 'action must be once | task | always | deny | dismiss' });
           const asking = (await vault.requests()).find((candidate) => candidate.id === vres[1]);
+          // Decided already: that is the answer, before whether this caller could have.
+          if (asking && asking.status !== 'pending')
+            return this.json(res, 409, { error: `credential request ${asking.id} was already ${await decidedText(store, asking)}; nothing to do` });
           const unwritable = (await this.refusal(token, 'credential:write', requestedScope));
           if (unwritable) {
             const parentDeclines = action === 'deny' && !!callerTaskId && !!asking
@@ -10244,12 +10287,14 @@ export class Gateway {
    *  deploys (src/integrations/github-events.ts). The project is made either way. */
   /**
    * Ask, where the organization sends it to its CEO (wiki features/coordinator
-   * § CEOs). A CEO not started yet takes the Ask into its instructions and is
-   * started by the asker — granting its fixed authority, which they must hold;
-   * one who does not has it sent for approval to someone who can, and approval
-   * starts it. A started CEO takes the Ask as a message, from someone who holds
-   * everything it holds and may write to it. Undefined when the asker may not
-   * steer it: then they get a quick task of their own.
+   * § CEOs). Every Ask is a message to it, never its prompt, which stays its
+   * role. A CEO not started yet is started by the asker with its role as its
+   * prompt — granting its fixed authority, which they must hold; one who does
+   * not has it sent for approval to someone who can, and approval starts it —
+   * and the Ask waits as its first message, theirs. A started CEO takes the Ask
+   * as a message from someone who holds everything it holds and may write to
+   * it. Undefined when the asker may not steer it: then they get a quick task
+   * of their own.
    */
   private async askCeo(token: string, caller: ReturnType<typeof resolveCallerIdentity>, projectId: string, prompt: string,
     images?: ImageRef[], files?: FileRef[]): Promise<(TaskRecord & { awaitingApproval?: { requestId: string; audience: string[] } }) | undefined> {
@@ -10261,26 +10306,30 @@ export class Gateway {
       const held = (ceo.params?._authorization as { capabilities?: string[] } | undefined)?.capabilities;
       const asker = (await tokens.verify(token))?.caps ?? [];
       if (!held || !held.every((capability) => allows(asker, capability as Capability))) return undefined;
-      try { await api.signalTask(token, ceo.id, WORKFLOW_SIG.followUp, prompt, undefined, images, files); }
+      try { await api.followUpAsSender(token, ceo.id, prompt, images, files); }
       catch (error) { if (error instanceof CapabilityError) return undefined; throw error; } // may not write to it
       return (await store.getTask(ceo.id)) ?? ceo;
     }
-    // The CEO is the project's, not its creator's: the Ask is written into it by the platform.
-    const organizationId = (await store.getProject(projectId))?.organizationId ?? 'org_personal';
-    const { token: writer } = await tokens.mintPrincipal(CEO_PRINCIPAL, ['task:edit', 'task:read', 'project:read'], projectId, 60_000, organizationId);
+    const ask = { text: prompt, ...(images?.length ? { images } : {}), ...(files?.length ? { files } : {}) };
+    if (!String(ceo.params?.prompt ?? '').trim()) {
+      // A draft from before the role was its prompt: it starts with its role.
+      const organizationId = (await store.getProject(projectId))?.organizationId ?? 'org_personal';
+      const { token: writer } = await tokens.mintPrincipal(CEO_PRINCIPAL, ['task:edit', 'task:read', 'project:read'], projectId, 60_000, organizationId);
+      try {
+        await api.updateArmedParams(writer, ceo.id, { prompt: coordinatorRolePrompt(await coordinatorRoleKind(store, (await store.getProject(projectId))!)) },
+          { keepArmed: false, allowAttenuation: true });
+      } finally { await tokens.revoke(writer); }
+    }
     try {
-      const written = String(ceo.params?.prompt ?? '').trim();
-      await api.updateArmedParams(writer, ceo.id, { prompt: written ? `${written}\n\n${prompt}` : prompt,
-        ...(images?.length ? { images: [...((ceo.params?.images as ImageRef[] | undefined) ?? []), ...images] } : {}),
-        ...(files?.length ? { files: [...((ceo.params?.files as FileRef[] | undefined) ?? []), ...files] } : {}) },
-        { keepArmed: false, allowAttenuation: true });
-    } finally { await tokens.revoke(writer); }
-    try { return await api.queueTask(token, ceo.id); }
-    catch (error) {
+      const started = await api.queueTask(token, ceo.id);
+      await api.keepMessageFor(token, ceo.id, ask);
+      return (await store.getTask(ceo.id)) ?? started;
+    } catch (error) {
       if (!(error instanceof AuthorizationGrantError)) throw error;
       const asked = await api.requestAuthorization(token, { projectId, target: { kind: 'task', taskId: ceo.id, queueAfterApproval: true },
         authorization: ceoAuthorization(ceoScopeOf((await store.getProject(projectId))!), projectId), credentialGrants: [...CEO_CREDENTIAL_GRANTS],
         audience: [], reason: `Start the CEO, asked: ${prompt.length > 200 ? `${prompt.slice(0, 200)}…` : prompt}` });
+      await api.keepMessageFor(token, ceo.id, ask);
       return { ...((await store.getTask(ceo.id)) ?? ceo), awaitingApproval: { requestId: asked.id, audience: asked.audience } };
     }
   }
@@ -12474,6 +12523,23 @@ export class Gateway {
     const checked = await this.deps.tokens.check(token, capability, scope);
     if (checked.ok) return undefined;
     return `${checked.reason ?? `missing capability ${capability}`}${checked.missing ? (await this.capabilityHint(checked.missing, checked.record, scope)) : ''}`;
+  }
+
+  /** Make `method path` as the caller of `req` (its session cookie or bearer),
+   * through this gateway's front door — every check a request of theirs gets —
+   * and answer `res` with what it answered. */
+  private async asCaller(req: http.IncomingMessage, res: http.ServerResponse, method: string, target: string, body: unknown) {
+    if (!this.loopbackUrl) return this.json(res, 503, { error: 'the gateway is not listening yet' });
+    const headers: Record<string, string> = { 'content-type': 'application/json', 'x-karmax-loopback': this.loopbackSecret };
+    for (const name of ['cookie', 'authorization', 'user-agent', 'x-forwarded-proto', 'x-forwarded-for'] as const) {
+      const value = req.headers[name];
+      if (typeof value === 'string') headers[name] = value;
+    }
+    const answer = await fetch(new URL(target, this.loopbackUrl), { method, headers, body: JSON.stringify(body ?? {}), redirect: 'manual' });
+    const text = await answer.text();
+    res.writeHead(answer.status, { 'content-type': answer.headers.get('content-type') ?? 'application/json; charset=utf-8',
+      'x-karmax-cell': this.deps.cellId ?? 'local' });
+    res.end(text);
   }
 
   private json(res: http.ServerResponse, status: number, obj: unknown) {

@@ -11,6 +11,7 @@ import type { TaskView } from '../src/domain/types.js';
 import { QRY_ACCOUNT_TASK_LEASES, QRY_AGENT_QUEUE } from '../src/coordinators/names.js';
 import { AuthorizationService, projectScope } from '../src/platform/authorization.js';
 import { PermissionRequests } from '../src/platform/permission-requests.js';
+import { pushMessage } from '../src/collaboration/push-delivery.js';
 import { sameProposalIdentity, pullRequestSummary } from '../src/workflows/software-dev.js';
 import { lifecycleReplacementKey } from '../src/platform/lifecycle-replacement.js';
 import { RunnerPoolService } from '../src/world/runners.js';
@@ -936,6 +937,60 @@ describe('task stage transitions', () => {
     expect((await f.store.listInbox('developer', 'org_personal'))).toEqual([]);
   });
 
+  /** #1060: an escalated question with a secure form lived only in the wait.
+   * Once its wait was replaced (by a permission request) the question and its
+   * form were gone from the task. Now the agent says it in the conversation. */
+  it('says an escalated question in the conversation, as the agent, without waking it', async () => {
+    const f = (await fixture());
+    const agentToken = (await f.tokens.mint({ taskId: f.task.id, profileId: 'do', role: 'do',
+      principal: `task-agent:${f.task.id}:do`, projectId: f.project.id, ceiling: ['task:escalate'], grantorCaps: ['task:escalate'] })).token;
+    const ask = 'Paste the client below.\n\n```form\n{"title": "Google OAuth client for tavya", "fields": [{"name": "clientId", "label": "Client ID", "type": "text", "placeholder": "….apps.googleusercontent.com"}, {"name": "clientSecret", "label": "Client secret", "type": "secret"}], "submit": "Save", "save": {"method": "PUT", "path": "/api/settings/oauth-apps/accounts.google.com", "body": {"clientId": "{{clientId}}", "clientSecret": "{{clientSecret}}"}}}\n```';
+    (await f.api.escalateToHuman(agentToken, { audience: ['@creator'], message: ask, urgency: 'high' }));
+    const recovery = f.starts.at(-1)!.options.args[0].recovery;
+    const said = recovery.messages.at(-1);
+    expect(said).toMatchObject({ role: 'agent', text: ask });
+    expect(said.id).toMatch(/^ask-/);
+    expect(said.author).toBeUndefined(); // a conversation from before several agents
+    // The agent wrote it, so it has read it: the replacement does not wake it.
+    expect(recovery.seen).toBe(recovery.messages.length);
+    expect(recovery.humanWait).toEqual({ audience: ['@creator'], detail: ask });
+    // Open pages show it at once.
+    expect((await f.store.eventsSince(f.task.id, 0))).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'conversation.message', payload: { role: 'do', message: said } }),
+    ]));
+
+    // In a shared conversation it is the main agent's, to whom it asks.
+    const shared = (await f.store.createTask({ projectId: f.project.id, title: 'Shared', workflow: 'software-dev',
+      workflowVersion: '1.27.0', createdBy: { kind: 'user', userId: 'test' }, params: { prompt: 'work', base: 'main', target: 'main' } }));
+    const sharedView = { ...f.view, taskId: shared.id, participants: [{ key: 'do', label: 'Agent', role: 'do', state: 'running', messages: 1 }] } as TaskView;
+    (await f.store.saveView(shared.id, sharedView));
+    f.setLiveView(sharedView);
+    const sharedAgent = (await f.tokens.mint({ taskId: shared.id, profileId: 'do', role: 'do',
+      principal: `task-agent:${shared.id}:do`, projectId: f.project.id, ceiling: ['task:escalate'], grantorCaps: ['task:escalate'] })).token;
+    (await f.api.escalateToHuman(sharedAgent, { audience: ['@creator'], message: ask }));
+    expect(f.starts.at(-1)!.options.args[0].recovery.messages.at(-1)).toMatchObject({ role: 'agent', author: 'do', to: ['@creator'], text: ask });
+
+    // A question the agent's last message already says is not said twice; an
+    // agent behind on its messages still reads the ones it has not.
+    const again = (await f.store.createTask({ projectId: f.project.id, title: 'Again', workflow: 'software-dev',
+      workflowVersion: '1.4.0', createdBy: { kind: 'user', userId: 'test' }, params: { prompt: 'work', base: 'main', target: 'main' } }));
+    const behind: TaskView = { ...f.view, taskId: again.id, messages: [...f.view.messages,
+      { id: 'a1', role: 'agent', text: 'Which region?', ts: 1 }, { id: 'u2', role: 'user', text: 'Also: hurry.', ts: 2 }], state: { turnsSeen: 2 } };
+    (await f.store.saveView(again.id, behind));
+    f.setLiveView(behind);
+    const againAgent = (await f.tokens.mint({ taskId: again.id, profileId: 'do', role: 'do',
+      principal: `task-agent:${again.id}:do`, projectId: f.project.id, ceiling: ['task:escalate'], grantorCaps: ['task:escalate'] })).token;
+    (await f.api.escalateToHuman(againAgent, { audience: ['@creator'], message: 'Which colour?' }));
+    expect(f.starts.at(-1)!.options.args[0].recovery).toMatchObject({ seen: 2 });
+    expect(f.starts.at(-1)!.options.args[0].recovery.messages.map((m: { id: string }) => m.id)).toEqual(['m0', 'a1', 'u2', expect.stringMatching(/^ask-/)]);
+    const startsBefore = f.starts.length;
+    f.setLiveView({ ...behind, messages: behind.messages.slice(0, 2), state: { turnsSeen: 2 } });
+    (await f.api.escalateToHuman(againAgent, { audience: ['@creator'], message: 'Which region?' }));
+    expect(f.starts.length).toBe(startsBefore + 1);
+    expect(f.starts.at(-1)!.options.args[0].recovery.messages.map((m: { id: string }) => m.id)).toEqual(['m0', 'a1']);
+    f.setLiveView(undefined);
+  });
+
   /** #533: a sub-task's escalate_to_human named nobody, and the default sent it
    * past its parent to the person at the top of the creator chain. An ask a
    * person must answer names them; the error lists who can be asked. */
@@ -1010,6 +1065,30 @@ describe('task stage transitions', () => {
     expect(f.signalled.filter((s) => s.id === child.id).map((s) => s.signal)).toEqual(['reroute']);
     expect(f.signalled.filter((s) => s.id === parent.id)).toEqual([
       expect.objectContaining({ signal: 'subtaskRedirected', args: [{ childTaskId: child.id }] })]);
+  });
+
+  /** A redirect changed only the wait's text: its new wording now goes into the
+   * conversation too, as the asking agent's, addressed to the people asked
+   * (the workflow says it once and wakes nobody: multi-agent-conversation). */
+  it('says a redirected question\'s new wording in the conversation, as its agent\'s', async () => {
+    const f = (await fixture());
+    const task = (await f.store.createTask({ projectId: f.project.id, title: 'Shared', workflow: 'software-dev',
+      workflowVersion: '1.27.0', createdBy: { kind: 'user', userId: 'test' }, params: { prompt: 'work', base: 'main', target: 'main' } }));
+    const waiting: TaskView = { ...f.view, taskId: task.id, status: 'waiting', waitingFor: { kind: 'human', audience: ['@creator'], detail: 'Which colour?' },
+      participants: [{ key: 'do', label: 'Agent', role: 'do', state: 'idle', messages: 1 }] };
+    (await f.store.saveView(task.id, waiting));
+    f.setLiveView(waiting);
+    const agent = (await f.tokens.mint({ taskId: task.id, profileId: 'do', role: 'do',
+      principal: `task-agent:${task.id}:do`, projectId: f.project.id, ceiling: ['task:escalate'], grantorCaps: ['task:escalate'] })).token;
+    (await f.api.escalateToHuman(agent, { audience: ['user:test'], message: 'You chose the brand: which colour?' }));
+    const [reroute] = f.signalled.filter((s) => s.id === task.id);
+    expect(reroute).toMatchObject({ signal: 'reroute', args: [{ audience: ['user:test'], detail: 'You chose the brand: which colour?',
+      message: { role: 'agent', author: 'do', to: ['user:test'], text: 'You chose the brand: which colour?', id: expect.stringMatching(/^ask-/) } }] });
+    // Someone else redirecting it (a person, a parent's agent) speaks for nobody in this conversation.
+    const person = (await f.tokens.mintPrincipal('user:test', ['*'])).token;
+    (await f.api.escalateToHuman(person, { taskId: task.id, audience: ['@creator'], message: 'Over to the creator.' }));
+    expect(f.signalled.filter((s) => s.id === task.id).at(-1)!.args[0]).not.toHaveProperty('message');
+    f.setLiveView(undefined);
   });
 
   it('rejects an escalation to a missing audience and prevents an agent escalating another task', async () => {
@@ -1287,7 +1366,7 @@ describe('task stage transitions', () => {
       audience: ['user:limited'], reason: 'Expand project scope only.' });
     // Task #904: it waits on what it asked, in words (not "Permission requested: ; add projects: <id>").
     expect((await f.store.getTask(f.task.id))!.lastView?.waitingFor?.detail)
-      .toBe('Permission requested: access to Second — Expand project scope only.');
+      .toBe(`Let #${f.task.num}'s agent work in Second too (as Developer)? — Expand project scope only.`);
     const limited = (await f.tokens.mintPrincipal('user:limited', ['*'], f.project.id, undefined, 'org_personal')).token;
     await expect(f.api.resolvePermissionRequest(limited, {
       organizationId: 'org_personal', requestId: requested.requestId!, action: 'approve',
@@ -1297,6 +1376,53 @@ describe('task stage transitions', () => {
       organizationId: 'org_personal', requestId: requested.requestId!, action: 'deny',
     })).resolves.toMatchObject({ status: 'denied', resume: { resumed: true } });
     expect((await f.store.getTask(f.task.id))!.params._authorization).toEqual(initial);
+  });
+
+  // preq_mx07uw7p312057c6ae (#1060) asked only to work in another project, and its
+  // owner was asked "Give the agent 0 permissions?" — the project never named.
+  it('says what a request grants wherever it is shown, and refuses one that grants nothing', async () => {
+    const f = (await fixture(undefined, true));
+    const docs = (await f.store.createProject('admin_docs'));
+    (await f.store.updateTaskParams(f.task.id, { ...f.task.params, _authorization: { level: 'developer', scope: 'projects',
+      projectIds: [f.project.id], capabilities: ['task:read'], principal: 'user:test' } }));
+    const agent = (await f.tokens.mint({ taskId: f.task.id, profileId: 'do', role: 'do', principal: 'task-agent:test',
+      projectId: f.project.id, organizationId: 'org_personal', ceiling: ['task:escalate'], grantorCaps: ['task:escalate'] })).token;
+    // Nothing to grant: refused at request_permission, before anyone is asked.
+    for (const empty of [{}, { capabilities: [] }, { capabilities: [], projectIds: [] }])
+      await expect(f.api.requestPermission(agent, { ...empty, audience: ['@owners'], reason: 'Nothing.' }))
+        .rejects.toMatchObject({ status: 400, message: expect.stringMatching(/capabilities, projectIds, or both/) });
+    expect((await new PermissionRequests(f.store, 'org_personal').requests({ taskId: f.task.id }))).toEqual([]);
+
+    const projectOnly = await f.api.requestPermission(agent, { capabilities: [], projectIds: [docs.id],
+      audience: ['user:test'], reason: 'Publish the docs.' });
+    const agentName = `#${f.task.num}'s agent`;
+    // The approval card and For me row: what the gateway lists.
+    const [listed] = await f.api.listPermissionRequests(f.token, { organizationId: 'org_personal', taskId: f.task.id });
+    expect(listed!.ask).toEqual({ question: `Let ${agentName} work in admin_docs too (as Developer)?`,
+      detail: 'Projects: admin_docs (as Developer)', grant: 'work in admin_docs too (as Developer)' });
+    // The inbox, browser and phone notifications: the event's words.
+    const [event] = await f.store.eventsOfType(f.task.id, 'permission.approval-requested');
+    expect(event!.payload.ask).toBe('Let its agent work in admin_docs too (as Developer)?');
+    const [item] = (await f.store.listInbox('test', 'org_personal')).filter((row) => row.kind === 'approval-requested');
+    expect((await f.store.inboxAsks([item!])).get(item!.id)).toBe('Let its agent work in admin_docs too (as Developer)?');
+    expect(pushMessage({ inbox: item!, ask: 'Let its agent work in admin_docs too (as Developer)?',
+      task: { id: f.task.id, num: f.task.num, title: f.task.title } }, { siteName: 'tavya' }).body)
+      .toBe(`#${f.task.num} · Let its agent work in admin_docs too (as Developer)?`);
+    await f.api.withdrawPermissionRequest(agent, { requestId: projectOnly.requestId! });
+
+    // Both at once: both named.
+    const both = await f.api.requestPermission(agent, { capabilities: ['settings:write'], projectIds: [docs.id],
+      audience: ['user:test'], reason: 'Publish and configure.' });
+    const listedBoth = (await f.api.listPermissionRequests(f.token, { organizationId: 'org_personal', taskId: f.task.id }))
+      .find((request) => request.id === both.requestId)!;
+    // Capabilities read as what they let the agent do; the ids stay in the tooltip.
+    expect(listedBoth.ask!.question).toBe(`Let ${agentName} work in admin_docs too (as Developer) and edit global settings?`);
+    expect(listedBoth.ask!.detail).toBe('Projects: admin_docs (as Developer)\nPermissions: settings:write');
+    // The agent is told the decision in words and ids, which it acts on.
+    f.signalled.length = 0;
+    await f.api.resolvePermissionRequest(f.token, { organizationId: 'org_personal', requestId: both.requestId!, action: 'deny' });
+    expect(JSON.stringify(f.signalled.map((signal) => signal.args))).toContain(
+      `this task's do agent may not work in admin_docs (${docs.id}) too (as Developer) and edit global settings (settings:write)`);
   });
 
   it('requires authority for earlier permission grants belonging to other roles before expanding scope', async () => {

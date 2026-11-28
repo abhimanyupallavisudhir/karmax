@@ -189,7 +189,7 @@ const S = {
   permissionRequests: [], // exact capability elevations requested by the selected task
   approvalItems: [], // organization vault metadata used to label/bind those requests
   liveOutput: {}, // role → { text, seq, turnId, attempt }: each agent's streamed text so far
-  followupDrafts: {}, // (taskId/role) -> half-typed follow-up text, so it survives re-renders and pane switches
+  messageDrafts: {}, // half-typed messages (follow-ups by taskId/role, Ask by ask:<org>), read through messageDraft()
   followupHeights: {}, // manual minimum height for each draft, preserved across background renders
   // In-flight parameter edits are deliberately manual-save. Keep their working
   // values outside the DOM so a live task refresh cannot silently erase them.
@@ -5000,7 +5000,17 @@ async function checkConsoleRevision() {
   if (document.hidden) return false;
   try {
     const meta = await api('/api/meta');
+    // Where forms may save is the server's to say: a deploy may have changed it.
+    if (S.meta && meta.messageForms && JSON.stringify(meta.messageForms) !== JSON.stringify(S.meta.messageForms)) {
+      S.meta.messageForms = meta.messageForms;
+      if (S.selected && document.querySelector('#ck-thread .ask-form-problem')) scheduleTaskPageRender();
+    }
     if (consoleRevisionChanged(S.meta?.consoleRevision, meta.consoleRevision)) {
+      // A form this console refused may be one the new console shows (formProblemHtml).
+      if (!S.consoleOutdated) {
+        S.consoleOutdated = true;
+        if (S.selected && document.querySelector('#ck-thread .ask-form-problem')) scheduleTaskPageRender();
+      }
       if (S.offeredConsoleRevision !== meta.consoleRevision) {
         S.offeredConsoleRevision = meta.consoleRevision;
         toast('Update available', false, { label: 'Reload', fn: () => location.reload() });
@@ -5151,6 +5161,7 @@ async function boot() {
     history.replaceState({ kx: 1 }, '', '/');
   S.token = session.token || null; // Better Auth uses an HttpOnly same-origin cookie.
   S.user = session.user || null;
+  forgetOldDrafts();
   wireNativeApp().catch(() => {});
   startOfflineFiles(S.user).catch(() => {});
   if (location.pathname === '/mcp-callback') return finishMcpCallback();
@@ -8304,7 +8315,7 @@ function rowAskHtml(t) {
       <span data-connection-result hidden></span></div>`;
     }),
     ...pending(loaded.permission).map((request) => `<div class="row-decision" data-preq="${esc(request.id)}">
-      <span class="row-ask-q" title="${esc(request.capabilities.join(', '))}">Give the agent ${request.capabilities.length === 1 ? `<code>${esc(request.capabilities[0])}</code>` : `${request.capabilities.length} permissions`}?</span>
+      ${permissionAskHtml(request, 'row-ask-q')}
       <span class="row-ask-actions"><button type="button" class="btn sm primary" data-preq-act="approve">Allow</button><button type="button" class="btn sm" data-preq-act="deny">Deny</button></span></div>`),
     ...pending(loaded.authorization).filter((request) => request.recipients?.includes(signedIn)).map((request) => `<div class="row-decision" data-areq="${esc(request.id)}">
       <span class="row-ask-q">Give this task ${esc(authorizationSummary(request.authorization, S.projects.filter((project) => project.organizationId === request.organizationId)))}?</span>
@@ -9245,11 +9256,58 @@ function openNewTaskForm(template, projectId = template?.projectId) {
 }
 function newTaskTarget() { return S.tab === 'home' ? newTaskProjectId() : S.projectId; }
 
+// ── message drafts ────────────────────────────────────────────────────────────
+// What someone has half typed into a message box (a task's follow-up, Ask) is
+// kept per person in this browser as they type, dictation included: it outlives
+// repaints, closing the box, a reload and a server restart, and only a send that
+// went through clears it. Signing out forgets it; untouched for 30 days it goes.
+// (A task's prompt is a draft task on the server: the task form saves it.)
+const DRAFT_STORE = 'tavya.draft.';
+const DRAFT_MAX_AGE_MS = 30 * 24 * 3600_000;
+function draftStoreKey(key) { return `${DRAFT_STORE}${S.user?.id || 'local'}:${key}`; }
+function messageDraft(key) {
+  if (!Object.hasOwn(S.messageDrafts, key)) {
+    let text = '';
+    try { text = JSON.parse(localStorage.getItem(draftStoreKey(key)) || 'null')?.text || ''; } catch { /* private mode */ }
+    S.messageDrafts[key] = text;
+  }
+  return S.messageDrafts[key];
+}
+function setMessageDraft(key, text) {
+  S.messageDrafts[key] = text || '';
+  try {
+    if (text) localStorage.setItem(draftStoreKey(key), JSON.stringify({ text, at: Date.now() }));
+    else localStorage.removeItem(draftStoreKey(key));
+  } catch { /* private mode or full: kept for this page */ }
+}
+/** Drafts typed in another tab are read afresh; old ones go, and a sign-out takes this person's. */
+function storedDraftKeys() {
+  try { return Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i)).filter((k) => k?.startsWith(DRAFT_STORE)); } catch { return []; }
+}
+function forgetOldDrafts(now = Date.now()) {
+  for (const k of storedDraftKeys()) {
+    let at = 0;
+    try { at = Number(JSON.parse(localStorage.getItem(k) || 'null')?.at) || 0; } catch {}
+    if (now - at > DRAFT_MAX_AGE_MS) try { localStorage.removeItem(k); } catch {}
+  }
+}
+function forgetMyDrafts() {
+  const mine = `${DRAFT_STORE}${S.user?.id || 'local'}:`;
+  for (const k of storedDraftKeys()) if (k.startsWith(mine)) try { localStorage.removeItem(k); } catch {}
+  S.messageDrafts = {};
+}
+if (typeof window !== 'undefined') window.addEventListener('storage', (event) => {
+  const mine = `${DRAFT_STORE}${S.user?.id || 'local'}:`;
+  if (event.key?.startsWith(mine)) delete S.messageDrafts[event.key.slice(mine.length)];
+});
+
 // "Ask tavya" (wiki features/computerless-tasks § Ask): what you type goes where
 // the organization sends Ask — a quick task without a computer in its CEO
 // project, acting with your own authority (one conversation is one task), or
 // its CEO (the first Ask starts it). Its page opens with the message box ready.
 // Someone whose authority covers only some projects asks in one of those.
+// Enter is a new line and ⌘/Ctrl+Enter asks, as in every message box; what is
+// typed is kept as a draft until an Ask goes through.
 // `listen`: dictation starts at once (the phone's assistant gesture, the tile, the widget's mic).
 function askTavya({ listen = false } = {}) {
   // Opened again (a second gesture while it is open): the open one stays.
@@ -9258,6 +9316,7 @@ function askTavya({ listen = false } = {}) {
     return;
   }
   const organizationId = S.organizationId;
+  const draftKey = `ask:${organizationId}`;
   const previousFocus = document.activeElement;
   const dialog = document.createElement('dialog');
   dialog.className = 'text-prompt ask-dialog';
@@ -9267,9 +9326,11 @@ function askTavya({ listen = false } = {}) {
       placeholder="Ask ${esc(siteName())} anything: change a setting, find what waits on you, start a task…"></textarea>
       ${mic ? `<div class="prompt-attach-row ask-mic">${mic}</div>` : ''}</div>
     <div class="inline-form ask-foot"><span class="ask-where">${policyTip(ASK_CEO_TIP)}</span>
-      <button class="btn primary" value="submit" title="Ask (Enter)">Ask</button></div></form>`;
+      <button class="btn primary" value="submit" data-keys="${SEND_KEYS}" title="Ask (${esc(fmtKeys(SEND_KEYS))})">Ask</button></div></form>`;
   const input = dialog.querySelector('textarea');
   const form = dialog.querySelector('form');
+  input.value = messageDraft(draftKey);
+  input.addEventListener('input', () => setMessageDraft(draftKey, input.value));
   let sending = false;
   api(`/api/organizations/${encodeURIComponent(organizationId)}/ask-settings`, { maxAge: 30_000 }).then((ask) => {
     const where = dialog.querySelector('.ask-where');
@@ -9277,6 +9338,8 @@ function askTavya({ listen = false } = {}) {
   }).catch(() => {});
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
+    // What is sent is what the box shows: the mic stops here, not into an emptied box.
+    if (S.dictation?.key === 'ask') stopDictation();
     const text = input.value.trim();
     if (!text || sending) return;
     sending = true;
@@ -9294,6 +9357,8 @@ function askTavya({ listen = false } = {}) {
         created = await api(`/api/projects/${encodeURIComponent(projectId)}/tasks`, { method: 'POST', body: JSON.stringify({
           workflow: NEW_TASK_WORKFLOW, ownAuthority: true, params: { prompt: text, computer: { provider: NO_COMPUTER } } }) });
       }
+      // Asked: the draft goes (unless more was typed meanwhile, which stays for next time).
+      if (messageDraft(draftKey).trim() === text) setMessageDraft(draftKey, '');
       // A co-ordinator project made just now joins the sidebar.
       if (!projectById(created.projectId)) { await loadProjects(); renderRail(); }
       dialog.close();
@@ -9310,12 +9375,13 @@ function askTavya({ listen = false } = {}) {
   dialog.addEventListener('keydown', (event) => {
     event.stopPropagation(); // the console's shortcuts stay outside, but for dictation
     if (runDictationShortcut(event)) return;
-    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); form.requestSubmit(); }
+    if (isSendKey(event)) { event.preventDefault(); form.requestSubmit(); }
   });
   dialog.addEventListener('close', () => { stopDictation(); dialog.remove(); if (!sending) previousFocus?.focus?.(); });
   document.body.appendChild(dialog);
   dialog.showModal();
   input.focus();
+  input.setSelectionRange(input.value.length, input.value.length); // a kept draft goes on where it stopped
   if (listen) toggleDictation('ask');
 }
 /** Focus what a page is about to render (a task page's message box). */
@@ -9492,7 +9558,7 @@ function templateSaveDialog(initialName = '') {
     dialog.querySelector('[data-cancel]').onclick = () => dialog.close();
     dialog.addEventListener('keydown', (event) => {
       event.stopPropagation();
-      if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); dialog.querySelector('form').requestSubmit(dialog.querySelector('button[value="submit"]')); }
+      if (isSendKey(event)) { event.preventDefault(); dialog.querySelector('form').requestSubmit(dialog.querySelector('button[value="submit"]')); }
     });
     dialog.addEventListener('close', () => {
       const name = dialog.querySelector('input[name="name"]').value.trim();
@@ -10167,7 +10233,7 @@ function initialTaskFormSavedSignature(draft, seedText, signature) {
 // secondary modals still get first ownership of their own keyboard interactions.
 function taskFormKeyAction(e, secondaryModalOpen) {
   if (secondaryModalOpen) return null;
-  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) return 'submit';
+  if (isSendKey(e)) return 'submit';
   if (e.key === 'Escape') return 'close';
   return null;
 }
@@ -10525,7 +10591,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
           <span class="tf-hint">${store ? storeFormHint(store) : ''}</span>
           <button class="btn" id="tf-save-avatar" ${values.avatar ? '' : 'hidden'}>Save as Avatār without running</button>
           <button class="btn" id="tf-draft">${editInPlace ? 'Return to draft' : 'Save draft'}</button>`}
-          <button class="btn primary" id="tf-queue">${templateEdit ? 'Save template' : editInPlace ? 'Save' : store?.repeatable && values.repeatable ? 'Install' : 'Run task'}<span class="kbd">${esc(fmtKeys('meta+Enter'))}</span></button>
+          <button class="btn primary" id="tf-queue">${templateEdit ? 'Save template' : editInPlace ? 'Save' : store?.repeatable && values.repeatable ? 'Install' : 'Run task'}<span class="kbd">${esc(fmtKeys(SEND_KEYS))}</span></button>
         </div>
       </div>
     </div>`;
@@ -11320,6 +11386,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   const submitCommitted = async (draftMode) => (await commitAvatar()) && submit(draftMode);
   $('#tf-save-avatar')?.addEventListener('click', () => submitCommitted(true));
   wireCoordinatorSection(root);
+  wireRolePrompt(root, projectId, draft);
+  wireDraftPending(root, draft);
   $('#tf-draft')?.addEventListener('click', () => submitCommitted(true));
   $('#tf-queue').addEventListener('click', () => submitCommitted(false));
   // A repeatable store task installs; unticked, it runs once.
@@ -12398,7 +12466,7 @@ function retainedComposer(main, fragment) {
 function adoptComposerState(live, fresh) {
   const field = live.matches('textarea') ? live : live.querySelector('textarea');
   const box = fresh.closest('.followup-box');
-  const draft = S.followupDrafts?.[`${box.dataset.taskId}/${box.dataset.role}`] ?? '';
+  const draft = messageDraft(`${box.dataset.taskId}/${box.dataset.role}`);
   if (field.value !== draft && document.activeElement !== field) {
     field.value = draft;
     field.dispatchEvent(new Event('input', { bubbles: true })); // its height and highlighting follow
@@ -14275,7 +14343,11 @@ function checkinTab(v) {
 // save. `resourcesShown` — an input request above already carries them.
 function conversationReviewInfo(v, resourcesShown = false) {
   const info = v.reviewInfo || {};
-  const caption = info.caption || info.summary;
+  // A summary that only counts changed files (src/domain/changed-files.ts
+  // isGitDerivedReviewSummary): the rail's "Changed files" shows that count.
+  const COUNT_ONLY_SUMMARY = /^\d+ file\(s\) (?:changed\.(?: Showing \d+; inspect the checkouts for the full list\.)?|in the task workspace\.(?: Showing \d+; inspect the workspace for the full list\.)?)$/;
+  // One count on the page: the rail's, not a second copy here.
+  const caption = info.caption || (COUNT_ONLY_SUMMARY.test(String(info.summary || '').trim()) ? '' : info.summary);
   const atReview = v.stage === 'review';
   const resources = atReview && !resourcesShown;
   if (!caption && !info.actions?.length && !info.links?.length && !info.html && !atReview) return '';
@@ -14537,7 +14609,7 @@ function pendingMessagesHtml(v, t, entries, canUnsend) {
 
 function conversationPane(v, t) {
   if (!t) return '<div class="empty"><div class="big">No conversations yet</div>Agents appear here once the workflow starts one.</div>';
-  const entries = conversationEntries(t);
+  const entries = conversationEntries({ ...t, messages: withRolePrompt(t, t.messages || []) });
   const historyStatus = S.taskHistoryLoading
     ? '<div class="msg system" role="status">Loading conversation history…</div>'
     : S.taskHistoryError
@@ -14584,7 +14656,7 @@ function conversationPane(v, t) {
     ? conversationFoldHtml(item, item.key, opened, row)
     : row(item.entry, item === land ? ' data-land' : item === question ? ' data-land-question' : '')).join('')
     || (historyStatus || inherited ? '' : '<div class="msg system">No messages yet</div>'));
-  const draft = (S.followupDrafts || {})[`${v.taskId}/${t.role}`] || '';
+  const draft = messageDraft(`${v.taskId}/${t.role}`);
   const pending = pendingMessagesHtml(v, t, entries, canFollowUp);
   const fu = canFollowUp
     ? `<div class="ck-compose"><div class="followup-box" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}">
@@ -14596,7 +14668,7 @@ function conversationPane(v, t) {
             <span class="followup-buttons">
               ${followUp.enabled ? micButtonHtml(`followup:${v.taskId}/${t.role}`) : ''}
               ${t.shared && stoppableAgent(v) ? stopAgentButton(stoppableAgent(v), 'btn followup-stop') : ''}
-              <button class="btn primary followup-send" data-keys="meta+Enter" ${followUp.enabled ? '' : 'disabled'}${continues ? ' title="The approved PR lands as it is. The agent carries on in a new task."' : ''}>${continues ? 'Continue' : 'Send'}</button>
+              <button class="btn primary followup-send" data-keys="${SEND_KEYS}" ${followUp.enabled ? '' : 'disabled'} title="${continues ? `Continue (${esc(fmtKeys(SEND_KEYS))}): the approved PR lands as it is; the agent carries on in a new task.` : `Send (${esc(fmtKeys(SEND_KEYS))})`}">${continues ? 'Continue' : 'Send'}</button>
             </span></div>
         </div>
       </div></div>`
@@ -14722,6 +14794,21 @@ function stagingProgress() {
   if (!p || !(Number(p.totalBytes) > 0) || Date.now() - Number(event.ts) > 60_000) return undefined;
   return { text: `Saving ${p.path} · ${formatBytes(p.bytes)} of ${formatBytes(p.totalBytes)}`,
     title: p.count > 1 ? `Resource ${p.index + 1} of ${p.count}` : '' };
+}
+
+// A co-ordinator's first message is its prompt as stored now (wiki
+// features/coordinator § Role prompt): a role prompt nobody edited shows the
+// role text its turns now read, and one started before the role was its prompt
+// shows the role above what it started with.
+function withRolePrompt(t, messages) {
+  if (t.role !== 'do' || t.from > 0) return messages;
+  const rec = taskRecord(S.view?.taskId);
+  const marker = rec?.params?._rolePrompt;
+  const prompt = rec?.params?.coordinator && marker ? String(rec.params.prompt || '') : '';
+  if (!prompt.trim()) return messages;
+  if (marker.outsideConversation)
+    return [{ id: 'role-prompt', role: 'user', text: prompt, ts: Number(rec.createdAt) || 0 }, ...messages];
+  return messages.map((message) => (message.id === 'm0' ? { ...message, text: prompt } : message));
 }
 
 function conversationEntries(t, events = S.taskEvents) {
@@ -15256,49 +15343,54 @@ function renderAgentMessageBody(text, v = S.view, math = mathjaxEnabled(), form 
 // it had been typed. A form is answered when a later reply of the person's
 // reads as its answer (messageFormStates): the conversation is the record.
 //
-// A form with `save` first makes that request from this browser, as the person
-// and with their authority (so it can only change what they could change in
-// Settings), then tells the agent it was saved and where. It may only write
-// settings (SETTINGS_TARGETS), and a secret field only into the write-only
-// secret field of a secret store, as a whole value: a secret typed into a form
-// is never shown in the conversation, kept in its history or read back.
-const FORM_BLOCK = /<pre class="md-code lang-form"><code>([\s\S]*?)<\/code><\/pre>/g;
-const SECRET_FIELD_KEY = /^(?:value|secret|secrets|key|apiKey|api_key|managementKey|token|password|clientSecret|privateKey|totp|serviceAccount)$/i;
-// [method, path, what it is (from the path's ids and the body), a secret store?]
-const SETTINGS_TARGETS = [
-  ['POST', /^\/api\/projects\/([^/]+)\/secrets$/, (m, b) => `${formLiteral(b.name) ? `${b.name} · ` : ''}${formProjectName(m[1])} secrets`, true],
-  ['PUT', /^\/api\/projects\/([^/]+)\/environment$/, (m) => `${formProjectName(m[1])} environment`],
-  ['PATCH', /^\/api\/projects\/([^/]+)$/, (m) => `${formProjectName(m[1])} settings`],
-  ['PUT', /^\/api\/settings\/project\/([^/]+)\/[^/]+$/, (m) => `${formProjectName(m[1])} task defaults`],
-  ['PUT', /^\/api\/settings\/managed-compute\/([^/]+)$/, (m) => `Managed compute · ${formProviderName(m[1])}`, true],
-  ['PUT', /^\/api\/settings\/native-push$/, () => 'Phone apps · Firebase key', true],
-  ['PUT', /^\/api\/settings\/included-model$/, () => 'Managed compute · Included model', true],
-  ['POST', /^\/api\/settings\/model-gateways$/, () => 'Managed compute · Model gateways', true],
-  ['PUT', /^\/api\/settings\/model-gateways\/[^/]+$/, () => 'Managed compute · Model gateways', true],
-  ['PUT', /^\/api\/settings\/generation-providers\/[^/]+$/, () => 'Managed compute · Generation', true],
-  ['PUT', /^\/api\/settings\/oauth-apps\/[^/]+$/, () => 'Sign-in apps', true],
-  ['PUT', /^\/api\/settings\/[\w/-]+$/, () => 'Installation settings'],
-  ['PATCH', /^\/api\/organizations\/([^/]+)$/, (m) => `${formOrganizationName(m[1])} settings`],
-  ['POST', /^\/api\/organizations\/([^/]+)\/accounts$/, (m) => `${formOrganizationName(m[1])} agent accounts`, true],
-  ['PATCH', /^\/api\/organizations\/([^/]+)\/accounts\/keys\/[^/]+\/[^/]+$/, (m) => `${formOrganizationName(m[1])} agent accounts`, true],
-  ['PUT', /^\/api\/organizations\/([^/]+)\/world-providers\/([^/]+)$/, (m) => `${formProviderName(m[2])} computers · ${formOrganizationName(m[1])}`, true],
-  ['POST', /^\/api\/organizations\/([^/]+)\/storage$/, (m) => `${formOrganizationName(m[1])} storage`, true],
-  ['POST', /^\/api\/vault\/items$/, (m, b) => `Passwords${formLiteral(b.label) ? ` · ${b.label}` : ''}`, true],
-  ['POST', /^\/api\/mcp$/, (m, b) => `MCP servers${formLiteral(b.label) ? ` · ${b.label}` : ''}`, true],
-  ['PUT', /^\/api\/connections\/config$/, () => 'App connections', true],
-  ['PATCH', /^\/api\/user\/preferences$/, () => 'Your preferences'],
-];
+// A form with `save` is saved by the server as the person, with their
+// authority (POST /api/message-forms/save: so it can only change what they
+// could change in Settings), then the agent is told it was saved and where.
+// Where a form may save is the server's list (src/domain/message-forms.ts,
+// served in /api/meta), which this console draws forms by: only settings, and a
+// secret field only into the write-only secret field of a secret store, as a
+// whole value — a secret typed into a form is never shown in the conversation,
+// kept in its history or read back. The server checks forms when an agent sends
+// them, and marks one it could not refuse (a ```form-refused fence: its reason,
+// then its source).
+const FORM_BLOCK = /<pre class="md-code lang-form(-refused)?"><code>([\s\S]*?)<\/code><\/pre>/g;
+/** The server's save targets, compiled (once per list it serves). */
+function formSaveTargets() {
+  const policy = S.meta?.messageForms;
+  if (formSaveTargets.policy !== policy || !formSaveTargets.compiled) {
+    formSaveTargets.policy = policy;
+    formSaveTargets.compiled = (policy?.targets || []).map((target) => {
+      const [method, route] = String(target.route).split(' ');
+      const source = String(route).split('/').map((segment) => segment === '*' ? '[\\w/-]+'
+        : segment.startsWith(':') ? `(?<${segment.slice(1)}>[^/?]+)` : segment.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('/');
+      return { ...target, method, pattern: new RegExp(`^${source}$`) };
+    });
+    formSaveTargets.secretKey = new RegExp(policy?.secretKeys?.length ? `^(?:${policy.secretKeys.join('|')})$` : '(?!)', 'i');
+  }
+  return formSaveTargets.compiled;
+}
 function formLiteral(value) { return typeof value === 'string' && value && !value.includes('{{'); }
 function formProjectName(id) { const p = projectById(decodeURIComponent(id)); return p ? p.name : 'Project'; }
 function formOrganizationName(id) { return organizationById(decodeURIComponent(id))?.name || 'Organization'; }
 function formProviderName(id) { return S.meta?.worldProviders?.find?.((p) => p.id === id)?.label || id; }
+/** A target's label for these path ids and body: `{project}` → its name, `{body.x}` → a literal x, `[…]` only when all of it is known. */
+function formTargetLabel(label, params, body) {
+  const names = { project: formProjectName, organization: formOrganizationName, provider: formProviderName };
+  const value = (key) => key.startsWith('body.') ? (formLiteral(body?.[key.slice(5)]) ? body[key.slice(5)] : '')
+    : params[key] ? (names[key] ? names[key](params[key]) : params[key]) : '';
+  return String(label).replace(/\[([^\]]*)\]|\{([\w.]+)\}/g, (_, part, key) => {
+    if (key) return value(key);
+    let missing = false;
+    const filled = part.replace(/\{([\w.]+)\}/g, (__, inner) => value(inner) || (missing = true, ''));
+    return missing ? '' : filled;
+  });
+}
 
 /** Where a form's `save` writes, in words, and whether it may hold secrets — or null when a form may not write there. */
 function settingsTarget(save) {
-  const path = save.path.split('?')[0];
-  for (const [method, pattern, describe, secret] of SETTINGS_TARGETS) {
-    const match = save.method === method && pattern.exec(path);
-    if (match) return { label: describe(match, save.body || {}), secret: !!secret };
+  for (const target of formSaveTargets()) {
+    const match = save.method === target.method && target.pattern.exec(save.path);
+    if (match) return { label: formTargetLabel(target.label, match.groups || {}, save.body || {}), secret: !!target.secret };
   }
   return null;
 }
@@ -15308,12 +15400,13 @@ function formSecretLeak(form, target) {
   const secrets = new Set(form.fields.filter((field) => field.type === 'secret').map((field) => field.name));
   if (!secrets.size) return '';
   if (!target.secret) return 'This form would save a secret where it can be read back, so it was not shown.';
+  formSaveTargets();
   let leak = '';
   const walk = (value, key) => {
     if (typeof value === 'string') {
       for (const [, name] of value.matchAll(/\{\{\s*([\w.-]+)\s*\}\}/g)) {
         if (!secrets.has(name)) continue;
-        if (!/^\{\{\s*[\w.-]+\s*\}\}$/.test(value) || !SECRET_FIELD_KEY.test(String(key))) leak = 'This form would save a secret where it can be read back, so it was not shown.';
+        if (!/^\{\{\s*[\w.-]+\s*\}\}$/.test(value) || !formSaveTargets.secretKey.test(String(key))) leak = 'This form would save a secret where it can be read back, so it was not shown.';
       }
     } else if (Array.isArray(value)) value.forEach((item) => walk(item, key));
     else if (value && typeof value === 'object') Object.entries(value).forEach(([k, item]) => walk(item, k));
@@ -15332,25 +15425,49 @@ function decodeHtml(html) {
 function withMessageForms(html, ctx, v = S.view) {
   if (!html.includes('lang-form')) return html;
   let index = 0;
-  return html.replace(FORM_BLOCK, (block, code) => {
+  return html.replace(FORM_BLOCK, (block, refused, code) => {
+    // One the server refused when the agent said it: its reason, then its source.
+    if (refused) {
+      const [reason, ...source] = decodeHtml(code).split('\n');
+      return formProblemHtml(reason, `<pre class="md-code"><code>${esc(source.join('\n'))}</code></pre>`, 'server');
+    }
     const at = index++;
     const key = `${v?.taskId || 'task'}/${ctx?.key || 'message'}/${at}`;
-    const parsed = KarmaxMarkdown.parseForm(decodeHtml(code));
-    const target = parsed.form?.save ? settingsTarget(parsed.form.save) : null;
-    const problem = parsed.error || (parsed.form.save && !target ? 'This form would change something outside settings, so it was not shown.' : '')
-      || (target ? formSecretLeak(parsed.form, target) : '');
+    const source = decodeHtml(code);
+    const parsed = KarmaxMarkdown.parseForm(source);
     // The agent's mistake stays readable: what went wrong, with its source folded.
-    if (problem) return `<details class="ask-form-problem"><summary>${esc(problem)}</summary>${block}</details>`;
+    if (parsed.error) return formProblemHtml(parsed.error, block, 'console');
+    const target = parsed.form.save ? settingsTarget(parsed.form.save) : null;
+    const problem = (parsed.form.save && !target ? 'This form would change something outside settings, so it was not shown.' : '')
+      || (target ? formSecretLeak(parsed.form, target) : '');
+    if (problem) return formProblemHtml(problem, block, 'policy');
     const form = parsed.form;
     const live = !!ctx?.live && !ctx.answered?.has(at) && !S.answeredForms?.has(key);
-    // What wireMessageForms submits: the form as read, by its key on the page —
-    // with what it asks, when the conversation has moved on since it was asked.
-    if (live) (S.formSpecs ||= new Map()).set(key, ctx.moved ? { ...form, quote: formSubject(form) } : form);
+    // What wireMessageForms submits: the form as read (and its source, for the
+    // server to save from), by its key on the page — with what it asks, when the
+    // conversation has moved on since it was asked.
+    if (live) (S.formSpecs ||= new Map()).set(key, { ...form, source, ...(ctx.moved ? { quote: formSubject(form) } : {}) });
     const secret = form.fields.some((field) => field.type === 'secret');
     const note = target ? `${secret ? ICON.lock : ''}<span>${secret ? 'Saved to' : 'Saves to'} <b>${esc(target.label)}</b>${secret ? ', not into the conversation' : ''}</span>` : '';
     return KarmaxMarkdown.renderForm(form, { key, live, values: S.formDrafts?.[key] || {}, note, error: S.formErrors?.[key] || '' });
   });
 }
+
+/**
+ * A form this console will not show, and whose verdict that is (`by`): the
+ * server's when the agent sent it ('server') or by the server's list of targets
+ * ('policy'), else this console's own reading ('console'). Only the last can be
+ * a console out of date — a tab opened before a deploy, whose code reads forms
+ * as then (#1060: "the form did not load"): so it asks whether a newer console
+ * is out, and once one is, offers it instead. A refusal by the list re-reads the
+ * list (checkConsoleRevision), which a deploy may have changed.
+ */
+function formProblemHtml(problem, block, by) {
+  if (by === 'console' && S.consoleOutdated) return `<div class="ask-form-problem outdated" role="status"><span>This form needs the latest ${esc(siteName())}.</span><button type="button" class="btn sm primary" data-reload-console>Reload</button></div>`;
+  if (by !== 'server' && Date.now() - formRevisionCheckedAt > 30_000) { formRevisionCheckedAt = Date.now(); setTimeout(checkConsoleRevision); }
+  return `<details class="ask-form-problem"><summary>${esc(problem)}</summary>${block}</details>`;
+}
+let formRevisionCheckedAt = 0;
 
 /** Whether a message holds a form (cheap: before rendering). */
 function hasMessageForm(text) { return /```form[ \t]*\n/i.test(String(text || '')); }
@@ -15458,22 +15575,11 @@ function messageFormAnswer(form, values, target) {
   return quoted(`${lines.join('\n')}${target ? `\n\nSaved to ${target.label}.` : ''}`);
 }
 
-/** `{{name}}` in a save's body → that field's value (a whole "{{name}}" keeps the value's type). */
-function fillFormTemplate(body, values) {
-  if (typeof body === 'string') {
-    const whole = /^\{\{\s*([\w.-]+)\s*\}\}$/.exec(body);
-    if (whole) return values[whole[1]] ?? '';
-    return body.replace(/\{\{\s*([\w.-]+)\s*\}\}/g, (_, name) => values[name] == null ? '' : String(values[name]));
-  }
-  if (Array.isArray(body)) return body.map((item) => fillFormTemplate(item, values));
-  if (body && typeof body === 'object') return Object.fromEntries(Object.entries(body).map(([key, item]) => [key, fillFormTemplate(item, values)]));
-  return body;
-}
-
 function wireMessageForms(root, v) {
   S.formDrafts ||= {};
   S.formErrors ||= {};
   S.answeredForms ||= new Set();
+  root.querySelectorAll('[data-reload-console]').forEach((button) => { button.onclick = () => location.reload(); });
   root.querySelectorAll('form.ask-form.live:not([data-wired])').forEach((formEl) => {
     formEl.dataset.wired = '1';
     const key = formEl.dataset.form;
@@ -15501,7 +15607,7 @@ function wireMessageForms(root, v) {
       try {
         if (form.save) {
           try {
-            await api(form.save.path, { method: form.save.method, body: JSON.stringify(fillFormTemplate(form.save.body, values)) });
+            await api('/api/message-forms/save', { method: 'POST', body: JSON.stringify({ form: form.source, values }) });
           } catch (error) {
             throw Object.assign(error, { formMessage: `Not saved: ${plainError(error)}` });
           }
@@ -16821,7 +16927,8 @@ function renderWidgetGroups(groups) {
     .map((g) => {
       const widgets = g.widgets || [];
       const counted = widgets.length && widgets.every((w) => w.type === 'list' || w.type === 'table');
-      const count = counted ? widgets.reduce((n, w) => n + (w.type === 'table' ? w.data?.rows?.length || 0 : Array.isArray(w.data) ? w.data.length : 0), 0) : null;
+      // A shortened list carries its full count (`total`): the one number shown.
+      const count = counted ? widgets.reduce((n, w) => n + (w.type === 'table' ? w.data?.rows?.length || 0 : Number.isInteger(w.total) ? w.total : Array.isArray(w.data) ? w.data.length : 0), 0) : null;
       if (count === 0) return '';
       const key = String(g.title || g.workflow);
       return `<details class="rail-sec rail-widgets" data-widget-group="${esc(key)}"${open.has(key) ? ' open' : ''}>
@@ -16850,10 +16957,13 @@ function renderWidget(w) {
       return head + (Array.isArray(d) && d.length
         ? `<div class="wk-kv">${d.map((r) => `<div class="task-sub"><b>${esc(r.label)}</b>: ${esc(r.value)}</div>`).join('')}</div>`
         : empty(w.empty));
-    case 'list':
+    case 'list': {
+      const more = Array.isArray(d) && Number.isInteger(w.total) && w.total > d.length ? w.total - d.length : 0;
       return head + (Array.isArray(d) && d.length
-        ? `<div class="task-sub" style="flex-wrap:wrap">${d.map((x) => `<span class="branch">${esc(x)}</span>`).join('')}</div>`
+        ? `<div class="task-sub" style="flex-wrap:wrap">${d.map((x) => `<span class="branch">${esc(x)}</span>`).join('')}${more
+          ? `<span class="branch" style="color:var(--ink-3)" title="Too many to list here; the task's terminal shows them all">+${more} more</span>` : ''}</div>`
         : empty(w.empty));
+    }
     case 'table':
       return head + (d && d.rows && d.rows.length
         ? `<table class="wk-table"><thead><tr>${d.columns.map((c) => `<th>${esc(c)}</th>`).join('')}</tr></thead>`
@@ -17800,7 +17910,7 @@ function wireNewAgentForms(box, v, key) {
         if (ta) ta.value = ta.value.split(mention.token).join('');
       }
       S.followupMentions[key] = mentions.filter((m) => m.selector !== `agent:${agentKey}`);
-      if (ta) S.followupDrafts[key] = ta.value;
+      if (ta) setMessageDraft(key, ta.value);
       renderTaskPage();
     });
   });
@@ -18011,7 +18121,7 @@ function wireFollowups(v) {
     // The field outlives repaints (retainedComposer): what is wired on it is wired once.
     const firstWiring = !ta.followupWired;
     ta.followupWired = true;
-    if (firstWiring) ta.addEventListener('input', () => { S.followupDrafts[key] = ta.value; });
+    if (firstWiring) ta.addEventListener('input', () => setMessageDraft(key, ta.value));
     const chips = box.querySelector('.followup-chips');
     // An upload outlives this render: paint whichever box is on the page when it lands.
     const roleSelector = window.CSS && CSS.escape ? CSS.escape(role) : role;
@@ -18061,7 +18171,7 @@ function wireFollowups(v) {
           delete S.followupNewAgents[key];
         }
         if (result?.continuedIn) {
-          delete S.followupDrafts[key];
+          setMessageDraft(key, '');
           delete S.followupHeights[key];
           images.length = 0;
           files.length = 0;
@@ -18076,9 +18186,9 @@ function wireFollowups(v) {
         } else showSentReply(v, role, result, false);
         // Clear the persisted draft + image store FIRST, so neither the re-render
         // below nor a background refresh can repopulate the box from them. The box
-        // content is sourced from S.followupDrafts on every render, so this — not
+        // content is sourced from messageDraft() on every render, so this — not
         // touching the DOM — is what actually empties it.
-        delete S.followupDrafts[key];
+        setMessageDraft(key, '');
         delete S.followupHeights[key];
         images.length = 0;
         files.length = 0;
@@ -18107,10 +18217,10 @@ function wireFollowups(v) {
       }
     };
     btn.addEventListener('click', send);
-    // ⌘/Ctrl-Enter sends, matching the rest of the console's compose affordances:
-    // through the Send on the page now, which a repaint may have replaced.
+    // ⌘/Ctrl-Enter sends (isSendKey, as every message box): through the Send
+    // on the page now, which a repaint may have replaced.
     if (firstWiring) ta.addEventListener('keydown', (e) => {
-      if (!(e.metaKey || e.ctrlKey) || e.key !== 'Enter') return;
+      if (!isSendKey(e)) return;
       e.preventDefault();
       ta.closest('.followup-box')?.querySelector('.followup-send')?.click();
     });
@@ -18124,8 +18234,8 @@ async function unsendPending(v, btn) {
   try {
     const { message, role } = await api(`/api/tasks/${encodeURIComponent(v.taskId)}/messages/${encodeURIComponent(btn.dataset.pendingId)}`, { method: 'DELETE' });
     const key = `${v.taskId}/${role}`;
-    const typed = S.followupDrafts[key] || '';
-    S.followupDrafts[key] = typed ? `${message.text}\n\n${typed}` : message.text;
+    const typed = messageDraft(key);
+    setMessageDraft(key, typed ? `${message.text}\n\n${typed}` : message.text);
     (S.followupImages[key] ||= []).unshift(...(message.images || []));
     (S.followupFiles[key] ||= []).unshift(...(message.files || []));
     if (S.view?.taskId === v.taskId) S.view.pendingMessages = (S.view.pendingMessages || []).filter((p) => p.message.id !== message.id);
@@ -20311,6 +20421,71 @@ function wireCoordinatorSection(root) {
   };
   box.addEventListener('change', apply);
   apply();
+}
+// A co-ordinator's prompt is its role (wiki features/coordinator § Role prompt):
+// ticking the box puts it in the prompt — above anything written there —
+// unticking takes it back out while it is unchanged, and a prompt that differs
+// from it offers a quiet Reset.
+const ROLE_RESET_TIP = 'Use the standard co-ordinator role again. Left as it is, it keeps up with improvements to it.';
+function wireRolePrompt(root, projectId, draft) {
+  const box = root?.querySelector('#tf-coordinator');
+  const prompt = root?.querySelector('.prompt-field textarea[data-field]');
+  const labels = prompt?.closest('.form-row')?.querySelector('.label-row');
+  if (!labels || (!box && !draft?.params?.coordinator)) return;
+  labels.querySelector('.label-row-fill')?.insertAdjacentHTML('afterend',
+    `<button type="button" class="field-reset" id="tf-role-reset" hidden title="${esc(ROLE_RESET_TIP)}">↺ Reset to default</button>`);
+  const reset = labels.querySelector('#tf-role-reset');
+  let role = null;
+  const load = () => role || (role = api(`/api/projects/${encodeURIComponent(projectId)}/coordinator-role${draft?.id ? `?taskId=${encodeURIComponent(draft.id)}` : ''}`)
+    .catch(() => { role = null; return null; }));
+  const coordinator = () => (box ? box.checked : true);
+  // While it is a co-ordinator, its prompt's default is its role, not the inherited empty prompt.
+  const shadow = () => labels.querySelectorAll('.field-reset:not(#tf-role-reset)')
+    .forEach((button) => button.toggleAttribute('data-role-shadowed', coordinator()));
+  const sync = async () => {
+    shadow();
+    const known = await load();
+    reset.hidden = !(known && coordinator() && prompt.value.trim() !== known.prompt.trim());
+  };
+  const write = (text) => {
+    prompt.value = text;
+    prompt.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  box?.addEventListener('change', async () => {
+    const known = await load();
+    if (!known) return;
+    const role = known.prompt.trim(), text = prompt.value.trim();
+    if (box.checked && !text) write(known.prompt);
+    else if (box.checked && !text.includes(role)) write(`${known.prompt}\n\n${prompt.value}`);
+    else if (!box.checked && text === role) write('');
+    else if (!box.checked && text.startsWith(`${role}\n\n`)) write(text.slice(role.length).trimStart());
+    sync();
+  });
+  reset.addEventListener('click', async () => {
+    const known = await load();
+    if (!known) return;
+    write(known.prompt);
+    reset.hidden = true;
+    prompt.focus();
+  });
+  prompt.addEventListener('input', () => { if (role) sync(); });
+  if (coordinator()) sync();
+}
+// Messages waiting for a draft — an Ask to a CEO not started yet, or the words
+// the role prompt's migration moved out of its prompt — show under the prompt,
+// as they will be sent (wiki features/queued-messages).
+const DRAFT_PENDING_TIP = 'Not sent yet. The agent gets it once the task starts.';
+async function wireDraftPending(root, draft) {
+  const row = draft?.id && root?.querySelector('.prompt-field')?.closest('.form-row');
+  if (!row) return;
+  const { pendingMessages = [] } = await api(`/api/tasks/${encodeURIComponent(draft.id)}/pending-messages`).catch(() => ({}));
+  if (!pendingMessages.length || !row.isConnected || root.querySelector('.tf-pending')) return;
+  const mark = `<button type="button" class="info-dot pending-mark" title="${esc(DRAFT_PENDING_TIP)}" aria-label="${esc(DRAFT_PENDING_TIP)}">${ICON.clock}</button>`;
+  const html = pendingMessages.filter((p) => p.role === 'do').map((p) =>
+    renderConversationEntry({ type: 'message', message: p.message }, { participants: [] })
+      .replace('<div class="msg ', `<div data-pending="${esc(p.message.id)}" class="msg pending `)
+      .replace('<span class="msg-meta-gap"></span>', `${mark}<span class="msg-meta-gap"></span>`)).join('');
+  if (html) row.insertAdjacentHTML('afterend', `<div class="form-row tf-pending">${html}</div>`);
 }
 // The Parameters tab's row: the interval, changeable all the task's life.
 function coordinatorParamRow(field, value, editable, frozenLabel) {
@@ -25955,6 +26130,18 @@ function credentialRequestTaskLink(request) {
     : `<span>${esc(label)}</span>`;
 }
 
+// Who decided a request (the GET routes' `decidedBy`, src/platform/decision-maker.ts):
+// a person by name, a task's agent linked to its task. Decisions recorded before
+// agents were told apart from the person they act for show that person.
+function decidedByHtml(request) {
+  const maker = request.decidedBy;
+  if (!maker) return '';
+  // Linked only when the console knows its project (it may be another project's).
+  const task = maker.taskId && taskRecord(maker.taskId);
+  const who = task ? `<a data-spa href="${esc(taskUrl(task.id, task))}">${esc(maker.label)}</a>` : esc(maker.label);
+  return `<span class="task-sub">by ${who}</span>`;
+}
+
 // The vault item chosen for each unbound credential request, by request id. It
 // lives outside the row so a re-render of the approvals list keeps the choice.
 const credentialRequestBindings = new Map();
@@ -26016,7 +26203,8 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
     ? `<div class="approval-history"><div class="section-h">Recent decisions</div>${recent.map((request) =>
       `<div class="approval-history-row"><span class="chip ${request.status === 'denied' ? 'failed' : 'done'}">${esc(request.status)}</span>
         <span>${request.itemId ? esc(itemLabel(request.itemId)) : esc(request.domain || request.name || '?')}</span>
-        <span class="task-sub">${esc(({ once: 'Allowed once', task: 'Allowed for this task', always: 'Always allowed', deny: 'Denied', dismiss: 'Ignored' })[request.resolution?.action] || request.resolution?.action || '')}</span></div>`).join('')}</div>`
+        <span class="task-sub">${esc(({ once: 'Allowed once', task: 'Allowed for this task', always: 'Always allowed', deny: 'Denied', dismiss: 'Ignored' })[request.resolution?.action] || request.resolution?.action || '')}</span>
+        ${decidedByHtml(request)}</div>`).join('')}</div>`
     : '';
   return pendingHtml + history;
 }
@@ -26027,13 +26215,12 @@ function requestReasonLine(request, reason, inTask) {
   return parts.length ? `<div class="task-sub">${parts.join(' — ')}</div>` : '';
 }
 
-// "Give the agent this permission?", "…these 2 permissions and projects?",
-// "…access to this project?" — a request may add projects and nothing else.
-function permissionAskTitle(request) {
-  const caps = request.capabilities.length;
-  const projects = request.projectIds?.length || 0;
-  if (!caps) return `Give the agent access to ${projects === 1 ? 'this project' : `these ${projects} projects`}?`;
-  return `Give the agent ${caps === 1 ? 'this permission' : `these ${caps} permissions`}${projects ? ' and projects' : ''}?`;
+// What a permission request grants, as the gateway words it for every place
+// that shows one (src/domain/permission-ask.ts): "Let #1060's agent work in
+// admin_docs too (as Developer)?", every project and permission in its tooltip.
+function permissionAskHtml(request, className) {
+  const ask = request.ask || {};
+  return `<span class="${className}"${ask.detail ? ` title="${esc(ask.detail)}"` : ''}>${esc(ask.question || 'Allow this permission request?')}</span>`;
 }
 
 function permissionRequestRows(requests, { historyLimit = 20, inTask = false } = {}) {
@@ -26041,21 +26228,18 @@ function permissionRequestRows(requests, { historyLimit = 20, inTask = false } =
   const recent = requests.filter((request) => request.status !== 'pending').slice(-historyLimit).reverse();
   const pendingHtml = pending.map((request) => `<div class="approval-request${request.dismissed ? ' approval-request-dismissed' : ''}" data-preq="${esc(request.id)}">
     <div class="approval-request-main">
-      <div class="approval-request-title">${permissionAskTitle(request)}
+      <div class="approval-request-title">${permissionAskHtml(request, 'approval-request-ask')}
         ${request.dismissed ? ignoredChip() : ''}
       </div>
-      ${request.capabilities.length ? `<div class="approval-request-caps">${request.capabilities.map((capability) =>
-        `<span class="chip mono">${esc(capability)}</span>`).join(' ')}</div>` : ''}
-      ${request.projectIds?.length ? `<div class="approval-request-projects">Add projects: ${request.projectIds.map((id) => `<span class="chip mono">${esc(projectById(id)?.name || id)}</span>`).join(' ')}</div>` : ''}
       ${requestReasonLine(request, request.reason, inTask)}
       ${subTaskAskLine(request)}
       <div class="approval-request-help">Requested from ${request.audience.map((selector) => {
         const grantor = selector.startsWith('task:') ? (request.grantorTasks || []).find((task) => task.id === selector.slice(5)) : undefined;
         return grantor ? credentialRequestTaskLink({ taskId: grantor.id, task: grantor }) : esc(selector);
-      }).join(', ')}. ${request.projectIds?.length ? `Allowing gives this task its ${esc(request.baseAuthorization?.level && request.baseAuthorization.level !== 'inherited-child' ? request.baseAuthorization.level : 'current')} access in these projects too.` : 'Allowing gives only these, and only to this task.'}</div>
+      }).join(', ')}.</div>
     </div>
     <div class="approval-request-actions">
-      <button class="btn sm primary" data-preq-act="approve" title="Give this task’s agent these permissions">Allow</button>
+      <button class="btn sm primary" data-preq-act="approve" title="Only this task’s agent gets it">Allow</button>
       <button class="btn sm" data-preq-act="deny">Deny</button>
       ${request.dismissed ? '' : ignoreRequestButton('data-preq-act')}
     </div>
@@ -26064,7 +26248,7 @@ function permissionRequestRows(requests, { historyLimit = 20, inTask = false } =
     ? `<div class="approval-history"><div class="section-h">Recent permission decisions</div>${recent.map((request) =>
       `<div class="approval-history-row"><span class="chip ${request.status === 'denied' ? 'failed' : request.status === 'withdrawn' ? '' : 'done'}"${request.withdrawn ? ` title="${esc(`Withdrawn: ${request.withdrawn.reason}`)}"` : ''}>${esc(request.status)}</span>
         <span class="mono">${[...request.capabilities, ...(request.projectIds || []).map((id) => `+ ${projectById(id)?.name || id}`)].map(esc).join(', ')}</span>
-        <span class="task-sub">${esc(request.resolution?.action || '')}</span></div>`).join('')}</div>`
+        ${decidedByHtml(request)}</div>`).join('')}</div>`
     : '';
   return pendingHtml + history;
 }
@@ -26147,7 +26331,7 @@ function authorizationRequestRows(requests, { historyLimit = 20 } = {}) {
   const history = recent.length ? `<div class="approval-history"><div class="section-h">Recent authorization decisions</div>${recent.map((request) =>
     `<div class="approval-history-row"><span class="chip ${request.status === 'denied' ? 'failed' : request.status === 'withdrawn' ? '' : 'done'}"${request.withdrawn ? ` title="${esc(request.withdrawn.reason)}"` : ''}>${esc(request.status)}</span>
       <span>${esc(authorizationSummary(request.authorization, S.projects))}</span>
-      <span class="task-sub">${esc(request.resolution?.action || '')}</span></div>`).join('')}</div>` : '';
+      ${decidedByHtml(request)}</div>`).join('')}</div>` : '';
   return pendingHtml + history;
 }
 
@@ -27772,6 +27956,8 @@ function urgencyRank(urgency) {
 // What a row is about. An ask names itself ("review requested"); an update's
 // news is the outcome it is reporting, so it names the task's status instead.
 function inboxRowLabel(item) {
+  // An approval says what it grants (Store.inboxAsks).
+  if (item.ask) return item.ask;
   if (item.subject?.kind === 'service-limit') return item.subject.level === 'failed' ? `Can’t read ${item.subject.serviceName} usage`
     : `${item.subject.serviceName} at ${Math.floor((item.subject.used / item.subject.limit) * 100)}% of its limit${item.subject.level === 95 ? ' — upgrade now' : ''}`;
   if (item.subject?.kind === 'compute') {
@@ -29710,6 +29896,7 @@ function wireProfileView() {
   $('#profile-logout')?.addEventListener('click', async () => {
     await forgetPushDevice();
     await forgetAppIdentity();
+    forgetMyDrafts();
     try { await api('/api/logout', { method: 'POST', body: '{}' }); } catch {}
     location.reload();
   });
@@ -32129,6 +32316,13 @@ function fmtKeys(binding) {
     .map((s) => `${s.ctrl ? 'Ctrl+' : ''}${s.alt ? (mac ? '⌥' : 'Alt+') : ''}${s.meta ? (mac ? '⌘' : 'Ctrl+') : ''}${s.shift ? '⇧' : ''}${NAME[s.key] || s.key}`)
     .join(' ');
 }
+// ⌘/Ctrl+Enter sends every message box (Ask, a task's prompt, a follow-up); a
+// bare Enter is a new line, and Enter that ends an IME composition never sends
+// (Safari reports it as keyCode 229). On a touch keyboard the Send button sends.
+const SEND_KEYS = 'meta+Enter';
+function isSendKey(e) {
+  return e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && !e.isComposing && e.keyCode !== 229;
+}
 function commandHint(label, id) {
   const declared = (S.contributions?.commands || []).find((command) => command.id === id);
   const binding = declared ? declared.keybinding : HOST_COMMANDS.find((command) => command.id === id)?.key;
@@ -33525,6 +33719,7 @@ function renderAccessPending() {
     } catch (error) { toast(error.message, true); }
   });
   $('#pending-logout').addEventListener('click', async () => {
+    forgetMyDrafts();
     await feedbackFetch('/api/logout', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }).catch(() => {});
     location.reload();
   });

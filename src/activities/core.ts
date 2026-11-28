@@ -5,12 +5,15 @@ import { taskEnded } from '../world/task-ended.js';
 import { CheckpointRefusedError } from '../world/checkpoint-chunks.js';
 import { conversationFor, participantLabel, workDigest } from '../domain/participants.js';
 import { forkSourceRole } from '../domain/forks.js';
+import { refusedFormsNotice, withRefusedForms } from '../domain/message-forms.js';
+import { gitDerivedReviewSummary, isGitDerivedReviewSummary, withoutPlatformPaths, workspaceReviewSummary, type ChangedFilesReview } from '../domain/changed-files.js';
 import { createHash } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { buildVersionedBundle } from '../packages/bundle.js';
 import type { WorkflowBundle } from '@temporalio/worker';
 import { concurrentMap } from '../util/concurrent-map.js';
 import { notifyChildSettlement } from '../platform/child-settlement.js';
+import { coordinatorTurnPrompt } from '../domain/coordinator.js';
 import { AdmissionBackpressureError } from '../domain/admission-error.js';
 import { snapshotReplayHistories } from './replay-histories.js';
 import { turnPlatformRequest } from '../agent/platform-request.js';
@@ -469,15 +472,6 @@ function upstreamPrBody(details: OpenPrDetails, title: string, commits: string[]
   return summary.length > 60_000 ? `${summary.slice(0, 60_000)}\n… (summary truncated)` : summary;
 }
 
-/** The review summary buildReview writes when the agent wrote none. */
-export function gitDerivedReviewSummary(changed: number, shown?: number): string {
-  if (!changed) return 'No file changes detected.';
-  return `${changed} file(s) changed.${shown != null ? ` Showing ${shown}; inspect the checkouts for the full list.` : ''}`;
-}
-
-export function isGitDerivedReviewSummary(summary: string): boolean {
-  return /^(?:\d+ file\(s\) changed\.(?: Showing \d+; inspect the checkouts for the full list\.)?|No file changes detected\.)$/.test(summary.trim());
-}
 
 function upstreamRef(repo: string, slug: string, headRepository: string, pr: GithubPullRequest): TaskPullRequest {
   return {
@@ -3819,8 +3813,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         wikiSnapshot?.release();
       }
       const liveTarget = preparationTask?.lastView?.targetBranch ?? args.task.target;
-      const promptTask = liveTarget && liveTarget !== args.task.target
-        ? { ...args.task, target: liveTarget }
+      // A co-ordinator's role prompt nobody edited reads as stored now, newer
+      // role text included (wiki features/coordinator § Role prompt).
+      const livePrompt = args.role === 'do' && args.task.coordinator && !args.task.parentTaskId
+        ? coordinatorTurnPrompt(preparationTask?.params, args.task.prompt) : args.task.prompt;
+      const promptTask = (liveTarget && liveTarget !== args.task.target) || livePrompt !== args.task.prompt
+        ? { ...args.task, target: liveTarget, prompt: livePrompt }
         : args.task;
       const forkOrigin = preparationTask?.params._forkWorld as ForkWorldSource | undefined;
       const forkContext = forkOrigin ? `\n\nThis task forks the conversation of ${forkOrigin.taskId}. Starting branch: ${args.task.base}. `
@@ -4020,6 +4018,18 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         messages = messages.map((message, index) => index === last ? { ...message, text: `${message.text}\n\n(${forkNotice})` } : message);
         forkNotice = undefined;
       }
+      // A form in the agent's last message nobody was shown (its final message
+      // could not be refused as a tool call is): say why, on the newest message
+      // it has not read (wiki features/message-forms).
+      const formNoticeKey = `form-notice:${args.taskId}:${speaker}`;
+      if (!resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
+        const notice = await store.kvGet(formNoticeKey).catch(() => undefined);
+        if (notice) {
+          const last = messages.length - 1;
+          messages = messages.map((message, index) => index === last ? { ...message, text: `${message.text}\n\n(${notice})` } : message);
+          await store.kvDelete(formNoticeKey);
+        }
+      }
       // What the agent should know about its disk rides on the newest message it
       // has not read; with none, on its instructions for this turn.
       let diskPromptNotice = forkNotice ? `\n\n${forkNotice}` : '';
@@ -4077,6 +4087,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       let lastEmit: string | undefined;
       let lastPressureDetail: string | undefined;
       let finalActivity: NonNullable<Message['sourceActivity']> | undefined;
+      /** What was wrong with forms the agent said this turn (told to it at its next). */
+      const refusedForms = new Set<string>();
       // Whatever the agent prints is archived (RT-12): its events, final answer,
       // journal and review info. Scrub every value this task was handed — the
       // turn's own credentials below, and every secret recorded as delivered to
@@ -4401,8 +4413,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             (await store.checkpointReviewInfo(args.taskId, (await taskSecrets.refresh()).scrubValue(info)));
             (await record(args.taskId, 'review.updated', {}));
           },
-          onActivity: async (activity) => {
+          onActivity: async (said) => {
             const turnId = args.agentTurnId ?? legacyAgentTurnId;
+            // A bad form in what the agent says is shown as refused, with why (wiki features/message-forms).
+            const checked = said.kind === 'message' && said.title ? withRefusedForms(said.title) : undefined;
+            for (const problem of checked?.problems ?? []) refusedForms.add(problem);
+            const activity = checked?.problems.length ? { ...said, title: checked.text } : said;
             if (activity.kind === 'message' && turnId) {
               finalActivity = { turnId, id: activity.id, attempt: activityAttempt };
             }
@@ -4527,6 +4543,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // sub-task prompts and skills are stored. Read once more what the task
         // received before anything leaves the activity.
         result = (await taskSecrets.refresh()).scrubValue(result);
+        if (result.output) {
+          const checked = withRefusedForms(result.output);
+          for (const problem of checked.problems) refusedForms.add(problem);
+          if (checked.problems.length) result = { ...result, output: checked.text };
+        }
+        if (refusedForms.size) await store.kvSet(`form-notice:${args.taskId}:${speaker}`, refusedFormsNotice([...refusedForms]));
         if (result.output?.trim() && finalActivity) result.finalActivity = finalActivity;
         if (resultKey) {
           await store.kvSet(resultKey, JSON.stringify({ result, admissionId: usageAdmissionId }));
@@ -4750,15 +4772,20 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
      *  `landed`: per checkout, the head its latest pull request landed at (several
      *  branches): work up to it is no longer the task's to show, however it landed
      *  (a squash leaves no ancestry) and whether or not this world fetched it. */
-    async buildReview(handle: WorldHandle, base: string, landed?: Record<string, string>): Promise<{ summary: string; changedFiles: string[] }> {
+    async buildReview(handle: WorldHandle, base: string, landed?: Record<string, string>): Promise<ChangedFilesReview> {
       const world = await openWorld(handle);
       const repos = worldRepos(handle);
+      // One computation for every view: the list, its count and the summary.
+      // tavya's own files (.karmax-injection) are never the task's work.
+      const reviewed = (files: string[], summarize: (count: number, shown?: number) => string): ChangedFilesReview => {
+        const own = withoutPlatformPaths(files);
+        const { changedFiles, truncated } = reviewFiles(own);
+        return { summary: summarize(own.length, truncated ? changedFiles.length : undefined), changedFiles, changedFileCount: own.length };
+      };
       if (!repos.length) {
-        const files = (await world.listFiles()).map((file) => `${file} (new)`);
-        const { changedFiles, truncated } = reviewFiles(files);
-        const summary = files.length ? `${files.length} file(s) in the task workspace.${truncated ? ` Showing ${changedFiles.length}; inspect the workspace for the full list.` : ''}` : 'No file changes detected.';
-        (await record(handle.id, 'review.built', { files: changedFiles.length }));
-        return { summary, changedFiles };
+        const review = reviewed((await world.listFiles()).map((file) => `${file} (new)`), workspaceReviewSummary);
+        (await record(handle.id, 'review.built', { files: review.changedFileCount }));
+        return review;
       }
       const roots = repos;
       const developmentRepos = repos.filter((repo) => repo.role !== 'project-wiki');
@@ -4798,10 +4825,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           ...untracked.stdout.split('\0').filter(Boolean).map((file) => `${prefix}${file} (new)`),
         );
       }
-      const bounded = reviewFiles(changedFiles);
-      const summary = gitDerivedReviewSummary(changedFiles.length, bounded.truncated ? bounded.changedFiles.length : undefined);
-      (await record(handle.id, 'review.built', { files: changedFiles.length }));
-      return { summary, changedFiles: bounded.changedFiles };
+      const review = reviewed(changedFiles, gitDerivedReviewSummary);
+      (await record(handle.id, 'review.built', { files: review.changedFileCount }));
+      return review;
     },
 
     /** Readiness check for the explicit Open PR transition. The Do agent owns
