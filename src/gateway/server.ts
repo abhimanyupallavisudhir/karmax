@@ -118,6 +118,7 @@ import { enabledFeatures, hasEarlyAccess, isRolloutStage, rolloutStages, setEarl
 import { apiKeyEnv, canonicalModelProvider, credentialAliases, isAgentProvider, isLoginProvider, MODEL_PROVIDERS } from '../agent/provider-registry.js';
 import { WorldRegistry } from '../world/registry.js';
 import { worldHandleForView } from '../world/resolve.js';
+import { AGENT_DIAGNOSTIC_ROLES, readAgentDiagnostics } from '../agent/home-diagnostics.js';
 import { LocalObjectStore, type ObjectStore } from '../store/objects.js';
 import { ConversationExportExpired, createCodexConversationExport, readCodexConversationExport } from '../store/conversation-exports.js';
 import type { AccessMode, AccessStatus, VaultFieldName, VaultItem, VaultItemType } from '../autonomy/vault-items.js';
@@ -480,6 +481,9 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/projects\/[^/]+\/secrets\/values$/.test(p)) return 'project:secret:use';
   if (/^\/api\/projects\/[^/]+\/resources\/[^/]+\/read-grant$/.test(p)) return 'project:settings:read';
   if (/^\/api\/tasks\/[^/]+\/workspace$/.test(p) || /^\/api\/tasks\/[^/]+\/resources\/[^/]+\/read-grant$/.test(p)) return 'task:read';
+  // A fixed, read-only look at what the task's agents left in its world: what
+  // diagnosing a live task needs, without exec's task:edit (any command).
+  if (/^\/api\/tasks\/[^/]+\/agent-diagnostics$/.test(p) && read) return 'diagnostic:read';
   if (/^\/api\/tasks\/[^/]+\/resources\/[^/]+\/append-grant$/.test(p) || /^\/api\/tasks\/[^/]+\/(?:import-local|exec)$/.test(p)) return 'task:edit';
   if (/^\/api\/projects\/[^/]+\/(?:repositories|repository-sources|checkout)(?:\/|$)/.test(p))
     return read ? 'repository:read' : 'repository:write';
@@ -6895,6 +6899,26 @@ export class Gateway {
         const attachArgv = this.hostLocal ? [process.execPath, fileURLToPath(new URL('../../bin/tavya.js', import.meta.url))] : [BRAND];
         return this.json(res, 200, { taskId, ticket, expiresAt, gatewayUrl: this.publicUrl(req), attachArgv });
       }
+      // `tavya diagnose`: what the task's agents left in their homes in its
+      // world, read by one fixed program (src/agent/home-diagnostics.ts).
+      const agentDiagnosticsMatch = p.match(/^\/api\/tasks\/([^/]+)\/agent-diagnostics$/);
+      if (agentDiagnosticsMatch && method === 'GET') {
+        const taskId = agentDiagnosticsMatch[1]!;
+        const task = await store.getTask(taskId);
+        if (!task) return this.json(res, 404, { error: 'task not found' });
+        // diagnostic:read is the route's; seeing the task at all is task:read's.
+        if (!(await this.deps.tokens.check(token, 'task:read', { projectId: task.projectId, taskId })).ok)
+          return this.json(res, 403, { error: 'missing capability task:read' });
+        const viewHandle = worldHandleForView(task.lastView, taskId, await store.effectiveProjectConfig(task.projectId));
+        if (!viewHandle) return this.json(res, 404, { error: 'this task has no world yet' });
+        const handle = ((await store.currentWorld(viewHandle.id)) ?? viewHandle) as WorldHandle;
+        try { return this.json(res, 200, await this.agentDiagnostics(task, handle)); }
+        catch (error) {
+          if (!(error instanceof WorldNotRunningError)) throw error;
+          const state = (error as WorldNotRunningError & { state?: string }).state ?? 'not running';
+          return this.json(res, 409, { error: `The task's computer is not running (${state}). Its agent diagnostics are only in it, and reading them never starts it.`, state });
+        }
+      }
       // `tavya exec`: one command in the task's world, its output streamed as
       // NDJSON ({type: output|exit}). It runs as a review action does (same lease,
       // execution record and stored, scrubbed output), with the terminal's authority.
@@ -11579,6 +11603,35 @@ export class Gateway {
    *  sandbox or a container) rather than on this host? */
   private agentRunsInWorld(handle: WorldHandle): boolean {
     return handle.kind === 'container' || worldHandleIsRemote(handle) || !!this.deps.worlds.get(handle.kind)?.capabilities?.remote;
+  }
+
+  /** `GET /api/tasks/:id/agent-diagnostics`: read from the world only while
+   * it runs, by the store and by the provider's control plane (an E2B sandbox
+   * pauses by itself at its runtime cap, and connecting would resume it). The
+   * access held meanwhile keeps an idle park from stopping it mid-read. */
+  private async agentDiagnostics(task: TaskRecord, handle: WorldHandle) {
+    const notRunning = (state: string) => Object.assign(new WorldNotRunningError(), { state });
+    const release = await this.deps.worlds.holdAccess(handle.id);
+    try {
+      const state = await this.deps.store.worldState(handle.id);
+      const remote = this.deps.worlds.get(handle.kind).capabilities?.remote === true || worldHandleIsRemote(handle);
+      if (remote ? state !== 'ready' : state !== undefined && state !== 'ready') throw notRunning(state ?? 'unknown');
+      if (remote) {
+        const probed = await this.deps.worlds.probe(handle).catch(() => undefined);
+        if (probed && probed !== 'ready') throw notRunning(probed);
+      } else if (!handle.root || !fs.existsSync(handle.root)) throw notRunning('missing');
+      const world = await this.deps.worlds.open(handle, { wake: false });
+      const secrets = await this.taskSecrets(task.id).then((loaded) => loaded.refresh()).catch(() => undefined);
+      // Who may have worked here: the task, the task whose world a pull
+      // request works in, and its pull requests (SPEC §11.1).
+      const sharing = [task, ...(task.parentTaskId ? [await this.deps.store.getTask(task.parentTaskId)] : []),
+        ...(await this.deps.store.childTasks(task.id)).slice(0, 200)].filter((entry): entry is TaskRecord => !!entry);
+      const participants = (entry: TaskRecord) => [...new Set([...AGENT_DIAGNOSTIC_ROLES,
+        ...((entry.lastView as TaskView | undefined)?.participants ?? []).map((participant) => participant.key)])];
+      return await readAgentDiagnostics(world, { taskId: task.id,
+        agents: sharing.flatMap((entry) => participants(entry).map((key) => `${entry.id}:${key}`)),
+        ...(secrets ? { scrub: (text: string) => secrets.scrub(text) } : {}) });
+    } finally { release(); }
   }
 
   private workspaceService?: WorkspaceService;

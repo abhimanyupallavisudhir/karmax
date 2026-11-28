@@ -193,6 +193,7 @@ export const PLATFORM_API_CATALOG = {
     'POST /api/tasks/:taskId/terminal-ticket', 'POST /api/tasks/:taskId/refresh-from-github',
     'GET /api/tasks/:taskId/workspace (the task branch, its world\'s resource versions, secret names, install commands)',
     'POST /api/tasks/:taskId/resources/:resourceId/read-grant | append-grant (task:edit; writable resources only)',
+    'GET /api/tasks/:taskId/agent-diagnostics (diagnostic:read; read-only, before reaching for exec: per agent home in the running world, its startup-*.log journals, process records named <task id>:<participant> and whether each still runs, the boot id, the tail of agent-stderr*.log and memory-guard.log, redacted; 409 {state} when the world is not running, which it never starts)',
     'POST /api/tasks/:taskId/exec (task:edit; body {command, cwd?}; runs one shell command in the task world, streaming NDJSON {type:"output",data} then {type:"exit",code}; closing the request stops it)',
     'POST /api/tasks/:taskId/import-local (body {git?: true, resources?: [{id, snapshot}]}; while waiting for review: imports the pushed task branch and replaces the world\'s copies of those resources, then re-parks it)',
     'GET|POST /api/tasks/:taskId/attempts (mutually-exclusive alternates)',
