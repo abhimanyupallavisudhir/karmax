@@ -7,6 +7,7 @@ import {
   isContextOverflow,
   isTransportError,
   isResourceKill,
+  agentStopSignal,
   nativeProviderDiagnostic,
   providerFailureDisplay,
   providerErrorFromMessage,
@@ -333,6 +334,28 @@ describe('isTransportError', () => {
   it('recognizes E2B ConnectRPC stream termination as transport failure', () => {
     expect(isTransportError('2: [unknown] terminated')).toBe(true);
     expect(isTransportError('process terminated')).toBe(false);
+  });
+});
+
+// #1079: an agent harness stopped by a signal from outside its turn (tests/agent-stop-signal.test.ts).
+describe('agentStopSignal', () => {
+  it('reads the stop from what the SDK and the other adapters report', () => {
+    expect(agentStopSignal('Claude Code process exited with code 143')).toBe('SIGTERM');
+    expect(agentStopSignal('Claude Code process exited with code 143\nstderr: bye')).toBe('SIGTERM');
+    expect(agentStopSignal('Claude Code process terminated by signal SIGTERM')).toBe('SIGTERM');
+    expect(agentStopSignal('Claude Code process exited with code 129')).toBe('SIGHUP');
+    expect(agentStopSignal('Claude Code process terminated by signal SIGHUP')).toBe('SIGHUP');
+    expect(agentStopSignal('codex exec connection terminated before successful completion (signal SIGTERM): x')).toBe('SIGTERM');
+    expect(agentStopSignal('codex exec connection terminated before successful completion (exit 143): x')).toBe('SIGTERM');
+    // The agent's own failures, and SIGKILL (isResourceKill names memory), are not this.
+    for (const own of ['Claude Code process exited with code 1', 'Claude Code process exited with code 2',
+      'Claude Code process exited with code 1430', 'Claude Code process terminated by signal SIGKILL', 'npm test: 143 tests passed'])
+      expect(agentStopSignal(own)).toBeUndefined();
+  });
+  it('leaves exit 137 (128 + SIGKILL) to isResourceKill', () => {
+    expect(agentStopSignal('Claude Code process exited with code 137')).toBeUndefined();
+    expect(isResourceKill('Claude Code process exited with code 137')).toBe(true);
+    expect(isResourceKill('Claude Code process exited with code 1370')).toBe(false);
   });
 });
 

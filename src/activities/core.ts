@@ -38,7 +38,7 @@ import { capacityCause, ComputeRouter, type RouterConnections } from '../world/c
 import { accountKey, dequeue, enqueue, wakeFullKey } from '../world/compute-queue.js';
 import { MachineQueued, leaseWaitDeadline } from '../world/machine-wait.js';
 import { SetupClock } from '../world/setup-clock.js';
-import { AgentChannelLost, AgentToolsUnavailable, toolsUnavailableActivity, toolsUnavailableNotice, ProviderCapacityFull, ProviderOutage, ProviderPolicyFailure, SandboxProviderFailure, confirmSandboxFailure, isProviderPolicyRejection, classifyProviderTurnError, isTransportError, isResourceKill, isContextOverflow, freshSessionNotice, type LimitClassification } from '../agent/limits.js';
+import { AgentChannelLost, AgentToolsUnavailable, toolsUnavailableActivity, toolsUnavailableNotice, ProviderCapacityFull, ProviderOutage, ProviderPolicyFailure, SandboxProviderFailure, confirmSandboxFailure, isProviderPolicyRejection, classifyProviderTurnError, isTransportError, isResourceKill, agentStopSignal, isContextOverflow, freshSessionNotice, type LimitClassification } from '../agent/limits.js';
 import { cacheUsageReading, cappedModelLogins, probeClaudeUsage, probeCodexUsage, type UsageResult } from '../agent/usage.js';
 import { clearBranchUnpublished, markBranchUnpublished, markCheckpointStale } from '../world/checkpoint-staleness.js';
 import { usageAdmissionId as admissionIdFor } from '../domain/turn-admission.js';
@@ -308,11 +308,15 @@ function classifyTurnError(err: unknown, provider?: Provider, sandbox?: { diagno
   // A remote sandbox's own metrics outrank any reading of the error text: a
   // frozen sandbox fails with whatever the next provider call happens to say
   // (tasks 348/349: an exit "-1", "Sandbox is probably not running anymore").
+  const stop = agentStopSignal(msg);
   if (sandbox?.diagnosis) {
     const { summary, memoryExhausted } = sandbox.diagnosis;
     return ApplicationFailure.create({ type: 'agent-infra', nonRetryable: false, cause,
-      message: `${msg} — ${summary}${memoryExhausted ? '; a command in the sandbox likely used more memory than it has.' : '.'}` });
+      message: `${stop ? stopSignalMessage(stop, msg) : msg} — ${summary}${memoryExhausted ? '; a command in the sandbox likely used more memory than it has.' : '.'}` });
   }
+  // Stopped by a signal nobody chose for this turn (#1079: another agent's
+  // launcher in the same world): infrastructure, never a person's to fix.
+  if (stop) return ApplicationFailure.create({ message: stopSignalMessage(stop, msg), type: 'agent-infra', nonRetryable: false, cause });
   // The control plane's memory says nothing about a kill inside a sandbox.
   if (sandbox && isResourceKill(msg)) return ApplicationFailure.create({ message: msg, type: 'agent-infra', nonRetryable: false, cause });
   // A signal-9/SIGKILL agent death is environmental, not a code bug (karmax#4):
@@ -366,6 +370,20 @@ class AgentAdmissionInfrastructureError extends Error {
 const pexec = promisify(execFile);
 const MAX_SUPERSEDED_CI_POLLS = 20;
 const CANCELLED_RUN_RECONCILIATIONS = 2;
+
+/** What a person reads about an agent stopped by a signal from outside its
+ * turn (agentStopSignal): what happened, that it resumes by itself, and what
+ * to do if it does not, rather than the bare "exited with code 143". */
+function stopSignalMessage(signal: NodeJS.Signals, raw: string): string {
+  return `The agent's process was stopped by ${signal} from outside its turn (neither tavya nor a person stopped it); `
+    + `its session resumes by itself. If this keeps happening, report it. [${raw.slice(0, 200)}]`;
+}
+
+/** What the resumed attempt is told about such a stop: it may have been its own command. */
+function stopSignalInterruption(signal: NodeJS.Signals): string {
+  return `your process was stopped by ${signal} from outside (not by tavya or a person); `
+    + 'if a command of yours signals processes by name or group (pkill, killall, kill 0), it may have stopped you';
+}
 
 function signalKillMessage(raw: string): string {
   const h = hostStats();
@@ -4617,6 +4635,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // Tell the resumed attempt why it was interrupted, as for a sandbox freeze.
         if (err instanceof AgentChannelLost && turnSessionKey)
           (await store.kvSet(`${turnSessionKey}:interruption`, JSON.stringify({ summary: err.summary })));
+        const stoppedBy = agentStopSignal(err instanceof Error ? err.message : String(err));
+        if (stoppedBy && turnSessionKey)
+          (await store.kvSet(`${turnSessionKey}:interruption`, JSON.stringify({ summary: stopSignalInterruption(stoppedBy) })));
         // A limit reported from inside a sandbox changes shared login availability
         // only when the host's own reading of the leased login confirms it (AD-7);
         // otherwise it stays with this task, which waits instead of escalating.
