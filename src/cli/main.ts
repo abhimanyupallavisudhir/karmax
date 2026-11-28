@@ -113,6 +113,13 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     return plainApi();
   };
 
+  try { return await dispatch(command, args, flags, out, { server, workspace, plainApi, api, passthrough }); }
+  catch (error) { out.progress.abort(); throw error; }
+}
+
+async function dispatch(command: string, args: string[], flags: Record<string, any>, out: Output, context: { server: string;
+  workspace: Workspace | undefined; plainApi: () => Api; api: () => Promise<Api>; passthrough: string[] }): Promise<number> {
+  const { server, workspace, plainApi, api, passthrough } = context;
   switch (command) {
     case 'login': await login(server, out, { ...(flags.name ? { name: flags.name } : {}), browser: flags.browser !== false }); return 0;
     case 'logout': await logout(server, out); return 0;

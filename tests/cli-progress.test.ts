@@ -96,6 +96,14 @@ describe('progress on a terminal', () => {
     expect(verbose.screen()[0]).toBe('  + notyet_research/twn/img/a.png');
   });
 
+  it('marks the open phase failed when the command fails, so the error follows a finished line', () => {
+    const h = harness('live');
+    h.progress.phase('Project', { waitingOn: 'tavya.io' });
+    h.advance(600);
+    h.progress.abort();
+    expect(h.screen()).toEqual(['✗ Project      failed  (0.6 s)']);
+  });
+
   it('takes the line off before the result is printed', () => {
     const h = harness('live');
     h.progress.phase('Data');

@@ -258,6 +258,12 @@ export class Progress {
     if (this.shown) { this.stream.write('\r\x1b[K'); this.shown = false; }
   }
 
+  /** A command failed: a phase still open ends marked failed (the error follows it). */
+  abort(): void {
+    if (this.current && !this.current.ended) this.current.fail('failed');
+    this.close();
+  }
+
   /** Stop the timer and the line; a phase still open ends without a summary. */
   close(): void {
     if (this.current && !this.current.ended) this.current.ended = true;

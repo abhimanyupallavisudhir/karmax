@@ -45,7 +45,7 @@ export class Transfers {
   constructor(readonly phase: Phase, private readonly progress: Progress, private readonly verb: string) {}
 
   /** Start one resource's transfer; the returned meter feeds the phase. */
-  start(label: string, expected: { bytes: number; files: number }): Meter & { done(): void } {
+  start(label: string, expected: { bytes: number; files: number }, file = false): Meter & { done(): void } {
     const share = { bytes: 0, files: 0, expected };
     this.shares.set(label, share);
     this.running.add(label);
@@ -58,7 +58,8 @@ export class Transfers {
         share.files = Math.max(share.files, scale(status.filesDone, status.totalFiles, expected.files));
         this.refresh();
       },
-      item: (item) => this.progress.detail(`${item.action === 'deleted' ? '-' : item.action === 'updated' || item.action === 'changed' ? 'M' : '+'} ${label}${item.item}`),
+      // A file resource's one file is the resource itself (restic names it by its own name).
+      item: (item) => this.progress.detail(`${item.action === 'deleted' ? '-' : item.action === 'updated' || item.action === 'changed' ? 'M' : '+'} ${file ? label : `${label}${item.item}`}`),
       done: () => {
         share.bytes = Math.max(share.bytes, expected.bytes);
         share.files = Math.max(share.files, expected.files);
@@ -120,6 +121,8 @@ export async function pullResources(api: Api, workspace: Workspace, out: Output,
   phase.detail('checking local files');
   const wanted: Resource[] = [];
   for (const resource of resources) {
+    // Each check walks a folder synchronously: let the line redraw between them.
+    await new Promise((resolve) => setImmediate(resolve));
     const plan = planPull(workspace, resource, out, force);
     results[resource.name] = plan;
     if (plan === 'pull') wanted.push(resource);
@@ -127,17 +130,17 @@ export async function pullResources(api: Api, workspace: Workspace, out: Output,
   phase.setTotal({ bytes: wanted.reduce((sum, resource) => sum + (resource.bytes ?? 0), 0),
     files: wanted.reduce((sum, resource) => sum + (resource.files ?? 0), 0) });
   const transfers = new Transfers(phase, out.progress, 'pulling');
+  let present = 0;
   try {
     await eachLimited(wanted, RESOURCES_AT_ONCE, async (resource) => {
-      const meter = transfers.start(resource.path, { bytes: resource.bytes ?? 0, files: resource.files ?? 0 });
-      await transferResource(api, workspace, resource, meter);
+      const meter = transfers.start(resource.path, { bytes: resource.bytes ?? 0, files: resource.files ?? 0 }, resource.shape === 'file');
+      present += await transferResource(api, workspace, resource, meter);
       meter.done();
       results[resource.name] = 'pulled';
     });
   } catch (error) { phase.fail(`${(error as Error).message.split('\n')[0]}`); throw error; }
-  const counts = tally(results);
-  phase.finish([wanted.length ? `${bytes(phase.done.bytes)}, ${phase.done.files.toLocaleString('en-US')} files` : '',
-    counts].filter(Boolean).join('; '));
+  phase.finish([wanted.length ? `${bytes(phase.done.bytes)}, ${phase.done.files.toLocaleString('en-US')} files`
+    + (present ? ` (${bytes(present)} of it already here)` : '') : '', tally(results)].filter(Boolean).join('; '));
   return results;
 }
 
@@ -162,11 +165,13 @@ export async function eachLimited<T>(items: T[], limit: number, work: (item: T) 
   if (failure) throw failure.error;
 }
 
-/** Restore one resource's version into its place and record it. */
-async function transferResource(api: Api, workspace: Workspace, resource: Resource, meter: Meter): Promise<void> {
+/** Restore one resource's version into its place and record it. Returns the bytes restic found already in place. */
+async function transferResource(api: Api, workspace: Workspace, resource: Resource, meter: Meter): Promise<number> {
   const target = workspace.path(resource.path);
   const grant = await api.post<Grant>(`${workspace.apiBase}/resources/${encodeURIComponent(resource.id)}/read-grant`, { revisionId: resource.revisionId });
   const options = { progress: meter.status, ...(meter.item ? { onItem: meter.item } : {}) };
+  let present = 0;
+  const skipped = (run: { stdout: string }) => { try { present += Number(summaryOf(run.stdout).bytes_skipped ?? 0); } catch { /* no summary */ } };
   if (resource.shape === 'file') {
     const scratch = workspace.scratch('restore');
     try {
@@ -187,9 +192,11 @@ async function transferResource(api: Api, workspace: Workspace, resource: Resour
       const run = await restic(['restore', grant.snapshot!, '--target', target, ...RESTORE_OPTIONS, ...(mirror ? ['--delete'] : [])],
         grant.env, options);
       if (run.code !== 0) throw resticError(run, `pulling ${resource.name}`);
+      skipped(run);
     }
   }
   workspace.setResource(resource.id, { revisionId: grant.revisionId ?? resource.revisionId, snapshot: grant.snapshot, fingerprint: fingerprint(target) });
+  return present;
 }
 
 /** A restore into a folder that may hold an older version: files whose size and mtime match the
@@ -291,7 +298,7 @@ export async function pushResources(api: Api, workspace: Workspace, resources: R
   let uploaded = 0;
   try {
     await eachLimited(resources, RESOURCES_AT_ONCE, async (resource) => {
-      const meter = transfers.start(resource.path, sizes.get(resource.id)!);
+      const meter = transfers.start(resource.path, sizes.get(resource.id)!, resource.shape === 'file');
       if (options.task) {
         const saved = await saveResource(api, workspace, resource, meter);
         uploaded += saved.uploaded;
