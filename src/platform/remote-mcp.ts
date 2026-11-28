@@ -42,6 +42,8 @@ export const REMOTE_MCP_TOOL_NOTES: Readonly<Record<string, RemoteToolNote>> = {
   list_agents: reads('List a task’s agents'),
   fork_agent: changes('Fork an agent into a task'),
   list_events: reads('Read a task’s events'),
+  // It deletes the caller's own items too.
+  update_todo: removes('Update a task’s to-do list'),
   reorder_queue: changes('Reorder a queue'),
   read_wiki: reads('Read a wiki'),
   search_wiki: reads('Search a wiki'),

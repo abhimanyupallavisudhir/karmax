@@ -10,6 +10,8 @@ import { assertMessageForms } from '../domain/message-forms.js';
 import { readWorldFilePrefix } from '../world/file-prefix.js';
 import { startJob, jobStatuses, describeJobs, listJobs, stopJobs, MAX_JOB_NAME } from '../world/jobs.js';
 import { PLATFORM_API_CATALOG } from '../platform/catalog.js';
+import { updateTodos } from '../platform/todo-tool.js';
+import { openAgentTodosNote, type TodoItem } from '../domain/todos.js';
 import {
   PLATFORM_REQUEST_BODY_SCHEMA, PRIORITY_NAMES, AGENT_ROLE_NAMES, CREATE_TASK_GRANTS, REQUEST_FOR_TASK, PERMISSION_ROUTING, WITHDRAW_PERMISSION_REQUEST,
   QUEUE_TASK_DESCRIPTION, queuedTaskReply,
@@ -670,6 +672,24 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     name: 'remove_follow_up_trigger',
     description: 'Remove one follow-up trigger, by the id add_follow_up_trigger returned.',
     parameters: { type: 'object', properties: { task_id: { type: 'string' }, trigger_id: { type: 'string' } }, required: ['task_id', 'trigger_id'] },
+  },
+  {
+    name: 'update_todo',
+    description: 'Keep a task\'s to-do list current: the list beside its conversation that people tick. Each item is applied in order: a new id adds it, a known id updates it (so saying it again never duplicates it), delete: true removes one you added. Returns the whole list; pass no items to just read it.',
+    parameters: {
+      type: 'object',
+      properties: {
+        task_id: { type: 'string', description: 'Usually your own task.' },
+        items: { type: 'array', items: { type: 'object', properties: {
+          id: { type: 'string', description: 'Your stable name for it, e.g. "fix-login" (letters, digits, . _ -).' },
+          text: { type: 'string', description: 'One short imperative line, e.g. "Add the DNS record". Needed to add an item.' },
+          owner: { type: 'string', enum: ['agent', 'you'], description: '"agent": yours to do; "you": what you need from the person.' },
+          done: { type: 'boolean' },
+          delete: { type: 'boolean' },
+        }, required: ['id'] } },
+      },
+      required: ['task_id'],
+    },
   },
   {
     name: 'get_task',
@@ -1683,6 +1703,9 @@ export function platformToolHandlers(
       await platformRequest('DELETE', `/api/tasks/${encodeURIComponent(String(args?.task_id ?? ''))}/follow-up-triggers/${encodeURIComponent(String(args?.trigger_id ?? ''))}`);
       return JSON.stringify({ removed: String(args?.trigger_id ?? '') });
     },
+    async update_todo(args) {
+      return JSON.stringify(await updateTodos(platformRequest, String(args?.task_id ?? ''), args?.items));
+    },
     async get_task(args) {
       return agentTaskView(await platformRequest('GET', `/api/tasks/${encodeURIComponent(String(args?.task_id ?? ''))}`), args?.fields);
     },
@@ -1957,7 +1980,13 @@ export function platformToolHandlers(
             + `Keep working. If it needs a change you will be told: make it in "${name}", commit, and call open_pr with branch "${name}" again. Call open_pr without a branch when you are finished.`;
       }
       await ctx.openPr();
-      return 'pull request requested; finish this turn now';
+      // Never a refusal: the proposal is requested; open agent items are named
+      // so the agent ticks, deletes or explains them (wiki features/task-todos).
+      const open = ctx.taskId && ctx.platformRequest
+        ? await (platformRequest('GET', `/api/tasks/${encodeURIComponent(ctx.taskId)}/todos`) as Promise<{ items?: TodoItem[] }>)
+          .then((list) => openAgentTodosNote(list.items ?? []), () => undefined)
+        : undefined;
+      return `pull request requested; ${open ? `${open} Then finish this turn.` : 'finish this turn now'}`;
     },
     async resolve_decision(args) {
       const t = parseTransition(args);
@@ -1982,3 +2011,4 @@ export function platformToolHandlers(
       return trace ? (await withTiming(trace, execute)) : execute();
     }]));
 }
+

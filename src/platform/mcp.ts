@@ -1,5 +1,6 @@
 import type { GithubActionsInspectOptions } from '../integrations/github-actions.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { updateTodos } from './todo-tool.js';
 import { z } from 'zod';
 import { KarmaxApi, CapabilityError } from './api.js';
 import { PLATFORM_API_CATALOG } from './catalog.js';
@@ -53,6 +54,8 @@ export interface PlatformOps {
   /** Follow project events: each match reaches the task's conversation as a message. */
   addFollowUpTrigger(taskId: string, trigger: Record<string, unknown>): Promise<unknown>;
   removeFollowUpTrigger(taskId: string, triggerId: string): Promise<unknown>;
+  /** A task's to-do list routes (wiki features/task-todos), as `update_todo` uses them. */
+  todoRequest(method: string, path: string, body?: unknown): Promise<unknown>;
   getTask(taskId: string): Promise<unknown>;
   queueTask(taskId: string): Promise<{ id?: string; parentTaskId?: string; params?: Record<string, unknown> }>;
   listTasks(projectId: string): Promise<{ id: string; title: string; workflow: string }[]>;
@@ -129,6 +132,16 @@ export function apiOps(api: KarmaxApi, getToken: () => string): PlatformOps {
     createTask: (a) => api.createTask(getToken(), a),
     emitEvent: ({ projectId, ...event }) => api.emitProjectEvent(getToken(), projectId, event),
     addFollowUpTrigger: (taskId, trigger) => api.addFollowUpTrigger(getToken(), taskId, trigger),
+    todoRequest: async (method, path, body) => {
+      const [, taskId, itemId] = path.match(/^\/api\/tasks\/([^/]+)\/todos(?:\/([^/]+))?$/) ?? [];
+      if (!taskId) throw new Error(`not a to-do route: ${path}`);
+      const task = decodeURIComponent(taskId), item = itemId ? decodeURIComponent(itemId) : undefined;
+      if (method === 'GET' && !item) return api.listTodos(getToken(), task);
+      if (method === 'POST' && !item) return (await api.addTodo(getToken(), task, (body ?? {}) as Record<string, unknown>)).item;
+      if (method === 'PATCH' && item) return api.updateTodo(getToken(), task, item, (body ?? {}) as Record<string, unknown>);
+      if (method === 'DELETE' && item) { await api.deleteTodo(getToken(), task, item); return { ok: true }; }
+      throw new Error(`${method} ${path} is not a to-do operation`);
+    },
     removeFollowUpTrigger: async (taskId, triggerId) => {
       await api.removeFollowUpTrigger(getToken(), taskId, triggerId);
       return { removed: triggerId };
@@ -236,6 +249,7 @@ export function httpOps(baseUrl: string, token: string | (() => Promise<string |
     },
     emitEvent: ({ projectId, ...event }) => req(`/api/projects/${encodeURIComponent(projectId)}/events`, { method: 'POST', body: JSON.stringify(event) }),
     addFollowUpTrigger: (taskId, trigger) => req(`/api/tasks/${encodeURIComponent(taskId)}/follow-up-triggers`, { method: 'POST', body: JSON.stringify(trigger) }),
+    todoRequest: (method, path, body) => req(path, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }),
     removeFollowUpTrigger: async (taskId, triggerId) => {
       await req(`/api/tasks/${encodeURIComponent(taskId)}/follow-up-triggers/${encodeURIComponent(triggerId)}`, { method: 'DELETE' });
       return { removed: triggerId };
@@ -673,6 +687,19 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
       trigger: z.record(z.string(), z.unknown()).describe('Same shapes as a task\'s start triggers, plus `subject`: {kind:"event", type:"github.issues.*", source?, subject?, where?, includeSelf?, recurring?}; {kind:"schedule", cron:"0 9 * * *" or at:<epoch ms>}; {kind:"dependency", tasks:[id], on?, mode?}. One-shot unless recurring (a cron always recurs); dependencies are prerequisites of the rest. whileRunning:true drops it when the task ends instead of forking.'),
     },
   }, async ({ taskId, trigger }) => wrap(async () => (await ops.addFollowUpTrigger(taskId, trigger))));
+  server.registerTool('update_todo', {
+    description: 'Keep a task\'s to-do list current: the list beside its conversation that people tick. Each item is applied in order: a new id adds it, a known id updates it (so saying it again never duplicates it), delete: true removes one you added. Returns the whole list; pass no items to just read it.',
+    inputSchema: {
+      taskId: z.string().describe('Usually your own task.'),
+      items: z.array(z.object({
+        id: z.string().describe('Your stable name for it, e.g. "fix-login" (letters, digits, . _ -).'),
+        text: z.string().optional().describe('One short imperative line, e.g. "Add the DNS record". Needed to add an item.'),
+        owner: z.enum(['agent', 'you']).optional().describe('"agent": yours to do; "you": what you need from the person.'),
+        done: z.boolean().optional(),
+        delete: z.boolean().optional(),
+      })).optional(),
+    },
+  }, async ({ taskId, items }) => wrap(async () => (await updateTodos((method, path, body) => ops.todoRequest(method, path, body), taskId, items))));
   server.registerTool('remove_follow_up_trigger', {
     description: 'Remove one follow-up trigger, by the id add_follow_up_trigger returned.',
     inputSchema: { taskId: z.string(), triggerId: z.string() },
