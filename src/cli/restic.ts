@@ -64,24 +64,45 @@ export async function resticBinary(log?: (message: string) => void): Promise<str
 
 export interface ResticResult { code: number; stdout: string; stderr: string }
 
-/** Run restic with a grant's environment; `progress` gets restic's status lines. */
+/** How far a restore or backup has got, from restic's status lines (restored and skipped count alike). */
+export interface ResticStatus { percent: number; bytesDone: number; totalBytes: number; filesDone: number; totalFiles: number }
+
+/** One file restic touched (`-vv`): restored, updated or deleted by a restore; new or changed in a backup. */
+export interface ResticItem { action: string; item: string; size?: number }
+
+/** Actions worth a line with --verbose; restic also reports every unchanged file. */
+const VERBOSE_ACTIONS = new Set(['restored', 'updated', 'deleted', 'new', 'changed']);
+
+/** restic's cache (index and directory listings), kept between runs: without it, restic reads every
+ * directory of a snapshot from the server one round trip at a time (a 176,902-file folder in ~11,000
+ * directories took ~40 minutes through tavya's storage, 9 s with a cache). */
+export function resticCacheDir(): string { return path.join(cacheDir(), 'restic-cache'); }
+
+export function parseStatus(status: Record<string, unknown>): ResticStatus {
+  const n = (key: string) => Number(status[key] ?? 0) || 0;
+  return { percent: n('percent_done'), bytesDone: n('bytes_done') + n('bytes_restored') + n('bytes_skipped'),
+    totalBytes: n('total_bytes'), filesDone: n('files_done') + n('files_restored') + n('files_skipped'), totalFiles: n('total_files') };
+}
+
+/** Run restic with a grant's environment; `progress` gets restic's status lines, `onItem` (with `-vv`) each file it touched. */
 export async function restic(args: string[], env: Record<string, string>, options: { cwd?: string;
-  progress?: (status: { percent: number; bytesDone: number; totalBytes: number }) => void } = {}): Promise<ResticResult> {
+  progress?: (status: ResticStatus) => void; onItem?: (item: ResticItem) => void } = {}): Promise<ResticResult> {
   const binary = await resticBinary();
   return new Promise((resolve, reject) => {
-    const child = spawn(binary, ['--no-cache', ...args], { cwd: options.cwd,
-      env: { ...process.env, ...env, RESTIC_PROGRESS_FPS: '2' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    // --cleanup-cache drops the caches of repositories unused for 30 days.
+    const child = spawn(binary, ['--cache-dir', resticCacheDir(), '--cleanup-cache', ...(options.onItem ? ['-vv'] : []), ...args], { cwd: options.cwd,
+      env: { ...process.env, ...env, RESTIC_PROGRESS_FPS: '4' }, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = ''; let stderr = ''; let pending = '';
     child.stdout.on('data', (chunk: Buffer) => {
-      const text = chunk.toString('utf8');
-      pending += text;
+      pending += chunk.toString('utf8');
       const lines = pending.split('\n'); pending = lines.pop() ?? '';
       for (const line of lines) {
         if (line.startsWith('{"message_type":"status"')) {
+          try { options.progress?.(parseStatus(JSON.parse(line))); } catch { /* partial */ }
+        } else if (line.startsWith('{"message_type":"verbose_status"')) {
           try {
-            const status = JSON.parse(line);
-            options.progress?.({ percent: Number(status.percent_done ?? 0), bytesDone: Number(status.bytes_done ?? status.bytes_restored ?? 0),
-              totalBytes: Number(status.total_bytes ?? 0) });
+            const record = JSON.parse(line) as ResticItem;
+            if (VERBOSE_ACTIONS.has(record.action) && record.item) options.onItem?.(record);
           } catch { /* partial */ }
         } else stdout += `${line}\n`;
       }

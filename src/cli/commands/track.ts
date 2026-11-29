@@ -3,7 +3,7 @@ import path from 'node:path';
 import type { Api } from '../api.js';
 import { excludeFromGit, git } from '../git.js';
 import { accessOf, createDataResource, kindOf, placeOf, projectSecrets, sizeOf, storeEnvironmentFile, storeSecretFile, type Kind, type Place } from '../onboard.js';
-import { pushProjectResource } from '../resources.js';
+import { pushResources } from '../resources.js';
 import { digest } from '../secrets.js';
 import { bytes, CliError, confirm, EXIT, interactive, table, type Output } from '../util.js';
 import type { Workspace } from '../workspace.js';
@@ -74,7 +74,7 @@ export async function add(api: Api, workspace: Workspace, paths: Array<{ value: 
   }
   workspace.manifest = await fetchManifest(api, { projectId });
   workspace.save();
-  for (const id of created) await pushProjectResource(api, workspace, workspace.manifest.resources.find((resource) => resource.id === id)!, out, false);
+  await pushResources(api, workspace, created.map((id) => workspace.manifest.resources.find((resource) => resource.id === id)!), out, { overwrite: false });
   out.result({ added: located.map((entry) => entry.world) }, table(rows));
 }
 
