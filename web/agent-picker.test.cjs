@@ -37,7 +37,7 @@ function harness({ tasks, groups, attempts, agents, failure, mode = 'agent' }) {
     awaitingApproval: t => !!t?.params?.draft && !!t.params._awaitingApproval,
     priorityFlag: () => '', tagChips: () => '', agentRoleLabel: role => role,
     projectById: () => undefined, projectSlug: () => '', projectLabel: () => '',
-    setTimeout, clearTimeout, toast: message => errors.push(message),
+    setTimeout, clearTimeout, AbortSignal, LIST_READ_TIMEOUT_MS: 20_000, toast: message => errors.push(message),
     api: async url => {
       calls.push(url);
       if (failure?.(url)) throw new Error('Offline');

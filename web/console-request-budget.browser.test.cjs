@@ -190,8 +190,10 @@ const report = process.env.REQUEST_BUDGET_REPORT === '1';
       // recommendations (none once dismissed).
       // 26: the sidebar's For me counts are one count-only search, sent alongside
       // the rest (no extra round trip in sequence).
-      budget('boot', 26, 5);
-      budget('boot (other organization)', 26, 5);
+      // 4 round trips: a project's list (its tasks, tags, views and search) is
+      // read alongside the organization's reads, not after them (task #1091).
+      budget('boot', 26, 4);
+      budget('boot (other organization)', 26, 4);
       budget('boot (home)', 26, 5);
       assert.equal(results.boot.counts['GET /api/organizations/o/search?countBy=project'], 1, 'the sidebar counts For me once');
       assert.equal(results.boot.counts['GET /api/projects/p/task-store'], 1, 'the default view reads the task store once');

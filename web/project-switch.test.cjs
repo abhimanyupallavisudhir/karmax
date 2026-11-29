@@ -39,6 +39,8 @@ global.loadOrganizationRuntimeCatalog = async () => {};
 global.syncLiveWatch = () => {};
 global.loadCollaboration = async () => { calls.push(`loadCollaboration:${S.organizationId}`); };
 global.runSearch = async () => { calls.push('runSearch'); S.searchResult = { tasks: S.tasks }; };
+// With nothing read at boot, a route's search is runSearch.
+global.routeSearch = () => runSearch();
 global.renderRail = () => { calls.push('renderRail'); };
 global.renderMain = () => { calls.push('renderMain'); };
 global.renderOnboarding = () => { calls.push(`renderOnboarding:${S.organizationId}`); };

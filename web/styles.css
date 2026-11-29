@@ -3573,6 +3573,8 @@ html[data-theme="dark"] .github-signin-btn:active,
 .q-sel:hover { border-color: var(--line-strong); }
 .q-spacer { flex: 1; }
 .queue-empty { padding: 12px 16px; color: var(--ink-3); font-size: var(--fs-13); }
+/* Show more under a list that has more rows than it asked for. */
+.list-more { display: block; margin: 10px auto 0; }
 .wiki-nav .wiki-new { align-self: flex-start; margin: 0 0 8px 10px; }
 
 .group-h {

@@ -203,7 +203,10 @@ const S = {
   orgViewsFor: null, // which organization S.orgViews were loaded for
   fields: [], // searchable-field registry (drives the filter/sort/group menus)
   searchResult: null, // { tasks, groups, total } from the last server evaluation
+  searchResultKey: null, // which list, query and page searchResult answers (`<scope> <query> <limit>`)
+  searchLimit: 200, // rows the list asks for (LIST_PAGE, and LIST_PAGE more per Show more)
   searchFailed: false, // last evaluation errored — distinct from "nothing matched"
+  searchTimedOut: false, // …because it did not answer within LIST_READ_TIMEOUT_MS
   searchRefusal: '', // …because the server refused it (4xx), in the server's words
   searchPending: false, // a new query is being evaluated; the list labels its interim local preview
   wsOnline: true, // live socket up; false for 4 s shows the floating "Reconnecting" pill
@@ -1009,7 +1012,9 @@ async function applyRoute() {
   // is loaded re-reads none of it, so opening or j/k-walking tasks costs only the
   // task's own reads (UI-6); the list refreshes it when shown again. First visits
   // and cross-project routes wait so they never render foreign tags.
-  if (!(r.taskKey || r.storeKey) || !projectOrganizationLoaded) await (organizationRead || loadOrg().catch(() => false));
+  // Boot read them for this first route a moment ago (readInitialList).
+  const readAtBoot = S.initialListReads === pid && S.orgProjectId === pid;
+  if ((!(r.taskKey || r.storeKey) || !projectOrganizationLoaded) && !readAtBoot) await (organizationRead || loadOrg().catch(() => false));
   if (!routeIsCurrent()) return;
   if (r.storeKey) return applyStoreTaskRoute(pid, r.storeKey, routeIsCurrent);
   // Resolve the open task from the URL BEFORE painting, so a permalink paints once
@@ -1026,7 +1031,7 @@ async function applyRoute() {
     // The list is query-driven and the URL owns the query: a pasted, bookmarked,
     // reloaded or Back-navigated link paints the same filtered/grouped/sorted view.
     S.search = incomingListQuery;
-    await (listSearch || runSearch().catch(() => {}));
+    await (listSearch || routeSearch().catch(() => {}));
     if (!routeIsCurrent()) return;
   }
   // An agent's cited file (/tasks/<n>/file?path=…&line=…) opens in Files.
@@ -1071,7 +1076,7 @@ async function applyListRoute(tab, scope, r, routeIsCurrent) {
   const fields = S.fields.length || !readable ? null
     : api(`/api/search/fields?projectId=${encodeURIComponent(readable.id)}`).then((value) => { S.fields = value || []; }).catch(() => {});
   const views = tab === 'home' && S.orgViewsFor !== S.organizationId ? loadOrgViews() : null;
-  await Promise.all([runSearch().catch(() => {}), fields, views]);
+  await Promise.all([routeSearch().catch(() => {}), fields, views]);
   if (!routeIsCurrent() || S.tab !== tab) return;
   renderMain();
 }
@@ -4157,9 +4162,12 @@ function api(path, opts = {}) {
   return request;
 }
 
-async function fetchApi(path, opts = {}) {
+// `timeoutMs`: a read that has not answered by then fails (AbortSignal.timeout),
+// so what waits on it ends in its error path instead of waiting for ever.
+async function fetchApi(path, { timeoutMs, ...opts } = {}) {
   const res = await feedbackFetch(path, {
     ...opts,
+    ...(timeoutMs && !opts.signal ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
     headers: { 'content-type': 'application/json', ...(S.token ? { authorization: `Bearer ${S.token}` } : {}),
       ...(S.clientId ? { 'x-tavya-client': S.clientId } : {}), ...(opts.headers || {}) },
   });
@@ -5221,8 +5229,13 @@ async function boot() {
   const projectScope = S.projectId
     ? `?projectId=${encodeURIComponent(S.projectId)}`
     : S.organizationId ? `?organizationId=${encodeURIComponent(S.organizationId)}` : '';
+  // The live socket opens before the first reads go out, so a write that lands
+  // while they are in flight is still heard; its events wait for the shell.
+  S.heldEvents = [];
+  connectWs();
   loadModelCatalog(projectScope, S.organizationId);
   await Promise.all([
+    readInitialList(initialRoute),
     loadCollaboration().catch(() => {}),
     loadInbox().catch(() => {}),
     api(`/api/contributions${projectScope}`).then((contributions) => { S.contributions = contributions; }).catch(() => {}),
@@ -5237,14 +5250,35 @@ async function boot() {
       .then((connections) => { S.worldProviderConnections = connections; }).catch(() => { S.worldProviderConnections = []; }),
     refreshOnboarding(),
   ]);
-  connectWs();
   watchWsLiveness();
   renderShell();
+  releaseHeldEvents();
   if (S.justVerified) { toast('✓ Email confirmed', false); S.justVerified = false; }
   installShellListeners();
   await applyRoute(); // honor the initial URL (deep link / bookmark)
+  runSearch.bootKey = null; S.initialListReads = null; // read for this first route only
   markConsoleReady();
   if (S.inviteWelcome) { toast(`Welcome to ${organizationById(S.inviteWelcome)?.name || 'the team'}`); S.inviteWelcome = null; }
+}
+
+// The list the URL names is read with the organization's reads above, not one
+// round trip after them: its project's tasks, Avatars, tags and views, and the
+// list's search, which its route then finds done or joins (task #1091). Only the
+// first route takes them as they are (routeSearch, S.initialListReads); any
+// later one reads again.
+function readInitialList(r) {
+  const pid = r.name === 'project' && !r.legacy && S.projectId && projectBySlug(r.slug, S.organizationId)?.id === S.projectId ? S.projectId : null;
+  const reads = pid ? [loadTasks(), loadAvatars(), loadOrg()] : [];
+  S.initialListReads = pid;
+  const scope = pid && (r.tab || 'tasks') === 'tasks' && !r.taskKey && !r.storeKey && !r.taskFile ? pid
+    : r.name === 'global' && r.tab === 'home' && S.organizationId ? `org:${S.organizationId}` : null;
+  if (scope) {
+    S.searchScope = scope;
+    S.search = r.q ?? DEFAULT_LIST_QUERY;
+    runSearch(); // not awaited: a slow search must not hold the shell back; the route joins it
+    runSearch.bootKey = runSearch.flight?.key ?? null;
+  }
+  return Promise.all(reads.map((read) => read.catch(() => {})));
 }
 
 function installShellListeners() {
@@ -5423,7 +5457,7 @@ async function loadTasks() {
   // read in SQL instead of repeatedly downloading the project's entire archive.
   const fetched = [];
   for (let offset = 0; ; offset += 200) {
-    const page = await api(`/api/projects/${projectId}/tasks?page=1&limit=200&offset=${offset}`);
+    const page = await api(`/api/projects/${projectId}/tasks?page=1&limit=200&offset=${offset}`, { timeoutMs: LIST_READ_TIMEOUT_MS });
     if (S.taskLoadEpoch !== epoch || S.projectId !== projectId) return false;
     // Compatibility with an older gateway during console/image transitions.
     if (Array.isArray(page)) { fetched.push(...page); break; }
@@ -5444,7 +5478,7 @@ async function loadAvatars() {
   const projectId = S.projectId;
   if (!projectId) return false;
   const epoch = S.avatarLoadEpoch = (S.avatarLoadEpoch || 0) + 1;
-  const result = await api(`/api/projects/${encodeURIComponent(projectId)}/avatars`);
+  const result = await api(`/api/projects/${encodeURIComponent(projectId)}/avatars`, { timeoutMs: LIST_READ_TIMEOUT_MS });
   if (S.avatarLoadEpoch !== epoch || S.projectId !== projectId) return false;
   S.avatars = result.avatars || [];
   S.avatarAvailability = result.availability || null;
@@ -5461,9 +5495,9 @@ async function loadOrg() {
   const pid = S.projectId;
   const epoch = S.orgLoadEpoch = (S.orgLoadEpoch || 0) + 1;
   const [tags, views, fields] = await Promise.all([
-    api(`/api/projects/${pid}/tags`).catch(() => []),
-    api(`/api/projects/${pid}/views`).catch(() => []),
-    S.fields.length ? Promise.resolve(S.fields) : api(`/api/search/fields?projectId=${encodeURIComponent(pid)}`).catch(() => []),
+    api(`/api/projects/${pid}/tags`, { timeoutMs: LIST_READ_TIMEOUT_MS }).catch(() => []),
+    api(`/api/projects/${pid}/views`, { timeoutMs: LIST_READ_TIMEOUT_MS }).catch(() => []),
+    S.fields.length ? Promise.resolve(S.fields) : api(`/api/search/fields?projectId=${encodeURIComponent(pid)}`, { timeoutMs: LIST_READ_TIMEOUT_MS }).catch(() => []),
   ]);
   if (S.orgLoadEpoch !== epoch || S.projectId !== pid) return false;
   S.tags = tags || [];
@@ -5614,32 +5648,111 @@ function rowWhen(t, now = Date.now()) {
   return `<time class="row-when" datetime="${new Date(at).toISOString()}" title="Updated ${esc(full)}">${esc(fmtWhen(at, now))}</time>`;
 }
 
+// How long a list's search may take before the list says so, with Try again.
+// The slowest real search (the largest organization's home) answers in a few
+// seconds; a read past this has lost its connection or its server.
+const LIST_READ_TIMEOUT_MS = 20_000;
+
+// The list the search state (S.search, S.searchResult) belongs to: a project's
+// list — and a task page in it — is its project id, the organization home is
+// `org:<id>`, the bell's page `all`. Routes set S.searchScope when they arrive at
+// a list; a search is for the list it was started for, never for whatever S.tab
+// says mid-navigation (task #1091: opening a project from the home searched the
+// organization, and its answer was dropped as stale with the spinner up).
+function listScope() {
+  return S.searchScope ?? (S.tab === 'inbox' ? 'all' : S.tab === 'home' ? (S.organizationId ? `org:${S.organizationId}` : null) : S.projectId);
+}
+function searchPath(scope, q, limit) {
+  const query = `q=${encodeURIComponent(q)}&limit=${limit}`;
+  if (scope === 'all') return `/api/search?${query}`;
+  if (scope.startsWith('org:')) return `/api/organizations/${encodeURIComponent(scope.slice(4))}/search?${query}`;
+  return `/api/projects/${encodeURIComponent(scope)}/search?${query}`;
+}
+// A list shows its first LIST_PAGE rows, and LIST_PAGE more each time Show more
+// is pressed, up to LIST_MAX (the server's MAX_PAGE_ROWS, src/domain/search.ts):
+// a project's whole archive was megabytes, and slow to paint.
+const LIST_PAGE = 200;
+const LIST_MAX = 2000;
+
 // Evaluate the working query on the server and stash the result. The default list
 // (empty query) is just an evaluation too. We overlay each result's freshest live
 // `lastView` from S.tasks so status chips reflect the latest transition.
-async function runSearch() {
-  // The organization home searches every project of the organization, the
-  // bell's page every organization; a project list (and a task page in it)
-  // searches that project.
-  const home = isCrossProjectList();
-  const organizationId = S.organizationId;
-  const projectId = S.projectId;
-  const scopeOf = () => (S.tab === 'inbox' ? 'all' : S.tab === 'home' ? `org:${S.organizationId}` : S.projectId);
-  const scope = scopeOf();
-  if (S.tab === 'home' ? !organizationId : S.tab !== 'inbox' && !projectId) return false;
-  const store = taskStoreForQuery();
-  if (store) { S.searchPending = false; S.searchFailed = false; return store; }
-  const isCurrent = () => scopeOf() === scope;
-  const q = effectiveQuery(S.search); // adds the default -is:folded unless overridden
-  const epoch = S.searchEpoch = (S.searchEpoch || 0) + 1;
-  S.searchPending = true;
+//
+// Every call settles the list: its promise resolves once the list has a result,
+// an empty result or S.searchFailed (Try again) — never with S.searchPending left
+// up (task #1091). One search per list and query is in flight at a time:
+//  - the same search asked again (a live event, a mutation) runs once more after
+//    the one in flight, quietly, however often it is asked meanwhile. (Its own
+//    AbortSignal takes it out of api()'s sharing of identical reads; superseding
+//    it instead would keep a busy project's list at "Searching…" for as long as
+//    events came faster than answers);
+//  - a different query or list supersedes it: it is aborted, and its callers
+//    wait for the newer search;
+//  - an answer for a list no longer shown starts the shown list's own search;
+//  - a read that never answers is aborted after LIST_READ_TIMEOUT_MS.
+// S.searchPending is "the rows on screen do not answer this query yet": a
+// refresh of the result already shown never puts "Searching…" up.
+function runSearch() {
+  const scope = listScope();
+  const store = scope && taskStoreForQuery();
+  const query = effectiveQuery(S.search); // adds the default -is:folded unless overridden
+  // Show more lasts while the list and its query do.
+  if (S.searchLimitFor !== `${scope} ${query}`) { S.searchLimitFor = `${scope} ${query}`; S.searchLimit = LIST_PAGE; }
+  const limit = S.searchLimit;
+  const key = scope && !store ? `${scope} ${query} ${limit}` : null;
+  const flight = runSearch.flight;
+  // Joining callers share one queued run; each caller resolves with its own run's
+  // answer, so a list repaints after every answer even while events keep coming.
+  if (key && flight?.key === key) return flight.queued ||= flight.running.then(() => {
+    flight.queued = null;
+    return runSearch.flight === flight ? (flight.running = searchRun(flight)) : runSearch.latest;
+  });
+  S.searchEpoch = (S.searchEpoch || 0) + 1;
+  flight?.control?.abort();
+  runSearch.flight = null;
+  if (!key) {
+    S.searchPending = false;
+    if (store) S.searchFailed = false;
+    return runSearch.latest = store || Promise.resolve(false);
+  }
+  const next = runSearch.flight = { key, scope, query, limit, epoch: S.searchEpoch, control: null, queued: null };
+  return runSearch.latest = next.running = searchRun(next);
+}
+// A route's search. The first route after boot takes the search boot started
+// for it (readInitialList), in flight or answered, instead of asking again;
+// anything else asking meanwhile (a live event) still gets its own run.
+function routeSearch() {
+  const key = runSearch.bootKey;
+  runSearch.bootKey = null;
+  if (key && key === `${listScope()} ${effectiveQuery(S.search)} ${S.searchLimit}`) {
+    if (runSearch.flight?.key === key) return runSearch.flight.running;
+    if (S.searchResultKey === key) return Promise.resolve(true);
+  }
+  return runSearch();
+}
+async function searchRun(flight) {
   try {
-    const r = await api(scope === 'all' ? `/api/search?q=${encodeURIComponent(q)}`
-      : home ? `/api/organizations/${encodeURIComponent(organizationId)}/search?q=${encodeURIComponent(q)}`
-      : `/api/projects/${projectId}/search?q=${encodeURIComponent(q)}`);
-    if (S.searchEpoch !== epoch || !isCurrent()) return false;
-    // Rows of other projects have no live copy in S.tasks (the open project's).
-    const live = new Map(home ? [] : S.tasks.map((t) => [t.id, t]));
+    const outcome = await searchOnce(flight);
+    if (outcome === 'superseded') return runSearch.latest;
+    if (outcome === 'moved') return runSearch();
+    return outcome;
+  } finally {
+    if (runSearch.flight === flight && !flight.queued) runSearch.flight = null;
+  }
+}
+async function searchOnce(flight) {
+  const { key, scope, query, limit } = flight;
+  // Rows of other projects have no live copy in S.tasks (the open project's).
+  const crossProject = scope === 'all' || scope.startsWith('org:');
+  const control = flight.control = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; control.abort(); }, LIST_READ_TIMEOUT_MS);
+  if (!(S.searchResult && S.searchResultKey === key)) S.searchPending = true;
+  try {
+    const r = await api(searchPath(scope, query, limit), { signal: control.signal });
+    if (S.searchEpoch !== flight.epoch) return 'superseded';
+    if (listScope() !== scope) return 'moved';
+    const live = new Map(crossProject ? [] : S.tasks.map((t) => [t.id, t]));
     const overlay = (t) => pendingCancellationTask({ ...t, lastView: live.get(t.id)?.lastView ?? t.lastView });
     r.tasks = (r.tasks || []).map(overlay);
     const overlayGroups = (groups) => (groups || []).map((g) => ({
@@ -5651,22 +5764,29 @@ async function runSearch() {
     // A search issued before a draft DELETE may resolve afterwards. Apply the same
     // session tombstones as loadTasks so that late response cannot restore its row.
     S.searchResult = filterDeletedFromSearchResult(r);
+    S.searchResultKey = key;
     S.searchFailed = false;
+    S.searchTimedOut = false;
     S.searchPending = false;
     // An open series re-reads its runs with the list: one may have finished (and archived).
     for (const id of S.expandedSeries || []) if (r.runCounts?.[id] != null) loadSeriesRuns(id);
     return true;
   } catch (error) {
+    if (S.searchEpoch !== flight.epoch) return 'superseded';
+    if (listScope() !== scope) return 'moved';
+    // A quiet refresh that fails keeps the answer already on screen.
+    if (S.searchResult && S.searchResultKey === key) return false;
     // Distinguish "the server couldn't evaluate this" from "nothing matched".
     // Without the flag the view falls back to a client-side filter and shows
     // "No matching tasks", so a server outage reads as a bad query and the user
     // edits a perfectly good one. A refusal (4xx) is the server's answer, not an
     // outage: it is shown in the server's words, with no retry.
-    if (S.searchEpoch === epoch && isCurrent()) {
-      S.searchResult = null; S.searchFailed = true; S.searchPending = false;
-      S.searchRefusal = error?.status >= 400 && error.status < 500 ? String(error.message || `HTTP ${error.status}`) : '';
-    }
+    S.searchResult = null; S.searchFailed = true; S.searchPending = false;
+    S.searchTimedOut = timedOut;
+    S.searchRefusal = error?.status >= 400 && error.status < 500 ? String(error.message || `HTTP ${error.status}`) : '';
     return false;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -6031,6 +6151,13 @@ function scheduleStructureReload(notice) {
   }, 500);
 }
 
+// Socket events that arrived during boot, before the shell existed to show them.
+function releaseHeldEvents() {
+  const held = S.heldEvents || [];
+  S.heldEvents = null;
+  for (const message of held) S.ws?.onmessage?.(message);
+}
+
 function connectWs() {
   if (connectWs.retryTimer) clearTimeout(connectWs.retryTimer);
   if (S.ws) {
@@ -6043,6 +6170,7 @@ function connectWs() {
   S.ws = ws;
   ws.onmessage = (m) => {
     wsHeardAt = Date.now(); wsPingSentAt = 0;
+    if (S.heldEvents) { S.heldEvents.push(m); return; }
     let ev;
     try { ev = JSON.parse(m.data); } catch { return; }
     if (ev.type === 'pong') return;
@@ -7584,6 +7712,8 @@ function tasksView() {
   const row = (t, opts = {}) => taskRow(t, { ...opts, ...(across ? { showTags: false, project: true } : {}) });
   const groups = r && r.groups ? r.groups : null;
   const count = flat.length;
+  const more = r && r.total > r.tasks.length ? r.total - r.tasks.length : 0;
+  const canShowMore = more && r.tasks.length < LIST_MAX;
   const notices = inboxNoticesHtml();
   const store = isStoreQuery(S.search);
   let body;
@@ -7609,7 +7739,7 @@ function tasksView() {
   const empty = S.searchFailed
     ? `<div class="card queue-empty">Search didn’t run · ${S.searchRefusal
       ? esc(S.searchRefusal.replace(/[.!]?$/, '.'))
-      : 'Couldn’t reach the server <button class="btn sm" id="retry-search">Try again</button>'}</div>`
+      : `${S.searchTimedOut ? 'The server took too long' : 'Couldn’t reach the server'} <button class="btn sm" id="retry-search">Try again</button>`}</div>`
     : !r && S.searchPending ? ''
     : viewIdForQuery(S.search) === FOR_ME_VIEW
       ? (notices ? '' : `<div class="card queue-empty for-me-empty">Nothing is waiting on you</div>`)
@@ -7635,13 +7765,14 @@ function tasksView() {
         <span class="search-ic">⌕</span>
         <input id="task-search" class="task-search" data-shortcut="nav.search" spellcheck="false" autocomplete="off" value="${esc(boxText)}"
           placeholder="Search tasks" aria-label="Search and filter tasks" />
-        ${S.searchPending ? '<span class="search-pending" role="status">Searching…</span>' : store ? '' : `<span class="search-count">${count} task${count === 1 ? '' : 's'}</span>`}
+        ${S.searchPending ? '<span class="search-pending" role="status">Searching…</span>' : store ? '' : `<span class="search-count">${more ? `${count} of ${r.total}` : count} task${(more ? r.total : count) === 1 ? '' : 's'}</span>`}
         ${policyTip('Type words to search, or filters: status:active  -tag:bug  priority:>=2  group:stage  sort:updated-desc')}
         ${boxText ? `<button class="search-x" id="q-clear" title="Clear (Esc)">✕</button>` : ''}
       </div>
       <div class="organizer-row">${viewsBar()}${queryToolbarHtml(S.search || '', 'q', trailing)}</div>
     </div>
-    ${notices ? `<div class="task-list">${notices}</div>` : ''}${store ? body : body || empty}${storeRecsHtml()}`;
+    ${notices ? `<div class="task-list">${notices}</div>` : ''}${store ? body : body || empty}${!store && canShowMore
+      ? `<button type="button" class="btn sm list-more" id="list-more"${S.searchPending ? ' disabled' : ''}>Show ${Math.min(more, LIST_PAGE)} more</button>` : ''}${storeRecsHtml()}`;
 }
 
 // The organization home's project filter: a `project:` clause in the query, so
@@ -8885,8 +9016,9 @@ function openTaskPicker({ title, hint, mode = 'task', defaults = ['run'], query 
     try {
       next = await api(organizationWide
         ? `/api/organizations/${encodeURIComponent(S.organizationId)}/search?q=${encodeURIComponent(effectiveQuery(q, defaults))}`
-        : `/api/projects/${S.projectId}/search?q=${encodeURIComponent(effectiveQuery(q, defaults))}`);
-    } catch { next = { tasks: [] }; }
+        : `/api/projects/${S.projectId}/search?q=${encodeURIComponent(effectiveQuery(q, defaults))}`,
+        { signal: AbortSignal.timeout(LIST_READ_TIMEOUT_MS) });
+    } catch { next = { failed: true, tasks: [] }; }
     if (epoch !== runEpoch) return; // a newer query (a click after a slow keystroke) already owns the list
     result = next;
     hi = 0;
@@ -8930,6 +9062,11 @@ function openTaskPicker({ title, hint, mode = 'task', defaults = ['run'], query 
 
   const paintList = () => {
     if (!result) { list.innerHTML = `<div class="pk-empty">Searching…</div>`; return; }
+    if (result.failed) {
+      list.innerHTML = `<div class="pk-empty">Search didn’t run <button type="button" class="btn sm" data-pk-retry>Try again</button></div>`;
+      list.querySelector('[data-pk-retry]').addEventListener('click', () => { result = null; paintList(); run(); });
+      return;
+    }
     const keep = (t) => !(exclude && exclude(t));
     let body;
     if (result.groups) {
@@ -9236,7 +9373,12 @@ function wireTasksView() {
   $('#main').querySelectorAll('[data-unarchive]').forEach((b) =>
     b.addEventListener('click', (ev) => { ev.stopPropagation(); setArchived(b.dataset.unarchive, false); }),
   );
-  $('#retry-search')?.addEventListener('click', async () => { await runSearch(); renderMain(); });
+  $('#retry-search')?.addEventListener('click', async () => { const search = runSearch(); renderMain(); await search; renderMain(); });
+  $('#list-more')?.addEventListener('click', async () => {
+    S.searchLimit = Math.min((S.searchResult?.tasks?.length || S.searchLimit) + LIST_PAGE, LIST_MAX);
+    const search = runSearch(); renderMain(); await search;
+    if (isTaskListTab() && !S.selected) renderMain();
+  });
   $('#q-project')?.addEventListener('change', (e) => setQuery(setProjectClause(S.search, e.target.value)));
   if (S.tab !== 'inbox') wireNewTaskComposer();
   wireInboxNotices();
