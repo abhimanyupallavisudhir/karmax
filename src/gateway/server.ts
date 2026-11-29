@@ -8,6 +8,7 @@ import { clientAddress, ClientRequestLimits } from './client-address.js';
 import { parseDay, SiteAnalytics, siteAnalyticsReport } from '../platform/site-analytics.js';
 import { beaconSource, crawlerOf } from '../domain/site-analytics.js';
 import { checkForm, fillFormTemplate, formValues, messageFormPolicy } from '../domain/message-forms.js';
+import { pageOfResult } from '../domain/search.js';
 import { keepAuthorized, socketLifetime } from './socket-lifetime.js';
 import type { PasskeyCredential } from '../autonomy/passkey.js';
 import { ExecutionOutput } from './execution-output.js';
@@ -6355,13 +6356,11 @@ export class Gateway {
 
       // Evaluate a query against a project: `?q=<query string>` (Linear-style token
       // syntax) → { tasks, groups, total }. Every list surface — the default list
-      // included — is just an evaluation of one of these.
+      // included — is just an evaluation of one of these. `limit`/`offset` page it
+      // like an organization's list (the console asks for 200 rows at a time: a
+      // project's whole archive was megabytes); without them it is every row.
       const searchMatch = p.match(/^\/api\/projects\/([^/]+)\/search$/);
-      if (searchMatch && method === 'GET') {
-        const q = url.searchParams.get('q') ?? '';
-        const r = await api.searchTasks(token, searchMatch[1]!, q);
-        return this.json(res, 200, r);
-      }
+      if (searchMatch && method === 'GET') return await this.searchProject(res, token, searchMatch[1]!, url);
 
       // Project events (the inbox) and the incoming webhooks that feed it.
       const projectEventsMatch = p.match(/^\/api\/projects\/([^/]+)\/events$/);
@@ -12226,6 +12225,14 @@ export class Gateway {
       : (await this.deps.tokens.verify(session.apiToken))?.principal;
     if (!principal) return this.json(res, 401, { error: 'unauthorized' });
     return this.json(res, 200, await this.deps.api.searchAuthorizedOrganization(projects, query, principal, page));
+  }
+
+  /** A project's task list: `q` evaluated over the project, a page of it when
+   *  `limit` or `offset` is given (the console's lists), else every row. */
+  private async searchProject(res: http.ServerResponse, token: string, projectId: string, url: URL) {
+    const result = await this.deps.api.searchTasks(token, projectId, url.searchParams.get('q') ?? '');
+    if (!url.searchParams.has('limit') && !url.searchParams.has('offset')) return this.json(res, 200, result);
+    return this.json(res, 200, pageOfResult(result, { limit: Number(url.searchParams.get('limit') ?? 200), offset: Number(url.searchParams.get('offset') ?? 0) }));
   }
 
   /** The organization task list: one query over every project of the

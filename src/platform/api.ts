@@ -59,7 +59,7 @@ import { isChatPlatform, type ChatPlatform } from '../integrations/chat-platform
 import { chatThreadKey, type ChatReplies } from '../integrations/chat-replies.js';
 import { ChatLinkError, ChatLinks, type ChatLink } from '../integrations/chat-links.js';
 import { pullRequestOf } from '../domain/pull-requests.js';
-import { evaluateQuery, fieldCatalogue, tagPath, EvalResult, EvalContext, TaskGroup, forClauseValues, attentionCandidates, isCeo } from '../domain/search.js';
+import { evaluateQuery, fieldCatalogue, tagPath, EvalResult, EvalContext, forClauseValues, attentionCandidates, isCeo, pageOfResult } from '../domain/search.js';
 import { parseQuery } from '../domain/query-language.js';
 import { assertComputerFits, diskGrowsAtStart, providerLabel } from '../domain/computer-limits.js';
 import { MANAGED_COMPUTE } from '../world/connections.js';
@@ -7359,23 +7359,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
   async searchAuthorizedOrganization(projects: Project[], query: string | TaskQuery, principalId: string,
     page: { limit?: number; offset?: number } = {}, now = Date.now()) {
     const { result, tags } = await this.evaluateProjects(projects, query, principalId, now, 'organization');
-    const limit = Math.max(1, Math.min(Number(page.limit) || 200, 500));
-    const offset = Math.max(0, Math.floor(Number(page.offset) || 0));
-    const tasks = result.tasks.slice(offset, offset + limit);
-    const ids = new Set(tasks.map((task) => task.id));
-    const prune = (groups: TaskGroup[]): TaskGroup[] => groups.map((group) => {
-      const children = group.children ? prune(group.children) : undefined;
-      const own = group.tasks.filter((task) => ids.has(task.id));
-      return { ...group, tasks: own, count: own.length + (children ?? []).reduce((n, child) => n + child.count, 0), ...(children ? { children } : {}) };
-    }).filter((group) => group.count > 0);
     return {
-      ...result, tasks, total: result.total, offset, limit,
-      ...(result.groups ? { groups: prune(result.groups) } : {}),
-      ...(result.reasons ? { reasons: Object.fromEntries(Object.entries(result.reasons).filter(([id]) => ids.has(id))) } : {}),
-      ...(result.pullRequestAsks ? { pullRequestAsks: Object.fromEntries(Object.entries(result.pullRequestAsks).filter(([id]) => ids.has(id))) } : {}),
-      ...(result.mine ? { mine: Object.fromEntries(Object.entries(result.mine).filter(([id]) => ids.has(id))) } : {}),
-      ...(result.updated ? { updated: Object.fromEntries(Object.entries(result.updated).filter(([id]) => ids.has(id))) } : {}),
-      ...(result.runCounts ? { runCounts: Object.fromEntries(Object.entries(result.runCounts).filter(([id]) => ids.has(id))) } : {}),
+      ...pageOfResult(result, page),
       projects: projects.map((project) => ({ id: project.id, name: project.name, slug: slugify(project.name), organizationId: project.organizationId ?? 'org_personal' })),
       tags,
     };

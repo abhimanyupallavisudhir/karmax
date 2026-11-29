@@ -5,7 +5,7 @@ import * as triggers from '../src/domain/triggers.js';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { Store } from '../src/store/db.js';
 import { parseQuery, stringifyQuery } from '../src/domain/query-language.js';
-import { evaluateQuery, fieldCatalogue, resolveTagValue, SearchTask } from '../src/domain/search.js';
+import { evaluateQuery, fieldCatalogue, MAX_PAGE_ROWS, pageOfResult, resolveTagValue, SearchTask } from '../src/domain/search.js';
 import { Tag, TaskRecord } from '../src/domain/types.js';
 
 // ── fixtures ──────────────────────────────────────────────────────────────────
@@ -746,4 +746,34 @@ it('does not scan cron calendars for unrelated searches and caches requested nex
       expect(next).toHaveBeenCalledOnce();
     }
   } finally { next.mockRestore(); }
+});
+
+// Task #1091: a project's whole archive came back in one response (8.4 MB for
+// tavya's 934 tasks). Lists read a page at a time; a page keeps the list's order
+// and its groups and per-row maps hold only the page's rows.
+describe('pageOfResult', () => {
+  const tasks = Array.from({ length: 7 }, (_, i) => task({ title: `Row ${i}`, lastView: view(i % 2 ? 'done' : 'active') }));
+  const result = { ...evaluateQuery(tasks, parseQuery('group:status sort:title'), { now: NOW, tags: [] }),
+    reasons: Object.fromEntries(tasks.map((t) => [t.id, ['draft']])), runCounts: { 'row-0': 2, 'row-6': 1 } };
+
+  it('returns the page of rows in order, the whole total, and groups pruned to the page', () => {
+    const page = pageOfResult(result, { limit: 3, offset: 2 });
+    expect(page.tasks.map((t) => t.id)).toEqual(['row-2', 'row-3', 'row-4']);
+    expect(page).toMatchObject({ total: 7, limit: 3, offset: 2 });
+    const grouped = page.groups!.flatMap((g) => g.tasks.map((t) => t.id)).sort();
+    expect(grouped).toEqual(['row-2', 'row-3', 'row-4']);
+    expect(page.groups!.reduce((n, g) => n + g.count, 0)).toBe(3);
+    expect(Object.keys(page.reasons!).sort()).toEqual(['row-2', 'row-3', 'row-4']);
+    expect(page.runCounts).toEqual({});
+  });
+
+  it('drops groups with no row on the page, and clamps the limit', () => {
+    const page = pageOfResult(result, { limit: 1 });
+    expect(page.groups).toHaveLength(1);
+    expect(page.groups![0]!.tasks.map((t) => t.id)).toEqual(['row-0']);
+    expect(page.runCounts).toEqual({ 'row-0': 2 });
+    expect(pageOfResult(result, {}).limit).toBe(200);
+    expect(pageOfResult(result, { limit: 10 ** 6 }).limit).toBe(MAX_PAGE_ROWS);
+    expect(pageOfResult(result, { limit: -5, offset: -3 })).toMatchObject({ limit: 1, offset: 0 });
+  });
 });
