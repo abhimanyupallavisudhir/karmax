@@ -42,7 +42,9 @@ export class Transfers {
   private readonly shares = new Map<string, { bytes: number; files: number; expected: { bytes: number; files: number } }>();
   private readonly running = new Set<string>();
 
-  constructor(readonly phase: Phase, private readonly progress: Progress, private readonly verb: string) {}
+  /** `source`: what a stalled transfer waits on (tavya storage, or restic reading the files in place). */
+  constructor(readonly phase: Phase, private readonly progress: Progress, private readonly verb: string,
+    private readonly source = 'tavya storage') {}
 
   /** Start one resource's transfer; the returned meter feeds the phase. */
   start(label: string, expected: { bytes: number; files: number }, file = false): Meter & { done(): void } {
@@ -76,11 +78,12 @@ export class Transfers {
     const names = [...this.running];
     const shown = names.length ? `${names[0]}${names.length > 1 ? ` +${names.length - 1}` : ''}` : undefined;
     this.phase.detail(shown);
-    this.phase.waiting(shown ? `tavya storage (${this.verb} ${shown})` : 'tavya storage');
+    this.phase.waiting(shown ? `${this.source} (${this.verb} ${shown})` : this.source);
   }
 }
 
-type PullPlan = 'current' | 'empty' | 'skipped' | 'pull';
+/** `verify`: with --force, a resource that looks current is restored anyway, comparing every file's contents. */
+type PullPlan = 'current' | 'empty' | 'skipped' | 'pull' | 'verify';
 
 /** What pulling the resource needs, from local files only: one walk of its folder. */
 function planPull(workspace: Workspace, resource: Resource, out: Output, force: boolean): PullPlan {
@@ -96,7 +99,8 @@ function planPull(workspace: Workspace, resource: Resource, out: Output, force: 
   }
   const present = fs.existsSync(target);
   const edits = present ? changed(localChanges(workspace, resource)) : 0;
-  if (state.revisionId === resource.revisionId && present && !edits) return 'current';
+  const current = state.revisionId === resource.revisionId && present && !edits;
+  if (current && !force) return 'current';
   if (!force && edits) {
     out.warn(`${resource.name}: ${edits} local change${edits === 1 ? '' : 's'} not pulled over; push them, or pull with --force to discard them`);
     return 'skipped';
@@ -105,7 +109,7 @@ function planPull(workspace: Workspace, resource: Resource, out: Output, force: 
     out.warn(`${resource.name}: still being converted to the current storage format; pull again in an hour`);
     return 'skipped';
   }
-  return 'pull';
+  return current ? 'verify' : 'pull';
 }
 
 /**
@@ -125,20 +129,22 @@ export async function pullResources(api: Api, workspace: Workspace, out: Output,
     await new Promise((resolve) => setImmediate(resolve));
     const plan = planPull(workspace, resource, out, force);
     results[resource.name] = plan;
-    if (plan === 'pull') wanted.push(resource);
+    if (plan === 'pull' || plan === 'verify') wanted.push(resource);
   }
   phase.setTotal({ bytes: wanted.reduce((sum, resource) => sum + (resource.bytes ?? 0), 0),
     files: wanted.reduce((sum, resource) => sum + (resource.files ?? 0), 0) });
-  const transfers = new Transfers(phase, out.progress, 'pulling');
+  // --force reads every file in place before it downloads anything: a quiet spell is that, not the network.
+  const transfers = force ? new Transfers(phase, out.progress, 'comparing local files of', 'restic')
+    : new Transfers(phase, out.progress, 'pulling');
   let present = 0;
   try {
     await eachLimited(wanted, RESOURCES_AT_ONCE, async (resource) => {
       const meter = transfers.start(resource.path, { bytes: resource.bytes ?? 0, files: resource.files ?? 0 }, resource.shape === 'file');
       // Not `present += await …`: that reads `present` before the await, losing what the other lanes add meanwhile.
-      const here = await transferResource(api, workspace, resource, meter);
+      const here = await transferResource(api, workspace, resource, meter, force);
       present += here;
       meter.done();
-      results[resource.name] = 'pulled';
+      results[resource.name] = results[resource.name] === 'verify' ? 'verified' : 'pulled';
     });
   } catch (error) { phase.fail(`${(error as Error).message.split('\n')[0]}`); throw error; }
   phase.finish([wanted.length ? `${bytes(phase.done.bytes)}, ${phase.done.files.toLocaleString('en-US')} files`
@@ -168,7 +174,8 @@ export async function eachLimited<T>(items: T[], limit: number, work: (item: T) 
 }
 
 /** Restore one resource's version into its place and record it. Returns the bytes restic found already in place. */
-async function transferResource(api: Api, workspace: Workspace, resource: Resource, meter: Meter): Promise<number> {
+async function transferResource(api: Api, workspace: Workspace, resource: Resource, meter: Meter, verify: boolean): Promise<number> {
+  const restoreOptions = verify ? VERIFY_OPTIONS : RESTORE_OPTIONS;
   const target = workspace.path(resource.path);
   const grant = await api.post<Grant>(`${workspace.apiBase}/resources/${encodeURIComponent(resource.id)}/read-grant`, { revisionId: resource.revisionId });
   const options = { progress: meter.status, ...(meter.item ? { onItem: meter.item } : {}) };
@@ -177,7 +184,7 @@ async function transferResource(api: Api, workspace: Workspace, resource: Resour
   if (resource.shape === 'file') {
     const scratch = workspace.scratch('restore');
     try {
-      const run = await restic(['restore', grant.snapshot!, '--target', scratch, ...RESTORE_OPTIONS], grant.env, options);
+      const run = await restic(['restore', grant.snapshot!, '--target', scratch, ...restoreOptions], grant.env, options);
       if (run.code !== 0) throw resticError(run, `pulling ${resource.name}`);
       const entries = fs.readdirSync(scratch);
       if (entries.length !== 1) throw new CliError(`pulling ${resource.name}: expected one file`);
@@ -189,9 +196,9 @@ async function transferResource(api: Api, workspace: Workspace, resource: Resour
     fs.mkdirSync(target, { recursive: true });
     // --delete makes the folder exactly the version, but never inside a checkout's own .git.
     const mirror = !fs.existsSync(path.join(target, '.git'));
-    if (grant.parts) await restoreParts(grant, target, mirror, resource.name, options);
+    if (grant.parts) await restoreParts(grant, target, mirror, resource.name, options, restoreOptions);
     else {
-      const run = await restic(['restore', grant.snapshot!, '--target', target, ...RESTORE_OPTIONS, ...(mirror ? ['--delete'] : [])],
+      const run = await restic(['restore', grant.snapshot!, '--target', target, ...restoreOptions, ...(mirror ? ['--delete'] : [])],
         grant.env, options);
       if (run.code !== 0) throw resticError(run, `pulling ${resource.name}`);
       skipped(run);
@@ -205,12 +212,15 @@ async function transferResource(api: Api, workspace: Workspace, resource: Resour
  * version's are taken as current (the test `pull` already applied to find local edits) instead of
  * being read back and hashed; only the rest are downloaded. */
 const RESTORE_OPTIONS = ['--no-lock', '--json', '-o', `rest.connections=${RESTORE_CONNECTIONS}`, '--overwrite', 'if-changed'];
+/** pull --force: every file in place is read and compared with the version (rsync's --checksum); only
+ * the parts that differ are downloaded. Repairs a corrupted file or an edit that kept size and mtime. */
+const VERIFY_OPTIONS = ['--no-lock', '--json', '-o', `rest.connections=${RESTORE_CONNECTIONS}`, '--overwrite', 'always'];
 
 /** Restore every part of an on-demand version into `target`. With `mirror`,
  * what no part holds goes: each folder is restored with --delete inside it,
  * and top-level entries of no part are removed. */
 async function restoreParts(grant: Grant, target: string, mirror: boolean, name: string,
-  options: { progress: (status: ResticStatus) => void; onItem?: (item: ResticItem) => void }): Promise<void> {
+  options: { progress: (status: ResticStatus) => void; onItem?: (item: ResticItem) => void }, restoreOptions = RESTORE_OPTIONS): Promise<void> {
   const parts = grant.parts!;
   // Each part is its own restic run: progress adds the parts already done.
   let base = { bytes: 0, files: 0 }; let last = base;
@@ -236,9 +246,9 @@ async function restoreParts(grant: Grant, target: string, mirror: boolean, name:
   for (const [part, snapshot] of Object.entries(parts)) {
     if (part === '.') continue;
     fs.mkdirSync(path.join(target, part), { recursive: true });
-    await run(['restore', `${snapshot}:/${part}`, '--target', path.join(target, part), ...RESTORE_OPTIONS, ...(mirror ? ['--delete'] : [])]);
+    await run(['restore', `${snapshot}:/${part}`, '--target', path.join(target, part), ...restoreOptions, ...(mirror ? ['--delete'] : [])]);
   }
-  if (parts['.']) await run(['restore', parts['.'], '--target', target, ...RESTORE_OPTIONS]);
+  if (parts['.']) await run(['restore', parts['.'], '--target', target, ...restoreOptions]);
 }
 
 /** Save the resource's files as a snapshot in its repository (an append grant

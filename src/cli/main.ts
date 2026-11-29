@@ -27,6 +27,7 @@ Workspaces (a project or task, assembled as its cloud world is)
   clone <org>/<project>[#<task>] [dir]   Repositories, the wiki, data and secret files
                                          (--git-via-tavya: no GitHub account needed, if your organization allows it)
   pull                                   Bring repositories, data and secrets up to date
+       [--force]                         … discarding local edits, and checking every data file's contents
   push                                   Push commits and changed data (into the task's world, in a task)
   status                                 Repositories, data and secrets at a glance
   diff [resource]                        Files changed in data since the last pull or push

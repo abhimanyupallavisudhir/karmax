@@ -183,6 +183,15 @@ describe('transfers', () => {
     expect(phase.done).toMatchObject({ bytes: 3000, files: 30 });
   });
 
+  it('says a stalled pull --force is restic comparing the files in place, not the network', () => {
+    const h = harness('live', { columns: 200 });
+    const phase = h.progress.phase('Data', { total: { bytes: 1000, files: 10 } });
+    const transfers = new Transfers(phase, h.progress, 'comparing local files of', 'restic');
+    transfers.start('solib-code/experiments/results', { bytes: 1000, files: 10 });
+    h.advance(11_000);
+    expect(h.screen().at(-1)).toContain('waiting on restic (comparing local files of solib-code/experiments/results)');
+  });
+
   it('runs a few at a time, starts nothing new after a failure, and throws the first error', async () => {
     let running = 0; let peak = 0; const started: number[] = [];
     await eachLimited([1, 2, 3, 4, 5, 6, 7, 8, 9], 4, async (n) => {

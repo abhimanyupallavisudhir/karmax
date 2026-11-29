@@ -160,6 +160,38 @@ it('clones, pulls and pushes an on-demand resource whole, part by part', async (
   expect(fs.existsSync(path.join(two, 'pages', '0.txt'))).toBe(false);
 });
 
+// Size + mtime is the fast check (as rsync's and git's); --force is the content check (rsync --checksum).
+it('pull --force compares contents with the version and repairs an edit that kept size and mtime; plain pull trusts them', async () => {
+  const f = await fixture();
+  expect((await f.tavya(f.laptop, ['clone', f.project.id, 'ws'])).code).toBe(0);
+  const root = path.join(f.laptop, 'ws');
+  const original = f.corpus.find((file) => file.data.length > 0)!;
+  const target = path.join(root, 'site', 'data', original.path);
+  const before = fs.statSync(target);
+  const edited = Buffer.from(original.data.map((byte) => byte ^ 0xff));
+  fs.writeFileSync(target, edited);
+  // The same millisecond as before (a Date would round through float seconds, sometimes to the one below).
+  fs.utimesSync(target, before.atime, (Math.floor(before.mtimeMs) + 0.5) / 1000);
+  expect(fs.statSync(target).size).toBe(before.size);
+
+  const plain = await f.tavya(root, ['pull', '--json']);
+  expect(plain.code, plain.stderr).toBe(0);
+  expect(JSON.parse(plain.stdout).resources.raw_data).toBe('current');
+  expect(fs.readFileSync(target).equals(edited)).toBe(true);
+
+  const log = path.join(f.laptop, 'restic.log');
+  const watched = path.join(f.laptop, 'restic-watched');
+  fs.writeFileSync(watched, `#!/bin/sh\necho "$*" >> ${JSON.stringify(log)}\nexec ${JSON.stringify(hostResticBinary())} "$@"\n`, { mode: 0o755 });
+  const forced = await f.tavya(root, ['pull', '--force', '--json'], { env: { TAVYA_RESTIC: watched } });
+  expect(forced.code, forced.stderr).toBe(0);
+  expect(JSON.parse(forced.stdout).resources.raw_data).toBe('verified');
+  expect(fs.readFileSync(target).equals(original.data)).toBe(true);
+  expect(fs.statSync(path.join(root, 'site', 'data', 'big.bin')).size).toBe(2 * 1024 * 1024);
+  expect(fs.readFileSync(log, 'utf8')).toContain('--overwrite always');
+  // Repaired, the folder is current again: the next plain pull has nothing to do.
+  expect(JSON.parse((await f.tavya(root, ['pull', '--json'])).stdout).resources.raw_data).toBe('current');
+});
+
 it('counts what every resource pulled at once already had in place', async () => {
   const f = await fixture();
   const notes = await f.store.createResourceAttachment({ organizationId: f.project.organizationId!, projectId: f.project.id,
