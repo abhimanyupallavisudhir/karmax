@@ -15,14 +15,14 @@ tavya is a to-do list where AI agents do the tasks (code changes, account setup,
 6. Sign-in in the system sheet (ASWebAuthenticationSession), so passkeys and Google or GitHub sign-in work; the app never sees a password.
 
 SIGN IN
-Tap "Sign in", enter the demo account's email and password in the sheet, then tap "Allow". The account has a gifted plan and a demo project; nothing needs buying.
+Tap "Sign in", enter the demo account's email and password in the sheet, then tap "Allow". The account has its own demo organization (Harbor Studio) with sample projects and tasks; nothing needs buying.
 
 WHERE EACH FEATURE IS
-- Dictation: open the task "Pick a launch date" and tap the microphone in the message box. The app asks for microphone and speech recognition access on first use, and listens only while the button is on. Saying "stop listening" or tapping again ends it.
+- Dictation: open the task "Which analytics provider should we use for the shop?" and tap the microphone in the message box. The app asks for microphone and speech recognition access on first use, and listens only while the button is on. Saying "stop listening" or tapping again ends it.
 - Push: Profile (avatar, bottom of the menu) → Notifications → "Push to this device". Permission is asked only then. Declining changes nothing else.
 - Share to tavya: in Safari, Photos or Files, tap Share → tavya. The app opens a new task form with the text and files attached; "Add to task…" adds them to an existing task instead. The extension itself makes no network requests.
 - Siri: sign in once, then say "Hey Siri, ask tavya" (Siri asks "What should I ask?"). If the answer arrives within a few seconds Siri reads it; otherwise it says "Asked — I'll notify you." The three shortcuts are also in the Shortcuts app and Spotlight.
-- Available offline: Files (menu) → project "Demo" → ⋯ next to "README.md" → Available offline. Then the view menu at the top of Files → "Available offline" lists what the device keeps. In airplane mode, reopen the app: it shows the kept files.
+- Available offline: Files (menu) → project "Research" → ⋯ next to "README.md" → Available offline. Then the view menu at the top of Files → "Available offline" lists what the device keeps. In airplane mode, reopen the app: it shows the kept files.
 - Account deletion (5.1.1(v)): Profile → Data & account → Delete account → Request deletion.
 
 PURCHASES (3.1.1)
@@ -40,18 +40,18 @@ Speech is turned into text by Apple; only the text reaches tavya, never audio. S
 "All or some functionality is restricted" → add instructions: the demo account's email and password in their fields, and in "Any other instructions" (kept under 500 characters; Play's help names no limit, so stay short):
 
 ```
-Tap "Sign in": the sign-in page opens in a Custom Tab. Enter the email and password, tap "Sign in", then "Allow". The account has a gifted plan and a demo project, so nothing needs buying (the app sells nothing; Plan & billing is read-only). Dictation: the mic in a task's message box. Ask hands-free: Profile → This app → Digital assistant.
+Tap "Sign in": the sign-in page opens in a Custom Tab. Enter the email and password, tap "Sign in", then "Allow". The account has a demo organization with sample projects, so nothing needs buying (the app sells nothing; Plan & billing is read-only). Dictation: the mic in a task's message box. Ask hands-free: Profile → This app → Digital assistant.
 ```
 
 ### Where each feature is (Android; for Play's reviewers on request, and the closed-test testers)
 
-- Dictation: open the task "Pick a launch date" and tap the microphone in the message box. Android's speech recognizer turns speech into text; only the text reaches tavya.
+- Dictation: open the task "Which analytics provider should we use for the shop?" and tap the microphone in the message box. Android's speech recognizer turns speech into text; only the text reaches tavya.
 - Notifications: Profile (avatar, bottom of the menu) → Notifications → "Push to this device".
 - Share to tavya: Share from Chrome, Photos or Files → tavya. A new task form opens with the text and files attached; "Add to task…" adds them to an existing task.
 - Assistant: Profile → This app → Digital assistant → Change, and pick tavya (or Settings → Apps → Default apps → Digital assistant app). Long-press the home button or power button: Ask opens, listening. Choosing tavya replaces Google's assistant for that person until they change it back.
 - Quick Settings tile: pull down Quick Settings → edit (pencil) → drag "Ask tavya" in → tap it.
 - Widget: long-press the home screen → Widgets → tavya: the count of tasks waiting on you and a mic.
-- Available offline: Files (menu) → project "Demo" → ⋯ next to "README.md" → Available offline; the view menu at the top of Files → "Available offline". In airplane mode the app opens into the kept files.
+- Available offline: Files (menu) → project "Research" → ⋯ next to "README.md" → Available offline; the view menu at the top of Files → "Available offline". In airplane mode the app opens into the kept files.
 - Account deletion: Profile → Data & account → Delete account → Request deletion (also https://tavya.io/legal/data).
 
 ## Play Console declarations
@@ -71,17 +71,16 @@ Tap "Sign in": the sign-in page opens in a Custom Tab. Enter the email and passw
 
 ## Demo account (for both stores)
 
-**Not created yet.** Create it when the store records exist, on tavya.io, **never in the owner's organization** and touching no customer data:
+**Created 2026-11-28** (task #1079) on tavya.io, outside the owner's organization and touching no customer data. Email and password: vault item `vi_mx0tt0gkc3d08d90ad` ("App Review demo account (tavya.io)", organization `org_personal`; wiki ops/secrets-and-accounts). Enter them in App Store Connect (App Review Information → Sign-In Information) and Play Console (App content → App access).
 
-1. **A mailbox the owner controls** but that is not a person's: e.g. `appreview@` on a domain the owner has, or an agent mailbox (features/agent-mail). tavya sends a confirmation email there; reviewers never need it.
-2. **Sign up** at https://tavya.io with that address and a generated password (32 characters, letters and digits, no symbols a reviewer might mistype). Name: `App Review`. Organization: `Demo` (its own, new). Confirm the address.
-3. **Save the login** in the vault (organization `org_personal`): type `login`, label `App Review demo account (tavya.io)`, domain `tavya.io`. Record its vault item id in the wiki's ops/secrets-and-accounts.
-4. **Gift the plan** (installation operator): Organization `Demo` → Settings → Plan & billing → **Operator**: plan **Individual**; and one compute pack (`POST /api/organizations/<id>/subscription/gift {"plan":"individual"}` and `…/gift-compute {"packs":1}`). Agents then run on the included model without a Claude or OpenAI login.
-5. **Seed a project** `Demo` with a new repository tavya hosts (`tavya/demo` in the project's repositories; no GitHub needed, features/hosted-repositories), and upload in Files a `README.md` and a `notes/` folder of two or three short Markdown files (invented content). Create two tasks: "Pick a launch date" (send it; when the agent asks a question it waits with Needs input) and "Write a short README for the demo" (let it reach Review). Leave both as they are.
-6. **Phone apps → Push**: push works for the reviewer only once tavya.io's Installation → Phone apps has the Firebase key (features/phone-apps § Publishing, step 3).
-7. Enter the email and password in App Store Connect (Sign-In Information) and Play Console (App access). Before each new submission, open the account once: answer or archive what the last reviewer left, and check the plan is still gifted.
+- **User** `App Review` (email confirmed; the address is in the vault item), an ordinary user: no installation role, member of no other organization, no connected apps, payment cards, vault items or GitHub.
+- **Organization** Harbor Studio (`harbor-studio`, `org_mx0tsol57011fc2663`), invented like the store screenshots' (karmax `tests/helpers/demo-organization.ts`), on the free plan; its agents run on the included model on the free compute credit. If that runs short before a review, an installation operator gifts it a plan (Settings → Plan & billing → Operator, or `POST /api/organizations/<id>/subscription/gift {"plan":"individual"}`).
+- **Projects**, each on a repository tavya hosts: Website (README, `docs/size-guide.md`), Research (README, `interviews/`, `pricing/`), Operations (README, `offsite/brief.md`).
+- **Tasks**: "Summarize this week's customer interviews…" (Research, at Review), "Which analytics provider should we use for the shop?…" (Website, Needs input: the dictation and push example), "Write an agenda for the Lisbon offsite…" (Operations).
+- Before each new submission, sign in once: answer or archive what the last reviewer left, and check the tasks above still show Review and Needs input.
+- Push reaches the reviewer only once Installation → Phone apps has the Firebase key (features/phone-apps § Publishing, step 3).
 
-What it does not have: repositories on GitHub, connected apps, payment cards, other members. A reviewer can create tasks and spend the gifted compute; nothing else is reachable from it.
+What it does not have: repositories on GitHub, connected apps, payment cards, other members. A reviewer can create tasks and spend the organization's compute; nothing else is reachable from it.
 
 ## Risks we know of
 
