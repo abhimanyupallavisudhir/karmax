@@ -49,12 +49,16 @@
 			events 30
 			window 1m
 		}
-		# Everything else, including anything added later: generous enough for
-		# the console's burst on load, low enough that nobody mines the API for
-		# free. A zone with no matcher applies to every request.
+		# Everything, including anything added later (a zone with no matcher
+		# applies to every request): everyone on one network shares it, with
+		# every tab, app and CLI, static files included. A busy open task sends
+		# about 200 a minute (web/console-request-budget.browser.test.cjs holds
+		# it under 300), a page load about 40, so this is room for several of
+		# each, and still stops a scanner or a script mining the API for free.
+		# The app holds each IPv6 /64 to the same (src/gateway/client-address.ts).
 		zone api {
 			key {http.request.remote.host}
-			events 600
+			events 1800
 			window 1m
 		}
 	}
@@ -64,13 +68,33 @@
 # Retry-After stays, and the console waits for it. `network_limit` marks the
 # budget everything on one network shares, so only that one holds its other
 # requests back. Imported by each metered site: handle_errors cannot be nested.
+#
+# Each refusal is also logged with its zone, kind of route and client, and
+# nothing else of the request: no path, query, headers or address (the
+# module's own line, at the same moment, names the zone and the address).
 (karmax_limited) {
+	log karmax_limited {
+		output stderr
+		format filter {
+			request delete
+			resp_headers delete
+			user_id delete
+			wrap json
+		}
+	}
+	log_skip
 	handle_errors 429 {
+		vars log_skip false
+		@route path_regexp route ^/(?:api/)?([a-z-]{1,32})(?:/|$)
+		log_append @route limited_route {re.route.1}
+		log_append limited_zone {http.rate_limit.exceeded.name}
+		log_append limited_client {http.request.header.User-Agent}
 		header Content-Type application/json
 		header Cache-Control no-store
-		@signup path /api/signup /api/setup
+		# By the zone that refused, not the path: a sign-in can meet the shared budget.
+		@signup vars {http.rate_limit.exceeded.name} signup
 		respond @signup `{"error":"Too many new accounts from this network"}` 429
-		@auth path /api/login /api/auth/* /api/invitations/accept
+		@auth vars {http.rate_limit.exceeded.name} auth
 		respond @auth `{"error":"Too many sign-in attempts from this network"}` 429
 		respond `{"error":"Too many requests from this network","code":"network_limit"}` 429
 	}

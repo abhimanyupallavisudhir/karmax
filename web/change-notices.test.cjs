@@ -16,7 +16,7 @@ function page(state = {}) {
   const ctx = vm.createContext({ noteRowAskEvent: () => {}, rowAskEpoch: 0,
     S: { tab: 'tasks', projectId: 'p', organizationId: 'o', selected: null, inbox: [], view: null, attemptGroup: null, ...state },
     api: Object.assign(async (url) => { calls.push([url]); return {}; }, { defaults: new Map([['kept', 1]]) }), calls,
-    scheduleInboxReload: note('inbox'), refreshTask: note('task'), scheduleHomeRefresh: note('home'), scheduleTaskListReload: note('list'),
+    scheduleInboxReload: (notice) => note('inbox')(notice?.organizationId), refreshTaskSoon: note('task'), spaceOut: (owner, delay) => delay, scheduleHomeRefresh: note('home'), scheduleTaskListReload: note('list'),
     loadProjects: async () => { calls.push(['projects']); }, loadOrganizations: async () => {}, renderRail: note('rail'),
     isTaskListTab: () => ['tasks', 'home', 'inbox'].includes(ctx.S.tab), refreshForMeCounts: () => {}, scheduleTaskPageRender: note('task page'), loadOrg: async () => { calls.push(['tags+views']); return true; },
     loadOrgViews: async () => { calls.push(['org views']); }, bgRenderMain: note('render'),
@@ -51,9 +51,9 @@ test('the open task re-reads itself for a write to it, its sub-tasks, its parent
 
 test('an ask the inbox holds follows a write to its task; my own read state follows me across tabs', () => {
   const holding = page({ inbox: [{ taskId: 't' }] });
-  assert.deepEqual(holding.notice({ projectId: 'p', taskId: 't' }), ['inbox', 'list']);
+  assert.deepEqual(holding.notice({ projectId: 'p', taskId: 't' }), ['inbox o', 'list']);
   assert.deepEqual(holding.notice({ projectId: 'p', taskId: 'x' }), ['list']);
-  assert.deepEqual(page({ tab: 'settings' }).notice({ area: 'inbox', own: true }), ['inbox'], 'read on my phone: the bell here follows');
+  assert.deepEqual(page({ tab: 'settings' }).notice({ area: 'inbox', own: true }), ['inbox o'], 'read on my phone: the bell here follows');
   assert.deepEqual(page({ tab: 'settings' }).notice({ area: 'user', own: true }), ['/api/user/preferences'], 'a preference that follows me to every device');
   const made = page({ tab: 'settings' });
   assert.deepEqual(made.notice({ area: 'organization', own: true, organizationId: undefined }), []);

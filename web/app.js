@@ -5463,17 +5463,24 @@ async function loadCollaboration() {
   if (failed) throw failed.reason;
 }
 
-async function loadInbox() {
-  const epoch = S.inboxLoadEpoch = (S.inboxLoadEpoch || 0) + 1;
+// `changed`: the organizations whose inbox may have changed; all of them by
+// default, and until each has been read once.
+async function loadInbox(changed) {
   // The inbox belongs to the signed-in person, independent of the current route.
   // Keep organization-scoped requests so each inbox retains its authorization check.
-  // Publish the complete snapshot together; a failed request preserves the old one.
-  const inboxes = await Promise.all(S.organizations.map((organization) =>
-    api(`/api/inbox?organizationId=${encodeURIComponent(organization.id)}`)));
-  if (S.inboxLoadEpoch !== epoch) return;
+  // Publish what was read together; a failed request preserves the old snapshot,
+  // and a newer read of an organization's inbox wins over an older one.
+  const parts = S.inboxParts ||= new Map(), epochs = S.inboxLoadEpochs ||= new Map();
+  const all = S.organizations.map((organization) => organization.id);
+  const read = changed && all.every((id) => parts.has(id)) ? all.filter((id) => changed.has(id)) : all;
+  const mine = new Map(read.map((id) => [id, (epochs.get(id) || 0) + 1]));
+  for (const [id, epoch] of mine) epochs.set(id, epoch);
+  const inboxes = await Promise.all(read.map((id) => api(`/api/inbox?organizationId=${encodeURIComponent(id)}`)));
+  const fresh = read.filter((id, index) => epochs.get(id) === mine.get(id) && (parts.set(id, inboxes[index]), true));
+  if (read.length && !fresh.length) return;
   const seen = S.announcedInbox;
   const before = S.inboxState;
-  S.inbox = inboxes.flat();
+  S.inbox = S.organizations.flatMap((organization) => parts.get(organization.id) || []);
   S.inboxState = inboxState(S.inbox);
   S.announcedInbox = new Map(S.inbox.map((item) => [item.id, urgencyRank(item.urgency)]));
   // What arrives about the task in front of the person is read as it arrives,
@@ -5512,14 +5519,26 @@ function inboxEventChanges(ev) {
       'authorization.approval-requested', 'authorization.approval-resolved', 'authorization.approval-dismissed',
       'repository-access.approval-requested', 'repository-access.approval-resolved'].includes(ev.type);
 }
+// How long until `owner`'s next background read: `delay` gathers a burst, and
+// reads start at least `gap` apart, so a steady stream costs the same however
+// fast it comes. The last update is always read: callers keep one timer pending.
+function spaceOut(owner, delay, gap) {
+  return Math.max(delay, (owner.startedAt || 0) + gap - Date.now());
+}
 let inboxRefreshTimer;
-function scheduleInboxReload() {
+// `source`: the event or notice; only its organization's inbox is read again.
+function scheduleInboxReload(source) {
+  const due = scheduleInboxReload.due ||= new Set();
+  due.add(source?.organizationId || (source?.projectId && projectById(source.projectId)?.organizationId) || '');
   // Coalesce a burst without starving delivery during continuous task activity.
   if (inboxRefreshTimer) return;
   inboxRefreshTimer = setTimeout(() => {
     inboxRefreshTimer = null;
-    loadInbox().catch(() => {});
-  }, 200);
+    scheduleInboxReload.startedAt = Date.now();
+    const changed = new Set(due);
+    due.clear();
+    loadInbox(changed.has('') ? undefined : changed).catch(() => {});
+  }, spaceOut(scheduleInboxReload, 200, document.hidden ? 5_000 : 2_000));
 }
 
 async function loadTasks() {
@@ -6149,10 +6168,11 @@ function scheduleHomeRefresh() {
   if (homeRefreshTimer) return;
   homeRefreshTimer = setTimeout(async () => {
     homeRefreshTimer = null;
+    scheduleHomeRefresh.startedAt = Date.now();
     if (!isCrossProjectList() || S.selected) return;
     await runSearch();
     if (isCrossProjectList() && !S.selected) bgRenderMain();
-  }, HOME_REFRESH_MS);
+  }, spaceOut(scheduleHomeRefresh, HOME_REFRESH_MS, 2_000));
 }
 
 function scheduleTaskListReload() {
@@ -6176,7 +6196,7 @@ function applyChangeNotice(notice) {
   // My own state changed on another of my tabs or devices: what I have read,
   // or a preference that follows me (a dismissed recommendation).
   if (notice.own) {
-    if (notice.area === 'inbox') scheduleInboxReload();
+    if (notice.area === 'inbox') scheduleInboxReload(notice);
     else if (notice.area === 'user') api('/api/user/preferences').then((preferences) => {
       S.preferences = preferences;
       if (isTaskListTab() && !S.selected) bgRenderMain();
@@ -6186,8 +6206,8 @@ function applyChangeNotice(notice) {
     return;
   }
   const { taskId, projectId, organizationId } = notice;
-  if (taskId && (S.inbox || []).some((item) => item.taskId === taskId)) scheduleInboxReload();
-  if (S.selected && taskId && changeTouchesOpenTask(taskId)) refreshTask('changed attempt');
+  if (taskId && (S.inbox || []).some((item) => item.taskId === taskId)) scheduleInboxReload(notice);
+  if (S.selected && taskId && changeTouchesOpenTask(taskId)) refreshTaskSoon('changed attempt');
   if (isCrossProjectList()) {
     if (S.tab === 'inbox' || organizationId === S.organizationId) scheduleHomeRefresh();
   } else if (projectId && projectId === S.projectId) scheduleTaskListReload();
@@ -6211,6 +6231,7 @@ function scheduleStructureReload(notice) {
   if (notice.organizationId) pending.organizations.add(notice.organizationId);
   pending.timer ||= setTimeout(async () => {
     structureReload = null;
+    scheduleStructureReload.startedAt = Date.now();
     try {
       await Promise.all([loadProjects(), loadOrganizations()]);
       renderRail();
@@ -6222,7 +6243,7 @@ function scheduleStructureReload(notice) {
       if (S.selected) scheduleTaskPageRender();
       else if (isTaskListTab()) bgRenderMain();
     } catch { /* the next notice or navigation reads again */ }
-  }, 500);
+  }, spaceOut(scheduleStructureReload, 500, 3_000));
 }
 
 // Socket events that arrived during boot, before the shell existed to show them.
@@ -6259,7 +6280,7 @@ function connectWs() {
       // when they are elsewhere, so the inbox (the tab title's count, the
       // alert and its sound) is kept current.
       S.liveUpdatesStale = true;
-      if (ev.type === 'changed' ? ev.own && ev.area === 'inbox' : inboxEventChanges(ev)) scheduleInboxReload();
+      if (ev.type === 'changed' ? ev.own && ev.area === 'inbox' : inboxEventChanges(ev)) scheduleInboxReload(ev);
       return;
     }
     if (ev.type === 'changed') { noteOfflineFilesChange(ev); applyChangeNotice(ev); return; }
@@ -6314,20 +6335,20 @@ function connectWs() {
         if (S.view?.pendingMessages?.some((p) => p.mine && p.message.id === messageId)) toast(`Continued in #${task.num ?? task.id}`);
       if (ev.type === 'view.updated' || ev.type.includes('stage') || ev.type === 'merge.result' || ev.type === 'turn.result'
         || ev.type.endsWith('.approval-requested') || ev.type.endsWith('.approval-resolved')) {
-        refreshTask(ev.type);
+        refreshTaskSoon(ev.type);
       } else if (ev.type === 'session.started' || ev.type === 'review.updated' || ev.type.startsWith('connection.') || ev.type.endsWith('.approval-dismissed')
         // A draft sub-task saved, queued or started: only the server's summaries know it.
         || ev.type === 'subtask.created' || ev.type === 'subtask.queued' || ev.type === 'subtask.started'
         || ev.type === 'conversation.pending' || ev.type === 'world.machine-wait') {
         // Mid-turn metadata changes must not clear output or patch lifecycle state.
-        refreshTask(ev.type);
+        refreshTaskSoon(ev.type);
       } else if (ev.type !== 'agent.output') scheduleTaskPageRender(); // sub-task fan-out, pushes, PR/world events: sections derived from S.taskEvents
     }
     if (S.selected && ev.taskId !== S.selected && patchSubTaskSummaryFromEvent(ev)) scheduleTaskPageRender();
-    if (S.selected && ev.taskId !== S.selected && subTaskSummaryEventNeedsRefresh(ev)) refreshTask('subtask.approval');
+    if (S.selected && ev.taskId !== S.selected && subTaskSummaryEventNeedsRefresh(ev)) refreshTaskSoon('subtask.approval');
     if (S.selected && ev.taskId !== S.selected
       && S.attemptGroup?.attempts?.some((a) => a.id === ev.taskId)
-      && ['view.updated', 'task.stage', 'merge.result', 'turn.result'].includes(ev.type)) refreshTask('attempt.sibling'); // its card, not our details
+      && ['view.updated', 'task.stage', 'merge.result', 'turn.result'].includes(ev.type)) refreshTaskSoon('attempt.sibling'); // its card, not our details
     if (patchedList) {
       // Re-evaluate only the active query: stage/status changes can alter filter
       // membership, but they do not require the expensive all-tasks endpoint.
@@ -6343,7 +6364,7 @@ function connectWs() {
       scheduleTaskListReload();
     }
     if (isCrossProjectList() && !S.selected && homeEventChangesList(ev)) scheduleHomeRefresh();
-    if (inboxEventChanges(ev)) scheduleInboxReload();
+    if (inboxEventChanges(ev)) scheduleInboxReload(ev);
     if (ev.type.startsWith('credential.approval-') && refreshVaultRequests) refreshVaultRequests().catch?.(() => {});
   };
   // The whole task page (stage chip, streaming agent bubble, conversation, merge
@@ -7133,6 +7154,7 @@ let forMeCountTimer = null;
 function refreshForMeCounts(delay = 300) {
   clearTimeout(forMeCountTimer);
   forMeCountTimer = setTimeout(async () => {
+    if (delay) refreshForMeCounts.startedAt = Date.now();
     const organizationId = S.organizationId;
     if (!organizationId || !S.user) return;
     try {
@@ -7143,7 +7165,7 @@ function refreshForMeCounts(delay = 300) {
       if (JSON.stringify(S.forMeCounts) !== before) renderRail();
       syncAppBadge(forMeTotal());
     } catch {}
-  }, delay);
+  }, delay && spaceOut(refreshForMeCounts, delay, 2_000));
 }
 
 // The organization's views, rows at the top of the sidebar:
@@ -12252,6 +12274,21 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
     if (S.taskTab === 'parameters') renderTaskPage();
   });
 }
+// A live update's refresh of the open task: at once, then at most once a
+// second with every reason since. What the person does refreshes it directly.
+function refreshTaskSoon(reason) {
+  (refreshTaskSoon.reasons ||= new Set()).add(reason);
+  if (refreshTaskSoon.timer) return;
+  const run = () => {
+    refreshTaskSoon.timer = null;
+    refreshTaskSoon.startedAt = Date.now();
+    const reasons = [...refreshTaskSoon.reasons];
+    refreshTaskSoon.reasons.clear();
+    refreshTask(reasons);
+  };
+  const wait = spaceOut(refreshTaskSoon, 0, 1_000);
+  if (wait > 0) refreshTaskSoon.timer = setTimeout(run, wait); else run();
+}
 async function refreshTask(reason = 'all') {
   if (!S.selected) return;
   // The series config page holds an editable form — don't live-refresh it (that
@@ -12260,8 +12297,8 @@ async function refreshTask(reason = 'all') {
   const id = S.selected;
   const pending = refreshTask.pending ||= new Map();
   const existing = pending.get(id);
-  if (existing) { existing.reasons.add(reason); return existing.promise; }
-  const entry = { reasons: new Set([reason]) };
+  if (existing) { for (const one of [reason].flat()) existing.reasons.add(one); return existing.promise; }
+  const entry = { reasons: new Set([reason].flat()) };
   pending.set(id, entry);
   entry.promise = (async () => {
     do {
@@ -21633,7 +21670,8 @@ function stageFileUpload(pid, file, onProgress, signal) {
       let out = {};
       try { out = JSON.parse(xhr.responseText); } catch {}
       if (xhr.status >= 200 && xhr.status < 300) return resolve(out);
-      reject(Object.assign(new Error(out?.error || `HTTP ${xhr.status}`), { status: xhr.status }));
+      reject(xhr.status === 429 ? rateLimitError({ headers: new Headers({ 'retry-after': xhr.getResponseHeader('retry-after') || '' }) }, out)
+        : Object.assign(new Error(out?.error || plainError(`HTTP ${xhr.status}`)), { status: xhr.status }));
     };
     // Nothing answered: the connection dropped, or the browser could not read the file.
     xhr.onerror = () => reject(Object.assign(new Error('unsent'), { status: 0 }));
@@ -21744,6 +21782,7 @@ async function uploadFilesInto(pid, dir, itemsOrPromise) {
     const unreadable = [], refused = [];
     const sendOne = async (item) => {
       going.add(item); paint();
+      let limited = 0;
       for (let attempt = 0; ; attempt++) {
         try {
           staged.set(item, await stageFileUpload(pid, item.file, (loaded) => { sent.set(item, loaded); paint(); }, controller.signal));
@@ -21761,6 +21800,12 @@ async function uploadFilesInto(pid, dir, itemsOrPromise) {
           }
           // The server said no to this file (too big, …): the rest go on.
           if (error.status === 400 || error.status === 413) { refused.push({ item, why: error.message }); break; }
+          // Too fast for a limit: wait as long as it says, then go on with this file.
+          if (error.status === 429 && error.retryAfterMs <= 120_000 && limited++ < 20) {
+            await new Promise((done) => setTimeout(done, error.retryAfterMs + Math.random() * 1000));
+            if (tray.cancelled) return;
+            attempt--; continue;
+          }
           // A dropped connection or a busy server: twice more, then the upload stops.
           if (attempt < 2 && (error.status === 0 || error.status >= 500)) { await new Promise((done) => setTimeout(done, 1000 * 3 ** attempt)); continue; }
           throw error;
@@ -28559,7 +28604,8 @@ function markTaskAsksRead(taskId) {
   for (const item of items) item.unread = false;
   S.inboxState = inboxState(S.inbox);
   // An inbox fetch already in flight predates this; it must not mark them unread again.
-  S.inboxLoadEpoch = (S.inboxLoadEpoch || 0) + 1;
+  const epochs = S.inboxLoadEpochs ||= new Map();
+  for (const id of new Set(items.map((item) => item.organizationId))) epochs.set(id, (epochs.get(id) || 0) + 1);
   updateBell();
   const byOrganization = new Map();
   for (const item of items) byOrganization.set(item.organizationId, [...(byOrganization.get(item.organizationId) || []), item]);

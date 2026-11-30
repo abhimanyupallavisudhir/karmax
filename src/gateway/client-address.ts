@@ -59,6 +59,9 @@ export function clientAddress(req: IncomingMessage): string {
   return address?.includes(':') ? `${address.split(':').slice(0, 4).join(':')}::/64` : address ?? 'unknown';
 }
 
+/** The edge's `api` zone (deploy/Caddyfile). */
+export const EDGE_REQUESTS_PER_MINUTE = 1800;
+
 /** A second bound groups IPv6 privacy addresses which the edge meters individually.
  *  A single address already gets exactly these budgets from Caddy's zones. */
 export class ClientRequestLimits {
@@ -71,7 +74,7 @@ export class ClientRequestLimits {
       for (const [key, value] of this.buckets) if (value.until <= now) this.buckets.delete(key);
       this.sweepAt = now + 60_000;
     }
-    const zones: Array<[string, number, number]> = [['api', 600, 60_000]];
+    const zones: Array<[string, number, number]> = [['api', EDGE_REQUESTS_PER_MINUTE, 60_000]];
     if (pathname === '/api/signup' || pathname === '/api/setup') zones.push(['signup', 10, 3_600_000]);
     if (pathname === '/api/login' || pathname.startsWith('/api/auth/') || pathname === '/api/invitations/accept')
       zones.push(['auth', 30, 60_000]);

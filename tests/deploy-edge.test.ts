@@ -1,3 +1,4 @@
+import { EDGE_REQUESTS_PER_MINUTE } from '../src/gateway/client-address.js';
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -103,6 +104,21 @@ describe('public edge (Caddy) rate limiting', () => {
     expect(site.split('handle {')[1] ?? '').toContain('import karmax_ratelimit');
   });
 
+  it('holds an IPv6 /64 to the same shared budget as an address, and leaves sign-in and sign-up tight', () => {
+    const events = (zone: string) => Number(read('Caddyfile').match(new RegExp(`zone ${zone} \\{[\\s\\S]*?events (\\d+)`))?.[1]);
+    expect(events('api')).toBe(EDGE_REQUESTS_PER_MINUTE);
+    expect(events('auth')).toBe(30);
+    expect(events('signup')).toBe(10);
+  });
+
+  it('logs refusals without any of the request but its kind of route and its client', () => {
+    const snippet = read('Caddyfile').split('(karmax_limited) {')[1]?.split('\n}')[0] ?? '';
+    expect(snippet).toContain('request delete');
+    expect(snippet).toMatch(/\n\tlog_skip\n/);
+    expect(snippet).toContain('limited_route {re.route.1}');
+    expect(snippet).not.toMatch(/\{http\.request\.(?:uri|orig_uri|remote|cookie|header\.(?!User-Agent))/);
+  });
+
   it('says what is limited instead of refusing with an empty body, on every metered site', () => {
     // The rate_limit module raises a 429 with Retry-After and no body, which
     // the console could only show as "HTTP 429".
@@ -116,6 +132,8 @@ describe('public edge (Caddy) rate limiting', () => {
     const refusal = snippet.split('handle_errors 429 {')[1] ?? '';
     expect(refusal, 'no 429 answer beside the limits').not.toBe('');
     expect(refusal).toContain('Content-Type application/json');
+    // Named by the zone that refused: a sign-in may have met the shared budget.
+    for (const zone of ['signup', 'auth']) expect(refusal).toContain(`@${zone} vars {http.rate_limit.exceeded.name} ${zone}\n`);
     const bodies = [...refusal.matchAll(/respond (?:@\w+ )?`([^`]+)` 429/g)].map((m) => JSON.parse(m[1]!) as { error: string; code?: string });
     expect(bodies).toHaveLength(3);
     for (const body of bodies) expect(body.error).not.toMatch(/429|HTTP/);

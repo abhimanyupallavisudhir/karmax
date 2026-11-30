@@ -24,7 +24,7 @@ const report = process.env.REQUEST_BUDGET_REPORT === '1';
     const tasks = { p: [1, 2, 3, 4, 5, 6].map(n => task(n)), q: [task(7, 'q')] };
     const sibling = { ...task(1), id: 'a1', num: undefined };
     const schema = [{ name: 'software-dev', params: [{ name: 'prompt', type: 'text', label: 'Prompt', scopes: ['task'], bind: 'prompt' }], stages: [{ key: 'do', label: 'Working' }] }];
-    const watches = [];
+    const watches = [], inboxOf = {};
     await context.routeWebSocket('**/ws*', ws => { sockets.push(ws); ws.onMessage(data => { const message = JSON.parse(data); if (message.type === 'watch') watches.push(message); }); });
     await context.route('http://console.test/**', async route => {
       const req = route.request(), url = new URL(req.url()), p = url.pathname;
@@ -36,11 +36,12 @@ const report = process.env.REQUEST_BUDGET_REPORT === '1';
       }
       // The sidebar's For me counts are their own (count-only) search.
       const countOnly = url.searchParams.get('countBy') ? `?countBy=${url.searchParams.get('countBy')}` : '';
-      const entry = { key: `${req.method()} ${p}${countOnly}`, start: Date.now(), end: Infinity };
+      const entry = { key: `${req.method()} ${p}${countOnly}`, start: Date.now(), end: Infinity, ...(p === '/api/inbox' ? { inboxOf: url.searchParams.get('organizationId') } : {}) };
       log.push(entry);
       await new Promise(resolve => setTimeout(resolve, LATENCY_MS));
       let data = [], m;
       if (p === '/api/meta') data = { siteName: 'Fixture', hostLocal: true, consoleRevision: 'one', agent: { provider: 'mock' }, worldProviders: [] };
+      else if (p === '/api/inbox') data = inboxOf[url.searchParams.get('organizationId')] || [];
       else if (p === '/api/launch') data = {};
       else if (p === '/api/session') data = { authenticated: true, user: { id: 'u', name: 'Tester' }, preferences: { dismissed: [] } };
       else if (p === '/api/settings/installation') data = { canManage: false };
@@ -139,6 +140,32 @@ const report = process.env.REQUEST_BUDGET_REPORT === '1';
       }
       await page.waitForTimeout(500);
     }));
+    // Several agents at work, seen by a person in eight organizations, while the
+    // busiest page (an open task that also waits on them) is on screen. Every
+    // update once read every organization's inbox, up to five times a second:
+    // one such tab passed the edge's budget for its whole network (#1104).
+    organizations.push(...Array.from({ length: 6 }, (_, i) => ({ id: `x${i}`, name: `Extra ${i}`, slug: `extra-${i}` })));
+    inboxOf.o = [{ id: 'i1', taskId: 't1', projectId: 'p', organizationId: 'o', urgency: 'normal', unread: false }];
+    const busy = await context.newPage();
+    sockets.length = 0;
+    await busy.goto('http://console.test/org/workspace/tasks/1');
+    await busy.locator('#tp-body').waitFor();
+    await busy.waitForTimeout(1500);
+    log = [];
+    let lastSent = 0;
+    for (let i = 0; i < 50; i++) {
+      lastSent = Date.now();
+      sockets.at(-1).send(JSON.stringify({ type: 'view.updated', taskId: 't1', projectId: 'p', payload: { stage: 'do', status: 'active' } }));
+      await busy.waitForTimeout(200);
+    }
+    const busyPerMinute = log.length * 6;
+    const otherInboxes = log.filter(entry => entry.inboxOf && entry.inboxOf !== 'o').length;
+    await busy.waitForTimeout(3000);
+    const trailing = log.filter(entry => entry.start >= lastSent).map(entry => entry.key);
+    await busy.close();
+    organizations.length = 2;
+    delete inboxOf.o;
+    console.log(`busy open task, 8 organizations, 5 updates/s: ${busyPerMinute} requests/min, ${otherInboxes} reads of unaffected inboxes`);
     record(await measure('organization switch', async () => {
       await page.evaluate(() => { history.pushState({ kx: 1 }, '', '/second'); dispatchEvent(new PopStateEvent('popstate')); });
       await page.locator('[data-id="t7"]').waitFor();
@@ -213,6 +240,9 @@ const report = process.env.REQUEST_BUDGET_REPORT === '1';
       // may have brought it to match (it can stand in for its task); its agent
       // turns churning after that change nothing.
       budget('busy event stream (list)', 1);
+      assert.equal(otherInboxes, 0, 'an update reads only the inbox of its own organization');
+      assert.ok(busyPerMinute <= 300, `a busy open task sends at most 300 requests a minute, not ${busyPerMinute}`);
+      assert.ok(trailing.includes('GET /api/inbox') && trailing.includes('GET /api/tasks/t1'), 'the last update of a burst is always read');
       budget('task open', 8, 1);
       assert.equal(walkedTo, '/org/workspace/tasks/5', 'every j/k press counts, even before the last task loaded');
       budget('j/k walk (5 keys)', 8, 1);
