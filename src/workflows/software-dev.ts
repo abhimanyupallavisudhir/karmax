@@ -1269,6 +1269,10 @@ async function softwareDevImpl(
   const multiAgent = minor >= 27;
   /** Agent Review layers may ask another task's working agent (ConfirmLayer.live). */
   const liveReviews = multiAgent && patched(LIVE_CREATOR_REVIEW);
+  /** A Do turn waits only on an explicit ask (EXPLICIT_ASKS). Read once, as the
+   *  run starts: a run that was already going when it shipped keeps waiting on
+   *  every turn as before, live or replayed; a new run or continuation has it. */
+  const explicitAsks = patched(EXPLICIT_ASKS);
   /** The live reviewer this Review waits on, and its answer once given. */
   let liveReview: { taskId: string; decision?: ParentResponse } | undefined;
   let liveReviewAsks = 0;
@@ -5320,7 +5324,7 @@ Inspect the complete current diff and specifically compare its delta from the re
       const askedParent = routed && await notifyParent('needs_info', question);
       // An ask is the agent's question (EXPLICIT_ASKS): a Responder edited
       // while it waits takes it over, as for a question ending a turn.
-      const reroutable = routed && !askedParent && mutableInputResponder && patched(EXPLICIT_ASKS);
+      const reroutable = routed && !askedParent && mutableInputResponder && explicitAsks;
       let note: string | undefined;
       let responded = false;
       for (;;) {
@@ -5753,7 +5757,7 @@ Inspect the complete current diff and specifically compare its delta from the re
         // whatever changes it has (EXPLICIT_ASKS). A message it has not read
         // yet goes to it first, as before.
         reportedTurn = undefined;
-        if (!prRequested && turnFinished && !turn.raise && !permanentCoordinator && !mainUnread() && refusedReports < 2 && patched(EXPLICIT_ASKS)
+        if (!prRequested && turnFinished && !turn.raise && !permanentCoordinator && !mainUnread() && refusedReports < 2 && explicitAsks
           && !asksWithForm(turn.output) && !(await core.openRequests(taskId))) {
           prRequested = true;
           reportedTurn = { output: turn.output?.trim() ?? '' };

@@ -1762,7 +1762,7 @@ describe('a Do turn that asks nothing goes to Review (#1119)', () => {
     expect(views[0]).toMatchObject({ stage: 'do', waitingFor: { kind: 'human', detail: REPORT } });
   });
 
-  it('keeps histories recorded before it waiting for input', async () => {
+  it('keeps runs started before it (replayed or still going) waiting for input', async () => {
     wf.absentPatches = new Set([EXPLICIT_ASKS]);
     const views = drive([{ output: REPORT, providerCompleted: true }]);
     await softwareDevV1_30(withRepo(AUTO));
