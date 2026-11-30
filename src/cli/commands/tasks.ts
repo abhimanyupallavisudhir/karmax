@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import type { Api } from '../api.js';
+import { projectPath, taskPath } from '../../domain/console-links.js';
 import { namesOrganization, resolveTarget, slug, type Target } from '../refs.js';
 import { CliError, EXIT, readStdin, table, type Output } from '../util.js';
 import type { Workspace } from '../workspace.js';
@@ -28,13 +29,11 @@ export async function resolveProject(api: Api, ref: string | undefined, workspac
 }
 
 export function taskUrl(server: string, target: Target, organization?: { name: string; slug?: string }): string {
-  const org = target.organization ?? organization;
-  const key = target.taskNumber ?? target.taskId;
-  return org ? `${server}/${org.slug ?? slug(org.name)}/${slug(target.project.name)}/tasks/${key}` : `${server}/projects/${slug(target.project.name)}/tasks/${key}`;
+  return server + taskPath({ id: target.taskId ?? '', num: target.taskNumber, attempt: target.taskAttempt }, target.project, target.organization ?? organization);
 }
 
 export function projectUrl(server: string, project: { name: string }, organization?: { name: string; slug?: string }): string {
-  return organization ? `${server}/${organization.slug ?? slug(organization.name)}/${slug(project.name)}` : `${server}/projects/${slug(project.name)}`;
+  return server + projectPath(project, organization);
 }
 
 /** The projects you can open, as `<organization>/<project>` (what clone and --project take). */

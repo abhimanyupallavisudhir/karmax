@@ -56,7 +56,7 @@ export interface PlatformOps {
     credentialGrants?: string[];
     /** Hold what the caller cannot grant for approval (routed at once) rather than refusing it. */
     holdForAuthorization?: boolean; authorizationAudience?: string[]; authorizationReason?: string }):
-    Promise<{ id: string; authorizationGap?: { next: string }; authorizationRequest?: { id: string; audience: string[] } }>;
+    Promise<{ id: string; num?: number; authorizationGap?: { next: string }; authorizationRequest?: { id: string; audience: string[] } }>;
   /** Record a project event; armed tasks whose event trigger matches start runs. */
   emitEvent(a: { projectId: string; type: string; key?: string; subject?: string; payload?: Record<string, unknown> }): Promise<unknown>;
   /** Follow project events: each match reaches the task's conversation as a message. */
@@ -65,7 +65,7 @@ export interface PlatformOps {
   /** A task's to-do list routes (wiki features/task-todos), as `update_todo` uses them. */
   todoRequest(method: string, path: string, body?: unknown): Promise<unknown>;
   getTask(taskId: string): Promise<unknown>;
-  queueTask(taskId: string): Promise<{ id?: string; parentTaskId?: string; params?: Record<string, unknown> }>;
+  queueTask(taskId: string): Promise<{ id?: string; num?: number; parentTaskId?: string; params?: Record<string, unknown> }>;
   listTasks(projectId: string): Promise<{ id: string; title: string; workflow: string }[]>;
   searchTasks(projectId: string, query: string): Promise<{ total: number; tasks: CompactTask[] }>;
   /** The organization task list: every project of it the caller can read. */
@@ -418,7 +418,8 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
       const task = await ops.createTask({ ...a, priority: a.priority ? PRIORITY_NAMES.indexOf(a.priority) : undefined,
         holdForAuthorization: true });
       return task.authorizationRequest ? { id: task.id, waitingForApproval: task.authorizationRequest, authorizationGap: task.authorizationGap }
-        : task.authorizationGap ? { id: task.id, draft: true, authorizationGap: task.authorizationGap } : task.id;
+        : task.authorizationGap ? { id: task.id, draft: true, authorizationGap: task.authorizationGap }
+          : { id: task.id, ...(task.num != null ? { num: task.num } : {}) };
     }),
   );
   server.registerTool(

@@ -1,10 +1,13 @@
 import type { Store } from '../store/db.js';
 import type { DeliveryChannel, InboxItem } from '../domain/types.js';
+import { consoleOrigin, organizationPath, taskPath, type LinkOrganization, type LinkProject } from '../domain/console-links.js';
 
 export interface DeliveryEnvelope {
   inbox: InboxItem;
-  task?: { id: string; num?: number; title: string; projectId?: string; status?: string };
+  task?: { id: string; num?: number; attempt?: number; title: string; projectId?: string; status?: string };
   user?: { id: string; name?: string; email?: string };
+  /** Where it opens in the console (inboxItemPath), absolute once the console's origin is known: what an email or Slack message links. */
+  url?: string;
   /** What an approval asks, in words (Store.inboxAsks). */
   ask?: string;
 }
@@ -17,6 +20,18 @@ export interface DeliveryAdapter {
  * merely transport. Completing this adapter acknowledges materialization. */
 export class BrowserDeliveryAdapter implements DeliveryAdapter {
   async deliver(): Promise<void> {}
+}
+
+/** Where an inbox item opens (web/app.js inboxItemRoute): a same-origin path. */
+export function inboxItemPath(item: InboxItem, task: DeliveryEnvelope['task'],
+  organization?: LinkOrganization, project?: LinkProject): string {
+  const kind = (item.subject as { kind?: string } | undefined)?.kind;
+  if (kind === 'service-limit') return '/installation#installation-limits';
+  const org = organization ? organizationPath(organization) : '';
+  const settings = { credential: 'settings-agents', storage: 'settings-storage', compute: 'settings-plan' }[kind ?? ''];
+  if (settings) return org ? `${org}/settings#${settings}` : '/inbox';
+  if (!task || !project || !org) return '/inbox';
+  return taskPath(task, project, organization);
 }
 
 /** How long a single webhook POST may take before it is treated as failed. */
@@ -92,9 +107,12 @@ export class DeliveryDispatcher {
         if (!adapter) throw new Error(`${claim.channel} delivery is enabled but no adapter is configured`);
         const task = (await this.store.taskHeaders([claim.inbox.taskId])).get(claim.inbox.taskId);
         const ask = (await this.store.inboxAsks([claim.inbox])).get(claim.inbox.id);
-        await adapter.deliver({ inbox: claim.inbox, ...(ask ? { ask } : {}),
-          task: task ? { id: task.id, num: task.num, title: task.title, projectId: task.projectId,
-            ...(task.status ? { status: task.status } : {}) } : undefined,
+        const header = task ? { id: task.id, num: task.num, ...(task.attempt ? { attempt: task.attempt } : {}), title: task.title, projectId: task.projectId,
+          ...(task.status ? { status: task.status } : {}) } : undefined;
+        const organization = await this.store.getOrganization(claim.inbox.organizationId);
+        const project = task ? await this.store.getProject(task.projectId) : undefined;
+        await adapter.deliver({ inbox: claim.inbox, ...(ask ? { ask } : {}), task: header,
+          url: consoleOrigin() + inboxItemPath(claim.inbox, header, organization, project),
           user: (await this.user?.(claim.inbox.userId)) });
         (await this.store.completeDelivery(claim.id));
         delivered++;

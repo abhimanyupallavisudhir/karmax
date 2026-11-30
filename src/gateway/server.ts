@@ -1,6 +1,7 @@
 import { computerDefaults, saveOrganizationComputer, saveProjectComputer, splitComputerValues } from '../platform/computer-settings.js';
 import { ASK_SETTINGS, ASK_TARGETS, askTarget, coordinatorRolePrompt, COORDINATOR_ROLE_VERSION } from '../domain/coordinator.js';
 import { CEO_CREDENTIAL_GRANTS, CEO_PRINCIPAL, ceoAuthorization, ceoScopeOf, coordinatorRoleKind, ensureCeo } from '../platform/ceo.js';
+import { taskPath } from '../domain/console-links.js';
 import { type AutonomyScope, type ProjectAutonomy } from '../domain/autonomous-projects.js';
 import { machineWaits, type MachineWait } from '../world/machine-wait.js';
 import { REPOSITORY_ROUTE } from '../world/resource-repository.js';
@@ -6636,9 +6637,21 @@ export class Gateway {
       // isn't in the client's loaded list (e.g. an archived task).
       const byNumMatch = p.match(/^\/api\/projects\/([^/]+)\/tasks\/by-num\/(\d+)$/);
       if (byNumMatch && method === 'GET') {
-        const rec = await store.taskPointerByNumAsync(byNumMatch[1]!, Number(byNumMatch[2]!));
+        // `attempt` names another attempt than the principal, which the number alone opens.
+        const attempt = url.searchParams.get('attempt');
+        if (attempt !== null && !/^[1-9]\d{0,8}$/.test(attempt)) return this.json(res, 400, { error: 'attempt must be a positive number' });
+        const rec = await store.taskPointerByNumAsync(byNumMatch[1]!, Number(byNumMatch[2]!), attempt === null ? undefined : Number(attempt));
         if (!rec) return this.json(res, 404, { error: 'no such task' });
-        return this.json(res, 200, { id: rec.id, num: rec.num, projectId: rec.projectId });
+        return this.json(res, 200, rec);
+      }
+      // A task's readable address, from its id.
+      const addressMatch = p.match(/^\/api\/tasks\/([^/]+)\/address$/);
+      if (addressMatch && method === 'GET') {
+        const pointer = await store.taskPointerAsync(addressMatch[1]!);
+        const project = pointer && await store.getProject(pointer.projectId);
+        if (!pointer || !project) return this.json(res, 404, { error: 'no such task' });
+        const organization = project.organizationId ? await store.getOrganization(project.organizationId) : undefined;
+        return this.json(res, 200, { ...pointer, path: taskPath(pointer, project, organization) });
       }
       const viewMatch = p.match(/^\/api\/tasks\/([^/]+)$/);
       if (viewMatch && method === 'GET') {

@@ -167,7 +167,7 @@ const EMPTY = { ...fixture(), totals: { ...fixture().totals, shipped: 0, created
     await page.addScriptTag({ content: [
       ...['beginAsyncElementRender', 'fmtAgo', 'fmtCountdown', 'usageResetLabel', 'autoRecheckUsage', 'accountShortName'].map(fn),
       'const asyncElementRenderEpoch = new WeakMap();',
-      fn('safeHref'), insights,
+      fn('safeHref'), fn('taskAddress'), insights,
       'window.renderPage = () => { $("#main").innerHTML = insightsView(); wireInsights(); return renderInsights(); };',
     ].join('\n') });
     await page.evaluate(() => renderPage());

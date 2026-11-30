@@ -280,7 +280,9 @@ describe('the agent tools', () => {
 
     const plain = await client.callTool({ name: 'create_task', arguments: { projectId: f.project.id, title: 'Small', prompt: 'small',
       workflow: 'just-do', authorization: f.developer } });
-    expect((await f.store.getTask(text(plain)))!.params._authorization).toMatchObject({ level: 'developer', profileAttenuated: false });
+    // The number is how its agent links it.
+    expect(JSON.parse(text(plain))).toEqual({ id: expect.stringMatching(/^task_/), num: expect.any(Number) });
+    expect((await f.store.getTask(JSON.parse(text(plain)).id))!.params._authorization).toMatchObject({ level: 'developer', profileAttenuated: false });
 
     const held: any = JSON.parse(text(await client.callTool({ name: 'create_task', arguments: { projectId: f.project.id,
       title: 'Deploy', prompt: 'deploy', workflow: 'just-do', authorization: f.maintainer, credentialGrants: [f.cap],

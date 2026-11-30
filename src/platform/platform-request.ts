@@ -41,8 +41,9 @@ export const QUEUE_TASK_DESCRIPTION = 'Start a draft task (one saved with create
   + 'one of another task starts when that task\'s agent ends its turn. A draft with triggers is armed instead.';
 
 /** What queue_task answers for the task POST /api/tasks/:id/queue returned. */
-export function queuedTaskReply(task: { id?: string; parentTaskId?: string; params?: Record<string, unknown> } | undefined, fallbackId: string): string {
-  const id = task?.id ?? fallbackId;
+export function queuedTaskReply(task: { id?: string; num?: number; parentTaskId?: string; params?: Record<string, unknown> } | undefined, fallbackId: string): string {
+  // Its number, once it has one, is how to link it (a sub-task's draft gets it when it starts, at the turn's end).
+  const id = `${task?.id ?? fallbackId}${task?.num != null ? ` (#${task.num})` : ''}`;
   if (task?.params?.triggerState === 'armed') return `armed ${id}: it starts when its triggers fire`;
   return task?.parentTaskId && task.params?.draft
     ? `queued ${id}: it starts when its parent task's agent ends its turn` : `started ${id}`;

@@ -1935,6 +1935,8 @@ export type AccountWaitReason = 'planning' | 'held' | 'quota' | 'slot' | 'login'
 export interface ChildTaskSummary {
   id: string;
   num?: number;
+  /** Set when it is another attempt than its task's principal: `num` alone opens that one. */
+  attempt?: number;
   title: string;
   workflow: string;
   /** `approvalRequests` is the gateway's projection, as on a task-list row. */
@@ -1958,7 +1960,9 @@ export interface ForkTaskSummary extends ChildTaskSummary {
  *  the newest of its conversation events up to `until`. */
 export interface InheritedConversation {
   taskId: string;
+  projectId: string;
   num?: number;
+  attempt?: number;
   title: string;
   role: string;
   until: number;

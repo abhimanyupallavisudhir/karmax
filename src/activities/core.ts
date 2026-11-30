@@ -3955,7 +3955,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           if (!project) return undefined;
           const organization = project.organizationId ? await store.getOrganization(project.organizationId) : undefined;
           const origin = consoleOrigin();
-          return { task: origin + taskPath({ id: args.taskId, num: preparationTask?.num }, project, organization),
+          const pointer = await store.taskPointerAsync(args.taskId);
+          return { task: origin + taskPath(pointer ?? { id: args.taskId, num: preparationTask?.num }, project, organization),
             project: origin + projectPath(project, organization),
             ...(organization ? { organization: origin + organizationPath(organization) } : {}) };
         } catch { return undefined; }
