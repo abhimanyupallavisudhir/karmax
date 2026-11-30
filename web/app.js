@@ -14836,7 +14836,7 @@ function wireConversationSearch() {
 
 // One folded stretch of work; `opened` holds the folds a reader opened or closed.
 function conversationFoldHtml(item, key, opened, row) {
-  const open = opened[key] ?? item.live;
+  const open = opened[key] ?? (item.live || item.silent);
   return `<details class="conv-fold${item.automatic ? ' automatic' : ''}" data-conversation-key="${esc(key)}" data-fold="${esc(key)}" data-drawn-open="${open ? '1' : '0'}"${open ? ' open' : ''}>${conversationFoldHead(item)}<div class="fold-body">${item.entries.map((entry) => row(entry)).join('')}</div></details>`;
 }
 
@@ -15394,7 +15394,9 @@ function returnsWork(m) {
 // handed-back work — folds into one line. The agent's answer to a person's
 // message (`reply`) is its last before the work came back to it. `live`: the
 // agent is working, so the latest work is not yet answered and stays open;
-// `asking`: the task waits on a person's answer to its latest message.
+// `asking`: the task waits on a person's answer to its latest message. If the
+// agent has said nothing since theirs (a model may end its turn with no reply),
+// its work is all it has to show, so that stays open too (`silent`).
 function conversationOutline(entries, options) {
   const live = !!options?.live, asking = !!options?.asking;
   const kinds = entries.map((entry) => {
@@ -15429,6 +15431,7 @@ function conversationOutline(entries, options) {
     if (end < entries.length) keep(lastSaid(start, end)); // what they answered
   });
   if (asking) keep(lastSaid(0, entries.length));
+  const silentFrom = asking && lastSaid(starts.at(-1), entries.length) < 0 ? starts.at(-1) : Infinity;
   reply.delete(-1);
   reply.forEach(keep);
   for (let i = 1; i < entries.length; i++) if (kinds[i] === 'note') spine[i] = spine[i - 1];
@@ -15451,7 +15454,7 @@ function conversationOutline(entries, options) {
         after: Number(after?.ts) || 0, before: Number(before?.ts) || Infinity,
         automatic: run.filter((entry, k) => kinds[i + k] === 'prompt').length,
         latest: latest || run.find((entry, k) => kinds[i + k] === 'prompt'),
-        live: live && end === entries.length });
+        live: live && end === entries.length, silent: i >= silentFrom && !tavyas });
     }
     i = end;
   }

@@ -162,6 +162,29 @@ it('shows a running turn from its own start, and names the steps it has not read
       expect(await ended.locator('.fold-label').innerText()).toBe('Worked 39 min');
       expect(await ended.locator('.fold-count').innerText()).toBe('101 steps');
     });
+    // nonvf #2, attempt 3: the model ended its turn with no reply, and the page
+    // folded away its steps, showing only tavya's "The agent finished its turn".
+    await step('a turn that ended without a word shows its work; one that answered folds it', async () => {
+      const detail = 'The agent finished its turn. Send a follow-up, or open the PR if the work is truly complete.';
+      const ended = async (title: string, messages: Message[]) => {
+        const made = await create(title, messages, undefined);
+        await g.store.saveView(made.task.id, { ...(await g.store.getTask(made.task.id))!.lastView!, waitingFor: { kind: 'human', detail },
+          actions: [{ name: 'followUp', kind: 'signal', label: 'Send follow-up', enabled: true }], updatedAt: 2 } as TaskView);
+        await made.turn('t1', at(1), 'started');
+        for (let s = 1; s <= 17; s++) await made.event('t1', at(1) + s * 1000, `w${s}`, 'completed');
+        await made.turn('t1', at(11), 'completed');
+        await open(page, made.num);
+        return page.locator('#ck-thread details.conv-fold').last();
+      };
+      const asked = { id: 'm0', role: 'user', text: 'Look through this paper.', ts: at(0), author: 'ada' } as unknown as Message;
+      const silent = await ended('Silent', [asked]);
+      await page.locator('#ck-thread .input-request', { hasText: detail }).waitFor();
+      expect(await silent.evaluate((fold) => (fold as unknown as { open: boolean }).open)).toBe(true);
+      expect(await silent.getByText('step w17', { exact: true }).isVisible()).toBe(true);
+      if (shots) await page.screenshot({ path: path.join(shots, 'steps-silent.png') });
+      const answered = await ended('Answered', [asked, { id: 'a1', role: 'agent', text: 'It does not.', ts: at(11) } as Message]);
+      expect(await answered.evaluate((fold) => (fold as unknown as { open: boolean }).open)).toBe(false);
+    });
     expect(errors).toEqual([]);
   } finally {
     await context.close();

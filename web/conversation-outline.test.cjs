@@ -197,6 +197,15 @@ outline = conversationOutline([
 ]);
 ok(keys(outline) === 'm0 [1 2] a3 x', `an explanation follows its message: ${keys(outline)}`);
 
+// A turn that ended without a word: its work is all there is, so it stays open
+// while the task waits. With anything said since the person's message, it folds.
+const silentFolds = (entries, options) => conversationOutline(entries, options).filter((item) => item.fold).map((item) => !!item.silent).join();
+ok(silentFolds([msg('m0', 'user', 'Go'), act(1), act(2)], { asking: true }) === 'true', 'work with no reply after it stays open');
+ok(silentFolds([msg('m0', 'user', 'Go'), act(1), act(2)], {}) === 'false', 'a task that waits for no one folds it');
+ok(silentFolds([msg('m0', 'user', 'Go'), act(1), act(2), msg('a3', 'agent', 'Done.')], { asking: true }) === 'false', 'answered work folds');
+ok(silentFolds([msg('m0', 'user', 'Go'), act(1), act(2), msg('a3', 'agent', 'Done.'), msg('u4', 'user', 'More'), act(5), act(6)], { asking: true }) === 'false,true',
+  'only the work since the last message');
+
 // The fold line itself: a duration for work, a count and the latest state for
 // automatic rounds. The preview drops Markdown and keeps one line.
 ok(foldDuration(0, 45_000) === '45 s' && foldDuration(0, 12 * 60_000) === '12 min' && foldDuration(0, 80 * 60_000) === '1 h 20 min', 'durations read naturally');
