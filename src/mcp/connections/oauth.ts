@@ -121,12 +121,24 @@ export async function beginOAuth(service: OAuthVault, c: OAuthTarget, actor: str
     return { authorizationUrl };
   });
 }
+/** The sign-in this browser return belongs to, or a refusal. */
+function claimPending(data: any, c: OAuthTarget, actor: string, state: unknown) {
+  const pending = data.pending;
+  if (!pending || pending.actor !== actor || pending.revision !== c.revision || pending.expires < Date.now()
+    || typeof state !== 'string' || !/^[a-f0-9]{64}$/.test(state) || !crypto.timingSafeEqual(Buffer.from(state), Buffer.from(pending.state))) throw new Error('Authorization expired or belongs to another session. Connect again.');
+}
+/** The person came back from the sign-in page with an error instead of a code: that sign-in is over. */
+export async function abandonOAuth(service: OAuthVault, c: OAuthTarget, actor: string, state: string) {
+  return exclusive(`${c.organizationId}:${c.id}`, async () => {
+    const data = await service.secret(c);
+    claimPending(data, c, actor, state);
+    (await service.setSecret(c, { ...data, pending: undefined }));
+  });
+}
 export async function finishOAuth(service: OAuthVault, c: OAuthTarget, actor: string, state: string, code: string) {
   return exclusive(`${c.organizationId}:${c.id}`, async () => {
     const data = await service.secret(c);
-    const pending = data.pending;
-    if (!pending || pending.actor !== actor || pending.revision !== c.revision || pending.expires < Date.now()
-      || typeof state !== 'string' || !/^[a-f0-9]{64}$/.test(state) || !crypto.timingSafeEqual(Buffer.from(state), Buffer.from(pending.state))) throw new Error('Authorization expired or belongs to another session. Connect again.');
+    claimPending(data, c, actor, state);
     if (typeof code !== 'string' || !code || code.length > 4096) throw new Error('Invalid authorization code');
     // Consume before exchanging. Preserve verifier only inside this invocation.
     (await service.setSecret(c, { ...data, pending: undefined }));

@@ -28043,12 +28043,24 @@ function connectionRows(connections, inTask = false) {
     // The person's own connected accounts, newest first; Allow uses the one picked.
     const reusable = canConnect && c.status === 'requested' ? c.reusable || [] : [];
     const accountNames = connectionAccountNames(reusable);
-    const status = { requested: c.reconnects ? 'sign in again' : c.reusable?.length ? 'access requested' : 'sign-in needed', connecting: 'waiting for sign-in', active: 'connected', expired: 'reconnect needed', disconnected: 'disconnected', denied: 'declined' }[c.status] || c.status;
+    // A sign-in that did not finish is the same request, to try again (admin_docs #6): one button.
+    const unfinished = c.status === 'expired' && !!c.attempt;
+    const status = unfinished ? 'sign-in didn’t finish' : { requested: c.reconnects ? 'sign in again' : c.reusable?.length ? 'access requested' : 'sign-in needed', connecting: 'waiting for sign-in', active: 'connected', expired: 'reconnect needed', disconnected: 'disconnected', denied: 'declined' }[c.status] || c.status;
     const projects = S.projects.filter(p => p.organizationId === c.organizationId);
     const open = ['requested', 'connecting'].includes(c.status);
+    const attemptError = c.attempt?.error && (unfinished || c.status === 'requested') ? c.attempt.error : '';
+    if (unfinished) return `<div class="approval-request" data-connection="${esc(c.id)}">
+      <div class="approval-request-main"><div class="approval-request-title">${esc(c.label)} <span class="chip" title="Nobody finished signing in. Try again; the task waits for it.">${esc(status)}</span></div>
+        ${c.why && inTask ? `<p class="task-sub">${esc(c.why)}</p>` : ''}
+        ${attemptError ? `<p class="task-sub connection-attempt-error">${esc(attemptError)}</p>` : ''}
+        <span data-connection-result role="status"></span>
+      </div><div class="approval-request-actions">
+        ${canConnect ? '<button type="button" class="btn sm primary" data-connection-action="connect">Try again</button>' : c.waitingOn ? waitingOnHtml(c) : ''}
+      </div></div>`;
     return `<div class="approval-request${open && c.dismissed ? ' approval-request-dismissed' : ''}" data-connection="${esc(c.id)}">
       <div class="approval-request-main"><div class="approval-request-title">${esc(c.label)} <span class="chip">${esc(status)}</span>${open && c.dismissed ? ` ${ignoredChip()}` : ''}</div>
         ${c.why && (inTask || (c.reconnects && open)) ? `<p class="task-sub">${esc(c.why)}</p>` : ''}
+        ${attemptError ? `<p class="task-sub connection-attempt-error">Last sign-in: ${esc(attemptError)}</p>` : ''}
         ${open ? subTaskAskLine(c) : ''}
         <p class="task-sub">${c.reconnects && open ? 'The account keeps working meanwhile.' : c.ownerProjectId ? 'This project’s account: only its tasks use it.' : c.taskId ? 'This account may be used by the requesting task.' : 'Private until you share it with a project.'}</p>
         ${own && !inTask && !c.reconnects ? `<details data-unsaved><summary>Project access</summary><p class="task-sub">Selected projects may run app actions using this account, within the permissions you granted at sign-in.</p>
@@ -35814,7 +35826,18 @@ async function finishMcpCallback() {
   const status = document.querySelector('.mcp-callback p');
   try {
     if (!pending) throw new Error('Connection session expired. Return to settings and connect again.');
-    if (params.get('error')) throw new Error('Authorization was declined. You can try again in connection settings.');
+    if (params.get('error')) {
+      // Tell the card why (a task's request keeps its card, to try again), then say it here.
+      if (typeof pending.path === 'string' && pending.path.startsWith('/api/connections/')) {
+        const ended = await api(pending.path, { method: 'POST', body: JSON.stringify({ state, error: params.get('error'), errorDescription: params.get('error_description') || undefined }) }).catch(() => null);
+        sessionStorage.removeItem(key);
+        if (pending.popup) { const channel = new BroadcastChannel(`mcp-oauth:${state}`); channel.postMessage('connected'); channel.close(); }
+        document.querySelector('.mcp-callback h1').textContent = 'Sign-in didn’t finish';
+        status.textContent = `${ended?.attempt?.error || 'The sign-in page returned an error.'} Close this tab and try again from your task.`;
+        return;
+      }
+      throw new Error('Authorization was declined. You can try again in connection settings.');
+    }
     const path = typeof pending.path === 'string' && pending.path.startsWith('/api/connections/') ? pending.path : `/api/mcp/${pending.id}/callback${pending.query}`;
     await api(path, { method: 'POST', body: JSON.stringify({ state, code: params.get('code') }) });
     sessionStorage.removeItem(key);
