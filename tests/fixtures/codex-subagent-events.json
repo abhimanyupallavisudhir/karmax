@@ -1,0 +1,350 @@
+{
+  "codexVersion": "0.171.0",
+  "recordedWith": "scripts/record-codex-subagent-events.mjs",
+  "mainThread": "thread-main",
+  "modelRequests": [
+    "parent",
+    "parent-follow-up",
+    "child",
+    "parent-follow-up"
+  ],
+  "events": [
+    {
+      "method": "thread/started",
+      "params": {
+        "thread": {
+          "id": "thread-main"
+        }
+      }
+    },
+    {
+      "method": "thread/status/changed",
+      "params": {
+        "threadId": "thread-main",
+        "status": {
+          "type": "active",
+          "activeFlags": []
+        }
+      }
+    },
+    {
+      "method": "turn/started",
+      "params": {
+        "threadId": "thread-main",
+        "turn": {
+          "id": "turn-main-1",
+          "status": "inProgress",
+          "rootTurnId": "turn-main-1"
+        }
+      }
+    },
+    {
+      "method": "item/started",
+      "params": {
+        "threadId": "thread-main",
+        "turnId": "turn-main-1",
+        "item": {
+          "type": "userMessage",
+          "id": "user-message-1"
+        }
+      }
+    },
+    {
+      "method": "item/completed",
+      "params": {
+        "threadId": "thread-main",
+        "turnId": "turn-main-1",
+        "item": {
+          "type": "userMessage",
+          "id": "user-message-1"
+        }
+      }
+    },
+    {
+      "method": "item/started",
+      "params": {
+        "threadId": "thread-main",
+        "turnId": "turn-main-1",
+        "item": {
+          "type": "collabAgentToolCall",
+          "id": "spawn-call-1",
+          "tool": "spawnAgent",
+          "senderThreadId": "thread-main",
+          "receiverThreadIds": []
+        }
+      }
+    },
+    {
+      "method": "thread/status/changed",
+      "params": {
+        "threadId": "thread-sub-1",
+        "status": {
+          "type": "idle"
+        }
+      }
+    },
+    {
+      "method": "item/completed",
+      "params": {
+        "threadId": "thread-main",
+        "turnId": "turn-main-1",
+        "item": {
+          "type": "collabAgentToolCall",
+          "id": "spawn-call-1",
+          "tool": "spawnAgent",
+          "senderThreadId": "thread-main",
+          "receiverThreadIds": [
+            "thread-sub-1"
+          ]
+        }
+      }
+    },
+    {
+      "method": "thread/status/changed",
+      "params": {
+        "threadId": "thread-sub-1",
+        "status": {
+          "type": "active",
+          "activeFlags": []
+        }
+      }
+    },
+    {
+      "method": "turn/started",
+      "params": {
+        "threadId": "thread-sub-1",
+        "turn": {
+          "id": "turn-sub-1",
+          "status": "inProgress",
+          "rootTurnId": "turn-main-1"
+        }
+      }
+    },
+    {
+      "method": "thread/tokenUsage/updated",
+      "params": {
+        "threadId": "thread-main",
+        "turnId": "turn-main-1",
+        "tokenUsage": {
+          "total": {
+            "totalTokens": 110,
+            "inputTokens": 100,
+            "cachedInputTokens": 0,
+            "outputTokens": 10,
+            "reasoningOutputTokens": 0
+          },
+          "last": {
+            "totalTokens": 110,
+            "inputTokens": 100,
+            "cachedInputTokens": 0,
+            "outputTokens": 10,
+            "reasoningOutputTokens": 0
+          }
+        }
+      }
+    },
+    {
+      "method": "item/started",
+      "params": {
+        "threadId": "thread-sub-1",
+        "turnId": "turn-sub-1",
+        "item": {
+          "type": "userMessage",
+          "id": "user-message-2"
+        }
+      }
+    },
+    {
+      "method": "item/completed",
+      "params": {
+        "threadId": "thread-sub-1",
+        "turnId": "turn-sub-1",
+        "item": {
+          "type": "userMessage",
+          "id": "user-message-2"
+        }
+      }
+    },
+    {
+      "method": "item/started",
+      "params": {
+        "threadId": "thread-sub-1",
+        "turnId": "turn-sub-1",
+        "item": {
+          "type": "agentMessage",
+          "id": "m-c1",
+          "text": "child done"
+        }
+      }
+    },
+    {
+      "method": "item/completed",
+      "params": {
+        "threadId": "thread-sub-1",
+        "turnId": "turn-sub-1",
+        "item": {
+          "type": "agentMessage",
+          "id": "m-c1",
+          "text": "child done"
+        }
+      }
+    },
+    {
+      "method": "thread/tokenUsage/updated",
+      "params": {
+        "threadId": "thread-sub-1",
+        "turnId": "turn-sub-1",
+        "tokenUsage": {
+          "total": {
+            "totalTokens": 220,
+            "inputTokens": 200,
+            "cachedInputTokens": 0,
+            "outputTokens": 20,
+            "reasoningOutputTokens": 0
+          },
+          "last": {
+            "totalTokens": 220,
+            "inputTokens": 200,
+            "cachedInputTokens": 0,
+            "outputTokens": 20,
+            "reasoningOutputTokens": 0
+          }
+        }
+      }
+    },
+    {
+      "method": "thread/status/changed",
+      "params": {
+        "threadId": "thread-sub-1",
+        "status": {
+          "type": "idle"
+        }
+      }
+    },
+    {
+      "method": "turn/completed",
+      "params": {
+        "threadId": "thread-sub-1",
+        "turn": {
+          "id": "turn-sub-1",
+          "status": "completed",
+          "rootTurnId": "turn-main-1"
+        }
+      }
+    },
+    {
+      "method": "item/started",
+      "params": {
+        "threadId": "thread-main",
+        "turnId": "turn-main-1",
+        "item": {
+          "type": "agentMessage",
+          "id": "m-p2",
+          "text": "parent done"
+        }
+      }
+    },
+    {
+      "method": "item/completed",
+      "params": {
+        "threadId": "thread-main",
+        "turnId": "turn-main-1",
+        "item": {
+          "type": "agentMessage",
+          "id": "m-p2",
+          "text": "parent done"
+        }
+      }
+    },
+    {
+      "method": "thread/tokenUsage/updated",
+      "params": {
+        "threadId": "thread-main",
+        "turnId": "turn-main-1",
+        "tokenUsage": {
+          "total": {
+            "totalTokens": 440,
+            "inputTokens": 400,
+            "cachedInputTokens": 0,
+            "outputTokens": 40,
+            "reasoningOutputTokens": 0
+          },
+          "last": {
+            "totalTokens": 330,
+            "inputTokens": 300,
+            "cachedInputTokens": 0,
+            "outputTokens": 30,
+            "reasoningOutputTokens": 0
+          }
+        }
+      }
+    },
+    {
+      "method": "item/started",
+      "params": {
+        "threadId": "thread-main",
+        "turnId": "turn-main-1",
+        "item": {
+          "type": "agentMessage",
+          "id": "m-p2",
+          "text": "parent done"
+        }
+      }
+    },
+    {
+      "method": "item/completed",
+      "params": {
+        "threadId": "thread-main",
+        "turnId": "turn-main-1",
+        "item": {
+          "type": "agentMessage",
+          "id": "m-p2",
+          "text": "parent done"
+        }
+      }
+    },
+    {
+      "method": "thread/tokenUsage/updated",
+      "params": {
+        "threadId": "thread-main",
+        "turnId": "turn-main-1",
+        "tokenUsage": {
+          "total": {
+            "totalTokens": 770,
+            "inputTokens": 700,
+            "cachedInputTokens": 0,
+            "outputTokens": 70,
+            "reasoningOutputTokens": 0
+          },
+          "last": {
+            "totalTokens": 330,
+            "inputTokens": 300,
+            "cachedInputTokens": 0,
+            "outputTokens": 30,
+            "reasoningOutputTokens": 0
+          }
+        }
+      }
+    },
+    {
+      "method": "thread/status/changed",
+      "params": {
+        "threadId": "thread-main",
+        "status": {
+          "type": "idle"
+        }
+      }
+    },
+    {
+      "method": "turn/completed",
+      "params": {
+        "threadId": "thread-main",
+        "turn": {
+          "id": "turn-main-1",
+          "status": "completed",
+          "rootTurnId": "turn-main-1"
+        }
+      }
+    }
+  ]
+}
