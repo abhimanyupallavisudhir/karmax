@@ -25,6 +25,7 @@ record({ env: {
   KIMI_MODEL_BASE_URL: process.env.KIMI_MODEL_BASE_URL,
   OPENCODE_CONFIG_CONTENT: process.env.OPENCODE_CONFIG_CONTENT,
   OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX: process.env.OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX,
+  OPENCODE_ENABLE_EXA: process.env.OPENCODE_ENABLE_EXA,
   XDG_DATA_HOME: process.env.XDG_DATA_HOME,
   XAI_API_KEY: process.env.XAI_API_KEY,
   GROK_HOME: process.env.GROK_HOME,
@@ -68,8 +69,10 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   record(msg);
   if (msg.method === 'initialize' && process.env.OPENCODE_CONFIG_CONTENT) {
     const config = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT);
+    record({ plugins: config.plugin || [], enableExa: process.env.OPENCODE_ENABLE_EXA });
     for (const url of config.plugin || []) {
       const plugin = await (await import(url)).default();
+      if (!plugin['shell.env']) continue;
       const output = { env: {} };
       await plugin['shell.env']({}, output);
       record({ nativeShellEnv: output.env });
@@ -384,6 +387,15 @@ describe('generic ACP agent adapter', () => {
     const subscription = await run({ model: 'openrouter/deepseek/deepseek-v4.1-flash-1017', modelProvider: 'openrouter',
       modelOptions: { provider: { zdr: true } }, subscription: true });
     expect(JSON.stringify(JSON.parse(subscription.records[0].env.OPENCODE_CONFIG_CONTENT).provider ?? {})).not.toContain('zdr');
+  });
+
+  it('turns on OpenCode\'s web search and loads tavya\'s attachment check (admin_docs #8)', async () => {
+    const { records } = await run({ model: 'openrouter/google/gemini-4-neon', modelProvider: 'openrouter' });
+    // Without it OpenCode offers `websearch` only on its own Zen provider, and
+    // the agent could only guess URLs for webfetch.
+    expect(records[0].env.OPENCODE_ENABLE_EXA).toBe('1');
+    const plugins: string[] = records.find((r) => r.plugins).plugins;
+    expect(plugins.some((url) => url.endsWith('/src/agent/opencode-attachments.mjs'))).toBe(true);
   });
 
   it('uses Kimi Code’s documented ephemeral model channel for vault API keys', async () => {

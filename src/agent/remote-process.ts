@@ -986,7 +986,7 @@ export function remoteAgentEnv(provider: Provider, home: string, source: Record<
     'CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS',
     'ANTHROPIC_BASE_URL', 'OPENAI_BASE_URL', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
     // OpenCode's turn configuration (system prompt by `{file:}` reference).
-    ...(provider === 'opencode' ? ['OPENCODE_CONFIG_CONTENT', 'OPENCODE_DISABLE_AUTOUPDATE', 'OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX'] : []),
+    ...(provider === 'opencode' ? ['OPENCODE_CONFIG_CONTENT', 'OPENCODE_DISABLE_AUTOUPDATE', 'OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX', 'OPENCODE_ENABLE_EXA'] : []),
     // Kimi Code's documented turn-scoped model channel (an API-key turn) and
     // endpoints; Antigravity's Gemini endpoint.
     ...(provider === 'kimi' ? ['KIMI_CODE_NO_AUTO_UPDATE', 'KIMI_MODEL_NAME', 'KIMI_MODEL_API_KEY', 'KIMI_MODEL_PROVIDER_TYPE',
