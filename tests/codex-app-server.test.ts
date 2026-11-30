@@ -19,7 +19,23 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   else if (msg.method === 'account/rateLimits/read') send({ id: msg.id, result: {
     rateLimits: { primary: { usedPercent: 28, windowDurationMins: 10080, resetsAt: 1999999999 } },
   } });
-  else if (msg.method === 'thread/start') send({ id: msg.id, result: { thread: { id: 'thread-new' } } });
+  else if (msg.method === 'thread/start') send({ id: msg.id, result: { thread: { id: process.env.STUB_REPLAY ? 'thread-main' : 'thread-new' } } });
+  else if (process.env.STUB_REPLAY && (msg.method === 'turn/steer' || msg.method === 'turn/interrupt')) send({ id: msg.id, result: {} });
+  else if (process.env.STUB_REPLAY && msg.method === 'turn/start') {
+    // Codex's own notifications, recorded from the real binary, paced so the
+    // adapter acts on each before the next arrives.
+    send({ id: msg.id, result: { turn: { id: 'turn-main-1' } } });
+    const events = JSON.parse(fs.readFileSync(process.env.STUB_REPLAY, 'utf8')).events;
+    if (process.env.STUB_MODE === 'replay-sub-fails') {
+      // The same run, but the sub-agent's model fails: its terminal error and failed turn.
+      const at = events.findIndex((e) => e.method === 'turn/completed' && e.params.threadId !== 'thread-main');
+      events.splice(at, 1,
+        { method: 'error', params: { threadId: events[at].params.threadId, turnId: events[at].params.turn.id, willRetry: false, error: { message: 'sub-agent model failed' } } },
+        { method: 'turn/completed', params: { ...events[at].params, turn: { ...events[at].params.turn, status: 'failed', error: { message: 'sub-agent model failed' } } } });
+    }
+    const next = (i) => { if (i < events.length) { send(events[i]); setTimeout(() => next(i + 1), 40); } };
+    next(0);
+  }
   else if (msg.method === 'thread/resume') send({ id: msg.id, result: { thread: { id: msg.params.threadId } } });
   else if (msg.method === 'thread/fork') send({ id: msg.id, result: { thread: { id: 'thread-forked' } } });
   else if (msg.id === 5000) {
@@ -192,6 +208,59 @@ describe('CodexAdapter app-server security policy', () => {
     expect(records.find(r => r.kind === 'harness-env').codex).toBeFalsy();
     const method = mode === 'fresh' ? 'thread/start' : mode === 'fork' ? 'thread/fork' : 'thread/resume';
     expect(records.find(r => r.method === method).params.config['shell_environment_policy.set']).toEqual(secretEnv);
+  });
+
+  // A sub-agent's thread reports its turns on the main agent's connection
+  // (#1103): recorded from Codex 0.171.0 by scripts/record-codex-subagent-events.mjs.
+  const SUBAGENT_EVENTS = path.join(import.meta.dirname, 'fixtures', 'codex-subagent-events.json');
+  const replay = (mode = 'replay', ctx: any = {}) => {
+    process.env.STUB_REPLAY = SUBAGENT_EVENTS;
+    return run(undefined, mode, false, ctx).finally(() => { delete process.env.STUB_REPLAY; });
+  };
+
+  it("Codex reports a sub-agent's turns on the main connection, under the sub-agent's thread (recorded)", () => {
+    // What the adapter's scoping relies on. If a Codex upgrade changes it, re-record
+    // and revisit the turn lifecycle in runAppServer.
+    const { events, mainThread, codexVersion } = JSON.parse(fs.readFileSync(SUBAGENT_EVENTS, 'utf8'));
+    const pinned = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '..', 'package.json'), 'utf8')).dependencies['@openai/codex'];
+    // Upgrading Codex? node scripts/record-codex-subagent-events.mjs tests/fixtures/codex-subagent-events.json
+    expect(codexVersion).toBe(pinned);
+    const lifecycle = events.filter((e: any) => e.method === 'turn/started' || e.method === 'turn/completed')
+      .map((e: any) => [e.method, e.params.threadId, e.params.turn.id, e.params.turn.rootTurnId]);
+    expect(lifecycle).toEqual([
+      ['turn/started', mainThread, 'turn-main-1', 'turn-main-1'],
+      ['turn/started', 'thread-sub-1', 'turn-sub-1', 'turn-main-1'],
+      ['turn/completed', 'thread-sub-1', 'turn-sub-1', 'turn-main-1'],
+      ['turn/completed', mainThread, 'turn-main-1', 'turn-main-1'],
+    ]);
+    const subDone = events.findIndex((e: any) => e.method === 'turn/completed' && e.params.threadId !== mainThread);
+    const mainAnswer = events.findIndex((e: any) => e.method === 'item/completed' && e.params.item.text === 'parent done');
+    expect(subDone).toBeLessThan(mainAnswer);
+  });
+
+  it("waits for the main agent's turn to end, not a sub-agent's, and counts both agents' tokens", async () => {
+    const activities: any[] = [];
+    await replay('replay', { emitActivity: (activity: any) => { activities.push(activity); } });
+    expect(lastResult.output).toBe('parent done');
+    // Main: 100+10, then 300+30 twice; sub-agent: 200+20.
+    expect(lastResult.usage).toMatchObject({ inputTokens: 900, outputTokens: 90 });
+    expect(activities.filter((a) => a.bySubagent).map((a) => a.id)).toContain('m-c1');
+  });
+
+  it("stops the main agent's turn, not the sub-agent's", async () => {
+    const controller = new AbortController();
+    const records = await replay('replay', { signal: controller.signal, emitActivity: (activity: any) => {
+      if (activity.bySubagent && activity.id === 'm-c1') controller.abort();
+    } }).catch(() => fs.readFileSync(path.join(dir!, 'requests.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line)));
+    expect(records.filter((r) => r.method === 'turn/interrupt').map((r) => r.params))
+      .toEqual([{ threadId: 'thread-main', turnId: 'turn-main-1' }]);
+  });
+
+  it("a sub-agent's failed turn does not fail the main agent's", async () => {
+    const activities: any[] = [];
+    await replay('replay-sub-fails', { emitActivity: (activity: any) => { activities.push(activity); } });
+    expect(lastResult.output).toBe('parent done');
+    expect(activities.find((a) => a.bySubagent && a.kind === 'error')?.detail).toMatch(/sub-agent model failed/);
   });
 
   // Model gateways (wiki features/model-gateways): Codex itself, with a model provider for the gateway.
