@@ -6237,7 +6237,6 @@ function connectWs() {
     if (ev.type === 'review.updated' || ev.type.startsWith('resource.')) {
       resourceReviewCache.delete(ev.taskId); resourceInventoryCache.delete(ev.taskId);
     }
-    if (ev.type === 'review.updated') forgetReviewArtifactUrls(ev.taskId);
     if (S.selected && ev.taskId === S.selected) {
       if (ev.type.startsWith('spend.') || ev.type.startsWith('payment.')) $('#tp-payments')?.refreshSpent?.();
       if (ev.type !== 'agent.output') {
@@ -13649,33 +13648,50 @@ async function openArtifact(resolved, refresh, images, writer) {
 // Files the Review gallery shows (web pages stay links).
 function isReviewTile(a) { return a.kind === 'open' && !/^https?:\/\//i.test(a.target || ''); }
 
-// Signed artifact URLs of a task's open actions, shared by the thumbnails and
-// the viewer: one resolve per action an hour (a signed URL lasts one). A saved
-// file's URL names its content, so the browser keeps its bytes for that hour;
-// a republished Review gets new URLs.
+// Signed URLs of saved copies, shared by the thumbnails and the viewer, by the
+// copy they name (its artifact id): a copy's bytes never change, so the browser
+// keeps them while its URL lasts (an hour). Which copy a file shows is never
+// kept: a page out of sight, or whose socket dropped, misses that it was
+// attached again, so opening it asks (and a thumbnail follows the view's copy).
+const REVIEW_URL_MS = 50 * 60_000;
 const reviewArtifactUrls = new Map();
-function forgetReviewArtifactUrls(taskId) {
-  for (const key of reviewArtifactUrls.keys()) if (key.startsWith(`${taskId}\n`)) reviewArtifactUrls.delete(key);
+function keptReviewArtifact(taskId, artifact) {
+  const kept = artifact && reviewArtifactUrls.get(`${taskId}\n${artifact}`);
+  return kept && Date.now() - kept.at < REVIEW_URL_MS ? kept.resolved : null;
 }
-function resolveReviewArtifact(v, index, fresh = false) {
-  const action = v.reviewInfo?.actions?.[index];
-  const key = `${v.taskId}\n${index}\n${action?.target || ''}`;
-  const cached = reviewArtifactUrls.get(key);
-  if (!fresh && cached && Date.now() - cached.at < 50 * 60_000) return cached.promise;
-  const entry = { at: Date.now(), promise: api(`/api/tasks/${v.taskId}/review-action`, { method: 'POST', body: JSON.stringify({ index }) }) };
-  entry.promise.catch(() => { if (reviewArtifactUrls.get(key) === entry) reviewArtifactUrls.delete(key); });
-  reviewArtifactUrls.set(key, entry);
-  return entry.promise;
+async function resolveReviewArtifact(v, index, fresh = false) {
+  const target = v.reviewInfo?.actions?.[index]?.target;
+  const resolved = await api(`/api/tasks/${v.taskId}/review-action`, { method: 'POST', body: JSON.stringify({ index, target }) });
+  const kept = !fresh && keptReviewArtifact(v.taskId, resolved?.artifact);
+  if (kept) return kept;
+  if (resolved?.artifact) reviewArtifactUrls.set(`${v.taskId}\n${resolved.artifact}`, { at: Date.now(), resolved });
+  return resolved;
+}
+// A row redrawn while its thumbnail is being asked for shares that answer.
+const reviewThumbnailsAsked = new Map();
+async function resolveReviewThumbnail(v, index) {
+  const { target, artifact } = v.reviewInfo?.actions?.[index] || {};
+  const kept = keptReviewArtifact(v.taskId, artifact);
+  if (kept) return kept;
+  const key = `${v.taskId}\n${target}\n${artifact || ''}`;
+  if (!reviewThumbnailsAsked.has(key))
+    reviewThumbnailsAsked.set(key, resolveReviewArtifact(v, index).finally(() => reviewThumbnailsAsked.delete(key)));
+  return reviewThumbnailsAsked.get(key);
 }
 
 // Fill each image/video tile with the file itself. A tile that cannot load
-// (no access, a file gone) keeps its plain look.
+// (no access, a file gone) keeps its plain look. The conversation keeps an
+// unchanged row across renders, so a tile remembers the copy it shows and
+// loads again once its file was attached again.
 function loadReviewThumbnails(v) {
-  document.querySelectorAll('#review-actions .review-tile-media[data-thumb]:not([data-thumbed])').forEach((slot) => {
-    slot.dataset.thumbed = '1';
+  document.querySelectorAll('#review-actions .review-tile-media[data-thumb]').forEach((slot) => {
     const index = Number(slot.closest('.review-tile')?.dataset.idx);
-    resolveReviewArtifact(v, index).then((r) => {
-      if (!slot.isConnected || !r?.url) return;
+    const shows = v.reviewInfo?.actions?.[index]?.artifact || 'unsaved';
+    if (slot.dataset.thumbed === shows) return;
+    slot.dataset.thumbed = shows;
+    resolveReviewThumbnail(v, index).then((r) => {
+      if (!slot.isConnected || slot.dataset.thumbed !== shows || !r?.url) return;
+      slot.querySelector('img, video')?.remove();
       const media = document.createElement(slot.dataset.thumb === 'video' ? 'video' : 'img');
       if (media.tagName === 'VIDEO') { media.muted = true; media.preload = 'metadata'; media.playsInline = true; media.src = `${r.url}#t=0.1`; }
       else { media.alt = ''; media.loading = 'lazy'; media.decoding = 'async'; media.src = r.url; }
@@ -22194,7 +22210,7 @@ function artifactGalleryShellHtml() {
   </section>`;
 }
 
-// Read once a minute at most per scope; a task's Review changing reads again.
+// Read once a minute at most per scope; opening a file always asks for its current copy.
 async function artifactGallery(scope, fresh = false) {
   const key = scope.organizationId ? `org:${scope.organizationId}` : `project:${scope.projectId}`;
   const cache = filesState().artifacts;
@@ -22252,12 +22268,13 @@ function artifactGalleryTile(item, i, across) {
 
 // What the viewer opens for a gallery file: its task's Review action (a signed
 // URL), or the repository's current file.
-function resolveGalleryArtifact(item, fresh = false) {
+function resolveGalleryArtifact(item, { fresh = false, thumbnail = false } = {}) {
   if (item.source === 'repository') return Promise.resolve({ url: filesApi(item.projectId, item.path, true, false, ''), name: item.name, mediaType: item.mediaType,
     ...(item.bytes != null ? { bytes: item.bytes } : {}) });
   const actions = [];
-  actions[item.index] = { target: `gallery:${item.path}` };
-  return resolveReviewArtifact({ taskId: item.taskId, reviewInfo: { actions } }, item.index, fresh);
+  actions[item.index] = { target: item.target, artifact: item.artifact };
+  const v = { taskId: item.taskId, reviewInfo: { actions } };
+  return thumbnail ? resolveReviewThumbnail(v, item.index) : resolveReviewArtifact(v, item.index, fresh);
 }
 
 // A gallery Markdown file's images sit beside it: in the repository (a `/…`
@@ -22281,7 +22298,7 @@ function loadArtifactThumbnails(grid, items) {
     if (!item) return;
     // One that cannot load (its world asleep, a file gone) is a plain file tile.
     const plain = () => { if (slot.dataset.thumb !== 'image') return; slot.classList.add('review-tile-file'); slot.textContent = (item.name.split('.').pop() || '').slice(0, 4).toUpperCase(); };
-    resolveGalleryArtifact(item).then((r) => {
+    resolveGalleryArtifact(item, { thumbnail: true }).then((r) => {
       if (!slot.isConnected || !r?.url) return;
       const media = document.createElement(slot.dataset.thumb === 'video' ? 'video' : 'img');
       if (media.tagName === 'VIDEO') { media.muted = true; media.preload = 'metadata'; media.playsInline = true; media.src = `${r.url}#t=0.1`; }
@@ -22304,7 +22321,7 @@ async function openArtifactGallery(items, at) {
   const load = async (i) => {
     const item = items[i];
     const resolved = await resolveGalleryArtifact(item);
-    return { ...(await artifactItem(resolved, () => resolveGalleryArtifact(item, true), galleryMarkdownImages(item))), links: artifactGalleryLinks(item) };
+    return { ...(await artifactItem(resolved, () => resolveGalleryArtifact(item, { fresh: true }), galleryMarkdownImages(item))), links: artifactGalleryLinks(item) };
   };
   const first = await load(at);
   if (items.length < 2 && !first.view) return downloadArtifact(first);
