@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { AcpAdapter } from '../src/agent/acp.js';
 import { prewarmRemoteAgentHome } from '../src/agent/remote-process.js';
+import { ANTIGRAVITY_VERSION, KIMI_CODE_VERSION } from '../src/agent/acp-packages.js';
 import { DaytonaWorldProvider } from '../src/world/daytona.js';
 import { E2BWorldProvider } from '../src/world/e2b.js';
 import type { Provider } from '../src/domain/types.js';
@@ -141,6 +142,55 @@ describe.each(cases)('$label', ({ name, enabled, create, plan }) => {
       if (source) for (const relative of Object.keys(files))
         if (fs.existsSync(path.join(login, relative))) fs.copyFileSync(path.join(login, relative), path.join(source, relative));
       if (plan.name === 'ChatGPT through OpenCode' && chatGpt) fs.copyFileSync(path.join(login, 'data', 'opencode', 'auth.json'), chatGpt);
+    }
+  }, 900_000);
+});
+
+/**
+ * No plan account needed: each new harness's CLI installs and starts in a real
+ * sandbox exactly as a turn launches it (the bootstrap, Antigravity's verified
+ * download from Google, Kimi Code through npx's cache, the relay, ACP
+ * `initialize`), and stops where it asks for a sign-in. With an empty login home
+ * both answer `session/new` with "Authentication required" (agy 1.5.20, kimi
+ * 2.8.1). A failure to fetch or run the CLI fails this instead (e.g. Daytona's
+ * Tier 1–2 network not reaching storage.googleapis.com).
+ */
+describe.each(providers)('the new harnesses start in $name up to their sign-in', ({ name, enabled, create }) => {
+  const live = liveEnabled() && enabled;
+  it.skipIf(!live).each(['antigravity', 'kimi'] as const)('%s', async (harness) => {
+    const previousHome = process.env.KARMAX_HOME;
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-live-cli-'));
+    process.env.KARMAX_HOME = home;
+    const login = path.join(home, 'config-homes', `${harness}-empty`);
+    fs.mkdirSync(login, { recursive: true, mode: 0o700 });
+    const activities: any[] = [];
+    let world: World | undefined;
+    const started = Date.now();
+    try {
+      world = await create(`live-cli-${harness}-${name.toLowerCase()}-${Date.now()}`);
+      const failure = await new AcpAdapter(harness).runTurn({
+        profile: { id: 'live', name: 'Live', provider: harness, role: 'do' },
+        world,
+        messages: [{ id: 'm', role: 'user', ts: Date.now(), text: 'Reply with DONE.' }],
+        systemPrompt: 'You are a careful assistant.',
+        role: 'do',
+        resolvedAuth: { configHome: login },
+        extraEnv: { KARMAX_TOKEN: 'live-test-token' },
+      } as any, {
+        emit() {}, emitActivity(activity: any) { activities.push(activity); }, onSession() {}, heartbeat() {}, createReviewInfo() {},
+      } as any).then(() => undefined, (error: unknown) => error as Error);
+      // The CLI the launcher resolved, run once more: the pinned version, in this sandbox.
+      const version = await world.exec('sh', ['-c', `for f in ${path.posix.join(world.handle.root, '.karmax-injection', 'agent', harness)}/*/karmax-agent-bin; `
+        + 'do "$(cat "$f")" --version; done'], {});
+      console.log(JSON.stringify({ provider: name, harness, seconds: Math.round((Date.now() - started) / 1000),
+        error: failure?.message?.slice(0, 600), version: version.stdout?.trim(), activities: activities.slice(-8).map((a) => a.title) }, null, 1));
+      expect(failure?.message).toMatch(/Authentication required|interactive login/i);
+      expect(failure?.message).not.toMatch(/could not install|does not run|no build for this machine/i);
+      expect(version.stdout).toContain(harness === 'antigravity' ? ANTIGRAVITY_VERSION : KIMI_CODE_VERSION);
+    } finally {
+      await world?.destroy().catch(() => undefined);
+      if (previousHome === undefined) delete process.env.KARMAX_HOME; else process.env.KARMAX_HOME = previousHome;
+      fs.rmSync(home, { recursive: true, force: true });
     }
   }, 900_000);
 });

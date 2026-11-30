@@ -267,6 +267,12 @@ async function main() {
     resources, checkpoints, runners, worldAccess, payments, paymentRegistry, configHomes, hostedGit } =
     await createExecutionServices({ store, client, broker, githubApp, p, deployment, provider, bootstrap: true,
       ...(separateWorker ? { coordinationDirectory: path.join(p.state, 'world-coordination') } : {}) });
+  // Kimi Code keys ran with no switch before kimi-code-login: keep them running where they exist (once).
+  // A failure leaves it unmarked, so the next boot tries again; it never stops this one.
+  try {
+    const kimiCode = await (await import('./platform/plan-switch-migration.js')).keepKimiCodeRunning({ store, broker, configHomes });
+    if (kimiCode.turnedOn) console.log(`  • Kimi Code kept on: ${kimiCode.credentials.length} existing Kimi Code credential(s) (audit: feature-flag.stage)`);
+  } catch (error) { console.error(`  • Kimi Code switch migration failed (retried at the next boot): ${(error as Error).message}`); }
   const bus = new KarmaxBus();
   // Every event this process records reaches its subscribers once committed —
   // including a manual Done's lifecycle change, which no writer emitted (#367).
