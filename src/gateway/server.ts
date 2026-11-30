@@ -6783,6 +6783,11 @@ export class Gateway {
         }
       }
       const editMatch = p.match(/^\/api\/tasks\/([^/]+)\/params$/);
+      // Its form as stored — the only read of a task that has not started.
+      if (editMatch && method === 'GET') {
+        try { return this.json(res, 200, await api.taskParams(token, editMatch[1]!)); }
+        catch (e) { return this.fail(res, e, req); }
+      }
       if (editMatch && method === 'PATCH') {
         const b = await this.body(req);
         const id = editMatch[1]!;
@@ -6815,7 +6820,9 @@ export class Gateway {
             const updated = await api.updateArmedParams(token, id, b.params ?? {}, { replace: b.replace === true, keepArmed: b.keepArmed !== false, ...attenuation });
             return this.json(res, 200, updated);
           } catch (e) {
-            return this.json(res, grantRefusal(e).code ? 403 : 400, { error: e instanceof Error ? e.message : String(e), ...grantRefusal(e) });
+            // An error that names its status keeps it (a refused disarm is a 409,
+            // a started task a 409, a missing one a 404); a grant's refusal is a 403.
+            return this.json(res, errorStatus(e, grantRefusal(e).code ? 403 : 400), { error: e instanceof Error ? e.message : String(e), ...grantRefusal(e) });
           }
         }
         // Once queued, params are frozen except the ones the workflow declares

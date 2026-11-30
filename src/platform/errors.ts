@@ -43,3 +43,13 @@ export class TaskStartedError extends Error {
   code = 'task_started';
   status = 409;
 }
+
+/**
+ * An edit of an armed task or a series would leave it nothing to stay armed
+ * on (no trigger, Repeatable off). Editing never changes whether a task is
+ * armed by accident: only `keepArmed: false` (the console's Return to draft)
+ * disarms it, so such an edit is refused, saying why (pramana#137 → #178).
+ */
+export class WouldDisarmError extends ConflictError {
+  override code = 'would_disarm';
+}

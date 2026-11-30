@@ -257,6 +257,7 @@
   "tests/e2b-workflow-live.test.ts": 0,
   "tests/e2b-world.test.ts": 0.3,
   "tests/early-access.test.ts": 0.1,
+  "tests/edit-another-task.test.ts": 0.4,
   "tests/effort.test.ts": 0,
   "tests/email.test.ts": 0.1,
   "tests/entitlements.test.ts": 16.9,
