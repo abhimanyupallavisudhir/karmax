@@ -3,10 +3,10 @@
 `Dockerfile` is the common, versioned headless browser environment. It contains
 Node 22, Google Chrome, Playwright's matching Chromium and Linux dependencies,
 the pinned Claude Code, Codex, OpenCode and Kimi Code CLIs, and pinned Chrome
-DevTools/Playwright MCP executables. (Antigravity's ~280 MB CLI is fetched by
-each sandbox at its first turn; bake it as `/opt/karmax/bin/antigravity` once
-its switch is on, especially for Daytona, whose allowlist may not reach
-`storage.googleapis.com`.) Its build fails unless a real headless browser can render and
+DevTools/Playwright MCP executables. (Antigravity's CLI, ~100 MB to download, is fetched by
+each sandbox at its first turn from `storage.googleapis.com`, which E2B and
+Daytona both reach (checked 2026-11-30); baking it as `/opt/karmax/bin/antigravity`
+only saves that download.) Its build fails unless a real headless browser can render and
 capture a screenshot. Stock/custom worlds retain the `npx` compatibility path;
 this image avoids that first-turn download.
 

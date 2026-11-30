@@ -173,16 +173,25 @@ session. tavya reads both as the provider's failure, so a plan's quota parks
 the task on its reset like Claude's and Codex's.
 
 **What going live needs, per plan.** Turn its switch on. Then:
-- *Antigravity*: the host fetches the CLI (a ~100 MB download, 280 MB unpacked) at the first sign-in or
-  model listing, each new sandbox at its first turn, from
-  `storage.googleapis.com`; Daytona Tier 1–2 may not reach it (unchecked) —
-  bake `/opt/karmax/bin/antigravity` into the template then. Its model calls
-  go to `daily-cloudcode-pa.googleapis.com` (sign-in) or the Gemini API (key).
-- *Kimi Code*: nothing (baked into `environments/browser`; the next template
-  build carries it). Its package asks for Node ≥ 22.19; sandboxes and the host
-  run 22.16, on which every test passed.
-- *Coding Plan*: nothing; a mainland China plan uses the `-cn` provider.
-- *ChatGPT through OpenCode*: nothing.
+- *Antigravity*: nothing. The host fetches the CLI (a ~100 MB download, 280
+  MB unpacked) at the first sign-in or model listing, each new sandbox at its
+  first turn, from `storage.googleapis.com`. Checked 2026-11-30 in a new E2B
+  and a new Daytona sandbox (production's Daytona account, Tier 1–2): the
+  harness installed agy 1.5.20 and started it to "Authentication required" in
+  7–10 s. From Daytona, its model hosts `daily-cloudcode-pa.googleapis.com`,
+  `oauth2.googleapis.com` and `generativelanguage.googleapis.com` (key) answer.
+- *Kimi Code*: nothing (baked into `environments/browser`; until the next
+  template build each sandbox fetches it through npx). Checked likewise:
+  kimi 2.8.1 started to "Authentication required" in ~10 s on both, and
+  `api.kimi.com` answers from Daytona. Its package asks for Node ≥ 22.19;
+  sandboxes and the host run 22.16, on which every test passed.
+- *Coding Plan*: on E2B nothing; a mainland China plan uses the `-cn`
+  provider. **Daytona Tier 1–2 blocks it**: `coding-intl.dashscope.aliyuncs.com`
+  and `coding.dashscope.aliyuncs.com` (the plan's API, models.dev) reset at the
+  TLS handshake there (2026-11-30), so its turns run only on E2B (or another
+  provider) until Daytona adds them to its allowlist (support@daytona.io).
+- *ChatGPT through OpenCode*: nothing (`chatgpt.com`, `auth.openai.com`
+  answer from Daytona).
 
 **Live tests** (`tests/plan-logins-live.test.ts`, skipped without each
 secret): `KARMAX_LIVE_ANTIGRAVITY_HOME` (a test sign-in made with file token
