@@ -144,7 +144,7 @@ describe('plan switches over HTTP', async () => {
   afterAll(async () => { await close?.(); await store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
 
   it('shows each plan’s terms on its switch, offers no switched-off sign-in, key or model, and offers them once on', async () => {
-    const flags = (await (await request('/api/settings/feature-flags')).json()).flags as any[];
+    const flags = ((await (await request('/api/settings/feature-flags')).json()) as any).flags as any[];
     expect(flags.find((flag) => flag.name === 'antigravity-login')).toMatchObject({ stage: 'off',
       terms: expect.stringMatching(/^Antigravity’s terms forbid “.+” Turning it on is the operator's decision\.$/), termsUrl: 'https://antigravity.google/terms' });
     const org = `?organizationId=${organization.id}`;
@@ -152,14 +152,14 @@ describe('plan switches over HTTP', async () => {
     const connect = (body: Record<string, unknown>) => request(`/api/accounts/connect${org}`, 'POST', { account: 'mine', ...body });
     const refused = await connect({ provider: 'antigravity' });
     expect(refused.status).toBe(400);
-    expect((await refused.json()).error).toBe('Antigravity is switched off on this installation');
+    expect(((await refused.json()) as any).error).toBe('Antigravity is switched off on this installation');
     expect((await connect({ provider: 'kimi' })).status).toBe(400);
-    const chatgpt = await (await connect({ provider: 'opencode', modelProvider: 'openai' })).json();
+    const chatgpt = await (await connect({ provider: 'opencode', modelProvider: 'openai' })).json() as any;
     // The refusal lists only the subscriptions that are offered here.
     expect(chatgpt.error).toBe('Sign-in through OpenCode is offered for GitHub Copilot; add other model vendors as an API key in Settings → Agents');
     expect((await request(`/api/accounts${org}`, 'POST', { provider: 'alibaba-coding-plan', account: 'plan2', apiKey: 'sk-sp-x' })).status).toBe(400);
     expect(connects).toEqual([]);
-    const models = (await (await request(`/api/models${org}`)).json()).providers;
+    const models = ((await (await request(`/api/models${org}`)).json()) as any).providers;
     expect(models.kimi).toEqual([]);
     expect(models.antigravity).toEqual([]);
     expect(models.opencode.some((model: any) => /^(?:kimi|alibaba-coding-plan)\//.test(model.id))).toBe(false);
@@ -170,7 +170,7 @@ describe('plan switches over HTTP', async () => {
     expect((await connect({ provider: 'opencode', modelProvider: 'openai' })).status).toBe(200);
     expect(connects).toEqual([{ provider: 'antigravity' }, { provider: 'opencode', modelProvider: 'openai' }]);
     expect((await request(`/api/accounts${org}`, 'POST', { provider: 'alibaba-coding-plan', account: 'plan2', apiKey: 'sk-sp-x' })).status).toBe(200);
-    const on = (await (await request(`/api/models${org}&refresh=1`)).json()).providers;
+    const on = ((await (await request(`/api/models${org}&refresh=1`)).json()) as any).providers;
     expect(on.antigravity.map((model: any) => model.id)).toContain('gemini-4-hydrogen');
     expect(on.kimi.map((model: any) => model.id)).toContain('kimi-for-coding');
   });

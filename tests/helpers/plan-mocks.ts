@@ -41,7 +41,7 @@ const json = (res: http.ServerResponse, status: number, value: unknown) => {
 /** Kimi Code's sign-in (device code, refresh) and its coding API. The first
  * model call that offers tavya's control tool gets a call to it; the rest a
  * plain answer. */
-export async function mockKimi(opts: { expiresIn?: number; reply?: string } = {}): Promise<MockService> {
+export async function mockKimi(opts: { expiresIn?: number; reply?: string; quota?: () => boolean } = {}): Promise<MockService> {
   let issued = 0;
   return serve((req, body, res, service) => {
     const url = req.url ?? '';
@@ -59,6 +59,8 @@ export async function mockKimi(opts: { expiresIn?: number; reply?: string } = {}
     if (url.endsWith('/chat/completions')) {
       const call = JSON.parse(body);
       service.modelCalls.push(call);
+      if (opts.quota?.()) return json(res, 429, { error: { type: 'rate_limit_reached_error',
+        message: "You've reached your usage limit for this billing cycle. Your quota will be refreshed in the next cycle." } });
       const toolResult = (call.messages ?? []).some((message: any) => message.role === 'tool');
       const offered = (call.tools ?? []).some((tool: any) => tool.function?.name === 'mcp__karmax_control__create_review_info');
       res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -82,13 +84,13 @@ export async function mockKimi(opts: { expiresIn?: number; reply?: string } = {}
 /** The Gemini API as Antigravity calls it with a Gemini API key. The first
  * model call that offers tavya's control tool gets a call to it. Antigravity
  * also asks for a title in calls of its own, which get a plain answer. */
-export async function mockGemini(opts: { reply?: string; quota?: boolean } = {}): Promise<MockService> {
+export async function mockGemini(opts: { reply?: string; quota?: () => boolean } = {}): Promise<MockService> {
   return serve((req, body, res, service) => {
     const url = req.url ?? '';
     if (!/:(stream)?[gG]enerateContent/.test(url)) return json(res, 404, { error: { code: 404, message: 'not found' } });
     const call = JSON.parse(body || '{}');
     service.modelCalls.push(call);
-    if (opts.quota) return json(res, 429, { error: { code: 429, status: 'RESOURCE_EXHAUSTED',
+    if (opts.quota?.()) return json(res, 429, { error: { code: 429, status: 'RESOURCE_EXHAUSTED',
       message: 'You exceeded your current quota, please check your plan and billing details.' } });
     const declarations = (call.tools ?? []).flatMap((tool: any) => tool.functionDeclarations ?? []);
     const control = declarations.find((fn: any) => fn.name === 'mcp_karmax_control_create_review_info');

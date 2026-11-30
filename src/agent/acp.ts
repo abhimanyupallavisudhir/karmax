@@ -49,6 +49,7 @@ import { isRemoteAgentWorld, remoteAgentEnv, spawnRemoteAgentProcess, turnAgent,
 import { exportRemoteAcpSession, multiplexAcpChannel, prepareRemoteAcpTurn, remoteAcpSupported, type RemoteAcpTurn } from './remote-acp.js';
 import { worldWorkingDirectory } from '../world/types.js';
 import type { AdapterTurn, AgentAdapter, PlatformToolContext, TurnInput } from './types.js';
+import type { World } from '../world/types.js';
 import { runChatCompletionsTurn } from './computerless.js';
 import { ClaudeAdapter } from './claude.js';
 import { BRAND } from '../domain/brand.js';
@@ -115,6 +116,43 @@ export function acpAuthentication(provider: AcpProvider, authMethods: AuthMethod
   }
   if (!authMethods?.length) return undefined;
   return selectAcpAuthMethod(authMethods, env, hasConfigHome) ?? null;
+}
+
+/** Antigravity's own report of a failed model call, e.g. `⚠ agent executor
+ * error: generating and executing: Error 429, Message: You exceeded your
+ * current quota…` (agy 1.5.20): the error, without its prefix. */
+export function antigravityExecutorError(text: string | undefined): string | undefined {
+  const match = /^\s*⚠\s*(?:agent executor error|failed to construct executor):\s*([\s\S]+?)\s*$/.exec(text ?? '');
+  return match?.[1];
+}
+
+/** The last `turn.ended` record of a Kimi Code session (`agents/main/wire.jsonl`). */
+async function kimiLastTurnRecord(world: { exec: World['exec'] } | undefined, home: string | undefined, session: string | undefined): Promise<string | undefined> {
+  if (!home || !session || !/^[A-Za-z0-9_-]{1,128}$/.test(session)) return undefined;
+  if (world) {
+    const read = await world.exec('sh', ['-c', `f=$(ls ${JSON.stringify(home)}/sessions/*/${session}/agents/main/wire.jsonl 2>/dev/null | head -n 1); `
+      + `[ -n "$f" ] && tail -c 262144 "$f" | grep '"type":"turn.ended"' | tail -n 1`], { timeoutMs: 30_000 });
+    return read.stdout.trim() || undefined;
+  }
+  let workspaces: string[] = [];
+  try { workspaces = fs.readdirSync(path.join(home, 'sessions')); } catch { return undefined; }
+  for (const workspace of workspaces) {
+    const file = path.join(home, 'sessions', workspace, session, 'agents', 'main', 'wire.jsonl');
+    if (!fs.existsSync(file)) continue;
+    return fs.readFileSync(file, 'utf8').trim().split('\n').filter((line) => line.includes('"type":"turn.ended"')).at(-1);
+  }
+  return undefined;
+}
+
+/** A failed turn as Kimi Code records it: `{ type: 'turn.ended', reason:
+ * 'failed', error: { code, message, details: { statusCode } } }`. */
+export function kimiTurnError(record: string | undefined): string | undefined {
+  try {
+    const ended = JSON.parse(record ?? '') as { type?: string; reason?: string; error?: { code?: string; message?: string; details?: { statusCode?: number } } };
+    if (ended.type !== 'turn.ended' || ended.reason !== 'failed') return undefined;
+    const status = ended.error?.details?.statusCode;
+    return `${ended.error?.message ?? 'the model call failed'} (${[ended.error?.code, status ? `HTTP ${status}` : undefined].filter(Boolean).join(', ') || 'Kimi Code'})`;
+  } catch { return undefined; }
 }
 
 function appendTerminalOutput(terminal: AcpTerminal, chunk: Buffer): void {
@@ -969,10 +1007,22 @@ export class AcpAdapter implements AgentAdapter {
       if (response.stopReason !== 'end_turn') {
         throw new Error(`${this.provider} ACP turn did not complete successfully (${response.stopReason})`);
       }
+      // Antigravity (1.5.20) ends a turn whose model call failed — a quota, a
+      // refused sign-in — as if it had finished, saying so only in a last
+      // message of its own form. That is the provider's failure: tag it so a
+      // quota parks the task on its reset instead of passing for work done.
+      const output = finalText();
+      const executorError = this.provider === 'antigravity' ? antigravityExecutorError(messages.at(-1))
+        // Kimi Code (2.8.1) answers a turn whose model call failed with a plain
+        // end_turn and no text over ACP; its own session record says why.
+        : this.provider === 'kimi' ? kimiTurnError(await kimiLastTurnRecord(remote ? runtimeWorld : undefined,
+          remote ? remoteTurn!.home.absolute : spec.env.KIMI_CODE_HOME, sessionId).catch(() => undefined))
+        : undefined;
+      if (executorError) throw new ProviderStreamError(executorError);
       return {
         termination: { kind: 'success', status: response.stopReason },
         session: sessionId,
-        output: finalText(),
+        output,
         delivered,
       };
     } catch (error) {

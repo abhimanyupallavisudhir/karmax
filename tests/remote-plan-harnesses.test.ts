@@ -17,6 +17,7 @@ import { googleSignIn, opensslAvailable } from './helpers/google-signin.js';
 import { ConfigHomeManager } from '../src/autonomy/config-homes.js';
 import { LoginManager } from '../src/autonomy/login.js';
 import { ensureAntigravityLoginFresh } from '../src/agent/antigravity-logins.js';
+import { classifyProviderTurnError, SandboxProviderFailure } from '../src/agent/limits.js';
 import { ANTIGRAVITY_TOKEN_FILE } from '../src/agent/provider-registry.js';
 
 /**
@@ -79,7 +80,8 @@ async function turn(world: World, provider: 'kimi' | 'antigravity', opts: { sess
 
 describe('remote Kimi Code (the Kimi Code plan’s own CLI)', () => {
   let kimi: MockService;
-  beforeAll(async () => { kimi = await mockKimi(); });
+  let exhausted = false;
+  beforeAll(async () => { kimi = await mockKimi({ quota: () => exhausted }); });
   afterAll(async () => { await kimi.close(); });
 
   /** A Kimi Code login, signed in by Kimi Code itself against the stand-in. */
@@ -162,6 +164,20 @@ describe('remote Kimi Code (the Kimi Code plan’s own CLI)', () => {
     expect(validAcpExport(fs.readFileSync(hostAcpSessionFile('kimi', forked.session)), forked.session, 'kimi')).toBe(true);
   }, 240_000);
 
+  it('parks on the plan’s usage limit: the provider’s failure, classified as quota', async () => {
+    setup();
+    kimiPackage();
+    process.env.KARMAX_KIMI_BASE_URL = `${kimi.url}/coding/v1`;
+    // Kimi Code's own retries of a refused call (minutes of backoff) are not under test.
+    process.env.KIMI_LOOP_MAX_ATTEMPTS_PER_STEP = '1';
+    exhausted = true;
+    try {
+      const error: any = await turn(sandbox('quota'), 'kimi', { resolvedAuth: { apiKey: 'sk-kimi-plan-key' }, model: 'kimi-for-coding' }).catch((caught) => caught);
+      expect(error).toBeInstanceOf(SandboxProviderFailure);
+      expect(classifyProviderTurnError(error.failure, 'kimi').classification).toMatchObject({ limited: true, kind: 'quota' });
+    } finally { exhausted = false; }
+  }, 120_000);
+
   it('runs on a Kimi Code plan key through its documented KIMI_MODEL_* channel', async () => {
     setup();
     kimiPackage();
@@ -175,9 +191,10 @@ describe('remote Kimi Code (the Kimi Code plan’s own CLI)', () => {
 describe('remote Antigravity (Google’s agy CLI)', () => {
   let gemini: MockService;
   let agy: string | undefined;
+  let exhausted = false;
   const cache = path.join(os.homedir(), '.cache', 'karmax-tests');
   beforeAll(async () => {
-    gemini = await mockGemini();
+    gemini = await mockGemini({ quota: () => exhausted });
     // Google's pinned build (100 MB, sha512-checked), fetched once per machine.
     agy = await ensureAntigravityCli({ home: cache });
   }, 300_000);
@@ -220,6 +237,18 @@ describe('remote Antigravity (Google’s agy CLI)', () => {
     expect(forked.session).not.toBe(session);
     expect(activities.map((activity) => activity.id)).toContain('acp-session-fork-replay');
   }, 240_000);
+
+  it('parks on the plan’s quota, which Antigravity reports as a message of its own', async () => {
+    setup();
+    Object.assign(process.env, { GOOGLE_GEMINI_BASE_URL: gemini.url, AGY_CLI_MODEL_API_MAX_RETRIES: '0' });
+    exhausted = true;
+    try {
+      const error = await turn(preinstall(sandbox('quota')), 'antigravity', { resolvedAuth: { apiKey: 'gemini-test-key' } }).catch((caught) => caught);
+      expect(error).toBeInstanceOf(SandboxProviderFailure);
+      expect(error.message).toMatch(/429/);
+      expect(classifyProviderTurnError(error.failure, 'antigravity').classification).toMatchObject({ limited: true, kind: 'quota' });
+    } finally { exhausted = false; }
+  }, 120_000);
 
   it.skipIf(!opensslAvailable())('signs in with Antigravity’s own terminal sign-in, renews with Antigravity itself, and gives a sandbox the access token only', async () => {
     setup();

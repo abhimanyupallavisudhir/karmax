@@ -419,8 +419,8 @@ export async function acpModels(
       if (auth) await agent.request(methods.agent.authenticate, { methodId: auth.id });
       const created = await agent.request(methods.agent.session.new, { cwd: scratch, mcpServers: [] });
       const sessions = (init.agentCapabilities?.sessionCapabilities ?? {}) as Record<string, unknown>;
-      const done = sessions.delete ? agent.request('session/delete' as any, { sessionId: created.sessionId } as any)
-        : sessions.close ? agent.request(methods.agent.session.close as any, { sessionId: created.sessionId } as any) : undefined;
+      const done = sessions.delete ? agent.request(methods.agent.session.delete, { sessionId: created.sessionId })
+        : sessions.close ? agent.request(methods.agent.session.close, { sessionId: created.sessionId }) : undefined;
       await Promise.resolve(done).catch(() => undefined);
       const options = created.configOptions ?? [];
       const modelOption = options.find((o) => o.category === 'model' || o.id === 'model');
