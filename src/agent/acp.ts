@@ -42,7 +42,7 @@ import { collectAcpImageBlocks } from './images.js';
 import { activityDetail, toolActivityDetail } from './activity.js';
 import { createCustodyEnv, registerAgent, unregisterAgent, killAgent } from './custody.js';
 import { PLATFORM_TOOL_SCHEMAS, platformToolHandlers } from './tools.js';
-import { CONTROL_SERVER_NAME, CONTROL_SOCKET_ENV, CONTROL_TOKEN_ENV, controlMcpServerSpec, remoteControlBridge,
+import { CONTROL_SERVER_NAME, CONTROL_SOCKET_ENV, CONTROL_TOKEN_ENV, CONTROL_TOOLS_ENV, controlMcpServerSpec, remoteControlBridge,
   startControlBridge, type ControlBridge, type RemoteControlBridge } from './control-bridge.js';
 import { trackProcess } from '../util/processes.js';
 import { isRemoteAgentWorld, remoteAgentEnv, spawnRemoteAgentProcess, turnAgent, type RemoteSpawnedProcess } from './remote-process.js';
@@ -359,7 +359,8 @@ function mcpServers(input: TurnInput, control?: ControlBridge, remote?: { turn: 
         name: CONTROL_SERVER_NAME,
         command: remote.turn.control.command,
         args: remote.turn.control.args,
-        env: [{ name: CONTROL_SOCKET_ENV, value: remote.turn.relay.socket }, { name: CONTROL_TOKEN_ENV, value: remote.bridge.token }],
+        env: [{ name: CONTROL_SOCKET_ENV, value: remote.turn.relay.socket }, { name: CONTROL_TOKEN_ENV, value: remote.bridge.token },
+          ...(remote.turn.control.toolsFile ? [{ name: CONTROL_TOOLS_ENV, value: remote.turn.control.toolsFile }] : [])],
       }] : []),
       ...(input.agentMcp ?? []).map((s) => ({ name: s.name, command: s.command, args: s.args ?? [],
         env: Object.entries(s.env ?? {}).map(([name, value]) => ({ name, value })) })),
@@ -589,8 +590,14 @@ export class AcpAdapter implements AgentAdapter {
         // lapse here, under the login's lease (opencode-logins.ts).
         if (localHome && this.provider === 'opencode') await renewOpenCodeLogin(localHome, ctx);
         if (localHome && (this.provider === 'kimi' || this.provider === 'antigravity')) await renewHarnessLogin(this.provider, localHome, ctx);
+        // Turn-local controls, served for exactly this turn and torn down in
+        // `finally` below — they must never outlive the activity whose result
+        // they mutate (control-bridge.ts). In a sandbox they also carry the
+        // durable platform tools, as remote Claude and Codex do. Their list
+        // goes with the turn's files, so the harness sees them at once.
+        remoteBridge = remoteControlBridge(handlers, PLATFORM_TOOL_SCHEMAS);
         remoteTurn = await prepareRemoteAcpTurn(runtimeWorld, { provider: this.provider, localHome, session: input.session,
-          systemPrompt: input.systemPrompt });
+          systemPrompt: input.systemPrompt, ...(remoteBridge ? { controlTools: remoteBridge.tools } : {}) });
         systemPrompt = `{file:${remoteTurn.promptFile}}`;
       } else if (this.provider === 'opencode' && Buffer.byteLength(input.systemPrompt) > INLINE_PROMPT_BYTES) {
         promptDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'kx-acp-prompt-'));
@@ -609,12 +616,8 @@ export class AcpAdapter implements AgentAdapter {
         config.plugin = [...(config.plugin ?? []), workPlugin];
         spec.env.OPENCODE_CONFIG_CONTENT = JSON.stringify(config);
       }
-      // Turn-local controls, served for exactly this turn and torn down in
-      // `finally` below — they must never outlive the activity whose result
-      // they mutate (control-bridge.ts). In a sandbox they also carry the
-      // durable platform tools, as remote Claude and Codex do.
-      if (remote) remoteBridge = remoteControlBridge(handlers, PLATFORM_TOOL_SCHEMAS);
-      else control = await startControlBridge(handlers);
+      // Turn-local controls for a local harness (a sandbox's are made above).
+      if (!remote) control = await startControlBridge(handlers);
     } catch (error) {
       await release();
       throw error;

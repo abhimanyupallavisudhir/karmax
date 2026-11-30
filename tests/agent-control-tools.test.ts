@@ -12,6 +12,8 @@ import { CodexAdapter, RESPONSES_API_TOOLS, codexDynamicTools, ensureLocalCodexS
 import {
   CONTROL_SERVER_NAME,
   CONTROL_TOKEN_ENV,
+  CONTROL_TOOLS_ENV,
+  controlMcpEntry,
   controlMcpServerSpec,
   startControlBridge,
   type ControlBridge,
@@ -155,6 +157,36 @@ describe('control bridge (codex exec / ACP transport)', () => {
     expect(bridge.tools.map((t) => t.name)).toContain('signal_completion');
     expect(bridge.tools.map((t) => t.name)).not.toContain('confirm_decision');
     expect(await bridgeToolNames(bridge)).not.toContain('confirm_decision');
+  });
+
+  // A harness waits only seconds for an MCP server's tools, then starts the turn
+  // without them (Antigravity: about 5). In a sandbox the list came from the
+  // activity through the relay, and on a busy CI runner the Antigravity turn ran
+  // with none of tavya's tools (2026-11-30). The turn's list now travels with its
+  // files; only calls make the round trip.
+  it('lists a sandbox turn’s tools from its seeded file, even while the activity has not answered', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kx-seeded-'));
+    const silent = net.createServer(() => {}); // accepts, never answers
+    const socket = path.join(dir, 's.sock');
+    await new Promise<void>((resolve) => silent.listen(socket, resolve));
+    const tools = PLATFORM_TOOL_SCHEMAS.filter((tool) => SDK_CONTROL_TOOL_NAMES.has(tool.name));
+    fs.writeFileSync(path.join(dir, 'tools.json'), JSON.stringify(tools));
+    const spec = controlMcpServerSpec({ entry: controlMcpEntry(), socketPath: socket, token: 'a'.repeat(64) } as ControlBridge);
+    const client = new Client({ name: 'test', version: '1.0.0' });
+    await client.connect(new StdioClientTransport({ command: spec.command, args: spec.args,
+      env: { ...spec.env, [CONTROL_TOOLS_ENV]: path.join(dir, 'tools.json') } }));
+    try {
+      const started = Date.now();
+      const listed = await client.listTools(undefined, { timeout: 3_000 });
+      expect(Date.now() - started).toBeLessThan(3_000);
+      expect(listed.tools.map((tool) => tool.name).sort()).toEqual(tools.map((tool) => tool.name).sort());
+      const actions: any = listed.tools.find((t) => t.name === 'create_review_info')!.inputSchema.properties!.actions;
+      expect(actions.items.properties.kind.enum).toEqual(['run', 'open']);
+    } finally {
+      await client.close();
+      silent.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('does not outlive the turn: close() drops the socket and its directory', async () => {

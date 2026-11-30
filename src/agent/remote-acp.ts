@@ -11,6 +11,7 @@ import { karmaxHome } from '../config/paths.js';
 import { BRAND } from '../domain/brand.js';
 import { atomicPrivateWrite } from './codex-history-files.js';
 import type { ControlFrame } from './control-bridge.js';
+import type { ToolSchema } from './tools.js';
 import { acpSessionDigestFile, installMemoryGuard, isControlPlaneAuth, prepareRemoteAcpHome, remoteAcpHomeRelative,
   remoteAuthProjection, validAcpSessionId, type RemoteAcpHome } from './remote-process.js';
 import { fileSessions, sandboxLoginFiles, sessionFiles, validSessionFilesExport } from './acp-harnesses.js';
@@ -112,7 +113,9 @@ export interface RemoteAcpTurn {
   home: RemoteAcpHome;
   /** Absolute sandbox paths. */
   relay: { script: string; socket: string };
-  control: { command: string; args: string[] };
+  /** The control MCP child; `toolsFile` is the turn's tool list it answers
+   * `tools/list` from (`CONTROL_TOOLS_ENV`), when the turn has control tools. */
+  control: { command: string; args: string[]; toolsFile?: string };
   /** The system prompt, as a file OpenCode reads (`{file:…}` in its config):
    * an environment variable is capped at 128 KiB by Linux, and a prompt is
    * routinely larger. */
@@ -127,7 +130,7 @@ export interface RemoteAcpTurn {
  * the relay and control child, the system prompt and, when the sandbox lacks
  * it, the session the turn resumes or forks. */
 export async function prepareRemoteAcpTurn(world: World, opts: { provider: Provider; localHome?: string; session?: string;
-  systemPrompt: string; onStartupStep?: (step: string) => Promise<void> | void }): Promise<RemoteAcpTurn> {
+  systemPrompt: string; controlTools?: ToolSchema[]; onStartupStep?: (step: string) => Promise<void> | void }): Promise<RemoteAcpTurn> {
   if (!world.writeFileBuffer) throw new Error('remote world cannot receive agent files');
   const write = world.writeFileBuffer.bind(world);
   await opts.onStartupStep?.('prepare-runtime');
@@ -142,6 +145,7 @@ export async function prepareRemoteAcpTurn(world: World, opts: { provider: Provi
     { relative: relayRelative, content: relaySource() },
     { relative: controlRelative, content: controlSource() },
     { relative: `${turnRelative}/system-prompt.md`, content: Buffer.from(opts.systemPrompt) },
+    ...(opts.controlTools ? [{ relative: `${turnRelative}/control-tools.json`, content: Buffer.from(JSON.stringify(opts.controlTools)) }] : []),
     ...(fileSessions(opts.provider) ? [{ relative: SESSION_FILES_SCRIPT, content: sessionFilesSource() }] : []),
     ...(opts.localHome ? opts.provider === 'opencode' ? openCodeConfigFiles(opts.localHome) : sandboxLoginFiles(opts.provider, opts.localHome) : []).map((file) => ({
       relative: `${relative}/${file.relative}`,
@@ -176,7 +180,8 @@ export async function prepareRemoteAcpTurn(world: World, opts: { provider: Provi
       // Short and outside the world: a unix socket path is capped near 108 bytes.
       socket: `/tmp/kx-ctl-${crypto.randomBytes(8).toString('hex')}.sock`,
     },
-    control: { command: node, args: [path.posix.join(world.handle.root, controlRelative)] },
+    control: { command: node, args: [path.posix.join(world.handle.root, controlRelative)],
+      ...(opts.controlTools ? { toolsFile: path.posix.join(world.handle.root, turnRelative, 'control-tools.json') } : {}) },
     promptFile,
     ...(prelude ? { prelude } : {}),
     async cleanup() {
