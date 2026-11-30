@@ -35,6 +35,7 @@ import { karmaxHome } from '../config/paths.js';
 import { ensureAntigravityCli, localProviderCli } from './provider-cli.js';
 import { ensureKimiLoginFresh, staleKimiTokens } from './kimi-logins.js';
 import { fileSessions } from './acp-harnesses.js';
+import { antigravityTokenStale, ensureAntigravityLoginFresh } from './antigravity-logins.js';
 import { withTimeout } from '../util/timeout.js';
 import { messagesToDeliver, conversationToPromptText } from './history.js';
 import { collectAcpImageBlocks } from './images.js';
@@ -428,18 +429,23 @@ function textOf(block: ContentBlock): string {
   return block.type === 'text' ? block.text : '';
 }
 
-/** Renew a Kimi Code login's lapsing token before a remote turn, with Kimi
- * Code itself, under the login's lease (kimi-logins.ts). */
-async function renewKimiLogin(configHome: string, ctx: PlatformToolContext): Promise<void> {
+/** Renew a Kimi Code or Antigravity login's lapsing token before a remote
+ * turn, with the vendor's own CLI, under the login's lease (kimi-logins.ts,
+ * antigravity-logins.ts). The sandbox gets the access token only. */
+async function renewHarnessLogin(provider: 'kimi' | 'antigravity', configHome: string, ctx: PlatformToolContext): Promise<void> {
+  const name = provider === 'kimi' ? 'Kimi Code' : 'Antigravity';
+  const id = `${provider}-credential-preflight`;
   let started = false;
+  const onRefresh = () => {
+    started = true;
+    ctx.emitActivity({ id, kind: 'status', phase: 'started', title: `Renewing the ${name} sign-in` });
+  };
   try {
-    const renewed = await ensureKimiLoginFresh({ configHome, onRefresh: () => {
-      started = true;
-      ctx.emitActivity({ id: 'kimi-credential-preflight', kind: 'status', phase: 'started', title: 'Renewing the Kimi Code sign-in' });
-    } });
-    if (renewed) ctx.emitActivity({ id: 'kimi-credential-preflight', kind: 'status', phase: 'completed', title: 'Kimi Code sign-in renewed' });
+    const renewed = provider === 'kimi' ? await ensureKimiLoginFresh({ configHome, onRefresh })
+      : await ensureAntigravityLoginFresh({ configHome, onRefresh });
+    if (renewed) ctx.emitActivity({ id, kind: 'status', phase: 'completed', title: `${name} sign-in renewed` });
   } catch (error) {
-    if (started) ctx.emitActivity({ id: 'kimi-credential-preflight', kind: 'status', phase: 'failed', title: 'Could not renew the Kimi Code sign-in',
+    if (started) ctx.emitActivity({ id, kind: 'status', phase: 'failed', title: `Could not renew the ${name} sign-in`,
       ...(activityDetail(error instanceof Error ? error.message : error) ? { detail: activityDetail(error instanceof Error ? error.message : error) } : {}) });
     throw error;
   }
@@ -450,6 +456,7 @@ async function renewKimiLogin(configHome: string, ctx: PlatformToolContext): Pro
 function loginLapsing(provider: AcpProvider, home: string, marginMs: number): boolean {
   if (provider === 'opencode') return staleOpenCodeEntries(home, Date.now(), marginMs).some((vendor) => !!openCodeRefresher(vendor));
   if (provider === 'kimi') return staleKimiTokens(home, Date.now(), marginMs).length > 0;
+  if (provider === 'antigravity') return antigravityTokenStale(home, Date.now(), marginMs);
   return false;
 }
 
@@ -539,7 +546,7 @@ export class AcpAdapter implements AgentAdapter {
         // The sandbox gets the login's access tokens only: renew any about to
         // lapse here, under the login's lease (opencode-logins.ts).
         if (localHome && this.provider === 'opencode') await renewOpenCodeLogin(localHome, ctx);
-        if (localHome && this.provider === 'kimi') await renewKimiLogin(localHome, ctx);
+        if (localHome && (this.provider === 'kimi' || this.provider === 'antigravity')) await renewHarnessLogin(this.provider, localHome, ctx);
         remoteTurn = await prepareRemoteAcpTurn(runtimeWorld, { provider: this.provider, localHome, session: input.session,
           systemPrompt: input.systemPrompt });
         systemPrompt = `{file:${remoteTurn.promptFile}}`;

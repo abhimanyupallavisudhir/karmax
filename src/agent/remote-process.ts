@@ -26,6 +26,7 @@ import { acpHomeEnv, isAcpProvider } from './provider-registry.js';
 import { bearerRefresh } from './opencode-logins.js';
 import { ANTIGRAVITY_BUILDS, ANTIGRAVITY_VERSION, KIMI_CODE_PACKAGE, OPENCODE_PACKAGE as PINNED_OPENCODE_PACKAGE } from './acp-packages.js';
 import { isKimiCredential, kimiSandboxCredential } from './acp-harnesses.js';
+import { antigravitySandboxCredential } from './antigravity-logins.js';
 import { ANTIGRAVITY_TOKEN_FILE } from './provider-registry.js';
 
 // CheckpointService already excludes this injection surface. Keep it under the
@@ -914,6 +915,7 @@ export function isControlPlaneAuth(provider: Provider, relative: string): boolea
  * callback, so its refresh token is removed completely. */
 export function remoteAuthProjection(provider: Provider, relative: string, content: Buffer): Buffer {
   if (provider === 'kimi' && isControlPlaneAuth(provider, relative)) return kimiSandboxCredential(content);
+  if (provider === 'antigravity' && isControlPlaneAuth(provider, relative)) return antigravitySandboxCredential(content);
   try {
     const parsed = JSON.parse(content.toString('utf8'));
     if (provider === 'codex' && isControlPlaneAuth(provider, relative)) {

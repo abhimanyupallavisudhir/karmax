@@ -13,6 +13,11 @@ import type { World } from '../src/world/types.js';
 import { offlineNpmRegistry } from './helpers/offline-npm.js';
 import { sandboxWorld } from './helpers/sandbox-world.js';
 import { mockGemini, mockKimi, userTexts, type MockService } from './helpers/plan-mocks.js';
+import { googleSignIn, opensslAvailable } from './helpers/google-signin.js';
+import { ConfigHomeManager } from '../src/autonomy/config-homes.js';
+import { LoginManager } from '../src/autonomy/login.js';
+import { ensureAntigravityLoginFresh } from '../src/agent/antigravity-logins.js';
+import { ANTIGRAVITY_TOKEN_FILE } from '../src/agent/provider-registry.js';
 
 /**
  * Kimi Code and Antigravity in a cloud sandbox, end to end and offline: the
@@ -214,5 +219,48 @@ describe('remote Antigravity (Google’s agy CLI)', () => {
     expect(forked.result.termination).toEqual({ kind: 'success', status: 'end_turn' });
     expect(forked.session).not.toBe(session);
     expect(activities.map((activity) => activity.id)).toContain('acp-session-fork-replay');
+  }, 240_000);
+
+  it.skipIf(!opensslAvailable())('signs in with Antigravity’s own terminal sign-in, renews with Antigravity itself, and gives a sandbox the access token only', async () => {
+    setup();
+    const google = await googleSignIn();
+    try {
+      Object.assign(process.env, google.env, { KARMAX_ANTIGRAVITY_CMD: agy });
+      const homes = new ConfigHomeManager(path.join(dir, 'config-homes'));
+      const login = new LoginManager(homes);
+      // The sign-in tavya shows: Google's URL, then a code to paste back.
+      const started = await login.connect('antigravity', 'personal');
+      expect(started).toMatchObject({ status: 'awaiting_oauth', requiresCode: true });
+      expect(started.loginUrl).toMatch(/^https:\/\/accounts\.google\.com\/o\/oauth2\/auth\?/);
+      const state = new URL(started.loginUrl!).searchParams.get('state');
+      const done = await login.submitAuthorizationCode('antigravity', 'personal', `https://antigravity.google/oauth-callback?code=test-code&state=${state}`);
+      expect(done.status).toBe('logged_in');
+      const home = started.configHome;
+      const token = () => JSON.parse(fs.readFileSync(path.join(home, ANTIGRAVITY_TOKEN_FILE), 'utf8'));
+      // In a file of the home, not an OS keyring.
+      expect(token()).toMatchObject({ token: { access_token: 'ya29.test-access-1', refresh_token: '1//test-refresh' }, auth_method: 'consumer' });
+      expect(google.requests.filter((request) => request.grant).map((request) => request.grant)).toEqual(['authorization_code']);
+
+      // Ten minutes left: the host has Antigravity renew it (its own client, its own request).
+      fs.writeFileSync(path.join(home, ANTIGRAVITY_TOKEN_FILE), JSON.stringify({ ...token(),
+        token: { ...token().token, expiry: new Date(Date.now() + 10 * 60_000).toISOString() } }));
+      expect(await ensureAntigravityLoginFresh({ configHome: home })).toBe(true);
+      expect(google.requests.filter((request) => request.grant).map((request) => request.grant)).toEqual(['authorization_code', 'refresh_token']);
+      expect(token().token).toMatchObject({ access_token: 'ya29.test-access-2', refresh_token: '1//test-refresh' });
+      expect(Date.parse(token().token.expiry)).toBeGreaterThan(Date.now() + 50 * 60_000);
+      expect(await ensureAntigravityLoginFresh({ configHome: home })).toBe(false);
+
+      // A turn on the login: the sandbox holds the access token alone, and
+      // Antigravity there signs its requests with it and asks for no other.
+      const world = preinstall(sandbox('login'));
+      const seen = google.requests.length;
+      await turn(world, 'antigravity', { resolvedAuth: { configHome: home }, text: 'plan prompt' }).catch(() => undefined);
+      const sandboxToken = JSON.parse(fs.readFileSync(path.join(world.handle.root, remoteAcpHomeRelative('antigravity', home), ANTIGRAVITY_TOKEN_FILE), 'utf8'));
+      expect(sandboxToken.token.access_token).toBe('ya29.test-access-2');
+      expect(sandboxToken.token).not.toHaveProperty('refresh_token');
+      const during = google.requests.slice(seen);
+      expect(during.some((request) => request.bearer === 'ya29.test-access-2')).toBe(true);
+      expect(during.filter((request) => request.grant)).toEqual([]);
+    } finally { await google.close(); }
   }, 240_000);
 });
