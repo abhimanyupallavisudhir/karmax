@@ -1365,13 +1365,27 @@ const NODES = [
 ];
 
 // Harness → model choices for the model field (free text also allowed).
-// `mock` is a hermetic test adapter, not a user-selectable agent; Kimi Code and
-// Grok Build are not admitted by the server, so their models run through OpenCode.
-const AGENT_PROVIDERS = ['claude', 'codex', 'opencode'];
+// `mock` is a hermetic test adapter, not a user-selectable agent; Grok Build is
+// not admitted by the server, so its models run through OpenCode. Kimi Code and
+// Antigravity are offered only where their plans' switches are on (PLAN_FLAGS).
+const AGENT_PROVIDERS = ['claude', 'codex', 'opencode', 'kimi', 'antigravity'];
+// Plans the operator turns on one by one (server: feature-flags.ts, planFlag):
+// a harness, an API-key vendor, or a subscription signed in through OpenCode.
+const PLAN_FLAGS = {
+  harness: { kimi: 'kimi-code-login', antigravity: 'antigravity-login' },
+  key: { kimi: 'kimi-code-login', 'alibaba-coding-plan': 'qwen-coding-plan', 'alibaba-coding-plan-cn': 'qwen-coding-plan' },
+  opencode: { xai: 'supergrok-login', openai: 'chatgpt-opencode-login' },
+};
+const featureOn = (flag, organizationId = S.organizationId) => !flag || (organizationById(organizationId)?.features || []).includes(flag);
+/** The harnesses this organization may pick. */
+const offeredHarnesses = () => AGENT_PROVIDERS.filter((provider) => featureOn(PLAN_FLAGS.harness[provider]));
 const MODELS = {
   claude: ['default', 'opus[1m]', { id: 'claude-opus-5-5', displayName: 'Opus 5.5' }, { id: 'claude-fable-5-2', displayName: 'Fable 5.2' }, { id: 'claude-fable-5-1', displayName: 'Fable 5.1' }, { id: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5' }, { id: 'claude-haiku-5-5', displayName: 'Haiku 5.5' }, 'sonnet', 'haiku'],
   codex: ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini'],
   opencode: ['kimi/k3', 'kimi/kimi-for-coding', 'openai/gpt-5.5', 'anthropic/claude-sonnet-5', 'google/gemini-3-pro', 'xai/grok-code-fast-1'],
+  kimi: [{ id: 'kimi-for-coding', displayName: 'Kimi for coding' }],
+  antigravity: [{ id: 'gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen' }, { id: 'gemini-4-carbon', displayName: 'Gemini 4 Carbon' },
+    { id: 'gemini-4-neon', displayName: 'Gemini 4 Neon' }, { id: 'gemini-3.8-flash', displayName: 'Gemini 3.8 Flash' }],
 };
 const agentProviderChoice = (provider) => AGENT_PROVIDERS.includes(provider) ? provider : AGENT_PROVIDERS[0];
 function modelOptions(provider) {
@@ -1427,7 +1441,7 @@ function inferHarness(model) {
   if (m.includes('/')) return 'opencode';
   if (/^(?:claude-|opus|sonnet|haiku|fable|mythos|default$)/.test(m)) return 'claude';
   if (/^(?:gpt-|o\d|codex)/.test(m)) return 'codex';
-  return AGENT_PROVIDERS.find((provider) => modelOptions(provider).some((option) => modelIdOf(option) === model)) || '';
+  return offeredHarnesses().find((provider) => modelOptions(provider).some((option) => modelIdOf(option) === model)) || '';
 }
 function parseModelRef(text, fallbackProvider) {
   const parts = String(text || '').trim().split(':').map((part) => part.trim());
@@ -1442,7 +1456,7 @@ function parseModelRef(text, fallbackProvider) {
 const formatModelRef = (spec) => [spec?.provider, spec?.model, spec?.effort].filter(Boolean).join(':');
 const modelRefKey = (spec) => `${spec.provider}:${spec.model || ''}:${spec.effort || ''}`;
 // Harnesses by their product names (the stored key stays lowercase).
-const HARNESS_LABELS = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode' };
+const HARNESS_LABELS = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', kimi: 'Kimi Code', antigravity: 'Antigravity' };
 const harnessLabel = (provider) => HARNESS_LABELS[provider] || provider;
 function modelLabel(provider, model) {
   if (!model) return 'Default model';
@@ -1496,7 +1510,8 @@ function modelFrecency(now = Date.now()) {
 function modelPickerRows(now = Date.now()) {
   const scores = modelFrecency(now);
   const rows = [];
-  for (const provider of AGENT_PROVIDERS) {
+  const harnesses = offeredHarnesses();
+  for (const provider of harnesses) {
     for (const option of modelOptions(provider)) {
       const model = modelIdOf(option);
       if (!model || rows.some((row) => row.provider === provider && row.model === model)) continue;
@@ -1518,7 +1533,7 @@ function modelPickerRows(now = Date.now()) {
     const provider = key.slice(0, key.indexOf(':'));
     const model = key.slice(key.indexOf(':') + 1, key.lastIndexOf(':'));
     const effort = key.slice(key.lastIndexOf(':') + 1);
-    if (!AGENT_PROVIDERS.includes(provider) || !model) continue;
+    if (!harnesses.includes(provider) || !model) continue;
     const row = rows.find((candidate) => candidate.provider === provider && candidate.model === model);
     if (row?.typed) {
       row.score += score;
@@ -4815,21 +4830,23 @@ function toolsDidNotStart(text) {
 function storageFull(text) { return /storage quota exceeded|organization's storage is full/i.test(String(text || '')); }
 // Where a model login or key is added, with its provider already chosen
 // (Settings → Agents → Add an account; applyAddAccountHint reads `add`).
-// Subscriptions people sign in to: Claude Code and Codex natively, the rest
-// through OpenCode (by the vendor OpenCode files them under; the server's
-// OPENCODE_SUBSCRIPTIONS). SuperGrok waits for its Early-access flag.
-const OPENCODE_LOGINS = { 'github-copilot': 'GitHub Copilot', xai: 'SuperGrok' };
-const OPENCODE_LOGIN_FLAGS = { xai: 'supergrok-login' };
+// Subscriptions people sign in to: Claude Code, Codex, Kimi Code and
+// Antigravity natively, the rest through OpenCode (by the vendor OpenCode files
+// them under; the server's OPENCODE_SUBSCRIPTIONS). Each plan behind a switch
+// is listed only where it is on (PLAN_FLAGS).
+const OPENCODE_LOGINS = { 'github-copilot': 'GitHub Copilot', xai: 'SuperGrok', openai: 'ChatGPT (OpenCode)' };
 function subscriptionLogins(organizationId = S.organizationId) {
-  const features = organizationById(organizationId)?.features || [];
   return [['claude', 'Claude Code'], ['codex', 'Codex'],
-    ...Object.entries(OPENCODE_LOGINS).filter(([id]) => !OPENCODE_LOGIN_FLAGS[id] || features.includes(OPENCODE_LOGIN_FLAGS[id]))];
+    ...Object.entries(OPENCODE_LOGINS).filter(([id]) => featureOn(PLAN_FLAGS.opencode[id], organizationId)),
+    ...[['kimi', 'Kimi Code'], ['antigravity', 'Antigravity']].filter(([id]) => featureOn(PLAN_FLAGS.harness[id], organizationId))];
 }
 const subscriptionLoginNames = () => subscriptionLogins().map(([id, name]) => id === 'codex' ? 'ChatGPT (Codex)' : name);
-const SUBSCRIPTION_LOGINS = new Set(['claude', 'codex', 'github-copilot']);
-const API_KEY_PROVIDERS = ['anthropic', 'openai', 'google', 'xai', 'kimi', 'moonshotai', 'openrouter', 'groq', 'mistral', 'deepseek'];
+const SUBSCRIPTION_LOGINS = new Set(['claude', 'codex', 'github-copilot', 'kimi', 'antigravity']);
+const ALL_API_KEY_PROVIDERS = ['anthropic', 'openai', 'google', 'xai', 'kimi', 'moonshotai', 'openrouter', 'groq', 'mistral', 'deepseek', 'alibaba-coding-plan', 'alibaba-coding-plan-cn'];
+/** The API-key vendors this organization may add. */
+const apiKeyProviders = () => ALL_API_KEY_PROVIDERS.filter((id) => featureOn(PLAN_FLAGS.key[id]));
 function addAccountHref(provider) {
-  const add = SUBSCRIPTION_LOGINS.has(provider) || API_KEY_PROVIDERS.includes(provider) ? `?add=${encodeURIComponent(provider)}` : '';
+  const add = SUBSCRIPTION_LOGINS.has(provider) || apiKeyProviders().includes(provider) ? `?add=${encodeURIComponent(provider)}` : '';
   return `${globalRoute('organization')}${add}#account-add`;
 }
 /** A link from a fix (addAccountHref) chooses the provider to add, once. */
@@ -4841,7 +4858,7 @@ function applyAddAccountHint() {
   history.replaceState(history.state, '', `${location.pathname}${params.size ? `?${params}` : ''}${location.hash}`);
   const login = $('#login-provider'), key = $('#acct-provider');
   if (login && SUBSCRIPTION_LOGINS.has(provider) && login.querySelector(`option[value="${provider}"]`)) { login.value = provider; $('#login-name')?.focus({ preventScroll: true }); }
-  else if (key && API_KEY_PROVIDERS.includes(provider)) { key.value = provider; $('#acct-name')?.focus({ preventScroll: true }); }
+  else if (key && apiKeyProviders().includes(provider)) { key.value = provider; $('#acct-name')?.focus({ preventScroll: true }); }
 }
 /** Another login for work that waits on, or was stopped by, a login's limit. */
 function addLoginFix(provider) {
@@ -10590,7 +10607,10 @@ function readinessGaps(readiness, projectId) {
         : { label: fix === 'key' ? `Add a ${name} API key` : 'Pick another model', href: `${settings}#settings-agents`, tip: need.computerless });
       continue;
     }
-    gaps.push(need.off === 'project'
+    gaps.push(need.off === 'installation'
+      // A plan the operator keeps off here: nothing to add, so no link.
+      ? { label: `${name} is switched off`, tip: `${name} isn't turned on on this installation. Pick another model.` }
+      : need.off === 'project'
       ? { label: `Turn on ${name}`, href: `${projectRoute(projectId, 'settings')}#project-agents`,
         tip: `Your ${name} account is switched off for this project.` }
       : need.off === 'organization'
@@ -10623,7 +10643,8 @@ function basicModelNoteHtml(readiness) {
 }
 function readinessNoticeHtml(gaps) {
   if (!gaps.length) return '';
-  const link = (gap) => `<a data-spa href="${esc(gap.href)}" title="${esc(gap.tip)}">${esc(gap.label)}</a>`;
+  const link = (gap) => gap.href ? `<a data-spa href="${esc(gap.href)}" title="${esc(gap.tip)}">${esc(gap.label)}</a>`
+    : `<span title="${esc(gap.tip)}">${esc(gap.label)}</span>`;
   const sep = '<span class="tf-ready-sep" aria-hidden="true">·</span>';
   const blocking = gaps.filter((gap) => !gap.warn);
   // Warnings, each kind under its own lead ("Storage is full:", "On your credit:").
@@ -16327,7 +16348,8 @@ function presenceDetail(v) {
   const detail = raw && w.kind === 'retry' ? plainTaskError(raw).summary
     // The coordinator names a harness by its id ("No claude credential"); say it the way Settings does.
     : raw.replace(/^No ([\w-]+) credential\b/, (_, id) => `No ${ACCOUNT_PROVIDER_LABELS[id] || id} account`)
-      .replace(/^Your ([\w-]+) account is switched off\b/, (_, id) => `Your ${ACCOUNT_PROVIDER_LABELS[id] || id} account is switched off`);
+      .replace(/^Your ([\w-]+) account is switched off\b/, (_, id) => `Your ${ACCOUNT_PROVIDER_LABELS[id] || id} account is switched off`)
+      .replace(/^([\w-]+) is switched off on this installation\b/, (_, id) => `${ACCOUNT_PROVIDER_LABELS[id] || id} is switched off on this installation`);
   return [detail, w.earliestResetAt ? `Earliest ${fmtReset(w.earliestResetAt)}` : ''].filter(Boolean).join(' · ');
 }
 
@@ -17150,8 +17172,9 @@ async function runLoginFlow(out, { organizationId, provider, account, modelProvi
 }
 
 // Model and agent providers, by name.
-const ACCOUNT_PROVIDER_LABELS = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', 'github-copilot': 'GitHub Copilot', kimi: 'Kimi', grok: 'Grok', anthropic: 'Anthropic',
-  openai: 'OpenAI', google: 'Google', xai: 'xAI', moonshotai: 'Moonshot AI', openrouter: 'OpenRouter', groq: 'Groq', mistral: 'Mistral', deepseek: 'DeepSeek' };
+const ACCOUNT_PROVIDER_LABELS = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', 'github-copilot': 'GitHub Copilot', kimi: 'Kimi Code', grok: 'Grok', anthropic: 'Anthropic',
+  openai: 'OpenAI', google: 'Google', xai: 'xAI', moonshotai: 'Moonshot AI', openrouter: 'OpenRouter', groq: 'Groq', mistral: 'Mistral', deepseek: 'DeepSeek',
+  antigravity: 'Antigravity', 'alibaba-coding-plan': 'Alibaba Coding Plan', 'alibaba-coding-plan-cn': 'Alibaba Coding Plan (China)' };
 async function renderCredentialEditor(el, scope, opts = {}) {
   if (!el) return;
   const renderIsCurrent = beginAsyncElementRender(el);
@@ -26465,7 +26488,7 @@ function agentAccountsCard() {
       <div class="setting-row"><span class="setting-label">API key</span>
         <div class="setting-value">
           <select id="acct-provider" aria-label="Model provider" class="account-provider"><option value="" disabled selected>Provider</option>
-            ${API_KEY_PROVIDERS.map((id) => `<option value="${id}">${ACCOUNT_PROVIDER_LABELS[id]}</option>`).join('')}<option value="other">Other…</option></select>
+            ${apiKeyProviders().map((id) => `<option value="${id}">${ACCOUNT_PROVIDER_LABELS[id]}</option>`).join('')}<option value="other">Other…</option></select>
           <input id="acct-provider-other" hidden placeholder="Provider id, e.g. togetherai" aria-label="Other model provider" class="account-provider" spellcheck="false" />
           <input id="acct-name" placeholder="Name, e.g. work" aria-label="Account name" class="grow" />
           <input id="acct-key" type="password" placeholder="Key" aria-label="API key" class="grow" />
@@ -32664,7 +32687,8 @@ function earlyAccessMarkup(view) {
   const opted = `${count} organization${count === 1 ? '' : 's'} opted in`;
   if (!view.flags?.length) return `<div class="setting-rows"><div class="setting-row setting-muted">Nothing is rolling out · ${opted}</div></div>`;
   const audience = `<div class="setting-row setting-muted early-access-audience">${opted}</div>`;
-  return `<div class="setting-rows">${view.flags.map((flag) => `<div class="setting-row"><span class="setting-label">${esc(flag.title)} ${policyTip(flag.description)}</span>
+  // A vendor plan's switch says what its terms say, and that it is the operator's call.
+  return `<div class="setting-rows">${view.flags.map((flag) => `<div class="setting-row"><span class="setting-label">${esc(flag.title)} ${policyTip(flag.terms || flag.description)}</span>
     <span class="setting-value"><select data-feature-flag="${esc(flag.name)}" aria-label="${esc(flag.title)}" ${view.canManage ? '' : 'disabled'}>${ROLLOUT_STAGES.map(([stage, label]) =>
       `<option value="${stage}" ${flag.stage === stage ? 'selected' : ''}>${label}</option>`).join('')}</select></span></div>`).join('')}${audience}</div>`;
 }

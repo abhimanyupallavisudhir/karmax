@@ -106,7 +106,8 @@ import { CHANGE_LIMITS, FileConflictError, ProjectFileChanges, type FileChange, 
 import { createFileShare, currentFileShare, projectFileShares, publicFileShare, publicFilesHtml, revokeFileShare, type FileShare } from './file-sharing.js';
 import { cliVersionOf, olderVersion } from '../domain/cli-version.js';
 import { ResourceTooLargeError, WorkspaceConflict, WorldNotRunningError } from '../world/resources.js';
-import { KIMI_CODE_MODELS, acpModels, claudeModelCatalog, claudeModels, codexModelCatalog, codexModels, opencodeModels, openCodeKeyModels, openCodeLoginModels, mergeModels,
+import { acpModels, ANTIGRAVITY_MODELS, KIMI_CODE_MODELS, claudeModelCatalog, claudeModels, codexModelCatalog, codexModels, KIMI_HARNESS_MODELS, opencodeModels,
+  openCodeKeyModels, openCodeLoginModels, mergeModels,
   modelDiscoveryFailureReason, type ModelCatalog } from '../agent/models.js';
 import { ARTIFICIAL_ANALYSIS_KEY_ENV, ArtificialAnalysis, toBenchmarks, type ModelBenchmarks } from '../agent/model-benchmarks.js';
 import type { IdentityService } from '../auth/identity.js';
@@ -118,9 +119,10 @@ import { PLATFORM_API_CATALOG } from '../platform/catalog.js';
 import { EXPLANATIONS_ENABLED, RESOLVE_AGENT_ENABLED } from '../config/features.js';
 import { hostLocal } from '../config/deployment.js';
 import { releaseRevision } from '../config/revision.js';
-import { FEATURE_FLAGS } from '../config/feature-flags.js';
+import { FEATURE_FLAGS, flagTermsTip } from '../config/feature-flags.js';
 import { enabledFeatures, featureEnabled, hasEarlyAccess, isRolloutStage, rolloutStages, setEarlyAccess, setRolloutStage } from '../platform/early-access.js';
-import { apiKeyEnv, canonicalModelProvider, credentialAliases, isAgentProvider, isLoginProvider, MODEL_PROVIDERS, OPENCODE_SUBSCRIPTIONS, openCodeSubscription } from '../agent/provider-registry.js';
+import { apiKeyEnv, canonicalModelProvider, credentialAliases, HARNESS_FLAGS, isAgentProvider, isLoginProvider, MODEL_PROVIDERS, OPENCODE_SUBSCRIPTIONS,
+  openCodeSubscription, planAllowed, planFlag, profilePlanFlag } from '../agent/provider-registry.js';
 import { WorldRegistry } from '../world/registry.js';
 import { worldHandleForView } from '../world/resolve.js';
 import { AGENT_DIAGNOSTIC_ROLES, readAgentDiagnostics } from '../agent/home-diagnostics.js';
@@ -2891,6 +2893,7 @@ export class Gateway {
         const stages = (await rolloutStages(store));
         return this.json(res, 200, {
           flags: Object.entries(FEATURE_FLAGS).map(([name, flag]) => ({ name, title: flag.title, description: flag.description,
+            ...(flag.terms ? { terms: flagTermsTip(flag), termsUrl: flag.terms.url } : {}),
             stage: stages[name], shippedStage: flag.stage })),
           earlyAccessOrganizations: (await store.kvEntries('early-access:organization:')).length,
           canManage: write || (await this.deps.tokens.check(token, 'settings:write')).ok,
@@ -9815,6 +9818,10 @@ export class Gateway {
         if (!/^[a-z0-9][a-z0-9._-]*$/i.test(account)) {
           return this.json(res, 400, { error: 'account must be a simple id (letters, numbers, dot, underscore, hyphen)' });
         }
+        // A plan's key (Kimi Code, Alibaba's Coding Plan) only where its switch is on.
+        const keyFlag = planFlag({ provider, kind: 'key' });
+        if (keyFlag && !(await featureEnabled(this.deps.store, resourceOrganizationId, keyFlag)))
+          return this.json(res, 400, { error: `${FEATURE_FLAGS[keyFlag]!.title} is switched off on this installation` });
         const handle = resourceOrganizationId === 'org_personal'
           ? `${provider}:${account}`
           : `${provider}:${resourceOrganizationId}:${account}`;
@@ -9882,15 +9889,22 @@ export class Gateway {
         if (!b.account) return this.json(res, 400, { error: 'account required' });
         const modelProvider = b.modelProvider === undefined ? undefined : String(b.modelProvider);
         const authMethod = b.authMethod === undefined ? undefined : String(b.authMethod);
+        // A plan's sign-in only where its switch is on (feature-flags.ts).
+        const features = await enabledFeatures(this.deps.store, resourceOrganizationId);
         if (provider === 'opencode') {
           // Only the subscriptions tavya offers, each by its own sign-in method.
           const subscription = openCodeSubscription(modelProvider);
           if (!subscription || (authMethod !== undefined && authMethod !== subscription.method)
-            || (subscription.flag && !(await featureEnabled(this.deps.store, resourceOrganizationId, subscription.flag)))) {
-            return this.json(res, 400, { error: `Sign-in through OpenCode is offered for ${Object.values(OPENCODE_SUBSCRIPTIONS)
-              .map((entry) => entry.label).join(' and ')}; add other model vendors as an API key in Settings → Agents` });
+            || (subscription.flag && !features.includes(subscription.flag))) {
+            const offered = Object.values(OPENCODE_SUBSCRIPTIONS).filter((entry) => !entry.flag || features.includes(entry.flag))
+              .map((entry) => entry.label);
+            return this.json(res, 400, { error: `Sign-in through OpenCode is offered for ${offered.length > 1 ? `${offered.slice(0, -1).join(', ')} and ${offered.at(-1)}` : offered[0]}; `
+              + 'add other model vendors as an API key in Settings → Agents' });
           }
         }
+        const harnessFlag = HARNESS_FLAGS[provider as Provider];
+        if (harnessFlag && !features.includes(harnessFlag))
+          return this.json(res, 400, { error: `${FEATURE_FLAGS[harnessFlag]!.title} is switched off on this installation` });
         const result = await this.deps.login.connect(provider, String(b.account), {
           modelProvider,
           authMethod: provider === 'opencode' ? openCodeSubscription(modelProvider)!.method : authMethod,
@@ -10683,11 +10697,13 @@ export class Gateway {
   private async discoverModels(organizationId: string): Promise<ModelCatalog> {
     const { gatherCredentialSources } = await import('../platform/credential-sources.js');
     const { enumerateCredentials } = await import('../platform/credentials.js');
+    // A plan the operator keeps off here lists nothing (feature-flags.ts).
+    const features = await enabledFeatures(this.deps.store, organizationId);
     const creds = enumerateCredentials(await gatherCredentialSources({
       configHomes: this.deps.configHomes,
       broker: this.deps.broker,
       organizationId,
-    }));
+    })).filter((credential) => planAllowed(credential, features));
     type CatalogProvider = Exclude<Provider, 'mock'>;
     const homes = (provider: CatalogProvider) => {
       const values = creds.filter((c) => c.provider === provider && c.kind !== 'key').map((c) => c.configHome);
@@ -10719,8 +10735,10 @@ export class Gateway {
     const included = await includedModel(this.deps.store, this.deps.broker);
     const keyVendors = [...new Set([...creds.filter((c) => c.kind === 'key').map((c) => canonicalModelProvider(c.provider)),
       ...(included ? ['openrouter'] : [])])].filter((vendor) => (MODEL_PROVIDERS as readonly string[]).includes(vendor));
-    const [claude, codex, opencodeLogins, opencodeKeys] = await Promise.all([
+    const harnessOn = (provider: 'kimi' | 'antigravity') => features.includes(HARNESS_FLAGS[provider]!);
+    const [claude, codex, opencodeLogins, opencodeKeys, kimi, antigravity] = await Promise.all([
       settled('claude'), settled('codex'), openCodeLoginModels(creds), openCodeKeyModels(keyVendors).catch(() => []),
+      harnessOn('kimi') ? settled('kimi') : [], harnessOn('antigravity') ? settled('antigravity') : [],
     ]);
     // tavya's included model, first: it runs on the compute credit, with no
     // login or key of the organization's own (wiki features/included-model).
@@ -10744,10 +10762,11 @@ export class Gateway {
         ...KIMI_CODE_MODELS,
         { id: 'anthropic/claude-sonnet-5' },
         { id: 'openrouter/anthropic/claude-sonnet-5' },
-      ],
-      // Retained only for stored-profile/backward-compatible typing. The native
-      // Kimi harness is disabled until its ACP server supports session/fork.
-      kimi: [],
+      ].filter((model) => { const flag = profilePlanFlag({ provider: 'opencode', model: model.id }); return !flag || features.includes(flag); }),
+      // Kimi Code and Antigravity, where their plans' switches are on: what
+      // their logins list, else their known models.
+      kimi: harnessOn('kimi') ? mergeModels([kimi, KIMI_HARNESS_MODELS]) : [],
+      antigravity: harnessOn('antigravity') ? mergeModels([antigravity, ANTIGRAVITY_MODELS]) : [],
       // Retained only for stored-profile/backward-compatible typing. Grok's
       // current ACP server does not advertise session/fork.
       grok: [],

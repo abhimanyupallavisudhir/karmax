@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { OPENCODE_VERSION } from '../src/agent/acp-packages.js';
+import { KIMI_CODE_VERSION, OPENCODE_VERSION } from '../src/agent/acp-packages.js';
 import { CODEX_VERSION } from '../src/agent/codex-history.js';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -31,6 +31,9 @@ describe('deployment profiles', () => {
     expect(browserImage).toContain('ARG CLAUDE_CODE_VERSION=2.1.332');
     // Remote OpenCode runs the pinned package; the template bakes that version.
     expect(browserImage).toContain(`ARG OPENCODE_VERSION=${OPENCODE_VERSION}`);
+    // So does Kimi Code's, which the host also runs to sign in and renew.
+    expect(browserImage).toContain(`ARG KIMI_CODE_VERSION=${KIMI_CODE_VERSION}`);
+    expect(pkg.dependencies['@moonshot-ai/kimi-code']).toBe(KIMI_CODE_VERSION);
     expect(pkg.dependencies['@openai/codex']).toBe('0.171.0');
     // Remote worlds and conversation exports run the version codex-history.ts names.
     expect(CODEX_VERSION).toBe('0.171.0');

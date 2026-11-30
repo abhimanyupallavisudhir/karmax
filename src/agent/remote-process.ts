@@ -24,7 +24,10 @@ import { AgentToolsUnavailable } from './limits.js';
 import { BRAND } from '../domain/brand.js';
 import { acpHomeEnv, isAcpProvider } from './provider-registry.js';
 import { bearerRefresh } from './opencode-logins.js';
-import { OPENCODE_PACKAGE as PINNED_OPENCODE_PACKAGE } from './acp-packages.js';
+import { ANTIGRAVITY_BUILDS, ANTIGRAVITY_VERSION, KIMI_CODE_PACKAGE, OPENCODE_PACKAGE as PINNED_OPENCODE_PACKAGE } from './acp-packages.js';
+import { isKimiCredential, kimiSandboxCredential } from './acp-harnesses.js';
+import { antigravitySandboxCredential } from './antigravity-logins.js';
+import { ANTIGRAVITY_TOKEN_FILE } from './provider-registry.js';
 
 // CheckpointService already excludes this injection surface. Keep it under the
 // world root only because every remote provider exposes that portable write API.
@@ -32,6 +35,7 @@ import { OPENCODE_PACKAGE as PINNED_OPENCODE_PACKAGE } from './acp-packages.js';
 export const REMOTE_ROOT = '.karmax-injection/agent';
 const CODEX_PACKAGE = process.env.KARMAX_REMOTE_CODEX_PACKAGE ?? PINNED_CODEX_PACKAGE;
 const opencodePackage = () => process.env.KARMAX_REMOTE_OPENCODE_PACKAGE ?? PINNED_OPENCODE_PACKAGE;
+const kimiPackage = () => process.env.KARMAX_REMOTE_KIMI_PACKAGE ?? KIMI_CODE_PACKAGE;
 const REMOTE_NODE_VERSION = process.env.KARMAX_REMOTE_NODE_VERSION ?? PINNED_REMOTE_NODE_VERSION;
 const REMOTE_NPM_VERSION = process.env.KARMAX_REMOTE_NPM_VERSION ?? PINNED_REMOTE_NPM_VERSION;
 const READY = '\u001eKARMAX_AGENT_READY\u001e';
@@ -283,6 +287,8 @@ interface BootstrapRequest {
   /** An npm package whose CLI the turn will run: fetched into npx's cache now,
    * beside prompt preparation, unless the template bakes that version. */
   warm?: { spec: string; bin: string; version: string };
+  /** A CLI that is not an npm package (Antigravity): the shell that installs it. */
+  install?: string;
 }
 
 interface HistoryInventoryRequest { home: string; provider: Provider; session: string; known: Record<string, number> }
@@ -436,6 +442,7 @@ async function runBootstrap(world: World, request: Omit<BootstrapRequest, 'key'>
     // Never fails the bootstrap: the launcher resolves the package again and reports.
     ...(request.warm ? [`if ! ${quote(`/opt/karmax/bin/${request.warm.bin}`)} --version 2>/dev/null | grep -Fq -- ${quote(request.warm.version)}; then `
       + `( export PATH=${quote(runtime.bin)}:"$PATH"; npx ${NPX_INSTALL} --package=${quote(request.warm.spec)} -c true ) >/dev/null 2>&1 || true; fi`] : []),
+    ...(request.install ? [`( ${request.install} ) >/dev/null 2>&1 || true`] : []),
     'exit 0',
   ].join('\n');
   const result = await world.exec('bash', ['-lc', command], { timeoutMs: 5 * 60_000 });
@@ -588,8 +595,41 @@ function acpBootstrapRequest(world: World, provider: Provider, absolute: string,
     key: JSON.stringify([world.handle.root, provider, absolute, session ?? null, 'acp']),
     home: absolute,
     ...(session && validAcpSessionId(session) ? { acpSession: { home: absolute, session } } : {}),
-    warm: { spec, bin: provider, version: spec.slice(spec.lastIndexOf('@') + 1) },
+    ...(provider === 'antigravity' ? { install: antigravityInstall(world) }
+      : { warm: { spec, bin: provider, version: spec.slice(spec.lastIndexOf('@') + 1) } }),
   };
+}
+
+/** Where a sandbox keeps the pinned Antigravity CLI: the injection surface,
+ * which no checkpoint holds (a restored world fetches it again). */
+const antigravityDirectory = (world: World) =>
+  path.posix.join(world.handle.root, REMOTE_ROOT, 'tools', 'antigravity', ANTIGRAVITY_VERSION);
+
+/**
+ * Shell that leaves the pinned Antigravity CLI at "$bin": Google's build for
+ * this machine, downloaded once and refused unless its sha512 is the one
+ * Google's release manifest gave (acp-packages.ts). It is not on npm, so this
+ * is its `npx`. Exit {@link REMOTE_CLI_UNAVAILABLE} when it cannot be had.
+ */
+export function antigravityInstall(world: World): string {
+  const dir = antigravityDirectory(world);
+  const builds = Object.entries(ANTIGRAVITY_BUILDS).filter(([name]) => name.startsWith('linux-'))
+    .map(([name, build]) => `${name}) url=${quote(build.url)}; sum=${quote(build.sha512)};;`).join(' ');
+  return [
+    `dir=${quote(dir)}; bin="$dir/antigravity"`,
+    'if [ ! -x "$bin" ]; then',
+    'case "$(uname -m)" in x86_64|amd64) a=x64;; aarch64|arm64) a=arm64;; *) a=unknown;; esac',
+    'if ldd /bin/ls 2>&1 | grep -q musl; then a="$a-musl"; fi',
+    `case "linux-$a" in ${builds} *) echo 'Antigravity has no build for this machine' >&2; exit ${REMOTE_CLI_UNAVAILABLE};; esac`,
+    'mkdir -p "$(dirname "$dir")" && tmp=$(mktemp -d "$dir.XXXXXX") || exit ' + REMOTE_CLI_UNAVAILABLE,
+    'if command -v curl >/dev/null 2>&1; then curl -fsSL --retry 2 -o "$tmp/cli.tgz" "$url"; else wget -q -O "$tmp/cli.tgz" "$url"; fi'
+      + ' && printf \'%s  %s\\n\' "$sum" "$tmp/cli.tgz" | sha512sum -c - >/dev/null 2>&1'
+      + ' && tar -xzf "$tmp/cli.tgz" -C "$tmp" antigravity && rm -f "$tmp/cli.tgz" && chmod 755 "$tmp/antigravity"'
+      + ` || { rm -rf "$tmp"; echo 'could not install the Antigravity CLI ${ANTIGRAVITY_VERSION}' >&2; exit ${REMOTE_CLI_UNAVAILABLE}; }`,
+    // A turn beside this one may have installed it meanwhile: the same verified build.
+    'if [ -e "$dir" ]; then rm -rf "$tmp"; else mv "$tmp" "$dir"; fi',
+    'fi',
+  ].join('\n');
 }
 
 export interface RemoteAcpHome {
@@ -861,6 +901,8 @@ export function isControlPlaneAuth(provider: Provider, relative: string): boolea
   // those turns authenticate as whoever it chose.
   if (normalized === KARMAX_TOKEN_FILE) return true;
   if (provider === 'opencode') return normalized === 'data/opencode/auth.json';
+  if (provider === 'kimi') return isKimiCredential(normalized);
+  if (provider === 'antigravity') return normalized === ANTIGRAVITY_TOKEN_FILE.split(path.sep).join('/');
   return provider === 'codex'
     ? normalized === 'auth.json'
     : provider === 'claude'
@@ -872,6 +914,8 @@ export function isControlPlaneAuth(provider: Provider, relative: string): boolea
  * its otherwise-valid access token. Claude's SDK has an explicit host refresh
  * callback, so its refresh token is removed completely. */
 export function remoteAuthProjection(provider: Provider, relative: string, content: Buffer): Buffer {
+  if (provider === 'kimi' && isControlPlaneAuth(provider, relative)) return kimiSandboxCredential(content);
+  if (provider === 'antigravity' && isControlPlaneAuth(provider, relative)) return antigravitySandboxCredential(content);
   try {
     const parsed = JSON.parse(content.toString('utf8'));
     if (provider === 'codex' && isControlPlaneAuth(provider, relative)) {
@@ -943,6 +987,11 @@ export function remoteAgentEnv(provider: Provider, home: string, source: Record<
     'ANTHROPIC_BASE_URL', 'OPENAI_BASE_URL', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
     // OpenCode's turn configuration (system prompt by `{file:}` reference).
     ...(provider === 'opencode' ? ['OPENCODE_CONFIG_CONTENT', 'OPENCODE_DISABLE_AUTOUPDATE', 'OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX'] : []),
+    // Kimi Code's documented turn-scoped model channel (an API-key turn) and
+    // endpoints; Antigravity's Gemini endpoint.
+    ...(provider === 'kimi' ? ['KIMI_CODE_NO_AUTO_UPDATE', 'KIMI_MODEL_NAME', 'KIMI_MODEL_API_KEY', 'KIMI_MODEL_PROVIDER_TYPE',
+      'KIMI_MODEL_BASE_URL', 'KIMI_MODEL_THINKING_EFFORT', 'KIMI_CODE_BASE_URL', 'KIMI_CODE_OAUTH_HOST'] : []),
+    ...(provider === 'antigravity' ? ['GOOGLE_GEMINI_BASE_URL'] : []),
     ...forward.filter((name) => /^[A-Z_][A-Z0-9_]*$/.test(name)),
   ])) {
     if (key in homeEnv) continue;
@@ -973,6 +1022,9 @@ export function remoteAgentCommand(provider: Provider, command: string, args: st
     return { command: 'npx', args: ['--yes', packageSpec, ...forwarded] };
   }
   if (provider === 'opencode') return { command: 'npx', args: ['--yes', opencodePackage(), ...args] };
+  if (provider === 'kimi') return { command: 'npx', args: ['--yes', kimiPackage(), ...args] };
+  // Not on npm: installed from Google's release (`antigravityInstall`).
+  if (provider === 'antigravity') return { command: 'release', args: ['--release', `antigravity@${ANTIGRAVITY_VERSION}`, ...args] };
   if (provider !== 'codex') throw new Error(`the ${provider} agent has no remote (cloud sandbox) package`);
   return { command: 'npx', args: ['--yes', CODEX_PACKAGE, ...args] };
 }
@@ -1079,7 +1131,10 @@ export function spawnRemoteAgentProcess(opts: {
     + `"$bin" --version </dev/null >/dev/null 2>&1 && break; tries=$((tries+1)); install="\${bin%/node_modules/.bin/*}"; `
     + `case "$install" in */_npx/*) if [ "$tries" -lt ${REMOTE_CLI_INSTALLS} ]; then ${trace('cli-reinstall')}; rm -rf -- "$install"; continue; fi;; esac; `
     + `printf '%s does not run (%s --version failed)\\n' ${quote(packageSpec)} "$bin" >&2; exit ${REMOTE_CLI_UNAVAILABLE}; done`;
-  const selectedCommand = `${trace('cli-version-check')}; if ${bakedMatches}; then bin=${quote(bakedExecutable)}; else ${trace('cli-resolve')}; ${runnable}; fi; `
+  const resolve = opts.provider === 'antigravity'
+    ? `${antigravityInstall(opts.world)}\n"$bin" --version </dev/null >/dev/null 2>&1 || { printf '%s does not run\\n' ${quote(packageSpec)} >&2; exit ${REMOTE_CLI_UNAVAILABLE}; }`
+    : runnable;
+  const selectedCommand = `${trace('cli-version-check')}; if ${bakedMatches}; then bin=${quote(bakedExecutable)}; else ${trace('cli-resolve')}; ${resolve}; fi; `
     // Later commands of this turn (an ACP session export) run the same CLI.
     + `printf '%s' "$bin" > ${quote(path.posix.join(home, 'karmax-agent-bin'))}; `
     + (opts.prelude ? `${trace('cli-prelude')}; ${opts.prelude}; ` : '')
