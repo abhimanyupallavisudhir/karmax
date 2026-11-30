@@ -422,6 +422,29 @@ const CHANGED_FILES_AFTER_LANDING = 'software-dev-changed-files-after-landing-v1
  * failing pull request only: on tavya.io (2026-11-14, caren/formatter #2) a
  * person's two messages were never read while the same refusal repeated. */
 const PR_ESCALATION_MESSAGE_TO_DO = 'software-dev-pr-escalation-message-to-do-v1';
+/** A Do turn that ends saying nothing, and handing nothing over, is resumed
+ * once and told so; silent again, the person is told it did not reply and
+ * offered Retry, never "The agent finished its turn" in place of an answer
+ * (#1114: an OpenCode model reasoned up to its output cap, which OpenCode
+ * 1.18.35 reports as an ordinary end_turn). */
+const SILENT_TURN_RETRY = 'software-dev-silent-turn-retry-v1';
+/** What tavya tells an agent whose turn ended without a reply. */
+export const SILENT_TURN_NOTE = 'Your turn ended without a reply, so nobody saw an answer. Reply now: answer the last message, or say what you did and what is left. Don\'t redo the work.';
+/** What the person sees when it ended without one again. */
+export const SILENT_TURN_DETAIL = 'The agent ended its turn without replying.';
+/**
+ * A turn that said nothing and handed nothing over: no text, and none of the
+ * calls that rightly end a turn in silence (open_pr, pause, signal_completion,
+ * a raise, a decision, sub-tasks or answers to them, a branch's pull request).
+ * An escalation never gets here: it stops the turn. A question form is text.
+ */
+export function silentTurn(turn: { output?: string; raise?: unknown; wait?: unknown; completed?: boolean; openPrRequested?: boolean;
+  confirmDecision?: unknown; resolution?: unknown; subTasks?: unknown[]; subTaskResponses?: unknown[]; shipped?: unknown[];
+  waitForSubtasks?: boolean }): boolean {
+  return !turn.output?.trim() && !turn.raise && !turn.wait && !turn.completed && !turn.openPrRequested
+    && !turn.confirmDecision && !turn.resolution && !turn.subTasks?.length && !turn.subTaskResponses?.length
+    && !turn.shipped?.length && !turn.waitForSubtasks;
+}
 const quietNotice = (m: Message): boolean => m.id.startsWith(QUIET_NOTICE);
 const clip = (text: string, max: number) => text.length > max ? `${text.slice(0, max)}…` : text;
 /** The same checkouts at the same commits. */
@@ -1058,6 +1081,10 @@ async function softwareDevImpl(
   let subagentNudges = carriedCount?.subagentNudges ?? 0;
   // Same, for backgrounded shells the agent left running (bounded by MAX_SHELL_NUDGES).
   let shellNudges = carriedCount?.shellNudges ?? 0;
+  // A silent turn was resumed once since the conversation last moved on
+  // (SILENT_TURN_RETRY); and whether Do now waits after a second silence.
+  let silentTurnRetried = false;
+  let silentHold = false;
   const subTaskIds: string[] = [...continued?.subTasks.ids ?? []];
   // Sub-task hierarchy (SPEC §5.3). Children are managed, not blindly awaited: their
   // handles let us await completion, raised requests queue in `raises`, settlements in
@@ -1485,7 +1512,8 @@ async function softwareDevImpl(
       case 'setup':
         return [cancel];
       case 'do':
-        return [...(explicitPrCycle && waitingFor?.kind === 'human' && !openPrInert ? [openPr] : []), followUp,
+        return [...(silentHold ? [retry] : []),
+          ...(explicitPrCycle && waitingFor?.kind === 'human' && !openPrInert ? [openPr] : []), followUp,
           ...(!repositoryless ? [setTarget] : []), cancel];
       case 'review':
         // A Reviewer agent is deciding: wait for its verdict, or stop it to decide.
@@ -5659,27 +5687,41 @@ Inspect the complete current diff and specifically compare its delta from the re
         if (shipsBranches && pullRequestsOpened && !turn.raise) prRequested = true;
         // A message in Review the agent answered leaving the proposal as Review
         // showed it: nothing new to propose, so straight back to Review.
+        // A turn that said nothing is resumed once and told so; the next
+        // silence goes to the person as such (SILENT_TURN_RETRY).
+        const silent = !prRequested && turnFinished && !permanentCoordinator && silentTurn(turn) && patched(SILENT_TURN_RETRY);
+        if (!silent) silentTurnRetried = false;
+        else if (!silentTurnRetried && !mainUnread()) {
+          silentTurnRetried = true;
+          msgs.push({ id: `silent-${msgs.length}`, role: 'user', text: SILENT_TURN_NOTE, ts: Date.now() });
+          stage = 'do';
+          status = 'active';
+          continue;
+        }
         if (!prRequested && reviewedHeads && turnFinished && !turn.raise && !permanentCoordinator && world
-          && patched(UNCHANGED_PROPOSAL_RETURNS)) {
+          && !silent && patched(UNCHANGED_PROPOSAL_RETURNS)) {
           const shown = reviewedHeads;
           const heads = await core.cleanCheckoutHeads(world as WorldHandle).catch(() => undefined);
           if (heads && sameHeads(heads, shown)) prRequested = true;
         }
         if (!prRequested) {
           status = 'waiting';
-          const question = turn.raise?.detail?.trim() || turn.output?.trim()
-            || 'The agent finished its turn. Send a follow-up, or open the PR if the work is truly complete.';
+          const question = turn.raise?.detail?.trim() || turn.output?.trim() || (silent ? SILENT_TURN_DETAIL
+            : 'The agent finished its turn. Send a follow-up, or open the PR if the work is truly complete.');
           if (managedByParent) {
             waitingFor = { kind: 'parent', detail: 'Waiting for the managing agent to open the PR' };
             // The parent answers from this text alone, so it carries the child's
             // own last words (its question, or what it says it finished).
             await notifyParent(turn.raise?.type ?? 'needs_confirmation', turn.raise?.detail
               ?? `Its Do turn ended without opening a PR. Confirm to open the PR if the work is truly complete; otherwise comment.${turn.output?.trim()
-                ? `\n\nIts last message${alsoSentTo()}:\n${clip(turn.output.trim(), PARENT_RAISE_OUTPUT_CHARS)}` : ''}`);
+                ? `\n\nIts last message${alsoSentTo()}:\n${clip(turn.output.trim(), PARENT_RAISE_OUTPUT_CHARS)}` : silent ? `\n\n${SILENT_TURN_DETAIL}` : ''}`);
             await publish();
             await waitServing(() => prRequested || cancelled || mainUnread());
           } else {
             let answered = false;
+            // Retry, offered beside the plain "did not reply", resumes the agent.
+            silentHold = silent;
+            if (silentHold) retryRequested = false;
             // An accepted Responder edit invalidates the route currently parked
             // on this question. Replay only this routing decision—not the Do turn—
             // so switching human ↔ agent (or changing audience) takes effect now.
@@ -5727,11 +5769,19 @@ Inspect the complete current diff and specifically compare its delta from the re
               }
               await publish();
               await waitOrCheckIn(() => prRequested || cancelled || mainUnread()
-                || (mutableInputResponder && responderEpoch !== routeEpoch));
+                || (silentHold && retryRequested) || (mutableInputResponder && responderEpoch !== routeEpoch));
               waitingFor = undefined;
-              if (mutableInputResponder && responderEpoch !== routeEpoch) continue;
+              if (mutableInputResponder && responderEpoch !== routeEpoch && !(silentHold && retryRequested)) continue;
               break;
             }
+            const retried = silentHold && retryRequested && !prRequested && !cancelled && !mainUnread();
+            if (silentHold) {
+              silentHold = false;
+              retryRequested = false;
+            }
+            // Retry is the second ask; anything said in the conversation earns a fresh one.
+            if (retried) msgs.push({ id: `silent-${msgs.length}`, role: 'user', text: SILENT_TURN_NOTE, ts: Date.now() });
+            else silentTurnRetried = false;
             if (answered) {
               stage = 'do';
               status = 'active';

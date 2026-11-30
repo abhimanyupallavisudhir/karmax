@@ -15256,7 +15256,7 @@ function messageOrigin(m) {
   if (m.role === 'system') return 'platform';
   if (m.author) return 'person';
   if (/^u[0-9a-f]{8}-/.test(m.id || '') && /^\[[^\]\n]+ (credential|permission) decision\]/.test(m.text || '')) return 'platform';
-  return /^n[0-9a-f]{8}-|^(wait|jobs|sa|sh|kg|prn|repos|st|review-ci|cv|prd|pr|pru|mode|r-in|m-in|c-in|command-fix|integration|integration-wait|ir|restore-refused|pr-refused|pr-conflict|landing-retry|merge-revise|resource-merge|resource-integrate)-?\d+$/.test(m.id || '')
+  return /^n[0-9a-f]{8}-|^(wait|jobs|silent|sa|sh|kg|prn|repos|st|review-ci|cv|prd|pr|pru|mode|r-in|m-in|c-in|command-fix|integration|integration-wait|ir|restore-refused|pr-refused|pr-conflict|landing-retry|merge-revise|resource-merge|resource-integrate)-?\d+$/.test(m.id || '')
     ? 'platform' : 'person';
 }
 
@@ -18041,6 +18041,8 @@ function taskActionTip(v, action) {
   if (action.name === 'cancel') return 'Stop this task. Nothing more is added to the project.';
   if (action.name === 'finish') return 'Stop this task. Approved pull requests may still land.';
   if (action.name === 'retry' && v?.waitingFor?.kind === 'account') return 'Check now whether an AI login can be used again.';
+  // Do waits with Retry only after a turn that ended without a reply.
+  if (action.name === 'retry' && v?.stage === 'do' && v.waitingFor?.kind === 'human' && !v.error) return 'Ask the agent to reply again.';
   // Why it failed, on the button itself: the error is at the end of the conversation.
   if (action.name === 'retry' && v?.error) return plainTaskError(v.error).summary.replace(/(?<=[.!?])\s+(?:Press )?Retry\b[^.]*\.$/, '') || 'Try the last step again.';
   if (action.name === 'retry') return 'Try the last step again.';
