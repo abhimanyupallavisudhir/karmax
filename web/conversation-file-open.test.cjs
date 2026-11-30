@@ -1,5 +1,5 @@
-// A file an agent cites (/tasks/<n>/file?path=…&line=…) opens in Files, in its
-// task's view, at the cited line; a path the server cannot place goes back to
+// A file an agent cites (/tasks/<n>/file?path=…&line=…) opens in Files, on its
+// task's branch until that task lands (a `from` view), at the cited line; a path the server cannot place goes back to
 // the task and says why. Run: node web/conversation-file-open.test.cjs
 const fs = require('fs');
 const path = require('path');
@@ -26,7 +26,7 @@ global.plainError = (message) => message;
 global.taskUrl = (taskId) => `/org/project/tasks/${taskId}`;
 global.go = (to, options) => { navigations.push([to, options]); };
 global.filesRoute = (pid, filePath, view) => `/org/${pid}/files/${filePath}?${view}`;
-let answer = { projectId: 'project-1', taskId: 'task-cloud', num: 42, path: 'app/src/app.ts' };
+let answer = { projectId: 'project-1', taskId: 'task-cloud', num: 42, key: '42', path: 'app/src/app.ts' };
 global.api = async (url) => { requests.push(url); if (answer instanceof Error) throw answer; return answer; };
 
 eval(extractFn('openCitedFile'));
@@ -34,8 +34,8 @@ eval(extractFn('openCitedFile'));
 (async () => {
   await openCitedFile('task-cloud', { path: '/workspace/app/src/app.ts', line: 12 });
   ok(requests[0] === '/api/tasks/task-cloud/file-location?path=%2Fworkspace%2Fapp%2Fsrc%2Fapp.ts', 'the server places the cited path in the world');
-  ok(navigations.length === 1 && navigations[0][0] === '/org/project-1/files/app/src/app.ts?task:42#L12' && navigations[0][1].replace,
-    'it opens in Files, in the task’s view, at the line, replacing the permalink');
+  ok(navigations.length === 1 && navigations[0][0] === '/org/project-1/files/app/src/app.ts?from:42#L12' && navigations[0][1].replace,
+    'it opens in Files, on the task’s branch until it lands (from), at the line, replacing the permalink');
 
   answer = new Error('That file is outside the task’s world.');
   await openCitedFile('task-cloud', { path: '/etc/passwd' });

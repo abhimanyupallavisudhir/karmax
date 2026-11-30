@@ -37,7 +37,7 @@ global.safeHref = (href) => href;
 for (const name of ['TASK_TABS', 'TASK_TAB_ALIASES', 'DEFAULT_LIST_QUERY', 'ORG_VIEWS', 'PROJECT_SCOPED_TABS']) eval(extractConst(name));
 for (const fn of ['taskTabOf', 'slugify', 'orgSlug', 'organizationBySlug', 'decodeRoutePart', 'fileRouteTarget', 'wikiViewFromQuery',
   'filesViewFromQuery', 'parseRoute', 'appRoutePath', 'isNewTabClick', 'installLinkRouter', 'renderMarkdown', 'renderConversationText',
-  'worldFileTarget', 'worldFileHref']) eval(extractFn(fn));
+  'worldFileTarget', 'worldFileHref', 'projectBySlug', 'taskRecord', 'taskProjectId', 'taskLinkKey', 'taskLinkWriter', 'taskLinkHref']) eval(extractFn(fn));
 
 let pass = 0, fail = 0;
 const eq = (actual, expected, msg) => {

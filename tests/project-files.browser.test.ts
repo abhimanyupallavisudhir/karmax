@@ -285,11 +285,77 @@ it('switches to a branch or a task with the picker, opens an agent’s cited fil
     await shoot('task-view');
   });
 
-  await step('an agent’s cited file opens in Files, in its task, at the line', async () => {
+  await step('an agent’s cited file opens in Files, on its task’s branch, at the line', async () => {
     await page.goto(`${f.server.url}/projects/site-builder/tasks/${task.num}/file?path=${encodeURIComponent('/home/user/w/site/src/server.ts')}&line=6`);
-    await page.waitForURL(new RegExp(`/files/site/src/server\\.ts\\?task=${task.num}#L6$`));
+    await page.waitForURL(new RegExp(`/files/site/src/server\\.ts\\?from=${task.num}#L6$`));
     await page.locator('#L6.selected').waitFor();
     expect(await page.locator('#L6 .files-lc').innerText()).toContain('cheap and fast');
+  });
+
+  // A second attempt of the same task, on its own branch (src/platform/task-branch-views.ts).
+  sh(f.site.work, 'checkout', '-qb', 'tavya/task_two', 'main');
+  fs.writeFileSync(path.join(f.site.work, 'src/server.ts'), SERVER_TS.replace('cheap', 'cheap, cached'));
+  sh(f.site.work, 'commit', '-qam', 'second attempt');
+  sh(f.site.work, 'push', '-q', f.site.bare, 'tavya/task_two');
+  const second = await f.store.createTask({ projectId: f.project.id, title: 'Speed up health checks', workflow: 'software-dev', workflowVersion: '1.0.0',
+    params: { prompt: 'x' }, intentId: task.intentId });
+  const secondHandle = { ...handle, id: second.id, branch: 'tavya/task_two', repos: [{ ...handle.repos[0], branch: 'tavya/task_two' }] };
+  await f.store.registerWorld(secondHandle, f.project.id);
+  await f.store.setWorldState(secondHandle, 'parked');
+
+  await step('the picker lists each attempt of a task, the principal first', async () => {
+    await page.goto(`${f.server.url}/personal/site-builder/files/site/src/server.ts`);
+    await page.locator('.files-lc', { hasText: 'cheap' }).first().waitFor();
+    await page.locator('#files-view').click();
+    const options = page.locator('#files-view-menu [role="option"]', { hasText: 'Speed up health checks' });
+    await options.nth(1).waitFor();
+    expect(await options.locator('.files-view-num').allInnerTexts()).toEqual([`#${task.num} · attempt 1`, `#${task.num} · attempt 2`]);
+    await shoot('view-picker-attempts');
+    await options.nth(1).click();
+    await page.waitForURL(new RegExp(`/files/site/src/server\\.ts\\?task=${second.id}$`));
+    await page.locator('.files-lc', { hasText: 'cheap, cached' }).waitFor();
+    expect(await page.locator('#files-view').innerText()).toContain(`#${task.num} · attempt 2`);
+  });
+
+  await step('a link a task wrote without naming a branch opens on that task’s branch, says so, and falls back once it lands', async () => {
+    // As an agent's message draws it: `from` names the attempt that wrote it.
+    const linkUrl = `${f.server.url}/personal/site-builder/files/site/src/server.ts?from=${second.id}#L6`;
+    await page.goto(linkUrl);
+    await page.locator('#L6 .files-lc', { hasText: 'cheap, cached' }).waitFor();
+    // The address keeps `from`: a reload or a copy follows the same live rule.
+    expect(page.url()).toBe(linkUrl);
+    // The source chip names the branch once; beside it, the way back. No second line.
+    const source = page.locator('#files-source');
+    await source.locator('.files-chip', { hasText: 'tavya/task_two' }).waitFor();
+    expect(await page.locator('.branch-notice').count()).toBe(0);
+    expect(await page.locator('#files-view').innerText()).toContain(`#${task.num} · attempt 2`);
+    await source.locator('a', { hasText: 'Switch to main' }).waitFor();
+    await shoot('task-link');
+    // Within the task's view, moving on keeps the link's `from`.
+    await page.locator('.files-crumb', { hasText: /^src$/ }).click();
+    await page.waitForURL(new RegExp(`/files/site/src\\?from=${second.id}$`));
+    await page.goto(linkUrl);
+    await page.locator('#L6 .files-lc', { hasText: 'cheap, cached' }).waitFor();
+    // One click back to the default branch.
+    await source.locator('a', { hasText: 'Switch to main' }).click();
+    await page.waitForURL(/\/files\/site\/src\/server\.ts$/);
+    await page.locator('.files-lc', { hasText: 'cheap' }).first().waitFor();
+    expect(await page.locator('.files-lc', { hasText: 'cheap, cached' }).count()).toBe(0);
+    expect(await source.locator('a', { hasText: 'Switch to main' }).count()).toBe(0);
+    // An explicit branch, even the default one, is left as written.
+    await page.goto(`${f.server.url}/personal/site-builder/files/site/src/server.ts?branch=main&from=${second.id}`);
+    await page.locator('.files-lc', { hasText: 'cheap' }).first().waitFor();
+    expect(page.url()).toMatch(/\?branch=main&from=/);
+    // Landed: the same link now opens on the default branch.
+    await f.store.saveView(second.id, { taskId: second.id, title: 'Speed up health checks', workflow: 'software-dev', stage: 'done', status: 'done',
+      messages: [], actions: [], state: {}, updatedAt: 1 } as any);
+    // Reloading the same address now opens on the default branch: nothing breaks.
+    await page.goto(linkUrl);
+    await page.locator('.files-lc', { hasText: 'cheap' }).first().waitFor();
+    expect(await page.locator('.files-lc', { hasText: 'cheap, cached' }).count()).toBe(0);
+    expect(page.url()).toBe(linkUrl);
+    expect(await page.locator('#files-view').innerText()).not.toContain('attempt');
+    expect(await source.locator('a', { hasText: 'Switch to main' }).count()).toBe(0);
   });
 
   await step('a wiki page shows its own image', async () => {

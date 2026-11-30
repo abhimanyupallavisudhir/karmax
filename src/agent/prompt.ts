@@ -232,7 +232,9 @@ function describeLinks(links: PromptLinks): string {
 
 Links: when you mention a task, project, wiki page, file or setting of ${BRAND}, link to it, e.g. [#12](${links.project}/tasks/12). `
     + `This task: ${links.task}. This project: ${links.project} — /tasks/<n> (or a task id), /wiki#<page path>, /files/<path>, `
-    + `/settings#<card> (e.g. #project-environment, #project-secrets).${organization}`;
+    + `/settings#<card> (e.g. #project-environment, #project-secrets). A /wiki or /files link of this project that names no branch `
+    + `opens on this task's branch until it lands (then on the default branch), so links to your own edits need no branch; `
+    + `add ?branch=<name> only to show another one.${organization}`;
 }
 
 /** Who a sub-task works beside: its parent, and the parent's other sub-tasks,

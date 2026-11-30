@@ -35,6 +35,8 @@ describe('console links', () => {
       expect(prompt).toContain('This task: https://tavya.io/acme/web-site/tasks/7.');
       expect(prompt).toContain('/settings#<card> (e.g. #project-environment, #project-secrets)');
       expect(prompt).toContain('another of its projects: https://tavya.io/acme/<project id>/… with the same paths.');
+      // A wiki or Files link with no branch opens on the task's branch: agents need not add one.
+      expect(prompt).toContain('opens on this task\'s branch until it lands (then on the default branch), so links to your own edits need no branch');
     }
   });
 });

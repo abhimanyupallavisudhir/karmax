@@ -99,6 +99,7 @@ type Repository = import('../domain/types.js').Repository;
 import { projectArtifactGallery, type GalleryArtifact } from '../platform/artifact-gallery.js';
 import { checkOfflinePins, OFFLINE_CHECK_MAX } from '../world/offline-files.js';
 import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, projectRepositoryCredential, splitPath, type FileNode, type FileView, type OpenedFile } from '../world/project-files.js';
+import { attemptKey, filesViewOpens, linkedTaskView, listTaskBranchViews, projectTaskByKey, taskBranchView } from '../platform/task-branch-views.js';
 import { CHANGE_LIMITS, FileConflictError, ProjectFileChanges, type FileChange, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
 import { createFileShare, currentFileShare, projectFileShares, publicFileShare, publicFilesHtml, revokeFileShare, type FileShare } from './file-sharing.js';
 import { cliVersionOf, olderVersion } from '../domain/cli-version.js';
@@ -5963,7 +5964,9 @@ export class Gateway {
         let relative: string;
         try { relative = await this.citedFilePath(session.apiToken, task, url.searchParams.get('path') ?? ''); }
         catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
-        return this.json(res, 200, { projectId: task.projectId, taskId: task.id, ...(task.num != null ? { num: task.num } : {}), path: relative });
+        // `key` names this attempt as `?task=`/`?from=` do (the number names the principal).
+        return this.json(res, 200, { projectId: task.projectId, taskId: task.id, ...(task.num != null ? { num: task.num } : {}),
+          key: await attemptKey(store, task), path: relative });
       }
       // Public links to a snapshot of a file or folder (wiki features/project-files).
       const fileShares = p.match(/^\/api\/projects\/([^/]+)\/file-shares$/);
@@ -6128,7 +6131,9 @@ export class Gateway {
           if (!(await store.getProject(projectId))) return this.json(res, 404, { error: 'project not found' });
           const [repositories, tasks] = await Promise.all([
             this.projectFiles().branches(projectId).catch((error) => ({ error: error instanceof Error ? error.message : String(error) })),
-            (await this.deps.tokens.check(session.apiToken, 'task:read', { projectId })).ok ? this.filesTaskViews(projectId) : []]);
+            (await this.deps.tokens.check(session.apiToken, 'task:read', { projectId })).ok
+              ? listTaskBranchViews(this.deps.store, projectId, filesViewOpens, { limit: 100 })
+                .then((views) => views.map((task) => ({ ...task, live: task.state === 'ready' }))) : []]);
           res.setHeader('cache-control', 'private, no-cache');
           return this.json(res, 200, Array.isArray(repositories) ? { repositories, tasks } : { repositories: [], tasks, error: repositories.error });
         }
@@ -6145,7 +6150,10 @@ export class Gateway {
           if (!projectFiles[2]) {
             res.setHeader('cache-control', 'private, no-cache');
             const node = await this.projectFiles().stat(projectId, relative, { data, view });
-            return this.json(res, 200, { ...node, writable: await this.filesWritable(session, projectId, view, node) });
+            // A task's view names the attempt and branch it shows, as the picker does.
+            const named = view.kind === 'task' && node.view?.kind === 'task' ? await this.taskViewName(view.taskId) : undefined;
+            return this.json(res, 200, { ...node, ...(named ? { view: { ...node.view, ...named } } : {}),
+              writable: await this.filesWritable(session, projectId, view, node) });
           }
           if (projectFiles[2] === '/manifest') {
             res.setHeader('cache-control', 'private, no-cache');
@@ -8025,6 +8033,8 @@ export class Gateway {
         const selector = {
           ...(url.searchParams.get('taskId') ? { taskId: String(url.searchParams.get('taskId')) } : {}),
           ...(url.searchParams.get('branch') ? { branch: String(url.searchParams.get('branch')) } : {}),
+          // A link a task wrote without naming a branch: resolved by KarmaxApi on every request.
+          ...(url.searchParams.get('from') ? { from: String(url.searchParams.get('from')) } : {}),
         };
         try {
           if (!sub && method === 'GET') return this.json(res, 200, await api.readWikiResolved(token, scope, id, url.searchParams.get('path') ?? '', selector));
@@ -12016,18 +12026,34 @@ export class Gateway {
     return (await this.deps.tokens.check(session.apiToken, `merge-into:${node.source.branch}`, { projectId })).ok;
   }
 
-  /** What `?task=` (a number or id) or `?branch=` asks the Files page to show, or a refusal. */
+  /** What `?task=` (a number or id) or `?branch=` asks the Files page to show,
+   * or a refusal. `?from=<task>` — a link that task wrote without naming a view
+   * — shows that attempt's view until it lands, else the default
+   * (task-branch-views.ts): resolved on every request, so a reload or a copied
+   * link follows the same live rule. */
   private async filesView(token: string, projectId: string, url: URL): Promise<FileView | { error: string; status: number }> {
     const taskKey = url.searchParams.get('task');
     const branch = url.searchParams.get('branch');
+    const from = url.searchParams.get('from');
     if (taskKey) {
-      const task = /^\d+$/.test(taskKey) ? await this.deps.store.getTaskByNum(projectId, Number(taskKey)) : await this.deps.store.getTask(taskKey);
-      if (!task || task.projectId !== projectId) return { error: 'No such task in this project.', status: 404 };
+      const task = await projectTaskByKey(this.deps.store, projectId, taskKey);
+      if (!task) return { error: 'No such task in this project.', status: 404 };
       if (!(await this.deps.tokens.check(token, 'task:read', { projectId, taskId: task.id })).ok) return { error: 'missing capability task:read', status: 403 };
       return { kind: 'task', taskId: task.id };
     }
     if (branch) return validGitBranch(branch) ? { kind: 'branch', name: branch } : { error: 'invalid branch', status: 400 };
+    if (from) {
+      const linked = await linkedTaskView(this.deps.store, projectId, from, filesViewOpens);
+      if (linked && (await this.deps.tokens.check(token, 'task:read', { projectId, taskId: linked.id })).ok) return { kind: 'task', taskId: linked.id };
+    }
     return { kind: 'default' };
+  }
+
+  /** How the pickers name a task's view: its attempt and branch. */
+  private async taskViewName(taskId: string) {
+    const task = await this.deps.store.getTask(taskId);
+    const view = task ? await taskBranchView(this.deps.store, task, () => true) : undefined;
+    return view ? { key: view.key, label: view.label, branch: view.branch, ...(view.attempt ? { attempt: view.attempt } : {}) } : undefined;
   }
 
   /** Where a path an agent cited (absolute in its world, or relative to its
@@ -12035,21 +12061,6 @@ export class Gateway {
   private async citedFilePath(token: string, task: import('../domain/types.js').TaskRecord, cited: string): Promise<string> {
     const data = (await this.deps.tokens.check(token, 'project:settings:read', { projectId: task.projectId })).ok;
     return this.projectFiles().citedPath(task.projectId, task.id, cited, data);
-  }
-
-  /** Tasks whose world can be shown (running, parked or saved), newest first, for the view picker. */
-  private async filesTaskViews(projectId: string) {
-    const tasks = [];
-    for (const task of (await this.deps.store.listTasks(projectId)).sort((a, b) => (b.num ?? 0) - (a.num ?? 0))) {
-      if (tasks.length >= 100) break;
-      const handle = ((await this.deps.store.currentWorld(task.id)) ?? task.lastView?.world) as WorldHandle | undefined;
-      if (!handle) continue;
-      const state = await this.deps.store.worldState(handle.id);
-      if (!state || state === 'released') continue;
-      tasks.push({ id: task.id, num: task.num, title: task.title, branch: handle.branch, status: task.lastView?.status ?? 'queued',
-        live: state === 'ready' });
-    }
-    return tasks;
   }
 
   /** `GET /api/shared-files/:share[/raw]?path=`: a public link's snapshot,
