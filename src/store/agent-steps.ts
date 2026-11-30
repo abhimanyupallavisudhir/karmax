@@ -129,7 +129,8 @@ export function postgresStepTriggers(): { functions: string[]; triggers: Record<
       // A summary is derived from the event, so it never fails the event: an
       // error here (none is known: every key is bounded) leaves the task to be
       // counted again, which the app reports if it fails too (Store.countBeforeRead).
-      // The guard costs a subtransaction per event; events are one per transaction.
+      // The guard costs a subtransaction per event, unmeasurable beside the
+      // append: events are written one per transaction (wiki incidents/lessons).
       `CREATE OR REPLACE FUNCTION karmax_record_step() RETURNS trigger LANGUAGE plpgsql AS '
         DECLARE p jsonb;
           v_turn text; v_step text; v_detail bigint; v_open bigint; v_role text; v_participant text;
