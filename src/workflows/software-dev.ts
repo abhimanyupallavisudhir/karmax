@@ -3617,7 +3617,10 @@ async function softwareDevImpl(
       to: [agentSelector(role)], ts: Date.now(),
       text: `${names.task} "${input.title}", which you created, is ready for your review.`
         + `${reviewInfo?.summary ? `\n\n${reviewInfo.summary}` : ''}\n\n`
-        + `Review its work (get_task "${taskId}" shows its branch and changed files), then answer with respond_to_sub_task `
+        + `Review its work (get_task "${taskId}" shows its branch and changed files`
+        // Its wiki edits are read as it has them, not as the reviewer's own task does.
+        + `${patched('software-dev-review-ask-wiki-v1') ? `; read_wiki and search_wiki with task: "${taskId}" read its version of the project wiki` : ''}`
+        + `), then answer with respond_to_sub_task `
         + `(child_task_id: "${taskId}"): "confirm" to approve it, "comment" with what to change, or "cancel" to abandon it.`,
     };
     try {

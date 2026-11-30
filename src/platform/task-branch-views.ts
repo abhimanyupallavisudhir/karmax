@@ -44,22 +44,33 @@ export interface TaskBranchView {
 /** What one attempt's view is read from: its world, if it has one, and that world's state. */
 export interface TaskWorld { task: TaskRecord; handle: WorldHandle; state?: string }
 
-/** Whether an attempt's view opens on a surface. */
-export type ViewOpens = (world: TaskWorld) => boolean;
+/** Whether an attempt's view opens on a surface. A list asks it of every
+ * attempt, so the lists' rules answer from what the server already holds; a
+ * single view may also look further (the wiki: its repository's remote). */
+export type ViewOpens = (world: TaskWorld) => boolean | Promise<boolean>;
 
 /** Files reads a task's world live while it runs, else as it was last saved:
  *  either way only until the world is released. */
 export const filesViewOpens: ViewOpens = ({ state }) => state !== undefined && state !== 'released';
 
 /** The wiki reads a task's wiki checkout (live, or from its last save) until
- *  its world is released, and after that its branch while the canonical wiki
- *  repository still has it (`branches`: projectWikiBranches). */
-export function wikiViewOpens(branches: readonly string[]): ViewOpens {
+ *  its world is released, and after that its branch while the wiki repository
+ *  still has it: the canonical one (`branches`: projectWikiBranches), or, for
+ *  one view, its remote (`remoteHas`: a cloud task's branch reaches only
+ *  GitHub, or tavya's own Git host, when it is published). */
+export function wikiViewOpens(branches: readonly string[], remoteHas?: (branch: string) => Promise<boolean>): ViewOpens {
   return ({ handle, state }) => {
     const repo = worldRepos(handle).find((candidate) => candidate.role === 'project-wiki');
     if (repo && (fs.existsSync(repo.root) || (state !== undefined && state !== 'released'))) return true;
-    return branches.includes(handle.branch);
+    const branch = wikiBranchOf(handle);
+    if (branches.includes(branch)) return true;
+    return remoteHas ? remoteHas(branch) : false;
   };
+}
+
+/** The branch a task's world keeps its project-wiki checkout on. */
+export function wikiBranchOf(handle: WorldHandle): string {
+  return worldRepos(handle).find((candidate) => candidate.role === 'project-wiki')?.branch ?? handle.branch;
 }
 
 export function taskViewLabel(num: number | undefined, attempt?: number): string {
@@ -110,7 +121,7 @@ export async function listTaskBranchViews(store: Store, projectId: string, opens
     for (const task of attempts) {
       if (views.length >= limit) return views;
       const world = await taskWorld(store, task);
-      if (world && opens(world)) views.push(viewOf(world, !task.otherAttempt, attempts.length));
+      if (world && await opens(world)) views.push(viewOf(world, !task.otherAttempt, attempts.length));
     }
   }
   return views;
@@ -119,7 +130,7 @@ export async function listTaskBranchViews(store: Store, projectId: string, opens
 /** One attempt's view, by its task record; undefined when it does not open. */
 export async function taskBranchView(store: Store, task: TaskRecord, opens: ViewOpens): Promise<TaskBranchView | undefined> {
   const world = await taskWorld(store, task);
-  if (!world || !opens(world)) return undefined;
+  if (!world || !(await opens(world))) return undefined;
   const [group, summary] = await Promise.all([store.attemptPrincipalState(task.id), store.attemptSummary(task.id)]);
   return viewOf(world, !group || group.principalAttemptId === task.id, summary?.attempts ?? 1);
 }
@@ -131,10 +142,16 @@ export async function attemptKey(store: Store, task: TaskRecord): Promise<string
   return !group || group.principalAttemptId === task.id ? String(task.num) : task.id;
 }
 
-/** The task a `?task=` / `?from=` key names in a project: a number is the task (its principal attempt), an id that attempt. */
-export async function projectTaskByKey(store: Store, projectId: string, key: string): Promise<TaskRecord | undefined> {
-  const task = /^\d+$/.test(key) ? await store.getTaskByNum(projectId, Number(key)) : await store.getTask(key);
-  return task && task.projectId === projectId ? task : undefined;
+/** The task a `?task=` / `?from=` key names in a project: a number is the
+ * task (its principal attempt), an id that attempt; `#123` reads as 123.
+ * `attempt` picks another attempt of the same task by its number. */
+export async function projectTaskByKey(store: Store, projectId: string, key: string, attempt?: number): Promise<TaskRecord | undefined> {
+  const named = String(key).trim().replace(/^#/, '');
+  const task = /^\d+$/.test(named) ? await store.getTaskByNum(projectId, Number(named)) : await store.getTask(named);
+  if (!task || task.projectId !== projectId) return undefined;
+  if (attempt === undefined || (task.attemptNumber ?? 1) === attempt) return task;
+  const other = (await store.attemptsOf(task.id)).find((candidate) => (candidate.attemptNumber ?? 1) === attempt);
+  return other && other.projectId === projectId ? other : undefined;
 }
 
 /**
@@ -144,7 +161,7 @@ export async function projectTaskByKey(store: Store, projectId: string, key: str
  */
 export async function linkedTaskView(store: Store, projectId: string, key: string, opens: ViewOpens): Promise<TaskBranchView | undefined> {
   const task = await projectTaskByKey(store, projectId, key);
-  if (!task) return undefined;
+  if (!task || taskLanded(task)) return undefined;
   const view = await taskBranchView(store, task, opens);
   return view && !view.merged ? view : undefined;
 }

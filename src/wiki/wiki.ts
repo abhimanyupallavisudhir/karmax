@@ -1079,6 +1079,7 @@ export function buildWikiPromptContext(args: {
       s.scope === 'project' ? `/api/projects/${s.id}/wiki` : `/api/organizations/${s.id}/wiki`;
     sections.push(
       `Wiki access (works from any world, including cloud sandboxes): read_wiki(scope, id, path?) — no path lists a full table of contents (expanding any [more…]), a section path lists that section, a skill path returns its full markdown; search_wiki(scope, id, query) greps every wiki page. ` +
+        (args.projectId ? `Both read the project wiki as your task has it; add task (a task's number or id, and attempt for another attempt) to read another task's unmerged version, e.g. a task you review: read_wiki("project", "${args.projectId}", "<path>", task: "123"). ` : '') +
         `Scopes here: ${scopes.map((s) => `${s.scope} id "${s.id}"`).join(', ')}. ` +
         `To add or update an entry, platform_request PUT ${scopes.map(apiBase).join('/page or ')}/page with {path, content, kind} (SKILL.md format: YAML frontmatter name/description/labels/importance, then markdown; label an entry \`default\` to inline it into every task). ` +
         (args.projectId && args.projectWikiCheckout

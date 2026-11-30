@@ -41,7 +41,7 @@ for (const name of ['TASK_TABS', 'TASK_TAB_ALIASES', 'DEFAULT_LIST_QUERY', 'ORG_
 for (const fn of ['taskTabOf', 'slugify', 'orgSlug', 'organizationBySlug', 'projectBySlug', 'decodeRoutePart', 'fileRouteTarget',
   'wikiViewFromQuery', 'filesViewFromQuery', 'parseRoute', 'appRoutePath', 'renderMarkdown', 'renderMessageBody', 'renderConversationText',
   'renderAgentMessageBody', 'annotateWorldFileLinks', 'decodeMarkdownAttribute', 'citedFileRaw', 'worldFileTarget', 'worldFileHref', 'worldWikiHref',
-  'worldFileAnchor', 'fileTargetQuery', 'taskRecord', 'taskProjectId', 'taskLinkKey', 'taskLinkWriter', 'taskLinkHref', 'withTaskLinks', 'wikiRoute',
+  'worldFileAnchor', 'fileTargetQuery', 'taskRecord', 'taskProjectId', 'taskLinkKey', 'taskLinkWriter', 'messageLinkWriter', 'taskLinkHref', 'withTaskLinks', 'wikiRoute',
   'filesViewQuery']) eval(extractFn(fn));
 global.taskUrl = (id) => `/acme/web-site/tasks/${id}`;
 
@@ -100,6 +100,13 @@ eq(filesViewQuery('from:task_a2', '?'), '?from=task_a2', 'files query');
 eq(parseRoute('/acme/web-site/wiki?from=12').wikiView, 'from:12', 'wiki view from the URL');
 eq(parseRoute('/acme/web-site/files/site?from=12').filesView, 'from:12', 'files view from the URL');
 eq(parseRoute('/acme/web-site/files/site?task=3&from=12').filesView, 'task:3', 'an explicit view wins over from');
+
+// A message another task sent here links that task's pages; its review of
+// this task (a live Review's comment) is about this task, so it links this one's.
+eq(messageLinkWriter({ id: 'u-1', role: 'user', author: 'task:task_parent' }, v), { key: 'task_parent' }, 'another task\'s message: its pages');
+eq(messageLinkWriter({ id: 'review-7', role: 'user', author: 'task:task_parent' }, v), { key: '12', projectId: 'proj_site' }, 'a review of this task: this task\'s pages');
+eq(messageLinkWriter({ id: 'review-7', role: 'user' }, v), null, 'a person\'s message: no task');
+eq(messageLinkWriter({ id: 'review-note-7', role: 'system', author: 'task:task_parent' }, v), null, 'a note: no task');
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

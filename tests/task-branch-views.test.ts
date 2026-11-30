@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { Store } from '../src/store/db.js';
 import { TokenAuthority } from '../src/platform/tokens.js';
 import { KarmaxApi } from '../src/platform/api.js';
-import { filesViewOpens, linkedTaskView, listTaskBranchViews, wikiViewOpens } from '../src/platform/task-branch-views.js';
+import { filesViewOpens, linkedTaskView, listTaskBranchViews, projectTaskByKey, wikiViewOpens } from '../src/platform/task-branch-views.js';
 
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
@@ -65,6 +65,28 @@ describe('task branch views', () => {
     const again = await listTaskBranchViews(f.store, f.project.id, filesViewOpens);
     expect(again.filter((view) => view.num === 1).map((view) => [view.label, view.key])).toEqual([
       ['#1 · attempt 2', '1'], ['#1 · attempt 1', f.a1.id]]);
+  });
+
+  it('names an attempt as ?task= does: a number (or #number) is the principal, an id that attempt, attempt=n another', async () => {
+    const f = await fixture();
+    const named = (key: string, attempt?: number) => projectTaskByKey(f.store, f.project.id, key, attempt).then((task) => task?.id ?? null);
+    expect(await named('1')).toBe(f.a1.id);
+    expect(await named('#1')).toBe(f.a1.id);
+    expect(await named('1', 2)).toBe(f.a2.id);
+    expect(await named(f.a2.id, 3)).toBe(f.a3.id);
+    expect(await named(f.a3.id)).toBe(f.a3.id);
+    expect(await named('1', 4)).toBeNull();
+    expect(await named(f.foreign.id)).toBeNull();
+  });
+
+  it('a wiki view of one task also opens on a branch only its remote has', async () => {
+    const f = await fixture();
+    const asked: string[] = [];
+    const opens = wikiViewOpens([], async (branch) => { asked.push(branch); return branch === `tavya/${f.a3.id}`; });
+    expect(await linkedTaskView(f.store, f.project.id, f.a3.id, opens).then((view) => view?.id)).toBe(f.a3.id);
+    // A landed task's links open on the default branch without asking the remote.
+    expect(await linkedTaskView(f.store, f.project.id, '3', opens)).toBeUndefined();
+    expect(asked).toEqual([`tavya/${f.a3.id}`]);
   });
 
   it('a wiki view also opens on a released world whose branch the wiki still has', async () => {

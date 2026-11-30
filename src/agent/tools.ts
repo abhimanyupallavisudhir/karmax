@@ -20,6 +20,7 @@ import {
 } from '../platform/platform-request.js';
 import { SUB_TASK_ACTIONS, URGENCY_LEVELS, type AgentWait, type SubTaskAction, type Urgency } from '../domain/types.js';
 import { BRAND } from '../domain/brand.js';
+import { WIKI_ATTEMPT_DESCRIPTION, WIKI_TASK_DESCRIPTION, wikiToolAnswer, wikiVersionQuery } from '../domain/wiki-versions.js';
 import { CLOUD_WORLD_PROVIDERS, isComputerless } from '../domain/computer.js';
 import { NO_COMPUTER_MESSAGE } from '../world/none.js';
 
@@ -294,26 +295,30 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'read_wiki',
     description:
-      'Navigate an organization or project wiki (skills, memories, prompts). No path → the full table of contents (this also expands any [more…] fold); a section path → that section listed in full; a skill/memory path → its complete markdown plus attached files. Your prompt names the scope ids that apply to your task.',
+      'Navigate an organization or project wiki (skills, memories, prompts). No path → the full table of contents (this also expands any [more…] fold); a section path → that section listed in full; a skill/memory path → its complete markdown plus attached files. Your prompt names the scope ids that apply to your task. A project wiki is read as your task has it; pass task to read another task\'s unmerged pages (e.g. a task you review).',
     parameters: {
       type: 'object',
       properties: {
         scope: { type: 'string', enum: ['organization', 'project'] },
         id: { type: 'string', description: 'The organization or project id.' },
         path: { type: 'string', description: 'Wiki-relative folder path of a section or skill; omit for the full TOC.' },
+        task: { type: 'string', description: WIKI_TASK_DESCRIPTION },
+        attempt: { type: 'number', description: WIKI_ATTEMPT_DESCRIPTION },
       },
       required: ['scope', 'id'],
     },
   },
   {
     name: 'search_wiki',
-    description: 'Grep every page of an organization or project wiki with a case-insensitive regular expression; returns file:line matches.',
+    description: 'Grep every page of an organization or project wiki with a case-insensitive regular expression; returns file:line matches. Pass task to search another task\'s version of the project wiki.',
     parameters: {
       type: 'object',
       properties: {
         scope: { type: 'string', enum: ['organization', 'project'] },
         id: { type: 'string', description: 'The organization or project id.' },
         query: { type: 'string' },
+        task: { type: 'string', description: WIKI_TASK_DESCRIPTION },
+        attempt: { type: 'number', description: WIKI_ATTEMPT_DESCRIPTION },
       },
       required: ['scope', 'id', 'query'],
     },
@@ -1487,12 +1492,12 @@ export function platformToolHandlers(
     async read_wiki(args) {
       const scope = args?.scope === 'organization' ? 'organizations' : 'projects';
       const id = encodeURIComponent(String(args?.id ?? ''));
-      return JSON.stringify(await platformRequest('GET', `/api/${scope}/${id}/wiki?path=${encodeURIComponent(String(args?.path ?? ''))}`));
+      return wikiToolAnswer(await platformRequest('GET', `/api/${scope}/${id}/wiki?path=${encodeURIComponent(String(args?.path ?? ''))}${wikiVersionQuery(args)}`));
     },
     async search_wiki(args) {
       const scope = args?.scope === 'organization' ? 'organizations' : 'projects';
       const id = encodeURIComponent(String(args?.id ?? ''));
-      return JSON.stringify(await platformRequest('GET', `/api/${scope}/${id}/wiki/search?q=${encodeURIComponent(String(args?.query ?? ''))}`));
+      return wikiToolAnswer(await platformRequest('GET', `/api/${scope}/${id}/wiki/search?q=${encodeURIComponent(String(args?.query ?? ''))}${wikiVersionQuery(args)}`));
     },
     async request_spend(args) {
       const r = await ctx.requestSpend({
