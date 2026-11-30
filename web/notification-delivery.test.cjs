@@ -42,7 +42,7 @@ function browser() {
   });
   // Module-level state connectWs reads: reconnect backoff and the vault-approvals repaint hook.
   vm.runInContext('let inboxRefreshTimer; let wsHadDropped = false; let wsRetryMs = 1500; let refreshVaultRequests = null;\n' +
-    ['urgencyRank', 'inboxArrivals', 'loadInbox', 'inboxState', 'inboxEventChanges', 'scheduleInboxReload', 'connectWs', 'isCrossProjectList']
+    ['urgencyRank', 'inboxArrivals', 'loadInbox', 'inboxState', 'inboxEventChanges', 'scheduleInboxReload', 'connectWs', 'addTaskEvent', 'stepKey', 'stepTurn', 'isCrossProjectList']
       .map(extractFn).join('\n'), ctx);
   return { ctx, state, alerts, timers, respond: (value) => { response = value; } };
 }
