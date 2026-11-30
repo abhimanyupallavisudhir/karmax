@@ -4186,6 +4186,14 @@ function api(path, opts = {}) {
 // `timeoutMs`: a read that has not answered by then fails (AbortSignal.timeout),
 // so what waits on it ends in its error path instead of waiting for ever.
 let requestsHeldUntil = 0;
+// What the page reads by itself (live updates, polling) goes through here: at
+// once, or while the network is limited, each once when that lifts. What the
+// person does never does: it is always sent, and a refusal says when to retry.
+const heldReads = new Map();
+function automatic(name, run) {
+  if (requestsHeldUntil <= Date.now()) return run();
+  heldReads.set(name, run);
+}
 function retryAfterMs(res) {
   const value = res.headers.get('retry-after') || '';
   const ms = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
@@ -4206,14 +4214,19 @@ function rateLimitError(res, body) {
   return Object.assign(new Error(`${said.charAt(0).toUpperCase()}${said.slice(1)}. Try again in ${waitText(ms)}.`),
     { status: 429, retryAfterMs: ms, code: body?.code || (body ? undefined : 'network_limit') });
 }
-// The limit everything on this network shares: this page sends nothing more
-// until it lifts, then catches up once, at its own moment (other tabs wait too).
+// The limit everything on this network shares: this page refreshes nothing by
+// itself until it lifts, then catches up once, at its own moment (other tabs
+// wait too). `api` shares identical reads, so a held one costs nothing twice.
 function holdRequests(ms) {
   const first = requestsHeldUntil <= Date.now();
   requestsHeldUntil = Math.max(requestsHeldUntil, Date.now() + ms);
   if (first) setTimeout(function lift() {
     const left = requestsHeldUntil - Date.now();
-    if (left > 0) setTimeout(lift, left); else resumeAfterLimit();
+    if (left > 0) return void setTimeout(lift, left);
+    const reads = [...heldReads.values()];
+    heldReads.clear();
+    for (const read of reads) read();
+    resumeAfterLimit();
   }, ms + Math.random() * 5_000);
 }
 function resumeAfterLimit() {
@@ -4230,9 +4243,6 @@ function failedResponse(res, body) {
 }
 
 async function fetchApi(path, { timeoutMs, ...opts } = {}) {
-  const held = requestsHeldUntil - Date.now();
-  if (held > 0) throw Object.assign(new Error(`Too many requests from this network. Try again in ${waitText(held)}.`),
-    { status: 429, retryAfterMs: held, code: 'network_limit' });
   const res = await feedbackFetch(path, {
     ...opts,
     ...(timeoutMs && !opts.signal ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
@@ -5132,6 +5142,8 @@ function resumeVisibleUpdates() {
   hiddenSince = 0;
   checkWsLiveness(true);
   if (away >= AWAY_REFRESH_MS) setTimeout(() => { if (wsPingSentAt && Date.now() - wsPingSentAt >= RESUME_PONG_WAIT_MS) reconnectWs(); }, RESUME_PONG_WAIT_MS);
+  // While the network is limited, resumeAfterLimit comes back here.
+  if (requestsHeldUntil > Date.now()) { S.liveUpdatesStale = true; return; }
   if (S.liveUpdatesStale || away >= AWAY_REFRESH_MS) {
     S.liveUpdatesStale = false;
     api.defaults?.clear();
@@ -5149,7 +5161,7 @@ function resumeVisibleUpdates() {
 
 function watchConsoleRevision() {
   if (consoleRevisionTimer) return;
-  consoleRevisionTimer = setInterval(checkConsoleRevision, 60_000);
+  consoleRevisionTimer = setInterval(() => automatic('revision', checkConsoleRevision), 60_000);
   document.addEventListener('visibilitychange', resumeVisibleUpdates);
   // Back at this window: what arrived for the task on screen has now been seen.
   window.addEventListener('focus', readAsksOnScreen);
@@ -5544,13 +5556,13 @@ function scheduleInboxReload(source) {
   due.add(source?.organizationId || (source?.projectId && projectById(source.projectId)?.organizationId) || '');
   // Coalesce a burst without starving delivery during continuous task activity.
   if (inboxRefreshTimer) return;
-  inboxRefreshTimer = setTimeout(() => {
+  inboxRefreshTimer = setTimeout(() => automatic('inbox', () => {
     inboxRefreshTimer = null;
     scheduleInboxReload.startedAt = Date.now();
     const changed = new Set(due);
     due.clear();
     loadInbox(changed.has('') ? undefined : changed).catch(() => {});
-  }, spaceOut(scheduleInboxReload, 200, document.hidden ? 5_000 : 2_000));
+  }), spaceOut(scheduleInboxReload, 200, document.hidden ? 5_000 : 2_000));
 }
 
 async function loadTasks() {
@@ -5923,13 +5935,14 @@ function isCrossProjectList(tab = S.tab) {
 let searchDebounce = null;
 function scheduleSearch(background = false) {
   clearTimeout(searchDebounce);
-  searchDebounce = setTimeout(async () => {
+  const run = async () => {
     syncQueryUrl();
     const search = runSearch();
     if (isTaskListTab() && !background) renderMain();
     await search;
     if (isTaskListTab() && !S.selected) bgRenderMain();
-  }, 180);
+  };
+  searchDebounce = setTimeout(() => background ? automatic('search', run) : run(), 180);
 }
 
 // The view a query starts from ("for:me -is:archived bug" → For me, narrowed
@@ -6178,20 +6191,20 @@ function homeEventChangesList(ev) {
 // Coalesced re-search of the list over many projects (Home or the bell's page).
 function scheduleHomeRefresh() {
   if (homeRefreshTimer) return;
-  homeRefreshTimer = setTimeout(async () => {
+  homeRefreshTimer = setTimeout(() => automatic('home', async () => {
     homeRefreshTimer = null;
     scheduleHomeRefresh.startedAt = Date.now();
     if (!isCrossProjectList() || S.selected) return;
     await runSearch();
     if (isCrossProjectList() && !S.selected) bgRenderMain();
-  }, spaceOut(scheduleHomeRefresh, HOME_REFRESH_MS, 2_000));
+  }), spaceOut(scheduleHomeRefresh, HOME_REFRESH_MS, 2_000));
 }
 
 function scheduleTaskListReload() {
   clearTimeout(refreshTimer);
-  refreshTimer = setTimeout(() => {
+  refreshTimer = setTimeout(() => automatic('list', () => {
     if (S.tab === 'tasks' || S.tab === 'queue') refreshTasks();
-  }, 350);
+  }), 350);
 }
 
 // ── writes made elsewhere ────────────────────────────────────────────────────
@@ -6241,7 +6254,7 @@ function scheduleStructureReload(notice) {
   const pending = structureReload ||= { projects: new Set(), organizations: new Set(), timer: null };
   if (notice.projectId) pending.projects.add(notice.projectId);
   if (notice.organizationId) pending.organizations.add(notice.organizationId);
-  pending.timer ||= setTimeout(async () => {
+  pending.timer ||= setTimeout(() => automatic('structure', async () => {
     structureReload = null;
     scheduleStructureReload.startedAt = Date.now();
     try {
@@ -6255,7 +6268,7 @@ function scheduleStructureReload(notice) {
       if (S.selected) scheduleTaskPageRender();
       else if (isTaskListTab()) bgRenderMain();
     } catch { /* the next notice or navigation reads again */ }
-  }, spaceOut(scheduleStructureReload, 500, 3_000));
+  }), spaceOut(scheduleStructureReload, 500, 3_000));
 }
 
 // Socket events that arrived during boot, before the shell existed to show them.
@@ -6389,16 +6402,16 @@ function connectWs() {
     setWsOnline(true);
     syncLiveWatch();
     announceDesktopPush();
-    if (wsHadDropped) checkConsoleRevision();
+    if (wsHadDropped) automatic('revision', checkConsoleRevision);
     // Approval events may have been missed: every list row reloads its asks.
     if (wsHadDropped) rowAskEpoch++;
     if (wsHadDropped && document.hidden) S.liveUpdatesStale = true;
-    else if (wsHadDropped) {
+    else if (wsHadDropped) automatic('reconnect', () => {
       loadInbox().catch(() => {});
       refreshTasks().catch(() => {});
       // Events were missed: live text is rebuilt from history, never kept stale.
       if (S.selected) { S.liveOutput = {}; refreshTask().catch(() => {}); refreshTaskHistory(S.selected); }
-    }
+    });
     wsHadDropped = false;
   };
   ws.onclose = () => {
@@ -7165,7 +7178,7 @@ function forMeCountHtml(projectId) {
 let forMeCountTimer = null;
 function refreshForMeCounts(delay = 300) {
   clearTimeout(forMeCountTimer);
-  forMeCountTimer = setTimeout(async () => {
+  forMeCountTimer = setTimeout(() => automatic('counts', async () => {
     if (delay) refreshForMeCounts.startedAt = Date.now();
     const organizationId = S.organizationId;
     if (!organizationId || !S.user) return;
@@ -7177,7 +7190,7 @@ function refreshForMeCounts(delay = 300) {
       if (JSON.stringify(S.forMeCounts) !== before) renderRail();
       syncAppBadge(forMeTotal());
     } catch {}
-  }, delay && spaceOut(refreshForMeCounts, delay, 2_000));
+  }), delay && spaceOut(refreshForMeCounts, delay, 2_000));
 }
 
 // The organization's views, rows at the top of the sidebar:
@@ -12291,13 +12304,14 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
 function refreshTaskSoon(reason) {
   (refreshTaskSoon.reasons ||= new Set()).add(reason);
   if (refreshTaskSoon.timer) return;
-  const run = () => {
+  refreshTaskSoon.timer = true; // until it has run, also while a limit holds it
+  const run = () => automatic('task', () => {
     refreshTaskSoon.timer = null;
     refreshTaskSoon.startedAt = Date.now();
     const reasons = [...refreshTaskSoon.reasons];
     refreshTaskSoon.reasons.clear();
     refreshTask(reasons);
-  };
+  });
   const wait = spaceOut(refreshTaskSoon, 0, 1_000);
   if (wait > 0) refreshTaskSoon.timer = setTimeout(run, wait); else run();
 }
@@ -19437,7 +19451,7 @@ async function refreshHostDiag() {
   if (S.hostDiagEpoch !== epoch) return;
   const el = $('#host-diag');
   if (el && S.tab === 'installation') el.innerHTML = hostDiagHtml(diag);
-  if (S.tab === 'installation') { clearTimeout(S.hostDiagTimer); S.hostDiagTimer = setTimeout(refreshHostDiag, 5000); }
+  if (S.tab === 'installation') { clearTimeout(S.hostDiagTimer); S.hostDiagTimer = setTimeout(() => automatic('host', refreshHostDiag), 5000); }
 }
 
 // ── processes (task manager) ─────────────────────────────────────────────────
@@ -19555,7 +19569,7 @@ async function refreshProcPanel(now = false) {
     el.innerHTML = procPanelHtml(sample);
     wireProcPanel(el);
   }
-  if (S.tab === 'installation') { clearTimeout(S.procTimer); S.procTimer = setTimeout(refreshProcPanel, now ? 1200 : 5000); }
+  if (S.tab === 'installation') { clearTimeout(S.procTimer); S.procTimer = setTimeout(() => automatic('processes', refreshProcPanel), now ? 1200 : 5000); }
 }
 
 // ── agent account status (Settings → Agents) ──────────────────────────────
@@ -20557,10 +20571,10 @@ function insightsIsEmpty(data) {
 // Task transitions arrive over the socket; coalesce a burst into one refresh.
 function scheduleInsightsRefresh() {
   if (S.insightsLiveTimer) return;
-  S.insightsLiveTimer = setTimeout(() => {
+  S.insightsLiveTimer = setTimeout(() => automatic('insights', () => {
     S.insightsLiveTimer = null;
     if (S.tab === 'insights' && !document.hidden) renderInsights({ refresh: true });
-  }, 2000);
+  }), 2000);
 }
 
 function wireInsights() {
@@ -22457,10 +22471,11 @@ async function startOfflineFiles(user) {
   await engine.ensureOwner(typeof user === 'object' ? user?.id : user);
   if (!startOfflineFiles.wired) {
     startOfflineFiles.wired = true;
-    window.addEventListener('online', () => offlineSync());
-    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && Date.now() - (offlineSync.at || 0) > 60_000) offlineSync(); });
-    nativePlugin('App')?.addListener?.('resume', () => offlineSync());
-    setInterval(() => offlineSync(), OFFLINE_SYNC_MS);
+    const syncSoon = () => automatic('offline', offlineSync);
+    window.addEventListener('online', syncSoon);
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && Date.now() - (offlineSync.at || 0) > 60_000) syncSoon(); });
+    nativePlugin('App')?.addListener?.('resume', syncSoon);
+    setInterval(syncSoon, OFFLINE_SYNC_MS);
   }
   offlineSync();
 }
@@ -22475,7 +22490,7 @@ function noteOfflineFilesChange(notice) {
   const engine = offlineFiles();
   if (!engine || notice.area !== 'files' || !engine.pins().some((pin) => pin.projectId === notice.projectId)) return;
   clearTimeout(noteOfflineFilesChange.timer);
-  noteOfflineFilesChange.timer = setTimeout(() => offlineSync(), 1500);
+  noteOfflineFilesChange.timer = setTimeout(() => automatic('offline', offlineSync), 1500);
 }
 
 const OFFLINE_ICON = '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="currentColor"/><path d="M8 4.6v5.2m-2.4-2.3L8 9.9l2.4-2.4" fill="none" stroke="var(--surface, #fff)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';

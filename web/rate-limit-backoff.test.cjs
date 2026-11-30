@@ -27,9 +27,9 @@ function extract(name) {
     renderLogin: () => {}, refreshOnboarding: () => {}, queueMicrotask: () => {}, AbortSignal,
     resumeAfterLimit: () => { resumed++; },
   };
-  const names = ['retryAfterMs', 'waitText', 'rateLimitError', 'holdRequests', 'failedResponse', 'fetchApi'];
-  const { fetchApi, rateLimitError } = new Function(...Object.keys(context),
-    `let requestsHeldUntil = 0;\n${names.map(extract).join('\n')}\nreturn { fetchApi, rateLimitError };`)(...Object.values(context));
+  const names = ['retryAfterMs', 'waitText', 'rateLimitError', 'holdRequests', 'automatic', 'failedResponse', 'fetchApi'];
+  const { fetchApi, rateLimitError, automatic } = new Function(...Object.keys(context),
+    `let requestsHeldUntil = 0; const heldReads = new Map();\n${names.map(extract).join('\n')}\nreturn { fetchApi, rateLimitError, automatic };`)(...Object.values(context));
   const reply = (status, body, headers = {}) => new Response(body, { status, headers });
   const refused = async (p, opts) => { try { await fetchApi(p, opts); } catch (e) { return e; } assert.fail(`${p} was not refused`); };
 
@@ -39,15 +39,24 @@ function extract(name) {
   assert.equal(error.status, 429);
   assert.equal(error.message, 'Too many requests from this network. Try again in 56 seconds.');
 
-  // Until then neither a read nor a write leaves the page.
-  for (let i = 0; i < 20; i++) await refused('/api/inbox');
-  await refused('/api/tasks', { method: 'POST' });
-  assert.equal(sent, 1, 'nothing is sent while the network is limited');
+  // Until then the page refreshes nothing by itself, however many updates come…
+  let refreshes = 0;
+  for (let i = 0; i < 20; i++) automatic('inbox', () => { refreshes++; });
+  automatic('task', () => { refreshes++; });
+  assert.equal(refreshes, 0, 'automatic reads wait');
+  // …but what the person does is always sent, and a refusal says when to try again.
+  assert.match((await refused('/api/tasks', { method: 'POST' })).message, /Try again in 56 seconds/);
+  assert.equal(sent, 2, 'a save is sent during the pause');
+  answer = () => reply(200, '{"saved":true}', { 'content-type': 'application/json' });
+  assert.deepEqual(await fetchApi('/api/tasks', { method: 'POST' }), { saved: true });
 
   // Then the page catches up once and requests flow again.
   assert.equal(timers.length, 1, 'one catch-up, however many were refused');
   now = timers[0].at; timers.shift().fn();
   assert.equal(resumed, 1);
+  assert.equal(refreshes, 2, 'each automatic read runs once when the limit lifts');
+  automatic('inbox', () => { refreshes++; });
+  assert.equal(refreshes, 3, 'and at once again afterwards');
   answer = () => reply(200, '{"ok":true}', { 'content-type': 'application/json' });
   assert.deepEqual(await fetchApi('/api/inbox'), { ok: true });
 

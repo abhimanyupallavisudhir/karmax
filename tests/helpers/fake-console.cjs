@@ -22,7 +22,7 @@ const messageFormPolicy = () => formPolicy ??= JSON.parse(require('node:child_pr
   { encoding: 'utf8' }));
 
 /** An answer other than 200 JSON, e.g. `reply(503, { error: 'Search temporarily unavailable' })`. */
-const reply = (status, json) => ({ [REPLY]: true, status, json });
+const reply = (status, json, headers) => ({ [REPLY]: true, status, json, headers });
 
 /** A task's detail view as the gateway returns it. */
 const taskView = (task, fields = {}) => ({ taskId: task.id, projectId: task.projectId, title: task.title, workflow: task.workflow,
@@ -77,7 +77,7 @@ async function fakeConsole(context, { origin = 'http://console.test', project, t
     requests.push(`${request.method()} ${p}`);
     let data = await api(p, request, url);
     if (data === undefined) data = defaults(p);
-    return data?.[REPLY] ? route.fulfill({ status: data.status, json: data.json }) : route.fulfill({ json: data });
+    return data?.[REPLY] ? route.fulfill({ status: data.status, json: data.json, ...(data.headers ? { headers: { 'content-type': 'application/json', ...data.headers } } : {}) }) : route.fulfill({ json: data });
   });
   return { requests, sockets };
 }

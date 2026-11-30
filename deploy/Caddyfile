@@ -17,6 +17,26 @@
 	}
 }
 
+# A URL parser reads //x/api/login as host x and path /api/login, the matchers
+# below as /x/api/login: refused before any limit it would pass. In a `handle`,
+# which runs before a bare `respond`, and not for previews: a person's own app
+# may use such paths.
+(karmax_targets) {
+	@ambiguous path //*
+	handle @ambiguous {
+		respond 400
+	}
+}
+
+# The console's own files, one by one (never by extension: /api/x.js is not
+# one) and without video; the app lists the same (STATIC_PATHS in
+# src/gateway/client-address.ts).
+(karmax_static) {
+	method GET HEAD
+	not path //*
+	path /app.js /markdown.js /file-view.js /shared-files.js /offline-files.js /site.js /totp-qr.js /register-service-worker.js /service-worker.js /shared-conversation.js /styles.css /shared-conversation.css /app.webmanifest /social-card.png /brand/* /fonts/* /vendor/* /media/*.jpg /media/badges/* /media/download/* /media/landing/* /api/attachments/*
+}
+
 # Registration is open to the internet, so the edge — not the app — is what
 # bounds a stranger's cost. Keyed on the client address; Caddy terminates TLS
 # here, so that is the real peer and not a header anyone can set.
@@ -49,14 +69,28 @@
 			events 30
 			window 1m
 		}
-		# Everything, including anything added later (a zone with no matcher
-		# applies to every request): everyone on one network shares it, with
-		# every tab, app and CLI, static files included. A busy open task sends
+		# The console's own files, so that loading pages never uses up what the
+		# API has. Browsers keep most of them between visits (static-assets.ts).
+		zone static {
+			match {
+				import karmax_static
+			}
+			key {http.request.remote.host}
+			events 3000
+			window 1m
+		}
+		# Everything else, including anything added later: everyone on one
+		# network shares it, with every tab, app and CLI. A busy open task sends
 		# about 200 a minute (web/busy-console-requests.browser.test.cjs holds
 		# it under 300), a page load about 40, so this is room for several of
 		# each, and still stops a scanner or a script mining the API for free.
 		# The app holds each IPv6 /64 to the same (src/gateway/client-address.ts).
 		zone api {
+			match {
+				not {
+					import karmax_static
+				}
+			}
 			key {http.request.remote.host}
 			events 1800
 			window 1m
@@ -96,12 +130,15 @@
 		respond @signup `{"error":"Too many new accounts from this network"}` 429
 		@auth vars {http.rate_limit.exceeded.name} auth
 		respond @auth `{"error":"Too many sign-in attempts from this network"}` 429
+		@static vars {http.rate_limit.exceeded.name} static
+		respond @static `{"error":"Too many files requested from this network"}` 429
 		respond `{"error":"Too many requests from this network","code":"network_limit"}` 429
 	}
 }
 
 {$KARMAX_DOMAIN} {
 	import karmax_security
+	import karmax_targets
 	import karmax_limited
 	# Project resources are restic repositories that task sandboxes save to and
 	# restore from, through a Cloudflare Worker: every customer's sandboxes
@@ -146,6 +183,7 @@ www.{$KARMAX_DOMAIN} {
 # this inert on installations that have never moved.
 {$KARMAX_LEGACY_DOMAIN:http://127.0.0.1:65535} {
 	import karmax_security
+	import karmax_targets
 	import karmax_limited
 	import karmax_ratelimit
 	handle /api/github/webhook {
