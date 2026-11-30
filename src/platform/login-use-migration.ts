@@ -19,13 +19,15 @@ export interface LoginUseMigration {
   /** By how each login's person was found: the audit log's sign-in request,
    * the organization's owner, or nobody (an organization without one). */
   by: { signIn: number; owner: number; nobody: number };
-  /** Organizations where turns for more than one person ran on a login in the
-   * last 30 days: whom this changes things for. */
+  /** Organizations where, in the last 30 days, turns ran on a login that was
+   * not their person's: whom this changes things for. */
   shared: SharedLogins[];
 }
 
-/** People (nobody: `avatars`) whose turns ran on an organization's logins. */
-export interface SharedLogins { organizationId: string; people: string[]; avatars: boolean }
+/** An organization's use of logins: whose turns ran on any (`people`), whose
+ * on someone else's (`onOthers`), and whether any for nobody did (an Avatār's
+ * or the platform's: `nobody`). */
+export interface SharedLogins { organizationId: string; people: string[]; onOthers: string[]; nobody: boolean }
 
 /**
  * Once, at boot: every login there is becomes personal (wiki
@@ -39,7 +41,7 @@ export interface SharedLogins { organizationId: string; people: string[]; avatar
 export async function migrateLoginUse(deps: { store: Store; configHomes: ConfigHomeManager; log?: (line: string) => void }): Promise<LoginUseMigration | undefined> {
   const { store, configHomes } = deps;
   if (await store.kvGet(LOGIN_USE_MIGRATION_KEY)) return undefined;
-  const result: LoginUseMigration = { logins: 0, by: { signIn: 0, owner: 0, nobody: 0 }, shared: await sharedLogins(store) };
+  const result: LoginUseMigration = { logins: 0, by: { signIn: 0, owner: 0, nobody: 0 }, shared: [] };
   for (const { id: organizationId } of await store.listOrganizations()) {
     const ambient = enumerateCredentials(await gatherCredentialSources({ organizationId })).filter((credential) => credential.kind === 'ambient');
     const logins: Credential[] = [...storedLogins(configHomes, organizationId), ...ambient];
@@ -57,10 +59,11 @@ export async function migrateLoginUse(deps: { store: Store; configHomes: ConfigH
       result.by[added ? 'signIn' : owner ? 'owner' : 'nobody']++;
     }
   }
+  result.shared = await sharedLogins(store);
   await store.appendAudit({ principalId: 'system:logins', action: 'logins.made-personal', detail: { ...result } });
   await store.kvSet(LOGIN_USE_MIGRATION_KEY, JSON.stringify({ at: new Date().toISOString(), ...result }));
   if (result.logins) deps.log?.(`Logins: ${result.logins} made personal (${result.by.signIn} by who signed in, ${result.by.owner} by the organization's owner); `
-    + `${result.shared.length} organization(s) had more than one person using a login`);
+    + `${result.shared.length} organization(s) had turns on someone else's`);
   return result;
 }
 
@@ -73,18 +76,25 @@ function addedBy(home: string | undefined, requests: Array<{ userId: string; at:
   return nearest && nearest.apart <= SAME_REQUEST_MS ? nearest.userId : undefined;
 }
 
-/** Organizations where turns for more than one person, or for one and an
- * Avatār, ran on a subscription login since `since`. */
+/** Organizations where turns ran on a login that was not their person's
+ * since `since`. A login removed since counts as somebody else's only when
+ * several people used it. */
 export async function sharedLogins(store: Store, since = Date.now() - USING_MS): Promise<SharedLogins[]> {
   const out: SharedLogins[] = [];
   for (const { id: organizationId } of await store.listOrganizations()) {
-    const people = new Set<string>();
-    let avatars = false;
-    for (const taskId of await store.tasksOnLogins(organizationId, since)) {
+    const people = new Set<string>(), onOthers = new Set<string>();
+    const removed = new Map<string, Set<string>>();
+    let nobody = false;
+    for (const { taskId, account } of await store.tasksOnLogins(organizationId, since)) {
       const person = await taskPerson(store, taskId);
-      if (person) people.add(person); else avatars = true;
+      if (!person) { nobody = true; continue; }
+      people.add(person);
+      const record = await kvJson<LoginUseRecord>(store, loginUseKey(account));
+      if (!record) removed.set(account, (removed.get(account) ?? new Set()).add(person));
+      else if (record.userId !== person) onOthers.add(person);
     }
-    if (people.size > 1 || (people.size && avatars)) out.push({ organizationId, people: [...people].sort(), avatars });
+    for (const users of removed.values()) if (users.size > 1) for (const person of users) onOthers.add(person);
+    if (onOthers.size || nobody) out.push({ organizationId, people: [...people].sort(), onOthers: [...onOthers].sort(), nobody });
   }
   return out;
 }

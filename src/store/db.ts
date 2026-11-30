@@ -9468,14 +9468,16 @@ export class Store {
     });
   }
 
-  /** Tasks of an organization with a turn on a subscription login since `since`. */
-  async tasksOnLogins(organizationId: string, since: number): Promise<string[]> {
+  /** Tasks of an organization with a turn on a subscription login since `since`, and which. */
+  async tasksOnLogins(organizationId: string, since: number): Promise<Array<{ taskId: string; account: string }>> {
     const rows = await this.readRows<{ taskId: string; metadata: string | null }>(`SELECT DISTINCT taskId, metadata FROM usage_events
       WHERE organizationId=? AND kind='agent.tokens' AND startedAt>=? AND taskId IS NOT NULL AND metadata IS NOT NULL`, [organizationId, since]);
-    return [...new Set(rows.flatMap((row) => {
+    const found = new Map<string, { taskId: string; account: string }>();
+    for (const row of rows) {
       const account = (JSON.parse(row.metadata!) as { account?: string }).account;
-      return account?.startsWith('login:') || account?.startsWith('ambient:') ? [row.taskId] : [];
-    }))];
+      if (account?.startsWith('login:') || account?.startsWith('ambient:')) found.set(`${row.taskId} ${account}`, { taskId: row.taskId, account });
+    }
+    return [...found.values()];
   }
 
   /** When each of these tasks finished, for those that have. */

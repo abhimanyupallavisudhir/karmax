@@ -243,6 +243,15 @@ describe('whose turns a login may run', () => {
     await expect(run('jane', configHomes.ensure('claude', 'mine', side.id))).rejects.toThrow(/not available to this organization/);
   });
 
+  it('runs its person\'s own tasks where it is kept though they are no member (an operator), and no one else\'s there', async () => {
+    const { acme, project } = await team();
+    const login = signIn(acme.id);
+    await setLoginUse(store, login, 'personal', 'operator');
+    // A draft made for Olivia, which the operator started.
+    expect(await order(await taskFor('operator', project.id, { createdBy: { kind: 'user', userId: 'olivia' } }))).toEqual([login]);
+    expect(await order(await taskFor('olivia', project.id))).toEqual([`missing:${acme.id}:claude:personal:operator`]);
+  });
+
   it('a login nobody recorded is its organization owner’s, and nobody’s without one (hosted)', async () => {
     const { acme, project } = await team();
     const login = signIn(acme.id);
@@ -423,7 +432,7 @@ describe('logins from before they were personal', () => {
     expect(JSON.parse((await store.kvGet(loginUseKey(`login:${acme.id}:claude:main`)))!).userId).toBe('olivia');
   });
 
-  it('lists the organizations where more than one person’s turns ran on a login in the last 30 days', async () => {
+  it('lists the organizations where turns ran on a login that was not their person’s in the last 30 days', async () => {
     const { acme, side, project, sideProject } = await team();
     const spend = async (task: { id: string; projectId: string }, organizationId: string, account: string, startedAt = Date.now()) =>
       store.recordUsage({ id: `usage-${Math.random()}`, organizationId, projectId: task.projectId, taskId: task.id, kind: 'agent.tokens', quantity: 10, unit: 'token',
@@ -433,10 +442,16 @@ describe('logins from before they were personal', () => {
     await spend(bobs, acme.id, `key:handle:anthropic:${acme.id}:work`);
     await spend(bobs, acme.id, `login:${acme.id}:claude:main`, Date.now() - 40 * 86_400_000);
     await spend(await taskFor('jane', sideProject.id), side.id, `login:${side.id}:claude:main`);
+    // Hers, in her own organization and here: nobody else's turns on it.
+    for (const id of [acme.id, side.id]) await setLoginUse(store, signIn(id), 'personal', 'jane');
     const shared = async () => (await migrateLoginUse({ store, configHomes }))!.shared;
     expect(await shared()).toEqual([]);
     await store.kvDelete(LOGIN_USE_MIGRATION_KEY);
     await spend(bobs, acme.id, `login:${acme.id}:claude:main`);
-    expect(await shared()).toEqual([{ organizationId: acme.id, people: ['bob', 'jane'], avatars: false }]);
+    expect(await shared()).toEqual([{ organizationId: acme.id, people: ['bob', 'jane'], onOthers: ['bob'], nobody: false }]);
+    // One person only, but on a login someone else signed in (an operator, for them).
+    await setLoginUse(store, `login:${side.id}:claude:main`, 'personal', 'olivia');
+    await store.kvDelete(LOGIN_USE_MIGRATION_KEY);
+    expect((await shared()).find((row) => row.organizationId === side.id)).toEqual({ organizationId: side.id, people: ['jane'], onOthers: ['jane'], nobody: false });
   });
 });

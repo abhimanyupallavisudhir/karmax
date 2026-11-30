@@ -86,7 +86,10 @@ async function mayUse(store: Store, use: LoginUse | undefined, organizationId: s
   if (!use || use.kind === 'team') return true;
   // A self-hosted installation nobody has signed in to has one user: its operator.
   if (!use.userId) return !store.hosted && !(await store.listOrganizationMemberships(organizationId)).length;
-  return person === use.userId && !!await store.organizationMembership(organizationId, person);
+  // Someone who lost access here acts for nobody here: minting the turn's
+  // token refuses (TokenAuthority), so whose it is decides. An operator who
+  // signed one in for themselves need not be a member.
+  return person === use.userId;
 }
 
 /** What one person's turns (nobody's: an Avatār's) may run on in one organization. */
