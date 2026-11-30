@@ -4689,6 +4689,11 @@ html[data-theme="dark"] .github-signin-btn:active,
 }
 .mf-effort-chip:hover { border-color: var(--line-strong); color: var(--ink); }
 .mf-effort-chip.on { background: var(--surface); border-color: var(--accent); color: var(--ink); }
+/* As wide as the "auto" chip it stands in for, so the rows line up; shows a dash. */
+.mf-effort-chip.mf-effort-none { position: relative; color: transparent; cursor: help; }
+.mf-effort-chip.mf-effort-none:hover { border-color: transparent; color: transparent; }
+.mf-effort-none::after { content: "–"; position: absolute; inset: 0; display: grid; place-items: center; color: var(--ink-3); }
+.mf-effort.mf-effort-off { background: none; color: var(--ink-3); text-decoration: line-through; }
 .parameter-fields .agent-controls:has(.model-field) { grid-template-columns: minmax(0, 1fr); }
 .parameter-fields .agent-controls:has(.model-field):has(.pf-maxturns) { grid-template-columns: minmax(0, 1fr) 90px; }
 .parameter-fields .agent-field .agent-controls .model-field > input { font-family: var(--font-mono); font-size: var(--fs-12h); }

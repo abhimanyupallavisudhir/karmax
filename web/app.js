@@ -1372,7 +1372,20 @@ function modelFaceHtml(spec) {
   if (!spec?.provider) return '';
   return `<span class="mf-harness" data-harness="${esc(spec.provider)}">${esc(harnessLabel(spec.provider))}</span>`
     + `<span class="mf-name">${esc(modelLabel(spec.provider, spec.model))}</span>`
-    + (spec.effort ? `<span class="mf-effort">${esc(spec.effort)}</span>` : '');
+    + (spec.effort ? `<span class="mf-effort${effortTip(spec) ? ' mf-effort-off' : ''}">${esc(spec.effort)}</span>` : '');
+}
+// What the catalog says of a model's effort: its levels, [] when it has no
+// effort setting, undefined when it does not say (a model typed by hand).
+function catalogEffort(provider, model) {
+  const levels = S.modelCatalog?.[provider]?.find((x) => x.id === model)?.effort;
+  return Array.isArray(levels) ? levels : undefined;
+}
+const NO_EFFORT_TIP = 'This model has no effort setting';
+// Why a chosen effort does nothing, when the catalog knows it does nothing.
+function effortTip(spec) {
+  const levels = spec?.effort ? catalogEffort(spec.provider, spec.model) : undefined;
+  if (!levels || levels.includes(spec.effort)) return '';
+  return levels.length ? `This model has no ${spec.effort} effort` : NO_EFFORT_TIP;
 }
 
 // Models someone picks, most frequent and recent first (per browser, like the
@@ -1457,7 +1470,7 @@ function filterModelRows(rows, query) {
 const CHART_ICON = '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M2 2v12h12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="6" cy="10" r="1.3" fill="currentColor"/><circle cx="9" cy="6.5" r="1.3" fill="currentColor"/><circle cx="12.5" cy="4.5" r="1.3" fill="currentColor"/><circle cx="11" cy="10.5" r="1.3" fill="currentColor"/></svg>';
 function modelFieldHtml(cls, spec, { placeholder = 'harness:model:effort' } = {}) {
   return `<div class="combo model-field">
-    <input class="${esc(cls)}" value="${esc(formatModelRef(spec))}" aria-label="Model" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false" />
+    <input class="${esc(cls)}" value="${esc(formatModelRef(spec))}" aria-label="Model" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false"${effortTip(spec) ? ` title="${esc(effortTip(spec))}"` : ''} />
     <div class="mf-face" aria-hidden="true">${spec?.provider ? modelFaceHtml(spec) : ''}</div>
     ${S.meta?.modelBenchmarks ? `<button type="button" class="mf-chart" title="Compare models by intelligence, cost and time" aria-label="Compare models">${CHART_ICON}</button>` : ''}
     <button type="button" class="combo-caret" tabindex="-1" aria-label="Show models">▾</button>
@@ -1473,6 +1486,8 @@ function setModelField(root, spec) {
   const input = modelFieldInput(root);
   if (!input) return;
   input.value = formatModelRef(spec);
+  // The face lets the pointer through to the input, so the input says why.
+  if (effortTip(spec)) input.title = effortTip(spec); else input.removeAttribute('title');
   const face = root.querySelector('.mf-face');
   if (face) face.innerHTML = spec?.provider ? modelFaceHtml(spec) : '';
 }
@@ -1494,7 +1509,10 @@ function wireModelField(field, { fallbackProvider } = {}) {
         <span class="mf-row-name" title="${esc(row.description || row.model)}">${esc(row.label)}${row.label !== row.model ? ` <code>${esc(row.model)}</code>` : ''}</span>
         <span class="mf-efforts">${row.efforts.length ? ['', ...EFFORT_ORDER].map((effort) => effort && !row.efforts.includes(effort)
           ? `<span class="mf-effort-chip mf-effort-gap" aria-hidden="true">${esc(effort)}</span>`
-          : `<button type="button" tabindex="-1" class="mf-effort-chip${effort === (row.effort || '') && (effort || row.isCurrent) ? ' on' : ''}" data-effort="${esc(effort)}"${effort ? '' : ' title="Provider default"'}>${esc(effort || 'auto')}</button>`).join('') : ''}</span>
+          : `<button type="button" tabindex="-1" class="mf-effort-chip${effort === (row.effort || '') && (effort || row.isCurrent) ? ' on' : ''}" data-effort="${esc(effort)}"${effort ? '' : ' title="Provider default"'}>${esc(effort || 'auto')}</button>`).join('')
+          // In the "auto" slot, the other slots kept so it lines up with the chips above.
+          : catalogEffort(row.provider, row.model)?.length === 0 ? `<span class="mf-effort-chip mf-effort-none" title="${NO_EFFORT_TIP}" aria-label="${NO_EFFORT_TIP}">auto</span>`
+            + EFFORT_ORDER.map((effort) => `<span class="mf-effort-chip mf-effort-gap" aria-hidden="true">${effort}</span>`).join('') : ''}</span>
       </div>`).join('')
       : '<div class="combo-empty">No matching models — any harness:model:effort works</div>';
     menu.querySelector('.mf-row.active')?.scrollIntoView({ block: 'nearest' });

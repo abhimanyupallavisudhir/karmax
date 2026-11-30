@@ -155,3 +155,55 @@ export function codexReasoningEffort(model: string | undefined, effort?: string)
   if (effort === 'low' || effort === 'medium' || effort === 'high') return effort;
   return undefined;
 }
+
+/**
+ * The effort levels an OpenCode model takes, read from its models.dev entry the
+ * way the pinned OpenCode reads it (`ProviderTransform.reasoningVariants`,
+ * opencode 1.18.35): `reasoning_options`' effort values; a thinking budget
+ * becomes `high` and `max`; `[]` or a mere on/off toggle has no levels; a
+ * model that does not reason has none. Kept to tavya's levels (`none`,
+ * `minimal` and vendor words such as `default` are not offered).
+ *
+ * Returns `undefined` when the entry says nothing about it (a catalog older
+ * than `reasoning_options`): unknown, not "none". A toggle-only model is
+ * where OpenCode falls back to its own guess (`low`/`medium`/`high` on
+ * OpenRouter for every lab): the model itself can only switch thinking on or
+ * off, so it is offered no levels and runs at its default.
+ */
+export function openCodeEffortLevels(entry: { reasoning?: unknown; reasoning_options?: unknown } | undefined,
+  vendor?: string): Effort[] | undefined {
+  if (!entry || typeof entry.reasoning !== 'boolean') return undefined;
+  if (!entry.reasoning) return [];
+  const options = entry.reasoning_options;
+  if (!Array.isArray(options)) return undefined;
+  const effort = options.find((option) => option?.type === 'effort');
+  const refused = (vendor && OPENCODE_REFUSED_EFFORT[vendor]) || [];
+  if (effort) {
+    const values = Array.isArray(effort.values) ? effort.values : [];
+    return EFFORTS.filter((level) => values.includes(level) && !refused.includes(level));
+  }
+  if (options.some((option) => option?.type === 'budget_tokens')) return ['high', 'max'];
+  return [];
+}
+
+/**
+ * Levels a vendor's model has but the pinned OpenCode cannot send, by OpenCode
+ * provider. OpenCode 1.18.35 (and 1.19.6) bundle @ai-sdk/google 3.0.73, whose
+ * `thinkingLevel` is `minimal|low|medium|high`: Gemini 4 Neon and Hydrogen take
+ * `xhigh` too (Google's thinking docs), but the turn fails before any request
+ * ("invalid google provider options"). Through OpenRouter it is sent. Drop an
+ * entry once the pinned OpenCode's SDK accepts it (`tests/opencode-effort.test.ts`
+ * captures the request).
+ */
+export const OPENCODE_REFUSED_EFFORT: Readonly<Record<string, readonly Effort[]>> = {
+  google: ['xhigh'],
+};
+
+/** Kimi Code is tavya's own OpenCode provider (`kimi/…`, acp.ts
+ * `openCodeConfig`), so OpenCode knows nothing of its effort levels unless
+ * tavya declares them: models.dev's `kimi-code-plan-global` entries. */
+export const KIMI_CODE_EFFORT: Readonly<Record<string, readonly Effort[]>> = {
+  k3: ['low', 'high', 'max'],
+  'kimi-for-coding': ['low', 'high', 'max'],
+  'kimi-for-coding-highspeed': [],
+};
