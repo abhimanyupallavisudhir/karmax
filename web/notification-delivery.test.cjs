@@ -42,7 +42,7 @@ function browser() {
   });
   // Module-level state connectWs reads: reconnect backoff and the vault-approvals repaint hook.
   vm.runInContext('let inboxRefreshTimer; let wsHadDropped = false; let wsRetryMs = 1500; let refreshVaultRequests = null;\n' +
-    ['urgencyRank', 'inboxArrivals', 'loadInbox', 'inboxState', 'inboxEventChanges', 'spaceOut', 'scheduleInboxReload', 'refreshTaskSoon', 'connectWs', 'isCrossProjectList', 'forgetReviewArtifactUrls']
+    ['urgencyRank', 'inboxArrivals', 'loadInbox', 'inboxState', 'inboxEventChanges', 'spaceOut', 'scheduleInboxReload', 'refreshTaskSoon', 'connectWs', 'isCrossProjectList']
       .map(extractFn).join('\n'), ctx);
   return { ctx, state, alerts, timers, respond: (value) => { response = value; } };
 }
@@ -98,7 +98,7 @@ test('failed fetch preserves arrivals and inbox instead of replaying the backlog
 
 test('review checkpoint refreshes the selected task without clearing streaming output or notifying the inbox', () => {
   const b = browser();
-  b.ctx.reviewArtifactUrls.set('task\n0\nlaunch.mp4', {}).set('other\n0\nlaunch.mp4', {});
+  b.ctx.reviewArtifactUrls.set('task\nart_old', {}).set('other\nart_other', {});
   b.state.selected = 'task';
   b.state.taskEvents = [];
   b.state.liveOutput = 'Still working';
@@ -109,8 +109,9 @@ test('review checkpoint refreshes the selected task without clearing streaming o
   assert.equal(refreshes, 1);
   assert.equal(b.state.liveOutput, 'Still working');
   assert.equal(b.timers.length, 0);
-  // A republished Review names new saved copies: its old signed URLs are dropped.
-  assert.deepEqual([...b.ctx.reviewArtifactUrls.keys()], ['other\n0\nlaunch.mp4']);
+  // Signed URLs are kept by the saved copy they name, whose bytes never change:
+  // a republished Review names new copies, so nothing needs dropping here.
+  assert.deepEqual([...b.ctx.reviewArtifactUrls.keys()], ['task\nart_old', 'other\nart_other']);
 });
 
 test('opening a task reads its asks, winning over an in-flight inbox fetch without hiding later arrivals', async () => {

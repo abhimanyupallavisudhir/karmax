@@ -1677,6 +1677,9 @@ export interface ReviewAction {
   operation?: 'approve' | 'deny';
   /** Set when served: its spend request was already decided, so nobody is asked any more. */
   resolved?: 'approved' | 'denied';
+  /** Set when served: the saved copy (its artifact id, which names its content)
+   * an `open` file shows now, so a page can tell that it was attached again. */
+  artifact?: string;
 }
 
 export interface ReviewInfo {
