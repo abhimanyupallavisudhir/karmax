@@ -15204,7 +15204,11 @@ function conversationEntries(t, events = S.taskEvents) {
       const source = message.sourceActivity;
       if (source) {
         const ref = `${source.turnId}/${source.id}/${source.attempt}`;
-        if (providerActivityRefs.has(ref)) return answer(activities.get(ref));
+        if (providerActivityRefs.has(ref)) {
+          // A reply joining its closing text around open_pr or pause: each part is the answer.
+          for (const part of source.parts || []) answer(activities.get(`${source.turnId}/${part}/${source.attempt}`));
+          return answer(activities.get(ref));
+        }
         // A provider may replace the final item id while completing a streamed
         // message. Keep the identity check primary, then fall back only inside
         // that same turn/attempt so a genuinely repeated reply in another turn

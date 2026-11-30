@@ -148,6 +148,16 @@ ok(answerOf(conversationEntries({ role: 'do', messages: [
 ok(answerOf(conversationEntries({ role: 'do', messages: [{ id: 'legacy-a1', role: 'agent', text: 'All done', ts: 2 }] })) === 'All done',
   'a historical transcript copy marks its answer by text');
 ok(answerOf(conversationEntries({ role: 'do', messages: [] })) === '', 'without a transcript reply nothing is an answer yet');
+// #1099: the report written before open_pr and the line after it are one reply;
+// both stay in view, not just the line that points to the report.
+S.taskEvents.push({ seq: 4.5, ts: 1710000004500, type: 'agent.activity', payload: {
+  role: 'do', turnId: 'turn-1', attempt: 1, id: 'after-open-pr', kind: 'message', phase: 'completed', title: 'Sent back to Review.',
+} });
+const joined = conversationEntries({ role: 'do', messages: [{ id: 'a-joined', role: 'agent', text: 'All done\n\nSent back to Review.', ts: 2,
+  sourceActivity: { turnId: 'turn-1', id: 'after-open-pr', attempt: 1, parts: ['reply', 'after-open-pr'] } }] });
+ok(answerOf(joined) === 'All done|Sent back to Review.', 'every part of a joined reply is an answer; narration is not');
+ok(!joined.some((entry) => entry.message?.id === 'a-joined'), 'a joined reply is shown once, as its parts');
+S.taskEvents = S.taskEvents.filter((event) => event.seq !== 4.5);
 S.taskEvents = S.taskEvents.filter((event) => event.seq !== 3.5);
 S.explanationErrors['activity:4'] = { code: 'explanation_api_key_missing', provider: 'openrouter' };
 const missingKey = renderConversationEntry(entries.find((entry) => entry.sourceKey === 'activity:4'));

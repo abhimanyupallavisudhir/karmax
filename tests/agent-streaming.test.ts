@@ -203,6 +203,26 @@ describe('Claude Agent SDK text deltas (LT-5)', () => {
     expect(activities.filter((a) => a.kind === 'message').map((a) => a.title)).toEqual(['Looking at the diff', 'Done']);
     expect(turn.output).toBe('Done');
   });
+
+  it("marks a sub-agent's tool calls and their results as its own, not the agent's (#1099)", async () => {
+    sdk.query = (args: any) => (async function* () {
+      const consumed: string[] = [];
+      void (async () => { for await (const m of args.prompt) consumed.push(m.uuid); })();
+      yield { type: 'system', subtype: 'init', session_id: 'sess-1' };
+      await sleep(5);
+      yield { type: 'assistant', uuid: 'a1', user_message_uuids: consumed, parent_tool_use_id: null, message: { content: [{ type: 'text', text: 'The report' }] } };
+      yield { type: 'assistant', uuid: 'b1', parent_tool_use_id: 'task-1', message: { content: [{ type: 'tool_use', id: 'sub-t', name: 'Bash', input: { command: 'ls' } }] } };
+      yield { type: 'user', parent_tool_use_id: 'task-1', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'sub-t', content: 'a' }] } };
+      yield { type: 'assistant', uuid: 'a2', parent_tool_use_id: null, message: { content: [{ type: 'tool_use', id: 'own-t', name: 'Bash', input: { command: 'pwd' } }] } };
+      yield { type: 'result', subtype: 'success', session_id: 'sess-1', num_turns: 2 };
+    })();
+    const activities: any[] = [];
+    await new ClaudeAdapter().runTurn({
+      ...input(), world: { handle: { id: 'task_stream', root: process.cwd() } } as any, resolvedAuth: { configHome: process.cwd() },
+    }, toolContext([], activities));
+    expect(activities.filter((a) => a.id === 'sub-t').map((a) => [a.phase, a.bySubagent])).toEqual([['started', true], ['completed', true]]);
+    expect(activities.find((a) => a.id === 'own-t')).not.toHaveProperty('bySubagent');
+  });
 });
 
 /** A stub provider endpoint: each request takes the next scripted reply. */

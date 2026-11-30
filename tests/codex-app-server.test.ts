@@ -40,6 +40,10 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       for (const delta of ['d', 'o', 'ne']) send({ method: 'item/agentMessage/delta', params: { threadId: 'thread-new', turnId: 'turn-1', itemId: 'msg-1', delta } });
     }
     send({ method: 'item/completed', params: { item: { type: 'agentMessage', id: 'msg-1', text: 'done' } } });
+    if (process.env.STUB_MODE === 'subagent') {
+      send({ method: 'item/started', params: { threadId: 'thread-child', turnId: 'turn-c', item: { type: 'commandExecution', id: 'child-cmd', command: 'npm test' } } });
+      send({ method: 'item/completed', params: { threadId: 'thread-child', turnId: 'turn-c', item: { type: 'agentMessage', id: 'child-msg', text: 'sub-agent finished' } } });
+    }
     const mode = process.env.STUB_MODE || 'completed';
     if (mode === 'steer-race') { send({ method: 'turn/started', params: { turn: { id: 'turn-1' } } }); return; }
     if (mode === 'tool') {
@@ -191,6 +195,14 @@ describe('CodexAdapter app-server security policy', () => {
   });
 
   // Model gateways (wiki features/model-gateways): Codex itself, with a model provider for the gateway.
+  it("keeps a sub-agent thread's work and words out of the agent's answer (#1099)", async () => {
+    const activities: any[] = [];
+    await run(undefined, 'subagent', false, { emitActivity: (activity: any) => { activities.push(activity); } });
+    expect(lastResult.output).toBe('done');
+    expect(activities.filter((a) => a.bySubagent).map((a) => a.id)).toEqual(['child-cmd', 'child-msg']);
+    expect(activities.find((a) => a.id === 'msg-1')).not.toHaveProperty('bySubagent');
+  });
+
   it('runs Codex through a model gateway as a Responses provider, its key in the environment only', async () => {
     auth = { gateway: { baseUrl: 'https://openrouter.example/api/v1', apiKey: 'sk-or-org', model: 'openai/gpt-6.1-sol' } };
     try {

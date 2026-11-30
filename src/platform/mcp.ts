@@ -3,7 +3,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { updateTodos } from './todo-tool.js';
 import { z } from 'zod';
 import { KarmaxApi, CapabilityError } from './api.js';
-import { PLATFORM_API_CATALOG } from './catalog.js';
+import { ACTIONS_REPOSITORY, PLATFORM_API_CATALOG } from './catalog.js';
 import { URGENCY_LEVELS, type AgentSpec, type AuthorizationSelection, type Provider, type Urgency } from '../domain/types.js';
 import {
   AGENT_ROLE_NAMES, PLATFORM_REQUEST_BODY_SCHEMA, PLATFORM_REQUEST_EXCLUDED_PATHS,
@@ -716,9 +716,9 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
   }, async (a) => wrap(async () => (await ops.removeFollowUpTrigger(a.taskId, a.triggerId))));
   server.registerTool('list_events', { description: `Read durable ${BRAND} events for a task after an optional sequence number.`, inputSchema: { taskId: z.string(), since: z.number().int().nonnegative().default(0) } }, async (a) => wrap(async () => (await ops.listEvents(a.taskId, a.since))));
   server.registerTool('list_github_actions_runs', {
-    description: 'List GitHub Actions workflow runs for a repository attached to the calling task’s project. The GitHub credential remains in the control plane.',
+    description: 'List GitHub Actions workflow runs of a repository: the calling task’s project’s, or any other project’s you are authorized in. Requires github:actions:read in the repository’s project. The GitHub credential remains in the control plane.',
     inputSchema: {
-      repository: z.string().optional(), branch: z.string().optional(), event: z.string().optional(),
+      repository: z.string().optional().describe(ACTIONS_REPOSITORY), branch: z.string().optional(), event: z.string().optional(),
       status: z.enum(['completed', 'action_required', 'cancelled', 'failure', 'neutral', 'skipped', 'stale',
         'success', 'timed_out', 'in_progress', 'queued', 'requested', 'waiting', 'pending']).optional(),
       workflow: z.union([z.string(), z.number().int().positive()]).optional(),
@@ -726,13 +726,13 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     },
   }, async (a) => wrap(async () => (await ops.listGithubActionsRuns(a))));
   server.registerTool('list_github_actions_workflows', {
-    description: 'Discover workflow ids, paths and enabled states for an attached repository. Requires github:actions:read.',
-    inputSchema: { repository: z.string().optional(), page: z.number().int().min(1).max(1000).optional(),
+    description: 'Discover a repository’s workflow ids, paths and enabled states. Requires github:actions:read in the repository’s project.',
+    inputSchema: { repository: z.string().optional().describe(ACTIONS_REPOSITORY), page: z.number().int().min(1).max(1000).optional(),
       perPage: z.number().int().min(1).max(100).optional() },
   }, async (a) => wrap(async () => (await ops.listGithubActionsWorkflows(a))));
   server.registerTool('inspect_github_actions_run', {
     description: 'Inspect Actions evidence with read authority. Default failure diagnostics; jobs/artifacts are paginated. log selects any job conclusion by jobId and attempt, returning bounded tail output; annotations selects job check diagnostics; pending-deployments shows current approval waits. Check tailComplete/truncation flags. Run headSha or success/skipped does not prove deployment; correlate explicit target, readiness, completion and rollback evidence. Tokens and signed URLs never returned.',
-    inputSchema: { repository: z.string().optional(), runId: z.number().int().positive(),
+    inputSchema: { repository: z.string().optional().describe(ACTIONS_REPOSITORY), runId: z.number().int().positive(),
       view: z.enum(['failure', 'jobs', 'log', 'artifacts', 'annotations', 'pending-deployments']).optional(),
       attempt: z.number().int().positive().optional(), jobId: z.number().int().positive().optional(),
       page: z.number().int().min(1).max(1000).optional(), perPage: z.number().int().min(1).max(100).optional(),
@@ -741,12 +741,12 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     },
   }, async (a) => wrap(async () => (await ops.inspectGithubActionsRun(a))));
   server.registerTool('manage_github_actions_run', {
-    description: 'Rerun failed jobs, rerun an entire run, or cancel a run in a repository attached to this task’s project. Requires separately approved GitHub Actions write authority.',
-    inputSchema: { repository: z.string().optional(), runId: z.number().int().positive(), action: z.enum(['rerun-failed', 'rerun', 'cancel']) },
+    description: 'Rerun failed jobs, rerun an entire run, or cancel a run. Requires github:actions:write in the repository’s project.',
+    inputSchema: { repository: z.string().optional().describe(ACTIONS_REPOSITORY), runId: z.number().int().positive(), action: z.enum(['rerun-failed', 'rerun', 'cancel']) },
   }, async (a) => wrap(async () => (await ops.manageGithubActionsRun(a))));
   server.registerTool('dispatch_github_actions_workflow', {
-    description: 'Dispatch a workflow on a ref in a repository attached to this task’s project. Requires separately approved GitHub Actions write authority.',
-    inputSchema: { repository: z.string().optional(), workflow: z.union([z.string(), z.number().int().positive()]),
+    description: 'Dispatch a workflow on its repository’s default branch. Requires github:actions:write in the repository’s project.',
+    inputSchema: { repository: z.string().optional().describe(ACTIONS_REPOSITORY), workflow: z.union([z.string(), z.number().int().positive()]),
       ref: z.string(), inputs: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional() },
   }, async (a) => wrap(async () => (await ops.dispatchGithubActionsWorkflow(a))));
   server.registerTool('publish_task_branch', {
