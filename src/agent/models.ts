@@ -12,11 +12,14 @@ import type { Provider } from '../domain/types.js';
 import type { AcpProvider } from './provider-registry.js';
 import { selectAcpAuthMethod } from './acp.js';
 import { BRAND } from '../domain/brand.js';
+import { EFFORTS, KIMI_CODE_EFFORT, openCodeEffortLevels } from './effort.js';
 
 export interface AvailableModel {
   id: string;
   displayName?: string;
   description?: string;
+  /** The effort levels the model takes; `[]`: it has no effort setting;
+   * absent: not known. */
   effort?: string[];
   isDefault?: boolean;
 }
@@ -242,13 +245,15 @@ export async function codexModels(configHome?: string, timeoutMs = 10_000): Prom
   }
 }
 
-/** OpenCode's documented, model-agnostic catalog (`opencode models`). */
+/** OpenCode's documented, model-agnostic catalog (`opencode models --verbose`),
+ * each model with the effort levels ("variants") this OpenCode offers for it:
+ * for a subscription they come from the vendor (Copilot's /models). */
 export async function opencodeModels(configHome?: string, timeoutMs = 10_000): Promise<AvailableModel[]> {
   const cmd = process.env.KARMAX_OPENCODE_CMD ?? localProviderCli('opencode');
   const env = configHome
     ? scrubbedEnv({ provider: 'opencode', configHome })
     : { ...(process.env as Record<string, string>) };
-  const child = spawn(cmd, ['models'], { env, stdio: ['ignore', 'pipe', 'ignore'] });
+  const child = spawn(cmd, ['models', '--verbose'], { env, stdio: ['ignore', 'pipe', 'ignore'] });
   let output = '';
   child.stdout?.on('data', (chunk) => { output += chunk; });
   await withTimeout(new Promise<void>((resolve, reject) => {
@@ -258,8 +263,31 @@ export async function opencodeModels(configHome?: string, timeoutMs = 10_000): P
     if (!child.killed) child.kill();
     throw error;
   });
-  return [...new Set(output.split(/\r?\n/).map((line) => line.trim()).filter((line) => /^[^\s/]+\/[^\s]+$/.test(line)))]
-    .map((id) => ({ id }));
+  return parseOpenCodeModels(output);
+}
+
+/** `opencode models --verbose` prints each model's id on a line of its own,
+ * then the model as indented JSON closed by a `}` at the start of a line. */
+export function parseOpenCodeModels(output: string): AvailableModel[] {
+  const lines = output.split(/\r?\n/);
+  const models = new Map<string, AvailableModel>();
+  for (let i = 0; i < lines.length; i++) {
+    const id = lines[i]!.trim();
+    if (!/^[^\s/{}"]+\/[^\s]+$/.test(id)) continue;
+    let effort: string[] | undefined;
+    if (lines[i + 1] === '{') {
+      const end = lines.indexOf('}', i + 1);
+      if (end > i) {
+        try {
+          const variants = JSON.parse(lines.slice(i + 1, end + 1).join('\n'))?.variants;
+          if (variants && typeof variants === 'object') effort = EFFORTS.filter((level) => Object.hasOwn(variants, level));
+        } catch { /* not this OpenCode's JSON: the id alone */ }
+        i = end;
+      }
+    }
+    if (!models.has(id)) models.set(id, { id, ...(effort ? { effort } : {}) });
+  }
+  return [...models.values()];
 }
 
 /** OpenCode's own catalog source: every provider and model `opencode models`
@@ -271,10 +299,8 @@ const MODELS_DEV_TTL_MS = 6 * 60 * 60_000;
 let modelsDev: { at: number; catalog: Record<string, any>; fetcher: typeof fetch } | undefined;
 
 /** Karmax defines Kimi Code as its own OpenCode provider (acp.ts openCodeConfig). */
-const KIMI_CODE_MODELS: AvailableModel[] = [
-  { id: 'kimi/kimi-for-coding' },
-  { id: 'kimi/k3', effort: ['low', 'high', 'max'] },
-];
+export const KIMI_CODE_MODELS: AvailableModel[] = (['kimi-for-coding', 'k3'] as const)
+  .map((id) => ({ id: `kimi/${id}`, effort: [...KIMI_CODE_EFFORT[id]!] }));
 
 /**
  * The OpenCode models an organization's API keys can run, by vendor (task
@@ -324,7 +350,10 @@ export async function openCodeKeyModels(vendors: readonly string[], options: {
         kept.set(creator, count + 1);
         return true;
       })
-      .map((model) => ({ id: `${vendor}/${model.id}`, ...(typeof model.name === 'string' ? { displayName: model.name } : {}) })));
+      .map((model) => {
+        const effort = openCodeEffortLevels(model, vendor);
+        return { id: `${vendor}/${model.id}`, ...(typeof model.name === 'string' ? { displayName: model.name } : {}), ...(effort ? { effort } : {}) };
+      }));
   }
   return out;
 }

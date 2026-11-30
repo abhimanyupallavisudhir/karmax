@@ -104,7 +104,7 @@ import { CHANGE_LIMITS, FileConflictError, ProjectFileChanges, type FileChange, 
 import { createFileShare, currentFileShare, projectFileShares, publicFileShare, publicFilesHtml, revokeFileShare, type FileShare } from './file-sharing.js';
 import { cliVersionOf, olderVersion } from '../domain/cli-version.js';
 import { ResourceTooLargeError, WorkspaceConflict, WorldNotRunningError } from '../world/resources.js';
-import { acpModels, claudeModelCatalog, claudeModels, codexModelCatalog, codexModels, opencodeModels, openCodeKeyModels, openCodeLoginModels, mergeModels,
+import { KIMI_CODE_MODELS, acpModels, claudeModelCatalog, claudeModels, codexModelCatalog, codexModels, opencodeModels, openCodeKeyModels, openCodeLoginModels, mergeModels,
   modelDiscoveryFailureReason, type ModelCatalog } from '../agent/models.js';
 import { ARTIFICIAL_ANALYSIS_KEY_ENV, ArtificialAnalysis, toBenchmarks, type ModelBenchmarks } from '../agent/model-benchmarks.js';
 import type { IdentityService } from '../auth/identity.js';
@@ -10671,9 +10671,11 @@ export class Gateway {
     ]);
     // tavya's included model, first: it runs on the compute credit, with no
     // login or key of the organization's own (wiki features/included-model).
+    const listed = included ? (await openCodeKeyModels(['openrouter']).catch(() => []))
+      .find((model) => model.id === `openrouter/${included.model}`) : undefined;
     const includedEntry = included ? [{ id: `openrouter/${included.model}`,
-      displayName: `${(await openCodeKeyModels(['openrouter']).catch(() => []))
-        .find((model) => model.id === `openrouter/${included.model}`)?.displayName ?? included.model} · included`,
+      displayName: `${listed?.displayName ?? included.model} · included`,
+      ...(listed?.effort ? { effort: listed.effort } : {}),
       description: 'Included: charged to your compute credit, no login needed' }] : [];
     const opencode = mergeModels([includedEntry, opencodeLogins, opencodeKeys]);
     // Discovery is best-effort (offline/old CLI/expired login). Keep the existing
@@ -10686,8 +10688,7 @@ export class Gateway {
       // With no OpenCode credential at all, a few real models show what a key
       // would unlock; a task on one waits for that key (Credentials).
       opencode: opencode.length ? opencode : [
-        { id: 'kimi/kimi-for-coding' },
-        { id: 'kimi/k3', effort: ['low', 'high', 'max'] },
+        ...KIMI_CODE_MODELS,
         { id: 'anthropic/claude-sonnet-5' },
         { id: 'openrouter/anthropic/claude-sonnet-5' },
       ],
