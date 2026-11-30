@@ -805,6 +805,83 @@ describe('GitHub-authoritative merge activity', () => {
       });
   });
 
+  // #1112: consent is not authorship. The pull request lands as the person
+  // whose work it is, with the account the task pushed and opened it with.
+  describe('the account a pull request lands with', () => {
+    async function land(options: { stamped: 'task' | 'parent'; creatorCanMerge?: boolean }) {
+      const puts: Array<{ auth: string; body: any }> = [];
+      const approvals: Array<{ auth: string; body: any }> = [];
+      const fetcher = (async (input: string | URL | Request, init: RequestInit = {}) => {
+        const url = new URL(String(input));
+        const method = init.method ?? 'GET';
+        if (method === 'GET') return Response.json({
+          number: 7, node_id: 'PR_node', html_url: 'https://github.test/acme/widgets/pull/7', state: 'open',
+          merged: false, head: { ref: 'tavya/task_merge', sha: 'reviewed-head' }, base: { ref: 'main' },
+        });
+        if (method === 'PUT' && url.pathname.endsWith('/merge')) {
+          puts.push({ auth: new Headers(init.headers).get('authorization') ?? '', body: JSON.parse(String(init.body)) });
+          return Response.json({ merged: true, sha: 'merge-sha', message: 'merged' });
+        }
+        if (method === 'POST' && url.pathname.endsWith('/reviews')) {
+          approvals.push({ auth: new Headers(init.headers).get('authorization') ?? '', body: JSON.parse(String(init.body)) });
+          return Response.json({ id: 1 });
+        }
+        return Response.json({ message: 'not found' }, { status: 404 });
+      }) as typeof fetch;
+      // The owner's Active account is another of theirs: what a coordinator was
+      // pinned to (#1070) or what they switched to after the task started.
+      const app = {
+        activeUserAccountId: async (userId: string) => `${userId}-active`,
+        repositoryPermission: async (userId: string, _slug: string, accountId?: string) => {
+          const canMerge = userId === 'owner' ? (options.creatorCanMerge ?? true) && accountId === '111' : true;
+          return { slug: SLUG, permission: canMerge ? 'write' : 'read', canMerge };
+        },
+        userAccessToken: async (userId: string, opts: { accountId?: string } = {}) =>
+          `${userId}:${opts.accountId ?? (await app.activeUserAccountId(userId))}`,
+      };
+      const core = await coreFor({ options: { apiBase: 'https://api.github.test', fetch: fetcher } }, app);
+      (await core.store.claimPersonalOrganization('owner'));
+      const project = (await core.store.createProject('Merge as the task'));
+      (await core.store.setOrganizationMembership(project.organizationId!, 'reviewer', 'member'));
+      const parent = options.stamped === 'parent'
+        ? (await core.store.createTask({ projectId: project.id, title: 'Parent', workflow: 'software-dev',
+          workflowVersion: '1.12.0', params: { prompt: 'x', _githubAccountId: '111' }, createdBy: { kind: 'user', userId: 'owner' } }))
+        : undefined;
+      const task = (await core.store.createTask({ projectId: project.id, title: 'Merge me', workflow: 'software-dev',
+        workflowVersion: '1.12.0', params: { prompt: 'x', ...(options.stamped === 'task' ? { _githubAccountId: '111' } : {}) },
+        ...(parent ? { parentTaskId: parent.id } : {}), createdBy: { kind: 'user', userId: 'owner' } }));
+      // A reviewer who can merge confirmed it (as the CEO did #1099).
+      (await core.store.appendEvent({ taskId: task.id, type: 'task.confirmation-voted', ts: 1,
+        payload: { userId: 'reviewer', satisfied: true, githubMergeAuthorized: true,
+          githubPrHeads: [{ slug: SLUG, number: 7, headSha: 'reviewed-head' }] } }));
+      const result = await core.mergeGithubPrs({ id: task.id, kind: 'worktree', branch: 'tavya/task_merge',
+        base: 'main', repo: tmp, root: tmp } as any, [{ repo: 'widgets', slug: SLUG, number: 7,
+        url: 'https://github.test/acme/widgets/pull/7', state: 'open', headSha: 'reviewed-head' }]);
+      return { result, puts, approvals };
+    }
+
+    it('is the task\'s own, never the confirmer\'s, when the task\'s account can merge', async () => {
+      const { result, puts, approvals } = await land({ stamped: 'task' });
+      expect(result).toMatchObject({ status: 'merged', actorUserId: 'owner' });
+      expect(puts).toEqual([{ auth: 'Bearer owner:111', body: expect.objectContaining({ sha: 'reviewed-head' }) }]);
+      // The Review is still mirrored on GitHub as the reviewer who gave it.
+      expect(approvals).toEqual([{ auth: 'Bearer reviewer:reviewer-active',
+        body: expect.objectContaining({ commit_id: 'reviewed-head', event: 'APPROVE' }) }]);
+    });
+
+    it('is the one its pull request was opened with when the task inherits it, not the person\'s Active one', async () => {
+      const { result, puts } = await land({ stamped: 'parent' });
+      expect(result).toMatchObject({ status: 'merged', actorUserId: 'owner' });
+      expect(puts.map((put) => put.auth)).toEqual(['Bearer owner:111']);
+    });
+
+    it('falls to a confirmer only when GitHub refuses the task\'s account the merge', async () => {
+      const { result, puts } = await land({ stamped: 'task', creatorCanMerge: false });
+      expect(result).toMatchObject({ status: 'merged', actorUserId: 'reviewer' });
+      expect(puts.map((put) => put.auth)).toEqual(['Bearer reviewer:reviewer-active']);
+    });
+  });
+
   describe('a person without GitHub whom tavya lets land the work', () => {
     async function landing(options: { linked?: boolean; level?: 'developer' | 'viewer' } = {}) {
       const requests: Array<{ auth: string | null; method: string; path: string; body: any }> = [];
@@ -912,7 +989,8 @@ describe('GitHub-authoritative merge activity', () => {
       base: 'main', repo: tmp, root: tmp } as any, [{ repo: 'widgets', slug: SLUG, number: 17,
       nodeId: 'PR_conflict', url: 'https://github.test/acme/widgets/pull/17', state: 'open',
       headSha: 'reviewed-head' }])).resolves.toMatchObject({
-        status: 'needs-revision', actorUserId: 'reviewer',
+        // The task's person lands it; the reviewer only consented (#1112).
+        status: 'needs-revision', actorUserId: 'owner',
         detail: expect.stringMatching(/conflicts with its target/i),
       });
     expect(methods).not.toContain('PUT');

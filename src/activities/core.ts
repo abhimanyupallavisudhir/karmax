@@ -86,6 +86,7 @@ import { authorizingAvatar, avatarAllows, avatarAuthorizationCapabilities, avata
 import { DELEGATED_PROFILE, delegatedFromParent } from '../platform/delegation.js';
 import { baseTaskAuthority, delegationReaching, personGrantNow, taskAuthorityNow, tokenScopeOf } from '../platform/task-authority.js';
 import { restoreLapsedDelegations } from '../platform/delegation-restore.js';
+import { followActiveGithubAccount } from '../platform/coordinator-github-account.js';
 import { GitProfiles, userGitScope } from '../autonomy/git-profiles.js';
 import { recordedBase, worldRepos, worldRepoSource, worldRepoTarget } from '../world/types.js';
 import { pullRequestHandle, pullRequestView, isPullRequestView, proposalCheckouts } from '../world/pr-view.js';
@@ -3312,6 +3313,15 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // Approved credential escalations recorded after creation
       // (wiki plans/PLAN-passwords §7 approve-for-task) extend the stored grant here,
       // so the next minted token carries them without touching workflow input.
+      // Between turns a permanent co-ordinator that holds nothing bound to a
+      // GitHub account takes its person's Active one (#1112).
+      if (deps.tokens && deps.githubApp) {
+        const stored = (await store.getTask(args.taskId));
+        if (stored) (await followActiveGithubAccount({ store, tokens: deps.tokens, activeAccount: activeGithubAccountId },
+          stored, world.handle.meta as { repositoryIds?: unknown } | undefined).catch((error) => {
+          console.warn(`[karmax] ${args.taskId} could not follow its person's GitHub account:`, error instanceof Error ? error.message : error);
+        }));
+      }
       const { participant, preparationTask, orgVaultItems, grant, ceiling, effective, mintScope } = await turnAuthority({
         taskId: args.taskId, task: args.task, role: args.role, participant: args.participant, organizationId, avatar });
       let token: string | undefined;
@@ -6201,11 +6211,17 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const requiresFreshReview = !intentAuthorizedLanding && events.some((event) => event.type === 'github.merge.review-stale'
         && prs.some((ref) => event.payload?.slug === ref.slug && event.payload?.number === ref.number
           && event.payload?.liveHead === ref.headSha));
+      // Consent is not authorship: whoever confirmed, the pull requests are
+      // merged as the person whose work it is, with the account the task acts
+      // as (the one that pushed and opened them). A confirmer's own account
+      // lands them only when that one cannot (GitHub refuses it the merge), and
+      // never instead of it (#1112).
+      const sponsor = creator && (!requiresFreshReview || voters.includes(creator)) ? creator : undefined;
       const candidates = [...new Set([
-        ...voters.reverse(), ...(!requiresFreshReview && creator ? [creator] : []),
+        ...(sponsor ? [sponsor] : []), ...voters.reverse(),
       ])];
       const accountFor = async (userId: string) => userId === creator
-        ? (typeof task.params?._githubAccountId === 'string' ? task.params._githubAccountId : (await deps.githubApp!.activeUserAccountId(userId)))
+        ? (await taskGithubAccountId(handle.id)) ?? (await deps.githubApp!.activeUserAccountId(userId))
         : (await deps.githubApp!.activeUserAccountId(userId));
 
       let actorUserId: string | undefined;
@@ -6264,6 +6280,21 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
 
       const accountId = landedByApp ? undefined : (await accountFor(actorUserId));
       const api = landedByApp?.api ?? prApiForUser(actorUserId, accountId);
+      // A Review is mirrored on GitHub as the person who gave it, while the
+      // merge stays the task's (#1112): when the one merging gave no Review,
+      // the latest voter with a GitHub account approves as themselves. (A pull
+      // request's author cannot approve it on GitHub anyway.)
+      let reviewerUserId = actorUserId;
+      let reviewApi = api;
+      if (!voters.includes(actorUserId)) {
+        for (const userId of voters) {
+          const reviewerAccount = (await accountFor(userId));
+          if (!reviewerAccount) continue;
+          reviewerUserId = userId;
+          reviewApi = prApiForUser(userId, reviewerAccount);
+          break;
+        }
+      }
       if (landedByApp && !readyCheck && !observeOnly && !inspectExact && !participantPreflight && !claimProviderOnly && !reviewCi)
         (await record(handle.id, 'github.merge.by-app', { userId: actorUserId, requestedBy: landedByApp.requestedBy,
           repositories: prs.filter((ref) => !ref.merged).map((ref) => ref.slug),
@@ -7071,32 +7102,32 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const mirroredReviews = reviewEvents.filter((event) =>
           event.type === 'github.pr.review-approved'
           && event.payload?.slug === ref.slug && event.payload?.number === ref.number
-          && event.payload?.actorUserId === actorUserId);
+          && event.payload?.actorUserId === reviewerUserId);
         const alreadyMirrored = reviewEvents.some((event) =>
           (event.type === 'github.pr.review-approved'
             || (event.type === 'github.pr.review-skipped'
               && /cannot approve your own pull request|can not approve your own pull request/i.test(String(event.payload?.detail ?? ''))))
           && event.payload?.slug === ref.slug && event.payload?.number === ref.number
-          && event.payload?.headSha === ref.headSha && event.payload?.actorUserId === actorUserId);
-        const exactHeadConfirmed = currentHeadVoters.includes(actorUserId);
+          && event.payload?.headSha === ref.headSha && event.payload?.actorUserId === reviewerUserId);
+        const exactHeadConfirmed = currentHeadVoters.includes(reviewerUserId);
         if (intentAuthorizedLanding && readiness?.reviewDecision === 'REVIEW_REQUIRED'
           && mirroredReviews.length > 0 && !exactHeadConfirmed) {
           return {
             status: 'needs-human', prs: current, actorUserId,
             detail: `Repository policy requires a fresh human approval of repaired pull request ${ref.slug}#${ref.number}. This PR is parked outside the provider queue; confirm here after reviewing the current head, or approve it on GitHub and retry.`,
-            eligibleUserIds: [actorUserId],
+            eligibleUserIds: [reviewerUserId],
           };
         }
         const mayMirrorApproval = exactHeadConfirmed
-          || (!intentAuthorizedLanding && voters.includes(actorUserId))
-          || (intentAuthorizedLanding && mirroredReviews.length === 0 && voters.includes(actorUserId));
+          || (!intentAuthorizedLanding && voters.includes(reviewerUserId))
+          || (intentAuthorizedLanding && mirroredReviews.length === 0 && voters.includes(reviewerUserId));
         // An author's approval of their own upstream proposal means nothing there.
         if (mayMirrorApproval && !alreadyMirrored && !ref.headRepository) {
-          await api.approve(ref.slug, ref.number, ref.headSha,
+          await reviewApi.approve(ref.slug, ref.number, ref.headSha,
             `Approved in ${BRAND} after reviewing this exact pull-request head.`)
-            .then(async () => (await record(handle.id, 'github.pr.review-approved', { ...ref, actorUserId })))
+            .then(async () => (await record(handle.id, 'github.pr.review-approved', { ...ref, actorUserId: reviewerUserId })))
             .catch(async (error) => (await record(handle.id, 'github.pr.review-skipped', {
-              ...ref, actorUserId, detail: error instanceof Error ? error.message : String(error),
+              ...ref, actorUserId: reviewerUserId, detail: error instanceof Error ? error.message : String(error),
             })));
         }
         // A mirrored approval may have satisfied GitHub's own required-review
@@ -7648,9 +7679,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         reconciled: prs,
       };
       const accountId = actor === (await store.taskCreatorUserId(handle.id))
-        ? (typeof task.params?._githubAccountId === 'string'
-            ? task.params._githubAccountId
-            : (await deps.githubApp.activeUserAccountId(actor)))
+        ? (await taskGithubAccountId(handle.id)) ?? (await deps.githubApp.activeUserAccountId(actor))
         : (await deps.githubApp.activeUserAccountId(actor));
       const api = prApiForUser(actor, accountId);
       const withdrawn: string[] = [];
