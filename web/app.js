@@ -4234,9 +4234,10 @@ function resumeAfterLimit() {
   if (!document.hidden && S.user) resumeVisibleUpdates();
 }
 
-// Why a request that was not `fetchApi`'s failed, in words.
+// Why a request failed, in words; `exact` is what a report of it says.
 function failedResponse(res, body) {
-  if (res.status !== 429) return Object.assign(new Error(body?.error || plainError(`HTTP ${res.status}`)), { status: res.status });
+  if (res.status !== 429) return Object.assign(new Error(body?.error || plainError(`HTTP ${res.status}`)),
+    { status: res.status, ...(body?.error ? {} : { exact: `HTTP ${res.status}` }) });
   const error = rateLimitError(res, body);
   if (error.code === 'network_limit') holdRequests(error.retryAfterMs);
   return error;
@@ -4258,8 +4259,7 @@ async function fetchApi(path, { timeoutMs, ...opts } = {}) {
   const body = ct.includes('json') ? await res.json() : await res.text();
   if (res.status === 429) throw failedResponse(res, body);
   if (!res.ok) {
-    const error = new Error(body?.error || plainError(`HTTP ${res.status}`));
-    error.status = res.status;
+    const error = failedResponse(res, body);
     if (body && typeof body === 'object') Object.assign(error, body);
     throw error;
   }
@@ -4992,7 +4992,7 @@ document.addEventListener('click', (event) => {
 // The Report action of a failed request's toast (wiki features/error-reports); none where reports go nowhere.
 function reportAction(error) {
   if (!S.meta?.errorReports || !serverSideFailure(error)) return undefined;
-  return { label: 'Report', fn: () => reportShownError({ message: String(error?.message ?? error), where: location.pathname.replace(/\/\d+(?=\/|$)/g, '/:n') }) };
+  return { label: 'Report', fn: () => reportShownError({ message: String(error?.exact ?? error?.message ?? error), where: location.pathname.replace(/\/\d+(?=\/|$)/g, '/:n') }) };
 }
 function serverSideFailure(error) {
   return Number(error?.status) >= 500 || /^HTTP 5\d\d$|^Internal Server Error$|^Something went wrong on our side\.|^tavya is busy or restarting\./i.test(String(error?.message ?? error ?? '').trim());
@@ -5013,7 +5013,7 @@ function toast(msg, err = false, action) {
   t.className = 'toast' + (err ? ' err' : '');
   const span = document.createElement('span');
   span.textContent = err ? plainError(msg) : msg;
-  if (span.textContent !== String(msg)) span.title = String(msg); // the exact text, for whoever reports it
+  if (msg?.exact || span.textContent !== String(msg)) span.title = String(msg?.exact ?? msg); // the exact text, for whoever reports it
   t.appendChild(span);
   // An error a setting fixes (storage full, out of compute) links to it; one on tavya's side can be reported.
   if (err && !action) action = setupFix(String(msg?.message ?? msg ?? '')) ?? reportAction(msg);
