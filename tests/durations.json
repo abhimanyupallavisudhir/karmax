@@ -649,6 +649,7 @@
   "tests/review-image.browser.test.ts": 6.3,
   "tests/review-info-publication.test.ts": 0.3,
   "tests/review-info-turns-workflow.test.ts": 16.1,
+  "tests/review-reattach.browser.test.ts": 6.1,
   "tests/review-video.browser.test.ts": 6.9,
   "tests/role-defaults.test.ts": 1,
   "tests/roles.test.ts": 0.2,

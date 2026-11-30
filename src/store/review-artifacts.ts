@@ -2,7 +2,7 @@ import * as __asyncCollections from '../util/async-collections.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ReviewInfo } from '../domain/types.js';
+import type { ReviewInfo, TaskView } from '../domain/types.js';
 import { worldWorkingRelativePath, type World } from '../world/types.js';
 import { readWorldFilePrefix } from '../world/file-prefix.js';
 import type { Store } from './db.js';
@@ -20,6 +20,17 @@ export async function savedReviewArtifact(store: Store, taskId: string, target: 
   const artifact = index[hash(target)] ? (await store.getPromotedArtifact(index[hash(target)]!)) : undefined;
   return artifact?.taskId === taskId && (artifact.expiresAt == null || artifact.expiresAt > Date.now())
     ? artifact : undefined;
+}
+
+/** The view with each open action's current saved copy named. */
+export async function withReviewArtifacts(store: Pick<Store, 'kvGetAsync'>, taskId: string, view: TaskView): Promise<TaskView> {
+  const actions = view.reviewInfo?.actions;
+  if (!actions?.some((action) => action.kind === 'open' && action.target)) return view;
+  const index = JSON.parse((await store.kvGetAsync(indexKey(taskId))) ?? '{}') as Record<string, string>;
+  return { ...view, reviewInfo: { ...view.reviewInfo, actions: actions.map((action) => {
+    const artifact = action.kind === 'open' && action.target ? index[reviewTargetKey(action.target)] : undefined;
+    return artifact ? { ...action, artifact } : action;
+  }) } };
 }
 
 export async function unsavedReviewArtifacts(store: Store, taskId: string, info: ReviewInfo | undefined): Promise<boolean> {
