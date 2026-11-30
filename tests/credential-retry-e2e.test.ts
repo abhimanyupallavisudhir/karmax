@@ -1,3 +1,4 @@
+import { setLoginUse } from '../src/platform/login-use.js';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -402,11 +403,11 @@ describe('credential Retry end to end', () => {
     fs.writeFileSync(path.join(expired, '.credentials.json'), JSON.stringify({ claudeAiOauth: {
       accessToken: '', refreshToken: '', expiresAt: 0,
     } }));
+    await setLoginUse(h.store, 'login:claude:expired', 'personal', 'me'); // this session's person
     const listed: any = await fetch(`${base}/api/organizations/org_personal/credentials`, { headers }).then(r => r.json());
     expect(listed.credentials.find((c: any) => c.key === 'login:claude:expired')).toEqual({
       key: 'login:claude:expired', label: 'claude:expired', provider: 'claude', kind: 'login', account: 'expired', signedOut: true,
-      // Nobody recorded: its organization owner's (here, this session's own).
-      use: expect.objectContaining({ kind: 'personal', mine: true, signIn: true, manage: true }),
+      use: { kind: 'personal', mine: true, switchable: true, signIn: true, manage: true },
     });
     expect(listed.global.enabled).not.toContain('login:claude:expired');
     expect(listed.credentials.find((c: any) => c.key === accountId)?.signedOut).toBeUndefined();

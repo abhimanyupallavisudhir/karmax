@@ -10919,8 +10919,9 @@ export class Gateway {
       // Sharing needs both: it is its person's plan, and the organization's accounts.
       switchable: use.kind === 'team' ? mine || manages : mine && manages && !onePerson,
       ...(use.kind === 'personal' && onePerson ? { locked: `This is a ${use.plan!.name} plan, which is for one person` } : {}),
-      // Signing in again never hands one person's login to another.
-      signIn: use.userId ? mine : manages, manage: mine || manages };
+      // Signing in again never hands one person's login to another. One that
+      // automation acting for nobody added, the same automation renews.
+      signIn: mine || (!!use.unrecorded && !caller.userId && manages) || (!use.userId && manages), manage: mine || manages };
   }
 
   /** Why the caller may not sign in to, or rename or remove, this login. */

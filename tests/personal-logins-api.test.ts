@@ -178,6 +178,22 @@ describe('personal logins, as a team uses them', () => {
     expect((await call('jane', 'DELETE', '/accounts/logins/claude/jane-max', undefined, administrator)).status).toBe(200);
   });
 
+  it('automation that names no person renews the login it added; a person is not let in by that', async () => {
+    const { call, connect, row, tokens } = team;
+    const service = { authorization: `Bearer ${(await tokens.mintPrincipal('system:setup', ['credential:*', 'vault:store'] as any,
+      undefined, undefined, 'org_personal')).token}` };
+    const signIn = (account: string) => call('olivia', 'POST', '/accounts/connect', { provider: 'claude', account, force: true }, service);
+    expect((await signIn('service')).status).toBe(200);
+    await expect.poll(async () => (await row('olivia', 'service'))?.signedOut !== true, { timeout: 8_000 }).toBe(true);
+    expect((await signIn('service')).status).toBe(200);
+    // It falls to the owner, never to a developer, and the service cannot take over a person's.
+    expect((await row('olivia', 'service')).use).toMatchObject({ kind: 'personal', name: 'Olivia', mine: true });
+    expect((await row('dev', 'service')).use).toMatchObject({ signIn: false, manage: false });
+    await connect('jane', { account: 'jane-again-max' });
+    expect((await signIn('jane-again-max')).status).toBe(409);
+    for (const account of ['service', 'jane-again-max']) await call('olivia', 'DELETE', `/accounts/logins/claude/${account}`);
+  });
+
   it('readiness names whose login it is to a teammate, and is ready for its person', async () => {
     const { call, connect, store, readiness } = team;
     for (const account of ['dev-max', 'jane-team']) await call('olivia', 'DELETE', `/accounts/logins/claude/${account}`);

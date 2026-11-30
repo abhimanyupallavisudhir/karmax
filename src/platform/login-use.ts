@@ -44,6 +44,8 @@ export interface LoginUse {
   kind: LoginUseKind;
   /** Whose it is (who signed in, or the organization's owner). */
   userId?: string;
+  /** Nobody was recorded as signing in: `userId` is only the owner it falls to. */
+  unrecorded?: true;
   /** The plan, when the login says. */
   plan?: LoginPlan;
 }
@@ -71,7 +73,7 @@ export async function loginUse(store: UseStore, credential: Pick<Credential, 'ke
     ...(credential.modelProvider ? { modelProvider: credential.modelProvider } : {}) });
   const userId = record?.userId ?? await organizationOwnerId(store, organizationId);
   return { kind: record?.kind === 'team' && !(plan && !plan.shared) ? 'team' : 'personal',
-    ...(userId ? { userId } : {}), ...(plan ? { plan } : {}) };
+    ...(userId ? { userId } : {}), ...(record?.userId ? {} : { unrecorded: true as const }), ...(plan ? { plan } : {}) };
 }
 
 /** Whose personal login a credential key is, by its record alone (the quota scheduler). */
