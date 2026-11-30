@@ -235,7 +235,7 @@ it('shows another branch where a repository has it, a task by its branch, and wh
   // An agent's citation, absolute or relative to its working folder.
   const locate = async (cited: string) => fetch(`${f.server.url}/api/tasks/${task.id}/file-location?path=${encodeURIComponent(cited)}`,
     { headers: { authorization: `Bearer ${f.viewer}` } });
-  expect(await (await locate('/home/user/w/site/src/app.ts')).json()).toEqual({ projectId: f.project.id, taskId: task.id, num: task.num, path: 'site/src/app.ts' });
+  expect(await (await locate('/home/user/w/site/src/app.ts')).json()).toEqual({ projectId: f.project.id, taskId: task.id, num: task.num, key: String(task.num), path: 'site/src/app.ts' });
   expect(((await (await locate('src/app.ts')).json()) as any).path).toBe('site/src/app.ts');
   expect((await locate('/etc/passwd')).status).toBe(400);
   // `..` resolves against the working folder; only leaving the world is refused.
@@ -267,6 +267,43 @@ it('shows another branch where a repository has it, a task by its branch, and wh
   // Reading a task needs task:read.
   const noTasks = await f.tokenFor(['project:read', 'repository:read']);
   expect((await fetch(`${f.server.url}/api/projects/${f.project.id}/files?path=site&task=${task.num}`, { headers: { authorization: `Bearer ${noTasks}` } })).status).toBe(403);
+});
+
+it('lists each attempt of a task as its own view and opens a task’s link on its branch until it lands', async () => {
+  const f = await fixture();
+  const get = async (route: string) => (await fetch(`${f.server.url}${route}`, { headers: { authorization: `Bearer ${f.viewer}` } })).json() as Promise<any>;
+  const make = (intentId?: string) => f.store.createTask({ projectId: f.project.id, title: 'Two ways', workflow: 'software-dev', workflowVersion: '1.0.0',
+    params: { prompt: 'x' }, ...(intentId ? { intentId } : {}) });
+  const first = await make();
+  const second = await make(first.intentId);
+  const gone = await make(first.intentId);
+  const world = async (task: { id: string }, state: string) => {
+    const handle = { id: task.id, kind: 'e2b', root: '/home/user/w', workdir: '/home/user/w/site', branch: `tavya/${task.id}`, base: 'main',
+      repos: [{ name: 'site', root: '/home/user/w/site', repo: `git@github.com:${f.owner}/site.git`, branch: `tavya/${task.id}`, base: 'main' }] } as any;
+    await f.store.registerWorld(handle, f.project.id);
+    await f.store.setWorldState(handle, state as any);
+  };
+  await world(first, 'parked'); await world(second, 'parked'); await world(gone, 'released');
+  const views = (await get(`/api/projects/${f.project.id}/files/views`)).tasks.filter((task: any) => task.num === first.num);
+  expect(views.map((task: any) => [task.label, task.key, task.principal, task.branch])).toEqual([
+    [`#${first.num} · attempt 1`, String(first.num), true, `tavya/${first.id}`],
+    [`#${first.num} · attempt 2`, second.id, false, `tavya/${second.id}`]]);
+  // Each opens, as itself, and names itself so.
+  expect((await get(`/api/projects/${f.project.id}/files?path=&task=${second.id}`)).view).toMatchObject({ id: second.id, key: second.id,
+    label: `#${first.num} · attempt 2`, branch: `tavya/${second.id}` });
+  // Where a link the second attempt wrote opens: its own branch; the released attempt's, the default.
+  expect((await get(`/api/projects/${f.project.id}/files/link?from=${second.id}`)).linked).toMatchObject({ id: second.id, key: second.id });
+  expect((await get(`/api/projects/${f.project.id}/files/link?from=${gone.id}`)).linked).toBeNull();
+  expect((await get(`/api/projects/${f.project.id}/files/link?from=${first.num}`)).linked).toMatchObject({ id: first.id });
+  // A cited file names the attempt that cited it.
+  expect((await get(`/api/tasks/${second.id}/file-location?path=src/app.ts`)).key).toBe(second.id);
+  // Landed: its links open on the default branch.
+  await f.store.saveView(first.id, { taskId: first.id, title: 'Two ways', workflow: 'software-dev', stage: 'done', status: 'done', messages: [], actions: [],
+    state: {}, updatedAt: 1 } as any);
+  expect((await get(`/api/projects/${f.project.id}/files/link?from=${first.num}`)).linked).toBeNull();
+  // Without task:read nothing is named.
+  const noTasks = await f.tokenFor(['project:read', 'repository:read']);
+  expect(((await (await fetch(`${f.server.url}/api/projects/${f.project.id}/files/link?from=${second.id}`, { headers: { authorization: `Bearer ${noTasks}` } })).json()) as any).linked).toBeNull();
 });
 
 it('serves a wiki page’s own files, such as the image it shows', async () => {

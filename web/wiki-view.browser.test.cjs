@@ -27,8 +27,9 @@ function decl(name) {
 const FUNCTIONS = ['wikiScopeInfo', 'scopeTitle', 'wikiView', 'wikiViewOptionsHtml', 'wikiViewChoices', 'hasMath', 'loadWikiRefs', 'wikiUrl', 'wikiRead',
   'forgetWikiReads', 'paintWikiRead', 'openWikiEntry', 'wikiEnclosingEntry', 'wikiTreeHtml', 'wireWikiView',
   'wikiBody', 'renderWikiHome', 'renderWikiPage', 'policyTip', 'wireWikiLocalLinks', 'wikiRoute', 'wikiViewFromQuery', 'isNewTabClick', 'plainClick', 'wikiEntryHref', 'decodeRoutePart',
-  'renderFlag', 'setMathjaxEnabled', 'mountMarkdownSurface', 'paintMarkdownSurface', 'texToggleHtml', 'wireTexToggles'];
-const DECLS = ['wikiReadCache', 'wikiReadsInFlight', 'wikiIsDefault', 'wikiGlyph', 'wikiTaskIds', 'wikiGeneration',
+  'renderFlag', 'setMathjaxEnabled', 'mountMarkdownSurface', 'paintMarkdownSurface', 'texToggleHtml', 'wireTexToggles',
+  'openTaskLink', 'paintWikiBranchNotice', 'branchNoticeHtml'];
+const DECLS = ['wikiReadCache', 'wikiReadsInFlight', 'wikiIsDefault', 'wikiGlyph', 'wikiTaskIds', 'wikiGeneration', 'wikiNoticeShown', 'BRANCH_ICON',
   'markdownEnabled', 'mathjaxEnabled', 'markdownSurfaces'];
 
 const index = (label) => ({
@@ -69,11 +70,17 @@ const page = (p, body) => ({ page: { path: p, name: p, kind: 'skill', content: b
         calls.push(url);
         const u = new URL(url, location.origin);
         const answer = () => {
+          // Task #367 has two attempts, each its own branch (src/platform/task-branch-views.ts).
           if (u.pathname.endsWith('/refs')) return resolve({ defaultBranch: 'main', branches: ['main'],
-            tasks: [{ id: 't367', num: 367, title: 'Review the codebase', branch: 'karmax/t367' }] });
-          const scope = u.searchParams.get('taskId') ? 'task' : 'main';
+            tasks: [{ id: 't367', num: 367, key: '367', label: '#367 · attempt 1', principal: true, title: 'Review the codebase', branch: 'karmax/t367' },
+              { id: 't367b', num: 367, key: 't367b', label: '#367 · attempt 2', principal: false, title: 'Review the codebase', branch: 'karmax/t367b' }] });
+          // A link task #367 (or its attempt 2) wrote opens on its branch; #12 has landed: the default branch.
+          if (u.pathname.endsWith('/link')) return resolve({ linked: { '367': { id: 't367', key: '367' }, t367b: { id: 't367b', key: 't367b' } }[u.searchParams.get('from')] || null });
+          const taskId = u.searchParams.get('taskId');
+          const scope = taskId ? 'task' : 'main';
           const p = u.searchParams.get('path');
-          resolve(p ? (pages[`${scope}:${p}`] || {}) : indexes[scope]);
+          const view = { writable: true, branch: taskId ? `karmax/${taskId}` : 'main', ...(taskId ? { taskId } : {}) };
+          resolve(p ? { ...pages[`${scope}:${p}`], view } : { ...indexes[scope], view });
         };
         if (holdPrefix && url.includes(holdPrefix)) held.push(answer); else setTimeout(answer, 5);
       });
@@ -150,6 +157,33 @@ const page = (p, body) => ({ page: { path: p, name: p, kind: 'skill', content: b
     assert.equal(await tab.evaluate(() => location.pathname + location.search), '/acme/app/wiki');
     await tab.waitForSelector('#wiki-pane >> text=Main table of contents');
     assert.equal(await tab.evaluate(() => location.hash), '');
+
+    // Every attempt is its own choice, labelled, the principal first.
+    assert.deepEqual(await tab.locator('#wiki-view-select optgroup[label="Tasks"] option').evaluateAll((options) => options.map((o) => [o.value, o.textContent])),
+      [['task:367', '#367 · attempt 1 Review the codebase'], ['task:t367b', '#367 · attempt 2 Review the codebase']]);
+    await tab.selectOption('#wiki-view-select', 'task:t367b');
+    assert.equal(await tab.evaluate(() => location.pathname + location.search), '/acme/app/wiki?task=t367b');
+    await tab.waitForSelector('#wiki-branch-notice >> text=karmax/t367b');
+
+    // A link a task wrote without naming a branch opens on that task's branch,
+    // says so, and offers the default branch in one click.
+    await tab.evaluate(() => { history.replaceState({}, '', '/acme/app/wiki?from=t367b#notes%2Fa'); S.wikiView = wikiViewFromQuery(new URLSearchParams(location.search)); renderWiki(); });
+    await tab.waitForFunction(() => location.search === '?task=t367b');
+    assert.equal(await tab.evaluate(() => location.hash), '#notes%2Fa');
+    await tab.waitForSelector('#wiki-pane >> text=Task notes body');
+    await tab.waitForSelector('#wiki-branch-notice >> text=karmax/t367b');
+    assert.equal(await tab.getAttribute('#wiki-branch-notice a', 'href'), '/acme/app/wiki#notes%2Fa');
+    assert.equal(await tab.textContent('#wiki-branch-notice a'), 'Switch to main');
+    // Once the task has landed, the same link opens on the default branch, with no notice.
+    await tab.evaluate(() => { history.replaceState({}, '', '/acme/app/wiki?from=12#notes%2Fa'); S.wikiView = wikiViewFromQuery(new URLSearchParams(location.search)); renderWiki(); });
+    await tab.waitForFunction(() => location.search === '');
+    await tab.waitForSelector('#wiki-pane >> text=Main table of contents');
+    assert.equal(await tab.locator('#wiki-branch-notice .branch-notice').count(), 0);
+    if (process.argv[2]) {
+      await tab.evaluate(() => { history.replaceState({}, '', '/acme/app/wiki?from=367'); S.wikiView = wikiViewFromQuery(new URLSearchParams(location.search)); renderWiki(); });
+      await tab.waitForSelector('#wiki-branch-notice >> text=karmax/t367');
+      await tab.screenshot({ path: process.argv[2] });
+    }
 
     // With nothing but the default branch there is no choice to show.
     await tab.evaluate(() => {

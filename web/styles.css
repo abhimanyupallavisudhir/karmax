@@ -5179,6 +5179,14 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 .files-view-group { padding: 10px 10px 4px; color: var(--ink-3); font-size: var(--fs-11); font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
 .files-view-note { color: var(--ink-3); font-size: var(--fs-12); white-space: nowrap; }
 .files-view-menu > ul > .files-view-note { padding: 10px; }
+/* The wiki or Files on a task's or another branch: which one, and the way back to the default. */
+.branch-notice { display: flex; align-items: center; gap: 8px; margin: 8px 0; padding: 6px 6px 6px 10px; border: 1px solid var(--accent-weak);
+  border-radius: var(--r-field); background: color-mix(in srgb, var(--accent-weak) 45%, var(--surface)); color: var(--ink-2); font-size: var(--fs-12h); }
+.branch-notice > svg { flex: none; color: var(--accent); }
+.branch-notice-text { display: flex; align-items: baseline; gap: 8px; min-width: 0; flex: 1; }
+.branch-notice-text code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.branch-notice-default { flex: none; }
+.wiki-page > #wiki-branch-notice:empty, #files-branch-notice:empty { display: none; }
 /* Images in rendered Markdown (wiki pages, READMEs, agents' messages) fit their column. */
 .md img { max-width: 100%; height: auto; border-radius: 6px; }
 @media (max-width: 720px) { .files-view-button { max-width: 40vw; } .files-view-state { display: none; } .files-view-menu { left: 0; } }

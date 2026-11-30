@@ -36,6 +36,19 @@ const root = __dirname;
       if (p.startsWith('/api/')) {
         let data = [];
         if (p === '/api/tasks/t1') data = view;
+        // Task #4's wiki checkout: where its links open until it lands (src/platform/task-branch-views.ts).
+        else if (p === '/api/projects/p1/wiki/link') data = { linked: url.searchParams.get('from') === '4' ? { id: 't1', key: '4', label: '#4', branch: 'tavya/t1' } : null };
+        else if (p === '/api/projects/p1/wiki/refs') data = { defaultBranch: 'main', branches: ['main'],
+          tasks: [{ id: 't1', num: 4, key: '4', label: '#4', principal: true, title: 'Dark-mode toggle', branch: 'tavya/t1' }] };
+        else if (p === '/api/projects/p1/wiki') {
+          const onTask = url.searchParams.get('taskId') === 't1';
+          const wikiView = { writable: true, branch: onTask ? 'tavya/t1' : 'main', ...(onTask ? { taskId: 't1' } : {}) };
+          data = url.searchParams.get('path')
+            ? { page: { path: 'guides/deploy', name: 'Deploy guide', kind: 'skill', labels: [],
+              content: onTask ? '## Deploy\n\nRun `npm run deploy`. **Theme tokens ship first** (added by #4).' : '## Deploy\n\nRun `npm run deploy`.' }, view: wikiView }
+            : { toc: { children: [{ kind: 'section', name: 'guides', path: 'guides', children: [{ kind: 'skill', name: 'Deploy guide', path: 'guides/deploy' }] }] },
+              unconditional: [], tocText: '', view: wikiView };
+        }
         else if (p.endsWith('/attempts')) data = { intentId: 'i1', principalAttemptId: 't1', attempts: [record] };
         else if (p.endsWith('/sessions')) data = {};
         else if (p.includes('/defaults/')) data = { task: { inherited: {} } };
@@ -45,7 +58,7 @@ const root = __dirname;
       const file = path.join(root, p === '/' ? 'index.html' : p);
       if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) return route.abort();
       let body = fs.readFileSync(file, 'utf8');
-      if (p === '/app.js') body = body.replace(/^boot\(\)\.catch\(.*$/m, 'window.linkTest = { S, openTask }; installLinkRouter();');
+      if (p === '/app.js') body = body.replace(/^boot\(\)\.catch\(.*$/m, 'window.linkTest = { S, openTask }; installLinkRouter(); window.addEventListener("popstate", () => applyRoute());');
       return route.fulfill({ body, contentType: file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html' });
     });
     await page.goto('http://links.test/');
@@ -76,12 +89,22 @@ const root = __dirname;
     await page.evaluate(() => { window.pushes = []; });
     await page.locator('a', { hasText: 'deploy guide' }).click();
     await page.waitForTimeout(100);
-    assert.deepEqual(await page.evaluate(() => window.pushes), ['/test/project/wiki#guides/deploy'], 'a wiki page opens in place at its entry');
+    // Named by the task that wrote it: it opens on that task's branch until it lands (web/task-links.test.cjs).
+    assert.deepEqual(await page.evaluate(() => window.pushes), ['/test/project/wiki?from=4#guides/deploy'], 'a wiki page opens in place at its entry');
 
     await open();
     assert.equal(await page.locator('a', { hasText: 'PR #3' }).getAttribute('target'), '_blank', 'another site still opens in a new tab');
     assert.match(await page.locator('a', { hasText: 'src/theme.ts' }).getAttribute('href'), /^\/test\/project\/tasks\/4\/file\?path=src%2Ftheme\.ts$/,
       'a relative link still cites a file in the task\'s world');
+    // Followed for real: the wiki opens on the task's branch, which the page names, with the way back.
+    await open();
+    await page.evaluate(() => { delete history.pushState; });
+    await page.locator('a', { hasText: 'deploy guide' }).click();
+    await page.waitForFunction(() => location.search === '?task=4' && location.hash === '#guides%2Fdeploy');
+    await page.locator('#wiki-pane', { hasText: 'Theme tokens ship first' }).waitFor();
+    await page.locator('#wiki-branch-notice code', { hasText: 'tavya/t1' }).waitFor();
+    assert.equal(await page.locator('#wiki-branch-notice a').getAttribute('href'), '/test/project/wiki#guides%2Fdeploy', 'one click back to main');
+    if (process.argv[3]) await page.screenshot({ path: process.argv[3] });
     assert.deepEqual(popups, [], 'no new tab was opened');
     assert.deepEqual(errors.filter((e) => !/Failed to fetch|abort/i.test(e)), []);
     console.log('app links browser regression passed');

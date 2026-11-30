@@ -102,6 +102,7 @@ import type { KarmaxBus } from '../contrib/bus.js';
 import type { WorldRegistry } from '../world/registry.js';
 import type { WorldHandle } from '../world/types.js';
 import { isRemoteWorldKind, worldRepos, worldRepoSource } from '../world/types.js';
+import { linkedTaskView, listTaskBranchViews, wikiViewOpens } from './task-branch-views.js';
 import { pullRequestHandle } from '../world/pr-view.js';
 import { repositoryBrokerCredentials } from '../world/hosted-git.js';
 import { brokerImportTaskBranch, brokerPublishBranch, brokerRefreshUpstream, describePublishFailures, type GitBrokerAuth } from '../world/git-broker.js';
@@ -10056,24 +10057,23 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     return { scope, id, query, hits: searchWiki(root, query) };
   }
 
+  /** The branch picker's choices: the default branch, every attempt of a task
+   * whose wiki checkout can still be opened (the shared rule:
+   * task-branch-views.ts; listing hundreds of released ones buried the few
+   * live ones), and the other branches. */
   async wikiViews(token: string, projectId: string) {
     const view = (await this.wikiScope(token, 'project', projectId, false));
     const branches = projectWikiBranches(view.root);
-    // Only views that can actually open: a task whose world has been released
-    // (every finished task) has no checkout left to read, and listing hundreds
-    // of those buried the few live ones.
-    const tasks = (await __asyncCollections.flatMap((await this.deps.store.listTasks(projectId)), async (task) => {
-      const handle = ((await this.deps.store.currentWorld(task.id)) ?? task.lastView?.world) as WorldHandle | undefined;
-      if (!handle) return [];
-      const repo = worldRepos(handle).find((candidate) => candidate.role === 'project-wiki');
-      const state = repo && !fs.existsSync(repo.root) ? await this.deps.store.worldState(handle.id) : undefined;
-      const live = repo && (fs.existsSync(repo.root) || (state !== undefined && state !== 'released'));
-      if (!live && !branches.includes(handle.branch)) return [];
-      return [{ id: task.id, num: task.num, title: task.title, branch: handle.branch,
-        status: task.lastView?.status ?? (task.params.draft ? 'draft' : 'queued') }];
-    }));
-    tasks.sort((a, b) => (b.num ?? 0) - (a.num ?? 0));
+    const tasks = await listTaskBranchViews(this.deps.store, projectId, wikiViewOpens(branches));
     return { defaultBranch: PROJECT_WIKI_BRANCH, branches, tasks };
+  }
+
+  /** The task view a link written by task `from` without a branch opens the
+   * project wiki in (its attempt's checkout until it lands), else none: the
+   * default branch. */
+  async wikiLinkView(token: string, projectId: string, from: string) {
+    const view = (await this.wikiScope(token, 'project', projectId, false));
+    return linkedTaskView(this.deps.store, projectId, from, wikiViewOpens(projectWikiBranches(view.root)));
   }
 
   async organizationWikiHistory(token: string, organizationId: string, rel?: string) {

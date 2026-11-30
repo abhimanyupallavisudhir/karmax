@@ -18,6 +18,8 @@ describe('review artifact viewer', () => {
       S: { token: 'test-token' }, feedbackFetch: fetch, fetch, window: { open }, Response,
       document: { createElement: () => anchor, body: { appendChild: vi.fn() } },
       setTimeout: vi.fn(), toast: vi.fn(), esc: (value: string) => value,
+      // Task links (web/task-links.test.cjs): no writer here, links as written.
+      taskLinkWriter: () => null, taskLinkHref: (href: string) => href,
     });
     vm.runInContext(source, context);
     context.showArtifactViewer = show;
@@ -121,7 +123,8 @@ describe('review artifact viewer', () => {
   });
 
   it('renders a web page target as a plain link, so the click itself opens it', () => {
-    const context = vm.createContext({ esc: (value: string) => value });
+    const context = vm.createContext({ esc: (value: string) => value, safeHref: (href: string) => href,
+      taskLinkWriter: () => null, taskLinkHref: (href: string) => href });
     vm.runInContext(button + source, context);
     const html = context.reviewActionBtn({ kind: 'open', label: 'Docs', target: 'https://example.com/report' }, 0);
     expect(html).toMatch(/^<a class="btn sm" href="https:\/\/example\.com\/report" target="_blank" rel="noopener"/);

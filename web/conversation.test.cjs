@@ -61,7 +61,7 @@ global.S = {
 };
 
 global.DEFAULT_EXPLANATION_SETTINGS = { model: 'google/gemini-3.6-flash' };
-for (const fn of ['safeHref', 'attachmentUrl', 'formatAttachmentBytes', 'renderMessageFiles', 'conversationTextKey', 'conversationEntries', 'withRolePrompt', 'conversationTime', 'conversationTimeHtml', 'worldFileTarget', 'fileTargetQuery', 'worldFileHref', 'worldWikiHref', 'worldFileAnchor', 'wikiRoute', 'decodeMarkdownAttribute', 'citedFileRaw', 'taskProjectId', 'renderConversationText', 'annotateWorldFileLinks', 'renderAgentMessageBody', 'renderWaitDetail', 'explanationModelLabel', 'explanationsEnabled', 'texToggleHtml', 'hasMath', 'plainError', 'permissionSentence', 'plainTaskError', 'toolsDidNotStart', 'storageFull', 'namedPlaces', 'setupFixes', 'setupFix', 'setupFixHtml', 'fixesHtml', 'addLoginFix', 'addAccountHref', 'providerBillingFix', 'reportErrorHtml', 'taskErrorHtml', 'explainMessageAffordance', 'sharedConversation', 'participantLabelOf', 'messageOrigin', 'messageSpeaker', 'recipientLabel', 'recipientsHtml', 'formEntryKey', 'formContext', 'withMessageForms', 'renderConversationEntry']) eval(extractFn(fn));
+for (const fn of ['safeHref', 'attachmentUrl', 'formatAttachmentBytes', 'renderMessageFiles', 'conversationTextKey', 'conversationEntries', 'withRolePrompt', 'conversationTime', 'conversationTimeHtml', 'worldFileTarget', 'fileTargetQuery', 'worldFileHref', 'worldWikiHref', 'worldFileAnchor', 'wikiRoute', 'decodeMarkdownAttribute', 'citedFileRaw', 'taskProjectId', 'taskLinkKey', 'taskLinkWriter', 'taskLinkHref', 'withTaskLinks', 'renderConversationText', 'annotateWorldFileLinks', 'renderAgentMessageBody', 'renderWaitDetail', 'explanationModelLabel', 'explanationsEnabled', 'texToggleHtml', 'hasMath', 'plainError', 'permissionSentence', 'plainTaskError', 'toolsDidNotStart', 'storageFull', 'namedPlaces', 'setupFixes', 'setupFix', 'setupFixHtml', 'fixesHtml', 'addLoginFix', 'addAccountHref', 'providerBillingFix', 'reportErrorHtml', 'taskErrorHtml', 'explainMessageAffordance', 'sharedConversation', 'participantLabelOf', 'messageOrigin', 'messageSpeaker', 'recipientLabel', 'recipientsHtml', 'formEntryKey', 'formContext', 'withMessageForms', 'renderConversationEntry']) eval(extractFn(fn));
 
 let pass = 0;
 let fail = 0;
@@ -223,15 +223,15 @@ ok(renderConversationText('[app](/work/task-1/app.js)', 'user', S.view).includes
 
 // Task 367: a citation of a file in the task's wiki checkout opened a file
 // handoff, which cannot contain the wiki. It links to the entry in the wiki
-// view, on the task's own branch, whatever form the agent cited it in.
+// view, on the task’s own branch until it lands (`from`), whatever form the agent cited it in.
 global.projectRoute = (pid, tab) => `/acme/app/${tab}`;
 const wikiView = { taskId: 'task-cloud', num: 367, worldWiki: 'app-wiki' };
 const wikiLinked = renderConversationText('[review](app-wiki/reviews/2026-09-26/SKILL.md)', 'agent', wikiView);
-ok(wikiLinked.includes('href="/acme/app/wiki?task=367#reviews%2F2026-09-26"') && wikiLinked.includes('Open in the wiki'),
+ok(wikiLinked.includes('href="/acme/app/wiki?from=367#reviews%2F2026-09-26"') && wikiLinked.includes('Open in the wiki'),
   'a relative wiki citation links to its entry on the task branch');
-ok(renderConversationText('[m](/home/user/app/app-wiki/notes/MEMORY.md)', 'agent', wikiView).includes('href="/acme/app/wiki?task=367#notes"'),
+ok(renderConversationText('[m](/home/user/app/app-wiki/notes/MEMORY.md)', 'agent', wikiView).includes('href="/acme/app/wiki?from=367#notes"'),
   'an absolute wiki citation links to its entry');
-ok(annotateWorldFileLinks('<a href="../app-wiki/SPEC/diagram.png">d</a>', wikiView).includes('href="/acme/app/wiki?task=367#SPEC"'),
+ok(annotateWorldFileLinks('<a href="../app-wiki/SPEC/diagram.png">d</a>', wikiView).includes('href="/acme/app/wiki?from=367#SPEC"'),
   'an attachment links to the entry holding it');
 ok(renderConversationText('[x](src/app-wiki/x.ts)', 'agent', wikiView).includes('/tasks/task-cloud/file?'),
   'a same-named folder elsewhere in a repository is still an ordinary file');
