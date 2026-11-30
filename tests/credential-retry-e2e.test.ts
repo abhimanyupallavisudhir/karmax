@@ -405,6 +405,8 @@ describe('credential Retry end to end', () => {
     const listed: any = await fetch(`${base}/api/organizations/org_personal/credentials`, { headers }).then(r => r.json());
     expect(listed.credentials.find((c: any) => c.key === 'login:claude:expired')).toEqual({
       key: 'login:claude:expired', label: 'claude:expired', provider: 'claude', kind: 'login', account: 'expired', signedOut: true,
+      // Nobody recorded: its organization owner's (here, this session's own).
+      use: expect.objectContaining({ kind: 'personal', mine: true, signIn: true, manage: true }),
     });
     expect(listed.global.enabled).not.toContain('login:claude:expired');
     expect(listed.credentials.find((c: any) => c.key === accountId)?.signedOut).toBeUndefined();
