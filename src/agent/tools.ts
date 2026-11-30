@@ -16,7 +16,7 @@ import {
   PLATFORM_REQUEST_BODY_SCHEMA, PRIORITY_NAMES, AGENT_ROLE_NAMES, CREATE_TASK_GRANTS, REQUEST_FOR_TASK, PERMISSION_ROUTING, WITHDRAW_PERMISSION_REQUEST,
   QUEUE_TASK_DESCRIPTION, queuedTaskReply,
   compactSearch, compactOrganizationSearch, compactTags, normalizeRequestBody, platformRequestPathError,
-  FIELDS_PARAMETER, agentPlatformResponse, agentTaskView,
+  FIELDS_PARAMETER, UNSTARTED_TASK_READ, agentPlatformResponse, agentTaskView,
 } from '../platform/platform-request.js';
 import { SUB_TASK_ACTIONS, URGENCY_LEVELS, type AgentWait, type SubTaskAction, type Urgency } from '../domain/types.js';
 import { BRAND } from '../domain/brand.js';
@@ -698,7 +698,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'get_task',
-    description: "Get a task's current view-model, without its conversation (its message count and last message instead). Pass fields to get only those (dotted paths, e.g. [\"stage\", \"status\", \"waitingFor\", \"subTasks\"]; [\"messages\"] for the conversation).",
+    description: "Get a task's current view-model, without its conversation (its message count and last message instead). Pass fields to get only those (dotted paths, e.g. [\"stage\", \"status\", \"waitingFor\", \"subTasks\"]; [\"messages\"] for the conversation). " + UNSTARTED_TASK_READ,
     parameters: { type: 'object', properties: { task_id: { type: 'string' }, fields: FIELDS_PARAMETER }, required: ['task_id'] },
   },
   {
@@ -1712,7 +1712,12 @@ export function platformToolHandlers(
       return JSON.stringify(await updateTodos(platformRequest, String(args?.task_id ?? ''), args?.items));
     },
     async get_task(args) {
-      return agentTaskView(await platformRequest('GET', `/api/tasks/${encodeURIComponent(String(args?.task_id ?? ''))}`), args?.fields);
+      const id = encodeURIComponent(String(args?.task_id ?? ''));
+      const view = await platformRequest('GET', `/api/tasks/${id}`);
+      // A task that has not started (a draft, armed, a series) has no view:
+      // its stored form is what there is to read — its prompt and triggers.
+      return view ? agentTaskView(view, args?.fields)
+        : agentPlatformResponse(await platformRequest('GET', `/api/tasks/${id}/params`), args?.fields);
     },
     async list_tasks(args) {
       const listed = await platformRequest('GET', `/api/projects/${encodeURIComponent(String(args?.project_id ?? ''))}/tasks`) as any[];

@@ -85,6 +85,7 @@ import { commitProjectWiki, ensureProjectWikiRepository, fetchProjectWikiBranch,
 import { applyAgentSpec, defaultModel, defaultEffort, ProfileResolver, profileVisibleTo } from '../agent/profiles.js';
 import { defaultAgentProfile } from './readiness.js';
 import { looksLikeConversationUrl, PanagentError, publicConversationShare } from '../agent/panagent.js';
+import { stepWindow } from './step-window.js';
 import { importConversationShare } from '../agent/conversation-sources.js';
 import { SHARE_APPS } from '../agent/conversation-shares.js';
 import { hostLocal as deploymentHostLocal } from '../config/deployment.js';
@@ -121,7 +122,7 @@ import type { ServiceConnection } from '../integrations/service-connections.js';
 import { itemHandle, loosensPolicy } from '../autonomy/vault-items.js';
 import { avatarAllows, avatarAuthorizationCapabilities, avatarCallableBy, avatarEnabled, avatarPrincipal, avatarRoleOf, forkedAvatar,
   normalizeAvatarSetting, AVATAR_ROLE_LABELS, type AvatarRole } from './avatars.js';
-import { CapabilityError, ConflictError, NotFoundError, TaskStartedError, ValidationError } from './errors.js';
+import { CapabilityError, ConflictError, NotFoundError, TaskStartedError, ValidationError, WouldDisarmError } from './errors.js';
 import { decidedText, decidersText, decidingPrincipal, decisionMaker, principalTaskId, withDecisionMaker } from './decision-maker.js';
 import { CEO_PRINCIPAL } from './ceo.js';
 import { acceptsQueuedMessages, parsePending, pendingForView, pendingMessagesKey, PENDING_MESSAGES_PREFIX, QUEUED_FOLLOW_UP_ACTION, type PendingMessage, type SentMessage } from './pending-messages.js';
@@ -281,10 +282,12 @@ const QUERY_TIMEOUT_MS = 3000;
  * "clicked queue, nothing happened, pile of tasks stuck at setup" failure mode).
  */
 const START_TIMEOUT_MS = 12_000;
-/** How many tasks of a fork lineage, and how many conversation events of each,
- *  a forked conversation shows before its own (`taskForkHistory`). */
+/** How many tasks of a fork lineage, and how many steps of each, a forked
+ *  conversation shows before its own (`taskForkHistory`). */
 const FORK_HISTORY_DEPTH = 8;
-const FORK_HISTORY_EVENTS = 300;
+const FORK_HISTORY_STEPS = 300;
+/** How many events other than steps a conversation is drawn from. */
+const CONVERSATION_EVENTS = 300;
 /** How long a create waits for the advisory GitHub merge preflight's warning. */
 const PREFLIGHT_WAIT_MS = 2_000;
 const TERMINAL_CLEANUP_TIMEOUT_MS = 10_000;
@@ -569,6 +572,24 @@ type WikiSelector = { taskId?: string; task?: string; attempt?: number; branch?:
 
 /** How long what the wiki's remote said of a branch is trusted before it is asked again. */
 const WIKI_REMOTE_BRANCH_MS = 30_000;
+
+/** What GET /api/tasks/:id/params answers (KarmaxApi.taskParams). */
+export interface TaskParamsView {
+  taskId: string;
+  num?: number;
+  title: string;
+  workflow: string;
+  projectId: string;
+  /** draft: not run yet; armed: waiting for its trigger; series: a repeatable
+   *  template whose runs are tasks of their own; started: it has run. */
+  state: 'draft' | 'armed' | 'series' | 'started';
+  /** Its form as stored (prompt, triggers, …), without lifecycle flags or platform metadata. */
+  params: Record<string, unknown>;
+  /** What an edit may change: everything until it starts, then the workflow's in-flight-editable fields. */
+  editable: 'all' | string[];
+  /** In plain words, what an edit does to it. */
+  edit: string;
+}
 
 export class KarmaxApi {
   private remoteWikiReadCache?: RemoteWikiSnapshots;
@@ -4538,6 +4559,17 @@ export class KarmaxApi {
       if (errs.length) throw new Error(`invalid trigger(s): ${errs.join('; ')}`);
       (await this.assertDependenciesReachable(candidate));
     }
+    // An edit never disarms by accident: an armed task or a series that this
+    // edit would leave with nothing to stay armed on is refused, saying what
+    // to do, unless it asked to return to a draft (keepArmed: false). Silently
+    // drafting it (an auto-save between removing a trigger and adding its
+    // replacement) left it a draft for good, saved as "Saved".
+    if (keepArmed && (task.params?.triggerState === 'armed' || isSeries(task.params))
+      && !hasActiveTriggers(base) && !base.repeatable) {
+      throw new WouldDisarmError(isSeries(task.params)
+        ? 'Not saved: without Repeatable or a trigger it would stop being a series and become a draft. Keep Repeatable or a trigger, or return it to a draft on purpose (Return to draft; keepArmed: false).'
+        : 'Not saved: it would have no trigger left, so it could not stay armed and would become a draft. Keep or add a trigger, or return it to a draft on purpose (Return to draft; keepArmed: false).');
+    }
     const start = this.resolveStart(task.workflow, task.workflowVersion,
       (await this.deps.store.getProject(task.projectId))?.organizationId);
     const confirmerField = start?.manifest.params.find((f) => f.type === 'confirmer');
@@ -4799,6 +4831,38 @@ export class KarmaxApi {
     const record = await this.deps.store.taskMetadataAsync(taskId);
     (await this.require(token, 'get_task', { projectId: record?.projectId, taskId }));
     return record?.params?.draft ? (await this.projectDraftView(record, {}, token)) : undefined;
+  }
+
+  /**
+   * GET /api/tasks/:id/params — a task's form as stored: its prompt, triggers
+   * and every other field, for anyone who may read the task. The read twin of
+   * PATCH …/params, and the only read of a task that has not started: an
+   * armed task or a series has no view (GET /api/tasks/:id answers null), so
+   * an agent could not read the prompt it was asked to change (pramana#137).
+   * `edit` says in plain words what an edit does to it.
+   */
+  async taskParams(token: string, taskId: string): Promise<TaskParamsView> {
+    const record = await this.deps.store.taskMetadataAsync(taskId);
+    (await this.require(token, 'get_task', { projectId: record?.projectId, taskId }));
+    if (!record) throw new NotFoundError(`No task ${taskId}`);
+    const stored = (record.params ?? {}) as Record<string, unknown>;
+    const state: TaskParamsView['state'] = stored.draft ? 'draft' : stored.triggerState === 'armed' ? 'armed'
+      : isSeries(stored) ? 'series' : 'started';
+    // Lifecycle flags and platform metadata are not form content: an edit never takes them.
+    const { draft: _d, triggerState: _s, triggerLastFiredAt: _f, triggerPending: _p, ...form } = stored;
+    const params = stripPlatformMetadata({ ...form });
+    const inFlight = [...(record.lastView?.editableParams ?? [])];
+    const patch = `PATCH /api/tasks/${taskId}/params {"params": {"prompt": "…"}}`;
+    const edit = state === 'armed'
+      ? `Waiting for its trigger. ${patch} changes only the fields you send; it stays armed with its triggers. It returns to a draft only with keepArmed: false.`
+      : state === 'series'
+        ? `A repeatable series. ${patch} changes only the fields you send, for its future runs; it stays a series with its triggers. It returns to a draft only with keepArmed: false.`
+        : state === 'draft'
+          ? `A draft. ${patch} changes only the fields you send; it stays a draft until someone runs it.`
+          : `Started: its prompt is the start of its conversation and no longer changes; tell its agent instead (message_agent).${
+            inFlight.length ? ` These can still change with PATCH /api/tasks/${taskId}/params: ${inFlight.join(', ')}.` : ''}`;
+    return { taskId, ...(record.num != null ? { num: record.num } : {}), title: record.title, workflow: record.workflow,
+      projectId: record.projectId, state, params, editable: state === 'started' ? inFlight : 'all', edit };
   }
 
   private async projectDraftView(record: TaskRecord, group?: { committedAttemptId?: string }, token?: string): Promise<TaskView> {
@@ -7264,10 +7328,15 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       // messages instead: they are kept until the first one stamped after the fork.
       const cut = all.findIndex((message) => Number(message.ts) > 100_000_000_000 && Number(message.ts) > until);
       const messages = cut < 0 ? all : all.slice(0, cut);
-      const events = (await this.deps.store.conversationEventsUntil(source.id, until, FORK_HISTORY_EVENTS))
-        .filter((event) => shared || (event.payload as { role?: string }).role === sourceRole);
-      out.unshift({ taskId: source.id, ...(source.num != null ? { num: source.num } : {}), title: source.title, role: sourceRole, until,
-        ...(shared ? { shared, participants: view!.participants } : {}), messages, events });
+      const mine = (event: { role?: string }) => shared || event.role === sourceRole;
+      const window = stepWindow({ limit: FORK_HISTORY_STEPS,
+        ...(await this.deps.store.newestStepsUntil(source.id, FORK_HISTORY_STEPS, until, shared ? undefined : sourceRole)) });
+      const events = [...(await this.deps.store.eventsBySeq(source.id, window.seqs)),
+        ...(await this.deps.store.conversationEvents(source.id, CONVERSATION_EVENTS, until))
+          .filter((event) => mine(event.payload as { role?: string }))].sort((a, b) => a.seq - b.seq);
+      const { num, attempt, projectId } = await this.deps.store.taskPointerAsync(source.id) ?? { ...source, attempt: undefined };
+      out.unshift({ taskId: source.id, projectId, ...(num != null ? { num } : {}), ...(attempt ? { attempt } : {}), title: source.title, role: sourceRole, until,
+        ...(shared ? { shared, participants: view!.participants } : {}), messages, events, turns: window.turns });
       child = source;
       childRole = sourceRole;
     }
@@ -7341,6 +7410,36 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const task = (await this.deps.store.getTask(taskId));
     (await this.require(token, 'list_events', { projectId: task?.projectId, taskId }));
     return (await this.deps.store.eventsSince(taskId, since, limit, !(await timingEnabled(this.deps.store))));
+  }
+
+  /** The newest `limit` steps of a task's agents, with what else its
+   * conversation is drawn from and the newest turns not given in full (earlier
+   * turns began by `turnsFrom`: `taskTurns`); with `turn`, only that turn's
+   * steps before event `before`. */
+  async taskSteps(token: string, taskId: string, { limit, turn, before }: { limit: number; turn?: string; before?: number }) {
+    const task = (await this.deps.store.getTask(taskId));
+    (await this.require(token, 'list_events', { projectId: task?.projectId, taskId }));
+    const store = this.deps.store;
+    if (turn !== undefined) {
+      const { seqs, ...window } = stepWindow({ newest: await store.stepsOfTurn(taskId, turn, limit, before), limit });
+      return { ...window, turnsFrom: 0, events: await store.eventsBySeq(taskId, seqs) };
+    }
+    const read = await store.newestSteps(taskId, limit);
+    const newestTurns = await store.agentTurns(taskId, limit);
+    // Those of the steps were read with them: they come last, and count.
+    const { seqs, ...window } = stepWindow({ ...read, turns: [...newestTurns, ...read.turns], limit });
+    const [steps, others] = await Promise.all([store.eventsBySeq(taskId, seqs), store.conversationEvents(taskId, CONVERSATION_EVENTS)]);
+    return { ...window, turnsFrom: newestTurns.length < limit ? 0 : newestTurns.at(-1)!.startedAt,
+      events: [...steps, ...others].sort((a, b) => a.seq - b.seq) };
+  }
+
+  /** The newest `limit` turns begun by time `before` (inclusive: several may
+   * have begun at once), for a page reading messages from before `turnsFrom`. */
+  async taskTurns(token: string, taskId: string, limit: number, before: number) {
+    const task = (await this.deps.store.getTask(taskId));
+    (await this.require(token, 'list_events', { projectId: task?.projectId, taskId }));
+    const turns = await this.deps.store.agentTurns(taskId, limit, before);
+    return { turns, turnsFrom: turns.length < limit ? 0 : turns.at(-1)!.startedAt };
   }
 
   /** Resolve an Actions request: the calling task, which it is recorded on,
@@ -9568,7 +9667,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
         editable.set(held.task.projectId, (await this.deps.tokens.check(token, 'task:edit', { projectId: held.task.projectId, taskId: held.task.id })).ok);
       const machine = held.handle.meta?.computer as MachineShape | undefined;
       computers.push({
-        taskId: held.task.id, ...(held.task.num != null ? { num: held.task.num } : {}), title: held.task.title,
+        taskId: held.task.id, ...(held.task.num != null ? { num: held.task.num } : {}),
+        ...(held.task.attempt ? { attempt: held.task.attempt } : {}), title: held.task.title,
         projectId: held.task.projectId, projectName: names.get(held.task.projectId) ?? held.task.projectId,
         ...(held.task.status ? { taskStatus: held.task.status } : {}),
         provider: held.handle.kind, state: held.state as HeldComputer['state'], since: held.updatedAt,
@@ -10919,6 +11019,7 @@ function parseWebhookBody(raw: Buffer, contentType: string | undefined): Record<
 export interface HeldComputer {
   taskId: string;
   num?: number;
+  attempt?: number;
   title: string;
   projectId: string;
   projectName: string;

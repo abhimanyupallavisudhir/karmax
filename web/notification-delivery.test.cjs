@@ -42,7 +42,7 @@ function browser() {
   });
   // Module-level state connectWs reads: reconnect backoff and the vault-approvals repaint hook.
   vm.runInContext('let inboxRefreshTimer; let wsHadDropped = false; let wsRetryMs = 1500; let refreshVaultRequests = null;\n' +
-    ['urgencyRank', 'inboxArrivals', 'loadInbox', 'inboxState', 'inboxEventChanges', 'spaceOut', 'scheduleInboxReload', 'refreshTaskSoon', 'connectWs', 'isCrossProjectList']
+    ['urgencyRank', 'inboxArrivals', 'loadInbox', 'inboxState', 'inboxEventChanges', 'spaceOut', 'scheduleInboxReload', 'refreshTaskSoon', 'connectWs', 'addTaskEvent', 'stepKey', 'stepTurn', 'isCrossProjectList']
       .map(extractFn).join('\n'), ctx);
   return { ctx, state, alerts, timers, respond: (value) => { response = value; } };
 }
@@ -194,13 +194,14 @@ test('one failed organization request preserves the complete previous count', as
 
 test('opening a notification marks it read in its own organization before navigating', async () => {
   const b = browser();
-  const item = { ...ask('a'), organizationId: 'personal', task: { id: 'task', num: 7, projectId: 'project' } };
+  // An approval opens the task itself: its conversation is where it waits, and needs no suffix.
+  const item = { ...ask('a'), kind: 'approval-requested', organizationId: 'personal', task: { id: 'task', num: 7, projectId: 'project' } };
   const requests = [];
   b.ctx.api = async url => { requests.push(url); return {}; };
   b.ctx.projectById = () => ({ id: 'project' });
   b.ctx.projectBase = () => '/personal/project';
   b.ctx.go = async url => { requests.push(url); };
-  vm.runInContext(['markInboxItemReadLocally', 'markInboxItemRead', 'inboxItemRoute', 'openInboxItem'].map(extractFn).join('\n'), b.ctx);
+  vm.runInContext(['markInboxItemReadLocally', 'markInboxItemRead', 'inboxItemRoute', 'taskRecord', 'taskAddress', 'taskUrlAttempt', 'taskUrl', 'openInboxItem'].map(extractFn).join('\n'), b.ctx);
   await b.ctx.openInboxItem(item);
   assert.equal(item.unread, false);
   assert.deepEqual(requests, ['/api/inbox/a?organizationId=personal', '/personal/project/tasks/7']);

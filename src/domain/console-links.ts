@@ -8,7 +8,8 @@ import { slug } from '../cli/refs.js';
  */
 export interface LinkOrganization { name: string; slug?: string }
 export interface LinkProject { name: string }
-export interface LinkTask { id: string; num?: number }
+/** `attempt`: the number of an attempt other than the one the task's number opens. */
+export interface LinkTask { id: string; num?: number; attempt?: number }
 
 /** The console's address: the installation's public URL, else the gateway's; '' leaves paths relative. */
 export function consoleOrigin(env: NodeJS.ProcessEnv = process.env): string {
@@ -25,6 +26,14 @@ export function projectPath(project: LinkProject, organization?: LinkOrganizatio
   return organization ? `${organizationPath(organization)}/${name}` : `/projects/${name}`;
 }
 
-export function taskPath(task: LinkTask, project: LinkProject, organization?: LinkOrganization): string {
-  return `${projectPath(project, organization)}/tasks/${task.num ?? encodeURIComponent(task.id)}`;
+/**
+ * A task's one address (web/app.js taskAddress builds the same; tests/console-links.test.ts
+ * holds them together): its number, then `?attempt=<n>` for an attempt other
+ * than its principal. `tab` is one a person chose: the conversation, which
+ * opens by default, is never spelled out. Only what has no number (a draft, a
+ * task's pull request) is named by its id.
+ */
+export function taskPath(task: LinkTask, project: LinkProject, organization?: LinkOrganization, tab?: 'parameters' | 'timing'): string {
+  return `${projectPath(project, organization)}/tasks/${task.num ?? encodeURIComponent(task.id)}${tab ? `/${tab}` : ''}${
+    task.num != null && task.attempt ? `?attempt=${task.attempt}` : ''}`;
 }

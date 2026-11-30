@@ -292,6 +292,16 @@ describe('prompt preamble (SPEC §5.4)', () => {
     expect(manifest('software-dev')!.promptPreamble).toBeUndefined();
   });
 
+  // pramana#137: unable to read an armed task's prompt, and unsure an edit would
+  // keep it armed, an agent asked its person to paste text into it.
+  it('tells agents how to read and edit another task\'s prompt themselves', () => {
+    const out = assemblePrompt({ profile: profile(), role: 'do', task: { ...task, workflow: 'software-dev' } as any, world });
+    expect(out).toContain('platform_request(PATCH, "/api/tasks/<id>/params", {"params": {"prompt": "…"}})');
+    expect(out).toContain('get_task returns its stored form instead');
+    expect(out).toContain('an armed task or a series stays armed with its triggers');
+    expect(out).toContain('never ask a person to paste text into a task\'s prompt');
+  });
+
   // indike.org#2: told its final response "notifies nobody", an agent asked a
   // question mid-pause answered only in its reasoning, then posted a status line.
   it('says the final response is posted in the conversation, so answers go there even before a pause', () => {

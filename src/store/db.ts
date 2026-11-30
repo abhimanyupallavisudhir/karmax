@@ -1,7 +1,18 @@
 import { notPullRequestSql, pullRequestOf, type PullRequestOf } from '../domain/pull-requests.js';
 
 /** A task as a list row or a notification names it. */
-export interface TaskHeader { id: string; num?: number; title: string; projectId: string; status?: string; stage?: string;
+/** What names a task in its address (domain/console-links.ts taskPath): its
+ *  number, which its attempts share, and which attempt it is unless the principal. */
+export interface TaskNumber { num?: number; attempt?: number }
+export interface TaskPointer extends TaskNumber { id: string; projectId: string }
+/** A task row `t`'s TaskNumber, with the joins it needs; taskNumber() reads it. */
+const TASK_NUMBER_SQL = 'COALESCE(t.num, root.num) AS num, CASE WHEN i.principalAttemptId<>t.id THEN t.attemptNumber END AS attempt';
+const TASK_NUMBER_JOINS = 'LEFT JOIN tasks root ON root.id=t.intentId LEFT JOIN task_intents i ON i.id=t.intentId';
+type TaskNumberRow = { num: number | null; attempt: number | null };
+function taskNumber(row: TaskNumberRow): TaskNumber {
+  return { ...(row.num != null ? { num: Number(row.num) } : {}), ...(row.attempt != null ? { attempt: Number(row.attempt) } : {}) };
+}
+export interface TaskHeader extends TaskNumber { id: string; title: string; projectId: string; status?: string; stage?: string;
   /** Set when the row is a pull request of its task (SPEC §11.1): the header is its task's. */
   pullRequest?: { taskId: string; checkout: string } }
 import { CEO_PROJECT_NAME, LEGACY_CEO_PROJECT_NAME, RESERVED_PROJECT_SLUGS } from '../domain/coordinator.js';
@@ -125,6 +136,9 @@ import { lifecycleEventPayload } from '../domain/view-publication.js';
 import { listState } from '../domain/list-state.js';
 import { taskForkSourceIds } from '../domain/forks.js';
 import { coordinatorSetting } from '../domain/coordinator.js';
+import type { AgentStep, StepTurn } from '../domain/agent-steps.js';
+import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, countSteps, countTurns, eventTurns, mergeCountedSteps, postgresStepTriggers,
+  sqliteStepTriggers, stepOf, turnOf } from './agent-steps.js';
 import type { SiteAnalyticsCount, SiteAnalyticsRow, SiteVisitorMark } from '../domain/site-analytics.js';
 
 /** How many dismissals a person's preferences keep (the newest). */
@@ -175,7 +189,7 @@ export interface ViewPublicationOrder {
   revision?: number;
 }
 
-type TaskSummaryRow = { id: string; num: number | null; title: string; workflow: string; lastView: string | null };
+type TaskSummaryRow = TaskNumberRow & { id: string; title: string; workflow: string; lastView: string | null };
 
 /** A related task's list fields, without its conversation. `params` tells a
  * draft that never ran (a draft sub-task), which has no view of its own. */
@@ -184,7 +198,7 @@ function taskSummary(row: TaskSummaryRow, params?: string | Record<string, unkno
   const fields = !view && params ? (typeof params === 'string' ? JSON.parse(params) : params) as Record<string, unknown> : undefined;
   return {
     id: row.id,
-    ...(row.num != null ? { num: row.num } : {}),
+    ...taskNumber(row),
     title: row.title,
     workflow: row.workflow,
     ...(fields?.draft ? { lastView: { stage: 'setup', status: 'waiting',
@@ -323,6 +337,10 @@ const purgedDelegation = (json: string): boolean => {
   if (json === PURGED_DELEGATION) return true;
   try { return !(JSON.parse(json) as { humanUserId?: unknown }).humanUserId; } catch { return true; }
 };
+/** A row of `events`, and the event it stores. */
+type EventRow = { seq: number; type: string; taskId: string; ts: number; payload: string };
+const storedEvent = (row: EventRow): KarmaxEvent & { seq: number } =>
+  ({ seq: row.seq, type: row.type, taskId: row.taskId, ts: row.ts, payload: JSON.parse(row.payload) });
 
 export class Store {
   /** Compound service mutations must include their reads in this boundary. */
@@ -565,6 +583,23 @@ export class Store {
     }
     (await this.kvSet(marker, '1'));
     });
+  }
+
+  /** The summaries of agents' steps and the triggers that keep them. Boot
+   * counts nothing: a task from before them is only named pending, and is
+   * counted when it is read or by `countPendingSteps`, whichever is first. */
+  private async migrateAgentSteps(): Promise<void> {
+    await this.db.exec(AGENT_STEP_TABLES);
+    if (this.db.dialect === 'postgres') {
+      const { functions, triggers } = postgresStepTriggers();
+      for (const sql of functions) await this.db.exec(sql);
+      for (const [name, sql] of Object.entries(triggers))
+        if (!(await this.db.prepare("SELECT 1 FROM pg_trigger WHERE tgrelid = 'events'::regclass AND tgname = ?").get(name))) await this.db.exec(sql);
+    } else for (const sql of sqliteStepTriggers()) await this.db.prepare(sql).run();
+    // After the triggers: what committed before them is listed, what comes after is recorded.
+    if (await this.kvGet('migration:agent-steps')) return;
+    await this.db.prepare('INSERT INTO agent_steps_pending (taskId) SELECT id FROM tasks WHERE 1 = 1 ON CONFLICT (taskId) DO NOTHING').run();
+    await this.kvSet('migration:agent-steps', '1');
   }
 
   /** One-time data migrations. Legacy imports explicitly rerun them after copying rows. */
@@ -1404,6 +1439,7 @@ export class Store {
         await this.db.exec(`ALTER TABLE ${table} ALTER COLUMN seq SET DEFAULT karmax_seq('${table}', ${ns})`);
       }
     }
+    await this.migrateAgentSteps();
     if (!(await this.kvGet('migration:delegations-without-expiry'))) {
       await this.extendDelegationsWithoutExpiry();
       await this.kvSet('migration:delegations-without-expiry', '1');
@@ -2298,6 +2334,7 @@ export class Store {
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
+      for (const table of AGENT_STEP_TABLE_NAMES) (await deleteRows(this.db, table, 'taskId', taskIds));
       (await deleteRows(this.db, 'world_instances', 'worldId', taskIds));
       (await deleteRows(this.db, 'task_intents', 'id', intentIds));
       (await this.db.prepare('DELETE FROM inbox WHERE taskId IN (SELECT id FROM tasks WHERE projectId=?)').run(id));
@@ -3264,6 +3301,7 @@ export class Store {
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
+      for (const table of AGENT_STEP_TABLE_NAMES) (await deleteRows(this.db, table, 'taskId', taskIds));
       (await deleteRows(this.db, 'world_instances', 'worldId', taskIds));
       (await deleteRows(this.db, 'task_intents', 'id', intentIds));
       (await deleteRows(this.db, 'settings', 'scopeKey', projectSettingKeys));
@@ -4943,7 +4981,8 @@ export class Store {
     const rows = await this.readRows<TaskSummaryRow & { params: string }>(
       // Children spawned in one turn share a millisecond and ids end in random
       // bytes; `ord` is the list position allocated at insert on both databases.
-      'SELECT id, num, title, workflow, lastView, params FROM tasks WHERE parentTaskId = ? ORDER BY createdAt, ord, rowid', [parentTaskId]);
+      `SELECT t.id, ${TASK_NUMBER_SQL}, t.title, t.workflow, t.lastView, t.params FROM tasks t ${TASK_NUMBER_JOINS}
+      WHERE t.parentTaskId = ? ORDER BY t.createdAt, t.ord, t.rowid`, [parentTaskId]);
     return rows.map((row) => {
       const summary = taskSummary(row, row.params);
       // A pull request of the parent (SPEC §11.1) is part of it, not a sub-task:
@@ -4966,8 +5005,8 @@ export class Store {
    * ones too, for its Agent forks panel (`TaskView.forkSummaries`). Forks are
    * found within the source's project, like the panel's live task list. */
   async forkTaskSummaries(sourceTaskId: string): Promise<ForkTaskSummary[]> {
-    const rows = await this.readRows<TaskSummaryRow & { params: string }>(`SELECT t.id, t.num, t.title, t.workflow, t.lastView,
-      t.params FROM tasks t JOIN tasks source ON source.projectId = t.projectId
+    const rows = await this.readRows<TaskSummaryRow & { params: string }>(`SELECT t.id, ${TASK_NUMBER_SQL}, t.title, t.workflow, t.lastView,
+      t.params FROM tasks t JOIN tasks source ON source.projectId = t.projectId ${TASK_NUMBER_JOINS}
       WHERE source.id = ? AND t.id <> source.id AND t.params LIKE ? ORDER BY t.createdAt, t.ord, t.rowid`,
     [sourceTaskId, '%"resumeFrom"%']);
     const candidates = rows.map((row) => ({ row, forkOf: taskForkSourceIds(JSON.parse(row.params)) }));
@@ -4998,18 +5037,26 @@ export class Store {
       for (const row of rows) { const sources = taskForkSourceIds(JSON.parse(row.params)); forkOf.set(row.id, sources); next.push(...sources); }
     }
     if (!forkOf.size) return [];
-    const rows = await this.readRows<TaskSummaryRow>(`SELECT id, num, title, workflow, lastView FROM tasks
-      WHERE id IN (${[...forkOf.keys()].map(() => '?').join(',')}) ORDER BY createdAt, ord, rowid`, [...forkOf.keys()]);
+    const rows = await this.readRows<TaskSummaryRow>(`SELECT t.id, ${TASK_NUMBER_SQL}, t.title, t.workflow, t.lastView FROM tasks t ${TASK_NUMBER_JOINS}
+      WHERE t.id IN (${[...forkOf.keys()].map(() => '?').join(',')}) ORDER BY t.createdAt, t.ord, t.rowid`, [...forkOf.keys()]);
     return rows.map((row) => ({ ...taskSummary(row), forkOf: forkOf.get(row.id)!.filter((id) => forkOf.has(id)) }));
   }
 
-  /** Resolve a task by its per-project sequential number (SPEC §10.6). */
-  async taskPointerByNumAsync(projectId: string, num: number): Promise<Pick<TaskRecord, 'id' | 'num' | 'projectId'> | undefined> {
-    const [row] = await this.readRows<{ id: string; num: number; projectId: string }>(`SELECT t.id,
-      COALESCE(t.num, root.num) AS num, t.projectId FROM tasks root
-      JOIN task_intents i ON i.id=root.intentId JOIN tasks t ON t.id=i.principalAttemptId
-      WHERE root.projectId=? AND root.num=?`, [projectId, num]);
-    return row;
+  /** Resolve a task by its per-project sequential number (SPEC §10.6): its
+   * principal attempt, or the one `attempt` numbers. */
+  async taskPointerByNumAsync(projectId: string, num: number, attempt?: number): Promise<TaskPointer | undefined> {
+    const [row] = await this.readRows<{ id: string }>(`SELECT t.id FROM tasks root
+      JOIN task_intents i ON i.id=root.intentId
+      JOIN tasks t ON ${attempt === undefined ? 't.id=i.principalAttemptId' : 't.intentId=i.id AND t.attemptNumber=?'}
+      WHERE root.projectId=? AND root.num=?`, [...(attempt === undefined ? [] : [attempt]), projectId, num]);
+    return row && this.taskPointerAsync(row.id);
+  }
+
+  /** What a task's address is made of (domain/console-links.ts taskPath). */
+  async taskPointerAsync(id: string): Promise<TaskPointer | undefined> {
+    const [row] = await this.readRows<TaskNumberRow & { id: string; projectId: string }>(
+      `SELECT t.id, t.projectId, ${TASK_NUMBER_SQL} FROM tasks t ${TASK_NUMBER_JOINS} WHERE t.id=?`, [id]);
+    return row && { id: row.id, projectId: row.projectId, ...taskNumber(row) };
   }
 
   async getTaskByNum(projectId: string, num: number): Promise<TaskRecord | undefined> {
@@ -5621,6 +5668,7 @@ export class Store {
       (await deleteRows(this.db, 'delivery_outbox', 'inboxId', inboxIds));
       (await this.db.prepare('DELETE FROM inbox WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM events WHERE taskId = ?').run(taskId));
+      for (const table of AGENT_STEP_TABLE_NAMES) (await this.db.prepare(`DELETE FROM ${table} WHERE taskId = ?`).run(taskId));
       (await this.db.prepare('DELETE FROM task_tags WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_todos WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_subscribers WHERE taskId = ?').run(taskId));
@@ -5845,13 +5893,13 @@ export class Store {
     const out = new Map<string, TaskHeader>();
     const pullRequests = new Map<string, PullRequestOf>();
     (await chunked([...new Set(taskIds)], async (chunk) => {
-      const rows = (await this.db.prepare(`SELECT id, num, title, projectId, parentTaskId,
-        json_extract(lastView, '$.status') status, json_extract(lastView, '$.stage') stage,
-        json_extract(params, '$._shippedFrom') shippedFrom
-        FROM tasks WHERE id IN (${chunk.map(() => '?').join(',')})`).all(...chunk)) as any[];
+      const rows = (await this.db.prepare(`SELECT t.id, ${TASK_NUMBER_SQL}, t.title, t.projectId, t.parentTaskId,
+        json_extract(t.lastView, '$.status') status, json_extract(t.lastView, '$.stage') stage,
+        json_extract(t.params, '$._shippedFrom') shippedFrom
+        FROM tasks t ${TASK_NUMBER_JOINS} WHERE t.id IN (${chunk.map(() => '?').join(',')})`).all(...chunk)) as any[];
       for (const row of rows) {
         out.set(String(row.id), { id: String(row.id),
-          ...(row.num == null ? {} : { num: Number(row.num) }), title: String(row.title), projectId: String(row.projectId),
+          ...taskNumber(row), title: String(row.title), projectId: String(row.projectId),
           ...(row.status ? { status: String(row.status) } : {}), ...(row.stage ? { stage: String(row.stage) } : {}) });
         const shippedFrom = typeof row.shippedFrom === 'string' ? JSON.parse(row.shippedFrom) : row.shippedFrom;
         const of = pullRequestOf({ parentTaskId: row.parentTaskId ?? undefined, params: { _shippedFrom: shippedFrom } });
@@ -7643,14 +7691,19 @@ export class Store {
       const rows = (await this.db
         .prepare(`SELECT * FROM events WHERE taskId = ? AND seq > ? AND seq <= ? AND type != 'agent.output' ${excludeTiming ? "AND type != 'timing'" : ''} ORDER BY seq DESC LIMIT ?`)
         .all(taskId, seq, final, limit)) as any[];
-      rows.push(...(await this.db.prepare(`SELECT * FROM events WHERE seq IN (SELECT MAX(seq) FROM events
-        WHERE type = 'agent.output' AND taskId = ? AND seq > ? AND seq <= ? AND json_extract(payload, '$.source') = 'assistant'
-        GROUP BY json_extract(payload, '$.role'))`).all(taskId, seq, final)) as any[]);
+      rows.push(...(await this.latestAgentOutput(taskId, seq, final)));
       rows.sort((a, b) => Number(a.seq) - Number(b.seq));
       return rows.map((r) => ({ seq: r.seq, type: r.type, taskId: r.taskId, ts: r.ts, payload: JSON.parse(r.payload) }));
     }
     return ((await this.db.prepare(`SELECT * FROM events WHERE taskId = ? AND seq > ? AND seq <= ? ${excludeTiming ? "AND type != 'timing'" : ''} ORDER BY seq`).all(taskId, seq, final)) as any[])
       .map((r) => ({ seq: r.seq, type: r.type, taskId: r.taskId, ts: r.ts, payload: JSON.parse(r.payload) }));
+  }
+
+  /** Each agent's latest streamed text. */
+  private async latestAgentOutput(taskId: string, after: number, final: number): Promise<EventRow[]> {
+    return (await this.db.prepare(`SELECT * FROM events WHERE seq IN (SELECT MAX(seq) FROM events
+      WHERE type = 'agent.output' AND taskId = ? AND seq > ? AND seq <= ? AND json_extract(payload, '$.source') = 'assistant'
+      GROUP BY json_extract(payload, '$.role'))`).all(taskId, after, final)) as EventRow[];
   }
 
   async hasMergedTaskEvent(taskId: string): Promise<boolean> {
@@ -7667,14 +7720,191 @@ export class Store {
       .map((r) => ({ seq: r.seq, type: r.type, taskId: r.taskId, ts: r.ts, payload: JSON.parse(r.payload) }));
   }
 
-  /** The newest `limit` events of the kinds a conversation is drawn from, up to
-   *  time `untilTs`, oldest first: another task's conversation as it stood when
-   *  a fork branched from it (`KarmaxApi.taskForkHistory`). */
-  async conversationEventsUntil(taskId: string, untilTs: number, limit: number): Promise<(KarmaxEvent & { seq: number })[]> {
-    const rows = (await this.db.prepare(`SELECT * FROM events WHERE taskId = ? AND ts <= ? AND seq <= ?
-      AND type IN ('agent.activity', 'conversation.message', 'conversation.explanation') ORDER BY seq DESC LIMIT ?`)
-      .all(taskId, untilTs, await this.eventWatermark(), limit)) as any[];
-    return rows.reverse().map((r) => ({ seq: r.seq, type: r.type, taskId: r.taskId, ts: r.ts, payload: JSON.parse(r.payload) }));
+  /** What a conversation is drawn from besides its agents' steps, oldest first:
+   *  the newest `limit` messages and explanations, up to time `untilTs`; without
+   *  it, for a page of the live task, also its recent waits, each agent's latest
+   *  streamed text and the save in flight. */
+  async conversationEvents(taskId: string, limit: number, untilTs?: number): Promise<(KarmaxEvent & { seq: number })[]> {
+    const final = await this.eventWatermark();
+    // `+seq` keeps either database from walking the task's whole log backwards
+    // for the few events of these types: it reads those, and sorts them.
+    const rows = (await this.db.prepare(`SELECT * FROM events WHERE taskId = ? AND type IN ('conversation.message', 'conversation.explanation')
+      AND seq <= ? ${untilTs === undefined ? '' : 'AND ts <= ?'} ORDER BY +seq DESC LIMIT ?`)
+      .all(taskId, final, ...(untilTs === undefined ? [] : [untilTs]), limit)) as EventRow[];
+    if (untilTs === undefined) {
+      rows.push(...(await this.latestAgentOutput(taskId, 0, final)));
+      const recent = (await this.db.prepare(`SELECT * FROM (SELECT * FROM events WHERE taskId = ? AND seq <= ? ORDER BY seq DESC LIMIT 1000) AS newest
+        WHERE type IN ('view.updated', 'staging.progress') ORDER BY seq DESC`).all(taskId, final)) as EventRow[];
+      rows.push(...recent.filter((row) => row.type === 'view.updated').slice(0, limit));
+      rows.push(...recent.filter((row) => row.type === 'staging.progress').slice(0, 1));
+    }
+    rows.sort((a, b) => Number(a.seq) - Number(b.seq));
+    return rows.map(storedEvent);
+  }
+
+  /** The `limit + 1` steps of a task that changed most recently, the unfinished
+   *  ones of their turns, and those turns: one statement, so one moment. */
+  async newestSteps(taskId: string, limit: number): Promise<{ newest: AgentStep[]; unfinished: AgentStep[]; turns: StepTurn[] }> {
+    await this.countStepsIfPending(taskId);
+    const rows = (await this.db.prepare(`WITH newest AS (SELECT * FROM agent_steps WHERE taskId = ? ORDER BY last DESC LIMIT ?)
+      SELECT s.*, t.first AS t_first, t.last AS t_last, t.startedAt AS t_started, t.endedAt AS t_ended, t.steps AS t_steps,
+        t.role AS t_role, t.participant AS t_participant
+      FROM (SELECT * FROM newest UNION ALL
+        SELECT * FROM agent_steps WHERE taskId = ? AND open = 1 AND turn <> '' AND turn IN (SELECT turn FROM newest)
+          AND last < (SELECT MIN(last) FROM newest)) AS s
+      LEFT JOIN agent_turns t ON t.taskId = s.taskId AND t.turn = s.turn ORDER BY s.last DESC`)
+      .all(taskId, limit + 1, taskId)) as Record<string, string | number | null>[];
+    const turns = new Map(rows.filter((r) => r.t_steps != null).map((r) => [String(r.turn), turnOf({ turn: r.turn!, first: r.t_first!,
+      last: r.t_last!, startedAt: r.t_started!, endedAt: r.t_ended!, steps: r.t_steps!, role: r.t_role!, participant: r.t_participant! })]));
+    const steps = rows.map(stepOf);
+    return { newest: steps.slice(0, limit + 1), unfinished: steps.slice(limit + 1), turns: [...turns.values()] };
+  }
+
+  /** The `limit + 1` newest steps of one turn whose latest event is before `before`. */
+  async stepsOfTurn(taskId: string, turn: string, limit: number, before = Number.MAX_SAFE_INTEGER): Promise<AgentStep[]> {
+    await this.countStepsIfPending(taskId);
+    // From the turn's own end: the steps of later turns are not walked.
+    const whole = (await this.db.prepare('SELECT first, last FROM agent_turns WHERE taskId = ? AND turn = ?').get(taskId, turn)) as
+      { first: number; last: number } | undefined;
+    if (!whole) return [];
+    return ((await this.db.prepare(`SELECT * FROM agent_steps WHERE taskId = ? AND turn = ? AND last >= ? AND last <= ?
+      ORDER BY last DESC LIMIT ?`).all(taskId, turn, Number(whole.first), Math.min(Number(whole.last), before - 1), limit + 1)) as
+      Record<string, string | number | null>[]).map(stepOf);
+  }
+
+  /** The newest `limit` turns that began by time `startedBy`, newest first. */
+  async agentTurns(taskId: string, limit: number, startedBy = Number.MAX_SAFE_INTEGER): Promise<StepTurn[]> {
+    await this.countStepsIfPending(taskId);
+    return ((await this.db.prepare('SELECT * FROM agent_turns WHERE taskId = ? AND startedAt <= ? ORDER BY startedAt DESC LIMIT ?')
+      .all(taskId, startedBy, limit)) as Record<string, string | number | null>[]).map(turnOf);
+  }
+
+  /** `newestSteps` as it stood at time `untilTs` (of the agent in `role`, if
+   *  given), with every turn begun by then: what a fork began with. */
+  async newestStepsUntil(taskId: string, limit: number, untilTs: number, role?: string):
+    Promise<{ newest: AgentStep[]; unfinished: AgentStep[]; turns: StepTurn[] }> {
+    await this.countStepsIfPending(taskId);
+    type Rows = Record<string, string | number | null>[];
+    const mine = role === undefined ? '' : 'AND role = ?', who = role === undefined ? [] : [role];
+    const begun = ((await this.db.prepare(`SELECT * FROM agent_turns WHERE taskId = ? AND startedAt <= ? ${mine} ORDER BY startedAt`)
+      .all(taskId, untilTs, ...who)) as Rows).map(turnOf);
+    // A turn that went on past that time is counted again from its own events up to it.
+    const cut: AgentStep[] = [];
+    const turns: StepTurn[] = [];
+    for (const turn of begun) {
+      if (turn.endedAt <= untilTs) { turns.push(turn); continue; }
+      const steps = ((await this.db.prepare(`SELECT * FROM (${countSteps(this.db.dialect, 'AND seq >= ? AND seq <= ? AND ts <= ?')}) AS found
+        WHERE turn = ?`).all(taskId, turn.first, turn.last, untilTs, turn.turn)) as Rows).map(stepOf);
+      cut.push(...steps);
+      if (steps.length) turns.push({ ...turn, last: Math.max(...steps.map((step) => step.last)),
+        endedAt: Math.max(...steps.map((step) => step.endedAt)), steps: steps.length });
+    }
+    // Its other steps, newest first, from where the next turn began: not
+    // through all that the task has done since.
+    const next = (await this.db.prepare('SELECT first FROM agent_turns WHERE taskId = ? AND startedAt > ? ORDER BY startedAt LIMIT 1')
+      .get(taskId, untilTs)) as { first: number } | undefined;
+    const top = next ? Math.max(Number(next.first), ...begun.map((turn) => turn.last)) : Number.MAX_SAFE_INTEGER;
+    const again = new Set(cut.map((step) => step.turn));
+    const not = again.size ? `AND turn NOT IN (${[...again].map(() => '?').join(', ')})` : '';
+    const whole = ((await this.db.prepare(`SELECT * FROM agent_steps WHERE taskId = ? AND last <= ? AND endedAt <= ? ${mine} ${not}
+      ORDER BY last DESC LIMIT ?`).all(taskId, top, untilTs, ...who, ...again, limit + 1)) as Rows).map(stepOf);
+    const all = [...cut, ...whole].sort((a, b) => b.last - a.last);
+    const newest = all.slice(0, limit + 1);
+    const read = [...new Set(newest.flatMap((step) => step.turn ?? []))].filter((turn) => !again.has(turn));
+    const open = read.length ? ((await this.db.prepare(`SELECT * FROM agent_steps WHERE taskId = ? AND open = 1
+      AND turn IN (${read.map(() => '?').join(', ')}) AND endedAt <= ?`).all(taskId, ...read, untilTs)) as Rows).map(stepOf) : [];
+    return { newest, unfinished: [...cut.filter((step) => step.open), ...open], turns };
+  }
+
+  /** Count a task's steps from its events if its summaries may not match them.
+   *  Returns whether they might not have. */
+  async countStepsIfPending(taskId: string): Promise<boolean> {
+    const pending = () => this.db.prepare('SELECT 1 FROM agent_steps_pending WHERE taskId = ?').get(taskId);
+    if (!(await pending())) return false;
+    return this.db.transaction(async () => {
+      // No event of the task is written meanwhile, and no one else counts it.
+      (await this.lockTask(taskId));
+      if (!(await pending())) return false;
+      (await this.db.prepare('DELETE FROM agent_steps WHERE taskId = ?').run(taskId));
+      (await this.db.prepare('DELETE FROM agent_turns WHERE taskId = ?').run(taskId));
+      // A page of events per statement, each well within its time limit.
+      const page = this.db.prepare(`SELECT MAX(seq) AS seq FROM (SELECT seq FROM events WHERE taskId = ? AND type = 'agent.activity'
+        AND seq > ? ORDER BY seq LIMIT ${Store.COUNT_STEPS_PAGE}) AS page`);
+      for (let from = 0; ;) {
+        const to = ((await page.get(taskId, from)) as { seq: number | null }).seq;
+        if (to == null) break;
+        (await this.db.prepare(mergeCountedSteps(this.db.dialect, 'AND seq > ? AND seq <= ?')).run(taskId, from, Number(to)));
+        from = Number(to);
+      }
+      (await this.db.prepare(countTurns()).run(taskId));
+      (await this.db.prepare('DELETE FROM agent_steps_pending WHERE taskId = ?').run(taskId));
+      return true;
+    });
+  }
+  static COUNT_STEPS_PAGE = 10_000;
+
+  /** Count every pending task, one transaction each, pausing between them so a
+   *  large installation's first boot goes on serving. A task that fails stays
+   *  pending, and the rest are still counted. */
+  async countPendingSteps({ pauseMs = 20, signal }: { pauseMs?: number; signal?: AbortSignal } = {}): Promise<{ counted: number; failed: string[] }> {
+    let counted = 0, after = '';
+    const failed: string[] = [];
+    while (!signal?.aborted) {
+      const next = (await this.db.prepare('SELECT taskId FROM agent_steps_pending WHERE taskId > ? ORDER BY taskId LIMIT 1').get(after)) as
+        { taskId: string } | undefined;
+      if (!next) break;
+      after = next.taskId;
+      try { if (await this.countStepsIfPending(after)) counted++; }
+      catch (error) { failed.push(`${after}: ${error instanceof Error ? error.message : String(error)}`); }
+      await new Promise((resolve) => setTimeout(resolve, pauseMs));
+    }
+    return { counted, failed };
+  }
+
+  /** Delete events, and count again the turns they were in. */
+  private async deleteEventsOfTask(taskId: string, events: { seq: number; turn?: string }[]): Promise<number> {
+    return this.db.transaction(async () => {
+      (await this.lockTask(taskId));
+      const pending = await this.db.prepare('SELECT 1 FROM agent_steps_pending WHERE taskId = ?').get(taskId);
+      let deleted = 0;
+      for (let i = 0; i < events.length; i += 500) {
+        const some = events.slice(i, i + 500).map((event) => event.seq);
+        deleted += Number((await this.db.prepare(`DELETE FROM events WHERE taskId = ? AND seq IN (${some.map(() => '?').join(', ')})`)
+          .run(taskId, ...some)).changes);
+      }
+      // Deleting marked the task pending. It is not, once its turns match
+      // again; one that was already stays so, and is counted whole.
+      if (pending || !events.some((event) => event.turn !== undefined)) return deleted;
+      const alone = events.filter((event) => event.turn === '').map((event) => String(event.seq));
+      for (let i = 0; i < alone.length; i += 500) {
+        const some = alone.slice(i, i + 500);
+        (await this.db.prepare(`DELETE FROM agent_steps WHERE taskId = ? AND turn = '' AND step IN (${some.map(() => '?').join(', ')})`)
+          .run(taskId, ...some));
+      }
+      for (const turn of new Set(events.flatMap((event) => event.turn || []))) {
+        const was = (await this.db.prepare('SELECT first, last FROM agent_turns WHERE taskId = ? AND turn = ?').get(taskId, turn)) as
+          { first: number; last: number } | undefined;
+        (await this.db.prepare('DELETE FROM agent_steps WHERE taskId = ? AND turn = ?').run(taskId, turn));
+        (await this.db.prepare('DELETE FROM agent_turns WHERE taskId = ? AND turn = ?').run(taskId, turn));
+        if (!was) continue;
+        (await this.db.prepare(`INSERT INTO agent_steps SELECT * FROM (${countSteps(this.db.dialect, 'AND seq >= ? AND seq <= ?')}) AS found
+          WHERE turn = ?`).run(taskId, Number(was.first), Number(was.last), turn));
+        (await this.db.prepare(countTurns('AND turn = ?')).run(taskId, turn));
+      }
+      (await this.db.prepare('DELETE FROM agent_steps_pending WHERE taskId = ?').run(taskId));
+      return deleted;
+    });
+  }
+
+  /** A task's events with these sequence numbers, in order. */
+  async eventsBySeq(taskId: string, seqs: number[]): Promise<(KarmaxEvent & { seq: number })[]> {
+    const rows: EventRow[] = [];
+    for (let i = 0; i < seqs.length; i += 500) {
+      const some = seqs.slice(i, i + 500);
+      rows.push(...(await this.db.prepare(`SELECT * FROM events WHERE taskId = ? AND seq IN (${some.map(() => '?').join(', ')}) ORDER BY seq`)
+        .all(taskId, ...some)) as EventRow[]);
+    }
+    return rows.map(storedEvent);
   }
 
   /** Read only the sparse evidence a consumer needs, preserving revocation order. */
@@ -8591,18 +8821,18 @@ export class Store {
   /** The worlds that hold a machine or disk at their provider (running,
    * parked or lost), with their tasks, in these projects: what each task holds. */
   async heldWorlds(projectIds: string[]): Promise<Array<{ handle: WorldHandleRef; state: string; updatedAt: number;
-    task: { id: string; num?: number; title: string; projectId: string; status?: string } }>> {
+    task: TaskPointer & { title: string; status?: string } }>> {
     if (!projectIds.length) return [];
-    const rows = (await this.db.prepare(`SELECT w.handle, w.state, w.updatedAt, t.id, t.num, t.title, t.projectId, t.lastView
-      FROM world_instances w JOIN tasks t ON t.id = w.worldId
+    const rows = (await this.db.prepare(`SELECT w.handle, w.state, w.updatedAt, t.id, ${TASK_NUMBER_SQL}, t.title, t.projectId, t.lastView
+      FROM world_instances w JOIN tasks t ON t.id = w.worldId ${TASK_NUMBER_JOINS}
       WHERE w.state IN ('ready', 'parked', 'degraded') AND t.projectId IN (${projectIds.map(() => '?').join(', ')})
-      ORDER BY w.updatedAt DESC`).all(...projectIds)) as Array<{ handle: string; state: string; updatedAt: number; id: string;
-      num: number | null; title: string; projectId: string; lastView: string | null }>;
+      ORDER BY w.updatedAt DESC`).all(...projectIds)) as Array<TaskNumberRow & { handle: string; state: string; updatedAt: number; id: string;
+      title: string; projectId: string; lastView: string | null }>;
     return rows.map((row) => {
       let status: string | undefined;
       try { status = row.lastView ? (JSON.parse(row.lastView) as TaskView).status : undefined; } catch { status = undefined; }
       return { handle: JSON.parse(row.handle), state: row.state, updatedAt: Number(row.updatedAt),
-        task: { id: row.id, ...(row.num != null ? { num: Number(row.num) } : {}), title: row.title, projectId: row.projectId,
+        task: { id: row.id, ...taskNumber(row), title: row.title, projectId: row.projectId,
           ...(status ? { status } : {}) } };
     });
   }
@@ -11606,7 +11836,7 @@ export class Store {
   async retentionSweep(now = Date.now()): Promise<{ scopedTokens: number; humanDelegations: number; githubDeliveries: number;
     githubPrObservations: number; subscriptionRequests: number; viewSnapshots: number; publicationFences: number; turnSessions: number;
     permissionRequests: number; events: number; auditEntries: number; projectEvents: number }> {
-    return this.db.transaction(async () => {
+    const swept = await this.db.transaction(async () => {
 
     // Keep immutable snapshots through a retry window. A late activity retry can
     // still refer to an older revision while the workflow is live; settled tasks
@@ -11683,8 +11913,21 @@ export class Store {
       subscriptionRequests: Number((await this.db.prepare(`DELETE FROM subscription_billing_requests
         WHERE createdAt<? AND responseJson IS NOT NULL`).run(now - 30 * 24 * 60 * 60 * 1000)).changes),
       viewSnapshots, publicationFences, turnSessions, permissionRequests,
-      events: Number((await this.db.prepare(`DELETE FROM events WHERE seq IN
-        (SELECT e.seq FROM events e WHERE e.ts<?
+      auditEntries: Number((await this.db.prepare(`DELETE FROM audit_log WHERE seq IN
+        (SELECT seq FROM audit_log WHERE ts<? ORDER BY ts, seq LIMIT 10000)`)
+        .run(now - 365 * 86400_000)).changes),
+      projectEvents: (await this.pruneProjectEvents(now - PROJECT_EVENT_RETENTION_MS)),
+    };
+  
+    });
+    // One transaction per task, so no task's row stays locked for the whole sweep.
+    return { ...swept, events: await this.pruneEvents(now - 90 * 86400_000) };
+  }
+
+  /** Delete up to 10,000 events from before `cutoff`, oldest first, keeping
+   *  each task's step summaries exact. */
+  private async pruneEvents(cutoff: number): Promise<number> {
+    const aged = (await this.db.prepare(`SELECT e.seq, e.taskId, e.type FROM events e WHERE e.ts<?
           -- An ignored ask is still pending, so only a decision lets it (and
           -- the Ignore that keeps it silent) age out.
           AND (e.type NOT IN (${APPROVAL_ASKS}, ${APPROVAL_DISMISSALS})
@@ -11696,15 +11939,22 @@ export class Store {
           AND NOT (e.type IN ('push.head', 'pr.opened', 'pr.updated') AND NOT EXISTS (SELECT 1 FROM events n
             WHERE n.taskId=e.taskId AND n.seq>e.seq AND n.type IN ('push.head', 'pr.opened', 'pr.updated')
               AND json_extract(n.payload, '$.repo')=json_extract(e.payload, '$.repo')))
-          ORDER BY e.ts, e.seq LIMIT 10000)`)
-        .run(now - 90 * 86400_000)).changes),
-      auditEntries: Number((await this.db.prepare(`DELETE FROM audit_log WHERE seq IN
-        (SELECT seq FROM audit_log WHERE ts<? ORDER BY ts, seq LIMIT 10000)`)
-        .run(now - 365 * 86400_000)).changes),
-      projectEvents: (await this.pruneProjectEvents(now - PROJECT_EVENT_RETENTION_MS)),
-    };
-  
-    });
+          ORDER BY e.ts, e.seq LIMIT 10000`).all(cutoff)) as { seq: number; taskId: string; type: string }[];
+    const tasks = new Map<string, { seq: number; turn?: string }[]>();
+    const steps = aged.filter((event) => event.type === 'agent.activity').map((event) => Number(event.seq));
+    const turnOfEvent = new Map<number, string>();
+    for (let i = 0; i < steps.length; i += 500) {
+      const some = steps.slice(i, i + 500);
+      for (const row of (await this.db.prepare(`${eventTurns(this.db.dialect)} WHERE seq IN (${some.map(() => '?').join(', ')})`).all(...some)) as
+        { seq: number; turn: string }[]) turnOfEvent.set(Number(row.seq), row.turn);
+    }
+    for (const event of aged) {
+      const seq = Number(event.seq), turn = turnOfEvent.get(seq);
+      tasks.set(event.taskId, [...(tasks.get(event.taskId) ?? []), { seq, ...(turn === undefined ? {} : { turn }) }]);
+    }
+    let deleted = 0;
+    for (const [taskId, events] of tasks) deleted += await this.deleteEventsOfTask(taskId, events);
+    return deleted;
   }
 
   /** Undo a delivery claim so a GitHub redelivery is processed instead of being
@@ -11884,6 +12134,8 @@ export async function openStore(sqliteFile: string, databaseUrl?: string,
   try {
     const migration = (await importSqliteDatabase(sqliteFile, store.db, 'store', {
       sentinelTable: 'tasks',
+      // Counted from the events as they are copied.
+      skipTables: AGENT_STEP_TABLE_NAMES,
       transformRows: (table, rows) => table === 'organizations'
         ? disambiguateLegacyOrganizationNames(rows as LegacyOrganizationNameRow[])
         : rows,

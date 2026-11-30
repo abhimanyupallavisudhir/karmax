@@ -51,7 +51,7 @@ const request = {
   task: { id: 'task_opaque', num: 12, title: 'Log in', projectId: 'project_1' },
 };
 const link = credentialRequestTaskLink(request);
-ok(link.includes('href="/personal/app/tasks/12/checkin"'), 'request links to the task conversation, where it waits');
+ok(link.includes('href="/personal/app/tasks/12"'), 'request links to the task, which opens on its conversation, where it waits');
 ok(link.includes('#12 · Log in'), 'request uses the human task number and title');
 ok(!link.includes('task_opaque'), 'opaque task id is hidden when human metadata is available');
 

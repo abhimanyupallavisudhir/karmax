@@ -41,8 +41,9 @@ export const QUEUE_TASK_DESCRIPTION = 'Start a draft task (one saved with create
   + 'one of another task starts when that task\'s agent ends its turn. A draft with triggers is armed instead.';
 
 /** What queue_task answers for the task POST /api/tasks/:id/queue returned. */
-export function queuedTaskReply(task: { id?: string; parentTaskId?: string; params?: Record<string, unknown> } | undefined, fallbackId: string): string {
-  const id = task?.id ?? fallbackId;
+export function queuedTaskReply(task: { id?: string; num?: number; parentTaskId?: string; params?: Record<string, unknown> } | undefined, fallbackId: string): string {
+  // Its number, once it has one, is how to link it (a sub-task's draft gets it when it starts, at the turn's end).
+  const id = `${task?.id ?? fallbackId}${task?.num != null ? ` (#${task.num})` : ''}`;
   if (task?.params?.triggerState === 'armed') return `armed ${id}: it starts when its triggers fire`;
   return task?.parentTaskId && task.params?.draft
     ? `queued ${id}: it starts when its parent task's agent ends its turn` : `started ${id}`;
@@ -335,6 +336,12 @@ export function compactTaskView<T extends Record<string, unknown> | undefined>(v
     ...(Array.isArray(transcripts) && transcripts.length ? { transcriptRoles: transcripts.map((transcript: any) => transcript?.role) } : {}),
   } as unknown as T;
 }
+
+/** get_task's word on a task that has not started (pramana#137: it answered
+ * `null`, and the agent asked its person to paste into the task's prompt). */
+export const UNSTARTED_TASK_READ = 'A task that has not started (a draft, one armed and waiting for its trigger, a series) has no view yet: '
+  + 'you get its stored form instead — {state, params: {prompt, triggers, …}, edit} — as GET /api/tasks/<id>/params answers for any task. '
+  + 'Change it with platform_request PATCH /api/tasks/<id>/params {"params": {"prompt": "…"}}: only the fields you send change, and an armed task or series stays armed.';
 
 /** What an agent's get_task returns: the compact view, or the fields it named. */
 export function agentTaskView(view: unknown, fields?: unknown): string {

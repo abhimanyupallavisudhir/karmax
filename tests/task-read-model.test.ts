@@ -50,7 +50,15 @@ it('preserves inherited task numbers, tags, subscribers, transcripts, and draft 
   expect(await store.getTaskAsync(first.id)).toEqual((await store.getTask(first.id)));
   expect(await store.taskSnapshotAsync(first.id)).toEqual(view);
   expect((await store.taskMetadataAsync(alternate.id))?.num).toBe(first.num);
+  const at = { num: first.num, projectId: project.id };
+  expect(await store.taskPointerAsync(first.id)).toEqual({ id: first.id, ...at });
+  expect(await store.taskPointerAsync(alternate.id)).toEqual({ id: alternate.id, ...at, attempt: 2 });
   (await store.setPrincipalAttempt(alternate.id));
+  // The principal is the task itself; the other attempt is named by its number.
+  expect(await store.taskPointerAsync(alternate.id)).toEqual({ id: alternate.id, ...at });
+  expect(await store.taskPointerByNumAsync(project.id, first.num!, 1)).toEqual({ id: first.id, ...at, attempt: 1 });
+  expect(await store.taskPointerByNumAsync(project.id, first.num!, 2)).toEqual({ id: alternate.id, ...at });
+  expect(await store.taskPointerByNumAsync(project.id, first.num!, 3)).toBeUndefined();
   expect(await store.taskPointerByNumAsync(project.id, first.num!)).toEqual({ id: alternate.id, num: first.num, projectId: project.id });
   expect(await store.taskPointerByNumAsync('another-project', first.num!)).toBeUndefined();
   expect((await store.taskMetadataAsync(first.id))?.lastView?.messages).toBeUndefined();

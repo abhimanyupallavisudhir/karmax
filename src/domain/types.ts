@@ -8,6 +8,7 @@
 import type { FollowUpTrigger, TaskTrigger, TriggerState } from './triggers.js';
 import type { HostedPlanId } from './entitlements.js';
 import type { TodoList } from './todos.js';
+import type { StepTurn } from './agent-steps.js';
 export type { FollowUpTrigger, TaskTrigger, TriggerState } from './triggers.js';
 
 /**
@@ -1938,6 +1939,8 @@ export type AccountWaitReason = 'planning' | 'held' | 'quota' | 'slot' | 'login'
 export interface ChildTaskSummary {
   id: string;
   num?: number;
+  /** Set when it is another attempt than its task's principal: `num` alone opens that one. */
+  attempt?: number;
   title: string;
   workflow: string;
   /** `approvalRequests` is the gateway's projection, as on a task-list row. */
@@ -1961,7 +1964,9 @@ export interface ForkTaskSummary extends ChildTaskSummary {
  *  the newest of its conversation events up to `until`. */
 export interface InheritedConversation {
   taskId: string;
+  projectId: string;
   num?: number;
+  attempt?: number;
   title: string;
   role: string;
   until: number;
@@ -1969,6 +1974,8 @@ export interface InheritedConversation {
   participants?: TaskParticipant[];
   messages: Message[];
   events: (KarmaxEvent & { seq: number })[];
+  /** The turns some of whose steps are not in `events` (src/platform/step-window.ts). */
+  turns: StepTurn[];
 }
 
 export interface TaskView {
