@@ -4185,7 +4185,43 @@ function api(path, opts = {}) {
 
 // `timeoutMs`: a read that has not answered by then fails (AbortSignal.timeout),
 // so what waits on it ends in its error path instead of waiting for ever.
+let requestsHeldUntil = 0;
+function retryAfterMs(res) {
+  const value = res.headers.get('retry-after') || '';
+  const ms = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+  return ms > 0 ? ms : 5_000;
+}
+function waitText(ms) {
+  const seconds = Math.max(1, Math.ceil(ms / 1000));
+  const [n, unit] = seconds < 90 ? [seconds, 'second'] : seconds < 5400 ? [Math.ceil(seconds / 60), 'minute'] : [Math.ceil(seconds / 3600), 'hour'];
+  return `${n} ${unit}${n === 1 ? '' : 's'}`;
+}
+// What is limited and when to try again. An empty answer is the edge's shared limit.
+function rateLimitError(res, body) {
+  const ms = retryAfterMs(res);
+  const said = String(body?.error || 'Too many requests from this network').replace(/[;,.]? *(?:please )?(?:try|wait) (?:again|a|in)\b.*$/i, '').replace(/[.;]$/, '');
+  return Object.assign(new Error(`${said.charAt(0).toUpperCase()}${said.slice(1)}. Try again in ${waitText(ms)}.`),
+    { status: 429, retryAfterMs: ms, code: body?.code || (body ? undefined : 'network_limit') });
+}
+// The limit everything on this network shares: this page sends nothing more
+// until it lifts, then catches up once, at its own moment (other tabs wait too).
+function holdRequests(ms) {
+  const first = requestsHeldUntil <= Date.now();
+  requestsHeldUntil = Math.max(requestsHeldUntil, Date.now() + ms);
+  if (first) setTimeout(function lift() {
+    const left = requestsHeldUntil - Date.now();
+    if (left > 0) setTimeout(lift, left); else resumeAfterLimit();
+  }, ms + Math.random() * 5_000);
+}
+function resumeAfterLimit() {
+  S.liveUpdatesStale = true; // a hidden page reads again when it is looked at
+  if (!document.hidden && S.user) resumeVisibleUpdates();
+}
+
 async function fetchApi(path, { timeoutMs, ...opts } = {}) {
+  const held = requestsHeldUntil - Date.now();
+  if (held > 0) throw Object.assign(new Error(`Too many requests from this network. Try again in ${waitText(held)}.`),
+    { status: 429, retryAfterMs: held, code: 'network_limit' });
   const res = await feedbackFetch(path, {
     ...opts,
     ...(timeoutMs && !opts.signal ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
@@ -4199,6 +4235,11 @@ async function fetchApi(path, { timeoutMs, ...opts } = {}) {
   }
   const ct = res.headers.get('content-type') || '';
   const body = ct.includes('json') ? await res.json() : await res.text();
+  if (res.status === 429) {
+    const error = rateLimitError(res, body);
+    if (error.code === 'network_limit') holdRequests(error.retryAfterMs);
+    throw error;
+  }
   if (!res.ok) {
     const error = new Error(body?.error || `HTTP ${res.status}`);
     error.status = res.status;
@@ -4644,7 +4685,8 @@ function plainError(error) {
   if (/^HTTP 5\d\d$|^Internal Server Error$/i.test(text)) return 'Something went wrong on our side. Try again in a moment.';
   if (/^HTTP 404$/.test(text)) return 'This no longer exists, or you can’t see it.';
   if (/missing capability |^denied: [\w:*.-]+$|capability_denied/.test(text) || error?.code === 'capability_denied') return permissionSentence(text);
-  if (/too many requests/i.test(text)) return 'Too many requests at once. Wait a few seconds and try again.';
+  if (/\btry again in \d+ (?:second|minute|hour)s?\.$/i.test(text)) return text; // a limit that says when it lifts
+  if (/^HTTP 429$|too many requests/i.test(text)) return 'Too many requests at once. Wait a few seconds and try again.';
   const tooLarge = /upload too large \(> (\d+) bytes\)/i.exec(text);
   if (tooLarge) return `That file is too big. The limit is ${Math.round(Number(tooLarge[1]) / 1048576)} MB.`;
   if (/^message too large/i.test(text)) return 'That message is too long. Shorten it, or attach the text as a file.';

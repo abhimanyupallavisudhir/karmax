@@ -60,8 +60,25 @@
 	}
 }
 
+# The module refuses with Retry-After and an empty body. Say what is limited;
+# Retry-After stays, and the console waits for it. `network_limit` marks the
+# budget everything on one network shares, so only that one holds its other
+# requests back. Imported by each metered site: handle_errors cannot be nested.
+(karmax_limited) {
+	handle_errors 429 {
+		header Content-Type application/json
+		header Cache-Control no-store
+		@signup path /api/signup /api/setup
+		respond @signup `{"error":"Too many new accounts from this network"}` 429
+		@auth path /api/login /api/auth/* /api/invitations/accept
+		respond @auth `{"error":"Too many sign-in attempts from this network"}` 429
+		respond `{"error":"Too many requests from this network","code":"network_limit"}` 429
+	}
+}
+
 {$KARMAX_DOMAIN} {
 	import karmax_security
+	import karmax_limited
 	# Project resources are restic repositories that task sandboxes save to and
 	# restore from, through a Cloudflare Worker: every customer's sandboxes
 	# arrive from the same few Cloudflare addresses, so no budget here can be
@@ -93,6 +110,7 @@
 # CORS, and the preview-origin separation stay unambiguous.
 www.{$KARMAX_DOMAIN} {
 	import karmax_security
+	import karmax_limited
 	import karmax_ratelimit
 	redir https://{$KARMAX_DOMAIN}{uri} permanent
 }
@@ -104,6 +122,7 @@ www.{$KARMAX_DOMAIN} {
 # this inert on installations that have never moved.
 {$KARMAX_LEGACY_DOMAIN:http://127.0.0.1:65535} {
 	import karmax_security
+	import karmax_limited
 	import karmax_ratelimit
 	handle /api/github/webhook {
 		reverse_proxy 127.0.0.1:4505 {

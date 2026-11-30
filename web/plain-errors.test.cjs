@@ -36,6 +36,8 @@ eq(plainError('runtime is not ready'), 'tavya is busy or restarting. Try again i
 eq(plainError('HTTP 500'), 'Something went wrong on our side. Try again in a moment.', 'bare 500');
 eq(plainError('unauthorized'), 'You were signed out. Sign in again to continue.', 'signed out');
 eq(plainError('too many requests; try again later'), 'Too many requests at once. Wait a few seconds and try again.', '429');
+eq(plainError('HTTP 429'), 'Too many requests at once. Wait a few seconds and try again.', 'bare 429');
+eq(plainError('Too many requests from this network. Try again in 56 seconds.'), 'Too many requests from this network. Try again in 56 seconds.', 'a 429 that says when');
 eq(plainError('upload too large (> 2097152 bytes)'), 'That file is too big. The limit is 2 MB.', '413 names the limit');
 eq(plainError('Workflow Update failed'), 'This task couldn’t take that change just now. Refresh the page and try again.', 'Temporal update');
 

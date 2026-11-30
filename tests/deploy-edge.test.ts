@@ -103,6 +103,27 @@ describe('public edge (Caddy) rate limiting', () => {
     expect(site.split('handle {')[1] ?? '').toContain('import karmax_ratelimit');
   });
 
+  it('says what is limited instead of refusing with an empty body, on every metered site', () => {
+    // The rate_limit module raises a 429 with Retry-After and no body, which
+    // the console could only show as "HTTP 429".
+    const caddyfile = read('Caddyfile');
+    const snippet = caddyfile.split('(karmax_limited) {')[1]?.split('\n}')[0] ?? '';
+    // handle_errors is a site's directive, so it cannot sit in the limits' own
+    // snippet, which the main site imports inside a `handle`.
+    const metered = caddyfile.split(/\n}\n/).filter((block) => block.includes('import karmax_ratelimit'));
+    expect(metered.length).toBeGreaterThan(0);
+    for (const block of metered) expect(block).toContain('\n\timport karmax_limited\n');
+    const refusal = snippet.split('handle_errors 429 {')[1] ?? '';
+    expect(refusal, 'no 429 answer beside the limits').not.toBe('');
+    expect(refusal).toContain('Content-Type application/json');
+    const bodies = [...refusal.matchAll(/respond (?:@\w+ )?`([^`]+)` 429/g)].map((m) => JSON.parse(m[1]!) as { error: string; code?: string });
+    expect(bodies).toHaveLength(3);
+    for (const body of bodies) expect(body.error).not.toMatch(/429|HTTP/);
+    // Only the shared budget holds the console's other requests back.
+    expect(bodies.filter((body) => body.code === 'network_limit')).toHaveLength(1);
+    expect(bodies.at(-1)!.code).toBe('network_limit');
+  });
+
   it('leaves preview origins unmetered so a user app is not throttled by the control plane', () => {
     // The preview block is lease-gated and serves someone's running app; a
     // shared control-plane budget there would throttle legitimate traffic.
