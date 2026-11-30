@@ -9905,7 +9905,7 @@ export class Gateway {
             || (subscription.flag && !features.includes(subscription.flag))) {
             const offered = Object.values(OPENCODE_SUBSCRIPTIONS).filter((entry) => !entry.flag || features.includes(entry.flag))
               .map((entry) => entry.label);
-            return this.json(res, 400, { error: `Sign-in through OpenCode is offered for ${offered.join(' and ')}; `
+            return this.json(res, 400, { error: `Sign-in through OpenCode is offered for ${offered.length > 1 ? `${offered.slice(0, -1).join(', ')} and ${offered.at(-1)}` : offered[0]}; `
               + 'add other model vendors as an API key in Settings → Agents' });
           }
         }
