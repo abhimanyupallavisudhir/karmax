@@ -1,4 +1,4 @@
-import type { AgentStep, StepTurn } from '../domain/agent-steps.js';
+import { boundedStepId, STEP_ID_MAX_BYTES, type AgentStep, type StepTurn } from '../domain/agent-steps.js';
 
 // What a task page needs to know of its agents' steps, kept as their events
 // are written, so no page reads a task's whole log (wiki ops/performance-history,
@@ -37,14 +37,27 @@ export const AGENT_STEP_TABLES = `
 /** The tables above: derived from `events`, so never imported or exported. */
 export const AGENT_STEP_TABLE_NAMES = ['agent_steps', 'agent_turns', 'agent_steps_pending'] as const;
 
+/** No key of these tables is longer than `STEP_ID_MAX_BYTES`: an event
+ * written before `boundedStepId` (or by anyone else) may name a step or turn
+ * longer than a key of PostgreSQL's B-tree holds (a third of a page, 2704 bytes
+ * compressed), which would fail the event's insert. It is keyed by the same
+ * digest. SQLite has no such limit, and no digest without an extension every
+ * reader of the file would then need: there the source alone bounds them. */
+const boundedKey = (id: string) => `CASE WHEN octet_length(${id}) <= ${STEP_ID_MAX_BYTES} THEN ${id}
+  ELSE 'sha256:' || encode(sha256(convert_to(${id}, 'UTF8')), 'hex') END`;
+
+/** The key `id` is stored under as a step, as the SQL above makes it. */
+export const stepKey = (dialect: Dialect, id: string): string => dialect === 'postgres' ? boundedStepId(id) : id;
+
 /** What one event says of its step, as SQL. `field` and `has` read its payload.
  * Events from before turns were recorded are each a step of no turn (''). */
 function eventColumns(dialect: Dialect, payload: string, seq: string) {
   const field = (name: string) => dialect === 'postgres' ? `(${payload} ->> '${name}')` : `CAST(json_extract(${payload}, '$.${name}') AS TEXT)`;
   const known = `${field('turnId')} IS NOT NULL AND ${field('attempt')} IS NOT NULL AND ${field('id')} IS NOT NULL`;
+  const key = (id: string) => dialect === 'postgres' ? boundedKey(id) : id;
   return {
-    turn: `CASE WHEN ${known} THEN ${field('turnId')} || '/' || ${field('attempt')} ELSE '' END`,
-    step: `CASE WHEN ${known} THEN ${field('id')} ELSE CAST(${seq} AS TEXT) END`,
+    turn: `CASE WHEN ${known} THEN ${key(`${field('turnId')} || '/' || ${field('attempt')}`)} ELSE '' END`,
+    step: `CASE WHEN ${known} THEN ${key(field('id'))} ELSE CAST(${seq} AS TEXT) END`,
     detail: `CASE WHEN ${dialect === 'postgres' ? `jsonb_exists(${payload}, 'detail')` : `json_type(${payload}, '$.detail') IS NOT NULL`} THEN ${seq} END`,
     open: `CASE WHEN ${field('phase')} IN ('completed', 'failed', 'stopped') THEN 0 ELSE 1 END`,
     role: field('role'), participant: field('participant'),
@@ -113,12 +126,23 @@ export function postgresStepTriggers(): { functions: string[]; triggers: Record<
   return {
     functions: [
       `CREATE OR REPLACE FUNCTION karmax_json(payload text) RETURNS jsonb LANGUAGE sql IMMUTABLE AS '${parse.replace(/'/g, "''")}'`,
+      // A summary is derived from the event, so it never fails the event: an
+      // error here (none is known: every key is bounded) leaves the task to be
+      // counted again, which the app reports if it fails too (Store.countBeforeRead).
+      // The guard costs a subtransaction per event, unmeasurable beside the
+      // append: events are written one per transaction (wiki incidents/lessons).
       `CREATE OR REPLACE FUNCTION karmax_record_step() RETURNS trigger LANGUAGE plpgsql AS '
-        DECLARE p jsonb := karmax_json(NEW.payload);
+        DECLARE p jsonb;
           v_turn text; v_step text; v_detail bigint; v_open bigint; v_role text; v_participant text;
         BEGIN
-          ${read}
-          ${write};
+          BEGIN
+            p := karmax_json(NEW.payload);
+            ${read}
+            ${write};
+          EXCEPTION WHEN OTHERS THEN
+            RAISE WARNING ''agent step of event % of task % not summarised: %'', NEW.seq, NEW."taskId", SQLERRM;
+            INSERT INTO agent_steps_pending ("taskId") VALUES (NEW."taskId") ON CONFLICT DO NOTHING;
+          END;
           RETURN NULL;
         END'`,
       `CREATE OR REPLACE FUNCTION karmax_step_deleted() RETURNS trigger LANGUAGE plpgsql AS '

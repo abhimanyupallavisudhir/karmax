@@ -132,12 +132,13 @@ import { paymentMerchantMatches } from '../util/payment-merchant.js';
 import { previewHostname } from '../gateway/previews.js';
 import { SETTLES_REQUESTS, settleTaskRequests, tasksWithOpenRequests } from '../platform/settled-requests.js';
 import { avatarOfTask } from '../platform/avatars.js';
+import { reportError } from '../platform/error-reports.js';
 import { withPullRequestStates } from '../integrations/github-pr.js';
 import { lifecycleEventPayload } from '../domain/view-publication.js';
 import { listState } from '../domain/list-state.js';
 import { taskForkSourceIds } from '../domain/forks.js';
 import { coordinatorSetting } from '../domain/coordinator.js';
-import type { AgentStep, StepTurn } from '../domain/agent-steps.js';
+import { STEP_ID_MAX_BYTES, type AgentStep, type StepTurn } from '../domain/agent-steps.js';
 import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, countSteps, countTurns, eventTurns, mergeCountedSteps, postgresStepTriggers,
   sqliteStepTriggers, stepOf, turnOf } from './agent-steps.js';
 import type { SiteAnalyticsCount, SiteAnalyticsRow, SiteVisitorMark } from '../domain/site-analytics.js';
@@ -601,6 +602,17 @@ export class Store {
     if (await this.kvGet('migration:agent-steps')) return;
     await this.db.prepare('INSERT INTO agent_steps_pending (taskId) SELECT id FROM tasks WHERE 1 = 1 ON CONFLICT (taskId) DO NOTHING').run();
     await this.kvSet('migration:agent-steps', '1');
+  }
+
+  /** Summaries kept before their keys were bounded hold a step (Claude's
+   * thinking signatures, ~2.5 KB) under its whole id, where later events of it
+   * would be keyed by its digest: their tasks are counted again. Once, after
+   * the triggers: what comes after them is keyed short. SQLite keys any length. */
+  private async migrateBoundedStepKeys(): Promise<void> {
+    if (await this.kvGet('migration:agent-steps-bounded-keys')) return;
+    if (this.db.dialect === 'postgres') await this.db.prepare(`INSERT INTO agent_steps_pending (taskId) SELECT DISTINCT taskId FROM agent_steps
+      WHERE octet_length(step) > ${STEP_ID_MAX_BYTES} OR octet_length(turn) > ${STEP_ID_MAX_BYTES} ON CONFLICT (taskId) DO NOTHING`).run();
+    await this.kvSet('migration:agent-steps-bounded-keys', '1');
   }
 
   /** One-time data migrations. Legacy imports explicitly rerun them after copying rows. */
@@ -1442,6 +1454,7 @@ export class Store {
       }
     }
     await this.migrateAgentSteps();
+    await this.migrateBoundedStepKeys();
     if (!(await this.kvGet('migration:delegations-without-expiry'))) {
       await this.extendDelegationsWithoutExpiry();
       await this.kvSet('migration:delegations-without-expiry', '1');
@@ -7788,7 +7801,7 @@ export class Store {
   /** The `limit + 1` steps of a task that changed most recently, the unfinished
    *  ones of their turns, and those turns: one statement, so one moment. */
   async newestSteps(taskId: string, limit: number): Promise<{ newest: AgentStep[]; unfinished: AgentStep[]; turns: StepTurn[] }> {
-    await this.countStepsIfPending(taskId);
+    await this.countBeforeRead(taskId);
     const rows = (await this.db.prepare(`WITH newest AS (SELECT * FROM agent_steps WHERE taskId = ? ORDER BY last DESC LIMIT ?)
       SELECT s.*, t.first AS t_first, t.last AS t_last, t.startedAt AS t_started, t.endedAt AS t_ended, t.steps AS t_steps,
         t.role AS t_role, t.participant AS t_participant
@@ -7805,7 +7818,7 @@ export class Store {
 
   /** The `limit + 1` newest steps of one turn whose latest event is before `before`. */
   async stepsOfTurn(taskId: string, turn: string, limit: number, before = Number.MAX_SAFE_INTEGER): Promise<AgentStep[]> {
-    await this.countStepsIfPending(taskId);
+    await this.countBeforeRead(taskId);
     // From the turn's own end: the steps of later turns are not walked.
     const whole = (await this.db.prepare('SELECT first, last FROM agent_turns WHERE taskId = ? AND turn = ?').get(taskId, turn)) as
       { first: number; last: number } | undefined;
@@ -7817,7 +7830,7 @@ export class Store {
 
   /** The newest `limit` turns that began by time `startedBy`, newest first. */
   async agentTurns(taskId: string, limit: number, startedBy = Number.MAX_SAFE_INTEGER): Promise<StepTurn[]> {
-    await this.countStepsIfPending(taskId);
+    await this.countBeforeRead(taskId);
     return ((await this.db.prepare('SELECT * FROM agent_turns WHERE taskId = ? AND startedAt <= ? ORDER BY startedAt DESC LIMIT ?')
       .all(taskId, startedBy, limit)) as Record<string, string | number | null>[]).map(turnOf);
   }
@@ -7826,7 +7839,7 @@ export class Store {
    *  given), with every turn begun by then: what a fork began with. */
   async newestStepsUntil(taskId: string, limit: number, untilTs: number, role?: string):
     Promise<{ newest: AgentStep[]; unfinished: AgentStep[]; turns: StepTurn[] }> {
-    await this.countStepsIfPending(taskId);
+    await this.countBeforeRead(taskId);
     type Rows = Record<string, string | number | null>[];
     const mine = role === undefined ? '' : 'AND role = ?', who = role === undefined ? [] : [role];
     const begun = ((await this.db.prepare(`SELECT * FROM agent_turns WHERE taskId = ? AND startedAt <= ? ${mine} ORDER BY startedAt`)
@@ -7857,6 +7870,15 @@ export class Store {
     const open = read.length ? ((await this.db.prepare(`SELECT * FROM agent_steps WHERE taskId = ? AND open = 1
       AND turn IN (${read.map(() => '?').join(', ')}) AND endedAt <= ?`).all(taskId, ...read, untilTs)) as Rows).map(stepOf) : [];
     return { newest, unfinished: [...cut.filter((step) => step.open), ...open], turns };
+  }
+
+  /** Summaries are what a page reads in place of the task's events: one that
+   *  cannot be counted is reported, and the page shows what is kept rather
+   *  than failing (tavya-error 109153baee9d0eb3: a step key the B-tree refused
+   *  failed GET /api/tasks/:id/events, and with it the task's Chat). */
+  private async countBeforeRead(taskId: string): Promise<void> {
+    try { await this.countStepsIfPending(taskId); }
+    catch (error) { reportError({ kind: 'sweep', error, where: 'agent step summaries', taskId }); }
   }
 
   /** Count a task's steps from its events if its summaries may not match them.
@@ -7898,7 +7920,10 @@ export class Store {
       if (!next) break;
       after = next.taskId;
       try { if (await this.countStepsIfPending(after)) counted++; }
-      catch (error) { failed.push(`${after}: ${error instanceof Error ? error.message : String(error)}`); }
+      catch (error) {
+        failed.push(`${after}: ${error instanceof Error ? error.message : String(error)}`);
+        reportError({ kind: 'sweep', error, where: 'agent step summaries', taskId: after });
+      }
       await new Promise((resolve) => setTimeout(resolve, pauseMs));
     }
     return { counted, failed };
