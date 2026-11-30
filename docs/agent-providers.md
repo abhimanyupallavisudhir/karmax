@@ -173,7 +173,7 @@ session. tavya reads both as the provider's failure, so a plan's quota parks
 the task on its reset like Claude's and Codex's.
 
 **What going live needs, per plan.** Turn its switch on. Then:
-- *Antigravity*: the host fetches the CLI (~100 MB) at the first sign-in or
+- *Antigravity*: the host fetches the CLI (a ~100 MB download, 280 MB unpacked) at the first sign-in or
   model listing, each new sandbox at its first turn, from
   `storage.googleapis.com`; Daytona Tier 1–2 may not reach it (unchecked) —
   bake `/opt/karmax/bin/antigravity` into the template then. Its model calls
