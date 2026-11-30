@@ -11,7 +11,15 @@ import {
   platformRequestPathError, FIELDS_PARAMETER, agentPlatformResponse, agentTaskView, CREATE_TASK_GRANTS, REQUEST_FOR_TASK, PERMISSION_ROUTING, WITHDRAW_PERMISSION_REQUEST, QUEUE_TASK_DESCRIPTION, queuedTaskReply,
   type CompactTask,
 } from './platform-request.js';
+import os from 'node:os';
 import { BRAND } from '../domain/brand.js';
+import { publicErrorMessage } from '../domain/public-error.js';
+import { WIKI_ATTEMPT_DESCRIPTION, WIKI_TASK_DESCRIPTION, wikiToolAnswer, wikiVersionQuery } from '../domain/wiki-versions.js';
+
+/** Which version of a wiki a tool call reads: another task's, as `?task=` names it. */
+type WikiVersion = { task?: string; attempt?: number };
+const wikiSelector = (version?: WikiVersion) => (version?.task ? { task: version.task, ...(version.attempt ? { attempt: version.attempt } : {}) } : {});
+import { paths } from '../config/paths.js';
 import { continuedReply } from '../domain/forks.js';
 import { CLOUD_WORLD_PROVIDERS, type CloudWorldProvider } from '../domain/computer.js';
 
@@ -76,8 +84,8 @@ export interface PlatformOps {
   cancelAgentAction(requestId: string): Promise<unknown>;
   reorderQueue(domain: string, taskId: string): Promise<void>;
   saveSkill(a: { name: string; content: string }): Promise<unknown>;
-  readWiki(scope: 'organization' | 'project', id: string, path?: string): Promise<unknown>;
-  searchWiki(scope: 'organization' | 'project', id: string, query: string): Promise<unknown>;
+  readWiki(scope: 'organization' | 'project', id: string, path?: string, version?: WikiVersion): Promise<unknown>;
+  searchWiki(scope: 'organization' | 'project', id: string, query: string, version?: WikiVersion): Promise<unknown>;
   proposeWorkflowEdit(a: { projectId: string; title: string; repo: string; branch: string; target: string }): Promise<{ id: string }>;
   findTask(projectId: string, num: number): Promise<unknown>;
   listAgents(taskId: string): Promise<unknown>;
@@ -170,8 +178,8 @@ export function apiOps(api: KarmaxApi, getToken: () => string): PlatformOps {
     cancelAgentAction: (requestId) => api.cancelAgentAction(getToken(), requestId),
     reorderQueue: (domain, id) => api.reorderQueue(getToken(), domain, id),
     saveSkill: (a) => api.saveSkill(getToken(), a) as Promise<unknown>,
-    readWiki: async (scope, id, path) => api.readWikiResolved(getToken(), scope, id, path ?? ''),
-    searchWiki: async (scope, id, query) => api.searchWikiResolved(getToken(), scope, id, query),
+    readWiki: async (scope, id, path, version) => api.readWikiResolved(getToken(), scope, id, path ?? '', wikiSelector(version)),
+    searchWiki: async (scope, id, query, version) => api.searchWikiResolved(getToken(), scope, id, query, wikiSelector(version)),
     proposeWorkflowEdit: (a) => api.proposeWorkflowEdit(getToken(), a),
     findTask: (pid, num) => api.findTask(getToken(), pid, num),
     listAgents: (id) => api.listTaskAgents(getToken(), id),
@@ -282,8 +290,8 @@ export function httpOps(baseUrl: string, token: string | (() => Promise<string |
     }),
     reorderQueue: async (domain, taskId) => void (await req(`/api/queue/prioritize`, { method: 'POST', body: JSON.stringify({ domain, taskId }) })),
     saveSkill: (a) => req(`/api/skills`, { method: 'POST', body: JSON.stringify(a) }),
-    readWiki: (scope, id, path) => req(`/api/${scope === 'project' ? 'projects' : 'organizations'}/${encodeURIComponent(id)}/wiki?path=${encodeURIComponent(path ?? '')}`),
-    searchWiki: (scope, id, query) => req(`/api/${scope === 'project' ? 'projects' : 'organizations'}/${encodeURIComponent(id)}/wiki/search?q=${encodeURIComponent(query)}`),
+    readWiki: (scope, id, path, version) => req(`/api/${scope === 'project' ? 'projects' : 'organizations'}/${encodeURIComponent(id)}/wiki?path=${encodeURIComponent(path ?? '')}${wikiVersionQuery(version)}`),
+    searchWiki: (scope, id, query, version) => req(`/api/${scope === 'project' ? 'projects' : 'organizations'}/${encodeURIComponent(id)}/wiki/search?q=${encodeURIComponent(query)}${wikiVersionQuery(version)}`),
     proposeWorkflowEdit: (a) => req(`/api/projects/${a.projectId}/propose-workflow-edit`, { method: 'POST', body: JSON.stringify(a) }) as Promise<{ id: string }>,
     findTask: (pid, num) => req(`/api/projects/${pid}/tasks/by-num/${num}`),
     listAgents: (id) => req(`/api/tasks/${id}/agents`),
@@ -372,9 +380,11 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
       // NotFoundError, ValidationError) — both surfaces must read alike.
       const status = e instanceof PlatformHttpError ? e.status
         : typeof (e as { status?: unknown })?.status === 'number' ? (e as { status: number }).status : undefined;
+      // In plain words: never a failed command line nor one of the server's folders.
+      const said = publicErrorMessage(String((e as Error)?.message ?? e), [paths().home, paths().content, os.tmpdir(), process.cwd()]);
       const msg = e instanceof CapabilityError || status === 403
-        ? `permission denied: ${(e as Error).message}`
-        : `error${status ? ` (HTTP ${status})` : ''}: ${String((e as Error).message ?? e)}`;
+        ? `permission denied: ${said}`
+        : `error${status ? ` (HTTP ${status})` : ''}: ${said}`;
       return { content: [{ type: 'text' as const, text: msg }], isError: true };
     }
   };
@@ -1063,18 +1073,20 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     'read_wiki',
     {
       description:
-        'Navigate an organization or project wiki (skills, memories, prompts). No path → the full table of contents (this also expands any [more…] fold); a section path → that section listed in full; a skill/memory path → its complete markdown plus attached files. Your prompt names the scope ids that apply to your task.',
-      inputSchema: { scope: z.enum(['organization', 'project']), id: z.string(), path: z.string().optional() },
+        'Navigate an organization or project wiki (skills, memories, prompts). No path → the full table of contents (this also expands any [more…] fold); a section path → that section listed in full; a skill/memory path → its complete markdown plus attached files. Your prompt names the scope ids that apply to your task. A project wiki is read as your task has it; pass task to read another task\'s unmerged pages (e.g. a task you review).',
+      inputSchema: { scope: z.enum(['organization', 'project']), id: z.string(), path: z.string().optional(),
+        task: z.string().optional().describe(WIKI_TASK_DESCRIPTION), attempt: z.number().int().positive().optional().describe(WIKI_ATTEMPT_DESCRIPTION) },
     },
-    async (a) => wrap(async () => (await ops.readWiki(a.scope, a.id, a.path))),
+    async (a) => wrap(async () => wikiToolAnswer(await ops.readWiki(a.scope, a.id, a.path, a))),
   );
   server.registerTool(
     'search_wiki',
     {
-      description: 'Grep every page of an organization or project wiki with a case-insensitive regular expression; returns file:line matches. Works from any world, including cloud sandboxes.',
-      inputSchema: { scope: z.enum(['organization', 'project']), id: z.string(), query: z.string() },
+      description: 'Grep every page of an organization or project wiki with a case-insensitive regular expression; returns file:line matches. Works from any world, including cloud sandboxes. Pass task to search another task\'s version of the project wiki.',
+      inputSchema: { scope: z.enum(['organization', 'project']), id: z.string(), query: z.string(),
+        task: z.string().optional().describe(WIKI_TASK_DESCRIPTION), attempt: z.number().int().positive().optional().describe(WIKI_ATTEMPT_DESCRIPTION) },
     },
-    async (a) => wrap(async () => (await ops.searchWiki(a.scope, a.id, a.query))),
+    async (a) => wrap(async () => wikiToolAnswer(await ops.searchWiki(a.scope, a.id, a.query, a))),
   );
   server.registerTool(
     'propose_workflow_edit',

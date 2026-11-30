@@ -7,6 +7,7 @@ import { wikiRoot } from './wiki.js';
 import { withDirectoryLock } from '../world/worktree-lock.js';
 import { materializeGitCredential, type GitCredential } from '../world/git-credential.js';
 import { BRAND } from '../domain/brand.js';
+import { NotFoundError, ValidationError } from '../platform/errors.js';
 
 export const PROJECT_WIKI_BRANCH = 'main';
 
@@ -176,15 +177,78 @@ export function projectWikiBranches(root: string): string[] {
   }
 }
 
+/** Where branches fetched from the wiki's remote are kept: beside the
+ * canonical branches, never among them, so the picker (refs/heads) and the
+ * worktree worlds that check branches out of this repository never meet one. */
+const REMOTE_BRANCHES = 'refs/remotes/origin/';
+
+/** A wiki branch name the views accept. */
+function checkedWikiBranch(root: string, ref: string): void {
+  let valid = /^[A-Za-z0-9._/-]+$/.test(ref) && !ref.includes('..') && !ref.startsWith('-');
+  if (valid) try { git(root, ['check-ref-format', '--branch', ref]); } catch { valid = false; }
+  if (!valid) throw new ValidationError(`"${ref}" is not a branch name`);
+}
+
+/** The ref a wiki branch is read from: its canonical branch, else what was
+ * last fetched of it from the wiki's remote (fetchProjectWikiBranch). */
+export function projectWikiBranchRef(root: string, ref: string): string | undefined {
+  for (const candidate of [`refs/heads/${ref}`, `${REMOTE_BRANCHES}${ref}`]) {
+    try { git(root, ['rev-parse', '--verify', '--quiet', `${candidate}^{commit}`]); return candidate; }
+    catch { /* not here */ }
+  }
+  return undefined;
+}
+
+/** A wiki branch the repository does not have (any more). */
+export class WikiBranchMissing extends NotFoundError {
+  constructor(readonly branch: string) { super(`That branch no longer exists: ${branch}`); }
+}
+
+/** The wiki's remote could not be asked for a branch. */
+export class WikiRemoteUnavailable extends Error {
+  readonly status = 502;
+  constructor() { super('Couldn’t reach the wiki’s repository to read that branch; try again in a moment.'); }
+}
+
+/**
+ * Bring one branch from the wiki's remote (its GitHub repository, or tavya's
+ * own Git host) into the canonical repository, kept apart under
+ * refs/remotes/origin: a cloud task's wiki branch reaches the remote when it
+ * is published or its pull request opens, never this repository. Whether the
+ * remote has it; a branch the remote no longer has is forgotten here too, so
+ * a deleted branch is never shown from an old fetch.
+ */
+export async function fetchProjectWikiBranch(root: string, branch: string,
+  target: { remote: string; credential: GitCredential }): Promise<boolean> {
+  checkedWikiBranch(root, branch);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-wiki-auth-'));
+  const tracking = `${REMOTE_BRANCHES}${branch}`;
+  try {
+    const { env } = materializeGitCredential(dir, target.credential);
+    let listed: string;
+    try { listed = await gitAsync(root, ['ls-remote', '--heads', target.remote, `refs/heads/${branch}`], env); }
+    catch { throw new WikiRemoteUnavailable(); }
+    if (!listed.split('\n').some((line) => line.trim().endsWith(`\trefs/heads/${branch}`))) {
+      await gitAsync(root, ['update-ref', '-d', tracking]).catch(() => undefined);
+      return false;
+    }
+    try { await gitAsync(root, ['fetch', '--no-tags', '--quiet', target.remote, `+refs/heads/${branch}:${tracking}`], env); }
+    catch { if (!projectWikiBranchRef(root, branch)) throw new WikiRemoteUnavailable(); }
+    return true;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 /** Materialize a read-only branch view as a detached worktree. This is kept
- * outside the repository so wiki traversal never exposes Git internals. */
+ * outside the repository so wiki traversal never exposes Git internals. The
+ * branch is the canonical one, else the copy fetched from the wiki's remote;
+ * one it has neither of is a WikiBranchMissing, in plain words. */
 export function projectWikiBranchView(contentDir: string, projectId: string, ref: string): string {
-  if (!/^[A-Za-z0-9._/-]+$/.test(ref) || ref.includes('..') || ref.startsWith('-'))
-    throw new Error('invalid wiki branch');
   const root = ensureProjectWikiRepository(contentDir, projectId);
-  git(root, ['check-ref-format', '--branch', ref]);
-  const branchRef = `refs/heads/${ref}`;
-  git(root, ['rev-parse', '--verify', branchRef]);
+  checkedWikiBranch(root, ref);
+  const branchRef = projectWikiBranchRef(root, ref);
+  if (!branchRef) throw new WikiBranchMissing(ref);
   const key = crypto.createHash('sha256').update(ref).digest('hex').slice(0, 16);
   const view = path.join(contentDir, 'wiki-views', projectId, key);
   fs.mkdirSync(path.dirname(view), { recursive: true });
