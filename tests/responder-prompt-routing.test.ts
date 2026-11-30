@@ -17,7 +17,7 @@ describe('Do-agent input routing instructions', () => {
   it('tells Do to yield ordinary questions to an agent Responder', () => {
     const prompt = assemblePrompt({ profile, role: 'do', task: task({ kind: 'agent', provider: 'mock' }), world });
     expect(prompt).toContain('ordinary Waiting-for-input Responder is an agent');
-    expect(prompt).toContain('End the turn without open_pr');
+    expect(prompt).toContain('Ask it with pause (needs_input, no minutes)');
     expect(prompt).toContain('Use escalate_to_human only for what only a person can give');
   });
 
@@ -28,8 +28,8 @@ describe('Do-agent input routing instructions', () => {
     expect(prompt).toContain('escalate_to_human(audience, message, urgency?): ask named people');
     expect(prompt).toContain('only a person can give');
     expect(prompt).not.toMatch(/If you need a human decision first, use escalate_to_human/);
-    expect(GLOBAL_INSTRUCTIONS).toContain('If you need input before completion, end your turn with the question');
-    expect(GLOBAL_INSTRUCTIONS).toContain('Use escalate_to_human, naming who to ask, only for what only a person can give');
+    expect(GLOBAL_INSTRUCTIONS).toContain('To get an answer, ask explicitly: pause with needs_input');
+    expect(GLOBAL_INSTRUCTIONS).toContain('use escalate_to_human, naming who to ask, only for what only a person can give');
   });
 
   it('tells agents to notify a person only when they need them to do something', () => {

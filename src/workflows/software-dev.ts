@@ -31,7 +31,7 @@ import type { WorldHandle } from '../world/types.js';
 import type { coordinatorActivities } from '../activities/coordinator.js';
 import { SIG_MERGE_GRANTED, SIG_ACCOUNT_GRANTED, SIG_AGENT_SLOT_GRANTED, RELIST_ACCOUNT_GRANT } from '../coordinators/names.js';
 import { editableInFlight } from '../platform/mutability.js';
-import { renderConfirmPrompt, CONFIRM_PROMPT_DEFAULT } from '../domain/confirm-prompt.js';
+import { renderConfirmPrompt, CONFIRM_PROMPT_DEFAULT, REPORT_REVIEW_NOTE } from '../domain/confirm-prompt.js';
 import { renderRespondPrompt, RESPOND_PROMPT_DEFAULT } from '../domain/respond-prompt.js';
 import { confirmLayersOf } from '../domain/confirm.js';
 import { failureAudience, failureCause, NO_MACHINE_FOR_A_DAY, type FailureCause } from '../domain/escalation.js';
@@ -83,6 +83,7 @@ import { SIG, SIG_AGENT_TURN_STATE, TASK_WORKFLOW_TASK_TIMEOUT } from './names.j
 import { agentTurnId } from './turn-id.js';
 import { taskBranch } from '../domain/brand.js';
 import { withChangedFiles } from '../domain/changed-files.js';
+import { asksWithForm } from '../domain/message-forms.js';
 import { conversationPublisher, OUT_OF_CREDITS, type TurnConversationBase } from '../domain/view-publication.js';
 import { unattendedJobsReminder, waitForAgent } from './agent-wait.js';
 import { ADOPT_ATTACHED_REPOSITORIES, KEEP_FINAL_WORKSPACE, adoptedProjectConfig, adoptedRepositoriesNote, keptWorkspaceNote } from '../domain/adopted-repositories.js';
@@ -432,6 +433,18 @@ const SILENT_TURN_RETRY = 'software-dev-silent-turn-retry-v1';
 export const SILENT_TURN_NOTE = 'Your turn ended without a reply, so nobody saw an answer. Reply now: answer the last message, or say what you did and what is left. Don\'t redo the work.';
 /** What the person sees when it ended without one again. */
 export const SILENT_TURN_DETAIL = 'The agent ended its turn without replying.';
+/**
+ * A Do turn waits for an answer only when the agent asked explicitly: a
+ * `needs_input` pause, escalate_to_human, a raise to its parent, a question
+ * form in its final message, or a request someone must still approve (a
+ * permission, a credential, an app connection, a payment). Any other turn
+ * that opens no pull request is its report, and goes to Review as a proposal
+ * with no changes: auto-confirm completes it, a Reviewer agent reviews it, a
+ * person sees it in Review. It used to wait as Needs input, guessing that the
+ * final message might be a question (#1119: repeatable tasks with nothing to
+ * propose, "Process submissions", reached people as Needs input every run).
+ */
+const EXPLICIT_ASKS = 'software-dev-explicit-asks-v1';
 /**
  * A turn that said nothing and handed nothing over: no text, and none of the
  * calls that rightly end a turn in silence (open_pr, pause, signal_completion,
@@ -1085,6 +1098,9 @@ async function softwareDevImpl(
   // (SILENT_TURN_RETRY); and whether Do now waits after a second silence.
   let silentTurnRetried = false;
   let silentHold = false;
+  /** The Do turn whose report is going to Review because it asked nothing
+   * (EXPLICIT_ASKS): its final message reaches a parent that reviews it. */
+  let reportedTurn: { output: string } | undefined;
   const subTaskIds: string[] = [...continued?.subTasks.ids ?? []];
   // Sub-task hierarchy (SPEC §5.3). Children are managed, not blindly awaited: their
   // handles let us await completion, raised requests queue in `raises`, settlements in
@@ -1488,7 +1504,9 @@ async function softwareDevImpl(
       enabled: !pointOfNoReturnPassed && !lifecycleTransitionBlocked,
       danger: true,
     };
-    const confirm: DeclaredAction = { name: 'confirm', kind: 'signal', label: explicitPrCycle ? 'Confirm PR' : 'Confirm', enabled: true };
+    // A report with nothing to propose (EXPLICIT_ASKS) has no PR to confirm.
+    const nothingProposed = !!reportedTurn && stage === 'review' && !prs.length && reviewInfo?.changedFiles?.length === 0;
+    const confirm: DeclaredAction = { name: 'confirm', kind: 'signal', label: explicitPrCycle && !nothingProposed ? 'Confirm PR' : 'Confirm', enabled: true };
     const openPr: DeclaredAction = { name: 'openPr', kind: 'signal', label: 'Open PR', enabled: true };
     const setTarget: DeclaredAction = {
       name: 'setTarget',
@@ -1996,7 +2014,11 @@ async function softwareDevImpl(
     if (managedByParent) {
       if (answerFirst()) return 'do';
       waitingFor = { kind: 'parent' };
-      await notifyParent(options.raise?.type ?? 'needs_confirmation', reviewInfo?.summary);
+      // A report (EXPLICIT_ASKS) is what the parent reviews: it reads only this.
+      const report = reportedTurn?.output;
+      await notifyParent(options.raise?.type ?? 'needs_confirmation', report
+        ? `Its Do turn ended without a question, so its report is in Review for you. Confirm to accept it, or comment to send it back.\n\nIts report${alsoSentTo()}:\n${clip(report, PARENT_RAISE_OUTPUT_CHARS)}`
+        : reviewInfo?.summary);
       await publish();
       const repair = await awaitReview(() => confirmed || cancelled || mainUnreadSince(options.messagesSeen));
       waitingFor = undefined;
@@ -3733,7 +3755,7 @@ async function softwareDevImpl(
       changedFiles: (reviewInfo?.changedFiles ?? []).join('\n'),
       transcript: lastOutputs(msgs),
     });
-    confirmMsgs.push({ id: `c-in-${confirmMsgs.length}`, role: 'user', text: request, ts: Date.now() });
+    confirmMsgs.push({ id: `c-in-${confirmMsgs.length}`, role: 'user', text: reportedTurn ? `${request}\n\n${REPORT_REVIEW_NOTE}` : request, ts: Date.now() });
     const ct = await withResolve<Awaited<ReturnType<typeof agentTurns.runAgentTurn>>>('confirm', () =>
       leasedTurn('confirm', (
         accountConfigHome,
@@ -5704,6 +5726,15 @@ Inspect the complete current diff and specifically compare its delta from the re
           const heads = await core.cleanCheckoutHeads(world as WorldHandle).catch(() => undefined);
           if (heads && sameHeads(heads, shown)) prRequested = true;
         }
+        // A turn that asked nothing explicitly is its report: Review, with
+        // whatever changes it has (EXPLICIT_ASKS). A message it has not read
+        // yet goes to it first, as before.
+        reportedTurn = undefined;
+        if (!prRequested && turnFinished && !turn.raise && !permanentCoordinator && !mainUnread() && patched(EXPLICIT_ASKS)
+          && !asksWithForm(turn.output) && !(await core.openRequests(taskId))) {
+          prRequested = true;
+          reportedTurn = { output: turn.output?.trim() ?? '' };
+        }
         if (!prRequested) {
           status = 'waiting';
           const question = turn.raise?.detail?.trim() || turn.output?.trim() || (silent ? SILENT_TURN_DETAIL
@@ -5886,7 +5917,9 @@ Inspect the complete current diff and specifically compare its delta from the re
           msgs.push({
             id: `pr-refused-${msgs.length}`,
             role: 'user',
-            text: `Open PR was refused: ${readiness.note ?? 'proposal validation failed'}.\n${detail}\nResolve this in the task branch, verify it, then call open_pr again.`,
+            text: reportedTurn
+              ? `Your turn ended without a question, so it went to Review, but the proposal is not ready: ${readiness.note ?? 'proposal validation failed'}.\n${detail}\nCommit what should land and remove or ignore what should not, then end your turn again (or call open_pr).`
+              : `Open PR was refused: ${readiness.note ?? 'proposal validation failed'}.\n${detail}\nResolve this in the task branch, verify it, then call open_pr again.`,
             ts: Date.now(),
           });
           prRequested = false;
