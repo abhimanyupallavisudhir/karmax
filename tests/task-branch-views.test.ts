@@ -93,7 +93,7 @@ describe('task branch views', () => {
     expect(await linked('2')).toBeNull();
   });
 
-  it('the wiki API lists each attempt and answers where a link opens', async () => {
+  it('the wiki API lists each attempt, opens a link on its writer\'s branch on every read, and never fails on a gone branch', async () => {
     const f = await fixture();
     const contentDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kx-task-views-'));
     dirs.push(contentDir);
@@ -102,7 +102,35 @@ describe('task branch views', () => {
     const api = new KarmaxApi({ store: f.store, client: {} as any, taskQueue: 'tq', tokens, contentDir } as any);
     const refs = await api.wikiViews(token, f.project.id);
     expect(refs.tasks.map((view) => view.label)).toEqual(['#3', '#2', '#1 · attempt 1', '#1 · attempt 2']);
-    expect((await api.wikiLinkView(token, f.project.id, f.a2.id))?.label).toBe('#1 · attempt 2');
-    expect(await api.wikiLinkView(token, f.project.id, '3')).toBeUndefined();
+    // #5 works in a world on this host: its wiki checkout is a folder here.
+    const local = await f.store.createTask({ projectId: f.project.id, title: 'Local', workflow: 'software-dev', workflowVersion: '1.0.0', params: { prompt: 'x' } });
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kx-task-wiki-'));
+    dirs.push(root);
+    fs.mkdirSync(path.join(root, 'project-wiki', 'notes', 'a'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'project-wiki', 'notes', 'a', 'SKILL.md'), '---\nname: A\n---\nFrom the task branch.');
+    await f.store.registerWorld({ kind: 'worktree', id: local.id, root, branch: `tavya/${local.id}`, base: 'main',
+      repos: [{ name: 'project-wiki', role: 'project-wiki', repo: 'git@github.com:acme/wiki.git', root: path.join(root, 'project-wiki'),
+        branch: `tavya/${local.id}`, base: 'main', target: 'main' }] } as any, f.project.id);
+    const page = (selector: object) => api.readWikiResolved(token, 'project', f.project.id, 'notes/a', selector as any) as Promise<any>;
+    const opened = await page({ from: String(local.num) });
+    expect(opened.page.content).toContain('From the task branch.');
+    expect(opened.view).toMatchObject({ taskId: local.id, branch: `tavya/${local.id}` });
+    // Landed: the same link (a reload, a copy) now reads the default branch, where the page is not.
+    await f.status(local, 'done');
+    const landed = await page({ from: String(local.num) });
+    expect(landed.page).toBeUndefined();
+    expect(landed.view).toMatchObject({ branch: 'main' });
+    // `from`: the writer's attempt while it opens and has not landed — on every read, so a reload re-resolves.
+    const read = (selector: object) => api.readWikiResolved(token, 'project', f.project.id, '', selector as any) as Promise<any>;
+    expect((await read({ from: '3' })).view).toMatchObject({ branch: 'main' });
+    expect((await read({ from: '3' })).view.taskId).toBeUndefined();
+    // An explicit task whose branch is gone (its world released): the default branch, said so — never an error.
+    const gone = await read({ taskId: f.a3.id });
+    expect(gone.view).toMatchObject({ branch: 'main', gone: true });
+    expect(gone.view.taskId).toBeUndefined();
+    // A named branch wins over `from`.
+    expect((await read({ branch: 'main', from: '2' })).view).toMatchObject({ branch: 'main' });
+    // A write never falls back: a gone task's checkout cannot be edited.
+    await expect(api.saveWikiPageResolved(token, 'project', f.project.id, { path: 'x', content: 'y' }, { taskId: f.a3.id })).rejects.toThrow();
   });
 });

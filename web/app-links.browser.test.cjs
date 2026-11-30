@@ -37,11 +37,11 @@ const root = __dirname;
         let data = [];
         if (p === '/api/tasks/t1') data = view;
         // Task #4's wiki checkout: where its links open until it lands (src/platform/task-branch-views.ts).
-        else if (p === '/api/projects/p1/wiki/link') data = { linked: url.searchParams.get('from') === '4' ? { id: 't1', key: '4', label: '#4', branch: 'tavya/t1' } : null };
         else if (p === '/api/projects/p1/wiki/refs') data = { defaultBranch: 'main', branches: ['main'],
           tasks: [{ id: 't1', num: 4, key: '4', label: '#4', principal: true, title: 'Dark-mode toggle', branch: 'tavya/t1' }] };
         else if (p === '/api/projects/p1/wiki') {
-          const onTask = url.searchParams.get('taskId') === 't1';
+          // The server resolves `from` on every read: #4 has not landed, so its checkout.
+          const onTask = url.searchParams.get('taskId') === 't1' || url.searchParams.get('from') === '4';
           const wikiView = { writable: true, branch: onTask ? 'tavya/t1' : 'main', ...(onTask ? { taskId: 't1' } : {}) };
           data = url.searchParams.get('path')
             ? { page: { path: 'guides/deploy', name: 'Deploy guide', kind: 'skill', labels: [],
@@ -100,7 +100,8 @@ const root = __dirname;
     await open();
     await page.evaluate(() => { delete history.pushState; });
     await page.locator('a', { hasText: 'deploy guide' }).click();
-    await page.waitForFunction(() => location.search === '?task=4' && location.hash === '#guides%2Fdeploy');
+    // The address keeps `from`: a reload or a copy follows the same live rule.
+    await page.waitForFunction(() => location.search === '?from=4' && decodeURIComponent(location.hash) === '#guides/deploy');
     await page.locator('#wiki-pane', { hasText: 'Theme tokens ship first' }).waitFor();
     await page.locator('#wiki-branch-notice code', { hasText: 'tavya/t1' }).waitFor();
     assert.equal(await page.locator('#wiki-branch-notice a').getAttribute('href'), '/test/project/wiki#guides%2Fdeploy', 'one click back to main');

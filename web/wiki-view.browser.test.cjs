@@ -28,7 +28,7 @@ const FUNCTIONS = ['wikiScopeInfo', 'scopeTitle', 'wikiView', 'wikiViewOptionsHt
   'forgetWikiReads', 'paintWikiRead', 'openWikiEntry', 'wikiEnclosingEntry', 'wikiTreeHtml', 'wireWikiView',
   'wikiBody', 'renderWikiHome', 'renderWikiPage', 'policyTip', 'wireWikiLocalLinks', 'wikiRoute', 'wikiViewFromQuery', 'isNewTabClick', 'plainClick', 'wikiEntryHref', 'decodeRoutePart',
   'renderFlag', 'setMathjaxEnabled', 'mountMarkdownSurface', 'paintMarkdownSurface', 'texToggleHtml', 'wireTexToggles',
-  'openTaskLink', 'paintWikiBranchNotice', 'branchNoticeHtml'];
+  'paintWikiBranchNotice', 'branchNoticeHtml'];
 const DECLS = ['wikiReadCache', 'wikiReadsInFlight', 'wikiIsDefault', 'wikiGlyph', 'wikiTaskIds', 'wikiGeneration', 'wikiNoticeShown', 'BRANCH_ICON',
   'markdownEnabled', 'mathjaxEnabled', 'markdownSurfaces'];
 
@@ -58,7 +58,7 @@ const page = (p, body) => ({ page: { path: p, name: p, kind: 'skill', content: b
       window.renderWikiEditor = () => {};
       window.projectRoute = (pid, t) => `/acme/app/${t}`;
       window.currentOrg = () => null;
-      window.resolveProjectTaskKey = async (pid, key) => (key === '367' ? 't367' : null);
+      window.resolveProjectTaskKey = async (pid, key) => (key === '367' ? 't367' : key.startsWith('t') ? key : null);
       window.S = { projectId: 'p1', tab: 'wiki', wikiView: '', tasks: [] };
       window.PROJ = { id: 'p1', name: 'App' };
       // A controllable server: every request is logged; `hold(prefix)` delays
@@ -74,12 +74,14 @@ const page = (p, body) => ({ page: { path: p, name: p, kind: 'skill', content: b
           if (u.pathname.endsWith('/refs')) return resolve({ defaultBranch: 'main', branches: ['main'],
             tasks: [{ id: 't367', num: 367, key: '367', label: '#367 · attempt 1', principal: true, title: 'Review the codebase', branch: 'karmax/t367' },
               { id: 't367b', num: 367, key: 't367b', label: '#367 · attempt 2', principal: false, title: 'Review the codebase', branch: 'karmax/t367b' }] });
-          // A link task #367 (or its attempt 2) wrote opens on its branch; #12 has landed: the default branch.
-          if (u.pathname.endsWith('/link')) return resolve({ linked: { '367': { id: 't367', key: '367' }, t367b: { id: 't367b', key: 't367b' } }[u.searchParams.get('from')] || null });
-          const taskId = u.searchParams.get('taskId');
+          // The server resolves `from` on every read: a link task #367 (or its attempt 2) wrote opens on its
+          // branch; #12 has landed: the default branch. Task tgone's branch is gone: the default, said so.
+          const asked = u.searchParams.get('taskId');
+          const gone = asked === 'tgone';
+          const taskId = gone ? null : asked || { '367': 't367', t367b: 't367b' }[u.searchParams.get('from')] || null;
           const scope = taskId ? 'task' : 'main';
           const p = u.searchParams.get('path');
-          const view = { writable: true, branch: taskId ? `karmax/${taskId}` : 'main', ...(taskId ? { taskId } : {}) };
+          const view = { writable: true, branch: taskId ? `karmax/${taskId}` : 'main', ...(taskId ? { taskId } : {}), ...(gone ? { gone: true } : {}) };
           resolve(p ? { ...pages[`${scope}:${p}`], view } : { ...indexes[scope], view });
         };
         if (holdPrefix && url.includes(holdPrefix)) held.push(answer); else setTimeout(answer, 5);
@@ -166,19 +168,32 @@ const page = (p, body) => ({ page: { path: p, name: p, kind: 'skill', content: b
     await tab.waitForSelector('#wiki-branch-notice >> text=karmax/t367b');
 
     // A link a task wrote without naming a branch opens on that task's branch,
-    // says so, and offers the default branch in one click.
-    await tab.evaluate(() => { history.replaceState({}, '', '/acme/app/wiki?from=t367b#notes%2Fa'); S.wikiView = wikiViewFromQuery(new URLSearchParams(location.search)); renderWiki(); });
-    await tab.waitForFunction(() => location.search === '?task=t367b');
-    assert.equal(await tab.evaluate(() => location.hash), '#notes%2Fa');
+    // says so, and offers the default branch in one click. The address keeps
+    // `from`, so a reload or a copy follows the same live rule.
+    const visit = (url) => tab.evaluate((url) => { history.replaceState({}, '', url); S.wikiView = wikiViewFromQuery(new URLSearchParams(location.search)); renderWiki(); }, url);
+    await visit('/acme/app/wiki?from=t367b#notes%2Fa');
     await tab.waitForSelector('#wiki-pane >> text=Task notes body');
     await tab.waitForSelector('#wiki-branch-notice >> text=karmax/t367b');
+    assert.equal(await tab.evaluate(() => location.search + location.hash), '?from=t367b#notes%2Fa');
+    assert.equal(await tab.inputValue('#wiki-view-select'), 'task:t367b', 'the picker shows the attempt it resolved to');
     assert.equal(await tab.getAttribute('#wiki-branch-notice a', 'href'), '/acme/app/wiki#notes%2Fa');
     assert.equal(await tab.textContent('#wiki-branch-notice a'), 'Switch to main');
-    // Once the task has landed, the same link opens on the default branch, with no notice.
-    await tab.evaluate(() => { history.replaceState({}, '', '/acme/app/wiki?from=12#notes%2Fa'); S.wikiView = wikiViewFromQuery(new URLSearchParams(location.search)); renderWiki(); });
-    await tab.waitForFunction(() => location.search === '');
+    // Another entry keeps the link's `from`.
+    await tab.click('[data-wiki-path="reviews/2026-09-26"]');
+    await tab.waitForSelector('#wiki-pane >> text=Open items tracker');
+    assert.equal(await tab.evaluate(() => location.search), '?from=t367b');
+    // Once the task has landed, the same address (a reload) opens on the default branch, with no notice.
+    await tab.evaluate(() => forgetWikiReads());
+    await visit('/acme/app/wiki?from=12');
     await tab.waitForSelector('#wiki-pane >> text=Main table of contents');
+    assert.equal(await tab.evaluate(() => location.search), '?from=12');
     assert.equal(await tab.locator('#wiki-branch-notice .branch-notice').count(), 0);
+    assert.equal(await tab.inputValue('#wiki-view-select'), '');
+    // An explicit task view whose branch is gone shows the default branch and says so, never an error.
+    await visit('/acme/app/wiki?task=tgone');
+    await tab.waitForSelector('#wiki-pane >> text=Main table of contents');
+    await tab.waitForSelector('#wiki-branch-notice >> text=This task’s branch is gone; showing main');
+    if (process.argv[3]) await tab.screenshot({ path: process.argv[3] });
     if (process.argv[2]) {
       await tab.evaluate(() => { history.replaceState({}, '', '/acme/app/wiki?from=367'); S.wikiView = wikiViewFromQuery(new URLSearchParams(location.search)); renderWiki(); });
       await tab.waitForSelector('#wiki-branch-notice >> text=karmax/t367');

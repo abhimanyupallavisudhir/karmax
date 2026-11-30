@@ -663,7 +663,8 @@ function filesViewFromQuery(query) {
 // URL: `?task=<num>` (a task's live checkout; an attempt other than the
 // principal by its id) or `?branch=<name>`; the open entry rides in the hash.
 // `?from=<task>` is a link that task wrote without naming a branch: the page
-// opens it on that task's branch, or the default once it has landed (openTaskLink).
+// opens it on that task's branch, or the default once it has landed: the
+// server resolves it on every read, so it stays in the URL.
 function wikiViewFromQuery(query) {
   const task = query.get('task'), branch = query.get('branch'), from = query.get('from');
   return task ? `task:${task}` : branch ? `branch:${branch}` : from ? `from:${from}` : '';
@@ -12377,7 +12378,7 @@ async function openCitedFile(taskId, target, routeIsCurrent = () => true) {
   try {
     const found = await api(`/api/tasks/${encodeURIComponent(taskId)}/file-location?path=${encodeURIComponent(target.path)}`);
     if (!routeIsCurrent()) return;
-    // On the task's branch until it lands, then the default branch (openTaskLink).
+    // On the task's branch until it lands, then the default branch (a `from` view).
     return go(`${filesRoute(found.projectId, found.path, `from:${found.key ?? found.num ?? found.taskId}`)}${target.line ? `#L${target.line}` : ''}`, { replace: true });
   } catch (error) {
     if (!routeIsCurrent()) return;
@@ -15431,8 +15432,9 @@ function worldWikiHref(target, v) {
 // A wiki page or a place in Files that a task's message links without naming a
 // view opens on that task's (attempt's) branch while it can and the task has
 // not landed, else on the default branch. The stored message is never changed:
-// its link is drawn with `from=<task>`, and the page asks the server where
-// that opens when it is followed (openTaskLink; src/platform/task-branch-views.ts).
+// its link is drawn with `from=<task>`, which stays in the address: the server
+// resolves it on every read (src/platform/task-branch-views.ts), so a reload or
+// a copied link follows the same live rule.
 // A link that names a view (`task`, `branch`, even the default branch) keeps it.
 // The writer's key names its attempt as `?task=` does: the number for the
 // principal attempt, the id for another.
@@ -15468,18 +15470,6 @@ function withTaskLinks(html, writer) {
     const linked = taskLinkHref(decodeMarkdownAttribute(href), writer);
     return linked === decodeMarkdownAttribute(href) ? whole : `<a href="${esc(linked)}"`;
   });
-}
-// Follow a `from` link: open that task's view if it still opens and the task
-// has not landed, else the default branch. `surface` is 'wiki' or 'files'; `to`
-// builds the route for a view ('' for the default). Answers true once it has
-// navigated away.
-async function openTaskLink(pid, surface, view, to) {
-  if (!String(view || '').startsWith('from:')) return false;
-  const from = view.slice(5), followed = location.href;
-  const answer = await api(`/api/projects/${encodeURIComponent(pid)}/${surface}/link?from=${encodeURIComponent(from)}`).catch(() => null);
-  // Only if the reader is still there: a later click wins.
-  if (location.href === followed) go(to(answer?.linked ? `task:${answer.linked.key}` : ''), { replace: true });
-  return true;
 }
 
 function worldFileAnchor(href) {
@@ -21067,7 +21057,6 @@ function filesView(proj) {
   return `<div class="files-page" id="files-page" data-scope="${scope}" data-project="${esc(proj.id)}" data-path="${esc(filePath)}" data-view="${esc(view)}">
     ${scope === 'org' ? ORG_FILES_TITLE : ''}${filesBarHtml({ pid: proj.id, view, crumbs: filesCrumbsHtml(proj, parts), tools: `<span class="files-actions" id="files-actions"></span><span class="files-source" id="files-source"></span>
       <button type="button" class="btn sm icon files-share" id="files-share" data-tool="Share" title="Share a public link" aria-label="Share"${sharing?.canShare && !view ? '' : ' hidden'}>${FV.ICONS.share}</button>` })}
-    <div id="files-branch-notice">${filesBranchNoticeHtml(proj.id, view)}</div>
     <div class="files-body" id="files-body"><div class="files-status" role="status" aria-busy="true">Loading…</div></div>
     ${filesTermPanelHtml()}
     ${!parts.length && !view ? artifactGalleryShellHtml() : ''}
@@ -21211,8 +21200,6 @@ async function wireFilesView(proj) {
   if (S.filesView === 'offline') return wireOfflineView();
   const pid = proj.id;
   const filePath = S.filesPath || '';
-  // A link a task wrote without naming a view: its branch, or the default once it has landed.
-  if (await openTaskLink(pid, 'files', S.filesView, (view) => `${filesRoute(pid, filePath, view)}${location.hash}`)) return;
   const bar = $('#files-address');
   // A long path keeps its last names in view.
   if (bar) bar.scrollLeft = bar.scrollWidth;
@@ -21249,16 +21236,13 @@ async function wireFilesView(proj) {
   }
   if (!shows()) return;
   S.filesNode = node;
-  $('#files-source').innerHTML = FV.sourceHtml(node.source);
-  if (node.view) {
-    S.filesViewInfo = { ...S.filesViewInfo, [`${pid}\n${S.filesView}`]: node.view };
-    $('#files-view').innerHTML = filesViewLabelHtml(pid, S.filesView);
-    $('#files-branch-notice').innerHTML = filesBranchNoticeHtml(pid, S.filesView);
-    // The notice names the default branch: the picker's list knows it.
-    if (!filesState().views.get(pid)?.data) filesViews(pid).then(() => {
-      if (shows() && $('#files-branch-notice')) $('#files-branch-notice').innerHTML = filesBranchNoticeHtml(pid, S.filesView);
-    }, () => {});
-  }
+  const paintSource = () => { $('#files-source').innerHTML = FV.sourceHtml(node.source) + filesToDefaultHtml(pid, node); };
+  paintSource();
+  // The way back names the default branch: the picker's list knows it.
+  if (node.view && !filesState().views.get(pid)?.data) filesViews(pid).then(() => { if (shows() && S.filesNode === node) paintSource(); }, () => {});
+  // A `from` link's view is the one the server resolved it to (or the default): label the picker by it.
+  S.filesViewInfo = { ...S.filesViewInfo, [`${pid}\n${S.filesView}`]: node.view };
+  $('#files-view').innerHTML = filesViewLabelHtml(pid, S.filesView);
   // Arriving from a subfolder: its row gets the focus, so ↑/↓ carry on from there.
   const from = S.filesFrom && FV.parent(S.filesFrom) === node.path ? FV.parts(S.filesFrom).pop() : null;
   FV.render($('#files-body'), node, {
@@ -21308,7 +21292,7 @@ function setFilesClip(clip) {
 }
 // The folder the page shows (a file's own folder when a file is open).
 function filesFolder(node = S.filesNode) { return !node ? '' : node.kind === 'directory' ? node.path : FV.parent(node.path); }
-function filesChangesUrl(pid, view = S.filesView) {
+function filesChangesUrl(pid, view = filesShownView()) {
   return `/api/projects/${encodeURIComponent(pid)}/files/changes${filesViewQuery(view, '?')}`;
 }
 // What an action applies to: the selected rows, else the focused one, else the open file.
@@ -21333,7 +21317,7 @@ function paintFilesSelection() {
     const said = row.querySelector('.files-selected-note');
     if (selected && !said) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', '<span class="sr-only files-selected-note">, selected</span>');
     else if (!selected) said?.remove();
-    row.classList.toggle('cut', !!(clip?.cut && clip.pid === filesProjectId() && clip.view === (S.filesView || '') && clip.paths.includes(where)));
+    row.classList.toggle('cut', !!(clip?.cut && clip.pid === filesProjectId() && clip.view === filesShownView() && clip.paths.includes(where)));
   });
 }
 function selectFilesRow(name, { toggle = false, range = false } = {}) {
@@ -21359,7 +21343,8 @@ function refreshFilesPage() {
 
 // One batch of changes to the view shown; a commit, when it made one, is named.
 // Saying what it does (`busy`) shows in a tray if the server takes a moment.
-async function applyFileChanges(pid, changes, done = 'Done', { view = S.filesView, refresh = true, quiet = false, busy = 'Saving…' } = {}) {
+// Writes go where the page shows (a `from` link's resolved view), never re-resolved mid-way.
+async function applyFileChanges(pid, changes, done = 'Done', { view = filesShownView(), refresh = true, quiet = false, busy = 'Saving…' } = {}) {
   const request = () => api(filesChangesUrl(pid, view), { method: 'POST', body: JSON.stringify({ changes }) });
   const result = quiet ? await request() : await filesTrayWhile(busy, request);
   if (!quiet) { const kept = fileChangesSummary(result); toast(kept ? `${done} · ${kept}` : done); }
@@ -21393,7 +21378,7 @@ function filesFromView(view) {
 function copyFilesTargets(cut, event) {
   const targets = filesTargets().filter((target) => !(cut && target.mount));
   if (!targets.length) return false;
-  setFilesClip({ pid: filesProjectId(), view: S.filesView || '', paths: targets.map((target) => target.path), cut });
+  setFilesClip({ pid: filesProjectId(), view: filesShownView(), paths: targets.map((target) => target.path), cut });
   event?.clipboardData?.setData('text/plain', targets.map((target) => target.path).join('\n'));
   paintFilesSelection();
   const what = targets.length === 1 ? FV.parts(targets[0].path).pop() : `${targets.length} items`;
@@ -21405,7 +21390,7 @@ async function pasteFiles(pid) {
   const clip = filesClip(), node = S.filesNode;
   if (!clip || !node?.writable) return;
   if (clip.pid !== pid) return toast('Paste within the project you copied from', true);
-  const dir = filesFolder(node), view = S.filesView || '';
+  const dir = filesFolder(node), view = filesShownView();
   const taken = filesNamesHere();
   const changes = [];
   for (const from of clip.paths) {
@@ -21426,7 +21411,7 @@ async function deleteFilesTargets(pid) {
   if (!targets.length || !S.filesNode?.writable) return;
   const what = targets.length === 1 ? `“${FV.parts(targets[0].path).pop()}”` : `${targets.length} items`;
   // A branch keeps what a commit removed; a task's world does not.
-  if (!confirm(`Delete ${what}?${(S.filesView || '').startsWith('task:') ? ' This can’t be undone.' : ''}`)) return;
+  if (!confirm(`Delete ${what}?${filesShownView().startsWith('task:') ? ' This can’t be undone.' : ''}`)) return;
   const node = S.filesNode;
   try {
     await applyFileChanges(pid, targets.map((target) => ({ op: 'delete', path: target.path })), 'Deleted', { refresh: node.kind === 'directory', busy: 'Deleting…' });
@@ -21636,7 +21621,7 @@ async function uploadFilesInto(pid, dir, itemsOrPromise) {
   let what = 'files';
   let landed = 0;
   // Where it goes is fixed now: moving to another view meanwhile must not move the upload.
-  const view = S.filesView || '';
+  const view = filesShownView();
   try {
     let items = await itemsOrPromise;
     if (tray.cancelled) return;
@@ -21923,7 +21908,7 @@ function filesFolderMenu(pid) {
 
 // ── the page's tools and rows ──
 function filesActionsHtml(node) {
-  const view = S.filesView || '';
+  const view = filesShownView();
   const folder = node.kind === 'directory' && node.writable;
   const tool = (id, label, icon, shortcut, keys) => `<button type="button" class="btn sm icon" id="${id}" data-shortcut="${shortcut}" title="${esc(label)} (${keys})" aria-label="${esc(label)}">${icon}</button>`;
   const terminal = view.startsWith('task:') && node.writable;
@@ -22101,7 +22086,7 @@ async function saveEditOffline(pid, node, content, base) {
   const engine = offlineFiles();
   if (!engine || !offlineViewable()) return false;
   try {
-    await engine.saveEdit({ projectId: pid, view: S.filesView || '', path: node.path, base, content, data: node.source?.kind === 'data',
+    await engine.saveEdit({ projectId: pid, view: filesShownView(), path: node.path, base, content, data: node.source?.kind === 'data',
       name: FV.parts(node.path).pop(), projectName: projectById(pid)?.name || '' });
   } catch { return false; }
   toast('Saved on this device · uploads when online');
@@ -22152,7 +22137,7 @@ function startFilesTerminal(node) {
 }
 function toggleFilesTerminal() {
   if (S.filesTermOpen) return closeFilesTerminal();
-  if ((S.filesView || '').startsWith('task:') && S.filesNode) startFilesTerminal(S.filesNode);
+  if (filesShownView().startsWith('task:') && S.filesNode) startFilesTerminal(S.filesNode);
 }
 
 // ── Files: artifacts (wiki features/project-files) ──
@@ -22766,15 +22751,22 @@ function branchNoticeHtml({ branch, defaultName, defaultHref }) {
   return `<div class="branch-notice" role="status">${BRANCH_ICON}<span class="branch-notice-text">On <code title="Branch">${esc(branch)}</code></span>
     <a class="btn sm branch-notice-default" data-spa href="${esc(defaultHref)}">Switch to ${esc(defaultName)}</a></div>`;
 }
-// Files in a task's or a branch's view: which branch that is.
-function filesBranchNoticeHtml(pid, view) {
-  const [kind, ...rest] = String(view || '').split(':');
-  const info = S.filesViewInfo?.[`${pid}\n${view || ''}`];
-  const branch = kind === 'branch' ? rest.join(':') : kind === 'task' ? info?.branch : '';
+// Files in a task's or a branch's view: the source chip already names the
+// branch; one click beside it goes back to the default.
+function filesToDefaultHtml(pid, node) {
+  const view = filesShownView();
+  if (!view.startsWith('task:') && !view.startsWith('branch:')) return '';
   const defaults = [...new Set((filesState().views.get(pid)?.data?.repositories || []).filter((r) => r.role !== 'project-wiki').map((r) => r.default))];
-  if (!branch || (kind === 'branch' && defaults.length === 1 && branch === defaults[0])) return '';
-  return branchNoticeHtml({ branch, defaultName: defaults.length === 1 ? defaults[0] : 'default branch',
-    defaultHref: `${filesRoute(pid, S.filesPath || '', '')}` });
+  if (view.startsWith('branch:') && defaults.length === 1 && view.slice(7) === defaults[0]) return '';
+  const name = defaults.length === 1 ? defaults[0] : 'default branches';
+  return `<a class="btn sm files-to-default" data-spa href="${esc(filesRoute(pid, node.path || S.filesPath || '', ''))}" title="Show ${esc(name)}${node.view?.kind === 'task' && node.view.branch ? ` instead of ${esc(node.view.branch)}` : ''}">Switch to ${esc(name)}</a>`;
+}
+// The view the page shows: a `from` link's is what the server resolved it to
+// (its task's view, or the default), read back from the place it answered.
+function filesShownView(view = S.filesView || '') {
+  if (!view.startsWith('from:')) return view;
+  const shown = S.filesNode?.view;
+  return shown?.kind === 'task' && shown.key ? `task:${shown.key}` : '';
 }
 
 // ── Files: which tree (the view picker) ──
@@ -22783,8 +22775,10 @@ function filesBranchNoticeHtml(pid, view) {
 // else as last saved (each checkout's commit plus its uncommitted files).
 function filesViewLabelHtml(pid, view) {
   const info = S.filesViewInfo?.[`${pid}\n${view || ''}`];
-  const [kind, ...rest] = String(view || '').split(':');
-  const value = rest.join(':');
+  let [kind, ...rest] = String(view || '').split(':');
+  let value = rest.join(':');
+  // A `from` link shows its task's view, or the default once that has landed.
+  if (kind === 'from') [kind, value] = info?.kind === 'task' ? ['task', info.key || value] : ['', ''];
   const branchIcon = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="8" r="2.5"/><path d="M6 8.5v7"/><path d="M18 10.5c0 4-6 3-11 5.5"/></svg>';
   const caret = '<span class="files-view-caret" aria-hidden="true">▾</span>';
   if (kind === 'task') {
@@ -22852,7 +22846,7 @@ async function openFilesViewPicker(pid) {
     let group = '';
     list.innerHTML = shown.map((option, i) => {
       const head = option.group !== group ? `<li class="files-view-group" role="presentation">${esc((group = option.group))}</li>` : '';
-      return `${head}<li role="option" data-i="${i}" aria-selected="${i === active}" class="${option.value === (S.filesView || '') ? 'current' : ''}">
+      return `${head}<li role="option" data-i="${i}" aria-selected="${i === active}" class="${option.value === filesShownView() ? 'current' : ''}">
         <span class="files-view-option">${option.html}</span>${option.note ? `<span class="files-view-note">${esc(option.note)}</span>` : ''}</li>`;
     }).join('') || '<li class="files-view-note">Nothing matches</li>';
     list.querySelectorAll('[role="option"]').forEach((row) => {
@@ -22892,7 +22886,7 @@ async function openFilesViewPicker(pid) {
     // What this device keeps (the apps).
     if (offlineFiles()) options.push({ group: 'This device', value: 'offline', search: 'available offline device', html: 'Available offline',
       note: `${offlineFiles().pins().length} kept` });
-    active = Math.max(0, options.findIndex((option) => option.value === (S.filesView || '')));
+    active = Math.max(0, options.findIndex((option) => option.value === filesShownView()));
     paint();
     const label = $('#files-view');
     if (label) label.innerHTML = filesViewLabelHtml(pid, S.filesView);
@@ -22992,11 +22986,17 @@ function wikiView(proj) {
 // the server's list, so the control never misstates what is shown.
 function wikiViewOptionsHtml(proj) {
   const refs = S.wikiRefs?.[proj.id]?.data;
-  const view = S.wikiView || '';
-  const tasks = (refs?.tasks || []).map((task) => ({ value: `task:${task.key ?? task.num ?? task.id}`,
+  let view = S.wikiView || '';
+  const tasks = (refs?.tasks || []).map((task) => ({ id: task.id, value: `task:${task.key ?? task.num ?? task.id}`,
     label: `${task.label ?? `#${task.num ?? '–'}`} ${task.title}`, title: task.principal === false ? `${task.branch} · not the principal attempt` : task.branch }));
   const branches = (refs?.branches || []).filter((branch) => branch !== refs.defaultBranch)
     .map((branch) => ({ value: `branch:${branch}`, label: branch }));
+  // A task's link shows what the server resolved it to: that attempt's view, or the default.
+  if (view.startsWith('from:')) {
+    const shown = wikiNoticeShown?.proj.id === proj.id && wikiNoticeShown.view?.taskId
+      ? tasks.find((option) => option.id === wikiNoticeShown.view.taskId)?.value : '';
+    view = shown || '';
+  }
   if (view && ![...tasks, ...branches].some((option) => option.value === view)) {
     const key = view.slice(view.indexOf(':') + 1);
     if (view.startsWith('task:')) {
@@ -23040,6 +23040,8 @@ function wikiUrl(info, suffix = '', params = {}) {
   const url = new URL(`${info.base}${suffix}`, location.origin);
   if (info.taskId) url.searchParams.set('taskId', info.taskId);
   else if (info.view?.startsWith('branch:')) url.searchParams.set('branch', info.view.slice(7));
+  // A task's link: the server resolves it on every read (its branch until it lands, else the default).
+  else if (info.view?.startsWith('from:')) url.searchParams.set('from', info.view.slice(5));
   for (const [key, value] of Object.entries(params)) if (value != null && value !== '') url.searchParams.set(key, value);
   return `${url.pathname}${url.search}`;
 }
@@ -23126,8 +23128,6 @@ async function wireWikiView(proj) {
   const sel = decodeRoutePart((location.hash || '').slice(1), true);
   const key = `${info.scope}:${info.id}`;
   if (proj) {
-    // A link a task wrote without naming a branch: its branch, or the default once it has landed.
-    if (await openTaskLink(proj.id, 'wiki', info.view, (view) => wikiRoute(proj.id, view, sel))) return;
     const select = $('#wiki-view-select');
     if (select) select.onchange = () => { S.wikiEditing = null; go(wikiRoute(proj.id, select.value, sel)); };
     loadWikiRefs(proj);
@@ -23205,8 +23205,16 @@ function paintWikiBranchNotice(proj, view, entry) {
   if (!box) return;
   const refs = S.wikiRefs?.[proj.id]?.data;
   const defaultBranch = refs?.defaultBranch || 'main';
-  box.innerHTML = view?.branch && (view.taskId || view.branch !== defaultBranch)
-    ? branchNoticeHtml({ branch: view.branch, defaultName: defaultBranch, defaultHref: wikiRoute(proj.id, '', entry) }) : '';
+  // A task view whose branch no longer exists reads the default branch instead, and says so.
+  box.innerHTML = view?.gone ? `<div class="branch-notice" role="status">${BRANCH_ICON}<span class="branch-notice-text">This task’s branch is gone; showing ${esc(view.branch || defaultBranch)}</span></div>`
+    : view?.branch && (view.taskId || view.branch !== defaultBranch)
+      ? branchNoticeHtml({ branch: view.branch, defaultName: defaultBranch, defaultHref: wikiRoute(proj.id, '', entry) }) : '';
+  // A task's link: the picker shows the view it resolved to.
+  const select = $('#wiki-view-select');
+  if (S.wikiView?.startsWith('from:') && select && document.activeElement !== select) {
+    select.innerHTML = wikiViewOptionsHtml(proj);
+    select.closest('.wiki-view-picker').hidden = !wikiViewChoices(proj);
+  }
 }
 
 // Everything above the frontmatter fence is metadata; render only the body.

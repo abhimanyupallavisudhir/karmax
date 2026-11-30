@@ -477,7 +477,7 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // read, whatever the method; saving one is a settings write (or a task edit).
   if (/^\/api\/projects\/[^/]+\/workspace$/.test(p) || /^\/api\/projects\/[^/]+\/git-credential$/.test(p)) return 'repository:read';
   // The Files page: data under it also needs project:settings:read, checked there.
-  if (/^\/api\/projects\/[^/]+\/files(?:\/raw|\/views|\/manifest|\/link)?$/.test(p)) return 'repository:read';
+  if (/^\/api\/projects\/[^/]+\/files(?:\/raw|\/views|\/manifest)?$/.test(p)) return 'repository:read';
   // The apps' offline files (wiki features/offline-files): each pin's project is authorized in the handler.
   if (p === '/api/offline-files/check' && method === 'POST') return 'none';
   // Changing Files: who may write where (a task's world, a branch) is decided there.
@@ -6124,18 +6124,9 @@ export class Gateway {
         res.setHeader('cache-control', 'private, no-store');
         return this.json(res, 200, { checkedAt, results });
       }
-      const projectFiles = p.match(/^\/api\/projects\/([^/]+)\/files(\/raw|\/views|\/manifest|\/link)?$/);
+      const projectFiles = p.match(/^\/api\/projects\/([^/]+)\/files(\/raw|\/views|\/manifest)?$/);
       if (projectFiles && (method === 'GET' || method === 'HEAD')) {
         const projectId = projectFiles[1]!;
-        // Where a link task `from` wrote without naming a view opens now: that
-        // attempt's view until it lands, else the default (task-branch-views.ts).
-        if (projectFiles[2] === '/link') {
-          if (!(await store.getProject(projectId))) return this.json(res, 404, { error: 'project not found' });
-          const linked = await linkedTaskView(store, projectId, url.searchParams.get('from') ?? '', filesViewOpens);
-          const readable = linked && (await this.deps.tokens.check(session.apiToken, 'task:read', { projectId, taskId: linked.id })).ok;
-          res.setHeader('cache-control', 'private, no-cache');
-          return this.json(res, 200, { linked: readable ? linked : null });
-        }
         if (projectFiles[2] === '/views') {
           if (!(await store.getProject(projectId))) return this.json(res, 404, { error: 'project not found' });
           const [repositories, tasks] = await Promise.all([
@@ -8034,7 +8025,7 @@ export class Gateway {
       // family per scope; KarmaxApi enforces read/write capabilities and path
       // safety, so the wiki works identically for humans (UI) and agents
       // (read_wiki/search_wiki/platform_request, including from cloud worlds).
-      const wikiMatch = p.match(/^\/api\/(organizations|projects)\/([^/]+)\/wiki(?:\/(page|search|suggest|refs|link|history|file))?$/);
+      const wikiMatch = p.match(/^\/api\/(organizations|projects)\/([^/]+)\/wiki(?:\/(page|search|suggest|refs|history|file))?$/);
       if (wikiMatch) {
         const scope = wikiMatch[1] === 'projects' ? ('project' as const) : ('organization' as const);
         const id = wikiMatch[2]!;
@@ -8042,6 +8033,8 @@ export class Gateway {
         const selector = {
           ...(url.searchParams.get('taskId') ? { taskId: String(url.searchParams.get('taskId')) } : {}),
           ...(url.searchParams.get('branch') ? { branch: String(url.searchParams.get('branch')) } : {}),
+          // A link a task wrote without naming a branch: resolved by KarmaxApi on every request.
+          ...(url.searchParams.get('from') ? { from: String(url.searchParams.get('from')) } : {}),
         };
         try {
           if (!sub && method === 'GET') return this.json(res, 200, await api.readWikiResolved(token, scope, id, url.searchParams.get('path') ?? '', selector));
@@ -8074,9 +8067,6 @@ export class Gateway {
           if (sub === 'search' && method === 'GET') return this.json(res, 200, await api.searchWikiResolved(token, scope, id, String(url.searchParams.get('q') ?? ''), selector));
           if (sub === 'suggest' && method === 'GET') return this.json(res, 200, await api.suggestWikiResolved(token, scope, id, String(url.searchParams.get('q') ?? ''), selector));
           if (sub === 'refs' && method === 'GET' && scope === 'project') return this.json(res, 200, (await api.wikiViews(token, id)));
-          // Where a link task `from` wrote without naming a branch opens now (task-branch-views.ts).
-          if (sub === 'link' && method === 'GET' && scope === 'project')
-            return this.json(res, 200, { linked: (await api.wikiLinkView(token, id, String(url.searchParams.get('from') ?? ''))) ?? null });
           if (sub === 'history' && method === 'GET' && scope === 'organization')
             return this.json(res, 200, (await api.organizationWikiHistory(token, id, url.searchParams.get('path') ?? undefined)));
         } catch (error) {
@@ -11981,10 +11971,15 @@ export class Gateway {
     return (await this.deps.tokens.check(session.apiToken, `merge-into:${node.source.branch}`, { projectId })).ok;
   }
 
-  /** What `?task=` (a number or id) or `?branch=` asks the Files page to show, or a refusal. */
+  /** What `?task=` (a number or id) or `?branch=` asks the Files page to show,
+   * or a refusal. `?from=<task>` — a link that task wrote without naming a view
+   * — shows that attempt's view until it lands, else the default
+   * (task-branch-views.ts): resolved on every request, so a reload or a copied
+   * link follows the same live rule. */
   private async filesView(token: string, projectId: string, url: URL): Promise<FileView | { error: string; status: number }> {
     const taskKey = url.searchParams.get('task');
     const branch = url.searchParams.get('branch');
+    const from = url.searchParams.get('from');
     if (taskKey) {
       const task = await projectTaskByKey(this.deps.store, projectId, taskKey);
       if (!task) return { error: 'No such task in this project.', status: 404 };
@@ -11992,6 +11987,10 @@ export class Gateway {
       return { kind: 'task', taskId: task.id };
     }
     if (branch) return validGitBranch(branch) ? { kind: 'branch', name: branch } : { error: 'invalid branch', status: 400 };
+    if (from) {
+      const linked = await linkedTaskView(this.deps.store, projectId, from, filesViewOpens);
+      if (linked && (await this.deps.tokens.check(token, 'task:read', { projectId, taskId: linked.id })).ok) return { kind: 'task', taskId: linked.id };
+    }
     return { kind: 'default' };
   }
 

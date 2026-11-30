@@ -291,19 +291,23 @@ it('lists each attempt of a task as its own view and opens a task’s link on it
   // Each opens, as itself, and names itself so.
   expect((await get(`/api/projects/${f.project.id}/files?path=&task=${second.id}`)).view).toMatchObject({ id: second.id, key: second.id,
     label: `#${first.num} · attempt 2`, branch: `tavya/${second.id}` });
-  // Where a link the second attempt wrote opens: its own branch; the released attempt's, the default.
-  expect((await get(`/api/projects/${f.project.id}/files/link?from=${second.id}`)).linked).toMatchObject({ id: second.id, key: second.id });
-  expect((await get(`/api/projects/${f.project.id}/files/link?from=${gone.id}`)).linked).toBeNull();
-  expect((await get(`/api/projects/${f.project.id}/files/link?from=${first.num}`)).linked).toMatchObject({ id: first.id });
+  // A link the second attempt wrote opens on its own branch, resolved on every read (a reload, a copy);
+  // the released attempt's on the default.
+  const from = (key: string) => get(`/api/projects/${f.project.id}/files?path=&from=${key}`).then((node) => node.view ?? null);
+  expect(await from(second.id)).toMatchObject({ kind: 'task', id: second.id, key: second.id });
+  expect(await from(gone.id)).toBeNull();
+  expect(await from(String(first.num))).toMatchObject({ kind: 'task', id: first.id });
   // A cited file names the attempt that cited it.
   expect((await get(`/api/tasks/${second.id}/file-location?path=src/app.ts`)).key).toBe(second.id);
   // Landed: its links open on the default branch.
   await f.store.saveView(first.id, { taskId: first.id, title: 'Two ways', workflow: 'software-dev', stage: 'done', status: 'done', messages: [], actions: [],
     state: {}, updatedAt: 1 } as any);
-  expect((await get(`/api/projects/${f.project.id}/files/link?from=${first.num}`)).linked).toBeNull();
-  // Without task:read nothing is named.
+  expect(await from(String(first.num))).toBeNull();
+  // An explicit view wins over `from`.
+  expect((await get(`/api/projects/${f.project.id}/files?path=&branch=main&from=${second.id}`)).view).toMatchObject({ kind: 'branch', name: 'main' });
+  // Without task:read a link opens on the default branch.
   const noTasks = await f.tokenFor(['project:read', 'repository:read']);
-  expect(((await (await fetch(`${f.server.url}/api/projects/${f.project.id}/files/link?from=${second.id}`, { headers: { authorization: `Bearer ${noTasks}` } })).json()) as any).linked).toBeNull();
+  expect(((await (await fetch(`${f.server.url}/api/projects/${f.project.id}/files?path=&from=${second.id}`, { headers: { authorization: `Bearer ${noTasks}` } })).json()) as any).view).toBeUndefined();
 });
 
 it('serves a wiki page’s own files, such as the image it shows', async () => {

@@ -102,7 +102,7 @@ import type { KarmaxBus } from '../contrib/bus.js';
 import type { WorldRegistry } from '../world/registry.js';
 import type { WorldHandle } from '../world/types.js';
 import { isRemoteWorldKind, worldRepos, worldRepoSource } from '../world/types.js';
-import { linkedTaskView, listTaskBranchViews, wikiViewOpens } from './task-branch-views.js';
+import { linkedTaskView, listTaskBranchViews, taskBranchView, wikiViewOpens } from './task-branch-views.js';
 import { pullRequestHandle } from '../world/pr-view.js';
 import { repositoryBrokerCredentials } from '../world/hosted-git.js';
 import { brokerImportTaskBranch, brokerPublishBranch, brokerRefreshUpstream, describePublishFailures, type GitBrokerAuth } from '../world/git-broker.js';
@@ -558,6 +558,9 @@ export const LAPSE_RETRY_WINDOW_MS = 7 * 24 * 3600_000;
  * counts the runs or sub-tasks folded into it. */
 export interface StoppingTask { id: string; num?: number; title: string; projectId: string; kind: 'series' | 'trigger' | 'task'; inside?: number }
 export interface PersonAutomations { stopping: StoppingTask[]; total: number }
+
+/** Which view of a wiki a request reads or writes: a task's checkout, a branch, or `from` a task's link (openWikiSelector). */
+type WikiSelector = { taskId?: string; branch?: string; from?: string };
 
 export class KarmaxApi {
   private remoteWikiReadCache?: RemoteWikiSnapshots;
@@ -10068,12 +10071,26 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     return { defaultBranch: PROJECT_WIKI_BRANCH, branches, tasks };
   }
 
-  /** The task view a link written by task `from` without a branch opens the
-   * project wiki in (its attempt's checkout until it lands), else none: the
-   * default branch. */
-  async wikiLinkView(token: string, projectId: string, from: string) {
-    const view = (await this.wikiScope(token, 'project', projectId, false));
-    return linkedTaskView(this.deps.store, projectId, from, wikiViewOpens(projectWikiBranches(view.root)));
+  /** Which view of the project wiki a request opens (task-branch-views.ts).
+   * `from=<task>` — a link that task wrote without naming a branch — is that
+   * attempt's checkout until it lands, else the default branch: resolved on
+   * every request, so a reload or a copied link follows the same live rule. A
+   * read of an explicit task whose branch is gone shows the default branch and
+   * says so (`gone`) instead of failing. A named branch wins over both. */
+  private async openWikiSelector<T extends WikiSelector>(token: string, scope: WikiScope, id: string, selector: T, write: boolean)
+    : Promise<{ selector: Omit<T, 'from'>; gone?: true }> {
+    const { from, ...rest } = selector;
+    if (scope !== 'project' || rest.branch || (!rest.taskId && !from)) return { selector: rest };
+    const opens = wikiViewOpens(projectWikiBranches((await this.wikiScope(token, 'project', id, false)).root));
+    if (!rest.taskId) {
+      const linked = await linkedTaskView(this.deps.store, id, from!, opens);
+      return { selector: linked ? { ...rest, taskId: linked.id } : rest };
+    }
+    if (write) return { selector: rest };
+    const task = await this.deps.store.getTask(rest.taskId);
+    // Not this project's task: refused further on, as before.
+    if (!task || task.projectId !== id || await taskBranchView(this.deps.store, task, opens)) return { selector: rest };
+    return { selector: { ...rest, taskId: undefined }, gone: true };
   }
 
   async organizationWikiHistory(token: string, organizationId: string, rel?: string) {
@@ -10084,21 +10101,23 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
   /** Provider-aware variants used at the HTTP/MCP edge. Local worlds stay on
    * the fast synchronous path; remote worlds are snapshotted through the World
    * interface so the same wiki operations see their live branch. */
-  async readWikiResolved(token: string, scope: WikiScope, id: string, rel = '',
-    selector: { taskId?: string; branch?: string } = {}) {
+  async readWikiResolved(token: string, scope: WikiScope, id: string, rel = '', asked: WikiSelector = {}) {
+    const { selector, gone } = await this.openWikiSelector(token, scope, id, asked, false);
+    const said = <R extends { view?: object }>(read: R): R => (gone ? { ...read, view: { ...read.view, gone } } : read);
     const remote = scope === 'project' ? await this.remoteWikiSnapshot(token, id, false, selector) : undefined;
-    if (!remote) return (await this.readWiki(token, scope, id, rel, selector));
+    if (!remote) return said(await this.readWiki(token, scope, id, rel, selector));
     try {
-      return this.readWikiFromRoot(scope, id, rel, remote.root, {
+      return said(this.readWikiFromRoot(scope, id, rel, remote.root, {
         branch: remote.repo.branch, taskId: remote.taskId, writable: true,
-      });
+      }));
     } finally { await remote.release(); }
   }
 
   /** One file of a wiki (an image a page shows), from the same view its
    * pages are read in. Folders, Git internals and links out of the wiki are refused. */
   async readWikiFile(token: string, scope: WikiScope, id: string, rel: string,
-    selector: { taskId?: string; branch?: string } = {}): Promise<{ name: string; data: Buffer }> {
+    asked: WikiSelector = {}): Promise<{ name: string; data: Buffer }> {
+    const { selector } = await this.openWikiSelector(token, scope, id, asked, false);
     const file = safeWikiPath(rel);
     if (!file || file.split('/').includes('.git')) throw new NotFoundError('wiki file not found');
     const remote = scope === 'project' ? await this.remoteWikiSnapshot(token, id, false, selector) : undefined;
@@ -10113,16 +10132,16 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     } finally { await remote?.release(); }
   }
 
-  async searchWikiResolved(token: string, scope: WikiScope, id: string, query: string,
-    selector: { taskId?: string; branch?: string } = {}) {
+  async searchWikiResolved(token: string, scope: WikiScope, id: string, query: string, asked: WikiSelector = {}) {
+    const { selector } = await this.openWikiSelector(token, scope, id, asked, false);
     const remote = scope === 'project' ? await this.remoteWikiSnapshot(token, id, false, selector) : undefined;
     if (!remote) return (await this.searchWiki(token, scope, id, query, selector));
     try { return { scope, id, query, hits: searchWiki(remote.root, query) }; }
     finally { await remote.release(); }
   }
 
-  async suggestWikiResolved(token: string, scope: WikiScope, id: string, query: string,
-    selector: { taskId?: string; branch?: string } = {}) {
+  async suggestWikiResolved(token: string, scope: WikiScope, id: string, query: string, asked: WikiSelector = {}) {
+    const { selector } = await this.openWikiSelector(token, scope, id, asked, false);
     const remote = scope === 'project' ? await this.remoteWikiSnapshot(token, id, false, selector) : undefined;
     if (!remote) return (await this.suggestWiki(token, scope, id, query, selector));
     try { return { scope, id, query, suggestions: suggestWiki(remote.root, query) }; }
@@ -10131,7 +10150,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
 
   async saveWikiPageResolved(token: string, scope: WikiScope, id: string,
     args: { path: string; content: string; kind?: 'skill' | 'memory'; create?: boolean; prevPath?: string },
-    selector: { taskId?: string; branch?: string } = {}) {
+    asked: WikiSelector = {}) {
+    const { selector } = await this.openWikiSelector(token, scope, id, asked, true);
     const remote = scope === 'project' ? await this.remoteWikiSnapshot(token, id, true, selector) : undefined;
     if (!remote) {
       if (scope === 'organization') return this.inOrganizationWiki(token, id, () => this.saveWikiPage(token, scope, id, args, selector));
@@ -10156,7 +10176,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
   }
 
   async deleteWikiPageResolved(token: string, scope: WikiScope, id: string, rel: string,
-    selector: { taskId?: string; branch?: string; recursive?: boolean } = {}) {
+    asked: WikiSelector & { recursive?: boolean } = {}) {
+    const { selector } = await this.openWikiSelector(token, scope, id, asked, true);
     const remote = scope === 'project' ? await this.remoteWikiSnapshot(token, id, true, selector) : undefined;
     if (!remote) {
       if (scope === 'organization') return this.inOrganizationWiki(token, id, () => this.deleteWikiPage(token, scope, id, rel, selector));
