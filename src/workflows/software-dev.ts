@@ -5291,6 +5291,10 @@ Inspect the complete current diff and specifically compare its delta from the re
         pauseWait = { ...interruptedPause.wait, minutes: left / (input.waitMinuteMs ?? 60_000) };
       interruptedPause = undefined;
     }
+    // An ask without a deadline waits until answered, but a permanent
+    // co-ordinator is woken within its interval whatever it waits for.
+    if (pauseWait && pauseWait.minutes === undefined && permanentCoordinator)
+      pauseWait = { ...pauseWait, minutes: permanentCoordinator.wakeHours * 60 };
     // The agent asked to be resumed later (`pause`): park here and resume it with
     // the outcome. A message, a child's event, or a cancellation ends it early.
     if (pauseWait && patched('agent-wait-v1')) {
