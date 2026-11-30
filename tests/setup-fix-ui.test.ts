@@ -16,17 +16,18 @@ describe('what a person does about a task that cannot start', () => {
     const gaps = await ui.run<any[]>(`readinessGaps({ agents: [{ provider: 'claude', ready: false }, { provider: 'claude', model: 'x', ready: false },
       { provider: 'codex', ready: true }], compute: { ready: false } })`);
     expect(gaps.map((gap) => [gap.label, gap.href])).toEqual([
-      ['Add a Claude account', '/org/settings#settings-agents'], ['Connect a computer', '/org/settings#settings-computers']]);
+      ['Add a Claude account', '/org/settings?add=claude#account-add'], ['Connect a computer', '/org/settings#settings-computers']]);
     // OpenCode runs on its model's vendor: an OpenRouter key, not an "OpenCode account"; one that is
     // only switched off says where to switch it on.
     await ui.run(`S.projects = [{ id: 'p', name: 'Web', slug: 'web', organizationId: 'o' }]`);
     const vendor = await ui.run<any[]>(`readinessGaps({ agents: [
       { provider: 'opencode', model: 'openrouter/google/gemini-4-argon', ready: false, need: { provider: 'openrouter', off: 'project' } },
       { provider: 'opencode', model: 'openai/gpt-6', ready: false, need: { provider: 'openai' } },
-      { provider: 'opencode', model: 'xai/grok-5', ready: false, need: { provider: 'xai', off: 'organization' } }], compute: { ready: true } }, 'p')`);
+      { provider: 'opencode', model: 'xai/grok-5', ready: false, need: { provider: 'xai', off: 'organization' } },
+      { provider: 'opencode', model: 'github-copilot/gpt-5.5', ready: false, need: { provider: 'github-copilot' } }], compute: { ready: true } }, 'p')`);
     expect(vendor.map((gap) => [gap.label, gap.href])).toEqual([
-      ['Turn on OpenRouter', '/org/web/settings#project-agents'], ['Add an OpenAI account', '/org/settings#settings-agents'],
-      ['Turn on xAI', '/org/settings#settings-agents']]);
+      ['Turn on OpenRouter', '/org/web/settings#project-agents'], ['Add an OpenAI account', '/org/settings?add=openai#account-add'],
+      ['Turn on xAI', '/org/settings#settings-agents'], ['Add a GitHub Copilot account', '/org/settings?add=github-copilot#account-add']]);
     // tavya's computers out of credits: more credits on the plan, or one's own account; the reason is one hover away.
     const credit = await ui.run<any[]>(`readinessGaps({ agents: [], compute: { ready: false, need: 'credit', outOfCredit: 'Out of credits: spent.' } })`);
     expect(credit.map((gap) => [gap.label, gap.href, gap.tip])).toEqual([
@@ -296,6 +297,16 @@ describe('what a person does about a task that cannot start', () => {
       document.getElementById('main').innerHTML = agentAccountsCard(); applyAddAccountHint()`);
     expect(await ui.run(`[document.getElementById('login-provider').value, document.activeElement.id, location.search, location.hash]`))
       .toEqual(['claude', 'login-name', '', '#account-add']);
+    // A subscription OpenCode signs in to is one more choice in the same list;
+    // SuperGrok only where its Early-access flag is on.
+    await ui.run(`history.replaceState(null, '', '/org/settings?add=github-copilot#account-add');
+      document.getElementById('main').innerHTML = agentAccountsCard(); applyAddAccountHint()`);
+    expect(await ui.run(`[...document.querySelectorAll('#login-provider option')].map((o) => o.textContent)`))
+      .toEqual(['Claude Code', 'Codex', 'GitHub Copilot']);
+    expect(await ui.run(`document.getElementById('login-provider').value`)).toBe('github-copilot');
+    await ui.run(`S.organizations[0].features = ['supergrok-login']; document.getElementById('main').innerHTML = agentAccountsCard()`);
+    expect(await ui.run(`[...document.querySelectorAll('#login-provider option')].map((o) => o.value)`))
+      .toEqual(['claude', 'codex', 'github-copilot', 'xai']);
     await ui.run(`history.replaceState(null, '', '/org/settings?add=openrouter#account-add');
       document.getElementById('main').innerHTML = agentAccountsCard(); applyAddAccountHint()`);
     expect(await ui.run(`[document.getElementById('acct-provider').value, document.activeElement.id]`)).toEqual(['openrouter', 'acct-name']);

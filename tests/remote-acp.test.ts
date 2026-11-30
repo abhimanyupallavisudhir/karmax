@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { PassThrough } from 'node:stream';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AcpAdapter } from '../src/agent/acp.js';
 import { remoteControlBridge, type ControlFrame } from '../src/agent/control-bridge.js';
 import { hostAcpSessionFile, multiplexAcpChannel, validAcpExport } from '../src/agent/remote-acp.js';
@@ -13,7 +13,7 @@ import { OPENCODE_PACKAGE, OPENCODE_VERSION } from '../src/agent/acp-packages.js
 import { OPENCODE_REMOTE_REFRESH_SENTINEL, isControlPlaneAuth, prewarmRemoteAgentHome, remoteAgentCommand, remoteAgentEnv,
   remoteAuthProjection } from '../src/agent/remote-process.js';
 import { PINNED_REMOTE_NODE_VERSION } from '../src/agent/remote-node.js';
-import { ProviderStreamError, SandboxProviderFailure } from '../src/agent/limits.js';
+import { ProviderOutage, ProviderStreamError, SandboxProviderFailure } from '../src/agent/limits.js';
 import type { World, WorldPty } from '../src/world/types.js';
 import { linkHostNodeRuntime, offlineNpmRegistry } from './helpers/offline-npm.js';
 
@@ -76,6 +76,8 @@ function mcp(server) {
 readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   const msg = JSON.parse(line);
   if (msg.method === 'initialize') {
+    const authFile = path.join(process.env.XDG_DATA_HOME || '/nonexistent', 'opencode', 'auth.json');
+    if (fs.existsSync(authFile)) record({ auth: JSON.parse(fs.readFileSync(authFile, 'utf8')) });
     record({ initialize: msg.params.clientCapabilities, env: { XDG_DATA_HOME: process.env.XDG_DATA_HOME,
       XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, KARMAX_TOKEN: process.env.KARMAX_TOKEN,
       MODEL_KEY: process.env.ANTHROPIC_API_KEY, DATABASE_URL: process.env.DATABASE_URL } });
@@ -110,6 +112,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   } else if (msg.method === 'session/prompt') {
     const id = msg.params.sessionId;
     const text = msg.params.prompt.filter((b) => b.type === 'text').map((b) => b.text).join('');
+    if (text.includes('STUB_LAPSE')) { setTimeout(() => send({ id: msg.id, error: { code: -32603, message: 'xAI token refresh failed (400): invalid_grant' } }), 1500); return; }
     if (text.includes('STUB_QUOTA')) { send({ id: msg.id, error: { code: -32603, message: 'Internal error: You have reached your specified workspace API usage limits.' } }); return; }
     const session = load(id);
     session.messages.push({ role: 'user', text: text.slice(0, 200) }, { role: 'assistant', text: 'done' });
@@ -230,16 +233,17 @@ describe('remote OpenCode (ACP in a cloud sandbox)', () => {
   }
 
   async function turn(world: World, opts: { session?: string; fork?: boolean; text?: string; systemPrompt?: string;
-    secretEnv?: Record<string, string>; reviews?: any[]; activities?: any[]; provider?: 'opencode' | 'kimi' } = {}) {
+    secretEnv?: Record<string, string>; reviews?: any[]; activities?: any[]; provider?: 'opencode' | 'kimi';
+    model?: string; resolvedAuth?: Record<string, unknown> } = {}) {
     const output: string[] = [];
     let session: string | undefined;
     const result = await new AcpAdapter(opts.provider ?? 'opencode').runTurn({
-      profile: { id: 'p', name: 'Agent', provider: opts.provider ?? 'opencode', model: 'anthropic/claude-haiku-4-5', role: 'do' },
+      profile: { id: 'p', name: 'Agent', provider: opts.provider ?? 'opencode', model: opts.model ?? 'anthropic/claude-haiku-4-5', role: 'do' },
       world,
       messages: [{ id: 'm1', role: 'user', text: opts.text ?? 'make it work', ts: 0 }],
       systemPrompt: opts.systemPrompt ?? 'Work carefully.',
       role: 'do',
-      resolvedAuth: { apiKey: 'sk-ant-test-key' },
+      resolvedAuth: opts.resolvedAuth ?? { apiKey: 'sk-ant-test-key' },
       extraEnv: { KARMAX_TOKEN: 'scoped-token' },
       ...(opts.secretEnv ? { secretEnv: opts.secretEnv } : {}),
       agentMcp: [{ name: 'chrome-devtools', command: '/sandbox/node', args: ['/sandbox/chrome-cdp-launcher.mjs'], env: { KARMAX_CDP_PORT: '9222' } }],
@@ -253,6 +257,45 @@ describe('remote OpenCode (ACP in a cloud sandbox)', () => {
     } as any);
     return { result, output, session: session! };
   }
+
+  it('runs a SuperGrok login: renewed on the host before the turn, the sandbox given only the access token', async () => {
+    setup();
+    const world = sandbox('supergrok');
+    const login = path.join(dir, 'config-homes', 'opencode-grok');
+    fs.mkdirSync(path.join(login, 'data', 'opencode'), { recursive: true });
+    const hostAuth = () => JSON.parse(fs.readFileSync(path.join(login, 'data', 'opencode', 'auth.json'), 'utf8'));
+    fs.writeFileSync(path.join(login, 'data', 'opencode', 'auth.json'),
+      JSON.stringify({ xai: { type: 'oauth', refresh: 'r0', access: 'a0', expires: Date.now() + 60_000 } }));
+    let lifetime = 3600;
+    const renewals: string[] = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      expect(url).toBe('https://auth.x.ai/oauth2/token');
+      const refresh = new URLSearchParams(String(init.body)).get('refresh_token')!;
+      renewals.push(refresh);
+      return new Response(JSON.stringify({ access_token: `a${renewals.length}`, refresh_token: `r${renewals.length}`, expires_in: lifetime }));
+    });
+    try {
+      const activities: any[] = [];
+      const { result } = await turn(world, { model: 'xai/grok-4.7', resolvedAuth: { configHome: login }, activities });
+      expect(result.termination).toEqual({ kind: 'success', status: 'end_turn' });
+      expect(renewals).toEqual(['r0']);
+      expect(activities.map((a) => `${a.id}:${a.phase}`)).toEqual(expect.arrayContaining(['opencode-credential-preflight:completed']));
+      // The host keeps the rotated refresh token; the sandbox never sees one.
+      expect(hostAuth().xai).toMatchObject({ access: 'a1', refresh: 'r1' });
+      expect(records(world.handle.root).find((r) => r.auth).auth.xai)
+        .toEqual({ type: 'oauth', access: 'a1', refresh: OPENCODE_REMOTE_REFRESH_SENTINEL, expires: hostAuth().xai.expires });
+
+      // A token that lapses during the turn is no sign-in failure: the turn is
+      // retried (ProviderOutage), and the retry's preflight renews it.
+      lifetime = 1;
+      fs.writeFileSync(path.join(login, 'data', 'opencode', 'auth.json'),
+        JSON.stringify({ xai: { ...hostAuth().xai, expires: Date.now() - 1 } }));
+      const lapsed = await turn(world, { model: 'xai/grok-4.7', resolvedAuth: { configHome: login }, text: 'STUB_LAPSE' }).catch((error) => error);
+      expect(lapsed).toBeInstanceOf(ProviderOutage);
+      expect(lapsed.message).toMatch(/sign-in lapsed during the turn/);
+      expect(renewals).toEqual(['r0', 'r1']);
+    } finally { vi.unstubAllGlobals(); }
+  });
 
   it('runs a turn in the sandbox: relay, a control tool round trip, a 128 KiB+ prompt, and the session kept on the host', async () => {
     setup();
@@ -413,6 +456,16 @@ describe('remote OpenCode pieces', () => {
       anthropic: { type: 'oauth', refresh: OPENCODE_REMOTE_REFRESH_SENTINEL, access: 'access-token', expires: 1 },
       openrouter: { type: 'api', key: 'sk-or' },
     });
+  });
+
+  it('gives a sandbox GitHub Copilot\'s sign-in whole: its `refresh` is the bearer token OpenCode calls Copilot with', () => {
+    const copilot = { type: 'oauth', refresh: 'gho_github-token', access: 'gho_github-token', expires: 0 };
+    const projected = JSON.parse(remoteAuthProjection('opencode', 'data/opencode/auth.json', Buffer.from(JSON.stringify({
+      'github-copilot': copilot,
+      xai: { type: 'oauth', refresh: 'xai-refresh', access: 'xai-access', expires: 2 },
+    }))).toString());
+    expect(projected['github-copilot']).toEqual(copilot);
+    expect(projected.xai).toEqual({ type: 'oauth', refresh: OPENCODE_REMOTE_REFRESH_SENTINEL, access: 'xai-access', expires: 2 });
   });
 
   it('demultiplexes control frames from ACP lines however the PTY splits them, and writes frames between lines', async () => {

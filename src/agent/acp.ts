@@ -44,7 +44,8 @@ import type { AdapterTurn, AgentAdapter, PlatformToolContext, TurnInput } from '
 import { runChatCompletionsTurn } from './computerless.js';
 import { ClaudeAdapter } from './claude.js';
 import { BRAND } from '../domain/brand.js';
-import { ProviderStreamError, SandboxProviderFailure } from './limits.js';
+import { ProviderOutage, ProviderStreamError, SandboxProviderFailure } from './limits.js';
+import { ensureOpenCodeLoginFresh, OPENCODE_SANDBOX_REFRESH_MARGIN_MS, openCodeRefresher, staleOpenCodeEntries } from './opencode-logins.js';
 
 interface HarnessSpec {
   command: string;
@@ -347,6 +348,25 @@ function textOf(block: ContentBlock): string {
   return block.type === 'text' ? block.text : '';
 }
 
+/** Renew an OpenCode login's lapsing subscription tokens before a remote turn,
+ * telling the conversation (as Codex's preflight does). A renewal that fails
+ * fails the turn with the provider's answer: a revoked sign-in is a person's
+ * to redo, a provider error is retried. */
+async function renewOpenCodeLogin(configHome: string, ctx: PlatformToolContext): Promise<void> {
+  let started = false;
+  try {
+    const renewed = await ensureOpenCodeLoginFresh({ configHome, onRefresh: () => {
+      started = true;
+      ctx.emitActivity({ id: 'opencode-credential-preflight', kind: 'status', phase: 'started', title: 'Renewing the subscription sign-in' });
+    } });
+    if (renewed.length) ctx.emitActivity({ id: 'opencode-credential-preflight', kind: 'status', phase: 'completed', title: 'Subscription sign-in renewed' });
+  } catch (error) {
+    if (started) ctx.emitActivity({ id: 'opencode-credential-preflight', kind: 'status', phase: 'failed', title: 'Could not renew the subscription sign-in',
+      ...(activityDetail(error instanceof Error ? error.message : error) ? { detail: activityDetail(error instanceof Error ? error.message : error) } : {}) });
+    throw error;
+  }
+}
+
 /**
  * Generic ACP adapter. OpenCode is currently admitted; dormant Kimi Code and
  * Grok Build branches remain replay/backward-compatible while registry
@@ -411,6 +431,9 @@ export class AcpAdapter implements AgentAdapter {
       if (remote) {
         // A login's home seeds the sandbox; an API-key turn uses the shared one.
         const localHome = input.resolvedAuth?.apiKey ? undefined : input.resolvedAuth?.configHome;
+        // The sandbox gets the login's access tokens only: renew any about to
+        // lapse here, under the login's lease (opencode-logins.ts).
+        if (localHome && this.provider === 'opencode') await renewOpenCodeLogin(localHome, ctx);
         remoteTurn = await prepareRemoteAcpTurn(runtimeWorld, { provider: this.provider, localHome, session: input.session,
           systemPrompt: input.systemPrompt });
         systemPrompt = `{file:${remoteTurn.promptFile}}`;
@@ -830,6 +853,14 @@ export class AcpAdapter implements AgentAdapter {
       const detail = stderr.trim();
       const message = error instanceof Error ? error.message : String(error);
       if (error instanceof ProviderStreamError) {
+        // The sandbox's subscription token lapsed mid-turn (it holds no refresh
+        // token): not the login's fault, so retry; the retry's preflight renews
+        // it on the host and the session continues (opencode-logins.ts).
+        const loginHome = remote && this.provider === 'opencode' && !input.resolvedAuth?.apiKey ? input.resolvedAuth?.configHome : undefined;
+        if (loginHome && staleOpenCodeEntries(loginHome, Date.now(), OPENCODE_SANDBOX_REFRESH_MARGIN_MS)
+          .some((vendor) => !!openCodeRefresher(vendor)))
+          throw new ProviderOutage(`${this.provider} ACP turn stopped: its subscription sign-in lapsed during the turn (${message}); `
+            + `${BRAND} renews it and continues`, { cause: error });
         const failure = new ProviderStreamError(`${this.provider} ACP turn failed: ${message}`);
         // A sandbox controls the bytes of that answer: it may end this turn,
         // but only a host-side check may change a shared credential (AD-7).

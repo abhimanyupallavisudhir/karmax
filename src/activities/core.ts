@@ -59,6 +59,7 @@ import {
   credentialServesProfile,
   credentialProvider,
   MODEL_PROVIDERS,
+  openCodeSubscription,
   modelProviderFromModel,
 } from '../agent/provider-registry.js';
 import { AgentAdapter, type TurnResult, type AdapterTurn, type TurnInput } from '../agent/types.js';
@@ -2971,7 +2972,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       let missingNamespace = args.provider;
       const openCodePrefix = profile?.provider === 'opencode' ? modelProviderFromModel(profile.model) : undefined;
       const recognizedOpenCodePrefix = !!openCodePrefix && (
-        (MODEL_PROVIDERS as readonly string[]).includes(openCodePrefix)
+        (MODEL_PROVIDERS as readonly string[]).includes(openCodePrefix) || !!openCodeSubscription(openCodePrefix)
         || all.some((candidate) =>
           candidate.kind === 'key' && credentialAliases(openCodePrefix).includes(candidate.provider),
         )

@@ -55,6 +55,47 @@ Primary references:
 - ForgeCode providers: <https://forgecode.dev/docs/custom-providers/>
 - Antigravity surfaces/SDK: <https://www.antigravity.google/docs/home>
 
+## Re-evaluation, November 30, 2026 (task #1096)
+
+The July reasons were rechecked against primary sources read on 2026-11-30
+(each harness installed and sent a live ACP `initialize`). Rules: never pool,
+share or resell a plan, nor route one person's plan to another; a vendor's own
+login in its own or its partner's unmodified CLI is clear; tavya keeping and
+renewing a plan's tokens, or terms silent on hosted use, is the owner's call; a
+harness that brings no subscription or model tavya cannot already reach is not
+added.
+
+| Candidate | Verdict | Why (source) |
+| --- | --- | --- |
+| **GitHub Copilot** (Pro/Pro+/Business/Enterprise) through OpenCode | **Added** | GitHub supports it "through a formal partnership" ([changelog 2026-01-16](https://github.blog/changelog/2026-01-16-github-copilot-now-supports-opencode/)). The sign-in is a non-expiring GitHub token (`refresh` = `access`, `expires: 0`) that OpenCode sends as the bearer: nothing to renew, and a sandbox gets it as is. |
+| **SuperGrok / X Premium** through OpenCode | **Built, off** (Early-access flag `supergrok-login`) | xAI: "Use your SuperGrok or X Premium subscription inside OpenCode" ([x.ai 2026-05-21](https://x.ai/news/grok-opencode)). Its refresh tokens are single-use and access tokens last an hour, so tavya must keep and renew them on its host: the grey part. xAI's terms: "You may not share your account credentials or make your account available to anyone else" ([ToS 2026-10-27](https://x.ai/legal/terms-of-service)); the AUP bars "Accessing the Services through unauthorized automated or non-human means" ([AUP 2026-08-14](https://x.ai/legal/acceptable-use-policy)). Owner decision pending. |
+| ChatGPT Plus/Pro through OpenCode | **No** | The same plan and models as tavya's native Codex sign-in (Codex's own OAuth client, `app_EMoamEEZ73f0CkXaXp7hrann`); a second refresher of one single-use token family; OpenAI asks hosted apps to join the Sign in with ChatGPT waitlist ([cookbook](https://developers.openai.com/cookbook/articles/sign-in-with-chatgpt)). |
+| Claude Pro/Max through OpenCode | **No** | Removed from OpenCode since 1.3.0; Anthropic does not permit third-party harnesses on plan credentials ([legal](https://code.claude.com/docs/en/legal-and-compliance)). |
+| OpenCode Zen / Go | **Owner decision** | API keys, no renewal. Terms: "only … for your own internal use" and no making "any account, API key, credentials … available to any third party" without written approval ([ToS 2026-11-25](https://opencode.ai/legal/terms-of-service)); tavya's vault holding the key may be that. |
+| GitLab Duo through OpenCode | Wait | "Experimental" in OpenCode; each refresh invalidates both tokens (2 h access). |
+| Gemini CLI + Google AI Pro/Ultra or free | **No** | Google stopped serving them in Gemini CLI on 2026-06-18 ([transition](https://developers.googleblog.com/an-important-update-transitioning-gemini-cli-to-antigravity-cli/)). |
+| Gemini CLI + Code Assist Standard/Enterprise | **Owner decision** | Works (Google's own client, `oauth_creds.json`, `GEMINI_CLI_HOME`), but "using third-party software … to harvest or piggyback on Gemini CLI's OAuth" is banned ([FAQ](https://github.com/google-gemini/gemini-cli/blob/main/docs/resources/faq.md)) and tavya would keep the token. |
+| Gemini CLI + API key / Vertex | **No** | Same models as OpenCode on a Google key, and its README now says "Not optimized for Gemini 4+" (0.71.1); Gemini 4 is current. ACP has `session/load` but no resume or fork. |
+| Antigravity CLI (`agy acp`) + Pro/Ultra or free | **Owner decision, leaning no** | Not IDE-only: a Go CLI with ACP (load/resume/list/close). Its terms forbid "using the Service in connection with products not provided by us" ([terms §6](https://antigravity.google/terms)); credentials live only in the OS keyring; MCP over HTTP only with `--process-per-session`; not on npm. |
+| Antigravity + API key / Google Cloud | Wait | Governed by the administrator's Google Cloud terms, but brings nothing a Google key on OpenCode does not. |
+| Grok Build (`@xai-official/grok`, `grok agent stdio`) | Wait | ACP with load/resume/list (fork not advertised), MCP, images. With a key it duplicates OpenCode on an xAI key; its plan sign-in is the same grey question as SuperGrok above, which OpenCode already covers. |
+| Kimi Code (`@moonshot-ai/kimi-code` 2.8) | **No** | The July blocker (no fork) is gone, but "Kimi Code subscriptions are for personal interactive use only" ([guidelines](https://www.kimi.com/en/help/kimi-code/community-guidelines)); its keys already run in OpenCode. |
+| Qwen Code (`@qwen-code/qwen-code` 0.29) | **No** | Free OAuth ended 2026-04-15; the chat-plan ToS bans bots; the Coding Plan prohibits "non-interactive batch call scenarios" ([Alibaba Cloud](https://www.alibabacloud.com/help/en/model-studio/coding-plan)). Keys run in OpenCode. |
+| GitHub Copilot CLI (`copilot --acp`, preview) | Wait | GitHub's own agent, but the same Copilot plan as OpenCode above; ACP is a public preview. |
+| Cursor CLI (`agent acp`) | Wait | A new plan and models (Composer); ACP is undocumented in `--help`; MCP over ACP unverified. Next candidate, with `CURSOR_API_KEY`, once a key exists for a live check. |
+| Kiro CLI, Factory Droid, Cline CLI | Wait / no | Kiro untested; Droid and Cline bring no new plan or model (ClinePass aside). |
+| Goose, Amp | No | Goose only wraps the Claude, ChatGPT and Gemini sign-ins; Amp has no ACP and allows "at most one human" per account. |
+
+What changed in the code: OpenCode's subscriptions sign in on the host with
+the pinned binary (`opencode-<os>-<arch>` optional dependencies; a Copilot
+sign-in's GitHub.com question is answered), are renewed there under the login's
+refresh lease before each remote turn (`src/agent/opencode-logins.ts`), and
+reach a sandbox as access tokens only, except Copilot's bearer token. A token
+that lapses mid-turn retries the turn. Settings → Agents lists them as
+subscriptions (GitHub Copilot, SuperGrok), named `copilot:<name>` /
+`supergrok:<name>`; a task on `github-copilot/<model>` without one says "Add a
+GitHub Copilot account".
+
 ACP's core v1 surface is stable, while the `session/fork` RFD is still formally
 marked Draft. OpenCode nevertheless ships official fork support (added in
 v1.1.30), and the official ACP SDK exposes the negotiated method. Karmax treats
@@ -91,15 +132,10 @@ ACP harness together.
 ## Credentials and Kimi
 
 The Accounts UI supports isolated subscription homes for Claude, Codex, and
-OpenCode. OpenCode subscription login is deliberately limited to auth flows its
-official CLI can select non-interactively with the documented
-`auth login --provider … --method …` interface. The UI currently offers xAI's
-SuperGrok/Grok-or-X-Premium OAuth flows. ChatGPT subscriptions continue through
-Karmax's native Codex login: OpenCode's current source and provider guide
-disagree on that auth method's exact label, so Karmax does not hard-code it.
-GitHub Copilot's flow asks an additional interactive deployment question, so it
-is not exposed until OpenCode offers a stable non-interactive answer for that
-prompt.
+the subscriptions OpenCode signs in to (`OPENCODE_SUBSCRIPTIONS`: GitHub
+Copilot, and SuperGrok behind its flag; see the re-evaluation above), each run
+with the documented `auth login --provider … --method …`. ChatGPT subscriptions
+continue through Karmax's native Codex login.
 API-key namespaces include Kimi, xAI, Google, OpenAI,
 Anthropic, Moonshot AI, OpenRouter, Groq, Mistral, and DeepSeek.
 
