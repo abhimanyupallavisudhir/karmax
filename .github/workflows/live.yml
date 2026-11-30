@@ -56,6 +56,7 @@ jobs:
           LIVE_E2B_API_KEY: ${{ secrets.LIVE_E2B_API_KEY }}
           LIVE_DAYTONA_API_KEY: ${{ secrets.LIVE_DAYTONA_API_KEY }}
           LIVE_OPENCODE_ANTHROPIC_API_KEY: ${{ secrets.LIVE_OPENCODE_ANTHROPIC_API_KEY }}
+          LIVE_COPILOT_TOKEN: ${{ secrets.LIVE_COPILOT_TOKEN }}
           LIVE_FLY_API_TOKEN: ${{ secrets.LIVE_FLY_API_TOKEN }}
           LIVE_HETZNER_API_TOKEN: ${{ secrets.LIVE_HETZNER_API_TOKEN }}
           LIVE_VM_OPENAI_API_KEY: ${{ secrets.LIVE_VM_OPENAI_API_KEY }}
@@ -217,13 +218,16 @@ jobs:
       - uses: ./.github/actions/install
       - uses: ./.github/actions/temporal-cli
       # The snapshot build stays behind its own KARMAX_DAYTONA_LIVE_BUILD switch.
-      - run: npx vitest run tests/daytona-live.test.ts tests/daytona-limits-live.test.ts tests/daytona-environment-live.test.ts tests/daytona-workflow-live.test.ts tests/remote-acp-live.test.ts tests/remote-acp-workflow-live.test.ts
+      - run: npx vitest run tests/daytona-live.test.ts tests/daytona-limits-live.test.ts tests/daytona-environment-live.test.ts tests/daytona-workflow-live.test.ts tests/remote-acp-live.test.ts tests/remote-acp-workflow-live.test.ts tests/opencode-subscription-live.test.ts
         env:
           KARMAX_RUN_LIVE: '1'
           DAYTONA_API_KEY: ${{ secrets.LIVE_DAYTONA_API_KEY }}
           # OpenCode's model key, its own secret like every suite's; without it
           # the OpenCode suites skip (their E2B half runs only by hand).
           ANTHROPIC_API_KEY: ${{ secrets.LIVE_OPENCODE_ANTHROPIC_API_KEY }}
+          # A GitHub Copilot sign-in's token (it never rotates); without it the
+          # subscription suite skips. SuperGrok's single-use login runs only by hand.
+          KARMAX_LIVE_COPILOT_TOKEN: ${{ secrets.LIVE_COPILOT_TOKEN }}
 
   vm:
     name: Fly.io and Hetzner VM worlds
