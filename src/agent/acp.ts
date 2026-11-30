@@ -34,6 +34,8 @@ import {
 import { karmaxHome } from '../config/paths.js';
 import { ensureAntigravityCli, localProviderCli } from './provider-cli.js';
 import { ensureKimiLoginFresh, staleKimiTokens } from './kimi-logins.js';
+import { fileSessions } from './acp-harnesses.js';
+import { withTimeout } from '../util/timeout.js';
 import { messagesToDeliver, conversationToPromptText } from './history.js';
 import { collectAcpImageBlocks } from './images.js';
 import { activityDetail, toolActivityDetail } from './activity.js';
@@ -926,6 +928,12 @@ export class AcpAdapter implements AgentAdapter {
         } finally {
           (await roundEnd?.(ctx.signal?.aborted || result?.stopReason === 'cancelled' ? 'cancelled' : result?.stopReason === 'end_turn' ? 'ok' : 'failed'));
           if (followPoll) clearInterval(followPoll);
+          // A harness that keeps its session as files of its own writes them
+          // as it goes: closing the session lets it finish before it is
+          // stopped, so the export is the whole turn (Kimi Code 2.8.1 lost a
+          // turn's ending to a stop otherwise).
+          if (capabilities.sessionCapabilities?.close && fileSessions(this.provider) && !ctx.signal?.aborted)
+            await withTimeout(agent.request(methods.agent.session.close, { sessionId }), 15_000).catch(() => undefined);
         }
         // The SDK dispatches notifications independently from request responses.
         // Let already-buffered updates ahead of the terminal response finish their

@@ -3,19 +3,19 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AcpAdapter } from '../src/agent/acp.js';
 import { remoteControlBridge, type ControlFrame } from '../src/agent/control-bridge.js';
 import { hostAcpSessionFile, multiplexAcpChannel, validAcpExport } from '../src/agent/remote-acp.js';
-import { OPENCODE_PACKAGE, OPENCODE_VERSION } from '../src/agent/acp-packages.js';
+import { ANTIGRAVITY_VERSION, KIMI_CODE_PACKAGE, OPENCODE_PACKAGE, OPENCODE_VERSION } from '../src/agent/acp-packages.js';
 import { OPENCODE_REMOTE_REFRESH_SENTINEL, isControlPlaneAuth, prewarmRemoteAgentHome, remoteAgentCommand, remoteAgentEnv,
   remoteAuthProjection } from '../src/agent/remote-process.js';
 import { PINNED_REMOTE_NODE_VERSION } from '../src/agent/remote-node.js';
 import { ProviderOutage, ProviderStreamError, SandboxProviderFailure } from '../src/agent/limits.js';
-import type { World, WorldPty } from '../src/world/types.js';
-import { linkHostNodeRuntime, offlineNpmRegistry } from './helpers/offline-npm.js';
+import type { World } from '../src/world/types.js';
+import { offlineNpmRegistry } from './helpers/offline-npm.js';
+import { sandboxWorld } from './helpers/sandbox-world.js';
 
 /**
  * Remote OpenCode end to end, without a cloud: a world shaped like an E2B
@@ -138,61 +138,6 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   } else if (msg.id !== undefined) send({ id: msg.id, result: {} });
 });
 `;
-
-/** A world shaped like an E2B sandbox whose sandbox is `root` on this host. */
-function sandboxWorld(root: string): World & { ptys: number; bootstraps: string[] } {
-  linkHostNodeRuntime(root);
-  const live = new Set<ChildProcess>();
-  const world: World & { ptys: number; bootstraps: string[] } = {
-    ptys: 0,
-    bootstraps: [],
-    handle: { version: 2, kind: 'e2b', provider: 'e2b', sealedProviderRef: 'sealed', id: 'task', root, branch: 'task', base: 'main' } as any,
-    async exec(command, args, opts = {}) {
-      // The runtime bootstrap: answered, never run on this machine.
-      if (command === 'bash' && args[0] === '-lc' && args[1]?.includes('KARMAX_WORK_DIRECTORY_READY')) {
-        world.bootstraps.push(args[1]);
-        const home = /mkdir -p '([^']+)' && find/.exec(args[1])?.[1];
-        if (home) fs.mkdirSync(home, { recursive: true, mode: 0o700 });
-        fs.mkdirSync(path.join(root, '.karmax-injection/work-env'), { recursive: true, mode: 0o700 });
-        const digest = /if \[ -r '([^']+\.sha256)' \]/.exec(args[1])?.[1];
-        const marker = digest && fs.existsSync(digest) ? `\nKARMAX_ACP_SESSION ${fs.readFileSync(digest, 'utf8').slice(0, 64)}\n` : '';
-        return { code: 0, stdout: `\nKARMAX_WORK_DIRECTORY_READY\n${marker}`, stderr: '' };
-      }
-      const result = spawnSync(command, args, { cwd: opts.cwd ?? root, env: { ...process.env, ...opts.env },
-        input: opts.input, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-      return { code: result.status ?? 1, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
-    },
-    async readFile(name) { return fs.readFileSync(path.join(root, name), 'utf8'); },
-    async readFileBuffer(name) { return fs.readFileSync(path.join(root, name)); },
-    async writeFile(name, content) { await world.writeFileBuffer!(name, Buffer.from(content)); },
-    async writeFileBuffer(name, content) {
-      if (name.endsWith('memory-guard.sh')) return; // never start a guard on the test machine
-      fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
-      fs.writeFileSync(path.join(root, name), content);
-    },
-    async listFiles() { return []; },
-    async startProcess() { throw new Error('unused'); },
-    async openPty(spec = {}) {
-      world.ptys++;
-      const child = spawn('bash', ['-c', spec.command ?? 'bash'], { cwd: spec.cwd ?? root,
-        env: { ...process.env, ...spec.env }, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
-      live.add(child);
-      child.stdin!.on('error', () => {});
-      const exits = new Set<(code: number | null) => void>();
-      child.on('exit', (code) => { live.delete(child); for (const listener of exits) listener(code); });
-      const pty: WorldPty = {
-        onData(listener) { const on = (chunk: Buffer) => listener(chunk.toString()); child.stdout!.on('data', on); return () => child.stdout!.off('data', on); },
-        onExit(listener) { exits.add(listener); return () => exits.delete(listener); },
-        async write(data) { child.stdin!.write(data); },
-        async resize() {},
-        async close() { try { process.kill(-child.pid!, 'SIGTERM'); } catch { /* gone */ } },
-      };
-      return pty;
-    },
-    async destroy() { for (const child of live) { try { process.kill(-child.pid!, 'SIGKILL'); } catch { /* gone */ } } },
-  };
-  return world;
-}
 
 function records(root: string): any[] {
   const file = path.join(root, '.stub-records.jsonl');
@@ -424,7 +369,7 @@ describe('remote OpenCode (ACP in a cloud sandbox)', () => {
 
   it('refuses ACP harnesses without a remote implementation instead of running them on the host', async () => {
     setup();
-    await expect(turn(sandbox('kimi'), { provider: 'kimi' })).rejects.toThrow(/cannot run in a remote \(cloud sandbox\) world/);
+    await expect(turn(sandbox('grok'), { provider: 'grok' as any })).rejects.toThrow(/cannot run in a remote \(cloud sandbox\) world/);
   });
 });
 
@@ -432,7 +377,10 @@ describe('remote OpenCode pieces', () => {
   it('pins the OpenCode package and keeps the sandbox environment to the allowlist', () => {
     expect(OPENCODE_PACKAGE).toBe(`opencode-ai@${OPENCODE_VERSION}`);
     expect(remoteAgentCommand('opencode', 'opencode', ['acp'])).toEqual({ command: 'npx', args: ['--yes', OPENCODE_PACKAGE, 'acp'] });
-    expect(() => remoteAgentCommand('kimi', 'kimi', ['acp'])).toThrow(/no remote/);
+    expect(remoteAgentCommand('kimi', 'kimi', ['acp'])).toEqual({ command: 'npx', args: ['--yes', KIMI_CODE_PACKAGE, 'acp'] });
+    // Antigravity is not on npm: the launcher installs Google's build (antigravityInstall).
+    expect(remoteAgentCommand('antigravity', 'antigravity', ['acp'])).toEqual({ command: 'release', args: ['--release', `antigravity@${ANTIGRAVITY_VERSION}`, 'acp'] });
+    expect(() => remoteAgentCommand('grok', 'grok', ['agent'])).toThrow(/no remote/);
     const env = remoteAgentEnv('opencode', '/w/.karmax-injection/agent/opencode/api', {
       KARMAX_TOKEN: 't', OPENCODE_CONFIG_CONTENT: '{}', OPENCODE_DISABLE_AUTOUPDATE: '1', ANTHROPIC_API_KEY: 'k',
       OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX: '64000', KARMAX_VAULT_KEY: 'never', XDG_DATA_HOME: '/host/data', DATABASE_URL: 'work-only',

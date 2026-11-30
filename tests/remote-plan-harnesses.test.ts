@@ -1,0 +1,218 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { AcpAdapter } from '../src/agent/acp.js';
+import { hostAcpSessionFile, validAcpExport } from '../src/agent/remote-acp.js';
+import { remoteAcpHomeRelative } from '../src/agent/remote-process.js';
+import { ANTIGRAVITY_VERSION } from '../src/agent/acp-packages.js';
+import { ensureAntigravityCli } from '../src/agent/provider-cli.js';
+import type { World } from '../src/world/types.js';
+import { offlineNpmRegistry } from './helpers/offline-npm.js';
+import { sandboxWorld } from './helpers/sandbox-world.js';
+import { mockGemini, mockKimi, userTexts, type MockService } from './helpers/plan-mocks.js';
+
+/**
+ * Kimi Code and Antigravity in a cloud sandbox, end to end and offline: the
+ * real CLIs (Kimi Code from npm, Antigravity's pinned build from Google), run
+ * by tavya's real launcher, relay and control MCP child in a world shaped like
+ * an E2B sandbox, against local stand-ins for the vendors' services. Only the
+ * runtime bootstrap is answered (sandbox-world.ts).
+ */
+
+offlineNpmRegistry();
+const require = createRequire(import.meta.url);
+const KIMI_MAIN = path.join(path.dirname(require.resolve('@moonshot-ai/kimi-code/package.json')), 'dist', 'main.mjs');
+
+let dir: string;
+const worlds: World[] = [];
+const saved = { ...process.env };
+
+afterEach(async () => {
+  for (const world of worlds.splice(0)) await world.destroy();
+  for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+  Object.assign(process.env, saved);
+  if (dir) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function setup() {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-plan-harness-'));
+  process.env.KARMAX_HOME = path.join(dir, 'karmax-home');
+}
+
+function sandbox(name: string) {
+  const root = path.join(dir, name);
+  fs.mkdirSync(root, { recursive: true });
+  const world = sandboxWorld(root);
+  worlds.push(world);
+  return world;
+}
+
+async function turn(world: World, provider: 'kimi' | 'antigravity', opts: { session?: string; fork?: boolean; text?: string;
+  model?: string; resolvedAuth: Record<string, unknown>; reviews?: any[]; activities?: any[] }) {
+  let session: string | undefined;
+  const result = await new AcpAdapter(provider).runTurn({
+    profile: { id: 'p', name: 'Agent', provider, model: opts.model, role: 'do' },
+    world,
+    messages: [{ id: 'm1', role: 'user', text: opts.text ?? 'make it work', ts: 0 }],
+    systemPrompt: 'Work carefully.',
+    role: 'do',
+    resolvedAuth: opts.resolvedAuth,
+    extraEnv: { KARMAX_TOKEN: 'scoped-token' },
+    ...(opts.session ? { session: opts.session } : {}),
+    ...(opts.fork ? { fork: true } : {}),
+  } as any, {
+    emit() {},
+    emitActivity(activity: any) { opts.activities?.push(activity); },
+    onSession(id: string) { session = id; },
+    createReviewInfo(info: any) { opts.reviews?.push(info); },
+  } as any);
+  return { result, session: session! };
+}
+
+describe('remote Kimi Code (the Kimi Code plan’s own CLI)', () => {
+  let kimi: MockService;
+  beforeAll(async () => { kimi = await mockKimi(); });
+  afterAll(async () => { await kimi.close(); });
+
+  /** A Kimi Code login, signed in by Kimi Code itself against the stand-in. */
+  async function signIn(home: string) {
+    // Async: the stand-in answers from this process.
+    const signed = await new Promise<{ status: number | null; output: string }>((resolve) => {
+      const child = spawn(process.execPath, [KIMI_MAIN, 'login'], { env: { ...process.env, KIMI_CODE_HOME: home,
+        KIMI_CODE_OAUTH_HOST: kimi.url, KIMI_CODE_BASE_URL: `${kimi.url}/coding/v1`, KIMI_CODE_NO_AUTO_UPDATE: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let output = '';
+      child.stdout.on('data', (chunk) => { output += chunk; });
+      child.stderr.on('data', (chunk) => { output += chunk; });
+      child.on('exit', (status) => resolve({ status, output }));
+    });
+    expect(signed.status, signed.output).toBe(0);
+    const [name] = fs.readdirSync(path.join(home, 'credentials')).filter((file) => file.endsWith('.json'));
+    return path.join(home, 'credentials', name!);
+  }
+
+  function kimiPackage() {
+    // npx installs the CLI the launcher resolves; a local package that runs
+    // the real Kimi Code keeps the test off the registry.
+    const pkg = path.join(dir, 'kimi-code-package');
+    fs.mkdirSync(path.join(pkg, 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ name: 'kimi-code-local', version: '0.0.0', type: 'module', bin: { kimi: 'bin/kimi.mjs' } }));
+    fs.writeFileSync(path.join(pkg, 'bin', 'kimi.mjs'), `#!/usr/bin/env node\nawait import(${JSON.stringify(KIMI_MAIN)});\n`, { mode: 0o755 });
+    process.env.KARMAX_REMOTE_KIMI_PACKAGE = pkg;
+    process.env.KIMI_CODE_OAUTH_HOST = kimi.url;
+    process.env.KIMI_CODE_BASE_URL = `${kimi.url}/coding/v1`;
+    process.env.KARMAX_KIMI_CMD = KIMI_MAIN;
+  }
+
+  it('renews on the host with Kimi Code, gives the sandbox the access token only, serves the control tools, and keeps the session', async () => {
+    setup();
+    kimiPackage();
+    const login = path.join(dir, 'config-homes', 'kimi-personal');
+    const credentialFile = await signIn(login);
+    // Ten minutes left: inside Kimi Code's own refresh window and below the 20 a turn needs.
+    const signedIn = JSON.parse(fs.readFileSync(credentialFile, 'utf8'));
+    fs.writeFileSync(credentialFile, JSON.stringify({ ...signedIn, expires_at: Math.floor(Date.now() / 1000) + 600 }));
+    const grantsBefore = kimi.grants.length;
+
+    const first = sandbox('first');
+    const reviews: any[] = [];
+    const activities: any[] = [];
+    const { result, session } = await turn(first, 'kimi', { resolvedAuth: { configHome: login }, reviews, activities, text: 'first prompt' });
+    expect(result.termination).toEqual({ kind: 'success', status: 'end_turn' });
+    expect(result.output).toContain('Kimi done.');
+    // Renewed on the host, by Kimi Code, before the turn.
+    expect(kimi.grants.slice(grantsBefore)).toEqual(['refresh_token']);
+    expect(activities.map((activity) => `${activity.id}:${activity.phase}`)).toContain('kimi-credential-preflight:completed');
+    const renewed = JSON.parse(fs.readFileSync(credentialFile, 'utf8'));
+    expect(renewed.refresh_token).not.toBe(signedIn.refresh_token);
+    // The sandbox holds the access token alone, which its Kimi Code never tries to renew.
+    const remoteHome = path.join(first.handle.root, remoteAcpHomeRelative('kimi', login));
+    const sandboxToken = JSON.parse(fs.readFileSync(path.join(remoteHome, 'credentials', path.basename(credentialFile)), 'utf8'));
+    expect(sandboxToken).toMatchObject({ access_token: renewed.access_token, refresh_token: '', expires_at: 0 });
+    expect(fs.existsSync(path.join(remoteHome, 'config.toml'))).toBe(true);
+    // The model called tavya's control tool through the sandbox relay, and this activity answered it.
+    expect(reviews).toEqual([expect.objectContaining({ caption: 'from Kimi Code in the sandbox' })]);
+    // The model ran on the renewed token.
+    expect(kimi.modelCalls.at(-1).messages.length).toBeGreaterThan(0);
+    // The session's files are on the host.
+    const stored = fs.readFileSync(hostAcpSessionFile('kimi', session));
+    expect(validAcpExport(stored, session, 'kimi')).toBe(true);
+
+    // A new sandbox (a restored world, a retry elsewhere) continues the same session.
+    const second = sandbox('second');
+    const resumed = await turn(second, 'kimi', { resolvedAuth: { configHome: login }, session, text: 'second prompt' });
+    expect(resumed.result.termination).toEqual({ kind: 'success', status: 'end_turn' });
+    expect(resumed.session).toBe(session);
+    expect(userTexts(kimi.modelCalls.at(-1))).toMatch(/first prompt[\s\S]*second prompt/);
+
+    // A fork into a third sandbox: Kimi Code's native fork, from the imported session.
+    const third = sandbox('third');
+    const forked = await turn(third, 'kimi', { resolvedAuth: { configHome: login }, session, fork: true, text: 'forked prompt' });
+    expect(forked.result.termination).toEqual({ kind: 'success', status: 'end_turn' });
+    expect(forked.session).not.toBe(session);
+    const forkedCall = kimi.modelCalls.at(-1);
+    expect(userTexts(forkedCall)).toMatch(/first prompt[\s\S]*second prompt[\s\S]*forked prompt/);
+    expect(validAcpExport(fs.readFileSync(hostAcpSessionFile('kimi', forked.session)), forked.session, 'kimi')).toBe(true);
+  }, 240_000);
+
+  it('runs on a Kimi Code plan key through its documented KIMI_MODEL_* channel', async () => {
+    setup();
+    kimiPackage();
+    process.env.KARMAX_KIMI_BASE_URL = `${kimi.url}/coding/v1`;
+    const { result } = await turn(sandbox('key'), 'kimi', { resolvedAuth: { apiKey: 'sk-kimi-plan-key' }, model: 'kimi-for-coding', text: 'key prompt' });
+    expect(result.termination).toEqual({ kind: 'success', status: 'end_turn' });
+    expect(userTexts(kimi.modelCalls.at(-1))).toContain('key prompt');
+  }, 120_000);
+});
+
+describe('remote Antigravity (Google’s agy CLI)', () => {
+  let gemini: MockService;
+  let agy: string | undefined;
+  const cache = path.join(os.homedir(), '.cache', 'karmax-tests');
+  beforeAll(async () => {
+    gemini = await mockGemini();
+    // Google's pinned build (100 MB, sha512-checked), fetched once per machine.
+    agy = await ensureAntigravityCli({ home: cache });
+  }, 300_000);
+  afterAll(async () => { await gemini.close(); });
+
+  /** The sandbox's copy of the CLI, as the launcher's install step would leave it. */
+  function preinstall(world: World) {
+    const target = path.join(world.handle.root, '.karmax-injection/agent/tools/antigravity', ANTIGRAVITY_VERSION);
+    fs.mkdirSync(target, { recursive: true });
+    fs.symlinkSync(agy!, path.join(target, 'antigravity'));
+    return world;
+  }
+
+  it('runs on a Gemini API key, serves the control tools, keeps the session for a new sandbox, and forks by replay', async () => {
+    setup();
+    process.env.GOOGLE_GEMINI_BASE_URL = gemini.url;
+    const auth = { apiKey: 'gemini-test-key' };
+    const reviews: any[] = [];
+    const first = preinstall(sandbox('first'));
+    const { result, session } = await turn(first, 'antigravity', { resolvedAuth: auth, reviews, model: 'gemini-4-hydrogen', text: 'first prompt' });
+    expect(result.termination).toEqual({ kind: 'success', status: 'end_turn' });
+    expect(result.output).toContain('Antigravity done.');
+    expect(reviews).toEqual([expect.objectContaining({ caption: 'from Antigravity in the sandbox' })]);
+    // Its own files stayed in its home: nothing in the world's user home.
+    const remoteHome = path.join(first.handle.root, remoteAcpHomeRelative('antigravity'));
+    expect(fs.existsSync(path.join(remoteHome, 'gemini', 'antigravity-cli', 'conversations', `${session}.db`))).toBe(true);
+    expect(validAcpExport(fs.readFileSync(hostAcpSessionFile('antigravity', session)), session, 'antigravity')).toBe(true);
+
+    const second = preinstall(sandbox('second'));
+    const resumed = await turn(second, 'antigravity', { resolvedAuth: auth, session, text: 'second prompt' });
+    expect(resumed.result.termination).toEqual({ kind: 'success', status: 'end_turn' });
+    expect(resumed.session).toBe(session);
+    const history = gemini.modelCalls.filter((call) => userTexts(call).includes('second prompt')).at(-1);
+    expect(userTexts(history)).toMatch(/first prompt[\s\S]*second prompt/);
+
+    // No native fork: a new session that starts with the whole conversation.
+    const activities: any[] = [];
+    const forked = await turn(preinstall(sandbox('third')), 'antigravity', { resolvedAuth: auth, session, fork: true, text: 'forked prompt', activities });
+    expect(forked.result.termination).toEqual({ kind: 'success', status: 'end_turn' });
+    expect(forked.session).not.toBe(session);
+    expect(activities.map((activity) => activity.id)).toContain('acp-session-fork-replay');
+  }, 240_000);
+});
