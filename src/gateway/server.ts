@@ -2080,8 +2080,15 @@ export class Gateway {
     }
     // The remote MCP server's own `/api` calls were counted as its `/mcp` request.
     const loopback = req.headers['x-karmax-loopback'] === this.loopbackSecret;
-    if (this.deps.hosted && !loopback && !p.startsWith('/api/health/') && !this.requestLimits.allow(this.clientAddress(req), p))
-      return this.json(res, 429, { error: 'too many requests; try again later' });
+    const exceeded = this.deps.hosted && !loopback && !p.startsWith('/api/health/')
+      ? this.requestLimits.exceeded(this.clientAddress(req), p) : undefined;
+    if (exceeded) {
+      // As the edge answers (deploy/Caddyfile, karmax_limited).
+      res.setHeader('retry-after', String(exceeded.retryAfter));
+      return this.json(res, 429, exceeded.zone === 'signup' ? { error: 'Too many new accounts from this network' }
+        : exceeded.zone === 'auth' ? { error: 'Too many sign-in attempts from this network' }
+          : { error: 'Too many requests from this network', code: 'network_limit' });
+    }
     if (await this.oauthRoutes.handlePublic(req, res, url)) return;
     // Verified links for the phone apps (src/platform/app-links.ts): JSON at these exact paths, never a redirect.
     if ((p === ASSET_LINKS_PATH || p === APPLE_APP_SITE_ASSOCIATION_PATH) && (req.method === 'GET' || req.method === 'HEAD')) {
@@ -9466,8 +9473,12 @@ export class Gateway {
         const organizationId = requestedScope.organizationId ?? authRecord.organizationId;
         if (!organizationId) return this.json(res, 400, { error: 'organizationId is required: the organization whose credit pays' });
         const transcription = await import('../agent/transcription.js');
-        if (!(this.transcriptionAdmission ??= new transcription.TranscriptionAdmission()).admit(actorPrincipal(callerIdentity.actor)))
-          return this.json(res, 429, { error: 'Too much dictation at once; try again in a minute.' });
+        const dictation = this.transcriptionAdmission ??= new transcription.TranscriptionAdmission();
+        const speaker = actorPrincipal(callerIdentity.actor);
+        if (!dictation.admit(speaker)) {
+          res.setHeader('retry-after', String(dictation.retryAfter(speaker)));
+          return this.json(res, 429, { error: 'Too much dictation at once' });
+        }
         const { GenerationRequestError, GenerationUnavailable } = await import('../agent/generation.js');
         const { ComputeCreditExhausted } = await import('../world/managed-compute.js');
         let audio: Buffer;

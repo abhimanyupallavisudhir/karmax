@@ -27,7 +27,7 @@ function extract(name) {
     renderLogin: () => {}, refreshOnboarding: () => {}, queueMicrotask: () => {}, AbortSignal,
     resumeAfterLimit: () => { resumed++; },
   };
-  const names = ['retryAfterMs', 'waitText', 'rateLimitError', 'holdRequests', 'fetchApi'];
+  const names = ['retryAfterMs', 'waitText', 'rateLimitError', 'holdRequests', 'failedResponse', 'fetchApi'];
   const { fetchApi, rateLimitError } = new Function(...Object.keys(context),
     `let requestsHeldUntil = 0;\n${names.map(extract).join('\n')}\nreturn { fetchApi, rateLimitError };`)(...Object.values(context));
   const reply = (status, body, headers = {}) => new Response(body, { status, headers });
@@ -59,6 +59,13 @@ function extract(name) {
   assert.equal((await refused('/api/speech/transcriptions', { method: 'POST' })).message, 'Too much dictation at once. Try again in 2 minutes.');
   answer = () => reply(200, '{}', { 'content-type': 'application/json' });
   await fetchApi('/api/inbox');
+
+  // A limit that gives its own advice, and no time, keeps it: no made-up wait.
+  const own = rateLimitError(reply(429, ''), { error: 'too many failed sign-in attempts; try again in a few minutes' });
+  assert.equal(own.message, 'Too many failed sign-in attempts; try again in a few minutes');
+  assert.equal(own.retryAfterMs, undefined);
+  assert.equal(rateLimitError(reply(429, ''), { error: 'Too many uploads waiting: send the changes that use them first.' }).message,
+    'Too many uploads waiting: send the changes that use them first.');
 
   // Without a usable Retry-After, still words and still a pause.
   assert.equal(rateLimitError(reply(429, ''), '').message, 'Too many requests from this network. Try again in 5 seconds.');

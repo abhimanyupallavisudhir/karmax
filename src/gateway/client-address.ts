@@ -69,7 +69,12 @@ export class ClientRequestLimits {
   private sweepAt = 0;
 
   allow(address: string, pathname: string, now = Date.now()): boolean {
-    if (!address.endsWith('::/64')) return true;
+    return !this.exceeded(address, pathname, now);
+  }
+
+  /** Counts the request; the zone it exceeds, if any, and the seconds until that lifts. */
+  exceeded(address: string, pathname: string, now = Date.now()): { zone: string; retryAfter: number } | undefined {
+    if (!address.endsWith('::/64')) return undefined;
     if (now >= this.sweepAt) {
       for (const [key, value] of this.buckets) if (value.until <= now) this.buckets.delete(key);
       this.sweepAt = now + 60_000;
@@ -82,12 +87,12 @@ export class ClientRequestLimits {
       const key = `${zone}:${address}`;
       let bucket = this.buckets.get(key);
       if (!bucket || bucket.until <= now) {
-        if (!bucket && this.buckets.size >= 100_000) return false;
+        if (!bucket && this.buckets.size >= 100_000) return { zone, retryAfter: 60 };
         bucket = { count: 0, until: now + window };
         this.buckets.set(key, bucket);
       }
-      if (++bucket.count > max) return false;
+      if (++bucket.count > max) return { zone, retryAfter: Math.ceil((bucket.until - now) / 1000) };
     }
-    return true;
+    return undefined;
   }
 }

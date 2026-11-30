@@ -49,6 +49,14 @@ it('shares login lockout and request budgets within a /64 but isolates other cli
   } finally { await h.close(); }
 });
 
+it('says which limit a /64 met and when it lifts, so the console can wait (#1104)', () => {
+  const limits = new ClientRequestLimits();
+  const at = 1_000_000;
+  for (let n = 0; n < 30; n++) expect(limits.exceeded('2001:db8::/64', '/api/login', at)).toBeUndefined();
+  expect(limits.exceeded('2001:db8::/64', '/api/login', at + 20_000)).toEqual({ zone: 'auth', retryAfter: 40 });
+  expect(limits.exceeded('2001:db8::/64', '/api/inbox', at + 20_000)).toBeUndefined();
+});
+
 it('meters only grouped IPv6 prefixes, leaving single addresses to the edge (CI-8)', () => {
   // Caddy's zones already meter each address exactly; the gateway adds the one
   // bound Caddy cannot, a /64 shared by rotating privacy addresses. Metering a

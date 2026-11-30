@@ -2761,7 +2761,7 @@ async function checkConversationShare(url) {
     body: JSON.stringify({ url }),
   });
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body?.error || `couldn't read this link (HTTP ${res.status})`);
+  if (!res.ok) throw failedResponse(res, body);
   return body;
 }
 
@@ -4189,7 +4189,7 @@ let requestsHeldUntil = 0;
 function retryAfterMs(res) {
   const value = res.headers.get('retry-after') || '';
   const ms = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
-  return ms > 0 ? ms : 5_000;
+  return ms > 0 ? ms : undefined;
 }
 function waitText(ms) {
   const seconds = Math.max(1, Math.ceil(ms / 1000));
@@ -4197,8 +4197,11 @@ function waitText(ms) {
   return `${n} ${unit}${n === 1 ? '' : 's'}`;
 }
 // What is limited and when to try again. An empty answer is the edge's shared limit.
+// A limit that gives advice of its own and no time keeps its words: waiting may not lift it.
 function rateLimitError(res, body) {
-  const ms = retryAfterMs(res);
+  const told = retryAfterMs(res);
+  if (!told && body?.error) return Object.assign(new Error(body.error.charAt(0).toUpperCase() + body.error.slice(1)), { status: 429, code: body.code });
+  const ms = told || 5_000;
   const said = String(body?.error || 'Too many requests from this network').replace(/[;,.]? *(?:please )?(?:try|wait) (?:again|a|in)\b.*$/i, '').replace(/[.;]$/, '');
   return Object.assign(new Error(`${said.charAt(0).toUpperCase()}${said.slice(1)}. Try again in ${waitText(ms)}.`),
     { status: 429, retryAfterMs: ms, code: body?.code || (body ? undefined : 'network_limit') });
@@ -4218,6 +4221,14 @@ function resumeAfterLimit() {
   if (!document.hidden && S.user) resumeVisibleUpdates();
 }
 
+// Why a request that was not `fetchApi`'s failed, in words.
+function failedResponse(res, body) {
+  if (res.status !== 429) return Object.assign(new Error(body?.error || plainError(`HTTP ${res.status}`)), { status: res.status });
+  const error = rateLimitError(res, body);
+  if (error.code === 'network_limit') holdRequests(error.retryAfterMs);
+  return error;
+}
+
 async function fetchApi(path, { timeoutMs, ...opts } = {}) {
   const held = requestsHeldUntil - Date.now();
   if (held > 0) throw Object.assign(new Error(`Too many requests from this network. Try again in ${waitText(held)}.`),
@@ -4235,13 +4246,9 @@ async function fetchApi(path, { timeoutMs, ...opts } = {}) {
   }
   const ct = res.headers.get('content-type') || '';
   const body = ct.includes('json') ? await res.json() : await res.text();
-  if (res.status === 429) {
-    const error = rateLimitError(res, body);
-    if (error.code === 'network_limit') holdRequests(error.retryAfterMs);
-    throw error;
-  }
+  if (res.status === 429) throw failedResponse(res, body);
   if (!res.ok) {
-    const error = new Error(body?.error || `HTTP ${res.status}`);
+    const error = new Error(body?.error || plainError(`HTTP ${res.status}`));
     error.status = res.status;
     if (body && typeof body === 'object') Object.assign(error, body);
     throw error;
@@ -4273,7 +4280,7 @@ function postAttachment(kind, body, projectId, upload) {
       let out = {};
       try { out = JSON.parse(xhr.responseText); } catch {}
       if (xhr.status >= 200 && xhr.status < 300) resolve(out); // ImageRef | FileRef
-      else reject(new Error(out?.error || `upload failed (HTTP ${xhr.status})`));
+      else reject(failedResponse({ status: xhr.status, headers: new Headers({ 'retry-after': xhr.getResponseHeader('retry-after') || '' }) }, out));
     };
     xhr.onerror = () => reject(new Error(`Couldn’t upload ${body.name || 'the attachment'} — check your connection`));
     xhr.onabort = () => reject(Object.assign(new Error('cancelled'), { cancelled: true }));
@@ -4327,7 +4334,7 @@ async function uploadConversationFile(file) {
     body: file,
   });
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body?.error || `upload failed (HTTP ${res.status})`);
+  if (!res.ok) throw failedResponse(res, body);
   return body;
 }
 
@@ -4684,6 +4691,9 @@ function plainError(error) {
   if (/^HTTP 50[234]$/.test(text) || /runtime is not ready/i.test(text)) return 'tavya is busy or restarting. Try again in a moment.';
   if (/^HTTP 5\d\d$|^Internal Server Error$/i.test(text)) return 'Something went wrong on our side. Try again in a moment.';
   if (/^HTTP 404$/.test(text)) return 'This no longer exists, or you can’t see it.';
+  if (/^HTTP 403$/.test(text)) return 'You don’t have permission to do that.';
+  if (/^HTTP 413$/.test(text)) return 'That’s too big to send.';
+  if (/^HTTP (?!429)\d{3}$/.test(text)) return 'That didn’t work. Refresh the page and try again.';
   if (/missing capability |^denied: [\w:*.-]+$|capability_denied/.test(text) || error?.code === 'capability_denied') return permissionSentence(text);
   if (/\btry again in \d+ (?:second|minute|hour)s?\.$/i.test(text)) return text; // a limit that says when it lifts
   if (/^HTTP 429$|too many requests/i.test(text)) return 'Too many requests at once. Wait a few seconds and try again.';
@@ -4699,6 +4709,8 @@ function plainError(error) {
     return 'Your GitHub connection has expired. Reconnect GitHub on your profile.';
   // GitHub's own answer, as the server passed it through: its message, in words.
   const github = /GitHub API (\d{3}): ([\s\S]*)$/.exec(text);
+  if (github && (github[1] === '429' || /rate limit/i.test(github[2])))
+    return 'GitHub is limiting how often tavya may ask it. Try again in a few minutes.';
   if (github) {
     let said = github[2].trim();
     try { said = String(JSON.parse(said).message || said); } catch { /* not JSON */ }
@@ -4973,7 +4985,7 @@ function reportAction(error) {
   return { label: 'Report', fn: () => reportShownError({ message: String(error?.message ?? error), where: location.pathname.replace(/\/\d+(?=\/|$)/g, '/:n') }) };
 }
 function serverSideFailure(error) {
-  return Number(error?.status) >= 500 || /^HTTP 5\d\d$|^Internal Server Error$/i.test(String(error?.message ?? error ?? '').trim());
+  return Number(error?.status) >= 500 || /^HTTP 5\d\d$|^Internal Server Error$|^Something went wrong on our side\.|^tavya is busy or restarting\./i.test(String(error?.message ?? error ?? '').trim());
 }
 
 // Why a sign-in was refused, in words: a wrong password is only one reason.
@@ -5031,7 +5043,7 @@ function toast(msg, err = false, action) {
 function unhandledRequestFailure(reason) {
   const message = String(reason?.message ?? '');
   const request = typeof reason?.status === 'number' || /^(?:Failed to fetch|Load failed|NetworkError)/i.test(message);
-  return request && reason?.status !== 401 && message !== 'unauthorized' ? message || `HTTP ${reason.status}` : '';
+  return request && reason?.status !== 401 && message !== 'unauthorized' ? message || plainError(`HTTP ${reason.status}`) : '';
 }
 window.addEventListener('unhandledrejection', (event) => {
   const message = unhandledRequestFailure(event.reason);
@@ -5876,7 +5888,7 @@ async function searchOnce(flight) {
     // outage: it is shown in the server's words, with no retry.
     S.searchResult = null; S.searchFailed = true; S.searchPending = false;
     S.searchTimedOut = timedOut;
-    S.searchRefusal = error?.status >= 400 && error.status < 500 ? String(error.message || `HTTP ${error.status}`) : '';
+    S.searchRefusal = error?.status >= 400 && error.status < 500 ? String(error.message || plainError(`HTTP ${error.status}`)) : '';
     return false;
   } finally {
     clearTimeout(timer);
@@ -16275,7 +16287,7 @@ async function downloadNativeConversation(button) {
     });
     if (!response.ok) {
       const body = await response.json().catch(() => ({}));
-      throw new Error(body.error || `download failed (HTTP ${response.status})`);
+      throw failedResponse(response, body);
     }
     let notes = [];
     try { notes = JSON.parse(decodeURIComponent(response.headers.get('x-karmax-conversation-warnings') || '[]')).map((note) => note.message); }
@@ -21670,8 +21682,7 @@ function stageFileUpload(pid, file, onProgress, signal) {
       let out = {};
       try { out = JSON.parse(xhr.responseText); } catch {}
       if (xhr.status >= 200 && xhr.status < 300) return resolve(out);
-      reject(xhr.status === 429 ? rateLimitError({ headers: new Headers({ 'retry-after': xhr.getResponseHeader('retry-after') || '' }) }, out)
-        : Object.assign(new Error(out?.error || plainError(`HTTP ${xhr.status}`)), { status: xhr.status }));
+      reject(failedResponse({ status: xhr.status, headers: new Headers({ 'retry-after': xhr.getResponseHeader('retry-after') || '' }) }, out));
     };
     // Nothing answered: the connection dropped, or the browser could not read the file.
     xhr.onerror = () => reject(Object.assign(new Error('unsent'), { status: 0 }));
@@ -28901,7 +28912,7 @@ class ServerSpeechRecognition {
       });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) {
-        const message = { 402: 'Out of credits to dictate.', 429: 'Dictating too fast: try again in a minute.',
+        const message = { 402: 'Out of credits to dictate.', 429: `Dictating too fast. Try again in ${waitText(retryAfterMs(response) || 60_000)}.`,
           409: 'Dictation isn’t set up here.' }[response.status] || 'Dictation failed: try again.';
         this.fail('service', message);
       } else entry.text = String(body.text || '').trim();

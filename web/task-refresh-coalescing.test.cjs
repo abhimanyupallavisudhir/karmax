@@ -40,7 +40,7 @@ test('a lifecycle refresh re-resolves the widgets bound to the view', async () =
 test('LT-17: a sibling attempt\'s lifecycle refreshes the attempt cards, coalesced', async () => {
   const reads = [], releases = [];
   const src2 = (name) => { const at = src.search(new RegExp(`^(?:async )?function ${name}\\(`, 'm')); return src.slice(at, src.indexOf('\n}', at) + 2); };
-  const ctx = vm.createContext({ setTimeout: (run) => setImmediate(run), document: {}, CONVERSATION_WINDOW: 100, noteRowAskEvent: () => {}, rowAskEpoch: 0, S: { projectId: 'p', selected: 'a', tab: 'tasks', tasks: [], taskEvents: [], activity: [], meta: {},
+  const ctx = vm.createContext({ setTimeout: (run) => setImmediate(run), CONVERSATION_WINDOW: 100, noteRowAskEvent: () => {}, rowAskEpoch: 0, S: { projectId: 'p', selected: 'a', tab: 'tasks', tasks: [], taskEvents: [], activity: [], meta: {},
       attemptGroup: { principalAttemptId: 'a', attempts: [{ id: 'a' }, { id: 'b' }] } },
     location: { protocol: 'http:', host: 'test' }, WebSocket: function () {}, document: { hidden: false },
     patchTaskListFromEvent: () => false, noteTriggerFired: () => false, patchSubTaskSummaryFromEvent: () => false, subTaskSummaryEventNeedsRefresh: () => false, LIST_RELOAD_EVENTS: new Set(), inboxEventChanges: () => false, scheduleTaskListReload: () => {},
