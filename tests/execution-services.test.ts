@@ -10,8 +10,10 @@ import { CredentialBroker } from '../src/autonomy/broker.js';
 import { GitHubAppService } from '../src/integrations/github-app.js';
 import { createExecutionServices } from '../src/runtime/execution-services.js';
 import { MODEL_LOGINS_MOVED_MARKER } from '../src/autonomy/model-logins.js';
+import { registerHostedGit } from '../src/world/hosted-git.js';
 
-afterEach(() => vi.unstubAllEnvs());
+// createExecutionServices registers the process's hosted Git server on a store each test closes.
+afterEach(() => { vi.unstubAllEnvs(); registerHostedGit(undefined); });
 
 it('attaches a secondary process without seeding profiles, importing credentials or creating managed storage', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-execution-services-'));

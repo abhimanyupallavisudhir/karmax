@@ -24,6 +24,9 @@ const messageFormPolicy = () => formPolicy ??= JSON.parse(require('node:child_pr
 /** An answer other than 200 JSON, e.g. `reply(503, { error: 'Search temporarily unavailable' })`. */
 const reply = (status, json) => ({ [REPLY]: true, status, json });
 
+/** `events` as `GET /api/tasks/:id/events?steps=N` answers them when they all fit. */
+const wholeStepWindow = (events) => ({ events, turns: [], from: 0, seq: Math.max(0, ...events.map((event) => event.seq || 0)) });
+
 /** A task's detail view as the gateway returns it. */
 const taskView = (task, fields = {}) => ({ taskId: task.id, projectId: task.projectId, title: task.title, workflow: task.workflow,
   stage: task.lastView?.stage, status: task.lastView?.status, messages: [], actions: [], state: {}, ...fields });
@@ -76,6 +79,8 @@ async function fakeConsole(context, { origin = 'http://console.test', project, t
     requests.push(`${request.method()} ${p}`);
     let data = await api(p, request, url);
     if (data === undefined) data = defaults(p);
+    // A fixture's events are few: the page reads them as a window with none left out.
+    if (url.searchParams.has('steps') && Array.isArray(data)) data = wholeStepWindow(data);
     return data?.[REPLY] ? route.fulfill({ status: data.status, json: data.json }) : route.fulfill({ json: data });
   });
   return { requests, sockets };
@@ -112,4 +117,4 @@ function conversationWindowApi(taskId, current) {
   };
 }
 
-module.exports = { messageFormPolicy, conversationWindowApi, fakeConsole, launch, reply, taskView };
+module.exports = { messageFormPolicy, wholeStepWindow, conversationWindowApi, fakeConsole, launch, reply, taskView };

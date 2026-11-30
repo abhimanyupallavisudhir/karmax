@@ -185,6 +185,7 @@ const S = {
   taskTab: null, // open view of the task page ('checkin'|'parameters'|'timing'; null → auto)
   checkinSel: null, // selected check-in pane: an agent role, or 'terminal' (null → the stage's agent)
   taskEvents: [],
+  taskSteps: null, // the window of steps it holds (refreshTaskHistory)
   approvalRequests: [], // credential decisions for the selected task
   permissionRequests: [], // exact capability elevations requested by the selected task
   approvalItems: [], // organization vault metadata used to label/bind those requests
@@ -6242,8 +6243,7 @@ function connectWs() {
     if (S.selected && ev.taskId === S.selected) {
       if (ev.type.startsWith('spend.') || ev.type.startsWith('payment.')) $('#tp-payments')?.refreshSpent?.();
       if (ev.type !== 'agent.output') {
-        S.taskEvents.push(ev);
-        if (S.taskEvents.length > 400) S.taskEvents.shift();
+        addTaskEvent(ev);
       }
       if (ev.type === 'agent.output' && ev.payload?.text) {
         // Adapters publish the whole text so far of the block being generated,
@@ -11885,13 +11885,15 @@ function mergeTaskHistory(events) {
     ...events.filter((event) => event.type !== 'conversation.explanation'),
     ...currentEvents.filter((event) => event.type !== 'conversation.explanation'
       && (event.seq == null || !durableSeqs.has(event.seq))),
-  ].sort((a, b) => (a.seq ?? a.ts) - (b.seq ?? b.ts)).slice(-400);
+  ].sort((a, b) => (a.seq ?? a.ts) - (b.seq ?? b.ts));
+  const steps = ordinary.filter((event) => event.type === 'agent.activity');
+  const others = ordinary.filter((event) => event.type !== 'agent.activity').slice(-400);
   const explanations = new Map();
   for (const event of [...events, ...currentEvents]) {
     if (event.type === 'conversation.explanation')
       explanations.set(event.seq ?? `${event.payload?.sourceKey}/${event.ts}/${event.payload?.text}`, event);
   }
-  S.taskEvents = [...ordinary, ...explanations.values()].filter(e => e.type !== 'timing' || S.meta?.timingEnabled === true);
+  S.taskEvents = [...steps, ...others, ...explanations.values()].filter(e => e.type !== 'timing' || S.meta?.timingEnabled === true);
   // History carries each agent's latest streamed text, so a page opened
   // mid-stream (or back from a drop) shows it until what supersedes it arrives.
   for (const event of events) if (event.type === 'agent.output' && event.payload?.source === 'assistant' && event.payload.text) noteLiveOutput(event);
@@ -11998,16 +12000,122 @@ function loadingEarlierMessages(v, role) {
   return !!from && !!loadEarlierMessages.pending?.has(`${v.taskId}/${role}/${from}`);
 }
 
-async function refreshTaskHistory(taskId) {
+// A task page reads the newest STEP_WINDOW steps of its agents' turns, not
+// events: a step writes one each time it changes. The server names each turn it
+// did not give in full, with the turn's own start, end and number of steps, so
+// a fold never takes them from the first step read (src/platform/step-window.ts).
+const STEP_WINDOW = 300;
+// A page open through a long turn draws at most this many steps on each event.
+const LIVE_STEPS = 400;
+function stepTurn(event) {
+  const p = event.payload || {};
+  return p.turnId == null || p.attempt == null || p.id == null ? null : `${p.turnId}/${p.attempt}`;
+}
+function stepKey(event) {
+  const turn = event.type === 'agent.activity' ? stepTurn(event) : null;
+  return turn && `${turn}/${event.payload.id}`;
+}
+// An event arriving live. A step keeps its first event, its latest, and the
+// latest with a detail, as a fresh read gives them: what they add up to is the same.
+function addTaskEvent(ev) {
+  S.taskEvents.push(ev);
+  const key = stepKey(ev);
+  if (!key) {
+    // Steps are bounded by their number (below); what else arrives, by count.
+    const others = S.taskEvents.filter((event) => event.type !== 'agent.activity');
+    if (others.length > 400) S.taskEvents.splice(S.taskEvents.indexOf(others[0]), 1);
+    return;
+  }
+  const own = S.taskEvents.filter((event) => stepKey(event) === key).sort((a, b) => (a.seq ?? a.ts) - (b.seq ?? b.ts));
+  if (own.length > 2) {
+    const keep = new Set([own[0], own.at(-1), own.findLast((event) => event.payload.detail != null)]);
+    S.taskEvents = S.taskEvents.filter((event) => !own.includes(event) || keep.has(event));
+  }
+  // A page open through a long turn goes back to what a fresh one shows, unless
+  // its reader asked for earlier steps.
+  if (own.length === 1 && S.taskSteps && !S.taskSteps.asked && !S.taskHistoryLoading
+    && new Set(S.taskEvents.map(stepKey)).size > LIVE_STEPS) refreshTaskHistory(ev.taskId, { quiet: true });
+}
+// The turns a window says have more steps, each with how many it lacks of them
+// (`missing`): those counted up to its `last` event, less those held.
+function unreadTurns(events, steps) {
+  if (!steps?.turns?.length) return [];
+  const counted = new Map(steps.turns.map((turn) => [turn.turn, turn.last]));
+  const held = new Map();
+  for (const event of events) {
+    const key = stepKey(event);
+    const turn = key && stepTurn(event);
+    if (!key || !counted.has(turn) || (event.seq != null && event.seq > counted.get(turn))) continue;
+    if (!held.has(turn)) held.set(turn, new Set());
+    held.get(turn).add(key);
+  }
+  return steps.turns.map((turn) => ({ ...turn, missing: turn.steps - (held.get(turn.turn)?.size || 0) }))
+    .filter((turn) => turn.missing > 0);
+}
+// Earlier steps of a turn: a page of them, going on past pages it already held.
+async function loadEarlierSteps(turn) {
+  const taskId = S.selected, steps = S.taskSteps;
+  if (!steps || steps.loading?.has(turn)) return;
+  (steps.loading ||= new Set()).add(turn);
+  scheduleTaskPageRender(); // shows it loading
+  const missing = () => unreadTurns(S.taskEvents, steps).find((t) => t.turn === turn)?.missing || 0;
+  try {
+    const before = missing();
+    while (missing() === before && before) {
+      const cursor = steps.read?.[turn] ?? steps.from;
+      const page = await api(`/api/tasks/${encodeURIComponent(taskId)}/events?steps=${STEP_WINDOW}&turn=${encodeURIComponent(turn)}&before=${cursor}`);
+      // A refresh since read the window again: what it says goes.
+      if (S.selected !== taskId || S.taskSteps !== steps) return;
+      steps.asked = true;
+      mergeTaskHistory(page.events);
+      (steps.read ||= {})[turn] = page.from;
+      // Nothing earlier is left, whatever the count said.
+      if (!page.from) { steps.turns = steps.turns.filter((t) => t.turn !== turn); break; }
+    }
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    steps.loading.delete(turn);
+    if (S.selected === taskId) scheduleTaskPageRender();
+  }
+}
+
+// The window names only its newest turns. A page showing messages from before
+// them reads earlier ones, so that work is not missing between them.
+function loadEarlierTurns(v, t) {
+  const steps = S.taskSteps;
+  const oldest = (t.messages || []).map((message) => Number(message.ts)).find((ts) => ts > 100000000000);
+  if (!steps?.turnsFrom || !oldest || oldest >= steps.turnsFrom || steps.readingTurns) return;
+  steps.readingTurns = true; // once failed, until the next refresh
+  api(`/api/tasks/${encodeURIComponent(v.taskId)}/events?turns=${STEP_WINDOW}&before=${steps.turnsFrom}`).then((page) => {
+    if (S.taskSteps !== steps) return;
+    const known = new Set(steps.known);
+    const earlier = page.turns.filter((turn) => !known.has(turn.turn));
+    steps.known = [...known, ...earlier.map((turn) => turn.turn)];
+    steps.turns = [...steps.turns, ...earlier];
+    // Only turns that began at once, all read already, could repeat a page.
+    steps.turnsFrom = earlier.length ? page.turnsFrom : 0;
+    steps.readingTurns = false;
+    scheduleTaskPageRender();
+  }, () => {});
+}
+
+async function refreshTaskHistory(taskId, options) {
+  const quiet = !!options?.quiet;
   const rec = taskRecord(taskId);
   if (rec?.params?.draft || rec?.params?.repeatable) return [];
   const epoch = S.taskHistoryEpoch = (S.taskHistoryEpoch || 0) + 1;
-  S.taskHistoryLoading = true;
+  S.taskHistoryLoading = !quiet;
   S.taskHistoryError = null;
-  if (S.taskTab === 'checkin') scheduleTaskPageRender();
+  if (!quiet && S.taskTab === 'checkin') scheduleTaskPageRender();
   try {
-    const events = await api(`/api/tasks/${taskId}/events?since=0&limit=300`);
+    const { events, ...steps } = await api(`/api/tasks/${taskId}/events?steps=${STEP_WINDOW}`);
     if (S.selected !== taskId || S.taskHistoryEpoch !== epoch) return [];
+    // The window replaces the steps held before it: between them there may be
+    // some the page missed while it was away. Those its reader asked for stay.
+    const asked = !!S.taskSteps?.asked;
+    if (!asked) S.taskEvents = (S.taskEvents || []).filter((event) => event.type !== 'agent.activity' || event.seq == null || event.seq > steps.seq);
+    S.taskSteps = { ...steps, known: steps.turns.map((turn) => turn.turn), asked };
     mergeTaskHistory(events);
     return events;
   } catch (error) {
@@ -12122,6 +12230,7 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
   // the server says it has not started: it may have since this page read it.
   if (rec?.params?.draft) showDraftPage(taskId);
   S.taskEvents = [];
+  S.taskSteps = null;
   S.taskHistoryLoading = false;
   S.taskHistoryError = null;
   // Reset the live-output accumulator on task switch. It's only cleared by a
@@ -12502,8 +12611,8 @@ function openTagPicker(rec, setTags) {
 function captureConversationScroll(thread) {
   if (!thread) return null;
   const top = thread.getBoundingClientRect().top;
-  // The Earlier control stays at the top as messages arrive above it: never the anchor.
-  const anchor = [...thread.querySelectorAll('[data-conversation-key]:not([data-conversation-key="earlier"])')]
+  // The Earlier controls stay put as what they read arrives above or below them: never the anchor.
+  const anchor = [...thread.querySelectorAll('[data-conversation-key]:not([data-conversation-key="earlier"], [data-conversation-key^="earlier-steps:"])')]
     .find((row) => row.getBoundingClientRect().bottom > top);
   return { top: thread.scrollTop, atBottom: thread.scrollHeight - thread.scrollTop - thread.clientHeight <= 2,
     key: anchor?.dataset.conversationKey, offset: anchor ? anchor.getBoundingClientRect().top - top : 0 };
@@ -14748,7 +14857,7 @@ function wireConversationSearch() {
 
 // One folded stretch of work; `opened` holds the folds a reader opened or closed.
 function conversationFoldHtml(item, key, opened, row) {
-  const open = opened[key] ?? item.live;
+  const open = opened[key] ?? (item.live || item.silent);
   return `<details class="conv-fold${item.automatic ? ' automatic' : ''}" data-conversation-key="${esc(key)}" data-fold="${esc(key)}" data-drawn-open="${open ? '1' : '0'}"${open ? ' open' : ''}>${conversationFoldHead(item)}<div class="fold-body">${item.entries.map((entry) => row(entry)).join('')}</div></details>`;
 }
 
@@ -14781,7 +14890,7 @@ function inheritedConversationHtml(v, t, opened) {
     const prefix = `fork:${segment.taskId}:`;
     // Drawn as that task's: its speakers, its files; nothing in it acts.
     const source = { taskId: segment.taskId, messages: segment.messages, ...(segment.shared ? { participants: segment.participants || [] } : {}) };
-    const entries = conversationEntries({ role: segment.role, messages: segment.messages, shared: !!segment.shared }, segment.events)
+    const entries = conversationEntries({ role: segment.role, messages: segment.messages, shared: !!segment.shared }, segment.events, segment)
       .map((entry) => ({ ...entry, inherited: true }));
     const row = (entry) => renderConversationEntry(entry, source)
       .replace(' ', ` data-conversation-key="${esc(prefix + conversationEntryKey(entry))}" `);
@@ -14854,6 +14963,7 @@ function conversationPane(v, t) {
   const question = before?.entry.type === 'message' && messageOrigin(before.entry.message) === 'person' ? before : null;
   const opened = S.conversationFolds?.[`${v.taskId}/${t.role}`] || {};
   loadForkHistory(v, t.role);
+  loadEarlierTurns(v, t);
   const inherited = t.from > 0 ? '' : inheritedConversationHtml(v, t, opened);
   const msgs = historyStatus + inherited + earlierMessagesHtml(v, t) + (outline.map((item) => item.fold
     ? conversationFoldHtml(item, item.key, opened, row)
@@ -14899,6 +15009,14 @@ function wireEarlierMessages(thread) {
   // page putting the thread somewhere (a landing, a refresh) does not.
   if (!thread || thread.earlierWired) return;
   thread.earlierWired = true;
+  thread.addEventListener('click', (event) => {
+    // Opening work of which nothing was read yet reads it.
+    const opening = event.target.closest('.fold-head')?.parentElement;
+    const unread = opening && !opening.open && opening.querySelectorAll('.fold-body > *').length === 1
+      ? opening.querySelector('.fold-body > * [data-earlier-steps]') : null;
+    const button = event.target.closest('[data-earlier-steps]') || unread;
+    if (button) loadEarlierSteps(button.dataset.earlierSteps);
+  });
   let intent = 0;
   const touched = () => { intent = Date.now(); };
   for (const type of ['touchstart', 'touchmove', 'wheel']) thread.addEventListener(type, touched, { passive: true });
@@ -15014,7 +15132,7 @@ function withRolePrompt(t, messages) {
   return messages.map((message) => (message.id === 'm0' ? { ...message, text: prompt } : message));
 }
 
-function conversationEntries(t, events = S.taskEvents) {
+function conversationEntries(t, events = S.taskEvents, steps = S.taskSteps) {
   // Fetch/WS races can merge an older durable window with newer events in either
   // array order. Fold provider updates in their durable order so a stale
   // "started" update can never replace a later "completed" one. Explanations
@@ -15043,8 +15161,8 @@ function conversationEntries(t, events = S.taskEvents) {
       return (Number(a.event.ts || 0) - Number(b.event.ts || 0)) || (a.index - b.index);
     })
     .map(({ event }) => event);
-  const updates = orderedEvents.filter((event) => event.type === 'agent.activity'
-    && (t.shared ? (event.payload?.participant ? true : event.payload?.role === 'do') : event.payload?.role === t.role));
+  const inConversation = (agent) => (t.shared ? (agent?.participant ? true : agent?.role === 'do') : agent?.role === t.role);
+  const updates = orderedEvents.filter((event) => event.type === 'agent.activity' && inConversation(event.payload));
   const activities = new Map();
   const activityRefsBySource = new Map();
   // A Temporal activity retry continues the same logical turn, so provider item
@@ -15081,6 +15199,7 @@ function conversationEntries(t, events = S.taskEvents) {
       type: 'activity',
       activity: { ...prior?.activity, ...displayed },
       ts: prior?.ts || event.ts,
+      endTs: event.ts,
       sortTs: Number(prior?.ts || event.ts),
       order: prior?.order ?? event.seq ?? event.ts,
       // Point at the latest durable update: for a streaming provider message the
@@ -15128,6 +15247,7 @@ function conversationEntries(t, events = S.taskEvents) {
   // The provider item a transcript reply stands for is the turn's final answer
   // (what the agent said when its turn ended), not narration on the way.
   const answer = (entry) => { if (entry) entry.answer = true; return false; };
+  const inTranscript = new Set(); // provider items shown as their transcript copy
   const messages = (t.messages || [])
     .filter((message) => {
       if (message.role !== 'agent') return true;
@@ -15136,7 +15256,13 @@ function conversationEntries(t, events = S.taskEvents) {
         const ref = `${source.turnId}/${source.id}/${source.attempt}`;
         if (providerActivityRefs.has(ref)) {
           // A reply joining its closing text around open_pr or pause: each part is the answer.
-          for (const part of source.parts || []) answer(activities.get(`${source.turnId}/${part}/${source.attempt}`));
+          const parts = (source.parts || []).map((part) => `${source.turnId}/${part}/${source.attempt}`);
+          // Some may be among the steps not read yet: then its transcript copy, which has them all.
+          if (parts.some((part) => !providerActivityRefs.has(part))) {
+            for (const part of [...parts, ref]) inTranscript.add(part);
+            return true;
+          }
+          for (const part of parts) answer(activities.get(part));
           return answer(activities.get(ref));
         }
         // A provider may replace the final item id while completing a streamed
@@ -15195,7 +15321,17 @@ function conversationEntries(t, events = S.taskEvents) {
       sourceKey: e.sourceKey, conversationRole: t.role, ts,
       sortTs: ts, order: wait?.seq ?? event.seq ?? event.ts });
   }
-  let combined = [...messages, ...posted.values(), ...visibleActivities, ...requests.values()];
+  // A turn's steps the page has not read stand where they were: before the
+  // first it has, after the turn's own start.
+  const unread = unreadTurns(events || [], steps).filter(inConversation).map((turn) => {
+    const first = visibleActivities.filter((entry) => entry.activityGroup === turn.turn && entry.activity.kind !== 'turn')
+      .sort((a, b) => a.sortTs - b.sortTs || a.order - b.order)[0];
+    return { type: 'earlier-steps', turn, ts: turn.startedAt, endTs: first ? first.ts : turn.endedAt,
+      sortTs: first ? first.sortTs : turn.startedAt, order: first ? first.order - 0.5 : Number.MAX_SAFE_INTEGER,
+      sourceKey: `earlier-steps:${turn.turn}`, conversationRole: t.role };
+  });
+  let combined = [...messages, ...posted.values(), ...visibleActivities.filter((entry) => !inTranscript.has(entry.activityRef)),
+    ...unread, ...requests.values()];
   combined.sort((a, b) => (Number(a.sortTs || 0) - Number(b.sortTs || 0)) || (Number(a.order || 0) - Number(b.order || 0)));
   // A page that has not read the earlier messages (`from`) shows nothing from
   // before the first it has: the rest comes with them.
@@ -15279,12 +15415,15 @@ function returnsWork(m) {
 // handed-back work — folds into one line. The agent's answer to a person's
 // message (`reply`) is its last before the work came back to it. `live`: the
 // agent is working, so the latest work is not yet answered and stays open;
-// `asking`: the task waits on a person's answer to its latest message.
+// `asking`: the task waits on a person's answer to its latest message. If the
+// agent has said nothing since theirs (a model may end its turn with no reply),
+// its work is all it has to show, so that stays open too (`silent`).
 function conversationOutline(entries, options) {
   const live = !!options?.live, asking = !!options?.asking;
   const kinds = entries.map((entry) => {
     if (entry.type === 'input-request') return 'spine';
     if (entry.type === 'explanation') return 'note';
+    if (entry.type === 'earlier-steps') return 'work';
     if (entry.type === 'activity') return entry.activity?.kind !== 'message' ? 'work' : entry.answer ? 'answer' : 'said';
     const m = entry.message || {};
     const origin = messageOrigin(m);
@@ -15313,6 +15452,7 @@ function conversationOutline(entries, options) {
     if (end < entries.length) keep(lastSaid(start, end)); // what they answered
   });
   if (asking) keep(lastSaid(0, entries.length));
+  const silentFrom = asking && lastSaid(starts.at(-1), entries.length) < 0 ? starts.at(-1) : Infinity;
   reply.delete(-1);
   reply.forEach(keep);
   for (let i = 1; i < entries.length; i++) if (kinds[i] === 'note') spine[i] = spine[i - 1];
@@ -15325,13 +15465,17 @@ function conversationOutline(entries, options) {
     // One tool step stays a line of its own; a prompt of tavya's, long words
     // meant for the agent, folds even alone.
     const tavyas = run[0].type === 'message' && run[0].message?.role === 'user';
-    if (run.length === 1 && !tavyas) items.push({ entry: run[0] });
+    if (run.length === 1 && !tavyas && run[0].type !== 'earlier-steps') items.push({ entry: run[0] });
     else {
       const latest = run.findLast((entry, k) => said(kinds[i + k]));
-      items.push({ fold: true, entries: run, key: `fold:${run[0].sourceKey || run[0].activityRef || i}`,
+      // Named by what it follows, so reading its earlier steps keeps it open.
+      // What was said around it bounds its time: a turn may go on past it.
+      const after = entries[i - 1], before = entries[end];
+      items.push({ fold: true, entries: run, key: `fold:${after ? after.activityRef || after.sourceKey || i : ''}`,
+        after: Number(after?.ts) || 0, before: Number(before?.ts) || Infinity,
         automatic: run.filter((entry, k) => kinds[i + k] === 'prompt').length,
         latest: latest || run.find((entry, k) => kinds[i + k] === 'prompt'),
-        live: live && end === entries.length });
+        live: live && end === entries.length, silent: i >= silentFrom && !tavyas });
     }
     i = end;
   }
@@ -15346,6 +15490,18 @@ function foldDuration(from, to) {
   return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h${minutes % 60 ? ` ${minutes % 60} min` : ''}`;
 }
 
+// When a fold's work began and ended: its turns' own start and end, read or
+// not, but never past what was said just before and after it.
+function foldSpan(fold) {
+  const times = (pick) => fold.entries.map(pick).map(Number).filter((ts) => ts > 100000000000);
+  const starts = times((entry) => entry.message?.ts ?? entry.ts);
+  const ends = times((entry) => entry.message?.ts ?? entry.endTs ?? entry.ts);
+  if (!starts.length) return { from: 0, to: 0 };
+  const after = fold.after > 100000000000 ? fold.after : 0;
+  const before = fold.before > 100000000000 ? fold.before : Infinity;
+  return { from: Math.max(Math.min(...starts), after), to: Math.min(Math.max(...ends), before) };
+}
+
 // One line of a message, without its Markdown, to say where things stand.
 function foldPreview(text) {
   const line = String(text ?? '').split('\n').map((l) => l.trim()).find(Boolean) || '';
@@ -15355,9 +15511,9 @@ function foldPreview(text) {
 // A fold's one line: how long the agent worked, or how many follow-ups tavya
 // sent it on its own and where things stand now.
 function conversationFoldHead(fold) {
-  const real = fold.entries.map((entry) => Number(entry.message?.ts ?? entry.ts)).filter((ts) => ts > 100000000000);
-  const span = real.length > 1 ? foldDuration(real[0], real.at(-1)) : '';
-  const steps = fold.entries.length;
+  const { from, to } = foldSpan(fold);
+  const span = to > from ? foldDuration(from, to) : '';
+  const steps = fold.entries.reduce((sum, entry) => sum + (entry.type === 'earlier-steps' ? entry.turn.missing : 1), 0);
   const latest = fold.latest?.message?.text ?? fold.latest?.activity?.title;
   // Only tavya's notes (a grant, a pause ending): say what the first one is.
   const notes = fold.entries.every((entry) => entry.type === 'message' && entry.message?.role === 'user');
@@ -15936,6 +16092,13 @@ function renderConversationEntry(entry, v = S.view) {
     const escalate = v.waitingFor?.kind === 'human' || v.waitingFor?.kind === 'parent'
       ? `<button class="btn sm ghost escalate-request" title="Pass this to someone who can answer">Escalate…</button>` : '';
     return `<div class="msg agent input-request"><div class="msg-meta"><span class="role">${v.waitingFor?.reason === 'error' ? 'Needs attention' : 'Input requested'}</span><span class="msg-meta-gap"></span>${escalate}</div>${v.waitingFor?.reason === 'error' ? taskErrorHtml(entry.request.text, v.projectId, v.taskId) : `<div class="msg-text${md}">${renderWaitDetail(entry.request.text, v, math, formContext(entry))}</div>`}${entry.resourceReview ? resourceReviewPlaceholder() : ''}${explainMessageAffordance(entry, v)}</div>`;
+  }
+  if (entry.type === 'earlier-steps') {
+    const { turn, missing } = entry.turn;
+    const label = `${missing} earlier step${missing === 1 ? '' : 's'}`;
+    if (entry.inherited) return `<div class="fold-earlier"><a data-spa href="${esc(taskUrl(v.taskId))}">${label}</a></div>`;
+    const loading = !!S.taskSteps?.loading?.has(turn);
+    return `<div class="fold-earlier"><button type="button" class="btn sm" data-earlier-steps="${esc(turn)}"${loading ? ' disabled aria-busy="true"' : ''}>${loading ? 'Loading earlier steps…' : `Show ${label}`}</button></div>`;
   }
   if (entry.type === 'message') {
     const m = entry.message;
