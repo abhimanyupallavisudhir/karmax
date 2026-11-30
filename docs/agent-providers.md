@@ -168,6 +168,20 @@ recording `turn.ended { reason: "failed", error: { code, message } }` in its
 session. tavya reads both as the provider's failure, so a plan's quota parks
 the task on its reset like Claude's and Codex's.
 
+**Antigravity's tool budget.** Antigravity 1.5.20 caps the tool declarations
+it sends a model (about 118 KB as it writes them: ~26 KB of its own, each MCP
+tool with a `toolSummary` argument added) and, past the cap, silently drops the
+largest tools of any server. It gives a session's MCP servers about 5 s to
+answer `initialize` and 10 s in all, then runs without them. All of tavya's 78
+sandbox tools took 91 KB of that budget, so the model lost `create_review_info`
+in CI, and a browser-sized task server (chrome-devtools-mcp: 29 tools, 20 KB)
+cost it `open_pr`, `pause`, `create_sub_task` and more. So Antigravity gets
+every turn-local control, then the essential platform tools, up to 36 KB of
+tavya's own declarations (`harnessTools`, `ANTIGRAVITY_TOOL_BYTES`); every
+other operation goes through `platform_request`. That leaves room for the
+browser and a small server more; a task with several large servers can still
+exceed it, and Antigravity then drops the largest.
+
 **What going live needs, per plan.** Turn its switch on. Then:
 - *Antigravity*: nothing. The host fetches the CLI (a ~100 MB download, 280
   MB unpacked) at the first sign-in or model listing, each new sandbox at its

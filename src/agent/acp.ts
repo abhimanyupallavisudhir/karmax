@@ -34,14 +34,15 @@ import {
 import { karmaxHome } from '../config/paths.js';
 import { ensureAntigravityCli, localProviderCli } from './provider-cli.js';
 import { ensureKimiLoginFresh, staleKimiTokens } from './kimi-logins.js';
-import { fileSessions } from './acp-harnesses.js';
+import { fileSessions, harnessTools } from './acp-harnesses.js';
+import { PLATFORM_MCP_TOOLS_ENV } from '../mcp/tool-filter.js';
 import { antigravityTokenStale, ensureAntigravityLoginFresh } from './antigravity-logins.js';
 import { withTimeout } from '../util/timeout.js';
 import { messagesToDeliver, conversationToPromptText } from './history.js';
 import { collectAcpImageBlocks } from './images.js';
 import { activityDetail, toolActivityDetail } from './activity.js';
 import { createCustodyEnv, registerAgent, unregisterAgent, killAgent } from './custody.js';
-import { PLATFORM_TOOL_SCHEMAS, platformToolHandlers } from './tools.js';
+import { PLATFORM_TOOL_SCHEMAS, SDK_CONTROL_TOOL_NAMES, platformToolHandlers } from './tools.js';
 import { CONTROL_SERVER_NAME, CONTROL_SOCKET_ENV, CONTROL_TOKEN_ENV, CONTROL_TOOLS_ENV, controlMcpServerSpec, remoteControlBridge,
   startControlBridge, type ControlBridge, type RemoteControlBridge } from './control-bridge.js';
 import { trackProcess } from '../util/processes.js';
@@ -367,6 +368,11 @@ function mcpServers(input: TurnInput, control?: ControlBridge, remote?: { turn: 
     ];
   }
   const gateway = platformMcpSpec(process.env.KARMAX_GATEWAY_URL ?? 'http://127.0.0.1:4505');
+  // A harness that caps its tool declarations gets the durable tools that fit
+  // (the controls come through the bridge below).
+  const offered = harnessTools(input.profile.provider, PLATFORM_TOOL_SCHEMAS, SDK_CONTROL_TOOL_NAMES);
+  if (offered.length < PLATFORM_TOOL_SCHEMAS.length) gateway.env = { ...gateway.env,
+    [PLATFORM_MCP_TOOLS_ENV]: offered.filter((tool) => !SDK_CONTROL_TOOL_NAMES.has(tool.name)).map((tool) => tool.name).join(',') };
   const declared = [
     { name: 'karmax', ...gateway },
     ...(control ? [{ name: CONTROL_SERVER_NAME, ...controlMcpServerSpec(control) }] : []),
@@ -595,7 +601,7 @@ export class AcpAdapter implements AgentAdapter {
         // they mutate (control-bridge.ts). In a sandbox they also carry the
         // durable platform tools, as remote Claude and Codex do. Their list
         // goes with the turn's files, so the harness sees them at once.
-        remoteBridge = remoteControlBridge(handlers, PLATFORM_TOOL_SCHEMAS);
+        remoteBridge = remoteControlBridge(handlers, harnessTools(this.provider, PLATFORM_TOOL_SCHEMAS, SDK_CONTROL_TOOL_NAMES));
         remoteTurn = await prepareRemoteAcpTurn(runtimeWorld, { provider: this.provider, localHome, session: input.session,
           systemPrompt: input.systemPrompt, ...(remoteBridge ? { controlTools: remoteBridge.tools } : {}) });
         systemPrompt = `{file:${remoteTurn.promptFile}}`;

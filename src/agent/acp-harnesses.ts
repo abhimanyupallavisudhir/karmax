@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Provider } from '../domain/types.js';
 import { ANTIGRAVITY_TOKEN_FILE } from './provider-registry.js';
+import type { ToolSchema } from './tools.js';
 
 /**
  * What tavya needs to know of an ACP harness's home beyond its environment
@@ -111,4 +112,44 @@ export function kimiSandboxCredential(content: Buffer): Buffer {
     if (!token || typeof token !== 'object') return content;
     return Buffer.from(JSON.stringify({ ...token, refresh_token: '', expires_at: 0 }));
   } catch { return content; }
+}
+
+/** Antigravity's share of its per-session tool budget, in bytes of tavya's own
+ * declarations (`toolBytes`). Antigravity 1.5.20 caps the declarations it
+ * sends a model (about 118 KB as it writes them: its own ~26 KB, then every
+ * MCP server's, each tool with a `toolSummary` argument it adds) and, past the
+ * cap, silently drops the largest tools, whichever server they come from. All
+ * 78 of tavya's sandbox tools took 91 KB of it, so the model lost
+ * `create_review_info` (CI, 2026-11-30, task #1098) and a task's own MCP server
+ * (the browser) would cost it `pause`, `create_sub_task` or `open_pr`. This
+ * keeps about 45 KB free for a task's servers. */
+export const ANTIGRAVITY_TOOL_BYTES = 36_000;
+
+/** After the turn-local controls, the platform tools a harness with a small
+ * budget gets first; `platform_request` reaches every other operation. */
+const ESSENTIAL_PLATFORM_TOOLS = ['platform_request', 'notify', 'escalate_to_human', 'escalate', 'update_todo',
+  'message_agent', 'find_task', 'get_task', 'list_tasks', 'read_wiki', 'search_wiki', 'my_authorization',
+  'request_permission', 'list_connections', 'search_connection_tools', 'execute_connection_tool', 'request_connection'];
+
+/** A tool's declaration as an MCP server lists it. */
+export const toolBytes = (tool: ToolSchema) =>
+  JSON.stringify({ name: tool.name, description: tool.description, inputSchema: tool.parameters }).length;
+
+/** The tools a harness is offered: all of them, except where the harness caps
+ * its tool declarations (Antigravity). There every turn-local control comes
+ * first, then the essential platform tools, then the rest while they fit. */
+export function harnessTools(provider: Provider, tools: ToolSchema[], controls: ReadonlySet<string>): ToolSchema[] {
+  if (provider !== 'antigravity') return tools;
+  const rank = (tool: ToolSchema) => controls.has(tool.name) ? -1
+    : ESSENTIAL_PLATFORM_TOOLS.includes(tool.name) ? ESSENTIAL_PLATFORM_TOOLS.indexOf(tool.name) : ESSENTIAL_PLATFORM_TOOLS.length;
+  const ordered = tools.map((tool, index) => ({ tool, index })).sort((a, b) => rank(a.tool) - rank(b.tool) || a.index - b.index);
+  let used = 0;
+  const chosen = new Set<ToolSchema>();
+  for (const { tool } of ordered) {
+    const bytes = toolBytes(tool);
+    if (!controls.has(tool.name) && used + bytes > ANTIGRAVITY_TOOL_BYTES) continue;
+    chosen.add(tool);
+    used += bytes;
+  }
+  return tools.filter((tool) => chosen.has(tool));
 }

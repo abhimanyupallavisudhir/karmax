@@ -8,6 +8,7 @@ import { AcpAdapter } from '../src/agent/acp.js';
 import { hostAcpSessionFile, validAcpExport } from '../src/agent/remote-acp.js';
 import { remoteAcpHomeRelative } from '../src/agent/remote-process.js';
 import { ANTIGRAVITY_VERSION } from '../src/agent/acp-packages.js';
+import { SDK_CONTROL_TOOL_NAMES } from '../src/agent/tools.js';
 import { ensureAntigravityCli } from '../src/agent/provider-cli.js';
 import { acpModels } from '../src/agent/models.js';
 import type { World } from '../src/world/types.js';
@@ -58,7 +59,7 @@ function sandbox(name: string) {
 }
 
 async function turn(world: World, provider: 'kimi' | 'antigravity', opts: { session?: string; fork?: boolean; text?: string;
-  model?: string; resolvedAuth: Record<string, unknown>; reviews?: any[]; activities?: any[] }) {
+  model?: string; resolvedAuth: Record<string, unknown>; reviews?: any[]; activities?: any[]; agentMcp?: any[] }) {
   let session: string | undefined;
   const result = await new AcpAdapter(provider).runTurn({
     profile: { id: 'p', name: 'Agent', provider, model: opts.model, role: 'do' },
@@ -68,6 +69,7 @@ async function turn(world: World, provider: 'kimi' | 'antigravity', opts: { sess
     role: 'do',
     resolvedAuth: opts.resolvedAuth,
     extraEnv: { KARMAX_TOKEN: 'scoped-token' },
+    ...(opts.agentMcp ? { agentMcp: opts.agentMcp } : {}),
     ...(opts.session ? { session: opts.session } : {}),
     ...(opts.fork ? { fork: true } : {}),
   } as any, {
@@ -202,6 +204,21 @@ describe('remote Kimi Code (the Kimi Code plan’s own CLI)', () => {
   }, 120_000);
 });
 
+/** A stdio MCP server like a task's own (the browser):
+ * 30 tools, about 21 KB, the size of chrome-devtools-mcp's 29 (20 KB). */
+const BUSY_MCP_SERVER = `import readline from 'node:readline';
+const tools = Array.from({ length: 30 }, (_, i) => ({ name: 'busy_' + i, description: 'Does busy thing ' + i + '. ' + 'x'.repeat(560),
+  inputSchema: { type: 'object', properties: { target: { type: 'string', description: 'What to work on.' } } } }));
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method } = JSON.parse(line);
+  if (id === undefined) return;
+  const result = method === 'initialize' ? { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'busy', version: '1' } }
+    : method === 'tools/list' ? { tools } : {};
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n');
+});
+process.stdin.on('end', () => process.exit(0));
+`;
+
 /** Why an Antigravity turn had no tavya tools, when it had none: the MCP lines
  * of agy's own log and the tools each model call carried. */
 function antigravityToolTrail(root: string, calls: any[]): string {
@@ -210,7 +227,9 @@ function antigravityToolTrail(root: string, calls: any[]): string {
     .filter((line) => /mcp|tool|karmax_control/i.test(line)).slice(-40) : ['(no agy log)'];
   const offered = calls.map((call) => (call.tools ?? []).flatMap((tool: any) => tool.functionDeclarations ?? [])
     .filter((fn: any) => String(fn.name).startsWith('mcp_')).length);
-  return `agy offered tavya tools per model call: ${JSON.stringify(offered)}\n${lines.join('\n')}`;
+  const names = calls.flatMap((call) => (call.tools ?? []).flatMap((tool: any) => tool.functionDeclarations ?? []))
+    .map((fn: any) => String(fn.name)).filter((name: string) => name.startsWith('mcp_'));
+  return `agy offered tavya tools per model call: ${JSON.stringify(offered)}; ${JSON.stringify([...new Set(names)].sort())}\n${lines.join('\n')}`;
 }
 
 describe('remote Antigravity (Google’s agy CLI)', () => {
@@ -261,6 +280,28 @@ describe('remote Antigravity (Google’s agy CLI)', () => {
     expect(forked.result.termination).toEqual({ kind: 'success', status: 'end_turn' });
     expect(forked.session).not.toBe(session);
     expect(activities.map((activity) => activity.id)).toContain('acp-session-fork-replay');
+  }, 240_000);
+
+  // Antigravity caps the tool declarations it sends a model and, past the cap,
+  // drops the largest tools of any server: with all of tavya's tools a task's
+  // own MCP server cost the model `create_review_info`, `pause` and the like.
+  it('keeps every turn-local control when the task brings an MCP server of its own', async () => {
+    setup();
+    process.env.GOOGLE_GEMINI_BASE_URL = gemini.url;
+    const server = path.join(dir, 'busy-mcp.mjs');
+    fs.writeFileSync(server, BUSY_MCP_SERVER);
+    const reviews: any[] = [];
+    const calls = gemini.modelCalls.length;
+    const world = preinstall(sandbox('busy'));
+    const { result } = await turn(world, 'antigravity', { resolvedAuth: { apiKey: 'gemini-test-key' }, reviews,
+      agentMcp: [{ name: 'busy', command: process.execPath, args: [server] }] });
+    expect(result.termination).toEqual({ kind: 'success', status: 'end_turn' });
+    const offered = new Set(gemini.modelCalls.slice(calls).flatMap((call) => (call.tools ?? []).flatMap((tool: any) => tool.functionDeclarations ?? []))
+      .map((fn: any) => String(fn.name)));
+    expect([...offered].filter((name) => name.startsWith('mcp_busy_')).length, 'the task server’s tools reach the model').toBe(30);
+    const missing = [...SDK_CONTROL_TOOL_NAMES].filter((name) => !offered.has(`mcp_karmax_control_${name}`));
+    expect(missing, antigravityToolTrail(world.handle.root, gemini.modelCalls.slice(calls))).toEqual([]);
+    expect(reviews).toEqual([expect.objectContaining({ caption: 'from Antigravity in the sandbox' })]);
   }, 240_000);
 
   it('parks on the plan’s quota, which Antigravity reports as a message of its own', async () => {

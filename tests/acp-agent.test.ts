@@ -430,3 +430,30 @@ describe('ACP adapters and remote worlds', () => {
       .rejects.toThrow(/cannot run in a remote \(cloud sandbox\) world/);
   });
 });
+
+// Antigravity caps the tool declarations it sends a model and drops the largest
+// past the cap, so tavya chooses what it gets (acp-harnesses.ts).
+describe('tools offered to a harness with a tool budget', () => {
+  it('gives Antigravity every turn-local control and the essential platform tools, within its share', async () => {
+    const { harnessTools, toolBytes, ANTIGRAVITY_TOOL_BYTES } = await import('../src/agent/acp-harnesses.js');
+    const { PLATFORM_TOOL_SCHEMAS, SDK_CONTROL_TOOL_NAMES } = await import('../src/agent/tools.js');
+    const offered = harnessTools('antigravity', PLATFORM_TOOL_SCHEMAS, SDK_CONTROL_TOOL_NAMES);
+    const names = offered.map((tool) => tool.name);
+    expect(names).toEqual(expect.arrayContaining([...SDK_CONTROL_TOOL_NAMES, 'platform_request', 'notify', 'escalate_to_human', 'update_todo']));
+    expect(offered.reduce((sum, tool) => sum + toolBytes(tool), 0)).toBeLessThanOrEqual(ANTIGRAVITY_TOOL_BYTES);
+    expect(offered.length).toBeLessThan(PLATFORM_TOOL_SCHEMAS.length);
+    // In the catalog's own order, and every other harness gets them all.
+    expect(names).toEqual(PLATFORM_TOOL_SCHEMAS.map((tool) => tool.name).filter((name) => names.includes(name)));
+    for (const provider of ['opencode', 'kimi', 'claude', 'codex'] as const)
+      expect(harnessTools(provider, PLATFORM_TOOL_SCHEMAS, SDK_CONTROL_TOOL_NAMES)).toBe(PLATFORM_TOOL_SCHEMAS);
+  });
+
+  it('lists only the chosen tools from the local platform MCP server', async () => {
+    const { PLATFORM_MCP_TOOLS_ENV, platformMcpTools } = await import('../src/mcp/tool-filter.js');
+    expect(platformMcpTools({})).toBeUndefined();
+    expect([...platformMcpTools({ [PLATFORM_MCP_TOOLS_ENV]: 'notify,platform_request' })!]).toEqual(['notify', 'platform_request']);
+    const { createPlatformMcpServer } = await import('../src/platform/mcp.js');
+    const server: any = createPlatformMcpServer({} as any, { tools: new Set(['notify', 'platform_request']) });
+    expect(Object.keys(server._registeredTools).sort()).toEqual(['notify', 'platform_request']);
+  });
+});
