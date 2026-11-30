@@ -16,12 +16,14 @@ export interface AgentStep {
   participant?: string;
 }
 
-/** A turn some of whose steps a page was not given. */
+/** A whole turn, however many of its steps a page was given. */
 export interface StepTurn {
   turn: string;
   role?: string;
   participant?: string;
-  /** Of the whole turn, not of what was read of it. */
+  /** Its first and latest events. `steps` counts those up to `last`. */
+  first: number;
+  last: number;
   startedAt: number;
   endedAt: number;
   steps: number;

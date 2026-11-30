@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { AgentStep } from '../src/domain/agent-steps.js';
+import type { AgentStep, StepTurn } from '../src/domain/agent-steps.js';
 import { stepWindow } from '../src/platform/step-window.js';
 import { KarmaxApi } from '../src/platform/api.js';
 import { TokenAuthority } from '../src/platform/tokens.js';
@@ -61,9 +61,10 @@ describe.each(storeBackends)('a task page reads steps ($name)', ({ open }) => {
     // The running turn's own first event comes however old it is.
     expect(ids(page.events)).toEqual(['turn', ...Array.from({ length: 10 }, (_, i) => `s${i + 16}`)]);
     expect(page.turns).toEqual([
-      { turn: 't0/1', role: 'do', participant: 'do', startedAt: T - 600_000, endedAt: T - 400_000, steps: 2 },
-      { turn: 't1/1', role: 'do', participant: 'do', startedAt: T, endedAt: T + 25_000, steps: 26 },
+      { turn: 't0/1', role: 'do', participant: 'do', first: 1, last: 3, startedAt: T - 600_000, endedAt: T - 400_000, steps: 2 },
+      { turn: 't1/1', role: 'do', participant: 'do', first: 4, last: 29, startedAt: T, endedAt: T + 25_000, steps: 26 },
     ]);
+    expect(page.turnsFrom).toBe(0);
     const second = await f.api.taskSteps(f.token, f.task.id, { limit: 10, turn: 't1/1', before: page.from });
     expect(ids(second.events)).toEqual(Array.from({ length: 10 }, (_, i) => `s${i + 6}`));
     const third = await f.api.taskSteps(f.token, f.task.id, { limit: 10, turn: 't1/1', before: second.from });
@@ -84,10 +85,20 @@ describe.each(storeBackends)('a task page reads steps ($name)', ({ open }) => {
 });
 
 describe('step window', () => {
-  it('never calls a turn read in full one with steps missing', () => {
-    const step = (n: number, turn: string): AgentStep => ({ turn, step: `s${n}`, first: n, last: n, startedAt: n, endedAt: n, open: false, role: 'do' });
-    const window = stepWindow([step(1, 'a/1'), step(2, 'a/1'), step(3, 'b/1')], { limit: 1 });
-    expect(window).toMatchObject({ from: 3, seq: 3, turns: [{ turn: 'a/1', steps: 2 }] });
+  const step = (n: number, turn: string): AgentStep => ({ turn, step: `s${n}`, first: n, last: n, startedAt: n, endedAt: n, open: false, role: 'do' });
+  const turn = (id: string, first: number, last: number, steps: number): StepTurn => ({ turn: id, first, last, startedAt: first, endedAt: last, steps });
+
+  it('names only the turns it does not give in full', () => {
+    expect(stepWindow({ newest: [step(3, 'b/1'), step(2, 'a/1')], turns: [turn('a/1', 1, 2, 2), turn('b/1', 3, 3, 1)], limit: 1 }))
+      .toEqual({ seqs: [3], from: 3, seq: 3, turns: [turn('a/1', 1, 2, 2)] });
+  });
+
+  it('misses nothing it has when steps were written between its reads', () => {
+    // The turns were read before step 4, or after: neither lacks a step of those given.
+    const newest = [step(4, 'a/1'), step(2, 'a/1')];
+    expect(stepWindow({ newest, turns: [turn('a/1', 2, 2, 1)], limit: 5 }).turns).toEqual([]);
+    // One begun after the steps were read arrives live.
+    expect(stepWindow({ newest, turns: [turn('a/1', 2, 4, 2), turn('b/1', 5, 5, 1)], limit: 5 }).turns).toEqual([]);
   });
 });
 

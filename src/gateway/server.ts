@@ -7705,6 +7705,13 @@ export class Gateway {
           return this.json(res, 400, { error: `steps must be a whole number from 1 to ${CONVERSATION_WINDOW_MAX}, and before an event's seq` });
         return this.json(res, 200, await api.taskSteps(token, eventsMatch[1]!, { limit: steps, turn, before }));
       }
+      if (eventsMatch && method === 'GET' && url.searchParams.has('turns')) {
+        const turns = conversationWindowSize(url.searchParams.get('turns'));
+        const before = Number(url.searchParams.get('before'));
+        if (!turns || !Number.isSafeInteger(before) || before <= 0)
+          return this.json(res, 400, { error: `turns must be a whole number from 1 to ${CONVERSATION_WINDOW_MAX}, and before a time in milliseconds` });
+        return this.json(res, 200, await api.taskTurns(token, eventsMatch[1]!, turns, before));
+      }
       if (eventsMatch && method === 'GET') {
         const since = Number(url.searchParams.get('since') ?? '0');
         const rawLimit = Number(url.searchParams.get('limit') ?? '0');

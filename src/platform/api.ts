@@ -7266,7 +7266,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       const cut = all.findIndex((message) => Number(message.ts) > 100_000_000_000 && Number(message.ts) > until);
       const messages = cut < 0 ? all : all.slice(0, cut);
       const mine = (event: { role?: string }) => shared || event.role === sourceRole;
-      const window = stepWindow((await this.deps.store.agentSteps(source.id, until)).filter(mine), { limit: FORK_HISTORY_STEPS });
+      const window = stepWindow({ limit: FORK_HISTORY_STEPS,
+        ...(await this.deps.store.newestStepsUntil(source.id, FORK_HISTORY_STEPS, until, shared ? undefined : sourceRole)) });
       const events = [...(await this.deps.store.eventsBySeq(source.id, window.seqs)),
         ...(await this.deps.store.conversationEvents(source.id, CONVERSATION_EVENTS, until))
           .filter((event) => mine(event.payload as { role?: string }))].sort((a, b) => a.seq - b.seq);
@@ -7348,15 +7349,33 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
   }
 
   /** The newest `limit` steps of a task's agents, with what else its
-   * conversation is drawn from; with `turn`, only that turn's steps before
-   * event `before`, for a page that was told it has more. */
+   * conversation is drawn from and the newest turns not given in full (earlier
+   * turns began by `turnsFrom`: `taskTurns`); with `turn`, only that turn's
+   * steps before event `before`. */
   async taskSteps(token: string, taskId: string, { limit, turn, before }: { limit: number; turn?: string; before?: number }) {
     const task = (await this.deps.store.getTask(taskId));
     (await this.require(token, 'list_events', { projectId: task?.projectId, taskId }));
-    const { seqs, ...window } = stepWindow((await this.deps.store.agentSteps(taskId)), { limit, turn, before });
-    const [steps, others] = await Promise.all([this.deps.store.eventsBySeq(taskId, seqs),
-      turn === undefined ? this.deps.store.conversationEvents(taskId, CONVERSATION_EVENTS) : []]);
-    return { ...window, events: [...steps, ...others].sort((a, b) => a.seq - b.seq) };
+    const store = this.deps.store;
+    if (turn !== undefined) {
+      const { seqs, ...window } = stepWindow({ newest: await store.stepsOfTurn(taskId, turn, limit, before), limit });
+      return { ...window, turnsFrom: 0, events: await store.eventsBySeq(taskId, seqs) };
+    }
+    const read = await store.newestSteps(taskId, limit);
+    const newestTurns = await store.agentTurns(taskId, limit);
+    // Those of the steps were read with them: they come last, and count.
+    const { seqs, ...window } = stepWindow({ ...read, turns: [...newestTurns, ...read.turns], limit });
+    const [steps, others] = await Promise.all([store.eventsBySeq(taskId, seqs), store.conversationEvents(taskId, CONVERSATION_EVENTS)]);
+    return { ...window, turnsFrom: newestTurns.length < limit ? 0 : newestTurns.at(-1)!.startedAt,
+      events: [...steps, ...others].sort((a, b) => a.seq - b.seq) };
+  }
+
+  /** The newest `limit` turns begun by time `before` (inclusive: several may
+   * have begun at once), for a page reading messages from before `turnsFrom`. */
+  async taskTurns(token: string, taskId: string, limit: number, before: number) {
+    const task = (await this.deps.store.getTask(taskId));
+    (await this.require(token, 'list_events', { projectId: task?.projectId, taskId }));
+    const turns = await this.deps.store.agentTurns(taskId, limit, before);
+    return { turns, turnsFrom: turns.length < limit ? 0 : turns.at(-1)!.startedAt };
   }
 
   /** Resolve an Actions request: the calling task, which it is recorded on,

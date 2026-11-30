@@ -131,6 +131,21 @@ it('shows a running turn from its own start, and names the steps it has not read
       await live.close();
     });
 
+    await step('work from before the turns it was told of is read with the messages around it', async () => {
+      // One message, then 700 turns of 2 steps: a page is told of the newest 300 turns at a time.
+      const many = await create('Many turns', [{ id: 'm0', role: 'user', text: 'Keep watch.', ts: at(0), author: 'ada' }] as unknown as Message[], undefined);
+      for (let t = 0; t < 700; t++) {
+        await many.turn(`t${t}`, at(1) + t * 10_000, 'started');
+        await many.event(`t${t}`, at(1) + t * 10_000 + 5_000, `c${t}`, 'completed');
+      }
+      const reads: string[] = [];
+      page.on('request', (request) => { if (request.url().includes('/events?turns=')) reads.push(request.url()); });
+      await open(page, many.num);
+      await expect.poll(() => page.locator('#ck-thread .fold-count').last().innerText()).toBe('1400 steps');
+      expect(await page.locator('#ck-thread .fold-label').last().innerText()).toBe('Worked 1 h 57 min');
+      expect(reads).toHaveLength(2);
+    });
+
     await step('earlier steps are read in place, and the fold stays open', async () => {
       await open(page, long.num);
       const running = page.locator('#ck-thread details.conv-fold').nth(1);

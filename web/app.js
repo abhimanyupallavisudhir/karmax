@@ -12033,14 +12033,15 @@ function addTaskEvent(ev) {
     && new Set(S.taskEvents.map(stepKey)).size > LIVE_STEPS) refreshTaskHistory(ev.taskId, { quiet: true });
 }
 // The turns a window says have more steps, each with how many it lacks of them
-// (`missing`): those counted when it was read, less those held since.
+// (`missing`): those counted up to its `last` event, less those held.
 function unreadTurns(events, steps) {
   if (!steps?.turns?.length) return [];
+  const counted = new Map(steps.turns.map((turn) => [turn.turn, turn.last]));
   const held = new Map();
   for (const event of events) {
     const key = stepKey(event);
-    if (!key || (steps.seq && event.seq != null && event.seq > steps.seq)) continue;
-    const turn = stepTurn(event);
+    const turn = key && stepTurn(event);
+    if (!key || !counted.has(turn) || (event.seq != null && event.seq > counted.get(turn))) continue;
     if (!held.has(turn)) held.set(turn, new Set());
     held.get(turn).add(key);
   }
@@ -12075,6 +12076,26 @@ async function loadEarlierSteps(turn) {
   }
 }
 
+// The window names only its newest turns. A page showing messages from before
+// them reads earlier ones, so that work is not missing between them.
+function loadEarlierTurns(v, t) {
+  const steps = S.taskSteps;
+  const oldest = (t.messages || []).map((message) => Number(message.ts)).find((ts) => ts > 100000000000);
+  if (!steps?.turnsFrom || !oldest || oldest >= steps.turnsFrom || steps.readingTurns) return;
+  steps.readingTurns = true; // once failed, until the next refresh
+  api(`/api/tasks/${encodeURIComponent(v.taskId)}/events?turns=${STEP_WINDOW}&before=${steps.turnsFrom}`).then((page) => {
+    if (S.taskSteps !== steps) return;
+    const known = new Set(steps.known);
+    const earlier = page.turns.filter((turn) => !known.has(turn.turn));
+    steps.known = [...known, ...earlier.map((turn) => turn.turn)];
+    steps.turns = [...steps.turns, ...earlier];
+    // Only turns that began at once, all read already, could repeat a page.
+    steps.turnsFrom = earlier.length ? page.turnsFrom : 0;
+    steps.readingTurns = false;
+    scheduleTaskPageRender();
+  }, () => {});
+}
+
 async function refreshTaskHistory(taskId, options) {
   const quiet = !!options?.quiet;
   const rec = taskRecord(taskId);
@@ -12090,7 +12111,7 @@ async function refreshTaskHistory(taskId, options) {
     // some the page missed while it was away. Those its reader asked for stay.
     const asked = !!S.taskSteps?.asked;
     if (!asked) S.taskEvents = (S.taskEvents || []).filter((event) => event.type !== 'agent.activity' || event.seq == null || event.seq > steps.seq);
-    S.taskSteps = { ...steps, asked };
+    S.taskSteps = { ...steps, known: steps.turns.map((turn) => turn.turn), asked };
     mergeTaskHistory(events);
     return events;
   } catch (error) {
@@ -14921,6 +14942,7 @@ function conversationPane(v, t) {
   const question = before?.entry.type === 'message' && messageOrigin(before.entry.message) === 'person' ? before : null;
   const opened = S.conversationFolds?.[`${v.taskId}/${t.role}`] || {};
   loadForkHistory(v, t.role);
+  loadEarlierTurns(v, t);
   const inherited = t.from > 0 ? '' : inheritedConversationHtml(v, t, opened);
   const msgs = historyStatus + inherited + earlierMessagesHtml(v, t) + (outline.map((item) => item.fold
     ? conversationFoldHtml(item, item.key, opened, row)

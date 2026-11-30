@@ -90,7 +90,7 @@ describe('GET /api/tasks/:id/fork-history', () => {
     expect(history.turns).toEqual([]);
     for (let i = 0; i < 350; i++) (await event(T + 1000 + i, `s${i}`, 'completed'));
     history = (await read());
-    expect(history.turns).toEqual([{ turn: 't1/1', role: 'do', startedAt: T + 1, endedAt: T + 1349, steps: 352 }]);
+    expect(history.turns).toMatchObject([{ turn: 't1/1', role: 'do', startedAt: T + 1, endedAt: T + 1349, steps: 352 }]);
     (await f.store.close());
   });
 
