@@ -324,10 +324,12 @@ function unsavedState(region) {
 }
 const SAVE_STATE_TEXT = { dirty: 'Unsaved changes', saving: 'Saving…', saved: 'Saved', error: 'Not saved' };
 /** Paint a `.save-state` note: dirty | saving | saved | error, or '' to hide it. */
-function paintSaveState(note, state, text = SAVE_STATE_TEXT[state] || '') {
+// `why`: the full reason, on hover, for a note too short to hold it.
+function paintSaveState(note, state, text = SAVE_STATE_TEXT[state] || '', why = '') {
   if (!note) return;
   note.dataset.state = state || '';
   note.textContent = state ? text : '';
+  note.title = why;
 }
 function paintUnsaved(region) {
   const button = region.querySelector('[data-unsaved-save]');
@@ -11116,7 +11118,10 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
         // the latest edit existed only in this tab. Keep the form open and the
         // dirty signature retryable, but tell the user the durable write missed.
         if (activeFormToken === formToken) {
-          paintSaveState($('#tf-savestate'), 'error', `${editInPlace ? 'Not saved' : 'Draft not saved'} — keep editing to retry`);
+          // An edit never disarms it by accident: with no trigger left the
+          // server refuses (would_disarm) and says why; Return to draft is the way.
+          if (error?.code === 'would_disarm') paintSaveState($('#tf-savestate'), 'error', 'Not saved — add a trigger, or Return to draft', error.message);
+          else paintSaveState($('#tf-savestate'), 'error', `${editInPlace ? 'Not saved' : 'Draft not saved'} — keep editing to retry`);
         }
       }
     });

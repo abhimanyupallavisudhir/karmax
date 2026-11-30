@@ -3,11 +3,14 @@
 // Opening it must never throw ("Cannot read properties of null"): a task waiting
 // for its trigger opens as its editable form, like a draft, and any other task
 // without a view says it has not started. Background refreshes stay quiet too.
+// An auto-save the server refuses because it would disarm the task (its last
+// trigger removed mid-edit) says so in the form's save note, with why on hover.
 const { chromium } = require('playwright');
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
 const root = __dirname;
+const DISARM_REFUSAL = 'Not saved: it would have no trigger left, so it could not stay armed and would become a draft. Keep or add a trigger, or return it to a draft on purpose (Return to draft; keepArmed: false).';
 
 (async () => {
   const browser = await chromium.launch({ args: ['--no-sandbox'] });
@@ -24,6 +27,8 @@ const root = __dirname;
       if (p.startsWith('/api/')) {
         let data = [];
         if (p === '/api/tasks/t1' || p === '/api/tasks/t2') return route.fulfill({ body: 'null', contentType: 'application/json' });
+        if (p === '/api/tasks/t1/params' && route.request().method() === 'PATCH')
+          return route.fulfill({ status: 409, json: { error: DISARM_REFUSAL, code: 'would_disarm' } });
         else if (p.endsWith('/attempts')) return route.fulfill({ body: 'null', contentType: 'application/json' });
         else if (p.endsWith('/sessions')) data = {};
         else if (p.includes('/defaults/')) data = { task: { inherited: {} } };
@@ -56,6 +61,12 @@ const root = __dirname;
     await open('t1');
     await page.locator('#tf-page').waitFor();
     assert.deepEqual(await page.evaluate(() => window.toasts), [], 'no error toast');
+    // An edit the server refuses as a disarm: the note says what to do, the hover why.
+    await page.locator('#tf-body textarea').first().fill('Write them, briefly');
+    const note = page.locator('#tf-savestate');
+    await page.waitForFunction(() => document.querySelector('#tf-savestate')?.dataset.state === 'error');
+    assert.equal(await note.textContent(), 'Not saved — add a trigger, or Return to draft');
+    assert.equal(await note.getAttribute('title'), DISARM_REFUSAL);
 
     await open('t2');
     await page.getByText('Not started yet').waitFor();

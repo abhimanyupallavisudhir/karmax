@@ -120,7 +120,7 @@ import type { ServiceConnection } from '../integrations/service-connections.js';
 import { itemHandle, loosensPolicy } from '../autonomy/vault-items.js';
 import { avatarAllows, avatarAuthorizationCapabilities, avatarCallableBy, avatarEnabled, avatarPrincipal, avatarRoleOf, forkedAvatar,
   normalizeAvatarSetting, AVATAR_ROLE_LABELS, type AvatarRole } from './avatars.js';
-import { CapabilityError, ConflictError, NotFoundError, TaskStartedError, ValidationError } from './errors.js';
+import { CapabilityError, ConflictError, NotFoundError, TaskStartedError, ValidationError, WouldDisarmError } from './errors.js';
 import { decidedText, decidersText, decidingPrincipal, decisionMaker, principalTaskId, withDecisionMaker } from './decision-maker.js';
 import { CEO_PRINCIPAL } from './ceo.js';
 import { acceptsQueuedMessages, parsePending, pendingForView, pendingMessagesKey, PENDING_MESSAGES_PREFIX, QUEUED_FOLLOW_UP_ACTION, type PendingMessage, type SentMessage } from './pending-messages.js';
@@ -568,6 +568,24 @@ type WikiSelector = { taskId?: string; task?: string; attempt?: number; branch?:
 
 /** How long what the wiki's remote said of a branch is trusted before it is asked again. */
 const WIKI_REMOTE_BRANCH_MS = 30_000;
+
+/** What GET /api/tasks/:id/params answers (KarmaxApi.taskParams). */
+export interface TaskParamsView {
+  taskId: string;
+  num?: number;
+  title: string;
+  workflow: string;
+  projectId: string;
+  /** draft: not run yet; armed: waiting for its trigger; series: a repeatable
+   *  template whose runs are tasks of their own; started: it has run. */
+  state: 'draft' | 'armed' | 'series' | 'started';
+  /** Its form as stored (prompt, triggers, …), without lifecycle flags or platform metadata. */
+  params: Record<string, unknown>;
+  /** What an edit may change: everything until it starts, then the workflow's in-flight-editable fields. */
+  editable: 'all' | string[];
+  /** In plain words, what an edit does to it. */
+  edit: string;
+}
 
 export class KarmaxApi {
   private remoteWikiReadCache?: RemoteWikiSnapshots;
@@ -4537,6 +4555,17 @@ export class KarmaxApi {
       if (errs.length) throw new Error(`invalid trigger(s): ${errs.join('; ')}`);
       (await this.assertDependenciesReachable(candidate));
     }
+    // An edit never disarms by accident: an armed task or a series that this
+    // edit would leave with nothing to stay armed on is refused, saying what
+    // to do, unless it asked to return to a draft (keepArmed: false). Silently
+    // drafting it (an auto-save between removing a trigger and adding its
+    // replacement) left it a draft for good, saved as "Saved".
+    if (keepArmed && (task.params?.triggerState === 'armed' || isSeries(task.params))
+      && !hasActiveTriggers(base) && !base.repeatable) {
+      throw new WouldDisarmError(isSeries(task.params)
+        ? 'Not saved: without Repeatable or a trigger it would stop being a series and become a draft. Keep Repeatable or a trigger, or return it to a draft on purpose (Return to draft; keepArmed: false).'
+        : 'Not saved: it would have no trigger left, so it could not stay armed and would become a draft. Keep or add a trigger, or return it to a draft on purpose (Return to draft; keepArmed: false).');
+    }
     const start = this.resolveStart(task.workflow, task.workflowVersion,
       (await this.deps.store.getProject(task.projectId))?.organizationId);
     const confirmerField = start?.manifest.params.find((f) => f.type === 'confirmer');
@@ -4797,6 +4826,38 @@ export class KarmaxApi {
     const record = await this.deps.store.taskMetadataAsync(taskId);
     (await this.require(token, 'get_task', { projectId: record?.projectId, taskId }));
     return record?.params?.draft ? (await this.projectDraftView(record, {}, token)) : undefined;
+  }
+
+  /**
+   * GET /api/tasks/:id/params — a task's form as stored: its prompt, triggers
+   * and every other field, for anyone who may read the task. The read twin of
+   * PATCH …/params, and the only read of a task that has not started: an
+   * armed task or a series has no view (GET /api/tasks/:id answers null), so
+   * an agent could not read the prompt it was asked to change (pramana#137).
+   * `edit` says in plain words what an edit does to it.
+   */
+  async taskParams(token: string, taskId: string): Promise<TaskParamsView> {
+    const record = await this.deps.store.taskMetadataAsync(taskId);
+    (await this.require(token, 'get_task', { projectId: record?.projectId, taskId }));
+    if (!record) throw new NotFoundError(`No task ${taskId}`);
+    const stored = (record.params ?? {}) as Record<string, unknown>;
+    const state: TaskParamsView['state'] = stored.draft ? 'draft' : stored.triggerState === 'armed' ? 'armed'
+      : isSeries(stored) ? 'series' : 'started';
+    // Lifecycle flags and platform metadata are not form content: an edit never takes them.
+    const { draft: _d, triggerState: _s, triggerLastFiredAt: _f, triggerPending: _p, ...form } = stored;
+    const params = stripPlatformMetadata({ ...form });
+    const inFlight = [...(record.lastView?.editableParams ?? [])];
+    const patch = `PATCH /api/tasks/${taskId}/params {"params": {"prompt": "…"}}`;
+    const edit = state === 'armed'
+      ? `Waiting for its trigger. ${patch} changes only the fields you send; it stays armed with its triggers. It returns to a draft only with keepArmed: false.`
+      : state === 'series'
+        ? `A repeatable series. ${patch} changes only the fields you send, for its future runs; it stays a series with its triggers. It returns to a draft only with keepArmed: false.`
+        : state === 'draft'
+          ? `A draft. ${patch} changes only the fields you send; it stays a draft until someone runs it.`
+          : `Started: its prompt is the start of its conversation and no longer changes; tell its agent instead (message_agent).${
+            inFlight.length ? ` These can still change with PATCH /api/tasks/${taskId}/params: ${inFlight.join(', ')}.` : ''}`;
+    return { taskId, ...(record.num != null ? { num: record.num } : {}), title: record.title, workflow: record.workflow,
+      projectId: record.projectId, state, params, editable: state === 'started' ? inFlight : 'all', edit };
   }
 
   private async projectDraftView(record: TaskRecord, group?: { committedAttemptId?: string }, token?: string): Promise<TaskView> {
