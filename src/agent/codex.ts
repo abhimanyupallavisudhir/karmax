@@ -651,7 +651,7 @@ export class CodexAdapter implements AgentAdapter {
     // re-emitted thread total is never counted twice.
     const reportedUsage = new ReportedUsage();
     const ownTurns = new Set<string>();
-    let countedThreadTotal: number | undefined;
+    const countedThreadTotals = new Map<string, number>();
     const mcpStartup: any[] = [];
     // Codex Apps is a provider-managed, optional MCP. Its OAuth token has a
     // separate lifecycle from the ChatGPT/Codex login in CODEX_HOME. In
@@ -721,12 +721,19 @@ export class CodexAdapter implements AgentAdapter {
     };
 
     const notificationTrace = await currentTiming();
+    // A sub-agent's thread reports everything on this same connection — its items,
+    // and its own turn/started, turn/completed and error (Codex 0.171.0, recorded in
+    // tests/fixtures/codex-subagent-events.json). Only the main thread's turn is the
+    // turn this activity runs, steers and stops; a sub-agent finishing ends nothing.
+    const bySubagent = (params: any) => !!threadId && !!params?.threadId && params.threadId !== threadId;
     client.onNotification((method, params) => {
       void notificationTrace?.markOnce('provider.first-event');
       switch (method) {
         case 'turn/started':
+          // A sub-agent's turn runs within ours: its tokens are this turn's too.
+          if (params?.turn?.id) ownTurns.add(params.turn.id);
+          if (bySubagent(params)) break;
           currentTurnId = params?.turn?.id ?? currentTurnId;
-          if (currentTurnId) ownTurns.add(currentTurnId);
           turnActive = true;
           break;
         case 'account/rateLimits/updated':
@@ -734,8 +741,9 @@ export class CodexAdapter implements AgentAdapter {
           break;
         case 'thread/tokenUsage/updated': {
           const threadTotal = params?.tokenUsage?.total?.totalTokens;
-          if (!ownTurns.has(params?.turnId) || threadTotal === countedThreadTotal) break;
-          countedThreadTotal = threadTotal;
+          const usageThread = String(params?.threadId ?? threadId);
+          if (!ownTurns.has(params?.turnId) || threadTotal === countedThreadTotals.get(usageThread)) break;
+          countedThreadTotals.set(usageThread, threadTotal);
           const round = reportedUsage.addCodexCli(params.tokenUsage.last);
           void notificationTrace?.mark('provider.usage', round);
           break;
@@ -745,20 +753,20 @@ export class CodexAdapter implements AgentAdapter {
           if (params?.item?.type === 'commandExecution' && typeof params.item.command === 'string') ctx.emit(`$ ${params.item.command}`);
           {
             const activity = codexItemActivity(params?.item, 'started');
-            if (activity) ctx.emitActivity(activity);
+            if (activity) ctx.emitActivity(bySubagent(params) ? { ...activity, bySubagent: true } : activity);
           }
           break;
         case 'item/agentMessage/delta':
           // Token deltas (LT-5): publish the message's growing text; its
           // item/completed below records the message itself.
-          if (typeof params?.delta === 'string' && params.delta) {
+          if (typeof params?.delta === 'string' && params.delta && !bySubagent(params)) {
             if (streamingItem !== String(params.itemId)) { streamingItem = String(params.itemId); streamingText = ''; }
             streamingText += params.delta;
             ctx.emit(streamingText, 'assistant');
           }
           break;
         case 'item/completed':
-          if (params?.item?.type === 'agentMessage' && typeof params.item.text === 'string' && params.item.text) {
+          if (params?.item?.type === 'agentMessage' && typeof params.item.text === 'string' && params.item.text && !bySubagent(params)) {
             finalText = params.item.text;
             if (finalText !== streamingText) ctx.emit(finalText, 'assistant');
             streamingItem = undefined;
@@ -766,7 +774,7 @@ export class CodexAdapter implements AgentAdapter {
           }
           {
             const activity = codexItemActivity(params?.item, 'completed');
-            if (activity) ctx.emitActivity(activity);
+            if (activity) ctx.emitActivity(bySubagent(params) ? { ...activity, bySubagent: true } : activity);
           }
           break;
         case 'item/mcpToolCall/progress':
@@ -776,6 +784,7 @@ export class CodexAdapter implements AgentAdapter {
             phase: 'updated',
             title: 'Tool call',
             ...(activityDetail(params?.message) ? { detail: activityDetail(params.message) } : {}),
+            ...(bySubagent(params) ? { bySubagent: true } : {}),
           });
           break;
         case 'mcpServer/startupStatus/updated':
@@ -797,6 +806,8 @@ export class CodexAdapter implements AgentAdapter {
           });
           break;
         case 'turn/completed':
+          // The main agent sees how its sub-agent ended (a collabAgentToolCall item).
+          if (bySubagent(params)) break;
           terminalStatus = String(params?.turn?.status ?? 'missing');
           terminalReason = params?.turn?.error?.message ?? params?.turn?.reason;
           if (terminalStatus !== 'completed') {
@@ -814,6 +825,17 @@ export class CodexAdapter implements AgentAdapter {
           break;
         case 'error': {
           const blob = JSON.stringify(params ?? {});
+          // A sub-agent's failure is the main agent's to handle, not the end of its
+          // turn. A usage limit of the shared login also fails the main thread's
+          // next request, and is classified there.
+          if (bySubagent(params)) {
+            const detail = activityDetail(params?.error?.message ?? params?.error);
+            if (params?.willRetry !== true) ctx.emitActivity({
+              id: `codex-subagent-error-${String(params?.turnId ?? params?.threadId)}`,
+              kind: 'error', phase: 'failed', title: 'Sub-agent error', bySubagent: true, ...(detail ? { detail } : {}),
+            });
+            break;
+          }
           // The app-server reports optional Codex Apps startup failures on the
           // same top-level `error` channel as model failures. It can continue the
           // model turn without that MCP, so leave the already-emitted MCP status

@@ -260,6 +260,8 @@ export interface TurnResult {
   usage?: AdapterTurn['usage'];
   /** Provider timeline item carrying `output`, when the adapter emitted one. */
   finalActivity?: NonNullable<Message['sourceActivity']>;
+  /** The message items `output` joins (src/agent/turn-answer.ts), in order. */
+  outputActivities?: string[];
   reviewInfo?: ReviewInfo;
   subTasks?: SubTaskRequest[];
   /** Parent-agent responses to child raises this turn (SPEC §5.3). */

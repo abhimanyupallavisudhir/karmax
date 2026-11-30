@@ -3962,6 +3962,15 @@ export class Store {
     return ((await this.db.prepare('SELECT * FROM repositories WHERE organizationId=? ORDER BY owner, name').all(organizationId)) as any[]).map(rowToRepository);
   }
 
+  /** GitHub repositories connected through the App whose id, name or
+   * owner/name is `name`, in any case: one organization's, or everyone's. */
+  async githubRepositoriesNamed(name: string, organizationId?: string): Promise<Repository[]> {
+    const value = name.toLowerCase();
+    return (await this.db.prepare(`SELECT * FROM repositories WHERE provider='github' AND gitConnectionId IS NOT NULL
+      AND (LOWER(id)=? OR LOWER(name)=? OR LOWER(owner || '/' || name)=?)${organizationId ? ' AND organizationId=?' : ''}
+      ORDER BY owner, name, id`).all(value, value, value, ...(organizationId ? [organizationId] : []))).map(rowToRepository);
+  }
+
   async projectIdsForRepository(repositoryId: string): Promise<string[]> {
     return ((await this.db.prepare('SELECT projectId FROM project_repositories WHERE repositoryId=? ORDER BY projectId')
       .all(repositoryId)) as Array<{ projectId: string }>).map((row) => String(row.projectId));

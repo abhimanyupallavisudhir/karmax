@@ -47,7 +47,7 @@ import { templateContent, templateName, templateParams, templateAuthorization } 
 import { derivedTaskTitle, isDerivedTaskTitle } from '../domain/task-title.js';
 import { landsByPushOnTavya } from '../domain/hosted-repository.js';
 import { assertMessageForms } from '../domain/message-forms.js';
-import { TaskRecord, TaskView, AttentionAsk, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskCreatedVia, type TaskCreator, type ConfirmConfig } from '../domain/types.js';
+import { TaskRecord, TaskView, AttentionAsk, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskCreatedVia, type TaskCreator, type ConfirmConfig, type Repository } from '../domain/types.js';
 import { hasActiveTriggers, cloneParamsWithoutTriggers, normalizeTriggers, validateTriggers, forcesRepeatable, awaitsSuccessOf, isSeries,
   normalizeFollowUpTriggers, validateFollowUpTriggers, followUpTriggerSummary, followUpsAfterFiring, taskUnstarted, type FollowUpTrigger, type TaskTrigger, isTrigger } from '../domain/triggers.js';
 import { STORE_TASKS, runsOnInstall, storeTaskNeeds, storeTaskRepeatable, takenFromStore, type StoreNeed, type StoreTask } from '../domain/task-store.js';
@@ -7352,8 +7352,13 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     return (await this.deps.store.eventsSince(taskId, since, limit, !(await timingEnabled(this.deps.store))));
   }
 
-  /** Resolve an Actions request through the calling task's project attachment.
-   * Repository names supplied in prompts are never an authority source. */
+  /** Resolve an Actions request: the calling task, which it is recorded on,
+   * and the repository it acts on. A repository of the task's own project
+   * comes first (the only one there, when none is named); a name found nowhere
+   * in it is looked up in every project the caller is authorized in. Naming a
+   * repository grants nothing: the capability is checked in a project the
+   * repository is attached to. Nor does it reveal anything: one in projects
+   * the caller cannot read answers exactly as one that does not exist. */
   private async githubActionsTask(token: string, tool: 'list_github_actions_workflows' | 'list_github_actions_runs' | 'inspect_github_actions_run'
     | 'manage_github_actions_run' | 'dispatch_github_actions_workflow', repositoryRef?: string, taskId?: string) {
     const caller = (await this.require(token, tool));
@@ -7363,22 +7368,57 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     if (!callingTaskId || callingTaskId === '*') throw new CapabilityError('taskId is required for GitHub Actions requests');
     const task = (await this.deps.store.getTask(callingTaskId));
     if (!task) throw new NotFoundError('calling task not found');
-    (await this.require(token, tool, { projectId: task.projectId, taskId: task.id }));
+    const selector = repositoryRef?.trim();
+    // Naming no repository asks about the task's own project. An agent's task
+    // is its own; anyone else must reach the task they name.
+    if (!selector || caller.kind !== 'agent') (await this.require(token, tool, { projectId: task.projectId, taskId: task.id }));
     if (!this.deps.githubApp) throw new Error('Connect GitHub in organization settings, then try again.');
-    const linked = (await this.deps.store.listProjectRepositories(task.projectId)).map((entry) => entry.repository)
-      .filter((repository) => repository.provider === 'github' && repository.gitConnectionId);
-    if (!linked.length) throw new Error('This project has no attached GitHub repository with an active App installation.');
-    const selector = repositoryRef?.trim().toLowerCase();
-    let matches = linked;
-    if (selector) matches = linked.filter((repository) => repository.id.toLowerCase() === selector
-      || repository.name.toLowerCase() === selector
-      || `${repository.owner}/${repository.name}`.toLowerCase() === selector);
-    if (!selector && linked.length > 1)
-      throw new Error('repository is required because this project has more than one attached GitHub repository');
-    if (!matches.length) throw new NotFoundError('repository is not attached to the calling task’s project');
-    if (matches.length > 1) throw new Error('repository name is ambiguous; use owner/name or the repository id');
-    const repository = matches[0]!;
-    return { task, repository, api: (await this.deps.githubApp.actions(repository)) };
+
+    const projectName = async (id: string) => `${JSON.stringify((await this.deps.store.getProject(id))?.name ?? id)} (${id})`;
+    const listed = (repositories: Repository[]) => repositories.map((entry) => `${entry.owner}/${entry.name} (${entry.id})`).join(', ');
+    const own = (await this.deps.store.listProjectRepositories(task.projectId)).map((entry) => entry.repository)
+      .filter((entry) => entry.provider === 'github' && entry.gitConnectionId && (!selector
+        || [entry.id, entry.name, `${entry.owner}/${entry.name}`].some((value) => value.toLowerCase() === selector.toLowerCase())));
+    if (!selector && !own.length) throw new ConflictError(`Project ${await projectName(task.projectId)} has no GitHub repository connected through the GitHub App. `
+      + 'To use a repository of another project you are authorized in, name it with repository, as owner/name.');
+    const matches = own.length || !selector ? own
+      : (await this.deps.store.githubRepositoriesNamed(selector, caller.organizationId));
+
+    const organizationId = (await this.deps.store.projectOrganizationAsync(task.projectId));
+    const allowed: Array<{ repository: Repository; projectId: string }> = [];
+    let refusal: CapabilityError | undefined;
+    for (const repository of matches) {
+      // The task's own project first, so a shared repository stays its own.
+      const projectIds = (await this.deps.store.projectIdsForRepository(repository.id))
+        .sort((a, b) => Number(b === task.projectId) - Number(a === task.projectId));
+      for (const projectId of projectIds) {
+        try {
+          (await this.requireAsPerson(token, tool, { projectId }));
+          allowed.push({ repository, projectId });
+          break;
+        } catch (error) {
+          if (!(error instanceof CapabilityError)) throw error;
+          // Another organization's repository is never confirmed to exist, nor
+          // one in a project the caller cannot read.
+          if (refusal || repository.organizationId !== organizationId) continue;
+          const readable = await this.requireAsPerson(token, 'project:read', { projectId }).then(() => true, (denied) => {
+            if (denied instanceof CapabilityError) return false;
+            throw denied;
+          });
+          if (readable) refusal = new CapabilityError(`${TOOL_CAPABILITY[tool]} on ${repository.owner}/${repository.name} is refused in its project `
+            + `${await projectName(projectId)}: ${error.message}.`);
+        }
+      }
+    }
+    // Installation-wide authority reaches other organizations, after the task's.
+    const home = allowed.filter((entry) => entry.repository.organizationId === organizationId);
+    const found = home.length ? home : allowed;
+    if (found.length > 1) throw new ConflictError(`${selector ? `${JSON.stringify(selector)} could be any of these GitHub repositories`
+      : `Project ${await projectName(task.projectId)} has several GitHub repositories`}: ${listed(found.map((entry) => entry.repository))}. `
+      + 'Say which one with repository, as owner/name or by its id.');
+    if (!found.length) throw refusal ?? new NotFoundError('repository is not attached to the calling task’s project');
+    const { repository, projectId } = found[0]!;
+    return { task, projectId, repository, api: (await this.deps.githubApp.actions(repository)) };
   }
 
   private async githubActionsEvent(taskId: string, type: string, payload: Record<string, unknown>): Promise<void> {
@@ -7389,10 +7429,10 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
 
   async listGithubActionsRuns(token: string, input: { taskId?: string; repository?: string; branch?: string; event?: string;
     status?: GithubActionsStatus; workflow?: string | number; page?: number; perPage?: number }) {
-    const { task, repository, api } = (await this.githubActionsTask(token, 'list_github_actions_runs', input.repository, input.taskId));
+    const { task, projectId, repository, api } = (await this.githubActionsTask(token, 'list_github_actions_runs', input.repository, input.taskId));
     const result = await api.listRuns(`${repository.owner}/${repository.name}`, input);
     (await this.githubActionsEvent(task.id, 'github.actions.runs-read', {
-      repositoryId: repository.id, slug: `${repository.owner}/${repository.name}`,
+      projectId, repositoryId: repository.id, slug: `${repository.owner}/${repository.name}`,
       page: result.page, returned: result.runs.length,
       ...(input.branch ? { branch: input.branch } : {}), ...(input.workflow ? { workflow: input.workflow } : {}),
     }));
@@ -7400,20 +7440,20 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
   }
 
   async listGithubActionsWorkflows(token: string, input: { taskId?: string; repository?: string; page?: number; perPage?: number }) {
-    const { task, repository, api } = (await this.githubActionsTask(token, 'list_github_actions_workflows', input.repository, input.taskId));
+    const { task, projectId, repository, api } = (await this.githubActionsTask(token, 'list_github_actions_workflows', input.repository, input.taskId));
     const result = await api.listWorkflows(`${repository.owner}/${repository.name}`, input);
     (await this.githubActionsEvent(task.id, 'github.actions.workflows-read', {
-      repositoryId: repository.id, page: result.page, returned: result.workflows.length,
+      projectId, repositoryId: repository.id, page: result.page, returned: result.workflows.length,
     }));
     return result;
   }
 
   async inspectGithubActionsRun(token: string, input: { taskId?: string; repository?: string; runId: number } & GithubActionsInspectOptions) {
-    const { task, repository, api } = (await this.githubActionsTask(token, 'inspect_github_actions_run', input.repository, input.taskId));
+    const { task, projectId, repository, api } = (await this.githubActionsTask(token, 'inspect_github_actions_run', input.repository, input.taskId));
     const { repository: _repository, taskId: _taskId, runId, ...options } = input;
     const result = await api.inspectRun(`${repository.owner}/${repository.name}`, runId, options);
     (await this.githubActionsEvent(task.id, 'github.actions.run-inspected', {
-      repositoryId: repository.id, slug: `${repository.owner}/${repository.name}`, runId,
+      projectId, repositoryId: repository.id, slug: `${repository.owner}/${repository.name}`, runId,
       view: input.view ?? 'failure', attempt: input.attempt, jobId: input.jobId, page: input.page,
     }));
     return result;
@@ -7424,13 +7464,13 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
   }) {
     if (!['rerun-failed', 'rerun', 'cancel'].includes(input.action))
       throw new Error('action must be rerun-failed, rerun, or cancel');
-    const { task, repository, api } = (await this.githubActionsTask(token, 'manage_github_actions_run', input.repository, input.taskId));
+    const { task, projectId, repository, api } = (await this.githubActionsTask(token, 'manage_github_actions_run', input.repository, input.taskId));
     const slug = `${repository.owner}/${repository.name}`;
     const result = input.action === 'cancel'
       ? await api.cancel(slug, input.runId)
       : await api.rerun(slug, input.runId, input.action === 'rerun-failed');
     (await this.githubActionsEvent(task.id, 'github.actions.run-operated', {
-      repositoryId: repository.id, slug, runId: input.runId, action: input.action,
+      projectId, repositoryId: repository.id, slug, runId: input.runId, action: input.action,
     }));
     return result;
   }
@@ -7439,14 +7479,14 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     taskId?: string; repository?: string; workflow: string | number; ref: string;
     inputs?: Record<string, string | number | boolean>;
   }) {
-    const { task, repository, api } = (await this.githubActionsTask(token, 'dispatch_github_actions_workflow', input.repository, input.taskId));
+    const { task, projectId, repository, api } = (await this.githubActionsTask(token, 'dispatch_github_actions_workflow', input.repository, input.taskId));
     const slug = `${repository.owner}/${repository.name}`;
     const ref = `refs/heads/${repository.defaultBranch}`;
     if (input.ref !== repository.defaultBranch && input.ref !== ref)
       throw new CapabilityError('workflow dispatch requires the repository default branch');
     const result = await api.dispatch(slug, input.workflow, ref, input.inputs);
     (await this.githubActionsEvent(task.id, 'github.actions.workflow-dispatched', {
-      repositoryId: repository.id, slug, workflow: input.workflow, ref: input.ref,
+      projectId, repositoryId: repository.id, slug, workflow: input.workflow, ref: input.ref,
       inputNames: Object.keys(input.inputs ?? {}).sort(),
     }));
     return result;
