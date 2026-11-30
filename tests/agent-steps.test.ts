@@ -149,6 +149,31 @@ describe.each(storeBackends)('step summaries ($name)', ({ open, name }) => {
     expect(await pending(f.store)).toEqual([]);
   });
 
+  // Summaries are derived: whatever fails one never fails the event, the
+  // agent's turn or the page (tavya-error 109153baee9d0eb3). SQLite's triggers
+  // cannot catch, and it has no limit on a key.
+  it.skipIf(name !== 'PostgreSQL')('never fail an event or a page when a step cannot be summarised', async () => {
+    const f = await fixture();
+    const id = await f.task();
+    await f.write(id, 20);
+    await sql(f.store).exec("ALTER TABLE agent_steps ADD CONSTRAINT refused CHECK (step <> 'refused')");
+    const step = (ts: number) => ({ taskId: id, type: 'agent.activity', ts,
+      payload: { id: 'refused', kind: 'command', phase: 'completed', title: 'step', turnId: 't0', attempt: 1 } });
+    const seq = await f.store.appendEvent(step(T + 100));
+    expect(seq).toBeGreaterThan(0);
+    expect(await pending(f.store)).toEqual([id]);
+    // Counting it again fails the same way: the page shows what is kept.
+    await expect(f.store.newestSteps(id, 50)).resolves.toMatchObject({ newest: expect.any(Array) });
+    await expect(f.store.agentTurns(id, 50)).resolves.toEqual(expect.any(Array));
+    expect(await pending(f.store)).toEqual([id]);
+    expect((await f.store.countPendingSteps({ pauseMs: 0 })).failed).toHaveLength(1);
+    // Once it can be, it is counted whole.
+    await sql(f.store).exec('ALTER TABLE agent_steps DROP CONSTRAINT refused');
+    await f.store.newestSteps(id, 50);
+    expect(await pending(f.store)).toEqual([]);
+    await f.exact(id);
+  });
+
   it('count a step once when its events are written at the same time', async () => {
     const f = await fixture();
     const id = await f.task();

@@ -126,12 +126,22 @@ export function postgresStepTriggers(): { functions: string[]; triggers: Record<
   return {
     functions: [
       `CREATE OR REPLACE FUNCTION karmax_json(payload text) RETURNS jsonb LANGUAGE sql IMMUTABLE AS '${parse.replace(/'/g, "''")}'`,
+      // A summary is derived from the event, so it never fails the event: an
+      // error here (none is known: every key is bounded) leaves the task to be
+      // counted again, which the app reports if it fails too (Store.countBeforeRead).
+      // The guard costs a subtransaction per event; events are one per transaction.
       `CREATE OR REPLACE FUNCTION karmax_record_step() RETURNS trigger LANGUAGE plpgsql AS '
-        DECLARE p jsonb := karmax_json(NEW.payload);
+        DECLARE p jsonb;
           v_turn text; v_step text; v_detail bigint; v_open bigint; v_role text; v_participant text;
         BEGIN
-          ${read}
-          ${write};
+          BEGIN
+            p := karmax_json(NEW.payload);
+            ${read}
+            ${write};
+          EXCEPTION WHEN OTHERS THEN
+            RAISE WARNING ''agent step of event % of task % not summarised: %'', NEW.seq, NEW."taskId", SQLERRM;
+            INSERT INTO agent_steps_pending ("taskId") VALUES (NEW."taskId") ON CONFLICT DO NOTHING;
+          END;
           RETURN NULL;
         END'`,
       `CREATE OR REPLACE FUNCTION karmax_step_deleted() RETURNS trigger LANGUAGE plpgsql AS '
