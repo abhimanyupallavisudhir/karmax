@@ -859,6 +859,8 @@ async function applyRoute() {
   const routePath = location.pathname;
   const routeIsCurrent = () => S.routeEpoch === routeEpoch && location.pathname === routePath;
   const r = parseRoute(currentPath());
+  // The to-do overlay belongs to the page it was opened on.
+  if (S.todoOverlay && S.todoOverlay.path !== routePath) closeTodoOverlay();
   S.storeOpen = r.storeKey || null;
   const renamed = renamedOrganizationPath(r);
   if (renamed) return go(renamed, { replace: true });
@@ -13609,7 +13611,9 @@ function reviewActionBtn(a, i, v) {
   // A web page is a plain link: the click itself opens it, so no popup blocker can.
   if (a.kind === 'open' && /^https?:\/\//i.test(a.target || ''))
     return `<a class="btn sm" href="${esc(safeHref(taskLinkHref(a.target, taskLinkWriter(v))))}" target="_blank" rel="noopener" title="${title}">${label}</a>`;
-  return `<button class="btn sm review-action" data-idx="${i}" data-kind="${esc(a.kind)}" title="${title}">${label}</button>`;
+  // A spend asked of people can be ignored like any request (its to-do item's ✕).
+  const ignore = isPayment && a.operation === 'approve' ? waitDismissHtml(v, (item) => item.kind === 'spend' && item.requestId === a.requestId) : '';
+  return `<button class="btn sm review-action" data-idx="${i}" data-kind="${esc(a.kind)}" title="${title}">${label}</button>${ignore}`;
 }
 
 /** Ask for one line of text. With `options.toggle` ({label, tip}) it also offers
@@ -14651,6 +14655,7 @@ function wireTaskRail(v) {
   wireNotes(v);
   wireTodos();
   restoreTodoFocus();
+  wireWaitDismiss(document.getElementById('main'), v);
   wirePullRequestApprovals();
   $('#desktop-open')?.addEventListener('click', () => openTaskDesktop(v));
   $('#tp-rail [data-open-terminal]')?.addEventListener('click', () => {
@@ -16185,7 +16190,7 @@ function renderConversationEntry(entry, v = S.view) {
   if (entry.type === 'input-request') {
     const escalate = v.waitingFor?.kind === 'human' || v.waitingFor?.kind === 'parent'
       ? `<button class="btn sm ghost escalate-request" title="Pass this to someone who can answer">Escalate…</button>` : '';
-    return `<div class="msg agent input-request"><div class="msg-meta"><span class="role">${v.waitingFor?.reason === 'error' ? 'Needs attention' : 'Input requested'}</span><span class="msg-meta-gap"></span>${escalate}</div>${v.waitingFor?.reason === 'error' ? taskErrorHtml(entry.request.text, v.projectId, v.taskId) : `<div class="msg-text${md}">${renderWaitDetail(entry.request.text, v, math, formContext(entry))}</div>`}${entry.resourceReview ? resourceReviewPlaceholder() : ''}${explainMessageAffordance(entry, v)}</div>`;
+    return `<div class="msg agent input-request"><div class="msg-meta"><span class="role">${v.waitingFor?.reason === 'error' ? 'Needs attention' : 'Input requested'}</span><span class="msg-meta-gap"></span>${waitDismissHtml(v, (item) => item.wait)}${escalate}</div>${v.waitingFor?.reason === 'error' ? taskErrorHtml(entry.request.text, v.projectId, v.taskId) : `<div class="msg-text${md}">${renderWaitDetail(entry.request.text, v, math, formContext(entry))}</div>`}${entry.resourceReview ? resourceReviewPlaceholder() : ''}${explainMessageAffordance(entry, v)}</div>`;
   }
   if (entry.type === 'earlier-steps') {
     const { turn, missing } = entry.turn;
@@ -16205,7 +16210,7 @@ function renderConversationEntry(entry, v = S.view) {
     const platform = m.role === 'user' && messageOrigin(m) === 'platform' ? ' platform' : '';
     // A form's answer goes back to the agent that asked (in a shared conversation).
     const asker = shared && m.role === 'agent' && entry.formLive ? ` data-form-author="agent:${esc(m.author || 'do')}"` : '';
-    return `<div class="msg ${m.role}${otherAgent}${platform}"${asker}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
+    return `<div class="msg ${m.role}${otherAgent}${platform}"${asker}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) : ''}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
   }
   if (entry.type === 'explanation') {
     const e = entry.explanation;
@@ -17590,10 +17595,47 @@ function wireNotes(v) {
 }
 
 // ── to-do list (wiki features/task-todos) ──
-// One compact card at the top of the rail: what the agent still has to do and
-// what it needs from the person, which anyone who may message the task ticks.
-// Emptied out while a Review waits on the reader, it turns into the one
-// button that confirms: the same Confirm the Review uses.
+// One compact card at the top of the rail: what the task waits on from people
+// ("You": the questions and requests it asked, read from the asks themselves,
+// and the steps people take outside tavya) and what the agent still has to do.
+// Titles only; clicking one opens the whole list in an overlay with it
+// expanded. Emptied out while a Review waits on the reader, the card turns
+// into the one button that confirms: the same Confirm the Review uses.
+
+// What each kind of derived "You" item is: a glyph and its tooltip.
+const TODO_KINDS = {
+  question: ['?', 'Question'],
+  attention: ['!', 'Needs attention'],
+  permission: ['⚿', 'Permission request'],
+  authorization: ['⚿', 'Authorization request'],
+  credential: ['⚷', 'Vault credential request'],
+  connection: ['⇄', 'App connection request'],
+  account: ['⇄', 'Your app account'],
+  'project-account': ['⇄', "Project's app account"],
+  spend: ['$', 'Spending request'],
+  'repository-access': ['⎇', 'GitHub access request'],
+  review: ['✓', 'Review'],
+  'review-named': ['✓', 'Review'],
+};
+const TODO_TITLE_MAX = 120;
+const todoIsDerived = (item) => !!item.kind;
+const todoIsReview = (item) => item.kind === 'review' || item.kind === 'review-named';
+// Done for the list's purposes: ticked, answered, or put off (Not now).
+const todoClosed = (item) => !!item.done || !!item.dismissed;
+// A step the agent wrote for a person: ticking it says "I did it", and the agent hears.
+const todoAgentAsks = (item) => !todoIsDerived(item) && item.owner === 'you' && item.createdBy === 'agent';
+
+// The list in reading order: You before Agent, open before done; within those,
+// what the task waits on (derived) in the server's order, then the list's
+// items in the order people put them (else oldest first).
+function sortedTodos(items) {
+  const rank = (item) => (item.owner === 'you' ? 0 : 2) + (todoClosed(item) ? 1 : 0);
+  const index = new Map(items.map((item, i) => [item, i]));
+  return [...items].sort((a, b) => rank(a) - rank(b)
+    || (todoIsDerived(b) - todoIsDerived(a))
+    || (todoIsDerived(a) ? index.get(a) - index.get(b)
+      : (a.position ?? Number.MAX_SAFE_INTEGER) - (b.position ?? Number.MAX_SAFE_INTEGER) || (a.createdAt || 0) - (b.createdAt || 0) || index.get(a) - index.get(b)));
+}
 
 // What the card's Confirm would act on: the task's own proposal in Review and
 // each pull request of its own (several branches) not confirmed yet. `mine`:
@@ -17631,17 +17673,34 @@ function todoConfirmLabel(targets) {
   return only?.kind === 'own' && !only.prs.length && !/\bPR\b/.test(only.action?.label || '') ? 'Confirm' : 'Confirm PR';
 }
 
+// Who added it and who did it, for its tooltip.
+function todoByline(item) {
+  return [
+    item.createdByLabel && !todoIsDerived(item) && `Added by ${item.createdByLabel}`,
+    item.dismissed && `Not now${item.dismissed.byLabel ? `, ${item.dismissed.byLabel}` : ''}`,
+    item.done && item.doneByLabel && `Done by ${item.doneByLabel}${item.doneAt ? `, ${fmtWhen(item.doneAt)}` : ''}`,
+    todoIsDerived(item) && item.mayDecide === false && item.waitingOn && `Waiting on ${item.waitingOn}`,
+  ].filter(Boolean).join(' · ');
+}
+
+// Its mark: a checkbox to tick, or — for what the task waits on, answered where
+// it was asked — the kind's glyph (✓ once done).
+function todoMarkHtml(item, where) {
+  if (todoIsDerived(item)) {
+    const [glyph, label] = TODO_KINDS[item.kind] || ['•', 'Request'];
+    return `<span class="todo-kind" data-kind="${esc(item.kind)}" title="${esc(label)}" aria-label="${esc(label)}">${todoClosed(item) ? '✓' : esc(glyph)}</span>`;
+  }
+  const tip = item.done ? 'Not done' : todoAgentAsks(item) ? 'I did it' : 'Done';
+  return `<input type="checkbox" data-todo-tick="${esc(item.id)}" ${item.done ? 'checked' : ''} title="${tip}" aria-label="${esc(`${tip}: ${item.title}`)}"${where === 'overlay' ? ' tabindex="-1"' : ''}>`;
+}
+
 function todoItemHtml(item) {
-  const by = [item.createdByLabel && `Added by ${item.createdByLabel}`,
-    item.done && item.doneByLabel && `Done by ${item.doneByLabel}${item.doneAt ? `, ${fmtWhen(item.doneAt)}` : ''}`].filter(Boolean).join(' · ');
-  const editing = S.todoEdit?.taskId === S.view?.taskId && S.todoEdit?.id === item.id;
-  const text = editing
-    ? `<input class="todo-input" data-todo-edit="${esc(item.id)}" value="${esc(S.todoEdit.text ?? item.text)}" maxlength="200" aria-label="Edit to-do">`
-    : `<span class="todo-text"${item.mine && !item.done ? ` data-todo-edit-open="${esc(item.id)}"` : ''}>${esc(item.text)}</span>`;
-  return `<li class="todo-item${item.done ? ' done' : ''}" data-todo-id="${esc(item.id)}"${by ? ` title="${esc(by)}"` : ''}>
-    <input type="checkbox" data-todo-tick="${esc(item.id)}" ${item.done ? 'checked' : ''} aria-label="${esc(item.done ? `Untick: ${item.text}` : `Done: ${item.text}`)}">
-    ${text}
-    ${item.mine && !editing ? `<button type="button" class="todo-delete" data-todo-delete="${esc(item.id)}" title="Delete" aria-label="Delete: ${esc(item.text)}">×</button>` : ''}
+  const by = todoByline(item);
+  const muted = todoIsDerived(item) && item.mayDecide === false;
+  return `<li class="todo-item${todoClosed(item) ? ' done' : ''}${muted ? ' muted' : ''}" data-todo-id="${esc(item.id)}"${by ? ` title="${esc(by)}"` : ''}>
+    ${todoMarkHtml(item, 'card')}
+    <button type="button" class="todo-text" data-todo-open="${esc(item.id)}">${esc(item.title)}</button>
+    ${item.dismissed ? '<span class="todo-tag">Not now</span>' : ''}
   </li>`;
 }
 
@@ -17677,28 +17736,38 @@ function todoAllDoneHtml(v, targets) {
     ${several && open ? `<ul class="todo-prs" id="todo-prs">${rows}</ul>` : ''}`;
 }
 
-function todoSection(v) {
-  const items = v.todos?.items || [];
+// What the card and the overlay show: the items, minus a Review the card's
+// "All done → Confirm" already offers (one Confirm, never two).
+function todoView(v) {
+  const all = sortedTodos(v.todos?.items || []);
   const targets = todoConfirmTargets(v);
+  const open = all.filter((item) => !todoClosed(item) && !todoIsReview(item));
   // Someone else's Review reads "All done" only on a list that had items: a
   // card that never had one shows only for a Confirm that is the reader's.
-  const allDone = !items.some((item) => !item.done)
-    && targets.some((target) => target.mine || (items.length && (target.other || target.pending)));
+  const listed = all.filter((item) => !todoIsReview(item));
+  const allDone = !open.length && targets.some((target) => target.mine || (listed.length && (target.other || target.pending)));
+  const items = allDone ? listed : all;
+  return { items, targets, allDone };
+}
+
+function todoSection(v) {
+  const { items, targets, allDone } = todoView(v);
   const adding = S.todoDraft?.taskId === v.taskId ? S.todoDraft : null;
   if (!items.length && !allDone && !adding) return '';
-  const open = (owner) => items.filter((item) => !item.done && item.owner === owner);
-  const done = items.filter((item) => item.done);
+  const open = (owner) => items.filter((item) => !todoClosed(item) && item.owner === owner);
+  const done = items.filter(todoClosed);
   const group = (owner, title) => open(owner).length ? `<div class="todo-group" data-owner="${owner}"><div class="todo-gh">${title}</div>
       <ul class="todo-list">${open(owner).map(todoItemHtml).join('')}</ul></div>` : '';
   const showDone = S.todoDoneOpen === v.taskId;
   // Its own live key: an item arriving while one is typed keeps the field, its text and caret.
   const add = adding ? `<div class="todo-add-row" id="todo-add-row" data-live-key="${esc(adding.owner)}">
       <button type="button" class="todo-owner" id="todo-owner" data-owner="${adding.owner}" title="Who does it">${adding.owner === 'you' ? 'You' : 'Agent'}</button>
-      <input class="todo-input" id="todo-new" value="${esc(adding.text || '')}" maxlength="200" placeholder="Add a to-do" aria-label="New to-do">
+      <input class="todo-input" id="todo-new" value="${esc(adding.text || '')}" maxlength="${TODO_TITLE_MAX}" placeholder="Add a to-do" aria-label="New to-do">
     </div>` : '';
-  const key = JSON.stringify([items.map((item) => [item.id, item.text, item.done, item.owner]), targets, adding?.owner ?? null, S.todoEdit?.id, showDone, S.todoPrsOpen === v.taskId]);
+  const key = JSON.stringify([items.map((item) => [item.id, item.title, item.done, item.dismissed?.at, item.owner, item.mayDecide, item.waitingOn]),
+    targets, adding?.owner ?? null, showDone, S.todoPrsOpen === v.taskId]);
   return `<section class="rail-sec todo-card" id="task-todos" data-live-key="${esc(key)}">
-    <div class="rail-h">To-do<button type="button" class="todo-plus" id="todo-plus" title="Add a to-do" aria-label="Add a to-do">+</button></div>
+    <div class="rail-h">To-do<span class="todo-h-tools">${items.length ? `<button type="button" class="todo-plus" id="todo-expand" title="Open the list" aria-label="Open the to-do list">${ICON.expand}</button>` : ''}<button type="button" class="todo-plus" id="todo-plus" title="Add a to-do" aria-label="Add a to-do">+</button></span></div>
     ${group('you', 'You')}${group('agent', 'Agent')}${add}
     ${done.length ? `<button type="button" class="todo-done-toggle" id="todo-done-toggle" aria-expanded="${showDone}">${done.length} done</button>
       ${showDone ? `<ul class="todo-list todo-done-list">${done.map(todoItemHtml).join('')}</ul>` : ''}` : ''}
@@ -17710,10 +17779,12 @@ function todoSection(v) {
 // brings no change notice back to it).
 async function todoRequest(v, method, itemId, body) {
   const base = `/api/tasks/${encodeURIComponent(v.taskId)}/todos`;
+  let ok = true;
   try {
     await api(itemId ? `${base}/${encodeURIComponent(itemId)}` : base, { method, ...(body ? { body: JSON.stringify(body) } : {}) });
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { ok = false; toast(e.message, true); }
   await refreshTask('todos');
+  return ok;
 }
 
 // Patch the list in hand at once, so a tick shows before the server answers.
@@ -17722,11 +17793,38 @@ function todoPatchLocal(v, id, change) {
   const item = items?.find((candidate) => candidate.id === id);
   if (item) Object.assign(item, change);
   scheduleTaskPageRender();
+  paintTodoOverlay();
+}
+
+// Ignore or Not now, by the route the server named for it (its request's own
+// Ignore, or the list's for a question): hidden at once, then read again.
+async function dismissTodo(v, item) {
+  const route = item?.dismissRoute;
+  if (!route?.path) return;
+  todoPatchLocal(v, item.id, { dismissed: { at: Date.now(), byLabel: 'You' } });
+  try {
+    await api(route.path, { method: route.method || 'POST', body: JSON.stringify(route.body ?? {}) });
+    toast(item.dismiss === 'not-now' ? 'Not now' : 'Request ignored');
+  } catch (e) { toast(e.message, true); }
+  await refreshTask('todos');
+}
+
+// Put list items in this order (derived ones keep their place): shown at once, saved.
+async function reorderTodos(v, order) {
+  const items = v.todos?.items || [];
+  order.forEach((id, index) => { const item = items.find((candidate) => candidate.id === id); if (item) item.position = index + 1; });
+  scheduleTaskPageRender();
+  paintTodoOverlay();
+  try {
+    await api(`/api/tasks/${encodeURIComponent(v.taskId)}/todos`, { method: 'PUT', body: JSON.stringify({ order }) });
+  } catch (e) { toast(e.message, true); }
+  await refreshTask('todos');
 }
 
 function wireTodos() {
   const card = document.getElementById('task-todos');
   const plus = document.getElementById('todo-plus');
+  paintTodoOverlay();
   if (!card && !plus) return;
   // Kept across repaints while its state is unchanged (data-live-key): wired
   // once, so its handlers read the page's current view, not this render's.
@@ -17748,7 +17846,7 @@ function wireTodos() {
     todoRequest(view(), 'PATCH', id, { done });
   });
   card.addEventListener('click', async (event) => {
-    const target = event.target.closest('button, [data-todo-edit-open]');
+    const target = event.target.closest('button');
     if (!target) return;
     if (target.id === 'todo-owner') {
       S.todoDraft = { ...S.todoDraft, owner: S.todoDraft?.owner === 'you' ? 'agent' : 'you', text: document.getElementById('todo-new')?.value || '' };
@@ -17760,15 +17858,10 @@ function wireTodos() {
     } else if (target.id === 'todo-prs-toggle') {
       S.todoPrsOpen = S.todoPrsOpen === view().taskId ? null : view().taskId;
       scheduleTaskPageRender();
-    } else if (target.dataset.todoDelete) {
-      const id = target.dataset.todoDelete;
-      view().todos.items = view().todos.items.filter((item) => item.id !== id);
-      scheduleTaskPageRender();
-      await todoRequest(view(), 'DELETE', id);
-    } else if (target.dataset.todoEditOpen) {
-      S.todoEdit = { taskId: view().taskId, id: target.dataset.todoEditOpen };
-      S.todoFocus = 'edit';
-      scheduleTaskPageRender();
+    } else if (target.dataset.todoOpen) {
+      openTodoOverlay(view(), target.dataset.todoOpen);
+    } else if (target.id === 'todo-expand') {
+      openTodoOverlay(view());
     } else if (target.id === 'todo-confirm') {
       await confirmFromTodos(view(), target, todoConfirmTargets(view()).filter((t) => t.mine));
     } else if (target.dataset.todoConfirmOne) {
@@ -17780,33 +17873,25 @@ function wireTodos() {
     if (!input) return;
     if (event.key === 'Escape') {
       event.preventDefault(); event.stopPropagation();
-      S.todoDraft = null; S.todoEdit = null;
+      S.todoDraft = null;
       scheduleTaskPageRender();
       return;
     }
     if (event.key !== 'Enter' || event.isComposing) return;
     event.preventDefault();
-    const text = input.value.trim();
-    if (input.id === 'todo-new') {
-      if (!text) return;
-      const owner = S.todoDraft?.owner || 'agent';
-      // The row stays open for the next one; the new item shows as it is saved.
-      S.todoDraft = { taskId: view().taskId, owner, text: '' };
-      S.todoFocus = 'new';
-      input.value = '';
-      (view().todos ||= { items: [], reviewsForYou: [] }).items.push({ id: `pending-${Date.now()}`, text, owner, done: false, mine: true });
-      scheduleTaskPageRender();
-      await todoRequest(view(), 'POST', null, { text, owner });
-    } else if (input.dataset.todoEdit) {
-      const id = input.dataset.todoEdit;
-      S.todoEdit = null;
-      if (text) todoPatchLocal(view(), id, { text }); else scheduleTaskPageRender();
-      if (text) await todoRequest(view(), 'PATCH', id, { text });
-    }
+    const title = input.value.trim();
+    if (input.id !== 'todo-new' || !title) return;
+    const owner = S.todoDraft?.owner || 'agent';
+    // The row stays open for the next one; the new item shows as it is saved.
+    S.todoDraft = { taskId: view().taskId, owner, text: '' };
+    S.todoFocus = 'new';
+    input.value = '';
+    (view().todos ||= { items: [], reviewsForYou: [] }).items.push({ id: `pending-${Date.now()}`, title, owner, done: false, mine: true, createdAt: Date.now() });
+    scheduleTaskPageRender();
+    await todoRequest(view(), 'POST', null, { title, owner });
   });
   card.addEventListener('input', (event) => {
     if (event.target.id === 'todo-new' && S.todoDraft) S.todoDraft.text = event.target.value;
-    if (event.target.dataset?.todoEdit && S.todoEdit) S.todoEdit.text = event.target.value;
   });
   card.addEventListener('focusout', (event) => {
     // Leaving an empty new-item row (not for its owner chip) closes it.
@@ -17821,7 +17906,7 @@ function restoreTodoFocus() {
   const focus = S.todoFocus;
   if (!focus) return;
   S.todoFocus = null;
-  const input = focus === 'new' ? document.getElementById('todo-new') : document.querySelector('#task-todos [data-todo-edit]');
+  const input = document.getElementById('todo-new');
   if (!input || document.activeElement === input) return;
   input.focus();
   input.setSelectionRange(input.value.length, input.value.length);
@@ -17834,6 +17919,437 @@ async function confirmFromTodos(v, button, targets) {
   for (const target of targets.filter((t) => t.kind === 'branch')) await approvePullRequest(target.id);
   const own = targets.find((t) => t.kind === 'own');
   if (own) await runTaskAction(v, 'confirm', button);
+}
+
+// ── to-do overlay ──
+// The whole list, as a dialog (a full-screen sheet on a phone and in the
+// phone apps): each item's markdown, forms answered in place, ticking, adding,
+// editing title and body (Write/Preview), deleting one's own, dragging to
+// reorder, done items shown or hidden. ↑/↓ move, Enter opens, Space ticks,
+// Alt+↑/↓ moves an item, Esc closes. `S.todoOverlay`: { taskId, expanded
+// (Set of ids), focus (id), showDone, edit: {id, title, body, preview}, add }.
+
+function openTodoOverlay(v, itemId) {
+  const state = S.todoOverlay?.taskId === v.taskId ? S.todoOverlay
+    : { taskId: v.taskId, expanded: new Set(), showDone: false, returnFocus: document.activeElement };
+  if (!S.todoOverlay) state.returnFocus = document.activeElement;
+  if (itemId) {
+    state.expanded.add(itemId);
+    state.focus = itemId;
+    const item = (v.todos?.items || []).find((candidate) => candidate.id === itemId);
+    if (item && todoClosed(item)) state.showDone = true;
+  }
+  state.scrollTo = itemId || null;
+  state.path = location.pathname;
+  S.todoOverlay = state;
+  paintTodoOverlay();
+}
+
+function closeTodoOverlay() {
+  const state = S.todoOverlay;
+  S.todoOverlay = null;
+  document.getElementById('todo-overlay')?.remove();
+  const back = state?.returnFocus;
+  if (back?.isConnected) back.focus?.();
+  else document.querySelector(`#task-todos [data-todo-open="${CSS.escape(state?.focus || '')}"]`)?.focus?.();
+}
+
+// A markdown body, through the console's renderer and its sanitising.
+function todoMarkdownHtml(body) {
+  return `<div class="todo-md md">${renderMarkdown(String(body || ''))}</div>`;
+}
+
+// Title and body fields, with Write/Preview for the body (`which`: 'edit' or 'add').
+function todoEditorHtml(which, draft) {
+  const preview = !!draft.preview;
+  return `<div class="todo-editor" data-todo-editor="${which}">
+    <input class="todo-input todo-title-input" data-todo-field="title" value="${esc(draft.title || '')}" maxlength="${TODO_TITLE_MAX}" placeholder="Title" aria-label="Title">
+    <div class="todo-editor-tabs segmented" role="group" aria-label="Details">
+      <button type="button" aria-pressed="${!preview}" data-todo-preview="0">Write</button>
+      <button type="button" aria-pressed="${preview}" data-todo-preview="1">Preview</button>
+    </div>
+    ${preview ? `<div class="todo-preview">${draft.body?.trim() ? todoMarkdownHtml(draft.body) : '<span class="setting-muted">Nothing to preview</span>'}</div>`
+      : `<textarea class="todo-body-input" data-todo-field="body" rows="5" placeholder="Details (markdown)" aria-label="Details (markdown)">${esc(draft.body || '')}</textarea>`}
+    <div class="todo-editor-actions">
+      ${which === 'add' ? `<button type="button" class="todo-owner" data-todo-add-owner data-owner="${draft.owner}" title="Who does it">${draft.owner === 'you' ? 'You' : 'Agent'}</button>` : ''}
+      <span class="q-spacer"></span>
+      <button type="button" class="btn sm" data-todo-cancel>Cancel</button>
+      <button type="button" class="btn sm primary" data-todo-save data-submit>${which === 'add' ? 'Add' : 'Save'}</button>
+    </div>
+  </div>`;
+}
+
+// One item of the overlay; its key changes only with what it shows.
+function todoOverlayItemHtml(v, item, state) {
+  const expanded = state.expanded.has(item.id);
+  const editing = state.edit?.id === item.id;
+  const derived = todoIsDerived(item);
+  const muted = derived && item.mayDecide === false;
+  const draggable = !derived && !todoClosed(item);
+  const by = todoByline(item);
+  const dismiss = derived && item.dismiss && item.dismissRoute && !todoClosed(item) && item.mayDecide !== false
+    ? `<button type="button" class="todo-delete" data-todo-dismiss="${esc(item.id)}" title="${esc(todoDismissTip(item.dismiss))}" aria-label="${esc(item.dismiss === 'not-now' ? 'Not now' : 'Ignore')}">✕</button>` : '';
+  let detail = '';
+  if (expanded && editing) detail = todoEditorHtml('edit', state.edit);
+  else if (expanded) {
+    const form = derived && item.form && !todoClosed(item) && item.mayDecide !== false
+      ? withMessageForms(renderMarkdown(`\`\`\`form\n${item.form}\n\`\`\``), { key: `todo:${item.id}`, live: true }, v) : '';
+    const act = derived && !todoClosed(item) && item.mayDecide !== false && !form
+      ? (item.kind === 'question' || item.kind === 'attention'
+        ? '<button type="button" class="btn sm" data-todo-reply>Reply</button>'
+        : item.path ? `<a class="btn sm" data-spa href="${esc(item.path)}" data-todo-go>Open</a>` : '') : '';
+    const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>` : '';
+    const own = item.mine && !derived
+      ? `<button type="button" class="btn sm ghost" data-todo-edit="${esc(item.id)}">Edit</button><button type="button" class="btn sm ghost danger" data-todo-delete="${esc(item.id)}">Delete</button>` : '';
+    const meta = by ? `<span class="todo-meta">${esc(by)}</span>` : '';
+    detail = `<div class="todo-detail">
+      ${item.body ? todoMarkdownHtml(item.body) : ''}
+      ${form ? `<div class="todo-form" data-form-author="${esc(item.formAuthor || '')}">${form}</div>` : ''}
+      <div class="todo-detail-foot">${act}${waiting}${meta}<span class="q-spacer"></span>${own}</div>
+    </div>`;
+  }
+  const key = JSON.stringify([item.id, item.title, item.body, item.done, item.dismissed?.at, item.mayDecide, item.waitingOn, item.form, item.mine,
+    item.doneByLabel, expanded, editing && `editing:${!!state.edit.preview}`, item.position]);
+  return `<li class="todo-ov-item${todoClosed(item) ? ' done' : ''}${muted ? ' muted' : ''}${expanded ? ' open' : ''}" data-todo-id="${esc(item.id)}" data-owner="${esc(item.owner)}"
+      data-key="${esc(key)}" tabindex="-1" role="treeitem" aria-expanded="${expanded}"${draggable ? ' data-draggable' : ''}>
+    <div class="todo-ov-row">
+      ${draggable ? '<span class="todo-grip" title="Drag to reorder (Alt+↑/↓)" aria-hidden="true">⋮⋮</span>' : '<span class="todo-grip-gap"></span>'}
+      ${todoMarkHtml(item, 'overlay')}
+      <button type="button" class="todo-ov-title" data-todo-toggle="${esc(item.id)}" tabindex="-1"${muted && item.waitingOn ? ` title="${esc(`Waiting on ${item.waitingOn}`)}"` : ''}>${esc(item.title)}</button>
+      ${item.dismissed ? '<span class="todo-tag">Not now</span>' : ''}
+      ${dismiss}
+      <span class="todo-chevron" aria-hidden="true">${expanded ? '▾' : '▸'}</span>
+    </div>
+    ${detail}
+  </li>`;
+}
+
+// The overlay's rows: group headings, then items, then the add row — one flat
+// list, so a repaint can keep every row whose key is unchanged (an open editor,
+// a half-filled form, the caret) and replace only what changed.
+function todoOverlayRows(v, state) {
+  const { items } = todoView(v);
+  const shown = state.showDone ? items : items.filter((item) => !todoClosed(item));
+  const rows = [];
+  for (const [owner, label] of [['you', 'You'], ['agent', 'Agent']]) {
+    const mine = shown.filter((item) => item.owner === owner);
+    if (!mine.length) continue;
+    rows.push(`<li class="todo-ov-gh" data-key="gh:${owner}" role="presentation">${label}</li>`);
+    rows.push(...mine.map((item) => todoOverlayItemHtml(v, item, state)));
+  }
+  if (!rows.length && !state.add) rows.push('<li class="todo-ov-empty setting-muted" data-key="empty" role="presentation">Nothing open</li>');
+  if (state.add) rows.push(`<li class="todo-ov-add" data-key="${esc(`add:${state.add.owner}:${!!state.add.preview}`)}" role="presentation">${todoEditorHtml('add', state.add)}</li>`);
+  return rows.join('');
+}
+
+// Draw (or redraw) the overlay from S.view, keeping rows that did not change.
+function paintTodoOverlay() {
+  const state = S.todoOverlay;
+  const v = S.view;
+  const existing = document.getElementById('todo-overlay');
+  if (!state || !v || v.taskId !== state.taskId) { if (existing) { S.todoOverlay = null; existing.remove(); } return; }
+  const done = todoView(v).items.filter(todoClosed).length;
+  const sheet = nativeApp() || !!window.matchMedia?.('(max-width: 640px)').matches;
+  let host = existing;
+  if (!host) {
+    host = document.createElement('div');
+    host.id = 'todo-overlay';
+    host.className = 'todo-scrim';
+    host.innerHTML = `<div class="todo-dialog" role="dialog" aria-modal="true" aria-labelledby="todo-ov-title">
+      <div class="todo-ov-head"><span id="todo-ov-title">To-do</span><span class="q-spacer"></span>
+        <button type="button" class="btn sm ghost" id="todo-ov-done" aria-pressed="false"></button>
+        <button type="button" class="icon-btn" id="todo-ov-add" title="Add a to-do" aria-label="Add a to-do">${ICON.plus}</button>
+        <button type="button" class="icon-btn" id="todo-ov-close" title="Close (Esc)" aria-label="Close">✕</button></div>
+      <ul class="todo-ov-list" id="todo-ov-list" role="tree" aria-labelledby="todo-ov-title"></ul>
+    </div>`;
+    (document.getElementById('modal-root') || document.body).appendChild(host);
+    wireTodoOverlay(host);
+  }
+  host.classList.toggle('sheet', sheet);
+  const doneBtn = host.querySelector('#todo-ov-done');
+  doneBtn.hidden = !done;
+  doneBtn.textContent = state.showDone ? `Hide ${done} done` : `Show ${done} done`;
+  doneBtn.setAttribute('aria-pressed', String(!!state.showDone));
+  const list = host.querySelector('#todo-ov-list');
+  const scroll = list.scrollTop;
+  const template = document.createElement('template');
+  template.innerHTML = todoOverlayRows(v, state);
+  const old = new Map([...list.children].map((row) => [row.dataset.key, row]));
+  const next = [...template.content.children].map((row) => old.get(row.dataset.key) || row);
+  const active = document.activeElement;
+  next.forEach((row, index) => { if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null); });
+  while (list.children.length > next.length) list.lastElementChild.remove();
+  list.scrollTop = scroll;
+  // One row is reached by Tab (roving): the focused one, else the first.
+  const rowEls = [...list.querySelectorAll('.todo-ov-item')];
+  const current = rowEls.find((row) => row.dataset.todoId === state.focus) || rowEls[0];
+  rowEls.forEach((row) => { row.tabIndex = row === current ? 0 : -1; });
+  if (active && active.isConnected && host.contains(active) && document.activeElement !== active) active.focus();
+  wireMessageForms(list, v);
+  typesetMath(list);
+  if (state.scrollTo) {
+    const row = list.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(state.scrollTo)}"]`);
+    state.scrollTo = null;
+    if (row) { row.scrollIntoView({ block: 'nearest' }); row.focus({ preventScroll: true }); }
+  } else if (!host.contains(document.activeElement)) {
+    const row = state.focus && list.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(state.focus)}"]`);
+    (row || host.querySelector('#todo-ov-close')).focus({ preventScroll: true });
+  }
+  if (state.focusField) {
+    const field = list.querySelector(`[data-todo-editor="${state.focusField}"] [data-todo-field="${state.focusFieldName || 'title'}"]`);
+    state.focusField = null;
+    if (field) { field.focus(); field.setSelectionRange?.(field.value.length, field.value.length); }
+  }
+}
+
+// Which item a row of the overlay is.
+function todoOverlayItem(id) { return (S.view?.todos?.items || []).find((item) => item.id === id); }
+
+function wireTodoOverlay(host) {
+  const list = host.querySelector('#todo-ov-list');
+  const state = () => S.todoOverlay;
+  const v = () => S.view;
+  const rows = () => [...list.querySelectorAll('.todo-ov-item')];
+  const repaint = () => paintTodoOverlay();
+  const focusRow = (row) => { if (!row) return; state().focus = row.dataset.todoId; row.focus(); row.scrollIntoView({ block: 'nearest' }); };
+  const toggle = (id) => {
+    const expanded = state().expanded;
+    if (expanded.has(id)) expanded.delete(id); else expanded.add(id);
+    state().focus = id;
+    repaint();
+  };
+  const tick = (id) => {
+    const item = todoOverlayItem(id);
+    if (!item || todoIsDerived(item)) return;
+    // With done items hidden, a ticked one goes: the next one takes the focus.
+    if (!item.done && !state().showDone) {
+      const all = rows();
+      const at = all.findIndex((row) => row.dataset.todoId === id);
+      const next = all[at + 1] || all[at - 1];
+      if (next && state().focus === id) state().focus = next.dataset.todoId;
+    }
+    const done = !item.done;
+    todoPatchLocal(v(), id, { done });
+    todoRequest(v(), 'PATCH', id, { done });
+  };
+  const listOrder = () => sortedTodos((v().todos?.items || []).filter((item) => !todoIsDerived(item))).map((item) => item.id);
+  // Move one list item next to another of its group (by drag or Alt+↑/↓).
+  const moveItem = (id, beforeId, after) => {
+    const moving = todoOverlayItem(id);
+    const target = todoOverlayItem(beforeId);
+    if (!moving || !target || moving === target || todoIsDerived(target) || target.owner !== moving.owner) return;
+    const order = listOrder().filter((candidate) => candidate !== id);
+    order.splice(order.indexOf(beforeId) + (after ? 1 : 0), 0, id);
+    state().focus = id;
+    reorderTodos(v(), order);
+  };
+  const saveEditor = async (which) => {
+    const st = state();
+    const draft = which === 'add' ? st.add : st.edit;
+    if (!draft) return;
+    const title = String(draft.title || '').replace(/\s+/g, ' ').trim();
+    if (!title) { st.focusField = which; repaint(); return; }
+    const body = String(draft.body || '');
+    if (which === 'add') {
+      st.add = null;
+      const owner = draft.owner || 'agent';
+      (v().todos ||= { items: [], reviewsForYou: [] }).items.push({ id: `pending-${Date.now()}`, title, ...(body.trim() ? { body } : {}), owner,
+        done: false, mine: true, createdBy: 'me', createdAt: Date.now() });
+      repaint();
+      scheduleTaskPageRender();
+      await todoRequest(v(), 'POST', null, { title, owner, ...(body.trim() ? { body } : {}) });
+    } else {
+      st.edit = null;
+      const item = todoOverlayItem(draft.id);
+      const change = { ...(item?.title !== title ? { title } : {}), ...((item?.body || '') !== body.trim() ? { body: body.trim() || null } : {}) };
+      todoPatchLocal(v(), draft.id, { title, body: body.trim() || undefined });
+      if (Object.keys(change).length) await todoRequest(v(), 'PATCH', draft.id, change);
+    }
+  };
+  const cancelEditor = (which) => {
+    if (which === 'add') state().add = null; else state().edit = null;
+    repaint();
+    const row = state().focus && list.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(state().focus)}"]`);
+    (row || host.querySelector('#todo-ov-close')).focus();
+  };
+
+  host.addEventListener('click', async (event) => {
+    if (event.target === host) { closeTodoOverlay(); return; }
+    // A link to another page of the console (in a body) leaves the overlay behind.
+    const link = event.target.closest('a[data-spa]:not([data-todo-go]), a[data-app-link]');
+    if (link && link.target !== '_blank' && !isNewTabClick(event)) { setTimeout(closeTodoOverlay); return; }
+    const button = event.target.closest('button, a[data-todo-go]');
+    if (!button) {
+      const row = event.target.closest('.todo-ov-item');
+      if (row && !event.target.closest('.todo-detail, input, textarea, form')) toggle(row.dataset.todoId);
+      return;
+    }
+    const st = state();
+    if (button.id === 'todo-ov-close') closeTodoOverlay();
+    else if (button.id === 'todo-ov-done') { st.showDone = !st.showDone; repaint(); }
+    else if (button.id === 'todo-ov-add') { st.add = st.add || { owner: 'agent', title: '', body: '' }; st.focusField = 'add'; repaint(); list.querySelector('.todo-ov-add')?.scrollIntoView({ block: 'nearest' }); }
+    else if (button.dataset.todoToggle) toggle(button.dataset.todoToggle);
+    else if (button.dataset.todoDismiss) await dismissTodo(v(), todoOverlayItem(button.dataset.todoDismiss));
+    else if (button.dataset.todoEdit) {
+      const item = todoOverlayItem(button.dataset.todoEdit);
+      st.edit = { id: item.id, title: item.title, body: item.body || '' };
+      st.focusField = 'edit';
+      repaint();
+    } else if (button.dataset.todoDelete) {
+      const id = button.dataset.todoDelete;
+      v().todos.items = v().todos.items.filter((item) => item.id !== id);
+      repaint();
+      scheduleTaskPageRender();
+      await todoRequest(v(), 'DELETE', id);
+    } else if (button.dataset.todoPreview !== undefined) {
+      const which = button.closest('[data-todo-editor]').dataset.todoEditor;
+      const draft = which === 'add' ? st.add : st.edit;
+      if (draft) { draft.preview = button.dataset.todoPreview === '1'; repaint(); }
+    } else if (button.hasAttribute('data-todo-add-owner')) {
+      st.add.owner = st.add.owner === 'you' ? 'agent' : 'you';
+      repaint();
+    } else if (button.hasAttribute('data-todo-save')) await saveEditor(button.closest('[data-todo-editor]').dataset.todoEditor);
+    else if (button.hasAttribute('data-todo-cancel')) cancelEditor(button.closest('[data-todo-editor]').dataset.todoEditor);
+    else if (button.hasAttribute('data-todo-reply')) {
+      closeTodoOverlay();
+      const input = document.querySelector('.followup-box[data-role="do"] .followup-input') || document.querySelector('.followup-input');
+      input?.focus();
+    } else if (button.hasAttribute('data-todo-go')) {
+      // The task's own page: the request's card is in the conversation.
+      closeTodoOverlay();
+      setTimeout(() => document.getElementById('task-approval-requests')?.scrollIntoView({ block: 'center' }), 50);
+    }
+  });
+  host.addEventListener('change', (event) => {
+    const id = event.target.dataset?.todoTick;
+    if (id) tick(id);
+  });
+  host.addEventListener('input', (event) => {
+    const field = event.target.dataset?.todoField;
+    if (!field) return;
+    const which = event.target.closest('[data-todo-editor]').dataset.todoEditor;
+    const draft = which === 'add' ? state().add : state().edit;
+    if (draft) draft[field] = event.target.value;
+  });
+  // Drag a list item by its grip; it drops before or after another of its group.
+  let dragging = null;
+  list.addEventListener('pointerdown', (event) => {
+    const grip = event.target.closest('.todo-grip');
+    const row = grip?.closest('.todo-ov-item[data-draggable]');
+    if (row) row.draggable = true;
+  });
+  list.addEventListener('dragstart', (event) => {
+    const row = event.target.closest?.('.todo-ov-item[data-draggable]');
+    if (!row) return;
+    dragging = row.dataset.todoId;
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData('text/plain', dragging);
+    row.classList.add('dragging');
+  });
+  list.addEventListener('dragover', (event) => {
+    const row = event.target.closest?.('.todo-ov-item[data-draggable]');
+    if (!dragging || !row || row.dataset.owner !== todoOverlayItem(dragging)?.owner) return;
+    event.preventDefault();
+    const after = event.clientY > row.getBoundingClientRect().top + row.getBoundingClientRect().height / 2;
+    list.querySelectorAll('.drop-before, .drop-after').forEach((el) => el.classList.remove('drop-before', 'drop-after'));
+    row.classList.add(after ? 'drop-after' : 'drop-before');
+  });
+  list.addEventListener('drop', (event) => {
+    const row = event.target.closest?.('.todo-ov-item[data-draggable]');
+    if (!dragging || !row) return;
+    event.preventDefault();
+    const after = row.classList.contains('drop-after');
+    moveItem(dragging, row.dataset.todoId, after);
+  });
+  list.addEventListener('dragend', () => {
+    list.querySelectorAll('.dragging, .drop-before, .drop-after').forEach((el) => el.classList.remove('dragging', 'drop-before', 'drop-after'));
+    list.querySelectorAll('[draggable="true"]').forEach((el) => { el.draggable = false; });
+    dragging = null;
+  });
+  // Keys stay in the dialog: the page's shortcuts never see them.
+  host.addEventListener('keydown', async (event) => {
+    event.stopPropagation();
+    const typing = event.target.matches?.('input:not([type=checkbox]):not([type=radio]), textarea, select, [contenteditable]');
+    const editor = event.target.closest?.('[data-todo-editor]');
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      if (editor) cancelEditor(editor.dataset.todoEditor);
+      else closeTodoOverlay();
+      return;
+    }
+    if (event.key === 'Tab') {
+      // Focus stays in the dialog.
+      const focusable = [...host.querySelectorAll('button:not([disabled]):not([tabindex="-1"]), [href], input:not([tabindex="-1"]), textarea, select, .todo-ov-item[tabindex="0"]')]
+        .filter((el) => el.offsetParent !== null || el === document.activeElement);
+      const first = focusable[0];
+      const last = focusable.at(-1);
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
+      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+      return;
+    }
+    if (editor && event.key === 'Enter' && (event.metaKey || event.ctrlKey || (event.target.dataset.todoField === 'title' && !event.isComposing))) {
+      event.preventDefault();
+      await saveEditor(editor.dataset.todoEditor);
+      return;
+    }
+    if (typing || event.target.closest?.('form')) return;
+    const row = event.target.closest?.('.todo-ov-item');
+    const all = rows();
+    const at = row ? all.indexOf(row) : -1;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const down = event.key === 'ArrowDown';
+      if (event.altKey && row?.hasAttribute('data-draggable')) {
+        const group = all.filter((candidate) => candidate.dataset.owner === row.dataset.owner && candidate.hasAttribute('data-draggable'));
+        const neighbour = group[group.indexOf(row) + (down ? 1 : -1)];
+        if (neighbour) moveItem(row.dataset.todoId, neighbour.dataset.todoId, down);
+        return;
+      }
+      focusRow(all[at < 0 ? 0 : Math.max(0, Math.min(all.length - 1, at + (down ? 1 : -1)))]);
+    } else if (event.key === 'Home' || event.key === 'End') {
+      event.preventDefault();
+      focusRow(event.key === 'Home' ? all[0] : all.at(-1));
+    } else if (row && event.target === row && event.key === 'Enter') {
+      event.preventDefault();
+      toggle(row.dataset.todoId);
+    } else if (row && event.target === row && event.key === ' ') {
+      event.preventDefault();
+      const item = todoOverlayItem(row.dataset.todoId);
+      if (item && !todoIsDerived(item)) tick(item.id);
+      else toggle(row.dataset.todoId);
+    }
+  });
+  list.addEventListener('focusin', (event) => {
+    const row = event.target.closest?.('.todo-ov-item');
+    if (!row || !state()) return;
+    state().focus = row.dataset.todoId;
+    list.querySelectorAll('.todo-ov-item').forEach((el) => { el.tabIndex = el === row ? 0 : -1; });
+  });
+}
+
+// A waiting card's ✕: the derived "You" item the card shows, when it can be put off.
+// (Self-contained: the conversation's tests extract it alone.)
+function waitDismissHtml(v, match) {
+  const item = (v?.todos?.items || []).find((candidate) => candidate.kind && match(candidate) && candidate.dismiss && candidate.dismissRoute
+    && !candidate.done && !candidate.dismissed && candidate.mayDecide !== false);
+  if (!item) return '';
+  const notNow = item.dismiss === 'not-now';
+  return `<button type="button" class="btn sm ghost wait-dismiss" data-wait-dismiss="${esc(item.id)}" title="${esc(todoDismissTip(item.dismiss))}" aria-label="${notNow ? 'Not now' : 'Ignore'}">✕</button>`;
+}
+function todoDismissTip(kind) {
+  return kind === 'not-now' ? 'Not now: hide it without answering. It comes back if the agent asks again.'
+    : 'Ignore: stop notifying anyone. It stays answerable.';
+}
+function wireWaitDismiss(root, v) {
+  root?.querySelectorAll('[data-wait-dismiss]:not([data-wired])').forEach((button) => {
+    button.dataset.wired = '1';
+    button.addEventListener('click', () => {
+      const item = (S.view?.todos?.items || []).find((candidate) => candidate.id === button.dataset.waitDismiss);
+      if (!item) return;
+      button.disabled = true;
+      dismissTodo(S.view || v, item);
+    });
+  });
 }
 
 // The fields the Parameters tab shows: the workflow's task fields plus one
@@ -27430,7 +27946,7 @@ function ignoredChip() {
   return '<span class="chip">ignored</span>';
 }
 function ignoreRequestButton(attribute) {
-  return `<button type="button" class="btn sm" ${attribute}="dismiss" aria-label="Ignore request" title="Ignore: no more notifications. It stays in Approval requests.">×</button>`;
+  return `<button type="button" class="btn sm" ${attribute}="dismiss" aria-label="Ignore request" title="Ignore: stop notifying anyone. It stays answerable.">✕</button>`;
 }
 
 /** Distinct names for a person's accounts of one app: its name, then when each was connected. */

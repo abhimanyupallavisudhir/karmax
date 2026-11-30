@@ -51,9 +51,14 @@ Tasks
            [--network full|basic]        … basic: registries, Git, AI APIs are enough
   task list|templates|show|open|logs [-f]|say   Follow and steer tasks; list the templates
   task confirm|cancel|retry [<task>]
-  todo [<task>]                          The task's to-do list: what its agent does, what it needs from you
-  todo add [<task>] <text> [--you]       Add one (for the agent; --you: for you)
+  todo [<task>]                          The task's to-do list: what its agent does, what it waits on from you
+                                         (its questions and requests too, with where to answer them)
+  todo show [<task>] <id>                One item in full, its markdown body
+  todo add [<task>] <title> [--you]      Add one (for the agent; --you: for you) [--body <md>|--body-file <f>]
+  todo edit [<task>] <id> [--title <t>] [--body <md>|--body-file <f>]   Change one you added
   todo done|undo|rm [<task>] <id>        Tick it off, untick it, or delete one you added
+  todo order [<task>] <id>…              Put these first, in this order
+  todo dismiss [<task>] <id>             Ignore a request, or put a question aside (Not now)
   emit <type> [-d <json>|@file|@-]       Record a project event; tasks waiting on it start runs
                                          (--key collapses repeats, --subject links what it is about)
   attach [<task>]                        A terminal in the task's cloud world
@@ -87,7 +92,7 @@ const OPTIONS = {
   data: { type: 'string', short: 'd', multiple: true }, list: { type: 'boolean' }, yes: { type: 'boolean', short: 'y' }, port: { type: 'string' },
   cwd: { type: 'string' }, 'git-via-tavya': { type: 'boolean' }, secret: { type: 'string', multiple: true },
   skip: { type: 'string', multiple: true }, github: { type: 'string' }, 'dry-run': { type: 'boolean' }, repository: { type: 'string' },
-  key: { type: 'string' }, subject: { type: 'string' }, template: { type: 'string' }, everywhere: { type: 'boolean' }, you: { type: 'boolean' },
+  key: { type: 'string' }, subject: { type: 'string' }, template: { type: 'string' }, everywhere: { type: 'boolean' }, you: { type: 'boolean' }, body: { type: 'string' }, 'body-file': { type: 'string' }, title: { type: 'string' },
   computer: { type: 'string' }, cpu: { type: 'string' }, memory: { type: 'string' }, disk: { type: 'string' }, region: { type: 'string' }, network: { type: 'string' },
 } as const;
 
