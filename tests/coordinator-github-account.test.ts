@@ -1,0 +1,97 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { Store } from '../src/store/db.js';
+import { TokenAuthority } from '../src/platform/tokens.js';
+import { followActiveGithubAccount } from '../src/platform/coordinator-github-account.js';
+import type { TaskRecord } from '../src/domain/types.js';
+
+// #1112: the organization CEO was pinned to the account the owner had active
+// when it started (@tshangdas), and kept handing it to its sub-tasks after the
+// owner switched back. Between turns a co-ordinator holding nothing bound to an
+// account now takes the person's Active one.
+describe('a permanent co-ordinator follows its person\'s Active GitHub account', () => {
+  let store: Store;
+  let tokens: TokenAuthority;
+  let active: string | undefined;
+  let projects = 0;
+  const deps = () => ({ store, tokens, activeAccount: async (userId: string) => userId === 'owner' ? active : undefined });
+
+  beforeEach(async () => {
+    store = (await Store.create(':memory:'));
+    (await store.claimPersonalOrganization('owner'));
+    tokens = new TokenAuthority(store);
+    active = 'abhimanyu';
+  });
+  afterEach(async () => { (await store.close()); });
+
+  async function coordinator(params: Record<string, unknown> = {}, lastView?: Partial<NonNullable<TaskRecord['lastView']>>) {
+    const project = (await store.createProject(`Plans ${++projects}`));
+    let task = (await store.createTask({ projectId: project.id, title: 'CEO (Organization Co-ordinator)', workflow: 'software-dev',
+      workflowVersion: '1.30.0', params: { prompt: 'Run it', coordinator: { wakeHours: 24 }, ...params },
+      createdBy: { kind: 'user', userId: 'owner' } }));
+    const human = (await tokens.mintPrincipal('user:owner', ['task:create'], project.id, 60_000, project.organizationId));
+    const delegation = (await tokens.delegateHuman(human.token, { taskId: task.id, projectId: project.id,
+      organizationId: project.organizationId, externalIdentities: { githubAccountId: 'tshangdas' } }))!;
+    (await store.patchTaskParams(task.id, { _authorization: { principal: 'user:owner', capabilities: ['task:create'], delegationId: delegation.id },
+      _githubAccountId: 'tshangdas' }));
+    if (lastView) (await store.saveView(task.id, { taskId: task.id, stage: 'do', status: 'waiting', actions: [], ...lastView } as any));
+    task = (await store.getTask(task.id))!;
+    return { project, task, delegation };
+  }
+
+  it('takes the Active account between turns; tokens and sub-tasks from before keep theirs, and stay revocable with it', async () => {
+    const { project, task, delegation } = await coordinator();
+    const turnBefore = (await tokens.mint({ taskId: task.id, profileId: 'do', principal: 'user:owner', projectId: project.id,
+      organizationId: project.organizationId, ceiling: ['task:create'], grantorCaps: ['task:create'], delegationId: delegation.id }));
+    const subTaskBefore = (await tokens.deriveHumanDelegation(delegation.id, { taskId: 'sub-before', projectId: project.id,
+      organizationId: project.organizationId }));
+
+    const followed = (await followActiveGithubAccount(deps(), task, { repositoryIds: [] }));
+
+    expect(followed.params._githubAccountId).toBe('abhimanyu');
+    const delegationId = (followed.params._authorization as { delegationId: string }).delegationId;
+    expect(delegationId).not.toBe(delegation.id);
+    // The next turn acts as the Active account, and so does what it makes.
+    const turnAfter = (await tokens.mint({ taskId: task.id, profileId: 'do', principal: 'user:owner', projectId: project.id,
+      organizationId: project.organizationId, ceiling: ['task:create'], grantorCaps: ['task:create'], delegationId }));
+    expect(turnAfter.record.externalIdentities).toEqual({ githubAccountId: 'abhimanyu' });
+    expect((await tokens.deriveHumanDelegation(delegationId, { taskId: 'sub-after', projectId: project.id,
+      organizationId: project.organizationId })).externalIdentities).toEqual({ githubAccountId: 'abhimanyu' });
+    // Nothing made before moves.
+    expect((await tokens.verify(turnBefore.token))?.externalIdentities).toEqual({ githubAccountId: 'tshangdas' });
+    expect(await tokens.delegationCovers(subTaskBefore.id, { projectId: project.id, organizationId: project.organizationId })).toBe(true);
+    expect((await store.eventsOfTypes(task.id, ['github.account.followed']))[0]?.payload).toEqual({ from: 'tshangdas', to: 'abhimanyu' });
+    // Withdrawing the co-ordinator's permission still withdraws all of it.
+    (await tokens.revokeTaskDelegation(task.id));
+    expect(await tokens.delegationCovers(delegationId, { projectId: project.id, organizationId: project.organizationId })).toBe(false);
+    expect(await tokens.delegationCovers(delegation.id, { projectId: project.id, organizationId: project.organizationId })).toBe(false);
+  });
+
+  it('does nothing when the account is already the Active one, or the person chose none', async () => {
+    const { task, delegation } = await coordinator();
+    active = 'tshangdas';
+    const same = (await followActiveGithubAccount(deps(), task, { repositoryIds: [] }));
+    expect((same.params._authorization as { delegationId: string }).delegationId).toBe(delegation.id);
+    active = undefined;
+    const none = (await followActiveGithubAccount(deps(), task, { repositoryIds: [] }));
+    expect(none.params._githubAccountId).toBe('tshangdas');
+  });
+
+  it('keeps the account of a co-ordinator whose world holds repositories, or that has a pull request open', async () => {
+    const withRepositories = (await coordinator());
+    expect((await followActiveGithubAccount(deps(), withRepositories.task, { repositoryIds: ['repo_karmax'] }))
+      .params._githubAccountId).toBe('tshangdas');
+    const withPr = (await coordinator({}, { prs: [{ repo: 'karmax', slug: 'acme/karmax', number: 7, url: 'https://github.test/acme/karmax/pull/7',
+      state: 'open', merged: false, headSha: 'h' }] }));
+    expect((await followActiveGithubAccount(deps(), withPr.task, { repositoryIds: [] })).params._githubAccountId).toBe('tshangdas');
+  });
+
+  it('never moves an ordinary task, nor one whose permission was withdrawn', async () => {
+    const ordinary = (await coordinator({ coordinator: undefined }));
+    expect((await followActiveGithubAccount(deps(), ordinary.task, { repositoryIds: [] })).params._githubAccountId).toBe('tshangdas');
+    const withdrawn = (await coordinator());
+    (await tokens.revokeTaskDelegation(withdrawn.task.id));
+    const after = (await followActiveGithubAccount(deps(), withdrawn.task, { repositoryIds: [] }));
+    expect(after.params._githubAccountId).toBe('tshangdas');
+    expect((after.params._authorization as { delegationId: string }).delegationId).toBe(withdrawn.delegation.id);
+  });
+});

@@ -322,6 +322,27 @@ export class TokenAuthority {
     return this.issueDelegation(rest);
   }
 
+  /** The same permission to act for its person, re-made for the GitHub account
+   * `accountFor` says that person chose now (host code reads it: their Active
+   * account), when it differs. Only for a task that holds nothing bound to its
+   * old account (coordinator-github-account.ts decides that). A new delegation,
+   * never an edit: tokens already minted, and sub-tasks derived from the old
+   * one with its account, stay valid; both carry the task's id, so withdrawing
+   * the task's permission still revokes both. A withdrawn one is never re-made. */
+  async followChosenGithubAccount(delegationId: string,
+    accountFor: (humanUserId: string) => Promise<string | undefined>): Promise<{ delegation: HumanDelegation; from?: string } | undefined> {
+    const current = await this.delegation(delegationId);
+    if (!current) return undefined;
+    const chosen = await accountFor(current.humanUserId);
+    const from = current.externalIdentities?.githubAccountId;
+    if (!chosen || chosen === from) return undefined;
+    const delegation = await this.issueDelegation({ taskId: current.taskId, humanUserId: current.humanUserId,
+      projectId: current.projectId, projectIds: current.projectIds, organizationId: current.organizationId,
+      externalIdentities: { ...current.externalIdentities, githubAccountId: chosen },
+      githubAccountChosenByPerson: true, parentDelegationId: current.parentDelegationId });
+    return { delegation, ...(from ? { from } : {}) };
+  }
+
   /** Whether a token for this scope may carry the human delegation `id`. */
   async delegationCovers(id: string, scope: { projectId?: string; projectIds?: string[]; organizationId?: string }): Promise<boolean> {
     const delegation = await this.delegation(id);
