@@ -5,12 +5,12 @@ import path from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { client, methods, ndJsonStream, PROTOCOL_VERSION, type SessionConfigOption } from '@agentclientprotocol/sdk';
 import { CodexAppServerClient } from './codex-app-server-client.js';
-import { localProviderCli } from './provider-cli.js';
+import { ensureAntigravityCli, localProviderCli } from './provider-cli.js';
 import { capturedToken, claudeAccessToken, scrubbedEnv } from '../autonomy/config-homes.js';
 import { withTimeout } from '../util/timeout.js';
 import type { Provider } from '../domain/types.js';
-import type { AcpProvider } from './provider-registry.js';
-import { selectAcpAuthMethod } from './acp.js';
+import { acpHomeArgs, type AcpProvider } from './provider-registry.js';
+import { acpAuthentication } from './acp.js';
 import { BRAND } from '../domain/brand.js';
 import { EFFORTS, KIMI_CODE_EFFORT, openCodeEffortLevels } from './effort.js';
 
@@ -376,9 +376,12 @@ export async function openCodeLoginModels(credentials: ReadonlyArray<{ provider:
     })));
 }
 
-/** Ask an ACP harness for its negotiated model picker, scoped to one login home. */
+/** Ask an ACP harness for its negotiated model picker, scoped to one login
+ * home (or, without one, the API key in this process's environment). The
+ * session it opens for that is deleted where the harness can (Kimi Code), or
+ * closed (Antigravity), and lives in a scratch directory either way. */
 export async function acpModels(
-  provider: Extract<AcpProvider, 'kimi' | 'grok'>,
+  provider: Extract<AcpProvider, 'kimi' | 'grok' | 'antigravity'>,
   configHome?: string,
   timeoutMs = 10_000,
 ): Promise<AvailableModel[]> {
@@ -386,10 +389,14 @@ export async function acpModels(
     ? scrubbedEnv({ provider, configHome })
     : { ...(process.env as Record<string, string>) };
   const command = provider === 'kimi'
-    ? process.env.KARMAX_KIMI_CMD ?? 'kimi'
-    : process.env.KARMAX_GROK_CMD ?? 'grok';
-  const args = provider === 'kimi' ? ['acp'] : ['--no-auto-update', 'agent', 'stdio'];
-  const child = spawn(command, args, { env, stdio: ['pipe', 'pipe', 'ignore'] });
+    ? process.env.KARMAX_KIMI_CMD ?? localProviderCli('kimi')
+    : provider === 'antigravity'
+      ? await ensureAntigravityCli()
+      : process.env.KARMAX_GROK_CMD ?? 'grok';
+  const args = provider === 'grok' ? ['--no-auto-update', 'agent', 'stdio']
+    : ['acp', ...(configHome ? acpHomeArgs(provider, configHome) : [])];
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'kx-acp-models-'));
+  const child = spawn(command, args, { env, cwd: scratch, stdio: ['pipe', 'pipe', 'ignore'] });
   const app = client({ name: `${BRAND}-model-picker` })
     .onRequest(methods.client.session.requestPermission, () => ({ outcome: { outcome: 'cancelled' as const } }))
     .onRequest(methods.client.fs.readTextFile, () => ({ content: '' }))
@@ -407,12 +414,14 @@ export async function acpModels(
         clientInfo: { name: `${BRAND}-model-picker`, version: '1.0.0' },
       });
       if (init.protocolVersion !== PROTOCOL_VERSION) return [];
-      if (init.authMethods?.length) {
-        const auth = selectAcpAuthMethod(init.authMethods, env, !!configHome);
-        if (!auth) return [];
-        await agent.request(methods.agent.authenticate, { methodId: auth.id });
-      }
-      const created = await agent.request(methods.agent.session.new, { cwd: process.cwd(), mcpServers: [] });
+      const auth = acpAuthentication(provider, init.authMethods, env, !!configHome);
+      if (auth === null) return [];
+      if (auth) await agent.request(methods.agent.authenticate, { methodId: auth.id });
+      const created = await agent.request(methods.agent.session.new, { cwd: scratch, mcpServers: [] });
+      const sessions = (init.agentCapabilities?.sessionCapabilities ?? {}) as Record<string, unknown>;
+      const done = sessions.delete ? agent.request('session/delete' as any, { sessionId: created.sessionId } as any)
+        : sessions.close ? agent.request(methods.agent.session.close as any, { sessionId: created.sessionId } as any) : undefined;
+      await Promise.resolve(done).catch(() => undefined);
       const options = created.configOptions ?? [];
       const modelOption = options.find((o) => o.category === 'model' || o.id === 'model');
       const effortOption = options.find((o) => o.category === 'thought_level' || o.id === 'thought_level');
@@ -422,7 +431,9 @@ export async function acpModels(
       };
       const effort = values(effortOption).map((entry) => entry.value);
       return values(modelOption).map((entry) => ({
-        id: entry.value,
+        // Kimi Code names its models `<provider>/<model>`; the harness's own
+        // model field takes the bare id (configureSession matches either).
+        id: provider === 'kimi' ? entry.value.slice(entry.value.lastIndexOf('/') + 1) : entry.value,
         displayName: entry.name,
         ...(entry.description ? { description: entry.description } : {}),
         ...(effort.length ? { effort } : {}),
@@ -432,8 +443,22 @@ export async function acpModels(
   } finally {
     try { child.stdin?.end(); } catch { /* closed */ }
     if (!child.killed) child.kill();
+    fs.rmSync(scratch, { recursive: true, force: true });
   }
 }
+
+/** Antigravity's models, for an organization with no Antigravity login to ask
+ * (agy 1.5.20's model ids; each takes its thinking level as the effort). */
+export const ANTIGRAVITY_MODELS: AvailableModel[] = [
+  { id: 'gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen', effort: ['low', 'medium', 'high', 'xhigh'] },
+  { id: 'gemini-4-carbon', displayName: 'Gemini 4 Carbon', effort: ['low', 'medium', 'high'] },
+  { id: 'gemini-4-neon', displayName: 'Gemini 4 Neon', effort: ['low', 'medium', 'high', 'xhigh'] },
+  { id: 'gemini-3.8-flash', displayName: 'Gemini 3.8 Flash', effort: ['low', 'medium', 'high'] },
+];
+/** The Kimi Code harness's models, before a Kimi Code login lists its own. */
+export const KIMI_HARNESS_MODELS: AvailableModel[] = [
+  { id: 'kimi-for-coding', displayName: 'Kimi for coding' },
+];
 
 export function mergeModels(groups: AvailableModel[][]): AvailableModel[] {
   const byId = new Map<string, AvailableModel>();

@@ -22,13 +22,18 @@ import {
 import type { AgentProfile, Provider } from '../domain/types.js';
 import { platformMcpSpec, scrubbedEnv } from '../autonomy/config-homes.js';
 import {
+  acpHomeArgs,
   apiKeyEnv,
   credentialAliases,
   credentialProvider,
   isAcpProvider,
+  keyProvider,
   modelProviderFromModel,
   type AcpProvider,
 } from './provider-registry.js';
+import { karmaxHome } from '../config/paths.js';
+import { ensureAntigravityCli, localProviderCli } from './provider-cli.js';
+import { ensureKimiLoginFresh, staleKimiTokens } from './kimi-logins.js';
 import { messagesToDeliver, conversationToPromptText } from './history.js';
 import { collectAcpImageBlocks } from './images.js';
 import { activityDetail, toolActivityDetail } from './activity.js';
@@ -87,6 +92,26 @@ export function selectAcpAuthMethod(
     if (cached && (cached as any).type !== 'terminal') return cached;
   }
   return authMethods.find((method) => (method as any).type !== 'terminal');
+}
+
+/**
+ * How a turn authenticates to its harness: a method to call, none (undefined:
+ * the harness needs no `authenticate`), or null: it cannot run unattended.
+ * A login home's cached sign-in needs no call at all for Kimi Code and
+ * Antigravity (calling Antigravity's `oauth-personal` would start a browser
+ * sign-in; Kimi Code's only method is its terminal login); a Gemini API key
+ * selects Antigravity's `gemini-api-key`, and Kimi Code's KIMI_MODEL_*
+ * channel authenticates itself.
+ */
+export function acpAuthentication(provider: AcpProvider, authMethods: AuthMethod[] | null | undefined,
+  env: Record<string, string>, hasConfigHome: boolean): AuthMethod | undefined | null {
+  if (provider === 'kimi') return env.KIMI_MODEL_API_KEY || hasConfigHome ? undefined : null;
+  if (provider === 'antigravity') {
+    if (env.GEMINI_API_KEY) return authMethods?.find((method) => method.id === 'gemini-api-key');
+    return hasConfigHome ? undefined : null;
+  }
+  if (!authMethods?.length) return undefined;
+  return selectAcpAuthMethod(authMethods, env, hasConfigHome) ?? null;
 }
 
 function appendTerminalOutput(terminal: AcpTerminal, chunk: Buffer): void {
@@ -200,8 +225,8 @@ function harnessSpec(input: TurnInput, systemPrompt = input.systemPrompt): Harne
   // The same scrub as the Claude and Codex rails: the vault key, auth secret and
   // billing keys live in this process's environment and the harness (and every
   // shell it opens through `terminal.create`) must not inherit them.
-  const env = scrubbedEnv({ provider, configHome: input.resolvedAuth?.configHome, extra: input.extraEnv });
-  const credentialEnv = apiKeyEnv(credentialProvider(input.profile));
+  const env = scrubbedEnv({ provider, configHome: localAcpHome(input), extra: input.extraEnv });
+  const credentialEnv = apiKeyEnv(keyProvider(input.profile));
   if (input.resolvedAuth?.apiKey && !credentialEnv) throw new Error('Unsupported model API-key provider');
   const ambientApiKey = input.resolvedAuth || !credentialEnv ? undefined : process.env[credentialEnv];
   for (const key of [
@@ -232,9 +257,24 @@ function harnessSpec(input: TurnInput, systemPrompt = input.systemPrompt): Harne
       env.KIMI_MODEL_BASE_URL = process.env.KARMAX_KIMI_BASE_URL ?? 'https://api.kimi.com/coding/v1';
       if (input.profile.effort) env.KIMI_MODEL_THINKING_EFFORT = input.profile.effort;
     }
-    return { command: process.env.KARMAX_KIMI_CMD ?? 'kimi', args: ['acp'], env };
+    return { command: process.env.KARMAX_KIMI_CMD ?? localProviderCli('kimi'), args: ['acp'], env };
+  }
+  if (provider === 'antigravity') {
+    // The world is the boundary: no per-tool prompts (the client would allow
+    // each anyway). Its home is placed by argument (acpHomeArgs): the caller
+    // adds the home the harness runs in, here or in the sandbox.
+    return { command: process.env.KARMAX_ANTIGRAVITY_CMD ?? localProviderCli('antigravity'), args: ['acp', '--dangerously-skip-permissions'], env };
   }
   return { command: process.env.KARMAX_GROK_CMD ?? 'grok', args: ['--no-auto-update', 'agent', 'stdio'], env };
+}
+
+/** The home a harness runs from on this host: the login's, or for an API-key
+ * turn of a harness that has no other way to be told (Antigravity), a shared
+ * one of tavya's own instead of this machine's user home. */
+function localAcpHome(input: TurnInput): string | undefined {
+  const login = input.resolvedAuth?.apiKey ? undefined : input.resolvedAuth?.configHome;
+  if (login || input.profile.provider !== 'antigravity') return input.resolvedAuth?.configHome;
+  return path.join(karmaxHome(), 'agent-homes', 'antigravity-api');
 }
 
 function executable(command: string, env: Record<string, string>): string {
@@ -386,6 +426,31 @@ function textOf(block: ContentBlock): string {
   return block.type === 'text' ? block.text : '';
 }
 
+/** Renew a Kimi Code login's lapsing token before a remote turn, with Kimi
+ * Code itself, under the login's lease (kimi-logins.ts). */
+async function renewKimiLogin(configHome: string, ctx: PlatformToolContext): Promise<void> {
+  let started = false;
+  try {
+    const renewed = await ensureKimiLoginFresh({ configHome, onRefresh: () => {
+      started = true;
+      ctx.emitActivity({ id: 'kimi-credential-preflight', kind: 'status', phase: 'started', title: 'Renewing the Kimi Code sign-in' });
+    } });
+    if (renewed) ctx.emitActivity({ id: 'kimi-credential-preflight', kind: 'status', phase: 'completed', title: 'Kimi Code sign-in renewed' });
+  } catch (error) {
+    if (started) ctx.emitActivity({ id: 'kimi-credential-preflight', kind: 'status', phase: 'failed', title: 'Could not renew the Kimi Code sign-in',
+      ...(activityDetail(error instanceof Error ? error.message : error) ? { detail: activityDetail(error instanceof Error ? error.message : error) } : {}) });
+    throw error;
+  }
+}
+
+/** A remote turn's sign-in that lapses within `marginMs` and that the host
+ * renews: then a provider error mid-turn was the token running out. */
+function loginLapsing(provider: AcpProvider, home: string, marginMs: number): boolean {
+  if (provider === 'opencode') return staleOpenCodeEntries(home, Date.now(), marginMs).some((vendor) => !!openCodeRefresher(vendor));
+  if (provider === 'kimi') return staleKimiTokens(home, Date.now(), marginMs).length > 0;
+  return false;
+}
+
 /** Renew an OpenCode login's lapsing subscription tokens before a remote turn,
  * telling the conversation (as Codex's preflight does). A renewal that fails
  * fails the turn with the provider's answer: a revoked sign-in is a person's
@@ -472,6 +537,7 @@ export class AcpAdapter implements AgentAdapter {
         // The sandbox gets the login's access tokens only: renew any about to
         // lapse here, under the login's lease (opencode-logins.ts).
         if (localHome && this.provider === 'opencode') await renewOpenCodeLogin(localHome, ctx);
+        if (localHome && this.provider === 'kimi') await renewKimiLogin(localHome, ctx);
         remoteTurn = await prepareRemoteAcpTurn(runtimeWorld, { provider: this.provider, localHome, session: input.session,
           systemPrompt: input.systemPrompt });
         systemPrompt = `{file:${remoteTurn.promptFile}}`;
@@ -483,6 +549,10 @@ export class AcpAdapter implements AgentAdapter {
         systemPrompt = `{file:${file}}`;
       }
       spec = harnessSpec(input, systemPrompt);
+      // A harness whose home is an argument runs from the sandbox's home there.
+      const home = remote ? remoteTurn!.home.absolute : localAcpHome(input);
+      if (home) spec.args.push(...acpHomeArgs(this.provider, home));
+      if (!remote && this.provider === 'antigravity' && !process.env.KARMAX_ANTIGRAVITY_CMD) spec.command = await ensureAntigravityCli();
       if (workPlugin) {
         const config = JSON.parse(spec.env.OPENCODE_CONFIG_CONTENT!);
         config.plugin = [...(config.plugin ?? []), workPlugin];
@@ -503,7 +573,7 @@ export class AcpAdapter implements AgentAdapter {
     let io: { stdin: Writable; stdout: Readable };
     let custody: ReturnType<typeof createCustodyEnv> | undefined;
     if (remote) {
-      const credentialEnv = apiKeyEnv(credentialProvider(input.profile));
+      const credentialEnv = apiKeyEnv(keyProvider(input.profile));
       remoteEnv = remoteAgentEnv(this.provider, remoteTurn!.home.absolute, {
         ...spec.env,
         KARMAX_GATEWAY_URL: process.env.KARMAX_PUBLIC_URL ?? process.env.KARMAX_GATEWAY_URL,
@@ -724,15 +794,17 @@ export class AcpAdapter implements AgentAdapter {
           throw new Error(`${this.provider} ACP protocol ${init.protocolVersion} is incompatible with ${PROTOCOL_VERSION}`);
         }
         const capabilities = init.agentCapabilities ?? {} as AgentCapabilities;
-        if (this.provider === 'opencode') {
+        if (this.provider === 'opencode' || this.provider === 'kimi' || this.provider === 'antigravity') {
+          // Antigravity has no session/fork: a fork of one of its sessions
+          // starts a new session given the whole conversation (below).
           const missing = [
-            !capabilities.sessionCapabilities?.fork ? 'session/fork' : undefined,
+            !capabilities.sessionCapabilities?.fork && this.provider !== 'antigravity' ? 'session/fork' : undefined,
             !(capabilities.sessionCapabilities?.resume || capabilities.loadSession) ? 'session resume/load' : undefined,
             !capabilities.promptCapabilities?.image ? 'image prompts' : undefined,
           ].filter(Boolean);
           if (missing.length) {
             throw new Error(
-              `OpenCode ACP is below ${BRAND}'s parity requirement (missing ${missing.join(', ')}); update OpenCode`,
+              `${this.provider} ACP is below ${BRAND}'s parity requirement (missing ${missing.join(', ')}); update it`,
             );
           }
         }
@@ -741,12 +813,10 @@ export class AcpAdapter implements AgentAdapter {
         // provider is self-authenticating, while its sole ACP auth method is the
         // unrelated Kimi Code OAuth login. Calling that method here would reject a
         // valid API-key-only session.
-        const usesKimiEphemeralProvider = this.provider === 'kimi' && !!spec.env.KIMI_MODEL_API_KEY;
-        if (init.authMethods?.length && !usesKimiEphemeralProvider) {
-          const auth = selectAcpAuthMethod(init.authMethods, spec.env, !!input.resolvedAuth?.configHome);
-          if (!auth) throw new Error(`${this.provider} ACP agent requires an interactive login; connect the account first`);
-          await agent.request(methods.agent.authenticate, { methodId: auth.id });
-        }
+        const auth = acpAuthentication(this.provider, init.authMethods, spec.env,
+          !!input.resolvedAuth?.configHome && !input.resolvedAuth?.apiKey);
+        if (auth === null) throw new Error(`${this.provider} ACP agent requires an interactive login; connect the account first`);
+        if (auth) await agent.request(methods.agent.authenticate, { methodId: auth.id });
         const servers = mcpServers(input, control, remote ? { turn: remoteTurn!, ...(remoteBridge ? { bridge: remoteBridge } : {}) } : undefined);
         let configOptions: SessionConfigOption[] | null | undefined;
         // The agent refused to continue a stored session — a world that holds
@@ -764,7 +834,13 @@ export class AcpAdapter implements AgentAdapter {
             return undefined;
           }
         };
-        if (input.session && input.fork) {
+        if (input.session && input.fork && !capabilities.sessionCapabilities?.fork && this.provider === 'antigravity') {
+          // No native fork (agy 1.5.20 forks only from its own terminal UI):
+          // the fork is a new session that starts with the whole conversation.
+          ctx.emitActivity({ id: 'acp-session-fork-replay', kind: 'status', phase: 'completed',
+            title: 'Starting a new session with the conversation so far' });
+          replayAll = true;
+        } else if (input.session && input.fork) {
           if (!capabilities.sessionCapabilities?.fork) throw new Error(`${this.provider} ACP agent does not support native session fork`);
           const forked = await continued(() => agent.request(methods.agent.session.fork, {
             sessionId: input.session!,
@@ -895,9 +971,8 @@ export class AcpAdapter implements AgentAdapter {
         // The sandbox's subscription token lapsed mid-turn (it holds no refresh
         // token): not the login's fault, so retry; the retry's preflight renews
         // it on the host and the session continues (opencode-logins.ts).
-        const loginHome = remote && this.provider === 'opencode' && !input.resolvedAuth?.apiKey ? input.resolvedAuth?.configHome : undefined;
-        if (loginHome && staleOpenCodeEntries(loginHome, Date.now(), OPENCODE_SANDBOX_REFRESH_MARGIN_MS)
-          .some((vendor) => !!openCodeRefresher(vendor)))
+        const loginHome = remote && !input.resolvedAuth?.apiKey ? input.resolvedAuth?.configHome : undefined;
+        if (loginHome && loginLapsing(this.provider, loginHome, OPENCODE_SANDBOX_REFRESH_MARGIN_MS))
           throw new ProviderOutage(`${this.provider} ACP turn stopped: its subscription sign-in lapsed during the turn (${message}); `
             + `${BRAND} renews it and continues`, { cause: error });
         const failure = new ProviderStreamError(`${this.provider} ACP turn failed: ${message}`);

@@ -43,7 +43,7 @@ const form = (body: Record<string, string>) => ({
   body: new URLSearchParams(body).toString(),
 });
 
-async function tokenResponse(response: Response, label: string): Promise<{ access_token: string; refresh_token?: string; expires_in?: number }> {
+async function tokenResponse(response: Response, label: string): Promise<{ access_token: string; refresh_token?: string; expires_in?: number; id_token?: string }> {
   if (!response.ok) {
     const text = (await response.text().catch(() => '')).slice(0, 300);
     const message = `${label} sign-in could not be renewed (${response.status})${text ? `: ${text}` : ''}`;
@@ -54,13 +54,29 @@ async function tokenResponse(response: Response, label: string): Promise<{ acces
         diagnostic: { message, operation: 'oauth refresh' } });
     throw new Error(message);
   }
-  const json = await response.json() as { access_token?: unknown; refresh_token?: unknown; expires_in?: unknown };
+  const json = await response.json() as { access_token?: unknown; refresh_token?: unknown; expires_in?: unknown; id_token?: unknown };
   if (typeof json.access_token !== 'string' || !json.access_token) throw new Error(`${label} sign-in renewal returned no access token`);
   return {
     access_token: json.access_token,
     ...(typeof json.refresh_token === 'string' && json.refresh_token ? { refresh_token: json.refresh_token } : {}),
     ...(typeof json.expires_in === 'number' ? { expires_in: json.expires_in } : {}),
+    ...(typeof json.id_token === 'string' && json.id_token ? { id_token: json.id_token } : {}),
   };
+}
+
+/** The ChatGPT account a token belongs to, read as OpenCode reads it (its
+ * `accountId`: the id token's, else the access token's, claims). */
+export function chatGptAccountId(...tokens: Array<string | undefined>): string | undefined {
+  for (const token of tokens) {
+    const payload = token?.split('.')[1];
+    if (!payload) continue;
+    try {
+      const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+      const id = claims.chatgpt_account_id ?? claims['https://api.openai.com/auth']?.chatgpt_account_id ?? claims.organizations?.[0]?.id;
+      if (typeof id === 'string' && id) return id;
+    } catch { /* not a JWT */ }
+  }
+  return undefined;
 }
 
 /** The vendors whose OpenCode sign-in tavya renews, keyed by auth.json entry. */
@@ -75,6 +91,21 @@ export const OPENCODE_OAUTH_REFRESHERS: Record<string, Refresher> = {
       })), 'SuperGrok');
       return { ...entry, access: token.access_token, refresh: token.refresh_token ?? entry.refresh,
         expires: Date.now() + (token.expires_in ?? 3600) * 1000 };
+    },
+  },
+  // OpenCode's own ChatGPT sign-in ("ChatGPT Pro/Plus"): its token endpoint,
+  // grant and client (the Codex client OpenAI issued the token to, which a
+  // refresh must name; OpenCode identifies itself as `originator: opencode`
+  // when signing in). The refresh token rotates and is single-use.
+  openai: {
+    label: 'ChatGPT',
+    async refresh(entry, fetcher) {
+      const token = await tokenResponse(await fetcher('https://auth.openai.com/oauth/token', form({
+        grant_type: 'refresh_token', refresh_token: entry.refresh, client_id: 'app_EMoamEEZ73f0CkXaXp7hrann',
+      })), 'ChatGPT');
+      const accountId = chatGptAccountId(token.id_token, token.access_token) ?? entry.accountId;
+      return { ...entry, access: token.access_token, refresh: token.refresh_token ?? entry.refresh,
+        expires: Date.now() + (token.expires_in ?? 3600) * 1000, ...(accountId ? { accountId } : {}) };
     },
   },
 };

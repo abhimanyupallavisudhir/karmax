@@ -17,7 +17,7 @@ export type { FollowUpTrigger, TaskTrigger, TriggerState } from './triggers.js';
  * data but are not admitted by the current provider registry. Model vendors are
  * separate profile properties because OpenCode can use many of them.
  */
-export type Provider = 'claude' | 'codex' | 'opencode' | 'kimi' | 'grok' | 'mock';
+export type Provider = 'claude' | 'codex' | 'opencode' | 'kimi' | 'grok' | 'antigravity' | 'mock';
 
 export type AgentRole = 'do' | 'merge' | 'resolve' | 'confirm' | 'responder' | (string & {});
 
