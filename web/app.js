@@ -19503,6 +19503,8 @@ const ACCOUNT_UNLIMITED = 1_000_000;
 
 // The provider:account part of an account id (`login:org_…:claude:me` → `claude:me`).
 function accountShortName(id) {
+  // A person's own login that another of their organizations holds.
+  if (String(id).startsWith('elsewhere:')) return `${String(id).slice(10)}:personal (elsewhere)`;
   return String(id).replace(/^login:(org_[^:]+:)?/, '');
 }
 

@@ -231,7 +231,7 @@ export async function organizationInsights(store: Store, organizationId: string,
     }),
     storageInsights(store, organizationId, window, projectName),
     options.includeLogins
-      ? loginInsights(store, rows.tokens.map((row) => ({ provider: row.provider, quantity: row.quantity,
+      ? loginInsights(store, organizationId, rows.tokens.map((row) => ({ provider: row.provider, quantity: row.quantity,
         metadata: parseJson(row.metadata), startedAt: row.startedAt })), window)
       : undefined,
   ]);

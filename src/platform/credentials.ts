@@ -78,6 +78,16 @@ export function loginKey(organizationId: string, provider: string, account: stri
   return organizationId === 'org_personal' ? `login:${provider}:${account}` : `login:${organizationId}:${provider}:${account}`;
 }
 
+/** A credential as an organization's pages name it: its own by its key; a
+ * person's login that another organization holds, only by its provider
+ * (`elsewhere:claude`): its name, its plan and what is left of it are theirs. */
+export function shownCredential(key: string, organizationId: string): string {
+  const [kind, ...rest] = key.split(':');
+  if (kind !== 'login') return key;
+  const holder = rest.length === 2 ? 'org_personal' : rest[0];
+  return holder === organizationId ? key : `elsewhere:${rest.at(-2)}`;
+}
+
 /** Enumerate every usable credential from the gathered sources. */
 export function enumerateCredentials(s: CredentialSources): Credential[] {
   const out: Credential[] = [];

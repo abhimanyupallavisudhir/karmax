@@ -1,3 +1,4 @@
+import { shownCredential } from './credentials.js';
 import type { Store } from '../store/db.js';
 import { type ComputePriceChange, STORAGE_PACK, usageChargeMicros } from '../domain/entitlements.js';
 import type { AccountPool } from '../domain/computer-limits.js';
@@ -507,12 +508,12 @@ export function turnUsd(metadata: Record<string, any>): number {
 /** Which login served which share, and each subscription's windows against
  * its capacity (wiki features/quota-scheduling). `rows` are the window's and
  * the previous week's agent.tokens rows. */
-export async function loginInsights(store: Store, rows: TokenRow[], window: InsightWindow): Promise<LoginInsights[]> {
+export async function loginInsights(store: Store, organizationId: string, rows: TokenRow[], window: InsightWindow): Promise<LoginInsights[]> {
   const logins = new Map<string, LoginInsights & { turnsAt: Array<[number, number]> }>();
   const hoursFrom = Math.floor((window.now - 7 * DAY) / HOUR) * HOUR;
   for (const row of rows) {
     const recorded = typeof row.metadata.account === 'string' && row.metadata.account;
-    const id = recorded ? row.metadata.account as string : `unrecorded:${row.provider}`;
+    const id = recorded ? shownCredential(row.metadata.account as string, organizationId) : `unrecorded:${row.provider}`;
     let entry = logins.get(id);
     if (!entry) logins.set(id, entry = { id, provider: row.provider, ...(recorded ? {} : { unrecorded: true as const }), turns: 0, tokens: 0, usd: 0, share: 0,
       daily: Array.from({ length: window.days }, () => 0), dailyTokens: Array.from({ length: window.days }, () => 0), turnsAt: [] });

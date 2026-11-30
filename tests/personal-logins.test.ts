@@ -14,6 +14,7 @@ import { missingCredential } from '../src/coordinators/account.js';
 import { personalLoginText } from '../src/domain/personal-logins.js';
 import { actingPerson, taskPerson } from '../src/platform/acting-person.js';
 import { credPolicyKey } from '../src/platform/credential-sources.js';
+import { shownCredential } from '../src/platform/credentials.js';
 import { claimLogin, loginUse, loginUseKey, moveLoginUse, personCredentials, setLoginUse, settleLoginUse, storedLogins } from '../src/platform/login-use.js';
 import { LOGIN_USE_MIGRATION_KEY, migrateLoginUse } from '../src/platform/login-use-migration.js';
 import { defaultAgentProfile, projectReadiness } from '../src/platform/readiness.js';
@@ -306,6 +307,14 @@ describe('what a plan says it is', () => {
     await setLoginUse(store, login, 'team', 'jane');
     expect(await loginUse(store, storedLogins(configHomes, acme.id)[0]!, acme.id)).toMatchObject({ kind: 'personal', userId: 'jane' });
   });
+});
+
+it('another organization’s pages never name a person’s login, nor show what is left of it', () => {
+  expect(shownCredential('login:org_side:claude:mine', 'org_acme')).toBe('elsewhere:claude');
+  expect(shownCredential('login:claude:mine', 'org_acme')).toBe('elsewhere:claude');
+  expect(shownCredential('login:org_acme:codex:work', 'org_acme')).toBe('login:org_acme:codex:work');
+  expect(shownCredential('login:claude:mine', 'org_personal')).toBe('login:claude:mine');
+  expect(shownCredential('key:handle:anthropic:org_acme:k', 'org_acme')).toBe('key:handle:anthropic:org_acme:k');
 });
 
 it('the quota scheduler’s arrivals say whom each acts for: nobody, an Avatār’s', async () => {

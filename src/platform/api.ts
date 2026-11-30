@@ -91,6 +91,7 @@ import { AuthorizationGrantError, LEVEL_AUDIENCES, type AuthorizationGap, type A
 import { PermissionRequests, exactCapability, type PermissionRequest } from './permission-requests.js';
 import { AccessRequestError, RepositoryAccessRequests, type RepositoryAccessRequest } from '../integrations/repository-access.js';
 import { taskPerson } from './acting-person.js';
+import { shownCredential } from './credentials.js';
 import { personalLoginText } from '../domain/personal-logins.js';
 import { AuthorizationRequests, type AuthorizationRequest } from './authorization-requests.js';
 import { RESOLVE_AGENT_ENABLED } from '../config/features.js';
@@ -9802,7 +9803,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     const running: SchedulingQueueView['running'] = [];
     for (const g of granted) {
       const row = await describe(g.taskId);
-      if (row) running.push({ ...row, turnId: g.turnId, accountId: g.accountId, ...(g.grantedAt ? { since: g.grantedAt } : {}),
+      if (row) running.push({ ...row, turnId: g.turnId, accountId: shownCredential(g.accountId, organizationId), ...(g.grantedAt ? { since: g.grantedAt } : {}),
         ...(runNow.has(row.root) ? { runNow: true } : {}) });
     }
     const waiting: (SchedulingQueueView['waiting'][number] & { index: number })[] = [];

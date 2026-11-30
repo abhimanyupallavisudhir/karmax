@@ -270,7 +270,7 @@ describe('insights: model logins', () => {
     const f = await seed();
     try {
       const work = await f.task(f.web.id, 'Work');
-      const max1 = 'login:anthropic:max-1', max2 = 'login:anthropic:max-2';
+      const max1 = `login:${f.organization.id}:anthropic:max-1`, max2 = `login:${f.organization.id}:anthropic:max-2`;
       let n = 0;
       const turn = (at: number, account: string | undefined, outputTokens: number) => f.store.recordUsage({ id: `t${++n}`,
         organizationId: f.organization.id, projectId: f.web.id, taskId: work.id, provider: 'anthropic', kind: 'agent.tokens',
@@ -310,6 +310,17 @@ describe('insights: model logins', () => {
       expect(week[at(NOW - 2 * HOUR)]).toBeCloseTo(0.1);
       // Logins default to the scheduler's prior capacity until readings teach it.
       expect(logins![1]!.capacity).toEqual({ session: 150, week: 900, learned: false });
+
+      // A person's own login, held by another of their organizations, served a
+      // turn here: what it did here shows; its name, plan and quota do not.
+      const theirs = 'login:org_side:anthropic:jane-private';
+      await turn(NOW - HOUR, theirs, 1_000_000);
+      await f.store.kvSet(observedKey(theirs), JSON.stringify({ week: { utilization: 0.9, at: NOW - HOUR, spentAt: 0 } }));
+      const after = (await organizationInsights(f.store, f.organization.id, { days: 7, now: NOW, includeLogins: true })).logins!;
+      const elsewhere = after.find((login) => login.id === 'elsewhere:anthropic')!;
+      expect(elsewhere).toMatchObject({ turns: 1 });
+      expect([elsewhere.observed, elsewhere.capacity, elsewhere.hourly]).toEqual([undefined, undefined, undefined]);
+      expect(JSON.stringify(after)).not.toContain('jane-private');
     } finally { await f.store.close(); }
   });
 });
