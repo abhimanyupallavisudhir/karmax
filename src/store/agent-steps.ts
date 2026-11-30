@@ -37,9 +37,12 @@ export const AGENT_STEP_TABLES = `
 /** The tables above: derived from `events`, so never imported or exported. */
 export const AGENT_STEP_TABLE_NAMES = ['agent_steps', 'agent_turns', 'agent_steps_pending'] as const;
 
-/** Events written before `boundedStepId` (or by anyone else) may name a
- * longer step than a key of PostgreSQL's B-tree holds (a third of a page): it
- * is keyed by the same digest. SQLite has no such limit. */
+/** No key of these tables is longer than `STEP_ID_MAX_BYTES`: an event
+ * written before `boundedStepId` (or by anyone else) may name a step or turn
+ * longer than a key of PostgreSQL's B-tree holds (a third of a page, 2704 bytes
+ * compressed), which would fail the event's insert. It is keyed by the same
+ * digest. SQLite has no such limit, and no digest without an extension every
+ * reader of the file would then need: there the source alone bounds them. */
 const boundedKey = (id: string) => `CASE WHEN octet_length(${id}) <= ${STEP_ID_MAX_BYTES} THEN ${id}
   ELSE 'sha256:' || encode(sha256(convert_to(${id}, 'UTF8')), 'hex') END`;
 
@@ -51,9 +54,10 @@ export const stepKey = (dialect: Dialect, id: string): string => dialect === 'po
 function eventColumns(dialect: Dialect, payload: string, seq: string) {
   const field = (name: string) => dialect === 'postgres' ? `(${payload} ->> '${name}')` : `CAST(json_extract(${payload}, '$.${name}') AS TEXT)`;
   const known = `${field('turnId')} IS NOT NULL AND ${field('attempt')} IS NOT NULL AND ${field('id')} IS NOT NULL`;
+  const key = (id: string) => dialect === 'postgres' ? boundedKey(id) : id;
   return {
-    turn: `CASE WHEN ${known} THEN ${field('turnId')} || '/' || ${field('attempt')} ELSE '' END`,
-    step: `CASE WHEN ${known} THEN ${dialect === 'postgres' ? boundedKey(field('id')) : field('id')} ELSE CAST(${seq} AS TEXT) END`,
+    turn: `CASE WHEN ${known} THEN ${key(`${field('turnId')} || '/' || ${field('attempt')}`)} ELSE '' END`,
+    step: `CASE WHEN ${known} THEN ${key(field('id'))} ELSE CAST(${seq} AS TEXT) END`,
     detail: `CASE WHEN ${dialect === 'postgres' ? `jsonb_exists(${payload}, 'detail')` : `json_type(${payload}, '$.detail') IS NOT NULL`} THEN ${seq} END`,
     open: `CASE WHEN ${field('phase')} IN ('completed', 'failed', 'stopped') THEN 0 ELSE 1 END`,
     role: field('role'), participant: field('participant'),

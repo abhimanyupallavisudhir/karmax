@@ -22,7 +22,7 @@ async function counted(store: Store, taskId: string) {
   const steps = new Map<string, Row>(), turns = new Map<string, Row>();
   for (const { seq, ts, payload: p } of await store.eventsOfType(taskId, 'agent.activity') as Row[]) {
     const known = p.turnId != null && p.attempt != null && p.id != null;
-    const turn = known ? `${p.turnId}/${p.attempt}` : '', step = known ? stepKey(sql(store).dialect, String(p.id)) : String(seq);
+    const turn = known ? stepKey(sql(store).dialect, `${p.turnId}/${p.attempt}`) : '', step = known ? stepKey(sql(store).dialect, String(p.id)) : String(seq);
     const s = steps.get(`${turn} ${step}`) ?? { turn, step, first: seq, last: seq, detail: null, startedAt: ts, endedAt: ts, open: 1 };
     Object.assign(s, { last: seq, startedAt: Math.min(s.startedAt, ts), endedAt: Math.max(s.endedAt, ts),
       detail: 'detail' in p ? seq : s.detail, open: ['completed', 'failed', 'stopped'].includes(p.phase) ? 0 : s.open });
@@ -96,27 +96,57 @@ describe.each(storeBackends)('step summaries ($name)', ({ open, name }) => {
     expect(await pending(f.store)).toEqual([]);
   });
 
-  it('keep a step whose id is larger than an index row holds, written live or counted again', async () => {
-    // Claude's thinking blocks were identified by their signature, up to 94 KB
-    // of base64 (tavya-error 109153baee9d0eb3): PostgreSQL refused the event.
+  // Claude's thinking blocks were identified by their signature, ~2.5 KB of
+  // base64 and once 94 KB (tavya-error 109153baee9d0eb3): PostgreSQL refused
+  // the event (over 8191 bytes) or the recount a page read starts (over the
+  // B-tree's 2704). Base64 of random bytes does not compress.
+  it.each([['2.7 KB', 2_100], ['94 KB', 70_000]])('keep a step whose %s id is larger than an index row holds, written live or counted again', async (_, bytes) => {
     const f = await fixture();
     const id = await f.task();
-    const huge = crypto.randomBytes(70_000).toString('base64');
-    const other = `${huge.slice(0, -1)}x`;
-    for (const [i, [step, phase]] of ([[huge, 'started'], [other, 'started'], [huge, 'completed'], ['short', 'completed']] as const).entries())
+    const huge = crypto.randomBytes(bytes).toString('base64');
+    const other = `${huge.slice(0, -1)}x`, turnId = `turn-${huge}`;
+    const events = [[huge, 'started', 't'], [other, 'started', 't'], [huge, 'completed', 't'], ['short', 'completed', 't'], [huge, 'completed', turnId]] as const;
+    for (const [i, [step, phase, turn]] of events.entries())
       await f.store.appendEvent({ taskId: id, type: 'agent.activity', ts: T + i,
-        payload: { id: step, kind: 'reasoning', phase, title: 'Reasoning', turnId: 't', attempt: 1 } });
+        payload: { id: step, kind: 'reasoning', phase, title: 'Reasoning', turnId: turn, attempt: 1, role: `do ${huge}` } });
     await f.exact(id);
     const { steps, turns } = await kept(f.store, id);
-    expect(turns).toMatchObject([{ turn: 't/1', steps: 3 }]);
-    expect(steps.find((step) => step.step === stepKey(sql(f.store).dialect, huge))).toMatchObject({ open: 0 });
-    // SQLite has no limit on an index row; PostgreSQL's key is a digest of it.
-    if (name === 'PostgreSQL') expect(Math.max(...steps.map((step) => Buffer.byteLength(step.step)))).toBeLessThanOrEqual(128);
+    expect(turns).toHaveLength(2);
+    expect(turns.find((turn: Row) => turn.turn === 't/1')).toMatchObject({ steps: 3 });
+    expect(steps.find((step: Row) => step.turn === 't/1' && step.step === stepKey(sql(f.store).dialect, huge))).toMatchObject({ open: 0 });
+    // SQLite has no limit on an index row; PostgreSQL's keys are digests.
+    if (name === 'PostgreSQL') for (const key of [...steps.flatMap((step: Row) => [step.step, step.turn]), ...turns.map((turn: Row) => turn.turn)])
+      expect(Buffer.byteLength(key)).toBeLessThanOrEqual(128);
     // Counted again from its events, as a task written before the summaries is.
     await sql(f.store).prepare('INSERT INTO agent_steps_pending (taskId) VALUES (?)').run(id);
     await f.store.countStepsIfPending(id);
     await f.exact(id);
-    expect((await kept(f.store, id)).turns).toMatchObject([{ turn: 't/1', steps: 3 }]);
+    expect((await kept(f.store, id)).turns).toEqual(turns);
+  });
+
+  it('count again, once, a task whose steps were kept under ids longer than a key now is', async () => {
+    const f = await fixture();
+    const [id, other] = [await f.task('long'), await f.task('short')];
+    // ~2.5 KB signatures, which fitted a key compressed: 2,010 such rows in production.
+    const signature = crypto.randomBytes(1_500).toString('base64');
+    for (const [i, phase] of ['started', 'completed'].entries())
+      await f.store.appendEvent({ taskId: id, type: 'agent.activity', ts: T + i,
+        payload: { id: signature, kind: 'reasoning', phase, title: 'Reasoning', turnId: 't', attempt: 1 } });
+    await f.write(other, 20);
+    // As the triggers before keys were bounded kept them.
+    await sql(f.store).prepare('UPDATE agent_steps SET step = ? WHERE taskId = ?').run(signature, id);
+    await sql(f.store).prepare("DELETE FROM kv WHERE k = 'migration:agent-steps-bounded-keys'").run();
+    await (f.store as any).migrateBoundedStepKeys();
+    expect(await pending(f.store)).toEqual(name === 'PostgreSQL' ? [id] : []);
+    await f.store.countStepsIfPending(id);
+    await f.exact(id);
+    await f.exact(other);
+    expect((await kept(f.store, id)).turns).toMatchObject([{ turn: 't/1', steps: 1 }]);
+    // Once: what the triggers keep from now on is short.
+    await sql(f.store).prepare('INSERT INTO agent_steps (taskId, turn, step, first, last, startedAt, endedAt, open) VALUES (?, ?, ?, 0, 0, 0, 0, 0)')
+      .run(other, 'x', signature);
+    await (f.store as any).migrateBoundedStepKeys();
+    expect(await pending(f.store)).toEqual([]);
   });
 
   it('count a step once when its events are written at the same time', async () => {

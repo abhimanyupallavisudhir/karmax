@@ -136,7 +136,7 @@ import { lifecycleEventPayload } from '../domain/view-publication.js';
 import { listState } from '../domain/list-state.js';
 import { taskForkSourceIds } from '../domain/forks.js';
 import { coordinatorSetting } from '../domain/coordinator.js';
-import type { AgentStep, StepTurn } from '../domain/agent-steps.js';
+import { STEP_ID_MAX_BYTES, type AgentStep, type StepTurn } from '../domain/agent-steps.js';
 import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, countSteps, countTurns, eventTurns, mergeCountedSteps, postgresStepTriggers,
   sqliteStepTriggers, stepOf, turnOf } from './agent-steps.js';
 import type { SiteAnalyticsCount, SiteAnalyticsRow, SiteVisitorMark } from '../domain/site-analytics.js';
@@ -600,6 +600,17 @@ export class Store {
     if (await this.kvGet('migration:agent-steps')) return;
     await this.db.prepare('INSERT INTO agent_steps_pending (taskId) SELECT id FROM tasks WHERE 1 = 1 ON CONFLICT (taskId) DO NOTHING').run();
     await this.kvSet('migration:agent-steps', '1');
+  }
+
+  /** Summaries kept before their keys were bounded hold a step (Claude's
+   * thinking signatures, ~2.5 KB) under its whole id, where later events of it
+   * would be keyed by its digest: their tasks are counted again. Once, after
+   * the triggers: what comes after them is keyed short. SQLite keys any length. */
+  private async migrateBoundedStepKeys(): Promise<void> {
+    if (await this.kvGet('migration:agent-steps-bounded-keys')) return;
+    if (this.db.dialect === 'postgres') await this.db.prepare(`INSERT INTO agent_steps_pending (taskId) SELECT DISTINCT taskId FROM agent_steps
+      WHERE octet_length(step) > ${STEP_ID_MAX_BYTES} OR octet_length(turn) > ${STEP_ID_MAX_BYTES} ON CONFLICT (taskId) DO NOTHING`).run();
+    await this.kvSet('migration:agent-steps-bounded-keys', '1');
   }
 
   /** One-time data migrations. Legacy imports explicitly rerun them after copying rows. */
@@ -1440,6 +1451,7 @@ export class Store {
       }
     }
     await this.migrateAgentSteps();
+    await this.migrateBoundedStepKeys();
     if (!(await this.kvGet('migration:delegations-without-expiry'))) {
       await this.extendDelegationsWithoutExpiry();
       await this.kvSet('migration:delegations-without-expiry', '1');
