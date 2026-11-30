@@ -491,7 +491,7 @@ export class ServiceConnections {
         if (input.useConnectionId) throw new ConnectionError('A project’s account is its own sign-in');
       } else {
         if (!ownerId) throw new ConnectionError('Sign in as a person to connect your own account', 403);
-        if (c?.ownerId && c.ownerId !== ownerId) throw new ConnectionError('This connection belongs to another person', 403);
+        if (c?.ownerId && c.ownerId !== ownerId) throw await this.ownerOnly(c, c.reconnects ? 'sign in again to' : 'sign in to', 'This connection belongs to another person');
       }
       // Signing an account in again happens apart, so it keeps working until the new sign-in completes.
       if (c?.status === 'active' && input.restart && !c.grantedConnectionId && !c.instant && !c.reconnects) {
@@ -554,6 +554,14 @@ export class ServiceConnections {
       return { connection: this.view(c), url: auth.url };
     });
   }
+  /**
+   * A person's own account is owner-based: only they sign in to it, share or
+   * disconnect it, whatever another's rank (task #1093). The refusal names them.
+   */
+  private async ownerOnly(c: ServiceConnection, doing: string, unnamed = `Only the connection owner can ${doing} this account`): Promise<ConnectionError> {
+    const owner = c.ownerId ? (await this.store.userDisplayName(c.ownerId)) : undefined;
+    return new ConnectionError(owner ? `Only ${owner} can ${doing} their ${c.label} account.` : unnamed, 403);
+  }
   /** Signs the owner in to a native MCP server. Each sign-in stores fresh credentials. */
   private async connectMcp(c: ServiceConnection, ownerId: string | undefined, redirect?: string) {
     Object.assign(c, { ...(c.ownerProjectId ? { signedInBy: ownerId } : { ownerId }), grantedConnectionId: undefined, revision: crypto.randomUUID(), notifiedAt: undefined });
@@ -592,7 +600,7 @@ export class ServiceConnections {
   async finishMcp(org: string, id: string, ownerId: string | undefined, state: unknown, code: unknown) {
     return this.locked(id, async () => {
       const c = (await this.get(org, id));
-      if (!c.mcp || (!c.ownerProjectId && c.ownerId !== ownerId)) throw new ConnectionError('Only the connection owner can finish this sign-in', 403);
+      if (!c.mcp || (!c.ownerProjectId && c.ownerId !== ownerId)) throw c.mcp && c.ownerId ? await this.ownerOnly(c, 'finish signing in to') : new ConnectionError('Only the connection owner can finish this sign-in', 403);
       if (c.status !== 'connecting') throw new ConnectionError('This sign-in is no longer pending. Connect again.', 409);
       try { await finishOAuth(this.vault, this.target(c), this.actor(c), state as string, code as string); }
       catch (e) { throw new ConnectionError(e instanceof Error ? e.message : 'MCP authorization failed'); }
@@ -630,7 +638,7 @@ export class ServiceConnections {
     return this.locked(id, async () => {
     const c = (await this.get(org, id));
     if (c.ownerProjectId) throw new ConnectionError('This account belongs to the project that connected it; only its tasks use it', 403);
-    if (c.ownerId !== ownerId) throw new ConnectionError('Only the connection owner can change access', 403);
+    if (c.ownerId !== ownerId) throw await this.ownerOnly(c, 'share');
     if (projectIds.length > 100 || (await __asyncCollections.some(projectIds, async id => (await this.store.getProject(id))?.organizationId !== org)))
       throw new ConnectionError('Projects must belong to this organization');
     c.projectIds = [...new Set(projectIds)];
@@ -653,7 +661,7 @@ export class ServiceConnections {
   async disconnect(org: string, id: string, ownerId: string | undefined) {
     return this.locked(id, async () => {
       const c = (await this.get(org, id));
-      if (c.ownerId && c.ownerId !== ownerId) throw new ConnectionError('Only the connection owner can disconnect', 403);
+      if (c.ownerId && c.ownerId !== ownerId) throw await this.ownerOnly(c, 'disconnect');
       // Revoke local access first, even if upstream deletion is unavailable.
       if (!['disconnected', 'denied'].includes(c.status)) c.notifiedAt = undefined;
       // A project's account stays the project's, to reconnect.

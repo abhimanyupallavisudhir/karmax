@@ -182,11 +182,13 @@ describe('routing a permission request to the nearest who can grant it', () => {
       const [listed] = await f.api.listPermissionRequests(await f.agentOf(f.lead.id, f.adminCaps),
         { organizationId: f.organization.id, taskId: f.helper.id });
       expect(listed!.grantorTasks).toEqual([{ id: f.lead.id, title: 'Lead', projectId: f.project.id, ...(f.lead.num != null ? { num: f.lead.num } : {}) }]);
-      // Another task's agent cannot decide it; the lead's can.
+      // Another task's agent that does not hold it cannot decide it, and is told who can
+      // (task #1093: one that holds it could, routed or not); the lead's can.
       const outsider = await f.store.createTask({ projectId: f.project.id, title: 'Outsider', workflow: 'software-dev', workflowVersion: '1.30.0',
         createdBy: { kind: 'user', userId: 'admin' }, params: { prompt: 'x' } });
-      await expect(f.api.resolvePermissionRequest(await f.agentOf(outsider.id, f.adminCaps),
-        { organizationId: f.organization.id, requestId: requested.requestId!, action: 'approve' })).rejects.toThrow(/routed/);
+      await expect(f.api.resolvePermissionRequest(await f.agentOf(outsider.id, f.devCaps),
+        { organizationId: f.organization.id, requestId: requested.requestId!, action: 'approve' }))
+        .rejects.toThrow(/You cannot grant this: it needs project:settings:write in .*Task #\d+'s agent can\./);
       const decided = await f.api.resolvePermissionRequest(await f.agentOf(f.lead.id, f.adminCaps),
         { organizationId: f.organization.id, requestId: requested.requestId!, action: 'approve' });
       expect(decided.status).toBe('granted');

@@ -135,9 +135,7 @@ describe('who decided a permission request', () => {
     try {
       const id = await f.ask();
       const admin = (await f.tokens.mintPrincipal('user:owner', f.ownerCaps, undefined, undefined, f.organization.id)).token;
-      // The owner was not asked: they may not decide it, nor learn the outcome that way.
-      await expect(resolve(f, admin, id, 'deny')).rejects.toThrow('not routed to you');
-      await f.api.escalateToHuman(await f.leadAgent(), { taskId: f.child.id, audience: ['user:owner'], message: 'Your call.' });
+      // The owner was not asked, but holds it: they may decide it (task #1093).
       const denied = await resolve(f, admin, id, 'deny');
       expect(denied.resolution!.by).toBe('user:owner');
       expect((await decisionMaker(f.store, denied.resolution!.by))!.label).toBe('Ada Owner');
@@ -206,8 +204,112 @@ describe('who decided a permission request', () => {
       await f.api.escalateToHuman(await f.leadAgent(), { taskId: f.child.id, audience: ['user:maint'], message: 'Can you?' });
       const maint = (await f.tokens.mintPrincipal('user:maint', await authorization.capabilities('user:maint', f.site.id, f.organization.id),
         undefined, undefined, f.organization.id)).token;
-      await expect(resolve(f, maint, id, 'approve')).rejects.toThrow(`you cannot grant github:actions:write: permission denied (project ${f.ceoProject.id})`);
+      await expect(resolve(f, maint, id, 'approve')).rejects.toThrow(
+        `You cannot grant this: it needs github:actions:write in Apps (permission denied). Ada Owner, Grace Admin or Task #${f.ceo.num}'s agent can.`);
       expect((await f.stored(id)).status).toBe('pending');
+    } finally { await f.store.close(); }
+  });
+});
+
+describe('who may decide a permission request (task #1093: routing decides who is told, not who may decide)', () => {
+  const person = async (f: Awaited<ReturnType<typeof fixture>>, userId: string, projectId = f.site.id) =>
+    (await f.tokens.mintPrincipal(`user:${userId}`, await f.authorization.capabilities(`user:${userId}`, projectId, f.organization.id),
+      undefined, undefined, f.organization.id)).token;
+
+  it('lets a holder it was never routed to approve it, recording them and telling those asked who did', async () => {
+    const f = await fixture();
+    try {
+      const id = await f.ask();
+      expect((await f.stored(id)).recipients).not.toContain('admin');
+      const admin = await person(f, 'admin');
+      // The page shows them Allow…
+      const [shown] = await f.api.listPermissionRequests(admin, { organizationId: f.organization.id, taskId: f.child.id });
+      expect(shown).toMatchObject({ mayApprove: true, mayDeny: true });
+      expect(shown!.waitingOn).toBeUndefined();
+      // …and the gateway does not refuse it.
+      const approved = await resolve(f, admin, id, 'approve');
+      expect(approved).toMatchObject({ status: 'granted', resolution: { action: 'approve', by: 'user:admin' } });
+      expect(await new PermissionRequests(f.store, f.organization.id).extensionCaps(f.child.id, 'do')).toEqual(['github:actions:write']);
+      const [listed] = await f.api.listPermissionRequests(admin, { organizationId: f.organization.id, taskId: f.child.id });
+      expect(listed!.decidedBy).toMatchObject({ by: 'user:admin', label: 'Grace Admin' });
+      // The tasks it was routed to hear who decided it, and the asking agent is told.
+      expect(f.to(f.ceo.id).at(-1)!.text).toContain('was already granted by Grace Admin');
+      expect(f.to(f.lead.id).at(-1)!.text).toContain('was already granted by Grace Admin');
+      expect(f.to(f.child.id).at(-1)!.text).toContain('Approved by Grace Admin');
+    } finally { await f.store.close(); }
+  });
+
+  it('refuses someone who does not hold it, naming who can, and shows them no button', async () => {
+    const f = await fixture();
+    try {
+      const id = await f.ask();
+      const dev = await person(f, 'dev');
+      const who = `Ada Owner, Grace Admin or Task #${f.ceo.num}'s agent can.`;
+      await expect(resolve(f, dev, id, 'approve')).rejects.toThrow('You cannot grant this: it needs github:actions:write in Site (permission denied).');
+      await expect(resolve(f, dev, id, 'approve')).rejects.toThrow(who);
+      // Not routed and not a holder: no denying or ignoring it either.
+      await expect(resolve(f, dev, id, 'deny')).rejects.toThrow(who);
+      await expect(f.api.resolvePermissionRequest(dev, { organizationId: f.organization.id, requestId: id, action: 'dismiss' })).rejects.toThrow(who);
+      const [shown] = await f.api.listPermissionRequests(dev, { organizationId: f.organization.id, taskId: f.child.id });
+      expect(shown).toMatchObject({ mayApprove: false, mayDeny: false, waitingOn: `Ada Owner, Grace Admin or Task #${f.ceo.num}'s agent` });
+      expect((await f.stored(id)).status).toBe('pending');
+    } finally { await f.store.close(); }
+  });
+
+  it('lets a routed parent that cannot grant it deny it, but not approve it', async () => {
+    const f = await fixture();
+    try {
+      const id = await f.ask();
+      const [shown] = await f.api.listPermissionRequests(await f.leadAgent(), { organizationId: f.organization.id, taskId: f.child.id });
+      expect(shown).toMatchObject({ mayApprove: false, mayDeny: true });
+      await expect(resolve(f, await f.leadAgent(), id, 'approve')).rejects.toThrow('You cannot grant this');
+      expect((await resolve(f, await f.leadAgent(), id, 'deny')).status).toBe('denied');
+    } finally { await f.store.close(); }
+  });
+
+  it('never lets a task decide its own request, whatever it holds', async () => {
+    const f = await fixture();
+    try {
+      const id = await f.ask();
+      const self = await f.agentOf(f.child.id, [...f.ownerCaps], { projectIds: [f.site.id, f.ceoProject.id] });
+      await expect(resolve(f, self, id, 'approve')).rejects.toThrow("A task's own agents cannot decide its permission requests.");
+      expect((await f.stored(id)).status).toBe('pending');
+    } finally { await f.store.close(); }
+  });
+
+  it('checks a person\'s live grants, not what their token was minted with', async () => {
+    const f = await fixture();
+    try {
+      const id = await f.ask();
+      // A token naming a member with the capability, though their grants never gave it.
+      const stray = (await f.tokens.mintPrincipal('user:dev', [...f.devCaps, 'github:actions:write'], undefined, undefined, f.organization.id)).token;
+      await expect(resolve(f, stray, id, 'approve')).rejects.toThrow('You cannot grant this');
+    } finally { await f.store.close(); }
+  });
+});
+
+describe('who may decide an authorization request (task #1093)', () => {
+  it('lets a holder it was never routed to approve it, and refuses a non-holder naming who can', async () => {
+    const f = await fixture();
+    try {
+      const held = await f.api.createTask(await f.leadAgent(), { projectId: f.site.id, workflow: 'just-do', prompt: 'deploy',
+        authorization: { level: 'maintainer', scope: 'projects', projectIds: [f.site.id] }, holdForAuthorization: true,
+        authorizationAudience: ['user:admin'] });
+      const requestId = held.authorizationRequest!.id;
+      const request = (await f.api.listAuthorizationRequests(await f.ceoAgent(), { organizationId: f.organization.id, taskId: held.id }))[0]!;
+      const owner = (await f.tokens.mintPrincipal('user:owner', await f.authorization.capabilities('user:owner', f.site.id, f.organization.id),
+        undefined, undefined, f.organization.id)).token;
+      const dev = (await f.tokens.mintPrincipal('user:dev', f.devCaps, undefined, undefined, f.organization.id)).token;
+      // Routed to the administrator alone, not to the owner.
+      expect(request.recipients).toEqual(['admin']);
+      const [forDev] = await f.api.listAuthorizationRequests(dev, { organizationId: f.organization.id, taskId: held.id });
+      expect(forDev).toMatchObject({ mayApprove: false, mayDeny: false, waitingOn: expect.stringContaining('Ada Owner') });
+      await expect(f.api.resolveAuthorizationRequest(dev, { organizationId: f.organization.id, requestId, action: 'approve' }))
+        .rejects.toThrow(/^You cannot grant this: it needs maintainer authorization, which you do not hold in full\. .*Ada Owner.* can\.$/);
+      const [forOwner] = await f.api.listAuthorizationRequests(owner, { organizationId: f.organization.id, taskId: held.id });
+      expect(forOwner).toMatchObject({ mayApprove: true, mayDeny: true });
+      const approved = await f.api.resolveAuthorizationRequest(owner, { organizationId: f.organization.id, requestId, action: 'approve' });
+      expect(approved).toMatchObject({ status: 'granted', resolution: { by: 'user:owner' } });
     } finally { await f.store.close(); }
   });
 });

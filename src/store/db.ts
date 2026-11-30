@@ -6162,6 +6162,12 @@ export class Store {
     return (await this.humanAudience(taskId)).includes(userId);
   }
 
+  /** The people a task's Review confirmation waits on (its reviewers). */
+  async reviewAudienceOf(taskId: string): Promise<string[]> {
+    const task = (await this.getTask(taskId));
+    return task ? this.reviewAudience(task) : [];
+  }
+
   private async reviewAudience(task: TaskRecord): Promise<string[]> {
     return runAudienceAsync(reviewAudience(task), async (sql, params) => (await this.db.prepare(sql).all(...params)));
   }

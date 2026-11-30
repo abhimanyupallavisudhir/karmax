@@ -18,8 +18,10 @@ export interface PermissionRequest {
   projectIds?: string[];
   baseAuthorization?: AuthorizationSelection;
   audience: string[];
-  /** Materialized at request time so later membership changes cannot widen who
-   * may decide an already-pending elevation. */
+  /** The people told of it, materialized at request time. Routing decides who
+   * is told, not who may decide: anyone whose authority covers it may
+   * (KarmaxApi.assertMayDecidePermission, task #1093), and those told may
+   * always deny or ignore it. */
   recipients: string[];
   /** Avatar principals selected at request time. Kept separate from human ids
    * so the inbox never attempts to materialize an Avatar as a user. */
@@ -47,6 +49,11 @@ export interface PermissionRequest {
   grantorTasks?: Array<{ id: string; num?: number; title: string; projectId: string }>;
   /** Who decided it or took it back, in words (decision-maker.ts); projected, never persisted. */
   decidedBy?: DecisionMaker;
+  /** Whether the reader may approve or deny it now, else whom it waits on in
+   * words (KarmaxApi.permissionDecisionView); projected, never persisted. */
+  mayApprove?: boolean;
+  mayDeny?: boolean;
+  waitingOn?: string;
 }
 
 /** Before PL-8 every request of an organization lived in this one blob. */

@@ -8474,8 +8474,15 @@ export class Gateway {
           if (p === '/api/connections' && method === 'GET') {
             // A person lists their own accounts; anyone reading a project, the project's.
             if (!taskId && !ownerId && !projectId) requireOwner();
-            const listed = await Promise.all((await service.list(org, { ownerId, taskId, projectId })).map(async (c) =>
-              ({ ...c, canManage: c.ownerProjectId ? await maintains(c.ownerProjectId) : !!ownerId && c.ownerId === ownerId })));
+            const listed = await Promise.all((await service.list(org, { ownerId, taskId, projectId })).map(async (c) => {
+              const canManage = c.ownerProjectId ? await maintains(c.ownerProjectId) : !!ownerId && c.ownerId === ownerId;
+              // An open request someone else must answer says whom it waits on (task #1093):
+              // a person's own account is theirs alone; a project's, its maintainers'.
+              const waitingOn = canManage || !OPEN_CONNECTION.includes(c.status) || (!c.ownerId && !c.ownerProjectId) ? undefined
+                : c.ownerProjectId ? await api.holdersText(org, [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: c.ownerProjectId }])
+                : (await store.userDisplayName(c.ownerId!)) ?? undefined;
+              return { ...c, canManage, ...(waitingOn ? { waitingOn } : {}) };
+            }));
             // A person answering a task request may reuse their own connected account.
             if (!callerTaskId && ownerId && taskId) for (const c of listed as Array<typeof listed[number] & { reusable?: unknown }>)
               if (c.status === 'requested' && !c.reconnects && (!c.ownerId || c.ownerId === ownerId))
@@ -8522,7 +8529,10 @@ export class Gateway {
             const ownerProjectId = typeof b.ownerProjectId === 'string' && b.ownerProjectId ? b.ownerProjectId : target?.ownerProjectId;
             if (ownerProjectId) {
               // The project's account: its maintainers connect it, agents included.
-              if (!(await maintains(ownerProjectId))) return this.json(res, 403, { error: 'Only this project’s maintainers can connect its accounts' });
+              if (!(await maintains(ownerProjectId))) {
+                const who = await api.holdersText(org, [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: ownerProjectId }]);
+                return this.json(res, 403, { error: `Only this project’s maintainers${who ? ` (${who})` : ''} can connect its accounts` });
+              }
               const origin = process.env.KARMAX_PUBLIC_URL ?? (hostLocal() ? url.origin : undefined);
               const result = await service.connect(org, callerTaskId ? undefined : ownerId, { id: b.id, toolkit: b.toolkit, label: b.label, restart: b.restart === true,
                 ownerProjectId, redirect: origin ? new URL('/mcp-callback', origin).href : undefined });
@@ -8533,6 +8543,11 @@ export class Gateway {
             if (callerTaskId) return this.json(res, 403, { error: 'Connect accounts from the Connections or task page' });
             if (b.id) {
               const c = (await service.get(org, String(b.id)));
+              // A person's own account is theirs alone to sign in to (task #1093).
+              if (c.ownerId && c.ownerId !== userId) {
+                const owner = await store.userDisplayName(c.ownerId);
+                if (owner) return this.json(res, 403, { error: `Only ${owner} can ${c.reconnects ? 'sign in again to' : 'sign in to'} their ${c.label} account.` });
+              }
               if (c.taskId) {
                 const t = (await store.getTask(c.taskId));
                 if (!t || !(await this.deps.tokens.check(token, 'task:edit', { projectId: t.projectId, organizationId: org })).ok)
@@ -8565,7 +8580,10 @@ export class Gateway {
               }
             } else if (c.ownerProjectId) {
               // The project's account is its maintainers', people and agents alike.
-              if (!(await maintains(c.ownerProjectId))) return this.json(res, 403, { error: 'Only this project’s maintainers can manage its accounts' });
+              if (!(await maintains(c.ownerProjectId))) {
+                const who = await api.holdersText(org, [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: c.ownerProjectId }]);
+                return this.json(res, 403, { error: `Only this project’s maintainers${who ? ` (${who})` : ''} can manage its accounts` });
+              }
               if (action === 'callback' && method === 'POST') {
                 const result = await service.finishMcp(org, id, callerTaskId ? undefined : ownerId, b.state, b.code); this.sweepConnections();
                 return this.json(res, 200, result);
@@ -8592,7 +8610,14 @@ export class Gateway {
               return this.json(res, 200, dismissed);
             } else {
               const userId = requireOwner();
-              if (callerTaskId || (c.ownerId !== userId && !(['disconnect', 'dismiss'].includes(action) && !c.ownerId && c.taskId && (await this.deps.tokens.check(token, 'task:edit', { projectId: (await store.getTask(c.taskId))?.projectId, organizationId: org })).ok))) return this.json(res, 403, { error: 'Only the connection owner can manage this account' });
+              if (callerTaskId || (c.ownerId !== userId && !(['disconnect', 'dismiss'].includes(action) && !c.ownerId && c.taskId && (await this.deps.tokens.check(token, 'task:edit', { projectId: (await store.getTask(c.taskId))?.projectId, organizationId: org })).ok))) {
+                // A person's own account is owner-based: nobody else signs in to it,
+                // whatever their rank (task #1093). Say who can.
+                const owner = c.ownerId ? (await store.userDisplayName(c.ownerId)) : undefined;
+                return this.json(res, 403, { error: owner
+                  ? `Only ${owner} can ${c.reconnects ? 'sign in again to' : 'manage'} their ${c.label} account.`
+                  : 'Only the connection owner can manage this account' });
+              }
               if (action === 'callback' && method === 'POST') {
                 const result = await service.finishMcp(org, id, userId, b.state, b.code); this.sweepConnections();
                 return this.json(res, 200, result);
@@ -9014,7 +9039,24 @@ export class Gateway {
           // Within a project, its own tasks' requests only.
           const shown = scopeProject ? (await __asyncCollections.filter(requests, async (request) =>
             (await store.taskProjectIdAsync(request.taskId)) === scopeProject)) : requests;
-          return this.json(res, 200, (await __asyncCollections.map(shown, async (request) => (await this.credentialRequestView(request, organizationId)))));
+          // Whether this reader may decide each pending one, as the resolve route
+          // below would answer, so the console shows no button it then refuses (task #1093).
+          const decision = async (request: CredentialAccessRequest) => {
+            if (request.status !== 'pending') return {};
+            const askerProject = await store.taskProjectIdAsync(request.taskId);
+            const writes = !(await this.refusal(token, 'credential:write', requestedScope))
+              || (await this.deps.tokens.check(token, PROJECT_OWNER_CAPABILITY, { projectId: askerProject, organizationId })).ok;
+            const parentDeclines = !!callerTaskId && (await store.getTask(request.taskId))?.parentTaskId === callerTaskId;
+            const item = request.itemId ? (await vault.get(request.itemId)) : undefined;
+            const mayApprove = writes && (!item || (await ownerPower(item.ownerProjectId, 'reveal')));
+            const waitingOn = mayApprove ? undefined : await api.holdersText(organizationId, [
+              { capabilities: [ORGANIZATION_OWNER_CAPABILITY.reveal, ORGANIZATION_OWNER_CAPABILITY.manage] },
+              // A project's own item is its maintainers' too; an organization's, its vault's.
+              ...((item ? item.ownerProjectId : askerProject) ? [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: (item ? item.ownerProjectId : askerProject)! }] : [])]);
+            return { mayApprove, mayDeny: writes || parentDeclines, ...(waitingOn ? { waitingOn } : {}) };
+          };
+          return this.json(res, 200, (await __asyncCollections.map(shown, async (request) =>
+            ({ ...(await this.credentialRequestView(request, organizationId)), ...(await decision(request)) }))));
         }
         // The pull model (§7): an agent escalates for an item it lacks.
         if (p === '/api/vault/requests' && method === 'POST') {
@@ -9050,9 +9092,16 @@ export class Gateway {
               && (await store.getTask(asking.taskId))?.parentTaskId === callerTaskId;
             // A project's maintainers decide what its tasks ask for: they may
             // refuse anything, and approve what the project owns (below).
+            const askerProject = asking ? await store.taskProjectIdAsync(asking.taskId) : undefined;
             const maintainsAsker = !!asking && (await this.deps.tokens.check(token, PROJECT_OWNER_CAPABILITY,
-              { projectId: await store.taskProjectIdAsync(asking.taskId), organizationId })).ok;
-            if (!parentDeclines && !maintainsAsker) return this.json(res, 403, { error: unwritable });
+              { projectId: askerProject, organizationId })).ok;
+            // The vault's request is authority-based: anyone who holds it may decide,
+            // and the refusal names them (task #1093).
+            if (!parentDeclines && !maintainsAsker) {
+              const who = await api.holdersText(organizationId, [{ capabilities: [ORGANIZATION_OWNER_CAPABILITY.manage] },
+                ...(askerProject ? [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: askerProject }] : [])]);
+              return this.json(res, 403, { error: who ? `Only ${who} can decide this credential request (${unwritable}).` : unwritable });
+            }
           }
           if (action === 'dismiss') {
             // Silencing an ask is for whoever it would notify, never the agent asking.
@@ -9075,8 +9124,12 @@ export class Gateway {
             const itemId = asking?.itemId ?? (b.itemId ? String(b.itemId) : undefined);
             const item = itemId ? (await vault.get(itemId)) : undefined;
             if (!item) return this.json(res, 400, { error: 'bind this request to a vault item first (add the item, then resolve with its itemId)' });
-            const refused = (await ownerRefusal(item.ownerProjectId, 'reveal', 'approve credential requests'));
-            if (refused) return this.json(res, 403, { error: refused });
+            if (!(await ownerPower(item.ownerProjectId, 'reveal'))) {
+              const who = await api.holdersText(organizationId, [{ capabilities: [ORGANIZATION_OWNER_CAPABILITY.reveal] },
+                ...(item.ownerProjectId ? [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: item.ownerProjectId }] : [])]);
+              const refused = (await ownerRefusal(item.ownerProjectId, 'reveal', 'approve credential requests'))!;
+              return this.json(res, 403, { error: who ? `Only ${who} can approve use of “${item.label}”. ${refused}` : refused });
+            }
           }
           try {
             const resolved = (await vault.resolve(vres[1]!, { action: action as any, by: principal, itemId: b.itemId ? String(b.itemId) : undefined }));

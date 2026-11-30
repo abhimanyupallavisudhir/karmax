@@ -110,3 +110,34 @@ it('a notification says what the approval grants', async () => {
   expect(text).toContain('Let its agent work in admin_docs too (as Developer)?');
   await page.close();
 });
+
+// Task #1093: routing decides who is told, not who may decide. The card shows
+// Allow to whoever may decide it (the gateway's mayApprove/mayDeny for this
+// reader), and anyone else whom it waits on, never a button it would refuse.
+it('shows Allow to whoever may decide a request, and whom it waits on to anyone else', async () => {
+  const page = await browser.newPage({ viewport: { width: 900, height: 420 } });
+  page.setDefaultTimeout(5000);
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  await openConsole(page, []);
+  const holder = { ...capabilities, id: 'preq_holder', mayApprove: true, mayDeny: true };
+  const outsider = { ...capabilities, id: 'preq_outsider', mayApprove: false, mayDeny: false, waitingOn: 'Ada Owner or Grace Admin' };
+  const routedParent = { ...capabilities, id: 'preq_parent', mayApprove: false, mayDeny: true, waitingOn: 'Ada Owner' };
+  await page.evaluate((requests) => (globalThis as any).eval(`
+    S.projects = [];
+    document.getElementById('app').innerHTML = '<div class="approval-list" style="padding:16px">'
+      + permissionRequestRows(${JSON.stringify(requests)}, { inTask: true }) + '</div>';
+  `), [holder, outsider, routedParent]);
+  const row = (id: string) => page.locator(`[data-preq="${id}"]`);
+  await expect.poll(() => row('preq_holder').locator('[data-preq-act="approve"]').count()).toBe(1);
+  expect(await row('preq_holder').locator('[data-preq-act="deny"]').count()).toBe(1);
+  expect(await row('preq_holder').innerText()).not.toContain('Waiting on');
+  expect(await row('preq_outsider').locator('button').count()).toBe(0);
+  expect(await row('preq_outsider').innerText()).toContain('Waiting on Ada Owner or Grace Admin');
+  expect(await row('preq_parent').locator('[data-preq-act="approve"]').count()).toBe(0);
+  expect(await row('preq_parent').locator('[data-preq-act="deny"]').count()).toBe(1);
+  expect(await row('preq_parent').innerText()).toContain('Waiting on Ada Owner');
+  if (process.env.KARMAX_SCREENSHOT) await page.screenshot({ path: process.env.KARMAX_SCREENSHOT, fullPage: true });
+  expect(errors).toEqual([]);
+  await page.close();
+});

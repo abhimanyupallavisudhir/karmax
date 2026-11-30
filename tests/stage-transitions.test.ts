@@ -1132,9 +1132,10 @@ describe('task stage transitions', () => {
     (await f.store.appendEvent({ taskId: f.task.id, type: 'permission.approval-requested', ts: Date.now(),
       payload: { requestId: request.id, recipients: ['test'] } }));
     expect((await f.store.listInbox('test', 'org_personal'))).toHaveLength(1);
-    const outsider = (await f.tokens.mintPrincipal('user:outsider', ['*'], f.project.id)).token;
+    // Neither told of it nor holding it (task #1093): it is not theirs to ignore.
+    const outsider = (await f.tokens.mintPrincipal('user:outsider', ['task:read'], f.project.id)).token;
     await expect(f.api.resolvePermissionRequest(outsider, { organizationId: 'org_personal',
-      requestId: request.id, action: 'dismiss' })).rejects.toThrow(/not routed/);
+      requestId: request.id, action: 'dismiss' })).rejects.toThrow(/You cannot decide this: it needs settings:read/);
     const result = await f.api.resolvePermissionRequest(f.token, { organizationId: 'org_personal',
       requestId: request.id, action: 'dismiss' });
     expect(result).toMatchObject({ status: 'pending', dismissed: { by: 'user:test' } });
@@ -1237,7 +1238,7 @@ describe('task stage transitions', () => {
 
     const outsider = (await f.tokens.mintPrincipal(
       'user:outsider',
-      ['task:read', 'settings:read'],
+      ['task:read'],
       f.project.id,
       undefined,
       'org_personal',
@@ -1246,7 +1247,8 @@ describe('task stage transitions', () => {
       organizationId: 'org_personal',
       requestId: requested.requestId!,
       action: 'approve',
-    })).rejects.toThrow(/not routed to you/i);
+      // Not routed is no longer the reason (task #1093): not holding it is.
+    })).rejects.toThrow(/You cannot grant this: it needs settings:read/);
 
     const resolved = await f.api.resolvePermissionRequest(f.token, {
       organizationId: 'org_personal',
@@ -1279,7 +1281,7 @@ describe('task stage transitions', () => {
       organizationId: 'org_personal',
       requestId: second.requestId!,
       action: 'approve',
-    })).rejects.toThrow(/cannot grant settings:write/i);
+    })).rejects.toThrow(/You cannot grant this: it needs settings:write/);
     await expect(f.api.resolvePermissionRequest(reviewer, {
       organizationId: 'org_personal',
       requestId: second.requestId!,
@@ -1370,7 +1372,7 @@ describe('task stage transitions', () => {
     const limited = (await f.tokens.mintPrincipal('user:limited', ['*'], f.project.id, undefined, 'org_personal')).token;
     await expect(f.api.resolvePermissionRequest(limited, {
       organizationId: 'org_personal', requestId: requested.requestId!, action: 'approve',
-    })).rejects.toThrow(/cannot grant.*project/);
+    })).rejects.toThrow(/You cannot grant this: it needs task:read in Second/);
     expect((await f.store.getTask(f.task.id))!.params._authorization).toEqual(initial);
     await expect(f.api.resolvePermissionRequest(limited, {
       organizationId: 'org_personal', requestId: requested.requestId!, action: 'deny',
@@ -1446,7 +1448,7 @@ describe('task stage transitions', () => {
       audience: ['user:limited'], reason: 'Read phase work.' });
     const limited = (await f.tokens.mintPrincipal('user:limited', ['*'], f.project.id, undefined, 'org_personal')).token;
     await expect(f.api.resolvePermissionRequest(limited, { organizationId: 'org_personal',
-      requestId: requested.requestId!, action: 'approve' })).rejects.toThrow(/cannot grant settings:write/);
+      requestId: requested.requestId!, action: 'approve' })).rejects.toThrow(/You cannot grant this: it needs settings:write/);
     expect(((await f.store.getTask(f.task.id))!.params._authorization as any).projectIds).toEqual([f.project.id]);
   });
 
@@ -1473,7 +1475,7 @@ describe('task stage transitions', () => {
       audience: ['user:limited'], reason: 'Edit phase work.' });
     await expect(f.api.resolvePermissionRequest(limited, {
       organizationId: 'org_personal', requestId: capabilityRequest.requestId!, action: 'approve',
-    })).rejects.toThrow(/cannot grant task:edit/);
+    })).rejects.toThrow(/You cannot grant this: it needs task:edit/);
     expect((await new PermissionRequests(f.store, 'org_personal').extensionCaps(f.task.id))).toEqual([]);
   });
 
@@ -1617,8 +1619,10 @@ describe('task stage transitions', () => {
       projectId: f.project.id, ceiling: ['task:*', 'review:approve'], grantorCaps: ['task:*', 'review:approve'],
     })).token;
     // The task's creator is not the selected reviewer, and neither is their agent.
-    await expect(f.api.signalTask(f.token, f.task.id, 'confirm')).rejects.toThrow(/assigned to someone else/);
-    await expect(f.api.signalTask(maintainerAgent, f.task.id, 'confirm')).rejects.toThrow(/assigned to someone else/);
+    // Held for a named person (owner-based, task #1093): the refusal says whose it is.
+    f.store.connectUserNames(() => [{ id: 'qa', name: 'Quinn QA' }]);
+    await expect(f.api.signalTask(f.token, f.task.id, 'confirm')).rejects.toThrow('This is waiting on Quinn QA; only they can answer it.');
+    await expect(f.api.signalTask(maintainerAgent, f.task.id, 'confirm')).rejects.toThrow('This is waiting on Quinn QA; only they can answer it.');
     expect(f.signalled.filter((s) => s.signal === 'confirm')).toHaveLength(0);
     // An agent acting for the selected reviewer confirms.
     const reviewerTask = (await f.store.createTask({ projectId: f.project.id, title: 'QA helper', workflow: 'software-dev',
