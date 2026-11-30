@@ -40,7 +40,7 @@ describe.each(storeBackends)('task-scoped GitHub Actions authority ($name)', ({ 
     expect(actions.listRuns).toHaveBeenCalledWith('acme/app', expect.objectContaining({ branch: 'main' }));
     await expect(api.inspectGithubActionsRun(read, { repository: repository.id, runId: 42 }))
       .resolves.toMatchObject({ run: { id: 42 } });
-    await expect(api.listGithubActionsRuns(read, { repository: 'acme/outside' })).rejects.toBeInstanceOf(CapabilityError);
+    await expect(api.listGithubActionsRuns(read, { repository: 'acme/outside' })).rejects.toBeInstanceOf(NotFoundError);
     await expect(api.listGithubActionsRuns(read, { repository: 'acme/nowhere' })).rejects.toBeInstanceOf(NotFoundError);
     await expect(api.manageGithubActionsRun(read, { repository: 'app', runId: 42, action: 'rerun-failed' }))
       .rejects.toBeInstanceOf(CapabilityError);
@@ -51,7 +51,7 @@ describe.each(storeBackends)('task-scoped GitHub Actions authority ($name)', ({ 
 
     const human = (await tokens.mintPrincipal('user:owner', ['github:actions:read'], project.id)).token;
     await expect(api.listGithubActionsWorkflows(human, { taskId: task.id })).resolves.toMatchObject({ workflows: [] });
-    await expect(api.listGithubActionsRuns(human, { taskId: task.id, repository: 'acme/outside' })).rejects.toBeInstanceOf(CapabilityError);
+    await expect(api.listGithubActionsRuns(human, { taskId: task.id, repository: 'acme/outside' })).rejects.toBeInstanceOf(NotFoundError);
     const write = (await tokens.mint({ taskId: task.id, profileId: 'do', principal: 'user:owner', projectId: project.id,
       ceiling: ['github:actions:write'], grantorCaps: ['github:actions:write'] })).token;
     await expect(api.manageGithubActionsRun(write, { repository: 'app', runId: 42, action: 'rerun-failed' }))
@@ -75,11 +75,11 @@ describe.each(storeBackends)('task-scoped GitHub Actions authority ($name)', ({ 
       await api.inspectGithubActionsRun(read, { runId: 42, view, attempt: 1, jobId: 99, page: 2 });
       expect(actions.inspectRun).toHaveBeenLastCalledWith('acme/app', 42, { view, attempt: 1, jobId: 99, page: 2 });
       await expect(api.inspectGithubActionsRun(write, { runId: 42, view })).rejects.toBeInstanceOf(CapabilityError);
-      await expect(api.inspectGithubActionsRun(read, { runId: 42, view, repository: 'acme/outside' })).rejects.toBeInstanceOf(CapabilityError);
+      await expect(api.inspectGithubActionsRun(read, { runId: 42, view, repository: 'acme/outside' })).rejects.toBeInstanceOf(NotFoundError);
     }
     await api.listGithubActionsWorkflows(read, { page: 1 });
     await expect(api.listGithubActionsWorkflows(write, {})).rejects.toBeInstanceOf(CapabilityError);
-    await expect(api.listGithubActionsWorkflows(read, { repository: 'acme/outside' })).rejects.toBeInstanceOf(CapabilityError);
+    await expect(api.listGithubActionsWorkflows(read, { repository: 'acme/outside' })).rejects.toBeInstanceOf(NotFoundError);
     const wrongProject = (await tokens.mint({ taskId: task.id, profileId: 'do', principal: 'user:owner', projectId: other.id,
       ceiling: ['github:actions:read'], grantorCaps: ['github:actions:read'] })).token;
     await expect(api.inspectGithubActionsRun(wrongProject, { runId: 42, view: 'log', jobId: 99 })).rejects.toBeInstanceOf(CapabilityError);
@@ -165,21 +165,56 @@ describe.each(storeBackends)('task-scoped GitHub Actions authority ($name)', ({ 
     await f.store.close();
   });
 
-  it('refuses a repository of a project the task has no authority in, naming that project', async () => {
+  /** A person whose session is at the Office, with other grants elsewhere. */
+  const personWith = async (f: Awaited<ReturnType<typeof firm>>, grants: Record<string, string[]>) => {
+    const api = new KarmaxApi({ store: f.store, client: {} as any, taskQueue: 'test', tokens: f.tokens,
+      githubApp: { actions: f.actionsFor } as any,
+      authorization: { capabilitiesAsync: async (_person: string, projectId?: string) => grants[projectId ?? ''] ?? [] } as any });
+    const token = (await f.tokens.mintPrincipal('user:ada', ['github:actions:*', 'project:read'], f.ceo.id, undefined, f.organization.id)).token;
+    return (repository: string) => api.dispatchGithubActionsWorkflow(token, { taskId: f.task.id, repository, ...promote });
+  };
+
+  it('refuses a repository of a project the caller can read but not act in, naming that project', async () => {
     const f = await firm();
-    const own = await f.mint(['github:actions:*'], { organizationId: f.organization.id, projectIds: [f.ceo.id, f.site.id] });
-    const refused = f.api.dispatchGithubActionsWorkflow(own, { repository: 'acme/app', ...promote });
-    await expect(refused).rejects.toBeInstanceOf(CapabilityError);
+    const person = await personWith(f, { [f.app.id]: ['project:read', 'github:actions:read'] });
+    const refused = person('acme/app');
+    await expect(refused).rejects.toMatchObject({ status: 403, code: 'capability_denied' });
     await expect(refused).rejects.toThrow(
-      `github:actions:write on acme/app is refused in its project "App" (${f.app.id}): token is scoped to selected projects ${f.ceo.id}, ${f.site.id}. Ask for it with request_permission (projectIds: ["${f.app.id}"]).`);
+      `github:actions:write on acme/app is refused in its project "App" (${f.app.id}): missing capability github:actions:write in project "App" (${f.app.id}).`);
+    // A task reads the whole organization, but the project is being moved.
+    await f.store.kvSet(`project-transfer-lock:${f.app.id}`, JSON.stringify({ expiresAt: Date.now() + 60_000 }));
+    const ceo = await f.mint(['github:actions:*', 'project:read'], { organizationId: f.organization.id });
+    await expect(f.api.dispatchGithubActionsWorkflow(ceo, { repository: 'acme/app', ...promote })).rejects.toMatchObject({ status: 403,
+      message: `github:actions:write on acme/app is refused in its project "App" (${f.app.id}): project move in progress; retry when it finishes.` });
     // Reading there is not writing there.
-    const reader = await f.mint(['github:actions:read'], { organizationId: f.organization.id });
-    await expect(f.api.dispatchGithubActionsWorkflow(reader, { repository: 'acme/app', ...promote })).rejects.toBeInstanceOf(CapabilityError);
-    // Another organization's repository is not even confirmed to exist.
-    const ceo = await f.mint(['github:actions:*'], { organizationId: f.organization.id });
-    const foreign = f.api.listGithubActionsRuns(ceo, { repository: 'rival/secret' });
-    await expect(foreign).rejects.toBeInstanceOf(NotFoundError);
-    await expect(foreign).rejects.not.toThrow(/Secret|Rival/);
+    const reader = await f.mint(['github:actions:read', 'project:read'], { organizationId: f.organization.id });
+    await expect(f.api.dispatchGithubActionsWorkflow(reader, { repository: 'acme/app', ...promote })).rejects.toMatchObject({ status: 403 });
+    expect(f.actionsFor).not.toHaveBeenCalled();
+    expect(await f.store.eventsSince(f.task.id, 0)).toEqual([]);
+    await f.store.close();
+  });
+
+  it('answers for a repository of a project the caller cannot read exactly as for one that does not exist', async () => {
+    const f = await firm();
+    const app = (await f.store.listProjectRepositories(f.app.id))[0]!.repository;
+    const secret = (await f.store.listProjectRepositories(f.secret.id))[0]!.repository;
+    const answer = (request: Promise<unknown>) => request.then(() => { throw new Error('it was allowed'); },
+      (error) => ({ type: error.constructor, status: error.status, code: error.code, message: error.message }));
+    const missing = { type: NotFoundError, status: 404, code: 'not_found', message: 'repository is not attached to the calling task’s project' };
+    const restricted = await f.mint(['github:actions:*', 'project:read'], { organizationId: f.organization.id, projectIds: [f.ceo.id, f.site.id] });
+    const person = await personWith(f, { [f.site.id]: ['project:read', 'github:actions:*'] });
+    for (const repository of ['acme/nowhere', 'nowhere', 'repo_nowhere', 'acme/app', 'app', app.id, 'rival/secret', 'secret', secret.id]) {
+      expect(await answer(f.api.dispatchGithubActionsWorkflow(restricted, { repository, ...promote })), repository).toEqual(missing);
+      expect(await answer(f.api.listGithubActionsRuns(restricted, { repository })), repository).toEqual(missing);
+      expect(await answer(person(repository)), repository).toEqual(missing);
+    }
+    // Nor does the task's own project, when its authority is elsewhere, with or without a name.
+    const elsewhere = await f.mint(['github:actions:*', 'project:read'], { organizationId: f.organization.id, projectIds: [f.site.id] });
+    const omitted = await answer(f.api.listGithubActionsRuns(elsewhere, {}));
+    expect(omitted).toMatchObject({ status: 403, message: `token is scoped to selected projects ${f.site.id}` });
+    await f.attach(f.ceo.id, 'acme', 'office');
+    expect(await answer(f.api.listGithubActionsRuns(elsewhere, { repository: 'acme/office' }))).toEqual(missing);
+    expect(await answer(f.api.listGithubActionsRuns(elsewhere, {}))).toEqual(omitted);
     expect(f.actionsFor).not.toHaveBeenCalled();
     expect(await f.store.eventsSince(f.task.id, 0)).toEqual([]);
     await f.store.close();

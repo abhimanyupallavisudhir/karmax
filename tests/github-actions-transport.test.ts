@@ -66,7 +66,7 @@ describe('Actions evidence through agent transports and the real gateway', () =>
     } finally { await server.close(); (await store.close()); }
   });
 
-  it('lets a task whose project has no repository dispatch on one it is authorized in, and names the project when it is not', async () => {
+  it('lets a task whose project has no repository dispatch on one it is authorized in, and hides it from one that cannot read its project', async () => {
     const store = (await Store.create(':memory:'));
     const tokens = new TokenAuthority(store);
     const org = (await store.createOrganization({ name: 'Acme', ownerUserId: 'owner' }));
@@ -80,7 +80,7 @@ describe('Actions evidence through agent transports and the real gateway', () =>
     (await store.attachProjectRepository({ projectId: app.id, repositoryId: repository.id }));
     const task = (await store.createTask({ projectId: office.id, title: 'Co-ordinate', workflow: 'software-dev', workflowVersion: '1.0.0', params: { prompt: 'Run it' } }));
     const mint = async (scope: { projectIds?: string[] }) => (await tokens.mint({ taskId: task.id, profileId: 'do', principal: 'user:owner',
-      organizationId: org.id, ceiling: ['github:actions:*'], grantorCaps: ['github:actions:*'], ...scope })).token;
+      organizationId: org.id, ceiling: ['github:actions:*', 'project:read'], grantorCaps: ['github:actions:*', 'project:read'], ...scope })).token;
     const sent: Array<{ path: string; body: unknown }> = [];
     const actions = new GithubActionsApi('installation-secret', { fetch: (async (input, init) => {
       const url = new URL(String(input));
@@ -106,8 +106,11 @@ describe('Actions evidence through agent transports and the real gateway', () =>
       await expect(everywhere.listGithubActionsRuns({})).rejects.toMatchObject({ status: 409,
         message: expect.stringContaining(`Project "Office" (${office.id}) has no GitHub repository`) });
       const officeOnly = httpOps(server.url, await mint({ projectIds: [office.id] }));
-      await expect(officeOnly.dispatchGithubActionsWorkflow(promote)).rejects.toMatchObject({ status: 403,
-        message: expect.stringContaining(`refused in its project "App" (${app.id})`) });
+      // Through HTTP too, what it cannot read looks like what does not exist.
+      const failure = (repository: string) => officeOnly.dispatchGithubActionsWorkflow({ ...promote, repository })
+        .then(() => undefined, (error) => ({ status: error.status, message: error.message }));
+      expect(await failure('acme/app')).toMatchObject({ status: 404 });
+      expect(await failure('acme/app')).toEqual(await failure('acme/nowhere'));
       expect(sent).toHaveLength(1);
     } finally { await server.close(); (await store.close()); }
   });

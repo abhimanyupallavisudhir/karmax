@@ -20,9 +20,10 @@ an ID:
   authorized in. So a co-ordinator whose own project has no repository can
   dispatch a workflow by naming its `repository`.
 - The capability is checked in a project the repository is attached to. Without
-  it there the request is refused (403), naming that project. Another
-  organization's repository answers as not found unless the authority is
-  installation-wide.
+  it there, a caller that can read that project (`project:read`) is refused
+  (403), naming the project. To any other caller, the repository answers exactly
+  as one that does not exist (404), so names cannot be probed. So does another
+  organization's repository, unless the authority is installation-wide.
 - A name that fits several is refused (409), listing them.
 
 Each request is recorded on the calling task, with the `projectId` it acted in.

@@ -7346,7 +7346,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
    * comes first (the only one there, when none is named); a name found nowhere
    * in it is looked up in every project the caller is authorized in. Naming a
    * repository grants nothing: the capability is checked in a project the
-   * repository is attached to. */
+   * repository is attached to. Nor does it reveal anything: one in projects
+   * the caller cannot read answers exactly as one that does not exist. */
   private async githubActionsTask(token: string, tool: 'list_github_actions_workflows' | 'list_github_actions_runs' | 'inspect_github_actions_run'
     | 'manage_github_actions_run' | 'dispatch_github_actions_workflow', repositoryRef?: string, taskId?: string) {
     const caller = (await this.require(token, tool));
@@ -7356,13 +7357,14 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     if (!callingTaskId || callingTaskId === '*') throw new CapabilityError('taskId is required for GitHub Actions requests');
     const task = (await this.deps.store.getTask(callingTaskId));
     if (!task) throw new NotFoundError('calling task not found');
-    // An agent's task is its own; anyone else must reach the task they name.
-    if (caller.kind !== 'agent') (await this.require(token, tool, { projectId: task.projectId, taskId: task.id }));
+    const selector = repositoryRef?.trim();
+    // Naming no repository asks about the task's own project. An agent's task
+    // is its own; anyone else must reach the task they name.
+    if (!selector || caller.kind !== 'agent') (await this.require(token, tool, { projectId: task.projectId, taskId: task.id }));
     if (!this.deps.githubApp) throw new Error('Connect GitHub in organization settings, then try again.');
 
     const projectName = async (id: string) => `${JSON.stringify((await this.deps.store.getProject(id))?.name ?? id)} (${id})`;
     const listed = (repositories: Repository[]) => repositories.map((entry) => `${entry.owner}/${entry.name} (${entry.id})`).join(', ');
-    const selector = repositoryRef?.trim();
     const own = (await this.deps.store.listProjectRepositories(task.projectId)).map((entry) => entry.repository)
       .filter((entry) => entry.provider === 'github' && entry.gitConnectionId && (!selector
         || [entry.id, entry.name, `${entry.owner}/${entry.name}`].some((value) => value.toLowerCase() === selector.toLowerCase())));
@@ -7385,12 +7387,15 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
           break;
         } catch (error) {
           if (!(error instanceof CapabilityError)) throw error;
-          // Another organization's repository is never confirmed to exist.
+          // Another organization's repository is never confirmed to exist, nor
+          // one in a project the caller cannot read.
           if (refusal || repository.organizationId !== organizationId) continue;
-          const requestable = caller.kind === 'agent' && caller.projectIds?.length && !caller.projectIds.includes(projectId);
-          refusal = new CapabilityError(`${TOOL_CAPABILITY[tool]} on ${repository.owner}/${repository.name} is refused in its project `
-            + `${await projectName(projectId)}: ${error.message}.`
-            + (requestable ? ` Ask for it with request_permission (projectIds: ${JSON.stringify([projectId])}).` : ''));
+          const readable = await this.requireAsPerson(token, 'project:read', { projectId }).then(() => true, (denied) => {
+            if (denied instanceof CapabilityError) return false;
+            throw denied;
+          });
+          if (readable) refusal = new CapabilityError(`${TOOL_CAPABILITY[tool]} on ${repository.owner}/${repository.name} is refused in its project `
+            + `${await projectName(projectId)}: ${error.message}.`);
         }
       }
     }
@@ -7400,8 +7405,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     if (found.length > 1) throw new ConflictError(`${selector ? `${JSON.stringify(selector)} could be any of these GitHub repositories`
       : `Project ${await projectName(task.projectId)} has several GitHub repositories`}: ${listed(found.map((entry) => entry.repository))}. `
       + 'Say which one with repository, as owner/name or by its id.');
-    if (!found.length) throw refusal ?? new NotFoundError(`No GitHub repository ${JSON.stringify(selector)} is connected in project `
-      + `${await projectName(task.projectId)} or in another project you are authorized in. Name it with repository, as owner/name.`);
+    if (!found.length) throw refusal ?? new NotFoundError('repository is not attached to the calling task’s project');
     const { repository, projectId } = found[0]!;
     return { task, projectId, repository, api: (await this.deps.githubApp.actions(repository)) };
   }
