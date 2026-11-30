@@ -2857,7 +2857,7 @@ async function checkConversationShare(url) {
     body: JSON.stringify({ url }),
   });
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body?.error || `couldn't read this link (HTTP ${res.status})`);
+  if (!res.ok) throw failedResponse(res, body);
   return body;
 }
 
@@ -4281,6 +4281,64 @@ function api(path, opts = {}) {
 
 // `timeoutMs`: a read that has not answered by then fails (AbortSignal.timeout),
 // so what waits on it ends in its error path instead of waiting for ever.
+let requestsHeldUntil = 0;
+// What the page reads by itself (live updates, polling) goes through here: at
+// once, or while the network is limited, each once when that lifts. What the
+// person does never does: it is always sent, and a refusal says when to retry.
+const heldReads = new Map();
+function automatic(name, run) {
+  if (requestsHeldUntil <= Date.now()) return run();
+  heldReads.set(name, run);
+}
+function retryAfterMs(res) {
+  const value = res.headers.get('retry-after') || '';
+  const ms = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+  return ms > 0 ? ms : undefined;
+}
+function waitText(ms) {
+  const seconds = Math.max(1, Math.ceil(ms / 1000));
+  const [n, unit] = seconds < 90 ? [seconds, 'second'] : seconds < 5400 ? [Math.ceil(seconds / 60), 'minute'] : [Math.ceil(seconds / 3600), 'hour'];
+  return `${n} ${unit}${n === 1 ? '' : 's'}`;
+}
+// What is limited and when to try again. An empty answer is the edge's shared limit.
+// A limit that gives advice of its own and no time keeps its words: waiting may not lift it.
+function rateLimitError(res, body) {
+  const told = retryAfterMs(res);
+  if (!told && body?.error) return Object.assign(new Error(body.error.charAt(0).toUpperCase() + body.error.slice(1)), { status: 429, code: body.code });
+  const ms = told || 5_000;
+  const said = String(body?.error || 'Too many requests from this network').replace(/[;,.]? *(?:please )?(?:try|wait) (?:again|a|in)\b.*$/i, '').replace(/[.;]$/, '');
+  return Object.assign(new Error(`${said.charAt(0).toUpperCase()}${said.slice(1)}. Try again in ${waitText(ms)}.`),
+    { status: 429, retryAfterMs: ms, code: body?.code || (body ? undefined : 'network_limit') });
+}
+// The limit everything on this network shares: this page refreshes nothing by
+// itself until it lifts, then catches up once, at its own moment (other tabs
+// wait too). `api` shares identical reads, so a held one costs nothing twice.
+function holdRequests(ms) {
+  const first = requestsHeldUntil <= Date.now();
+  requestsHeldUntil = Math.max(requestsHeldUntil, Date.now() + ms);
+  if (first) setTimeout(function lift() {
+    const left = requestsHeldUntil - Date.now();
+    if (left > 0) return void setTimeout(lift, left);
+    const reads = [...heldReads.values()];
+    heldReads.clear();
+    for (const read of reads) read();
+    resumeAfterLimit();
+  }, ms + Math.random() * 5_000);
+}
+function resumeAfterLimit() {
+  S.liveUpdatesStale = true; // a hidden page reads again when it is looked at
+  if (!document.hidden && S.user) resumeVisibleUpdates();
+}
+
+// Why a request failed, in words; `exact` is what a report of it says.
+function failedResponse(res, body) {
+  if (res.status !== 429) return Object.assign(new Error(body?.error || plainError(`HTTP ${res.status}`)),
+    { status: res.status, ...(body?.error ? {} : { exact: `HTTP ${res.status}` }) });
+  const error = rateLimitError(res, body);
+  if (error.code === 'network_limit') holdRequests(error.retryAfterMs);
+  return error;
+}
+
 async function fetchApi(path, { timeoutMs, ...opts } = {}) {
   const res = await feedbackFetch(path, {
     ...opts,
@@ -4295,9 +4353,9 @@ async function fetchApi(path, { timeoutMs, ...opts } = {}) {
   }
   const ct = res.headers.get('content-type') || '';
   const body = ct.includes('json') ? await res.json() : await res.text();
+  if (res.status === 429) throw failedResponse(res, body);
   if (!res.ok) {
-    const error = new Error(body?.error || `HTTP ${res.status}`);
-    error.status = res.status;
+    const error = failedResponse(res, body);
     if (body && typeof body === 'object') Object.assign(error, body);
     throw error;
   }
@@ -4328,7 +4386,7 @@ function postAttachment(kind, body, projectId, upload) {
       let out = {};
       try { out = JSON.parse(xhr.responseText); } catch {}
       if (xhr.status >= 200 && xhr.status < 300) resolve(out); // ImageRef | FileRef
-      else reject(new Error(out?.error || `upload failed (HTTP ${xhr.status})`));
+      else reject(failedResponse({ status: xhr.status, headers: new Headers({ 'retry-after': xhr.getResponseHeader('retry-after') || '' }) }, out));
     };
     xhr.onerror = () => reject(new Error(`Couldn’t upload ${body.name || 'the attachment'} — check your connection`));
     xhr.onabort = () => reject(Object.assign(new Error('cancelled'), { cancelled: true }));
@@ -4382,7 +4440,7 @@ async function uploadConversationFile(file) {
     body: file,
   });
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body?.error || `upload failed (HTTP ${res.status})`);
+  if (!res.ok) throw failedResponse(res, body);
   return body;
 }
 
@@ -4739,8 +4797,12 @@ function plainError(error) {
   if (/^HTTP 50[234]$/.test(text) || /runtime is not ready/i.test(text)) return 'tavya is busy or restarting. Try again in a moment.';
   if (/^HTTP 5\d\d$|^Internal Server Error$/i.test(text)) return 'Something went wrong on our side. Try again in a moment.';
   if (/^HTTP 404$/.test(text)) return 'This no longer exists, or you can’t see it.';
+  if (/^HTTP 403$/.test(text)) return 'You don’t have permission to do that.';
+  if (/^HTTP 413$/.test(text)) return 'That’s too big to send.';
+  if (/^HTTP (?!429)\d{3}$/.test(text)) return 'That didn’t work. Refresh the page and try again.';
   if (/missing capability |^denied: [\w:*.-]+$|capability_denied/.test(text) || error?.code === 'capability_denied') return permissionSentence(text);
-  if (/too many requests/i.test(text)) return 'Too many requests at once. Wait a few seconds and try again.';
+  if (/\btry again in \d+ (?:second|minute|hour)s?\.$/i.test(text)) return text; // a limit that says when it lifts
+  if (/^HTTP 429$|too many requests/i.test(text)) return 'Too many requests at once. Wait a few seconds and try again.';
   const tooLarge = /upload too large \(> (\d+) bytes\)/i.exec(text);
   if (tooLarge) return `That file is too big. The limit is ${Math.round(Number(tooLarge[1]) / 1048576)} MB.`;
   if (/^message too large/i.test(text)) return 'That message is too long. Shorten it, or attach the text as a file.';
@@ -4753,6 +4815,8 @@ function plainError(error) {
     return 'Your GitHub connection has expired. Reconnect GitHub on your profile.';
   // GitHub's own answer, as the server passed it through: its message, in words.
   const github = /GitHub API (\d{3}): ([\s\S]*)$/.exec(text);
+  if (github && (github[1] === '429' || /rate limit/i.test(github[2])))
+    return 'GitHub is limiting how often tavya may ask it. Try again in a few minutes.';
   if (github) {
     let said = github[2].trim();
     try { said = String(JSON.parse(said).message || said); } catch { /* not JSON */ }
@@ -5026,10 +5090,10 @@ document.addEventListener('click', (event) => {
 // The Report action of a failed request's toast (wiki features/error-reports); none where reports go nowhere.
 function reportAction(error) {
   if (!S.meta?.errorReports || !serverSideFailure(error)) return undefined;
-  return { label: 'Report', fn: () => reportShownError({ message: String(error?.message ?? error), where: location.pathname.replace(/\/\d+(?=\/|$)/g, '/:n') }) };
+  return { label: 'Report', fn: () => reportShownError({ message: String(error?.exact ?? error?.message ?? error), where: location.pathname.replace(/\/\d+(?=\/|$)/g, '/:n') }) };
 }
 function serverSideFailure(error) {
-  return Number(error?.status) >= 500 || /^HTTP 5\d\d$|^Internal Server Error$/i.test(String(error?.message ?? error ?? '').trim());
+  return Number(error?.status) >= 500 || /^HTTP 5\d\d$|^Internal Server Error$|^Something went wrong on our side\.|^tavya is busy or restarting\./i.test(String(error?.message ?? error ?? '').trim());
 }
 
 // Why a sign-in was refused, in words: a wrong password is only one reason.
@@ -5047,7 +5111,7 @@ function toast(msg, err = false, action) {
   t.className = 'toast' + (err ? ' err' : '');
   const span = document.createElement('span');
   span.textContent = err ? plainError(msg) : msg;
-  if (span.textContent !== String(msg)) span.title = String(msg); // the exact text, for whoever reports it
+  if (msg?.exact || span.textContent !== String(msg)) span.title = String(msg?.exact ?? msg); // the exact text, for whoever reports it
   t.appendChild(span);
   // An error a setting fixes (storage full, out of compute) links to it; one on tavya's side can be reported.
   if (err && !action) action = setupFix(String(msg?.message ?? msg ?? '')) ?? reportAction(msg);
@@ -5087,7 +5151,7 @@ function toast(msg, err = false, action) {
 function unhandledRequestFailure(reason) {
   const message = String(reason?.message ?? '');
   const request = typeof reason?.status === 'number' || /^(?:Failed to fetch|Load failed|NetworkError)/i.test(message);
-  return request && reason?.status !== 401 && message !== 'unauthorized' ? message || `HTTP ${reason.status}` : '';
+  return request && reason?.status !== 401 && message !== 'unauthorized' ? message || plainError(`HTTP ${reason.status}`) : '';
 }
 window.addEventListener('unhandledrejection', (event) => {
   const message = unhandledRequestFailure(event.reason);
@@ -5176,6 +5240,8 @@ function resumeVisibleUpdates() {
   hiddenSince = 0;
   checkWsLiveness(true);
   if (away >= AWAY_REFRESH_MS) setTimeout(() => { if (wsPingSentAt && Date.now() - wsPingSentAt >= RESUME_PONG_WAIT_MS) reconnectWs(); }, RESUME_PONG_WAIT_MS);
+  // While the network is limited, resumeAfterLimit comes back here.
+  if (requestsHeldUntil > Date.now()) { S.liveUpdatesStale = true; return; }
   if (S.liveUpdatesStale || away >= AWAY_REFRESH_MS) {
     S.liveUpdatesStale = false;
     api.defaults?.clear();
@@ -5193,7 +5259,7 @@ function resumeVisibleUpdates() {
 
 function watchConsoleRevision() {
   if (consoleRevisionTimer) return;
-  consoleRevisionTimer = setInterval(checkConsoleRevision, 60_000);
+  consoleRevisionTimer = setInterval(() => automatic('revision', checkConsoleRevision), 60_000);
   document.addEventListener('visibilitychange', resumeVisibleUpdates);
   // Back at this window: what arrived for the task on screen has now been seen.
   window.addEventListener('focus', readAsksOnScreen);
@@ -5519,17 +5585,24 @@ async function loadCollaboration() {
   if (failed) throw failed.reason;
 }
 
-async function loadInbox() {
-  const epoch = S.inboxLoadEpoch = (S.inboxLoadEpoch || 0) + 1;
+// `changed`: the organizations whose inbox may have changed; all of them by
+// default, and until each has been read once.
+async function loadInbox(changed) {
   // The inbox belongs to the signed-in person, independent of the current route.
   // Keep organization-scoped requests so each inbox retains its authorization check.
-  // Publish the complete snapshot together; a failed request preserves the old one.
-  const inboxes = await Promise.all(S.organizations.map((organization) =>
-    api(`/api/inbox?organizationId=${encodeURIComponent(organization.id)}`)));
-  if (S.inboxLoadEpoch !== epoch) return;
+  // Publish what was read together; a failed request preserves the old snapshot,
+  // and a newer read of an organization's inbox wins over an older one.
+  const parts = S.inboxParts ||= new Map(), epochs = S.inboxLoadEpochs ||= new Map();
+  const all = S.organizations.map((organization) => organization.id);
+  const read = changed && all.every((id) => parts.has(id)) ? all.filter((id) => changed.has(id)) : all;
+  const mine = new Map(read.map((id) => [id, (epochs.get(id) || 0) + 1]));
+  for (const [id, epoch] of mine) epochs.set(id, epoch);
+  const inboxes = await Promise.all(read.map((id) => api(`/api/inbox?organizationId=${encodeURIComponent(id)}`)));
+  const fresh = read.filter((id, index) => epochs.get(id) === mine.get(id) && (parts.set(id, inboxes[index]), true));
+  if (read.length && !fresh.length) return;
   const seen = S.announcedInbox;
   const before = S.inboxState;
-  S.inbox = inboxes.flat();
+  S.inbox = S.organizations.flatMap((organization) => parts.get(organization.id) || []);
   S.inboxState = inboxState(S.inbox);
   S.announcedInbox = new Map(S.inbox.map((item) => [item.id, urgencyRank(item.urgency)]));
   // What arrives about the task in front of the person is read as it arrives,
@@ -5568,14 +5641,26 @@ function inboxEventChanges(ev) {
       'authorization.approval-requested', 'authorization.approval-resolved', 'authorization.approval-dismissed',
       'repository-access.approval-requested', 'repository-access.approval-resolved'].includes(ev.type);
 }
+// How long until `owner`'s next background read: `delay` gathers a burst, and
+// reads start at least `gap` apart, so a steady stream costs the same however
+// fast it comes. The last update is always read: callers keep one timer pending.
+function spaceOut(owner, delay, gap) {
+  return Math.max(delay, (owner.startedAt || 0) + gap - Date.now());
+}
 let inboxRefreshTimer;
-function scheduleInboxReload() {
+// `source`: the event or notice; only its organization's inbox is read again.
+function scheduleInboxReload(source) {
+  const due = scheduleInboxReload.due ||= new Set();
+  due.add(source?.organizationId || (source?.projectId && projectById(source.projectId)?.organizationId) || '');
   // Coalesce a burst without starving delivery during continuous task activity.
   if (inboxRefreshTimer) return;
-  inboxRefreshTimer = setTimeout(() => {
+  inboxRefreshTimer = setTimeout(() => automatic('inbox', () => {
     inboxRefreshTimer = null;
-    loadInbox().catch(() => {});
-  }, 200);
+    scheduleInboxReload.startedAt = Date.now();
+    const changed = new Set(due);
+    due.clear();
+    loadInbox(changed.has('') ? undefined : changed).catch(() => {});
+  }), spaceOut(scheduleInboxReload, 200, document.hidden ? 5_000 : 2_000));
 }
 
 async function loadTasks() {
@@ -5913,7 +5998,7 @@ async function searchOnce(flight) {
     // outage: it is shown in the server's words, with no retry.
     S.searchResult = null; S.searchFailed = true; S.searchPending = false;
     S.searchTimedOut = timedOut;
-    S.searchRefusal = error?.status >= 400 && error.status < 500 ? String(error.message || `HTTP ${error.status}`) : '';
+    S.searchRefusal = error?.status >= 400 && error.status < 500 ? String(error.message || plainError(`HTTP ${error.status}`)) : '';
     return false;
   } finally {
     clearTimeout(timer);
@@ -5948,13 +6033,14 @@ function isCrossProjectList(tab = S.tab) {
 let searchDebounce = null;
 function scheduleSearch(background = false) {
   clearTimeout(searchDebounce);
-  searchDebounce = setTimeout(async () => {
+  const run = async () => {
     syncQueryUrl();
     const search = runSearch();
     if (isTaskListTab() && !background) renderMain();
     await search;
     if (isTaskListTab() && !S.selected) bgRenderMain();
-  }, 180);
+  };
+  searchDebounce = setTimeout(() => background ? automatic('search', run) : run(), 180);
 }
 
 // The view a query starts from ("for:me -is:archived bug" → For me, narrowed
@@ -6203,19 +6289,20 @@ function homeEventChangesList(ev) {
 // Coalesced re-search of the list over many projects (Home or the bell's page).
 function scheduleHomeRefresh() {
   if (homeRefreshTimer) return;
-  homeRefreshTimer = setTimeout(async () => {
+  homeRefreshTimer = setTimeout(() => automatic('home', async () => {
     homeRefreshTimer = null;
+    scheduleHomeRefresh.startedAt = Date.now();
     if (!isCrossProjectList() || S.selected) return;
     await runSearch();
     if (isCrossProjectList() && !S.selected) bgRenderMain();
-  }, HOME_REFRESH_MS);
+  }), spaceOut(scheduleHomeRefresh, HOME_REFRESH_MS, 2_000));
 }
 
 function scheduleTaskListReload() {
   clearTimeout(refreshTimer);
-  refreshTimer = setTimeout(() => {
+  refreshTimer = setTimeout(() => automatic('list', () => {
     if (S.tab === 'tasks' || S.tab === 'queue') refreshTasks();
-  }, 350);
+  }), 350);
 }
 
 // ── writes made elsewhere ────────────────────────────────────────────────────
@@ -6232,7 +6319,7 @@ function applyChangeNotice(notice) {
   // My own state changed on another of my tabs or devices: what I have read,
   // or a preference that follows me (a dismissed recommendation).
   if (notice.own) {
-    if (notice.area === 'inbox') scheduleInboxReload();
+    if (notice.area === 'inbox') scheduleInboxReload(notice);
     else if (notice.area === 'user') api('/api/user/preferences').then((preferences) => {
       S.preferences = preferences;
       if (isTaskListTab() && !S.selected) bgRenderMain();
@@ -6242,8 +6329,8 @@ function applyChangeNotice(notice) {
     return;
   }
   const { taskId, projectId, organizationId } = notice;
-  if (taskId && (S.inbox || []).some((item) => item.taskId === taskId)) scheduleInboxReload();
-  if (S.selected && taskId && changeTouchesOpenTask(taskId)) refreshTask('changed attempt');
+  if (taskId && (S.inbox || []).some((item) => item.taskId === taskId)) scheduleInboxReload(notice);
+  if (S.selected && taskId && changeTouchesOpenTask(taskId)) refreshTaskSoon('changed attempt');
   if (isCrossProjectList()) {
     if (S.tab === 'inbox' || organizationId === S.organizationId) scheduleHomeRefresh();
   } else if (projectId && projectId === S.projectId) scheduleTaskListReload();
@@ -6265,8 +6352,9 @@ function scheduleStructureReload(notice) {
   const pending = structureReload ||= { projects: new Set(), organizations: new Set(), timer: null };
   if (notice.projectId) pending.projects.add(notice.projectId);
   if (notice.organizationId) pending.organizations.add(notice.organizationId);
-  pending.timer ||= setTimeout(async () => {
+  pending.timer ||= setTimeout(() => automatic('structure', async () => {
     structureReload = null;
+    scheduleStructureReload.startedAt = Date.now();
     try {
       await Promise.all([loadProjects(), loadOrganizations()]);
       renderRail();
@@ -6278,7 +6366,7 @@ function scheduleStructureReload(notice) {
       if (S.selected) scheduleTaskPageRender();
       else if (isTaskListTab()) bgRenderMain();
     } catch { /* the next notice or navigation reads again */ }
-  }, 500);
+  }), spaceOut(scheduleStructureReload, 500, 3_000));
 }
 
 // Socket events that arrived during boot, before the shell existed to show them.
@@ -6315,7 +6403,7 @@ function connectWs() {
       // when they are elsewhere, so the inbox (the tab title's count, the
       // alert and its sound) is kept current.
       S.liveUpdatesStale = true;
-      if (ev.type === 'changed' ? ev.own && ev.area === 'inbox' : inboxEventChanges(ev)) scheduleInboxReload();
+      if (ev.type === 'changed' ? ev.own && ev.area === 'inbox' : inboxEventChanges(ev)) scheduleInboxReload(ev);
       return;
     }
     if (ev.type === 'changed') { noteOfflineFilesChange(ev); applyChangeNotice(ev); return; }
@@ -6368,20 +6456,20 @@ function connectWs() {
         if (S.view?.pendingMessages?.some((p) => p.mine && p.message.id === messageId)) toast(`Continued in #${task.num ?? task.id}`);
       if (ev.type === 'view.updated' || ev.type.includes('stage') || ev.type === 'merge.result' || ev.type === 'turn.result'
         || ev.type.endsWith('.approval-requested') || ev.type.endsWith('.approval-resolved')) {
-        refreshTask(ev.type);
+        refreshTaskSoon(ev.type);
       } else if (ev.type === 'session.started' || ev.type === 'review.updated' || ev.type.startsWith('connection.') || ev.type.endsWith('.approval-dismissed')
         // A draft sub-task saved, queued or started: only the server's summaries know it.
         || ev.type === 'subtask.created' || ev.type === 'subtask.queued' || ev.type === 'subtask.started'
         || ev.type === 'conversation.pending' || ev.type === 'world.machine-wait') {
         // Mid-turn metadata changes must not clear output or patch lifecycle state.
-        refreshTask(ev.type);
+        refreshTaskSoon(ev.type);
       } else if (ev.type !== 'agent.output') scheduleTaskPageRender(); // sub-task fan-out, pushes, PR/world events: sections derived from S.taskEvents
     }
     if (S.selected && ev.taskId !== S.selected && patchSubTaskSummaryFromEvent(ev)) scheduleTaskPageRender();
-    if (S.selected && ev.taskId !== S.selected && subTaskSummaryEventNeedsRefresh(ev)) refreshTask('subtask.approval');
+    if (S.selected && ev.taskId !== S.selected && subTaskSummaryEventNeedsRefresh(ev)) refreshTaskSoon('subtask.approval');
     if (S.selected && ev.taskId !== S.selected
       && S.attemptGroup?.attempts?.some((a) => a.id === ev.taskId)
-      && ['view.updated', 'task.stage', 'merge.result', 'turn.result'].includes(ev.type)) refreshTask('attempt.sibling'); // its card, not our details
+      && ['view.updated', 'task.stage', 'merge.result', 'turn.result'].includes(ev.type)) refreshTaskSoon('attempt.sibling'); // its card, not our details
     if (patchedList) {
       // Re-evaluate only the active query: stage/status changes can alter filter
       // membership, but they do not require the expensive all-tasks endpoint.
@@ -6397,7 +6485,7 @@ function connectWs() {
       scheduleTaskListReload();
     }
     if (isCrossProjectList() && !S.selected && homeEventChangesList(ev)) scheduleHomeRefresh();
-    if (inboxEventChanges(ev)) scheduleInboxReload();
+    if (inboxEventChanges(ev)) scheduleInboxReload(ev);
     if (ev.type.startsWith('credential.approval-') && refreshVaultRequests) refreshVaultRequests().catch?.(() => {});
   };
   // The whole task page (stage chip, streaming agent bubble, conversation, merge
@@ -6410,16 +6498,16 @@ function connectWs() {
     setWsOnline(true);
     syncLiveWatch();
     announceDesktopPush();
-    if (wsHadDropped) checkConsoleRevision();
+    if (wsHadDropped) automatic('revision', checkConsoleRevision);
     // Approval events may have been missed: every list row reloads its asks.
     if (wsHadDropped) rowAskEpoch++;
     if (wsHadDropped && document.hidden) S.liveUpdatesStale = true;
-    else if (wsHadDropped) {
+    else if (wsHadDropped) automatic('reconnect', () => {
       loadInbox().catch(() => {});
       refreshTasks().catch(() => {});
       // Events were missed: live text is rebuilt from history, never kept stale.
       if (S.selected) { S.liveOutput = {}; refreshTask().catch(() => {}); refreshTaskHistory(S.selected); }
-    }
+    });
     wsHadDropped = false;
   };
   ws.onclose = () => {
@@ -7186,7 +7274,8 @@ function forMeCountHtml(projectId) {
 let forMeCountTimer = null;
 function refreshForMeCounts(delay = 300) {
   clearTimeout(forMeCountTimer);
-  forMeCountTimer = setTimeout(async () => {
+  forMeCountTimer = setTimeout(() => automatic('counts', async () => {
+    if (delay) refreshForMeCounts.startedAt = Date.now();
     const organizationId = S.organizationId;
     if (!organizationId || !S.user) return;
     try {
@@ -7197,7 +7286,7 @@ function refreshForMeCounts(delay = 300) {
       if (JSON.stringify(S.forMeCounts) !== before) renderRail();
       syncAppBadge(forMeTotal());
     } catch {}
-  }, delay);
+  }), delay && spaceOut(refreshForMeCounts, delay, 2_000));
 }
 
 // The organization's views, rows at the top of the sidebar:
@@ -12431,6 +12520,22 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
     if (S.taskTab === 'parameters') renderTaskPage();
   });
 }
+// A live update's refresh of the open task: at once, then at most once a
+// second with every reason since. What the person does refreshes it directly.
+function refreshTaskSoon(reason) {
+  (refreshTaskSoon.reasons ||= new Set()).add(reason);
+  if (refreshTaskSoon.timer) return;
+  refreshTaskSoon.timer = true; // until it has run, also while a limit holds it
+  const run = () => automatic('task', () => {
+    refreshTaskSoon.timer = null;
+    refreshTaskSoon.startedAt = Date.now();
+    const reasons = [...refreshTaskSoon.reasons];
+    refreshTaskSoon.reasons.clear();
+    refreshTask(reasons);
+  });
+  const wait = spaceOut(refreshTaskSoon, 0, 1_000);
+  if (wait > 0) refreshTaskSoon.timer = setTimeout(run, wait); else run();
+}
 async function refreshTask(reason = 'all') {
   if (!S.selected) return;
   // The series config page holds an editable form — don't live-refresh it (that
@@ -12439,8 +12544,8 @@ async function refreshTask(reason = 'all') {
   const id = S.selected;
   const pending = refreshTask.pending ||= new Map();
   const existing = pending.get(id);
-  if (existing) { existing.reasons.add(reason); return existing.promise; }
-  const entry = { reasons: new Set([reason]) };
+  if (existing) { for (const one of [reason].flat()) existing.reasons.add(one); return existing.promise; }
+  const entry = { reasons: new Set([reason].flat()) };
   pending.set(id, entry);
   entry.promise = (async () => {
     do {
@@ -16505,7 +16610,7 @@ async function downloadNativeConversation(button) {
     });
     if (!response.ok) {
       const body = await response.json().catch(() => ({}));
-      throw new Error(body.error || `download failed (HTTP ${response.status})`);
+      throw failedResponse(response, body);
     }
     let notes = [];
     try { notes = JSON.parse(decodeURIComponent(response.headers.get('x-karmax-conversation-warnings') || '[]')).map((note) => note.message); }
@@ -20166,7 +20271,7 @@ async function refreshHostDiag() {
   if (S.hostDiagEpoch !== epoch) return;
   const el = $('#host-diag');
   if (el && S.tab === 'installation') el.innerHTML = hostDiagHtml(diag);
-  if (S.tab === 'installation') { clearTimeout(S.hostDiagTimer); S.hostDiagTimer = setTimeout(refreshHostDiag, 5000); }
+  if (S.tab === 'installation') { clearTimeout(S.hostDiagTimer); S.hostDiagTimer = setTimeout(() => automatic('host', refreshHostDiag), 5000); }
 }
 
 // ── processes (task manager) ─────────────────────────────────────────────────
@@ -20284,7 +20389,7 @@ async function refreshProcPanel(now = false) {
     el.innerHTML = procPanelHtml(sample);
     wireProcPanel(el);
   }
-  if (S.tab === 'installation') { clearTimeout(S.procTimer); S.procTimer = setTimeout(refreshProcPanel, now ? 1200 : 5000); }
+  if (S.tab === 'installation') { clearTimeout(S.procTimer); S.procTimer = setTimeout(() => automatic('processes', refreshProcPanel), now ? 1200 : 5000); }
 }
 
 // ── agent account status (Settings → Agents) ──────────────────────────────
@@ -21286,10 +21391,10 @@ function insightsIsEmpty(data) {
 // Task transitions arrive over the socket; coalesce a burst into one refresh.
 function scheduleInsightsRefresh() {
   if (S.insightsLiveTimer) return;
-  S.insightsLiveTimer = setTimeout(() => {
+  S.insightsLiveTimer = setTimeout(() => automatic('insights', () => {
     S.insightsLiveTimer = null;
     if (S.tab === 'insights' && !document.hidden) renderInsights({ refresh: true });
-  }, 2000);
+  }), 2000);
 }
 
 function wireInsights() {
@@ -22415,7 +22520,7 @@ function stageFileUpload(pid, file, onProgress, signal) {
       let out = {};
       try { out = JSON.parse(xhr.responseText); } catch {}
       if (xhr.status >= 200 && xhr.status < 300) return resolve(out);
-      reject(Object.assign(new Error(out?.error || `HTTP ${xhr.status}`), { status: xhr.status }));
+      reject(failedResponse({ status: xhr.status, headers: new Headers({ 'retry-after': xhr.getResponseHeader('retry-after') || '' }) }, out));
     };
     // Nothing answered: the connection dropped, or the browser could not read the file.
     xhr.onerror = () => reject(Object.assign(new Error('unsent'), { status: 0 }));
@@ -22526,6 +22631,7 @@ async function uploadFilesInto(pid, dir, itemsOrPromise) {
     const unreadable = [], refused = [];
     const sendOne = async (item) => {
       going.add(item); paint();
+      let limited = 0;
       for (let attempt = 0; ; attempt++) {
         try {
           staged.set(item, await stageFileUpload(pid, item.file, (loaded) => { sent.set(item, loaded); paint(); }, controller.signal));
@@ -22543,6 +22649,12 @@ async function uploadFilesInto(pid, dir, itemsOrPromise) {
           }
           // The server said no to this file (too big, …): the rest go on.
           if (error.status === 400 || error.status === 413) { refused.push({ item, why: error.message }); break; }
+          // Too fast for a limit: wait as long as it says, then go on with this file.
+          if (error.status === 429 && error.retryAfterMs <= 120_000 && limited++ < 20) {
+            await new Promise((done) => setTimeout(done, error.retryAfterMs + Math.random() * 1000));
+            if (tray.cancelled) return;
+            attempt--; continue;
+          }
           // A dropped connection or a busy server: twice more, then the upload stops.
           if (attempt < 2 && (error.status === 0 || error.status >= 500)) { await new Promise((done) => setTimeout(done, 1000 * 3 ** attempt)); continue; }
           throw error;
@@ -23180,10 +23292,11 @@ async function startOfflineFiles(user) {
   await engine.ensureOwner(typeof user === 'object' ? user?.id : user);
   if (!startOfflineFiles.wired) {
     startOfflineFiles.wired = true;
-    window.addEventListener('online', () => offlineSync());
-    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && Date.now() - (offlineSync.at || 0) > 60_000) offlineSync(); });
-    nativePlugin('App')?.addListener?.('resume', () => offlineSync());
-    setInterval(() => offlineSync(), OFFLINE_SYNC_MS);
+    const syncSoon = () => automatic('offline', offlineSync);
+    window.addEventListener('online', syncSoon);
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && Date.now() - (offlineSync.at || 0) > 60_000) syncSoon(); });
+    nativePlugin('App')?.addListener?.('resume', syncSoon);
+    setInterval(syncSoon, OFFLINE_SYNC_MS);
   }
   offlineSync();
 }
@@ -23198,7 +23311,7 @@ function noteOfflineFilesChange(notice) {
   const engine = offlineFiles();
   if (!engine || notice.area !== 'files' || !engine.pins().some((pin) => pin.projectId === notice.projectId)) return;
   clearTimeout(noteOfflineFilesChange.timer);
-  noteOfflineFilesChange.timer = setTimeout(() => offlineSync(), 1500);
+  noteOfflineFilesChange.timer = setTimeout(() => automatic('offline', offlineSync), 1500);
 }
 
 const OFFLINE_ICON = '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="currentColor"/><path d="M8 4.6v5.2m-2.4-2.3L8 9.9l2.4-2.4" fill="none" stroke="var(--surface, #fff)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -29341,7 +29454,8 @@ function markTaskAsksRead(taskId) {
   for (const item of items) item.unread = false;
   S.inboxState = inboxState(S.inbox);
   // An inbox fetch already in flight predates this; it must not mark them unread again.
-  S.inboxLoadEpoch = (S.inboxLoadEpoch || 0) + 1;
+  const epochs = S.inboxLoadEpochs ||= new Map();
+  for (const id of new Set(items.map((item) => item.organizationId))) epochs.set(id, (epochs.get(id) || 0) + 1);
   updateBell();
   const byOrganization = new Map();
   for (const item of items) byOrganization.set(item.organizationId, [...(byOrganization.get(item.organizationId) || []), item]);
@@ -29637,7 +29751,7 @@ class ServerSpeechRecognition {
       });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) {
-        const message = { 402: 'Out of credits to dictate.', 429: 'Dictating too fast: try again in a minute.',
+        const message = { 402: 'Out of credits to dictate.', 429: `Dictating too fast. Try again in ${waitText(retryAfterMs(response) || 60_000)}.`,
           409: 'Dictation isn’t set up here.' }[response.status] || 'Dictation failed: try again.';
         this.fail('service', message);
       } else entry.text = String(body.text || '').trim();

@@ -22,7 +22,7 @@ const messageFormPolicy = () => formPolicy ??= JSON.parse(require('node:child_pr
   { encoding: 'utf8' }));
 
 /** An answer other than 200 JSON, e.g. `reply(503, { error: 'Search temporarily unavailable' })`. */
-const reply = (status, json) => ({ [REPLY]: true, status, json });
+const reply = (status, json, headers) => ({ [REPLY]: true, status, json, headers });
 
 /** `events` as `GET /api/tasks/:id/events?steps=N` answers them when they all fit. */
 const wholeStepWindow = (events) => ({ events, turns: [], from: 0, seq: Math.max(0, ...events.map((event) => event.seq || 0)) });
@@ -74,14 +74,15 @@ async function fakeConsole(context, { origin = 'http://console.test', project, t
       const file = doc || (ASSETS.has(p) ? p.slice(1) : 'index.html');
       if (p.endsWith('.md') && !doc) return route.fulfill({ status: 404, body: 'not found' });
       return route.fulfill({ contentType: file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : file.endsWith('.md') ? 'text/markdown' : 'text/html',
-        body: fs.readFileSync(path.join(WEB, file), 'utf8') });
+        // CONSOLE_APP_JS measures another console build (e.g. the base revision) on the same fixture.
+        body: fs.readFileSync(file === 'app.js' && process.env.CONSOLE_APP_JS || path.join(WEB, file), 'utf8') });
     }
     requests.push(`${request.method()} ${p}`);
     let data = await api(p, request, url);
     if (data === undefined) data = defaults(p);
     // A fixture's events are few: the page reads them as a window with none left out.
     if (url.searchParams.has('steps') && Array.isArray(data)) data = wholeStepWindow(data);
-    return data?.[REPLY] ? route.fulfill({ status: data.status, json: data.json }) : route.fulfill({ json: data });
+    return data?.[REPLY] ? route.fulfill({ status: data.status, json: data.json, ...(data.headers ? { headers: { 'content-type': 'application/json', ...data.headers } } : {}) }) : route.fulfill({ json: data });
   });
   return { requests, sockets };
 }

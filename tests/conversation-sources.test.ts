@@ -74,7 +74,7 @@ describe('checking a conversation to fork from', () => {
       () => new Response(fixture('gemini-share-unavailable.txt')), /deleted or unshared/],
     ['a Claude share claude.ai refuses', 'https://claude.ai/share/e510a898-8e59-4423-b613-12c7c5ac37a5',
       () => new Response('<title>Just a moment...</title>', { status: 403, headers: { 'content-type': 'text/html' } }),
-      /claude\.ai refused to send this share to tavya \(HTTP 403\)\. Open https:\/\/claude\.ai\/api\/chat_snapshots\//],
+      /claude\.ai refused to send this share to tavya\. Open https:\/\/claude\.ai\/api\/chat_snapshots\//],
     ['a deleted ChatGPT share', 'https://chatgpt.com/share/gone', () => new Response('', { status: 404 }), /Share link not found/],
     ['a link to something else', 'https://example.com/share/x', () => new Response(''), /Use a public HTTPS share link of ChatGPT, Claude/],
   ])('says what to do with %s, keeping nothing', async (_name, link, answer, error) => {

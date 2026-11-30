@@ -18,7 +18,7 @@ import { AsyncInterval } from '../util/async-interval.js';
 import * as __asyncCollections from '../util/async-collections.js';
 import { GatewayMetrics, type MemorySource } from './metrics.js';
 import { MIME, ARTIFACT_MIME } from '../store/artifact-mime.js';
-import { assetExists, MATHJAX_SCRIPT_SOURCE, serveStaticAsset, staticAssetRevision, unpublishedAsset } from './static-assets.js';
+import { assetExists, MATHJAX_SCRIPT_SOURCE, serveStaticAsset, staticAssetRevision, unpublishedAsset, versionedAssets } from './static-assets.js';
 import { announceChangedPages, indexNowKeyFile } from './indexnow.js';
 import { DesktopReleases, serveDesktopDownload } from './desktop-downloads.js';
 import { LANDING_TAGLINE, llmsFullText, llmsPageList, markdownSource, policySlugOf, publicBody, publicEntries, publicHead, publicPath, resolvePublicRoute, robotsTxt, sitemapXml, type PublicPageContext, type PublicRoute } from './public-pages.js';
@@ -2032,6 +2032,10 @@ export class Gateway {
   }
 
   private async handle(req: http.IncomingMessage, res: http.ServerResponse) {
+    // A URL parser reads `//x/api/login` (or with backslashes) as host `x` and
+    // path `/api/login`; the edge's matchers read another path, so it passed
+    // their limits. The edge refuses these too (deploy/Caddyfile).
+    if (/^[/\\]{2}/.test(req.url ?? '/')) return void res.writeHead(400).end('bad request');
     const receivedAt = req.method === 'POST' && (await this.cachedTimingEnabled()) ? { monoMs: performance.now(), wallMs: Date.now() } : undefined;
     const url = new URL(req.url ?? '/', 'http://localhost');
     const p = url.pathname;
@@ -2083,8 +2087,16 @@ export class Gateway {
     }
     // The remote MCP server's own `/api` calls were counted as its `/mcp` request.
     const loopback = req.headers['x-karmax-loopback'] === this.loopbackSecret;
-    if (this.deps.hosted && !loopback && !p.startsWith('/api/health/') && !this.requestLimits.allow(this.clientAddress(req), p))
-      return this.json(res, 429, { error: 'too many requests; try again later' });
+    const exceeded = this.deps.hosted && !loopback && !p.startsWith('/api/health/')
+      ? this.requestLimits.exceeded(this.clientAddress(req), p, Date.now(), req.method) : undefined;
+    if (exceeded) {
+      // As the edge answers (deploy/Caddyfile, karmax_limited).
+      res.setHeader('retry-after', String(exceeded.retryAfter));
+      return this.json(res, 429, exceeded.zone === 'signup' ? { error: 'Too many new accounts from this network' }
+        : exceeded.zone === 'auth' ? { error: 'Too many sign-in attempts from this network' }
+          : exceeded.zone === 'static' ? { error: 'Too many files requested from this network' }
+            : { error: 'Too many requests from this network', code: 'network_limit' });
+    }
     if (await this.oauthRoutes.handlePublic(req, res, url)) return;
     // Verified links for the phone apps (src/platform/app-links.ts): JSON at these exact paths, never a redirect.
     if ((p === ASSET_LINKS_PATH || p === APPLE_APP_SITE_ASSOCIATION_PATH) && (req.method === 'GET' || req.method === 'HEAD')) {
@@ -9503,8 +9515,12 @@ export class Gateway {
         const organizationId = requestedScope.organizationId ?? authRecord.organizationId;
         if (!organizationId) return this.json(res, 400, { error: 'organizationId is required: the organization whose credit pays' });
         const transcription = await import('../agent/transcription.js');
-        if (!(this.transcriptionAdmission ??= new transcription.TranscriptionAdmission()).admit(actorPrincipal(callerIdentity.actor)))
-          return this.json(res, 429, { error: 'Too much dictation at once; try again in a minute.' });
+        const dictation = this.transcriptionAdmission ??= new transcription.TranscriptionAdmission();
+        const speaker = actorPrincipal(callerIdentity.actor);
+        if (!dictation.admit(speaker)) {
+          res.setHeader('retry-after', String(dictation.retryAfter(speaker)));
+          return this.json(res, 429, { error: 'Too much dictation at once' });
+        }
         const { GenerationRequestError, GenerationUnavailable } = await import('../agent/generation.js');
         const { ComputeCreditExhausted } = await import('../world/managed-compute.js');
         let audio: Buffer;
@@ -11088,7 +11104,7 @@ export class Gateway {
         transform: async (data) => {
           // Replacer functions: a price ("$19") is not a replacement pattern.
           const description = escapeHtml(page?.description ?? `Do anything with agents. ${site} gives each task its own agent and computer, with your accounts and card; you approve. Use your Claude or ChatGPT plan.`);
-          let html = data.toString('utf8')
+          let html = versionedAssets(this.deps.staticDir, data.toString('utf8'))
             .replace(/(<meta name="description" content=")[^"]*(" \/>)/, (_, open: string, close: string) => `${open}${description}${close}`)
             .replace(/(<meta name="apple-mobile-web-app-title" content=")[^"]*(" \/>)/, (_, open: string, close: string) => `${open}${siteName}${close}`)
             .replace(/<title>[^<]*<\/title>/, () => `<title>${escapeHtml(page?.title ?? site)}</title>`);
@@ -11119,7 +11135,7 @@ export class Gateway {
     };
     try {
       await serveStaticAsset(req, res, file, shell?.transform ?? (name === 'llms.txt' ? brandLlms : undefined),
-        shell ? { status: shell.status, headers: shell.headers } : undefined);
+        { ...(shell ? { status: shell.status, headers: shell.headers } : {}), root: this.deps.staticDir });
     } catch {
       if (!res.headersSent) res.writeHead(404).end('not found');
     }

@@ -713,6 +713,7 @@
   "tests/split-main.test.ts": 16.8,
   "tests/stage-transitions.test.ts": 4.3,
   "tests/static-assets.test.ts": 0.1,
+  "tests/static-caching.browser.test.ts": 1.9,
   "tests/static-serving.test.ts": 0.1,
   "tests/step-window.test.ts": 2.5,
   "tests/storage-locations.test.ts": 13.9,

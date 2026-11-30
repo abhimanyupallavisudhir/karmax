@@ -81,7 +81,7 @@ export class Api {
     }
     // Only the server saying no ends the sign-in; an outage or a rate limit keeps it for the next try.
     if (response.status !== 400 && response.status !== 401)
-      throw new CliError(`could not renew your sign-in to ${this.server} (HTTP ${response.status}); try again shortly`);
+      throw new CliError(`could not renew your sign-in to ${this.server}: ${statusWords(response.status, response.headers)}`);
     if (!this.fromEnvironment) this.credentials.remove(this.server);
     const reason = typeof body.error_description === 'string' ? body.error_description : 'it expired';
     throw new CliError(`signed out of ${this.server}: ${reason}; run \`tavya login\``, EXIT.auth);
@@ -100,7 +100,7 @@ export class Api {
     const text = await response.text();
     let parsed: unknown = undefined;
     try { parsed = text ? JSON.parse(text) : undefined; } catch { parsed = text; }
-    if (!response.ok) throw errorFrom(response.status, parsed);
+    if (!response.ok) throw errorFrom(response.status, parsed, response.headers);
     return parsed as T;
   }
 
@@ -115,7 +115,14 @@ export class Api {
     const headers: Record<string, string> = { authorization: `Bearer ${token}`, accept: 'application/json', 'user-agent': USER_AGENT };
     if (body !== undefined) headers['content-type'] = 'application/json';
     try {
-      return { response: await fetch(new URL(path, this.server), { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) }), credential };
+      // A limit refuses before anything is done, so any request may go again once it lifts.
+      for (let attempt = 0; ; attempt++) {
+        const response = await fetch(new URL(path, this.server), { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+        const seconds = response.status === 429 ? retryAfterSeconds(response.headers) : undefined;
+        if (!seconds || seconds > MAX_LIMIT_WAIT_S || attempt >= 3) return { response, credential };
+        await response.body?.cancel().catch(() => undefined);
+        await new Promise((resolve) => setTimeout(resolve, seconds * 1000 + Math.random() * 500));
+      }
     } catch (error) {
       throw new CliError(`cannot reach ${this.server}: ${(error as Error & { cause?: Error }).cause?.message ?? (error as Error).message}`);
     }
@@ -140,12 +147,35 @@ async function httpError(response: Response): Promise<HttpError> {
   const text = await response.text().catch(() => '');
   let parsed: unknown = text;
   try { parsed = JSON.parse(text); } catch { /* plain text */ }
-  return errorFrom(response.status, parsed);
+  return errorFrom(response.status, parsed, response.headers);
 }
 
-function errorFrom(status: number, body: unknown): HttpError {
+/** The longest a command waits for a limit by itself; beyond, it says when to try again. */
+const MAX_LIMIT_WAIT_S = 60;
+
+export function retryAfterSeconds(headers: Headers): number | undefined {
+  const value = headers.get('retry-after') ?? '';
+  const seconds = /^\d+$/.test(value) ? Number(value) : Math.ceil((Date.parse(value) - Date.now()) / 1000);
+  return seconds > 0 ? seconds : undefined;
+}
+
+/** What a status means for the person, when the server said nothing more. */
+export function statusWords(status: number, headers: Headers, said?: string): string {
+  if (status === 429) {
+    const seconds = retryAfterSeconds(headers);
+    if (said && !seconds) return said;
+    const wait = !seconds ? 'a minute' : seconds < 90 ? `${seconds} seconds` : `${Math.ceil(seconds / 60)} minutes`;
+    return `${(said ?? 'Too many requests from this network').replace(/[.;]$/, '')}. Try again in ${wait}.`;
+  }
+  if (said) return said;
+  if (status >= 500) return 'the server is busy or restarting; try again in a moment';
+  return status === 404 ? 'not found, or you cannot see it' : status === 403 ? 'you do not have permission to do that' : 'the server refused the request';
+}
+
+function errorFrom(status: number, body: unknown, headers = new Headers()): HttpError {
   const record = body && typeof body === 'object' ? body as Record<string, unknown> : {};
-  const message = typeof record.error === 'string' ? record.error : typeof body === 'string' && body ? body.slice(0, 300) : `HTTP ${status}`;
+  const said = typeof record.error === 'string' ? record.error : typeof body === 'string' && body && !/^\s*</.test(body) ? body.slice(0, 300) : undefined;
+  const message = statusWords(status, headers, said);
   return new HttpError(status, status === 401 ? `${message}; run \`tavya login\``
     : status === 426 ? `${message}\nUpdate: ${updateCommand()}` : message, record);
 }
