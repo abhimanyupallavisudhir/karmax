@@ -1589,8 +1589,10 @@ export interface Message {
    * while the same output is also kept as an `AgentActivity` for the live UI.
    * Linking the two lets presentation de-duplicate by identity instead of
    * comparing prose (which is brittle across line-ending/format normalization).
+   * `parts`: every item a reply made of several joins (its closing text around
+   * open_pr or pause, src/agent/turn-answer.ts), `id` being the last.
    */
-  sourceActivity?: { turnId: string; id: string; attempt: number };
+  sourceActivity?: { turnId: string; id: string; attempt: number; parts?: string[] };
   /**
    * Who said it, in one shared multi-agent conversation (software-dev ≥1.27).
    * Agent messages carry the participant key (`do`, `responder`, `confirm`,
@@ -1640,6 +1642,8 @@ export interface AgentActivity {
   title: string;
   /** Optional bounded detail (command output, tool arguments/result, progress). */
   detail?: string;
+  /** A sub-agent the harness runs did it, not the task's agent: never part of its answer. */
+  bySubagent?: true;
 }
 
 /**

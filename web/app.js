@@ -15204,13 +15204,24 @@ function conversationEntries(t, events = S.taskEvents, steps = S.taskSteps) {
   // The provider item a transcript reply stands for is the turn's final answer
   // (what the agent said when its turn ended), not narration on the way.
   const answer = (entry) => { if (entry) entry.answer = true; return false; };
+  const inTranscript = new Set(); // provider items shown as their transcript copy
   const messages = (t.messages || [])
     .filter((message) => {
       if (message.role !== 'agent') return true;
       const source = message.sourceActivity;
       if (source) {
         const ref = `${source.turnId}/${source.id}/${source.attempt}`;
-        if (providerActivityRefs.has(ref)) return answer(activities.get(ref));
+        if (providerActivityRefs.has(ref)) {
+          // A reply joining its closing text around open_pr or pause: each part is the answer.
+          const parts = (source.parts || []).map((part) => `${source.turnId}/${part}/${source.attempt}`);
+          // Some may be among the steps not read yet: then its transcript copy, which has them all.
+          if (parts.some((part) => !providerActivityRefs.has(part))) {
+            for (const part of [...parts, ref]) inTranscript.add(part);
+            return true;
+          }
+          for (const part of parts) answer(activities.get(part));
+          return answer(activities.get(ref));
+        }
         // A provider may replace the final item id while completing a streamed
         // message. Keep the identity check primary, then fall back only inside
         // that same turn/attempt so a genuinely repeated reply in another turn
@@ -15276,7 +15287,8 @@ function conversationEntries(t, events = S.taskEvents, steps = S.taskSteps) {
       sortTs: first ? first.sortTs : turn.startedAt, order: first ? first.order - 0.5 : Number.MAX_SAFE_INTEGER,
       sourceKey: `earlier-steps:${turn.turn}`, conversationRole: t.role };
   });
-  let combined = [...messages, ...posted.values(), ...visibleActivities, ...unread, ...requests.values()];
+  let combined = [...messages, ...posted.values(), ...visibleActivities.filter((entry) => !inTranscript.has(entry.activityRef)),
+    ...unread, ...requests.values()];
   combined.sort((a, b) => (Number(a.sortTs || 0) - Number(b.sortTs || 0)) || (Number(a.order || 0) - Number(b.order || 0)));
   // A page that has not read the earlier messages (`from`) shows nothing from
   // before the first it has: the rest comes with them.
