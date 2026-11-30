@@ -37,3 +37,19 @@ export function ownerAuthority(caps: Capability[], power: OwnerPower, ownerProje
   return !!ownerProjectId && (callerProjectId === undefined || ownerProjectId === callerProjectId)
     && allows(caps, PROJECT_OWNER_CAPABILITY);
 }
+
+/**
+ * Whether a person may still approve requests for a credential from a task of
+ * `projectId`: what resolving one takes (the gateway's `ownerRefusal`), held
+ * now. A credential allowed "for this task" holds while its person could allow
+ * it again (vault-items.ts `connectVaultApprovers`).
+ */
+export function credentialApproverCheck(authorization: {
+  capabilities(principalId: string, projectId?: string, organizationId?: string): Promise<Capability[]>;
+}) {
+  return async (userId: string, { organizationId, projectId, ownerProjectId }:
+    { organizationId: string; projectId?: string; ownerProjectId?: string }): Promise<boolean> => {
+    const where = ownerProjectId ?? projectId;
+    return ownerAuthority(await authorization.capabilities(`user:${userId}`, where, organizationId), 'reveal', ownerProjectId, where);
+  };
+}
