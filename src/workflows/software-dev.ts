@@ -2635,11 +2635,12 @@ async function softwareDevImpl(
             outOfDisk = true;
             break;
           }
-          // A Do session the provider rejects as larger than the model's context
+          // A Do session the provider refuses (larger than the model's context or
+          // than it accepts, or holding content it cannot read: isUnsendableSession)
           // fails the same way on every retry and follow-up (legibench3#18). Run
           // the stage once more on a fresh session, which rebuilds its context from
           // the task's transcript and a fork's source, as after a login change. If
-          // that overflows too, only a person can narrow the work: no Resolve turn.
+          // that is refused too, only a person can narrow the work: no Resolve turn.
           if (failureHasType(err, 'agent-context') && stageName === 'do'
             && patched('software-dev-context-overflow-fresh-session-v1')) {
             if (!freshContext && session) {
@@ -2652,7 +2653,7 @@ async function softwareDevImpl(
               continue;
             }
             cause = 'task';
-            lastError = `${describeError(err)} — the conversation is too large for the model even in a fresh session; send a narrower follow-up or start a new task`;
+            lastError = `${describeError(err)} — the model's provider refuses this conversation even in a fresh session; send a narrower follow-up or start a new task`;
             error = lastError;
             break;
           }
