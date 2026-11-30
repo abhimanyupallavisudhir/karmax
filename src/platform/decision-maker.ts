@@ -79,3 +79,26 @@ export async function decidedText(store: Pick<Store, 'getTask' | 'userDisplayNam
   const maker = await decisionMaker(store, request.resolution?.by ?? request.withdrawn?.by);
   return `${request.status}${maker ? ` by ${maker.label}` : ''}`;
 }
+
+/**
+ * Who may decide something, in words, for a refusal or a "Waiting on …" line:
+ * "Ada Owner", "Ada Owner or Grace Admin", "Ada Owner, Grace Admin or 3 others".
+ * Principals as decisions record them (`user:`, `avatar:`, `task:` or
+ * `task-agent:`); people first, in the order given. Undefined when nobody can.
+ *
+ * Routing decides who is told of a request; this names who may decide it,
+ * whoever was told (task #1093).
+ */
+export async function decidersText(store: Pick<Store, 'getTask' | 'userDisplayName' | 'getAvatar'>,
+  principals: string[], { max = 3 }: { max?: number } = {}): Promise<string | undefined> {
+  const unique = [...new Set(principals)];
+  const people = unique.filter((principal) => principal.startsWith('user:'));
+  const ordered = [...people, ...unique.filter((principal) => !principal.startsWith('user:'))];
+  if (!ordered.length) return undefined;
+  const shown = ordered.length > max + 1 ? ordered.slice(0, max) : ordered;
+  const labels = [...new Set((await Promise.all(shown.map(async (principal) => (await decisionMaker(store, principal))?.label)))
+    .filter((label): label is string => !!label))];
+  const rest = ordered.length - shown.length;
+  if (rest) labels.push(`${rest} others`);
+  return labels.length <= 1 ? labels[0] : `${labels.slice(0, -1).join(', ')} or ${labels.at(-1)}`;
+}

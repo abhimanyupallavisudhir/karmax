@@ -8425,7 +8425,7 @@ function rowAskHtml(t) {
   const pending = (list) => (list || []).filter((request) => request.status === 'pending' && !request.dismissed && !rowAnswered.has(request.id));
   const itemLabel = (id) => loaded.items.find((item) => item.id === id)?.label || 'a saved credential';
   const decisions = [
-    ...pending(loaded.credential).map((request) => {
+    ...pending(loaded.credential).filter(mayApproveRequest).map((request) => {
       const item = loaded.items.find((candidate) => candidate.id === request.itemId);
       const question = request.kind === 'reset' ? `“${itemLabel(request.itemId)}” didn’t work`
         : request.mode === 'reveal' ? `Show “${itemLabel(request.itemId)}” to the agent?` : `Use “${itemLabel(request.itemId)}” without seeing it?`;
@@ -8445,10 +8445,11 @@ function rowAskHtml(t) {
       <span class="row-ask-actions">${reusable.length ? `<button type="button" class="btn sm primary" data-connection-action="allow" data-use-connection="${esc(reusable[0].id)}" title="Use your connected ${esc(connectionAccountNames(reusable)[0])} account">Allow</button>` : ''}<button type="button" class="btn sm${reusable.length ? '' : ' primary'}" data-connection-action="connect"${reusable.length ? ' title="Sign in with another account"' : ''}>${reusable.length ? 'Other account' : 'Connect'}</button></span>
       <span data-connection-result hidden></span></div>`;
     }),
-    ...pending(loaded.permission).map((request) => `<div class="row-decision" data-preq="${esc(request.id)}">
+    // Anyone who may decide answers here, routed or not (task #1093).
+    ...pending(loaded.permission).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-preq="${esc(request.id)}">
       ${permissionAskHtml(request, 'row-ask-q')}
       <span class="row-ask-actions"><button type="button" class="btn sm primary" data-preq-act="approve">Allow</button><button type="button" class="btn sm" data-preq-act="deny">Deny</button></span></div>`),
-    ...pending(loaded.authorization).filter((request) => request.recipients?.includes(signedIn)).map((request) => `<div class="row-decision" data-areq="${esc(request.id)}">
+    ...pending(loaded.authorization).filter((request) => request.mayApprove ?? request.recipients?.includes(signedIn)).map((request) => `<div class="row-decision" data-areq="${esc(request.id)}">
       <span class="row-ask-q">Give this task ${esc(authorizationSummary(request.authorization, S.projects.filter((project) => project.organizationId === request.organizationId)))}?</span>
       <span class="row-ask-actions"><button type="button" class="btn sm primary" data-areq-act="approve">Allow</button><button type="button" class="btn sm" data-areq-act="deny">Deny</button></span></div>`),
     ...pending(loaded.repository).filter((request) => request.recipients?.includes(signedIn)).map((request) => `<div class="row-decision" data-raccess="${esc(request.id)}">
@@ -26619,11 +26620,13 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
             : item?.type === 'passkey' ? '' : `<div class="approval-request-warn caution">The agent never sees it, but a misbehaving agent could still misuse it, e.g. on a malicious site.</div>`}
         </div>
         <div class="approval-request-actions">
-          ${request.itemId ? '' : `<a class="vreq-add" data-spa href="${globalRoute('organization')}#settings-payments" data-domain="${esc(request.domain || '')}" data-name="${esc(request.name || '')}" title="Add it in Settings → Passwords &amp; payments">Add to vault</a>
+          ${request.itemId || !mayApproveRequest(request) ? '' : `<a class="vreq-add" data-spa href="${globalRoute('organization')}#settings-payments" data-domain="${esc(request.domain || '')}" data-name="${esc(request.name || '')}" title="Add it in Settings → Passwords &amp; payments">Add to vault</a>
           <button type="button" class="btn sm vreq-pick" aria-haspopup="dialog"><span>Vault credentials</span><span class="tf-vault-count">${bound ? esc(bound.label) : 'Choose…'}</span></button>`}
-          ${choices.map(([act, label, tip, cls]) => `<button class="btn sm${cls ? ` ${cls}` : ''}" data-vreq-act="${act}" title="${esc(tip)}" ${unbound && act !== 'deny' ? 'disabled' : ''}>${label}</button>`).join('')}
-          ${request.dismissed ? '' : ignoreRequestButton('data-vreq-act')}
-          ${policyTip(choices.map(([, label, tip]) => `${label}: ${tip}`).join('\n'))}
+          ${choices.filter(([act]) => act === 'deny' ? mayDenyRequest(request) : mayApproveRequest(request))
+            .map(([act, label, tip, cls]) => `<button class="btn sm${cls ? ` ${cls}` : ''}" data-vreq-act="${act}" title="${esc(tip)}" ${unbound && act !== 'deny' ? 'disabled' : ''}>${label}</button>`).join('')}
+          ${mayApproveRequest(request) ? '' : waitingOnHtml(request)}
+          ${request.dismissed || !mayDenyRequest(request) ? '' : ignoreRequestButton('data-vreq-act')}
+          ${mayApproveRequest(request) ? policyTip(choices.map(([, label, tip]) => `${label}: ${tip}`).join('\n')) : ''}
         </div>
       </div>`;
     }).join('')
@@ -26652,6 +26655,15 @@ function permissionAskHtml(request, className) {
   return `<span class="${className}"${ask.detail ? ` title="${esc(ask.detail)}"` : ''}>${esc(ask.question || 'Allow this permission request?')}</span>`;
 }
 
+// Who may answer a request, as its GET route says for the reader (task #1093):
+// anyone whose authority covers it, routed or not. A reader who may not sees
+// whom it waits on instead of buttons that would be refused.
+function mayApproveRequest(request) { return request.mayApprove !== false; }
+function mayDenyRequest(request) { return request.mayDeny !== false; }
+function waitingOnHtml(request) {
+  return request.waitingOn ? `<span class="task-sub" title="Only they can decide this">Waiting on ${esc(request.waitingOn)}</span>` : '';
+}
+
 function permissionRequestRows(requests, { historyLimit = 20, inTask = false } = {}) {
   const pending = requests.filter((request) => request.status === 'pending');
   const recent = requests.filter((request) => request.status !== 'pending').slice(-historyLimit).reverse();
@@ -26668,9 +26680,9 @@ function permissionRequestRows(requests, { historyLimit = 20, inTask = false } =
       }).join(', ')}.</div>
     </div>
     <div class="approval-request-actions">
-      <button class="btn sm primary" data-preq-act="approve" title="Only this task’s agent gets it">Allow</button>
-      <button class="btn sm" data-preq-act="deny">Deny</button>
-      ${request.dismissed ? '' : ignoreRequestButton('data-preq-act')}
+      ${mayApproveRequest(request) ? '<button class="btn sm primary" data-preq-act="approve" title="Only this task’s agent gets it">Allow</button>' : waitingOnHtml(request)}
+      ${mayDenyRequest(request) ? '<button class="btn sm" data-preq-act="deny">Deny</button>' : ''}
+      ${request.dismissed || !mayDenyRequest(request) ? '' : ignoreRequestButton('data-preq-act')}
     </div>
   </div>`).join('');
   const history = recent.length
@@ -26713,7 +26725,7 @@ function approvalBannerHtml(requests, items = []) {
     const missing = (request.missingCapabilities || []).filter((cap) => !cap.startsWith('use-credential:'));
     const credentials = requestedCredentialIds(request).map((id) => items.find((item) => item.id === id)?.label || 'a vault credential');
     const projects = S.projects.filter((project) => project.organizationId === request.organizationId);
-    const canResolve = signedInUserId && request.recipients.includes(signedInUserId);
+    const canResolve = request.mayApprove ?? (signedInUserId && request.recipients.includes(signedInUserId));
     return `<div class="tf-approval-row" data-areq="${esc(request.id)}">
       <span class="tf-ready-mark" aria-hidden="true">!</span>
       <div class="tf-approval-main">
@@ -26726,7 +26738,7 @@ function approvalBannerHtml(requests, items = []) {
       <div class="tf-approval-actions">${canResolve
         ? `<button type="button" class="btn sm primary" data-areq-act="approve" title="Grant it and run the task">Approve</button>
           <button type="button" class="btn sm" data-areq-act="deny" title="Keep it a draft">Deny</button>`
-        : `<span class="task-sub">Waiting for ${request.audience.map(esc).join(', ')}</span>`}</div>
+        : `${mayDenyRequest(request) && request.mayDeny ? '<button type="button" class="btn sm" data-areq-act="deny" title="Keep it a draft">Deny</button>' : ''}<span class="task-sub">Waiting on ${esc(request.waitingOn || request.audience.join(', '))}</span>`}</div>
     </div>`;
   }).join('');
 }
@@ -26736,7 +26748,8 @@ function authorizationRequestRows(requests, { historyLimit = 20 } = {}) {
   const pending = requests.filter((request) => request.status === 'pending');
   const recent = requests.filter((request) => request.status !== 'pending').slice(-historyLimit).reverse();
   const pendingHtml = pending.map((request) => {
-    const canResolve = signedInUserId && request.recipients.includes(signedInUserId);
+    const canResolve = request.mayApprove ?? (signedInUserId && request.recipients.includes(signedInUserId));
+    const canDeny = request.mayDeny ?? canResolve;
     return `<div class="approval-request${request.dismissed ? ' approval-request-dismissed' : ''}" data-areq="${esc(request.id)}">
     <div class="approval-request-main">
       <div class="approval-request-title">Give this task more access?
@@ -26751,9 +26764,9 @@ function authorizationRequestRows(requests, { historyLimit = 20 } = {}) {
       }).join(', ')}. Only this ${esc(request.target.kind)} gets it, not whoever asked.</div>
     </div>
     <div class="approval-request-actions">
-      ${canResolve ? '<button class="btn sm primary" data-areq-act="approve" title="Give this task the access shown">Allow</button><button class="btn sm" data-areq-act="deny">Deny</button>'
-        : '<span class="task-sub">Awaiting a routed approver</span>'}
-      ${canResolve && !request.dismissed ? ignoreRequestButton('data-areq-act') : ''}
+      ${canResolve ? '<button class="btn sm primary" data-areq-act="approve" title="Give this task the access shown">Allow</button>' : waitingOnHtml(request)}
+      ${canDeny ? '<button class="btn sm" data-areq-act="deny">Deny</button>' : ''}
+      ${canDeny && !request.dismissed ? ignoreRequestButton('data-areq-act') : ''}
     </div>
   </div>`;
   }).join('');
@@ -26954,6 +26967,7 @@ function connectionRows(connections, inTask = false) {
       </div><div class="approval-request-actions">
         ${reusable.length > 1 ? `<select class="connection-account" data-connection-account aria-label="Account" title="Your connected accounts, newest first">${reusable.map((account, i) => `<option value="${esc(account.id)}">${esc(accountNames[i])}</option>`).join('')}</select>` : ''}
         ${reusable.length ? `<button type="button" class="btn sm primary" data-connection-action="allow" data-use-connection="${esc(reusable[0].id)}" title="Use your connected account — no new sign-in">Allow</button>` : ''}
+        ${!canConnect && open && c.waitingOn ? waitingOnHtml(c) : ''}
         ${canConnect && ['requested', 'connecting', 'expired', 'disconnected'].includes(c.status) ? `<button type="button" class="btn sm${c.status === 'requested' && c.reusable?.length ? '' : ' primary'}" data-connection-action="connect">${c.status === 'expired' || c.reconnects ? 'Reconnect' : c.status === 'requested' && c.reusable?.length ? 'Other account' : `Connect${inTask ? ' for this task' : ''}`}</button>` : ''}
         ${mine && c.status === 'connecting' ? '<button type="button" class="btn sm" data-connection-action="restart">Start again</button>' : ''}
         ${mine && !c.grantedConnectionId && ['active', 'connecting'].includes(c.status) ? '<button type="button" class="btn sm" data-connection-action="refresh">Check status</button>' : ''}

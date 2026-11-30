@@ -112,7 +112,8 @@ describe('initial authorization delegation requests', () => {
       authorization: f.requested, capabilities: [], missingCapabilities: [], audience: ['user:approver'],
       recipients: ['approver'], reason: 'More access', requestedBy: 'user:requester' }));
     await expect(f.api.resolveAuthorizationRequest((await f.tokenFor('limited')), { organizationId: 'org_personal',
-      requestId: request.id, action: 'dismiss' })).rejects.toThrow(/not routed/);
+      // Neither told of it nor able to grant it (task #1093): not theirs to ignore.
+      requestId: request.id, action: 'dismiss' })).rejects.toThrow(/You cannot decide this: it needs maintainer authorization/);
     await expect(f.api.resolveAuthorizationRequest((await f.tokenFor('approver')), { organizationId: 'org_personal',
       requestId: request.id, action: 'dismiss' })).resolves.toMatchObject({ status: 'pending', dismissed: { by: 'user:approver' } });
     expect((await f.store.getTask(task.id))?.params).toEqual({ draft: true, prompt: 'work' });

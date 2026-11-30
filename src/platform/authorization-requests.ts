@@ -23,6 +23,8 @@ export interface AuthorizationRequest {
   capabilities: Capability[];
   missingCapabilities: Capability[];
   audience: string[];
+  /** Whom it was told to. Who may decide is whoever could grant it all
+   * (KarmaxApi.assertMayDecideAuthorization, task #1093). */
   recipients: string[];
   avatarRecipients?: string[];
   reason: string;
@@ -34,6 +36,11 @@ export interface AuthorizationRequest {
   /** Settled without a decision: someone ran the task with authority they chose. */
   withdrawn?: { by: string; at: number; reason: string };
   createdAt: number;
+  /** Whether the reader may approve or deny it now, else whom it waits on in
+   * words (KarmaxApi.authorizationDecisionView); projected, never persisted. */
+  mayApprove?: boolean;
+  mayDeny?: boolean;
+  waitingOn?: string;
 }
 
 const key = (organizationId: string) => `authorization:requests:${organizationId}`;

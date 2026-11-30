@@ -626,7 +626,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
       description:
         'Request exact capabilities and/or additional projectIds for this task. Project expansion retains existing projects and applies the task authorization in added projects. The request appears in the task Approval Requests tab ' +
         'and is routed to the selected tasks, people, teams, or Avatārs. ' + PERMISSION_ROUTING +
-        'Only a selected principal that already holds the requested capabilities and can grant the full task authorization across the expanded scope can approve; approval resumes the task ' +
+        'Routing decides who is told: anyone who holds the requested capabilities across the expanded scope may approve it, told or not; approval resumes the task ' +
         'with a newly scoped token. Do not request wildcards. Approval requests are high urgency by default; ' +
         'pass urgency to raise or lower how loudly the human is alerted. ' + REQUEST_FOR_TASK,
       inputSchema: {

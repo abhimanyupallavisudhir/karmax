@@ -120,8 +120,11 @@ async function vaultGateway() {
   const worlds = new WorldRegistry();
   const broker = new CredentialBroker(new Vault(path.join(dir, 'vault')));
   const client = { workflow: { getHandle: () => ({}) } } as any;
-  const api = new KarmaxApi({ store, tokens, client, worlds, broker, taskQueue: 'test' } as any);
   const authorization = await AuthorizationService.create(store);
+  // The owner, a Super-administrator: whom a vault refusal names (task #1093).
+  await authorization.bootstrapOrganizationOwner('system:test', 'owner', organization.id);
+  store.connectUserNames(() => [{ id: 'owner', name: 'Olga Owner' }]);
+  const api = new KarmaxApi({ store, tokens, client, worlds, broker, authorization, taskQueue: 'test' } as any);
   const gateway = await Gateway.create({ authorization, api, store, tokens, client, worlds, broker,
     taskQueue: 'test', staticDir: 'web', bus: new KarmaxBus(), contributions: new ContributionRegistry(),
     overlays: new Overlays(), agentInfo: { provider: 'mock', reason: 'super-administrator test' } } as any);
@@ -179,9 +182,19 @@ describe('vault read access needs Super-administrator', () => {
 
     // Approving a credential request grants access, so it needs the same authority.
     const request = await vault.request({ taskId: admin.task.id, caps: [], itemId: login.id, mode: 'use', why: 'log in' });
+    // The page shows an Administrator whom it waits on, not buttons it then refuses (task #1093)…
+    const listed = (await (await admin.call(`/api/vault/requests?taskId=${admin.task.id}`)).json() as any[])
+      .find((candidate) => candidate.id === request.requestId);
+    expect(listed).toMatchObject({ mayApprove: false, mayDeny: true, waitingOn: 'Olga Owner' });
+    const forSuper = (await (await superadmin.call(`/api/vault/requests?taskId=${admin.task.id}`)).json() as any[])
+      .find((candidate) => candidate.id === request.requestId);
+    expect(forSuper).toMatchObject({ mayApprove: true, mayDeny: true });
+    // …and the refusal names who can.
     const approve = await admin.call(`/api/vault/requests/${request.requestId}/resolve`, { action: 'once' });
     expect(approve.status).toBe(403);
-    expect((await approve.json() as any).error).toContain('credential:reveal');
+    const approveRefusal = (await approve.json() as any).error as string;
+    expect(approveRefusal).toMatch(/^Only Olga Owner can approve use of “Bank”\. /);
+    expect(approveRefusal).toContain('credential:reveal');
     expect((await vault.access([], admin.task.id, login, 'use')).status).not.toBe('granted');
     const deny = await admin.call(`/api/vault/requests/${request.requestId}/resolve`, { action: 'deny' });
     expect(deny.status).toBe(200);

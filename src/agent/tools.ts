@@ -985,8 +985,8 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     name: 'request_permission',
     description:
       `Request exact ${BRAND} capabilities and/or additional projectIds for this task. Project expansion retains existing projects and applies the task authorization in added projects. The request appears in Approval Requests and is routed ` +
-      'to the selected tasks, people, teams, or Avatārs. ' + PERMISSION_ROUTING + 'Only a selected principal that already ' +
-      'holds the requested capabilities and can grant the full task authorization across the expanded scope can approve. Do not request wildcards. An approval or denial resumes the task. '
+      'to the selected tasks, people, teams, or Avatārs. ' + PERMISSION_ROUTING + 'Routing decides who is told: anyone who ' +
+      'holds the requested capabilities across the expanded scope may approve it, told or not. Do not request wildcards. An approval or denial resumes the task. '
       + REQUEST_FOR_TASK,
     parameters: {
       type: 'object',

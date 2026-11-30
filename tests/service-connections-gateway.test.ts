@@ -233,7 +233,19 @@ describe('connection gateway flow', () => {
     expect(pending.detail).toMatch(/sign in again/);
     const rows = await (await request(`/api/connections?taskId=${taskId}&organizationId=${org}`)).json() as any[];
     expect(rows.find(row => row.id === pending.connection.id)?.reusable).toBeUndefined();
-    expect((await request(`/api/connections/connect?organizationId=${org}`, { user: 'bob', method: 'POST', body: { id: pending.connection.id } })).status).toBe(403);
+    // Owner-based (task #1093): only its owner signs in again, and anyone else is told who that is.
+    store.connectUserNames(() => [{ id: 'alice', name: 'Alice Owner' }, { id: 'bob', name: 'Bob Admin' }]);
+    const refused = await request(`/api/connections/connect?organizationId=${org}`, { user: 'bob', method: 'POST', body: { id: pending.connection.id } });
+    expect(refused.status).toBe(403);
+    expect(((await refused.json()) as any).error).toBe('Only Alice Owner can sign in again to their gmail account.');
+    const forBob = await (await request(`/api/connections?taskId=${taskId}&organizationId=${org}`, { user: 'bob' })).json() as any[];
+    expect(forBob.find(row => row.id === pending.connection.id)).toMatchObject({ canManage: false, waitingOn: 'Alice Owner' });
+    const forAlice = await (await request(`/api/connections?taskId=${taskId}&organizationId=${org}`)).json() as any[];
+    expect(forAlice.find(row => row.id === pending.connection.id)).toMatchObject({ canManage: true });
+    expect(forAlice.find(row => row.id === pending.connection.id).waitingOn).toBeUndefined();
+    const refresh = await request(`/api/connections/${pending.connection.id}/refresh?organizationId=${org}`, { user: 'bob', method: 'POST', body: {} });
+    expect(refresh.status).toBe(403);
+    expect(((await refresh.json()) as any).error).toBe('Only Alice Owner can sign in again to their gmail account.');
     expect(await (await request(`/api/connections/connect?organizationId=${org}`, { method: 'POST', body: { id: pending.connection.id } })).json())
       .toMatchObject({ url: 'https://connect.composio.dev/link/private', connection: { status: 'connecting' } });
     signal.mockClear();

@@ -119,7 +119,7 @@ import { itemHandle, loosensPolicy } from '../autonomy/vault-items.js';
 import { avatarAllows, avatarAuthorizationCapabilities, avatarCallableBy, avatarEnabled, avatarPrincipal, avatarRoleOf, forkedAvatar,
   normalizeAvatarSetting, AVATAR_ROLE_LABELS, type AvatarRole } from './avatars.js';
 import { CapabilityError, ConflictError, NotFoundError, TaskStartedError, ValidationError } from './errors.js';
-import { decidedText, decidingPrincipal, decisionMaker, principalTaskId, withDecisionMaker } from './decision-maker.js';
+import { decidedText, decidersText, decidingPrincipal, decisionMaker, principalTaskId, withDecisionMaker } from './decision-maker.js';
 import { CEO_PRINCIPAL } from './ceo.js';
 import { acceptsQueuedMessages, parsePending, pendingForView, pendingMessagesKey, PENDING_MESSAGES_PREFIX, QUEUED_FOLLOW_UP_ACTION, type PendingMessage, type SentMessage } from './pending-messages.js';
 import type { AccountLeaseAnswer, AccountQueueView } from '../coordinators/account.js';
@@ -6569,10 +6569,86 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
   ): Promise<AuthorizationRequest[]> {
     const projectId = input.taskId ? (await this.deps.store.getTask(input.taskId))?.projectId : undefined;
     if (!projectId) throw new ValidationError('taskId is required');
-    (await this.require(token, 'task:read', { projectId, organizationId: input.organizationId,
+    const caller = (await this.require(token, 'task:read', { projectId, organizationId: input.organizationId,
       ...(input.taskId ? { taskId: input.taskId } : {}) }));
     return __asyncCollections.map(await new AuthorizationRequests(this.deps.store, input.organizationId).requests(input),
-      (request) => withDecisionMaker(this.deps.store, request));
+      async (request) => ({ ...(await withDecisionMaker(this.deps.store, request)),
+        ...(await this.authorizationDecisionView(token, caller, request)) }));
+  }
+
+  /**
+   * Who may decide something, in words ("Ada Owner or Grace Admin"): the
+   * organization's members who now hold every capability of any one of
+   * `alternatives` — in its project, else organization-wide. For a refusal
+   * that names who can (task #1093).
+   */
+  async holdersText(organizationId: string,
+    alternatives: Array<{ capabilities: Capability[]; projectId?: string }>): Promise<string | undefined> {
+    const authorization = this.deps.authorization;
+    if (!authorization) return undefined;
+    const members = (await this.deps.store.listOrganizationMemberships(organizationId)).map((member) => member.userId);
+    const holders = await __asyncCollections.filter(members, async (userId) => {
+      for (const { capabilities, projectId } of alternatives) {
+        const held = (await authorization.capabilities(`user:${userId}`, projectId, organizationId));
+        if (capabilities.every((capability) => allows(held, capability))) return true;
+      }
+      return false;
+    });
+    return decidersText(this.deps.store, holders.map((id) => `user:${id}`));
+  }
+
+  /** The people (and routed Avatārs) who could grant an authorization request now. */
+  private async authorizationDeciders(request: AuthorizationRequest): Promise<string[]> {
+    const authorization = this.deps.authorization;
+    if (!authorization) return request.recipients.map((id) => `user:${id}`);
+    const members = (await this.deps.store.listOrganizationMemberships(request.organizationId)).map((member) => member.userId);
+    const eligible = await __asyncCollections.filter(members, async (userId) => {
+      const held = (await authorization.capabilities(`user:${userId}`, request.projectId, request.organizationId));
+      return allows(held, 'task:create') && (request.credentialGrants ?? []).every((grant) => canGrantCredential(held, grant))
+        && (await authorization.canGrantSelection(`user:${userId}`, request.projectId, request.authorization).catch(() => false));
+    });
+    return [...eligible.map((id) => `user:${id}`), ...(request.avatarRecipients ?? []).map((id) => `avatar:${id}`)];
+  }
+
+  /**
+   * Who may decide an authorization request (task #1093): as for a permission
+   * request (assertMayDecidePermission), anyone who could grant the whole of
+   * it directly — the level at its scope and every vault credential — may
+   * approve or deny it; those it was routed to may also deny or ignore it.
+   * The task it is for never decides it. Refusals name who can decide.
+   */
+  private async assertMayDecideAuthorization(token: string, caller: ScopedToken, request: AuthorizationRequest,
+    organizationId: string, action: 'approve' | 'deny' | 'dismiss'): Promise<void> {
+    const who = async () => {
+      const names = await decidersText(this.deps.store, await this.authorizationDeciders(request));
+      return names ? ` ${names} can.` : ' Nobody in this organization holds it all yet.';
+    };
+    if (caller.kind === 'agent' && caller.taskId === request.target.taskId)
+      throw new CapabilityError(`A task cannot decide its own authorization request.${await who()}`);
+    if (action !== 'approve' && this.routedTo(caller, request)) return;
+    let complete = false;
+    try {
+      const grantorCaps = (await this.authorizationGrantorCaps(token, caller, request.authorization, organizationId));
+      const granted = (await this.deps.authorization?.taskGrant(caller.principal, request.projectId, request.authorization, grantorCaps));
+      complete = !!granted && !granted.attenuated
+        && (request.credentialGrants ?? []).every((grant) => canGrantCredential(caller.caps, grant));
+    } catch (error) {
+      if (!(error instanceof CapabilityError)) throw error;
+    }
+    if (!complete) throw new CapabilityError(`You cannot ${action === 'approve' ? 'grant' : 'decide'} this: `
+      + `it needs ${request.authorization.level} authorization${request.credentialGrants?.length ? ' and its vault credentials' : ''}, which you do not hold in full.${await who()}`);
+  }
+
+  /** An authorization request as its GET route shows it to `caller`. */
+  private async authorizationDecisionView(token: string, caller: ScopedToken, request: AuthorizationRequest)
+    : Promise<{ mayApprove?: boolean; mayDeny?: boolean; waitingOn?: string }> {
+    if (request.status !== 'pending') return {};
+    const may = (action: 'approve' | 'deny') => this.assertMayDecideAuthorization(token, caller, request, request.organizationId, action)
+      .then(() => true, (error) => { if (error instanceof CapabilityError) return false; throw error; });
+    const mayApprove = await may('approve');
+    const mayDeny = mayApprove || await may('deny');
+    const waitingOn = mayApprove ? undefined : await decidersText(this.deps.store, await this.authorizationDeciders(request));
+    return { mayApprove, mayDeny, ...(waitingOn ? { waitingOn } : {}) };
   }
 
   async resolveAuthorizationRequest(
@@ -6585,12 +6661,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const caller = (await this.require(token, 'task:read', { projectId: request.projectId, organizationId: input.organizationId }));
     if (request.status !== 'pending') throw await this.alreadyDecided('authorization', request);
     const decider = decidingPrincipal(caller);
-    const avatarId = caller.kind === 'agent' && caller.principal.startsWith('avatar:') ? caller.principal.slice(7) : undefined;
-    const humanUserId = avatarId ? undefined : caller.humanSubject?.userId;
-    if (!humanUserId && !avatarId) throw new CapabilityError('a routed human or Avatār is required to resolve this request');
-    if (humanUserId && !request.recipients.includes(humanUserId)
-      || avatarId && !(request.avatarRecipients ?? []).includes(avatarId))
-      throw new CapabilityError('this authorization request was not routed to you');
+    // Anyone whose authority covers it may decide, whoever it was routed to (task #1093).
+    (await this.assertMayDecideAuthorization(token, caller, request, input.organizationId, input.action));
     if (input.action === 'dismiss') {
       const dismissed = (await service.dismiss(request.id, decider));
       const event = { taskId: request.target.taskId,
@@ -6602,11 +6674,6 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     let queued = false;
     let claimId: string | undefined;
     if (input.action === 'approve') {
-      const grantorCaps = (await this.authorizationGrantorCaps(token, caller, request.authorization, input.organizationId));
-      const authorization = (await this.deps.authorization?.taskGrant(caller.principal, request.projectId, request.authorization, grantorCaps));
-      if (!authorization || authorization.attenuated
-        || (request.credentialGrants ?? []).some((grant) => !canGrantCredential(caller.caps, grant)))
-        throw new CapabilityError('you can no longer grant the complete requested authorization');
       claimId = await service.claim(request.id, input.action, decider);
       const group = (await this.deps.store.attemptGroup(request.target.taskId));
       const attempts = group?.attempts?.length ? group.attempts : [(await this.deps.store.getTask(request.target.taskId))!];
@@ -6652,7 +6719,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
   ): Promise<PermissionRequest[]> {
     const task = (await this.deps.store.getTask(input.taskId));
     const project = task && (await this.deps.store.getProject(task.projectId));
-    (await this.require(token, 'task:read', {
+    const caller = (await this.require(token, 'task:read', {
       taskId: input.taskId,
       projectId: task?.projectId,
       organizationId: input.organizationId,
@@ -6666,6 +6733,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
           .filter((record): record is TaskRecord => !!record);
         return { ...(await withDecisionMaker(this.deps.store, request)), task: summary(task),
           ask: await this.permissionAskOf(request, taskAgent(task)),
+          ...(await this.permissionDecisionView(token, caller, request, task, input.organizationId)),
           ...(grantors.length ? { grantorTasks: grantors.map(summary) } : {}) };
       });
   }
@@ -6735,17 +6803,6 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     // Decided already: say so, and by whom, before anything about the caller
     // (a late grantor was told "belongs to another project", preq_mwzzs9mwfe0322d123).
     if (request.status !== 'pending') throw await this.alreadyDecided('permission', request);
-    // A task the request was routed to decides through its own agent (permissionGrantors).
-    const grantorTaskId = caller.kind === 'agent' && caller.taskId !== '*'
-      && (request.taskRecipients ?? []).includes(caller.taskId) ? caller.taskId : undefined;
-    const avatarId = !grantorTaskId && caller.kind === 'agent' && caller.principal.startsWith('avatar:')
-      ? caller.principal.slice(7) : undefined;
-    const humanUserId = avatarId || grantorTaskId ? undefined : caller.humanSubject?.userId;
-    if (!humanUserId && !avatarId && !grantorTaskId)
-      throw new CapabilityError('a routed person, Avatār or task is required to resolve a permission request');
-    if (humanUserId && !request.recipients.includes(humanUserId)
-      || avatarId && !(request.avatarRecipients ?? []).includes(avatarId))
-      throw new CapabilityError('this permission request was not routed to you');
     // Approval widens scope before the request is marked resolved; the durable
     // claim keeps every other decision out meanwhile, on any gateway replica.
     const claim = (await service.claim(request.id));
@@ -6754,10 +6811,136 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       // Decided while this one waited for the claim.
       const current = (await service.requests({ taskId: request.taskId })).find((candidate) => candidate.id === request.id);
       if (current && current.status !== 'pending') throw await this.alreadyDecided('permission', current);
+      // Anyone whose authority covers it may decide, whoever it was routed to (task #1093).
+      (await this.assertMayDecidePermission(token, caller, request, task, input.organizationId, input.action));
       return await this.decidePermission(token, input, service, request, task, caller, claim);
     } finally {
       (await service.release(request.id, claim));
     }
+  }
+
+  /**
+   * What deciding a permission request takes: every capability it asks for
+   * (with the task's own, when it widens the task to more projects) in every
+   * project the task will then reach. The same as granting it directly.
+   */
+  private async permissionDecisionScope(task: TaskRecord | undefined, request: PermissionRequest, organizationId: string)
+    : Promise<{ projects: string[]; capabilities: Capability[]; expands: boolean }> {
+    const grants = task ? (await this.taskGrants(task)).authorization : undefined;
+    if (request.projectIds?.length && task) {
+      const delegated = delegatedFromParent(task);
+      const existingCaps = [
+        ...(delegated ? (await taskAuthorityNow(this.deps.store, this.deps.authorization, task)).capabilities
+          : (task.params?._authorization as { capabilities?: string[] })?.capabilities ?? []),
+        ...(await new PermissionRequests(this.deps.store, organizationId).extensionCaps(task.id)),
+        ...(await new VaultItems(this.deps.store, this.deps.broker, undefined, organizationId).extensionCaps(task.id)),
+      ];
+      const base = grants?.scope === 'projects' ? grants.projectIds ?? [] : request.baseAuthorization?.projectIds ?? [task.projectId];
+      return { projects: [...new Set([...base, ...request.projectIds])],
+        capabilities: [...new Set([...existingCaps, ...request.capabilities])], expands: true };
+    }
+    return { projects: grants?.projectIds?.length ? grants.projectIds : [request.projectId], capabilities: request.capabilities, expands: false };
+  }
+
+  /** What a project access request widens: the task's authorization as it
+   * is now, which must still be the one it was asked against. */
+  private async currentScopeBase(task: TaskRecord | undefined, request: PermissionRequest): Promise<AuthorizationSelection | undefined> {
+    if (!request.projectIds?.length) return undefined;
+    if (!task || !this.deps.authorization) throw new ValidationError('task authorization is unavailable');
+    const current = (await this.taskGrants(task)).authorization;
+    if (!current || current.scope !== 'projects'
+      || !delegatedFromParent(task) && JSON.stringify(current) !== JSON.stringify(request.baseAuthorization))
+      throw new ValidationError('task authorization changed; submit a new project access request');
+    return current;
+  }
+
+  /** Whether the caller holds `capability` in `projectId` now: a person by
+   * their live grants there (#1081), and in the task's own project within what
+   * their token carries; an agent by its own token (never its person's). */
+  private async decisionHolds(token: string, caller: ScopedToken, capability: Capability, projectId: string,
+    organizationId: string, { taskId, perProject }: { taskId?: string; perProject: boolean }): Promise<{ ok: boolean; reason?: string }> {
+    const human = caller.kind === 'human' && caller.principal.startsWith('user:') && this.deps.authorization;
+    if (human && !allows((await this.deps.authorization!.capabilities(caller.principal, projectId, organizationId)), capability))
+      return { ok: false, reason: 'permission denied' };
+    // The browser's token is narrowed to the page's project: across several,
+    // a person's grants in each are what count.
+    if (human && perProject) return { ok: true };
+    // The task's id goes only with its own project: paired with another of its
+    // projects it read as "task belongs to another project" (preq_mwzzs9mwfe0322d123).
+    return this.deps.tokens.check(token, capability, { ...(taskId ? { taskId } : {}), projectId, organizationId });
+  }
+
+  /** Whom a permission request may be decided by now, as recorded principals, nearest first. */
+  private async permissionDeciders(task: TaskRecord | undefined, request: PermissionRequest, organizationId: string): Promise<string[]> {
+    if (!task) return request.recipients.map((id) => `user:${id}`);
+    const scope = await this.permissionDecisionScope(task, request, organizationId);
+    const grantors = await this.permissionGrantors(task, organizationId, request.capabilities,
+      scope.expands ? request.projectIds ?? [] : [], request.baseAuthorization);
+    return [...grantors.users.map((user) => user.selector),
+      ...grantors.tasks.map((grantor) => `task-agent:${grantor.taskId}:${MAIN_AGENT}`),
+      ...grantors.avatars.map((avatar) => avatar.selector)];
+  }
+
+  /** Whether the caller is one of those a request was routed to. */
+  private routedTo(caller: ScopedToken, request: { recipients: string[]; avatarRecipients?: string[]; taskRecipients?: string[] }): boolean {
+    if (caller.kind === 'agent' && caller.principal.startsWith('avatar:'))
+      return (request.avatarRecipients ?? []).includes(caller.principal.slice(7));
+    if (caller.kind === 'agent') return caller.taskId !== '*' && (request.taskRecipients ?? []).includes(caller.taskId);
+    return !!caller.humanSubject?.userId && request.recipients.includes(caller.humanSubject.userId);
+  }
+
+  /**
+   * Who may decide a permission request (task #1093). Routing decides who is
+   * told, not who may decide: anyone whose authority now covers what it asks,
+   * at the scope asked — a person, an Avatār or a task's agent, exactly as if
+   * they granted it directly (with #1071's cross-project rule and #1081's live
+   * delegations) — may approve or deny it. Those it was routed to may also
+   * deny or ignore it: saying no never widens anything, and a sub-task's
+   * parent that cannot grant it is asked to decline it. A task's own agents
+   * never decide its requests. Refusals name who can decide.
+   */
+  private async assertMayDecidePermission(token: string, caller: ScopedToken, request: PermissionRequest,
+    task: TaskRecord | undefined, organizationId: string, action: 'approve' | 'deny' | 'dismiss'): Promise<void> {
+    const who = async () => {
+      const names = await decidersText(this.deps.store, await this.permissionDeciders(task, request, organizationId));
+      return names ? ` ${names} can.` : ' Nobody in this organization holds it yet.';
+    };
+    if (caller.kind === 'agent' && caller.taskId === request.taskId)
+      throw new CapabilityError(`A task's own agents cannot decide its permission requests.${await who()}`);
+    if (action !== 'approve' && this.routedTo(caller, request)) return;
+    // Already granted by other means: approving only closes it.
+    const satisfied = action === 'approve' && !!task && (await this.permissionRequestSatisfied(task, request));
+    if (satisfied && this.routedTo(caller, request)) return;
+    // A stale project request says so before anything about the caller.
+    if (action === 'approve' && !satisfied) (await this.currentScopeBase(task, request));
+    const scope = await this.permissionDecisionScope(task, request, organizationId);
+    const perProject = scope.expands || scope.projects.length > 1;
+    for (const projectId of scope.projects) for (const capability of scope.capabilities) {
+      const held = await this.decisionHolds(token, caller, capability, projectId, organizationId,
+        { perProject, ...(!scope.expands && projectId === request.projectId ? { taskId: request.taskId } : {}) });
+      if (held.ok) continue;
+      const project = (await this.deps.store.getProject(projectId))?.name ?? projectId;
+      throw new CapabilityError(`You cannot ${action === 'approve' ? 'grant' : 'decide'} this: it needs ${capability} in ${project}`
+        + ` (${held.reason ?? 'permission denied'}).${await who()}`);
+    }
+  }
+
+  /** A request as its GET route shows it to `caller`: whether they may
+   * approve or deny it, and else whom it waits on. */
+  private async permissionDecisionView(token: string, caller: ScopedToken, request: PermissionRequest,
+    task: TaskRecord | undefined, organizationId: string): Promise<{ mayApprove?: boolean; mayDeny?: boolean; waitingOn?: string }> {
+    if (request.status !== 'pending') return {};
+    const may = (action: 'approve' | 'deny') => this.assertMayDecidePermission(token, caller, request, task, organizationId, action)
+      .then(() => true, (error) => {
+        if (error instanceof CapabilityError) return false;
+        // Stale: its button answers why, as it would for anyone.
+        if (error instanceof ValidationError) return true;
+        throw error;
+      });
+    const mayApprove = await may('approve');
+    const mayDeny = mayApprove || await may('deny');
+    const waitingOn = mayApprove ? undefined : await decidersText(this.deps.store, await this.permissionDeciders(task, request, organizationId));
+    return { mayApprove, mayDeny, ...(waitingOn ? { waitingOn } : {}) };
   }
 
   private async decidePermission(
@@ -6773,54 +6956,20 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       this.deps.bus?.emit({ ...event, seq });
       return { ...dismissed, resume: { resumed: false, reason: 'Dismissed without notifying the agent' } };
     }
+    // Who may decide was settled by assertMayDecidePermission, under this claim.
     if (input.action === 'approve' && !(task && (await this.permissionRequestSatisfied(task, request)))) {
-      let expanded: AuthorizationSelection | undefined;
       // A sub-task acts with its parent's authority as it is now, so its base
       // moves with the parent's: what is approved for it is these projects.
       const delegated = !!task && delegatedFromParent(task);
       if (request.projectIds?.length) {
         if (!task || !this.deps.authorization) throw new ValidationError('task authorization is unavailable');
-        const current = (await this.taskGrants(task)).authorization;
-        if (!current || current.scope !== 'projects'
-          || !delegated && JSON.stringify(current) !== JSON.stringify(request.baseAuthorization))
-          throw new ValidationError('task authorization changed; submit a new project access request');
-        expanded = { ...current, projectIds: [...new Set([...(current.projectIds ?? []), ...request.projectIds])] };
+        const current = (await this.currentScopeBase(task, request))!;
+        const expanded = { ...current, projectIds: [...new Set([...(current.projectIds ?? []), ...request.projectIds])] };
         (await this.deps.authorization.requestedCapabilities(task.projectId, expanded));
-        // Scope applies to every role, including earlier approved extensions.
-        // Check durable human grants per project; delegated agents are limited
-        // to their immediate bearer, never their backing human's authority.
-        const existingCaps = [
-          ...(delegated ? (await taskAuthorityNow(this.deps.store, this.deps.authorization, task)).capabilities
-            : (task.params?._authorization as { capabilities?: string[] })?.capabilities ?? []),
-          ...(await service.extensionCaps(task.id)),
-          ...(await new VaultItems(this.deps.store, this.deps.broker, undefined, input.organizationId).extensionCaps(task.id)),
-        ];
-        for (const projectId of expanded.projectIds!) for (const capability of [...existingCaps, ...request.capabilities]) {
-          const held = caller.kind === 'human'
-            ? allows((await this.deps.authorization.capabilities(caller.principal, projectId, input.organizationId)), capability)
-            : (await this.deps.tokens.check(token, capability, { projectId, organizationId: input.organizationId })).ok;
-          if (!held) throw new CapabilityError(`you cannot grant ${capability} in project ${projectId}`);
-        }
+        if (delegated) await this.addSubTaskProjects(token, caller, task, input.organizationId, request.projectIds);
+        else await this.setTaskAuthorization(token, request.taskId, expanded, undefined, undefined,
+          { acceptAttenuation: false, preserveCredentialGrants: true });
       }
-      const selectedProjects = task && (await this.taskGrants(task)).authorization?.projectIds;
-      for (const capability of expanded ? [] : request.capabilities) {
-        for (const projectId of selectedProjects?.length ? selectedProjects : [request.projectId]) {
-          // Later capability requests also apply throughout an expanded scope.
-          const checked = caller.kind === 'human' && this.deps.authorization && selectedProjects && selectedProjects.length > 1
-            ? { ok: allows((await this.deps.authorization.capabilities(caller.principal, projectId, input.organizationId)), capability), reason: 'permission denied' }
-            // The task's id goes only with its own project: paired with another
-            // of its projects it read as "task belongs to another project",
-            // refusing a grantor that holds it there (preq_mwzzs9mwfe0322d123).
-            : (await this.deps.tokens.check(token, capability, {
-              ...(projectId === request.projectId ? { taskId: request.taskId } : {}), projectId, organizationId: input.organizationId,
-            }));
-          if (!checked.ok)
-            throw new CapabilityError(`you cannot grant ${capability}: ${checked.reason ?? 'permission denied'} (project ${projectId})`);
-        }
-      }
-      if (expanded && delegated) await this.addSubTaskProjects(token, caller, task!, input.organizationId, request.projectIds!);
-      else if (expanded) await this.setTaskAuthorization(token, request.taskId, expanded, undefined, undefined,
-        { acceptAttenuation: false, preserveCredentialGrants: true });
     }
     return this.finishPermissionDecision(service, request, input.action, decidingPrincipal(caller),
       input.action === 'approve' && !!task && (await this.permissionRequestSatisfied(task, request)), claim);
@@ -8379,8 +8528,13 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       // check only where that human would.
       const actingUserId = userId
         ?? (caller.taskId !== '*' ? (await this.deps.store.taskCreatorUserId(caller.taskId)) : undefined);
-      if (!actingUserId || !(await this.deps.store.humanMayAct(taskId, actingUserId)))
-        throw new CapabilityError('this workflow confirmation step is assigned to someone else');
+      // Held for named people (escalate_to_human): their decision, owner-based,
+      // whatever another's rank (task #1093). Say whose it is.
+      if (!actingUserId || !(await this.deps.store.humanMayAct(taskId, actingUserId))) {
+        const who = await decidersText(this.deps.store, (await this.deps.store.humanAudience(taskId)).map((id) => `user:${id}`));
+        throw new CapabilityError(who ? `This is waiting on ${who}; only they can answer it.`
+          : 'this workflow confirmation step is assigned to someone else');
+      }
       // Opening a proposal defers its confirmation until Review is ready.
       // Only a direct Confirm decision is journalled at this point.
       if (signal === SIG.confirm) {
@@ -8390,7 +8544,11 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       const userId = caller.humanSubject?.userId;
       if (!userId) throw new CapabilityError('only an explicitly targeted human can satisfy this confirmation policy');
       const vote = (await this.deps.store.voteConfirmation(taskId, userId));
-      if (!vote.authorized) throw new CapabilityError('you are not a reviewer for this task');
+      if (!vote.authorized) {
+        // Named reviewers are a choice of people, not of rank (task #1093).
+        const who = await decidersText(this.deps.store, (await this.deps.store.reviewAudienceOf(taskId)).map((id) => `user:${id}`));
+        throw new CapabilityError(who ? `Only ${who} can confirm this task: they are its reviewers.` : 'you are not a reviewer for this task');
+      }
       (await this.deps.store.appendEvent({ taskId, type: 'task.confirmation-voted', ts: Date.now(),
         payload: { userId, votes: vote.votes, required: vote.required, satisfied: vote.satisfied } }));
       if (!vote.satisfied) return;
