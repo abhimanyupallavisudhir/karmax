@@ -80,7 +80,8 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     if (fs.existsSync(authFile)) record({ auth: JSON.parse(fs.readFileSync(authFile, 'utf8')) });
     record({ initialize: msg.params.clientCapabilities, env: { XDG_DATA_HOME: process.env.XDG_DATA_HOME,
       XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, KARMAX_TOKEN: process.env.KARMAX_TOKEN,
-      MODEL_KEY: process.env.ANTHROPIC_API_KEY, DATABASE_URL: process.env.DATABASE_URL } });
+      MODEL_KEY: process.env.ANTHROPIC_API_KEY, CODING_PLAN_KEY: process.env.ALIBABA_CODING_PLAN_API_KEY, DATABASE_URL: process.env.DATABASE_URL },
+      provider: config.provider, model: config.model });
     for (const url of config.plugin || []) {
       const plugin = await (await import(url)).default();
       const output = { env: {} };
@@ -240,6 +241,47 @@ describe('remote OpenCode (ACP in a cloud sandbox)', () => {
       expect(lapsed.message).toMatch(/sign-in lapsed during the turn/);
       expect(renewals).toEqual(['r0', 'r1']);
     } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('runs a ChatGPT login signed in through OpenCode: renewed on the host as OpenCode would, the sandbox given only the access token', async () => {
+    setup();
+    const world = sandbox('chatgpt');
+    const login = path.join(dir, 'config-homes', 'opencode-chatgpt');
+    fs.mkdirSync(path.join(login, 'data', 'opencode'), { recursive: true });
+    const hostAuth = () => JSON.parse(fs.readFileSync(path.join(login, 'data', 'opencode', 'auth.json'), 'utf8'));
+    fs.writeFileSync(path.join(login, 'data', 'opencode', 'auth.json'),
+      JSON.stringify({ openai: { type: 'oauth', refresh: 'rt-0', access: 'at-0', expires: Date.now() + 60_000, accountId: 'acct-1' } }));
+    const idToken = `x.${Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'acct-1' } })).toString('base64url')}.y`;
+    const requests: Array<{ url: string; body: URLSearchParams; headers: Headers }> = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      requests.push({ url, body: new URLSearchParams(String(init.body)), headers: new Headers(init.headers) });
+      return new Response(JSON.stringify({ access_token: `at-${requests.length}`, refresh_token: `rt-${requests.length}`, id_token: idToken, expires_in: 864000 }));
+    });
+    try {
+      const { result } = await turn(world, { model: 'openai/gpt-5.5', resolvedAuth: { configHome: login } });
+      expect(result.termination).toEqual({ kind: 'success', status: 'end_turn' });
+      // OpenCode's own grant and client (the one the token was issued to), and
+      // no client headers of anyone's: tavya names itself nowhere as OpenCode or Codex.
+      expect(requests.map((request) => request.url)).toEqual(['https://auth.openai.com/oauth/token']);
+      expect(Object.fromEntries(requests[0]!.body)).toEqual({ grant_type: 'refresh_token', refresh_token: 'rt-0', client_id: 'app_EMoamEEZ73f0CkXaXp7hrann' });
+      expect(requests[0]!.headers.get('originator')).toBeNull();
+      expect(requests[0]!.headers.get('user-agent')).toBeNull();
+      // The host keeps the rotated refresh token and the account; the sandbox never sees the refresh token.
+      expect(hostAuth().openai).toMatchObject({ access: 'at-1', refresh: 'rt-1', accountId: 'acct-1' });
+      expect(records(world.handle.root).find((r) => r.auth).auth.openai)
+        .toEqual({ type: 'oauth', access: 'at-1', refresh: OPENCODE_REMOTE_REFRESH_SENTINEL, expires: hostAuth().openai.expires, accountId: 'acct-1' });
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('runs an Alibaba Coding Plan key on OpenCode’s own Coding Plan provider', async () => {
+    setup();
+    const world = sandbox('qwen');
+    const { result } = await turn(world, { model: 'alibaba-coding-plan/qwen3-coder-next', resolvedAuth: { apiKey: 'sk-sp-test-plan-key' } });
+    expect(result.termination).toEqual({ kind: 'success', status: 'end_turn' });
+    const init = records(world.handle.root).find((r) => r.initialize);
+    expect(init.env.CODING_PLAN_KEY).toBe('sk-sp-test-plan-key');
+    expect(init.model).toBe('alibaba-coding-plan/qwen3-coder-next');
+    expect(init.provider).toEqual({ 'alibaba-coding-plan': { options: { apiKey: '{env:ALIBABA_CODING_PLAN_API_KEY}' } } });
   });
 
   it('runs a turn in the sandbox: relay, a control tool round trip, a 128 KiB+ prompt, and the session kept on the host', async () => {
