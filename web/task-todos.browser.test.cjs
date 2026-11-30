@@ -33,10 +33,10 @@ const item = (over) => ({ owner: 'agent', done: false, createdBy: 'agent', creat
       actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm PR', enabled: true }, { name: 'cancel', kind: 'signal', label: 'Cancel', enabled: true, danger: true }],
       checkouts: [{ name: 'karmax', branch: 'tavya/t1', base: 'master', target: 'master', pr: { repo: 'karmax', slug: 'o/karmax', number: 991, url: 'https://github.com/o/karmax/pull/991', state: 'open' } }] };
     let todos = { items: [
-      item({ id: 'dns', text: 'Add the staging DNS record', owner: 'you' }),
-      item({ id: 'card', text: 'Build the to-do card' }),
-      item({ id: 'docs', text: 'Document it in the wiki' }),
-      item({ id: 'plan', text: 'Read the replay wiki page', done: true, doneBy: 'agent', doneByLabel: 'Agent', doneAt: Date.now() - 600000 }),
+      item({ id: 'dns', title: 'Add the staging DNS record', owner: 'you' }),
+      item({ id: 'card', title: 'Build the to-do card' }),
+      item({ id: 'docs', title: 'Document it in the wiki' }),
+      item({ id: 'plan', title: 'Read the replay wiki page', done: true, doneBy: 'agent', doneByLabel: 'Agent', doneAt: Date.now() - 600000 }),
     ], reviewsForYou: [] };
     let stage = doStage;
     let extra = {};
@@ -128,15 +128,20 @@ const item = (over) => ({ owner: 'agent', done: false, createdBy: 'agent', creat
     assert.equal(await card.locator('#todo-new').inputValue(), 'Check the staging site', 'switching owner keeps the text');
     await card.locator('#todo-new').press('Enter');
     await page.waitForFunction(() => /Check the staging site/.test(document.querySelector('#task-todos .todo-group[data-owner="you"]')?.textContent || ''));
-    assert.deepEqual(requests.at(-1), { method: 'POST', path: '/api/tasks/t1/todos', body: { text: 'Check the staging site', owner: 'you' } });
+    assert.deepEqual(requests.at(-1), { method: 'POST', path: '/api/tasks/t1/todos', body: { title: 'Check the staging site', owner: 'you' } });
     assert.equal(await card.locator('#todo-new').inputValue(), '');
     await card.locator('#todo-new').press('Escape');
     await card.locator('#todo-new').waitFor({ state: 'detached' });
-    // One's own item can be deleted; the agent's cannot.
-    assert.equal(await card.locator('[data-todo-delete]').count(), 1);
-    await card.locator('[data-todo-delete]').click();
+    // One's own item can be deleted (in the overlay); the agent's cannot.
+    await card.locator('[data-todo-open]', { hasText: 'Check the staging site' }).click();
+    const overlay = page.locator('#todo-overlay');
+    await overlay.waitFor();
+    assert.equal(await overlay.locator('[data-todo-delete]').count(), 1);
+    await overlay.locator('[data-todo-delete]').click();
     await page.waitForFunction(() => !/Check the staging site/.test(document.querySelector('#task-todos')?.textContent || ''));
     assert.equal(requests.at(-1).method, 'DELETE');
+    await page.keyboard.press('Escape');
+    await overlay.waitFor({ state: 'detached' });
 
     // The agent finishes; the task waits on this person's Review: one PR.
     for (const entry of todos.items) Object.assign(entry, { done: true, doneByLabel: entry.doneByLabel || 'Agent' });

@@ -4,7 +4,8 @@ import path from 'node:path';
 import { ConfigHomeManager, scrubbedEnv, isLoggedIn, isFullyAuthed, KARMAX_TOKEN_FILE } from './config-homes.js';
 import { Provider } from '../domain/types.js';
 import { trackProcess } from '../util/processes.js';
-import { localProviderCli } from '../agent/provider-cli.js';
+import { ensureAntigravityCli, localProviderCli } from '../agent/provider-cli.js';
+import { acpHomeArgs } from '../agent/provider-registry.js';
 import { stripAnsi } from '../util/ansi.js';
 
 /**
@@ -84,6 +85,17 @@ export const defaultLoginCommand: LoginCommand = (provider, home, opts) => {
       ...(opts.modelProvider === 'github-copilot' ? { answers: [{ when: /deployment type/i, input: '\r' }] } : {}),
     };
   }
+  if (provider === 'kimi') {
+    // Kimi Code's own device-code sign-in; it also provisions the plan's
+    // models into the home's config.toml.
+    return { cmd: process.env.KARMAX_KIMI_LOGIN_CMD ?? localProviderCli('kimi'), args: ['login'], env: { ...env, KIMI_CODE_NO_AUTO_UPDATE: '1' } };
+  }
+  if (provider === 'antigravity') {
+    // Antigravity's terminal sign-in (`agy acp --login`): a Google URL, then
+    // the code the person pastes back. File token storage (acpHomeEnv), so
+    // it lands in the home instead of an OS keyring a server does not have.
+    return { cmd: process.env.KARMAX_ANTIGRAVITY_LOGIN_CMD ?? localProviderCli('antigravity'), args: ['acp', '--login', ...acpHomeArgs('antigravity', home)], env };
+  }
   return undefined;
 };
 
@@ -129,6 +141,12 @@ export class LoginManager {
     if (target !== configHome) {
       fs.rmSync(target, { recursive: true, force: true });
       fs.mkdirSync(target, { recursive: true, mode: 0o700 });
+    }
+    // Antigravity is not on npm: the host fetches its pinned build on first use.
+    if (provider === 'antigravity' && this.loginCommand === defaultLoginCommand && !process.env.KARMAX_ANTIGRAVITY_LOGIN_CMD) {
+      try { await ensureAntigravityCli(); } catch (error) {
+        return { provider, account, configHome, status: 'failed', detail: error instanceof Error ? error.message : String(error) };
+      }
     }
     const spec = this.loginCommand(provider, target, opts);
     if (!spec) {

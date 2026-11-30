@@ -1,3 +1,4 @@
+import { EDGE_REQUESTS_PER_MINUTE, STATIC_PATHS, STATIC_REQUESTS_PER_MINUTE } from '../src/gateway/client-address.js';
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -80,7 +81,15 @@ describe('public edge (Caddy) rate limiting', () => {
     // A zone with no `match` block applies to every request.
     const zones = read('Caddyfile').match(/zone\s+\w+\s*\{[\s\S]*?\n\t\t\}/g) ?? [];
     expect(zones.length).toBeGreaterThan(0);
-    expect(zones.some((z) => !z.includes('match'))).toBe(true);
+    // The shared zone takes whatever is not one of the console's own files, listed one by one.
+    expect(zones.find((z) => z.startsWith('zone api'))).toMatch(/match \{\s*not \{\s*import karmax_static\s*\}\s*\}/);
+    expect(zones.find((z) => z.startsWith('zone static'))).toMatch(/match \{\s*import karmax_static\s*\}/);
+    const files = read('Caddyfile').split('(karmax_static) {')[1]!.split('\n}')[0]!;
+    expect(files).toContain('method GET HEAD');
+    expect(files).toContain('not path //*');
+    const listed = files.match(/^\tpath (.+)$/m)![1]!.split(' ');
+    expect(listed).toEqual(STATIC_PATHS);
+    for (const pattern of listed) expect(pattern, 'never by extension alone').toMatch(/^\/(?:[\w.-]+|(?:brand|fonts|vendor)\/\*|media\/(?:\*|[a-z]+\/\*)?\.?[a-z]*|api\/attachments\/\*)$/);
   });
 
   it('keys every zone on the client address rather than a spoofable header', () => {
@@ -101,6 +110,55 @@ describe('public edge (Caddy) rate limiting', () => {
     expect(read('Caddyfile')).not.toMatch(/key\s+\{http\.request\.header\./);
     // Everything else still goes through the per-address budgets.
     expect(site.split('handle {')[1] ?? '').toContain('import karmax_ratelimit');
+  });
+
+  it('holds an IPv6 /64 to the same shared budget as an address, and leaves sign-in and sign-up tight', () => {
+    const events = (zone: string) => Number(read('Caddyfile').match(new RegExp(`zone ${zone} \\{[\\s\\S]*?events (\\d+)`))?.[1]);
+    expect(events('api')).toBe(EDGE_REQUESTS_PER_MINUTE);
+    expect(events('static')).toBe(STATIC_REQUESTS_PER_MINUTE);
+    expect(events('auth')).toBe(30);
+    expect(events('signup')).toBe(10);
+  });
+
+  it('logs refusals without any of the request but its kind of route and its client', () => {
+    const snippet = read('Caddyfile').split('(karmax_limited) {')[1]?.split('\n}')[0] ?? '';
+    expect(snippet).toContain('request delete');
+    expect(snippet).toMatch(/\n\tlog_skip\n/);
+    expect(snippet).toContain('limited_route {re.route.1}');
+    expect(snippet).not.toMatch(/\{http\.request\.(?:uri|orig_uri|remote|cookie|header\.(?!User-Agent))/);
+  });
+
+  it('refuses targets starting with // before any limit, so none can be passed by one', () => {
+    const caddyfile = read('Caddyfile');
+    // `handle` runs before a bare `respond`, which would never be reached.
+    expect(caddyfile.split('(karmax_targets) {')[1]!.split('\n}')[0]).toMatch(/@ambiguous path \/\/\*\n\thandle @ambiguous \{\n\t\trespond 400/);
+    for (const name of ['{$KARMAX_DOMAIN} {', '{$KARMAX_LEGACY_DOMAIN:http://127.0.0.1:65535} {'])
+      expect(caddyfile.split(`\n${name}`)[1]?.split('\n}')[0], name).toContain('import karmax_targets');
+    // A person's own app may use such paths.
+    expect(caddyfile.split('(karmax_preview) {')[1]!.split('\n}')[0]).not.toContain('karmax_targets');
+  });
+
+  it('says what is limited instead of refusing with an empty body, on every metered site', () => {
+    // The rate_limit module raises a 429 with Retry-After and no body, which
+    // the console could only show as "HTTP 429".
+    const caddyfile = read('Caddyfile');
+    const snippet = caddyfile.split('(karmax_limited) {')[1]?.split('\n}')[0] ?? '';
+    // handle_errors is a site's directive, so it cannot sit in the limits' own
+    // snippet, which the main site imports inside a `handle`.
+    const metered = caddyfile.split(/\n}\n/).filter((block) => block.includes('import karmax_ratelimit'));
+    expect(metered.length).toBeGreaterThan(0);
+    for (const block of metered) expect(block).toContain('\n\timport karmax_limited\n');
+    const refusal = snippet.split('handle_errors 429 {')[1] ?? '';
+    expect(refusal, 'no 429 answer beside the limits').not.toBe('');
+    expect(refusal).toContain('Content-Type application/json');
+    // Named by the zone that refused: a sign-in may have met the shared budget.
+    for (const zone of ['signup', 'auth', 'static']) expect(refusal).toContain(`@${zone} vars {http.rate_limit.exceeded.name} ${zone}\n`);
+    const bodies = [...refusal.matchAll(/respond (?:@\w+ )?`([^`]+)` 429/g)].map((m) => JSON.parse(m[1]!) as { error: string; code?: string });
+    expect(bodies).toHaveLength(4);
+    for (const body of bodies) expect(body.error).not.toMatch(/429|HTTP/);
+    // Only the shared budget holds the console's other requests back.
+    expect(bodies.filter((body) => body.code === 'network_limit')).toHaveLength(1);
+    expect(bodies.at(-1)!.code).toBe('network_limit');
   });
 
   it('leaves preview origins unmetered so a user app is not throttled by the control plane', () => {

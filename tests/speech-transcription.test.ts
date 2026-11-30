@@ -221,12 +221,14 @@ describe('transcription', () => {
     const t = 1_000_000;
     for (let i = 0; i < 40; i++) expect(admission.admit('user:alice', t + i)).toBe(true);
     expect(admission.admit('user:alice', t + 41)).toBe(false);
+    expect(admission.retryAfter('user:alice', t + 41)).toBe(60);
     expect(admission.admit('user:bob', t + 41)).toBe(true);
     expect(admission.admit('user:alice', t + 60_001)).toBe(true);
     const hourly = new TranscriptionAdmission();
     let admitted = 0;
     for (let minute = 0; minute < 60; minute++) for (let i = 0; i < 40; i++) if (hourly.admit('user:carol', t + minute * 60_000 + i)) admitted++;
     expect(admitted).toBe(900);
+    expect(hourly.retryAfter('user:carol', t + 59 * 60_000 + 40)).toBeGreaterThan(30);
   });
 });
 

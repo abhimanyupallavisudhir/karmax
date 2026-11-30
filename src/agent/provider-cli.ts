@@ -1,6 +1,10 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { karmaxHome } from '../config/paths.js';
+import { ANTIGRAVITY_BUILDS, ANTIGRAVITY_VERSION } from './acp-packages.js';
 
 const require = createRequire(import.meta.url);
 
@@ -9,8 +13,10 @@ const require = createRequire(import.meta.url);
  * Falling back to the command name preserves globally installed CLIs for source
  * checkouts whose dependencies have not been installed yet.
  */
-export function localProviderCli(provider: 'claude' | 'codex' | 'opencode'): string {
+export function localProviderCli(provider: 'claude' | 'codex' | 'opencode' | 'kimi' | 'antigravity'): string {
   if (provider === 'opencode') return openCodeExecutable() ?? 'opencode';
+  if (provider === 'kimi') return packageBin('@moonshot-ai/kimi-code', 'kimi') ?? 'kimi';
+  if (provider === 'antigravity') return antigravityExecutable();
   return provider === 'claude' ? claudeSdkExecutable() ?? 'claude' : packageBin('@openai/codex', 'codex') ?? 'codex';
 }
 
@@ -70,4 +76,46 @@ function usesMusl(): boolean {
   } catch {
     return false;
   }
+}
+
+/** Google's build of the pinned Antigravity CLI for a platform, by the names
+ * of its release manifests (`linux-x64`, `linux-arm64-musl`, `darwin-arm64`). */
+export function antigravityBuild(platform = process.platform, arch = process.arch, musl = platform === 'linux' && usesMusl()) {
+  const name = `${platform}-${arch}${musl ? '-musl' : ''}`;
+  return Object.hasOwn(ANTIGRAVITY_BUILDS, name) ? { name, ...ANTIGRAVITY_BUILDS[name]! } : undefined;
+}
+
+/** Where the host keeps the pinned Antigravity CLI (it is not on npm). */
+export function antigravityExecutable(home = karmaxHome()): string {
+  return process.env.KARMAX_ANTIGRAVITY_CMD ?? path.join(home, 'tools', 'antigravity', ANTIGRAVITY_VERSION, 'antigravity');
+}
+
+/** Fetch the pinned Antigravity CLI for this host once, refusing an archive
+ * whose sha512 is not the one Google's release manifest gave. The host runs
+ * it only to sign in and to list a login's models; turns run it in their world. */
+export async function ensureAntigravityCli(opts: { home?: string; fetch?: typeof fetch } = {}): Promise<string> {
+  const executable = antigravityExecutable(opts.home);
+  if (process.env.KARMAX_ANTIGRAVITY_CMD || fs.existsSync(executable)) return executable;
+  const build = antigravityBuild();
+  if (!build) throw new Error(`Antigravity CLI ${ANTIGRAVITY_VERSION} has no build for ${process.platform}-${process.arch}`);
+  const response = await (opts.fetch ?? fetch)(build.url);
+  if (!response.ok) throw new Error(`could not download the Antigravity CLI (${response.status})`);
+  const archive = Buffer.from(await response.arrayBuffer());
+  if (crypto.createHash('sha512').update(archive).digest('hex') !== build.sha512)
+    throw new Error('the downloaded Antigravity CLI does not match its published checksum; not installed');
+  const directory = path.dirname(executable);
+  fs.mkdirSync(path.dirname(directory), { recursive: true, mode: 0o700 });
+  const staging = fs.mkdtempSync(path.join(path.dirname(directory), `.staging-${ANTIGRAVITY_VERSION}-`));
+  try {
+    fs.writeFileSync(path.join(staging, 'cli.tar.gz'), archive);
+    const untar = spawnSync('tar', ['-xzf', 'cli.tar.gz', 'antigravity'], { cwd: staging, encoding: 'utf8' });
+    if (untar.status !== 0) throw new Error(`could not unpack the Antigravity CLI: ${untar.stderr || untar.error?.message}`);
+    fs.chmodSync(path.join(staging, 'antigravity'), 0o755);
+    fs.rmSync(path.join(staging, 'cli.tar.gz'));
+    try { fs.renameSync(staging, directory); } catch (error) {
+      // Another request installed it first: theirs is the same verified build.
+      if (!fs.existsSync(executable)) throw error;
+    }
+  } finally { fs.rmSync(staging, { recursive: true, force: true }); }
+  return executable;
 }

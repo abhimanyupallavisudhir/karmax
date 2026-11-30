@@ -10,6 +10,32 @@ async function console_() {
   return ui;
 }
 
+describe('plans behind the operator’s switches', () => {
+  it('lists a plan only where its switch is on, and says a switched-off one is switched off, with nothing to add', async () => {
+    const ui = await console_();
+    const lists = () => ui.run<any>(`({ logins: subscriptionLogins().map(([id]) => id), keys: apiKeyProviders(), harnesses: offeredHarnesses() })`);
+    expect(await lists()).toEqual({ logins: ['claude', 'codex', 'github-copilot'],
+      keys: ['anthropic', 'openai', 'google', 'xai', 'moonshotai', 'openrouter', 'groq', 'mistral', 'deepseek'],
+      harnesses: ['claude', 'codex', 'opencode'] });
+    await ui.run(`S.organizations[0].features = ['antigravity-login', 'kimi-code-login', 'qwen-coding-plan', 'chatgpt-opencode-login', 'supergrok-login']`);
+    expect(await lists()).toEqual({ logins: ['claude', 'codex', 'github-copilot', 'xai', 'openai', 'kimi', 'antigravity'],
+      keys: ['anthropic', 'openai', 'google', 'xai', 'kimi', 'moonshotai', 'openrouter', 'groq', 'mistral', 'deepseek', 'alibaba-coding-plan', 'alibaba-coding-plan-cn'],
+      harnesses: ['claude', 'codex', 'opencode', 'kimi', 'antigravity'] });
+    // Readiness wording once on: the harness's own name.
+    const add = await ui.run<any[]>(`readinessGaps({ agents: [{ provider: 'antigravity', ready: false, need: { provider: 'antigravity' } },
+      { provider: 'kimi', ready: false, need: { provider: 'kimi' } }], compute: { ready: true } })`);
+    expect(add.map((gap) => [gap.label, gap.href])).toEqual([['Add an Antigravity account', '/org/settings?add=antigravity#account-add'],
+      ['Add a Kimi Code account', '/org/settings?add=kimi#account-add']]);
+    const off = await ui.run<any[]>(`readinessGaps({ agents: [{ provider: 'antigravity', ready: false, need: { provider: 'antigravity', off: 'installation' } }], compute: { ready: true } })`);
+    expect(off).toEqual([{ label: 'Antigravity is switched off', tip: expect.stringMatching(/isn't turned on on this installation/) }]);
+    expect((await ui.run<string>(`readinessNoticeHtml(readinessGaps({ agents: [{ provider: 'kimi', ready: false, need: { provider: 'kimi', off: 'installation' } }], compute: { ready: true } }))`)))
+      .not.toMatch(/<a /);
+    // A turn waiting on it says the same, by the plan's name.
+    expect(await ui.run(`presenceDetail({ waitingFor: { kind: 'account', detail: 'antigravity is switched off on this installation — choose another model, or stop this agent' } })`))
+      .toBe('Antigravity is switched off on this installation — choose another model, or stop this agent');
+  });
+});
+
 describe('what a person does about a task that cannot start', () => {
   it('names a missing agent account and computer as links to their settings', async () => {
     const ui = await console_();

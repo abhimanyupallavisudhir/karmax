@@ -17,12 +17,18 @@ export async function updateTodos(request: PlatformRequester, taskId: string, ra
     if (!id) throw new Error('each item needs an id');
     const at = `${base}/${encodeURIComponent(id)}`;
     if (item.delete === true) { await request('DELETE', at); continue; }
-    const change = Object.fromEntries(['text', 'owner', 'done'].filter((key) => item[key] !== undefined).map((key) => [key, item[key]]));
-    if (change.text !== undefined) await request('POST', base, { id, ...change });
+    // (`text`: the title's name before bodies, from a session that learnt it then.)
+    const title = item.title ?? item.text;
+    const change = Object.fromEntries(([['title', title], ['body', item.body], ['owner', item.owner], ['done', item.done]] as const)
+      .filter(([, value]) => value !== undefined));
+    if (title !== undefined) await request('POST', base, { id, ...change });
     else if (Object.keys(change).length) await request('PATCH', at, change);
   }
   list ??= await request('GET', base) as { items: Array<Record<string, unknown>> };
-  return { items: (list.items ?? []).map(({ id, text, owner, done, createdByLabel, doneByLabel }) =>
-    ({ id, text, owner, done, ...(createdByLabel !== 'Agent' ? { addedBy: createdByLabel } : {}),
-      ...(done && doneByLabel ? { doneBy: doneByLabel } : {}) })) };
+  // What the task waits on from people (forms, requests, Review) is listed too,
+  // read-only: it ticks itself when answered, so the agent never adds it.
+  return { items: (list.items ?? []).map(({ id, title, body, owner, done, createdByLabel, doneByLabel, kind, waitingOn, dismissed }) =>
+    kind ? { id, kind, title, done, ...(dismissed ? { notNow: true } : {}), ...(waitingOn ? { waitingOn } : {}), readOnly: true }
+      : { id, title, ...(body ? { body } : {}), owner, done, ...(createdByLabel !== 'Agent' ? { addedBy: createdByLabel } : {}),
+        ...(done && doneByLabel ? { doneBy: doneByLabel } : {}) }) };
 }

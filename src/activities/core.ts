@@ -61,7 +61,10 @@ import {
   MODEL_PROVIDERS,
   openCodeSubscription,
   modelProviderFromModel,
+  planAllowed,
+  profilePlanFlag,
 } from '../agent/provider-registry.js';
+import { enabledFeatures } from '../platform/early-access.js';
 import { AgentAdapter, type TurnResult, type AdapterTurn, type TurnInput } from '../agent/types.js';
 import { KARMAX_RUNTIME_PROTOCOL, runRuntimeTurn } from '../agent/runtime.js';
 import { TaskSecrets, cardRef, handleRef, paymentCardDetails, recordSecretRefs, secretScope, taskRef } from '../autonomy/task-secrets.js';
@@ -2965,7 +2968,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const profile = args.role && args.task
         ? (await turnProfile(args.task, args.role)).profile
         : undefined;
-      const enabled = resolveCredentials(all, layers);
+      // A plan the operator keeps off here (feature-flags.ts) runs nothing:
+      // neither its logins and keys, nor the harness it is.
+      const features = await enabledFeatures(store, organizationId);
+      const enabled = resolveCredentials(all, layers).filter((credential) => planAllowed(credential, features));
+      const profileFlag = profile ? profilePlanFlag(profile) : undefined;
       let missingNamespace = args.provider;
       const openCodePrefix = profile?.provider === 'opencode' ? modelProviderFromModel(profile.model) : undefined;
       const recognizedOpenCodePrefix = !!openCodePrefix && (
@@ -3015,6 +3022,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           }
         }
       }
+      // `:operator`: what would serve this turn is switched off on this
+      // installation; the task waits and says so rather than failing.
+      const operatorOff = !!profile && ((!!profileFlag && !features.includes(profileFlag))
+        || (!ordered.length && all.some((credential) => credentialServesProfile(profile, credential, all) && !planAllowed(credential, features))));
+      if (operatorOff) return [`missing:${organizationId}:${missingNamespace}:operator`];
       const keys = ordered.map((c) => c.key);
       // A login whose usage shows this model's own weekly cap full serves other
       // models, not this one: leave it out until the cap resets. When every one
@@ -3043,7 +3055,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // the fix is switching it on rather than adding another.
       // Only logins would serve it, and nothing can run their CLI: the turn says why.
       if (computerlessTask && !loginRuns) return [];
-      const switchedOff = !!profile && all.some((credential) => credentialServesProfile(profile, credential, all));
+      const switchedOff = !!profile && all.some((credential) => planAllowed(credential, features) && credentialServesProfile(profile, credential, all));
       return keys.length || profile?.provider === 'mock'
         ? keys
         : [`missing:${organizationId}:${missingNamespace}${switchedOff ? ':off' : ''}`];

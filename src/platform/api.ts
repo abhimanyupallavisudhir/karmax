@@ -16,7 +16,7 @@ import { WorkflowIdReusePolicy } from '@temporalio/common';
 import { Store, slugify, type CollaborationRequest, type PersonDelegationScope } from '../store/db.js';
 import { TokenAuthority, type HumanDelegationArgs, type RevokedBy, type ScopedToken } from './tokens.js';
 import { TOOL_CAPABILITY, Capability, ORGANIZATION_WIKI_WRITE_DENIED, allows, attenuate, heldBackCapabilities, withoutCapabilities } from './capabilities.js';
-import { ownerAuthority } from './owner-authority.js';
+import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, ownerAuthority } from './owner-authority.js';
 import { AppGrants, sessionCapabilities } from '../auth/app-grants.js';
 import { WORKFLOW_TYPE, SIG, pinnedType, TASK_WORKFLOW_TASK_TIMEOUT } from '../workflows/names.js';
 import { isDelegationStop } from '../domain/escalation.js';
@@ -143,6 +143,11 @@ import { canMergeAll, mergeCapableUsers } from '../integrations/github-merge-rig
 import { throughYouText, viaParent, type Via } from './sub-task-asks.js';
 import { TaskTodos, type TodoCaller, type TodoInput } from './task-todos.js';
 import { OWN_AGENT, type TodoItemView, type TodoList } from '../domain/todos.js';
+import { taskRequests, type RawRequest } from './task-asks.js';
+import { askDismissalsKey, readAskDismissals, waitSignature, type RequestRecord, type AskDismissals, type AskDismissalState } from '../domain/task-asks.js';
+import type { TodoAskContext } from './task-todos.js';
+import type { TodoRoute } from '../domain/todos.js';
+import { taskPath } from '../domain/console-links.js';
 
 export { CapabilityError, NotFoundError, ValidationError } from './errors.js';
 
@@ -4211,6 +4216,14 @@ export class KarmaxApi {
   private todoService?: TaskTodos;
   private get todos(): TaskTodos { return this.todoService ??= new TaskTodos(this.deps.store); }
 
+  /** The task's page in the console: where its derived "You" items are acted on. */
+  private async todoTaskPath(task: Pick<TaskRecord, 'id' | 'num' | 'projectId'> | undefined): Promise<string | undefined> {
+    const project = task && await this.deps.store.getProject(task.projectId).catch(() => undefined);
+    if (!task || !project) return undefined;
+    const organization = project.organizationId ? await this.deps.store.getOrganization(project.organizationId).catch(() => undefined) : undefined;
+    return taskPath({ id: task.id, ...(task.num != null ? { num: task.num } : {}) }, project, organization);
+  }
+
   /** A caller as the list names it: a person, the task's own agents (one
    *  "Agent"), or another task's agent. */
   private todoCaller(caller: ScopedToken, taskId: string): TodoCaller {
@@ -4228,10 +4241,192 @@ export class KarmaxApi {
     return { task, caller: this.todoCaller(record, taskId) };
   }
 
-  /** `GET /api/tasks/:id/todos`: the items, and which Reviews of it wait on the caller. */
+  /** `GET /api/tasks/:id/todos`: the items — what the task waits on from people among them — and which Reviews of it wait on the caller. */
   async listTodos(token: string, taskId: string): Promise<TodoList> {
-    const { caller } = await this.todoTask(token, taskId, false);
-    return this.todos.list(taskId, caller, (await this.deps.store.taskSnapshotAsync(taskId)) ?? undefined);
+    const { task, caller } = await this.todoTask(token, taskId, false);
+    const reader = await this.require(token, 'get_task', { projectId: task.projectId, taskId });
+    const snapshot = (await this.deps.store.taskSnapshotAsync(taskId)) ?? undefined;
+    const view = snapshot && await this.withLiveWait(taskId, snapshot).catch(() => snapshot);
+    return this.todos.list(taskId, caller, view, await this.todoAsks(token, reader, task, view));
+  }
+
+  /**
+   * What `reader`'s list shows of the task's asks (wiki features/task-todos §
+   * Derived "You" items): every request of task #1093's catalogue with their
+   * part in it — whether they may decide it, else whom it waits on, and its
+   * Ignore when theirs — the questions put aside, and who decides its wait
+   * and its Review. The same rules as each request's own buttons.
+   */
+  private async todoAsks(token: string, reader: ScopedToken | undefined, task: TaskRecord, view: TaskView | undefined): Promise<TodoAskContext> {
+    const project = await this.deps.store.getProject(task.projectId).catch(() => undefined);
+    const organizationId = project?.organizationId ?? 'org_personal';
+    const notNowRoute = (itemId: string): TodoRoute => ({ method: 'POST', path: `/api/tasks/${encodeURIComponent(task.id)}/todos/${encodeURIComponent(itemId)}/dismiss` });
+    const requests = await taskRequests(this.deps.store, organizationId, task.id,
+      reader ? (raw) => this.decideTaskRequest(token, reader, task, organizationId, raw, notNowRoute) : undefined).catch(() => []);
+    const userId = reader && speakingUser(reader);
+    const names = async (users: string[]) => (await decidersText(this.deps.store, users.map((id) => `user:${id}`))) || undefined;
+    let question: TodoAskContext['question'];
+    const wait = view?.status === 'waiting' ? view.waitingFor : undefined;
+    if (reader && wait?.kind === 'human') {
+      const audience = await this.deps.store.humanAudience(task.id).catch(() => [] as string[]);
+      const asks = !audience.length || (!!userId && audience.includes(userId)) || (reader.kind === 'agent' && reader.taskId !== task.id);
+      question = asks ? { mayDecide: true } : { mayDecide: false, ...(await names(audience) ? { waitingOn: await names(audience) } : {}) };
+    } else if (reader && wait?.kind === 'parent' && task.parentTaskId) {
+      const parent = await this.deps.store.getTask(task.parentTaskId).catch(() => undefined);
+      question = reader.kind === 'agent' && reader.taskId === task.parentTaskId ? { mayDecide: true }
+        : { mayDecide: false, waitingOn: `Task ${parent?.num != null ? `#${parent.num}` : task.parentTaskId}'s agent` };
+    }
+    let review: TodoAskContext['review'];
+    if (view?.stage === 'review') {
+      const reviewers = await this.deps.store.reviewAudienceOf(task.id).catch(() => [] as string[]);
+      review = { named: !!task.confirmationPolicy, ...(await names(reviewers) ? { waitingOn: await names(reviewers) } : {}) };
+    }
+    return { path: await this.todoTaskPath(task), requests, dismissals: await this.askDismissals(task.id), question, review,
+      ...(reader && reader.taskId !== task.id ? { notNowRoute } : {}) };
+  }
+
+  /**
+   * `reader`'s part in one open request of a task (task #1093): whether they
+   * may decide it — the same answer its own route gives, and its buttons
+   * show — else whom it waits on, and its Ignore if they may use it.
+   */
+  private async decideTaskRequest(token: string, reader: ScopedToken, task: TaskRecord, organizationId: string, raw: RawRequest,
+    notNowRoute: (itemId: string) => TodoRoute): Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'dismissRoute'>> {
+    const org = `?organizationId=${encodeURIComponent(organizationId)}`;
+    const resolve = (base: string, id: string): TodoRoute => ({ method: 'POST', path: `${base}/${encodeURIComponent(id)}/resolve${org}`, body: { action: 'dismiss' } });
+    const userId = speakingUser(reader);
+    const check = async (capability: Capability, scope: { projectId?: string; organizationId?: string }) =>
+      (await this.deps.tokens.check(token, capability, { organizationId, ...scope })).ok;
+    switch (raw.kind) {
+      case 'permission': {
+        const view = await this.permissionDecisionView(token, reader, raw.request, task, organizationId);
+        return { mayDecide: !!(view.mayApprove || view.mayDeny), ...(view.waitingOn ? { waitingOn: view.waitingOn } : {}),
+          ...(view.mayDeny ? { dismissRoute: resolve('/api/permission-requests', raw.request.id) } : {}) };
+      }
+      case 'authorization': {
+        const view = await this.authorizationDecisionView(token, reader, raw.request);
+        return { mayDecide: !!(view.mayApprove || view.mayDeny), ...(view.waitingOn ? { waitingOn: view.waitingOn } : {}),
+          ...(view.mayDeny ? { dismissRoute: resolve('/api/authorization-requests', raw.request.id) } : {}) };
+      }
+      case 'credential': {
+        const view = await this.credentialDecisionView(token, reader, raw.request, organizationId);
+        return { mayDecide: !!(view.mayApprove || view.mayDeny), ...(view.waitingOn ? { waitingOn: view.waitingOn } : {}),
+          ...(view.mayDeny && reader.taskId !== raw.request.taskId ? { dismissRoute: { method: 'POST', path: `/api/vault/requests/${encodeURIComponent(raw.request.id)}/resolve${org}`, body: { action: 'dismiss' } } } : {}) };
+      }
+      case 'connection': case 'account': case 'project-account': {
+        const c = raw.request;
+        const may = raw.kind === 'account' ? !!userId && c.ownerId === userId
+          : raw.kind === 'project-account' ? await check(PROJECT_OWNER_CAPABILITY, { projectId: c.ownerProjectId })
+          : await check('task:edit', { projectId: task.projectId });
+        const waitingOn = may ? undefined : raw.kind === 'account' ? (await this.deps.store.userDisplayName(c.ownerId!)) ?? undefined
+          : await this.holdersText(organizationId, [{ capabilities: [raw.kind === 'project-account' ? PROJECT_OWNER_CAPABILITY : 'task:edit'],
+            projectId: raw.kind === 'project-account' ? c.ownerProjectId : task.projectId }]);
+        return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}),
+          ...(may ? { dismissRoute: { method: 'POST', path: `/api/connections/${encodeURIComponent(c.id)}/dismiss${org}` } } : {}) };
+      }
+      case 'repository-access': {
+        const may = !!userId && raw.request.approvers.some((approver) => approver.userId === userId);
+        const waitingOn = may ? undefined : await decidersText(this.deps.store, raw.request.approvers.map((approver) => `user:${approver.userId}`));
+        return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}),
+          ...(may ? { dismissRoute: resolve('/api/repository-access-requests', raw.request.id) } : {}) };
+      }
+      case 'spend': {
+        // Cards are a project's or an organization's: payment:write there decides (SPEC §8).
+        const may = await check('payment:write', { projectId: task.projectId });
+        const waitingOn = may ? undefined : await this.holdersText(organizationId, [{ capabilities: ['payment:write'], projectId: task.projectId }]);
+        // A spend has no Ignore of its own: it is put aside on the list, as a question is.
+        return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}), ...(may ? { dismissRoute: notNowRoute(`spend:${raw.request.id}`) } : {}) };
+      }
+    }
+  }
+
+  /**
+   * Whether `caller` may decide a credential request, as its resolve route
+   * answers (task #1093): `credential:write` or the asking project's
+   * maintainers decide, approving also needs the item's reveal authority
+   * (a project's own item: its maintainers); the asking task's parent may
+   * decline. Else whom it waits on.
+   */
+  async credentialDecisionView(token: string, caller: ScopedToken, request: CredentialAccessRequest, organizationId: string,
+    scope: { projectId?: string; organizationId?: string } = { organizationId }): Promise<{ mayApprove?: boolean; mayDeny?: boolean; waitingOn?: string }> {
+    if (request.status !== 'pending') return {};
+    const store = this.deps.store;
+    const askerProject = await store.taskProjectIdAsync(request.taskId);
+    const check = async (capability: Capability, at: { projectId?: string; organizationId?: string }) =>
+      (await this.deps.tokens.check(token, capability, at)).ok;
+    const writes = await check('credential:write', scope) || await check(PROJECT_OWNER_CAPABILITY, { projectId: askerProject, organizationId });
+    const parentDeclines = caller.kind === 'agent' && (await store.getTask(request.taskId))?.parentTaskId === caller.taskId;
+    const item = request.itemId ? await new VaultItems(store, undefined, undefined, organizationId).get(request.itemId).catch(() => undefined) : undefined;
+    const reveals = await check(ORGANIZATION_OWNER_CAPABILITY.reveal, { organizationId })
+      || (!!item?.ownerProjectId && await check(PROJECT_OWNER_CAPABILITY, { projectId: item.ownerProjectId, organizationId }));
+    const mayApprove = writes && (!item || reveals);
+    const waitingOn = mayApprove ? undefined : await this.holdersText(organizationId, [
+      { capabilities: [ORGANIZATION_OWNER_CAPABILITY.reveal, ORGANIZATION_OWNER_CAPABILITY.manage] },
+      // A project's own item is its maintainers' too; an organization's, its vault's.
+      ...((item ? item.ownerProjectId : askerProject) ? [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: (item ? item.ownerProjectId : askerProject)! }] : [])]);
+    return { mayApprove, mayDeny: writes || parentDeclines, ...(waitingOn ? { waitingOn } : {}) };
+  }
+
+  /** Questions (and spends) people put aside on a task's list, by item id. */
+  private async askDismissals(taskId: string): Promise<AskDismissals> {
+    const raw = await this.deps.store.kvGet(askDismissalsKey(taskId)).catch(() => undefined);
+    try { return readAskDismissals(raw ? JSON.parse(raw) : undefined).items; } catch { return {}; }
+  }
+
+  /**
+   * `POST /api/tasks/:id/todos/:itemId/dismiss`: put aside a question, an
+   * error to look at, or a spend ("Not now"), without answering it. It leaves
+   * the reader's open items and For me; the agent is told — at once if the
+   * task would otherwise wait on it for ever, else on its next turn, as it
+   * carries on at its deadline anyway. Asked again, it is a new item. A
+   * request's Ignore is its own route (the item's `dismissRoute`).
+   */
+  async dismissTodo(token: string, taskId: string, itemId: string): Promise<TodoList> {
+    const { task, caller } = await this.todoTask(token, taskId, true);
+    const list = await this.listTodos(token, taskId);
+    const item = list.items.find((candidate) => candidate.id === itemId);
+    if (!item?.kind) throw new NotFoundError(`no question or request ${itemId} waits on task ${taskId}`);
+    if (item.done || item.dismissed) return list;
+    if (!item.dismissRoute) throw new CapabilityError(item.kind === 'review' || item.kind === 'review-named'
+      ? 'A Review is not put aside: confirm it, or send the task back with a message'
+      : `${item.waitingOn ? `This waits on ${item.waitingOn}` : 'This is not yours to put aside'}.`);
+    if (!item.dismissRoute.path.startsWith(`/api/tasks/${encodeURIComponent(taskId)}/todos/`))
+      throw new ValidationError(`${itemId} is a request: ignore it with its own route (${item.dismissRoute.method} ${item.dismissRoute.path})`);
+    const view = task.lastView;
+    const at = Date.now();
+    const signature = item.wait && view?.waitingFor ? waitSignature(view.waitingFor.detail, view.waitingFor.until) : undefined;
+    const { kvUpdate } = await import('../scheduling/state.js');
+    await kvUpdate<AskDismissalState>(this.deps.store, askDismissalsKey(taskId), (previous) => {
+      const state = readAskDismissals(previous);
+      state.items[itemId] = { by: caller.actor, at };
+      if (signature && !state.waits.includes(signature)) state.waits = [...state.waits, signature].slice(-50);
+      return state;
+    });
+    await this.deps.store.appendAudit({ principalId: caller.principal, action: 'todo.dismissed', scopeKey: `project:${task.projectId}`,
+      detail: { taskId, itemId, kind: item.kind, title: item.title, by: caller.actor } });
+    // Off For me with it (materializeInbox), and every open page re-reads.
+    await this.deps.store.appendEvent({ taskId, type: 'ask.dismissed', ts: at, payload: { itemId, kind: item.kind, wait: !!item.wait, by: caller.actor } });
+    const who = (await this.todos.label(caller.actor)) ?? 'Someone';
+    const note = `${who} put aside "${item.title}" (Not now) without answering it.`;
+    // A wait with no deadline would wait on a question nobody now sees: the agent hears it now.
+    const forever = item.wait && view?.status === 'waiting' && !view.waitingFor?.until;
+    if (forever && view?.actions?.some((action) => action.name === SIG.followUp)) {
+      try {
+        await this.deliverSignal('message_agent', token, task.id, SIG.followUp,
+          `${note} Carry on without it, or ask again later if you still need it.`, undefined, undefined, undefined, undefined, undefined,
+          await this.speaker(await this.require(token, 'message_agent', { projectId: task.projectId, taskId: task.id })));
+        return this.listTodos(token, taskId);
+      } catch { /* told on its next turn instead */ }
+    }
+    await this.todos.addAskNotice(taskId, note);
+    return this.listTodos(token, taskId);
+  }
+
+  /** `PUT /api/tasks/:id/todos` {order}: put the items in this order. */
+  async orderTodos(token: string, taskId: string, order: unknown): Promise<TodoList> {
+    const { task, caller } = await this.todoTask(token, taskId, true);
+    await this.todos.order(taskId, task.projectId, caller, order);
+    return this.listTodos(token, taskId);
   }
 
   /** `POST /api/tasks/:id/todos`: add an item, or update the one with that `id`. */
@@ -4788,7 +4983,8 @@ export class KarmaxApi {
       // Its to-do list, as this reader sees it (wiki features/task-todos): on
       // the view, so every re-read the page makes (events, change notices) keeps it current.
       // (A viewer the token check did not name reads it without "mine" or its Reviews.)
-      const todos = await (async () => this.todos.list(taskId, viewer ? this.todoCaller(viewer, taskId) : undefined, { ...view, subTaskSummaries }))()
+      const todos = await (async () => task && this.todos.list(taskId, viewer ? this.todoCaller(viewer, taskId) : undefined, { ...view, subTaskSummaries },
+        await this.todoAsks(token, viewer, task, view)))()
         .catch(() => undefined);
       return {
         ...view,

@@ -45,7 +45,7 @@ describe('Karmax conversation share acquisition', () => {
     vi.mocked(network.publicShareFetch).mockImplementation(async () => new Response(
       '<!DOCTYPE html><title>Just a moment...</title>', { status: 403, headers: { 'content-type': 'text/html' } }));
     await expect(importShare(`https://claude.ai/share/${id}`)).rejects.toThrow(
-      `claude.ai refused to send this share to tavya (HTTP 403). Open https://claude.ai/api/chat_snapshots/${id}?rendering_mode=messages&render_all_tools=true in your browser`);
+      `claude.ai refused to send this share to tavya. Open https://claude.ai/api/chat_snapshots/${id}?rendering_mode=messages&render_all_tools=true in your browser`);
   });
   it.each(['chatgpt.com'])('converts guarded %s HTML locally into context and native history', async host => {
     vi.mocked(network.publicShareFetch).mockImplementation(async () => new Response('<html><div data-message-author-role="user">Guarded share message</div></html>'));

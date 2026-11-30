@@ -75,7 +75,7 @@ it('ticks, adds and confirms from the to-do card through the real API, live in a
     await card.locator('#todo-plus').click();
     await card.locator('#todo-new').fill('Announce it on the blog');
     await card.locator('#todo-new').press('Enter');
-    await expect.poll(async () => (await api.listTodos(agent, task.id)).items.map((entry) => entry.text)).toContain('Announce it on the blog');
+    await expect.poll(async () => (await api.listTodos(agent, task.id)).items.map((entry) => entry.title)).toContain('Announce it on the blog');
     await other.locator('#task-todos .todo-text', { hasText: 'Announce it on the blog' }).waitFor();
     // The agent hears both on its next turn, quietly.
     expect(await api.takeTodoNotice(task.id)).toMatch(/ticked off "Write the release notes"[\s\S]*added "Announce it on the blog"/);
