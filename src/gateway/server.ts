@@ -53,6 +53,7 @@ import { KarmaxApi, CapabilityError, ValidationError } from '../platform/api.js'
 import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PushSubscriptionRecord, TaskRecord, TaskView, WorldProviderConnection } from '../domain/types.js';
 import { BRAND_FILES, brandIconOf, isBrandIcon, isSkin, isTaskList, siteNameError, siteNameOf, skinOf, taskListOf, BRAND } from '../domain/brand.js';
 import { Store } from '../store/db.js';
+import { publicErrorMessage } from '../domain/public-error.js';
 import { ProjectTransfers, ProjectTransferError } from '../platform/project-transfer.js';
 import { AttachmentStore, AttachmentError, MAX_FILE_BYTES, MAX_IMAGE_BYTES } from '../store/attachments.js';
 import { ConversationImportError, MAX_CONVERSATION_IMPORT_BYTES } from '../store/conversation-imports.js';
@@ -99,12 +100,12 @@ type Repository = import('../domain/types.js').Repository;
 import { projectArtifactGallery, type GalleryArtifact } from '../platform/artifact-gallery.js';
 import { checkOfflinePins, OFFLINE_CHECK_MAX } from '../world/offline-files.js';
 import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, projectRepositoryCredential, splitPath, type FileNode, type FileView, type OpenedFile } from '../world/project-files.js';
-import { attemptKey, filesViewOpens, linkedTaskView, listTaskBranchViews, projectTaskByKey, taskBranchView } from '../platform/task-branch-views.js';
+import { attemptKey, filesViewOpens, linkedTaskView, listTaskBranchViews, projectTaskByKey, taskBranchView, taskViewLabel } from '../platform/task-branch-views.js';
 import { CHANGE_LIMITS, FileConflictError, ProjectFileChanges, type FileChange, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
 import { createFileShare, currentFileShare, projectFileShares, publicFileShare, publicFilesHtml, revokeFileShare, type FileShare } from './file-sharing.js';
 import { cliVersionOf, olderVersion } from '../domain/cli-version.js';
 import { ResourceTooLargeError, WorkspaceConflict, WorldNotRunningError } from '../world/resources.js';
-import { acpModels, claudeModelCatalog, claudeModels, codexModelCatalog, codexModels, opencodeModels, openCodeKeyModels, openCodeLoginModels, mergeModels,
+import { KIMI_CODE_MODELS, acpModels, claudeModelCatalog, claudeModels, codexModelCatalog, codexModels, opencodeModels, openCodeKeyModels, openCodeLoginModels, mergeModels,
   modelDiscoveryFailureReason, type ModelCatalog } from '../agent/models.js';
 import { ARTIFICIAL_ANALYSIS_KEY_ENV, ArtificialAnalysis, toBenchmarks, type ModelBenchmarks } from '../agent/model-benchmarks.js';
 import type { IdentityService } from '../auth/identity.js';
@@ -802,6 +803,11 @@ export function toPublicPayload(value: unknown): unknown {
     out[key] = toPublicPayload(item);
   }
   if (taskView) {
+    // A failure a task waits on is shown as every error answer is: in plain
+    // words, without the command that failed or this server's folders.
+    const waiting = out.waitingFor as { reason?: unknown; detail?: unknown } | undefined;
+    if (waiting?.reason === 'error' && typeof waiting.detail === 'string')
+      out.waitingFor = { ...waiting, detail: publicErrorMessage(waiting.detail, serverRoots()) };
     // A task without a computer has no workspace: no terminal, files or previews.
     out.worldAvailable = !(handle && isComputerless(handle.kind)) && Boolean(handle || input.worldPath);
     if (handle) {
@@ -817,6 +823,11 @@ export function toPublicPayload(value: unknown): unknown {
     }
   }
   return out;
+}
+
+/** The folders this server keeps its own things in, never named to a caller (publicErrorMessage). */
+function serverRoots(): string[] {
+  return [paths().home, paths().content, os.tmpdir(), process.cwd()];
 }
 
 /** Conventional gateway port. If it's taken we walk upward (findFreePortFrom),
@@ -8077,6 +8088,9 @@ export class Gateway {
         const sub = wikiMatch[3];
         const selector = {
           ...(url.searchParams.get('taskId') ? { taskId: String(url.searchParams.get('taskId')) } : {}),
+          // A task's version as `?task=` names it (its number, or an attempt's id), another attempt by `attempt`.
+          ...(url.searchParams.get('task') ? { task: String(url.searchParams.get('task')) } : {}),
+          ...(url.searchParams.get('attempt') ? { attempt: attemptParam(url.searchParams.get('attempt')!) } : {}),
           ...(url.searchParams.get('branch') ? { branch: String(url.searchParams.get('branch')) } : {}),
           // A link a task wrote without naming a branch: resolved by KarmaxApi on every request.
           ...(url.searchParams.get('from') ? { from: String(url.searchParams.get('from')) } : {}),
@@ -8092,8 +8106,13 @@ export class Gateway {
           }
           if (sub === 'page') {
             if (method === 'GET') {
-              const read = await api.readWikiResolved(token, scope, id, String(url.searchParams.get('path') ?? ''), selector);
-              return 'page' in read ? this.json(res, 200, read.page) : this.json(res, 404, { error: 'wiki page not found' });
+              const asked = String(url.searchParams.get('path') ?? '');
+              const read = await api.readWikiResolved(token, scope, id, asked, selector);
+              // One page of the version asked for: a task's version that is gone is no page of it.
+              const view = read.view as { gone?: true; notice?: string; taskId?: string; branch?: string } | undefined;
+              if (view?.gone) return this.json(res, 404, { error: view.notice });
+              return 'page' in read ? this.json(res, 200, read.page)
+                : this.json(res, 404, { error: await wikiPageMissing(asked, view, this.deps.store) });
             }
             if (method === 'PUT') {
               const b = await this.body(req);
@@ -10774,9 +10793,11 @@ export class Gateway {
     ]);
     // tavya's included model, first: it runs on the compute credit, with no
     // login or key of the organization's own (wiki features/included-model).
+    const listed = included ? (await openCodeKeyModels(['openrouter']).catch(() => []))
+      .find((model) => model.id === `openrouter/${included.model}`) : undefined;
     const includedEntry = included ? [{ id: `openrouter/${included.model}`,
-      displayName: `${(await openCodeKeyModels(['openrouter']).catch(() => []))
-        .find((model) => model.id === `openrouter/${included.model}`)?.displayName ?? included.model} · included`,
+      displayName: `${listed?.displayName ?? included.model} · included`,
+      ...(listed?.effort ? { effort: listed.effort } : {}),
       description: 'Included: charged to your compute credit, no login needed' }] : [];
     const opencode = mergeModels([includedEntry, opencodeLogins, opencodeKeys]);
     // Discovery is best-effort (offline/old CLI/expired login). Keep the existing
@@ -10789,8 +10810,7 @@ export class Gateway {
       // With no OpenCode credential at all, a few real models show what a key
       // would unlock; a task on one waits for that key (Credentials).
       opencode: opencode.length ? opencode : [
-        { id: 'kimi/kimi-for-coding' },
-        { id: 'kimi/k3', effort: ['low', 'high', 'max'] },
+        ...KIMI_CODE_MODELS,
         { id: 'anthropic/claude-sonnet-5' },
         { id: 'openrouter/anthropic/claude-sonnet-5' },
       ],
@@ -12185,8 +12205,10 @@ export class Gateway {
     const branch = url.searchParams.get('branch');
     const from = url.searchParams.get('from');
     if (taskKey) {
-      const task = await projectTaskByKey(this.deps.store, projectId, taskKey);
-      if (!task) return { error: 'No such task in this project.', status: 404 };
+      const attempt = url.searchParams.get('attempt');
+      const task = await projectTaskByKey(this.deps.store, projectId, taskKey, attempt ? attemptParam(attempt) : undefined);
+      if (!task) return { error: attempt && await projectTaskByKey(this.deps.store, projectId, taskKey)
+        ? `That task has no attempt ${attempt}.` : 'No such task in this project.', status: 404 };
       if (!(await this.deps.tokens.check(token, 'task:read', { projectId, taskId: task.id })).ok) return { error: 'missing capability task:read', status: 403 };
       return { kind: 'task', taskId: task.id };
     }
@@ -12934,10 +12956,17 @@ export class Gateway {
   }
 
   private json(res: http.ServerResponse, status: number, obj: unknown) {
-    const body = JSON.stringify(toPublicPayload(obj ?? null));
+    const body = JSON.stringify(toPublicPayload(status >= 400 ? this.publicError(obj) : obj ?? null));
     res.writeHead(status, { 'content-type': 'application/json; charset=utf-8',
       'x-karmax-cell': this.deps.cellId ?? 'local' });
     res.end(body);
+  }
+  /** An error answer in plain words: never the command that failed, nor a
+   * folder of this server's (publicErrorMessage). Every route answers
+   * through `json`, so none can leak one. */
+  private publicError(obj: unknown): unknown {
+    if (!obj || typeof obj !== 'object' || typeof (obj as { error?: unknown }).error !== 'string') return obj ?? null;
+    return { ...obj, error: publicErrorMessage((obj as { error: string }).error, serverRoots()) };
   }
   private downloadJson(res: http.ServerResponse, filename: string, obj: unknown) {
     const body = `${JSON.stringify(toPublicPayload(obj ?? null), null, 2)}\n`;
@@ -13489,4 +13518,19 @@ async function cleanupExpiredResourceUploads(store: Store,
 function routeTemplate(path: string): string {
   return path.split('/').map((segment) => /^[a-z]{2,12}_[a-z0-9]{8,}$/i.test(segment) || /^\d+$/.test(segment)
     || /^[0-9a-f-]{16,}$/i.test(segment) ? ':id' : segment).join('/').slice(0, 200);
+}
+
+/** `?attempt=`: which attempt of the task `?task=` names, counted from 1. */
+function attemptParam(value: string): number {
+  const attempt = Number(value);
+  if (!Number.isInteger(attempt) || attempt < 1) throw new ValidationError('attempt is a whole number, counted from 1');
+  return attempt;
+}
+
+/** A wiki page the version asked for does not have, said with which version that was. */
+async function wikiPageMissing(page: string, view: { taskId?: string; branch?: string } | undefined, store: Store): Promise<string> {
+  const task = view?.taskId ? await store.getTask(view.taskId) : undefined;
+  const where = task ? ` in task ${taskViewLabel(task.num, (task.attemptNumber ?? 1) > 1 ? task.attemptNumber : undefined)}'s version of the wiki`
+    : view?.branch && view.branch !== 'main' ? ` on wiki branch ${view.branch}` : ' in the wiki';
+  return `There is no page ${page || '(none named)'}${where}`;
 }

@@ -44,6 +44,7 @@ import type { AdapterTurn, AgentAdapter, PlatformToolContext, TurnInput } from '
 import { runChatCompletionsTurn } from './computerless.js';
 import { ClaudeAdapter } from './claude.js';
 import { BRAND } from '../domain/brand.js';
+import { KIMI_CODE_EFFORT, OPENCODE_REFUSED_EFFORT } from './effort.js';
 import { ProviderOutage, ProviderStreamError, SandboxProviderFailure } from './limits.js';
 import { ensureOpenCodeLoginFresh, OPENCODE_SANDBOX_REFRESH_MARGIN_MS, openCodeRefresher, staleOpenCodeEntries } from './opencode-logins.js';
 
@@ -142,11 +143,19 @@ function openCodeConfig(profile: AgentProfile, hasApiKey: boolean, systemPrompt:
           baseURL: process.env.KARMAX_KIMI_BASE_URL ?? 'https://api.kimi.com/coding/v1',
           apiKey: '{env:KIMI_API_KEY}',
         },
-        models: {
-          k3: { name: 'Kimi K3' },
-          'kimi-for-coding': { name: 'Kimi K2.7 Code' },
-          'kimi-for-coding-highspeed': { name: 'Kimi K2.7 Code HighSpeed' },
-        },
+        // Their effort levels too: OpenCode knows a model's levels only from
+        // models.dev, which has no `kimi` provider, so without them every
+        // effort tavya offered for K3 was dropped.
+        models: Object.fromEntries(Object.entries({
+          k3: 'Kimi K3',
+          'kimi-for-coding': 'Kimi K2.7 Code',
+          'kimi-for-coding-highspeed': 'Kimi K2.7 Code HighSpeed',
+        }).map(([id, name]) => [id, {
+          name,
+          ...(KIMI_CODE_EFFORT[id]?.length
+            ? { variants: Object.fromEntries(KIMI_CODE_EFFORT[id]!.map((effort) => [effort, { reasoningEffort: effort }])) }
+            : {}),
+        }])),
       },
     };
   } else if (hasApiKey) {
@@ -155,11 +164,18 @@ function openCodeConfig(profile: AgentProfile, hasApiKey: boolean, systemPrompt:
     // process-local and the provider implementation remains OpenCode's official one.
     // Options the key comes with (OpenRouter routing on tavya's included key)
     // apply to the model as OpenCode names it within its provider.
+    // A level the pinned OpenCode would offer but cannot send is switched off,
+    // so a stale choice runs at the model's default instead of failing the turn.
     const id = model?.startsWith(`${provider}/`) ? model.slice(provider.length + 1) : undefined;
+    const refused = OPENCODE_REFUSED_EFFORT[provider] ?? [];
+    const modelConfig = {
+      ...(modelOptions ? { options: modelOptions } : {}),
+      ...(refused.length ? { variants: Object.fromEntries(refused.map((effort) => [effort, { disabled: true }])) } : {}),
+    };
     config.provider = {
       [provider]: {
         options: { apiKey: `{env:${apiKeyEnv(provider)}}` },
-        ...(modelOptions && id ? { models: { [id]: { options: modelOptions } } } : {}),
+        ...(id && Object.keys(modelConfig).length ? { models: { [id]: modelConfig } } : {}),
       },
     };
   }
@@ -290,29 +306,51 @@ function optionValues(option: SessionConfigOption): { value: string; name: strin
   );
 }
 
+/** OpenCode's ACP effort value for "no override": the model's own default. */
+const DEFAULT_EFFORT_VALUE = 'default';
+
 async function configureSession(
   ctx: any,
   sessionId: string,
   options: SessionConfigOption[] | null | undefined,
   profile: AgentProfile,
+  note: (title: string) => void = () => {},
 ): Promise<void> {
-  const set = async (category: string, desired: string | undefined) => {
-    if (!desired) return;
-    const option = options?.find((o) => o.category === category || o.id === category);
-    if (!option || option.type !== 'select') return;
-    const values = optionValues(option);
+  let current = options ?? [];
+  const option = (category: string) => current.find((o) => o.category === category || o.id === category);
+  const set = async (category: string, desired: string): Promise<boolean> => {
+    const found = option(category);
+    if (!found || found.type !== 'select') return false;
+    const values = optionValues(found);
     const hit = values.find((v) => v.value === desired)
       ?? values.find((v) => v.value.endsWith(`/${desired}`))
       ?? values.find((v) => v.name.toLowerCase() === desired.toLowerCase());
-    if (!hit || hit.value === option.currentValue) return;
-    await ctx.request(methods.agent.session.setConfigOption, {
+    if (!hit) return false;
+    if (hit.value === found.currentValue) return true;
+    const response = await ctx.request(methods.agent.session.setConfigOption, {
       sessionId,
-      configId: option.id,
+      configId: found.id,
       value: hit.value,
     });
+    // A model brings its own effort levels: the options read before it was
+    // chosen are the previous model's (a resumed session's, or the default's).
+    if (Array.isArray(response?.configOptions) && response.configOptions.length) current = response.configOptions;
+    return true;
   };
-  await set('model', profile.model);
-  await set('thought_level', profile.effort);
+  if (profile.model) await set('model', profile.model);
+  // OpenCode's ACP gives a new session the model's *first* level ("low",
+  // even "none") unless one is chosen, so no effort means its "default": the
+  // model's own, as the picker's "auto" promises.
+  const effort = option('thought_level');
+  if (!effort) {
+    if (profile.effort) note(`${profile.model ?? 'This model'} has no effort setting; ${profile.effort} was not applied`);
+    return;
+  }
+  if (profile.effort) {
+    if (await set('thought_level', profile.effort)) return;
+    note(`${profile.model ?? 'This model'} has no ${profile.effort} effort; it runs at its default`);
+  }
+  await set('thought_level', DEFAULT_EFFORT_VALUE);
 }
 
 function updateActivity(update: SessionUpdate, prior: Map<string, ToolCall>) {
@@ -765,7 +803,8 @@ export class AcpAdapter implements AgentAdapter {
           configOptions = created.configOptions;
         }
         ctx.onSession?.(sessionId);
-        await configureSession(agent, sessionId, configOptions, input.profile);
+        await configureSession(agent, sessionId, configOptions, input.profile, (title) =>
+          ctx.emitActivity({ id: 'acp-effort', kind: 'status', phase: 'completed', title }));
 
         const delta = (replayAll ? input.messages : messagesToDeliver(input)).filter((m) => m.role !== 'system');
         let prompt = conversationToPromptText(delta);

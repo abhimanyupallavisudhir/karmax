@@ -80,13 +80,14 @@ import { MAX_FILE_BYTES, MAX_FILES_BYTES_PER_MESSAGE, MAX_FILES_PER_MESSAGE, san
 import { WikiScope, wikiRoot, listWiki, readWikiPage, writeWikiPage, deleteWikiPage, moveWikiPage, collectDefaultPages, isDefaultDelivered, searchWiki, suggestWiki, safeWikiPath, parseFrontmatter, renderWikiToc, resolveBuiltins, BUILTIN_WIKI_ENTRIES, BUILTIN_WIKI_PREFIX } from '../wiki/wiki.js';
 import { copyRemoteWiki, RemoteWikiSnapshots } from '../wiki/remote-snapshot.js';
 import { ensureOrganizationWiki, organizationWikiPublishTarget } from '../wiki/organization-wiki.js';
-import { commitProjectWiki, ensureProjectWikiRepository, mutateAndPublishProjectWiki, projectWikiBranches, projectWikiBranchView, removeProjectWikiRepository, PROJECT_WIKI_BRANCH } from '../wiki/repository.js';
+import { commitProjectWiki, ensureProjectWikiRepository, fetchProjectWikiBranch, mutateAndPublishProjectWiki, projectWikiBranches, projectWikiBranchView, removeProjectWikiRepository, serializeProjectWikiOperation, WikiBranchMissing, PROJECT_WIKI_BRANCH } from '../wiki/repository.js';
 import { applyAgentSpec, defaultModel, defaultEffort, ProfileResolver, profileVisibleTo } from '../agent/profiles.js';
 import { defaultAgentProfile } from './readiness.js';
 import { looksLikeConversationUrl, PanagentError, publicConversationShare } from '../agent/panagent.js';
 import { importConversationShare } from '../agent/conversation-sources.js';
 import { SHARE_APPS } from '../agent/conversation-shares.js';
 import { hostLocal as deploymentHostLocal } from '../config/deployment.js';
+import { projectRepositoryCredential } from '../world/project-files.js';
 import { AuthorizationGrantError, LEVEL_AUDIENCES, type AuthorizationGap, type AuthorizationService, type EffectiveAuthorization } from './authorization.js';
 import { PermissionRequests, exactCapability, type PermissionRequest } from './permission-requests.js';
 import { AccessRequestError, RepositoryAccessRequests, type RepositoryAccessRequest } from '../integrations/repository-access.js';
@@ -105,7 +106,7 @@ import type { KarmaxBus } from '../contrib/bus.js';
 import type { WorldRegistry } from '../world/registry.js';
 import type { WorldHandle } from '../world/types.js';
 import { isRemoteWorldKind, worldRepos, worldRepoSource } from '../world/types.js';
-import { linkedTaskView, listTaskBranchViews, taskBranchView, wikiViewOpens } from './task-branch-views.js';
+import { linkedTaskView, listTaskBranchViews, projectTaskByKey, taskBranchView, taskLanded, taskViewLabel, wikiBranchOf, wikiViewOpens } from './task-branch-views.js';
 import { pullRequestHandle } from '../world/pr-view.js';
 import { repositoryBrokerCredentials } from '../world/hosted-git.js';
 import { brokerImportTaskBranch, brokerPublishBranch, brokerRefreshUpstream, describePublishFailures, type GitBrokerAuth } from '../world/git-broker.js';
@@ -562,11 +563,19 @@ export const LAPSE_RETRY_WINDOW_MS = 7 * 24 * 3600_000;
 export interface StoppingTask { id: string; num?: number; title: string; projectId: string; kind: 'series' | 'trigger' | 'task'; inside?: number }
 export interface PersonAutomations { stopping: StoppingTask[]; total: number }
 
-/** Which view of a wiki a request reads or writes: a task's checkout, a branch, or `from` a task's link (openWikiSelector). */
-type WikiSelector = { taskId?: string; branch?: string; from?: string };
+/** Which view of a wiki a request reads or writes (openWikiSelector): a
+ * task's version (`taskId`, or `task` as `?task=` takes it — its number or an
+ * attempt's id — with `attempt` to pick another attempt), a branch, or `from`
+ * a task's link. */
+type WikiSelector = { taskId?: string; task?: string; attempt?: number; branch?: string; from?: string };
+
+/** How long what the wiki's remote said of a branch is trusted before it is asked again. */
+const WIKI_REMOTE_BRANCH_MS = 30_000;
 
 export class KarmaxApi {
   private remoteWikiReadCache?: RemoteWikiSnapshots;
+  /** What the wiki's remote last said of a branch, per project and branch (wikiRemoteHas). */
+  private readonly wikiRemoteBranches = new Map<string, { at: number; has: Promise<boolean> }>();
   private get remoteWikiReads(): RemoteWikiSnapshots {
     return this.remoteWikiReadCache ??= new RemoteWikiSnapshots(
       path.join(this.deps.contentDir ?? paths().content, '.wiki-snapshots'));
@@ -10045,21 +10054,30 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       const requestedTask = selector.taskId ?? (caller.taskId && caller.taskId !== '*' ? caller.taskId : undefined);
       if (requestedTask) {
         const task = (await this.deps.store.getTask(requestedTask));
-        if ((!task || task.projectId !== id) && selector.taskId) throw new Error('wiki task must belong to this project');
+        if ((!task || task.projectId !== id) && selector.taskId) throw new NotFoundError('That task is not in this project');
         const handle = task
           ? ((await this.deps.store.currentWorld(requestedTask)) ?? task.lastView?.world) as WorldHandle | undefined
           : undefined;
         const repo = handle ? worldRepos(handle).find((candidate) => candidate.role === 'project-wiki') : undefined;
         if (repo && fs.existsSync(repo.root))
           return { root: repo.root, branch: repo.branch, taskId: requestedTask, writable: true, principal: caller.principal };
-        const branch = handle?.branch;
-        if (branch && projectWikiBranches(canonical).includes(branch))
-          return { root: projectWikiBranchView(this.deps.contentDir ?? paths().content, id, branch),
-            branch, taskId: requestedTask, writable: false, principal: caller.principal };
-        if (selector.taskId) throw new Error('that task has no available project-wiki checkout');
+        // Its branch, where the wiki repository has it: here (a world on this
+        // host) or, asked of one task by name, on its remote (a cloud task's,
+        // once published). Its own agent's reads stay on what is here.
+        const branch = handle ? wikiBranchOf(handle) : undefined;
+        const root = branch && (projectWikiBranches(canonical).includes(branch)
+          || (selector.taskId && repo && await this.wikiRemoteHas(id, branch)))
+          ? projectWikiBranchView(this.deps.contentDir ?? paths().content, id, branch) : undefined;
+        if (root) {
+          if (write && selector.taskId) throw new ValidationError(`${await this.taskWikiLabel(task!)}'s workspace is gone, so its wiki can only be read now`);
+          return { root, branch, taskId: requestedTask, writable: false, principal: caller.principal };
+        }
+        if (selector.taskId) throw new NotFoundError(await this.taskWikiGone(task!));
       }
       if (selector.branch && selector.branch !== PROJECT_WIKI_BRANCH) {
-        if (write) throw new Error('select a task world to edit a non-default wiki branch');
+        if (write) throw new ValidationError('Choose a task to edit a branch other than the default; a branch alone can only be read');
+        if (!projectWikiBranches(canonical).includes(selector.branch) && !(await this.wikiRemoteHas(id, selector.branch)))
+          throw new WikiBranchMissing(selector.branch);
         return { root: projectWikiBranchView(this.deps.contentDir ?? paths().content, id, selector.branch),
           branch: selector.branch, writable: false, principal: caller.principal };
       }
@@ -10241,16 +10259,30 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
   }
 
   /** Which view of the project wiki a request opens (task-branch-views.ts).
-   * `from=<task>` — a link that task wrote without naming a branch — is that
-   * attempt's checkout until it lands, else the default branch: resolved on
-   * every request, so a reload or a copied link follows the same live rule. A
-   * read of an explicit task whose branch is gone shows the default branch and
-   * says so (`gone`) instead of failing. A named branch wins over both. */
+   * `task` (+ `attempt`) names a task as `?task=` does and reads as its
+   * `taskId`. `from=<task>` — a link that task wrote without naming a branch
+   * — is that attempt's version until it lands, else the default branch:
+   * resolved on every request, so a reload or a copied link follows the same
+   * live rule. A read of an explicit task whose version is gone everywhere
+   * (its world released, its branch on neither the canonical repository nor
+   * its remote) shows the default branch and says so in plain words
+   * (`gone`, `notice`) instead of failing. A named branch wins over all. */
   private async openWikiSelector<T extends WikiSelector>(token: string, scope: WikiScope, id: string, selector: T, write: boolean)
-    : Promise<{ selector: Omit<T, 'from'>; gone?: true }> {
-    const { from, ...rest } = selector;
-    if (scope !== 'project' || rest.branch || (!rest.taskId && !from)) return { selector: rest };
-    const opens = wikiViewOpens(projectWikiBranches((await this.wikiScope(token, 'project', id, false)).root));
+    : Promise<{ selector: Omit<T, 'from' | 'task' | 'attempt'>; gone?: true; notice?: string }> {
+    const { from, task: key, attempt, ...rest } = selector;
+    if (scope !== 'project') return { selector: rest };
+    if (key && !rest.taskId && !rest.branch) {
+      const named = await projectTaskByKey(this.deps.store, id, key, attempt);
+      if (!named) {
+        const asked = /^#?\d+$/.test(key.trim()) ? `#${key.trim().replace(/^#/, '')}` : key.trim();
+        throw new NotFoundError(attempt !== undefined && await projectTaskByKey(this.deps.store, id, key)
+          ? `Task ${asked} has no attempt ${attempt}` : `There is no task ${asked} in this project`);
+      }
+      rest.taskId = named.id;
+    }
+    if (rest.branch || (!rest.taskId && !from)) return { selector: rest };
+    (await this.wikiScope(token, 'project', id, false));
+    const opens = this.wikiVersionOpens(id);
     if (!rest.taskId) {
       const linked = await linkedTaskView(this.deps.store, id, from!, opens);
       return { selector: linked ? { ...rest, taskId: linked.id } : rest };
@@ -10259,7 +10291,58 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     const task = await this.deps.store.getTask(rest.taskId);
     // Not this project's task: refused further on, as before.
     if (!task || task.projectId !== id || await taskBranchView(this.deps.store, task, opens)) return { selector: rest };
-    return { selector: { ...rest, taskId: undefined }, gone: true };
+    return { selector: { ...rest, taskId: undefined }, gone: true,
+      notice: `${await this.taskWikiGone(task)}; showing ${PROJECT_WIKI_BRANCH}` };
+  }
+
+  /** Whether one task's version of the project wiki still opens: the shared
+   * rule (task-branch-views.ts), its branch looked for on the wiki's remote
+   * too. */
+  private wikiVersionOpens(projectId: string) {
+    const canonical = ensureProjectWikiRepository(this.deps.contentDir ?? paths().content, projectId);
+    return wikiViewOpens(projectWikiBranches(canonical), (branch) => this.wikiRemoteHas(projectId, branch));
+  }
+
+  /** Whether the project wiki's remote (its GitHub repository, or tavya's
+   * own Git host) has `branch`, fetched into the canonical repository if so
+   * (fetchProjectWikiBranch). A cloud task's wiki branch lives in its world
+   * until it is published or its pull request opens, and then on the remote:
+   * never in the canonical repository. Asked again after
+   * WIKI_REMOTE_BRANCH_MS, so a branch pushed again shows its new commits. A
+   * project whose wiki has no remote has nothing there. */
+  private async wikiRemoteHas(projectId: string, branch: string): Promise<boolean> {
+    const key = `${projectId}\u0000${branch}`;
+    const known = this.wikiRemoteBranches.get(key);
+    if (known && Date.now() - known.at < WIKI_REMOTE_BRANCH_MS) return known.has;
+    const has = (async () => {
+      const repository = (await this.deps.store.projectWiki(projectId))?.repository;
+      if (!repository) return false;
+      // Read as Files reads the wiki's repository: tavya's grant or the GitHub
+      // App's where there is one, else (self-hosted) the host's own Git login.
+      const target = { remote: repository.sshUrl, credential: await projectRepositoryCredential(this.deps.store,
+        { hosted: this.deps.hosted, githubApp: this.deps.githubApp })(projectId, repository.sshUrl) };
+      const root = ensureProjectWikiRepository(this.deps.contentDir ?? paths().content, projectId);
+      return serializeProjectWikiOperation(root, () => fetchProjectWikiBranch(root, branch, target));
+    })();
+    if (this.wikiRemoteBranches.size >= 512) this.wikiRemoteBranches.delete(this.wikiRemoteBranches.keys().next().value!);
+    this.wikiRemoteBranches.set(key, { at: Date.now(), has });
+    has.catch(() => { if (this.wikiRemoteBranches.get(key)?.has === has) this.wikiRemoteBranches.delete(key); });
+    return has;
+  }
+
+  /** How a task is named when its wiki version is talked about: `Task #123`, `Task #123 · attempt 2`. */
+  private async taskWikiLabel(task: TaskRecord): Promise<string> {
+    const attempts = (await this.deps.store.attemptSummary(task.id))?.attempts ?? 1;
+    return `Task ${taskViewLabel(task.num, attempts > 1 ? task.attemptNumber ?? 1 : undefined)}`;
+  }
+
+  /** Why a task's version of the wiki cannot be read, in plain words. */
+  private async taskWikiGone(task: TaskRecord): Promise<string> {
+    const label = await this.taskWikiLabel(task);
+    const handle = ((await this.deps.store.currentWorld(task.id)) ?? task.lastView?.world) as WorldHandle | undefined;
+    if (!handle || !worldRepos(handle).some((repo) => repo.role === 'project-wiki')) return `${label} has no wiki changes`;
+    if (taskLanded(task)) return `${label} has landed, so its wiki changes are on ${PROJECT_WIKI_BRANCH}`;
+    return `${label}'s wiki branch no longer exists`;
   }
 
   async organizationWikiHistory(token: string, organizationId: string, rel?: string) {
@@ -10271,8 +10354,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
    * the fast synchronous path; remote worlds are snapshotted through the World
    * interface so the same wiki operations see their live branch. */
   async readWikiResolved(token: string, scope: WikiScope, id: string, rel = '', asked: WikiSelector = {}) {
-    const { selector, gone } = await this.openWikiSelector(token, scope, id, asked, false);
-    const said = <R extends { view?: object }>(read: R): R => (gone ? { ...read, view: { ...read.view, gone } } : read);
+    const { selector, gone, notice } = await this.openWikiSelector(token, scope, id, asked, false);
+    const said = <R extends { view?: object }>(read: R): R => (gone ? { ...read, view: { ...read.view, gone, notice } } : read);
     const remote = scope === 'project' ? await this.remoteWikiSnapshot(token, id, false, selector) : undefined;
     if (!remote) return said(await this.readWiki(token, scope, id, rel, selector));
     try {
@@ -10301,20 +10384,32 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     } finally { await remote?.release(); }
   }
 
+  /** Grep a wiki in the view asked for; `view` says which (a task's
+   * version, a branch), and whether a task's version was gone. */
   async searchWikiResolved(token: string, scope: WikiScope, id: string, query: string, asked: WikiSelector = {}) {
-    const { selector } = await this.openWikiSelector(token, scope, id, asked, false);
+    const { selector, gone, notice } = await this.openWikiSelector(token, scope, id, asked, false);
     const remote = scope === 'project' ? await this.remoteWikiSnapshot(token, id, false, selector) : undefined;
-    if (!remote) return (await this.searchWiki(token, scope, id, query, selector));
-    try { return { scope, id, query, hits: searchWiki(remote.root, query) }; }
+    if (!remote) {
+      const view = await this.wikiScope(token, scope, id, false, selector);
+      return { scope, id, query, hits: searchWiki(view.root, query), ...this.wikiViewSaid(scope, view, gone, notice) };
+    }
+    try { return { scope, id, query, hits: searchWiki(remote.root, query), ...this.wikiViewSaid(scope, { branch: remote.repo.branch, taskId: remote.taskId }) }; }
     finally { await remote.release(); }
   }
 
   async suggestWikiResolved(token: string, scope: WikiScope, id: string, query: string, asked: WikiSelector = {}) {
-    const { selector } = await this.openWikiSelector(token, scope, id, asked, false);
+    const { selector, gone, notice } = await this.openWikiSelector(token, scope, id, asked, false);
     const remote = scope === 'project' ? await this.remoteWikiSnapshot(token, id, false, selector) : undefined;
-    if (!remote) return (await this.suggestWiki(token, scope, id, query, selector));
+    if (!remote) return { ...(await this.suggestWiki(token, scope, id, query, selector)), ...(gone ? { view: { gone, notice } } : {}) };
     try { return { scope, id, query, suggestions: suggestWiki(remote.root, query) }; }
     finally { await remote.release(); }
+  }
+
+  /** Which view a project wiki answer came from, for a reply that is not a page. */
+  private wikiViewSaid(scope: WikiScope, view: { branch?: string; taskId?: string }, gone?: true, notice?: string) {
+    if (scope !== 'project') return {};
+    return { view: { ...(view.branch ? { branch: view.branch } : {}), ...(view.taskId ? { taskId: view.taskId } : {}),
+      ...(gone ? { gone, notice } : {}) } };
   }
 
   async saveWikiPageResolved(token: string, scope: WikiScope, id: string,
@@ -10428,7 +10523,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     if (!taskId || selector.branch) return undefined;
     const task = (await this.deps.store.getTask(taskId));
     if (!task || task.projectId !== projectId) {
-      if (selector.taskId) throw new Error('wiki task must belong to this project');
+      if (selector.taskId) throw new NotFoundError('That task is not in this project');
       return undefined;
     }
     const handle = ((await this.deps.store.currentWorld(taskId)) ?? task.lastView?.world) as WorldHandle | undefined;
@@ -10449,8 +10544,18 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     // files): browsing never wakes a sandbox, nor fails on one the provider
     // has since deleted ("Paused sandbox not found").
     if (!write && caller.taskId !== taskId) {
-      const running = (await this.deps.store.worldState(handle.id)) === 'ready';
+      const state = await this.deps.store.worldState(handle.id);
+      // A released world has nothing left to read: its branch is (wikiScope).
+      if (state === undefined || state === 'released') return undefined;
+      const running = state === 'ready';
       const saved = running || !this.deps.projectFiles ? undefined : await this.deps.store.latestWorldCheckpoint(handle.id);
+      // Stopped with nothing saved: what it published, rather than waking it.
+      // Only a world whose branch is nowhere else is opened to be read.
+      if (!running && !saved && selector.taskId) {
+        const branch = wikiBranchOf(handle);
+        const canonical = ensureProjectWikiRepository(this.deps.contentDir ?? paths().content, projectId);
+        if (projectWikiBranches(canonical).includes(branch) || await this.wikiRemoteHas(projectId, branch)) return undefined;
+      }
       const fromSave = saved ? async (root: string) => {
         if (!(await this.deps.projectFiles!.copySavedCheckout(taskId, 'project-wiki', root))) await copy(root);
       } : undefined;
