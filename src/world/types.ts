@@ -271,9 +271,15 @@ export function worldRepoSource(repo: WorldRepo): string {
 }
 
 /** Resolve a repo's merge/publish destination without letting the task's
- * creation-time target shadow a later in-flight target update. */
+ * creation-time target shadow a later in-flight target update. A repo never
+ * follows it to a branch setup found missing there: that repo's target is the
+ * branch setup chose instead (tavya-error 99f8e0d95f2fd5b1: a restore left cv
+ * following "master", which cv lacks, and GitHub refused its pull request). */
 export function worldRepoTarget(repo: WorldRepo, liveTarget: string): string {
-  return repo.targetPinned === false ? liveTarget : (repo.target ?? liveTarget);
+  const adjusted = repo.branchAdjustment;
+  const missing = adjusted && adjusted.target !== (adjusted.requestedTarget ?? adjusted.requestedBase)
+    ? adjusted.requestedTarget ?? adjusted.requestedBase : undefined;
+  return repo.targetPinned === false && liveTarget !== missing ? liveTarget : (repo.target ?? liveTarget);
 }
 
 export interface ExecResult {
