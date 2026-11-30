@@ -135,7 +135,7 @@ describe('a task without a computer', () => {
     try {
       const project = await h.store.createProject(newId('Assistant'), { worldProvider: 'e2b', defaultBase: 'main' });
       const agent = { provider: 'claude' as const, model: 'claude-opus-5-5' };
-      const readiness = await projectReadiness({ store: h.store, hosted: true, broker: h.broker }, { organizationId: 'org_personal', projectId: project.id },
+      const readiness = await projectReadiness({ store: h.store, hosted: true, broker: h.broker }, { organizationId: 'org_personal', projectId: project.id, person: undefined },
         [agent], { computerless: true });
       const gap = readiness.agents[0]!.need?.computerless;
       expect(readiness.agents[0]!.ready).toBe(false);

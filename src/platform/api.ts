@@ -90,6 +90,8 @@ import { hostLocal as deploymentHostLocal } from '../config/deployment.js';
 import { AuthorizationGrantError, LEVEL_AUDIENCES, type AuthorizationGap, type AuthorizationService, type EffectiveAuthorization } from './authorization.js';
 import { PermissionRequests, exactCapability, type PermissionRequest } from './permission-requests.js';
 import { AccessRequestError, RepositoryAccessRequests, type RepositoryAccessRequest } from '../integrations/repository-access.js';
+import { taskPerson } from './acting-person.js';
+import { personalLoginText } from '../domain/personal-logins.js';
 import { AuthorizationRequests, type AuthorizationRequest } from './authorization-requests.js';
 import { RESOLVE_AGENT_ENABLED } from '../config/features.js';
 import { confirmLayersOf } from '../domain/confirm.js';
@@ -1860,7 +1862,10 @@ export class KarmaxApi {
       (await this.validatePromptFiles(args.projectId, promptFiles));
       taskOverrides.files = promptFiles;
     }
-    const resolved = await this.resolveTaskParams(manifest, project, taskOverrides);
+    // Whom its main agent will act for: a fork of an Avatār, nobody.
+    const person = (await forkedAvatar(this.deps.store, project.id, taskOverrides['agent:do'], caller.humanSubject?.userId))
+      ? undefined : caller.humanSubject?.userId;
+    const resolved = await this.resolveTaskParams(manifest, project, taskOverrides, person);
     // Agents called in with `@` are not manifest fields; their specs ride in params.
     const agentValues: ValueMap = { ...resolved, ...calledAgentFields(taskOverrides) };
     const selectedAvatars = (await this.validateTaskAgents(caller, project, manifest, agentValues, undefined, internal.avatarRole));
@@ -2187,7 +2192,9 @@ export class KarmaxApi {
    * creation and draft queueing so both pick up the live defaults, and so an
    * unqueued task inherits any default change made after it was saved.
    */
-  private async resolveTaskParams(manifest: WorkflowManifest, project: Project, taskOverrides: ValueMap): Promise<ValueMap> {
+  private async resolveTaskParams(manifest: WorkflowManifest, project: Project, taskOverrides: ValueMap,
+    /** Whom its main agent acts for: the default agent must be one they can run (wiki features/personal-logins). */
+    person: string | undefined): Promise<ValueMap> {
     const getSettings = async (s: string, w: string) => (await this.deps.store.getSettings(s, w));
     const projectVals = (await projectSettingsFor(getSettings, project, manifest.name));
     const globalVals = (await globalSettingsFor(getSettings, manifest.name, project.organizationId));
@@ -2212,9 +2219,9 @@ export class KarmaxApi {
       resolved.remote = 'push';
     else if (this.deps.hosted && (resolved.remote === undefined || resolved.remote === 'none'))
       resolved.remote = 'pr';
-    (await this.materializeUnifiedAgents(resolved, project));
-    (await this.pinIncludedModelDefaults(manifest, resolved, project));
-    (await this.askEffort(resolved, layers, project));
+    (await this.materializeUnifiedAgents(resolved, project, person));
+    (await this.pinIncludedModelDefaults(manifest, resolved, project, person));
+    (await this.askEffort(resolved, layers, project, person));
 
     // Auto-detect the repo's branch policy when base/target weren't set anywhere,
     // instead of guessing "main" (which would make hosted task views disagree
@@ -2248,12 +2255,12 @@ export class KarmaxApi {
   /** Turn the compact Agent setting into concrete per-role input. Profile defaults
    * live outside parameter settings, so this final materialization must happen
    * after the parameter overlays have selected the child scope's form shape. */
-  private async materializeUnifiedAgents(resolved: ValueMap, project: Project): Promise<void> {
+  private async materializeUnifiedAgents(resolved: ValueMap, project: Project, person: string | undefined): Promise<void> {
     if (resolved.separateAgents !== false) return;
     let spec = resolved['agent:do'] as AgentSpec | undefined;
     if (!spec?.provider) {
       const resumeFrom = spec?.resumeFrom;
-      const { profile } = await this.defaultAgent('do', project);
+      const { profile } = await this.defaultAgent('do', project, person);
       const provider = (profile?.provider ?? this.deps.defaultAgentProvider ?? defaultProvider().provider) as Provider;
       const model = profile?.model ?? defaultModel(provider);
       const effort = profile?.effort ?? defaultEffort(provider);
@@ -2273,21 +2280,21 @@ export class KarmaxApi {
 
   /** The role's default agent in `project`: its Task default, or the included
    * model when the organization can't run that (wiki features/included-model § Default). */
-  private defaultAgent(role: string, project: Project) {
+  private defaultAgent(role: string, project: Project, person: string | undefined) {
     return defaultAgentProfile({ store: this.deps.store, hosted: this.deps.hosted === true, broker: this.deps.broker,
-      configHomes: this.deps.configHomes }, role, { organizationId: project.organizationId ?? 'org_personal', projectId: project.id },
+      configHomes: this.deps.configHomes }, role, { organizationId: project.organizationId ?? 'org_personal', projectId: project.id, person },
     (this.deps.defaultAgentProvider ?? defaultProvider().provider) as Provider);
   }
 
   /** A role that inherits a default its organization can't run is pinned to the
    * included model at queue, so the run never waits for a login nobody chose,
    * and a login connected later does not switch a running task's model. */
-  private async pinIncludedModelDefaults(manifest: WorkflowManifest, resolved: ValueMap, project: Project): Promise<void> {
+  private async pinIncludedModelDefaults(manifest: WorkflowManifest, resolved: ValueMap, project: Project, person: string | undefined): Promise<void> {
     for (const field of manifest.params) {
       if (field.type !== 'agent' || !field.role) continue;
       const spec = resolved[field.name] as AgentSpec | undefined;
       if (spec?.provider) continue;
-      const { profile, included } = await this.defaultAgent(field.role, project);
+      const { profile, included } = await this.defaultAgent(field.role, project, person);
       if (!included || !profile) continue;
       resolved[field.name] = {
         ...spec,
@@ -2306,12 +2313,12 @@ export class KarmaxApi {
    * which made Asks slow and dear (wiki features/computerless-tasks § What an
    * Ask costs). An inherited agent is pinned here, as the task form would.
    */
-  private async askEffort(resolved: ValueMap, layers: (ValueMap | undefined)[], project: Project): Promise<void> {
+  private async askEffort(resolved: ValueMap, layers: (ValueMap | undefined)[], project: Project, person: string | undefined): Promise<void> {
     if (!isComputerless((resolved.computer as { provider?: string } | undefined)?.provider)) return;
     if (layers.some((layer) => (layer?.['agent:do'] as AgentSpec | undefined)?.effort)) return;
     let spec = resolved['agent:do'] as AgentSpec | undefined;
     if (!spec?.provider) {
-      const { profile } = await this.defaultAgent('do', project);
+      const { profile } = await this.defaultAgent('do', project, person);
       const provider = (profile?.provider ?? this.deps.defaultAgentProvider ?? defaultProvider().provider) as Provider;
       const model = profile?.model ?? defaultModel(provider);
       spec = { ...spec, provider, ...(model ? { model } : {}),
@@ -2455,7 +2462,7 @@ export class KarmaxApi {
     // default (SPEC §10.4). Meta fields (profiles/draft/archived/triggers) aren't overrides.
     const { profiles, draft: _d, archived: _a, triggers: _t, triggerState: _ts, images, files, _authorization,
       _discardProgress, _workflowRunId, ...overrides } = task.params as Record<string, unknown>;
-    const resolved = await this.resolveTaskParams(manifest, project, overrides as ValueMap);
+    const resolved = await this.resolveTaskParams(manifest, project, overrides as ValueMap, await taskPerson(this.deps.store, task.id));
     if (caller) (await this.validateTaskAgents(caller, project, manifest, resolved, task.id));
     // Drafts re-resolve at queue time. Stamp that the resulting common branch
     // values already include repository fallback so provisioning must not apply
@@ -3667,7 +3674,7 @@ export class KarmaxApi {
     const start = project && this.resolveStart(task.workflow, task.workflowVersion, project.organizationId);
     if (!project || !start) return { specs: new Map<string, Partial<AgentSpec>>(), fromDefaults: new Set<string>(), resolvable: false };
     const overrides = stripPlatformMetadata({ ...task.params }) as ValueMap;
-    const resolved = await this.resolveTaskParams(start.manifest, project, overrides);
+    const resolved = await this.resolveTaskParams(start.manifest, project, overrides, await taskPerson(this.deps.store, task.id));
     const confirmer = start.manifest.params.find((f) => f.type === 'confirmer');
     const group = (await this.deps.store.attemptGroup(task.id));
     if (confirmer && group?.confirmer !== undefined) resolved[confirmer.name] = group.confirmer;
@@ -4562,7 +4569,8 @@ export class KarmaxApi {
     // that stays a draft may keep an over-broad request for later acceptance.
     if (project && start) {
       const { _agentAuthorization: _prior, ...overrides } = base;
-      const resolved = await this.resolveTaskParams(start.manifest, project, stripPlatformMetadata({ ...overrides }) as ValueMap);
+      const resolved = await this.resolveTaskParams(start.manifest, project, stripPlatformMetadata({ ...overrides }) as ValueMap,
+        await taskPerson(this.deps.store, taskId));
       const group = (await this.deps.store.attemptGroup(taskId));
       if (confirmerField && group?.confirmer !== undefined) resolved[confirmerField.name] = group.confirmer;
       const { specs, fromDefaults } = this.agentSpecsOf(start.manifest, { ...resolved, ...calledAgentFields(base) }, base);
@@ -4849,7 +4857,9 @@ export class KarmaxApi {
         // Whose account is missing: an OpenCode model's vendor, not the harness.
         ...(lease.need ? { provider: lease.need.provider } : {}),
         ...(lease.reason ? { reason: lease.reason } : {}),
-        ...(lease.detail ? { detail: lease.detail } : {}),
+        ...(lease.need?.personal ? { detail: personalLoginText(lease.need,
+          await __asyncCollections.map(lease.need.personal, async (userId) => userId ? this.deps.store.userDisplayName(userId) : undefined)) }
+          : lease.detail ? { detail: lease.detail } : {}),
         ...(lease.earliestResetAt !== undefined ? { earliestResetAt: lease.earliestResetAt } : {}),
         ...(lease.heldUntil !== undefined ? { until: lease.heldUntil } : {}),
       } };

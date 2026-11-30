@@ -450,10 +450,11 @@ describe('login sandboxes', () => {
 
 describe('a turn of a task without a computer on a subscription login', () => {
   async function setup(hosted: boolean, route: () => Promise<LoginSandboxRoute>) {
-    const org = await store.createOrganization({ name: `Turn ${hosted} ${Math.random()}` });
+    const org = await store.createOrganization({ name: `Turn ${hosted} ${Math.random()}`, ownerUserId: 'jane' });
     const project = await store.createProject(`Assistant ${Math.random()}`, { worldProvider: 'none' } as any, org.id);
+    // A personal login runs its person's tasks (tests/personal-logins.test.ts).
     const task = await store.createTask({ projectId: project.id, title: 'Ask', workflow: 'software-dev', workflowVersion: '1.0.0',
-      params: { prompt: 'hi', computer: { provider: 'none' } } as any });
+      params: { prompt: 'hi', computer: { provider: 'none' }, _authorization: { capabilities: ['task:read'], principal: 'user:jane' } } as any });
     const configHomes = new ConfigHomeManager(path.join(dir, 'homes'));
     const home = configHomes.ensure('claude', 'subscription', org.id);
     fs.writeFileSync(path.join(home, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-token' } }));
@@ -553,7 +554,7 @@ describe('readiness of a task without a computer on a login', () => {
     fs.writeFileSync(path.join(home, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-token' } }));
     const agent = { provider: 'claude' as const, model: 'claude-opus-5-5' };
     const ask = (hosted: boolean, route: () => Promise<LoginSandboxRoute>) => projectReadiness({ store, hosted, configHomes,
-      loginSandboxes: new LoginSandboxes({ store, worlds, route }) }, { organizationId: org.id }, [agent], { computerless: true });
+      loginSandboxes: new LoginSandboxes({ store, worlds, route }) }, { organizationId: org.id, person: undefined }, [agent], { computerless: true });
     const ready = (await ask(true, routeTo([{ provider: 'e2b' }]))).agents[0]!;
     expect(ready).toMatchObject({ ready: true, sandbox: true });
     // Every computer full right now: it still starts, and waits for one.

@@ -30,11 +30,18 @@ export const MODEL_PROVIDERS = [
  * X Premium through xAI's (x.ai/news/grok-opencode, 2026-05-21). Verdicts for
  * the rest (ChatGPT, Claude, Zen/Go, Kimi, Qwen, Google): docs/agent-providers.md.
  * `flag`: offered only where that Early-access flag is on.
+ * `onePerson`: sold to individuals only, by this name, so never a team plan
+ * (`loginPlan`); without it, whoever adds one is asked whose plan it is.
  */
-export const OPENCODE_SUBSCRIPTIONS: Readonly<Record<string, { label: string; slug: string; method: string; flag?: string }>> = {
+export const OPENCODE_SUBSCRIPTIONS: Readonly<Record<string, { label: string; slug: string; method: string; flag?: string; onePerson?: string }>> = {
   'github-copilot': { label: 'GitHub Copilot', slug: 'copilot', method: 'Login with GitHub Copilot' },
-  xai: { label: 'SuperGrok', slug: 'supergrok', method: 'SuperGrok Subscription', flag: 'supergrok-login' },
+  xai: { label: 'SuperGrok', slug: 'supergrok', method: 'SuperGrok Subscription', flag: 'supergrok-login', onePerson: 'supergrok' },
 };
+
+/** Harness logins sold to individuals only, by the plan's name: never a team
+ * plan, as `onePerson` is for a subscription signed in to through OpenCode.
+ * (Claude's and Codex's sign-ins say which plan they are: `loginPlan`.) */
+export const ONE_PERSON_LOGINS: Readonly<Record<string, string>> = {};
 
 /** The subscription OpenCode files under `vendor`, if tavya offers one. */
 export function openCodeSubscription(vendor: string | undefined) {

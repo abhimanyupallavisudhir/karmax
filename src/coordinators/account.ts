@@ -33,6 +33,7 @@ import {
 } from './names.js';
 import type { PlanHold, PlanInput, PlanOutput } from '../scheduling/planner.js';
 import type { AccountWaitReason } from '../workflows/contract.js';
+import { personalLoginText } from '../domain/personal-logins.js';
 
 /**
  * The token / account coordinator (SPEC §6.2). Same lease pattern as the merge
@@ -197,15 +198,23 @@ export interface AccountLeaseAnswer {
   reason?: AccountWaitReason;
   /** `login`: whose account the turn lacks (the harness, or an OpenCode
    * model's vendor), and whether one is only switched off. */
-  need?: { provider: string; off?: true };
+  need?: CredentialNeed;
 }
 
-/** What a turn's allow-list says it lacks: `missing:<organization>:<provider>[:off]`
+/** The account a turn lacks. `off`: one is only switched off. `personal`: one
+ * would serve it, but is the personal login of these people (user ids; ''
+ * unknown), `nobody` when the turn acts for no person who could add their own
+ * (an Avatār's). */
+export interface CredentialNeed { provider: string; off?: true; personal?: string[]; nobody?: true }
+
+/** What a turn's allow-list says it lacks: `missing:<organization>:<provider>`,
+ * then `:off`, or `:personal:<people>` / `:nobody:<people>`
  * (resolveCredentialOrder), which matches no account. */
-export function missingCredential(allowed: readonly string[] | undefined): { provider: string; off?: true } | undefined {
+export function missingCredential(allowed: readonly string[] | undefined): CredentialNeed | undefined {
   for (const id of allowed ?? []) {
-    const match = /^missing:[^:]+:([^:]+)(:off)?$/.exec(id);
-    if (match && match[1] !== 'opencode-fork') return { provider: match[1]!, ...(match[2] ? { off: true as const } : {}) };
+    const match = /^missing:[^:]+:([^:]+)(?::(off)|:(personal|nobody):([^:]*))?$/.exec(id);
+    if (match && match[1] !== 'opencode-fork') return { provider: match[1]!, ...(match[2] ? { off: true as const } : {}),
+      ...(match[3] ? { personal: match[4]!.split(',').map(decodeURIComponent), ...(match[3] === 'nobody' ? { nobody: true as const } : {}) } : {}) };
   }
   return undefined;
 }
@@ -556,6 +565,8 @@ export async function accountCoordinator(input: { state?: AccountCoordinatorStat
       const need = missingCredential(req.allowed);
       if (need?.off) return { waiting: true, reason: 'login', need,
         detail: `Your ${need.provider} account is switched off for this task — turn it on, or stop this agent` };
+      // Whoever serves this names the people (KarmaxApi.withLiveAccountWait).
+      if (need?.personal) return { waiting: true, reason: 'login', need, detail: personalLoginText(need) };
       return { waiting: true, reason: 'login', ...(need ? { need } : {}),
         detail: `No ${need?.provider ?? req.provider ?? 'allowed'} credential — add one, or stop this agent` };
     }

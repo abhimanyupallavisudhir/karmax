@@ -147,7 +147,10 @@ import { paths } from '../config/paths.js';
 import { ensureProjectWikiRepositoryAsync } from '../wiki/repository.js';
 import { ensureProjectWikiRemote, moveProjectWikiToGithub } from '../wiki/project-wiki-remote.js';
 import { worldRepos, worldWorkingDirectory, worldWorkingRelativePath, type WorldHandle } from '../world/types.js';
-import { enumerateCredentials, normalizePolicy, resolveCredentials } from '../platform/credentials.js';
+import { enumerateCredentials, loginKey, normalizePolicy, resolveCredentials, type Credential } from '../platform/credentials.js';
+import { claimLogin, forgetLoginUse, loginUse, moveLoginUse, setLoginUse, settleLoginUse, storedLogins, type LoginUseKind } from '../platform/login-use.js';
+import { loginPlan } from '../autonomy/login-plan.js';
+import { forkedAvatar } from '../platform/avatars.js';
 import { clientWentAway, errorStatus } from './error-status.js';
 import { decidedText, withDecisionMaker } from '../platform/decision-maker.js';
 import { defaultAgentProfile, projectReadiness, usableAgentCredentials, type ReadinessDeps } from '../platform/readiness.js';
@@ -177,6 +180,31 @@ import { hostedOnboardingKey, hostedOnboardingRequired, hostedOnboardingStatus, 
   parseHostedOnboardingDisplay, type HostedOnboardingFacts } from './hosted-onboarding.js';
 import { CHECKOUT_DISCLOSURES, assertPaidLaunchReady, assertPolicyAcceptance,
   policyDocument, publicLaunchInfo } from '../launch/legal.js';
+
+/** Who asks about, or changes, a login. */
+interface LoginCaller {
+  userId: string | undefined;
+  /** It is that person, signed in, not an agent acting for them. */
+  inPerson: boolean;
+  /** It manages the organization's accounts (`credential:write`). */
+  manages: () => Promise<boolean>;
+}
+
+/** A login's row: "Personal · Jane" or "Team plan", and what the caller may do with it. */
+export interface LoginUseView {
+  kind: LoginUseKind;
+  /** Whose it is. */
+  name?: string;
+  mine?: true;
+  /** The plan, when the login says (max, plus, team…). */
+  plan?: string;
+  /** The caller may switch it between personal and team plan; `locked`: why nobody can. */
+  switchable: boolean;
+  locked?: string;
+  /** The caller may sign in to it again; rename and remove it. */
+  signIn: boolean;
+  manage: boolean;
+}
 
 export interface GatewayDeps {
   /** Primary startup/recovery and worker liveness, independent of DB health. */
@@ -262,6 +290,13 @@ export interface GatewayDeps {
  * Returns the required capability, `'none'` for routes that intentionally need
  * no capability, or undefined for a route this catalog does not know — callers
  * apply the conservative fallback, and tests assert the catalog stays complete. */
+/** Signing in to a subscription and changing one's own login: whoever may store
+ * credentials may add a personal login of their own, which runs only their own
+ * tasks (wiki features/personal-logins). Anything on another's, or shared, is
+ * `credential:write`, checked in the handler (`loginUseView`), as is everything an agent without
+ * it asks: a login carries all its person's work, so adding or changing one
+ * takes them, signed in, or an agent given that authority. */
+const OWN_LOGIN_ROUTE = /^\/api\/(?:organizations\/[^/]+\/)?accounts\/(?:connect(?:\/code)?|use|logins\/[^/]+\/[^/]+)$/;
 /** The capability a route requires. Typed as the catalogue, so a route can
  * never require something a grant cannot name (or a `*` grant held back from
  * a task without a computer could silently lose). */
@@ -363,6 +398,7 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // The storage contents name every project's data across the organization,
   // so even reading them is above the project-grant ceiling (like export).
   if (/^\/api\/organizations\/[^/]+\/storage-contents(?:\/|$)/.test(p)) return 'organization:edit';
+  if (OWN_LOGIN_ROUTE.test(p) && !read) return 'vault:store';
   if (/^\/api\/organizations\/[^/]+\/(?:accounts|git-profiles|credentials)(?:\/|$)/.test(p))
     return read ? 'credential:read' : 'credential:write';
   if (/^\/api\/organizations\/[^/]+\/workflows(?:\/|$)/.test(p))
@@ -1023,6 +1059,7 @@ export class Gateway {
     // returned. Refreshing only in that request races the eventual auth.json and
     // leaves a visibly connected login absent from the runnable coordinator pool.
     this.stopLoginPoolSync = deps.login?.onStateChange(async (state) => {
+      if (state.loggedIn) await this.settleLogin(state.provider, state.account, state.organizationId);
       await this.refreshLoginPool();
       // A renewed sign-in withdraws its "sign in again" notice at once.
       const { notifyCredentialAttention } = await import('../agent/credential-health.js');
@@ -3176,7 +3213,7 @@ export class Gateway {
           finishReplay = b.finishReplay === true;
           (await store.kvSet(key, JSON.stringify(record)));
         }
-        const enabledCredentials = await usableAgentCredentials(this.readinessDeps(), { organizationId });
+        const enabledCredentials = await usableAgentCredentials(this.readinessDeps(), { organizationId, person: subject.userId });
         const clouds = await Promise.all(CLOUD_WORLD_PROVIDERS.map((provider) => store.getWorldProviderConnection(organizationId, provider)));
         const credit = await computeCredit(store, organizationId);
         const facts: HostedOnboardingFacts = {
@@ -4012,6 +4049,7 @@ export class Gateway {
         const { agentAccountHandles } = await import('../platform/credential-sources.js');
         for (const handle of agentAccountHandles(await this.deps.broker?.listHandles() ?? [], organizationId))
           (await this.deps.broker?.deleteHandle(handle));
+        for (const login of storedLogins(this.deps.configHomes, organizationId)) await forgetLoginUse(store, login.key);
         await this.deps.configHomes?.removeOrganization(organizationId);
         await this.deps.workflows?.removeOrganization(organizationId);
         const { deleteOrganizationAutonomy } = await import('../autonomy/cleanup.js');
@@ -4762,7 +4800,7 @@ export class Gateway {
         if (authRecord.organizationId || authRecord.projectId || authRecord.projectIds?.length)
           return this.json(res, 403, { error: 'Account erasure requires unscoped installation user:write authority.' });
         if (!this.deps.identity) return this.json(res, 503, { error: 'identity service unavailable' });
-        const service = new AccountErasureService(store, this.deps.identity, this.deps.broker);
+        const service = new AccountErasureService(store, this.deps.identity, this.deps.broker, undefined, this.deps.configHomes);
         try {
           if (p === '/api/users/erasure-cases' && method === 'GET') return this.json(res, 200, await service.list());
           if (!erasureRoute) return this.json(res, 405, { error: 'method not allowed' });
@@ -5259,15 +5297,22 @@ export class Gateway {
       if (projectReadinessMatch && method === 'GET') {
         const project = (await store.getProject(projectReadinessMatch[1]!));
         if (!project) return this.json(res, 404, { error: 'no project' });
-        const agents = url.searchParams.getAll('agent').slice(0, 8).map((value) => {
+        // Asked by whoever would make the task, so about what may act for them
+        // (wiki features/personal-logins); an agent forking an Avatār
+        // (`fork`, beside its `agent`) acts for nobody.
+        const person = callerIdentity.humanSubject?.userId;
+        const forks = url.searchParams.getAll('fork');
+        const agents = (await Promise.all(url.searchParams.getAll('agent').slice(0, 8).map(async (value, index) => {
+          const nobody = forks[index] && await forkedAvatar(store, project.id, { resumeFrom: { taskId: forks[index] } }, person)
+            ? { nobody: true } : {};
           const at = value.indexOf(':');
-          if (at < 0) return { provider: value };
+          if (at < 0) return { provider: value, ...nobody };
           // A trailing effort name is the effort; model ids' own suffixes (`:free`) are not efforts.
           const [, model, effort] = value.slice(at + 1).match(/^(.*?)(?::(low|medium|high|xhigh|max))?$/)!;
-          return { provider: value.slice(0, at), ...(model ? { model } : {}), ...(effort ? { effort: effort as Effort } : {}) };
-        }).filter((agent): agent is { provider: Provider; model?: string; effort?: Effort } => isAgentProvider(agent.provider));
+          return { provider: value.slice(0, at), ...(model ? { model } : {}), ...(effort ? { effort: effort as Effort } : {}), ...nobody };
+        }))).filter((agent): agent is { provider: Provider; model?: string; effort?: Effort; nobody?: boolean } => isAgentProvider(agent.provider));
         return this.json(res, 200, (await projectReadiness(this.readinessDeps(),
-          { organizationId: project.organizationId ?? 'org_personal', projectId: project.id }, agents,
+          { organizationId: project.organizationId ?? 'org_personal', projectId: project.id, person }, agents,
           { computerless: url.searchParams.get('computer') === 'none' })));
       }
       const projectExecution = p.match(/^\/api\/projects\/([^/]+)\/execution-policy$/);
@@ -9735,19 +9780,20 @@ export class Gateway {
 
       // accounts: API-key handles (broker; secrets write-only) + config-home
       // logins (SPEC §7.3 — switchable per-account subscriptions).
+      // Whose login it would be, and whether the caller manages the organization's.
+      const loginCaller: LoginCaller = { userId: callerIdentity.humanSubject?.userId, inPerson: callerIdentity.actor.kind === 'interactive-human',
+        manages: async () => (await this.deps.tokens.check(token, 'credential:write', { organizationId: resourceOrganizationId })).ok };
       if (resourcePath === '/api/accounts' && method === 'GET') {
         const { agentAccountHandles } = await import('../platform/credential-sources.js');
         return this.json(res, 200, {
           handles: agentAccountHandles(await this.deps.broker?.listHandles() ?? [], resourceOrganizationId),
           // never expose the home's absolute path to the browser
-          logins: (this.deps.configHomes?.list(resourceOrganizationId) ?? []).map((a) => ({
-            provider: a.provider,
-            account: a.account,
-            loggedIn: a.loggedIn,
-            key: resourceOrganizationId === 'org_personal'
-              ? `login:${a.provider}:${a.account}`
-              : `login:${resourceOrganizationId}:${a.provider}:${a.account}`,
-          })),
+          logins: await __asyncCollections.map((this.deps.configHomes?.list(resourceOrganizationId) ?? []), async (a) => {
+            const key = loginKey(resourceOrganizationId, a.provider, a.account);
+            return { provider: a.provider, account: a.account, loggedIn: a.loggedIn, key,
+              use: await this.loginUseView({ key, kind: 'login', provider: a.provider, configHome: a.path, modelProvider: a.modelProvider },
+                resourceOrganizationId, loginCaller) };
+          }),
         });
       }
       if (resourcePath === '/api/accounts' && method === 'POST') {
@@ -9811,15 +9857,21 @@ export class Gateway {
         const b = await this.body(req);
         if (!isLoginProvider(b.provider)) return this.json(res, 400, { error: `unsupported login provider: ${String(b.provider ?? '')}` });
         if (!b.account || !b.code) return this.json(res, 400, { error: 'provider, account, and code required' });
+        const refusedCode = await this.loginRefusal(b.provider, String(b.account), resourceOrganizationId, loginCaller, 'sign-in');
+        if (refusedCode) return this.json(res, refusedCode.status, { error: refusedCode.error });
         const result = await this.deps.login.submitAuthorizationCode(
           b.provider,
           String(b.account),
           String(b.code),
           resourceOrganizationId,
         );
+        if (result.status === 'logged_in') await this.settleLogin(b.provider, String(b.account), resourceOrganizationId);
         await this.refreshLoginPool();
         const { configHome, ...safe } = result;
-        return this.json(res, 200, safe);
+        const signedIn = result.status === 'logged_in' ? storedLogins(this.deps.configHomes, resourceOrganizationId)
+          .find((login) => login.configHome === configHome) : undefined;
+        const use = signedIn && await this.loginUseView(signedIn, resourceOrganizationId, loginCaller);
+        return this.json(res, 200, { ...safe, ...(use ? { use: { key: signedIn.key, ...use } } : {}) });
       }
       if (resourcePath === '/api/accounts/connect' && method === 'POST') {
         if (!this.deps.login) return this.json(res, 400, { error: 'no login manager configured' });
@@ -9838,6 +9890,21 @@ export class Gateway {
               .map((entry) => entry.label).join(' and ')}; add other model vendors as an API key in Settings → Agents` });
           }
         }
+        const choice = b.use === undefined ? undefined : b.use === 'personal' || b.use === 'team' ? b.use : null;
+        if (choice === null) return this.json(res, 400, { error: 'use must be personal (just you) or team (your organization’s team plan)' });
+        const refused = await this.loginRefusal(provider, String(b.account), resourceOrganizationId, loginCaller, 'sign-in')
+          // Sharing it with the organization is the organization's decision.
+          ?? (choice === 'team' && !(await loginCaller.manages())
+            ? { status: 403, error: 'Only someone who manages this organization’s accounts can add a team plan' } : undefined);
+        if (refused) return this.json(res, refused.status, { error: refused.error });
+        // Its person's before it is signed in, so it is never anyone else's.
+        const account = this.deps.configHomes?.accountName(String(b.account)) ?? String(b.account);
+        const key = loginKey(resourceOrganizationId, provider, account);
+        if (!(await claimLogin(store, key, loginCaller.userId, {
+          exists: storedLogins(this.deps.configHomes, resourceOrganizationId).some((login) => login.key === key),
+          // Sharing even a team plan is for whoever manages the organization's accounts.
+          ...(choice ? { choice } : await loginCaller.manages() ? {} : { choice: 'personal' as const }),
+        }))) return this.json(res, 409, { error: `Someone else is adding a login named ${account}. Use another name.` });
         const result = await this.deps.login.connect(provider, String(b.account), {
           modelProvider,
           authMethod: provider === 'opencode' ? openCodeSubscription(modelProvider)!.method : authMethod,
@@ -9854,6 +9921,7 @@ export class Gateway {
             platform: platformMcpSpec(gatewayUrl),
           });
         }
+        if (result.status === 'logged_in') await this.settleLogin(provider, String(b.account), resourceOrganizationId);
         await this.refreshLoginPool();
         if (result.status === 'logged_in') {
           const credential = enumerateCredentials(await gatherCredentialSources({
@@ -9875,12 +9943,24 @@ export class Gateway {
         if (!isLoginProvider(rawProvider)) return this.json(res, 400, { error: `unsupported login provider: ${rawProvider}` });
         const provider = rawProvider;
         const account = decodeURIComponent(loginMatch[2]!);
+        const refused = await this.loginRefusal(provider, account, resourceOrganizationId, loginCaller, 'manage');
+        if (refused) return this.json(res, refused.status, { error: refused.error });
+        const key = loginKey(resourceOrganizationId, provider, this.deps.configHomes.accountName(account));
         if (method === 'DELETE') {
           await this.deps.configHomes.remove(provider, account, resourceOrganizationId);
+          await forgetLoginUse(store, key);
         } else {
           const b = await this.body(req);
           if (!b.account) return this.json(res, 400, { error: 'new account name required' });
+          const renamed = loginKey(resourceOrganizationId, provider, this.deps.configHomes.accountName(String(b.account)));
+          // It would take that login's record, and so its person.
+          if (renamed !== key && storedLogins(this.deps.configHomes, resourceOrganizationId).some((login) => login.key === renamed))
+            return this.json(res, 409, { error: `A ${provider} login named ${String(b.account)} already exists` });
           await this.deps.configHomes.rename(provider, account, String(b.account), resourceOrganizationId);
+          // Its name is kept by a removed login's conversations: nothing moved.
+          if (renamed !== key && storedLogins(this.deps.configHomes, resourceOrganizationId).some((login) => login.key === key))
+            return this.json(res, 409, { error: `${String(b.account)} is the name of a removed login. Use another.` });
+          await moveLoginUse(store, key, renamed);
         }
         await this.refreshLoginPool();
         return this.json(res, 200, { ok: true });
@@ -10037,6 +10117,30 @@ export class Gateway {
       }
       }
 
+      // Whose tasks a login runs (wiki features/personal-logins): its person's, or
+      // the organization's (a team plan). Only its person says a plan is the
+      // organization's, and never one that says it is for one person; whoever
+      // manages the organization's accounts may also make it personal again.
+      if (resourcePath === '/api/accounts/use' && method === 'POST') {
+        const b = await this.body(req);
+        if (b.use !== 'personal' && b.use !== 'team') return this.json(res, 400, { error: 'use must be personal or team' });
+        const credential = [...storedLogins(this.deps.configHomes, resourceOrganizationId), ...(await this.organizationCredentials(resourceOrganizationId))]
+          .find((candidate) => candidate.key === String(b.accountId ?? '') && candidate.kind !== 'key');
+        if (!credential) return this.json(res, 404, { error: 'login not found in this organization' });
+        const view = (await this.loginUseView(credential, resourceOrganizationId, loginCaller))!;
+        if (view.kind === b.use) return this.json(res, 200, { use: view });
+        if (!view.switchable) return this.json(res, 403, { error: view.locked
+          ?? (b.use === 'team' ? `Only ${view.name ?? 'the person who added it'} can share this login with the organization`
+            : 'Only whoever added this login, or manages this organization’s accounts, can change it') });
+        const owner = (await loginUse(store, credential, resourceOrganizationId))?.userId;
+        await setLoginUse(store, credential.key, b.use, owner);
+        (await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'login.use.set', `organization:${resourceOrganizationId}`,
+          { login: credential.key, use: b.use, ...identityAuditDetail(callerIdentity) }));
+        // Turns waiting, or resolved, under the old rule ask again.
+        await this.refreshLoginPool();
+        return this.json(res, 200, { use: await this.loginUseView(credential, resourceOrganizationId, loginCaller) });
+      }
+
       // Manual availability override for an agent login (SPEC §6.2): force a login
       // on/off or edit its reset time (e.g. after upgrading a plan) without waiting
       // for the old refresh. Signals the account coordinator directly.
@@ -10151,20 +10255,20 @@ export class Gateway {
         const { claudeSignInExpiresAt } = await import('../autonomy/config-homes.js');
         // Logins the provider signed out cannot run, but must stay visible so a
         // person can sign in again; hiding them made a login silently vanish.
-        const loginKey = (provider: string, account: string) => scopedOrganizationId === 'org_personal'
-          ? `login:${provider}:${account}` : `login:${scopedOrganizationId}:${provider}:${account}`;
-        const signedOut = (this.deps.configHomes?.list(scopedOrganizationId) ?? [])
-          .filter((login) => !login.loggedIn && isLoginProvider(login.provider) && login.account)
-          .map((login) => ({ key: loginKey(login.provider, login.account), label: `${login.provider}:${login.account}`,
-            provider: login.provider, kind: 'login' as const, account: login.account, signedOut: true }));
+        const signedIn = new Set(creds.map((credential) => credential.key));
+        const signedOut = await __asyncCollections.map(storedLogins(this.deps.configHomes, scopedOrganizationId)
+          .filter((login) => !signedIn.has(login.key) && isLoginProvider(login.provider)), async (login) => ({ key: login.key,
+          label: login.label, provider: login.provider, kind: login.kind, account: login.account, signedOut: true,
+          use: await this.loginUseView(login, scopedOrganizationId, loginCaller) }));
         return this.json(res, 200, {
           credentials: [
-            ...creds.map((c) => {
+            ...(await __asyncCollections.map(creds, async (c) => {
               const signInExpiresAt = c.kind === 'login' && c.provider === 'claude' && c.configHome
                 ? claudeSignInExpiresAt(c.configHome) : undefined;
+              const use = await this.loginUseView(c, scopedOrganizationId, loginCaller);
               return { key: c.key, label: c.label, provider: c.provider, kind: c.kind, account: c.account,
-                ...(signInExpiresAt ? { signInExpiresAt } : {}) };
-            }),
+                ...(signInExpiresAt ? { signInExpiresAt } : {}), ...(use ? { use } : {}) };
+            })),
             ...signedOut,
           ],
           global: { own: g ?? {}, ...global },
@@ -10301,7 +10405,7 @@ export class Gateway {
         // with no repository to name (organization settings), say nothing.
         const unset = (value: unknown) => value === undefined || value === null || value === '';
         const enrich = async (vals: Record<string, unknown>, below: Record<string, unknown>) => {
-          const out = (await this.enrichAgentDefaults(m, vals, projectId, organizationId ?? undefined));
+          const out = (await this.enrichAgentDefaults(m, vals, projectId, organizationId ?? undefined, callerIdentity.humanSubject?.userId));
           const detectBase = unset(below.base);
           const detectTarget = unset(below.target);
           if (branches) {
@@ -10770,15 +10874,60 @@ export class Gateway {
     });
   }
 
-  private async organizationCredentialKeys(organizationId: string): Promise<string[]> {
+  private async organizationCredentials(organizationId: string): Promise<Credential[]> {
     return enumerateCredentials(await gatherCredentialSources({
       configHomes: this.deps.configHomes,
       broker: this.deps.broker,
       organizationId,
-    })).map((credential) => credential.key);
+    }));
   }
 
-  private async enrichAgentDefaults(m: import('../contrib/manifests.js').WorkflowManifest, vals: Record<string, unknown>, projectId?: string, organizationId?: string) {
+  private async organizationCredentialKeys(organizationId: string): Promise<string[]> {
+    return (await this.organizationCredentials(organizationId)).map((credential) => credential.key);
+  }
+
+  /** Whose tasks a login runs, as its row shows it to this caller; undefined for an API key. */
+  private async loginUseView(credential: Parameters<typeof loginUse>[1], organizationId: string, caller: LoginCaller): Promise<LoginUseView | undefined> {
+    const use = await loginUse(this.deps.store, credential, organizationId);
+    if (!use) return undefined;
+    const owns = !!use.userId && use.userId === caller.userId;
+    const name = use.userId ? await this.deps.store.userDisplayName(use.userId) : undefined;
+    const manages = await caller.manages();
+    const mine = owns && (caller.inPerson || manages);
+    const onePerson = use.plan && !use.plan.shared;
+    return { kind: use.kind, ...(name ? { name } : {}), ...(owns ? { mine: true } : {}),
+      ...(use.plan ? { plan: use.plan.name } : {}),
+      // Sharing needs both: it is its person's plan, and the organization's accounts.
+      switchable: use.kind === 'team' ? mine || manages : mine && manages && !onePerson,
+      ...(use.kind === 'personal' && onePerson ? { locked: `This is a ${use.plan!.name} plan, which is for one person` } : {}),
+      // Signing in again never hands one person's login to another.
+      signIn: use.userId ? mine : manages, manage: mine || manages };
+  }
+
+  /** Why the caller may not sign in to, or rename or remove, this login. */
+  private async loginRefusal(provider: string, account: string, organizationId: string, caller: LoginCaller,
+    action: 'sign-in' | 'manage'): Promise<{ status: number; error: string } | undefined> {
+    const key = loginKey(organizationId, provider, this.deps.configHomes?.accountName(account) ?? account);
+    const existing = storedLogins(this.deps.configHomes, organizationId).find((login) => login.key === key);
+    if (!existing && action === 'manage') return { status: 404, error: 'login not found in this organization' };
+    if (!existing) return caller.inPerson || await caller.manages() ? undefined
+      : { status: 403, error: 'Adding a login takes a person, signed in, or an agent with credential:write' };
+    const view = (await this.loginUseView(existing, organizationId, caller))!;
+    if (action === 'manage') return view.manage ? undefined
+      : { status: 403, error: 'Only whoever added this login, or manages this organization’s accounts, can change it' };
+    if (view.signIn) return undefined;
+    return { status: 409, error: `Only ${view.name ?? 'the person who added it'} can sign in to ${account} again. Add your own under another name.` };
+  }
+
+  /** A first sign-in finished: decide whose tasks the login runs. */
+  private async settleLogin(provider: string, account: string, organizationId: string): Promise<void> {
+    const key = loginKey(organizationId, provider, this.deps.configHomes?.accountName(account) ?? account);
+    const login = storedLogins(this.deps.configHomes, organizationId).find((candidate) => candidate.key === key);
+    if (login) await settleLoginUse(this.deps.store, key, loginPlan({ provider, home: login.configHome, modelProvider: login.modelProvider }));
+  }
+
+  private async enrichAgentDefaults(m: import('../contrib/manifests.js').WorkflowManifest, vals: Record<string, unknown>,
+    projectId: string | undefined, organizationId: string | undefined, person: string | undefined) {
     const out = { ...vals };
     for (const f of m.params) {
       if ((f.type !== 'agent' && f.type !== 'confirmer' && f.type !== 'responder') || !f.role) continue;
@@ -10786,7 +10935,7 @@ export class Gateway {
       // The project's role-default overlay overrides the global one (SPEC §9), so a
       // per-project model/provider default flows through to new tasks' inherited value;
       // one the organization can't run gives way to the included model.
-      const prof = (await this.defaultAgent(f.role, projectId, organizationId));
+      const prof = (await this.defaultAgent(f.role, projectId, organizationId, person));
       const provider = spec.provider ?? prof?.provider ?? defaultProvider().provider;
       const model = spec.model ?? prof?.model ?? defaultModel(provider);
       const effort = spec.effort ?? prof?.effort ?? defaultEffort(provider);
@@ -12513,11 +12662,11 @@ export class Gateway {
     return still.length ? { heldBack: still } : {};
   }
 
-  /** The role's default agent here, as task creation will pin it (`defaultAgentProfile`). */
-  private async defaultAgent(role: string, projectId?: string, organizationId?: string) {
+  /** The role's default agent here for this person's tasks, as task creation will pin it (`defaultAgentProfile`). */
+  private async defaultAgent(role: string, projectId: string | undefined, organizationId: string | undefined, person: string | undefined) {
     organizationId ??= projectId ? (await this.deps.store.getProject(projectId))?.organizationId : undefined;
     if (!organizationId) return roleDefaultProfile(this.deps.store, role, projectId);
-    return (await defaultAgentProfile(this.readinessDeps(), role, { organizationId, ...(projectId ? { projectId } : {}) },
+    return (await defaultAgentProfile(this.readinessDeps(), role, { organizationId, ...(projectId ? { projectId } : {}), person },
       defaultProvider().provider)).profile;
   }
 

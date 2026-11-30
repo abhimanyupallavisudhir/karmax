@@ -4728,6 +4728,8 @@ function subscriptionLogins(organizationId = S.organizationId) {
 }
 const subscriptionLoginNames = () => subscriptionLogins().map(([id, name]) => id === 'codex' ? 'ChatGPT (Codex)' : name);
 const SUBSCRIPTION_LOGINS = new Set(['claude', 'codex', 'github-copilot']);
+// Subscriptions sold to people and to organizations whose sign-in doesn't say which.
+const UNNAMED_PLAN_LOGINS = new Set(['github-copilot']);
 const API_KEY_PROVIDERS = ['anthropic', 'openai', 'google', 'xai', 'kimi', 'moonshotai', 'openrouter', 'groq', 'mistral', 'deepseek'];
 function addAccountHref(provider) {
   const add = SUBSCRIPTION_LOGINS.has(provider) || API_KEY_PROVIDERS.includes(provider) ? `?add=${encodeURIComponent(provider)}` : '';
@@ -4793,6 +4795,7 @@ function setupFixes(text, projectId, taskId) {
   if (/on the Free plan: choose a plan/.test(raw)) return [{ label: 'Choose a plan', href: plan }];
   if (/No usable \S+ credential|has no usable .* credential|^No \S+ credential\b|Every allowed credential needs attention/i.test(raw))
     return [{ label: 'Manage accounts', href: `${settings}#settings-agents` }];
+  if (PERSONAL_LOGIN_WAIT.test(raw)) return [{ label: 'Add an account', href: `${settings}#account-add`, title: PERSONAL_LOGIN_TIP }];
   // Switched on for the project (a lower scope wins), whichever scope switched it off.
   if (/^Your \S+ account is switched off\b/.test(raw) && projectId)
     return [{ label: 'Turn on', href: `${projectRoute(projectId, 'settings')}#project-agents` }];
@@ -10458,6 +10461,7 @@ function taskFormLoadingPage(project, draft, title) {
   </div>`;
 }
 
+const PERSONAL_LOGIN_TIP = 'A plan for one person runs only their own tasks. Add yours, a team plan or an API key.';
 // What a task in this project still lacks before it can start — an account for
 // each of its agents, a computer — as links to where each is set up. Empty when
 // nothing is missing, or when the answer is unknown (it never blocks the form).
@@ -10471,7 +10475,7 @@ function readinessGaps(readiness, projectId) {
   const needs = new Map();
   for (const agent of (readiness.agents || []).filter((a) => !a.ready)) {
     const need = agent.need || { provider: agent.provider };
-    needs.set(`${need.provider}:${need.off || ''}:${need.computerless ? 'none' : ''}`, need);
+    needs.set(`${need.provider}:${need.off || ''}:${need.personal?.message || ''}:${need.computerless ? 'none' : ''}`, need);
   }
   // A model on the compute credit (any OpenRouter model, or Claude/Codex
   // through a model gateway, with no login or key of the organization's own)
@@ -10487,10 +10491,16 @@ function readinessGaps(readiness, projectId) {
     // Without a computer: an API key (or the included model) runs the agent on
     // tavya; a Claude Code or Codex login, in a small cloud computer. The fix
     // is the missing one of those (computerlessFix), or another model.
-    if (need.computerless) {
+    if (need.computerless && !need.personal) {
       const fix = need.computerlessFix || (/runs only on a computer/.test(need.computerless) ? 'key' : 'model');
       gaps.push(fix === 'computer' ? { label: 'Connect a computer', href: `${settings}#settings-computers`, tip: need.computerless }
         : { label: fix === 'key' ? `Add a ${name} API key` : 'Pick another model', href: `${settings}#settings-agents`, tip: need.computerless });
+      continue;
+    }
+    // Only someone else's personal login would run it.
+    if (need.personal) {
+      gaps.push({ label: need.personal.message, href: need.personal.nobody ? `${settings}#settings-agents` : addAccountHref(need.provider),
+        tip: PERSONAL_LOGIN_TIP });
       continue;
     }
     gaps.push(need.off === 'project'
@@ -10542,13 +10552,13 @@ function wireTaskReadiness(page, projectId) {
   if (!el || !projectId) return;
   let asked = null;
   const refresh = async () => {
-    const agents = [...page.querySelectorAll('.agent-field')].map((box) => {
-      const spec = readAgentSpec(box);
-      return spec.provider ? `${spec.provider}${spec.model ? `:${spec.model}${spec.effort ? `:${spec.effort}` : ''}` : ''}` : '';
-    }).filter(Boolean);
+    // What an agent forks rides along: an Avatār's fork acts for no person, so on no one's personal login.
+    const agents = [...page.querySelectorAll('.agent-field')].map(readAgentSpec).filter((spec) => spec.provider)
+      .flatMap((spec) => [['agent', `${spec.provider}${spec.model ? `:${spec.model}${spec.effort ? `:${spec.effort}` : ''}` : ''}`],
+        ['fork', spec.resumeFrom?.taskId || '']]);
     // A task without a computer needs no compute, and runs only on an API key or the included model.
     const computerless = page.querySelector('.computer-field .cf-provider')?.value === NO_COMPUTER;
-    const query = new URLSearchParams([...agents.map((agent) => ['agent', agent]), ...(computerless ? [['computer', NO_COMPUTER]] : [])]).toString();
+    const query = new URLSearchParams([...agents, ...(computerless ? [['computer', NO_COMPUTER]] : [])]).toString();
     if (query === asked) return;
     asked = query;
     const readiness = await api(`/api/projects/${encodeURIComponent(projectId)}/readiness?${query}`).catch(() => null);
@@ -16012,6 +16022,7 @@ function presenceDetail(v) {
   const w = v.waitingFor;
   if (!w) return '';
   const raw = (['account', 'agentSlot'].includes(w.kind) || (w.kind === 'retry' && w.summary)) && typeof w.detail === 'string' ? w.detail.trim() : '';
+  if (PERSONAL_LOGIN_WAIT.test(raw)) return ''; // its label says it all
   // A retry waits out an error: say it the way the task's error box does.
   const detail = raw && w.kind === 'retry' ? plainTaskError(raw).summary
     // The coordinator names a harness by its id ("No claude credential"); say it the way Settings does.
@@ -16650,6 +16661,9 @@ function accountWaitReason(w) {
   return '';
 }
 
+// Only someone else's personal login would run it (src/domain/personal-logins.ts): the sentence says what to do.
+const PERSONAL_LOGIN_WAIT = /^Add (?:your own .+ account \(|an API key or a team plan: )/;
+
 // Short status used by the task-page wait card and conversation presence. The
 // workflow's detailed diagnostic remains in durable state/history; copying it
 // into a status label made normal polling look like a stream of new problems.
@@ -16681,6 +16695,7 @@ function waitingText(w) {
       case 'slot': return `Waiting for a free ${who ? `${who} ` : ''}login`;
       case 'planning': return who ? `Queued for ${who}` : 'Queued';
       case 'login': return (w.detail || '').startsWith("Couldn't read") ? 'Credential policy unreadable'
+        : PERSONAL_LOGIN_WAIT.test(w.detail || '') ? w.detail
         : / is switched off\b/.test(w.detail || '') ? `${who || 'Its account'} is switched off`
         : who ? `Needs ${/^[aeiou]/i.test(who) ? 'an' : 'a'} ${who} account` : 'Needs a model login';
       default: return who ? `Waiting for ${who}` : 'Waiting for a model login';
@@ -16721,6 +16736,10 @@ function conversationWaitNotice(v) {
   if (reason === 'quota' || reason === 'slot')
     return `<div class="msg system wait-notice" role="status">${esc(waitingText(w))}${fixesHtml([addLoginFix(w.provider)])}</div>`;
   if (reason === 'planning') return `<div class="msg system wait-notice" role="status">${esc(waitingText(w))}</div>`;
+  if (reason === 'login' && PERSONAL_LOGIN_WAIT.test(w.detail || ''))
+    return `<div class="msg system wait-notice" role="status" title="${esc(PERSONAL_LOGIN_TIP)}">${esc(waitingText(w))}${fixesHtml([
+      w.detail.startsWith('Add your own') ? { ...addLoginFix(w.provider), title: PERSONAL_LOGIN_TIP }
+        : { label: 'Manage accounts', href: `${globalRoute('organization')}#settings-agents` }])}</div>`;
   const detail = presenceDetail(v);
   const raw = typeof w?.detail === 'string' ? w.detail.trim() : '';
   return detail ? `<div class="msg system wait-notice" role="status"${raw && raw !== detail ? ` title="${esc(raw)}"` : ''}>${esc(waitingText(v.waitingFor))} · ${esc(detail)}${setupFixHtml(w?.detail, v.projectId, v.taskId)}</div>` : '';
@@ -16799,15 +16818,28 @@ function beginAsyncElementRender(element) {
 // the device URL, an authorization code when the provider asks for one, and the
 // result. Starting is an explicit re-authentication, so it is always forced —
 // otherwise an expired credential file reads as "Already signed in".
-async function runLoginFlow(out, { organizationId, provider, account, modelProvider, authMethod, onSignedIn }) {
+async function runLoginFlow(out, { organizationId, provider, account, modelProvider, authMethod, use, onSignedIn }) {
   const base = `/api/organizations/${encodeURIComponent(organizationId)}/accounts`;
   const show = (html, color) => { out.innerHTML = html; out.style.color = color; };
+  // A plan the login doesn't name: ask whose it is. Only theirs, unless they say otherwise.
+  const signedIn = (done) => {
+    const ask = done.use && !done.use.plan && done.use.kind === 'personal' && done.use.switchable;
+    show(`🟢 Signed in.${ask ? ` <span class="login-use-ask">Whose plan is it?
+      <button type="button" class="btn sm" data-use="personal">Just me</button>
+      <button type="button" class="btn sm ghost" data-use="team">My organization’s team plan</button></span>` : ''}`, 'var(--ok, green)');
+    out.querySelectorAll('[data-use]').forEach((button) => button.addEventListener('click', async () => {
+      try { await api(`${base}/use`, { method: 'POST', body: JSON.stringify({ accountId: done.use.key, use: button.dataset.use }) }); }
+      catch (e) { return toast(e.message, true); }
+      out.querySelector('.login-use-ask')?.remove();
+      onSignedIn?.();
+    }));
+  };
   show(`Launching ${esc(provider)}:${esc(account)} sign-in…`, 'var(--ink-2)');
   let r;
   try {
     r = await api(`${base}/connect`, {
       method: 'POST',
-      body: JSON.stringify({ provider, account, browserMcp: 'none', modelProvider, authMethod, force: true }),
+      body: JSON.stringify({ provider, account, browserMcp: 'none', modelProvider, authMethod, use, force: true }),
     });
   } catch (e) { out.textContent = plainError(e); out.style.color = 'var(--bad, crimson)'; return false; }
   if (r.status === 'logged_in') { show('🟢 Already signed in.', 'var(--ok, green)'); onSignedIn?.(); return true; }
@@ -16827,7 +16859,7 @@ async function runLoginFlow(out, { organizationId, provider, account, modelProvi
     submit.disabled = true;
     try {
       const completed = await api(`${base}/connect/code`, { method: 'POST', body: JSON.stringify({ provider, account, code }) });
-      if (completed.status === 'logged_in') { show('🟢 Signed in.', 'var(--ok, green)'); onSignedIn?.(); }
+      if (completed.status === 'logged_in') { signedIn(completed); onSignedIn?.(); }
       else out.textContent = completed.detail || 'Authorization code submitted.';
     } catch (e) {
       submit.disabled = false;
@@ -16911,7 +16943,7 @@ async function renderCredentialEditor(el, scope, opts = {}) {
     .map((key) => {
       const c = byKey[key];
       const mode = enabled.has(key) ? 'on' : 'off';
-      const loginActions = canManage && c.kind === 'login';
+      const loginActions = canManage && c.kind === 'login' && c.use?.manage !== false;
       const keyActions = canManage && c.kind === 'key' && c.key.startsWith('key:handle:') && c.account;
       // Compact inline chip: the kind is obvious from the label (a login is
       // provider:account; ambient is its home path; a key gets a 🔑), so no chip.
@@ -16930,12 +16962,15 @@ async function renderCredentialEditor(el, scope, opts = {}) {
       // starts the sign-in.
       const renewInDays = !c.signedOut && c.signInExpiresAt && c.signInExpiresAt - Date.now() < 3 * 86_400_000
         ? Math.max(0, Math.ceil((c.signInExpiresAt - Date.now()) / 86_400_000)) : undefined;
-      const signInAlert = c.signedOut
+      const canSignIn = c.use?.signIn !== false;
+      const signInAlert = !canSignIn ? ''
+        : c.signedOut
         ? 'Signed out — click to sign in again'
         : renewInDays === undefined ? ''
           : `Sign-in expires ${renewInDays ? `in ${renewInDays} day${renewInDays === 1 ? '' : 's'}` : 'today'} — click to renew`;
       const alertButton = signInAlert
         ? `<button class="cred-signin" title="${esc(signInAlert)}" aria-label="${esc(signInAlert)}">!</button>` : '';
+      const use = loginUseHtml(c.use, label, live);
       if (live) {
         const summary = accountStatusSummary(statusByKey[key]);
         const open = openAccounts.has(key);
@@ -16947,8 +16982,9 @@ async function renderCredentialEditor(el, scope, opts = {}) {
         return `<div class="cred-row acct ${esc(c.signedOut ? 'signed-out' : mode)}${open ? ' open' : ''}" data-key="${esc(key)}">
           <span class="cred-drag" draggable="true" title="Drag to reorder" aria-hidden="true">⠿</span>
           ${toggle}
-          <span class="cred-label${named ? '' : ' mono'}">${icon}${esc(label)}${source ? policyTip(source) : ''}${c.signedOut ? '' : alertButton}</span>
-          ${c.signedOut ? `<span class="acct-state bad"><button type="button" class="btn sm cred-signin" title="${esc(signInAlert)}">Sign in</button></span>` : state}
+          <span class="cred-label${named ? '' : ' mono'}">${icon}${esc(label)}${source ? policyTip(source) : ''}${c.signedOut ? '' : alertButton}${use}</span>
+          ${!c.signedOut ? state : canSignIn ? `<span class="acct-state bad"><button type="button" class="btn sm cred-signin" title="${esc(signInAlert)}">Sign in</button></span>`
+            : `<span class="acct-state bad" title="${esc(`Only ${c.use.name || 'whoever added it'} can sign in again`)}"><span class="status-dot bad" aria-hidden="true"></span>Signed out</span>`}
           ${accountMeterHtml(usage[key])}
           <button type="button" class="icon-btn acct-expand" aria-expanded="${open}" aria-label="Details of ${esc(label)}" title="Details">›</button>
           ${accountDetailHtml({ credential: c, account: statusByKey[key], snap: usage[key], pollable: pollable.has(key), manage: canManage })}
@@ -16960,7 +16996,7 @@ async function renderCredentialEditor(el, scope, opts = {}) {
       return `<div class="cred-row ${esc(c.signedOut ? 'signed-out' : mode)}" draggable="true" data-key="${esc(key)}" title="${esc(c.provider)} ${esc(c.kind)} · drag to set precedence">
         <span class="cred-drag">⠿</span>
         ${stateControl}
-        <span class="cred-label${named ? '' : ' mono'}">${icon}${esc(label)}</span>${source ? policyTip(source) : ''}${alertButton}
+        <span class="cred-label${named ? '' : ' mono'}">${icon}${esc(label)}</span>${source ? policyTip(source) : ''}${use}${alertButton}
         ${loginActions ? '<span class="cred-rename" title="Rename login">✎</span><span class="cred-del" title="Delete login">✕</span>' : ''}
         ${keyActions ? '<span class="cred-key-edit" title="Edit API key">✎</span><span class="cred-key-del" title="Delete API key">✕</span>' : ''}
       </div>`;
@@ -17002,6 +17038,11 @@ async function renderCredentialEditor(el, scope, opts = {}) {
         onSignedIn: () => renderCredentialEditor(el, scope, opts),
       });
     }));
+    row.querySelector('select.login-use')?.addEventListener('change', async (event) => {
+      try { await api(`${organizationBase}/accounts/use`, { method: 'POST', body: JSON.stringify({ accountId: key, use: event.target.value }) }); }
+      catch (e) { toast(e.message, true); }
+      renderCredentialEditor(el, scope, opts);
+    });
     if (live) wireAccountRow(row, { key, accountBase: organizationBase, rerender: () => renderCredentialEditor(el, scope, opts) });
     row.querySelector('.cred-rename')?.addEventListener('click', async () => {
       const to = await promptText(`Rename login ${login.account} to:`, login.account);
@@ -17053,6 +17094,19 @@ async function renderCredentialEditor(el, scope, opts = {}) {
     saveButton.hidden = !stagedOrder;
   });
   saveButton?.addEventListener('click', () => { saveButton.disabled = true; save(own); });
+}
+
+// Whose tasks a login runs: "Personal · Jane" or "Team plan", and the one
+// control that switches it for whoever may. An API key has none.
+function loginUseHtml(use, label, editable) {
+  if (!use) return '';
+  const personal = `Personal${use.name ? ` · ${use.name}` : ''}`;
+  const tip = use.kind === 'team' ? 'A plan for several people: runs everyone’s tasks in this organization, and no other’s.'
+    : `${use.locked ? `${use.locked}. ` : ''}Runs only ${use.mine ? 'your' : `${use.name ? `${use.name}’s` : 'its owner’s'}`} own tasks${use.mine ? ', in every organization you belong to' : ''}.`;
+  if (!editable || !use.switchable) return `<span class="login-use" title="${esc(tip)}">${esc(use.kind === 'team' ? 'Team plan' : personal)}</span>`;
+  return `<select class="login-use" aria-label="Whose tasks ${esc(label)} runs" title="${esc(tip)}">
+    <option value="personal"${use.kind === 'personal' ? ' selected' : ''}>${esc(personal)}</option>
+    <option value="team"${use.kind === 'team' ? ' selected' : ''}>Team plan</option></select>`;
 }
 
 function openApiKeyEditor({ organizationBase, credential, onSaved }) {
@@ -19540,7 +19594,7 @@ function accountDetailHtml({ credential, account, snap, pollable, manage }) {
   const billing = credential.kind === 'key' && account?.status === 'needs-attention' ? providerBillingFix(credential.provider) : null;
   const topUp = billing ? `<a class="btn sm" href="${esc(billing.href)}" target="_blank" rel="noopener" title="Top up this key at ${esc(billing.label.replace(/^Add | credits$/g, ''))}, then Mark available">${esc(billing.label)} ↗</a>` : '';
   const actions = topUp + (credential.kind === 'login' && manage
-    ? `${credential.signedOut ? '' : '<button type="button" class="btn sm ghost cred-signin-again">Sign in again</button>'}
+    ? credential.use?.manage === false ? '' : `${credential.signedOut || credential.use?.signIn === false ? '' : '<button type="button" class="btn sm ghost cred-signin-again">Sign in again</button>'}
        <button type="button" class="btn sm ghost cred-rename" title="Rename login">Rename</button>
        <button type="button" class="btn sm ghost danger cred-del" title="Delete login">Delete</button>`
     : credential.kind === 'key' && manage && credential.key.startsWith('key:handle:') && credential.account
@@ -25632,6 +25686,7 @@ function agentAccountsCard() {
         <div class="setting-value">
           <select id="login-provider" aria-label="Subscription">${subscriptionLogins().map(([id, name]) => `<option value="${id}">${esc(name)}</option>`).join('')}</select>
           <input id="login-name" placeholder="Name, e.g. personal" aria-label="Account name" class="grow" />
+          <select id="login-use" aria-label="Whose plan it is" hidden><option value="personal">Just me</option><option value="team">My organization’s team plan</option></select>
         </div>
         <span class="setting-actions"><button class="btn sm primary" id="login-connect">Connect</button></span>
       </div>
@@ -28421,6 +28476,9 @@ function wireGlobalSettings(organizationId) {
       hydrateAccounts(organizationId);
     } catch (e) { toast(e.message, true); }
   });
+  // Claude and ChatGPT sign-ins say which plan they are; the others are asked.
+  const askUse = () => { const ask = $('#login-use'); if (ask) { ask.hidden = !UNNAMED_PLAN_LOGINS.has($('#login-provider').value); if (ask.hidden) ask.value = 'personal'; } };
+  $('#login-provider')?.addEventListener('change', askUse);
   $('#login-connect')?.addEventListener('click', async () => {
     const choice = $('#login-provider').value;
     const account = $('#login-name').value.trim();
@@ -28430,11 +28488,13 @@ function wireGlobalSettings(organizationId) {
     const btn = $('#login-connect');
     btn.disabled = true;
     const refresh = () => { hydrateAccounts(organizationId); hydrateProfiles('global', undefined, organizationId); };
-    const started = await runLoginFlow($('#login-result'), { organizationId, provider, account, modelProvider, authMethod, onSignedIn: refresh });
+    const started = await runLoginFlow($('#login-result'), { organizationId, provider, account, modelProvider, authMethod,
+      ...(UNNAMED_PLAN_LOGINS.has(choice) ? { use: $('#login-use').value } : {}), onSignedIn: refresh });
     btn.disabled = false;
     if (started) { $('#login-name').value = ''; refresh(); }
   });
   applyAddAccountHint();
+  askUse();
   $('#main').querySelectorAll('[data-save]').forEach((b) =>
     b.addEventListener('click', async () => {
       const wf = b.dataset.save;

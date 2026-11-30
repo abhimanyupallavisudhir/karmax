@@ -28,6 +28,8 @@ export interface Credential {
   modelProvider?: string;
   /** For a login — the account name. */
   account?: string;
+  /** A person's own login that another of their organizations holds: that one's id. */
+  elsewhere?: string;
 }
 
 /** A per-scope policy layer. `order` (partial or full) sets precedence; `on`/`off`
@@ -71,15 +73,18 @@ export interface CredentialSources {
   handles: string[];
 }
 
+/** The credential key of a login (the personal organization's predate organizations). */
+export function loginKey(organizationId: string, provider: string, account: string): string {
+  return organizationId === 'org_personal' ? `login:${provider}:${account}` : `login:${organizationId}:${provider}:${account}`;
+}
+
 /** Enumerate every usable credential from the gathered sources. */
 export function enumerateCredentials(s: CredentialSources): Credential[] {
   const out: Credential[] = [];
   const organizationId = s.organizationId ?? 'org_personal';
   for (const l of s.logins) {
     if (!l.loggedIn || !l.provider) continue;
-    const key = organizationId === 'org_personal'
-      ? `login:${l.provider}:${l.account}`
-      : `login:${organizationId}:${l.provider}:${l.account}`;
+    const key = loginKey(organizationId, l.provider, l.account);
     out.push({
       key,
       provider: l.provider,

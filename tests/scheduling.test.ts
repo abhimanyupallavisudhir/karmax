@@ -229,6 +229,31 @@ describe('quota scheduling policy', () => {
     expect(within.admissions.map((a) => a.requestId)).toEqual(['two']);
   });
 
+  it('counts only the logins a task may use: another person\'s quota is neither there for it nor wanted by it', () => {
+    // Jane's login is nearly spent; Bob's is fresh, but hers alone may run her work.
+    const janes = { ...login('jane', { used: 120, resetAt: 4 * HOUR }, week(100, 5 * DAY)), person: 'jane' };
+    const bobs = { ...login('bob', { used: 0, resetAt: 4 * HOUR }, week(0, 5 * DAY)), person: 'bob' };
+    const mine = { ...tree('hog', 'low', 300), person: 'jane' };
+    const asking = [ask('hog', 0, ['jane'])];
+    const busy = (share: Record<string, number>): Forecast => ({ ...forecast({ high: 2 }, 5), share: (person) => share[person] ?? 0 });
+    const run = (logins: LoginState[], trees: TreeState[], share: Record<string, number>) =>
+      schedule({ now: 0, logins, trees, requests: asking, forecast: busy(share) }).queue[0]!.status;
+    // Her own busy evening holds it back, however much Bob has left...
+    expect(run([janes, bobs], [mine], { jane: 1 })).toBe('held');
+    // ...and his busy evening, or his big urgent task, does not touch her quota.
+    expect(run([janes, bobs], [mine], { bob: 1 })).toBe('admit');
+    expect(run([janes, bobs], [mine, { ...tree('his', 'urgent'), person: 'bob', lanes: 10, burnRate: 5 }], { bob: 1 })).toBe('admit');
+    expect(run([janes, bobs], [mine, { ...tree('hers', 'urgent'), person: 'jane', lanes: 10, burnRate: 5 }], { bob: 1 })).toBe('held');
+    // A team plan is kept for those without a login of their own, an Avatār's work among them.
+    const shared = login('team', { used: 120, resetAt: 4 * HOUR }, week(100, 5 * DAY));
+    const teamAsk = [ask('hog', 0, ['team'])];
+    const onTeam = (share: Record<string, number>) => schedule({ now: 0, logins: [janes, shared], trees: [{ ...mine, person: 'carol' }],
+      requests: teamAsk, forecast: busy(share) }).queue[0]!.status;
+    expect(onTeam({ jane: 1 })).toBe('admit');
+    expect(onTeam({ carol: 1 })).toBe('held');
+    expect(onTeam({})).toBe('held');
+  });
+
   it('never keeps an API key\'s quota back: it has no windows', () => {
     const key: LoginState = { id: 'k', provider: 'claude', windows: [], running: 0, committed: 0 };
     expect(schedule({ now: 0, logins: [key], trees: [tree('t', 'low', 500)], requests: [ask('t', 0, ['k'])], forecast: forecast({ urgent: 5 }) })

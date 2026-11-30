@@ -19,6 +19,8 @@ export interface SchedulingModel {
   lanes: number;
   /** Finished trees the size law was fitted on. */
   trees: number;
+  /** The share of arrivals that act for each person (the rest: for nobody). */
+  people?: Record<string, number>;
 }
 
 /**
@@ -56,7 +58,7 @@ export function fitSize(spends: number[]): LogNormal {
 }
 
 export interface ModelSource extends KvStore {
-  rootTaskArrivals(organizationId: string, since: number): Promise<{ id: string; createdAt: number; priority: number }[]>;
+  rootTaskArrivals(organizationId: string, since: number): Promise<{ id: string; createdAt: number; priority: number; person?: string }[]>;
   taskCompletions(ids: string[]): Promise<Map<string, number>>;
   kvEntries(prefix: string): Promise<Array<{ key: string; value: string }>>;
 }
@@ -80,7 +82,9 @@ export async function fitModel(store: ModelSource, organizationId: string, nowMs
   const finished = ledgers.filter((l) => done.has(l.root));
   const burns = ledgers.map((l) => l.ledger.burn).filter((b): b is number => typeof b === 'number' && b > 0).sort((a, b) => a - b);
   const burn = burns.length >= 5 ? burns[Math.floor(burns.length / 2)]! : PRIOR.burn;
-  return { fittedAt: nowMs, forecast: forecast.toJSON(), size: fitSize(finished.map((l) => l.ledger.spent)), burn,
+  const people: Record<string, number> = {};
+  for (const a of arrivals) if (a.person) people[a.person] = (people[a.person] ?? 0) + 1 / arrivals.length;
+  return { people, fittedAt: nowMs, forecast: forecast.toJSON(), size: fitSize(finished.map((l) => l.ledger.spent)), burn,
     lanes: PRIOR.lanes, trees: finished.length };
 }
 

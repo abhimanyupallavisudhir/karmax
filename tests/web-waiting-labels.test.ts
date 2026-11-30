@@ -64,6 +64,7 @@ vm.runInContext(
     extractFunction('conversationTextKey'),
     extractFunction('conversationInputRequest'),
     extractConst('PARKED_WAITS'),
+    extractConst('PERSONAL_LOGIN_WAIT'),
     extractFunction('stageLabel'),
     extractFunction('statusTone'),
     extractFunction('statusHtml'),

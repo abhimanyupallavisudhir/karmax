@@ -41,6 +41,11 @@ export class ConfigHomeManager {
     return dir;
   }
 
+  /** The account name a login is listed (and keyed) by: its home's. */
+  accountName(account: string): string {
+    return sanitize(account);
+  }
+
   /** Only an explicit login attempt reactivates a disconnected home. Status
    * polling also calls ensure(), and must not make a removed account reappear. */
   prepareLogin(provider: Provider, account: string, organizationId = 'org_personal'): string {

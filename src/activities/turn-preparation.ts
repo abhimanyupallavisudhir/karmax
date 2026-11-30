@@ -9,7 +9,7 @@ export function makeTurnPreparationActivities(
   coordinator: Pick<coordinatorActivities, 'accountPoolSize'>,
 ) {
   return {
-    async prepareAgentTurn(args: { taskId: string; role: AgentRole; task: TaskInput }): Promise<{
+    async prepareAgentTurn(args: { taskId: string; role: AgentRole; task: TaskInput; participant?: string }): Promise<{
       accountPool: number; provider?: string; allowed?: string[];
     }> {
       const accountPool = await coordinator.accountPoolSize();

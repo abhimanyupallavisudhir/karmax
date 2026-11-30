@@ -8,9 +8,11 @@ import { kvJson, kvUpdate, loginWindows, orderKey, queueKey, runNowKey, treeKey,
 /**
  * The account coordinator's scheduling step (wiki features/quota-scheduling):
  * from the coordinator's logins, queued turn requests and granted leases, the
- * grants to make now, why the others wait, and when to look again. One
- * organization's turns never share its logins with another's, so each is
- * planned on its own, with its own fitted model and orders.
+ * grants to make now, why the others wait, and when to look again. Each
+ * organization is planned on its own, with its own fitted model and orders.
+ * Only a person's own login serves turns in several organizations (theirs:
+ * wiki features/personal-logins): each plan counts the other organizations'
+ * running turns and trees on its logins, and the grants planned before it.
  */
 
 export interface PlanAccount {
@@ -52,6 +54,12 @@ export interface QueueSnapshot {
   prices: Record<string, { session: number; week: number }>;
 }
 
+/** Whom a task acts for, and whose personal login a credential is (neither: undefined). */
+export interface PlanPeople {
+  ofTask(taskId: string): Promise<string | undefined>;
+  ofLogin(credential: string): Promise<string | undefined>;
+}
+
 export interface PlannerStore extends ModelSource {
   taskTree(taskId: string): Promise<{ root: string; priority: number; organizationId: string; createdAt: number } | undefined>;
   endedTasks(ids: string[]): Promise<Set<string>>;
@@ -76,7 +84,7 @@ const TURN_MINUTES = new SizeModel({ mu: 0.64, sigma: 1.71 });
 const TURN_CAP = 120;
 const MIN_RECHECK = 60_000, MAX_RECHECK = 10 * 60_000;
 
-export async function planGrants(store: PlannerStore, input: PlanInput, nowMs = Date.now()): Promise<PlanOutput> {
+export async function planGrants(store: PlannerStore, input: PlanInput, nowMs = Date.now(), people?: PlanPeople): Promise<PlanOutput> {
   const now = nowMs / 60_000;
   const tasks = new Map<string, Awaited<ReturnType<PlannerStore['taskTree']>>>();
   for (const id of new Set([...input.queue.map((q) => q.taskId), ...input.granted.map((g) => g.taskId)])) {
@@ -91,13 +99,21 @@ export async function planGrants(store: PlannerStore, input: PlanInput, nowMs = 
   for (const q of input.queue) group(q.taskId).queue.push(q);
   for (const g of input.granted) group(g.taskId).granted.push(g);
 
-  const accounts = new Map(input.accounts.map((a) => [a.id, a]));
+  const accounts = new Map(input.accounts.map((a) => [a.id, { ...a }]));
+  // Grants planned for one organization are held by the time the next is planned.
+  const granted = [...input.granted];
   const output: PlanOutput = { grants: [], holds: [], recheckMs: MAX_RECHECK, yields: [] };
   for (const [org, part] of byOrg) {
     if (!part.queue.length && !part.granted.length) continue;
     let model: SchedulingModel | undefined;
     try { model = await loadModel(store, org, nowMs); } catch { model = undefined; }
-    const result = await planOrganization(store, org, part, accounts, tasks, model, nowMs, now);
+    const others = { queue: input.queue.filter((q) => !part.queue.includes(q)), granted: granted.filter((g) => !part.granted.includes(g)) };
+    const result = await planOrganization(store, org, part, others, accounts, tasks, model, nowMs, now, people);
+    for (const grant of result.grants) {
+      const account = accounts.get(grant.accountId);
+      if (account) account.inUse++;
+      granted.push({ ...grant, grantedAt: nowMs });
+    }
     output.grants.push(...result.grants);
     output.holds.push(...result.holds);
     output.yields!.push(...(result.yields ?? []));
@@ -106,9 +122,11 @@ export async function planGrants(store: PlannerStore, input: PlanInput, nowMs = 
   return output;
 }
 
-async function planOrganization(store: PlannerStore, org: string, part: { queue: PlanInput['queue']; granted: PlanInput['granted'] },
+type Part = { queue: PlanInput['queue']; granted: PlanInput['granted'] };
+
+async function planOrganization(store: PlannerStore, org: string, part: Part, others: Part,
   accounts: Map<string, PlanAccount>, tasks: Map<string, Awaited<ReturnType<PlannerStore['taskTree']>>>,
-  model: SchedulingModel | undefined, nowMs: number, now: number): Promise<PlanOutput> {
+  model: SchedulingModel | undefined, nowMs: number, now: number, people?: PlanPeople): Promise<PlanOutput> {
   const size = new SizeModel(model?.size ?? { mu: Math.log(36) - 1.53 ** 2 / 2, sigma: 1.53 });
   const defaultBurn = model?.burn ?? 0.48;
   const meanTurn = TURN_MINUTES.expectedMin(TURN_CAP);
@@ -117,8 +135,15 @@ async function planOrganization(store: PlannerStore, org: string, part: { queue:
   const loginIds = new Set<string>([...part.queue.flatMap(allowedFor), ...part.granted.map((g) => g.accountId)]);
   const root = (taskId: string) => tasks.get(taskId)?.root ?? taskId;
 
+  // Other organizations' turns on these logins: their trees want the same quota, but are planned there.
+  const elsewhere: Part = { queue: others.queue.filter((q) => q.allowed?.some((id) => loginIds.has(id))),
+    granted: others.granted.filter((g) => loginIds.has(g.accountId)) };
+  const all: Part = { queue: [...part.queue, ...elsewhere.queue], granted: [...part.granted, ...elsewhere.granted] };
+
   // Trees: what each has spent, how fast, what it is running.
-  const roots = new Set([...part.queue, ...part.granted].map((x) => root(x.taskId)));
+  const roots = new Set([...all.queue, ...all.granted].map((x) => root(x.taskId)));
+  const personOf = new Map<string, string | undefined>();
+  if (people) for (const r of roots) personOf.set(r, await people.ofTask(r));
   const ledgers = new Map<string, TreeLedger | undefined>();
   for (const r of roots) ledgers.set(r, await kvJson<TreeLedger>(store, treeKey(r)));
   const remainingTurn = (burn: number, grantedAt?: number) =>
@@ -126,12 +151,14 @@ async function planOrganization(store: PlannerStore, org: string, part: { queue:
   const trees: TreeState[] = [...roots].map((r) => {
     const ledger = ledgers.get(r);
     const burn = ledger?.burn ?? defaultBurn;
-    const running = part.granted.filter((g) => root(g.taskId) === r);
-    const waiting = part.queue.filter((q) => root(q.taskId) === r).length;
+    const running = all.granted.filter((g) => root(g.taskId) === r);
+    const waiting = all.queue.filter((q) => root(q.taskId) === r).length;
+    const person = personOf.get(r);
     const rootTask = tasks.get(r) ?? [...tasks.values()].find((t) => t?.root === r);
     return { id: r, priority: schedulingPriority(rootTask?.priority), attained: ledger?.spent ?? 0, burnRate: burn,
       turnCost: burn * meanTurn, running: running.length, lanes: Math.max(1, running.length + waiting),
       committed: running.reduce((s, g) => s + remainingTurn(burn, g.grantedAt), 0),
+      ...(person ? { person } : {}),
       ...(ledger?.lastLogin ? { lastLogin: ledger.lastLogin } : {}) };
   });
   const burnOf = new Map(trees.map((t) => [t.id, t.burnRate]));
@@ -143,9 +170,10 @@ async function planOrganization(store: PlannerStore, org: string, part: { queue:
     if (!a) continue;
     const blocked = a.status === 'exhausted' ? (a.resetAt ?? nowMs + 60 * 60_000) / 60_000
       : a.status === 'available' ? undefined : Number.MAX_SAFE_INTEGER;
-    logins.push({ id, provider: a.provider, running: a.inUse, maxConcurrent: a.maxConcurrent,
+    const person = a.kind === 'key' ? undefined : await people?.ofLogin(id);
+    logins.push({ id, provider: a.provider, ...(person ? { person } : {}), running: a.inUse, maxConcurrent: a.maxConcurrent,
       windows: a.kind === 'login' || a.kind === undefined ? await loginWindows(store, id, nowMs) : [],
-      committed: part.granted.filter((g) => g.accountId === id).reduce((s, g) => s + remainingTurn(burnOf.get(root(g.taskId)) ?? defaultBurn, g.grantedAt), 0),
+      committed: all.granted.filter((g) => g.accountId === id).reduce((s, g) => s + remainingTurn(burnOf.get(root(g.taskId)) ?? defaultBurn, g.grantedAt), 0),
       ...(blocked !== undefined ? { blockedUntil: blocked } : {}) });
   }
 
@@ -154,7 +182,7 @@ async function planOrganization(store: PlannerStore, org: string, part: { queue:
   const { order, runNow } = await manualChoices(store, org);
   for (const tree of trees) if (runNow.has(tree.id)) tree.runNow = true;
   const forecast = { arrivals: model ? ArrivalForecast.from(model.forecast) : new ArrivalForecast(), size, burnRate: defaultBurn,
-    lanes: model?.lanes ?? 1.3 };
+    lanes: model?.lanes ?? 1.3, ...(model?.people ? { share: (person: string) => model.people![person] ?? 0 } : {}) };
   const result = schedule({ now, logins, trees, requests, forecast, order, params: DEFAULT_SCHEDULING, seed: Math.floor(nowMs / 60_000) });
 
   const split = (id: string) => { const [taskId, turnId] = id.split('\u0000') as [string, string]; return { taskId, turnId }; };

@@ -125,6 +125,9 @@ import { connectionHoldsTask } from '../integrations/connection-requests.js';
 import { cloudGitSource, type CloudGitSource } from '../world/cloud-source.js';
 import { PaymentProvider, PaymentRegistry, BudgetService, paymentPromptContext } from '../autonomy/payments.js';
 import { defaultParticipant, participantAuthorization } from '../platform/agent-authority.js';
+import { accountName } from '../domain/personal-logins.js';
+import { actingPerson } from '../platform/acting-person.js';
+import type { Credential } from '../platform/credentials.js';
 import { fillViaCdp } from '../autonomy/fill.js';
 import { fillCardInWorld, BILLING_FIELDS } from '../autonomy/card-fill.js';
 import { localTaskBrowserUrl, WORLD_CDP_URL } from '../autonomy/task-browser.js';
@@ -795,6 +798,19 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     // (src/platform/avatars.ts); its instructions are the forked conversation.
     const avatar = (await avatarForRole(store, task, role));
     return { avatar, profile: applyAgentSpec(base, task.agents?.[role]) };
+  };
+
+  /** The person a turn acts for: personal logins run only theirs (wiki features/personal-logins). */
+  const turnPerson = (turn: { taskId: string; projectId: string; role: string; participant?: string; task?: TaskInput }) =>
+    actingPerson(store, { taskId: turn.taskId, projectId: turn.projectId, role: turn.role,
+      ...(turn.participant ? { participant: turn.participant } : {}), ...(turn.task?.agents ? { agents: turn.task.agents } : {}),
+      ...(turn.task ? { started: { principal: turn.task.grantPrincipal, delegationId: turn.task.delegationId } } : {}) });
+  /** Whether this machine's own sign-in (self-hosted) is a login `person`'s turns may not use. */
+  const ambientLoginRefused = async (provider: string, person: string | undefined): Promise<boolean> => {
+    if (process.env[apiKeyEnv(provider)]) return false;
+    const { personCredentials } = await import('../platform/login-use.js');
+    return (await personCredentials({ store, configHomes: deps.configHomes, broker: deps.broker }, 'org_personal', person))
+      .others.some(({ credential }) => credential.key === `ambient:${provider}`);
   };
 
   const organizationGitProfilesFor = async (projectId?: string) => new GitProfiles(
@@ -2958,17 +2974,20 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
      *  policy resolved global→project→task (SPEC §7/§9). The coordinator leases the
      *  first available one from this list. An empty compatible set resolves to a
      *  denied marker so explicit policy cannot fall through to profile defaults. */
-    async resolveCredentialOrder(args: { taskId: string; projectId: string; provider: string; role?: AgentRole; task?: TaskInput }): Promise<string[]> {
-      const { gatherCredentialSources, readPolicyLayers } = await import('../platform/credential-sources.js');
-      const { enumerateCredentials, resolveCredentials } = await import('../platform/credentials.js');
+    async resolveCredentialOrder(args: { taskId: string; projectId: string; provider: string; role?: AgentRole; task?: TaskInput;
+      /** Which of the role's agents (`confirm-2`, `agent-3`): each may act for someone else. */
+      participant?: string }): Promise<string[]> {
+      const { readPolicyLayers } = await import('../platform/credential-sources.js');
+      const { personalOwners, personCredentials, turnCredentials } = await import('../platform/login-use.js');
       const organizationId = (await store.getProject(args.projectId))?.organizationId ?? 'org_personal';
-      const sources = await gatherCredentialSources({ configHomes: deps.configHomes, broker: deps.broker, organizationId });
-      const all = enumerateCredentials(sources);
+      // Personal logins run only their own person's turns (wiki features/personal-logins).
+      const person = await turnPerson({ ...args, role: args.role ?? 'do' });
+      const credentials = await personCredentials({ store, configHomes: deps.configHomes, broker: deps.broker }, organizationId, person);
+      const { all } = credentials;
       const layers = (await readPolicyLayers(async (k) => (await store.kvGet(k)), { organizationId, projectId: args.projectId, taskId: args.taskId }));
       const profile = args.role && args.task
         ? (await turnProfile(args.task, args.role)).profile
         : undefined;
-      const enabled = resolveCredentials(all, layers);
       let missingNamespace = args.provider;
       const openCodePrefix = profile?.provider === 'opencode' ? modelProviderFromModel(profile.model) : undefined;
       const recognizedOpenCodePrefix = !!openCodePrefix && (
@@ -2980,17 +2999,24 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       if (profile?.provider === 'opencode') {
         missingNamespace = recognizedOpenCodePrefix ? openCodePrefix! : 'opencode';
       }
-      if (profile && profile.provider !== 'opencode' && enabled.length) missingNamespace = credentialProvider(profile);
+      if (profile && profile.provider !== 'opencode' && all.length) missingNamespace = credentialProvider(profile);
       // A task without a computer runs its agent on an API key host-side, or a
       // Claude Code / Codex login's CLI where one can run: a login sandbox on
       // hosted, this machine on a self-hosted install (wiki features/computerless-tasks).
       const computerlessTask = isComputerless(args.task?.project?.worldProvider);
       const loginRuns = computerlessTask && (profile ? runsLoginCli(profile, undefined) : ['claude', 'codex'].includes(args.provider))
         && (!store.hosted || !(await loginSandboxes.unavailable(organizationId)));
-      const ordered = enabled.filter((credential) => (profile
+      const serves = (credential: Credential) => (profile
         ? credentialServesProfile(profile, credential, all)
         : credentialAliases(args.provider).includes(credential.provider))
-        && (!computerlessTask || credential.kind === 'key' || (loginRuns && credential.kind === 'login')));
+        && (!computerlessTask || credential.kind === 'key' || (loginRuns && credential.kind === 'login'));
+      const ordered = turnCredentials(credentials, layers, serves);
+      // What would serve it but for being someone else's personal login: whose,
+      // and whether the turn acts for anyone who could add their own.
+      const othersPersonal = () => {
+        const owners = personalOwners(credentials, serves);
+        return owners.length ? `:${person ? 'personal' : 'nobody'}:${owners.map(encodeURIComponent).join(',')}` : '';
+      };
       // A native OpenCode fork is stored in the source XDG home. Lease that
       // exact login first so account concurrency, quota failures, and policy
       // attribution remain honest; never reopen one account after leasing
@@ -3011,7 +3037,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               // the coordinator waits for this home instead of skipping to a
               // different account.
               if (index >= 0) return [ordered[index]!.key];
-              return [`missing:${organizationId}:opencode-fork`];
+              const owner = credentials.others.find(({ credential }) => credential.configHome === meta.home);
+              return [owner ? `missing:${organizationId}:opencode:${person ? 'personal' : 'nobody'}:${encodeURIComponent(owner.userId ?? '')}`
+                : `missing:${organizationId}:opencode-fork`];
             }
           } catch {
             /* malformed historical metadata — adapter will report the missing session */
@@ -3046,10 +3074,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // the fix is switching it on rather than adding another.
       // Only logins would serve it, and nothing can run their CLI: the turn says why.
       if (computerlessTask && !loginRuns) return [];
-      const switchedOff = !!profile && all.some((credential) => credentialServesProfile(profile, credential, all));
+      const switchedOff = !!profile && credentials.usable.some((credential) => credentialServesProfile(profile, credential, all));
       return keys.length || profile?.provider === 'mock'
         ? keys
-        : [`missing:${organizationId}:${missingNamespace}${switchedOff ? ':off' : ''}`];
+        : [`missing:${organizationId}:${missingNamespace}${switchedOff ? ':off' : othersPersonal()}`];
     },
 
     async runAgentTurn({ messagesBase: base, ...input }: RunAgentTurnArgs) {
@@ -3343,19 +3371,27 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // only if it is one of THIS organization's credentials. (The mock agent
       // reads no credential; its pool entries exist only in tests.)
       if ((args.accountConfigHome || args.accountApiKeyHandle) && profile.provider !== 'mock') {
-        const { gatherCredentialSources } = await import('../platform/credential-sources.js');
-        const { enumerateCredentials } = await import('../platform/credentials.js');
-        const own = enumerateCredentials(await gatherCredentialSources({ configHomes: deps.configHomes, broker: deps.broker, organizationId }));
-        schedulingAccount = own.find((c) => (args.accountConfigHome && c.configHome && path.resolve(c.configHome) === path.resolve(args.accountConfigHome))
-          || (args.accountApiKeyHandle && c.apiKeyHandle === args.accountApiKeyHandle))?.key;
-        if ((args.accountConfigHome && !own.some((c) => c.configHome && path.resolve(c.configHome) === path.resolve(args.accountConfigHome!)))
-          || (args.accountApiKeyHandle && !own.some((c) => c.apiKeyHandle === args.accountApiKeyHandle)))
+        const { allowedHere, personCredentials } = await import('../platform/login-use.js');
+        const credentials = await personCredentials({ store, configHomes: deps.configHomes, broker: deps.broker }, organizationId,
+          await turnPerson({ ...args, projectId: args.task.projectId }));
+        const isHome = (c: Credential) => !!c.configHome && path.resolve(c.configHome) === path.resolve(args.accountConfigHome!);
+        const isKey = (c: Credential) => c.apiKeyHandle === args.accountApiKeyHandle;
+        schedulingAccount = allowedHere(credentials, (c) => (!!args.accountConfigHome && isHome(c)) || (!!args.accountApiKeyHandle && isKey(c)))?.key;
+        if ((args.accountConfigHome && !allowedHere(credentials, isHome)) || (args.accountApiKeyHandle && !allowedHere(credentials, isKey)))
           throw ApplicationFailure.create({
-            message: 'The credential leased for this turn is not available to this organization; reconnect the login or API key and retry.',
+            // Made personal, or its person changed, since it was leased (or the lease was made without a policy).
+            message: args.accountConfigHome && credentials.others.some(({ credential }) => isHome(credential))
+              ? 'The login given to this turn is someone else\'s personal one, which runs only their own tasks. Retry runs this turn on one it may use.'
+              : 'The credential leased for this turn is not available to this organization; reconnect the login or API key and retry.',
             type: 'agent-error',
             nonRetryable: true,
           });
       }
+      // This machine's own sign-in (self-hosted) is a login like any other, and
+      // a turn given none would run on it.
+      const ambientRefused = !resolvedAuth && !args.accountConfigHome && !args.accountApiKeyHandle && profile.provider !== 'mock'
+        && !store.hosted && organizationId === 'org_personal' && ambientCredential(profile.provider)
+        ? await ambientLoginRefused(profile.provider, await turnPerson({ ...args, projectId: args.task.projectId })) : false;
       // A coordinator-leased account home wins over the profile default so turns
       // rotate across connected logins (SPEC §6.2 token/account leasing).
       if (args.accountConfigHome) {
@@ -3378,7 +3414,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // correct too, both for installations with no coordinator and for recovery
       // histories that already recorded a transient pool-size probe as zero.
       // API keys still win and hosted tenants must never inherit operator auth.
-      if (!resolvedAuth && organizationId === 'org_personal' && isRemote(args.worldHandle.kind)) {
+      if (!resolvedAuth && !ambientRefused && organizationId === 'org_personal' && isRemote(args.worldHandle.kind)) {
         const envKey = profile.provider === 'claude' ? process.env.ANTHROPIC_API_KEY
           : profile.provider === 'codex' ? process.env.OPENAI_API_KEY
           : undefined;
@@ -3406,10 +3442,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // gateway behind tavya's proxy. Refused, Out of compute, when too little
       // credit is left to start.
       const offered: CreditRail | undefined = !args.accountConfigHome && !args.accountApiKeyHandle && !!deps.broker
-        && !resolvedAuth && (organizationId !== 'org_personal' || store.hosted || !ambientCredential(profile.provider))
+        && !resolvedAuth && (organizationId !== 'org_personal' || store.hosted || ambientRefused || !ambientCredential(profile.provider))
         ? await creditRail(store, deps.broker, profile) : undefined;
       // A task without a computer runs no CLI, so only the included model's key serves it (computerlessApiKey).
       const rail = computerless && offered?.kind !== 'included' ? undefined : offered;
+      if (ambientRefused && !rail) throw ApplicationFailure.create({ type: 'agent-error', nonRetryable: true,
+        message: `${accountName(profile.provider)} on this machine is signed in to someone else's personal plan, which runs only their own tasks. Add your own ${accountName(profile.provider)} account, or an API key, in Settings → Agents.` });
       // Spend read back from the organization's OpenRouter key (included model, OpenRouter rail).
       const included = rail?.kind === 'included' || rail?.kind === 'openrouter';
       // A token for tavya's proxy in front of an operator gateway, good for this turn.
@@ -3447,7 +3485,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       if (computerless) {
         const apiKey = computerlessApiKey(profile, { hosted: store.hosted, organizationId, resolvedAuth });
         // A self-hosted install's own sign-in serves its personal organization, as on a computer.
-        const ambientLogin = !resolvedAuth && !store.hosted && organizationId === 'org_personal' && ambientCredential(profile.provider);
+        const ambientLogin = !resolvedAuth && !ambientRefused && !store.hosted && organizationId === 'org_personal' && ambientCredential(profile.provider);
         const login = !apiKey && runsLoginCli(profile, resolvedAuth) && (!!resolvedAuth?.configHome || ambientLogin);
         const compute = !login ? undefined : !store.hosted ? true as const
           : (await loginSandboxes.unavailable(organizationId)) ?? true as const;

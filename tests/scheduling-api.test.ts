@@ -117,6 +117,28 @@ describe('planner', () => {
     (await store.close());
   });
 
+  it('plans a person\'s login that serves their tasks in two organizations as one login', async () => {
+    const { store, task } = await setup();
+    const side = await store.createOrganization({ name: 'Side' });
+    const sideProject = await store.createProject('Hobby', {}, side.id);
+    const here = await task('Here', { params: { prompt: 'h', priority: 1 } });
+    const there = await store.createTask({ projectId: sideProject.id, title: 'There', workflow: 'software-dev', workflowVersion: '1.0.0', params: { prompt: 't', priority: 4 } });
+    const input = (inUse: number, granted: any[] = []) => ({
+      accounts: [{ id: 'login:mine', provider: 'claude', kind: 'login' as const, status: 'available', inUse, maxConcurrent: 2 }],
+      queue: [{ taskId: here.id, turnId: 'h', provider: 'claude', allowed: ['login:mine'] },
+        { taskId: there.id, turnId: 't', provider: 'claude', allowed: ['login:mine'] }], granted });
+    const people = { ofTask: async () => 'jane', ofLogin: async () => 'jane' };
+    const now = Date.UTC(2030, 0, 1, 12);
+    expect((await planGrants(store, input(0), now, people)).grants).toHaveLength(2);
+    // One slot left between them: one grant, not one each.
+    const one = await planGrants(store, input(1), now, people);
+    expect([one.grants.length, one.holds.length]).toEqual([1, 1]);
+    // Each organization's page shows only its own tasks.
+    const shown = JSON.parse((await store.kvGet(queueKey(side.id)))!);
+    expect(shown.waiting.map((w: any) => w.taskId)).toEqual([there.id]);
+    await store.close();
+  });
+
   it('runs a held task when someone says to run it now, shows that, and forgets it once the task is done', async () => {
     const { store, project, token, task, signals, setLive, api } = await setup();
     const low = await task('Low', { params: { prompt: 'l', priority: 1 } });

@@ -72,10 +72,15 @@ export interface LoginState {
   blockedUntil?: number;
   /** A concurrency bound of its own (the login's setting), else `maxConcurrent`. */
   maxConcurrent?: number;
+  /** Whose personal login it is: only that person's trees want its quota
+   * (wiki features/personal-logins). Unset: shared (a team plan, a key). */
+  person?: string;
 }
 
 export interface TreeState {
   id: string;
+  /** Whom it acts for (unset: nobody, an Avatār's). */
+  person?: string;
   priority: Priority;
   /** What the tree (root and sub-tasks) has spent so far. */
   attained: number;
@@ -110,6 +115,8 @@ export interface Forecast {
   /** Spend per minute of one turn of a new tree, and the turns a new tree runs at once. */
   burnRate: number;
   lanes: number;
+  /** The share of arrivals that act for a person (all of them, unless known). */
+  share?: (person: string) => number;
 }
 
 export type QueueStatus =
@@ -210,14 +217,29 @@ export function schedule(input: ScheduleInput, cache?: DemandCache): ScheduleRes
   const ranks = adjustRanks(base, order);
   const factor = (id: string) => ranks.get(id)! / base.get(id)!;
 
-  // Sampled demand before each login's resets (the same for logins resetting together).
+  // Quota is pooled among logins the same work can use: a person's personal
+  // logins are one pool, for their trees; the shared ones another, for those
+  // with no login of their own. (Someone with both may take either's: each is
+  // priced for the work it is there for.) Everything shared is one pool.
+  const owners = new Map<string, Set<string>>();
+  for (const l of logins) if (l.person) owners.set(l.provider, (owners.get(l.provider) ?? new Set()).add(l.person));
+  const ownersOf = (login: LoginState) => owners.get(login.provider);
+  const wants = (login: LoginState, person: string | undefined) => login.person ? person === login.person
+    : !(person && ownersOf(login)?.has(person));
+  const arrivalShare = (login: LoginState): number => {
+    const share = forecast.share ?? (() => 1);
+    if (login.person) return share(login.person);
+    return forecast.share ? Math.max(0, 1 - [...ownersOf(login) ?? []].reduce((sum, person) => sum + share(person), 0)) : 1;
+  };
+
+  // Sampled demand before each login's resets (the same for logins of a pool resetting together).
   const local = new Map<string, SampledDemand>();
   const demandFor = (login: LoginState, kind: QuotaWindow['kind']): SampledDemand | undefined => {
     const w = windowOf(login, kind);
     if (!w) return undefined;
     const horizon = expiry(w, now) - now;
     // A window not started yet always has its full length ahead: one key for all of them.
-    const key = `${login.provider}:${kind}:${w.resetAt === undefined ? 'fresh' : Math.round(w.resetAt)}`;
+    const key = `${login.provider}:${login.person ?? ''}:${kind}:${w.resetAt === undefined ? 'fresh' : Math.round(w.resetAt)}`;
     const memo = local.get(key);
     if (memo) return memo;
     const ttl = kind === 'session' ? cache?.sessionTtl : cache?.weekTtl;
@@ -226,13 +248,16 @@ export function schedule(input: ScheduleInput, cache?: DemandCache): ScheduleRes
     const demand = new SampledDemand(Math.max(1, horizon));
     const u = seeded(((input.seed ?? 0) * 1_000_003 + Math.round(now) * 31 + (kind === 'week' ? 7 : 0)) >>> 0);
     const runs = kind === 'session' ? params.scenarios : params.weekScenarios;
+    const share = arrivalShare(login);
     for (let s = 0; s < runs; s++) demand.add((piece) => {
       for (const t of trees.values()) {
+        if (!wants(login, t.person)) continue;
         const lanes = Math.max(1, t.running, t.lanes ?? 1);
         treeDemand(piece, forecast.size, u, t.attained + t.committed, params.weights[t.priority] * factor(t.id),
           lanes * t.burnRate, 0, horizon);
       }
       for (const arrival of forecast.arrivals.sample(now, now + horizon, u)) {
+        if (share < 1 && u() >= share) continue;
         treeDemand(piece, forecast.size, u, 0, params.weights[arrival.priority], forecast.lanes * forecast.burnRate,
           arrival.at - now, horizon);
       }
@@ -245,9 +270,9 @@ export function schedule(input: ScheduleInput, cache?: DemandCache): ScheduleRes
     return demand;
   };
 
-  // c for a login: the quota of its provider's logins that comes before its own runs out.
+  // c for a login: the quota of its pool's logins that comes before its own runs out.
   /**
-   * The c in E[V^{>r}_(c)] for a login's window: every unit of the provider's
+   * The c in E[V^{>r}_(c)] for a login's window: every unit of its pool's
    * logins that work wanting quota before that window resets could use instead
    * (demand past one login spills to the next, and waits only past all of them),
    * less what running turns will still spend. Only quota that exists by then
@@ -258,7 +283,7 @@ export function schedule(input: ScheduleInput, cache?: DemandCache): ScheduleRes
     const horizon = expiry(windowOf(login, kind)!, now);
     let total = 0;
     for (const other of logins) {
-      if (other.provider !== login.provider) continue;
+      if (other.provider !== login.provider || other.person !== login.person) continue;
       const session = windowOf(other, 'session'), week = windowOf(other, 'week');
       const open = hasQuota(other, now);
       const sessionTotal = session ? (open ? left(session) : 0)

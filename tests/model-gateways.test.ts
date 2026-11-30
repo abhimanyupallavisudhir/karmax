@@ -409,7 +409,7 @@ describe('readiness and the default agent', () => {
   it('counts a Claude or Codex model a gateway serves as runnable on the credit, naming the gateway and what it costs', async () => {
     const f = await fixture({ included: true });
     const deps = { store: f.store, hosted: true, broker: f.broker };
-    const scope = { organizationId: f.organization.id, projectId: f.project.id };
+    const scope = { organizationId: f.organization.id, projectId: f.project.id, person: undefined };
     const [opus, mystery] = (await projectReadiness(deps, scope, [{ provider: 'claude', model: 'claude-opus-5-5' },
       { provider: 'claude', model: 'claude-mystery-9' }])).agents;
     expect(opus).toMatchObject({ ready: true, gateway: 'OpenRouter', cost: expect.any(Number) });
@@ -425,11 +425,11 @@ describe('readiness and the default agent', () => {
     const f = await fixture({ included: true });
     fs.mkdirSync(f.homes, { recursive: true });
     const deps = { store: f.store, hosted: true, broker: f.broker, configHomes: new ConfigHomeManager(f.homes) };
-    const defaults = await defaultAgentProfile(deps, 'do', { organizationId: f.organization.id, projectId: f.project.id }, 'claude');
+    const defaults = await defaultAgentProfile(deps, 'do', { organizationId: f.organization.id, projectId: f.project.id, person: undefined }, 'claude');
     expect(defaults).toMatchObject({ included: true, profile: { provider: 'opencode' } });
     // A Task default is inherited, so the same holds for the organization's own: Claude on the credit
     // costs tens of times the included model, so a task gets it only when someone picks it.
     await f.store.upsertProfile({ id: organizationProfileId(f.organization.id, 'do'), name: 'Do', role: 'do', provider: 'claude', model: 'claude-opus-5-5' });
-    expect((await defaultAgentProfile(deps, 'do', { organizationId: f.organization.id, projectId: f.project.id }, 'claude')).included).toBe(true);
+    expect((await defaultAgentProfile(deps, 'do', { organizationId: f.organization.id, projectId: f.project.id, person: undefined }, 'claude')).included).toBe(true);
   });
 });

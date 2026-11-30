@@ -159,7 +159,7 @@ describe('which models run without a computer', () => {
     process.env.ANTHROPIC_API_KEY = 'sk-ant-operator';
     try {
       const store = await Store.create(':memory:');
-      const ask = (hosted: boolean) => projectReadiness({ store, hosted }, { organizationId: 'org_personal' },
+      const ask = (hosted: boolean) => projectReadiness({ store, hosted }, { organizationId: 'org_personal', person: undefined },
         [{ provider: 'claude', model: 'claude-opus-5-5' }], { computerless: true });
       const hosted = (await ask(true)).agents[0]!;
       expect(hosted.ready).toBe(false);

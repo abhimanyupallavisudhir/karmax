@@ -3171,8 +3171,10 @@ async function softwareDevImpl(
       }
     };
 
+    // Which agent it is decides whom it acts for, so which personal logins it may use.
+    const asParticipant = runningParticipant && participantRole(runningParticipant) === role ? { participant: runningParticipant } : {};
     const prepared = compactStart
-      ? await turnPreparation.prepareAgentTurn({ taskId, role, task: liveInput }) : undefined;
+      ? await turnPreparation.prepareAgentTurn({ taskId, role, task: liveInput, ...asParticipant }) : undefined;
     if (prepared) accountPool = prepared.accountPool;
     else if (patched('agent-turn-account-pool-refresh-v1')) accountPool = await coordinator.accountPoolSize();
     // v1 took this exact zero-activity passthrough. v1.1 still exposes host-slot
@@ -3196,7 +3198,7 @@ async function softwareDevImpl(
     // Credential-policy allow-list for real providers (precedence + enable/disable,
     // resolved global→project→task); mock uses the coordinator's provider fallback.
     const resolveAllowed = async () => credentialProvider !== 'mock'
-      ? await core.resolveCredentialOrder({ taskId, projectId: input.projectId, provider: credentialProvider, role, task: liveInput }).catch(() => undefined)
+      ? await core.resolveCredentialOrder({ taskId, projectId: input.projectId, provider: credentialProvider, role, task: liveInput, ...asParticipant }).catch(() => undefined)
       : undefined;
     // Histories recorded before credential re-listing resolved the first allow-list
     // BEFORE this turn's id; later ones resolve it after. Only the run's first

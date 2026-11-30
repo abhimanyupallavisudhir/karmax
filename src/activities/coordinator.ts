@@ -224,7 +224,12 @@ export function makeCoordinatorActivities(deps: CoordinatorActivityDeps) {
       if (!store?.taskTree || !store.kvEntries || !store.rootTaskArrivals || !store.taskCompletions || !store.endedTasks || !store.kvGet || !store.kvSet
         || !store.kvCompareAndSet) throw new Error('quota scheduler needs the store');
       const { planGrants } = await import('../scheduling/planner.js');
-      const plan = await planGrants(store as import('../scheduling/planner.js').PlannerStore, input);
+      const { taskPerson } = await import('../platform/acting-person.js');
+      const { personalLoginOwner } = await import('../platform/login-use.js');
+      const plan = await planGrants(store as import('../scheduling/planner.js').PlannerStore, input, undefined, 'getTask' in store ? {
+        ofTask: (taskId) => taskPerson(store as unknown as import('../store/db.js').Store, taskId),
+        ofLogin: (credential) => personalLoginOwner(store as unknown as import('../store/db.js').Store, credential),
+      } : undefined);
       // Ask each yielding turn once, as a platform notice in its conversation.
       for (const turn of plan.yields ?? []) {
         if (store.kvClaim && !(await store.kvClaim(`scheduling:yielded:${turn.taskId}:${turn.turnId}`, String(Date.now())))) continue;

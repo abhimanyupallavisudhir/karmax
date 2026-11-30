@@ -3,6 +3,9 @@ import type { Store } from '../store/db.js';
 import type { IdentityService } from '../auth/identity.js';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import { userScope } from '../autonomy/vault-keys.js';
+import type { ConfigHomeManager } from '../autonomy/config-homes.js';
+import type { Provider } from '../domain/types.js';
+import { forgetLoginUse, personalLoginOwner, storedLogins } from '../platform/login-use.js';
 import { GitProfiles, userGitScope } from '../autonomy/git-profiles.js';
 import { AppGrants } from '../auth/app-grants.js';
 import { ChatLinks } from '../integrations/chat-links.js';
@@ -50,7 +53,7 @@ const REVIEW_ITEMS = [
  * cascade or labelled anonymous. Manual decisions remain explicit and auditable. */
 export class AccountErasureService {
   constructor(private store: Store, private identity: Pick<IdentityService, 'listUsers' | 'removeUser'>,
-    private broker?: CredentialBroker, private gitHome?: string) {}
+    private broker?: CredentialBroker, private gitHome?: string, private configHomes?: ConfigHomeManager) {}
 
   async get(userId: string): Promise<ErasureCase | undefined> {
     const raw = await this.store.kvGet(caseKey(userId));
@@ -184,6 +187,13 @@ export class AccountErasureService {
             await this.broker.deleteHandle(handle);
         for (const row of await this.store.kvEntries(`github-app:user:${userId}:`))
           if (row.key.startsWith(`github-app:user:${userId}:`)) await this.store.kvDelete(row.key);
+        // Their personal subscription logins, kept by the organizations they
+        // signed in to them in (those of their own went with it).
+        if (this.configHomes) for (const { id } of await this.store.listOrganizations()) for (const login of storedLogins(this.configHomes, id)) {
+          if (await personalLoginOwner(this.store, login.key) !== userId || !login.account) continue;
+          await this.configHomes.remove(login.provider as Provider, login.account, id);
+          await forgetLoginUse(this.store, login.key);
+        }
         // Crypto-shred everything else the user owns in the vault (SS-1).
         await this.broker.destroyScope(userScope(userId));
       });

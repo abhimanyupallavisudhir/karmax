@@ -17,8 +17,10 @@ import { includedAgentModel, includedModel, includedModelRelativeCost, type Incl
 import { creditRail, type CreditRail } from '../agent/model-gateways.js';
 import { catalogueModelId } from '../agent/model-prices.js';
 import { DEFAULT_MCP_CONNECTIONS, defaultEffort, defaultModel, roleDefaultProfile } from '../agent/profiles.js';
-import { enumerateCredentials, resolveCredentials, type Credential } from './credentials.js';
-import { gatherCredentialSources, readPolicyLayers } from './credential-sources.js';
+import type { Credential } from './credentials.js';
+import { readPolicyLayers } from './credential-sources.js';
+import { personalOwners, personCredentials, turnCredentials } from './login-use.js';
+import { personalLoginText } from '../domain/personal-logins.js';
 import { ComputeRouter, type RouterConnections } from '../world/compute-router.js';
 import { computeCredit } from '../world/managed-compute.js';
 import { computerlessApiKey, computerlessModelNeed, type ComputerlessFix } from '../agent/computerless.js';
@@ -41,6 +43,11 @@ export interface ReadinessDeps {
 export interface AgentNeed {
   provider: string;
   off?: 'project' | 'organization';
+  /** One would run it, but is someone else's personal login: what to do
+   * about it ("Add your own Claude account (Jane's is personal)"), and
+   * whether that can be adding one's own (`nobody`: the agent is an
+   * Avatār's, which acts for no person). */
+  personal?: { message: string; nobody?: true };
   /** A task without a computer can't run this agent on what the organization
    * has (a login, not a key): why, in a sentence. */
   computerless?: string;
@@ -85,33 +92,41 @@ export interface Readiness {
   storage?: { full: boolean; usedBytes: number; quotaBytes: number };
 }
 
-/** Every agent credential of the organization, enabled or not, and the policy
- * layers that decide which are on here. A hosted cell never offers its own
- * environment's keys to tenants. */
-async function agentCredentials(deps: ReadinessDeps, scope: { organizationId: string; projectId?: string }) {
-  const all = enumerateCredentials(await gatherCredentialSources({
-    configHomes: deps.configHomes, broker: deps.broker, organizationId: scope.organizationId,
-  })).filter((credential) => !deps.hosted || credential.kind === 'login' || Boolean(credential.apiKeyHandle));
+/** Where, and whose task: the person it would act for (personal logins run
+ * only their own person's turns, wiki features/personal-logins). Undefined:
+ * nobody (an Avatār's fork). Named by every caller, so none forgets it. */
+export interface ReadinessScope { organizationId: string; projectId?: string; person: string | undefined }
+
+/** Every agent credential of the organization and which of them this person's
+ * turns may use, and the policy layers that decide which are on here. A
+ * hosted cell never offers its own environment's keys to tenants. */
+async function agentCredentials(deps: ReadinessDeps, scope: ReadinessScope) {
+  const held = (credential: Credential) => !deps.hosted || credential.kind === 'login' || Boolean(credential.apiKeyHandle);
+  const found = await personCredentials({ store: deps.store, ...(deps.configHomes ? { configHomes: deps.configHomes } : {}),
+    ...(deps.broker ? { broker: deps.broker } : {}) }, scope.organizationId, scope.person);
+  const credentials = { ...found, all: found.all.filter(held), usable: found.usable.filter(held),
+    others: found.others.filter(({ credential }) => held(credential)) };
   const layers = await readPolicyLayers(async (key) => (await deps.store.kvGet(key)), scope);
-  return { all, layers: { global: layers.global, project: layers.project } };
+  return { credentials, layers: { global: layers.global, project: layers.project } };
 }
 
-/** The organization's enabled agent credentials, in policy order: the
- * credentials the account coordinator would lease from. */
-export async function usableAgentCredentials(deps: ReadinessDeps,
-  scope: { organizationId: string; projectId?: string }): Promise<Credential[]> {
-  const { all, layers } = await agentCredentials(deps, scope);
-  return resolveCredentials(all, layers);
+/** The enabled agent credentials this person's turns may use, in policy order:
+ * those the account coordinator would lease from. */
+export async function usableAgentCredentials(deps: ReadinessDeps, scope: ReadinessScope): Promise<Credential[]> {
+  const { credentials, layers } = await agentCredentials(deps, scope);
+  return turnCredentials(credentials, layers, () => true);
 }
 
 export async function projectReadiness(deps: ReadinessDeps,
-  scope: { organizationId: string; projectId?: string },
-  agents: Array<Pick<AgentProfile, 'provider' | 'model' | 'effort'>> = [],
+  scope: ReadinessScope,
+  /** `nobody`: it would fork an Avatār, so act for no person. */
+  asked: Array<Pick<AgentProfile, 'provider' | 'model' | 'effort'> & { nobody?: boolean }> = [],
   /** The task has no computer: its agents run on tavya with an API key or the
    * included model, or a login's CLI in a login sandbox; it needs no compute of its own. */
   options: { computerless?: boolean } = {}): Promise<Readiness> {
-  const { all, layers } = await agentCredentials(deps, scope);
-  const credentials = resolveCredentials(all, layers);
+  const { credentials: own, layers } = await agentCredentials(deps, scope);
+  const nobody = asked.some((agent) => agent.nobody) ? (await agentCredentials(deps, { ...scope, person: undefined })).credentials : undefined;
+  const { all } = own;
   // Where a login's CLI runs for a task without a computer: this machine
   // (self-hosted), or a login sandbox — asked once, and only when needed.
   let sandboxCompute: Promise<true | string> | undefined;
@@ -119,48 +134,54 @@ export async function projectReadiness(deps: ReadinessDeps,
     : (deps.loginSandboxes ?? new LoginSandboxes({ store: deps.store,
       ...(deps.providerConnections ? { connections: deps.providerConnections } : {}) }))
       .unavailable(scope.organizationId).then((reason) => reason ?? true as const);
-  const inOrganization = resolveCredentials(all, { global: layers.global });
   // tavya's included model runs on the organization's credit, not a login of its own.
-  const included = agents.length ? await includedModel(deps.store, deps.broker) : undefined;
-  const serves = (agent: Pick<AgentProfile, 'provider' | 'model'>, pool: Credential[]) =>
-    pool.some((credential) => credentialServesProfile(agent, credential, all));
-  const need = (agent: Pick<AgentProfile, 'provider' | 'model'>): AgentNeed => {
-    const provider = credentialProvider(agent);
-    if (serves(agent, inOrganization)) return { provider, off: 'project' };
-    if (serves(agent, all)) return { provider, off: 'organization' };
-    return { provider };
-  };
+  const included = asked.length ? await includedModel(deps.store, deps.broker) : undefined;
   return {
-    agents: await Promise.all(agents.map(async (agent) => {
-      if (agent.provider === 'mock') { const ready = mockAgentEnabled(); return { ...agent, ready, ...(ready ? {} : { need: need(agent) }) }; }
-      const own = serves(agent, credentials);
-      const rail = own ? undefined : await creditRail(deps.store, deps.broker, agent);
+    agents: await Promise.all(asked.map(async ({ nobody: forNobody, ...agent }) => {
+      const mine = forNobody ? nobody! : own;
+      // Whether something this agent may use serves it, of the kind asked for.
+      const serves = (kinds: Array<Credential['kind']> = ['login', 'ambient', 'key']) =>
+        turnCredentials(mine, layers, (credential) => kinds.includes(credential.kind) && credentialServesProfile(agent, credential, all)).length > 0;
+      const runs = (credential: Credential) => credentialServesProfile(agent, credential, all);
+      const need = async (): Promise<AgentNeed> => {
+        const provider = credentialProvider(agent);
+        if (mine.usable.some(runs))
+          return { provider, off: turnCredentials({ ...mine, elsewhere: [] }, { global: layers.global }, runs).length ? 'project' : 'organization' };
+        const personal = personalOwners(mine, runs);
+        if (!personal.length) return { provider };
+        const names = await Promise.all(personal.map((userId) => userId ? deps.store.userDisplayName(userId) : undefined));
+        return { provider, personal: { message: personalLoginText({ provider, personal, ...(mine.person ? {} : { nobody: true }) }, names),
+          ...(mine.person ? {} : { nobody: true as const }) } };
+      };
+      if (agent.provider === 'mock') { const ready = mockAgentEnabled(); return { ...agent, ready, ...(ready ? {} : { need: await need() }) }; }
+      const served = serves();
+      const rail = served ? undefined : await creditRail(deps.store, deps.broker, agent);
       if (options.computerless) {
         // Only an API key runs without a computer: the organization's own, the
         // included model's, or one the turn may take from this host
         // (computerlessApiKey — never on hosted). A gateway or OpenRouter rail
         // serves a CLI, which needs a computer.
         const onIncluded = rail?.kind === 'included';
-        const key = onIncluded || serves(agent, credentials.filter((credential) => credential.kind === 'key'))
+        const key = onIncluded || serves(['key'])
           || !!computerlessApiKey(agent, { hosted: deps.hosted, organizationId: scope.organizationId });
         // A Claude Code / Codex login: its CLI runs in a login sandbox (or on this self-hosted machine).
         const login = !key && (agent.provider === 'claude' || agent.provider === 'codex')
-          && serves(agent, credentials.filter((credential) => credential.kind === 'login'));
+          && serves(['login']);
         const compute = login ? await loginCompute() : undefined;
         const gap = computerlessModelNeed(agent, { apiKey: key, login, ...(compute ? { compute } : {}) });
         const cost = onIncluded && included ? await relativeCost(included, rail!, agent) : undefined;
         return { ...agent, ready: !gap,
-          ...(gap ? { need: { ...need(agent), computerless: gap.message, computerlessFix: gap.fix } } : {}),
+          ...(gap ? { need: { ...await need(), computerless: gap.message, computerlessFix: gap.fix } } : {}),
           ...(login && !gap && deps.hosted ? { sandbox: true as const } : {}),
           ...(cost !== undefined ? { cost: Math.round(cost * 10) / 10 } : {}) };
       }
-      const ready = own || !!rail;
+      const ready = served || !!rail;
       const cost = rail && included ? await relativeCost(included, rail, agent) : undefined;
-      return { ...agent, ready, ...(ready ? {} : { need: need(agent) }), ...(cost !== undefined ? { cost: Math.round(cost * 10) / 10 } : {}),
+      return { ...agent, ready, ...(ready ? {} : { need: await need() }), ...(cost !== undefined ? { cost: Math.round(cost * 10) / 10 } : {}),
         ...(rail?.kind === 'included' && agent.model === includedAgentModel(included!) ? { included: true } : {}),
         ...(rail?.kind === 'openrouter' ? { gateway: 'OpenRouter' } : rail?.kind === 'gateway' ? { gateway: rail.gateway.name } : {}) };
     })),
-    agentLogin: credentials.length > 0,
+    agentLogin: turnCredentials(own, layers, () => true).length > 0,
     compute: options.computerless ? { ready: true, local: false, managed: false, own: false, none: true } : await computeReadiness(deps, scope.organizationId),
     ...(await storageReadiness(deps, scope.organizationId)),
   };
@@ -203,14 +224,14 @@ async function computeReadiness(deps: ReadinessDeps, organizationId: string): Pr
 }
 
 /** The agent a role runs by default in this scope: its Task default (project →
- * organization → installation), unless nothing of the organization's own can
+ * organization → installation), unless nothing of the organization's own that this person may use can
  * run that and tavya's included model is on — then the included model, so a
  * new organization's first task runs without a login, and connecting one
  * brings its model back as the default (wiki features/included-model § Default).
  * `included` says the default was replaced. An explicit choice is never
  * replaced: only what a task inherits. */
 export async function defaultAgentProfile(deps: ReadinessDeps, role: string,
-  scope: { organizationId: string; projectId?: string }, fallbackProvider: Provider): Promise<{ profile?: AgentProfile; included?: true }> {
+  scope: ReadinessScope, fallbackProvider: Provider): Promise<{ profile?: AgentProfile; included?: true }> {
   const profile = await roleDefaultProfile(deps.store, role, scope.projectId, scope.organizationId);
   // Without the config homes the organization's logins can't be seen: never guess.
   if (!deps.hosted || !deps.configHomes) return { profile };

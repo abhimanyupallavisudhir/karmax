@@ -3114,6 +3114,10 @@ html[data-theme="dark"] .github-signin-btn:active,
 .cred-row.acct.off :is(.cred-label, .acct-state, .acct-meter) { opacity: .45; }
 .cred-row.acct .cred-drag { font-size: var(--fs-13); padding: 4px 0; }
 .cred-row.acct .cred-label { overflow: hidden; text-overflow: ellipsis; display: flex; align-items: center; gap: 6px; }
+.login-use { color: var(--ink-3); font-family: var(--font-ui); font-size: var(--fs-12h); white-space: nowrap; }
+span.login-use { overflow: hidden; text-overflow: ellipsis; }
+select.login-use { width: auto; max-width: 190px; min-height: 0; padding: 2px 22px 2px 7px; }
+.login-use-ask { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; color: var(--ink-2); }
 .acct-state { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; color: var(--ink-2); font-size: var(--fs-12h); }
 .acct-state.warn { color: var(--working); }
 .acct-state.bad { color: var(--danger); }
@@ -3149,7 +3153,7 @@ html[data-theme="dark"] .github-signin-btn:active,
 @media (max-width: 640px) {
   .cred-list.acct-list { grid-template-columns: auto auto minmax(0, 1fr) auto; }
   .cred-row.acct { row-gap: 2px; padding: 8px 2px; }
-  .cred-row.acct .cred-label { grid-column: 3; }
+  .cred-row.acct .cred-label { grid-column: 3; flex-wrap: wrap; row-gap: 3px; white-space: normal; overflow-wrap: anywhere; }
   .cred-row.acct .acct-state { grid-column: 3; grid-row: 2; }
   .cred-row.acct .acct-meter { grid-column: 3; grid-row: 3; }
   .cred-row.acct .acct-meter:empty, .cred-row.acct > span:empty { display: none; }

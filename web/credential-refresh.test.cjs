@@ -35,6 +35,7 @@ global.S = { organizationId: 'org' };
 global.projectById = () => null;
 global.esc = (value) => String(value);
 global.wireCredDrag = () => {};
+global.loginUseHtml = () => '';
 global.ICON = { save: '<svg></svg>' };
 global.ACCOUNT_PROVIDER_LABELS = { claude: 'Claude' };
 const renderEpochs = new WeakMap();

@@ -4,7 +4,9 @@ import { claudeSignIn, type ConfigHomeManager } from '../autonomy/config-homes.j
 import type { CredentialNotice } from '../domain/types.js';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import { makeCoordinatorActivities } from '../activities/coordinator.js';
-import { enumerateCredentials, resolveCredentials } from '../platform/credentials.js';
+import { taskPerson } from '../platform/acting-person.js';
+import { enumerateCredentials } from '../platform/credentials.js';
+import { loginUse, personCredentials, storedLogins, turnCredentials } from '../platform/login-use.js';
 import { gatherCredentialSources, readPolicyLayers } from '../platform/credential-sources.js';
 import { credentialAliases } from './provider-registry.js';
 import {
@@ -40,12 +42,13 @@ export async function retryCredentials(
   options: { includeExhausted?: boolean } = {},
 ): Promise<void> {
   const organizationId = (await deps.store.getProject(task.projectId))?.organizationId ?? 'org_personal';
-  const all = enumerateCredentials(await gatherCredentialSources({ ...deps, organizationId }));
+  // Only the logins its person's turns may use: a Retry never touches someone else's.
+  const credentials = await personCredentials(deps, organizationId, await taskPerson(deps.store, task.id));
   const layers = (await readPolicyLayers(async (key) => (await deps.store.kvGet(key)), {
     organizationId, projectId: task.projectId, taskId: task.id,
   }));
   const aliases = credentialAliases(provider);
-  const eligible = resolveCredentials(all, layers).filter((credential) =>
+  const eligible = turnCredentials(credentials, layers, (credential) =>
     aliases.includes(credential.provider)
     || (credential.provider === 'opencode' && !!credential.modelProvider && aliases.includes(credential.modelProvider)));
   const coordinator = makeCoordinatorActivities(deps);
@@ -141,8 +144,9 @@ export function credentialNotices(configHomes: ConfigHomeManager, organizationId
   });
 }
 
-/** Tell every organization's owners, critically, about logins they must sign in
- * to again; withdraw notices that no longer apply. Runs hourly and after logins. */
+/** Tell whoever can, critically, about logins that need signing in to again (a
+ * login's own person while they belong to the organization, else its owners);
+ * withdraw notices that no longer apply. Runs hourly and after logins. */
 export async function notifyCredentialAttention(
   deps: { store: Store; configHomes?: ConfigHomeManager },
   now = Date.now(),
@@ -153,6 +157,12 @@ export async function notifyCredentialAttention(
   for (const organizationId of ids) {
     const owners = (await deps.store.listOrganizationMemberships(organizationId))
       .filter((membership) => membership.role === 'owner').map((membership) => membership.userId);
-    await deps.store.syncCredentialInbox(organizationId, owners, credentialNotices(deps.configHomes, organizationId, now), now);
+    const homes = new Map(storedLogins(deps.configHomes, organizationId).map((login) => [login.key, login]));
+    const notices = await Promise.all(credentialNotices(deps.configHomes, organizationId, now).map(async (notice) => {
+      const login = homes.get(notice.credentialKey);
+      const person = login && (await loginUse(deps.store, login, organizationId))?.userId;
+      return { notice, userIds: person && await deps.store.organizationMembership(organizationId, person) ? [person] : owners };
+    }));
+    await deps.store.syncCredentialInbox(organizationId, notices, now);
   }
 }

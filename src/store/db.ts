@@ -5887,14 +5887,14 @@ export class Store {
   /** Reconcile an organization's credential notices: each owner gets one critical,
    * actionable item per notice (a repeat sweep never re-notifies), and notices that
    * no longer apply — the login was renewed or removed — are withdrawn. */
-  async syncCredentialInbox(organizationId: string, userIds: string[], notices: CredentialNotice[],
+  async syncCredentialInbox(organizationId: string, notices: Array<{ notice: CredentialNotice; userIds: string[] }>,
     createdAt = Date.now()): Promise<void> {
     return this.db.transaction(async () => {
 
     // One sweep at a time sees (and withdraws) the previous notices.
     (await this.lockOrganization(organizationId));
     const rows = new Map<string, { userId: string; notice: CredentialNotice }>();
-    for (const notice of notices) for (const userId of new Set(userIds))
+    for (const { notice, userIds } of notices) for (const userId of new Set(userIds))
       rows.set(`inbox_credential_${crypto.createHash('sha256')
         .update(JSON.stringify([organizationId, userId, notice.credentialKey, notice.reason, notice.expiresAt])).digest('hex').slice(0, 24)}`,
         { userId, notice });
@@ -9437,13 +9437,45 @@ export class Store {
     return undefined;
   }
 
-  /** Root tasks of an organization created since `since` (ms), oldest first, with their priority (the scheduler's arrival forecast). */
-  async rootTaskArrivals(organizationId: string, since: number): Promise<{ id: string; createdAt: number; priority: number }[]> {
-    const rows = await this.readRows<{ id: string; createdAt: number; priority: unknown }>(`SELECT t.id, t.createdAt,
-      json_extract(t.params, '$.priority') AS priority FROM tasks t JOIN projects p ON p.id=t.projectId
+  /** Root tasks of an organization created since `since` (ms), oldest first, with their priority and whom they
+   * act for (as `actingPerson` says of a root task's main agent) — the scheduler's arrival forecast. */
+  async rootTaskArrivals(organizationId: string, since: number): Promise<{ id: string; createdAt: number; priority: number; person?: string }[]> {
+    const rows = await this.readRows<{ id: string; createdAt: number; priority: unknown; principal: string | null; delegation: string | null }>(
+      `SELECT t.id, t.createdAt, json_extract(t.params, '$.priority') AS priority,
+      json_extract(t.params, '$._authorization.principal') AS principal, d.json AS delegation
+      FROM tasks t JOIN projects p ON p.id=t.projectId
+      LEFT JOIN human_delegations d ON d.id=json_extract(t.params, '$._authorization.delegationId')
       WHERE COALESCE(p.organizationId, 'org_personal')=? AND t.parentTaskId IS NULL AND t.createdAt>=? ORDER BY t.createdAt`,
-    [organizationId, since]);
-    return rows.map((r) => ({ id: r.id, createdAt: Number(r.createdAt), priority: Number(r.priority ?? 0) }));
+      [organizationId, since]);
+    return rows.map((r) => {
+      const person = r.principal?.startsWith('avatar:') ? undefined
+        : (r.delegation ? (JSON.parse(r.delegation) as { humanUserId?: string }).humanUserId : undefined)
+          ?? (r.principal?.startsWith('user:') ? r.principal.slice(5) : undefined);
+      return { id: r.id, createdAt: Number(r.createdAt), priority: Number(r.priority ?? 0), ...(person ? { person } : {}) };
+    });
+  }
+
+  /** Requests to sign in to a subscription in an organization, from the audit
+   * log: who made each, and when (login-use-migration.ts). */
+  async loginSignInRequests(organizationId: string): Promise<Array<{ userId: string; at: number }>> {
+    const rows = await this.readRows<{ ts: number; detail: string }>(`SELECT ts, detail FROM audit_log
+      WHERE scopeKey=? AND action IN ('http.post.credential:write', 'http.post.vault:store') ORDER BY ts`,
+    [`organization:${organizationId}`]);
+    return rows.flatMap((row) => {
+      const detail = JSON.parse(row.detail) as { path?: string; humanSubject?: { userId?: string } };
+      return detail.path?.endsWith('/accounts/connect') && detail.humanSubject?.userId
+        ? [{ userId: detail.humanSubject.userId, at: Number(row.ts) }] : [];
+    });
+  }
+
+  /** Tasks of an organization with a turn on a subscription login since `since`. */
+  async tasksOnLogins(organizationId: string, since: number): Promise<string[]> {
+    const rows = await this.readRows<{ taskId: string; metadata: string | null }>(`SELECT DISTINCT taskId, metadata FROM usage_events
+      WHERE organizationId=? AND kind='agent.tokens' AND startedAt>=? AND taskId IS NOT NULL AND metadata IS NOT NULL`, [organizationId, since]);
+    return [...new Set(rows.flatMap((row) => {
+      const account = (JSON.parse(row.metadata!) as { account?: string }).account;
+      return account?.startsWith('login:') || account?.startsWith('ambient:') ? [row.taskId] : [];
+    }))];
   }
 
   /** When each of these tasks finished, for those that have. */

@@ -267,6 +267,8 @@ async function main() {
     resources, checkpoints, runners, worldAccess, payments, paymentRegistry, configHomes, hostedGit } =
     await createExecutionServices({ store, client, broker, githubApp, p, deployment, provider, bootstrap: true,
       ...(separateWorker ? { coordinationDirectory: path.join(p.state, 'world-coordination') } : {}) });
+  // Logins from before they were personal: once, before anything can run on one.
+  await (await import('./platform/login-use-migration.js')).migrateLoginUse({ store, configHomes, log: (line) => console.log(`  • ${line}`) });
   const bus = new KarmaxBus();
   // Every event this process records reaches its subscribers once committed —
   // including a manual Done's lifecycle change, which no writer emitted (#367).

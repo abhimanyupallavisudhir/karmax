@@ -18,6 +18,8 @@ import { AuthorizationService } from '../src/platform/authorization.js';
 import { findFreePortFrom } from '../src/util/ports.js';
 import { GitHubAppService, GITHUB_APP_CLIENT_SECRET_HANDLE } from '../src/integrations/github-app.js';
 import { INSTALLATION_SCOPE, userScope } from '../src/autonomy/vault-keys.js';
+import { ConfigHomeManager } from '../src/autonomy/config-homes.js';
+import { loginUseKey, setLoginUse } from '../src/platform/login-use.js';
 import { AppGrants } from '../src/auth/app-grants.js';
 import { ChatLinks } from '../src/integrations/chat-links.js';
 
@@ -330,6 +332,22 @@ it('fences the account but will not report it closed without the credential brok
   const record = await new AccountErasureService(store, identity, broker, dir).close('u_1', { confirmation: 'CLOSE u_1', exportHandled: true }, 'user:admin');
   expect(record).toMatchObject({ state: 'closed', retryRequired: false });
   expect(record.failedStep).toBeUndefined();
+});
+
+it('removes the closed person\'s personal logins from the organizations that keep them, and no one else\'s', async () => {
+  const { store, service, identity, broker, dir } = await fixture();
+  const org = await store.createOrganization({ name: 'Team', ownerUserId: 'uX1' });
+  await store.setOrganizationMembership(org.id, 'u_1', 'member');
+  const configHomes = new ConfigHomeManager(path.join(dir, 'homes'));
+  for (const [account, kind, userId] of [['mine', 'personal', 'u_1'], ['theirs', 'personal', 'uX1'], ['company', 'team', 'u_1']] as const) {
+    configHomes.ensure('opencode', account, org.id);
+    await setLoginUse(store, `login:${org.id}:opencode:${account}`, kind, userId);
+  }
+  const { fingerprint } = await service.preview('u_1');
+  await new AccountErasureService(store, identity, broker, dir, configHomes)
+    .close('u_1', { fingerprint, confirmation: 'CLOSE u_1', exportHandled: true }, 'user:admin');
+  expect(configHomes.list(org.id).map((login) => login.account).sort()).toEqual(['company', 'theirs']);
+  expect(await store.kvGet(loginUseKey(`login:${org.id}:opencode:mine`))).toBeUndefined();
 });
 
 it('requires both confirmations', async () => {

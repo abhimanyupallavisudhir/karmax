@@ -193,7 +193,7 @@ describe('readiness', () => {
   it('counts the included model as able to run an agent with no login of the organization\'s own', async () => {
     const f = await fixture();
     const project = await f.store.createProject('Cloud', { worldProvider: 'e2b' }, f.organization.id);
-    const readiness = await projectReadiness({ store: f.store, hosted: true, broker: f.broker }, { organizationId: f.organization.id, projectId: project.id },
+    const readiness = await projectReadiness({ store: f.store, hosted: true, broker: f.broker }, { organizationId: f.organization.id, projectId: project.id, person: undefined },
       [{ provider: 'opencode', model: 'openrouter/deepseek/deepseek-v4.1-flash-1017', effort: 'max' }, { provider: 'claude', model: 'claude-opus-5-5' }]);
     expect(readiness.agents.map((agent) => agent.ready)).toEqual([true, false]);
     expect(readiness.agents[0]).toMatchObject({ cost: 1 });
@@ -203,7 +203,7 @@ describe('readiness', () => {
     resetIncludedModelPrices();
     const f = await fixture();
     const project = await f.store.createProject('Cloud', { worldProvider: 'e2b' }, f.organization.id);
-    const ask = () => projectReadiness({ store: f.store, hosted: true, broker: f.broker }, { organizationId: f.organization.id, projectId: project.id },
+    const ask = () => projectReadiness({ store: f.store, hosted: true, broker: f.broker }, { organizationId: f.organization.id, projectId: project.id, person: undefined },
       [{ provider: 'opencode', model: 'openrouter/openai/gpt-6.1-sol', effort: 'medium' }, { provider: 'opencode', model: 'openrouter/openai/gpt-6.1-sol' },
         { provider: 'opencode', model: 'openrouter/xiaomi/mimo-v2.6-flash' }]);
     // Measured: GPT-6.1 Sol (medium) spends fewer tokens than its price says.
@@ -224,7 +224,7 @@ describe('the default agent', () => {
     cleanups.push(() => fs.rmSync(homes, { recursive: true, force: true }));
     const project = await f.store.createProject('Cloud', { worldProvider: 'e2b' }, f.organization.id);
     const deps = { store: f.store, hosted: options.hosted ?? true, broker: f.broker, configHomes: new ConfigHomeManager(homes) };
-    const ask = (role = 'do') => defaultAgentProfile(deps, role, { organizationId: f.organization.id, projectId: project.id }, 'claude');
+    const ask = (role = 'do') => defaultAgentProfile(deps, role, { organizationId: f.organization.id, projectId: project.id, person: undefined }, 'claude');
     return { ...f, project, ask };
   }
 
@@ -255,7 +255,7 @@ describe('the default agent', () => {
 
   it('says in readiness which agent is the included model itself', async () => {
     const f = await scope();
-    const readiness = await projectReadiness({ store: f.store, hosted: true, broker: f.broker }, { organizationId: f.organization.id, projectId: f.project.id },
+    const readiness = await projectReadiness({ store: f.store, hosted: true, broker: f.broker }, { organizationId: f.organization.id, projectId: f.project.id, person: undefined },
       [included, { provider: 'opencode', model: 'openrouter/openai/gpt-6.1-sol' }]);
     expect(readiness.agents.map((agent) => agent.included)).toEqual([true, undefined]);
     expect(readiness.agentLogin).toBe(false);
