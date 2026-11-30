@@ -3,6 +3,7 @@ import { Store } from '../src/store/db.js';
 import { storeBackends } from './helpers/store-backends.js';
 import { TokenAuthority } from '../src/platform/tokens.js';
 import { BrowserDeliveryAdapter, DeliveryDispatcher } from '../src/collaboration/delivery.js';
+import { consoleOrigin } from '../src/domain/console-links.js';
 
 describe.each(storeBackends)('organization and collaboration domain ($name)', ({ open }) => {
   it('delivers task headers without hydrating full conversations', async () => {
@@ -15,12 +16,16 @@ describe.each(storeBackends)('organization and collaboration domain ($name)', ({
       await store.appendEvent({ taskId: task.id, type: 'credential.approval-requested', ts: Date.now(), payload: {} });
       const getTask = vi.spyOn(store, 'getTask');
       const delivered: string[] = [];
-      const dispatcher = new DeliveryDispatcher(store, { browser: { deliver: async ({ task }) => {
+      const urls: (string | undefined)[] = [];
+      const dispatcher = new DeliveryDispatcher(store, { browser: { deliver: async ({ task, url }) => {
         if (task) delivered.push(task.title);
+        urls.push(url);
       } } });
       await dispatcher.drain();
       expect(delivered).toEqual(['Approval']);
       expect(getTask).not.toHaveBeenCalled();
+      // An email or Slack webhook links the task by its readable address, never its id or a tab.
+      expect(urls).toEqual([`${consoleOrigin()}/delivery/app/tasks/${task.num}`]);
     } finally { await store.close(); }
   });
 

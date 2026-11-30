@@ -26,7 +26,7 @@ async function main() {
     DEFAULT_EXPLANATION_SETTINGS: {},
     taskRecord: () => ({ projectId: 'project', params: {} }),
     projectById: () => ({ organizationId: 'org' }),
-    renderTaskLoadingPage: () => {},
+    renderTaskLoadingPage: () => {}, syncTaskAddress: () => {},
     renderTaskPage: () => { if (c.S.view) paints.push(c.S.taskEvents.length); },
     pendingCancellationView: v => v, defaultTaskTab: () => 'checkin', taskTabOf: (key) => key,
     scheduleTaskPageRender: () => c.renderTaskPage(),

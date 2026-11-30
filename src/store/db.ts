@@ -1,7 +1,18 @@
 import { notPullRequestSql, pullRequestOf, type PullRequestOf } from '../domain/pull-requests.js';
 
 /** A task as a list row or a notification names it. */
-export interface TaskHeader { id: string; num?: number; title: string; projectId: string; status?: string; stage?: string;
+/** What names a task in its address (domain/console-links.ts taskPath): its
+ *  number, which its attempts share, and which attempt it is unless the principal. */
+export interface TaskNumber { num?: number; attempt?: number }
+export interface TaskPointer extends TaskNumber { id: string; projectId: string }
+/** A task row `t`'s TaskNumber, with the joins it needs; taskNumber() reads it. */
+const TASK_NUMBER_SQL = 'COALESCE(t.num, root.num) AS num, CASE WHEN i.principalAttemptId<>t.id THEN t.attemptNumber END AS attempt';
+const TASK_NUMBER_JOINS = 'LEFT JOIN tasks root ON root.id=t.intentId LEFT JOIN task_intents i ON i.id=t.intentId';
+type TaskNumberRow = { num: number | null; attempt: number | null };
+function taskNumber(row: TaskNumberRow): TaskNumber {
+  return { ...(row.num != null ? { num: Number(row.num) } : {}), ...(row.attempt != null ? { attempt: Number(row.attempt) } : {}) };
+}
+export interface TaskHeader extends TaskNumber { id: string; title: string; projectId: string; status?: string; stage?: string;
   /** Set when the row is a pull request of its task (SPEC §11.1): the header is its task's. */
   pullRequest?: { taskId: string; checkout: string } }
 import { CEO_PROJECT_NAME, LEGACY_CEO_PROJECT_NAME, RESERVED_PROJECT_SLUGS } from '../domain/coordinator.js';
@@ -178,7 +189,7 @@ export interface ViewPublicationOrder {
   revision?: number;
 }
 
-type TaskSummaryRow = { id: string; num: number | null; title: string; workflow: string; lastView: string | null };
+type TaskSummaryRow = TaskNumberRow & { id: string; title: string; workflow: string; lastView: string | null };
 
 /** A related task's list fields, without its conversation. `params` tells a
  * draft that never ran (a draft sub-task), which has no view of its own. */
@@ -187,7 +198,7 @@ function taskSummary(row: TaskSummaryRow, params?: string | Record<string, unkno
   const fields = !view && params ? (typeof params === 'string' ? JSON.parse(params) : params) as Record<string, unknown> : undefined;
   return {
     id: row.id,
-    ...(row.num != null ? { num: row.num } : {}),
+    ...taskNumber(row),
     title: row.title,
     workflow: row.workflow,
     ...(fields?.draft ? { lastView: { stage: 'setup', status: 'waiting',
@@ -4970,7 +4981,8 @@ export class Store {
     const rows = await this.readRows<TaskSummaryRow & { params: string }>(
       // Children spawned in one turn share a millisecond and ids end in random
       // bytes; `ord` is the list position allocated at insert on both databases.
-      'SELECT id, num, title, workflow, lastView, params FROM tasks WHERE parentTaskId = ? ORDER BY createdAt, ord, rowid', [parentTaskId]);
+      `SELECT t.id, ${TASK_NUMBER_SQL}, t.title, t.workflow, t.lastView, t.params FROM tasks t ${TASK_NUMBER_JOINS}
+      WHERE t.parentTaskId = ? ORDER BY t.createdAt, t.ord, t.rowid`, [parentTaskId]);
     return rows.map((row) => {
       const summary = taskSummary(row, row.params);
       // A pull request of the parent (SPEC §11.1) is part of it, not a sub-task:
@@ -4993,8 +5005,8 @@ export class Store {
    * ones too, for its Agent forks panel (`TaskView.forkSummaries`). Forks are
    * found within the source's project, like the panel's live task list. */
   async forkTaskSummaries(sourceTaskId: string): Promise<ForkTaskSummary[]> {
-    const rows = await this.readRows<TaskSummaryRow & { params: string }>(`SELECT t.id, t.num, t.title, t.workflow, t.lastView,
-      t.params FROM tasks t JOIN tasks source ON source.projectId = t.projectId
+    const rows = await this.readRows<TaskSummaryRow & { params: string }>(`SELECT t.id, ${TASK_NUMBER_SQL}, t.title, t.workflow, t.lastView,
+      t.params FROM tasks t JOIN tasks source ON source.projectId = t.projectId ${TASK_NUMBER_JOINS}
       WHERE source.id = ? AND t.id <> source.id AND t.params LIKE ? ORDER BY t.createdAt, t.ord, t.rowid`,
     [sourceTaskId, '%"resumeFrom"%']);
     const candidates = rows.map((row) => ({ row, forkOf: taskForkSourceIds(JSON.parse(row.params)) }));
@@ -5025,18 +5037,26 @@ export class Store {
       for (const row of rows) { const sources = taskForkSourceIds(JSON.parse(row.params)); forkOf.set(row.id, sources); next.push(...sources); }
     }
     if (!forkOf.size) return [];
-    const rows = await this.readRows<TaskSummaryRow>(`SELECT id, num, title, workflow, lastView FROM tasks
-      WHERE id IN (${[...forkOf.keys()].map(() => '?').join(',')}) ORDER BY createdAt, ord, rowid`, [...forkOf.keys()]);
+    const rows = await this.readRows<TaskSummaryRow>(`SELECT t.id, ${TASK_NUMBER_SQL}, t.title, t.workflow, t.lastView FROM tasks t ${TASK_NUMBER_JOINS}
+      WHERE t.id IN (${[...forkOf.keys()].map(() => '?').join(',')}) ORDER BY t.createdAt, t.ord, t.rowid`, [...forkOf.keys()]);
     return rows.map((row) => ({ ...taskSummary(row), forkOf: forkOf.get(row.id)!.filter((id) => forkOf.has(id)) }));
   }
 
-  /** Resolve a task by its per-project sequential number (SPEC §10.6). */
-  async taskPointerByNumAsync(projectId: string, num: number): Promise<Pick<TaskRecord, 'id' | 'num' | 'projectId'> | undefined> {
-    const [row] = await this.readRows<{ id: string; num: number; projectId: string }>(`SELECT t.id,
-      COALESCE(t.num, root.num) AS num, t.projectId FROM tasks root
-      JOIN task_intents i ON i.id=root.intentId JOIN tasks t ON t.id=i.principalAttemptId
-      WHERE root.projectId=? AND root.num=?`, [projectId, num]);
-    return row;
+  /** Resolve a task by its per-project sequential number (SPEC §10.6): its
+   * principal attempt, or the one `attempt` numbers. */
+  async taskPointerByNumAsync(projectId: string, num: number, attempt?: number): Promise<TaskPointer | undefined> {
+    const [row] = await this.readRows<{ id: string }>(`SELECT t.id FROM tasks root
+      JOIN task_intents i ON i.id=root.intentId
+      JOIN tasks t ON ${attempt === undefined ? 't.id=i.principalAttemptId' : 't.intentId=i.id AND t.attemptNumber=?'}
+      WHERE root.projectId=? AND root.num=?`, [...(attempt === undefined ? [] : [attempt]), projectId, num]);
+    return row && this.taskPointerAsync(row.id);
+  }
+
+  /** What a task's address is made of (domain/console-links.ts taskPath). */
+  async taskPointerAsync(id: string): Promise<TaskPointer | undefined> {
+    const [row] = await this.readRows<TaskNumberRow & { id: string; projectId: string }>(
+      `SELECT t.id, t.projectId, ${TASK_NUMBER_SQL} FROM tasks t ${TASK_NUMBER_JOINS} WHERE t.id=?`, [id]);
+    return row && { id: row.id, projectId: row.projectId, ...taskNumber(row) };
   }
 
   async getTaskByNum(projectId: string, num: number): Promise<TaskRecord | undefined> {
@@ -5873,13 +5893,13 @@ export class Store {
     const out = new Map<string, TaskHeader>();
     const pullRequests = new Map<string, PullRequestOf>();
     (await chunked([...new Set(taskIds)], async (chunk) => {
-      const rows = (await this.db.prepare(`SELECT id, num, title, projectId, parentTaskId,
-        json_extract(lastView, '$.status') status, json_extract(lastView, '$.stage') stage,
-        json_extract(params, '$._shippedFrom') shippedFrom
-        FROM tasks WHERE id IN (${chunk.map(() => '?').join(',')})`).all(...chunk)) as any[];
+      const rows = (await this.db.prepare(`SELECT t.id, ${TASK_NUMBER_SQL}, t.title, t.projectId, t.parentTaskId,
+        json_extract(t.lastView, '$.status') status, json_extract(t.lastView, '$.stage') stage,
+        json_extract(t.params, '$._shippedFrom') shippedFrom
+        FROM tasks t ${TASK_NUMBER_JOINS} WHERE t.id IN (${chunk.map(() => '?').join(',')})`).all(...chunk)) as any[];
       for (const row of rows) {
         out.set(String(row.id), { id: String(row.id),
-          ...(row.num == null ? {} : { num: Number(row.num) }), title: String(row.title), projectId: String(row.projectId),
+          ...taskNumber(row), title: String(row.title), projectId: String(row.projectId),
           ...(row.status ? { status: String(row.status) } : {}), ...(row.stage ? { stage: String(row.stage) } : {}) });
         const shippedFrom = typeof row.shippedFrom === 'string' ? JSON.parse(row.shippedFrom) : row.shippedFrom;
         const of = pullRequestOf({ parentTaskId: row.parentTaskId ?? undefined, params: { _shippedFrom: shippedFrom } });
@@ -8801,18 +8821,18 @@ export class Store {
   /** The worlds that hold a machine or disk at their provider (running,
    * parked or lost), with their tasks, in these projects: what each task holds. */
   async heldWorlds(projectIds: string[]): Promise<Array<{ handle: WorldHandleRef; state: string; updatedAt: number;
-    task: { id: string; num?: number; title: string; projectId: string; status?: string } }>> {
+    task: TaskPointer & { title: string; status?: string } }>> {
     if (!projectIds.length) return [];
-    const rows = (await this.db.prepare(`SELECT w.handle, w.state, w.updatedAt, t.id, t.num, t.title, t.projectId, t.lastView
-      FROM world_instances w JOIN tasks t ON t.id = w.worldId
+    const rows = (await this.db.prepare(`SELECT w.handle, w.state, w.updatedAt, t.id, ${TASK_NUMBER_SQL}, t.title, t.projectId, t.lastView
+      FROM world_instances w JOIN tasks t ON t.id = w.worldId ${TASK_NUMBER_JOINS}
       WHERE w.state IN ('ready', 'parked', 'degraded') AND t.projectId IN (${projectIds.map(() => '?').join(', ')})
-      ORDER BY w.updatedAt DESC`).all(...projectIds)) as Array<{ handle: string; state: string; updatedAt: number; id: string;
-      num: number | null; title: string; projectId: string; lastView: string | null }>;
+      ORDER BY w.updatedAt DESC`).all(...projectIds)) as Array<TaskNumberRow & { handle: string; state: string; updatedAt: number; id: string;
+      title: string; projectId: string; lastView: string | null }>;
     return rows.map((row) => {
       let status: string | undefined;
       try { status = row.lastView ? (JSON.parse(row.lastView) as TaskView).status : undefined; } catch { status = undefined; }
       return { handle: JSON.parse(row.handle), state: row.state, updatedAt: Number(row.updatedAt),
-        task: { id: row.id, ...(row.num != null ? { num: Number(row.num) } : {}), title: row.title, projectId: row.projectId,
+        task: { id: row.id, ...taskNumber(row), title: row.title, projectId: row.projectId,
           ...(status ? { status } : {}) } };
     });
   }

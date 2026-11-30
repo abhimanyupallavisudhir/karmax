@@ -127,7 +127,7 @@ const draftOf = (n) => attempt(n, {
     // Switching to a running attempt from the form leaves the form for its page.
     await page.locator('#tf-page .tf-head [data-attempt-select="a1"]').click();
     await page.waitForFunction(() => !document.getElementById('tf-page') && document.querySelector('.task-page .attempt-card.selected[data-attempt-select="a1"]'));
-    assert.match(await page.evaluate(() => location.pathname), /\/tasks\/a1$/);
+    assert.equal(await page.evaluate(() => location.pathname + location.search), '/test/project/tasks/1?attempt=1');
 
     // Keyboard attempt cycling lands in the draft form too.
     await page.evaluate(() => window.draftTest.cycleAttempt(1));
@@ -158,7 +158,7 @@ const draftOf = (n) => attempt(n, {
     await page.locator('#tf-queue').click();
     await page.waitForFunction(() => !document.getElementById('tf-page')
       && document.querySelector('.task-page .attempt-card.selected[data-attempt-select="a4"]'));
-    assert.match(await page.evaluate(() => location.pathname), /\/tasks\/a4$/);
+    assert.equal(await page.evaluate(() => location.pathname + location.search), '/test/project/tasks/1?attempt=4', 'at its own attempt\'s address');
     assert.equal(await page.locator('.task-page #edit-draft-params').count(), 0, 'a started attempt is no longer a draft page');
 
     // Saving a draft from its page leaves it, like Back.

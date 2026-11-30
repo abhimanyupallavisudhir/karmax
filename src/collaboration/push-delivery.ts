@@ -1,12 +1,11 @@
 import crypto from 'node:crypto';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import { INSTALLATION_SCOPE } from '../autonomy/vault-keys.js';
-import { organizationPath, taskPath } from '../domain/console-links.js';
 import type { InboxItem, NativePushDevice } from '../domain/types.js';
 import type { NativePush } from './native-push.js';
 import type { DesktopPushSockets } from './desktop-push.js';
 import type { Store } from '../store/db.js';
-import type { DeliveryAdapter, DeliveryEnvelope } from './delivery.js';
+import { inboxItemPath, type DeliveryAdapter, type DeliveryEnvelope } from './delivery.js';
 import { generateVapidKeys, sendPush, vapidKeyPair, type PushUrgency, type VapidKeyPair } from './web-push.js';
 
 /** The installation's VAPID private key (wiki features/push-and-voice). */
@@ -65,19 +64,6 @@ function title(item: InboxItem, task: DeliveryEnvelope['task'], siteName: string
   return task?.title || siteName;
 }
 
-/** Where it opens (web/app.js inboxItemRoute): a same-origin path. */
-function route(item: InboxItem, task: DeliveryEnvelope['task'],
-  organization?: { name: string; slug?: string }, project?: { name: string }): string {
-  const kind = (item.subject as { kind?: string } | undefined)?.kind;
-  if (kind === 'service-limit') return '/installation#installation-limits';
-  const org = organization ? organizationPath(organization) : '';
-  const settings = { credential: 'settings-agents', storage: 'settings-storage', compute: 'settings-plan' }[kind ?? ''];
-  if (settings) return org ? `${org}/settings#${settings}` : '/inbox';
-  if (!task || !project || !org) return '/inbox';
-  return `${taskPath(task, project, organization)}${
-    item.kind === 'approval-requested' ? '/checkin' : ''}`;
-}
-
 export function pushMessage(envelope: DeliveryEnvelope, context: {
   organization?: { name: string; slug?: string }; project?: { name: string }; siteName: string;
 }): PushMessage {
@@ -86,7 +72,7 @@ export function pushMessage(envelope: DeliveryEnvelope, context: {
   return {
     title: clip(title(inbox, task, context.siteName), 120),
     body: clip(`${number}${label(inbox, task?.status, envelope.ask)}`, 240),
-    url: route(inbox, task, context.organization, context.project),
+    url: inboxItemPath(inbox, task, context.organization, context.project),
     // The console's own popup for this ask has the same tag, so one replaces the other.
     tag: inbox.id,
     urgency: inbox.urgency,

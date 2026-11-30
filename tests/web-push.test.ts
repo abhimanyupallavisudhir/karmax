@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { BrowserDeliveryAdapter, DeliveryDispatcher } from '../src/collaboration/delivery.js';
 import { PushDeliveryAdapter, pushMessage } from '../src/collaboration/push-delivery.js';
 import { encryptPushPayload, generateVapidKeys, pushEndpointAllowed, vapidAuthorization } from '../src/collaboration/web-push.js';
+import { Store } from '../src/store/db.js';
 import type { InboxItem } from '../src/domain/types.js';
 import { storeBackends } from './helpers/store-backends.js';
 
@@ -119,8 +120,24 @@ describe('what a push notification says', () => {
   it('names the task, the ask and opens the task page', () => {
     const message = pushMessage({ inbox: { ...inbox, kind: 'approval-requested' },
       task: { id: 'task_1', num: 42, title: 'Ship the login page', projectId: 'proj_a' } }, { organization, project, siteName: 'tavya' });
-    expect(message).toEqual({ title: 'Ship the login page', body: '#42 · approval requested', url: '/acme/web-app/tasks/42/checkin',
+    expect(message).toEqual({ title: 'Ship the login page', body: '#42 · approval requested', url: '/acme/web-app/tasks/42',
       tag: 'inbox_1', urgency: 'high' });
+  });
+
+  it('opens the attempt that asks, by the task\'s number', async () => {
+    const store = await Store.create(':memory:');
+    try {
+      const org = await store.createOrganization({ name: 'Acme Labs', ownerUserId: 'u' });
+      const own = await store.createProject('Web App', {}, org.id);
+      const first = await store.createTask({ projectId: own.id, title: 'Ship', workflow: 'software-dev', workflowVersion: '1', params: { prompt: 'Ship' } });
+      const second = await store.createTask({ projectId: own.id, title: 'Ship', workflow: 'software-dev', workflowVersion: '1', params: { prompt: 'Ship' }, intentId: first.intentId });
+      // The inbox (console, desktop, phone) and push read the same header.
+      const header = (await store.taskHeaders([second.id])).get(second.id)!;
+      expect(header).toMatchObject({ id: second.id, num: first.num, attempt: 2 });
+      expect((await store.taskHeaders([first.id])).get(first.id)).not.toHaveProperty('attempt');
+      expect(pushMessage({ inbox: { ...inbox, kind: 'approval-requested' }, task: header }, { organization, project, siteName: 'tavya' }).url)
+        .toBe(`/acme/web-app/tasks/${first.num}?attempt=2`);
+    } finally { await store.close(); }
   });
 
   it('reports a finished task by its status and a notice by its page', () => {
@@ -188,7 +205,7 @@ describe.each(storeBackends)('push delivery ($name)', ({ open }) => {
       const message = JSON.parse(decrypt(request.body, phone.ecdh.getPrivateKey(), phone.ecdh.getPublicKey(), phone.auth));
       expect(message).toMatchObject({ title: 'Loud one', urgency: 'critical' });
       // Same-origin: the service worker opens it in the console that subscribed.
-      expect(message.url).toMatch(/^\/push\/app\/tasks\/\d+\/checkin$/);
+      expect(message.url).toMatch(/^\/push\/app\/tasks\/\d+$/);
       // 410 Gone: the browser unsubscribed; the next ask goes to the phone only.
       expect((await f.store.listPushSubscriptions('owner')).map((entry) => entry.label)).toEqual(['Phone']);
       expect(await f.store.listPushSubscriptions('other')).toHaveLength(1);

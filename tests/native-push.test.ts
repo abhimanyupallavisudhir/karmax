@@ -59,7 +59,7 @@ const unregistered = { status: 404, body: { error: { code: 404, message: 'Reques
   details: [{ '@type': 'type.googleapis.com/google.firebase.fcm.v1.FcmError', errorCode: 'UNREGISTERED' }] } } };
 
 describe('the FCM message', () => {
-  const message = { title: 'Ship the login page', body: '#42 · approval requested', url: '/acme/web/tasks/42/checkin', tag: 'inbox_1', urgency: 'critical' as const };
+  const message = { title: 'Ship the login page', body: '#42 · approval requested', url: '/acme/web/tasks/42', tag: 'inbox_1', urgency: 'critical' as const };
 
   it('carries the console path to open, and rings at the inbox urgency on both platforms', () => {
     const now = Date.UTC(2026, 10, 17);
@@ -68,7 +68,7 @@ describe('the FCM message', () => {
       token: 'device-token',
       notification: { title: 'Ship the login page', body: '#42 · approval requested' },
       // FCM data values are strings; the app reads `url` when the notification is tapped.
-      data: { url: '/acme/web/tasks/42/checkin', tag: 'inbox_1', urgency: 'critical' },
+      data: { url: '/acme/web/tasks/42', tag: 'inbox_1', urgency: 'critical' },
       android: { priority: 'HIGH', ttl: '86400s', collapse_key: expect.any(String), notification: { tag: 'inbox_1', sound: 'default' } },
       apns: { headers: { 'apns-priority': '10', 'apns-push-type': 'alert', 'apns-expiration': String(now / 1000 + 86_400),
         'apns-collapse-id': expect.any(String) }, payload: { aps: { sound: 'default' } } },
@@ -174,7 +174,7 @@ describe.each(storeBackends)('native push delivery ($name)', ({ open }) => {
         expect(send.url).toBe('https://fcm.googleapis.com/v1/projects/tavya-push/messages:send');
         expect(send.authorization).toBe('Bearer ya29.token-1');
         expect(send.body.message.notification.title).toBe('Loud one');
-        expect(send.body.message.data.url).toMatch(/^\/native\/app\/tasks\/\d+\/checkin$/);
+        expect(send.body.message.data.url).toMatch(/^\/native\/app\/tasks\/\d+$/);
       }
       expect((await f.store.listPushSubscriptions('owner')).every((device) => device.kind === 'web' || device.lastPushedAt)).toBe(true);
     } finally { await f.store.close(); }

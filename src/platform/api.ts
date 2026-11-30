@@ -7334,7 +7334,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       const events = [...(await this.deps.store.eventsBySeq(source.id, window.seqs)),
         ...(await this.deps.store.conversationEvents(source.id, CONVERSATION_EVENTS, until))
           .filter((event) => mine(event.payload as { role?: string }))].sort((a, b) => a.seq - b.seq);
-      out.unshift({ taskId: source.id, ...(source.num != null ? { num: source.num } : {}), title: source.title, role: sourceRole, until,
+      const { num, attempt, projectId } = await this.deps.store.taskPointerAsync(source.id) ?? { ...source, attempt: undefined };
+      out.unshift({ taskId: source.id, projectId, ...(num != null ? { num } : {}), ...(attempt ? { attempt } : {}), title: source.title, role: sourceRole, until,
         ...(shared ? { shared, participants: view!.participants } : {}), messages, events, turns: window.turns });
       child = source;
       childRole = sourceRole;
@@ -9666,7 +9667,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
         editable.set(held.task.projectId, (await this.deps.tokens.check(token, 'task:edit', { projectId: held.task.projectId, taskId: held.task.id })).ok);
       const machine = held.handle.meta?.computer as MachineShape | undefined;
       computers.push({
-        taskId: held.task.id, ...(held.task.num != null ? { num: held.task.num } : {}), title: held.task.title,
+        taskId: held.task.id, ...(held.task.num != null ? { num: held.task.num } : {}),
+        ...(held.task.attempt ? { attempt: held.task.attempt } : {}), title: held.task.title,
         projectId: held.task.projectId, projectName: names.get(held.task.projectId) ?? held.task.projectId,
         ...(held.task.status ? { taskStatus: held.task.status } : {}),
         provider: held.handle.kind, state: held.state as HeldComputer['state'], since: held.updatedAt,
@@ -11017,6 +11019,7 @@ function parseWebhookBody(raw: Buffer, contentType: string | undefined): Record<
 export interface HeldComputer {
   taskId: string;
   num?: number;
+  attempt?: number;
   title: string;
   projectId: string;
   projectName: string;

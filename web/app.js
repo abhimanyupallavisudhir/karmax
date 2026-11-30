@@ -181,6 +181,7 @@ const S = {
   tab: 'tasks',
   selected: null, // taskId of the open task page (null when a list view is showing)
   viewingAttempt: null, // explicit attempt selection; prevents principal auto-redirection
+  taskRef: null, // what the open page's address names ({id, num, projectId, attempt}) and the address it last had (`at`)
   view: null, // selected task view
   taskTab: null, // open view of the task page ('checkin'|'parameters'|'timing'; null → auto)
   checkinSel: null, // selected check-in pane: an agent role, or 'terminal' (null → the stage's agent)
@@ -501,7 +502,9 @@ function taskRecord(id) {
 //   /<org>/wiki                          → organization wiki
 //   /<org>/<project>                     → task list (also /queue, /activity, /wiki, /settings)
 //   /<org>/<project>/tasks/:num          → the task's own page (permalink)
-//   /<org>/<project>/tasks/:num/:tab     → the task page pinned to one of its tabs
+//   /<org>/<project>/tasks/:num/:tab     → a view someone chose: parameters or timing (Chat is the bare address)
+//   …/tasks/:num?attempt=N               → that attempt, whichever is the principal
+// Old task links (by id, or ending in /checkin) open too, then syncTaskAddress rewrites them.
 // A task list's query rides in ?q=; no ?q means the default `for:me -is:archived`,
 // and an empty ?q= is every task.
 // Pre-organization URLs (/dashboard, /organization, /projects/:name/…) are still
@@ -626,8 +629,9 @@ function parseRoute(url) {
     const tab = PROJECT_SCOPED_TABS.includes(seg[2]) ? seg[2] : 'tasks';
     const taskKey = seg[2] === 'tasks' && seg[3] ? seg[3] : null;
     const taskTab = taskKey ? taskTabOf(seg[4]) : null;
+    const attempt = taskKey && attemptFromQuery(query);
     const taskFile = taskKey && seg[4] === 'file' ? fileRouteTarget(query) : null;
-    return { name: 'project', slug: seg[1], tab, taskKey, taskTab, q, legacy: true, ...(taskFile ? { taskFile } : {}) };
+    return { name: 'project', slug: seg[1], tab, taskKey, taskTab, q, legacy: true, ...(attempt ? { attempt } : {}), ...(taskFile ? { taskFile } : {}) };
   }
   // New scheme: /<org>/… — everything is namespaced under the organization slug.
   const org = seg[0];
@@ -646,6 +650,7 @@ function parseRoute(url) {
   const tab = PROJECT_SCOPED_TABS.includes(seg[2]) ? seg[2] : 'tasks';
   const taskKey = seg[2] === 'tasks' && seg[3] ? seg[3] : null;
   const taskTab = taskKey ? taskTabOf(seg[4]) : null;
+  const attempt = taskKey && attemptFromQuery(query);
   const taskFile = taskKey && seg[4] === 'file' ? fileRouteTarget(query) : null;
   const wikiView = tab === 'wiki' ? wikiViewFromQuery(query) : '';
   const filesPath = tab === 'files' ? rawSegments.slice(3).map((part) => decodeRoutePart(part, true)).join('/') : null;
@@ -653,8 +658,13 @@ function parseRoute(url) {
   const filesView = tab === 'files' ? filesViewFromQuery(query) : '';
   // A Task store entry, opened to read before running or installing it.
   const storeKey = seg[2] === 'store' && seg[3] ? seg[3] : null;
-  return { name: 'project', org, slug: seg[1], tab, taskKey, taskTab, q, ...(taskFile ? { taskFile } : {}),
+  return { name: 'project', org, slug: seg[1], tab, taskKey, taskTab, q, ...(attempt ? { attempt } : {}), ...(taskFile ? { taskFile } : {}),
     ...(wikiView ? { wikiView } : {}), ...(storeKey ? { storeKey } : {}), ...(filesPath !== null ? { filesPath, filesView } : {}) };
+}
+
+function attemptFromQuery(query) {
+  const attempt = query.get('attempt') || '';
+  return /^[1-9]\d{0,8}$/.test(attempt) ? Number(attempt) : null;
 }
 
 function filesViewFromQuery(query) {
@@ -807,6 +817,30 @@ async function resolveProjectTaskKey(projectId, key) {
   return local ? local.id : key; // raw-id fallback
 }
 
+// What a task address names: {id, num, projectId, attempt}. `attempt` is set when
+// the address pins one: by its number, or (an old link) by the id of an attempt
+// other than the principal. A draft has no number, so its id stands.
+async function resolveTaskAddress(projectId, key, attempt) {
+  if (!/^\d+$/.test(key)) {
+    const group = S.attemptGroup?.attempts?.find((t) => t.id === key && t.num != null);
+    if (group) return { id: key, num: group.num, projectId: group.projectId,
+      ...(key !== S.attemptGroup.principalAttemptId ? { attempt: group.attemptNumber } : {}) };
+    const listed = (S.tasks || []).find((t) => t.id === key); // lists hold principals only
+    if (listed) return { id: key, num: listed.num, projectId: listed.projectId };
+    // One the server does not know (deleted, not readable) opens all the same: the page says so.
+    const found = await api(`/api/tasks/${encodeURIComponent(key)}/address`).catch(() => null);
+    return found?.id === key ? found : { id: key };
+  }
+  if (!attempt) {
+    const id = await resolveProjectTaskKey(projectId, key);
+    return id ? { id, num: Number(key), projectId } : null;
+  }
+  const known = [...(S.attemptGroup?.attempts || []), ...(S.tasks || []), ...(S.searchResult?.tasks || [])]
+    .find((t) => t.projectId === projectId && String(t.num) === key && t.attemptNumber === attempt);
+  const id = known?.id || (await api(`/api/projects/${projectId}/tasks/by-num/${key}?attempt=${attempt}`).catch(() => null))?.id;
+  return id ? { id, num: Number(key), projectId, attempt } : null;
+}
+
 // Cross-project/organization navigation may genuinely need data that is not in
 // memory. It still owns the main cell synchronously, so the previous page never
 // masquerades as an ignored click while those requests run.
@@ -931,8 +965,8 @@ async function applyRoute() {
   if (r.legacy) {
     const dest = r.taskKey
       ? r.taskFile
-        ? `${projectBase(proj.id)}/tasks/${r.taskKey}/file?${fileTargetQuery(r.taskFile)}`
-        : `${projectBase(proj.id)}/tasks/${r.taskKey}${r.taskTab ? `/${r.taskTab}` : ''}`
+        ? taskFileAddress(taskAddress(projectBase(proj.id), { num: r.taskKey, attempt: r.attempt }), r.taskFile)
+        : taskAddress(projectBase(proj.id), { num: r.taskKey, attempt: r.attempt }, r.taskTab)
       : projectRoute(proj.id, r.tab, r.q);
     return go(dest, { replace: true });
   }
@@ -1025,11 +1059,15 @@ async function applyRoute() {
   if (r.storeKey) return applyStoreTaskRoute(pid, r.storeKey, routeIsCurrent);
   // Resolve the open task from the URL BEFORE painting, so a permalink paints once
   // (its task page), not the list with a page swapped in a beat later.
-  let taskId = null;
+  let taskId = null, taskRef = null;
   if (r.taskKey) {
-    taskId = await resolveProjectTaskKey(pid, r.taskKey);
+    taskRef = await resolveTaskAddress(pid, r.taskKey, r.attempt);
     if (!routeIsCurrent()) return;
-    if (!taskId) toast(`Task #${r.taskKey} not found`, true);
+    // An id names a task wherever it is: under another project, its own address opens it.
+    if (taskRef?.projectId && taskRef.projectId !== pid && !r.taskFile && projectById(taskRef.projectId))
+      return go(taskAddress(projectBase(taskRef.projectId), taskRef, r.taskTab), { replace: true });
+    taskId = taskRef?.id ?? null;
+    if (!taskId) toast(`Task #${r.taskKey}${r.attempt ? ` (attempt ${r.attempt})` : ''} not found`, true);
   }
   S.tab = tab;
   if (!taskId) closeTaskDom();
@@ -1044,9 +1082,12 @@ async function applyRoute() {
   if (taskId && r.taskFile) return openCitedFile(taskId, r.taskFile, routeIsCurrent);
   renderRail();
   if (taskId) {
-    if (S.selected !== taskId) return openTask(taskId, r.taskTab, r.taskKey === taskId);
-    S.viewingAttempt = r.taskKey === taskId ? taskId : null;
-    if (r.taskTab) S.taskTab = r.taskTab;
+    S.taskRef = { ...taskRef, at: currentPath() };
+    const pinned = !!taskRef.attempt;
+    if (S.selected !== taskId) return openTask(taskId, r.taskTab, pinned);
+    S.viewingAttempt = pinned ? taskId : null;
+    S.taskTab = r.taskTab; // the bare address is the default view (renderTaskPage picks it)
+    syncTaskAddress();
     showDraftPage(taskId);
     return renderTaskPage();
   }
@@ -1087,16 +1128,51 @@ async function applyListRoute(tab, scope, r, routeIsCurrent) {
   renderMain();
 }
 
-// The permalink for a task (/<org>/<project>/tasks/:num) — used for in-place
-// navigation and for "open in a new tab" (Ctrl/⌘-click, middle-click). It stays
-// free of the list's ?q=: a task link is about the task, and the query you came
-// from is remembered in S.returnRoute (and in the history entry behind you).
-function taskUrl(id, record) {
-  const rec = record || taskRecord(id);
-  const p = projectById(rec?.projectId || S.projectId);
-  // A search row standing in through another attempt opens that attempt, not the principal.
-  const keyPart = S.viewingAttempt !== id && rec && rec.num != null && !rec.otherAttempt ? String(rec.num) : id;
-  return p ? `${projectBase(p.id)}/tasks/${keyPart}` : currentPath();
+// A task's one address, as the server writes it (src/domain/console-links.ts
+// taskPath; tests/console-links.test.ts holds them together): its number, the
+// view someone chose (never Chat, which opens by default), and `?attempt=` for
+// one attempt. Only what has no number (a draft, a task's pull request) is
+// named by its id. Every task link in the console is made here.
+function taskAddress(base, task, tab) {
+  const key = task.num ?? encodeURIComponent(task.id);
+  return `${base}/tasks/${key}${tab && tab !== 'checkin' ? `/${tab}` : ''}${task.num != null && task.attempt ? `?attempt=${task.attempt}` : ''}`;
+}
+
+// The permalink for a task — used for in-place navigation and for "open in a
+// new tab" (Ctrl/⌘-click, middle-click). It stays free of the list's ?q=: a
+// task link is about the task, and the query you came from is remembered in
+// S.returnRoute (and in the history entry behind you). `record` is whatever
+// names the task: its record, or just {num, projectId}.
+function taskUrl(id, record, tab) {
+  const open = S.taskRef?.id === id ? S.taskRef : null;
+  const rec = record || taskRecord(id) || open;
+  const p = projectById(rec?.projectId || open?.projectId || S.projectId);
+  return p ? taskAddress(projectBase(p.id), { id, num: rec?.num ?? open?.num, attempt: taskUrlAttempt(id, rec) }, tab) : currentPath();
+}
+// The attempt a task's address names: the one the open page is pinned to, or
+// one that is not its task's principal, which the number alone would not open.
+function taskUrlAttempt(id, rec) {
+  const group = S.attemptGroup?.attempts?.some((t) => t.id === id) ? S.attemptGroup : null;
+  const numbered = group?.attempts.find((t) => t.id === id).attemptNumber;
+  if (S.viewingAttempt === id) return group?.attempts.length === 1 ? undefined : numbered ?? S.taskRef?.attempt ?? rec?.attemptNumber;
+  if (S.selected === id) return undefined; // the number follows the principal, and so does its page
+  if (group) return group.principalAttemptId === id ? undefined : numbered;
+  return rec?.attempt ?? (rec?.otherAttempt ? rec.attemptNumber : undefined);
+}
+
+// The open task's address is always its readable one: an old link (its id, or
+// /checkin) is replaced in place, with no reload and no history entry, as is a
+// draft's id once it has a number. Only while the address is the one this page
+// opened at: the URL leads, and may already name where the reader goes next.
+function syncTaskAddress(tab = parseRoute(currentPath()).taskTab) {
+  if (!S.selected || S.taskRef?.id !== S.selected || S.taskRef.at !== currentPath()) return;
+  const address = new URL(taskUrl(S.selected, null, visibleTaskTabs().some((t) => t.key === tab) ? tab : null), location.origin);
+  const url = new URL(location.href);
+  url.pathname = address.pathname;
+  url.searchParams.delete('attempt');
+  if (address.searchParams.has('attempt')) url.searchParams.set('attempt', address.searchParams.get('attempt'));
+  if (url.href !== location.href) history.replaceState(history.state, '', `${url.pathname}${url.search}${url.hash}`);
+  S.taskRef = { ...S.taskRef, attempt: Number(address.searchParams.get('attempt')) || undefined, at: currentPath() };
 }
 
 // True when a click means "open in a new tab/window" by browser convention: any
@@ -4843,7 +4919,7 @@ function setupFixes(text, projectId, taskId) {
   if (/waiting ahead of this one for \S+'s |\S+'s? disks take \d+ of (?:their|its) \d+ GB/.test(raw)) return [own];
   // The task's computer ran out of memory: a bigger one, in its Parameters.
   if (taskId && /more memory than it has|ran out of memory and was stopped|out of memory: killed process/i.test(raw))
-    return [{ label: 'Bigger computer', href: `${taskUrl(taskId)}/parameters` }];
+    return [{ label: 'Bigger computer', href: taskUrl(taskId, null, 'parameters') }];
   // Otherwise: the places it names.
   return namedPlaces(raw, projectId, taskId);
 }
@@ -4854,7 +4930,7 @@ function namedPlaces(text, projectId, taskId) {
   const settings = globalRoute('organization');
   const project = projectId ? projectRoute(projectId, 'settings') : '';
   const places = [
-    [/\b(?:in|under) (?:its |this task's |the task's )?Parameters\b/, 'Parameters', taskId && `${taskUrl(taskId)}/parameters`],
+    [/\b(?:in|under) (?:its |this task's |the task's )?Parameters\b/, 'Parameters', taskId && taskUrl(taskId, null, 'parameters')],
     [/Plan & billing/, 'Plan & billing', `${settings}#settings-plan`],
     [/Settings \u2192 Computers?\b/, 'Computers', `${settings}#settings-computers`],
     [/Settings \u2192 Agents\b/, 'Agents', `${settings}#settings-agents`],
@@ -9538,7 +9614,7 @@ function askTavya({ listen = false } = {}) {
       // A co-ordinator project made just now joins the sidebar.
       if (!projectById(created.projectId)) { await loadProjects(); renderRail(); }
       dialog.close();
-      await spaNavigate(`${projectBase(created.projectId)}/tasks/${created.num ?? created.id}`);
+      await spaNavigate(taskUrl(created.id, created));
       // Started by someone who holds its authority; anyone else asked for it to be approved.
       if (created.awaitingApproval) toast('Waiting for approval — the CEO starts once approved');
       else focusWhenReady('.followup-input');
@@ -11135,7 +11211,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     renderTaskLoadingPage(taskRecord(draft.id) || draft);
     await refreshTasks();
     if (S.selected === draft.id) {
-      history.replaceState({ kx: 1 }, '', taskUrl(draft.id));
+      syncTaskAddress();
       openTask(draft.id, null, S.viewingAttempt === draft.id);
     }
   };
@@ -11749,7 +11825,7 @@ function runPageRow(r) {
   return `<div class="run-row" data-runopen="${r.id}">${viewStatusHtml(v)}<span class="run-when">${new Date(r.createdAt).toLocaleString()}</span></div>`;
 }
 
-// Attempt links pin the execution id; the numbered task permalink follows the
+// Attempt links pin that attempt (?attempt=); the bare task permalink follows the
 // principal. Keep navigation separate from the selected attempt's stage control.
 function taskAttempts(v) {
   const g = S.attemptGroup;
@@ -11777,7 +11853,8 @@ function attemptCard(a, g, v, { tab = '', form = false } = {}) {
   const draft = !!a.params?.draft;
   const label = stageLabel(draft ? { ...av, state: { ...av.state, draft: true } } : av);
   const pinnedTab = draft ? '' : tab;
-  const href = `${projectBase(a.projectId || taskRecord(v.taskId)?.projectId || S.projectId)}/tasks/${encodeURIComponent(a.id)}${pinnedTab ? `/${pinnedTab}` : ''}`;
+  const href = taskAddress(projectBase(a.projectId || taskRecord(v.taskId)?.projectId || S.projectId),
+    { id: a.id, num: a.num, attempt: a.attemptNumber || 1 }, pinnedTab);
   const body = `<span class="attempt-name">Attempt ${a.attemptNumber || 1}</span>
       ${statusHtml(label, draft ? 'draft' : statusTone(av), { className: 'attempt-state' })}
       ${committed ? (g.otherAttempts === 'keep' ? '<span class="attempt-note" title="Other attempts are kept">Selected to merge</span>' : '<span class="attempt-note">Selected to merge</span>') : ''}`;
@@ -11811,6 +11888,7 @@ function wireAttempts(v) {
         await refreshTasks();
         if (S.selected === v.taskId) {
           S.viewingAttempt = v.taskId;
+          syncTaskAddress();
           await refreshTask();
         }
       } catch (e) { toast(e.message, true); }
@@ -11827,7 +11905,11 @@ function wireAttempts(v) {
       const draft = await api(`/api/tasks/${v.taskId}/attempts`, { method: 'POST', body: '{}' });
       await refreshTasks();
       if (S.selected !== v.taskId) return;
-      await spaNavigate(`${projectBase(draft.projectId || S.projectId)}/tasks/${encodeURIComponent(draft.id)}`);
+      // Its address names it by attempt number: the group resolves that without asking again.
+      if (S.attemptGroup?.attempts && !S.attemptGroup.attempts.some((t) => t.id === draft.id))
+        S.attemptGroup = { ...S.attemptGroup, attempts: [...S.attemptGroup.attempts, { ...draft, num: draft.num ?? v.num }] };
+      await spaNavigate(taskAddress(projectBase(draft.projectId || S.projectId),
+        { id: draft.id, num: draft.attemptNumber ? draft.num ?? v.num : undefined, attempt: draft.attemptNumber }));
     } catch (e) { toast(e.message, true); }
     finally {
       S.addingAttempt = false;
@@ -12184,9 +12266,11 @@ function showDraftPage(taskId) {
   const armed = rec?.params?.triggerState === 'armed' && !rec.lastView && S.view?.taskId !== taskId;
   const unstarted = rec?.params?.draft || armed;
   if (S.selected !== taskId || !unstarted || rec.params.archived || $('#tf-page')) return false;
-  // The URL leads: a late load must not reopen a draft the user just left.
-  const key = parseRoute(currentPath())?.taskKey;
-  if (key !== taskId && key !== String(rec.num)) return false;
+  // The URL leads: a late load must not reopen a draft the user just left
+  // (its number is also its other attempts').
+  const route = parseRoute(currentPath());
+  if (route?.taskKey !== taskId && route?.taskKey !== String(rec.num)) return false;
+  if (route.attempt && route.attempt !== (rec.attemptNumber || 1)) return false;
   openTaskForm(rec.workflow, rec, undefined, undefined, { page: true });
   return true;
 }
@@ -12211,6 +12295,7 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
   syncLiveWatch();
   S.viewingAttempt = explicitAttempt ? taskId : null;
   S.view = null;
+  syncTaskAddress();
   renderTaskLoadingPage(rec);
   // j/k outpaces loading: each step paints its title at once, and only the task
   // the walk settles on is fetched (UI-6).
@@ -12365,6 +12450,8 @@ async function refreshTask(reason = 'all') {
     if (S.selected !== id || S.taskViewRefreshEpoch !== epoch) return;
     if (!view) return; // not started: nothing to paint over its form or notice
     if (attempts?.principalAttemptId && attempts.principalAttemptId !== id && S.viewingAttempt !== id) {
+      // The address is the task's, not an attempt's: it stays, and now means this one.
+      if (S.taskRef?.id === id) S.taskRef = { ...S.taskRef, id: attempts.principalAttemptId };
       await openTask(attempts.principalAttemptId, S.taskTab);
       return;
     }
@@ -12424,6 +12511,7 @@ function closeTaskDom() {
   S.selected = null;
   syncLiveWatch();
   S.viewingAttempt = null;
+  S.taskRef = null;
   S.view = null;
   S.attemptGroup = null;
   S.taskTab = null;
@@ -12851,6 +12939,7 @@ function renderTaskPage() {
   if (S.taskTab === 'timing' && !S.meta?.timingEnabled) S.taskTab = null;
   if (!S.taskTab) S.taskTab = defaultTaskTab(v); // resolved once at open; never auto-switches under the user
   const tab = S.taskTab;
+  syncTaskAddress();
   // A background refresh (or a just-sent follow-up) re-renders the whole page,
   // which would otherwise reset the scroll and drop the caret out of whatever
   // follow-up box the user is composing in. Snapshot the scroll offsets + focused
@@ -13074,13 +13163,13 @@ function restoreThreadSelection(thread, snap) {
   } catch {}
 }
 
-// Switch the open task page to another of its tabs, pinning the tab in the URL
-// (replace, not push — Back should leave the task, not walk through its tabs).
+// Switch the open task page to another of its tabs, kept in the URL unless it is
+// Chat (replace, not push — Back should leave the task, not walk through its tabs).
 function setTaskTab(key) {
   if (!visibleTaskTabs().some((t) => t.key === key) || S.taskTab === key) return;
   S.conversationFullscreen = false;
   S.taskTab = key;
-  if (S.selected) history.replaceState({}, '', `${taskUrl(S.selected)}/${key}`);
+  syncTaskAddress(key);
   renderTaskPage();
 }
 
@@ -14240,7 +14329,7 @@ function forkTreeHtml(nodes) {
   return `<ul class="fork-tree">${nodes.map(({ task, children }) => {
     const state = subTaskState(task);
     return `<li class="fork-tree-item">
-      <a class="fork-row" data-spa href="${esc(taskUrl(task.id))}" aria-label="Open ${esc(task.title)} — ${esc(state.label)}">
+      <a class="fork-row" data-spa href="${esc(taskUrl(task.id, task))}" aria-label="Open ${esc(task.title)} — ${esc(state.label)}">
         <span class="fork-identity">
           <span class="fork-title">${task.num != null ? `<span class="task-num">#${task.num}</span>` : ''}<strong>${esc(task.title)}</strong></span>
           ${subTaskStateHtml(state, 'fork-state')}
@@ -14897,7 +14986,7 @@ function inheritedConversationHtml(v, t, opened) {
     const body = conversationOutline(entries).map((item) => item.fold
       ? conversationFoldHtml(item, prefix + item.key, opened, row) : row(item.entry)).join('');
     const name = `${segment.num != null ? `#${segment.num} ` : ''}${segment.title || ''}`.trim();
-    return `${body}<div class="fork-point" data-conversation-key="${esc(prefix)}point"><a data-spa href="${esc(taskUrl(segment.taskId))}" title="Said in that task before this one forked from it">${ICON.fork}<span>Forked from ${esc(name)}</span></a></div>`;
+    return `${body}<div class="fork-point" data-conversation-key="${esc(prefix)}point"><a data-spa href="${esc(taskUrl(segment.taskId, segment))}" title="Said in that task before this one forked from it">${ICON.fork}<span>Forked from ${esc(name)}</span></a></div>`;
   }).join('');
 }
 
@@ -15045,10 +15134,9 @@ function followupPlaceholder(v, t, agentName) {
 function taskBar(v, tab) {
   const sel = tab === 'checkin' ? checkinSelection(v) : null;
   const t = sel && sel !== 'terminal' ? taskTranscripts(v).find((x) => x.role === sel) : null;
-  const base = taskUrl(v.taskId);
   return `<div class="tp-bar">
     <nav class="tp-views segmented" aria-label="Task view">
-      ${visibleTaskTabs().map((x) => `<a class="tab${x.key === tab ? ' active' : ''}" data-tasktab="${x.key}" href="${esc(base)}/${x.key}" aria-label="${x.label}" title="${x.label}"${x.key === tab ? ' aria-current="page"' : ''}>${ICON[x.icon]}<span class="tool-label">${x.label}</span></a>`).join('')}
+      ${visibleTaskTabs().map((x) => `<a class="tab${x.key === tab ? ' active' : ''}" data-tasktab="${x.key}" href="${esc(taskUrl(v.taskId, null, x.key))}" aria-label="${x.label}" title="${x.label}"${x.key === tab ? ' aria-current="page"' : ''}>${ICON[x.icon]}<span class="tool-label">${x.label}</span></a>`).join('')}
     </nav>
     ${t ? `${conversationBar(v, t)}<span class="tool-sep tp-rail-sep" aria-hidden="true"></span>` : '<span class="tp-bar-fill"></span>'}
     <button type="button" class="btn tool icon tp-rail-toggle" id="tp-rail-toggle" data-shortcut="task.rail" aria-controls="tp-rail" aria-expanded="${taskRailOpen()}" aria-label="Details" title="Details (i)">${ICON.sidebar}</button>
@@ -15611,6 +15699,12 @@ function fileTargetQuery(target) {
   return query.toString();
 }
 
+// The address of a file a task cites: /tasks/<n>/file?path=…, in the attempt that cites it.
+function taskFileAddress(address, target) {
+  const [path, attempt] = address.split('?');
+  return `${path}/file?${fileTargetQuery(target)}${attempt ? `&${attempt}` : ''}`;
+}
+
 function worldFileHref(raw, v = S.view) {
   // The conversation outlives its execution world. Completed/released task
   // views intentionally stop advertising terminal availability, but their
@@ -15621,7 +15715,7 @@ function worldFileHref(raw, v = S.view) {
   if (appRoutePath(raw)) return null; // a page of this console, not a file
   const target = worldFileTarget(raw, v?.worldPath, !!v?.taskId && !v?.worldPath);
   if (!target || !v?.taskId) return null;
-  return worldWikiHref(target, v) || `${taskUrl(v.taskId)}/file?${fileTargetQuery(target)}`;
+  return worldWikiHref(target, v) || taskFileAddress(taskUrl(v.taskId), target);
 }
 
 // A file in the task's wiki checkout is a wiki entry (its SKILL.md/MEMORY.md,
@@ -16471,7 +16565,8 @@ async function localHandoffDialog({ loading, load, title = () => 'Work locally',
 function cliTarget(project, taskNumber) {
   const org = organizationById(project?.organizationId);
   if (location.origin === 'https://tavya.io' && org) return `${orgSlug(org)}/${projectSlug(project)}${taskNumber != null ? `#${taskNumber}` : ''}`;
-  return `${location.origin}${projectBase(project?.id)}${taskNumber != null ? `/tasks/${taskNumber}` : ''}`;
+  const base = `${location.origin}${projectBase(project?.id)}`;
+  return taskNumber != null ? taskAddress(base, { num: taskNumber }) : base;
 }
 
 // Work locally is one CLI command; the Git-only steps (and their slower
@@ -19961,7 +20056,7 @@ function insightModelColors(models) {
 
 function insightTaskHref(ref) {
   const base = projectBase(ref.projectId);
-  return base ? `${base}/tasks/${ref.num ?? ref.taskId}` : null;
+  return base ? taskAddress(base, { id: ref.taskId, num: ref.num }) : null;
 }
 
 function insightTaskRow(ref, kind) {
@@ -20680,7 +20775,7 @@ function accountIncidentHtml(account) {
   ].filter(Boolean).map(esc).join(' · ');
   const sourceTask = incident.sourceTask;
   const source = sourceTask
-    ? `<a data-spa href="${esc(taskUrl(sourceTask.id))}" title="${esc(sourceTask.title || '')}">Task #${esc(sourceTask.num ?? sourceTask.id)} — ${esc(sourceTask.title || sourceTask.id)}</a>`
+    ? `<a data-spa href="${esc(taskUrl(sourceTask.id, sourceTask))}" title="${esc(sourceTask.title || '')}">Task #${esc(sourceTask.num ?? sourceTask.id)} — ${esc(sourceTask.title || sourceTask.id)}</a>`
     : incident.sourceTaskId ? `<span class="mono">${esc(incident.sourceTaskId)}</span>` : esc(incident.source || '');
   const at = incident.at ? new Date(incident.at) : null;
   return `<div class="acct-incident">
@@ -22498,7 +22593,7 @@ async function openArtifactGallery(items, at) {
 
 // Where a gallery file comes from: its task, and its place in Files when it has one.
 function artifactGalleryLinks(item) {
-  const task = `<a class="btn sm" data-spa data-viewer-leave href="${esc(`${projectBase(item.projectId)}/tasks/${encodeURIComponent(item.num ?? item.taskId)}`)}" title="${esc(item.title)}">#${esc(item.num ?? '')}</a>`;
+  const task = `<a class="btn sm" data-spa data-viewer-leave href="${esc(taskAddress(projectBase(item.projectId), { id: item.taskId, num: item.num }))}" title="${esc(item.title)}">#${esc(item.num ?? '')}</a>`;
   const where = item.source === 'repository' ? filesRoute(item.projectId, item.path, '')
     : item.state === 'active' && item.num != null ? filesRoute(item.projectId, item.path, `task:${item.num}`) : '';
   return `${task}${where ? `<a class="btn sm" data-spa data-viewer-leave href="${esc(where)}" title="${esc(item.path)}">Show in Files</a>` : ''}`;
@@ -26895,10 +26990,9 @@ function credentialRequestTaskLink(request) {
   const task = request.task || taskRecord(request.taskId);
   if (!task) return `<span class="mono">${esc(request.taskId)}</span>`;
   const project = projectById(task.projectId);
-  const key = task.num != null ? task.num : task.id;
   const label = `${task.num != null ? `#${task.num} · ` : ''}${task.title}`;
   return project
-    ? `<a data-spa href="${projectBase(project.id)}/tasks/${encodeURIComponent(key)}/checkin">${esc(label)}</a>`
+    ? `<a data-spa href="${esc(taskUrl(task.id, task))}">${esc(label)}</a>`
     : `<span>${esc(label)}</span>`;
 }
 
@@ -29554,7 +29648,7 @@ function chooseTaskForShare(onPick) {
     .catch((error) => { picker.close(); toast(plainError(error), true); });
 }
 async function addShareToTask(task, { text, files }) {
-  await spaNavigate(`${projectBase(task.projectId)}/tasks/${task.num ?? task.id}`);
+  await spaNavigate(taskUrl(task.id, task));
   const box = await whenOnPage('.followup-box');
   const input = box?.querySelector('.followup-input');
   if (!input) return toast('This task takes no messages now', true);
@@ -29885,9 +29979,7 @@ function inboxItemRoute(item) {
   if (item?.subject?.kind === 'service-limit') return `${installationRoute()}#installation-limits`;
   const project = item?.task && projectById(item.task.projectId);
   if (!project) return null;
-  // A pending request waits in the task's conversation.
-  const tab = item.kind === 'approval-requested' ? '/checkin' : '';
-  return `${projectBase(project.id)}/tasks/${item.task.num ?? item.task.id}${tab}`;
+  return taskUrl(item.task.id, item.task);
 }
 
 // The signed-in person's display name for the sidebar. The legacy single-user
@@ -30705,7 +30797,7 @@ async function openSignOutEverywhere({ path, self = false, organization = false,
   const whom = self ? 'you' : 'them';
   const ends = organization ? (preview.apps ? `<p class="sign-out-ends">Ends ${plural(preview.apps, 'app sign-in')} limited to this organization.</p>` : '')
     : `<p class="sign-out-ends">Ends ${plural(preview.sessions, 'session')}${self && preview.sessions ? ' (this one too)' : ''} and ${plural(preview.apps, 'app sign-in')}.</p>`;
-  const rows = preview.stopping.map((item) => `<li><a data-spa data-goto href="${esc(projectRoute(item.projectId, item.num ? `tasks/${item.num}` : `tasks/${item.id}`))}">${item.num ? `<span class="mono">#${item.num}</span> ` : ''}${esc(item.title)}</a>`
+  const rows = preview.stopping.map((item) => `<li><a data-spa data-goto href="${esc(taskUrl(item.id, item))}">${item.num ? `<span class="mono">#${item.num}</span> ` : ''}${esc(item.title)}</a>`
     + `${STOPPING_KIND[item.kind] ? ` <span class="chip">${STOPPING_KIND[item.kind]}</span>` : ''}${item.inside ? ` <span class="task-sub">+${plural(item.inside, item.kind === 'series' ? 'run' : 'sub-task')}</span>` : ''}</li>`).join('');
   const title = self ? 'Sign out everywhere?' : organization ? `Stop what acts for ${esc(name)} here?` : `Sign ${esc(name)} out everywhere?`;
   const tip = self ? 'For when someone else may have used your account. Afterwards, sign in again and authorize again what you want to keep.'
@@ -32184,7 +32276,7 @@ const HELD_STATE_LABELS = { ready: 'Running', parked: 'Parked', degraded: 'Lost'
 // One task's machine at a provider: what it is, and Free when it does not work.
 function heldComputerRow(held) {
   const project = projectById(held.projectId);
-  const href = project ? `${projectBase(project.id)}/tasks/${held.num ?? held.taskId}` : '';
+  const href = project ? taskUrl(held.taskId, held) : '';
   const name = `${held.num != null ? `#${held.num} ` : ''}${held.title}`;
   const size = held.machine ? describeMachineShape(held.machine) : '';
   const since = `${HELD_STATE_LABELS[held.state] || held.state} since ${new Date(held.since).toLocaleString()}${held.taskStatus ? `; the task is ${held.taskStatus}` : ''}`;
@@ -32772,7 +32864,7 @@ async function createOrganization() {
     await refreshOnboarding();
     renderShell();
     // An autonomous organization opens on its co-ordinator, which starts it.
-    await go(organization.autonomy ? `${projectBase(organization.project.id)}/tasks/${organization.autonomy.coordinatorTaskId}` : globalRoute('organization'));
+    await go(organization.autonomy ? taskUrl(organization.autonomy.coordinatorTaskId, { projectId: organization.project.id }) : globalRoute('organization'));
     if (organization.autonomyError) toast(`Organization created, but couldn’t make it autonomous: ${organization.autonomyError}`, true);
   } catch (error) { toast(error.message, true); syncOrganizationSwitcher(); }
 }
@@ -33093,7 +33185,7 @@ function newProject(options) {
     closed = true;
     await loadProjects();
     // An autonomous project opens on its co-ordinator, which starts it.
-    await go(project.autonomy ? `${projectBase(project.id)}/tasks/${project.autonomy.coordinatorTaskId}` : projectRoute(project.id));
+    await go(project.autonomy ? taskUrl(project.autonomy.coordinatorTaskId, { projectId: project.id }) : projectRoute(project.id));
     if (project.autonomyError) failed.push(`autonomy: ${project.autonomyError}`);
     if (failed.length) toast(`Project created, but couldn’t save ${failed.join('; ')}`, true, { label: 'Settings', href: projectRoute(project.id, 'settings') });
   });
