@@ -4,6 +4,7 @@ import { AdapterTurn, AgentAdapter, PlatformToolContext, TurnInput, TurnResult }
 import type { Transition } from '../resolve/transitions.js';
 import { assertReviewInfoTotal, mergeReviewActions, validateReviewInfoCall } from './review-info.js';
 import { AgentActivity, AgentWait, Provider, ReviewAction, ReviewInfo, SubTaskRequest, SubTaskResponse, RaiseToParent, ConfirmDecision } from '../domain/types.js';
+import { recordsNewActivity } from './activity.js';
 import { jobStatuses } from '../world/jobs.js';
 import { worldRepos } from '../world/types.js';
 import { BRAND } from '../domain/brand.js';
@@ -286,6 +287,7 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
   const drainObservers = async () => {
     while (observers.size) await Promise.all(observers);
   };
+  const saysSomethingNew = recordsNewActivity();
   const output = coalescedOutput((text, source) => { observe(async () => {
     const observed = text.trim() ? outputObserved() : undefined;
     const firstText = source === 'assistant' && text.trim() ? trace?.markOnce('first.text') : undefined;
@@ -464,7 +466,7 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
     emitActivity(activity) { output.flush(); return observe(async () => {
       const output = outputObserved();
       const firstText = activity.kind === 'message' && activity.title?.trim() ? trace?.markOnce('first.text') : undefined;
-      await Promise.all([deps.onActivity?.(activity), output, firstText]);
+      await Promise.all([saysSomethingNew(activity) ? deps.onActivity?.(activity) : undefined, output, firstText]);
       if ((await trace?.enabled()) && ['tool', 'command', 'search', 'file', 'subagent'].includes(activity.kind)) {
         if (activity.phase === 'started' && !observedTools.has(activity.id) && trace)
           observedTools.set(activity.id, (await trace.start('tool.provider-observed', { itemId: activity.id, operation: activity.kind })));

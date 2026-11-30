@@ -84,6 +84,7 @@ import { commitProjectWiki, ensureProjectWikiRepository, fetchProjectWikiBranch,
 import { applyAgentSpec, defaultModel, defaultEffort, ProfileResolver, profileVisibleTo } from '../agent/profiles.js';
 import { defaultAgentProfile } from './readiness.js';
 import { looksLikeConversationUrl, PanagentError, publicConversationShare } from '../agent/panagent.js';
+import { stepWindow } from './step-window.js';
 import { importConversationShare } from '../agent/conversation-sources.js';
 import { SHARE_APPS } from '../agent/conversation-shares.js';
 import { hostLocal as deploymentHostLocal } from '../config/deployment.js';
@@ -280,10 +281,12 @@ const QUERY_TIMEOUT_MS = 3000;
  * "clicked queue, nothing happened, pile of tasks stuck at setup" failure mode).
  */
 const START_TIMEOUT_MS = 12_000;
-/** How many tasks of a fork lineage, and how many conversation events of each,
- *  a forked conversation shows before its own (`taskForkHistory`). */
+/** How many tasks of a fork lineage, and how many steps of each, a forked
+ *  conversation shows before its own (`taskForkHistory`). */
 const FORK_HISTORY_DEPTH = 8;
-const FORK_HISTORY_EVENTS = 300;
+const FORK_HISTORY_STEPS = 300;
+/** How many events other than steps a conversation is drawn from. */
+const CONVERSATION_EVENTS = 300;
 /** How long a create waits for the advisory GitHub merge preflight's warning. */
 const PREFLIGHT_WAIT_MS = 2_000;
 const TERMINAL_CLEANUP_TIMEOUT_MS = 10_000;
@@ -7262,10 +7265,13 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       // messages instead: they are kept until the first one stamped after the fork.
       const cut = all.findIndex((message) => Number(message.ts) > 100_000_000_000 && Number(message.ts) > until);
       const messages = cut < 0 ? all : all.slice(0, cut);
-      const events = (await this.deps.store.conversationEventsUntil(source.id, until, FORK_HISTORY_EVENTS))
-        .filter((event) => shared || (event.payload as { role?: string }).role === sourceRole);
+      const mine = (event: { role?: string }) => shared || event.role === sourceRole;
+      const window = stepWindow((await this.deps.store.agentSteps(source.id, until)).filter(mine), { limit: FORK_HISTORY_STEPS });
+      const events = [...(await this.deps.store.eventsBySeq(source.id, window.seqs)),
+        ...(await this.deps.store.conversationEvents(source.id, CONVERSATION_EVENTS, until))
+          .filter((event) => mine(event.payload as { role?: string }))].sort((a, b) => a.seq - b.seq);
       out.unshift({ taskId: source.id, ...(source.num != null ? { num: source.num } : {}), title: source.title, role: sourceRole, until,
-        ...(shared ? { shared, participants: view!.participants } : {}), messages, events });
+        ...(shared ? { shared, participants: view!.participants } : {}), messages, events, turns: window.turns });
       child = source;
       childRole = sourceRole;
     }
@@ -7339,6 +7345,18 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const task = (await this.deps.store.getTask(taskId));
     (await this.require(token, 'list_events', { projectId: task?.projectId, taskId }));
     return (await this.deps.store.eventsSince(taskId, since, limit, !(await timingEnabled(this.deps.store))));
+  }
+
+  /** The newest `limit` steps of a task's agents, with what else its
+   * conversation is drawn from; with `turn`, only that turn's steps before
+   * event `before`, for a page that was told it has more. */
+  async taskSteps(token: string, taskId: string, { limit, turn, before }: { limit: number; turn?: string; before?: number }) {
+    const task = (await this.deps.store.getTask(taskId));
+    (await this.require(token, 'list_events', { projectId: task?.projectId, taskId }));
+    const { seqs, ...window } = stepWindow((await this.deps.store.agentSteps(taskId)), { limit, turn, before });
+    const [steps, others] = await Promise.all([this.deps.store.eventsBySeq(taskId, seqs),
+      turn === undefined ? this.deps.store.conversationEvents(taskId, CONVERSATION_EVENTS) : []]);
+    return { ...window, events: [...steps, ...others].sort((a, b) => a.seq - b.seq) };
   }
 
   /** Resolve an Actions request through the calling task's project attachment.

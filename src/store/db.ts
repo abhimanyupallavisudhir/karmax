@@ -125,6 +125,7 @@ import { lifecycleEventPayload } from '../domain/view-publication.js';
 import { listState } from '../domain/list-state.js';
 import { taskForkSourceIds } from '../domain/forks.js';
 import { coordinatorSetting } from '../domain/coordinator.js';
+import type { AgentStep } from '../domain/agent-steps.js';
 import type { SiteAnalyticsCount, SiteAnalyticsRow, SiteVisitorMark } from '../domain/site-analytics.js';
 
 /** How many dismissals a person's preferences keep (the newest). */
@@ -323,6 +324,10 @@ const purgedDelegation = (json: string): boolean => {
   if (json === PURGED_DELEGATION) return true;
   try { return !(JSON.parse(json) as { humanUserId?: unknown }).humanUserId; } catch { return true; }
 };
+/** A row of `events`, and the event it stores. */
+type EventRow = { seq: number; type: string; taskId: string; ts: number; payload: string };
+const storedEvent = (row: EventRow): KarmaxEvent & { seq: number } =>
+  ({ seq: row.seq, type: row.type, taskId: row.taskId, ts: row.ts, payload: JSON.parse(row.payload) });
 
 export class Store {
   /** Compound service mutations must include their reads in this boundary. */
@@ -7634,14 +7639,19 @@ export class Store {
       const rows = (await this.db
         .prepare(`SELECT * FROM events WHERE taskId = ? AND seq > ? AND seq <= ? AND type != 'agent.output' ${excludeTiming ? "AND type != 'timing'" : ''} ORDER BY seq DESC LIMIT ?`)
         .all(taskId, seq, final, limit)) as any[];
-      rows.push(...(await this.db.prepare(`SELECT * FROM events WHERE seq IN (SELECT MAX(seq) FROM events
-        WHERE type = 'agent.output' AND taskId = ? AND seq > ? AND seq <= ? AND json_extract(payload, '$.source') = 'assistant'
-        GROUP BY json_extract(payload, '$.role'))`).all(taskId, seq, final)) as any[]);
+      rows.push(...(await this.latestAgentOutput(taskId, seq, final)));
       rows.sort((a, b) => Number(a.seq) - Number(b.seq));
       return rows.map((r) => ({ seq: r.seq, type: r.type, taskId: r.taskId, ts: r.ts, payload: JSON.parse(r.payload) }));
     }
     return ((await this.db.prepare(`SELECT * FROM events WHERE taskId = ? AND seq > ? AND seq <= ? ${excludeTiming ? "AND type != 'timing'" : ''} ORDER BY seq`).all(taskId, seq, final)) as any[])
       .map((r) => ({ seq: r.seq, type: r.type, taskId: r.taskId, ts: r.ts, payload: JSON.parse(r.payload) }));
+  }
+
+  /** Each agent's latest streamed text. */
+  private async latestAgentOutput(taskId: string, after: number, final: number): Promise<EventRow[]> {
+    return (await this.db.prepare(`SELECT * FROM events WHERE seq IN (SELECT MAX(seq) FROM events
+      WHERE type = 'agent.output' AND taskId = ? AND seq > ? AND seq <= ? AND json_extract(payload, '$.source') = 'assistant'
+      GROUP BY json_extract(payload, '$.role'))`).all(taskId, after, final)) as EventRow[];
   }
 
   async hasMergedTaskEvent(taskId: string): Promise<boolean> {
@@ -7658,14 +7668,60 @@ export class Store {
       .map((r) => ({ seq: r.seq, type: r.type, taskId: r.taskId, ts: r.ts, payload: JSON.parse(r.payload) }));
   }
 
-  /** The newest `limit` events of the kinds a conversation is drawn from, up to
-   *  time `untilTs`, oldest first: another task's conversation as it stood when
-   *  a fork branched from it (`KarmaxApi.taskForkHistory`). */
-  async conversationEventsUntil(taskId: string, untilTs: number, limit: number): Promise<(KarmaxEvent & { seq: number })[]> {
-    const rows = (await this.db.prepare(`SELECT * FROM events WHERE taskId = ? AND ts <= ? AND seq <= ?
-      AND type IN ('agent.activity', 'conversation.message', 'conversation.explanation') ORDER BY seq DESC LIMIT ?`)
-      .all(taskId, untilTs, await this.eventWatermark(), limit)) as any[];
-    return rows.reverse().map((r) => ({ seq: r.seq, type: r.type, taskId: r.taskId, ts: r.ts, payload: JSON.parse(r.payload) }));
+  /** What a conversation is drawn from besides its agents' steps, oldest first:
+   *  the newest `limit` messages and explanations, up to time `untilTs`; without
+   *  it, for a page of the live task, also its waits, each agent's latest
+   *  streamed text and the save in flight. */
+  async conversationEvents(taskId: string, limit: number, untilTs?: number): Promise<(KarmaxEvent & { seq: number })[]> {
+    const final = await this.eventWatermark();
+    const rows = (await this.db.prepare(`SELECT * FROM events WHERE taskId = ? AND seq <= ? ${untilTs === undefined ? '' : 'AND ts <= ?'}
+      AND type IN ('conversation.message', 'conversation.explanation'${untilTs === undefined ? ", 'view.updated'" : ''}) ORDER BY seq DESC LIMIT ?`)
+      .all(taskId, final, ...(untilTs === undefined ? [] : [untilTs]), limit)) as EventRow[];
+    if (untilTs === undefined) {
+      rows.push(...(await this.latestAgentOutput(taskId, 0, final)));
+      rows.push(...(await this.db.prepare(`SELECT * FROM events WHERE taskId = ? AND type = 'staging.progress' AND seq <= ? ORDER BY seq DESC LIMIT 1`)
+        .all(taskId, final)) as EventRow[]);
+    }
+    rows.sort((a, b) => Number(a.seq) - Number(b.seq));
+    return rows.map(storedEvent);
+  }
+
+  /** Every step of a task's turns (up to time `untilTs`), without its payloads:
+   *  what `stepWindow` chooses the ones to read from. */
+  async agentSteps(taskId: string, untilTs?: number): Promise<AgentStep[]> {
+    // PostgreSQL parses the payload for each field read from it, so it is parsed
+    // once, in a subquery OFFSET 0 keeps from being merged away (4x faster).
+    const postgres = this.db.dialect === 'postgres';
+    const field = (name: string) => postgres ? `(p ->> '${name}')` : `json_extract(p, '$.${name}')`;
+    const rows = (await this.db.prepare(`SELECT turn, step, MIN(seq) AS first, MAX(seq) AS last, MAX(detailed) AS detail,
+        MAX(ended) AS ended, MIN(ts) AS startts, MAX(ts) AS endts, MAX(role) AS role, MAX(participant) AS participant
+      FROM (SELECT seq, ts, role, participant,
+          CASE WHEN turnid IS NOT NULL AND attempt IS NOT NULL AND item IS NOT NULL THEN turnid || '/' || attempt END AS turn,
+          CASE WHEN turnid IS NOT NULL AND attempt IS NOT NULL AND item IS NOT NULL THEN item ELSE CAST(seq AS TEXT) END AS step,
+          CASE WHEN detailed THEN seq END AS detailed,
+          CASE WHEN phase IN ('completed', 'failed', 'stopped') THEN seq END AS ended
+        FROM (SELECT seq, ts, ${field('turnId')} AS turnid, ${field('attempt')} AS attempt, ${field('id')} AS item,
+            ${field('phase')} AS phase, ${field('role')} AS role, ${field('participant')} AS participant,
+            ${postgres ? "jsonb_exists(p, 'detail')" : "json_type(p, '$.detail') IS NOT NULL"} AS detailed
+          FROM (SELECT seq, ts, payload${postgres ? '::jsonb' : ''} AS p FROM events
+            WHERE taskId = ? AND type = 'agent.activity' AND seq <= ? ${untilTs === undefined ? '' : 'AND ts <= ?'} ${postgres ? 'OFFSET 0' : ''}) AS parsed
+        ) AS fields) AS steps
+      GROUP BY turn, step`).all(taskId, await this.eventWatermark(), ...(untilTs === undefined ? [] : [untilTs]))) as Record<string, string | number | null>[];
+    return rows.map((r) => ({ ...(r.turn == null ? {} : { turn: String(r.turn) }), step: String(r.step),
+      first: Number(r.first), last: Number(r.last), ...(r.detail == null ? {} : { detail: Number(r.detail) }),
+      startedAt: Number(r.startts), endedAt: Number(r.endts), open: r.ended == null,
+      ...(r.role == null ? {} : { role: String(r.role) }), ...(r.participant == null ? {} : { participant: String(r.participant) }) }));
+  }
+
+  /** A task's events with these sequence numbers, in order. */
+  async eventsBySeq(taskId: string, seqs: number[]): Promise<(KarmaxEvent & { seq: number })[]> {
+    const rows: EventRow[] = [];
+    for (let i = 0; i < seqs.length; i += 500) {
+      const some = seqs.slice(i, i + 500);
+      rows.push(...(await this.db.prepare(`SELECT * FROM events WHERE taskId = ? AND seq IN (${some.map(() => '?').join(', ')}) ORDER BY seq`)
+        .all(taskId, ...some)) as EventRow[]);
+    }
+    return rows.map(storedEvent);
   }
 
   /** Read only the sparse evidence a consumer needs, preserving revocation order. */

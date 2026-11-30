@@ -7696,6 +7696,15 @@ export class Gateway {
       const timingMatch = p.match(/^\/api\/tasks\/([^/]+)\/timing$/);
       if (timingMatch && method === 'GET') return this.json(res, 200, await api.taskTiming(token, timingMatch[1]!));
       const eventsMatch = p.match(/^\/api\/tasks\/([^/]+)\/events$/);
+      if (eventsMatch && method === 'GET' && url.searchParams.has('steps')) {
+        // `steps=N`: the console's task page reads steps, not events (src/platform/step-window.ts).
+        const steps = conversationWindowSize(url.searchParams.get('steps'));
+        const turn = url.searchParams.get('turn') ?? undefined;
+        const before = url.searchParams.has('before') ? Number(url.searchParams.get('before')) : undefined;
+        if (!steps || (before !== undefined && (!Number.isSafeInteger(before) || before < 0)))
+          return this.json(res, 400, { error: `steps must be a whole number from 1 to ${CONVERSATION_WINDOW_MAX}, and before an event's seq` });
+        return this.json(res, 200, await api.taskSteps(token, eventsMatch[1]!, { limit: steps, turn, before }));
+      }
       if (eventsMatch && method === 'GET') {
         const since = Number(url.searchParams.get('since') ?? '0');
         const rawLimit = Number(url.searchParams.get('limit') ?? '0');

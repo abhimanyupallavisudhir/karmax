@@ -20,7 +20,7 @@ function extractFn(name) {
 global.esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 global.S = { user: { id: 'me' }, meta: {}, conversationFolds: {} };
 global.siteName = () => 'tavya';
-for (const fn of ['messageOrigin', 'returnsWork', 'conversationOutline', 'foldDuration', 'foldPreview', 'conversationFoldHead', 'sharedConversation', 'participantLabelOf', 'messageSpeaker']) eval(extractFn(fn));
+for (const fn of ['messageOrigin', 'returnsWork', 'conversationOutline', 'foldDuration', 'foldSpan', 'foldPreview', 'conversationFoldHead', 'sharedConversation', 'participantLabelOf', 'messageSpeaker']) eval(extractFn(fn));
 
 let pass = 0;
 let fail = 0;
