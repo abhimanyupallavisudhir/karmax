@@ -537,6 +537,10 @@ export class WorldCheckpointService {
         if (role) restoredRepo.role = role;
         const targetPinned = manifestRepo?.targetPinned ?? previous?.targetPinned;
         if (targetPinned !== undefined) restoredRepo.targetPinned = targetPinned;
+        // That a requested branch was missing stays known after the restore
+        // that no longer meets it, so the checkout keeps off it (worldRepoTarget).
+        const adjustment = restoredRepo.branchAdjustment ?? previous?.branchAdjustment;
+        if (adjustment) restoredRepo.branchAdjustment = adjustment;
       }
       if (pinnedHeads && primary) world.handle.branch = primary.branch;
       const developmentRepos = worldRepos(world.handle).filter((repo) => repo.role !== 'project-wiki');
