@@ -9,7 +9,7 @@ import { applicableSubTaskActions } from '../domain/sub-task-responses.js';
 import { assertMessageForms } from '../domain/message-forms.js';
 import { readWorldFilePrefix } from '../world/file-prefix.js';
 import { startJob, jobStatuses, describeJobs, listJobs, stopJobs, MAX_JOB_NAME } from '../world/jobs.js';
-import { PLATFORM_API_CATALOG } from '../platform/catalog.js';
+import { ACTIONS_REPOSITORY, PLATFORM_API_CATALOG } from '../platform/catalog.js';
 import { updateTodos } from '../platform/todo-tool.js';
 import { openAgentTodosNote, type TodoItem } from '../domain/todos.js';
 import {
@@ -1058,11 +1058,11 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'list_github_actions_runs',
-    description: 'List GitHub Actions workflow runs for a repository attached to this task’s project. Omit repository only when the project has one attached GitHub repository.',
+    description: 'List GitHub Actions workflow runs of a repository: this project’s, or any other project’s you are authorized in. Requires github:actions:read in the repository’s project.',
     parameters: {
       type: 'object',
       properties: {
-        repository: { type: 'string', description: 'Attached repository id, name, or owner/name.' },
+        repository: { type: 'string', description: ACTIONS_REPOSITORY },
         branch: { type: 'string' }, event: { type: 'string' },
         status: { type: 'string', enum: ['completed', 'action_required', 'cancelled', 'failure', 'neutral', 'skipped', 'stale', 'success', 'timed_out', 'in_progress', 'queued', 'requested', 'waiting', 'pending'] },
         workflow: { description: 'Numeric workflow id or file name such as deploy.yml.', anyOf: [{ type: 'string' }, { type: 'number' }] },
@@ -1072,16 +1072,16 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'list_github_actions_workflows',
-    description: 'Discover workflow ids, paths and enabled states in an attached repository. Paginated; requires github:actions:read.',
+    description: 'Discover a repository’s workflow ids, paths and enabled states. Paginated; requires github:actions:read in the repository’s project.',
     parameters: { type: 'object', properties: {
-      repository: { type: 'string' }, page: { type: 'number' }, per_page: { type: 'number' },
+      repository: { type: 'string', description: ACTIONS_REPOSITORY }, page: { type: 'number' }, per_page: { type: 'number' },
     } },
   },
   {
     name: 'inspect_github_actions_run',
     description: 'Inspect Actions evidence with github:actions:read. Default failure view preserves diagnostics. Use jobs for paginated steps/attempts, log with job_id for any conclusion and bounded tail output, artifacts for metadata, annotations with job_id for check diagnostics, or pending-deployments for current approval waits. Pin attempt for historical jobs/logs. headSha and success/skipped status do not prove deployed code; verify explicit target, readiness, completion and rollback evidence. Credentials and signed URLs stay host-side.',
     parameters: { type: 'object', properties: {
-      repository: { type: 'string', description: 'Attached repository id, name, or owner/name.' },
+      repository: { type: 'string', description: ACTIONS_REPOSITORY },
       run_id: { type: 'number' },
       view: { type: 'string', enum: ['failure', 'jobs', 'log', 'artifacts', 'annotations', 'pending-deployments'] },
       attempt: { type: 'number' }, job_id: { type: 'number' }, page: { type: 'number' }, per_page: { type: 'number' },
@@ -1092,17 +1092,17 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'manage_github_actions_run',
-    description: 'Rerun failed jobs, rerun a whole run, or cancel a run. Requires github:actions:write; request that exact capability if the task lacks it.',
+    description: 'Rerun failed jobs, rerun a whole run, or cancel a run. Requires github:actions:write in the repository’s project; request that exact capability if the task lacks it.',
     parameters: { type: 'object', properties: {
-      repository: { type: 'string', description: 'Attached repository id, name, or owner/name.' },
+      repository: { type: 'string', description: ACTIONS_REPOSITORY },
       run_id: { type: 'number' }, action: { type: 'string', enum: ['rerun-failed', 'rerun', 'cancel'] },
     }, required: ['run_id', 'action'] },
   },
   {
     name: 'dispatch_github_actions_workflow',
-    description: 'Dispatch an Actions workflow on a ref. Requires github:actions:write; request that exact capability if the task lacks it.',
+    description: 'Dispatch an Actions workflow on its repository’s default branch. Requires github:actions:write in the repository’s project; request that exact capability if the task lacks it.',
     parameters: { type: 'object', properties: {
-      repository: { type: 'string', description: 'Attached repository id, name, or owner/name.' },
+      repository: { type: 'string', description: ACTIONS_REPOSITORY },
       workflow: { description: 'Numeric workflow id or file name such as deploy.yml.', anyOf: [{ type: 'string' }, { type: 'number' }] },
       ref: { type: 'string' }, inputs: { type: 'object', additionalProperties: { anyOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }] } },
     }, required: ['workflow', 'ref'] },
