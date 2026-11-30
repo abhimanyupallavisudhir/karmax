@@ -89,7 +89,7 @@ const wait = (ms) => new Promise(resolve => setTimeout(resolve, ms));
     await page.evaluate(() => { document.querySelector('#review-info-frame').original = true; });
     for (let i = 0; i < 3; i++) {
       send({ type: 'view.updated', taskId: 't6', payload: { stage: 'review', status: 'waiting' } });
-      await wait(150);
+      await wait(1100); // live refreshes of the open task are a second apart
     }
     await wait(300);
     const reviewReads = () => requests.filter(r => r === 'GET /api/tasks/t6/review-info.html').length;

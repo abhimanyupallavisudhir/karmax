@@ -52,7 +52,7 @@
 		# Everything, including anything added later (a zone with no matcher
 		# applies to every request): everyone on one network shares it, with
 		# every tab, app and CLI, static files included. A busy open task sends
-		# about 200 a minute (web/console-request-budget.browser.test.cjs holds
+		# about 200 a minute (web/busy-console-requests.browser.test.cjs holds
 		# it under 300), a page load about 40, so this is room for several of
 		# each, and still stops a scanner or a script mining the API for free.
 		# The app holds each IPv6 /64 to the same (src/gateway/client-address.ts).

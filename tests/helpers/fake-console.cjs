@@ -71,7 +71,8 @@ async function fakeConsole(context, { origin = 'http://console.test', project, t
       const file = doc || (ASSETS.has(p) ? p.slice(1) : 'index.html');
       if (p.endsWith('.md') && !doc) return route.fulfill({ status: 404, body: 'not found' });
       return route.fulfill({ contentType: file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : file.endsWith('.md') ? 'text/markdown' : 'text/html',
-        body: fs.readFileSync(path.join(WEB, file), 'utf8') });
+        // CONSOLE_APP_JS measures another console build (e.g. the base revision) on the same fixture.
+        body: fs.readFileSync(file === 'app.js' && process.env.CONSOLE_APP_JS || path.join(WEB, file), 'utf8') });
     }
     requests.push(`${request.method()} ${p}`);
     let data = await api(p, request, url);
