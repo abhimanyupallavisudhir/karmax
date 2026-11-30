@@ -4804,6 +4804,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         providerTermination: result.providerTermination,
         subTasks: result.subTasks?.length ?? 0,
         hasReview: !!result.reviewInfo,
+        // How a turn with no text handed over, so silent turns can be counted (#1114).
+        ...(result.openPrRequested ? { openPr: true } : {}),
+        ...(result.wait ? { paused: true } : {}),
+        ...(result.raise ? { raised: true } : {}),
         output: result.output.slice(0, 2000),
       }));
       return result;

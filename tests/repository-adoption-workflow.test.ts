@@ -78,6 +78,9 @@ describe('a repository attached while a task runs without one', () => {
     expect(note?.text).toContain('`explainers/`');
     expect(note?.text).toContain('`open_pr` now opens a pull request');
     expect(review.messages.map((message: any) => message.text).join('\n')).toContain('ran: mkdir -p explainers/media');
+    // The turn's event says it handed over through open_pr, so a turn without words is not counted as silent (#1114).
+    const results = (await h.store.eventsSince(task.id, 0)).filter((event: any) => event.type === 'turn.result');
+    expect(results.at(-1)?.payload).toMatchObject({ openPr: true });
     const world = (await h.store.currentWorld(task.id)) as WorldHandle;
     expect(world.workdir).toBe(world.root);
     expect(world.repos?.map((repo) => repo.name)).toEqual(['explainers']);

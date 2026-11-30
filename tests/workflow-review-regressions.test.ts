@@ -54,7 +54,8 @@ vi.mock('@temporalio/workflow', async (importOriginal) => ({
 }));
 import { justDoV1_7 } from '../src/workflows/just-do.js';
 import { mergeOnlyV1_7 } from '../src/workflows/merge-only.js';
-import { softwareDevV1_20, softwareDevV1_26, softwareDevV1_27, softwareDevV1_28, softwareDevV1_29, softwareDevV1_30, subtaskRaiseText } from '../src/workflows/software-dev.js';
+import { softwareDevV1_20, softwareDevV1_26, softwareDevV1_27, softwareDevV1_28, softwareDevV1_29, softwareDevV1_30, subtaskRaiseText,
+  SILENT_TURN_NOTE, SILENT_TURN_DETAIL } from '../src/workflows/software-dev.js';
 import { ActivityFailure, ApplicationFailure, RetryState } from '@temporalio/common';
 import { createAgentTurnLeaser } from '../src/workflows/agent-turn-lease.js';
 import { makeTurnPreparationActivities } from '../src/activities/turn-preparation.js';
@@ -1505,6 +1506,94 @@ describe('Return to Review while the world cannot wake (pramana#56)', () => {
     wf.absentPatches = new Set(['software-dev-open-pr-waits-for-world-v1']);
     drive(vi.fn(async () => { throw wakeFailure(); }));
     await expect(softwareDevV1_29(withRepo)).rejects.toThrow('Activity task failed');
+  });
+});
+
+// #1114 (nonvf #2, attempt 3): an OpenCode model reasoned up to its output cap
+// and its turn ended with no reply, which OpenCode reports as an ordinary
+// end_turn. The person saw only "The agent finished its turn".
+describe('a turn that ends without a reply (#1114)', () => {
+  const GENERIC = 'The agent finished its turn';
+  const withRepo = { ...input, project: { repos: ['/tmp/repo'] } };
+  // Runs the turns given in order, then waits in Do; `atWait` decides each
+  // wait (default: cancel). Returns every view a wait saw.
+  const drive = (turns: any[], atWait?: (view: any, waits: number) => void) => {
+    wf.activities.accountPoolSize.mockResolvedValue(0);
+    wf.activities.buildReview = vi.fn(async () => ({ summary: '', changedFiles: [] }));
+    wf.activities.checkProposal = vi.fn(async () => ({ ready: true }));
+    wf.activities.openPr = vi.fn(async () => []);
+    let next = 0;
+    wf.activities.runAgentTurn.mockImplementation(async () => turns[Math.min(next++, turns.length - 1)]);
+    const views: any[] = [];
+    wf.wait = () => {
+      const view = wf.handlers.get('view')!();
+      views.push(structuredClone(view));
+      if (atWait && view.stage === 'do') atWait(view, views.length);
+      else wf.handlers.get('cancel')!();
+    };
+    return views;
+  };
+  // The conversation as the last wait published it.
+  const said = (views: any[]) => views.at(-1).messages.map((m: any) => m.text);
+
+  it('resumes the agent once, telling it so, and shows its reply', async () => {
+    const views = drive([{ output: '', providerCompleted: true }, { output: 'The proof of Theorem 3 is wrong.', providerCompleted: true }]);
+    expect(await softwareDevV1_30(withRepo)).toEqual({ stage: 'cancelled' });
+    expect(wf.activities.runAgentTurn).toHaveBeenCalledTimes(2);
+    // tavya's note is in the conversation, just ahead of the answer it asked for.
+    expect(said(views).slice(-2)).toEqual([SILENT_TURN_NOTE, 'The proof of Theorem 3 is wrong.']);
+    const waiting = views.find((view) => view.waitingFor?.kind === 'human');
+    expect(waiting.waitingFor.detail).toBe('The proof of Theorem 3 is wrong.');
+    expect(waiting.actions.map((a: any) => a.name)).not.toContain('retry');
+  });
+
+  it('does not resume a turn that ended with open_pr', async () => {
+    const views = drive([{ output: '', providerCompleted: true, openPrRequested: true }]);
+    await softwareDevV1_30(withRepo);
+    expect(wf.activities.runAgentTurn).toHaveBeenCalledTimes(1);
+    expect(said(views)).not.toContain(SILENT_TURN_NOTE);
+    expect(views.some((view) => view.stage !== 'do')).toBe(true);
+  });
+
+  it('does not resume a turn that ended in a pause, a raise or signal_completion', async () => {
+    for (const handedOver of [
+      { wait: { minutes: 5 } },
+      { raise: { type: 'needs_info', detail: 'Which dataset?' } },
+      { completed: true },
+    ]) {
+      wf.activities.runAgentTurn.mockReset();
+      const views = drive([{ output: '', providerCompleted: true, ...handedOver }, { output: 'Carrying on.', providerCompleted: true }]);
+      await softwareDevV1_30(withRepo).catch(() => undefined);
+      expect(views.length).toBeGreaterThan(0);
+      expect(views.flatMap((view) => view.messages?.map((m: any) => m.text) ?? [])).not.toContain(SILENT_TURN_NOTE);
+    }
+  });
+
+  it('says plainly that it did not reply the second time, with Retry, which resumes it', async () => {
+    let retried = false;
+    const views = drive([{ output: '', providerCompleted: true }, { output: '', providerCompleted: true }, { output: 'Here it is.', providerCompleted: true }],
+      (view) => {
+        if (view.waitingFor?.kind === 'human' && !retried) { retried = true; wf.handlers.get('retry')!(); return; }
+        wf.handlers.get('cancel')!();
+      });
+    expect(await softwareDevV1_30(withRepo)).toEqual({ stage: 'cancelled' });
+    const silent = views.find((view) => view.waitingFor?.kind === 'human');
+    expect(silent.waitingFor.detail).toBe(SILENT_TURN_DETAIL);
+    expect(silent.waitingFor.detail).not.toContain(GENERIC);
+    expect(silent.actions.map((a: any) => a.name)).toContain('retry');
+    // Exactly one automatic retry; the third turn is the person's Retry.
+    expect(wf.activities.runAgentTurn).toHaveBeenCalledTimes(3);
+    expect(said(views).filter((text: string) => text === SILENT_TURN_NOTE)).toHaveLength(2);
+    expect(views.at(-1).waitingFor.detail).toBe('Here it is.');
+    expect(views.at(-1).actions.map((a: any) => a.name)).not.toContain('retry');
+  });
+
+  it('keeps histories recorded before it as they were', async () => {
+    wf.absentPatches = new Set(['software-dev-silent-turn-retry-v1']);
+    const views = drive([{ output: '', providerCompleted: true }]);
+    await softwareDevV1_30(withRepo);
+    expect(wf.activities.runAgentTurn).toHaveBeenCalledTimes(1);
+    expect(views.find((view) => view.waitingFor?.kind === 'human').waitingFor.detail).toContain(GENERIC);
   });
 });
 
