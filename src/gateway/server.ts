@@ -11613,7 +11613,9 @@ export class Gateway {
       itemId: ctx.item.id, field: ctx.field as VaultFieldName | undefined, mode: ctx.mode,
       why: ctx.why != null ? String(ctx.why) : undefined,
     }));
-    return raised.requestId ? { ...base, requestId: raised.requestId } : base;
+    // Asked again although a person decided an earlier request: say why (indike-org #36).
+    const reason = [decision.reason, raised.reason].filter(Boolean).join('; ');
+    return raised.requestId ? { ...base, ...(reason ? { reason } : {}), requestId: raised.requestId } : base;
   }
 
   /** Every credential request an agent raises: a sub-task's comes through its
