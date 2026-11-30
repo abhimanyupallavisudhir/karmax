@@ -9902,8 +9902,7 @@ export class Gateway {
         const key = loginKey(resourceOrganizationId, provider, account);
         if (!(await claimLogin(store, key, loginCaller.userId, {
           exists: storedLogins(this.deps.configHomes, resourceOrganizationId).some((login) => login.key === key),
-          // Sharing even a team plan is for whoever manages the organization's accounts.
-          ...(choice ? { choice } : await loginCaller.manages() ? {} : { choice: 'personal' as const }),
+          ...(choice ? { choice } : {}),
         }))) return this.json(res, 409, { error: `Someone else is adding a login named ${account}. Use another name.` });
         const result = await this.deps.login.connect(provider, String(b.account), {
           modelProvider,

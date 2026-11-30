@@ -24,6 +24,7 @@ tavya task list
 
 - **Your plan.** "Agents at once" is how many can work at the same time; more wait in line. See [Pricing](/pricing).
 - **Model logins.** A Claude or ChatGPT subscription has usage windows. When every login is busy or out of quota, a task says so, for example **Waiting for a free Claude login** or **Waiting for Claude quota**. Add more accounts under **Settings → Agents**; tasks use the first available one.
+- **Whose login it is.** A login you add is **Personal**: it runs only your own tasks, in every organization you belong to that has no account of its own for that model. A teammate's task says **Add your own Claude account (Jane's is personal)**. Avatārs act for no person, so they need an API key or a team plan. **Team plan** shares a login with the whole organization. Claude, ChatGPT and Copilot team seats are for one person each, so share one only if your agreement allows it. API keys are always shared.
 - **Computers.** With the provider on **Any**, a full account gives way to the next, and a task waits only when all are full. Your own cloud account has its provider's limits ([Cloud computers](/docs/computers)).
 
 The project's **Queues** tab shows **Agent work**: the agents running now, then the waiting work in the order it will start, higher priority first. Drag a row to change the order. A task that says **Held for higher-priority work** has a **Run now** button.

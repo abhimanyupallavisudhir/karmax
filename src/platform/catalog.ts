@@ -318,7 +318,7 @@ export const PLATFORM_API_CATALOG = {
     'GET|POST /api/user/git-profiles', 'DELETE /api/user/git-profiles/:id',
     'POST /api/user/git-profiles/default', 'POST /api/user/git-profiles/signing-key',
     'GET|POST /api/organizations/:organizationId/accounts',
-    'POST /api/organizations/:organizationId/accounts/connect|connect/code (sign in to a subscription; connect {provider, account, modelProvider?, use?: personal|team}: whose plan it is when its sign-in does not say, default personal. A personal login runs only its own person\'s tasks, in every organization they belong to; a team plan runs this organization\'s. Adding one takes the person themselves, signed in, or credential:write; signing in again, its own person)',
+    'POST /api/organizations/:organizationId/accounts/connect|connect/code (sign in to a subscription; connect {provider, account, modelProvider?, use?: personal|team}: personal unless you say team, and always when the plan says it is for one person. A personal login runs only its own person\'s tasks, in every organization they belong to; a team plan runs this organization\'s. Adding one takes the person themselves, signed in, or credential:write; signing in again, its own person)',
     'POST /api/organizations/:organizationId/accounts/use {accountId, use: personal|team} (its own person with credential:write may share a login, never one whose plan says it is for one person; they, or anyone with credential:write, may make it personal again)',
     'PATCH|DELETE /api/organizations/:organizationId/accounts/keys/:provider/:account',
     'PATCH|DELETE /api/organizations/:organizationId/accounts/logins/:provider/:account',

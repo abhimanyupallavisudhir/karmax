@@ -127,9 +127,11 @@ describe('personal logins, as a team uses them', () => {
     expect([(await row('jane', 'jane-max')).use.mine, (await row('dev', 'dev-max')).use.mine]).toEqual([true, true]);
   });
 
-  it('a team plan is the organization’s when someone who manages its accounts adds it, and one control switches it', async () => {
+  it('a team plan is the organization’s only when someone who manages its accounts says so, and one control switches it', async () => {
     const { call, connect, row } = team;
     await connect('olivia', { account: 'company-team' });
+    expect((await row('olivia', 'company-team')).use).toMatchObject({ kind: 'personal', plan: 'team', switchable: true });
+    expect((await call('olivia', 'POST', '/accounts/use', { accountId: 'login:claude:company-team', use: 'team' })).status).toBe(200);
     expect((await row('jane', 'company-team')).use).toMatchObject({ kind: 'team', plan: 'team', name: 'Olivia', switchable: false });
     expect((await row('olivia', 'company-team')).use).toMatchObject({ kind: 'team', switchable: true });
     const set = (who: string, account: string, use: string) => call(who, 'POST', '/accounts/use', { accountId: `login:claude:${account}`, use });

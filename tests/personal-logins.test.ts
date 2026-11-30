@@ -269,7 +269,7 @@ describe('what a plan says it is', () => {
     expect(loginPlan({ provider: 'opencode', home: dir, modelProvider: 'github-copilot' })).toBeUndefined();
   });
 
-  it('a new login is its person’s from the start; the plan decides, then their answer, then "Just me"', async () => {
+  it('a new login is its person’s from the start, and only their word makes a team plan of it (each seat is one person’s)', async () => {
     const decide = async (plan: { name: string; shared: boolean } | undefined, choice?: 'personal' | 'team') => {
       const key = `login:o:claude:${Math.random()}`;
       expect(await claimLogin(store, key, 'jane', { exists: false, ...(choice ? { choice } : {}) })).toBe(true);
@@ -280,7 +280,8 @@ describe('what a plan says it is', () => {
       expect(record.signingIn).toBeUndefined();
       return record.kind;
     };
-    expect(await decide({ name: 'team', shared: true })).toBe('team');
+    expect(await decide({ name: 'team', shared: true })).toBe('personal');
+    expect(await decide({ name: 'team', shared: true }, 'team')).toBe('team');
     expect(await decide({ name: 'max', shared: false }, 'team')).toBe('personal');
     expect(await decide({ name: 'team', shared: true }, 'personal')).toBe('personal');
     expect(await decide(undefined)).toBe('personal');
@@ -305,6 +306,13 @@ describe('what a plan says it is', () => {
     await setLoginUse(store, login, 'team', 'jane');
     expect(await loginUse(store, storedLogins(configHomes, acme.id)[0]!, acme.id)).toMatchObject({ kind: 'personal', userId: 'jane' });
   });
+});
+
+it('the quota scheduler’s arrivals say whom each acts for: nobody, an Avatār’s', async () => {
+  const { acme, project } = await team();
+  await taskFor('jane', project.id);
+  await taskFor('bob', project.id, { principal: 'avatar:x' });
+  expect((await store.rootTaskArrivals(acme.id, 0)).map((arrival) => arrival.person)).toEqual(expect.arrayContaining(['jane', undefined]));
 });
 
 describe('what a teammate is told', () => {
@@ -362,7 +370,7 @@ describe('logins from before they were personal', () => {
 
   it('each becomes personal: whoever added it, else the only one who ever did, else the owner; once', async () => {
     const { acme, side } = await team();
-    const made = (organizationId: string, account: string) => fs.statSync(configHomes.ensure('claude', account, organizationId)).birthtimeMs;
+    const made = (organizationId: string, account: string) => Math.round(fs.statSync(configHomes.ensure('claude', account, organizationId)).birthtimeMs);
     // Acme: two people added logins; the audit log's request made each one's home.
     signIn(acme.id, 'janes', 'max'); signIn(acme.id, 'company', 'team');
     const at = made(acme.id, 'janes');

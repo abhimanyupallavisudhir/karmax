@@ -17,7 +17,7 @@ The computer is in the cloud, so the task goes on when you close your laptop.
 1. [Sign up](/signup). Your first organization gets $5 of free compute for 14 days, which pays for tavya's computers.
 2. Connect Claude. In the organization's **Settings → Agents**, under **Add an account**, use one of the two rows:
    - **API key**: choose **Anthropic**, name it, paste the key and press **Add**.
-   - **Subscription**: choose **Claude Code**, give the account a name, press **Connect**, and sign in with your own Claude plan.
+   - **Subscription**: choose **Claude Code**, give the account a name, press **Connect**, and sign in with your own Claude plan. It runs only your own tasks; teammates add theirs.
 
    Either way Anthropic bills the model, not tavya. If you connect nothing, tasks start on tavya's included model, paid from your compute.
 3. Create a project: press **+** next to **Projects** in the sidebar and name it. To work on GitHub repositories, connect GitHub first under **Settings → Projects**. Without it, tavya hosts the repository.

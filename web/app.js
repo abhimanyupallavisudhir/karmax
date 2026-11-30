@@ -16821,12 +16821,12 @@ function beginAsyncElementRender(element) {
 async function runLoginFlow(out, { organizationId, provider, account, modelProvider, authMethod, use, onSignedIn }) {
   const base = `/api/organizations/${encodeURIComponent(organizationId)}/accounts`;
   const show = (html, color) => { out.innerHTML = html; out.style.color = color; };
-  // A plan the login doesn't name: ask whose it is. Only theirs, unless they say otherwise.
+  // Unless the plan says it is for one person, ask whose it is. Only theirs, unless they say otherwise.
   const signedIn = (done) => {
-    const ask = done.use && !done.use.plan && done.use.kind === 'personal' && done.use.switchable;
+    const ask = done.use && done.use.kind === 'personal' && done.use.switchable;
     show(`🟢 Signed in.${ask ? ` <span class="login-use-ask">Whose plan is it?
       <button type="button" class="btn sm" data-use="personal">Just me</button>
-      <button type="button" class="btn sm ghost" data-use="team">My organization’s team plan</button></span>` : ''}`, 'var(--ok, green)');
+      <button type="button" class="btn sm ghost" data-use="team" title="${esc(TEAM_PLAN_TIP)}">My organization’s team plan</button></span>` : ''}`, 'var(--ok, green)');
     out.querySelectorAll('[data-use]').forEach((button) => button.addEventListener('click', async () => {
       try { await api(`${base}/use`, { method: 'POST', body: JSON.stringify({ accountId: done.use.key, use: button.dataset.use }) }); }
       catch (e) { return toast(e.message, true); }
@@ -17096,12 +17096,13 @@ async function renderCredentialEditor(el, scope, opts = {}) {
   saveButton?.addEventListener('click', () => { saveButton.disabled = true; save(own); });
 }
 
+const TEAM_PLAN_TIP = 'Runs everyone’s tasks in this organization, and no other’s. Claude, ChatGPT and Copilot team seats are for one person each: share one only if your agreement allows it.';
 // Whose tasks a login runs: "Personal · Jane" or "Team plan", and the one
 // control that switches it for whoever may. An API key has none.
 function loginUseHtml(use, label, editable) {
   if (!use) return '';
   const personal = `Personal${use.name ? ` · ${use.name}` : ''}`;
-  const tip = use.kind === 'team' ? 'A plan for several people: runs everyone’s tasks in this organization, and no other’s.'
+  const tip = use.kind === 'team' ? TEAM_PLAN_TIP
     : `${use.locked ? `${use.locked}. ` : ''}Runs only ${use.mine ? 'your' : `${use.name ? `${use.name}’s` : 'its owner’s'}`} own tasks${use.mine ? ', in every organization you belong to' : ''}.`;
   if (!editable || !use.switchable) return `<span class="login-use" title="${esc(tip)}">${esc(use.kind === 'team' ? 'Team plan' : personal)}</span>`;
   return `<select class="login-use" aria-label="Whose tasks ${esc(label)} runs" title="${esc(tip)}">
@@ -25686,7 +25687,7 @@ function agentAccountsCard() {
         <div class="setting-value">
           <select id="login-provider" aria-label="Subscription">${subscriptionLogins().map(([id, name]) => `<option value="${id}">${esc(name)}</option>`).join('')}</select>
           <input id="login-name" placeholder="Name, e.g. personal" aria-label="Account name" class="grow" />
-          <select id="login-use" aria-label="Whose plan it is" hidden><option value="personal">Just me</option><option value="team">My organization’s team plan</option></select>
+          <select id="login-use" aria-label="Whose plan it is" title="${esc(TEAM_PLAN_TIP)}" hidden><option value="personal">Just me</option><option value="team">My organization’s team plan</option></select>
         </div>
         <span class="setting-actions"><button class="btn sm primary" id="login-connect">Connect</button></span>
       </div>
@@ -28476,7 +28477,7 @@ function wireGlobalSettings(organizationId) {
       hydrateAccounts(organizationId);
     } catch (e) { toast(e.message, true); }
   });
-  // Claude and ChatGPT sign-ins say which plan they are; the others are asked.
+  // Claude and ChatGPT sign-ins say when a plan is for one person; the others are asked.
   const askUse = () => { const ask = $('#login-use'); if (ask) { ask.hidden = !UNNAMED_PLAN_LOGINS.has($('#login-provider').value); if (ask.hidden) ask.value = 'personal'; } };
   $('#login-provider')?.addEventListener('change', askUse);
   $('#login-connect')?.addEventListener('click', async () => {

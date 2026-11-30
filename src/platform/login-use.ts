@@ -3,8 +3,10 @@
  *
  * A plan sold to one person is **personal**: it runs only turns that act for
  * the person who signed in (`acting-person.ts`), wherever their task is. One
- * an organization buys for several people is a **team plan**: it runs that
- * organization's turns, and no other's. API keys are not logins: they are
+ * its person says is the organization's is a **team plan**: it runs that
+ * organization's turns, and no other's. Only they say so: the vendors sell
+ * even a team plan as seats for one named person each, so a login is never
+ * shared because its plan's name says team. API keys are not logins: they are
  * shared as their organization's credential policy says.
  *
  * What a login is, is kept here in the database, not in its config home,
@@ -32,8 +34,8 @@ export interface LoginUseRecord {
   at: number;
   /** `migration`: made personal when logins became so (2026-11-30). */
   source: 'sign-in' | 'set' | 'migration';
-  /** A first sign-in under way, and what the person said the plan is: the
-   * plan itself decides when it can be read (`settleLoginUse`). */
+  /** A first sign-in under way, and what the person said the plan is (a plan
+   * for one person overrules "team": `settleLoginUse`). */
   signingIn?: { choice?: LoginUseKind };
 }
 
@@ -186,14 +188,14 @@ export async function claimLogin(store: UseStore, key: string, userId: string | 
   return claimed;
 }
 
-/** A first sign-in finished: what it is, by its plan, else by what its person
- * said ("Just me" unless they said otherwise). */
+/** A first sign-in finished: personal, unless its person said it is the
+ * organization's team plan and its plan does not say it is for one person. */
 export async function settleLoginUse(store: UseStore, key: string, plan: LoginPlan | undefined): Promise<void> {
   if (!(await kvJson<LoginUseRecord>(store, loginUseKey(key)))?.signingIn) return;
   await kvUpdate<LoginUseRecord>(store, loginUseKey(key), (prev) => {
     if (!prev?.signingIn) return prev;
     const { signingIn, ...rest } = prev;
-    const kind = plan && !plan.shared || signingIn.choice === 'personal' ? 'personal' : plan?.shared ? 'team' : signingIn.choice ?? 'personal';
+    const kind = signingIn.choice === 'team' && !(plan && !plan.shared) ? 'team' : 'personal';
     return { ...rest, kind, at: Date.now() };
   });
 }
