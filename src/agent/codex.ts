@@ -721,6 +721,8 @@ export class CodexAdapter implements AgentAdapter {
     };
 
     const notificationTrace = await currentTiming();
+    // A sub-agent's thread reports its items on this same connection.
+    const bySubagent = (params: any) => !!threadId && !!params?.threadId && params.threadId !== threadId;
     client.onNotification((method, params) => {
       void notificationTrace?.markOnce('provider.first-event');
       switch (method) {
@@ -745,20 +747,20 @@ export class CodexAdapter implements AgentAdapter {
           if (params?.item?.type === 'commandExecution' && typeof params.item.command === 'string') ctx.emit(`$ ${params.item.command}`);
           {
             const activity = codexItemActivity(params?.item, 'started');
-            if (activity) ctx.emitActivity(activity);
+            if (activity) ctx.emitActivity(bySubagent(params) ? { ...activity, bySubagent: true } : activity);
           }
           break;
         case 'item/agentMessage/delta':
           // Token deltas (LT-5): publish the message's growing text; its
           // item/completed below records the message itself.
-          if (typeof params?.delta === 'string' && params.delta) {
+          if (typeof params?.delta === 'string' && params.delta && !bySubagent(params)) {
             if (streamingItem !== String(params.itemId)) { streamingItem = String(params.itemId); streamingText = ''; }
             streamingText += params.delta;
             ctx.emit(streamingText, 'assistant');
           }
           break;
         case 'item/completed':
-          if (params?.item?.type === 'agentMessage' && typeof params.item.text === 'string' && params.item.text) {
+          if (params?.item?.type === 'agentMessage' && typeof params.item.text === 'string' && params.item.text && !bySubagent(params)) {
             finalText = params.item.text;
             if (finalText !== streamingText) ctx.emit(finalText, 'assistant');
             streamingItem = undefined;
@@ -766,7 +768,7 @@ export class CodexAdapter implements AgentAdapter {
           }
           {
             const activity = codexItemActivity(params?.item, 'completed');
-            if (activity) ctx.emitActivity(activity);
+            if (activity) ctx.emitActivity(bySubagent(params) ? { ...activity, bySubagent: true } : activity);
           }
           break;
         case 'item/mcpToolCall/progress':

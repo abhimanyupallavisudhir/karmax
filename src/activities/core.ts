@@ -525,6 +525,12 @@ export interface CreateWorldArgs {
 /** Consecutive interrupted waits before admission gives up as an outage. */
 const QUEUE_RUN_INTERRUPTIONS = 5;
 
+/** The timeline item a turn's reply links to: its last, with every item it joins (src/agent/turn-answer.ts). */
+function answerActivity(last: NonNullable<Message['sourceActivity']>, ids: string[] | undefined): NonNullable<Message['sourceActivity']> {
+  if (!ids?.length) return last;
+  return { ...last, id: ids.at(-1)!, ...(ids.length > 1 ? { parts: ids } : {}) };
+}
+
 /** The queue's workflow task or run ended under this Update rather than
  * answering it: a rotation's task failed because a signal arrived meanwhile
  * (the server then aborts the Updates it carried with FAILED_PRECONDITION), or
@@ -4464,7 +4470,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             const checked = said.kind === 'message' && said.title ? withRefusedForms(said.title) : undefined;
             for (const problem of checked?.problems ?? []) refusedForms.add(problem);
             const activity = checked?.problems.length ? { ...said, title: checked.text } : said;
-            if (activity.kind === 'message' && turnId) {
+            if (activity.kind === 'message' && !activity.bySubagent && turnId) {
               finalActivity = { turnId, id: activity.id, attempt: activityAttempt };
             }
             (await record(args.taskId, 'agent.activity', {
@@ -4594,7 +4600,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           if (checked.problems.length) result = { ...result, output: checked.text };
         }
         if (refusedForms.size) await store.kvSet(`form-notice:${args.taskId}:${speaker}`, refusedFormsNotice([...refusedForms]));
-        if (result.output?.trim() && finalActivity) result.finalActivity = finalActivity;
+        if (result.output?.trim() && finalActivity) result.finalActivity = answerActivity(finalActivity, result.outputActivities);
         if (resultKey) {
           await store.kvSet(resultKey, JSON.stringify({ result, admissionId: usageAdmissionId }));
           resultCheckpointed = true;
@@ -4609,7 +4615,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         }
         await finishUsage(true);
         if (result.output?.trim() && finalActivity) {
-          result.finalActivity = finalActivity;
+          result.finalActivity = answerActivity(finalActivity, result.outputActivities);
         }
         // A resumed attempt was handed only a continuation notice, so its adapter's
         // count is not in the workflow's index space. The replaced attempt already

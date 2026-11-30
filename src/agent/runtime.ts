@@ -1,5 +1,6 @@
 import { currentTiming } from '../timing/index.js';
 import { isComputerlessWorld, runComputerlessTurn } from './computerless.js';
+import { TurnAnswer } from './turn-answer.js';
 import { AdapterTurn, AgentAdapter, PlatformToolContext, TurnInput, TurnResult } from './types.js';
 import type { Transition } from '../resolve/transitions.js';
 import { assertReviewInfoTotal, mergeReviewActions, validateReviewInfoCall } from './review-info.js';
@@ -292,6 +293,9 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
     await Promise.all([deps.onEmit?.(text, source), observed, firstText]);
   }); });
 
+  // What the turn says to people: all its closing text, not just the last segment (#1099).
+  const answer = new TurnAnswer();
+
   const ctx: PlatformToolContext = {
     taskId: deps.spendCtx?.taskId ?? input.world?.handle?.id,
     openPr() {
@@ -461,7 +465,7 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
     },
     fillPaymentCard: deps.fillPaymentCard,
     emit(text, source) { output.emit(text, source); },
-    emitActivity(activity) { output.flush(); return observe(async () => {
+    emitActivity(activity) { output.flush(); answer.observe(activity); return observe(async () => {
       const output = outputObserved();
       const firstText = activity.kind === 'message' && activity.title?.trim() ? trace?.markOnce('first.text') : undefined;
       await Promise.all([deps.onActivity?.(activity), output, firstText]);
@@ -561,13 +565,14 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
     } catch { /* the turn's outcome never depends on this probe */ }
   }
 
+  const said = answer.answer();
   return {
     session: turn.session,
     providerCompleted: true,
     providerTermination: turn.termination,
     completed,
     ...(openPrRequested ? { openPrRequested: true } : {}),
-    output: turn.output,
+    ...(said ? { output: said.text, outputActivities: said.ids } : { output: turn.output }),
     usage: turn.usage,
     delivered: turn.delivered,
     reviewInfo,
