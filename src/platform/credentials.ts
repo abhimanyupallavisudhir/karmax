@@ -83,7 +83,8 @@ export function loginKey(organizationId: string, provider: string, account: stri
  * (`elsewhere:claude`): its name, its plan and what is left of it are theirs. */
 export function shownCredential(key: string, organizationId: string): string {
   const [kind, ...rest] = key.split(':');
-  if (kind !== 'login') return key;
+  // login:<provider>:<account>, or login:<organization>:<provider>:<account>.
+  if (kind !== 'login' || rest.length < 2 || rest.length > 3) return key;
   const holder = rest.length === 2 ? 'org_personal' : rest[0];
   return holder === organizationId ? key : `elsewhere:${rest.at(-2)}`;
 }

@@ -4813,7 +4813,7 @@ function setupFixes(text, projectId, taskId) {
   if (/on the Free plan: choose a plan/.test(raw)) return [{ label: 'Choose a plan', href: plan }];
   if (/No usable \S+ credential|has no usable .* credential|^No \S+ credential\b|Every allowed credential needs attention/i.test(raw))
     return [{ label: 'Manage accounts', href: `${settings}#settings-agents` }];
-  if (PERSONAL_LOGIN_WAIT.test(raw)) return [{ label: 'Add an account', href: `${settings}#account-add`, title: PERSONAL_LOGIN_TIP }];
+  if (personalLoginWait(raw)) return [{ label: 'Add an account', href: `${settings}#account-add`, title: PERSONAL_LOGIN_TIP }];
   // Switched on for the project (a lower scope wins), whichever scope switched it off.
   if (/^Your \S+ account is switched off\b/.test(raw) && projectId)
     return [{ label: 'Turn on', href: `${projectRoute(projectId, 'settings')}#project-agents` }];
@@ -16046,7 +16046,7 @@ function presenceDetail(v) {
   const w = v.waitingFor;
   if (!w) return '';
   const raw = (['account', 'agentSlot'].includes(w.kind) || (w.kind === 'retry' && w.summary)) && typeof w.detail === 'string' ? w.detail.trim() : '';
-  if (PERSONAL_LOGIN_WAIT.test(raw)) return ''; // its label says it all
+  if (personalLoginWait(raw)) return ''; // its label says it all
   // A retry waits out an error: say it the way the task's error box does.
   const detail = raw && w.kind === 'retry' ? plainTaskError(raw).summary
     // The coordinator names a harness by its id ("No claude credential"); say it the way Settings does.
@@ -16686,7 +16686,9 @@ function accountWaitReason(w) {
 }
 
 // Only someone else's personal login would run it (src/domain/personal-logins.ts): the sentence says what to do.
-const PERSONAL_LOGIN_WAIT = /^Add (?:your own .+ account \(|an API key or a team plan: )/;
+function personalLoginWait(detail) {
+  return /^Add (?:your own .+ account \(|an API key or a team plan: )/.test(detail || '');
+}
 
 // Short status used by the task-page wait card and conversation presence. The
 // workflow's detailed diagnostic remains in durable state/history; copying it
@@ -16719,7 +16721,7 @@ function waitingText(w) {
       case 'slot': return `Waiting for a free ${who ? `${who} ` : ''}login`;
       case 'planning': return who ? `Queued for ${who}` : 'Queued';
       case 'login': return (w.detail || '').startsWith("Couldn't read") ? 'Credential policy unreadable'
-        : PERSONAL_LOGIN_WAIT.test(w.detail || '') ? w.detail
+        : personalLoginWait(w.detail) ? w.detail
         : / is switched off\b/.test(w.detail || '') ? `${who || 'Its account'} is switched off`
         : who ? `Needs ${/^[aeiou]/i.test(who) ? 'an' : 'a'} ${who} account` : 'Needs a model login';
       default: return who ? `Waiting for ${who}` : 'Waiting for a model login';
@@ -16760,7 +16762,7 @@ function conversationWaitNotice(v) {
   if (reason === 'quota' || reason === 'slot')
     return `<div class="msg system wait-notice" role="status">${esc(waitingText(w))}${fixesHtml([addLoginFix(w.provider)])}</div>`;
   if (reason === 'planning') return `<div class="msg system wait-notice" role="status">${esc(waitingText(w))}</div>`;
-  if (reason === 'login' && PERSONAL_LOGIN_WAIT.test(w.detail || ''))
+  if (reason === 'login' && personalLoginWait(w.detail))
     return `<div class="msg system wait-notice" role="status" title="${esc(PERSONAL_LOGIN_TIP)}">${esc(waitingText(w))}${fixesHtml([
       w.detail.startsWith('Add your own') ? { ...addLoginFix(w.provider), title: PERSONAL_LOGIN_TIP }
         : { label: 'Manage accounts', href: `${globalRoute('organization')}#settings-agents` }])}</div>`;

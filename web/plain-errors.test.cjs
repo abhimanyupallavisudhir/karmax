@@ -23,7 +23,7 @@ global.ACCOUNT_PROVIDER_LABELS = { claude: 'Claude' };
 for (const name of ['SUBSCRIPTION_LOGINS', 'API_KEY_PROVIDERS', 'INSTALLATION_PLACES']) eval(`${src.match(new RegExp(`const ${name} = [^\\n]*`))[0]} global.${name} = ${name};`);
 eval(`${extract('PROVIDER_BILLING', 'const')} global.PROVIDER_BILLING = PROVIDER_BILLING;`);
 global.S = {};
-for (const fn of ['permissionSentence', 'plainError', 'plainTaskError', 'toolsDidNotStart', 'storageFull', 'namedPlaces', 'setupFixes', 'setupFix', 'setupFixHtml', 'fixesHtml', 'addLoginFix', 'addAccountHref', 'providerBillingFix', 'reportErrorHtml', 'taskErrorHtml']) eval(`global.${fn} = ${extract(fn)}`);
+for (const fn of ['permissionSentence', 'plainError', 'plainTaskError', 'toolsDidNotStart', 'storageFull', 'namedPlaces', 'personalLoginWait', 'setupFixes', 'setupFix', 'setupFixHtml', 'fixesHtml', 'addLoginFix', 'addAccountHref', 'providerBillingFix', 'reportErrorHtml', 'taskErrorHtml']) eval(`global.${fn} = ${extract(fn)}`);
 
 let passed = 0;
 const eq = (actual, expected, label) => { assert.strictEqual(actual, expected, label); passed++; };
