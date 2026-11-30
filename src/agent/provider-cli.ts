@@ -9,8 +9,25 @@ const require = createRequire(import.meta.url);
  * Falling back to the command name preserves globally installed CLIs for source
  * checkouts whose dependencies have not been installed yet.
  */
-export function localProviderCli(provider: 'claude' | 'codex'): string {
+export function localProviderCli(provider: 'claude' | 'codex' | 'opencode'): string {
+  if (provider === 'opencode') return openCodeExecutable() ?? 'opencode';
   return provider === 'claude' ? claudeSdkExecutable() ?? 'claude' : packageBin('@openai/codex', 'codex') ?? 'codex';
+}
+
+/** OpenCode's native binary for this platform, the release remote worlds run
+ * (`OPENCODE_VERSION`): package.json pins `opencode-<os>-<arch>` as optional
+ * dependencies rather than `opencode-ai`, which installs two x64 builds. The
+ * host runs it only to sign in (`opencode auth login`) and to list a login's
+ * models; turns run it in their world. */
+function openCodeExecutable(): string | undefined {
+  const os = process.platform === 'win32' ? 'windows' : process.platform;
+  try {
+    const packageFile = require.resolve(`opencode-${os}-${process.arch}/package.json`);
+    const executable = path.join(path.dirname(packageFile), 'bin', process.platform === 'win32' ? 'opencode.exe' : 'opencode');
+    return fs.existsSync(executable) ? executable : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function packageBin(packageName: string, binName: string): string | undefined {

@@ -21,6 +21,26 @@ export const MODEL_PROVIDERS = [
   'deepseek',
 ] as const;
 
+/**
+ * Subscriptions a person signs in to through OpenCode (`opencode auth login`),
+ * by the model vendor OpenCode files them under (the `vendor/` of their
+ * models, the key in its auth.json). Each is the vendor's own login in the
+ * unmodified OpenCode, which the vendor supports: GitHub Copilot through
+ * GitHub's partnership with OpenCode (github.blog changelog 2026-01-16), SuperGrok and
+ * X Premium through xAI's (x.ai/news/grok-opencode, 2026-05-21). Verdicts for
+ * the rest (ChatGPT, Claude, Zen/Go, Kimi, Qwen, Google): docs/agent-providers.md.
+ * `flag`: offered only where that Early-access flag is on.
+ */
+export const OPENCODE_SUBSCRIPTIONS: Readonly<Record<string, { label: string; slug: string; method: string; flag?: string }>> = {
+  'github-copilot': { label: 'GitHub Copilot', slug: 'copilot', method: 'Login with GitHub Copilot' },
+  xai: { label: 'SuperGrok', slug: 'supergrok', method: 'SuperGrok Subscription', flag: 'supergrok-login' },
+};
+
+/** The subscription OpenCode files under `vendor`, if tavya offers one. */
+export function openCodeSubscription(vendor: string | undefined) {
+  return vendor && Object.hasOwn(OPENCODE_SUBSCRIPTIONS, vendor) ? OPENCODE_SUBSCRIPTIONS[vendor] : undefined;
+}
+
 /** Provider prefix from OpenCode's canonical `provider/model` model id. */
 export function modelProviderFromModel(model: string | undefined): string | undefined {
   const slash = model?.indexOf('/') ?? -1;
@@ -75,7 +95,7 @@ export function credentialServesProfile(
 ): boolean {
   if (profile.provider !== 'opencode') return credentialMatchesProfile(profile, credential);
   const prefix = modelProviderFromModel(profile.model);
-  const recognized = !!prefix && ((MODEL_PROVIDERS as readonly string[]).includes(prefix)
+  const recognized = !!prefix && ((MODEL_PROVIDERS as readonly string[]).includes(prefix) || !!openCodeSubscription(prefix)
     || all.some((candidate) => candidate.kind === 'key' && credentialAliases(prefix).includes(candidate.provider)));
   // An OpenCode subscription is harness-native and may carry credentials for
   // several model vendors. API keys are narrowed only when the model has a

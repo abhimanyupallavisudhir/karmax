@@ -1453,6 +1453,25 @@ describe('gateway HTTP API (real server end-to-end)', () => {
     expect(typeof login.loggedIn).toBe('boolean');
   });
 
+  it('signs in through OpenCode only to the subscriptions offered, by their own method', async () => {
+    const connect = async (body: Record<string, unknown>) => {
+      const response = await fetch(`${base}/api/accounts/connect`, { method: 'POST', headers: auth(), body: JSON.stringify({ provider: 'opencode', ...body }) });
+      return { status: response.status, body: await response.json() as any };
+    };
+    // GitHub Copilot: offered, and the method is the server's, whatever was sent.
+    const copilot = await connect({ account: 'work', modelProvider: 'github-copilot' });
+    expect(copilot.status).toBe(200);
+    expect(copilot.body.status).toBe('awaiting_oauth');
+    // A vendor OpenCode can sign in to but tavya does not offer, a foreign
+    // method label, and SuperGrok while its Early-access flag is off: refused.
+    for (const body of [{ account: 'chatgpt', modelProvider: 'openai' }, { account: 'x', modelProvider: 'github-copilot', authMethod: 'Something else' },
+      { account: 'grok', modelProvider: 'xai' }]) {
+      const refused = await connect(body);
+      expect(refused.status).toBe(400);
+      expect(refused.body.error).toMatch(/offered for GitHub Copilot and SuperGrok; add other model vendors as an API key/);
+    }
+  });
+
   it('adds a device login to the runnable pool when OAuth completes after the connect response', async () => {
     const delayedGateway = await h.startGateway({
       loginCommand: (_provider, home) => ({

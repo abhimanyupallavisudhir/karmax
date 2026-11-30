@@ -4716,7 +4716,18 @@ function toolsDidNotStart(text) {
 function storageFull(text) { return /storage quota exceeded|organization's storage is full/i.test(String(text || '')); }
 // Where a model login or key is added, with its provider already chosen
 // (Settings → Agents → Add an account; applyAddAccountHint reads `add`).
-const SUBSCRIPTION_LOGINS = new Set(['claude', 'codex']);
+// Subscriptions people sign in to: Claude Code and Codex natively, the rest
+// through OpenCode (by the vendor OpenCode files them under; the server's
+// OPENCODE_SUBSCRIPTIONS). SuperGrok waits for its Early-access flag.
+const OPENCODE_LOGINS = { 'github-copilot': 'GitHub Copilot', xai: 'SuperGrok' };
+const OPENCODE_LOGIN_FLAGS = { xai: 'supergrok-login' };
+function subscriptionLogins(organizationId = S.organizationId) {
+  const features = organizationById(organizationId)?.features || [];
+  return [['claude', 'Claude Code'], ['codex', 'Codex'],
+    ...Object.entries(OPENCODE_LOGINS).filter(([id]) => !OPENCODE_LOGIN_FLAGS[id] || features.includes(OPENCODE_LOGIN_FLAGS[id]))];
+}
+const subscriptionLoginNames = () => subscriptionLogins().map(([id, name]) => id === 'codex' ? 'ChatGPT (Codex)' : name);
+const SUBSCRIPTION_LOGINS = new Set(['claude', 'codex', 'github-copilot']);
 const API_KEY_PROVIDERS = ['anthropic', 'openai', 'google', 'xai', 'kimi', 'moonshotai', 'openrouter', 'groq', 'mistral', 'deepseek'];
 function addAccountHref(provider) {
   const add = SUBSCRIPTION_LOGINS.has(provider) || API_KEY_PROVIDERS.includes(provider) ? `?add=${encodeURIComponent(provider)}` : '';
@@ -4730,7 +4741,7 @@ function applyAddAccountHint() {
   params.delete('add');
   history.replaceState(history.state, '', `${location.pathname}${params.size ? `?${params}` : ''}${location.hash}`);
   const login = $('#login-provider'), key = $('#acct-provider');
-  if (login && SUBSCRIPTION_LOGINS.has(provider)) { login.value = provider; $('#login-name')?.focus({ preventScroll: true }); }
+  if (login && SUBSCRIPTION_LOGINS.has(provider) && login.querySelector(`option[value="${provider}"]`)) { login.value = provider; $('#login-name')?.focus({ preventScroll: true }); }
   else if (key && API_KEY_PROVIDERS.includes(provider)) { key.value = provider; $('#acct-name')?.focus({ preventScroll: true }); }
 }
 /** Another login for work that waits on, or was stopped by, a login's limit. */
@@ -10487,7 +10498,7 @@ function readinessGaps(readiness, projectId) {
         tip: `Your ${name} account is switched off for this project.` }
       : need.off === 'organization'
         ? { label: `Turn on ${name}`, href: `${settings}#settings-agents`, tip: `Your ${name} account is switched off.` }
-        : { label: `Add ${/^[aeiou]/i.test(name) ? 'an' : 'a'} ${name} account`, href: `${settings}#settings-agents`,
+        : { label: `Add ${/^[aeiou]/i.test(name) ? 'an' : 'a'} ${name} account`, href: addAccountHref(need.provider),
           tip: `No ${name} login or API key yet.` });
   }
   const compute = readiness.compute;
@@ -16004,8 +16015,8 @@ function presenceDetail(v) {
   // A retry waits out an error: say it the way the task's error box does.
   const detail = raw && w.kind === 'retry' ? plainTaskError(raw).summary
     // The coordinator names a harness by its id ("No claude credential"); say it the way Settings does.
-    : raw.replace(/^No (\w+) credential\b/, (_, id) => `No ${ACCOUNT_PROVIDER_LABELS[id] || id} account`)
-      .replace(/^Your (\w+) account is switched off\b/, (_, id) => `Your ${ACCOUNT_PROVIDER_LABELS[id] || id} account is switched off`);
+    : raw.replace(/^No ([\w-]+) credential\b/, (_, id) => `No ${ACCOUNT_PROVIDER_LABELS[id] || id} account`)
+      .replace(/^Your ([\w-]+) account is switched off\b/, (_, id) => `Your ${ACCOUNT_PROVIDER_LABELS[id] || id} account is switched off`);
   return [detail, w.earliestResetAt ? `Earliest ${fmtReset(w.earliestResetAt)}` : ''].filter(Boolean).join(' · ');
 }
 
@@ -16827,7 +16838,7 @@ async function runLoginFlow(out, { organizationId, provider, account, modelProvi
 }
 
 // Model and agent providers, by name.
-const ACCOUNT_PROVIDER_LABELS = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', kimi: 'Kimi', grok: 'Grok', anthropic: 'Anthropic',
+const ACCOUNT_PROVIDER_LABELS = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', 'github-copilot': 'GitHub Copilot', kimi: 'Kimi', grok: 'Grok', anthropic: 'Anthropic',
   openai: 'OpenAI', google: 'Google', xai: 'xAI', moonshotai: 'Moonshot AI', openrouter: 'OpenRouter', groq: 'Groq', mistral: 'Mistral', deepseek: 'DeepSeek' };
 async function renderCredentialEditor(el, scope, opts = {}) {
   if (!el) return;
@@ -25617,19 +25628,14 @@ function agentAccountsCard() {
       <div id="cred-editor-global">Loading…</div>
       <div class="section-h" id="account-add">Add an account</div>
       <div class="setting-rows ruled account-add">
-      <div class="setting-row"><span class="setting-label">Subscription ${policyTip('Sign in with a Claude, ChatGPT/Codex or Grok subscription.')}</span>
+      <div class="setting-row"><span class="setting-label">Subscription ${policyTip(`Sign in with your own ${subscriptionLoginNames().join(', ').replace(/, ([^,]*)$/, ' or $1')} subscription. Other plans can't run unattended under their terms: add that vendor's API key instead.`)}</span>
         <div class="setting-value">
-          <select id="login-provider" aria-label="Subscription"><option value="claude">Claude Code</option><option value="codex">Codex</option><option value="opencode">OpenCode</option></select>
-          <select id="login-opencode-target" hidden title="Subscription routed through OpenCode">
-            <option value="xai|xAI Grok OAuth (Headless / Remote / VPS)">SuperGrok / Grok or X Premium (device code)</option>
-            <option value="xai|xAI Grok OAuth (SuperGrok Subscription)">SuperGrok / Grok or X Premium (local browser)</option>
-          </select>
+          <select id="login-provider" aria-label="Subscription">${subscriptionLogins().map(([id, name]) => `<option value="${id}">${esc(name)}</option>`).join('')}</select>
           <input id="login-name" placeholder="Name, e.g. personal" aria-label="Account name" class="grow" />
         </div>
         <span class="setting-actions"><button class="btn sm primary" id="login-connect">Connect</button></span>
       </div>
       <div id="login-result" class="account-add-note"></div>
-      <div id="login-opencode-note" hidden class="account-add-note">Kimi and Google consumer subscriptions can’t be used here; add a Kimi or Google API key instead.</div>
       <div class="setting-row"><span class="setting-label">API key</span>
         <div class="setting-value">
           <select id="acct-provider" aria-label="Model provider" class="account-provider"><option value="" disabled selected>Provider</option>
@@ -28416,11 +28422,10 @@ function wireGlobalSettings(organizationId) {
     } catch (e) { toast(e.message, true); }
   });
   $('#login-connect')?.addEventListener('click', async () => {
-    const provider = $('#login-provider').value;
+    const choice = $('#login-provider').value;
     const account = $('#login-name').value.trim();
-    const [modelProvider, authMethod] = provider === 'opencode'
-      ? $('#login-opencode-target').value.split('|', 2)
-      : [];
+    // A subscription OpenCode signs in to runs on the OpenCode harness.
+    const [provider, modelProvider, authMethod] = OPENCODE_LOGINS[choice] ? ['opencode', choice, undefined] : [choice];
     if (!account) return toast('Name required', true);
     const btn = $('#login-connect');
     btn.disabled = true;
@@ -28429,14 +28434,7 @@ function wireGlobalSettings(organizationId) {
     btn.disabled = false;
     if (started) { $('#login-name').value = ''; refresh(); }
   });
-  const syncLoginTarget = () => {
-    const show = $('#login-provider')?.value === 'opencode';
-    if ($('#login-opencode-target')) $('#login-opencode-target').hidden = !show;
-    if ($('#login-opencode-note')) $('#login-opencode-note').hidden = !show;
-  };
-  $('#login-provider')?.addEventListener('change', syncLoginTarget);
   applyAddAccountHint();
-  syncLoginTarget();
   $('#main').querySelectorAll('[data-save]').forEach((b) =>
     b.addEventListener('click', async () => {
       const wf = b.dataset.save;

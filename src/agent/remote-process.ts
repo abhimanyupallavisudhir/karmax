@@ -23,6 +23,7 @@ import { collectStartupProbe, StartupProtocolTrace } from './startup-diagnostics
 import { AgentToolsUnavailable } from './limits.js';
 import { BRAND } from '../domain/brand.js';
 import { acpHomeEnv, isAcpProvider } from './provider-registry.js';
+import { bearerRefresh } from './opencode-logins.js';
 import { OPENCODE_PACKAGE as PINNED_OPENCODE_PACKAGE } from './acp-packages.js';
 
 // CheckpointService already excludes this injection surface. Keep it under the
@@ -881,9 +882,11 @@ export function remoteAuthProjection(provider: Provider, relative: string, conte
       delete parsed.refresh_token;
       delete parsed.refreshToken;
     } else if (provider === 'opencode' && isControlPlaneAuth(provider, relative)) {
-      // API-key and well-known entries carry no rotating secret.
-      for (const entry of Object.values<Record<string, unknown> | null>(parsed && typeof parsed === 'object' ? parsed : {})) {
-        if (!entry || typeof entry !== 'object' || entry.type !== 'oauth') continue;
+      // API-key and well-known entries carry no rotating secret; nor does an
+      // entry whose `refresh` is the bearer credential itself (GitHub Copilot:
+      // OpenCode calls Copilot with it, and nothing ever rotates it).
+      for (const [vendor, entry] of Object.entries<Record<string, unknown> | null>(parsed && typeof parsed === 'object' ? parsed : {})) {
+        if (!entry || typeof entry !== 'object' || entry.type !== 'oauth' || bearerRefresh(vendor, entry)) continue;
         entry.refresh = OPENCODE_REMOTE_REFRESH_SENTINEL;
         delete entry.refreshToken;
         delete entry.refresh_token;

@@ -9,6 +9,8 @@
  * ConfigHomeManager / env / the broker) and resolution is a pure function, so both
  * are trivially testable and safe to import anywhere.
  */
+import { openCodeSubscription } from '../agent/provider-registry.js';
+
 export type Provider = string;
 export type CredKind = 'login' | 'ambient' | 'key';
 
@@ -82,7 +84,11 @@ export function enumerateCredentials(s: CredentialSources): Credential[] {
       key,
       provider: l.provider,
       kind: 'login',
-      label: `${l.provider}:${l.account}${l.modelProvider ? ` (${l.modelProvider})` : ''}`,
+      // A subscription signed in through OpenCode is named for what the
+      // person added (copilot:work), as Claude and Codex logins are.
+      label: l.provider === 'opencode' && openCodeSubscription(l.modelProvider)
+        ? `${openCodeSubscription(l.modelProvider)!.slug}:${l.account}`
+        : `${l.provider}:${l.account}${l.modelProvider ? ` (${l.modelProvider})` : ''}`,
       configHome: l.path,
       account: l.account,
       ...(l.modelProvider ? { modelProvider: l.modelProvider } : {}),

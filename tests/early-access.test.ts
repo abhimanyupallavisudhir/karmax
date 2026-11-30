@@ -66,7 +66,10 @@ describe('early access over HTTP', async () => {
     method, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
+  // The fixture flag alone: the release's own flags are set aside meanwhile.
+  const shipped = { ...FEATURE_FLAGS };
   beforeAll(async () => {
+    for (const name of Object.keys(FEATURE_FLAGS)) delete FEATURE_FLAGS[name];
     Object.assign(FEATURE_FLAGS, { canvas: flags.canvas });
     const gateway = await Gateway.create({ store, tokens, bus: new KarmaxBus(), contributions: new ContributionRegistry(),
       overlays: new Overlays(), client: {} as any, taskQueue: 'test', staticDir: 'web', api: {} as any,
@@ -74,7 +77,7 @@ describe('early access over HTTP', async () => {
     const running = await gateway.listen(await findFreePortFrom(48_760));
     base = running.url; close = running.close;
   });
-  afterAll(async () => { delete FEATURE_FLAGS.canvas; await close?.(); await store.close(); });
+  afterAll(async () => { delete FEATURE_FLAGS.canvas; Object.assign(FEATURE_FLAGS, shipped); await close?.(); await store.close(); });
 
   it('lets the operator move a flag and an administrator opt the organization in', async () => {
     const listed = await (await request('/api/settings/feature-flags')).json();

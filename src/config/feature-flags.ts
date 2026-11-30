@@ -21,4 +21,12 @@ export interface FeatureFlag {
   stage: RolloutStage;
 }
 
-export const FEATURE_FLAGS: Record<string, FeatureFlag> = {};
+export const FEATURE_FLAGS: Record<string, FeatureFlag> = {
+  // Off until the owner rules on xAI's terms for a hosted platform that keeps
+  // and renews the sign-in (docs/agent-providers.md § Subscriptions).
+  'supergrok-login': {
+    title: 'SuperGrok sign-in',
+    description: 'Add a SuperGrok or X Premium subscription in Settings → Agents and run Grok models on it.',
+    stage: 'off',
+  },
+};

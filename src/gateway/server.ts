@@ -104,7 +104,7 @@ import { CHANGE_LIMITS, FileConflictError, ProjectFileChanges, type FileChange, 
 import { createFileShare, currentFileShare, projectFileShares, publicFileShare, publicFilesHtml, revokeFileShare, type FileShare } from './file-sharing.js';
 import { cliVersionOf, olderVersion } from '../domain/cli-version.js';
 import { ResourceTooLargeError, WorkspaceConflict, WorldNotRunningError } from '../world/resources.js';
-import { acpModels, claudeModelCatalog, claudeModels, codexModelCatalog, codexModels, opencodeModels, openCodeKeyModels, mergeModels,
+import { acpModels, claudeModelCatalog, claudeModels, codexModelCatalog, codexModels, opencodeModels, openCodeKeyModels, openCodeLoginModels, mergeModels,
   modelDiscoveryFailureReason, type ModelCatalog } from '../agent/models.js';
 import { ARTIFICIAL_ANALYSIS_KEY_ENV, ArtificialAnalysis, toBenchmarks, type ModelBenchmarks } from '../agent/model-benchmarks.js';
 import type { IdentityService } from '../auth/identity.js';
@@ -117,8 +117,8 @@ import { EXPLANATIONS_ENABLED, RESOLVE_AGENT_ENABLED } from '../config/features.
 import { hostLocal } from '../config/deployment.js';
 import { releaseRevision } from '../config/revision.js';
 import { FEATURE_FLAGS } from '../config/feature-flags.js';
-import { enabledFeatures, hasEarlyAccess, isRolloutStage, rolloutStages, setEarlyAccess, setRolloutStage } from '../platform/early-access.js';
-import { apiKeyEnv, canonicalModelProvider, credentialAliases, isAgentProvider, isLoginProvider, MODEL_PROVIDERS } from '../agent/provider-registry.js';
+import { enabledFeatures, featureEnabled, hasEarlyAccess, isRolloutStage, rolloutStages, setEarlyAccess, setRolloutStage } from '../platform/early-access.js';
+import { apiKeyEnv, canonicalModelProvider, credentialAliases, isAgentProvider, isLoginProvider, MODEL_PROVIDERS, OPENCODE_SUBSCRIPTIONS, openCodeSubscription } from '../agent/provider-registry.js';
 import { WorldRegistry } from '../world/registry.js';
 import { worldHandleForView } from '../world/resolve.js';
 import { AGENT_DIAGNOSTIC_ROLES, readAgentDiagnostics } from '../agent/home-diagnostics.js';
@@ -9830,16 +9830,17 @@ export class Gateway {
         const modelProvider = b.modelProvider === undefined ? undefined : String(b.modelProvider);
         const authMethod = b.authMethod === undefined ? undefined : String(b.authMethod);
         if (provider === 'opencode') {
-          if (!modelProvider || !/^[a-z0-9][a-z0-9._-]*$/i.test(modelProvider)) {
-            return this.json(res, 400, { error: 'OpenCode login requires a simple model-provider id' });
-          }
-          if (!authMethod || authMethod.length > 160 || /[\r\n\0]/.test(authMethod)) {
-            return this.json(res, 400, { error: 'OpenCode login requires a valid auth-method label' });
+          // Only the subscriptions tavya offers, each by its own sign-in method.
+          const subscription = openCodeSubscription(modelProvider);
+          if (!subscription || (authMethod !== undefined && authMethod !== subscription.method)
+            || (subscription.flag && !(await featureEnabled(this.deps.store, resourceOrganizationId, subscription.flag)))) {
+            return this.json(res, 400, { error: `Sign-in through OpenCode is offered for ${Object.values(OPENCODE_SUBSCRIPTIONS)
+              .map((entry) => entry.label).join(' and ')}; add other model vendors as an API key in Settings → Agents` });
           }
         }
         const result = await this.deps.login.connect(provider, String(b.account), {
           modelProvider,
-          authMethod,
+          authMethod: provider === 'opencode' ? openCodeSubscription(modelProvider)!.method : authMethod,
           force: b.force === true,
         }, resourceOrganizationId);
         // Seed the config home's MCP baseline (SPEC §7.5/§3.4): the karmax platform
@@ -10666,7 +10667,7 @@ export class Gateway {
     const keyVendors = [...new Set([...creds.filter((c) => c.kind === 'key').map((c) => canonicalModelProvider(c.provider)),
       ...(included ? ['openrouter'] : [])])].filter((vendor) => (MODEL_PROVIDERS as readonly string[]).includes(vendor));
     const [claude, codex, opencodeLogins, opencodeKeys] = await Promise.all([
-      settled('claude'), settled('codex'), settled('opencode'), openCodeKeyModels(keyVendors).catch(() => []),
+      settled('claude'), settled('codex'), openCodeLoginModels(creds), openCodeKeyModels(keyVendors).catch(() => []),
     ]);
     // tavya's included model, first: it runs on the compute credit, with no
     // login or key of the organization's own (wiki features/included-model).

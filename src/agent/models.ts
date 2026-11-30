@@ -244,7 +244,7 @@ export async function codexModels(configHome?: string, timeoutMs = 10_000): Prom
 
 /** OpenCode's documented, model-agnostic catalog (`opencode models`). */
 export async function opencodeModels(configHome?: string, timeoutMs = 10_000): Promise<AvailableModel[]> {
-  const cmd = process.env.KARMAX_OPENCODE_CMD ?? 'opencode';
+  const cmd = process.env.KARMAX_OPENCODE_CMD ?? localProviderCli('opencode');
   const env = configHome
     ? scrubbedEnv({ provider: 'opencode', configHome })
     : { ...(process.env as Record<string, string>) };
@@ -327,6 +327,24 @@ export async function openCodeKeyModels(vendors: readonly string[], options: {
       .map((model) => ({ id: `${vendor}/${model.id}`, ...(typeof model.name === 'string' ? { displayName: model.name } : {}) })));
   }
   return out;
+}
+
+/** What an organization's OpenCode logins can run. A subscription signed in
+ * through OpenCode (GitHub Copilot, SuperGrok) lists its vendor's models as
+ * `opencode models` reports them for that login (Copilot: the models the
+ * person's plan enables), else that vendor's catalog; a login without a known
+ * vendor (an old one) lists everything it reports. */
+export async function openCodeLoginModels(credentials: ReadonlyArray<{ provider: string; kind: string; configHome?: string; modelProvider?: string }>,
+  options: { fetch?: typeof fetch } = {}): Promise<AvailableModel[]> {
+  return mergeModels(await Promise.all(credentials
+    .filter((credential) => credential.provider === 'opencode' && credential.kind !== 'key')
+    .map(async (login) => {
+      const listed = await opencodeModels(login.configHome).catch(() => []);
+      const vendor = login.modelProvider;
+      if (!vendor) return listed;
+      const own = listed.filter((model) => model.id.startsWith(`${vendor}/`));
+      return own.length ? own : await openCodeKeyModels([vendor], options).catch(() => []);
+    })));
 }
 
 /** Ask an ACP harness for its negotiated model picker, scoped to one login home. */

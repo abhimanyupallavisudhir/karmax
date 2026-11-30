@@ -80,7 +80,7 @@ describe('credential enumeration', () => {
       key: 'login:opencode:grok-subscription',
       provider: 'opencode',
       modelProvider: 'xai',
-      label: 'opencode:grok-subscription (xai)',
+      label: 'supergrok:grok-subscription',
     })]);
   });
 
