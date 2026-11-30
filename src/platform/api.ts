@@ -71,7 +71,7 @@ import { resolveParamsLayers, assembleTaskInput, projectSettingsFor, globalSetti
 import { splitSharedSettings } from '../domain/shared-settings.js';
 import { coordinatorRetryMinutes, coordinatorSetting, normalizeCoordinatorSetting, coordinatorRolePrompt, rolePromptMarkerFor,
   readRolePromptMarker, ROLE_PROMPT_PARAM, type RolePromptMarker } from '../domain/coordinator.js';
-import { REPOSITORY_BRANCHES_RESOLVED_PARAM, applyRepoBranches, normalizeRepoBranches, repositoryBranchDefaults } from './branch-defaults.js';
+import { REPOSITORY_BRANCHES_RESOLVED_PARAM, TARGET_CHOSEN_PARAM, applyRepoBranches, normalizeRepoBranches, planRepositoryBranches, repoBranchesFor, repositoryBranchDefaults, targetChosen } from './branch-defaults.js';
 import { withTimeout } from '../util/timeout.js';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -109,7 +109,8 @@ import { pullRequestHandle } from '../world/pr-view.js';
 import { repositoryBrokerCredentials } from '../world/hosted-git.js';
 import { brokerImportTaskBranch, brokerPublishBranch, brokerRefreshUpstream, describePublishFailures, type GitBrokerAuth } from '../world/git-broker.js';
 import { sameRepository } from '../world/repository-identity.js';
-import { forkLandingBranch, forkWorldSource, type ForkWorldSource } from '../world/fork.js';
+import { remoteName } from '../domain/world-location.js';
+import { forkLandingBranch, forkSourceLanding, forkWorldSource, type ForkWorldSource } from '../world/fork.js';
 import { enrollWorldRepositories } from '../world/repository-enrollment.js';
 import { ensureTaskBranchAncestry } from '../world/task-branch.js';
 import type { WorldAccessService } from '../world/access.js';
@@ -1412,6 +1413,52 @@ export class KarmaxApi {
   }
 
   /**
+   * Refuse, before a task starts, a target someone chose that a repository it
+   * applies to lacks, naming the repository and the branches it has, instead
+   * of failing in Setup. Each repository's branches resolve as provisioning
+   * resolves them (planRepositoryBranches). Only chosen targets that differ
+   * from where the repository starts and from its default branch are read
+   * from its remote; an inherited target needs no check (a repository without
+   * it lands on its own default), and a repository whose branches cannot be
+   * read now is left to Setup.
+   */
+  private async assertTargetsExist(project: Project, resolved: ValueMap, forkWorld: unknown): Promise<void> {
+    const repositories = effectiveRepos(resolved, project.config);
+    const files = this.deps.projectFiles;
+    if (!repositories.length || !files) return;
+    const base = typeof resolved.base === 'string' ? resolved.base : undefined;
+    const common = { base, target: typeof resolved.target === 'string' ? resolved.target : undefined,
+      targetChosen: resolved[TARGET_CHOSEN_PARAM] === true, resolved: true };
+    const fork = forkWorld as ForkWorldSource | undefined;
+    const startsFromSource = fork && fork.base === base ? fork : undefined;
+    const own = normalizeRepoBranches(resolved.repoBranches);
+    const linked = await this.deps.store.listProjectRepositories(project.id);
+    const checks = repositories.flatMap((source) => {
+      const attached = linked.find((candidate) => sameRepository(candidate.repository.sshUrl, source));
+      const saved = startsFromSource?.repos.find((repo) => sameRepository(repo.source, source));
+      const plan = planRepositoryBranches({ common, own: repoBranchesFor(own, [source]),
+        ...(attached ? { attachment: { baseBranch: attached.baseBranch, targetBranch: attached.targetBranch,
+          defaultBranch: attached.repository.defaultBranch } } : {}),
+        ...(saved ? { fork: { base: saved.base, target: saved.target } } : {}) });
+      const repoBase = plan?.base ?? base;
+      const target = plan?.target ?? common.target ?? repoBase;
+      const inherited = plan?.targetInherited ?? !common.targetChosen;
+      // The same missing name as the base moves with it to the repository's default.
+      if (inherited || !target || target === repoBase || target === attached?.repository.defaultBranch) return [];
+      return [{ source, target, name: remoteName(source) }];
+    });
+    const missing = (await Promise.all(checks.map(async (check) => {
+      const branches = await files.remoteBranches(project.id, check.source).catch(() => undefined);
+      return branches && !branches.includes(check.target) ? { ...check, branches } : undefined;
+    }))).filter((check) => check !== undefined);
+    if (!missing.length) return;
+    throw new ValidationError(missing.map(({ name, target, branches }) =>
+      `${name} has no branch "${target}" (it has ${branches.length ? branches.slice(0, 8).map((branch) => `"${branch}"`).join(', ')
+        + (branches.length > 8 ? ', …' : '') : 'none'})`).join('; ')
+      + `. Choose a target ${missing.length > 1 ? 'they have' : 'it has'}, or set ${missing.length > 1 ? 'their own' : 'its own'} under Different branches per repo.`);
+  }
+
+  /**
    * What a fork acting for `avatar` stores: what it asks for — by default all
    * of it — of the Avatār's authorization and vault credentials, granted from
    * the Avatār's package instead of by whoever makes the fork. Asking for more
@@ -1880,6 +1927,7 @@ export class KarmaxApi {
     // Validate any repository selection after resolution so this sees the exact
     // effective list the world will. An empty list is a supported zero-repo run.
     if (!args.draft) (await this.assertRepositoriesValid(manifest, project, resolved));
+    if (!args.draft) (await this.assertTargetsExist(project, resolved, taskOverrides._forkWorld));
 
     const title = args.title?.trim() || derivedTaskTitle({ ...resolved, coordinator: taskOverrides.coordinator });
     const rolePrompt = coordinatorRoleMarker(taskOverrides, String(taskOverrides.prompt ?? resolved.prompt ?? ''));
@@ -1928,6 +1976,7 @@ export class KarmaxApi {
           ...(!args.draft && typeof resolved.target === 'string' && resolved.target ? { target: resolved.target } : {}),
           ...(!args.draft && resolved.repoBranches ? { repoBranches: resolved.repoBranches } : {}),
           [REPOSITORY_BRANCHES_RESOLVED_PARAM]: true,
+          [TARGET_CHOSEN_PARAM]: resolved[TARGET_CHOSEN_PARAM] === true,
           profiles: args.profiles,
           draft: !!args.draft,
           _authorization: { ...authorization, profileAttenuated, principal: mainAvatar ? avatarPrincipal(mainAvatar.id) : caller.principal, credentialPolicies,
@@ -2233,14 +2282,23 @@ export class KarmaxApi {
     const explicitBase = firstSet('base');
     const explicitTarget = firstSet('target');
     const repo0 = effectiveRepos(resolved, project.config)[0];
-    if (repo0 && (!explicitBase || !explicitTarget)) {
-      const branches = await repositoryBranchDefaults(this.deps.store, project, repo0);
-      if (branches) {
-        if (!explicitBase) resolved.base = branches.base;
-        if (!explicitTarget) resolved.target = branches.target;
+    const own = typeof taskOverrides.target === 'string' && taskOverrides.target.trim() ? taskOverrides.target.trim() : undefined;
+    const inheritedTarget = layers.slice(1).map((l) => l?.target).find((v) => typeof v === 'string' && v !== '') as string | undefined;
+    let repoDefaults: Awaited<ReturnType<typeof repositoryBranchDefaults>>;
+    if (repo0 && (!explicitBase || !explicitTarget || (own && !inheritedTarget))) {
+      repoDefaults = await repositoryBranchDefaults(this.deps.store, project, repo0);
+      if (repoDefaults) {
+        if (!explicitBase) resolved.base = repoDefaults.base;
+        if (!explicitTarget) resolved.target = repoDefaults.target;
       }
     }
     applyRepoBranches(resolved, layers, effectiveRepos(resolved, project.config));
+    // Whether the common target is this task's own choice, applied to every
+    // repository that has no target of its own, or a name it merely inherits.
+    // A per-repository map that sets the common pair from its first entry
+    // replaces it with that repository's own choice.
+    resolved[TARGET_CHOSEN_PARAM] = resolved.target === own
+      && targetChosen(own, inheritedTarget ?? repoDefaults?.target, forkSourceLanding(taskOverrides._forkWorld as ForkWorldSource | undefined));
     return resolved;
   }
 
@@ -2478,6 +2536,7 @@ export class KarmaxApi {
       ...(typeof resolved.target === 'string' && resolved.target ? { target: resolved.target } : {}),
       ...(resolved.repoBranches ? { repoBranches: resolved.repoBranches } : {}),
       [REPOSITORY_BRANCHES_RESOLVED_PARAM]: true,
+      [TARGET_CHOSEN_PARAM]: resolved[TARGET_CHOSEN_PARAM] === true,
     }));
     // The confirmer belongs to the logical task, not an attempt. Snapshotting it
     // once prevents attempts queued days apart from inheriting different reviewers.
@@ -2487,6 +2546,8 @@ export class KarmaxApi {
     (await this.assertHumanRoutes(task, manifest, resolved));
     // Same guard as createTask, on the resolved effective repos, before we clear the draft.
     (await this.assertRepositoriesValid(manifest, project, resolved));
+    // A person's (or agent's) start, never a replacement or recovery of one already running.
+    if (caller && !task.parentTaskId) (await this.assertTargetsExist(project, resolved, task.params._forkWorld));
     const input = assembleTaskInput(manifest, resolved, {
       taskId: task.id,
       projectId: task.projectId,

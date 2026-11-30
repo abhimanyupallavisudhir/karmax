@@ -1,6 +1,6 @@
 import { parseHostedUrl } from '../domain/hosted-repository.js';
 import { concurrentMap } from '../util/concurrent-map.js';
-import { missingBaseAdjustment } from './branch-fallback.js';
+import { missingBaseAdjustment, missingTargetAdjustment } from './branch-fallback.js';
 import { remoteName, worldCheckoutNames } from '../domain/world-location.js';
 
 export { remoteName };
@@ -136,6 +136,8 @@ export async function provisionGitRepos(target: ProvisionTarget, spec: WorldSpec
     const branchPolicy = recorded ?? spec.repositoryBranches?.[source];
     let base = branchPolicy?.base ?? spec.base;
     let targetBranch = branchPolicy?.target ?? spec.target;
+    // A target nobody chose gives way to the repository's own default.
+    const targetInherited = (spec.repositoryBranches?.[source]?.targetInherited ?? spec.targetInherited) === true;
     const repoRoot = multi ? path.posix.join(root, names[index]!) : root;
     const key = spec.gitCredentials?.httpsTokens?.[source] ? undefined : spec.gitCredentials?.repositories?.[source];
     const token = spec.gitCredentials?.httpsTokens?.[source];
@@ -155,10 +157,17 @@ export async function provisionGitRepos(target: ProvisionTarget, spec: WorldSpec
     const remoteRefExists = refCheck.code === 0;
     if (repoSpec.branch && !remoteRefExists) throw new Error(`repository "${source}" has no remote branch "${repoSpec.branch}" to review`);
     let branchAdjustment;
+    let targetFellBack = false;
     const empty = !repoSpec.branch && !remoteRefExists
       && !(await runOrThrow(target, `git -C ${quote(repoRoot)} for-each-ref --count=1 refs/remotes/origin`)).stdout.trim();
     if (empty) {
-      if (targetBranch && targetBranch !== base)
+      if (targetBranch && targetBranch !== base && targetInherited) {
+        const fallback = missingTargetAdjustment(names[index]!, base, targetBranch, base);
+        branchAdjustment = fallback.adjustment;
+        targetBranch = base;
+        targetFellBack = true;
+        warnings.push(fallback.warning);
+      } else if (targetBranch && targetBranch !== base)
         throw new Error(`repository "${source}": target branch "${targetBranch}" does not exist; choose an existing target before starting the task`);
       await startEmptyRepository(target, repoRoot, base);
       warnings.push(`repo "${names[index]}": the repository was empty, so the task starts from an empty first commit on "${base}", published with its first push`);
@@ -175,14 +184,24 @@ export async function provisionGitRepos(target: ProvisionTarget, spec: WorldSpec
     }
     if (!repoSpec.branch && targetBranch && targetBranch !== base) {
       const check = await target.run(`git -C ${quote(repoRoot)} show-ref --verify --quiet ${quote(`refs/remotes/origin/${targetBranch}`)}`, 120_000);
-      if (check.code !== 0) throw new Error(`repository "${source}": target branch "${targetBranch}" does not exist; choose an existing target before starting the task`);
+      if (check.code !== 0 && !targetInherited) throw new Error(`repository "${source}": target branch "${targetBranch}" does not exist; choose an existing target before starting the task`);
+      if (check.code !== 0) {
+        const head = await runOrThrow(target, `git -C ${quote(repoRoot)} symbolic-ref refs/remotes/origin/HEAD`);
+        const prefix = 'refs/remotes/origin/';
+        if (!head.stdout.trim().startsWith(prefix)) throw new Error(`repository "${source}" has no named remote default branch`);
+        const fallback = missingTargetAdjustment(names[index]!, base, targetBranch, head.stdout.trim().slice(prefix.length), branchAdjustment);
+        branchAdjustment = fallback.adjustment;
+        targetBranch = branchAdjustment.target;
+        targetFellBack = true;
+        warnings.push(fallback.warning);
+      }
     }
     const resolved = await target.run(`git -C ${quote(repoRoot)} rev-parse ${quote(remoteRef)}`, 120_000);
     const baseSha = resolved.stdout.trim();
     if (!/^[0-9a-f]{40,64}$/i.test(baseSha)) throw new Error(`repository "${source}" has no resolvable base commit`);
     await configureRepo(target, repoRoot, repoSpec, branch, true, true, base);
     return { name: names[index]!, repo: source, root: repoRoot, branch, base,
-      ...(targetBranch ? { target: targetBranch } : {}), targetPinned: Boolean(branchPolicy?.target || (branchAdjustment && index > 0)), baseSha,
+      ...(targetBranch ? { target: targetBranch } : {}), targetPinned: Boolean(branchPolicy?.target || targetFellBack || (branchAdjustment && index > 0)), baseSha,
       ...(branchAdjustment ? { branchAdjustment } : {}),
       ...(localPath ? { localPath } : {}), ...(sourceAuthority === 'origin' ? { sourceAuthority } : {}) };
   });

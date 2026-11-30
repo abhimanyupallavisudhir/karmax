@@ -177,10 +177,16 @@ export interface WorldSpec {
     /** Where `tavya:` URLs point from the world: `<public URL>/git/` (world/hosted-git.ts). */
     hostedGitBase?: string;
   };
-  /** Per-repository branch policy: a task's per-repository branches, or a
-   * first-class repository attachment's. Keys are the exact sources in `repos`;
-   * without a target the repository follows the task's (unpinned). */
-  repositoryBranches?: Record<string, { base: string; target?: string }>;
+  /** Per-repository branch policy: a task's per-repository branches, a
+   * first-class repository attachment's, or a forked task's checkout. Keys are
+   * the exact sources in `repos`; without a target the repository follows the
+   * task's (unpinned). `targetInherited` overrides the world's own flag. */
+  repositoryBranches?: Record<string, { base: string; target?: string; targetInherited?: boolean }>;
+  /** Nobody chose `target` for this task (an inherited default): a repository
+   * without that branch lands on its own default branch, with a warning,
+   * instead of Setup refusing it. A chosen target that is missing is refused
+   * (and caught before the task starts: KarmaxApi.assertTargetsExist). */
+  targetInherited?: boolean;
   /** Per-source authority selected by the trusted create-world activity. A PR
    * checkout forks from and later publishes through origin; local-only and
    * none/push checkouts retain the configured project repository. */

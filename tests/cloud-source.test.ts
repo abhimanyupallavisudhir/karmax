@@ -123,7 +123,7 @@ describe('cloud repository source resolution', () => {
       // The catalog's default branch is a fallback, not a hidden override of
       // the task/project branch that the workflow already resolved.
       expect(received.repositoryBranches['git@github.com:acme/app.git']).toBeUndefined();
-      expect(received.repositoryBranches[wikiUrl]).toEqual({ base: 'main', target: 'main' });
+      expect(received.repositoryBranches[wikiUrl]).toEqual({ base: 'main', target: 'main', targetInherited: false });
       expect(tokenRequests).toEqual([appRepository.id, wiki.id]);
       expect(handle.repos?.find((repo) => repo.name === 'app')?.localPath).toBe(app);
 
@@ -134,7 +134,7 @@ describe('cloud repository source resolution', () => {
         workflow: 'software-dev', workflowVersion: '1.0.0', params: { prompt: 'work' } }));
       await core.createWorld({ taskId: legacy.id, repos: [app], base: 'main', target: 'main', kind: 'fake-cloud' });
       expect(received.repositoryBranches['git@github.com:acme/app.git'])
-        .toEqual({ base: 'master', target: 'master' });
+        .toEqual({ base: 'master', target: 'master', targetInherited: false });
 
       // A deliberately configured per-repository policy is stronger than the
       // common task/project policy.
@@ -142,7 +142,7 @@ describe('cloud repository source resolution', () => {
         baseBranch: 'trunk', targetBranch: 'production' }));
       await core.createWorld({ taskId: task.id, repos: [app], base: 'dev', target: 'dev', kind: 'fake-cloud' });
       expect(received.repositoryBranches['git@github.com:acme/app.git'])
-        .toEqual({ base: 'trunk', target: 'production' });
+        .toEqual({ base: 'trunk', target: 'production', targetInherited: false });
 
       // A child stacks on the parent's task branch in every repository. The
       // top-level per-repository policy must not detach this checkout back onto
@@ -153,7 +153,7 @@ describe('cloud repository source resolution', () => {
       await core.createWorld({ taskId: child.id, repos: [app],
         base: `tavya/${task.id}`, target: `tavya/${task.id}`, kind: 'fake-cloud' });
       expect(received.repositoryBranches['git@github.com:acme/app.git'])
-        .toEqual({ base: `tavya/${task.id}`, target: `tavya/${task.id}` });
+        .toEqual({ base: `tavya/${task.id}`, target: `tavya/${task.id}`, targetInherited: false });
     } finally {
       (await store.close());
     }

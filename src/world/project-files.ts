@@ -454,18 +454,26 @@ export class ProjectFiles {
   async branches(projectId: string): Promise<Array<{ name: string; role: 'development' | 'project-wiki'; default: string; branches: string[] }>> {
     const layout = await this.projectLayout(projectId, {});
     return Promise.all(layout.checkouts.map(async (checkout) => {
-      const credential = await this.deps.gitCredential(projectId, checkout.sshUrl);
-      const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-files-'));
       try {
-        const { env } = materializeGitCredential(scratch, credential);
-        const listed = await git(scratch, ['ls-remote', '--heads', checkout.sshUrl], { env, timeoutMs: 60_000 });
-        if (listed.code !== 0) throw new Error(firstLine(listed.stderr || listed.stdout));
-        const branches = listed.stdout.split('\n').map((line) => line.split('\trefs/heads/')[1]).filter((name): name is string => Boolean(name)).sort();
-        return { name: checkout.name, role: checkout.role, default: checkout.branch, branches };
+        return { name: checkout.name, role: checkout.role, default: checkout.branch,
+          branches: await this.remoteBranches(projectId, checkout.sshUrl) };
       } catch (error) {
         throw new Error(`Couldn’t list the branches of ${checkout.name}: ${firstLine(error)}`);
-      } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+      }
     }));
+  }
+
+  /** The branches a project repository has on its remote, sorted, read with
+   * the project's own credential for it. */
+  async remoteBranches(projectId: string, sshUrl: string): Promise<string[]> {
+    const credential = await this.deps.gitCredential(projectId, sshUrl);
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-files-'));
+    try {
+      const { env } = materializeGitCredential(scratch, credential);
+      const listed = await git(scratch, ['ls-remote', '--heads', sshUrl], { env, timeoutMs: 60_000 });
+      if (listed.code !== 0) throw new Error(firstLine(listed.stderr || listed.stdout));
+      return listed.stdout.split('\n').map((line) => line.split('\trefs/heads/')[1]).filter((name): name is string => Boolean(name)).sort();
+    } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
   }
 
   /** Write one checkout of a task's saved world (the wiki's, by role) into
