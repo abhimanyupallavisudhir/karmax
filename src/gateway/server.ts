@@ -6796,6 +6796,11 @@ export class Gateway {
         }
       }
       const editMatch = p.match(/^\/api\/tasks\/([^/]+)\/params$/);
+      // Its form as stored — the only read of a task that has not started.
+      if (editMatch && method === 'GET') {
+        try { return this.json(res, 200, await api.taskParams(token, editMatch[1]!)); }
+        catch (e) { return this.fail(res, e, req); }
+      }
       if (editMatch && method === 'PATCH') {
         const b = await this.body(req);
         const id = editMatch[1]!;
@@ -6828,7 +6833,9 @@ export class Gateway {
             const updated = await api.updateArmedParams(token, id, b.params ?? {}, { replace: b.replace === true, keepArmed: b.keepArmed !== false, ...attenuation });
             return this.json(res, 200, updated);
           } catch (e) {
-            return this.json(res, grantRefusal(e).code ? 403 : 400, { error: e instanceof Error ? e.message : String(e), ...grantRefusal(e) });
+            // An error that names its status keeps it (a refused disarm is a 409,
+            // a started task a 409, a missing one a 404); a grant's refusal is a 403.
+            return this.json(res, errorStatus(e, grantRefusal(e).code ? 403 : 400), { error: e instanceof Error ? e.message : String(e), ...grantRefusal(e) });
           }
         }
         // Once queued, params are frozen except the ones the workflow declares
@@ -7479,7 +7486,9 @@ export class Gateway {
       // ── review actions (SPEC §5.5): click-to-verify affordances ──
       // Start a "run" action (or resolve an "open" one). The command is looked up
       // from the task's stored review info by index — the client only sends the
-      // index, so it can never inject an arbitrary command.
+      // index, so it can never inject an arbitrary command. A file is opened by
+      // its target (which must be an attached one): attaching again may have
+      // moved it from the index an older page knows.
       const raStartMatch = p.match(/^\/api\/tasks\/([^/]+)\/review-action$/);
       if (raStartMatch && method === 'POST') {
         const taskId = raStartMatch[1]!;
@@ -7492,7 +7501,10 @@ export class Gateway {
         const record = await store.getTask(taskId);
         const stored = record?.lastView;
         const shown = stored && (await store.withPendingReviewInfoAsync(taskId, stored));
-        const opensFile = shown?.reviewInfo?.actions?.[Number(b.index)]?.kind === 'open';
+        const target = typeof b.target === 'string' ? b.target : undefined;
+        const requested = (from: typeof stored) => target === undefined ? from?.reviewInfo?.actions?.[Number(b.index)]
+          : from?.reviewInfo?.actions?.find((a) => a.kind === 'open' && a.target === target);
+        const opensFile = requested(shown)?.kind === 'open';
         // Skipping the query must not skip what it checks: reading the task.
         if (opensFile) {
           const readable = await this.deps.tokens.check(token, 'task:read', { projectId: record!.projectId, taskId });
@@ -7500,8 +7512,8 @@ export class Gateway {
         }
         const view = opensFile ? shown
           : (await api.getTaskView(token, taskId, { live: true }).catch(liveViewUnavailable)) ?? stored;
-        const action = view?.reviewInfo?.actions?.[Number(b.index)];
-        if (!action) return this.json(res, 404, { error: 'no such review action' });
+        const action = requested(view);
+        if (!action) return this.json(res, 404, { error: target === undefined ? 'no such review action' : 'This file is no longer attached' });
         const task = record;
         if (action.kind === 'payment') {
           const request = action.requestId ? (await store.getPaymentSpendRequest(action.requestId)) : undefined;
@@ -7560,7 +7572,7 @@ export class Gateway {
             : `/api/artifact-content/${await this.artifactUrls.mint({ taskId, path: target,
               ...(saved ? { artifact: saved.id } : {}) })}/${encodeURIComponent(name)}`;
           return this.json(res, 200, { kind: 'open', url: signed, external: false, name, mediaType,
-            ...(saved ? { bytes: saved.bytes } : {}) });
+            ...(saved ? { bytes: saved.bytes, artifact: saved.id } : {}) });
         }
         // kind: 'run'
         if (!action.command) return this.json(res, 400, { error: 'run action has no command' });

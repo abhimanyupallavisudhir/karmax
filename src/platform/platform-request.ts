@@ -337,6 +337,12 @@ export function compactTaskView<T extends Record<string, unknown> | undefined>(v
   } as unknown as T;
 }
 
+/** get_task's word on a task that has not started (pramana#137: it answered
+ * `null`, and the agent asked its person to paste into the task's prompt). */
+export const UNSTARTED_TASK_READ = 'A task that has not started (a draft, one armed and waiting for its trigger, a series) has no view yet: '
+  + 'you get its stored form instead — {state, params: {prompt, triggers, …}, edit} — as GET /api/tasks/<id>/params answers for any task. '
+  + 'Change it with platform_request PATCH /api/tasks/<id>/params {"params": {"prompt": "…"}}: only the fields you send change, and an armed task or series stays armed.';
+
 /** What an agent's get_task returns: the compact view, or the fields it named. */
 export function agentTaskView(view: unknown, fields?: unknown): string {
   const wanted = Array.isArray(fields) ? fields.map(String).filter(Boolean)

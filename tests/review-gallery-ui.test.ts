@@ -46,7 +46,7 @@ describe('Review gallery', () => {
     await ui.close();
   });
 
-  it('steps through every file in the viewer with the arrows, reusing the thumbnails’ URLs', async () => {
+  it('steps through every file in the viewer with the arrows, asking for each as it opens', async () => {
     const { ui, resolves } = await review();
     await expect.poll(() => ui.page.locator('.review-tile img').count()).toBe(2);
     await ui.page.getByRole('button', { name: 'Header' }).click();
@@ -66,7 +66,8 @@ describe('Review gallery', () => {
     await ui.page.keyboard.press('ArrowLeft');
     await expect.poll(() => viewer.locator('h2').innerText()).toBe('footer.png');
     expect(await ui.page.locator('dialog.artifact-reader').count()).toBe(1);
-    expect(resolves().sort()).toEqual([0, 2, 3]); // each file resolved once
+    // Two thumbnails, then each file shown (0, 2, 3, 0, 3): what it shows is asked, never assumed.
+    expect(resolves()).toEqual([0, 3, 0, 2, 3, 0, 3]);
     await ui.page.keyboard.press('Escape');
     await expect.poll(() => viewer.count()).toBe(0);
     expect(ui.errors).toEqual([]);

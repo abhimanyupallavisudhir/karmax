@@ -8,7 +8,7 @@ import { URGENCY_LEVELS, type AgentSpec, type AuthorizationSelection, type Provi
 import {
   AGENT_ROLE_NAMES, PLATFORM_REQUEST_BODY_SCHEMA, PLATFORM_REQUEST_EXCLUDED_PATHS,
   PRIORITY_NAMES, compactSearch, compactOrganizationSearch, compactTags, normalizePlatformPath, normalizeRequestBody,
-  platformRequestPathError, FIELDS_PARAMETER, agentPlatformResponse, agentTaskView, CREATE_TASK_GRANTS, REQUEST_FOR_TASK, PERMISSION_ROUTING, WITHDRAW_PERMISSION_REQUEST, QUEUE_TASK_DESCRIPTION, queuedTaskReply,
+  platformRequestPathError, FIELDS_PARAMETER, UNSTARTED_TASK_READ, agentPlatformResponse, agentTaskView, CREATE_TASK_GRANTS, REQUEST_FOR_TASK, PERMISSION_ROUTING, WITHDRAW_PERMISSION_REQUEST, QUEUE_TASK_DESCRIPTION, queuedTaskReply,
   type CompactTask,
 } from './platform-request.js';
 import os from 'node:os';
@@ -65,6 +65,8 @@ export interface PlatformOps {
   /** A task's to-do list routes (wiki features/task-todos), as `update_todo` uses them. */
   todoRequest(method: string, path: string, body?: unknown): Promise<unknown>;
   getTask(taskId: string): Promise<unknown>;
+  /** A task's stored form (GET /api/tasks/:id/params): the read of one that has not started. */
+  getTaskParams(taskId: string): Promise<unknown>;
   queueTask(taskId: string): Promise<{ id?: string; num?: number; parentTaskId?: string; params?: Record<string, unknown> }>;
   listTasks(projectId: string): Promise<{ id: string; title: string; workflow: string }[]>;
   searchTasks(projectId: string, query: string): Promise<{ total: number; tasks: CompactTask[] }>;
@@ -155,6 +157,7 @@ export function apiOps(api: KarmaxApi, getToken: () => string): PlatformOps {
       return { removed: triggerId };
     },
     getTask: (id) => api.getTaskView(getToken(), id) as Promise<unknown>,
+    getTaskParams: (id) => api.taskParams(getToken(), id),
     queueTask: (id) => api.queueTask(getToken(), id),
     listTasks: async (pid) => (await api.listTaskSummaries(getToken(), pid)).map((t) => ({ id: t.id, title: t.title, workflow: t.workflow })),
     searchTasks: async (pid, query) => {
@@ -263,6 +266,7 @@ export function httpOps(baseUrl: string, token: string | (() => Promise<string |
       return { removed: triggerId };
     },
     getTask: (id) => req(`/api/tasks/${id}`),
+    getTaskParams: (id) => req(`/api/tasks/${encodeURIComponent(id)}/params`),
     queueTask: (id) => req(`/api/tasks/${id}/queue`, { method: 'POST', body: '{}' }) as Promise<{ id?: string }>,
     listTasks: (pid) => req(`/api/projects/${pid}/tasks`) as Promise<{ id: string; title: string; workflow: string }[]>,
     searchTasks: async (pid, query) => {
@@ -997,9 +1001,12 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
       return agentPlatformResponse(await ops.platformRequest(a.method, a.path, normalizeRequestBody(a.body)), a.fields);
     }),
   );
-  server.registerTool('get_task', { description: "Get a task's current view-model, without its conversation (its message count and last message instead). Pass fields to get only those (dotted paths; [\"messages\"] for the conversation).",
+  server.registerTool('get_task', { description: "Get a task's current view-model, without its conversation (its message count and last message instead). Pass fields to get only those (dotted paths; [\"messages\"] for the conversation). " + UNSTARTED_TASK_READ,
     inputSchema: { taskId: z.string(), fields: z.array(z.string()).optional().describe(FIELDS_PARAMETER.description) } },
-  async (a) => wrap(async () => agentTaskView(await ops.getTask(a.taskId), a.fields)));
+  async (a) => wrap(async () => {
+    const view = await ops.getTask(a.taskId);
+    return view ? agentTaskView(view, a.fields) : agentPlatformResponse(await ops.getTaskParams(a.taskId), a.fields);
+  }));
   // Kept for compatibility, but strictly dominated by search_tasks (which returns
   // status/stage/priority/tags and accepts a query). Point callers there.
   server.registerTool('list_tasks', { description: 'List every task in a project as bare {id, title, workflow}. Prefer search_tasks — it takes a query, and its result carries num/status/stage/priority/tags. Pass an empty query for the same "everything" listing.', inputSchema: { projectId: z.string() } }, async (a) => wrap(() => ops.listTasks(a.projectId)));

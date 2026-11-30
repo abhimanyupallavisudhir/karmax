@@ -17,6 +17,7 @@ import {
   forcesRepeatable,
   cloneParamsWithoutTriggers,
   hasActiveTriggers,
+  isSeries,
 } from '../src/domain/triggers.js';
 
 // ─── Pure: cron ──────────────────────────────────────────────────────────────
@@ -867,8 +868,11 @@ describe('TriggerScheduler (dispatcher)', () => {
     expect(await listed()).toEqual([]); // archived with its series
 
     await store.patchTaskParams(series.id, { archived: false });
-    // Un-ticking Repeatable and saving makes it a draft; its run must not vanish.
-    await api.updateArmedParams(token, series.id, { prompt: 'p' }, { replace: true, keepArmed: true });
+    // Un-ticking Repeatable is refused unless it returns to a draft on purpose (Return to draft).
+    await expect(api.updateArmedParams(token, series.id, { prompt: 'p' }, { replace: true, keepArmed: true })).rejects.toThrow(/stop being a series/);
+    expect(isSeries((await store.getTask(series.id))!.params)).toBe(true);
+    // Made a draft, its run must not vanish.
+    await api.updateArmedParams(token, series.id, { prompt: 'p' }, { replace: true, keepArmed: false });
     expect((await store.getTask(series.id))!.params.draft).toBe(true);
     expect((await listed()).sort()).toEqual([series.id, run!.id].sort());
   });
