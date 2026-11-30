@@ -112,6 +112,8 @@ it('a Review image opens one viewer however often the page re-rendered, and Esca
     await page.evaluate(RECORD_VIEWER_SIZES);
     const open = async () => {
       await page.evaluate(() => { (globalThis as any).viewerSizes.length = 0; });
+      // A control ignores clicks while it shows its request as pending (180 ms at least).
+      await expect.poll(() => page.locator('.action-pending').count()).toBe(0);
       await button.click();
       await image.waitFor();
       await expect.poll(() => image.evaluate((img: any) => img.complete && img.naturalWidth)).toBe(1600);
@@ -119,7 +121,9 @@ it('a Review image opens one viewer however often the page re-rendered, and Esca
 
     await open();
     expect(await viewers.count()).toBe(1);
-    expect(resolves).toBe(1); // the thumbnail's signed URL serves the viewer too
+    expect(resolves).toBe(2); // the thumbnail, and one ask for this click
+    // The same copy: the thumbnail's signed URL serves the viewer too, so the browser has its bytes.
+    expect(await image.getAttribute('src')).toBe(await page.locator('.review-tile img').getAttribute('src'));
     // It shows at its final size: no frame of a small box growing to fit.
     await page.waitForTimeout(300);
     expect(new Set(await page.evaluate(() => (globalThis as any).viewerSizes))).toHaveLength(1);
@@ -148,7 +152,7 @@ it('a Review image opens one viewer however often the page re-rendered, and Esca
     await open();
     await page.mouse.click(8, 8); // the backdrop
     await expect.poll(() => viewers.count()).toBe(0);
-    expect(resolves).toBe(1);
+    expect(resolves).toBe(5); // one ask per open, however often the page re-rendered
     expect(errors).toEqual([]);
   } finally {
     await browser.close();
