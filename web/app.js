@@ -15493,6 +15493,13 @@ function taskLinkHref(href, writer) {
   const relative = `${url.pathname}${url.search}${url.hash}`;
   return /^https?:/i.test(String(href)) ? `${location.origin}${relative}` : relative;
 }
+// Whose version a message's bare links open: what another task's agent sent
+// here, that task's — but its review of this task (a live Review's comment) is
+// about this task, so it links this task's pages. Anyone else's: none.
+function messageLinkWriter(m, v) {
+  if (m.role !== 'user' || !(m.author || '').startsWith('task:')) return null;
+  return /^review-\d+$/.test(m.id || '') ? taskLinkWriter(v) : { key: m.author.slice(5) };
+}
 // The same for every app link in rendered HTML (a message's Markdown).
 function withTaskLinks(html, writer) {
   if (!writer?.key) return html;
@@ -15909,8 +15916,7 @@ function renderConversationEntry(entry, v = S.view) {
     const m = entry.message;
     const shared = sharedConversation(v);
     const role = shared ? messageSpeaker(m, v) : m.role === 'user' ? (messageOrigin(m) === 'platform' ? siteName() : 'You') : m.role === 'agent' ? 'Agent' : 'System';
-    // What another task's agent sent here links that task's pages on its branch.
-    const sender = m.role === 'user' && (m.author || '').startsWith('task:') ? { key: m.author.slice(5) } : null;
+    const sender = messageLinkWriter(m, v);
     const body = m.role === 'agent' ? renderAgentMessageBody(m.text, v, math, formContext(entry))
       : sender && markdownEnabled() ? withTaskLinks(renderMessageBody(m.text, math), sender) : renderMessageBody(m.text, math);
     const otherAgent = shared && m.role === 'agent' && m.author && m.author !== 'do' ? ' other-agent' : '';
@@ -23235,8 +23241,8 @@ function paintWikiBranchNotice(proj, view, entry) {
   if (!box) return;
   const refs = S.wikiRefs?.[proj.id]?.data;
   const defaultBranch = refs?.defaultBranch || 'main';
-  // A task view whose branch no longer exists reads the default branch instead, and says so.
-  box.innerHTML = view?.gone ? `<div class="branch-notice" role="status">${BRANCH_ICON}<span class="branch-notice-text">This task’s branch is gone; showing ${esc(view.branch || defaultBranch)}</span></div>`
+  // A task view whose version no longer exists reads the default branch instead, and says why (the server's words).
+  box.innerHTML = view?.gone ? `<div class="branch-notice" role="status">${BRANCH_ICON}<span class="branch-notice-text">${esc(view.notice || `This task’s branch is gone; showing ${view.branch || defaultBranch}`)}</span></div>`
     : view?.branch && (view.taskId || view.branch !== defaultBranch)
       ? branchNoticeHtml({ branch: view.branch, defaultName: defaultBranch, defaultHref: wikiRoute(proj.id, '', entry) }) : '';
   // A task's link: the picker shows the view it resolved to.
