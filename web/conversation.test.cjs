@@ -61,7 +61,7 @@ global.S = {
 };
 
 global.DEFAULT_EXPLANATION_SETTINGS = { model: 'google/gemini-3.6-flash' };
-for (const fn of ['safeHref', 'attachmentUrl', 'formatAttachmentBytes', 'renderMessageFiles', 'conversationTextKey', 'conversationEntries', 'withRolePrompt', 'conversationTime', 'conversationTimeHtml', 'worldFileTarget', 'fileTargetQuery', 'worldFileHref', 'worldWikiHref', 'worldFileAnchor', 'wikiRoute', 'decodeMarkdownAttribute', 'citedFileRaw', 'taskProjectId', 'taskLinkKey', 'taskLinkWriter', 'taskLinkHref', 'messageLinkWriter', 'withTaskLinks', 'renderConversationText', 'annotateWorldFileLinks', 'renderAgentMessageBody', 'renderWaitDetail', 'explanationModelLabel', 'explanationsEnabled', 'texToggleHtml', 'hasMath', 'plainError', 'permissionSentence', 'plainTaskError', 'toolsDidNotStart', 'storageFull', 'namedPlaces', 'setupFixes', 'setupFix', 'setupFixHtml', 'fixesHtml', 'addLoginFix', 'addAccountHref', 'providerBillingFix', 'reportErrorHtml', 'taskErrorHtml', 'explainMessageAffordance', 'sharedConversation', 'participantLabelOf', 'messageOrigin', 'messageSpeaker', 'recipientLabel', 'recipientsHtml', 'formEntryKey', 'formContext', 'withMessageForms', 'renderConversationEntry']) eval(extractFn(fn));
+for (const fn of ['safeHref', 'attachmentUrl', 'formatAttachmentBytes', 'renderMessageFiles', 'conversationTextKey', 'unreadTurns', 'stepTurn', 'stepKey', 'conversationEntries', 'withRolePrompt', 'conversationTime', 'conversationTimeHtml', 'worldFileTarget', 'fileTargetQuery', 'worldFileHref', 'worldWikiHref', 'worldFileAnchor', 'wikiRoute', 'decodeMarkdownAttribute', 'citedFileRaw', 'taskProjectId', 'taskLinkKey', 'taskLinkWriter', 'taskLinkHref', 'messageLinkWriter', 'withTaskLinks', 'renderConversationText', 'annotateWorldFileLinks', 'renderAgentMessageBody', 'renderWaitDetail', 'explanationModelLabel', 'explanationsEnabled', 'texToggleHtml', 'hasMath', 'plainError', 'permissionSentence', 'plainTaskError', 'toolsDidNotStart', 'storageFull', 'namedPlaces', 'setupFixes', 'setupFix', 'setupFixHtml', 'fixesHtml', 'addLoginFix', 'addAccountHref', 'providerBillingFix', 'reportErrorHtml', 'taskErrorHtml', 'explainMessageAffordance', 'sharedConversation', 'participantLabelOf', 'messageOrigin', 'messageSpeaker', 'recipientLabel', 'recipientsHtml', 'formEntryKey', 'formContext', 'withMessageForms', 'renderConversationEntry']) eval(extractFn(fn));
 
 let pass = 0;
 let fail = 0;
@@ -157,6 +157,12 @@ const joined = conversationEntries({ role: 'do', messages: [{ id: 'a-joined', ro
   sourceActivity: { turnId: 'turn-1', id: 'after-open-pr', attempt: 1, parts: ['reply', 'after-open-pr'] } }] });
 ok(answerOf(joined) === 'All done|Sent back to Review.', 'every part of a joined reply is an answer; narration is not');
 ok(!joined.some((entry) => entry.message?.id === 'a-joined'), 'a joined reply is shown once, as its parts');
+// #1105: a page that has read only the end of it shows the whole reply instead, once.
+const partly = conversationEntries({ role: 'do', messages: [{ id: 'a-joined', role: 'agent', text: 'All done\n\nSent back to Review.', ts: 2,
+  sourceActivity: { turnId: 'turn-1', id: 'after-open-pr', attempt: 1, parts: ['reply', 'after-open-pr'] } }] },
+S.taskEvents.filter((event) => event.payload.id !== 'reply'));
+ok(partly.some((entry) => entry.message?.id === 'a-joined') && !partly.some((entry) => entry.activity?.id === 'after-open-pr'),
+  'a joined reply read in part is shown whole, once');
 S.taskEvents = S.taskEvents.filter((event) => event.seq !== 4.5);
 S.taskEvents = S.taskEvents.filter((event) => event.seq !== 3.5);
 S.explanationErrors['activity:4'] = { code: 'explanation_api_key_missing', provider: 'openrouter' };
@@ -271,7 +277,7 @@ eval(extractFn('waitTitle'));
 eval(extractFn('conversationWaitNotice'));
 eval(extractFn('contentKey'));
 eval(extractFn('conversationFullscreenButton'));
-for (const fn of ['hasMessageForm', 'agentEntryText', 'personMessageText', 'messageFormsIn', 'formSubject', 'answersForm', 'messageFormStates', 'conversationEntryKey', 'conversationFoldHtml', 'loadForkHistory', 'inheritedConversationHtml', 'conversationSearchKey', 'conversationSearchOpen', 'conversationSearchBar', 'pendingMessagesHtml', 'followupPlaceholder', 'earlierMessagesHtml', 'loadingEarlierMessages', 'conversationPane']) eval(extractFn(fn));
+for (const fn of ['hasMessageForm', 'agentEntryText', 'personMessageText', 'messageFormsIn', 'formSubject', 'answersForm', 'messageFormStates', 'conversationEntryKey', 'conversationFoldHtml', 'loadForkHistory', 'loadEarlierTurns', 'inheritedConversationHtml', 'conversationSearchKey', 'conversationSearchOpen', 'conversationSearchBar', 'pendingMessagesHtml', 'followupPlaceholder', 'earlierMessagesHtml', 'loadingEarlierMessages', 'conversationPane']) eval(extractFn(fn));
 global.narrowViewport = () => false;
 global.fmtKeys = (keys) => keys;
 global.micButtonHtml = () => '';
@@ -279,7 +285,7 @@ global.messageDraft = () => '';
 global.SEND_KEYS = 'meta+Enter';
 eval(extractFn('taskPlacesLinks'));
 eval(extractFn('conversationBar'));
-for (const fn of ['humanWaitDetail', 'conversationOutline', 'foldDuration', 'foldPreview', 'conversationFoldHead']) eval(extractFn(fn));
+for (const fn of ['humanWaitDetail', 'conversationOutline', 'foldDuration', 'foldSpan', 'foldPreview', 'conversationFoldHead']) eval(extractFn(fn));
 eval(extractFn('liveOutputFor'));
 eval(extractFn('forkBranchDefaults'));
 eval(extractFn('taskRecord'));

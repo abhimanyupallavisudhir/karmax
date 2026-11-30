@@ -548,6 +548,19 @@ async function main() {
   const retentionTimer = new AsyncInterval(sweepRetention, 3600_000);
   retentionTimer.unref();
   startupJobs.push(() => retentionTimer.run());
+  // Tasks whose step summaries may not match their events are counted again
+  // (src/store/agent-steps.ts): every one from before the summaries existed,
+  // once, and any whose events something else deleted. A task being read is
+  // counted first whatever this is doing. It can take a while, so it holds
+  // none of the startup jobs' places, and stops between two tasks.
+  const stepCountStop = new AbortController();
+  const stepCountTimer = new AsyncInterval(async () => {
+    const { counted, failed } = await store.countPendingSteps({ signal: stepCountStop.signal });
+    if (counted) console.log(`  • Counted the agent steps of ${counted} task(s)`);
+    if (failed.length) console.warn(`  • Could not count the agent steps of ${failed.length} task(s): ${failed.slice(0, 3).join('; ')}`);
+  }, 3600_000);
+  stepCountTimer.unref();
+  startupJobs.push(async () => { void stepCountTimer.run(); });
   // Delegations that lapsed only by the old 30-day clock are re-made from their
   // tasks' recorded grants; the tasks that stopped on them in the last week
   // are retried (#1078/#1080, wiki incidents/lessons), older ones wait for
@@ -923,8 +936,9 @@ async function main() {
     // Stop admission immediately. Drain alongside the worker so a slow external
     // service cannot consume the worker's shutdown grace period. The existing
     // process-exit backstop bounds shutdown; do not close Store under these jobs.
+    stepCountStop.abort();
     const maintenanceDrain = Promise.allSettled([
-      startupMaintenance,
+      startupMaintenance, stepCountTimer.stop(),
       retentionTimer.stop(), serviceLimitsTimer.stop(), computeQueueTimer.stop(), inboxCleanup.stop(), credentialAttentionTimer.stop(), subscriptionEntitlementTimer.stop(),
       subscriptionSeatTimer.stop(),
       reconcileSweep.stop(), deploymentSweep.stop(),

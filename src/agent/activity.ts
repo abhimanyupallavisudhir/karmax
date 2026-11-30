@@ -206,6 +206,21 @@ export function activityDetail(value: unknown): string | undefined {
   return trimmed ? (trimmed.length > LIMIT ? `${trimmed.slice(0, LIMIT)}…` : trimmed) : undefined;
 }
 
+/** Whether a turn's activity says anything its step has not already said. Some
+ * harnesses (OpenCode, through ACP) report a command's whole output each time it
+ * prints; past the detail's limit every report is the same, and recording each
+ * made one command hundreds of identical events. */
+export function recordsNewActivity(): (activity: AgentActivity) => boolean {
+  const latest = new Map<string, string>();
+  return (activity) => {
+    if (activity.phase !== 'updated') { latest.delete(activity.id); return true; }
+    const said = JSON.stringify(activity);
+    if (latest.get(activity.id) === said) return false;
+    latest.set(activity.id, said);
+    return true;
+  };
+}
+
 /** `activityDetail`, but suppressed entirely for a credential-bearing tool. */
 export function toolActivityDetail(name: string | undefined, value: unknown): string | undefined {
   return isSecretTool(name) ? undefined : activityDetail(value);

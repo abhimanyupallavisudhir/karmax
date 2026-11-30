@@ -32,11 +32,10 @@ afterAll(() => {
   Object.assign(process.env, environment);
 });
 
-// The process's server for repositories tavya hosts (registerHostedGit) is
-// registered by createExecutionServices and holds that file's store: left
-// behind, a later file's organization wiki writes through a closed database
-// ("database handle is closed", CI #3307). Imported here, after this file's
-// own hooks, so it is the module graph the file used.
-afterAll(async () => {
-  (await import('../../src/world/hosted-git.js')).registerHostedGit(undefined);
-});
+// The process's server for repositories tavya hosts is one registration
+// (registerHostedGit), holding the store of whoever made it. A file that leaves
+// it behind hands the next file a closed store: writing an organization wiki
+// then fails with "database handle is closed" (execution-services before
+// autonomous-project-http, once ten shards put them together). Imported here,
+// at the end, so a file that reset its modules clears its own graph's copy.
+afterAll(async () => { (await import('../../src/world/hosted-git.js')).registerHostedGit(undefined); });

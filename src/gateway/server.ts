@@ -6783,6 +6783,11 @@ export class Gateway {
         }
       }
       const editMatch = p.match(/^\/api\/tasks\/([^/]+)\/params$/);
+      // Its form as stored — the only read of a task that has not started.
+      if (editMatch && method === 'GET') {
+        try { return this.json(res, 200, await api.taskParams(token, editMatch[1]!)); }
+        catch (e) { return this.fail(res, e, req); }
+      }
       if (editMatch && method === 'PATCH') {
         const b = await this.body(req);
         const id = editMatch[1]!;
@@ -6815,7 +6820,9 @@ export class Gateway {
             const updated = await api.updateArmedParams(token, id, b.params ?? {}, { replace: b.replace === true, keepArmed: b.keepArmed !== false, ...attenuation });
             return this.json(res, 200, updated);
           } catch (e) {
-            return this.json(res, grantRefusal(e).code ? 403 : 400, { error: e instanceof Error ? e.message : String(e), ...grantRefusal(e) });
+            // An error that names its status keeps it (a refused disarm is a 409,
+            // a started task a 409, a missing one a 404); a grant's refusal is a 403.
+            return this.json(res, errorStatus(e, grantRefusal(e).code ? 403 : 400), { error: e instanceof Error ? e.message : String(e), ...grantRefusal(e) });
           }
         }
         // Once queued, params are frozen except the ones the workflow declares
@@ -7701,6 +7708,22 @@ export class Gateway {
       const timingMatch = p.match(/^\/api\/tasks\/([^/]+)\/timing$/);
       if (timingMatch && method === 'GET') return this.json(res, 200, await api.taskTiming(token, timingMatch[1]!));
       const eventsMatch = p.match(/^\/api\/tasks\/([^/]+)\/events$/);
+      if (eventsMatch && method === 'GET' && url.searchParams.has('steps')) {
+        // `steps=N`: the console's task page reads steps, not events (src/platform/step-window.ts).
+        const steps = conversationWindowSize(url.searchParams.get('steps'));
+        const turn = url.searchParams.get('turn') ?? undefined;
+        const before = url.searchParams.has('before') ? Number(url.searchParams.get('before')) : undefined;
+        if (!steps || (before !== undefined && (!Number.isSafeInteger(before) || before < 0)))
+          return this.json(res, 400, { error: `steps must be a whole number from 1 to ${CONVERSATION_WINDOW_MAX}, and before an event's seq` });
+        return this.json(res, 200, await api.taskSteps(token, eventsMatch[1]!, { limit: steps, turn, before }));
+      }
+      if (eventsMatch && method === 'GET' && url.searchParams.has('turns')) {
+        const turns = conversationWindowSize(url.searchParams.get('turns'));
+        const before = Number(url.searchParams.get('before'));
+        if (!turns || !Number.isSafeInteger(before) || before <= 0)
+          return this.json(res, 400, { error: `turns must be a whole number from 1 to ${CONVERSATION_WINDOW_MAX}, and before a time in milliseconds` });
+        return this.json(res, 200, await api.taskTurns(token, eventsMatch[1]!, turns, before));
+      }
       if (eventsMatch && method === 'GET') {
         const since = Number(url.searchParams.get('since') ?? '0');
         const rawLimit = Number(url.searchParams.get('limit') ?? '0');

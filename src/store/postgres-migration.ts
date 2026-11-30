@@ -61,6 +61,8 @@ export async function importSqliteDatabase(sourceFile: string, target: SqlDataba
   options: {
     sentinelTable: string;
     allowedSeedRows?: number;
+    /** Tables the target derives from the others. */
+    skipTables?: readonly string[];
     transformRows?: (table: string, rows: Record<string, unknown>[]) => Record<string, unknown>[];
   } = { sentinelTable: 'tasks' }): Promise<SqliteImportResult> {
   if (target.dialect !== 'postgres') throw new Error('SQLite import target must be PostgreSQL');
@@ -90,7 +92,7 @@ export async function importSqliteDatabase(sourceFile: string, target: SqlDataba
         WHERE table_schema=current_schema() AND table_type='BASE TABLE'`).all()) as any[]).map((row) => String(row.name)));
       const discoveredTables = ((await source.prepare(`SELECT name FROM sqlite_master
         WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name`).all()) as any[])
-        .map((row) => String(row.name)).filter((name) => targetTables.has(name));
+        .map((row) => String(row.name)).filter((name) => targetTables.has(name) && !options.skipTables?.includes(name));
       const sourceTables = (await dependencyOrder(discoveredTables, target));
 
       (await target.exec('BEGIN'));

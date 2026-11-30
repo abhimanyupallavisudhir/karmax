@@ -75,6 +75,25 @@ describe('GET /api/tasks/:id/fork-history', () => {
     (await f.store.close());
   });
 
+  it("keeps a source turn's first steps, however many events its later ones wrote, and says what it left out", async () => {
+    const f = (await fixture());
+    const { T } = f;
+    const source = (await f.task(f.work.id, 'Source', {}, [{ id: 'm0', role: 'user', text: 'Go.', ts: T }]));
+    const event = (ts: number, id: string, phase: string, detail?: string) => f.store.appendEvent({ type: 'agent.activity', taskId: source.id, ts,
+      payload: { role: 'do', turnId: 't1', attempt: 1, id, kind: 'command', phase, title: id, ...(detail ? { detail } : {}) } });
+    (await event(T + 1, 'first', 'completed'));
+    for (let i = 0; i < 400; i++) (await event(T + 2 + i, 'noisy', 'updated', `output ${i}`));
+    const fork = (await f.task(f.work.id, 'Fork', { 'agent:do': { resumeFrom: { taskId: source.id } } }, []));
+    const read = async () => (await f.api.taskForkHistory((await f.token('owner', f.work.id)), fork.id))[0]!;
+    let history = (await read());
+    expect(history.events.map((e) => e.payload.title)).toEqual(['first', 'noisy', 'noisy']);
+    expect(history.turns).toEqual([]);
+    for (let i = 0; i < 350; i++) (await event(T + 1000 + i, `s${i}`, 'completed'));
+    history = (await read());
+    expect(history.turns).toMatchObject([{ turn: 't1/1', role: 'do', startedAt: T + 1, endedAt: T + 1349, steps: 352 }]);
+    (await f.store.close());
+  });
+
   it('cuts a fork that has not run yet where it was made, and shows nothing of one that failed', async () => {
     const f = (await fixture());
     const { T } = f;

@@ -8,6 +8,7 @@
 import type { FollowUpTrigger, TaskTrigger, TriggerState } from './triggers.js';
 import type { HostedPlanId } from './entitlements.js';
 import type { TodoList } from './todos.js';
+import type { StepTurn } from './agent-steps.js';
 export type { FollowUpTrigger, TaskTrigger, TriggerState } from './triggers.js';
 
 /**
@@ -1969,6 +1970,8 @@ export interface InheritedConversation {
   participants?: TaskParticipant[];
   messages: Message[];
   events: (KarmaxEvent & { seq: number })[];
+  /** The turns some of whose steps are not in `events` (src/platform/step-window.ts). */
+  turns: StepTurn[];
 }
 
 export interface TaskView {

@@ -67,6 +67,18 @@ describe('remote MCP server', () => {
     } finally { await client.close(); }
   });
 
+  // pramana#137: get_task answered null for a task that has not started.
+  it('get_task reads the prompt of a task waiting for its trigger', async () => {
+    const waiting = await f.g.store.createTask({ projectId: f.site.id, title: 'Fix it', workflow: 'software-dev', workflowVersion: '1.28.0',
+      params: { prompt: 'Look for a duplicate first.', triggers: [{ kind: 'event', type: 'app.error' }], triggerState: 'armed' } as any });
+    const client = await connect((await f.deviceLogin({}, 'mcp-armed')).access_token);
+    try {
+      const read = await client.callTool({ name: 'get_task', arguments: { taskId: waiting.id } });
+      expect(read.isError).toBeFalsy();
+      expect(JSON.parse(text(read))).toMatchObject({ state: 'armed', params: { prompt: 'Look for a duplicate first.' } });
+    } finally { await client.close(); }
+  });
+
   it('refuses a tool call the token’s capabilities do not allow', async () => {
     const tokens = await f.deviceLogin({ level: 'viewer', projectIds: [f.site.id] }, 'mcp-viewer');
     const client = await connect(tokens.access_token);
