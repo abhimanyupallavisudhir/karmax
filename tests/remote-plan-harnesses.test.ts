@@ -202,6 +202,17 @@ describe('remote Kimi Code (the Kimi Code plan’s own CLI)', () => {
   }, 120_000);
 });
 
+/** Why an Antigravity turn had no tavya tools, when it had none: the MCP lines
+ * of agy's own log and the tools each model call carried. */
+function antigravityToolTrail(root: string, calls: any[]): string {
+  const logs = path.join(root, remoteAcpHomeRelative('antigravity'), 'gemini', 'antigravity-cli', 'log');
+  const lines = fs.existsSync(logs) ? fs.readdirSync(logs).flatMap((name) => fs.readFileSync(path.join(logs, name), 'utf8').split('\n'))
+    .filter((line) => /mcp|tool|karmax_control/i.test(line)).slice(-40) : ['(no agy log)'];
+  const offered = calls.map((call) => (call.tools ?? []).flatMap((tool: any) => tool.functionDeclarations ?? [])
+    .filter((fn: any) => String(fn.name).startsWith('mcp_')).length);
+  return `agy offered tavya tools per model call: ${JSON.stringify(offered)}\n${lines.join('\n')}`;
+}
+
 describe('remote Antigravity (Google’s agy CLI)', () => {
   let gemini: MockService;
   let agy: string | undefined;
@@ -231,7 +242,7 @@ describe('remote Antigravity (Google’s agy CLI)', () => {
     const { result, session } = await turn(first, 'antigravity', { resolvedAuth: auth, reviews, model: 'gemini-4-hydrogen', text: 'first prompt' });
     expect(result.termination).toEqual({ kind: 'success', status: 'end_turn' });
     expect(result.output).toContain('Antigravity done.');
-    expect(reviews).toEqual([expect.objectContaining({ caption: 'from Antigravity in the sandbox' })]);
+    expect(reviews, antigravityToolTrail(first.handle.root, gemini.modelCalls)).toEqual([expect.objectContaining({ caption: 'from Antigravity in the sandbox' })]);
     // Its own files stayed in its home: nothing in the world's user home.
     const remoteHome = path.join(first.handle.root, remoteAcpHomeRelative('antigravity'));
     expect(fs.existsSync(path.join(remoteHome, 'gemini', 'antigravity-cli', 'conversations', `${session}.db`))).toBe(true);

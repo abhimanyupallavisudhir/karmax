@@ -159,11 +159,10 @@ describe('control bridge (codex exec / ACP transport)', () => {
     expect(await bridgeToolNames(bridge)).not.toContain('confirm_decision');
   });
 
-  // A harness waits only seconds for an MCP server's tools, then starts the turn
-  // without them (Antigravity: about 5). In a sandbox the list came from the
-  // activity through the relay, and on a busy CI runner the Antigravity turn ran
-  // with none of tavya's tools (2026-11-30). The turn's list now travels with its
-  // files; only calls make the round trip.
+  // A harness waits only seconds for an MCP server, then starts the turn without
+  // it (Antigravity 1.5.20: `initialize` within about 5 s, 10 s for the whole
+  // preload). In a sandbox the list came from the activity through the relay;
+  // the turn's list now travels with its files, and only calls make the trip.
   it('lists a sandbox turn’s tools from its seeded file, even while the activity has not answered', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kx-seeded-'));
     const silent = net.createServer(() => {}); // accepts, never answers

@@ -99,10 +99,11 @@ export const CONTROL_SOCKET_ENV = 'KARMAX_CONTROL_SOCKET';
 export const CONTROL_TOKEN_ENV = 'KARMAX_CONTROL_TOKEN';
 /** In a sandbox: a file holding the turn's tool list, written with the turn's
  *  other files, so `tools/list` answers without a round trip to the activity.
- *  A harness gives its MCP servers a few seconds to list their tools (Antigravity
- *  about 5) and then starts the turn without them; through the relay and a busy
- *  sandbox the round trip took longer (CI, 2026-11-30). Calls still go to the
- *  activity, checked as before. */
+ *  A harness gives its MCP servers only seconds and then starts the turn without
+ *  them (Antigravity 1.5.20: `initialize` within about 5 s, 10 s for the whole
+ *  preload, "Failed to preload the session's MCP servers" in its log), so the
+ *  child spends none of that on the relay. Calls still go to the activity,
+ *  checked as before. */
 export const CONTROL_TOOLS_ENV = 'KARMAX_CONTROL_TOOLS';
 /** The MCP server name the harness sees. Deliberately distinct from `karmax`
  *  (the durable gateway bridge) — a shared name let the two shadow each other. */

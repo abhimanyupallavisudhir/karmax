@@ -36,18 +36,13 @@ export const MODEL_PROVIDERS = [
  * the rest (ChatGPT, Claude, Zen/Go, Kimi, Qwen, Google): docs/agent-providers.md.
  * `flag`: offered only where that Early-access flag is on.
  */
-export const OPENCODE_SUBSCRIPTIONS: Readonly<Record<string, { label: string; slug: string; method: string; flag?: string;
-  /** The plan is for one person: its login is always personal (task #1097's rule, `loginPlan`). */
-  onePerson?: string }>> = {
+export const OPENCODE_SUBSCRIPTIONS: Readonly<Record<string, { label: string; slug: string; method: string; flag?: string }>> = {
   'github-copilot': { label: 'GitHub Copilot', slug: 'copilot', method: 'Login with GitHub Copilot' },
-  xai: { label: 'SuperGrok', slug: 'supergrok', method: 'SuperGrok Subscription', flag: 'supergrok-login', onePerson: 'supergrok' },
+  xai: { label: 'SuperGrok', slug: 'supergrok', method: 'SuperGrok Subscription', flag: 'supergrok-login' },
   // OpenCode's own ChatGPT sign-in (it names itself `originator: opencode`);
   // device code, so it works from a server.
-  openai: { label: 'ChatGPT', slug: 'chatgpt', method: 'ChatGPT Pro/Plus (headless)', flag: 'chatgpt-opencode-login', onePerson: 'chatgpt' },
+  openai: { label: 'ChatGPT', slug: 'chatgpt', method: 'ChatGPT Pro/Plus (headless)', flag: 'chatgpt-opencode-login' },
 };
-
-/** Harness logins whose plan is for one person (task #1097's `loginPlan`). */
-export const ONE_PERSON_LOGINS: Readonly<Partial<Record<Provider, string>>> = { antigravity: 'google-ai', kimi: 'kimi-code' };
 
 /** Harnesses that exist only where their plan's Early-access flag is on. */
 export const HARNESS_FLAGS: Readonly<Partial<Record<Provider, string>>> = { antigravity: 'antigravity-login', kimi: 'kimi-code-login' };

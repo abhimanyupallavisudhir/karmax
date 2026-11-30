@@ -132,10 +132,6 @@ rule is one function of the registry (`planFlag`, `profilePlanFlag`,
 chosen (`resolveCredentialOrder`), read (`projectReadiness`) and offered
 (the gateway). SuperGrok's existing switch now follows it too.
 
-**Personal logins.** Each plan is for one person (`onePerson` on
-`OPENCODE_SUBSCRIPTIONS`, `ONE_PERSON_LOGINS`), so task #1097's rule makes
-every such login run only tasks acting for whoever added it.
-
 **Credentials never leave the host whole.** Every one of these sign-ins
 reaches a sandbox as its access token only, and the host renews it before each
 remote turn under the login's refresh lease (one refresh per token family,
