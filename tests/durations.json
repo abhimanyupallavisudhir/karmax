@@ -725,6 +725,7 @@
   "tests/super-administrator.test.ts": 1.5,
   "tests/swr-cache.test.ts": 0,
   "tests/target-sync.test.ts": 1.9,
+  "tests/task-addresses.browser.test.ts": 18.7,
   "tests/task-approval-banner.browser.test.ts": 2.6,
   "tests/task-branch.test.ts": 10.6,
   "tests/task-browser-fill.test.ts": 0.3,
