@@ -1,3 +1,4 @@
+import type { AgentActivity } from '../domain/types.js';
 import { claudeWorkEnvironment, workEnvironment } from './work-environment.js';
 import { ReportedUsage } from '../timing/usage.js';
 import { ClaudeStreamUsage } from './claude-stream-usage.js';
@@ -1024,7 +1025,8 @@ export class ClaudeAdapter implements AgentAdapter {
               });
             }
             else if (block?.type === 'tool_use') {
-              const activity = claudeToolActivity(block, 'started');
+              const activity: AgentActivity = { ...claudeToolActivity(block, 'started'),
+                ...((message as any).parent_tool_use_id ? { bySubagent: true } : {}) };
               toolActivities.set(activity.id, activity);
               toolNames.set(activity.id, String(block.name ?? ''));
               ctx.emitActivity(activity);
@@ -1073,6 +1075,7 @@ export class ClaudeAdapter implements AgentAdapter {
               phase: block.is_error ? 'failed' : 'completed',
               title: prior?.title ?? (block.is_error ? 'Tool failed' : 'Tool completed'),
               ...(detail ? { detail } : {}),
+              ...(prior?.bySubagent || (message as any).parent_tool_use_id ? { bySubagent: true } : {}),
             });
           }
         } else if (message.type === 'rate_limit_event') {

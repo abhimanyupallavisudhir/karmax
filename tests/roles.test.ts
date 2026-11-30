@@ -297,7 +297,7 @@ describe('prompt preamble (SPEC §5.4)', () => {
   it('says the final response is posted in the conversation, so answers go there even before a pause', () => {
     const out = assemblePrompt({ profile: profile(), role: 'do', task: { ...task, workflow: 'software-dev' } as any, world });
     expect(out).not.toContain('Your final response notifies nobody');
-    expect(out).toContain('Your final response is posted in the conversation: answer there whatever you were just asked, even when you then pause.');
+    expect(out).toContain('Your final response is posted in the conversation, with what you wrote just before open_pr, pause, update_todo or create_review_info; text before any other tool call folds away with the work. So answer there whatever you were just asked, in full and never as a pointer to an earlier message, even when you then pause.');
   });
 
   // #797: told only to "use connected apps", agents with nothing in list_connections
