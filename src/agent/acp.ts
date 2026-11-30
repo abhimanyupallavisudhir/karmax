@@ -415,7 +415,11 @@ async function configureSession(
     });
     // A model brings its own effort levels: the options read before it was
     // chosen are the previous model's (a resumed session's, or the default's).
-    if (Array.isArray(response?.configOptions) && response.configOptions.length) current = response.configOptions;
+    // A harness may answer with only the options that changed (Antigravity).
+    if (Array.isArray(response?.configOptions) && response.configOptions.length) {
+      const updated = response.configOptions as SessionConfigOption[];
+      current = [...updated, ...current.filter((old) => !updated.some((next) => next.id === old.id))];
+    }
     return true;
   };
   if (profile.model) await set('model', profile.model);

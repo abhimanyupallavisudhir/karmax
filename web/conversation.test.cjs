@@ -34,7 +34,10 @@ global.projectById = () => ({ id: 'project-1', organizationId: 'org-1' });
 global.organizationById = () => ({ id: 'org-1' });
 global.currentOrg = () => ({ id: 'org-1' });
 global.globalRoute = () => '/org/settings';
-for (const name of ['SUBSCRIPTION_LOGINS', 'API_KEY_PROVIDERS', 'INSTALLATION_PLACES']) eval(`${src.match(new RegExp(`const ${name} = [^\\n]*`))[0]} global.${name} = ${name};`);
+// Every plan switched on: the lists as an organization that has them all sees them.
+global.PLAN_FLAGS = { harness: {}, key: {}, opencode: {} };
+global.featureOn = () => true;
+for (const name of ['SUBSCRIPTION_LOGINS', 'ALL_API_KEY_PROVIDERS', 'apiKeyProviders', 'INSTALLATION_PLACES']) eval(`${src.match(new RegExp(`const ${name} = [^\\n]*`))[0]} global.${name} = ${name};`);
 global.projectRoute = () => '/org/project/settings';
 global.taskUrl = (id) => `/acme/app/tasks/${id}`;
 global.appRoutePath = () => null; // web/app-links.test.cjs covers it

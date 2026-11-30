@@ -20,7 +20,10 @@ eval(`${extract('CAPABILITY_ACTIONS', 'const')}; global.CAPABILITY_ACTIONS = CAP
 global.globalRoute = () => '/org/settings';
 global.taskUrl = (id) => `/org/web/tasks/${id}`;
 global.ACCOUNT_PROVIDER_LABELS = { claude: 'Claude' };
-for (const name of ['SUBSCRIPTION_LOGINS', 'API_KEY_PROVIDERS', 'INSTALLATION_PLACES']) eval(`${src.match(new RegExp(`const ${name} = [^\\n]*`))[0]} global.${name} = ${name};`);
+// Every plan switched on: the lists as an organization that has them all sees them.
+global.PLAN_FLAGS = { harness: {}, key: {}, opencode: {} };
+global.featureOn = () => true;
+for (const name of ['SUBSCRIPTION_LOGINS', 'ALL_API_KEY_PROVIDERS', 'apiKeyProviders', 'INSTALLATION_PLACES']) eval(`${src.match(new RegExp(`const ${name} = [^\\n]*`))[0]} global.${name} = ${name};`);
 eval(`${extract('PROVIDER_BILLING', 'const')} global.PROVIDER_BILLING = PROVIDER_BILLING;`);
 global.S = {};
 for (const fn of ['permissionSentence', 'plainError', 'plainTaskError', 'toolsDidNotStart', 'storageFull', 'namedPlaces', 'setupFixes', 'setupFix', 'setupFixHtml', 'fixesHtml', 'addLoginFix', 'addAccountHref', 'providerBillingFix', 'reportErrorHtml', 'taskErrorHtml']) eval(`global.${fn} = ${extract(fn)}`);

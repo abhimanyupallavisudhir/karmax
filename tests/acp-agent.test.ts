@@ -413,7 +413,8 @@ describe('ACP adapters and remote worlds', () => {
    * `spawn` with a cwd that exists only inside the sandbox failed with a
    * swallowed ENOENT and the turn hung on the ACP `initialize` handshake.
    */
-  it.each(['kimi', 'grok'] as const)('refuses to run %s in a remote world with an actionable message instead of hanging', async (provider) => {
+  // Kimi Code and Antigravity now run in cloud worlds (tests/remote-plan-harnesses.test.ts).
+  it.each(['grok'] as const)('refuses to run %s in a remote world with an actionable message instead of hanging', async (provider) => {
     const remoteWorld = {
       handle: { id: 'w', root: '/home/user/karmax', branch: 'task', base: 'main',
         version: 2, sealedProviderRef: 'sealed:e2b:abc' },

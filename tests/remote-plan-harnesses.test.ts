@@ -9,6 +9,7 @@ import { hostAcpSessionFile, validAcpExport } from '../src/agent/remote-acp.js';
 import { remoteAcpHomeRelative } from '../src/agent/remote-process.js';
 import { ANTIGRAVITY_VERSION } from '../src/agent/acp-packages.js';
 import { ensureAntigravityCli } from '../src/agent/provider-cli.js';
+import { acpModels } from '../src/agent/models.js';
 import type { World } from '../src/world/types.js';
 import { offlineNpmRegistry } from './helpers/offline-npm.js';
 import { sandboxWorld } from './helpers/sandbox-world.js';
@@ -163,6 +164,19 @@ describe('remote Kimi Code (the Kimi Code plan’s own CLI)', () => {
     expect(userTexts(forkedCall)).toMatch(/first prompt[\s\S]*second prompt[\s\S]*forked prompt/);
     expect(validAcpExport(fs.readFileSync(hostAcpSessionFile('kimi', forked.session)), forked.session, 'kimi')).toBe(true);
   }, 240_000);
+
+  it('lists a Kimi Code login’s models as Kimi Code reports them, leaving no session behind', async () => {
+    setup();
+    kimiPackage();
+    const home = path.join(dir, 'config-homes', 'kimi-models');
+    await signIn(home);
+    const models = await acpModels('kimi', home, 30_000);
+    expect(models.map((model) => model.id)).toEqual(['kimi-for-coding']);
+    const sessions = path.join(home, 'sessions');
+    const left = fs.existsSync(sessions) ? fs.readdirSync(sessions).filter((name) => !name.startsWith('.'))
+      .flatMap((workspace) => fs.readdirSync(path.join(sessions, workspace))) : [];
+    expect(left).toEqual([]);
+  }, 120_000);
 
   it('parks on the plan’s usage limit: the provider’s failure, classified as quota', async () => {
     setup();

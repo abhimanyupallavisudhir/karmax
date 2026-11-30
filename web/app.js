@@ -4840,8 +4840,7 @@ function subscriptionLogins(organizationId = S.organizationId) {
 }
 const subscriptionLoginNames = () => subscriptionLogins().map(([id, name]) => id === 'codex' ? 'ChatGPT (Codex)' : name);
 const SUBSCRIPTION_LOGINS = new Set(['claude', 'codex', 'github-copilot', 'kimi', 'antigravity']);
-const ALL_API_KEY_PROVIDERS = ['anthropic', 'openai', 'google', 'xai', 'kimi', 'moonshotai', 'openrouter', 'groq', 'mistral', 'deepseek',
-  'alibaba-coding-plan', 'alibaba-coding-plan-cn'];
+const ALL_API_KEY_PROVIDERS = ['anthropic', 'openai', 'google', 'xai', 'kimi', 'moonshotai', 'openrouter', 'groq', 'mistral', 'deepseek', 'alibaba-coding-plan', 'alibaba-coding-plan-cn'];
 /** The API-key vendors this organization may add. */
 const apiKeyProviders = () => ALL_API_KEY_PROVIDERS.filter((id) => featureOn(PLAN_FLAGS.key[id]));
 function addAccountHref(provider) {
