@@ -6962,6 +6962,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       // moves with the parent's: what is approved for it is these projects.
       const delegated = !!task && delegatedFromParent(task);
       if (request.projectIds?.length) {
+        if (!task || !this.deps.authorization) throw new ValidationError('task authorization is unavailable');
         const current = (await this.currentScopeBase(task, request))!;
         const expanded = { ...current, projectIds: [...new Set([...(current.projectIds ?? []), ...request.projectIds])] };
         (await this.deps.authorization.requestedCapabilities(task.projectId, expanded));
