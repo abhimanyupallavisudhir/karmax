@@ -231,16 +231,25 @@ export function refusedAsEmpty(error: unknown): boolean {
   return error instanceof GithubApiError && error.status === 422 && /no commits between/i.test(error.message);
 }
 
-/** A REST error as people read it: GitHub's message and its items' messages,
- * else the start of the body. */
+/** What GitHub said of one item of its `errors`. Only some carry words. */
+const githubErrorWords = (item: any): string =>
+  typeof item === 'string' ? item : typeof item?.message === 'string' ? item.message : '';
+
+/** An item without words, by what it names: `PullRequest base is invalid`. */
+const githubErrorSubject = (item: any): string => typeof item?.code !== 'string' ? ''
+  : `${[item.resource, item.field].filter((part) => typeof part === 'string' && part).join(' ') || 'request'} is ${item.code.replace(/_/g, ' ')}`;
+
+/** A REST error as people read it: GitHub's message and its items' words, else
+ * the start of the body. "Validation Failed" alone says nothing, so there an
+ * item without words is named too (tavya-error 99f8e0d95f2fd5b1). */
 async function githubApiError(response: Response): Promise<GithubApiError> {
   const text = await response.text();
   let body: any;
   try { body = JSON.parse(text); } catch { /* not JSON: an HTML error page, a proxy */ }
   const errors = Array.isArray(body?.errors) ? body.errors : [];
   const said = typeof body?.message === 'string'
-    ? [body.message, ...errors.map((item: any) => typeof item === 'string' ? item : item?.message)
-      .filter((item: unknown) => typeof item === 'string' && item)].join(': ')
+    ? [body.message, ...errors.map((item: any) => githubErrorWords(item)
+      || (/^validation failed$/i.test(body.message) ? githubErrorSubject(item) : '')).filter(Boolean)].join(': ')
     : text;
   return new GithubApiError(response.status, `GitHub API ${response.status}: ${said.slice(0, 300)}`,
     errors.filter((item: unknown) => item && typeof item === 'object'));
