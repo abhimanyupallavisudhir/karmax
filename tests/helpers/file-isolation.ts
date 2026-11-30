@@ -31,3 +31,12 @@ afterAll(() => {
   for (const key of Object.keys(process.env)) if (!(key in environment)) delete process.env[key];
   Object.assign(process.env, environment);
 });
+
+// The process's server for repositories tavya hosts (registerHostedGit) is
+// registered by createExecutionServices and holds that file's store: left
+// behind, a later file's organization wiki writes through a closed database
+// ("database handle is closed", CI #3307). Imported here, after this file's
+// own hooks, so it is the module graph the file used.
+afterAll(async () => {
+  (await import('../../src/world/hosted-git.js')).registerHostedGit(undefined);
+});
