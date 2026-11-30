@@ -69,18 +69,18 @@ added.
 | --- | --- | --- |
 | **GitHub Copilot** (Pro/Pro+/Business/Enterprise) through OpenCode | **Added** | GitHub supports it "through a formal partnership" ([changelog 2026-01-16](https://github.blog/changelog/2026-01-16-github-copilot-now-supports-opencode/)). The sign-in is a non-expiring GitHub token (`refresh` = `access`, `expires: 0`) that OpenCode sends as the bearer: nothing to renew, and a sandbox gets it as is. |
 | **SuperGrok / X Premium** through OpenCode | **Built, off** (Early-access flag `supergrok-login`) | xAI: "Use your SuperGrok or X Premium subscription inside OpenCode" ([x.ai 2026-05-21](https://x.ai/news/grok-opencode)). Its refresh tokens are single-use and access tokens last an hour, so tavya must keep and renew them on its host: the grey part. xAI's terms: "You may not share your account credentials or make your account available to anyone else" ([ToS 2026-10-27](https://x.ai/legal/terms-of-service)); the AUP bars "Accessing the Services through unauthorized automated or non-human means" ([AUP 2026-08-14](https://x.ai/legal/acceptable-use-policy)). Owner decision pending. |
-| ChatGPT Plus/Pro through OpenCode | **No** | The same plan and models as tavya's native Codex sign-in (Codex's own OAuth client, `app_EMoamEEZ73f0CkXaXp7hrann`); a second refresher of one single-use token family; OpenAI asks hosted apps to join the Sign in with ChatGPT waitlist ([cookbook](https://developers.openai.com/cookbook/articles/sign-in-with-chatgpt)). |
-| Claude Pro/Max through OpenCode | **No** | Removed from OpenCode since 1.3.0; Anthropic does not permit third-party harnesses on plan credentials ([legal](https://code.claude.com/docs/en/legal-and-compliance)). |
+| ChatGPT Plus/Pro through OpenCode | **Built, off** (`chatgpt-opencode-login`, task #1098) | OpenCode's own sign-in (device code; it names itself `originator: opencode`), its own token family, renewed on the host. Still the same plan and models as tavya's native Codex sign-in, and OpenAI asks hosted apps to join the Sign in with ChatGPT waitlist ([cookbook](https://developers.openai.com/cookbook/articles/sign-in-with-chatgpt)). |
+| Claude Pro/Max through OpenCode | **Not built** (task #1098) | Removed from OpenCode since 1.3.0: the pinned 1.18.35 has no Anthropic plan sign-in at all. The only way left is a plugin that presents Claude Code's client id and headers, which is impersonation; tavya already runs the real Claude Code on a Claude plan ([legal](https://code.claude.com/docs/en/legal-and-compliance)). |
 | OpenCode Zen / Go | **Owner decision** | API keys, no renewal. Terms: "only … for your own internal use" and no making "any account, API key, credentials … available to any third party" without written approval ([ToS 2026-11-25](https://opencode.ai/legal/terms-of-service)); tavya's vault holding the key may be that. |
 | GitLab Duo through OpenCode | Wait | "Experimental" in OpenCode; each refresh invalidates both tokens (2 h access). |
 | Gemini CLI + Google AI Pro/Ultra or free | **No** | Google stopped serving them in Gemini CLI on 2026-06-18 ([transition](https://developers.googleblog.com/an-important-update-transitioning-gemini-cli-to-antigravity-cli/)). |
 | Gemini CLI + Code Assist Standard/Enterprise | **Owner decision** | Works (Google's own client, `oauth_creds.json`, `GEMINI_CLI_HOME`), but "using third-party software … to harvest or piggyback on Gemini CLI's OAuth" is banned ([FAQ](https://github.com/google-gemini/gemini-cli/blob/main/docs/resources/faq.md)) and tavya would keep the token. |
 | Gemini CLI + API key / Vertex | **No** | Same models as OpenCode on a Google key, and its README now says "Not optimized for Gemini 4+" (0.71.1); Gemini 4 is current. ACP has `session/load` but no resume or fork. |
-| Antigravity CLI (`agy acp`) + Pro/Ultra or free | **Owner decision, leaning no** | Not IDE-only: a Go CLI with ACP (load/resume/list/close). Its terms forbid "using the Service in connection with products not provided by us" ([terms §6](https://antigravity.google/terms)); credentials live only in the OS keyring; MCP over HTTP only with `--process-per-session`; not on npm. |
-| Antigravity + API key / Google Cloud | Wait | Governed by the administrator's Google Cloud terms, but brings nothing a Google key on OpenCode does not. |
+| Antigravity CLI (`agy acp`) + Pro/Ultra or free | **Built, off** (`antigravity-login`, task #1098) | A Go CLI with ACP (load/resume/list/close, no fork). Its terms forbid "using the Service in connection with products not provided by us" ([terms §6](https://antigravity.google/terms)). The keyring is not the only store: `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` keeps the sign-in in a file, which is what a server and a sandbox use. Not on npm (Google's checksummed builds). |
+| Antigravity + Gemini API key | **Built, off** (same switch) | Free once the harness existed; it is the same CLI under the same terms. |
 | Grok Build (`@xai-official/grok`, `grok agent stdio`) | Wait | ACP with load/resume/list (fork not advertised), MCP, images. With a key it duplicates OpenCode on an xAI key; its plan sign-in is the same grey question as SuperGrok above, which OpenCode already covers. |
-| Kimi Code (`@moonshot-ai/kimi-code` 2.8) | **No** | The July blocker (no fork) is gone, but "Kimi Code subscriptions are for personal interactive use only" ([guidelines](https://www.kimi.com/en/help/kimi-code/community-guidelines)); its keys already run in OpenCode. |
-| Qwen Code (`@qwen-code/qwen-code` 0.29) | **No** | Free OAuth ended 2026-04-15; the chat-plan ToS bans bots; the Coding Plan prohibits "non-interactive batch call scenarios" ([Alibaba Cloud](https://www.alibabacloud.com/help/en/model-studio/coding-plan)). Keys run in OpenCode. |
+| Kimi Code (`@moonshot-ai/kimi-code` 2.8.1) | **Built, off** (`kimi-code-login`, task #1098) | Fork, resume, load and HTTP MCP over ACP. "Kimi Code subscriptions are for personal interactive use only" and "Don't use Kimi Code for non-interactive automation" ([guidelines](https://www.kimi.com/en/help/kimi-code/community-guidelines)). The Kimi Code plan *keys* tavya ran in OpenCode are the same plan, so they are behind the same switch now. |
+| Qwen Code / Alibaba Coding Plan | **Built, off** (`qwen-coding-plan`, task #1098), through OpenCode | Qwen Code has no sign-in of its own any more (`qwen auth` is removed); the Coding Plan is an `sk-sp-` key, which Alibaba supports in OpenCode, and OpenCode ships its providers (`alibaba-coding-plan`, `-cn`). Alibaba rules out "automated scripts, custom application backends, or any non-interactive batch calling scenarios" ([Alibaba Cloud](https://www.alibabacloud.com/help/en/model-studio/coding-plan)). |
 | GitHub Copilot CLI (`copilot --acp`, preview) | Wait | GitHub's own agent, but the same Copilot plan as OpenCode above; ACP is a public preview. |
 | Cursor CLI (`agent acp`) | Wait | A new plan and models (Composer); ACP is undocumented in `--help`; MCP over ACP unverified. Next candidate, with `CURSOR_API_KEY`, once a key exists for a live check. |
 | Kiro CLI, Factory Droid, Cline CLI | Wait / no | Kiro untested; Droid and Cline bring no new plan or model (ClinePass aside). |
@@ -103,6 +103,95 @@ that capability as mandatory: every OpenCode initialization must advertise
 native fork, resume/load, and image prompts or the adapter rejects the installed
 version with an update error. It never silently degrades an admitted OpenCode
 installation to transcript replay.
+
+## Plan sign-ins behind switches (November 30, 2026, task #1098)
+
+The owner judged five plans not allowed under their vendors' current terms and
+is asking each vendor. Four are built complete and **off**, one Early-access
+flag each (`src/config/feature-flags.ts`), so the operator can turn one on in
+Installation → Early access when its vendor says yes. Each switch's tooltip
+quotes the vendor's terms in one line and says the decision is the operator's.
+
+| Plan | Switch | How it runs | Tested |
+| --- | --- | --- | --- |
+| Antigravity (Google AI Pro/Ultra; Gemini API key) | `antigravity-login` | New ACP harness `antigravity` (`agy acp`, 1.5.20, Google's sha512-checked builds, `acp-packages.ts`) | Real CLI, offline: sign-in, renewal, sandbox token (a local stand-in for Google's sign-in), turns on a key (a local Gemini API), MCP and control tools, session restore in a new sandbox, fork, quota |
+| Kimi Code plan (sign-in; plan keys) | `kimi-code-login` | ACP harness `kimi` (`kimi acp`, 2.8.1, npm), admitted; plan keys also in OpenCode | Real CLI, offline: sign-in, renewal, sandbox token, MCP and control tools, restore, native fork, models, quota |
+| Alibaba Coding Plan (Qwen) | `qwen-coding-plan` | An API key on OpenCode's own `alibaba-coding-plan` / `-cn` providers | Remote OpenCode turn (stub) |
+| ChatGPT Plus/Pro through OpenCode | `chatgpt-opencode-login` | `opencode auth login --provider openai --method "ChatGPT Pro/Plus (headless)"` | Remote OpenCode turn (stub): host renewal, access-only sandbox token |
+| Claude Pro/Max through OpenCode | — | Not built: impersonation is the only way (above) | — |
+
+**Off means absent.** With a plan's flag off for an organization: no
+subscription row, API-key vendor or harness in its console; the gateway
+refuses the sign-in and the key; the model catalog lists none of its models; a
+login or key that already exists is leased to no turn. A turn that only it
+could run waits ("Antigravity is switched off on this installation — choose
+another model, or stop this agent", marker `missing:<org>:<vendor>:operator`)
+instead of failing, and the task form says "Antigravity is switched off". The
+rule is one function of the registry (`planFlag`, `profilePlanFlag`,
+`planAllowed` in `provider-registry.ts`), applied where credentials are
+chosen (`resolveCredentialOrder`), read (`projectReadiness`) and offered
+(the gateway). SuperGrok's existing switch now follows it too.
+
+**Personal logins.** Each plan is for one person (`onePerson` on
+`OPENCODE_SUBSCRIPTIONS`, `ONE_PERSON_LOGINS`), so task #1097's rule makes
+every such login run only tasks acting for whoever added it.
+
+**Credentials never leave the host whole.** Every one of these sign-ins
+reaches a sandbox as its access token only, and the host renews it before each
+remote turn under the login's refresh lease (one refresh per token family,
+across processes), as SuperGrok's is:
+- *ChatGPT through OpenCode*: tavya calls OpenAI's token endpoint as OpenCode
+  does (`opencode-logins.ts`), naming the client the token was issued to and
+  no client headers of anyone's.
+- *Kimi Code* and *Antigravity*: tavya does not call their token endpoints at
+  all. The vendor's own CLI renews its own token on a private copy of the
+  login: `kimi login` refreshes a token in its window and asks for nothing
+  (`kimi-logins.ts`); Antigravity, given a copy marked expired, renews it when
+  a session opens over ACP (`antigravity-logins.ts`). A sandbox's Kimi token
+  has no refresh token and `expires_at: 0`, so Kimi Code there never tries to
+  renew it; Antigravity's has no refresh token (its scopes include
+  `cloud-platform`) and Antigravity uses the access token until it ends. A
+  token that lapses during a long turn retries the turn, and the retry's
+  renewal continues the same session.
+
+**Sessions.** Kimi Code and Antigravity keep each session as files of their
+own (`sessions/<workspace>/<id>/`; `conversations/<id>.db`,
+`annotations/<id>.pbtxt`, `brain/<id>/`). After every turn the session is
+closed over ACP (both write as they go; Kimi lost a turn's ending to a stop
+before this) and its files travel to the host as one document
+(`acp-session-files.mjs`), which a new sandbox imports only if it lacks the
+session, checking every path against the session's own pattern. Kimi forks
+natively; Antigravity has no `session/fork`, so its fork is a new session given
+the whole conversation — the one place an admitted harness falls short of the
+admission bar above, accepted because the owner asked for this harness.
+
+**Failures the harnesses report as finished turns.** Antigravity ends a turn
+whose model call failed with `end_turn` and a last message `⚠ agent executor
+error: … Error 429 …`; Kimi Code ends it with `end_turn` and nothing at all,
+recording `turn.ended { reason: "failed", error: { code, message } }` in its
+session. tavya reads both as the provider's failure, so a plan's quota parks
+the task on its reset like Claude's and Codex's.
+
+**What going live needs, per plan.** Turn its switch on. Then:
+- *Antigravity*: the host fetches the CLI (~100 MB) at the first sign-in or
+  model listing, each new sandbox at its first turn, from
+  `storage.googleapis.com`; Daytona Tier 1–2 may not reach it (unchecked) —
+  bake `/opt/karmax/bin/antigravity` into the template then. Its model calls
+  go to `daily-cloudcode-pa.googleapis.com` (sign-in) or the Gemini API (key).
+- *Kimi Code*: nothing (baked into `environments/browser`; the next template
+  build carries it). Its package asks for Node ≥ 22.19; sandboxes and the host
+  run 22.16, on which every test passed.
+- *Coding Plan*: nothing; a mainland China plan uses the `-cn` provider.
+- *ChatGPT through OpenCode*: nothing.
+
+**Live tests** (`tests/plan-logins-live.test.ts`, skipped without each
+secret): `KARMAX_LIVE_ANTIGRAVITY_HOME` (a test sign-in made with file token
+storage) and/or `GEMINI_API_KEY`; `KARMAX_LIVE_KIMI_HOME` (a test sign-in;
+written back after its single-use refresh) and/or `KARMAX_LIVE_KIMI_KEY`;
+`KARMAX_LIVE_CHATGPT_OPENCODE_AUTH` (a test login's auth.json, written back);
+`KARMAX_LIVE_QWEN_CODING_PLAN_KEY`; each with `E2B_API_KEY` and/or
+`DAYTONA_API_KEY`. The `live` workflow's Daytona job runs the key cases with
+`LIVE_GEMINI_API_KEY`, `LIVE_KIMI_CODE_KEY` and `LIVE_QWEN_CODING_PLAN_KEY`.
 
 ## What the ACP adapter guarantees
 
@@ -174,11 +263,11 @@ For the requested Kimi design workflow, use:
   in-memory with `https://api.kimi.com/coding/v1`, retaining OpenCode's real
   client identity. The key is resolved from the encrypted vault just in time.
 
-This provides Kimi model access, not use of a Kimi Code consumer subscription.
-The latter remains unavailable until the native harness meets the fork
-requirement. Likewise, Google models use an API key or Vertex credentials;
-Karmax does not represent a Google consumer subscription as portable model API
-access.
+Kimi Code membership keys are the Kimi Code plan, so since task #1098 they run
+only where the `kimi-code-login` switch is on, like the plan's sign-in in the
+native Kimi Code harness (§ Plan sign-ins behind switches). In OpenCode, Google
+models use an API key or Vertex credentials; a Google AI Pro/Ultra sign-in runs
+only in the Antigravity harness, behind its own switch.
 
 For Gemini or Grok models through OpenCode, use a `google/...` or `xai/...` model
 id and the matching `google` or `xai` API-key credential. Model credentials are
