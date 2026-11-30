@@ -193,18 +193,19 @@ describe('per-repository branches', () => {
         params: { prompt: 'x', base: 'main', target: 'main', _repositoryBranchesResolved: true,
           repoBranches: { [appUrl]: { base: 'main', target: 'main' }, [libUrl]: { base: 'master', target: 'master' } } } });
       await core.createWorld({ taskId: task.id, repos: [appUrl, libUrl], base: 'main', target: 'main', kind: 'fake-cloud' });
-      expect(received.repositoryBranches).toEqual({ [appUrl]: { base: 'main' }, [libUrl]: { base: 'master', target: 'master' },
-        [wikiUrl]: { base: 'main', target: 'main' } });
+      // Each target named for a repository is that repository's own choice: never stood in for.
+      expect(received.repositoryBranches).toEqual({ [appUrl]: { base: 'main', targetInherited: false },
+        [libUrl]: { base: 'master', target: 'master', targetInherited: false }, [wikiUrl]: { base: 'main', target: 'main', targetInherited: false } });
 
       // A sub-task stacks on its parent's branch in every repository instead.
       const child = await store.createTask({ projectId: project.id, title: 'Child', workflow: 'software-dev', workflowVersion: '1.27.0',
         parentTaskId: task.id, params: { prompt: 'x', repoBranches: { [libUrl]: { base: 'master' } } } });
       await core.createWorld({ taskId: child.id, repos: [appUrl, libUrl], base: `tavya/${task.id}`, target: `tavya/${task.id}`, kind: 'fake-cloud' });
-      expect(received.repositoryBranches[libUrl]).toEqual({ base: `tavya/${task.id}`, target: `tavya/${task.id}` });
+      expect(received.repositoryBranches[libUrl]).toEqual({ base: `tavya/${task.id}`, target: `tavya/${task.id}`, targetInherited: false });
       // The project wiki too: a sub-task's wiki edits land with its parent's
       // proposal, so a sub-task that merges its parent's branch cannot carry
       // the parent's unreviewed wiki commits onto main (pramana#39).
-      expect(received.repositoryBranches[wikiUrl]).toEqual({ base: `tavya/${task.id}`, target: `tavya/${task.id}` });
+      expect(received.repositoryBranches[wikiUrl]).toEqual({ base: `tavya/${task.id}`, target: `tavya/${task.id}`, targetInherited: false });
     });
   });
 });

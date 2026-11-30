@@ -166,7 +166,7 @@ import { destroyWorldServices } from '../world/services.js';
 import { sameRepository } from '../world/repository-identity.js';
 import { STORAGE_POLICY } from '../world/managed-storage.js';
 import { forkDevelopmentSources, forkRecordedAuthority, type ForkWorldSource } from '../world/fork.js';
-import { REPOSITORY_BRANCHES_RESOLVED_PARAM, normalizeRepoBranches, repoBranchesFor } from '../platform/branch-defaults.js';
+import { REPOSITORY_BRANCHES_RESOLVED_PARAM, TARGET_CHOSEN_PARAM, normalizeRepoBranches, planRepositoryBranches, repoBranchesFor } from '../platform/branch-defaults.js';
 
 /** A sub-task's task param: the versions of its parent's writable resources it starts from. */
 const PARENT_RESOURCES_PARAM = '_parentResources';
@@ -2610,28 +2610,24 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // to merge back into. prepareChildTask publishes this parent ref before
       // provisioning, including repositories attached after the parent started.
       const childStack = Boolean(taskRecord?.parentTaskId && args.base);
-      // The task's own per-repository branches (resolved and persisted when it
-      // was queued) outrank every project-level policy. A repository whose
-      // target is the common one stays unpinned, so a retarget still moves it.
+      // Each repository's branches, in order: the task's own per-repository
+      // entry (resolved and persisted when it was queued) or its project's
+      // attachment policy, the forked task's own branches for it, then the
+      // common pair (planRepositoryBranches). A common target nobody chose is
+      // inherited: a repository lacking it lands on its own default.
       const taskRepoBranches = normalizeRepoBranches(taskRecord?.params.repoBranches);
-      const repositoryBranches: Record<string, { base: string; target?: string }> = Object.fromEntries(worldSources.flatMap((source, index) => {
-        const own = childStack ? undefined : repoBranchesFor(taskRepoBranches, [requestedSources[index], transportSources[index], source]);
-        const ownBase = own?.base ?? args.base;
-        if (own && ownBase) return [[source, { base: ownBase,
-          ...(own.target && own.target !== (args.target ?? args.base) ? { target: own.target } : {}) }]];
+      const common = { base: args.base, target: args.target, resolved: commonBranchesResolved,
+        targetChosen: taskRecord?.params[TARGET_CHOSEN_PARAM] === true };
+      const repositoryBranches: NonNullable<WorldSpec['repositoryBranches']> = Object.fromEntries(worldSources.flatMap((source, index) => {
         const candidate = linkedRepositories.find((entry) => sameRepository(entry.repository.sshUrl, transportSources[index]!));
-        if (!candidate) return [];
-        if (childStack) return [[source, { base: args.base, target: args.target ?? args.base }]];
-        // New task records have already resolved the common base/target through
-        // task → project → organization → repository fallback. Only an explicit
-        // per-repository policy may override those values. Records without the
-        // marker predate that resolver, so retain the old catalog fallback for
-        // already-queued/in-flight work whose input may still say "main".
-        if (commonBranchesResolved && !candidate.baseBranch && !candidate.targetBranch) return [];
-        const base = candidate.baseBranch ?? (commonBranchesResolved ? args.base : candidate.repository.defaultBranch);
-        const target = candidate.targetBranch
-          ?? (candidate.baseBranch ? base : commonBranchesResolved ? args.target ?? base : candidate.repository.defaultBranch);
-        return [[source, { base, target }]];
+        const saved = forkSource?.repos.find((repo) => sameRepository(repo.source, source)
+          || sameRepository(repo.source, transportSources[index]!));
+        const plan = planRepositoryBranches({ common, childStack,
+          own: childStack ? undefined : repoBranchesFor(taskRepoBranches, [requestedSources[index], transportSources[index], source]),
+          ...(candidate ? { attachment: { baseBranch: candidate.baseBranch, targetBranch: candidate.targetBranch,
+            defaultBranch: candidate.repository.defaultBranch } } : {}),
+          ...(saved ? { fork: { base: saved.base, target: saved.target } } : {}) });
+        return plan ? [[source, plan]] : [];
       }));
       const repositoryAuthorities: Record<string, 'project' | 'origin'> = Object.fromEntries(worldSources.flatMap((source, index) =>
         githubIsAuthority && githubSlug(transportSources[index]!) ? [[source, 'origin' as const]] : []));
@@ -2646,21 +2642,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // it stacks on the parent's branch and reaches main with the parent's
       // proposal. Otherwise a sub-task that merged its parent's branch carried
       // the parent's unreviewed wiki commits onto main (pramana#39).
-      if (wikiRoot && requestedSources.includes(wikiRoot))
-        repositoryBranches[remote ? worldSources[worldSources.length - 1]! : wikiRoot] = childStack
-          ? { base: args.base!, target: args.target ?? args.base! }
-          : { base: PROJECT_WIKI_BRANCH, target: PROJECT_WIKI_BRANCH };
-      if (forkSource) {
-        for (const [index, source] of worldSources.entries()) {
-          const saved = forkSource.repos.find((repo) => sameRepository(repo.source, source)
-            || sameRepository(repo.source, transportSources[index]!));
-          if (saved) repositoryBranches[source] = { base: saved.base,
-            // Companion and explicit repository destinations outrank the
-            // task-wide target, including when an attempt inherits that field.
-            target: repositoryBranches[source]?.target
-              ?? (typeof taskRecord?.params.target === 'string' ? args.target || args.base
-                : saved.target || args.target || args.base) };
-        }
+      // A fork's wiki starts from its source's wiki checkout and still lands there.
+      if (wikiRoot && requestedSources.includes(wikiRoot)) {
+        const wikiSource = remote ? worldSources[worldSources.length - 1]! : wikiRoot;
+        const saved = forkSource?.repos.find((repo) => sameRepository(repo.source, wikiSource) || sameRepository(repo.source, wikiRoot));
+        repositoryBranches[wikiSource] = { base: saved?.base ?? (childStack ? args.base! : PROJECT_WIKI_BRANCH),
+          target: childStack ? args.target ?? args.base! : PROJECT_WIKI_BRANCH, targetInherited: false };
       }
       if (linkedRepositories.length || wikiRepository || hasCatalogedLocalSource) {
         if (!deps.githubApp && remote && !linkedRepositories.every(({ repository }) => isHostedRepository(repository)))
@@ -2755,6 +2742,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               ...(args.multiPr ? { layout: 'nested' as const } : {}),
               base: args.base,
               target: args.target,
+              // Nobody chose the common target: a repository lacking it lands on its own default.
+              ...(!childStack && !common.targetChosen ? { targetInherited: true } : {}),
               branch: args.branch,
               resetBranch: args.resetBranch,
               copyGlobs: args.copyGlobs,

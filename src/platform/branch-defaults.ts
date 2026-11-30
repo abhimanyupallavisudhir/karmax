@@ -93,3 +93,77 @@ export function applyRepoBranches(resolved: Record<string, unknown>, layers: (Re
   if (first?.target) resolved.target = first.target;
   resolved.repoBranches = map;
 }
+
+/** Set (true) on a task record whose common target someone chose for this task:
+ * its own value, differing from what it would inherit (its project's or
+ * organization's default, else its first repository's) and from where the task
+ * it forks lands. Only a chosen target is applied to a repository that lacks
+ * it, and refused there before the task starts; an inherited one gives way to
+ * the repository's own branches (wiki features/branches-per-repo). */
+export const TARGET_CHOSEN_PARAM = '_targetChosen';
+
+/** Whether a task's own common target is a choice rather than an inherited
+ * name: set, and different from both what it would inherit and the branch the
+ * task it forks lands on. */
+export function targetChosen(own: unknown, inherited: string | undefined, forkLanding: string | undefined): boolean {
+  const name = typeof own === 'string' ? own.trim() : '';
+  return Boolean(name) && name !== inherited && name !== forkLanding;
+}
+
+/** One repository's branches for a new world. `target` is omitted where the
+ * repository follows the task's common target unpinned. `targetInherited`:
+ * nobody chose that target for this repository, so a repository without it
+ * lands on its own default branch instead of failing Setup; undefined where
+ * the repository follows the common target (the world's own flag applies). */
+export interface RepositoryBranchPlan { base: string; target?: string; targetInherited?: boolean }
+
+export interface RepositoryBranchInputs {
+  /** The task's common pair; `targetChosen` per TARGET_CHOSEN_PARAM; `resolved`
+   * per REPOSITORY_BRANCHES_RESOLVED_PARAM. */
+  common: { base?: string; target?: string; targetChosen: boolean; resolved: boolean };
+  /** The task's own per-repository entry (its `repoBranches`). */
+  own?: { base?: string; target?: string };
+  /** The project's attachment of this repository: its branch policy and default branch. */
+  attachment?: { baseBranch?: string; targetBranch?: string; defaultBranch: string };
+  /** This repository's checkout in the task being forked, when the fork starts from it. */
+  fork?: { base: string; target?: string };
+  /** A sub-task stacked on its parent's branch in every repository. */
+  childStack?: boolean;
+}
+
+/**
+ * Where one repository of a task starts and lands, in order: an explicit
+ * per-repository choice (the task's own entry, its project's attachment
+ * policy), the forked task's branches for that repository, then the task's
+ * common pair. A common target nobody chose never overrides the fork source's
+ * own target for a repository (thesis #12: the common "master" replaced cv's
+ * "main"). Undefined: the repository follows the common pair as it is.
+ */
+export function planRepositoryBranches(input: RepositoryBranchInputs): RepositoryBranchPlan | undefined {
+  const { common, own, attachment, fork, childStack } = input;
+  const commonTarget = common.target ?? common.base;
+  let plan: RepositoryBranchPlan | undefined;
+  /** A target this repository was given on its own, never stood in for. */
+  let ownTarget: string | undefined;
+  const ownBase = own?.base ?? common.base;
+  if (!childStack && own && ownBase) {
+    ownTarget = own.target;
+    plan = { base: ownBase, ...(own.target && own.target !== commonTarget ? { target: own.target } : {}) };
+  } else if (attachment && childStack && common.base) {
+    // Stacked on the parent's published branch in every repository.
+    plan = { base: common.base, target: commonTarget };
+    ownTarget = commonTarget;
+  } else if (attachment && (!common.resolved || attachment.baseBranch || attachment.targetBranch)) {
+    // Records without the resolved marker predate the common resolver and keep
+    // the catalog fallback; otherwise only an explicit attachment policy applies.
+    const base = attachment.baseBranch ?? (common.resolved ? common.base! : attachment.defaultBranch);
+    ownTarget = attachment.targetBranch ?? (attachment.baseBranch ? base : attachment.defaultBranch);
+    plan = { base, target: ownTarget };
+  }
+  if (fork) {
+    const target = ownTarget ?? (common.targetChosen ? commonTarget : fork.target || commonTarget);
+    return target ? { base: fork.base, target, targetInherited: !ownTarget && !common.targetChosen } : { base: fork.base };
+  }
+  if (plan && ownTarget) plan.targetInherited = false;
+  return plan;
+}
