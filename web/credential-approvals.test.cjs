@@ -118,6 +118,11 @@ const noted = credentialRequestRows([{ ...request, audience: ['user:ann'], via: 
   [{ id: 'vi_1', label: 'Example login' }]);
 ok(noted.includes('Billing needs &lt;our&gt; login'), 'the parent\'s note shows, escaped');
 ok(!rows.includes('Via '), 'a top-level task request names no parent');
+// A request made again although an earlier one was decided says why (indike-org #36).
+const again = credentialRequestRows([{ ...request, mode: 'reveal', asksAgain: 'The earlier approval let the agent use it without seeing it; this asks to show it the <value>.' }],
+  [{ id: 'vi_1', label: 'Cloudflare token' }]);
+ok(again.includes('Asked again: The earlier approval let the agent use it without seeing it; this asks to show it the &lt;value&gt;.'), 'a request asked again says why, escaped');
+ok(!rows.includes('Asked again'), 'a first request says nothing of the kind');
 
 // Recent decisions say who decided — a task's agent as that agent, never the
 // person it acts for (preq_mwzzs9mwfe0322d123: #1064's agent's denial read as the owner's).

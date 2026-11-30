@@ -14,6 +14,8 @@ import { buildAdapters } from '../agent/adapters.js';
 import { ProfileResolver, seedProfiles } from '../agent/profiles.js';
 import { TokenAuthority, connectLiveAuthority } from '../platform/tokens.js';
 import { AuthorizationService } from '../platform/authorization.js';
+import { credentialApproverCheck } from '../platform/owner-authority.js';
+import { connectVaultApprovers } from '../autonomy/vault-items.js';
 import { CLOUD_WORLD_PROVIDERS, WorldProviderConnectionService } from '../world/connections.js';
 import { E2BWorldProvider } from '../world/e2b.js';
 import { DaytonaWorldProvider } from '../world/daytona.js';
@@ -57,7 +59,10 @@ export async function createExecutionServices(input: {
   const tokens = new TokenAuthority(store);
   // Every delegation is as strong as its person's live authority: each mint and
   // use checks they still hold access where its task acts (SPEC §8.2).
-  connectLiveAuthority(tokens, await AuthorizationService.create(store));
+  const authorization = await AuthorizationService.create(store);
+  connectLiveAuthority(tokens, authorization);
+  // A credential allowed "for this task" holds while its person could allow it again.
+  connectVaultApprovers(credentialApproverCheck(authorization));
   const providerConnections = new WorldProviderConnectionService(store, broker);
   if (bootstrap) await providerConnections.importEnvironment();
   const referenceKeys = await WorldReferenceKeys.create(broker, bootstrap);

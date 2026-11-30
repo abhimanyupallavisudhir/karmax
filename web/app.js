@@ -26613,6 +26613,7 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
             ${request.dismissed ? ignoredChip() : ''}
           </div>
           ${requestReasonLine(request, request.why, inTask)}
+          ${request.asksAgain ? `<div class="approval-request-help">Asked again: ${esc(request.asksAgain)}</div>` : ''}
           ${subTaskAskLine(request)}
           ${request.kind === 'reset' ? `<div class="approval-request-help">Update it in the vault or send the task a reset code, then allow it; ${siteNameMarkup()} resumes the agent.</div>`
             : request.mode === 'reveal' ? `<div class="approval-request-warn">The agent will see it in plain text: it goes to the model provider and may end up in training data.</div>`

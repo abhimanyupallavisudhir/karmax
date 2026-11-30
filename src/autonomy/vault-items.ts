@@ -176,6 +176,10 @@ export interface CredentialAccessRequest {
   audience?: string[];
   /** A sub-task's request: the parent it came through, and its agent's note. */
   via?: Via;
+  /** Why this task is asked again although a person decided an earlier
+   * request of it for this item ("… allowed it once, and that use is spent").
+   * Said to the person and to the agent, so neither is left guessing. */
+  asksAgain?: string;
   createdAt: number;
   /** Human-facing task metadata added by the gateway; never persisted in the
    * organization-scoped request record. */
@@ -202,7 +206,30 @@ export interface VaultItemStore {
    * standalone vaults with no tasks to announce on. */
   appendEvent?(event: { taskId: string; type: string; ts: number; payload: Record<string, unknown> }): Promise<number>;
   taskAttribution?(taskId: string): Promise<{ organizationId: string; projectId?: string } | undefined>;
+  /** A person's name, for a request that says who allowed it before. */
+  userDisplayName?(userId: string): Promise<string | undefined>;
 }
+
+/** Whether a person may still approve requests for `item` from a task of
+ * `projectId`: what resolving one takes (the gateway's ownerRefusal). */
+export type VaultApproverCheck = (userId: string,
+  scope: { organizationId: string; projectId?: string; ownerProjectId?: string }) => Promise<boolean>;
+
+let approverCheck: VaultApproverCheck | undefined;
+
+/** Production connects the live check (runtime/execution-services.ts): an
+ * approval "for this task" holds while the person who gave it could give it
+ * again, as a task's delegation holds while its person acts (#1081). Without
+ * one (tests, standalone vaults) only a closed account ends it. */
+export function connectVaultApprovers(check: VaultApproverCheck | undefined): void {
+  approverCheck = check;
+}
+
+/** A person's decision that answers later asks for the rest of a task. */
+const forTheTask = (request: CredentialAccessRequest) =>
+  request.status === 'granted' && (request.resolution?.action === 'task' || request.resolution?.action === 'always');
+/** A reveal also lets the agent use it without seeing it. */
+const modeCovers = (granted: AccessMode, asked: AccessMode) => granted === asked || granted === 'reveal';
 
 // Items and access requests are ORGANIZATION resources (the tenant boundary):
 // one org's agents must never see another's credentials. Grants and one-shot
@@ -876,8 +903,71 @@ export class VaultItems {
     if (taskId && !opts.ambient && (await this.takePass(taskId, item.id, mode, opts.consume ?? false))) return { status: 'granted' };
     if (!(await this.covered(caps, taskId, item))) return { status: 'needs_approval', reason: 'this task was not granted this credential' };
     const policy = mode === 'reveal' ? policyForTask.reveal : policyForTask.use;
-    if (policy !== 'auto') return { status: 'needs_approval', reason: `"${item.label}" requires per-${mode} approval (${taskId ? 'task' : 'item'} policy)` };
+    // "Allow for this task" answers this ask, whichever run, turn, agent or
+    // machine makes it (indike-org #36: it once left only the one-shot pass).
+    if (policy !== 'auto' && !(taskId && (await this.taskApproval(taskId, item, mode)).holds))
+      return { status: 'needs_approval', reason: `"${item.label}" requires per-${mode} approval (${taskId ? 'task' : 'item'} policy)` };
     return { status: 'granted' };
+  }
+
+  /** The tasks whose approvals answer `taskId`'s asks: itself, then the tasks
+   * a sub-task acts for (delegation.ts), nearest first. */
+  private async approvingTasks(taskId: string): Promise<string[]> {
+    const tasks = this.store as { getTask?(id: string): Promise<TaskRecord | undefined> };
+    if (!tasks.getTask) return [taskId];
+    return [taskId, ...(await delegatingAncestors(tasks as { getTask(id: string): Promise<TaskRecord | undefined> }, taskId)).map((task) => task.id)];
+  }
+
+  /**
+   * A person's approval "for this task" (`resolve`'s `task` or `always`) that
+   * answers this ask: given to this task or to one a sub-task acts for, for
+   * this mode or a reveal. The decided request is its record, so it lasts as
+   * long as the task does. It `holds` while the person who gave it could give
+   * it again; one that no longer does is `lapsed`.
+   */
+  private async taskApproval(taskId: string, item: VaultItem, mode: AccessMode):
+    Promise<{ holds?: CredentialAccessRequest; lapsed?: CredentialAccessRequest }> {
+    const tasks = await this.approvingTasks(taskId);
+    const approvals = (await this.requests()).filter((request) => tasks.includes(request.taskId)
+      && request.itemId === item.id && forTheTask(request) && modeCovers(request.mode, mode)).reverse();
+    for (const approval of approvals) if (await this.approverHolds(approval, item)) return { holds: approval };
+    return approvals[0] ? { lapsed: approvals[0] } : {};
+  }
+
+  /** Whether the person who decided `request` may still approve `item`. An
+   * Avatār or a task's agent is checked for its own authority as it decides. */
+  private async approverHolds(request: CredentialAccessRequest, item: VaultItem): Promise<boolean> {
+    const by = request.resolution?.by ?? '';
+    if (!by.startsWith('user:')) return true;
+    const userId = by.slice('user:'.length);
+    if (await this.store.kvGet(`account-closed:${userId}`)) return false;
+    if (!approverCheck) return true;
+    const projectId = (await this.store.taskAttribution?.(request.taskId))?.projectId ?? request.projectId;
+    return approverCheck(userId, { organizationId: this.organizationId, ...(projectId ? { projectId } : {}),
+      ...(item.ownerProjectId ? { ownerProjectId: item.ownerProjectId } : {}) }).catch(() => false);
+  }
+
+  /** Why this task is asked again for `item` although a person decided an
+   * earlier request of it: said on the new request. */
+  private async whyAskedAgain(taskId: string, item: VaultItem, mode: AccessMode): Promise<string | undefined> {
+    const approval = await this.taskApproval(taskId, item, mode);
+    if (approval.lapsed && !approval.holds)
+      return `${await this.personName(approval.lapsed.resolution!.by)} allowed it for this task, but can no longer approve it.`;
+    const tasks = await this.approvingTasks(taskId);
+    const last = (await this.requests()).filter((request) => tasks.includes(request.taskId)
+      && request.itemId === item.id && request.status === 'granted' && (request.kind ?? 'access') === 'access').at(-1);
+    if (!last?.resolution) return undefined;
+    if (forTheTask(last) && !modeCovers(last.mode, mode))
+      return 'The earlier approval let the agent use it without seeing it; this asks to show it the value.';
+    if (last.resolution.action === 'once') return `${await this.personName(last.resolution.by)} allowed it once, and that use is spent.`;
+    return undefined;
+  }
+
+  private async personName(by: string): Promise<string> {
+    if (by.startsWith('user:')) return (await this.store.userDisplayName?.(by.slice('user:'.length))) ?? 'Someone';
+    if (by.startsWith('avatar:')) return 'An Avatār';
+    if (by.startsWith('task-agent:') || by.startsWith('task:')) return 'A task’s agent';
+    return 'Someone';
   }
 
   /** Resolve a secret field AFTER an access decision granted it. Audited. */
@@ -1018,9 +1108,11 @@ export class VaultItems {
         return { status: 'denied', reason: decision.reason, itemId: item.id };
       }
     }
-    const parked = (await this.park({ ...args, mode, kind, itemId: item.id }));
+    const asksAgain = kind === 'reset' ? undefined : (await this.whyAskedAgain(args.taskId, item, mode));
+    const parked = (await this.park({ ...args, mode, kind, itemId: item.id, ...(asksAgain ? { asksAgain } : {}) }));
     (await this.store.appendAudit({ principalId: `task:${args.taskId}`, action: 'vault.requested', detail: { itemId: item.id, mode, kind, status: 'needs_approval' } }));
-    return { status: 'needs_approval', reason: kind === 'reset' ? `reported invalid: "${item.label}" — the human will update it (or send a reset code)` : undefined, requestId: parked.id, itemId: item.id,
+    return { status: 'needs_approval', reason: kind === 'reset' ? `reported invalid: "${item.label}" — the human will update it (or send a reset code)`
+      : parked.asksAgain ? `asked again: ${parked.asksAgain}` : undefined, requestId: parked.id, itemId: item.id,
       ...(this.raised.has(parked) ? { raised: parked } : {}) };
   }
 
@@ -1029,11 +1121,12 @@ export class VaultItems {
    * (request_credential, a blocked reveal, fill or session restore): the
    * conversation, the inbox and notifications all learn of it from that event,
    * and a route that forgot to emit it left the ask invisible until a reload. */
-  private async park(args: { taskId: string; projectId?: string; itemId?: string; domain?: string; name?: string; field?: VaultFieldName; mode: AccessMode; kind?: 'access' | 'reset'; why?: string; urgency?: Urgency; via?: Via }): Promise<CredentialAccessRequest> {
+  private async park(args: { taskId: string; projectId?: string; itemId?: string; domain?: string; name?: string; field?: VaultFieldName; mode: AccessMode; kind?: 'access' | 'reset'; why?: string; urgency?: Urgency; via?: Via; asksAgain?: string }): Promise<CredentialAccessRequest> {
     return this.store.transaction(async () => {
     await this.lockVault();
     const all = (await this.requests());
-    const existing = all.find((r) => r.status === 'pending' && r.taskId === args.taskId && r.mode === args.mode
+    // A pending reveal answers a use too: allowing it covers both.
+    const existing = all.find((r) => r.status === 'pending' && r.taskId === args.taskId && modeCovers(r.mode, args.mode)
       && (r.kind ?? 'access') === (args.kind ?? 'access')
       && (args.itemId ? r.itemId === args.itemId : !r.itemId && r.domain === args.domain && r.name === args.name));
     if (existing) return existing;
@@ -1049,6 +1142,7 @@ export class VaultItems {
       ...(args.kind === 'reset' ? { kind: 'reset' as const } : {}),
       ...(args.why ? { why: args.why } : {}),
       ...(args.via ? { via: args.via } : {}),
+      ...(args.asksAgain ? { asksAgain: args.asksAgain } : {}),
       status: 'pending',
       createdAt: Date.now(),
     };
@@ -1075,7 +1169,7 @@ export class VaultItems {
         requestId: req.id, status: 'approval-needed', mode: req.mode, kind: req.kind ?? 'access',
         ...(req.itemId ? { itemId: req.itemId } : {}), ...(req.domain ? { domain: req.domain } : {}),
         ...(req.name ? { name: req.name } : {}),
-        ...(req.why ? { why: req.why } : {}), ...(urgency ? { urgency } : {}),
+        ...(req.why ? { why: req.why } : {}), ...(req.asksAgain ? { asksAgain: req.asksAgain } : {}), ...(urgency ? { urgency } : {}),
         ...(req.audience ? { audience: req.audience } : {}), ...(req.via ? { via: req.via } : {}),
       } }));
     }
