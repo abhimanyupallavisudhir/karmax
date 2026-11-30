@@ -33,6 +33,10 @@ export interface GalleryArtifact {
    * copy, else its world), or the repository's current file at `path`. */
   source: 'review' | 'repository';
   index?: number;
+  /** The Review action's target, which opens it whatever its index is by then. */
+  target?: string;
+  /** Its saved copy's id, when it has one. */
+  artifact?: string;
   /** When it was attached. */
   at: number;
   bytes?: number;
@@ -76,8 +80,8 @@ export async function projectArtifactGallery(deps: GalleryDeps, projectId: strin
       const previous = latest.get(where);
       if (previous && previous.at >= at) return;
       latest.set(where, { projectId, path: where, name, label: String(action.label || name), taskId: task.id,
-        ...(task.num != null ? { num: task.num } : {}), title: task.title, state, source: 'review', index: i, at,
-        ...(usable ? { bytes: usable.bytes } : {}), mediaType: usable?.mediaType ?? mediaTypeOf(name), saved: !!usable });
+        ...(task.num != null ? { num: task.num } : {}), title: task.title, state, source: 'review', index: i, target, at,
+        ...(usable ? { bytes: usable.bytes, artifact: usable.id } : {}), mediaType: usable?.mediaType ?? mediaTypeOf(name), saved: !!usable });
     });
   }
   // A finished task's file: the repository's latest, unless deleted there; else its saved copy.
@@ -91,7 +95,7 @@ export async function projectArtifactGallery(deps: GalleryDeps, projectId: strin
       const there = presence.get(item.path);
       if (there?.state === 'deleted') continue;
       if (there?.state === 'present' && options.repository) {
-        const { index: _index, ...rest } = item;
+        const { index: _index, target: _target, artifact: _artifact, ...rest } = item;
         out.push({ ...rest, source: 'repository', ...(there.size !== undefined ? { bytes: there.size } : {}) });
         continue;
       }

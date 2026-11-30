@@ -2,6 +2,7 @@ import * as __asyncCollections from '../util/async-collections.js';
 import { CEO_KEY } from '../domain/coordinator.js';
 import { cleanedReviewFiles } from '../domain/changed-files.js';
 import { withSpendResolutions } from './spend-review.js';
+import { withReviewArtifacts } from '../store/review-artifacts.js';
 import { autonomyRoute, projectAutonomy, setUpAutonomy } from './autonomous-projects.js';
 import type { AutonomyScope, ProjectAutonomy } from '../domain/autonomous-projects.js';
 import { resolvePaymentPolicy, samePaymentPolicy, validatePaymentPolicy, withPolicyCurrency } from '../autonomy/payments.js';
@@ -4642,6 +4643,7 @@ export class KarmaxApi {
       const reviewInfo = cleanedReviewFiles(view.reviewInfo);
       if (reviewInfo !== view.reviewInfo) view = { ...view, reviewInfo };
       view = await withSpendResolutions(this.deps.store, taskId, view);
+      view = await withReviewArtifacts(this.deps.store, taskId, view);
       if (computerResizable(view) && !(view.editableParams ?? []).includes('computer'))
         view = { ...view, editableParams: [...(view.editableParams ?? []), 'computer'] };
       if (computerResizable(view)) {

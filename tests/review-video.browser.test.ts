@@ -182,7 +182,7 @@ it('a ~100 MB saved video starts playing in the Review viewer', async () => {
     expect(deliveredAll === undefined || deliveredAll > playingAt).toBe(true);
     expect(delivered).toBeLessThan(80 * MB);
     expect(statuses).toContain(206);
-    expect(resolves).toBe(2);
+    expect(resolves).toBe(3); // the thumbnail, the click, and the fresh URL
     // Download stays available, from the same signed URL asking to be saved
     // (a browser ignores `download` on a link to the artifact edge's origin).
     const src = await player.getAttribute('src');
