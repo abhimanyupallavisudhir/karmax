@@ -65,4 +65,50 @@ describe('Actions evidence through agent transports and the real gateway', () =>
       expect(JSON.stringify((await store.eventsSince(task.id, 0)))).not.toMatch(/Update complete|installation-secret|readiness passed/);
     } finally { await server.close(); (await store.close()); }
   });
+
+  it('lets a task whose project has no repository dispatch on one it is authorized in, and names the project when it is not', async () => {
+    const store = (await Store.create(':memory:'));
+    const tokens = new TokenAuthority(store);
+    const org = (await store.createOrganization({ name: 'Acme', ownerUserId: 'owner' }));
+    const office = (await store.createProject('Office', {}, org.id));
+    const app = (await store.createProject('App', {}, org.id));
+    const connection = (await store.upsertGitConnection({ organizationId: org.id, provider: 'github',
+      installationId: '1', accountLogin: 'acme', accountType: 'Organization' }));
+    const repository = (await store.upsertRepository({ organizationId: org.id, provider: 'github', providerId: '1',
+      owner: 'acme', name: 'app', sshUrl: 'git@github.com:acme/app.git', defaultBranch: 'master', private: true,
+      gitConnectionId: connection.id }));
+    (await store.attachProjectRepository({ projectId: app.id, repositoryId: repository.id }));
+    const task = (await store.createTask({ projectId: office.id, title: 'Co-ordinate', workflow: 'software-dev', workflowVersion: '1.0.0', params: { prompt: 'Run it' } }));
+    const mint = async (scope: { projectIds?: string[] }) => (await tokens.mint({ taskId: task.id, profileId: 'do', principal: 'user:owner',
+      organizationId: org.id, ceiling: ['github:actions:*'], grantorCaps: ['github:actions:*'], ...scope })).token;
+    const sent: Array<{ path: string; body: unknown }> = [];
+    const actions = new GithubActionsApi('installation-secret', { fetch: (async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/dispatches')) {
+        sent.push({ path: url.pathname, body: JSON.parse(String(init?.body)) });
+        return new Response(null, { status: 204 });
+      }
+      return Response.json({ total_count: 0, workflow_runs: [] });
+    }) as typeof fetch });
+    const client = {} as any;
+    const api = new KarmaxApi({ store, tokens, client, taskQueue: 'test', githubApp: { actions: () => actions } as any });
+    const gateway = (await Gateway.create({ api, store, tokens, client, taskQueue: 'test', staticDir: '.',
+      bus: new KarmaxBus(), contributions: new ContributionRegistry(), overlays: new Overlays(),
+      worlds: new WorldRegistry(), agentInfo: { provider: 'mock', reason: 'test' } }));
+    const server = await gateway.listen(await findFreePortFrom(48680));
+    try {
+      const promote = { repository: 'acme/app', workflow: 'promote.yml', ref: 'master', inputs: { sha: 'a'.repeat(40) } };
+      const everywhere = httpOps(server.url, await mint({}));
+      await everywhere.dispatchGithubActionsWorkflow(promote);
+      expect(sent).toEqual([{ path: '/repos/acme/app/actions/workflows/promote.yml/dispatches',
+        body: expect.objectContaining({ ref: 'refs/heads/master', inputs: promote.inputs }) }]);
+      expect(await everywhere.listGithubActionsRuns({ repository: 'acme/app', workflow: 'promote.yml' })).toMatchObject({ runs: [] });
+      await expect(everywhere.listGithubActionsRuns({})).rejects.toMatchObject({ status: 409,
+        message: expect.stringContaining(`Project "Office" (${office.id}) has no GitHub repository`) });
+      const officeOnly = httpOps(server.url, await mint({ projectIds: [office.id] }));
+      await expect(officeOnly.dispatchGithubActionsWorkflow(promote)).rejects.toMatchObject({ status: 403,
+        message: expect.stringContaining(`refused in its project "App" (${app.id})`) });
+      expect(sent).toHaveLength(1);
+    } finally { await server.close(); (await store.close()); }
+  });
 });

@@ -8,6 +8,9 @@ import { EXPLANATIONS_ENABLED } from '../config/features.js';
  * has an explicit capability binding — so an omission here is both undiscoverable
  * *and* untested. When a route is added to `src/gateway/server.ts`, add it here.
  */
+/** The `repository` argument of every GitHub Actions tool (KarmaxApi.githubActionsTask). */
+export const ACTIONS_REPOSITORY = 'Repository id, name, or owner/name: of this task’s project, or of any other project you are authorized in. Omit it only when this task’s project has exactly one.';
+
 export const PLATFORM_API_CATALOG = {
   note: 'Every route is authenticated and capability checked. Identity requirements are independent: personal operations require an authority-verified user subject and accept secure task-agent delegation. Administrative operations accept any actor with sufficient scoped capabilities. Colon-prefixed names are path parameters.',
   authorizationParity: 'The same authorization level and scope permit the same operations for humans and agents. All declared agent roles preserve the selected task grant. Account ownership and workflow-stage validation apply independently of actor type.',
@@ -210,7 +213,7 @@ export const PLATFORM_API_CATALOG = {
     'GET|POST|DELETE /api/tasks/:taskId/subscribers (task:subscribe)',
     'GET /api/search/fields (the searchable-field registry behind the query grammar)',
     'POST /api/agent/git/publish', 'POST /api/agent/git/import', 'POST /api/agent/git/refresh-upstream',
-    'GET /api/agent/github/actions/runs (calling task project; filters repository, branch, event, status, workflow, page)',
+    'GET /api/agent/github/actions/runs (every Actions route: repository as owner/name, name or id, of the calling task’s project or any other you are authorized in; omit it only when the task’s project has exactly one; filters branch, event, status, workflow, page)',
     'GET /api/agent/github/actions/workflows (repository?, page?, perPage?; workflow ids/paths/states; github:actions:read)',
     'GET /api/agent/github/actions/runs/:runId (repository?, view=failure|jobs|log|artifacts|annotations|pending-deployments, attempt?, jobId?, page?, perPage?, tailLines=100 [1..500], offsetLines=0 [0..1000000; page backward using nextOffsetLines], maxChars=16000 [256..32000]; log/annotations require jobId; github:actions:read; run headSha is not deployed SHA; inspect tailComplete/truncation flags)',
     'POST /api/agent/github/actions/runs/:runId (rerun-failed/rerun/cancel with github:actions:write)',

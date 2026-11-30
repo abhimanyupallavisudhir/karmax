@@ -1,8 +1,8 @@
 # GitHub Actions evidence for agents
 
-Karmax uses the calling task's existing GitHub connection. Every read requires
-`github:actions:read`, an attached repository in that task's project, and a
-GitHub installation with the corresponding upstream permission. No new vault
+Karmax uses the repository's GitHub App connection. Every read requires
+`github:actions:read` in a project the repository is attached to, and a GitHub
+installation with the corresponding upstream permission. No new vault
 credential or separate connector is needed. `github:actions:write` does not grant
 read access, and reads do not require write access.
 
@@ -10,8 +10,22 @@ read access, and reads do not require write access.
 
 `list_github_actions_workflows` discovers workflow IDs, paths and enabled states.
 `list_github_actions_runs` filters runs by workflow, branch, event and status.
-Specify `repository` as an attached repository ID, unique name, or `owner/name`;
-it can be omitted only when the project has one eligible repository.
+
+Every tool, reads and writes alike, takes `repository` as `owner/name`, a name or
+an ID:
+
+- A repository of the calling task's own project comes first. It can be omitted
+  only when that project has exactly one; tavya never picks another project's.
+- A name not found there is looked up in every other project the task is
+  authorized in. So a co-ordinator whose own project has no repository can
+  dispatch a workflow by naming its `repository`.
+- The capability is checked in a project the repository is attached to. Without
+  it there the request is refused (403), naming that project. Another
+  organization's repository answers as not found unless the authority is
+  installation-wide.
+- A name that fits several is refused (409), listing them.
+
+Each request is recorded on the calling task, with the `projectId` it acted in.
 
 `inspect_github_actions_run` takes `run_id` and these views:
 
