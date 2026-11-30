@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,6 +7,7 @@ import { openStore, Store } from '../src/store/db.js';
 import { KarmaxApi } from '../src/platform/api.js';
 import { TokenAuthority } from '../src/platform/tokens.js';
 import { storeBackends } from './helpers/store-backends.js';
+import { stepKey } from '../src/store/agent-steps.js';
 
 // A task page reads summaries of its agents' steps and turns, kept as their
 // events are written (src/store/agent-steps.ts). Everything here holds them to
@@ -20,7 +22,7 @@ async function counted(store: Store, taskId: string) {
   const steps = new Map<string, Row>(), turns = new Map<string, Row>();
   for (const { seq, ts, payload: p } of await store.eventsOfType(taskId, 'agent.activity') as Row[]) {
     const known = p.turnId != null && p.attempt != null && p.id != null;
-    const turn = known ? `${p.turnId}/${p.attempt}` : '', step = known ? String(p.id) : String(seq);
+    const turn = known ? `${p.turnId}/${p.attempt}` : '', step = known ? stepKey(sql(store).dialect, String(p.id)) : String(seq);
     const s = steps.get(`${turn} ${step}`) ?? { turn, step, first: seq, last: seq, detail: null, startedAt: ts, endedAt: ts, open: 1 };
     Object.assign(s, { last: seq, startedAt: Math.min(s.startedAt, ts), endedAt: Math.max(s.endedAt, ts),
       detail: 'detail' in p ? seq : s.detail, open: ['completed', 'failed', 'stopped'].includes(p.phase) ? 0 : s.open });
@@ -92,6 +94,29 @@ describe.each(storeBackends)('step summaries ($name)', ({ open, name }) => {
     await f.exact(b);
     expect((await kept(f.store, a)).turns.length).toBeGreaterThan(5);
     expect(await pending(f.store)).toEqual([]);
+  });
+
+  it('keep a step whose id is larger than an index row holds, written live or counted again', async () => {
+    // Claude's thinking blocks were identified by their signature, up to 94 KB
+    // of base64 (tavya-error 109153baee9d0eb3): PostgreSQL refused the event.
+    const f = await fixture();
+    const id = await f.task();
+    const huge = crypto.randomBytes(70_000).toString('base64');
+    const other = `${huge.slice(0, -1)}x`;
+    for (const [i, [step, phase]] of ([[huge, 'started'], [other, 'started'], [huge, 'completed'], ['short', 'completed']] as const).entries())
+      await f.store.appendEvent({ taskId: id, type: 'agent.activity', ts: T + i,
+        payload: { id: step, kind: 'reasoning', phase, title: 'Reasoning', turnId: 't', attempt: 1 } });
+    await f.exact(id);
+    const { steps, turns } = await kept(f.store, id);
+    expect(turns).toMatchObject([{ turn: 't/1', steps: 3 }]);
+    expect(steps.find((step) => step.step === stepKey(sql(f.store).dialect, huge))).toMatchObject({ open: 0 });
+    // SQLite has no limit on an index row; PostgreSQL's key is a digest of it.
+    if (name === 'PostgreSQL') expect(Math.max(...steps.map((step) => Buffer.byteLength(step.step)))).toBeLessThanOrEqual(128);
+    // Counted again from its events, as a task written before the summaries is.
+    await sql(f.store).prepare('INSERT INTO agent_steps_pending (taskId) VALUES (?)').run(id);
+    await f.store.countStepsIfPending(id);
+    await f.exact(id);
+    expect((await kept(f.store, id)).turns).toMatchObject([{ turn: 't/1', steps: 3 }]);
   });
 
   it('count a step once when its events are written at the same time', async () => {
