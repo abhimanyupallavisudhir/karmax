@@ -1751,6 +1751,17 @@ describe('a Do turn that asks nothing goes to Review (#1119)', () => {
     expect(doTurns()).toBe(2);
   });
 
+  it('a report whose proposal is refused goes back to the agent, twice at most, then waits for a person', async () => {
+    const views = drive([{ output: REPORT, providerCompleted: true }]);
+    wf.activities.checkProposal = vi.fn(async () => ({ ready: false, note: 'uncommitted changes', dirty: 'scratch.txt' }));
+    await softwareDevV1_30(withRepo(AUTO));
+    // The report, then two answers to the refusal; the third report waits.
+    expect(doTurns()).toBe(3);
+    const told = views[0].messages.filter((m: any) => /without a question, so it went to Review, but the proposal is not ready/.test(m.text));
+    expect(told).toHaveLength(2);
+    expect(views[0]).toMatchObject({ stage: 'do', waitingFor: { kind: 'human', detail: REPORT } });
+  });
+
   it('keeps histories recorded before it waiting for input', async () => {
     wf.absentPatches = new Set([EXPLICIT_ASKS]);
     const views = drive([{ output: REPORT, providerCompleted: true }]);

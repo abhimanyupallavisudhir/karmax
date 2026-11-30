@@ -29,16 +29,24 @@ describe('a Do turn that asks nothing goes to Review (#1119)', () => {
     const task = await h.api.createTask(token, { projectId: project.id, workflow: 'software-dev', prompt, params: { confirm } });
     const handle = h.client.workflow.getHandle(task.id);
     // Every view the task publishes, to show it never waited as Needs input.
+    // One query at a time, and stop() waits for the last, so none is left
+    // retrying against a client the harness has closed.
     const seen: any[] = [];
-    const watch = setInterval(() => { void view(handle).then((current) => seen.push(current), () => undefined); }, 100);
-    return { repo, task, handle, seen, stop: () => clearInterval(watch) };
+    let inFlight: Promise<unknown> = Promise.resolve();
+    let busy = false;
+    const watch = setInterval(() => {
+      if (busy) return;
+      busy = true;
+      inFlight = view(handle).then((current) => { seen.push(current); }, () => undefined).finally(() => { busy = false; });
+    }, 100);
+    return { repo, task, handle, seen, stop: async () => { clearInterval(watch); await inFlight; } };
   }
 
   it('auto-confirm completes a report with no changes, asking nobody', async () => {
     const run = await start('auto', '@incomplete\n@say Processed 3 submissions; nothing to change.', { layers: [] });
     try {
       expect((await run.handle.result()).stage).toBe('done');
-    } finally { run.stop(); }
+    } finally { await run.stop(); }
     expect(run.seen.some(neededInput)).toBe(false);
     const final = await view(run.handle);
     expect(final.messages.at(-1).text).toBe('Processed 3 submissions; nothing to change.');
@@ -50,7 +58,7 @@ describe('a Do turn that asks nothing goes to Review (#1119)', () => {
     const run = await start('auto-changes', '@run echo "3 processed" > report.txt && git add report.txt && git commit -qm "Process submissions"\n@incomplete\n@say Processed 3 submissions.', { layers: [] });
     try {
       expect((await run.handle.result()).stage).toBe('done');
-    } finally { run.stop(); }
+    } finally { await run.stop(); }
     expect(run.seen.some(neededInput)).toBe(false);
     expect((await git(run.repo, ['show', 'main:report.txt'])).stdout).toContain('3 processed');
   });
@@ -62,7 +70,7 @@ describe('a Do turn that asks nothing goes to Review (#1119)', () => {
         const current = await view(run.handle);
         return current.stage === 'review' && current.waitingFor?.kind;
       }, { timeout: 30_000 }).toBe('human');
-    } finally { run.stop(); }
+    } finally { await run.stop(); }
     expect(run.seen.some(neededInput)).toBe(false);
     const review = await view(run.handle);
     expect(review.actions.find((action: any) => action.name === 'confirm')?.label).toBe('Confirm');
@@ -81,7 +89,7 @@ describe('a Do turn that asks nothing goes to Review (#1119)', () => {
       expect(asked.waitingFor.until).toBeUndefined();
       await run.handle.signal('followUp', { id: 'answer', role: 'user', ts: Date.now(), text: '@incomplete\n@say Processed the 2025 dataset.' });
       expect((await run.handle.result()).stage).toBe('done');
-    } finally { run.stop(); }
+    } finally { await run.stop(); }
     expect((await view(run.handle)).messages.at(-1).text).toBe('Processed the 2025 dataset.');
   });
 
@@ -90,7 +98,8 @@ describe('a Do turn that asks nothing goes to Review (#1119)', () => {
     const run = await start('form', `@incomplete\n@say ${form}`, { layers: [] });
     try {
       await expect.poll(async () => neededInput(await view(run.handle)), { timeout: 30_000 }).toBe(true);
-    } finally { run.stop(); }
+    } finally { await run.stop(); }
     await run.handle.signal('cancel');
+    expect((await run.handle.result()).stage).toBe('cancelled');
   });
 });

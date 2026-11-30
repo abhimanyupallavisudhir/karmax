@@ -279,6 +279,7 @@
   "tests/execution-services.test.ts": 0.3,
   "tests/explanation.test.ts": 0.1,
   "tests/explanations-off-ui.test.ts": 1,
+  "tests/explicit-asks-workflow.test.ts": 31.8,
   "tests/external-workflow.test.ts": 10,
   "tests/failed-recovery.test.ts": 0.5,
   "tests/fanout.test.ts": 5.1,
