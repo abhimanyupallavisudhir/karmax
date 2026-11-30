@@ -6418,11 +6418,16 @@ export class Gateway {
           return this.json(res, 201, await api.runStoreTask(token, storeMatch[1]!, storeMatch[2], overrides));
         }
       }
-      const todosMatch = p.match(/^\/api\/tasks\/([^/]+)\/todos(?:\/([^/]+))?$/);
+      const todosMatch = p.match(/^\/api\/tasks\/([^/]+)\/todos(?:\/([^/]+))?(\/dismiss)?$/);
       if (todosMatch) {
         const taskId = todosMatch[1]!;
         const itemId = todosMatch[2] ? decodeURIComponent(todosMatch[2]) : undefined;
+        if (todosMatch[3]) {
+          if (itemId && method === 'POST') return this.json(res, 200, await api.dismissTodo(token, taskId, itemId));
+          return this.json(res, 405, { error: 'POST /api/tasks/:id/todos/:itemId/dismiss' });
+        }
         if (!itemId && method === 'GET') return this.json(res, 200, await api.listTodos(token, taskId));
+        if (!itemId && method === 'PUT') return this.json(res, 200, await api.orderTodos(token, taskId, (await this.body(req)).order));
         if (!itemId && method === 'POST') {
           const added = await api.addTodo(token, taskId, await this.body(req));
           return this.json(res, added.created ? 201 : 200, added.item);
@@ -9111,20 +9116,8 @@ export class Gateway {
             (await store.taskProjectIdAsync(request.taskId)) === scopeProject)) : requests;
           // Whether this reader may decide each pending one, as the resolve route
           // below would answer, so the console shows no button it then refuses (task #1093).
-          const decision = async (request: CredentialAccessRequest) => {
-            if (request.status !== 'pending') return {};
-            const askerProject = await store.taskProjectIdAsync(request.taskId);
-            const writes = !(await this.refusal(token, 'credential:write', requestedScope))
-              || (await this.deps.tokens.check(token, PROJECT_OWNER_CAPABILITY, { projectId: askerProject, organizationId })).ok;
-            const parentDeclines = !!callerTaskId && (await store.getTask(request.taskId))?.parentTaskId === callerTaskId;
-            const item = request.itemId ? (await vault.get(request.itemId)) : undefined;
-            const mayApprove = writes && (!item || (await ownerPower(item.ownerProjectId, 'reveal')));
-            const waitingOn = mayApprove ? undefined : await api.holdersText(organizationId, [
-              { capabilities: [ORGANIZATION_OWNER_CAPABILITY.reveal, ORGANIZATION_OWNER_CAPABILITY.manage] },
-              // A project's own item is its maintainers' too; an organization's, its vault's.
-              ...((item ? item.ownerProjectId : askerProject) ? [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: (item ? item.ownerProjectId : askerProject)! }] : [])]);
-            return { mayApprove, mayDeny: writes || parentDeclines, ...(waitingOn ? { waitingOn } : {}) };
-          };
+          // One rule, which a task's to-do list reads too (KarmaxApi.credentialDecisionView).
+          const decision = (request: CredentialAccessRequest) => api.credentialDecisionView(token, authRecord, request, organizationId, requestedScope);
           return this.json(res, 200, (await __asyncCollections.map(shown, async (request) =>
             ({ ...(await this.credentialRequestView(request, organizationId)), ...(await decision(request)) }))));
         }

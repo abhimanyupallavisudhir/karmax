@@ -703,13 +703,14 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     },
   }, async ({ taskId, trigger }) => wrap(async () => (await ops.addFollowUpTrigger(taskId, trigger))));
   server.registerTool('update_todo', {
-    description: 'Keep a task\'s to-do list current: the list beside its conversation that people tick. Each item is applied in order: a new id adds it, a known id updates it (so saying it again never duplicates it), delete: true removes one you added. Returns the whole list; pass no items to just read it.',
+    description: 'Keep a task\'s to-do list current: the list beside its conversation that people tick. Each item is applied in order: a new id adds it, a known id updates it (so saying it again never duplicates it), delete: true removes one you added. Returns the whole list, with what the task waits on from people (your forms and questions, its requests, its Review) as read-only items that tick themselves when answered; pass no items to just read it.',
     inputSchema: {
       taskId: z.string().describe('Usually your own task.'),
       items: z.array(z.object({
         id: z.string().describe('Your stable name for it, e.g. "fix-login" (letters, digits, . _ -).'),
-        text: z.string().optional().describe('One short imperative line, e.g. "Add the DNS record". Needed to add an item.'),
-        owner: z.enum(['agent', 'you']).optional().describe('"agent": yours to do; "you": what you need from the person.'),
+        title: z.string().optional().describe('A few words, imperative: "Add the DNS record". Needed to add an item.'),
+        body: z.string().optional().describe('Optional markdown: the how, links, steps. A "you" item needs one saying exactly how to do it.'),
+        owner: z.enum(['agent', 'you']).optional().describe('"agent": yours to do; "you": a step a person must take outside tavya (never a question: ask those with a form or pause with needs_input).'),
         done: z.boolean().optional(),
         delete: z.boolean().optional(),
       })).optional(),

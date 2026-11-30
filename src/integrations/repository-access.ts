@@ -67,6 +67,13 @@ export async function withdrawRepositoryAccessRequests(store: Pick<Store, 'trans
   return withdrawn;
 }
 
+/** One task's requests, every state (its to-do list's "You" items, src/platform/task-asks.ts). */
+export async function taskRepositoryAccessRequests(store: Pick<Store, 'kvEntries'>, organizationId: string, taskId: string): Promise<RepositoryAccessRequest[]> {
+  return (await store.kvEntries(prefix(organizationId, taskId))).flatMap(({ value }) => {
+    try { return [JSON.parse(value) as RepositoryAccessRequest]; } catch { return []; }
+  });
+}
+
 /** Tasks a pending request still asks someone about, in one organization. */
 export async function tasksWithPendingRepositoryAccess(store: Pick<Store, 'kvEntries'>, organizationId: string): Promise<string[]> {
   return (await store.kvEntries(prefix(organizationId))).flatMap(({ value }) => {

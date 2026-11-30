@@ -122,7 +122,8 @@ import {
 } from '../domain/entitlements.js';
 import { newId } from '../util/id.js';
 import type { TaskTemplateContent } from '../domain/task-templates.js';
-import type { TodoChange, TodoRow } from '../domain/todos.js';
+import { TODO_TITLE_SPLIT, splitTodoText, type TodoChange, type TodoRow } from '../domain/todos.js';
+import { askDismissalsKey, readAskDismissals, waitSignature } from '../domain/task-asks.js';
 import { normalizeFollowUpTriggers, taskUnstarted, type FollowUpTrigger } from '../domain/triggers.js';
 import { EVENT_RETENTION_MS as PROJECT_EVENT_RETENTION_MS, EVENT_DISTINCT_VALUES, EVENT_OCCURRENCE_BYTES, EVENT_RECENT_OCCURRENCES,
   boundEventPayload, valuesAtPath, type EventFollow, type EventOccurrence, type KeyedRun, type ProjectEvent, type ProjectEventClaim, type ProjectEventRecord,
@@ -1263,8 +1264,9 @@ export class Store {
       -- A task's to-do list (wiki features/task-todos): rows keyed by an id the
       -- agent or the console picks. A deleted row stays (deletedAt) until the
       -- agent was told of it (notice, by noticeBy); the agent's own changes need no notice.
+      -- \`text\` holds the item's title; \`body\` its markdown; \`position\` its place in its group.
       CREATE TABLE IF NOT EXISTS task_todos (
-        taskId TEXT NOT NULL, id TEXT NOT NULL, text TEXT NOT NULL, owner TEXT NOT NULL,
+        taskId TEXT NOT NULL, id TEXT NOT NULL, text TEXT NOT NULL, body TEXT, position REAL, owner TEXT NOT NULL,
         done INTEGER NOT NULL DEFAULT 0, doneBy TEXT, doneAt INTEGER,
         createdBy TEXT NOT NULL, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL,
         deletedAt INTEGER, notice TEXT, noticeBy TEXT,
@@ -1506,6 +1508,17 @@ export class Store {
       await this.db.exec("ALTER TABLE push_subscriptions ADD COLUMN kind TEXT NOT NULL DEFAULT 'web'");
       await this.db.exec('ALTER TABLE push_subscriptions ADD COLUMN platform TEXT');
     }
+    // To-do items got a title and a markdown body (wiki features/task-todos):
+    // an item from before keeps its text as its title, a long one is split.
+    const todoCols = await this.db.prepare('PRAGMA table_info(task_todos)').all() as { name: string }[];
+    if (!todoCols.some(column => column.name === 'body')) {
+      await this.db.exec('ALTER TABLE task_todos ADD COLUMN body TEXT');
+      for (const row of (await this.db.prepare(`SELECT taskId, id, text FROM task_todos WHERE LENGTH(text) > ${TODO_TITLE_SPLIT}`).all()) as Array<{ taskId: string; id: string; text: string }>) {
+        const { title, body } = splitTodoText(String(row.text));
+        await this.db.prepare('UPDATE task_todos SET text=?, body=? WHERE taskId=? AND id=?').run(title, body ?? null, row.taskId, row.id);
+      }
+    }
+    if (!todoCols.some(column => column.name === 'position')) await this.db.exec('ALTER TABLE task_todos ADD COLUMN position REAL');
     const repositoryCols = await this.db.prepare('PRAGMA table_info(repositories)').all() as { name: string }[];
     if (!repositoryCols.some(column => column.name === 'upstream')) await this.db.exec('ALTER TABLE repositories ADD COLUMN upstream TEXT');
     // The person a chat-started run acts as (src/integrations/chat-links.ts).
@@ -6346,6 +6359,20 @@ export class Store {
       return;
     }
 
+    // A question a person put aside ("Not now", wiki features/task-todos): off
+    // For me, and kept off while the task waits on that same ask; asked again
+    // (another question or deadline), it is an ask again.
+    if (ev.type === 'ask.dismissed') {
+      if (ev.payload.wait) (await this.deleteInbox("taskId=? AND kind='escalated'", [task.id]));
+      return;
+    }
+    if (ev.type === 'view.updated' && ev.payload.waitingFor === 'human' && ev.payload.stage !== 'review') {
+      const raw = (await this.kvGet(askDismissalsKey(task.id)));
+      let putAside = false;
+      try { putAside = !!raw && readAskDismissals(JSON.parse(raw)).waits.includes(waitSignature(ev.payload.waitingDetail, ev.payload.waitingUntil)); } catch { /* unreadable: still an ask */ }
+      if (putAside) { (await this.deleteInbox("taskId=? AND kind='escalated'", [task.id])); return; }
+    }
+
     // ── Classify: what is this event asking of whom ─────────────────────────
     let kind: InboxItem['kind'] | undefined;
     let actionable = false;
@@ -6870,14 +6897,30 @@ export class Store {
         (await this.db.prepare('DELETE FROM task_todos WHERE taskId=? AND id=?').run(taskId, id));
         return undefined;
       }
-      (await this.db.prepare(`INSERT INTO task_todos (taskId, id, text, owner, done, doneBy, doneAt, createdBy, createdAt, updatedAt, deletedAt, notice, noticeBy)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT (taskId, id) DO UPDATE SET text=excluded.text, owner=excluded.owner, done=excluded.done, doneBy=excluded.doneBy,
+      (await this.db.prepare(`INSERT INTO task_todos (taskId, id, text, body, position, owner, done, doneBy, doneAt, createdBy, createdAt, updatedAt, deletedAt, notice, noticeBy)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (taskId, id) DO UPDATE SET text=excluded.text, body=excluded.body, position=excluded.position, owner=excluded.owner,
+          done=excluded.done, doneBy=excluded.doneBy,
           doneAt=excluded.doneAt, createdBy=excluded.createdBy, createdAt=excluded.createdAt, updatedAt=excluded.updatedAt,
           deletedAt=excluded.deletedAt, notice=excluded.notice, noticeBy=excluded.noticeBy`)
-        .run(taskId, id, next.text, next.owner, next.done ? 1 : 0, next.doneBy ?? null, next.doneAt ?? null, next.createdBy,
+        .run(taskId, id, next.title, next.body ?? null, next.position ?? null, next.owner, next.done ? 1 : 0, next.doneBy ?? null, next.doneAt ?? null, next.createdBy,
           next.createdAt, next.updatedAt, next.deletedAt ?? null, next.notice ?? null, next.noticeBy ?? null));
       return next;
+    });
+  }
+
+  /**
+   * Put items in the order given (people drag them): each listed id takes
+   * its place, under the list's lock. Ids not on the list are refused by the
+   * caller; the rest keep their order after the listed ones.
+   */
+  async orderTodos(taskId: string, order: (live: TodoRow[]) => string[]): Promise<TodoRow[]> {
+    return this.db.transaction(async () => {
+      (await this.db.lock(`task-todos:${taskId}`));
+      const ids = order((await this.todoRows(taskId)));
+      for (const [index, id] of ids.entries())
+        (await this.db.prepare('UPDATE task_todos SET position=? WHERE taskId=? AND id=?').run(index + 1, taskId, id));
+      return this.todoRows(taskId);
     });
   }
 
@@ -10907,6 +10950,18 @@ export class Store {
   
     });
   }
+  /** A task's spend requests as they are, oldest first: read-only (unlike
+   *  listPaymentSpendRequests, it expires nothing), for its to-do list. */
+  async taskSpendRequests(taskId: string): Promise<Array<{ id: string; amount: number; currency: string; merchant?: string; why?: string;
+    status: string; resolvedBy?: string; createdAt: number; updatedAt: number }>> {
+    const rows = (await this.db.prepare(`SELECT id, amount, currency, merchant, why, status, resolvedBy, createdAt, updatedAt
+      FROM payment_spend_requests WHERE taskId=? ORDER BY createdAt`).all(taskId)) as any[];
+    return rows.map((row) => ({ id: String(row.id), amount: Number(row.amount), currency: String(row.currency),
+      ...(row.merchant ? { merchant: String(row.merchant) } : {}), ...(row.why ? { why: String(row.why) } : {}),
+      status: String(row.status),
+      ...(row.resolvedBy ? { resolvedBy: String(row.resolvedBy) } : {}), createdAt: Number(row.createdAt), updatedAt: Number(row.updatedAt) }));
+  }
+
   /** `amount` is patchable because a request starts life as a *reservation* — an
    * upper bound the agent asked for — and the rail later reports what it really
    * moved. Everything that counts against a cap or an allowance sums this column,
@@ -12540,8 +12595,9 @@ function rowToPushSubscription(r: PushSubscriptionRow): PushSubscriptionRecord {
 
 /** A task_todos row as SQLite or PostgreSQL returns it. */
 type TodoDbRow = Record<keyof TodoRow, string | number | null>;
-function rowToTodo(row: TodoDbRow): TodoRow {
-  return { id: String(row.id), text: String(row.text), owner: row.owner === 'you' ? 'you' : 'agent', done: !!Number(row.done),
+function rowToTodo(row: TodoDbRow & { text?: unknown }): TodoRow {
+  return { id: String(row.id), title: String(row.text), ...(row.body ? { body: String(row.body) } : {}),
+    ...(row.position != null ? { position: Number(row.position) } : {}), owner: row.owner === 'you' ? 'you' : 'agent', done: !!Number(row.done),
     ...(row.doneBy ? { doneBy: String(row.doneBy) } : {}), ...(row.doneAt != null ? { doneAt: Number(row.doneAt) } : {}),
     createdBy: String(row.createdBy), createdAt: Number(row.createdAt), updatedAt: Number(row.updatedAt),
     ...(row.deletedAt != null ? { deletedAt: Number(row.deletedAt) } : {}),
