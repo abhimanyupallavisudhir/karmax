@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { claudeApiModels, claudeModelCatalog, codexModelCatalog, codexModels, claudeModels, mergeModels, modelDiscoveryFailureReason } from '../src/agent/models.js';
+import { claudeApiModels, claudeModelCatalog, codexModelCatalog, codexModels, claudeModels, mergeModels, modelDiscoveryFailureReason, resolveCodexModel, CODEX_FALLBACK_MODELS } from '../src/agent/models.js';
 
 describe('provider model discovery', () => {
   it('unions account-specific catalogs without duplicating model ids', () => {
@@ -129,6 +129,30 @@ it('offers current Codex models during discovery failures without replacing acco
   expect(codexModelCatalog(discovered)).toEqual(discovered);
 });
 
+// OpenAI refuses a ChatGPT login a model its catalog lacks (tavya-error 3cf7e3b3d723746a: gpt-5.5).
+it("resolves a Codex turn's model against its login's catalog, within the organization's allowed models", () => {
+  const login = [{ id: 'gpt-6.2-sol', isDefault: true }, { id: 'gpt-6.1-sol' }, { id: 'gpt-6-luna' }];
+  expect(resolveCodexModel('gpt-6.1-sol', login)).toEqual({ model: 'gpt-6.1-sol' });
+  expect(resolveCodexModel('gpt-5.5', login)).toEqual({ model: 'gpt-6.2-sol', replaced: 'gpt-5.5' });
+  expect(resolveCodexModel(undefined, login)).toEqual({ model: 'gpt-6.2-sol' });
+  // A retired model of a tier the login still has: the newest of that tier.
+  const tiers = [{ id: 'gpt-6.2-sol', isDefault: true }, { id: 'gpt-6.2-astra' }, { id: 'gpt-6.1-sol' }, { id: 'gpt-6-luna' }, { id: 'gpt-5.6-luna' }];
+  expect(resolveCodexModel('gpt-5.6-sol', tiers)).toEqual({ model: 'gpt-6.2-sol', replaced: 'gpt-5.6-sol' });
+  expect(resolveCodexModel('gpt-5.4-luna', tiers)).toEqual({ model: 'gpt-6-luna', replaced: 'gpt-5.4-luna' });
+  expect(resolveCodexModel('gpt-6.3-astra', tiers)).toEqual({ model: 'gpt-6.2-astra', replaced: 'gpt-6.3-astra' });
+  // No tier, or a tier the login lacks: the login's default.
+  expect(resolveCodexModel('gpt-5.4-mini', tiers)).toEqual({ model: 'gpt-6.2-sol', replaced: 'gpt-5.4-mini' });
+  // The nearest the organization allows.
+  expect(resolveCodexModel('gpt-5.6-sol', tiers, ['gpt-6.1-sol', 'gpt-6-luna'])).toEqual({ model: 'gpt-6.1-sol', replaced: 'gpt-5.6-sol' });
+  // The login could not be asked: as asked.
+  expect(resolveCodexModel('gpt-5.5', [])).toEqual({ model: 'gpt-5.5' });
+  expect(resolveCodexModel(undefined, [])).toEqual({});
+  // Never a model the organization does not allow.
+  expect(resolveCodexModel('gpt-5.5', login, ['gpt-5.5', 'gpt-6-luna'])).toEqual({ model: 'gpt-6-luna', replaced: 'gpt-5.5' });
+  expect(resolveCodexModel(undefined, login, ['gpt-6-luna'])).toEqual({ model: 'gpt-6-luna' });
+  expect(() => resolveCodexModel('gpt-5.5', login, ['gpt-5.5'])).toThrow(/gpt-5.5 is not offered for this Codex login, and none of the models it offers \(gpt-6.2-sol, gpt-6.1-sol, gpt-6-luna\) is allowed by the organization/);
+});
+
 it('discovers GPT-6.2 Sol and Astra, GPT-6.1 Sol and Terra, Sol and Luna through the shipped Codex app-server without credentials', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-codex-catalog-'));
   try {
@@ -140,5 +164,11 @@ it('discovers GPT-6.2 Sol and Astra, GPT-6.1 Sol and Terra, Sol and Luna through
     for (const id of ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna']) {
       expect(models.find(m => m.id === id)?.effort).toEqual(expect.arrayContaining(['low', 'medium', 'high', 'xhigh', 'max']));
     }
+    // The offline picker (server fallback and the console's presets) offers
+    // only models the pinned Codex knows, with the same default.
+    expect(models.map(m => m.id)).toEqual(expect.arrayContaining(CODEX_FALLBACK_MODELS.map(m => m.id)));
+    expect(CODEX_FALLBACK_MODELS.find(m => m.isDefault)?.id).toBe(models.find(m => m.isDefault)?.id);
+    const presets = /^\s*codex: (\[.*\]),$/m.exec(fs.readFileSync(path.join(__dirname, '../web/app.js'), 'utf8'))?.[1];
+    expect(JSON.parse(presets!.replace(/'/g, '"'))).toEqual(CODEX_FALLBACK_MODELS.map(m => m.id));
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 }, 15_000);

@@ -100,7 +100,10 @@ describe('workflow-owned agent roles (SPEC §7.1 / PLAN-dynamic-repos §2b)', ()
       { provider: 'codex' },
     );
     expect(switched.provider).toBe('codex');
-    expect(switched.model).toBe(defaultModel('codex'));
+    // No model: Codex runs on whatever its login marks default. tavya's own
+    // default (gpt-5.5) went stale and stopped task #1123 (tavya-error 3cf7e3b3d723746a).
+    expect(switched.model).toBeUndefined();
+    expect(defaultModel('codex')).toBeUndefined();
     expect(switched.effort).toBeUndefined();
     expect(switched.auth).toBeUndefined();
     expect(switched.allowedAccounts).toBeUndefined();
