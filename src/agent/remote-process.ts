@@ -990,7 +990,8 @@ export function remoteAgentEnv(provider: Provider, home: string, source: Record<
     // Kimi Code's documented turn-scoped model channel (an API-key turn) and
     // endpoints; Antigravity's Gemini endpoint.
     ...(provider === 'kimi' ? ['KIMI_CODE_NO_AUTO_UPDATE', 'KIMI_MODEL_NAME', 'KIMI_MODEL_API_KEY', 'KIMI_MODEL_PROVIDER_TYPE',
-      'KIMI_MODEL_BASE_URL', 'KIMI_MODEL_THINKING_EFFORT', 'KIMI_CODE_BASE_URL', 'KIMI_CODE_OAUTH_HOST'] : []),
+      'KIMI_MODEL_BASE_URL', 'KIMI_MODEL_THINKING_EFFORT', 'KIMI_WEB_SEARCH_BASE_URL', 'KIMI_WEB_SEARCH_API_KEY',
+      'KIMI_CODE_BASE_URL', 'KIMI_CODE_OAUTH_HOST'] : []),
     ...(provider === 'antigravity' ? ['GOOGLE_GEMINI_BASE_URL'] : []),
     ...forward.filter((name) => /^[A-Z_][A-Z0-9_]*$/.test(name)),
   ])) {

@@ -304,6 +304,11 @@ function harnessSpec(input: TurnInput, systemPrompt = input.systemPrompt): Harne
       env.KIMI_MODEL_PROVIDER_TYPE = 'kimi';
       env.KIMI_MODEL_BASE_URL = process.env.KARMAX_KIMI_BASE_URL ?? 'https://api.kimi.com/coding/v1';
       if (input.profile.effort) env.KIMI_MODEL_THINKING_EFFORT = input.profile.effort;
+      // Kimi Code offers WebSearch only with a search service configured.
+      // `kimi login` writes one (`<base>/search`); a key turn gets the same
+      // service, with the same key, by its documented env channel.
+      env.KIMI_WEB_SEARCH_BASE_URL = `${env.KIMI_MODEL_BASE_URL.replace(/\/+$/, '')}/search`;
+      env.KIMI_WEB_SEARCH_API_KEY = key;
     }
     return { command: process.env.KARMAX_KIMI_CMD ?? localProviderCli('kimi'), args: ['acp'], env };
   }

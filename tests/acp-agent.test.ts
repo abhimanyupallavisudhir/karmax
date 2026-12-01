@@ -23,6 +23,8 @@ record({ env: {
   KIMI_MODEL_API_KEY: process.env.KIMI_MODEL_API_KEY,
   KIMI_MODEL_NAME: process.env.KIMI_MODEL_NAME,
   KIMI_MODEL_BASE_URL: process.env.KIMI_MODEL_BASE_URL,
+  KIMI_WEB_SEARCH_BASE_URL: process.env.KIMI_WEB_SEARCH_BASE_URL,
+  KIMI_WEB_SEARCH_API_KEY: process.env.KIMI_WEB_SEARCH_API_KEY,
   OPENCODE_CONFIG_CONTENT: process.env.OPENCODE_CONFIG_CONTENT,
   OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX: process.env.OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX,
   OPENCODE_ENABLE_EXA: process.env.OPENCODE_ENABLE_EXA,
@@ -404,6 +406,10 @@ describe('generic ACP agent adapter', () => {
       KIMI_MODEL_API_KEY: 'secret-kimi-key',
       KIMI_MODEL_NAME: 'k3',
       KIMI_MODEL_BASE_URL: 'https://api.kimi.com/coding/v1',
+      // Kimi Code offers WebSearch only when a search service is configured:
+      // `kimi login` writes one; a key turn is given the same one by env.
+      KIMI_WEB_SEARCH_BASE_URL: 'https://api.kimi.com/coding/v1/search',
+      KIMI_WEB_SEARCH_API_KEY: 'secret-kimi-key',
     });
     expect(records.some((r) => r.method === 'authenticate')).toBe(false);
   });
