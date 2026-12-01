@@ -280,6 +280,19 @@ describe.each(BACKENDS)('%s', (name) => {
         expect((await f.preview()).released).toEqual(nothing);
       });
 
+      it('counts what a run deletes, with the versions only a deleted capture led to', async () => {
+        const f = (await held('waiting'));
+        // The waiting task's copy descends from `old` through `capture`, which nothing names itself.
+        const kept = (await f.checkpointRevision(f.data.id, Buffer.alloc(64, 8), f.now - 60 * DAY));
+        (await f.store.db.prepare('UPDATE resource_revisions SET parentRevisionId=? WHERE id=?').run(f.old.id, f.capture.id));
+        (await f.store.db.prepare('UPDATE resource_revisions SET parentRevisionId=? WHERE id=?').run(f.capture.id, kept.id));
+        (await f.store.db.prepare("UPDATE resource_leases SET state='released'").run());
+        (await f.store.kvSet(`resource-checkpoint:${f.finished.id}:${f.data.id}`, JSON.stringify({ revisionId: kept.id })));
+        expect((await f.preview()).today).toEqual({ versions: 1, captures: 1 });
+        const ran = (await f.service.run(f.now));
+        expect({ versions: ran.expiredVersions, captures: ran.deletedRevisions }).toEqual({ versions: 1, captures: 1 });
+      });
+
       it('keeps a version something else holds too', async () => {
         const f = (await held());
         const working = (await f.task('active'));

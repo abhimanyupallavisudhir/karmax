@@ -147,7 +147,10 @@ export async function previewDataRetention(query: ReadQuery, revisionRow: (row: 
     const captures = rows.filter(({ revision }) => revision.metadata?.checkpoint && revision.createdAt < cutoffs.capturesBefore
       && !held.has(revision.id)).map(({ revision }) => revision);
     for (const delivery of deliveries) if (!released || !delivery.stale) held.add(delivery.revisionId);
-    return { versions: expiredVersions(rows, held, cutoffs.replacedBefore), captures };
+    // As a run does: the captures go first, and a version only a deleted
+    // capture led to then goes too.
+    const gone = new Set(captures.map((revision) => revision.id));
+    return { versions: expiredVersions(rows.filter(({ revision }) => !gone.has(revision.id)), held, cutoffs.replacedBefore), captures };
   };
   const today = deletable(false), after = deletable(true);
   const already = new Set([...today.versions, ...today.captures].map((revision) => revision.id));
