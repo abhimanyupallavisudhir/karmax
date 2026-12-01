@@ -50,13 +50,9 @@ describe('toasts are reachable', () => {
 });
 
 describe('websocket reconnect', () => {
-  it('backfills the open task through the real state key', () => {
-    const reconnect = handlerAfter('ws.onopen = () => {');
-    expect(reconnect).toContain('if (wsHadDropped)');
-    expect(reconnect).toContain('refreshTasks().catch(() => {})');
-    expect(reconnect).toContain('if (S.selected)');
-    expect(reconnect).toContain('refreshTask().catch(() => {})');
-    expect(reconnect).toContain('refreshTaskHistory(S.selected)');
+  // A reconnect resumes from the page's cursor, or reads the page again on
+  // resync (#1111): web/change-notices.test.cjs, tests/live-catch-up.browser.test.ts.
+  it('never guards on a state key that does not exist', () => {
     // S.taskId never existed — the old guard was permanently false.
     expect(app).not.toMatch(/\bS\.taskId\b/);
   });
@@ -240,8 +236,10 @@ describe('wiki-mention wiring', () => {
   });
 
   it('decorates and links every editor surface through the shared wiring', () => {
-    expect(app).toContain('wireWikiRefDecoration(ta, projectId, signal)');
-    expect(app).toContain("window.open(wikiRefHref(ref, projectId), '_blank', 'noopener')");
+    expect(app).toContain('wireWikiRefDecoration(ta, projectOf, signal)');
+    expect(app).toContain("window.open(wikiRefHref(ref, typeof projectId === 'string' ? projectId : S.projectId), '_blank', 'noopener')");
+    // The task's prompt, its message box and Ask are the composer, which wires [[ once for all three.
+    expect(app).toContain('if (wiki) wireWikiMention(field, project);');
     expect(app).toContain("querySelector('textarea[data-field=\"prompt\"]')");
     // Responder/Reviewer instructions are wired by the shared Agent block.
     expect(app).toContain("wireWikiMention(instructions, ctx.projectId || S.projectId)");

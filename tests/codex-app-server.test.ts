@@ -5,6 +5,7 @@ import path from 'node:path';
 import { CodexAdapter, codexDynamicTools, isRecoverableRemoteCodexCredentialFailure } from '../src/agent/codex.js';
 import { providerFailure } from '../src/agent/limits.js';
 import { SDK_CONTROL_TOOL_NAMES } from '../src/agent/tools.js';
+import { REPLY_ONCE } from '../src/agent/turn-answer.js';
 
 const STUB = `#!/usr/bin/env node
 const fs = require('fs');
@@ -19,6 +20,11 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   else if (msg.method === 'account/rateLimits/read') send({ id: msg.id, result: {
     rateLimits: { primary: { usedPercent: 28, windowDurationMins: 10080, resetsAt: 1999999999 } },
   } });
+  else if (msg.method === 'model/list') {
+    // The login's catalog; without one, answer like an app-server too old to have it.
+    if (process.env.STUB_MODELS) send({ id: msg.id, result: { data: JSON.parse(process.env.STUB_MODELS), nextCursor: null } });
+    else send({ id: msg.id, error: { code: -32601, message: 'method not found' } });
+  }
   else if (msg.method === 'thread/start') send({ id: msg.id, result: { thread: { id: process.env.STUB_REPLAY ? 'thread-main' : 'thread-new' } } });
   else if (process.env.STUB_REPLAY && (msg.method === 'turn/steer' || msg.method === 'turn/interrupt')) send({ id: msg.id, result: {} });
   else if (process.env.STUB_REPLAY && msg.method === 'turn/start') {
@@ -141,6 +147,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     else if (mode === 'unsupported-model') {
       // Production 2026-10-12: Codex logs in colour even to a pipe.
       process.stderr.write('\\x1b[2m2026-10-12T00:00:00Z\\x1b[0m \\x1b[31mERROR\\x1b[0m \\x1b[2mcodex_app_server\\x1b[0m\\x1b[2m:\\x1b[0m Codex could not find bubblewrap on PATH.\\n');
+      process.stderr.write('\\x1b[2m2026-10-12T00:00:01Z\\x1b[0m \\x1b[33mWARN\\x1b[0m \\x1b[2mcodex_core\\x1b[0m\\x1b[2m:\\x1b[0m Model metadata for gpt-6.1-sol not found.\\n');
       send({ method: 'error', params: { error: { message: '{"type":"error","status":400,"error":{"type":"invalid_request_error","message":"The \\'gpt-6.1-sol\\' model is not supported when using Codex with a ChatGPT account."}}' }, willRetry: false } });
     }
     else if (mode === 'failed') send({ method: 'turn/completed', params: { turn: { id: 'turn-1', status: 'failed', error: { message: 'model execution failed' } } } });
@@ -157,12 +164,14 @@ describe('CodexAdapter app-server security policy', () => {
     delete process.env.KARMAX_CODEX_USE_EXEC;
     delete process.env.STUB_REQUESTS_OUT;
     delete process.env.STUB_MODE;
+    delete process.env.STUB_MODELS;
     if (dir) fs.rmSync(dir, { recursive: true, force: true });
     dir = undefined;
   });
 
   let lastResult: any;
   let auth: Record<string, unknown> | undefined;
+  let profileModel: string | undefined = 'gpt-5.5';
   async function run(session?: string, mode?: string, fork = false, ctx: any = {}, secretEnv?: Record<string, string>): Promise<any[]> {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-codex-app-server-'));
     const stub = path.join(dir, 'codex-stub.cjs');
@@ -184,7 +193,7 @@ describe('CodexAdapter app-server security policy', () => {
 
     lastResult = await new CodexAdapter().runTurn(
       {
-        profile: { id: 'p', name: 'codex', provider: 'codex', model: 'gpt-5.5', role: 'merge', capabilities: [] },
+        profile: { id: 'p', name: 'codex', provider: 'codex', ...(profileModel ? { model: profileModel } : {}), role: 'merge', capabilities: [] },
         world: { handle: { id: 'w', root: dir, branch: 'task', base: 'main' } },
         messages: [{ id: 'm', role: 'user', text: 'prepare the branch', ts: 0 }],
         systemPrompt: 'Prepare the branch for merge.',
@@ -287,6 +296,54 @@ describe('CodexAdapter app-server security policy', () => {
     } finally { auth = undefined; }
   });
 
+  // OpenAI refuses a ChatGPT login any model its catalog does not list: tavya's
+  // old Codex default gpt-5.5 stopped task #1123 on 2026-11-30 (tavya-error
+  // 3cf7e3b3d723746a), and a model someone chose can be retired the same way.
+  describe("runs on a model the login lists", () => {
+    const LOGIN_MODELS = [
+      { id: 'gpt-6.2-sol', model: 'gpt-6.2-sol', isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: 'high' }] },
+      { id: 'gpt-6.1-sol', model: 'gpt-6.1-sol', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] },
+    ];
+    const modelOf = (records: any[], method: string) => records.find((r) => r.method === method)?.params?.model;
+    afterEach(() => { profileModel = 'gpt-5.5'; });
+
+    it("runs a model the login no longer lists on the nearest one it lists, and says so", async () => {
+      process.env.STUB_MODELS = JSON.stringify(LOGIN_MODELS);
+      const activities: any[] = [];
+      const records = await run(undefined, undefined, false, { emitActivity: (activity: any) => { activities.push(activity); } });
+      expect(records.find((r) => r.method === 'model/list')?.params).toMatchObject({ includeHidden: true });
+      expect(modelOf(records, 'thread/start')).toBe('gpt-6.2-sol');
+      expect(modelOf(records, 'turn/start')).toBe('gpt-6.2-sol');
+      expect(activities.find((a) => a.id === 'model-replaced')?.title).toBe("Ran on gpt-6.2-sol: gpt-5.5 isn't offered for this login");
+    });
+
+    it('keeps a model the login lists', async () => {
+      process.env.STUB_MODELS = JSON.stringify(LOGIN_MODELS);
+      profileModel = 'gpt-6.1-sol';
+      const activities: any[] = [];
+      const records = await run(undefined, undefined, false, { emitActivity: (activity: any) => { activities.push(activity); } });
+      expect(modelOf(records, 'thread/start')).toBe('gpt-6.1-sol');
+      expect(modelOf(records, 'turn/start')).toBe('gpt-6.1-sol');
+      expect(activities.some((a) => a.id === 'model-replaced')).toBe(false);
+    });
+
+    it("names the login's default for a profile without a model, so a resumed thread leaves its old one", async () => {
+      process.env.STUB_MODELS = JSON.stringify(LOGIN_MODELS);
+      profileModel = undefined;
+      const activities: any[] = [];
+      const records = await run('11111111-1111-4111-8111-111111111111', undefined, false, { emitActivity: (activity: any) => { activities.push(activity); } });
+      expect(modelOf(records, 'thread/resume')).toBe('gpt-6.2-sol');
+      expect(modelOf(records, 'turn/start')).toBe('gpt-6.2-sol');
+      expect(activities.some((a) => a.id === 'model-replaced')).toBe(false);
+    });
+
+    it("keeps the asked model when the login's list can't be read", async () => {
+      const records = await run();
+      expect(modelOf(records, 'thread/start')).toBe('gpt-5.5');
+      expect(modelOf(records, 'turn/start')).toBe('gpt-5.5');
+    });
+  });
+
   it('reports provider token usage for the requests this turn made', async () => {
     await run('11111111-1111-4111-8111-111111111111', 'usage');
     expect(lastResult.usage).toEqual({ inputTokens: 3000, outputTokens: 50, cacheReadTokens: 2400,
@@ -356,7 +413,7 @@ describe('CodexAdapter app-server security policy', () => {
     // …and the app-server got a successful tool result back.
     expect(requests.find((r) => r.id === 5000)?.result).toMatchObject({
       success: true,
-      contentItems: [{ type: 'inputText', text: 'confirm decision recorded: confirm' }],
+      contentItems: [{ type: 'inputText', text: `confirm decision recorded: confirm. ${REPLY_ONCE}` }],
     });
   });
 
@@ -412,7 +469,9 @@ describe('CodexAdapter app-server security policy', () => {
   it('reports a provider refusal as readable text, without terminal colour codes', async () => {
     const failure = await run(undefined, 'unsupported-model').then(() => undefined, (error: Error) => error);
     expect(failure?.message).toContain("The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account.");
-    expect(failure?.message).toContain('ERROR codex_app_server: Codex could not find bubblewrap on PATH.');
+    // Codex's bubblewrap warning is harmless and not part of the failure.
+    expect(failure?.message).not.toContain('bubblewrap');
+    expect(failure?.message).toContain('WARN codex_core: Model metadata for gpt-6.1-sol not found.');
     expect(failure?.message).not.toMatch(/\x1b/);
   });
 

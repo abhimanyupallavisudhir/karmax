@@ -25,7 +25,7 @@ describe('software-dev 1.27: one conversation, several agents (real Temporal + g
     const repo = await h.makeRepo('conversation');
     const taskId = newId('task');
     const handle = await start(taskId, {
-      ...input({ taskId, repo, title: 'Conversation', prompt: 'Start.\n@write a.txt :: one\n@incomplete' }),
+      ...input({ taskId, repo, title: 'Conversation', prompt: 'Start.\n@write a.txt :: one\n@pause :: input' }),
       responder: { kind: 'agent', provider: 'mock', prompt: '@heard' },
       confirm: { layers: [{ kind: 'agent', provider: 'mock', prompt: '@heard\n@confirm confirm' }] },
     });
@@ -303,10 +303,10 @@ describe('software-dev 1.27: one conversation, several agents (real Temporal + g
   it('a question answering a person is asked of them too, not only of the task’s usual audience', async () => {
     const repo = await h.makeRepo('ask-speaker');
     const taskId = newId('task');
-    const handle = await start(taskId, input({ taskId, repo, title: 'AskSpeaker', prompt: 'Which colour?\n@incomplete' }));
+    const handle = await start(taskId, input({ taskId, repo, title: 'AskSpeaker', prompt: 'Which colour?\n@pause :: input' }));
     await expect.poll(async () => (await view(handle)).waitingFor, { timeout: 20_000 }).toMatchObject({ kind: 'human', audience: ['@creator'] });
     await handle.signal('followUp', { id: 'u-bea', role: 'user', author: 'user:bea', authorLabel: 'Bea', ts: Date.now(),
-      text: 'Blue, if it is for the launch?\n@incomplete' });
+      text: 'Blue, if it is for the launch?\n@pause :: input' });
     await expect.poll(async () => (await view(handle)).waitingFor?.audience, { timeout: 20_000 }).toEqual(['@creator', 'user:bea']);
     // Bea is asked by the wait itself; no separate mention.
     expect(await h.store.eventsOfType(taskId, ['task.mentioned'])).toEqual([]);

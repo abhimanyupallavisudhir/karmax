@@ -1,11 +1,13 @@
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import readline from 'node:readline';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { expect, it } from 'vitest';
+import { chromium } from 'playwright';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { CHROME_DEVTOOLS_MCP_VERSION } from '../src/autonomy/config-homes.js';
 
 const exec = promisify(execFile);
@@ -204,3 +206,111 @@ fetch('http://127.0.0.1:' + process.env.KARMAX_CDP_PORT + '/json/version').then(
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }, 40_000);
+
+// A page whose scripts never yield held chrome-devtools-mcp's one tool lock
+// for Puppeteer's 180 s protocol timeout: the call and every call queued
+// behind it failed at the client's 60 s with "Request timed out" (admin_docs
+// #8). The stand-in MCP below works like it: one call at a time, and a
+// snapshot is a CDP call into the page that waits until the page answers or
+// closes. Chrome is real.
+describe.runIf(fs.existsSync(chromium.executablePath()))('a hung page in the agent\'s browser', () => {
+  let dir = '';
+  let site: http.Server;
+  let child: ChildProcess | undefined;
+  let base = '';
+  let port = 0;
+
+  beforeAll(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-browser-hang-'));
+    site = http.createServer((req, res) => {
+      res.setHeader('content-type', 'text/html');
+      res.end(req.url === '/hang'
+        ? '<title>Just a moment...</title><script>setTimeout(() => { for (;;) {} }, 300)</script>'
+        : '<title>Fine</title><p>fine</p>');
+    });
+    await new Promise<void>(resolve => site.listen(0, '127.0.0.1', resolve));
+    base = `http://127.0.0.1:${(site.address() as { port: number }).port}`;
+    const reservation = http.createServer();
+    await new Promise<void>(resolve => reservation.listen(0, '127.0.0.1', resolve));
+    port = (reservation.address() as { port: number }).port;
+    await new Promise<void>(resolve => reservation.close(() => resolve()));
+  });
+  afterAll(async () => {
+    child?.kill('SIGTERM');
+    await new Promise<void>(resolve => site.close(() => resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('is closed when a call waits on it, the call says so, and the calls queued behind it run', async () => {
+    const mcp = path.join(dir, 'mcp.mjs');
+    fs.writeFileSync(mcp, `#!${process.execPath}
+import readline from 'node:readline';
+const port = process.env.KARMAX_CDP_PORT;
+const send = (message) => process.stdout.write(JSON.stringify(message) + '\\n');
+const pages = async () => (await (await fetch('http://127.0.0.1:' + port + '/json/list')).json()).filter((t) => t.type === 'page');
+const tools = {
+  async list_pages() { return (await pages()).map((page) => page.url).join('\\n'); },
+  async take_snapshot() {
+    const page = (await pages()).find((p) => p.url.endsWith('/hang'));
+    const socket = new WebSocket(page.webSocketDebuggerUrl);
+    await new Promise((resolve) => { socket.onopen = resolve; });
+    return new Promise((resolve, reject) => {
+      socket.onmessage = (event) => resolve(JSON.parse(event.data).result.result.value);
+      socket.onclose = () => reject(new Error('Target closed'));
+      socket.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: 'document.title' } }));
+    });
+  },
+  async lighthouse_audit() { await new Promise((resolve) => setTimeout(resolve, 2500)); return 'audited'; },
+  async navigate_page() { throw new Error('net::ERR_HTTP2_PROTOCOL_ERROR at https://www.united.com/'); },
+};
+let lock = Promise.resolve();
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const message = JSON.parse(line);
+  if (message.method !== 'tools/call') return;
+  lock = lock.then(async () => {
+    try { send({ jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: await tools[message.params.name]() }] } }); }
+    catch (error) { send({ jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: error.message }], isError: true } }); }
+  });
+});
+`, { mode: 0o700 });
+    child = spawn(process.execPath, [launcher], { stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env,
+      KARMAX_CDP_PORT: String(port), KARMAX_CDP_CHROME: chromium.executablePath(), KARMAX_CDP_MCP_BIN: mcp,
+      KARMAX_CDP_NO_SANDBOX: '1', KARMAX_CDP_KEEP_ALIVE: '0',
+      KARMAX_CDP_CALL_DEADLINE_MS: '1500', KARMAX_CDP_PROBE_MS: '1000' } });
+    const answers = new Map<number, (message: any) => void>();
+    readline.createInterface({ input: child.stdout! }).on('line', (line) => {
+      const message = JSON.parse(line);
+      answers.get(message.id)?.(message.result);
+    });
+    let next = 0;
+    const call = (name: string) => new Promise<{ text: string; isError?: boolean; ms: number }>((resolve) => {
+      const id = ++next;
+      const started = Date.now();
+      answers.set(id, (result) => resolve({ text: result.content.map((part: any) => part.text).join('\n'),
+        isError: result.isError, ms: Date.now() - started }));
+      child!.stdin!.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: {} } }) + '\n');
+    });
+    await expect.poll(async () => {
+      try { return (await fetch(`http://127.0.0.1:${port}/json/version`)).ok; } catch { return false; }
+    }, { timeout: 15_000 }).toBe(true);
+    for (const url of [`${base}/fine`, `${base}/hang`])
+      await fetch(`http://127.0.0.1:${port}/json/new?${url}`, { method: 'PUT' });
+    await new Promise((resolve) => setTimeout(resolve, 800));
+
+    // The snapshot waits on the hung page; the listing waits behind it.
+    const [snapshot, listing] = await Promise.all([call('take_snapshot'), call('list_pages')]);
+    expect(snapshot.isError).toBe(true);
+    expect(snapshot.text).toContain(`take_snapshot did not finish: the page "Just a moment..." (${base}/hang) stopped responding`);
+    expect(snapshot.ms).toBeLessThan(15_000);
+    expect(listing.isError).toBeFalsy();
+    expect(listing.text).toContain(`${base}/fine`);
+    expect(listing.text).not.toContain('/hang');
+
+    // A slow call on pages that answer is not cut short.
+    expect(await call('lighthouse_audit')).toMatchObject({ text: 'audited' });
+    // A site refusing the browser says so in plain words.
+    const refused = await call('navigate_page');
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toMatch(/ERR_HTTP2_PROTOCOL_ERROR[\s\S]*bot protection[\s\S]*another source/);
+  }, 60_000);
+});

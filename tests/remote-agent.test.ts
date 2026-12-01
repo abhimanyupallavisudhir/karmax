@@ -885,6 +885,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     send({ id: request.id, result: { account: { type: 'chatgpt' } } });
   }
   else if (request.method === 'account/rateLimits/read') send({ id: request.id, result: { rateLimits: {} } });
+  else if (request.method === 'model/list') send({ id: request.id, result: { data: [], nextCursor: null } });
 });`);
     fs.chmodSync(usageStub, 0o755);
     process.env.KARMAX_CODEX_USAGE_CMD = usageStub;
@@ -935,6 +936,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   if (request.method === 'initialize') send({ id: request.id, result: {} });
   else if (request.method === 'account/read') send({ id: request.id, result: { account: { type: 'chatgpt' } } });
   else if (request.method === 'account/rateLimits/read') send({ id: request.id, result: { rateLimits: {} } });
+  else if (request.method === 'model/list') send({ id: request.id, result: { data: [], nextCursor: null } });
 });`);
     fs.chmodSync(usageStub, 0o755);
     process.env.KARMAX_CODEX_USAGE_CMD = usageStub;
@@ -966,6 +968,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   if (request.method === 'initialize') send({ id: request.id, result: {} });
   else if (request.method === 'account/read') send({ id: request.id, result: { account: null, requiresOpenaiAuth: true } });
   else if (request.method === 'account/rateLimits/read') send({ id: request.id, result: { rateLimits: {} } });
+  else if (request.method === 'model/list') send({ id: request.id, result: { data: [], nextCursor: null } });
 });`);
     fs.chmodSync(usageStub, 0o755);
     process.env.KARMAX_CODEX_USAGE_CMD = usageStub;
@@ -1011,6 +1014,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     fs.writeFileSync(authPath, JSON.stringify(auth));
     send({ id: request.id, result: { account: { type: 'chatgpt' } } });
   } else if (request.method === 'account/rateLimits/read') send({ id: request.id, result: { rateLimits: {} } });
+  else if (request.method === 'model/list') send({ id: request.id, result: { data: [], nextCursor: null } });
 });`);
     fs.chmodSync(usageStub, 0o755);
     process.env.KARMAX_CODEX_USAGE_CMD = usageStub;
@@ -1197,6 +1201,7 @@ function fakeWorld(appServer = false, browserReady = false, expiredTurns: boolea
               rateLimits: { primary: { usedPercent: 12, windowDurationMins: 10080, resetsAt: 1999999999 } },
             } });
             else if (request.method === 'mcpServerStatus/list') send({ id: request.id, result: { data: [], nextCursor: null } });
+            else if (request.method === 'model/list') send({ id: request.id, result: { data: [], nextCursor: null } });
             else if (request.method === 'thread/start') {
               world.dynamicTools = request.params.dynamicTools;
               writeFakeHistory(world, undefined, '22222222-2222-4222-8222-222222222222');

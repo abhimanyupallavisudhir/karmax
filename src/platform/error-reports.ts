@@ -108,18 +108,29 @@ export function ownFrame(stack: string | undefined): string | undefined { return
  * alike: each is one bug by its name, wherever and however it surfaced. */
 const CONDITIONS = new Set(['DatabaseUnavailableError', 'DatabaseCapacityError', 'DatabaseQueueTimeoutError']);
 
+/** Errors that relay another service's words: an adapter passing on a model
+ * provider's refusal raises every refusal that provider sends from one line,
+ * so only what the provider said tells them apart (f09e12b58cece40d: a 413
+ * for 30 MB of images and Google's "invalid argument" for a fake PDF were
+ * one key). */
+const RELAYED = new Set(['ProviderStreamError', 'ProviderFailure']);
+
 /**
  * One bug, one fingerprint. Where the error was thrown says which bug it is
  * better than what it said: one throw site words its message per case ("the
  * api-key …", "the ssh-key …"), and one bug surfaces as a failed request here
  * and a stopped task there. So an error whose stack names tavya's own code is
  * its name and those frames; only one without is its kind, name and message.
+ * An error that relays a provider's words (RELAYED) adds what the provider
+ * said: the innermost of a chain of causes.
  */
 export function errorFingerprint(kind: string, name: string, message: string, stack?: string): string {
   if (CONDITIONS.has(name)) return crypto.createHash('sha256').update(`condition\n${name}`).digest('hex').slice(0, 16);
   const frames = ownFrames(stack);
-  return crypto.createHash('sha256').update((frames.length ? [name, ...frames] : [kind, name, normalizeErrorMessage(message)]).join('\n'))
-    .digest('hex').slice(0, 16);
+  const parts = !frames.length ? [kind, name, normalizeErrorMessage(message)]
+    : RELAYED.has(name) ? [name, ...frames, normalizeErrorMessage(message.split(' → ').pop()!)]
+    : [name, ...frames];
+  return crypto.createHash('sha256').update(parts.join('\n')).digest('hex').slice(0, 16);
 }
 
 /** Credentials that error text sometimes carries (a URL with its token, a header). */

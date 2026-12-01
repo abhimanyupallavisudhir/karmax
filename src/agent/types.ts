@@ -183,6 +183,10 @@ export interface TurnInput {
    *  `AgentToolsUnavailable` (often only a busy machine), the next carries on
    *  without what still will not start rather than stopping the task. */
   toolsOptional?: boolean;
+  /** The organization's model allow-list (absent or empty: any model). A
+   *  harness that chooses the model itself (Codex's login default, or the one
+   *  replacing a model the login no longer offers) chooses among these. */
+  allowedModels?: readonly string[];
 }
 
 /** When no turn cap is set, agents run "unlimited" — this is only a runaway

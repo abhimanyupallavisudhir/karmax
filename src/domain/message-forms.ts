@@ -215,6 +215,11 @@ export function formFences(text: string): Array<{ index: number; length: number;
   return fences;
 }
 
+/** A message holding a form asks something: whoever reads it answers with the form. */
+export function asksWithForm(text: string | undefined): boolean {
+  return !!text && formFences(text.replace(/\r\n?/g, '\n')).length > 0;
+}
+
 /** The problems of a message's forms, each as the agent should read it ("form 2: …; allowed: …"). */
 export function messageFormProblems(text: string): string[] {
   const fences = formFences(String(text).replace(/\r\n?/g, '\n'));

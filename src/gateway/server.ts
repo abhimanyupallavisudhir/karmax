@@ -42,7 +42,7 @@ import { publicModelFetch, publicUrl } from '../mcp/connections/http.js';
 import { sharingPolicy, currentShare, createShare, revokeShare, publicShare, publicConversationHtml } from './conversation-sharing.js';
 import http from 'node:http';
 import { ServiceConnections, ConnectionError } from '../integrations/service-connections.js';
-import { OPEN_CONNECTION } from '../integrations/connection-requests.js';
+import { CONNECTION_CARD, OPEN_CONNECTION } from '../integrations/connection-requests.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -131,10 +131,10 @@ import { ConversationExportExpired, createCodexConversationExport, readCodexConv
 import type { AccessMode, AccessStatus, VaultFieldName, VaultItem, VaultItemType } from '../autonomy/vault-items.js';
 import { localTaskBrowserUrl, WORLD_CDP_URL } from '../autonomy/task-browser.js';
 import { newId } from '../util/id.js';
-import { DurableEventFanout, type FanoutAudience } from './fanout.js';
+import { DurableEventFanout, MAX_RESUME_EVENTS, type FanoutAudience, type FanoutSubscription } from './fanout.js';
 import { APPLE_APP_SITE_ASSOCIATION_PATH, ASSET_LINKS_PATH, appLinkSettings, appStores, appleAppSiteAssociation, assetLinks, parseAppLinkSettings,
   saveAppLinkSettings } from '../platform/app-links.js';
-import { ChangeNotices, changeNoticeFor, clientId, filesChangedByEvent, filesChangedByRequest, writtenScope } from './change-notices.js';
+import { ChangeNotices, changeNoticeFor, clientId, filesChangedByEvent, filesChangedByRequest, writtenScope, type NumberedNotice } from './change-notices.js';
 import { affects, authorityChanged, authoritySeq, changedSince, onAuthorityChange, type AuthorityChange, type AuthoritySubject } from '../store/authorization-epoch.js';
 import { AGENT_MAIL_MAX_BYTES, MAIL_FROM_HEADER, MAIL_SIGNATURE_HEADER, MAIL_TO_HEADER, verifyMail } from '../edge/agent-mail-signature.js';
 import { configuredPreviewOrigin, hashPreviewToken, newPreviewToken, previewCookieHeader,
@@ -817,6 +817,8 @@ const CONSOLE_CLIENT_HEADER = 'x-tavya-client';
 /** A browser's event socket can die without a close (sleep, network change,
  * NAT expiry). Each side checks the other this often: the gateway with protocol
  * pings, the console with an application `ping` it can see answered. */
+/** Messages a /ws client may send before the gateway has authorized it; more are dropped. */
+const EARLY_SOCKET_MESSAGES = 16;
 const EVENT_SOCKET_PING_MS = 30_000;
 /** Past this much unsent data a socket gets only the latest streamed text. */
 const LIVE_OUTPUT_BUFFER_BYTES = 64 * 1024;
@@ -1102,6 +1104,15 @@ export class Gateway {
   /** The live event stream (`/ws`): every durable event the caller may read. */
   private async eventStream(ws: import('ws').WebSocket, req: http.IncomingMessage): Promise<void> {
     const lifetime = socketLifetime(ws);
+    // What a console sends as its socket opens (its watch, the desktop app's
+    // push device) arrives while this still reads who the socket is: held
+    // until the handler below listens, or it would be dropped (CI #3338).
+    const early: import('ws').RawData[] = [];
+    let handle: ((data: import('ws').RawData) => Promise<void>) | undefined;
+    ws.on('message', (data: import('ws').RawData) => {
+      if (handle) void handle(data);
+      else if (early.length < EARLY_SOCKET_MESSAGES) early.push(data);
+    });
 
     const url = new URL(req.url ?? '/', 'http://localhost');
     const auth = await this.socketAuth(req, url);
@@ -1128,7 +1139,11 @@ export class Gateway {
     lifetime.add(offTiming);
     if (lifetime.closed) return;
     // What this tab shows (RQ-16). Until it says, it gets every readable event.
-    let watch: { projectId: string | null; taskId: string | null } | undefined;
+    // A page reconnecting names it in the address, so what it missed is
+    // filtered as its live events are.
+    const urlId = (name: string) => url.searchParams.get(name) || null;
+    let watch: { projectId: string | null; taskId: string | null } | undefined =
+      url.searchParams.has('project') || url.searchParams.has('task') ? { projectId: urlId('project'), taskId: urlId('task') } : undefined;
     let answered = true;
     let forgetPushDevice: (() => void) | undefined;
     lifetime.add(() => forgetPushDevice?.());
@@ -1142,7 +1157,7 @@ export class Gateway {
     }, EVENT_SOCKET_PING_MS);
     pinger.unref?.();
     lifetime.add(() => clearInterval(pinger));
-    ws.on('message', async data => {
+    handle = async (data: import('ws').RawData) => {
       if (data.toString().length > 1024) return;
       try {
         const message = JSON.parse(data.toString());
@@ -1173,7 +1188,8 @@ export class Gateway {
         }
         (await delivery.acknowledge(message));
       } catch { /* invalid observation */ }
-    });
+    };
+    for (const data of early.splice(0)) void handle(data);
     const watched = (ev: KarmaxEvent, projectId?: string) => !watch || ev.taskId === watch.taskId
       || (projectId === watch.projectId ? !WATCHED_TASK_EVENTS.has(ev.type) : !TASK_DETAIL_EVENTS.has(ev.type));
     // Decide visibility once and reuse it (LT-15): a streaming agent publishes
@@ -1276,18 +1292,17 @@ export class Gateway {
     let routed: FanoutAudience;
     try { routed = await audience(); } catch { ws.close(1013, 'Try again later'); return; }
     if (lifetime.closed) return;
-    const subscription = this.fanout.on(deliver, () => ws.close(1013, 'Client fell behind; reconnect to refresh'), routed);
-    lifetime.add(subscription);
     // Writes no event describes (change-notices.ts): to the connections of
     // whoever may read what was written, except the tab that wrote it. A
     // person's own state (their inbox) reaches only their own connections.
     const tab = clientId(url.searchParams.get('client'));
     const self = scoped ? resolveCallerIdentity(scoped, auth.userId).humanSubject?.userId : auth.userId;
-    lifetime.add(this.changes.on(async (notice) => {
+    let subscription: FanoutSubscription | undefined;
+    const sendNotice = async (notice: NumberedNotice) => {
       if (ws.readyState !== WebSocketClient.OPEN || (notice.client && notice.client === tab)) return;
       if (notice.personal) { if (notice.personal !== self) return; }
       else {
-        const organizations = subscription.reads();
+        const organizations = subscription?.reads() ?? routed;
         if (!notice.organizationId || (organizations !== 'all' && !organizations.has(notice.organizationId))) return;
         if (scoped?.projectId && notice.projectId !== scoped.projectId) return;
         // What a project holds is its readers'; an organization-wide write
@@ -1295,9 +1310,33 @@ export class Gateway {
         if (notice.projectId ? !(await mayRead(notice.projectId, notice.taskId ?? '').catch(() => false)) : !person) return;
       }
       if (ws.readyState !== WebSocketClient.OPEN || ws.bufferedAmount > 2 * 1024 * 1024) return;
-      const { personal, client: _client, ...scope } = notice;
-      try { ws.send(JSON.stringify({ type: 'changed', ...scope, ...(personal ? { own: true } : {}) })); } catch { /* closing */ }
-    }));
+      const { personal, client: _client, seq, ...scope } = notice;
+      try { ws.send(JSON.stringify({ type: 'changed', ...scope, ...(personal ? { own: true } : {}), cursor: `${this.changes.epoch}:${seq}` })); } catch { /* closing */ }
+    };
+    // Catching up (wiki features/live-updates § Catching up): a page that lost
+    // its socket names the last event and notice it had. It hears what it
+    // missed, then `hello` with where the live stream starts — or, when that
+    // cannot be told (too much, or another gateway process), `resync`, and it
+    // reads again what it shows. Live notices wait for the missed ones.
+    const after = url.searchParams.get('after');
+    const resuming = after !== null;
+    const noticeCursor = url.searchParams.get('notices') ?? '';
+    const missedNotices = resuming ? this.changes.since(noticeCursor) : [];
+    const noticeHead = this.changes.head();
+    const noticesSent = (async () => { for (const notice of missedNotices ?? []) await sendNotice(notice); })();
+    lifetime.add(this.changes.on(async (notice) => { await noticesSent; await sendNotice(notice); }));
+    subscription = this.fanout.on(deliver, () => ws.close(1013, 'Client fell behind; reconnect to refresh'), routed, {
+      // A cursor of another gateway process (a deploy: every page at once)
+      // reads the page again anyway: no use reading the log for it.
+      after: resuming && missedNotices ? Number(after) : -1, limit: MAX_RESUME_EVENTS,
+      caughtUp: async (replayed, head) => {
+        await noticesSent;
+        if (ws.readyState !== WebSocketClient.OPEN) return;
+        const resync = resuming && (!replayed || !missedNotices);
+        try { ws.send(JSON.stringify({ type: 'hello', seq: head, cursor: `${this.changes.epoch}:${noticeHead}`, ...(resync ? { resync } : {}) })); } catch { /* closing */ }
+      },
+    });
+    lifetime.add(subscription);
     // A change to what the socket stands on drops its decisions and finds its
     // organizations again (a failed lookup keeps the previous ones); so does a
     // slow timer, for grants another process wrote.
@@ -1308,7 +1347,7 @@ export class Gateway {
       void (async () => {
         do {
           reachAgain = false;
-          try { const next = await audience(); if (!lifetime.closed) subscription.audience(next); } catch { /* the next change or tick retries */ }
+          try { const next = await audience(); if (!lifetime.closed) subscription!.audience(next); } catch { /* the next change or tick retries */ }
         } while (reachAgain && !lifetime.closed);
       })().finally(() => { reaching = false; });
     };
@@ -1359,12 +1398,19 @@ export class Gateway {
     this.connectionSweep = this.connections()!.reconcile(async (c) => {
       const task = (await this.deps.store.getTask(c.taskId!));
       if (!task || ['done', 'cancelled', 'failed'].includes(task.lastView?.status ?? '')) return true;
+      // A sign-in that did not finish leaves its card up to try again (admin_docs #6):
+      // asking again only refreshes it, so the agent is told not to.
+      const unfinished = c.status === 'expired' && (c.attempt || c.reconnects || c.mcp)
+        ? `the sign-in did not finish${c.attempt?.error ? ` — ${c.attempt.error}` : ''}` : undefined;
+      const stays = 'Its card stays in this task’s Approval requests for another try, and the task resumes once it is connected; do not request it again (that only re-sends the same card).';
       const message = c.status === 'active' && c.reconnects
         ? `${c.label} was signed in again. Retry with connection ${c.id}: it and every connection to this account now use the new sign-in.`
         : c.status === 'active'
         ? `${c.label} is connected. Use list_connections, search_connection_tools, and execute_connection_tool with connection ${c.id}. The account is authorized for this task; continue the requested work.`
         : c.reconnects
-        ? `${c.label} was not signed in again (${c.status === 'expired' ? 'the sign-in was not finished' : 'declined'}); the account works as before. Continue without the missing access or explain what it needs.`
+        ? `${c.label} was not signed in again (${unfinished ?? 'declined'}); the account works as before.${unfinished ? ` ${stays}` : ''} Continue without the missing access or explain what it needs.`
+        : unfinished
+        ? `${c.label}: ${unfinished}. ${stays} Continue independent work, or tell the person what stops the sign-in.`
         : `${c.label} connection is ${c.status}. Continue without it or explain the remaining connection step.`;
       const result = await this.deps.api.resumeAfterCredentialDecision(c.taskId!, message, c.role ?? 'do');
       if (result.resumed) (await this.emitTaskEvent({ taskId: c.taskId!, type: 'connection.resolved', ts: Date.now(),
@@ -4500,8 +4546,15 @@ export class Gateway {
           if (!ASK_TARGETS.includes(body.target)) return this.json(res, 400, { error: `target is ${ASK_TARGETS.map((t) => `"${t}"`).join(' or ')}` });
           (await store.setSettings(scopeKey, ASK_SETTINGS, { ...(await store.getSettings(scopeKey, ASK_SETTINGS)), to: body.target }));
         } else if (method !== 'GET') return this.json(res, 405, { error: 'method not allowed' });
+        // Where an Ask lands, known before it is sent: the composer uploads its
+        // attachments there and offers that project's wiki [[ pages. Every
+        // organization gets its CEO project when made and at boot (ensureEveryCeo);
+        // a read never makes one, so null when that failed (POST …/ask makes it).
+        const project = await store.organizationCoordinatorProject(organizationId);
         return this.json(res, 200, { target: askTarget(await store.getSettings(scopeKey, ASK_SETTINGS)),
-          canManage: (await this.deps.tokens.check(token, 'organization:edit', { organizationId })).ok });
+          canManage: (await this.deps.tokens.check(token, 'organization:edit', { organizationId })).ok,
+          // Whether POST …/ask lets them (its route's check): without it, Ask goes to a project of their own.
+          projectId: project?.id ?? null, canAsk: (await this.deps.tokens.check(token, 'task:create', { organizationId })).ok });
       }
       const organizationProjects = p.match(/^\/api\/organizations\/([^/]+)\/projects$/);
       if (organizationProjects) {
@@ -8595,7 +8648,7 @@ export class Gateway {
               const canManage = c.ownerProjectId ? await maintains(c.ownerProjectId) : !!ownerId && c.ownerId === ownerId;
               // An open request someone else must answer says whom it waits on (task #1093):
               // a person's own account is theirs alone; a project's, its maintainers'.
-              const waitingOn = canManage || !OPEN_CONNECTION.includes(c.status) || (!c.ownerId && !c.ownerProjectId) ? undefined
+              const waitingOn = canManage || !CONNECTION_CARD.includes(c.status) || (!c.ownerId && !c.ownerProjectId) ? undefined
                 : c.ownerProjectId ? await api.holdersText(org, [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: c.ownerProjectId }])
                 : (await store.userDisplayName(c.ownerId!)) ?? undefined;
               return { ...c, canManage, ...(waitingOn ? { waitingOn } : {}) };
@@ -8610,6 +8663,8 @@ export class Gateway {
             if (!callerTaskId || !task) return this.json(res, 400, { error: 'A task-agent token is required' });
             const why = String(b.why ?? '');
             const opened = new Set((await service.pending(task.id)).map((pending) => pending.id));
+            // The task's cards before this ask: one it asks for again is refreshed, never doubled (admin_docs #6).
+            const cards = new Map((await service.cards(task.id)).map((card) => [card.id, card.status]));
             let c;
             if (typeof b.reconnect === 'string' && b.reconnect) {
               // The account the task has falls short (a permission it lacks, access the provider withdrew): its owner signs in again.
@@ -8636,8 +8691,11 @@ export class Gateway {
             // Paid through Composio Instant: usable now, nobody to ask.
             if (c.status === 'active' && c.instant) return this.json(res, 200, { status: 'connected', connection: service.view(c),
               detail: 'No account needed: Composio pays for each call and it is charged to your organization’s credit.' });
+            const refreshed = cards.has(c.id) && CONNECTION_CARD.includes(c.status);
             return this.json(res, 200, { status: c.status === 'denied' || c.status === 'disconnected' ? 'denied' : 'needs_connection',
-              connection: service.view(c), detail: c.reconnects
+              connection: service.view(c), ...(refreshed ? { refreshed: true } : {}), detail: refreshed
+                ? `You already asked for this: the same request (${c.id}) is in this task’s Approval Requests${cards.get(c.id) === 'expired' ? ', asking again after its last sign-in did not finish' : ''}, now with your reason. Do not ask again; continue independent work, and the task resumes after sign-in.`
+                : c.reconnects
                 ? 'The account’s owner is asked to sign in again from this task’s Approval Requests; the account keeps working meanwhile. Continue independent work; the task resumes after sign-in.'
                 : 'A Connect button is available in this task’s Approval Requests. Continue independent work; the task resumes after sign-in.' });
           }
@@ -8702,7 +8760,11 @@ export class Gateway {
                 return this.json(res, 403, { error: `Only this project’s maintainers${who ? ` (${who})` : ''} can manage its accounts` });
               }
               if (action === 'callback' && method === 'POST') {
-                const result = await service.finishMcp(org, id, callerTaskId ? undefined : ownerId, b.state, b.code); this.sweepConnections();
+                // Back from the sign-in page with an error instead of a code: that sign-in is over, and the card says why.
+                const result = typeof b.error === 'string' && b.error
+                  ? await service.abandonMcp(org, id, callerTaskId ? undefined : ownerId, b.state, b.error, typeof b.errorDescription === 'string' ? b.errorDescription : undefined)
+                  : await service.finishMcp(org, id, callerTaskId ? undefined : ownerId, b.state, b.code);
+                this.sweepConnections();
                 return this.json(res, 200, result);
               }
               if (action === 'refresh' && method === 'POST') { const result = await service.refresh(org, id); this.sweepConnections(); return this.json(res, 200, service.view(result)); }
@@ -8736,7 +8798,10 @@ export class Gateway {
                   : 'Only the connection owner can manage this account' });
               }
               if (action === 'callback' && method === 'POST') {
-                const result = await service.finishMcp(org, id, userId, b.state, b.code); this.sweepConnections();
+                const result = typeof b.error === 'string' && b.error
+                  ? await service.abandonMcp(org, id, userId, b.state, b.error, typeof b.errorDescription === 'string' ? b.errorDescription : undefined)
+                  : await service.finishMcp(org, id, userId, b.state, b.code);
+                this.sweepConnections();
                 return this.json(res, 200, result);
               }
               if (action === 'refresh' && method === 'POST') {
