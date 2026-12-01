@@ -87,6 +87,7 @@
   },
   "overrides": {
     "cross-spawn": "^7.1.2",
+    "ws": "$ws",
     "e2b": {
       "undici8": "npm:undici@8.12.3"
     },
