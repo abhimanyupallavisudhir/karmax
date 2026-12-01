@@ -1,4 +1,5 @@
 import type { TurnPreparationActivities } from '../activities/turn-preparation.js';
+import { routeAgentSpec } from './route-agent.js';
 import { githubLandingWatch } from './github-landing-watch.js';
 import { mergeQueueWatch } from './merge-queue-watch.js';
 import { createTaskWorld } from './world-setup.js';
@@ -3827,7 +3828,8 @@ async function softwareDevImpl(
     // a spec-less layer clears the slot and falls back to the confirm profile.
     const { kind: _kind, prompt: _prompt, ...layerSpec } = layer;
     const { confirm: _prev, ...otherAgents } = liveInput.agents ?? {};
-    liveInput.agents = layerSpec.provider ? { ...otherAgents, confirm: { ...layerSpec, provider: layerSpec.provider } } : otherAgents;
+    const confirmSpec = routeAgentSpec(layerSpec);
+    liveInput.agents = confirmSpec ? { ...otherAgents, confirm: confirmSpec } : otherAgents;
     // Each Review appends a fresh review-request to the Confirm transcript — the task
     // prompt + the Do agent's latest response, rendered from the (user-editable)
     // confirm prompt template — so repeated Reviews read as ONE conversation:
@@ -3916,9 +3918,8 @@ async function softwareDevImpl(
     }
     const { kind: _kind, prompt: _prompt, audience: _audience, ...routeSpec } = route;
     const { responder: _previous, ...otherAgents } = liveInput.agents ?? {};
-    liveInput.agents = routeSpec.provider
-      ? { ...otherAgents, responder: { ...routeSpec, provider: routeSpec.provider } }
-      : otherAgents;
+    const responderSpec = routeAgentSpec(routeSpec);
+    liveInput.agents = responderSpec ? { ...otherAgents, responder: responderSpec } : otherAgents;
     const request = renderRespondPrompt(route.prompt, {
       title: input.title,
       prompt: input.prompt,
@@ -3984,7 +3985,8 @@ async function softwareDevImpl(
     // The role's turn machinery (credential lease, profile, provider) reads the
     // spec from `liveInput.agents[role]`, as for the historical auxiliary roles.
     const { [role]: _previous, ...otherAgents } = liveInput.agents ?? {};
-    liveInput.agents = harness.provider ? { ...otherAgents, [role]: { ...harness, provider: harness.provider } as AgentSpec } : otherAgents;
+    const participantAgent = routeAgentSpec(harness as Partial<AgentSpec>);
+    liveInput.agents = participantAgent ? { ...otherAgents, [role]: participantAgent } : otherAgents;
     const state = participantSessions[key] ?? { seen: 0 };
     let home: string | undefined;
     let deliveredNow = state.seen;

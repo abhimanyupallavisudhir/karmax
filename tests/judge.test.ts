@@ -8,6 +8,7 @@ import { KarmaxApi } from '../src/platform/api.js';
 import { TokenAuthority } from '../src/platform/tokens.js';
 import { WorldRegistry } from '../src/world/registry.js';
 import { avatarForRole } from '../src/platform/avatars.js';
+import { taskAuthorityNow } from '../src/platform/task-authority.js';
 import { JUDGE_KEY, JUDGE_TEMPLATE_ID } from '../src/domain/judge.js';
 import { VaultItems } from '../src/autonomy/vault-items.js';
 
@@ -200,6 +201,85 @@ describe('the Avatār from the Task store', () => {
     expect((await f.store.listTasks(ceo.id)).some((t) => t.title.endsWith('decide credential request'))).toBe(true);
     // The other projects are their own: nothing changed there.
     expect((await entry(f)).installed).toEqual([]);
+  });
+});
+
+/**
+ * Each "Does" switch does exactly its job, and only it: its route forks the
+ * Avatār, the fork acts with the Avatār's authority, and nothing else may fork
+ * it. Requests here (the decision is an API call); answering and reviewing in
+ * real workflows: tests/judge-workflow.test.ts.
+ */
+describe('each switch alone', () => {
+  /** A developer's agent asks for what only a maintainer holds. */
+  async function askPermission(f: Fixture, audience?: string[]) {
+    const task = await f.api.createTask(await f.tokenFor('dev'), { projectId: f.project.id, prompt: 'Merge the release', draft: true });
+    await f.store.saveView(task.id, { taskId: task.id, title: task.title, workflow: task.workflow, stage: 'do', status: 'active',
+      messages: [], actions: [], state: {} } as any);
+    return f.api.requestPermission(await agentToken(f, task.id, 'dev'), { capabilities: ['review:approve'], reason: 'Approve my release',
+      ...(audience ? { audience } : {}) });
+  }
+  const forkAs = async (f: Fixture, avatarId: string, role: 'responder' | 'confirm') => f.api.createTask(await f.tokenFor('dev'), {
+    projectId: f.project.id, prompt: 'Ship it', draft: true, params: role === 'responder'
+      ? { responder: { kind: 'agent', provider: 'mock', ...fork(avatarId) } }
+      : { confirm: { layers: [{ kind: 'agent', provider: 'mock', ...fork(avatarId) }] } } });
+
+  it('Approves requests alone: a request routed to it is decided by its fork, with its authority; nobody may fork it to answer or review', async () => {
+    const f = await fixture();
+    const avatar = await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID,
+      { params: { judge: { approves: true, answers: false, reviews: false } } });
+    expect(await common(f)).toEqual({});
+    const asked = await askPermission(f);
+    expect(asked.audience).toEqual([`avatar:${avatar.id}`]);
+    // It is called in: a task forking it, there to decide this request.
+    const decider = (await f.store.listTasks(f.project.id)).find((task) => task.params._avatarRole === 'decide')!;
+    expect(decider.params['agent:do']).toMatchObject(fork(avatar.id));
+    // Its agent acts with the Avatār's authority, as its turn's token does, and decides.
+    const authority = await taskAuthorityNow(f.store, f.authorization, decider);
+    expect(authority.capabilities).toContain('review:approve');
+    const token = (await f.tokens.mint({ taskId: decider.id, profileId: 'do', role: 'do', principal: `avatar:${avatar.id}`,
+      projectId: f.project.id, organizationId: 'org_personal', ceiling: authority.capabilities, grantorCaps: authority.capabilities })).token;
+    expect(await f.api.resolvePermissionRequest(token, { organizationId: 'org_personal', requestId: asked.requestId!, action: 'approve' }))
+      .toMatchObject({ status: 'granted' });
+    // Answering and reviewing are not its: no task may fork it for them.
+    for (const role of ['responder', 'confirm'] as const)
+      await expect(forkAs(f, avatar.id, role)).rejects.toThrow(/can't be forked as a (Responder|Reviewer)/);
+    expect((await f.store.getAvatar(avatar.id))!.duties).toEqual({ approves: true, answers: false, reviews: false });
+
+    // Switched off: a decision under way loses its authority at once, and no request may be sent to it.
+    await f.api.updateArmedParams(f.owner, avatar.id, { judge: { approves: false, answers: false, reviews: false } }, { keepArmed: false });
+    expect((await taskAuthorityNow(f.store, f.authorization, decider)).capabilities).toEqual([]);
+    expect((await askPermission(f)).audience).not.toContain(`avatar:${avatar.id}`);
+    await expect(askPermission(f, [`avatar:${avatar.id}`])).rejects.toThrow(/can't be called in as the one who decides requests/);
+    // A decision task made before `decide` (called in as a Reviewer) is judged the same way.
+    await f.store.patchTaskParams(decider.id, { _avatarRole: 'confirm' });
+    expect((await taskAuthorityNow(f.store, f.authorization, decider)).capabilities).toEqual([]);
+    await f.api.updateArmedParams(f.owner, avatar.id, { judge: { approves: true, answers: false, reviews: false } }, { keepArmed: false });
+    expect((await taskAuthorityNow(f.store, f.authorization, decider)).capabilities).toContain('review:approve');
+  });
+
+  it('Answers questions alone, Reviews work alone: forked for that role only — never to decide requests or as a directed agent', async () => {
+    for (const [duty, role, other] of [['answers', 'responder', 'confirm'], ['reviews', 'confirm', 'responder']] as const) {
+      const f = await fixture();
+      const avatar = await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID,
+        { params: { judge: { approves: false, answers: false, reviews: false, [duty]: true } } });
+      const task = await forkAs(f, avatar.id, role);
+      const agents = role === 'responder' ? { responder: task.params.responder as any } : { confirm: (task.params.confirm as any).layers[0] };
+      expect((await avatarForRole(f.store, { taskId: task.id, projectId: f.project.id, agents }, role))?.id).toBe(avatar.id);
+      await expect(forkAs(f, avatar.id, other)).rejects.toThrow(/can't be forked as/);
+      expect(await permissionAudience(f)).not.toContain(`avatar:${avatar.id}`);
+      await expect(f.api.createTask(await f.tokenFor('dev'), { projectId: f.project.id, prompt: 'x', draft: true,
+        params: { 'agent:do': { provider: 'mock', ...fork(avatar.id) } } })).rejects.toThrow(/can't be forked as a task’s agent/);
+    }
+  });
+
+  it('its Avatār setting is fixed but for who may call it: the form cannot give it roles or Avatār forks its switches do not', async () => {
+    const f = await fixture();
+    const avatar = await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID, { params: {
+      avatar: { callableBy: ['@maintainers'], roles: ['do', 'agent'], forksMayBeAvatars: true } } });
+    expect((await f.store.getTask(avatar.id))!.params.avatar).toEqual({ callableBy: ['@maintainers'], roles: ['responder', 'confirm'] });
+    await f.api.updateArmedParams(f.owner, avatar.id, { avatar: { callableBy: ['@project'] } }, { keepArmed: false });
+    expect((await f.store.getTask(avatar.id))!.params.avatar).toEqual({ callableBy: ['@project'], roles: ['responder', 'confirm'] });
   });
 });
 

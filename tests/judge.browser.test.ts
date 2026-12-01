@@ -123,6 +123,11 @@ describe('the Avatār in the Task store', () => {
     const duty = (name: string) => form.locator('.tf-judge-duties label', { hasText: name }).locator('input');
     for (const name of ['Approves requests', 'Answers questions', 'Reviews work']) expect(await duty(name).isChecked()).toBe(true);
     expect(await form.locator('.tf-judge-duties .info-dot').count()).toBe(3);
+    // One set of switches: its duties are its roles, so no "Forked as" and no Avatār forks;
+    // who may call it stays (who can get its approvals).
+    expect(await form.locator('.tf-avatar-roles').count()).toBe(0);
+    expect(await form.locator('#tf-avatar-forks').count()).toBe(0);
+    expect(await form.locator('.tf-avatar-callers').count()).toBe(1);
     // Nothing that would run it.
     expect(await form.locator('.tf-triggers').count()).toBe(0);
     expect(await form.locator('#tf-draft').count()).toBe(0);
@@ -142,6 +147,7 @@ describe('the Avatār in the Task store', () => {
     await expect.poll(() => page.url()).toMatch(/\/personal\/plant\?q=is(:|%3A)store$/);
     const avatar = (await judgeOf(plant.id))!;
     expect(avatar.params).toMatchObject({ draft: true, judge: { approves: true, answers: true, reviews: false } });
+    expect(avatar.params.avatar).toEqual({ callableBy: ['@project'], roles: ['responder', 'confirm'] });
     expect((avatar.params._authorization as any).capabilities).toContain('use-credential:*');
     const routes = (await store.getSettings(plant.id, '__common__')) ?? {};
     expect(routes.responder).toMatchObject({ resumeFrom: { taskId: avatar.id } });

@@ -52,14 +52,23 @@ test('the form’s Avatar row: the setting, its red risk label and full disclaim
 test('reading the row: nothing unticked, the callers and the forks option ticked', () => {
   const context = vm.createContext({});
   vm.runInContext(`${constant('AVATAR_ROLE_CHOICES')}\n${fn('readAvatarSection')}`, context);
-  const root = (checked, callers, forks, roles = ['do', 'responder', 'confirm', 'agent']) => ({ querySelector: (selector) => ({
-    '#tf-avatar': { checked }, '.tf-avatar-callers': { value: callers }, '#tf-avatar-forks': { checked: forks } })[selector],
+  const root = (checked, callers, forks, roles = ['do', 'responder', 'confirm', 'agent'], roleRow = true) => ({ querySelector: (selector) => ({
+    '#tf-avatar': { checked }, '.tf-avatar-callers': { value: callers }, '#tf-avatar-forks': { checked: forks },
+    ...(roleRow ? { '.tf-avatar-roles': {} } : {}) })[selector],
     querySelectorAll: () => roles.map((value) => ({ value })) });
   assert.equal(context.readAvatarSection(root(false, '@project', true)), undefined);
   const read = (...args) => JSON.parse(JSON.stringify(context.readAvatarSection(root(...args))));
   assert.deepEqual(read(true, ' @team:ops, user:dev ', false), { callableBy: ['@team:ops', 'user:dev'] });
   assert.deepEqual(read(true, '', true), { callableBy: ['@project'], forksMayBeAvatars: true });
   assert.deepEqual(read(true, '@project', false, ['responder', 'confirm']), { callableBy: ['@project'], roles: ['responder', 'confirm'] });
+  // The project's Avatār has no "Forked as" (its duties are its roles): it sends none.
+  assert.deepEqual(read(true, '@project', false, [], false), { callableBy: ['@project'] });
+});
+
+test('the project’s Avatār shows one set of switches: what it does, not "Forked as"', () => {
+  const html = fn('avatarSectionHtml');
+  assert.match(html, /\$\{judge \? judgeSectionHtml\(judge\) : `<span class="tb-label">Forked as<\/span>/);
+  assert.match(html, /Forks can be Avatārs[\s\S]*`\}/);
 });
 
 test('the form saves an Avatar only once its risk is acknowledged, and offers saving one without running', () => {

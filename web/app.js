@@ -21869,8 +21869,9 @@ function readJudgeSection(root) {
 }
 
 // The task form's Avatar row, at its bottom like Repeatable: the setting
-// (`params.avatar`), who may call it, and whether its forks may be Avatars;
-// for the project's Avatār (`judge`), what it can and does.
+// (`params.avatar`), who may call it, the roles its forks may play and whether
+// they may be Avatars; for the project's Avatār (`judge`), what it can and
+// does instead — its duties are its roles, so it has one set of switches.
 function avatarSectionHtml(value, judge) {
   const setting = value && typeof value === 'object' ? value : null;
   const callers = (setting?.callableBy?.length ? setting.callableBy : ['@project']).join(', ');
@@ -21881,11 +21882,10 @@ function avatarSectionHtml(value, judge) {
     </div>
     <div class="tf-avatar-options" ${setting ? '' : 'hidden'}>
       <span class="tb-label">Callable by</span>${audienceComboHtml('tf-avatar-callers', callers, 'Callable by')}
-      <span class="tb-label">Forked as</span><span class="tf-avatar-roles">${AVATAR_ROLE_CHOICES.map(([role, label]) =>
+      ${judge ? judgeSectionHtml(judge) : `<span class="tb-label">Forked as</span><span class="tf-avatar-roles">${AVATAR_ROLE_CHOICES.map(([role, label]) =>
         `<label><input type="checkbox" value="${role}" ${!setting?.roles?.length || setting.roles.includes(role) ? 'checked' : ''}> ${label}</label>`).join('')}</span>
       <label class="tf-avatar-forks"><input type="checkbox" id="tf-avatar-forks" ${setting?.forksMayBeAvatars ? 'checked' : ''}> Forks can be Avatārs
-        ${policyTip('A fork acting with this task’s authorization may itself be marked Avatār, handing that authorization on to whoever may call it.')}</label>
-      ${judge ? judgeSectionHtml(judge) : ''}
+        ${policyTip('A fork acting with this task’s authorization may itself be marked Avatār, handing that authorization on to whoever may call it.')}</label>`}
     </div>
   </div>`;
 }
@@ -21895,8 +21895,8 @@ function readAvatarSection(root) {
   const roles = [...(root.querySelectorAll?.('.tf-avatar-roles input:checked') || [])].map((input) => input.value);
   return { callableBy: callableBy.length ? callableBy : ['@project'],
     ...(root.querySelector('#tf-avatar-forks')?.checked ? { forksMayBeAvatars: true } : {}),
-    // Every role ticked is no restriction.
-    ...(roles.length < AVATAR_ROLE_CHOICES.length ? { roles } : {}) };
+    // Every role ticked is no restriction; the project's Avatār has none to tick (its duties are its roles).
+    ...(root.querySelector('.tf-avatar-roles') && roles.length < AVATAR_ROLE_CHOICES.length ? { roles } : {}) };
 }
 // ── Permanent co-ordinator (wiki features/coordinator) ─────────────────────
 // The task form's last row: a task that runs the project like its CEO, and
