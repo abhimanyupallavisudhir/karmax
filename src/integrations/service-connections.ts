@@ -11,7 +11,11 @@ import { delegatingAncestors } from '../platform/delegation.js';
 import type { Via } from '../platform/sub-task-asks.js';
 import { abandonOAuth, beginOAuth, finishOAuth, connectionHeaders, leasedOAuthRefresh, type OAuthVault, type OAuthTarget } from '../mcp/connections/oauth.js';
 import { RefreshLeases } from '../autonomy/refresh-lease.js';
-import { authorizesWithGitHub, openRemoteMcp, remoteMcpAuth, type RemoteMcpTransport } from '../mcp/connections/remote.js';
+import { authChallenge, authorizesWithGitHub, openRemoteMcp, remoteMcpAuth, type RemoteMcpTransport } from '../mcp/connections/remote.js';
+import { McpError } from '@modelcontextprotocol/sdk/types.js';
+import { ElicitingCalls } from '../mcp/connections/elicit-call.js';
+import type { McpElicitations } from '../platform/mcp-elicitations.js';
+import { PROJECT_OWNER_CAPABILITY } from '../platform/owner-authority.js';
 import { registryServer } from '../mcp/connections/registry.js';
 import { validateTransport } from '../mcp/connections/store.js';
 import { OAuthApps } from '../mcp/connections/oauth-apps.js';
@@ -98,7 +102,11 @@ export interface GitHubSignIn {
   /** Where the person signs in to GitHub; returning finishes their pending GitHub connections. */
   authorizationUrl(organizationId: string, userId: string): Promise<string>;
 }
-export interface ServiceTool { slug: string; name: string; description?: string; inputParameters?: unknown }
+export interface ServiceTool { slug: string; name: string; description?: string; inputParameters?: unknown;
+  /** MCP tool annotations (readOnlyHint, destructiveHint, idempotentHint, openWorldHint): hints, never trusted for policy. */
+  annotations?: Record<string, unknown>;
+  /** MCP output schema: the shape of the call's structuredContent. */
+  outputParameters?: unknown }
 export interface ConnectionBackend {
   catalog(search: string): Promise<Array<{ slug: string; name: string }>>;
   authorize(userId: string, toolkit: string): Promise<{ id: string; url: string }>;
@@ -170,8 +178,12 @@ export class ConnectionError extends Error {
   constructor(message: string, public status = 400) { super(message); }
 }
 
+const hostOf = (url: string) => { try { return new URL(url).host; } catch { return url; } };
+
 export class ServiceConnections {
   private client?: ConnectionBackend;
+  /** Where an MCP server's questions go (set by the gateway): without it, servers are not told tavya can ask. */
+  elicitations?: McpElicitations;
   private locks = new Map<string, Promise<unknown>>();
   constructor(private store: Store, private broker: CredentialBroker,
     private factory: (key: string) => ConnectionBackend = key => new ComposioBackend(key),
@@ -763,18 +775,36 @@ export class ServiceConnections {
       }
       const words = search.toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length > 2);
       const matches = tools.filter(t => words.some(w => `${t.name} ${t.title ?? ''} ${t.description ?? ''}`.toLowerCase().includes(w)));
-      return (matches.length ? matches : tools).slice(0, 30).map(t => ({ slug: t.name, name: t.title ?? t.name, description: t.description, inputParameters: t.inputSchema }));
+      // Its hints (read-only, destructive…) and the shape of its structured result help the agent choose and read it.
+      return (matches.length ? matches : tools).slice(0, 30).map(t => ({ slug: t.name, name: t.title ?? t.annotations?.title ?? t.name, description: t.description,
+        inputParameters: t.inputSchema, ...(t.annotations ? { annotations: t.annotations } : {}), ...(t.outputSchema ? { outputParameters: t.outputSchema } : {}) }));
     }));
     return timed('service.catalog.remote', () => this.remote(async () => (await this.backend()).tools(c.toolkit, search.slice(0, 200))));
   }
-  async execute(org: string, id: string, taskId: string, projectId: string, slug: string, args: Record<string, unknown>) {
+  async execute(org: string, id: string, taskId: string, projectId: string, slug: string, args: Record<string, unknown>,
+    context: { role?: string; signal?: AbortSignal } = {}) {
+    // A native MCP call runs outside the account's lock: its server may ask
+    // the person something (elicitation) and wait for minutes, and nothing it
+    // does needs the lock (OAuth refresh has its own lease).
+    const native = (await this.authorized(org, id, taskId, projectId));
+    if (native.mcp) {
+      const c = native;
+      if (!/^[A-Za-z0-9_.\-/]{1,128}$/.test(slug)) throw new ConnectionError('Invalid tool name');
+      (await this.audit(c, `task:${taskId}`, 'execute', slug));
+      const elicitations = this.elicitations;
+      // Only where a person can answer is the capability declared (wiki features/mcp-elicitation).
+      const eliciting = elicitations && new ElicitingCalls((params, binding, stop) => elicitations.ask({
+        organizationId: org, projectId, taskId, role: context.role ?? 'do', params, tool: binding?.tool, args: binding?.args,
+        signal: context.signal ? AbortSignal.any([stop, context.signal]) : stop,
+        source: { kind: 'account', connectionId: id, label: c.label, server: hostOf(c.mcp!.url) },
+        deciders: c.ownerProjectId ? { capability: PROJECT_OWNER_CAPABILITY, projectId: c.ownerProjectId } : { userId: c.ownerId! },
+      }), (elicitationId) => { void elicitations.completed(taskId, id, elicitationId).catch(() => {}); });
+      return timed('service.action.remote', () => this.mcpCall(c, taskId, client => eliciting
+        ? eliciting.call(client, { name: slug, arguments: args }, { signal: context.signal })
+        : client.callTool({ name: slug, arguments: args }, undefined, { timeout: 60_000 }), eliciting), undefined, toolFailed);
+    }
     return this.locked(id, async () => {
       const c = (await this.authorized(org, id, taskId, projectId));
-      if (c.mcp) {
-        if (!/^[A-Za-z0-9_.\-/]{1,128}$/.test(slug)) throw new ConnectionError('Invalid tool name');
-        (await this.audit(c, `task:${taskId}`, 'execute', slug));
-        return timed('service.action.remote', () => this.mcpCall(c, taskId, client => client.callTool({ name: slug, arguments: args }, undefined, { timeout: 60_000 })), undefined, toolFailed);
-      }
       // The session is pinned to exactly one toolkit and connected account.
       // Reject meta-tools, including proxy, remote bash and connection managers.
       if (!/^[A-Z][A-Z0-9_]{1,199}$/.test(slug) || !slug.startsWith(c.toolkit.toUpperCase() + '_') || slug.startsWith('COMPOSIO_'))
@@ -833,7 +863,7 @@ export class ServiceConnections {
     }
   }
   /** One bounded MCP session with the account's current credentials. Never retried. */
-  private async mcpCall<T>(c: ServiceConnection, taskId: string, run: (client: Awaited<ReturnType<OpenMcp>>) => Promise<T>): Promise<T> {
+  private async mcpCall<T>(c: ServiceConnection, taskId: string, run: (client: Awaited<ReturnType<OpenMcp>>) => Promise<T>, eliciting?: ElicitingCalls): Promise<T> {
     let headers: Record<string, string>;
     try {
       headers = c.mcp!.auth === 'github'
@@ -843,10 +873,20 @@ export class ServiceConnections {
     catch { throw new ConnectionError(`Account access expired; reconnect it in ${c.ownerProjectId ? 'Project settings' : 'Settings'} → Connected apps`, 409); }
     let client: Awaited<ReturnType<OpenMcp>> | undefined;
     try {
-      client = await this.openMcp({ type: c.mcp!.type, url: c.mcp!.url }, headers);
+      client = eliciting ? await this.openMcp({ type: c.mcp!.type, url: c.mcp!.url }, headers, undefined, eliciting)
+        : await this.openMcp({ type: c.mcp!.type, url: c.mcp!.url }, headers);
       return await run(client);
     } catch (e) {
       if (e instanceof ConnectionError) throw e;
+      const place = c.ownerProjectId ? 'Project settings' : 'Settings';
+      const challenge = client && authChallenge(client);
+      // A refusal for a missing permission is the owner's to fix by signing in again (RFC 6750 insufficient_scope).
+      if (challenge?.error === 'insufficient_scope' || (challenge?.status === 403 && challenge.scope))
+        throw new ConnectionError(`${c.label} refused: its sign-in lacks a permission${challenge.scope ? ` (${challenge.scope.slice(0, 300)})` : ''}. `
+          + `Ask its owner to sign in again with request_connection({reconnect: "${c.id}", why}); the new sign-in asks for it.`, 403);
+      if (challenge?.status === 401) throw new ConnectionError(`Account access expired; reconnect it in ${place} → Connected apps`, 409);
+      // The server's own JSON-RPC error (bad arguments, unknown tool): the agent can act on what it says.
+      if (e instanceof McpError) throw new ConnectionError(`The MCP server answered: ${e.message.slice(0, 500)}`, 502);
       throw new ConnectionError('The MCP server could not complete this request. Retry or reconnect the account.', 502);
     } finally { await client?.close().catch(() => {}); }
   }
