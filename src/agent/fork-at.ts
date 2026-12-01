@@ -151,9 +151,11 @@ async function cutInto(opts: { provider: Provider; session: string; srcHome?: st
     return cut!.session;
   }
   if (opts.provider !== 'opencode' || !validAcpSessionId(opts.session)) return undefined;
-  // A cloud world's sessions are kept as exports; on this machine OpenCode
-  // keeps them in a database of its own.
-  const exported = readHostAcpSession('opencode', opts.session) ?? await exportLocalOpenCodeSession(opts.srcHome, opts.session);
+  // A cloud world's sessions are kept as exports. In a world on this machine
+  // OpenCode keeps them in a database of its own; a cloud turn's control plane
+  // holds none, and never runs an agent's program to look.
+  const exported = readHostAcpSession('opencode', opts.session)
+    ?? (opts.remote ? undefined : await exportLocalOpenCodeSession(opts.srcHome, opts.session));
   if (!exported) return undefined;
   const cut = cutOpenCodeSession(exported, opts);
   if (opts.remote) {
