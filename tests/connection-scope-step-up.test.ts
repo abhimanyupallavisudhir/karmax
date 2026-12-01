@@ -127,14 +127,15 @@ describe('a call refused for a permission the sign-in lacks', () => {
 
   it('says so, without asking again, when the sign-in did not grant it', async () => {
     service.signInWaitMs = 10_000;
-    const call = execute('create_filter', { from: 'github.com' });
+    // Expected to fail: its expectation is attached now, so the rejection is never left unhandled meanwhile.
+    const call = expect(execute('create_filter', { from: 'github.com' })).rejects.toThrow(/still refused after its sign-in again/);
     let card: { id: string } | undefined;
     for (let i = 0; i < 200 && !card; i++) { await new Promise((resolve) => setTimeout(resolve, 20)); card = (await service.cards(task))[0]; }
     // The person unticked the permission on Google's consent screen.
     const begun = await service.connect(org, 'alice', { id: card!.id, redirect: REDIRECT });
     const url = new URL(begun.url!); url.searchParams.set('scope', READ); authorizations.push(url);
     await service.finishMcp(org, card!.id, 'alice', url.searchParams.get('state'), 'code');
-    await expect(call).rejects.toThrow(/still refused after its sign-in again/);
+    await call;
   });
 
   it('words the scopes people are asked for', () => {
