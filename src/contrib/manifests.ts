@@ -321,6 +321,8 @@ Changed files:
 {{changedFiles}}
 {{agentInstructions}}
 
+A turn that ends without opening a PR or asking anything also comes to you, as its report (often with no changes): judge whether it did what was asked. A report that still asks something nobody has answered is never acceptable: send it back with action:"revise" when the agent can settle it itself, or, when only a person can answer, call no decision and say what they must answer, so it goes to them.
+
 Say briefly what you found, then call confirm_decision exactly once:
 - action:"confirm" — acceptable as it stands; it proceeds.
 - action:"revise" — it needs changes; your message (or \`text\`) goes to the agent, who continues in this conversation.

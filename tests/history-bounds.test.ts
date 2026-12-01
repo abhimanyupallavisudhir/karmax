@@ -53,7 +53,8 @@ it(`bounds the history of a ${TURNS}-turn task`, async () => {
       expect(asked).toEqual(['m0', ...Array.from({ length: turns }, (_, i) => `u${i + 1}`)]);
       expect(full.filter((m: any) => m.role === 'agent').map((m: any) => m.text.slice(0, 10)))
         .toEqual(Array.from({ length: turns }, (_, i) => reply(i).slice(0, 10)));
-      return { output: reply(turns++), providerCompleted: true };
+      // Each turn asks (pause with needs_input), so the task waits for the next follow-up (#1119).
+      return { output: reply(turns++), providerCompleted: true, wait: { needsInput: {} } };
     },
     pendingServiceConnections: async () => 0, buildReview: async () => ({ summary: 'fixture', changedFiles: [] }),
     suspendWorldForRecovery: async () => {}, closePrs: async () => [], destroyWorld: async () => {},

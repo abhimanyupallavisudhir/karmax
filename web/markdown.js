@@ -27,8 +27,9 @@
       const lang = String(info).trim().split(/\s+/)[0].toLowerCase().replace(/[^a-z0-9-]/g, '');
       return `\n${keep(`<pre class="md-code${lang ? ` lang-${lang}` : ''}"><code>${esc(body.replace(/\n$/, ''))}</code></pre>`)}\n`;
     });
-    if (withMath) s = s.replace(/\$\$([\s\S]+?)\$\$/g, (_, body) => keep(`<span class="md-math">$$${esc(body)}$$</span>`));
-    if (withMath) s = s.replace(/\\\[([\s\S]+?)\\\]/g, (_, body) => keep(`<span class="md-math">\\[${esc(body)}\\]</span>`));
+    // Display math is a line of its own that scrolls sideways when too wide.
+    if (withMath) s = s.replace(/\$\$([\s\S]+?)\$\$/g, (_, body) => keep(`<span class="md-math md-display md-scroll">$$${esc(body)}$$</span>`));
+    if (withMath) s = s.replace(/\\\[([\s\S]+?)\\\]/g, (_, body) => keep(`<span class="md-math md-display md-scroll">\\[${esc(body)}\\]</span>`));
     s = s.replace(/`([^`\n]+)`/g, (_, body) => keep(`<code class="md-inline">${esc(body)}</code>`));
     // A line break inside inline math, but not a blank line (a paragraph break).
     const softBreak = String.raw`\\?\n(?![ \t]*\n)`;
@@ -55,7 +56,7 @@
       const template = document.createElement('template');
       template.innerHTML = html;
       const allowedTags = new Set([
-        'A', 'BLOCKQUOTE', 'BR', 'CODE', 'DEL', 'EM', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+        'A', 'BLOCKQUOTE', 'BR', 'CODE', 'DEL', 'DIV', 'EM', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
         'HR', 'IMG', 'LI', 'OL', 'P', 'PRE', 'SPAN', 'STRONG', 'TABLE', 'TBODY', 'TD', 'TH',
         'THEAD', 'TR', 'UL',
       ]);
@@ -128,14 +129,19 @@
         while (i < lines.length && !/^\s*$/.test(lines[i]) && lines[i].includes('|') && !mdIsDelimiterRow(lines[i])) {
           rows.push(mdSplitRow(lines[i])); i++;
         }
-        const al = (x) => (aligns[x] ? ` style="text-align:${aligns[x]}"` : '');
+        // A column of short values keeps each on one line (md-nowrap); a column of
+        // prose wraps, but never narrower than a readable line (CSS). Together they
+        // keep a wide table at its natural width, scrolling in its own box, instead
+        // of squeezing every cell to a word per line on a phone.
+        const short = headers.map((h, x) => [h, ...rows.map((r) => r[x] || '')].every(mdIsShortCell));
+        const attrs = (x) => `${short[x] ? ' class="md-nowrap"' : ''}${aligns[x] ? ` style="text-align:${aligns[x]}"` : ''}`;
         // A cell is one line of source, so `<br>` is how it holds several (as on GitHub).
         const cell = (text) => mdInline(text).replace(/&lt;br\s*\/?&gt;/gi, '<br>');
-        const head = `<thead><tr>${headers.map((h, x) => `<th${al(x)}>${cell(h)}</th>`).join('')}</tr></thead>`;
+        const head = `<thead><tr>${headers.map((h, x) => `<th${attrs(x)}>${cell(h)}</th>`).join('')}</tr></thead>`;
         const body = rows.length
-          ? `<tbody>${rows.map((r) => `<tr>${headers.map((_, x) => `<td${al(x)}>${cell(r[x] || '')}</td>`).join('')}</tr>`).join('')}</tbody>`
+          ? `<tbody>${rows.map((r) => `<tr>${headers.map((_, x) => `<td${attrs(x)}>${cell(r[x] || '')}</td>`).join('')}</tr>`).join('')}</tbody>`
           : '';
-        out.push(`<table class="md-table">${head}${body}</table>`);
+        out.push(`<div class="md-scroll md-table-scroll"><table class="md-table">${head}${body}</table></div>`);
         continue;
       }
       const buf = [line];
@@ -267,6 +273,13 @@
     if (!line.includes('|') || !line.includes('-')) return false;
     const cells = mdSplitRow(line);
     return cells.length > 0 && cells.every((c) => /^:?-+:?$/.test(c));
+  }
+
+  // Whether a cell is short enough to stay on one line: its longest line, without
+  // link targets or emphasis marks, reads in at most 28 characters.
+  function mdIsShortCell(text) {
+    return String(text).split(/<br\s*\/?>/i).every((line) => line
+      .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[*_`~]/g, '').trim().length <= 28);
   }
 
   function mdCellAlign(cell) {

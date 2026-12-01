@@ -472,7 +472,9 @@ describe('software-dev pipeline: landing, review and the merge queue (real Tempo
     } finally { hold = false; h.resources.stageCandidates = stage; }
   }, 180_000);
 
-  it('v1.13 waits for input until Open PR is explicitly requested', async () => {
+  it('v1.13: a turn that asks nothing takes its committed proposal to Review; only an ask waits for Open PR (#1119)', async () => {
+    // Before #1119 every Do turn without open_pr waited for input until Open PR
+    // was clicked. Now ending a turn without an ask hands its work to Review.
     const repo = await h.makeRepo('explicit-open-pr');
     const taskId = newId('task');
     const handle = await h.client.workflow.start('softwareDev@1.13.0', {
@@ -490,16 +492,10 @@ describe('software-dev pipeline: landing, review and the merge queue (real Tempo
     await expect.poll(async () => {
       const current = await view(handle);
       return `${current.stage}/${current.status}/${current.waitingFor?.kind}`;
-    }, { timeout: 30_000 }).toBe('do/waiting/human');
-    const waiting = await view(handle);
-    expect(waiting.actions.map((action: any) => [action.name, action.label])).toContainEqual(['openPr', 'Open PR']);
-    expect(waiting.actions.map((action: any) => action.name)).not.toContain('confirm');
-    expect(waiting.transcripts.some((transcript: any) => transcript.role === 'merge')).toBe(false);
-
-    await handle.signal('openPr');
-    await expect.poll(async () => (await view(handle)).stage, { timeout: 30_000 }).toBe('review');
+    }, { timeout: 30_000 }).toBe('review/waiting/human');
     const review = await view(handle);
     expect(review.actions.map((action: any) => [action.name, action.label])).toContainEqual(['confirm', 'Confirm PR']);
+    expect(review.reviewInfo.changedFiles).toContain('proposal.js');
     expect(review.transcripts.some((transcript: any) => transcript.role === 'merge')).toBe(false);
 
     await handle.signal('confirm');
@@ -612,15 +608,20 @@ describe('software-dev pipeline: landing, review and the merge queue (real Tempo
     await expect.poll(agentTurns, { timeout: 30_000 }).toBeGreaterThan(turns);
     await expect.poll(at, { timeout: 30_000 }).toBe('review/human');
 
-    // A change the agent did not propose (here uncommitted) still waits in Do for its open_pr.
+    // A change left uncommitted goes back to the agent, which commits it (the
+    // mock answers a dirty-proposal note so); the turn asked nothing, so the
+    // change then comes to Review on its own (#1119; it used to wait in Do).
     turns = await agentTurns();
     await handle.signal('followUp', { id: 'u-edit', role: 'user', ts: Date.now(), text: 'Also add a note.\n@write note.txt :: two\n@incomplete' }, 'do');
-    await expect.poll(agentTurns, { timeout: 30_000 }).toBeGreaterThan(turns);
-    await expect.poll(at, { timeout: 30_000 }).toBe('do/human');
+    await expect.poll(agentTurns, { timeout: 30_000 }).toBeGreaterThan(turns + 1);
+    await expect.poll(at, { timeout: 30_000 }).toBe('review/human');
+    const reviewed = await view(handle);
+    expect(reviewed.messages.some((m: any) => /without a question, so it went to Review, but the proposal is not ready/.test(m.text))).toBe(true);
+    expect(reviewed.reviewInfo.changedFiles).toContain('note.txt');
 
-    // Committed, but still not proposed: Do too.
+    // An explicit ask still waits in Do.
     turns = await agentTurns();
-    await handle.signal('followUp', { id: 'u-commit', role: 'user', ts: Date.now(), text: 'Commit it.\n@run git add -A && git commit -qm note\n@incomplete' }, 'do');
+    await handle.signal('followUp', { id: 'u-ask-2', role: 'user', ts: Date.now(), text: 'Anything else?\n@pause :: input -- Should I also add a changelog?' }, 'do');
     await expect.poll(agentTurns, { timeout: 30_000 }).toBeGreaterThan(turns);
     await expect.poll(at, { timeout: 30_000 }).toBe('do/human');
     await handle.signal('cancel');
@@ -669,7 +670,7 @@ describe('software-dev pipeline: landing, review and the merge queue (real Tempo
       taskQueue: TASK_QUEUE, workflowId: task.id,
       args: [input({ taskId: task.id, projectId: project.id, repo, resolveAgentEnabled: false,
         prompt: '@write preserved.txt :: completed proposal\n'
-          + (failed ? '@fail provider crashed' : '@run git add -A && git commit -qm proposal\n@incomplete'),
+          + (failed ? '@fail provider crashed' : '@run git add -A && git commit -qm proposal\n@pause :: input -- Ship it?'),
       })],
     });
     await expect.poll(async () => {

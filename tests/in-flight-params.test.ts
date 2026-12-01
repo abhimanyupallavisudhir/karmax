@@ -157,7 +157,7 @@ describe('in-flight param edits (SPEC §4.5/§5.5)', () => {
     const task = await h.api.createTask(token, {
       projectId: project.id,
       workflow: 'software-dev',
-      prompt: '@write answer.txt :: rerouted\n@incomplete',
+      prompt: '@write answer.txt :: rerouted\n@pause :: input -- Where should the answer go?',
       params: {
         responder: { kind: 'human', audience: ['user:a'] },
         confirm: { layers: [] },

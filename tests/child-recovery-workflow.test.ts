@@ -131,23 +131,19 @@ it('a replaced child still raises its Review to its parent', async () => {
 
 // #456: a child's Do turn that ends without open_pr asks its parent to approve
 // what it has. The parent's confirm was dropped there, leaving both waiting.
-it('a parent\'s confirm of a child waiting in Do opens its PR, and the next confirm lands it', async () => {
+// #1119: such a turn asked nothing, so its report goes straight to the
+// parent's review (it used to wait in Do for a first confirm to open its PR).
+it('a child\'s turn that asks nothing goes to its parent\'s review with its report, and one confirm lands it', async () => {
   const { parent, child, childId, raises, settlements } = await parentWithSleepingChild('child-do-confirm',
     '@run printf done > child.txt && git add -A && git commit -q -m child\\n@incomplete');
   try {
     await expect.poll(async () => {
       const view = await child.query<any>('view');
       return `${view.stage}/${view.waitingFor?.kind}`;
-    }, { timeout: 30_000 }).toBe('do/parent');
-    await expect.poll(raises, { timeout: 20_000 })
-      .toEqual([expect.stringMatching(/needs_confirmation: Its Do turn ended without opening a PR[\s\S]*Its last message:\nran: printf/)]);
-    await parent.signal('followUp', { id: 'r1', role: 'user', text: '@respond confirm', ts: 0 });
-    await expect.poll(async () => {
-      const view = await child.query<any>('view');
-      return `${view.stage}/${view.waitingFor?.kind}`;
     }, { timeout: 30_000 }).toBe('review/parent');
-    await expect.poll(async () => (await raises()).length, { timeout: 20_000 }).toBe(2);
-    await parent.signal('followUp', { id: 'r2', role: 'user', text: '@respond confirm', ts: 0 });
+    await expect.poll(raises, { timeout: 20_000 })
+      .toEqual([expect.stringMatching(/needs_confirmation: Its Do turn ended without a question, so its report is in Review for you[\s\S]*Its report:\nran: printf/)]);
+    await parent.signal('followUp', { id: 'r1', role: 'user', text: '@respond confirm', ts: 0 });
     await expect.poll(settlements, { timeout: 30_000 }).toEqual([`Sub-task ${childId} finished: done.`]);
   } finally {
     await child.terminate('test cleanup').catch(() => undefined);
