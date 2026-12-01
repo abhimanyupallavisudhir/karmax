@@ -7,7 +7,7 @@ import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AcpAdapter } from '../src/agent/acp.js';
 import { remoteControlBridge, type ControlFrame } from '../src/agent/control-bridge.js';
-import { hostAcpSessionFile, multiplexAcpChannel, OPENCODE_PLUGIN_LOCK, seedOpenCodeConfigDirectory, validAcpExport } from '../src/agent/remote-acp.js';
+import { hostAcpSessionFile, multiplexAcpChannel, validAcpExport } from '../src/agent/remote-acp.js';
 import { ANTIGRAVITY_VERSION, KIMI_CODE_PACKAGE, OPENCODE_PACKAGE, OPENCODE_VERSION } from '../src/agent/acp-packages.js';
 import { OPENCODE_REMOTE_REFRESH_SENTINEL, isControlPlaneAuth, prewarmRemoteAgentHome, remoteAgentCommand, remoteAgentEnv,
   remoteAuthProjection } from '../src/agent/remote-process.js';
@@ -83,9 +83,13 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       MODEL_KEY: process.env.ANTHROPIC_API_KEY, CODING_PLAN_KEY: process.env.ALIBABA_CODING_PLAN_API_KEY, DATABASE_URL: process.env.DATABASE_URL },
       provider: config.provider, model: config.model });
     record({ plugins: config.plugin || [], enableExa: process.env.OPENCODE_ENABLE_EXA });
-    const configDir = process.env.OPENCODE_CONFIG_DIR || '/nonexistent';
-    record({ configDir, nodeModules: fs.existsSync(path.join(configDir, 'node_modules')),
-      lock: fs.existsSync(path.join(configDir, 'package-lock.json')) ? JSON.parse(fs.readFileSync(path.join(configDir, 'package-lock.json'), 'utf8')) : null });
+    // What OpenCode's Npm.install reads before it installs @opencode-ai/plugin
+    // into its config directory (and a turn with plugins waits for it).
+    const configDir = process.env.OPENCODE_CONFIG_DIR || '';
+    const lockFile = path.join(configDir, 'package-lock.json');
+    const lock = configDir && fs.existsSync(lockFile) ? JSON.parse(fs.readFileSync(lockFile, 'utf8')) : {};
+    record({ configDir, pluginInstalled: !!configDir && fs.existsSync(path.join(configDir, 'node_modules'))
+      && !!(((lock.packages || {})[''] || {}).dependencies || {})['@opencode-ai/plugin'] });
     for (const url of config.plugin || []) {
       const plugin = await (await import(url)).default();
       if (!plugin['shell.env']) continue;
@@ -316,9 +320,10 @@ describe('remote OpenCode (ACP in a cloud sandbox)', () => {
     expect(loaded.enableExa).toBe('1');
     const check = loaded.plugins.find((url: string) => url.endsWith('/opencode-attachments.mjs'));
     expect(check).toBe(`file://${world.handle.root}/.karmax-injection/agent/acp/opencode-attachments.mjs`);
-    // …with nothing for OpenCode to install before the session starts (task #1141).
-    expect(seen.find((r) => 'nodeModules' in r)).toEqual({ configDir: `${world.handle.root}/.karmax-injection/agent/opencode/api/config/opencode`,
-      nodeModules: true, lock: expect.objectContaining({ packages: { '': { dependencies: { '@opencode-ai/plugin': OPENCODE_VERSION } } } }) });
+    // …with nothing for OpenCode to npm-install first, which a turn with a
+    // plugin would wait for (CI #3411).
+    expect(seen.find((r) => 'pluginInstalled' in r)).toEqual({
+      configDir: `${world.handle.root}/.karmax-injection/agent/opencode/api/config/opencode`, pluginInstalled: true });
     // A >128 KiB system prompt travels as a file, a >128 KiB prompt in one line.
     expect(seen.find((r) => 'systemPrompt' in r)).toEqual({ systemPrompt: systemPrompt.length, inline: false });
     expect(seen.find((r) => r.prompt)?.prompt).toBeGreaterThan(128 * 1024);
@@ -363,8 +368,6 @@ describe('remote OpenCode (ACP in a cloud sandbox)', () => {
       expect.objectContaining({ resumed: session, messages: 4 }),
     ]));
     expect(JSON.parse(fs.readFileSync(hostAcpSessionFile('opencode', session), 'utf8')).messages).toHaveLength(6);
-    // The import ran after OpenCode's config directory was seeded, not instead of it.
-    expect(records(restored.handle.root).find((r) => 'nodeModules' in r)).toMatchObject({ nodeModules: true, lock: expect.anything() });
 
     const other = sandbox('fork');
     const forked = await turn(other, { session, fork: true, text: 'a forked agent' });
@@ -372,18 +375,6 @@ describe('remote OpenCode (ACP in a cloud sandbox)', () => {
     expect(records(other.handle.root).find((r) => r.forked)).toMatchObject({ from: session, messages: 6 });
     expect(fs.existsSync(hostAcpSessionFile('opencode', forked.session))).toBe(true);
   }, 90_000);
-
-  it('replaces a lock an earlier pin left in the sandbox\'s config directory', async () => {
-    setup();
-    const world = sandbox('earlier-pin');
-    const configDir = path.join(world.handle.root, '.karmax-injection/agent/opencode/api/config/opencode');
-    fs.mkdirSync(path.join(configDir, 'node_modules'), { recursive: true });
-    fs.writeFileSync(path.join(configDir, 'package-lock.json'),
-      JSON.stringify({ name: 'opencode', lockfileVersion: 3, packages: { '': { dependencies: { '@opencode-ai/plugin': '1.18.34' } } } }));
-    await turn(world);
-    expect(records(world.handle.root).find((r) => 'nodeModules' in r)).toEqual({ configDir, nodeModules: true, lock: JSON.parse(OPENCODE_PLUGIN_LOCK) });
-    expect(fs.readdirSync(configDir).filter((name) => name.startsWith('package-lock.json.'))).toEqual([]);
-  }, 60_000);
 
   it('continues in a new session with the whole conversation when no copy of the session exists', async () => {
     setup();
@@ -443,19 +434,6 @@ describe('remote OpenCode (ACP in a cloud sandbox)', () => {
 });
 
 describe('remote OpenCode pieces', () => {
-  it('seeds a config directory on the host, replacing a lock an earlier pin left', () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-opencode-seed-'));
-    try {
-      fs.writeFileSync(path.join(dir, 'package-lock.json'), '{"packages":{"":{"dependencies":{"@opencode-ai/plugin":"1.18.34"}}}}');
-      seedOpenCodeConfigDirectory(dir);
-      expect(fs.statSync(path.join(dir, 'node_modules')).isDirectory()).toBe(true);
-      expect(fs.readFileSync(path.join(dir, 'package-lock.json'), 'utf8')).toBe(OPENCODE_PLUGIN_LOCK);
-      expect(JSON.parse(OPENCODE_PLUGIN_LOCK).packages['']).toEqual({ dependencies: { '@opencode-ai/plugin': OPENCODE_VERSION } });
-      // Replaced whole, through a file of its own: nothing else is left behind.
-      expect(fs.readdirSync(dir).sort()).toEqual(['node_modules', 'package-lock.json']);
-    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
-  });
-
   it('pins the OpenCode package and keeps the sandbox environment to the allowlist', () => {
     expect(OPENCODE_PACKAGE).toBe(`opencode-ai@${OPENCODE_VERSION}`);
     expect(remoteAgentCommand('opencode', 'opencode', ['acp'])).toEqual({ command: 'npx', args: ['--yes', OPENCODE_PACKAGE, 'acp'] });

@@ -4,7 +4,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { AcpAdapter } from '../src/agent/acp.js';
-import { OPENCODE_VERSION } from '../src/agent/acp-packages.js';
 import { localProviderCli } from '../src/agent/provider-cli.js';
 
 /**
@@ -16,7 +15,9 @@ import { localProviderCli } from '../src/agent/provider-cli.js';
  * CI's, for ever on one that never answers (CI shard 5 timed out in
  * opencode-effort, PR #1031).
  *
- * The registry here never answers, so any install shows as a request to it
+ * tavya marks the turn's config directory so OpenCode skips that install
+ * (src/agent/opencode-dependencies.ts); this holds the real, pinned OpenCode to
+ * it. The registry here never answers, so any install shows as a request to it
  * and a turn that waits for one never reaches the model.
  */
 const FIXTURE = path.join(import.meta.dirname, 'fixtures', 'models-dev-effort.json');
@@ -126,16 +127,19 @@ describe.skipIf(!haveOpenCode)('an OpenCode turn\'s startup', () => {
     expect(registryRequests).toEqual([]);
   }, 120_000);
 
-  it('needs no npm registry in a home an earlier OpenCode pin seeded', async () => {
+  // A home outlives a deploy that moves the OpenCode pin, and its lock (tavya's
+  // mark, or OpenCode's own install) keeps naming the package as it was.
+  // OpenCode compares the names in the lock, not their versions: if an upgrade
+  // starts comparing versions, this fails, and the mark must name the version.
+  it('needs no npm registry in a home whose lock an earlier OpenCode pin wrote', async () => {
     const home = freshHome('earlier-pin');
     const configDir = path.join(home, 'config', 'opencode');
     fs.mkdirSync(path.join(configDir, 'node_modules'));
-    fs.writeFileSync(path.join(configDir, 'package-lock.json'),
-      JSON.stringify({ name: 'opencode', lockfileVersion: 3, packages: { '': { dependencies: { '@opencode-ai/plugin': '1.18.34' } } } }));
+    const earlier = { name: 'opencode', lockfileVersion: 3, packages: { '': { dependencies: { '@opencode-ai/plugin': '1.18.34' } } } };
+    fs.writeFileSync(path.join(configDir, 'package-lock.json'), JSON.stringify(earlier));
     registryRequests = [];
     expect(await untilVendor(tavyaTurn(launcher(true), () => home))).toBeLessThan(20_000);
     expect(registryRequests).toEqual([]);
-    expect(JSON.parse(fs.readFileSync(path.join(configDir, 'package-lock.json'), 'utf8')).packages[''].dependencies)
-      .toEqual({ '@opencode-ai/plugin': OPENCODE_VERSION });
+    expect(JSON.parse(fs.readFileSync(path.join(configDir, 'package-lock.json'), 'utf8'))).toEqual(earlier);
   }, 60_000);
 });

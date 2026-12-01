@@ -15,7 +15,7 @@ import type { ToolSchema } from './tools.js';
 import { acpSessionDigestFile, installMemoryGuard, isControlPlaneAuth, prepareRemoteAcpHome, remoteAcpHomeRelative,
   remoteAuthProjection, validAcpSessionId, type RemoteAcpHome } from './remote-process.js';
 import { fileSessions, sandboxLoginFiles, sessionFiles, validSessionFilesExport } from './acp-harnesses.js';
-import { OPENCODE_VERSION } from './acp-packages.js';
+import { openCodeDependencyMark } from './opencode-dependencies.js';
 
 /**
  * ACP harnesses (OpenCode) in a cloud sandbox (E2B, Daytona) — SPEC §7.3, wiki
@@ -60,43 +60,6 @@ const REMOTE_TOOLS = '.karmax-injection/agent/acp';
 /** tavya's OpenCode plugin (`opencode-attachments.mjs`): an attachment whose
  * bytes are not its type is dropped, with a note, before it reaches the model. */
 export const OPENCODE_ATTACHMENTS_PLUGIN = new URL('./opencode-attachments.mjs', import.meta.url);
-
-/**
- * OpenCode 1.18.35 starts `npm install @opencode-ai/plugin@<its version>` in
- * every config directory it reads (Config.loadInstanceState → Npm.install, in
- * the background), and once any plugin is configured its plugin loader waits
- * for that install before a session starts (Plugin.state →
- * Config.waitForDependencies). Every turn configures tavya's plugins, so a
- * fresh home waited on the npm registry: ~4 s per turn on CI's, for ever with
- * none reachable (task #1141). Npm.install skips the install when the
- * directory's `node_modules` exists and its `package-lock.json` root already
- * names every dependency asked for. tavya's plugins import nothing, so the
- * config directory tavya gives a turn holds exactly that: an empty
- * `node_modules` and this lock, written on every turn. The directory is
- * tavya's, so no lock there is worth keeping, and a lock from an older pin
- * never decides an upgraded OpenCode's install (1.18.35 compares names only;
- * a later one need not). A project's own `.opencode/`, whose plugins may need
- * the package, keeps OpenCode's install.
- */
-export const OPENCODE_PLUGIN_LOCK = `${JSON.stringify({ name: 'opencode', lockfileVersion: 3, requires: true,
-  packages: { '': { dependencies: { '@opencode-ai/plugin': OPENCODE_VERSION } } } })}\n`;
-
-/** Seed OpenCode's config directory `dir` on this host ({@link OPENCODE_PLUGIN_LOCK}).
- * The lock is replaced whole: two agents may share a home, and OpenCode reads a
- * half-written lock as none. */
-export function seedOpenCodeConfigDirectory(dir: string): void {
-  fs.mkdirSync(path.join(dir, 'node_modules'), { recursive: true });
-  const next = path.join(dir, `package-lock.json.${crypto.randomUUID()}`);
-  fs.writeFileSync(next, OPENCODE_PLUGIN_LOCK);
-  fs.renameSync(next, path.join(dir, 'package-lock.json'));
-}
-
-/** The same in a sandbox, as shell run just before OpenCode starts there: its
- * config directory is the one the harness is given (`$OPENCODE_CONFIG_DIR`). */
-const seedOpenCodeConfigShell = () => `{ mkdir -p "$OPENCODE_CONFIG_DIR/node_modules" `
-  + `&& printf '%s' ${quote(OPENCODE_PLUGIN_LOCK)} > "$OPENCODE_CONFIG_DIR/package-lock.json.$$" `
-  + `&& mv -f "$OPENCODE_CONFIG_DIR/package-lock.json.$$" "$OPENCODE_CONFIG_DIR/package-lock.json"; } `
-  + `|| echo '${BRAND}: could not seed the OpenCode config directory' >&2`;
 const relaySource = () => fs.readFileSync(fileURLToPath(new URL('./acp-relay.mjs', import.meta.url)));
 const controlSource = () => fs.readFileSync(fileURLToPath(new URL('./control-mcp.mjs', import.meta.url)));
 const sessionFilesSource = () => fs.readFileSync(fileURLToPath(new URL('./acp-session-files.mjs', import.meta.url)));
@@ -147,9 +110,24 @@ function openCodeConfigFiles(localHome: string): Array<{ relative: string; conte
       else if (entry.isFile() && fs.statSync(full).size <= 1024 * 1024) files.push({ relative: rel, content: fs.readFileSync(full) });
     }
   };
-  walk(path.join(localHome, 'config', 'opencode'), 'config/opencode');
+  walk(path.join(localHome, OPENCODE_CONFIG), OPENCODE_CONFIG);
   return files;
 }
+
+/** The files of a turn's home the host seeds, relative to it: a login's (its
+ * OpenCode config and sign-in), and OpenCode's config directory marked as
+ * holding the package OpenCode would otherwise npm-install there before the
+ * turn could start (opencode-dependencies.ts). */
+function homeFiles(provider: Provider, localHome?: string): Array<{ relative: string; content: Buffer }> {
+  if (provider !== 'opencode') return localHome ? sandboxLoginFiles(provider, localHome) : [];
+  const config = localHome ? openCodeConfigFiles(localHome) : [];
+  const lock = config.find((file) => file.relative === `${OPENCODE_CONFIG}/package-lock.json`);
+  return [
+    ...config.filter((file) => file !== lock),
+    ...openCodeDependencyMark(lock?.content).map((file) => ({ relative: `${OPENCODE_CONFIG}/${file.relative}`, content: file.content })),
+  ];
+}
+const OPENCODE_CONFIG = 'config/opencode';
 
 export interface RemoteAcpTurn {
   home: RemoteAcpHome;
@@ -164,8 +142,7 @@ export interface RemoteAcpTurn {
   promptFile: string;
   /** OpenCode plugins every turn loads, as sandbox `file://` URLs. */
   plugins: string[];
-  /** Shell run before the harness starts: OpenCode's config directory seeded
-   * ({@link OPENCODE_PLUGIN_LOCK}), and the session imported when the sandbox lacks it. */
+  /** Imports the session before the harness starts, when the sandbox lacks it. */
   prelude?: string;
   /** Removes the turn's private files. */
   cleanup(): Promise<void>;
@@ -194,15 +171,13 @@ export async function prepareRemoteAcpTurn(world: World, opts: { provider: Provi
     { relative: `${turnRelative}/system-prompt.md`, content: Buffer.from(opts.systemPrompt) },
     ...(opts.controlTools ? [{ relative: `${turnRelative}/control-tools.json`, content: Buffer.from(JSON.stringify(opts.controlTools)) }] : []),
     ...(fileSessions(opts.provider) ? [{ relative: SESSION_FILES_SCRIPT, content: sessionFilesSource() }] : []),
-    ...(opts.localHome ? opts.provider === 'opencode' ? openCodeConfigFiles(opts.localHome) : sandboxLoginFiles(opts.provider, opts.localHome) : []).map((file) => ({
+    ...homeFiles(opts.provider, opts.localHome).map((file) => ({
       relative: `${relative}/${file.relative}`,
       content: isControlPlaneAuth(opts.provider, file.relative) ? remoteAuthProjection(opts.provider, file.relative, file.content) : file.content,
     })),
   ];
-  // What runs in the sandbox just before the harness: OpenCode's config
-  // directory seeded, and a session the sandbox does not hold as the host
-  // last stored it imported.
-  const preludes = opts.provider === 'opencode' ? [seedOpenCodeConfigShell()] : [];
+  // A session the sandbox does not hold as the host last stored it.
+  let prelude: string | undefined;
   if (opts.session && validAcpSessionId(opts.session)) {
     const stored = readHostAcpSession(opts.provider, opts.session);
     if (stored && validAcpExport(stored, opts.session, opts.provider) && sha256(stored) !== home.sessionDigest) {
@@ -214,7 +189,7 @@ export async function prepareRemoteAcpTurn(world: World, opts: { provider: Provi
       const imported = files
         ? `${quote(path.posix.join(home.runtimeBin, 'node'))} ${quote(path.posix.join(world.handle.root, SESSION_FILES_SCRIPT))} import ${quote(home.absolute)} ${quote(opts.session)} ${quote(JSON.stringify(files))} ${quote(importFile)}`
         : `{ "$bin" export ${quote(opts.session)} >/dev/null 2>&1 || "$bin" import ${quote(importFile)} >/dev/null; }`;
-      preludes.push(`${imported} || echo '${BRAND}: could not import the session' >&2; rm -f -- ${quote(importFile)}`);
+      prelude = `${imported} || echo '${BRAND}: could not import the session' >&2; rm -f -- ${quote(importFile)}`;
     }
   }
   await Promise.all([
@@ -233,7 +208,7 @@ export async function prepareRemoteAcpTurn(world: World, opts: { provider: Provi
       ...(opts.controlTools ? { toolsFile: path.posix.join(world.handle.root, turnRelative, 'control-tools.json') } : {}) },
     promptFile,
     plugins: pluginRelatives.map((relative) => `file://${path.posix.join(world.handle.root, relative)}`),
-    ...(preludes.length ? { prelude: preludes.join('; ') } : {}),
+    ...(prelude ? { prelude } : {}),
     async cleanup() {
       await world.exec('rm', ['-rf', '--', path.posix.join(world.handle.root, turnRelative)]).catch(() => undefined);
     },

@@ -29,10 +29,12 @@ import {
   isAcpProvider,
   keyProvider,
   modelProviderFromModel,
+  openCodeConfigDir,
   type AcpProvider,
 } from './provider-registry.js';
 import { karmaxHome } from '../config/paths.js';
 import { ensureAntigravityCli, localProviderCli } from './provider-cli.js';
+import { markOpenCodeDependencies } from './opencode-dependencies.js';
 import { ensureKimiLoginFresh, staleKimiTokens } from './kimi-logins.js';
 import { fileSessions, harnessTools } from './acp-harnesses.js';
 import { PLATFORM_MCP_TOOLS_ENV } from '../mcp/tool-filter.js';
@@ -47,8 +49,7 @@ import { CONTROL_SERVER_NAME, CONTROL_SOCKET_ENV, CONTROL_TOKEN_ENV, CONTROL_TOO
   startControlBridge, type ControlBridge, type RemoteControlBridge } from './control-bridge.js';
 import { trackProcess } from '../util/processes.js';
 import { isRemoteAgentWorld, remoteAgentEnv, spawnRemoteAgentProcess, turnAgent, type RemoteSpawnedProcess } from './remote-process.js';
-import { exportRemoteAcpSession, multiplexAcpChannel, OPENCODE_ATTACHMENTS_PLUGIN, prepareRemoteAcpTurn, remoteAcpSupported, seedOpenCodeConfigDirectory,
-  type RemoteAcpTurn } from './remote-acp.js';
+import { exportRemoteAcpSession, multiplexAcpChannel, OPENCODE_ATTACHMENTS_PLUGIN, prepareRemoteAcpTurn, remoteAcpSupported, type RemoteAcpTurn } from './remote-acp.js';
 import { worldWorkingDirectory } from '../world/types.js';
 import type { AdapterTurn, AgentAdapter, PlatformToolContext, TurnInput } from './types.js';
 import type { World } from '../world/types.js';
@@ -630,10 +631,8 @@ export class AcpAdapter implements AgentAdapter {
       if (home) spec.args.push(...acpHomeArgs(this.provider, home));
       if (!remote && this.provider === 'antigravity' && !process.env.KARMAX_ANTIGRAVITY_CMD) spec.command = await ensureAntigravityCli();
       if (this.provider === 'opencode') {
-        // No npm install before the session starts (OPENCODE_PLUGIN_LOCK); a
-        // sandbox's is seeded there, just before OpenCode starts. Without a
-        // home of tavya's the directory is the person's own, and theirs to keep.
-        if (!remote && home) seedOpenCodeConfigDirectory(spec.env.OPENCODE_CONFIG_DIR!);
+        // A sandbox's home is marked with the turn's files (prepareRemoteAcpTurn).
+        if (!remote && home) markOpenCodeDependencies(openCodeConfigDir(home));
         const plugins = [...(remoteTurn ? remoteTurn.plugins : [OPENCODE_ATTACHMENTS_PLUGIN.href]), ...(workPlugin ? [workPlugin] : [])];
         const config = JSON.parse(spec.env.OPENCODE_CONFIG_CONTENT!);
         config.plugin = [...(config.plugin ?? []), ...plugins];
