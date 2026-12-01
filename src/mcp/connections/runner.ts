@@ -13,6 +13,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { publicStreamFetch } from './http.js';
 import { ELICITATION_CAPABILITY, ElicitingCalls, type AskResult } from './elicit-call.js';
+import { sessionStream } from './session-stream.js';
 import { speaksStateless } from './stateless.js';
 
 /** Progress for the harness's call, when it asked for progress (its token). */
@@ -78,13 +79,14 @@ const elicitation: { dir: string; key: string; connectionId: string } | undefine
 const asks = elicitation ? new ElicitingCalls((params, binding, stop) => askHost(elicitation, params, binding, stop)) : undefined;
 const client = new Client({ name: 'tavya-connection', version: '1' }, { capabilities: asks ? { ...ELICITATION_CAPABILITY } : {} });
 asks?.install(client);
+const stream = sessionStream(authenticatedFetch);
 const cleanEnv = { PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin', HOME: process.env.HOME ?? '/tmp',
   ...config.transport.env, ...config.secrets };
 const transport = config.transport.type === 'stdio'
   ? new StdioClientTransport({ command: config.transport.command, args: config.transport.args.map((arg: string) => arg.replace(/\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}/g, (_: string, key: string) => { if (!(key in config.secrets)) throw new Error('Missing argument secret'); return config.secrets[key]; })), env: cleanEnv, stderr: 'ignore' })
   : config.transport.type === 'sse'
     ? new SSEClientTransport(new URL(config.transport.url), { fetch: authenticatedFetch, eventSourceInit: { fetch: authenticatedFetch } } as any)
-    : new StreamableHTTPClientTransport(new URL(config.transport.url), { fetch: authenticatedFetch });
+    : new StreamableHTTPClientTransport(new URL(config.transport.url), { fetch: stream.fetch });
 let inflight = 0;
 async function bounded<T>(run: () => Promise<T>): Promise<T> {
   if (inflight >= 8) throw new Error('Connection is busy; retry shortly');
@@ -96,7 +98,7 @@ async function bounded<T>(run: () => Promise<T>): Promise<T> {
   } finally { inflight--; }
 }
 const startup = setTimeout(() => process.exit(1), 60_000);
-try { await client.connect(transport); } catch { console.error('MCP connection failed. Check the connection settings and credentials.'); process.exit(1); }
+try { await client.connect(transport); if (asks && config.transport.type === 'http') await stream.ready(); } catch { console.error('MCP connection failed. Check the connection settings and credentials.'); process.exit(1); }
 clearTimeout(startup);
 const caps = client.getServerCapabilities();
 const server = new Server({ name: 'tavya-connection', version: '1' }, { capabilities: {

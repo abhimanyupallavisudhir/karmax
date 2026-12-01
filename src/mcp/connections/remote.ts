@@ -4,6 +4,7 @@ import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { discoverOAuthProtectedResourceMetadata } from '@modelcontextprotocol/sdk/client/auth.js';
 import { publicFetch, publicStreamFetch } from './http.js';
 import { ELICITATION_CAPABILITY, type ElicitingCalls } from './elicit-call.js';
+import { sessionStream } from './session-stream.js';
 
 export type RemoteMcpTransport = { type: 'http' | 'sse'; url: string };
 
@@ -19,12 +20,17 @@ export async function openRemoteMcp(transport: RemoteMcpTransport, headers: Reco
   const endpoint = new URL(transport.url);
   const remote = remoteFetch(transport, headers);
   challenges.set(client, remote.challenge);
-  const fetcher = remote.fetch;
+  const stream = sessionStream(remote.fetch);
+  const fetcher = stream.fetch;
   const connection = transport.type === 'sse'
     ? new SSEClientTransport(endpoint, { fetch: fetcher, eventSourceInit: { fetch: fetcher } } as any)
     : new StreamableHTTPClientTransport(endpoint, { fetch: fetcher });
   eliciting?.install(client);
-  try { await client.connect(connection, { timeout }); return client; }
+  try {
+    await client.connect(connection, { timeout });
+    if (eliciting && transport.type === 'http') await stream.ready();
+    return client;
+  }
   catch (error) { await client.close().catch(() => {}); throw error; }
 }
 

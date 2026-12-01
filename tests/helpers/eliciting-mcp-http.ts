@@ -15,7 +15,7 @@ import { elicitingServer } from '../fixtures/eliciting-mcp.mjs';
 
 export const ELICITING_URL = 'https://mail.example/mcp';
 
-export async function startElicitingServer(options: { quickTimeoutMs?: number } = {}) {
+export async function startElicitingServer(options: { quickTimeoutMs?: number; /** Open a session's GET stream this late, as a busy server does. */ streamDelayMs?: number } = {}) {
   const sessions = new Map<string, StreamableHTTPServerTransport>();
   const server = http.createServer(async (req, res) => {
     const id = req.headers['mcp-session-id'];
@@ -25,6 +25,7 @@ export async function startElicitingServer(options: { quickTimeoutMs?: number } 
         onsessioninitialized: (sid) => { sessions.set(sid, transport!); } });
       await elicitingServer(options).connect(transport);
     }
+    if (req.method === 'GET' && options.streamDelayMs) await new Promise((resolve) => setTimeout(resolve, options.streamDelayMs));
     await transport.handleRequest(req, res);
   });
   server.listen(0, '127.0.0.1');

@@ -22,6 +22,7 @@ import { ELICITING_URL, startElicitingServer } from './helpers/eliciting-mcp-htt
 import { GOOGLE_URL, startFakeGoogle } from './helpers/fake-google-mcp.js';
 // @ts-expect-error a plain .mjs fixture
 import { FILTER_SCHEMA } from './fixtures/eliciting-mcp.mjs';
+import { sessionStream } from '../src/mcp/connections/session-stream.js';
 
 describe('elicitation requests and answers', () => {
   it('draws a form elicitation as a message form, secrets masked', () => {
@@ -60,6 +61,24 @@ describe('elicitation requests and answers', () => {
     expect(bearerChallenge('Bearer error="insufficient_scope", scope="https://www.googleapis.com/auth/gmail.settings.basic"'))
       .toEqual({ error: 'insufficient_scope', scope: 'https://www.googleapis.com/auth/gmail.settings.basic' });
     expect(bearerChallenge('Basic realm="x"')).toEqual({});
+  });
+
+  it('waits for a session\'s stream only as long as it must', async () => {
+    const timed = async (get?: () => Promise<Response>) => {
+      const stream = sessionStream((async () => get!()) as typeof fetch, 150);
+      if (get) void stream.fetch('https://mail.example/mcp', { method: 'GET' }).catch(() => {});
+      const start = Date.now();
+      await stream.ready();
+      return Date.now() - start;
+    };
+    // No stream opened, refused (405) or failed: the call starts at once.
+    expect(await timed()).toBeLessThan(100);
+    expect(await timed(async () => new Response(null, { status: 405 }))).toBeLessThan(100);
+    expect(await timed(async () => { throw new Error('network'); })).toBeLessThan(100);
+    // Never answered: not waited for for ever.
+    const held = await timed(() => new Promise(() => {}));
+    expect(held).toBeGreaterThanOrEqual(140);
+    expect(held).toBeLessThan(2_000);
   });
 
   it('lets a call outlast a person\'s answer along the agent\'s chain', () => {
@@ -134,6 +153,18 @@ describe('an app connection whose server asks the person', () => {
     expect(events.map((e) => e.type)).toContain('mcp.elicitation-resolved');
   });
 
+  it('hears a question sent on the session\'s own stream, however late the server opens it', async () => {
+    // Servers that do not tie their question to the call (the SDK's plain elicitInput) send it on the GET
+    // stream, and drop it when that is not open yet: the call must not start first.
+    await server.close();
+    server = await startElicitingServer({ streamDelayMs: 400 });
+    service.elicitations = elicitations;
+    const call = execute('create_filter', { from: 'github.com' });
+    call.catch(() => {});
+    await elicitations.answer(task, (await card()).id, 'alice', 'accept', { label: 'GitHub' });
+    expect(result(await call)).toMatchObject({ created: true });
+  });
+
   it.each([['decline', 'declined'], ['cancel', 'cancelled']] as const)('passes a %s to the server', async (action, status) => {
     service.elicitations = elicitations;
     const call = execute('create_filter', { from: 'github.com' });
@@ -159,8 +190,9 @@ describe('an app connection whose server asks the person', () => {
     expect(told).toEqual([{ taskId: task, text: expect.stringContaining('accepted Gmail') }]);
     // Another call does not get it…
     const other = execute('create_filter', { from: 'gitlab.com' });
-    expect((await card()).request.message).toBe('Create a filter for mail from gitlab.com?');
     expect((await other).isError).toBe(true);
+    expect((await elicitations.records(task)).map((r) => [r.request.message, r.status])).toEqual([
+      ['Create a filter for mail from github.com?', 'accepted'], ['Create a filter for mail from gitlab.com?', 'open']]);
     // …the same call does, without asking again.
     expect(result(await execute('create_filter', { from: 'github.com' }))).toMatchObject({ created: true, content: { label: 'GitHub' } });
     // Once.
