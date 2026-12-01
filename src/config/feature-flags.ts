@@ -19,14 +19,57 @@ export interface FeatureFlag {
   description: string;
   /** The stage it ships in, until the operator moves it. */
   stage: RolloutStage;
+  /** A vendor plan whose terms leave hosted use to the operator: the line of
+   * those terms the switch's tooltip quotes. */
+  terms?: { line: string; url: string };
 }
 
+/** The tooltip of a plan's switch: the vendor's terms in one line, and whose call it is. */
+export function flagTermsTip(flag: Pick<FeatureFlag, 'terms'>): string | undefined {
+  return flag.terms && `${flag.terms.line} Turning it on is the operator's decision.`;
+}
+
+/**
+ * Plan sign-ins built complete but off until the vendor allows a hosted
+ * platform to run them (owner decision 2026-11-30; docs/agent-providers.md
+ * § Plan sign-ins behind switches). While a plan's flag is off for an
+ * organization it appears nowhere there, and its logins and keys run nothing
+ * (provider-registry.ts `planFlag`).
+ */
 export const FEATURE_FLAGS: Record<string, FeatureFlag> = {
-  // Off until the owner rules on xAI's terms for a hosted platform that keeps
-  // and renews the sign-in (docs/agent-providers.md § Subscriptions).
   'supergrok-login': {
     title: 'SuperGrok sign-in',
     description: 'Add a SuperGrok or X Premium subscription in Settings → Agents and run Grok models on it.',
     stage: 'off',
+    terms: { line: 'xAI: “You may not share your account credentials or make your account available to anyone else.”',
+      url: 'https://x.ai/legal/terms-of-service' },
+  },
+  'chatgpt-opencode-login': {
+    title: 'ChatGPT through OpenCode',
+    description: 'Add a ChatGPT Plus or Pro subscription through OpenCode in Settings → Agents and run GPT models on it in OpenCode.',
+    stage: 'off',
+    terms: { line: 'OpenAI: “You may not share your account credentials or make your account available to anyone else.”',
+      url: 'https://openai.com/policies/terms-of-use/' },
+  },
+  'antigravity-login': {
+    title: 'Antigravity',
+    description: 'Run Google’s Antigravity CLI as an agent, on a Google AI Pro or Ultra sign-in or a Gemini API key.',
+    stage: 'off',
+    terms: { line: 'Antigravity’s terms forbid “using the Service in connection with products not provided by us.”',
+      url: 'https://antigravity.google/terms' },
+  },
+  'kimi-code-login': {
+    title: 'Kimi Code',
+    description: 'Run the Kimi Code CLI as an agent on a Kimi Code plan, and Kimi Code plan keys in OpenCode.',
+    stage: 'off',
+    terms: { line: 'Kimi: “Kimi Code subscriptions are for personal interactive use only.”',
+      url: 'https://www.kimi.com/en/help/kimi-code/community-guidelines' },
+  },
+  'qwen-coding-plan': {
+    title: 'Qwen Coding Plan',
+    description: 'Add an Alibaba Cloud Coding Plan key and run its Qwen models in OpenCode.',
+    stage: 'off',
+    terms: { line: 'Alibaba Cloud rules out “automated scripts, custom application backends, or any non-interactive batch calling scenarios.”',
+      url: 'https://www.alibabacloud.com/help/en/model-studio/coding-plan' },
   },
 };

@@ -38,6 +38,7 @@
  *     carries each frame over the agent's own PTY; the activity still checks
  *     the token.
  */
+import fs from 'node:fs';
 import net from 'node:net';
 import readline from 'node:readline';
 
@@ -116,10 +117,26 @@ const client = async () => {
  * a client asks for one it does not know (the client then decides). */
 const PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05', '2024-10-07'];
 
+/** The turn's tools as the activity wrote them beside this turn's files
+ * (`KARMAX_CONTROL_TOOLS`, sandboxes only), else undefined. */
+function seededTools() {
+  const file = process.env.KARMAX_CONTROL_TOOLS;
+  if (!file) return undefined;
+  try {
+    const tools = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return Array.isArray(tools) ? tools : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 async function listTools() {
   try {
-    const reply = await (await client()).request({ op: 'list' });
-    const tools = reply?.ok && Array.isArray(reply.tools) ? reply.tools : [];
+    // A harness waits only seconds for its MCP servers' tools; a list written
+    // with the turn's files answers at once, with no round trip to the activity.
+    const seeded = seededTools();
+    const reply = seeded ? undefined : await (await client()).request({ op: 'list' });
+    const tools = seeded ?? (reply?.ok && Array.isArray(reply.tools) ? reply.tools : []);
     return {
       tools: tools.map((tool) => ({
         name: tool.name,

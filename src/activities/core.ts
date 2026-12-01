@@ -1,3 +1,4 @@
+import { reviewedBy } from '../domain/sub-task-responses.js';
 import { applyComputer, isAnyProvider, isCloudProvider, isComputerless, machineShape, normalizeComputer, withoutCheckoutsIfComputerless, worldMachine } from '../domain/computer.js';
 import { computerlessApiKey, computerlessModelNeed, runsLoginCli } from '../agent/computerless.js';
 import { LoginSandboxes, type LoginSandbox } from '../agent/login-sandbox.js';
@@ -61,7 +62,10 @@ import {
   MODEL_PROVIDERS,
   openCodeSubscription,
   modelProviderFromModel,
+  planAllowed,
+  profilePlanFlag,
 } from '../agent/provider-registry.js';
+import { enabledFeatures } from '../platform/early-access.js';
 import { AgentAdapter, type TurnResult, type AdapterTurn, type TurnInput } from '../agent/types.js';
 import { KARMAX_RUNTIME_PROTOCOL, runRuntimeTurn } from '../agent/runtime.js';
 import { TaskSecrets, cardRef, handleRef, paymentCardDetails, recordSecretRefs, secretScope, taskRef } from '../autonomy/task-secrets.js';
@@ -720,8 +724,9 @@ export async function ownSubTaskResponses(store: Pick<Store, 'getTask'>, taskId:
   const refused: string[] = [];
   for (const response of responses ?? []) {
     const target = response.childTaskId ? await store.getTask(response.childTaskId) : undefined;
-    // Its sub-task, or a task waiting for it to review it (ConfirmLayer.live).
-    if (!response.childTaskId || target?.parentTaskId === taskId || target?.lastView?.waitingFor?.reviewerTask === taskId) kept.push(response);
+    // Its sub-task, or a task waiting for it to review it (ConfirmLayer.live),
+    // also while a fork of it reviews.
+    if (!response.childTaskId || target?.parentTaskId === taskId || reviewedBy(target?.lastView, taskId)) kept.push(response);
     else refused.push(response.childTaskId);
   }
   return { ...(kept.length ? { kept } : {}), refused };
@@ -2964,7 +2969,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const profile = args.role && args.task
         ? (await turnProfile(args.task, args.role)).profile
         : undefined;
-      const enabled = resolveCredentials(all, layers);
+      // A plan the operator keeps off here (feature-flags.ts) runs nothing:
+      // neither its logins and keys, nor the harness it is.
+      const features = await enabledFeatures(store, organizationId);
+      const enabled = resolveCredentials(all, layers).filter((credential) => planAllowed(credential, features));
+      const profileFlag = profile ? profilePlanFlag(profile) : undefined;
       let missingNamespace = args.provider;
       const openCodePrefix = profile?.provider === 'opencode' ? modelProviderFromModel(profile.model) : undefined;
       const recognizedOpenCodePrefix = !!openCodePrefix && (
@@ -3014,6 +3023,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           }
         }
       }
+      // `:operator`: what would serve this turn is switched off on this
+      // installation; the task waits and says so rather than failing.
+      const operatorOff = !!profile && ((!!profileFlag && !features.includes(profileFlag))
+        || (!ordered.length && all.some((credential) => credentialServesProfile(profile, credential, all) && !planAllowed(credential, features))));
+      if (operatorOff) return [`missing:${organizationId}:${missingNamespace}:operator`];
       const keys = ordered.map((c) => c.key);
       // A login whose usage shows this model's own weekly cap full serves other
       // models, not this one: leave it out until the cap resets. When every one
@@ -3042,7 +3056,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // the fix is switching it on rather than adding another.
       // Only logins would serve it, and nothing can run their CLI: the turn says why.
       if (computerlessTask && !loginRuns) return [];
-      const switchedOff = !!profile && all.some((credential) => credentialServesProfile(profile, credential, all));
+      const switchedOff = !!profile && all.some((credential) => planAllowed(credential, features) && credentialServesProfile(profile, credential, all));
       return keys.length || profile?.provider === 'mock'
         ? keys
         : [`missing:${organizationId}:${missingNamespace}${switchedOff ? ':off' : ''}`];
@@ -3872,6 +3886,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const agentForkContext = !agentFork ? ''
         : agentFork.taskId
           ? `\n\nYour earlier conversation is forked from task #${agentForkSource?.num ?? agentFork.taskId}'s ${participantLabel(forkSourceRole(agentFork, args.role))}, which worked in its own world. You now work in this task's world: check the files, branches and processes you remember before relying on them.`
+            // A fork reviewing in place of that agent keeps its habits (#1121):
+            // say plainly whose Review it is and how it is decided.
+            + (args.role === 'confirm' ? ` Here you are not that agent: you are the REVIEWER of task #${preparationTask?.num ?? args.taskId}. End by calling confirm_decision ("confirm", "revise" with what to change, or "reject"); a report without it decides nothing. Your decision is the answer; nobody else is asked unless you do not decide.` : '')
           : '\n\nYour earlier conversation was imported from outside this task; that work did not happen in this world. Check the files, branches and processes it mentions before relying on them.';
       const attemptGroup = (await store.attemptSummary(args.taskId));
       const attemptContext = attemptGroup && attemptGroup.attempts > 1

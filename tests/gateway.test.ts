@@ -1468,7 +1468,9 @@ describe('gateway HTTP API (real server end-to-end)', () => {
       { account: 'grok', modelProvider: 'xai' }]) {
       const refused = await connect(body);
       expect(refused.status).toBe(400);
-      expect(refused.body.error).toMatch(/offered for GitHub Copilot and SuperGrok; add other model vendors as an API key/);
+      // Only the switched-on plans are named: SuperGrok's switch is off here.
+      expect(refused.body.error).toMatch(/offered for GitHub Copilot; add other model vendors as an API key/);
+      expect(refused.body.error).not.toMatch(/SuperGrok|ChatGPT/);
     }
   });
 

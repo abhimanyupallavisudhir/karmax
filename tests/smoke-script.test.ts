@@ -4,7 +4,7 @@ import { checkSyntax, pageAssets, runSmoke } from '../scripts/smoke.mjs';
 
 const REVISION = 'a'.repeat(40);
 const html = `<!doctype html><html><head><link rel="stylesheet" href="/styles.css"><script src="/markdown.js"></script>
-<script type="module" src="/app.js"></script><script src="https://cdn.example/x.js"></script></head></html>`;
+<script type="module" src="/app.js?v=0123456789abcdef"></script><script src="https://cdn.example/x.js"></script></head></html>`;
 
 /** A deployed tavya, answering what the suite asks; `override` breaks one route. */
 /** `answers`: what its agent replies to the prompt — the code it was asked for by default. */
@@ -51,7 +51,7 @@ describe('smoke suite', () => {
     const results = await runSmoke({ url: 'https://staging.example/', revision: REVISION, fetch: fetchImpl }, {}, quiet);
     expect(failures(results)).toEqual([]);
     // Every same-origin asset of the console page, nothing from elsewhere.
-    expect(calls.map((call) => call.route)).toEqual(expect.arrayContaining(['/app.js', '/markdown.js', '/styles.css']));
+    expect(calls.map((call) => call.route)).toEqual(expect.arrayContaining(['/app.js?v=0123456789abcdef', '/markdown.js', '/styles.css']));
     expect(calls.some((call) => call.route.includes('cdn.example'))).toBe(false);
     expect(calls.some((call) => call.auth)).toBe(false);
   });
@@ -67,7 +67,7 @@ describe('smoke suite', () => {
 
   it('catches a console script that does not parse', async () => {
     const broken = fakeTavya({ 'GET /app.js': () => new Response('export const app = () => {;\n') });
-    expect(failures(await runSmoke({ url: 'https://s.example', fetch: broken.fetchImpl }, {}, quiet))[0]).toMatch(/^console: \/app\.js does not parse/);
+    expect(failures(await runSmoke({ url: 'https://s.example', fetch: broken.fetchImpl }, {}, quiet))[0]).toMatch(/^console: \/app\.js\?v=0123456789abcdef does not parse/);
     expect(() => checkSyntax('import x from "./y.js"; export default x;', 'ok.js')).not.toThrow();
   });
 
@@ -137,6 +137,6 @@ describe('smoke suite', () => {
   });
 
   it('lists the page assets from its own origin', () => {
-    expect(pageAssets(html).sort()).toEqual(['/app.js', '/markdown.js', '/styles.css']);
+    expect(pageAssets(html).sort()).toEqual(['/app.js?v=0123456789abcdef', '/markdown.js', '/styles.css']);
   });
 });

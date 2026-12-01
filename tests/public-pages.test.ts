@@ -207,7 +207,7 @@ describe('public pages for search engines and link previews (hosted)', () => {
       const page = await get(pathname);
       expect(page.status).toBe(404);
       expect(page.headers['x-robots-tag']).toBe('noindex');
-      expect(page.body).toContain('<script type="module" src="/app.js">');
+      expect(page.body).toMatch(/<script type="module" src="\/app\.js\?v=[0-9a-f]{16}">/);
       expect(canonical(page.body)).toBeUndefined();
     }
   });

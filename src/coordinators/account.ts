@@ -196,16 +196,18 @@ export interface AccountLeaseAnswer {
   waiting: boolean; earliestResetAt?: number; detail?: string; continuingAsNew?: true; heldUntil?: number; planning?: true;
   reason?: AccountWaitReason;
   /** `login`: whose account the turn lacks (the harness, or an OpenCode
-   * model's vendor), and whether one is only switched off. */
-  need?: { provider: string; off?: true };
+   * model's vendor), and whether one is only switched off — by the
+   * organization (`off`) or, for a plan, by the operator (`operator`). */
+  need?: { provider: string; off?: true; operator?: true };
 }
 
-/** What a turn's allow-list says it lacks: `missing:<organization>:<provider>[:off]`
+/** What a turn's allow-list says it lacks: `missing:<organization>:<provider>[:off|:operator]`
  * (resolveCredentialOrder), which matches no account. */
-export function missingCredential(allowed: readonly string[] | undefined): { provider: string; off?: true } | undefined {
+export function missingCredential(allowed: readonly string[] | undefined): { provider: string; off?: true; operator?: true } | undefined {
   for (const id of allowed ?? []) {
-    const match = /^missing:[^:]+:([^:]+)(:off)?$/.exec(id);
-    if (match && match[1] !== 'opencode-fork') return { provider: match[1]!, ...(match[2] ? { off: true as const } : {}) };
+    const match = /^missing:[^:]+:([^:]+)(?::(off|operator))?$/.exec(id);
+    if (match && match[1] !== 'opencode-fork') return { provider: match[1]!,
+      ...(match[2] === 'off' ? { off: true as const } : match[2] === 'operator' ? { operator: true as const } : {}) };
   }
   return undefined;
 }
@@ -554,6 +556,8 @@ export async function accountCoordinator(input: { state?: AccountCoordinatorStat
     // None at all is not "needs attention": nothing will recover by itself.
     if (!compatible.length) {
       const need = missingCredential(req.allowed);
+      if (need?.operator) return { waiting: true, reason: 'login', need,
+        detail: `${need.provider} is switched off on this installation — choose another model, or stop this agent` };
       if (need?.off) return { waiting: true, reason: 'login', need,
         detail: `Your ${need.provider} account is switched off for this task — turn it on, or stop this agent` };
       return { waiting: true, reason: 'login', ...(need ? { need } : {}),

@@ -18,7 +18,7 @@ export type { FollowUpTrigger, TaskTrigger, TriggerState } from './triggers.js';
  * data but are not admitted by the current provider registry. Model vendors are
  * separate profile properties because OpenCode can use many of them.
  */
-export type Provider = 'claude' | 'codex' | 'opencode' | 'kimi' | 'grok' | 'mock';
+export type Provider = 'claude' | 'codex' | 'opencode' | 'kimi' | 'grok' | 'antigravity' | 'mock';
 
 export type AgentRole = 'do' | 'merge' | 'resolve' | 'confirm' | 'responder' | (string & {});
 
@@ -2122,6 +2122,10 @@ export interface TaskView {
     /** Durable jobs this wait watches (a `job` wait, or an ask that also waits
      * on jobs): their world must keep running, or parking it freezes them. */
     jobs?: string[] };
+  /** In Review: the task whose agent reviews this one (ConfirmLayer.live), while
+   * it may still decide with respond_to_sub_task — asked itself, or while a fork
+   * of it reviews (the first decision wins). */
+  reviewerTask?: string;
   /** Live model-turn admission/execution state, separate from account leasing. */
   agentTurn?: { turnId: string; role: AgentRole; provider?: Provider; state: 'waiting-slot' | 'running' };
   pointOfNoReturnPassed?: boolean;

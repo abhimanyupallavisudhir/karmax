@@ -20,7 +20,10 @@ eval(`${extract('CAPABILITY_ACTIONS', 'const')}; global.CAPABILITY_ACTIONS = CAP
 global.globalRoute = () => '/org/settings';
 global.taskUrl = (id) => `/org/web/tasks/${id}`;
 global.ACCOUNT_PROVIDER_LABELS = { claude: 'Claude' };
-for (const name of ['SUBSCRIPTION_LOGINS', 'API_KEY_PROVIDERS', 'INSTALLATION_PLACES']) eval(`${src.match(new RegExp(`const ${name} = [^\\n]*`))[0]} global.${name} = ${name};`);
+// Every plan switched on: the lists as an organization that has them all sees them.
+global.PLAN_FLAGS = { harness: {}, key: {}, opencode: {} };
+global.featureOn = () => true;
+for (const name of ['SUBSCRIPTION_LOGINS', 'ALL_API_KEY_PROVIDERS', 'apiKeyProviders', 'INSTALLATION_PLACES']) eval(`${src.match(new RegExp(`const ${name} = [^\\n]*`))[0]} global.${name} = ${name};`);
 eval(`${extract('PROVIDER_BILLING', 'const')} global.PROVIDER_BILLING = PROVIDER_BILLING;`);
 global.S = {};
 for (const fn of ['permissionSentence', 'plainError', 'plainTaskError', 'toolsDidNotStart', 'storageFull', 'namedPlaces', 'setupFixes', 'setupFix', 'setupFixHtml', 'fixesHtml', 'addLoginFix', 'addAccountHref', 'providerBillingFix', 'reportErrorHtml', 'taskErrorHtml']) eval(`global.${fn} = ${extract(fn)}`);
@@ -36,6 +39,13 @@ eq(plainError('runtime is not ready'), 'tavya is busy or restarting. Try again i
 eq(plainError('HTTP 500'), 'Something went wrong on our side. Try again in a moment.', 'bare 500');
 eq(plainError('unauthorized'), 'You were signed out. Sign in again to continue.', 'signed out');
 eq(plainError('too many requests; try again later'), 'Too many requests at once. Wait a few seconds and try again.', '429');
+for (const status of [400, 403, 409, 413, 418, 451])
+  assert.doesNotMatch(plainError(`HTTP ${status}`), /HTTP|\d{3}/, `a bare ${status} is never shown`);
+passed++;
+eq(plainError('GitHub API 429: {"message":"API rate limit exceeded"}'), 'GitHub is limiting how often tavya may ask it. Try again in a few minutes.', 'GitHub rate limit');
+eq(plainError('GitHub API 403: {"message":"You have exceeded a secondary rate limit"}'), 'GitHub is limiting how often tavya may ask it. Try again in a few minutes.', 'GitHub secondary rate limit');
+eq(plainError('HTTP 429'), 'Too many requests at once. Wait a few seconds and try again.', 'bare 429');
+eq(plainError('Too many requests from this network. Try again in 56 seconds.'), 'Too many requests from this network. Try again in 56 seconds.', 'a 429 that says when');
 eq(plainError('upload too large (> 2097152 bytes)'), 'That file is too big. The limit is 2 MB.', '413 names the limit');
 eq(plainError('Workflow Update failed'), 'This task couldn’t take that change just now. Refresh the page and try again.', 'Temporal update');
 

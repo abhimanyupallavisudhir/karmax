@@ -59,6 +59,23 @@ export function clientAddress(req: IncomingMessage): string {
   return address?.includes(':') ? `${address.split(':').slice(0, 4).join(':')}::/64` : address ?? 'unknown';
 }
 
+/** The console's own files, as the edge lists them (deploy/Caddyfile, karmax_static;
+ *  a trailing or middle `*` as in Caddy's path matcher). One by one, never by
+ *  extension, and no video: a budget this large is for small, cacheable files.
+ *  Attachments are content-addressed and cached for a year. */
+export const STATIC_PATHS = ['/app.js', '/markdown.js', '/file-view.js', '/shared-files.js', '/offline-files.js', '/site.js', '/totp-qr.js',
+  '/register-service-worker.js', '/service-worker.js', '/shared-conversation.js', '/styles.css', '/shared-conversation.css', '/app.webmanifest',
+  '/social-card.png', '/brand/*', '/fonts/*', '/vendor/*', '/media/*.jpg', '/media/badges/*', '/media/download/*', '/media/landing/*', '/api/attachments/*'];
+const STATIC_PATTERNS = STATIC_PATHS.map((path) => new RegExp(`^${path.replace(/[.]/g, '\\.').replace(/\*$/, '.*').replace(/\*(?=\\)/, '[^/]*')}$`));
+export function isStaticRequest(method: string | undefined, pathname: string): boolean {
+  return (method === 'GET' || method === 'HEAD') && STATIC_PATTERNS.some((pattern) => pattern.test(pathname));
+}
+
+/** The edge's `static` zone. */
+export const STATIC_REQUESTS_PER_MINUTE = 3000;
+/** The edge's `api` zone (deploy/Caddyfile). */
+export const EDGE_REQUESTS_PER_MINUTE = 1800;
+
 /** A second bound groups IPv6 privacy addresses which the edge meters individually.
  *  A single address already gets exactly these budgets from Caddy's zones. */
 export class ClientRequestLimits {
@@ -66,12 +83,18 @@ export class ClientRequestLimits {
   private sweepAt = 0;
 
   allow(address: string, pathname: string, now = Date.now()): boolean {
-    if (!address.endsWith('::/64')) return true;
+    return !this.exceeded(address, pathname, now);
+  }
+
+  /** Counts the request; the zone it exceeds, if any, and the seconds until that lifts. */
+  exceeded(address: string, pathname: string, now = Date.now(), method = 'GET'): { zone: string; retryAfter: number } | undefined {
+    if (!address.endsWith('::/64')) return undefined;
     if (now >= this.sweepAt) {
       for (const [key, value] of this.buckets) if (value.until <= now) this.buckets.delete(key);
       this.sweepAt = now + 60_000;
     }
-    const zones: Array<[string, number, number]> = [['api', 600, 60_000]];
+    const zones: Array<[string, number, number]> = [isStaticRequest(method, pathname)
+      ? ['static', STATIC_REQUESTS_PER_MINUTE, 60_000] : ['api', EDGE_REQUESTS_PER_MINUTE, 60_000]];
     if (pathname === '/api/signup' || pathname === '/api/setup') zones.push(['signup', 10, 3_600_000]);
     if (pathname === '/api/login' || pathname.startsWith('/api/auth/') || pathname === '/api/invitations/accept')
       zones.push(['auth', 30, 60_000]);
@@ -79,12 +102,12 @@ export class ClientRequestLimits {
       const key = `${zone}:${address}`;
       let bucket = this.buckets.get(key);
       if (!bucket || bucket.until <= now) {
-        if (!bucket && this.buckets.size >= 100_000) return false;
+        if (!bucket && this.buckets.size >= 100_000) return { zone, retryAfter: 60 };
         bucket = { count: 0, until: now + window };
         this.buckets.set(key, bucket);
       }
-      if (++bucket.count > max) return false;
+      if (++bucket.count > max) return { zone, retryAfter: Math.ceil((bucket.until - now) / 1000) };
     }
-    return true;
+    return undefined;
   }
 }

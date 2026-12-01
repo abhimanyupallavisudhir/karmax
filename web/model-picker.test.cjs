@@ -28,6 +28,7 @@ global.S = {
 };
 eval(src.slice(src.indexOf('const MODELS ='), src.indexOf('const agentProviderChoice')).replace('const MODELS =', 'global.MODELS ='));
 global.AGENT_PROVIDERS = ['claude', 'codex', 'opencode'];
+global.offeredHarnesses = () => AGENT_PROVIDERS;
 global.agentProviderChoice = (provider) => AGENT_PROVIDERS.includes(provider) ? provider : AGENT_PROVIDERS[0];
 global.modelIdOf = (option) => typeof option === 'string' ? option : option.id;
 global.EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'];
