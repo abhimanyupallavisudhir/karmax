@@ -385,7 +385,8 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'execute_connection_tool', description: 'Execute one app tool on the exact connected account within the user’s task instructions. Search its schema first. Writes take effect immediately; connecting an account does not authorize unrelated actions. Before retrying a failed write, check whether it succeeded. '
-      + 'If the app asks the account’s owner to confirm, the call waits up to two minutes for their answer on a card in this task; a result starting "Not done yet" means they have not answered: do not repeat the call or answer it yourself — continue other work or pause; you are told when they answer, then make the same call again.',
+      + 'If the app asks the account’s owner to confirm, the call waits up to two minutes for their answer on a card in this task; a result starting "Not done yet" means they have not answered: do not repeat the call or answer it yourself — continue other work or pause; you are told when they answer, then make the same call again. '
+      + 'Likewise when the app refuses for a permission the account lacks: its owner is asked to sign in again for exactly that permission, and the call waits for it.',
     parameters: { type: 'object', properties: { connection_id: { type: 'string' }, tool: { type: 'string' }, arguments: { type: 'object', additionalProperties: true } }, required: ['connection_id', 'tool', 'arguments'] },
   },
   {

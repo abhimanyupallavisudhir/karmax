@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { auth, type OAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
+import { auth, computeScopeUnion, discoverOAuthProtectedResourceMetadata, type OAuthClientProvider } from '@modelcontextprotocol/client';
 import { publicFetch, publicUrl } from './http.js';
 import type { McpConnection } from './store.js';
 import type { RefreshLeases } from '../../autonomy/refresh-lease.js';
@@ -71,7 +71,8 @@ async function exclusive<T>(key: string, run: () => Promise<T>): Promise<T> {
  * Google's would need signing in again every hour.
  */
 const AUTHORIZATION_PARAMS: Record<string, Record<string, string>> = {
-  'accounts.google.com': { access_type: 'offline', prompt: 'consent' },
+  // `include_granted_scopes`: a sign-in again for one more permission keeps the ones granted before.
+  'accounts.google.com': { access_type: 'offline', prompt: 'consent', include_granted_scopes: 'true' },
 };
 function withAuthorizationParams(url: URL): URL {
   for (const [key, value] of Object.entries(AUTHORIZATION_PARAMS[url.hostname] ?? {})) url.searchParams.set(key, value);
@@ -102,7 +103,14 @@ function provider(service: OAuthVault, connection: OAuthTarget, data: any, redir
     saveDiscoveryState: async (state) => { data.discovery = state; (await service.setSecret(connection, data)); },
   };
 }
-export async function beginOAuth(service: OAuthVault, c: OAuthTarget, actor: string, redirect: string) {
+/**
+ * Starts a sign-in. `step` asks for more than the server's defaults: a sign-in
+ * again for permissions the server said its sign-in lacks (`insufficient_scope`)
+ * asks for those and everything granted before, never fewer (so the account
+ * keeps doing what it did).
+ */
+export async function beginOAuth(service: OAuthVault, c: OAuthTarget, actor: string, redirect: string,
+  step?: { add: string[]; granted?: string }) {
   if (c.auth !== 'oauth' || c.transport.type === 'stdio') throw new Error('This connection does not use OAuth');
   return exclusive(`${c.organizationId}:${c.id}`, async () => {
     const data = await service.secret(c);
@@ -114,9 +122,14 @@ export async function beginOAuth(service: OAuthVault, c: OAuthTarget, actor: str
     data.tokens = undefined;
     data.pending = { state: crypto.randomBytes(32).toString('hex'), actor, expires: Date.now() + 600_000, revision: c.revision };
     data.redirect = redirect;
+    // What the server publishes is what a plain sign-in asks for; a step-up adds to it and to what was granted.
+    const published = step && await discoverOAuthProtectedResourceMetadata((c.transport as any).url, undefined, publicFetch)
+      .then((m) => m.scopes_supported?.join(' ')).catch(() => undefined);
+    data.scope = step ? computeScopeUnion(step.granted, published, step.add.join(' ')) : undefined;
     (await service.setSecret(c, data));
     let authorizationUrl = '';
-    await authorize(provider(service, c, data, redirect, (url) => { authorizationUrl = url; }), { serverUrl: (c.transport as any).url, fetchFn: publicFetch });
+    await authorize(provider(service, c, data, redirect, (url) => { authorizationUrl = url; }),
+      { serverUrl: (c.transport as any).url, fetchFn: publicFetch, ...(data.scope ? { scope: data.scope } : {}) });
     if (!authorizationUrl) throw new Error('Server did not provide an authorization URL');
     return { authorizationUrl };
   });
