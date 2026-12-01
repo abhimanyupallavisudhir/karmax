@@ -167,6 +167,21 @@ describe('an app connection whose server asks the person', () => {
     expect((await execute('create_filter', { from: 'github.com' })).isError).toBe(true);
   });
 
+  it('gives a repeat made before the answer the answer itself, without telling the agent to call again', async () => {
+    elicitations = new McpElicitations({ store, broker, pollMs: 20, waitMs: 150, tell: async (taskId, _role, text) => { told.push({ taskId, text }); } });
+    service.elicitations = elicitations;
+    expect((await execute('create_filter', { from: 'github.com' })).isError).toBe(true);
+    elicitations = new McpElicitations({ store, broker, pollMs: 20, waitMs: 5_000, tell: async (taskId, _role, text) => { told.push({ taskId, text }); } });
+    service.elicitations = elicitations;
+    const repeat = execute('create_filter', { from: 'github.com' });
+    let open = (await elicitations.records(task))[0]!;
+    for (let i = 0; i < 100 && open.waiting; i++) { await new Promise((resolve) => setTimeout(resolve, 20)); open = (await elicitations.records(task))[0]!; }
+    expect(open).toMatchObject({ status: 'open', waiting: false });
+    await elicitations.answer(task, open.id, 'alice', 'accept', { label: 'GitHub' });
+    expect(result(await repeat)).toMatchObject({ created: true });
+    expect(told).toEqual([]);
+  });
+
   it('stops waiting when the server gives up first, and keeps the answer for the repeat', async () => {
     service.elicitations = elicitations;
     const first = await execute('quick_confirm', { from: 'github.com' });

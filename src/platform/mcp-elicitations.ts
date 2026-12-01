@@ -142,6 +142,8 @@ export class McpElicitations {
       if (kept) { const answer = await this.use(kept); if (answer) return { answer }; }
     }
     let record = records.find((r) => r.fingerprint === fingerprint && r.status === 'open');
+    // A repeat of a call that stopped waiting waits again: its answer goes to this call, not to a message.
+    if (record?.waiting) record = (await this.update(record, (r) => r.status === 'open' ? { ...r, waiting: false } : undefined)) ?? record;
     if (!record) {
       if (records.filter((r) => r.status === 'open').length >= OPEN_PER_TASK) return { answer: { action: 'cancel' } };
       record = { id: `el_${crypto.randomBytes(9).toString('hex')}`, organizationId: input.organizationId, projectId: input.projectId,
