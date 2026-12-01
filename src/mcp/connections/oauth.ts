@@ -123,7 +123,7 @@ export async function beginOAuth(service: OAuthVault, c: OAuthTarget, actor: str
     data.pending = { state: crypto.randomBytes(32).toString('hex'), actor, expires: Date.now() + 600_000, revision: c.revision };
     data.redirect = redirect;
     // What the server publishes is what a plain sign-in asks for; a step-up adds to it and to what was granted.
-    const published = step && await discoverOAuthProtectedResourceMetadata((c.transport as any).url, undefined, publicFetch)
+    const published = step && await discoverOAuthProtectedResourceMetadata((c.transport as { url: string }).url, undefined, publicFetch)
       .then((m) => m.scopes_supported?.join(' ')).catch(() => undefined);
     data.scope = step ? computeScopeUnion(step.granted, published, step.add.join(' ')) : undefined;
     (await service.setSecret(c, data));
