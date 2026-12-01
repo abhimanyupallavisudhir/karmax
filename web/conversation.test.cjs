@@ -61,7 +61,7 @@ global.S = {
 };
 
 global.DEFAULT_EXPLANATION_SETTINGS = { model: 'google/gemini-3.6-flash' };
-for (const fn of ['safeHref', 'attachmentUrl', 'formatAttachmentBytes', 'renderMessageFiles', 'conversationTextKey', 'unreadTurns', 'stepTurn', 'stepKey', 'conversationEntries', 'withRolePrompt', 'conversationTime', 'conversationTimeHtml', 'worldFileTarget', 'fileTargetQuery', 'taskFileAddress', 'worldFileHref', 'worldWikiHref', 'worldFileAnchor', 'wikiRoute', 'decodeMarkdownAttribute', 'citedFileRaw', 'taskProjectId', 'taskLinkKey', 'taskLinkWriter', 'taskLinkHref', 'messageLinkWriter', 'withTaskLinks', 'renderConversationText', 'annotateWorldFileLinks', 'renderAgentMessageBody', 'renderWaitDetail', 'explanationModelLabel', 'explanationsEnabled', 'texToggleHtml', 'hasMath', 'plainError', 'permissionSentence', 'plainTaskError', 'toolsDidNotStart', 'storageFull', 'namedPlaces', 'setupFixes', 'setupFix', 'setupFixHtml', 'fixesHtml', 'addLoginFix', 'addAccountHref', 'providerBillingFix', 'reportErrorHtml', 'taskErrorHtml', 'explainMessageAffordance', 'sharedConversation', 'participantLabelOf', 'messageOrigin', 'messageSpeaker', 'recipientLabel', 'recipientsHtml', 'formEntryKey', 'formContext', 'withMessageForms', 'renderConversationEntry']) eval(extractFn(fn));
+for (const fn of ['safeHref', 'attachmentUrl', 'formatAttachmentBytes', 'renderMessageFiles', 'conversationTextKey', 'unreadTurns', 'stepTurn', 'stepKey', 'conversationEntries', 'withRolePrompt', 'conversationTime', 'conversationTimeHtml', 'worldFileTarget', 'fileTargetQuery', 'taskFileAddress', 'worldFileHref', 'worldWikiHref', 'worldFileAnchor', 'wikiRoute', 'decodeMarkdownAttribute', 'citedFileRaw', 'taskProjectId', 'taskLinkKey', 'taskLinkWriter', 'taskLinkHref', 'messageLinkWriter', 'withTaskLinks', 'renderConversationText', 'annotateWorldFileLinks', 'renderAgentMessageBody', 'renderWaitDetail', 'explanationModelLabel', 'explanationsEnabled', 'texToggleHtml', 'hasMath', 'plainError', 'permissionSentence', 'plainTaskError', 'toolsDidNotStart', 'storageFull', 'namedPlaces', 'setupFixes', 'setupFix', 'setupFixHtml', 'fixesHtml', 'addLoginFix', 'addAccountHref', 'providerBillingFix', 'reportErrorHtml', 'taskErrorHtml', 'explainMessageAffordance', 'sharedConversation', 'participantLabelOf', 'messageOrigin', 'messageSpeaker', 'recipientLabel', 'recipientsHtml', 'formEntryKey', 'formContext', 'withMessageForms', 'wikiMarkdownCodeRanges', 'wikiRefMatches', 'wikiRefHref', 'withWikiRefLinks', 'renderConversationEntry']) eval(extractFn(fn));
 
 let pass = 0;
 let fail = 0;
@@ -83,6 +83,11 @@ ok(entries[0].message?.role === 'user', 'the real user prompt stays first');
 const html = entries.map(renderConversationEntry).join('');
 ok(html.includes('You') && html.includes('Please run the tests'), 'user message is visibly attributed');
 ok(html.includes('brief.pdf') && html.includes('2 KB'), 'ordinary file attachments render with their name and size');
+// A person's [[wiki]] reference opens its page, as in the box it was written in; one in code stays text.
+const wikiSaid = renderConversationEntry(conversationEntries({ role: 'do', messages: [{ id: 'u2', role: 'user', text: 'See [[proj:ops/ci]] not `[[proj:x]]`', ts: 3 }] })
+  .find((entry) => entry.message?.id === 'u2'));
+ok(wikiSaid.includes('<a href="/org/project/settings#ops%2Fci" class="wiki-ref-link" data-app-link>[[proj:ops/ci]]</a>')
+  && !wikiSaid.includes('>[[proj:x]]</a>'), 'a person\'s [[proj:…]] reference links to its wiki page');
 ok(html.includes('npm test') && html.includes('completed'), 'agent action and its state are visible');
 ok(html.includes('<time'), 'timestamps are rendered');
 ok((html.match(/All done/g) || []).length === 1, 'assistant final text is shown exactly once');
@@ -281,7 +286,8 @@ for (const fn of ['hasMessageForm', 'agentEntryText', 'personMessageText', 'mess
 global.narrowViewport = () => false;
 global.fmtKeys = (keys) => keys;
 global.micButtonHtml = () => '';
-global.messageDraft = () => '';
+global.messageDraft = () => ({ text: '', images: [], files: [] });
+eval(extractFn('composerHtml'));
 global.SEND_KEYS = 'meta+Enter';
 eval(extractFn('taskPlacesLinks'));
 eval(extractFn('conversationBar'));

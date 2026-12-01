@@ -322,11 +322,17 @@ describe('Ask to the CEO', () => {
 
   it('is the organization’s choice: its CEO unless someone who may edit the organization picks a quick task', async () => {
     const f = await fixture();
-    expect(await settings(f, 'ana')).toEqual({ status: 200, json: { target: 'ceo', canManage: true } });
-    expect((await settings(f, 'bo')).json).toEqual({ target: 'ceo', canManage: false });
+    // Where an Ask lands, and whether they may ask there (POST …/ask), told before
+    // it is sent: the composer uploads attachments there. Reading never makes the CEO project.
+    expect(await settings(f, 'ana')).toEqual({ status: 200, json: { target: 'ceo', canManage: true, projectId: null, canAsk: true } });
+    expect(await f.coordinators()).toEqual([]);
+    const { project } = await f.store.ensureOrganizationCoordinatorProject(f.organization.id);
+    expect((await settings(f, 'bo')).json).toEqual({ target: 'ceo', canManage: false, projectId: project.id, canAsk: true });
+    // Cy, only on Site, cannot read the organization's: their Asks go to Site (the console's askRoute).
+    expect((await settings(f, 'cy')).status).toBe(403);
     expect((await settings(f, 'bo', { target: 'task' })).status).toBe(403);
     expect((await settings(f, 'ana', { target: 'boss' })).status).toBe(400);
-    expect(await settings(f, 'ana', { target: 'task' })).toEqual({ status: 200, json: { target: 'task', canManage: true } });
+    expect(await settings(f, 'ana', { target: 'task' })).toEqual({ status: 200, json: { target: 'task', canManage: true, projectId: project.id, canAsk: true } });
     expect((await settings(f, 'bo')).json.target).toBe('task');
     expect((await settings(f, 'ana', { target: 'ceo' })).json.target).toBe('ceo');
     // Nothing else the organization set changed: its tasks' target branch is still its own.
