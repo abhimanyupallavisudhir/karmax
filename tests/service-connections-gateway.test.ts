@@ -293,6 +293,29 @@ describe('connection gateway flow', () => {
       ['connection.updated', { requestId: id, connectionId: id, status: 'disconnected' }],
     ]);
   });
+  it('refreshes the task’s one card when its agent asks again, and says so (admin_docs #6)', async () => {
+    const ask = async (why: string) => (await (await request('/api/connections/request', { token: agent, method: 'POST', body: { toolkit: 'airtable', why } })).json()) as any;
+    const first = await ask('Read the base');
+    expect(first.refreshed).toBeUndefined();
+    const again = await ask('Read the sales base');
+    expect(again).toMatchObject({ status: 'needs_connection', refreshed: true, connection: { id: first.connection.id, why: 'Read the sales base' } });
+    expect(again.detail).toMatch(/Do not ask again/);
+    // A sign-in nobody finishes: the agent hears that the card stays, and not to ask again.
+    const wasLive = live; live = false;
+    await request(`/api/connections/connect?organizationId=${org}`, { method: 'POST', body: { id: first.connection.id } });
+    const later = Date.now() + 31 * 60_000; vi.spyOn(Date, 'now').mockReturnValue(later);
+    signal.mockClear();
+    expect(await (await request(`/api/connections/${first.connection.id}/refresh?organizationId=${org}`, { method: 'POST', body: {} })).json())
+      .toMatchObject({ status: 'expired', attempt: { endedAt: later } });
+    await vi.waitFor(() => expect(signal.mock.calls.some(call => JSON.stringify(call).includes('do not request it again'))).toBe(true));
+    const rows = await (await request(`/api/connections?taskId=${taskId}&organizationId=${org}`)).json() as any[];
+    expect(rows.filter(row => row.toolkit === 'airtable')).toEqual([expect.objectContaining({ id: first.connection.id, status: 'expired', attempt: { endedAt: later } })]);
+    const reopened = await ask('Read the sales base, please');
+    expect(reopened).toMatchObject({ refreshed: true, connection: { id: first.connection.id, status: 'requested' } });
+    expect(reopened.detail).toMatch(/did not finish/);
+    vi.restoreAllMocks(); live = wasLive;
+    (await service.disconnect(org, first.connection.id, 'alice'));
+  });
   it('keeps provider configuration installation-scoped and write-only', async () => {
     expect(routeCapability('PUT', '/api/connections/config')).toBe('settings:write');
     const config = await request('/api/connections/config', { token: agent });

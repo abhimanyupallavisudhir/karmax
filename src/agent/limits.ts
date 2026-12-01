@@ -477,38 +477,59 @@ export function isTransportError(error: unknown): boolean {
 }
 
 /**
- * The provider refused the request as larger than the model's context window:
- * the conversation itself is too big, so resuming the same session fails the
- * same way on every retry and every follow-up (legibench3#18: "prompt is too
- * long: 11922478 tokens > 1000000 maximum", after Claude Code's own compaction).
+ * The provider refuses the session itself, so resuming it fails the same way
+ * on every retry and every follow-up, while a fresh session given the
+ * conversation so far goes on (the workflow's agent-context recovery).
  *
- * So does a request larger than the provider accepts, in bytes rather than
- * tokens: every request carries the whole session, images included, so one
- * that read too many or too large images can never be sent again
- * (f09e12b58cece40d: nine rendered PDF pages, OpenRouter's 413 "Downloaded
- * image content cannot exceed 30MB"; Anthropic's 413 `request_too_large`, its
- * 5 MB per image and its image count).
+ * - Larger than the model's context window (legibench3#18: "prompt is too
+ *   long: 11922478 tokens > 1000000 maximum", after Claude Code's own compaction).
+ * - Larger than the provider accepts, in bytes rather than tokens: every
+ *   request carries the whole session, images included, so one that read too
+ *   many or too large images can never be sent again (f09e12b58cece40d: nine
+ *   rendered PDF pages, OpenRouter's 413 "Downloaded image content cannot
+ *   exceed 30MB"; Anthropic's 413 `request_too_large`, its 5 MB per image and
+ *   its image count).
+ * - Content the provider cannot read: a file attached by its name that is not
+ *   what its name says (f09e12b58cece40d again, 2026-11-30: an HTML "Access
+ *   Denied" page saved as a .pdf, read by OpenCode's read tool as a PDF, and
+ *   Google's bare "Request contains an invalid argument" to every request
+ *   after). Google names no cause, so another invalid argument meets the same
+ *   recovery: one fresh session, then a person.
  */
-export function isContextOverflow(message: string): boolean {
-  const text = String(message ?? '');
-  return CONTEXT_OVERFLOW.test(text) || REQUEST_TOO_LARGE.test(text);
+export function isUnsendableSession(message: string): boolean {
+  return unsendableReason(String(message ?? '')) !== undefined;
 }
 
 const CONTEXT_OVERFLOW = /prompt is too long|context[_ ]length[_ ]exceeded|maximum context length|exceeds the (?:model'?s )?context window|ran out of room in the model'?s context window/i;
 const REQUEST_TOO_LARGE = /payload[_ ]too[_ ]large|request[_ ]too[_ ]large|request entity too large|request exceeds the maximum size|image content cannot exceed|image exceeds \d+(?:\.\d+)? ?[KMG]i?B maximum|too many images/i;
+const CONTENT_REFUSED = /request contains an invalid argument|PDF specified (?:was|is) not valid|could not process image|unable to process input image|does not represent a valid image|uploaded an unsupported image/i;
 
-/** What a session ended by isContextOverflow says to the one that replaces it:
- * the work in the world is still there, only the conversation is shorter. */
+function unsendableReason(message: string): 'too-large' | 'refused' | 'overflow' | undefined {
+  if (REQUEST_TOO_LARGE.test(message)) return 'too-large';
+  if (CONTENT_REFUSED.test(message)) return 'refused';
+  if (CONTEXT_OVERFLOW.test(message)) return 'overflow';
+  return undefined;
+}
+
+/** What a session ended by isUnsendableSession says to the one that replaces
+ * it, so it does not repeat what ended the last: the work in the world is
+ * still there, only the conversation is new. */
 export function freshSessionNotice(message: string): string {
-  const images = /image/i.test(message);
-  const tooLarge = images || REQUEST_TOO_LARGE.test(message);
-  return `Your previous session ended because ${tooLarge
-    ? `its requests became larger than the model's provider accepts${images ? ', through the images it had viewed' : ''}`
-    : "it outgrew the model's context window"}: "${message.replace(/\s+/g, ' ').trim().slice(0, 300)}". `
-    + 'This is a new session with the conversation so far; what that session did in the world (files, commits, installed tools) is still there, so check before redoing it. '
-    + (images
+  const reason = unsendableReason(message) ?? 'overflow';
+  const images = reason === 'too-large' && /image/i.test(message);
+  const why = reason === 'refused'
+    ? "the model's provider refused its requests, most likely over a file it had read"
+    : reason === 'too-large'
+      ? `its requests became larger than the model's provider accepts${images ? ', through the images it had viewed' : ''}`
+      : "it outgrew the model's context window";
+  const advice = reason === 'refused'
+    ? 'A file you read is sent to the model as what its name says (a .pdf as a PDF, a .png as an image) and stays in the session: before reading a downloaded file, check what it really is (`file <path>`) — a site that refuses a download often answers with an HTML error page, saved under the name you gave it.'
+    : images
       ? 'Every image you view stays in the session and is sent again with every request: view only the images you need, downscaled (about 1000 px on the long side is plenty) or cropped to the part that matters.'
-      : 'Keep what enters the session small: read files and command output in parts rather than whole.');
+      : 'Keep what enters the session small: read files and command output in parts rather than whole.';
+  return `Your previous session ended because ${why}: "${message.replace(/\s+/g, ' ').trim().slice(0, 300)}". `
+    + 'This is a new session with the conversation so far; what that session did in the world (files, commits, installed tools) is still there, so check before redoing it. '
+    + advice;
 }
 
 /**

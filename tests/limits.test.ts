@@ -4,7 +4,8 @@ import {
   isProviderPolicyRejection,
   classifyProviderTurnError,
   classifyLimitError,
-  isContextOverflow,
+  isUnsendableSession,
+  freshSessionNotice,
   isTransportError,
   isResourceKill,
   agentStopSignal,
@@ -523,7 +524,7 @@ describe('confirmSandboxFailure (limits reported from inside a sandbox)', () => 
 
 // legibench3#18: a conversation larger than the model's window fails the same way
 // on every resume, so it is neither transport nor a usage limit.
-describe('isContextOverflow', () => {
+describe('isUnsendableSession', () => {
   it.each([
     'Claude provider invalid_request: Prompt is too long',
     'API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 11922478 tokens > 1000000 maximum"}}',
@@ -531,12 +532,12 @@ describe('isContextOverflow', () => {
     'context_length_exceeded',
     "Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying.",
   ])('recognises %s', (message) => {
-    expect(isContextOverflow(message)).toBe(true);
+    expect(isUnsendableSession(message)).toBe(true);
     expect(isTransportError(message)).toBe(false);
     expect(classifyLimitError(message).limited).toBe(false);
   });
   it('leaves an agent\'s own output about long prompts alone', () => {
-    expect(isContextOverflow('npm test: 3 failed')).toBe(false);
+    expect(isUnsendableSession('npm test: 3 failed')).toBe(false);
   });
   // tavya-error f09e12b58cece40d (2026-11-27): an OpenCode session that had read nine
   // rendered PDF pages sent them all with every request, past OpenRouter's 30 MB of
@@ -548,7 +549,7 @@ describe('isContextOverflow', () => {
     'API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"Too many images in request. A maximum of 100 images may be provided."}}',
     '413 Request Entity Too Large',
   ])('recognises a request too large to send: %s', (message) => {
-    expect(isContextOverflow(message)).toBe(true);
+    expect(isUnsendableSession(message)).toBe(true);
     expect(isTransportError(message)).toBe(false);
     expect(classifyLimitError(message).limited).toBe(false);
   });
@@ -558,6 +559,35 @@ describe('isContextOverflow', () => {
       'the uploaded file is too large',
       'image.png: 4.2 MB',
       'Rate limit reached: 429 Too Many Requests',
-    ]) expect(isContextOverflow(message)).toBe(false);
+    ]) expect(isUnsendableSession(message)).toBe(false);
+  });
+  // tavya-error f09e12b58cece40d again (2026-11-30, task_mx3scwjxccfdfc4ba2): a site
+  // answered `curl -o cbp_6mo.pdf` with an HTML "Access Denied" page, OpenCode's read
+  // tool attached it as application/pdf by its name, and Google refused every request
+  // of that session from then on. A fresh session (a person's Retry) went on fine.
+  it.each([
+    'opencode ACP turn failed: Internal error: [Google] Request contains an invalid argument.',
+    'API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"messages.4.content.2.document.source.base64.data: The PDF specified was not valid."}}',
+    'API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"Could not process image"}}',
+    '400 Unable to process input image. Please retry or report in https://developers.generativeai.google/guide/troubleshooting',
+    "400 The image data you provided does not represent a valid image. Please check your input and try again with one of the supported image formats: ['image/jpeg', 'image/png', 'image/gif', 'image/webp'].",
+    'Error: 400 You uploaded an unsupported image. Please make sure your image is valid.',
+  ])('recognises a session whose content the provider refuses: %s', (message) => {
+    expect(isUnsendableSession(message)).toBe(true);
+    expect(isTransportError(message)).toBe(false);
+    expect(classifyLimitError(message).limited).toBe(false);
+  });
+  it('tells the fresh session what it was refused for, and how not to repeat it', () => {
+    const refused = freshSessionNotice('opencode ACP turn failed: Internal error: [Google] Request contains an invalid argument.');
+    expect(refused).toMatch(/refused/);
+    expect(refused).toContain('`file <path>`');
+    expect(refused).not.toMatch(/larger than|context window/);
+    const image = freshSessionNotice('API Error: 400 Could not process image');
+    expect(image).toContain('`file <path>`');
+    expect(image).not.toMatch(/larger than/);
+    const tooLarge = freshSessionNotice('Internal error: {"code":413,"message":"Downloaded image content cannot exceed 30MB"}');
+    expect(tooLarge).toMatch(/larger than the model's provider accepts, through the images it had viewed/);
+    expect(tooLarge).toMatch(/downscaled/);
+    expect(freshSessionNotice('prompt is too long: 1200000 tokens > 1000000 maximum')).toMatch(/outgrew the model's context window/);
   });
 });

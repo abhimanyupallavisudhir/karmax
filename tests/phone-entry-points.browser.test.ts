@@ -192,6 +192,47 @@ it('Share to tavya → Add to task…: a recent task’s message box gets the te
   }
 }, 120_000);
 
+it('Share to tavya → Ask: the Ask opens with the text and the files, which go with the question', async () => {
+  const { organization } = await g.owner({ name: 'Dee', email: 'dee@example.test', password: PASSWORD, organization: 'Clinic' });
+  // Its CEO project, where Ask goes (made with every organization, and at boot).
+  await g.store.ensureOrganizationCoordinatorProject(organization.id);
+  const { page, errors, step, context } = await openConsole(browser, { ip: '192.0.2.84', viewport: PHONE });
+  await context.addInitScript(fakeApp);
+  try {
+    await signIn(context, g.url, 'dee@example.test', PASSWORD);
+    const project = await consoleRequest(context, g.url, 'POST', `/api/organizations/${organization.id}/projects`, { name: 'Website' });
+    await page.goto(`${g.url}/clinic/website`);
+    await page.locator('.rail, .mobile-bar').first().waitFor();
+
+    await step('the share opens the form; Ask takes it there instead', async () => {
+      await share(page, { id: 'share-3', text: 'What does this receipt say?', files: [{ name: 'receipt.txt', type: 'text/plain', content: 'Total: 42' }] });
+      await fire(page, 'io.tavya.app://share');
+      await page.locator('#tf-share-ask').waitFor();
+      await page.locator('#tf-share-ask').click();
+      const dialog = page.locator('dialog.ask-dialog[open]');
+      await dialog.waitFor();
+      expect(await page.locator('#tf-page').count()).toBe(0);
+      await expect.poll(() => dialog.locator('textarea').inputValue()).toBe('What does this receipt say?');
+      await dialog.locator('.file-chip:not([data-upload])', { hasText: 'receipt.txt' }).waitFor();
+      await shot(page, 'share-ask');
+      // No task draft is left behind by the form.
+      expect((await g.store.listTasks(project.id)).filter((t) => String(t.params?.prompt ?? '').includes('receipt'))).toEqual([]);
+    });
+
+    await step('asked, the question carries the file', async () => {
+      // (No engine here to start it: what reaches the server is the point.)
+      const asked = page.waitForRequest((request) => request.method() === 'POST' && /\/api\/organizations\/[^/]+\/ask$/.test(new URL(request.url()).pathname));
+      await page.locator('dialog.ask-dialog button[value="submit"]').click();
+      const body = (await asked).postDataJSON();
+      expect(body.prompt).toBe('What does this receipt say?');
+      expect(body.files).toEqual([expect.objectContaining({ name: 'receipt.txt', mediaType: 'text/plain' })]);
+    });
+    expect(errors).toEqual([]);
+  } finally {
+    await context.close();
+  }
+}, 120_000);
+
 it('Siri, the assistant gesture, the tile and the widget open Ask (listening), a new task, For me or a verified link', async () => {
   const { organization } = await g.owner({ name: 'Cy', email: 'cy@example.test', password: PASSWORD, organization: 'Studio' });
   const { page, errors, step, context } = await openConsole(browser, { ip: '192.0.2.83', viewport: PHONE });
@@ -252,7 +293,7 @@ it('Siri, the assistant gesture, the tile and the widget open Ask (listening), a
 }, 120_000);
 
 it('Profile → This app: whether tavya is the phone’s digital assistant, and the system setting to change it', async () => {
-  await g.owner({ name: 'Di', email: 'di@example.test', password: PASSWORD, organization: 'Desk' });
+  await g.owner({ name: 'Di', email: 'di@example.test', password: PASSWORD, organization: 'Mailroom' });
   const { page, errors, step, context } = await openConsole(browser, { ip: '192.0.2.84', viewport: PHONE });
   await context.addInitScript(fakeApp);
   try {

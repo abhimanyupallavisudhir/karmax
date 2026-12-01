@@ -8022,6 +8022,26 @@ export class Store {
     return rows.map((r) => ({ seq: r.seq, type: r.type, taskId: r.taskId, ts: r.ts, payload: JSON.parse(r.payload) }));
   }
 
+  /**
+   * What a live socket missed (wiki features/live-updates § Catching up): the
+   * events after `after`, up to `upTo` (a cursor already behind the watermark),
+   * of tasks in these organizations (or of every task), oldest first and at
+   * most `limit`. Streamed text and timing are
+   * left out: each supersedes the last, and a page rebuilds them.
+   */
+  async replayEvents(after: number, upTo: number, organizations: readonly string[] | 'all', limit: number): Promise<(KarmaxEvent & { seq: number })[]> {
+    if (organizations !== 'all' && !organizations.length) return [];
+    const scope = organizations === 'all' ? ''
+      : `AND COALESCE(p.organizationId, 'org_personal') IN (${organizations.map(() => '?').join(',')})`;
+    const rows = await this.readRows<any>(
+      `SELECT e.seq, e.taskId, e.type, e.ts, e.payload FROM events e
+       ${organizations === 'all' ? '' : 'JOIN tasks t ON t.id=e.taskId LEFT JOIN projects p ON p.id=t.projectId'}
+       WHERE e.seq > ? AND e.seq <= ? AND e.type NOT IN ('agent.output', 'timing') ${scope}
+       ORDER BY e.seq LIMIT ?`,
+      [after, upTo, ...(organizations === 'all' ? [] : organizations), limit]);
+    return rows.map((r) => ({ seq: Number(r.seq), type: r.type, taskId: r.taskId, ts: Number(r.ts), payload: JSON.parse(r.payload) }));
+  }
+
   /** Advance across local rows too, but only decode/deliver foreign events.
    * Local publishers already emit on this process's bus. Origin is transport
    * metadata and is deliberately absent from public event representations. */

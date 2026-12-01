@@ -6,10 +6,10 @@ import type { Store } from '../store/db.js';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import { INSTALLATION_SCOPE, organizationScope } from '../autonomy/vault-keys.js';
 import { newId } from '../util/id.js';
-import { CONNECTION_PREFIX as PREFIX, OPEN_CONNECTION as OPEN } from './connection-requests.js';
+import { CONNECTION_PREFIX as PREFIX, OPEN_CONNECTION as OPEN, CONNECTION_CARD as CARD, signInError } from './connection-requests.js';
 import { delegatingAncestors } from '../platform/delegation.js';
 import type { Via } from '../platform/sub-task-asks.js';
-import { beginOAuth, finishOAuth, connectionHeaders, leasedOAuthRefresh, type OAuthVault, type OAuthTarget } from '../mcp/connections/oauth.js';
+import { abandonOAuth, beginOAuth, finishOAuth, connectionHeaders, leasedOAuthRefresh, type OAuthVault, type OAuthTarget } from '../mcp/connections/oauth.js';
 import { RefreshLeases } from '../autonomy/refresh-lease.js';
 import { authorizesWithGitHub, openRemoteMcp, remoteMcpAuth, type RemoteMcpTransport } from '../mcp/connections/remote.js';
 import { registryServer } from '../mcp/connections/registry.js';
@@ -71,6 +71,15 @@ export interface ServiceConnection {
   notifiedAt?: number;
   /** An open request a person ignored: it no longer notifies anyone, but stays open. */
   dismissed?: { by: string; at: number };
+  /** The last sign-in that ended without an account: it timed out, or the
+   *  person came back from the provider with an error (in plain words). The
+   *  card stays, to try again; cleared once the connection is active. */
+  attempt?: { endedAt: number; error?: string };
+  /** When it last became active through a sign-in: a task's earlier asks for
+   *  the app it answers close (`settleCards`). */
+  connectedAt?: number;
+  /** The task's earlier cards for this app it replaced (one card per task and app). */
+  supersedes?: string[];
   /** Whom a task's request asks, when its parent named them (sub-task-asks.ts);
    * absent ⇒ its creator and the organization's owners. */
   audience?: string[];
@@ -246,19 +255,25 @@ export class ServiceConnections {
     c.updatedAt = Date.now();
     // Ignoring silences one open request; an account that later needs attention asks afresh.
     if (!OPEN.includes(c.status)) delete c.dismissed;
-    if (!c.taskId) { (await this.store.kvSet(PREFIX + c.id, JSON.stringify(c))); return c; }
+    if (c.status === 'active') delete c.attempt;
+    const stamp = (before?: ServiceConnection) => { if (c.status === 'active' && before?.status !== 'active') c.connectedAt = c.updatedAt; };
+    const read = async () => { const raw = (await this.store.kvGet(PREFIX + c.id)); return raw ? JSON.parse(raw) as ServiceConnection : undefined; };
+    if (!c.taskId) { stamp(await read()); (await this.store.kvSet(PREFIX + c.id, JSON.stringify(c))); return c; }
     // A task's request is announced on the task with the write that changed it,
     // whichever path changed it: its conversation and inbox follow the events.
     return this.store.transaction(async () => {
-      const raw = (await this.store.kvGet(PREFIX + c.id));
-      const before: ServiceConnection | undefined = raw ? JSON.parse(raw) : undefined;
+      const before = await read();
+      stamp(before);
       (await this.store.kvSet(PREFIX + c.id, JSON.stringify(c)));
       const announce = async (type: string, payload: Record<string, unknown>) =>
         (await this.store.appendEvent({ taskId: c.taskId!, type, ts: c.updatedAt, payload: { requestId: c.id, ...payload } }));
-      // A paid tool (Composio Instant) is usable at once: nobody is asked.
-      if (!before) { if (!c.instant) (await announce('connection.requested', { connectionId: c.id, toolkit: c.toolkit, ...(c.why ? { why: c.why } : {}),
+      const ask = () => announce('connection.requested', { connectionId: c.id, toolkit: c.toolkit, ...(c.why ? { why: c.why } : {}),
         ...(c.via ? { via: c.via } : {}), ...(c.reconnects ? { reconnects: c.reconnects } : {}), ...(c.audience ? { audience: c.audience } : {}),
-        ...(c.ownerProjectId ? { ownerProjectId: c.ownerProjectId } : {}) })); }
+        ...(c.ownerProjectId ? { ownerProjectId: c.ownerProjectId } : {}) });
+      // A paid tool (Composio Instant) is usable at once: nobody is asked.
+      if (!before) { if (!c.instant) (await ask()); }
+      // Asked again after a sign-in that did not finish: the same request asks again.
+      else if (c.status === 'requested' && (!OPEN.includes(before.status) || (before.dismissed && !c.dismissed))) (await ask());
       else if (before.status !== c.status) (await announce('connection.updated', { connectionId: c.id, status: c.status }));
       if (c.dismissed && !before?.dismissed) (await announce('connection.dismissed', {}));
       return c;
@@ -266,7 +281,28 @@ export class ServiceConnections {
   }
   view(c: ServiceConnection) {
     const { accountId, sessionId, notifiedAt, retiring, ...view } = c;
-    return { ...view, ...(c.status === 'disconnected' && accountId ? { disconnectPending: true } : {}) };
+    return { ...view, ...(c.status === 'disconnected' && accountId ? { disconnectPending: true } : {}),
+      // Recorded before attempts were: an MCP account and a sign-in again never
+      // lapse to expired, so theirs is a sign-in that did not finish.
+      ...(c.status === 'expired' && !c.attempt && (c.mcp || c.reconnects) ? { attempt: { endedAt: c.updatedAt } } : {}) };
+  }
+  /** A task's cards: one per app, at most (`CONNECTION_CARD`). */
+  async cards(taskId: string) { return (await this.all()).filter(c => c.taskId === taskId && CARD.includes(c.status)); }
+  /** What a task already has for an app: an account it uses, its card (the newest, if older records stacked), a declined request. */
+  private async taskHas(org: string, taskId: string, app: Pick<ServiceConnection, 'toolkit' | 'mcp'>) {
+    const mine = (await this.all()).filter(c => c.organizationId === org && c.taskId === taskId && this.sameApp(app as ServiceConnection, c));
+    return { active: mine.find(c => c.status === 'active'), denied: mine.find(c => c.status === 'denied'),
+      card: mine.filter(c => CARD.includes(c.status)).sort((a, b) => b.createdAt - a.createdAt)[0] };
+  }
+  /** The agent asks for an app its task already has a card for: that card, with
+   * the newest reason; one whose sign-in did not finish asks again. Never a second card. */
+  private async askAgain(c: ServiceConnection, why: string, via?: Via) {
+    c.why = why.slice(0, 2000);
+    if (via) c.via = via;
+    // An Ignore silenced the ask it was given; a new ask is heard again (as a question's Not now is).
+    delete c.dismissed;
+    if (c.status === 'expired') { c.status = 'requested'; c.notifiedAt = undefined; }
+    return this.save(c);
   }
   /** Whose account it is: `project:<id>` or `user:<id>`. */
   private actor(c: ServiceConnection): string {
@@ -314,10 +350,12 @@ export class ServiceConnections {
     const instant = await this.instantEnabled() && !(await this.all()).some(c => c.organizationId === org && c.toolkit === toolkit && this.isAccount(c))
       && await (async () => { const backend = await this.backend(); return !!backend.instantSupported && await backend.instantSupported(toolkit).catch(() => false); })();
     return this.store.transaction(async () => {
-    // One open request per task and app.
+    // One card per task and app.
     (await this.store.lock(`service-connections:${org}:${taskId}`));
-    const existing = (await this.all()).find(c => c.organizationId === org && c.toolkit === toolkit && c.taskId === taskId && !['disconnected', 'expired'].includes(c.status));
-    if (existing) return existing;
+    const has = await this.taskHas(org, taskId, { toolkit });
+    if (has.active) return has.active;
+    if (has.card) return this.askAgain(has.card, why, via);
+    if (has.denied) return has.denied;
     // A sub-task uses the account its parent connected.
     const ancestors = (await this.taskChain(taskId)).slice(1);
     const inherited = (await this.all()).find(c => c.organizationId === org && c.toolkit === toolkit && c.status === 'active'
@@ -350,14 +388,20 @@ export class ServiceConnections {
   }
   async requestMcp(org: string, server: Awaited<ReturnType<ServiceConnections['resolveMcp']>>, taskId: string, role: string, why: string, via?: Via) {
     const ancestors = (await this.taskChain(taskId)).slice(1);
-    const open = async () => (await this.all()).find(c => c.organizationId === org && c.mcp?.url === server.transport.url && c.taskId === taskId && !['disconnected', 'expired'].includes(c.status))
-      ?? (await this.all()).find(c => c.organizationId === org && c.mcp?.url === server.transport.url && c.status === 'active' && !!c.taskId && ancestors.includes(c.taskId));
-    const prior = (await open());
+    // One card per task and server; a sub-task uses the account its parent connected.
+    const open = async () => {
+      (await this.store.lock(`service-connections:${org}:${taskId}`));
+      const has = await this.taskHas(org, taskId, { toolkit: '', mcp: server.transport as McpServer });
+      if (has.active) return has.active;
+      if (has.card) return this.askAgain(has.card, why, via);
+      return has.denied ?? (await this.all()).find(c => c.organizationId === org && c.mcp?.url === server.transport.url && c.status === 'active' && !!c.taskId && ancestors.includes(c.taskId));
+    };
+    const prior = (await this.store.transaction(open));
     if (prior) return prior;
     let auth: McpServer['auth'];
     try { auth = await remoteMcpAuth(server.transport); } catch { throw new ConnectionError('Could not reach that MCP server. Check its URL.', 502); }
     if (auth === 'oauth' && await authorizesWithGitHub(server.transport)) auth = 'github';
-    return this.store.transaction(async () => (await this.store.lock(`service-connections:${org}:${taskId}`), await open()) ?? (await this.save({ id: newId('conn'), organizationId: org,
+    return this.store.transaction(async () => (await open()) ?? (await this.save({ id: newId('conn'), organizationId: org,
       toolkit: `mcp:${server.registry?.name ?? new URL(server.transport.url).hostname}`.slice(0, 120), label: server.label.slice(0, 120),
       mcp: { ...server.transport, auth, ...(server.registry ? { registry: server.registry } : {}) },
       taskId, role, why: why.slice(0, 2000), projectIds: [], status: 'requested', createdAt: Date.now(), updatedAt: Date.now(),
@@ -379,8 +423,9 @@ export class ServiceConnections {
       throw new ConnectionError(`This account is ${account.status}: ask for the app again with request_connection (mcp or toolkit), not reconnect`, 409);
     return this.store.transaction(async () => {
       (await this.store.lock(`service-connections:${org}:${taskId}`));
-      const open = (await this.all()).find(c => c.organizationId === org && c.taskId === taskId && c.reconnects === account.id && OPEN.includes(c.status));
-      if (open) return open;
+      // The task's card for this app, whatever it asked: asking again refreshes it.
+      const card = (await this.taskHas(org, taskId, account)).card;
+      if (card) return this.askAgain(card, why, via);
       return this.save({ id: newId('conn'), organizationId: org, toolkit: account.toolkit, label: account.label,
         ...(account.mcp ? { mcp: { ...account.mcp, githubAccountId: undefined } } : {}),
         ...(account.ownerProjectId ? { ownerProjectId: account.ownerProjectId, projectIds: [account.ownerProjectId] }
@@ -413,7 +458,7 @@ export class ServiceConnections {
         if (r.signedInBy) account.signedInBy = r.signedInBy;
       } else Object.assign(account, { accountId: r.accountId, sessionId: r.sessionId });
       if (account.status !== 'active') account.notifiedAt = undefined;
-      Object.assign(account, { status: 'active', revision: crypto.randomUUID() });
+      Object.assign(account, { status: 'active', revision: crypto.randomUUID(), connectedAt: Date.now() });
       if (replaced) account.retiring = [...(account.retiring ?? []), replaced];
       (await this.save(account));
       (await this.audit(account, r.signedInBy ?? r.ownerId ?? this.actor(r), 'reconnected'));
@@ -609,6 +654,20 @@ export class ServiceConnections {
       return this.view(await this.signedIn(c));
     });
   }
+  /** The owner came back from the MCP server's sign-in page with an error
+   * (declined, a misconfigured app…): that sign-in is over, and the card says
+   * why. Only the sign-in it belongs to (its state) can end it. */
+  async abandonMcp(org: string, id: string, ownerId: string | undefined, state: unknown, error: string, description?: string) {
+    return this.locked(id, async () => {
+      const c = (await this.get(org, id));
+      if (!c.mcp || (!c.ownerProjectId && c.ownerId !== ownerId)) throw c.mcp && c.ownerId ? await this.ownerOnly(c, 'finish signing in to') : new ConnectionError('Only the connection owner can finish this sign-in', 403);
+      if (c.status !== 'connecting') throw new ConnectionError('This sign-in is no longer pending. Connect again.', 409);
+      try { await abandonOAuth(this.vault, this.target(c), this.actor(c), state as string); }
+      catch (e) { throw new ConnectionError(e instanceof Error ? e.message : 'MCP authorization failed'); }
+      Object.assign(c, { status: 'expired', attempt: { endedAt: Date.now(), error: signInError(String(error).slice(0, 100), description?.slice(0, 1000)) }, notifiedAt: undefined });
+      return this.view((await this.save(c)));
+    });
+  }
   async refresh(org: string, id: string) {
     return this.locked(id, async () => {
       const c = (await this.get(org, id));
@@ -616,7 +675,7 @@ export class ServiceConnections {
         // MCP sign-in completes only through its callback (or, for GitHub, the
         // owner's GitHub sign-in); abandoned sign-ins expire.
         if (c.status === 'connecting' && c.mcp.auth === 'github' && this.githubUser(c) && await this.signedInWithGitHub(c)) return this.signedIn(c);
-        if (c.status === 'connecting' && Date.now() - c.updatedAt > TTL) { c.status = 'expired'; c.notifiedAt = undefined; (await this.save(c)); }
+        if (c.status === 'connecting' && Date.now() - c.updatedAt > TTL) { c.status = 'expired'; c.attempt = { endedAt: Date.now() }; c.notifiedAt = undefined; (await this.save(c)); }
         return c;
       }
       if (!['connecting', 'active'].includes(c.status) || !c.accountId) return c;
@@ -628,6 +687,8 @@ export class ServiceConnections {
         (await this.save(c));
         return this.signedIn(c);
       } else if (!active && (c.status === 'active' || Date.now() - c.updatedAt > TTL)) {
+        // A sign-in that did not finish, or an account whose access lapsed.
+        if (c.status === 'connecting') c.attempt = { endedAt: Date.now() };
         c.status = 'expired'; c.sessionId = undefined; c.notifiedAt = undefined;
         (await this.broker.deleteHandle(PREFIX + c.id)); (await this.save(c));
       }
@@ -825,6 +886,102 @@ export class ServiceConnections {
   /** Durable polling/outbox: a restart retries unfinished auth and undelivered
    * task notifications. Provider callbacks and browser query strings are not proof. */
   async reconcile(resume: (c: ServiceConnection) => Promise<boolean>) {
+    await this.settleCards(resume).catch(() => { /* the next sweep retries */ });
+    await this.reconcileEach(resume);
+    await this.settleCards(resume).catch(() => { /* the next sweep retries */ });
+  }
+  /**
+   * One card per task and app, in every record (admin_docs #6: four stacked
+   * "reconnect needed" cards for one Gmail server, still up after it
+   * connected). Run by every sweep, so records from before this rule are
+   * folded on the first one.
+   * - An account the task can use answers its cards: one that is the task's own
+   *   record tells the agent itself; another (a person's account shared with the
+   *   project in Settings, the project's, a parent's) is announced to the agent
+   *   here, once, and then the cards go. A sign-in again is answered only by a
+   *   sign-in after it was asked: the account it signs in was already there.
+   * - Otherwise the newest card (an open one first) stays, with the newest reason.
+   * Cards that go are recorded on the one that stays (`supersedes`), and their
+   * asks are settled (`connection.resolved`), so For me and the inbox drop them.
+   */
+  private async settleCards(resume: (c: ServiceConnection) => Promise<boolean>) {
+    const all = await this.all();
+    const groups = new Map<string, ServiceConnection[]>();
+    for (const c of all) if (c.taskId && CARD.includes(c.status)) {
+      const key = JSON.stringify([c.organizationId, c.taskId, c.mcp ? `mcp:${c.mcp.url}` : c.toolkit]);
+      groups.set(key, [...(groups.get(key) ?? []), c]);
+    }
+    for (const cards of groups.values()) {
+      const { organizationId: org, taskId } = cards[0]!;
+      // Most sweeps: one card, and no account of its app anywhere to answer it.
+      if (cards.length === 1 && !all.some(a => a.organizationId === org && a.status === 'active' && this.sameApp(cards[0]!, a))) continue;
+      const chain = await this.taskChain(taskId!);
+      const projectId = (await this.store.getTask(taskId!))?.projectId ?? '';
+      const accounts = all.filter(a => a.organizationId === org && a.status === 'active' && this.sameApp(cards[0]!, a) && this.canUse(a, chain, projectId))
+        .sort((a, b) => (b.connectedAt ?? b.updatedAt) - (a.connectedAt ?? a.updatedAt));
+      const answer = (card: ServiceConnection) => accounts.find(a => !card.reconnects || (a.connectedAt ?? a.updatedAt) > card.createdAt);
+      const cardOnly = cards.filter(card => this.onlyCard(card, all));
+      const answered = cardOnly.filter(card => answer(card));
+      const left = cardOnly.filter(card => !answer(card)).sort((a, b) => b.createdAt - a.createdAt);
+      if (answered.length) {
+        const own = accounts.find(a => a.taskId === taskId);
+        const by = own ?? answer(answered[0]!)!;
+        if (own) await this.fold(own, answered, 'active');
+        else {
+          // Told once, before the cards go: a delivery that fails is retried by
+          // the next sweep, and cards already told are not told again.
+          const at = by.connectedAt ?? by.updatedAt;
+          if (answered.some(c => (c.notifiedAt ?? 0) < at)) {
+            if (!await resume({ ...by, taskId, role: answered[0]!.role, notifiedAt: undefined })) continue;
+            for (const c of answered) await this.locked(c.id, async () => {
+              const current = await this.get(c.organizationId, c.id).catch(() => undefined);
+              if (current) { current.notifiedAt = Date.now(); (await this.save(current)); }
+            });
+          }
+          await this.fold(undefined, answered, 'active', by.id);
+        }
+      }
+      if (left.length > 1) {
+        const keep = left.find(c => OPEN.includes(c.status)) ?? left[0]!;
+        await this.fold(keep, left.filter(c => c !== keep), 'superseded', keep.id, left[0]!.why);
+      }
+    }
+  }
+  /** A card that is only a request: never an account someone else relies on
+   * (one that was connected, shared with projects, or granted to other tasks). */
+  private onlyCard(c: ServiceConnection, all: ServiceConnection[]) {
+    return !c.connectedAt && !(c.projectIds.length && !c.ownerProjectId) && !all.some(o => o.grantedConnectionId === c.id);
+  }
+  /**
+   * Cards that go: signed out at the provider (an unfinished sign-in may hold
+   * an account there) and forgotten, their asks settled. `into`, the task's
+   * record that stays, lists them; `connectionId` is what replaced them.
+   */
+  private async fold(into: ServiceConnection | undefined, gone: ServiceConnection[], status: 'active' | 'superseded',
+    connectionId = into?.id, why?: string) {
+    const folded: string[] = [];
+    for (const g of [...gone].sort((a, b) => a.createdAt - b.createdAt)) {
+      const went = await this.locked(g.id, async () => {
+        const c = await this.get(g.organizationId, g.id).catch(() => undefined);
+        if (!c || !CARD.includes(c.status) || !this.onlyCard(c, (await this.all()))) return false;
+        if (c.accountId) await this.signOut(c, c.accountId);
+        (await this.forget(c));
+        (await this.store.appendEvent({ taskId: c.taskId!, type: 'connection.resolved', ts: Date.now(),
+          payload: { requestId: c.id, connectionId, status } }));
+        return true;
+      }).catch(() => false);
+      if (went) folded.push(g.id, ...(g.supersedes ?? []));
+    }
+    if (!into || !folded.length) return;
+    await this.locked(into.id, async () => {
+      const c = await this.get(into.organizationId, into.id).catch(() => undefined);
+      if (!c) return;
+      c.supersedes = [...new Set([...(c.supersedes ?? []), ...folded])];
+      if (why !== undefined) c.why = why;
+      (await this.save(c));
+    });
+  }
+  private async reconcileEach(resume: (c: ServiceConnection) => Promise<boolean>) {
     for (const c of (await this.all())) {
       try {
         let current = c.status === 'connecting' ? await this.refresh(c.organizationId, c.id) : c;

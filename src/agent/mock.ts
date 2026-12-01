@@ -38,7 +38,8 @@ import { spawn } from 'node:child_process';
  *   @namedjob <name> :: <command>   the same, with a name
  *   @pause <minutes> [:: last]      the pause tool: a timed pause, or (`last`) also wait
  *                                   for the job this turn started last; `:: input [<urgency>]
- *                                   [-- <question>]` sets needs_input (combinable with `last`)
+ *                                   [-- <question>]` sets needs_input (combinable with `last`);
+ *                                   `@pause :: input …` (no minutes) asks until answered
  *   @subagents <n>                  report in-harness sub-agents (Task tool) still running:
  *                                   N this turn, then N-1, … draining by one each turn until
  *                                   0 — models sub-agents that settle over several turns
@@ -304,7 +305,7 @@ export class MockAdapter implements AgentAdapter {
           const urgency = words.find((word) => ['low', 'normal', 'high', 'critical'].includes(word));
           const asks = words.includes('input')
             ? { needs_input: true, ...(urgency ? { urgency } : {}), ...(question?.trim() ? { message: question.trim() } : {}) } : {};
-          outputs.push(await platformToolHandlers(input.world, ctx).pause!({ minutes: Number(minutes.trim()), ...(jobs ? { jobs } : {}), ...asks }));
+          outputs.push(await platformToolHandlers(input.world, ctx).pause!({ ...(minutes.trim() ? { minutes: Number(minutes.trim()) } : {}), ...(jobs ? { jobs } : {}), ...asks }));
           complete = false;
           break;
         }
@@ -383,12 +384,15 @@ export class MockAdapter implements AgentAdapter {
         case 'fail':
           throw providerErrorFromMessage('mock', rest || 'mock failure');
         case 'overflow': {
-          // @overflow [always] [images] — the resumed session (or, with always,
-          // every session) is refused as too large: tokens, or images in bytes.
-          const images = /\bimages\b/.test(rest);
-          if (input.session || /\balways\b/.test(rest)) throw providerErrorFromMessage('mock', images
+          // @overflow [always] [images|refused] — the resumed session (or, with
+          // always, every session) is refused: too large in tokens, or in image
+          // bytes, or (refused) for content the provider cannot read.
+          const refusal = /\bimages\b/.test(rest)
             ? 'Internal error: {"code":413,"message":"Downloaded image content cannot exceed 30MB","metadata":{"error_type":"payload_too_large"}}'
-            : 'prompt is too long: 1200000 tokens > 1000000 maximum');
+            : /\brefused\b/.test(rest)
+              ? 'Internal error: [Google] Request contains an invalid argument.'
+              : 'prompt is too long: 1200000 tokens > 1000000 maximum';
+          if (input.session || /\balways\b/.test(rest)) throw providerErrorFromMessage('mock', refusal);
           const told = input.messages.some((m) => m.text.includes('Your previous session ended'));
           outputs.push(told ? 'fresh session, told why' : 'fresh session');
           break;

@@ -26,25 +26,26 @@ function extractFn(name) {
 function browser() {
   const alerts = [];
   const timers = [];
+  const reloads = [];
   const state = { organizationId: 'org', organizations: [{ id: 'org' }], inbox: [], activity: [], tab: 'inbox' };
   let response = [];
   const ctx = vm.createContext({ automatic: (_name, run) => run(), requestsHeldUntil: 0, noteRowAskEvent: () => {}, rowAskEpoch: 0,
     document: { hidden: false }, resourceReviewCache: new Map(), resourceInventoryCache: new Map(), reviewArtifactUrls: new Map(),
     S: state, Map, Set, URGENCY_LEVELS: ['low', 'normal', 'high', 'critical'],
     location: { protocol: 'https:', host: 'example.test' },
-    WebSocket: function () {},
+    WebSocket: function () { this.close = () => {}; },
     api: async () => { if (response instanceof Error) throw response; return response; },
     announceInbox: (items) => alerts.push(...items),
     updateBell() {}, refreshForMeCounts() {}, bgRenderMain() {}, scheduleHomeRefresh() {}, readAsksOnScreen() {}, refreshListQuietly() {}, homeEventChangesList: () => false, patchTaskListFromEvent: () => false, patchSubTaskSummaryFromEvent: () => false,
     LIST_RELOAD_EVENTS: new Set(), setWsOnline() {}, checkConsoleRevision() {}, syncLiveWatch() {}, announceDesktopPush() {},
-    refreshTasks: async () => {},
-    setTimeout: (fn) => { timers.push(fn); return timers.length; },
+    refreshTasks: async () => {}, releaseHeldReads() {}, reloadShown: () => { reloads.push('page'); },
+    setTimeout: (fn) => { timers.push(fn); return timers.length; }, clearTimeout() {},
   });
   // Module-level state connectWs reads: reconnect backoff and the vault-approvals repaint hook.
-  vm.runInContext('let inboxRefreshTimer; let wsHadDropped = false; let wsRetryMs = 1500; let refreshVaultRequests = null;\n' +
-    ['urgencyRank', 'inboxArrivals', 'loadInbox', 'inboxState', 'inboxEventChanges', 'spaceOut', 'scheduleInboxReload', 'refreshTaskSoon', 'connectWs', 'addTaskEvent', 'stepKey', 'stepTurn', 'isCrossProjectList']
+  vm.runInContext('let inboxRefreshTimer; let wsHadDropped = false; let wsRetryMs = 1500; let refreshVaultRequests = null; let wsReplaying = false; const wsCursor = { seq: 0, notices: \'\' };\n' +
+    ['urgencyRank', 'inboxArrivals', 'loadInbox', 'inboxState', 'inboxEventChanges', 'spaceOut', 'scheduleInboxReload', 'refreshTaskSoon', 'connectWs', 'noteNoticeCursor', 'addTaskEvent', 'stepKey', 'stepTurn', 'isCrossProjectList']
       .map(extractFn).join('\n'), ctx);
-  return { ctx, state, alerts, timers, respond: (value) => { response = value; } };
+  return { ctx, state, alerts, timers, reloads, respond: (value) => { response = value; } };
 }
 const ask = (id, urgency = 'high') => ({ id, urgency, unread: true });
 const flush = () => new Promise((resolve) => setImmediate(resolve));
@@ -73,11 +74,17 @@ test('reconnection fetches missed asks; first load and organization switches sta
   await b.ctx.loadInbox();
   assert.equal(b.alerts.length, 0);
   b.ctx.connectWs();
+  b.state.ws.onmessage({ data: JSON.stringify({ type: 'hello', seq: 10, cursor: 'g:1' }) });
   b.state.ws.onclose();
   b.respond([ask('old'), ask('missed')]);
+  b.ctx.connectWs(); // the retry: the gateway sends what was missed, then hello
   b.state.ws.onopen();
+  b.state.ws.onmessage({ data: JSON.stringify({ type: 'task.escalated', taskId: 't', seq: 11, payload: {} }) });
+  b.state.ws.onmessage({ data: JSON.stringify({ type: 'hello', seq: 11, cursor: 'g:1' }) });
+  while (b.timers.length) b.timers.shift()();
   await flush();
   assert.equal(b.alerts[0].id, 'missed');
+  assert.deepEqual(b.reloads, [], 'what was missed came over the socket: nothing else is read');
   b.state.organizationId = 'other';
   b.respond([ask('old'), ask('missed')]);
   await b.ctx.loadInbox();

@@ -136,9 +136,12 @@ describe('prompt assembly derives from the declared role (not a hardcoded map)',
   it('tells every Do agent its own shell dies with the turn, and how to wait on long work (videos #1)', () => {
     const out = assemblePrompt({ profile: profile({ role: 'do' }), role: 'do', task, world, globalInstructions: GLOBAL_INSTRUCTIONS });
     expect(out).toContain('- start_job(command, cwd?, name?):');
-    expect(out).toContain('- pause(minutes, jobs?, needs_input?):');
-    expect(out).toContain('the task shows Needs input and notifies them');
-    expect(out).toContain('pause is for waiting, not for asking');
+    expect(out).toContain('- pause(minutes?, jobs?, needs_input?):');
+    // It is also how an agent asks: a turn that ends otherwise goes to Review (#1119).
+    expect(out).toContain('It is also how you ask: to get an answer, call pause with needs_input and no minutes');
+    expect(out).toContain('a turn that ends otherwise goes to Review');
+    expect(GLOBAL_INSTRUCTIONS).toContain('To get an answer, ask explicitly');
+    expect(`${out}\n${GLOBAL_INSTRUCTIONS}`).not.toMatch(/end your turn with (the|a) question/i);
     expect(out).toContain('- stop_job(jobs):');
     expect(out).toContain('Anything you run from your own shell stops when your turn ends.');
     // The default organization prompt carries the working practice.

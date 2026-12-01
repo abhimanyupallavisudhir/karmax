@@ -2455,17 +2455,18 @@ export interface SubTaskResponse {
 
 /** An agent's request to end its turn and be resumed later: when every listed
  * durable job has exited, when a message arrives, or after `minutes` —
- * whichever comes first. Without jobs it is a timed pause. */
+ * whichever comes first. Without jobs it is a timed pause. An ask
+ * (`needsInput`) without jobs may omit `minutes`: it waits until answered. */
 export interface AgentWait {
-  minutes: number;
+  minutes?: number;
   jobs?: string[];
   /** The names the agent gave those jobs (`start_job`'s `name`), for people. */
   jobNames?: string[];
   /** The agent is waiting on an answer, not just on time: the task parks as
    * Needs input and asks `audience` (default: the task's ordinary input route —
    * a sub-task's parent, a configured Responder, or its creator),
-   * and `minutes` becomes the deadline after which the agent carries on without
-   * it. `message` defaults to the turn's final response. */
+   * and `minutes`, when given, becomes the deadline after which the agent
+   * carries on without it. `message` defaults to the turn's final response. */
   needsInput?: { message?: string; audience?: HumanAudience; urgency?: Urgency };
 }
 

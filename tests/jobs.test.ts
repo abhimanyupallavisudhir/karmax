@@ -228,7 +228,8 @@ exec /bin/cat "$@"
         expect(TOOL_SCHEMAS.some((tool) => tool.name === name)).toBe(true);
         expect(SDK_CONTROL_TOOL_NAMES.has(name)).toBe(true);
       }
-      expect(TOOL_SCHEMAS.find((tool) => tool.name === 'pause')!.parameters.required).toEqual(['minutes']);
+      // An ask without jobs may omit minutes, to wait until answered (#1119); the handler checks the rest.
+      expect(TOOL_SCHEMAS.find((tool) => tool.name === 'pause')!.parameters.required).toBeUndefined();
     });
 
     it('start_job runs with the work environment and records the job for the turn', async () => {
@@ -241,7 +242,7 @@ exec /bin/cat "$@"
       expect((await jobStatuses(world, [id], { tailLines: 1 }))[0]!.tail).toBe('value');
     });
 
-    it('pause always has a time limit, and only waits for jobs that exist and still run', async () => {
+    it('pause has a time limit unless it is an ask, and only waits for jobs that exist and still run', async () => {
       const ctx = { started: [] as string[], waits: [] as AgentWait[] };
       const t = tools(ctx);
       expect(await t.pause!({})).toMatch(/^error: minutes must be between 1 and 10080/);
@@ -259,7 +260,7 @@ exec /bin/cat "$@"
 
       // indike.org#2: "End your turn now" alone made agents drop a question they were just asked.
       // #1134: and the reply written just before the pause is not to be restated after it.
-      expect(await t.pause!({ minutes: 10 })).toBe(`Pausing for 10 min. End your turn now; you will be resumed then, or sooner if a message arrives. ${REPLY_ONCE} It answers anything you were just asked, and alerts nobody: if it asks something, call pause again with needs_input: true; if someone must act on it, notify them.`);
+      expect(await t.pause!({ minutes: 10 })).toBe(`Pausing for 10 min. End your turn now; you will be resumed then, or sooner if a message arrives. ${REPLY_ONCE} It answers anything you were just asked, and alerts nobody: if it asks something, call pause again with needs_input: true (a question in prose alone is never answered); if someone must act on it, notify them.`);
       const running = await startJob(world, { command: 'sleep 30' });
       const waiting = await t.pause!({ minutes: 90, jobs: [running.id, done.id] });
       expect(waiting).toContain(`Waiting for ${running.id} (at most 90 min)`);
@@ -321,9 +322,12 @@ exec /bin/cat "$@"
         platformRequest: async (method: string, requestPath: string) => { requests.push(`${method} ${requestPath}`); return targets; },
         emit: () => {},
       } as any);
-      // pause waits on jobs and events; it is not how an agent asks for input it needs.
+      // pause is how an agent asks (#1119): a question in prose alone goes to Review.
       const pause = TOOL_SCHEMAS.find((tool) => tool.name === 'pause')!;
-      expect(pause.description).toContain('It is not for asking: if you need an answer to continue, end your turn with the question (or call escalate_to_human for what only a person can give).');
+      expect(pause.description).toContain('To ask a question and wait for the answer, set needs_input');
+      expect(pause.description).toContain('a question asked only in prose is never answered');
+      expect(pause.description).not.toContain('end your turn with the question');
+      expect((pause.parameters as any).required).toBeUndefined();
       // An ask interrupts a person: never for a progress report.
       expect((pause.parameters as any).properties.needs_input.description).toContain('Never to report progress');
       expect(TOOL_SCHEMAS.find((tool) => tool.name === 'notify')!.description)
@@ -351,9 +355,17 @@ exec /bin/cat "$@"
       expect(asked).toContain('after 120 min to carry on without it');
       // With no question, the reply is the question.
       expect(await t.pause!({ minutes: 30, needs_input: true })).toContain('End your turn now: your reply is the question;');
+      // Without minutes, an ask waits until it is answered (#1119); anything else still needs them.
+      const untimed = await t.pause!({ needs_input: true, message: 'Which region?' });
+      expect(untimed).toContain('you will be resumed with their answer.');
+      expect(untimed).toContain(REPLY_ONCE);
+      expect(untimed).not.toContain('carry on without it');
+      expect(await t.pause!({ needs_input: false })).toMatch(/^error: minutes must be between 1 and 10080$/);
+      expect(await t.pause!({ needs_input: true, minutes: 0 })).toMatch(/an ask without jobs may omit it/);
       expect(ctx.waits).toEqual([
         { minutes: 120, needsInput: { message: 'Which region should the bucket live in?', audience: ['user:ana', '@team:ops'], urgency: 'high' } },
         { minutes: 30, needsInput: {} },
+        { needsInput: { message: 'Which region?' } },
       ]);
       expect(requests).toEqual(['GET /api/agent/escalation-targets', 'GET /api/agent/escalation-targets']);
     });

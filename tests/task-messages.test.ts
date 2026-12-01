@@ -143,7 +143,7 @@ describe('task messages, mentions, notify and escalation (real Temporal + git, m
 
   it('escalating a request the task waits on redirects it, without replacing the run', async () => {
     const p = await project('messages-escalate');
-    const task = await h.api.createTask(human, { projectId: p.id, workflow: 'software-dev', prompt: 'Which colour?\n@incomplete' });
+    const task = await h.api.createTask(human, { projectId: p.id, workflow: 'software-dev', prompt: 'Which colour?\n@pause :: input' });
     const handle = h.client.workflow.getHandle(task.id);
     await expect.poll(async () => (await view(handle)).waitingFor?.kind, { timeout: 20_000 }).toBe('human');
     const runId = (await handle.describe()).runId;

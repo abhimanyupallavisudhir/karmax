@@ -23,7 +23,7 @@ function page(state = {}) {
     taskRecord: (id) => (state.records || {})[id],
     setTimeout: (run) => { timers.push(run); return timers.length; },
   });
-  vm.runInContext(`let structureReload = null;\n${['applyChangeNotice', 'changeTouchesOpenTask', 'scheduleStructureReload', 'isCrossProjectList'].map(fn).join('\n')}`, ctx);
+  vm.runInContext(`let structureReload = null;\n${['applyChangeNotice', 'readPreferences', 'changeTouchesOpenTask', 'scheduleStructureReload', 'isCrossProjectList'].map(fn).join('\n')}`, ctx);
   return { ctx, calls, timers, notice: (notice) => { calls.length = 0; ctx.applyChangeNotice({ type: 'changed', area: 'task', organizationId: 'o', ...notice }); return calls.map((call) => call.join(' ')); } };
 }
 
@@ -81,47 +81,71 @@ test('a write to the project or organization itself re-reads the sidebar and the
   assert.deepEqual(home.calls.map((call) => call.join(' ')), ['projects', 'rail', 'org views', 'render']);
 });
 
-test('the socket hands notices over, drops them while hidden like events, and names this tab', () => {
+test('the socket hands notices over, shown or not, names this tab, and resumes where it stopped', () => {
   const notices = [];
   const urls = [];
   const document = { hidden: false };
-  const ctx = vm.createContext({ automatic: (_name, run) => run(), requestsHeldUntil: 0, noteRowAskEvent: () => {}, rowAskEpoch: 0, S: { clientId: 'tab_abcdefgh', projectId: 'p', tab: 'tasks', tasks: [], taskEvents: [], activity: [], meta: {} },
-    location: { protocol: 'https:', host: 'example.test' }, WebSocket: function (url) { urls.push(url); }, document,
-    applyChangeNotice: (notice) => notices.push(notice), noteOfflineFilesChange: () => {}, patchTaskListFromEvent: () => { throw new Error('a notice is not an event'); } });
-  vm.runInContext(`${fn('connectWs')}\n${fn('isCrossProjectList')}\n${fn('inboxEventChanges')}`, ctx);
+  let reloads = 0;
+  const ctx = vm.createContext({ automatic: (_name, run) => run(), requestsHeldUntil: 0, noteRowAskEvent: () => {}, rowAskEpoch: 0, S: { clientId: 'tab_abcdefgh', projectId: 'p', selected: 't9', tab: 'tasks', tasks: [], taskEvents: [], activity: [], meta: {} },
+    location: { protocol: 'https:', host: 'example.test' }, WebSocket: function (url) { urls.push(url); this.close = () => {}; }, document, URLSearchParams,
+    applyChangeNotice: (notice) => notices.push(notice), noteOfflineFilesChange: () => {}, reloadShown: () => reloads++,
+    patchTaskListFromEvent: () => { throw new Error('a notice is not an event'); } });
+  vm.runInContext(`let wsHadDropped = false; let wsReplaying = false; const wsCursor = { seq: 0, notices: '' }; const releaseHeldReads = () => {};\n${fn('noteNoticeCursor')}\n${fn('connectWs')}\n${fn('isCrossProjectList')}\n${fn('inboxEventChanges')}`, ctx);
   ctx.connectWs();
   assert.deepEqual(urls, ['wss://example.test/ws?client=tab_abcdefgh']);
-  ctx.S.ws.onmessage({ data: JSON.stringify({ type: 'changed', area: 'task', taskId: 't' }) });
+  const hear = (message) => ctx.S.ws.onmessage({ data: JSON.stringify(message) });
+  hear({ type: 'hello', seq: 40, cursor: 'g1:7' });
+  assert.equal(reloads, 0, 'a first connection: the page reads what it shows itself');
+  hear({ type: 'changed', area: 'task', taskId: 't', cursor: 'g1:8' });
   assert.equal(notices.length, 1);
   document.hidden = true;
-  ctx.S.ws.onmessage({ data: JSON.stringify({ type: 'changed', area: 'task', taskId: 't' }) });
-  assert.equal(notices.length, 1);
-  assert.equal(ctx.S.liveUpdatesStale, true, 'coming back reads again');
+  hear({ type: 'changed', area: 'task', taskId: 't', cursor: 'g1:9' });
+  assert.equal(notices.length, 2, 'applied out of sight too: the reads it asks for wait (automatic)');
   assert.match(fn('fetchApi'), /'x-tavya-client': S\.clientId/, 'requests carry the tab, so it is not told of its own writes');
+  // The socket drops: the next one says where this page stopped, and what it shows.
+  vm.runInContext('wsHadDropped = true', ctx);
+  ctx.connectWs();
+  assert.equal(urls.at(-1), 'wss://example.test/ws?client=tab_abcdefgh&after=40&notices=g1%3A9&project=p&task=t9');
+  assert.equal(vm.runInContext('wsReplaying', ctx), true, 'what the missed messages ask to read waits for the end of the burst');
+  hear({ type: 'hello', seq: 52, cursor: 'g1:12' });
+  assert.equal(vm.runInContext('wsReplaying', ctx), false);
+  assert.equal(reloads, 0, 'what it missed came over the socket');
+  hear({ type: 'hello', seq: 52, cursor: 'g2:0', resync: true });
+  assert.equal(reloads, 1, 'the gateway could not tell: read the page again');
 });
 
-test('coming back to the page reads again after a long absence, even when nothing was heard', () => {
+test('a page whose socket dropped before it had a cursor reads again', () => {
+  const urls = [];
+  let reloads = 0;
+  const ctx = vm.createContext({ S: { clientId: 'tab_abcdefgh', meta: {} }, location: { protocol: 'https:', host: 'example.test' }, URLSearchParams,
+    WebSocket: function (url) { urls.push(url); }, document: { hidden: false }, reloadShown: () => reloads++ });
+  vm.runInContext(`let wsHadDropped = true; let wsReplaying = false; const wsCursor = { seq: 0, notices: '' }; const releaseHeldReads = () => {};\n${fn('noteNoticeCursor')}\n${fn('connectWs')}`, ctx);
+  ctx.connectWs();
+  assert.deepEqual(urls, ['wss://example.test/ws?client=tab_abcdefgh']);
+  ctx.S.ws.onmessage({ data: JSON.stringify({ type: 'hello', seq: 3, cursor: 'g1:0' }) });
+  assert.equal(reloads, 1);
+});
+
+test('coming back reads what waited and has the socket prove itself; it reads the page again only when told', () => {
   let now = 1_000_000;
   const calls = [];
   const timers = [];
   const document = { hidden: false };
-  const ctx = vm.createContext({ automatic: (_name, run) => run(), requestsHeldUntil: 0, noteRowAskEvent: () => {}, rowAskEpoch: 0, S: { selected: null, tab: 'home', liveUpdatesStale: false, onboarding: null }, document,
-    Date: { now: () => now }, api: { defaults: new Map() }, resourceReviewCache: new Map(), resourceInventoryCache: new Map(),
-    checkWsLiveness: (force) => calls.push(`ping ${force}`), reconnectWs: () => calls.push('reconnect'),
-    loadInbox: async () => { calls.push('inbox'); }, scheduleHomeRefresh: () => calls.push('home'), refreshTasks: () => calls.push('list'),
-    readAsksOnScreen: () => calls.push('read'), checkConsoleRevision: () => {}, isCrossProjectList: () => true,
+  const ctx = vm.createContext({ S: { user: { id: 'u' }, selected: null, tab: 'home', onboarding: null }, document,
+    Date: { now: () => now },
+    checkWsLiveness: (force) => calls.push(`ping ${force}`), reconnectWs: () => calls.push('reconnect'), releaseHeldReads: () => calls.push('held reads'),
+    flushBgRender: () => {}, updateLiveBubble: () => {}, readAsksOnScreen: () => calls.push('read'),
     setTimeout: (run, ms) => { timers.push([run, ms]); } });
-  vm.runInContext(`const AWAY_REFRESH_MS = 15_000; const RESUME_PONG_WAIT_MS = 3_000; let hiddenSince = 0; let wsPingSentAt = 0;\n${fn('resumeVisibleUpdates')}`, ctx);
-  const away = (ms) => { document.hidden = true; ctx.resumeVisibleUpdates(); now += ms; document.hidden = false; calls.length = 0; ctx.resumeVisibleUpdates(); return [...calls]; };
-  assert.deepEqual(away(2_000), ['ping true', 'read'], 'a glance away re-reads nothing');
-  // A phone froze the page: no message arrived to mark it stale, and the socket may be dead.
-  assert.deepEqual(away(60_000), ['ping true', 'inbox', 'home']);
-  assert.equal(timers.at(-1)[1], 3_000, 'and the socket has three seconds to answer, not the next liveness tick');
+  vm.runInContext(`const AWAY_REFRESH_MS = 15_000; const RESUME_PONG_WAIT_MS = 3_000; let hiddenSince = 0; let wsPingSentAt = 0;\n${fn('resumeVisibleUpdates')}\n${fn('catchUp')}`, ctx);
+  const away = (ms) => { document.hidden = true; ctx.resumeVisibleUpdates(); now += ms; document.hidden = false; calls.length = 0; timers.length = 0; ctx.resumeVisibleUpdates(); return [...calls]; };
+  assert.deepEqual(away(2_000), ['ping true', 'held reads', 'read'], 'a glance away: only what waited');
+  assert.equal(timers.length, 0);
+  // A phone froze the page: the socket may be dead without a close.
+  assert.deepEqual(away(60_000), ['ping true', 'held reads', 'read'], 'no reading the whole page again');
+  assert.equal(timers.at(-1)[1], 3_000, 'the socket has three seconds to answer, not the next liveness tick');
   vm.runInContext('wsPingSentAt = 1', ctx);
   timers.at(-1)[0]();
-  assert.equal(calls.at(-1), 'reconnect');
-  ctx.S.liveUpdatesStale = true;
-  assert.deepEqual(away(1_000), ['ping true', 'inbox', 'home'], 'something was dropped while hidden');
+  assert.equal(calls.at(-1), 'reconnect', 'a dead socket reconnects and is sent what it missed');
 });
 
 test('the inbox changing re-reads the list on screen, and reads what arrived about the open task first', async () => {
