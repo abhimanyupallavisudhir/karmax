@@ -23,6 +23,7 @@ import type { AgentProfile, Provider } from '../domain/types.js';
 import { platformMcpSpec, scrubbedEnv } from '../autonomy/config-homes.js';
 import {
   acpHomeArgs,
+  acpHomeEnv,
   apiKeyEnv,
   credentialAliases,
   credentialProvider,
@@ -33,6 +34,7 @@ import {
 } from './provider-registry.js';
 import { karmaxHome } from '../config/paths.js';
 import { ensureAntigravityCli, localProviderCli } from './provider-cli.js';
+import { markOpenCodeDependencies } from './opencode-dependencies.js';
 import { ensureKimiLoginFresh, staleKimiTokens } from './kimi-logins.js';
 import { fileSessions, harnessTools } from './acp-harnesses.js';
 import { PLATFORM_MCP_TOOLS_ENV } from '../mcp/tool-filter.js';
@@ -629,6 +631,8 @@ export class AcpAdapter implements AgentAdapter {
       if (home) spec.args.push(...acpHomeArgs(this.provider, home));
       if (!remote && this.provider === 'antigravity' && !process.env.KARMAX_ANTIGRAVITY_CMD) spec.command = await ensureAntigravityCli();
       if (this.provider === 'opencode') {
+        // A sandbox's home is marked with the turn's files (prepareRemoteAcpTurn).
+        if (!remote && home) markOpenCodeDependencies(acpHomeEnv('opencode', home).OPENCODE_CONFIG_DIR);
         const plugins = [...(remoteTurn ? remoteTurn.plugins : [OPENCODE_ATTACHMENTS_PLUGIN.href]), ...(workPlugin ? [workPlugin] : [])];
         const config = JSON.parse(spec.env.OPENCODE_CONFIG_CONTENT!);
         config.plugin = [...(config.plugin ?? []), ...plugins];
