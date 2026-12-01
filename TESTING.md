@@ -167,6 +167,14 @@ environment's branch rule is the control.
 | `move` | `LIVE_E2B_API_KEY` and `LIVE_HETZNER_API_TOKEN` (both: the e2b and vm suites' own keys) | `computer-move-live` (an E2B world checkpointed and restored on a 100 GB Hetzner volume through `restoreWhereTaskRuns`, and the fallback to E2B when Hetzner refuses; ~4 min, deletes everything) |
 | `github` | `LIVE_GITHUB_TOKEN`: a fine-grained token for the private `karmax-e2e-tests` repository only (Contents, Issues and Pull requests read and write; Commit statuses read). Clones and pushes go over HTTPS with it. | `github-live` |
 
+`tests/effort-live.test.ts` is run by hand (no suite in `live.yml`): OpenCode,
+Claude Code and Codex each answer one hard question at low and at high effort,
+through a recording proxy, and the vendor's thinking tokens must grow with the
+effort that was sent. Run it after bumping a harness or when an effort looks
+ignored, with `OPENROUTER_KEY`, `ANTHROPIC_API_KEY` and/or `OPENAI_API_KEY`. One
+run of everything costs about $1.20, nearly all of it Gemini 4 Neon, and takes
+about 10 minutes.
+
 The Daytona snapshot build keeps its own switch (`KARMAX_DAYTONA_LIVE_BUILD`)
 and does not run there. The `e2b` and `daytona` suites together use about ten
 minutes of sandbox time (2026-09-29); the model suites send a few small requests.
