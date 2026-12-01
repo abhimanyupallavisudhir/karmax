@@ -1106,8 +1106,11 @@ export class Gateway {
     // push device) arrives while this still reads who the socket is: held
     // until the handler below listens, or it would be dropped (CI #3338).
     const early: import('ws').RawData[] = [];
-    const hold = (data: import('ws').RawData) => { if (early.length < EARLY_SOCKET_MESSAGES) early.push(data); };
-    ws.on('message', hold);
+    let handle: ((data: import('ws').RawData) => Promise<void>) | undefined;
+    ws.on('message', (data: import('ws').RawData) => {
+      if (handle) void handle(data);
+      else if (early.length < EARLY_SOCKET_MESSAGES) early.push(data);
+    });
 
     const url = new URL(req.url ?? '/', 'http://localhost');
     const auth = await this.socketAuth(req, url);
@@ -1148,7 +1151,7 @@ export class Gateway {
     }, EVENT_SOCKET_PING_MS);
     pinger.unref?.();
     lifetime.add(() => clearInterval(pinger));
-    const onMessage = async (data: import('ws').RawData) => {
+    handle = async (data: import('ws').RawData) => {
       if (data.toString().length > 1024) return;
       try {
         const message = JSON.parse(data.toString());
@@ -1180,9 +1183,7 @@ export class Gateway {
         (await delivery.acknowledge(message));
       } catch { /* invalid observation */ }
     };
-    ws.off('message', hold);
-    ws.on('message', onMessage);
-    for (const data of early.splice(0)) void onMessage(data);
+    for (const data of early.splice(0)) void handle(data);
     const watched = (ev: KarmaxEvent, projectId?: string) => !watch || ev.taskId === watch.taskId
       || (projectId === watch.projectId ? !WATCHED_TASK_EVENTS.has(ev.type) : !TASK_DETAIL_EVENTS.has(ev.type));
     // Decide visibility once and reuse it (LT-15): a streaming agent publishes
