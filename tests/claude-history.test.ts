@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import fs from 'node:fs';
+import { constants as bufferConstants } from 'node:buffer';
 import os from 'node:os';
 import path from 'node:path';
 import { recoverClaudeToolInputs } from '../src/agent/claude-history.js';
@@ -84,5 +85,104 @@ describe('Claude imported tool history', () => {
       exec: async () => ({ code: 0 }), readFileBuffer: async () => { throw new Error('remote transport failed'); } };
     await expect(recoverClaudeToolInputs({ session: '11111111-1111-4111-8111-111111111111',
       configHome: '/tmp/unused-claude-recovery-home', world })).rejects.toThrow('remote transport failed');
+  });
+  // tavya-error 41e73baa5a24ad6f (pramana, 2026-12-01): a Do agent's history in
+  // its Hetzner VM passed 512 MiB, every resume decoded it as one string, and
+  // "Cannot create a string longer than 0x1fffffe8 characters" failed each turn.
+  describe('a history larger than the longest string', () => {
+    const session = '22222222-2222-4222-8222-222222222222';
+    const root = '/tmp/world';
+    const line = (input: unknown, text = 'x'.repeat(4000)) => JSON.stringify({ type: 'assistant', sessionId: session,
+      message: { role: 'assistant', content: [{ type: 'text', text }, { type: 'tool_use', id: 'toolu_1', name: 'Bash', input }] } }) + '\n';
+    /** A remote world whose transcript is `base` repeated past `size`, then `tail`;
+     * produced a chunk at a time, as an SSH or E2B read gives it. */
+    const hugeWorld = (unit: Buffer, size: number, tail: Buffer) => {
+      const repeats = unit.length ? Math.ceil(size / unit.length) : 0;
+      const total = () => repeats * unit.length + tail.length;
+      const reads: Array<{ start: number; end: number } | undefined> = [];
+      const world: any = {
+        handle: { root, version: 2, sealedProviderRef: 'test' },
+        exec: vi.fn(async () => ({ code: 0, stdout: '', stderr: '' })),
+        fileSize: vi.fn(async () => total()),
+        readFileBuffer: vi.fn(async () => Buffer.concat([...Array.from({ length: repeats }, () => unit), tail])),
+        readFileStream: vi.fn((_file: string, range?: { start: number; end: number }) => {
+          reads.push(range);
+          return (async function* () {
+            const start = range?.start ?? 0;
+            const end = range?.end ?? total() - 1;
+            let offset = 0;
+            for (let index = 0; index <= repeats && offset <= end; index++) {
+              const chunk = index < repeats ? unit : tail;
+              const from = Math.max(start - offset, 0);
+              const to = Math.min(end - offset + 1, chunk.length);
+              if (to > from) yield chunk.subarray(from, to);
+              offset += chunk.length;
+            }
+          })();
+        }),
+      };
+      return { world, reads, total };
+    };
+    const unit = Buffer.from(Array.from({ length: 256 }, () => line({ command: 'pwd' })).join(''));
+
+    it('scans it a line at a time, and later only what was appended', async () => {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-huge-'));
+      try {
+        const size = bufferConstants.MAX_STRING_LENGTH + 1024 * 1024;
+        let { world, reads, total } = hugeWorld(unit, size, Buffer.alloc(0));
+        expect(total()).toBeGreaterThan(bufferConstants.MAX_STRING_LENGTH);
+        expect(await recoverClaudeToolInputs({ session, configHome: home, world })).toBeUndefined();
+        expect(world.readFileBuffer).not.toHaveBeenCalled();
+        expect(reads).toEqual([{ start: 0, end: total() - 1 }]);
+        const scanned = total();
+        // The next turn appended a broken record (as only an import could write):
+        // it is the only part read again, and it is repaired.
+        ({ world, reads, total } = hugeWorld(unit, size, Buffer.from(line('raw input', 'appended'))));
+        const before = reads.length;
+        world.readFileStream.mockImplementationOnce((file: string, range: any) => {
+          reads.push(range);
+          return (async function* () { yield Buffer.from('\n' + line('raw input', 'appended')); })();
+        });
+        // Only the tail is scanned; repairing then needs the whole copy, which
+        // is too large for this test to write, so stop it at the first read.
+        world.readFileStream.mockImplementationOnce(() => { throw new Error('whole copy read for repair'); });
+        await expect(recoverClaudeToolInputs({ session, configHome: home, world })).rejects.toThrow('whole copy read for repair');
+        expect(reads.slice(before, before + 1)).toEqual([{ start: scanned - 1, end: total() - 1 }]);
+      } finally { fs.rmSync(home, { recursive: true, force: true }); }
+    }, 120_000);
+
+    it.each([
+      ['a stream', true],
+      ['a whole read', false],
+    ])('repairs a broken tool input read through %s', async (_name, streamed) => {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-stream-'));
+      try {
+        const broken = Buffer.from(line({ command: 'ls' }) + line('raw input', 'é'.repeat(70_000)) + line(undefined).trimEnd());
+        const { world } = hugeWorld(Buffer.alloc(0), 0, broken);
+        if (!streamed) { delete world.readFileStream; delete world.fileSize; world.readFileBuffer = vi.fn(async () => broken); }
+        const repaired = await recoverClaudeToolInputs({ session, configHome: home, world });
+        expect(repaired).toBeTruthy();
+        const text = fs.readFileSync(path.join(home, 'projects', claudeCwdSlug(root), `${repaired}.jsonl`), 'utf8');
+        expect(text.endsWith('\n')).toBe(false);
+        const rs = text.split('\n').map(l => JSON.parse(l));
+        expect(rs.map(r => r.sessionId)).toEqual([repaired, repaired, repaired]);
+        expect(rs.map(r => call([r]).input)).toEqual([{ command: 'ls' }, { input: 'raw input' }, {}]);
+        expect(rs[1].message.content[0].text).toBe('é'.repeat(70_000));
+      } finally { fs.rmSync(home, { recursive: true, force: true }); }
+    });
+
+    it('scans again from the start when the remembered offset no longer ends a line', async () => {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-marker-'));
+      try {
+        const clean = Buffer.from(line({ command: 'ls' }));
+        expect(await recoverClaudeToolInputs({ session, configHome: home, world: hugeWorld(Buffer.alloc(0), 0, clean).world })).toBeUndefined();
+        const marker = path.join(home, '.karmax-history-checked', `${session}.json`);
+        expect(JSON.parse(fs.readFileSync(marker, 'utf8'))).toEqual({ bytes: clean.length });
+        expect(fs.statSync(marker).mode & 0o077).toBe(0);
+        // Another copy of the same length or longer, whose lines fall elsewhere.
+        const other = Buffer.from(line('raw input', 'y') + line({ command: 'ls' }));
+        expect(await recoverClaudeToolInputs({ session, configHome: home, world: hugeWorld(Buffer.alloc(0), 0, other).world })).toBeTruthy();
+      } finally { fs.rmSync(home, { recursive: true, force: true }); }
+    });
   });
 });
