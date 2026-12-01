@@ -254,7 +254,8 @@ it('jumps to a bookmark at the start of a 20,000-step conversation with one read
 
   await step('a gap fills a page at a time, only when asked, and the reader keeps their place', async () => {
     const later = page.locator('#ck-thread .conv-gap').first().getByRole('button', { name: 'Show 200 later' });
-    await later.scrollIntoViewIfNeeded();
+    await later.evaluate((el: any) => el.scrollIntoView({ block: 'center' }));
+    if (shots) await page.screenshot({ path: path.join(shots, 'gap.png') });
     const before = await later.evaluate((el: any) => el.getBoundingClientRect().top);
     await later.click();
     await row('m102').waitFor();
