@@ -4210,6 +4210,11 @@ html[data-theme="dark"] .github-signin-btn:active,
 .tf-avatar-roles input { width: auto; margin: 0; padding: 0; }
 .tf-avatar-forks { grid-column: 1 / -1; display: inline-flex; align-items: center; gap: 6px; width: max-content; font-size: var(--fs-12); font-weight: 600; color: var(--ink-2); cursor: pointer; }
 .tf-avatar-forks input { width: auto; margin: 0; padding: 0; }
+.tf-judge { display: contents; }
+.tf-judge-can { font-size: var(--fs-12); color: var(--ink); }
+.tf-judge-duties { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: var(--fs-12); color: var(--ink-2); }
+.tf-judge-duties label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+.tf-judge-duties input { width: auto; margin: 0; padding: 0; }
 .avatar-chip { color: var(--accent); }
 /* Permanent co-ordinator (wiki features/coordinator): the form's last row,
    shaped like the Avatār's; its interval sits on the same line. */

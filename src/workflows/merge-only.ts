@@ -1,4 +1,5 @@
 import { createTaskWorld } from './world-setup.js';
+import { routeAgentSpec } from './route-agent.js';
 import { publishTaskView } from './view-publication.js';
 import {
   proxyActivities,
@@ -282,7 +283,8 @@ async function mergeOnlyImpl(
       // The layer's own agent spec drives this turn (each agent layer can run a
       // different reviewer); a spec-less layer falls back to the confirm profile.
       const { kind: _kind, prompt: _prompt, ...layerSpec } = layer;
-      const task = layerSpec.provider ? { ...input, agents: { ...(input.agents ?? {}), confirm: { ...layerSpec, provider: layerSpec.provider } } } : input;
+      const confirmSpec = routeAgentSpec(layerSpec);
+      const task = confirmSpec ? { ...input, agents: { ...(input.agents ?? {}), confirm: confirmSpec } } : input;
       // Fresh turn each Review so the reviewer judges the current branch; a mid-turn
       // retry still resumes via runAgentTurn heartbeat details. The review request
       // (task prompt + what's under review, template user-editable via the confirmer
