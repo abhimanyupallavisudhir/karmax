@@ -296,7 +296,7 @@ eval(extractFn('waitTitle'));
 eval(extractFn('conversationWaitNotice'));
 eval(extractFn('contentKey'));
 eval(extractFn('conversationFullscreenButton'));
-for (const fn of ['hasMessageForm', 'agentEntryText', 'personMessageText', 'messageFormsIn', 'formSubject', 'answersForm', 'messageFormStates', 'conversationEntryKey', 'conversationFoldHtml', 'loadForkHistory', 'loadEarlierTurns', 'inheritedConversationHtml', 'conversationSearchKey', 'conversationSearchOpen', 'conversationSearchBar', 'pendingMessagesHtml', 'followupPlaceholder', 'earlierMessagesHtml', 'loadingEarlierMessages', 'conversationPane']) eval(extractFn(fn));
+for (const fn of ['transcriptMessagesOf', 'heldRuns', 'conversationGaps', 'loadRunTurns', 'uncoveredSpans', 'readingTranscript', 'hasMessageForm', 'agentEntryText', 'personMessageText', 'messageFormsIn', 'formSubject', 'answersForm', 'messageFormStates', 'conversationEntryKey', 'conversationFoldHtml', 'loadForkHistory', 'loadEarlierTurns', 'inheritedConversationHtml', 'conversationSearchKey', 'conversationSearchOpen', 'conversationSearchBar', 'pendingMessagesHtml', 'followupPlaceholder', 'earlierMessagesHtml', 'loadingEarlierMessages', 'conversationPane']) eval(extractFn(fn));
 global.narrowViewport = () => false;
 global.fmtKeys = (keys) => keys;
 global.micButtonHtml = () => '';
@@ -525,6 +525,51 @@ ok(conversationPane({ ...revisionView, status: 'active', waitingFor: undefined }
   ok(!pendingMessagesHtml({ ...revisionView, pendingMessages: [kept] }, { role: 'do' }, [{ type: 'message', message: kept.message }], true),
     'once delivered it shows only as said');
   global.messageCopyButton = stubbedCopy;
+}
+
+// Runs and gaps (wiki features/bookmarks): a page holds runs of messages, read
+// around one far back, with the messages between them unread until asked for.
+for (const fn of ['mergeRuns', 'runsWindow']) eval(extractFn(fn));
+{
+  const m = (i) => ({ id: `m${i}`, role: i % 2 ? 'agent' : 'user', text: `Message ${i}`, ts: 1_710_000_000_000 + i * 60_000 });
+  const range = (from, to) => Array.from({ length: to - from }, (_, k) => m(from + k));
+  const tail = { from: 900, messages: range(900, 1000) };
+  const around = { from: 100, messages: range(100, 301) };
+  const runs = mergeRuns([tail], around);
+  ok(JSON.stringify(runs.map((r) => [r.from, r.messages.length])) === '[[100,201],[900,100]]', 'a window read far back is a run of its own');
+  // Touching or overlapping runs become one; what was just read wins.
+  const fresh = { ...m(300), text: 'edited' };
+  const joined = mergeRuns(runs, { from: 300, messages: [fresh, ...range(301, 900)] });
+  ok(joined.length === 1 && joined[0].from === 100 && joined[0].messages.length === 900, 'filling a gap whole joins the runs');
+  ok(joined[0].messages[200].text === 'edited', 'what was just read replaces what was held');
+  const win = runsWindow(runs, 1000);
+  ok(JSON.stringify(win.at) === '{"from":100,"total":1000,"runs":[{"from":100,"to":301},{"from":900,"to":1000}]}', 'the window says where each run is');
+  ok(JSON.stringify(runsWindow([tail], 1000).at) === '{"from":900,"total":1000}', 'one run is from and total, as before');
+
+  // The view as a page holds it; its gap, and what conversationEntries draws for it.
+  const view = { taskId: 'long', messages: win.messages, conversationWindow: { roles: { do: win.at } } };
+  ok(JSON.stringify(heldRuns(view, 'do').map((r) => [r.from, r.messages[0].id])) === '[[100,"m100"],[900,"m900"]]', 'the runs read back from the view');
+  const gaps = conversationGaps(view, 'do');
+  ok(gaps.length === 1 && gaps[0].from === 301 && gaps[0].to === 900 && gaps[0].afterTs === m(300).ts && gaps[0].beforeTs === m(900).ts, 'a gap names its messages and the times either side');
+  const step = (id, ts) => ({ type: 'agent.activity', seq: ts, ts, payload: { role: 'do', turnId: id, attempt: 1, id: 's', kind: 'command', title: `work ${id}`, phase: 'completed' } });
+  const gapped = conversationEntries({ role: 'do', from: 100, gaps, messages: win.messages },
+    [step('in-run', m(150).ts + 1), step('in-gap', m(500).ts), step('in-tail', m(950).ts + 1)], null);
+  ok(gapped.filter((e) => e.type === 'gap').length === 1, 'the gap has one row');
+  ok(!gapped.some((e) => e.activity?.title === 'work in-gap'), 'work in a gap waits with its messages');
+  ok(gapped.some((e) => e.activity?.title === 'work in-run') && gapped.some((e) => e.activity?.title === 'work in-tail'), 'work in the runs shows');
+  const at = gapped.findIndex((e) => e.type === 'gap');
+  ok(gapped[at - 1]?.message?.id === 'm300' && gapped[at + 1]?.message?.id === 'm900', 'the gap stands between the runs');
+  global.EARLIER_MESSAGES_PAGE = 200;
+  global.fillingConversationGap = () => false;
+  const gapHtml = renderConversationEntry(gapped[at], { taskId: 'long' });
+  ok(/Show 200 later.*599 messages.*Show 200 earlier/.test(gapHtml) && gapHtml.includes('data-gap-at="301"'), 'its row reads a page from either side');
+  ok(/Show 5 messages/.test(renderConversationEntry({ ...gapped[at], gap: { ...gaps[0], to: 306 } }, { taskId: 'long' })), 'a small gap reads whole');
+  // Never folded into work, nor work folded across it.
+  const outline = conversationOutline(gapped, {});
+  ok(outline.some((item) => !item.fold && item.entry.type === 'gap'), 'the gap stays in view');
+  ok(!outline.some((item) => item.fold && item.entries.some((e) => e.message?.id === 'm300') && item.entries.some((e) => e.message?.id === 'm900')), 'no fold spans a gap');
+  ok(JSON.stringify(uncoveredSpans(10, 100, [[0, 20], [50, 60], [90, Infinity]])) === '[[21,50],[61,90]]', 'turns are read only for the time not read yet');
+  ok(JSON.stringify(uncoveredSpans(5, 5, [])) === '[[5,5]]', 'a run of one message reads its moment');
 }
 
 endedGrantsChecked.then(() => {

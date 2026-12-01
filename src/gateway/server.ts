@@ -64,7 +64,7 @@ import { TokenAuthority, type ScopedToken } from '../platform/tokens.js';
 import { resolveAuthorizationSummary } from '../platform/authorization-summary.js';
 import { participantAuthorization } from '../platform/agent-authority.js';
 import { compactTaskView, platformRequestPathError } from '../platform/platform-request.js';
-import { CONVERSATION_WINDOW_MAX, conversationSlice, conversationWindowSize, windowedConversation } from '../platform/conversation-window.js';
+import { CONVERSATION_WINDOW_MAX, conversationAfter, conversationAround, conversationSlice, conversationWindowSize, windowedConversation } from '../platform/conversation-window.js';
 import { ContributionRegistry } from '../contrib/registry.js';
 import { Overlays } from '../store/overlays.js';
 import { manifest } from '../contrib/manifests.js';
@@ -6710,16 +6710,26 @@ export class Gateway {
         if (size === null) return this.json(res, 400, { error: `messages must be a whole number from 1 to ${CONVERSATION_WINDOW_MAX}` });
         return this.json(res, 200, size ? windowedConversation(numbered, size, url.searchParams.get('known') ?? undefined) : numbered);
       }
-      // Earlier messages of a transcript, for a page that read a window of it.
+      // More of a transcript, for a page that read a window of it: the messages
+      // `before` an index, `after` one (a gap filled downward), or `around` a
+      // message (a jump to one far back: wiki features/bookmarks).
       const transcriptMatch = p.match(/^\/api\/tasks\/([^/]+)\/transcript$/);
       if (transcriptMatch && method === 'GET') {
-        const before = Number(url.searchParams.get('before'));
+        const around = url.searchParams.get('around');
+        const at = Number(url.searchParams.get(url.searchParams.has('after') ? 'after' : 'before'));
         const limit = conversationWindowSize(url.searchParams.get('limit'));
-        if (!Number.isSafeInteger(before) || before < 0 || !limit)
-          return this.json(res, 400, { error: `before must be a message index, and limit a whole number from 1 to ${CONVERSATION_WINDOW_MAX}` });
+        if ((around === null && (!Number.isSafeInteger(at) || at < 0)) || (around !== null && !around) || !limit)
+          return this.json(res, 400, { error: `name a message (around) or an index (before, after), and limit a whole number from 1 to ${CONVERSATION_WINDOW_MAX}` });
+        // Authorized before anything is looked up: a caller who may not read the
+        // task learns nothing of it, nor of its messages.
         const view = await api.getTaskView(token, transcriptMatch[1]!);
         if (!view) return this.json(res, 404, { error: 'this task has no conversation yet' });
-        return this.json(res, 200, conversationSlice(view, url.searchParams.get('role') ?? 'do', before, limit));
+        const role = url.searchParams.get('role') ?? 'do';
+        if (around !== null) {
+          const window = conversationAround(view, role, around, limit);
+          return window ? this.json(res, 200, window) : this.json(res, 404, { error: 'That message is not in this conversation.' });
+        }
+        return this.json(res, 200, url.searchParams.has('after') ? conversationAfter(view, role, at, limit) : conversationSlice(view, role, at, limit));
       }
       // Agent-authored review HTML is its own document under the untrusted-content
       // sandbox; as a srcdoc it would inherit the console's policy and lose its script.
@@ -7769,9 +7779,10 @@ export class Gateway {
       if (eventsMatch && method === 'GET' && url.searchParams.has('turns')) {
         const turns = conversationWindowSize(url.searchParams.get('turns'));
         const before = Number(url.searchParams.get('before'));
-        if (!turns || !Number.isSafeInteger(before) || before <= 0)
-          return this.json(res, 400, { error: `turns must be a whole number from 1 to ${CONVERSATION_WINDOW_MAX}, and before a time in milliseconds` });
-        return this.json(res, 200, await api.taskTurns(token, eventsMatch[1]!, turns, before));
+        const after = url.searchParams.has('after') ? Number(url.searchParams.get('after')) : undefined;
+        if (!turns || !Number.isSafeInteger(before) || before <= 0 || (after !== undefined && (!Number.isSafeInteger(after) || after < 0 || after > before)))
+          return this.json(res, 400, { error: `turns must be a whole number from 1 to ${CONVERSATION_WINDOW_MAX}, and before (and after) times in milliseconds` });
+        return this.json(res, 200, await api.taskTurns(token, eventsMatch[1]!, turns, before, after));
       }
       if (eventsMatch && method === 'GET') {
         const since = Number(url.searchParams.get('since') ?? '0');

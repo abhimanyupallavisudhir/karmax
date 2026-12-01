@@ -1904,6 +1904,9 @@ textarea.ask-input { resize: vertical; min-height: 4.5em; }
 /* Where a forked conversation branched off its source task: a rule naming it. */
 /* What a long conversation has not read yet: one quiet control at its top. */
 .conv-earlier { align-self: center; margin: 2px 0 6px; }
+/* Messages between two runs the page read (a jump far back): a page from either side. */
+.conv-gap { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: center; margin: 6px 0; }
+.conv-gap-count { color: var(--ink-3); font-size: var(--fs-12); font-variant-numeric: tabular-nums; }
 .fold-earlier { align-self: flex-start; }
 .fold-earlier a { color: var(--ink-3); font-size: var(--fs-12); }
 .fold-earlier .btn, .conv-earlier .btn { color: var(--ink-3); font-size: var(--fs-12); }

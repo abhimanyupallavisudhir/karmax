@@ -148,6 +148,138 @@ it('bookmarks a message, steps through bookmarks (reading what is not loaded), a
   expect(errors).toEqual([]);
 }, 180_000);
 
+// A long task (#1105's limits): 2,000 turns of 10 steps, 4,000 messages. A
+// jump to a bookmark far back reads it and a page either side, once; never
+// what lies between (wiki features/bookmarks).
+it('jumps to a bookmark at the start of a 20,000-step conversation with one read, and fills the gap only when asked', async () => {
+  const f = await artifactGalleryFixture(cleanups);
+  const task = f.tasks.active;
+  const TURNS = 2_000, MIN = 60_000, WINDOW = 100, STEP_WINDOW = 300;
+  const T0 = Date.now() - TURNS * 10 * MIN;
+  const at = (turn: number, minutes: number) => T0 + Math.round((turn * 10 + minutes) * MIN);
+  const messages: Message[] = [];
+  for (let k = 0; k < TURNS; k++) {
+    messages.push({ id: `m${2 * k}`, role: 'user', text: `Request ${k}.`, ts: at(k, 0) } as Message);
+    messages.push({ id: `a${2 * k + 1}`, role: 'agent', text: k === 0 ? '## The plan\n\nMigrate the **billing** tables first.' : `Answer ${k}.`, ts: at(k, 9) } as Message);
+  }
+  const view = (await f.store.taskSnapshotAsync(task.id))!;
+  await f.store.saveView(task.id, { ...view, stage: 'do', status: 'waiting', waitingFor: { kind: 'human' }, messages,
+    actions: [{ name: 'followUp', kind: 'signal', label: 'Send follow-up', enabled: true }] } as TaskView);
+  const seeded = Date.now();
+  for (let k = 0; k < TURNS; k++) {
+    const event = (id: string, ts: number, phase: string, kind = 'command') => f.store.appendEvent({ type: 'agent.activity', taskId: task.id, ts,
+      payload: { id, kind, phase, title: kind === 'turn' ? (phase === 'started' ? 'Agent started working' : 'Agent finished') : `step ${k}.${id}`, role: 'do', attempt: 1, turnId: `t${k}` } });
+    await event('turn', at(k, 0.5), 'started', 'turn');
+    for (let s = 1; s <= 9; s++) await event(`s${s}`, at(k, 0.5 + s * 0.8), 'completed');
+    await event('turn', at(k, 8.5), 'completed', 'turn');
+  }
+  console.log(`seeded 22,000 events in ${Date.now() - seeded} ms`);
+  const owner = await f.tokenFor(['task:read', 'task:conversation:message', 'project:read']);
+  for (const messageId of ['a1', 'a2001', 'a3999']) {
+    const added = await fetch(`${f.server.url}/api/tasks/${task.id}/bookmarks`, { method: 'POST',
+      headers: { authorization: `Bearer ${owner}`, 'content-type': 'application/json' }, body: JSON.stringify({ messageId }) });
+    expect(added.status).toBe(201);
+  }
+
+  const { page, errors, step, context } = await openConsole(browser, { viewport: { width: 1280, height: 900 } });
+  cleanups.push(() => context.close());
+  // Every conversation read the page makes, with what it carried.
+  type Read = { url: string; messages: number; steps: Set<string>; turns: number };
+  const reads: Read[] = [];
+  const bodies: Promise<void>[] = [];
+  page.on('response', (response) => {
+    const url = new URL(response.url());
+    if (!url.pathname.startsWith(`/api/tasks/${task.id}/`) || !/\/(transcript|events)$/.test(url.pathname)) return;
+    bodies.push(response.json().then((body: any) => {
+      const steps = new Set<string>((body?.events || []).filter((e: any) => e.type === 'agent.activity').map((e: any) => `${e.payload.turnId}/${e.payload.id}`));
+      reads.push({ url: `${url.pathname.split('/').at(-1)}${url.search}`, messages: body?.messages?.length ?? 0, steps, turns: body?.turns?.length ?? 0 });
+    }, () => {}));
+  });
+  const settled = async () => { await page.waitForTimeout(300); await Promise.all(bodies); };
+  const transcriptReads = () => reads.filter((read) => read.url.startsWith('transcript'));
+  const stepsRead = () => new Set(reads.flatMap((read) => [...read.steps])).size;
+  const row = (id: string) => page.locator(`#ck-thread [data-message-id="${id}"]`);
+  const count = page.locator('.ck-bookmark-count');
+  const inView = (id: string) => row(id).evaluate((el: any) => {
+    const thread = document.getElementById('ck-thread').getBoundingClientRect(), box = el.getBoundingClientRect();
+    return box.top >= thread.top - 1 && box.top < thread.bottom - 40;
+  });
+
+  await step('a link to the oldest bookmark reads it and a page either side, in one read; steps stay within two pages', async () => {
+    await page.goto(`${f.server.url}/projects/site-builder/tasks/${task.num}#message-a1`);
+    await row('a1').waitFor();
+    await expect.poll(() => inView('a1')).toBe(true);
+    expect(await row('a1').getAttribute('class')).toContain('msg-target');
+    await settled();
+    // The newest window when the page opened, then the one read around a1: nothing between.
+    expect(transcriptReads().map((read) => read.url)).toEqual([`transcript?role=do&around=a1&limit=${WINDOW}`]);
+    expect(transcriptReads()[0]!.messages).toBe(1 + 1 + WINDOW);
+    expect(stepsRead()).toBeLessThanOrEqual(2 * STEP_WINDOW);
+    // No turn's steps were paged; the turns around a1 were read for their counts, once.
+    expect(reads.filter((read) => /^events\?steps=.*before=/.test(read.url))).toEqual([]);
+    const spans = reads.filter((read) => /^events\?turns=.*after=/.test(read.url));
+    expect(spans).toHaveLength(1);
+    expect(spans[0]!.turns).toBeLessThanOrEqual(STEP_WINDOW);
+    // Its turn's work, folded with its number of steps, as near the end.
+    const fold = row('a1').locator('xpath=preceding-sibling::*[1]');
+    await expect.poll(() => fold.locator('.fold-count').innerText()).toBe('10 steps');
+    // Between the two: how many messages, and a page from either side on demand.
+    const gap = page.locator('#ck-thread .conv-gap');
+    expect(await gap.count()).toBe(1);
+    expect(await gap.innerText()).toMatch(/Show 200 later\s*3,798 messages\s*Show 200 earlier/);
+    expect(await count.innerText()).toBe('1 / 3');
+    if (shots) { fs.mkdirSync(shots, { recursive: true }); await page.screenshot({ path: path.join(shots, 'far-jump.png') }); }
+  });
+
+  await step('b / B step through them in order, reading one in the gap the same way', async () => {
+    await page.locator('#ck-thread').click({ position: { x: 5, y: 5 } });
+    await page.keyboard.press('b');
+    await row('a2001').waitFor();
+    await expect.poll(() => count.innerText()).toBe('2 / 3');
+    await expect.poll(() => inView('a2001')).toBe(true);
+    await page.keyboard.press('b');
+    await expect.poll(() => count.innerText()).toBe('3 / 3');
+    await expect.poll(() => inView('a3999')).toBe(true);
+    await page.keyboard.press('b');
+    await expect.poll(() => count.innerText()).toBe('1 / 3');
+    await expect.poll(() => inView('a1')).toBe(true);
+    await page.keyboard.press('Shift+B');
+    await expect.poll(() => count.innerText()).toBe('3 / 3');
+    await expect.poll(() => inView('a3999')).toBe(true);
+    await settled();
+    expect(transcriptReads().map((read) => read.url)).toEqual([`transcript?role=do&around=a1&limit=${WINDOW}`, `transcript?role=do&around=a2001&limit=${WINDOW}`]);
+    expect(await page.locator('#ck-thread .conv-gap').count()).toBe(2);
+    expect(stepsRead()).toBeLessThanOrEqual(2 * STEP_WINDOW);
+  });
+
+  await step('a gap fills a page at a time, only when asked, and the reader keeps their place', async () => {
+    const later = page.locator('#ck-thread .conv-gap').first().getByRole('button', { name: 'Show 200 later' });
+    await later.scrollIntoViewIfNeeded();
+    const before = await later.evaluate((el: any) => el.getBoundingClientRect().top);
+    await later.click();
+    await row('m102').waitFor();
+    // The first new message where the gap's row was.
+    await expect.poll(() => row('m102').evaluate((el: any) => el.getBoundingClientRect().top)).toBeCloseTo(before, -1);
+    expect(await page.locator('#ck-thread .conv-gap').first().innerText()).toMatch(/1,599 messages/); // 102 to 1,901 (a2001's page starts there), less 200
+    await settled();
+    expect(transcriptReads().at(-1)!.url).toBe('transcript?role=do&after=102&limit=200');
+    expect(transcriptReads()).toHaveLength(3);
+
+    // From below: the page before the newest run, which stays where the reader sees it.
+    const earlier = page.locator('#ck-thread .conv-gap').last().getByRole('button', { name: 'Show 200 earlier' });
+    await earlier.scrollIntoViewIfNeeded();
+    const newest = await row('m3900').evaluate((el: any) => el.getBoundingClientRect().top);
+    await earlier.click();
+    await row('a3799').waitFor({ state: 'attached' });
+    await expect.poll(() => row('m3900').evaluate((el: any) => el.getBoundingClientRect().top)).toBeCloseTo(newest, -1);
+    expect(await page.locator('#ck-thread .conv-gap').last().innerText()).toMatch(/1,598 messages/); // 2,102 to 3,900, less 200
+    await settled();
+    expect(transcriptReads().at(-1)!.url).toBe('transcript?role=do&before=3900&limit=200');
+    expect(transcriptReads()).toHaveLength(4);
+  });
+  expect(errors).toEqual([]);
+}, 300_000);
+
 it('on a phone, a tap on a message shows its bookmark toggle', async () => {
   const f = await artifactGalleryFixture(cleanups);
   const { num } = await longTask(f);

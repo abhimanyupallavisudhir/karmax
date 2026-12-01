@@ -7912,6 +7912,23 @@ export class Store {
       .all(taskId, startedBy, limit)) as Record<string, string | number | null>[]).map(turnOf);
   }
 
+  /** The newest `limit` turns that overlap the time from `from` to `to`, newest
+   * first: those begun in it, and the one begun before it still going at
+   * `from` (an agent's turns follow one another). A page showing messages
+   * from far back reads these for them, not every turn since (wiki
+   * features/bookmarks). Both reads walk idx_agent_turns_started. */
+  async agentTurnsBetween(taskId: string, from: number, to: number, limit: number): Promise<StepTurn[]> {
+    await this.countBeforeRead(taskId);
+    type Rows = Record<string, string | number | null>[];
+    const begun = ((await this.db.prepare('SELECT * FROM agent_turns WHERE taskId = ? AND startedAt >= ? AND startedAt <= ? ORDER BY startedAt DESC LIMIT ?')
+      .all(taskId, from, to, limit)) as Rows).map(turnOf);
+    if (begun.length >= limit) return begun;
+    // Several may have begun at once just before it; a few is plenty.
+    const going = ((await this.db.prepare('SELECT * FROM agent_turns WHERE taskId = ? AND startedAt < ? ORDER BY startedAt DESC LIMIT 3')
+      .all(taskId, from)) as Rows).map(turnOf).filter((turn) => turn.endedAt >= from);
+    return [...begun, ...going].slice(0, limit);
+  }
+
   /** `newestSteps` as it stood at time `untilTs` (of the agent in `role`, if
    *  given), with every turn begun by then: what a fork began with. */
   async newestStepsUntil(taskId: string, limit: number, untilTs: number, role?: string):

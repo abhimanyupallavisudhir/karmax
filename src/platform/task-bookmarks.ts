@@ -1,6 +1,6 @@
 import { NotFoundError, ValidationError } from './errors.js';
 import {
-  BOOKMARKS_PER_TASK_MAX, bookmarkAuthor, bookmarkExcerpt, bookmarkText, findBookmarkedMessage, sortBookmarks, validMessageId, validRole,
+  BOOKMARKS_PER_TASK_MAX, bookmarkAuthor, bookmarkExcerpt, bookmarkText, findBookmarkedMessage, sortBookmarks, storableText, validMessageId, validRole,
   type BookmarkRow, type BookmarkView,
 } from '../domain/bookmarks.js';
 import { BRAND } from '../domain/brand.js';
@@ -94,7 +94,10 @@ export class TaskBookmarks {
     if (!found) throw new NotFoundError(`no message ${messageId} in this conversation`);
     const { author, origin } = bookmarkAuthor(found);
     const authorLabel = await this.authorLabel(found, origin, author, task);
-    const row: BookmarkRow = { taskId: task.id, role, messageId, messageRole: found.role, ...(author ? { author } : {}), authorLabel,
+    // Every text the row keeps is storable alike in SQLite and PostgreSQL; the key
+    // (task id, role ≤ 64, message id ≤ 200 characters: ≤ 1 KB) is what is indexed.
+    const row: BookmarkRow = { taskId: task.id, role, messageId, messageRole: found.role, ...(author ? { author: storableText(author) } : {}),
+      authorLabel: storableText(authorLabel),
       messageTs: Number(found.ts) > 100_000_000_000 ? Number(found.ts) : 0, text: bookmarkText(found.text),
       createdBy: caller.actor, createdAt: this.now() };
     const result = await this.store.addBookmark(row, BOOKMARKS_PER_TASK_MAX);

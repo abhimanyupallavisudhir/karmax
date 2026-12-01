@@ -972,7 +972,8 @@ async function applyRoute() {
         ? taskFileAddress(taskAddress(projectBase(proj.id), { num: r.taskKey, attempt: r.attempt }), r.taskFile)
         : taskAddress(projectBase(proj.id), { num: r.taskKey, attempt: r.attempt }, r.taskTab)
       : projectRoute(proj.id, r.tab, r.q);
-    return go(dest, { replace: true });
+    // A task's `#message-…` (a link to one message) goes with it.
+    return go(`${dest}${r.taskKey ? location.hash : ''}`, { replace: true });
   }
   const pid = proj.id;
   const sameProject = pid === S.projectId;
@@ -12131,6 +12132,64 @@ const EARLIER_MESSAGES_PAGE = 200;
 function taskViewUrl(taskId, known) {
   return `/api/tasks/${encodeURIComponent(taskId)}?messages=${CONVERSATION_WINDOW}${known ? `&known=${encodeURIComponent(known)}` : ''}`;
 }
+// ── conversation runs ──
+// A page holds each transcript as runs of consecutive messages: the newest
+// window, pages read above it, and windows read around a message far back (a
+// bookmark, a link to a message), with the gaps between them read only when
+// the reader asks (wiki features/bookmarks). `messages` is the runs one after
+// another; the window's `runs` says where each starts and ends when there are
+// several (one run is `from` to `total`, as before).
+function transcriptMessagesOf(v, role) {
+  return (role === 'do' ? v?.messages : v?.transcripts?.find((t) => t.role === role)?.messages) || [];
+}
+function heldRuns(v, role) {
+  const messages = transcriptMessagesOf(v, role);
+  const at = v?.conversationWindow?.roles?.[role];
+  if (!at) return [{ from: 0, messages }];
+  let offset = 0;
+  return (at.runs || [{ from: at.from, to: at.from + messages.length }]).map((span) => {
+    const run = { from: span.from, messages: messages.slice(offset, offset + span.to - span.from) };
+    offset += span.to - span.from;
+    return run;
+  });
+}
+// `runs` with `read` in them: runs that overlap or touch become one, and what was just read wins.
+function mergeRuns(runs, read) {
+  const groups = [];
+  for (const run of [...runs, read].sort((a, b) => a.from - b.from)) {
+    const end = run.from + run.messages.length, last = groups.at(-1);
+    if (last && run.from <= last.end) { last.parts.push(run); last.end = Math.max(last.end, end); } else groups.push({ from: run.from, end, parts: [run] });
+  }
+  return groups.map(({ from, end, parts }) => {
+    const messages = Array.from({ length: end - from });
+    for (const part of [...parts.filter((p) => p !== read), ...parts.filter((p) => p === read)])
+      part.messages.forEach((message, i) => { messages[part.from - from + i] = message; });
+    return { from, messages };
+  }).filter((run) => run.messages.length);
+}
+// What a transcript's window says of `runs` of `total` messages, and the messages themselves.
+function runsWindow(runs, total) {
+  const spans = runs.map((run) => ({ from: run.from, to: run.from + run.messages.length }));
+  return { messages: runs.flatMap((run) => run.messages), at: { from: spans[0]?.from ?? total, total, ...(spans.length > 1 ? { runs: spans } : {}) } };
+}
+// `view` with `role`'s transcript held as `runs`.
+function withRuns(view, role, runs, total) {
+  const { messages, at } = runsWindow(runs, total);
+  const doMessages = role === 'do' ? messages : view.messages;
+  const transcripts = view.transcripts?.map((t) => t.role === 'do' ? { ...t, messages: doMessages } : t.role === role ? { ...t, messages } : t);
+  return { ...view, messages: doMessages, ...(transcripts ? { transcripts } : {}),
+    conversationWindow: { ...view.conversationWindow, roles: { ...view.conversationWindow?.roles, [role]: at } } };
+}
+// The gaps between a transcript's runs: which messages (`from` to `to`), and
+// the times of the messages either side (what happened between them waits too).
+function conversationGaps(v, role) {
+  const realTs = (message) => Number(message?.ts) > 100000000000 ? Number(message.ts) : undefined;
+  const runs = heldRuns(v, role);
+  return runs.slice(1).map((run, k) => ({ from: runs[k].from + runs[k].messages.length, to: run.from,
+    afterTs: runs[k].messages.map(realTs).findLast((ts) => ts) ?? 0,
+    beforeTs: run.messages.map(realTs).find((ts) => ts) ?? Infinity }));
+}
+
 // The view a page shows: `view`'s window, after the earlier messages the page
 // already holds (messages are only ever added at the end, and changed near it).
 // Null when the server said the window was unchanged but there is none to keep.
@@ -12145,13 +12204,12 @@ function adoptConversation(view, previous) {
   const merge = (role, fresh) => {
     const at = win.roles?.[role] || { from: 0, total: fresh.length };
     const held = prior?.conversationWindow.roles?.[role];
-    const old = held && (role === 'do' ? prior.messages : prior.transcripts?.find((t) => t.role === role)?.messages);
-    if (old && held.from < at.from && held.total <= at.total) {
-      roles[role] = { from: held.from, total: at.total };
-      return [...old.slice(0, at.from - held.from), ...fresh];
-    }
-    roles[role] = at;
-    return fresh;
+    if (!held || held.total > at.total) { roles[role] = at; return fresh; }
+    // What the page read before the new window stays; the window itself is fresh.
+    const kept = heldRuns(prior, role).map((run) => ({ from: run.from, messages: run.messages.slice(0, Math.max(0, at.from - run.from)) }));
+    const window = runsWindow(mergeRuns(kept, { from: at.from, messages: fresh }), at.total);
+    roles[role] = window.at;
+    return window.messages;
   };
   const messages = merge('do', view.messages || []);
   const transcripts = view.transcripts?.map((t) => t.sameAsMessages
@@ -12165,36 +12223,83 @@ async function fetchTaskView(taskId, previous) {
   if (!view) return view;
   return adoptConversation(view, previous) ?? adoptConversation(await api(taskViewUrl(taskId)), null);
 }
-// Earlier messages of the open conversation: a page of them, or `all`.
-// `through`: read back at least to that message index (a bookmark being shown).
-async function loadEarlierMessages(role, { all = false, through } = {}) {
+// Read more of the open conversation (`query` of GET …/transcript) into what
+// the page holds, once at a time per `key`; what it read, or undefined when the
+// page moved on meanwhile. Errors are the caller's to say.
+function readTranscript(role, key, query) {
   const v = S.view;
-  const held = v?.conversationWindow?.roles?.[role];
-  if (!held?.from) return;
-  const key = `${v.taskId}/${role}/${held.from}`;
-  const pending = loadEarlierMessages.pending ||= new Map();
-  if (pending.has(key)) return pending.get(key);
+  if (!v?.conversationWindow) return Promise.resolve(undefined);
+  const pending = readTranscript.pending ||= new Map();
+  const id = `${v.taskId}/${role}/${key}`;
+  if (pending.has(id)) return pending.get(id);
   const promise = (async () => {
-    const limit = all ? held.from : through != null ? Math.max(EARLIER_MESSAGES_PAGE, held.from - through + 3) : EARLIER_MESSAGES_PAGE;
-    const page = await api(`/api/tasks/${encodeURIComponent(v.taskId)}/transcript?role=${encodeURIComponent(role)}&before=${held.from}&limit=${Math.min(limit, 1000)}`);
+    const page = await api(`/api/tasks/${encodeURIComponent(v.taskId)}/transcript?role=${encodeURIComponent(role)}&${query}`);
     const now = S.view;
-    if (now?.taskId !== v.taskId || now.conversationWindow?.roles?.[role]?.from !== held.from) return;
-    const prepend = (messages) => [...(page.messages || []), ...messages];
-    const messages = role === 'do' ? prepend(now.messages || []) : now.messages;
-    const transcripts = now.transcripts?.map((t) => t.role === 'do' ? { ...t, messages } : t.role === role ? { ...t, messages: prepend(t.messages || []) } : t);
-    S.view = { ...now, messages, ...(transcripts ? { transcripts } : {}),
-      conversationWindow: { ...now.conversationWindow, roles: { ...now.conversationWindow.roles, [role]: { ...held, from: page.from } } } };
+    if (now?.taskId !== v.taskId || !now.conversationWindow) return undefined;
+    const total = Math.max(page.total, now.conversationWindow.roles?.[role]?.total ?? 0);
+    S.view = withRuns(now, role, mergeRuns(heldRuns(now, role), { from: page.from, messages: page.messages || [] }), total);
     renderTaskPage();
-    // A page of up to 1000 at a time: `all` goes on until none is left, `through` until it is read.
-    if (page.from > 0 && (all || (through != null && page.from > through))) await loadEarlierMessages(role, { all, through });
-  })().catch((error) => toast(error.message, true)).finally(() => pending.delete(key));
-  pending.set(key, promise);
+    return page;
+  })().finally(() => { pending.delete(id); if (S.selected === v.taskId) scheduleTaskPageRender(); });
+  pending.set(id, promise);
   if (S.selected === v.taskId) scheduleTaskPageRender(); // shows it loading
   return promise;
 }
+function readingTranscript(v, role, key) { return !!readTranscript.pending?.has(`${v?.taskId}/${role}/${key}`); }
+// A page of the messages before the first the page holds.
+async function loadEarlierMessages(role) {
+  const from = heldRuns(S.view, role)[0]?.from;
+  if (!from) return;
+  return readTranscript(role, `before:${from}`, `before=${from}&limit=${EARLIER_MESSAGES_PAGE}`).catch((error) => toast(error.message, true));
+}
 function loadingEarlierMessages(v, role) {
-  const from = v?.conversationWindow?.roles?.[role]?.from;
-  return !!from && !!loadEarlierMessages.pending?.has(`${v.taskId}/${role}/${from}`);
+  const from = heldRuns(v, role)[0]?.from;
+  return !!from && readingTranscript(v, role, `before:${from}`);
+}
+// Part of a gap: the `way` 'later' reads on from the run above it, 'earlier'
+// back from the run below it, a page at a time, never more than the gap. The
+// reader keeps their place: the new messages show where they were looking.
+async function fillConversationGap(role, at, way) {
+  const gap = conversationGaps(S.view, role).find((g) => g.from === at);
+  if (!gap) return;
+  const limit = Math.min(EARLIER_MESSAGES_PAGE, gap.to - gap.from);
+  const thread = document.getElementById('ck-thread');
+  // Keep in place the run the reader is continuing: above a page read later, below one read earlier.
+  const keep = way === 'later' ? thread?.querySelector(`[data-gap-at="${at}"]`) : null;
+  const below = way === 'earlier' ? heldRuns(S.view, role).find((run) => run.from === gap.to)?.messages[0] : null;
+  const pin = keep || (below && thread && messageRow(thread, below.id));
+  const top = pin && thread ? pin.getBoundingClientRect().top : null;
+  try {
+    const page = await readTranscript(role, `gap:${at}:${way}`, way === 'later' ? `after=${gap.from}&limit=${limit}` : `before=${gap.to}&limit=${limit}`);
+    const now = document.getElementById('ck-thread');
+    if (!page || !now || top == null) return;
+    // A page read later: its first message where the gap's row was. Earlier: the run below stays put.
+    const anchor = way === 'later' ? messageRow(now, page.messages?.[0]?.id) : below && messageRow(now, below.id);
+    if (anchor) now.scrollTop += anchor.getBoundingClientRect().top - top;
+  } catch (error) { toast(error.message, true); }
+}
+function fillingConversationGap(v, role, at, way) { return readingTranscript(v, role, `gap:${at}:${way}`); }
+// The message `messageId` with a page either side, when the page does not hold
+// it: one read, however far back it is. Throws what the server says (it is not
+// in this conversation).
+async function loadMessagesAround(role, messageId) {
+  if (transcriptMessagesOf(S.view, role).some((message) => message.id === messageId)) return true;
+  const page = await readTranscript(role, `around:${messageId}`, `around=${encodeURIComponent(messageId)}&limit=${CONVERSATION_WINDOW}`);
+  return !!page;
+}
+// The whole conversation (Find looks through all of it): above the first run, and every gap.
+async function loadAllMessages(role) {
+  const v = S.view;
+  try {
+    for (let from = heldRuns(S.view, role)[0]?.from; from && S.view?.taskId === v?.taskId; from = heldRuns(S.view, role)[0]?.from) {
+      const page = await readTranscript(role, `before:${from}`, `before=${from}&limit=1000`);
+      if (!page) return;
+    }
+    for (let gap = conversationGaps(S.view, role)[0]; gap && S.view?.taskId === v?.taskId; gap = conversationGaps(S.view, role)[0]) {
+      const page = await readTranscript(role, `gap:${gap.from}:later`, `after=${gap.from}&limit=${Math.min(1000, gap.to - gap.from)}`);
+      if (!page?.messages?.length) return;
+    }
+  } catch (error) { toast(error.message, true); }
 }
 
 // A task page reads the newest STEP_WINDOW steps of its agents' turns, not
@@ -12280,8 +12385,10 @@ async function loadEarlierSteps(turn) {
 // The window names only its newest turns. A page showing messages from before
 // them reads earlier ones, so that work is not missing between them.
 function loadEarlierTurns(v, t) {
+  loadRunTurns(v, t);
   const steps = S.taskSteps;
-  const oldest = (t.messages || []).map((message) => Number(message.ts)).find((ts) => ts > 100000000000);
+  // The newest run's: one read far back has its own (loadRunTurns).
+  const oldest = heldRuns(v, t.role).at(-1)?.messages.map((message) => Number(message.ts)).find((ts) => ts > 100000000000);
   if (!steps?.turnsFrom || !oldest || oldest >= steps.turnsFrom || steps.readingTurns) return;
   steps.readingTurns = true; // once failed, until the next refresh
   api(`/api/tasks/${encodeURIComponent(v.taskId)}/events?turns=${STEP_WINDOW}&before=${steps.turnsFrom}`).then((page) => {
@@ -12295,6 +12402,46 @@ function loadEarlierTurns(v, t) {
     steps.readingTurns = false;
     scheduleTaskPageRender();
   }, () => {});
+}
+
+// A run read far back (a jump to a message) reads the turns that overlap it,
+// so its work shows folded with its number of steps, as near the end; not every
+// turn since. Each stretch of time once per history read (a failure too).
+function loadRunTurns(v, t) {
+  const steps = S.taskSteps;
+  const runs = heldRuns(v, t.role);
+  if (!steps?.turnsFrom || runs.length < 2) return;
+  const real = (message) => Number(message.ts) > 100000000000;
+  const read = steps.spans ||= [];
+  for (const run of runs.slice(0, -1)) {
+    const times = run.messages.filter(real).map((message) => Number(message.ts));
+    if (!times.length) continue;
+    for (const [from, to] of uncoveredSpans(Math.min(...times), Math.max(...times), [...read, [steps.turnsFrom, Infinity]])) {
+      read.push([from, to]);
+      api(`/api/tasks/${encodeURIComponent(v.taskId)}/events?turns=${STEP_WINDOW}&after=${from}&before=${to}`).then((page) => {
+        if (S.taskSteps !== steps) return;
+        const known = new Set(steps.known);
+        const found = page.turns.filter((turn) => !known.has(turn.turn));
+        steps.known = [...known, ...found.map((turn) => turn.turn)];
+        steps.turns = [...steps.turns, ...found];
+        if (found.length) scheduleTaskPageRender();
+      }, () => {});
+    }
+  }
+}
+// The parts of the time from `from` to `to` (inclusive) that none of `spans` covers.
+function uncoveredSpans(from, to, spans) {
+  const out = [];
+  let at = from;
+  for (const [a, b] of [...spans].sort((x, y) => x[0] - y[0])) {
+    if (b < at) continue;
+    if (a > to) break;
+    if (a > at) out.push([at, a]);
+    at = Math.max(at, b + 1);
+    if (at > to) break;
+  }
+  if (at <= to) out.push([at, to]);
+  return out;
 }
 
 async function refreshTaskHistory(taskId, options) {
@@ -14960,7 +15107,7 @@ function openConversationSearch() {
   if (fromSelection) Object.assign(S.conversationSearch, { query: fromSelection, index: -1 });
   renderTaskPage();
   // Find looks through the whole conversation: read what the page has not.
-  loadEarlierMessages(thread.dataset.role, { all: true });
+  loadAllMessages(thread.dataset.role);
   const input = document.getElementById('ck-find-input');
   input?.focus();
   input?.select();
@@ -15151,7 +15298,7 @@ function pendingMessagesHtml(v, t, entries, canUnsend) {
 
 function conversationPane(v, t) {
   if (!t) return '<div class="empty"><div class="big">No conversations yet</div>Agents appear here once the workflow starts one.</div>';
-  const entries = conversationEntries({ ...t, messages: withRolePrompt(t, t.messages || []) });
+  const entries = conversationEntries({ ...t, gaps: conversationGaps(v, t.role), messages: withRolePrompt(t, t.messages || []) });
   const historyStatus = S.taskHistoryLoading
     ? '<div class="msg system" role="status">Loading conversation history…</div>'
     : S.taskHistoryError
@@ -15244,6 +15391,8 @@ function wireEarlierMessages(thread) {
     const opening = event.target.closest('.fold-head')?.parentElement;
     const unread = opening && !opening.open && opening.querySelectorAll('.fold-body > *').length === 1
       ? opening.querySelector('.fold-body > * [data-earlier-steps]') : null;
+    const gap = event.target.closest('button[data-gap-way]');
+    if (gap) { fillConversationGap(thread.dataset.role, Number(gap.dataset.gapAt), gap.dataset.gapWay); return; }
     const button = event.target.closest('[data-earlier-steps]') || unread;
     if (button) loadEarlierSteps(button.dataset.earlierSteps);
   });
@@ -15318,8 +15467,8 @@ function taskPlacesLinks(v) {
 // task and listed under Artifacts in Files. The toggle sits with the message's
 // copy button (on hover; on a phone, a tap on the message shows them); a
 // bookmarked message keeps it showing, filled. The conversation's toolbar steps
-// through them (↑ n / N ↓, b / B), reading earlier messages when one is not
-// loaded yet. `#message-<id>` (`#message-<role>/<id>` for another agent's
+// through them (↑ n / N ↓, b / B); one the page has not read is read with a
+// page either side (a gap row stands for what lies between). `#message-<id>` (`#message-<role>/<id>` for another agent's
 // transcript) opens a task on that message.
 function messageHash(role, messageId) {
   return `#message-${role && role !== 'do' ? `${encodeURIComponent(role)}/` : ''}${encodeURIComponent(messageId)}`;
@@ -15427,8 +15576,8 @@ function messageRowTop(thread, row) {
   return shown.getBoundingClientRect().top - thread.getBoundingClientRect().top;
 }
 // The previous or next bookmark from the one last stepped to while it is in
-// view, else from where the reader is; round at the ends. Not loaded yet (above
-// what the page read) counts as above.
+// view, else from where the reader is; round at the ends. One the page has not
+// read is where it would be: above all, or at its gap.
 async function stepBookmark(delta) {
   const v = S.view;
   const thread = document.getElementById('ck-thread');
@@ -15436,7 +15585,15 @@ async function stepBookmark(delta) {
   const role = thread.dataset.role;
   const list = conversationBookmarks(v, role);
   if (!list.length) return;
-  const top = (b) => { const row = messageRow(thread, b.messageId); return row ? messageRowTop(thread, row) : -Infinity; };
+  // One not read yet is where its gap is, or above all when it is before the first read.
+  const gaps = [...thread.querySelectorAll('.conv-gap[data-gap-at]')];
+  const top = (b) => {
+    const row = messageRow(thread, b.messageId) || (b.index != null && gaps.find((gap) => {
+      const at = Number(gap.dataset.gapAt);
+      return b.index >= at && b.index < at + (conversationGaps(v, role).find((g) => g.from === at)?.to - at || 0);
+    }));
+    return row ? messageRowTop(thread, row) : -Infinity;
+  };
   const cursor = S.bookmarkCursor;
   let at = cursor?.taskId === v.taskId && cursor.role === role ? list.findIndex((b) => b.messageId === cursor.messageId) : -1;
   if (at >= 0) {
@@ -15464,19 +15621,20 @@ async function revealMessage(role, messageId) {
   }
   if (!thread || thread.dataset.taskId !== taskId || thread.dataset.role !== role) return false;
   S.bookmarkCursor = { taskId, role, messageId };
-  const index = bookmarkOf(S.view, role, messageId)?.index;
   let row = messageRow(thread, messageId);
-  for (let pages = 0; !row && pages < 50; pages++) {
-    const from = S.view?.conversationWindow?.roles?.[role]?.from;
-    if (!from || S.selected !== taskId) break;
-    await loadEarlierMessages(role, index != null ? { through: index } : { all: true });
-    if (S.view?.conversationWindow?.roles?.[role]?.from === from) break; // it failed: said by its toast
-    thread = document.getElementById('ck-thread');
-    row = thread && messageRow(thread, messageId);
-  }
   if (!row) {
-    if (S.selected === taskId) toast('That message is not in this conversation any more.', true);
-    return false;
+    // One read of it and a page either side, however far back: what lies
+    // between stays a gap until the reader asks for it.
+    let failure = '';
+    if (!transcriptMessagesOf(S.view, role).some((message) => message.id === messageId)) {
+      try { await loadMessagesAround(role, messageId); } catch (error) { failure = error.message; }
+    }
+    thread = document.getElementById('ck-thread');
+    row = thread && thread.dataset.taskId === taskId && messageRow(thread, messageId);
+    if (!row) {
+      if (S.selected === taskId) toast(plainError(failure) || 'That message is not in this conversation any more.', true);
+      return false;
+    }
   }
   for (let d = row.closest('details'); d; d = d.parentElement?.closest('details')) d.open = true;
   thread.scrollTop += row.getBoundingClientRect().top - thread.getBoundingClientRect().top - 16;
@@ -15787,13 +15945,18 @@ function conversationEntries(t, events = S.taskEvents, steps = S.taskSteps) {
       sortTs: first ? first.sortTs : turn.startedAt, order: first ? first.order - 0.5 : Number.MAX_SAFE_INTEGER,
       sourceKey: `earlier-steps:${turn.turn}`, conversationRole: t.role };
   });
+  // Where the page has not read the messages (wiki features/bookmarks), a row
+  // says how many, after the last message before them.
+  const gaps = (t.gaps || []).map((gap) => ({ type: 'gap', gap, ts: gap.afterTs, sortTs: gap.afterTs, order: Number.MAX_SAFE_INTEGER,
+    sourceKey: `gap:${gap.from}`, conversationRole: t.role }));
   let combined = [...messages, ...posted.values(), ...visibleActivities.filter((entry) => !inTranscript.has(entry.activityRef)),
-    ...unread, ...requests.values()];
+    ...unread, ...requests.values(), ...gaps];
   combined.sort((a, b) => (Number(a.sortTs || 0) - Number(b.sortTs || 0)) || (Number(a.order || 0) - Number(b.order || 0)));
-  // A page that has not read the earlier messages (`from`) shows nothing from
-  // before the first it has: the rest comes with them.
+  // A page that has not read the earlier messages (`from`), or those of a gap,
+  // shows nothing from then: the rest comes with them.
   const since = t.from > 0 ? messages.find((entry) => Number(entry.sortTs) > 100000000000)?.sortTs : undefined;
-  if (since) combined = combined.filter((entry) => messages.includes(entry) || entry.answer || Number(entry.sortTs) >= since);
+  const unheld = (ts) => (since && ts < since) || (t.gaps || []).some((gap) => ts > gap.afterTs && ts < gap.beforeTs);
+  if (since || gaps.length) combined = combined.filter((entry) => messages.includes(entry) || entry.answer || entry.type === 'gap' || !unheld(Number(entry.sortTs)));
   const explanations = new Map();
   for (const event of orderedEvents) {
     if (event.type !== 'conversation.explanation' || event.payload?.role !== t.role || !event.payload?.sourceKey) continue;
@@ -15814,7 +15977,7 @@ function conversationEntries(t, events = S.taskEvents, steps = S.taskSteps) {
     const target = targetByKey.get(explanation.explanation.sourceKey)
       ?? (explanation.activityRef ? targetByKey.get(`activity-ref:${explanation.activityRef}`) : undefined);
     // One about a message the page has not read yet comes with that message.
-    if (target == null && since && Number(explanation.sortTs) < since) continue;
+    if (target == null && unheld(Number(explanation.sortTs))) continue;
     if (target == null) { orphaned.push(explanation); continue; }
     const list = byTarget.get(target) || [];
     list.push(explanation);
@@ -15881,6 +16044,7 @@ function conversationOutline(entries, options) {
     if (entry.type === 'input-request') return 'spine';
     if (entry.type === 'explanation') return 'note';
     if (entry.type === 'earlier-steps') return 'work';
+    if (entry.type === 'gap') return 'gap';
     if (entry.type === 'activity') return entry.activity?.kind !== 'message' ? 'work' : entry.answer ? 'answer' : 'said';
     const m = entry.message || {};
     const origin = messageOrigin(m);
@@ -15892,15 +16056,16 @@ function conversationOutline(entries, options) {
     if (origin === 'platform') return returnsWork(m) ? 'prompt' : 'work';
     return (m.to || []).some((selector) => !selector.startsWith('agent:')) ? 'spine' : 'answer';
   });
-  const spine = kinds.map((kind) => kind === 'person' || kind === 'spine');
+  // A gap (messages not read) stays in view, and work never folds across it.
+  const spine = kinds.map((kind) => kind === 'person' || kind === 'spine' || kind === 'gap');
   const reply = new Set();
   const keep = (i) => { if (i >= 0) spine[i] = true; };
   const said = (kind) => kind === 'said' || kind === 'answer';
   const lastSaid = (from, to) => { for (let i = to - 1; i >= from; i--) if (said(kinds[i])) return i; return -1; };
-  const starts = [0, ...kinds.flatMap((kind, i) => kind === 'person' && i > 0 ? [i] : [])];
+  const starts = [0, ...kinds.flatMap((kind, i) => (kind === 'person' || kind === 'gap') && i > 0 ? [i] : [])];
   starts.forEach((start, r) => {
     const end = starts[r + 1] ?? entries.length;
-    let prompt = kinds[start] === 'person' ? start + 1 : start;
+    let prompt = kinds[start] === 'person' || kinds[start] === 'gap' ? start + 1 : start;
     while (prompt < end && kinds[prompt] !== 'prompt') prompt++;
     for (let i = start; i < prompt; i++) if (kinds[i] === 'answer') keep(i);
     // The person's message is answered by the last thing the agent said before
@@ -16555,6 +16720,17 @@ function renderConversationEntry(entry, v = S.view) {
     const escalate = v.waitingFor?.kind === 'human' || v.waitingFor?.kind === 'parent'
       ? `<button class="btn sm ghost escalate-request" title="Pass this to someone who can answer">Escalate…</button>` : '';
     return `<div class="msg agent input-request"><div class="msg-meta"><span class="role">${v.waitingFor?.reason === 'error' ? 'Needs attention' : 'Input requested'}</span><span class="msg-meta-gap"></span>${waitDismissHtml(v, (item) => item.wait)}${escalate}</div>${v.waitingFor?.reason === 'error' ? taskErrorHtml(entry.request.text, v.projectId, v.taskId) : `<div class="msg-text${md}">${renderWaitDetail(entry.request.text, v, math, formContext(entry))}</div>`}${entry.resourceReview ? resourceReviewPlaceholder() : ''}${explainMessageAffordance(entry, v)}</div>`;
+  }
+  if (entry.type === 'gap') {
+    const { from, to } = entry.gap;
+    const role = entry.conversationRole, count = to - from, page = Math.min(count, EARLIER_MESSAGES_PAGE);
+    const button = (way, label) => {
+      const loading = fillingConversationGap(v, role, from, way);
+      return `<button type="button" class="btn sm" data-gap-at="${from}" data-gap-way="${way}"${loading ? ' disabled aria-busy="true"' : ''}>${loading ? 'Loading…' : label}</button>`;
+    };
+    const plural = (n) => `${n.toLocaleString()} message${n === 1 ? '' : 's'}`;
+    return `<div class="conv-earlier conv-gap" data-gap-at="${from}">${count <= EARLIER_MESSAGES_PAGE ? button('later', `Show ${plural(count)}`)
+      : `${button('later', `Show ${page} later`)}<span class="conv-gap-count">${plural(count)}</span>${button('earlier', `Show ${page} earlier`)}`}</div>`;
   }
   if (entry.type === 'earlier-steps') {
     const { turn, missing } = entry.turn;

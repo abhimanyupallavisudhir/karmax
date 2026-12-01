@@ -109,10 +109,24 @@ export function bookmarkExcerpt(text: string, max = BOOKMARK_EXCERPT_MAX): strin
   return `${(space > max * 0.6 ? cut.slice(0, space) : cut).replace(/[\s,;:.–—-]+$/, '')}…`;
 }
 
-/** The copy a bookmark keeps of a message's text. */
+/** Half of a surrogate pair standing alone: no character, and not UTF-8. */
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
+/**
+ * `value` as every database stores it alike: PostgreSQL's `text` refuses
+ * U+0000 (the insert fails) and half of a surrogate pair (as UTF-8 it is
+ * U+FFFD), while SQLite keeps both; each becomes U+FFFD.
+ */
+export function storableText(value: string): string {
+  return String(value ?? '').replace(/\u0000/g, '\uFFFD').replace(LONE_SURROGATE, '\uFFFD');
+}
+
+/** The copy a bookmark keeps of a message's text: storable, and cut between characters past {@link BOOKMARK_TEXT_MAX}. */
 export function bookmarkText(text: string): string {
-  const value = String(text ?? '');
-  return value.length > BOOKMARK_TEXT_MAX ? `${value.slice(0, BOOKMARK_TEXT_MAX)}\n\n…` : value;
+  const value = storableText(text);
+  if (value.length <= BOOKMARK_TEXT_MAX) return value;
+  const end = /[\uD800-\uDBFF]/.test(value[BOOKMARK_TEXT_MAX - 1]!) ? BOOKMARK_TEXT_MAX - 1 : BOOKMARK_TEXT_MAX;
+  return `${value.slice(0, end)}\n\n…`;
 }
 
 /** Conversation order, as the console draws it: by when each message was

@@ -7771,9 +7771,12 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
 
   /** The newest `limit` turns begun by time `before` (inclusive: several may
    * have begun at once), for a page reading messages from before `turnsFrom`. */
-  async taskTurns(token: string, taskId: string, limit: number, before: number) {
+  async taskTurns(token: string, taskId: string, limit: number, before: number, after?: number) {
     const task = (await this.deps.store.getTask(taskId));
     (await this.require(token, 'list_events', { projectId: task?.projectId, taskId }));
+    // `after`: those overlapping a stretch of the conversation (messages read
+    // around one far back); turnsFrom then says nothing of earlier ones.
+    if (after !== undefined) return { turns: await this.deps.store.agentTurnsBetween(taskId, after, before, limit), turnsFrom: 0 };
     const turns = await this.deps.store.agentTurns(taskId, limit, before);
     return { turns, turnsFrom: turns.length < limit ? 0 : turns.at(-1)!.startedAt };
   }

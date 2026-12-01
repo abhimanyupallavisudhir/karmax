@@ -7,7 +7,7 @@ import { TokenAuthority } from '../src/platform/tokens.js';
 import { PLATFORM_API_CATALOG } from '../src/platform/catalog.js';
 import { projectBookmarkGallery } from '../src/platform/artifact-gallery.js';
 import { routeCapability } from '../src/gateway/server.js';
-import { bookmarkExcerpt, bookmarkText, sortBookmarks, BOOKMARK_TEXT_MAX } from '../src/domain/bookmarks.js';
+import { bookmarkExcerpt, bookmarkText, sortBookmarks, BOOKMARK_TEXT_MAX, BOOKMARKS_PER_TASK_MAX } from '../src/domain/bookmarks.js';
 import { storeBackends } from './helpers/store-backends.js';
 import { artifactGalleryFixture } from './helpers/artifact-gallery-fixture.js';
 
@@ -44,8 +44,8 @@ const MESSAGES = [
   { id: 'a4', role: 'agent', author: 'responder', text: 'You are welcome.', ts: 1_700_000_400_000 },
 ];
 
-async function fixture() {
-  const store = await Store.create(':memory:');
+async function fixture(open: () => Promise<Store> = () => Store.create(':memory:'), messages: Array<Record<string, unknown>> = MESSAGES) {
+  const store = await open();
   cleanup.push(() => store.close());
   await store.claimPersonalOrganization('owner');
   store.connectUserNames(() => [{ id: 'owner', name: 'Ann' }, { id: 'dev', name: 'Dev' }, { id: 'viewer', name: 'Vic' }]);
@@ -69,7 +69,7 @@ async function fixture() {
     createdBy: { kind: 'user', userId: 'owner' }, params: { prompt: 'ship', 'agent:do': { provider: 'mock' } } as any });
   await store.numberTask(task.id);
   await store.saveView(task.id, { taskId: task.id, title: 'Ship', workflow: 'software-dev', stage: 'do', status: 'active',
-    messages: MESSAGES, participants: [{ key: 'do', label: 'Agent', role: 'do', state: 'idle', messages: 2 }, { key: 'responder', label: 'Responder', role: 'responder', state: 'idle', messages: 1 }],
+    messages, participants: [{ key: 'do', label: 'Agent', role: 'do', state: 'idle', messages: 2 }, { key: 'responder', label: 'Responder', role: 'responder', state: 'idle', messages: 1 }],
     actions: [{ name: 'followUp', kind: 'signal', label: 'Send', enabled: true }], state: {}, updatedAt: 1 } as any);
   const agentToken = (await tokens.mint({ taskId: task.id, profileId: 'do', role: 'do', principal: `task-agent:${task.id}`, projectId: project.id,
     ceiling: ['task:read', 'task:conversation:message'] as any, grantorCaps: ['task:read', 'task:conversation:message'] as any })).token;
@@ -227,6 +227,90 @@ describe.each(storeBackends)('bookmark queries ($name)', ({ open }) => {
     expect(await store.removeBookmark(task.id, 'do', 'a1')).toBeUndefined();
     expect((await store.bookmarkRows(task.id)).map((item) => item.messageId)).toEqual(['a2']);
   });
+});
+
+/** The columns each index of `table` holds, as the database itself reports them (an expression index reports `(expression)`). */
+async function indexedColumns(store: Store, backend: string, table: string): Promise<Record<string, string[]>> {
+  const db = (store as any).db;
+  const out: Record<string, string[]> = {};
+  if (backend === 'PostgreSQL') {
+    const rows = await db.prepare(`SELECT ic.relname AS name, i.indexprs IS NOT NULL AS expr, array_to_string(ARRAY(
+        SELECT a.attname FROM unnest(i.indkey) WITH ORDINALITY k(attnum, n) JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum ORDER BY k.n), ',') AS cols
+      FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid JOIN pg_class ic ON ic.oid = i.indexrelid
+      WHERE c.relname = ? AND c.relnamespace = current_schema()::regnamespace`).all(table) as Array<{ name: string; expr: boolean; cols: string }>;
+    for (const row of rows) out[row.name] = [...(row.cols ? row.cols.split(',') : []), ...(row.expr ? ['(expression)'] : [])];
+  } else {
+    const indexes = await db.prepare(`SELECT name FROM pragma_index_list(?)`).all(table) as Array<{ name: string }>;
+    for (const { name } of indexes) {
+      const cols = await db.prepare(`SELECT name FROM pragma_index_info(?) ORDER BY seqno`).all(name) as Array<{ name: string | null }>;
+      out[name] = cols.map((col) => col.name ?? '(expression)');
+    }
+  }
+  return out;
+}
+
+describe.each(storeBackends)('bookmarks on $name: bounded keys, big and multi-byte copies, the limit', ({ name, open }) => {
+  it('indexes only the bounded key (task, transcript, message id), never the copy or a label', async () => {
+    const store = await open();
+    const indexes = await indexedColumns(store, name, 'task_bookmarks');
+    // The primary key, read back column by column (so an empty read cannot pass).
+    expect(Object.values(indexes)).toContainEqual(['taskId', 'role', 'messageId']);
+    for (const cols of Object.values(indexes)) expect(cols.every((col) => ['taskId', 'role', 'messageId'].includes(col))).toBe(true);
+    await store.close();
+  });
+
+  it('keeps a 200 KB message, an emoji one and a NUL whole, cuts an outsized one between characters, and takes the longest message id', async () => {
+    const big = 'x'.repeat(BOOKMARK_TEXT_MAX);
+    const emoji = '🙂'.repeat(BOOKMARK_TEXT_MAX / 2);
+    const longId = '界'.repeat(200);
+    const messages = [
+      { id: 'big', role: 'agent', text: big, ts: 1_700_000_000_000 },
+      { id: 'emoji', role: 'agent', text: emoji, ts: 1_700_000_001_000 },
+      { id: 'over', role: 'agent', text: `a${emoji}`, ts: 1_700_000_002_000 },
+      { id: 'nul', role: 'user', text: 'before\u0000after', ts: 1_700_000_003_000 },
+      { id: longId, role: 'user', text: 'a long id', ts: 1_700_000_004_000 },
+      { id: `${longId}界`, role: 'user', text: 'too long an id', ts: 1_700_000_005_000 },
+    ];
+    const f = await fixture(open, messages);
+    const owner = await f.tokenFor('user:owner');
+    for (const message of messages.slice(0, 5)) expect((await f.api.addBookmark(owner, f.task.id, { messageId: message.id })).created).toBe(true);
+    await expect(f.api.addBookmark(owner, f.task.id, { messageId: `${longId}界` })).rejects.toThrow(/messageId/);
+    const text = async (id: string) => (await f.api.getBookmark(owner, f.task.id, id)).text!;
+    expect(await text('big')).toBe(big);
+    // 400 KB of UTF-8, whole.
+    expect(await text('emoji')).toBe(emoji);
+    // One character over: cut before the emoji the limit would split, never half of one.
+    const over = await text('over');
+    expect(over).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+    expect(over).toBe(`a${'🙂'.repeat(BOOKMARK_TEXT_MAX / 2 - 1)}\n\n…`);
+    // PostgreSQL's text cannot hold U+0000: it stands as U+FFFD on both.
+    expect(await text('nul')).toBe('before�after');
+    expect((await f.api.getBookmark(owner, f.task.id, longId)).messageId).toBe(longId);
+    expect((await f.api.listBookmarks(owner, f.task.id)).bookmarks.map((item) => item.messageId)).toEqual(['big', 'emoji', 'over', 'nul', longId]);
+    expect(await f.api.removeBookmark(owner, f.task.id, longId)).toEqual({ removed: true });
+  });
+
+  it(`stops at ${BOOKMARKS_PER_TASK_MAX} per task, also when many are added at once`, async () => {
+    const messages = Array.from({ length: BOOKMARKS_PER_TASK_MAX + 5 }, (_, i) => ({ id: `m${i}`, role: 'agent', text: `Message ${i} 🙂`, ts: 1_700_000_000_000 + i }));
+    const f = await fixture(open, messages);
+    const owner = await f.tokenFor('user:owner');
+    // Fifty at a time: concurrent enough to race the count, within the store's request capacity (#1104).
+    const results: PromiseSettledResult<unknown>[] = [];
+    for (let i = 0; i < messages.length; i += 50) {
+      results.push(...await Promise.allSettled(messages.slice(i, i + 50).map((message) => f.api.addBookmark(owner, f.task.id, { messageId: message.id }))));
+    }
+    const refused = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected');
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(BOOKMARKS_PER_TASK_MAX);
+    expect(refused).toHaveLength(5);
+    for (const result of refused) expect(result.reason).toMatchObject({ status: 409 });
+    expect((await f.api.listBookmarks(owner, f.task.id)).bookmarks).toHaveLength(BOOKMARKS_PER_TASK_MAX);
+    // Taking one down makes room for one.
+    const kept = (await f.store.bookmarkRows(f.task.id)).map((row) => row.messageId);
+    const missing = messages.find((message) => !kept.includes(message.id))!.id;
+    await f.api.removeBookmark(owner, f.task.id, kept[0]!);
+    expect((await f.api.addBookmark(owner, f.task.id, { messageId: missing })).created).toBe(true);
+    await expect(f.api.addBookmark(owner, f.task.id, { messageId: kept[0]! })).rejects.toMatchObject({ status: 409 });
+  }, 120_000);
 });
 
 describe('bookmarks under Artifacts in Files', () => {
