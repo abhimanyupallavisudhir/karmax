@@ -64,9 +64,10 @@ describe('the project’s Avatār at work, one switch at a time (real Temporal +
     const { project, judge } = await judged({ answers: true });
     // (Its answer is what its tool said: the mock's reply when it says nothing else.)
     await script(project.id, 'responder', '@tool my_authorization {}');
+    // Its agent asks the task's usual input route — the project's Responder.
     const task = await h.api.createTask(await tokenFor('dev', project.id), { projectId: project.id, workflow: 'software-dev',
-      params: { 'agent:do': { provider: 'mock' }, prompt: 'Start.\n@write a.txt :: one\n@incomplete' } });
-    await expect.poll(async () => (await view(task.id)).stage, { timeout: 60_000 }).toBe('review');
+      params: { 'agent:do': { provider: 'mock' }, prompt: 'Start.\n@write a.txt :: one\n@pause 30 :: input -- May I write a.txt?' } });
+    await expect.poll(async () => said(await view(task.id), 'responder'), { timeout: 60_000 }).toMatch(/my_authorization: /);
     const v = await view(task.id);
     expect(forksJudge(v, 'responder', judge.id)).toBe(true);
     // It answered, as the Avatār: a Project maintainer's reach in a developer's task.
