@@ -109,4 +109,33 @@ describe.each(storeBackends)('Review lists only the resources a task changed ($n
     const files = (await h.resources.verifyRevision(t.task.projectId, f.weights.id, weights!.current!, 0, 10)).files;
     expect(files.map((file) => file.path).sort()).toEqual(['model.bin', 'notes/new.txt']);
   }, 240_000);
+
+  it('a task that deletes every file of a resource is listed as removing them, and Confirm publishes it empty', async () => {
+    const f = await fixture('emptied');
+    const [weightsBefore, corpusBefore] = await f.published();
+    const t = await f.run('emptier', ['@run rm weights/model.bin weights/config.json']);
+    expect(fs.readdirSync(t.at('weights'))).toEqual([]);
+    for (const query of ['?summary=metadata', '']) {
+      const rows = await listed(t.task.id, query);
+      expect(rows).toEqual([expect.objectContaining({ resource: expect.objectContaining({ id: f.weights.id }),
+        summary: expect.objectContaining({ added: 0, modified: 0, deleted: 2,
+          changedPaths: expect.arrayContaining(['model.bin', 'config.json']) }) })]);
+      expect(rows[0].pendingInspection).toBeUndefined();
+    }
+    await t.handle.signal('confirm');
+    expect(await t.handle.result()).toMatchObject({ stage: 'done' });
+    const [weights, corpus] = await f.published();
+    expect(corpus).toEqual(corpusBefore);
+    expect(weights!.current).not.toBe(weightsBefore!.current);
+    const published = (await h.store.getResourceRevision(weights!.current!))!;
+    expect(published).toMatchObject({ files: 0, bytes: 0 });
+    expect((await h.resources.verifyRevision(t.task.projectId, f.weights.id, published.id, 0, 10)).files).toEqual([]);
+    // The empty version is restored as an empty folder, and is a baseline like any other.
+    const next = await f.run('refiller', ['@run test -d weights && ls -A weights > weights-listing.txt', '@write weights/fresh.bin ::fresh']);
+    expect(fs.readFileSync(next.at('weights-listing.txt'), 'utf8')).toBe('');
+    expect(await listed(next.task.id)).toEqual([expect.objectContaining({ resource: expect.objectContaining({ id: f.weights.id }),
+      summary: expect.objectContaining({ added: 1, modified: 0, deleted: 0, changedPaths: ['fresh.bin'] }) })]);
+    await next.handle.signal('cancel');
+    await next.handle.result().catch(() => undefined);
+  }, 360_000);
 });
