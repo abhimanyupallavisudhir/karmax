@@ -261,7 +261,10 @@ describe('a task without a computer, in the console', () => {
     expect(await file.textContent()).toContain('invoice.txt');
     // A wiki page, from the [[ menu.
     await box.pressSequentially('Which of [[pla');
-    const option = page.locator('.wiki-mention-menu .wm-opt', { hasText: 'billing/plans' });
+    // The highlighted option, which is what Enter picks: a menu for an earlier
+    // keystroke ("[[p", "[[pl") may still be up, listing billing/plans below
+    // the billing/* folder, until the answer for "[[pla" replaces it.
+    const option = page.locator('.wiki-mention-menu .wm-opt.active', { hasText: 'billing/plans' });
     await option.waitFor({ timeout: 10_000 });
     await shot('wiki-menu');
     await box.press('Enter');
