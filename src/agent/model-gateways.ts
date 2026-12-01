@@ -32,6 +32,7 @@ import type { Store } from '../store/db.js';
 import { includedModel, isIncludedModel } from './included-model.js';
 import { catalogueModelId, modelListPrice, openRouterApiBase, openRouterPrices, type ModelPrice } from './model-prices.js';
 import { defaultModel } from './profiles.js';
+import { CODEX_FALLBACK_DEFAULT_MODEL } from './codex-models.js';
 
 /** The harnesses a gateway can serve: Claude Code speaks Anthropic's Messages
  * API, Codex OpenAI's Responses API. */
@@ -139,7 +140,9 @@ export async function modelGatewaysView(store: Store, broker: CredentialBroker, 
 
 /** The model a profile runs, as matched against what a gateway serves. */
 export function harnessModel(profile: Pick<AgentProfile, 'provider' | 'model'>): string | undefined {
-  return profile.model ?? defaultModel(profile.provider);
+  // Codex's default is its login's; a gateway has no login, so it names one.
+  return profile.model ?? defaultModel(profile.provider)
+    ?? (profile.provider === 'codex' ? CODEX_FALLBACK_DEFAULT_MODEL : undefined);
 }
 
 const bare = (model: string) => model.replace(/\[[^\]]*\]$/, '');

@@ -223,6 +223,14 @@ export function toolsUnavailableActivity(names: readonly string[]) {
     title: `Started without ${names.join(', ')}`, detail: "These tools didn't start; the agent carries on without them." };
 }
 
+/** A turn ran on the nearest model its login offers because the login does
+ * not offer the one asked for (retired, or newer than the harness). */
+export function modelReplacedActivity(asked: string, ran: string) {
+  return { id: 'model-replaced', kind: 'status' as const, phase: 'completed' as const,
+    title: `Ran on ${ran}: ${asked} isn't offered for this login`,
+    detail: "Not in this login's model list (retired, or not yet supported), so the turn used the nearest one it lists. Choose another model in Parameters." };
+}
+
 /** A provider rejected requests from a login it had just proven valid. Neither
  * a person signing in again nor login rotation can fix that, so it is retried
  * as infrastructure until the provider recovers, never parked as a dead login. */

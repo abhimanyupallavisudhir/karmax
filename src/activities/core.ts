@@ -4414,6 +4414,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           // MCP servers the workflow gives its agents (SPEC §7.5).
           agentMcp: computerless ? [] : [...(args.task.workflow ? manifest(args.task.workflow)?.agentMcp ?? [] : []), ...chosenMcp],
           ...(activityAttempt > 1 ? { toolsOptional: true } : {}),
+          // Codex picks a model itself when its login lacks the one asked for.
+          ...(profile.provider === 'codex' ? { allowedModels: (await store.getOrganizationUsagePolicy(organizationId)).allowedModels } : {}),
         } }, {
           adapters: deps.adapters,
           onProviderStart: async () => {
