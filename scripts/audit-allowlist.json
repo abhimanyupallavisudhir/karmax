@@ -1,1 +1,8 @@
-[]
+[
+  {
+    "id": "GHSA-25mm-r35j-6hgm",
+    "package": "tar",
+    "reason": "UnpackSync never finishes a sync-stream extraction after a failing entry (a hang, no file write). It affects tar >=7.5.22 <8.0.0 and is fixed only in tar 8, a major version both dependents exclude (e2b and @daytona/sdk declare tar ^7.5.22). Neither extracts anything: e2b imports tar only for create() in spoolTarArchive (template build context upload), and @daytona/sdk only for create() in ObjectStorage (image context upload). No src/ or scripts/ file imports tar. So no UnpackSync, or any Unpack, runs here. Look again when either SDK moves to tar 8.",
+    "expires": "2026-12-31"
+  }
+]
