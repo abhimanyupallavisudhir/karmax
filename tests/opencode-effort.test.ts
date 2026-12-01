@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { AcpAdapter } from '../src/agent/acp.js';
 import { openCodeKeyModels, parseOpenCodeModels } from '../src/agent/models.js';
 import { localProviderCli } from '../src/agent/provider-cli.js';
+import { openCodeTestHome } from './helpers/opencode-home.js';
 
 /**
  * Effort for OpenCode models (task #1099): the model field offered no effort
@@ -111,17 +112,7 @@ describe.skipIf(!haveOpenCode)('the chosen effort on the request OpenCode sends'
     requests = [];
     const vendor = model.slice(0, model.indexOf('/'));
     const home = path.join(dir, `home-${vendor}`);
-    const config = path.join(home, 'config', 'opencode');
-    fs.mkdirSync(path.join(config, 'node_modules'), { recursive: true });
-    fs.writeFileSync(path.join(config, 'opencode.json'),
-      JSON.stringify({ provider: { [vendor]: { options: { baseURL: base } } } }));
-    // OpenCode npm-installs @opencode-ai/plugin (~60 MB) into a config directory
-    // it has not seen, and starts only once that is done: on a CI runner's cold
-    // npm cache that took over 120 s per vendor (2026-12-01). It skips the install
-    // when node_modules exists and the lockfile lists the package; these turns
-    // load no plugin, so the test needs neither npm nor the network.
-    fs.writeFileSync(path.join(config, 'package-lock.json'),
-      JSON.stringify({ lockfileVersion: 3, packages: { '': { dependencies: { '@opencode-ai/plugin': '*' } } } }));
+    openCodeTestHome(home, { provider: { [vendor]: { options: { baseURL: base } } } });
     const world = path.join(dir, 'world');
     fs.mkdirSync(world, { recursive: true });
     const notes: string[] = [];

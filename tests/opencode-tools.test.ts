@@ -5,6 +5,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { AcpAdapter } from '../src/agent/acp.js';
 import { localProviderCli } from '../src/agent/provider-cli.js';
+import { openCodeTestHome } from './helpers/opencode-home.js';
 
 /**
  * What the pinned OpenCode offers and sends when tavya runs it (admin_docs #8,
@@ -88,9 +89,7 @@ describe.skipIf(!haveOpenCode)('the tools OpenCode runs with in tavya', () => {
   async function turn(file: string, content: string) {
     requests = [];
     const home = path.join(dir, 'home');
-    fs.mkdirSync(path.join(home, 'config', 'opencode'), { recursive: true });
-    fs.writeFileSync(path.join(home, 'config', 'opencode', 'opencode.json'),
-      JSON.stringify({ provider: { openrouter: { options: { baseURL: base } } } }));
+    openCodeTestHome(home, { provider: { openrouter: { options: { baseURL: base } } } });
     const world = path.join(dir, 'world');
     fs.mkdirSync(world, { recursive: true });
     readPath = path.join(world, file);
