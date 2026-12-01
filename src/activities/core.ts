@@ -24,7 +24,9 @@ import { mapBatches } from '../util/async-batch.js';
 import { ResourceConflictError, type ResourceRefresh, type ResourceSaveProgress, type StagingProgress } from '../world/resources.js';
 import { ResourceKeptChangingError } from '../world/resource-conflict.js';
 import { timingEnabled, installationTiming, withTiming, timed } from '../timing/index.js';
-import { McpConnections } from '../mcp/connections/store.js';
+import { McpConnections, type McpConnection } from '../mcp/connections/store.js';
+import { McpElicitations } from '../platform/mcp-elicitations.js';
+import { PROJECT_OWNER_CAPABILITY } from '../platform/owner-authority.js';
 import { preserveReviewArtifacts, unsavedReviewArtifacts } from '../store/review-artifacts.js';
 import { prepareConnections } from '../mcp/connections/runtime.js';
 import { checkoutBranches, expectedTaskRemoteHeads } from '../world/publication.js';
@@ -4342,7 +4344,19 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const unreadyTools: string[] = [];
         const chosenMcp = profile.mcpConnections === undefined || computerless ? [] : await timed('tool.connection.prepare', () => prepareConnections(
           deps.broker ? new McpConnections(store, deps.broker, organizationId) : undefined, world, profile.mcpConnections!, args.task.projectId, args.taskId, (cleanup) => { mcpCleanup = cleanup; },
-          (values) => secrets.add(...values), { toolsOptional: activityAttempt > 1, onUnavailable: (name) => unreadyTools.push(name) }));
+          (values) => secrets.add(...values), { toolsOptional: activityAttempt > 1, onUnavailable: (name) => unreadyTools.push(name),
+            // A server's question goes to whoever keeps the connection, as a card in this task (wiki features/mcp-elicitation).
+            ...(deps.broker ? { elicit: (() => {
+              const elicitations = new McpElicitations({ store, broker: deps.broker, authorization: deps.authorization,
+                emit: async (event) => { await record(event.taskId, event.type, event.payload); } });
+              return ({ connection, tool, args: toolArgs, params, signal: stop }: { connection: McpConnection; tool?: string; args?: unknown; params: unknown; signal: AbortSignal }) => elicitations.ask({
+                organizationId, projectId: args.task.projectId, taskId: args.taskId, role: args.role, tool, args: toolArgs, params,
+                signal: signal ? AbortSignal.any([stop, signal]) : stop,
+                source: { kind: 'tools', connectionId: connection.id, label: connection.label,
+                  server: connection.transport.type === 'stdio' ? path.basename(connection.transport.command) : new URL(connection.transport.url).host },
+                deciders: connection.projectId ? { capability: PROJECT_OWNER_CAPABILITY, projectId: connection.projectId } : { capability: 'organization:edit' },
+              });
+            })() } : {}) }));
         // A retry goes on without a tool that still would not start; the agent and the conversation are told.
         if (unreadyTools.length) (await record(args.taskId, 'agent.activity', { ...toolsUnavailableActivity(unreadyTools),
           role: args.role, attempt: activityAttempt, workflowRunId,

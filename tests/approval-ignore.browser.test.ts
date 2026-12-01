@@ -32,6 +32,8 @@ it('ignores each kind of approval request without deciding it', async () => {
         '/api/repository-access-requests': state.repositoryAccessRequests!,
         '/api/vault/items': [{ id: 'item', label: 'GitHub login', type: 'login' }] };
       if (route.request().method() === 'GET' && lists[url.pathname]) return route.fulfill({ json: lists[url.pathname] });
+      // An app's questions (MCP elicitation) are answered, not ignored, on the card: none here.
+      if (route.request().method() === 'GET' && /^\/api\/tasks\/[^/]+\/elicitations$/.test(url.pathname)) return route.fulfill({ json: [] });
       const ignore = (rows: any[], field = 'dismissed') => {
         rows[0][field] = { by: 'user:user', at: Date.now() };
         dismissed.push(rows === state.approvalRequests ? 'credential' : rows === state.permissionRequests ? 'permission'

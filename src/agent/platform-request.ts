@@ -6,7 +6,7 @@ export async function turnPlatformRequest(options: {
   const base = process.env.KARMAX_GATEWAY_URL ?? 'http://127.0.0.1:4505';
   const response = await fetch(`${base}${options.path}`, {
     method: options.method,
-    signal: AbortSignal.any([AbortSignal.timeout(30_000), ...(options.signal ? [options.signal] : [])]),
+    signal: AbortSignal.any([AbortSignal.timeout(platformRequestTimeout(options.method, options.path)), ...(options.signal ? [options.signal] : [])]),
     headers: { authorization: `Bearer ${options.token}`, 'content-type': 'application/json' },
     ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
   });
@@ -29,4 +29,14 @@ export async function turnPlatformRequest(options: {
   const value = response.headers.get('content-type')?.includes('json') && text ? JSON.parse(text) : text;
   if (!response.ok) throw new Error((value as any)?.error ?? `HTTP ${response.status}`);
   return value;
+}
+
+/**
+ * How long the agent waits for the gateway. An app tool call outlasts the
+ * rest: its server may work for a minute (three with progress), and may ask a
+ * person, whose answer it waits for for two minutes (wiki
+ * features/mcp-elicitation) — so it must not give up before the gateway does.
+ */
+export function platformRequestTimeout(method: string, path: string): number {
+  return method === 'POST' && /^\/api\/connections\/[^/]+\/execute$/.test(path) ? 360_000 : 30_000;
 }
