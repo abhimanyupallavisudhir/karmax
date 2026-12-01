@@ -20,6 +20,22 @@ const host = arch && ['linux', 'darwin'].includes(process.platform) ? `${process
 const wanted = [...new Set(['linux-amd64', 'linux-arm64', ...(host ? [host] : [])])];
 const sha256 = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
+// GitHub's release downloads fail now and then for a minute (HTTP 5xx, or an
+// unlisted 618 in CI #3350 and #3356); a few tries a few seconds apart ride it out.
+async function download(url, tries = 5) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      const response = await fetch(url);
+      if (!response.ok) throw new Error(`downloading ${url}: HTTP ${response.status}`);
+      return Buffer.from(await response.arrayBuffer());
+    } catch (error) {
+      if (attempt >= tries) throw error;
+      console.error(`restic: ${error instanceof Error ? error.message : String(error)}; retrying`);
+      await new Promise((resolve) => setTimeout(resolve, 2000 * attempt));
+    }
+  }
+}
+
 async function install(platform) {
   const pinned = release.binaries[platform];
   const out = path.join(target, `restic-${platform}`);
@@ -28,10 +44,8 @@ async function install(platform) {
   const archive = path.join(cache, `restic_${release.version}_${platform.replace('-', '_')}.bz2`);
   if (!fs.existsSync(archive) || sha256(archive) !== pinned.archive) {
     const url = `https://github.com/restic/restic/releases/download/v${release.version}/restic_${release.version}_${platform.replace('-', '_')}.bz2`;
-    const response = await fetch(url);
-    if (!response.ok) throw new Error(`downloading ${url}: HTTP ${response.status}`);
     const temporary = `${archive}.${process.pid}.tmp`;
-    fs.writeFileSync(temporary, Buffer.from(await response.arrayBuffer()));
+    fs.writeFileSync(temporary, await download(url));
     if (sha256(temporary) !== pinned.archive) { fs.rmSync(temporary); throw new Error(`${url} does not match its pinned digest`); }
     fs.renameSync(temporary, archive);
   }

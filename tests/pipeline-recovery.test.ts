@@ -602,6 +602,27 @@ describe('software-dev pipeline: follow-ups, confirmation modes and recovery (re
     await handle.result();
   }, 60_000);
 
+  // tavya-error f09e12b58cece40d again (2026-11-30): an HTML "Access Denied" page saved
+  // as a .pdf, attached by OpenCode's read tool as a PDF, and Google refused every
+  // request of that session ("Request contains an invalid argument").
+  it('restarts Do on a fresh session, told why, when the provider refuses what the session holds', async () => {
+    const repo = await h.makeRepo('app-content-refused');
+    const taskId = newId('task');
+    const handle = await h.client.workflow.start('softwareDev', {
+      taskQueue: TASK_QUEUE, workflowId: taskId,
+      args: [input({ taskId, repo, title: 'Refused', prompt: 'Start.\n@incomplete', resolveAgentEnabled: false })],
+    });
+    await expect.poll(async () => (await view(handle)).stage, { timeout: 15_000 }).toBe('review');
+    await handle.signal('followUp', { id: 'f1', role: 'user', text: '@overflow refused\n@review carried on', ts: 0 });
+    await expect.poll(async () => (await view(handle)).messages.some((m: any) => m.role === 'agent' && m.text?.includes('fresh session, told why')),
+      { timeout: 30_000 }).toBe(true);
+    await expect.poll(async () => (await view(handle)).stage, { timeout: 15_000 }).toBe('review');
+    expect((await view(handle)).error).toBeUndefined();
+    expect((await h.store.eventsSince(taskId, 0)).some((e) => e.type === 'resolve.auto')).toBe(false);
+    await handle.signal('cancel');
+    await handle.result();
+  }, 60_000);
+
   it('asks a person when even a fresh session is larger than the model\'s context', async () => {
     const repo = await h.makeRepo('app-context-overflow-fresh');
     const taskId = newId('task');
@@ -614,7 +635,7 @@ describe('software-dev pipeline: follow-ups, confirmation modes and recovery (re
     await expect.poll(async () => (await view(handle)).stage, { timeout: 30_000 }).toBe('escalated');
     const v = await view(handle);
     expect(v.status).toBe('blocked');
-    expect(v.error).toMatch(/prompt is too long.*too large for the model even in a fresh session/);
+    expect(v.error).toMatch(/prompt is too long.*refuses this conversation even in a fresh session/);
     expect((await h.store.eventsSince(taskId, 0)).some((e) => e.type === 'resolve.auto')).toBe(false);
     await handle.signal('cancel');
     await handle.result();
