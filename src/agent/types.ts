@@ -12,6 +12,8 @@ import { World } from '../world/types.js';
 export interface PlatformToolContext {
   /** The task this turn belongs to (its world's handle id where absent). */
   taskId?: string;
+  /** The role this turn's agent plays in it (a Reviewer is `confirm`). */
+  role?: AgentRole;
   /** Do-agent ONLY: declare that the completed, committed proposal is ready to
    *  publish and enter Review. This is deliberately distinct from merely ending
    *  a model turn or asking a human for input. */
