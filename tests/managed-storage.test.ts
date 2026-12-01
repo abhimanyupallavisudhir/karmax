@@ -3,7 +3,8 @@ import { Pool } from 'pg';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Store } from '../src/store/db.js';
+import { resourceRevisionRow, Store } from '../src/store/db.js';
+import { previewDataRetention } from '../src/store/data-retention.js';
 import { LocalObjectStore } from '../src/store/objects.js';
 import { StorageLocationService } from '../src/store/storage-locations.js';
 import { Vault } from '../src/autonomy/vault.js';
@@ -204,6 +205,100 @@ describe.each(BACKENDS)('%s', (name) => {
       // Its snapshot is forgotten and its data pruned.
       expect(await f.snapshots(data.id)).not.toContain(replacedRecently.rootDigest);
       expect(await f.store.kvEntries('restic-prune:')).toEqual([]);
+    });
+
+    describe('preview of what long-finished tasks still hold', () => {
+      /** Two old versions, a replacement, and a recent current one; `hold` makes a finished task hold the first. */
+      async function held(status = 'done', endedDaysAgo: number | null = 60, state: 'released' | 'hibernated' | 'parked' | 'ready' = 'released') {
+        const f = (await fixture({ hosted: true }));
+        const now = Date.now();
+        const data = (await f.attachment('data'));
+        const version = async (fill: number, daysAgo: number) => {
+          const revision = (await f.resources.importFiles(data.id, [{ path: 'file.bin', data: Buffer.alloc(64, fill) }]));
+          (await f.store.db.prepare('UPDATE resource_revisions SET createdAt=? WHERE id=?').run(now - daysAgo * DAY, revision.id));
+          return revision;
+        };
+        const old = (await version(1, 90));
+        (await version(2, 80));
+        const capture = (await f.checkpointRevision(data.id, Buffer.alloc(64, 9), now - 70 * DAY));
+        (await version(3, 2));
+        const at = endedDaysAgo === null ? null : now - endedDaysAgo * DAY;
+        const task = (await f.task(status, status === 'done' ? at ?? undefined : undefined));
+        (await f.store.db.prepare('UPDATE tasks SET statusChangedAt=? WHERE id=?').run(at, task.id));
+        (await f.world(task.id, state));
+        (await f.store.createResourceLease({ attachmentId: data.id, revisionId: old.id, taskId: task.id, worldId: task.id,
+          worldGeneration: 1, access: 'write', state: 'active' } as any));
+        (await f.store.kvSet(`resource-checkpoint:${task.id}:${data.id}`, JSON.stringify({ leaseId: 'lease', revisionId: capture.id })));
+        const preview = () => previewDataRetention(async (sql) => (await f.store.db.prepare(sql).all()) as any[], resourceRevisionRow,
+          { now, finishedBefore: now - 30 * DAY, replacedBefore: now - 30 * DAY, capturesBefore: now - DAY });
+        return { ...f, now, data, old, capture, finished: task, preview };
+      }
+      const nothing = { versions: 0, captures: 0 };
+
+      it.each([['done', 'released'], ['cancelled', 'hibernated']] as const)(
+        'finds what a %s task with a %s world holds, and changes nothing', async (status, state) => {
+          const f = (await held(status, 60, state));
+          const dump = async () => JSON.stringify([await f.store.db.prepare('SELECT * FROM resource_revisions ORDER BY id').all(),
+            await f.store.db.prepare('SELECT * FROM resource_leases ORDER BY id').all(),
+            await f.store.db.prepare('SELECT k, v FROM kv ORDER BY k').all(),
+            await f.store.db.prepare('SELECT * FROM object_tombstones').all()]);
+          const before = (await dump());
+          const report = (await f.preview());
+          expect(report.today).toEqual(nothing);
+          expect(report.stale).toEqual({ tasks: 1, leases: 1, baselines: 1, deliveries: 0 });
+          expect(report.released).toEqual({ versions: 1, captures: 1 });
+          expect(report.resources).toMatchObject([{ attachmentId: f.data.id, versions: 1, captures: 1 }]);
+          expect(report.resources[0]!.atMostBytes).toBeLessThanOrEqual(report.resources[0]!.storedBytes);
+          expect((await dump())).toBe(before);
+          // The retention that runs still keeps both.
+          const ran = (await f.service.run(f.now));
+          expect([ran.expiredVersions, ran.deletedRevisions]).toEqual([0, 0]);
+          expect((await f.store.getResourceRevision(f.old.id))).toBeDefined();
+          expect((await f.store.getResourceRevision(f.capture.id))).toBeDefined();
+        });
+
+      it.each([
+        ['a task that still waits', 'waiting', 60, 'released'],
+        ['a failed task', 'failed', 60, 'released'],
+        ['a task that ended recently', 'done', 10, 'released'],
+        ['a cancelled task with no recorded date', 'cancelled', null, 'released'],
+        ['a parked world', 'done', 60, 'parked'],
+        ['a live world', 'cancelled', 60, 'ready'],
+      ] as const)('keeps what %s holds', async (_label, status, endedDaysAgo, state) => {
+        const report = (await (await held(status, endedDaysAgo, state)).preview());
+        expect(report.stale).toEqual({ tasks: 0, leases: 0, baselines: 0, deliveries: 0 });
+        expect(report.released).toEqual(nothing);
+      });
+
+      it('keeps what a finished task holds while its workspace can be restored or its world is unknown', async () => {
+        const f = (await held());
+        (await f.worldCheckpoint(f.finished.id, f.now - 40 * DAY));
+        expect((await f.preview()).released).toEqual(nothing);
+        (await f.store.db.prepare('DELETE FROM world_checkpoints').run());
+        expect((await f.preview()).released).toEqual({ versions: 1, captures: 1 });
+        (await f.store.db.prepare('DELETE FROM world_instances').run());
+        expect((await f.preview()).released).toEqual(nothing);
+      });
+
+      it('keeps a version something else holds too', async () => {
+        const f = (await held());
+        const working = (await f.task('active'));
+        (await f.store.createResourceLease({ attachmentId: f.data.id, revisionId: f.old.id, taskId: working.id, worldId: working.id,
+          worldGeneration: 1, access: 'write', state: 'active' } as any));
+        expect((await f.preview()).released).toEqual({ versions: 0, captures: 1 });
+      });
+
+      it('releases a delivery only when the sub-task and its parent are both long finished', async () => {
+        const f = (await held());
+        (await f.store.db.prepare("UPDATE resource_leases SET state='released'").run());
+        const parent = (await f.task('waiting'));
+        (await f.world(parent.id, 'released'));
+        (await f.store.kvSet(`resource-delivered:${parent.id}:${f.data.id}:${f.finished.id}`, f.old.id));
+        expect((await f.preview())).toMatchObject({ stale: { deliveries: 0 }, released: { versions: 0 } });
+        (await f.store.db.prepare('UPDATE tasks SET lastView=?, statusChangedAt=? WHERE id=?')
+          .run(JSON.stringify({ status: 'done' }), f.now - 60 * DAY, parent.id));
+        expect((await f.preview())).toMatchObject({ stale: { deliveries: 1 }, released: { versions: 1 } });
+      });
     });
 
     it('keeps every data version on a private installation', async () => {
