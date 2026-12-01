@@ -6540,7 +6540,7 @@ function connectWs() {
       && S.attemptGroup.principalAttemptId !== ev.taskId;
     const fired = ev.type === 'view.updated' && !!ev.taskId && noteTriggerFired(ev.taskId);
     const patchedList = currentProject && patchTaskListFromEvent(ev) || fired;
-    if (ev.type === 'review.updated' || ev.type.startsWith('resource.')) {
+    if (ev.type === 'review.updated' || ev.type === 'checkpoint.created' || ev.type.startsWith('resource.')) {
       resourceReviewCache.delete(ev.taskId); resourceInventoryCache.delete(ev.taskId);
     }
     if (S.selected && ev.taskId === S.selected) {
@@ -14512,6 +14512,16 @@ function resourceReviewNeedsAction(item, all = []) {
   return item.resource.publish === 'review' && !item.summary.promoted
     && item.summary.added + item.summary.modified + item.summary.deleted > 0;
 }
+// How much a listed resource changes, and which files on hover.
+function resourceChangeSize(item) {
+  if (!item.summary) return item.candidate ? ''
+    : `<span class="resource-change-size" title="${esc(item.error || 'Updated on confirmation if its files changed.')}">Not compared</span>`;
+  const { added, modified, deleted, changedPaths = [] } = item.summary;
+  const size = [[added, 'added'], [modified, 'changed'], [deleted, 'removed']].filter(([n]) => n).map(([n, what]) => `${n.toLocaleString()} ${what}`).join(', ');
+  const more = added + modified + deleted - Math.min(changedPaths.length, 10);
+  const files = [...changedPaths.slice(0, 10), ...(changedPaths.length && more > 0 ? [`and ${more.toLocaleString()} more`] : [])].join('\n');
+  return `<span class="resource-change-size" title="${esc(files)}">${esc(size)}</span>`;
+}
 
 async function wireResourceReview(v, force = false) {
   const wrap = document.getElementById('review-resources');
@@ -14519,7 +14529,8 @@ async function wireResourceReview(v, force = false) {
   const isCurrent = beginAsyncElementRender(wrap);
   try {
     const all = await loadResourceReview(v, force);
-    const items = all.filter((item) => resourceReviewNeedsAction(item, all));
+    // Until its copies are compared (as it enters Review), none is known to have changed.
+    const items = all.filter((item) => resourceReviewNeedsAction(item, all) && !(item.pendingInspection && v.status === 'active'));
     if (!isCurrent()) return;
     if (!items.length) {
       wrap.classList.add('hidden');
@@ -14534,14 +14545,14 @@ async function wireResourceReview(v, force = false) {
         return `<div class="resource-review-row"><div class="resource-review-name"><b>${esc(item.candidate.sourcePath || item.resource.name)}</b></div><div class="resource-review-controls"><span class="task-sub" style="color:var(--danger)" title="${esc(`Couldn’t save a snapshot: ${item.candidate.error}`)}">Not saved</span></div></div>`;
       const resource = item.resource;
       const target = resource.target?.kind === 'path' ? resource.target.path : resource.target?.name;
-      const detail = item.error || (item.candidate ? 'New resource' : 'Update if changed');
+      const detail = item.error || (item.candidate ? 'New resource' : target || '');
       const legacy = item.automaticReview === false;
       const controls = item.candidate?.state === 'discarding'
         ? `<span class="task-sub">Discard pending</span>${legacy ? `<button class="btn sm resource-legacy" data-resource-id="${esc(resource.id)}" data-action="discard">Retry discard</button>` : ''}`
         : legacy
         ? `<button class="btn sm resource-legacy" data-resource-id="${esc(resource.id)}" data-action="${item.candidate ? 'adopt' : 'promote'}">${item.candidate ? 'Adopt' : 'Update'}</button><button class="btn sm resource-legacy" data-resource-id="${esc(resource.id)}" data-action="discard">Discard</button>`
         : `${resourceNotSaved(item) ? `<span class="task-sub resource-not-saved" style="color:var(--danger)" title="${esc(`Couldn’t save it: ${item.candidate.error}`)}">Not saved</span>` : ''}<span class="task-sub resource-selection-state">${item.excluded ? 'Excluded' : 'Included'}</span><button class="btn sm resource-exclude" data-resource-id="${esc(resource.id)}" aria-label="${item.excluded ? 'Include' : 'Exclude'} ${esc(resource.name)}" aria-pressed="${!!item.excluded}" ${item.selectionFrozen || v.state?.applyingResources ? 'disabled' : ''}>${item.excluded ? 'Include' : 'Exclude'}</button>`;
-      return `<div class="resource-review-row"><div class="resource-review-name"><b>${esc(resource.name)}</b><span class="task-sub" title="${esc(detail)}">${esc(target || detail)}</span></div><div class="resource-review-controls">${controls}</div></div>`;
+      return `<div class="resource-review-row"><div class="resource-review-name"><b>${esc(resource.name)}</b><span class="task-sub">${resourceChangeSize(item)}<span class="resource-review-path" title="${esc(detail)}">${esc(target || detail)}</span></span></div><div class="resource-review-controls">${controls}</div></div>`;
     }).join('')}</div>`;
     if (atBottom) thread.scrollTop = thread.scrollHeight;
     wrap.querySelectorAll('.resource-exclude').forEach((button) => {

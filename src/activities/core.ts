@@ -7,7 +7,7 @@ import { CheckpointRefusedError } from '../world/checkpoint-chunks.js';
 import { conversationFor, participantLabel, workDigest } from '../domain/participants.js';
 import { forkSourceRole } from '../domain/forks.js';
 import { refusedFormsNotice, withRefusedForms } from '../domain/message-forms.js';
-import { gitDerivedReviewSummary, isGitDerivedReviewSummary, withoutPlatformPaths, workspaceReviewSummary, type ChangedFilesReview } from '../domain/changed-files.js';
+import { gitDerivedReviewSummary, isGitDerivedReviewSummary, placedByTavya, withoutPlatformPaths, workspaceReviewSummary, type ChangedFilesReview } from '../domain/changed-files.js';
 import { createHash } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { buildVersionedBundle } from '../packages/bundle.js';
@@ -4881,7 +4881,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         return { summary: summarize(own.length, truncated ? changedFiles.length : undefined), changedFiles, changedFileCount: own.length };
       };
       if (!repos.length) {
-        const review = reviewed((await world.listFiles()).map((file) => `${file} (new)`), workspaceReviewSummary);
+        const placed = placedByTavya(world.handle.meta);
+        const review = reviewed((await world.listFiles()).filter((file) => !placed(file)).map((file) => `${file} (new)`), workspaceReviewSummary);
         (await record(handle.id, 'review.built', { files: review.changedFileCount }));
         return review;
       }
@@ -5745,8 +5746,33 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       }).length;
     },
 
-    async beginResourceReview(taskId: string, reviewId: string): Promise<void> {
-      await leasedResources((resources) => resources.beginReview(taskId, reviewId));
+    /** Returns how many writable copies its Review decides on (inspectReviewResources). */
+    async beginResourceReview(taskId: string, reviewId: string): Promise<number> {
+      return (await leasedResources((resources) => resources.beginReview(taskId, reviewId))) ?? 0;
+    },
+
+    /** Save the writable copies Review decides on and measure what each
+     * changes, so that it lists only those that changed. */
+    async inspectReviewResources(taskId: string): Promise<void> {
+      let context: ReturnType<typeof activityContext.current> | undefined;
+      try { context = activityContext.current(); } catch { /* direct tests */ }
+      let progress: StagingProgress | undefined;
+      let reported = 0;
+      const pulse = setInterval(() => {
+        try { context?.heartbeat({ taskId, operation: 'inspecting-resources', ...(progress ? { progress } : {}) }); }
+        catch { /* activity completion/cancellation */ }
+      }, 5_000);
+      try {
+        await leasedResources((resources) => resources.inspectReview(taskId, {
+          checkContinue: async () => { context?.cancellationSignal.throwIfAborted(); },
+          onProgress: (next) => {
+            progress = next;
+            if (Date.now() - reported < STAGING_PROGRESS_EVERY_MS) return;
+            reported = Date.now();
+            void record(taskId, 'staging.progress', { ...next }).catch(() => undefined);
+          },
+        }));
+      } catch (error) { throw providerUnavailable(error); } finally { clearInterval(pulse); }
     },
 
     /** `keepOwn`: files this task and a newer version changed differently keep

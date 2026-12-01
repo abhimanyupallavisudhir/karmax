@@ -197,16 +197,27 @@ async function justDoImpl(
     const pending = await core.pendingResourceCandidates(taskId)
       .catch((err) => { if (isCancellation(err)) throw err; return 1; });
     if (!pending) return true;
+    await savingResources(() => resourceStaging.stageResourceCandidates(taskId));
+    return true;
+  }
+  /** Review lists the writable resources whose files this task changed: each
+   * copy is saved and compared by content with the version it forked. If that
+   * fails, they are all listed; Confirm publishes what differs either way. */
+  async function inspectResources(forks: number): Promise<void> { // none in a history from before it was counted
+    if (!forks || cancelled || !patched('review-resource-changes-v1')) return;
+    await savingResources(() => resourceStaging.inspectReviewResources(taskId));
+  }
+  /** Work that saves this task's data before Review goes on. A failure is its own to report. */
+  async function savingResources(work: () => Promise<unknown>): Promise<void> {
     stagingResources = true;
     const priorStatus = status;
     status = 'active';
     await publish();
     const scope = new CancellationScope({ cancellable: true });
     activeStaging = scope; // from here a cancel reaches the activity; before, it is seen below
-    try { if (!cancelled) await scope.run(() => resourceStaging.stageResourceCandidates(taskId)); }
+    try { if (!cancelled) await scope.run(work); }
     catch (err) { if (isCancellation(err) && !cancelled) throw err; }
     finally { activeStaging = undefined; stagingResources = false; status = priorStatus; }
-    return true;
   }
   const publishConversation = conversationPublisher(workflowInfo().runId,
     (snapshot, reference) => publishTaskView(core, taskId, snapshot, reference));
@@ -456,7 +467,11 @@ async function justDoImpl(
     // revise/follow-up returns to Do and the next Review replays from the first.
     let backToDo = false;
     const automaticResources = resourceCandidateReview && patched('automatic-resource-review-v1');
-    if (automaticResources) await core.beginResourceReview(taskId, `${workflowInfo().runId}:${++resourceReviewSequence}`);
+    let reviewedForks = 0;
+    if (automaticResources) {
+      reviewedForks = await core.beginResourceReview(taskId, `${workflowInfo().runId}:${++resourceReviewSequence}`);
+      await inspectResources(reviewedForks);
+    }
     await stageResources();
     if (resourceCandidateReview && !automaticResources) {
       let resolutionAtWait = resourceResolutionEpoch;
@@ -487,6 +502,7 @@ async function justDoImpl(
         await publish();
         const decision = await runConfirm(layer);
         if (cancelled) break;
+        if (decision?.action !== 'reject' && decision?.action !== 'revise') await inspectResources(reviewedForks);
         if (decision?.action === 'confirm') continue; // this layer approves → the next
         if (decision?.action === 'reject') {
           if (decision.text) msgs.push({ id: `cr${msgs.length}`, role: 'system', text: `Confirm agent rejected: ${decision.text}`, ts: Date.now() });

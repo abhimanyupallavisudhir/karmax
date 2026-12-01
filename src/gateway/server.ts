@@ -105,7 +105,7 @@ import { attemptKey, filesViewOpens, linkedTaskView, listTaskBranchViews, projec
 import { CHANGE_LIMITS, FileConflictError, ProjectFileChanges, type FileChange, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
 import { createFileShare, currentFileShare, projectFileShares, publicFileShare, publicFilesHtml, revokeFileShare, type FileShare } from './file-sharing.js';
 import { cliVersionOf, olderVersion } from '../domain/cli-version.js';
-import { ResourceTooLargeError, WorkspaceConflict, WorldNotRunningError } from '../world/resources.js';
+import { ResourceTooLargeError, WorkspaceConflict, WorldNotRunningError, changesToPublish, reviewedResource } from '../world/resources.js';
 import { acpModels, ANTIGRAVITY_MODELS, KIMI_CODE_MODELS, claudeModelCatalog, claudeModels, codexModelCatalog, codexModels, KIMI_HARNESS_MODELS, opencodeModels,
   openCodeKeyModels, openCodeLoginModels, mergeModels,
   modelDiscoveryFailureReason, type ModelCatalog } from '../agent/models.js';
@@ -5844,25 +5844,27 @@ export class Gateway {
         if (!task || !this.deps.resources) return this.json(res, task ? 503 : 404, { error: task ? 'project resources are unavailable' : 'task not found' });
         const summaries = [];
         const review = await store.resourceReview(task.id);
-        const metadataOnly = url.searchParams.get('summary') === 'metadata';
-        const world = metadataOnly ? await store.currentWorld(task.id) as import('../world/types.js').WorldHandle | undefined : undefined;
-        const leases = world ? await store.listResourceLeases(world.id, world.generation ?? 1) : [];
         const candidates = (await store.listResourceCandidates(task.id));
-        const candidateAttachments = new Set(candidates.map((candidate) => candidate.attachmentId));
-        for (const resource of (await store.listResourceAttachments(task.projectId))) {
-          if (candidateAttachments.has(resource.id)) continue;
-          if (resource.access !== 'write' || resource.target.kind !== 'path') continue;
-          if (metadataOnly) {
-            if (resource.publish === 'review' && leases.some((lease) => lease.attachmentId === resource.id && lease.state === 'active'))
-              summaries.push({ resource: redactResource(resource), pendingInspection: true });
-            continue;
-          }
-          try { summaries.push({ resource: redactResource(resource), summary: await this.deps.resources.summarize(task.id, resource.id) }); }
-          catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            summaries.push(message.includes('no active lease')
-              ? { resource: redactResource(resource), discarded: true }
-              : { resource: redactResource(resource), error: message });
+        // Only what Review decides on: resources whose files this task changed
+        // (and any that could not be compared). `summary=metadata` is what the
+        // task's world held when last saved; without it, it is inspected now.
+        if (url.searchParams.get('summary') === 'metadata') {
+          for (const { resource, ...changes } of await this.deps.resources.reviewChanges(task.id))
+            summaries.push({ resource: redactResource(resource), ...changes,
+              ...(changes.summary || changes.error ? {} : { pendingInspection: true }) });
+        } else {
+          const proposed = new Set(candidates.map((candidate) => candidate.attachmentId));
+          for (const resource of (await store.listResourceAttachments(task.projectId))) {
+            if (proposed.has(resource.id) || !reviewedResource(resource)) continue;
+            try {
+              const summary = await this.deps.resources.summarize(task.id, resource.id);
+              if (changesToPublish(summary)) summaries.push({ resource: redactResource(resource), summary });
+            } catch (error) {
+              const message = error instanceof Error ? error.message : String(error);
+              summaries.push(message.includes('no active lease')
+                ? { resource: redactResource(resource), discarded: true }
+                : { resource: redactResource(resource), error: message });
+            }
           }
         }
         for (const candidate of candidates) {
@@ -12070,6 +12072,7 @@ export class Gateway {
         if (this.deps.worldAccess) { const access = await this.deps.worldAccess.open(taskId, handle); return { world: access.world, release: () => access.release(false) }; }
         return { world: await this.deps.worlds.open(handle), release: async () => {} };
       },
+      noteWorldEdit: async (taskId, paths) => { await this.deps.resources?.noteEdited(taskId, paths); },
       afterPush: async (projectId, place) => {
         if (place.role === 'project-wiki') await this.deps.api.followProjectWikiRemote(projectId);
       } });
