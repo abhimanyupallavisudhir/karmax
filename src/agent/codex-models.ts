@@ -57,7 +57,7 @@ function nearestModel(requested: string, usable: readonly AvailableModel[]): Ava
 
 /** The model a Codex turn runs, given what its login lists (`model/list`).
  * OpenAI refuses a ChatGPT login any model the login's catalog does not list
- * ("The 'gpt-5.5' model is not supported when using Codex with a ChatGPT
+ * ("The `gpt-5.5` model is not supported when using Codex with a ChatGPT
  * account"): one retired since it was chosen, a default tavya once wrote down,
  * one newer than the pinned Codex. Such a model gives way to the nearest one
  * the login lists (`nearestModel`), and `replaced` names it so the turn can say
