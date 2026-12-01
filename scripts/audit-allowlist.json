@@ -1,1 +1,8 @@
-[]
+[
+  {
+    "id": "GHSA-25mm-r35j-6hgm",
+    "package": "tar",
+    "reason": "Synchronous stream extraction (tar.x({ sync: true }) without `file`, or UnpackSync) never ends after a failing entry; affects every tar 7 release from 7.5.22 (7.5.24, the latest 7.x, included), fixed only in tar 8.0.0, a new API (create() returns a web ReadableStream), and e2b 2.67 / @daytona/sdk 2.5, the latest of each, still require tar ^7.5.23, so no lockfile or override fixes it without breaking them: @daytona/sdk's ObjectStorage pipes tar.create()'s result as a Node stream. Nothing here extracts with tar: no src/, scripts/ or tests/ file imports it; e2b calls only tar's create (spoolTarArchive, for Template copy() steps) and @daytona/sdk only tar.create (ObjectStorage, for Image local files/contexts). tavya reaches neither: src/world/e2b-template.ts builds Template().fromTemplate(base) and src/world/environment-build.ts Image.base().runCommands(), with no local files. Checked 2026-12-01 against e2b 2.45.0 and @daytona/sdk 0.203.0.",
+    "expires": "2026-12-31"
+  }
+]
