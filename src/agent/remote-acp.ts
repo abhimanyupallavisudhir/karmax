@@ -72,24 +72,30 @@ export const OPENCODE_ATTACHMENTS_PLUGIN = new URL('./opencode-attachments.mjs',
  * directory's `node_modules` exists and its `package-lock.json` root already
  * names every dependency asked for. tavya's plugins import nothing, so the
  * config directory tavya gives a turn holds exactly that: an empty
- * `node_modules` and this lock. A project's own `.opencode/`, whose plugins may
- * need the package, keeps OpenCode's install.
+ * `node_modules` and this lock, written on every turn. The directory is
+ * tavya's, so no lock there is worth keeping, and a lock from an older pin
+ * never decides an upgraded OpenCode's install (1.18.35 compares names only;
+ * a later one need not). A project's own `.opencode/`, whose plugins may need
+ * the package, keeps OpenCode's install.
  */
 export const OPENCODE_PLUGIN_LOCK = `${JSON.stringify({ name: 'opencode', lockfileVersion: 3, requires: true,
   packages: { '': { dependencies: { '@opencode-ai/plugin': OPENCODE_VERSION } } } })}\n`;
 
 /** Seed OpenCode's config directory `dir` on this host ({@link OPENCODE_PLUGIN_LOCK}).
- * A lock already there (OpenCode's own, after an install) is kept. */
+ * The lock is replaced whole: two agents may share a home, and OpenCode reads a
+ * half-written lock as none. */
 export function seedOpenCodeConfigDirectory(dir: string): void {
   fs.mkdirSync(path.join(dir, 'node_modules'), { recursive: true });
-  try { fs.writeFileSync(path.join(dir, 'package-lock.json'), OPENCODE_PLUGIN_LOCK, { flag: 'wx' }); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+  const next = path.join(dir, `package-lock.json.${crypto.randomUUID()}`);
+  fs.writeFileSync(next, OPENCODE_PLUGIN_LOCK);
+  fs.renameSync(next, path.join(dir, 'package-lock.json'));
 }
 
 /** The same in a sandbox, as shell run just before OpenCode starts there: its
  * config directory is the one the harness is given (`$OPENCODE_CONFIG_DIR`). */
-const seedOpenCodeConfigShell = () => `{ mkdir -p "$OPENCODE_CONFIG_DIR/node_modules" && { [ -e "$OPENCODE_CONFIG_DIR/package-lock.json" ] `
-  + `|| printf '%s' ${quote(OPENCODE_PLUGIN_LOCK)} > "$OPENCODE_CONFIG_DIR/package-lock.json"; }; } `
+const seedOpenCodeConfigShell = () => `{ mkdir -p "$OPENCODE_CONFIG_DIR/node_modules" `
+  + `&& printf '%s' ${quote(OPENCODE_PLUGIN_LOCK)} > "$OPENCODE_CONFIG_DIR/package-lock.json.$$" `
+  + `&& mv -f "$OPENCODE_CONFIG_DIR/package-lock.json.$$" "$OPENCODE_CONFIG_DIR/package-lock.json"; } `
   + `|| echo '${BRAND}: could not seed the OpenCode config directory' >&2`;
 const relaySource = () => fs.readFileSync(fileURLToPath(new URL('./acp-relay.mjs', import.meta.url)));
 const controlSource = () => fs.readFileSync(fileURLToPath(new URL('./control-mcp.mjs', import.meta.url)));

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { AcpAdapter } from '../src/agent/acp.js';
+import { OPENCODE_VERSION } from '../src/agent/acp-packages.js';
 import { localProviderCli } from '../src/agent/provider-cli.js';
 
 /**
@@ -94,8 +95,8 @@ describe.skipIf(!haveOpenCode)('an OpenCode turn\'s startup', () => {
     return file;
   }
 
-  /** A turn as tavya runs it, from a fresh home. */
-  const tavyaTurn = (command: string) => (signal: AbortSignal) => {
+  /** A turn as tavya runs it, from `home` (a fresh one by default). */
+  const tavyaTurn = (command: string, home?: () => string) => (signal: AbortSignal) => {
     process.env.KARMAX_OPENCODE_CMD = command;
     const world = path.join(dir, 'world');
     fs.mkdirSync(world, { recursive: true });
@@ -105,7 +106,7 @@ describe.skipIf(!haveOpenCode)('an OpenCode turn\'s startup', () => {
       messages: [{ id: 'm', role: 'user', text: 'say hi', ts: 0 }],
       systemPrompt: 'Be brief.',
       role: 'do',
-      resolvedAuth: { apiKey: 'test-key', configHome: freshHome(`turn-${Math.random().toString(36).slice(2)}`) },
+      resolvedAuth: { apiKey: 'test-key', configHome: home?.() ?? freshHome(`turn-${Math.random().toString(36).slice(2)}`) },
     } as any, { emit() {}, emitActivity() {}, onSession() {}, signal } as any).catch(() => undefined);
   };
 
@@ -121,7 +122,20 @@ describe.skipIf(!haveOpenCode)('an OpenCode turn\'s startup', () => {
     }
     expect(Math.min(...times.with), `to the model's first request, in ms: ${JSON.stringify(times)}`)
       .toBeLessThan(Math.min(...times.without) + 1000);
-    // Without plugins OpenCode installed too, in the background, but did not wait.
+    // Not even the install OpenCode starts, and does not wait for, without plugins.
     expect(registryRequests).toEqual([]);
   }, 120_000);
+
+  it('needs no npm registry in a home an earlier OpenCode pin seeded', async () => {
+    const home = freshHome('earlier-pin');
+    const configDir = path.join(home, 'config', 'opencode');
+    fs.mkdirSync(path.join(configDir, 'node_modules'));
+    fs.writeFileSync(path.join(configDir, 'package-lock.json'),
+      JSON.stringify({ name: 'opencode', lockfileVersion: 3, packages: { '': { dependencies: { '@opencode-ai/plugin': '1.18.34' } } } }));
+    registryRequests = [];
+    expect(await untilVendor(tavyaTurn(launcher(true), () => home))).toBeLessThan(20_000);
+    expect(registryRequests).toEqual([]);
+    expect(JSON.parse(fs.readFileSync(path.join(configDir, 'package-lock.json'), 'utf8')).packages[''].dependencies)
+      .toEqual({ '@opencode-ai/plugin': OPENCODE_VERSION });
+  }, 60_000);
 });

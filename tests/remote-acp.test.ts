@@ -373,16 +373,16 @@ describe('remote OpenCode (ACP in a cloud sandbox)', () => {
     expect(fs.existsSync(hostAcpSessionFile('opencode', forked.session))).toBe(true);
   }, 90_000);
 
-  it('keeps the lock OpenCode wrote after an install of its own in the sandbox', async () => {
+  it('replaces a lock an earlier pin left in the sandbox\'s config directory', async () => {
     setup();
-    const world = sandbox('installed');
+    const world = sandbox('earlier-pin');
     const configDir = path.join(world.handle.root, '.karmax-injection/agent/opencode/api/config/opencode');
-    const installed = { name: 'opencode', lockfileVersion: 3, packages: { '': { dependencies: { '@opencode-ai/plugin': '1.18.35', zod: '4.0.0' } } } };
-    fs.mkdirSync(path.join(configDir, 'node_modules', 'zod'), { recursive: true });
-    fs.writeFileSync(path.join(configDir, 'package-lock.json'), JSON.stringify(installed));
+    fs.mkdirSync(path.join(configDir, 'node_modules'), { recursive: true });
+    fs.writeFileSync(path.join(configDir, 'package-lock.json'),
+      JSON.stringify({ name: 'opencode', lockfileVersion: 3, packages: { '': { dependencies: { '@opencode-ai/plugin': '1.18.34' } } } }));
     await turn(world);
-    expect(records(world.handle.root).find((r) => 'nodeModules' in r)).toMatchObject({ nodeModules: true, lock: installed });
-    expect(fs.existsSync(path.join(configDir, 'node_modules', 'zod'))).toBe(true);
+    expect(records(world.handle.root).find((r) => 'nodeModules' in r)).toEqual({ configDir, nodeModules: true, lock: JSON.parse(OPENCODE_PLUGIN_LOCK) });
+    expect(fs.readdirSync(configDir).filter((name) => name.startsWith('package-lock.json.'))).toEqual([]);
   }, 60_000);
 
   it('continues in a new session with the whole conversation when no copy of the session exists', async () => {
@@ -443,16 +443,16 @@ describe('remote OpenCode (ACP in a cloud sandbox)', () => {
 });
 
 describe('remote OpenCode pieces', () => {
-  it('seeds a config directory on the host once, and keeps a lock already there', () => {
+  it('seeds a config directory on the host, replacing a lock an earlier pin left', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-opencode-seed-'));
     try {
+      fs.writeFileSync(path.join(dir, 'package-lock.json'), '{"packages":{"":{"dependencies":{"@opencode-ai/plugin":"1.18.34"}}}}');
       seedOpenCodeConfigDirectory(dir);
       expect(fs.statSync(path.join(dir, 'node_modules')).isDirectory()).toBe(true);
       expect(fs.readFileSync(path.join(dir, 'package-lock.json'), 'utf8')).toBe(OPENCODE_PLUGIN_LOCK);
       expect(JSON.parse(OPENCODE_PLUGIN_LOCK).packages['']).toEqual({ dependencies: { '@opencode-ai/plugin': OPENCODE_VERSION } });
-      fs.writeFileSync(path.join(dir, 'package-lock.json'), '{"installed":true}');
-      seedOpenCodeConfigDirectory(dir);
-      expect(fs.readFileSync(path.join(dir, 'package-lock.json'), 'utf8')).toBe('{"installed":true}');
+      // Replaced whole, through a file of its own: nothing else is left behind.
+      expect(fs.readdirSync(dir).sort()).toEqual(['node_modules', 'package-lock.json']);
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
 
