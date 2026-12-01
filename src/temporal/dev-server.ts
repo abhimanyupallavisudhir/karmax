@@ -70,6 +70,7 @@ interface PortTriple {
 }
 
 const HEALTH_TIMEOUT_MS = 6000;
+const STARTUP_TIMEOUT_MS = 30_000;
 const EPHEMERAL_START_ATTEMPTS = 3;
 const STARTUP_STDERR_EDGE_BYTES = 8 * 1024;
 
@@ -94,6 +95,14 @@ function pidAlive(pid: number): boolean {
     return false;
   }
 }
+
+function exitStatus(code: number | null, signal: NodeJS.Signals | null): string {
+  return signal ? `signal ${signal}` : `code ${code}`;
+}
+
+/** A child has exited when it has an exit code *or* was ended by a signal
+ *  (exitCode stays null then). */
+const hasExited = (child: ChildProcess) => child.exitCode !== null || child.signalCode !== null;
 
 /** Reap test-only Temporal children whose owning Node test process is gone. The
  * record includes the random gRPC port and we verify its command line before
@@ -337,18 +346,36 @@ function buildArgs(
   return args;
 }
 
-/** Race a freshly-spawned child's port coming up against it dying on startup. */
-async function awaitStartup(child: ChildProcess, grpcPort: number, onFail: () => string): Promise<void> {
-  let onExit: (code: number | null) => void = () => {};
+/** Race a freshly-spawned child becoming ready against it dying on startup.
+ *
+ *  Ready means the namespace answers (describeNamespace, as the health probe
+ *  asks), not merely that the port accepts connections: a process that died
+ *  right after something bound the port (CI's "Namespace default was not
+ *  found … Connection refused", ops/ci) passed the old TCP check. */
+async function awaitStartup(
+  child: ChildProcess, address: string, namespace: string, onFail: () => string,
+): Promise<void> {
+  let onExit: (code: number | null, signal: NodeJS.Signals | null) => void = () => {};
   let onError: (error: Error) => void = () => {};
   const exited = new Promise<never>((_, reject) => {
-    onExit = (code) => reject(new Error(`temporal dev server exited (code ${code}). ${onFail()}`));
+    onExit = (code, signal) => reject(new Error(`temporal dev server exited during startup (${exitStatus(code, signal)}). ${onFail()}`));
     onError = (error) => reject(new Error(`temporal dev server failed to spawn: ${error.message}. ${onFail()}`));
     child.once('exit', onExit);
     child.once('error', onError);
   });
+  const probe = createServerHealthProbe(address, namespace);
+  let settled = false;
+  const ready = (async () => {
+    const deadline = Date.now() + STARTUP_TIMEOUT_MS;
+    await waitForPort(Number(address.split(':').at(-1)), { timeoutMs: STARTUP_TIMEOUT_MS });
+    while (!settled) {
+      if (await probe.check()) return;
+      if (Date.now() > deadline) throw new Error(`temporal dev server at ${address} never answered for namespace ${namespace}. ${onFail()}`);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  })();
   try {
-    await Promise.race([waitForPort(grpcPort, { timeoutMs: 30_000 }), exited]);
+    await Promise.race([ready, exited]);
   } catch (err) {
     try {
       if (child.pid) process.kill(child.pid, 'SIGKILL');
@@ -357,6 +384,9 @@ async function awaitStartup(child: ChildProcess, grpcPort: number, onFail: () =>
     }
     throw err;
   } finally {
+    settled = true;
+    ready.catch(() => {});
+    await probe.close();
     // Drop the startup-only exit listener so a *later* crash of a detached server
     // doesn't reject an already-settled promise (→ unhandledRejection).
     child.off('exit', onExit);
@@ -524,7 +554,7 @@ async function spawnPersistent(
     // our lifetime, and so Temporal's logs survive for later diagnosis.
     const child = spawn(opts.cliPath ?? TEMPORAL_BIN, args, { stdio: ['ignore', out, out], detached: true });
     try {
-      await awaitStartup(child, ports.grpcPort, () => `log:\n${tail(logPath)}`);
+      await awaitStartup(child, address, namespace, () => `log:\n${tail(logPath)}`);
     } finally {
       try {
         fs.closeSync(out);
@@ -570,11 +600,13 @@ async function spawnEphemeral(opts: DevServerOptions, namespace: string, cliPath
   }
   const cleanupRecord = () => { if (record) try { fs.rmSync(record, { force: true }); } catch {} };
   const killOnOwnerExit = () => {
-    if (child.exitCode === null && child.pid) try { process.kill(child.pid, 'SIGKILL'); } catch {}
+    if (!hasExited(child) && child.pid) try { process.kill(child.pid, 'SIGKILL'); } catch {}
     cleanupRecord();
   };
   process.once('exit', killOnOwnerExit);
   child.once('exit', cleanupRecord);
+  // Nothing reads the banner, but a pipe nobody drains would block the server once full.
+  child.stdout?.resume();
   let stderrBytes = 0;
   let stderrHead = '';
   let stderrTail = '';
@@ -585,18 +617,17 @@ async function spawnEphemeral(opts: DevServerOptions, namespace: string, cliPath
       stderrHead = (stderrHead + chunk).slice(0, STARTUP_STDERR_EDGE_BYTES);
     stderrTail = (stderrTail + chunk).slice(-STARTUP_STDERR_EDGE_BYTES);
   });
+  const stderrText = () => stderrBytes <= STARTUP_STDERR_EDGE_BYTES
+    ? stderrHead
+    : `${stderrHead}\n... stderr truncated (${stderrBytes} bytes total) ...\n${stderrTail}`;
+  const address = `127.0.0.1:${grpcPort}`;
   try {
-    await awaitStartup(child, grpcPort!, () => {
-      const stderr = stderrBytes <= STARTUP_STDERR_EDGE_BYTES
-        ? stderrHead
-        : `${stderrHead}\n... stderr truncated (${stderrBytes} bytes total) ...\n${stderrTail}`;
-      return `stderr:\n${stderr}`;
-    });
+    await awaitStartup(child, address, namespace, () => `stderr:\n${stderrText()}`);
   } catch (error) {
     process.off('exit', killOnOwnerExit);
-    if (child.exitCode === null && child.pid) try { process.kill(child.pid, 'SIGKILL'); } catch {}
+    if (!hasExited(child) && child.pid) try { process.kill(child.pid, 'SIGKILL'); } catch {}
     await new Promise<void>((resolve) => {
-      if (child.exitCode !== null) return resolve();
+      if (hasExited(child)) return resolve();
       child.once('exit', () => resolve());
       setTimeout(resolve, 1000).unref();
     });
@@ -604,7 +635,17 @@ async function spawnEphemeral(opts: DevServerOptions, namespace: string, cliPath
     throw error;
   }
 
-  const address = `127.0.0.1:${grpcPort}`;
+  // A test's server that dies while its file still uses it fails that file
+  // with only "Connection refused"; say why it went (ops/ci kept a list of
+  // such deaths with no cause for two months).
+  let stopping = false;
+  child.once('exit', (code, signal) => {
+    if (stopping) return;
+    const stderr = stderrText().trim();
+    console.error(`[karmax] Temporal dev server ${address} exited unexpectedly (${exitStatus(code, signal)})`
+      + (stderr ? `; its stderr:\n${stderr}` : '; it wrote nothing to stderr'));
+  });
+
   const uiUrl = opts.headless ? '' : `http://127.0.0.1:${uiPort}`;
   return {
     address,
@@ -612,7 +653,8 @@ async function spawnEphemeral(opts: DevServerOptions, namespace: string, cliPath
     namespace,
     reused: false,
     async stop() {
-      if (child.exitCode !== null) {
+      stopping = true;
+      if (hasExited(child)) {
         process.off('exit', killOnOwnerExit);
         cleanupRecord();
         return;
@@ -623,7 +665,7 @@ async function spawnEphemeral(opts: DevServerOptions, namespace: string, cliPath
         // Hard-kill quickly so a stopping server doesn't overlap the next test
         // file's fresh one (the dev DB is throwaway — nothing to flush).
         setTimeout(() => {
-          if (child.exitCode === null) child.kill('SIGKILL');
+          if (!hasExited(child)) child.kill('SIGKILL');
         }, 1200).unref();
       });
       process.off('exit', killOnOwnerExit);

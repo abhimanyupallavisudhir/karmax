@@ -176,3 +176,76 @@ describe('deploy artifacts', () => {
     });
   });
 });
+
+// A release-CDN outage (HTTP 504 on 2026-11-09, HTTP 618 for an hour on
+// 2026-12-01) failed every job that downloaded a GitHub release asset, before
+// any test ran (ops/ci). Pinned assets come from the Actions cache, and a miss
+// downloads with backoff and a fresh query string per attempt.
+describe('pinned downloads', () => {
+  const action = path.join(repoRoot, '.github', 'actions', 'pinned-download');
+  const fetchScript = path.join(action, 'fetch.sh');
+  const githubFiles = (dir: string): string[] => fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
+    entry.isDirectory() ? githubFiles(path.join(dir, entry.name))
+      : /\.(ya?ml)$/.test(entry.name) ? [path.join(dir, entry.name)] : []);
+
+  it('fetches no release asset in a workflow except through the cache', () => {
+    const direct = githubFiles(path.join(repoRoot, '.github')).flatMap((file) =>
+      fs.readFileSync(file, 'utf8').split('\n')
+        .filter((line) => /\b(curl|wget)\b.*releases\/download/.test(line))
+        .map((line) => `${path.relative(repoRoot, file)}: ${line.trim()}`));
+    expect(direct).toEqual([]);
+  });
+
+  it('caches each asset under its checksum', () => {
+    const steps = parse(fs.readFileSync(path.join(action, 'action.yml'), 'utf8')).runs.steps;
+    expect(steps[0].uses).toMatch(/^actions\/cache@[0-9a-f]{40}$/);
+    expect(steps[0].with.key).toBe('pinned-download-${{ inputs.sha256 }}');
+    expect(steps[0].with.path).toBe('~/.cache/karmax/downloads/${{ inputs.sha256 }}');
+  });
+
+  async function serve(answer: (url: string, n: number) => { status: number; body?: string }) {
+    const http = await import('node:http');
+    const seen: string[] = [];
+    const server = http.createServer((req, res) => {
+      seen.push(req.url!);
+      const { status, body } = answer(req.url!, seen.length);
+      res.writeHead(status).end(body ?? '');
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as import('node:net').AddressInfo;
+    return { url: `http://127.0.0.1:${port}/releases/download/v1/tool.tar.gz`, seen, close: () => new Promise((r) => server.close(r)) };
+  }
+  const sha = (text: string) => execFileSync('sha256sum', { input: text }).toString().split(' ')[0]!;
+  const runFetch = (url: string, sum: string, dest: string) => new Promise<number | null>((resolve) => {
+    const { spawn } = require('node:child_process') as typeof import('node:child_process');
+    spawn(fetchScript, [url, sum, dest], { env: { ...process.env, FETCH_FIRST_DELAY: '0' }, stdio: 'ignore' })
+      .on('exit', (code) => resolve(code));
+  });
+
+  it('rides out an edge that keeps answering an error for the bare path', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pinned-download-'));
+    // The bare path is "stuck" on 618; a query string reaches the origin, which fails once more first.
+    const edge = await serve((url, n) => !url.includes('?') ? { status: 618 } : n < 3 ? { status: 504 } : { status: 200, body: 'tool' });
+    try {
+      expect(await runFetch(edge.url, sha('tool'), path.join(dir, 'tool'))).toBe(0);
+      expect(fs.readFileSync(path.join(dir, 'tool'), 'utf8')).toBe('tool');
+      expect(new Set(edge.seen).size).toBe(edge.seen.length);
+    } finally {
+      await edge.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('never accepts a body whose checksum is wrong', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pinned-download-'));
+    const edge = await serve(() => ({ status: 200, body: 'truncat' }));
+    try {
+      expect(await runFetch(edge.url, sha('tool'), path.join(dir, 'tool'))).not.toBe(0);
+      expect(fs.readdirSync(dir)).toEqual([]);
+      expect(edge.seen.length).toBe(8);
+    } finally {
+      await edge.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

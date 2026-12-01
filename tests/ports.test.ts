@@ -106,6 +106,29 @@ describe('dynamic port allocation', () => {
     }
   });
 
+  // A port found here is handed to another process (a test's Temporal dev
+  // server) to bind. That process picks its own internal ports with port-0
+  // binds before it binds ours; an unreserved port was among them about once
+  // in 400 starts, so a test's server answered on our port for a moment and
+  // then died ("Namespace default was not found … Connection refused", the CI
+  // flake of ops/ci). Found ports are left in TIME_WAIT, which keeps the
+  // kernel's port-0 picks off them while an explicit bind still succeeds.
+  it('keeps the ports it found out of the OS port-0 picks, yet bindable by their user', async () => {
+    const found = new Set([...(await findFreePorts(3)), await findFreePort()]);
+    const held: net.Server[] = [];
+    try {
+      // Unreserved, released ports came back within this many picks nearly every time.
+      for (let i = 0; i < 6000; i++) {
+        const srv = await bind(0);
+        held.push(srv);
+        expect(found.has((srv.address() as net.AddressInfo).port)).toBe(false);
+      }
+    } finally {
+      await Promise.all(held.map(close));
+    }
+    for (const port of found) await close(await bind(port));
+  }, 60_000);
+
   it('findFreePort closes its server on the error path (no leaked handle)', async () => {
     // `srv.unref()` stops the socket holding the event loop open; it does NOT
     // release the handle. The `error` path used to reject and walk away, leaking

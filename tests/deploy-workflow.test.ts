@@ -55,8 +55,9 @@ describe('post-push deployment to the public instance', () => {
     expect(steps).toContain('npx playwright install-deps chromium');
   });
   it('schema-validates every workflow with a version-and-checksum-pinned actionlint', () => {
-    expect(ciSource).toContain("ACTIONLINT_VERSION: '1.7.12'");
-    expect(ciSource).toContain('ACTIONLINT_LINUX_AMD64_SHA256');
+    const download = ci.jobs.checks.steps.find((step: { uses?: string }) => step.uses === './.github/actions/pinned-download');
+    expect(download.with.url).toContain('/actionlint/releases/download/v1.7.12/');
+    expect(download.with.sha256).toMatch(/^[0-9a-f]{64}$/);
     expect(ciSource).toContain('Validate every repository workflow');
     expect(ciSource).toContain('unexpected key "queue"');
   });
@@ -66,9 +67,11 @@ describe('post-push deployment to the public instance', () => {
     for (const step of steps) {
       if (step.uses && !step.uses.startsWith('./')) expect(step.uses).toMatch(/^[\w.-]+\/[^@]+@[0-9a-f]{40}$/);
     }
-    const temporal = fs.readFileSync(path.join(repoRoot, '.github', 'actions', 'temporal-cli', 'action.yml'), 'utf8');
-    expect(temporal).toContain('TEMPORAL_CLI_LINUX_AMD64_SHA256');
-    expect(temporal).toContain('sha256sum -c -');
+    // Release assets come through the checksum-keyed cache (tests/ci-workflow.test.ts, "pinned downloads").
+    const temporal = parse(fs.readFileSync(path.join(repoRoot, '.github', 'actions', 'temporal-cli', 'action.yml'), 'utf8'));
+    const download = temporal.runs.steps.find((step: { uses?: string }) => step.uses === './.github/actions/pinned-download');
+    expect(download.with.url).toMatch(/\/temporalio\/cli\/releases\/download\/v[\d.]+\//);
+    expect(download.with.sha256).toMatch(/^[0-9a-f]{64}$/);
     expect(ci.jobs.test.steps.map((step: { uses?: string }) => step.uses)).toContain('./.github/actions/temporal-cli');
   });
 
