@@ -194,8 +194,10 @@ export interface CiEvidence {
  * - `target`: the target fails the same on its own latest run (b). Wait for its fix, then merge it in.
  * - `elsewhere`: other branches fail the same, and the target has not shown otherwise since (b).
  * - `unproven`: a test failure this change does not touch, never rerun yet (b, until a rerun says).
+ * - `repairing`: `target` or `elsewhere`, in the pull request of the task that
+ *   is repairing it: landing hands it to that task's agent, as `this-change`.
  * - `this-change`: none of the above (c). The agent repairs it. */
-export type CiFault = 'infrastructure' | 'target' | 'elsewhere' | 'unproven' | 'this-change';
+export type CiFault = 'infrastructure' | 'target' | 'elsewhere' | 'unproven' | 'repairing' | 'this-change';
 
 export interface CiVerdict {
   fault: CiFault;
@@ -289,6 +291,7 @@ export function describeFault(verdict: Pick<CiVerdict, 'fault' | 'branches'> & {
     case 'unproven': return verdict.deciding?.some((job) => job.tests.length)
       ? 'Probably not this change: it does not touch the failing tests.'
       : 'Not known yet whether it is this change: a rerun will tell.';
+    case 'repairing': return `This task is repairing ${target}, and this failure is part of what it still has to fix.`;
     case 'this-change': return 'Probably this change: it fails only here.';
   }
 }

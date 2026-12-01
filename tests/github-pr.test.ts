@@ -1465,16 +1465,27 @@ describe('GitHub-authoritative merge activity', () => {
       at('10:25');
       const waiting = await land();
       expect(waiting).toMatchObject({ status: 'waiting', releaseAdmission: true, detail: expect.stringMatching(
-        /fails on tavya\/task_mx4m1aaaaa, tavya\/task_mx4m2bbbbb too\. Waiting for a fix on "master".*Nothing for the agent to repair/s) });
+        /fails on tavya\/task_mx4m1aaaaa, tavya\/task_mx4m2bbbbb too\. Waiting for "master": a task to fix it is starting.*Nothing for this task's agent to repair/s),
+        waitReason: 'Waiting for master: a task to fix it is starting' });
       expect(waiting.detail).not.toMatch(/GHSA|npm audit report/);
       expect(await events('github.ci.elsewhere-red')).toHaveLength(1);
-      // Persisting, its owners are told once — not once per look or per task.
+      // One repair is asked for, however often it is looked at, and nobody is
+      // told until it has lasted four hours: then the admins are, once.
       at('11:00');
       await land();
       await land();
+      const asks = async () => (await core.store.kvEntries('ci-shared:ask:')).map(({ value }) => JSON.parse(value).event.payload);
+      expect(await asks()).toEqual([expect.objectContaining({ source: 'landing', branch: 'master',
+        incidentKey: expect.stringMatching(/^shared:/), evidence: expect.objectContaining({ signatures: ['audit'],
+          branches: ['tavya/task_mx4m1aaaaa', 'tavya/task_mx4m2bbbbb'] }) })]);
+      at('14:20');
+      await land();
+      expect(await events('task.mentioned')).toEqual([]);
+      at('14:26');
+      await land();
+      await land();
       expect((await events('task.mentioned')).map((event) => event.payload)).toEqual([expect.objectContaining({
-        recipients: ['@creator', '@admins'], ask: false, text: expect.stringMatching(/fails the same way on several branches.*dependency audit/),
-      })]);
+        recipients: ['@admins'], ask: false, text: expect.stringMatching(/^master needs a fix in acme\/widgets.*dependency audit.*over 4 hours/) })]);
 
       // 2. CI #3395 — master fails the same two tests (on other shards): wait for it.
       await begin(3395, '11:21', 'fail');
@@ -1482,6 +1493,8 @@ describe('GitHub-authoritative merge activity', () => {
         detail: expect.stringMatching(/^Tests failed: tests\/opencode-tools\.test\.ts; tests failed: tests\/opencode-effort\.test\.ts\. Not this change: master fails the same way\. "master" fails the same check on its own latest run/) });
       expect(await events('github.ci.target-red')).toHaveLength(1);
       expect(reruns).toHaveLength(1);
+      // Asked for under the key master's own webhook uses, so the two never start two repairs.
+      expect((await asks()).map((payload) => payload.incidentKey ?? payload.runId)).toContain(step.target.run.id);
 
       // 3. CI #3399 — a flake in a test the change does not touch: one rerun, and it passes.
       await begin(3399, '12:31', 'pass');
@@ -1536,6 +1549,15 @@ describe('GitHub-authoritative merge activity', () => {
       expect(repair.detail).toMatch(/^Why this comes to you: .*merge it in first/s);
       expect(repair.detail).toContain('AssertionError: expected 536870913 to be 536870912');
       expect(await events('github.ci.repair-requested')).toHaveLength(1);
+
+      // The task repairing master would wait for itself: what master still
+      // fails goes to its agent.
+      (await core.store.updateTaskParams(task.id, { ...task.params, trigger: { eventId: 'pev_1', source: 'github',
+        type: 'github.workflow.failed', key: 'workflow:r:1', receivedAt: 0, hops: 0,
+        payload: { repository: SLUG, workflow: REPLAY_1140[1]!.failed.run.name } } } as any));
+      await begin(3395, '14:40', 'fail');
+      await expect(land()).resolves.toMatchObject({ status: 'needs-revision', brief: expect.stringMatching(
+        /^Tests failed: tests\/opencode-tools\.test\.ts.*This task is repairing master, and this failure is part of what it still has to fix\./) });
       (await core.store.close());
     } finally {
       vi.useRealTimers();

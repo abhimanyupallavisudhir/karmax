@@ -138,6 +138,7 @@ import {
   type FailedJob,
   type TargetEvidence,
 } from '../integrations/ci-triage.js';
+import { claimSharedFailureNotice, ensureSharedRepair, repairsWorkflow, type SharedFailure } from '../integrations/shared-ci-failures.js';
 import { isGithubWorkflowPermissionRejection, type GitHubRepositoryPermission } from '../integrations/github-app.js';
 import { mergeCapableUsers } from '../integrations/github-merge-rights.js';
 import { observeGithubRateLimits } from '../integrations/github-http.js';
@@ -396,8 +397,6 @@ const MAX_SUPERSEDED_CI_POLLS = 20;
 const CANCELLED_RUN_RECONCILIATIONS = 2;
 /** How far back other branches' failures count as the same failure seen elsewhere. */
 const ELSEWHERE_WINDOW_MS = 24 * 60 * 60_000;
-/** How long a target (or several branches) must fail the same way before its owners are told. */
-const RED_TARGET_NOTICE_AFTER_MS = 30 * 60_000;
 /** Triage of completed run attempts (immutable), shared by every landing look in this worker. */
 const triagedRuns = new Map<string, FailedJob[]>();
 
@@ -6888,9 +6887,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           const flakeReruns = events.filter((event) => event.type === 'github.ci.rerun-requested' && event.payload?.key === candidate.key
             && ['flake-check', 'elsewhere-check', 'unchanged-after-repair'].includes(String(event.payload?.reason))).length;
           const verdict = decideCiFault(facts.jobs, { target: targetRun?.evidence, elsewhere, changedFiles: facts.changedFiles, flakeReruns });
+          // The task repairing this workflow never waits for the target: what
+          // the target still fails is its own to fix, and nobody else's.
+          if ((verdict.fault === 'target' || verdict.fault === 'elsewhere')
+            && await repairsWorkflow(store, task, ref.slug, candidate.decision.inspection.run.name)) verdict.fault = 'repairing';
           assessed.push({ ...candidate, facts, verdict, targetRun });
         }
-        const rank: Record<CiFault, number> = { 'this-change': 0, unproven: 1, target: 2, elsewhere: 3, infrastructure: 4 };
+        const rank: Record<CiFault, number> = { 'this-change': 0, repairing: 1, unproven: 2, target: 3, elsewhere: 4, infrastructure: 5 };
         assessed.sort((a, b) => rank[a.verdict.fault] - rank[b.verdict.fault]);
         const worst = assessed[0]!;
         const targetName = target ?? 'the target';
@@ -6913,21 +6916,58 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           // A rerun of the failed jobs is an ordinary CI wait: admission is kept.
           return { status: 'waiting', prs: current, actorUserId, detail: plainly(waiting) };
         };
-        // A failure that is not this change's, persisting: its owners are told
-        // once per repository, target and failure (not once per waiting task).
-        const tellOnce = async (signatures: string[], text: string, since: number) => {
-          if (now - since < RED_TARGET_NOTICE_AFTER_MS) return;
-          const told = `ci-red-told:${ref.slug.toLowerCase()}:${targetName}:${[...new Set(signatures)].sort().join('|').slice(0, 400)}`;
-          const prior = Number((await store.kvGet(told)) ?? 0);
-          if (prior && now - prior < 24 * 60 * 60_000) return;
-          (await store.kvSet(told, String(now)));
-          (await record(handle.id, 'task.mentioned', { recipients: ['@creator', '@admins'], by: 'tavya', ask: false,
-            text: text.slice(0, 500) }));
+        // Waiting on a failure that is not this change's means someone is
+        // fixing it: one repair task per repository and failure, shared by
+        // every pull request that waits (src/integrations/shared-ci-failures.ts).
+        // People hear of it once, and only when nobody could be put on it or it
+        // has lasted hours.
+        const awaitRepair = async (reason: string): Promise<GitHubMergeAuthorization> => {
+          const repository = (await enrolledGithubRepository(task.projectId, ref.slug));
+          const onTarget = worst.verdict.fault === 'target';
+          const run = onTarget ? worst.targetRun!.run : worst.decision.inspection.run;
+          // What several branches share is fixed on the default branch, even
+          // for a sub-task that lands on its parent's.
+          const branch = onTarget || !repository ? targetName : repository.defaultBranch;
+          // The same failure before and after the branch was green is two.
+          // Unknown (GitHub did not answer): the next look asks.
+          const lastPassedRunId = await actions.listRuns(ref.slug, {
+            workflow: run.workflowId || undefined, branch, event: 'push', status: 'success', perPage: 1,
+          }).then(({ runs }) => runs.find((candidate) => candidate.branch === branch
+            && candidate.conclusion?.toLowerCase() === 'success')?.id ?? 0, () => undefined);
+          const shared: SharedFailure | undefined = repository && lastPassedRunId !== undefined ? {
+            repository, projectId: task.projectId, branch, lastPassedRunId,
+            signatures: worst.verdict.deciding.flatMap((job) => job.signatures),
+            run, onBranch: onTarget,
+            failure: describeFailure(worst.verdict), branches: worst.verdict.branches,
+          } : undefined;
+          const state = shared ? (await ensureSharedRepair(store, shared, now)) : undefined;
+          const repair = state?.repair;
+          const pointer = repair && 'taskId' in repair ? (await store.taskPointerAsync(repair.taskId)) : undefined;
+          const project = pointer ? (await store.getProject(pointer.projectId)) : undefined;
+          const organization = project?.organizationId ? (await store.getOrganization(project.organizationId)) : undefined;
+          const name = pointer ? (pointer.num != null ? `#${pointer.num}` : 'Its repair task') : '';
+          const url = pointer && project ? consoleOrigin() + taskPath(pointer, project, organization) : undefined;
+          const status = (who: string) => repair?.state === 'working' ? `${who} is fixing it`
+            : repair?.state === 'finished' ? `${who} finished, but it has not passed CI yet`
+              : repair?.state === 'starting' ? 'a task to fix it is starting'
+                : repair ? 'no task could be started to fix it' : 'its fix';
+          const summary = `Waiting for ${branch}: ${status(name)}`;
+          const linked = status(url ? `[${name}](${url})` : name);
+          if (shared && state && (await claimSharedFailureNotice(store, shared, state, now))) {
+            const why = state.repair.state === 'none' && state.repair.reason ? ` (${state.repair.reason})` : '';
+            (await record(handle.id, 'task.mentioned', { recipients: ['@admins'], by: 'tavya', ask: false,
+              text: `${branch} needs a fix in ${ref.slug}: ${linked}${why}. ${describeFailure(worst.verdict)} (${shared.run.url}).${
+                state.repair.state === 'none' ? '' : ' It has lasted over 4 hours.'} Pull requests that fail the same way wait for it.`.slice(0, 900) }));
+          }
+          return {
+            status: 'waiting', prs: current, actorUserId, releaseAdmission: true, waitReason: summary,
+            ...(repair && 'taskId' in repair && url ? { repairTask: { id: repair.taskId, ...(pointer?.num != null ? { num: pointer.num } : {}), url } } : {}),
+            detail: plainly(`${reason} Waiting for "${branch}": ${linked}. The fix is then brought into this pull request and CI runs again. Nothing for this task's agent to repair.`),
+          };
         };
         // A rerun asked for this very attempt: GitHub has not started it yet.
         if (assessed.some(rerunRequested)) return { status: 'waiting', prs: current, actorUserId,
           detail: plainly('Rerunning the failed jobs.') };
-        const firstSeen = (type: string, key: string) => events.find((event) => event.type === type && event.payload?.key === key)?.ts ?? now;
 
         // The target was failing the same way, or other branches were, and is
         // no longer: its fix may be all this head lacks (#597). Bring it in
@@ -6965,13 +7005,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                 target, targetRunId: run.id, checks,
               }));
             }
-            (await tellOnce(worst.verdict.deciding.flatMap((job) => job.signatures),
-              `${targetName} is failing CI in ${ref.slug}: ${checks.join('; ')} (${run.url}). Pull requests that fail the same way wait for its fix instead of each repairing it.`,
-              firstSeen('github.ci.target-red', worst.key)));
-            return {
-              status: 'waiting', prs: current, actorUserId, releaseAdmission: true,
-              detail: plainly(`"${targetName}" fails the same check on its own latest run (${run.url}). Waiting for "${targetName}" to be fixed; its fix is then brought into this pull request. Nothing for the agent to repair.`),
-            };
+            return awaitRepair(`"${targetName}" fails the same check on its own latest run (${run.url}).`);
           }
           case 'elsewhere': {
             if (!rerunsOf(worst, 'elsewhere-check').length) return rerunAll('elsewhere-check', 'Rerunning the failed jobs once first.');
@@ -6982,12 +7016,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             if (!recordedFor('github.ci.elsewhere-red', worst.key))
               (await record(handle.id, 'github.ci.elsewhere-red', { key: worst.key, slug: ref.slug, number: ref.number,
                 candidateHead: ref.headSha, branches }));
-            (await tellOnce(worst.verdict.deciding.flatMap((job) => job.signatures),
-              `CI in ${ref.slug} fails the same way on several branches (${branches.slice(0, 5).join(', ')}): ${describeFailure(worst.verdict)}. It needs a fix on ${targetName}; the pull requests it holds up wait for it.`,
-              firstSeen('github.ci.elsewhere-red', worst.key)));
-            return { status: 'waiting', prs: current, actorUserId, releaseAdmission: true,
-              detail: plainly(`It fails on ${branches.slice(0, 5).join(', ')} too. Waiting for a fix on "${targetName}"; it is then brought into this pull request and CI runs again. Nothing for the agent to repair.`) };
+            return awaitRepair(`It fails on ${branches.slice(0, 5).join(', ')} too.`);
           }
+          case 'repairing':
           case 'this-change':
             break;
         }

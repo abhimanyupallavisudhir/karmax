@@ -11266,6 +11266,12 @@ export class Store {
     return row ? projectEventFromRow(row) : undefined;
   }
 
+  /** The event a source recorded under `key` in a project. */
+  async projectEventByKey(projectId: string, source: string, key: string): Promise<ProjectEvent | undefined> {
+    const row = await this.db.prepare('SELECT * FROM project_events WHERE projectId=? AND source=? AND eventKey=?').get(projectId, source, key);
+    return row ? projectEventFromRow(row) : undefined;
+  }
+
   /** Newest first, for the project's event list and the trigger form's samples. */
   async listProjectEvents(projectId: string, options: { limit?: number; before?: number; type?: string; source?: string } = {}): Promise<ProjectEvent[]> {
     const where = ['projectId=?'];

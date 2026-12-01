@@ -17407,6 +17407,8 @@ function waitingText(w) {
   }
   // A paused agent's ask carries the time it carries on without an answer.
   if (w?.kind === 'human') return Number.isFinite(w.until) ? `Needs input until ${waitDeadline(w.until)}` : 'Needs input';
+  // A CI failure the target shares: who is fixing it.
+  if (w?.kind === 'github' && typeof w.summary === 'string' && w.summary.trim()) return w.summary.trim().slice(0, 96);
   // A permanent co-ordinator's rest says when it checks in; a task with
   // follow-up triggers, what it waits for.
   if (w?.kind === 'timer') {
@@ -17461,6 +17463,13 @@ function conversationWaitNotice(v) {
   // A wait for a machine is one line; what is full and where is its tooltip.
   const machine = waitTitle(v);
   if (machine) return `<div class="msg system wait-notice" role="status" title="${esc(machine)}">${esc(waitingText(w))}${setupFixHtml(machine, v.projectId, v.taskId)}</div>`;
+  if (w?.kind === 'github' && typeof w.summary === 'string' && w.summary.trim()) {
+    const said = esc(waitingText(w));
+    const name = w.repairTask?.num != null ? `#${w.repairTask.num}` : '';
+    const link = name && w.repairTask.url
+      ? said.replace(name, `<a href="${esc(safeHref(w.repairTask.url))}" data-app-link>${name}</a>`) : said;
+    return `<div class="msg system wait-notice" role="status"${w.detail ? ` title="${esc(String(w.detail).replace(/\[([^\]\n]+)\]\([^\s)]+\)/g, '$1'))}"` : ''}>${link}</div>`;
+  }
   const reason = w?.kind === 'account' ? accountWaitReason(w) : '';
   if (reason === 'held')
     return `<div class="msg system wait-notice" role="status">${esc(waitingText(w))} <button type="button" class="btn sm ghost" data-run-now="${esc(v.taskId)}" title="${esc(RUN_NOW_TIP)}">Run now</button></div>`;

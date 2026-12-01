@@ -15,7 +15,9 @@ import { GithubActionsApi, githubRequiredCheckKey } from '../src/integrations/gi
 import { brokerPublishBranch } from '../src/world/git-broker.js';
 import { expectedTaskRemoteHeads, recordTaskPublication } from '../src/world/publication.js';
 import { reconcileTasks } from '../src/platform/reconcile.js';
-import { TriggerScheduler } from '../src/platform/trigger-scheduler.js';
+import { TriggerScheduler, createTriggerFire, createTriggerTell } from '../src/platform/trigger-scheduler.js';
+import { GithubEvents } from '../src/integrations/github-events.js';
+import { SharedCiRepairs } from '../src/integrations/shared-ci-failures.js';
 
 /** The PR stage end to end under remote policy 'pr' (SPEC §5.2): the workflow
  *  opens the pull request, carries it on the view, and reconciles it with the
@@ -65,7 +67,12 @@ let actionsInspectionForbidden = false;
 let checkAnnotations: unknown[] = [];
 let annotationReads = 0;
 let branchUpdates = 0;
-let afterBranchUpdate: (() => void) | undefined;
+let afterBranchUpdate: ((pr: any) => void) | undefined;
+// A second pull request with a CI run of its own (44, job 101).
+let secondPrRun = false;
+const githubReadinessByPr = new Map<number, Record<string, unknown>>();
+/** Holds the turn of a "Repair GitHub workflow" run until the test is done. */
+let repairTaskGate: Promise<void> | undefined;
 
 async function remoteForBranch(branch: string, slug?: string): Promise<string | undefined> {
   if (slug && remoteBySlug.has(slug)) return remoteBySlug.get(slug);
@@ -130,6 +137,23 @@ const fetcher = (async (url: string, init: RequestInit = {}) => {
     head_sha: prs[0]?.head?.sha, html_url: `https://github.com/${SLUG}/actions/runs/42`,
     created_at: '2026-08-10T00:00:00Z', updated_at: '2026-08-10T00:01:00Z',
   });
+  const secondRun = () => ({
+    id: 44, name: 'CI', workflow_id: 7, run_number: 3, run_attempt: 1, event: 'pull_request', status: 'completed',
+    conclusion: 'failure', head_branch: prs[1]?.head?.ref, head_sha: prs[1]?.head?.sha,
+    html_url: `https://github.com/${SLUG}/actions/runs/44`, created_at: '2026-08-10T00:00:00Z', updated_at: '2026-08-10T00:01:00Z',
+  });
+  if (secondPrRun && method === 'GET') {
+    if (u.pathname === `/repos/${SLUG}/actions/runs/44`) return json(200, secondRun());
+    if (u.pathname === `/repos/${SLUG}/actions/runs/44/jobs`) return json(200, { jobs: [{
+      id: 101, name: 'unit tests', status: 'completed', conclusion: 'failure',
+      html_url: `https://github.com/${SLUG}/actions/runs/44/job/101`,
+      steps: [{ number: 1, name: 'Run tests', status: 'completed', conclusion: 'failure' }],
+    }] });
+    if (u.pathname === `/repos/${SLUG}/actions/runs/44/artifacts`) return json(200, { artifacts: [] });
+    if (u.pathname === `/repos/${SLUG}/actions/jobs/101/logs`) return new Response(actionsJobLog);
+    if (u.pathname === `/repos/${SLUG}/check-runs/101`) return json(200, { output: {} });
+    if (u.pathname === `/repos/${SLUG}/check-runs/101/annotations`) return json(200, []);
+  }
   if (u.pathname === `/repos/${SLUG}/actions/workflows/7/runs` && method === 'GET' && u.searchParams.get('event') === 'push')
     return json(200, { total_count: targetRunConclusion ? 1 : 0, workflow_runs: targetRunConclusion ? [{
       id: 50, name: 'CI', workflow_id: 7, run_number: 9, run_attempt: 1, event: 'push', status: 'completed',
@@ -160,7 +184,7 @@ const fetcher = (async (url: string, init: RequestInit = {}) => {
       event: 'pull_request', status: 'completed', conclusion: 'success', head_branch: prs[0]?.head?.ref,
       head_sha: prs[0]?.head?.sha, html_url: `https://github.com/${SLUG}/actions/runs/43`,
       created_at: '2026-08-10T00:02:00Z', updated_at: '2026-08-10T00:03:00Z',
-    }] : [])],
+    }] : []), ...(secondPrRun ? [secondRun()] : [])],
   });
   if (u.pathname === `/repos/${SLUG}/actions/runs/42/jobs` && method === 'GET') return json(200, { jobs: [{
     id: 99, name: 'unit tests', status: 'completed', conclusion: actionsJobConclusion,
@@ -214,6 +238,7 @@ const fetcher = (async (url: string, init: RequestInit = {}) => {
       ...(pr?.queueAccepted ? { mergeQueueEntry: { id: `MQ_${pr?.number ?? 'pipeline'}` } } : {}),
       ...githubReadiness,
       ...(pr?.repo ? githubReadinessBySlug.get(pr.repo) : undefined),
+      ...(pr ? githubReadinessByPr.get(pr.number) : undefined),
     } } } });
   }
   if (u.pathname === '/graphql' && method === 'POST' && String(body.query).includes('enqueuePullRequest')) {
@@ -272,7 +297,7 @@ const fetcher = (async (url: string, init: RequestInit = {}) => {
       'commit-tree', tree, '-p', pr.head.sha, '-p', target, '-m', `Merge branch '${pr.base.ref}' into ${pr.head.ref}`])).trim();
     await gitOrThrow(remote, ['update-ref', `refs/heads/${pr.head.ref}`, merged, pr.head.sha]);
     branchUpdates++;
-    afterBranchUpdate?.();
+    afterBranchUpdate?.(pr);
     return json(202, { message: 'Updating pull request branch.' });
   }
   const merge = u.pathname.match(/^\/repos\/([^/]+\/[^/]+)\/pulls\/(\d+)\/merge$/);
@@ -329,6 +354,8 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
       provider: 'mock',
       async runTurn(input, ctx) {
         if (publicationTurn && input.role === 'do') return publicationTurn(input, ctx);
+        if (repairTaskGate && input.role === 'do' && input.messages.some((message) => message.text.includes('A post-merge GitHub workflow')))
+          await repairTaskGate;
         if (input.role === 'do' && blockFrontHeldRepair
           && input.messages.at(-1)?.text.includes('retains the front landing slot')) {
           frontHeldRepairStarted = true;
@@ -439,7 +466,9 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     await h?.stop();
     if (originDir) fs.rmSync(originDir, { recursive: true, force: true });
   });
-  beforeEach(() => {
+  beforeEach(async () => {
+    // Every test's target is the same repository's: its failures are not the next test's.
+    for (const { key } of await h.store.kvEntries('ci-shared:')) await h.store.kvDelete(key);
     publicationTurn = undefined;
     prs.length = 0;
     comments.length = 0;
@@ -476,6 +505,9 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     annotationReads = 0;
     branchUpdates = 0;
     afterBranchUpdate = undefined;
+    secondPrRun = false;
+    githubReadinessByPr.clear();
+    repairTaskGate = undefined;
   });
 
   /** origin reads as GitHub (so the PR is keyed on the slug) and pushes to a
@@ -1983,6 +2015,102 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     expect(events.filter((event) => event.type === 'github.ci.repair-requested')).toEqual([]);
     expect(events.filter((event) => event.type === 'turn.prompt')).toHaveLength(turnsBefore);
   }, 120_000);
+
+  // Two pull requests behind the same red master: one task repairs it, nobody
+  // is told, each wait links that task, and both land once master is green.
+  it('starts one repair task for a failure two pull requests share with the target, and resumes both', async () => {
+    const repo = await repoWithOrigin('github-shared-red');
+    const project = (await h.store.createProject('Shared red', { repos: [repo], remote: 'pr', defaultBase: 'main', defaultTarget: 'main' }));
+    const connection = (await h.store.upsertGitConnection({ organizationId: project.organizationId!, provider: 'github',
+      installationId: 'shared-red', accountLogin: 'acme', accountType: 'Organization' }));
+    const enrolled = (await h.store.upsertRepository({ organizationId: project.organizationId!, provider: 'github',
+      providerId: 'shared-red-repo', owner: 'acme', name: 'pipeline', sshUrl: REMOTE, defaultBranch: 'main',
+      private: true, gitConnectionId: connection.id }));
+    (await h.store.attachProjectRepository({ projectId: project.id, repositoryId: enrolled.id }));
+    let releaseRepair!: () => void;
+    repairTaskGate = new Promise<void>((resolve) => { releaseRepair = resolve; });
+    const scheduler = new TriggerScheduler({ store: h.store, bus: h.bus, fire: createTriggerFire(h.api, h.tokens),
+      tell: createTriggerTell(h.api, h.tokens), inboxSweepMs: 0, reconcileMs: 0 });
+    h.api.setTriggerArmer(scheduler);
+    await scheduler.start();
+    const repairs = new SharedCiRepairs({ store: h.store, scheduler,
+      github: new GithubEvents({ api: h.api, store: h.store, tokens: h.tokens }) });
+    const repairRuns = async () => (await h.store.listTasks(project.id)).filter((task) => task.params?.runOf);
+    try {
+      const handles = [];
+      for (const name of ['first', 'second']) {
+        const task = (await h.store.createTask({ projectId: project.id, title: `Shared red ${name}`, workflow: 'software-dev',
+          workflowVersion: '1.29.0', params: { prompt: 'x', _githubAccountId: 'a-github' },
+          createdBy: { kind: 'user', userId: 'a' } }));
+        const handle = await h.client.workflow.start('softwareDev@1.29.0', {
+          taskQueue: TASK_QUEUE, workflowId: task.id, args: [{
+            taskId: task.id, projectId: project.id, title: task.title,
+            prompt: `@write ${name}.md :: proposal\n@review Ready`, base: 'main', target: 'main',
+            project: { repos: [repo], defaultBase: 'main', defaultTarget: 'main', remote: 'pr' }, githubPollMs: 10,
+          }],
+        });
+        await expect.poll(async () => (await view(handle)).stage, { timeout: 30_000 }).toBe('review');
+        handles.push(handle);
+      }
+      expect(prs).toHaveLength(2);
+      actionsJobConclusion = 'failure';
+      actionsJobLog = 'FAIL rehearse > restore leaves the app unhealthy\n';
+      targetRunConclusion = 'failure';
+      secondPrRun = true;
+      for (const [pr, run, job] of [[1, 42, 99], [2, 44, 101]] as const) githubReadinessByPr.set(pr, {
+        mergeStateStatus: 'UNSTABLE',
+        statusCheckRollup: { state: 'FAILURE', contexts: { nodes: [{
+          __typename: 'CheckRun', name: 'unit tests', status: 'COMPLETED', conclusion: 'FAILURE',
+          detailsUrl: `https://github.com/${SLUG}/actions/runs/${run}/job/${job}`,
+        }] } },
+      });
+      for (const handle of handles) await handle.signal('confirm');
+      for (const handle of handles) await expect.poll(async () => (await view(handle)).waitingFor?.summary ?? '', { timeout: 30_000 })
+        .toBe('Waiting for main: a task to fix it is starting');
+
+      await repairs.run();
+      await scheduler.drain();
+      const [repair] = await repairRuns();
+      expect(repair).toMatchObject({ title: 'Repair GitHub workflow CI', params: { trigger: { type: 'github.workflow.failed',
+        key: `workflow:${enrolled.id}:50`, payload: { source: 'landing', runId: 50, branch: 'main', repository: SLUG } } } });
+      for (const handle of handles) {
+        await expect.poll(async () => (await view(handle)).waitingFor?.summary ?? '', { timeout: 30_000 })
+          .toBe(`Waiting for main: #${repair!.num} is fixing it`);
+        const { waitingFor } = await view(handle);
+        expect(waitingFor).toMatchObject({ kind: 'github', repairTask: { id: repair!.id, num: repair!.num,
+          url: expect.stringMatching(new RegExp(`/shared-red/tasks/${repair!.num}$`)) } });
+        expect(waitingFor.detail).toContain(`[#${repair!.num}](${waitingFor.repairTask.url}) is fixing it`);
+      }
+      // Master's own webhook, late: the same event, so no second repair, and the open one is not told again.
+      await new GithubEvents({ api: h.api, store: h.store, tokens: h.tokens }).recordFailures([{ projectId: project.id,
+        type: 'github.workflow.failed', payload: { repository: SLUG, repositoryId: enrolled.id, workflow: 'CI', runId: 50, attempt: 1,
+          conclusion: 'failure', headSha: 'target-tip', branch: 'main', url: `https://github.com/${SLUG}/actions/runs/50`, source: 'workflow_run' } }]);
+      await repairs.run();
+      await scheduler.sweepProjectEvents();
+      await scheduler.drain();
+      expect(await repairRuns()).toHaveLength(1);
+      expect(await h.store.listProjectEvents(project.id, { type: 'github.workflow.failed' })).toHaveLength(1);
+
+      // Master is fixed: both bring the fix in and land, with no turn of their agents.
+      const origin = remoteBySlug.get(SLUG)!;
+      const fixed = (await gitOrThrow(origin, ['-c', 'user.name=Neighbour', '-c', 'user.email=neighbour@example.test',
+        'commit-tree', 'main^{tree}', '-p', 'main', '-m', 'Fix the restore on the target'])).trim();
+      await gitOrThrow(origin, ['update-ref', 'refs/heads/main', fixed]);
+      afterBranchUpdate = (pr) => githubReadinessByPr.delete(pr.number);
+      targetRunConclusion = 'success';
+      for (const handle of handles) expect(await handle.result()).toMatchObject({ stage: 'done' });
+      for (const handle of handles) {
+        const events = await h.store.eventsSince(handle.workflowId, 0);
+        expect(events.filter((event) => ['github.ci.repair-requested', 'task.mentioned'].includes(event.type))).toEqual([]);
+      }
+      expect((await h.store.eventsSince(repair!.id, 0)).filter((event) => event.type === 'task.mentioned')).toEqual([]);
+      expect(await repairRuns()).toHaveLength(1);
+      await h.client.workflow.getHandle(repair!.id).signal('cancel');
+    } finally {
+      releaseRepair();
+      await scheduler.stop();
+    }
+  }, 180_000);
 
   // #1140: two apt outages each woke the agent as a "repair". Infrastructure
   // is rerun instead, with no turn and no repair charged; when the reruns run

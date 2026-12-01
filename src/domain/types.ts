@@ -1160,6 +1160,8 @@ export interface GitHubMergeAuthorization {
   /** Concise provider-owned wait reason for task summaries. Detailed evidence
    * remains in `detail`. */
   waitReason?: string;
+  /** A wait on a failure the target shares: the task repairing it. */
+  repairTask?: { id: string; num?: number; url: string };
   /** What a person reads about it: what failed, whether it is the proposal's
    * fault, and links. `detail` may carry the full diagnostics for the agent. */
   brief?: string;
@@ -2119,6 +2121,8 @@ export interface TaskView {
      * higher-priority work), `quota` (none has quota left until a reset),
      * `slot` (every one with quota runs all it may), `login` (none usable). */
     reason?: 'input' | 'error' | 'authorization' | 'merge' | 'ci' | AccountWaitReason;
+    /** `github`: the task repairing the failure this wait is about. */
+    repairTask?: { id: string; num?: number; url: string };
     /** `confirm`: the task whose agent reviews this one live (ConfirmLayer.live);
      * only it may answer, with respond_to_sub_task. */
     reviewerTask?: string;

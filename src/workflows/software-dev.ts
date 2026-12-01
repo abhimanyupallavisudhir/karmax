@@ -7116,7 +7116,12 @@ Inspect the complete current diff and specifically compare its delta from the re
           detail: decision.detail,
         };
       status = 'waiting';
-      waitingFor = { kind: 'github', detail: decision.detail ?? 'Waiting for GitHub checks or merge queue.' };
+      waitingFor = {
+        kind: 'github', detail: decision.detail ?? 'Waiting for GitHub checks or merge queue.',
+        // A failure the target shares: who is fixing it.
+        ...(decision.waitReason ? { summary: decision.waitReason } : {}),
+        ...(decision.repairTask ? { repairTask: decision.repairTask } : {}),
+      };
       await publish();
       await waitForGithubChange(classifiedGithubStates ? (input.githubPollMs ?? 30_000) : 30_000, decision);
       waitingFor = undefined;

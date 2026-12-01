@@ -68,3 +68,39 @@ it('holds a CI failure in plain words, with Retry CI, Send to the agent and Canc
     await ui.close();
   }
 });
+
+it('says who is fixing a failure the target shares, linked, with the rest in its tooltip', async () => {
+  const url = '/org/project/tasks/1151';
+  const waiting = { ...view, actions: [{ name: 'cancel', kind: 'signal', label: 'Cancel', enabled: true, danger: true }],
+    waitingFor: { kind: 'github', summary: 'Waiting for master: #1151 is fixing it', repairTask: { id: 'task_repair', num: 1151, url },
+      detail: `Tests failed: tests/a.test.ts. Not this change: master fails the same way. Waiting for "master": [#1151](${url}) is fixing it.` } };
+  const ui = await consolePage({ api: (call) => {
+    const path = call.path.split('?')[0]!;
+    if (path === '/api/tasks/fixture') return waiting;
+    if (path === '/api/tasks/fixture/attempts') return null;
+    if (path === '/api/tasks/fixture/events') return { events: [], turns: [], seq: 0 };
+    if (path.endsWith('/tasks')) return [record];
+    if (path.includes('explanation-settings')) return { effective: { enabled: false } };
+    return [];
+  } });
+  try {
+    await ui.run(`(async () => {
+      S.schema = ${JSON.stringify(MANIFESTS)};
+      S.tasks = [${JSON.stringify(record)}];
+      S.projects = [{ id: 'p1', slug: 'project', name: 'Project', organizationId: 'o1', config: {} }];
+      S.projectId = 'p1'; S.organizationId = 'o1'; S.organizations = [{ id: 'o1', slug: 'org', name: 'Org' }];
+      S.meta = { workflows: [] };
+      await openTask('fixture', 'checkin');
+    })()`);
+    const notice = ui.page.locator('.wait-notice');
+    await notice.waitFor();
+    expect(await notice.innerText()).toBe('Waiting for master: #1151 is fixing it');
+    expect(await notice.locator('a').getAttribute('href')).toBe(url);
+    expect(await notice.locator('a').innerText()).toBe('#1151');
+    expect(await notice.getAttribute('title')).toBe('Tests failed: tests/a.test.ts. Not this change: master fails the same way. Waiting for "master": #1151 is fixing it.');
+    await ui.page.setViewportSize({ width: 1100, height: 800 });
+    if (process.env.KARMAX_SHOT_WAIT) await ui.page.screenshot({ path: process.env.KARMAX_SHOT_WAIT });
+  } finally {
+    await ui.close();
+  }
+});
