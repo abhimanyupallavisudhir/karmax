@@ -155,3 +155,23 @@ it('starts a task on a computer: any (tavya picks) or a named provider, at least
   expect((await f.store.getTask(JSON.parse(basic.stdout).id))!.params.computer).toEqual({ provider: 'any', network: { unrestricted: true, basic: true } });
   expect((await f.tavya(f.laptop, ['task', 'new', 'Odd', '--network', 'some', '--project', f.project.id])).stderr).toContain('--network must be full or basic');
 });
+
+// wiki features/coordinator § Retiring: a person retires a CEO deliberately; Cancel is not how.
+it('a permanent co-ordinator has no `task cancel`: a person retires it with `task retire`', async () => {
+  const f = await cliFixture(cleanups);
+  const task = await f.store.createTask({ projectId: f.project.id, title: 'CEO', workflow: 'software-dev', workflowVersion: '1.30.0',
+    params: { prompt: 'run the project', coordinator: { wakeHours: 24 } } });
+  // Failed, waiting to be revived: retiring it is how it stays stopped.
+  await f.store.saveView(task.id, { taskId: task.id, title: 'CEO', workflow: 'software-dev', stage: 'failed', status: 'failed',
+    error: 'boom', actions: [], messages: [], state: {}, updatedAt: Date.now() } as any);
+  const ref = `${f.project.id}#${(await f.store.getTask(task.id))!.num}`;
+  const cancel = await f.tavya(f.laptop, ['task', 'cancel', ref]);
+  expect(cancel.code).not.toBe(0);
+  expect(cancel.stderr).toContain('tavya task retire');
+  expect((await f.store.getTask(task.id))!.lastView?.status).toBe('failed');
+
+  const retire = await f.tavya(f.laptop, ['task', 'retire', ref]);
+  expect(retire.code, retire.stderr).toBe(0);
+  expect(retire.stdout).toContain('Retired.');
+  expect((await f.store.getTask(task.id))!.lastView).toMatchObject({ status: 'cancelled', stage: 'cancelled' });
+});

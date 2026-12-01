@@ -221,6 +221,21 @@ export const ceoTitle = (scope: CeoScope): string =>
 /** The project's CEO task, in the key-value store. */
 export const CEO_KEY = (projectId: string): string => `ceo:project:${projectId}`;
 
+/**
+ * Retiring a permanent co-ordinator (wiki features/coordinator § Retiring): it
+ * never finishes, so it has no Cancel and no Done. Its stage menu's Retire is
+ * the one way to stop it — a move to `cancelled` (`POST /api/tasks/:id/stage`),
+ * which cancels it as Cancel would — and only a person decides it.
+ */
+export const RETIRE_TARGET = 'cancelled';
+export const retireLabel = (ceo: boolean): string => (ceo ? 'Retire CEO' : 'Retire co-ordinator');
+/** What an agent is told when it tries: whoever asked it must do it themselves. */
+export const RETIRE_NEEDS_PERSON = 'Retiring a permanent co-ordinator is a person\'s decision, never an agent\'s: '
+  + 'ask a person (escalate_to_human) to retire it from its stage menu.';
+/** What a plain cancel of one is told (any caller): retire it instead. */
+export const RETIRE_NOT_CANCEL = 'This is a permanent co-ordinator: it has no Cancel. Retire it instead '
+  + '(its stage menu, `tavya task retire`, or POST /api/tasks/:id/stage {"target":"cancelled"}).';
+
 /** Where the console's Ask goes in an organization: its CEO (`ceo`, the
  * default), or a quick task without a computer for each question (`task`). */
 export type AskTarget = 'task' | 'ceo';

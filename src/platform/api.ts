@@ -1,5 +1,5 @@
 import * as __asyncCollections from '../util/async-collections.js';
-import { CEO_KEY } from '../domain/coordinator.js';
+import { CEO_KEY, RETIRE_NEEDS_PERSON, RETIRE_NOT_CANCEL, RETIRE_TARGET, retireLabel } from '../domain/coordinator.js';
 import { cleanedReviewFiles } from '../domain/changed-files.js';
 import { withSpendResolutions } from './spend-review.js';
 import { withReviewArtifacts } from '../store/review-artifacts.js';
@@ -125,7 +125,7 @@ import { avatarAllows, avatarAuthorizationCapabilities, avatarCallableBy, avatar
   normalizeAvatarSetting, AVATAR_ROLE_LABELS, type AvatarRole } from './avatars.js';
 import { CapabilityError, ConflictError, NotFoundError, TaskStartedError, ValidationError, WouldDisarmError } from './errors.js';
 import { decidedText, decidersText, decidingPrincipal, decisionMaker, principalTaskId, withDecisionMaker } from './decision-maker.js';
-import { CEO_PRINCIPAL } from './ceo.js';
+import { CEO_PRINCIPAL, ensureCeo, untouchedCeoDraft } from './ceo.js';
 import { acceptsQueuedMessages, parsePending, pendingForView, pendingMessagesKey, PENDING_MESSAGES_PREFIX, QUEUED_FOLLOW_UP_ACTION, type PendingMessage, type SentMessage } from './pending-messages.js';
 import type { AccountLeaseAnswer, AccountQueueView } from '../coordinators/account.js';
 import type { SchedulingQueueTask, SchedulingQueueView } from '../scheduling/view.js';
@@ -227,6 +227,13 @@ export interface TriggerArmer {
   armFollowUps?(task: TaskRecord): unknown;
 }
 
+/** A permanent co-ordinator's actions: no Cancel, which its workflow still
+ * declares; its stage menu offers Retire instead (wiki features/coordinator § Retiring). */
+function withoutCoordinatorCancel(actions: TaskView['actions'], task?: Pick<TaskRecord, 'params'>): TaskView['actions'] {
+  return task && coordinatorSetting(task.params) ? actions.filter((action) => action.name !== 'cancel' && action.name !== 'finish') : [...actions];
+}
+/** A CEO a person retired, with its project: Restore makes it the CEO again. */
+const retiredCeoKey = (taskId: string) => `ceo:retired:${taskId}`;
 // Human-facing stage names. `do` is the replay-stable internal key; a person
 // reads it as "Working" (the console's stageLabel says the same).
 const stageName = (stage: string) => stage === 'human'
@@ -4044,7 +4051,8 @@ export class KarmaxApi {
     if (!task) throw new NotFoundError('no such task');
     const series = !!task.params?.repeatable && !task.params?.runOf;
     if (!task.params?.draft && !series && task.params?.triggerState !== 'armed')
-      throw new ValidationError('a started task cannot be deleted; cancel it instead');
+      throw new ValidationError(coordinatorSetting(task.params) ? 'a started task cannot be deleted; retire it instead (its stage menu\'s Retire)'
+        : 'a started task cannot be deleted; cancel it instead');
     this.armer?.disarm(taskId);
     (await this.deps.store.deleteTask(taskId));
   }
@@ -5269,7 +5277,7 @@ export class KarmaxApi {
         : attempt.lastView
           ? { ...attempt, lastView: {
               ...attempt.lastView,
-              actions: this.lifecycleActions(attempt.lastView),
+              actions: this.lifecycleActions(attempt.lastView, attempt),
               stageTransitions: (await this.availableStageTransitions(attempt, attempt.lastView, group)),
             } }
           : attempt)),
@@ -5305,7 +5313,7 @@ export class KarmaxApi {
    * edit; roles prevents an unrelated, stale conversation from accepting input.
    */
   private lifecycleActions(view: TaskView, task?: TaskRecord): TaskView['actions'] {
-    const actions = [...view.actions];
+    const actions = withoutCoordinatorCancel(view.actions, task);
     // A confirmed proposal lands on its own; a message carries the work on in
     // a new task (wiki features/continue-after-confirm).
     if (task && continuesInNewTask(task, view) && !actions.some((action) => action.name === 'followUp'))
@@ -5384,6 +5392,13 @@ export class KarmaxApi {
     const add = (move: StageTransition) => {
       if (!result.some((candidate) => candidate.target === move.target)) result.push(move);
     };
+    // A permanent co-ordinator never finishes: Retire, a deliberate move to
+    // Cancelled, stands where Done would, and its Cancel is gone (wiki
+    // features/coordinator § Retiring).
+    const retire: StageTransition | undefined = !task.params.draft && coordinatorSetting(task.params)
+      ? { target: RETIRE_TARGET, label: retireLabel(await this.isProjectCeo(task)), danger: true,
+        description: 'Stop it for good: no more check-ins or waking on messages; its sub-tasks stop too, tasks it created keep running.' }
+      : undefined;
 
     if (task.params.draft) {
       add({ target: 'do', label: 'Run task', description: 'Start this draft.' });
@@ -5430,7 +5445,8 @@ export class KarmaxApi {
         add({ target: 'do', label: 'Retry', description: 'Recover the preserved work and retry the task.' });
       if (!jayadratha && !view.pointOfNoReturnPassed)
         add({ target: 'draft', label: 'Draft', description: 'Discard failed progress and start over later.', danger: true });
-      add({ target: 'done', label: 'Done', description: 'Stop treating this failure as active work.' });
+      if (retire) { if (!view.pointOfNoReturnPassed) add(retire); }
+      else add({ target: 'done', label: 'Done', description: 'Stop treating this failure as active work.' });
       return result;
     }
 
@@ -5464,8 +5480,45 @@ export class KarmaxApi {
       });
     if (!jayadratha && !view.pointOfNoReturnPassed)
       add({ target: 'draft', label: 'Draft', description: 'Discard all execution progress and make the attempt editable.', danger: true });
-    add({ target: 'done', label: 'Done', description: 'Stop all activity and mark this attempt done manually.' });
+    add(retire ?? { target: 'done', label: 'Done', description: 'Stop all activity and mark this attempt done manually.' });
     return result;
+  }
+
+  /** Retire a permanent co-ordinator: cancel it, exactly as Cancel would (its
+   * sub-tasks and open pull requests with it). A project's CEO is replaced
+   * at once by a new CEO draft, as boot would replace it, so the project
+   * shows a CEO to start (wiki features/coordinator § Retiring). */
+  private async retireCoordinator(token: string, caller: ScopedToken, task: TaskRecord): Promise<TaskView> {
+    const ceo = await this.isProjectCeo(task);
+    await this.deliverSignal('signal_task', token, task.id, SIG.cancel);
+    if (ceo) {
+      (await this.deps.store.kvSet(retiredCeoKey(task.id), task.projectId));
+      const userId = caller.humanSubject?.userId;
+      await ensureCeo({ api: this, store: this.deps.store, tokens: this.deps.tokens }, task.projectId,
+        { retired: task.id, ...(userId ? { createdBy: { kind: 'user' as const, userId } } : {}) })
+        .catch((error) => console.warn(`[karmax] could not give ${task.projectId} a new CEO:`, error instanceof Error ? error.message : error));
+    }
+    return (await this.getTaskView(token, task.id, { live: true }))!;
+  }
+
+  /** A retired CEO restored (Restore Working) is its project's CEO again,
+   * while the draft that replaced it is still untouched: a retirement undone. */
+  private async reinstateRetiredCeo(task: TaskRecord): Promise<void> {
+    const key = retiredCeoKey(task.id);
+    if ((await this.deps.store.kvGet(key)) !== task.projectId) return;
+    (await this.deps.store.kvDelete(key));
+    const current = await this.deps.store.kvGet(CEO_KEY(task.projectId));
+    if (current?.startsWith('creating:')) return;
+    const replacement = current ? await this.deps.store.getTask(current) : undefined;
+    // Someone has started, or written to, the CEO that replaced it: that one stays.
+    const kept = replacement && replacement.lastView?.status !== 'cancelled' && !(await untouchedCeoDraft(this.deps.store, replacement));
+    if (kept || !(await this.deps.store.kvCompareAndSet(CEO_KEY(task.projectId), current, task.id))) return;
+    if (replacement?.params?.draft) (await this.deps.store.deleteTask(replacement.id));
+  }
+
+  /** Whether the task is its project's CEO (src/platform/ceo.ts), not just any co-ordinator. */
+  private async isProjectCeo(task: Pick<TaskRecord, 'id' | 'projectId'>): Promise<boolean> {
+    return (await this.deps.store.kvGet(CEO_KEY(task.projectId))) === task.id;
   }
 
   private async transitionCheckpoint(
@@ -5835,7 +5888,7 @@ export class KarmaxApi {
     (await this.deps.store.saveView(task.id, starting));
     return {
       ...starting,
-      actions: this.lifecycleActions(starting),
+      actions: this.lifecycleActions(starting, task),
       stageTransitions: (await this.availableStageTransitions((await this.deps.store.getTask(task.id))!, starting)),
     };
   }
@@ -5843,12 +5896,20 @@ export class KarmaxApi {
   /** Move one attempt to an explicitly advertised lifecycle destination. */
   async moveTaskStage(token: string, taskId: string, target: string): Promise<TaskView> {
     const task = (await this.deps.store.getTask(taskId));
-    (await this.require(token, 'signal_task', { projectId: task?.projectId, taskId }));
+    const caller = (await this.require(token, 'signal_task', { projectId: task?.projectId, taskId }));
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     const view = task.params.draft ? (await this.getDraftView(token, taskId)) : await this.transitionSourceView(task);
     if (!view) throw new Error('task has no lifecycle state yet');
     const move = (await this.availableStageTransitions(task, view)).find((candidate) => candidate.target === target);
     if (!move) throw new Error(`cannot move this attempt from ${stageName(view.stage)} to ${stageName(target)}`);
+    // Stopping a permanent co-ordinator — retiring it, or discarding its run
+    // to Draft — is a person's decision: an agent reads text it did not write,
+    // and one call would silently stop a whole project's co-ordination.
+    // (A move to Cancelled from a manual Done is a restore, not a retirement.)
+    const stopping = view.status !== 'cancelled' && view.status !== 'done' && (target === RETIRE_TARGET || target === 'draft');
+    if (caller.kind === 'agent' && stopping && !task.params.draft && coordinatorSetting(task.params))
+      throw new CapabilityError(RETIRE_NEEDS_PERSON);
+    if (stopping && target === RETIRE_TARGET) return this.retireCoordinator(token, caller, task);
 
     if (task.params.draft && target === 'do') {
       await this.queueTask(token, taskId);
@@ -5951,7 +6012,9 @@ export class KarmaxApi {
     if (!['done', 'cancelled', 'failed'].includes(view.status))
       await this.stopTaskActivity(task, view, target === 'human' ? 'Task paused for human input' : `Task moved to ${target}`);
     const resumeStage = target === 'human' ? view.stage : target as Stage;
-    return this.startTransitionReplacement(task, view, resumeStage, target === 'human');
+    const resumed = await this.startTransitionReplacement(task, view, resumeStage, target === 'human');
+    if (view.status === 'cancelled') await this.reinstateRetiredCeo(task);
+    return resumed;
   }
 
   /**
@@ -8402,6 +8465,15 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
   }
 
   async signalTask(token: string, taskId: string, signal: string, text?: string, role?: string, images?: ImageRef[], files?: FileRef[], attemptChoice?: { otherAttempts?: 'keep' | 'cancel'; saveOtherAttemptsDefault?: boolean }, receivedAt?: { monoMs: number; wallMs: number }): Promise<SentMessage | undefined> {
+    // A permanent co-ordinator has no Cancel: it is retired, deliberately, by a
+    // person (moveTaskStage; wiki features/coordinator § Retiring).
+    if (signal === SIG.cancel) {
+      const task = await this.deps.store.taskMetadataAsync(taskId);
+      if (task && !task.params?.draft && coordinatorSetting(task.params)) {
+        const caller = await this.require(token, 'signal_task', { projectId: task.projectId, taskId });
+        throw caller.kind === 'agent' ? new CapabilityError(RETIRE_NEEDS_PERSON) : new ValidationError(RETIRE_NOT_CANCEL);
+      }
+    }
     return this.deliverSignal('signal_task', token, taskId, signal, text, role, images, files, attemptChoice, receivedAt);
   }
 
@@ -9178,7 +9250,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
 
   private projectedActions(view: TaskView, task?: TaskRecord): TaskView['actions'] {
     return view.status === 'failed' && RECOVERABLE_WORKFLOWS.has(view.workflow)
-      ? FAILED_RECOVERY_ACTIONS(view.pointOfNoReturnPassed)
+      ? withoutCoordinatorCancel(FAILED_RECOVERY_ACTIONS(view.pointOfNoReturnPassed), task)
       : this.lifecycleActions(view, task);
   }
 
@@ -9641,7 +9713,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     if (coordinatorEdit) {
       if (!coordinatorSetting(task.params)) throw new ValidationError("Only a task queued as a permanent co-ordinator has a check-in interval");
       const setting = normalizeCoordinatorSetting(patch.coordinator);
-      if (!setting) throw new ValidationError("A permanent co-ordinator stays one: cancel it to stop it");
+      if (!setting) throw new ValidationError("A permanent co-ordinator stays one: retire it to stop it (its stage menu's Retire)");
       patch.coordinator = setting;
     }
     // A running task may resize its computer, not swap it for another one.

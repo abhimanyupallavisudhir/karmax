@@ -8985,6 +8985,8 @@ const PARKED_WAITS = new Set(['timer', 'job', 'subtask', 'collaboration', 'paren
 // the task ever leaving Landing. The short wait reason is rendered separately.
 function stageLabel(v) {
   if (v.state?.draft) return 'Draft';
+  // A permanent co-ordinator is retired, never cancelled (wiki features/coordinator § Retiring).
+  if (v.status === 'cancelled' && taskRecord(v.taskId)?.params?.coordinator) return 'Retired';
   // A full disk stopped the task: say so, not "blocked" (wiki features/computers).
   if (v.outOfDisk) return 'Out of disk';
   // A co-ordinator that failed says when it tries again.
@@ -9080,9 +9082,44 @@ function stageIndicator(v, taskId, compact = false) {
     <span class="sr-only">Move ${esc(label)} stage</span>
     <select data-stage-move="${esc(taskId)}" aria-label="Move attempt from ${esc(label)}">
       <option value="" selected>${esc(label)} ▾</option>
-      ${moves.map((move) => `<option value="${esc(move.target)}" ${move.danger ? 'data-danger="true"' : ''}>→ ${esc(move.label)}</option>`).join('')}
+      ${moves.map((move) => `<option value="${esc(move.target)}" ${move.danger ? 'data-danger="true"' : ''}>→ ${esc(move.label)}${retireMove(v, move) ? '…' : ''}</option>`).join('')}
     </select>
   </label>`;
+}
+
+// A permanent co-ordinator has no Cancel or Done: its stage menu's Retire is
+// the one way to stop it, after a confirmation (wiki features/coordinator §
+// Retiring). From a manual Done, a move to Cancelled is a restore instead.
+function retireMove(v, move) {
+  return move?.target === 'cancelled' && !['cancelled', 'done'].includes(v?.status);
+}
+
+async function confirmRetire(v, move) {
+  const ceo = /\bCEO\b/.test(move.label);
+  const what = ceo ? 'CEO' : 'co-ordinator';
+  const tip = `Its open pull requests close.${ceo ? ' The project gets a new CEO draft to start when you want.' : ''} Restore brings it back.`;
+  const previousFocus = document.activeElement;
+  const dialog = document.createElement('dialog');
+  dialog.className = 'modal-card retire-dialog';
+  dialog.setAttribute('aria-labelledby', 'retire-title');
+  dialog.setAttribute('aria-describedby', 'retire-what');
+  dialog.innerHTML = `<header class="retire-head"><h2 id="retire-title">Retire this ${what}?</h2>${policyTip(tip)}</header>
+    <p id="retire-what">It stops checking in and waking on messages, and its sub-tasks stop with it; tasks it created keep running.</p>
+    <div class="retire-actions"><button class="btn" type="button" data-keep>Keep</button><button class="btn danger" type="button" data-retire>Retire</button></div>`;
+  return new Promise((resolve) => {
+    let retired = false;
+    dialog.querySelector('[data-keep]').onclick = () => dialog.close();
+    dialog.querySelector('[data-retire]').onclick = () => { retired = true; dialog.close(); };
+    dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
+    dialog.addEventListener('close', () => {
+      dialog.remove();
+      if (previousFocus?.isConnected) previousFocus.focus();
+      resolve(retired);
+    }, { once: true });
+    document.body.appendChild(dialog);
+    dialog.showModal();
+    dialog.querySelector('[data-keep]').focus();
+  });
 }
 
 // The workflow's declared stages (SPEC §5), or the software-dev default.
@@ -12264,15 +12301,18 @@ function wireStageTransitions(v) {
     const attempt = S.attemptGroup?.attempts?.find((candidate) => candidate.id === taskId);
     const sourceView = taskId === v.taskId ? v : attempt?.lastView || {};
     const move = (sourceView.stageTransitions || []).find((candidate) => candidate.target === target);
-    const destructive = move?.danger;
-    if (destructive && !confirm(`${move.label} will permanently discard this attempt's existing execution progress. Continue?`)) {
+    const retiring = retireMove(sourceView, move);
+    if (retiring) select.value = ''; // the menu says where it is while the question is open
+    if (retiring ? !(await confirmRetire(sourceView, move))
+      : move?.danger && !confirm(`${move.label} will permanently discard this attempt's existing execution progress. Continue?`)) {
       select.value = '';
       return;
     }
     select.disabled = true;
     try {
       await api(`/api/tasks/${taskId}/stage`, { method: 'POST', body: JSON.stringify({ target }) });
-      toast(`Moved to ${move?.label || target}`);
+      if (retiring) reflectAcceptedTaskAction(taskId, 'cancel');
+      toast(retiring ? 'Retired' : `Moved to ${move?.label || target}`);
       await refreshTasks();
       if (S.selected !== v.taskId) return;
       if (taskId === v.taskId) await refreshTask();
