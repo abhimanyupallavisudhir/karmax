@@ -17,47 +17,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export type Cause =
-  | 'github-download' | 'apt-mirror' | 'docker-hub' | 'npm-registry' | 'temporal-server-gone'
-  | 'runner-lost' | 'account-locked' | 'shard-timeout' | 'audit-advisory' | 'typecheck' | 'lint'
-  | 'test-failure' | 'unhandled-error' | 'unknown';
+// The rules live with landing, which acts on them (src/integrations/ci-triage.ts).
+import { classifyFailure, failedTestFiles, INFRASTRUCTURE, type Cause } from '../src/integrations/ci-triage.js';
 
-/** Causes outside the code under test: the network, mirrors, the runner, the test harness's Temporal. */
-export const INFRASTRUCTURE: ReadonlySet<Cause> = new Set<Cause>([
-  'github-download', 'apt-mirror', 'docker-hub', 'npm-registry', 'temporal-server-gone', 'runner-lost', 'account-locked',
-]);
-
-const LOG_RULES: Array<[Cause, RegExp]> = [
-  ['account-locked', /account is locked due to a billing issue/],
-  ['github-download', /curl: \(\d+\).*(returned error: (5\d\d|6\d\d|429)|github\.com.*Could not connect)|restic: downloading .*HTTP \d{3}|fetch\.sh: .*gave up/],
-  ['apt-mirror', /E: (Failed to fetch|Unable to fetch)|Temporary failure resolving|Hash Sum mismatch|is no longer signed/],
-  ['docker-hub', /toomanyrequests|unauthorized: authentication required|TLS handshake timeout|failed to resolve source metadata for docker\.io/],
-  ['npm-registry', /npm (ERR!|error) (code (ETIMEDOUT|ECONNRESET|E5\d\d|EAI_AGAIN)|network)/],
-  ['temporal-server-gone', /Namespace \S+ was not found or otherwise could not be described.*(Connection refused|tcp connect error)|Runtime singleton has already been instantiated|Temporal dev server \S+ exited unexpectedly/],
-  ['runner-lost', /The runner has received a shutdown signal|lost communication with the server/],
-  ['shard-timeout', /has timed out after \d+ minutes/],
-];
-
-/** A job log without colour codes or the timestamp GitHub puts before each line. */
-const plain = (log: string) => log.replace(/\x1b\[[0-9;]*m/g, '').replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z ?/gm, '');
-
-/** The cause of one failed job, from the step that failed and the job's log. */
-export function classifyFailure(step: string, log: string): Cause {
-  const text = plain(log);
-  if (/npm run typecheck/.test(step)) return 'typecheck';
-  if (/npm run lint/.test(step)) return 'lint';
-  if (/audit-check/.test(step)) return 'audit-advisory';
-  for (const [cause, rule] of LOG_RULES) if (rule.test(text)) return cause;
-  if (/^\s*FAIL\s+\S/m.test(text)) return 'test-failure';
-  if (/Unhandled Errors?/.test(text)) return 'unhandled-error';
-  return 'unknown';
-}
-
-/** The test files a job's log reports as failed. */
-export function failedTestFiles(log: string): string[] {
-  const text = plain(log);
-  return [...new Set([...text.matchAll(/^\s*FAIL\s+((?:tests|web)\/\S+?\.(?:test|browser\.test)\.\w+)/gm)].map((m) => m[1]!))];
-}
+export { classifyFailure, failedTestFiles, INFRASTRUCTURE, type Cause };
 
 interface Step { name: string; conclusion: string | null }
 interface Job { id: number; name: string; conclusion: string | null; steps?: Step[] }

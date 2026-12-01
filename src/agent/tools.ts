@@ -748,12 +748,12 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'signal_task',
-    description: `Send a signal to a task (confirm, cancel, retry, or followUp with text). For a followUp, \`role\` optionally addresses one of the task's attached agents (${AGENT_ROLE_NAMES.join(', ')}); it defaults to the Do agent.`,
+    description: `Send a signal to a task (confirm, cancel, retry, or followUp with text; on a CI hold, confirm is Retry CI and repairCi sends the failure to its agent). For a followUp, \`role\` optionally addresses one of the task's attached agents (${AGENT_ROLE_NAMES.join(', ')}); it defaults to the Do agent.`,
     parameters: {
       type: 'object',
       properties: {
         task_id: { type: 'string' },
-        signal: { type: 'string', enum: ['confirm', 'cancel', 'retry', 'followUp'] },
+        signal: { type: 'string', enum: ['confirm', 'cancel', 'retry', 'followUp', 'repairCi'] },
         otherAttempts: { type: 'string', enum: ['keep', 'cancel'] },
         saveOtherAttemptsDefault: { type: 'boolean', description: 'Save the choice for this project; requires project:settings:write.' },
         text: { type: 'string' },

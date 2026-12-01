@@ -1160,6 +1160,12 @@ export interface GitHubMergeAuthorization {
   /** Concise provider-owned wait reason for task summaries. Detailed evidence
    * remains in `detail`. */
   waitReason?: string;
+  /** What a person reads about it: what failed, whether it is the proposal's
+   * fault, and links. `detail` may carry the full diagnostics for the agent. */
+  brief?: string;
+  /** A hold on a CI failure (`needs-human`): a person may Retry CI (Confirm)
+   * or send it to the agent, which then gets `repair` (the full diagnostics). */
+  ci?: { repair: string };
   /** Project members whose live GitHub role currently permits a merge request. */
   eligibleUserIds?: string[];
   /** Why landing returned to Do, and whether the already-recorded intent
@@ -2106,12 +2112,13 @@ export interface TaskView {
     /** `human`: why people are asked. `input` (default) is an agent's question;
      * `error` a failure automatic recovery could not fix (the stage is kept —
      * there is no Escalated stage from software-dev 1.27); `authorization` and
-     * `merge` an authority the task lacks.
+     * `merge` an authority the task lacks; `ci` a CI failure landing could
+     * not settle by itself (Retry CI is Confirm, or send it to the agent).
      * `account`: why no model login is given yet (the account coordinator's
      * answer, read when the view is served): `planning`, `held` (for
      * higher-priority work), `quota` (none has quota left until a reset),
      * `slot` (every one with quota runs all it may), `login` (none usable). */
-    reason?: 'input' | 'error' | 'authorization' | 'merge' | AccountWaitReason;
+    reason?: 'input' | 'error' | 'authorization' | 'merge' | 'ci' | AccountWaitReason;
     /** `confirm`: the task whose agent reviews this one live (ConfirmLayer.live);
      * only it may answer, with respond_to_sub_task. */
     reviewerTask?: string;

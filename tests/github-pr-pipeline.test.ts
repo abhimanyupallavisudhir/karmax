@@ -1037,6 +1037,9 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     };
     const beforeLanding = (await h.store.eventsSince(task.id, 0)).at(-1)?.seq ?? 0;
     await handle.signal('confirm');
+    // A failing test the change does not touch is rerun once first (#1140); it fails again.
+    await expect.poll(() => actionsReruns, { timeout: 30_000 }).toBe(1);
+    actionsRunAttempt = 2;
 
     await expect.poll(async () => {
       const current = await view(handle);
@@ -1088,7 +1091,8 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     };
     await handle.signal('confirm');
     await expect.poll(() => actionsReruns, { timeout: 30_000 }).toBe(1);
-    await expect.poll(async () => (await view(handle)).waitingFor?.detail, { timeout: 30_000 }).toBe('Waiting for CI');
+    await expect.poll(async () => (await view(handle)).waitingFor?.detail, { timeout: 30_000 })
+      .toMatch(/^GitHub’s runner shut down mid-job\. Not this change: it failed before any of its code ran\. Rerunning the failed jobs\./);
     expect((await h.store.eventsSince(task.id, 0)).filter((event) => event.type === 'github.ci.rerun-requested')).toHaveLength(1);
     // GitHub now reports the same exact head green. No Do repair/re-review turn
     // was needed for a provider interruption.
@@ -1133,20 +1137,24 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     const head = prs[0].head.sha;
     await handle.signal('confirm');
 
+    // A failing test the change does not touch is rerun once first (#1140); it fails again.
     await expect.poll(() => actionsReruns, { timeout: 30_000 }).toBe(1);
+    actionsRunAttempt = 2;
+    await expect.poll(() => actionsReruns, { timeout: 30_000 }).toBe(2);
     const events = await h.store.eventsSince(task.id, 0);
     expect(events.filter((event) => event.type === 'github.ci.repair-requested')).toHaveLength(1);
     expect(events.filter((event) => event.type === 'github.ci.rerun-requested')).toEqual([
-      expect.objectContaining({ payload: expect.objectContaining({ runId: 42, observedAttempt: 1, reason: 'unchanged-after-repair' }) }),
+      expect.objectContaining({ payload: expect.objectContaining({ runId: 42, observedAttempt: 1, reason: 'flake-check' }) }),
+      expect.objectContaining({ payload: expect.objectContaining({ runId: 42, observedAttempt: 2, reason: 'unchanged-after-repair' }) }),
     ]);
     expect(prs[0].head.sha).toBe(head);
     // The rerun passes on the same head.
-    actionsRunAttempt = 2;
+    actionsRunAttempt = 3;
     actionsRunConclusion = 'success';
     actionsJobConclusion = 'success';
     githubReadiness = {};
     expect(await handle.result()).toMatchObject({ stage: 'done' });
-    expect(actionsReruns).toBe(1);
+    expect(actionsReruns).toBe(2);
     // No person was asked anything after the initial Review.
     expect((await h.store.eventsSince(task.id, 0)).filter((event) => event.type === 'view.updated'
       && event.payload?.waitingFor === 'human' && event.payload?.stage !== 'review')).toHaveLength(0);
@@ -1224,6 +1232,8 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
       }] } },
     };
     await handle.signal('confirm');
+    // The log's tail names no test, so it goes to Do at once (which finds
+    // nothing to change), then is rerun once.
     await expect.poll(() => actionsReruns, { timeout: 30_000 }).toBe(1);
     // The rerun fails the same way.
     actionsRunAttempt = 2;
@@ -1231,7 +1241,8 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     await expect.poll(async () => (await view(handle)).waitingFor?.kind, { timeout: 30_000 }).toBe('human');
     const waiting = (await view(handle)).waitingFor!;
     expect(waiting.summary).toBe('CI failed again after a rerun');
-    expect(waiting.detail).toMatch(/failed again after an automatic rerun/i);
+    expect(waiting.reason).toBe('ci');
+    expect(waiting.detail).toMatch(/found nothing to fix in this change, and it failed again after a rerun/i);
     expect(waiting.detail).toContain(`https://github.com/${SLUG}/actions/runs/42`);
     expect(waiting.detail).toContain('unit tests');
     expect(waiting.detail).not.toContain('noisy runner output');
@@ -1336,19 +1347,21 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     await expect.poll(() => actionsReruns, { timeout: 30_000 }).toBe(1);
     actionsRunAttempt = 2;
     await expect.poll(() => actionsReruns, { timeout: 30_000 }).toBe(2);
+    actionsRunAttempt = 3;
+    await expect.poll(() => actionsReruns, { timeout: 30_000 }).toBe(3);
     expect(branchUpdates).toBe(0);
 
-    // The fix lands on the target, and the second rerun times out again.
+    // The fix lands on the target, and the third rerun times out again.
     const origin = remoteBySlug.get(SLUG) ?? await remoteForBranch(prs[0].head.ref, SLUG);
     const fixed = (await gitOrThrow(origin!, ['-c', 'user.name=Neighbour', '-c', 'user.email=neighbour@example.test',
       'commit-tree', 'main^{tree}', '-p', 'main', '-m', 'Rebalance the shards'])).trim();
     await gitOrThrow(origin!, ['update-ref', 'refs/heads/main', fixed]);
     afterBranchUpdate = () => { githubReadiness = {}; };
-    actionsRunAttempt = 3;
+    actionsRunAttempt = 4;
 
     expect(await handle.result()).toMatchObject({ stage: 'done' });
     expect(branchUpdates).toBe(1);
-    expect(actionsReruns).toBe(2);
+    expect(actionsReruns).toBe(3);
     expect(prs[0].head.sha).not.toBe(reviewed);
     expect((await h.store.eventsSince(task.id, 0)).filter((event) => event.type === 'view.updated'
       && event.payload?.waitingFor === 'human' && event.payload?.stage !== 'review')).toHaveLength(0);
@@ -1888,6 +1901,9 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     repairFixesCi = true;
     const reviewed = prs[0].head.sha;
     await handle.signal('confirm');
+    // A failing test the change does not touch is rerun once first (#1140); it fails again.
+    await expect.poll(() => actionsReruns, { timeout: 30_000 }).toBe(1);
+    actionsRunAttempt = 2;
 
     expect(await handle.result()).toMatchObject({ stage: 'done' });
     expect(prs[0].head.sha).not.toBe(reviewed);
@@ -1966,6 +1982,75 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     events = await h.store.eventsSince(task.id, 0);
     expect(events.filter((event) => event.type === 'github.ci.repair-requested')).toEqual([]);
     expect(events.filter((event) => event.type === 'turn.prompt')).toHaveLength(turnsBefore);
+  }, 120_000);
+
+  // #1140: two apt outages each woke the agent as a "repair". Infrastructure
+  // is rerun instead, with no turn and no repair charged; when the reruns run
+  // out, a person gets a CI hold — Retry CI, Send to the agent, Cancel — and
+  // only Send to the agent wakes it, with the diagnostics.
+  it('reruns an apt failure without waking Do, then holds it as CI with Retry CI and Send to the agent', async () => {
+    const repo = await repoWithOrigin('github-apt-outage');
+    const project = (await h.store.createProject('Apt outage', { repos: [repo], remote: 'pr' }));
+    const connection = (await h.store.upsertGitConnection({ organizationId: project.organizationId!, provider: 'github',
+      installationId: 'apt-outage', accountLogin: 'acme', accountType: 'Organization' }));
+    const enrolled = (await h.store.upsertRepository({ organizationId: project.organizationId!, provider: 'github',
+      providerId: 'apt-outage-repo', owner: 'acme', name: 'pipeline', sshUrl: REMOTE, defaultBranch: 'main',
+      private: true, gitConnectionId: connection.id }));
+    (await h.store.attachProjectRepository({ projectId: project.id, repositoryId: enrolled.id }));
+    const task = (await h.store.createTask({ projectId: project.id, title: 'Behind an apt outage', workflow: 'software-dev',
+      workflowVersion: '1.29.0', params: { prompt: 'x', _githubAccountId: 'a-github' },
+      createdBy: { kind: 'user', userId: 'a' } }));
+    const handle = await h.client.workflow.start('softwareDev@1.29.0', {
+      taskQueue: TASK_QUEUE, workflowId: task.id, args: [{
+        taskId: task.id, projectId: project.id, title: task.title,
+        prompt: '@write apt.md :: proposal\n@review Ready', base: 'main', target: 'main',
+        project: { repos: [repo], defaultBase: 'main', defaultTarget: 'main', remote: 'pr' }, githubPollMs: 10,
+      }],
+    });
+    await expect.poll(async () => (await view(handle)).stage, { timeout: 30_000 }).toBe('review');
+    actionsJobConclusion = 'failure';
+    actionsJobLog = [
+      'Err:3 http://azure.archive.ubuntu.com/ubuntu noble/universe amd64 pass all 1.7.4-6',
+      '  Could not connect to azure.archive.ubuntu.com:80 (52.252.75.106), connection timed out',
+      'E: Failed to fetch http://azure.archive.ubuntu.com/ubuntu/pool/universe/p/password-store/pass_1.7.4-6_all.deb',
+      '##[error]Process completed with exit code 100.',
+    ].join('\n');
+    targetRunConclusion = 'success';
+    githubReadiness = {
+      mergeStateStatus: 'UNSTABLE',
+      statusCheckRollup: { state: 'FAILURE', contexts: { nodes: [{
+        __typename: 'CheckRun', name: 'unit tests', status: 'COMPLETED', conclusion: 'FAILURE',
+        detailsUrl: `https://github.com/${SLUG}/actions/runs/42/job/99`,
+      }] } },
+    };
+    const turnsBefore = (await h.store.eventsSince(task.id, 0)).filter((event) => event.type === 'turn.prompt').length;
+    await handle.signal('confirm');
+
+    // Each rerun fails the same way; the failure is long past, so none waits.
+    for (let rerun = 1; rerun <= 3; rerun++) {
+      await expect.poll(() => actionsReruns, { timeout: 30_000 }).toBe(rerun);
+      actionsRunAttempt = rerun + 1;
+      await handle.signal('providerChanged');
+    }
+    await expect.poll(async () => (await view(handle)).waitingFor?.reason, { timeout: 30_000 }).toBe('ci');
+    const held = await view(handle);
+    expect(held.stage).toBe('merge');
+    expect(held.waitingFor.detail).toMatch(/^Installing system packages failed: Ubuntu’s package mirror did not answer\. Not this change: it failed before any of its code ran\. It failed 4 times in a row/);
+    expect(held.waitingFor.detail).not.toMatch(/E: Failed to fetch/);
+    expect(held.actions.filter((action: any) => !action.args).map((action: any) => [action.name, action.label]))
+      .toEqual([['confirm', expect.any(String)], ['repairCi', 'Send to the agent'], ['cancel', 'Cancel']]);
+    let events = await h.store.eventsSince(task.id, 0);
+    expect(events.filter((event) => event.type === 'github.ci.repair-requested')).toEqual([]);
+    expect(events.filter((event) => event.type === 'turn.prompt')).toHaveLength(turnsBefore);
+    expect(held.landing?.repairAttempts ?? 0).toBe(0);
+
+    // Send to the agent: Do gets the failure, diagnostics included.
+    await handle.signal('repairCi');
+    await expect.poll(async () => ((await view(handle)).messages ?? []).map((message: any) => message.text).join('\n'),
+      { timeout: 30_000 }).toMatch(/E: Failed to fetch.*A person sent you this CI failure/s);
+    expect((await view(handle)).stage).not.toBe('merge');
+    await handle.signal('cancel');
+    await handle.result().catch(() => undefined);
   }, 120_000);
 
   // task_mv4cq5d21b04c13faf (2026-10-11): the code PR landed while the wiki PR
@@ -2070,6 +2155,10 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
       }] } },
     };
     repairFixesCi = true;
+    await handle.signal('providerChanged');
+    // A failing test the change does not touch is rerun once first (#1140); it fails again.
+    await expect.poll(() => actionsReruns, { timeout: 30_000 }).toBe(1);
+    actionsRunAttempt = 2;
     await handle.signal('providerChanged');
 
     // Back in Review with the repaired head, which nobody has approved yet.

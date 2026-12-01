@@ -231,6 +231,8 @@ export const closePullRequestSignal = defineSignal('closePullRequest');
 export const lifecycleReplacementSignal = defineSignal('prepareLifecycleReplacement');
 export const retrySignal = defineSignal('retry');
 export const keepOwnResourcesSignal = defineSignal(SIG.keepOwnResources);
+/** A CI hold's "Send to the agent": the failure goes to Do for a repair. */
+export const repairCiSignal = defineSignal(SIG.repairCi);
 export const mergeGrantedSignal = defineSignal(SIG_MERGE_GRANTED);
 type CredentialKind = 'login' | 'ambient' | 'key';
 /** A sub-task to start: one an agent asked for this turn, or a queued draft
@@ -1018,6 +1020,8 @@ async function softwareDevImpl(
   let base = input.base ?? input.project.defaultBase ?? 'main';
   let goalMode = !!input.goalMode;
   let confirmed = carried?.confirmed ?? false;
+  /** "Send to the agent" on a CI hold, not yet acted on. */
+  let ciRepairRequested = false;
   let manualPrConfirmer: string | undefined = continued?.manualPrConfirmer;
   let escalationAction: 'openPr' | 'confirm' | undefined = continued?.escalationAction;
   /** A publication refused over files both sides changed: the person may keep this task's versions. */
@@ -1595,8 +1599,10 @@ async function softwareDevImpl(
       case 'pr':
         return [cancel];
       case 'merge':
+        // A CI hold: Retry CI (Confirm), Send to the agent, Cancel.
         return waitingFor?.kind === 'human'
-          ? [confirm, ...(classifiedGithubStates ? [followUp] : []), cancel]
+          ? [confirm, ...(waitingFor.reason === 'ci' ? [{ name: SIG.repairCi, kind: 'signal' as const, label: 'Send to the agent', enabled: true }] : []),
+            ...(classifiedGithubStates ? [followUp] : []), cancel]
           : [cancel];
       case 'resolve':
         return [cancel];
@@ -2479,6 +2485,11 @@ async function softwareDevImpl(
     if (!resourceConflict) return;
     keepOwnRequested = true;
     retryRequested = true;
+  });
+  // A CI hold (`waitingFor.reason` 'ci') a person sends to the agent. The
+  // hold's own wait sees it; anywhere else it means nothing.
+  setHandler(repairCiSignal, () => {
+    if (waitingFor?.kind === 'human' && waitingFor.reason === 'ci') ciRepairRequested = true;
   });
   setHandler(retrySignal, () => {
     retryRequested = true;
@@ -6920,20 +6931,37 @@ Inspect the complete current diff and specifically compare its delta from the re
             confirmed = false;
             status = 'waiting';
             const waitSeen = msgs.length;
+            // CI failures that used up the repairs: a CI hold. Retry CI reruns
+            // the failed jobs on this same head, uncharged; Send to the agent
+            // is one more repair (#1140).
+            const ciExhausted = decision.repair?.kind === 'ci' && fairLanding && patched('software-dev-ci-hold-v1');
             waitingFor = {
               kind: 'human',
+              ...(ciExhausted ? { reason: 'ci' as const, summary: 'CI still fails after repairs' } : {}),
               audience: [...new Set([
                 ...(decision.eligibleUserIds ?? []).map((userId) => `user:${userId}`),
                 ...(decision.actorUserId ? [`user:${decision.actorUserId}`] : []),
                 '@creator',
               ])],
-              detail: landingRepairExhaustionDetail(attempts, decision.repair!, decision.detail, frontHeldLanding),
+              detail: ciExhausted
+                ? `${decision.brief ?? 'CI failed on this pull request.'}\n\nThe agent has repaired CI failures here ${attempts} times. Retry CI runs the failed jobs again; Send to the agent asks it for one more repair.`
+                : landingRepairExhaustionDetail(attempts, decision.repair!, decision.brief ?? decision.detail, frontHeldLanding),
             };
+            ciRepairRequested = false;
             await publish();
-            await condition(() => confirmed || cancelled || msgs.length > waitSeen);
+            await condition(() => confirmed || cancelled || msgs.length > waitSeen || ciRepairRequested);
             waitingFor = undefined;
             if (cancelled) return await abort();
-            if (confirmed) {
+            if (ciExhausted && confirmed && !ciRepairRequested && msgs.length === waitSeen) {
+              // Retry CI: back to landing with the same head.
+              confirmed = false;
+              repairValidationPending = false;
+              landing = { ...landing, validation: 'pending', provider: 'admitting', detail: 'Retrying CI on the same head.' };
+              githubErrorPolls = 0;
+              continue;
+            }
+            ciRepairRequested = false;
+            if (confirmed && !ciExhausted) {
               msgs.push({
                 id: `landing-retry-${msgs.length}`,
                 role: 'user',
@@ -7031,6 +7059,8 @@ Inspect the complete current diff and specifically compare its delta from the re
           : '';
         waitingFor = {
           kind: 'human', audience,
+          // A CI failure landing could not settle: Retry CI, Send to the agent, Cancel.
+          ...(decision.ci ? { reason: 'ci' as const } : {}),
           ...(decision.waitReason ? { summary: decision.waitReason } : {}),
           detail: `${decision.detail ?? (decision.status === 'needs-authorizer'
             ? 'A connected human with GitHub merge access must confirm this merge.'
@@ -7047,10 +7077,18 @@ Inspect the complete current diff and specifically compare its delta from the re
             detail: waitingFor.detail,
           };
         }
+        ciRepairRequested = false;
         await publish();
-        await condition(() => confirmed || cancelled || msgs.length > waitSeen);
+        await condition(() => confirmed || cancelled || msgs.length > waitSeen || ciRepairRequested);
         waitingFor = undefined;
         if (cancelled) return await abort();
+        if (ciRepairRequested && decision.ci) msgs.push({
+          id: `ci-repair-${msgs.length}`,
+          role: 'user',
+          text: `${decision.ci.repair}\nA person sent you this CI failure from the landing hold. Inspect it: if this change causes it, repair it against the newest target, run the relevant tests, then call open_pr again. If it does not, say what does and call open_pr without changes.`,
+          ts: Date.now(),
+        });
+        ciRepairRequested = false;
         if (msgs.length > waitSeen) {
           confirmed = false;
           prRequested = false;
