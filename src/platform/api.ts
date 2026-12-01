@@ -102,7 +102,7 @@ import { confirmLayersOf } from '../domain/confirm.js';
 import { untrustedBlock } from '../domain/untrusted.js';
 import { baseTaskAuthority, endedTaskGrants, previousTaskGrants, taskAuthorityNow, taskGrants, tokenScopeOf } from './task-authority.js';
 import { DELEGATED_PROFILE, delegatedFromParent } from './delegation.js';
-import { permissionAsk, taskAgent, type PermissionAsk } from '../domain/permission-ask.js';
+import { authorizationAsk, permissionAsk, taskAgent, type PermissionAsk } from '../domain/permission-ask.js';
 export { previousTaskGrants };
 import type { KarmaxBus } from '../contrib/bus.js';
 import type { WorldRegistry } from '../world/registry.js';
@@ -4358,7 +4358,8 @@ export class KarmaxApi {
     const organizationId = project?.organizationId ?? 'org_personal';
     const notNowRoute = (itemId: string): TodoRoute => ({ method: 'POST', path: `/api/tasks/${encodeURIComponent(task.id)}/todos/${encodeURIComponent(itemId)}/dismiss` });
     const requests = await taskRequests(this.deps.store, organizationId, task.id,
-      reader ? (raw) => this.decideTaskRequest(token, reader, task, organizationId, raw, notNowRoute) : undefined).catch(() => []);
+      reader ? (raw) => this.decideTaskRequest(token, reader, task, organizationId, raw, notNowRoute) : undefined,
+      async (request) => (await this.authorizationAskOf(request, task, { token })).question).catch(() => []);
     const userId = reader && speakingUser(reader);
     const names = async (users: string[]) => (await decidersText(this.deps.store, users.map((id) => `user:${id}`))) || undefined;
     let question: TodoAskContext['question'];
@@ -6573,6 +6574,47 @@ Prefer declining what the task does not need. Then briefly report the decision.`
     return permissionAsk({ agent, capabilities: request.capabilities, projects, ...(level ? { level } : {}) });
   }
 
+  /** What an authorization request grants, in words (src/domain/permission-ask.ts),
+   * and who asked: the agent that did, not whoever it acts for. `it`: for an
+   * event, whose notification already names the task. Task numbers are per
+   * project, so an asking task elsewhere is named with its project, and only to
+   * a reader (`token`) who may read it. */
+  private async authorizationAskOf(request: Pick<AuthorizationRequest, 'authorization' | 'credentialGrants' | 'missingCapabilities'
+    | 'target' | 'requestedBy' | 'askedBy' | 'projectId' | 'organizationId'>, task: TaskRecord | undefined,
+  options: { token?: string; it?: boolean } = {}): Promise<NonNullable<AuthorizationRequest['ask']>> {
+    const { level: levelId, scope } = request.authorization;
+    const projects = scope !== 'projects' ? []
+      : await Promise.all((request.authorization.projectIds ?? []).map(async (id) => (await this.deps.store.getProject(id))?.name ?? id));
+    const level = levelId && levelId !== DELEGATED_PROFILE ? { id: levelId, name:
+      (await this.deps.authorization?.profile(levelId, request.projectId).catch(() => undefined))?.name ?? levelId } : undefined;
+    let by: string | undefined, asker: { taskId: string; label: string } | undefined;
+    if (request.target.queueAfterApproval) {
+      // Requests from before askedBy name only the authority: a task an agent
+      // created was asked for by that agent (routesAuthorizationOf).
+      const askingTaskId = principalTaskId(request.askedBy ?? request.requestedBy)
+        ?? (!request.askedBy && task?.createdBy?.kind === 'task-agent' ? task.createdBy.taskId : undefined);
+      const source = askingTaskId ? await this.deps.store.taskMetadataAsync(askingTaskId) : undefined;
+      if (!askingTaskId) by = (await decisionMaker(this.deps.store, request.askedBy ?? request.requestedBy))?.label;
+      else if (source?.num != null && source.projectId === request.projectId) asker = { taskId: source.id, label: `#${source.num}` };
+      else if (source?.num != null && options.token
+        && await this.requireAsPerson(options.token, 'get_task', { projectId: source.projectId, taskId: source.id }).then(() => true, () => false))
+        asker = { taskId: source.id, label: `${(await this.deps.store.getProject(source.projectId))?.name ?? ''} #${source.num}`.trim() };
+      if (askingTaskId) by = asker ? `${asker.label}'s agent` : 'another task\'s agent';
+    }
+    const participant = request.target.participant;
+    const named = task?.num != null ? `#${task.num}` : 'this task';
+    const credentials = [...(request.credentialGrants ?? []), ...request.missingCapabilities]
+      .filter((capability) => capability.startsWith('use-credential:'));
+    const ask = authorizationAsk({
+      ...(request.target.queueAfterApproval ? { start: by ? { by } : {} } : {}),
+      task: options.it ? 'it' : named,
+      agent: `${options.it ? 'its' : `${named}'s`} ${participant ? participantLabel(participant) : 'agent'}`,
+      ...(level ? { level } : {}), scope, projects, credentials, missingCapabilities: request.missingCapabilities,
+      ...(scope === 'organization' ? { organization: (await this.deps.store.getOrganization(request.organizationId))?.name } : {}),
+    });
+    return { ...ask, ...(asker ? { asker } : {}) };
+  }
+
   /** Call each Avatār to decide a permission request. */
   private async askAvatarsToDecide(token: string, task: TaskRecord, request: PermissionRequest, organizationId: string, avatarIds: string[]) {
     for (const avatarId of avatarIds) {
@@ -7019,6 +7061,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       reason: String(input.reason ?? '').trim() || `Grant ${input.authorization.level} authorization`
         + `${credentialNames.length ? ` with ${credentialNames.join(', ')}` : ''} to this task.`,
       requestedBy: caller.principal,
+      askedBy: decidingPrincipal(caller),
     }));
     // Asked to run once approved: it is no longer a draft to anyone looking at
     // it, but a numbered task waiting for approval (task #716).
@@ -7027,7 +7070,10 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       (await this.deps.store.numberTask(input.target.taskId));
     }
     const event = { taskId: input.target.taskId, type: 'authorization.approval-requested', ts: Date.now(), payload: {
-      requestId: request.id, recipients: request.recipients, audience: request.audience,
+      requestId: request.id,
+      // What it grants, for the inbox and notifications, whose row already names the task.
+      ask: (await this.authorizationAskOf(request, targetTask, { it: true })).question,
+      recipients: request.recipients, audience: request.audience,
       authorization: request.authorization, missingCapabilities: request.missingCapabilities,
       urgency: normalizeUrgency(undefined, DEFAULT_URGENCY['approval-requested']),
     } };
@@ -7077,12 +7123,13 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     token: string,
     input: { organizationId: string; status?: AuthorizationRequest['status']; taskId?: string },
   ): Promise<AuthorizationRequest[]> {
-    const projectId = input.taskId ? (await this.deps.store.getTask(input.taskId))?.projectId : undefined;
-    if (!projectId) throw new ValidationError('taskId is required');
-    const caller = (await this.require(token, 'task:read', { projectId, organizationId: input.organizationId,
+    const task = input.taskId ? ((await this.deps.store.getTask(input.taskId)) ?? undefined) : undefined;
+    if (!task) throw new ValidationError('taskId is required');
+    const caller = (await this.require(token, 'task:read', { projectId: task.projectId, organizationId: input.organizationId,
       ...(input.taskId ? { taskId: input.taskId } : {}) }));
     return __asyncCollections.map(await new AuthorizationRequests(this.deps.store, input.organizationId).requests(input),
       async (request) => ({ ...(await withDecisionMaker(this.deps.store, request)),
+        ...(request.status === 'pending' ? { ask: await this.authorizationAskOf(request, task, { token }) } : {}),
         ...(await this.authorizationDecisionView(token, caller, request)) }));
   }
 

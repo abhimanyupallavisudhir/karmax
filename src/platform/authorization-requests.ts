@@ -3,6 +3,7 @@ import type { Store } from '../store/db.js';
 import { newId } from '../util/id.js';
 import type { Capability } from './capabilities.js';
 import { ConflictError } from './errors.js';
+import type { PermissionAsk } from '../domain/permission-ask.js';
 
 export type AuthorizationRequestTarget =
   { kind: 'task'; taskId: string; /** One of the task's agents other than the
@@ -28,7 +29,11 @@ export interface AuthorizationRequest {
   recipients: string[];
   avatarRecipients?: string[];
   reason: string;
+  /** The authority it was asked with: for a task's agent, whoever it acts for. */
   requestedBy: string;
+  /** Who asked (decidingPrincipal): a task's agent as itself. Absent on
+   * requests made before 2026-12-01. */
+  askedBy?: string;
   status: 'pending' | 'granted' | 'denied' | 'withdrawn';
   claim?: { id: string; action: 'approve' | 'deny'; by: string; at: number };
   dismissed?: { by: string; at: number };
@@ -41,6 +46,9 @@ export interface AuthorizationRequest {
   mayApprove?: boolean;
   mayDeny?: boolean;
   waitingOn?: string;
+  /** What it grants, in words, and the task whose agent asked as the words
+   * name it, for a link (KarmaxApi.authorizationAskOf); projected, never persisted. */
+  ask?: Pick<PermissionAsk, 'question' | 'detail'> & { asker?: { taskId: string; label: string } };
 }
 
 const key = (organizationId: string) => `authorization:requests:${organizationId}`;
