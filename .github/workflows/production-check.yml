@@ -6,6 +6,9 @@ name: Production check
 # variable PRODUCTION_SMOKE_PROJECT_ID). Staging, when there is one, gets the
 # public checks. A failure is a failed default-branch run, so tavya opens a
 # recovery task for it (src/integrations/github-app.ts, RELEASE_WORKFLOWS).
+# A deploy's restart is not one: --environment checks again while GitHub shows a
+# deploy there. Never share Deploy's concurrency group instead: GitHub keeps one
+# pending run per group, so a check would cancel a waiting deploy.
 on:
   schedule:
     - cron: '*/15 * * * *'
@@ -13,6 +16,7 @@ on:
 
 permissions:
   contents: read
+  deployments: read
 
 concurrency:
   group: production-check
@@ -37,11 +41,12 @@ jobs:
           SMOKE_PROJECT_ID: ${{ vars.PRODUCTION_SMOKE_PROJECT_ID }}
           SMOKE_TASK_PARAMS: ${{ vars.PRODUCTION_SMOKE_TASK_PARAMS }}
           DISPATCHED: ${{ github.event_name == 'workflow_dispatch' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           task=
           if [ -n "$SMOKE_TOKEN" ] && [ -n "$SMOKE_PROJECT_ID" ] \
             && { [ "$DISPATCHED" = true ] || [ "$(date -u +%M)" -lt 15 ]; }; then task=--task; fi
-          node scripts/smoke.mjs --url "$URL" $task
+          node scripts/smoke.mjs --url "$URL" --environment production $task
 
   staging:
     name: staging
@@ -58,4 +63,5 @@ jobs:
           node-version: '22.16.0'
       - env:
           URL: ${{ vars.STAGING_URL }}
-        run: node scripts/smoke.mjs --url "$URL"
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/smoke.mjs --url "$URL" --environment staging
