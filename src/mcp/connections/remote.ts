@@ -3,29 +3,68 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { discoverOAuthProtectedResourceMetadata } from '@modelcontextprotocol/sdk/client/auth.js';
 import { publicFetch, publicStreamFetch } from './http.js';
+import { ELICITATION_CAPABILITY, type ElicitingCalls } from './elicit-call.js';
+import { sessionStream } from './session-stream.js';
 
 export type RemoteMcpTransport = { type: 'http' | 'sse'; url: string };
 
 /** A bounded MCP client for a remote server, used from the shared gateway. It
  * never follows the server to another origin, and never compiles server-provided
  * JSON Schema in the shared process. */
-export async function openRemoteMcp(transport: RemoteMcpTransport, headers: Record<string, string>, timeout = 15_000): Promise<Client> {
-  const client = new Client({ name: 'tavya', version: '1' }, { capabilities: {},
+export async function openRemoteMcp(transport: RemoteMcpTransport, headers: Record<string, string>, timeout = 15_000,
+  /** A session whose server may ask the person (elicitation): declared only where an answer can reach it. */
+  eliciting?: ElicitingCalls): Promise<Client> {
+  const client = new Client({ name: 'tavya', version: '1' }, { capabilities: eliciting ? { ...ELICITATION_CAPABILITY } : {},
     jsonSchemaValidator: { getValidator<T>() { return (data: unknown): import('@modelcontextprotocol/sdk/validation/types.js').JsonSchemaValidatorResult<T> => ({ valid: true, data: data as T, errorMessage: undefined }); } },
   });
   const endpoint = new URL(transport.url);
-  const fetcher: typeof fetch = (input, init) => {
+  const remote = remoteFetch(transport, headers);
+  challenges.set(client, remote.challenge);
+  const stream = sessionStream(remote.fetch);
+  const fetcher = stream.fetch;
+  const connection = transport.type === 'sse'
+    ? new SSEClientTransport(endpoint, { fetch: fetcher, eventSourceInit: { fetch: fetcher } } as any)
+    : new StreamableHTTPClientTransport(endpoint, { fetch: fetcher });
+  eliciting?.install(client);
+  try {
+    await client.connect(connection, { timeout });
+    if (eliciting && transport.type === 'http') await stream.ready();
+    return client;
+  }
+  catch (error) { await client.close().catch(() => {}); throw error; }
+}
+
+export interface AuthChallenge { status: number; error?: string; scope?: string }
+const challenges = new WeakMap<Client, () => AuthChallenge | undefined>();
+/** The last 401/403 a session's server answered, with its `WWW-Authenticate` error and scope. */
+export const authChallenge = (client: Client): AuthChallenge | undefined => challenges.get(client)?.();
+
+/**
+ * Requests to one remote server from the shared gateway: never to another
+ * origin, through the public-network guard, with the connection's headers;
+ * it remembers what the server said about a refusal (RFC 6750): a missing
+ * scope is the owner's to grant by signing in again.
+ */
+export function remoteFetch(transport: RemoteMcpTransport, headers: Record<string, string>): { fetch: typeof fetch; challenge: () => AuthChallenge | undefined } {
+  const endpoint = new URL(transport.url);
+  let last: AuthChallenge | undefined;
+  const fetcher: typeof fetch = async (input, init) => {
     const request = new Request(input, init);
     if (new URL(request.url).origin !== endpoint.origin) throw new Error('MCP endpoint changed origin');
     const merged = new Headers(request.headers);
     for (const [name, value] of Object.entries(headers)) merged.set(name, value);
-    return publicStreamFetch(new Request(request, { headers: merged }));
+    const response = await publicStreamFetch(new Request(request, { headers: merged }));
+    if (response.status === 401 || response.status === 403) last = { status: response.status, ...bearerChallenge(response.headers.get('www-authenticate')) };
+    return response;
   };
-  const connection = transport.type === 'sse'
-    ? new SSEClientTransport(endpoint, { fetch: fetcher, eventSourceInit: { fetch: fetcher } } as any)
-    : new StreamableHTTPClientTransport(endpoint, { fetch: fetcher });
-  try { await client.connect(connection, { timeout }); return client; }
-  catch (error) { await client.close().catch(() => {}); throw error; }
+  return { fetch: fetcher, challenge: () => last };
+}
+/** `Bearer error="insufficient_scope", scope="a b"` → its error and scope (bounded, quoted or token values). */
+export function bearerChallenge(header: string | null): { error?: string; scope?: string } {
+  if (!header || !/^\s*Bearer\b/i.test(header)) return {};
+  const value = (name: string) => header.match(new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]{0,1000})"|([^\\s,]{1,200}))`, 'i'));
+  const error = value('error'); const scope = value('scope');
+  return { ...(error ? { error: error[1] ?? error[2] } : {}), ...(scope ? { scope: scope[1] ?? scope[2] } : {}) };
 }
 
 /** Whether a remote server asks for OAuth sign-in: HTTP 401 at initialization, or protected-resource metadata. */

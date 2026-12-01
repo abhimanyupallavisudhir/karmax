@@ -126,7 +126,9 @@ export async function apiMcpTools(world: World, servers: AgentMcpServer[] = [], 
           const name = `mcp_${crypto.createHash('sha256').update(server.name + '\0' + tool.name).digest('hex').slice(0, 24)}`;
           if (handlers[name]) throw new Error('MCP server returned duplicate tool names');
           tools.push({ name, description: `${server.name}: ${tool.name}\n${tool.description ?? ''}`.slice(0, 8000), parameters: tool.inputSchema });
-          handlers[name] = (args) => timed('tool.execution.native', () => client.callTool({ name: tool.name, arguments: args }, undefined, { timeout: 60_000 }), { operation: name }, toolFailed);
+          // A connection's runner bounds the server's work itself, and may wait minutes for a person (wiki features/mcp-elicitation).
+          handlers[name] = (args) => timed('tool.execution.native', () => client.callTool({ name: tool.name, arguments: args }, undefined,
+            { timeout: 60_000, resetTimeoutOnProgress: true, maxTotalTimeout: 420_000, onprogress: () => {}, ...(signal ? { signal } : {}) }), { operation: name }, toolFailed);
         }
         cursor = page.nextCursor;
       } while (cursor);

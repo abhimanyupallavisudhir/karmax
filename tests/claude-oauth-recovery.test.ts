@@ -16,7 +16,7 @@ afterEach(() => { vi.unstubAllEnvs(); if (root) fs.rmSync(root, { recursive: tru
 const expired = 'Failed to authenticate. API Error: 401 OAuth access token has expired. Re-authenticate to continue.';
 
 describe('Claude OAuth recovery through the real SDK', () => {
-  it.each(['structured', 'text', 'preflight', 'persistent', 'revoked', 'refresh-failed', 'cancelled'])('%s terminal credential outcome', async (mode) => {
+  it.each(['structured', 'text', 'preflight', 'persistent', 'revoked', 'refresh-failed', 'cancelled', 'unreadable-history'])('%s terminal credential outcome', async (mode) => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-oauth-wire-'));
     const home = path.join(root, 'canonical');
     fs.mkdirSync(home);
@@ -37,7 +37,7 @@ rl.createInterface({ input: process.stdin }).on('line', line => {
     const auth = JSON.parse(fs.readFileSync(path.join(process.env.CLAUDE_CONFIG_DIR, '.credentials.json'))).claudeAiOauth;
     fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ auth, command: process.env.KARMAX_TEST_REMOTE_COMMAND }) + '\\n');
     send({ type: 'system', subtype: 'init', session_id: 'continued-session' });
-    const success = auth.accessToken === 'fresh' && ${JSON.stringify(mode)} !== 'persistent';
+    const success = ${JSON.stringify(mode)} === 'unreadable-history' || auth.accessToken === 'fresh' && ${JSON.stringify(mode)} !== 'persistent';
     if (success) {
       send({ type: 'assistant', session_id: 'continued-session', message: { content: [{ type: 'text', text: 'RECOVERED' }] } });
       send({ type: 'result', subtype: 'success', is_error: false, session_id: 'continued-session', result: 'RECOVERED', stop_reason: 'end_turn' });
@@ -84,11 +84,15 @@ ${mode === 'refresh-failed' ? 'process.exit(1);' : `fs.writeFileSync(${JSON.stri
         };
       },
       exec: async (command: string, args: string[]) => ({ stdout: '', stderr: '',
-        code: command === 'test' && !fs.existsSync(args[1]!) ? 1 : 0 }),
+        code: command === 'test' && !fs.existsSync(args[1]!) && !(mode === 'unreadable-history' && args[1]!.endsWith('.jsonl')) ? 1 : 0 }),
       writeFile: async (name: string, value: string) => { const dest = path.join(root, name); fs.mkdirSync(path.dirname(dest), { recursive: true }); fs.writeFileSync(dest, value); },
       writeFileBuffer: async (name: string, value: Buffer) => { const dest = path.join(root, name); fs.mkdirSync(path.dirname(dest), { recursive: true }); fs.writeFileSync(dest, value); },
       readFile: async (name: string) => fs.readFileSync(path.join(root, name), 'utf8'),
-      readFileBuffer: async (name: string) => fs.readFileSync(path.join(root, name)),
+      readFileBuffer: async (name: string) => {
+        // tavya-error 41e73baa5a24ad6f: the repair's read of the history failed every turn.
+        if (mode === 'unreadable-history' && name.endsWith('.jsonl')) throw new RangeError('Cannot create a string longer than 0x1fffffe8 characters');
+        return fs.readFileSync(path.join(root, name));
+      },
     };
     const events: any[] = [];
     const controller = new AbortController();
@@ -102,10 +106,16 @@ ${mode === 'refresh-failed' ? 'process.exit(1);' : `fs.writeFileSync(${JSON.stri
     } } as any).catch(e => e);
     expect(fs.existsSync(log), String(result)).toBe(true);
     const attempts = fs.readFileSync(log, 'utf8').trim().split('\n').map(s => JSON.parse(s));
-    if (mode === 'structured' || mode === 'text' || mode === 'preflight') {
+    if (mode === 'unreadable-history') {
+      // The repair is skipped, visibly, and the session resumes as it is.
+      expect(result).toMatchObject({ output: 'RECOVERED', termination: { kind: 'success' } });
+      expect(attempts[0].command).toContain('--resume=original-session');
+      expect(events).toContainEqual(expect.objectContaining({ id: 'claude-history-recovery', phase: 'failed',
+        detail: expect.stringContaining('0x1fffffe8') }));
+    } else if (mode === 'structured' || mode === 'text' || mode === 'preflight') {
       expect(result).toMatchObject({ output: 'RECOVERED', session: 'continued-session', termination: { kind: 'success' } });
     } else expect(result).toBeInstanceOf(Error);
-    expect(attempts).toHaveLength(mode === 'revoked' || mode === 'refresh-failed' || mode === 'preflight' || mode === 'cancelled' ? 1 : 2);
+    expect(attempts).toHaveLength(mode === 'unreadable-history' || mode === 'revoked' || mode === 'refresh-failed' || mode === 'preflight' || mode === 'cancelled' ? 1 : 2);
     for (const attempt of attempts) expect(attempt.auth.refreshToken).toBeUndefined();
     if (attempts.length === 2) {
       expect(attempts[0].command).toContain('--fork-session');

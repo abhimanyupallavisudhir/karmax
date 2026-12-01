@@ -5747,7 +5747,8 @@ function inboxEventChanges(ev) {
       'credential.approval-requested', 'credential.approval-resolved', 'credential.approval-dismissed',
       'connection.requested', 'connection.resolved', 'connection.dismissed', 'permission.approval-requested', 'permission.approval-resolved', 'permission.approval-dismissed',
       'authorization.approval-requested', 'authorization.approval-resolved', 'authorization.approval-dismissed',
-      'repository-access.approval-requested', 'repository-access.approval-resolved'].includes(ev.type);
+      'repository-access.approval-requested', 'repository-access.approval-resolved',
+      'mcp.elicitation-requested', 'mcp.elicitation-resolved', 'mcp.elicitation-dismissed'].includes(ev.type);
 }
 // How long until `owner`'s next background read: `delay` gathers a burst, and
 // reads start at least `gap` apart, so a steady stream costs the same however
@@ -6270,6 +6271,7 @@ const LIST_RELOAD_EVENTS = new Set([
   'authorization.approval-dismissed',
   'repository-access.approval-requested',
   'repository-access.approval-resolved',
+  'mcp.elicitation-requested', 'mcp.elicitation-resolved', 'mcp.elicitation-dismissed',
   // A task started or stopped waiting for a machine (its runner lease): rows read it from the server.
   'world.machine-wait',
 ]);
@@ -6578,7 +6580,8 @@ function connectWs() {
       if (ev.type === 'conversation.pending') for (const { messageId, task } of ev.payload?.continued || [])
         if (S.view?.pendingMessages?.some((p) => p.mine && p.message.id === messageId)) toast(`Continued in #${task.num ?? task.id}`);
       if (ev.type === 'view.updated' || ev.type.includes('stage') || ev.type === 'merge.result' || ev.type === 'turn.result'
-        || ev.type.endsWith('.approval-requested') || ev.type.endsWith('.approval-resolved')) {
+        || ev.type.endsWith('.approval-requested') || ev.type.endsWith('.approval-resolved') || ev.type.startsWith('mcp.elicitation-')) {
+        if (ev.type.startsWith('mcp.elicitation-')) ensureTaskApprovals(ev.taskId, { force: true });
         refreshTaskSoon(ev.type);
       } else if (ev.type === 'session.started' || ev.type === 'review.updated' || ev.type.startsWith('connection.') || ev.type.endsWith('.approval-dismissed')
         // A draft sub-task saved, queued or started: only the server's summaries know it.
@@ -12807,17 +12810,18 @@ function ensureTaskApprovals(taskId, { force = false } = {}) {
   // What the server counted when this read began; refreshTask reloads on any other count.
   const count = S.view?.pendingDecisions || 0;
   const promise = (async () => {
-    const [approvalRequests, permissionRequests, authorizationRequests, connections, repositoryAccessRequests] = await Promise.all([
+    const [approvalRequests, permissionRequests, authorizationRequests, connections, repositoryAccessRequests, elicitations] = await Promise.all([
       draft ? [] : api(`/api/vault/requests?${query}`).catch(() => []),
       draft ? [] : api(`/api/permission-requests?${query}`).catch(() => []),
       api(`/api/authorization-requests?${query}`).catch(() => []),
       force ? api(`/api/connections?${query}`).catch(() => undefined) : undefined,
       draft ? [] : api(`/api/repository-access-requests?${query}`).catch(() => []),
+      draft ? [] : api(`/api/tasks/${encodeURIComponent(taskId)}/elicitations`).catch(() => []),
     ]);
     const approvalItems = approvalRequests.length
       ? await api(`/api/vault/items?organizationId=${encodeURIComponent(organizationId || '')}`).catch(() => []) : [];
     if (S.selected !== taskId || S.taskOpenEpoch !== epoch || ensureTaskApprovals.pending?.promise !== promise) return;
-    Object.assign(S, { approvalRequests, permissionRequests, authorizationRequests, repositoryAccessRequests, approvalItems,
+    Object.assign(S, { approvalRequests, permissionRequests, authorizationRequests, repositoryAccessRequests, approvalItems, elicitations,
       ...(connections ? { connections } : {}), taskApprovalsFor: taskId, taskApprovalsCount: count });
     scheduleTaskPageRender();
   })().finally(() => { if (ensureTaskApprovals.pending?.promise === promise) ensureTaskApprovals.pending = null; });
@@ -12913,6 +12917,7 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
   S.approvalRequests = [];
   S.connections = [];
   S.permissionRequests = [];
+  S.elicitations = [];
   S.authorizationRequests = [];
   S.repositoryAccessRequests = [];
   S.approvalItems = [];
@@ -13779,6 +13784,7 @@ function taskTabBody(v, tab) {
 function approvalHistoryHtml() {
   if (S.taskApprovalsFor !== S.selected) return '<span class="global-search-loading">Loading…</span>';
   return `<div class="approval-list">
+    ${elicitationRows(S.elicitations || [], { history: true })}
     ${connectionRows(S.connections || [], true)}
     ${permissionRequestRows(S.permissionRequests, { inTask: true })}
     ${authorizationRequestRows(S.authorizationRequests || [])}
@@ -13786,7 +13792,7 @@ function approvalHistoryHtml() {
     ${credentialRequestRows(S.approvalRequests, S.approvalItems, {
       historyLimit: 20, inTask: true,
       showEmpty: !S.permissionRequests.length && !(S.authorizationRequests || []).length && !(S.connections || []).length
-        && !(S.repositoryAccessRequests || []).length,
+        && !(S.repositoryAccessRequests || []).length && !(S.elicitations || []).length,
     })}
   </div>`;
 }
@@ -13833,7 +13839,8 @@ function conversationApprovalRequests() {
   const pending = (requests) => (requests || []).filter((request) => request.status === 'pending' && !request.dismissed);
   const connections = (S.connections || []).filter((connection) => !connection.dismissed
     && (['requested', 'connecting', 'expired'].includes(connection.status) || connection.disconnectPending));
-  const rows = connectionRows(connections, true)
+  const rows = elicitationRows((S.elicitations || []).filter((card) => card.status === 'open' && !card.dismissed))
+    + connectionRows(connections, true)
     + permissionRequestRows(pending(S.permissionRequests), { inTask: true })
     + authorizationRequestRows(pending(S.authorizationRequests))
     + repositoryAccessRequestRows(pending(S.repositoryAccessRequests))
@@ -13848,6 +13855,7 @@ function wireTaskApprovalRequests(v, id = 'task-approval-requests') {
   const refreshAll = async () => {
     await Promise.all([refreshTask(), refreshTasks(), loadCollaboration().catch(() => {}), loadInbox().catch(() => {})]);
   };
+  wireElicitationActions(root, v.taskId, async () => { await ensureTaskApprovals(v.taskId, { force: true }); await refreshAll(); });
   wireConnectionActions(root, organizationId, refreshTask);
   wireCredentialRequestActions(root, organizationId, refreshAll);
   wirePermissionRequestActions(root, organizationId, refreshAll);
@@ -28877,6 +28885,79 @@ function connectionRows(connections, inTask = false) {
 function subTaskAskLine(request) {
   if (!request.via?.taskId) return '';
   return `<div class="approval-request-help">Via ${credentialRequestTaskLink({ taskId: request.via.taskId })}${request.via.note ? `: ${esc(request.via.note)}` : ''}</div>`;
+}
+
+// ── MCP elicitations (wiki features/mcp-elicitation) ──────────────────────
+// An app's server asks the person whose connection it is, mid tool call: a
+// form (the message-form renderer) or a page of its own to open. Accept,
+// Decline (an explicit no) or Cancel (no choice); its "You" item's ✕ ignores
+// it (it stays answerable). Secret fields never leave their box but to the server.
+function elicitationRows(cards, { history = false } = {}) {
+  const open = cards.filter((card) => card.status === 'open');
+  const settled = history ? cards.filter((card) => card.status !== 'open').slice(-20).reverse() : [];
+  S.elicitDrafts ||= {};
+  const row = (card) => {
+    const may = card.mayDecide === true;
+    const no = may ? `<button type="button" class="btn sm" data-elicit-act="decline">Decline</button>
+      <button type="button" class="btn sm ghost" data-elicit-act="cancel" title="Close without choosing">Cancel</button>`
+      : `<span class="task-sub">Waiting on ${esc(card.waitingOn || 'its owner')}</span>`;
+    const title = `<div class="approval-request-title">${esc(card.source?.label || 'An app')} asks ${policyTip(`Its server (${card.source?.server || ''}) asks during the agent's ${card.tool || 'call'}. The agent never sees your answer's secrets.`)}${card.dismissed ? ignoredChip() : ''}</div>
+      <div class="elicit-message md">${KarmaxMarkdown.renderMarkdown(card.message)}</div>`;
+    if (card.mode === 'url') return `<div class="approval-request elicitation" data-elicitation="${esc(card.id)}">
+      <div class="approval-request-main">${title}<div class="task-sub">Opens <span class="mono">${esc(card.host || '')}</span> ${policyTip(`${siteName()} won’t see what you enter there.`)}</div></div>
+      <div class="approval-request-actions">${may ? `<a class="btn sm primary" href="${esc(card.url)}" target="_blank" rel="noopener noreferrer" data-elicit-act="accept">Open</a>` : ''}${no}</div></div>`;
+    const form = card.form && KarmaxMarkdown.parseForm(card.form).form;
+    return `<div class="approval-request elicitation" data-elicitation="${esc(card.id)}">
+      <div class="approval-request-main">${title}${form ? KarmaxMarkdown.renderForm(form, { key: `elicit-${card.id}`, live: may, values: S.elicitDrafts[card.id] || {}, note: may ? no : '' }) : ''}
+      ${may ? '' : `<div class="approval-request-actions">${no}</div>`}</div></div>`;
+  };
+  const done = (card) => ({ accepted: ['Accepted', 'done'], declined: ['Declined', 'failed'], cancelled: ['Cancelled', ''], expired: ['Expired', ''] }[card.status] || [card.status, '']);
+  const historyHtml = settled.length ? `<div class="approval-history"><div class="section-h">Apps' questions</div>${settled.map((card) =>
+    `<div class="approval-history-row"><span class="chip ${done(card)[1]}">${esc(done(card)[0])}</span><span>${esc(card.source?.label || '')}: ${esc(card.message)}</span></div>`).join('')}</div>` : '';
+  return open.map(row).join('') + historyHtml;
+}
+
+function wireElicitationActions(root, taskId, onDone) {
+  if (!root) return;
+  root.querySelectorAll('[data-elicitation]').forEach((row) => {
+    if (row.dataset.wired) return;
+    row.dataset.wired = '1';
+    const id = row.dataset.elicitation;
+    const card = (S.elicitations || []).find((c) => c.id === id);
+    const send = async (action, content, button) => {
+      row.querySelectorAll('button, input, select, textarea').forEach((el) => { el.disabled = true; });
+      try {
+        await api(`/api/tasks/${encodeURIComponent(taskId)}/elicitations/${encodeURIComponent(id)}${action === 'dismiss' ? '/dismiss' : ''}`,
+          { method: 'POST', body: JSON.stringify(action === 'dismiss' ? {} : { action, ...(content ? { content } : {}) }) });
+        delete S.elicitDrafts?.[id];
+        toast({ accept: card?.mode === 'url' ? 'Opened' : 'Sent', decline: 'Declined', cancel: 'Cancelled', dismiss: 'Request ignored' }[action]);
+        await onDone?.();
+      } catch (error) {
+        row.querySelectorAll('button, input, select, textarea').forEach((el) => { el.disabled = false; });
+        const box = row.querySelector('.ask-error');
+        if (box) box.textContent = plainError(error); else toast(plainError(error), true);
+      }
+    };
+    row.querySelectorAll('[data-elicit-act]').forEach((button) => button.addEventListener('click', (event) => {
+      const act = button.dataset.elicitAct;
+      // Open: the browser opens the server's page; the server hears the person agreed to go there.
+      if (act !== 'accept') event.preventDefault();
+      void send(act, undefined, button);
+    }));
+    const formEl = row.querySelector('form.ask-form.live');
+    const form = card?.form && KarmaxMarkdown.parseForm(card.form).form;
+    if (!formEl || !form) return;
+    formEl.addEventListener('input', () => {
+      const values = messageFormValues(formEl, form);
+      for (const field of form.fields) if (field.type === 'secret') delete values[field.name];
+      S.elicitDrafts[id] = values;
+    });
+    formEl.addEventListener('submit', (event) => {
+      event.preventDefault();
+      if (!formEl.reportValidity()) return;
+      void send('accept', messageFormValues(formEl, form, event.submitter), formEl.querySelector('.ask-submit'));
+    });
+  });
 }
 
 // Ignoring a request silences it — no inbox row, alert or "approval needed"
