@@ -316,7 +316,16 @@ export class ClaudeAdapter implements AgentAdapter {
       ?? process.env.CLAUDE_CONFIG_DIR ?? path.join(os.homedir(), '.claude');
     input = { ...input, resolvedAuth: { ...input.resolvedAuth, configHome } };
     if (input.session) {
-      const repaired = await recoverClaudeToolInputs({ session: input.session, configHome, world: input.harnessWorld ?? input.world });
+      // A repair for old imports only: when it cannot run, resume the session as
+      // it is rather than stop the turn over it (tavya-error 41e73baa5a24ad6f).
+      const repaired = await recoverClaudeToolInputs({ session: input.session, configHome, world: input.harnessWorld ?? input.world })
+        .catch((error: unknown) => {
+          if (ctx.signal?.aborted) throw error;
+          ctx.emitActivity?.({ id: 'claude-history-recovery', kind: 'error', phase: 'failed',
+            title: 'Could not check the Claude history for imported tool inputs; resuming it as it is',
+            detail: activityDetail(error instanceof Error ? error.message : error) });
+          return undefined;
+        });
       if (repaired) {
         input = { ...input, session: repaired, fork: false };
         ctx.emitActivity?.({ id: 'claude-history-recovery', kind: 'status', phase: 'completed',
