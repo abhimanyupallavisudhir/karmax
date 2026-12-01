@@ -11,8 +11,10 @@ import { karmaxHome } from '../config/paths.js';
 import { BRAND } from '../domain/brand.js';
 import { atomicPrivateWrite } from './codex-history-files.js';
 import type { ControlFrame } from './control-bridge.js';
+import type { ToolSchema } from './tools.js';
 import { acpSessionDigestFile, installMemoryGuard, isControlPlaneAuth, prepareRemoteAcpHome, remoteAcpHomeRelative,
   remoteAuthProjection, validAcpSessionId, type RemoteAcpHome } from './remote-process.js';
+import { fileSessions, sandboxLoginFiles, sessionFiles, validSessionFilesExport } from './acp-harnesses.js';
 
 /**
  * ACP harnesses (OpenCode) in a cloud sandbox (E2B, Daytona) — SPEC §7.3, wiki
@@ -40,19 +42,24 @@ import { acpSessionDigestFile, installMemoryGuard, isControlPlaneAuth, prepareRe
  * (`$KARMAX_HOME/agent-sessions/<provider>/<id>.json`); a sandbox that lacks
  * it (a restored or new world, a fork into another world) imports it before
  * the harness starts, keeping its id (`opencode import`), so a retried turn,
- * a resumed task and a fork all continue the same native session.
+ * a resumed task and a fork all continue the same native session. Kimi Code
+ * and Antigravity have no such commands: their sessions are their own files,
+ * exported and imported whole by `acp-session-files.mjs` (acp-harnesses.ts).
  */
 
-/** ACP harnesses with a remote implementation. Kimi Code and Grok Build would
- * need only their package, home layout and session export here; neither is
- * admitted (`AGENT_PROVIDERS`), so neither is wired. */
+/** ACP harnesses with a remote implementation: OpenCode, and Kimi Code and
+ * Antigravity, whose sessions travel as files (acp-harnesses.ts). Grok Build
+ * would need its package, home layout and session files here; it is not
+ * admitted (`AGENT_PROVIDERS`), so it is not wired. */
 export function remoteAcpSupported(provider: Provider): boolean {
-  return provider === 'opencode';
+  return provider === 'opencode' || provider === 'kimi' || provider === 'antigravity';
 }
 
 const REMOTE_TOOLS = '.karmax-injection/agent/acp';
 const relaySource = () => fs.readFileSync(fileURLToPath(new URL('./acp-relay.mjs', import.meta.url)));
 const controlSource = () => fs.readFileSync(fileURLToPath(new URL('./control-mcp.mjs', import.meta.url)));
+const sessionFilesSource = () => fs.readFileSync(fileURLToPath(new URL('./acp-session-files.mjs', import.meta.url)));
+const SESSION_FILES_SCRIPT = `${REMOTE_TOOLS}/acp-session-files.mjs`;
 /** The largest session export the host takes from a sandbox. */
 const EXPORT_BYTES = 256 * 1024 * 1024;
 
@@ -70,8 +77,10 @@ export function readHostAcpSession(provider: Provider, session: string): Buffer 
 }
 
 /** An export the sandbox produced, accepted only as the session it claims to
- * be: `opencode export` prints `{ info: { id }, messages: [...] }`. */
-export function validAcpExport(content: Buffer, session: string): boolean {
+ * be: `opencode export` prints `{ info: { id }, messages: [...] }`; a
+ * file-session harness's is its session's files (acp-harnesses.ts). */
+export function validAcpExport(content: Buffer, session: string, provider: Provider = 'opencode'): boolean {
+  if (provider !== 'opencode') return validSessionFilesExport(provider, content, session);
   try {
     const parsed = JSON.parse(content.toString('utf8'));
     return parsed?.info?.id === session && Array.isArray(parsed.messages);
@@ -104,7 +113,9 @@ export interface RemoteAcpTurn {
   home: RemoteAcpHome;
   /** Absolute sandbox paths. */
   relay: { script: string; socket: string };
-  control: { command: string; args: string[] };
+  /** The control MCP child; `toolsFile` is the turn's tool list it answers
+   * `tools/list` from (`CONTROL_TOOLS_ENV`), when the turn has control tools. */
+  control: { command: string; args: string[]; toolsFile?: string };
   /** The system prompt, as a file OpenCode reads (`{file:…}` in its config):
    * an environment variable is capped at 128 KiB by Linux, and a prompt is
    * routinely larger. */
@@ -119,7 +130,7 @@ export interface RemoteAcpTurn {
  * the relay and control child, the system prompt and, when the sandbox lacks
  * it, the session the turn resumes or forks. */
 export async function prepareRemoteAcpTurn(world: World, opts: { provider: Provider; localHome?: string; session?: string;
-  systemPrompt: string; onStartupStep?: (step: string) => Promise<void> | void }): Promise<RemoteAcpTurn> {
+  systemPrompt: string; controlTools?: ToolSchema[]; onStartupStep?: (step: string) => Promise<void> | void }): Promise<RemoteAcpTurn> {
   if (!world.writeFileBuffer) throw new Error('remote world cannot receive agent files');
   const write = world.writeFileBuffer.bind(world);
   await opts.onStartupStep?.('prepare-runtime');
@@ -134,7 +145,9 @@ export async function prepareRemoteAcpTurn(world: World, opts: { provider: Provi
     { relative: relayRelative, content: relaySource() },
     { relative: controlRelative, content: controlSource() },
     { relative: `${turnRelative}/system-prompt.md`, content: Buffer.from(opts.systemPrompt) },
-    ...(opts.localHome ? openCodeConfigFiles(opts.localHome) : []).map((file) => ({
+    ...(opts.controlTools ? [{ relative: `${turnRelative}/control-tools.json`, content: Buffer.from(JSON.stringify(opts.controlTools)) }] : []),
+    ...(fileSessions(opts.provider) ? [{ relative: SESSION_FILES_SCRIPT, content: sessionFilesSource() }] : []),
+    ...(opts.localHome ? opts.provider === 'opencode' ? openCodeConfigFiles(opts.localHome) : sandboxLoginFiles(opts.provider, opts.localHome) : []).map((file) => ({
       relative: `${relative}/${file.relative}`,
       content: isControlPlaneAuth(opts.provider, file.relative) ? remoteAuthProjection(opts.provider, file.relative, file.content) : file.content,
     })),
@@ -143,12 +156,16 @@ export async function prepareRemoteAcpTurn(world: World, opts: { provider: Provi
   let prelude: string | undefined;
   if (opts.session && validAcpSessionId(opts.session)) {
     const stored = readHostAcpSession(opts.provider, opts.session);
-    if (stored && validAcpExport(stored, opts.session) && sha256(stored) !== home.sessionDigest) {
+    if (stored && validAcpExport(stored, opts.session, opts.provider) && sha256(stored) !== home.sessionDigest) {
       const importFile = path.posix.join(home.absolute, 'karmax-import', `${opts.session}.json`);
       uploads.push({ relative: `${relative}/karmax-import/${opts.session}.json`, content: stored });
       // A sandbox that still holds the session (newer than the host's copy,
       // after an interrupted turn) keeps it: an import never replaces it.
-      prelude = `if ! "$bin" export ${quote(opts.session)} >/dev/null 2>&1; then "$bin" import ${quote(importFile)} >/dev/null || echo '${BRAND}: could not import the session' >&2; fi; rm -f -- ${quote(importFile)}`;
+      const files = sessionFiles(opts.provider, opts.session);
+      const imported = files
+        ? `${quote(path.posix.join(home.runtimeBin, 'node'))} ${quote(path.posix.join(world.handle.root, SESSION_FILES_SCRIPT))} import ${quote(home.absolute)} ${quote(opts.session)} ${quote(JSON.stringify(files))} ${quote(importFile)}`
+        : `{ "$bin" export ${quote(opts.session)} >/dev/null 2>&1 || "$bin" import ${quote(importFile)} >/dev/null; }`;
+      prelude = `${imported} || echo '${BRAND}: could not import the session' >&2; rm -f -- ${quote(importFile)}`;
     }
   }
   await Promise.all([
@@ -163,7 +180,8 @@ export async function prepareRemoteAcpTurn(world: World, opts: { provider: Provi
       // Short and outside the world: a unix socket path is capped near 108 bytes.
       socket: `/tmp/kx-ctl-${crypto.randomBytes(8).toString('hex')}.sock`,
     },
-    control: { command: node, args: [path.posix.join(world.handle.root, controlRelative)] },
+    control: { command: node, args: [path.posix.join(world.handle.root, controlRelative)],
+      ...(opts.controlTools ? { toolsFile: path.posix.join(world.handle.root, turnRelative, 'control-tools.json') } : {}) },
     promptFile,
     ...(prelude ? { prelude } : {}),
     async cleanup() {
@@ -181,12 +199,17 @@ export async function exportRemoteAcpSession(world: World, provider: Provider, h
     if (!validAcpSessionId(session)) throw new Error('invalid ACP session id');
     const relative = `${home.relative}/karmax-export/${session}.json`;
     const absolute = path.posix.join(world.handle.root, relative);
+    const files = sessionFiles(provider, session);
     const script = [
       'set -e',
-      `bin=$(cat ${quote(path.posix.join(home.absolute, 'karmax-agent-bin'))})`,
       `mkdir -p ${quote(path.posix.dirname(absolute))}`,
-      `"$bin" export ${quote(session)} > ${quote(`${absolute}.tmp`)} 2>/dev/null`,
-      `mv -f ${quote(`${absolute}.tmp`)} ${quote(absolute)}`,
+      ...(files ? [
+        `${quote(path.posix.join(home.runtimeBin, 'node'))} ${quote(path.posix.join(world.handle.root, SESSION_FILES_SCRIPT))} export ${quote(home.absolute)} ${quote(session)} ${quote(JSON.stringify(files))} ${quote(absolute)}`,
+      ] : [
+        `bin=$(cat ${quote(path.posix.join(home.absolute, 'karmax-agent-bin'))})`,
+        `"$bin" export ${quote(session)} > ${quote(`${absolute}.tmp`)} 2>/dev/null`,
+        `mv -f ${quote(`${absolute}.tmp`)} ${quote(absolute)}`,
+      ]),
       `wc -c < ${quote(absolute)}`,
     ].join('\n');
     const exported = await world.exec('bash', ['-c', script], { cwd: opts.cwd, env: opts.env, timeoutMs: 120_000 });
@@ -194,7 +217,7 @@ export async function exportRemoteAcpSession(world: World, provider: Provider, h
     const size = Number(exported.stdout.trim().split('\n').pop());
     if (!Number.isSafeInteger(size) || size > EXPORT_BYTES) throw new Error(`the ${provider} session export is too large`);
     const content = await world.readFileBuffer(relative);
-    if (content.length !== size || !validAcpExport(content, session))
+    if (content.length !== size || !validAcpExport(content, session, provider))
       throw new Error(`the ${provider} session export is not session ${session}`);
     atomicPrivateWrite(hostAcpSessionFile(provider, session), content);
     // Only now does the sandbox claim to hold what the host holds.

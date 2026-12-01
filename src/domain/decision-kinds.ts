@@ -1,0 +1,53 @@
+/**
+ * Every kind of decision a task can wait on from people: the catalogue task
+ * #1093 sorted (SPEC §8, "Each kind of request, and who decides it"), plus
+ * the questions agents ask. One list, so that each kind reaches a person's
+ * to-do list (wiki features/task-todos § Derived "You" items) and a kind added
+ * later cannot be missed: tests/decision-kinds.test.ts walks it, and fails on
+ * a kind without a to-do mapping or a request event no kind covers.
+ */
+export type DecisionKind =
+  | 'question' | 'attention'
+  | 'permission' | 'authorization' | 'credential'
+  | 'connection' | 'account' | 'project-account'
+  | 'spend' | 'repository-access'
+  | 'review' | 'review-named';
+
+export interface DecisionKindInfo {
+  /** In a few words, for a tooltip: "Permission request". */
+  label: string;
+  /** `authority`: anyone who holds what it needs now decides; `owner`: only
+   *  the people it names (a person's own account, named reviewers, people an
+   *  agent asked by name). */
+  decidedBy: 'authority' | 'owner';
+  /** What its ✕ does: `ignore` stops it notifying anyone, it stays
+   *  answerable (as the request's Ignore); `not-now` hides a question
+   *  without answering it, until it is asked again; none: a Review is not
+   *  put aside, it is decided. */
+  dismiss?: 'ignore' | 'not-now';
+  /** The events that raise it (an inbox ask, src/store/db.ts materializeInbox). */
+  events: readonly string[];
+}
+
+export const DECISION_KINDS: Readonly<Record<DecisionKind, DecisionKindInfo>> = {
+  question: { label: 'Question', decidedBy: 'owner', dismiss: 'not-now',
+    events: ['task.escalated', 'view.updated:human'] },
+  attention: { label: 'Needs attention', decidedBy: 'authority', dismiss: 'not-now', events: ['view.updated:error'] },
+  permission: { label: 'Permission request', decidedBy: 'authority', dismiss: 'ignore', events: ['permission.approval-requested'] },
+  authorization: { label: 'Authorization request', decidedBy: 'authority', dismiss: 'ignore', events: ['authorization.approval-requested'] },
+  credential: { label: 'Vault credential request', decidedBy: 'authority', dismiss: 'ignore', events: ['credential.approval-requested'] },
+  connection: { label: 'App connection request', decidedBy: 'authority', dismiss: 'ignore', events: ['connection.requested'] },
+  account: { label: 'Your app account', decidedBy: 'owner', dismiss: 'ignore', events: ['connection.requested'] },
+  'project-account': { label: "Project's app account", decidedBy: 'authority', dismiss: 'ignore', events: ['connection.requested'] },
+  spend: { label: 'Spending request', decidedBy: 'authority', dismiss: 'ignore', events: ['spend.requested'] },
+  'repository-access': { label: 'GitHub repository access', decidedBy: 'authority', dismiss: 'ignore',
+    events: ['repository-access.approval-requested'] },
+  // (Any `…review-requested` event too: src/store/db.ts isReviewRequestEvent.)
+  review: { label: 'Review', decidedBy: 'authority', events: ['view.updated:review', 'review.requested', 'software-dev.review-requested'] },
+  'review-named': { label: 'Review by named reviewers', decidedBy: 'owner', events: ['view.updated:review', 'review.requested'] },
+};
+
+export const DECISION_KIND_NAMES = Object.keys(DECISION_KINDS) as DecisionKind[];
+
+/** Request kinds: decided where they were asked, through their own routes. */
+export type RequestKind = Exclude<DecisionKind, 'question' | 'attention' | 'review' | 'review-named'>;

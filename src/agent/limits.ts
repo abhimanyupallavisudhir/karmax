@@ -18,6 +18,7 @@
  */
 import { BRAND } from '../domain/brand.js';
 import type { UsageResult } from './usage.js';
+import type { Provider } from '../domain/types.js';
 
 export type LimitWindow = '5h' | 'weekly' | 'model';
 export type ProviderFailureKind = 'quota' | 'credential';
@@ -65,7 +66,7 @@ export interface LimitClassification {
 export interface ProviderFailureMetadata {
   kind: ProviderFailureKind;
   permanence: 'hard' | 'transient';
-  provider?: 'claude' | 'codex' | 'opencode' | 'kimi' | 'grok' | 'mock';
+  provider?: Provider;
   source: ProviderFailureSource;
   window?: LimitWindow;
   resetHint?: string;

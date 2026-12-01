@@ -12,7 +12,8 @@ import type { AgentProfile, Provider } from '../domain/types.js';
 import type { Store } from '../store/db.js';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import type { ConfigHomeManager } from '../autonomy/config-homes.js';
-import { credentialProvider, credentialServesProfile, mockAgentEnabled } from '../agent/provider-registry.js';
+import { credentialProvider, credentialServesProfile, mockAgentEnabled, planAllowed, profilePlanFlag } from '../agent/provider-registry.js';
+import { enabledFeatures } from './early-access.js';
 import { includedAgentModel, includedModel, includedModelRelativeCost, type IncludedModelSettings } from '../agent/included-model.js';
 import { creditRail, type CreditRail } from '../agent/model-gateways.js';
 import { catalogueModelId } from '../agent/model-prices.js';
@@ -40,7 +41,8 @@ export interface ReadinessDeps {
  * at that scope. */
 export interface AgentNeed {
   provider: string;
-  off?: 'project' | 'organization';
+  /** `installation`: a plan the operator keeps off here (feature-flags.ts). */
+  off?: 'project' | 'organization' | 'installation';
   /** A task without a computer can't run this agent on what the organization
    * has (a login, not a key): why, in a sentence. */
   computerless?: string;
@@ -89,11 +91,14 @@ export interface Readiness {
  * layers that decide which are on here. A hosted cell never offers its own
  * environment's keys to tenants. */
 async function agentCredentials(deps: ReadinessDeps, scope: { organizationId: string; projectId?: string }) {
-  const all = enumerateCredentials(await gatherCredentialSources({
+  const unfiltered = enumerateCredentials(await gatherCredentialSources({
     configHomes: deps.configHomes, broker: deps.broker, organizationId: scope.organizationId,
   })).filter((credential) => !deps.hosted || credential.kind === 'login' || Boolean(credential.apiKeyHandle));
+  // A plan the operator keeps off here runs nothing (feature-flags.ts).
+  const features = await enabledFeatures(deps.store, scope.organizationId);
+  const all = unfiltered.filter((credential) => planAllowed(credential, features));
   const layers = await readPolicyLayers(async (key) => (await deps.store.kvGet(key)), scope);
-  return { all, layers: { global: layers.global, project: layers.project } };
+  return { all, unfiltered, features, layers: { global: layers.global, project: layers.project } };
 }
 
 /** The organization's enabled agent credentials, in policy order: the
@@ -110,7 +115,7 @@ export async function projectReadiness(deps: ReadinessDeps,
   /** The task has no computer: its agents run on tavya with an API key or the
    * included model, or a login's CLI in a login sandbox; it needs no compute of its own. */
   options: { computerless?: boolean } = {}): Promise<Readiness> {
-  const { all, layers } = await agentCredentials(deps, scope);
+  const { all, unfiltered, features, layers } = await agentCredentials(deps, scope);
   const credentials = resolveCredentials(all, layers);
   // Where a login's CLI runs for a task without a computer: this machine
   // (self-hosted), or a login sandbox — asked once, and only when needed.
@@ -124,8 +129,13 @@ export async function projectReadiness(deps: ReadinessDeps,
   const included = agents.length ? await includedModel(deps.store, deps.broker) : undefined;
   const serves = (agent: Pick<AgentProfile, 'provider' | 'model'>, pool: Credential[]) =>
     pool.some((credential) => credentialServesProfile(agent, credential, all));
+  const operatorOff = (agent: Pick<AgentProfile, 'provider' | 'model'>) => {
+    const flag = profilePlanFlag(agent);
+    return (!!flag && !features.includes(flag)) || (!serves(agent, all) && unfiltered.some((credential) => credentialServesProfile(agent, credential, unfiltered)));
+  };
   const need = (agent: Pick<AgentProfile, 'provider' | 'model'>): AgentNeed => {
     const provider = credentialProvider(agent);
+    if (operatorOff(agent)) return { provider, off: 'installation' };
     if (serves(agent, inOrganization)) return { provider, off: 'project' };
     if (serves(agent, all)) return { provider, off: 'organization' };
     return { provider };
@@ -133,8 +143,9 @@ export async function projectReadiness(deps: ReadinessDeps,
   return {
     agents: await Promise.all(agents.map(async (agent) => {
       if (agent.provider === 'mock') { const ready = mockAgentEnabled(); return { ...agent, ready, ...(ready ? {} : { need: need(agent) }) }; }
-      const own = serves(agent, credentials);
-      const rail = own ? undefined : await creditRail(deps.store, deps.broker, agent);
+      const flag = profilePlanFlag(agent);
+      const own = serves(agent, credentials) && (!flag || features.includes(flag));
+      const rail = own || operatorOff(agent) ? undefined : await creditRail(deps.store, deps.broker, agent);
       if (options.computerless) {
         // Only an API key runs without a computer: the organization's own, the
         // included model's, or one the turn may take from this host

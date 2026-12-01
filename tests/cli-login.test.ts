@@ -119,7 +119,8 @@ it('keeps the sign-in when the server cannot refresh it right now, and says why 
     const outage = await tavya(['api', 'GET', '/api/projects'], { url });
     expect(outage.code).not.toBe(0);
     expect(outage.stderr).not.toContain('expired');
-    expect(outage.stderr).toContain('502');
+    expect(outage.stderr).toContain('busy or restarting');
+    expect(outage.stderr).not.toMatch(/HTTP|502/);
     expect(storedCredential(url)?.refreshToken).toBe('tvr_grant_x.secret');
 
     reply = { status: 400, type: 'application/json',
@@ -129,5 +130,30 @@ it('keeps the sign-in when the server cannot refresh it right now, and says why 
     expect(refused.stderr).toContain('Refresh token reuse detected');
     expect(refused.stderr).toContain('tavya login');
     expect(storedCredential(url)).toBeUndefined();
+  } finally { server.close(); }
+});
+
+it('waits as long as a limit says, then goes on; a long wait is said in words (#1104)', async () => {
+  const seen: number[] = [];
+  let refusals = 1, wait = 1;
+  const server = http.createServer((_req, res) => {
+    seen.push(Date.now());
+    if (seen.length <= refusals) { res.writeHead(429, { 'retry-after': String(wait) }); return void res.end(); }
+    res.writeHead(200, { 'content-type': 'application/json' }); res.end('[]');
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  try {
+    const waited = await tavya(['api', 'GET', '/api/projects'], { url, token: 'tvp_x' });
+    expect(waited.code, waited.stderr).toBe(0);
+    expect(seen).toHaveLength(2);
+    expect(seen[1]! - seen[0]!).toBeGreaterThanOrEqual(1000);
+
+    seen.length = 0; refusals = 99; wait = 1800;
+    const refused = await tavya(['api', 'GET', '/api/projects'], { url, token: 'tvp_x' });
+    expect(refused.code).not.toBe(0);
+    expect(seen).toHaveLength(1);
+    expect(refused.stderr).toContain('Too many requests from this network. Try again in 30 minutes.');
+    expect(refused.stderr).not.toMatch(/HTTP|429/);
   } finally { server.close(); }
 });

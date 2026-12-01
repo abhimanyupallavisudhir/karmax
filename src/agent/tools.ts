@@ -5,7 +5,7 @@ import { parseTransition } from '../resolve/transitions.js';
 import { MAX_REVIEW_TEXT_LENGTH, ReviewInfoRejected, validateReviewInfoCall } from './review-info.js';
 import { World } from '../world/types.js';
 import { continuedReply } from '../domain/forks.js';
-import { applicableSubTaskActions } from '../domain/sub-task-responses.js';
+import { applicableSubTaskActions, reviewedBy } from '../domain/sub-task-responses.js';
 import { assertMessageForms } from '../domain/message-forms.js';
 import { readWorldFilePrefix } from '../world/file-prefix.js';
 import { startJob, jobStatuses, describeJobs, listJobs, stopJobs, MAX_JOB_NAME } from '../world/jobs.js';
@@ -680,15 +680,16 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'update_todo',
-    description: 'Keep a task\'s to-do list current: the list beside its conversation that people tick. Each item is applied in order: a new id adds it, a known id updates it (so saying it again never duplicates it), delete: true removes one you added. Returns the whole list; pass no items to just read it.',
+    description: 'Keep a task\'s to-do list current: the list beside its conversation that people tick. Each item is applied in order: a new id adds it, a known id updates it (so saying it again never duplicates it), delete: true removes one you added. Returns the whole list, with what the task waits on from people (your forms and questions, its requests, its Review) as read-only items that tick themselves when answered; pass no items to just read it.',
     parameters: {
       type: 'object',
       properties: {
         task_id: { type: 'string', description: 'Usually your own task.' },
         items: { type: 'array', items: { type: 'object', properties: {
           id: { type: 'string', description: 'Your stable name for it, e.g. "fix-login" (letters, digits, . _ -).' },
-          text: { type: 'string', description: 'One short imperative line, e.g. "Add the DNS record". Needed to add an item.' },
-          owner: { type: 'string', enum: ['agent', 'you'], description: '"agent": yours to do; "you": what you need from the person.' },
+          title: { type: 'string', description: 'A few words, imperative: "Add the DNS record". Needed to add an item.' },
+          body: { type: 'string', description: 'Optional markdown: the how, links, steps. A "you" item needs one saying exactly how to do it.' },
+          owner: { type: 'string', enum: ['agent', 'you'], description: '"agent": yours to do; "you": a step a person must take outside tavya (never a question: ask those with a form or pause with needs_input).' },
           done: { type: 'boolean' },
           delete: { type: 'boolean' },
         }, required: ['id'] } },
@@ -1346,15 +1347,26 @@ export function platformToolHandlers(
       const action = String(args?.action ?? '');
       if (!(SUB_TASK_ACTIONS as readonly string[]).includes(action))
         return `invalid action — use ${SUB_TASK_ACTIONS.join(' | ')}`;
+      const self = ctx.taskId ?? world.handle.id;
+      const named = args?.child_task_id ? String(args.child_task_id) : undefined;
+      const child = named && ctx.platformRequest
+        ? await Promise.resolve(ctx.platformRequest('GET', `/api/tasks/${encodeURIComponent(named)}`))
+          .catch(() => undefined) as (Parameters<typeof applicableSubTaskActions>[0] & { parentTaskId?: string; taskId?: string }) | undefined
+        : undefined;
+      // This task's Reviewer answering for it (a fork of the agent that created
+      // it remembers this tool): the same decision as confirm_decision.
+      if (ctx.role === 'confirm' && (!named || named === self || child?.taskId === self)) {
+        const verdict = ({ confirm: 'confirm', comment: 'revise', cancel: 'reject' } as const)[action as 'confirm' | 'comment' | 'cancel'];
+        if (!verdict) return 'You are this task\'s reviewer: decide with confirm_decision ("confirm", "revise" with what to change, or "reject" to cancel it).';
+        await ctx.confirmDecision({ action: verdict, ...(args?.text ? { text: String(args.text) } : {}) });
+        return `You are this task's reviewer, so this is your decision on its Review: confirm_decision ${verdict}.`;
+      }
       // An answer its wait cannot act on would leave it, and this task, waiting.
-      if (args?.child_task_id && ctx.platformRequest) {
-        const child = await Promise.resolve(ctx.platformRequest('GET', `/api/tasks/${encodeURIComponent(String(args.child_task_id))}`))
-          .catch(() => undefined) as (Parameters<typeof applicableSubTaskActions>[0] & { parentTaskId?: string }) | undefined;
+      if (named && ctx.platformRequest) {
         // Only this task's own children, and tasks waiting for it to review them, receive it
         // (ownSubTaskResponses drops the rest after the turn): say so now.
-        const self = ctx.taskId ?? world.handle.id;
-        if (child?.stage && child.parentTaskId !== self && child.waitingFor?.reviewerTask !== self)
-          return `${String(args.child_task_id)} is not one of this task's sub-tasks and is not waiting for this task's review, so nothing was sent. To tell another task something, use message_agent.`;
+        if (child?.stage && child.parentTaskId !== self && !reviewedBy(child, self))
+          return `${named} is not one of this task's sub-tasks and is not waiting for this task's review, so nothing was sent. To tell another task something, use message_agent.`;
         const applicable = child?.stage ? applicableSubTaskActions(child) : undefined;
         if (applicable && !applicable.includes(action as SubTaskAction))
           return `"${action}" does not apply now: that sub-task is at ${child!.stage === 'escalated' || child!.status === 'blocked' ? 'a failed step' : child!.stage === 'review' ? 'Review' : 'the end of a turn'}. Answer with ${applicable.join(' | ')}.`;

@@ -18,7 +18,7 @@ import { PLATFORM_API_CATALOG } from '../src/platform/catalog.js';
 import { REMOTE_MCP_TOOLS } from '../src/platform/remote-mcp.js';
 import { TOOL_CAPABILITY } from '../src/platform/capabilities.js';
 import {
-  mergedNotice, openAgentTodosNote, sortTodos, todoNoticeText, todoText, validTodoId, type TodoItem,
+  mergedNotice, openAgentTodosNote, sortTodos, todoNoticeText, todoTitle, validTodoId, type TodoItem,
 } from '../src/domain/todos.js';
 
 /**
@@ -26,7 +26,7 @@ import {
  * the agent keeps with update_todo and people tick beside the conversation.
  */
 
-const item = (over: Partial<TodoItem>): TodoItem => ({ id: 'x', text: 'x', owner: 'agent', done: false, createdBy: 'agent', createdAt: 1, updatedAt: 1, ...over });
+const item = (over: Partial<TodoItem>): TodoItem => ({ id: 'x', title: 'x', owner: 'agent', done: false, createdBy: 'agent', createdAt: 1, updatedAt: 1, ...over });
 
 describe('to-do rules', () => {
   it('reads "You" first, then "Agent"; open before done; oldest first', () => {
@@ -36,9 +36,9 @@ describe('to-do rules', () => {
   });
 
   it('keeps one line, short, and ids an agent can name', () => {
-    expect(todoText('  Add  the\nDNS record ')).toBe('Add the DNS record');
-    expect(() => todoText('  ')).toThrow(/empty/);
-    expect(() => todoText('x'.repeat(201))).toThrow(/at most 200/);
+    expect(todoTitle('  Add  the\nDNS record ')).toBe('Add the DNS record');
+    expect(() => todoTitle('  ')).toThrow(/empty/);
+    expect(() => todoTitle('x'.repeat(121))).toThrow(/at most 120/);
     expect(validTodoId('fix-login')).toBe(true);
     expect(validTodoId('td_mx0abc')).toBe(true);
     expect(validTodoId('-x')).toBe(false);
@@ -55,11 +55,11 @@ describe('to-do rules', () => {
   });
 
   it('says what changed, and what open_pr leaves open, in a line each', () => {
-    expect(todoNoticeText([{ id: 'a', text: 'Ship it', owner: 'agent', done: true, notice: 'ticked', byLabel: 'Ann' },
-      { id: 'b', text: 'Use the new logo', owner: 'agent', done: true, notice: 'added', byLabel: 'Ann' }]))
+    expect(todoNoticeText([{ id: 'a', title: 'Ship it', owner: 'agent', done: true, notice: 'ticked', byLabel: 'Ann' },
+      { id: 'b', title: 'Use the new logo', owner: 'agent', done: true, notice: 'added', byLabel: 'Ann' }]))
       .toBe('To-do list changes since your last turn:\n- Ann ticked off "Ship it" (agent, id a)\n- Ann added "Use the new logo" (agent, id b, already done)');
-    expect(todoNoticeText([{ id: 'a', text: 'x', owner: 'agent', done: false }])).toBeUndefined();
-    expect(openAgentTodosNote([item({ id: 'docs', text: 'Update the docs' }), item({ id: 'y', owner: 'you' }), item({ id: 'd', done: true })]))
+    expect(todoNoticeText([{ id: 'a', title: 'x', owner: 'agent', done: false }])).toBeUndefined();
+    expect(openAgentTodosNote([item({ id: 'docs', title: 'Update the docs' }), item({ id: 'y', owner: 'you' }), item({ id: 'd', done: true })]))
       .toMatch(/^Your to-do list still has 1 open agent item: "Update the docs" \(docs\)\. Tick those/);
     expect(openAgentTodosNote([item({ owner: 'you' })])).toBeUndefined();
   });
@@ -106,11 +106,11 @@ async function fixture(stage = 'do', actions: unknown[] = DO_ACTIONS) {
 describe('a task\'s to-do list through the API', () => {
   it('an agent keeps its items by its own ids; saying one again updates it', async () => {
     const f = await fixture();
-    const first = await f.api.addTodo(f.agentToken, f.task.id, { id: 'fix-login', text: 'Fix the login' });
+    const first = await f.api.addTodo(f.agentToken, f.task.id, { id: 'fix-login', title: 'Fix the login' });
     expect(first).toMatchObject({ created: true, item: { id: 'fix-login', owner: 'agent', done: false, createdBy: 'agent', createdByLabel: 'Agent', mine: true } });
-    const again = await f.api.addTodo(f.agentToken, f.task.id, { id: 'fix-login', text: 'Fix the login page', done: true });
-    expect(again).toMatchObject({ created: false, item: { text: 'Fix the login page', done: true, doneBy: 'agent' } });
-    await f.api.addTodo(f.agentToken, f.task.id, { id: 'dns', text: 'Add the DNS record', owner: 'you' });
+    const again = await f.api.addTodo(f.agentToken, f.task.id, { id: 'fix-login', title: 'Fix the login page', done: true });
+    expect(again).toMatchObject({ created: false, item: { title: 'Fix the login page', done: true, doneBy: 'agent' } });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'dns', title: 'Add the DNS record', owner: 'you', body: 'At your registrar: `TXT _verify abc`.' });
     const list = await f.api.listTodos(await f.tokenFor('user:owner'), f.task.id);
     expect(list.items.map((entry) => [entry.id, entry.owner, entry.done])).toEqual([['dns', 'you', false], ['fix-login', 'agent', true]]);
     expect(list.items.every((entry) => !entry.mine)).toBe(true);
@@ -121,18 +121,18 @@ describe('a task\'s to-do list through the API', () => {
     const f = await fixture();
     const owner = await f.tokenFor('user:owner');
     const dev = await f.tokenFor('user:dev');
-    await f.api.addTodo(f.agentToken, f.task.id, { id: 'tests', text: 'Run the tests' });
-    const mine = (await f.api.addTodo(owner, f.task.id, { text: 'Also update the docs' })).item;
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'tests', title: 'Run the tests' });
+    const mine = (await f.api.addTodo(owner, f.task.id, { title: 'Also update the docs' })).item;
     expect(mine).toMatchObject({ id: expect.stringMatching(/^td_/), owner: 'agent', createdBy: 'user:owner', createdByLabel: 'Ann', mine: true });
     expect(await f.api.updateTodo(dev, f.task.id, 'tests', { done: true })).toMatchObject({ done: true, doneBy: 'user:dev', doneByLabel: 'Dev' });
     // Saying what is already so changes nothing, and logs nothing.
     expect(await f.api.updateTodo(owner, f.task.id, 'tests', { done: true })).toMatchObject({ doneBy: 'user:dev' });
     expect(await f.api.updateTodo(f.agentToken, f.task.id, mine.id, { done: true })).toMatchObject({ done: true, doneByLabel: 'Agent' });
-    await expect(f.api.updateTodo(owner, f.task.id, 'tests', { text: 'Skip the tests' })).rejects.toThrow(/only whoever added/);
+    await expect(f.api.updateTodo(owner, f.task.id, 'tests', { title: 'Skip the tests' })).rejects.toThrow(/only whoever added/);
     await expect(f.api.deleteTodo(f.agentToken, f.task.id, mine.id)).rejects.toThrow(/only whoever added/);
     await expect(f.api.updateTodo(owner, f.task.id, 'tests', { id: 'other' } as any)).rejects.toThrow(/cannot change id/);
     await expect(f.api.updateTodo(owner, f.task.id, 'nope', { done: true })).rejects.toThrow(/no to-do item nope/);
-    expect(await f.api.updateTodo(owner, f.task.id, mine.id, { text: 'Update the README' })).toMatchObject({ text: 'Update the README' });
+    expect(await f.api.updateTodo(owner, f.task.id, mine.id, { title: 'Update the README' })).toMatchObject({ title: 'Update the README' });
     await f.api.deleteTodo(owner, f.task.id, mine.id);
     expect((await f.api.listTodos(owner, f.task.id)).items.map((entry) => entry.id)).toEqual(['tests']);
     // Reading is anyone's who reads the task; changing it is for who may message it.
@@ -149,12 +149,12 @@ describe('a task\'s to-do list through the API', () => {
   it('the agent hears what people changed once, on its next turn; its own changes are no news', async () => {
     const f = await fixture();
     const owner = await f.tokenFor('user:owner');
-    await f.api.addTodo(f.agentToken, f.task.id, { id: 'tests', text: 'Run the tests' });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'tests', title: 'Run the tests' });
     await f.api.updateTodo(f.agentToken, f.task.id, 'tests', { done: true });
     expect(await f.api.takeTodoNotice(f.task.id)).toBeUndefined();
     await f.api.updateTodo(owner, f.task.id, 'tests', { done: false });
-    const added = (await f.api.addTodo(owner, f.task.id, { text: 'Use the new logo' })).item;
-    const gone = (await f.api.addTodo(owner, f.task.id, { text: 'Typo' })).item;
+    const added = (await f.api.addTodo(owner, f.task.id, { title: 'Use the new logo' })).item;
+    const gone = (await f.api.addTodo(owner, f.task.id, { title: 'Typo' })).item;
     await f.api.deleteTodo(owner, f.task.id, gone.id);
     expect(await f.api.takeTodoNotice(f.task.id)).toBe('To-do list changes since your last turn:\n'
       + '- Ann unticked "Run the tests" (agent, id tests)\n'
@@ -167,17 +167,17 @@ describe('a task\'s to-do list through the API', () => {
   it('ticking the last open "You" item tells the agent at once, as the person; only in Do', async () => {
     const f = await fixture();
     const owner = await f.tokenFor('user:owner');
-    await f.api.addTodo(f.agentToken, f.task.id, { id: 'dns', text: 'Add the DNS record', owner: 'you' });
-    await f.api.addTodo(f.agentToken, f.task.id, { id: 'connect', text: 'Connect GitHub', owner: 'you' });
-    await f.api.addTodo(f.agentToken, f.task.id, { id: 'deploy', text: 'Deploy' });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'dns', title: 'Add the DNS record', owner: 'you', body: 'At your registrar: `TXT _verify abc`.' });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'connect', title: 'Sign the DPA', owner: 'you', body: 'Sign it in DocuSign.' });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'deploy', title: 'Deploy' });
     await f.api.updateTodo(owner, f.task.id, 'connect', { done: true });
     expect(f.followUps()).toEqual([]);
-    const extra = (await f.api.addTodo(owner, f.task.id, { text: 'Use the staging domain' })).item;
+    const extra = (await f.api.addTodo(owner, f.task.id, { title: 'Use the staging domain' })).item;
     await f.api.updateTodo(owner, f.task.id, 'dns', { done: true });
     expect(f.followUps()).toHaveLength(1);
     expect(f.followUps()[0]).toMatchObject({ author: 'user:owner', authorLabel: 'Ann' });
     expect(f.followUps()[0]!.text).toBe('Ticked off "Add the DNS record": nothing else on the to-do list waits on me.\n\n'
-      + 'To-do list changes since your last turn:\n- Ann ticked off "Connect GitHub" (you, id connect)\n'
+      + 'To-do list changes since your last turn:\n- Ann ticked off "Sign the DPA" (you, id connect)\n'
       + `- Ann added "Use the staging domain" (agent, id ${extra.id})`);
     // What it was told is not said again on its next turn.
     expect(await f.api.takeTodoNotice(f.task.id)).toBeUndefined();
@@ -187,7 +187,7 @@ describe('a task\'s to-do list through the API', () => {
     expect(f.followUps()).toHaveLength(1);
 
     const review = await fixture('review', REVIEW_ACTIONS);
-    await review.api.addTodo(review.agentToken, review.task.id, { id: 'dns', text: 'Add the DNS record', owner: 'you' });
+    await review.api.addTodo(review.agentToken, review.task.id, { id: 'dns', title: 'Add the DNS record', owner: 'you', body: 'At your registrar: `TXT _verify abc`.' });
     await review.api.updateTodo(await review.tokenFor('user:owner'), review.task.id, 'dns', { done: true });
     expect(review.followUps()).toEqual([]);
     expect(await review.api.takeTodoNotice(review.task.id)).toMatch(/Ann ticked off "Add the DNS record"/);
@@ -200,9 +200,13 @@ describe('a task\'s to-do list through the API', () => {
     // A task in Review waiting on people raises its review ask (Store.raiseHold): for its creator here.
     expect((await f.api.listTodos(owner, f.task.id)).reviewsForYou).toEqual([f.task.id]);
     expect((await f.api.listTodos(dev, f.task.id)).reviewsForYou).toEqual([]);
-    expect((await f.api.getTaskView(owner, f.task.id))?.todos).toEqual({ items: [], reviewsForYou: [f.task.id] });
-    await f.api.addTodo(f.agentToken, f.task.id, { id: 'tests', text: 'Run the tests', done: true });
-    expect((await f.api.getTaskView(dev, f.task.id))?.todos?.items.map((entry) => entry.id)).toEqual(['tests']);
+    // The Review is what the task waits on from them: their one "You" item, read-only.
+    expect((await f.api.getTaskView(owner, f.task.id))?.todos).toMatchObject({ reviewsForYou: [f.task.id],
+      items: [{ id: `review:${f.task.id}`, kind: 'review', owner: 'you', title: 'Review and confirm', mayDecide: true, done: false }] });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'tests', title: 'Run the tests', done: true });
+    // Someone else's Review is listed for them as whom it waits on.
+    expect((await f.api.getTaskView(dev, f.task.id))?.todos?.items.map((entry) => [entry.id, entry.mayDecide, entry.waitingOn]))
+      .toEqual([[`review:${f.task.id}`, false, 'Ann'], ['tests', undefined, undefined]]);
     // Nothing to show: no list on the view.
     const quiet = await fixture();
     expect((await quiet.api.getTaskView(await quiet.tokenFor('user:owner'), quiet.task.id))?.todos).toBeUndefined();
@@ -214,21 +218,21 @@ describe('a task\'s to-do list through the API', () => {
     const request = (method: string, at: string, body?: unknown) => ops.todoRequest(method, at, body);
     expect(await updateTodos(request, f.task.id, undefined)).toEqual({ items: [] });
     const listed = await updateTodos(request, f.task.id, [
-      { id: 'tests', text: 'Run the tests' }, { id: 'dns', text: 'Add the DNS record', owner: 'you' },
-      { id: 'tests', done: true }, { id: 'tmp', text: 'Scratch' }, { id: 'tmp', delete: true },
+      { id: 'tests', title: 'Run the tests' }, { id: 'dns', title: 'Add the DNS record', owner: 'you', body: 'At your registrar: `TXT _verify abc`.' },
+      { id: 'tests', done: true }, { id: 'tmp', title: 'Scratch' }, { id: 'tmp', delete: true },
     ]);
-    expect(listed).toEqual({ items: [{ id: 'dns', text: 'Add the DNS record', owner: 'you', done: false },
-      { id: 'tests', text: 'Run the tests', owner: 'agent', done: true, doneBy: 'Agent' }] });
-    await f.api.addTodo(await f.tokenFor('user:owner'), f.task.id, { text: 'Use the new logo' });
-    expect((await updateTodos(request, f.task.id, [])).items.find((entry) => entry.text === 'Use the new logo')).toMatchObject({ text: 'Use the new logo', addedBy: 'Ann' });
-    await expect(updateTodos(request, f.task.id, [{ text: 'no id' }])).rejects.toThrow(/needs an id/);
+    expect(listed).toEqual({ items: [{ id: 'dns', title: 'Add the DNS record', body: 'At your registrar: `TXT _verify abc`.', owner: 'you', done: false },
+      { id: 'tests', title: 'Run the tests', owner: 'agent', done: true, doneBy: 'Agent' }] });
+    await f.api.addTodo(await f.tokenFor('user:owner'), f.task.id, { title: 'Use the new logo' });
+    expect((await updateTodos(request, f.task.id, [])).items.find((entry) => entry.title === 'Use the new logo')).toMatchObject({ title: 'Use the new logo', addedBy: 'Ann' });
+    await expect(updateTodos(request, f.task.id, [{ title: 'no id' }])).rejects.toThrow(/needs an id/);
     await expect(updateTodos(request, '', [])).rejects.toThrow(/task_id/);
   });
 
   it('open_pr succeeds whatever is open, and names the agent items still open', async () => {
     const f = await fixture();
-    await f.api.addTodo(f.agentToken, f.task.id, { id: 'docs', text: 'Update the docs' });
-    await f.api.addTodo(f.agentToken, f.task.id, { id: 'dns', text: 'Add the DNS record', owner: 'you' });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'docs', title: 'Update the docs' });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'dns', title: 'Add the DNS record', owner: 'you', body: 'At your registrar: `TXT _verify abc`.' });
     const ops = apiOps(f.api, () => f.agentToken);
     let opened = 0;
     const handlers = platformToolHandlers({} as any, { taskId: f.task.id, openPr: () => { opened++; }, signalCompletion() {},
@@ -275,7 +279,7 @@ describe('what the agent is told', () => {
     const turn = (messages: Array<{ id: string; text: string }>, deliveredMessages: number) => core.runAgentTurn({ taskId: f.task.id, role: 'do',
       agentSlotGranted: true, worldHandle: world.handle, deliveredMessages, messages: messages.map((message, ts) => ({ ...message, role: 'user', ts })),
       task: { taskId: f.task.id, projectId: f.project.id, title: 'Ship', prompt: 'ship', project: {}, agents: { do: { provider: 'mock' } } } } as any);
-    await f.api.addTodo(f.agentToken, f.task.id, { id: 'tests', text: 'Run the tests' });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'tests', title: 'Run the tests' });
     await f.api.updateTodo(await f.tokenFor('user:owner'), f.task.id, 'tests', { done: true });
     const history = [{ id: 'one', text: 'ship' }, { id: 'two', text: 'and the docs' }];
     await turn(history, 1);
@@ -305,10 +309,10 @@ describe('the routes', () => {
         ...(body ? { body: JSON.stringify(body) } : {}) });
       return { status: res.status, body: await res.json() as any };
     };
-    const created = await call('POST', '', { text: 'Check the staging site', owner: 'you' });
-    expect(created).toMatchObject({ status: 201, body: { text: 'Check the staging site', owner: 'you', mine: true } });
+    const created = await call('POST', '', { title: 'Check the staging site', owner: 'you' });
+    expect(created).toMatchObject({ status: 201, body: { title: 'Check the staging site', owner: 'you', mine: true } });
     const id = created.body.id;
-    expect(await call('POST', '', { id, text: 'Check the staging site again' })).toMatchObject({ status: 200, body: { id, text: 'Check the staging site again' } });
+    expect(await call('POST', '', { id, title: 'Check the staging site again' })).toMatchObject({ status: 200, body: { id, title: 'Check the staging site again' } });
     expect(await call('PATCH', `/${id}`, { done: true })).toMatchObject({ status: 200, body: { done: true, doneByLabel: 'Ann' } });
     expect(await call('GET', '')).toMatchObject({ status: 200, body: { items: [{ id, done: true }], reviewsForYou: [] } });
     expect((await call('PATCH', `/${id}`, { done: 'yes' })).status).toBe(400);

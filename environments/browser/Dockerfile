@@ -8,8 +8,9 @@ ARG PLAYWRIGHT_VERSION=1.61.1
 # when a user has not rebuilt an older template yet.
 ARG CLAUDE_CODE_VERSION=2.1.332
 ARG CODEX_VERSION=0.171.0
-# src/agent/acp-packages.ts OPENCODE_VERSION.
+# src/agent/acp-packages.ts OPENCODE_VERSION and KIMI_CODE_VERSION.
 ARG OPENCODE_VERSION=1.18.35
+ARG KIMI_CODE_VERSION=2.8.1
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PLAYWRIGHT_BROWSERS_PATH=/opt/karmax/browsers \
@@ -38,9 +39,11 @@ RUN npm install --prefix /opt/karmax/agents --no-audit --no-fund --omit=dev \
       "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
       "@openai/codex@${CODEX_VERSION}" \
       "opencode-ai@${OPENCODE_VERSION}" \
+      "@moonshot-ai/kimi-code@${KIMI_CODE_VERSION}" \
  && ln -s /opt/karmax/agents/node_modules/.bin/claude /opt/karmax/bin/claude \
  && ln -s /opt/karmax/agents/node_modules/.bin/codex /opt/karmax/bin/codex \
- && ln -s /opt/karmax/agents/node_modules/.bin/opencode /opt/karmax/bin/opencode
+ && ln -s /opt/karmax/agents/node_modules/.bin/opencode /opt/karmax/bin/opencode \
+ && ln -s /opt/karmax/agents/node_modules/.bin/kimi /opt/karmax/bin/kimi
 
 COPY smoke.mjs /opt/karmax/smoke.mjs
 RUN node /opt/karmax/smoke.mjs

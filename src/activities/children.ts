@@ -48,14 +48,23 @@ export function makeChildActivities(store: Store) {
     },
     /** The task whose agent reviews `taskId` live (ConfirmLayer.live): whether
      * it is still working — in Do and neither finished nor stopped on an error,
-     * where a message reaches its agent at once — and how both are named. */
-    async liveReviewer(reviewerTaskId: string, taskId: string) {
+     * where a message reaches its agent at once — and how both are named.
+     * With `handoff` (REVIEW_HANDOFF): a reviewer stopped on a failed turn in
+     * Do still works (`blocked`: a permanent co-ordinator is retried, and reads
+     * the request on its next turn), and with its `askId`, whether its
+     * conversation shows that request (`delivered`; unknown while it is in a
+     * turn, whose end publishes it, or blocked). */
+    async liveReviewer(reviewerTaskId: string, taskId: string, handoff?: { askId?: string }) {
       const [reviewer, task] = await Promise.all([store.getTask(reviewerTaskId), store.getTask(taskId)]);
       const view = reviewer?.lastView;
-      const live = !!view && view.stage === 'do' && !['done', 'cancelled', 'failed', 'blocked'].includes(view.status ?? '')
+      const blocked = !!handoff && view?.status === 'blocked';
+      const live = !!view && view.stage === 'do' && !['done', 'cancelled', 'failed', ...(blocked ? [] : ['blocked'])].includes(view.status ?? '')
         && !view.state?.lifecycleReplacement;
       const name = (record: typeof task, id: string) => `Task #${record?.num ?? id}`;
-      return { live, reviewer: name(reviewer, reviewerTaskId), task: name(task, taskId) };
+      const delivered = !handoff?.askId || !live || blocked || view?.agentTurn ? undefined
+        : !!(await store.taskSnapshotAsync(reviewerTaskId))?.messages?.some((message) => message.id === handoff.askId);
+      return { live, reviewer: name(reviewer, reviewerTaskId), task: name(task, taskId),
+        ...(live && blocked ? { blocked: true } : {}), ...(delivered !== undefined ? { delivered } : {}) };
     },
     /** Which of these children's durable views have settled, and at what stage. */
     async settledChildTasks(parentTaskId: string, childTaskIds: string[]) {

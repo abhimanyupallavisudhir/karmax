@@ -1285,9 +1285,74 @@ a.git-repo-name:hover { color:var(--accent); }
 .todo-list { list-style: none; margin: 0; padding: 0; }
 .todo-item { display: flex; align-items: flex-start; gap: 7px; padding: 3px 0; font-size: var(--fs-13); line-height: 1.4; color: var(--ink); }
 .todo-item input[type=checkbox] { flex: none; width: 14px; height: 14px; margin: 2px 0 0; accent-color: var(--merged); cursor: pointer; }
-.todo-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.todo-text[data-todo-edit-open] { cursor: text; }
+.todo-text { flex: 1; min-width: 0; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+.todo-text:hover { color: var(--accent); }
 .todo-item.done .todo-text { color: var(--ink-3); text-decoration: line-through; text-decoration-color: var(--line-strong); }
+.todo-item.muted .todo-text, .todo-ov-item.muted .todo-ov-title { color: var(--ink-3); }
+.todo-h-tools { display: inline-flex; gap: 2px; }
+.todo-h-tools svg { width: 13px; height: 13px; }
+/* A derived item's mark: what kind of ask it is (answered where it was asked). */
+.todo-kind { flex: none; display: inline-grid; place-items: center; width: 14px; height: 14px; margin-top: 2px; border-radius: 4px; background: var(--attention-weak, var(--tint)); color: var(--attention, var(--ink-2)); font-family: var(--font-ui); font-size: var(--fs-10); font-weight: 700; line-height: 1; }
+.todo-item.done .todo-kind, .todo-ov-item.done .todo-kind { background: none; color: var(--merged); }
+.todo-item.muted .todo-kind, .todo-ov-item.muted .todo-kind { background: var(--tint); color: var(--ink-3); }
+.todo-tag { flex: none; color: var(--ink-3); font-size: var(--fs-11); }
+.wait-dismiss { min-width: 24px; padding: 0 6px; color: var(--ink-3); }
+.wait-dismiss:hover { color: var(--ink); }
+
+/* The to-do overlay: the whole list; a full-screen sheet on a phone. */
+.todo-scrim { position: fixed; inset: 0; z-index: 70; display: grid; place-items: start center; padding: 8vh 16px 16px; background: rgba(20,24,34,.32); }
+.todo-dialog { display: flex; flex-direction: column; width: min(720px, 100%); max-height: 84vh; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 12px 40px rgba(0,0,0,.25); overflow: hidden; }
+.todo-ov-head { display: flex; align-items: center; gap: 4px; padding: 8px 8px 8px 16px; border-bottom: 1px solid var(--line); font-weight: 600; }
+.todo-ov-head .icon-btn { width: 30px; height: 30px; }
+.todo-ov-head .btn { font-weight: 500; }
+.todo-ov-head .icon-btn svg { width: 16px; height: 16px; }
+.todo-ov-list { flex: 1; min-height: 0; overflow-y: auto; list-style: none; margin: 0; padding: 6px 8px 12px; }
+.todo-ov-gh { margin: 10px 8px 2px; color: var(--ink-3); font-size: var(--fs-11); font-weight: 600; letter-spacing: .02em; }
+.todo-ov-gh:first-child { margin-top: 4px; }
+.todo-ov-empty { padding: 14px 8px; }
+.todo-ov-item { border-radius: 8px; outline: none; }
+.todo-ov-item:focus-visible { box-shadow: inset 0 0 0 2px var(--accent); }
+.todo-ov-item.open { background: var(--surface-2); }
+.todo-ov-item.dragging { opacity: .45; }
+.todo-ov-item.drop-before { box-shadow: inset 0 2px 0 var(--accent); }
+.todo-ov-item.drop-after { box-shadow: inset 0 -2px 0 var(--accent); }
+.todo-ov-row { display: flex; align-items: flex-start; gap: 7px; padding: 6px 8px 6px 2px; font-size: var(--fs-14); line-height: 1.45; cursor: pointer; }
+.todo-ov-row input[type=checkbox] { flex: none; width: 15px; height: 15px; margin: 3px 0 0; accent-color: var(--merged); cursor: pointer; }
+.todo-ov-row .todo-kind { margin-top: 3px; width: 15px; height: 15px; }
+.todo-grip, .todo-grip-gap { flex: none; width: 12px; margin-top: 1px; color: var(--ink-3); font-size: var(--fs-11); letter-spacing: -2px; opacity: 0; cursor: grab; user-select: none; }
+.todo-ov-item:hover .todo-grip, .todo-ov-item:focus-within .todo-grip, .todo-ov-item:focus .todo-grip { opacity: .7; }
+@media (hover: none) { .todo-grip { opacity: .6; } }
+.todo-ov-title { flex: 1; min-width: 0; padding: 0; border: 0; background: none; color: var(--ink); font: inherit; text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+.todo-ov-item.done .todo-ov-title { color: var(--ink-3); text-decoration: line-through; text-decoration-color: var(--line-strong); }
+.todo-ov-row .todo-delete { margin-top: 2px; }
+.todo-ov-item:hover .todo-delete { opacity: 1; }
+.todo-chevron { flex: none; width: 12px; margin-top: 1px; color: var(--ink-3); font-size: var(--fs-11); }
+.todo-detail { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 0 12px 12px 41px; }
+.todo-md { font-size: var(--fs-14); line-height: 1.55; color: var(--ink); overflow-wrap: anywhere; }
+.todo-md > :first-child { margin-top: 0; }
+.todo-md > :last-child { margin-bottom: 0; }
+.todo-md img { max-width: 100%; height: auto; }
+.todo-md pre { overflow-x: auto; }
+.todo-detail-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.todo-meta { color: var(--ink-3); font-size: var(--fs-12); }
+.todo-form .ask-form { margin: 0; }
+.todo-editor { display: grid; gap: 8px; }
+.todo-ov-add .todo-editor { padding: 10px 12px; border-top: 1px solid var(--line); margin-top: 8px; }
+.todo-title-input { font-size: var(--fs-14); padding: 6px 9px; }
+.todo-editor-tabs { justify-self: start; }
+.todo-body-input { box-sizing: border-box; width: 100%; min-height: 110px; resize: vertical; padding: 8px 9px; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--surface); color: var(--ink); font: var(--fs-13)/1.5 var(--font-mono); }
+.todo-preview { min-height: 60px; padding: 8px 9px; border: 1px dashed var(--line); border-radius: 6px; }
+.todo-editor-actions { display: flex; align-items: center; gap: 6px; }
+.todo-scrim.sheet { padding: 0; place-items: stretch; }
+.todo-scrim.sheet .todo-dialog { width: 100%; max-height: none; height: 100%; border: 0; border-radius: 0; }
+.todo-scrim.sheet .todo-ov-head { padding-top: calc(8px + env(safe-area-inset-top, 0px)); }
+.todo-scrim.sheet .todo-ov-list { padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px)); }
+.todo-scrim.sheet .todo-ov-row { padding-top: 9px; padding-bottom: 9px; }
+.todo-scrim.sheet .todo-detail { padding-left: 34px; }
+@media (max-width: 640px) {
+  .todo-scrim { padding: 0; place-items: stretch; }
+  .todo-dialog { width: 100%; max-height: none; height: 100%; border: 0; border-radius: 0; }
+}
 .todo-delete { flex: none; width: 18px; height: 18px; padding: 0; border: 0; border-radius: var(--r-sm); background: none; color: var(--ink-3); font-size: 14px; line-height: 1; opacity: .35; cursor: pointer; }
 .todo-item:hover .todo-delete, .todo-delete:focus-visible { opacity: 1; }
 .todo-delete:hover { color: var(--danger); }
@@ -3401,6 +3466,9 @@ html[data-theme="dark"] .github-signin-btn:active,
 }
 @keyframes mic-breathe { from { transform: scale(1); opacity: .55; } to { transform: scale(1.7); opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .mic-button.listening::after { animation: none; opacity: .35; transform: scale(1.25); } }
+/* Still on, but waiting for a connection (after a few seconds offline): grey and still. */
+.mic-button.listening.offline { background: var(--ink-3); }
+.mic-button.listening.offline::after { animation: none; opacity: 0; }
 /* A phrase on its way to the server's recognizer (Electron, Firefox): its words follow. */
 .mic-button.transcribing::before {
   content: '…'; position: absolute; right: 100%; margin-right: 2px; color: var(--ink-3); font-size: 15px; line-height: 1;
