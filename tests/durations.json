@@ -570,6 +570,7 @@
   "tests/preview-root.browser.test.ts": 2.2,
   "tests/processes.test.ts": 1.9,
   "tests/profiles.test.ts": 5.7,
+  "tests/project-access-github-account.test.ts": 0.8,
   "tests/project-create-creator.test.ts": 0.3,
   "tests/project-create-repos.test.ts": 0.2,
   "tests/project-deletion-worlds.test.ts": 0.3,
