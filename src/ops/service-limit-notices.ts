@@ -10,11 +10,29 @@ function amount(value: number, unit: string | undefined): string {
   return formatNumber(value);
 }
 
+const clock = (at: number) => new Date(at).toISOString().slice(11, 16);
+function duration(ms: number): string {
+  const minutes = Math.max(1, Math.round(ms / 60_000));
+  return minutes < 90 ? `${minutes} min` : minutes < 48 * 60 ? `${Math.round(minutes / 60)} h` : `${Math.round(minutes / 1440)} days`;
+}
+
+/** What the operator should do about a probe that can't read its provider. */
+function failureAdvice(alert: ServiceLimitAlert): string {
+  if (alert.failure === 'unavailable')
+    return `This is usually ${alert.serviceName.split(' ')[0]} being slow or down for a while${alert.statusPage ? ` (${alert.statusPage})` : ''}: nothing to do. You'll get a note when it reads again; if none comes within a day, check its credential under Service limits.`;
+  if (alert.failure === 'refused') return `Its credential was refused: replace it under Service limits (✎ on ${alert.serviceName}).`;
+  return `Check its credential under Service limits (✎ on ${alert.serviceName}). You'll get a note when it reads again.`;
+}
+
 /** One line per alert, in the operator's words. */
 export function serviceLimitAlertText(alert: ServiceLimitAlert): { title: string; line: string } {
   if (alert.level === 'failed') return {
     title: `Can't read ${alert.serviceName} usage`,
-    line: `Can't read ${alert.serviceName} usage: ${alert.error}. Its limits aren't being watched until this is fixed.`,
+    line: `Can't read ${alert.serviceName} usage: ${alert.error}. Its last reading and alerts stand meanwhile. ${failureAdvice(alert)}`,
+  };
+  if (alert.level === 'recovered') return {
+    title: `${alert.serviceName} usage is read again`,
+    line: `${alert.serviceName} usage is read again${alert.since && alert.at ? `, after ${duration(alert.at - alert.since)} (unreadable from ${clock(alert.since)} UTC)` : ''}. Nothing to do.`,
   };
   const percent = Math.floor(((alert.used ?? 0) / (alert.limit || 1)) * 100);
   return {
@@ -29,6 +47,8 @@ export function serviceLimitAlertText(alert: ServiceLimitAlert): { title: string
  * customised it). Each gets an inbox item in their default organization,
  * withdrawn when the alert clears, and an email for every newly reached level
  * whatever their delivery preferences, like the storage over-quota notices.
+ * A `recovered` note is only an email: its inbox item is the failure's, which
+ * clearing withdraws.
  */
 export function serviceLimitNotifier(deps: {
   store: Store;
@@ -45,7 +65,7 @@ export function serviceLimitNotifier(deps: {
     for (const userId of operators) {
       const organizationId = (await deps.store.defaultOrganization(userId, true))?.id;
       if (!organizationId) continue;
-      for (const alert of alerts) entries.push({
+      for (const alert of alerts) if (alert.level !== 'recovered') entries.push({
         userId, organizationId, key: `${alert.key}:${alert.level}:${alert.period}`,
         urgency: alert.level === 95 ? 'critical' as const : alert.level === 80 ? 'high' as const : 'normal' as const,
         deliver: alert.fresh,
@@ -68,8 +88,10 @@ export function serviceLimitNotifier(deps: {
 export function serviceLimitEmail(alerts: ServiceLimitAlert[], site: string, publicUrl?: string): { subject: string; text: string } {
   const page = publicUrl ? `\n\nService limits: ${publicUrl.replace(/\/$/, '')}/installation#installation-limits` : '';
   const lines = alerts.map((alert) => serviceLimitAlertText(alert));
+  const allRecovered = alerts.every((alert) => alert.level === 'recovered');
   return {
-    subject: alerts.length === 1 ? `${site}: ${lines[0]!.title}` : `${site}: ${alerts.length} service limits need attention`,
+    subject: alerts.length === 1 ? `${site}: ${lines[0]!.title}`
+      : allRecovered ? `${site}: ${alerts.length} services are read again` : `${site}: ${alerts.length} service limits need attention`,
     text: `${lines.map((line) => line.line).join('\n')}${page}`,
   };
 }

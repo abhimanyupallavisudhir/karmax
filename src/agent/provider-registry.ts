@@ -187,13 +187,18 @@ export function isAcpProvider(provider: unknown): provider is AcpProvider {
 }
 
 /** Official, account-scoped home for each ACP harness. */
+/** OpenCode's configuration directory in a turn's home (OPENCODE_CONFIG_DIR). */
+export function openCodeConfigDir(home: string): string {
+  return path.join(home, 'config', 'opencode');
+}
+
 export function acpHomeEnv(provider: AcpProvider, home: string): Record<string, string> {
   switch (provider) {
     case 'opencode':
       return {
         XDG_DATA_HOME: path.join(home, 'data'),
         XDG_CONFIG_HOME: path.join(home, 'config'),
-        OPENCODE_CONFIG_DIR: path.join(home, 'config', 'opencode'),
+        OPENCODE_CONFIG_DIR: openCodeConfigDir(home),
       };
     case 'kimi':
       return { KIMI_CODE_HOME: home };
