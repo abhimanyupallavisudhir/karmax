@@ -4,8 +4,8 @@
 // speaks into (a tone switched on and off); the console cuts it into phrases at
 // each pause and posts them to the real gateway, which transcribes them through
 // a stubbed OpenRouter on the organization's credit. Words land phrase by
-// phrase, "…" shows while one is on its way, "stop listening" ends it, and a
-// refusal or a lost connection shows one toast.
+// phrase, "…" shows while one is on its way, "stop listening" ends it, a
+// refusal shows one toast, and a blip or an outage only delays the words.
 // Screens: KARMAX_SHOTS=<dir> npx vitest run tests/server-dictation.browser.test.ts
 import fs from 'node:fs';
 import http from 'node:http';
@@ -174,18 +174,99 @@ it('dictates phrase by phrase through the server where the browser has no recogn
       expect((await computeCredit(g.store, organization.id)).heldMicros).toBe(0);
     });
 
-    await step('without a connection: one toast, and dictation ends', async () => {
-      await context.setOffline(true);
-      await mic.click();
-      await expect.poll(() => page.locator('.toast.err', { hasText: 'Dictation needs a connection.' }).count()).toBe(1);
-      expect(await mic.getAttribute('aria-pressed')).toBe('false');
-      await context.setOffline(false);
-    });
     expect(errors).toEqual([]);
   } finally {
     await context.close();
   }
 });
+
+// A blip delays words, never loses them (task #1136): each phrase is kept in
+// the page until it is transcribed. A dropped request is sent again, a limit
+// (429) is waited out as Retry-After says, and offline the mic records on and
+// sends what was said once the connection is back; "needs a connection" is
+// said only after a few seconds offline, and never ends dictation.
+it('a dropped request, a 429 and an offline flap delay the words, never lose them or end dictation', async () => {
+  const { user, organization } = await g.owner({ name: 'Cy', email: 'cy@example.test', password: PASSWORD, organization: 'Cyan' });
+  await startComputeTrial(g.store, organization.id, user.id);
+  const { page, errors, step, context } = await openConsole(browser, { ip: '192.0.2.93', viewport: { width: 1280, height: 860 } });
+  await context.addInitScript(fakeMicrophone);
+  try {
+    await signIn(context, g.url, 'cy@example.test', PASSWORD);
+    await consoleRequest(context, g.url, 'POST', `/api/organizations/${organization.id}/projects`, { name: 'Shop' });
+    const prompt = page.locator('#tf-body textarea[data-field="prompt"]');
+    const mic = page.locator('#tf-body [data-mic="prompt"]');
+    const offlineToast = page.locator('.toast', { hasText: 'Dictation needs a connection' });
+    const speak = async (ms: number) => {
+      await page.evaluate('window.__voice(true)');
+      await page.waitForTimeout(ms);
+      await page.evaluate('window.__voice(false)');
+    };
+    // The endpoint as a bad network and a busy server see it: the first request dropped, the second limited.
+    const answers: string[] = [];
+    await page.route('**/api/speech/transcriptions**', async (route) => {
+      const n = answers.length + 1;
+      if (n === 1) { answers.push('dropped'); return route.abort('connectionreset'); }
+      if (n === 2) {
+        answers.push('429');
+        return route.fulfill({ status: 429, headers: { 'retry-after': '1', 'content-type': 'application/json' }, body: JSON.stringify({ error: 'Too many requests' }) });
+      }
+      answers.push('sent');
+      return route.continue();
+    });
+    await page.goto(`${g.url}/cyan/shop`);
+    await page.locator('#expand-task').click();
+    await mic.waitFor();
+    await prompt.click();
+    await mic.click();
+    await expect.poll(() => page.evaluate('window.__mic.live')).toBe(1);
+
+    await step('a dropped request and a 429: the phrase is sent again, its words land, dictation goes on', async () => {
+      transcripts.push('Add a size chart.');
+      await speak(800);
+      await expect.poll(() => prompt.inputValue(), { timeout: 10_000 }).toBe('Add a size chart.');
+      expect(answers).toEqual(['dropped', '429', 'sent']);
+      expect(await mic.getAttribute('aria-pressed')).toBe('true');
+      expect(await page.locator('.toast').count()).toBe(0);
+    });
+
+    await step('a short offline flap: what was said meanwhile lands once back, and nothing is said', async () => {
+      transcripts.push('And a returns link.');
+      await context.setOffline(true);
+      await page.waitForTimeout(300);
+      await speak(800);
+      await page.waitForTimeout(1_000);
+      expect(await prompt.inputValue()).toBe('Add a size chart.');
+      await context.setOffline(false);
+      await expect.poll(() => prompt.inputValue(), { timeout: 10_000 }).toBe('Add a size chart. And a returns link.');
+      expect(await mic.getAttribute('aria-pressed')).toBe('true');
+      await page.waitForTimeout(5_000);
+      expect(await offlineToast.count()).toBe(0);
+    });
+
+    await step('offline for longer: said once, the mic stays on, and the words land once back', async () => {
+      transcripts.push('Below the price.');
+      await context.setOffline(true);
+      await page.waitForTimeout(300);
+      await speak(800);
+      await expect.poll(() => offlineToast.count(), { timeout: 8_000 }).toBe(1);
+      expect(await page.locator('.toast.err').count()).toBe(0);
+      expect(await mic.getAttribute('aria-pressed')).toBe('true');
+      expect(await page.evaluate('window.__mic.live')).toBe(1);
+      await context.setOffline(false);
+      await expect.poll(() => prompt.inputValue(), { timeout: 10_000 }).toBe('Add a size chart. And a returns link. Below the price.');
+      expect(await mic.evaluate((button) => button.classList.contains('offline'))).toBe(false);
+    });
+
+    await step('the person still ends it, and the microphone is let go', async () => {
+      await mic.click();
+      expect(await mic.getAttribute('aria-pressed')).toBe('false');
+      await expect.poll(() => page.evaluate('window.__mic.live')).toBe(0);
+    });
+    expect(errors).toEqual([]);
+  } finally {
+    await context.close();
+  }
+}, 90_000);
 
 it('says once that the credit is spent, and stops', async () => {
   await g.owner({ name: 'Bo', email: 'bo@example.test', password: PASSWORD, organization: 'Broke' });
