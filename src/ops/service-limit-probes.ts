@@ -29,14 +29,61 @@ export class NotNeeded extends Error {
   constructor(readonly reason: string) { super(reason); }
 }
 
-const TIMEOUT_MS = 20_000;
+/** The provider was slow, down or unreachable, even when asked again:
+ * usually passes by itself. */
+export class ProbeUnavailable extends Error {}
+/** The provider refused the credential: someone has to replace it. */
+export class ProbeRefused extends Error {}
+
 const GIB = 1024 ** 3;
 
 async function json(response: Response, provider: string): Promise<any> {
   if (response.status === 401 || response.status === 403)
-    throw new Error(`${provider} refused the credential (${response.status})`);
+    throw new ProbeRefused(`${provider} refused the credential (${response.status})`);
+  if (response.status === 429 || response.status >= 500) throw new ProbeUnavailable(`${provider} answered ${response.status}`);
   if (!response.ok) throw new Error(`${provider} answered ${response.status}`);
   try { return await response.json(); } catch { throw new Error(`${provider} sent an unreadable answer`); }
+}
+
+const seconds = (ms: number) => `${Math.ceil(ms / 1000)} s`;
+function wait(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) return reject(signal.reason);
+    const abort = () => { clearTimeout(timer); reject(signal.reason); };
+    const timer = setTimeout(() => { signal.removeEventListener('abort', abort); resolve(); }, ms);
+    signal.addEventListener('abort', abort, { once: true });
+  });
+}
+
+/**
+ * The `fetch` a probe gets: each request has `attemptMs` to answer, and one
+ * that times out, can't connect or gets a 429/5xx is asked once more after
+ * `retryDelayMs` (a request is a read, so asking again is safe). A request
+ * that fails both times is `ProbeUnavailable`, naming the host and what
+ * happened. Aborting `deadline` (the probe's own) ends it without a retry.
+ */
+export function retryingFetch(fetcher: typeof fetch, options: { deadline: AbortSignal; attemptMs: number; retryDelayMs: number }): typeof fetch {
+  return async (input, init) => {
+    const host = new URL(typeof input === 'string' || input instanceof URL ? input : input.url).host;
+    for (let attempt = 1; ; attempt++) {
+      const timeout = AbortSignal.timeout(options.attemptMs);
+      const signal = AbortSignal.any([options.deadline, timeout, ...(init?.signal ? [init.signal] : [])]);
+      let response: Response;
+      try {
+        response = await fetcher(input, { ...init, signal });
+      } catch (error) {
+        if (options.deadline.aborted || init?.signal?.aborted) throw error;
+        const cause = (error as { cause?: { code?: string } })?.cause?.code ?? (error instanceof Error ? error.message : String(error));
+        const reason = timeout.aborted ? `${host} didn't answer within ${seconds(options.attemptMs)}` : `can't reach ${host} (${cause})`;
+        if (attempt > 1) throw new ProbeUnavailable(`${reason}, twice`);
+        await wait(options.retryDelayMs, options.deadline);
+        continue;
+      }
+      if (attempt > 1 || (response.status !== 429 && response.status < 500)) return response;
+      await response.body?.cancel().catch(() => undefined);
+      await wait(options.retryDelayMs, options.deadline);
+    }
+  };
 }
 
 // ─── Cloudflare (GraphQL Analytics; the token needs Account Analytics: Read) ───
@@ -52,7 +99,7 @@ const R2_CLASS_B = new Set(['HeadBucket', 'HeadObject', 'GetObject', 'UsageSumma
 async function cloudflareQuery(input: { fetch: typeof fetch; token: string; accountId: string }, query: string,
   variables: Record<string, string>): Promise<any> {
   const body = await json(await input.fetch(CLOUDFLARE_GRAPHQL, {
-    method: 'POST', signal: AbortSignal.timeout(TIMEOUT_MS),
+    method: 'POST',
     headers: { authorization: `Bearer ${input.token}`, 'content-type': 'application/json' },
     body: JSON.stringify({ query, variables: { account: input.accountId, ...variables } }),
   }), 'Cloudflare');
@@ -123,7 +170,7 @@ export async function composioUsage(input: { fetch: typeof fetch; apiKey: string
     const url = new URL('/api/v3.1/connected_accounts', base);
     url.searchParams.set('limit', '100');
     if (cursor) url.searchParams.set('cursor', cursor);
-    const body = await json(await input.fetch(url, { headers: { 'x-api-key': input.apiKey }, signal: AbortSignal.timeout(TIMEOUT_MS) }), 'Composio');
+    const body = await json(await input.fetch(url, { headers: { 'x-api-key': input.apiKey } }), 'Composio');
     for (const item of body?.items ?? []) if (item?.status === 'ACTIVE' && !item?.is_disabled) active++;
     cursor = body?.next_cursor || undefined;
     if (!cursor) break;
@@ -139,8 +186,7 @@ export async function composioUsage(input: { fetch: typeof fetch; apiKey: string
 /** Credits spent of all bought (USD). The management key reads the account's. */
 export async function openRouterUsage(input: { fetch: typeof fetch; apiKey: string; base?: string }): Promise<ProbeResult> {
   const base = (input.base ?? 'https://openrouter.ai/api/v1').replace(/\/$/, '');
-  const body = await json(await input.fetch(`${base}/credits`, { headers: { authorization: `Bearer ${input.apiKey}` },
-    signal: AbortSignal.timeout(TIMEOUT_MS) }), 'OpenRouter');
+  const body = await json(await input.fetch(`${base}/credits`, { headers: { authorization: `Bearer ${input.apiKey}` } }), 'OpenRouter');
   const bought = Number(body?.data?.total_credits), spent = Number(body?.data?.total_usage);
   if (!Number.isFinite(bought) || !Number.isFinite(spent)) throw new Error('OpenRouter sent no credit balance');
   return { readings: { 'openrouter.credits': { used: spent, limit: bought, detail: `$${Math.max(0, bought - spent).toFixed(2)} left` } } };
@@ -157,7 +203,7 @@ export async function e2bUsage(input: { fetch: typeof fetch; apiKey: string; hou
     url.searchParams.set('state', 'running');
     url.searchParams.set('limit', '100');
     if (next) url.searchParams.set('nextToken', next);
-    const response = await input.fetch(url, { headers: { 'X-API-Key': input.apiKey }, signal: AbortSignal.timeout(TIMEOUT_MS) });
+    const response = await input.fetch(url, { headers: { 'X-API-Key': input.apiKey } });
     const body = await json(response, 'E2B');
     // E2B counts every running sandbox before paginating.
     const total = Number(response.headers.get('x-total-running') ?? Number.NaN);
@@ -183,7 +229,7 @@ const DAYTONA_PAGES = 50;
 export async function daytonaUsage(input: { fetch: typeof fetch; apiKey: string; apiUrl?: string }): Promise<ProbeResult> {
   const base = (input.apiUrl || 'https://app.daytona.io/api').replace(/\/+$/, '');
   const headers = { authorization: `Bearer ${input.apiKey}` };
-  const get = (path: string) => input.fetch(`${base}${path}`, { headers, signal: AbortSignal.timeout(TIMEOUT_MS) });
+  const get = (path: string) => input.fetch(`${base}${path}`, { headers });
   const key = await json(await get('/api-keys/current'), 'Daytona');
   const organizationId = typeof key?.organizationId === 'string' ? key.organizationId : undefined;
   if (!organizationId) throw new Error('Daytona did not say which organization the key belongs to');
@@ -250,7 +296,7 @@ export function managedStorageUsage(report: StorageReconciliation, names: Map<st
 export async function agentMailUsage(input: { fetch: typeof fetch; apiKey: string; received: number; base?: string }): Promise<ProbeResult> {
   const base = (input.base || 'https://api.agentmail.to/v0').replace(/\/+$/, '');
   const body = await json(await input.fetch(`${base}/inboxes?limit=1`,
-    { headers: { authorization: `Bearer ${input.apiKey}` }, signal: AbortSignal.timeout(TIMEOUT_MS) }), 'AgentMail');
+    { headers: { authorization: `Bearer ${input.apiKey}` } }), 'AgentMail');
   const count = Number(body?.count);
   if (!Number.isFinite(count)) throw new Error('AgentMail did not report its inboxes');
   return { readings: {
