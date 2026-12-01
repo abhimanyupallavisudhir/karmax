@@ -66,7 +66,8 @@ test('the form saves an Avatar only once its risk is acknowledged, and offers sa
   assert.match(app, /const avatar = avatarCommitted \? readAvatarSection\(\$\('#tf-body'\)\) : undefined;/);
   assert.match(app, /<button class="btn" id="tf-save-avatar" \$\{values\.avatar \? '' : 'hidden'\}>Save as Avatār without running<\/button>/);
   assert.match(app, /\$\('#tf-save-avatar'\)\?\.addEventListener\('click', \(\) => submitCommitted\(true\)\);/);
-  assert.match(app, /\$\('#tf-queue'\)\.addEventListener\('click', \(\) => submitCommitted\(false\)\);/);
+  // The primary button runs the task — except on the store Avatār's form, which only ever saves it.
+  assert.match(app, /\$\('#tf-queue'\)\.addEventListener\('click', \(\) => submitCommitted\(judgeForm\)\);/);
   assert.match(fn('confirmAvatar'), /Avatārs automatically grant their authorizations to their future forks\./);
   assert.match(fn('confirmAvatar'), /Don’t show this again/);
 });

@@ -1,5 +1,6 @@
 import { BRAND } from './brand.js';
 import type { EventTrigger, TaskTrigger } from './triggers.js';
+import { ALL_DUTIES, JUDGE_AVATAR, JUDGE_TEMPLATE_ID, judgeAvatarPrompt } from './judge.js';
 
 /**
  * The task store (wiki features/events-and-automations): ready-made tasks.
@@ -17,8 +18,11 @@ export interface StoreTask {
   task: { title: string; prompt: string; workflow?: string; params: Record<string, unknown>;
     /** The prompt on hosted installations, where some steps do not apply. */
     hostedPrompt?: string;
-    /** The authorization level its agent needs in the project (default: the project's). */
-    authorization?: { level: string } };
+    /** The authorization its agent needs (default: the project's): a level in
+     * the project, or across the organization (`scope: 'organization'`). */
+    authorization?: { level: string; scope?: 'organization' };
+    /** Vault credentials it is granted (`use-credential:*`: every one). */
+    credentialGrants?: string[] };
   /** What the project must have for it to do anything (default: what its triggers listen to). */
   needs?: StoreNeed[];
   /** A repeatable one's first run starts when it is installed, not at its first trigger. */
@@ -217,6 +221,17 @@ export const STORE_TASKS: readonly StoreTask[] = [
       params: { repeatable: true, confirm: AGENT_REVIEW, triggers: [{ kind: 'event', type: 'chat.mention', recurring: true }] },
     },
   },
+  {
+    // The project's Avatār (src/domain/judge.ts): saved, never run, it decides
+    // for the project. In the organization's CEO project it is the
+    // organization's: Super-administrator, organization scope (the API picks
+    // the level from the project).
+    id: JUDGE_TEMPLATE_ID,
+    name: 'Avatār — decides for you',
+    summary: 'An Avatār with the project’s full authority approves requests, answers agents’ questions and reviews their work, so nobody waits for a person.',
+    task: { title: 'Project Avatār', prompt: judgeAvatarPrompt('project'), authorization: { level: 'maintainer' }, credentialGrants: ['use-credential:*'],
+      params: { avatar: JUDGE_AVATAR, judge: ALL_DUTIES } },
+  },
 ];
 
 /** Whether choosing it installs a series rather than running a task. */
@@ -224,12 +239,20 @@ export function storeTaskRepeatable(template: Pick<StoreTask, 'task'>): boolean 
   return template.task.params.repeatable === true;
 }
 
+/** Whether choosing it saves an Avatār (never run) rather than a task that runs. */
+export function storeTaskIsAvatar(template: Pick<StoreTask, 'task'>): boolean {
+  return !!template.task.params.avatar;
+}
+
 /** Whether a task is one the project took from store task `template`: a
- *  repeatable one's armed series, an ordinary one's runs. A draft is not taken
- *  yet, and a series' runs belong to their series. */
+ *  repeatable one's armed series, an ordinary one's runs, an Avatār (saved
+ *  without running, so a draft). Another draft is not taken yet, and a series'
+ *  runs belong to their series. */
 export function takenFromStore(task: { params?: Record<string, unknown> }, template: Pick<StoreTask, 'id' | 'task'>): boolean {
   const params = task.params ?? {};
-  if (params.template !== template.id || params.runOf || params.draft) return false;
+  if (params.template !== template.id || params.runOf) return false;
+  if (storeTaskIsAvatar(template)) return !!params.avatar;
+  if (params.draft) return false;
   return !storeTaskRepeatable(template) || params.repeatable === true;
 }
 

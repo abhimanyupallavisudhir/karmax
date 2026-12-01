@@ -2475,7 +2475,8 @@ function agentAuthoritySummary(authority, projects = S.projects) {
   const parts = authorization ? [authorization.scope === 'projects' && !authorization.projectIds?.length
     ? `${authorizationSummary(authorization, projects).replace(/ · $/, '')} · its project` : authorizationSummary(authorization, projects)] : [];
   const credentials = (authority.credentialGrants || []).length;
-  if (credentials) parts.push(`${credentials} credential${credentials === 1 ? '' : 's'}`);
+  if ((authority.credentialGrants || []).includes('use-credential:*')) parts.push('every credential');
+  else if (credentials) parts.push(`${credentials} credential${credentials === 1 ? '' : 's'}`);
   const payments = authority.paymentPolicy;
   // Only what it holds: no cards is the default, not news.
   if (payments?.cardIds?.length) parts.push(`${payments.cardIds.length} card${payments.cardIds.length === 1 ? '' : 's'}`);
@@ -8047,10 +8048,23 @@ function storeInstalledRoute(item, projectId) {
   return item.installed.length === 1 ? taskUrl(item.installed[0], taskRecord(item.installed[0]) || { projectId })
     : listRoute(projectBase(projectId), `store:${item.id} is:series`);
 }
+// The project's Avatār (src/domain/judge.ts): one per project, saved rather than run.
+function storeItemIsAvatar(item) { return !!item?.task?.params?.avatar; }
+// Kept rather than run: what it installed is there to open.
+function storeItemKept(item) { return item.repeatable || storeItemIsAvatar(item); }
+function organizationCeoProjectId(organizationId = S.organizationId) {
+  return (S.projects || []).find((p) => p.organizationId === organizationId && p.coordinator)?.id || null;
+}
+// The project a store row is about: on the organization home, the
+// organization's Avatār is its CEO project's, and every other row's project is chosen.
+function storeItemProjectId(item) {
+  return S.tab === 'home' && storeItemIsAvatar(item) ? organizationCeoProjectId() || storeProjectId() : storeProjectId();
+}
 function storeActionHtml(item, projectId) {
   const need = storeNeed(item);
   const disabled = need ? ` disabled title="${esc(need[1])}"` : '';
-  if (item.repeatable && item.installed?.length) return `<a class="btn sm" data-spa href="${esc(storeInstalledRoute(item, projectId))}">Open</a>`;
+  if (storeItemKept(item) && item.installed?.length) return `<a class="btn sm" data-spa href="${esc(storeInstalledRoute(item, projectId))}">Open</a>`;
+  if (storeItemIsAvatar(item)) return `<button class="btn sm" data-store-run="${esc(item.id)}" data-store-project="${esc(projectId)}"${disabled}>Install</button>`;
   return item.repeatable
     ? `<button class="btn sm" data-store-run="${esc(item.id)}"${disabled}>Install</button>`
     : `<button class="btn sm primary" data-store-run="${esc(item.id)}"${disabled}>Run</button>`;
@@ -8063,15 +8077,19 @@ function storeTaskRoute(projectId, id) { return `${projectBase(projectId)}/store
 function storeAsksProject() {
   return S.tab === 'home' && (S.projects || []).filter((project) => project.organizationId === S.organizationId).length > 1;
 }
-function storeRowHtml(item) {
-  const home = storeAsksProject();
-  const projectId = storeProjectId();
-  const installed = !home && item.repeatable ? item.installed?.length || 0 : 0;
+function storeRowHtml(listed) {
+  const avatar = storeItemIsAvatar(listed);
+  const home = storeAsksProject() && !avatar;
+  const projectId = storeItemProjectId(listed);
+  const item = S.taskStore?.[projectId]?.find((candidate) => candidate.id === listed.id) || listed;
+  const installed = !home && storeItemKept(item) ? item.installed?.length || 0 : 0;
   const need = home ? null : storeNeed(item);
   const action = home ? `<button class="btn sm${item.repeatable ? '' : ' primary'}" data-store-choose="${esc(item.id)}" title="Choose a project">${item.repeatable ? 'Install…' : 'Run…'}</button>`
     : storeActionHtml(item, projectId);
-  const link = home ? `<a class="row-link" href="${esc(storeTaskRoute(projectId, item.id))}" data-store-choose="${esc(item.id)}" draggable="false" tabindex="-1" aria-hidden="true"></a>`
-    : `<a class="row-link" data-spa href="${esc(storeTaskRoute(projectId, item.id))}" draggable="false" tabindex="-1" aria-hidden="true"></a>`;
+  // The project's Avatār, once there, opens itself: there is only ever one.
+  const href = avatar && installed ? storeInstalledRoute(item, projectId) : storeTaskRoute(projectId, item.id);
+  const link = home ? `<a class="row-link" href="${esc(href)}" data-store-choose="${esc(item.id)}" draggable="false" tabindex="-1" aria-hidden="true"></a>`
+    : `<a class="row-link" data-spa href="${esc(href)}" draggable="false" tabindex="-1" aria-hidden="true"></a>`;
   return `<div class="task-row store-row has-row-link" data-store-task="${esc(item.id)}" tabindex="0" role="group" aria-label="${esc(item.name)}">
       <div class="task-main">
         <div class="task-title">${esc(item.name)} ${item.summary ? policyTip(item.summary) : ''}</div>
@@ -8100,6 +8118,8 @@ async function applyStoreTaskRoute(projectId, id, routeIsCurrent) {
     toast('Not in the Task store', true);
     return go(listRoute(projectBase(projectId), STORE_VIEW_QUERY), { replace: true });
   }
+  // A second install of the project's Avatār opens the one it has.
+  if (storeItemIsAvatar(item) && item.installed?.length) return go(storeInstalledRoute(item, projectId), { replace: true });
   const carried = carriedStoreForm?.projectId === projectId && carriedStoreForm.id === id ? carriedStoreForm.params : null;
   carriedStoreForm = null;
   openTaskForm(item.task.workflow || NEW_TASK_WORKFLOW, undefined, '',
@@ -8142,7 +8162,12 @@ function storeViewHtml() {
 // The Task store view is not a search of tasks: it loads the store (a promise
 // in place of the search). The default view loads it alongside, to recommend from.
 function taskStoreForQuery() {
-  if (isStoreQuery(S.search)) return loadTaskStore(storeProjectId(), { force: true });
+  if (isStoreQuery(S.search)) {
+    // On the organization home the Avatār row is the CEO project's.
+    const ceo = S.tab === 'home' ? organizationCeoProjectId() : null;
+    return Promise.all([loadTaskStore(storeProjectId(), { force: true }), ceo && ceo !== storeProjectId() ? loadTaskStore(ceo, { force: true }) : false])
+      .then((changed) => changed.some(Boolean));
+  }
   if (viewIdForQuery(S.search) === FOR_ME_VIEW && !storeRecsDismissed(storeProjectId()))
     Promise.all([loadTaskStore(storeProjectId()), loadPreferences()])
       .then((changed) => { if (changed.some(Boolean) && isTaskListTab() && !S.selected) bgRenderMain(); });
@@ -8170,7 +8195,8 @@ async function dismissStoreRecs(projectId) {
 function storeRecsHtml() {
   const projectId = storeProjectId();
   if (S.tab === 'inbox' || viewIdForQuery(S.search) !== FOR_ME_VIEW || !projectId || !S.preferences || storeRecsDismissed(projectId)) return '';
-  const items = (S.taskStore?.[projectId] || []).filter((item) => !item.installed?.length);
+  // An Avatār is at your own risk: there to take, never recommended.
+  const items = (S.taskStore?.[projectId] || []).filter((item) => !item.installed?.length && !storeItemIsAvatar(item));
   // Only what can run now: the rest wait in the store, and the one thing most of
   // them lack (a GitHub repository) is said once, not on every row.
   const ready = items.filter((item) => !item.missing?.length);
@@ -8194,7 +8220,10 @@ function wireTaskStore() {
   $('#store-recs-dismiss')?.addEventListener('click', () => dismissStoreRecs(projectId));
   main.querySelectorAll('[data-store-choose]').forEach((el) => el.addEventListener('click', plainClick(() => chooseStoreProject(el.dataset.storeChoose))));
   main.querySelectorAll('[data-store-run]').forEach((button) => button.addEventListener('click', async () => {
+    const projectId = button.dataset.storeProject || storeProjectId();
     const item = (S.taskStore?.[projectId] || []).find((candidate) => candidate.id === button.dataset.storeRun);
+    // Installing an Avatār says what it risks first, as making one does.
+    if (storeItemIsAvatar(item) && !(await confirmAvatar())) return;
     button.disabled = true;
     try {
       const task = await api(`/api/projects/${encodeURIComponent(projectId)}/task-store/${encodeURIComponent(button.dataset.storeRun)}`, { method: 'POST', body: '{}' });
@@ -8203,7 +8232,7 @@ function wireTaskStore() {
       // One that starts its first run when installed shows that run, as Run does.
       const run = item?.runOnInstall ? await newestRun(task.id) : null;
       if (run) { toast('Installed'); go(taskUrl(run.id, run)); }
-      else if (item?.repeatable) { toast('Installed'); renderMain(); }
+      else if (storeItemKept(item || {})) { toast('Installed'); renderMain(); }
       else go(taskUrl(task.id, task));
     } catch (e) {
       button.disabled = false;
@@ -10809,6 +10838,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   const templateEdit = opts?.templateEdit || null;
   const seed = draft ? null : templateEdit?.template || opts?.template || null;
   const store = draft ? null : opts?.store || null;
+  // The project's Avatār (src/domain/judge.ts): saved, never run, it says what it does.
+  const judgeForm = !!(values.avatar && values.judge);
   // Priority and tags: a task's own once it has an id; until then a
   // template's (its tags where this project has them), applied on create.
   const orgRec = draft
@@ -10889,6 +10920,11 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
         <span>Vault credentials</span><span class="tf-vault-count" id="tf-vault-count">Loading…</span></button></div>
       ${taskPaymentsHtml('tf-payments')}
     </div>`;
+  // The Avatār row; the project's Avatār's comes first, under its instructions:
+  // what it can and does is the point of it, and nothing else of it runs.
+  const avatarSectionTag = `<section class="tf-section tf-avatar">${avatarSectionHtml(values.avatar, judgeForm
+    ? { duties: values.judge, can: store?.can || judgeCanText({ ...selectedAuthorization, capabilities: draft?.params?._authorization?.capabilities }) }
+    : undefined)}</section>`;
   const agentSectionHtml = (f) => f === mainAgentField
     ? renderField(f, values[f.name], inherited[f.name], false, undefined, { authority: { html: mainAuthorityHtml, summary: authorizationSummary(selectedAuthorization, authorizationProjects) } })
     : renderField(f, values[f.name], inherited[f.name]);
@@ -10918,23 +10954,24 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
             ${templateEdit ? '' : '<div class="tf-ready" id="tf-ready" role="status" hidden></div>'}
             ${draft?.id && !templateEdit ? taskCreatorHtml({ taskId: draft.id, creator: recordCreator(draft) }) : ''}
             ${promptField ? renderField(promptField, values[promptField.name], inherited[promptField.name], true) : ''}
-            ${agentFields.map((f) => `<section class="tf-section tf-${esc(f.type)}">${agentSectionHtml(f)}${f === agentFields.find((a) => a.type === 'agent') && !templateEdit
+            ${judgeForm ? avatarSectionTag : ''}
+            ${(judgeForm ? [mainAgentField].filter(Boolean) : agentFields).map((f) => `<section class="tf-section tf-${esc(f.type)}">${agentSectionHtml(f)}${f === agentFields.find((a) => a.type === 'agent') && !templateEdit
               ? '<p class="tf-basic-model" id="tf-basic-model" hidden></p>' : ''}</section>`).join('')}
-            ${otherFields.length ? `<section class="tf-section tf-where">${renderFields(otherFields, values, inherited)}</section>` : ''}
+            ${otherFields.length && !judgeForm ? `<section class="tf-section tf-where">${renderFields(otherFields, values, inherited)}</section>` : ''}
             ${promptField ? '' : `<div class="form-row" data-row="__images">
               <div class="label-row"><label>Attachments</label></div>
               <div class="img-chips attachment-chips" id="tf-chips" style="display:none"></div>
               <div class="prompt-attach-row"><label class="attach-file-button" tabindex="0">Attach files<input id="tf-files" type="file" multiple hidden></label>${policyTip('Drop files into a field above, or choose up to 8 (25 MB each, 50 MB in all).')}</div>
             </div>`}
-            <section class="tf-section tf-triggers">${triggersSection(values, draft?.id)}</section>
-            ${templateEdit ? '' : `<section class="tf-section tf-avatar">${avatarSectionHtml(values.avatar)}</section>`}
-            ${coordinatorSelectable(fields) ? `<section class="tf-section tf-coordinator">${coordinatorSectionHtml(values.coordinator)}</section>` : ''}
+            ${judgeForm ? '' : `<section class="tf-section tf-triggers">${triggersSection(values, draft?.id)}</section>`}
+            ${templateEdit || judgeForm ? '' : avatarSectionTag}
+            ${coordinatorSelectable(fields) && !judgeForm ? `<section class="tf-section tf-coordinator">${coordinatorSectionHtml(values.coordinator)}</section>` : ''}
           </div>
           <aside class="tf-side">
             <div class="form-row" data-row="__org">
               ${orgEditorHtml(orgRec)}
             </div>
-            ${!draft && !templateEdit ? `<div class="form-row tf-inline" data-row="__attempts" title="Attempts created here are queued together. Attempts added later start as editable drafts.">
+            ${!draft && !templateEdit && !judgeForm ? `<div class="form-row tf-inline" data-row="__attempts" title="Attempts created here are queued together. Attempts added later start as editable drafts.">
               <label for="tf-attempt-count">Attempts</label>
               <input id="tf-attempt-count" type="number" min="1" max="8" value="1">
             </div>` : ''}
@@ -10953,9 +10990,10 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
         <div class="tf-foot-inner">
           ${templateEdit ? '<span class="tf-hint"></span>' : `<button class="btn ghost" id="tf-save-template" title="Save this form as a template, to start new tasks from" aria-label="Save as template">${ICON.template}<span class="tf-save-template-label">Save as template</span></button>
           <span class="tf-hint">${store ? storeFormHint(store) : ''}</span>
-          <button class="btn" id="tf-save-avatar" ${values.avatar ? '' : 'hidden'}>Save as Avatār without running</button>
-          <button class="btn" id="tf-draft">${editInPlace ? 'Return to draft' : 'Save draft'}</button>`}
-          <button class="btn primary" id="tf-queue">${templateEdit ? 'Save template' : editInPlace ? 'Save' : store?.repeatable && values.repeatable ? 'Install' : 'Run task'}<span class="kbd">${esc(fmtKeys(SEND_KEYS))}</span></button>
+          ${judgeForm ? '' : `<button class="btn" id="tf-save-avatar" ${values.avatar ? '' : 'hidden'}>Save as Avatār without running</button>
+          <button class="btn" id="tf-draft">${editInPlace ? 'Return to draft' : 'Save draft'}</button>`}`}
+          <button class="btn primary" id="tf-queue">${templateEdit ? 'Save template' : editInPlace ? 'Save' : judgeForm ? (store ? 'Install' : 'Save')
+            : store?.repeatable && values.repeatable ? 'Install' : 'Run task'}<span class="kbd">${esc(fmtKeys(SEND_KEYS))}</span></button>
         </div>
       </div>
     </div>`;
@@ -11049,7 +11087,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   // The other agents' Authorization rows start from the main agent's, live.
   const mainAuthority = () => ({
     authorization: readAuthorizationEditor($('#tf-authorization')),
-    credentialGrants: [...vaultGrantIds].map((id) => `use-credential:item:${id}`),
+    credentialGrants: [...vaultOtherGrants, ...[...vaultGrantIds].map((id) => `use-credential:item:${id}`)],
     credentialPolicies: vaultCredentialPolicies,
     paymentPolicy: readTaskPayments($('#tf-payments')) ?? values.paymentPolicy,
   });
@@ -11127,8 +11165,11 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   // sidebar stays one compact button; the full checkbox list lives in a modal.
   // Applying a selection dispatches a change event into the form's auto-save
   // listener; grants persist via createTask/PATCH authorization.
-  const vaultGrantIds = new Set((draft?.params?._authorization?.capabilities ?? seed?.credentialGrants ?? inheritedVault.credentialGrants ?? [])
+  const storedVaultGrants = draft?.params?._authorization?.capabilities ?? seed?.credentialGrants ?? store?.task?.credentialGrants ?? inheritedVault.credentialGrants ?? [];
+  const vaultGrantIds = new Set(storedVaultGrants
     .filter((c) => c.startsWith('use-credential:item:')).map((c) => c.slice('use-credential:item:'.length)));
+  // The project's Avatār's "every credential", which the picker does not list, stays as it is.
+  const vaultOtherGrants = judgeForm ? storedVaultGrants.filter((c) => c === 'use-credential:*') : [];
   let vaultCredentialPolicies = JSON.parse(JSON.stringify(draft?.params?._authorization?.credentialPolicies ?? seed?.credentialPolicies ?? inheritedVault.credentialPolicies ?? {}));
   let refreshVaultCount = () => {};
   // A fork's "Re-authorize previous grants?" writes into these same controls.
@@ -11160,7 +11201,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     catch { button.closest('[data-row="__vault"]')?.remove(); return; }
     const refreshCount = () => {
       const selected = items.filter((i) => vaultGrantIds.has(i.id)).length;
-      count.textContent = `${selected} selected`;
+      count.textContent = vaultOtherGrants.includes('use-credential:*') ? 'All' : `${selected} selected`;
     };
     refreshVaultCount = refreshCount;
     refreshCount();
@@ -11190,8 +11231,9 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   const hasPolicy = () => !!(taskCredPolicy.order?.length || taskCredPolicy.on?.length || taskCredPolicy.off?.length);
   // Prompt attachments ride inside `params` (references only), so they flow
   // through auto-save, draft, and queue the same way the prompt text does.
-  // An Avatar the user has acknowledged (confirmAvatar) or that already was one.
-  let avatarCommitted = !!values.avatar;
+  // An Avatar the user has acknowledged (confirmAvatar) or that already was one
+  // (a store entry's is not one yet: installing it says what it risks).
+  let avatarCommitted = !!values.avatar && !store;
   const formState = () => {
     const body = collectForm($('#tf-body'), fields);
     const paymentPolicy = readTaskPayments($('#tf-payments')) ?? values.paymentPolicy;
@@ -11209,6 +11251,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     // An Avatar only once its risk was acknowledged: auto-save never makes one.
     const avatar = avatarCommitted ? readAvatarSection($('#tf-body')) : undefined;
     if (avatar) body.avatar = avatar;
+    // What the project's Avatār does; no longer an Avatār, it decides nothing.
+    if (judgeForm) body.judge = avatar ? readJudgeSection($('#tf-body')) : false;
     const coordinator = readCoordinatorSection($('#tf-body'));
     if (coordinator) body.coordinator = coordinator;
     // Where it came from in the Task store, which counts what the project took.
@@ -11222,7 +11266,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       body, notes: $('#tf-notes')?.value ?? '',
       authorization: readAuthorizationEditor($('#tf-authorization')),
       // Per-task vault item grants (wiki plans/PLAN-passwords §6) — the credential picker.
-      credentialGrants: inheritedVault.error ? undefined : [...vaultGrantIds].map((id) => `use-credential:item:${id}`),
+      credentialGrants: inheritedVault.error ? undefined : [...vaultOtherGrants, ...[...vaultGrantIds].map((id) => `use-credential:item:${id}`)],
       credentialPolicies: inheritedVault.error ? undefined : vaultCredentialPolicies,
     };
   };
@@ -11529,7 +11573,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     const previousDisabled = ownsFeedback ? submitButtons.map((button) => button.disabled) : [];
     if (ownsFeedback) {
       submitInFlight = true;
-      activeFeedback = beginActionFeedback(draftMode ? $('#tf-draft') : $('#tf-queue'));
+      activeFeedback = beginActionFeedback(draftMode && !judgeForm ? $('#tf-draft') : $('#tf-queue'));
       submitButtons.forEach((button) => { button.disabled = true; });
       paintSaveState($('#tf-savestate'), 'saving', draftMode
         ? 'Saving draft…'
@@ -11550,14 +11594,17 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       let primaryId = draftId || draft?.id || null;
       let createdWithAttempts = false;
       let knownDraftAttemptIds = [];
+      // Installing the project's Avatār is a grant like running a task: one its
+      // installer cannot make asks whom to ask (below), never saves it quietly weaker.
+      const lenient = draftMode && !judgeForm;
       const authorizationOptions = {
-        ...(draftMode ? { allowAttenuation: true } : {}),
+        ...(lenient ? { allowAttenuation: true } : {}),
         ...(accepted.includes('do') ? { acceptAttenuation: true } : {}),
       };
       // Agents other than the main one carry their authority in their specs.
       const agentAccepted = accepted.filter((key) => key !== 'do');
       const paramsOptions = { ...(draftMode ? { allowAttenuation: true } : {}), ...(agentAccepted.length ? { acceptAttenuation: agentAccepted } : {}) };
-      const createOptions = { ...(draftMode ? { allowAttenuation: true } : {}), ...(accepted.length ? { acceptAttenuation: accepted } : {}) };
+      const createOptions = { ...(lenient ? { allowAttenuation: true } : {}), ...(accepted.length ? { acceptAttenuation: accepted } : {}) };
       if (editInPlace) {
         // A waiting (armed) task or a repeatable series edits in place (incl. its
         // triggers) — it has no running workflow to queue. "Save" re-arms / keeps
@@ -11644,7 +11691,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       // A store task's form leaves its route: for the task it started, else
       // (installed, or kept as a draft) for the store it came from.
       if (store && S.storeOpen === store.id) {
-        toast(draftMode ? 'Draft saved' : st.body.repeatable ? 'Installed' : 'Task started');
+        toast(judgeForm ? 'Installed' : draftMode ? 'Draft saved' : st.body.repeatable ? 'Installed' : 'Task started');
         await refreshTasks();
         if (!draftMode && !st.body.repeatable && primaryId) go(taskUrl(primaryId), { replace: true });
         else closeStoreTask();
@@ -11668,7 +11715,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
         succeeded = true;
         return true;
       }
-      if (!draftMode && isAuthorizationGrantGap(e)) {
+      if ((!draftMode || judgeForm) && isAuthorizationGrantGap(e)) {
         try {
           // The refusal names the agent whose authority exceeds the user's (`do`,
           // or absent, is the main agent): ask about exactly that one.
@@ -11678,7 +11725,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
             participant ? agentParticipantLabel(participant) : 'task agent', credentialGrants);
           if (!decision) return false;
           if (decision.action === 'limit') {
-            succeeded = await submit(false, [...new Set([...accepted, participant || 'do'])], activeFeedback);
+            succeeded = await submit(draftMode, [...new Set([...accepted, participant || 'do'])], activeFeedback);
             return succeeded;
           }
           let targetId = draftId || draft?.id;
@@ -11699,14 +11746,15 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
               await api(`/api/tasks/${targetId}/attempts`, { method: 'POST', body: '{}' });
           }
           await api(`/api/authorization-requests?projectId=${encodeURIComponent(projectId)}`, { method: 'POST', body: JSON.stringify({
-            projectId, target: { kind: 'task', taskId: targetId, queueAfterApproval: true, ...(participant ? { participant } : {}) },
+            // The project's Avatār is never run: approving it is what makes it decide.
+            projectId, target: { kind: 'task', taskId: targetId, queueAfterApproval: !judgeForm, ...(participant ? { participant } : {}) },
             authorization: participant ? e.authorization || st.authorization : st.authorization,
             ...(credentialGrants.length ? { credentialGrants } : {}), audience: decision.audience, reason: decision.reason,
           }) });
           releaseFormKeys();
           root.innerHTML = '';
           leavePage(false);
-          toast('Waiting for approval — it starts once approved');
+          toast(judgeForm ? 'Waiting for approval — it decides once approved' : 'Waiting for approval — it starts once approved');
           refreshTasks();
           succeeded = true;
           return true;
@@ -11756,7 +11804,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   wireRolePrompt(root, projectId, draft);
   wireDraftPending(root, draft);
   $('#tf-draft')?.addEventListener('click', () => submitCommitted(true));
-  $('#tf-queue').addEventListener('click', () => submitCommitted(false));
+  // The project's Avatār's one button saves it (it never runs).
+  $('#tf-queue').addEventListener('click', () => submitCommitted(judgeForm));
   // A repeatable store task installs; unticked, it runs once.
   if (store?.repeatable) $('#trig-repeatable')?.addEventListener('change', (event) => {
     $('#tf-queue').firstChild.textContent = event.target.checked ? 'Install' : 'Run task';
@@ -11786,7 +11835,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     if (!action) return;
     e.preventDefault();
     e.stopPropagation();
-    if (action === 'submit') submitCommitted(false);
+    if (action === 'submit') submitCommitted(judgeForm);
     else closeForm();
   };
   document.addEventListener('keydown', taskFormKeydown, { capture: true, signal: formKeyController.signal });
@@ -21792,9 +21841,37 @@ const AVATAR_DISCLAIMER = 'Forks of an Avatār act with its authorization — it
 // The roles a fork of an Avatār may play (`params.avatar.roles`; none listed: all).
 const AVATAR_ROLE_CHOICES = [['do', 'Agent'], ['responder', 'Responder'], ['confirm', 'Reviewer'], ['agent', 'Called in']];
 
+// The project's Avatār (src/domain/judge.ts): what it does, each a switch.
+const JUDGE_DUTY_CHOICES = [
+  ['approves', 'Approves requests', 'Requests for permissions, vault credentials and app accounts that it can grant go to it instead of to people.'],
+  ['answers', 'Answers questions', 'Agents’ questions in this project go to it, as the project’s Responder.'],
+  ['reviews', 'Reviews work', 'It reviews the project’s work before it lands, as the project’s Reviewer.'],
+];
+// What it can do, in plain words: its level, where, and its vault.
+function judgeCanText(authorization) {
+  if (!authorization?.level) return '';
+  const level = authorizationLevels().find((candidate) => candidate.id === authorization.level)?.name || authorization.level;
+  const where = authorization.scope === 'organization' || authorization.scope === 'global' ? 'this organization' : 'this project';
+  const vault = (authorization.capabilities || []).includes('use-credential:*') ? ', with every vault credential' : '';
+  return `Everything a ${level} can do in ${where}${vault}`;
+}
+function judgeSectionHtml(judge) {
+  return `<div class="tf-judge">
+      ${judge.can ? `<span class="tb-label">Can</span><span class="tf-judge-can">${esc(judge.can)}</span>` : ''}
+      <span class="tb-label">Does</span><span class="tf-judge-duties">${JUDGE_DUTY_CHOICES.map(([duty, label, tip]) =>
+        `<label><input type="checkbox" value="${duty}" ${judge.duties?.[duty] ? 'checked' : ''}> ${label}${policyTip(tip)}</label>`).join('')}</span>
+    </div>`;
+}
+function readJudgeSection(root) {
+  const box = root?.querySelector('.tf-judge-duties');
+  if (!box) return undefined;
+  return Object.fromEntries(JUDGE_DUTY_CHOICES.map(([duty]) => [duty, !!box.querySelector(`input[value="${duty}"]`)?.checked]));
+}
+
 // The task form's Avatar row, at its bottom like Repeatable: the setting
-// (`params.avatar`), who may call it, and whether its forks may be Avatars.
-function avatarSectionHtml(value) {
+// (`params.avatar`), who may call it, and whether its forks may be Avatars;
+// for the project's Avatār (`judge`), what it can and does.
+function avatarSectionHtml(value, judge) {
   const setting = value && typeof value === 'object' ? value : null;
   const callers = (setting?.callableBy?.length ? setting.callableBy : ['@project']).join(', ');
   return `<div class="form-row" data-row="__avatar">
@@ -21808,6 +21885,7 @@ function avatarSectionHtml(value) {
         `<label><input type="checkbox" value="${role}" ${!setting?.roles?.length || setting.roles.includes(role) ? 'checked' : ''}> ${label}</label>`).join('')}</span>
       <label class="tf-avatar-forks"><input type="checkbox" id="tf-avatar-forks" ${setting?.forksMayBeAvatars ? 'checked' : ''}> Forks can be Avatārs
         ${policyTip('A fork acting with this task’s authorization may itself be marked Avatār, handing that authorization on to whoever may call it.')}</label>
+      ${judge ? judgeSectionHtml(judge) : ''}
     </div>
   </div>`;
 }

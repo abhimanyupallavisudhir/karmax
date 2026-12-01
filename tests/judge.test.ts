@@ -1,0 +1,244 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Store } from '../src/store/db.js';
+import { AuthorizationService, organizationScope, projectScope } from '../src/platform/authorization.js';
+import { KarmaxApi } from '../src/platform/api.js';
+import { TokenAuthority } from '../src/platform/tokens.js';
+import { WorldRegistry } from '../src/world/registry.js';
+import { avatarForRole } from '../src/platform/avatars.js';
+import { JUDGE_KEY, JUDGE_TEMPLATE_ID } from '../src/domain/judge.js';
+import { VaultItems } from '../src/autonomy/vault-items.js';
+
+/**
+ * The project's Avatār from the Task store (wiki features/avatars § The judge):
+ * one per project, saved and never run; it approves requests, answers the
+ * project's questions and reviews its work, each a switch, and taking it away
+ * — a switch off, or deleting it — puts the project's routes back exactly.
+ */
+const dirs: string[] = [];
+afterEach(() => { for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
+
+async function fixture() {
+  const contentDir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-judge-'));
+  dirs.push(contentDir);
+  const store = await Store.create(':memory:');
+  await store.claimPersonalOrganization('owner');
+  for (const userId of ['dev', 'lead']) await store.setOrganizationMembership('org_personal', userId, 'member');
+  const project = await store.createProject('Shop');
+  for (const userId of ['dev', 'lead']) await store.setProjectMembership(project.id, { kind: 'user', userId }, 'member');
+  const authorization = await AuthorizationService.create(store);
+  await authorization.grant('system:test', { principalId: 'user:owner', scopeKey: organizationScope('org_personal'), profileId: 'superadmin' });
+  await authorization.grant('system:test', { principalId: 'user:dev', scopeKey: projectScope(project.id), profileId: 'developer' });
+  // A Project maintainer, but without the vault: can't grant `use-credential:*` by themself.
+  await authorization.grant('system:test', { principalId: 'user:lead', scopeKey: projectScope(project.id), profileId: 'maintainer' });
+  const tokens = new TokenAuthority(store);
+  const tokenFor = async (userId: string, projectId: string | null = project.id) => (await tokens.mintPrincipal(
+    `user:${userId}`, await authorization.capabilities(`user:${userId}`, projectId ?? undefined, 'org_personal'),
+    projectId ?? undefined, undefined, 'org_personal',
+  )).token;
+  const client = { workflow: {
+    getHandle: (id: string) => ({ executeUpdate: async () => ({}), signal: async () => undefined, terminate: async () => undefined,
+      cancel: async () => undefined, describe: async () => ({ status: { name: 'TERMINATED' } }), result: async () => undefined,
+      query: async () => (await store.getTask(id))?.lastView ?? [] }),
+    start: async () => ({}),
+  } } as any;
+  const api = new KarmaxApi({ store, client, taskQueue: 'test', tokens, authorization, contentDir, worlds: new WorldRegistry() });
+  return { store, project, authorization, tokens, tokenFor, api, owner: await tokenFor('owner', null) };
+}
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+async function agentToken(f: Fixture, taskId: string, userId: string) {
+  const caps = await f.authorization.capabilities(`user:${userId}`, f.project.id, 'org_personal');
+  return (await f.tokens.mint({ taskId, profileId: 'do', role: 'do', principal: `user:${userId}`, projectId: f.project.id,
+    organizationId: 'org_personal', ceiling: caps, grantorCaps: caps })).token;
+}
+
+const entry = async (f: Fixture, projectId = f.project.id) =>
+  (await f.api.listTaskStore(f.owner, projectId)).find((item) => item.id === JUDGE_TEMPLATE_ID)!;
+const common = async (f: Fixture, projectId = f.project.id) => (await f.store.getSettings(projectId, '__common__')) ?? {};
+const fork = (taskId: string) => ({ resumeFrom: { taskId, role: 'do' } });
+
+/** Where a developer's task's permission request goes. */
+async function permissionAudience(f: Fixture) {
+  const task = await f.api.createTask(await f.tokenFor('dev'), { projectId: f.project.id, prompt: 'Merge the release', draft: true });
+  await f.store.saveView(task.id, { taskId: task.id, title: task.title, workflow: task.workflow, stage: 'do', status: 'active',
+    messages: [], actions: [], state: {} } as any);
+  const asked = await f.api.requestPermission(await agentToken(f, task.id, 'dev'), { capabilities: ['review:approve'], reason: 'Approve my release' });
+  return asked.audience;
+}
+
+describe('the Avatār from the Task store', () => {
+  it('installs in a plain project: it approves requests, answers questions and reviews work, and a second install opens it', async () => {
+    const f = await fixture();
+    const offered = await entry(f);
+    expect(offered).toMatchObject({ name: 'Avatār — decides for you', repeatable: false, installed: [],
+      can: 'Everything a Project maintainer can do in this project, with every vault credential',
+      task: { title: 'Project Avatār', authorization: { level: 'maintainer' }, credentialGrants: ['use-credential:*'],
+        params: { avatar: { callableBy: ['@project'], roles: ['responder', 'confirm'] }, judge: { approves: true, answers: true, reviews: true } } } });
+    await f.store.setSettings(f.project.id, '__common__', { responder: { kind: 'human', audience: ['@maintainers'] }, otherAttempts: 'keep' });
+
+    const avatar = await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID);
+    const stored = (await f.store.getTask(avatar.id))!;
+    expect(stored).toMatchObject({ title: 'Project Avatār', params: { draft: true, template: JUDGE_TEMPLATE_ID,
+      judge: { approves: true, answers: true, reviews: true }, avatar: { callableBy: ['@project'], roles: ['responder', 'confirm'] } } });
+    expect(stored.params._authorization).toMatchObject({ level: 'maintainer', scope: 'projects', projectIds: [f.project.id] });
+    expect((stored.params._authorization as any).capabilities).toContain('use-credential:*');
+    expect(String(stored.params.prompt)).toMatch(/Judge every request on its merits/);
+
+    // Questions and reviews: the project's Task defaults fork it.
+    const routes = await common(f);
+    expect(routes).toMatchObject({ otherAttempts: 'keep', responder: { kind: 'agent', ...fork(avatar.id), prompt: expect.stringMatching(/You answer for the people of this project/) },
+      confirm: { layers: [{ kind: 'agent', ...fork(avatar.id), prompt: expect.stringMatching(/review this project's work/) }] } });
+    const task = await f.api.createTask(await f.tokenFor('dev'), { projectId: f.project.id, prompt: 'Ship it', draft: true });
+    const agents = { responder: routes.responder as any, confirm: (routes.confirm as any).layers[0] };
+    for (const role of ['responder', 'confirm'])
+      expect((await avatarForRole(f.store, { taskId: task.id, projectId: f.project.id, agents }, role))?.id).toBe(avatar.id);
+    // Requests: a developer's permission request goes to it, not to people.
+    expect(await permissionAudience(f)).toEqual([`avatar:${avatar.id}`]);
+
+    // Installed, once: installing again opens it; nothing makes a second.
+    expect((await entry(f)).installed).toEqual([avatar.id]);
+    expect((await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID)).id).toBe(avatar.id);
+    await expect(f.api.createTask(f.owner, { projectId: f.project.id, draft: true, prompt: 'Another judge',
+      params: { avatar: { callableBy: ['@project'] }, judge: true } })).rejects.toMatchObject({ status: 409, taskId: avatar.id });
+    // It is never run: its forks are what work.
+    await expect(f.api.queueTask(f.owner, avatar.id)).rejects.toThrow(/never run/);
+  });
+
+  it('does only what its switches say, and switching one off — or deleting it — puts the route back exactly', async () => {
+    const f = await fixture();
+    const before = { responder: { kind: 'human', audience: ['@maintainers'] }, confirm: { layers: [{ kind: 'human', audience: ['@creator'] }] }, otherAttempts: 'keep' };
+    await f.store.setSettings(f.project.id, '__common__', before);
+    const avatar = await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID,
+      { params: { judge: { approves: false, answers: true, reviews: false } } });
+    expect((await common(f)).responder).toMatchObject(fork(avatar.id));
+    expect((await common(f)).confirm).toEqual(before.confirm);
+    // Not approving: requests go to people as before.
+    expect(await permissionAudience(f)).not.toContain(`avatar:${avatar.id}`);
+
+    const toggle = (judge: Record<string, boolean>) => f.api.updateArmedParams(f.owner, avatar.id, { judge }, { keepArmed: false });
+    await toggle({ approves: true, answers: true, reviews: true });
+    expect((await common(f)).confirm).toEqual({ layers: [expect.objectContaining(fork(avatar.id))] });
+    expect(await permissionAudience(f)).toEqual([`avatar:${avatar.id}`]);
+    await toggle({ approves: true, answers: false, reviews: true });
+    expect((await common(f)).responder).toEqual(before.responder);
+    // A full-form save that does not mention it changes nothing it does.
+    const { judge: _judge, ...form } = (await f.store.getTask(avatar.id))!.params;
+    await f.api.updateArmedParams(f.owner, avatar.id, { ...form, prompt: 'Be strict.' }, { replace: true, keepArmed: false });
+    expect((await f.store.getTask(avatar.id))!.params.judge).toEqual({ approves: true, answers: false, reviews: true });
+
+    // Deleting it: everything as it was before it came.
+    await f.api.deleteTask(f.owner, avatar.id);
+    expect(await common(f)).toEqual(before);
+    expect(await f.store.kvGet(JUDGE_KEY(f.project.id))).toBeUndefined();
+    expect((await entry(f)).installed).toEqual([]);
+    expect(await permissionAudience(f)).not.toContain(`avatar:${avatar.id}`);
+  });
+
+  it('a route someone changed since stays theirs; a route that was unset is unset again', async () => {
+    const f = await fixture();
+    const avatar = await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID);
+    const ours = { kind: 'human', audience: ['@creator'] };
+    await f.store.setSettings(f.project.id, '__common__', { ...(await common(f)), responder: ours });
+    await f.api.deleteTask(f.owner, avatar.id);
+    expect(await common(f)).toEqual({ responder: ours });
+  });
+
+  it('is installed only by someone who holds what it grants and may set the project’s routes; anyone else asks, and approval makes it decide', async () => {
+    const f = await fixture();
+    for (const who of ['dev', 'lead']) {
+      await expect(f.api.runStoreTask(await f.tokenFor(who), f.project.id, JUDGE_TEMPLATE_ID))
+        .rejects.toMatchObject({ code: 'authorization_grant_denied' });
+    }
+    expect(await f.store.listAvatars(f.project.id)).toEqual([]);
+    expect(await common(f)).toEqual({});
+
+    // The store form's "ask whom to ask": saved, holding only what they could
+    // give, deciding nothing until someone who holds it approves.
+    const dev = await f.tokenFor('dev');
+    const pending = await f.api.runStoreTask(dev, f.project.id, JUDGE_TEMPLATE_ID, { allowAttenuation: true });
+    expect((await entry(f)).installed).toEqual([pending.id]);
+    expect(await common(f)).toEqual({});
+    expect(await permissionAudience(f)).not.toContain(`avatar:${pending.id}`);
+    // Saving it again changes nothing: it still decides nothing.
+    await f.api.updateArmedParams(dev, pending.id, { judge: { approves: true, answers: true, reviews: true } }, { keepArmed: false });
+    expect(await common(f)).toEqual({});
+    // As the refusal says to (`queueAfterApproval`, for any task): approving it grants it, and never runs it.
+    const request = await f.api.requestAuthorization(dev, { projectId: f.project.id, target: { kind: 'task', taskId: pending.id, queueAfterApproval: true },
+      authorization: { level: 'maintainer', scope: 'projects', projectIds: [f.project.id] }, credentialGrants: ['use-credential:*'],
+      audience: ['user:owner'], reason: 'Let it decide for us' });
+    const approved = await f.api.resolveAuthorizationRequest(f.owner, { organizationId: 'org_personal', requestId: request.id, action: 'approve' });
+    expect(approved.queued).toBeFalsy();
+    const avatar = (await f.store.getTask(pending.id))!;
+    expect(avatar.params.draft).toBe(true);
+    expect((avatar.params._authorization as any)).toMatchObject({ principal: 'user:owner', level: 'maintainer' });
+    expect((await common(f)).responder).toMatchObject(fork(pending.id));
+    expect(await permissionAudience(f)).toEqual([`avatar:${pending.id}`]);
+    // Now that it decides, what it does is for whoever may set the routes.
+    await expect(f.api.updateArmedParams(dev, pending.id, { judge: { approves: false, answers: true, reviews: true } }, { keepArmed: false }))
+      .rejects.toThrow(/project:settings:write/);
+  });
+
+  it('on the organization’s CEO project it is the organization’s: Super-administrator across the organization', async () => {
+    const f = await fixture();
+    const { project: ceo } = await f.store.ensureOrganizationCoordinatorProject('org_personal');
+    expect(await entry(f, ceo.id)).toMatchObject({ installed: [], can: 'Everything a Super-administrator can do in this organization, with every vault credential',
+      task: { title: 'Organization Avatār', authorization: { level: 'superadmin', scope: 'organization' } } });
+    await expect(f.api.runStoreTask(await f.tokenFor('lead', ceo.id), ceo.id, JUDGE_TEMPLATE_ID)).rejects.toThrow();
+    const avatar = await f.api.runStoreTask(f.owner, ceo.id, JUDGE_TEMPLATE_ID);
+    const stored = (await f.store.getTask(avatar.id))!;
+    expect(stored.params._authorization).toMatchObject({ level: 'superadmin', scope: 'organization' });
+    expect(String(stored.params.prompt)).toMatch(/this organization/);
+    expect((await common(f, ceo.id)).responder).toMatchObject({ ...fork(avatar.id), prompt: expect.stringMatching(/people of this organization/) });
+    // An organization's Avatār decides vault requests for every item.
+    const vault = new VaultItems(f.store, undefined, undefined, 'org_personal');
+    const item = await vault.save({ type: 'note', label: 'Stripe', domains: ['stripe.com'], policy: { use: 'ask', reveal: 'never' } });
+    const task = await f.api.createTask(f.owner, { projectId: ceo.id, prompt: 'Refund', draft: true });
+    await f.api.routeCredentialRequest(f.owner, { id: 'vreq_1', taskId: task.id, itemId: item.id, mode: 'use', status: 'pending', createdAt: Date.now() });
+    expect((await f.store.listTasks(ceo.id)).some((t) => t.title.endsWith('decide credential request'))).toBe(true);
+    // The other projects are their own: nothing changed there.
+    expect((await entry(f)).installed).toEqual([]);
+  });
+});
+
+describe('autonomy installs the same Avatār', () => {
+  it('an autonomous project shows it installed and behaves as before, also one set up before the store', async () => {
+    const f = await fixture();
+    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id);
+    expect((await entry(f)).installed).toEqual([autonomy.avatarTaskId]);
+    expect((await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID)).id).toBe(autonomy.avatarTaskId);
+    const routes = await common(f);
+    expect(routes.responder).toMatchObject({ ...fork(autonomy.avatarTaskId), prompt: expect.stringMatching(/No human works on this project/) });
+
+    // One made before the store: no record, no `judge` — still the judge, doing everything.
+    await f.store.kvDelete(JUDGE_KEY(f.project.id));
+    const { judge: _j, template: _t, ...legacy } = (await f.store.getTask(autonomy.avatarTaskId))!.params;
+    await f.store.updateTaskParams(autonomy.avatarTaskId, legacy);
+    expect((await entry(f)).installed).toEqual([autonomy.avatarTaskId]);
+    expect(await permissionAudience(f)).toEqual([`avatar:${autonomy.avatarTaskId}`]);
+    // Its form, saved without the switches, keeps it so.
+    const { draft: _d, ...form } = legacy;
+    await f.api.updateArmedParams(f.owner, autonomy.avatarTaskId, form, { replace: true, keepArmed: false });
+    expect(await common(f)).toEqual(routes);
+    expect(await permissionAudience(f)).toEqual([`avatar:${autonomy.avatarTaskId}`]);
+    // Switching answers off puts the project's own default (none) back.
+    await f.api.updateArmedParams(f.owner, autonomy.avatarTaskId, { judge: { approves: true, answers: false, reviews: true } }, { keepArmed: false });
+    expect((await common(f)).responder).toBeUndefined();
+    expect((await common(f)).confirm).toEqual(routes.confirm);
+  });
+
+  it('a project that took it from the store first keeps that one, doing everything, in autonomous words', async () => {
+    const f = await fixture();
+    const avatar = await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID, { params: { judge: { approves: false, answers: true, reviews: false } } });
+    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id);
+    expect(autonomy.avatarTaskId).toBe(avatar.id);
+    expect(await f.store.listAvatars(f.project.id)).toHaveLength(1);
+    const stored = (await f.store.getTask(avatar.id))!;
+    expect(stored.params.judge).toEqual({ approves: true, answers: true, reviews: true });
+    expect(String(stored.params.prompt)).toMatch(/judge of this autonomous project/);
+    expect((await common(f)).responder).toMatchObject({ prompt: expect.stringMatching(/No human works on this project/) });
+    expect((await common(f)).confirm).toMatchObject({ layers: [{ prompt: expect.stringMatching(/No human reviews this project/) }] });
+  });
+});

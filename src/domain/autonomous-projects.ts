@@ -35,10 +35,6 @@ export interface AutonomyBudget { scope: 'project' | 'organization'; amount: num
 /** $50, until a person changes it. */
 export const AUTONOMY_DEFAULT_BUDGET = { amount: 5000, currency: 'usd' } as const;
 
-/** The Avatār judges: it answers and reviews for anyone's task, and is never an
- * agent someone directs (a main agent, an agent called in with @). */
-export const AUTONOMY_AVATAR_ROLES = ['responder', 'confirm'] as const;
-
 export const AUTONOMY_KEY = (projectId: string) => `autonomy:project:${projectId}`;
 
 /** The wiki page every task of an autonomous project (or organization) inlines. */
