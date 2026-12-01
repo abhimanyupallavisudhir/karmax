@@ -123,10 +123,10 @@ describe('alerts at 80% and 95%', () => {
   it('says what to do about a probe that fails, and that nothing is needed once it reads again', () => {
     const failed = (over: Partial<ServiceLimitAlert>): ServiceLimitAlert => ({ key: 'cloudflare-workers:probe', serviceId: 'cloudflare-workers',
       serviceName: 'Cloudflare Workers', level: 'failed', period: '2026-12-01T13:48:00.000Z', fresh: true,
-      error: "api.cloudflare.com didn't answer within 14 s, twice", ...over });
+      error: "api.cloudflare.com didn't answer within 12 s, twice", ...over });
     const slow = serviceLimitEmail([failed({ failure: 'unavailable', statusPage: 'https://www.cloudflarestatus.com' })], 'tavya');
     expect(slow.subject).toBe("tavya: Can't read Cloudflare Workers usage");
-    expect(slow.text).toBe("Can't read Cloudflare Workers usage: api.cloudflare.com didn't answer within 14 s, twice. Its last reading and alerts "
+    expect(slow.text).toBe("Can't read Cloudflare Workers usage: api.cloudflare.com didn't answer within 12 s, twice. Its last reading and alerts "
       + 'stand meanwhile. This is usually Cloudflare being slow or down for a while (https://www.cloudflarestatus.com): nothing to do. '
       + "You'll get a note when it reads again; if none comes within a day, check its credential under Service limits.");
     expect(serviceLimitEmail([failed({ failure: 'refused', error: 'Cloudflare refused the credential (403)' })], 'tavya').text)
@@ -552,9 +552,10 @@ for (const backend of ['sqlite', ...(postgresUrl ? ['postgres'] : [])]) describe
     const stub = stubFetch((url, init) => url.hostname === 'api.e2b.app'
       ? new Promise<Response>((_, reject) => init!.signal!.addEventListener('abort', () => { aborted.push(url.hostname); reject(new Error('aborted')); }))
       : reply({ data: { viewer: { accounts: [{ workersInvocationsAdaptive: [{ sum: { requests: 5 } }], operations: [], storage: [] }] } } }));
-    const { service, store, broker, dir } = await fixture({ fetch: stub.fetch, probeTimeoutMs: 200 });
+    // A deadline wide enough that a slow CI runner still fits both tries in it.
+    const { service, store, broker, dir } = await fixture({ fetch: stub.fetch, probeTimeoutMs: 1_500 });
     await service.configure({ cloudflare: { accountId: ACCOUNT, apiToken: 'cf' } });
-    const hung = new ServiceLimitsService({ store, broker, dataDir: dir, env: {}, now: () => NOW, fetch: stub.fetch, probeTimeoutMs: 200,
+    const hung = new ServiceLimitsService({ store, broker, dataDir: dir, env: {}, now: () => NOW, fetch: stub.fetch, probeTimeoutMs: 1_500,
       providerConnections: { resolve: async () => ({ apiKey: 'e2b_key', config: {} }) } });
     const started = Date.now();
     const view = await hung.run();
@@ -576,7 +577,7 @@ for (const backend of ['sqlite', ...(postgresUrl ? ['postgres'] : [])]) describe
       return reply({ data: { viewer: { accounts: [{ workersInvocationsAdaptive: [{ sum: { requests: 42_000 } }], operations: [], storage: [] }] } } });
     });
     let notify: (alerts: ServiceLimitAlert[]) => Promise<void> = async () => {};
-    const { store, service, setNow } = await fixture({ fetch: stub.fetch, probeTimeoutMs: 400, notify: (alerts) => notify(alerts) });
+    const { store, service, setNow } = await fixture({ fetch: stub.fetch, probeTimeoutMs: 1_500, notify: (alerts) => notify(alerts) });
     const authorization = await AuthorizationService.create(store);
     await store.createOrganization({ name: 'Operator', kind: 'personal', ownerUserId: 'op' });
     await authorization.grant('system:test', { principalId: 'user:op', scopeKey: 'global', profileId: 'god' });

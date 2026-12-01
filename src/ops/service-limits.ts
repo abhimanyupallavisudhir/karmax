@@ -589,13 +589,14 @@ export class ServiceLimitsService {
     const fetcher = this.deps.fetch ?? fetch;
     // Probes run concurrently, each against its own deadline: at the deadline
     // its requests are aborted and the run goes on without it. Within it, a
-    // request that times out or meets a 5xx is asked once more, and both
-    // tries fit in the deadline.
+    // request that times out or meets a 5xx is asked once more; both tries
+    // and the pause between them take 85% of the deadline, leaving the rest
+    // for the probe's own work (at 30 s: 12 s, 1.5 s, 12 s).
     const results = await Promise.all(SERVICE_CATALOG.map(async (spec) => {
       const deadline = new AbortController();
       let timer: NodeJS.Timeout | undefined;
       const bounded = retryingFetch(fetcher, { deadline: deadline.signal,
-        attemptMs: Math.floor(timeout * 0.45), retryDelayMs: Math.floor(timeout * 0.05) });
+        attemptMs: Math.floor(timeout * 0.4), retryDelayMs: Math.floor(timeout * 0.05) });
       try {
         const result = await Promise.race([probes[spec.id]!(bounded, deadline.signal), new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
