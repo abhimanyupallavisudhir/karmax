@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { codexRecordsThrough } from './session-cut.js';
 
 /** Includes the canonical-decoder fix for decimal values in rollout records. */
 export const CODEX_VERSION = '0.171.0';
@@ -181,7 +182,9 @@ function leadingMetadata(record: any): any {
  */
 export async function prepareCodexHistory(session: string,
   read: (session: string) => Promise<CodexHistoryFile>,
-  options: { snapshot?: boolean; dynamicTools?: unknown[]; identity?: string } = {},
+  options: { snapshot?: boolean; dynamicTools?: unknown[]; identity?: string;
+    /** Keep only the history through the turn this names (session-cut.ts). */
+    through?: string } = {},
 ): Promise<CodexHistorySnapshot | undefined> {
   if (!validCodexSessionId(session)) throw new CodexHistoryError('invalid session identity');
   const seen = new Set<string>();
@@ -222,7 +225,7 @@ export async function prepareCodexHistory(session: string,
     && !isDeepStrictEqual(metadata.payload.dynamic_tools, options.dynamicTools);
   const canonicalName = /(?:^|\/)rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-[0-9a-f-]{36}\.jsonl$/i.test(leaf.source.file);
   const invented = imported && inventedIds;
-  if (!options.snapshot && !repaired && !invented && !toolsChanged && canonicalName) return undefined;
+  if (!options.snapshot && options.through === undefined && !repaired && !invented && !toolsChanged && canonicalName) return undefined;
   const sources = segments.map((segment) => ({ session: segment.session, file: segment.source.file,
     bytes: segment.source.content.length, sha256: hash(segment.source.content) }));
   // Changing captured bytes, tools or how records are rewritten produces another
@@ -230,13 +233,15 @@ export async function prepareCodexHistory(session: string,
   // releases before the invented-id repair already named a copy that kept them (#643).
   const hex = hash(JSON.stringify(['codex-history-v1', session,
     sources.map(({ session: id, sha256 }) => [id, sha256]), options.dynamicTools ?? metadata.payload.dynamic_tools,
-    ...(invented ? ['without-invented-ids'] : [])])).slice(0, 32).split('');
+    ...(invented ? ['without-invented-ids'] : []), ...(options.through !== undefined ? [{ through: options.through }] : [])])).slice(0, 32).split('');
   hex[12] = '4'; hex[16] = '8';
   const identity = hex.join('');
   const next = options.identity ?? `${identity.slice(0, 8)}-${identity.slice(8, 12)}-${identity.slice(12, 16)}-${identity.slice(16, 20)}-${identity.slice(20)}`;
   // Only a new identity needs every record; validation above did not keep them.
   const lines = segments.map((segment) => parseLines(segment.source.content, segment.session));
-  const body = lines.flatMap((segment) => segment.slice(1));
+  const whole = lines.flatMap((segment) => segment.slice(1));
+  const body = options.through === undefined ? whole
+    : whole.slice(0, codexRecordsThrough(whole.map((line) => line.value), options.through));
   const out = [metadata, ...body.map((line) => structuredClone(line.value))];
   if (invented) for (const record of out) if (inventedId(record)) delete record.payload.id;
   const meta = metadata.payload;
@@ -244,7 +249,7 @@ export async function prepareCodexHistory(session: string,
     const boundary = meta.subagent_history_start_ordinal;
     if (!Number.isSafeInteger(boundary) || boundary < 0
       || body.some((line) => !Number.isSafeInteger(line.value.ordinal))
-      || boundary > lines.at(-1)!.at(-1)!.value.ordinal + 1)
+      || boundary > (whole.at(-1)?.value.ordinal ?? 0) + 1)
       throw new CodexHistoryError('invalid subagent history boundary');
     meta.subagent_history_start_ordinal = boundary === 0 ? 0
       : 1 + body.filter((line) => line.value.ordinal < boundary).length;

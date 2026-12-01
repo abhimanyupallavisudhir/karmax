@@ -1,3 +1,5 @@
+import type { Message } from './types.js';
+import { MAIN_AGENT } from './participants.js';
 /**
  * A task-agent fork is stored on the NEW task as `resumeFrom.taskId`. Agent
  * specs appear in several parameter fields (Do/Merge overrides and nested
@@ -25,6 +27,40 @@ export function taskForkSourceIds(params: unknown): string[] {
  * session), the source task's main agent. */
 export function forkSourceRole(resumeFrom: { role?: string }, role: string): string {
   return resumeFrom.role ?? (role === 'agent' ? 'do' : role);
+}
+
+/** Where a fork at a message ("Fork from here") leaves its source. */
+export interface ForkCut {
+  /** What the forked agent remembers, in order. */
+  kept: Message[];
+  /** The agent's reply its session ends with; absent when it starts over. */
+  last?: Message;
+  /** The message forked at, when it is not the agent's: the fork starts before
+   * it, and it is sent again (edited, perhaps). */
+  resend?: Message;
+  /** Messages before `resend` the fork leaves out: the agent read them in the
+   * same turn, and a session is cut only between turns. */
+  skipped: Message[];
+}
+
+/**
+ * Cut `agent`'s conversation at a message. After a message of its own, that is
+ * the end of the turn that said it; before anyone else's, the end of its last
+ * turn by then. Everything a fork takes from its source (session, transcript,
+ * attachments, files, shown history) is cut by this one rule. Undefined: no
+ * such message, or it is another agent's reply (fork that agent).
+ */
+export function forkCut(messages: readonly Message[], at: string, agent: string): ForkCut | undefined {
+  const index = messages.findIndex((message) => message.id === at);
+  if (index < 0) return undefined;
+  const target = messages[index]!;
+  const own = (message: Message) => message.role === 'agent' && (message.author ?? MAIN_AGENT) === agent;
+  if (own(target)) return { kept: messages.slice(0, index + 1), last: target, skipped: [] };
+  if (target.role === 'agent') return undefined;
+  let end = index;
+  while (end > 0 && !own(messages[end - 1]!)) end--;
+  return { kept: messages.slice(0, end), ...(end ? { last: messages[end - 1]! } : {}), resend: target,
+    skipped: messages.slice(end, index).filter((message) => message.role !== 'system') };
 }
 
 /**
