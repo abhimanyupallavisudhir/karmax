@@ -36,7 +36,9 @@ export async function remoteMcpAuth(transport: RemoteMcpTransport): Promise<'oau
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'tavya', version: '1' } } }) }));
   await response.body?.cancel().catch(() => {});
   if (response.status === 401) return 'oauth';
-  if (!response.ok) throw new Error(`The MCP server answered HTTP ${response.status}`);
+  if (!response.ok) throw new Error(response.status === 429 ? 'The MCP server is getting too many requests. Try again in a few minutes.'
+    : response.status >= 500 ? 'The MCP server isn’t responding right now. Try again in a few minutes.'
+      : 'The MCP server refused the connection. Check its address.');
   // Some servers answer initialize without a token and refuse only tool calls
   // (Google's Workspace servers): one that publishes protected-resource
   // metadata (RFC 9728) naming an authorization server is signed in to.

@@ -859,6 +859,8 @@ async function applyRoute() {
   const routePath = location.pathname;
   const routeIsCurrent = () => S.routeEpoch === routeEpoch && location.pathname === routePath;
   const r = parseRoute(currentPath());
+  // The to-do overlay belongs to the page it was opened on.
+  if (S.todoOverlay && S.todoOverlay.path !== routePath) closeTodoOverlay();
   S.storeOpen = r.storeKey || null;
   const renamed = renamedOrganizationPath(r);
   if (renamed) return go(renamed, { replace: true });
@@ -1363,13 +1365,27 @@ const NODES = [
 ];
 
 // Harness → model choices for the model field (free text also allowed).
-// `mock` is a hermetic test adapter, not a user-selectable agent; Kimi Code and
-// Grok Build are not admitted by the server, so their models run through OpenCode.
-const AGENT_PROVIDERS = ['claude', 'codex', 'opencode'];
+// `mock` is a hermetic test adapter, not a user-selectable agent; Grok Build is
+// not admitted by the server, so its models run through OpenCode. Kimi Code and
+// Antigravity are offered only where their plans' switches are on (PLAN_FLAGS).
+const AGENT_PROVIDERS = ['claude', 'codex', 'opencode', 'kimi', 'antigravity'];
+// Plans the operator turns on one by one (server: feature-flags.ts, planFlag):
+// a harness, an API-key vendor, or a subscription signed in through OpenCode.
+const PLAN_FLAGS = {
+  harness: { kimi: 'kimi-code-login', antigravity: 'antigravity-login' },
+  key: { kimi: 'kimi-code-login', 'alibaba-coding-plan': 'qwen-coding-plan', 'alibaba-coding-plan-cn': 'qwen-coding-plan' },
+  opencode: { xai: 'supergrok-login', openai: 'chatgpt-opencode-login' },
+};
+const featureOn = (flag, organizationId = S.organizationId) => !flag || (organizationById(organizationId)?.features || []).includes(flag);
+/** The harnesses this organization may pick. */
+const offeredHarnesses = () => AGENT_PROVIDERS.filter((provider) => featureOn(PLAN_FLAGS.harness[provider]));
 const MODELS = {
   claude: ['default', 'opus[1m]', { id: 'claude-opus-5-5', displayName: 'Opus 5.5' }, { id: 'claude-fable-5-2', displayName: 'Fable 5.2' }, { id: 'claude-fable-5-1', displayName: 'Fable 5.1' }, { id: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5' }, { id: 'claude-haiku-5-5', displayName: 'Haiku 5.5' }, 'sonnet', 'haiku'],
   codex: ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini'],
   opencode: ['kimi/k3', 'kimi/kimi-for-coding', 'openai/gpt-5.5', 'anthropic/claude-sonnet-5', 'google/gemini-3-pro', 'xai/grok-code-fast-1'],
+  kimi: [{ id: 'kimi-for-coding', displayName: 'Kimi for coding' }],
+  antigravity: [{ id: 'gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen' }, { id: 'gemini-4-carbon', displayName: 'Gemini 4 Carbon' },
+    { id: 'gemini-4-neon', displayName: 'Gemini 4 Neon' }, { id: 'gemini-3.8-flash', displayName: 'Gemini 3.8 Flash' }],
 };
 const agentProviderChoice = (provider) => AGENT_PROVIDERS.includes(provider) ? provider : AGENT_PROVIDERS[0];
 function modelOptions(provider) {
@@ -1425,7 +1441,7 @@ function inferHarness(model) {
   if (m.includes('/')) return 'opencode';
   if (/^(?:claude-|opus|sonnet|haiku|fable|mythos|default$)/.test(m)) return 'claude';
   if (/^(?:gpt-|o\d|codex)/.test(m)) return 'codex';
-  return AGENT_PROVIDERS.find((provider) => modelOptions(provider).some((option) => modelIdOf(option) === model)) || '';
+  return offeredHarnesses().find((provider) => modelOptions(provider).some((option) => modelIdOf(option) === model)) || '';
 }
 function parseModelRef(text, fallbackProvider) {
   const parts = String(text || '').trim().split(':').map((part) => part.trim());
@@ -1440,7 +1456,7 @@ function parseModelRef(text, fallbackProvider) {
 const formatModelRef = (spec) => [spec?.provider, spec?.model, spec?.effort].filter(Boolean).join(':');
 const modelRefKey = (spec) => `${spec.provider}:${spec.model || ''}:${spec.effort || ''}`;
 // Harnesses by their product names (the stored key stays lowercase).
-const HARNESS_LABELS = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode' };
+const HARNESS_LABELS = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', kimi: 'Kimi Code', antigravity: 'Antigravity' };
 const harnessLabel = (provider) => HARNESS_LABELS[provider] || provider;
 function modelLabel(provider, model) {
   if (!model) return 'Default model';
@@ -1494,7 +1510,8 @@ function modelFrecency(now = Date.now()) {
 function modelPickerRows(now = Date.now()) {
   const scores = modelFrecency(now);
   const rows = [];
-  for (const provider of AGENT_PROVIDERS) {
+  const harnesses = offeredHarnesses();
+  for (const provider of harnesses) {
     for (const option of modelOptions(provider)) {
       const model = modelIdOf(option);
       if (!model || rows.some((row) => row.provider === provider && row.model === model)) continue;
@@ -1516,7 +1533,7 @@ function modelPickerRows(now = Date.now()) {
     const provider = key.slice(0, key.indexOf(':'));
     const model = key.slice(key.indexOf(':') + 1, key.lastIndexOf(':'));
     const effort = key.slice(key.lastIndexOf(':') + 1);
-    if (!AGENT_PROVIDERS.includes(provider) || !model) continue;
+    if (!harnesses.includes(provider) || !model) continue;
     const row = rows.find((candidate) => candidate.provider === provider && candidate.model === model);
     if (row?.typed) {
       row.score += score;
@@ -2840,7 +2857,7 @@ async function checkConversationShare(url) {
     body: JSON.stringify({ url }),
   });
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body?.error || `couldn't read this link (HTTP ${res.status})`);
+  if (!res.ok) throw failedResponse(res, body);
   return body;
 }
 
@@ -4264,6 +4281,64 @@ function api(path, opts = {}) {
 
 // `timeoutMs`: a read that has not answered by then fails (AbortSignal.timeout),
 // so what waits on it ends in its error path instead of waiting for ever.
+let requestsHeldUntil = 0;
+// What the page reads by itself (live updates, polling) goes through here: at
+// once, or while the network is limited, each once when that lifts. What the
+// person does never does: it is always sent, and a refusal says when to retry.
+const heldReads = new Map();
+function automatic(name, run) {
+  if (requestsHeldUntil <= Date.now()) return run();
+  heldReads.set(name, run);
+}
+function retryAfterMs(res) {
+  const value = res.headers.get('retry-after') || '';
+  const ms = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+  return ms > 0 ? ms : undefined;
+}
+function waitText(ms) {
+  const seconds = Math.max(1, Math.ceil(ms / 1000));
+  const [n, unit] = seconds < 90 ? [seconds, 'second'] : seconds < 5400 ? [Math.ceil(seconds / 60), 'minute'] : [Math.ceil(seconds / 3600), 'hour'];
+  return `${n} ${unit}${n === 1 ? '' : 's'}`;
+}
+// What is limited and when to try again. An empty answer is the edge's shared limit.
+// A limit that gives advice of its own and no time keeps its words: waiting may not lift it.
+function rateLimitError(res, body) {
+  const told = retryAfterMs(res);
+  if (!told && body?.error) return Object.assign(new Error(body.error.charAt(0).toUpperCase() + body.error.slice(1)), { status: 429, code: body.code });
+  const ms = told || 5_000;
+  const said = String(body?.error || 'Too many requests from this network').replace(/[;,.]? *(?:please )?(?:try|wait) (?:again|a|in)\b.*$/i, '').replace(/[.;]$/, '');
+  return Object.assign(new Error(`${said.charAt(0).toUpperCase()}${said.slice(1)}. Try again in ${waitText(ms)}.`),
+    { status: 429, retryAfterMs: ms, code: body?.code || (body ? undefined : 'network_limit') });
+}
+// The limit everything on this network shares: this page refreshes nothing by
+// itself until it lifts, then catches up once, at its own moment (other tabs
+// wait too). `api` shares identical reads, so a held one costs nothing twice.
+function holdRequests(ms) {
+  const first = requestsHeldUntil <= Date.now();
+  requestsHeldUntil = Math.max(requestsHeldUntil, Date.now() + ms);
+  if (first) setTimeout(function lift() {
+    const left = requestsHeldUntil - Date.now();
+    if (left > 0) return void setTimeout(lift, left);
+    const reads = [...heldReads.values()];
+    heldReads.clear();
+    for (const read of reads) read();
+    resumeAfterLimit();
+  }, ms + Math.random() * 5_000);
+}
+function resumeAfterLimit() {
+  S.liveUpdatesStale = true; // a hidden page reads again when it is looked at
+  if (!document.hidden && S.user) resumeVisibleUpdates();
+}
+
+// Why a request failed, in words; `exact` is what a report of it says.
+function failedResponse(res, body) {
+  if (res.status !== 429) return Object.assign(new Error(body?.error || plainError(`HTTP ${res.status}`)),
+    { status: res.status, ...(body?.error ? {} : { exact: `HTTP ${res.status}` }) });
+  const error = rateLimitError(res, body);
+  if (error.code === 'network_limit') holdRequests(error.retryAfterMs);
+  return error;
+}
+
 async function fetchApi(path, { timeoutMs, ...opts } = {}) {
   const res = await feedbackFetch(path, {
     ...opts,
@@ -4278,9 +4353,9 @@ async function fetchApi(path, { timeoutMs, ...opts } = {}) {
   }
   const ct = res.headers.get('content-type') || '';
   const body = ct.includes('json') ? await res.json() : await res.text();
+  if (res.status === 429) throw failedResponse(res, body);
   if (!res.ok) {
-    const error = new Error(body?.error || `HTTP ${res.status}`);
-    error.status = res.status;
+    const error = failedResponse(res, body);
     if (body && typeof body === 'object') Object.assign(error, body);
     throw error;
   }
@@ -4311,7 +4386,7 @@ function postAttachment(kind, body, projectId, upload) {
       let out = {};
       try { out = JSON.parse(xhr.responseText); } catch {}
       if (xhr.status >= 200 && xhr.status < 300) resolve(out); // ImageRef | FileRef
-      else reject(new Error(out?.error || `upload failed (HTTP ${xhr.status})`));
+      else reject(failedResponse({ status: xhr.status, headers: new Headers({ 'retry-after': xhr.getResponseHeader('retry-after') || '' }) }, out));
     };
     xhr.onerror = () => reject(new Error(`Couldn’t upload ${body.name || 'the attachment'} — check your connection`));
     xhr.onabort = () => reject(Object.assign(new Error('cancelled'), { cancelled: true }));
@@ -4365,7 +4440,7 @@ async function uploadConversationFile(file) {
     body: file,
   });
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body?.error || `upload failed (HTTP ${res.status})`);
+  if (!res.ok) throw failedResponse(res, body);
   return body;
 }
 
@@ -4722,8 +4797,12 @@ function plainError(error) {
   if (/^HTTP 50[234]$/.test(text) || /runtime is not ready/i.test(text)) return 'tavya is busy or restarting. Try again in a moment.';
   if (/^HTTP 5\d\d$|^Internal Server Error$/i.test(text)) return 'Something went wrong on our side. Try again in a moment.';
   if (/^HTTP 404$/.test(text)) return 'This no longer exists, or you can’t see it.';
+  if (/^HTTP 403$/.test(text)) return 'You don’t have permission to do that.';
+  if (/^HTTP 413$/.test(text)) return 'That’s too big to send.';
+  if (/^HTTP (?!429)\d{3}$/.test(text)) return 'That didn’t work. Refresh the page and try again.';
   if (/missing capability |^denied: [\w:*.-]+$|capability_denied/.test(text) || error?.code === 'capability_denied') return permissionSentence(text);
-  if (/too many requests/i.test(text)) return 'Too many requests at once. Wait a few seconds and try again.';
+  if (/\btry again in \d+ (?:second|minute|hour)s?\.$/i.test(text)) return text; // a limit that says when it lifts
+  if (/^HTTP 429$|too many requests/i.test(text)) return 'Too many requests at once. Wait a few seconds and try again.';
   const tooLarge = /upload too large \(> (\d+) bytes\)/i.exec(text);
   if (tooLarge) return `That file is too big. The limit is ${Math.round(Number(tooLarge[1]) / 1048576)} MB.`;
   if (/^message too large/i.test(text)) return 'That message is too long. Shorten it, or attach the text as a file.';
@@ -4736,6 +4815,8 @@ function plainError(error) {
     return 'Your GitHub connection has expired. Reconnect GitHub on your profile.';
   // GitHub's own answer, as the server passed it through: its message, in words.
   const github = /GitHub API (\d{3}): ([\s\S]*)$/.exec(text);
+  if (github && (github[1] === '429' || /rate limit/i.test(github[2])))
+    return 'GitHub is limiting how often tavya may ask it. Try again in a few minutes.';
   if (github) {
     let said = github[2].trim();
     try { said = String(JSON.parse(said).message || said); } catch { /* not JSON */ }
@@ -4813,21 +4894,23 @@ function toolsDidNotStart(text) {
 function storageFull(text) { return /storage quota exceeded|organization's storage is full/i.test(String(text || '')); }
 // Where a model login or key is added, with its provider already chosen
 // (Settings → Agents → Add an account; applyAddAccountHint reads `add`).
-// Subscriptions people sign in to: Claude Code and Codex natively, the rest
-// through OpenCode (by the vendor OpenCode files them under; the server's
-// OPENCODE_SUBSCRIPTIONS). SuperGrok waits for its Early-access flag.
-const OPENCODE_LOGINS = { 'github-copilot': 'GitHub Copilot', xai: 'SuperGrok' };
-const OPENCODE_LOGIN_FLAGS = { xai: 'supergrok-login' };
+// Subscriptions people sign in to: Claude Code, Codex, Kimi Code and
+// Antigravity natively, the rest through OpenCode (by the vendor OpenCode files
+// them under; the server's OPENCODE_SUBSCRIPTIONS). Each plan behind a switch
+// is listed only where it is on (PLAN_FLAGS).
+const OPENCODE_LOGINS = { 'github-copilot': 'GitHub Copilot', xai: 'SuperGrok', openai: 'ChatGPT (OpenCode)' };
 function subscriptionLogins(organizationId = S.organizationId) {
-  const features = organizationById(organizationId)?.features || [];
   return [['claude', 'Claude Code'], ['codex', 'Codex'],
-    ...Object.entries(OPENCODE_LOGINS).filter(([id]) => !OPENCODE_LOGIN_FLAGS[id] || features.includes(OPENCODE_LOGIN_FLAGS[id]))];
+    ...Object.entries(OPENCODE_LOGINS).filter(([id]) => featureOn(PLAN_FLAGS.opencode[id], organizationId)),
+    ...[['kimi', 'Kimi Code'], ['antigravity', 'Antigravity']].filter(([id]) => featureOn(PLAN_FLAGS.harness[id], organizationId))];
 }
 const subscriptionLoginNames = () => subscriptionLogins().map(([id, name]) => id === 'codex' ? 'ChatGPT (Codex)' : name);
-const SUBSCRIPTION_LOGINS = new Set(['claude', 'codex', 'github-copilot']);
-const API_KEY_PROVIDERS = ['anthropic', 'openai', 'google', 'xai', 'kimi', 'moonshotai', 'openrouter', 'groq', 'mistral', 'deepseek'];
+const SUBSCRIPTION_LOGINS = new Set(['claude', 'codex', 'github-copilot', 'kimi', 'antigravity']);
+const ALL_API_KEY_PROVIDERS = ['anthropic', 'openai', 'google', 'xai', 'kimi', 'moonshotai', 'openrouter', 'groq', 'mistral', 'deepseek', 'alibaba-coding-plan', 'alibaba-coding-plan-cn'];
+/** The API-key vendors this organization may add. */
+const apiKeyProviders = () => ALL_API_KEY_PROVIDERS.filter((id) => featureOn(PLAN_FLAGS.key[id]));
 function addAccountHref(provider) {
-  const add = SUBSCRIPTION_LOGINS.has(provider) || API_KEY_PROVIDERS.includes(provider) ? `?add=${encodeURIComponent(provider)}` : '';
+  const add = SUBSCRIPTION_LOGINS.has(provider) || apiKeyProviders().includes(provider) ? `?add=${encodeURIComponent(provider)}` : '';
   return `${globalRoute('organization')}${add}#account-add`;
 }
 /** A link from a fix (addAccountHref) chooses the provider to add, once. */
@@ -4839,7 +4922,7 @@ function applyAddAccountHint() {
   history.replaceState(history.state, '', `${location.pathname}${params.size ? `?${params}` : ''}${location.hash}`);
   const login = $('#login-provider'), key = $('#acct-provider');
   if (login && SUBSCRIPTION_LOGINS.has(provider) && login.querySelector(`option[value="${provider}"]`)) { login.value = provider; $('#login-name')?.focus({ preventScroll: true }); }
-  else if (key && API_KEY_PROVIDERS.includes(provider)) { key.value = provider; $('#acct-name')?.focus({ preventScroll: true }); }
+  else if (key && apiKeyProviders().includes(provider)) { key.value = provider; $('#acct-name')?.focus({ preventScroll: true }); }
 }
 /** Another login for work that waits on, or was stopped by, a login's limit. */
 function addLoginFix(provider) {
@@ -5007,10 +5090,10 @@ document.addEventListener('click', (event) => {
 // The Report action of a failed request's toast (wiki features/error-reports); none where reports go nowhere.
 function reportAction(error) {
   if (!S.meta?.errorReports || !serverSideFailure(error)) return undefined;
-  return { label: 'Report', fn: () => reportShownError({ message: String(error?.message ?? error), where: location.pathname.replace(/\/\d+(?=\/|$)/g, '/:n') }) };
+  return { label: 'Report', fn: () => reportShownError({ message: String(error?.exact ?? error?.message ?? error), where: location.pathname.replace(/\/\d+(?=\/|$)/g, '/:n') }) };
 }
 function serverSideFailure(error) {
-  return Number(error?.status) >= 500 || /^HTTP 5\d\d$|^Internal Server Error$/i.test(String(error?.message ?? error ?? '').trim());
+  return Number(error?.status) >= 500 || /^HTTP 5\d\d$|^Internal Server Error$|^Something went wrong on our side\.|^tavya is busy or restarting\./i.test(String(error?.message ?? error ?? '').trim());
 }
 
 // Why a sign-in was refused, in words: a wrong password is only one reason.
@@ -5028,7 +5111,7 @@ function toast(msg, err = false, action) {
   t.className = 'toast' + (err ? ' err' : '');
   const span = document.createElement('span');
   span.textContent = err ? plainError(msg) : msg;
-  if (span.textContent !== String(msg)) span.title = String(msg); // the exact text, for whoever reports it
+  if (msg?.exact || span.textContent !== String(msg)) span.title = String(msg?.exact ?? msg); // the exact text, for whoever reports it
   t.appendChild(span);
   // An error a setting fixes (storage full, out of compute) links to it; one on tavya's side can be reported.
   if (err && !action) action = setupFix(String(msg?.message ?? msg ?? '')) ?? reportAction(msg);
@@ -5068,7 +5151,7 @@ function toast(msg, err = false, action) {
 function unhandledRequestFailure(reason) {
   const message = String(reason?.message ?? '');
   const request = typeof reason?.status === 'number' || /^(?:Failed to fetch|Load failed|NetworkError)/i.test(message);
-  return request && reason?.status !== 401 && message !== 'unauthorized' ? message || `HTTP ${reason.status}` : '';
+  return request && reason?.status !== 401 && message !== 'unauthorized' ? message || plainError(`HTTP ${reason.status}`) : '';
 }
 window.addEventListener('unhandledrejection', (event) => {
   const message = unhandledRequestFailure(event.reason);
@@ -5157,6 +5240,8 @@ function resumeVisibleUpdates() {
   hiddenSince = 0;
   checkWsLiveness(true);
   if (away >= AWAY_REFRESH_MS) setTimeout(() => { if (wsPingSentAt && Date.now() - wsPingSentAt >= RESUME_PONG_WAIT_MS) reconnectWs(); }, RESUME_PONG_WAIT_MS);
+  // While the network is limited, resumeAfterLimit comes back here.
+  if (requestsHeldUntil > Date.now()) { S.liveUpdatesStale = true; return; }
   if (S.liveUpdatesStale || away >= AWAY_REFRESH_MS) {
     S.liveUpdatesStale = false;
     api.defaults?.clear();
@@ -5174,7 +5259,7 @@ function resumeVisibleUpdates() {
 
 function watchConsoleRevision() {
   if (consoleRevisionTimer) return;
-  consoleRevisionTimer = setInterval(checkConsoleRevision, 60_000);
+  consoleRevisionTimer = setInterval(() => automatic('revision', checkConsoleRevision), 60_000);
   document.addEventListener('visibilitychange', resumeVisibleUpdates);
   // Back at this window: what arrived for the task on screen has now been seen.
   window.addEventListener('focus', readAsksOnScreen);
@@ -5500,17 +5585,24 @@ async function loadCollaboration() {
   if (failed) throw failed.reason;
 }
 
-async function loadInbox() {
-  const epoch = S.inboxLoadEpoch = (S.inboxLoadEpoch || 0) + 1;
+// `changed`: the organizations whose inbox may have changed; all of them by
+// default, and until each has been read once.
+async function loadInbox(changed) {
   // The inbox belongs to the signed-in person, independent of the current route.
   // Keep organization-scoped requests so each inbox retains its authorization check.
-  // Publish the complete snapshot together; a failed request preserves the old one.
-  const inboxes = await Promise.all(S.organizations.map((organization) =>
-    api(`/api/inbox?organizationId=${encodeURIComponent(organization.id)}`)));
-  if (S.inboxLoadEpoch !== epoch) return;
+  // Publish what was read together; a failed request preserves the old snapshot,
+  // and a newer read of an organization's inbox wins over an older one.
+  const parts = S.inboxParts ||= new Map(), epochs = S.inboxLoadEpochs ||= new Map();
+  const all = S.organizations.map((organization) => organization.id);
+  const read = changed && all.every((id) => parts.has(id)) ? all.filter((id) => changed.has(id)) : all;
+  const mine = new Map(read.map((id) => [id, (epochs.get(id) || 0) + 1]));
+  for (const [id, epoch] of mine) epochs.set(id, epoch);
+  const inboxes = await Promise.all(read.map((id) => api(`/api/inbox?organizationId=${encodeURIComponent(id)}`)));
+  const fresh = read.filter((id, index) => epochs.get(id) === mine.get(id) && (parts.set(id, inboxes[index]), true));
+  if (read.length && !fresh.length) return;
   const seen = S.announcedInbox;
   const before = S.inboxState;
-  S.inbox = inboxes.flat();
+  S.inbox = S.organizations.flatMap((organization) => parts.get(organization.id) || []);
   S.inboxState = inboxState(S.inbox);
   S.announcedInbox = new Map(S.inbox.map((item) => [item.id, urgencyRank(item.urgency)]));
   // What arrives about the task in front of the person is read as it arrives,
@@ -5549,14 +5641,26 @@ function inboxEventChanges(ev) {
       'authorization.approval-requested', 'authorization.approval-resolved', 'authorization.approval-dismissed',
       'repository-access.approval-requested', 'repository-access.approval-resolved'].includes(ev.type);
 }
+// How long until `owner`'s next background read: `delay` gathers a burst, and
+// reads start at least `gap` apart, so a steady stream costs the same however
+// fast it comes. The last update is always read: callers keep one timer pending.
+function spaceOut(owner, delay, gap) {
+  return Math.max(delay, (owner.startedAt || 0) + gap - Date.now());
+}
 let inboxRefreshTimer;
-function scheduleInboxReload() {
+// `source`: the event or notice; only its organization's inbox is read again.
+function scheduleInboxReload(source) {
+  const due = scheduleInboxReload.due ||= new Set();
+  due.add(source?.organizationId || (source?.projectId && projectById(source.projectId)?.organizationId) || '');
   // Coalesce a burst without starving delivery during continuous task activity.
   if (inboxRefreshTimer) return;
-  inboxRefreshTimer = setTimeout(() => {
+  inboxRefreshTimer = setTimeout(() => automatic('inbox', () => {
     inboxRefreshTimer = null;
-    loadInbox().catch(() => {});
-  }, 200);
+    scheduleInboxReload.startedAt = Date.now();
+    const changed = new Set(due);
+    due.clear();
+    loadInbox(changed.has('') ? undefined : changed).catch(() => {});
+  }), spaceOut(scheduleInboxReload, 200, document.hidden ? 5_000 : 2_000));
 }
 
 async function loadTasks() {
@@ -5894,7 +5998,7 @@ async function searchOnce(flight) {
     // outage: it is shown in the server's words, with no retry.
     S.searchResult = null; S.searchFailed = true; S.searchPending = false;
     S.searchTimedOut = timedOut;
-    S.searchRefusal = error?.status >= 400 && error.status < 500 ? String(error.message || `HTTP ${error.status}`) : '';
+    S.searchRefusal = error?.status >= 400 && error.status < 500 ? String(error.message || plainError(`HTTP ${error.status}`)) : '';
     return false;
   } finally {
     clearTimeout(timer);
@@ -5929,13 +6033,14 @@ function isCrossProjectList(tab = S.tab) {
 let searchDebounce = null;
 function scheduleSearch(background = false) {
   clearTimeout(searchDebounce);
-  searchDebounce = setTimeout(async () => {
+  const run = async () => {
     syncQueryUrl();
     const search = runSearch();
     if (isTaskListTab() && !background) renderMain();
     await search;
     if (isTaskListTab() && !S.selected) bgRenderMain();
-  }, 180);
+  };
+  searchDebounce = setTimeout(() => background ? automatic('search', run) : run(), 180);
 }
 
 // The view a query starts from ("for:me -is:archived bug" → For me, narrowed
@@ -6184,19 +6289,20 @@ function homeEventChangesList(ev) {
 // Coalesced re-search of the list over many projects (Home or the bell's page).
 function scheduleHomeRefresh() {
   if (homeRefreshTimer) return;
-  homeRefreshTimer = setTimeout(async () => {
+  homeRefreshTimer = setTimeout(() => automatic('home', async () => {
     homeRefreshTimer = null;
+    scheduleHomeRefresh.startedAt = Date.now();
     if (!isCrossProjectList() || S.selected) return;
     await runSearch();
     if (isCrossProjectList() && !S.selected) bgRenderMain();
-  }, HOME_REFRESH_MS);
+  }), spaceOut(scheduleHomeRefresh, HOME_REFRESH_MS, 2_000));
 }
 
 function scheduleTaskListReload() {
   clearTimeout(refreshTimer);
-  refreshTimer = setTimeout(() => {
+  refreshTimer = setTimeout(() => automatic('list', () => {
     if (S.tab === 'tasks' || S.tab === 'queue') refreshTasks();
-  }, 350);
+  }), 350);
 }
 
 // ── writes made elsewhere ────────────────────────────────────────────────────
@@ -6213,7 +6319,7 @@ function applyChangeNotice(notice) {
   // My own state changed on another of my tabs or devices: what I have read,
   // or a preference that follows me (a dismissed recommendation).
   if (notice.own) {
-    if (notice.area === 'inbox') scheduleInboxReload();
+    if (notice.area === 'inbox') scheduleInboxReload(notice);
     else if (notice.area === 'user') api('/api/user/preferences').then((preferences) => {
       S.preferences = preferences;
       if (isTaskListTab() && !S.selected) bgRenderMain();
@@ -6223,8 +6329,8 @@ function applyChangeNotice(notice) {
     return;
   }
   const { taskId, projectId, organizationId } = notice;
-  if (taskId && (S.inbox || []).some((item) => item.taskId === taskId)) scheduleInboxReload();
-  if (S.selected && taskId && changeTouchesOpenTask(taskId)) refreshTask('changed attempt');
+  if (taskId && (S.inbox || []).some((item) => item.taskId === taskId)) scheduleInboxReload(notice);
+  if (S.selected && taskId && changeTouchesOpenTask(taskId)) refreshTaskSoon('changed attempt');
   if (isCrossProjectList()) {
     if (S.tab === 'inbox' || organizationId === S.organizationId) scheduleHomeRefresh();
   } else if (projectId && projectId === S.projectId) scheduleTaskListReload();
@@ -6246,8 +6352,9 @@ function scheduleStructureReload(notice) {
   const pending = structureReload ||= { projects: new Set(), organizations: new Set(), timer: null };
   if (notice.projectId) pending.projects.add(notice.projectId);
   if (notice.organizationId) pending.organizations.add(notice.organizationId);
-  pending.timer ||= setTimeout(async () => {
+  pending.timer ||= setTimeout(() => automatic('structure', async () => {
     structureReload = null;
+    scheduleStructureReload.startedAt = Date.now();
     try {
       await Promise.all([loadProjects(), loadOrganizations()]);
       renderRail();
@@ -6259,7 +6366,7 @@ function scheduleStructureReload(notice) {
       if (S.selected) scheduleTaskPageRender();
       else if (isTaskListTab()) bgRenderMain();
     } catch { /* the next notice or navigation reads again */ }
-  }, 500);
+  }), spaceOut(scheduleStructureReload, 500, 3_000));
 }
 
 // Socket events that arrived during boot, before the shell existed to show them.
@@ -6296,7 +6403,7 @@ function connectWs() {
       // when they are elsewhere, so the inbox (the tab title's count, the
       // alert and its sound) is kept current.
       S.liveUpdatesStale = true;
-      if (ev.type === 'changed' ? ev.own && ev.area === 'inbox' : inboxEventChanges(ev)) scheduleInboxReload();
+      if (ev.type === 'changed' ? ev.own && ev.area === 'inbox' : inboxEventChanges(ev)) scheduleInboxReload(ev);
       return;
     }
     if (ev.type === 'changed') { noteOfflineFilesChange(ev); applyChangeNotice(ev); return; }
@@ -6349,20 +6456,20 @@ function connectWs() {
         if (S.view?.pendingMessages?.some((p) => p.mine && p.message.id === messageId)) toast(`Continued in #${task.num ?? task.id}`);
       if (ev.type === 'view.updated' || ev.type.includes('stage') || ev.type === 'merge.result' || ev.type === 'turn.result'
         || ev.type.endsWith('.approval-requested') || ev.type.endsWith('.approval-resolved')) {
-        refreshTask(ev.type);
+        refreshTaskSoon(ev.type);
       } else if (ev.type === 'session.started' || ev.type === 'review.updated' || ev.type.startsWith('connection.') || ev.type.endsWith('.approval-dismissed')
         // A draft sub-task saved, queued or started: only the server's summaries know it.
         || ev.type === 'subtask.created' || ev.type === 'subtask.queued' || ev.type === 'subtask.started'
         || ev.type === 'conversation.pending' || ev.type === 'world.machine-wait') {
         // Mid-turn metadata changes must not clear output or patch lifecycle state.
-        refreshTask(ev.type);
+        refreshTaskSoon(ev.type);
       } else if (ev.type !== 'agent.output') scheduleTaskPageRender(); // sub-task fan-out, pushes, PR/world events: sections derived from S.taskEvents
     }
     if (S.selected && ev.taskId !== S.selected && patchSubTaskSummaryFromEvent(ev)) scheduleTaskPageRender();
-    if (S.selected && ev.taskId !== S.selected && subTaskSummaryEventNeedsRefresh(ev)) refreshTask('subtask.approval');
+    if (S.selected && ev.taskId !== S.selected && subTaskSummaryEventNeedsRefresh(ev)) refreshTaskSoon('subtask.approval');
     if (S.selected && ev.taskId !== S.selected
       && S.attemptGroup?.attempts?.some((a) => a.id === ev.taskId)
-      && ['view.updated', 'task.stage', 'merge.result', 'turn.result'].includes(ev.type)) refreshTask('attempt.sibling'); // its card, not our details
+      && ['view.updated', 'task.stage', 'merge.result', 'turn.result'].includes(ev.type)) refreshTaskSoon('attempt.sibling'); // its card, not our details
     if (patchedList) {
       // Re-evaluate only the active query: stage/status changes can alter filter
       // membership, but they do not require the expensive all-tasks endpoint.
@@ -6378,7 +6485,7 @@ function connectWs() {
       scheduleTaskListReload();
     }
     if (isCrossProjectList() && !S.selected && homeEventChangesList(ev)) scheduleHomeRefresh();
-    if (inboxEventChanges(ev)) scheduleInboxReload();
+    if (inboxEventChanges(ev)) scheduleInboxReload(ev);
     if (ev.type.startsWith('credential.approval-') && refreshVaultRequests) refreshVaultRequests().catch?.(() => {});
   };
   // The whole task page (stage chip, streaming agent bubble, conversation, merge
@@ -6391,16 +6498,16 @@ function connectWs() {
     setWsOnline(true);
     syncLiveWatch();
     announceDesktopPush();
-    if (wsHadDropped) checkConsoleRevision();
+    if (wsHadDropped) automatic('revision', checkConsoleRevision);
     // Approval events may have been missed: every list row reloads its asks.
     if (wsHadDropped) rowAskEpoch++;
     if (wsHadDropped && document.hidden) S.liveUpdatesStale = true;
-    else if (wsHadDropped) {
+    else if (wsHadDropped) automatic('reconnect', () => {
       loadInbox().catch(() => {});
       refreshTasks().catch(() => {});
       // Events were missed: live text is rebuilt from history, never kept stale.
       if (S.selected) { S.liveOutput = {}; refreshTask().catch(() => {}); refreshTaskHistory(S.selected); }
-    }
+    });
     wsHadDropped = false;
   };
   ws.onclose = () => {
@@ -7167,7 +7274,8 @@ function forMeCountHtml(projectId) {
 let forMeCountTimer = null;
 function refreshForMeCounts(delay = 300) {
   clearTimeout(forMeCountTimer);
-  forMeCountTimer = setTimeout(async () => {
+  forMeCountTimer = setTimeout(() => automatic('counts', async () => {
+    if (delay) refreshForMeCounts.startedAt = Date.now();
     const organizationId = S.organizationId;
     if (!organizationId || !S.user) return;
     try {
@@ -7178,7 +7286,7 @@ function refreshForMeCounts(delay = 300) {
       if (JSON.stringify(S.forMeCounts) !== before) renderRail();
       syncAppBadge(forMeTotal());
     } catch {}
-  }, delay);
+  }), delay && spaceOut(refreshForMeCounts, delay, 2_000));
 }
 
 // The organization's views, rows at the top of the sidebar:
@@ -10588,7 +10696,10 @@ function readinessGaps(readiness, projectId) {
         : { label: fix === 'key' ? `Add a ${name} API key` : 'Pick another model', href: `${settings}#settings-agents`, tip: need.computerless });
       continue;
     }
-    gaps.push(need.off === 'project'
+    gaps.push(need.off === 'installation'
+      // A plan the operator keeps off here: nothing to add, so no link.
+      ? { label: `${name} is switched off`, tip: `${name} isn't turned on on this installation. Pick another model.` }
+      : need.off === 'project'
       ? { label: `Turn on ${name}`, href: `${projectRoute(projectId, 'settings')}#project-agents`,
         tip: `Your ${name} account is switched off for this project.` }
       : need.off === 'organization'
@@ -10621,7 +10732,8 @@ function basicModelNoteHtml(readiness) {
 }
 function readinessNoticeHtml(gaps) {
   if (!gaps.length) return '';
-  const link = (gap) => `<a data-spa href="${esc(gap.href)}" title="${esc(gap.tip)}">${esc(gap.label)}</a>`;
+  const link = (gap) => gap.href ? `<a data-spa href="${esc(gap.href)}" title="${esc(gap.tip)}">${esc(gap.label)}</a>`
+    : `<span title="${esc(gap.tip)}">${esc(gap.label)}</span>`;
   const sep = '<span class="tf-ready-sep" aria-hidden="true">·</span>';
   const blocking = gaps.filter((gap) => !gap.warn);
   // Warnings, each kind under its own lead ("Storage is full:", "On your credit:").
@@ -12408,6 +12520,22 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
     if (S.taskTab === 'parameters') renderTaskPage();
   });
 }
+// A live update's refresh of the open task: at once, then at most once a
+// second with every reason since. What the person does refreshes it directly.
+function refreshTaskSoon(reason) {
+  (refreshTaskSoon.reasons ||= new Set()).add(reason);
+  if (refreshTaskSoon.timer) return;
+  refreshTaskSoon.timer = true; // until it has run, also while a limit holds it
+  const run = () => automatic('task', () => {
+    refreshTaskSoon.timer = null;
+    refreshTaskSoon.startedAt = Date.now();
+    const reasons = [...refreshTaskSoon.reasons];
+    refreshTaskSoon.reasons.clear();
+    refreshTask(reasons);
+  });
+  const wait = spaceOut(refreshTaskSoon, 0, 1_000);
+  if (wait > 0) refreshTaskSoon.timer = setTimeout(run, wait); else run();
+}
 async function refreshTask(reason = 'all') {
   if (!S.selected) return;
   // The series config page holds an editable form — don't live-refresh it (that
@@ -12416,8 +12544,8 @@ async function refreshTask(reason = 'all') {
   const id = S.selected;
   const pending = refreshTask.pending ||= new Map();
   const existing = pending.get(id);
-  if (existing) { existing.reasons.add(reason); return existing.promise; }
-  const entry = { reasons: new Set([reason]) };
+  if (existing) { for (const one of [reason].flat()) existing.reasons.add(one); return existing.promise; }
+  const entry = { reasons: new Set([reason].flat()) };
   pending.set(id, entry);
   entry.promise = (async () => {
     do {
@@ -13609,7 +13737,9 @@ function reviewActionBtn(a, i, v) {
   // A web page is a plain link: the click itself opens it, so no popup blocker can.
   if (a.kind === 'open' && /^https?:\/\//i.test(a.target || ''))
     return `<a class="btn sm" href="${esc(safeHref(taskLinkHref(a.target, taskLinkWriter(v))))}" target="_blank" rel="noopener" title="${title}">${label}</a>`;
-  return `<button class="btn sm review-action" data-idx="${i}" data-kind="${esc(a.kind)}" title="${title}">${label}</button>`;
+  // A spend asked of people can be ignored like any request (its to-do item's ✕).
+  const ignore = isPayment && a.operation === 'approve' ? waitDismissHtml(v, (item) => item.kind === 'spend' && item.requestId === a.requestId) : '';
+  return `<button class="btn sm review-action" data-idx="${i}" data-kind="${esc(a.kind)}" title="${title}">${label}</button>${ignore}`;
 }
 
 /** Ask for one line of text. With `options.toggle` ({label, tip}) it also offers
@@ -14651,6 +14781,7 @@ function wireTaskRail(v) {
   wireNotes(v);
   wireTodos();
   restoreTodoFocus();
+  wireWaitDismiss(document.getElementById('main'), v);
   wirePullRequestApprovals();
   $('#desktop-open')?.addEventListener('click', () => openTaskDesktop(v));
   $('#tp-rail [data-open-terminal]')?.addEventListener('click', () => {
@@ -16185,7 +16316,7 @@ function renderConversationEntry(entry, v = S.view) {
   if (entry.type === 'input-request') {
     const escalate = v.waitingFor?.kind === 'human' || v.waitingFor?.kind === 'parent'
       ? `<button class="btn sm ghost escalate-request" title="Pass this to someone who can answer">Escalate…</button>` : '';
-    return `<div class="msg agent input-request"><div class="msg-meta"><span class="role">${v.waitingFor?.reason === 'error' ? 'Needs attention' : 'Input requested'}</span><span class="msg-meta-gap"></span>${escalate}</div>${v.waitingFor?.reason === 'error' ? taskErrorHtml(entry.request.text, v.projectId, v.taskId) : `<div class="msg-text${md}">${renderWaitDetail(entry.request.text, v, math, formContext(entry))}</div>`}${entry.resourceReview ? resourceReviewPlaceholder() : ''}${explainMessageAffordance(entry, v)}</div>`;
+    return `<div class="msg agent input-request"><div class="msg-meta"><span class="role">${v.waitingFor?.reason === 'error' ? 'Needs attention' : 'Input requested'}</span><span class="msg-meta-gap"></span>${waitDismissHtml(v, (item) => item.wait)}${escalate}</div>${v.waitingFor?.reason === 'error' ? taskErrorHtml(entry.request.text, v.projectId, v.taskId) : `<div class="msg-text${md}">${renderWaitDetail(entry.request.text, v, math, formContext(entry))}</div>`}${entry.resourceReview ? resourceReviewPlaceholder() : ''}${explainMessageAffordance(entry, v)}</div>`;
   }
   if (entry.type === 'earlier-steps') {
     const { turn, missing } = entry.turn;
@@ -16205,7 +16336,7 @@ function renderConversationEntry(entry, v = S.view) {
     const platform = m.role === 'user' && messageOrigin(m) === 'platform' ? ' platform' : '';
     // A form's answer goes back to the agent that asked (in a shared conversation).
     const asker = shared && m.role === 'agent' && entry.formLive ? ` data-form-author="agent:${esc(m.author || 'do')}"` : '';
-    return `<div class="msg ${m.role}${otherAgent}${platform}"${asker}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
+    return `<div class="msg ${m.role}${otherAgent}${platform}"${asker}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) : ''}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
   }
   if (entry.type === 'explanation') {
     const e = entry.explanation;
@@ -16322,7 +16453,8 @@ function presenceDetail(v) {
   const detail = raw && w.kind === 'retry' ? plainTaskError(raw).summary
     // The coordinator names a harness by its id ("No claude credential"); say it the way Settings does.
     : raw.replace(/^No ([\w-]+) credential\b/, (_, id) => `No ${ACCOUNT_PROVIDER_LABELS[id] || id} account`)
-      .replace(/^Your ([\w-]+) account is switched off\b/, (_, id) => `Your ${ACCOUNT_PROVIDER_LABELS[id] || id} account is switched off`);
+      .replace(/^Your ([\w-]+) account is switched off\b/, (_, id) => `Your ${ACCOUNT_PROVIDER_LABELS[id] || id} account is switched off`)
+      .replace(/^([\w-]+) is switched off on this installation\b/, (_, id) => `${ACCOUNT_PROVIDER_LABELS[id] || id} is switched off on this installation`);
   return [detail, w.earliestResetAt ? `Earliest ${fmtReset(w.earliestResetAt)}` : ''].filter(Boolean).join(' · ');
 }
 
@@ -16478,7 +16610,7 @@ async function downloadNativeConversation(button) {
     });
     if (!response.ok) {
       const body = await response.json().catch(() => ({}));
-      throw new Error(body.error || `download failed (HTTP ${response.status})`);
+      throw failedResponse(response, body);
     }
     let notes = [];
     try { notes = JSON.parse(decodeURIComponent(response.headers.get('x-karmax-conversation-warnings') || '[]')).map((note) => note.message); }
@@ -17145,8 +17277,9 @@ async function runLoginFlow(out, { organizationId, provider, account, modelProvi
 }
 
 // Model and agent providers, by name.
-const ACCOUNT_PROVIDER_LABELS = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', 'github-copilot': 'GitHub Copilot', kimi: 'Kimi', grok: 'Grok', anthropic: 'Anthropic',
-  openai: 'OpenAI', google: 'Google', xai: 'xAI', moonshotai: 'Moonshot AI', openrouter: 'OpenRouter', groq: 'Groq', mistral: 'Mistral', deepseek: 'DeepSeek' };
+const ACCOUNT_PROVIDER_LABELS = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', 'github-copilot': 'GitHub Copilot', kimi: 'Kimi Code', grok: 'Grok', anthropic: 'Anthropic',
+  openai: 'OpenAI', google: 'Google', xai: 'xAI', moonshotai: 'Moonshot AI', openrouter: 'OpenRouter', groq: 'Groq', mistral: 'Mistral', deepseek: 'DeepSeek',
+  antigravity: 'Antigravity', 'alibaba-coding-plan': 'Alibaba Coding Plan', 'alibaba-coding-plan-cn': 'Alibaba Coding Plan (China)' };
 async function renderCredentialEditor(el, scope, opts = {}) {
   if (!el) return;
   const renderIsCurrent = beginAsyncElementRender(el);
@@ -17590,10 +17723,47 @@ function wireNotes(v) {
 }
 
 // ── to-do list (wiki features/task-todos) ──
-// One compact card at the top of the rail: what the agent still has to do and
-// what it needs from the person, which anyone who may message the task ticks.
-// Emptied out while a Review waits on the reader, it turns into the one
-// button that confirms: the same Confirm the Review uses.
+// One compact card at the top of the rail: what the task waits on from people
+// ("You": the questions and requests it asked, read from the asks themselves,
+// and the steps people take outside tavya) and what the agent still has to do.
+// Titles only; clicking one opens the whole list in an overlay with it
+// expanded. Emptied out while a Review waits on the reader, the card turns
+// into the one button that confirms: the same Confirm the Review uses.
+
+// What each kind of derived "You" item is: a glyph and its tooltip.
+const TODO_KINDS = {
+  question: ['?', 'Question'],
+  attention: ['!', 'Needs attention'],
+  permission: ['⚿', 'Permission request'],
+  authorization: ['⚿', 'Authorization request'],
+  credential: ['⚷', 'Vault credential request'],
+  connection: ['⇄', 'App connection request'],
+  account: ['⇄', 'Your app account'],
+  'project-account': ['⇄', "Project's app account"],
+  spend: ['$', 'Spending request'],
+  'repository-access': ['⎇', 'GitHub access request'],
+  review: ['✓', 'Review'],
+  'review-named': ['✓', 'Review'],
+};
+const TODO_TITLE_MAX = 120;
+const todoIsDerived = (item) => !!item.kind;
+const todoIsReview = (item) => item.kind === 'review' || item.kind === 'review-named';
+// Done for the list's purposes: ticked, answered, or put off (Not now).
+const todoClosed = (item) => !!item.done || !!item.dismissed;
+// A step the agent wrote for a person: ticking it says "I did it", and the agent hears.
+const todoAgentAsks = (item) => !todoIsDerived(item) && item.owner === 'you' && item.createdBy === 'agent';
+
+// The list in reading order: You before Agent, open before done; within those,
+// what the task waits on (derived) in the server's order, then the list's
+// items in the order people put them (else oldest first).
+function sortedTodos(items) {
+  const rank = (item) => (item.owner === 'you' ? 0 : 2) + (todoClosed(item) ? 1 : 0);
+  const index = new Map(items.map((item, i) => [item, i]));
+  return [...items].sort((a, b) => rank(a) - rank(b)
+    || (todoIsDerived(b) - todoIsDerived(a))
+    || (todoIsDerived(a) ? index.get(a) - index.get(b)
+      : (a.position ?? Number.MAX_SAFE_INTEGER) - (b.position ?? Number.MAX_SAFE_INTEGER) || (a.createdAt || 0) - (b.createdAt || 0) || index.get(a) - index.get(b)));
+}
 
 // What the card's Confirm would act on: the task's own proposal in Review and
 // each pull request of its own (several branches) not confirmed yet. `mine`:
@@ -17631,17 +17801,34 @@ function todoConfirmLabel(targets) {
   return only?.kind === 'own' && !only.prs.length && !/\bPR\b/.test(only.action?.label || '') ? 'Confirm' : 'Confirm PR';
 }
 
+// Who added it and who did it, for its tooltip.
+function todoByline(item) {
+  return [
+    item.createdByLabel && !todoIsDerived(item) && `Added by ${item.createdByLabel}`,
+    item.dismissed && `Not now${item.dismissed.byLabel ? `, ${item.dismissed.byLabel}` : ''}`,
+    item.done && item.doneByLabel && `Done by ${item.doneByLabel}${item.doneAt ? `, ${fmtWhen(item.doneAt)}` : ''}`,
+    todoIsDerived(item) && item.mayDecide === false && item.waitingOn && `Waiting on ${item.waitingOn}`,
+  ].filter(Boolean).join(' · ');
+}
+
+// Its mark: a checkbox to tick, or — for what the task waits on, answered where
+// it was asked — the kind's glyph (✓ once done).
+function todoMarkHtml(item, where) {
+  if (todoIsDerived(item)) {
+    const [glyph, label] = TODO_KINDS[item.kind] || ['•', 'Request'];
+    return `<span class="todo-kind" data-kind="${esc(item.kind)}" title="${esc(label)}" aria-label="${esc(label)}">${todoClosed(item) ? '✓' : esc(glyph)}</span>`;
+  }
+  const tip = item.done ? 'Not done' : todoAgentAsks(item) ? 'I did it' : 'Done';
+  return `<input type="checkbox" data-todo-tick="${esc(item.id)}" ${item.done ? 'checked' : ''} title="${tip}" aria-label="${esc(`${tip}: ${item.title}`)}"${where === 'overlay' ? ' tabindex="-1"' : ''}>`;
+}
+
 function todoItemHtml(item) {
-  const by = [item.createdByLabel && `Added by ${item.createdByLabel}`,
-    item.done && item.doneByLabel && `Done by ${item.doneByLabel}${item.doneAt ? `, ${fmtWhen(item.doneAt)}` : ''}`].filter(Boolean).join(' · ');
-  const editing = S.todoEdit?.taskId === S.view?.taskId && S.todoEdit?.id === item.id;
-  const text = editing
-    ? `<input class="todo-input" data-todo-edit="${esc(item.id)}" value="${esc(S.todoEdit.text ?? item.text)}" maxlength="200" aria-label="Edit to-do">`
-    : `<span class="todo-text"${item.mine && !item.done ? ` data-todo-edit-open="${esc(item.id)}"` : ''}>${esc(item.text)}</span>`;
-  return `<li class="todo-item${item.done ? ' done' : ''}" data-todo-id="${esc(item.id)}"${by ? ` title="${esc(by)}"` : ''}>
-    <input type="checkbox" data-todo-tick="${esc(item.id)}" ${item.done ? 'checked' : ''} aria-label="${esc(item.done ? `Untick: ${item.text}` : `Done: ${item.text}`)}">
-    ${text}
-    ${item.mine && !editing ? `<button type="button" class="todo-delete" data-todo-delete="${esc(item.id)}" title="Delete" aria-label="Delete: ${esc(item.text)}">×</button>` : ''}
+  const by = todoByline(item);
+  const muted = todoIsDerived(item) && item.mayDecide === false;
+  return `<li class="todo-item${todoClosed(item) ? ' done' : ''}${muted ? ' muted' : ''}" data-todo-id="${esc(item.id)}"${by ? ` title="${esc(by)}"` : ''}>
+    ${todoMarkHtml(item, 'card')}
+    <button type="button" class="todo-text" data-todo-open="${esc(item.id)}">${esc(item.title)}</button>
+    ${item.dismissed ? '<span class="todo-tag">Not now</span>' : ''}
   </li>`;
 }
 
@@ -17677,28 +17864,38 @@ function todoAllDoneHtml(v, targets) {
     ${several && open ? `<ul class="todo-prs" id="todo-prs">${rows}</ul>` : ''}`;
 }
 
-function todoSection(v) {
-  const items = v.todos?.items || [];
+// What the card and the overlay show: the items, minus a Review the card's
+// "All done → Confirm" already offers (one Confirm, never two).
+function todoView(v) {
+  const all = sortedTodos(v.todos?.items || []);
   const targets = todoConfirmTargets(v);
+  const open = all.filter((item) => !todoClosed(item) && !todoIsReview(item));
   // Someone else's Review reads "All done" only on a list that had items: a
   // card that never had one shows only for a Confirm that is the reader's.
-  const allDone = !items.some((item) => !item.done)
-    && targets.some((target) => target.mine || (items.length && (target.other || target.pending)));
+  const listed = all.filter((item) => !todoIsReview(item));
+  const allDone = !open.length && targets.some((target) => target.mine || (listed.length && (target.other || target.pending)));
+  const items = allDone ? listed : all;
+  return { items, targets, allDone };
+}
+
+function todoSection(v) {
+  const { items, targets, allDone } = todoView(v);
   const adding = S.todoDraft?.taskId === v.taskId ? S.todoDraft : null;
   if (!items.length && !allDone && !adding) return '';
-  const open = (owner) => items.filter((item) => !item.done && item.owner === owner);
-  const done = items.filter((item) => item.done);
+  const open = (owner) => items.filter((item) => !todoClosed(item) && item.owner === owner);
+  const done = items.filter(todoClosed);
   const group = (owner, title) => open(owner).length ? `<div class="todo-group" data-owner="${owner}"><div class="todo-gh">${title}</div>
       <ul class="todo-list">${open(owner).map(todoItemHtml).join('')}</ul></div>` : '';
   const showDone = S.todoDoneOpen === v.taskId;
   // Its own live key: an item arriving while one is typed keeps the field, its text and caret.
   const add = adding ? `<div class="todo-add-row" id="todo-add-row" data-live-key="${esc(adding.owner)}">
       <button type="button" class="todo-owner" id="todo-owner" data-owner="${adding.owner}" title="Who does it">${adding.owner === 'you' ? 'You' : 'Agent'}</button>
-      <input class="todo-input" id="todo-new" value="${esc(adding.text || '')}" maxlength="200" placeholder="Add a to-do" aria-label="New to-do">
+      <input class="todo-input" id="todo-new" value="${esc(adding.text || '')}" maxlength="${TODO_TITLE_MAX}" placeholder="Add a to-do" aria-label="New to-do">
     </div>` : '';
-  const key = JSON.stringify([items.map((item) => [item.id, item.text, item.done, item.owner]), targets, adding?.owner ?? null, S.todoEdit?.id, showDone, S.todoPrsOpen === v.taskId]);
+  const key = JSON.stringify([items.map((item) => [item.id, item.title, item.done, item.dismissed?.at, item.owner, item.mayDecide, item.waitingOn]),
+    targets, adding?.owner ?? null, showDone, S.todoPrsOpen === v.taskId]);
   return `<section class="rail-sec todo-card" id="task-todos" data-live-key="${esc(key)}">
-    <div class="rail-h">To-do<button type="button" class="todo-plus" id="todo-plus" title="Add a to-do" aria-label="Add a to-do">+</button></div>
+    <div class="rail-h">To-do<span class="todo-h-tools">${items.length ? `<button type="button" class="todo-plus" id="todo-expand" title="Open the list" aria-label="Open the to-do list">${ICON.expand}</button>` : ''}<button type="button" class="todo-plus" id="todo-plus" title="Add a to-do" aria-label="Add a to-do">+</button></span></div>
     ${group('you', 'You')}${group('agent', 'Agent')}${add}
     ${done.length ? `<button type="button" class="todo-done-toggle" id="todo-done-toggle" aria-expanded="${showDone}">${done.length} done</button>
       ${showDone ? `<ul class="todo-list todo-done-list">${done.map(todoItemHtml).join('')}</ul>` : ''}` : ''}
@@ -17710,10 +17907,12 @@ function todoSection(v) {
 // brings no change notice back to it).
 async function todoRequest(v, method, itemId, body) {
   const base = `/api/tasks/${encodeURIComponent(v.taskId)}/todos`;
+  let ok = true;
   try {
     await api(itemId ? `${base}/${encodeURIComponent(itemId)}` : base, { method, ...(body ? { body: JSON.stringify(body) } : {}) });
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { ok = false; toast(e.message, true); }
   await refreshTask('todos');
+  return ok;
 }
 
 // Patch the list in hand at once, so a tick shows before the server answers.
@@ -17722,11 +17921,38 @@ function todoPatchLocal(v, id, change) {
   const item = items?.find((candidate) => candidate.id === id);
   if (item) Object.assign(item, change);
   scheduleTaskPageRender();
+  paintTodoOverlay();
+}
+
+// Ignore or Not now, by the route the server named for it (its request's own
+// Ignore, or the list's for a question): hidden at once, then read again.
+async function dismissTodo(v, item) {
+  const route = item?.dismissRoute;
+  if (!route?.path) return;
+  todoPatchLocal(v, item.id, { dismissed: { at: Date.now(), byLabel: 'You' } });
+  try {
+    await api(route.path, { method: route.method || 'POST', body: JSON.stringify(route.body ?? {}) });
+    toast(item.dismiss === 'not-now' ? 'Not now' : 'Request ignored');
+  } catch (e) { toast(e.message, true); }
+  await refreshTask('todos');
+}
+
+// Put list items in this order (derived ones keep their place): shown at once, saved.
+async function reorderTodos(v, order) {
+  const items = v.todos?.items || [];
+  order.forEach((id, index) => { const item = items.find((candidate) => candidate.id === id); if (item) item.position = index + 1; });
+  scheduleTaskPageRender();
+  paintTodoOverlay();
+  try {
+    await api(`/api/tasks/${encodeURIComponent(v.taskId)}/todos`, { method: 'PUT', body: JSON.stringify({ order }) });
+  } catch (e) { toast(e.message, true); }
+  await refreshTask('todos');
 }
 
 function wireTodos() {
   const card = document.getElementById('task-todos');
   const plus = document.getElementById('todo-plus');
+  paintTodoOverlay();
   if (!card && !plus) return;
   // Kept across repaints while its state is unchanged (data-live-key): wired
   // once, so its handlers read the page's current view, not this render's.
@@ -17748,7 +17974,7 @@ function wireTodos() {
     todoRequest(view(), 'PATCH', id, { done });
   });
   card.addEventListener('click', async (event) => {
-    const target = event.target.closest('button, [data-todo-edit-open]');
+    const target = event.target.closest('button');
     if (!target) return;
     if (target.id === 'todo-owner') {
       S.todoDraft = { ...S.todoDraft, owner: S.todoDraft?.owner === 'you' ? 'agent' : 'you', text: document.getElementById('todo-new')?.value || '' };
@@ -17760,15 +17986,10 @@ function wireTodos() {
     } else if (target.id === 'todo-prs-toggle') {
       S.todoPrsOpen = S.todoPrsOpen === view().taskId ? null : view().taskId;
       scheduleTaskPageRender();
-    } else if (target.dataset.todoDelete) {
-      const id = target.dataset.todoDelete;
-      view().todos.items = view().todos.items.filter((item) => item.id !== id);
-      scheduleTaskPageRender();
-      await todoRequest(view(), 'DELETE', id);
-    } else if (target.dataset.todoEditOpen) {
-      S.todoEdit = { taskId: view().taskId, id: target.dataset.todoEditOpen };
-      S.todoFocus = 'edit';
-      scheduleTaskPageRender();
+    } else if (target.dataset.todoOpen) {
+      openTodoOverlay(view(), target.dataset.todoOpen);
+    } else if (target.id === 'todo-expand') {
+      openTodoOverlay(view());
     } else if (target.id === 'todo-confirm') {
       await confirmFromTodos(view(), target, todoConfirmTargets(view()).filter((t) => t.mine));
     } else if (target.dataset.todoConfirmOne) {
@@ -17780,33 +18001,25 @@ function wireTodos() {
     if (!input) return;
     if (event.key === 'Escape') {
       event.preventDefault(); event.stopPropagation();
-      S.todoDraft = null; S.todoEdit = null;
+      S.todoDraft = null;
       scheduleTaskPageRender();
       return;
     }
     if (event.key !== 'Enter' || event.isComposing) return;
     event.preventDefault();
-    const text = input.value.trim();
-    if (input.id === 'todo-new') {
-      if (!text) return;
-      const owner = S.todoDraft?.owner || 'agent';
-      // The row stays open for the next one; the new item shows as it is saved.
-      S.todoDraft = { taskId: view().taskId, owner, text: '' };
-      S.todoFocus = 'new';
-      input.value = '';
-      (view().todos ||= { items: [], reviewsForYou: [] }).items.push({ id: `pending-${Date.now()}`, text, owner, done: false, mine: true });
-      scheduleTaskPageRender();
-      await todoRequest(view(), 'POST', null, { text, owner });
-    } else if (input.dataset.todoEdit) {
-      const id = input.dataset.todoEdit;
-      S.todoEdit = null;
-      if (text) todoPatchLocal(view(), id, { text }); else scheduleTaskPageRender();
-      if (text) await todoRequest(view(), 'PATCH', id, { text });
-    }
+    const title = input.value.trim();
+    if (input.id !== 'todo-new' || !title) return;
+    const owner = S.todoDraft?.owner || 'agent';
+    // The row stays open for the next one; the new item shows as it is saved.
+    S.todoDraft = { taskId: view().taskId, owner, text: '' };
+    S.todoFocus = 'new';
+    input.value = '';
+    (view().todos ||= { items: [], reviewsForYou: [] }).items.push({ id: `pending-${Date.now()}`, title, owner, done: false, mine: true, createdAt: Date.now() });
+    scheduleTaskPageRender();
+    await todoRequest(view(), 'POST', null, { title, owner });
   });
   card.addEventListener('input', (event) => {
     if (event.target.id === 'todo-new' && S.todoDraft) S.todoDraft.text = event.target.value;
-    if (event.target.dataset?.todoEdit && S.todoEdit) S.todoEdit.text = event.target.value;
   });
   card.addEventListener('focusout', (event) => {
     // Leaving an empty new-item row (not for its owner chip) closes it.
@@ -17821,7 +18034,7 @@ function restoreTodoFocus() {
   const focus = S.todoFocus;
   if (!focus) return;
   S.todoFocus = null;
-  const input = focus === 'new' ? document.getElementById('todo-new') : document.querySelector('#task-todos [data-todo-edit]');
+  const input = document.getElementById('todo-new');
   if (!input || document.activeElement === input) return;
   input.focus();
   input.setSelectionRange(input.value.length, input.value.length);
@@ -17834,6 +18047,437 @@ async function confirmFromTodos(v, button, targets) {
   for (const target of targets.filter((t) => t.kind === 'branch')) await approvePullRequest(target.id);
   const own = targets.find((t) => t.kind === 'own');
   if (own) await runTaskAction(v, 'confirm', button);
+}
+
+// ── to-do overlay ──
+// The whole list, as a dialog (a full-screen sheet on a phone and in the
+// phone apps): each item's markdown, forms answered in place, ticking, adding,
+// editing title and body (Write/Preview), deleting one's own, dragging to
+// reorder, done items shown or hidden. ↑/↓ move, Enter opens, Space ticks,
+// Alt+↑/↓ moves an item, Esc closes. `S.todoOverlay`: { taskId, expanded
+// (Set of ids), focus (id), showDone, edit: {id, title, body, preview}, add }.
+
+function openTodoOverlay(v, itemId) {
+  const state = S.todoOverlay?.taskId === v.taskId ? S.todoOverlay
+    : { taskId: v.taskId, expanded: new Set(), showDone: false, returnFocus: document.activeElement };
+  if (!S.todoOverlay) state.returnFocus = document.activeElement;
+  if (itemId) {
+    state.expanded.add(itemId);
+    state.focus = itemId;
+    const item = (v.todos?.items || []).find((candidate) => candidate.id === itemId);
+    if (item && todoClosed(item)) state.showDone = true;
+  }
+  state.scrollTo = itemId || null;
+  state.path = location.pathname;
+  S.todoOverlay = state;
+  paintTodoOverlay();
+}
+
+function closeTodoOverlay() {
+  const state = S.todoOverlay;
+  S.todoOverlay = null;
+  document.getElementById('todo-overlay')?.remove();
+  const back = state?.returnFocus;
+  if (back?.isConnected) back.focus?.();
+  else document.querySelector(`#task-todos [data-todo-open="${CSS.escape(state?.focus || '')}"]`)?.focus?.();
+}
+
+// A markdown body, through the console's renderer and its sanitising.
+function todoMarkdownHtml(body) {
+  return `<div class="todo-md md">${renderMarkdown(String(body || ''))}</div>`;
+}
+
+// Title and body fields, with Write/Preview for the body (`which`: 'edit' or 'add').
+function todoEditorHtml(which, draft) {
+  const preview = !!draft.preview;
+  return `<div class="todo-editor" data-todo-editor="${which}">
+    <input class="todo-input todo-title-input" data-todo-field="title" value="${esc(draft.title || '')}" maxlength="${TODO_TITLE_MAX}" placeholder="Title" aria-label="Title">
+    <div class="todo-editor-tabs segmented" role="group" aria-label="Details">
+      <button type="button" aria-pressed="${!preview}" data-todo-preview="0">Write</button>
+      <button type="button" aria-pressed="${preview}" data-todo-preview="1">Preview</button>
+    </div>
+    ${preview ? `<div class="todo-preview">${draft.body?.trim() ? todoMarkdownHtml(draft.body) : '<span class="setting-muted">Nothing to preview</span>'}</div>`
+      : `<textarea class="todo-body-input" data-todo-field="body" rows="5" placeholder="Details (markdown)" aria-label="Details (markdown)">${esc(draft.body || '')}</textarea>`}
+    <div class="todo-editor-actions">
+      ${which === 'add' ? `<button type="button" class="todo-owner" data-todo-add-owner data-owner="${draft.owner}" title="Who does it">${draft.owner === 'you' ? 'You' : 'Agent'}</button>` : ''}
+      <span class="q-spacer"></span>
+      <button type="button" class="btn sm" data-todo-cancel>Cancel</button>
+      <button type="button" class="btn sm primary" data-todo-save data-submit>${which === 'add' ? 'Add' : 'Save'}</button>
+    </div>
+  </div>`;
+}
+
+// One item of the overlay; its key changes only with what it shows.
+function todoOverlayItemHtml(v, item, state) {
+  const expanded = state.expanded.has(item.id);
+  const editing = state.edit?.id === item.id;
+  const derived = todoIsDerived(item);
+  const muted = derived && item.mayDecide === false;
+  const draggable = !derived && !todoClosed(item);
+  const by = todoByline(item);
+  const dismiss = derived && item.dismiss && item.dismissRoute && !todoClosed(item) && item.mayDecide !== false
+    ? `<button type="button" class="todo-delete" data-todo-dismiss="${esc(item.id)}" title="${esc(todoDismissTip(item.dismiss))}" aria-label="${esc(item.dismiss === 'not-now' ? 'Not now' : 'Ignore')}">✕</button>` : '';
+  let detail = '';
+  if (expanded && editing) detail = todoEditorHtml('edit', state.edit);
+  else if (expanded) {
+    const form = derived && item.form && !todoClosed(item) && item.mayDecide !== false
+      ? withMessageForms(renderMarkdown(`\`\`\`form\n${item.form}\n\`\`\``), { key: `todo:${item.id}`, live: true }, v) : '';
+    const act = derived && !todoClosed(item) && item.mayDecide !== false && !form
+      ? (item.kind === 'question' || item.kind === 'attention'
+        ? '<button type="button" class="btn sm" data-todo-reply>Reply</button>'
+        : item.path ? `<a class="btn sm" data-spa href="${esc(item.path)}" data-todo-go>Open</a>` : '') : '';
+    const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>` : '';
+    const own = item.mine && !derived
+      ? `<button type="button" class="btn sm ghost" data-todo-edit="${esc(item.id)}">Edit</button><button type="button" class="btn sm ghost danger" data-todo-delete="${esc(item.id)}">Delete</button>` : '';
+    const meta = by ? `<span class="todo-meta">${esc(by)}</span>` : '';
+    detail = `<div class="todo-detail">
+      ${item.body ? todoMarkdownHtml(item.body) : ''}
+      ${form ? `<div class="todo-form" data-form-author="${esc(item.formAuthor || '')}">${form}</div>` : ''}
+      <div class="todo-detail-foot">${act}${waiting}${meta}<span class="q-spacer"></span>${own}</div>
+    </div>`;
+  }
+  const key = JSON.stringify([item.id, item.title, item.body, item.done, item.dismissed?.at, item.mayDecide, item.waitingOn, item.form, item.mine,
+    item.doneByLabel, expanded, editing && `editing:${!!state.edit.preview}`, item.position]);
+  return `<li class="todo-ov-item${todoClosed(item) ? ' done' : ''}${muted ? ' muted' : ''}${expanded ? ' open' : ''}" data-todo-id="${esc(item.id)}" data-owner="${esc(item.owner)}"
+      data-key="${esc(key)}" tabindex="-1" role="treeitem" aria-expanded="${expanded}"${draggable ? ' data-draggable' : ''}>
+    <div class="todo-ov-row">
+      ${draggable ? '<span class="todo-grip" title="Drag to reorder (Alt+↑/↓)" aria-hidden="true">⋮⋮</span>' : '<span class="todo-grip-gap"></span>'}
+      ${todoMarkHtml(item, 'overlay')}
+      <button type="button" class="todo-ov-title" data-todo-toggle="${esc(item.id)}" tabindex="-1"${muted && item.waitingOn ? ` title="${esc(`Waiting on ${item.waitingOn}`)}"` : ''}>${esc(item.title)}</button>
+      ${item.dismissed ? '<span class="todo-tag">Not now</span>' : ''}
+      ${dismiss}
+      <span class="todo-chevron" aria-hidden="true">${expanded ? '▾' : '▸'}</span>
+    </div>
+    ${detail}
+  </li>`;
+}
+
+// The overlay's rows: group headings, then items, then the add row — one flat
+// list, so a repaint can keep every row whose key is unchanged (an open editor,
+// a half-filled form, the caret) and replace only what changed.
+function todoOverlayRows(v, state) {
+  const { items } = todoView(v);
+  const shown = state.showDone ? items : items.filter((item) => !todoClosed(item));
+  const rows = [];
+  for (const [owner, label] of [['you', 'You'], ['agent', 'Agent']]) {
+    const mine = shown.filter((item) => item.owner === owner);
+    if (!mine.length) continue;
+    rows.push(`<li class="todo-ov-gh" data-key="gh:${owner}" role="presentation">${label}</li>`);
+    rows.push(...mine.map((item) => todoOverlayItemHtml(v, item, state)));
+  }
+  if (!rows.length && !state.add) rows.push('<li class="todo-ov-empty setting-muted" data-key="empty" role="presentation">Nothing open</li>');
+  if (state.add) rows.push(`<li class="todo-ov-add" data-key="${esc(`add:${state.add.owner}:${!!state.add.preview}`)}" role="presentation">${todoEditorHtml('add', state.add)}</li>`);
+  return rows.join('');
+}
+
+// Draw (or redraw) the overlay from S.view, keeping rows that did not change.
+function paintTodoOverlay() {
+  const state = S.todoOverlay;
+  const v = S.view;
+  const existing = document.getElementById('todo-overlay');
+  if (!state || !v || v.taskId !== state.taskId) { if (existing) { S.todoOverlay = null; existing.remove(); } return; }
+  const done = todoView(v).items.filter(todoClosed).length;
+  const sheet = nativeApp() || !!window.matchMedia?.('(max-width: 640px)').matches;
+  let host = existing;
+  if (!host) {
+    host = document.createElement('div');
+    host.id = 'todo-overlay';
+    host.className = 'todo-scrim';
+    host.innerHTML = `<div class="todo-dialog" role="dialog" aria-modal="true" aria-labelledby="todo-ov-title">
+      <div class="todo-ov-head"><span id="todo-ov-title">To-do</span><span class="q-spacer"></span>
+        <button type="button" class="btn sm ghost" id="todo-ov-done" aria-pressed="false"></button>
+        <button type="button" class="icon-btn" id="todo-ov-add" title="Add a to-do" aria-label="Add a to-do">${ICON.plus}</button>
+        <button type="button" class="icon-btn" id="todo-ov-close" title="Close (Esc)" aria-label="Close">✕</button></div>
+      <ul class="todo-ov-list" id="todo-ov-list" role="tree" aria-labelledby="todo-ov-title"></ul>
+    </div>`;
+    (document.getElementById('modal-root') || document.body).appendChild(host);
+    wireTodoOverlay(host);
+  }
+  host.classList.toggle('sheet', sheet);
+  const doneBtn = host.querySelector('#todo-ov-done');
+  doneBtn.hidden = !done;
+  doneBtn.textContent = state.showDone ? `Hide ${done} done` : `Show ${done} done`;
+  doneBtn.setAttribute('aria-pressed', String(!!state.showDone));
+  const list = host.querySelector('#todo-ov-list');
+  const scroll = list.scrollTop;
+  const template = document.createElement('template');
+  template.innerHTML = todoOverlayRows(v, state);
+  const old = new Map([...list.children].map((row) => [row.dataset.key, row]));
+  const next = [...template.content.children].map((row) => old.get(row.dataset.key) || row);
+  const active = document.activeElement;
+  next.forEach((row, index) => { if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null); });
+  while (list.children.length > next.length) list.lastElementChild.remove();
+  list.scrollTop = scroll;
+  // One row is reached by Tab (roving): the focused one, else the first.
+  const rowEls = [...list.querySelectorAll('.todo-ov-item')];
+  const current = rowEls.find((row) => row.dataset.todoId === state.focus) || rowEls[0];
+  rowEls.forEach((row) => { row.tabIndex = row === current ? 0 : -1; });
+  if (active && active.isConnected && host.contains(active) && document.activeElement !== active) active.focus();
+  wireMessageForms(list, v);
+  typesetMath(list);
+  if (state.scrollTo) {
+    const row = list.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(state.scrollTo)}"]`);
+    state.scrollTo = null;
+    if (row) { row.scrollIntoView({ block: 'nearest' }); row.focus({ preventScroll: true }); }
+  } else if (!host.contains(document.activeElement)) {
+    const row = state.focus && list.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(state.focus)}"]`);
+    (row || host.querySelector('#todo-ov-close')).focus({ preventScroll: true });
+  }
+  if (state.focusField) {
+    const field = list.querySelector(`[data-todo-editor="${state.focusField}"] [data-todo-field="${state.focusFieldName || 'title'}"]`);
+    state.focusField = null;
+    if (field) { field.focus(); field.setSelectionRange?.(field.value.length, field.value.length); }
+  }
+}
+
+// Which item a row of the overlay is.
+function todoOverlayItem(id) { return (S.view?.todos?.items || []).find((item) => item.id === id); }
+
+function wireTodoOverlay(host) {
+  const list = host.querySelector('#todo-ov-list');
+  const state = () => S.todoOverlay;
+  const v = () => S.view;
+  const rows = () => [...list.querySelectorAll('.todo-ov-item')];
+  const repaint = () => paintTodoOverlay();
+  const focusRow = (row) => { if (!row) return; state().focus = row.dataset.todoId; row.focus(); row.scrollIntoView({ block: 'nearest' }); };
+  const toggle = (id) => {
+    const expanded = state().expanded;
+    if (expanded.has(id)) expanded.delete(id); else expanded.add(id);
+    state().focus = id;
+    repaint();
+  };
+  const tick = (id) => {
+    const item = todoOverlayItem(id);
+    if (!item || todoIsDerived(item)) return;
+    // With done items hidden, a ticked one goes: the next one takes the focus.
+    if (!item.done && !state().showDone) {
+      const all = rows();
+      const at = all.findIndex((row) => row.dataset.todoId === id);
+      const next = all[at + 1] || all[at - 1];
+      if (next && state().focus === id) state().focus = next.dataset.todoId;
+    }
+    const done = !item.done;
+    todoPatchLocal(v(), id, { done });
+    todoRequest(v(), 'PATCH', id, { done });
+  };
+  const listOrder = () => sortedTodos((v().todos?.items || []).filter((item) => !todoIsDerived(item))).map((item) => item.id);
+  // Move one list item next to another of its group (by drag or Alt+↑/↓).
+  const moveItem = (id, beforeId, after) => {
+    const moving = todoOverlayItem(id);
+    const target = todoOverlayItem(beforeId);
+    if (!moving || !target || moving === target || todoIsDerived(target) || target.owner !== moving.owner) return;
+    const order = listOrder().filter((candidate) => candidate !== id);
+    order.splice(order.indexOf(beforeId) + (after ? 1 : 0), 0, id);
+    state().focus = id;
+    reorderTodos(v(), order);
+  };
+  const saveEditor = async (which) => {
+    const st = state();
+    const draft = which === 'add' ? st.add : st.edit;
+    if (!draft) return;
+    const title = String(draft.title || '').replace(/\s+/g, ' ').trim();
+    if (!title) { st.focusField = which; repaint(); return; }
+    const body = String(draft.body || '');
+    if (which === 'add') {
+      st.add = null;
+      const owner = draft.owner || 'agent';
+      (v().todos ||= { items: [], reviewsForYou: [] }).items.push({ id: `pending-${Date.now()}`, title, ...(body.trim() ? { body } : {}), owner,
+        done: false, mine: true, createdBy: 'me', createdAt: Date.now() });
+      repaint();
+      scheduleTaskPageRender();
+      await todoRequest(v(), 'POST', null, { title, owner, ...(body.trim() ? { body } : {}) });
+    } else {
+      st.edit = null;
+      const item = todoOverlayItem(draft.id);
+      const change = { ...(item?.title !== title ? { title } : {}), ...((item?.body || '') !== body.trim() ? { body: body.trim() || null } : {}) };
+      todoPatchLocal(v(), draft.id, { title, body: body.trim() || undefined });
+      if (Object.keys(change).length) await todoRequest(v(), 'PATCH', draft.id, change);
+    }
+  };
+  const cancelEditor = (which) => {
+    if (which === 'add') state().add = null; else state().edit = null;
+    repaint();
+    const row = state().focus && list.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(state().focus)}"]`);
+    (row || host.querySelector('#todo-ov-close')).focus();
+  };
+
+  host.addEventListener('click', async (event) => {
+    if (event.target === host) { closeTodoOverlay(); return; }
+    // A link to another page of the console (in a body) leaves the overlay behind.
+    const link = event.target.closest('a[data-spa]:not([data-todo-go]), a[data-app-link]');
+    if (link && link.target !== '_blank' && !isNewTabClick(event)) { setTimeout(closeTodoOverlay); return; }
+    const button = event.target.closest('button, a[data-todo-go]');
+    if (!button) {
+      const row = event.target.closest('.todo-ov-item');
+      if (row && !event.target.closest('.todo-detail, input, textarea, form')) toggle(row.dataset.todoId);
+      return;
+    }
+    const st = state();
+    if (button.id === 'todo-ov-close') closeTodoOverlay();
+    else if (button.id === 'todo-ov-done') { st.showDone = !st.showDone; repaint(); }
+    else if (button.id === 'todo-ov-add') { st.add = st.add || { owner: 'agent', title: '', body: '' }; st.focusField = 'add'; repaint(); list.querySelector('.todo-ov-add')?.scrollIntoView({ block: 'nearest' }); }
+    else if (button.dataset.todoToggle) toggle(button.dataset.todoToggle);
+    else if (button.dataset.todoDismiss) await dismissTodo(v(), todoOverlayItem(button.dataset.todoDismiss));
+    else if (button.dataset.todoEdit) {
+      const item = todoOverlayItem(button.dataset.todoEdit);
+      st.edit = { id: item.id, title: item.title, body: item.body || '' };
+      st.focusField = 'edit';
+      repaint();
+    } else if (button.dataset.todoDelete) {
+      const id = button.dataset.todoDelete;
+      v().todos.items = v().todos.items.filter((item) => item.id !== id);
+      repaint();
+      scheduleTaskPageRender();
+      await todoRequest(v(), 'DELETE', id);
+    } else if (button.dataset.todoPreview !== undefined) {
+      const which = button.closest('[data-todo-editor]').dataset.todoEditor;
+      const draft = which === 'add' ? st.add : st.edit;
+      if (draft) { draft.preview = button.dataset.todoPreview === '1'; repaint(); }
+    } else if (button.hasAttribute('data-todo-add-owner')) {
+      st.add.owner = st.add.owner === 'you' ? 'agent' : 'you';
+      repaint();
+    } else if (button.hasAttribute('data-todo-save')) await saveEditor(button.closest('[data-todo-editor]').dataset.todoEditor);
+    else if (button.hasAttribute('data-todo-cancel')) cancelEditor(button.closest('[data-todo-editor]').dataset.todoEditor);
+    else if (button.hasAttribute('data-todo-reply')) {
+      closeTodoOverlay();
+      const input = document.querySelector('.followup-box[data-role="do"] .followup-input') || document.querySelector('.followup-input');
+      input?.focus();
+    } else if (button.hasAttribute('data-todo-go')) {
+      // The task's own page: the request's card is in the conversation.
+      closeTodoOverlay();
+      setTimeout(() => document.getElementById('task-approval-requests')?.scrollIntoView({ block: 'center' }), 50);
+    }
+  });
+  host.addEventListener('change', (event) => {
+    const id = event.target.dataset?.todoTick;
+    if (id) tick(id);
+  });
+  host.addEventListener('input', (event) => {
+    const field = event.target.dataset?.todoField;
+    if (!field) return;
+    const which = event.target.closest('[data-todo-editor]').dataset.todoEditor;
+    const draft = which === 'add' ? state().add : state().edit;
+    if (draft) draft[field] = event.target.value;
+  });
+  // Drag a list item by its grip; it drops before or after another of its group.
+  let dragging = null;
+  list.addEventListener('pointerdown', (event) => {
+    const grip = event.target.closest('.todo-grip');
+    const row = grip?.closest('.todo-ov-item[data-draggable]');
+    if (row) row.draggable = true;
+  });
+  list.addEventListener('dragstart', (event) => {
+    const row = event.target.closest?.('.todo-ov-item[data-draggable]');
+    if (!row) return;
+    dragging = row.dataset.todoId;
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData('text/plain', dragging);
+    row.classList.add('dragging');
+  });
+  list.addEventListener('dragover', (event) => {
+    const row = event.target.closest?.('.todo-ov-item[data-draggable]');
+    if (!dragging || !row || row.dataset.owner !== todoOverlayItem(dragging)?.owner) return;
+    event.preventDefault();
+    const after = event.clientY > row.getBoundingClientRect().top + row.getBoundingClientRect().height / 2;
+    list.querySelectorAll('.drop-before, .drop-after').forEach((el) => el.classList.remove('drop-before', 'drop-after'));
+    row.classList.add(after ? 'drop-after' : 'drop-before');
+  });
+  list.addEventListener('drop', (event) => {
+    const row = event.target.closest?.('.todo-ov-item[data-draggable]');
+    if (!dragging || !row) return;
+    event.preventDefault();
+    const after = row.classList.contains('drop-after');
+    moveItem(dragging, row.dataset.todoId, after);
+  });
+  list.addEventListener('dragend', () => {
+    list.querySelectorAll('.dragging, .drop-before, .drop-after').forEach((el) => el.classList.remove('dragging', 'drop-before', 'drop-after'));
+    list.querySelectorAll('[draggable="true"]').forEach((el) => { el.draggable = false; });
+    dragging = null;
+  });
+  // Keys stay in the dialog: the page's shortcuts never see them.
+  host.addEventListener('keydown', async (event) => {
+    event.stopPropagation();
+    const typing = event.target.matches?.('input:not([type=checkbox]):not([type=radio]), textarea, select, [contenteditable]');
+    const editor = event.target.closest?.('[data-todo-editor]');
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      if (editor) cancelEditor(editor.dataset.todoEditor);
+      else closeTodoOverlay();
+      return;
+    }
+    if (event.key === 'Tab') {
+      // Focus stays in the dialog.
+      const focusable = [...host.querySelectorAll('button:not([disabled]):not([tabindex="-1"]), [href], input:not([tabindex="-1"]), textarea, select, .todo-ov-item[tabindex="0"]')]
+        .filter((el) => el.offsetParent !== null || el === document.activeElement);
+      const first = focusable[0];
+      const last = focusable.at(-1);
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
+      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+      return;
+    }
+    if (editor && event.key === 'Enter' && (event.metaKey || event.ctrlKey || (event.target.dataset.todoField === 'title' && !event.isComposing))) {
+      event.preventDefault();
+      await saveEditor(editor.dataset.todoEditor);
+      return;
+    }
+    if (typing || event.target.closest?.('form')) return;
+    const row = event.target.closest?.('.todo-ov-item');
+    const all = rows();
+    const at = row ? all.indexOf(row) : -1;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const down = event.key === 'ArrowDown';
+      if (event.altKey && row?.hasAttribute('data-draggable')) {
+        const group = all.filter((candidate) => candidate.dataset.owner === row.dataset.owner && candidate.hasAttribute('data-draggable'));
+        const neighbour = group[group.indexOf(row) + (down ? 1 : -1)];
+        if (neighbour) moveItem(row.dataset.todoId, neighbour.dataset.todoId, down);
+        return;
+      }
+      focusRow(all[at < 0 ? 0 : Math.max(0, Math.min(all.length - 1, at + (down ? 1 : -1)))]);
+    } else if (event.key === 'Home' || event.key === 'End') {
+      event.preventDefault();
+      focusRow(event.key === 'Home' ? all[0] : all.at(-1));
+    } else if (row && event.target === row && event.key === 'Enter') {
+      event.preventDefault();
+      toggle(row.dataset.todoId);
+    } else if (row && event.target === row && event.key === ' ') {
+      event.preventDefault();
+      const item = todoOverlayItem(row.dataset.todoId);
+      if (item && !todoIsDerived(item)) tick(item.id);
+      else toggle(row.dataset.todoId);
+    }
+  });
+  list.addEventListener('focusin', (event) => {
+    const row = event.target.closest?.('.todo-ov-item');
+    if (!row || !state()) return;
+    state().focus = row.dataset.todoId;
+    list.querySelectorAll('.todo-ov-item').forEach((el) => { el.tabIndex = el === row ? 0 : -1; });
+  });
+}
+
+// A waiting card's ✕: the derived "You" item the card shows, when it can be put off.
+// (Self-contained: the conversation's tests extract it alone.)
+function waitDismissHtml(v, match) {
+  const item = (v?.todos?.items || []).find((candidate) => candidate.kind && match(candidate) && candidate.dismiss && candidate.dismissRoute
+    && !candidate.done && !candidate.dismissed && candidate.mayDecide !== false);
+  if (!item) return '';
+  const notNow = item.dismiss === 'not-now';
+  return `<button type="button" class="btn sm ghost wait-dismiss" data-wait-dismiss="${esc(item.id)}" title="${esc(todoDismissTip(item.dismiss))}" aria-label="${notNow ? 'Not now' : 'Ignore'}">✕</button>`;
+}
+function todoDismissTip(kind) {
+  return kind === 'not-now' ? 'Not now: hide it without answering. It comes back if the agent asks again.'
+    : 'Ignore: stop notifying anyone. It stays answerable.';
+}
+function wireWaitDismiss(root, v) {
+  root?.querySelectorAll('[data-wait-dismiss]:not([data-wired])').forEach((button) => {
+    button.dataset.wired = '1';
+    button.addEventListener('click', () => {
+      const item = (S.view?.todos?.items || []).find((candidate) => candidate.id === button.dataset.waitDismiss);
+      if (!item) return;
+      button.disabled = true;
+      dismissTodo(S.view || v, item);
+    });
+  });
 }
 
 // The fields the Parameters tab shows: the workflow's task fields plus one
@@ -19627,7 +20271,7 @@ async function refreshHostDiag() {
   if (S.hostDiagEpoch !== epoch) return;
   const el = $('#host-diag');
   if (el && S.tab === 'installation') el.innerHTML = hostDiagHtml(diag);
-  if (S.tab === 'installation') { clearTimeout(S.hostDiagTimer); S.hostDiagTimer = setTimeout(refreshHostDiag, 5000); }
+  if (S.tab === 'installation') { clearTimeout(S.hostDiagTimer); S.hostDiagTimer = setTimeout(() => automatic('host', refreshHostDiag), 5000); }
 }
 
 // ── processes (task manager) ─────────────────────────────────────────────────
@@ -19745,7 +20389,7 @@ async function refreshProcPanel(now = false) {
     el.innerHTML = procPanelHtml(sample);
     wireProcPanel(el);
   }
-  if (S.tab === 'installation') { clearTimeout(S.procTimer); S.procTimer = setTimeout(refreshProcPanel, now ? 1200 : 5000); }
+  if (S.tab === 'installation') { clearTimeout(S.procTimer); S.procTimer = setTimeout(() => automatic('processes', refreshProcPanel), now ? 1200 : 5000); }
 }
 
 // ── agent account status (Settings → Agents) ──────────────────────────────
@@ -20747,10 +21391,10 @@ function insightsIsEmpty(data) {
 // Task transitions arrive over the socket; coalesce a burst into one refresh.
 function scheduleInsightsRefresh() {
   if (S.insightsLiveTimer) return;
-  S.insightsLiveTimer = setTimeout(() => {
+  S.insightsLiveTimer = setTimeout(() => automatic('insights', () => {
     S.insightsLiveTimer = null;
     if (S.tab === 'insights' && !document.hidden) renderInsights({ refresh: true });
-  }, 2000);
+  }), 2000);
 }
 
 function wireInsights() {
@@ -21876,7 +22520,7 @@ function stageFileUpload(pid, file, onProgress, signal) {
       let out = {};
       try { out = JSON.parse(xhr.responseText); } catch {}
       if (xhr.status >= 200 && xhr.status < 300) return resolve(out);
-      reject(Object.assign(new Error(out?.error || `HTTP ${xhr.status}`), { status: xhr.status }));
+      reject(failedResponse({ status: xhr.status, headers: new Headers({ 'retry-after': xhr.getResponseHeader('retry-after') || '' }) }, out));
     };
     // Nothing answered: the connection dropped, or the browser could not read the file.
     xhr.onerror = () => reject(Object.assign(new Error('unsent'), { status: 0 }));
@@ -21987,6 +22631,7 @@ async function uploadFilesInto(pid, dir, itemsOrPromise) {
     const unreadable = [], refused = [];
     const sendOne = async (item) => {
       going.add(item); paint();
+      let limited = 0;
       for (let attempt = 0; ; attempt++) {
         try {
           staged.set(item, await stageFileUpload(pid, item.file, (loaded) => { sent.set(item, loaded); paint(); }, controller.signal));
@@ -22004,6 +22649,12 @@ async function uploadFilesInto(pid, dir, itemsOrPromise) {
           }
           // The server said no to this file (too big, …): the rest go on.
           if (error.status === 400 || error.status === 413) { refused.push({ item, why: error.message }); break; }
+          // Too fast for a limit: wait as long as it says, then go on with this file.
+          if (error.status === 429 && error.retryAfterMs <= 120_000 && limited++ < 20) {
+            await new Promise((done) => setTimeout(done, error.retryAfterMs + Math.random() * 1000));
+            if (tray.cancelled) return;
+            attempt--; continue;
+          }
           // A dropped connection or a busy server: twice more, then the upload stops.
           if (attempt < 2 && (error.status === 0 || error.status >= 500)) { await new Promise((done) => setTimeout(done, 1000 * 3 ** attempt)); continue; }
           throw error;
@@ -22641,10 +23292,11 @@ async function startOfflineFiles(user) {
   await engine.ensureOwner(typeof user === 'object' ? user?.id : user);
   if (!startOfflineFiles.wired) {
     startOfflineFiles.wired = true;
-    window.addEventListener('online', () => offlineSync());
-    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && Date.now() - (offlineSync.at || 0) > 60_000) offlineSync(); });
-    nativePlugin('App')?.addListener?.('resume', () => offlineSync());
-    setInterval(() => offlineSync(), OFFLINE_SYNC_MS);
+    const syncSoon = () => automatic('offline', offlineSync);
+    window.addEventListener('online', syncSoon);
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && Date.now() - (offlineSync.at || 0) > 60_000) syncSoon(); });
+    nativePlugin('App')?.addListener?.('resume', syncSoon);
+    setInterval(syncSoon, OFFLINE_SYNC_MS);
   }
   offlineSync();
 }
@@ -22659,7 +23311,7 @@ function noteOfflineFilesChange(notice) {
   const engine = offlineFiles();
   if (!engine || notice.area !== 'files' || !engine.pins().some((pin) => pin.projectId === notice.projectId)) return;
   clearTimeout(noteOfflineFilesChange.timer);
-  noteOfflineFilesChange.timer = setTimeout(() => offlineSync(), 1500);
+  noteOfflineFilesChange.timer = setTimeout(() => automatic('offline', offlineSync), 1500);
 }
 
 const OFFLINE_ICON = '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="currentColor"/><path d="M8 4.6v5.2m-2.4-2.3L8 9.9l2.4-2.4" fill="none" stroke="var(--surface, #fff)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -25949,7 +26601,7 @@ function agentAccountsCard() {
       <div class="setting-row"><span class="setting-label">API key</span>
         <div class="setting-value">
           <select id="acct-provider" aria-label="Model provider" class="account-provider"><option value="" disabled selected>Provider</option>
-            ${API_KEY_PROVIDERS.map((id) => `<option value="${id}">${ACCOUNT_PROVIDER_LABELS[id]}</option>`).join('')}<option value="other">Other…</option></select>
+            ${apiKeyProviders().map((id) => `<option value="${id}">${ACCOUNT_PROVIDER_LABELS[id]}</option>`).join('')}<option value="other">Other…</option></select>
           <input id="acct-provider-other" hidden placeholder="Provider id, e.g. togetherai" aria-label="Other model provider" class="account-provider" spellcheck="false" />
           <input id="acct-name" placeholder="Name, e.g. work" aria-label="Account name" class="grow" />
           <input id="acct-key" type="password" placeholder="Key" aria-label="API key" class="grow" />
@@ -27430,7 +28082,7 @@ function ignoredChip() {
   return '<span class="chip">ignored</span>';
 }
 function ignoreRequestButton(attribute) {
-  return `<button type="button" class="btn sm" ${attribute}="dismiss" aria-label="Ignore request" title="Ignore: no more notifications. It stays in Approval requests.">×</button>`;
+  return `<button type="button" class="btn sm" ${attribute}="dismiss" aria-label="Ignore request" title="Ignore: stop notifying anyone. It stays answerable.">✕</button>`;
 }
 
 /** Distinct names for a person's accounts of one app: its name, then when each was connected. */
@@ -28802,7 +29454,8 @@ function markTaskAsksRead(taskId) {
   for (const item of items) item.unread = false;
   S.inboxState = inboxState(S.inbox);
   // An inbox fetch already in flight predates this; it must not mark them unread again.
-  S.inboxLoadEpoch = (S.inboxLoadEpoch || 0) + 1;
+  const epochs = S.inboxLoadEpochs ||= new Map();
+  for (const id of new Set(items.map((item) => item.organizationId))) epochs.set(id, (epochs.get(id) || 0) + 1);
   updateBell();
   const byOrganization = new Map();
   for (const item of items) byOrganization.set(item.organizationId, [...(byOrganization.get(item.organizationId) || []), item]);
@@ -28953,7 +29606,9 @@ function nativeRecognitionClass() {
       this.run().catch((error) => {
         if (this.ended) return;
         const text = String(error?.message || error || '');
-        this.onerror?.({ error: error?.error || (/permission|denied|not allowed/i.test(text) ? 'not-allowed' : 'aborted'), message: text });
+        // The plugin says what went wrong in words (Android's SpeechRecognizer, Apple's Speech).
+        this.onerror?.({ error: error?.error || (/permission|denied|not allowed/i.test(text) ? 'not-allowed'
+          : /network|server|connection|internet/i.test(text) ? 'network' : /no match|no speech|speech input/i.test(text) ? 'no-speech' : 'aborted'), message: text });
         this.finish();
       });
     }
@@ -29007,6 +29662,11 @@ const SERVER_SPEECH = {
   floorFrames: 100,
   maxFloor: 0.02,
   timeoutMs: 20_000,
+  /** A phrase that could not be sent goes again after this, doubling up to the cap. */
+  retryMs: 1_000,
+  maxRetryMs: 15_000,
+  /** Offline, a phrase waits for the browser's "online", checking again this often. */
+  offlineCheckMs: 5_000,
 };
 function serverRecognitionClass() {
   if (typeof window === 'undefined' || !S.meta?.serverDictation || !S.organizationId) return null;
@@ -29021,15 +29681,19 @@ class ServerSpeechRecognition {
     this.onpending = null;
     /** Results may land after stop(): the phrase being transcribed when dictation ended. */
     this.flushes = true;
+    /** Called with false while phrases cannot be sent (offline, a dropped request), true once one is. */
+    this.onconnection = null;
+    this.onspeechstart = null;
     this.results = []; this.queue = []; this.segment = null; this.listening = false; this.ended = false; this.failed = false;
+    this.wakers = new Set();
   }
   start() {
     this.listening = true;
     this.run().catch((error) => this.fail(error?.error || (/NotAllowed|Security/.test(error?.name) ? 'not-allowed'
-      : /NotFound|NotReadable|Overconstrained|Abort/.test(error?.name) ? 'audio-capture' : 'network'), error?.message));
+      : /NotFound|NotReadable|Overconstrained|Abort/.test(error?.name) ? 'audio-capture' : 'service'), error?.message));
   }
+  // Recording needs no connection: offline, phrases wait here and are sent once it is back.
   async run() {
-    if (navigator.onLine === false) throw { error: 'network' };
     this.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
     if (!this.listening) return this.release(); // stopped while the browser asked
     this.context = new (window.AudioContext || window.webkitAudioContext)();
@@ -29069,6 +29733,7 @@ class ServerSpeechRecognition {
       segment.lastVoiceAt = now;
     }
     const spoke = segment.voicedMs >= SERVER_SPEECH.minVoiceMs;
+    if (spoke && !segment.spoke) { segment.spoke = true; this.onspeechstart?.(); }
     if (spoke && (now - segment.lastVoiceAt >= SERVER_SPEECH.pauseMs || now - segment.startedAt >= SERVER_SPEECH.maxPhraseMs)) this.cut(true);
     else if (!spoke && now - Math.max(segment.startedAt, segment.lastVoiceAt) >= SERVER_SPEECH.idleMs) this.cut(false);
   }
@@ -29086,24 +29751,38 @@ class ServerSpeechRecognition {
     };
     try { segment.recorder.stop(); } catch { segment.recorder.onstop(); }
   }
+  // Each phrase is kept until it is transcribed or refused: a dropped request,
+  // a timeout, a 5xx or being offline delays its words, never loses them, and a
+  // limit (429) is waited out as Retry-After says. Only a refusal (402, 409, …) ends dictation.
   async send(blob) {
     const entry = { done: false, text: '' };
     this.queue.push(entry);
     this.onpending?.(this.queue.length);
-    try {
-      const language = encodeURIComponent(String(this.lang || '').split('-')[0] || 'en');
-      const response = await fetch(`/api/speech/transcriptions?organizationId=${encodeURIComponent(S.organizationId)}&language=${language}`, {
-        method: 'POST', body: blob, signal: AbortSignal.timeout(SERVER_SPEECH.timeoutMs),
-        headers: { 'content-type': blob.type, ...(S.token ? { authorization: `Bearer ${S.token}` } : {}), ...(S.clientId ? { 'x-tavya-client': S.clientId } : {}) },
-      });
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        const message = { 402: 'Out of credits to dictate.', 429: 'Dictating too fast: try again in a minute.',
-          409: 'Dictation isn’t set up here.' }[response.status] || 'Dictation failed: try again.';
-        this.fail('service', message);
-      } else entry.text = String(body.text || '').trim();
-    } catch {
-      this.fail('network');
+    const language = encodeURIComponent(String(this.lang || '').split('-')[0] || 'en');
+    for (let attempt = 0; !this.failed; attempt++) {
+      if (navigator.onLine === false) {
+        this.connection(false);
+        await this.wait(SERVER_SPEECH.offlineCheckMs);
+        attempt = -1; // back online: at once
+        continue;
+      }
+      const backoff = Math.min(SERVER_SPEECH.maxRetryMs, SERVER_SPEECH.retryMs * 2 ** attempt);
+      let response, body;
+      try {
+        response = await fetch(`/api/speech/transcriptions?organizationId=${encodeURIComponent(S.organizationId)}&language=${language}`, {
+          method: 'POST', body: blob, signal: AbortSignal.timeout(SERVER_SPEECH.timeoutMs),
+          headers: { 'content-type': blob.type, ...(S.token ? { authorization: `Bearer ${S.token}` } : {}), ...(S.clientId ? { 'x-tavya-client': S.clientId } : {}) },
+        });
+        body = await response.json().catch(() => ({}));
+      } catch {
+        this.connection(false);
+        await this.wait(backoff);
+        continue;
+      }
+      this.connection(true);
+      if (response.ok) { entry.text = String(body.text || '').trim(); break; }
+      if (response.status === 429 || response.status >= 500) { await this.wait(response.status === 429 ? retryAfterMs(response) ?? backoff : backoff); continue; }
+      this.fail('service', { 402: 'Out of credits to dictate.', 409: 'Dictation isn’t set up here.' }[response.status] || 'Dictation failed: try again.');
     }
     entry.done = true;
     // Words in the order spoken, whichever phrase came back first.
@@ -29117,12 +29796,23 @@ class ServerSpeechRecognition {
     this.onpending?.(this.queue.length);
     this.settle();
   }
+  connection(ok) { this.onconnection?.(ok); }
+  /** Wait before sending again: cut short by the browser's "online", or by an abort. */
+  wait(ms) {
+    return new Promise((resolve) => {
+      const done = () => { clearTimeout(timer); window.removeEventListener('online', done); this.wakers.delete(done); resolve(); };
+      const timer = setTimeout(done, ms);
+      window.addEventListener('online', done);
+      this.wakers.add(done);
+    });
+  }
   /** A refusal ends dictation, with one message. */
   fail(error, message) {
     if (this.failed) return;
     this.failed = true;
     this.onerror?.({ error, message });
     this.stop();
+    for (const wake of this.wakers) wake(); // phrases still waiting to be sent go too (a Set may lose entries as it is iterated)
   }
   stop() {
     if (!this.listening && !this.segment) return this.settle();
@@ -29132,7 +29822,7 @@ class ServerSpeechRecognition {
     else this.release();
     this.settle();
   }
-  abort() { this.failed = true; this.stop(); }
+  abort() { this.failed = true; this.stop(); for (const wake of this.wakers) wake(); }
   release() {
     clearInterval(this.timer);
     this.timer = null;
@@ -29190,9 +29880,21 @@ function paintMic(key) {
 // the page; DICTATION_SILENCE_MS without a word is only the net for a mic left
 // on, which would type whatever the room says into the message. A
 // recognizer ends on its own at a pause (Chrome on Android after a breath,
-// Android's own after the end of a sentence); dictation starts the next one,
-// keeping what was heard, so a pause mid-thought does not stop it.
+// Android's own after the end of a sentence), on silence (`no-speech`), when
+// the browser drops it (`aborted`) or on a network hiccup (`network`: Chrome's
+// recognizer is Google's servers); dictation starts the next one, keeping what
+// was heard, so neither a pause mid-thought nor a blip stops it, as with a
+// phone keyboard's mic.
 const DICTATION_SILENCE_MS = 120_000;
+// A recognizer that ends at once with nothing heard (the mic still closing,
+// Android's recognizer busy, no connection) starts again after a growing wait,
+// so it neither spins nor gives up.
+const DICTATION_RETRY_MS = [0, 250, 500, 1000, 2000, 3000];
+// Without a connection this long, dictation says so, once; it goes on by itself
+// once the connection is back (the browser's "online"), and the server's
+// recognizer sends what was said meanwhile. A shorter blip shows nothing.
+const DICTATION_OFFLINE_NOTICE_MS = 5000;
+const DICTATION_OFFLINE_TEXT = 'Dictation needs a connection: it goes on once you’re back online.';
 // The spoken stop: one of these as the last words heard, never typed. It takes
 // effect once the speaker pauses on it (a final result, the recognizer's end,
 // or DICTATION_STOP_SETTLE_MS without more words), so "stop listening to the
@@ -29222,7 +29924,10 @@ function toggleDictation(key) {
   const value = field.value, start = field.selectionStart ?? value.length, end = field.selectionEnd ?? value.length;
   const before = value.slice(0, start), after = value.slice(end);
   // `said`: what earlier recognizers heard; `written`: the field as dictation last left it.
-  const state = { key, recognition: null, placeholder: field.placeholder, heard: '', said: '', written: value, silence: null, stopping: null, quickEnds: 0 };
+  // `retries`: recognizers in a row that ended at once with nothing heard;
+  // `offlineSince`: when the connection was lost (0 while it works); `waiting`: for "online".
+  const state = { key, recognition: null, placeholder: field.placeholder, heard: '', said: '', written: value, silence: null, stopping: null,
+    retries: 0, restart: null, offlineSince: 0, notice: null, waiting: false, resume: null };
   S.dictation = state;
   // The field changed under dictation (sent, cleared, a form closed): it is no longer ours to write.
   const ours = () => { const target = micField(key).field; return target && !target.disabled && target.value === state.written ? target : null; };
@@ -29243,21 +29948,44 @@ function toggleDictation(key) {
     clearTimeout(state.silence);
     state.silence = setTimeout(() => { if (S.dictation === state) stopDictation(); }, DICTATION_SILENCE_MS);
   };
+  // The connection is lost: said only if it stays lost (a blip shows nothing), and once.
+  const disconnected = () => {
+    if (S.dictation !== state || state.offlineSince) return;
+    state.offlineSince = Date.now();
+    state.notice = setTimeout(() => {
+      if (S.dictation !== state || !state.offlineSince) return;
+      micField(key).button?.classList.add('offline');
+      toast(DICTATION_OFFLINE_TEXT);
+    }, DICTATION_OFFLINE_NOTICE_MS);
+  };
+  const connected = () => {
+    if (S.dictation !== state || !state.offlineSince) return;
+    state.offlineSince = 0;
+    clearTimeout(state.notice);
+    micField(key).button?.classList.remove('offline');
+  };
   const listen = () => {
+    if (S.dictation !== state) return;
+    state.waiting = false;
     const recognition = new Recognition();
     const startedAt = Date.now();
-    let session = '', fatal = false;
+    let session = '', fatal = false, lostConnection = false;
     recognition.lang = document.documentElement.lang || navigator.language || 'en-US';
     recognition.interimResults = true;
     recognition.continuous = continuousDictation(Recognition);
-    // The server's recognizer: "…" by the mic while a phrase is on its way.
+    // The server's recognizer: "…" by the mic while a phrase is on its way…
     recognition.onpending = (count) => micField(key).button?.classList.toggle('transcribing', count > 0);
+    // …and whether phrases can be sent; while they cannot, it records on and sends them later.
+    recognition.onconnection = (ok) => (ok ? connected() : disconnected());
+    // Someone speaking is not a mic left on, even before their words come back.
+    recognition.onspeechstart = quiet;
     recognition.onresult = (event) => {
       // A recognizer that flushes (the server's) still brings the phrase it was
       // transcribing when dictation ended; it lands only in a field left as it was.
       if (state.recognition !== recognition || (S.dictation !== state && !recognition.flushes)) return;
       session = joinHeard(...[...event.results].map((result) => result[0]?.transcript || ''));
       state.heard = joinHeard(state.said, session);
+      if (!recognition.flushes) connected(); // words came back from the browser's recognizer
       quiet();
       clearTimeout(state.stopping);
       const kept = beforeStopPhrase(state.heard);
@@ -29267,13 +29995,15 @@ function toggleDictation(key) {
       state.stopping = setTimeout(() => { if (S.dictation === state) stopBySpeech(kept); }, DICTATION_STOP_SETTLE_MS);
     };
     recognition.onerror = (event) => {
-      // Silence and our own stop are part of dictating; anything else ends it.
+      // Silence, the browser's own stop and a lost connection are part of
+      // dictating: the next recognizer follows. Anything else ends it.
       if (event.error === 'no-speech' || event.error === 'aborted') return;
+      if (event.error === 'network') { lostConnection = true; disconnected(); return; }
       fatal = true;
       const blocked = nativePlugin('SpeechRecognition') ? `Allow the microphone and speech recognition for ${siteName()} in your phone’s settings to dictate.`
         : desktopShell() ? `Allow the microphone for ${siteName()} in your computer’s settings to dictate.` : 'Allow the microphone for this site to dictate.';
       const message = { 'not-allowed': blocked, 'service-not-allowed': blocked,
-        'audio-capture': 'No microphone found.', network: 'Dictation needs a connection.', service: event.message }[event.error];
+        'audio-capture': 'No microphone found.', service: event.message }[event.error];
       if (message) toast(message, true);
     };
     recognition.onend = () => {
@@ -29281,16 +30011,27 @@ function toggleDictation(key) {
       state.said = joinHeard(state.said, session);
       const kept = beforeStopPhrase(state.said);
       if (kept != null) return stopBySpeech(kept);
-      // A recognizer that ends at once, time after time, has no microphone to listen with.
-      state.quickEnds = !session && Date.now() - startedAt < 1500 ? state.quickEnds + 1 : 0;
-      if (fatal || state.quickEnds >= 3 || !ours() || document.visibilityState === 'hidden') return stopDictation();
+      if (fatal || !ours() || document.visibilityState === 'hidden') return stopDictation();
+      // A recognizer that ran its course reached the service: the connection works.
+      if (!lostConnection) connected();
+      state.retries = session || (!lostConnection && Date.now() - startedAt >= 1500) ? 0 : state.retries + 1;
+      // Offline: the next recognizer waits for the connection (each start would beep, on a phone).
+      if (lostConnection && navigator.onLine === false) { state.waiting = true; clearTimeout(state.silence); return; }
       // Android's own recognizer is busy for a moment after it ends; a browser's starts again at once.
-      if (!nativePlugin('SpeechRecognition')) return listen();
-      setTimeout(() => { if (S.dictation === state && state.recognition === recognition) listen(); }, 250);
+      const wait = Math.max(nativePlugin('SpeechRecognition') ? 250 : 0, DICTATION_RETRY_MS[Math.min(state.retries, DICTATION_RETRY_MS.length - 1)]);
+      if (!wait) return listen();
+      state.restart = setTimeout(() => { if (S.dictation === state && state.recognition === recognition) listen(); }, wait);
     };
     state.recognition = recognition;
     try { recognition.start(); } catch (error) { fatal = true; stopDictation(); toast(error.message, true); }
   };
+  // Back online (the browser's "online"): a recognizer waiting for it starts.
+  state.resume = () => {
+    if (S.dictation !== state) return;
+    connected();
+    if (state.waiting) { quiet(); listen(); }
+  };
+  state.offline = disconnected;
   field.placeholder = `Listening… say “${DICTATION_STOP_PHRASE}” to end`;
   quiet();
   listen();
@@ -29304,9 +30045,12 @@ function stopDictation() {
   S.dictation = null;
   clearTimeout(state.silence);
   clearTimeout(state.stopping);
+  clearTimeout(state.restart);
+  clearTimeout(state.notice);
   try { state.recognition?.stop(); } catch {}
-  const { field } = micField(state.key);
+  const { field, button } = micField(state.key);
   if (field) field.placeholder = state.placeholder;
+  button?.classList.remove('offline');
   paintMic(state.key);
 }
 /** Dictation's shortcut, for a field inside an overlay that keeps the console's
@@ -29337,6 +30081,8 @@ if (typeof document !== 'undefined') {
   }, true);
   // Nobody dictates into a page they cannot see (a phone locked, the app switched).
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') stopDictation(); });
+  window.addEventListener('online', () => S.dictation?.resume?.());
+  window.addEventListener('offline', () => S.dictation?.offline?.());
 }
 
 // Read replies aloud (Profile, this device): each new answer that lands on the
@@ -32148,7 +32894,8 @@ function earlyAccessMarkup(view) {
   const opted = `${count} organization${count === 1 ? '' : 's'} opted in`;
   if (!view.flags?.length) return `<div class="setting-rows"><div class="setting-row setting-muted">Nothing is rolling out · ${opted}</div></div>`;
   const audience = `<div class="setting-row setting-muted early-access-audience">${opted}</div>`;
-  return `<div class="setting-rows">${view.flags.map((flag) => `<div class="setting-row"><span class="setting-label">${esc(flag.title)} ${policyTip(flag.description)}</span>
+  // A vendor plan's switch says what its terms say, and that it is the operator's call.
+  return `<div class="setting-rows">${view.flags.map((flag) => `<div class="setting-row"><span class="setting-label">${esc(flag.title)} ${policyTip(flag.terms || flag.description)}</span>
     <span class="setting-value"><select data-feature-flag="${esc(flag.name)}" aria-label="${esc(flag.title)}" ${view.canManage ? '' : 'disabled'}>${ROLLOUT_STAGES.map(([stage, label]) =>
       `<option value="${stage}" ${flag.stage === stage ? 'selected' : ''}>${label}</option>`).join('')}</select></span></div>`).join('')}${audience}</div>`;
 }

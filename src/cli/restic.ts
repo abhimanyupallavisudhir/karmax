@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import release from '../world/restic-release.json' with { type: 'json' };
+import { statusWords } from './api.js';
 import { cacheDir } from './config.js';
 import { CliError } from './util.js';
 
@@ -37,7 +38,7 @@ export async function resticBinary(log?: (message: string) => void): Promise<str
   const url = `https://github.com/restic/restic/releases/download/v${RESTIC_VERSION}/${name}`;
   log?.(`Downloading restic ${RESTIC_VERSION}…`);
   const response = await fetch(url).catch((error) => { throw new CliError(`downloading restic: ${(error as Error).message}`); });
-  if (!response.ok) throw new CliError(`downloading ${url}: HTTP ${response.status}`);
+  if (!response.ok) throw new CliError(`could not download ${url}: ${statusWords(response.status, response.headers, response.status === 429 ? 'GitHub is getting too many requests' : undefined)}`);
   const archive = Buffer.from(await response.arrayBuffer());
   if (crypto.createHash('sha256').update(archive).digest('hex') !== pinned.archive) throw new CliError(`${url} does not match its pinned digest`);
   const temporary = path.join(dir, `.${name}.${process.pid}`);

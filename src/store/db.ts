@@ -122,7 +122,8 @@ import {
 } from '../domain/entitlements.js';
 import { newId } from '../util/id.js';
 import type { TaskTemplateContent } from '../domain/task-templates.js';
-import type { TodoChange, TodoRow } from '../domain/todos.js';
+import { TODO_TITLE_SPLIT, splitTodoText, type TodoChange, type TodoRow } from '../domain/todos.js';
+import { askDismissalsKey, readAskDismissals, waitSignature } from '../domain/task-asks.js';
 import { normalizeFollowUpTriggers, taskUnstarted, type FollowUpTrigger } from '../domain/triggers.js';
 import { EVENT_RETENTION_MS as PROJECT_EVENT_RETENTION_MS, EVENT_DISTINCT_VALUES, EVENT_OCCURRENCE_BYTES, EVENT_RECENT_OCCURRENCES,
   boundEventPayload, valuesAtPath, type EventFollow, type EventOccurrence, type KeyedRun, type ProjectEvent, type ProjectEventClaim, type ProjectEventRecord,
@@ -131,12 +132,13 @@ import { paymentMerchantMatches } from '../util/payment-merchant.js';
 import { previewHostname } from '../gateway/previews.js';
 import { SETTLES_REQUESTS, settleTaskRequests, tasksWithOpenRequests } from '../platform/settled-requests.js';
 import { avatarOfTask } from '../platform/avatars.js';
+import { reportError } from '../platform/error-reports.js';
 import { withPullRequestStates } from '../integrations/github-pr.js';
 import { lifecycleEventPayload } from '../domain/view-publication.js';
 import { listState } from '../domain/list-state.js';
 import { taskForkSourceIds } from '../domain/forks.js';
 import { coordinatorSetting } from '../domain/coordinator.js';
-import type { AgentStep, StepTurn } from '../domain/agent-steps.js';
+import { STEP_ID_MAX_BYTES, type AgentStep, type StepTurn } from '../domain/agent-steps.js';
 import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, countSteps, countTurns, eventTurns, mergeCountedSteps, postgresStepTriggers,
   sqliteStepTriggers, stepOf, turnOf } from './agent-steps.js';
 import type { SiteAnalyticsCount, SiteAnalyticsRow, SiteVisitorMark } from '../domain/site-analytics.js';
@@ -600,6 +602,17 @@ export class Store {
     if (await this.kvGet('migration:agent-steps')) return;
     await this.db.prepare('INSERT INTO agent_steps_pending (taskId) SELECT id FROM tasks WHERE 1 = 1 ON CONFLICT (taskId) DO NOTHING').run();
     await this.kvSet('migration:agent-steps', '1');
+  }
+
+  /** Summaries kept before their keys were bounded hold a step (Claude's
+   * thinking signatures, ~2.5 KB) under its whole id, where later events of it
+   * would be keyed by its digest: their tasks are counted again. Once, after
+   * the triggers: what comes after them is keyed short. SQLite keys any length. */
+  private async migrateBoundedStepKeys(): Promise<void> {
+    if (await this.kvGet('migration:agent-steps-bounded-keys')) return;
+    if (this.db.dialect === 'postgres') await this.db.prepare(`INSERT INTO agent_steps_pending (taskId) SELECT DISTINCT taskId FROM agent_steps
+      WHERE octet_length(step) > ${STEP_ID_MAX_BYTES} OR octet_length(turn) > ${STEP_ID_MAX_BYTES} ON CONFLICT (taskId) DO NOTHING`).run();
+    await this.kvSet('migration:agent-steps-bounded-keys', '1');
   }
 
   /** One-time data migrations. Legacy imports explicitly rerun them after copying rows. */
@@ -1263,8 +1276,9 @@ export class Store {
       -- A task's to-do list (wiki features/task-todos): rows keyed by an id the
       -- agent or the console picks. A deleted row stays (deletedAt) until the
       -- agent was told of it (notice, by noticeBy); the agent's own changes need no notice.
+      -- \`text\` holds the item's title; \`body\` its markdown; \`position\` its place in its group.
       CREATE TABLE IF NOT EXISTS task_todos (
-        taskId TEXT NOT NULL, id TEXT NOT NULL, text TEXT NOT NULL, owner TEXT NOT NULL,
+        taskId TEXT NOT NULL, id TEXT NOT NULL, text TEXT NOT NULL, body TEXT, position REAL, owner TEXT NOT NULL,
         done INTEGER NOT NULL DEFAULT 0, doneBy TEXT, doneAt INTEGER,
         createdBy TEXT NOT NULL, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL,
         deletedAt INTEGER, notice TEXT, noticeBy TEXT,
@@ -1440,6 +1454,7 @@ export class Store {
       }
     }
     await this.migrateAgentSteps();
+    await this.migrateBoundedStepKeys();
     if (!(await this.kvGet('migration:delegations-without-expiry'))) {
       await this.extendDelegationsWithoutExpiry();
       await this.kvSet('migration:delegations-without-expiry', '1');
@@ -1506,6 +1521,17 @@ export class Store {
       await this.db.exec("ALTER TABLE push_subscriptions ADD COLUMN kind TEXT NOT NULL DEFAULT 'web'");
       await this.db.exec('ALTER TABLE push_subscriptions ADD COLUMN platform TEXT');
     }
+    // To-do items got a title and a markdown body (wiki features/task-todos):
+    // an item from before keeps its text as its title, a long one is split.
+    const todoCols = await this.db.prepare('PRAGMA table_info(task_todos)').all() as { name: string }[];
+    if (!todoCols.some(column => column.name === 'body')) {
+      await this.db.exec('ALTER TABLE task_todos ADD COLUMN body TEXT');
+      for (const row of (await this.db.prepare(`SELECT taskId, id, text FROM task_todos WHERE LENGTH(text) > ${TODO_TITLE_SPLIT}`).all()) as Array<{ taskId: string; id: string; text: string }>) {
+        const { title, body } = splitTodoText(String(row.text));
+        await this.db.prepare('UPDATE task_todos SET text=?, body=? WHERE taskId=? AND id=?').run(title, body ?? null, row.taskId, row.id);
+      }
+    }
+    if (!todoCols.some(column => column.name === 'position')) await this.db.exec('ALTER TABLE task_todos ADD COLUMN position REAL');
     const repositoryCols = await this.db.prepare('PRAGMA table_info(repositories)').all() as { name: string }[];
     if (!repositoryCols.some(column => column.name === 'upstream')) await this.db.exec('ALTER TABLE repositories ADD COLUMN upstream TEXT');
     // The person a chat-started run acts as (src/integrations/chat-links.ts).
@@ -6346,6 +6372,20 @@ export class Store {
       return;
     }
 
+    // A question a person put aside ("Not now", wiki features/task-todos): off
+    // For me, and kept off while the task waits on that same ask; asked again
+    // (another question or deadline), it is an ask again.
+    if (ev.type === 'ask.dismissed') {
+      if (ev.payload.wait) (await this.deleteInbox("taskId=? AND kind='escalated'", [task.id]));
+      return;
+    }
+    if (ev.type === 'view.updated' && ev.payload.waitingFor === 'human' && ev.payload.stage !== 'review') {
+      const raw = (await this.kvGet(askDismissalsKey(task.id)));
+      let putAside = false;
+      try { putAside = !!raw && readAskDismissals(JSON.parse(raw)).waits.includes(waitSignature(ev.payload.waitingDetail, ev.payload.waitingUntil)); } catch { /* unreadable: still an ask */ }
+      if (putAside) { (await this.deleteInbox("taskId=? AND kind='escalated'", [task.id])); return; }
+    }
+
     // ── Classify: what is this event asking of whom ─────────────────────────
     let kind: InboxItem['kind'] | undefined;
     let actionable = false;
@@ -6870,14 +6910,30 @@ export class Store {
         (await this.db.prepare('DELETE FROM task_todos WHERE taskId=? AND id=?').run(taskId, id));
         return undefined;
       }
-      (await this.db.prepare(`INSERT INTO task_todos (taskId, id, text, owner, done, doneBy, doneAt, createdBy, createdAt, updatedAt, deletedAt, notice, noticeBy)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT (taskId, id) DO UPDATE SET text=excluded.text, owner=excluded.owner, done=excluded.done, doneBy=excluded.doneBy,
+      (await this.db.prepare(`INSERT INTO task_todos (taskId, id, text, body, position, owner, done, doneBy, doneAt, createdBy, createdAt, updatedAt, deletedAt, notice, noticeBy)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (taskId, id) DO UPDATE SET text=excluded.text, body=excluded.body, position=excluded.position, owner=excluded.owner,
+          done=excluded.done, doneBy=excluded.doneBy,
           doneAt=excluded.doneAt, createdBy=excluded.createdBy, createdAt=excluded.createdAt, updatedAt=excluded.updatedAt,
           deletedAt=excluded.deletedAt, notice=excluded.notice, noticeBy=excluded.noticeBy`)
-        .run(taskId, id, next.text, next.owner, next.done ? 1 : 0, next.doneBy ?? null, next.doneAt ?? null, next.createdBy,
+        .run(taskId, id, next.title, next.body ?? null, next.position ?? null, next.owner, next.done ? 1 : 0, next.doneBy ?? null, next.doneAt ?? null, next.createdBy,
           next.createdAt, next.updatedAt, next.deletedAt ?? null, next.notice ?? null, next.noticeBy ?? null));
       return next;
+    });
+  }
+
+  /**
+   * Put items in the order given (people drag them): each listed id takes
+   * its place, under the list's lock. Ids not on the list are refused by the
+   * caller; the rest keep their order after the listed ones.
+   */
+  async orderTodos(taskId: string, order: (live: TodoRow[]) => string[]): Promise<TodoRow[]> {
+    return this.db.transaction(async () => {
+      (await this.db.lock(`task-todos:${taskId}`));
+      const ids = order((await this.todoRows(taskId)));
+      for (const [index, id] of ids.entries())
+        (await this.db.prepare('UPDATE task_todos SET position=? WHERE taskId=? AND id=?').run(index + 1, taskId, id));
+      return this.todoRows(taskId);
     });
   }
 
@@ -7745,7 +7801,7 @@ export class Store {
   /** The `limit + 1` steps of a task that changed most recently, the unfinished
    *  ones of their turns, and those turns: one statement, so one moment. */
   async newestSteps(taskId: string, limit: number): Promise<{ newest: AgentStep[]; unfinished: AgentStep[]; turns: StepTurn[] }> {
-    await this.countStepsIfPending(taskId);
+    await this.countBeforeRead(taskId);
     const rows = (await this.db.prepare(`WITH newest AS (SELECT * FROM agent_steps WHERE taskId = ? ORDER BY last DESC LIMIT ?)
       SELECT s.*, t.first AS t_first, t.last AS t_last, t.startedAt AS t_started, t.endedAt AS t_ended, t.steps AS t_steps,
         t.role AS t_role, t.participant AS t_participant
@@ -7762,7 +7818,7 @@ export class Store {
 
   /** The `limit + 1` newest steps of one turn whose latest event is before `before`. */
   async stepsOfTurn(taskId: string, turn: string, limit: number, before = Number.MAX_SAFE_INTEGER): Promise<AgentStep[]> {
-    await this.countStepsIfPending(taskId);
+    await this.countBeforeRead(taskId);
     // From the turn's own end: the steps of later turns are not walked.
     const whole = (await this.db.prepare('SELECT first, last FROM agent_turns WHERE taskId = ? AND turn = ?').get(taskId, turn)) as
       { first: number; last: number } | undefined;
@@ -7774,7 +7830,7 @@ export class Store {
 
   /** The newest `limit` turns that began by time `startedBy`, newest first. */
   async agentTurns(taskId: string, limit: number, startedBy = Number.MAX_SAFE_INTEGER): Promise<StepTurn[]> {
-    await this.countStepsIfPending(taskId);
+    await this.countBeforeRead(taskId);
     return ((await this.db.prepare('SELECT * FROM agent_turns WHERE taskId = ? AND startedAt <= ? ORDER BY startedAt DESC LIMIT ?')
       .all(taskId, startedBy, limit)) as Record<string, string | number | null>[]).map(turnOf);
   }
@@ -7783,7 +7839,7 @@ export class Store {
    *  given), with every turn begun by then: what a fork began with. */
   async newestStepsUntil(taskId: string, limit: number, untilTs: number, role?: string):
     Promise<{ newest: AgentStep[]; unfinished: AgentStep[]; turns: StepTurn[] }> {
-    await this.countStepsIfPending(taskId);
+    await this.countBeforeRead(taskId);
     type Rows = Record<string, string | number | null>[];
     const mine = role === undefined ? '' : 'AND role = ?', who = role === undefined ? [] : [role];
     const begun = ((await this.db.prepare(`SELECT * FROM agent_turns WHERE taskId = ? AND startedAt <= ? ${mine} ORDER BY startedAt`)
@@ -7814,6 +7870,15 @@ export class Store {
     const open = read.length ? ((await this.db.prepare(`SELECT * FROM agent_steps WHERE taskId = ? AND open = 1
       AND turn IN (${read.map(() => '?').join(', ')}) AND endedAt <= ?`).all(taskId, ...read, untilTs)) as Rows).map(stepOf) : [];
     return { newest, unfinished: [...cut.filter((step) => step.open), ...open], turns };
+  }
+
+  /** Summaries are what a page reads in place of the task's events: one that
+   *  cannot be counted is reported, and the page shows what is kept rather
+   *  than failing (tavya-error 109153baee9d0eb3: a step key the B-tree refused
+   *  failed GET /api/tasks/:id/events, and with it the task's Chat). */
+  private async countBeforeRead(taskId: string): Promise<void> {
+    try { await this.countStepsIfPending(taskId); }
+    catch (error) { reportError({ kind: 'sweep', error, where: 'agent step summaries', taskId }); }
   }
 
   /** Count a task's steps from its events if its summaries may not match them.
@@ -7855,7 +7920,10 @@ export class Store {
       if (!next) break;
       after = next.taskId;
       try { if (await this.countStepsIfPending(after)) counted++; }
-      catch (error) { failed.push(`${after}: ${error instanceof Error ? error.message : String(error)}`); }
+      catch (error) {
+        failed.push(`${after}: ${error instanceof Error ? error.message : String(error)}`);
+        reportError({ kind: 'sweep', error, where: 'agent step summaries', taskId: after });
+      }
       await new Promise((resolve) => setTimeout(resolve, pauseMs));
     }
     return { counted, failed };
@@ -10907,6 +10975,18 @@ export class Store {
   
     });
   }
+  /** A task's spend requests as they are, oldest first: read-only (unlike
+   *  listPaymentSpendRequests, it expires nothing), for its to-do list. */
+  async taskSpendRequests(taskId: string): Promise<Array<{ id: string; amount: number; currency: string; merchant?: string; why?: string;
+    status: string; resolvedBy?: string; createdAt: number; updatedAt: number }>> {
+    const rows = (await this.db.prepare(`SELECT id, amount, currency, merchant, why, status, resolvedBy, createdAt, updatedAt
+      FROM payment_spend_requests WHERE taskId=? ORDER BY createdAt`).all(taskId)) as any[];
+    return rows.map((row) => ({ id: String(row.id), amount: Number(row.amount), currency: String(row.currency),
+      ...(row.merchant ? { merchant: String(row.merchant) } : {}), ...(row.why ? { why: String(row.why) } : {}),
+      status: String(row.status),
+      ...(row.resolvedBy ? { resolvedBy: String(row.resolvedBy) } : {}), createdAt: Number(row.createdAt), updatedAt: Number(row.updatedAt) }));
+  }
+
   /** `amount` is patchable because a request starts life as a *reservation* — an
    * upper bound the agent asked for — and the rail later reports what it really
    * moved. Everything that counts against a cap or an allowance sums this column,
@@ -12540,8 +12620,9 @@ function rowToPushSubscription(r: PushSubscriptionRow): PushSubscriptionRecord {
 
 /** A task_todos row as SQLite or PostgreSQL returns it. */
 type TodoDbRow = Record<keyof TodoRow, string | number | null>;
-function rowToTodo(row: TodoDbRow): TodoRow {
-  return { id: String(row.id), text: String(row.text), owner: row.owner === 'you' ? 'you' : 'agent', done: !!Number(row.done),
+function rowToTodo(row: TodoDbRow & { text?: unknown }): TodoRow {
+  return { id: String(row.id), title: String(row.text), ...(row.body ? { body: String(row.body) } : {}),
+    ...(row.position != null ? { position: Number(row.position) } : {}), owner: row.owner === 'you' ? 'you' : 'agent', done: !!Number(row.done),
     ...(row.doneBy ? { doneBy: String(row.doneBy) } : {}), ...(row.doneAt != null ? { doneAt: Number(row.doneAt) } : {}),
     createdBy: String(row.createdBy), createdAt: Number(row.createdAt), updatedAt: Number(row.updatedAt),
     ...(row.deletedAt != null ? { deletedAt: Number(row.deletedAt) } : {}),

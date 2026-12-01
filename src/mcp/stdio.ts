@@ -1,5 +1,6 @@
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { createPlatformMcpServer, httpOps } from '../platform/mcp.js';
+import { platformMcpTools } from './tool-filter.js';
 
 /**
  * Stdio entrypoint for the karmax platform MCP (SPEC §3.4). A CLI agent (Claude
@@ -50,7 +51,8 @@ export async function resolveGatewayToken(baseUrl: string): Promise<string | und
 
 async function main(): Promise<void> {
   const baseUrl = process.env.KARMAX_GATEWAY_URL || DEFAULT_GATEWAY_URL;
-  const server = createPlatformMcpServer(httpOps(baseUrl, () => resolveGatewayToken(baseUrl)));
+  const tools = platformMcpTools();
+  const server = createPlatformMcpServer(httpOps(baseUrl, () => resolveGatewayToken(baseUrl)), tools ? { tools } : {});
   await server.connect(new StdioServerTransport());
 }
 

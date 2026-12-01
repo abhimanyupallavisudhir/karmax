@@ -47,6 +47,17 @@ describe('reporting an error the console showed', () => {
     await ui.close();
   });
 
+  it('tells the person in words, and reports the status that failed', async () => {
+    const ui = await consolePage({ path: '/org/web/tasks/137', api: ({ method, path: route }: ApiCall) =>
+      method === 'POST' && route === '/api/error-reports' ? { reported: true } : undefined });
+    await ui.run(`S.meta = { errorReports: true }; toast(failedResponse({ status: 502, headers: new Headers() }, ''), true)`);
+    expect(await ui.page.locator('#toasts .toast').innerText()).toContain('tavya is busy or restarting. Try again in a moment.');
+    await ui.page.locator('#toasts .toast-action', { hasText: 'Report' }).click();
+    await expect.poll(() => ui.calls.filter((call) => call.path === '/api/error-reports').map((call) => call.body)).toEqual([
+      { message: 'HTTP 502', where: '/org/web/tasks/:n' }]);
+    await ui.close();
+  });
+
   it('reports a request that failed on tavya\'s side from its toast, not a refusal', async () => {
     const ui = await consolePage({ path: '/org/web/tasks/137', api: ({ method, path: route }: ApiCall) =>
       method === 'POST' && route === '/api/error-reports' ? { reported: true } : undefined });

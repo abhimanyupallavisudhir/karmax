@@ -207,4 +207,13 @@ export class TranscriptionAdmission {
     if (this.recent.size > 10_000) this.recent.delete(this.recent.keys().next().value!);
     return !full;
   }
+  /** Seconds until every full window has room again. */
+  retryAfter(by: string, now = Date.now()): number {
+    const recent = this.recent.get(by) ?? [];
+    const waits = this.windows.map(({ ms, max }) => {
+      const inside = recent.filter((at) => now - at < ms);
+      return inside.length >= max ? inside[inside.length - max]! + ms - now : 0;
+    });
+    return Math.max(1, Math.ceil(Math.max(...waits) / 1000));
+  }
 }

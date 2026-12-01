@@ -57,6 +57,9 @@ jobs:
           LIVE_DAYTONA_API_KEY: ${{ secrets.LIVE_DAYTONA_API_KEY }}
           LIVE_OPENCODE_ANTHROPIC_API_KEY: ${{ secrets.LIVE_OPENCODE_ANTHROPIC_API_KEY }}
           LIVE_COPILOT_TOKEN: ${{ secrets.LIVE_COPILOT_TOKEN }}
+          LIVE_GEMINI_API_KEY: ${{ secrets.LIVE_GEMINI_API_KEY }}
+          LIVE_KIMI_CODE_KEY: ${{ secrets.LIVE_KIMI_CODE_KEY }}
+          LIVE_QWEN_CODING_PLAN_KEY: ${{ secrets.LIVE_QWEN_CODING_PLAN_KEY }}
           LIVE_FLY_API_TOKEN: ${{ secrets.LIVE_FLY_API_TOKEN }}
           LIVE_HETZNER_API_TOKEN: ${{ secrets.LIVE_HETZNER_API_TOKEN }}
           LIVE_VM_OPENAI_API_KEY: ${{ secrets.LIVE_VM_OPENAI_API_KEY }}
@@ -218,7 +221,7 @@ jobs:
       - uses: ./.github/actions/install
       - uses: ./.github/actions/temporal-cli
       # The snapshot build stays behind its own KARMAX_DAYTONA_LIVE_BUILD switch.
-      - run: npx vitest run tests/daytona-live.test.ts tests/daytona-limits-live.test.ts tests/daytona-environment-live.test.ts tests/daytona-workflow-live.test.ts tests/remote-acp-live.test.ts tests/remote-acp-workflow-live.test.ts tests/opencode-subscription-live.test.ts
+      - run: npx vitest run tests/daytona-live.test.ts tests/daytona-limits-live.test.ts tests/daytona-environment-live.test.ts tests/daytona-workflow-live.test.ts tests/remote-acp-live.test.ts tests/remote-acp-workflow-live.test.ts tests/opencode-subscription-live.test.ts tests/plan-logins-live.test.ts
         env:
           KARMAX_RUN_LIVE: '1'
           DAYTONA_API_KEY: ${{ secrets.LIVE_DAYTONA_API_KEY }}
@@ -228,6 +231,11 @@ jobs:
           # A GitHub Copilot sign-in's token (it never rotates); without it the
           # subscription suite skips. SuperGrok's single-use login runs only by hand.
           KARMAX_LIVE_COPILOT_TOKEN: ${{ secrets.LIVE_COPILOT_TOKEN }}
+          # The plans behind the operator's switches, by their keys (each skips
+          # without its own); their sign-ins rotate single-use tokens and run only by hand.
+          GEMINI_API_KEY: ${{ secrets.LIVE_GEMINI_API_KEY }}
+          KARMAX_LIVE_KIMI_KEY: ${{ secrets.LIVE_KIMI_CODE_KEY }}
+          KARMAX_LIVE_QWEN_CODING_PLAN_KEY: ${{ secrets.LIVE_QWEN_CODING_PLAN_KEY }}
 
   vm:
     name: Fly.io and Hetzner VM worlds

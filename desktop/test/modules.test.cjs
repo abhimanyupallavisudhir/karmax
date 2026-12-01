@@ -214,6 +214,19 @@ const fakeSafeStorage = (available = true, backend = 'gnome_libsecret') => ({
   decryptString: (buffer) => Buffer.from(String(buffer).replace(/^enc:/, ''), 'base64').toString(),
 });
 
+test('a limited token refresh is not tried again before its Retry-After, and says when in words', async () => {
+  let calls = 0, now = 1_000_000;
+  const fetcher = async () => { calls++; return new Response('', { status: 429, headers: { 'retry-after': '40' } }); };
+  const token = new DeviceToken({ dir: tmp(), safeStorage: fakeSafeStorage(), origin: ORIGIN, fetch: fetcher, platform: 'linux', now: () => now });
+  await token.save('tvr_grant_a1.first0123456789abcdef');
+  for (let i = 0; i < 5; i++) await assert.rejects(token.accessToken(), /^Error: Too many requests from this network\. Try again in 40 seconds\.$/);
+  assert.equal(calls, 1, 'asked once, not once per use');
+  assert.ok(token.read(), 'the sign-in is kept');
+  now += 41_000;
+  await assert.rejects(token.accessToken());
+  assert.equal(calls, 2);
+});
+
 test('the device token is kept encrypted, refreshed one at a time, rotated, and forgotten when the grant is gone', async () => {
   const dir = tmp();
   const calls = [];

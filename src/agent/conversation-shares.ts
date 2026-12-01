@@ -33,11 +33,17 @@ interface ShareProvider {
 
 const notFound = () => new ShareLinkError('Share link not found; it may have been deleted or unshared');
 
+function shareRefused(site: string, status: number): string {
+  return status === 429 ? `${site} is getting too many requests. Try again in a few minutes.`
+    : status >= 500 ? `${site} isn’t responding right now. Try again in a few minutes.`
+      : `${site} would not open this share. Check that the link works in a private browser window.`;
+}
+
 /** A share's page, which carries the conversation. */
 async function sharePage(share: ConversationShareLink, name = 'share.html'): Promise<SharedConversation> {
   const response = await publicShareFetch(share.url);
   if (response.status === 404 || response.status === 410) throw notFound();
-  if (!response.ok) throw new ShareLinkError(`Share request returned HTTP ${response.status}`);
+  if (!response.ok) throw new ShareLinkError(shareRefused('That site', response.status));
   return { data: Buffer.from(await response.arrayBuffer()), name };
 }
 
@@ -105,7 +111,7 @@ async function siteShare(share: ConversationShareLink): Promise<SharedConversati
       + 'in your browser, save it (Ctrl+S or ⌘S) and upload that file under Fork a previous agent → Upload conversation');
   const json = /json/i.test(response.headers.get('content-type') ?? '');
   if (!response.ok && !(json && response.status < 500))
-    throw new ShareLinkError(`${request.site} returned HTTP ${response.status} for this share`);
+    throw new ShareLinkError(shareRefused(request.site, response.status));
   return { data: Buffer.from(await response.arrayBuffer()), name: json ? 'share.json' : 'share.html' };
 }
 
@@ -142,7 +148,7 @@ const PROVIDERS: ShareProvider[] = [
       const response = await publicShareFetch(snapshot, { headers: CLAUDE_SNAPSHOT_HEADERS });
       if (response.status === 404 || response.status === 410) throw notFound();
       if (!response.ok || !/json/i.test(response.headers.get('content-type') ?? ''))
-        throw new ShareLinkError(`claude.ai refused to send this share to ${BRAND} (HTTP ${response.status}). Open ${snapshot} `
+        throw new ShareLinkError(`claude.ai refused to send this share to ${BRAND}. Open ${snapshot} `
           + 'in your browser, save it (Ctrl+S or ⌘S) and upload that file under Fork a previous agent → Upload conversation '
           + '(move a started task back to Draft first).');
       return { data: Buffer.from(await response.arrayBuffer()), name: 'share.json' };
@@ -162,7 +168,7 @@ const PROVIDERS: ShareProvider[] = [
         method: 'POST', body,
         headers: { 'user-agent': BRAND, 'content-type': 'application/x-www-form-urlencoded;charset=utf-8', 'x-same-domain': '1' },
       });
-      if (!response.ok) throw new ShareLinkError(`Gemini returned HTTP ${response.status} for this share`);
+      if (!response.ok) throw new ShareLinkError(shareRefused('Gemini', response.status));
       return { data: Buffer.from(await response.arrayBuffer()), name: 'share.txt' };
     },
   },

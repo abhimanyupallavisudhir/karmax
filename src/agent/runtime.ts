@@ -6,6 +6,7 @@ import type { Transition } from '../resolve/transitions.js';
 import { assertReviewInfoTotal, mergeReviewActions, validateReviewInfoCall } from './review-info.js';
 import { AgentActivity, AgentWait, Provider, ReviewAction, ReviewInfo, SubTaskRequest, SubTaskResponse, RaiseToParent, ConfirmDecision } from '../domain/types.js';
 import { recordsNewActivity } from './activity.js';
+import { boundedStepId } from '../domain/agent-steps.js';
 import { jobStatuses } from '../world/jobs.js';
 import { worldRepos } from '../world/types.js';
 import { BRAND } from '../domain/brand.js';
@@ -300,6 +301,7 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
 
   const ctx: PlatformToolContext = {
     taskId: deps.spendCtx?.taskId ?? input.world?.handle?.id,
+    role: input.role,
     openPr() {
       if (input.role !== 'do') throw new Error('open_pr is available only to the Do agent');
       openPrRequested = true;
@@ -467,7 +469,10 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
     },
     fillPaymentCard: deps.fillPaymentCard,
     emit(text, source) { output.emit(text, source); },
-    emitActivity(activity) { output.flush(); answer.observe(activity); return observe(async () => {
+    emitActivity(given) {
+      // Every harness's ids, however long, are recorded and sent short.
+      const id = boundedStepId(given.id), activity = id === given.id ? given : { ...given, id };
+      output.flush(); answer.observe(activity); return observe(async () => {
       const output = outputObserved();
       const firstText = activity.kind === 'message' && activity.title?.trim() ? trace?.markOnce('first.text') : undefined;
       await Promise.all([saysSomethingNew(activity) ? deps.onActivity?.(activity) : undefined, output, firstText]);

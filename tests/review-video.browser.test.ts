@@ -151,17 +151,30 @@ it('a ~100 MB saved video starts playing in the Review viewer', async () => {
     });
     page.on('requestfailed', (request) => { if (request.url().endsWith('/review-action')) responses.push(`${sinceOpen()} review-action failed: ${request.failure()?.errorText}`); });
     // The first link answers as an expired one would: the viewer gets a fresh
-    // URL and plays anyway.
-    // (Installed once the gallery's thumbnail has its frame: the viewer reuses
-    // the thumbnail's signed URL.)
-    const media = '**/api/artifact-content/**';
+    // URL and plays anyway. Links are expired on the server as a real one is after its hour. Not page.route:
+    // while a route is set Chromium holds every request for Playwright, and retiring
+    // it raced the viewer's next request, the fresh-URL POST, which then never got an
+    // answer (CI #2592 unrouting in the handler; #3290 and #3308 with `times: 1`, and
+    // 1 in 5 local runs on master).
+    const artifactUrls = (gateway as any).artifactUrls;
+    const mint = artifactUrls.mint.bind(artifactUrls);
+    const verify = artifactUrls.verify.bind(artifactUrls);
+    const minted: string[] = [];
+    let expired: string | undefined;
+    artifactUrls.mint = async (...args: unknown[]) => { const token: string = await mint(...args); minted.push(token); return token; };
+    artifactUrls.verify = async (token: string, now?: number) => token === expired ? undefined : verify(token, now);
     await page.goto(`${running.url}/personal/videos/tasks/${task.num}`);
     const thumbnail = page.locator('.review-tile video');
     await thumbnail.waitFor({ state: 'attached' });
     await expect.poll(() => thumbnail.evaluate((v) => (v as any).readyState), { timeout: 20_000 }).toBeGreaterThan(0);
-    // `times: 1` retires the route as it fires: unrouting from inside the handler raced the
-    // viewer's next request on CI, which then hung in the router and never played (CI #2592).
-    await page.route(media, (route) => route.fulfill({ status: 403, body: '' }), { times: 1 });
+    // The thumbnail's link, which the viewer reuses, now expires on the server, as a
+    // real one does after its hour: every request with it is refused. Without the
+    // browser's cache (page.route turned it off too), the viewer's first request
+    // reaches the server instead of starting from the thumbnail's cached bytes.
+    const devtools = await page.context().newCDPSession(page);
+    await devtools.send('Network.enable');
+    await devtools.send('Network.setCacheDisabled', { cacheDisabled: true });
+    expired = minted[0];
     openedAt = Date.now();
     await page.getByRole('button', { name: /Watch the video/ }).click();
 
@@ -182,6 +195,7 @@ it('a ~100 MB saved video starts playing in the Review viewer', async () => {
     expect(deliveredAll === undefined || deliveredAll > playingAt).toBe(true);
     expect(delivered).toBeLessThan(80 * MB);
     expect(statuses).toContain(206);
+    expect(statuses).toContain(403); // the expired link reached the player
     expect(resolves).toBe(3); // the thumbnail, the click, and the fresh URL
     // Download stays available, from the same signed URL asking to be saved
     // (a browser ignores `download` on a link to the artifact edge's origin).

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
+import http from 'node:http';
 import { afterEach, expect, it, vi } from 'vitest';
-import { ClientRequestLimits, defaultGateway, resolveTrustedProxy } from '../src/gateway/client-address.js';
+import { ClientRequestLimits, EDGE_REQUESTS_PER_MINUTE, STATIC_REQUESTS_PER_MINUTE, isStaticRequest, defaultGateway, resolveTrustedProxy } from '../src/gateway/client-address.js';
 import { stubGateway } from './helpers/stub-gateway.js';
 
 // /proc/net/route inside a container on a Compose bridge (gateway 172.18.0.1),
@@ -49,6 +50,38 @@ it('shares login lockout and request budgets within a /64 but isolates other cli
   } finally { await h.close(); }
 });
 
+it('refuses a target that a proxy and the app would read as different paths (#1104)', async () => {
+  // `//x/api/signup` is /x/api/signup to Caddy's matchers, and to a URL parser
+  // host `x` with path /api/signup: it passed the edge's sign-up limit.
+  const h = await stubGateway({ hosted: true });
+  try {
+    const { hostname, port } = new URL(h.base);
+    const status = (target: string) => new Promise<number>((resolve, reject) => http.get({ hostname, port, path: target },
+      (res) => { res.resume(); resolve(res.statusCode!); }).on('error', reject));
+    expect(await status('/api/health/live')).toBe(200);
+    for (const target of ['//x/api/health/live', '///x/api/health/live', '/\\x/api/health/live', '\\\\x/api/health/live'])
+      expect(await status(target), target).toBe(400);
+  } finally { await h.close(); }
+});
+
+it('gives console files a budget of their own, for a /64 too (#1104)', () => {
+  const limits = new ClientRequestLimits();
+  const at = 1_000_000;
+  for (let n = 0; n < STATIC_REQUESTS_PER_MINUTE; n++) expect(limits.exceeded('2001:db8::/64', '/app.js', at, 'GET')).toBeUndefined();
+  expect(limits.exceeded('2001:db8::/64', '/app.js', at, 'GET')?.zone).toBe('static');
+  expect(limits.exceeded('2001:db8::/64', '/api/inbox', at, 'GET')).toBeUndefined();
+  for (const [method, p] of [['GET', '/api/x.js'], ['POST', '/app.js'], ['GET', '/media/tavya-launch.mp4'], ['GET', '/other.js']] as const)
+    expect(isStaticRequest(method, p), `${method} ${p}`).toBe(false);
+});
+
+it('says which limit a /64 met and when it lifts, so the console can wait (#1104)', () => {
+  const limits = new ClientRequestLimits();
+  const at = 1_000_000;
+  for (let n = 0; n < 30; n++) expect(limits.exceeded('2001:db8::/64', '/api/login', at)).toBeUndefined();
+  expect(limits.exceeded('2001:db8::/64', '/api/login', at + 20_000)).toEqual({ zone: 'auth', retryAfter: 40 });
+  expect(limits.exceeded('2001:db8::/64', '/api/inbox', at + 20_000)).toBeUndefined();
+});
+
 it('meters only grouped IPv6 prefixes, leaving single addresses to the edge (CI-8)', () => {
   // Caddy's zones already meter each address exactly; the gateway adds the one
   // bound Caddy cannot, a /64 shared by rotating privacy addresses. Metering a
@@ -56,12 +89,12 @@ it('meters only grouped IPv6 prefixes, leaving single addresses to the edge (CI-
   // directly (a console page load is dozens of static requests).
   const limits = new ClientRequestLimits();
   const now = 1_000_000;
-  for (let n = 0; n < 700; n++) expect(limits.allow('198.51.100.5', '/app.js', now)).toBe(true);
+  for (let n = 0; n < EDGE_REQUESTS_PER_MINUTE + 100; n++) expect(limits.allow('198.51.100.5', '/api/inbox', now)).toBe(true);
   for (let n = 0; n < 20; n++) expect(limits.allow('198.51.100.5', '/api/signup', now)).toBe(true);
-  for (let n = 0; n < 600; n++) expect(limits.allow('2001:0db8:0001:0000::/64', '/app.js', now)).toBe(true);
-  expect(limits.allow('2001:0db8:0001:0000::/64', '/app.js', now)).toBe(false);
-  expect(limits.allow('2001:0db8:0002:0000::/64', '/app.js', now)).toBe(true);
-  expect(limits.allow('2001:0db8:0001:0000::/64', '/app.js', now + 60_000)).toBe(true);
+  for (let n = 0; n < EDGE_REQUESTS_PER_MINUTE; n++) expect(limits.allow('2001:0db8:0001:0000::/64', '/api/inbox', now)).toBe(true);
+  expect(limits.allow('2001:0db8:0001:0000::/64', '/api/inbox', now)).toBe(false);
+  expect(limits.allow('2001:0db8:0002:0000::/64', '/api/inbox', now)).toBe(true);
+  expect(limits.allow('2001:0db8:0001:0000::/64', '/api/inbox', now + 60_000)).toBe(true);
 });
 
 it('reads the default gateway from the kernel route table (CI-8)', () => {

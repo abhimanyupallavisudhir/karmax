@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import os from 'node:os';
 import process from 'node:process';
-import { Api, CLI_CLIENT_ID, HttpError, tokenCredential } from '../api.js';
+import { Api, CLI_CLIENT_ID, HttpError, retryAfterSeconds, statusWords, tokenCredential } from '../api.js';
 import { Credentials } from '../config.js';
 import { CliError, EXIT, confirm, interactive, table, type Output } from '../util.js';
 
@@ -17,7 +17,8 @@ export async function login(server: string, out: Output, options: { name?: strin
   let response: Response;
   try { response = await fetch(new URL('/oauth/device', server), form({ client_id: CLI_CLIENT_ID, name })); }
   catch (error) { throw new CliError(`cannot reach ${server}: ${(error as Error & { cause?: Error }).cause?.message ?? (error as Error).message}`); }
-  if (!response.ok) throw new CliError(`${server} does not offer CLI sign-in (HTTP ${response.status}); is it a tavya server?`);
+  if (response.status === 429 || response.status >= 500) throw new CliError(`cannot sign in yet: ${statusWords(response.status, response.headers)}`);
+  if (!response.ok) throw new CliError(`${server} does not offer CLI sign-in; is it a tavya server?`);
   const device = await response.json() as DeviceCode;
   const link = device.verification_uri_complete ?? device.verification_uri;
   process.stderr.write(`\nOpen ${link}\nand confirm the code ${device.user_code}\n\n`);
@@ -38,11 +39,13 @@ export async function login(server: string, out: Output, options: { name?: strin
       credentials.setDefault(server);
       return out.result({ server, user }, `Signed in to ${server}${user?.name ? ` as ${user.name}` : ''}.`);
     }
+    // The network's limit, not an answer about this code: wait as it says.
+    if (polled.status === 429 && body.error !== 'slow_down') { await new Promise((resolve) => setTimeout(resolve, (retryAfterSeconds(polled.headers) ?? 5) * 1000)); continue; }
     if (body.error === 'authorization_pending') continue;
     if (body.error === 'slow_down') { interval += 5000; continue; }
     if (body.error === 'access_denied') throw new CliError('sign-in was denied', EXIT.auth);
     if (body.error === 'expired_token') break;
-    throw new CliError(`sign-in failed: ${String(body.error_description ?? body.error ?? `HTTP ${polled.status}`)}`, EXIT.auth);
+    throw new CliError(`sign-in failed: ${String(body.error_description ?? body.error ?? statusWords(polled.status, polled.headers))}`, EXIT.auth);
   }
   throw new CliError('the code expired before it was confirmed; run `tavya login` again', EXIT.auth);
 }

@@ -3,10 +3,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-// Kimi and xAI remain model/API-key namespaces, but their native coding
-// harnesses are not admitted until their ACP servers meet the parity bar.
-export const AGENT_PROVIDERS: readonly Provider[] = ['claude', 'codex', 'opencode', 'mock'];
-export const LOGIN_PROVIDERS: readonly Provider[] = ['claude', 'codex', 'opencode'];
+// Kimi Code and Antigravity are admitted behind their plans' Early-access
+// flags (`HARNESS_FLAGS`): where a flag is off they are offered nowhere and run
+// nothing. Grok Build stays a model/API-key namespace (docs/agent-providers.md).
+export const AGENT_PROVIDERS: readonly Provider[] = ['claude', 'codex', 'opencode', 'kimi', 'antigravity', 'mock'];
+export const LOGIN_PROVIDERS: readonly Provider[] = ['claude', 'codex', 'opencode', 'kimi', 'antigravity'];
 
 export const MODEL_PROVIDERS = [
   'anthropic',
@@ -19,6 +20,10 @@ export const MODEL_PROVIDERS = [
   'groq',
   'mistral',
   'deepseek',
+  // Alibaba Cloud's Coding Plan, OpenCode's own providers for its plan keys
+  // (international and mainland China endpoints), behind `qwen-coding-plan`.
+  'alibaba-coding-plan',
+  'alibaba-coding-plan-cn',
 ] as const;
 
 /**
@@ -34,6 +39,39 @@ export const MODEL_PROVIDERS = [
 export const OPENCODE_SUBSCRIPTIONS: Readonly<Record<string, { label: string; slug: string; method: string; flag?: string }>> = {
   'github-copilot': { label: 'GitHub Copilot', slug: 'copilot', method: 'Login with GitHub Copilot' },
   xai: { label: 'SuperGrok', slug: 'supergrok', method: 'SuperGrok Subscription', flag: 'supergrok-login' },
+  // OpenCode's own ChatGPT sign-in (it names itself `originator: opencode`);
+  // device code, so it works from a server.
+  openai: { label: 'ChatGPT', slug: 'chatgpt', method: 'ChatGPT Pro/Plus (headless)', flag: 'chatgpt-opencode-login' },
+};
+
+/** Harnesses that exist only where their plan's Early-access flag is on. */
+export const HARNESS_FLAGS: Readonly<Partial<Record<Provider, string>>> = { antigravity: 'antigravity-login', kimi: 'kimi-code-login' };
+/** API keys that are a plan's (Kimi Code membership keys, Alibaba's Coding
+ * Plan): usable only where that plan's flag is on. */
+const KEY_FLAGS: Readonly<Record<string, string>> = {
+  kimi: 'kimi-code-login', 'alibaba-coding-plan': 'qwen-coding-plan', 'alibaba-coding-plan-cn': 'qwen-coding-plan',
+};
+
+/** The Early-access flag a credential needs (feature-flags.ts): a plan login
+ * or key tavya keeps off until the vendor allows a hosted platform to run it. */
+export function planFlag(credential: { provider: string; kind: string; modelProvider?: string }): string | undefined {
+  if (credential.kind === 'key') return Object.hasOwn(KEY_FLAGS, credential.provider) ? KEY_FLAGS[credential.provider] : undefined;
+  if (credential.provider === 'opencode') return openCodeSubscription(credential.modelProvider)?.flag;
+  return HARNESS_FLAGS[credential.provider as Provider];
+}
+
+/** The flag an agent needs whatever credential runs it: its harness's, or the
+ * plan its OpenCode model's vendor is (`kimi/…`, `alibaba-coding-plan/…`). */
+export function profilePlanFlag(profile: Pick<AgentProfile, 'provider' | 'model'>): string | undefined {
+  if (profile.provider !== 'opencode') return HARNESS_FLAGS[profile.provider];
+  const prefix = modelProviderFromModel(profile.model);
+  return prefix && Object.hasOwn(KEY_FLAGS, prefix) ? KEY_FLAGS[prefix] : undefined;
+}
+
+/** Whether a credential may run anything in an organization with `features` on. */
+export const planAllowed = (credential: { provider: string; kind: string; modelProvider?: string }, features: readonly string[]) => {
+  const flag = planFlag(credential);
+  return !flag || features.includes(flag);
 };
 
 /** The subscription OpenCode files under `vendor`, if tavya offers one. */
@@ -46,6 +84,11 @@ export function modelProviderFromModel(model: string | undefined): string | unde
   const slash = model?.indexOf('/') ?? -1;
   if (slash <= 0) return undefined;
   return model!.slice(0, slash).trim() || undefined;
+}
+
+/** Whose API key a harness runs on: Antigravity's is Google's (Gemini API key). */
+export function keyProvider(profile: Pick<AgentProfile, 'provider' | 'modelProvider' | 'model'>): string {
+  return profile.provider === 'antigravity' && !profile.modelProvider?.trim() ? 'google' : credentialProvider(profile);
 }
 
 /** Credential-pool namespace for a profile, distinct from its coding harness. */
@@ -80,7 +123,7 @@ export function credentialMatchesProfile(
   credential: { provider: string; kind: 'login' | 'ambient' | 'key' },
 ): boolean {
   return credential.kind === 'key'
-    ? credentialAliases(credentialProvider(profile)).includes(credential.provider)
+    ? credentialAliases(keyProvider(profile)).includes(credential.provider)
     : credential.provider === profile.provider;
 }
 
@@ -136,8 +179,8 @@ export function isLoginProvider(value: unknown): value is Provider {
   return typeof value === 'string' && (LOGIN_PROVIDERS as readonly string[]).includes(value);
 }
 
-export type AcpProvider = Extract<Provider, 'opencode' | 'kimi' | 'grok'>;
-const ACP_PROVIDERS: readonly AcpProvider[] = ['opencode', 'kimi', 'grok'];
+export type AcpProvider = Extract<Provider, 'opencode' | 'kimi' | 'grok' | 'antigravity'>;
+const ACP_PROVIDERS: readonly AcpProvider[] = ['opencode', 'kimi', 'grok', 'antigravity'];
 
 export function isAcpProvider(provider: unknown): provider is AcpProvider {
   return typeof provider === 'string' && (ACP_PROVIDERS as readonly string[]).includes(provider);
@@ -156,7 +199,23 @@ export function acpHomeEnv(provider: AcpProvider, home: string): Record<string, 
       return { KIMI_CODE_HOME: home };
     case 'grok':
       return { GROK_HOME: home };
+    case 'antigravity':
+      // Its own files go where `--gemini-dir` says (acpHomeArgs); its config
+      // directory (`antigravity/credential-user-scope`) follows XDG. Its
+      // sign-in lives in the OS keyring unless file storage is forced, and
+      // there is no keyring on a server or in a sandbox.
+      return {
+        XDG_CONFIG_HOME: path.join(home, 'config'),
+        AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
+        AGY_CLI_DISABLE_AUTO_UPDATE: '1',
+      };
   }
+}
+
+/** Arguments that place a harness's home, for one that has no environment
+ * variable for it. Antigravity takes them after its subcommand (`agy acp …`). */
+export function acpHomeArgs(provider: AcpProvider, home: string): string[] {
+  return provider === 'antigravity' ? ['--gemini-dir', path.join(home, 'gemini')] : [];
 }
 
 export function acpNativeCredentialFiles(provider: AcpProvider): string[] {
@@ -167,8 +226,13 @@ export function acpNativeCredentialFiles(provider: AcpProvider): string[] {
       return ['credentials'];
     case 'grok':
       return ['auth.json'];
+    case 'antigravity':
+      return [ANTIGRAVITY_TOKEN_FILE];
   }
 }
+
+/** Where Antigravity keeps its sign-in when file storage is forced (agy 1.5.20). */
+export const ANTIGRAVITY_TOKEN_FILE = path.join('gemini', 'antigravity-cli', 'antigravity-oauth-token');
 
 /** Does an ACP harness home contain a native subscription credential? */
 export function hasAcpHomeLogin(provider: AcpProvider, home: string): boolean {
@@ -184,6 +248,8 @@ export function hasAcpHomeLogin(provider: AcpProvider, home: string): boolean {
 }
 
 export function hasAcpAmbientLogin(provider: AcpProvider): boolean {
+  // This machine's own Antigravity sign-in is in its keyring: never offered.
+  if (provider === 'antigravity') return false;
   const home =
     provider === 'opencode'
       ? path.join(process.env.XDG_DATA_HOME ?? path.join(os.homedir(), '.local', 'share'), 'opencode')
@@ -220,6 +286,9 @@ export function apiKeyEnv(provider: string): string {
       return 'MISTRAL_API_KEY';
     case 'deepseek':
       return 'DEEPSEEK_API_KEY';
+    case 'alibaba-coding-plan':
+    case 'alibaba-coding-plan-cn':
+      return 'ALIBABA_CODING_PLAN_API_KEY';
     default:
       // A model prefix is user input, not authority to read arbitrary host keys.
       return '';

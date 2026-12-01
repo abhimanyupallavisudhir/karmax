@@ -14,6 +14,8 @@ import { vaultVapidKeys } from '../src/collaboration/push-delivery.js';
 import { consoleRequest, hostedGateway, launchChromium, openConsole, signIn, type HostedGateway } from './helpers/browser.js';
 
 let browser: Browser, g: HostedGateway;
+/** Past the few seconds offline after which dictation says it needs a connection. */
+const DICTATION_NOTICE_WAIT = 5_500;
 const PASSWORD = 'correct horse battery staple 42';
 const SHOTS = process.env.KARMAX_SHOTS;
 const shot = async (page: Page, name: string, clip?: string) => {
@@ -248,6 +250,134 @@ it('dictates into the new-task prompt and the message box, editable, and hides t
     await plain.context.close();
   }
 }, 120_000);
+
+// The owner's report (task #1136): dictating on Chrome for Android, the mic
+// went off mid-sentence and said "Dictation needs a connection". Chrome's
+// recognizer is Google's servers: it ends a session at every pause, on silence
+// (`no-speech`), when it drops one (`aborted`) and on any network hiccup
+// (`network`). Dictation must go on through all of them until the person ends
+// it, keeping every word once, and say it needs a connection only when the
+// phone stays offline, then go on by itself once it is back.
+it('keeps dictating through silence, the browser\'s aborts and network blips, and waits out an outage, without losing or repeating words', async () => {
+  await g.owner({ name: 'Cy', email: 'cy@example.test', password: PASSWORD, organization: 'Cyan' });
+  const { page, errors, step, context } = await openConsole(browser, { ip: '192.0.2.83', viewport: { width: 1280, height: 860 } });
+  await context.addInitScript(fakeBrowser, { speech: true, push: false });
+  await context.addInitScript(() => Object.defineProperty(navigator, 'userAgent', { configurable: true,
+    get: () => 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36' }));
+  try {
+    await signIn(context, g.url, 'cy@example.test', PASSWORD);
+    const organization = (await g.store.listOrganizations()).find((entry) => entry.name === 'Cyan')!;
+    await consoleRequest(context, g.url, 'POST', `/api/organizations/${organization.id}/projects`, { name: 'Shop' });
+    const prompt = page.locator('#tf-body textarea[data-field="prompt"]');
+    const mic = page.locator('#tf-body [data-mic="prompt"]');
+    const recognizers = () => page.evaluate('window.__speech.length') as Promise<number>;
+    const live = () => page.evaluate('window.__speech.at(-1).started') as Promise<boolean>;
+    const hear = (text: string, final: boolean) => page.evaluate(`window.__speech.at(-1).hear([[${JSON.stringify(text)}, ${final}]])`);
+    const end = (error?: string) => page.evaluate(`window.__speech.at(-1).end(${error ? JSON.stringify(error) : ''})`);
+    const offlineToast = page.locator('.toast', { hasText: 'Dictation needs a connection' });
+
+    await page.goto(`${g.url}/cyan/shop`);
+    await page.locator('#expand-task').click();
+    await mic.waitFor();
+    await prompt.click();
+    await mic.click();
+    expect(await mic.getAttribute('aria-pressed')).toBe('true');
+
+    await step('a network error mid-sentence: the words heard stay, the next recognizer follows, nothing is said', async () => {
+      await hear('Add a size chart', false);
+      const before = await recognizers();
+      await end('network');
+      await expect.poll(recognizers).toBe(before + 1);
+      expect(await live()).toBe(true);
+      expect(await mic.getAttribute('aria-pressed')).toBe('true');
+      await hear('to every product page', true);
+      expect(await prompt.inputValue()).toBe('Add a size chart to every product page');
+    });
+
+    await step('silence and the browser\'s own aborts, again and again, never end it', async () => {
+      await end();
+      for (const error of ['no-speech', 'no-speech', 'aborted', 'no-speech', 'aborted']) {
+        const before = await recognizers();
+        await end(error);
+        await expect.poll(recognizers, { timeout: 5_000 }).toBe(before + 1);
+        expect(await mic.getAttribute('aria-pressed')).toBe('true');
+      }
+      await hear('and a returns link', true);
+      expect(await prompt.inputValue()).toBe('Add a size chart to every product page and a returns link');
+    });
+
+    await step('a short offline flap: no message; the next recognizer waits for the connection, then follows', async () => {
+      await end();
+      await context.setOffline(true);
+      const before = await recognizers();
+      await end('network');
+      await page.waitForTimeout(1_500);
+      expect(await recognizers()).toBe(before); // no recognizer (and no beep) per second while offline
+      expect(await mic.getAttribute('aria-pressed')).toBe('true');
+      await context.setOffline(false);
+      await expect.poll(recognizers).toBe(before + 1);
+      expect(await live()).toBe(true);
+      await page.waitForTimeout(DICTATION_NOTICE_WAIT);
+      expect(await offlineToast.count()).toBe(0);
+      await hear('below the price', true);
+      expect(await prompt.inputValue()).toBe('Add a size chart to every product page and a returns link below the price');
+    });
+
+    await step('offline for longer: said once, the mic stays on, and dictation goes on once back online', async () => {
+      await end();
+      await context.setOffline(true);
+      const before = await recognizers();
+      await end('network');
+      await expect.poll(() => offlineToast.count(), { timeout: 8_000 }).toBe(1);
+      expect(await page.locator('.toast.err', { hasText: 'Dictation needs a connection' }).count()).toBe(0);
+      expect(await mic.getAttribute('aria-pressed')).toBe('true');
+      expect(await mic.evaluate((button) => button.classList.contains('offline'))).toBe(true);
+      await shot(page, 'mic-waiting-for-connection', '#tf-body .prompt-field');
+      await context.setOffline(false);
+      await expect.poll(recognizers).toBe(before + 1);
+      expect(await mic.evaluate((button) => button.classList.contains('offline'))).toBe(false);
+      await hear('Thanks', true);
+      expect(await prompt.inputValue()).toBe('Add a size chart to every product page and a returns link below the price Thanks');
+      expect(await offlineToast.count()).toBe(1);
+    });
+
+    await step('the words are in the draft, and the person still ends it', async () => {
+      await mic.click();
+      expect(await mic.getAttribute('aria-pressed')).toBe('false');
+      expect(await live()).toBe(false);
+    });
+    expect(errors).toEqual([]);
+  } finally {
+    await context.close();
+  }
+}, 120_000);
+
+it('keeps dictating in Ask through a network error', async () => {
+  await g.owner({ name: 'Di', email: 'di@example.test', password: PASSWORD, organization: 'Dune' });
+  const { page, errors, step, context } = await openConsole(browser, { ip: '192.0.2.84', viewport: { width: 1280, height: 860 } });
+  await context.addInitScript(fakeBrowser, { speech: true, push: false });
+  try {
+    await signIn(context, g.url, 'di@example.test', PASSWORD);
+    await step('Ask: a network error is not the end of it', async () => {
+      await page.goto(`${g.url}/dune`);
+      await page.locator('#rail-ask').click();
+      const ask = page.locator('dialog.ask-dialog textarea');
+      const mic = page.locator('dialog.ask-dialog [data-mic="ask"]');
+      await mic.click();
+      await page.evaluate(`window.__speech.at(-1).hear([['What waits on me', false]])`);
+      const before = await page.evaluate('window.__speech.length') as number;
+      await page.evaluate(`window.__speech.at(-1).end('network')`);
+      await expect.poll(() => page.evaluate('window.__speech.length')).toBe(before + 1);
+      await page.evaluate(`window.__speech.at(-1).hear([['today?', true]])`);
+      expect(await ask.inputValue()).toBe('What waits on me today?');
+      expect(await mic.getAttribute('aria-pressed')).toBe('true');
+      expect(await page.locator('.toast', { hasText: 'connection' }).count()).toBe(0);
+    });
+    expect(errors).toEqual([]);
+  } finally {
+    await context.close();
+  }
+}, 60_000);
 
 it('turns push on for this device from the notification settings, asking permission only then', async () => {
   const { user, organization } = await g.owner({ name: 'Bea', email: 'bea@example.test', password: PASSWORD, organization: 'Bureau' });

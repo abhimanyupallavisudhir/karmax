@@ -39,8 +39,8 @@
     let node;
     try {
       const response = await fetch(`/api/shared-files/${share}?path=${encodeURIComponent(where)}`);
-      node = await response.json();
-      if (!response.ok) throw new Error(node.error || `HTTP ${response.status}`);
+      node = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(node.error || FV.statusText(response.status));
     } catch (error) {
       if (current !== revision) return;
       body.innerHTML = `<div class="files-status error" role="alert">${esc(error.message)}</div>`;

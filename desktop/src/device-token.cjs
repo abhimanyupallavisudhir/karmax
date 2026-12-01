@@ -16,8 +16,9 @@ const CLIENT_ID = 'tavya-desktop';
 
 class DeviceToken {
   /** @param {{dir: string, safeStorage: Electron.SafeStorage, origin: string, fetch?: typeof fetch, platform?: string}} options */
-  constructor({ dir, safeStorage, origin, fetch: fetcher = globalThis.fetch, platform = process.platform }) {
-    Object.assign(this, { safeStorage, origin, fetcher, platform });
+  constructor({ dir, safeStorage, origin, fetch: fetcher = globalThis.fetch, platform = process.platform, now = Date.now }) {
+    Object.assign(this, { safeStorage, origin, fetcher, platform, now });
+    this.limitedUntil = 0; // a refresh refused with Retry-After is not tried before then
     this.file = path.join(dir, 'device-token.bin');
     this.queue = Promise.resolve();
     this.access = null; // {token, expiresAt}
@@ -58,6 +59,7 @@ class DeviceToken {
       if (this.access && this.access.expiresAt - 60_000 > Date.now()) return this.access.token;
       const refresh = this.read();
       if (!refresh) return null;
+      if (this.limitedUntil > this.now()) throw limited(this.limitedUntil - this.now());
       const response = await this.fetcher(`${this.origin}/oauth/token`, {
         method: 'POST',
         headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
@@ -67,7 +69,11 @@ class DeviceToken {
       if (!response.ok) {
         // The grant is gone (revoked, signed out, or the token was replayed): forget it.
         if (body?.error === 'invalid_grant' || response.status === 401) { this.access = null; this.removeFile(); return null; }
-        throw new Error(body?.error_description || `token refresh failed (HTTP ${response.status})`);
+        if (response.status === 429) {
+          this.limitedUntil = this.now() + (Number(response.headers.get('retry-after')) || 30) * 1000;
+          throw limited(this.limitedUntil - this.now());
+        }
+        throw new Error(body?.error_description || 'tavya could not renew your sign-in. Try again in a moment.');
       }
       if (typeof body.refresh_token === 'string') this.write(body.refresh_token);
       this.access = { token: body.access_token, expiresAt: Date.now() + Math.max(0, Number(body.expires_in) || 0) * 1000 };
@@ -85,6 +91,11 @@ class DeviceToken {
     fs.renameSync(temporary, this.file);
   }
   removeFile() { fs.rmSync(this.file, { force: true }); }
+}
+
+function limited(ms) {
+  const seconds = Math.ceil(ms / 1000);
+  return new Error(`Too many requests from this network. Try again in ${seconds < 90 ? `${seconds} seconds` : `${Math.ceil(seconds / 60)} minutes`}.`);
 }
 
 module.exports = { DeviceToken, CLIENT_ID };

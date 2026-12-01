@@ -235,7 +235,7 @@
     let response;
     try {
       response = await ctx.fetch(raw);
-      if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || `HTTP ${response.status}`);
+      if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || statusText(response.status));
     } catch (error) {
       if (!ctx.shows()) return;
       body.querySelector('.files-status').outerHTML = `<div class="files-status error" role="alert">${esc(ctx.errorText ? ctx.errorText(error.message) : error.message)}</div>`;
@@ -353,5 +353,12 @@
     return `<span class="files-chip data" title="Data resource ${esc(source.name)}">${ICONS.data}<span>${esc(source.name)}</span></span>`;
   }
 
-  globalThis.KarmaxFileView = { ICONS, parts, join, parent, resolve, formatBytes, render, sourceHtml, listingHtml, wireListing, language, splitHighlightedLines, parseDelimited, resolveImages };
+  /** Why a file did not load, when the server said nothing more. */
+  function statusText(status) {
+    if (status === 429) return 'Too many requests from this network. Try again in a minute.';
+    if (status >= 500) return 'tavya is busy or restarting. Try again in a moment.';
+    return status === 403 || status === 404 ? 'This no longer exists, or you can’t see it.' : 'This didn’t load. Refresh the page and try again.';
+  }
+
+  globalThis.KarmaxFileView = { ICONS, statusText, parts, join, parent, resolve, formatBytes, render, sourceHtml, listingHtml, wireListing, language, splitHighlightedLines, parseDelimited, resolveImages };
 })();

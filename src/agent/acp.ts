@@ -22,25 +22,35 @@ import {
 import type { AgentProfile, Provider } from '../domain/types.js';
 import { platformMcpSpec, scrubbedEnv } from '../autonomy/config-homes.js';
 import {
+  acpHomeArgs,
   apiKeyEnv,
   credentialAliases,
   credentialProvider,
   isAcpProvider,
+  keyProvider,
   modelProviderFromModel,
   type AcpProvider,
 } from './provider-registry.js';
+import { karmaxHome } from '../config/paths.js';
+import { ensureAntigravityCli, localProviderCli } from './provider-cli.js';
+import { ensureKimiLoginFresh, staleKimiTokens } from './kimi-logins.js';
+import { fileSessions, harnessTools } from './acp-harnesses.js';
+import { PLATFORM_MCP_TOOLS_ENV } from '../mcp/tool-filter.js';
+import { antigravityTokenStale, ensureAntigravityLoginFresh } from './antigravity-logins.js';
+import { withTimeout } from '../util/timeout.js';
 import { messagesToDeliver, conversationToPromptText } from './history.js';
 import { collectAcpImageBlocks } from './images.js';
 import { activityDetail, toolActivityDetail } from './activity.js';
 import { createCustodyEnv, registerAgent, unregisterAgent, killAgent } from './custody.js';
-import { PLATFORM_TOOL_SCHEMAS, platformToolHandlers } from './tools.js';
-import { CONTROL_SERVER_NAME, CONTROL_SOCKET_ENV, CONTROL_TOKEN_ENV, controlMcpServerSpec, remoteControlBridge,
+import { PLATFORM_TOOL_SCHEMAS, SDK_CONTROL_TOOL_NAMES, platformToolHandlers } from './tools.js';
+import { CONTROL_SERVER_NAME, CONTROL_SOCKET_ENV, CONTROL_TOKEN_ENV, CONTROL_TOOLS_ENV, controlMcpServerSpec, remoteControlBridge,
   startControlBridge, type ControlBridge, type RemoteControlBridge } from './control-bridge.js';
 import { trackProcess } from '../util/processes.js';
 import { isRemoteAgentWorld, remoteAgentEnv, spawnRemoteAgentProcess, turnAgent, type RemoteSpawnedProcess } from './remote-process.js';
 import { exportRemoteAcpSession, multiplexAcpChannel, prepareRemoteAcpTurn, remoteAcpSupported, type RemoteAcpTurn } from './remote-acp.js';
 import { worldWorkingDirectory } from '../world/types.js';
 import type { AdapterTurn, AgentAdapter, PlatformToolContext, TurnInput } from './types.js';
+import type { World } from '../world/types.js';
 import { runChatCompletionsTurn } from './computerless.js';
 import { ClaudeAdapter } from './claude.js';
 import { BRAND } from '../domain/brand.js';
@@ -87,6 +97,63 @@ export function selectAcpAuthMethod(
     if (cached && (cached as any).type !== 'terminal') return cached;
   }
   return authMethods.find((method) => (method as any).type !== 'terminal');
+}
+
+/**
+ * How a turn authenticates to its harness: a method to call, none (undefined:
+ * the harness needs no `authenticate`), or null: it cannot run unattended.
+ * A login home's cached sign-in needs no call at all for Kimi Code and
+ * Antigravity (calling Antigravity's `oauth-personal` would start a browser
+ * sign-in; Kimi Code's only method is its terminal login); a Gemini API key
+ * selects Antigravity's `gemini-api-key`, and Kimi Code's KIMI_MODEL_*
+ * channel authenticates itself.
+ */
+export function acpAuthentication(provider: AcpProvider, authMethods: AuthMethod[] | null | undefined,
+  env: Record<string, string>, hasConfigHome: boolean): AuthMethod | undefined | null {
+  if (provider === 'kimi') return env.KIMI_MODEL_API_KEY || hasConfigHome ? undefined : null;
+  if (provider === 'antigravity') {
+    if (env.GEMINI_API_KEY) return authMethods?.find((method) => method.id === 'gemini-api-key');
+    return hasConfigHome ? undefined : null;
+  }
+  if (!authMethods?.length) return undefined;
+  return selectAcpAuthMethod(authMethods, env, hasConfigHome) ?? null;
+}
+
+/** Antigravity's own report of a failed model call, e.g. `⚠ agent executor
+ * error: generating and executing: Error 429, Message: You exceeded your
+ * current quota…` (agy 1.5.20): the error, without its prefix. */
+export function antigravityExecutorError(text: string | undefined): string | undefined {
+  const match = /^\s*⚠\s*(?:agent executor error|failed to construct executor):\s*([\s\S]+?)\s*$/.exec(text ?? '');
+  return match?.[1];
+}
+
+/** The last `turn.ended` record of a Kimi Code session (`agents/main/wire.jsonl`). */
+async function kimiLastTurnRecord(world: { exec: World['exec'] } | undefined, home: string | undefined, session: string | undefined): Promise<string | undefined> {
+  if (!home || !session || !/^[A-Za-z0-9_-]{1,128}$/.test(session)) return undefined;
+  if (world) {
+    const read = await world.exec('sh', ['-c', `f=$(ls ${JSON.stringify(home)}/sessions/*/${session}/agents/main/wire.jsonl 2>/dev/null | head -n 1); `
+      + `[ -n "$f" ] && tail -c 262144 "$f" | grep '"type":"turn.ended"' | tail -n 1`], { timeoutMs: 30_000 });
+    return read.stdout.trim() || undefined;
+  }
+  let workspaces: string[] = [];
+  try { workspaces = fs.readdirSync(path.join(home, 'sessions')); } catch { return undefined; }
+  for (const workspace of workspaces) {
+    const file = path.join(home, 'sessions', workspace, session, 'agents', 'main', 'wire.jsonl');
+    if (!fs.existsSync(file)) continue;
+    return fs.readFileSync(file, 'utf8').trim().split('\n').filter((line) => line.includes('"type":"turn.ended"')).at(-1);
+  }
+  return undefined;
+}
+
+/** A failed turn as Kimi Code records it: `{ type: 'turn.ended', reason:
+ * 'failed', error: { code, message, details: { statusCode } } }`. */
+export function kimiTurnError(record: string | undefined): string | undefined {
+  try {
+    const ended = JSON.parse(record ?? '') as { type?: string; reason?: string; error?: { code?: string; message?: string; details?: { statusCode?: number } } };
+    if (ended.type !== 'turn.ended' || ended.reason !== 'failed') return undefined;
+    const status = ended.error?.details?.statusCode;
+    return `${ended.error?.message ?? 'the model call failed'} (${[ended.error?.code, status ? `HTTP ${status}` : undefined].filter(Boolean).join(', ') || 'Kimi Code'})`;
+  } catch { return undefined; }
 }
 
 function appendTerminalOutput(terminal: AcpTerminal, chunk: Buffer): void {
@@ -200,8 +267,8 @@ function harnessSpec(input: TurnInput, systemPrompt = input.systemPrompt): Harne
   // The same scrub as the Claude and Codex rails: the vault key, auth secret and
   // billing keys live in this process's environment and the harness (and every
   // shell it opens through `terminal.create`) must not inherit them.
-  const env = scrubbedEnv({ provider, configHome: input.resolvedAuth?.configHome, extra: input.extraEnv });
-  const credentialEnv = apiKeyEnv(credentialProvider(input.profile));
+  const env = scrubbedEnv({ provider, configHome: localAcpHome(input), extra: input.extraEnv });
+  const credentialEnv = apiKeyEnv(keyProvider(input.profile));
   if (input.resolvedAuth?.apiKey && !credentialEnv) throw new Error('Unsupported model API-key provider');
   const ambientApiKey = input.resolvedAuth || !credentialEnv ? undefined : process.env[credentialEnv];
   for (const key of [
@@ -232,9 +299,24 @@ function harnessSpec(input: TurnInput, systemPrompt = input.systemPrompt): Harne
       env.KIMI_MODEL_BASE_URL = process.env.KARMAX_KIMI_BASE_URL ?? 'https://api.kimi.com/coding/v1';
       if (input.profile.effort) env.KIMI_MODEL_THINKING_EFFORT = input.profile.effort;
     }
-    return { command: process.env.KARMAX_KIMI_CMD ?? 'kimi', args: ['acp'], env };
+    return { command: process.env.KARMAX_KIMI_CMD ?? localProviderCli('kimi'), args: ['acp'], env };
+  }
+  if (provider === 'antigravity') {
+    // The world is the boundary: no per-tool prompts (the client would allow
+    // each anyway). Its home is placed by argument (acpHomeArgs): the caller
+    // adds the home the harness runs in, here or in the sandbox.
+    return { command: process.env.KARMAX_ANTIGRAVITY_CMD ?? localProviderCli('antigravity'), args: ['acp', '--dangerously-skip-permissions'], env };
   }
   return { command: process.env.KARMAX_GROK_CMD ?? 'grok', args: ['--no-auto-update', 'agent', 'stdio'], env };
+}
+
+/** The home a harness runs from on this host: the login's, or for an API-key
+ * turn of a harness that has no other way to be told (Antigravity), a shared
+ * one of tavya's own instead of this machine's user home. */
+function localAcpHome(input: TurnInput): string | undefined {
+  const login = input.resolvedAuth?.apiKey ? undefined : input.resolvedAuth?.configHome;
+  if (login || input.profile.provider !== 'antigravity') return input.resolvedAuth?.configHome;
+  return path.join(karmaxHome(), 'agent-homes', 'antigravity-api');
 }
 
 function executable(command: string, env: Record<string, string>): string {
@@ -278,13 +360,19 @@ function mcpServers(input: TurnInput, control?: ControlBridge, remote?: { turn: 
         name: CONTROL_SERVER_NAME,
         command: remote.turn.control.command,
         args: remote.turn.control.args,
-        env: [{ name: CONTROL_SOCKET_ENV, value: remote.turn.relay.socket }, { name: CONTROL_TOKEN_ENV, value: remote.bridge.token }],
+        env: [{ name: CONTROL_SOCKET_ENV, value: remote.turn.relay.socket }, { name: CONTROL_TOKEN_ENV, value: remote.bridge.token },
+          ...(remote.turn.control.toolsFile ? [{ name: CONTROL_TOOLS_ENV, value: remote.turn.control.toolsFile }] : [])],
       }] : []),
       ...(input.agentMcp ?? []).map((s) => ({ name: s.name, command: s.command, args: s.args ?? [],
         env: Object.entries(s.env ?? {}).map(([name, value]) => ({ name, value })) })),
     ];
   }
   const gateway = platformMcpSpec(process.env.KARMAX_GATEWAY_URL ?? 'http://127.0.0.1:4505');
+  // A harness that caps its tool declarations gets the durable tools that fit
+  // (the controls come through the bridge below).
+  const offered = harnessTools(input.profile.provider, PLATFORM_TOOL_SCHEMAS, SDK_CONTROL_TOOL_NAMES);
+  if (offered.length < PLATFORM_TOOL_SCHEMAS.length) gateway.env = { ...gateway.env,
+    [PLATFORM_MCP_TOOLS_ENV]: offered.filter((tool) => !SDK_CONTROL_TOOL_NAMES.has(tool.name)).map((tool) => tool.name).join(',') };
   const declared = [
     { name: 'karmax', ...gateway },
     ...(control ? [{ name: CONTROL_SERVER_NAME, ...controlMcpServerSpec(control) }] : []),
@@ -334,7 +422,11 @@ async function configureSession(
     });
     // A model brings its own effort levels: the options read before it was
     // chosen are the previous model's (a resumed session's, or the default's).
-    if (Array.isArray(response?.configOptions) && response.configOptions.length) current = response.configOptions;
+    // A harness may answer with only the options that changed (Antigravity).
+    if (Array.isArray(response?.configOptions) && response.configOptions.length) {
+      const updated = response.configOptions as SessionConfigOption[];
+      current = [...updated, ...current.filter((old) => !updated.some((next) => next.id === old.id))];
+    }
     return true;
   };
   if (profile.model) await set('model', profile.model);
@@ -384,6 +476,37 @@ function updateActivity(update: SessionUpdate, prior: Map<string, ToolCall>) {
 
 function textOf(block: ContentBlock): string {
   return block.type === 'text' ? block.text : '';
+}
+
+/** Renew a Kimi Code or Antigravity login's lapsing token before a remote
+ * turn, with the vendor's own CLI, under the login's lease (kimi-logins.ts,
+ * antigravity-logins.ts). The sandbox gets the access token only. */
+async function renewHarnessLogin(provider: 'kimi' | 'antigravity', configHome: string, ctx: PlatformToolContext): Promise<void> {
+  const name = provider === 'kimi' ? 'Kimi Code' : 'Antigravity';
+  const id = `${provider}-credential-preflight`;
+  let started = false;
+  const onRefresh = () => {
+    started = true;
+    ctx.emitActivity({ id, kind: 'status', phase: 'started', title: `Renewing the ${name} sign-in` });
+  };
+  try {
+    const renewed = provider === 'kimi' ? await ensureKimiLoginFresh({ configHome, onRefresh })
+      : await ensureAntigravityLoginFresh({ configHome, onRefresh });
+    if (renewed) ctx.emitActivity({ id, kind: 'status', phase: 'completed', title: `${name} sign-in renewed` });
+  } catch (error) {
+    if (started) ctx.emitActivity({ id, kind: 'status', phase: 'failed', title: `Could not renew the ${name} sign-in`,
+      ...(activityDetail(error instanceof Error ? error.message : error) ? { detail: activityDetail(error instanceof Error ? error.message : error) } : {}) });
+    throw error;
+  }
+}
+
+/** A remote turn's sign-in that lapses within `marginMs` and that the host
+ * renews: then a provider error mid-turn was the token running out. */
+function loginLapsing(provider: AcpProvider, home: string, marginMs: number): boolean {
+  if (provider === 'opencode') return staleOpenCodeEntries(home, Date.now(), marginMs).some((vendor) => !!openCodeRefresher(vendor));
+  if (provider === 'kimi') return staleKimiTokens(home, Date.now(), marginMs).length > 0;
+  if (provider === 'antigravity') return antigravityTokenStale(home, Date.now(), marginMs);
+  return false;
 }
 
 /** Renew an OpenCode login's lapsing subscription tokens before a remote turn,
@@ -472,8 +595,15 @@ export class AcpAdapter implements AgentAdapter {
         // The sandbox gets the login's access tokens only: renew any about to
         // lapse here, under the login's lease (opencode-logins.ts).
         if (localHome && this.provider === 'opencode') await renewOpenCodeLogin(localHome, ctx);
+        if (localHome && (this.provider === 'kimi' || this.provider === 'antigravity')) await renewHarnessLogin(this.provider, localHome, ctx);
+        // Turn-local controls, served for exactly this turn and torn down in
+        // `finally` below — they must never outlive the activity whose result
+        // they mutate (control-bridge.ts). In a sandbox they also carry the
+        // durable platform tools, as remote Claude and Codex do. Their list
+        // goes with the turn's files, so the harness sees them at once.
+        remoteBridge = remoteControlBridge(handlers, harnessTools(this.provider, PLATFORM_TOOL_SCHEMAS, SDK_CONTROL_TOOL_NAMES));
         remoteTurn = await prepareRemoteAcpTurn(runtimeWorld, { provider: this.provider, localHome, session: input.session,
-          systemPrompt: input.systemPrompt });
+          systemPrompt: input.systemPrompt, ...(remoteBridge ? { controlTools: remoteBridge.tools } : {}) });
         systemPrompt = `{file:${remoteTurn.promptFile}}`;
       } else if (this.provider === 'opencode' && Buffer.byteLength(input.systemPrompt) > INLINE_PROMPT_BYTES) {
         promptDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'kx-acp-prompt-'));
@@ -483,17 +613,17 @@ export class AcpAdapter implements AgentAdapter {
         systemPrompt = `{file:${file}}`;
       }
       spec = harnessSpec(input, systemPrompt);
+      // A harness whose home is an argument runs from the sandbox's home there.
+      const home = remote ? remoteTurn!.home.absolute : localAcpHome(input);
+      if (home) spec.args.push(...acpHomeArgs(this.provider, home));
+      if (!remote && this.provider === 'antigravity' && !process.env.KARMAX_ANTIGRAVITY_CMD) spec.command = await ensureAntigravityCli();
       if (workPlugin) {
         const config = JSON.parse(spec.env.OPENCODE_CONFIG_CONTENT!);
         config.plugin = [...(config.plugin ?? []), workPlugin];
         spec.env.OPENCODE_CONFIG_CONTENT = JSON.stringify(config);
       }
-      // Turn-local controls, served for exactly this turn and torn down in
-      // `finally` below — they must never outlive the activity whose result
-      // they mutate (control-bridge.ts). In a sandbox they also carry the
-      // durable platform tools, as remote Claude and Codex do.
-      if (remote) remoteBridge = remoteControlBridge(handlers, PLATFORM_TOOL_SCHEMAS);
-      else control = await startControlBridge(handlers);
+      // Turn-local controls for a local harness (a sandbox's are made above).
+      if (!remote) control = await startControlBridge(handlers);
     } catch (error) {
       await release();
       throw error;
@@ -503,7 +633,7 @@ export class AcpAdapter implements AgentAdapter {
     let io: { stdin: Writable; stdout: Readable };
     let custody: ReturnType<typeof createCustodyEnv> | undefined;
     if (remote) {
-      const credentialEnv = apiKeyEnv(credentialProvider(input.profile));
+      const credentialEnv = apiKeyEnv(keyProvider(input.profile));
       remoteEnv = remoteAgentEnv(this.provider, remoteTurn!.home.absolute, {
         ...spec.env,
         KARMAX_GATEWAY_URL: process.env.KARMAX_PUBLIC_URL ?? process.env.KARMAX_GATEWAY_URL,
@@ -724,15 +854,17 @@ export class AcpAdapter implements AgentAdapter {
           throw new Error(`${this.provider} ACP protocol ${init.protocolVersion} is incompatible with ${PROTOCOL_VERSION}`);
         }
         const capabilities = init.agentCapabilities ?? {} as AgentCapabilities;
-        if (this.provider === 'opencode') {
+        if (this.provider === 'opencode' || this.provider === 'kimi' || this.provider === 'antigravity') {
+          // Antigravity has no session/fork: a fork of one of its sessions
+          // starts a new session given the whole conversation (below).
           const missing = [
-            !capabilities.sessionCapabilities?.fork ? 'session/fork' : undefined,
+            !capabilities.sessionCapabilities?.fork && this.provider !== 'antigravity' ? 'session/fork' : undefined,
             !(capabilities.sessionCapabilities?.resume || capabilities.loadSession) ? 'session resume/load' : undefined,
             !capabilities.promptCapabilities?.image ? 'image prompts' : undefined,
           ].filter(Boolean);
           if (missing.length) {
             throw new Error(
-              `OpenCode ACP is below ${BRAND}'s parity requirement (missing ${missing.join(', ')}); update OpenCode`,
+              `${this.provider} ACP is below ${BRAND}'s parity requirement (missing ${missing.join(', ')}); update it`,
             );
           }
         }
@@ -741,12 +873,10 @@ export class AcpAdapter implements AgentAdapter {
         // provider is self-authenticating, while its sole ACP auth method is the
         // unrelated Kimi Code OAuth login. Calling that method here would reject a
         // valid API-key-only session.
-        const usesKimiEphemeralProvider = this.provider === 'kimi' && !!spec.env.KIMI_MODEL_API_KEY;
-        if (init.authMethods?.length && !usesKimiEphemeralProvider) {
-          const auth = selectAcpAuthMethod(init.authMethods, spec.env, !!input.resolvedAuth?.configHome);
-          if (!auth) throw new Error(`${this.provider} ACP agent requires an interactive login; connect the account first`);
-          await agent.request(methods.agent.authenticate, { methodId: auth.id });
-        }
+        const auth = acpAuthentication(this.provider, init.authMethods, spec.env,
+          !!input.resolvedAuth?.configHome && !input.resolvedAuth?.apiKey);
+        if (auth === null) throw new Error(`${this.provider} ACP agent requires an interactive login; connect the account first`);
+        if (auth) await agent.request(methods.agent.authenticate, { methodId: auth.id });
         const servers = mcpServers(input, control, remote ? { turn: remoteTurn!, ...(remoteBridge ? { bridge: remoteBridge } : {}) } : undefined);
         let configOptions: SessionConfigOption[] | null | undefined;
         // The agent refused to continue a stored session — a world that holds
@@ -764,7 +894,13 @@ export class AcpAdapter implements AgentAdapter {
             return undefined;
           }
         };
-        if (input.session && input.fork) {
+        if (input.session && input.fork && !capabilities.sessionCapabilities?.fork && this.provider === 'antigravity') {
+          // No native fork (agy 1.5.20 forks only from its own terminal UI):
+          // the fork is a new session that starts with the whole conversation.
+          ctx.emitActivity({ id: 'acp-session-fork-replay', kind: 'status', phase: 'completed',
+            title: 'Starting a new session with the conversation so far' });
+          replayAll = true;
+        } else if (input.session && input.fork) {
           if (!capabilities.sessionCapabilities?.fork) throw new Error(`${this.provider} ACP agent does not support native session fork`);
           const forked = await continued(() => agent.request(methods.agent.session.fork, {
             sessionId: input.session!,
@@ -850,6 +986,12 @@ export class AcpAdapter implements AgentAdapter {
         } finally {
           (await roundEnd?.(ctx.signal?.aborted || result?.stopReason === 'cancelled' ? 'cancelled' : result?.stopReason === 'end_turn' ? 'ok' : 'failed'));
           if (followPoll) clearInterval(followPoll);
+          // A harness that keeps its session as files of its own writes them
+          // as it goes: closing the session lets it finish before it is
+          // stopped, so the export is the whole turn (Kimi Code 2.8.1 lost a
+          // turn's ending to a stop otherwise).
+          if (capabilities.sessionCapabilities?.close && fileSessions(this.provider) && !ctx.signal?.aborted)
+            await withTimeout(agent.request(methods.agent.session.close, { sessionId }), 15_000).catch(() => undefined);
         }
         // The SDK dispatches notifications independently from request responses.
         // Let already-buffered updates ahead of the terminal response finish their
@@ -878,10 +1020,22 @@ export class AcpAdapter implements AgentAdapter {
       if (response.stopReason !== 'end_turn') {
         throw new Error(`${this.provider} ACP turn did not complete successfully (${response.stopReason})`);
       }
+      // Antigravity (1.5.20) ends a turn whose model call failed — a quota, a
+      // refused sign-in — as if it had finished, saying so only in a last
+      // message of its own form. That is the provider's failure: tag it so a
+      // quota parks the task on its reset instead of passing for work done.
+      const output = finalText();
+      const executorError = this.provider === 'antigravity' ? antigravityExecutorError(messages.at(-1))
+        // Kimi Code (2.8.1) answers a turn whose model call failed with a plain
+        // end_turn and no text over ACP; its own session record says why.
+        : this.provider === 'kimi' ? kimiTurnError(await kimiLastTurnRecord(remote ? runtimeWorld : undefined,
+          remote ? remoteTurn!.home.absolute : spec.env.KIMI_CODE_HOME, sessionId).catch(() => undefined))
+        : undefined;
+      if (executorError) throw new ProviderStreamError(executorError);
       return {
         termination: { kind: 'success', status: response.stopReason },
         session: sessionId,
-        output: finalText(),
+        output,
         delivered,
       };
     } catch (error) {
@@ -895,9 +1049,8 @@ export class AcpAdapter implements AgentAdapter {
         // The sandbox's subscription token lapsed mid-turn (it holds no refresh
         // token): not the login's fault, so retry; the retry's preflight renews
         // it on the host and the session continues (opencode-logins.ts).
-        const loginHome = remote && this.provider === 'opencode' && !input.resolvedAuth?.apiKey ? input.resolvedAuth?.configHome : undefined;
-        if (loginHome && staleOpenCodeEntries(loginHome, Date.now(), OPENCODE_SANDBOX_REFRESH_MARGIN_MS)
-          .some((vendor) => !!openCodeRefresher(vendor)))
+        const loginHome = remote && !input.resolvedAuth?.apiKey ? input.resolvedAuth?.configHome : undefined;
+        if (loginHome && loginLapsing(this.provider, loginHome, OPENCODE_SANDBOX_REFRESH_MARGIN_MS))
           throw new ProviderOutage(`${this.provider} ACP turn stopped: its subscription sign-in lapsed during the turn (${message}); `
             + `${BRAND} renews it and continues`, { cause: error });
         const failure = new ProviderStreamError(`${this.provider} ACP turn failed: ${message}`);
