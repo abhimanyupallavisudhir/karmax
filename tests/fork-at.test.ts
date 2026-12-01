@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { Pool } from 'pg';
+import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { Store } from '../src/store/db.js';
 import { AuthorizationService, projectScope } from '../src/platform/authorization.js';
 import { KarmaxApi } from '../src/platform/api.js';
@@ -7,7 +8,13 @@ import { sessionCapabilities } from '../src/auth/app-grants.js';
 import { saveTurnEnd } from '../src/agent/fork-at.js';
 
 /** Forking an agent at a message ("Fork from here"): POST /api/tasks/:id/fork-agent
- * with `at`, saved as a draft. */
+ * with `at`, saved as a draft. Production runs PostgreSQL: these run there too
+ * when KARMAX_TEST_POSTGRES_URL points at a disposable database. */
+const postgresUrl = process.env.KARMAX_TEST_POSTGRES_URL;
+const admin = postgresUrl ? new Pool({ connectionString: postgresUrl }) : undefined;
+let backend = 'sqlite';
+afterAll(async () => { await admin?.end(); });
+
 const T = 1_790_000_000_000;
 const file = (letter: string, name: string) => ({ id: letter.repeat(64), name, mediaType: 'text/plain', bytes: 5 });
 const BEFORE = file('a', 'before.txt');
@@ -23,7 +30,8 @@ const TALK = [
 ];
 
 async function fixture(messages: any[] = TALK, view: object = {}) {
-  const store = (await Store.create(':memory:'));
+  if (backend === 'postgres') await admin!.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public');
+  const store = (await Store.create(backend === 'postgres' ? postgresUrl! : ':memory:'));
   (await store.claimPersonalOrganization('owner'));
   const project = (await store.createProject('Work'));
   const authorization = (await AuthorizationService.create(store));
@@ -47,6 +55,9 @@ async function fixture(messages: any[] = TALK, view: object = {}) {
   return { store, api, token, project, source, task, fork };
 }
 const files = (task: { params: any }) => (task.params.files ?? []).map((each: any) => each.name).sort();
+
+describe.each(['sqlite', ...(postgresUrl ? ['postgres'] : [])])('on %s', (database) => {
+beforeEach(() => { backend = database; });
 
 describe('fork at a message', () => {
   it("after an agent's message: a draft with nothing to send yet, and no later attachment", async () => {
@@ -183,4 +194,5 @@ describe('the files a fork at a message starts from', () => {
     expect((await f.fork('a1')).fork?.files).toMatchObject({ kind: 'commits', exact: true });
     (await f.store.close());
   });
+});
 });
