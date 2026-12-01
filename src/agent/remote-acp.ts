@@ -15,6 +15,7 @@ import type { ToolSchema } from './tools.js';
 import { acpSessionDigestFile, installMemoryGuard, isControlPlaneAuth, prepareRemoteAcpHome, remoteAcpHomeRelative,
   remoteAuthProjection, validAcpSessionId, type RemoteAcpHome } from './remote-process.js';
 import { fileSessions, sandboxLoginFiles, sessionFiles, validSessionFilesExport } from './acp-harnesses.js';
+import { openCodeDependencyMark } from './opencode-dependencies.js';
 
 /**
  * ACP harnesses (OpenCode) in a cloud sandbox (E2B, Daytona) — SPEC §7.3, wiki
@@ -109,9 +110,24 @@ function openCodeConfigFiles(localHome: string): Array<{ relative: string; conte
       else if (entry.isFile() && fs.statSync(full).size <= 1024 * 1024) files.push({ relative: rel, content: fs.readFileSync(full) });
     }
   };
-  walk(path.join(localHome, 'config', 'opencode'), 'config/opencode');
+  walk(path.join(localHome, OPENCODE_CONFIG), OPENCODE_CONFIG);
   return files;
 }
+
+/** The files of a turn's home the host seeds, relative to it: a login's (its
+ * OpenCode config and sign-in), and OpenCode's config directory marked as
+ * holding the package OpenCode would otherwise npm-install there before the
+ * turn could start (opencode-dependencies.ts). */
+function homeFiles(provider: Provider, localHome?: string): Array<{ relative: string; content: Buffer }> {
+  if (provider !== 'opencode') return localHome ? sandboxLoginFiles(provider, localHome) : [];
+  const config = localHome ? openCodeConfigFiles(localHome) : [];
+  const lock = config.find((file) => file.relative === `${OPENCODE_CONFIG}/package-lock.json`);
+  return [
+    ...config.filter((file) => file !== lock),
+    ...openCodeDependencyMark(lock?.content).map((file) => ({ relative: `${OPENCODE_CONFIG}/${file.relative}`, content: file.content })),
+  ];
+}
+const OPENCODE_CONFIG = 'config/opencode';
 
 export interface RemoteAcpTurn {
   home: RemoteAcpHome;
@@ -155,7 +171,7 @@ export async function prepareRemoteAcpTurn(world: World, opts: { provider: Provi
     { relative: `${turnRelative}/system-prompt.md`, content: Buffer.from(opts.systemPrompt) },
     ...(opts.controlTools ? [{ relative: `${turnRelative}/control-tools.json`, content: Buffer.from(JSON.stringify(opts.controlTools)) }] : []),
     ...(fileSessions(opts.provider) ? [{ relative: SESSION_FILES_SCRIPT, content: sessionFilesSource() }] : []),
-    ...(opts.localHome ? opts.provider === 'opencode' ? openCodeConfigFiles(opts.localHome) : sandboxLoginFiles(opts.provider, opts.localHome) : []).map((file) => ({
+    ...homeFiles(opts.provider, opts.localHome).map((file) => ({
       relative: `${relative}/${file.relative}`,
       content: isControlPlaneAuth(opts.provider, file.relative) ? remoteAuthProjection(opts.provider, file.relative, file.content) : file.content,
     })),

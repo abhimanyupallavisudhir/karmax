@@ -72,6 +72,13 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   if (msg.method === 'initialize' && process.env.OPENCODE_CONFIG_CONTENT) {
     const config = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT);
     record({ plugins: config.plugin || [], enableExa: process.env.OPENCODE_ENABLE_EXA });
+    // What OpenCode's Npm.install reads before it installs @opencode-ai/plugin
+    // into its config directory (and a turn with plugins waits for it).
+    const configDir = process.env.OPENCODE_CONFIG_DIR || '';
+    const lockFile = configDir + '/package-lock.json';
+    const lock = configDir && fs.existsSync(lockFile) ? JSON.parse(fs.readFileSync(lockFile, 'utf8')) : {};
+    record({ configDir, pluginInstalled: !!configDir && fs.existsSync(configDir + '/node_modules')
+      && !!(((lock.packages || {})[''] || {}).dependencies || {})['@opencode-ai/plugin'] });
     for (const url of config.plugin || []) {
       const plugin = await (await import(url)).default();
       if (!plugin['shell.env']) continue;
@@ -176,8 +183,13 @@ describe('generic ACP agent adapter', () => {
     modelProvider?: string;
     pullFollowUps?: (from: number) => Promise<any[]>;
     systemPrompt?: string;
+    homeLock?: unknown;
   } = {}) {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-acp-'));
+    if (opts.homeLock) {
+      fs.mkdirSync(path.join(dir, 'home', 'config', 'opencode'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'home', 'config', 'opencode', 'package-lock.json'), JSON.stringify(opts.homeLock));
+    }
     const stub = path.join(dir, 'agent.cjs');
     const requests = path.join(dir, 'requests.jsonl');
     fs.writeFileSync(stub, opts.hugeOutput ? STUB.replace('outputByteLimit: 1024', 'outputByteLimit: 1e12').replace('process.stdout.write("terminal-ok:"', 'process.stdout.write("x".repeat(2 * 1024 * 1024) + "terminal-ok:"') : STUB);
@@ -398,6 +410,21 @@ describe('generic ACP agent adapter', () => {
     expect(records[0].env.OPENCODE_ENABLE_EXA).toBe('1');
     const plugins: string[] = records.find((r) => r.plugins).plugins;
     expect(plugins.some((url) => url.endsWith('/src/agent/opencode-attachments.mjs'))).toBe(true);
+  });
+
+  it('starts OpenCode with nothing to install first, though it loads plugins (CI #3411)', async () => {
+    // OpenCode npm-installs @opencode-ai/plugin into its config directory and a
+    // turn with any plugin waits for that before it answers: on a fresh home,
+    // every turn, and one that never starts without a fast registry.
+    const { records } = await run({ model: 'openrouter/google/gemini-4-neon', modelProvider: 'openrouter' });
+    expect(records.find((r) => 'pluginInstalled' in r)).toEqual({ configDir: path.join(dir!, 'home', 'config', 'opencode'), pluginInstalled: true });
+    // A lock of the home's own keeps what it lists, so OpenCode still installs
+    // a plugin package a person added there.
+    const again = await run({ model: 'openrouter/google/gemini-4-neon', modelProvider: 'openrouter',
+      homeLock: { lockfileVersion: 3, packages: { '': { dependencies: { 'opencode-wakatime': '^1.0.0' } } } } });
+    expect(again.records.find((r) => 'pluginInstalled' in r).pluginInstalled).toBe(true);
+    const lock = JSON.parse(fs.readFileSync(path.join(dir!, 'home', 'config', 'opencode', 'package-lock.json'), 'utf8'));
+    expect(lock.packages[''].dependencies).toEqual({ 'opencode-wakatime': '^1.0.0', '@opencode-ai/plugin': '*' });
   });
 
   it('uses Kimi Code’s documented ephemeral model channel for vault API keys', async () => {
