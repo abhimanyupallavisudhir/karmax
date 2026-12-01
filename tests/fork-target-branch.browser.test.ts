@@ -47,12 +47,7 @@ it('fills a fork’s target with where its source lands, not the default', async
     const errors: string[] = [];
     page.on('pageerror', (error) => errors.push(error.message));
     await page.goto(`${running.url}/personal/forks`);
-    // Once seen on CI only (2026-12-01, 30 s without the composer): say what
-    // the page showed instead, so a repeat names its cause.
-    await page.locator('#expand-task').click().catch(async (error: Error) => {
-      const shown = (await page.locator('body').innerText().catch(() => '')).replace(/\s+/g, ' ').slice(0, 1500);
-      throw new Error(`${error.message}\nat ${page.url()} the page showed: ${shown}\npage errors: ${JSON.stringify(errors)}`);
-    });
+    await page.locator('#expand-task').click();
     const base = page.locator('#tf-body [data-field="base"]');
     const target = page.locator('#tf-body [data-field="target"]');
     await expect.poll(() => target.inputValue()).toBe('master');

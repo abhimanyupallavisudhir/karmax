@@ -42,13 +42,15 @@ export const ceoScopeOf = (project: { coordinator?: true }): CeoScope => (projec
 const CLAIM_STALE_MS = 2 * 60_000;
 const CLAIM_WAIT_MS = 15_000;
 
-const live = (task: TaskRecord | undefined): task is TaskRecord =>
-  !!task && task.lastView?.status !== 'cancelled';
+/** `retired`: a CEO just retired, whose cancellation its run has not published yet. */
+const isLive = (retired?: string) => (task: TaskRecord | undefined): task is TaskRecord =>
+  !!task && task.lastView?.status !== 'cancelled' && task.id !== retired;
 
 /** The project's CEO, if it has one: the recorded one, else (projects made
  * autonomous before CEOs) the co-ordinator its autonomy started, which is then
- * recorded and given the CEO's name. A cancelled or deleted CEO is none. */
-export async function projectCeo(store: Store, projectId: string): Promise<TaskRecord | undefined> {
+ * recorded and given the CEO's name. A cancelled (retired) or deleted CEO is none. */
+export async function projectCeo(store: Store, projectId: string, options: { retired?: string } = {}): Promise<TaskRecord | undefined> {
+  const live = isLive(options.retired);
   const recorded = await store.kvGet(CEO_KEY(projectId));
   if (recorded && !recorded.startsWith('creating:')) {
     const task = await store.getTask(recorded);
@@ -80,12 +82,13 @@ export async function untouchedCeoDraft(store: Pick<Store, 'kvGet'>, task: TaskR
 }
 
 /** The project's CEO, made now as a draft if it has none. `createdBy` is whom
- * it is for (default: the organization's owner), who hears when it fails. */
-export async function ensureCeo(deps: CeoDeps, projectId: string, options: { createdBy?: PrincipalRef } = {}): Promise<TaskRecord> {
+ * it is for (default: the organization's owner), who hears when it fails.
+ * `retired`: the CEO a person just retired, already none (moveTaskStage). */
+export async function ensureCeo(deps: CeoDeps, projectId: string, options: { createdBy?: PrincipalRef; retired?: string } = {}): Promise<TaskRecord> {
   const { store } = deps;
   const deadline = Date.now() + CLAIM_WAIT_MS;
   for (;;) {
-    const existing = await projectCeo(store, projectId);
+    const existing = await projectCeo(store, projectId, { retired: options.retired });
     if (existing) return existing;
     const key = CEO_KEY(projectId);
     const current = await store.kvGet(key);
