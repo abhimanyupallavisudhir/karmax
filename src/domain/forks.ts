@@ -43,6 +43,16 @@ export interface ForkCut {
   skipped: Message[];
 }
 
+/** The messages `role`'s agent had with people, and the key it signs them
+ * with: everyone's in a shared conversation, else its own transcript's, where
+ * no reply is signed. */
+export function forkConversation(view: { messages?: Message[]; participants?: unknown[];
+  transcripts?: { role: string; messages: Message[] }[] } | undefined | null, role: string): { messages: Message[]; agent: string } {
+  if (view?.participants?.length) return { messages: view.messages ?? [], agent: role };
+  return { agent: MAIN_AGENT, messages: view?.transcripts?.find((transcript) => transcript.role === role)?.messages
+    ?? (role === MAIN_AGENT ? view?.messages ?? [] : []) };
+}
+
 /**
  * Cut `agent`'s conversation at a message. After a message of its own, that is
  * the end of the turn that said it; before anyone else's, the end of its last

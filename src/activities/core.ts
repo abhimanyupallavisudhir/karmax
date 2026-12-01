@@ -5,7 +5,8 @@ import { LoginSandboxes, type LoginSandbox } from '../agent/login-sandbox.js';
 import { taskEnded } from '../world/task-ended.js';
 import { CheckpointRefusedError } from '../world/checkpoint-chunks.js';
 import { conversationFor, participantLabel, workDigest } from '../domain/participants.js';
-import { forkSourceRole } from '../domain/forks.js';
+import { forkConversation, forkCut, forkSourceRole } from '../domain/forks.js';
+import { currentSessionPoint, materializeForkAt, readTurnEnd, saveTurnEnd, turnCommits } from '../agent/fork-at.js';
 import { refusedFormsNotice, withRefusedForms } from '../domain/message-forms.js';
 import { gitDerivedReviewSummary, isGitDerivedReviewSummary, withoutPlatformPaths, workspaceReviewSummary, type ChangedFilesReview } from '../domain/changed-files.js';
 import { createHash } from 'node:crypto';
@@ -171,7 +172,8 @@ import { SIG_AGENT_TURN_STATE } from '../workflows/names.js';
 import { destroyWorldServices } from '../world/services.js';
 import { sameRepository } from '../world/repository-identity.js';
 import { STORAGE_POLICY } from '../world/managed-storage.js';
-import { forkDevelopmentSources, forkRecordedAuthority, type ForkWorldSource } from '../world/fork.js';
+import { forkFilesFor } from '../world/fork-files.js';
+import { resetForkCommits, forkDevelopmentSources, forkRecordedAuthority, type ForkWorldSource } from '../world/fork.js';
 import { REPOSITORY_BRANCHES_RESOLVED_PARAM, TARGET_CHOSEN_PARAM, normalizeRepoBranches, planRepositoryBranches, repoBranchesFor } from '../platform/branch-defaults.js';
 
 /** A sub-task's task param: the versions of its parent's writable resources it starts from. */
@@ -2439,14 +2441,33 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const forkPlan = (await store.getTask(args.taskId))?.params._forkWorld as ForkWorldSource | undefined;
       const forkSource = forkPlan && forkPlan.base === args.base ? forkPlan : undefined;
       let forkCheckpoint: import('../domain/types.js').WorldCheckpoint | undefined;
+      let lateForkFiles = false;
       if (forkSource) {
         const sourceTask = (await store.getTask(forkSource.taskId));
         if (!sourceTask || sourceTask.projectId !== projectId)
           throw new Error('fork world does not belong to this project');
-        if (forkSource.unpublished) {
+        // A fork at a message starts from that point's commits (reset below)
+        // or checkpoint, pinned when it was made, rather than the source's now.
+        let files = forkSource.files;
+        // "Now" was exact when the fork was made: is it still?
+        if (files?.kind === 'now' && files.exact && forkSource.point) {
+          const { messages, agent } = forkConversation(await store.taskSnapshotAsync(forkSource.taskId), forkSource.point.role);
+          const cut = forkCut(messages, forkSource.point.at, agent);
+          files = (cut && await forkFilesFor(store, { taskId: forkSource.taskId, participant: forkSource.point.role,
+            landed: !forkSource.unpublished }, cut)) ?? { kind: 'now', exact: false };
+          forkSource.files = files;
+          if (!files.exact) lateForkFiles = true;
+        }
+        if (files?.kind === 'checkpoint' || (forkSource.unpublished && files?.kind !== 'commits')) {
           if (!deps.checkpoints) throw new Error('world checkpoints are required to fork unpublished work');
           const saved = (await store.kvGet(`fork-checkpoint:${args.taskId}`));
           if (saved) forkCheckpoint = (await store.getWorldCheckpoint(saved));
+          if (!forkCheckpoint && files?.kind === 'checkpoint') {
+            forkCheckpoint = await store.getWorldCheckpoint(files.checkpointId);
+            if (!forkCheckpoint) throw ApplicationFailure.create({ type: 'agent-error', nonRetryable: true,
+              message: 'The saved files this fork starts from are no longer kept. Choose another starting branch to fork only the conversation.' });
+            (await store.pinWorldCheckpointForFork(args.taskId, forkCheckpoint.id));
+          }
           if (!forkCheckpoint) {
             // Wait for an idle source, including workflow-owned Git operations.
             // A gap between two agent turns is not an idle world.
@@ -2846,6 +2867,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                 world.handle.warnings = [...(world.handle.warnings ?? []),
                   'The source checkpoint excludes unmanaged Git-ignored files. Recreate caches or attach required data as a project resource.'];
             }
+            if (lateForkFiles) world.handle.warnings = [...(world.handle.warnings ?? []),
+              'The source task worked on before this fork started, so its files are from after the message it forks from.'];
+            if (forkSource?.files?.kind === 'commits')
+              world.handle.warnings = [...(world.handle.warnings ?? []), ...await resetForkCommits(world, forkSource.files.commits)];
             if (projectId && deps.resources) {
               activitySignal?.throwIfAborted();
               world.handle = await timed('world.resources', () => deps.resources!.materialize(projectId, args.taskId, world, generation, setupRevisions,
@@ -2885,7 +2910,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             activitySignal?.throwIfAborted();
             (await record(args.taskId, 'world.created', { handle: world.handle }));
             if (forkPlan) (await record(args.taskId, 'world.forked', { sourceTaskId: forkPlan.taskId,
-              base: args.base, checkpointId: forkCheckpoint?.id, unpublished: Boolean(forkCheckpoint) }));
+              base: args.base, checkpointId: forkCheckpoint?.id, unpublished: Boolean(forkCheckpoint),
+              ...(forkSource?.files ? { files: forkSource.files } : {}) }));
             (await record(args.taskId, 'world.ready', { provider: world.handle.kind, generation: world.handle.generation ?? 1 }));
             for (const warning of world.handle.warnings ?? []) (await record(args.taskId, 'world.warning', { warning }));
           } catch (error) {
@@ -3670,7 +3696,52 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           const metaRaw = (await store.kvGet(`sessionmeta:${spec.resumeFrom.taskId}:${srcRole}`));
           if (metaRaw) { try { const m = JSON.parse(metaRaw); srcHome = m.home || undefined; srcProvider = m.provider || undefined; } catch { /* ignore */ } }
           let prepared = false;
-          if (srcSession && (!srcProvider || srcProvider === profile.provider)) {
+          // "Fork from here": the session as it was at the end of one turn, from
+          // the host's own copy (what came later never reaches this world).
+          // Never the whole session: what cannot be cut starts from the
+          // conversation's text up to there, and says why.
+          const at = spec.resumeFrom.at;
+          const conversation = at ? forkConversation(await store.taskSnapshotAsync(spec.resumeFrom.taskId), srcRole) : undefined;
+          const cut = at ? forkCut(conversation!.messages, at, conversation!.agent) : undefined;
+          if (at && !cut?.last) {
+            (await record(args.taskId, 'session.fork-failed', { from: spec.resumeFrom, role: args.role, reason: 'message-not-found' }));
+            throw ApplicationFailure.create({ type: 'agent-error', nonRetryable: true,
+              message: 'The message this task forks from is no longer in its source conversation. Choose another message to fork from.' });
+          }
+          let uncut: string | undefined;
+          if (cut?.last) {
+            const end = await readTurnEnd(store, spec.resumeFrom.taskId, srcRole, cut.last);
+            const turnProvider = (end?.provider ?? srcProvider ?? profile.provider) as typeof profile.provider;
+            const source = { provider: turnProvider, last: cut.last, ...(end ? { end } : {}), ...(srcSession ? { session: srcSession } : {}),
+              ...(srcHome ? { srcHome } : {}), worldPath: worldWorkingDirectory(world.handle), seed: `${args.taskId}:${speaker}` };
+            if (turnProvider === profile.provider) {
+              const made = await materializeForkAt({ ...source, forkHome, remote: isRemote(args.worldHandle.kind) });
+              if ('session' in made) {
+                prepared = true;
+                session = made.session;
+                fork = true;
+                (await record(args.taskId, 'session.forked', { from: spec.resumeFrom, role: args.role, session: made.session, native: true, at }));
+              } else uncut = made.reason;
+            } else if (turnProvider === 'claude' || turnProvider === 'codex') {
+              // Another harness: the cut history, converted like a whole one.
+              const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-fork-'));
+              try {
+                const made = await materializeForkAt({ ...source, forkHome: directory, remote: false });
+                const file = 'session' in made ? findProviderSession({ provider: turnProvider, session: made.session, srcHome: directory }) : undefined;
+                if (file) {
+                  const kind = await applyPanagent({ path: file }, 'transcript',
+                    `task:${spec.resumeFrom.taskId}:${srcRole}:${turnProvider}:${(made as { session: string }).session}`);
+                  prepared = true;
+                  (await record(args.taskId, 'session.forked', { from: spec.resumeFrom, role: args.role, native: kind === 'native',
+                    converted: true, sourceProvider: turnProvider, provider: profile.provider, at }));
+                } else uncut = 'reason' in made ? made.reason : 'its history is not kept';
+              } catch (error) {
+                uncut = error instanceof Error ? error.message : String(error);
+                (await record(args.taskId, 'session.fork-conversion-failed', { from: spec.resumeFrom, reason: uncut }));
+              } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+            } else uncut = `${turnProvider} sessions continue only in ${turnProvider}`;
+          }
+          if (!cut && srcSession && (!srcProvider || srcProvider === profile.provider)) {
             // OpenCode sessions live inside the harness's isolated XDG data home.
             // A native fork must start in the SOURCE home; otherwise account
             // rotation can hand session/fork to a different empty store. The
@@ -3733,7 +3804,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           // When the selected destination agent differs, panagent translates the
           // source's real native history into a fresh destination session. A missing
           // native file still degrades safely to the stored visible transcript.
-          if (!prepared && srcSession && srcProvider && srcProvider !== profile.provider
+          if (!cut && !prepared && srcSession && srcProvider && srcProvider !== profile.provider
             && ['claude', 'codex'].includes(srcProvider)) {
             const sourceFile = findProviderSession({ provider: srcProvider, session: srcSession, srcHome });
             if (sourceFile) {
@@ -3755,14 +3826,15 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             }
           }
           if (!prepared) {
-            if (srcSession && srcHome && profile.provider === 'codex' && !apiRail)
+            if (!cut && srcSession && srcHome && profile.provider === 'codex' && !apiRail)
               throw new CodexHistoryError(`native source ${srcSession} is unavailable; preserving the task for recovery`);
             // Degraded fallback (no real source session file — e.g. the mock adapter,
             // a cleaned source, or a cross-provider jump): replay the source transcript
             // as context. NOT a native fork — flagged `native: false`.
             const srcView = (await store.getTask(spec.resumeFrom.taskId))?.lastView;
-            const srcMsgs =
-              (srcView?.participants?.length && srcView.messages ? conversationFor(srcView.messages, srcRole) : undefined) ??
+            const srcMsgs = cut
+              ? (conversation!.agent === srcRole ? conversationFor(cut.kept, srcRole) : cut.kept)
+              : (srcView?.participants?.length && srcView.messages ? conversationFor(srcView.messages, srcRole) : undefined) ??
               srcView?.transcripts?.find((t) => t.role === srcRole)?.messages ??
               (srcRole === 'do' ? srcView?.messages : undefined) ??
               [];
@@ -3776,7 +3848,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               : srcMsgs;
             if (seed.length) {
               messages = [...seed, ...ownView];
-              (await record(args.taskId, 'session.forked', { from: spec.resumeFrom, role: args.role, replayed: seed.length, native: false }));
+              (await record(args.taskId, 'session.forked', { from: spec.resumeFrom, role: args.role, replayed: seed.length, native: false,
+                ...(at ? { at, reason: uncut } : {}) }));
+              if (cut) (await record(args.taskId, 'agent.activity', { id: 'fork-from-text', kind: 'status', phase: 'completed',
+                title: "Started from the conversation's text, without the agent's own steps", detail: uncut, role: args.role,
+                attempt: activityAttempt, workflowRunId, ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) }));
             }
           }
         }
@@ -4797,6 +4873,18 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             ...(profile.effort ? { effort: profile.effort } : {}),
           }),
         ));
+      }
+
+      // Where this turn left the session and the code, for a fork at its reply
+      // ("Fork from here"). Best effort: without it the fork finds the turn by
+      // its reply's own record, and says which files it starts from.
+      if (result.session && result.finalActivity) {
+        const home = resolvedAuth?.configHome;
+        const point = currentSessionPoint(profile.provider, result.session, home, result.finalActivity.id);
+        const commits = computerless ? undefined : await timed('turn.commits', () => turnCommits(world)).catch(() => undefined);
+        await saveTurnEnd(store, conversationTaskId, speaker, result.finalActivity.turnId, { provider: profile.provider,
+          session: result.session, ...(home ? { home } : {}), ...(point ? { point } : {}), ...(commits ? { commits } : {}), endedAt: Date.now() })
+          .catch((error) => console.warn(`[karmax] could not keep where ${args.taskId}'s turn ended:`, error instanceof Error ? error.message : error));
       }
 
       // A branch the agent added with `create_branch` exists on disk now, but the
