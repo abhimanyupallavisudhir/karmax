@@ -42,7 +42,7 @@ import { publicModelFetch, publicUrl } from '../mcp/connections/http.js';
 import { sharingPolicy, currentShare, createShare, revokeShare, publicShare, publicConversationHtml } from './conversation-sharing.js';
 import http from 'node:http';
 import { ServiceConnections, ConnectionError } from '../integrations/service-connections.js';
-import { OPEN_CONNECTION } from '../integrations/connection-requests.js';
+import { CONNECTION_CARD, OPEN_CONNECTION } from '../integrations/connection-requests.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -1369,12 +1369,19 @@ export class Gateway {
     this.connectionSweep = this.connections()!.reconcile(async (c) => {
       const task = (await this.deps.store.getTask(c.taskId!));
       if (!task || ['done', 'cancelled', 'failed'].includes(task.lastView?.status ?? '')) return true;
+      // A sign-in that did not finish leaves its card up to try again (admin_docs #6):
+      // asking again only refreshes it, so the agent is told not to.
+      const unfinished = c.status === 'expired' && (c.attempt || c.reconnects || c.mcp)
+        ? `the sign-in did not finish${c.attempt?.error ? ` — ${c.attempt.error}` : ''}` : undefined;
+      const stays = 'Its card stays in this task’s Approval requests for another try, and the task resumes once it is connected; do not request it again (that only re-sends the same card).';
       const message = c.status === 'active' && c.reconnects
         ? `${c.label} was signed in again. Retry with connection ${c.id}: it and every connection to this account now use the new sign-in.`
         : c.status === 'active'
         ? `${c.label} is connected. Use list_connections, search_connection_tools, and execute_connection_tool with connection ${c.id}. The account is authorized for this task; continue the requested work.`
         : c.reconnects
-        ? `${c.label} was not signed in again (${c.status === 'expired' ? 'the sign-in was not finished' : 'declined'}); the account works as before. Continue without the missing access or explain what it needs.`
+        ? `${c.label} was not signed in again (${unfinished ?? 'declined'}); the account works as before.${unfinished ? ` ${stays}` : ''} Continue without the missing access or explain what it needs.`
+        : unfinished
+        ? `${c.label}: ${unfinished}. ${stays} Continue independent work, or tell the person what stops the sign-in.`
         : `${c.label} connection is ${c.status}. Continue without it or explain the remaining connection step.`;
       const result = await this.deps.api.resumeAfterCredentialDecision(c.taskId!, message, c.role ?? 'do');
       if (result.resumed) (await this.emitTaskEvent({ taskId: c.taskId!, type: 'connection.resolved', ts: Date.now(),
@@ -8580,7 +8587,7 @@ export class Gateway {
               const canManage = c.ownerProjectId ? await maintains(c.ownerProjectId) : !!ownerId && c.ownerId === ownerId;
               // An open request someone else must answer says whom it waits on (task #1093):
               // a person's own account is theirs alone; a project's, its maintainers'.
-              const waitingOn = canManage || !OPEN_CONNECTION.includes(c.status) || (!c.ownerId && !c.ownerProjectId) ? undefined
+              const waitingOn = canManage || !CONNECTION_CARD.includes(c.status) || (!c.ownerId && !c.ownerProjectId) ? undefined
                 : c.ownerProjectId ? await api.holdersText(org, [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: c.ownerProjectId }])
                 : (await store.userDisplayName(c.ownerId!)) ?? undefined;
               return { ...c, canManage, ...(waitingOn ? { waitingOn } : {}) };
@@ -8595,6 +8602,8 @@ export class Gateway {
             if (!callerTaskId || !task) return this.json(res, 400, { error: 'A task-agent token is required' });
             const why = String(b.why ?? '');
             const opened = new Set((await service.pending(task.id)).map((pending) => pending.id));
+            // The task's cards before this ask: one it asks for again is refreshed, never doubled (admin_docs #6).
+            const cards = new Map((await service.cards(task.id)).map((card) => [card.id, card.status]));
             let c;
             if (typeof b.reconnect === 'string' && b.reconnect) {
               // The account the task has falls short (a permission it lacks, access the provider withdrew): its owner signs in again.
@@ -8621,8 +8630,11 @@ export class Gateway {
             // Paid through Composio Instant: usable now, nobody to ask.
             if (c.status === 'active' && c.instant) return this.json(res, 200, { status: 'connected', connection: service.view(c),
               detail: 'No account needed: Composio pays for each call and it is charged to your organization’s credit.' });
+            const refreshed = cards.has(c.id) && CONNECTION_CARD.includes(c.status);
             return this.json(res, 200, { status: c.status === 'denied' || c.status === 'disconnected' ? 'denied' : 'needs_connection',
-              connection: service.view(c), detail: c.reconnects
+              connection: service.view(c), ...(refreshed ? { refreshed: true } : {}), detail: refreshed
+                ? `You already asked for this: the same request (${c.id}) is in this task’s Approval Requests${cards.get(c.id) === 'expired' ? ', asking again after its last sign-in did not finish' : ''}, now with your reason. Do not ask again; continue independent work, and the task resumes after sign-in.`
+                : c.reconnects
                 ? 'The account’s owner is asked to sign in again from this task’s Approval Requests; the account keeps working meanwhile. Continue independent work; the task resumes after sign-in.'
                 : 'A Connect button is available in this task’s Approval Requests. Continue independent work; the task resumes after sign-in.' });
           }
@@ -8687,7 +8699,11 @@ export class Gateway {
                 return this.json(res, 403, { error: `Only this project’s maintainers${who ? ` (${who})` : ''} can manage its accounts` });
               }
               if (action === 'callback' && method === 'POST') {
-                const result = await service.finishMcp(org, id, callerTaskId ? undefined : ownerId, b.state, b.code); this.sweepConnections();
+                // Back from the sign-in page with an error instead of a code: that sign-in is over, and the card says why.
+                const result = typeof b.error === 'string' && b.error
+                  ? await service.abandonMcp(org, id, callerTaskId ? undefined : ownerId, b.state, b.error, typeof b.errorDescription === 'string' ? b.errorDescription : undefined)
+                  : await service.finishMcp(org, id, callerTaskId ? undefined : ownerId, b.state, b.code);
+                this.sweepConnections();
                 return this.json(res, 200, result);
               }
               if (action === 'refresh' && method === 'POST') { const result = await service.refresh(org, id); this.sweepConnections(); return this.json(res, 200, service.view(result)); }
@@ -8721,7 +8737,10 @@ export class Gateway {
                   : 'Only the connection owner can manage this account' });
               }
               if (action === 'callback' && method === 'POST') {
-                const result = await service.finishMcp(org, id, userId, b.state, b.code); this.sweepConnections();
+                const result = typeof b.error === 'string' && b.error
+                  ? await service.abandonMcp(org, id, userId, b.state, b.error, typeof b.errorDescription === 'string' ? b.errorDescription : undefined)
+                  : await service.finishMcp(org, id, userId, b.state, b.code);
+                this.sweepConnections();
                 return this.json(res, 200, result);
               }
               if (action === 'refresh' && method === 'POST') {
