@@ -76,7 +76,7 @@ function guardedFetch(stream: boolean, timeoutMs = stream ? 65_000 : 15_000, max
       const headers = Object.fromEntries(Object.entries(res.headers).filter(([, v]) => v !== undefined).map(([k, v]) => [k, Array.isArray(v) ? v.join(', ') : v!]));
       if (stream) {
         let bytes = 0;
-        res.on('data', (chunk: Buffer) => { bytes += chunk.length; if (bytes > 2 * 1024 * 1024) res.destroy(new Error('MCP response exceeds 2 MiB')); });
+        res.on('data', (chunk: Buffer) => { bytes += chunk.length; if (bytes > maxBytes) res.destroy(new Error(`MCP response exceeds ${maxBytes / 1024 / 1024} MiB`)); });
         resolve(new Response([204, 205, 304].includes(status) ? null : Readable.toWeb(res) as ReadableStream, { status, headers }));
         return;
       }
@@ -102,6 +102,10 @@ function guardedFetch(stream: boolean, timeoutMs = stream ? 65_000 : 15_000, max
 }; }
 export const publicFetch = guardedFetch(false);
 export const publicStreamFetch = guardedFetch(true);
+/** An MCP session that opens a resource (`resources/read`): its answer may carry a file. */
+export const RESOURCE_WIRE_MAX_BYTES = 12 * 1024 * 1024;
+export const publicResourceFetch: typeof fetch = (input, init) => resourceFetch(input, init);
+const resourceFetch = guardedFetch(true, 65_000, RESOURCE_WIRE_MAX_BYTES);
 /** The Official MCP Registry's own search, which takes up to ~30 s. */
 export const publicSlowFetch = guardedFetch(false, 60_000);
 /** The same guard for a single model completion, which can take a minute. */
