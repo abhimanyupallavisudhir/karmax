@@ -10,6 +10,7 @@ import { TokenAuthority } from '../src/platform/tokens.js';
 import { apiOps } from '../src/platform/mcp.js';
 import { updateTodos } from '../src/platform/todo-tool.js';
 import { platformToolHandlers, TOOL_SCHEMAS } from '../src/agent/tools.js';
+import { REPLY_ONCE } from '../src/agent/turn-answer.js';
 import { assemblePrompt, TODO_GUIDE } from '../src/agent/prompt.js';
 import { WorldRegistry } from '../src/world/registry.js';
 import { ProfileResolver } from '../src/agent/profiles.js';
@@ -239,9 +240,9 @@ describe('a task\'s to-do list through the API', () => {
       platformRequest: (method: string, at: string, body?: unknown) => ops.todoRequest(method, at, body) } as any);
     const reply = await handlers.open_pr!({});
     expect(opened).toBe(1);
-    expect(reply).toMatch(/^pull request requested; Your to-do list still has 1 open agent item: "Update the docs" \(docs\)\..* Then finish this turn\.$/);
+    expect(reply).toMatch(/^pull request requested; Your to-do list still has 1 open agent item: "Update the docs" \(docs\)\..* Then finish this turn\. Your reply is .*$/);
     await f.api.updateTodo(f.agentToken, f.task.id, 'docs', { done: true });
-    expect(await handlers.open_pr!({})).toBe('pull request requested; finish this turn now');
+    expect(await handlers.open_pr!({})).toBe(`pull request requested; finish this turn now. ${REPLY_ONCE}`);
   });
 
   it('every surface offers update_todo, with the routes documented and bound', () => {
