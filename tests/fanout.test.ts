@@ -123,3 +123,65 @@ describe('routing by organization', () => {
     } finally { f.fanout.close(); await f.store.close(); }
   });
 });
+
+/**
+ * A page that lost its socket used to read its whole page again on reconnect
+ * (and a hidden one dropped every message): what an event did besides asking
+ * for a read was lost (#1111). A subscriber resuming from its last event is
+ * sent what it missed of its organizations first, then where live begins.
+ */
+describe('resuming from a cursor', () => {
+  async function fixture() {
+    const store = await Store.create(':memory:');
+    const mine = await store.createOrganization({ name: 'Mine', ownerUserId: 'ana' });
+    const other = await store.createOrganization({ name: 'Other', ownerUserId: 'eve' });
+    const task = async (organizationId: string) => store.createTask({ projectId: (await store.createProject('p', {}, organizationId)).id,
+      title: 't', workflow: 'just-do', workflowVersion: '1.0.0', params: {} as any });
+    const [a, b] = [await task(mine.id), await task(other.id)];
+    const fanout = await DurableEventFanout.create(store, undefined, 60_000);
+    const drain = () => (fanout as unknown as { drain(): Promise<void> }).drain();
+    const append = (taskId: string, type: string, index: number) => store.appendEvent({ taskId, type, ts: index, payload: { index } });
+    return { store, fanout, drain, append, mine, a, b, async close() { fanout.close(); await store.close(); } };
+  }
+  const settled = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+  it('sends what it missed of its organizations, then caught up, then live, in order', async () => {
+    const f = await fixture();
+    try {
+      await f.append(f.a.id, 'view.updated', 0);
+      await f.drain();
+      const cursor = await f.store.latestEventSeq();
+      await f.append(f.a.id, 'conversation.message', 1);
+      await f.append(f.b.id, 'conversation.message', 99); // another tenant's
+      await f.append(f.a.id, 'agent.output', 98); // streamed text supersedes itself: never replayed
+      await f.append(f.a.id, 'task.stage', 2);
+      await f.drain();
+      const heard: string[] = [];
+      f.fanout.on(async (event) => { await settled(); heard.push(`${event.type} ${event.payload.index}`); }, undefined, new Set([f.mine.id]), {
+        after: cursor, limit: 10, caughtUp: (replayed, head) => { heard.push(`caught up ${replayed} ${head}`); } });
+      await f.append(f.a.id, 'view.updated', 3); // live, while the missed ones are still being sent
+      await f.drain();
+      const head = (await f.store.latestEventSeq()) - 1;
+      await expect.poll(() => heard.length).toBe(4);
+      expect(heard).toEqual(['conversation.message 1', 'task.stage 2', `caught up true ${head}`, 'view.updated 3']);
+    } finally { await f.close(); }
+  });
+
+  it('more than it may be sent, or a cursor this log cannot resume: caught up false, then live only', async () => {
+    const f = await fixture();
+    try {
+      for (let index = 0; index < 5; index++) await f.append(f.a.id, 'task.stage', index);
+      await f.drain();
+      const head = await f.store.latestEventSeq();
+      for (const after of [head - 5, head + 7, -1]) {
+        const heard: string[] = [];
+        const off = f.fanout.on((event) => { heard.push(String(event.payload.index)); }, undefined, new Set([f.mine.id]), {
+          after, limit: 3, caughtUp: (replayed) => { heard.push(`caught up ${replayed}`); } });
+        await f.append(f.a.id, 'task.stage', 9);
+        await f.drain();
+        await expect.poll(() => heard).toEqual(['caught up false', '9']);
+        off();
+      }
+    } finally { await f.close(); }
+  });
+});

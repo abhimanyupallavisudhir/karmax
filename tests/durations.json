@@ -422,6 +422,7 @@
   "tests/lint-budget.test.ts": 0.1,
   "tests/list-search-settles.browser.test.ts": 12.7,
   "tests/live-agent.test.ts": 0,
+  "tests/live-catch-up.browser.test.ts": 40.0,
   "tests/live-gate.test.ts": 0,
   "tests/live-latency-guard.test.ts": 0.1,
   "tests/live-output-retention.test.ts": 11.1,

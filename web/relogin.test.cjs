@@ -8,7 +8,7 @@ test('UI-22: repeated socket setup retires the old socket and retry timer', () =
   let closed = 0, timers = 0;
   const ctx = vm.createContext({ S: {}, location: { protocol: 'http:', host: 'test' },
     WebSocket: function () { this.close = () => { closed++; this.onclose?.(); }; }, clearTimeout: () => {},
-    setTimeout: () => { timers++; }, wsHadDropped: false, wsRetryMs: 1500, setWsOnline: () => {} });
+    setTimeout: () => { timers++; }, wsHadDropped: false, wsReplaying: false, wsCursor: { seq: 0, notices: '' }, wsRetryMs: 1500, setWsOnline: () => {} });
   vm.runInContext(fn('connectWs'), ctx);
   ctx.connectWs(); const old = ctx.S.ws;
   ctx.connectWs();

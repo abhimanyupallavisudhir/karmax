@@ -20,18 +20,34 @@ import { setImmediate as yieldTurn } from 'node:timers/promises';
  * installation-wide readers.
  */
 type RoutedEvent = { event: KarmaxEvent & { seq?: number }; projectId?: string; siblingAttempt?: boolean; bytes: number };
+/** Where a resuming subscriber's missed events end and its live ones begin. */
+type CaughtUp = { caughtUp: boolean; head: number; bytes: 0 };
 export type FanoutAudience = ReadonlySet<string> | 'all';
 interface Subscriber {
   listener: (event: KarmaxEvent & { seq?: number }, projectId?: string, siblingAttempt?: boolean) => unknown;
   overflow?: () => void;
   audience: FanoutAudience;
-  queue: RoutedEvent[];
+  queue: Array<RoutedEvent | CaughtUp>;
   bytes: number;
   running: boolean;
   closed: boolean;
+  /** Live events wait while what it missed is read. */
+  paused: boolean;
+  resume?: FanoutResume;
 }
+/**
+ * A subscriber picking up where an earlier one stopped (a page reconnecting;
+ * wiki features/live-updates § Catching up): the events after `after` that it
+ * may be offered come first, then `caughtUp(true, head)`, then live ones. When
+ * more than `limit` were missed, or the cursor is not one this log can resume,
+ * none are replayed: `caughtUp(false, head)` comes first and the page reads
+ * again what it shows. `head` is the last event before the live stream.
+ */
+export interface FanoutResume { after: number; limit: number; caughtUp: (replayed: boolean, head: number) => unknown }
 /** Unsubscribes when called; `audience` changes the organizations it is offered, `reads` tells them. */
 export type FanoutSubscription = (() => void) & { audience(organizations: FanoutAudience): void; reads(): FanoutAudience };
+/** The widest gap a resume reads through, in events of the whole log: past it, reading again is cheaper. */
+export const MAX_RESUME_SPAN = 100_000;
 
 export class DurableEventFanout {
   private everyone = new Set<Subscriber>();
@@ -63,9 +79,13 @@ export class DurableEventFanout {
     this.offBus = bus?.onAny(() => this.schedule());
   }
 
-  on(listener: Subscriber['listener'], overflow?: () => void, audience: FanoutAudience = 'all'): FanoutSubscription {
-    const subscriber: Subscriber = { listener, overflow, audience: 'all', queue: [], bytes: 0, running: false, closed: false };
+  on(listener: Subscriber['listener'], overflow?: () => void, audience: FanoutAudience = 'all', resume?: FanoutResume): FanoutSubscription {
+    const subscriber: Subscriber = { listener, overflow, audience: 'all', queue: [], bytes: 0, running: false, closed: false,
+      paused: !!resume, resume };
     this.index(subscriber, audience);
+    // Every event after the cursor is delivered live from here on: route()
+    // advances it and offers each event in one synchronous step.
+    if (resume) void this.replay(subscriber, resume, this.cursor);
     return Object.assign(() => this.remove(subscriber), {
       audience: (organizations: FanoutAudience) => { if (!subscriber.closed) this.index(subscriber, organizations); },
       reads: () => subscriber.audience,
@@ -106,6 +126,30 @@ export class DurableEventFanout {
     this.unindex(subscriber);
   }
 
+  private async replay(subscriber: Subscriber, resume: FanoutResume, head: number): Promise<void> {
+    let missed: RoutedEvent[] | undefined;
+    try {
+      const { after, limit } = resume;
+      if (Number.isSafeInteger(after) && after >= 0 && after <= head && head - after <= MAX_RESUME_SPAN) {
+        const audience = subscriber.audience === 'all' ? 'all' : [...subscriber.audience];
+        const rows = after === head ? [] : await this.store.replayEvents(after, head, audience, limit + 1);
+        if (rows.length <= limit) {
+          const routes = rows.length ? await this.store.taskEventRoutes(rows.map(row => row.taskId)) : new Map();
+          missed = rows.map((event) => {
+            const route = routes.get(event.taskId);
+            return { event, projectId: route?.projectId, siblingAttempt: route?.siblingAttempt, bytes: Buffer.byteLength(JSON.stringify(event)) };
+          });
+        }
+      }
+    } catch (error) { console.error('[fanout] replay failed:', error); }
+    if (subscriber.closed) return;
+    // What it missed goes before what arrived meanwhile, which is all after `head`.
+    subscriber.queue.unshift(...(missed ?? []), { caughtUp: !!missed, head, bytes: 0 });
+    for (const routed of missed ?? []) subscriber.bytes += routed.bytes;
+    subscriber.paused = false;
+    if (!subscriber.running) this.pump(subscriber);
+  }
+
   private deliver(subscriber: Subscriber, routed: RoutedEvent): void {
     if (subscriber.closed) return;
     // Authorization and timing reads are asynchronous. Bound work waiting on
@@ -117,15 +161,16 @@ export class DurableEventFanout {
     }
     subscriber.queue.push(routed);
     subscriber.bytes += routed.bytes;
-    if (!subscriber.running) this.pump(subscriber);
+    if (!subscriber.running && !subscriber.paused) this.pump(subscriber);
   }
 
   private pump(subscriber: Subscriber): void {
-    while (!subscriber.closed && subscriber.queue.length) {
+    while (!subscriber.closed && !subscriber.paused && subscriber.queue.length) {
       const routed = subscriber.queue.shift()!;
       subscriber.bytes -= routed.bytes;
       try {
-        const result = subscriber.listener(routed.event, routed.projectId, routed.siblingAttempt);
+        const result = 'caughtUp' in routed ? subscriber.resume?.caughtUp(routed.caughtUp, routed.head)
+          : subscriber.listener(routed.event, routed.projectId, routed.siblingAttempt);
         if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
           subscriber.running = true;
           void Promise.resolve(result).catch(error => console.error('[fanout] subscriber failed:', error))

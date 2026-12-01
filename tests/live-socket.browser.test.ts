@@ -22,6 +22,8 @@ function fixture(options: { answerFirstSocket: boolean }) {
     webSocket: (route: WebSocketRoute) => {
       const socket = { route, received: [] as string[] };
       const answers = sockets.push(socket) > 1 || options.answerFirstSocket;
+      // This gateway replays nothing: a page coming back is told to read again.
+      route.send(JSON.stringify({ type: 'hello', seq: 0, cursor: `g:${sockets.length}`, ...(sockets.length > 1 ? { resync: true } : {}) }));
       route.onMessage((message) => {
         socket.received.push(String(message));
         if (answers && JSON.parse(String(message)).type === 'ping') route.send('{"type":"pong"}');
@@ -41,7 +43,7 @@ async function openList(options: { answerFirstSocket: boolean }) {
   const ui = await consolePage({ api: f.api, webSocket: f.webSocket, clock: true });
   await ui.run(`(async () => {
     S.projects = [{ id: 'p', organizationId: 'o', name: 'Workspace', config: {} }];
-    S.projectId = 'p'; S.tab = 'tasks'; S.selected = null;
+    S.projectId = 'p'; S.tab = 'tasks'; S.selected = null; S.user ||= { id: 'u' };
     document.body.insertAdjacentHTML('beforeend', '<span class="ws-offline hidden" id="ws-offline" role="status">Reconnecting</span>');
     await loadTasks(); await runSearch(); renderMain();
     connectWs(); watchWsLiveness();
@@ -161,7 +163,44 @@ it('a background tab still counts and announces what asks for its person', async
     expect(await ui.run('window.announced')).toEqual(['Pick the launch date — HIGH · #7 · escalated']);
     // Only the inbox was read: the list and the sidebar wait until someone looks.
     expect(ui.calls.slice(before).map((call) => call.path.split('?')[0])).toEqual(['/api/inbox']);
-    expect(await ui.run('S.liveUpdatesStale')).toBe(true);
+    await expect.poll(() => ui.run('[...heldReads.keys()].sort()')).toEqual(['counts', 'search']);
     expect(ui.errors).toEqual([]);
+  } finally { await ui.close(); }
+});
+
+/**
+ * A laptop that slept with the page on screen: no visibilitychange, and the
+ * socket died without a close. The page used to wait for its next liveness
+ * tick and then ten seconds more for an answer; it now sees that its timers
+ * were stopped, has the socket prove itself in three seconds, and resumes from
+ * where it stopped.
+ */
+it('wakes from sleep: the socket proves itself at once and the page resumes from its cursor', async () => {
+  const { ui, sockets, setWaiting } = await openList({ answerFirstSocket: false });
+  try {
+    setWaiting();
+    await ui.page.clock.fastForward(10 * 60_000); // asleep: every timer late at once
+    await ui.page.clock.runFor(5_000);
+    await expect.poll(() => sockets.length).toBe(2);
+    expect(sockets[1]!.route.url()).toMatch(/[?&]after=0&notices=g%3A1(&|$)/);
+    await expect.poll(() => ui.page.locator('#main').textContent()).toContain('Needs input');
+    expect(ui.errors).toEqual([]);
+  } finally { await ui.close(); }
+});
+
+it('the phone app brought back to the front catches up as a shown tab does', async () => {
+  const { ui, sockets } = await openList({ answerFirstSocket: false });
+  try {
+    await ui.run(`(() => {
+      window.appListeners = {};
+      window.Capacitor = { isNativePlatform: () => true, isPluginAvailable: () => true, getPlatform: () => 'android',
+        Plugins: { App: { addListener: (name, run) => { window.appListeners[name] = run; } } } };
+      S.user = S.user || { id: 'u' };
+      watchConsoleRevision();
+      window.appListeners.resume();
+    })()`);
+    expect(sockets[0]!.received.map((m) => JSON.parse(m).type)).toContain('ping');
+    await ui.page.clock.runFor(3_500);
+    await expect.poll(() => sockets.length).toBe(2);
   } finally { await ui.close(); }
 });

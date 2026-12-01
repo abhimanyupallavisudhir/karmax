@@ -131,10 +131,10 @@ import { ConversationExportExpired, createCodexConversationExport, readCodexConv
 import type { AccessMode, AccessStatus, VaultFieldName, VaultItem, VaultItemType } from '../autonomy/vault-items.js';
 import { localTaskBrowserUrl, WORLD_CDP_URL } from '../autonomy/task-browser.js';
 import { newId } from '../util/id.js';
-import { DurableEventFanout, type FanoutAudience } from './fanout.js';
+import { DurableEventFanout, type FanoutAudience, type FanoutSubscription } from './fanout.js';
 import { APPLE_APP_SITE_ASSOCIATION_PATH, ASSET_LINKS_PATH, appLinkSettings, appStores, appleAppSiteAssociation, assetLinks, parseAppLinkSettings,
   saveAppLinkSettings } from '../platform/app-links.js';
-import { ChangeNotices, changeNoticeFor, clientId, filesChangedByEvent, filesChangedByRequest, writtenScope } from './change-notices.js';
+import { ChangeNotices, changeNoticeFor, clientId, filesChangedByEvent, filesChangedByRequest, writtenScope, type NumberedNotice } from './change-notices.js';
 import { affects, authorityChanged, authoritySeq, changedSince, onAuthorityChange, type AuthorityChange, type AuthoritySubject } from '../store/authorization-epoch.js';
 import { AGENT_MAIL_MAX_BYTES, MAIL_FROM_HEADER, MAIL_SIGNATURE_HEADER, MAIL_TO_HEADER, verifyMail } from '../edge/agent-mail-signature.js';
 import { configuredPreviewOrigin, hashPreviewToken, newPreviewToken, previewCookieHeader,
@@ -816,6 +816,8 @@ const CONSOLE_CLIENT_HEADER = 'x-tavya-client';
  * NAT expiry). Each side checks the other this often: the gateway with protocol
  * pings, the console with an application `ping` it can see answered. */
 const EVENT_SOCKET_PING_MS = 30_000;
+/** The most events a reconnecting page is sent of what it missed; past it, it reads its page again. */
+const SOCKET_RESUME_EVENTS = 500;
 /** Past this much unsent data a socket gets only the latest streamed text. */
 const LIVE_OUTPUT_BUFFER_BYTES = 64 * 1024;
 /** A watching socket gets these only for the task it shows (RQ-16)… */
@@ -1126,7 +1128,11 @@ export class Gateway {
     lifetime.add(offTiming);
     if (lifetime.closed) return;
     // What this tab shows (RQ-16). Until it says, it gets every readable event.
-    let watch: { projectId: string | null; taskId: string | null } | undefined;
+    // A page reconnecting names it in the address, so what it missed is
+    // filtered as its live events are.
+    const urlId = (name: string) => url.searchParams.get(name) || null;
+    let watch: { projectId: string | null; taskId: string | null } | undefined =
+      url.searchParams.has('project') || url.searchParams.has('task') ? { projectId: urlId('project'), taskId: urlId('task') } : undefined;
     let answered = true;
     let forgetPushDevice: (() => void) | undefined;
     lifetime.add(() => forgetPushDevice?.());
@@ -1274,18 +1280,17 @@ export class Gateway {
     let routed: FanoutAudience;
     try { routed = await audience(); } catch { ws.close(1013, 'Try again later'); return; }
     if (lifetime.closed) return;
-    const subscription = this.fanout.on(deliver, () => ws.close(1013, 'Client fell behind; reconnect to refresh'), routed);
-    lifetime.add(subscription);
     // Writes no event describes (change-notices.ts): to the connections of
     // whoever may read what was written, except the tab that wrote it. A
     // person's own state (their inbox) reaches only their own connections.
     const tab = clientId(url.searchParams.get('client'));
     const self = scoped ? resolveCallerIdentity(scoped, auth.userId).humanSubject?.userId : auth.userId;
-    lifetime.add(this.changes.on(async (notice) => {
+    let subscription: FanoutSubscription | undefined;
+    const sendNotice = async (notice: NumberedNotice) => {
       if (ws.readyState !== WebSocketClient.OPEN || (notice.client && notice.client === tab)) return;
       if (notice.personal) { if (notice.personal !== self) return; }
       else {
-        const organizations = subscription.reads();
+        const organizations = subscription?.reads() ?? routed;
         if (!notice.organizationId || (organizations !== 'all' && !organizations.has(notice.organizationId))) return;
         if (scoped?.projectId && notice.projectId !== scoped.projectId) return;
         // What a project holds is its readers'; an organization-wide write
@@ -1293,9 +1298,33 @@ export class Gateway {
         if (notice.projectId ? !(await mayRead(notice.projectId, notice.taskId ?? '').catch(() => false)) : !person) return;
       }
       if (ws.readyState !== WebSocketClient.OPEN || ws.bufferedAmount > 2 * 1024 * 1024) return;
-      const { personal, client: _client, ...scope } = notice;
-      try { ws.send(JSON.stringify({ type: 'changed', ...scope, ...(personal ? { own: true } : {}) })); } catch { /* closing */ }
-    }));
+      const { personal, client: _client, seq, ...scope } = notice;
+      try { ws.send(JSON.stringify({ type: 'changed', ...scope, ...(personal ? { own: true } : {}), cursor: `${this.changes.epoch}:${seq}` })); } catch { /* closing */ }
+    };
+    // Catching up (wiki features/live-updates § Catching up): a page that lost
+    // its socket names the last event and notice it had. It hears what it
+    // missed, then `hello` with where the live stream starts — or, when that
+    // cannot be told (too much, or another gateway process), `resync`, and it
+    // reads again what it shows. Live notices wait for the missed ones.
+    const after = url.searchParams.get('after');
+    const resuming = after !== null;
+    const noticeCursor = url.searchParams.get('notices') ?? '';
+    const missedNotices = resuming ? this.changes.since(noticeCursor) : [];
+    const noticeHead = this.changes.head();
+    const noticesSent = (async () => { for (const notice of missedNotices ?? []) await sendNotice(notice); })();
+    lifetime.add(this.changes.on(async (notice) => { await noticesSent; await sendNotice(notice); }));
+    subscription = this.fanout.on(deliver, () => ws.close(1013, 'Client fell behind; reconnect to refresh'), routed, {
+      // A cursor of another gateway process (a deploy: every page at once)
+      // reads the page again anyway: no use reading the log for it.
+      after: resuming && missedNotices ? Number(after) : -1, limit: SOCKET_RESUME_EVENTS,
+      caughtUp: async (replayed, head) => {
+        await noticesSent;
+        if (ws.readyState !== WebSocketClient.OPEN) return;
+        const resync = resuming && (!replayed || !missedNotices);
+        try { ws.send(JSON.stringify({ type: 'hello', seq: head, cursor: `${this.changes.epoch}:${noticeHead}`, ...(resync ? { resync } : {}) })); } catch { /* closing */ }
+      },
+    });
+    lifetime.add(subscription);
     // A change to what the socket stands on drops its decisions and finds its
     // organizations again (a failed lookup keeps the previous ones); so does a
     // slow timer, for grants another process wrote.
@@ -1306,7 +1335,7 @@ export class Gateway {
       void (async () => {
         do {
           reachAgain = false;
-          try { const next = await audience(); if (!lifetime.closed) subscription.audience(next); } catch { /* the next change or tick retries */ }
+          try { const next = await audience(); if (!lifetime.closed) subscription!.audience(next); } catch { /* the next change or tick retries */ }
         } while (reachAgain && !lifetime.closed);
       })().finally(() => { reaching = false; });
     };
