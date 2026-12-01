@@ -8,10 +8,11 @@ import type { SubTaskAction } from './types.js';
  * every one is accepted (undefined).
  */
 export function applicableSubTaskActions(view: {
-  stage: string; status: string; waitingFor?: { kind: string; reviewerTask?: string }; actions?: Array<{ name: string }>;
+  stage: string; status: string; waitingFor?: { kind: string; reviewerTask?: string }; reviewerTask?: string; actions?: Array<{ name: string }>;
 }): SubTaskAction[] | undefined {
-  // A task of its own waiting for its live reviewer (ConfirmLayer.live).
-  if (view.waitingFor?.kind === 'confirm' && view.waitingFor.reviewerTask) return ['confirm', 'comment', 'cancel'];
+  // A task of its own waiting for its live reviewer (ConfirmLayer.live), or
+  // reviewed by a fork of it while the live reviewer may still decide.
+  if ((view.waitingFor?.kind === 'confirm' && view.waitingFor.reviewerTask) || view.reviewerTask) return ['confirm', 'comment', 'cancel'];
   if (view.waitingFor?.kind !== 'parent') return undefined;
   const offered = new Set((view.actions ?? []).map((action) => action.name));
   if (view.stage === 'escalated' || view.status === 'blocked') return ['retry', 'comment', 'cancel',
@@ -20,4 +21,11 @@ export function applicableSubTaskActions(view: {
   if (view.stage === 'review') return ['confirm', 'comment', 'cancel'];
   if (view.stage === 'do') return ['open_pr', 'confirm', 'comment', 'cancel'];
   return undefined;
+}
+
+/** Whether `reviewer` may decide this task's Review with respond_to_sub_task:
+ * it is the live reviewer the Review waits on, or whose fork reviews it while
+ * nothing has decided yet (ConfirmLayer.live). */
+export function reviewedBy(view: { waitingFor?: { reviewerTask?: string }; reviewerTask?: string } | undefined, reviewer: string): boolean {
+  return !!view && (view.waitingFor?.reviewerTask === reviewer || view.reviewerTask === reviewer);
 }
