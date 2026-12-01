@@ -135,7 +135,8 @@ import type { SchedulingQueueTask, SchedulingQueueView } from '../scheduling/vie
 import { assertAgentSpec, childComputer, subTaskParams } from './agent-params.js';
 import { CALLED_AGENT_FIELD, agentSpecsByParticipant, authorityKey, normalizeAgentAuthority, type StoredAgentAuthorization } from './agent-authority.js';
 import { continuesInNewTask, forkConversation, forkCut, forkSourceRole, type ForkCut } from '../domain/forks.js';
-import { forkFilesFor } from '../world/fork-files.js';
+import { forkFilesFor, sourceConversation } from '../world/fork-files.js';
+import { turnAgent } from '../agent/fork-at.js';
 import { AGENT_SELECTOR, MAIN_AGENT, agentSelector, conversationFor, isParticipantKey, nextAgentKey, participantLabel, selectorAgent } from '../domain/participants.js';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import type { ProjectResourceService } from '../world/resources.js';
@@ -1308,7 +1309,7 @@ export class KarmaxApi {
   /** Where a fork at a message leaves its source's agent (`forkCut`). */
   private async sourceCut(from: { taskId: string; role?: string; at: string }): Promise<{ cut: ForkCut; role: string }> {
     const role = from.role ?? MAIN_AGENT;
-    const { messages, agent } = forkConversation(await this.deps.store.taskSnapshotAsync(from.taskId), role);
+    const { messages, agent } = await sourceConversation(this.deps.store, from.taskId, role);
     const cut = forkCut(messages, from.at, agent);
     if (cut) return { cut, role };
     const author = messages.find((message) => message.id === from.at)?.author;
@@ -1678,7 +1679,10 @@ export class KarmaxApi {
     if (at && !retained) {
       const { cut } = await this.sourceCut({ taskId: sourceId, role, at });
       const files = await forkFilesFor(this.deps.store, { taskId: sourceId, participant: role, landed: !start.unpublished }, cut);
-      start = { ...start, point: { role, at }, ...(files ? { files } : {}) };
+      const provider = (await turnAgent(this.deps.store, sourceId, role, cut.last))?.provider;
+      start = { ...start, ...(files ? { files } : {}), point: { role, at, ...(provider ? { provider } : {}),
+        ...(cut.last ? { after: { ts: cut.last.ts, text: cut.last.text.replace(/\s+/g, ' ').trim().slice(0, 80) } } : {}),
+        ...(cut.skipped.length ? { skipped: cut.skipped.length } : {}) } };
     }
     params._forkWorld = start;
     if (previous) return;
@@ -7856,7 +7860,11 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const resumeFrom = cut && !cut.last ? await this.beforeFirstMessage(source, role)
       : { taskId: args.taskId, role, ...(cut ? { at: String(args.at) } : {}) };
     const previous = args.reauthorize ? (await endedTaskGrants(this.deps.store, this.deps.authorization, source)) : undefined;
+    // The agent of that turn, which alone can take its session as it is; the
+    // caller may choose another, whose own settings these would not be.
+    const ran = cut?.last && resumeFrom?.taskId ? await turnAgent(this.deps.store, args.taskId, role, cut.last) : undefined;
     const agent = {
+      ...(ran && (!args.provider || args.provider === ran.provider) ? ran : {}),
       ...(args.provider ? { provider: args.provider } : {}),
       ...(args.model ? { model: args.model } : {}),
       ...(args.effort ? { effort: args.effort } : {}),

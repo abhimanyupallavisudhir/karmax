@@ -1,7 +1,24 @@
-import type { ForkCut } from '../domain/forks.js';
+import { forkConversation, type ForkCut } from '../domain/forks.js';
+import type { Message } from '../domain/types.js';
 import type { Store } from '../store/db.js';
+import { MAIN_AGENT } from '../domain/participants.js';
 import { readTurnEnd } from '../agent/fork-at.js';
 import { forkFilesAt, type ForkFiles } from './fork.js';
+
+/** A task's conversation with `role`'s agent as it stands: what its workflow
+ * last published, then what was said to it since (a running turn has read, or
+ * will read, those). */
+export async function sourceConversation(store: Pick<Store, 'taskSnapshotAsync' | 'eventsOfType'>, taskId: string,
+  role: string): Promise<{ messages: Message[]; agent: string }> {
+  const view = await store.taskSnapshotAsync(taskId);
+  const { messages, agent } = forkConversation(view, role);
+  const known = new Set(messages.map((message) => message.id));
+  const thread = view?.participants?.length ? MAIN_AGENT : role;
+  const said = (await store.eventsOfType(taskId, 'conversation.message'))
+    .map((event) => event.payload as { role?: string; message?: Message })
+    .filter(({ role: to, message }) => to === thread && message?.id && !known.has(message.id)).map(({ message }) => message!);
+  return { messages: [...messages, ...said], agent };
+}
 
 /** The files there are now for where `cut` leaves `taskId`'s agent. Read when
  * the fork is made, and again when one that meant the source's current files

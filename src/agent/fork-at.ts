@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { Message, Provider } from '../domain/types.js';
+import type { AgentSpec, Message, Provider } from '../domain/types.js';
 import type { Store } from '../store/db.js';
 import type { TurnCommit } from '../world/fork.js';
 import { worldRepos, worldRepoSource, type World } from '../world/types.js';
@@ -20,6 +20,8 @@ import { SessionCutError, cutClaudeSession, cutOpenCodeSession, cutSessionId, la
  * (`Message.sourceActivity.turnId`): where its session and code stood. */
 export interface TurnEnd {
   provider: Provider;
+  model?: string;
+  effort?: AgentSpec['effort'];
   session: string;
   home?: string;
   /** The last record the harness wrote (`lastSessionPoint`). */
@@ -40,6 +42,18 @@ export async function readTurnEnd(store: Pick<Store, 'kvGet'>, taskId: string, p
   const turnId = message?.sourceActivity?.turnId;
   const saved = turnId ? await store.kvGet(turnEndKey(taskId, participant, turnId)) : undefined;
   try { return saved ? JSON.parse(saved) : undefined; } catch { return undefined; }
+}
+
+/** The agent that ran `last`'s turn: as the turn recorded it, else as the
+ * agent's session now says. Only it can take that turn's session as it is. */
+export async function turnAgent(store: Pick<Store, 'kvGet'>, taskId: string, participant: string,
+  last: Message | undefined): Promise<Pick<AgentSpec, 'provider' | 'model' | 'effort'> | undefined> {
+  let ran: Partial<TurnEnd> | undefined = await readTurnEnd(store, taskId, participant, last);
+  if (!ran) {
+    const meta = await store.kvGet(`sessionmeta:${taskId}:${participant}`);
+    try { ran = meta ? JSON.parse(meta) : undefined; } catch { /* legacy metadata */ }
+  }
+  return ran?.provider ? { provider: ran.provider, ...(ran.model ? { model: ran.model } : {}), ...(ran.effort ? { effort: ran.effort } : {}) } : undefined;
 }
 
 /** How much of a history's end is read for its newest record. */

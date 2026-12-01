@@ -69,6 +69,21 @@ describe('fork at a message', () => {
     (await f.store.close());
   });
 
+  it("runs on the agent that turn ran on, which alone can take its session as it is, unless told otherwise", async () => {
+    const f = (await fixture());
+    (await f.store.kvSet(`sessionmeta:${f.source.id}:do`, JSON.stringify({ provider: 'claude', model: 'claude-opus-5-5', effort: 'high' })));
+    (await saveTurnEnd(f.store, f.source.id, 'do', 'turn-a3', { provider: 'codex', model: 'gpt-5.5', effort: 'low',
+      session: 'native-session', endedAt: T + 3_000 }));
+    const agent = (draft: { params: any }) => { const { resumeFrom: _at, ...rest } = draft.params['agent:do']; return rest; };
+    expect(agent(await f.fork('a3'))).toEqual({ provider: 'codex', model: 'gpt-5.5', effort: 'low' });
+    // A turn from before its agent was kept: the one its session names.
+    expect(agent(await f.fork('u2'))).toEqual({ provider: 'claude', model: 'claude-opus-5-5', effort: 'high' });
+    // Another model of the same agent keeps its session; another agent takes none of its settings.
+    expect(agent(await f.fork('a3', { effort: 'high' }))).toEqual({ provider: 'codex', model: 'gpt-5.5', effort: 'high' });
+    expect(agent(await f.fork('a3', { provider: 'claude' }))).toEqual({ provider: 'claude' });
+    (await f.store.close());
+  });
+
   it('says which messages it leaves out to start where a turn ended', async () => {
     const f = (await fixture([TALK[0], TALK[1], TALK[2], { id: 'u3', role: 'user', text: 'And this.', ts: T + 2_500 }, reply('a4', 4_000)]));
     expect((await f.fork('u3')).fork).toMatchObject({ after: 'a1', skipped: ['u2'] });
@@ -91,7 +106,7 @@ describe('fork at a message', () => {
 
   it("before the first message: a new task, or, in a fork, what that fork began with", async () => {
     const f = (await fixture());
-    expect((await f.fork('m0')).params['agent:do']?.resumeFrom).toBeUndefined();
+    expect(((await f.fork('m0')).params['agent:do'] as any)?.resumeFrom).toBeUndefined();
 
     // A whole fork made after a3: before its own first message its agent was
     // the source as of then, not as the source is now.

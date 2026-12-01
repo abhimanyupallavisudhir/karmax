@@ -5,7 +5,7 @@ import { LoginSandboxes, type LoginSandbox } from '../agent/login-sandbox.js';
 import { taskEnded } from '../world/task-ended.js';
 import { CheckpointRefusedError } from '../world/checkpoint-chunks.js';
 import { conversationFor, participantLabel, workDigest } from '../domain/participants.js';
-import { forkConversation, forkCut, forkSourceRole } from '../domain/forks.js';
+import { forkCut, forkSourceRole } from '../domain/forks.js';
 import { currentSessionPoint, materializeForkAt, readTurnEnd, saveTurnEnd, turnCommits } from '../agent/fork-at.js';
 import { refusedFormsNotice, withRefusedForms } from '../domain/message-forms.js';
 import { gitDerivedReviewSummary, isGitDerivedReviewSummary, withoutPlatformPaths, workspaceReviewSummary, type ChangedFilesReview } from '../domain/changed-files.js';
@@ -172,7 +172,7 @@ import { SIG_AGENT_TURN_STATE } from '../workflows/names.js';
 import { destroyWorldServices } from '../world/services.js';
 import { sameRepository } from '../world/repository-identity.js';
 import { STORAGE_POLICY } from '../world/managed-storage.js';
-import { forkFilesFor } from '../world/fork-files.js';
+import { forkFilesFor, sourceConversation } from '../world/fork-files.js';
 import { resetForkCommits, forkDevelopmentSources, forkRecordedAuthority, type ForkWorldSource } from '../world/fork.js';
 import { REPOSITORY_BRANCHES_RESOLVED_PARAM, TARGET_CHOSEN_PARAM, normalizeRepoBranches, planRepositoryBranches, repoBranchesFor } from '../platform/branch-defaults.js';
 
@@ -2451,7 +2451,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         let files = forkSource.files;
         // "Now" was exact when the fork was made: is it still?
         if (files?.kind === 'now' && files.exact && forkSource.point) {
-          const { messages, agent } = forkConversation(await store.taskSnapshotAsync(forkSource.taskId), forkSource.point.role);
+          const { messages, agent } = await sourceConversation(store, forkSource.taskId, forkSource.point.role);
           const cut = forkCut(messages, forkSource.point.at, agent);
           files = (cut && await forkFilesFor(store, { taskId: forkSource.taskId, participant: forkSource.point.role,
             landed: !forkSource.unpublished }, cut)) ?? { kind: 'now', exact: false };
@@ -3701,7 +3701,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           // Never the whole session: what cannot be cut starts from the
           // conversation's text up to there, and says why.
           const at = spec.resumeFrom.at;
-          const conversation = at ? forkConversation(await store.taskSnapshotAsync(spec.resumeFrom.taskId), srcRole) : undefined;
+          const conversation = at ? await sourceConversation(store, spec.resumeFrom.taskId, srcRole) : undefined;
           const cut = at ? forkCut(conversation!.messages, at, conversation!.agent) : undefined;
           if (at && !cut?.last) {
             (await record(args.taskId, 'session.fork-failed', { from: spec.resumeFrom, role: args.role, reason: 'message-not-found' }));
@@ -4883,6 +4883,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const point = currentSessionPoint(profile.provider, result.session, home, result.finalActivity.id);
         const commits = computerless ? undefined : await timed('turn.commits', () => turnCommits(world)).catch(() => undefined);
         await saveTurnEnd(store, conversationTaskId, speaker, result.finalActivity.turnId, { provider: profile.provider,
+          ...(profile.model ? { model: profile.model } : {}), ...(profile.effort ? { effort: profile.effort } : {}),
           session: result.session, ...(home ? { home } : {}), ...(point ? { point } : {}), ...(commits ? { commits } : {}), endedAt: Date.now() })
           .catch((error) => console.warn(`[karmax] could not keep where ${args.taskId}'s turn ended:`, error instanceof Error ? error.message : error));
       }

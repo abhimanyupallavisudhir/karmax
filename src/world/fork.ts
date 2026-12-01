@@ -16,7 +16,10 @@ export interface ForkWorldSource {
   repos: Array<{ source: string; name: string; base: string; target: string }>;
   /** A fork at a message: which agent's, and the files it starts from. Absent:
    * the source's now. */
-  point?: { role: string; at: string };
+  point?: { role: string; at: string;
+    /** For the draft to say: the reply the fork starts after, how many
+     * messages it leaves out to start there, and that turn's agent. */
+    after?: { ts: number; text: string }; skipped?: number; provider?: string };
   files?: ForkFiles;
 }
 
