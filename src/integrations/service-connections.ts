@@ -18,9 +18,12 @@ import type { McpElicitations } from '../platform/mcp-elicitations.js';
 import { PROJECT_OWNER_CAPABILITY } from '../platform/owner-authority.js';
 import { registryServer } from '../mcp/connections/registry.js';
 import { validateTransport } from '../mcp/connections/store.js';
+import { publicResourceFetch } from '../mcp/connections/http.js';
 import { OAuthApps } from '../mcp/connections/oauth-apps.js';
 
 const MCP_CREDENTIALS = 'service-connection-mcp:';
+/** The most of an app's resource an agent opens at once (decoded bytes). */
+export const RESOURCE_MAX_BYTES = 8_000_000;
 const KEY = 'service-connections:composio:api-key';
 /** Composio Instant (wiki features/service-connections § Paid tools): the
  * installation's switch, and what one call holds on the organization's credit
@@ -823,6 +826,34 @@ export class ServiceConnections {
       } finally { await this.store.countServiceUsage('composio.tool-calls').catch(() => {}); }
     });
   }
+  /**
+   * Opens a resource of an app's MCP server (`resources/read`), as a tool's
+   * `resource_link` names it: under the same authorization as a tool call on
+   * the account, audited as one. At most `RESOURCE_MAX_BYTES` of content
+   * (decoded); text comes back as text, anything else as base64 with its size.
+   */
+  async readResource(org: string, id: string, taskId: string, projectId: string, uri: string) {
+    if (typeof uri !== 'string' || !uri || uri.length > 2048 || /[\u0000-\u001f\s]/.test(uri) || !/^[a-z][a-z0-9+.-]*:/i.test(uri))
+      throw new ConnectionError('uri must be the resource\'s URI, as the tool returned it');
+    const c = (await this.authorized(org, id, taskId, projectId));
+    if (!c.mcp) throw new ConnectionError(`${c.label} has no resources to open: only an app's own MCP server offers them`, 409);
+    (await this.audit(c, `task:${taskId}`, 'read-resource', uri.slice(0, 200)));
+    return timed('service.resource.remote', () => this.mcpCall(c, taskId, async (client) => {
+      if (!client.getServerCapabilities()?.resources) throw new ConnectionError(`${c.label} offers no resources to open`, 409);
+      const { contents } = await client.readResource({ uri }, { timeout: 60_000 });
+      let total = 0;
+      const out = contents.map((item) => {
+        const text = 'text' in item && typeof item.text === 'string' ? item.text : undefined;
+        const blob = 'blob' in item && typeof item.blob === 'string' ? item.blob : undefined;
+        const bytes = text !== undefined ? Buffer.byteLength(text) : blob !== undefined ? Buffer.byteLength(blob, 'base64') : 0;
+        total += bytes;
+        return { uri: item.uri, ...(item.mimeType ? { mimeType: item.mimeType } : {}), bytes, ...(text !== undefined ? { text } : {}), ...(blob !== undefined ? { blob } : {}) };
+      });
+      if (total > RESOURCE_MAX_BYTES)
+        throw new ConnectionError(`${uri} is ${(total / 1e6).toFixed(1)} MB; tavya opens resources up to ${RESOURCE_MAX_BYTES / 1e6} MB`, 413);
+      return { contents: out };
+    }, undefined, publicResourceFetch), undefined, toolFailed);
+  }
   /** A paid tool through Composio Instant: hold a bound on the organization's
    * credit, call, book what Composio says it charged, release the hold. */
   private async executeInstant(c: ServiceConnection, taskId: string, projectId: string, slug: string, args: Record<string, unknown>) {
@@ -860,7 +891,8 @@ export class ServiceConnections {
     }
   }
   /** One bounded MCP session with the account's current credentials. Never retried. */
-  private async mcpCall<T>(c: ServiceConnection, taskId: string, run: (client: Awaited<ReturnType<OpenMcp>>) => Promise<T>, eliciting?: ElicitingCalls): Promise<T> {
+  private async mcpCall<T>(c: ServiceConnection, taskId: string, run: (client: Awaited<ReturnType<OpenMcp>>) => Promise<T>, eliciting?: ElicitingCalls,
+    network?: typeof fetch): Promise<T> {
     let headers: Record<string, string>;
     try {
       headers = c.mcp!.auth === 'github'
@@ -870,7 +902,7 @@ export class ServiceConnections {
     catch { throw new ConnectionError(`Account access expired; reconnect it in ${c.ownerProjectId ? 'Project settings' : 'Settings'} → Connected apps`, 409); }
     let client: Awaited<ReturnType<OpenMcp>> | undefined;
     try {
-      client = eliciting ? await this.openMcp({ type: c.mcp!.type, url: c.mcp!.url }, headers, undefined, eliciting)
+      client = eliciting || network ? await this.openMcp({ type: c.mcp!.type, url: c.mcp!.url }, headers, undefined, eliciting, network)
         : await this.openMcp({ type: c.mcp!.type, url: c.mcp!.url }, headers);
       return await run(client);
     } catch (e) {
@@ -883,6 +915,8 @@ export class ServiceConnections {
           + `Ask its owner to sign in again with request_connection({reconnect: "${c.id}", why}); the new sign-in asks for it.`, 403);
       if (challenge?.status === 401) throw new ConnectionError(`Account access expired; reconnect it in ${place} → Connected apps`, 409);
       // The server's own JSON-RPC error (bad arguments, unknown tool): the agent can act on what it says.
+      if (ProtocolError.isInstance(e) && (e.code === -32602 || e.code === -32002) && /resource/i.test(e.message))
+        throw new ConnectionError(`${c.label} has no such resource: ${e.message.slice(0, 300)}`, 404);
       if (e instanceof ProtocolError) throw new ConnectionError(`The MCP server answered: ${e.message.slice(0, 500)}`, 502);
       throw new ConnectionError('The MCP server could not complete this request. Retry or reconnect the account.', 502);
     } finally { await client?.close().catch(() => {}); }

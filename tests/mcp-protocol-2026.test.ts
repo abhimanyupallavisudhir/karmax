@@ -32,7 +32,7 @@ function routeTo(handler: { fetch: (request: Request) => Promise<Response> }) {
   vi.spyOn(network, 'publicStreamFetch').mockImplementation(async (input, init) => {
     const request = new Request(input, init);
     if (new URL(request.url).origin !== 'https://modern.example') throw new Error(`Unexpected request ${request.url}`);
-    const body = request.method === 'POST' ? await request.clone().json().catch(() => undefined) : undefined;
+    const body = request.method === 'POST' ? await request.clone().json().catch(() => undefined) as { method?: string } | undefined : undefined;
     seen.push({ method: body?.method ?? request.method, version: request.headers.get('mcp-protocol-version') });
     return handler.fetch(request);
   });
@@ -142,7 +142,7 @@ describe('a Tools connection and the harnesses that use it', () => {
   });
   afterEach(async () => { await cleanup?.(); cleanup = undefined; await store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
 
-  const runner = async (taskId: string, elicit?: Parameters<typeof prepareConnections>[6] extends infer T ? T extends { elicit?: infer E } ? E : never : never) => {
+  const runner = async (taskId: string, elicit?: NonNullable<Parameters<typeof prepareConnections>[7]>['elicit']) => {
     const world = await new WorktreeProvider(path.join(dir, 'worlds')).create({ taskId, base: 'main' });
     const c = await service.save({ label: 'Modern tools', transport: { type: 'stdio', command: process.execPath,
       args: [path.resolve('tests/fixtures/modern-mcp.mjs'), 'stdio'] }, auth: 'none' }, project);

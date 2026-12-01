@@ -12,12 +12,14 @@ export type RemoteMcpTransport = { type: 'http' | 'sse'; url: string };
  * offers it, else 2025-11-25 (protocol.ts). */
 export async function openRemoteMcp(transport: RemoteMcpTransport, headers: Record<string, string>, timeout = 15_000,
   /** A session whose server may ask the person (elicitation): declared only where an answer can reach it. */
-  eliciting?: ElicitingCalls): Promise<Client> {
+  eliciting?: ElicitingCalls,
+  /** The guarded network under the session (a resource read may answer more than a tool call). */
+  network: typeof fetch = publicStreamFetch): Promise<Client> {
   const client = new Client({ ...CLIENT_INFO }, { capabilities: eliciting ? { ...ELICITATION_CAPABILITY } : {},
     jsonSchemaValidator: UNCHECKED_SCHEMAS, versionNegotiation: negotiation(transport.type, timeout),
     inputRequired: { maxRounds: INPUT_ROUNDS }, listMaxPages: 10 });
   const endpoint = new URL(transport.url);
-  const remote = remoteFetch(transport, headers);
+  const remote = remoteFetch(transport, headers, network);
   challenges.set(client, remote.challenge);
   const stream = sessionStream(remote.fetch);
   const fetcher = stream.fetch;
@@ -51,7 +53,7 @@ export const authChallenge = (subject: unknown): AuthChallenge | undefined =>
  * it remembers what the server said about a refusal (RFC 6750): a missing
  * scope is the owner's to grant by signing in again.
  */
-export function remoteFetch(transport: RemoteMcpTransport, headers: Record<string, string>): { fetch: typeof fetch; challenge: () => AuthChallenge | undefined } {
+export function remoteFetch(transport: RemoteMcpTransport, headers: Record<string, string>, network: typeof fetch = publicStreamFetch): { fetch: typeof fetch; challenge: () => AuthChallenge | undefined } {
   const endpoint = new URL(transport.url);
   let last: AuthChallenge | undefined;
   const fetcher: typeof fetch = async (input, init) => {
@@ -59,7 +61,7 @@ export function remoteFetch(transport: RemoteMcpTransport, headers: Record<strin
     if (new URL(request.url).origin !== endpoint.origin) throw new Error('MCP endpoint changed origin');
     const merged = new Headers(request.headers);
     for (const [name, value] of Object.entries(headers)) merged.set(name, value);
-    const response = await publicStreamFetch(new Request(request, { headers: merged }));
+    const response = await network(new Request(request, { headers: merged }));
     if (response.status === 401 || response.status === 403) last = { status: response.status, ...bearerChallenge(response.headers.get('www-authenticate')) };
     return response;
   };

@@ -273,7 +273,7 @@ export interface GatewayDeps {
 export function routeCapability(method: string, p: string, url?: URL): KnownCapability | 'none' | undefined {
   const read = method === 'GET';
   if (p === '/api/connections/config') return read ? 'credential:read' : 'settings:write';
-  if (p.startsWith('/api/connections')) return p.endsWith('/execute') || p === '/api/connections/request' ? 'connection:use' : 'credential:read';
+  if (p.startsWith('/api/connections')) return p.endsWith('/execute') || p.endsWith('/resources/read') || p === '/api/connections/request' ? 'connection:use' : 'credential:read';
   if (/^\/api\/organizations\/[^/]+\/conversation-sharing$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   if (/^\/api\/organizations\/[^/]+\/early-access$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   if (p === '/api/settings/feature-flags') return read ? 'settings:read' : 'settings:write';
@@ -8754,6 +8754,12 @@ export class Gateway {
               redirect: origin ? new URL('/mcp-callback', origin).href : undefined });
             if (result.connection.status === 'active') this.sweepConnections();
             return this.json(res, 200, result);
+          }
+          // A resource an app tool linked (resource_link): opened with the same authority as a tool call on the account.
+          const resource = p.match(/^\/api\/connections\/([^/]+)\/resources\/read$/);
+          if (resource && method === 'POST') {
+            if (!callerTaskId || !projectId) return this.json(res, 403, { error: 'A task-agent token is required' });
+            return this.json(res, 200, await service.readResource(org, resource[1]!, callerTaskId, projectId, String(b.uri ?? '')));
           }
           const match = p.match(/^\/api\/connections\/([^/]+)\/(refresh|access|disconnect|dismiss|callback|tools|execute)$/);
           if (match) {
