@@ -83,6 +83,13 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       MODEL_KEY: process.env.ANTHROPIC_API_KEY, CODING_PLAN_KEY: process.env.ALIBABA_CODING_PLAN_API_KEY, DATABASE_URL: process.env.DATABASE_URL },
       provider: config.provider, model: config.model });
     record({ plugins: config.plugin || [], enableExa: process.env.OPENCODE_ENABLE_EXA });
+    // What OpenCode's Npm.install reads before it installs @opencode-ai/plugin
+    // into its config directory (and a turn with plugins waits for it).
+    const configDir = process.env.OPENCODE_CONFIG_DIR || '';
+    const lockFile = path.join(configDir, 'package-lock.json');
+    const lock = configDir && fs.existsSync(lockFile) ? JSON.parse(fs.readFileSync(lockFile, 'utf8')) : {};
+    record({ configDir, pluginInstalled: !!configDir && fs.existsSync(path.join(configDir, 'node_modules'))
+      && !!(((lock.packages || {})[''] || {}).dependencies || {})['@opencode-ai/plugin'] });
     for (const url of config.plugin || []) {
       const plugin = await (await import(url)).default();
       if (!plugin['shell.env']) continue;
@@ -313,6 +320,10 @@ describe('remote OpenCode (ACP in a cloud sandbox)', () => {
     expect(loaded.enableExa).toBe('1');
     const check = loaded.plugins.find((url: string) => url.endsWith('/opencode-attachments.mjs'));
     expect(check).toBe(`file://${world.handle.root}/.karmax-injection/agent/acp/opencode-attachments.mjs`);
+    // …with nothing for OpenCode to npm-install first, which a turn with a
+    // plugin would wait for (CI #3411).
+    expect(seen.find((r) => 'pluginInstalled' in r)).toEqual({
+      configDir: `${world.handle.root}/.karmax-injection/agent/opencode/api/config/opencode`, pluginInstalled: true });
     // A >128 KiB system prompt travels as a file, a >128 KiB prompt in one line.
     expect(seen.find((r) => 'systemPrompt' in r)).toEqual({ systemPrompt: systemPrompt.length, inline: false });
     expect(seen.find((r) => r.prompt)?.prompt).toBeGreaterThan(128 * 1024);
