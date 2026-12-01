@@ -111,9 +111,17 @@ describe.skipIf(!haveOpenCode)('the chosen effort on the request OpenCode sends'
     requests = [];
     const vendor = model.slice(0, model.indexOf('/'));
     const home = path.join(dir, `home-${vendor}`);
-    fs.mkdirSync(path.join(home, 'config', 'opencode'), { recursive: true });
-    fs.writeFileSync(path.join(home, 'config', 'opencode', 'opencode.json'),
+    const config = path.join(home, 'config', 'opencode');
+    fs.mkdirSync(path.join(config, 'node_modules'), { recursive: true });
+    fs.writeFileSync(path.join(config, 'opencode.json'),
       JSON.stringify({ provider: { [vendor]: { options: { baseURL: base } } } }));
+    // OpenCode npm-installs @opencode-ai/plugin (~60 MB) into a config directory
+    // it has not seen, and starts only once that is done: on a CI runner's cold
+    // npm cache that took over 120 s per vendor (2026-12-01). It skips the install
+    // when node_modules exists and the lockfile lists the package; these turns
+    // load no plugin, so the test needs neither npm nor the network.
+    fs.writeFileSync(path.join(config, 'package-lock.json'),
+      JSON.stringify({ lockfileVersion: 3, packages: { '': { dependencies: { '@opencode-ai/plugin': '*' } } } }));
     const world = path.join(dir, 'world');
     fs.mkdirSync(world, { recursive: true });
     const notes: string[] = [];
