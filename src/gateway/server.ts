@@ -815,6 +815,8 @@ const CONSOLE_CLIENT_HEADER = 'x-tavya-client';
 /** A browser's event socket can die without a close (sleep, network change,
  * NAT expiry). Each side checks the other this often: the gateway with protocol
  * pings, the console with an application `ping` it can see answered. */
+/** Messages a /ws client may send before the gateway has authorized it; more are dropped. */
+const EARLY_SOCKET_MESSAGES = 16;
 const EVENT_SOCKET_PING_MS = 30_000;
 /** Past this much unsent data a socket gets only the latest streamed text. */
 const LIVE_OUTPUT_BUFFER_BYTES = 64 * 1024;
@@ -1100,6 +1102,12 @@ export class Gateway {
   /** The live event stream (`/ws`): every durable event the caller may read. */
   private async eventStream(ws: import('ws').WebSocket, req: http.IncomingMessage): Promise<void> {
     const lifetime = socketLifetime(ws);
+    // What a console sends as its socket opens (its watch, the desktop app's
+    // push device) arrives while this still reads who the socket is: held
+    // until the handler below listens, or it would be dropped (CI #3338).
+    const early: import('ws').RawData[] = [];
+    const hold = (data: import('ws').RawData) => { if (early.length < EARLY_SOCKET_MESSAGES) early.push(data); };
+    ws.on('message', hold);
 
     const url = new URL(req.url ?? '/', 'http://localhost');
     const auth = await this.socketAuth(req, url);
@@ -1140,7 +1148,7 @@ export class Gateway {
     }, EVENT_SOCKET_PING_MS);
     pinger.unref?.();
     lifetime.add(() => clearInterval(pinger));
-    ws.on('message', async data => {
+    const onMessage = async (data: import('ws').RawData) => {
       if (data.toString().length > 1024) return;
       try {
         const message = JSON.parse(data.toString());
@@ -1171,7 +1179,10 @@ export class Gateway {
         }
         (await delivery.acknowledge(message));
       } catch { /* invalid observation */ }
-    });
+    };
+    ws.off('message', hold);
+    ws.on('message', onMessage);
+    for (const data of early.splice(0)) void onMessage(data);
     const watched = (ev: KarmaxEvent, projectId?: string) => !watch || ev.taskId === watch.taskId
       || (projectId === watch.projectId ? !WATCHED_TASK_EVENTS.has(ev.type) : !TASK_DETAIL_EVENTS.has(ev.type));
     // Decide visibility once and reuse it (LT-15): a streaming agent publishes
