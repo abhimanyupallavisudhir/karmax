@@ -25,8 +25,9 @@ describe('existing hidden workflow forms', () => {
         "const esc = (s) => String(s ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;');",
         "const policyTip = () => '';",
         "const micButtonHtml = () => '';",
+        "const COMPOSER_TIP = '';",
         source.slice(source.indexOf('const eff ='), source.indexOf('function renderField(')),
-        fn('schemaFor'), fn('consumingField'), fn('renderField'),
+        fn('schemaFor'), fn('consumingField'), fn('composerHtml'), fn('renderField'),
       ].join('\n'), context);
       // The editor uses this exact schema → consuming field → renderer path.
       const html = vm.runInContext("renderField(consumingField(schemaFor('just-do')), 'Wake #219 after #232 succeeds.', undefined, true)", context);
