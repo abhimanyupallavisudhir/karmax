@@ -15,6 +15,7 @@ import { CredentialBroker } from '../src/autonomy/broker.js';
 import { ConnectionError, ServiceConnections } from '../src/integrations/service-connections.js';
 import { platformToolHandlers, resourceFileName, TOOL_SCHEMAS } from '../src/agent/tools.js';
 import { WorktreeProvider } from '../src/world/worktree.js';
+import { platformResponseLimit } from '../src/agent/platform-request.js';
 import * as network from '../src/mcp/connections/http.js';
 // @ts-expect-error a plain .mjs fixture
 import { modernHandler, PNG_1PX } from './fixtures/modern-mcp.mjs';
@@ -98,6 +99,11 @@ describe('opening an app\'s resources', () => {
     expect(fs.readFileSync(path.join(world.handle.root, 'downloads/data'), 'latin1')).toContain('PK');
     expect(emitted.at(-1)).toBe('saved downloads/data');
     expect(TOOL_SCHEMAS.find((schema) => schema.name === 'read_connection_resource')?.parameters.required).toEqual(['connection_id', 'uri']);
+  });
+
+  it('lets the agent read a resource\'s answer whole, and nothing else as large', () => {
+    expect(platformResponseLimit(`/api/connections/${connection}/resources/read`)).toBeGreaterThan(8_000_000 * 4 / 3);
+    expect(platformResponseLimit(`/api/connections/${connection}/execute`)).toBe(2 * 1024 * 1024);
   });
 
   it('names a saved resource after its URI, with its type\'s extension', () => {
