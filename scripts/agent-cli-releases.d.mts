@@ -21,7 +21,9 @@ export const EVENT_TYPE: string;
 export const MAX_LAG_DAYS: number;
 export const WATCHED_CLIS: WatchedCli[];
 export function pinnedVersions(dockerfile: string): Record<string, string>;
-export function knownModels(modelsTs: string): Set<string>;
+export const MODEL_CATALOGS: string[];
+/** Every quoted model id in MODEL_CATALOGS under the repository `root`. */
+export function knownModels(root: string): Set<string>;
 export function newReleases(
   cli: WatchedCli,
   pinned: string,

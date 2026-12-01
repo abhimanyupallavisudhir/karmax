@@ -97,23 +97,23 @@ async function main() {
   assert.equal(c.S.taskHistoryLoading, false);
   assert.ok(c.S.taskEvents.length, 'a failed reload preserves already visible conversation');
 
-  let backfills = 0, inboxReloads = 0;
+  // A reconnect resumes from the page's cursor: the gateway sends what was
+  // missed. Only when it cannot (hello says resync) is the page read again.
+  let reloads = 0;
   Object.assign(c, {
     location: { protocol: 'https:', host: 'example.test' },
-    WebSocket: function () {}, setWsOnline() {}, checkConsoleRevision() {}, announceDesktopPush() {},
-    refreshTasks: async () => {}, refreshTask: async () => {},
-    loadInbox: async () => { inboxReloads++; },
-    refreshTaskHistory: async id => { assert.equal(id, 'task'); backfills++; },
-    wsHadDropped: true,
+    WebSocket: function () {}, setWsOnline() {}, checkConsoleRevision() {}, announceDesktopPush() {}, releaseHeldReads() {},
+    reloadShown: () => { reloads++; }, noteNoticeCursor() {},
+    wsHadDropped: true, wsReplaying: false, wsCursor: { seq: 7, notices: 'g:2' },
   });
   vm.runInContext(extract('connectWs'), c);
   c.connectWs();
   c.S.ws.onopen();
-  assert.equal(backfills, 1, 'reconnect reloads missed conversation events');
-  assert.equal(inboxReloads, 1, 'reconnect reloads missed inbox notifications');
-  c.S.ws.onopen();
-  assert.equal(backfills, 1, 'ordinary connection open does not reload history');
-  assert.equal(inboxReloads, 1, 'ordinary connection open does not reload the inbox');
-  console.log('Task history loading, request races, errors, and reconnect backfill passed');
+  assert.equal(reloads, 0, 'opening reads nothing by itself');
+  c.S.ws.onmessage({ data: JSON.stringify({ type: 'hello', seq: 9, cursor: 'g:2' }) });
+  assert.equal(reloads, 0, 'what was missed came over the socket');
+  c.S.ws.onmessage({ data: JSON.stringify({ type: 'hello', seq: 9, cursor: 'h:0', resync: true }) });
+  assert.equal(reloads, 1, 'the gateway could not tell what was missed: the page is read again');
+  console.log('Task history loading, request races, errors, and reconnect catch-up passed');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

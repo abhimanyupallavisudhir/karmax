@@ -21,7 +21,7 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
       if (p === '/api/tasks/t') return view;
       if (p.endsWith('/events')) return events;
       return undefined;
-    } });
+    }, replay: (after) => events.filter((event) => event.seq > after && event.type !== 'agent.output') });
     context.setDefaultTimeout(8000);
     const page = await context.newPage();
     page.on('pageerror', error => { errors.push(error.message); console.error('page:', error.message); });
@@ -102,8 +102,8 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     const retrying = send('agent.output', { ...retry, text: 'Retrying the fix', source: 'assistant' });
     await page.waitForFunction(() => document.getElementById('live-bubble')?.textContent.endsWith('Retrying the fix'));
 
-    // #396 review item 5. A message that completes while the tab is hidden (its
-    // events are dropped) is gone from the bubble once the tab is shown again.
+    // #396 review item 5. A message that completes while the tab is hidden is
+    // gone from the bubble once the tab is shown again.
     await hidden(true);
     const done = send('agent.activity', { ...retry, id: 'msg-2', kind: 'message', phase: 'completed', title: 'Retrying the fix worked.' });
     events.push(retrying, done);
@@ -112,7 +112,8 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     await bubbleGone();
     assert.equal(await occurrences('Retrying the fix worked.'), 1, 'the completed message is shown once, with no half message beside it');
 
-    // A message that completes while the socket is down is gone once it reconnects.
+    // A message that completes while the socket is down is gone once it
+    // reconnects: the gateway sends what it missed (#1111).
     const checking = send('agent.output', { ...retry, text: 'Checking the tests', source: 'assistant' });
     await page.waitForFunction(() => document.getElementById('live-bubble')?.textContent.endsWith('Checking the tests'));
     const socketsBefore = sockets.length;

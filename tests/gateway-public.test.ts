@@ -37,7 +37,7 @@ describe('public gateway payloads', () => {
     gateway.deps = { tokens: { verify: async () => ({}), check: async () => ({ ok: true }),
       dependencies: async () => ({ record: {}, tokens: new Set(), delegations: new Set(), principals: new Set(), projects: new Set(), organizations: new Set() }) } };
     gateway.fanout = { on: (listener: typeof publish) => { publish = listener; return Object.assign(() => {}, { audience: () => {} }); } };
-    gateway.changes = { on: () => () => {} };
+    gateway.changes = { on: () => () => {}, head: () => 0, since: () => [], epoch: 'fixture' };
     const sent: any[] = [];
     const ws = { readyState: 1, bufferedAmount: 0, on: () => {}, once: () => {}, send: (value: string) => sent.push(JSON.parse(value)) };
     await gateway.eventStream(ws, { url: '/ws' });

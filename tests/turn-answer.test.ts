@@ -1,6 +1,7 @@
+import fs from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { runTurn } from '../src/agent/runtime.js';
-import { handsOver } from '../src/agent/turn-answer.js';
+import { handsOver, restates } from '../src/agent/turn-answer.js';
 import type { AgentActivity } from '../src/domain/types.js';
 import type { PlatformToolContext, TurnInput } from '../src/agent/types.js';
 
@@ -121,5 +122,58 @@ describe("a turn's answer keeps all its closing text (#1099)", () => {
       expect(handsOver(title), title).toBe(true);
     for (const title of ['mcp__karmax_control__platform_request', 'mcp__other__open_pr', 'Bash', 'karmax_control_create_sub_task', undefined])
       expect(handsOver(title), String(title)).toBe(false);
+  });
+});
+
+// #1134: told to answer in full, agents wrote their report, called open_pr or
+// pause, then wrote the report again in other words, and #1099's joining
+// posted both. Each case is a reply's parts as production recorded them.
+const replies: Record<string, { between: string; parts: string[] }> =
+  JSON.parse(fs.readFileSync(new URL('./fixtures/repeated-replies.json', import.meta.url), 'utf8'));
+
+describe('a reply that restates itself across open_pr or pause is said once (#1134)', () => {
+  const sequence = (name: string, between = replies[name]!.between) => [
+    message('m0', 'Committing and checking the branch.'),
+    tool('c1', 'git status --short', 'command'),
+    message('m1', replies[name]!.parts[0]!),
+    tool('t1', between),
+    message('m2', replies[name]!.parts[1]!),
+  ];
+
+  it("keeps only the later of #1119's two full reports around open_pr", async () => {
+    const result = await turn(sequence('1119'));
+    expect(result.output).toBe(replies['1119']!.parts[1]!.trim());
+    expect(result.outputActivities).toEqual(['m2']);
+  });
+
+  it('does so as Codex and OpenCode name open_pr, and for #1121 too', async () => {
+    for (const between of ['karmax_control · open_pr', 'karmax_control_open_pr', 'open_pr'])
+      expect((await turn(sequence('1119', between))).outputActivities, between).toEqual(['m2']);
+    expect((await turn(sequence('1121'))).outputActivities).toEqual(['m2']);
+  });
+
+  it('drops a short summary that the reply after pause says again at length', async () => {
+    expect((await turn(sequence('1121-preview'))).outputActivities).toEqual(['m2']);
+  });
+
+  it("still shows #1099's report written before open_pr, with the short line after it", async () => {
+    const result = await turn(sequence('1099-shape'));
+    expect(result.output).toBe(`${replies['1099-shape']!.parts[0]!.trim()}\n\n${replies['1099-shape']!.parts[1]!.trim()}`);
+    expect(result.outputActivities).toEqual(['m1', 'm2']);
+    // …and #1099's own pointer, which repeats a few of the report's words.
+    expect((await turn([message('m1', REPORT), tool('t1', 'mcp__karmax_control__open_pr'), message('m2', POINTER)])).outputActivities)
+      .toEqual(['m1', 'm2']);
+  });
+
+  it('keeps two different things said around a pause', async () => {
+    expect((await turn(sequence('1121-pause'))).outputActivities).toEqual(['m1', 'm2']);
+  });
+
+  it('never drops a later part, nor one with words it does not restate', () => {
+    expect(restates('Opened the pull request.', REPORT)).toBe(false);
+    expect(restates(REPORT, POINTER)).toBe(false);
+    expect(restates('The tests pass and the pull request is open.', 'The tests pass; opening the pull request.')).toBe(true);
+    expect(restates('The tests pass.', 'The tests pass, and the migration ran on staging.')).toBe(false);
+    expect(restates('Anything at all.', 'OK.')).toBe(false);
   });
 });

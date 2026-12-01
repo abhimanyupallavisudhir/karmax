@@ -58,6 +58,23 @@ describe('software-dev: a permanent co-ordinator', () => {
     }
   }, 120_000);
 
+  it('an ask without minutes still wakes it within its interval (#1119)', async () => {
+    // One minute of 4 s: its ask waits for an answer 4 s at most.
+    const { handle } = await start('coordinator-ask', '@pause :: input -- Which market first?', { wakeHours: 1 / 60, waitMinuteMs: 4_000 });
+    try {
+      await expect.poll(async () => (await view(handle)).waitingFor, { timeout: 30_000, interval: 100 })
+        .toMatchObject({ kind: 'human', detail: 'Which market first?' });
+      expect((await view(handle)).waitingFor.until).toBeGreaterThan(Date.now());
+      // Nobody answered: it carries on without the answer.
+      await expect.poll(async () => (await view(handle)).messages.some((m: any) => m.role === 'user' && /nobody answered/.test(m.text)),
+        { timeout: 30_000, interval: 200 }).toBe(true);
+      expect((await view(handle)).stage).toBe('do');
+    } finally {
+      await handle.signal('cancel');
+      expect((await handle.result()).stage).toBe('cancelled');
+    }
+  }, 120_000);
+
   it('opens a pull request for every branch with new work on open_pr, and goes on instead of finishing', async () => {
     const { handle } = await start('coordinator-open-pr', [
       '@write feature.js :: export const feature = 1;',

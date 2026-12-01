@@ -1332,7 +1332,6 @@ a.git-repo-name:hover { color:var(--accent); }
 .todo-md > :first-child { margin-top: 0; }
 .todo-md > :last-child { margin-bottom: 0; }
 .todo-md img { max-width: 100%; height: auto; }
-.todo-md pre { overflow-x: auto; }
 .todo-detail-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .todo-meta { color: var(--ink-3); font-size: var(--fs-12); }
 .todo-form .ask-form { margin: 0; }
@@ -1831,15 +1830,51 @@ textarea.ask-input { resize: vertical; min-height: 4.5em; }
 .ask-form-problem { margin: .5em 0 1em; color: var(--ink-2); font-size: var(--fs-13); }
 .ask-form-problem > summary { cursor: pointer; }
 .ask-form-problem.outdated { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; border: 1px dashed var(--line-strong); border-radius: 12px; }
-.msg-text.md .md-code { margin: .25em 0 1em; padding: 12px 16px; border-radius: 12px; overflow-x: auto; background: var(--tint); }
+.msg-text.md .md-code { margin: .25em 0 1em; padding: 12px 0; border-radius: 12px; background: var(--tint); }
 .msg-text.md .md-code code { font-family: var(--font-mono); font-size: max(12px, .82em); line-height: 1.6; white-space: pre; }
 .msg.user .msg-text.md .md-code, .msg.user .msg-text.md .md-inline { background: color-mix(in srgb, var(--ink) 6%, transparent); }
 .msg-text.md .md-math { white-space: normal; }
 /* Tables: horizontal rules only — the columns align the eye on their own. */
-.msg-text.md .md-table { border-collapse: collapse; margin: .25em 0 1em; display: block; overflow-x: auto; max-width: 100%; font-size: .9375em; line-height: 1.5; }
+.msg-text.md .md-table { border-collapse: collapse; font-size: .9375em; line-height: 1.5; }
 .msg-text.md .md-table th, .msg-text.md .md-table td { border: 0; border-bottom: 1px solid var(--line); padding: .5em 1.25em .5em 0; text-align: left; vertical-align: top; }
 .msg-text.md .md-table th { border-bottom-color: var(--line-strong); font-weight: 600; }
 .msg-text.md .md-table tr:last-child td { border-bottom: 0; }
+
+/* Wide Markdown (every surface that renders it): a table, a code block's lines
+   and display math each scroll sideways in a box of their own, so the page never
+   does. A table keeps its natural column widths — short values on one line,
+   prose wrapped no narrower than a readable line — instead of squeezing to a word
+   per line on a phone. The edge with more to see fades out, driven by the box's
+   own scroll position (no script; browsers without scroll timelines show none).
+   Browsers lock a swipe to one axis, and the box keeps a sideways overscroll to
+   itself (no back gesture, no page drag). */
+.md-scroll, .md-code > code { display: block; max-width: 100%; overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; scrollbar-width: thin; }
+.md-table-scroll { margin: .25em 0 1em; container-type: inline-size; }
+.md-table :is(th, td) { word-break: normal; overflow-wrap: normal; }
+.md-table :is(th, td):not(.md-nowrap) { min-width: 12em; overflow-wrap: anywhere; }
+.md-table .md-nowrap { white-space: nowrap; }
+/* Where there is room (a desktop column), a header may wrap between its words so
+   a table that fits with that keeps fitting; a phone keeps headers on one line. */
+@container (min-width: 560px) { .md-table th.md-nowrap { white-space: normal; } }
+.md-code { overflow: hidden; }
+.md-code > code { padding: 0 16px; }
+.md-display { margin: .5em 0; }
+.md-display > mjx-container[display="true"] { margin: .5em 0; }
+@property --md-fade-start { syntax: '<length>'; inherits: false; initial-value: 0px; }
+@property --md-fade-end { syntax: '<length>'; inherits: false; initial-value: 0px; }
+@keyframes md-scroll-fade {
+  from { --md-fade-start: 0px; --md-fade-end: 28px; }
+  6% { --md-fade-start: 28px; }
+  94% { --md-fade-end: 28px; }
+  to { --md-fade-start: 28px; --md-fade-end: 0px; }
+}
+@supports (animation-timeline: scroll(self inline)) {
+  .md-scroll, .md-code > code {
+    animation: md-scroll-fade linear both;
+    animation-timeline: scroll(self inline);
+    mask-image: linear-gradient(to right, transparent, #000 var(--md-fade-start), #000 calc(100% - var(--md-fade-end)), transparent);
+  }
+}
 
 /* Provider-native work items. Commands, file edits, tools, reasoning and turn
    lifecycle live inline with the messages, but stay visually quieter than chat. */
@@ -3466,6 +3501,9 @@ html[data-theme="dark"] .github-signin-btn:active,
 }
 @keyframes mic-breathe { from { transform: scale(1); opacity: .55; } to { transform: scale(1.7); opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .mic-button.listening::after { animation: none; opacity: .35; transform: scale(1.25); } }
+/* Still on, but waiting for a connection (after a few seconds offline): grey and still. */
+.mic-button.listening.offline { background: var(--ink-3); }
+.mic-button.listening.offline::after { animation: none; opacity: 0; }
 /* A phrase on its way to the server's recognizer (Electron, Firefox): its words follow. */
 .mic-button.transcribing::before {
   content: '…'; position: absolute; right: 100%; margin-right: 2px; color: var(--ink-3); font-size: 15px; line-height: 1;
@@ -4373,10 +4411,11 @@ html[data-theme="dark"] .github-signin-btn:active,
 
 .text-prompt { width:min(480px,92vw); padding:20px; border:1px solid var(--line); border-radius:12px; background:var(--surface); color:var(--ink); }
 .text-prompt::backdrop { background:rgba(0,0,0,.4); }
-.ask-dialog .prompt-field > textarea { min-height: 72px; box-sizing: border-box; font: inherit; padding: 10px 12px; color: var(--ink); }
-.ask-mic { justify-content: flex-end; }
-.ask-foot { justify-content: space-between; align-items: center; margin-top: 10px; }
-.ask-where { display: inline-flex; align-items: center; gap: 6px; color: var(--ink-3); font-size: var(--fs-12); min-width: 0; }
+.ask-dialog { width: min(560px, 94vw); padding: 0; border: 0; background: transparent; }
+.ask-dialog .prompt-field { box-shadow: 0 12px 40px rgba(0,0,0,.18); }
+.ask-dialog .prompt-field textarea { min-height: 72px; max-height: 50vh; box-sizing: border-box; font: inherit; padding: 12px 14px; color: var(--ink); }
+.ask-dialog .prompt-attach-row { padding-top: 2px; }
+.ask-where { display: inline-flex; align-items: center; }
 
 /* Organization storage: usage bar, over-limit note and what uses the space. */
 .storage-over { color: var(--danger); }

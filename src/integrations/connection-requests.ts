@@ -6,6 +6,18 @@ import type { Via } from '../platform/sub-task-asks.js';
 export const CONNECTION_PREFIX = 'service-connection:';
 /** A request still waiting on a person: before sign-in, or during it. */
 export const OPEN_CONNECTION: ServiceConnection['status'][] = ['requested', 'connecting'];
+/** A task's card for an app: its request, open or with a sign-in that did not
+ * finish (`expired`). A task has at most one per app (admin_docs #6): asking
+ * again refreshes it, and an account the task can use closes it. */
+export const CONNECTION_CARD: ServiceConnection['status'][] = [...OPEN_CONNECTION, 'expired'];
+
+/** Why a sign-in came back without an account, in plain words: the OAuth
+ * `error` (and its description) the provider returned to the callback. */
+export function signInError(error: string, description?: string): string {
+  if (error === 'access_denied') return 'Access was declined on the sign-in page.';
+  const said = (description || error).replace(/\s+/g, ' ').trim().slice(0, 300);
+  return `The sign-in page said: ${said}`;
+}
 
 /** Does this connection hold its task's Do loop: an open request someone is
  * asked to answer, or an outcome its agent has not been told yet. An ignored

@@ -9,7 +9,7 @@
 // tavya pins exact versions, so a release cannot break it; most change nothing
 // tavya uses. Worth a run (`reasons` in the event), counting every stable
 // release since the pin:
-//   - it adds a model tavya does not offer (src/agent/models.ts): users cannot
+//   - it adds a model tavya does not offer (MODEL_CATALOGS): users cannot
 //     pick it, and OpenAI refuses a ChatGPT login a model its Codex lacks;
 //   - it fixes a high or critical security advisory the pin is exposed to;
 //   - the oldest release tavya lacks is MAX_LAG_DAYS old: a routine catch-up,
@@ -57,9 +57,13 @@ export const WATCHED_CLIS = [
     tag: /^rust-v(\d+\.\d+\.\d+)$/, arg: 'CODEX_VERSION', models: codexModels },
 ];
 
-/** The model ids tavya offers without asking a provider: every quoted id in src/agent/models.ts. */
-export function knownModels(modelsTs) {
-  return new Set([...modelsTs.matchAll(/'((?:claude|gpt)-[a-z0-9.-]+)'/g)].map((match) => match[1]));
+/** The files that list the models tavya offers without asking a provider. */
+export const MODEL_CATALOGS = ['src/agent/models.ts', 'src/agent/codex-models.ts'];
+
+/** The model ids tavya offers without asking a provider: every quoted id in MODEL_CATALOGS under `root`. */
+export function knownModels(root) {
+  const ids = MODEL_CATALOGS.flatMap((file) => [...fs.readFileSync(path.join(root, file), 'utf8').matchAll(/'((?:claude|gpt)-[a-z0-9.-]+)'/g)]);
+  return new Set(ids.map((match) => match[1]));
 }
 
 /** @param {string} dockerfile environments/browser/Dockerfile */
@@ -177,7 +181,7 @@ async function getJson(url, headers, fetchImpl, retryMs) {
 async function main() {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const pinned = pinnedVersions(fs.readFileSync(path.join(root, 'environments/browser/Dockerfile'), 'utf8'));
-  const models = knownModels(fs.readFileSync(path.join(root, 'src/agent/models.ts'), 'utf8'));
+  const models = knownModels(root);
   const dryRun = process.argv.includes('--dry-run');
   for (const cli of WATCHED_CLIS) {
     const releases = await releasesOf(cli, pinned[cli.id]);

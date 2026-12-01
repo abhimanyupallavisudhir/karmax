@@ -25,6 +25,13 @@ The agent has worked on the task and produced the following response:
 
 Please check whether the agent has completed the task as specified, then call confirm_decision exactly once: action:"confirm" to accept the work, or action:"revise" with follow-up feedback in \`text\` to send it back to the agent (action:"reject" cancels the task).`;
 
+/** Added to a Review request whose response is a report: a Do turn that
+ *  opened no PR and asked nothing (software-dev EXPLICIT_ASKS, #1119). The
+ *  Reviewer role's own prompt (v1.27+) says the same. */
+export const REPORT_REVIEW_NOTE = 'This response is the agent\'s report: its turn opened no PR and asked nothing explicitly. '
+  + 'Never confirm a report that still asks something nobody has answered: revise it, or, when only a person can answer, '
+  + 'call no decision and say what they must answer, so it goes to them.';
+
 /** Bindings a confirm-prompt template may reference. Beyond the two in the
  *  default ({{prompt}}, {{response}}), custom templates may also use
  *  {{title}}, {{reviewInfo}}, {{changedFiles}} and {{transcript}}. */

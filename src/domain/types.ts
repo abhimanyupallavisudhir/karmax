@@ -2114,6 +2114,10 @@ export interface TaskView {
     /** Durable jobs this wait watches (a `job` wait, or an ask that also waits
      * on jobs): their world must keep running, or parking it freezes them. */
     jobs?: string[] };
+  /** In Review: the task whose agent reviews this one (ConfirmLayer.live), while
+   * it may still decide with respond_to_sub_task — asked itself, or while a fork
+   * of it reviews (the first decision wins). */
+  reviewerTask?: string;
   /** Live model-turn admission/execution state, separate from account leasing. */
   agentTurn?: { turnId: string; role: AgentRole; provider?: Provider; state: 'waiting-slot' | 'running' };
   pointOfNoReturnPassed?: boolean;
@@ -2451,17 +2455,18 @@ export interface SubTaskResponse {
 
 /** An agent's request to end its turn and be resumed later: when every listed
  * durable job has exited, when a message arrives, or after `minutes` —
- * whichever comes first. Without jobs it is a timed pause. */
+ * whichever comes first. Without jobs it is a timed pause. An ask
+ * (`needsInput`) without jobs may omit `minutes`: it waits until answered. */
 export interface AgentWait {
-  minutes: number;
+  minutes?: number;
   jobs?: string[];
   /** The names the agent gave those jobs (`start_job`'s `name`), for people. */
   jobNames?: string[];
   /** The agent is waiting on an answer, not just on time: the task parks as
    * Needs input and asks `audience` (default: the task's ordinary input route —
    * a sub-task's parent, a configured Responder, or its creator),
-   * and `minutes` becomes the deadline after which the agent carries on without
-   * it. `message` defaults to the turn's final response. */
+   * and `minutes`, when given, becomes the deadline after which the agent
+   * carries on without it. `message` defaults to the turn's final response. */
   needsInput?: { message?: string; audience?: HumanAudience; urgency?: Urgency };
 }
 

@@ -1,3 +1,4 @@
+import { reviewedBy } from '../domain/sub-task-responses.js';
 import { applyComputer, isAnyProvider, isCloudProvider, isComputerless, machineShape, normalizeComputer, withoutCheckoutsIfComputerless, worldMachine } from '../domain/computer.js';
 import { computerlessApiKey, computerlessModelNeed, runsLoginCli } from '../agent/computerless.js';
 import { LoginSandboxes, type LoginSandbox } from '../agent/login-sandbox.js';
@@ -38,7 +39,7 @@ import { capacityCause, ComputeRouter, type RouterConnections } from '../world/c
 import { accountKey, dequeue, enqueue, wakeFullKey } from '../world/compute-queue.js';
 import { MachineQueued, leaseWaitDeadline } from '../world/machine-wait.js';
 import { SetupClock } from '../world/setup-clock.js';
-import { AgentChannelLost, AgentToolsUnavailable, toolsUnavailableActivity, toolsUnavailableNotice, ProviderCapacityFull, ProviderOutage, ProviderPolicyFailure, SandboxProviderFailure, confirmSandboxFailure, isProviderPolicyRejection, classifyProviderTurnError, isTransportError, isResourceKill, agentStopSignal, isContextOverflow, freshSessionNotice, type LimitClassification } from '../agent/limits.js';
+import { AgentChannelLost, AgentToolsUnavailable, toolsUnavailableActivity, toolsUnavailableNotice, ProviderCapacityFull, ProviderOutage, ProviderPolicyFailure, SandboxProviderFailure, confirmSandboxFailure, isProviderPolicyRejection, classifyProviderTurnError, isTransportError, isResourceKill, agentStopSignal, isUnsendableSession, freshSessionNotice, type LimitClassification } from '../agent/limits.js';
 import { cacheUsageReading, cappedModelLogins, probeClaudeUsage, probeCodexUsage, type UsageResult } from '../agent/usage.js';
 import { clearBranchUnpublished, markBranchUnpublished, markCheckpointStale } from '../world/checkpoint-staleness.js';
 import { usageAdmissionId as admissionIdFor } from '../domain/turn-admission.js';
@@ -126,6 +127,7 @@ import { isGithubWorkflowPermissionRejection, type GitHubRepositoryPermission } 
 import { mergeCapableUsers } from '../integrations/github-merge-rights.js';
 import { observeGithubRateLimits } from '../integrations/github-http.js';
 import { connectionHoldsTask } from '../integrations/connection-requests.js';
+import { openTaskRequests } from '../platform/settled-requests.js';
 import { cloudGitSource, type CloudGitSource } from '../world/cloud-source.js';
 import { PaymentProvider, PaymentRegistry, BudgetService, paymentPromptContext } from '../autonomy/payments.js';
 import { defaultParticipant, participantAuthorization } from '../platform/agent-authority.js';
@@ -188,7 +190,7 @@ import {
 } from '../coordinators/names.js';
 import { lifecycleReplacementKey, lifecycleReplacementMatches } from '../platform/lifecycle-replacement.js';
 import { BRAND } from '../domain/brand.js';
-import { ERROR_EVENT_TYPE, reportError, taskFailure } from '../platform/error-reports.js';
+import { ERROR_EVENT_TYPE, errorFingerprint, reportError, taskFailure } from '../platform/error-reports.js';
 import { isCapacityEscalation, isComputerChoiceEscalation, isDelegationWithdrawal } from '../domain/escalation.js';
 import { screenEnvironment, skippedEnvNotice, type SkippedEnv } from '../util/work-env.js';
 
@@ -309,9 +311,9 @@ function classifyTurnError(err: unknown, provider?: Provider, sandbox?: { diagno
       ...(metadata ? { details: [metadata] } : {}),
     });
   }
-  // Not the agent's mistake and not transient: the session no longer fits the
-  // model. The workflow restarts the stage on a fresh session (agent-context).
-  if (isContextOverflow(msg)) return ApplicationFailure.create({ message: msg, type: 'agent-context', nonRetryable: true, cause });
+  // Not the agent's mistake and not transient: the provider refuses the session
+  // itself. The workflow restarts the stage on a fresh session (agent-context).
+  if (isUnsendableSession(msg)) return ApplicationFailure.create({ message: msg, type: 'agent-context', nonRetryable: true, cause });
   // A remote sandbox's own metrics outrank any reading of the error text: a
   // frozen sandbox fails with whatever the next provider call happens to say
   // (tasks 348/349: an exit "-1", "Sandbox is probably not running anymore").
@@ -723,8 +725,9 @@ export async function ownSubTaskResponses(store: Pick<Store, 'getTask'>, taskId:
   const refused: string[] = [];
   for (const response of responses ?? []) {
     const target = response.childTaskId ? await store.getTask(response.childTaskId) : undefined;
-    // Its sub-task, or a task waiting for it to review it (ConfirmLayer.live).
-    if (!response.childTaskId || target?.parentTaskId === taskId || target?.lastView?.waitingFor?.reviewerTask === taskId) kept.push(response);
+    // Its sub-task, or a task waiting for it to review it (ConfirmLayer.live),
+    // also while a fork of it reviews.
+    if (!response.childTaskId || target?.parentTaskId === taskId || reviewedBy(target?.lastView, taskId)) kept.push(response);
     else refused.push(response.childTaskId);
   }
   return { ...(kept.length ? { kept } : {}), refused };
@@ -764,7 +767,9 @@ function reportEscalation(task: { id: string; projectId: string; params: Record<
   const cause = taskFailure(task.id, String(view.error));
   const error = Object.assign(new Error(String(view.error)), { name: cause?.name && cause.name !== 'Error' ? cause.name : 'Escalation' });
   if (cause) error.stack = cause.stack;
-  reportError({ kind: 'escalation', error,
+  // Counted by the failure itself, not by how the task worded it afterwards:
+  // a provider's refusal is told apart by what the provider said.
+  reportError({ kind: 'escalation', error, ...(cause ? { fingerprint: errorFingerprint('escalation', error.name, cause.message, cause.stack) } : {}),
     where: `stage ${view.stage}`, taskId: task.id, projectId: task.projectId,
     detail: { ...(audience ? { audience } : {}), ...(view.waitingFor?.kind ? { waitingFor: view.waitingFor.kind } : {}) } });
 }
@@ -3884,6 +3889,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const agentForkContext = !agentFork ? ''
         : agentFork.taskId
           ? `\n\nYour earlier conversation is forked from task #${agentForkSource?.num ?? agentFork.taskId}'s ${participantLabel(forkSourceRole(agentFork, args.role))}, which worked in its own world. You now work in this task's world: check the files, branches and processes you remember before relying on them.`
+            // A fork reviewing in place of that agent keeps its habits (#1121):
+            // say plainly whose Review it is and how it is decided.
+            + (args.role === 'confirm' ? ` Here you are not that agent: you are the REVIEWER of task #${preparationTask?.num ?? args.taskId}. End by calling confirm_decision ("confirm", "revise" with what to change, or "reject"); a report without it decides nothing. Your decision is the answer; nobody else is asked unless you do not decide.` : '')
           : '\n\nYour earlier conversation was imported from outside this task; that work did not happen in this world. Check the files, branches and processes it mentions before relying on them.';
       const attemptGroup = (await store.attemptSummary(args.taskId));
       const attemptContext = attemptGroup && attemptGroup.attempts > 1
@@ -4406,6 +4414,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           // MCP servers the workflow gives its agents (SPEC §7.5).
           agentMcp: computerless ? [] : [...(args.task.workflow ? manifest(args.task.workflow)?.agentMcp ?? [] : []), ...chosenMcp],
           ...(activityAttempt > 1 ? { toolsOptional: true } : {}),
+          // Codex picks a model itself when its login lacks the one asked for.
+          ...(profile.provider === 'codex' ? { allowedModels: (await store.getOrganizationUsagePolicy(organizationId)).allowedModels } : {}),
         } }, {
           adapters: deps.adapters,
           onProviderStart: async () => {
@@ -5701,6 +5711,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const exited = job?.state === 'exited' && job.exitCode !== undefined;
       (await record(args.taskId, 'command.done', { jobId: saved.jobId, ...(exited ? { exitCode: job!.exitCode } : { state: job?.state ?? 'missing' }) }));
       return exited ? { state: 'exited', exitCode: job!.exitCode!, tail } : { state: 'lost', tail: tail || 'The command stopped without an exit code.' };
+    },
+
+    /** Requests of the task that still wait on someone (an ask: software-dev EXPLICIT_ASKS). */
+    async openRequests(taskId: string): Promise<number> {
+      const task = (await store.getTask(taskId));
+      const organizationId = task ? (await store.getProject(task.projectId))?.organizationId : undefined;
+      return organizationId ? openTaskRequests(store, organizationId, taskId) : 0;
     },
 
     async pendingServiceConnections(taskId: string): Promise<number> {

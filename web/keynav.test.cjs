@@ -324,9 +324,12 @@ ok(!isSendKey(ev('Enter', { ctrlKey: true, isComposing: true })) && !isSendKey(e
   'Enter while an IME composes never sends (Safari reports keyCode 229)');
 ok(!isSendKey(ev('Enter', { ctrlKey: true, shiftKey: true })) && !isSendKey(ev('Enter', { ctrlKey: true, altKey: true })), 'other chords are not Send');
 const askSource = extractFn('askTavya');
-ok(askSource.includes('if (isSendKey(event))') && !/key === 'Enter'/.test(askSource), 'Ask sends only on isSendKey, never on a bare Enter');
+// Every message box is the composer, whose send key is isSendKey alone.
+const composerSource = extractFn('wireComposer');
+ok(composerSource.includes('if (!isSendKey(event)) return;') && !/key === 'Enter'/.test(composerSource), 'the composer sends only on isSendKey, never on a bare Enter');
+ok(askSource.includes('wireComposer(dialog,') && askSource.includes('send: () => form.requestSubmit()') && !/key === 'Enter'/.test(askSource), 'Ask is the composer: it sends on isSendKey');
 ok(askSource.includes('title="Ask (${esc(fmtKeys(SEND_KEYS))})"'), 'Ask\'s button names its shortcut');
-ok(src.includes("ta.addEventListener('keydown', (e) => {\n      if (!isSendKey(e)) return;"), 'a follow-up sends on isSendKey');
+ok(/wireComposer\(box, \{[^]*?send: \(\) => ta\.closest\('\.followup-box'\)/.test(extractFn('wireFollowups')), 'a follow-up is the composer: it sends on isSendKey');
 ok(src.includes('`Send (${esc(fmtKeys(SEND_KEYS))})`'), 'a follow-up\'s Send names its shortcut');
 setPlatform('Linux x86_64');
 ok(fmtKeys('meta+Enter') === 'Ctrl+↵', 'the shortcut reads Ctrl+↵ off a Mac');

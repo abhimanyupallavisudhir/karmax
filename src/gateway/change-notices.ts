@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 /**
  * Change notices: "something the console shows was written through the API".
  *
@@ -16,11 +17,11 @@
  * of that scope. A notice carries no content, so hearing one too many costs a
  * read; missing one is the stale page this exists to prevent.
  *
- * Notices are not durable and not ordered with events: a socket that was not
- * connected re-reads everything when it connects, as it does for events. They
- * are published in this process; a deployment with several gateways would
- * carry them between gateways (the console also re-reads when a page comes
- * back into view).
+ * Notices are not durable and not ordered with events. Each is numbered, and
+ * this process keeps the last ones, so a socket that reconnects hears what it
+ * missed, as it does of events (`ChangeNotices.since`); one that reconnects to
+ * another process, or after more than are kept, reads again what it shows. A
+ * deployment with several gateways would carry them between gateways.
  */
 export interface ChangeNotice {
   /** The capability's resource (`task`, `project`, `inbox`, …). */
@@ -123,13 +124,42 @@ export function filesChangedByEvent(event: { type: string; payload?: unknown }):
   }
 }
 
+/** A notice as published: numbered, so a page that lost its socket asks for what came after the last it heard. */
+export type NumberedNotice = ChangeNotice & { seq: number };
+
+/**
+ * The notices published in this process, the last `capacity` of them kept so a
+ * page that lost its socket hears what it missed when it reconnects (wiki
+ * features/live-updates § Catching up). `epoch` names this process's sequence:
+ * a cursor from another process (a restart, a deploy) cannot be resumed, nor one
+ * older than what is kept — the page then reads again what it shows.
+ */
 export class ChangeNotices {
-  private listeners = new Set<(notice: ChangeNotice) => unknown>();
-  on(listener: (notice: ChangeNotice) => unknown): () => void {
+  readonly epoch = randomUUID().slice(0, 8);
+  private seq = 0;
+  private recent: NumberedNotice[] = [];
+  private listeners = new Set<(notice: NumberedNotice) => unknown>();
+  constructor(private capacity = 10_000) {}
+  on(listener: (notice: NumberedNotice) => unknown): () => void {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
   }
-  publish(notice: ChangeNotice): void {
+  /** The last notice's number. */
+  head(): number { return this.seq; }
+  /** The notices after `cursor` (`<epoch>:<seq>`), oldest first; undefined when it cannot be resumed here. */
+  since(cursor: string): NumberedNotice[] | undefined {
+    const [epoch, value] = cursor.split(':');
+    const after = Number(value);
+    if (epoch !== this.epoch || !Number.isSafeInteger(after) || after < 0 || after > this.seq) return undefined;
+    if (after === this.seq) return [];
+    const first = this.recent[0]?.seq ?? this.seq + 1;
+    if (after < first - 1) return undefined;
+    return this.recent.slice(after - first + 1);
+  }
+  publish(change: ChangeNotice): void {
+    const notice = { ...change, seq: ++this.seq };
+    this.recent.push(notice);
+    if (this.recent.length > this.capacity * 1.25) this.recent = this.recent.slice(-this.capacity);
     for (const listener of this.listeners) {
       try {
         const result = listener(notice);

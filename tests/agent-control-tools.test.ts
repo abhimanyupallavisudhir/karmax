@@ -121,7 +121,7 @@ describe('control bridge (codex exec / ACP transport)', () => {
     await client.connect(new StdioClientTransport({ command: spec.command, args: spec.args, env: { ...spec.env } }));
     try {
       const confirmed: any = await client.callTool({ name: 'confirm_decision', arguments: { action: 'revise', text: 'add tests' } });
-      expect(confirmed.content[0].text).toBe('confirm decision recorded: revise');
+      expect(confirmed.content[0].text).toMatch(/^confirm decision recorded: revise\. Your reply is/);
       // The whole point: the handler ran INSIDE this activity and mutated its result.
       expect(recorded.confirm).toEqual({ action: 'revise', text: 'add tests' });
 
@@ -351,7 +351,7 @@ describe('control bridge rejects a second agent on the same host', () => {
     try {
       expect((await client.listTools()).tools.map((t) => t.name)).toEqual(expect.arrayContaining(CONTROL_NAMES));
       const ok: any = await client.callTool({ name: 'confirm_decision', arguments: { action: 'confirm' } });
-      expect(ok.content[0].text).toBe('confirm decision recorded: confirm');
+      expect(ok.content[0].text).toMatch(/^confirm decision recorded: confirm\. Your reply is/);
       expect(recorded.confirm).toEqual({ action: 'confirm' });
     } finally {
       await client.close();
