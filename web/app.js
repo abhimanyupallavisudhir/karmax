@@ -16975,6 +16975,11 @@ function portableForkCommandFor(session, cwd) {
     'cd "$tavya_cwd"',
     `CLAUDE_CONFIG_DIR="$HOME/.claude" claude --resume ${JSON.stringify(sessionId)} --fork-session`,
   ].join('\n');
+  if (session.provider === 'opencode') return [
+    `opencode import "${source}"`,
+    `cd ${shellQuote(cwd)}`,
+    `opencode --session ${shellQuote(sessionId)} --fork`,
+  ].join('\n');
   return '';
 }
 
@@ -17015,9 +17020,9 @@ function localConversationHandoff(v, cwd, portable = false, preparedSessions = S
     .map(([role, session]) => `<p class="task-sub" role="alert">${esc(role)} conversation export: ${esc(session.exportError)}</p>`).join('');
   const transcripts = new Map(taskTranscripts(v).map((transcript) => [transcript.role, transcript.label || transcript.role]));
   const sessions = Object.entries(preparedSessions || {})
-    .filter(([, session]) => session?.id && session?.downloadable && ['codex', 'claude'].includes(session.provider))
+    .filter(([, session]) => session?.id && session?.downloadable && ['codex', 'claude', 'opencode'].includes(session.provider))
     .map(([role, session]) => {
-      const installDownloaded = portable || !session.home || session.generated || session.provider === 'codex';
+      const installDownloaded = portable || !session.home || session.generated || session.provider !== 'claude';
       return { role, session, installDownloaded, command: installDownloaded
         ? portableForkCommandFor(session, cwd)
         : forkCommandFor({ ...session, id: session.exportId || session.id }, cwd) };
@@ -17026,7 +17031,7 @@ function localConversationHandoff(v, cwd, portable = false, preparedSessions = S
   if (!sessions.length) return errors;
   const installsDownload = sessions.some((item) => item.installDownloaded);
   return `${errors}<div class="section-h" style="margin-top:18px">Fork an agent locally</div>
-    <p class="task-sub">Download a native JSONL, then fork it without changing the cloud conversation.${installsDownload ? ' Commands expect the browser download in <span class="mono">~/Downloads</span>; replace that path if you saved it elsewhere.' : ''}</p>
+    <p class="task-sub">Download its native history, then fork it without changing the cloud conversation.${installsDownload ? ' Commands expect the browser download in <span class="mono">~/Downloads</span>; replace that path if you saved it elsewhere.' : ''}</p>
     <div class="local-agent-forks">${sessions.map(({ role, session, command }) => {
       const label = transcripts.get(role) || role;
       const href = session.downloadUrl || `/api/tasks/${encodeURIComponent(v.taskId)}/conversation.jsonl?role=${encodeURIComponent(role)}`;
