@@ -91,6 +91,8 @@ const ICON = {
   form: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/><path d="M8 13h1"/><path d="M12 13h4"/><path d="M8 17h1"/><path d="M12 17h4"/></svg>',
   more: '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg>',
   send: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>',
+  // A bookmarked message: outline to bookmark it, filled once it is (CSS).
+  bookmark: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21l-7-4.5L5 21V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>',
   copy: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
   edit: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/></svg>',
   attach: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.4 11.6-8.9 8.9a6 6 0 0 1-8.5-8.5l9.4-9.4a4 4 0 0 1 5.7 5.7l-9.5 9.5a2 2 0 0 1-2.8-2.8l8.8-8.8"/></svg>',
@@ -12054,7 +12056,8 @@ async function fetchTaskView(taskId, previous) {
   return adoptConversation(view, previous) ?? adoptConversation(await api(taskViewUrl(taskId)), null);
 }
 // Earlier messages of the open conversation: a page of them, or `all`.
-async function loadEarlierMessages(role, { all = false } = {}) {
+// `through`: read back at least to that message index (a bookmark being shown).
+async function loadEarlierMessages(role, { all = false, through } = {}) {
   const v = S.view;
   const held = v?.conversationWindow?.roles?.[role];
   if (!held?.from) return;
@@ -12062,7 +12065,7 @@ async function loadEarlierMessages(role, { all = false } = {}) {
   const pending = loadEarlierMessages.pending ||= new Map();
   if (pending.has(key)) return pending.get(key);
   const promise = (async () => {
-    const limit = all ? held.from : EARLIER_MESSAGES_PAGE;
+    const limit = all ? held.from : through != null ? Math.max(EARLIER_MESSAGES_PAGE, held.from - through + 3) : EARLIER_MESSAGES_PAGE;
     const page = await api(`/api/tasks/${encodeURIComponent(v.taskId)}/transcript?role=${encodeURIComponent(role)}&before=${held.from}&limit=${Math.min(limit, 1000)}`);
     const now = S.view;
     if (now?.taskId !== v.taskId || now.conversationWindow?.roles?.[role]?.from !== held.from) return;
@@ -12072,8 +12075,8 @@ async function loadEarlierMessages(role, { all = false } = {}) {
     S.view = { ...now, messages, ...(transcripts ? { transcripts } : {}),
       conversationWindow: { ...now.conversationWindow, roles: { ...now.conversationWindow.roles, [role]: { ...held, from: page.from } } } };
     renderTaskPage();
-    // A page of up to 1000 at a time: `all` goes on until none is left.
-    if (all && page.from > 0) await loadEarlierMessages(role, { all });
+    // A page of up to 1000 at a time: `all` goes on until none is left, `through` until it is read.
+    if (page.from > 0 && (all || (through != null && page.from > through))) await loadEarlierMessages(role, { all, through });
   })().catch((error) => toast(error.message, true)).finally(() => pending.delete(key));
   pending.set(key, promise);
   if (S.selected === v.taskId) scheduleTaskPageRender(); // shows it loading
@@ -12996,6 +12999,7 @@ function renderTaskPage() {
       </div>
     </div>`);
   syncDocumentTitle();
+  fitTaskBar(main.querySelector('.tp-bar'));
   $('#tp-back').addEventListener('click', plainClick(closeTask));
   // The tabs are real links (Ctrl/⌘-click or middle-click opens the pinned tab in
   // a new browser tab); a plain click switches in place without a refetch.
@@ -13023,6 +13027,7 @@ function renderTaskPage() {
     wireExplainMessages(v);
     wireConversationSearch();
     wireEarlierMessages(document.getElementById('ck-thread'));
+    wireBookmarks(main, document.getElementById('ck-thread'));
   } else if (tab === 'parameters') {
     wireParams(v);
     paintParticipantStates(v);
@@ -13059,6 +13064,7 @@ function renderTaskPage() {
   wireChromeTuck(scroller, `${v.taskId}/${tab}/${thread?.dataset.role || ''}`);
   const overlayOpen = $('#overlay-root')?.childElementCount > 0 || $('#modal-root')?.childElementCount > 0;
   if (scroller && shouldFocusTaskBody(main, document.activeElement, overlayOpen)) scroller.focus({ preventScroll: true });
+  if (thread) revealMessageFromAddress(v);
 }
 
 // On a phone, scrolling down the page tucks its top away — the app bar, the
@@ -13687,7 +13693,7 @@ const ARTIFACT_TEXT_PREVIEW_BYTES = 10 * 1024 * 1024;
 // and seeks), never through a popup the browser could block after an await.
 // The URL is served under a `sandbox` policy, so an HTML page in the frame
 // runs with an opaque origin, as it would in its own tab.
-async function showArtifactViewer({ name, url, view, text, images, refresh, gallery, links: places, writer }) {
+async function showArtifactViewer({ name, url, view, text, images, refresh, gallery, links: places, writer, tex }) {
   const previousFocus = document.activeElement;
   const dialog = document.createElement('dialog');
   dialog.setAttribute('aria-labelledby', 'artifact-reader-title');
@@ -13698,7 +13704,7 @@ async function showArtifactViewer({ name, url, view, text, images, refresh, gall
   const content = dialog.querySelector('.artifact-reader-content');
   const links = () => dialog.querySelectorAll('[data-download], [data-new-tab]');
   let media = null, current = null, refreshedAt = 0, closed = false;
-  const point = (href) => links().forEach((link) => { link.href = link.hasAttribute('data-download') ? downloadHref(href) : href; });
+  const point = (href) => href && links().forEach((link) => { link.href = link.hasAttribute('data-download') ? downloadHref(href) : href; });
   const stopMedia = () => { if (media) { media.removeAttribute('src'); media.load?.(); } media = null; };
   // Show one file in the open card (the first, or the next one stepped to).
   const mount = (item) => {
@@ -13706,10 +13712,12 @@ async function showArtifactViewer({ name, url, view, text, images, refresh, gall
     current = item;
     dialog.className = `modal-card artifact-reader artifact-${item.view || 'file'}${gallery ? ' artifact-gallery' : ''}`;
     dialog.querySelector('#artifact-reader-title').textContent = item.name;
-    dialog.querySelector('.artifact-reader-tools').innerHTML = `${item.links || ''}${item.view === 'markdown' ? texToggleHtml() : ''}${item.view === 'pdf' || item.view === 'page'
+    dialog.querySelector('.artifact-reader-tools').innerHTML = `${item.links || ''}${item.view === 'markdown' && item.tex !== false ? texToggleHtml() : ''}${item.view === 'pdf' || item.view === 'page'
       ? '<a class="btn sm" data-new-tab target="_blank" rel="noopener" title="Open in a new tab">↗</a>' : ''}`;
     point(item.url);
     dialog.querySelector('[data-download]').download = item.name;
+    // A bookmarked message has no file to download.
+    dialog.querySelector('[data-download]').hidden = !item.url;
     content.className = 'artifact-reader-content';
     content.innerHTML = '';
     if (!item.view) {
@@ -13770,7 +13778,7 @@ async function showArtifactViewer({ name, url, view, text, images, refresh, gall
       mount(item);
     } catch (error) { toast(error.message, true); }
   };
-  mount({ name, url, view, text, images, refresh, links: places, writer });
+  mount({ name, url, view, text, images, refresh, links: places, writer, tex });
   dialog.querySelectorAll('[data-step]').forEach((button) => button.addEventListener('click', () => step(Number(button.dataset.step))));
   dialog.querySelector('[data-close]').addEventListener('click', () => dialog.close());
   // A link to somewhere else in the console (a gallery file's task, its place in Files) leaves the viewer.
@@ -14983,7 +14991,9 @@ function inheritedConversationHtml(v, t, opened) {
   return segments.map((segment) => {
     const prefix = `fork:${segment.taskId}:`;
     // Drawn as that task's: its speakers, its files; nothing in it acts.
-    const source = { taskId: segment.taskId, messages: segment.messages, ...(segment.shared ? { participants: segment.participants || [] } : {}) };
+    const source = { taskId: segment.taskId, messages: segment.messages, ...(segment.shared ? { participants: segment.participants || [] } : {}),
+      // Its own bookmarks, shown read-only: they are that task's (wiki features/bookmarks).
+      inheritedBookmarks: { ids: segment.bookmarks || [], num: segment.num } };
     const entries = conversationEntries({ role: segment.role, messages: segment.messages, shared: !!segment.shared }, segment.events, segment)
       .map((entry) => ({ ...entry, inherited: true }));
     const row = (entry) => renderConversationEntry(entry, source)
@@ -15005,7 +15015,7 @@ function pendingMessagesHtml(v, t, entries, canUnsend) {
   const tip = ended ? 'Not sent: the task ended before its agent could take it.' : 'Not sent yet. The agent gets it as soon as it can take messages.';
   const said = new Set(entries.filter((entry) => entry.type === 'message').map((entry) => entry.message.id));
   return (v.pendingMessages || []).filter((p) => p.role === t.role && !said.has(p.message.id)).map((p) => {
-    const html = renderConversationEntry({ type: 'message', message: p.message }, v);
+    const html = renderConversationEntry({ type: 'message', message: p.message, pending: true }, v);
     const mark = `<button type="button" class="info-dot pending-mark" title="${esc(tip)}" aria-label="${esc(tip)}">${ICON.clock}</button>`;
     const unsend = p.mine && canUnsend ? `<button type="button" class="btn sm ghost unsend-pending" data-pending-id="${esc(p.message.id)}" title="Take it back to edit">Unsend</button>` : '';
     return html.replace('<div class="msg ', `<div data-pending="${esc(p.message.id)}" class="msg pending `)
@@ -15148,6 +15158,23 @@ function taskBar(v, tab) {
   </div>`;
 }
 
+// The toolbar keeps one row: when its tools would wrap (a narrow column, a
+// waiting task's state, bookmarks), they show as icons, each naming itself in
+// its tooltip, as on a phone. Fitted again only when its width changes.
+function fitTaskBar(bar) {
+  if (!bar) return;
+  const fit = () => {
+    bar.classList.remove('tools-compact');
+    const first = bar.firstElementChild, last = bar.lastElementChild;
+    if (first && last && last.offsetTop > first.offsetTop + 4) bar.classList.add('tools-compact');
+  };
+  fit();
+  if (bar.fitObserved || typeof ResizeObserver !== 'function') return;
+  bar.fitObserved = true;
+  let width = bar.clientWidth;
+  new ResizeObserver(() => { if (bar.clientWidth !== width) { width = bar.clientWidth; fit(); } }).observe(bar);
+}
+
 // The conversation's part of the toolbar.
 // A task's own Files and Wiki (its world, live or as last saved), beside Work locally.
 function taskPlacesLinks(v) {
@@ -15158,6 +15185,211 @@ function taskPlacesLinks(v) {
   const view = `task:${record?.num ?? v.taskId}`;
   return `<a class="btn tool" id="task-files" data-spa href="${esc(filesRoute(pid, '', view))}" data-tool="Files" title="This task’s files" aria-label="Files">${ICON.files}<span class="tool-label">Files</span></a>
       <a class="btn tool" id="task-wiki" data-spa href="${esc(wikiRoute(pid, view))}" data-tool="Wiki" title="This task’s wiki" aria-label="Wiki">${ICON.wiki}<span class="tool-label">Wiki</span></a>`;
+}
+
+// ── bookmarks (wiki features/bookmarks) ──
+// Any message can be bookmarked: a shared pin, seen by everyone who reads the
+// task and listed under Artifacts in Files. The toggle sits with the message's
+// copy button (on hover; on a phone, a tap on the message shows them); a
+// bookmarked message keeps it showing, filled. The conversation's toolbar steps
+// through them (↑ n / N ↓, b / B), reading earlier messages when one is not
+// loaded yet. `#message-<id>` (`#message-<role>/<id>` for another agent's
+// transcript) opens a task on that message.
+function messageHash(role, messageId) {
+  return `#message-${role && role !== 'do' ? `${encodeURIComponent(role)}/` : ''}${encodeURIComponent(messageId)}`;
+}
+function parseMessageHash(hash) {
+  const match = /^#message-(?:([A-Za-z0-9_.:-]{1,64})\/)?(.+)$/.exec(hash || '');
+  if (!match) return null;
+  try { return { role: match[1] || 'do', messageId: decodeURIComponent(match[2]) }; } catch { return null; }
+}
+// A conversation's bookmarks in the order it draws them (as the server sorts them).
+function conversationBookmarks(v, role) {
+  return (v?.bookmarks || []).filter((b) => b.role === role)
+    .sort((a, b) => (a.at - b.at) || ((a.index ?? Infinity) - (b.index ?? Infinity)) || a.messageId.localeCompare(b.messageId));
+}
+function bookmarkOf(v, role, messageId) {
+  return (v?.bookmarks || []).find((b) => b.role === role && b.messageId === messageId);
+}
+// The message a conversation row is: its own, or the one an agent's answer drawn from its steps stands for.
+function entryMessageId(entry) {
+  if (entry.type === 'message') return entry.message?.id;
+  return entry.type === 'activity' && entry.activity?.kind === 'message' ? entry.messageId : undefined;
+}
+const BOOKMARK_TIP = 'Bookmark: pins it for everyone on this task, and lists it under Artifacts in Files';
+// What a row shows of its bookmark: the toggle (or, in a fork's inherited
+// part, its source's mark, read-only), a class and the attributes it is found by.
+function bookmarkMark(entry, v) {
+  const none = { html: '', cls: '', attrs: '' };
+  const id = entryMessageId(entry);
+  if (!id || entry.pending) return none;
+  if (entry.inherited) {
+    const source = v.inheritedBookmarks;
+    if (!source?.ids?.includes(id)) return none;
+    const where = source.num != null ? ` in #${source.num}` : '';
+    return { html: `<span class="msg-bookmark on" role="img" title="Bookmarked${esc(where)}" aria-label="Bookmarked${esc(where)}">${ICON.bookmark}</span>`, cls: ' bookmarked', attrs: '' };
+  }
+  const role = entry.conversationRole || 'do';
+  const mark = bookmarkOf(v, role, id);
+  const attrs = ` data-message-id="${esc(id)}"`;
+  if (!v.mayBookmark) return mark
+    ? { html: `<span class="msg-bookmark on" role="img" title="${esc(bookmarkedBy(mark))}" aria-label="Bookmarked">${ICON.bookmark}</span>`, cls: ' bookmarked', attrs }
+    : { ...none, attrs };
+  const tip = mark ? `${bookmarkedBy(mark)} · click to remove` : BOOKMARK_TIP;
+  return { html: `<button type="button" class="msg-bookmark${mark ? ' on' : ''}" data-bookmark="${esc(id)}" data-bookmark-role="${esc(role)}" aria-pressed="${mark ? 'true' : 'false'}" title="${esc(tip)}" aria-label="${mark ? 'Remove bookmark' : 'Bookmark'}">${ICON.bookmark}</button>`,
+    cls: mark ? ' bookmarked' : '', attrs };
+}
+function bookmarkedBy(mark) {
+  return mark.mine ? 'Bookmarked by you' : mark.createdByLabel ? `Bookmarked by ${mark.createdByLabel}` : 'Bookmarked';
+}
+
+// One click toggles it: the row shows it at once, the server's answer settles it.
+async function toggleBookmark(button) {
+  const v = S.view;
+  const thread = button.closest('#ck-thread');
+  if (!v || !thread || thread.dataset.taskId !== v.taskId || button.disabled) return;
+  const role = button.dataset.bookmarkRole || 'do', messageId = button.dataset.bookmark;
+  const marked = !!bookmarkOf(v, role, messageId);
+  const row = button.closest('.msg');
+  const show = (on) => { button.classList.toggle('on', on); button.setAttribute('aria-pressed', String(on)); row?.classList.toggle('bookmarked', on); };
+  show(!marked);
+  button.disabled = true;
+  const path = `/api/tasks/${encodeURIComponent(v.taskId)}/bookmarks`;
+  try {
+    const answer = marked
+      ? await api(`${path}/${encodeURIComponent(messageId)}${role === 'do' ? '' : `?role=${encodeURIComponent(role)}`}`, { method: 'DELETE' })
+      : await api(path, { method: 'POST', body: JSON.stringify({ messageId, role }) });
+    const now = S.view;
+    if (now?.taskId === v.taskId) {
+      const others = (now.bookmarks || []).filter((b) => !(b.role === role && b.messageId === messageId));
+      S.view = { ...now, bookmarks: marked ? others : [...others, answer] };
+    }
+    forgetArtifactGalleries();
+  } catch (error) {
+    show(marked);
+    toast(plainError(error.message), true);
+  } finally {
+    button.disabled = false;
+    if (S.selected === v.taskId) scheduleTaskPageRender();
+  }
+}
+// Files shows bookmarks among its artifacts: read them again next time.
+function forgetArtifactGalleries() {
+  filesState().artifacts.clear();
+}
+
+// The toolbar's ↑ n / N ↓, when the conversation has any.
+function bookmarkNavHtml(v, t) {
+  const list = conversationBookmarks(v, t.role);
+  if (!list.length) return '';
+  const cursor = S.bookmarkCursor;
+  const at = cursor?.taskId === v.taskId && cursor.role === t.role ? list.findIndex((b) => b.messageId === cursor.messageId) : -1;
+  const count = at >= 0 ? `${at + 1} / ${list.length}` : String(list.length);
+  return `<span class="ck-bookmark-nav" role="group" aria-label="Bookmarks">
+      <button type="button" class="btn tool icon ck-bookmark-prev" data-bookmark-step="-1" data-shortcut="task.bookmark.prev" title="Previous bookmark (B)" aria-label="Previous bookmark">${ICON.chevron}</button>
+      <span class="ck-bookmark-count" title="${esc(`${list.length} bookmarked message${list.length === 1 ? '' : 's'}`)}">${ICON.bookmark}<span>${esc(count)}</span></span>
+      <button type="button" class="btn tool icon ck-bookmark-next" data-bookmark-step="1" data-shortcut="task.bookmark.next" title="Next bookmark (b)" aria-label="Next bookmark">${ICON.chevron}</button>
+    </span>`;
+}
+// The row drawn for a message of this task's own conversation (not a fork's inherited part).
+function messageRow(thread, messageId) {
+  return [...thread.querySelectorAll('[data-message-id]')].find((row) => row.dataset.messageId === messageId) || null;
+}
+// Where a row is, from the top of the thread; one in a closed fold is where the fold is.
+function messageRowTop(thread, row) {
+  const shown = row.closest('details:not([open])') || row;
+  return shown.getBoundingClientRect().top - thread.getBoundingClientRect().top;
+}
+// The previous or next bookmark from the one last stepped to while it is in
+// view, else from where the reader is; round at the ends. Not loaded yet (above
+// what the page read) counts as above.
+async function stepBookmark(delta) {
+  const v = S.view;
+  const thread = document.getElementById('ck-thread');
+  if (!v || !thread || thread.dataset.taskId !== v.taskId) return;
+  const role = thread.dataset.role;
+  const list = conversationBookmarks(v, role);
+  if (!list.length) return;
+  const top = (b) => { const row = messageRow(thread, b.messageId); return row ? messageRowTop(thread, row) : -Infinity; };
+  const cursor = S.bookmarkCursor;
+  let at = cursor?.taskId === v.taskId && cursor.role === role ? list.findIndex((b) => b.messageId === cursor.messageId) : -1;
+  if (at >= 0) {
+    const y = top(list[at]);
+    if (!(y > -thread.clientHeight / 2 && y < thread.clientHeight)) at = -1;
+  }
+  if (at >= 0) at = (at + delta + list.length) % list.length;
+  else if (delta > 0) { at = list.findIndex((b) => top(b) > 8); if (at < 0) at = 0; }
+  else { at = list.findLastIndex((b) => top(b) < -8); if (at < 0) at = list.length - 1; }
+  await revealMessage(role, list[at].messageId);
+}
+// Bring a message of the open conversation into view, highlighted: read the
+// earlier messages up to it if the page has not, and open the fold it is in.
+// Says so when it cannot: never skips silently.
+async function revealMessage(role, messageId) {
+  const v = S.view;
+  if (!v) return false;
+  const taskId = v.taskId;
+  if (S.taskTab !== 'checkin') { setTaskTab('checkin'); await new Promise((resolve) => setTimeout(resolve, 0)); }
+  let thread = document.getElementById('ck-thread');
+  if (thread && thread.dataset.role !== role && taskTranscripts(S.view).some((t) => t.role === role)) {
+    selectCheckinPane(S.view, role);
+    renderTaskPage();
+    thread = document.getElementById('ck-thread');
+  }
+  if (!thread || thread.dataset.taskId !== taskId || thread.dataset.role !== role) return false;
+  S.bookmarkCursor = { taskId, role, messageId };
+  const index = bookmarkOf(S.view, role, messageId)?.index;
+  let row = messageRow(thread, messageId);
+  for (let pages = 0; !row && pages < 50; pages++) {
+    const from = S.view?.conversationWindow?.roles?.[role]?.from;
+    if (!from || S.selected !== taskId) break;
+    await loadEarlierMessages(role, index != null ? { through: index } : { all: true });
+    if (S.view?.conversationWindow?.roles?.[role]?.from === from) break; // it failed: said by its toast
+    thread = document.getElementById('ck-thread');
+    row = thread && messageRow(thread, messageId);
+  }
+  if (!row) {
+    if (S.selected === taskId) toast('That message is not in this conversation any more.', true);
+    return false;
+  }
+  for (let d = row.closest('details'); d; d = d.parentElement?.closest('details')) d.open = true;
+  thread.scrollTop += row.getBoundingClientRect().top - thread.getBoundingClientRect().top - 16;
+  for (const old of thread.querySelectorAll('.msg.msg-target')) old.classList.remove('msg-target');
+  row.classList.add('msg-target');
+  setTimeout(() => row.classList.remove('msg-target'), 2400);
+  scheduleTaskPageRender();
+  return true;
+}
+// Opening a task at `#message-…` shows that message, once its history is read.
+function revealMessageFromAddress(v) {
+  const target = parseMessageHash(location.hash);
+  if (!target || S.taskTab !== 'checkin' || S.taskHistoryLoading) return;
+  // Once per opening of the task at that address.
+  const key = `${S.taskOpenEpoch}:${v.taskId}${location.hash}`;
+  if (S.revealedAddress === key) return;
+  S.revealedAddress = key;
+  setTimeout(() => revealMessage(target.role, target.messageId), 0);
+}
+function wireBookmarks(main, thread) {
+  main.querySelectorAll('[data-bookmark-step]:not([data-wired])').forEach((button) => {
+    button.dataset.wired = '1';
+    button.addEventListener('click', () => stepBookmark(Number(button.dataset.bookmarkStep)));
+  });
+  if (!thread || thread.bookmarksWired) return;
+  thread.bookmarksWired = true;
+  thread.addEventListener('click', (event) => {
+    const toggle = event.target.closest?.('.msg-bookmark[data-bookmark]');
+    if (toggle) { event.preventDefault(); event.stopPropagation(); toggleBookmark(toggle); return; }
+    // Without hover (a phone), a tap on a message shows its tools, as pointing at it does.
+    if (!window.matchMedia?.('(hover: none)').matches) return;
+    if (event.target.closest?.('a, button, input, textarea, select, summary, label, form')) return;
+    if (String(window.getSelection?.() || '')) return;
+    const message = event.target.closest?.('.msg');
+    if (!message) return;
+    const shown = message.classList.contains('tools-shown');
+    thread.querySelectorAll('.msg.tools-shown').forEach((row) => row.classList.remove('tools-shown'));
+    message.classList.toggle('tools-shown', !shown);
+  });
 }
 
 function conversationBar(v, t) {
@@ -15180,6 +15412,7 @@ function conversationBar(v, t) {
       : presence.tone === 'idle' || presence.tone === 'done' ? '' : `<span class="conversation-presence ${presence.tone}" title="${esc(presence.label)}"><span class="presence-dot"></span><span class="presence-label">${esc(presence.label)}</span></span>`}
     <span class="tp-bar-fill"></span>
     <div class="ck-tools">
+      ${bookmarkNavHtml(v, t)}
       <button class="btn tool" id="find-in-conversation" data-tool="Find" data-shortcut="task.find" title="Find in conversation (${esc(fmtKeys('meta+f'))})" aria-label="Find" aria-pressed="${conversationSearchOpen(v, t)}">${ICON.find}<span class="tool-label">Find</span></button>
       <button class="btn tool" id="share-task-conversation" data-tool="Share" data-role="${esc(t.role)}" title="Share this conversation" aria-label="Share">${ICON.share}<span class="tool-label">Share</span></button>
       <button class="btn tool" id="fork-task-agent" data-tool="Fork" data-role="${esc(t.role)}" title="Create a new task from this agent’s conversation" aria-label="Fork">${ICON.fork}<span class="tool-label">Fork</span></button>
@@ -15339,7 +15572,11 @@ function conversationEntries(t, events = S.taskEvents, steps = S.taskSteps) {
   let carriedTs = 0;
   // The provider item a transcript reply stands for is the turn's final answer
   // (what the agent said when its turn ended), not narration on the way.
-  const answer = (entry) => { if (entry) entry.answer = true; return false; };
+  // It stands for that transcript message, by id: what a bookmark names (wiki features/bookmarks).
+  const answer = (entry, message) => {
+    if (entry) { entry.answer = true; if (message) entry.messageId ??= message.id; }
+    return false;
+  };
   const inTranscript = new Set(); // provider items shown as their transcript copy
   const messages = (t.messages || [])
     .filter((message) => {
@@ -15355,20 +15592,21 @@ function conversationEntries(t, events = S.taskEvents, steps = S.taskSteps) {
             for (const part of [...parts, ref]) inTranscript.add(part);
             return true;
           }
-          for (const part of parts) answer(activities.get(part));
-          return answer(activities.get(ref));
+          // The message is marked where it starts: its first part.
+          for (const part of parts) answer(activities.get(part), part === parts[0] ? message : undefined);
+          return answer(activities.get(ref), parts.length ? undefined : message);
         }
         // A provider may replace the final item id while completing a streamed
         // message. Keep the identity check primary, then fall back only inside
         // that same turn/attempt so a genuinely repeated reply in another turn
         // remains visible.
         const group = `${source.turnId}/${source.attempt}/${conversationTextKey(message.text)}`;
-        return !providerGroupTexts.has(group) || answer(lastProviderMessage.get(group));
+        return !providerGroupTexts.has(group) || answer(lastProviderMessage.get(group), message);
       }
       // Replay/back-compat for messages recorded before sourceActivity existed.
       if (!providerTexts.has(conversationTextKey(message.text))) return true;
       for (const entry of visibleActivities) {
-        if (entry.activity.kind === 'message' && conversationTextKey(entry.activity.title) === conversationTextKey(message.text)) answer(entry);
+        if (entry.activity.kind === 'message' && conversationTextKey(entry.activity.title) === conversationTextKey(message.text)) answer(entry, message);
       }
       return false;
     })
@@ -16210,7 +16448,8 @@ function renderConversationEntry(entry, v = S.view) {
     const platform = m.role === 'user' && messageOrigin(m) === 'platform' ? ' platform' : '';
     // A form's answer goes back to the agent that asked (in a shared conversation).
     const asker = shared && m.role === 'agent' && entry.formLive ? ` data-form-author="agent:${esc(m.author || 'do')}"` : '';
-    return `<div class="msg ${m.role}${otherAgent}${platform}"${asker}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) : ''}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
+    const mark = bookmarkMark(entry, v);
+    return `<div class="msg ${m.role}${otherAgent}${platform}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) : ''}${mark.html}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
   }
   if (entry.type === 'explanation') {
     const e = entry.explanation;
@@ -16220,7 +16459,8 @@ function renderConversationEntry(entry, v = S.view) {
   const speaker = entry.speaker ? participantLabelOf(entry.speaker, v) : 'Agent';
   if (a.kind === 'message') {
     const asker = sharedConversation(v) && entry.formLive ? ` data-form-author="agent:${esc(entry.speaker || 'do')}"` : '';
-    return `<div class="msg agent${entry.speaker && entry.speaker !== 'do' ? ' other-agent' : ''}"${asker}><div class="msg-meta"><span class="role">${esc(speaker)}</span>${conversationTimeHtml(entry.ts)}<span class="msg-meta-gap"></span>${messageCopyButton(a.title)}</div><div class="msg-text${md}">${renderAgentMessageBody(a.title, v, math, formContext(entry))}</div>${explainMessageAffordance(entry, v)}</div>`;
+    const mark = bookmarkMark(entry, v);
+    return `<div class="msg agent${entry.speaker && entry.speaker !== 'do' ? ' other-agent' : ''}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(speaker)}</span>${conversationTimeHtml(entry.ts)}<span class="msg-meta-gap"></span>${mark.html}${messageCopyButton(a.title)}</div><div class="msg-text${md}">${renderAgentMessageBody(a.title, v, math, formContext(entry))}</div>${explainMessageAffordance(entry, v)}</div>`;
   }
   const icons = { reasoning: '◇', command: '›_', file: '±', tool: '⚙', search: '⌕', subagent: '⑂', status: '·', turn: '●', error: '!' };
   const detail = a.detail
@@ -22986,7 +23226,7 @@ const ARTIFACT_GALLERY_FIRST = 24;
 
 function artifactGalleryShellHtml() {
   return `<section class="files-artifacts" id="files-artifacts" aria-labelledby="files-artifacts-title" hidden>
-    <h2 class="files-artifacts-title" id="files-artifacts-title">Artifacts ${policyTip('Files tasks attached for review: what running tasks attach now, and the latest of what finished ones left.')}</h2>
+    <h2 class="files-artifacts-title" id="files-artifacts-title">Artifacts ${policyTip('Files tasks attached for review (what running tasks attach now, and the latest of what finished ones left), and messages people bookmarked.')}</h2>
     <div class="review-gallery files-gallery" id="files-gallery" role="list"></div>
   </section>`;
 }
@@ -23036,6 +23276,7 @@ async function loadArtifactGallery(scope) {
 }
 
 function artifactGalleryTile(item, i, across) {
+  if (item.kind === 'message') return artifactMessageTile(item, i, across);
   const kind = reviewTileKind(item.name);
   const media = kind === 'image' || kind === 'video' ? `<span class="review-tile-media" data-thumb="${kind}" aria-hidden="true">${kind === 'video' ? '<span class="review-tile-play">▶</span>' : ''}</span>`
     : `<span class="review-tile-media review-tile-file" aria-hidden="true">${esc(kind.slice(0, 4).toUpperCase())}</span>`;
@@ -23045,6 +23286,36 @@ function artifactGalleryTile(item, i, across) {
   return `<button type="button" class="review-tile gallery-tile" role="listitem" data-i="${i}" title="${esc(hint)}">
     ${media}<span class="review-tile-label">${esc(item.label || item.name)}</span>
     <span class="gallery-tile-meta">${item.state === 'active' ? '<span class="gallery-tile-live" aria-label="Task still underway"></span>' : ''}${esc(where)}</span></button>`;
+}
+
+// A bookmarked message (wiki features/bookmarks): its first words, who said it
+// and when, and its task.
+function artifactMessageTile(item, i, across) {
+  const project = projectById(item.projectId);
+  const where = [across ? projectSlug(project) : '', item.num != null ? `#${item.num}` : ''].filter(Boolean).join(' ');
+  const when = conversationTime(item.written);
+  const said = `${item.authorLabel}${when ? ` · ${when}` : ''}`;
+  const hint = [said, item.num != null ? `#${item.num} ${item.title}` : item.title, item.createdByLabel ? `Bookmarked by ${item.createdByLabel}` : '',
+    item.state === 'active' ? 'Task still underway' : ''].filter(Boolean).join('\n');
+  return `<button type="button" class="review-tile gallery-tile gallery-message" role="listitem" data-i="${i}" title="${esc(hint)}">
+    <span class="review-tile-media gallery-message-text" aria-hidden="true"><span class="gallery-message-mark">${ICON.bookmark}</span>${esc(item.excerpt)}</span>
+    <span class="review-tile-label">${esc(said)}</span>
+    <span class="gallery-tile-meta">${item.state === 'active' ? '<span class="gallery-tile-live" aria-label="Task still underway"></span>' : ''}${esc(where)}</span></button>`;
+}
+// Where a bookmarked message is said: its task's readable address, at that message.
+function bookmarkedMessageHref(item) {
+  return `${taskAddress(projectBase(item.projectId), { id: item.taskId, num: item.num, attempt: item.attempt })}${messageHash(item.role, item.messageId)}`;
+}
+// The viewer shows a bookmarked message as it is drawn in its conversation:
+// its Markdown, with Open in conversation.
+async function galleryMessageItem(item) {
+  const one = await api(`/api/tasks/${encodeURIComponent(item.taskId)}/bookmarks/${encodeURIComponent(item.messageId)}${item.role === 'do' ? '' : `?role=${encodeURIComponent(item.role)}`}`);
+  const when = conversationTime(item.written);
+  const task = `<a class="btn sm" data-spa data-viewer-leave href="${esc(taskAddress(projectBase(item.projectId), { id: item.taskId, num: item.num, attempt: item.attempt }))}" title="${esc(item.title)}">#${esc(item.num ?? '')}</a>`;
+  const text = one.text ?? item.excerpt;
+  // The TeX button only where there is math, as in the conversation.
+  return { name: `${item.authorLabel}${when ? ` · ${when}` : ''}`, view: 'markdown', text, tex: hasMath(text),
+    links: `${task}<a class="btn sm" data-spa data-viewer-leave href="${esc(bookmarkedMessageHref(item))}">Open in conversation</a>` };
 }
 
 // What the viewer opens for a gallery file: its task's Review action (a signed
@@ -23101,6 +23372,7 @@ function loadArtifactThumbnails(grid, items) {
 async function openArtifactGallery(items, at) {
   const load = async (i) => {
     const item = items[i];
+    if (item.kind === 'message') return galleryMessageItem(item);
     const resolved = await resolveGalleryArtifact(item);
     return { ...(await artifactItem(resolved, () => resolveGalleryArtifact(item, { fresh: true }), galleryMarkdownImages(item))), links: artifactGalleryLinks(item) };
   };
@@ -33893,6 +34165,10 @@ function allCommands() {
   // ⌘F finds in the conversation; pressed again in its box, the browser's own find.
   add({ id: 'task.find', title: 'Find in conversation', keybinding: 'meta+f', group: 'Task', help: false,
     available: !!(S.selected && S.view && $('#find-in-conversation')) && document.activeElement?.id !== 'ck-find-input', run: () => openConversationSearch() });
+  // b / B step through the conversation's bookmarks (wiki features/bookmarks).
+  const bookmarked = !!(S.selected && S.view && $('#main .ck-bookmark-nav'));
+  add({ id: 'task.bookmark.next', title: 'Next bookmark', keybinding: 'b', group: 'Task', help: false, available: bookmarked, run: () => stepBookmark(1) });
+  add({ id: 'task.bookmark.prev', title: 'Previous bookmark', keybinding: 'B', group: 'Task', help: false, available: bookmarked, run: () => stepBookmark(-1) });
   add({ id: 'task.desktop', title: 'Open the desktop', keybinding: 'd', group: 'Task', help: false, available: !!(S.selected && S.view?.worldDesktop && $('#desktop-open')), run: () => openTaskDesktop() });
   add({ id: 'task.terminal', title: 'Terminal / conversation', keybinding: 't', group: 'Task', help: false, available: !!(S.selected && S.view && $('#tp-rail [data-open-terminal]:not(:disabled)')), run: () => toggleTaskTerminal() });
   // { / } also walk the settings rail's panes (project or organization settings).
@@ -34439,6 +34715,7 @@ function openHelp() {
       + row('1–9', 'Action buttons')
       + row('. 1–9', 'Find, Share, Fork, Work locally, Save as template, Full screen')
       + row(fmtKeys('meta+f'), 'Find in conversation')
+      + row('b / B', 'Next / previous bookmark')
       + row('[ / ]', 'Chat / Parameters')
       + row('{ / }', 'Previous / next attempt')
       + row('a n', 'New attempt')

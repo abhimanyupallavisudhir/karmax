@@ -142,12 +142,14 @@ import { withPullRequestStates } from '../integrations/github-pr.js';
 import { canMergeAll, mergeCapableUsers } from '../integrations/github-merge-rights.js';
 import { throughYouText, viaParent, type Via } from './sub-task-asks.js';
 import { TaskTodos, type TodoCaller, type TodoInput } from './task-todos.js';
+import { TaskBookmarks, type BookmarkCaller } from './task-bookmarks.js';
+import type { BookmarkView } from '../domain/bookmarks.js';
 import { OWN_AGENT, type TodoItemView, type TodoList } from '../domain/todos.js';
 import { taskRequests, type RawRequest } from './task-asks.js';
 import { askDismissalsKey, readAskDismissals, waitSignature, type RequestRecord, type AskDismissals, type AskDismissalState } from '../domain/task-asks.js';
 import type { TodoAskContext } from './task-todos.js';
 import type { TodoRoute } from '../domain/todos.js';
-import { taskPath } from '../domain/console-links.js';
+import { messageAnchor, taskPath } from '../domain/console-links.js';
 
 export { CapabilityError, NotFoundError, ValidationError } from './errors.js';
 
@@ -4474,6 +4476,73 @@ export class KarmaxApi {
     } catch { /* the tick stands; the agent reads it on its next turn */ }
   }
 
+  // ─── Bookmarks (wiki features/bookmarks) ────────────────────────────────────
+  // Shared pins on a task's messages: who may read the task reads them (on its
+  // view, and under Artifacts in Files), who may message it adds and removes
+  // them. Rows of the database, never workflow state, so they work whatever
+  // the task's stage and never wake an agent.
+
+  private bookmarkService?: TaskBookmarks;
+  private get bookmarks(): TaskBookmarks { return this.bookmarkService ??= new TaskBookmarks(this.deps.store); }
+
+  /** The caller as a bookmark records it (as the to-do list names it). */
+  private bookmarkCaller(caller: ScopedToken, taskId: string): BookmarkCaller {
+    const { actor, principal } = this.todoCaller(caller, taskId);
+    return { actor, principal };
+  }
+
+  /** Authorize first, against the task's project, so a task the caller cannot read is never told apart from none. */
+  private async bookmarkTask(token: string, taskId: string, write: boolean): Promise<{ task: TaskRecord; caller: BookmarkCaller }> {
+    const task = (await this.deps.store.getTask(taskId));
+    const record = (await this.require(token, write ? 'task:conversation:message' : 'task:read', { projectId: task?.projectId ?? '__missing__', taskId }));
+    if (!task) throw new NotFoundError(`no task ${taskId}`);
+    return { task, caller: this.bookmarkCaller(record, taskId) };
+  }
+
+  /** Each with where the console shows it (`path`: the task's address at that message). */
+  private async bookmarkPaths(taskId: string, bookmarks: BookmarkView[]): Promise<BookmarkView[]> {
+    const pointer = await this.deps.store.taskPointerAsync(taskId);
+    const project = pointer && await this.deps.store.getProject(pointer.projectId).catch(() => undefined);
+    if (!pointer || !project) return bookmarks;
+    const organization = project.organizationId ? await this.deps.store.getOrganization(project.organizationId).catch(() => undefined) : undefined;
+    const page = taskPath({ id: taskId, ...(pointer.num != null ? { num: pointer.num } : {}), ...(pointer.attempt ? { attempt: pointer.attempt } : {}) }, project, organization);
+    return bookmarks.map((bookmark) => ({ ...bookmark, path: `${page}${messageAnchor(bookmark.role, bookmark.messageId)}` }));
+  }
+
+  /** `GET /api/tasks/:id/bookmarks`: every bookmark, in conversation order (`?text=1` with each message in full). */
+  async listBookmarks(token: string, taskId: string, options: { text?: boolean } = {}): Promise<{ bookmarks: BookmarkView[] }> {
+    const { caller } = await this.bookmarkTask(token, taskId, false);
+    const view = await this.deps.store.taskSnapshotAsync(taskId);
+    return { bookmarks: await this.bookmarkPaths(taskId, await this.bookmarks.list(taskId, { caller, ...(view ? { view } : {}), ...(options.text ? { text: true } : {}) })) };
+  }
+
+  /** `GET /api/tasks/:id/bookmarks/:messageId`: one, with the message in full. */
+  async getBookmark(token: string, taskId: string, messageId: string, role = 'do'): Promise<BookmarkView> {
+    const { caller } = await this.bookmarkTask(token, taskId, false);
+    const view = await this.deps.store.taskSnapshotAsync(taskId);
+    return (await this.bookmarkPaths(taskId, [await this.bookmarks.get(taskId, role, messageId, { caller, ...(view ? { view } : {}) })]))[0]!;
+  }
+
+  /** `POST /api/tasks/:id/bookmarks` {messageId, role?}: bookmark a message (201; 200 if it already was). */
+  async addBookmark(token: string, taskId: string, input: { messageId?: unknown; role?: unknown }): Promise<{ bookmark: BookmarkView; created: boolean }> {
+    const { task, caller } = await this.bookmarkTask(token, taskId, true);
+    const view = await this.deps.store.taskSnapshotAsync(taskId);
+    const creator = task.createdBy?.kind === 'user' ? `user:${task.createdBy.userId}`
+      : task.createdBy?.kind === 'task-agent' ? `task:${task.createdBy.taskId}` : undefined;
+    // A person's message the workflow has not republished yet is in its events.
+    const posted = async (role: string, messageId: string) => (await this.deps.store.eventsOfType(taskId, 'conversation.message'))
+      .map((event) => event.payload as { role?: string; message?: Message })
+      .find((payload) => (payload.role ?? 'do') === role && payload.message?.id === messageId)?.message;
+    const added = await this.bookmarks.add({ id: task.id, projectId: task.projectId, ...(view ? { view } : {}), ...(creator ? { creator } : {}) }, caller, input, posted);
+    return { ...added, bookmark: (await this.bookmarkPaths(taskId, [added.bookmark]))[0]! };
+  }
+
+  /** `DELETE /api/tasks/:id/bookmarks/:messageId[?role=]`: remove it, whoever added it. */
+  async removeBookmark(token: string, taskId: string, messageId: string, role = 'do'): Promise<{ removed: boolean }> {
+    const { task, caller } = await this.bookmarkTask(token, taskId, true);
+    return { removed: await this.bookmarks.remove(task, caller, role, messageId) };
+  }
+
   /**
    * A follow-up trigger fired: say so to the task. Every firing goes through
    * the queue, durably, first: whether it reaches the agent now, waits, or
@@ -4986,10 +5055,15 @@ export class KarmaxApi {
       const todos = await (async () => task && this.todos.list(taskId, viewer ? this.todoCaller(viewer, taskId) : undefined, { ...view, subTaskSummaries },
         await this.todoAsks(token, viewer, task, view)))()
         .catch(() => undefined);
+      // Its bookmarks (wiki features/bookmarks), likewise kept current by every re-read.
+      const bookmarks = await this.bookmarks.list(taskId, { ...(viewer ? { caller: this.bookmarkCaller(viewer, taskId) } : {}), view }).catch(() => []);
+      const mayBookmark = !!task && (await this.deps.tokens.check(token, 'task:conversation:message', { projectId: task.projectId, taskId })).ok;
       return {
         ...view,
         ...(creator ? { creator } : {}),
         ...(todos && (todos.items.length || todos.reviewsForYou.length) ? { todos } : {}),
+        ...(bookmarks.length ? { bookmarks } : {}),
+        ...(mayBookmark ? { mayBookmark: true as const } : {}),
         ...(subTaskSummaries.length ? { subTaskSummaries } : {}),
         ...(forkSummaries.length ? { forkSummaries } : {}),
         ...(forkSourceSummaries.length ? { forkSourceSummaries } : {}),
@@ -7592,8 +7666,13 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
         ...(await this.deps.store.conversationEvents(source.id, CONVERSATION_EVENTS, until))
           .filter((event) => mine(event.payload as { role?: string }))].sort((a, b) => a.seq - b.seq);
       const { num, attempt, projectId } = await this.deps.store.taskPointerAsync(source.id) ?? { ...source, attempt: undefined };
+      // The source's own bookmarks among what the fork heard: shown there, read-only.
+      const kept = new Set(messages.map((message) => message.id));
+      const bookmarked = ((await this.deps.store.bookmarkedMessageIds([source.id])).get(source.id) ?? [])
+        .filter((mark) => mark.role === (shared ? 'do' : sourceRole) && kept.has(mark.messageId)).map((mark) => mark.messageId);
       out.unshift({ taskId: source.id, projectId, ...(num != null ? { num } : {}), ...(attempt ? { attempt } : {}), title: source.title, role: sourceRole, until,
-        ...(shared ? { shared, participants: view!.participants } : {}), messages, events, turns: window.turns });
+        ...(shared ? { shared, participants: view!.participants } : {}), messages, events, turns: window.turns,
+        ...(bookmarked.length ? { bookmarks: bookmarked } : {}) });
       child = source;
       childRole = sourceRole;
     }

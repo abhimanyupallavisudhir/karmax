@@ -98,7 +98,7 @@ import { validGitBranch } from '../util/git-ref.js';
 import { HOSTED_GIT_ROUTE, hostedRepositoryUrl, isHostedRepository, isValidHostedName, landsByPushOnTavya } from '../domain/hosted-repository.js';
 import { materializeGitCredential } from '../world/git-credential.js';
 type Repository = import('../domain/types.js').Repository;
-import { projectArtifactGallery, type GalleryArtifact } from '../platform/artifact-gallery.js';
+import { projectArtifactGallery, projectBookmarkGallery, type GalleryEntry } from '../platform/artifact-gallery.js';
 import { checkOfflinePins, OFFLINE_CHECK_MAX } from '../world/offline-files.js';
 import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, projectRepositoryCredential, splitPath, type FileNode, type FileView, type OpenedFile } from '../world/project-files.js';
 import { attemptKey, filesViewOpens, linkedTaskView, listTaskBranchViews, projectTaskByKey, taskBranchView, taskViewLabel } from '../platform/task-branch-views.js';
@@ -517,6 +517,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/tasks\/[^/]+\/follow-up-triggers(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:edit';
   // A task's to-do list (wiki features/task-todos): whoever may message it may change it.
   if (/^\/api\/tasks\/[^/]+\/todos(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:conversation:message';
+  // A task's bookmarks (wiki features/bookmarks): shared pins, changed by whoever may message it.
+  if (/^\/api\/tasks\/[^/]+\/bookmarks(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:conversation:message';
   // A series' keys: a run of the series may correct them, so the API decides who may write.
   if (/^\/api\/tasks\/[^/]+\/keys$/.test(p)) return 'task:read';
   if (/^\/api\/projects\/[^/]+\/(?:task-store|automations)(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:create';
@@ -6438,6 +6440,20 @@ export class Gateway {
           return this.json(res, 200, { ok: true });
         }
       }
+      const bookmarksMatch = p.match(/^\/api\/tasks\/([^/]+)\/bookmarks(?:\/([^/]+))?$/);
+      if (bookmarksMatch) {
+        const taskId = bookmarksMatch[1]!;
+        const messageId = bookmarksMatch[2] ? decodeURIComponent(bookmarksMatch[2]) : undefined;
+        const role = url.searchParams.get('role') || 'do';
+        if (!messageId && method === 'GET') return this.json(res, 200, await api.listBookmarks(token, taskId, { text: url.searchParams.get('text') === '1' }));
+        if (!messageId && method === 'POST') {
+          const added = await api.addBookmark(token, taskId, await this.body(req));
+          return this.json(res, added.created ? 201 : 200, added.bookmark);
+        }
+        if (messageId && method === 'GET') return this.json(res, 200, await api.getBookmark(token, taskId, messageId, role));
+        if (messageId && method === 'DELETE') return this.json(res, 200, await api.removeBookmark(token, taskId, messageId, role));
+        return this.json(res, 405, { error: 'GET|POST /api/tasks/:id/bookmarks, GET|DELETE /api/tasks/:id/bookmarks/:messageId' });
+      }
       const followUpsMatch = p.match(/^\/api\/tasks\/([^/]+)\/follow-up-triggers(?:\/([^/]+))?$/);
       if (followUpsMatch) {
         const taskId = followUpsMatch[1]!;
@@ -11869,11 +11885,14 @@ export class Gateway {
   }
 
   /** The artifact galleries of `projectIds` the caller may read the tasks of, as one, newest first. */
-  private async artifactGallery(token: string, projectIds: string[]): Promise<GalleryArtifact[]> {
-    const galleries = await Promise.all(projectIds.map(async (projectId) => {
+  private async artifactGallery(token: string, projectIds: string[]): Promise<GalleryEntry[]> {
+    const galleries = await Promise.all(projectIds.map(async (projectId): Promise<GalleryEntry[]> => {
       if (!(await this.deps.tokens.check(token, 'task:read', { projectId })).ok) return [];
       const repository = (await this.deps.tokens.check(token, 'repository:read', { projectId })).ok;
-      return projectArtifactGallery({ store: this.deps.store, files: this.projectFiles() }, projectId, { repository });
+      // Files tasks attached for review, and messages people bookmarked (wiki features/bookmarks).
+      const [files, messages] = await Promise.all([projectArtifactGallery({ store: this.deps.store, files: this.projectFiles() }, projectId, { repository }),
+        projectBookmarkGallery(this.deps.store, projectId)]);
+      return [...files, ...messages];
     }));
     return galleries.flat().sort((a, b) => b.at - a.at);
   }

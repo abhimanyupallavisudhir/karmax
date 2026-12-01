@@ -61,7 +61,7 @@ global.S = {
 };
 
 global.DEFAULT_EXPLANATION_SETTINGS = { model: 'google/gemini-3.6-flash' };
-for (const fn of ['safeHref', 'attachmentUrl', 'formatAttachmentBytes', 'renderMessageFiles', 'conversationTextKey', 'unreadTurns', 'stepTurn', 'stepKey', 'conversationEntries', 'withRolePrompt', 'conversationTime', 'conversationTimeHtml', 'worldFileTarget', 'fileTargetQuery', 'taskFileAddress', 'worldFileHref', 'worldWikiHref', 'worldFileAnchor', 'wikiRoute', 'decodeMarkdownAttribute', 'citedFileRaw', 'taskProjectId', 'taskLinkKey', 'taskLinkWriter', 'taskLinkHref', 'messageLinkWriter', 'withTaskLinks', 'renderConversationText', 'annotateWorldFileLinks', 'renderAgentMessageBody', 'renderWaitDetail', 'explanationModelLabel', 'explanationsEnabled', 'texToggleHtml', 'hasMath', 'plainError', 'permissionSentence', 'plainTaskError', 'toolsDidNotStart', 'storageFull', 'namedPlaces', 'setupFixes', 'setupFix', 'setupFixHtml', 'fixesHtml', 'addLoginFix', 'addAccountHref', 'providerBillingFix', 'reportErrorHtml', 'taskErrorHtml', 'explainMessageAffordance', 'sharedConversation', 'participantLabelOf', 'messageOrigin', 'messageSpeaker', 'recipientLabel', 'recipientsHtml', 'formEntryKey', 'formContext', 'withMessageForms', 'waitDismissHtml', 'todoDismissTip', 'renderConversationEntry']) eval(extractFn(fn));
+for (const fn of ['safeHref', 'attachmentUrl', 'formatAttachmentBytes', 'renderMessageFiles', 'conversationTextKey', 'unreadTurns', 'stepTurn', 'stepKey', 'conversationEntries', 'entryMessageId', 'bookmarkOf', 'bookmarkedBy', 'bookmarkMark', 'conversationBookmarks', 'bookmarkNavHtml', 'withRolePrompt', 'conversationTime', 'conversationTimeHtml', 'worldFileTarget', 'fileTargetQuery', 'taskFileAddress', 'worldFileHref', 'worldWikiHref', 'worldFileAnchor', 'wikiRoute', 'decodeMarkdownAttribute', 'citedFileRaw', 'taskProjectId', 'taskLinkKey', 'taskLinkWriter', 'taskLinkHref', 'messageLinkWriter', 'withTaskLinks', 'renderConversationText', 'annotateWorldFileLinks', 'renderAgentMessageBody', 'renderWaitDetail', 'explanationModelLabel', 'explanationsEnabled', 'texToggleHtml', 'hasMath', 'plainError', 'permissionSentence', 'plainTaskError', 'toolsDidNotStart', 'storageFull', 'namedPlaces', 'setupFixes', 'setupFix', 'setupFixHtml', 'fixesHtml', 'addLoginFix', 'addAccountHref', 'providerBillingFix', 'reportErrorHtml', 'taskErrorHtml', 'explainMessageAffordance', 'sharedConversation', 'participantLabelOf', 'messageOrigin', 'messageSpeaker', 'recipientLabel', 'recipientsHtml', 'formEntryKey', 'formContext', 'withMessageForms', 'waitDismissHtml', 'todoDismissTip', 'renderConversationEntry']) eval(extractFn(fn));
 
 let pass = 0;
 let fail = 0;
@@ -87,6 +87,22 @@ ok(html.includes('npm test') && html.includes('completed'), 'agent action and it
 ok(html.includes('<time'), 'timestamps are rendered');
 ok((html.match(/All done/g) || []).length === 1, 'assistant final text is shown exactly once');
 ok(!html.includes('need not text-match'), 'the linked workflow transcript copy is suppressed by provider identity');
+// Bookmarks (wiki features/bookmarks): the answer drawn from its step is its transcript message.
+ok(entries.find((e) => e.activity?.id === 'reply')?.messageId === 'a1', 'an answer drawn from its step stands for its transcript message');
+ok(!entries.find((e) => e.activity?.id === 'cmd')?.messageId, 'a step that is no message is not bookmarkable');
+global.ICON.bookmark = '<svg data-icon="bookmark"></svg>';
+global.BOOKMARK_TIP = 'Bookmark';
+const markView = { taskId: 'task-1', mayBookmark: true, bookmarks: [{ messageId: 'a1', role: 'do', at: 2, createdByLabel: 'Ann' }] };
+const marked = entries.map((entry) => renderConversationEntry(entry, markView)).join('');
+ok(/class="msg agent bookmarked" data-message-id="a1"/.test(marked), 'the bookmarked answer carries its mark and its message id');
+ok(marked.includes('data-bookmark="a1"') && marked.includes('aria-pressed="true"') && marked.includes('Bookmarked by Ann'), 'its toggle is on, saying who pinned it');
+ok(marked.includes('data-bookmark="u1"') && marked.includes('aria-pressed="false"'), 'any other message offers the toggle');
+const readOnly = entries.map((entry) => renderConversationEntry(entry, { ...markView, mayBookmark: undefined })).join('');
+ok(!readOnly.includes('data-bookmark=') && readOnly.includes('class="msg-bookmark on" role="img"'), 'a reader who may not change them sees the mark, no toggle');
+const inherited = renderConversationEntry({ ...entries.find((e) => e.activity?.id === 'reply'), inherited: true }, { inheritedBookmarks: { ids: ['a1'], num: 7 } });
+ok(inherited.includes('Bookmarked in #7') && !inherited.includes('data-bookmark=') && !inherited.includes('data-message-id'), 'a fork shows its source’s bookmark read-only');
+ok(!renderConversationEntry({ type: 'message', message: { id: 'p1', role: 'user', text: 'Later', ts: 3 }, pending: true }, markView).includes('msg-bookmark'),
+  'a message not sent yet cannot be bookmarked');
 ok(html.includes('Explain this with gemini-3.6-flash'), 'agent messages offer the effective explanation model');
 S.meta.explanationsEnabled = false;
 const unexplained = explainMessageAffordance({ sourceKey: 'activity:4', conversationRole: 'do', activity: { title: 'Area: $x^2$' } }, S.view);

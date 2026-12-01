@@ -8,7 +8,7 @@ import { Workspace } from './workspace.js';
 import { login, logout, logoutEverywhere, token, whoami } from './commands/auth.js';
 import { clone, diff, pull, push, status } from './commands/sync.js';
 import { env, run, secrets, setup } from './commands/env.js';
-import { attach, openUrl, projects, projectUrl, resolveTask, resume, task, taskUrl, todo } from './commands/tasks.js';
+import { attach, bookmark, openUrl, projects, projectUrl, resolveTask, resume, task, taskUrl, todo } from './commands/tasks.js';
 import { importProject } from './commands/import.js';
 import { add, untrack } from './commands/track.js';
 import { diagnose, exec, preview } from './commands/world.js';
@@ -59,6 +59,8 @@ Tasks
   todo done|undo|rm [<task>] <id>        Tick it off, untick it, or delete one you added
   todo order [<task>] <id>…              Put these first, in this order
   todo dismiss [<task>] <id>             Ignore a request, or put a question aside (Not now)
+  bookmark [<task>]                      Its bookmarked messages (shared; also under Artifacts in Files)
+  bookmark show|add|rm [<task>] <message-id> [--role <agent>]   Read one in full, bookmark a message, or remove one
   emit <type> [-d <json>|@file|@-]       Record a project event; tasks waiting on it start runs
                                          (--key collapses repeats, --subject links what it is about)
   attach [<task>]                        A terminal in the task's cloud world
@@ -187,6 +189,7 @@ async function dispatch(command: string, args: string[], flags: Record<string, a
     }
     case 'task': case 'tasks': return task(await api(), args, out, { ...flags, project: flags.project?.[0] }, workspace);
     case 'todo': case 'todos': return todo(await api(), args, out, flags, workspace);
+    case 'bookmark': case 'bookmarks': return bookmark(await api(), args, out, flags, workspace);
     case 'emit': return emit(await api(), args, out, { ...flags, project: flags.project?.[0] }, workspace);
     case 'attach': {
       const client = await api();

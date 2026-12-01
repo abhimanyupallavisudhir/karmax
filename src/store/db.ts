@@ -123,6 +123,7 @@ import {
 import { newId } from '../util/id.js';
 import type { TaskTemplateContent } from '../domain/task-templates.js';
 import { TODO_TITLE_SPLIT, splitTodoText, type TodoChange, type TodoRow } from '../domain/todos.js';
+import { BookmarkLimitError, type BookmarkRow } from '../domain/bookmarks.js';
 import { askDismissalsKey, readAskDismissals, waitSignature } from '../domain/task-asks.js';
 import { normalizeFollowUpTriggers, taskUnstarted, type FollowUpTrigger } from '../domain/triggers.js';
 import { EVENT_RETENTION_MS as PROJECT_EVENT_RETENTION_MS, EVENT_DISTINCT_VALUES, EVENT_OCCURRENCE_BYTES, EVENT_RECENT_OCCURRENCES,
@@ -1272,6 +1273,14 @@ export class Store {
         deletedAt INTEGER, notice TEXT, noticeBy TEXT,
         PRIMARY KEY (taskId, id)
       );
+      -- Bookmarked messages of a task's conversation (wiki features/bookmarks),
+      -- shared with whoever reads the task; \`text\` is the message as it was pinned.
+      CREATE TABLE IF NOT EXISTS task_bookmarks (
+        taskId TEXT NOT NULL, role TEXT NOT NULL, messageId TEXT NOT NULL,
+        messageRole TEXT NOT NULL, author TEXT, authorLabel TEXT NOT NULL, messageTs INTEGER NOT NULL, text TEXT NOT NULL,
+        createdBy TEXT NOT NULL, createdAt INTEGER NOT NULL,
+        PRIMARY KEY (taskId, role, messageId)
+      );
       CREATE TABLE IF NOT EXISTS task_tags (
         taskId TEXT NOT NULL, tagId TEXT NOT NULL, PRIMARY KEY (taskId, tagId)
       );
@@ -2344,6 +2353,7 @@ export class Store {
       (await deleteRows(this.db, 'confirmation_votes', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_tags', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_todos', 'taskId', taskIds));
+      (await deleteRows(this.db, 'task_bookmarks', 'taskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
@@ -2999,6 +3009,7 @@ export class Store {
       tags: (await rowsFor(this.db, 'tags', 'projectId', projectIds)),
       task_tags: (await rowsFor(this.db, 'task_tags', 'taskId', taskIds)),
       task_todos: (await rowsFor(this.db, 'task_todos', 'taskId', taskIds)),
+      task_bookmarks: (await rowsFor(this.db, 'task_bookmarks', 'taskId', taskIds)),
       saved_views: [...(await rowsFor(this.db, 'saved_views', 'projectId', projectIds)),
         ...(await selectRows(this.db, 'saved_views', "organizationId=? AND projectId=''", [organizationId]))],
       task_templates: (await selectRows(this.db, 'task_templates', 'organizationId=?', [organizationId])),
@@ -3311,6 +3322,7 @@ export class Store {
       (await deleteRows(this.db, 'confirmation_votes', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_tags', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_todos', 'taskId', taskIds));
+      (await deleteRows(this.db, 'task_bookmarks', 'taskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
@@ -5684,6 +5696,7 @@ export class Store {
       for (const table of AGENT_STEP_TABLE_NAMES) (await this.db.prepare(`DELETE FROM ${table} WHERE taskId = ?`).run(taskId));
       (await this.db.prepare('DELETE FROM task_tags WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_todos WHERE taskId = ?').run(taskId));
+      (await this.db.prepare('DELETE FROM task_bookmarks WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_subscribers WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_follows WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_confirmation WHERE taskId = ?').run(taskId));
@@ -6935,6 +6948,70 @@ export class Store {
       (await this.db.prepare('DELETE FROM task_todos WHERE taskId=? AND deletedAt IS NOT NULL').run(taskId));
       return rows;
     });
+  }
+
+  // ─── Bookmarks (wiki features/bookmarks) ───────────────────────────────────────
+
+  /** A task's bookmarks, in the order they were added. */
+  async bookmarkRows(taskId: string): Promise<BookmarkRow[]> {
+    const rows = (await this.db.prepare('SELECT * FROM task_bookmarks WHERE taskId=? ORDER BY createdAt, role, messageId').all(taskId)) as BookmarkDbRow[];
+    return rows.map(rowToBookmark);
+  }
+
+  /** The messages bookmarked in each of `taskIds` (a fork's inherited conversations). */
+  async bookmarkedMessageIds(taskIds: string[]): Promise<Map<string, Array<{ role: string; messageId: string }>>> {
+    const out = new Map<string, Array<{ role: string; messageId: string }>>();
+    const ids = [...new Set(taskIds)].slice(0, 200);
+    if (!ids.length) return out;
+    const rows = (await this.db.prepare(`SELECT taskId, role, messageId FROM task_bookmarks WHERE taskId IN (${ids.map(() => '?').join(',')})`)
+      .all(...ids)) as Array<{ taskId: string; role: string; messageId: string }>;
+    for (const row of rows) {
+      const list = out.get(String(row.taskId)) ?? [];
+      list.push({ role: String(row.role), messageId: String(row.messageId) });
+      out.set(String(row.taskId), list);
+    }
+    return out;
+  }
+
+  /** Add `row` unless that message is bookmarked already (then the existing one stands); at most `max` per task. */
+  async addBookmark(row: BookmarkRow, max: number): Promise<{ row: BookmarkRow; created: boolean }> {
+    return this.db.transaction(async () => {
+      (await this.db.lock(`task-bookmarks:${row.taskId}`));
+      const existing = (await this.db.prepare('SELECT * FROM task_bookmarks WHERE taskId=? AND role=? AND messageId=?')
+        .get(row.taskId, row.role, row.messageId)) as BookmarkDbRow | undefined;
+      if (existing) return { row: rowToBookmark(existing), created: false };
+      const count = Number(((await this.db.prepare('SELECT COUNT(*) AS n FROM task_bookmarks WHERE taskId=?').get(row.taskId)) as { n: number }).n);
+      if (count >= max) throw new BookmarkLimitError(max);
+      (await this.db.prepare(`INSERT INTO task_bookmarks (taskId, role, messageId, messageRole, author, authorLabel, messageTs, text, createdBy, createdAt)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(row.taskId, row.role, row.messageId, row.messageRole, row.author ?? null, row.authorLabel, row.messageTs, row.text, row.createdBy, row.createdAt));
+      return { row, created: true };
+    });
+  }
+
+  /** Remove one; the row it was, if there was one. */
+  async removeBookmark(taskId: string, role: string, messageId: string): Promise<BookmarkRow | undefined> {
+    return this.db.transaction(async () => {
+      (await this.db.lock(`task-bookmarks:${taskId}`));
+      const existing = (await this.db.prepare('SELECT * FROM task_bookmarks WHERE taskId=? AND role=? AND messageId=?')
+        .get(taskId, role, messageId)) as BookmarkDbRow | undefined;
+      if (!existing) return undefined;
+      (await this.db.prepare('DELETE FROM task_bookmarks WHERE taskId=? AND role=? AND messageId=?').run(taskId, role, messageId));
+      return rowToBookmark(existing);
+    });
+  }
+
+  /**
+   * A project's bookmarks with the task each is in (its number, and attempt
+   * when it is not its task's principal; title; status), newest first: the
+   * artifact gallery's messages.
+   */
+  async projectBookmarks(projectId: string, limit = 2000): Promise<Array<BookmarkRow & TaskNumber & { title: string; status?: string }>> {
+    const rows = (await this.db.prepare(`SELECT b.*, ${TASK_NUMBER_SQL}, t.title AS taskTitle, json_extract(t.lastView, '$.status') AS taskStatus
+      FROM task_bookmarks b JOIN tasks t ON t.id=b.taskId ${TASK_NUMBER_JOINS}
+      WHERE t.projectId=? ORDER BY b.createdAt DESC LIMIT ?`).all(projectId, limit)) as Array<BookmarkDbRow & TaskNumberRow & { taskTitle: string; taskStatus?: string | null }>;
+    return rows.map((row) => ({ ...rowToBookmark(row), ...taskNumber(row), title: String(row.taskTitle),
+      ...(row.taskStatus ? { status: String(row.taskStatus) } : {}) }));
   }
 
   /** Which of `taskIds` wait on this person's Review now: a live review ask of theirs. */
@@ -12591,6 +12668,15 @@ function rowToPushSubscription(r: PushSubscriptionRow): PushSubscriptionRecord {
   if (r.kind === 'fcm') return { ...base, kind: 'fcm', token: String(r.endpoint), platform: r.platform === 'ios' ? 'ios' : 'android' };
   if (r.kind === 'desktop') return { ...base, kind: 'desktop', key: String(r.endpoint).replace(/^desktop:/, '') };
   return { ...base, kind: 'web', endpoint: String(r.endpoint), keys: { p256dh: String(r.p256dh), auth: String(r.auth) } };
+}
+
+/** A task_bookmarks row as SQLite or PostgreSQL returns it. */
+type BookmarkDbRow = Record<keyof BookmarkRow, string | number | null>;
+function rowToBookmark(row: BookmarkDbRow): BookmarkRow {
+  const messageRole = row.messageRole === 'agent' || row.messageRole === 'system' ? row.messageRole : 'user';
+  return { taskId: String(row.taskId), role: String(row.role), messageId: String(row.messageId), messageRole,
+    ...(row.author ? { author: String(row.author) } : {}), authorLabel: String(row.authorLabel ?? ''), messageTs: Number(row.messageTs ?? 0),
+    text: String(row.text ?? ''), createdBy: String(row.createdBy), createdAt: Number(row.createdAt) };
 }
 
 /** A task_todos row as SQLite or PostgreSQL returns it. */
