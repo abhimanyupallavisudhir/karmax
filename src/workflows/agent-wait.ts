@@ -62,7 +62,9 @@ export interface AgentWaitHooks {
  * undefined when it was interrupted by something that brings its own message.
  */
 export async function waitForAgent(wait: AgentWait, hooks: AgentWaitHooks): Promise<string | undefined> {
-  const untilMs = Date.now() + wait.minutes * (hooks.minuteMs ?? 60_000);
+  // An ask without a deadline (pause with needs_input and no minutes) waits
+  // until it is answered: nothing but an interruption ends it.
+  const untilMs = wait.minutes === undefined ? undefined : Date.now() + wait.minutes * (hooks.minuteMs ?? 60_000);
   const jobs = wait.jobs ?? [];
   const list = jobs.join(', ');
   // A wait is shown by what it waits for: the jobs' names when every one has one.
@@ -71,7 +73,7 @@ export async function waitForAgent(wait: AgentWait, hooks: AgentWaitHooks): Prom
   // it reads Needs input (or names the parent) and notifies, where a timer or
   // job wait does neither.
   await hooks.park(hooks.ask
-    ? { ...hooks.ask, ...(jobs.length ? { jobs } : {}), until: untilMs }
+    ? { ...hooks.ask, ...(jobs.length ? { jobs } : {}), ...(untilMs === undefined ? {} : { until: untilMs }) }
     : jobs.length
     ? { kind: 'job', detail: `Waiting for ${list}`, ...(named ? { summary: named } : {}), jobs, until: untilMs }
     : { kind: 'timer', detail: `Waiting ${wait.minutes} min`, until: untilMs });
@@ -80,23 +82,26 @@ export async function waitForAgent(wait: AgentWait, hooks: AgentWaitHooks): Prom
   if (!jobs.length) {
     let interrupted: boolean;
     for (;;) {
-      interrupted = await condition(() => hooks.interrupted() || serveable(), Math.max(0, untilMs - Date.now()));
+      const awoken = () => hooks.interrupted() || serveable();
+      interrupted = untilMs === undefined ? await condition(awoken).then(() => true) : await condition(awoken, Math.max(0, untilMs - Date.now()));
       if (!interrupted || hooks.interrupted() || !serveable()) break;
       await hooks.serve!();
     }
-    if (interrupted) { hooks.goesOn?.(untilMs); return undefined; }
+    if (interrupted) { if (untilMs !== undefined) hooks.goesOn?.(untilMs); return undefined; }
     return hooks.ask
       ? `(Resumed: nobody answered within your ${wait.minutes}-minute limit. Carry on without the answer, or pause again to keep waiting.)`
       : `(Resumed: your ${wait.minutes}-minute pause is over.)`;
   }
   const world = hooks.world;
   if (!world) return '(Resumed: the task has no world to check the jobs in.)';
+  // The pause tool refuses jobs without minutes; a wait recorded so has a day.
+  const jobsUntil = untilMs ?? Date.now() + 24 * 60 * 60_000;
 
   let outcome: { finished: boolean; summary: string; disk?: boolean } | undefined;
   let failure: unknown;
   let settled = false;
   const scope = new CancellationScope();
-  const watching = scope.run(() => jobWatch.awaitJobs(world, jobs, untilMs)).then(
+  const watching = scope.run(() => jobWatch.awaitJobs(world, jobs, jobsUntil)).then(
     (result) => { outcome = result; },
     (error) => { if (!isCancellation(error)) failure = error; },
   ).finally(() => { settled = true; });
@@ -108,7 +113,7 @@ export async function waitForAgent(wait: AgentWait, hooks: AgentWaitHooks): Prom
   if (!settled) {
     scope.cancel();
     await watching;
-    if (hooks.goesOn) { hooks.goesOn(untilMs); return undefined; }
+    if (hooks.goesOn) { hooks.goesOn(jobsUntil); return undefined; }
     return `(Your wait for ${list} was interrupted by the message above; ${jobs.length > 1 ? 'they may still be running' : 'it may still be running'}. Call pause again to keep waiting.)`;
   }
   if (!outcome) {

@@ -212,7 +212,7 @@ export function unnamedAudienceError(targets: EscalationTargets, subTask: boolea
     ...targets.avatars.map((avatar) => `${avatar.selector} (Avatār ${avatar.name})`),
   ];
   return 'Name who to ask (audience). escalate_to_human is for input only a person can give — an approval, a secret, '
-    + 'an action in the real world, a personal decision. For anything else, end your turn with the question; '
+    + 'an action in the real world, a personal decision. For anything else, ask with pause (needs_input, no minutes); '
     + `it goes to ${subTask ? 'your parent task' : "whoever answers this task's questions"}.`
     + `\nYou can ask: ${choices.join('; ') || 'nobody — this task has no people to ask'}`;
 }

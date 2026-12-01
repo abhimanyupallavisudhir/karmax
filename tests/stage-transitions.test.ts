@@ -1003,7 +1003,7 @@ describe('task stage transitions', () => {
     const refused = f.api.escalateToHuman(agentToken, { audience: [], message: 'Which colour?' });
     await expect(refused).rejects.toThrow(/Name who to ask/);
     await expect(refused).rejects.toThrow(/only a person can give/);
-    await expect(refused).rejects.toThrow(/end your turn with the question/);
+    await expect(refused).rejects.toThrow(/ask with pause \(needs_input, no minutes\)/);
     await expect(refused).rejects.toThrow(/user:developer/);
     await expect(refused).rejects.toThrow(/@creator/);
     expect(f.terminated).toEqual([]);

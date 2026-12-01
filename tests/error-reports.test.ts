@@ -75,6 +75,24 @@ describe('error fingerprints', () => {
     expect(errorFingerprint('rejection', 'Error', 'the database system is shutting down', reconcile)).not.toBe(outage);
   });
 
+  it('tell apart what a model provider said when tavya only relays it (f09e12b58cece40d)', () => {
+    // One adapter line relays every refusal a provider sends: OpenRouter's 413 for 30 MB of
+    // images and Google's "invalid argument" for a fake PDF were one key, and one fixer task.
+    const acp = at('AcpAdapter.runAcpTurn (/app/src/agent/acp.ts:833:25)', 'AcpAdapter.runTurn (/app/src/agent/acp.ts:373:18)', 'runTurn (/app/src/agent/runtime.ts:501:96)');
+    const moved = at('AcpAdapter.runAcpTurn (/app/src/agent/acp.ts:903:25)', 'AcpAdapter.runTurn (/app/src/agent/acp.ts:431:18)', 'runTurn (/app/src/agent/runtime.ts:507:96)');
+    const tooLarge = 'opencode ACP turn failed: Internal error: {"code":413,"message":"Downloaded image content cannot exceed 30MB","metadata":{"error_type":"payload_too_large"}}';
+    const invalid = 'opencode ACP turn failed: Internal error: [Google] Request contains an invalid argument.';
+    expect(errorFingerprint('escalation', 'ProviderStreamError', tooLarge, acp))
+      .not.toBe(errorFingerprint('escalation', 'ProviderStreamError', invalid, moved));
+    // …while one refusal stays one bug, whatever its ids, counts and lines, and however the task worded it.
+    expect(errorFingerprint('escalation', 'ProviderStreamError', invalid, acp))
+      .toBe(errorFingerprint('request', 'ProviderStreamError', `Activity task failed → ${invalid}`, moved));
+    expect(errorFingerprint('escalation', 'ProviderStreamError', tooLarge, acp))
+      .toBe(errorFingerprint('escalation', 'ProviderStreamError', tooLarge.replace('413', '400').replace('30MB', '20MB'), acp));
+    // tavya's own errors stay where they were thrown, whatever they said.
+    expect(errorFingerprint('escalation', 'Error', tooLarge, acp)).toBe(errorFingerprint('escalation', 'Error', invalid, moved));
+  });
+
   it('never carry a credential the error text did', () => {
     const text = scrubSecrets('push to https://x-access-token:ghs_abcdefghijklmnop1234@github.com/o/r failed; header Bearer abcdefghijklmnopqrstuvwx; key sk-ant-api03-abcdefghijkl');
     expect(text).not.toMatch(/ghs_abcdefghijklmnop1234|abcdefghijklmnopqrstuvwx|sk-ant-api03/);
@@ -376,6 +394,24 @@ describe('a task stopped by a failure', () => {
       expect(event!.payload).toMatchObject({ kind: 'escalation', name: 'WorldUnreachable', message: error, taskId: task.id });
       expect(event!.payload.stack).toContain('src/world/vm/ssh.ts');
       expect(event!.key).toBe(errorFingerprint('request', 'WorldUnreachable', 'anything', thrown.stack));
+    } finally { ctx.mockRestore(); }
+  });
+
+  it('counts a relayed provider refusal by what the provider said, not by what the task then said', async () => {
+    const ctx = vi.spyOn(Context, 'current').mockReturnValue({ info: { workflowExecution: { runId: 'run' }, activityId: 'publish' } } as any);
+    try {
+      const { store, ops, task, publish } = await publishing();
+      const said = 'opencode ACP turn failed: Internal error: [Google] Request contains an invalid argument.';
+      const stack = `ProviderStreamError: ${said}\n    at AcpAdapter.runAcpTurn (/app/src/agent/acp.ts:903:25)\n    at AcpAdapter.runTurn (/app/src/agent/acp.ts:431:18)`;
+      // What the worker's interceptor sees: the activity's failure, wrapping the adapter's error.
+      const providerError = Object.assign(new Error(said), { name: 'ProviderStreamError', stack });
+      rememberTaskFailure(task.id, Object.assign(new Error(said, { cause: providerError }), { name: 'ApplicationFailure' }));
+      const error = `${said} — the model's provider refuses this conversation even in a fresh session; send a narrower follow-up or start a new task`;
+      await publish({ status: 'blocked', error, waitingFor: { kind: 'human', reason: 'error', audience: ['@creator'], detail: error } as any });
+      await vi.waitFor(async () => expect(await events(store, ops.id)).toHaveLength(1));
+      const [event] = await events(store, ops.id);
+      expect(event!.payload).toMatchObject({ kind: 'escalation', name: 'ProviderStreamError', message: error });
+      expect(event!.key).toBe(errorFingerprint('escalation', 'ProviderStreamError', said, stack));
     } finally { ctx.mockRestore(); }
   });
 

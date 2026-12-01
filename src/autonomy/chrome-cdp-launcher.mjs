@@ -139,6 +139,7 @@ function ensureOvercommit() {
   log(`vm.overcommit_memory now ${now} (was ${already || '?'})`);
 }
 
+/** Its 'close' (not 'exit') ends the launcher: output still in the relay is sent first. */
 function runMcp(browserUrl) {
   // Baked bin (remote sandbox) → exec directly; otherwise resolve via npx.
   const command = MCP_BIN || npx;
@@ -147,11 +148,161 @@ function runMcp(browserUrl) {
   args.push(...EXTRA);
   // Usage statistics add a resident watchdog process (~80 MB, a real share of
   // a 2 GB sandbox) and would report tenants' browser-tool use to Google.
-  const mcp = spawn(command, args, { stdio: 'inherit', env: { ...process.env, CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS: '1' } });
+  // With a port of our own, calls pass through the hung-page watchdog below.
+  const mcp = spawn(command, args, { stdio: browserUrl ? ['pipe', 'pipe', 'inherit'] : 'inherit',
+    env: { ...process.env, CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS: '1' } });
+  if (browserUrl) watchCalls(mcp);
   const forward = (sig) => { try { mcp.kill(sig); } catch { /* already gone */ } };
   process.on('SIGTERM', () => forward('SIGTERM'));
   process.on('SIGINT', () => forward('SIGINT'));
   return mcp;
+}
+
+/*
+ * Hung pages. chrome-devtools-mcp runs one tool call at a time (one lock), and
+ * a page whose scripts never yield (a bot check, a broken or very heavy page)
+ * leaves a call on it waiting for Puppeteer's 180 s protocol timeout. MCP
+ * clients give up after 60 s (OpenCode, Codex), so the call failed with
+ * "Request timed out", and so did every call made after it, queued behind the
+ * lock, for three minutes (admin_docs #8: take_snapshot, select_page, new_page).
+ *
+ * So the launcher relays the MCP's stdio. When the running call has taken
+ * CALL_DEADLINE_MS, every page is asked to evaluate `1`; one that cannot within
+ * PROBE_MS is hung, and is closed, which ends the call holding the lock. The
+ * call is answered with what hung, well before the client's own timeout, and
+ * the calls queued behind it run. A slow call on responsive pages (a
+ * Lighthouse audit, a long wait_for) is left alone.
+ */
+const CALL_DEADLINE_MS = Number(process.env.KARMAX_CDP_CALL_DEADLINE_MS) || 25_000;
+const PROBE_MS = Number(process.env.KARMAX_CDP_PROBE_MS) || 5_000;
+
+/** Calls lines of a stream, as MCP's stdio transport frames messages. */
+function eachLine(stream, onLine) {
+  let buffered = '';
+  stream.setEncoding('utf8');
+  stream.on('data', (data) => {
+    buffered += data;
+    let end;
+    while ((end = buffered.indexOf('\n')) >= 0) {
+      const line = buffered.slice(0, end);
+      buffered = buffered.slice(end + 1);
+      onLine(line);
+    }
+  });
+  stream.on('end', () => { if (buffered) onLine(buffered); });
+}
+
+function parse(line) { try { return JSON.parse(line); } catch { return undefined; } }
+
+/** Pages that cannot evaluate `1` within PROBE_MS, closed; [{ url, title }]. */
+async function closeHungPages() {
+  if (typeof WebSocket !== 'function') return [];
+  let socket;
+  try {
+    const version = await fetch(`http://127.0.0.1:${PORT}/json/version`, { signal: AbortSignal.timeout(PROBE_MS) }).then((r) => r.json());
+    socket = new WebSocket(version.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
+  } catch (error) {
+    log(`could not reach the browser to look for hung pages: ${error?.message ?? error}`);
+    try { socket?.close(); } catch { /* ignore */ }
+    return [];
+  }
+  let next = 0;
+  const pending = new Map();
+  socket.onmessage = (event) => {
+    const message = parse(String(event.data));
+    pending.get(message?.id)?.(message);
+    pending.delete(message?.id);
+  };
+  const send = (method, params = {}, sessionId) => new Promise((resolve) => {
+    const id = ++next;
+    pending.set(id, resolve);
+    socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+    setTimeout(() => { if (pending.delete(id)) resolve(undefined); }, PROBE_MS);
+  });
+  try {
+    const targets = (await send('Target.getTargets'))?.result?.targetInfos?.filter((target) => target.type === 'page') ?? [];
+    const hung = [];
+    await Promise.all(targets.map(async (target) => {
+      const sessionId = (await send('Target.attachToTarget', { targetId: target.targetId, flatten: true }))?.result?.sessionId;
+      if (!sessionId) return;
+      const answer = await send('Runtime.evaluate', { expression: '1' }, sessionId);
+      if (answer) { void send('Target.detachFromTarget', { sessionId }); return; }
+      hung.push({ url: target.url, title: target.title });
+      await send('Target.closeTarget', { targetId: target.targetId });
+    }));
+    return hung;
+  } finally {
+    try { socket.close(); } catch { /* ignore */ }
+  }
+}
+
+function hungMessage(tool, hung) {
+  const pages = hung.map((page) => (page.title && page.title !== page.url ? `"${page.title}" (${page.url})` : page.url));
+  const which = pages.length === 1 ? `the page ${pages[0]} stopped responding` : `these pages stopped responding: ${pages.join(', ')}`;
+  return `${tool} did not finish: ${which} (scripts keeping a page busy: a bot check, or a broken or very heavy page), `
+    + `so ${pages.length === 1 ? 'it was' : 'they were'} closed. The browser works again; list_pages shows what is open. `
+    + 'Opening the same page again will likely hang again: prefer another source for it.';
+}
+
+/** Network errors that are a site turning the browser away, in plain words. */
+const SITE_REFUSALS = [
+  [/net::ERR_HTTP2_PROTOCOL_ERROR/, 'The site broke off the connection; sites with bot protection (Akamai, Cloudflare) do this to automated browsers, so retrying will not help: use another source.'],
+];
+
+function explained(message) {
+  if (!message?.result?.isError || !Array.isArray(message.result.content)) return message;
+  const text = message.result.content.map((part) => part?.text ?? '').join('\n');
+  const hint = SITE_REFUSALS.find(([pattern]) => pattern.test(text))?.[1];
+  if (!hint) return message;
+  return { ...message, result: { ...message.result, content: [...message.result.content, { type: 'text', text: hint }] } };
+}
+
+function watchCalls(mcp) {
+  /** tools/call requests the MCP has not answered, in the order it runs them. */
+  const calls = [];
+  let headSince = Date.now();
+  let probing = false;
+  const reply = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
+
+  eachLine(process.stdin, (line) => {
+    const message = parse(line);
+    if (message?.method === 'tools/call' && message.id !== undefined && message.id !== null) {
+      if (!calls.length) headSince = Date.now();
+      calls.push({ key: JSON.stringify(message.id), id: message.id, tool: message.params?.name ?? 'browser call', probedAt: 0, answered: false });
+    }
+    mcp.stdin.write(`${line}\n`);
+  });
+  process.stdin.on('end', () => mcp.stdin.end());
+  mcp.stdin.on('error', () => { /* the MCP exited; its exit ends the launcher */ });
+
+  eachLine(mcp.stdout, (line) => {
+    const message = parse(line);
+    const isAnswer = message && message.id !== undefined && message.id !== null && !message.method;
+    const index = isAnswer ? calls.findIndex((call) => call.key === JSON.stringify(message.id)) : -1;
+    if (index < 0) { process.stdout.write(`${line}\n`); return; }
+    const [call] = calls.splice(index, 1);
+    if (index === 0) headSince = Date.now();
+    if (call.answered) return; // answered already, when its page was closed
+    reply(explained(message));
+  });
+
+  setInterval(async () => {
+    const head = calls[0];
+    // Again every CALL_DEADLINE_MS while it runs: a page can hang mid-call.
+    if (!head || probing || Date.now() - Math.max(headSince, head.probedAt) < CALL_DEADLINE_MS) return;
+    head.probedAt = Date.now();
+    probing = true;
+    try {
+      const hung = await closeHungPages();
+      if (!hung.length) return;
+      log(`${head.tool} held the browser ${Math.round((Date.now() - headSince) / 1000)}s; closed hung page(s): ${hung.map((page) => page.url).join(', ')}`);
+      if (calls.includes(head) && !head.answered) {
+        head.answered = true;
+        reply({ jsonrpc: '2.0', id: head.id, result: { content: [{ type: 'text', text: hungMessage(head.tool, hung) }], isError: true } });
+      }
+    } finally { probing = false; }
+  }, 1000).unref();
 }
 
 async function main() {
@@ -186,7 +337,7 @@ async function main() {
     if (recorded) {
       log(`reusing existing CDP browser on :${PORT}`);
       const mcp = runMcp(`http://127.0.0.1:${PORT}`);
-      mcp.on('exit', (code) => process.exit(code ?? 0));
+      mcp.on('close', (code) => process.exit(code ?? 0));
       return;
     }
     // A browser serving this port from the world's own profile is this world's,
@@ -203,7 +354,7 @@ async function main() {
   if (!chrome) {
     log('no Chrome executable found — falling back to chrome-devtools-mcp pipe mode (fill_credential will be unavailable)');
     const mcp = runMcp(undefined);
-    mcp.on('exit', (code) => process.exit(code ?? 0));
+    mcp.on('close', (code) => process.exit(code ?? 0));
     return;
   }
 
@@ -252,7 +403,7 @@ async function main() {
   if (!browser) {
     log('falling back to pipe mode');
     const mcp = runMcp(undefined);
-    mcp.on('exit', (code) => process.exit(code ?? 0));
+    mcp.on('close', (code) => process.exit(code ?? 0));
     return;
   }
 
@@ -261,7 +412,7 @@ async function main() {
   const mcp = runMcp(`http://127.0.0.1:${PORT}`);
   const killChrome = () => { try { browser.kill('SIGKILL'); } catch { /* ignore */ } };
   if (!KEEP_ALIVE) process.on('exit', killChrome);
-  mcp.on('exit', (code) => { if (!KEEP_ALIVE) killChrome(); process.exit(code ?? 0); });
+  mcp.on('close', (code) => { if (!KEEP_ALIVE) killChrome(); process.exit(code ?? 0); });
 }
 
 main().catch((e) => { log(`fatal: ${e?.message ?? e}`); process.exit(1); });

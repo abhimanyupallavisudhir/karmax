@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import crypto from 'node:crypto';
 import WebSocket from 'ws';
 import { stubGateway } from './helpers/stub-gateway.js';
-import { changeNoticeFor, filesChangedByEvent, filesChangedByRequest, writtenScope } from '../src/gateway/change-notices.js';
+import { storeBackends, type StoreBackend } from './helpers/store-backends.js';
+import { MAX_RESUME_BYTES, MAX_RESUME_EVENTS } from '../src/gateway/fanout.js';
+import { ChangeNotices, changeNoticeFor, filesChangedByEvent, filesChangedByRequest, writtenScope } from '../src/gateway/change-notices.js';
 
 /**
  * Most writes record no task event (archiving, tags, priority, notes, reading an
@@ -94,9 +96,8 @@ describe('what a write addressed', () => {
   });
 });
 
-describe('the live stream carries them', () => {
-  async function fixture() {
-    const h = await stubGateway();
+async function fixture(open: StoreBackend['open']) {
+    const h = await stubGateway({ store: await open() });
     const organization = await h.store.createOrganization({ name: 'Team', ownerUserId: 'ana' });
     const elsewhere = await h.store.createOrganization({ name: 'Elsewhere', ownerUserId: 'eve' });
     const project = await h.store.createProject('App', {}, organization.id);
@@ -111,11 +112,15 @@ describe('the live stream carries them', () => {
       return token;
     };
     const sockets: WebSocket[] = [];
-    const listen = async (token: string, client?: string) => {
-      const ws = new WebSocket(`${h.base.replace('http:', 'ws:')}/ws${client ? `?client=${client}` : ''}`, { headers: { authorization: `Bearer ${token}` } });
+    const listen = async (token: string, client?: string, query = '', all?: any[]) => {
+      const ws = new WebSocket(`${h.base.replace('http:', 'ws:')}/ws?${client ? `client=${client}&` : ''}${query}`, { headers: { authorization: `Bearer ${token}` } });
       sockets.push(ws);
       const heard: any[] = [];
-      ws.on('message', (data) => { const message = JSON.parse(String(data)); if (message.type === 'changed') heard.push(message); });
+      ws.on('message', (data) => {
+        const message = JSON.parse(String(data));
+        if (message.type !== 'pong' && message.type !== 'timing.setting') all?.push(message);
+        if (message.type === 'changed') { const { cursor: _cursor, ...notice } = message; heard.push(notice); }
+      });
       await new Promise<void>((resolve, reject) => { ws.once('open', () => resolve()); ws.once('error', reject); });
       // Subscribed once the gateway has answered a ping (its handlers attach after its reads).
       await new Promise<void>((resolve) => {
@@ -128,12 +133,14 @@ describe('the live stream carries them', () => {
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', ...(client ? { 'x-tavya-client': client } : {}) },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
     const settle = () => new Promise((resolve) => setTimeout(resolve, 150));
-    return { h, organization, elsewhere, project, task, mint, listen, request, settle,
+    return { h, organization, elsewhere, project, task, mint, listen, request, settle, sockets,
       async close() { for (const ws of sockets) ws.terminate(); await h.close(); } };
   }
 
+describe.each(storeBackends)('the live stream carries them ($name)', ({ open }) => {
+
   it('a write reaches every connection that may read it, except the tab that made it', async () => {
-    const f = await fixture();
+    const f = await fixture(open);
     try {
       const ana = await f.mint('ana', f.organization.id), ben = await f.mint('ben', f.organization.id), eve = await f.mint('eve', f.elsewhere.id);
       const [acting, otherTab, colleague, outsider] = [await f.listen(ana, 'tab_acting01'), await f.listen(ana, 'tab_other001'), await f.listen(ben), await f.listen(eve)];
@@ -155,7 +162,7 @@ describe('the live stream carries them', () => {
   });
 
   it('a task landing tells the project\'s readers its files changed', async () => {
-    const f = await fixture();
+    const f = await fixture(open);
     try {
       const ana = await f.mint('ana', f.organization.id), eve = await f.mint('eve', f.elsewhere.id);
       const [reader, outsider] = [await f.listen(ana), await f.listen(eve)];
@@ -168,7 +175,7 @@ describe('the live stream carries them', () => {
   });
 
   it("reading an inbox ask reaches the person's other tabs and nobody else", async () => {
-    const f = await fixture();
+    const f = await fixture(open);
     try {
       await f.h.store.appendEvent({ taskId: f.task.id, type: 'task.mentioned', ts: Date.now(),
         payload: { recipients: ['user:ana'], by: 'agent:do', text: 'Deployed.' } });
@@ -183,6 +190,109 @@ describe('the live stream carries them', () => {
       expect(acting).toEqual([]);
       expect(colleague).toEqual([]);
       expect((await f.h.store.attentionAsks('ana', f.organization.id)).size).toBe(0);
+    } finally { await f.close(); }
+  });
+});
+
+/**
+ * A page out of sight, or whose socket dropped, used to miss what was said
+ * meanwhile, and its catch-up re-read some of what it showed and not the rest
+ * (#1108's stale review file; #1111). A reconnecting page now names where it
+ * stopped and is told what it missed, events and notices, before `hello`.
+ */
+describe('a reconnecting page is told what it missed', () => {
+  it('numbers notices and keeps the last ones of this process', () => {
+    const notices = new ChangeNotices(4);
+    expect(notices.since(`${notices.epoch}:0`)).toEqual([]);
+    for (let n = 1; n <= 7; n++) notices.publish({ area: 'task', organizationId: 'o', taskId: `t${n}` });
+    expect(notices.head()).toBe(7);
+    expect(notices.since(`${notices.epoch}:5`)?.map((notice) => [notice.seq, notice.taskId])).toEqual([[6, 't6'], [7, 't7']]);
+    expect(notices.since(`${notices.epoch}:7`)).toEqual([]);
+    expect(notices.since(`${notices.epoch}:1`), 'older than what is kept').toBeUndefined();
+    expect(notices.since(`${notices.epoch}:9`), 'ahead of this process').toBeUndefined();
+    expect(notices.since('elsewhere:5'), 'another process (a restart)').toBeUndefined();
+  });
+});
+
+// The replay reads the events table: production is PostgreSQL, so both databases.
+describe.each(storeBackends)('a reconnecting socket ($name)', ({ open }) => {
+  // A socket's first `hello`, and everything it hears after it (pongs and timing aside).
+  const connect = async (f: Awaited<ReturnType<typeof fixture>>, token: string, query = '') => {
+    const heard: any[] = [];
+    await f.listen(token, 'tab_phone001', query, heard);
+    await expect.poll(() => heard.some((message) => message.type === 'hello'), { timeout: 10_000 }).toBe(true);
+    return heard;
+  };
+  const passed = () => new Promise((resolve) => setTimeout(resolve, 700)); // the gateway's log has read it (it polls every 500 ms)
+
+  it('a socket resuming from its cursor hears the events and notices it missed, then hello; one it cannot resume, resync', async () => {
+    const f = await fixture(open);
+    try {
+      const ana = await f.mint('ana', f.organization.id);
+      const first: any[] = [];
+      await f.listen(ana, 'tab_phone001', '', first);
+      await expect.poll(() => first.find((message) => message.type === 'hello')).toBeTruthy();
+      const hello = first.find((message) => message.type === 'hello');
+      expect(hello).toEqual({ type: 'hello', seq: expect.any(Number), cursor: expect.stringMatching(/^[\w-]+:\d+$/) });
+      f.sockets[0]!.terminate();
+      // Away: an agent speaks (an event) and someone archives the task (a notice only).
+      await f.h.store.appendEvent({ taskId: f.task.id, type: 'conversation.message', ts: Date.now(), payload: { role: 'agent', text: 'Done.' } });
+      expect((await f.request(ana, 'POST', `/api/tasks/${f.task.id}/archive`, { archived: true })).status).toBe(200);
+      await new Promise((resolve) => setTimeout(resolve, 700)); // the gateway's log has passed it (it polls every 500 ms)
+      const back: any[] = [];
+      await f.listen(ana, 'tab_phone001', `after=${hello.seq}&notices=${encodeURIComponent(hello.cursor)}&project=${f.project.id}&task=${f.task.id}`, back);
+      // Notices and events are not ordered with each other; each kind is in order.
+      await expect.poll(() => back.map((message) => message.type)).toEqual(['changed', 'conversation.message', 'hello']);
+      expect(back[0]).toMatchObject({ area: 'task', taskId: f.task.id });
+      expect(back[1]).toMatchObject({ taskId: f.task.id, payload: { text: 'Done.' }, seq: expect.any(Number) });
+      expect(back[2]).toEqual({ type: 'hello', seq: back[1].seq, cursor: back[0].cursor });
+      // From another gateway process's cursor nothing can be told: read the page again.
+      const lost: any[] = [];
+      await f.listen(ana, 'tab_phone001', `after=${back[1].seq}&notices=gone:3`, lost);
+      await expect.poll(() => lost.find((message) => message.type === 'hello')).toMatchObject({ resync: true });
+    } finally { await f.close(); }
+  });
+
+  it(`a socket that missed exactly ${MAX_RESUME_EVENTS} events, some of 100 KB and more, hears them all; one more and it reads again`, async () => {
+    const f = await fixture(open);
+    try {
+      const ana = await f.mint('ana', f.organization.id);
+      const hello = (await connect(f, ana)).find((message) => message.type === 'hello');
+      f.sockets.at(-1)!.terminate();
+      const big = new Map([[100, 100_000], [250, 150_000], [499, 400_000]]);
+      for (let index = 0; index < MAX_RESUME_EVENTS; index++)
+        await f.h.store.appendEvent({ taskId: f.task.id, type: 'agent.activity', ts: index,
+          payload: { index, ...(big.has(index) ? { detail: 'x'.repeat(big.get(index)!) } : {}) } });
+      await passed();
+      const query = `after=${hello.seq}&notices=${encodeURIComponent(hello.cursor)}&project=${f.project.id}&task=${f.task.id}`;
+      const back = await connect(f, ana, query);
+      const events = back.filter((message) => message.type === 'agent.activity');
+      expect(events.map((event) => event.payload.index)).toEqual(Array.from({ length: MAX_RESUME_EVENTS }, (_, index) => index));
+      expect([...big.keys()].map((index) => events[index].payload.detail.length)).toEqual([...big.values()]);
+      expect(back.at(-1)).toEqual({ type: 'hello', seq: events.at(-1).seq, cursor: hello.cursor });
+      f.sockets.at(-1)!.terminate();
+      await f.h.store.appendEvent({ taskId: f.task.id, type: 'agent.activity', ts: 0, payload: { index: MAX_RESUME_EVENTS } });
+      await passed();
+      const again = await connect(f, ana, query);
+      expect(again.map((message) => message.type)).toEqual(['hello']);
+      expect(again[0]).toMatchObject({ resync: true });
+    } finally { await f.close(); }
+  });
+
+  // Past what a socket may hold unsent, the gateway drops it: a replay of 50 MB
+  // of steps had the page reconnect 11 times, the log read again each time.
+  it(`a socket that missed more than ${MAX_RESUME_BYTES / 1024} KiB of events reads its page again at once`, async () => {
+    const f = await fixture(open);
+    try {
+      const ana = await f.mint('ana', f.organization.id);
+      const hello = (await connect(f, ana)).find((message) => message.type === 'hello');
+      f.sockets.at(-1)!.terminate();
+      for (let index = 0; index < 11; index++)
+        await f.h.store.appendEvent({ taskId: f.task.id, type: 'agent.activity', ts: index, payload: { index, detail: 'x'.repeat(100_000) } });
+      await passed();
+      const back = await connect(f, ana, `after=${hello.seq}&notices=${encodeURIComponent(hello.cursor)}&project=${f.project.id}&task=${f.task.id}`);
+      expect(back.map((message) => message.type)).toEqual(['hello']);
+      expect(back[0]).toMatchObject({ resync: true });
     } finally { await f.close(); }
   });
 });

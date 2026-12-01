@@ -25,11 +25,11 @@ function extract(name) {
     setTimeout: (fn, ms) => { timers.push({ fn, at: now + ms }); return timers.length; }, clearTimeout: () => {},
     feedbackFetch: async () => { sent++; return answer(); },
     renderLogin: () => {}, refreshOnboarding: () => {}, queueMicrotask: () => {}, AbortSignal,
-    resumeAfterLimit: () => { resumed++; },
+    resumeAfterLimit: () => { resumed++; }, document: { hidden: false },
   };
   const names = ['retryAfterMs', 'waitText', 'rateLimitError', 'holdRequests', 'automatic', 'failedResponse', 'fetchApi'];
   const { fetchApi, rateLimitError, automatic } = new Function(...Object.keys(context),
-    `let requestsHeldUntil = 0; const heldReads = new Map();\n${names.map(extract).join('\n')}\nreturn { fetchApi, rateLimitError, automatic };`)(...Object.values(context));
+    `let requestsHeldUntil = 0; const heldReads = new Map(); const READS_WHILE_HIDDEN = new Set(['inbox']); let wsReplaying = false;\n${names.map(extract).join('\n')}\nreturn { fetchApi, rateLimitError, automatic };`)(...Object.values(context));
   const reply = (status, body, headers = {}) => new Response(body, { status, headers });
   const refused = async (p, opts) => { try { await fetchApi(p, opts); } catch (e) { return e; } assert.fail(`${p} was not refused`); };
 

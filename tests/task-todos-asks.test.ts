@@ -351,3 +351,47 @@ describe('the routes', () => {
     expect((await call('GET', '/form%3Aa1%3A0/dismiss')).status).toBe(405);
   });
 });
+
+/**
+ * Task #1128 (admin_docs #6): a task has one card per app, so one "You" item
+ * per app. Records stacked before that rule fold into one on the next sweep;
+ * an Ignored request asked again is heard again (as a question's Not now is).
+ */
+describe('connection requests: one "You" item per app', () => {
+  const connections = async (f: Awaited<ReturnType<typeof fixture>>) => {
+    const { ServiceConnections } = await import('../src/integrations/service-connections.js');
+    return new ServiceConnections(f.store, { deleteHandle: async () => {} } as any);
+  };
+  const record = (f: Awaited<ReturnType<typeof fixture>>, over: Record<string, unknown>) => f.store.kvSet(`service-connection:${over.id}`, JSON.stringify({
+    organizationId: 'org_personal', toolkit: 'mcp:gmailmcp.googleapis.com', label: 'Gmail', mcp: { url: 'https://gmailmcp.googleapis.com/mcp', auth: 'oauth' },
+    projectIds: [], taskId: f.task.id, role: 'do', ownerId: 'owner', status: 'expired', ...over }));
+  const items = async (f: Awaited<ReturnType<typeof fixture>>) =>
+    (await f.api.listTodos(await f.tokenFor('user:owner'), f.task.id)).items.filter((item) => item.kind === 'connection' || item.kind === 'account');
+
+  it('folds #6\'s four stacked requests into one item, which stays open on the newest ask', async () => {
+    const f = await fixture();
+    // As admin_docs #6 recorded them: an expired request, three sign-ins again of it.
+    await record(f, { id: 'conn_mx08', why: 'Create the Gmail filters', createdAt: 1, updatedAt: 1 });
+    await record(f, { id: 'conn_mx09', reconnects: 'conn_mx08', why: 'Expired; sign in again', createdAt: 2, updatedAt: 2 });
+    await record(f, { id: 'conn_mx0v', reconnects: 'conn_mx08', why: 'Create the filters', createdAt: 3, updatedAt: 3 });
+    await record(f, { id: 'conn_mx0x', reconnects: 'conn_mx08', why: 'Add the redirect URI first', status: 'requested', createdAt: 4, updatedAt: 4 });
+        await (await connections(f)).reconcile(async () => true);
+    const after = (await (await connections(f)).all()).filter((c) => ['requested', 'connecting', 'expired'].includes(c.status));
+    expect(after.map((c) => c.id)).toEqual(['conn_mx0x']);
+    expect(after[0]!.supersedes).toEqual(['conn_mx08', 'conn_mx09', 'conn_mx0v']);
+    expect((await items(f)).map((item) => [item.id, item.done])).toEqual([['account:conn_mx0x', false]]);
+  });
+
+  it('an Ignored request comes back as the same item when the agent asks again', async () => {
+    const f = await fixture();
+    await record(f, { id: 'conn_gmail', toolkit: 'gmail', mcp: undefined, ownerId: undefined, projectIds: [f.project.id], status: 'requested',
+      why: 'To read invoices', createdAt: 1, updatedAt: 1 });
+    const service = await connections(f);
+    await service.dismiss('org_personal', 'conn_gmail', 'user:owner');
+    expect(await items(f)).toEqual([]);
+    const again = await service.request('org_personal', 'gmail', f.task.id, 'do', 'To read this month\'s invoices');
+    expect(again).toMatchObject({ id: 'conn_gmail', why: 'To read this month\'s invoices' });
+    expect(again.dismissed).toBeUndefined();
+    expect((await items(f)).map((item) => [item.id, item.done])).toEqual([['connection:conn_gmail', false]]);
+  });
+});

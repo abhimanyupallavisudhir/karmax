@@ -47,7 +47,7 @@ import { CONTROL_SERVER_NAME, CONTROL_SOCKET_ENV, CONTROL_TOKEN_ENV, CONTROL_TOO
   startControlBridge, type ControlBridge, type RemoteControlBridge } from './control-bridge.js';
 import { trackProcess } from '../util/processes.js';
 import { isRemoteAgentWorld, remoteAgentEnv, spawnRemoteAgentProcess, turnAgent, type RemoteSpawnedProcess } from './remote-process.js';
-import { exportRemoteAcpSession, multiplexAcpChannel, prepareRemoteAcpTurn, remoteAcpSupported, type RemoteAcpTurn } from './remote-acp.js';
+import { exportRemoteAcpSession, multiplexAcpChannel, OPENCODE_ATTACHMENTS_PLUGIN, prepareRemoteAcpTurn, remoteAcpSupported, type RemoteAcpTurn } from './remote-acp.js';
 import { worldWorkingDirectory } from '../world/types.js';
 import type { AdapterTurn, AgentAdapter, PlatformToolContext, TurnInput } from './types.js';
 import type { World } from '../world/types.js';
@@ -282,6 +282,12 @@ function harnessSpec(input: TurnInput, systemPrompt = input.systemPrompt): Harne
   if (provider === 'opencode') {
     env.OPENCODE_DISABLE_AUTOUPDATE = '1';
     env.OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX = String(OPENCODE_OUTPUT_TOKEN_MAX);
+    // OpenCode offers its `websearch` tool only on its own Zen provider unless
+    // this is set; without it an agent on any other vendor could only guess
+    // URLs for webfetch (admin_docs #8: 16 of 18 fetches 404/403). Exa's
+    // hosted search answers without a key, as Claude Code's and Codex's own
+    // search need none of the person's.
+    env.OPENCODE_ENABLE_EXA = '1';
     env.OPENCODE_CONFIG_CONTENT = JSON.stringify(openCodeConfig(input.profile, !!env[credentialEnv], systemPrompt,
       input.resolvedAuth?.apiKey ? input.resolvedAuth.modelOptions : undefined));
     return { command: process.env.KARMAX_OPENCODE_CMD ?? 'opencode', args: ['acp'], env };
@@ -298,6 +304,11 @@ function harnessSpec(input: TurnInput, systemPrompt = input.systemPrompt): Harne
       env.KIMI_MODEL_PROVIDER_TYPE = 'kimi';
       env.KIMI_MODEL_BASE_URL = process.env.KARMAX_KIMI_BASE_URL ?? 'https://api.kimi.com/coding/v1';
       if (input.profile.effort) env.KIMI_MODEL_THINKING_EFFORT = input.profile.effort;
+      // Kimi Code offers WebSearch only with a search service configured.
+      // `kimi login` writes one (`<base>/search`); a key turn gets the same
+      // service, with the same key, by its documented env channel.
+      env.KIMI_WEB_SEARCH_BASE_URL = `${env.KIMI_MODEL_BASE_URL.replace(/\/+$/, '')}/search`;
+      env.KIMI_WEB_SEARCH_API_KEY = key;
     }
     return { command: process.env.KARMAX_KIMI_CMD ?? localProviderCli('kimi'), args: ['acp'], env };
   }
@@ -617,9 +628,10 @@ export class AcpAdapter implements AgentAdapter {
       const home = remote ? remoteTurn!.home.absolute : localAcpHome(input);
       if (home) spec.args.push(...acpHomeArgs(this.provider, home));
       if (!remote && this.provider === 'antigravity' && !process.env.KARMAX_ANTIGRAVITY_CMD) spec.command = await ensureAntigravityCli();
-      if (workPlugin) {
+      if (this.provider === 'opencode') {
+        const plugins = [...(remoteTurn ? remoteTurn.plugins : [OPENCODE_ATTACHMENTS_PLUGIN.href]), ...(workPlugin ? [workPlugin] : [])];
         const config = JSON.parse(spec.env.OPENCODE_CONFIG_CONTENT!);
-        config.plugin = [...(config.plugin ?? []), workPlugin];
+        config.plugin = [...(config.plugin ?? []), ...plugins];
         spec.env.OPENCODE_CONFIG_CONTENT = JSON.stringify(config);
       }
       // Turn-local controls for a local harness (a sandbox's are made above).

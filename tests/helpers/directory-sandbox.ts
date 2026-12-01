@@ -205,6 +205,7 @@ function fakeCodex(script: string, home: string, meter: SandboxMeter, latency: S
     const reply = (result: unknown) => { meter.events.push(`answer ${request.method}`); send({ id: request.id, result }); };
     if (request.method === 'initialize') reply({});
     else if (request.method === 'account/rateLimits/read') { await delay(latency.accountReadMs); reply({ rateLimits: {} }); }
+    else if (request.method === 'model/list') { await delay(latency.roundTripMs); reply({ data: [{ id: 'gpt-6.2-sol', model: 'gpt-6.2-sol', isDefault: true }], nextCursor: null }); }
     else if (request.method === 'mcpServerStatus/list') {
       await delay(latency.roundTripMs);
       reply({ data: enabled.map((name) => ({ name, tools: { ping: {} } })), nextCursor: null });

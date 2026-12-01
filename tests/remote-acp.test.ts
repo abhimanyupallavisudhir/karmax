@@ -82,8 +82,10 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, KARMAX_TOKEN: process.env.KARMAX_TOKEN,
       MODEL_KEY: process.env.ANTHROPIC_API_KEY, CODING_PLAN_KEY: process.env.ALIBABA_CODING_PLAN_API_KEY, DATABASE_URL: process.env.DATABASE_URL },
       provider: config.provider, model: config.model });
+    record({ plugins: config.plugin || [], enableExa: process.env.OPENCODE_ENABLE_EXA });
     for (const url of config.plugin || []) {
       const plugin = await (await import(url)).default();
+      if (!plugin['shell.env']) continue;
       const output = { env: {} };
       await plugin['shell.env']({}, output);
       record({ shellEnv: output.env });
@@ -306,6 +308,11 @@ describe('remote OpenCode (ACP in a cloud sandbox)', () => {
     // Work secrets reach commands through the plugin only, never the harness.
     expect(init.env.DATABASE_URL).toBeUndefined();
     expect(seen.find((r) => r.shellEnv)?.shellEnv).toEqual({ DATABASE_URL: 'postgres://work-only' });
+    // Web search on, and tavya's attachment check loaded from the sandbox's own copy.
+    const loaded = seen.find((r) => r.plugins);
+    expect(loaded.enableExa).toBe('1');
+    const check = loaded.plugins.find((url: string) => url.endsWith('/opencode-attachments.mjs'));
+    expect(check).toBe(`file://${world.handle.root}/.karmax-injection/agent/acp/opencode-attachments.mjs`);
     // A >128 KiB system prompt travels as a file, a >128 KiB prompt in one line.
     expect(seen.find((r) => 'systemPrompt' in r)).toEqual({ systemPrompt: systemPrompt.length, inline: false });
     expect(seen.find((r) => r.prompt)?.prompt).toBeGreaterThan(128 * 1024);
@@ -425,14 +432,14 @@ describe('remote OpenCode pieces', () => {
     expect(() => remoteAgentCommand('grok', 'grok', ['agent'])).toThrow(/no remote/);
     const env = remoteAgentEnv('opencode', '/w/.karmax-injection/agent/opencode/api', {
       KARMAX_TOKEN: 't', OPENCODE_CONFIG_CONTENT: '{}', OPENCODE_DISABLE_AUTOUPDATE: '1', ANTHROPIC_API_KEY: 'k',
-      OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX: '64000', KARMAX_VAULT_KEY: 'never', XDG_DATA_HOME: '/host/data', DATABASE_URL: 'work-only',
+      OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX: '64000', OPENCODE_ENABLE_EXA: '1', KARMAX_VAULT_KEY: 'never', XDG_DATA_HOME: '/host/data', DATABASE_URL: 'work-only',
     }, ['ANTHROPIC_API_KEY']);
     expect(env).toEqual({
       XDG_DATA_HOME: '/w/.karmax-injection/agent/opencode/api/data',
       XDG_CONFIG_HOME: '/w/.karmax-injection/agent/opencode/api/config',
       OPENCODE_CONFIG_DIR: '/w/.karmax-injection/agent/opencode/api/config/opencode',
       KARMAX_TOKEN: 't', OPENCODE_CONFIG_CONTENT: '{}', OPENCODE_DISABLE_AUTOUPDATE: '1', ANTHROPIC_API_KEY: 'k',
-      OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX: '64000',
+      OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX: '64000', OPENCODE_ENABLE_EXA: '1',
     });
   });
 
