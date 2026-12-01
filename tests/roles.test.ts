@@ -307,7 +307,15 @@ describe('prompt preamble (SPEC §5.4)', () => {
   it('says the final response is posted in the conversation, so answers go there even before a pause', () => {
     const out = assemblePrompt({ profile: profile(), role: 'do', task: { ...task, workflow: 'software-dev' } as any, world });
     expect(out).not.toContain('Your final response notifies nobody');
-    expect(out).toContain('Your final response is posted in the conversation, with what you wrote just before open_pr, pause, update_todo or create_review_info; text before any other tool call folds away with the work. So answer there whatever you were just asked, in full and never as a pointer to an earlier message, even when you then pause.');
+    expect(out).toContain('answer there whatever you were just asked, in full and never as a pointer to an earlier message, even when you then pause.');
+  });
+
+  // #1134: told to answer "in full" there, agents wrote the report, called
+  // open_pr, then wrote it again, and both halves were posted as one reply.
+  it('says the reply is written once, before open_pr or pause, with nothing after', () => {
+    const out = assemblePrompt({ profile: profile(), role: 'do', task: { ...task, workflow: 'software-dev' } as any, world });
+    expect(out).toContain('Your reply is posted in the conversation: everything you write after your last other tool call, before and after open_pr, pause, update_todo or create_review_info, joined as one message;');
+    expect(out).toContain('So write your reply once, as the last thing before open_pr or pause, and nothing after it');
   });
 
   // #797: told only to "use connected apps", agents with nothing in list_connections

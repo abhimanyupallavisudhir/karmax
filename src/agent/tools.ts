@@ -20,6 +20,7 @@ import {
 } from '../platform/platform-request.js';
 import { SUB_TASK_ACTIONS, URGENCY_LEVELS, type AgentWait, type SubTaskAction, type Urgency } from '../domain/types.js';
 import { BRAND } from '../domain/brand.js';
+import { REPLY_ONCE } from './turn-answer.js';
 import { WIKI_ATTEMPT_DESCRIPTION, WIKI_TASK_DESCRIPTION, wikiToolAnswer, wikiVersionQuery } from '../domain/wiki-versions.js';
 import { CLOUD_WORLD_PROVIDERS, isComputerless } from '../domain/computer.js';
 import { NO_COMPUTER_MESSAGE } from '../world/none.js';
@@ -1372,11 +1373,11 @@ export function platformToolHandlers(
       if (!['needs_info', 'needs_permission', 'needs_confirmation', 'blocked'].includes(type))
         return 'invalid type — use needs_info | needs_permission | needs_confirmation | blocked';
       await ctx.raiseToParent({ type: type as 'needs_info' | 'needs_permission' | 'needs_confirmation' | 'blocked', detail: args?.detail ? String(args.detail) : undefined });
-      return `raised to parent: ${type}`;
+      return `raised to parent: ${type}. ${REPLY_ONCE}`;
     },
     async wait_for_subtasks() {
       await ctx.waitForSubtasks();
-      return 'waiting for sub-tasks to finish (or raise)';
+      return `waiting for sub-tasks to finish (or raise). ${REPLY_ONCE}`;
     },
     async start_job(args) {
       const command = String(args?.command ?? '').trim();
@@ -1454,14 +1455,15 @@ export function platformToolHandlers(
       if (needsInput) {
         const who = needsInput.audience?.join(', ')
           ?? 'whoever answers this task\'s questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience)';
-        return `Asking ${who}. End your turn now${needsInput.message ? '' : ' with the question as your final response'}; you will be resumed with their answer, ${jobs.length ? `when ${jobs.join(', ')} ${jobs.length > 1 ? 'finish' : 'finishes'}, ` : ''}or after ${Math.round(minutes)} min to carry on without it.`;
+        return `Asking ${who}. End your turn now${needsInput.message ? '' : ': your reply is the question'}; you will be resumed with their answer, ${jobs.length ? `when ${jobs.join(', ')} ${jobs.length > 1 ? 'finish' : 'finishes'}, ` : ''}or after ${Math.round(minutes)} min to carry on without it. ${REPLY_ONCE}`;
       }
       // pramana#22: an agent paused, then ended its turn with two questions that showed nobody Needs input.
       // krmax#752: the reply itself mentions nobody; whether someone must see it is the agent's call.
-      const asking = 'Your final response alerts nobody: if it asks something, call pause again with needs_input: true; if someone must act on it, notify them.';
+      // #1134: told here to answer "in your final response", agents restated the reply they had written just before.
+      const reply = `${REPLY_ONCE} It answers anything you were just asked, and alerts nobody: if it asks something, call pause again with needs_input: true; if someone must act on it, notify them.`;
       return jobs.length
-        ? `Waiting for ${jobNames.length === jobs.length ? jobNames.join(', ') : jobs.join(', ')} (at most ${Math.round(minutes)} min). End your turn now, answering in your final response anything you were just asked; you will be resumed when ${jobs.length > 1 ? 'they finish' : 'it finishes'}, a message arrives, or the time is up. ${asking}`
-        : `Pausing for ${Math.round(minutes)} min. End your turn now, answering in your final response anything you were just asked; you will be resumed then, or sooner if a message arrives. ${asking}`;
+        ? `Waiting for ${jobNames.length === jobs.length ? jobNames.join(', ') : jobs.join(', ')} (at most ${Math.round(minutes)} min). End your turn now; you will be resumed when ${jobs.length > 1 ? 'they finish' : 'it finishes'}, a message arrives, or the time is up. ${reply}`
+        : `Pausing for ${Math.round(minutes)} min. End your turn now; you will be resumed then, or sooner if a message arrives. ${reply}`;
     },
     async create_branch(args) {
       try {
@@ -1997,7 +1999,7 @@ export function platformToolHandlers(
         ? await (platformRequest('GET', `/api/tasks/${encodeURIComponent(ctx.taskId)}/todos`) as Promise<{ items?: TodoItem[] }>)
           .then((list) => openAgentTodosNote(list.items ?? []), () => undefined)
         : undefined;
-      return `pull request requested; ${open ? `${open} Then finish this turn.` : 'finish this turn now'}`;
+      return `pull request requested; ${open ? `${open} Then finish this turn.` : 'finish this turn now.'} ${REPLY_ONCE}`;
     },
     async resolve_decision(args) {
       const t = parseTransition(args);
@@ -2010,7 +2012,7 @@ export function platformToolHandlers(
       if (!['confirm', 'revise', 'reject'].includes(action)) return 'invalid confirm decision — use action: confirm | revise | reject';
       if (args?.otherAttempts !== undefined && !['keep', 'cancel'].includes(args.otherAttempts)) return 'otherAttempts must be keep or cancel';
       await ctx.confirmDecision({ otherAttempts: args?.otherAttempts, action: action as 'confirm' | 'revise' | 'reject', text: args?.text ? String(args.text) : undefined });
-      return `confirm decision recorded: ${action}`;
+      return `confirm decision recorded: ${action}. ${REPLY_ONCE}`;
     },
   };
   const capturedTrace = currentTiming();

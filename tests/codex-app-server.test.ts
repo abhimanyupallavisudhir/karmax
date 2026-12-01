@@ -5,6 +5,7 @@ import path from 'node:path';
 import { CodexAdapter, codexDynamicTools, isRecoverableRemoteCodexCredentialFailure } from '../src/agent/codex.js';
 import { providerFailure } from '../src/agent/limits.js';
 import { SDK_CONTROL_TOOL_NAMES } from '../src/agent/tools.js';
+import { REPLY_ONCE } from '../src/agent/turn-answer.js';
 
 const STUB = `#!/usr/bin/env node
 const fs = require('fs');
@@ -356,7 +357,7 @@ describe('CodexAdapter app-server security policy', () => {
     // …and the app-server got a successful tool result back.
     expect(requests.find((r) => r.id === 5000)?.result).toMatchObject({
       success: true,
-      contentItems: [{ type: 'inputText', text: 'confirm decision recorded: confirm' }],
+      contentItems: [{ type: 'inputText', text: `confirm decision recorded: confirm. ${REPLY_ONCE}` }],
     });
   });
 
