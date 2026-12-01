@@ -564,7 +564,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     {
       description:
         'Ask named people, teams, or Avatārs for what only a person can give: an approval, a secret, an action in the real world, a personal decision. ' +
-        'For anything an agent could answer, end your turn with the question instead; it goes to your task\'s usual input route (a sub-task\'s parent, else its Responder). ' +
+        'For anything an agent could answer, ask with pause (needs_input, no minutes) instead; it goes to your task\'s usual input route (a sub-task\'s parent, else its Responder). ' +
         'This pauses your task at its exact stage and ends your turn. A reply resumes you, and the answer or question you end that turn with reaches them too. ' +
         'Audience selectors: avatar:<task id>, user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all. ' +
         'Discover valid choices with platform_request GET /api/agent/escalation-targets. ' +

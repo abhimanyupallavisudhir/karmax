@@ -157,7 +157,9 @@ describe('software-dev: every branch of a task lands as its own pull request', (
       docsCommit,
       '@ship docs',
       '@write feature.js :: export const feature = 1;',
+      // An ask (a form) keeps the task in Do; a turn that asks nothing would finish (#1119).
       '@incomplete',
+      '@say Finish the feature too?\\n```form\\n{"label": "Finish the feature too?", "options": ["Yes", "No"]}\\n```',
     ].join('\n'));
     const files = async () => ((await view(handle)).reviewInfo?.changedFiles ?? []) as string[];
     const { child } = await pullRequest(handle, 1);

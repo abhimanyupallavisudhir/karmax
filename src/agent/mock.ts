@@ -38,7 +38,8 @@ import { spawn } from 'node:child_process';
  *   @namedjob <name> :: <command>   the same, with a name
  *   @pause <minutes> [:: last]      the pause tool: a timed pause, or (`last`) also wait
  *                                   for the job this turn started last; `:: input [<urgency>]
- *                                   [-- <question>]` sets needs_input (combinable with `last`)
+ *                                   [-- <question>]` sets needs_input (combinable with `last`);
+ *                                   `@pause :: input …` (no minutes) asks until answered
  *   @subagents <n>                  report in-harness sub-agents (Task tool) still running:
  *                                   N this turn, then N-1, … draining by one each turn until
  *                                   0 — models sub-agents that settle over several turns
@@ -304,7 +305,7 @@ export class MockAdapter implements AgentAdapter {
           const urgency = words.find((word) => ['low', 'normal', 'high', 'critical'].includes(word));
           const asks = words.includes('input')
             ? { needs_input: true, ...(urgency ? { urgency } : {}), ...(question?.trim() ? { message: question.trim() } : {}) } : {};
-          outputs.push(await platformToolHandlers(input.world, ctx).pause!({ minutes: Number(minutes.trim()), ...(jobs ? { jobs } : {}), ...asks }));
+          outputs.push(await platformToolHandlers(input.world, ctx).pause!({ ...(minutes.trim() ? { minutes: Number(minutes.trim()) } : {}), ...(jobs ? { jobs } : {}), ...asks }));
           complete = false;
           break;
         }

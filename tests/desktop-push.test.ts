@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import { appGrantFixture, type AppGrantFixture } from './helpers/app-grants.js';
 import { DesktopPushSockets } from '../src/collaboration/desktop-push.js';
+import { Gateway } from '../src/gateway/server.js';
 import { PushDeliveryAdapter } from '../src/collaboration/push-delivery.js';
 import { generateVapidKeys } from '../src/collaboration/web-push.js';
 import type { InboxItem } from '../src/domain/types.js';
@@ -71,6 +72,27 @@ describe('desktop push devices', () => {
   it('is skipped, not retried, while no connection announced it', async () => {
     await f.call('POST', '/api/user/push-subscriptions', { cookie: f.cookie }, { kind: 'desktop', key: 'desk-key-absent-00000000' });
     await expect(adapter().deliver({ inbox: inbox('inbox_absent') })).resolves.toBeUndefined();
+  });
+
+  // The console announces its device in the socket's onopen, before the gateway
+  // has decided who the socket is (CI #3338: a reload's announcement was lost
+  // and the desktop app got no push on that connection).
+  it('keeps an announcement sent as the connection opens, before the gateway has read who it is', async () => {
+    const device = (await f.call('POST', '/api/user/push-subscriptions', { cookie: f.cookie }, { kind: 'desktop', key: 'desk-key-early-000000000' })).body;
+    // Reading who the socket is takes a moment, as on a loaded host.
+    const proto = Gateway.prototype as any;
+    const socketAuth = proto.socketAuth;
+    proto.socketAuth = async function (this: unknown, ...args: unknown[]) {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      return socketAuth.apply(this, args);
+    };
+    try {
+      const ws = new WebSocket(`${f.g.url.replace('http:', 'ws:')}/ws`, { headers: { cookie: f.cookie, origin: f.g.url } });
+      ws.once('open', () => ws.send(JSON.stringify({ type: 'push-device', deviceId: device.id })));
+      await waitFor(() => sockets.connected(device.id) === 1);
+      expect(sockets.connected(device.id)).toBe(1);
+      ws.close();
+    } finally { proto.socketAuth = socketAuth; }
   });
 
   it('ignores an announcement of a device that is not the person\'s own, and stops at sign-out', async () => {
