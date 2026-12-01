@@ -137,16 +137,17 @@ describe('events through an agent\'s task token', () => {
     try {
       const listed = await storeOf();
       expect(listed.map((t: any) => t.id)).toEqual(['project-wiki', 'repair-github-workflow', 'build-planned-issues', 'triage-issues',
-        'update-dependencies', 'tag-tasks', 'fix-errors', 'chat-requests']);
-      expect(listed.every((t: any) => t.repeatable)).toBe(true);
+        'update-dependencies', 'tag-tasks', 'fix-errors', 'chat-requests', 'avatar']);
+      // Every one but the project's Avatār (saved, never run: tests/judge.test.ts) is an automation.
+      expect(listed.filter((t: any) => !t.repeatable).map((t: any) => t.id)).toEqual(['avatar']);
       // Nothing from the store waits for a person at Review: what may change
       // code gets an agent Reviewer, the rest confirms itself.
       const reviewer = { layers: [{ kind: 'agent', maxRevisions: 3 }] }, auto = { layers: [] };
       expect(Object.fromEntries(listed.map((t: any) => [t.id, t.task.params.confirm]))).toEqual({ 'project-wiki': auto,
         'repair-github-workflow': reviewer, 'build-planned-issues': reviewer, 'triage-issues': auto, 'update-dependencies': reviewer,
-        'tag-tasks': auto, 'fix-errors': reviewer, 'chat-requests': reviewer });
+        'tag-tasks': auto, 'fix-errors': reviewer, 'chat-requests': reviewer, avatar: undefined });
       expect(Object.fromEntries(listed.map((t: any) => [t.id, t.missing]))).toEqual({ 'project-wiki': [], 'repair-github-workflow': ['github'],
-        'build-planned-issues': ['github'], 'triage-issues': ['github'], 'update-dependencies': ['repository'], 'tag-tasks': [], 'fix-errors': ['repository'], 'chat-requests': ['chat'] });
+        'build-planned-issues': ['github'], 'triage-issues': ['github'], 'update-dependencies': ['repository'], 'tag-tasks': [], 'fix-errors': ['repository'], 'chat-requests': ['chat'], avatar: [] });
       expect(listed[0]).toMatchObject({ name: 'Maintain the project wiki', runOnInstall: true });
 
       // The wiki keeps itself current: installing it writes the wiki now, then weekly.
@@ -189,8 +190,28 @@ describe('events through an agent\'s task token', () => {
       const published = await maintainer.request('POST', '/api/organizations/org_personal/task-store', { taskId: reinstalled.id, name: 'Ours' })
         .catch((error: Error) => error.message);
       expect(String(published)).toMatch(/not found|missing capability/);
-      expect(await storeOf()).toHaveLength(8);
+      expect(await storeOf()).toHaveLength(9);
     } finally { dev.restore(); maintainer.restore(); }
+  });
+
+  it('an agent installs the project’s Avatār only with the authority it grants, and once', async () => {
+    for (const level of ['developer', 'maintainer']) {
+      const a = await agent(level);
+      try {
+        const refused = await a.request('POST', `/api/projects/${projectId}/task-store/avatar`).catch((error: Error) => error.message);
+        expect(String(refused)).toMatch(/more authorization than you have/);
+      } finally { a.restore(); }
+    }
+    expect(await store.listAvatars(projectId)).toEqual([]);
+    const admin = await agent('superadmin');
+    try {
+      const installed = json(await admin.request('POST', `/api/projects/${projectId}/task-store/avatar`));
+      expect(installed.params).toMatchObject({ template: 'avatar', draft: true, judge: { approves: true, answers: true, reviews: true } });
+      expect(json(await admin.request('POST', `/api/projects/${projectId}/task-store/avatar`)).id).toBe(installed.id);
+      expect(json(await admin.request('GET', `/api/projects/${projectId}/task-store`)).tasks.find((t: any) => t.id === 'avatar').installed).toEqual([installed.id]);
+      expect(json(await admin.request('DELETE', `/api/tasks/${installed.id}`))).toEqual({ ok: true });
+      expect(await store.getSettings(projectId, '__common__')).toEqual({});
+    } finally { admin.restore(); }
   });
 
   it('updates dependencies weekly once the project has a repository, and tags tasks daily', async () => {

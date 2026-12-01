@@ -3,6 +3,8 @@ import type { Store } from '../store/db.js';
 import { attenuate, type Capability } from './capabilities.js';
 import type { AuthorizationService } from './authorization.js';
 import { ValidationError } from './errors.js';
+import { NO_DUTIES, type JudgeDuties } from '../domain/judge.js';
+import { projectJudge } from './judge.js';
 
 /**
  * An Avatar is a task marked Avatar (`params.avatar`, wiki features/avatars):
@@ -20,27 +22,45 @@ export function avatarPrincipal(id: string): string {
 /** Who may call an Avatar when its setting names nobody. */
 export const DEFAULT_AVATAR_CALLERS = ['@project'];
 
-/** The roles a fork can play: the main agent, a Responder (or an escalation
- * answered), a Reviewer (or an approval decided), an agent called in with @. */
+/** The roles a fork can play, as an Avatār's setting lists them ("Forked
+ * as"): the main agent, a Responder (or an escalation answered), a Reviewer,
+ * an agent called in with @. */
 export const AVATAR_ROLES = ['do', 'responder', 'confirm', 'agent'] as const;
-export type AvatarRole = typeof AVATAR_ROLES[number];
+/** What a fork is called for: one of those roles, or `decide` — a request
+ * routed to it (permission, authorization, vault credential, app connection),
+ * decided by a task the platform starts (`callAvatar`). An ordinary Avatār's
+ * Reviewer role covers it; the project's judge's `approves` duty governs it. */
+export type AvatarRole = typeof AVATAR_ROLES[number] | 'decide';
+const isStoredRole = (role: unknown): role is typeof AVATAR_ROLES[number] => (AVATAR_ROLES as readonly unknown[]).includes(role);
 
 /** How each role reads in a sentence ("can't be forked as a Reviewer"). */
 export const AVATAR_ROLE_LABELS: Record<AvatarRole, string> = {
   do: 'a task’s agent', responder: 'a Responder', confirm: 'a Reviewer', agent: 'an agent called in with @',
+  decide: 'the one who decides requests',
 };
 
 /** The Avatar role a workflow role or participant key plays. */
 export function avatarRoleOf(role: string): AvatarRole {
   if (role === 'responder') return 'responder';
+  if (role === 'decide') return 'decide';
   if (role.startsWith('confirm')) return 'confirm';
   if (role.startsWith('agent')) return 'agent';
   return 'do';
 }
 
-/** Whether an Avatar may be forked to play `role` (none listed: any). */
-export function avatarAllows(avatar: Pick<Avatar, 'roles'>, role: string): boolean {
-  return !avatar.roles?.length || avatar.roles.includes(avatarRoleOf(role));
+/** Whether an Avatar may be forked to play `role`. The project's judge does
+ * exactly what its duties say (each one role, nothing else: never a directed
+ * agent); any other Avatār, the roles it lists (none listed: any), its
+ * Reviewer deciding the requests routed to it. */
+export function avatarAllows(avatar: Pick<Avatar, 'roles' | 'duties'>, role: string): boolean {
+  const purpose = avatarRoleOf(role);
+  if (avatar.duties) {
+    return purpose === 'decide' ? avatar.duties.approves
+      : purpose === 'responder' ? avatar.duties.answers
+        : purpose === 'confirm' ? avatar.duties.reviews : false;
+  }
+  const stored = purpose === 'decide' ? 'confirm' : purpose;
+  return !avatar.roles?.length || avatar.roles.includes(stored);
 }
 
 /** The Avatar setting stored on a task, or undefined for an ordinary task. */
@@ -73,9 +93,18 @@ export function normalizeAvatarSetting(raw: unknown): AvatarSetting | null {
     if (typeof selector !== 'string' || !CALLER.test(selector.trim()))
       throw new ValidationError(`avatar.callableBy: ${JSON.stringify(selector)} is not a person, team or group selector`);
   }
-  if (record.roles !== undefined && (!Array.isArray(record.roles) || record.roles.some((role) => !AVATAR_ROLES.includes(role as AvatarRole))))
+  if (record.roles !== undefined && (!Array.isArray(record.roles) || record.roles.some((role) => !isStoredRole(role))))
     throw new ValidationError(`avatar.roles must list roles among ${AVATAR_ROLES.join(', ')}`);
   return avatarSetting({ avatar: record })!;
+}
+
+/** What the project's judge may be forked for: its duties while it decides
+ * (none until then: src/platform/judge.ts). A task that says it is a judge
+ * but is not the project's (`params.judge`) does nothing. Other Avatārs: none. */
+async function judgeDutiesOf(store: Store, task: TaskRecord): Promise<{ duties?: JudgeDuties }> {
+  const judge = await projectJudge(store, task.projectId);
+  if (judge?.task.id === task.id) return { duties: judge.active ? judge.duties : { ...NO_DUTIES } };
+  return task.params.judge !== undefined && task.params.judge !== false ? { duties: { ...NO_DUTIES } } : {};
 }
 
 /** The Avatar a task is, read off the task itself. */
@@ -96,6 +125,7 @@ export async function avatarOfTask(store: Store, task: TaskRecord): Promise<Avat
     callableBy: setting.callableBy,
     forksMayBeAvatars: !!setting.forksMayBeAvatars,
     roles: setting.roles ?? [],
+    ...(await judgeDutiesOf(store, task)),
     authorization: {
       level: stored.level ?? stored.profileId ?? 'developer',
       scope: stored.scope ?? 'projects',
@@ -186,7 +216,9 @@ export async function avatarForRole(store: Store, task: { taskId: string; projec
  * an approval to decide) plays the role it was called for (`_avatarRole`). */
 export async function avatarRoleFor(store: Store, taskId: string, role: string): Promise<AvatarRole> {
   const purpose = avatarRoleOf(role) === 'do' ? (await store.getTask(taskId))?.params?._avatarRole : undefined;
-  return AVATAR_ROLES.includes(purpose as AvatarRole) ? purpose as AvatarRole : avatarRoleOf(role);
+  // Called in as a Reviewer (before `decide`), a task's main agent was deciding a request.
+  if (purpose === 'confirm' || purpose === 'decide') return 'decide';
+  return isStoredRole(purpose) ? purpose : avatarRoleOf(role);
 }
 
 /** The Avatar whose authority backs a task's stored authorization

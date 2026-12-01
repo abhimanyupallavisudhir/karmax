@@ -6106,11 +6106,13 @@ export class Store {
         (await deleteRows(this.db, 'delivery_outbox', 'inboxId', stale));
         (await deleteRows(this.db, 'inbox', 'id', stale));
       }
-      for (const [id, entry] of rows) {
+      // Each row its own eventSeq: (userId, eventSeq, kind) is unique, so
+      // alerts raised by one run would otherwise keep only the first.
+      for (const [index, [id, entry]] of [...rows].entries()) {
         const inserted = (await this.db.prepare(`INSERT OR IGNORE INTO inbox
           (id, organizationId, userId, eventSeq, taskId, kind, urgency, unread, actionable, createdAt, subject)
           VALUES (?, ?, ?, ?, ?, 'escalated', ?, 1, 1, ?, ?)`).run(
-          id, entry.organizationId, entry.userId, createdAt * 1000, `service-limit:${entry.key}`, urgencyRank(entry.urgency), createdAt,
+          id, entry.organizationId, entry.userId, createdAt * 1000 + index, `service-limit:${entry.key}`, urgencyRank(entry.urgency), createdAt,
           JSON.stringify({ ...entry.subject, kind: 'service-limit' })));
         if (!Number(inserted.changes) || !entry.deliver) continue;
         // Email is the notifier's own (service-limits).

@@ -184,8 +184,15 @@ export async function task(api: Api, args: string[], out: Output, flags: Record<
       out.result({ signal: action }, `${action[0]!.toUpperCase()}${action.slice(1)} sent.`);
       return 0;
     }
+    // A permanent co-ordinator (a CEO) has no Cancel: a person retires it (wiki features/coordinator § Retiring).
+    case 'retire': {
+      const target = await resolveTask(api, rest[0], workspace);
+      await api.post(`/api/tasks/${encodeURIComponent(target.taskId)}/stage`, { target: 'cancelled' });
+      out.result({ retired: true }, 'Retired.');
+      return 0;
+    }
     default:
-      throw new CliError('usage: tavya task new|list|show|open|logs|say|confirm|cancel|retry', EXIT.usage);
+      throw new CliError('usage: tavya task new|list|show|open|logs|say|confirm|cancel|retry|retire', EXIT.usage);
   }
 }
 

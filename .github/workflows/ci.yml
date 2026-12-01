@@ -25,21 +25,20 @@ jobs:
     name: workflows + typecheck
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
-      ACTIONLINT_VERSION: '1.7.12'
-      ACTIONLINT_LINUX_AMD64_SHA256: '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       # Pin both the release and archive digest.
+      - uses: ./.github/actions/pinned-download
+        with:
+          url: https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          sha256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+          path: ${{ runner.temp }}/actionlint.tar.gz
       - name: Install actionlint
         run: |
-          archive="$RUNNER_TEMP/actionlint.tar.gz"
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" -o "$archive"
-          echo "${ACTIONLINT_LINUX_AMD64_SHA256}  $archive" | sha256sum -c -
-          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint" -version
 
       - name: Validate every repository workflow
@@ -122,10 +121,15 @@ jobs:
           key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}
       # Nothing here installs from the runner image's Microsoft source, and some
       # runners get a 403 for it, which fails every apt step below (CI #3132).
-      - name: Drop the runner's Microsoft apt source
+      # The Ubuntu mirrors answer 503s and stall for minutes (CI #3246, #3324):
+      # every apt fetch below, Playwright's included, retries with apt's own
+      # exponential backoff instead of failing the job at the first one.
+      - name: Drop the runner's Microsoft apt source and retry apt fetches
         run: |
           mapfile -t sources < <(grep -lr packages.microsoft.com /etc/apt/sources.list.d || true)
           if [ "${#sources[@]}" -gt 0 ]; then sudo rm -f "${sources[@]}"; fi
+          printf '%s\n' 'Acquire::Retries "8";' 'Acquire::http::Timeout "30";' 'Acquire::https::Timeout "30";' \
+            | sudo tee /etc/apt/apt.conf.d/80-karmax-retries
       - name: Install Chromium for browser regressions
         if: steps.browsers.outputs.cache-hit != 'true'
         run: npx playwright install --with-deps chromium
@@ -138,24 +142,31 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends age gnupg oathtool pass pass-extension-otp
-          archive="$RUNNER_TEMP/gopass.tar.gz"
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 'https://github.com/gopasspw/gopass/releases/download/v1.17.2/gopass-1.17.2-linux-amd64.tar.gz' -o "$archive"
-          echo "95df834e451dec445565b8132efd4d9d18cb889b56d0fc65382d4ac3efdefb08  $archive" | sha256sum -c -
-          tar -xzf "$archive" -C "$RUNNER_TEMP" gopass
+      - uses: ./.github/actions/pinned-download
+        with:
+          url: https://github.com/gopasspw/gopass/releases/download/v1.17.2/gopass-1.17.2-linux-amd64.tar.gz
+          sha256: 95df834e451dec445565b8132efd4d9d18cb889b56d0fc65382d4ac3efdefb08
+          path: ${{ runner.temp }}/gopass.tar.gz
+      - name: Install gopass
+        run: |
+          tar -xzf "$RUNNER_TEMP/gopass.tar.gz" -C "$RUNNER_TEMP" gopass
           sudo install "$RUNNER_TEMP/gopass" /usr/local/bin/gopass
 
       - uses: ./.github/actions/temporal-cli
 
       # The suite covers the current gopass release; the older one needs a
       # single extra run of the interop file, not one per shard.
+      - if: matrix.shard == 1
+        uses: ./.github/actions/pinned-download
+        with:
+          url: https://github.com/gopasspw/gopass/releases/download/v1.16.1/gopass-1.16.1-linux-amd64.tar.gz
+          sha256: be77309ba4491cedfb847155380fc04c3f356231d368721ee3c69b77ab0c0eb7
+          path: ${{ runner.temp }}/gopass-1.16.1.tar.gz
       - name: Verify gopass 1.16.1 compatibility
         if: matrix.shard == 1
         run: |
           mkdir -p "$RUNNER_TEMP/gopass-1.16.1"
-          archive="$RUNNER_TEMP/gopass-1.16.1.tar.gz"
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 'https://github.com/gopasspw/gopass/releases/download/v1.16.1/gopass-1.16.1-linux-amd64.tar.gz' -o "$archive"
-          echo "be77309ba4491cedfb847155380fc04c3f356231d368721ee3c69b77ab0c0eb7  $archive" | sha256sum -c -
-          tar -xzf "$archive" -C "$RUNNER_TEMP/gopass-1.16.1" gopass
+          tar -xzf "$RUNNER_TEMP/gopass-1.16.1.tar.gz" -C "$RUNNER_TEMP/gopass-1.16.1" gopass
           GOPASS_BIN="$RUNNER_TEMP/gopass-1.16.1/gopass" npx vitest run tests/git-pass-interop.test.ts
 
       # Authenticated pulls (node:22, node:22-slim in the Docker suites) avoid

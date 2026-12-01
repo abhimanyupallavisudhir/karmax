@@ -4239,6 +4239,11 @@ html[data-theme="dark"] .github-signin-btn:active,
 .tf-avatar-roles input { width: auto; margin: 0; padding: 0; }
 .tf-avatar-forks { grid-column: 1 / -1; display: inline-flex; align-items: center; gap: 6px; width: max-content; font-size: var(--fs-12); font-weight: 600; color: var(--ink-2); cursor: pointer; }
 .tf-avatar-forks input { width: auto; margin: 0; padding: 0; }
+.tf-judge { display: contents; }
+.tf-judge-can { font-size: var(--fs-12); color: var(--ink); }
+.tf-judge-duties { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: var(--fs-12); color: var(--ink-2); }
+.tf-judge-duties label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+.tf-judge-duties input { width: auto; margin: 0; padding: 0; }
 .avatar-chip { color: var(--accent); }
 /* Permanent co-ordinator (wiki features/coordinator): the form's last row,
    shaped like the Avatār's; its interval sits on the same line. */
@@ -5287,6 +5292,13 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 .sign-out-stopping li { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .sign-out-stopping li a { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sign-out-actions { display: flex; justify-content: flex-end; gap: 8px; }
+/* Retire a permanent co-ordinator (its stage menu). */
+.retire-dialog { width: min(420px, calc(100vw - 32px)); display: flex; flex-direction: column; gap: 12px; }
+.retire-dialog::backdrop { background: rgb(0 0 0 / .35); }
+.retire-dialog p { margin: 0; color: var(--ink-2); }
+.retire-head { display: flex; align-items: center; gap: 8px; }
+.retire-head h2 { margin: 0; font-size: var(--fs-15); font-weight: 650; }
+.retire-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .files-share-others summary { cursor: pointer; color: var(--ink-2); font-size: var(--fs-13); }
 .files-share-others ul { list-style: none; margin: 8px 0 0; padding: 0; }
 .files-share-others li { display: flex; align-items: center; gap: 8px; padding: 4px 0; font-family: var(--font-mono); font-size: var(--fs-12); }

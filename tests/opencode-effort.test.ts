@@ -136,15 +136,21 @@ describe.skipIf(!haveOpenCode)('the chosen effort on the request OpenCode sends'
     return { sent, notes, sessionId };
   }
 
-  it('reaches each vendor in its own parameter', async () => {
-    expect((await turn('google/gemini-4-neon', 'medium')).sent.generationConfig.thinkingConfig.thinkingLevel).toBe('medium');
-    expect((await turn('xai/grok-4.7', 'xhigh')).sent.reasoning.effort).toBe('xhigh');
-    expect((await turn('moonshotai/kimi-k3', 'max')).sent.reasoning_effort).toBe('max');
-    expect((await turn('deepseek/deepseek-v4-pro', 'high')).sent.reasoning_effort).toBe('high');
-    expect((await turn('openai/gpt-6.1-sol', 'max')).sent.reasoning.effort).toBe('max');
-    expect((await turn('openrouter/google/gemini-4-neon', 'xhigh')).sent.reasoning.effort).toBe('xhigh');
+  // One test per vendor, each with its own time limit. Seven turns in one test
+  // ran past 120 s on CI while every turn's startup waited for OpenCode's npm
+  // install (task #1141, tests/opencode-startup.test.ts); a turn takes ~4 s now.
+  const VENDORS: [model: string, effort: string, read: (sent: any) => unknown][] = [
+    ['google/gemini-4-neon', 'medium', (sent) => sent.generationConfig.thinkingConfig.thinkingLevel],
+    ['xai/grok-4.7', 'xhigh', (sent) => sent.reasoning.effort],
+    ['moonshotai/kimi-k3', 'max', (sent) => sent.reasoning_effort],
+    ['deepseek/deepseek-v4-pro', 'high', (sent) => sent.reasoning_effort],
+    ['openai/gpt-6.1-sol', 'max', (sent) => sent.reasoning.effort],
+    ['openrouter/google/gemini-4-neon', 'xhigh', (sent) => sent.reasoning.effort],
     // tavya's own Kimi Code provider sent no effort at all before.
-    expect((await turn('kimi/k3', 'max')).sent.reasoning_effort).toBe('max');
+    ['kimi/k3', 'max', (sent) => sent.reasoning_effort],
+  ];
+  it.each(VENDORS)('reaches %s in its own parameter (%s)', async (model, effort, read) => {
+    expect(read((await turn(model, effort)).sent)).toBe(effort);
   }, 120_000);
 
   it('leaves the model at its own default when none is chosen (OpenCode\'s ACP picked the lowest)', async () => {

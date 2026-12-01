@@ -51,6 +51,7 @@ Tasks
            [--network full|basic]        … basic: registries, Git, AI APIs are enough
   task list|templates|show|open|logs [-f]|say   Follow and steer tasks; list the templates
   task confirm|cancel|retry [<task>]
+  task retire [<task>]                   Stop a permanent co-ordinator (a CEO) for good; it has no cancel
   todo [<task>]                          The task's to-do list: what its agent does, what it waits on from you
                                          (its questions and requests too, with where to answer them)
   todo show [<task>] <id>                One item in full, its markdown body
