@@ -221,6 +221,10 @@ async function seedEveryKind(f: Awaited<ReturnType<typeof fixture>>, kind: Decis
     case 'repository-access': return void await f.store.kvSet(`repository-access:request:${org}:${taskId}:racc_1`, JSON.stringify({ id: 'racc_1',
       type: 'repository-access', organizationId: org, taskId, projectId: f.project.id, repositoryId: 'repo', slug: 'acme/site', userId: 'dev', login: 'dev-gh',
       role: 'push', approvers: [{ userId: 'owner', login: 'ann-gh' }], recipients: ['owner'], status: 'pending', createdAt: now }));
+    case 'elicitation': return void await f.store.kvSet(`mcp-elicitation:${taskId}:el_1`, JSON.stringify({ id: 'el_1', organizationId: org, projectId: f.project.id,
+      taskId, role: 'do', source: { kind: 'account', connectionId: 'conn_mine', label: 'Gmail', server: 'gmailmcp.googleapis.com' }, deciders: { userId: 'owner' },
+      tool: 'create_filter', request: { mode: 'form', message: 'Create a filter for mail from github.com?', requestedSchema: { type: 'object', properties: {} } },
+      fingerprint: 'f', status: 'open', createdAt: now }));
     case 'review': case 'review-named': return;
   }
 }

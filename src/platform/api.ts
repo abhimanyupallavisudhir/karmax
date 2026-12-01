@@ -4427,6 +4427,17 @@ export class KarmaxApi {
         return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}),
           ...(may ? { dismissRoute: resolve('/api/repository-access-requests', raw.request.id) } : {}) };
       }
+      case 'elicitation': {
+        // The person whose connection it is; a project's or a Tools connection's: who keeps it (wiki features/mcp-elicitation).
+        const r = raw.request;
+        const deciders = r.deciders;
+        const may = 'userId' in deciders ? !!userId && deciders.userId === userId
+          : await check(deciders.capability, deciders.projectId ? { projectId: deciders.projectId } : { organizationId });
+        const waitingOn = may ? undefined : 'userId' in deciders ? (await this.deps.store.userDisplayName(deciders.userId)) ?? undefined
+          : await this.holdersText(organizationId, [{ capabilities: [deciders.capability], ...(deciders.projectId ? { projectId: deciders.projectId } : {}) }]);
+        return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}),
+          ...(may ? { dismissRoute: { method: 'POST', path: `/api/tasks/${encodeURIComponent(r.taskId)}/elicitations/${encodeURIComponent(r.id)}/dismiss` } } : {}) };
+      }
       case 'spend': {
         // Cards are a project's or an organization's: payment:write there decides (SPEC §8).
         const may = await check('payment:write', { projectId: task.projectId });
