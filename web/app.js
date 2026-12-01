@@ -34871,6 +34871,8 @@ async function renderSitePage(path = '/docs') {
     if (PUBLIC_PATH.test(anchor.getAttribute('href'))) anchor.dataset.public = '';
   }
   for (const table of template.content.querySelectorAll('table')) {
+    const scroller = table.closest('.md-table-scroll');
+    if (scroller) { scroller.classList.add('docs-table'); continue; }
     const wrap = document.createElement('div');
     wrap.className = 'docs-table';
     table.replaceWith(wrap);
