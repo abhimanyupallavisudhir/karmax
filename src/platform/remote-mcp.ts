@@ -1,11 +1,12 @@
 import type http from 'node:http';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { createMcpHandler } from '@modelcontextprotocol/server';
 import { createPlatformMcpServer, httpOps } from './mcp.js';
 import { BRAND } from '../domain/brand.js';
 
 /**
  * tavya as a remote MCP server: `https://tavya.io/mcp` (Streamable HTTP,
- * stateless, JSON responses). Clients add it with
+ * stateless). It speaks MCP 2026-07-28 to a client that asks for it, and
+ * 2025-11-25 (no session) to one that initializes. Clients add it with
  * `claude mcp add --transport http tavya https://tavya.io/mcp` and sign in with
  * OAuth (`oauth-routes.ts`), or send `Authorization: Bearer $TAVYA_TOKEN`.
  *
@@ -79,17 +80,23 @@ export async function serveRemoteMcp(req: http.IncomingMessage, res: http.Server
     res.writeHead(405, { allow: 'POST', 'content-type': 'application/json' });
     return void res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32000, message: 'Method not allowed' }, id: null }));
   }
-  let body: unknown;
-  try { body = JSON.parse((await readBody(req)).toString('utf8')); } catch (e) {
-    res.writeHead(400, { 'content-type': 'application/json' });
+  let body: Buffer;
+  try { body = await readBody(req); } catch (e) {
+    res.writeHead(413, { 'content-type': 'application/json' });
     return void res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32700, message: e instanceof Error ? e.message : 'Parse error' }, id: null }));
   }
-  const server = createPlatformMcpServer(httpOps(options.apiBaseUrl, options.bearer, options.internalHeaders),
-    { tools: REMOTE_MCP_TOOLS, notes: REMOTE_MCP_TOOL_NOTES, name: BRAND });
-  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
-  res.once('close', () => { void transport.close(); void server.close(); });
-  await server.connect(transport);
-  await transport.handleRequest(req, res, body);
+  const ops = httpOps(options.apiBaseUrl, options.bearer, options.internalHeaders);
+  // One server per request, for whichever revision the request speaks.
+  const handler = createMcpHandler(() => createPlatformMcpServer(ops, { tools: REMOTE_MCP_TOOLS, notes: REMOTE_MCP_TOOL_NOTES, name: BRAND }));
+  const headers = new Headers();
+  for (const [name, value] of Object.entries(req.headers)) if (value !== undefined) headers.set(name, Array.isArray(value) ? value.join(', ') : value);
+  const aborted = new AbortController();
+  res.once('close', () => { aborted.abort(); void handler.close(); });
+  const response = await handler.fetch(new Request(`http://mcp.local${req.url ?? '/mcp'}`, { method: 'POST', headers, body, signal: aborted.signal }));
+  res.writeHead(response.status, Object.fromEntries(response.headers));
+  if (!response.body) return void res.end();
+  try { for await (const chunk of response.body) res.write(chunk); } catch { /* the client went away */ }
+  res.end();
 }
 
 async function readBody(req: http.IncomingMessage): Promise<Buffer> {

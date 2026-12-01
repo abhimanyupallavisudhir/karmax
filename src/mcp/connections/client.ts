@@ -1,11 +1,9 @@
 import { timed, toolFailed } from '../../timing/index.js';
 import crypto from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
-import { JSONRPCMessageSchema } from '@modelcontextprotocol/sdk/types.js';
 import { spawn } from 'node:child_process';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { serializeMessage } from '@modelcontextprotocol/sdk/shared/stdio.js';
-import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+import { Client, SdkError, SdkErrorCode, parseJSONRPCMessage, serializeMessage, type Transport } from '@modelcontextprotocol/client';
+import { CLIENT_INFO, UNCHECKED_SCHEMAS } from './protocol.js';
 import { AgentToolsUnavailable } from '../../agent/limits.js';
 import type { AgentMcpServer } from '../../contrib/manifests.js';
 import type { World } from '../../world/types.js';
@@ -43,7 +41,9 @@ export async function connectWorldMcp(world: World, server: AgentMcpServer, sign
     if (!(child instanceof RemoteSpawnedProcess))
       killTimer = setTimeout(() => { if (!closed) child.kill('SIGKILL'); }, 1000).unref();
   };
-  const transport: Transport = {
+  // `pid` and `stderr` mark a process's stdio (the SDK's test): a server silent to `server/discover` is then a 2025-11-25 one, not down.
+  const transport: Transport & { pid?: number; stderr: null } = {
+    pid: child.pid, stderr: null,
     async start() {
       child.on('error', (e) => transport.onerror?.(e));
       child.on('close', () => transport.onclose?.());
@@ -58,7 +58,7 @@ export async function connectWorldMcp(world: World, server: AgentMcpServer, sign
             const line = buffered.slice(0, end); const bytes = Buffer.byteLength(line);
             if (bytes > 2 * 1024 * 1024) throw new Error('MCP response exceeds 2 MiB');
             buffered = buffered.slice(end + 1); bufferedBytes -= bytes + 1;
-            if (line.trim()) transport.onmessage?.(JSONRPCMessageSchema.parse(JSON.parse(line)));
+            if (line.trim()) transport.onmessage?.(parseJSONRPCMessage(JSON.parse(line)));
           }
           if (bufferedBytes > 2 * 1024 * 1024) throw new Error('MCP response exceeds 2 MiB');
         } catch { stop(); transport.onerror?.(new Error('Invalid or oversized MCP response')); }
@@ -73,9 +73,10 @@ export async function connectWorldMcp(world: World, server: AgentMcpServer, sign
   if (signal?.aborted) abort();
   // The sandbox relay validates server-provided output schemas. Never compile
   // arbitrary JSON Schema/regular expressions in Tavya's shared process.
-  const client = new Client({ name: 'tavya', version: '1' }, { capabilities: {},
-    jsonSchemaValidator: { getValidator<T>() { return (data: unknown): import('@modelcontextprotocol/sdk/validation/types.js').JsonSchemaValidatorResult<T> => ({ valid: true, data: data as T, errorMessage: undefined }); } },
-  });
+  // A world's servers are local processes (the connection runner, browsers): 2026-07-28 where they
+  // answer `server/discover`, else 2025-11-25 at once (a refusal) or after 5 s of silence.
+  const client = new Client({ ...CLIENT_INFO }, { capabilities: {}, jsonSchemaValidator: UNCHECKED_SCHEMAS, listMaxPages: 10,
+    versionNegotiation: { mode: 'auto', probe: { timeoutMs: 5_000 } } });
   try { await client.connect(transport, { timeout: 60_000 }); return client; }
   catch { await transport.close(); throw new Error(`MCP connection ${server.name} could not start. Check its settings and credentials.`); }
 }
@@ -115,23 +116,21 @@ export async function apiMcpTools(world: World, servers: AgentMcpServer[] = [], 
       }
       if (tools.length > 200) throw new Error('Too many MCP tools; select fewer connections');
       if (!capabilities?.tools) continue;
-      let cursor: string | undefined; let pages = 0;
-      do {
-        if (++pages > 10) throw new Error('MCP tool catalog has too many pages');
-        const page = await timed('tool.discovery.native', () => client.listTools(cursor ? { cursor } : undefined));
-        catalogBytes += Buffer.byteLength(JSON.stringify(page));
-        if (catalogBytes > 1024 * 1024) throw new Error('Selected MCP tool descriptions exceed 1 MiB; select fewer connections');
-        for (const tool of page.tools) {
-          if (tools.length >= 200) throw new Error('Selected MCP connections expose more than 200 tools; select fewer connections');
-          const name = `mcp_${crypto.createHash('sha256').update(server.name + '\0' + tool.name).digest('hex').slice(0, 24)}`;
-          if (handlers[name]) throw new Error('MCP server returned duplicate tool names');
-          tools.push({ name, description: `${server.name}: ${tool.name}\n${tool.description ?? ''}`.slice(0, 8000), parameters: tool.inputSchema });
-          // A connection's runner bounds the server's work itself, and may wait minutes for a person (wiki features/mcp-elicitation).
-          handlers[name] = (args) => timed('tool.execution.native', () => client.callTool({ name: tool.name, arguments: args }, undefined,
-            { timeout: 60_000, resetTimeoutOnProgress: true, maxTotalTimeout: 420_000, onprogress: () => {}, ...(signal ? { signal } : {}) }), { operation: name }, toolFailed);
-        }
-        cursor = page.nextCursor;
-      } while (cursor);
+      // The SDK walks the pages (at most `listMaxPages`; a page repeating the one before ends it).
+      const page = await timed('tool.discovery.native', () => client.listTools()).catch((error) => {
+        throw SdkError.isInstance(error) && error.code === SdkErrorCode.ListPaginationExceeded ? new Error('MCP tool catalog has too many pages') : error;
+      });
+      catalogBytes += Buffer.byteLength(JSON.stringify(page));
+      if (catalogBytes > 1024 * 1024) throw new Error('Selected MCP tool descriptions exceed 1 MiB; select fewer connections');
+      for (const tool of page.tools) {
+        if (tools.length >= 200) throw new Error('Selected MCP connections expose more than 200 tools; select fewer connections');
+        const name = `mcp_${crypto.createHash('sha256').update(server.name + '\0' + tool.name).digest('hex').slice(0, 24)}`;
+        if (handlers[name]) throw new Error('MCP server returned duplicate tool names');
+        tools.push({ name, description: `${server.name}: ${tool.name}\n${tool.description ?? ''}`.slice(0, 8000), parameters: tool.inputSchema });
+        // A connection's runner bounds the server's work itself, and may wait minutes for a person (wiki features/mcp-elicitation).
+        handlers[name] = (args) => timed('tool.execution.native', () => client.callTool({ name: tool.name, arguments: args },
+          { timeout: 60_000, resetTimeoutOnProgress: true, maxTotalTimeout: 420_000, onprogress: () => {}, ...(signal ? { signal } : {}) }), { operation: name }, toolFailed);
+      }
     }
     if (unavailable.length && !optional)
       throw new AgentToolsUnavailable(unavailable.map((name) => ({ name, status: 'failed' })));

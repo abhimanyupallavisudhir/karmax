@@ -1,5 +1,5 @@
 import type { GithubActionsInspectOptions } from '../integrations/github-actions.js';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { McpServer } from '@modelcontextprotocol/server';
 import { updateTodos } from './todo-tool.js';
 import { z } from 'zod';
 import { KarmaxApi, CapabilityError } from './api.js';
@@ -360,17 +360,18 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
   /** What a client is told about each tool: its name for people and whether it reads, changes or can remove (MCP annotations). */
   notes?: Readonly<Record<string, { title: string; readOnly?: true; destructive?: true }>> } = {}): McpServer {
   const server = new McpServer({ name: options.name ?? 'karmax-platform', version: '1.0.0' });
-  if (options.tools) {
-    const register = server.registerTool.bind(server), tools = options.tools;
-    server.registerTool = ((name: string, config: Record<string, unknown>, ...rest: unknown[]) => {
-      if (!tools.has(name)) return undefined;
-      const note = options.notes?.[name];
-      // Both hints are stated for every tool: a client that sees neither must assume the worst of a read.
-      const described = note ? { ...config, title: note.title, annotations: { title: note.title,
-        readOnlyHint: note.readOnly === true, destructiveHint: note.destructive === true } } : config;
-      return (register as (...args: unknown[]) => unknown)(name, described, ...rest);
-    }) as typeof server.registerTool;
-  }
+  const register = server.registerTool.bind(server), tools = options.tools;
+  server.registerTool = ((name: string, config: Record<string, unknown>, ...rest: unknown[]) => {
+    if (tools && !tools.has(name)) return undefined;
+    const note = options.notes?.[name];
+    // Both hints are stated for every tool: a client that sees neither must assume the worst of a read.
+    const described = note ? { ...config, title: note.title, annotations: { title: note.title,
+      readOnlyHint: note.readOnly === true, destructiveHint: note.destructive === true } } : config;
+    // Input shapes are given as zod objects of this module's zod (the SDK's raw-shape form is deprecated).
+    const input = described.inputSchema;
+    const schema = input && !(input instanceof z.ZodType) ? { ...described, inputSchema: z.object(input as z.ZodRawShape) } : described;
+    return (register as (...args: unknown[]) => unknown)(name, schema, ...rest);
+  }) as typeof server.registerTool;
   const ok = (text: string) => ({ content: [{ type: 'text' as const, text }] });
   const wrap = async (fn: () => Promise<any>) => {
     try {

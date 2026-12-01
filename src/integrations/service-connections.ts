@@ -11,10 +11,9 @@ import { delegatingAncestors } from '../platform/delegation.js';
 import type { Via } from '../platform/sub-task-asks.js';
 import { abandonOAuth, beginOAuth, finishOAuth, connectionHeaders, leasedOAuthRefresh, type OAuthVault, type OAuthTarget } from '../mcp/connections/oauth.js';
 import { RefreshLeases } from '../autonomy/refresh-lease.js';
-import { authChallenge, authorizesWithGitHub, openRemoteMcp, remoteFetch, remoteMcpAuth, type RemoteMcpTransport } from '../mcp/connections/remote.js';
-import { speaksStateless } from '../mcp/connections/stateless.js';
-import { McpError } from '@modelcontextprotocol/sdk/types.js';
-import { ELICITATION_CAPABILITY, ElicitingCalls } from '../mcp/connections/elicit-call.js';
+import { authChallenge, authorizesWithGitHub, openRemoteMcp, remoteMcpAuth, type RemoteMcpTransport } from '../mcp/connections/remote.js';
+import { ProtocolError } from '@modelcontextprotocol/client';
+import { ElicitingCalls } from '../mcp/connections/elicit-call.js';
 import type { McpElicitations } from '../platform/mcp-elicitations.js';
 import { PROJECT_OWNER_CAPABILITY } from '../platform/owner-authority.js';
 import { registryServer } from '../mcp/connections/registry.js';
@@ -769,11 +768,8 @@ export class ServiceConnections {
   async tools(org: string, id: string, taskId: string, projectId: string, search: string) {
     const c = (await this.authorized(org, id, taskId, projectId));
     if (c.mcp) return timed('service.catalog.remote', () => this.mcpCall(c, taskId, async client => {
-      const tools = [];
-      for (let cursor: string | undefined, page = 0; page < 10 && (page === 0 || cursor); page++) {
-        const result = await client.listTools(cursor ? { cursor } : undefined, { timeout: 30_000 });
-        tools.push(...result.tools); cursor = result.nextCursor;
-      }
+      // The SDK walks the pages (at most ten: `openRemoteMcp`).
+      const { tools } = await client.listTools(undefined, { timeout: 30_000 });
       const words = search.toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length > 2);
       const matches = tools.filter(t => words.some(w => `${t.name} ${t.title ?? ''} ${t.description ?? ''}`.toLowerCase().includes(w)));
       // Its hints (read-only, destructive…) and the shape of its structured result help the agent choose and read it.
@@ -802,8 +798,7 @@ export class ServiceConnections {
       }), (elicitationId) => { void elicitations.completed(taskId, id, elicitationId).catch(() => {}); });
       return timed('service.action.remote', () => this.mcpCall(c, taskId, client => eliciting
         ? eliciting.call(client, { name: slug, arguments: args }, { signal: context.signal })
-        : client.callTool({ name: slug, arguments: args }, undefined, { timeout: 60_000 }), eliciting,
-        eliciting && ((http) => eliciting.callStateless(http, { name: slug, arguments: args }, { signal: context.signal }))), undefined, toolFailed);
+        : client.callTool({ name: slug, arguments: args }, { timeout: 60_000 }), eliciting), undefined, toolFailed);
     }
     return this.locked(id, async () => {
       const c = (await this.authorized(org, id, taskId, projectId));
@@ -865,9 +860,7 @@ export class ServiceConnections {
     }
   }
   /** One bounded MCP session with the account's current credentials. Never retried. */
-  private async mcpCall<T>(c: ServiceConnection, taskId: string, run: (client: Awaited<ReturnType<OpenMcp>>) => Promise<T>, eliciting?: ElicitingCalls,
-    /** The call in 2026-07-28 form, for a server that speaks it (its questions come back as results: stateless.ts). */
-    stateless?: (http: { fetch: typeof fetch; url: string }) => Promise<T>): Promise<T> {
+  private async mcpCall<T>(c: ServiceConnection, taskId: string, run: (client: Awaited<ReturnType<OpenMcp>>) => Promise<T>, eliciting?: ElicitingCalls): Promise<T> {
     let headers: Record<string, string>;
     try {
       headers = c.mcp!.auth === 'github'
@@ -876,25 +869,21 @@ export class ServiceConnections {
     }
     catch { throw new ConnectionError(`Account access expired; reconnect it in ${c.ownerProjectId ? 'Project settings' : 'Settings'} → Connected apps`, 409); }
     let client: Awaited<ReturnType<OpenMcp>> | undefined;
-    const remote = remoteFetch({ type: c.mcp!.type, url: c.mcp!.url }, headers);
     try {
-      if (stateless && c.mcp!.type === 'http'
-        && await speaksStateless({ fetch: remote.fetch, url: c.mcp!.url, capabilities: { ...ELICITATION_CAPABILITY } }))
-        return await stateless({ fetch: remote.fetch, url: c.mcp!.url });
       client = eliciting ? await this.openMcp({ type: c.mcp!.type, url: c.mcp!.url }, headers, undefined, eliciting)
         : await this.openMcp({ type: c.mcp!.type, url: c.mcp!.url }, headers);
       return await run(client);
     } catch (e) {
       if (e instanceof ConnectionError) throw e;
       const place = c.ownerProjectId ? 'Project settings' : 'Settings';
-      const challenge = (client && authChallenge(client)) ?? remote.challenge();
+      const challenge = authChallenge(client) ?? authChallenge(e);
       // A refusal for a missing permission is the owner's to fix by signing in again (RFC 6750 insufficient_scope).
       if (challenge?.error === 'insufficient_scope' || (challenge?.status === 403 && challenge.scope))
         throw new ConnectionError(`${c.label} refused: its sign-in lacks a permission${challenge.scope ? ` (${challenge.scope.slice(0, 300)})` : ''}. `
           + `Ask its owner to sign in again with request_connection({reconnect: "${c.id}", why}); the new sign-in asks for it.`, 403);
       if (challenge?.status === 401) throw new ConnectionError(`Account access expired; reconnect it in ${place} → Connected apps`, 409);
       // The server's own JSON-RPC error (bad arguments, unknown tool): the agent can act on what it says.
-      if (e instanceof McpError) throw new ConnectionError(`The MCP server answered: ${e.message.slice(0, 500)}`, 502);
+      if (e instanceof ProtocolError) throw new ConnectionError(`The MCP server answered: ${e.message.slice(0, 500)}`, 502);
       throw new ConnectionError('The MCP server could not complete this request. Retry or reconnect the account.', 502);
     } finally { await client?.close().catch(() => {}); }
   }

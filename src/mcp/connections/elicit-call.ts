@@ -12,11 +12,13 @@
  * after a minute): then the question stops waiting too, so that a later
  * answer is kept for the repeat of the call instead of going to a call that
  * is over.
+ *
+ * Both protocol revisions ask through the same handler: under 2025-11-25 the
+ * server sends `elicitation/create` within the session; under 2026-07-28 it
+ * answers the call `input_required`, and the SDK asks the same handler, then
+ * makes the call again with the answers and the server's `requestState`.
  */
-import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { ElicitRequestSchema, ElicitationCompleteNotificationSchema, UrlElicitationRequiredError } from '@modelcontextprotocol/sdk/types.js';
-import type { ElicitResult } from '@modelcontextprotocol/sdk/types.js';
-import { statelessRequest } from './stateless.js';
+import { UrlElicitationRequiredError, type Client, type ElicitResult, type CallToolResult } from '@modelcontextprotocol/client';
 
 /** What the person said, for the server; or "not done yet", for the agent. */
 export type AskResult = { answer: { action: 'accept' | 'decline' | 'cancel'; content?: Record<string, unknown> } } | { waiting: { id: string; text: string } };
@@ -53,7 +55,7 @@ export class ElicitingCalls {
   constructor(private ask: Ask, private onComplete?: (elicitationId: string) => void) {}
 
   install(client: Client) {
-    client.setRequestHandler(ElicitRequestSchema, async (request) => {
+    client.setRequestHandler('elicitation/create', async (request) => {
       const calls = [...this.active.values()];
       const call = calls.length === 1 ? calls[0] : undefined;
       const stop = new AbortController();
@@ -74,7 +76,7 @@ export class ElicitingCalls {
         for (const c of calls) { c.asking.delete(pending); c.clock.resume(); }
       }
     });
-    if (this.onComplete) client.setNotificationHandler(ElicitationCompleteNotificationSchema, (notification) => {
+    if (this.onComplete) client.setNotificationHandler('notifications/elicitation/complete', (notification) => {
       this.onComplete!(notification.params.elicitationId);
     });
   }
@@ -89,11 +91,11 @@ export class ElicitingCalls {
     this.active.set(id, entry);
     const relay = () => controller.abort(options.signal?.reason);
     options.signal?.addEventListener('abort', relay, { once: true });
-    let result: Awaited<ReturnType<Client['callTool']>> | undefined;
+    let result: CallToolResult | undefined;
     let failure: unknown;
     try {
       // The SDK's own timeout is out of the way: the work clock above decides.
-      result = await client.callTool({ name: params.name, ...(params.arguments ? { arguments: params.arguments } : {}) }, undefined,
+      result = await client.callTool({ name: params.name, ...(params.arguments ? { arguments: params.arguments } : {}) },
         { signal: controller.signal, timeout: 24 * 3600_000, onprogress: (progress) => { clock.bump(); options.onProgress?.(progress.message); } });
     } catch (error) { failure = error; }
     try {
@@ -111,47 +113,6 @@ export class ElicitingCalls {
     } finally {
       clock.stop();
       this.active.delete(id);
-      options.signal?.removeEventListener('abort', relay);
-    }
-  }
-
-  /**
-   * The same call in 2026-07-28 form (stateless.ts): the server's questions
-   * come as `input_required` results; each is asked like any other, then the
-   * call is made again with the answers and the server's `requestState`. A
-   * server may ask again (another round), up to a few times.
-   */
-  async callStateless(http: { fetch: typeof fetch; url: string }, params: { name: string; arguments?: Record<string, unknown> },
-    options: { workMs?: number; maxWorkMs?: number; signal?: AbortSignal; onProgress?: (message?: string) => void } = {}) {
-    const controller = new AbortController();
-    const clock = new WorkClock(options.workMs ?? 60_000, options.maxWorkMs ?? 180_000, () => controller.abort(new Error('The MCP server did not answer in time')));
-    const relay = () => controller.abort(options.signal?.reason);
-    options.signal?.addEventListener('abort', relay, { once: true });
-    const binding = { tool: params.name, args: params.arguments ?? {} };
-    let retry: Record<string, unknown> = {};
-    try {
-      for (let round = 0; round < 5; round++) {
-        const result = await statelessRequest('tools/call', { name: params.name, arguments: params.arguments ?? {}, ...retry },
-          { ...http, capabilities: { ...ELICITATION_CAPABILITY }, signal: controller.signal, onProgress: (message) => { clock.bump(); options.onProgress?.(message); } });
-        if (result.resultType !== 'input_required') { const { resultType: _complete, ...complete } = result; return complete as Awaited<ReturnType<Client['callTool']>>; }
-        const answers: Record<string, unknown> = {};
-        clock.pause();
-        const beat = setInterval(() => options.onProgress?.('Waiting for a person to answer the server'), 15_000);
-        (beat as { unref?: () => void }).unref?.();
-        try {
-          for (const [key, request] of Object.entries((result.inputRequests ?? {}) as Record<string, { method?: string; params?: unknown }>)) {
-            // Only questions to the person were declared; anything else is left unanswered.
-            if (request?.method !== 'elicitation/create') continue;
-            const outcome = await this.ask(request.params, binding, controller.signal);
-            if ('waiting' in outcome) return waitingResult(outcome.waiting);
-            answers[key] = outcome.answer;
-          }
-        } finally { clearInterval(beat); clock.resume(); }
-        retry = { inputResponses: answers, ...(result.requestState !== undefined ? { requestState: result.requestState } : {}) };
-      }
-      return { isError: true, content: [{ type: 'text' as const, text: 'Not done: the server kept asking for more after five answers.' }] };
-    } finally {
-      clock.stop();
       options.signal?.removeEventListener('abort', relay);
     }
   }
