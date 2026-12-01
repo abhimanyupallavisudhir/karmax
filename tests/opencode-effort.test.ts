@@ -136,9 +136,9 @@ describe.skipIf(!haveOpenCode)('the chosen effort on the request OpenCode sends'
     return { sent, notes, sessionId };
   }
 
-  // One test per vendor: each one's first turn starts OpenCode's provider
-  // cold (~11 s here, more on a busy CI runner), so seven in one test ran
-  // past its time limit.
+  // One test per vendor, each with its own time limit. Seven turns in one test
+  // ran past 120 s on CI while every turn's startup waited for OpenCode's npm
+  // install (task #1141, tests/opencode-startup.test.ts); a turn takes ~4 s now.
   const VENDORS: [model: string, effort: string, read: (sent: any) => unknown][] = [
     ['google/gemini-4-neon', 'medium', (sent) => sent.generationConfig.thinkingConfig.thinkingLevel],
     ['xai/grok-4.7', 'xhigh', (sent) => sent.reasoning.effort],

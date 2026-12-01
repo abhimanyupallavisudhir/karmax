@@ -16,6 +16,7 @@ import { Overlays } from '../src/store/overlays.js';
 import { WorldRegistry } from '../src/world/registry.js';
 import { findFreePortFrom } from '../src/util/ports.js';
 import * as network from '../src/mcp/connections/http.js';
+import { ElicitingCalls } from '../src/mcp/connections/elicit-call.js';
 
 describe('connection gateway flow', () => {
   let store: Store, tokens: TokenAuthority, home: string, base: string, close: () => Promise<void>;
@@ -214,7 +215,9 @@ describe('connection gateway flow', () => {
     expect(tools).toEqual([expect.objectContaining({ slug: 'search_emails' })]);
     const result = await request(`/api/connections/${id}/execute`, { token: agent, method: 'POST', body: { tool: 'search_emails', arguments: { query: 'invoice' } } });
     expect(await result.json()).toEqual({ content: [{ type: 'text', text: 'MCP fixture mail' }] });
-    expect(openMcp).toHaveBeenLastCalledWith({ type: 'http', url: 'https://mail.example/mcp' }, { Authorization: 'Bearer mcp-access-secret' });
+    expect(openMcp.mock.lastCall?.slice(0, 2)).toEqual([{ type: 'http', url: 'https://mail.example/mcp' }, { Authorization: 'Bearer mcp-access-secret' }]);
+    // The gateway can put a server's question to the account's owner, so its sessions say so (wiki features/mcp-elicitation).
+    expect((openMcp.mock.lastCall as unknown[] | undefined)?.[3]).toBeInstanceOf(ElicitingCalls);
     const exposed = JSON.stringify([await (await request('/api/connections', { token: agent })).json(), await (await request(`/api/connections?organizationId=${org}`)).json()]);
     for (const secret of ['mcp-access-secret', 'mcp-refresh-secret', String(state)]) expect(exposed).not.toContain(secret);
     vi.restoreAllMocks();

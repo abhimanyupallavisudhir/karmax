@@ -42,6 +42,7 @@ import { publicModelFetch, publicUrl } from '../mcp/connections/http.js';
 import { sharingPolicy, currentShare, createShare, revokeShare, publicShare, publicConversationHtml } from './conversation-sharing.js';
 import http from 'node:http';
 import { ServiceConnections, ConnectionError } from '../integrations/service-connections.js';
+import { ELICITATION_PREFIX, McpElicitations, type McpElicitation } from '../platform/mcp-elicitations.js';
 import { CONNECTION_CARD, OPEN_CONNECTION } from '../integrations/connection-requests.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -519,6 +520,9 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/tasks\/[^/]+\/follow-up-triggers(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:edit';
   // A task's to-do list (wiki features/task-todos): whoever may message it may change it.
   if (/^\/api\/tasks\/[^/]+\/todos(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:conversation:message';
+  // An MCP server's question to a person (wiki features/mcp-elicitation): whoever reads the task sees it;
+  // the handler lets only the people it asks answer, in a live session.
+  if (/^\/api\/tasks\/[^/]+\/elicitations(?:\/[^/]+(?:\/dismiss)?)?$/.test(p)) return 'task:read';
   // A series' keys: a run of the series may correct them, so the API decides who may write.
   if (/^\/api\/tasks\/[^/]+\/keys$/.test(p)) return 'task:read';
   if (/^\/api\/projects\/[^/]+\/(?:task-store|automations)(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:create';
@@ -1384,7 +1388,17 @@ export class Gateway {
           (await this.deps.store.createGithubInstallState(organizationId, userId, { returnTo: 'connection' })), (await this.githubPublicUrl())),
       });
     }
-    return this.deps.serviceConnections;
+    const service = this.deps.serviceConnections;
+    if (service && !service.elicitations) service.elicitations = this.elicitations();
+    return service;
+  }
+  private elicitationService?: McpElicitations;
+  /** MCP servers' questions to people (wiki features/mcp-elicitation): cards, answers, and telling the agent. */
+  private elicitations(): McpElicitations | undefined {
+    if (!this.deps.broker) return undefined;
+    return this.elicitationService ??= new McpElicitations({ store: this.deps.store, broker: this.deps.broker, authorization: this.deps.authorization,
+      emit: (event) => this.emitTaskEvent(event),
+      tell: (taskId, role, text) => this.deps.api.resumeAfterCredentialDecision(taskId, text, role) });
   }
   private sweepConnections(): void {
     if (!this.githubWebhookSweep && this.deps.githubApp?.retryWebhooks) {
@@ -1441,6 +1455,13 @@ export class Gateway {
       if (['requested', 'connecting'].includes(connection.status)) add(connection.taskId, !!connection.dismissed);
     if (this.deps.githubApp) for (const request of (await new RepositoryAccessRequests({ store: this.deps.store, githubApp: this.deps.githubApp })
       .requests(organizationId, { status: 'pending' }))) add(request.taskId, !!request.dismissed);
+    // MCP servers' open questions (wiki features/mcp-elicitation).
+    for (const { value } of (await this.deps.store.kvEntries(ELICITATION_PREFIX))) {
+      try {
+        const r = JSON.parse(value) as McpElicitation;
+        if (r.organizationId === organizationId && r.status === 'open') add(r.taskId, !!r.dismissed);
+      } catch { /* unreadable: skipped */ }
+    }
     return counts;
   }
 
@@ -6508,6 +6529,31 @@ export class Gateway {
           return this.json(res, 200, { ok: true });
         }
       }
+      const elicitationMatch = p.match(/^\/api\/tasks\/([^/]+)\/elicitations(?:\/([^/]+))?(\/dismiss)?$/);
+      if (elicitationMatch) {
+        const service = this.elicitations();
+        if (!service) return this.json(res, 503, { error: 'Credential vault unavailable' });
+        const task = await store.getTask(elicitationMatch[1]!);
+        if (!task || !(await this.deps.tokens.check(token, 'task:read', { projectId: task.projectId })).ok) return this.json(res, 404, { error: 'Task not found' });
+        const reader = callerIdentity.humanSubject?.userId;
+        if (!elicitationMatch[2] && method === 'GET')
+          return this.json(res, 200, await Promise.all((await service.records(task.id)).map((record) => service.view(record, reader))));
+        if (elicitationMatch[2] && method === 'POST') {
+          // The person decides, never an agent: only a live session of one of the people it asks.
+          const subject = requireInteractiveHuman(callerIdentity);
+          const b = elicitationMatch[3] ? {} : await this.body(req);
+          try {
+            if (elicitationMatch[3]) return this.json(res, 200, await service.dismiss(task.id, decodeURIComponent(elicitationMatch[2]), subject.userId));
+            return this.json(res, 200, await service.answer(task.id, decodeURIComponent(elicitationMatch[2]), subject.userId, b.action,
+              b.content && typeof b.content === 'object' && !Array.isArray(b.content) ? b.content : undefined));
+          } catch (error) {
+            const status = (error as { status?: number }).status;
+            if (status) return this.json(res, status, { error: (error as Error).message });
+            throw error;
+          }
+        }
+        return this.json(res, 405, { error: 'GET /api/tasks/:id/elicitations, POST /api/tasks/:id/elicitations/:elicitationId {action, content} or …/dismiss' });
+      }
       const followUpsMatch = p.match(/^\/api\/tasks\/([^/]+)\/follow-up-triggers(?:\/([^/]+))?$/);
       if (followUpsMatch) {
         const taskId = followUpsMatch[1]!;
@@ -8726,7 +8772,11 @@ export class Gateway {
               if (action === 'execute' && method === 'POST') {
                 if (!b.arguments || typeof b.arguments !== 'object' || Array.isArray(b.arguments))
                   return this.json(res, 400, { error: 'arguments must be an object' });
-                return this.json(res, 200, await withTiming(trace, () => trace.measure('service.execution', () => service.execute(org, id, callerTaskId, projectId, String(b.tool ?? ''), b.arguments), undefined, undefined, toolFailed)));
+                // The agent hanging up stops the call (and its wait for a person's answer).
+                const gone = new AbortController();
+                res.once('close', () => { if (!res.writableFinished) gone.abort(); });
+                return this.json(res, 200, await withTiming(trace, () => trace.measure('service.execution', () => service.execute(org, id, callerTaskId, projectId, String(b.tool ?? ''), b.arguments,
+                  { role: authRecord.role ?? 'do', signal: gone.signal }), undefined, undefined, toolFailed)));
               }
             } else if (c.ownerProjectId) {
               // The project's account is its maintainers', people and agents alike.

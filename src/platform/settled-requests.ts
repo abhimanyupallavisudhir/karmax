@@ -4,6 +4,7 @@ import { AuthorizationRequests } from './authorization-requests.js';
 import { VaultItems } from '../autonomy/vault-items.js';
 import { CONNECTION_PREFIX, OPEN_CONNECTION, ignoreTaskConnectionRequests } from '../integrations/connection-requests.js';
 import { tasksWithPendingRepositoryAccess, withdrawRepositoryAccessRequests } from '../integrations/repository-access.js';
+import { ELICITATION_PREFIX, openElicitations, type McpElicitation } from './mcp-elicitations.js';
 
 /** Who ignored a request whose task settled. */
 export const TASK_SETTLED = 'system:task-settled';
@@ -36,6 +37,14 @@ export async function settleTaskRequests(store: Store, organizationId: string, t
     (await store.appendEvent({ taskId, type: 'authorization.approval-dismissed', ts: Date.now(), payload: { requestId: request.id } }));
   }
   (await ignoreTaskConnectionRequests(store, taskId, TASK_SETTLED));
+  // An MCP server's open questions expire: no call is left to answer.
+  for (const row of (await store.kvEntries(`${ELICITATION_PREFIX}${taskId}:`))) {
+    let r: McpElicitation;
+    try { r = JSON.parse(row.value); } catch { continue; }
+    if (r.status !== 'open') continue;
+    if (await store.kvCompareAndSet(row.key, row.value, JSON.stringify({ ...r, status: 'expired' })))
+      (await store.appendEvent({ taskId, type: 'mcp.elicitation-resolved', ts: Date.now(), payload: { requestId: r.id, action: 'expired', reason } }));
+  }
 }
 
 /** Every task with a request still asking someone, of any kind. */
@@ -81,5 +90,6 @@ export async function openTaskRequests(store: Store, organizationId: string, tas
   }
   open += (await store.listPaymentSpendRequests({ taskId }))
     .filter((request) => request.status === 'pending_approval' || request.status === 'needs_funding').length;
+  open += await openElicitations(store, taskId);
   return open;
 }

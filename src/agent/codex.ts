@@ -4,6 +4,7 @@ import { readOpenAiResponse, readStreamOnceMore } from './api-streams.js';
 import { currentTiming, timed } from '../timing/index.js';
 import { platformMcpSpec } from '../autonomy/config-homes.js';
 import { selectedCodexMcpFlags } from '../mcp/connections/codex-selection.js';
+import { MCP_TOOL_TIMEOUT_SEC } from '../mcp/connections/runtime.js';
 import { apiMcpTools } from '../mcp/connections/client.js';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1214,6 +1215,8 @@ export class CodexAdapter implements AgentAdapter {
       flags.push('-c', `mcp_servers.${CONTROL_SERVER_NAME}.args=${JSON.stringify(spec.args)}`);
       for (const [name, value] of Object.entries(spec.env))
         flags.push('-c', `mcp_servers.${CONTROL_SERVER_NAME}.env.${name}=${JSON.stringify(value)}`);
+      // execute_connection_tool may wait minutes for a person (wiki features/mcp-elicitation); Codex's default is 60 s.
+      flags.push('-c', `mcp_servers.${CONTROL_SERVER_NAME}.tool_timeout_sec=${MCP_TOOL_TIMEOUT_SEC}`);
     }
     // Image attachments: `codex exec -i <FILE>` (and `exec resume -i <FILE>`) take
     // real file paths, so materialize the referenced attachments to a temp dir and
