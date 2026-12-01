@@ -29606,7 +29606,9 @@ function nativeRecognitionClass() {
       this.run().catch((error) => {
         if (this.ended) return;
         const text = String(error?.message || error || '');
-        this.onerror?.({ error: error?.error || (/permission|denied|not allowed/i.test(text) ? 'not-allowed' : 'aborted'), message: text });
+        // The plugin says what went wrong in words (Android's SpeechRecognizer, Apple's Speech).
+        this.onerror?.({ error: error?.error || (/permission|denied|not allowed/i.test(text) ? 'not-allowed'
+          : /network|server|connection|internet/i.test(text) ? 'network' : /no match|no speech|speech input/i.test(text) ? 'no-speech' : 'aborted'), message: text });
         this.finish();
       });
     }
@@ -29660,6 +29662,11 @@ const SERVER_SPEECH = {
   floorFrames: 100,
   maxFloor: 0.02,
   timeoutMs: 20_000,
+  /** A phrase that could not be sent goes again after this, doubling up to the cap. */
+  retryMs: 1_000,
+  maxRetryMs: 15_000,
+  /** Offline, a phrase waits for the browser's "online", checking again this often. */
+  offlineCheckMs: 5_000,
 };
 function serverRecognitionClass() {
   if (typeof window === 'undefined' || !S.meta?.serverDictation || !S.organizationId) return null;
@@ -29674,15 +29681,19 @@ class ServerSpeechRecognition {
     this.onpending = null;
     /** Results may land after stop(): the phrase being transcribed when dictation ended. */
     this.flushes = true;
+    /** Called with false while phrases cannot be sent (offline, a dropped request), true once one is. */
+    this.onconnection = null;
+    this.onspeechstart = null;
     this.results = []; this.queue = []; this.segment = null; this.listening = false; this.ended = false; this.failed = false;
+    this.wakers = new Set();
   }
   start() {
     this.listening = true;
     this.run().catch((error) => this.fail(error?.error || (/NotAllowed|Security/.test(error?.name) ? 'not-allowed'
-      : /NotFound|NotReadable|Overconstrained|Abort/.test(error?.name) ? 'audio-capture' : 'network'), error?.message));
+      : /NotFound|NotReadable|Overconstrained|Abort/.test(error?.name) ? 'audio-capture' : 'service'), error?.message));
   }
+  // Recording needs no connection: offline, phrases wait here and are sent once it is back.
   async run() {
-    if (navigator.onLine === false) throw { error: 'network' };
     this.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
     if (!this.listening) return this.release(); // stopped while the browser asked
     this.context = new (window.AudioContext || window.webkitAudioContext)();
@@ -29722,6 +29733,7 @@ class ServerSpeechRecognition {
       segment.lastVoiceAt = now;
     }
     const spoke = segment.voicedMs >= SERVER_SPEECH.minVoiceMs;
+    if (spoke && !segment.spoke) { segment.spoke = true; this.onspeechstart?.(); }
     if (spoke && (now - segment.lastVoiceAt >= SERVER_SPEECH.pauseMs || now - segment.startedAt >= SERVER_SPEECH.maxPhraseMs)) this.cut(true);
     else if (!spoke && now - Math.max(segment.startedAt, segment.lastVoiceAt) >= SERVER_SPEECH.idleMs) this.cut(false);
   }
@@ -29739,24 +29751,38 @@ class ServerSpeechRecognition {
     };
     try { segment.recorder.stop(); } catch { segment.recorder.onstop(); }
   }
+  // Each phrase is kept until it is transcribed or refused: a dropped request,
+  // a timeout, a 5xx or being offline delays its words, never loses them, and a
+  // limit (429) is waited out as Retry-After says. Only a refusal (402, 409, …) ends dictation.
   async send(blob) {
     const entry = { done: false, text: '' };
     this.queue.push(entry);
     this.onpending?.(this.queue.length);
-    try {
-      const language = encodeURIComponent(String(this.lang || '').split('-')[0] || 'en');
-      const response = await fetch(`/api/speech/transcriptions?organizationId=${encodeURIComponent(S.organizationId)}&language=${language}`, {
-        method: 'POST', body: blob, signal: AbortSignal.timeout(SERVER_SPEECH.timeoutMs),
-        headers: { 'content-type': blob.type, ...(S.token ? { authorization: `Bearer ${S.token}` } : {}), ...(S.clientId ? { 'x-tavya-client': S.clientId } : {}) },
-      });
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        const message = { 402: 'Out of credits to dictate.', 429: `Dictating too fast. Try again in ${waitText(retryAfterMs(response) || 60_000)}.`,
-          409: 'Dictation isn’t set up here.' }[response.status] || 'Dictation failed: try again.';
-        this.fail('service', message);
-      } else entry.text = String(body.text || '').trim();
-    } catch {
-      this.fail('network');
+    const language = encodeURIComponent(String(this.lang || '').split('-')[0] || 'en');
+    for (let attempt = 0; !this.failed; attempt++) {
+      if (navigator.onLine === false) {
+        this.connection(false);
+        await this.wait(SERVER_SPEECH.offlineCheckMs);
+        attempt = -1; // back online: at once
+        continue;
+      }
+      const backoff = Math.min(SERVER_SPEECH.maxRetryMs, SERVER_SPEECH.retryMs * 2 ** attempt);
+      let response, body;
+      try {
+        response = await fetch(`/api/speech/transcriptions?organizationId=${encodeURIComponent(S.organizationId)}&language=${language}`, {
+          method: 'POST', body: blob, signal: AbortSignal.timeout(SERVER_SPEECH.timeoutMs),
+          headers: { 'content-type': blob.type, ...(S.token ? { authorization: `Bearer ${S.token}` } : {}), ...(S.clientId ? { 'x-tavya-client': S.clientId } : {}) },
+        });
+        body = await response.json().catch(() => ({}));
+      } catch {
+        this.connection(false);
+        await this.wait(backoff);
+        continue;
+      }
+      this.connection(true);
+      if (response.ok) { entry.text = String(body.text || '').trim(); break; }
+      if (response.status === 429 || response.status >= 500) { await this.wait(response.status === 429 ? retryAfterMs(response) ?? backoff : backoff); continue; }
+      this.fail('service', { 402: 'Out of credits to dictate.', 409: 'Dictation isn’t set up here.' }[response.status] || 'Dictation failed: try again.');
     }
     entry.done = true;
     // Words in the order spoken, whichever phrase came back first.
@@ -29770,12 +29796,23 @@ class ServerSpeechRecognition {
     this.onpending?.(this.queue.length);
     this.settle();
   }
+  connection(ok) { this.onconnection?.(ok); }
+  /** Wait before sending again: cut short by the browser's "online", or by an abort. */
+  wait(ms) {
+    return new Promise((resolve) => {
+      const done = () => { clearTimeout(timer); window.removeEventListener('online', done); this.wakers.delete(done); resolve(); };
+      const timer = setTimeout(done, ms);
+      window.addEventListener('online', done);
+      this.wakers.add(done);
+    });
+  }
   /** A refusal ends dictation, with one message. */
   fail(error, message) {
     if (this.failed) return;
     this.failed = true;
     this.onerror?.({ error, message });
     this.stop();
+    for (const wake of this.wakers) wake(); // phrases still waiting to be sent go too (a Set may lose entries as it is iterated)
   }
   stop() {
     if (!this.listening && !this.segment) return this.settle();
@@ -29785,7 +29822,7 @@ class ServerSpeechRecognition {
     else this.release();
     this.settle();
   }
-  abort() { this.failed = true; this.stop(); }
+  abort() { this.failed = true; this.stop(); for (const wake of this.wakers) wake(); }
   release() {
     clearInterval(this.timer);
     this.timer = null;
@@ -29843,9 +29880,21 @@ function paintMic(key) {
 // the page; DICTATION_SILENCE_MS without a word is only the net for a mic left
 // on, which would type whatever the room says into the message. A
 // recognizer ends on its own at a pause (Chrome on Android after a breath,
-// Android's own after the end of a sentence); dictation starts the next one,
-// keeping what was heard, so a pause mid-thought does not stop it.
+// Android's own after the end of a sentence), on silence (`no-speech`), when
+// the browser drops it (`aborted`) or on a network hiccup (`network`: Chrome's
+// recognizer is Google's servers); dictation starts the next one, keeping what
+// was heard, so neither a pause mid-thought nor a blip stops it, as with a
+// phone keyboard's mic.
 const DICTATION_SILENCE_MS = 120_000;
+// A recognizer that ends at once with nothing heard (the mic still closing,
+// Android's recognizer busy, no connection) starts again after a growing wait,
+// so it neither spins nor gives up.
+const DICTATION_RETRY_MS = [0, 250, 500, 1000, 2000, 3000];
+// Without a connection this long, dictation says so, once; it goes on by itself
+// once the connection is back (the browser's "online"), and the server's
+// recognizer sends what was said meanwhile. A shorter blip shows nothing.
+const DICTATION_OFFLINE_NOTICE_MS = 5000;
+const DICTATION_OFFLINE_TEXT = 'Dictation needs a connection: it goes on once you’re back online.';
 // The spoken stop: one of these as the last words heard, never typed. It takes
 // effect once the speaker pauses on it (a final result, the recognizer's end,
 // or DICTATION_STOP_SETTLE_MS without more words), so "stop listening to the
@@ -29875,7 +29924,10 @@ function toggleDictation(key) {
   const value = field.value, start = field.selectionStart ?? value.length, end = field.selectionEnd ?? value.length;
   const before = value.slice(0, start), after = value.slice(end);
   // `said`: what earlier recognizers heard; `written`: the field as dictation last left it.
-  const state = { key, recognition: null, placeholder: field.placeholder, heard: '', said: '', written: value, silence: null, stopping: null, quickEnds: 0 };
+  // `retries`: recognizers in a row that ended at once with nothing heard;
+  // `offlineSince`: when the connection was lost (0 while it works); `waiting`: for "online".
+  const state = { key, recognition: null, placeholder: field.placeholder, heard: '', said: '', written: value, silence: null, stopping: null,
+    retries: 0, restart: null, offlineSince: 0, notice: null, waiting: false, resume: null };
   S.dictation = state;
   // The field changed under dictation (sent, cleared, a form closed): it is no longer ours to write.
   const ours = () => { const target = micField(key).field; return target && !target.disabled && target.value === state.written ? target : null; };
@@ -29896,21 +29948,44 @@ function toggleDictation(key) {
     clearTimeout(state.silence);
     state.silence = setTimeout(() => { if (S.dictation === state) stopDictation(); }, DICTATION_SILENCE_MS);
   };
+  // The connection is lost: said only if it stays lost (a blip shows nothing), and once.
+  const disconnected = () => {
+    if (S.dictation !== state || state.offlineSince) return;
+    state.offlineSince = Date.now();
+    state.notice = setTimeout(() => {
+      if (S.dictation !== state || !state.offlineSince) return;
+      micField(key).button?.classList.add('offline');
+      toast(DICTATION_OFFLINE_TEXT);
+    }, DICTATION_OFFLINE_NOTICE_MS);
+  };
+  const connected = () => {
+    if (S.dictation !== state || !state.offlineSince) return;
+    state.offlineSince = 0;
+    clearTimeout(state.notice);
+    micField(key).button?.classList.remove('offline');
+  };
   const listen = () => {
+    if (S.dictation !== state) return;
+    state.waiting = false;
     const recognition = new Recognition();
     const startedAt = Date.now();
-    let session = '', fatal = false;
+    let session = '', fatal = false, lostConnection = false;
     recognition.lang = document.documentElement.lang || navigator.language || 'en-US';
     recognition.interimResults = true;
     recognition.continuous = continuousDictation(Recognition);
-    // The server's recognizer: "…" by the mic while a phrase is on its way.
+    // The server's recognizer: "…" by the mic while a phrase is on its way…
     recognition.onpending = (count) => micField(key).button?.classList.toggle('transcribing', count > 0);
+    // …and whether phrases can be sent; while they cannot, it records on and sends them later.
+    recognition.onconnection = (ok) => (ok ? connected() : disconnected());
+    // Someone speaking is not a mic left on, even before their words come back.
+    recognition.onspeechstart = quiet;
     recognition.onresult = (event) => {
       // A recognizer that flushes (the server's) still brings the phrase it was
       // transcribing when dictation ended; it lands only in a field left as it was.
       if (state.recognition !== recognition || (S.dictation !== state && !recognition.flushes)) return;
       session = joinHeard(...[...event.results].map((result) => result[0]?.transcript || ''));
       state.heard = joinHeard(state.said, session);
+      if (!recognition.flushes) connected(); // words came back from the browser's recognizer
       quiet();
       clearTimeout(state.stopping);
       const kept = beforeStopPhrase(state.heard);
@@ -29920,13 +29995,15 @@ function toggleDictation(key) {
       state.stopping = setTimeout(() => { if (S.dictation === state) stopBySpeech(kept); }, DICTATION_STOP_SETTLE_MS);
     };
     recognition.onerror = (event) => {
-      // Silence and our own stop are part of dictating; anything else ends it.
+      // Silence, the browser's own stop and a lost connection are part of
+      // dictating: the next recognizer follows. Anything else ends it.
       if (event.error === 'no-speech' || event.error === 'aborted') return;
+      if (event.error === 'network') { lostConnection = true; disconnected(); return; }
       fatal = true;
       const blocked = nativePlugin('SpeechRecognition') ? `Allow the microphone and speech recognition for ${siteName()} in your phone’s settings to dictate.`
         : desktopShell() ? `Allow the microphone for ${siteName()} in your computer’s settings to dictate.` : 'Allow the microphone for this site to dictate.';
       const message = { 'not-allowed': blocked, 'service-not-allowed': blocked,
-        'audio-capture': 'No microphone found.', network: 'Dictation needs a connection.', service: event.message }[event.error];
+        'audio-capture': 'No microphone found.', service: event.message }[event.error];
       if (message) toast(message, true);
     };
     recognition.onend = () => {
@@ -29934,16 +30011,27 @@ function toggleDictation(key) {
       state.said = joinHeard(state.said, session);
       const kept = beforeStopPhrase(state.said);
       if (kept != null) return stopBySpeech(kept);
-      // A recognizer that ends at once, time after time, has no microphone to listen with.
-      state.quickEnds = !session && Date.now() - startedAt < 1500 ? state.quickEnds + 1 : 0;
-      if (fatal || state.quickEnds >= 3 || !ours() || document.visibilityState === 'hidden') return stopDictation();
+      if (fatal || !ours() || document.visibilityState === 'hidden') return stopDictation();
+      // A recognizer that ran its course reached the service: the connection works.
+      if (!lostConnection) connected();
+      state.retries = session || (!lostConnection && Date.now() - startedAt >= 1500) ? 0 : state.retries + 1;
+      // Offline: the next recognizer waits for the connection (each start would beep, on a phone).
+      if (lostConnection && navigator.onLine === false) { state.waiting = true; clearTimeout(state.silence); return; }
       // Android's own recognizer is busy for a moment after it ends; a browser's starts again at once.
-      if (!nativePlugin('SpeechRecognition')) return listen();
-      setTimeout(() => { if (S.dictation === state && state.recognition === recognition) listen(); }, 250);
+      const wait = Math.max(nativePlugin('SpeechRecognition') ? 250 : 0, DICTATION_RETRY_MS[Math.min(state.retries, DICTATION_RETRY_MS.length - 1)]);
+      if (!wait) return listen();
+      state.restart = setTimeout(() => { if (S.dictation === state && state.recognition === recognition) listen(); }, wait);
     };
     state.recognition = recognition;
     try { recognition.start(); } catch (error) { fatal = true; stopDictation(); toast(error.message, true); }
   };
+  // Back online (the browser's "online"): a recognizer waiting for it starts.
+  state.resume = () => {
+    if (S.dictation !== state) return;
+    connected();
+    if (state.waiting) { quiet(); listen(); }
+  };
+  state.offline = disconnected;
   field.placeholder = `Listening… say “${DICTATION_STOP_PHRASE}” to end`;
   quiet();
   listen();
@@ -29957,9 +30045,12 @@ function stopDictation() {
   S.dictation = null;
   clearTimeout(state.silence);
   clearTimeout(state.stopping);
+  clearTimeout(state.restart);
+  clearTimeout(state.notice);
   try { state.recognition?.stop(); } catch {}
-  const { field } = micField(state.key);
+  const { field, button } = micField(state.key);
   if (field) field.placeholder = state.placeholder;
+  button?.classList.remove('offline');
   paintMic(state.key);
 }
 /** Dictation's shortcut, for a field inside an overlay that keeps the console's
@@ -29990,6 +30081,8 @@ if (typeof document !== 'undefined') {
   }, true);
   // Nobody dictates into a page they cannot see (a phone locked, the app switched).
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') stopDictation(); });
+  window.addEventListener('online', () => S.dictation?.resume?.());
+  window.addEventListener('offline', () => S.dictation?.offline?.());
 }
 
 // Read replies aloud (Profile, this device): each new answer that lands on the
