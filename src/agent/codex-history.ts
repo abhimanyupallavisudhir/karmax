@@ -263,5 +263,6 @@ export async function prepareCodexHistory(session: string,
   if (options.dynamicTools !== undefined) meta.dynamic_tools = options.dynamicTools;
   for (const [ordinal, record] of out.entries()) record.ordinal = ordinal;
   return { session: next, filename: codexRolloutFilename(meta.timestamp, next),
-    content: Buffer.from(out.map((record) => JSON.stringify(record)).join('\n') + '\n'), repaired, sources };
+    // Never one string: a history can outgrow the longest V8 makes.
+    content: Buffer.concat(out.map((record) => Buffer.from(`${JSON.stringify(record)}\n`))), repaired, sources };
 }

@@ -7,6 +7,7 @@ import type { AgentSpec, Message, Provider } from '../domain/types.js';
 import type { Store } from '../store/db.js';
 import type { TurnCommit } from '../world/fork.js';
 import { worldRepos, worldRepoSource, type World } from '../world/types.js';
+import { cutClaudeTranscript } from './claude-history.js';
 import { prepareCodexHistory, selectCodexHistoryCopy, validCodexSessionId } from './codex-history.js';
 import { atomicPrivateWrite, localCodexCopies, localCodexFiles, publishLocalCodexHistory } from './codex-history-files.js';
 import { claudeCwdSlug, findProviderSession } from './fork.js';
@@ -14,7 +15,7 @@ import { localProviderCli } from './provider-cli.js';
 import { acpHomeEnv } from './provider-registry.js';
 import { hostAcpSessionFile, readHostAcpSession } from './remote-acp.js';
 import { validAcpSessionId } from './remote-process.js';
-import { SessionCutError, cutClaudeSession, cutOpenCodeSession, cutSessionId, lastSessionPoint } from './session-cut.js';
+import { SessionCutError, cutOpenCodeSession, cutSessionId, lastSessionPoint } from './session-cut.js';
 
 /** What a turn left behind, kept under the turn's id, which its reply names
  * (`Message.sourceActivity.turnId`): where its session and code stood. */
@@ -138,8 +139,7 @@ async function cutInto(opts: { provider: Provider; session: string; srcHome?: st
     const file = findProviderSession({ provider: 'claude', session: opts.session, srcHome: opts.srcHome, forkHome: opts.forkHome });
     if (!file) return undefined;
     const next = cutSessionId(opts.seed, opts.session, opts.through);
-    atomicPrivateWrite(path.join(opts.forkHome, 'projects', claudeCwdSlug(opts.worldPath), `${next}.jsonl`),
-      cutClaudeSession(fs.readFileSync(file), { ...opts, next }));
+    await cutClaudeTranscript(file, path.join(opts.forkHome, 'projects', claudeCwdSlug(opts.worldPath), `${next}.jsonl`), { ...opts, next });
     return next;
   }
   if (opts.provider === 'codex') {

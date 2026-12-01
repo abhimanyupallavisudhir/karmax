@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { SessionCutError, cutClaudeSession, cutOpenCodeSession, lastSessionPoint } from '../src/agent/session-cut.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { cutClaudeTranscript } from '../src/agent/claude-history.js';
+import { SessionCutError, cutOpenCodeSession, lastSessionPoint } from '../src/agent/session-cut.js';
 import { prepareCodexHistory } from '../src/agent/codex-history.js';
 
 /**
@@ -36,27 +40,39 @@ const claude = () => {
   ]);
 };
 
+async function cutClaude(content: Buffer, opts: { through: string; exact?: boolean }): Promise<Buffer> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'session-cut-'));
+  try {
+    const [source, file] = [path.join(dir, 'source.jsonl'), path.join(dir, 'cut', 'next.jsonl')];
+    fs.writeFileSync(source, content);
+    await cutClaudeTranscript(source, file, { session: CLAUDE, next: CLAUDE_NEXT, ...opts });
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    expect(fs.readFileSync(source)).toEqual(content);
+    return fs.readFileSync(file);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+}
+
 describe('Claude Code', () => {
-  it('keeps everything through a recorded turn end, under a new id, and nothing after it', () => {
-    const cut = cutClaudeSession(claude(), { session: CLAUDE, next: CLAUDE_NEXT, through: 'r2', exact: true });
+  it('keeps everything through a recorded turn end, under a new id, and nothing after it', async () => {
+    const cut = await cutClaude(claude(), { through: 'r2', exact: true });
     expect(cut.toString()).toContain('PELICAN');
     expect(cut.toString()).not.toContain('ZEBRA77');
     expect(cut.toString()).not.toContain(CLAUDE);
     expect(rows(cut).at(-1)).toMatchObject({ uuid: 'r2', sessionId: CLAUDE_NEXT });
   });
 
-  it("finds the turn's end from something it said, stopping before the next prompt is queued", () => {
-    const cut = cutClaudeSession(claude(), { session: CLAUDE, next: CLAUDE_NEXT, through: 'x2' });
+  it("finds the turn's end from something it said, stopping before the next prompt is queued", async () => {
+    const cut = await cutClaude(claude(), { through: 'x2' });
     expect(rows(cut).at(-1).uuid).toBe('r2');
     expect(cut.toString()).not.toContain('ZEBRA77');
   });
 
-  it('does not extend an exact point', () => {
-    expect(rows(cutClaudeSession(claude(), { session: CLAUDE, next: CLAUDE_NEXT, through: 'x2', exact: true })).at(-1).uuid).toBe('x2');
+  it('does not extend an exact point', async () => {
+    expect(rows(await cutClaude(claude(), { through: 'x2', exact: true })).at(-1).uuid).toBe('x2');
   });
 
-  it('refuses a point the session does not hold', () => {
-    expect(() => cutClaudeSession(claude(), { session: CLAUDE, next: CLAUDE_NEXT, through: 'gone' })).toThrow(SessionCutError);
+  it('refuses a point the session does not hold', async () => {
+    await expect(cutClaude(claude(), { through: 'gone' })).rejects.toThrow(SessionCutError);
   });
 
   it("names the newest entry of the agent's own chain as its point", () => {

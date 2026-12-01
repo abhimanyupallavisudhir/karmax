@@ -15,14 +15,15 @@ import crypto from 'node:crypto';
  * end. That is how turns from before points were recorded are found. It stops
  * early rather than late: never past the next prompt.
  *
- * Codex is cut where its rollouts are already rewritten under a new identity:
+ * Claude Code's and Codex's are cut beside what already rewrites their
+ * histories under a new identity: `cutClaudeTranscript` (claude-history.ts) and
  * `prepareCodexHistory`'s `through` (codex-history.ts).
  */
 export class SessionCutError extends Error {
   constructor(message: string) { super(`Cannot cut the session: ${message}`); }
 }
 
-const missing = (point: string) => new SessionCutError(`it does not hold ${point}`);
+export const missingPoint = (point: string) => new SessionCutError(`it does not hold ${point}`);
 
 /** The newest place `content` (or, for JSONL, its tail) could be cut at. */
 export function lastSessionPoint(provider: string, content: Buffer): string | undefined {
@@ -57,7 +58,7 @@ export function codexRecordsThrough(records: any[], through: string): number {
   const starts = (record: any) => record?.type === 'event_msg' && record.payload?.type === 'task_started';
   const at = records.findIndex((record) => codexTurnOf(record) === through
     || (record?.type === 'response_item' && record.payload?.id === through));
-  if (at < 0) throw missing(through);
+  if (at < 0) throw missingPoint(through);
   for (let i = at; i < records.length; i++) {
     if (i > at && starts(records[i])) return i; // killed before it could say it ended
     if (records[i]?.type === 'event_msg' && ['task_complete', 'turn_aborted'].includes(records[i].payload?.type)) return i + 1;
@@ -66,23 +67,11 @@ export function codexRecordsThrough(records: any[], through: string): number {
 }
 
 /** Claude Code queues a prompt (`queue-operation`) before writing its entry. */
-function startsClaudePrompt(record: any): boolean {
+export function startsClaudePrompt(record: any): boolean {
   if (record?.type === 'queue-operation') return record.operation === 'enqueue';
   if (record?.type !== 'user' || record.isSidechain) return false;
   const content = record.message?.content;
   return !Array.isArray(content) || !content.some((block: any) => block?.type === 'tool_result');
-}
-
-export function cutClaudeSession(content: Buffer,
-  opts: { session: string; next: string; through: string; exact?: boolean }): Buffer {
-  const lines = content.toString('utf8').split('\n').filter((line) => line.trim())
-    .map((line) => ({ line, record: parse(Buffer.from(line)) }));
-  let last = lines.findIndex(({ record }) => record?.uuid === opts.through);
-  if (last < 0) throw missing(opts.through);
-  if (!opts.exact) for (let i = last + 1; i < lines.length && !startsClaudePrompt(lines[i]!.record); i++)
-    if (lines[i]!.record?.uuid && !lines[i]!.record.isSidechain) last = i;
-  return Buffer.from(lines.slice(0, last + 1).map(({ line, record }) =>
-    record?.sessionId === opts.session ? JSON.stringify({ ...record, sessionId: opts.next }) : line).join('\n') + '\n');
 }
 
 /** A new id, the same on every retry, for a session cut for `seed`. */
@@ -104,7 +93,7 @@ export function cutOpenCodeSession(content: Buffer,
   try { parsed = JSON.parse(content.toString('utf8')); } catch { throw new SessionCutError('its export is not readable'); }
   const all: any[] = Array.isArray(parsed?.messages) ? parsed.messages : [];
   let last = all.findIndex((message) => message.info?.id === opts.through);
-  if (last < 0 || typeof parsed.info?.id !== 'string') throw missing(opts.through);
+  if (last < 0 || typeof parsed.info?.id !== 'string') throw missingPoint(opts.through);
   if (!opts.exact) while (last + 1 < all.length && all[last + 1].info?.role !== 'user') last++;
   const messages = all.slice(0, last + 1);
   const until = Number(all[last + 1]?.info?.time?.created ?? Infinity);
