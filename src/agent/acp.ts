@@ -23,13 +23,13 @@ import type { AgentProfile, Provider } from '../domain/types.js';
 import { platformMcpSpec, scrubbedEnv } from '../autonomy/config-homes.js';
 import {
   acpHomeArgs,
-  acpHomeEnv,
   apiKeyEnv,
   credentialAliases,
   credentialProvider,
   isAcpProvider,
   keyProvider,
   modelProviderFromModel,
+  openCodeConfigDir,
   type AcpProvider,
 } from './provider-registry.js';
 import { karmaxHome } from '../config/paths.js';
@@ -632,7 +632,7 @@ export class AcpAdapter implements AgentAdapter {
       if (!remote && this.provider === 'antigravity' && !process.env.KARMAX_ANTIGRAVITY_CMD) spec.command = await ensureAntigravityCli();
       if (this.provider === 'opencode') {
         // A sandbox's home is marked with the turn's files (prepareRemoteAcpTurn).
-        if (!remote && home) markOpenCodeDependencies(acpHomeEnv('opencode', home).OPENCODE_CONFIG_DIR);
+        if (!remote && home) markOpenCodeDependencies(openCodeConfigDir(home));
         const plugins = [...(remoteTurn ? remoteTurn.plugins : [OPENCODE_ATTACHMENTS_PLUGIN.href]), ...(workPlugin ? [workPlugin] : [])];
         const config = JSON.parse(spec.env.OPENCODE_CONFIG_CONTENT!);
         config.plugin = [...(config.plugin ?? []), ...plugins];

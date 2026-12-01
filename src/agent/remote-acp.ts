@@ -110,7 +110,7 @@ function openCodeConfigFiles(localHome: string): Array<{ relative: string; conte
       else if (entry.isFile() && fs.statSync(full).size <= 1024 * 1024) files.push({ relative: rel, content: fs.readFileSync(full) });
     }
   };
-  walk(path.join(localHome, 'config', 'opencode'), 'config/opencode');
+  walk(path.join(localHome, OPENCODE_CONFIG), OPENCODE_CONFIG);
   return files;
 }
 
