@@ -1,3 +1,4 @@
+import { reviewedBy } from '../domain/sub-task-responses.js';
 import { applyComputer, isAnyProvider, isCloudProvider, isComputerless, machineShape, normalizeComputer, withoutCheckoutsIfComputerless, worldMachine } from '../domain/computer.js';
 import { computerlessApiKey, computerlessModelNeed, runsLoginCli } from '../agent/computerless.js';
 import { LoginSandboxes, type LoginSandbox } from '../agent/login-sandbox.js';
@@ -720,8 +721,9 @@ export async function ownSubTaskResponses(store: Pick<Store, 'getTask'>, taskId:
   const refused: string[] = [];
   for (const response of responses ?? []) {
     const target = response.childTaskId ? await store.getTask(response.childTaskId) : undefined;
-    // Its sub-task, or a task waiting for it to review it (ConfirmLayer.live).
-    if (!response.childTaskId || target?.parentTaskId === taskId || target?.lastView?.waitingFor?.reviewerTask === taskId) kept.push(response);
+    // Its sub-task, or a task waiting for it to review it (ConfirmLayer.live),
+    // also while a fork of it reviews.
+    if (!response.childTaskId || target?.parentTaskId === taskId || reviewedBy(target?.lastView, taskId)) kept.push(response);
     else refused.push(response.childTaskId);
   }
   return { ...(kept.length ? { kept } : {}), refused };
@@ -3872,6 +3874,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const agentForkContext = !agentFork ? ''
         : agentFork.taskId
           ? `\n\nYour earlier conversation is forked from task #${agentForkSource?.num ?? agentFork.taskId}'s ${participantLabel(forkSourceRole(agentFork, args.role))}, which worked in its own world. You now work in this task's world: check the files, branches and processes you remember before relying on them.`
+            // A fork reviewing in place of that agent keeps its habits (#1121):
+            // say plainly whose Review it is and how it is decided.
+            + (args.role === 'confirm' ? ` Here you are not that agent: you are the REVIEWER of task #${preparationTask?.num ?? args.taskId}. End by calling confirm_decision ("confirm", "revise" with what to change, or "reject"); a report without it decides nothing. Your decision is the answer; nobody else is asked unless you do not decide.` : '')
           : '\n\nYour earlier conversation was imported from outside this task; that work did not happen in this world. Check the files, branches and processes it mentions before relying on them.';
       const attemptGroup = (await store.attemptSummary(args.taskId));
       const attemptContext = attemptGroup && attemptGroup.attempts > 1

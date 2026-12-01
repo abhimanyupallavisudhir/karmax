@@ -361,8 +361,46 @@ const DEFAULT_SUBTASK_NAG_MS = 60_000;
 /** A Review asks the agent that created its task while that task works, and a
  * fork of it reviews once it no longer does (ConfirmLayer.live). */
 const LIVE_CREATOR_REVIEW = 'software-dev-live-creator-review-v1';
-/** How often such a Review checks that its reviewer task still works. */
+/** How often such a Review checks that its reviewer task still works, and
+ * that its request reached it. */
 const LIVE_REVIEW_CHECK_MS = 5 * 60_000;
+/** How many checks a reviewer stopped on a failed turn has to be retried
+ * before a fork of it reviews in its place (REVIEW_HANDOFF). */
+const LIVE_REVIEW_BLOCKED_CHECKS = 2;
+/**
+ * A Review's hand-off between reviewers (#1121):
+ * - its request to a live reviewer has an id no later run of this task
+ *   repeats. A reviewer drops a message whose id it already holds, and the
+ *   per-run counter restarted at every continue-as-new, so #1098's and
+ *   #1104's second requests never reached the CEO, for 7 hours;
+ * - a reviewer stopped on a failed turn in Do (a permanent co-ordinator is
+ *   retried) is still asked, and reads the request on its next turn; only
+ *   if it stays stopped for LIVE_REVIEW_BLOCKED_CHECKS checks does a fork
+ *   review. #1120 went to a fork at once while the CEO waited 7 minutes for
+ *   its retry;
+ * - a request the reviewer's conversation does not show at a check goes to a
+ *   fork of its agent, as one it can no longer answer does;
+ * - the fork is told plainly that it is this task's reviewer and decides with
+ *   confirm_decision, and the live agent may still decide while it reviews:
+ *   the first decision wins and the fork stops;
+ * - a Reviewer turn that ends without a decision is asked once more; then the
+ *   person is asked, told that the agent reviewer did not decide.
+ */
+const REVIEW_HANDOFF = 'software-dev-review-handoff-v1';
+/** What a fork reviewing in place of a live reviewer is told: the system note
+ * saying so never reaches a model (adapters drop system messages). It carries
+ * that agent's whole conversation, so it is told whose role it now has. */
+export function reviewForkNote(reviewer: string, why: string, task: string, title: string): string {
+  return `${reviewer} ${why}, so you review ${task} "${title}" in its place. You are a fork of that agent, but here you are `
+    + `not it: you are the REVIEWER of ${task}, and nothing else is asked of you. Review its work, then end by calling `
+    + 'confirm_decision: "confirm" to approve it, "revise" with what to change, or "reject" to cancel it. '
+    + 'A report without confirm_decision decides nothing.';
+}
+/** What a Reviewer whose turn ended without a decision is told, once. */
+export const REVIEWER_UNDECIDED_NOTE = 'You are the reviewer of this task, and your turn ended without a decision on its Review. '
+  + 'Decide now by calling confirm_decision: "confirm" to approve it, "revise" with what to change, or "reject" to cancel it.';
+/** What the person sees when it ended without one again. */
+export const REVIEWER_UNDECIDED = "The agent reviewer didn't decide";
 /** How much of a child's last message its parent sees in the raise for a Do
  *  turn that ended without a PR; the rest is in the child's conversation. */
 const PARENT_RAISE_OUTPUT_CHARS = 2_000;
@@ -1249,8 +1287,15 @@ async function softwareDevImpl(
   const multiAgent = minor >= 27;
   /** Agent Review layers may ask another task's working agent (ConfirmLayer.live). */
   const liveReviews = multiAgent && patched(LIVE_CREATOR_REVIEW);
-  /** The live reviewer this Review waits on, and its answer once given. */
-  let liveReview: { taskId: string; decision?: ParentResponse } | undefined;
+  /** The live reviewer this Review waits on, and its answer once given. While
+   * a fork of it reviews (`fork`: that Reviewer's key; REVIEW_HANDOFF), the
+   * live agent may still answer: the first decision wins. */
+  let liveReview: { taskId: string; decision?: ParentResponse; fork?: string; label?: string; stopped?: boolean } | undefined;
+  /** The last Reviewer turn that ended (not failed, not stopped), and what it said. */
+  let reviewerTurnEnded: { report?: string } | undefined;
+  /** Read through a call: TypeScript would keep the narrowing of an assignment
+   * across the awaited turn that sets it. */
+  const lastReviewerTurn = () => reviewerTurnEnded;
   let liveReviewAsks = 0;
   /** People (`user:<id>`) who spoke to the main agent in what its last turn
    * answered (v1.27). */
@@ -1657,6 +1702,9 @@ async function softwareDevImpl(
       error,
       ...(outOfDisk && status === 'blocked' ? { outOfDisk: true } : {}),
       waitingFor,
+      // Who may still decide this Review with respond_to_sub_task: the live
+      // reviewer, also while a fork of it reviews, until anyone has decided.
+      ...(liveReview && !liveReview.decision ? { reviewerTask: liveReview.taskId } : {}),
       agentTurn,
       pointOfNoReturnPassed,
       // The task-scope params the UI may edit right now (SPEC §5.5): declared
@@ -2036,13 +2084,38 @@ async function softwareDevImpl(
           if (live === 'do') return 'do';
           if (live === 'restart') { layerIndex = 0; confirmed = false; continue; }
           if (live === 'confirm') { layerIndex++; continue; }
-          // 'fork': the reviewer no longer works — a fork of it reviews below.
+          // The reviewer no longer works or never got the request: a fork of
+          // it reviews below, told so in words a model reads, while the live
+          // agent may still decide (REVIEW_HANDOFF).
+          if (patched(REVIEW_HANDOFF)) {
+            msgs.push({ id: `review-fork-${msgs.length}`, role: 'user', to: [agentSelector(reviewer)], ts: Date.now(),
+              text: reviewForkNote(live.reviewer, live.fork, live.task, input.title) });
+            liveReview = { taskId: layer.resumeFrom.taskId, fork: reviewer, label: live.reviewer };
+          }
         }
+        // Set when this step's Reviewer ended its turns without deciding: its report.
+        let undecided: string | undefined;
         if (layer.kind === 'agent' && !revisionBound) {
           waitingFor = { kind: 'confirm', ...(gateDetail ? { detail: gateDetail } : {}) };
           await publish();
           stepConfirmedByPerson = false;
-          const decision = await confirmTurn(layer, reviewer);
+          reviewerTurnEnded = undefined;
+          let decision = liveReview?.decision ? undefined : await confirmTurn(layer, reviewer);
+          // A Reviewer that ended its turn without a decision is asked once
+          // more; then the person decides, told so (REVIEW_HANDOFF).
+          if (multiAgent && !decision && lastReviewerTurn() && !liveReview?.decision && !cancelled && confirmEpoch === epoch
+            && !confirmed && !mainUnreadSince(options.messagesSeen) && patched(REVIEW_HANDOFF)) {
+            msgs.push({ id: `undecided-${msgs.length}`, role: 'user', to: [agentSelector(reviewer)], ts: Date.now(),
+              text: REVIEWER_UNDECIDED_NOTE });
+            reviewerTurnEnded = undefined;
+            decision = await confirmTurn(layer, reviewer);
+            if (!decision && lastReviewerTurn()) undecided = lastReviewerTurn()!.report ?? '';
+          }
+          // The live reviewer decided first: its fork was stopped, or had not decided.
+          const handedOff = liveReview;
+          liveReview = undefined;
+          const liveFirst = handedOff?.decision && (!decision || handedOff.stopped) ? handedOff.decision : undefined;
+          if (liveFirst) { decision = undefined; undecided = undefined; }
           // A Confirm that came while the Reviewer worked is not the next
           // human step's: its people decide, the gate shown first. A person
           // approving this step when its Reviewer failed is.
@@ -2050,6 +2123,11 @@ async function softwareDevImpl(
           waitingFor = undefined;
           if (cancelled) return 'cancelled';
           if (confirmEpoch !== epoch) { layerIndex = 0; continue; }
+          if (liveFirst) {
+            const outcome = liveDecision(liveFirst, handedOff!.label ?? 'Its reviewer', handedOff!.taskId);
+            if (outcome === 'confirm') { layerIndex++; continue; }
+            return outcome;
+          }
           if (decision?.action === 'confirm') { layerIndex++; continue; }
           if (decision?.action === 'reject') {
             if (decision.text) msgs.push({
@@ -2072,7 +2150,8 @@ async function softwareDevImpl(
         if (patched('human-confirm-waiting-status-v1')) status = 'waiting';
         waitingFor = {
           kind: 'human',
-          ...(revisionBound ? { detail: `${participantLabel(reviewer)} asked for changes ${automatedRevisions[reviewer]} times in a row. Confirm, or send guidance.` }
+          ...(undecided !== undefined ? { summary: REVIEWER_UNDECIDED, detail: undecided.trim() || `${REVIEWER_UNDECIDED}.` }
+            : revisionBound ? { detail: `${participantLabel(reviewer)} asked for changes ${automatedRevisions[reviewer]} times in a row. Confirm, or send guidance.` }
             : gateDetail ? { detail: gateDetail } : {}),
           audience: layer.kind === 'human' && layer.audience?.length ? layer.audience : ['@creator'],
         };
@@ -2407,7 +2486,15 @@ async function softwareDevImpl(
     // A task of its own is answered only by the reviewer it waits on, and only
     // with a verdict on Review; anything else (a late answer) is dropped.
     if (liveReviews && !input.parentTaskId) {
-      if (liveReview && !liveReview.decision && ['confirm', 'comment', 'cancel'].includes(resp.action)) liveReview.decision = resp;
+      if (liveReview && !liveReview.decision && ['confirm', 'comment', 'cancel'].includes(resp.action)) {
+        liveReview.decision = resp;
+        // Its fork is reviewing: this decision came first, so the fork stops.
+        if (liveReview.fork && turnOwners.includes(liveReview.fork)) {
+          liveReview.stopped = true;
+          stopping = { key: liveReview.fork, ...(liveReview.label ? { byLabel: liveReview.label } : {}) };
+          if (halted()) activeTurn?.cancel();
+        }
+      }
       return;
     }
     if (resp.action === 'open_pr') {
@@ -3637,11 +3724,16 @@ async function softwareDevImpl(
    * that task does not work, or stops working before it answers.
    */
   async function liveReviewTurn(reviewerTaskId: string, role: string, epoch: number)
-    : Promise<'confirm' | 'do' | 'cancelled' | 'restart' | 'fork'> {
-    const names = await coreChild.liveReviewer(reviewerTaskId, taskId);
-    if (!names.live) return 'fork';
+    : Promise<'confirm' | 'do' | 'cancelled' | 'restart' | { fork: string; reviewer: string; task: string }> {
+    const handoff = patched(REVIEW_HANDOFF);
+    const names = await (handoff ? coreChild.liveReviewer(reviewerTaskId, taskId, {}) : coreChild.liveReviewer(reviewerTaskId, taskId));
+    if (!names.live) return { fork: 'is not working now', reviewer: names.reviewer, task: names.task };
+    const askNumber = ++liveReviewAsks;
     const ask: Message = {
-      id: `u-review-${taskId}-${++liveReviewAsks}`, role: 'user', author: `task:${taskId}`, authorLabel: names.task,
+      // The run makes it unique: the reviewer drops an id it already holds,
+      // and the counter restarts with every run of this task (REVIEW_HANDOFF).
+      id: handoff ? `u-review-${taskId}-${workflowInfo().runId}-${askNumber}` : `u-review-${taskId}-${askNumber}`,
+      role: 'user', author: `task:${taskId}`, authorLabel: names.task,
       to: [agentSelector(role)], ts: Date.now(),
       text: `${names.task} "${input.title}", which you created, is ready for your review.`
         + `${reviewInfo?.summary ? `\n\n${reviewInfo.summary}` : ''}\n\n`
@@ -3654,7 +3746,7 @@ async function softwareDevImpl(
     try {
       await getExternalWorkflowHandle(reviewerTaskId).signal(followUpSignal, ask, role);
     } catch {
-      return 'fork';
+      return { fork: 'could not be asked', reviewer: names.reviewer, task: names.task };
     }
     liveReview = { taskId: reviewerTaskId };
     stepConfirmedByPerson = false;
@@ -3665,34 +3757,50 @@ async function softwareDevImpl(
     const reviewAskedAt = msgs.length;
     const answered = () => !!liveReview?.decision || confirmed || cancelled || confirmEpoch !== epoch
       || mainUnreadSince(reviewAskedAt);
-    let gone = false;
-    while (!(await waitServing(answered, input.liveReviewCheckMs ?? LIVE_REVIEW_CHECK_MS)))
-      if (!(await coreChild.liveReviewer(reviewerTaskId, taskId)).live) { gone = true; break; }
+    let fork: string | undefined;
+    const checkMs = input.liveReviewCheckMs ?? LIVE_REVIEW_CHECK_MS;
+    // Since when it has been stopped on a failed turn: it reads the request
+    // once retried, unless that takes longer than two checks (#1120).
+    let blockedSince = 'blocked' in names && names.blocked ? Date.now() : undefined;
+    while (!(await waitServing(answered, checkMs))) {
+      const now = await (handoff ? coreChild.liveReviewer(reviewerTaskId, taskId, { askId: ask.id }) : coreChild.liveReviewer(reviewerTaskId, taskId));
+      if (!now.live) { fork = 'stopped working before it answered'; break; }
+      // Its conversation does not show the request: it will never answer it.
+      if ('delivered' in now && now.delivered === false) { fork = "didn't get the request"; break; }
+      if (!('blocked' in now && now.blocked)) blockedSince = undefined;
+      else if (blockedSince === undefined) blockedSince = Date.now();
+      else if (Date.now() - blockedSince >= LIVE_REVIEW_BLOCKED_CHECKS * checkMs) { fork = 'is stuck on a failed turn'; break; }
+    }
     const decision = liveReview.decision;
     liveReview = undefined;
     waitingFor = undefined;
     status = 'active';
     if (cancelled) return 'cancelled';
     if (confirmEpoch !== epoch) return 'restart';
+    if (decision) return liveDecision(decision, names.reviewer, reviewerTaskId);
+    // A person approved this step themselves.
+    if (confirmed) { confirmed = false; return 'confirm'; }
+    if (fork) {
+      if (!handoff) msgs.push({ id: `review-note-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
+        text: `${names.reviewer} stopped working before it answered, so a fork of its agent reviews.` });
+      return { fork, reviewer: names.reviewer, task: names.task };
+    }
+    return 'do';
+  }
+
+  /** Act on a live reviewer's decision (ConfirmLayer.live), as its own or
+   * while a fork of it reviewed. */
+  function liveDecision(decision: ParentResponse, reviewer: string, reviewerTaskId: string): 'confirm' | 'do' | 'cancelled' {
     const note = (text: string) => msgs.push({ id: `review-note-${msgs.length}`, role: 'system', to: [], ts: Date.now(), text });
-    if (decision?.action === 'confirm') { note(`${names.reviewer} approved it.`); return 'confirm'; }
-    if (decision?.action === 'cancel') {
-      note(`${names.reviewer} cancelled it${decision.text ? `: ${decision.text}` : '.'}`);
+    if (decision.action === 'confirm') { note(`${reviewer} approved it.`); return 'confirm'; }
+    if (decision.action === 'cancel') {
+      note(`${reviewer} cancelled it${decision.text ? `: ${decision.text}` : '.'}`);
       cancelled = true;
       return 'cancelled';
     }
-    if (decision?.action === 'comment') {
-      msgs.push({ id: `review-${msgs.length}`, role: 'user', author: `task:${reviewerTaskId}`, authorLabel: names.reviewer,
-        ts: Date.now(), text: decision.text || 'Please revise the work.' });
-      reviewedHeads = undefined;
-      return 'do';
-    }
-    // A person approved this step themselves.
-    if (confirmed) { confirmed = false; return 'confirm'; }
-    if (gone) {
-      note(`${names.reviewer} stopped working before it answered, so a fork of its agent reviews.`);
-      return 'fork';
-    }
+    msgs.push({ id: `review-${msgs.length}`, role: 'user', author: `task:${reviewerTaskId}`, authorLabel: reviewer,
+      ts: Date.now(), text: decision.text || 'Please revise the work.' });
+    reviewedHeads = undefined;
     return 'do';
   }
 
@@ -3702,6 +3810,7 @@ async function softwareDevImpl(
       // is the structured decision. "Revise" is its message to the main agent.
       const turn = await participantTurn(reviewer);
       const decision = turn?.confirmDecision;
+      if (turn) reviewerTurnEnded = turn.reply?.text ? { report: turn.reply.text } : {};
       let reply = turn?.reply;
       if (decision?.action === 'revise' && !reply) {
         reply = { id: `${reviewer}-${msgs.length}`, role: 'agent', author: reviewer, ts: Date.now(),
