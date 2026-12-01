@@ -61,18 +61,6 @@ describe('CI workflow', () => {
 // CI #1709 failed only on Docker Hub's anonymous pull limit (429). Every job
 // that pulls from Docker Hub logs in first, except on fork pull requests, which
 // get no secrets and must still run.
-describe('downloads from GitHub releases', () => {
-  // GitHub's release downloads answered HTTP 618 for minutes (CI #3350,
-  // #3352, #3356, #3360); one failed fetch must not fail a shard (task #1127).
-  const files = ['.github/workflows/ci.yml', '.github/workflows/live.yml', '.github/actions/temporal-cli/action.yml'];
-  it.each(files)('retry every github.com curl in %s', (file) => {
-    const text = fs.readFileSync(path.join(repoRoot, file), 'utf8');
-    const curls = text.split('\n').filter((line) => /\bcurl\b/.test(line) && line.includes('https://github.com/'));
-    expect(curls.length).toBeGreaterThan(0);
-    for (const line of curls) expect(line, line.trim()).toMatch(/--retry \d+ .*--retry-all-errors/);
-  });
-});
-
 describe('Docker Hub login', () => {
   type Step = {
     name?: string; if?: string; uses?: string; run?: string; with?: Record<string, string>; 'continue-on-error'?: boolean;
@@ -189,9 +177,10 @@ describe('deploy artifacts', () => {
   });
 });
 
-// A release-CDN outage (HTTP 504 on 2026-11-09, HTTP 618 for an hour on
-// 2026-12-01) failed every job that downloaded a GitHub release asset, before
-// any test ran (ops/ci). Pinned assets come from the Actions cache, and a miss
+// A release-CDN outage (HTTP 504 on 2026-11-09, HTTP 618 for hours on
+// 2026-12-01: CI #3350, #3352, #3356, #3360) failed every job that downloaded
+// a GitHub release asset, before any test ran (ops/ci; task #1127 added curl
+// retries, task #1139 the cache). Pinned assets come from the Actions cache, and a miss
 // downloads with backoff and a fresh query string per attempt.
 describe('pinned downloads', () => {
   const action = path.join(repoRoot, '.github', 'actions', 'pinned-download');
