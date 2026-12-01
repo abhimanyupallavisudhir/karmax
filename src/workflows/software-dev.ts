@@ -31,7 +31,7 @@ import type { WorldHandle } from '../world/types.js';
 import type { coordinatorActivities } from '../activities/coordinator.js';
 import { SIG_MERGE_GRANTED, SIG_ACCOUNT_GRANTED, SIG_AGENT_SLOT_GRANTED, RELIST_ACCOUNT_GRANT } from '../coordinators/names.js';
 import { editableInFlight } from '../platform/mutability.js';
-import { renderConfirmPrompt, CONFIRM_PROMPT_DEFAULT } from '../domain/confirm-prompt.js';
+import { renderConfirmPrompt, CONFIRM_PROMPT_DEFAULT, REPORT_REVIEW_NOTE } from '../domain/confirm-prompt.js';
 import { renderRespondPrompt, RESPOND_PROMPT_DEFAULT } from '../domain/respond-prompt.js';
 import { confirmLayersOf } from '../domain/confirm.js';
 import { failureAudience, failureCause, NO_MACHINE_FOR_A_DAY, type FailureCause } from '../domain/escalation.js';
@@ -83,6 +83,7 @@ import { SIG, SIG_AGENT_TURN_STATE, TASK_WORKFLOW_TASK_TIMEOUT } from './names.j
 import { agentTurnId } from './turn-id.js';
 import { taskBranch } from '../domain/brand.js';
 import { withChangedFiles } from '../domain/changed-files.js';
+import { asksWithForm } from '../domain/message-forms.js';
 import { conversationPublisher, OUT_OF_CREDITS, type TurnConversationBase } from '../domain/view-publication.js';
 import { unattendedJobsReminder, waitForAgent } from './agent-wait.js';
 import { ADOPT_ATTACHED_REPOSITORIES, KEEP_FINAL_WORKSPACE, adoptedProjectConfig, adoptedRepositoriesNote, keptWorkspaceNote } from '../domain/adopted-repositories.js';
@@ -398,7 +399,8 @@ export function reviewForkNote(reviewer: string, why: string, task: string, titl
 }
 /** What a Reviewer whose turn ended without a decision is told, once. */
 export const REVIEWER_UNDECIDED_NOTE = 'You are the reviewer of this task, and your turn ended without a decision on its Review. '
-  + 'Decide now by calling confirm_decision: "confirm" to approve it, "revise" with what to change, or "reject" to cancel it.';
+  + 'Decide now by calling confirm_decision: "confirm" to approve it, "revise" with what to change, or "reject" to cancel it. '
+  + 'Only a report that still asks what only a person can answer stays undecided: say what they must answer, and it goes to them.';
 /** What the person sees when it ended without one again. */
 export const REVIEWER_UNDECIDED = "The agent reviewer didn't decide";
 /** How much of a child's last message its parent sees in the raise for a Do
@@ -470,6 +472,18 @@ const SILENT_TURN_RETRY = 'software-dev-silent-turn-retry-v1';
 export const SILENT_TURN_NOTE = 'Your turn ended without a reply, so nobody saw an answer. Reply now: answer the last message, or say what you did and what is left. Don\'t redo the work.';
 /** What the person sees when it ended without one again. */
 export const SILENT_TURN_DETAIL = 'The agent ended its turn without replying.';
+/**
+ * A Do turn waits for an answer only when the agent asked explicitly: a
+ * `needs_input` pause, escalate_to_human, a raise to its parent, a question
+ * form in its final message, or a request someone must still approve (a
+ * permission, a credential, an app connection, a payment). Any other turn
+ * that opens no pull request is its report, and goes to Review as a proposal
+ * with no changes: auto-confirm completes it, a Reviewer agent reviews it, a
+ * person sees it in Review. It used to wait as Needs input, guessing that the
+ * final message might be a question (#1119: repeatable tasks with nothing to
+ * propose, "Process submissions", reached people as Needs input every run).
+ */
+const EXPLICIT_ASKS = 'software-dev-explicit-asks-v1';
 /**
  * A turn that said nothing and handed nothing over: no text, and none of the
  * calls that rightly end a turn in silence (open_pr, pause, signal_completion,
@@ -1123,6 +1137,13 @@ async function softwareDevImpl(
   // (SILENT_TURN_RETRY); and whether Do now waits after a second silence.
   let silentTurnRetried = false;
   let silentHold = false;
+  /** The Do turn whose report is going to Review because it asked nothing
+   * (EXPLICIT_ASKS): its final message reaches a parent that reviews it. */
+  let reportedTurn: { output: string } | undefined;
+  /** Reports in a row whose proposal was refused (uncommitted work, a
+   *  conflict): after two, the next turn that asks nothing waits for a person
+   *  instead, so an agent that does not fix it cannot loop. */
+  let refusedReports = 0;
   const subTaskIds: string[] = [...continued?.subTasks.ids ?? []];
   // Sub-task hierarchy (SPEC §5.3). Children are managed, not blindly awaited: their
   // handles let us await completion, raised requests queue in `raises`, settlements in
@@ -1287,6 +1308,10 @@ async function softwareDevImpl(
   const multiAgent = minor >= 27;
   /** Agent Review layers may ask another task's working agent (ConfirmLayer.live). */
   const liveReviews = multiAgent && patched(LIVE_CREATOR_REVIEW);
+  /** A Do turn waits only on an explicit ask (EXPLICIT_ASKS). Read once, as the
+   *  run starts: a run that was already going when it shipped keeps waiting on
+   *  every turn as before, live or replayed; a new run or continuation has it. */
+  const explicitAsks = patched(EXPLICIT_ASKS);
   /** The live reviewer this Review waits on, and its answer once given. While
    * a fork of it reviews (`fork`: that Reviewer's key; REVIEW_HANDOFF), the
    * live agent may still answer: the first decision wins. */
@@ -1533,7 +1558,9 @@ async function softwareDevImpl(
       enabled: !pointOfNoReturnPassed && !lifecycleTransitionBlocked,
       danger: true,
     };
-    const confirm: DeclaredAction = { name: 'confirm', kind: 'signal', label: explicitPrCycle ? 'Confirm PR' : 'Confirm', enabled: true };
+    // A report with nothing to propose (EXPLICIT_ASKS) has no PR to confirm.
+    const nothingProposed = !!reportedTurn && stage === 'review' && !prs.length && reviewInfo?.changedFiles?.length === 0;
+    const confirm: DeclaredAction = { name: 'confirm', kind: 'signal', label: explicitPrCycle && !nothingProposed ? 'Confirm PR' : 'Confirm', enabled: true };
     const openPr: DeclaredAction = { name: 'openPr', kind: 'signal', label: 'Open PR', enabled: true };
     const setTarget: DeclaredAction = {
       name: 'setTarget',
@@ -2044,7 +2071,11 @@ async function softwareDevImpl(
     if (managedByParent) {
       if (answerFirst()) return 'do';
       waitingFor = { kind: 'parent' };
-      await notifyParent(options.raise?.type ?? 'needs_confirmation', reviewInfo?.summary);
+      // A report (EXPLICIT_ASKS) is what the parent reviews: it reads only this.
+      const report = reportedTurn?.output;
+      await notifyParent(options.raise?.type ?? 'needs_confirmation', report
+        ? `Its Do turn ended without a question, so its report is in Review for you. Confirm to accept it, or comment to send it back.\n\nIts report${alsoSentTo()}:\n${clip(report, PARENT_RAISE_OUTPUT_CHARS)}`
+        : reviewInfo?.summary);
       await publish();
       const repair = await awaitReview(() => confirmed || cancelled || mainUnreadSince(options.messagesSeen));
       waitingFor = undefined;
@@ -3842,7 +3873,7 @@ async function softwareDevImpl(
       changedFiles: (reviewInfo?.changedFiles ?? []).join('\n'),
       transcript: lastOutputs(msgs),
     });
-    confirmMsgs.push({ id: `c-in-${confirmMsgs.length}`, role: 'user', text: request, ts: Date.now() });
+    confirmMsgs.push({ id: `c-in-${confirmMsgs.length}`, role: 'user', text: reportedTurn ? `${request}\n\n${REPORT_REVIEW_NOTE}` : request, ts: Date.now() });
     const ct = await withResolve<Awaited<ReturnType<typeof agentTurns.runAgentTurn>>>('confirm', () =>
       leasedTurn('confirm', (
         accountConfigHome,
@@ -5374,6 +5405,10 @@ Inspect the complete current diff and specifically compare its delta from the re
         pauseWait = { ...interruptedPause.wait, minutes: left / (input.waitMinuteMs ?? 60_000) };
       interruptedPause = undefined;
     }
+    // An ask without a deadline waits until answered, but a permanent
+    // co-ordinator is woken within its interval whatever it waits for.
+    if (pauseWait && pauseWait.minutes === undefined && permanentCoordinator)
+      pauseWait = { ...pauseWait, minutes: permanentCoordinator.wakeHours * 60 };
     // The agent asked to be resumed later (`pause`): park here and resume it with
     // the outcome. A message, a child's event, or a cancellation ends it early.
     if (pauseWait && patched('agent-wait-v1')) {
@@ -5397,52 +5432,67 @@ Inspect the complete current diff and specifically compare its delta from the re
       };
       const routed = !!needsInput && !needsInput.audience?.length;
       const askedParent = routed && await notifyParent('needs_info', question);
-      const route = routed && !askedParent && routedInputResponder ? liveResponder : undefined;
-      if (needsInput && route?.kind === 'agent' && responderRounds < 3) {
-        responderRounds++;
-        status = 'waiting';
-        waitingFor = { kind: 'responder', detail: question };
-        // The Responder reads the conversation, so a question asked only through
-        // pause's `message` is said there as the main agent's own words.
-        if (multiAgent) sayQuestion();
-        await publish();
-        const answer = await responderTurn(route, question);
-        waitingFor = undefined;
-        if (cancelled) return await abort();
-        if (answer) {
-          if (!multiAgent) msgs.push({ id: `responder-${msgs.length}`, role: 'user', text: `Responder: ${answer}`, ts: Date.now() });
-          continue;
+      // An ask is the agent's question (EXPLICIT_ASKS): a Responder edited
+      // while it waits takes it over, as for a question ending a turn.
+      const reroutable = routed && !askedParent && mutableInputResponder && explicitAsks;
+      let note: string | undefined;
+      let responded = false;
+      for (;;) {
+        const routeEpoch = responderEpoch;
+        const route = routed && !askedParent && routedInputResponder ? liveResponder : undefined;
+        if (needsInput && route?.kind === 'agent' && responderRounds < 3) {
+          responderRounds++;
+          status = 'waiting';
+          waitingFor = { kind: 'responder', detail: question };
+          // The Responder reads the conversation, so a question asked only through
+          // pause's `message` is said there as the main agent's own words.
+          if (multiAgent) sayQuestion();
+          await publish();
+          const answer = await responderTurn(route, question);
+          waitingFor = undefined;
+          if (cancelled) return await abort();
+          if (answer) {
+            if (!multiAgent) msgs.push({ id: `responder-${msgs.length}`, role: 'user', text: `Responder: ${answer}`, ts: Date.now() });
+            responded = true;
+            break;
+          }
         }
+        const rerouted = pendingReroute;
+        pendingReroute = undefined;
+        if (needsInput && patched(ASK_IN_CONVERSATION)) sayQuestion();
+        // A paused agent can be stopped too: its pause ends without resuming it.
+        if (multiAgent) turnOwners.push(MAIN_AGENT);
+        const rerouting = () => reroutable && responderEpoch !== routeEpoch;
+        note = await waitForAgent(pauseWait, {
+          world,
+          // A pause that is not an ask goes on after an interruption (PAUSE_GOES_ON).
+          ...(!needsInput && patched(PAUSE_GOES_ON) ? { goesOn: (until: number) => { interruptedPause = { wait: pauseWait!, until }; } } : {}),
+          ...(input.waitMinuteMs ? { minuteMs: input.waitMinuteMs } : {}),
+          ...(askedParent ? { ask: { kind: 'parent' as const, detail: question } }
+            : needsInput ? { ask: {
+              kind: 'human' as const,
+              audience: needsInput.audience?.length ? needsInput.audience
+                : rerouted ? rerouted.audience
+                : asked(route?.kind === 'human' && route.audience?.length ? route.audience : ['@creator']),
+              detail: question,
+              ...(needsInput.urgency ? { urgency: needsInput.urgency } : {}),
+            } } : {}),
+          park: async (next) => { status = 'waiting'; waitingFor = next; await publish(); },
+          // A Needs input hold offers Open PR, like any input hold in Do (and a parent may send it).
+          interrupted: () => cancelled || mainUnread() || raises.length > 0 || settled.length > 0
+            || (!!needsInput && prRequested) || halted() || rerouting(),
+          // Agents called while the main agent is paused run now; its pause goes
+          // on unless what they say is for it.
+          // A pull request landing meanwhile refreshes "Changed files".
+          serveable: () => (multiAgent && agentQueue.length > 0 && !cancelled) || (changedFilesStale && !cancelled),
+          serve: async () => { if (changedFilesStale && !cancelled) await refreshChangedFiles(); else await runCalledAgents(); },
+        }).finally(() => { if (multiAgent) turnOwners.pop(); });
+        // Only the edit ended it: ask again, by the new route.
+        if (rerouting() && !cancelled && !mainUnread() && !raises.length && !settled.length && !prRequested && !halted()
+          && !(multiAgent && stopping?.key === MAIN_AGENT)) continue;
+        break;
       }
-      const rerouted = pendingReroute;
-      pendingReroute = undefined;
-      if (needsInput && patched(ASK_IN_CONVERSATION)) sayQuestion();
-      // A paused agent can be stopped too: its pause ends without resuming it.
-      if (multiAgent) turnOwners.push(MAIN_AGENT);
-      const note = await waitForAgent(pauseWait, {
-        world,
-        // A pause that is not an ask goes on after an interruption (PAUSE_GOES_ON).
-        ...(!needsInput && patched(PAUSE_GOES_ON) ? { goesOn: (until: number) => { interruptedPause = { wait: pauseWait!, until }; } } : {}),
-        ...(input.waitMinuteMs ? { minuteMs: input.waitMinuteMs } : {}),
-        ...(askedParent ? { ask: { kind: 'parent' as const, detail: question } }
-          : needsInput ? { ask: {
-            kind: 'human' as const,
-            audience: needsInput.audience?.length ? needsInput.audience
-              : rerouted ? rerouted.audience
-              : asked(route?.kind === 'human' && route.audience?.length ? route.audience : ['@creator']),
-            detail: question,
-            ...(needsInput.urgency ? { urgency: needsInput.urgency } : {}),
-          } } : {}),
-        park: async (next) => { status = 'waiting'; waitingFor = next; await publish(); },
-        // A Needs input hold offers Open PR, like any input hold in Do (and a parent may send it).
-        interrupted: () => cancelled || mainUnread() || raises.length > 0 || settled.length > 0
-          || (!!needsInput && prRequested) || halted(),
-        // Agents called while the main agent is paused run now; its pause goes
-        // on unless what they say is for it.
-        // A pull request landing meanwhile refreshes "Changed files".
-        serveable: () => (multiAgent && agentQueue.length > 0 && !cancelled) || (changedFilesStale && !cancelled),
-        serve: async () => { if (changedFilesStale && !cancelled) await refreshChangedFiles(); else await runCalledAgents(); },
-      }).finally(() => { if (multiAgent) turnOwners.pop(); });
+      if (responded) continue;
       if (cancelled) return await abort();
       if (multiAgent && stopping?.key === MAIN_AGENT) {
         noteStopped(MAIN_AGENT, stopping);
@@ -5813,7 +5863,17 @@ Inspect the complete current diff and specifically compare its delta from the re
           const heads = await core.cleanCheckoutHeads(world as WorldHandle).catch(() => undefined);
           if (heads && sameHeads(heads, shown)) prRequested = true;
         }
+        // A turn that asked nothing explicitly is its report: Review, with
+        // whatever changes it has (EXPLICIT_ASKS). A message it has not read
+        // yet goes to it first, as before.
+        reportedTurn = undefined;
+        if (!prRequested && turnFinished && !turn.raise && !permanentCoordinator && !mainUnread() && refusedReports < 2 && explicitAsks
+          && !asksWithForm(turn.output) && !(await core.openRequests(taskId))) {
+          prRequested = true;
+          reportedTurn = { output: turn.output?.trim() ?? '' };
+        }
         if (!prRequested) {
+          refusedReports = 0;
           status = 'waiting';
           const question = turn.raise?.detail?.trim() || turn.output?.trim() || (silent ? SILENT_TURN_DETAIL
             : 'The agent finished its turn. Send a follow-up, or open the PR if the work is truly complete.');
@@ -5990,12 +6050,16 @@ Inspect the complete current diff and specifically compare its delta from the re
         // the result, and a refused proposal goes back to the same conversation
         // instead of invoking a second "Merge" personality.
         const readiness = await checkProposal();
+        if (readiness.ready) refusedReports = 0;
+        else if (reportedTurn) refusedReports++;
         if (!readiness.ready) {
           const detail = readiness.conflict ?? readiness.dirty ?? readiness.note ?? 'the proposal is not ready';
           msgs.push({
             id: `pr-refused-${msgs.length}`,
             role: 'user',
-            text: `Open PR was refused: ${readiness.note ?? 'proposal validation failed'}.\n${detail}\nResolve this in the task branch, verify it, then call open_pr again.`,
+            text: reportedTurn
+              ? `Your turn ended without a question, so it went to Review, but the proposal is not ready: ${readiness.note ?? 'proposal validation failed'}.\n${detail}\nCommit what should land and remove or ignore what should not, then end your turn again (or call open_pr).`
+              : `Open PR was refused: ${readiness.note ?? 'proposal validation failed'}.\n${detail}\nResolve this in the task branch, verify it, then call open_pr again.`,
             ts: Date.now(),
           });
           prRequested = false;

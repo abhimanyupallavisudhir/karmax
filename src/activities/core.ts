@@ -127,6 +127,7 @@ import { isGithubWorkflowPermissionRejection, type GitHubRepositoryPermission } 
 import { mergeCapableUsers } from '../integrations/github-merge-rights.js';
 import { observeGithubRateLimits } from '../integrations/github-http.js';
 import { connectionHoldsTask } from '../integrations/connection-requests.js';
+import { openTaskRequests } from '../platform/settled-requests.js';
 import { cloudGitSource, type CloudGitSource } from '../world/cloud-source.js';
 import { PaymentProvider, PaymentRegistry, BudgetService, paymentPromptContext } from '../autonomy/payments.js';
 import { defaultParticipant, participantAuthorization } from '../platform/agent-authority.js';
@@ -5706,6 +5707,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const exited = job?.state === 'exited' && job.exitCode !== undefined;
       (await record(args.taskId, 'command.done', { jobId: saved.jobId, ...(exited ? { exitCode: job!.exitCode } : { state: job?.state ?? 'missing' }) }));
       return exited ? { state: 'exited', exitCode: job!.exitCode!, tail } : { state: 'lost', tail: tail || 'The command stopped without an exit code.' };
+    },
+
+    /** Requests of the task that still wait on someone (an ask: software-dev EXPLICIT_ASKS). */
+    async openRequests(taskId: string): Promise<number> {
+      const task = (await store.getTask(taskId));
+      const organizationId = task ? (await store.getProject(task.projectId))?.organizationId : undefined;
+      return organizationId ? openTaskRequests(store, organizationId, taskId) : 0;
     },
 
     async pendingServiceConnections(taskId: string): Promise<number> {

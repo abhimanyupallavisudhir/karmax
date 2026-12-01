@@ -257,7 +257,9 @@ describe('software-dev pipeline: follow-ups, confirmation modes and recovery (re
     expect((await git(repo, ['show', 'main:c.txt'])).stdout).toContain('custom');
   });
 
-  it('agent Responder answers an ordinary input pause and returns control to Do', async () => {
+  it('agent Responder answers an explicit ask and returns control to Do', async () => {
+    // Before #1119 a turn ending in prose reached the Responder; now the agent asks
+    // with pause (needs_input, no minutes), which waits until it is answered.
     const repo = await h.makeRepo('responder-agent');
     const taskId = newId('task');
     const handle = await h.client.workflow.start('softwareDev@1.24.0', {
@@ -265,7 +267,7 @@ describe('software-dev pipeline: follow-ups, confirmation modes and recovery (re
       workflowId: taskId,
       args: [
         {
-          ...input({ taskId, repo, title: 'AgentResponder', prompt: 'Start the work.\n@write response.txt :: resumed\n@incomplete' }),
+          ...input({ taskId, repo, title: 'AgentResponder', prompt: 'Start the work.\n@write response.txt :: resumed\n@pause :: input -- Which file comes next?' }),
           responder: { kind: 'agent', provider: 'mock', prompt: 'Answer the working agent now.' },
           confirm: { layers: [] },
         },
