@@ -4544,8 +4544,15 @@ export class Gateway {
           if (!ASK_TARGETS.includes(body.target)) return this.json(res, 400, { error: `target is ${ASK_TARGETS.map((t) => `"${t}"`).join(' or ')}` });
           (await store.setSettings(scopeKey, ASK_SETTINGS, { ...(await store.getSettings(scopeKey, ASK_SETTINGS)), to: body.target }));
         } else if (method !== 'GET') return this.json(res, 405, { error: 'method not allowed' });
+        // Where an Ask lands, known before it is sent: the composer uploads its
+        // attachments there and offers that project's wiki [[ pages. Every
+        // organization gets its CEO project when made and at boot (ensureEveryCeo);
+        // a read never makes one, so null when that failed (POST …/ask makes it).
+        const project = await store.organizationCoordinatorProject(organizationId);
         return this.json(res, 200, { target: askTarget(await store.getSettings(scopeKey, ASK_SETTINGS)),
-          canManage: (await this.deps.tokens.check(token, 'organization:edit', { organizationId })).ok });
+          canManage: (await this.deps.tokens.check(token, 'organization:edit', { organizationId })).ok,
+          // Whether POST …/ask lets them (its route's check): without it, Ask goes to a project of their own.
+          projectId: project?.id ?? null, canAsk: (await this.deps.tokens.check(token, 'task:create', { organizationId })).ok });
       }
       const organizationProjects = p.match(/^\/api\/organizations\/([^/]+)\/projects$/);
       if (organizationProjects) {

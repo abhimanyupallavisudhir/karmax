@@ -236,8 +236,10 @@ describe('wiki-mention wiring', () => {
   });
 
   it('decorates and links every editor surface through the shared wiring', () => {
-    expect(app).toContain('wireWikiRefDecoration(ta, projectId, signal)');
-    expect(app).toContain("window.open(wikiRefHref(ref, projectId), '_blank', 'noopener')");
+    expect(app).toContain('wireWikiRefDecoration(ta, projectOf, signal)');
+    expect(app).toContain("window.open(wikiRefHref(ref, typeof projectId === 'string' ? projectId : S.projectId), '_blank', 'noopener')");
+    // The task's prompt, its message box and Ask are the composer, which wires [[ once for all three.
+    expect(app).toContain('if (wiki) wireWikiMention(field, project);');
     expect(app).toContain("querySelector('textarea[data-field=\"prompt\"]')");
     // Responder/Reviewer instructions are wired by the shared Agent block.
     expect(app).toContain("wireWikiMention(instructions, ctx.projectId || S.projectId)");

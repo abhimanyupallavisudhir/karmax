@@ -240,7 +240,7 @@ describe('prompt attachments', () => {
     `);
     const input = ui.page.locator('.followup-input');
     await paste(input, await makePng(ui.page, 6));
-    const pending = ui.page.locator('.followup-chips .img-chip[data-upload]');
+    const pending = ui.page.locator('.followup-box .composer-chips .img-chip[data-upload]');
     await pending.waitFor();
     // A background re-render mid-upload keeps the chip.
     await ui.run('renderTaskPage()');
