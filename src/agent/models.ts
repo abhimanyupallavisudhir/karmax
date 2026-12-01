@@ -13,6 +13,9 @@ import { acpHomeArgs, type AcpProvider } from './provider-registry.js';
 import { acpAuthentication } from './acp.js';
 import { BRAND } from '../domain/brand.js';
 import { EFFORTS, KIMI_CODE_EFFORT, openCodeEffortLevels } from './effort.js';
+import { CODEX_FALLBACK_MODELS, listCodexModels } from './codex-models.js';
+
+export { CODEX_FALLBACK_DEFAULT_MODEL, CODEX_FALLBACK_MODELS, listCodexModels, resolveCodexModel } from './codex-models.js';
 
 export interface AvailableModel {
   id: string;
@@ -49,21 +52,7 @@ export function claudeModelCatalog(discovered: AvailableModel[]): AvailableModel
 
 /** Preserve the account's native picker, with current models available offline. */
 export function codexModelCatalog(discovered: AvailableModel[]): AvailableModel[] {
-  return discovered.length ? discovered : [
-    { id: 'gpt-6.2-sol', isDefault: true },
-    { id: 'gpt-6.2-astra' },
-    { id: 'gpt-6.1-sol' },
-    { id: 'gpt-6.1-terra' },
-    { id: 'gpt-6-astra' },
-    { id: 'gpt-6-sol' },
-    { id: 'gpt-6-luna' },
-    { id: 'gpt-5.6-sol' },
-    { id: 'gpt-5.6-terra' },
-    { id: 'gpt-5.6-luna' },
-    { id: 'gpt-5.5' },
-    { id: 'gpt-5.4' },
-    { id: 'gpt-5.4-mini' },
-  ];
+  return discovered.length ? discovered : CODEX_FALLBACK_MODELS.map((model) => ({ ...model }));
 }
 
 /** A credential-safe reason for provider-discovery logs. Provider exceptions can
@@ -217,28 +206,7 @@ export async function codexModels(configHome?: string, timeoutMs = 10_000): Prom
     }), timeoutMs);
     client.notify('initialized');
 
-    const out: AvailableModel[] = [];
-    let cursor: string | null = null;
-    do {
-      const page: { data?: any[]; nextCursor?: string | null } = await withTimeout(client.request('model/list', {
-        cursor,
-        limit: 100,
-        includeHidden: false,
-      }), timeoutMs);
-      for (const m of page?.data ?? []) {
-        out.push({
-          id: String(m.model ?? m.id),
-          displayName: m.displayName,
-          description: m.description,
-          ...(Array.isArray(m.supportedReasoningEfforts)
-            ? { effort: m.supportedReasoningEfforts.map((e: any) => String(e.reasoningEffort)) }
-            : {}),
-          ...(m.isDefault ? { isDefault: true } : {}),
-        });
-      }
-      cursor = page?.nextCursor ?? null;
-    } while (cursor);
-    return out;
+    return await listCodexModels(client, { timeoutMs });
   } finally {
     client.close();
     if (!child.killed) child.kill();

@@ -18,7 +18,22 @@ import type { AgentActivity } from '../domain/types.js';
  * text on either side of them is one answer. Any other tool, command, file
  * edit, search or sub-agent the agent starts begins new work, and the text
  * before it was narration. What a sub-agent itself does or says is neither.
+ *
+ * Joining them let an agent's report appear twice (#1119, #1121): told to
+ * answer in full, it wrote its report, called open_pr or pause, then wrote the
+ * report again in other words. So a part that a later part restates — nearly
+ * every word of it said again there — is left out of the answer, its later
+ * version kept (`restates`). Only a part the answer still says is dropped, so
+ * a report followed by a short closing line keeps both (#1099); the dropped
+ * part stays in the turn's timeline.
  */
+/**
+ * What a tool that ends the turn tells the agent about its reply, so it writes
+ * the reply once (#1134): the system prompt says the same (TOOLS_PREAMBLE).
+ */
+export const REPLY_ONCE = 'Your reply is everything you wrote since your last other tool call, before and after this one, '
+  + 'posted as one message. If you already wrote it, end your turn without restating it; if not, write it now, in full.';
+
 export class TurnAnswer {
   private parts: { id: string; text: string }[] = [];
   private readonly started = new Set<string>();
@@ -49,7 +64,9 @@ export class TurnAnswer {
    */
   answer(): { text: string; ids: string[] } | undefined {
     // A turn that ended on work, not words: its last words are what it said.
-    const parts = this.parts.length ? this.parts : this.lastMessage ? [this.lastMessage] : [];
+    const parts = this.parts.length
+      ? this.parts.filter((part, i) => !this.parts.slice(i + 1).some((later) => restates(later.text, part.text)))
+      : this.lastMessage ? [this.lastMessage] : [];
     if (!parts.length) return undefined;
     return { text: parts.map((part) => part.text.trim()).join('\n\n'), ids: parts.map((part) => part.id) };
   }
@@ -76,4 +93,35 @@ export const HAND_OVER_TOOLS = new Set([
 export function handsOver(title: string | undefined): boolean {
   const name = /^(?:(?:mcp__)?karmax_control(?:__|\s*·\s*|[._]))?([a-z_]+)$/.exec(String(title ?? '').trim())?.[1];
   return !!name && HAND_OVER_TOOLS.has(name);
+}
+
+/** Of the words a part says, the share another must say again to restate it.
+ * Restatements measured 0.88 (#1119) and 1.00 (#1121); a report's closing line
+ * 0.12 (#1099), distinct remarks around a pause 0.22 (#1121). */
+const RESTATED_SHARE = 0.8;
+
+/**
+ * Whether `later` says again what `earlier` said: at least RESTATED_SHARE of
+ * `earlier`'s words (four letters or more, plural and tense endings ignored)
+ * appear in `later`. A rewording keeps its nouns and names; a different remark
+ * does not. A part with no such words is never restated.
+ */
+export function restates(later: string, earlier: string): boolean {
+  const said = contentWords(earlier);
+  if (!said.size) return false;
+  const again = contentWords(later);
+  let kept = 0;
+  for (const word of said) if (again.has(word)) kept++;
+  return kept / said.size >= RESTATED_SHARE;
+}
+
+function contentWords(text: string): Set<string> {
+  return new Set((text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((word) => word.length >= 4).map(stem));
+}
+
+const ENDINGS = ['ing', 'ed', 'es', 's', 'ly'];
+
+function stem(word: string): string {
+  const ending = ENDINGS.find((end) => word.endsWith(end) && word.length - end.length >= 4);
+  return ending ? word.slice(0, -ending.length) : word;
 }

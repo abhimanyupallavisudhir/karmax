@@ -423,8 +423,10 @@ describe('events in the console', () => {
       const { page, errors } = await open('/personal?q=is%3Astore');
       const row = page.locator('.store-row[data-store-task="triage-issues"]');
       await row.waitFor();
-      // Nothing about a project nobody chose: no installed/needs state, no one-click run.
-      expect(await page.locator('.store-row [data-store-run]').count()).toBe(0);
+      // Nothing about a project nobody chose: no installed/needs state, no one-click run —
+      // except the Avatār, which on the organization home is the CEO project's (no choice).
+      expect(await page.locator('.store-row:not([data-store-task="avatar"]) [data-store-run]').count()).toBe(0);
+      expect(await page.locator('.store-row[data-store-task="avatar"] [data-store-run]').textContent()).toBe('Install');
       expect(await row.locator('[data-store-choose]').first().textContent()).toBe('Install…');
       expect(await row.textContent()).not.toContain('Needs GitHub');
       await row.click({ position: { x: 40, y: 12 } });
@@ -466,7 +468,7 @@ describe('events in the console', () => {
     const row = (id: string) => page.locator(`.store-row[data-store-task="${id}"]`);
     await row('build-planned-issues').waitFor();
     expect(await page.locator('.view-chip[data-view="__store__"]').getAttribute('class')).toContain('active');
-    expect(await page.locator('.store-row').count()).toBe(8);
+    expect(await page.locator('.store-row').count()).toBe(9);
     // Without a GitHub repository there is nothing for it to hear yet.
     expect(await row('build-planned-issues').locator('[data-store-run]').isDisabled()).toBe(true);
     expect(await row('build-planned-issues').textContent()).toContain('Needs GitHub');

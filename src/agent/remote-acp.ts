@@ -56,10 +56,14 @@ export function remoteAcpSupported(provider: Provider): boolean {
 }
 
 const REMOTE_TOOLS = '.karmax-injection/agent/acp';
+/** tavya's OpenCode plugin (`opencode-attachments.mjs`): an attachment whose
+ * bytes are not its type is dropped, with a note, before it reaches the model. */
+export const OPENCODE_ATTACHMENTS_PLUGIN = new URL('./opencode-attachments.mjs', import.meta.url);
 const relaySource = () => fs.readFileSync(fileURLToPath(new URL('./acp-relay.mjs', import.meta.url)));
 const controlSource = () => fs.readFileSync(fileURLToPath(new URL('./control-mcp.mjs', import.meta.url)));
 const sessionFilesSource = () => fs.readFileSync(fileURLToPath(new URL('./acp-session-files.mjs', import.meta.url)));
 const SESSION_FILES_SCRIPT = `${REMOTE_TOOLS}/acp-session-files.mjs`;
+const attachmentsPluginSource = () => fs.readFileSync(fileURLToPath(OPENCODE_ATTACHMENTS_PLUGIN));
 /** The largest session export the host takes from a sandbox. */
 const EXPORT_BYTES = 256 * 1024 * 1024;
 
@@ -120,6 +124,8 @@ export interface RemoteAcpTurn {
    * an environment variable is capped at 128 KiB by Linux, and a prompt is
    * routinely larger. */
   promptFile: string;
+  /** OpenCode plugins every turn loads, as sandbox `file://` URLs. */
+  plugins: string[];
   /** Imports the session before the harness starts, when the sandbox lacks it. */
   prelude?: string;
   /** Removes the turn's private files. */
@@ -141,9 +147,11 @@ export async function prepareRemoteAcpTurn(world: World, opts: { provider: Provi
   const promptFile = path.posix.join(world.handle.root, turnRelative, 'system-prompt.md');
   const relayRelative = `${REMOTE_TOOLS}/acp-relay.mjs`;
   const controlRelative = `${REMOTE_TOOLS}/control-mcp.mjs`;
+  const pluginRelatives = opts.provider === 'opencode' ? [`${REMOTE_TOOLS}/opencode-attachments.mjs`] : [];
   const uploads: Array<{ relative: string; content: Buffer }> = [
     { relative: relayRelative, content: relaySource() },
     { relative: controlRelative, content: controlSource() },
+    ...pluginRelatives.map((relative) => ({ relative, content: attachmentsPluginSource() })),
     { relative: `${turnRelative}/system-prompt.md`, content: Buffer.from(opts.systemPrompt) },
     ...(opts.controlTools ? [{ relative: `${turnRelative}/control-tools.json`, content: Buffer.from(JSON.stringify(opts.controlTools)) }] : []),
     ...(fileSessions(opts.provider) ? [{ relative: SESSION_FILES_SCRIPT, content: sessionFilesSource() }] : []),
@@ -183,6 +191,7 @@ export async function prepareRemoteAcpTurn(world: World, opts: { provider: Provi
     control: { command: node, args: [path.posix.join(world.handle.root, controlRelative)],
       ...(opts.controlTools ? { toolsFile: path.posix.join(world.handle.root, turnRelative, 'control-tools.json') } : {}) },
     promptFile,
+    plugins: pluginRelatives.map((relative) => `file://${path.posix.join(world.handle.root, relative)}`),
     ...(prelude ? { prelude } : {}),
     async cleanup() {
       await world.exec('rm', ['-rf', '--', path.posix.join(world.handle.root, turnRelative)]).catch(() => undefined);

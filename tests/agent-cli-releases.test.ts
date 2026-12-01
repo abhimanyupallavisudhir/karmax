@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { CODEX_FALLBACK_MODELS } from '../src/agent/codex-models.js';
 import { MAX_LAG_DAYS, WATCHED_CLIS, knownModels, newReleases, pinnedVersions, releasesOf, type GitHubAdvisory } from '../scripts/agent-cli-releases.mjs';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
@@ -13,7 +14,7 @@ const release = (tag: string, extra: Record<string, unknown> = {}) => ({
 });
 const claude = WATCHED_CLIS.find((cli) => cli.id === 'claude-code')!;
 const codex = WATCHED_CLIS.find((cli) => cli.id === 'codex')!;
-const known = knownModels(fs.readFileSync(path.join(repoRoot, 'src/agent/models.ts'), 'utf8'));
+const known = knownModels(repoRoot);
 const context = { knownModels: known, advisories: [], now: NOW };
 
 // The agent CLI upgrade automation: a daily command reports a Claude Code or
@@ -37,6 +38,8 @@ describe('agent CLI release watcher', () => {
 
   it('knows the models tavya offers from its offline catalog', () => {
     for (const id of ['claude-opus-5-5', 'claude-sonnet-5-5', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra']) expect(known.has(id)).toBe(true);
+    // Codex's offline list lives in its own file; a model moved there must still count as offered.
+    expect(CODEX_FALLBACK_MODELS.map((model) => model.id).filter((id) => !known.has(id))).toEqual([]);
   });
 
   it('reports nothing for releases that only fix and add things tavya does not use', () => {

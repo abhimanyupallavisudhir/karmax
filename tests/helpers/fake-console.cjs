@@ -35,8 +35,10 @@ const taskView = (task, fields = {}) => ({ taskId: task.id, projectId: task.proj
  * Serves the console at `origin` in `context`. `api(pathname, request, url)`
  * answers first; returning undefined falls through to the defaults. Returns
  * the requests seen ("GET /api/…") and the console's sockets, newest last.
+ * `replay(after)`: the events a socket resuming after that seq missed (else it
+ * is told to read its page again).
  */
-async function fakeConsole(context, { origin = 'http://console.test', project, tasks = [], schema = [], api = () => undefined }) {
+async function fakeConsole(context, { origin = 'http://console.test', project, tasks = [], schema = [], api = () => undefined, replay }) {
   const requests = [], sockets = [];
   const organization = { id: project.organizationId, name: 'Organization', slug: 'org' };
   const byId = (p, suffix = '') => tasks.find((task) => p === `/api/tasks/${task.id}${suffix}`);
@@ -65,7 +67,16 @@ async function fakeConsole(context, { origin = 'http://console.test', project, t
     if (attempts) return { principalAttemptId: attempts.id, attempts: [attempts] };
     return [];
   };
-  await context.routeWebSocket('**/ws*', (ws) => { sockets.push(ws); });
+  // Like the gateway's /ws, it greets each connection with where its stream
+  // starts. It keeps no log: a page resuming from a cursor is told to read
+  // again (wiki features/live-updates § Catching up), unless the test replays.
+  await context.routeWebSocket('**/ws*', (ws) => {
+    sockets.push(ws);
+    const after = new URL(ws.url()).searchParams.get('after');
+    const missed = after === null ? [] : replay?.(Number(after));
+    for (const event of missed || []) ws.send(JSON.stringify(event));
+    ws.send(JSON.stringify({ type: 'hello', seq: 0, cursor: 'fake:0', ...(missed ? {} : { resync: true }) }));
+  });
   await context.route(`${origin}/**`, async (route) => {
     const request = route.request(), url = new URL(request.url()), p = url.pathname;
     if (!p.startsWith('/api/')) {

@@ -145,7 +145,7 @@ describe('autonomous project', () => {
     const asked = await f.api.requestPermission(agent, { capabilities: ['review:approve'], reason: 'Approve my own release review' });
     expect(asked).toMatchObject({ status: 'needs_approval', audience: [`avatar:${autonomy.avatarTaskId}`] });
     const decider = (await f.store.listTasks(f.project.id)).find((candidate) => candidate.title.endsWith('decide permission request'))!;
-    expect(decider.params).toMatchObject({ _avatarRole: 'confirm', 'agent:do': { resumeFrom: { taskId: autonomy.avatarTaskId } } });
+    expect(decider.params).toMatchObject({ _avatarRole: 'decide', 'agent:do': { resumeFrom: { taskId: autonomy.avatarTaskId } } });
     expect(String(decider.params.prompt)).toMatch(/Approve my own release review/);
   });
 
@@ -179,7 +179,7 @@ describe('autonomous project', () => {
     await f.api.routeConnectionRequest(agent, { id: 'conn_1', organizationId: 'org_personal', toolkit: 'gmail', label: 'gmail', projectIds: [],
       taskId: task.id, why: 'to answer customers', status: 'requested', createdAt: Date.now(), updatedAt: Date.now() });
     const decider = (await f.store.listTasks(f.project.id)).find((candidate) => candidate.title.endsWith('decide app connection request'))!;
-    expect(decider.params).toMatchObject({ _avatarRole: 'confirm' });
+    expect(decider.params).toMatchObject({ _avatarRole: 'decide' });
     const prompt = String(decider.params.prompt);
     expect(prompt).toMatch(/gmail/);
     expect(prompt).toMatch(/to answer customers/);

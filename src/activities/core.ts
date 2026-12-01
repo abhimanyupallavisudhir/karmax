@@ -86,7 +86,7 @@ import type { AuthorizationService } from '../platform/authorization.js';
 import { CredentialBroker } from '../autonomy/broker.js';
 import { VaultItems, removeTurnKeys, turnKeyDirectory } from '../autonomy/vault-items.js';
 import { PermissionRequests } from '../platform/permission-requests.js';
-import { authorizingAvatar, avatarAllows, avatarAuthorizationCapabilities, avatarForRole, avatarPrincipal, avatarRoleFor } from '../platform/avatars.js';
+import { authorizingAvatar, avatarAllows, avatarAuthorizationCapabilities, avatarForRole, avatarPrincipal, avatarRoleFor, avatarRoleOf } from '../platform/avatars.js';
 import { DELEGATED_PROFILE, delegatedFromParent } from '../platform/delegation.js';
 import { baseTaskAuthority, delegationReaching, personGrantNow, taskAuthorityNow, tokenScopeOf } from '../platform/task-authority.js';
 import { restoreLapsedDelegations } from '../platform/delegation-restore.js';
@@ -803,6 +803,23 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       return `- ${attempt.num ? `#${attempt.num} ` : ''}${attempt.id}: ${view ? `${view.stage}/${view.status}` : 'not started'}${view?.branch ? `, branch ${view.branch}` : ''}`;
     });
     return `\nThe other attempts:\n${lines.join('\n')}\nCompare them before choosing: get_conversation(task_id) shows an attempt's conversation, and import_task_branch(task_id) fetches its branch so you can diff it against this one.`;
+  };
+  /** The agent spec a Responder's or Reviewer's turn runs with. A task keeps
+   * the routes it was made with; one the project's Avatār set forks it, and
+   * once that switch is off — or the Avatār, or any task such an agent forks,
+   * is gone — it is the role's default agent again, as the route put back is
+   * (wiki features/avatars § The judge), rather than a fork that can no longer
+   * read what it forks. The main agent's fork is someone's own choice: kept. */
+  const routedSpec = async (taskId: string, role: AgentRole, participant: string | undefined, spec: NonNullable<TaskInput['agents']>[string] | undefined) => {
+    const from = spec?.resumeFrom?.taskId;
+    if (!spec || !from || avatarRoleOf(participant ?? role) === 'do') return spec;
+    const source = await store.getTask(from);
+    const avatar = source ? await store.getAvatar(source.id) : undefined;
+    const lapsed = !source || (!!avatar?.duties && !avatarAllows(avatar, await avatarRoleFor(store, taskId, participant ?? role)));
+    if (!lapsed) return spec;
+    await record(taskId, 'session.fork-skipped', { from: spec.resumeFrom, role: participant ?? role, reason: source ? 'avatar-duty-off' : 'source-gone' });
+    const { resumeFrom: _resumeFrom, ...own } = spec;
+    return own as typeof spec;
   };
   const turnProfile = async (task: TaskInput, role: AgentRole, explicitProfileId?: string) => {
     const base = (await profiles.resolve(role, task.profiles, explicitProfileId, task.projectId));
@@ -3107,8 +3124,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       try {
       return await withTiming(trace, () => trace.measure('agent.attempt', async () => {
       (await trace.mark('activity.started', { scheduleToStartWallEstimateMs }));
-      const spec = args.task.agents?.[args.role];
-      const selectedTurn = (await turnProfile(args.task, args.role, args.explicitProfileId));
+      const spec = await routedSpec(args.taskId, args.role, args.participant, args.task.agents?.[args.role]);
+      const turnTask = spec === args.task.agents?.[args.role] ? args.task : { ...args.task, agents: { ...args.task.agents, [args.role]: spec! } };
+      const selectedTurn = (await turnProfile(turnTask, args.role, args.explicitProfileId));
       const avatar = selectedTurn.avatar;
       let profile = selectedTurn.profile;
       try { assertRunnableProvider(profile); } catch (error) {
@@ -4414,6 +4432,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           // MCP servers the workflow gives its agents (SPEC §7.5).
           agentMcp: computerless ? [] : [...(args.task.workflow ? manifest(args.task.workflow)?.agentMcp ?? [] : []), ...chosenMcp],
           ...(activityAttempt > 1 ? { toolsOptional: true } : {}),
+          // Codex picks a model itself when its login lacks the one asked for.
+          ...(profile.provider === 'codex' ? { allowedModels: (await store.getOrganizationUsagePolicy(organizationId)).allowedModels } : {}),
         } }, {
           adapters: deps.adapters,
           onProviderStart: async () => {

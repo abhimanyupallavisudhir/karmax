@@ -1381,7 +1381,7 @@ const featureOn = (flag, organizationId = S.organizationId) => !flag || (organiz
 const offeredHarnesses = () => AGENT_PROVIDERS.filter((provider) => featureOn(PLAN_FLAGS.harness[provider]));
 const MODELS = {
   claude: ['default', 'opus[1m]', { id: 'claude-opus-5-5', displayName: 'Opus 5.5' }, { id: 'claude-fable-5-2', displayName: 'Fable 5.2' }, { id: 'claude-fable-5-1', displayName: 'Fable 5.1' }, { id: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5' }, { id: 'claude-haiku-5-5', displayName: 'Haiku 5.5' }, 'sonnet', 'haiku'],
-  codex: ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini'],
+  codex: ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'],
   opencode: ['kimi/k3', 'kimi/kimi-for-coding', 'openai/gpt-5.5', 'anthropic/claude-sonnet-5', 'google/gemini-3-pro', 'xai/grok-code-fast-1'],
   kimi: [{ id: 'kimi-for-coding', displayName: 'Kimi for coding' }],
   antigravity: [{ id: 'gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen' }, { id: 'gemini-4-carbon', displayName: 'Gemini 4 Carbon' },
@@ -2209,12 +2209,12 @@ function renderField(f, own, inherited, withChips, alt, agentOpts) {
     // For the prompt field, pasted images render inside the box (below the text),
     // growing it as needed — rather than in a separate "Images" section.
     if (withChips)
-      // The prompt box's clean bottom row: the wiki context as chips (seeded
-      // elsewhere with the default [[proj:tag:default]] / [[org:tag:default]]), so
-      // the user sees (and can remove) what's inlined by default; [[ adds more.
-      return `<div class="form-row" data-row="${esc(f.name)}">${label}<div class="prompt-field">${ta}<div class="img-chips attachment-chips" id="tf-chips" style="display:none"></div>
-        <div class="prompt-attach-row"><label class="attach-file-button" tabindex="0">Attach files<input id="tf-files" type="file" multiple hidden></label>${policyTip('Drop or paste files here (25 MB each, 50 MB per task). Type [[ to add a wiki page.')}${micButtonHtml('prompt')}</div>
-        <div class="prompt-context-row"><span class="pc-prefix">Context</span>${policyTip('Wiki pages the agent reads before it starts.')}<input type="hidden" id="tf-context"><span class="pc-chips" id="tf-context-chips"></span><textarea id="tf-context-add" class="prompt-context" rows="1" spellcheck="false" aria-label="Add wiki context" placeholder="type [[ to attach a wiki page, label, or folder"></textarea></div></div></div>`;
+      // The composer, and below it the wiki context as chips (seeded elsewhere
+      // with the default [[proj:tag:default]] / [[org:tag:default]]), so the user
+      // sees (and can remove) what's inlined by default; [[ adds more.
+      return `<div class="form-row" data-row="${esc(f.name)}">${label}${composerHtml({ field: ta, id: 'tf', mic: 'prompt',
+        tip: 'Drop or paste files here (25 MB each, 50 MB per task). Type [[ to add a wiki page.',
+        after: `<div class="prompt-context-row"><span class="pc-prefix">Context</span>${policyTip('Wiki pages the agent reads before it starts.')}<input type="hidden" id="tf-context"><span class="pc-chips" id="tf-context-chips"></span><textarea id="tf-context-add" class="prompt-context" rows="1" spellcheck="false" aria-label="Add wiki context" placeholder="type [[ to attach a wiki page, label, or folder"></textarea></div>` })}</div>`;
     return `<div class="form-row" data-row="${esc(f.name)}">${label}${ta}</div>`;
   }
   if (f.type === 'boolean')
@@ -2475,7 +2475,8 @@ function agentAuthoritySummary(authority, projects = S.projects) {
   const parts = authorization ? [authorization.scope === 'projects' && !authorization.projectIds?.length
     ? `${authorizationSummary(authorization, projects).replace(/ · $/, '')} · its project` : authorizationSummary(authorization, projects)] : [];
   const credentials = (authority.credentialGrants || []).length;
-  if (credentials) parts.push(`${credentials} credential${credentials === 1 ? '' : 's'}`);
+  if ((authority.credentialGrants || []).includes('use-credential:*')) parts.push('every credential');
+  else if (credentials) parts.push(`${credentials} credential${credentials === 1 ? '' : 's'}`);
   const payments = authority.paymentPolicy;
   // Only what it holds: no cards is the default, not news.
   if (payments?.cardIds?.length) parts.push(`${payments.cardIds.length} card${payments.cardIds.length === 1 ? '' : 's'}`);
@@ -4285,10 +4286,24 @@ let requestsHeldUntil = 0;
 // What the page reads by itself (live updates, polling) goes through here: at
 // once, or while the network is limited, each once when that lifts. What the
 // person does never does: it is always sent, and a refusal says when to retry.
+// A page out of sight reads nothing by itself either, but its inbox (the tab's
+// title count, a notification and its sound): what live messages ask it to read
+// waits, each read once, until it is looked at (wiki features/live-updates).
+// A reconnected socket's missed messages are one burst: what they ask for is
+// read once it has ended (`hello`), not as each arrives.
 const heldReads = new Map();
+const READS_WHILE_HIDDEN = new Set(['inbox']);
+let wsReplaying = false;
 function automatic(name, run) {
-  if (requestsHeldUntil <= Date.now()) return run();
+  if (requestsHeldUntil <= Date.now() && !wsReplaying && !(document.hidden && !READS_WHILE_HIDDEN.has(name))) return run();
   heldReads.set(name, run);
+}
+// Shown again, or caught up: what waited runs now, each once (a limit keeps them until it lifts).
+function releaseHeldReads() {
+  if (requestsHeldUntil > Date.now() || wsReplaying) return;
+  const reads = [...heldReads];
+  heldReads.clear();
+  for (const [name, read] of reads) automatic(name, read);
 }
 function retryAfterMs(res) {
   const value = res.headers.get('retry-after') || '';
@@ -4319,15 +4334,15 @@ function holdRequests(ms) {
   if (first) setTimeout(function lift() {
     const left = requestsHeldUntil - Date.now();
     if (left > 0) return void setTimeout(lift, left);
-    const reads = [...heldReads.values()];
+    const reads = [...heldReads];
     heldReads.clear();
-    for (const read of reads) read();
+    for (const [name, read] of reads) automatic(name, read);
     resumeAfterLimit();
   }, ms + Math.random() * 5_000);
 }
+// Reads refused while the limit held were lost, not waiting: read the page again once.
 function resumeAfterLimit() {
-  S.liveUpdatesStale = true; // a hidden page reads again when it is looked at
-  if (!document.hidden && S.user) resumeVisibleUpdates();
+  if (S.user) reloadShown();
 }
 
 // Why a request failed, in words; `exact` is what a report of it says.
@@ -4527,15 +4542,27 @@ function renderAttachmentChips(container, images = [], files = [], onChange, pro
         upload.cancelled = true;
         upload.abort?.();
         list.splice(list.indexOf(upload), 1);
+        uploadsInFlight.delete(upload);
       }
       renderAttachmentChips(container, images, files, onChange, projectId);
     }),
   );
 }
 
+// Every upload in flight on this page: leaving it (a reload, closing the tab)
+// would lose them, so the browser asks first. Closing a box does not: its
+// uploads go on and land in its draft.
+const uploadsInFlight = new Set();
+if (typeof window !== 'undefined') window.addEventListener('beforeunload', (event) => {
+  if (!uploadsInFlight.size) return;
+  event.preventDefault();
+  event.returnValue = '';
+});
+
 // Starts uploading one file into a prompt's attachment lists; its chip shows
 // at once, through `onChange`, which repaints the chips. Uploads of one prompt
-// go one at a time, so they arrive in the order given.
+// go one at a time, so they arrive in the order given. `projectId` may be a
+// promise (Ask's project, still being read).
 function attachToPrompt(file, { images, files, onChange, projectId, fromClipboard }) {
   const image = !!file.type?.startsWith('image/');
   try {
@@ -4549,15 +4576,17 @@ function attachToPrompt(file, { images, files, onChange, projectId, fromClipboar
   const upload = { key: `upload-${++attachmentUploadSeq}`, image, name: file.name || (image ? 'image' : 'attachment'),
     bytes: file.size, progress: null, preview: image ? URL.createObjectURL(file) : null };
   const previous = list.at(-1)?.done ?? Promise.resolve();
+  uploadsInFlight.add(upload);
   upload.done = previous.then(async () => {
     let kept = null;
     try {
       if (upload.cancelled) return;
       const body = image ? await compactImage(file, fromClipboard) : file;
+      const project = await projectId;
       if (upload.cancelled) return;
       upload.bytes = body.size;
       paintUploadProgress(upload, 0);
-      const ref = await postAttachment(image ? 'attachments' : 'files', body, projectId, upload);
+      const ref = await postAttachment(image ? 'attachments' : 'files', body, project, upload);
       if (upload.cancelled) return;
       if (image) {
         kept = body === file ? upload.preview : URL.createObjectURL(body);
@@ -4567,6 +4596,7 @@ function attachToPrompt(file, { images, files, onChange, projectId, fromClipboar
     } catch (error) {
       if (!upload.cancelled) toast(error.message, true);
     } finally {
+      uploadsInFlight.delete(upload);
       if (list.includes(upload)) list.splice(list.indexOf(upload), 1);
       if (!upload.cancelled) onChange();
       if (upload.preview && upload.preview !== kept) URL.revokeObjectURL(upload.preview);
@@ -4623,6 +4653,60 @@ function wireAttachmentPicker(input, getImages, getFiles, onChange, projectOf = 
     input.value = '';
     input._attach(selected);
   });
+}
+
+// ── the composer ─────────────────────────────────────────────────────────────
+// The one box a person writes to agents in: a task's prompt (the task form), a
+// task's message box and Ask. Text with [[ for a wiki page (highlighted,
+// ⌘/Ctrl-click opens it); pictures and files pasted or dropped into it or
+// chosen with Attach files, as chips (a preview, progress while uploading, ✕);
+// the mic; Enter is a new line and ⌘/Ctrl+Enter sends. One markup and one
+// wiring, so the three cannot drift apart again.
+const COMPOSER_TIP = 'Drop or paste files here (25 MB each, 50 MB per message). Type [[ to add a wiki page.';
+// `field`: its textarea's HTML; `id`: ids for the chips and file input (`<id>-chips`,
+// `<id>-files`); `mic`: the dictation key; `buttons`: the end of its bottom row
+// (Send); `inner`: between the text and the chips; `after`: below the bottom row.
+function composerHtml(options) {
+  const { field, id = '', tip = COMPOSER_TIP, mic = '', buttons = '', inner = '', after = '' } = options;
+  const idOf = (part) => (id ? ` id="${esc(id)}-${part}"` : '');
+  return `<div class="prompt-field message-composer">${field}${inner}<div class="img-chips attachment-chips composer-chips"${idOf('chips')} style="display:none"></div>
+    <div class="prompt-attach-row"><label class="attach-file-button" tabindex="0">Attach files<input class="composer-files"${idOf('files')} type="file" multiple hidden></label>${policyTip(tip)}${
+      mic || buttons ? `<span class="followup-buttons">${mic ? micButtonHtml(mic) : ''}${buttons}</span>` : ''}</div>${after}</div>`;
+}
+// Wires a composer (`root`, its .prompt-field or an ancestor). `images`/`files`
+// are the lists its attachments fill; `changed()` runs after each change to
+// them (a draft saves). `project()` is the project they upload to and whose
+// wiki [[ offers (a promise while it is being read). `chips()` finds its chip
+// row, which a repaint may have replaced. `send()`: what ⌘/Ctrl+Enter does.
+// `wiki: false` leaves [[ alone (a shell command's field).
+// Kept fields (retainedComposer) are wired once; a call again repaints the chips.
+function wireComposer(root, { images, files, project, changed = () => {}, chips, send, wiki = true }) {
+  const box = root.matches('.prompt-field') ? root : root.querySelector('.prompt-field');
+  const field = box.querySelector(':scope > textarea, :scope > .wiki-ref-editor > textarea');
+  const chipRow = () => chips?.() || root.querySelector('.composer-chips');
+  const known = () => { const id = project(); return typeof id === 'string' ? id : S.projectId; };
+  const paint = () => renderAttachmentChips(chipRow(), images, files, changed, known());
+  const onChange = () => { paint(); changed(); };
+  // The whole box takes a paste or a drop, not just its text.
+  wirePromptAttachments(box, () => images, () => files, onChange, project);
+  wireAttachmentPicker(root.querySelector('.composer-files'), () => images, () => files, onChange, project);
+  // Registered before the send key, so the [[ menu's Enter picks a page instead.
+  if (wiki) wireWikiMention(field, project);
+  if (send && field && !field.composerSendWired) {
+    field.composerSendWired = true;
+    field.addEventListener('keydown', (event) => {
+      if (!isSendKey(event)) return;
+      event.preventDefault();
+      send();
+    });
+  }
+  paint();
+  return { field, paint };
+}
+/** A message as the composer holds it, once its uploads have landed: `{ text, images?, files? }`. */
+async function composedMessage(text, images, files) {
+  await attachmentsSettled(images);
+  return { text, ...(images.length ? { images: [...images] } : {}), ...(files.length ? { files: [...files] } : {}) };
 }
 
 // Render read-only image thumbnails for a message that carried attachments.
@@ -5225,12 +5309,16 @@ async function checkConsoleRevision() {
   return false;
 }
 
-// A page that was out of sight heard nothing: events and change notices are
-// dropped while hidden, and a phone or a sleeping laptop freezes the page and
-// may lose the socket without a close. So coming back reads again whatever is
-// on screen — when something was dropped, and after any absence long enough
-// for the socket to have died unnoticed — and asks the socket to prove itself
-// quickly instead of showing the old state until the next liveness tick.
+// ── catching up ──────────────────────────────────────────────────────────────
+// One rule (wiki features/live-updates § Catching up): a page applies every
+// live message it receives, shown or not, and what one asks it to read waits
+// while nobody looks (automatic). A socket that dropped reconnects with the
+// last event and notice it had, and is sent what it missed (connectWs); only
+// when that cannot be told does the page read again all it shows (reloadShown).
+// Coming back — shown again, back online, woken from sleep, the app resumed —
+// reads what waited, each once, and asks the socket to prove itself: a phone
+// or a sleeping laptop freezes the page and may lose the socket without a
+// close, and a dead one reconnects and hears what it missed.
 const AWAY_REFRESH_MS = 15_000;
 const RESUME_PONG_WAIT_MS = 3_000;
 let hiddenSince = 0;
@@ -5238,29 +5326,47 @@ function resumeVisibleUpdates() {
   if (document.hidden) { hiddenSince ||= Date.now(); return; }
   const away = hiddenSince ? Date.now() - hiddenSince : 0;
   hiddenSince = 0;
+  catchUp(away >= AWAY_REFRESH_MS);
+}
+// `long`: away long enough for the socket to have died unnoticed: it has 3 s to answer.
+function catchUp(long = true) {
+  if (document.hidden || !S.user) return;
   checkWsLiveness(true);
-  if (away >= AWAY_REFRESH_MS) setTimeout(() => { if (wsPingSentAt && Date.now() - wsPingSentAt >= RESUME_PONG_WAIT_MS) reconnectWs(); }, RESUME_PONG_WAIT_MS);
-  // While the network is limited, resumeAfterLimit comes back here.
-  if (requestsHeldUntil > Date.now()) { S.liveUpdatesStale = true; return; }
-  if (S.liveUpdatesStale || away >= AWAY_REFRESH_MS) {
-    S.liveUpdatesStale = false;
+  if (long) setTimeout(() => { if (wsPingSentAt && Date.now() - wsPingSentAt >= RESUME_PONG_WAIT_MS) reconnectWs(); }, RESUME_PONG_WAIT_MS);
+  releaseHeldReads();
+  flushBgRender();
+  // Streamed text arrived out of sight; its bubble shows the latest.
+  if (S.selected) for (const role of Object.keys(S.liveOutput || {})) updateLiveBubble(role);
+  readAsksOnScreen();
+  if (S.onboarding?.display === 'expanded') refreshOnboarding();
+}
+// The page cannot tell what it missed (more than the socket replays, another
+// gateway process, reads a limit refused): read again all it shows, once.
+function reloadShown() {
+  automatic('catch-up', () => {
     api.defaults?.clear();
     resourceReviewCache.clear(); resourceInventoryCache.clear();
+    rowAskEpoch++;
+    S.forkHistory = {};
     loadInbox().catch(() => {});
-    if (S.selected) { S.liveOutput = {}; refreshTask(); refreshTaskHistory(S.selected); }
-    else if (S.tab === 'tasks' || S.tab === 'queue') refreshTasks();
-    else if (isCrossProjectList()) scheduleHomeRefresh();
-    else if (S.tab === 'activity') seedActivity();
-  } else readAsksOnScreen();
-  checkConsoleRevision();
-  if (S.tab === 'installation') { refreshHostDiag(); refreshProcPanel(); }
-  if (S.onboarding?.display === 'expanded') refreshOnboarding();
+    scheduleStructureReload({ projectId: S.projectId, organizationId: S.organizationId });
+    readPreferences();
+    if (S.selected) { S.liveOutput = {}; refreshTask(); refreshTaskHistory(S.selected, { quiet: true }); }
+    refreshTasks().catch(() => {});
+    if (S.tab === 'activity') seedActivity();
+    if (S.tab === 'insights') scheduleInsightsRefresh();
+    if (refreshVaultRequests) automatic('vault', () => refreshVaultRequests?.()?.catch?.(() => {}));
+    if (offlineFiles()) automatic('offline', offlineSync);
+  });
 }
 
 function watchConsoleRevision() {
   if (consoleRevisionTimer) return;
   consoleRevisionTimer = setInterval(() => automatic('revision', checkConsoleRevision), 60_000);
   document.addEventListener('visibilitychange', resumeVisibleUpdates);
+  // A page the browser froze and thawed (Chrome's page lifecycle), and the phone app brought back.
+  document.addEventListener('resume', () => catchUp());
+  nativePlugin('App')?.addListener?.('resume', () => catchUp());
   // Back at this window: what arrived for the task on screen has now been seen.
   window.addEventListener('focus', readAsksOnScreen);
 }
@@ -5610,8 +5716,7 @@ async function loadInbox(changed) {
   readAsksOnScreen();
   announceInbox(inboxArrivals(seen, S.inbox));
   updateBell();
-  // Nobody is looking: the sidebar and the list are read again when they are.
-  if (document.hidden) { S.liveUpdatesStale = true; return; }
+  // Nobody looking: the sidebar and the list are read when they are (automatic).
   refreshForMeCounts();
   // The bell's page lists what the inbox says waits on you; every other list
   // marks what is new and holds the For me view, so it follows the inbox too.
@@ -6320,10 +6425,7 @@ function applyChangeNotice(notice) {
   // or a preference that follows me (a dismissed recommendation).
   if (notice.own) {
     if (notice.area === 'inbox') scheduleInboxReload(notice);
-    else if (notice.area === 'user') api('/api/user/preferences').then((preferences) => {
-      S.preferences = preferences;
-      if (isTaskListTab() && !S.selected) bgRenderMain();
-    }).catch(() => {});
+    else if (notice.area === 'user') readPreferences();
     // Something of mine that belongs to no organization yet: one I just made.
     else scheduleStructureReload(notice);
     return;
@@ -6339,6 +6441,13 @@ function applyChangeNotice(notice) {
   // Not a task's: the project or organization itself (a project made or
   // renamed, tags, saved views). Pages with forms are left as they are.
   if (!taskId) scheduleStructureReload(notice);
+}
+// A preference that follows me (a dismissed recommendation), changed elsewhere.
+function readPreferences() {
+  automatic('preferences', () => api('/api/user/preferences').then((preferences) => {
+    S.preferences = preferences;
+    if (isTaskListTab() && !S.selected) bgRenderMain();
+  }).catch(() => {}));
 }
 // The open task, its sub-tasks, its parent and its other attempts are all on its page.
 function changeTouchesOpenTask(taskId) {
@@ -6384,28 +6493,39 @@ function connectWs() {
   }
   wsPingSentAt = 0;
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const ws = new WebSocket(`${proto}://${location.host}/ws${S.clientId ? `?client=${S.clientId}` : ''}`);
+  // Back after a drop: from the last event and notice this page had, with what
+  // it shows, so the gateway sends what it missed as it would have sent it.
+  const resuming = wsHadDropped && !!wsCursor.notices;
+  const query = [S.clientId && `client=${S.clientId}`, ...(resuming ? [`after=${wsCursor.seq}`, `notices=${encodeURIComponent(wsCursor.notices)}`,
+    `project=${encodeURIComponent(S.projectId || '')}`, `task=${encodeURIComponent(S.selected || '')}`] : [])].filter(Boolean).join('&');
+  const ws = new WebSocket(`${proto}://${location.host}/ws${query ? `?${query}` : ''}`);
+  // A drop before this page ever had a cursor: nothing can be resumed.
+  ws.readsAgain = wsHadDropped && !resuming;
+  wsReplaying = resuming;
   S.ws = ws;
   ws.onmessage = (m) => {
     wsHeardAt = Date.now(); wsPingSentAt = 0;
-    if (S.heldEvents) { S.heldEvents.push(m); return; }
     let ev;
     try { ev = JSON.parse(m.data); } catch { return; }
+    // Received is as good as applied: what is held for the shell is applied when it is drawn.
+    if (Number(ev.seq) > wsCursor.seq) wsCursor.seq = Number(ev.seq);
+    if (ev.cursor) noteNoticeCursor(ev.cursor);
     if (ev.type === 'pong') return;
+    if (ev.type === 'hello') {
+      wsReplaying = false;
+      releaseHeldReads();
+      if (ev.resync || ws.readsAgain) reloadShown();
+      return;
+    }
+    if (S.heldEvents) { S.heldEvents.push(m); return; }
     // The desktop app's push (desktop-push.ts): shown even while the window is hidden, that is when it matters.
     if (ev.type === 'push') { showDesktopPush(ev); return; }
     noteRowAskEvent(ev);
     if (ev.type === 'timing.setting') { applyTimingSetting(ev.enabled); return; }
     if (ev.type === 'timing' && !S.meta?.timingEnabled) return;
-    if (document.hidden) {
-      // Out of sight, the page waits to be looked at before it reads anything
-      // again — except what asks for the person: a notification matters most
-      // when they are elsewhere, so the inbox (the tab title's count, the
-      // alert and its sound) is kept current.
-      S.liveUpdatesStale = true;
-      if (ev.type === 'changed' ? ev.own && ev.area === 'inbox' : inboxEventChanges(ev)) scheduleInboxReload(ev);
-      return;
-    }
+    // Out of sight, every message is applied as if seen; the reads they ask
+    // for wait until someone looks (automatic), but the inbox's: a
+    // notification matters most when they are elsewhere.
     if (ev.type === 'changed') { noteOfflineFilesChange(ev); applyChangeNotice(ev); return; }
     // Streamed text chunks are the live bubble's, not activity (LT-5).
     if (S.tab === 'activity' && !liveOnlyEvent(ev.type) && (!ev.projectId || ev.projectId === S.projectId)) {
@@ -6424,7 +6544,7 @@ function connectWs() {
       resourceReviewCache.delete(ev.taskId); resourceInventoryCache.delete(ev.taskId);
     }
     if (S.selected && ev.taskId === S.selected) {
-      if (ev.type.startsWith('spend.') || ev.type.startsWith('payment.')) $('#tp-payments')?.refreshSpent?.();
+      if (ev.type.startsWith('spend.') || ev.type.startsWith('payment.')) automatic('payments', () => $('#tp-payments')?.refreshSpent?.());
       if (ev.type !== 'agent.output') {
         addTaskEvent(ev);
       }
@@ -6434,7 +6554,7 @@ function connectWs() {
         // rows of their own and never replace it. Each agent keeps its own text.
         if (ev.payload.source === 'assistant') {
           noteLiveOutput(ev);
-          updateLiveBubble(ev.payload.role || 'do');
+          if (!document.hidden) updateLiveBubble(ev.payload.role || 'do'); // else when shown (catchUp)
         }
       } else if (ev.type === 'agent.activity' || ev.type === 'conversation.message' || ev.type === 'conversation.explanation') {
         // The completed message supersedes its agent's live text; a new or
@@ -6486,32 +6606,26 @@ function connectWs() {
     }
     if (isCrossProjectList() && !S.selected && homeEventChangesList(ev)) scheduleHomeRefresh();
     if (inboxEventChanges(ev)) scheduleInboxReload(ev);
-    if (ev.type.startsWith('credential.approval-') && refreshVaultRequests) refreshVaultRequests().catch?.(() => {});
+    if (ev.type.startsWith('credential.approval-') && refreshVaultRequests) automatic('vault', () => refreshVaultRequests?.()?.catch?.(() => {}));
   };
   // The whole task page (stage chip, streaming agent bubble, conversation, merge
   // queue, activity feed) is driven only by this socket. A silent drop left the
   // page showing stale state as if it were truth, and events missed during the
-  // gap were never re-fetched. Surface the gap, and backfill on reconnect.
+  // gap were never re-fetched. Surface the gap; the gateway sends what was
+  // missed, or `hello` says to read the page again (reloadShown).
   ws.onopen = () => {
     wsRetryMs = 0;
     wsHeardAt = Date.now();
     setWsOnline(true);
     syncLiveWatch();
     announceDesktopPush();
+    // A drop is most often a deploy: perhaps a new console.
     if (wsHadDropped) automatic('revision', checkConsoleRevision);
-    // Approval events may have been missed: every list row reloads its asks.
-    if (wsHadDropped) rowAskEpoch++;
-    if (wsHadDropped && document.hidden) S.liveUpdatesStale = true;
-    else if (wsHadDropped) automatic('reconnect', () => {
-      loadInbox().catch(() => {});
-      refreshTasks().catch(() => {});
-      // Events were missed: live text is rebuilt from history, never kept stale.
-      if (S.selected) { S.liveOutput = {}; refreshTask().catch(() => {}); refreshTaskHistory(S.selected); }
-    });
     wsHadDropped = false;
   };
   ws.onclose = () => {
     wsHadDropped = true; setWsOnline(false);
+    if (wsReplaying) { wsReplaying = false; releaseHeldReads(); }
     // Most drops are over by the time anyone sees them (a background tab the
     // browser froze, a laptop that slept: the gateway let go of a socket that
     // stopped answering), so the first retry is at once. Back off only while
@@ -6534,6 +6648,14 @@ function syncLiveWatch() {
 }
 
 let wsHadDropped = false;
+// Where this page's live stream stands: the last durable event (`seq`) and
+// change notice (`<gateway process>:<n>`) it received. A reconnect resumes there.
+const wsCursor = { seq: 0, notices: '' };
+function noteNoticeCursor(cursor) {
+  const [epoch, n] = String(cursor).split(':');
+  const [had, m] = wsCursor.notices.split(':');
+  if (epoch !== had || Number(n) > Number(m)) wsCursor.notices = String(cursor);
+}
 let wsRetryMs = 0; // reconnect delay: at once, then 1.5 s doubling per failed attempt up to 30 s; reset on open
 
 // A socket can die without a close — the laptop slept, the network changed —
@@ -6560,10 +6682,18 @@ function reconnectWs() {
   setWsOnline(false);
   connectWs();
 }
+// A tick much later than asked while the page is on screen: the computer slept
+// (a hidden page's timers are only slowed down).
+const WAKE_GAP_MS = 20_000;
 function watchWsLiveness() {
   if (watchWsLiveness.started) return;
   watchWsLiveness.started = true;
-  setInterval(checkWsLiveness, 5_000);
+  let tickAt = Date.now();
+  setInterval(() => {
+    const woke = Date.now() - tickAt > WAKE_GAP_MS && !document.hidden;
+    tickAt = Date.now();
+    if (woke) catchUp(); else checkWsLiveness();
+  }, 5_000);
   // Back on a network: the old connection belonged to the previous one.
   window.addEventListener('online', () => { if (S.ws) reconnectWs(); });
 }
@@ -7552,12 +7682,13 @@ function interactionInFlight(root) {
 }
 function bgRenderMain() {
   const main = $('#main');
-  if (main && interactionInFlight(main)) { bgRenderQueued = true; return; }
+  // Out of sight, or mid-click: drawn when shown (catchUp) or released.
+  if (document.hidden || (main && interactionInFlight(main))) { bgRenderQueued = true; return; }
   bgRenderQueued = false;
   renderMain();
 }
 function flushBgRender() {
-  if (!bgRenderQueued) return;
+  if (!bgRenderQueued || document.hidden) return;
   const main = $('#main');
   if (main && interactionInFlight(main)) return; // still busy — wait for the next release
   bgRenderQueued = false;
@@ -8047,10 +8178,23 @@ function storeInstalledRoute(item, projectId) {
   return item.installed.length === 1 ? taskUrl(item.installed[0], taskRecord(item.installed[0]) || { projectId })
     : listRoute(projectBase(projectId), `store:${item.id} is:series`);
 }
+// The project's Avatār (src/domain/judge.ts): one per project, saved rather than run.
+function storeItemIsAvatar(item) { return !!item?.task?.params?.avatar; }
+// Kept rather than run: what it installed is there to open.
+function storeItemKept(item) { return item.repeatable || storeItemIsAvatar(item); }
+function organizationCeoProjectId(organizationId = S.organizationId) {
+  return (S.projects || []).find((p) => p.organizationId === organizationId && p.coordinator)?.id || null;
+}
+// The project a store row is about: on the organization home, the
+// organization's Avatār is its CEO project's, and every other row's project is chosen.
+function storeItemProjectId(item) {
+  return S.tab === 'home' && storeItemIsAvatar(item) ? organizationCeoProjectId() || storeProjectId() : storeProjectId();
+}
 function storeActionHtml(item, projectId) {
   const need = storeNeed(item);
   const disabled = need ? ` disabled title="${esc(need[1])}"` : '';
-  if (item.repeatable && item.installed?.length) return `<a class="btn sm" data-spa href="${esc(storeInstalledRoute(item, projectId))}">Open</a>`;
+  if (storeItemKept(item) && item.installed?.length) return `<a class="btn sm" data-spa href="${esc(storeInstalledRoute(item, projectId))}">Open</a>`;
+  if (storeItemIsAvatar(item)) return `<button class="btn sm" data-store-run="${esc(item.id)}" data-store-project="${esc(projectId)}"${disabled}>Install</button>`;
   return item.repeatable
     ? `<button class="btn sm" data-store-run="${esc(item.id)}"${disabled}>Install</button>`
     : `<button class="btn sm primary" data-store-run="${esc(item.id)}"${disabled}>Run</button>`;
@@ -8063,15 +8207,19 @@ function storeTaskRoute(projectId, id) { return `${projectBase(projectId)}/store
 function storeAsksProject() {
   return S.tab === 'home' && (S.projects || []).filter((project) => project.organizationId === S.organizationId).length > 1;
 }
-function storeRowHtml(item) {
-  const home = storeAsksProject();
-  const projectId = storeProjectId();
-  const installed = !home && item.repeatable ? item.installed?.length || 0 : 0;
+function storeRowHtml(listed) {
+  const avatar = storeItemIsAvatar(listed);
+  const home = storeAsksProject() && !avatar;
+  const projectId = storeItemProjectId(listed);
+  const item = S.taskStore?.[projectId]?.find((candidate) => candidate.id === listed.id) || listed;
+  const installed = !home && storeItemKept(item) ? item.installed?.length || 0 : 0;
   const need = home ? null : storeNeed(item);
   const action = home ? `<button class="btn sm${item.repeatable ? '' : ' primary'}" data-store-choose="${esc(item.id)}" title="Choose a project">${item.repeatable ? 'Install…' : 'Run…'}</button>`
     : storeActionHtml(item, projectId);
-  const link = home ? `<a class="row-link" href="${esc(storeTaskRoute(projectId, item.id))}" data-store-choose="${esc(item.id)}" draggable="false" tabindex="-1" aria-hidden="true"></a>`
-    : `<a class="row-link" data-spa href="${esc(storeTaskRoute(projectId, item.id))}" draggable="false" tabindex="-1" aria-hidden="true"></a>`;
+  // The project's Avatār, once there, opens itself: there is only ever one.
+  const href = avatar && installed ? storeInstalledRoute(item, projectId) : storeTaskRoute(projectId, item.id);
+  const link = home ? `<a class="row-link" href="${esc(href)}" data-store-choose="${esc(item.id)}" draggable="false" tabindex="-1" aria-hidden="true"></a>`
+    : `<a class="row-link" data-spa href="${esc(href)}" draggable="false" tabindex="-1" aria-hidden="true"></a>`;
   return `<div class="task-row store-row has-row-link" data-store-task="${esc(item.id)}" tabindex="0" role="group" aria-label="${esc(item.name)}">
       <div class="task-main">
         <div class="task-title">${esc(item.name)} ${item.summary ? policyTip(item.summary) : ''}</div>
@@ -8100,6 +8248,8 @@ async function applyStoreTaskRoute(projectId, id, routeIsCurrent) {
     toast('Not in the Task store', true);
     return go(listRoute(projectBase(projectId), STORE_VIEW_QUERY), { replace: true });
   }
+  // A second install of the project's Avatār opens the one it has.
+  if (storeItemIsAvatar(item) && item.installed?.length) return go(storeInstalledRoute(item, projectId), { replace: true });
   const carried = carriedStoreForm?.projectId === projectId && carriedStoreForm.id === id ? carriedStoreForm.params : null;
   carriedStoreForm = null;
   openTaskForm(item.task.workflow || NEW_TASK_WORKFLOW, undefined, '',
@@ -8142,7 +8292,12 @@ function storeViewHtml() {
 // The Task store view is not a search of tasks: it loads the store (a promise
 // in place of the search). The default view loads it alongside, to recommend from.
 function taskStoreForQuery() {
-  if (isStoreQuery(S.search)) return loadTaskStore(storeProjectId(), { force: true });
+  if (isStoreQuery(S.search)) {
+    // On the organization home the Avatār row is the CEO project's.
+    const ceo = S.tab === 'home' ? organizationCeoProjectId() : null;
+    return Promise.all([loadTaskStore(storeProjectId(), { force: true }), ceo && ceo !== storeProjectId() ? loadTaskStore(ceo, { force: true }) : false])
+      .then((changed) => changed.some(Boolean));
+  }
   if (viewIdForQuery(S.search) === FOR_ME_VIEW && !storeRecsDismissed(storeProjectId()))
     Promise.all([loadTaskStore(storeProjectId()), loadPreferences()])
       .then((changed) => { if (changed.some(Boolean) && isTaskListTab() && !S.selected) bgRenderMain(); });
@@ -8170,7 +8325,8 @@ async function dismissStoreRecs(projectId) {
 function storeRecsHtml() {
   const projectId = storeProjectId();
   if (S.tab === 'inbox' || viewIdForQuery(S.search) !== FOR_ME_VIEW || !projectId || !S.preferences || storeRecsDismissed(projectId)) return '';
-  const items = (S.taskStore?.[projectId] || []).filter((item) => !item.installed?.length);
+  // An Avatār is at your own risk: there to take, never recommended.
+  const items = (S.taskStore?.[projectId] || []).filter((item) => !item.installed?.length && !storeItemIsAvatar(item));
   // Only what can run now: the rest wait in the store, and the one thing most of
   // them lack (a GitHub repository) is said once, not on every row.
   const ready = items.filter((item) => !item.missing?.length);
@@ -8194,7 +8350,10 @@ function wireTaskStore() {
   $('#store-recs-dismiss')?.addEventListener('click', () => dismissStoreRecs(projectId));
   main.querySelectorAll('[data-store-choose]').forEach((el) => el.addEventListener('click', plainClick(() => chooseStoreProject(el.dataset.storeChoose))));
   main.querySelectorAll('[data-store-run]').forEach((button) => button.addEventListener('click', async () => {
+    const projectId = button.dataset.storeProject || storeProjectId();
     const item = (S.taskStore?.[projectId] || []).find((candidate) => candidate.id === button.dataset.storeRun);
+    // Installing an Avatār says what it risks first, as making one does.
+    if (storeItemIsAvatar(item) && !(await confirmAvatar())) return;
     button.disabled = true;
     try {
       const task = await api(`/api/projects/${encodeURIComponent(projectId)}/task-store/${encodeURIComponent(button.dataset.storeRun)}`, { method: 'POST', body: '{}' });
@@ -8203,7 +8362,7 @@ function wireTaskStore() {
       // One that starts its first run when installed shows that run, as Run does.
       const run = item?.runOnInstall ? await newestRun(task.id) : null;
       if (run) { toast('Installed'); go(taskUrl(run.id, run)); }
-      else if (item?.repeatable) { toast('Installed'); renderMain(); }
+      else if (storeItemKept(item || {})) { toast('Installed'); renderMain(); }
       else go(taskUrl(task.id, task));
     } catch (e) {
       button.disabled = false;
@@ -8855,6 +9014,8 @@ const PARKED_WAITS = new Set(['timer', 'job', 'subtask', 'collaboration', 'paren
 // the task ever leaving Landing. The short wait reason is rendered separately.
 function stageLabel(v) {
   if (v.state?.draft) return 'Draft';
+  // A permanent co-ordinator is retired, never cancelled (wiki features/coordinator § Retiring).
+  if (v.status === 'cancelled' && taskRecord(v.taskId)?.params?.coordinator) return 'Retired';
   // A full disk stopped the task: say so, not "blocked" (wiki features/computers).
   if (v.outOfDisk) return 'Out of disk';
   // A co-ordinator that failed says when it tries again.
@@ -8950,9 +9111,44 @@ function stageIndicator(v, taskId, compact = false) {
     <span class="sr-only">Move ${esc(label)} stage</span>
     <select data-stage-move="${esc(taskId)}" aria-label="Move attempt from ${esc(label)}">
       <option value="" selected>${esc(label)} ▾</option>
-      ${moves.map((move) => `<option value="${esc(move.target)}" ${move.danger ? 'data-danger="true"' : ''}>→ ${esc(move.label)}</option>`).join('')}
+      ${moves.map((move) => `<option value="${esc(move.target)}" ${move.danger ? 'data-danger="true"' : ''}>→ ${esc(move.label)}${retireMove(v, move) ? '…' : ''}</option>`).join('')}
     </select>
   </label>`;
+}
+
+// A permanent co-ordinator has no Cancel or Done: its stage menu's Retire is
+// the one way to stop it, after a confirmation (wiki features/coordinator §
+// Retiring). From a manual Done, a move to Cancelled is a restore instead.
+function retireMove(v, move) {
+  return move?.target === 'cancelled' && !['cancelled', 'done'].includes(v?.status);
+}
+
+async function confirmRetire(v, move) {
+  const ceo = /\bCEO\b/.test(move.label);
+  const what = ceo ? 'CEO' : 'co-ordinator';
+  const tip = `Its open pull requests close.${ceo ? ' The project gets a new CEO draft to start when you want.' : ''} Restore brings it back.`;
+  const previousFocus = document.activeElement;
+  const dialog = document.createElement('dialog');
+  dialog.className = 'modal-card retire-dialog';
+  dialog.setAttribute('aria-labelledby', 'retire-title');
+  dialog.setAttribute('aria-describedby', 'retire-what');
+  dialog.innerHTML = `<header class="retire-head"><h2 id="retire-title">Retire this ${what}?</h2>${policyTip(tip)}</header>
+    <p id="retire-what">It stops checking in and waking on messages, and its sub-tasks stop with it; tasks it created keep running.</p>
+    <div class="retire-actions"><button class="btn" type="button" data-keep>Keep</button><button class="btn danger" type="button" data-retire>Retire</button></div>`;
+  return new Promise((resolve) => {
+    let retired = false;
+    dialog.querySelector('[data-keep]').onclick = () => dialog.close();
+    dialog.querySelector('[data-retire]').onclick = () => { retired = true; dialog.close(); };
+    dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
+    dialog.addEventListener('close', () => {
+      dialog.remove();
+      if (previousFocus?.isConnected) previousFocus.focus();
+      resolve(retired);
+    }, { once: true });
+    document.body.appendChild(dialog);
+    dialog.showModal();
+    dialog.querySelector('[data-keep]').focus();
+  });
 }
 
 // The workflow's declared stages (SPEC §5), or the software-dev default.
@@ -9617,28 +9813,50 @@ function openNewTaskForm(template, projectId = template?.projectId) {
 function newTaskTarget() { return S.tab === 'home' ? newTaskProjectId() : S.projectId; }
 
 // ── message drafts ────────────────────────────────────────────────────────────
-// What someone has half typed into a message box (a task's follow-up, Ask) is
-// kept per person in this browser as they type, dictation included: it outlives
-// repaints, closing the box, a reload and a server restart, and only a send that
-// went through clears it. Signing out forgets it; untouched for 30 days it goes.
+// What someone has half written in a message box (a task's follow-up, Ask) —
+// its text, dictation included, and its attachments — is kept per person in
+// this browser as they write: it outlives repaints, closing the box, a reload
+// and a server restart, and only a send that went through clears it. Signing
+// out forgets it; untouched for 30 days it goes. An attachment is kept as the
+// reference its upload returned (its bytes are on the server already), with
+// the project it was uploaded to, where alone it can be read. One still
+// uploading goes on when its box closes and lands in the draft; leaving the
+// page then asks first (uploadsInFlight).
 // (A task's prompt is a draft task on the server: the task form saves it.)
 const DRAFT_STORE = 'tavya.draft.';
 const DRAFT_MAX_AGE_MS = 30 * 24 * 3600_000;
 function draftStoreKey(key) { return `${DRAFT_STORE}${S.user?.id || 'local'}:${key}`; }
+function storedDraft(key) {
+  let stored = null;
+  try { stored = JSON.parse(localStorage.getItem(draftStoreKey(key)) || 'null'); } catch { /* private mode */ }
+  const refs = (list) => (Array.isArray(list) ? list.filter((ref) => ref && typeof ref.id === 'string') : []);
+  return { text: typeof stored?.text === 'string' ? stored.text : '', images: refs(stored?.images), files: refs(stored?.files),
+    projectId: typeof stored?.projectId === 'string' ? stored.projectId : null };
+}
+/** The draft of a message box: `{ text, images, files, projectId }`, one object per key, its lists filled in place. */
 function messageDraft(key) {
-  if (!Object.hasOwn(S.messageDrafts, key)) {
-    let text = '';
-    try { text = JSON.parse(localStorage.getItem(draftStoreKey(key)) || 'null')?.text || ''; } catch { /* private mode */ }
-    S.messageDrafts[key] = text;
-  }
+  if (!Object.hasOwn(S.messageDrafts, key)) S.messageDrafts[key] = storedDraft(key);
   return S.messageDrafts[key];
 }
-function setMessageDraft(key, text) {
-  S.messageDrafts[key] = text || '';
+function saveMessageDraft(key) {
+  const { text, images, files, projectId } = messageDraft(key);
   try {
-    if (text) localStorage.setItem(draftStoreKey(key), JSON.stringify({ text, at: Date.now() }));
+    if (text || images.length || files.length) localStorage.setItem(draftStoreKey(key), JSON.stringify({ text,
+      ...(images.length ? { images } : {}), ...(files.length ? { files } : {}), ...(projectId ? { projectId } : {}), at: Date.now() }));
     else localStorage.removeItem(draftStoreKey(key));
   } catch { /* private mode or full: kept for this page */ }
+}
+function setMessageDraft(key, text) {
+  messageDraft(key).text = text || '';
+  saveMessageDraft(key);
+}
+/** Sent: the draft goes, text and attachments. */
+function clearMessageDraft(key) {
+  const draft = messageDraft(key);
+  draft.text = '';
+  draft.images.length = 0;
+  draft.files.length = 0;
+  saveMessageDraft(key);
 }
 /** Drafts typed in another tab are read afresh; old ones go, and a sign-out takes this person's. */
 function storedDraftKeys() {
@@ -9656,46 +9874,68 @@ function forgetMyDrafts() {
   for (const k of storedDraftKeys()) if (k.startsWith(mine)) try { localStorage.removeItem(k); } catch {}
   S.messageDrafts = {};
 }
+// A draft written in another tab is read afresh, into the same object and lists
+// (an open box and its uploads hold them).
 if (typeof window !== 'undefined') window.addEventListener('storage', (event) => {
   const mine = `${DRAFT_STORE}${S.user?.id || 'local'}:`;
-  if (event.key?.startsWith(mine)) delete S.messageDrafts[event.key.slice(mine.length)];
+  if (!event.key?.startsWith(mine)) return;
+  const key = event.key.slice(mine.length);
+  const draft = S.messageDrafts[key];
+  if (!draft) return;
+  const fresh = storedDraft(key);
+  draft.text = fresh.text;
+  draft.projectId = fresh.projectId;
+  draft.images.splice(0, draft.images.length, ...fresh.images);
+  draft.files.splice(0, draft.files.length, ...fresh.files);
 });
 
-// "Ask tavya" (wiki features/computerless-tasks § Ask): what you type goes where
+// "Ask tavya" (wiki features/computerless-tasks § Ask): what you write goes where
 // the organization sends Ask — a quick task without a computer in its CEO
 // project, acting with your own authority (one conversation is one task), or
 // its CEO (the first Ask starts it). Its page opens with the message box ready.
-// Someone whose authority covers only some projects asks in one of those.
-// Enter is a new line and ⌘/Ctrl+Enter asks, as in every message box; what is
-// typed is kept as a draft until an Ask goes through.
+// Someone who may not create tasks in the CEO project asks in a project of
+// their own (askRoute). The box is the composer: pictures, files and [[ wiki
+// pages as in any message box, kept as a draft, attachments too, until an Ask
+// goes through. Attachments are readable only in the project they were
+// uploaded to, so an Ask with attachments goes where they are.
 // `listen`: dictation starts at once (the phone's assistant gesture, the tile, the widget's mic).
-function askTavya({ listen = false } = {}) {
+// `share`: `{ text, files }` shared to the app (Share to tavya's Ask), added to the draft.
+function askTavya({ listen = false, share = null } = {}) {
   // Opened again (a second gesture while it is open): the open one stays.
-  if (document.querySelector('dialog.ask-dialog[open]')) {
+  const open = document.querySelector('dialog.ask-dialog[open]');
+  if (open) {
     if (listen && S.dictation?.key !== 'ask') toggleDictation('ask');
+    if (share) addToAsk(open, share);
     return;
   }
   const organizationId = S.organizationId;
   const draftKey = `ask:${organizationId}`;
+  const draft = messageDraft(draftKey);
+  const route = askRoute(organizationId);
+  let routed = null;
+  route.then((where) => { routed = where.projectId; }).catch(() => {});
+  // Attachments are uploaded to the project the Ask goes to; a draft's are where they went.
+  const attached = () => draft.images.length + draft.files.length > 0;
+  const project = () => (attached() && draft.projectId) || routed || route.then((where) => where.projectId);
   const previousFocus = document.activeElement;
   const dialog = document.createElement('dialog');
   dialog.className = 'text-prompt ask-dialog';
   dialog.setAttribute('aria-label', `Ask ${siteName()}`);
-  const mic = micButtonHtml('ask');
-  dialog.innerHTML = `<form method="dialog"><div class="prompt-field"><textarea name="ask" rows="3" required maxlength="20000" aria-label="Ask ${esc(siteName())}"
-      placeholder="Ask ${esc(siteName())} anything: change a setting, find what waits on you, start a task…"></textarea>
-      ${mic ? `<div class="prompt-attach-row ask-mic">${mic}</div>` : ''}</div>
-    <div class="inline-form ask-foot"><span class="ask-where">${policyTip(ASK_CEO_TIP)}</span>
-      <button class="btn primary" value="submit" data-keys="${SEND_KEYS}" title="Ask (${esc(fmtKeys(SEND_KEYS))})">Ask</button></div></form>`;
-  const input = dialog.querySelector('textarea');
+  dialog.innerHTML = `<form method="dialog">${composerHtml({
+    field: `<textarea name="ask" rows="3" required maxlength="20000" aria-label="Ask ${esc(siteName())}"
+      placeholder="Ask ${esc(siteName())} anything: change a setting, find what waits on you, start a task…"></textarea>`,
+    mic: 'ask',
+    buttons: `<span class="ask-where">${policyTip(ASK_CEO_TIP)}</span><button class="btn primary" value="submit" data-keys="${SEND_KEYS}" title="Ask (${esc(fmtKeys(SEND_KEYS))})">Ask</button>`,
+  })}</form>`;
   const form = dialog.querySelector('form');
-  input.value = messageDraft(draftKey);
+  const input = dialog.querySelector('textarea');
+  const button = dialog.querySelector('button[value="submit"]');
+  input.value = draft.text;
   input.addEventListener('input', () => setMessageDraft(draftKey, input.value));
-  let sending = false;
-  api(`/api/organizations/${encodeURIComponent(organizationId)}/ask-settings`, { maxAge: 30_000 }).then((ask) => {
-    const where = dialog.querySelector('.ask-where');
-    if (ask?.target === 'task' && where) where.innerHTML = policyTip(NO_COMPUTER_TIP);
+  route.then((where) => {
+    if (where.target === 'task') dialog.querySelector('.ask-where').innerHTML = policyTip(NO_COMPUTER_TIP);
   }).catch(() => {});
+  let sending = false;
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     // What is sent is what the box shows: the mic stops here, not into an emptied box.
@@ -9703,22 +9943,26 @@ function askTavya({ listen = false } = {}) {
     const text = input.value.trim();
     if (!text || sending) return;
     sending = true;
-    dialog.querySelector('button[value="submit"]').disabled = true;
+    button.disabled = true;
+    // Attachments still uploading go with this Ask: the button shows it is waiting for them.
+    const waiting = pendingAttachments(draft.images).length ? beginActionFeedback(button) : null;
+    let asked = false;
     try {
-      let created;
-      try {
-        created = await api(`/api/organizations/${encodeURIComponent(organizationId)}/ask`, { method: 'POST', body: JSON.stringify({ prompt: text }) });
-      } catch (error) {
-        if (error.status !== 403) throw error;
-        // Not someone who acts for the whole organization: ask in the project
-        // their new tasks go to.
-        const projectId = newTaskProjectId(organizationId);
-        if (!projectId) throw error;
-        created = await api(`/api/projects/${encodeURIComponent(projectId)}/tasks`, { method: 'POST', body: JSON.stringify({
-          workflow: NEW_TASK_WORKFLOW, ownAuthority: true, params: { prompt: text, computer: { provider: NO_COMPUTER } } }) });
-      }
-      // Asked: the draft goes (unless more was typed meanwhile, which stays for next time).
-      if (messageDraft(draftKey).trim() === text) setMessageDraft(draftKey, '');
+      const { images, files } = await composedMessage(text, draft.images, draft.files);
+      const where = await route;
+      // Kept from an earlier Ask's route (the CEO project not made yet, or access changed), attachments decide.
+      const home = (images || files) && draft.projectId;
+      const projectId = home || where.projectId;
+      const created = where.canAsk && (!home || home === where.ceoProjectId)
+        ? await api(`/api/organizations/${encodeURIComponent(organizationId)}/ask`, { method: 'POST',
+          body: JSON.stringify({ prompt: text, ...(images ? { images } : {}), ...(files ? { files } : {}) }) })
+        : await api(`/api/projects/${encodeURIComponent(projectId)}/tasks`, { method: 'POST', body: JSON.stringify({
+          workflow: NEW_TASK_WORKFLOW, ownAuthority: true,
+          params: { prompt: text, computer: { provider: NO_COMPUTER }, ...(images ? { images } : {}), ...(files ? { files } : {}) } }) });
+      asked = true;
+      // Asked: the draft goes (unless more was written meanwhile, which stays for next time).
+      if (draft.text.trim() === text) clearMessageDraft(draftKey);
+      else { draft.images.length = 0; draft.files.length = 0; saveMessageDraft(draftKey); }
       // A co-ordinator project made just now joins the sidebar.
       if (!projectById(created.projectId)) { await loadProjects(); renderRail(); }
       dialog.close();
@@ -9729,13 +9973,16 @@ function askTavya({ listen = false } = {}) {
     } catch (error) {
       toast(error.message, true);
       sending = false;
-      dialog.querySelector('button[value="submit"]').disabled = false;
+      button.disabled = false;
+    } finally {
+      if (waiting) finishActionFeedback(waiting, asked);
     }
   });
+  wireComposer(dialog, { images: draft.images, files: draft.files, project, send: () => form.requestSubmit(),
+    changed: () => { draft.projectId = attached() ? draft.projectId || routed : null; saveMessageDraft(draftKey); } });
   dialog.addEventListener('keydown', (event) => {
     event.stopPropagation(); // the console's shortcuts stay outside, but for dictation
-    if (runDictationShortcut(event)) return;
-    if (isSendKey(event)) { event.preventDefault(); form.requestSubmit(); }
+    runDictationShortcut(event);
   });
   dialog.addEventListener('close', () => { stopDictation(); dialog.remove(); if (!sending) previousFocus?.focus?.(); });
   document.body.appendChild(dialog);
@@ -9743,6 +9990,34 @@ function askTavya({ listen = false } = {}) {
   input.focus();
   input.setSelectionRange(input.value.length, input.value.length); // a kept draft goes on where it stopped
   if (listen) toggleDictation('ask');
+  if (share) addToAsk(dialog, share);
+}
+// What was shared joins an open Ask's draft: the text after what is written, the files uploading.
+function addToAsk(dialog, { text = '', files = [] }) {
+  const input = dialog.querySelector('textarea');
+  if (text) {
+    input.value = input.value.trim() ? `${input.value.trimEnd()}\n\n${text}` : text;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  if (files.length) dialog.querySelector('.composer-files')?._attach?.(files);
+  input.focus();
+}
+// Where an organization's Ask goes: `{ target, canAsk, ceoProjectId, projectId }`
+// — through …/ask when the person may (`canAsk`), into the CEO project
+// (`ceoProjectId`; null until …/ask makes it); otherwise a quick task in the
+// project their new tasks go to. `projectId`: where attachments upload.
+function askRoute(organizationId) {
+  return api(`/api/organizations/${encodeURIComponent(organizationId)}/ask-settings`, { maxAge: 30_000 })
+    .catch((error) => {
+      if (error.status !== 403) throw error;
+      return { target: 'task', canAsk: false }; // not someone who reads the whole organization
+    })
+    .then((where) => {
+      const ceoProjectId = where.canAsk ? where.projectId || null : null;
+      const projectId = ceoProjectId || newTaskProjectId(organizationId);
+      if (!projectId && !where.canAsk) throw new Error('Create a project first');
+      return { target: where.target, canAsk: !!where.canAsk, ceoProjectId, projectId };
+    });
 }
 /** Focus what a page is about to render (a task page's message box). */
 function focusWhenReady(selector, deadline = Date.now() + 8000) {
@@ -10809,6 +11084,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   const templateEdit = opts?.templateEdit || null;
   const seed = draft ? null : templateEdit?.template || opts?.template || null;
   const store = draft ? null : opts?.store || null;
+  // The project's Avatār (src/domain/judge.ts): saved, never run, it says what it does.
+  const judgeForm = !!(values.avatar && values.judge);
   // Priority and tags: a task's own once it has an id; until then a
   // template's (its tags where this project has them), applied on create.
   const orgRec = draft
@@ -10889,6 +11166,11 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
         <span>Vault credentials</span><span class="tf-vault-count" id="tf-vault-count">Loading…</span></button></div>
       ${taskPaymentsHtml('tf-payments')}
     </div>`;
+  // The Avatār row; the project's Avatār's comes first, under its instructions:
+  // what it can and does is the point of it, and nothing else of it runs.
+  const avatarSectionTag = `<section class="tf-section tf-avatar">${avatarSectionHtml(values.avatar, judgeForm
+    ? { duties: values.judge, can: store?.can || judgeCanText({ ...selectedAuthorization, capabilities: draft?.params?._authorization?.capabilities }) }
+    : undefined)}</section>`;
   const agentSectionHtml = (f) => f === mainAgentField
     ? renderField(f, values[f.name], inherited[f.name], false, undefined, { authority: { html: mainAuthorityHtml, summary: authorizationSummary(selectedAuthorization, authorizationProjects) } })
     : renderField(f, values[f.name], inherited[f.name]);
@@ -10905,7 +11187,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
           </nav>` : ''}
           <div class="tf-head-end">
             <span class="tf-savestate save-state quiet" id="tf-savestate" role="status"></span>
-            ${opts?.share ? '<button type="button" class="btn sm" id="tf-add-to-task" title="Send it to one of your tasks instead">Add to task…</button>' : ''}
+            ${opts?.share ? `<button type="button" class="btn sm" id="tf-share-ask" title="Ask ${esc(siteName())} about it instead">Ask</button><button type="button" class="btn sm" id="tf-add-to-task" title="Send it to one of your tasks instead">Add to task…</button>` : ''}
             ${templatePickable ? `<button type="button" class="tf-template" id="tf-template" title="Start from a template" aria-label="Template${opts?.template ? `: ${esc(opts.template.name)}` : ''}">${ICON.template}${opts?.template ? `<span class="tf-template-label">${esc(opts.template.name)}</span>` : ''}</button>` : ''}
           </div>
         </div>
@@ -10918,23 +11200,24 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
             ${templateEdit ? '' : '<div class="tf-ready" id="tf-ready" role="status" hidden></div>'}
             ${draft?.id && !templateEdit ? taskCreatorHtml({ taskId: draft.id, creator: recordCreator(draft) }) : ''}
             ${promptField ? renderField(promptField, values[promptField.name], inherited[promptField.name], true) : ''}
-            ${agentFields.map((f) => `<section class="tf-section tf-${esc(f.type)}">${agentSectionHtml(f)}${f === agentFields.find((a) => a.type === 'agent') && !templateEdit
+            ${judgeForm ? avatarSectionTag : ''}
+            ${(judgeForm ? [mainAgentField].filter(Boolean) : agentFields).map((f) => `<section class="tf-section tf-${esc(f.type)}">${agentSectionHtml(f)}${f === agentFields.find((a) => a.type === 'agent') && !templateEdit
               ? '<p class="tf-basic-model" id="tf-basic-model" hidden></p>' : ''}</section>`).join('')}
-            ${otherFields.length ? `<section class="tf-section tf-where">${renderFields(otherFields, values, inherited)}</section>` : ''}
+            ${otherFields.length && !judgeForm ? `<section class="tf-section tf-where">${renderFields(otherFields, values, inherited)}</section>` : ''}
             ${promptField ? '' : `<div class="form-row" data-row="__images">
               <div class="label-row"><label>Attachments</label></div>
               <div class="img-chips attachment-chips" id="tf-chips" style="display:none"></div>
               <div class="prompt-attach-row"><label class="attach-file-button" tabindex="0">Attach files<input id="tf-files" type="file" multiple hidden></label>${policyTip('Drop files into a field above, or choose up to 8 (25 MB each, 50 MB in all).')}</div>
             </div>`}
-            <section class="tf-section tf-triggers">${triggersSection(values, draft?.id)}</section>
-            ${templateEdit ? '' : `<section class="tf-section tf-avatar">${avatarSectionHtml(values.avatar)}</section>`}
-            ${coordinatorSelectable(fields) ? `<section class="tf-section tf-coordinator">${coordinatorSectionHtml(values.coordinator)}</section>` : ''}
+            ${judgeForm ? '' : `<section class="tf-section tf-triggers">${triggersSection(values, draft?.id)}</section>`}
+            ${templateEdit || judgeForm ? '' : avatarSectionTag}
+            ${coordinatorSelectable(fields) && !judgeForm ? `<section class="tf-section tf-coordinator">${coordinatorSectionHtml(values.coordinator)}</section>` : ''}
           </div>
           <aside class="tf-side">
             <div class="form-row" data-row="__org">
               ${orgEditorHtml(orgRec)}
             </div>
-            ${!draft && !templateEdit ? `<div class="form-row tf-inline" data-row="__attempts" title="Attempts created here are queued together. Attempts added later start as editable drafts.">
+            ${!draft && !templateEdit && !judgeForm ? `<div class="form-row tf-inline" data-row="__attempts" title="Attempts created here are queued together. Attempts added later start as editable drafts.">
               <label for="tf-attempt-count">Attempts</label>
               <input id="tf-attempt-count" type="number" min="1" max="8" value="1">
             </div>` : ''}
@@ -10953,9 +11236,10 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
         <div class="tf-foot-inner">
           ${templateEdit ? '<span class="tf-hint"></span>' : `<button class="btn ghost" id="tf-save-template" title="Save this form as a template, to start new tasks from" aria-label="Save as template">${ICON.template}<span class="tf-save-template-label">Save as template</span></button>
           <span class="tf-hint">${store ? storeFormHint(store) : ''}</span>
-          <button class="btn" id="tf-save-avatar" ${values.avatar ? '' : 'hidden'}>Save as Avatār without running</button>
-          <button class="btn" id="tf-draft">${editInPlace ? 'Return to draft' : 'Save draft'}</button>`}
-          <button class="btn primary" id="tf-queue">${templateEdit ? 'Save template' : editInPlace ? 'Save' : store?.repeatable && values.repeatable ? 'Install' : 'Run task'}<span class="kbd">${esc(fmtKeys(SEND_KEYS))}</span></button>
+          ${judgeForm ? '' : `<button class="btn" id="tf-save-avatar" ${values.avatar ? '' : 'hidden'}>Save as Avatār without running</button>
+          <button class="btn" id="tf-draft">${editInPlace ? 'Return to draft' : 'Save draft'}</button>`}`}
+          <button class="btn primary" id="tf-queue">${templateEdit ? 'Save template' : editInPlace ? 'Save' : judgeForm ? (store ? 'Install' : 'Save')
+            : store?.repeatable && values.repeatable ? 'Install' : 'Run task'}<span class="kbd">${esc(fmtKeys(SEND_KEYS))}</span></button>
         </div>
       </div>
     </div>`;
@@ -11004,8 +11288,9 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     openTaskForm(wf, undefined, carried.trim(), undefined, { projectId: nextProjectId,
       ...(opts?.share ? { share: { ...opts.share, text: carried.trim() } } : {}) });
   });
-  // Add to task…: what was shared goes to a task's message box instead; the draft made here goes.
-  $('#tf-add-to-task')?.addEventListener('click', () => chooseTaskForShare(async (task) => {
+  // Add to task… or Ask: what was shared goes to a task's message box or to
+  // Ask instead; the draft made here goes.
+  const leaveForShare = async () => {
     const promptName = consumingField(fields)?.name;
     const text = (promptName ? $('#tf-body')?.querySelector(`[data-field="${CSS.escape(promptName)}"]`)?.value || '' : '').trim();
     clearTimeout(saveTimer);
@@ -11019,8 +11304,14 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     }
     root.innerHTML = '';
     if (activeFormToken === formToken) activeFormToken = null;
-    await addShareToTask(task, { text, files: opts.share.files || [] });
-  }));
+    return { text, files: opts.share.files || [] };
+  };
+  $('#tf-add-to-task')?.addEventListener('click', () => chooseTaskForShare(async (task) => addShareToTask(task, await leaveForShare())));
+  $('#tf-share-ask')?.addEventListener('click', async () => {
+    const share = await leaveForShare();
+    leavePage(false);
+    askTavya({ share });
+  });
   // Another template: the form starts over from it, keeping what you wrote
   // (an untouched prompt is the old template's, so the new one's replaces it)
   // and your attachments. The draft auto-saved here gives way to the new form.
@@ -11049,7 +11340,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   // The other agents' Authorization rows start from the main agent's, live.
   const mainAuthority = () => ({
     authorization: readAuthorizationEditor($('#tf-authorization')),
-    credentialGrants: [...vaultGrantIds].map((id) => `use-credential:item:${id}`),
+    credentialGrants: [...vaultOtherGrants, ...[...vaultGrantIds].map((id) => `use-credential:item:${id}`)],
     credentialPolicies: vaultCredentialPolicies,
     paymentPolicy: readTaskPayments($('#tf-payments')) ?? values.paymentPolicy,
   });
@@ -11073,13 +11364,16 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   // 'input' event, so the debounced auto-save wouldn't otherwise pick it up.
   // `autoSaveSoon` is a hoisted declaration further down this same scope.
   const paintFormChips = (save) => { renderAttachmentChips($('#tf-chips'), formImages, formFiles, () => autoSaveSoon(), projectId); if (save) autoSaveSoon(); };
+  // The prompt is the composer (the form's own keys send it: taskFormKeyAction);
+  // files dropped or pasted into any other field of the form attach to it too.
+  const composer = $('#tf-body')?.querySelector('.prompt-field.message-composer');
+  // A command's [[ is the shell's, not a wiki page.
+  if (composer) wireComposer(composer, { images: formImages, files: formFiles, project: () => projectId, changed: () => autoSaveSoon(),
+    wiki: !!composer.querySelector('textarea[data-field="prompt"]') });
   $('#tf-body')
     .querySelectorAll('textarea, input[type="text"], input:not([type])')
-    .forEach((el) => wirePromptAttachments(el, () => formImages, () => formFiles, () => paintFormChips(true), () => projectId));
+    .forEach((el) => !el.closest('.message-composer') && wirePromptAttachments(el, () => formImages, () => formFiles, () => paintFormChips(true), () => projectId));
   wireAttachmentPicker($('#tf-files'), () => formImages, () => formFiles, () => paintFormChips(true), () => projectId);
-  // Typing "[[" in the prompt references wiki pages/labels/folders in the task context.
-  const promptTa = $('#tf-body')?.querySelector('textarea[data-field="prompt"]');
-  if (promptTa) wireWikiMention(promptTa, projectId);
   // The prompt's "wiki context" bottom row: seed with the task's tokens, or the
   // defaults so the user can see (and remove) what's inlined by default.
   const contextValue = $('#tf-context');
@@ -11127,8 +11421,11 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   // sidebar stays one compact button; the full checkbox list lives in a modal.
   // Applying a selection dispatches a change event into the form's auto-save
   // listener; grants persist via createTask/PATCH authorization.
-  const vaultGrantIds = new Set((draft?.params?._authorization?.capabilities ?? seed?.credentialGrants ?? inheritedVault.credentialGrants ?? [])
+  const storedVaultGrants = draft?.params?._authorization?.capabilities ?? seed?.credentialGrants ?? store?.task?.credentialGrants ?? inheritedVault.credentialGrants ?? [];
+  const vaultGrantIds = new Set(storedVaultGrants
     .filter((c) => c.startsWith('use-credential:item:')).map((c) => c.slice('use-credential:item:'.length)));
+  // The project's Avatār's "every credential", which the picker does not list, stays as it is.
+  const vaultOtherGrants = judgeForm ? storedVaultGrants.filter((c) => c === 'use-credential:*') : [];
   let vaultCredentialPolicies = JSON.parse(JSON.stringify(draft?.params?._authorization?.credentialPolicies ?? seed?.credentialPolicies ?? inheritedVault.credentialPolicies ?? {}));
   let refreshVaultCount = () => {};
   // A fork's "Re-authorize previous grants?" writes into these same controls.
@@ -11160,7 +11457,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     catch { button.closest('[data-row="__vault"]')?.remove(); return; }
     const refreshCount = () => {
       const selected = items.filter((i) => vaultGrantIds.has(i.id)).length;
-      count.textContent = `${selected} selected`;
+      count.textContent = vaultOtherGrants.includes('use-credential:*') ? 'All' : `${selected} selected`;
     };
     refreshVaultCount = refreshCount;
     refreshCount();
@@ -11190,8 +11487,9 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   const hasPolicy = () => !!(taskCredPolicy.order?.length || taskCredPolicy.on?.length || taskCredPolicy.off?.length);
   // Prompt attachments ride inside `params` (references only), so they flow
   // through auto-save, draft, and queue the same way the prompt text does.
-  // An Avatar the user has acknowledged (confirmAvatar) or that already was one.
-  let avatarCommitted = !!values.avatar;
+  // An Avatar the user has acknowledged (confirmAvatar) or that already was one
+  // (a store entry's is not one yet: installing it says what it risks).
+  let avatarCommitted = !!values.avatar && !store;
   const formState = () => {
     const body = collectForm($('#tf-body'), fields);
     const paymentPolicy = readTaskPayments($('#tf-payments')) ?? values.paymentPolicy;
@@ -11209,6 +11507,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     // An Avatar only once its risk was acknowledged: auto-save never makes one.
     const avatar = avatarCommitted ? readAvatarSection($('#tf-body')) : undefined;
     if (avatar) body.avatar = avatar;
+    // What the project's Avatār does; no longer an Avatār, it decides nothing.
+    if (judgeForm) body.judge = avatar ? readJudgeSection($('#tf-body')) : false;
     const coordinator = readCoordinatorSection($('#tf-body'));
     if (coordinator) body.coordinator = coordinator;
     // Where it came from in the Task store, which counts what the project took.
@@ -11222,7 +11522,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       body, notes: $('#tf-notes')?.value ?? '',
       authorization: readAuthorizationEditor($('#tf-authorization')),
       // Per-task vault item grants (wiki plans/PLAN-passwords §6) — the credential picker.
-      credentialGrants: inheritedVault.error ? undefined : [...vaultGrantIds].map((id) => `use-credential:item:${id}`),
+      credentialGrants: inheritedVault.error ? undefined : [...vaultOtherGrants, ...[...vaultGrantIds].map((id) => `use-credential:item:${id}`)],
       credentialPolicies: inheritedVault.error ? undefined : vaultCredentialPolicies,
     };
   };
@@ -11529,7 +11829,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     const previousDisabled = ownsFeedback ? submitButtons.map((button) => button.disabled) : [];
     if (ownsFeedback) {
       submitInFlight = true;
-      activeFeedback = beginActionFeedback(draftMode ? $('#tf-draft') : $('#tf-queue'));
+      activeFeedback = beginActionFeedback(draftMode && !judgeForm ? $('#tf-draft') : $('#tf-queue'));
       submitButtons.forEach((button) => { button.disabled = true; });
       paintSaveState($('#tf-savestate'), 'saving', draftMode
         ? 'Saving draft…'
@@ -11550,14 +11850,17 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       let primaryId = draftId || draft?.id || null;
       let createdWithAttempts = false;
       let knownDraftAttemptIds = [];
+      // Installing the project's Avatār is a grant like running a task: one its
+      // installer cannot make asks whom to ask (below), never saves it quietly weaker.
+      const lenient = draftMode && !judgeForm;
       const authorizationOptions = {
-        ...(draftMode ? { allowAttenuation: true } : {}),
+        ...(lenient ? { allowAttenuation: true } : {}),
         ...(accepted.includes('do') ? { acceptAttenuation: true } : {}),
       };
       // Agents other than the main one carry their authority in their specs.
       const agentAccepted = accepted.filter((key) => key !== 'do');
       const paramsOptions = { ...(draftMode ? { allowAttenuation: true } : {}), ...(agentAccepted.length ? { acceptAttenuation: agentAccepted } : {}) };
-      const createOptions = { ...(draftMode ? { allowAttenuation: true } : {}), ...(accepted.length ? { acceptAttenuation: accepted } : {}) };
+      const createOptions = { ...(lenient ? { allowAttenuation: true } : {}), ...(accepted.length ? { acceptAttenuation: accepted } : {}) };
       if (editInPlace) {
         // A waiting (armed) task or a repeatable series edits in place (incl. its
         // triggers) — it has no running workflow to queue. "Save" re-arms / keeps
@@ -11644,7 +11947,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       // A store task's form leaves its route: for the task it started, else
       // (installed, or kept as a draft) for the store it came from.
       if (store && S.storeOpen === store.id) {
-        toast(draftMode ? 'Draft saved' : st.body.repeatable ? 'Installed' : 'Task started');
+        toast(judgeForm ? 'Installed' : draftMode ? 'Draft saved' : st.body.repeatable ? 'Installed' : 'Task started');
         await refreshTasks();
         if (!draftMode && !st.body.repeatable && primaryId) go(taskUrl(primaryId), { replace: true });
         else closeStoreTask();
@@ -11668,7 +11971,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
         succeeded = true;
         return true;
       }
-      if (!draftMode && isAuthorizationGrantGap(e)) {
+      if ((!draftMode || judgeForm) && isAuthorizationGrantGap(e)) {
         try {
           // The refusal names the agent whose authority exceeds the user's (`do`,
           // or absent, is the main agent): ask about exactly that one.
@@ -11678,7 +11981,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
             participant ? agentParticipantLabel(participant) : 'task agent', credentialGrants);
           if (!decision) return false;
           if (decision.action === 'limit') {
-            succeeded = await submit(false, [...new Set([...accepted, participant || 'do'])], activeFeedback);
+            succeeded = await submit(draftMode, [...new Set([...accepted, participant || 'do'])], activeFeedback);
             return succeeded;
           }
           let targetId = draftId || draft?.id;
@@ -11699,14 +12002,15 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
               await api(`/api/tasks/${targetId}/attempts`, { method: 'POST', body: '{}' });
           }
           await api(`/api/authorization-requests?projectId=${encodeURIComponent(projectId)}`, { method: 'POST', body: JSON.stringify({
-            projectId, target: { kind: 'task', taskId: targetId, queueAfterApproval: true, ...(participant ? { participant } : {}) },
+            // The project's Avatār is never run: approving it is what makes it decide.
+            projectId, target: { kind: 'task', taskId: targetId, queueAfterApproval: !judgeForm, ...(participant ? { participant } : {}) },
             authorization: participant ? e.authorization || st.authorization : st.authorization,
             ...(credentialGrants.length ? { credentialGrants } : {}), audience: decision.audience, reason: decision.reason,
           }) });
           releaseFormKeys();
           root.innerHTML = '';
           leavePage(false);
-          toast('Waiting for approval — it starts once approved');
+          toast(judgeForm ? 'Waiting for approval — it decides once approved' : 'Waiting for approval — it starts once approved');
           refreshTasks();
           succeeded = true;
           return true;
@@ -11756,7 +12060,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   wireRolePrompt(root, projectId, draft);
   wireDraftPending(root, draft);
   $('#tf-draft')?.addEventListener('click', () => submitCommitted(true));
-  $('#tf-queue').addEventListener('click', () => submitCommitted(false));
+  // The project's Avatār's one button saves it (it never runs).
+  $('#tf-queue').addEventListener('click', () => submitCommitted(judgeForm));
   // A repeatable store task installs; unticked, it runs once.
   if (store?.repeatable) $('#trig-repeatable')?.addEventListener('change', (event) => {
     $('#tf-queue').firstChild.textContent = event.target.checked ? 'Install' : 'Run task';
@@ -11786,7 +12091,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     if (!action) return;
     e.preventDefault();
     e.stopPropagation();
-    if (action === 'submit') submitCommitted(false);
+    if (action === 'submit') submitCommitted(judgeForm);
     else closeForm();
   };
   document.addEventListener('keydown', taskFormKeydown, { capture: true, signal: formKeyController.signal });
@@ -12045,15 +12350,18 @@ function wireStageTransitions(v) {
     const attempt = S.attemptGroup?.attempts?.find((candidate) => candidate.id === taskId);
     const sourceView = taskId === v.taskId ? v : attempt?.lastView || {};
     const move = (sourceView.stageTransitions || []).find((candidate) => candidate.target === target);
-    const destructive = move?.danger;
-    if (destructive && !confirm(`${move.label} will permanently discard this attempt's existing execution progress. Continue?`)) {
+    const retiring = retireMove(sourceView, move);
+    if (retiring) select.value = ''; // the menu says where it is while the question is open
+    if (retiring ? !(await confirmRetire(sourceView, move))
+      : move?.danger && !confirm(`${move.label} will permanently discard this attempt's existing execution progress. Continue?`)) {
       select.value = '';
       return;
     }
     select.disabled = true;
     try {
       await api(`/api/tasks/${taskId}/stage`, { method: 'POST', body: JSON.stringify({ target }) });
-      toast(`Moved to ${move?.label || target}`);
+      if (retiring) reflectAcceptedTaskAction(taskId, 'cancel');
+      toast(retiring ? 'Retired' : `Moved to ${move?.label || target}`);
       await refreshTasks();
       if (S.selected !== v.taskId) return;
       if (taskId === v.taskId) await refreshTask();
@@ -12228,7 +12536,7 @@ function addTaskEvent(ev) {
   // A page open through a long turn goes back to what a fresh one shows, unless
   // its reader asked for earlier steps.
   if (own.length === 1 && S.taskSteps && !S.taskSteps.asked && !S.taskHistoryLoading
-    && new Set(S.taskEvents.map(stepKey)).size > LIVE_STEPS) refreshTaskHistory(ev.taskId, { quiet: true });
+    && new Set(S.taskEvents.map(stepKey)).size > LIVE_STEPS) automatic('history', () => refreshTaskHistory(ev.taskId, { quiet: true }));
 }
 // The turns a window says have more steps, each with how many it lacks of them
 // (`missing`): those counted up to its `last` event, less those held.
@@ -12971,7 +13279,7 @@ function retainedComposer(main, fragment) {
 function adoptComposerState(live, fresh) {
   const field = live.matches('textarea') ? live : live.querySelector('textarea');
   const box = fresh.closest('.followup-box');
-  const draft = messageDraft(`${box.dataset.taskId}/${box.dataset.role}`);
+  const draft = messageDraft(`${box.dataset.taskId}/${box.dataset.role}`).text;
   if (field.value !== draft && document.activeElement !== field) {
     field.value = draft;
     field.dispatchEvent(new Event('input', { bubbles: true })); // its height and highlighting follow
@@ -15192,19 +15500,14 @@ function conversationPane(v, t) {
   const draft = messageDraft(`${v.taskId}/${t.role}`);
   const pending = pendingMessagesHtml(v, t, entries, canFollowUp);
   const fu = canFollowUp
-    ? `<div class="ck-compose"><div class="followup-box" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}">
-        <div class="prompt-field">
-          <textarea class="followup-input"${narrowViewport() ? ' rows="1"' : ''} placeholder="${followupPlaceholder(v, t, agentName)}" ${followUp.enabled ? '' : 'disabled'}>${esc(draft)}</textarea>
-          ${t.shared ? newAgentFormsHtml(v, `${v.taskId}/${t.role}`) : ''}
-          <div class="img-chips attachment-chips followup-chips" style="display:none"></div>
-          <div class="prompt-attach-row"><label class="attach-file-button" tabindex="0">Attach files<input class="followup-files" type="file" multiple hidden></label>${policyTip(`Drop or paste files here (25 MB each, 50 MB per message). Type ${t.shared ? '@ to bring in an agent or a person, ' : ''}[[ to add a wiki page.`)}
-            <span class="followup-buttons">
-              ${followUp.enabled ? micButtonHtml(`followup:${v.taskId}/${t.role}`) : ''}
-              ${t.shared && stoppableAgent(v) ? stopAgentButton(stoppableAgent(v), 'btn followup-stop') : ''}
-              <button class="btn primary followup-send" data-keys="${SEND_KEYS}" ${followUp.enabled ? '' : 'disabled'} title="${continues ? `Continue (${esc(fmtKeys(SEND_KEYS))}): the approved PR lands as it is; the agent carries on in a new task.` : `Send (${esc(fmtKeys(SEND_KEYS))})`}">${continues ? 'Continue' : 'Send'}</button>
-            </span></div>
-        </div>
-      </div></div>`
+    ? `<div class="ck-compose"><div class="followup-box" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}">${composerHtml({
+        field: `<textarea class="followup-input"${narrowViewport() ? ' rows="1"' : ''} placeholder="${followupPlaceholder(v, t, agentName)}" ${followUp.enabled ? '' : 'disabled'}>${esc(draft.text)}</textarea>`,
+        inner: t.shared ? newAgentFormsHtml(v, `${v.taskId}/${t.role}`) : '',
+        tip: `Drop or paste files here (25 MB each, 50 MB per message). Type ${t.shared ? '@ to bring in an agent or a person, ' : ''}[[ to add a wiki page.`,
+        mic: followUp.enabled ? `followup:${v.taskId}/${t.role}` : '',
+        buttons: `${t.shared && stoppableAgent(v) ? stopAgentButton(stoppableAgent(v), 'btn followup-stop') : ''}
+              <button class="btn primary followup-send" data-keys="${SEND_KEYS}" ${followUp.enabled ? '' : 'disabled'} title="${continues ? `Continue (${esc(fmtKeys(SEND_KEYS))}): the approved PR lands as it is; the agent carries on in a new task.` : `Send (${esc(fmtKeys(SEND_KEYS))})`}">${continues ? 'Continue' : 'Send'}</button>`,
+      })}</div></div>`
     : '';
   return `${conversationSearchBar(v, t)}
     <div class="ck-thread" id="ck-thread" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}" tabindex="-1"><div class="thread">${msgs}${pending}${live}${conversationWaitNotice(v)}${conversationError(v)}${conversationApprovalRequests()}${conversationPullRequestAsks(v)}${conversationReviewInfo(v, resourceRequestIndex >= 0)}</div></div>
@@ -16330,8 +16633,10 @@ function renderConversationEntry(entry, v = S.view) {
     const shared = sharedConversation(v);
     const role = shared ? messageSpeaker(m, v) : m.role === 'user' ? (messageOrigin(m) === 'platform' ? siteName() : 'You') : m.role === 'agent' ? 'Agent' : 'System';
     const sender = messageLinkWriter(m, v);
-    const body = m.role === 'agent' ? renderAgentMessageBody(m.text, v, math, formContext(entry))
+    const said = m.role === 'agent' ? renderAgentMessageBody(m.text, v, math, formContext(entry))
       : sender && markdownEnabled() ? withTaskLinks(renderMessageBody(m.text, math), sender) : renderMessageBody(m.text, math);
+    // A person's [[wiki]] references open their pages, as in the box they were written in.
+    const body = m.role === 'user' ? withWikiRefLinks(said, taskRecord(v.taskId)?.projectId || S.projectId) : said;
     const otherAgent = shared && m.role === 'agent' && m.author && m.author !== 'do' ? ' other-agent' : '';
     const platform = m.role === 'user' && messageOrigin(m) === 'platform' ? ' platform' : '';
     // A form's answer goes back to the agent that asked (in a shared conversation).
@@ -19551,41 +19856,35 @@ function showSentReply(v, role, result, repaint = true) {
 }
 
 function wireFollowups(v) {
-  if (!S.followupImages) S.followupImages = {};
-  if (!S.followupFiles) S.followupFiles = {};
   $('#main').querySelectorAll('.unsend-pending').forEach((btn) => btn.addEventListener('click', () => unsendPending(v, btn)));
   $('#main').querySelectorAll('.followup-box').forEach((box) => {
     const role = box.dataset.role;
     const ta = box.querySelector('.followup-input');
     const btn = box.querySelector('.followup-send');
     if (!ta || !btn) return;
-    // Per-(task,role) stores for pasted images AND half-typed text, so a draft
-    // follow-up survives the page's frequent WS-driven re-renders and switching
-    // between check-in panes (which destroys the textarea's DOM).
+    // The draft — half-typed text and attachments — is kept per (task, role), so
+    // it survives the page's frequent re-renders, switching conversations and a reload.
     const key = `${v.taskId}/${role}`;
-    const images = (S.followupImages[key] ||= []);
-    const files = (S.followupFiles[key] ||= []);
+    const draft = messageDraft(key);
+    const { images, files } = draft;
     // The field outlives repaints (retainedComposer): what is wired on it is wired once.
-    const firstWiring = !ta.followupWired;
+    if (!ta.followupWired) ta.addEventListener('input', () => setMessageDraft(key, ta.value));
     ta.followupWired = true;
-    if (firstWiring) ta.addEventListener('input', () => setMessageDraft(key, ta.value));
-    const chips = box.querySelector('.followup-chips');
+    const projectId = taskRecord(v.taskId)?.projectId || S.projectId;
     // An upload outlives this render: paint whichever box is on the page when it lands.
     const roleSelector = window.CSS && CSS.escape ? CSS.escape(role) : role;
-    const paint = () => renderAttachmentChips(chips.isConnected ? chips
-      : $('#main').querySelector(`.followup-box[data-role="${roleSelector}"] .followup-chips`), images, files);
-    wirePromptAttachments(ta, () => images, () => files, paint);
-    wireAttachmentPicker(box.querySelector('.followup-files'), () => images, () => files, paint);
-    // Wiki references in follow-ups use the same picker and backend scanner as
-    // the task prompt.
-    wireWikiMention(ta, taskRecord(v.taskId)?.projectId || S.projectId);
+    const chips = box.querySelector('.composer-chips');
+    const { paint } = wireComposer(box, { images, files, project: () => projectId,
+      chips: () => (chips.isConnected ? chips : $('#main').querySelector(`.followup-box[data-role="${roleSelector}"] .composer-chips`)),
+      changed: () => { draft.projectId = projectId; saveMessageDraft(key); },
+      // Through the Send on the page now, which a repaint may have replaced.
+      send: () => ta.closest('.followup-box')?.querySelector('.followup-send')?.click() });
     const shared = sharedConversation(v) && role === 'do';
     if (shared) {
       wireAgentMention(ta, box, v, key);
       wireNewAgentForms(box, v, key);
     }
     wireFollowupSizing(ta, key);
-    paint();
     const send = async () => {
       // What is sent is what the box shows: the mic stops here, not into an emptied box.
       if (S.dictation?.key === `followup:${key}`) stopDictation();
@@ -19599,7 +19898,7 @@ function wireFollowups(v) {
       const waiting = uploading ? beginActionFeedback(btn) : null;
       let sent = false;
       try {
-        if (uploading) await attachmentsSettled(images);
+        const message = await composedMessage(text, images, files);
         if (!text && !images.length && !files.length) return;
         // A shared conversation addresses whoever was mentioned, in order;
         // new agents travel with the message that calls them.
@@ -19608,9 +19907,8 @@ function wireFollowups(v) {
         const newAgents = shared ? Object.fromEntries(Object.entries(followupNewAgents(key))
           .filter(([agentKey]) => mentions.some((m) => m.selector === `agent:${agentKey}`))) : {};
         const to = shared ? composeRecipients(text, mentions, defaultRecipientFor(v)) : undefined;
-        const result = await postReply(v, role, { text, ...(shared ? { to } : {}),
-          ...(Object.keys(newAgents).length ? { agents: newAgents } : {}),
-          ...(images.length ? { images: [...images] } : {}), ...(files.length ? { files: [...files] } : {}) });
+        const result = await postReply(v, role, { ...message, ...(shared ? { to } : {}),
+          ...(Object.keys(newAgents).length ? { agents: newAgents } : {}) });
         sent = true;
         if (shared) {
           countMentions(to);
@@ -19618,10 +19916,8 @@ function wireFollowups(v) {
           delete S.followupNewAgents[key];
         }
         if (result?.continuedIn) {
-          setMessageDraft(key, '');
+          clearMessageDraft(key);
           delete S.followupHeights[key];
-          images.length = 0;
-          files.length = 0;
           followContinuation(v, result);
           return;
         }
@@ -19631,14 +19927,12 @@ function wireFollowups(v) {
           S.view.pendingMessages = [...(S.view.pendingMessages || []).filter((p) => p.message.id !== message.id),
             { message, role, mine: true }];
         } else showSentReply(v, role, result, false);
-        // Clear the persisted draft + image store FIRST, so neither the re-render
-        // below nor a background refresh can repopulate the box from them. The box
-        // content is sourced from messageDraft() on every render, so this — not
-        // touching the DOM — is what actually empties it.
-        setMessageDraft(key, '');
+        // Clear the persisted draft (text and attachments) FIRST, so neither the
+        // re-render below nor a background refresh can repopulate the box from it.
+        // The box content is sourced from messageDraft() on every render, so this —
+        // not touching the DOM — is what actually empties it.
+        clearMessageDraft(key);
         delete S.followupHeights[key];
-        images.length = 0;
-        files.length = 0;
         // The captured `ta`/`chips` may be detached if a background WS refresh
         // swapped the page during the await above, in which case clearing `ta`
         // would leave the *live* box untouched. Clear the current DOM textarea by
@@ -19664,13 +19958,6 @@ function wireFollowups(v) {
       }
     };
     btn.addEventListener('click', send);
-    // ⌘/Ctrl-Enter sends (isSendKey, as every message box): through the Send
-    // on the page now, which a repaint may have replaced.
-    if (firstWiring) ta.addEventListener('keydown', (e) => {
-      if (!isSendKey(e)) return;
-      e.preventDefault();
-      ta.closest('.followup-box')?.querySelector('.followup-send')?.click();
-    });
   });
 }
 
@@ -19681,10 +19968,12 @@ async function unsendPending(v, btn) {
   try {
     const { message, role } = await api(`/api/tasks/${encodeURIComponent(v.taskId)}/messages/${encodeURIComponent(btn.dataset.pendingId)}`, { method: 'DELETE' });
     const key = `${v.taskId}/${role}`;
-    const typed = messageDraft(key);
-    setMessageDraft(key, typed ? `${message.text}\n\n${typed}` : message.text);
-    (S.followupImages[key] ||= []).unshift(...(message.images || []));
-    (S.followupFiles[key] ||= []).unshift(...(message.files || []));
+    const draft = messageDraft(key);
+    draft.text = draft.text ? `${message.text}\n\n${draft.text}` : message.text;
+    draft.images.unshift(...(message.images || []));
+    draft.files.unshift(...(message.files || []));
+    draft.projectId = taskRecord(v.taskId)?.projectId || S.projectId;
+    saveMessageDraft(key);
     if (S.view?.taskId === v.taskId) S.view.pendingMessages = (S.view.pendingMessages || []).filter((p) => p.message.id !== message.id);
     renderTaskPage();
     const sel = window.CSS && CSS.escape ? CSS.escape(role) : role;
@@ -21792,9 +22081,38 @@ const AVATAR_DISCLAIMER = 'Forks of an Avatār act with its authorization — it
 // The roles a fork of an Avatār may play (`params.avatar.roles`; none listed: all).
 const AVATAR_ROLE_CHOICES = [['do', 'Agent'], ['responder', 'Responder'], ['confirm', 'Reviewer'], ['agent', 'Called in']];
 
+// The project's Avatār (src/domain/judge.ts): what it does, each a switch.
+const JUDGE_DUTY_CHOICES = [
+  ['approves', 'Approves requests', 'Requests for permissions, vault credentials and app accounts that it can grant go to it instead of to people.'],
+  ['answers', 'Answers questions', 'Agents’ questions in this project go to it, as the project’s Responder.'],
+  ['reviews', 'Reviews work', 'It reviews the project’s work before it lands, as the project’s Reviewer.'],
+];
+// What it can do, in plain words: its level, where, and its vault.
+function judgeCanText(authorization) {
+  if (!authorization?.level) return '';
+  const level = authorizationLevels().find((candidate) => candidate.id === authorization.level)?.name || authorization.level;
+  const where = authorization.scope === 'organization' || authorization.scope === 'global' ? 'this organization' : 'this project';
+  const vault = (authorization.capabilities || []).includes('use-credential:*') ? ', with every vault credential' : '';
+  return `Everything a ${level} can do in ${where}${vault}`;
+}
+function judgeSectionHtml(judge) {
+  return `<div class="tf-judge">
+      ${judge.can ? `<span class="tb-label">Can</span><span class="tf-judge-can">${esc(judge.can)}</span>` : ''}
+      <span class="tb-label">Does</span><span class="tf-judge-duties">${JUDGE_DUTY_CHOICES.map(([duty, label, tip]) =>
+        `<label><input type="checkbox" value="${duty}" ${judge.duties?.[duty] ? 'checked' : ''}> ${label}${policyTip(tip)}</label>`).join('')}</span>
+    </div>`;
+}
+function readJudgeSection(root) {
+  const box = root?.querySelector('.tf-judge-duties');
+  if (!box) return undefined;
+  return Object.fromEntries(JUDGE_DUTY_CHOICES.map(([duty]) => [duty, !!box.querySelector(`input[value="${duty}"]`)?.checked]));
+}
+
 // The task form's Avatar row, at its bottom like Repeatable: the setting
-// (`params.avatar`), who may call it, and whether its forks may be Avatars.
-function avatarSectionHtml(value) {
+// (`params.avatar`), who may call it, the roles its forks may play and whether
+// they may be Avatars; for the project's Avatār (`judge`), what it can and
+// does instead — its duties are its roles, so it has one set of switches.
+function avatarSectionHtml(value, judge) {
   const setting = value && typeof value === 'object' ? value : null;
   const callers = (setting?.callableBy?.length ? setting.callableBy : ['@project']).join(', ');
   return `<div class="form-row" data-row="__avatar">
@@ -21804,10 +22122,10 @@ function avatarSectionHtml(value) {
     </div>
     <div class="tf-avatar-options" ${setting ? '' : 'hidden'}>
       <span class="tb-label">Callable by</span>${audienceComboHtml('tf-avatar-callers', callers, 'Callable by')}
-      <span class="tb-label">Forked as</span><span class="tf-avatar-roles">${AVATAR_ROLE_CHOICES.map(([role, label]) =>
+      ${judge ? judgeSectionHtml(judge) : `<span class="tb-label">Forked as</span><span class="tf-avatar-roles">${AVATAR_ROLE_CHOICES.map(([role, label]) =>
         `<label><input type="checkbox" value="${role}" ${!setting?.roles?.length || setting.roles.includes(role) ? 'checked' : ''}> ${label}</label>`).join('')}</span>
       <label class="tf-avatar-forks"><input type="checkbox" id="tf-avatar-forks" ${setting?.forksMayBeAvatars ? 'checked' : ''}> Forks can be Avatārs
-        ${policyTip('A fork acting with this task’s authorization may itself be marked Avatār, handing that authorization on to whoever may call it.')}</label>
+        ${policyTip('A fork acting with this task’s authorization may itself be marked Avatār, handing that authorization on to whoever may call it.')}</label>`}
     </div>
   </div>`;
 }
@@ -21817,8 +22135,8 @@ function readAvatarSection(root) {
   const roles = [...(root.querySelectorAll?.('.tf-avatar-roles input:checked') || [])].map((input) => input.value);
   return { callableBy: callableBy.length ? callableBy : ['@project'],
     ...(root.querySelector('#tf-avatar-forks')?.checked ? { forksMayBeAvatars: true } : {}),
-    // Every role ticked is no restriction.
-    ...(roles.length < AVATAR_ROLE_CHOICES.length ? { roles } : {}) };
+    // Every role ticked is no restriction; the project's Avatār has none to tick (its duties are its roles).
+    ...(root.querySelector('.tf-avatar-roles') && roles.length < AVATAR_ROLE_CHOICES.length ? { roles } : {}) };
 }
 // ── Permanent co-ordinator (wiki features/coordinator) ─────────────────────
 // The task form's last row: a task that runs the project like its CEO, and
@@ -24378,11 +24696,32 @@ function wikiRefHref(ref, projectId) {
   return `${base}${ref.kind === 'page' ? `#${encodeURIComponent(ref.value)}` : ''}`;
 }
 
+// Rendered Markdown whose [[proj:…]]/[[org:…]] references link to their wiki
+// pages; one in code, or already in a link, stays text.
+function withWikiRefLinks(html, projectId) {
+  let quoted = 0;
+  return String(html).split(/(<[^>]*>)/).map((part) => {
+    if (part.startsWith('<')) {
+      if (/^<(code|pre|a)\b/i.test(part)) quoted++;
+      else if (/^<\/(code|pre|a)>/i.test(part)) quoted = Math.max(0, quoted - 1);
+      return part;
+    }
+    if (quoted) return part;
+    // Matched on the whole run of text, so `code` in plain text stays text too.
+    let out = '', at = 0;
+    for (const ref of wikiRefMatches(part)) {
+      out += `${part.slice(at, ref.start)}<a href="${esc(wikiRefHref(ref, projectId))}" class="wiki-ref-link" data-app-link>${ref.raw}</a>`;
+      at = ref.end;
+    }
+    return out + part.slice(at);
+  }).join('');
+}
+
 // A transparent textarea remains the real editable/accessibility surface; its
 // mirrored backdrop paints just the recognized ranges. Because both decoration
 // and click handling consume wikiRefMatches, code examples can never become
 // links by disagreeing with the parser.
-function wireWikiRefDecoration(ta, projectId, signal) {
+function wireWikiRefDecoration(ta, projectOf, signal) {
   if (ta.dataset.wrDecorated) return;
   ta.dataset.wrDecorated = '1';
   const shell = document.createElement('div');
@@ -24438,7 +24777,8 @@ function wireWikiRefDecoration(ta, projectId, signal) {
     if (!ref) return;
     event.preventDefault();
     event.stopPropagation();
-    window.open(wikiRefHref(ref, projectId), '_blank', 'noopener');
+    const projectId = projectOf();
+    window.open(wikiRefHref(ref, typeof projectId === 'string' ? projectId : S.projectId), '_blank', 'noopener');
   }, { signal });
   if (typeof ResizeObserver !== 'undefined') {
     const observer = new ResizeObserver(sync);
@@ -24520,14 +24860,16 @@ function sweepWikiMentionWirings() {
   }
 }
 
+// `projectId`: the project whose wiki [[proj:…]] names, or a function giving
+// it (Ask's, possibly a promise while it is being read).
 function wireWikiMention(ta, projectId) {
   if (!ta || !projectId || ta.dataset.wmWired) return;
   ta.dataset.wmWired = '1';
   sweepWikiMentionWirings();
   const controller = new AbortController();
   const { signal } = controller;
-  wireWikiRefDecoration(ta, projectId, signal);
-  const orgId = projectById(projectId)?.organizationId;
+  const projectOf = typeof projectId === 'function' ? projectId : () => projectId;
+  wireWikiRefDecoration(ta, projectOf, signal);
   let menu = null, items = [], active = 0, token = null, seq = 0;
 
   const close = () => { menu?.remove(); menu = null; items = []; token = null; };
@@ -24553,6 +24895,8 @@ function wireWikiMention(ta, projectId) {
 
   const fetchSuggestions = async (q) => {
     const { scopes, q: search } = parseQuery(q);
+    const projectId = await Promise.resolve(projectOf()).catch(() => null);
+    const orgId = projectById(projectId)?.organizationId || S.organizationId;
     const per = await Promise.all(scopes.map((scope) => {
       const id = scope === 'project' ? projectId : orgId;
       if (!id) return Promise.resolve([]);
@@ -28043,12 +28387,24 @@ function connectionRows(connections, inTask = false) {
     // The person's own connected accounts, newest first; Allow uses the one picked.
     const reusable = canConnect && c.status === 'requested' ? c.reusable || [] : [];
     const accountNames = connectionAccountNames(reusable);
-    const status = { requested: c.reconnects ? 'sign in again' : c.reusable?.length ? 'access requested' : 'sign-in needed', connecting: 'waiting for sign-in', active: 'connected', expired: 'reconnect needed', disconnected: 'disconnected', denied: 'declined' }[c.status] || c.status;
+    // A sign-in that did not finish is the same request, to try again (admin_docs #6): one button.
+    const unfinished = c.status === 'expired' && !!c.attempt;
+    const status = unfinished ? 'sign-in didn’t finish' : { requested: c.reconnects ? 'sign in again' : c.reusable?.length ? 'access requested' : 'sign-in needed', connecting: 'waiting for sign-in', active: 'connected', expired: 'reconnect needed', disconnected: 'disconnected', denied: 'declined' }[c.status] || c.status;
     const projects = S.projects.filter(p => p.organizationId === c.organizationId);
     const open = ['requested', 'connecting'].includes(c.status);
+    const attemptError = c.attempt?.error && (unfinished || c.status === 'requested') ? c.attempt.error : '';
+    if (unfinished) return `<div class="approval-request" data-connection="${esc(c.id)}">
+      <div class="approval-request-main"><div class="approval-request-title">${esc(c.label)} <span class="chip" title="Nobody finished signing in. Try again; the task waits for it.">${esc(status)}</span></div>
+        ${c.why && inTask ? `<p class="task-sub">${esc(c.why)}</p>` : ''}
+        ${attemptError ? `<p class="task-sub connection-attempt-error">${esc(attemptError)}</p>` : ''}
+        <span data-connection-result role="status"></span>
+      </div><div class="approval-request-actions">
+        ${canConnect ? '<button type="button" class="btn sm primary" data-connection-action="connect">Try again</button>' : c.waitingOn ? waitingOnHtml(c) : ''}
+      </div></div>`;
     return `<div class="approval-request${open && c.dismissed ? ' approval-request-dismissed' : ''}" data-connection="${esc(c.id)}">
       <div class="approval-request-main"><div class="approval-request-title">${esc(c.label)} <span class="chip">${esc(status)}</span>${open && c.dismissed ? ` ${ignoredChip()}` : ''}</div>
         ${c.why && (inTask || (c.reconnects && open)) ? `<p class="task-sub">${esc(c.why)}</p>` : ''}
+        ${attemptError ? `<p class="task-sub connection-attempt-error">Last sign-in: ${esc(attemptError)}</p>` : ''}
         ${open ? subTaskAskLine(c) : ''}
         <p class="task-sub">${c.reconnects && open ? 'The account keeps working meanwhile.' : c.ownerProjectId ? 'This project’s account: only its tasks use it.' : c.taskId ? 'This account may be used by the requesting task.' : 'Private until you share it with a project.'}</p>
         ${own && !inTask && !c.reconnects ? `<details data-unsaved><summary>Project access</summary><p class="task-sub">Selected projects may run app actions using this account, within the permissions you granted at sign-in.</p>
@@ -30404,7 +30760,7 @@ async function addShareToTask(task, { text, files }) {
     input.value = input.value.trim() ? `${input.value.trimEnd()}\n\n${text}` : text;
     input.dispatchEvent(new Event('input', { bubbles: true }));
   }
-  if (files.length) box.querySelector('.followup-files')?._attach?.(files);
+  if (files.length) box.querySelector('.composer-files')?._attach?.(files);
   input.focus();
 }
 /** Resolves with the first element matching `selector` once the page shows it (or null after `ms`). */
@@ -35816,7 +36172,18 @@ async function finishMcpCallback() {
   const status = document.querySelector('.mcp-callback p');
   try {
     if (!pending) throw new Error('Connection session expired. Return to settings and connect again.');
-    if (params.get('error')) throw new Error('Authorization was declined. You can try again in connection settings.');
+    if (params.get('error')) {
+      // Tell the card why (a task's request keeps its card, to try again), then say it here.
+      if (typeof pending.path === 'string' && pending.path.startsWith('/api/connections/')) {
+        const ended = await api(pending.path, { method: 'POST', body: JSON.stringify({ state, error: params.get('error'), errorDescription: params.get('error_description') || undefined }) }).catch(() => null);
+        sessionStorage.removeItem(key);
+        if (pending.popup) { const channel = new BroadcastChannel(`mcp-oauth:${state}`); channel.postMessage('connected'); channel.close(); }
+        document.querySelector('.mcp-callback h1').textContent = 'Sign-in didn’t finish';
+        status.textContent = `${ended?.attempt?.error || 'The sign-in page returned an error.'} Close this tab and try again from your task.`;
+        return;
+      }
+      throw new Error('Authorization was declined. You can try again in connection settings.');
+    }
     const path = typeof pending.path === 'string' && pending.path.startsWith('/api/connections/') ? pending.path : `/api/mcp/${pending.id}/callback${pending.query}`;
     await api(path, { method: 'POST', body: JSON.stringify({ state, code: params.get('code') }) });
     sessionStorage.removeItem(key);

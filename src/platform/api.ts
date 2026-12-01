@@ -1,9 +1,12 @@
 import * as __asyncCollections from '../util/async-collections.js';
-import { CEO_KEY } from '../domain/coordinator.js';
+import { CEO_KEY, RETIRE_NEEDS_PERSON, RETIRE_NOT_CANCEL, RETIRE_TARGET, retireLabel } from '../domain/coordinator.js';
 import { cleanedReviewFiles } from '../domain/changed-files.js';
 import { withSpendResolutions } from './spend-review.js';
 import { withReviewArtifacts } from '../store/review-artifacts.js';
-import { autonomyRoute, projectAutonomy, setUpAutonomy } from './autonomous-projects.js';
+import { projectAutonomy, setUpAutonomy } from './autonomous-projects.js';
+import { activateJudge, approvingJudge, judgeAuthorized, judgeRoute, projectJudge, recordJudge, removeJudge, syncJudgeRoutes } from './judge.js';
+import { JUDGE_AVATAR_ROLES, JUDGE_TEMPLATE_ID, judgeAuthorityText, judgeAvatarPrompt, normalizeJudge, type JudgeDuties, type JudgeScope } from '../domain/judge.js';
+import { isDeepStrictEqual } from 'node:util';
 import type { AutonomyScope, ProjectAutonomy } from '../domain/autonomous-projects.js';
 import { resolvePaymentPolicy, samePaymentPolicy, validatePaymentPolicy, withPolicyCurrency } from '../autonomy/payments.js';
 import { randomUUID } from 'node:crypto';
@@ -51,7 +54,7 @@ import { assertMessageForms } from '../domain/message-forms.js';
 import { TaskRecord, TaskView, AttentionAsk, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskCreatedVia, type TaskCreator, type ConfirmConfig, type Repository } from '../domain/types.js';
 import { hasActiveTriggers, cloneParamsWithoutTriggers, normalizeTriggers, validateTriggers, forcesRepeatable, awaitsSuccessOf, isSeries,
   normalizeFollowUpTriggers, validateFollowUpTriggers, followUpTriggerSummary, followUpsAfterFiring, taskUnstarted, type FollowUpTrigger, type TaskTrigger, isTrigger } from '../domain/triggers.js';
-import { STORE_TASKS, runsOnInstall, storeTaskNeeds, storeTaskRepeatable, takenFromStore, type StoreNeed, type StoreTask } from '../domain/task-store.js';
+import { STORE_TASKS, runsOnInstall, storeTaskIsAvatar, storeTaskNeeds, storeTaskRepeatable, takenFromStore, type StoreNeed, type StoreTask } from '../domain/task-store.js';
 import { EventRunRefused, applyTriggerContext, followUpMessage, normalizeEventInput, type KeyedRun, type ProjectEvent, type ProjectEventClaim,
   type ProjectEventInput, type ProjectEventOrigin, type TriggerContext } from '../domain/project-events.js';
 import { newId } from '../util/id.js';
@@ -121,11 +124,11 @@ import { VaultItems, type CredentialAccessRequest, type VaultItemPolicy, type Va
 import { connectionRequestsVia, passOnConnectionRequest } from '../integrations/connection-requests.js';
 import type { ServiceConnection } from '../integrations/service-connections.js';
 import { itemHandle, loosensPolicy } from '../autonomy/vault-items.js';
-import { avatarAllows, avatarAuthorizationCapabilities, avatarCallableBy, avatarEnabled, avatarPrincipal, avatarRoleOf, forkedAvatar,
+import { avatarAllows, avatarAuthorizationCapabilities, avatarCallableBy, avatarEnabled, avatarPrincipal, avatarRoleOf, avatarSetting, forkedAvatar,
   normalizeAvatarSetting, AVATAR_ROLE_LABELS, type AvatarRole } from './avatars.js';
 import { CapabilityError, ConflictError, NotFoundError, TaskStartedError, ValidationError, WouldDisarmError } from './errors.js';
 import { decidedText, decidersText, decidingPrincipal, decisionMaker, principalTaskId, withDecisionMaker } from './decision-maker.js';
-import { CEO_PRINCIPAL } from './ceo.js';
+import { CEO_PRINCIPAL, ensureCeo, untouchedCeoDraft } from './ceo.js';
 import { acceptsQueuedMessages, parsePending, pendingForView, pendingMessagesKey, PENDING_MESSAGES_PREFIX, QUEUED_FOLLOW_UP_ACTION, type PendingMessage, type SentMessage } from './pending-messages.js';
 import type { AccountLeaseAnswer, AccountQueueView } from '../coordinators/account.js';
 import type { SchedulingQueueTask, SchedulingQueueView } from '../scheduling/view.js';
@@ -227,6 +230,13 @@ export interface TriggerArmer {
   armFollowUps?(task: TaskRecord): unknown;
 }
 
+/** A permanent co-ordinator's actions: no Cancel, which its workflow still
+ * declares; its stage menu offers Retire instead (wiki features/coordinator § Retiring). */
+function withoutCoordinatorCancel(actions: TaskView['actions'], task?: Pick<TaskRecord, 'params'>): TaskView['actions'] {
+  return task && coordinatorSetting(task.params) ? actions.filter((action) => action.name !== 'cancel' && action.name !== 'finish') : [...actions];
+}
+/** A CEO a person retired, with its project: Restore makes it the CEO again. */
+const retiredCeoKey = (taskId: string) => `ceo:retired:${taskId}`;
 // Human-facing stage names. `do` is the replay-stable internal key; a person
 // reads it as "Working" (the console's stageLabel says the same).
 const stageName = (stage: string) => stage === 'human'
@@ -1544,6 +1554,34 @@ export class KarmaxApi {
     return mainAvatar;
   }
 
+  /** Validate a judge setting (`params.judge`, src/domain/judge.ts), normalized
+   * in place: the project's Avatār, saved and never run, one per project. Its
+   * duties alone say what it is forked for (`avatarAllows`), so its Avatār
+   * setting is fixed but for who may call it: forked only as a Responder or
+   * Reviewer — the ceiling its duties narrow — and its forks never Avatārs. */
+  private async assertJudgeSetting(project: Project, params: Record<string, unknown>, taskId?: string): Promise<JudgeDuties | undefined> {
+    const duties = normalizeJudge(params.judge);
+    if (!duties) { delete params.judge; return undefined; }
+    params.judge = duties;
+    const setting = avatarSetting(params);
+    if (!setting) throw new ValidationError('Only an Avatār can decide for the project: make it one (params.avatar)');
+    params.avatar = { callableBy: setting.callableBy, roles: [...JUDGE_AVATAR_ROLES] };
+    if (params.repeatable || hasActiveTriggers(params) || params.coordinator)
+      throw new ValidationError('The project’s Avatār is never run, so it takes no trigger, Repeatable or co-ordinator');
+    const existing = await projectJudge(this.deps.store, project.id);
+    if (existing && existing.task.id !== taskId)
+      throw Object.assign(new ConflictError(`This project already has its Avatār (${existing.task.num != null ? `#${existing.task.num}` : existing.task.id}): open it to change what it does`),
+        { taskId: existing.task.id });
+    return duties;
+  }
+
+  /** Whether the caller may change who answers, reviews and approves in the
+   * project (its Task defaults): what the judge's duties change. */
+  private async maySetRoutes(token: string, projectId: string): Promise<boolean> {
+    const organizationId = (await this.deps.store.getProject(projectId))?.organizationId ?? 'org_personal';
+    return (await this.deps.tokens.check(token, 'project:settings:write', { projectId, organizationId })).ok;
+  }
+
   /** Validate the task's agent fields (shared with create_sub_task) and resolve
    * every Avatar they and the Review-agent layers fork and act for. Calling one
    * is checked against the human who initiated the calling chain. */
@@ -1823,6 +1861,9 @@ export class KarmaxApi {
     // (src/platform/avatars.ts). Everything else is granted by the caller.
     const mainAvatar = (await this.assertAvatarSetting(caller, project, args.params ?? {}));
     if (args.params) assertCoordinatorSetting(args.params, workflow);
+    const judge = args.params ? (await this.assertJudgeSetting(project, args.params)) : undefined;
+    if (judge && !args.draft) throw new ValidationError('The project’s Avatār is saved without running: create it with draft: true');
+    if (judge && (args.attempts ?? 1) > 1) throw new ValidationError('The project’s Avatār has no alternate attempts');
     const organizationId = project.organizationId ?? 'org_personal';
     const orgVault = (await this.deps.store.getSettings(`organization:${organizationId}`, 'vault')) ?? {};
     const projectVault = (await this.deps.store.getSettings(project.id, 'vault')) ?? {};
@@ -2178,6 +2219,12 @@ export class KarmaxApi {
         }));
       }
     }));
+    // The project's Avatār decides from now on, if whoever made it may set
+    // the project's routes and gave it all it asks for (src/platform/judge.ts).
+    if (judge) {
+      await recordJudge(this.deps.store, task.projectId, task, judgeAuthorized(task) && (await this.maySetRoutes(token, task.projectId)));
+      await syncJudgeRoutes(this.deps.store, task.projectId);
+    }
     if (args.draft) return task; // stored but not queued
 
     // A repeatable series never runs its own workflow — it spawns run records.
@@ -3005,7 +3052,10 @@ export class KarmaxApi {
   /** Start a previously-saved draft (SPEC §10.4). */
   async queueTask(token: string, taskId: string): Promise<TaskRecord> {
     // Read first: queueing clears the wait (Store.clearDraft).
-    const awaited = (await this.deps.store.getTask(taskId))?.params?._awaitingApproval;
+    const stored = (await this.deps.store.getTask(taskId));
+    // Its forks answer, review and decide; the Avatār itself never runs.
+    if (stored?.params?.judge) throw new ValidationError('The project’s Avatār is never run: its forks answer, review and decide');
+    const awaited = stored?.params?._awaitingApproval;
     const queued = (await this.queueStoredTask(token, taskId));
     if (typeof awaited === 'string') (await this.withdrawApprovalWait(token, queued, awaited));
     return queued;
@@ -3468,6 +3518,13 @@ export class KarmaxApi {
     }
     if (priorRevokedBy && updated.params?.repeatable)
       (await this.carryRunsOn(token, updated, requested, credentialGrants, credentialPolicies, options));
+    // The project's Avatār, now granted all it asks for by someone who may set
+    // the project's routes (approving its request, say), decides from now on.
+    if (updated.params?.judge && judgeAuthorized((await this.deps.store.getTask(taskId))!)
+      && (await projectJudge(this.deps.store, task.projectId))?.task.id === taskId && (await this.maySetRoutes(token, task.projectId))) {
+      (await activateJudge(this.deps.store, task.projectId));
+      (await syncJudgeRoutes(this.deps.store, task.projectId));
+    }
     return armedWhenWithdrawn ? (await this.rearmWithdrawn(updated)) : updated;
   }
 
@@ -4044,8 +4101,11 @@ export class KarmaxApi {
     if (!task) throw new NotFoundError('no such task');
     const series = !!task.params?.repeatable && !task.params?.runOf;
     if (!task.params?.draft && !series && task.params?.triggerState !== 'armed')
-      throw new ValidationError('a started task cannot be deleted; cancel it instead');
+      throw new ValidationError(coordinatorSetting(task.params) ? 'a started task cannot be deleted; retire it instead (its stage menu\'s Retire)'
+        : 'a started task cannot be deleted; cancel it instead');
     this.armer?.disarm(taskId);
+    // Deleting the project's Avatār puts its routes back as they were.
+    (await removeJudge(this.deps.store, task.projectId, taskId));
     (await this.deps.store.deleteTask(taskId));
   }
 
@@ -4098,9 +4158,13 @@ export class KarmaxApi {
    *  came from it (a repeatable one's series, an ordinary one's runs) and what
    *  the project lacks for it. */
   async listTaskStore(token: string, projectId: string): Promise<Array<Omit<StoreTask, 'task'> & { task: Omit<StoreTask['task'], 'hostedPrompt'>;
-    repeatable: boolean; installed: string[]; missing: StoreNeed[] }>> {
+    repeatable: boolean; installed: string[]; missing: StoreNeed[];
+    /** An Avatār's authority, in plain words. */
+    can?: string }>> {
     (await this.require(token, 'list_tasks', { projectId }));
-    if (!(await this.deps.store.getProject(projectId))) throw new NotFoundError(`no project ${projectId}`);
+    const project = (await this.deps.store.getProject(projectId));
+    if (!project) throw new NotFoundError(`no project ${projectId}`);
+    const judge = (await projectJudge(this.deps.store, projectId));
     const tasks = (await this.deps.store.listTasks(projectId));
     const repositories = (await this.deps.store.listProjectRepositories(projectId));
     const has: Record<StoreNeed, boolean> = {
@@ -4108,15 +4172,38 @@ export class KarmaxApi {
       github: repositories.some((entry) => !!entry.repository.gitConnectionId),
       chat: this.deps.broker ? (await this.incomingWebhooks().list(projectId)).some((hook) => !!hook.kind) : false,
     };
-    return STORE_TASKS.map(({ task: { hostedPrompt, ...task }, ...template }) => ({ ...template, task: { ...task, prompt: this.storePrompt({ task: { ...task, hostedPrompt } }) },
-      repeatable: storeTaskRepeatable({ task }),
-      installed: tasks.filter((candidate) => takenFromStore(candidate, { id: template.id, task }))
-        .sort((a, b) => b.createdAt - a.createdAt).map((candidate) => candidate.id),
-      missing: storeTaskNeeds({ task, needs: template.needs }).filter((need) => !has[need]) }));
+    return STORE_TASKS.map((entry) => {
+      const { hostedPrompt: _hosted, ...task } = this.storeTaskIn(entry, project);
+      const { task: _task, ...template } = entry;
+      return { ...template, task,
+        repeatable: storeTaskRepeatable({ task }),
+        // The project's Avatār is one per project: an autonomous project's from before the store too.
+        installed: template.id === JUDGE_TEMPLATE_ID ? (judge ? [judge.task.id] : [])
+          : tasks.filter((candidate) => takenFromStore(candidate, { id: template.id, task }))
+            .sort((a, b) => b.createdAt - a.createdAt).map((candidate) => candidate.id),
+        missing: storeTaskNeeds({ task, needs: template.needs }).filter((need) => !has[need]),
+        ...(template.id === JUDGE_TEMPLATE_ID ? { can: judgeAuthorityText(this.judgeScopeIn(project)) } : {}) };
+    });
   }
 
   private storePrompt(template: Pick<StoreTask, 'task'>): string {
     return this.deps.hosted ? template.task.hostedPrompt ?? template.task.prompt : template.task.prompt;
+  }
+
+  /** How far the project's Avatār decides: the organization's CEO project's, for the organization. */
+  private judgeScopeIn(project: Project): JudgeScope {
+    return project.coordinator ? 'organization' : 'project';
+  }
+
+  /** A store task as it is in this project: the Avatār's level, name and words
+   * follow its scope there. */
+  private storeTaskIn(template: StoreTask, project: Project): StoreTask['task'] {
+    const task = { ...template.task, prompt: this.storePrompt(template) };
+    if (template.id !== JUDGE_TEMPLATE_ID) return task;
+    const scope = this.judgeScopeIn(project);
+    return scope === 'organization'
+      ? { ...task, title: 'Organization Avatār', prompt: judgeAvatarPrompt(scope), authorization: { level: 'superadmin', scope: 'organization' } }
+      : task;
   }
 
   /** Take a task from the store: an ordinary one starts now, a repeatable one
@@ -4127,16 +4214,25 @@ export class KarmaxApi {
   async runStoreTask(token: string, projectId: string, templateId: string,
     overrides: Omit<Parameters<KarmaxApi['createTask']>[1], 'projectId' | 'templateId'> = {}): Promise<TaskRecord> {
     (await this.require(token, 'create_task', { projectId }));
-    if (!(await this.deps.store.getProject(projectId))) throw new NotFoundError(`no project ${projectId}`);
+    const project = (await this.deps.store.getProject(projectId));
+    if (!project) throw new NotFoundError(`no project ${projectId}`);
     const template = STORE_TASKS.find((candidate) => candidate.id === templateId);
     if (!template) throw new NotFoundError(`no store task ${templateId}`);
+    // The project's Avatār is one per project: installing it again opens it.
+    const judge = templateId === JUDGE_TEMPLATE_ID ? (await projectJudge(this.deps.store, projectId)) : undefined;
+    if (judge) return judge.task;
+    const task = this.storeTaskIn(template, project);
     const { params, ...rest } = overrides;
-    // The authority its agent needs, in this project; a caller who cannot grant
-    // it is told whom to ask, as for any task.
-    const level = template.task.authorization?.level;
-    return this.createTask(token, { projectId, title: template.task.title, ...(template.task.workflow ? { workflow: template.task.workflow } : {}),
-      ...(level ? { authorization: { level, scope: 'projects' as const, projectIds: [projectId] } } : {}), ...rest,
-      params: { ...template.task.params, prompt: this.storePrompt(template), ...params, template: template.id } });
+    // The authority its agent needs, in this project (or organization); a caller
+    // who cannot grant it is told whom to ask, as for any task.
+    const level = task.authorization?.level;
+    const authorization = !level ? undefined : task.authorization?.scope === 'organization'
+      ? { level, scope: 'organization' as const } : { level, scope: 'projects' as const, projectIds: [projectId] };
+    return this.createTask(token, { projectId, title: task.title, ...(task.workflow ? { workflow: task.workflow } : {}),
+      ...(authorization ? { authorization } : {}), ...(task.credentialGrants ? { credentialGrants: task.credentialGrants } : {}),
+      // An Avatār is saved, never run.
+      ...rest, ...(storeTaskIsAvatar(template) ? { draft: true } : {}),
+      params: { ...task.params, prompt: task.prompt, ...params, template: template.id } });
   }
 
   /** A run started by an event follows what the event is about: the issue's
@@ -4786,11 +4882,14 @@ export class KarmaxApi {
       (await this.validatePromptFiles(task.projectId, promptFiles));
       params.files = promptFiles;
     }
-    const { archived, profiles, priority, template, _authorization } = task.params;
+    const { archived, profiles, priority, template, judge, _authorization } = task.params;
     const meta = {
       paymentPolicy: (task.params as any).paymentPolicy,
       ...(archived !== undefined ? { archived } : {}),
       ...(template !== undefined ? { template } : {}),
+      // What the project's Avatār does changes only when an edit says so
+      // (`judge: false` takes the role away).
+      ...(judge !== undefined ? { judge } : {}),
       ...(profiles !== undefined ? { profiles } : {}),
       ...(priority !== undefined ? { priority } : {}),
       // Platform metadata is never form content, so a full-form save keeps all
@@ -4802,6 +4901,16 @@ export class KarmaxApi {
     const base: Record<string, unknown> = opts.replace ? { ...meta, ...params } : { ...task.params, ...params };
     if (project) (await this.assertAvatarSetting(caller, project, base, taskId));
     assertCoordinatorSetting(base, task.workflow, task.parentTaskId);
+    // The project's Avatār: what it does changes the project's routes, which
+    // needs what changing them in its settings does (src/platform/judge.ts).
+    const judgeBefore = (await projectJudge(this.deps.store, task.projectId));
+    const wasJudge = judgeBefore?.task.id === taskId ? judgeBefore : undefined;
+    // An autonomous project's Avatār from before the store does all of it until an edit says otherwise.
+    const keepsLegacy = !!wasJudge?.legacy && base.judge === undefined;
+    const duties = keepsLegacy ? wasJudge!.duties : project ? (await this.assertJudgeSetting(project, base, taskId)) : undefined;
+    const mayRoute = (await this.maySetRoutes(token, task.projectId));
+    if (wasJudge?.active && !mayRoute && !isDeepStrictEqual(duties ?? null, wasJudge.duties))
+      throw new CapabilityError('Changing what the project’s Avatār does needs project:settings:write');
     // Still the platform's role text, or now someone's own (wiki features/coordinator § Role prompt).
     const rolePrompt = !task.parentTaskId ? coordinatorRoleMarker(base, String(base.prompt ?? ''), task.params?.[ROLE_PROMPT_PARAM]) : undefined;
     if (rolePrompt) base[ROLE_PROMPT_PARAM] = rolePrompt; else delete base[ROLE_PROMPT_PARAM];
@@ -4880,6 +4989,8 @@ export class KarmaxApi {
       (await this.writeUnstartedParams(taskId, params));
       if (retitled !== undefined && retitled !== task.title) (await this.deps.store.setTaskTitle(taskId, retitled));
     };
+    // No longer the project's Avatār: its routes go back as they were.
+    if (wasJudge && !duties) (await removeJudge(this.deps.store, task.projectId, taskId));
     // A cron/recurring trigger forces the series flag on (mirrors createTask).
     if (forcesRepeatable(normalizeTriggers(base))) base.repeatable = true;
     // A repeatable series stays a series when saved: persist, then arm it if it
@@ -4896,6 +5007,12 @@ export class KarmaxApi {
     }
     (await write({ ...base, draft: true }));
     this.armer?.disarm(taskId);
+    if (duties && !keepsLegacy) {
+      const saved = (await this.deps.store.getTask(taskId))!;
+      // Made the judge by this edit, or an autonomous project's from before, adopted.
+      if (!wasJudge || wasJudge.legacy) (await recordJudge(this.deps.store, task.projectId, saved, !!wasJudge?.legacy || (mayRoute && judgeAuthorized(saved))));
+      (await syncJudgeRoutes(this.deps.store, task.projectId));
+    }
     return (await this.deps.store.getTask(taskId))!;
   }
 
@@ -5269,7 +5386,7 @@ export class KarmaxApi {
         : attempt.lastView
           ? { ...attempt, lastView: {
               ...attempt.lastView,
-              actions: this.lifecycleActions(attempt.lastView),
+              actions: this.lifecycleActions(attempt.lastView, attempt),
               stageTransitions: (await this.availableStageTransitions(attempt, attempt.lastView, group)),
             } }
           : attempt)),
@@ -5305,7 +5422,7 @@ export class KarmaxApi {
    * edit; roles prevents an unrelated, stale conversation from accepting input.
    */
   private lifecycleActions(view: TaskView, task?: TaskRecord): TaskView['actions'] {
-    const actions = [...view.actions];
+    const actions = withoutCoordinatorCancel(view.actions, task);
     // A confirmed proposal lands on its own; a message carries the work on in
     // a new task (wiki features/continue-after-confirm).
     if (task && continuesInNewTask(task, view) && !actions.some((action) => action.name === 'followUp'))
@@ -5384,6 +5501,13 @@ export class KarmaxApi {
     const add = (move: StageTransition) => {
       if (!result.some((candidate) => candidate.target === move.target)) result.push(move);
     };
+    // A permanent co-ordinator never finishes: Retire, a deliberate move to
+    // Cancelled, stands where Done would, and its Cancel is gone (wiki
+    // features/coordinator § Retiring).
+    const retire: StageTransition | undefined = !task.params.draft && coordinatorSetting(task.params)
+      ? { target: RETIRE_TARGET, label: retireLabel(await this.isProjectCeo(task)), danger: true,
+        description: 'Stop it for good: no more check-ins or waking on messages; its sub-tasks stop too, tasks it created keep running.' }
+      : undefined;
 
     if (task.params.draft) {
       add({ target: 'do', label: 'Run task', description: 'Start this draft.' });
@@ -5430,7 +5554,8 @@ export class KarmaxApi {
         add({ target: 'do', label: 'Retry', description: 'Recover the preserved work and retry the task.' });
       if (!jayadratha && !view.pointOfNoReturnPassed)
         add({ target: 'draft', label: 'Draft', description: 'Discard failed progress and start over later.', danger: true });
-      add({ target: 'done', label: 'Done', description: 'Stop treating this failure as active work.' });
+      if (retire) { if (!view.pointOfNoReturnPassed) add(retire); }
+      else add({ target: 'done', label: 'Done', description: 'Stop treating this failure as active work.' });
       return result;
     }
 
@@ -5464,8 +5589,45 @@ export class KarmaxApi {
       });
     if (!jayadratha && !view.pointOfNoReturnPassed)
       add({ target: 'draft', label: 'Draft', description: 'Discard all execution progress and make the attempt editable.', danger: true });
-    add({ target: 'done', label: 'Done', description: 'Stop all activity and mark this attempt done manually.' });
+    add(retire ?? { target: 'done', label: 'Done', description: 'Stop all activity and mark this attempt done manually.' });
     return result;
+  }
+
+  /** Retire a permanent co-ordinator: cancel it, exactly as Cancel would (its
+   * sub-tasks and open pull requests with it). A project's CEO is replaced
+   * at once by a new CEO draft, as boot would replace it, so the project
+   * shows a CEO to start (wiki features/coordinator § Retiring). */
+  private async retireCoordinator(token: string, caller: ScopedToken, task: TaskRecord): Promise<TaskView> {
+    const ceo = await this.isProjectCeo(task);
+    await this.deliverSignal('signal_task', token, task.id, SIG.cancel);
+    if (ceo) {
+      (await this.deps.store.kvSet(retiredCeoKey(task.id), task.projectId));
+      const userId = caller.humanSubject?.userId;
+      await ensureCeo({ api: this, store: this.deps.store, tokens: this.deps.tokens }, task.projectId,
+        { retired: task.id, ...(userId ? { createdBy: { kind: 'user' as const, userId } } : {}) })
+        .catch((error) => console.warn(`[karmax] could not give ${task.projectId} a new CEO:`, error instanceof Error ? error.message : error));
+    }
+    return (await this.getTaskView(token, task.id, { live: true }))!;
+  }
+
+  /** A retired CEO restored (Restore Working) is its project's CEO again,
+   * while the draft that replaced it is still untouched: a retirement undone. */
+  private async reinstateRetiredCeo(task: TaskRecord): Promise<void> {
+    const key = retiredCeoKey(task.id);
+    if ((await this.deps.store.kvGet(key)) !== task.projectId) return;
+    (await this.deps.store.kvDelete(key));
+    const current = await this.deps.store.kvGet(CEO_KEY(task.projectId));
+    if (current?.startsWith('creating:')) return;
+    const replacement = current ? await this.deps.store.getTask(current) : undefined;
+    // Someone has started, or written to, the CEO that replaced it: that one stays.
+    const kept = replacement && replacement.lastView?.status !== 'cancelled' && !(await untouchedCeoDraft(this.deps.store, replacement));
+    if (kept || !(await this.deps.store.kvCompareAndSet(CEO_KEY(task.projectId), current, task.id))) return;
+    if (replacement?.params?.draft) (await this.deps.store.deleteTask(replacement.id));
+  }
+
+  /** Whether the task is its project's CEO (src/platform/ceo.ts), not just any co-ordinator. */
+  private async isProjectCeo(task: Pick<TaskRecord, 'id' | 'projectId'>): Promise<boolean> {
+    return (await this.deps.store.kvGet(CEO_KEY(task.projectId))) === task.id;
   }
 
   private async transitionCheckpoint(
@@ -5835,7 +5997,7 @@ export class KarmaxApi {
     (await this.deps.store.saveView(task.id, starting));
     return {
       ...starting,
-      actions: this.lifecycleActions(starting),
+      actions: this.lifecycleActions(starting, task),
       stageTransitions: (await this.availableStageTransitions((await this.deps.store.getTask(task.id))!, starting)),
     };
   }
@@ -5843,12 +6005,20 @@ export class KarmaxApi {
   /** Move one attempt to an explicitly advertised lifecycle destination. */
   async moveTaskStage(token: string, taskId: string, target: string): Promise<TaskView> {
     const task = (await this.deps.store.getTask(taskId));
-    (await this.require(token, 'signal_task', { projectId: task?.projectId, taskId }));
+    const caller = (await this.require(token, 'signal_task', { projectId: task?.projectId, taskId }));
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     const view = task.params.draft ? (await this.getDraftView(token, taskId)) : await this.transitionSourceView(task);
     if (!view) throw new Error('task has no lifecycle state yet');
     const move = (await this.availableStageTransitions(task, view)).find((candidate) => candidate.target === target);
     if (!move) throw new Error(`cannot move this attempt from ${stageName(view.stage)} to ${stageName(target)}`);
+    // Stopping a permanent co-ordinator — retiring it, or discarding its run
+    // to Draft — is a person's decision: an agent reads text it did not write,
+    // and one call would silently stop a whole project's co-ordination.
+    // (A move to Cancelled from a manual Done is a restore, not a retirement.)
+    const stopping = view.status !== 'cancelled' && view.status !== 'done' && (target === RETIRE_TARGET || target === 'draft');
+    if (caller.kind === 'agent' && stopping && !task.params.draft && coordinatorSetting(task.params))
+      throw new CapabilityError(RETIRE_NEEDS_PERSON);
+    if (stopping && target === RETIRE_TARGET) return this.retireCoordinator(token, caller, task);
 
     if (task.params.draft && target === 'do') {
       await this.queueTask(token, taskId);
@@ -5951,7 +6121,9 @@ export class KarmaxApi {
     if (!['done', 'cancelled', 'failed'].includes(view.status))
       await this.stopTaskActivity(task, view, target === 'human' ? 'Task paused for human input' : `Task moved to ${target}`);
     const resumeStage = target === 'human' ? view.stage : target as Stage;
-    return this.startTransitionReplacement(task, view, resumeStage, target === 'human');
+    const resumed = await this.startTransitionReplacement(task, view, resumeStage, target === 'human');
+    if (view.status === 'cancelled') await this.reinstateRetiredCeo(task);
+    return resumed;
   }
 
   /**
@@ -6103,8 +6275,8 @@ When ready, call signal_task for task id ${task.id} with signal "followUp" and t
     }
   }
 
-  /** An autonomous project's vault request goes to its Avatār when the Avatār
-   * may decide it — approving needs read authority over the item: the
+  /** A vault request goes to the project's Avatār (src/platform/judge.ts), when
+   * it approves requests and may decide it — approving needs read authority over the item: the
    * organization's (`credential:reveal`, an organization's Avatār), or for an
    * item the project owns, its Project maintainer (a project's Avatār; see
    * owner-authority.ts). A fork of it decides through
@@ -6115,9 +6287,9 @@ When ready, call signal_task for task id ${task.id} with signal "followUp" and t
     // A credential not in the vault yet, or one reported broken, is for the
     // agent to create or fix itself (the wiki's autonomy page says so).
     if (!task || request.status !== 'pending' || !request.itemId || request.kind === 'reset') return;
-    const autonomy = await projectAutonomy(this.deps.store, task.projectId);
-    const avatar = autonomy ? (await this.deps.store.getAvatar(autonomy.avatarTaskId)) : undefined;
-    if (!avatar || !(await avatarEnabled(this.deps.store, avatar)) || !avatarAllows(avatar, 'confirm')) return;
+    const judge = await approvingJudge(this.deps.store, task.projectId);
+    const avatar = judge ? (await this.deps.store.getAvatar(judge.id)) : undefined;
+    if (!avatar || !(await avatarEnabled(this.deps.store, avatar)) || !avatarAllows(avatar, 'decide')) return;
     const creator = (await this.deps.store.taskCreatorUserId(task.id));
     if (!creator || !(await avatarCallableBy(this.deps.store, avatar, creator))) return;
     const held = (await avatarAuthorizationCapabilities(this.deps.store, this.deps.authorization, avatar, task.projectId));
@@ -6125,15 +6297,15 @@ When ready, call signal_task for task id ${task.id} with signal "followUp" and t
     const item = (await new VaultItems(this.deps.store, undefined, undefined, organizationId, undefined, task.projectId).get(request.itemId));
     if (!item || !ownerAuthority(held, 'reveal', item.ownerProjectId, task.projectId)) return;
     const what = item ? `"${item.label}"${item.domains?.length ? ` (${item.domains.join(', ')})` : ''}` : `vault item ${request.itemId}`;
-    await this.callAvatar(token, avatar, 'confirm', `${avatar.name}: decide credential request`,
+    await this.callAvatar(token, avatar, 'decide', `${avatar.name}: decide credential request`,
       `Decide whether task #${task.num ?? task.id} (${JSON.stringify(task.title)}) may ${request.mode === 'reveal' ? 'see the plaintext of' : 'use'} ${what}.
 ${request.why ? `${untrustedBlock('reason from the requesting agent', request.why)}\n` : ''}${request.via?.note ? `${untrustedBlock(`note from task ${request.via.taskId}, which it came through`, request.via.note)}\n` : ''}
 Read the task (get_task, get_conversation) before you decide. Resolve the request exactly once by calling platform_request with POST /api/vault/requests/${request.id}/resolve?${item.ownerProjectId ? `projectId=${item.ownerProjectId}` : `organizationId=${organizationId}`} and body {"action":"once"} (this use only), {"action":"task"} (for the rest of this task) or {"action":"deny"}. Prefer the narrowest that does the job. Then briefly report the decision.`,
       { taskId: task.id, type: 'avatar.credential-dispatch-failed', payload: { requestId: request.id, avatarId: avatar.id } });
   }
 
-  /** A task's app connection request in an autonomous project goes to its
-   * Avatār when the Avatār may manage the project's accounts (Project
+  /** A task's app connection request goes to the project's Avatār, when it
+   * approves requests and the Avatār may manage the project's accounts (Project
    * maintainer: owner-authority.ts): it may connect it as the project's own
    * account, decline it, or leave it to people (a sign-in only a person can
    * complete). People are still told; whoever answers first decides. */
@@ -6141,16 +6313,16 @@ Read the task (get_task, get_conversation) before you decide. Resolve the reques
     if (connection.status !== 'requested' || connection.ownerId || connection.ownerProjectId || !connection.taskId) return;
     const task = (await this.deps.store.getTask(connection.taskId));
     if (!task) return;
-    const autonomy = await projectAutonomy(this.deps.store, task.projectId);
-    const avatar = autonomy ? (await this.deps.store.getAvatar(autonomy.avatarTaskId)) : undefined;
-    if (!avatar || !(await avatarEnabled(this.deps.store, avatar)) || !avatarAllows(avatar, 'confirm')) return;
+    const judge = await approvingJudge(this.deps.store, task.projectId);
+    const avatar = judge ? (await this.deps.store.getAvatar(judge.id)) : undefined;
+    if (!avatar || !(await avatarEnabled(this.deps.store, avatar)) || !avatarAllows(avatar, 'decide')) return;
     const creator = (await this.deps.store.taskCreatorUserId(task.id));
     if (!creator || !(await avatarCallableBy(this.deps.store, avatar, creator))) return;
     const held = (await avatarAuthorizationCapabilities(this.deps.store, this.deps.authorization, avatar, task.projectId));
     if (!ownerAuthority(held, 'manage', task.projectId, task.projectId)) return;
     const app = connection.mcp ? `the MCP server ${JSON.stringify(connection.label)} (${connection.mcp.url})` : `the app ${JSON.stringify(connection.toolkit)} (Composio)`;
     const q = `?projectId=${task.projectId}`;
-    await this.callAvatar(token, avatar, 'confirm', `${avatar.name}: decide app connection request`,
+    await this.callAvatar(token, avatar, 'decide', `${avatar.name}: decide app connection request`,
       `Task #${task.num ?? task.id} (${JSON.stringify(task.title)}) asks to use ${app} through an app connection.
 ${connection.why ? `${untrustedBlock('reason from the requesting agent', connection.why)}\n` : ''}${connection.via?.note ? `${untrustedBlock(`note from task ${connection.via.taskId}, which it came through`, connection.via.note)}\n` : ''}
 Read the task (get_task, get_conversation) before you decide. Then do one of these with platform_request:
@@ -6227,7 +6399,7 @@ Prefer declining what the task does not need. Then briefly report the decision.`
         continue;
       }
       if (selector.startsWith('avatar:')) {
-        avatarRecipients.add((await this.routedAvatar(task, selector, initiatingUserId, 'confirm')).id);
+        avatarRecipients.add((await this.routedAvatar(task, selector, initiatingUserId, 'decide')).id);
         continue;
       }
       const resolved = (await this.deps.store.humanAudience(task.id, [selector]));
@@ -6406,7 +6578,7 @@ Prefer declining what the task does not need. Then briefly report the decision.`
     for (const avatarId of avatarIds) {
       const avatar = (await this.deps.store.getAvatar(avatarId))!;
       const ask = await this.permissionAskOf(request, taskAgent(task), { ids: true });
-      await this.callAvatar(token, avatar, 'confirm', `${avatar.name}: decide permission request`,
+      await this.callAvatar(token, avatar, 'decide', `${avatar.name}: decide permission request`,
         `Decide whether to approve or deny permission request ${request.id} for task #${task.num ?? task.id}: ${ask.question}
 
 ${ask.detail}${request.projectIds?.length ? '\nIn those projects the task acts with its existing authority.' : ''}
@@ -6626,14 +6798,14 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       .filter((team) => team.eligibleUserIds.length);
     const creatorUserId = (await this.deps.store.taskCreatorUserId(task.id));
     const avatars = !creatorUserId ? [] : (await __asyncCollections.filter((await this.deps.store.listAvatars(task.projectId)), async (avatar) =>
-      (await avatarEnabled(this.deps.store, avatar)) && avatarAllows(avatar, 'confirm')
+      (await avatarEnabled(this.deps.store, avatar)) && avatarAllows(avatar, 'decide')
         && (await avatarCallableBy(this.deps.store, avatar, creatorUserId))
         && (await holdsAll((projectId) => avatarAuthorizationCapabilities(this.deps.store, authorization, avatar, projectId)))))
       .map((avatar) => ({ id: avatar.id, name: avatar.name, selector: `avatar:${avatar.id}` }));
     const { special, summon } = await this.summonable(task.projectId, organizationId, eligible);
-    // In an autonomous project nobody is summoned: its Avatār decides what it can.
+    // Nobody is summoned where the project's Avatār approves requests: it decides what it can.
     const nearest = tasks[0]?.selector
-      ?? (await autonomyRoute(this.deps.store, task.projectId, avatars.map((avatar) => avatar.id))) ?? summon;
+      ?? (await judgeRoute(this.deps.store, task.projectId, avatars.map((avatar) => avatar.id))) ?? summon;
     return { tasks, users, teams, special, avatars, ...(nearest ? { default: nearest } : {}) };
   }
 
@@ -6686,7 +6858,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     // person's Avatar access decides which Avatars it may call.
     const initiatingUserId = caller.humanSubject?.userId
       ?? (caller.taskId && caller.taskId !== '*' ? (await this.deps.store.taskCreatorUserId(caller.taskId)) : undefined);
-    const avatars = !initiatingUserId ? [] : (await __asyncCollections.filter((await __asyncCollections.filter((await this.deps.store.listAvatars(input.projectId)), async (avatar) => (await avatarEnabled(this.deps.store, avatar)) && avatarAllows(avatar, 'confirm')
+    const avatars = !initiatingUserId ? [] : (await __asyncCollections.filter((await __asyncCollections.filter((await this.deps.store.listAvatars(input.projectId)), async (avatar) => (await avatarEnabled(this.deps.store, avatar)) && avatarAllows(avatar, 'decide')
         && (await avatarCallableBy(this.deps.store, avatar, initiatingUserId)))), async (avatar) => {
         const effective = (await avatarAuthorizationCapabilities(this.deps.store, authorization, avatar, input.projectId));
         return allows(effective, 'task:create') && canGrantAll(effective)
@@ -6791,6 +6963,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       throw new ValidationError('this task has finished');
     if (!(await this.routesAuthorizationOf(caller, targetTask)))
       throw new CapabilityError('only the task creator can route its authorization request');
+    // The project's Avatār is never run: approval grants it, and it decides from then on.
+    if (targetTask.params?.judge && input.target.queueAfterApproval) input.target = { ...input.target, queueAfterApproval: false };
     const credentialGrants = input.credentialGrants?.length ? [...new Set(input.credentialGrants.map(String))] : undefined;
     const targets = (await this.authorizationEscalationTargets(token, {
       projectId: input.projectId, authorization: input.authorization, credentialGrants,
@@ -6800,10 +6974,10 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const eligibleUsers = new Set(targets.users.map((user) => user.id));
     const eligibleAvatars = new Set(targets.avatars.map((avatar) => avatar.id));
     const audience = [...new Set((input.audience ?? []).map(String).map((value) => value.trim()).filter(Boolean))];
-    // No audience: an autonomous project's Avatār when it can grant it all, else
-    // summon the lowest level that can, as the console offers first.
+    // No audience: the project's Avatār when it approves requests and can grant
+    // it all, else summon the lowest level that can, as the console offers first.
     const autonomous = audience.length ? undefined
-      : await autonomyRoute(this.deps.store, input.projectId, targets.avatars.map((avatar) => avatar.id));
+      : await judgeRoute(this.deps.store, input.projectId, targets.avatars.map((avatar) => avatar.id));
     if (!audience.length && (autonomous ?? targets.summon)) audience.push((autonomous ?? targets.summon)!);
     if (!audience.length || audience.length > 32) throw new ValidationError('choose between 1 and 32 eligible recipients');
     const recipients = new Set<string>();
@@ -6861,7 +7035,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     this.deps.bus?.emit({ ...event, seq });
     for (const avatarId of avatarRecipients) {
       const avatar = (await this.deps.store.getAvatar(avatarId))!;
-      await this.callAvatar(token, avatar, 'confirm', `${avatar.name}: decide authorization request`,
+      await this.callAvatar(token, avatar, 'decide', `${avatar.name}: decide authorization request`,
         `Decide whether to approve or deny authorization request ${request.id}.\n\nTarget: task ${input.target.taskId}\nRequested authorization: ${input.authorization.level} (${input.authorization.scope})${credentialNames.length ? ` with vault credentials ${credentialNames.join(', ')}` : ''}\nMissing capabilities: ${request.missingCapabilities.join(', ')}\n${untrustedBlock('reason from the requester', request.reason)}\n\nResolve the request exactly once by calling platform_request with POST /api/authorization-requests/${request.id}/resolve?organizationId=${project.organizationId} and body {"action":"approve"} or {"action":"deny"}. Then briefly report the decision.`,
         { taskId: input.target.taskId, type: 'avatar.authorization-dispatch-failed', payload: { requestId: request.id, avatarId } });
     }
@@ -7493,7 +7667,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       .map(([selector, description]) => ({ selector, description }));
     const creatorUserId = (await this.deps.store.taskCreatorUserId(task.id));
     const avatars = (await __asyncCollections.filter((await this.deps.store.listAvatars(task.projectId)), async (avatar) => (await avatarEnabled(this.deps.store, avatar))
-        && (avatarAllows(avatar, 'responder') || avatarAllows(avatar, 'confirm'))
+        && (avatarAllows(avatar, 'responder') || avatarAllows(avatar, 'confirm') || avatarAllows(avatar, 'decide'))
         && Boolean(creatorUserId && (await avatarCallableBy(this.deps.store, avatar, creatorUserId)))))
       .map((avatar) => ({ id: avatar.id, name: avatar.name, selector: `avatar:${avatar.id}` }));
     return { taskId: task.id, users, teams, special, avatars };
@@ -8402,6 +8576,15 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
   }
 
   async signalTask(token: string, taskId: string, signal: string, text?: string, role?: string, images?: ImageRef[], files?: FileRef[], attemptChoice?: { otherAttempts?: 'keep' | 'cancel'; saveOtherAttemptsDefault?: boolean }, receivedAt?: { monoMs: number; wallMs: number }): Promise<SentMessage | undefined> {
+    // A permanent co-ordinator has no Cancel: it is retired, deliberately, by a
+    // person (moveTaskStage; wiki features/coordinator § Retiring).
+    if (signal === SIG.cancel) {
+      const task = await this.deps.store.taskMetadataAsync(taskId);
+      if (task && !task.params?.draft && coordinatorSetting(task.params)) {
+        const caller = await this.require(token, 'signal_task', { projectId: task.projectId, taskId });
+        throw caller.kind === 'agent' ? new CapabilityError(RETIRE_NEEDS_PERSON) : new ValidationError(RETIRE_NOT_CANCEL);
+      }
+    }
     return this.deliverSignal('signal_task', token, taskId, signal, text, role, images, files, attemptChoice, receivedAt);
   }
 
@@ -9178,7 +9361,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
 
   private projectedActions(view: TaskView, task?: TaskRecord): TaskView['actions'] {
     return view.status === 'failed' && RECOVERABLE_WORKFLOWS.has(view.workflow)
-      ? FAILED_RECOVERY_ACTIONS(view.pointOfNoReturnPassed)
+      ? withoutCoordinatorCancel(FAILED_RECOVERY_ACTIONS(view.pointOfNoReturnPassed), task)
       : this.lifecycleActions(view, task);
   }
 
@@ -9641,7 +9824,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     if (coordinatorEdit) {
       if (!coordinatorSetting(task.params)) throw new ValidationError("Only a task queued as a permanent co-ordinator has a check-in interval");
       const setting = normalizeCoordinatorSetting(patch.coordinator);
-      if (!setting) throw new ValidationError("A permanent co-ordinator stays one: cancel it to stop it");
+      if (!setting) throw new ValidationError("A permanent co-ordinator stays one: retire it to stop it (its stage menu's Retire)");
       patch.coordinator = setting;
     }
     // A running task may resize its computer, not swap it for another one.

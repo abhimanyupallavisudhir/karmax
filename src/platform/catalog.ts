@@ -207,7 +207,7 @@ export const PLATFORM_API_CATALOG = {
     'GET /api/tasks/:taskId/address (its readable console address: {id, projectId, num?, attempt?, path}; attempt is set when it is not its task\'s principal attempt)',
     'GET|POST /api/tasks/:taskId/attempts (mutually-exclusive alternates)',
     'PATCH /api/tasks/:taskId/workflow (retarget an unstarted task)',
-    'POST /api/tasks/:taskId/stage (move a task to another lifecycle stage)',
+    'POST /api/tasks/:taskId/stage (move a task to another lifecycle stage, one of its view\'s stageTransitions; target cancelled retires a permanent co-ordinator, which has no Cancel: a person\'s own sign-in only, never an agent)',
     'GET /api/tasks/:taskId/executions', 'GET /api/tasks/:taskId/file?path=',
     'GET /api/tasks/:taskId/transcript?role=do&before=<index>&limit=<n> (earlier messages of a transcript read by ?messages=N: {role, from, total, messages})',
     'GET|PATCH /api/tasks/:taskId/responsibility (assignee/delegate — task:assign)',

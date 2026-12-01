@@ -1,13 +1,14 @@
 import type { Store } from '../store/db.js';
 import type { TokenAuthority } from './tokens.js';
 import type { KarmaxApi } from './api.js';
-import type { AuthorizationSelection, ConfirmLayer, ResponderConfig } from '../domain/types.js';
+import type { AuthorizationSelection, TaskRecord } from '../domain/types.js';
 import { BRAND } from '../domain/brand.js';
-import { COMMON_SETTINGS_WORKFLOW } from '../domain/shared-settings.js';
+import { ALL_DUTIES, JUDGE_AVATAR, JUDGE_TEMPLATE_ID, judgeAvatarPrompt } from '../domain/judge.js';
+import { projectJudge, removeJudge, syncJudgeRoutes } from './judge.js';
 import { CEO_KEY, ceoTitle, DEFAULT_COORDINATOR_WAKE_HOURS } from '../domain/coordinator.js';
 import { ensureCeo, untouchedCeoDraft } from './ceo.js';
 import {
-  AUTONOMY_AVATAR_ROLES, AUTONOMY_DEFAULT_BUDGET, AUTONOMY_KEY, AUTONOMY_WIKI_PATH, type AutonomyBudget, autonomyAvatarPrompt, autonomyResponderInstructions, autonomyReviewerInstructions,
+  AUTONOMY_DEFAULT_BUDGET, AUTONOMY_KEY, AUTONOMY_WIKI_PATH, type AutonomyBudget, autonomyAvatarPrompt,
   autonomyWikiPage, organizationCoordinatorPrompt, type AutonomyScope, type ProjectAutonomy,
 } from '../domain/autonomous-projects.js';
 import { CapabilityError, NotFoundError } from './errors.js';
@@ -19,13 +20,14 @@ import { CapabilityError, NotFoundError } from './errors.js';
  * its authorization), the Task defaults are theirs to write, the wiki page is
  * written through the wiki API, and the co-ordinator is a draft they then run.
  *
- * - **Avatār** (draft, never run): the judge. A project's holds Project
- *   maintainer on this project and every vault credential; an organization's,
- *   Super-administrator of the organization. Every task in the project may call
- *   it, only as Responder or Reviewer; requests it can decide are routed to it
- *   (permission, authorization and vault requests: `autonomyRoute`).
- * - **Task defaults:** the Responder and a single agent Review layer fork it;
- *   a $50 budget where none is set.
+ * - **Avatār**: the Task store's (src/domain/judge.ts, `JUDGE_TEMPLATE_ID`),
+ *   with every duty — the same install a person makes from the store. A
+ *   project's holds Project maintainer on this project and every vault
+ *   credential; an organization's, Super-administrator of the organization.
+ *   Every task in the project may call it, only as Responder or Reviewer;
+ *   requests it can decide go to it, and the Responder and a single agent
+ *   Review layer fork it (src/platform/judge.ts).
+ * - **Budget:** $50 where none is set.
  * - **Wiki:** a `default` page saying there is no human — in the project's
  *   wiki, or the organization's for an organization (skipped when the
  *   organization already has one).
@@ -53,8 +55,7 @@ export async function setUpAutonomy(
     ? { level: 'superadmin', scope: 'organization' }
     : { level: 'maintainer', scope: 'projects', projectIds: [projectId] };
   const created: string[] = [];
-  const common = (await store.getSettings(projectId, COMMON_SETTINGS_WORKFLOW)) ?? {};
-  let defaultsWritten = false;
+  let installedJudge: string | undefined;
   let budgetWritten: { scopeKey: string; previous: Record<string, unknown> } | undefined;
   const defaultBudget = async (...args: Parameters<typeof writeDefaultBudget>) => {
     const written = await writeDefaultBudget(...args);
@@ -62,17 +63,26 @@ export async function setUpAutonomy(
     return written?.budget;
   };
   try {
-    // The judge: everyone's tasks in the project may call it, but only to
-    // answer and to review — never as an agent someone directs.
-    const avatar = await api.createTask(token, {
-      projectId, draft: true, title: scope === 'organization' ? 'Organization Avatār' : 'Project Avatār',
-      prompt: autonomyAvatarPrompt(scope), authorization, credentialGrants: ['use-credential:*'],
-      params: { avatar: { callableBy: ['@project'], roles: [...AUTONOMY_AVATAR_ROLES] } },
-    });
-    created.push(avatar.id);
-    const fork = { resumeFrom: { taskId: avatar.id, role: 'do' } };
+    // The judge is the Task store's Avatār, with every duty: it approves
+    // requests, and the project's Responder and Reviewer fork it
+    // (src/platform/judge.ts). One the project already took from the store is
+    // the one: given all of this authority (by the caller, as any grant) and
+    // every duty, and the autonomous words while its own are untouched.
+    const existing = await projectJudge(store, projectId);
+    let avatar: TaskRecord;
+    if (existing) {
+      avatar = existing.task;
+      const untouched = String(avatar.params.prompt ?? '') === judgeAvatarPrompt(existing.scope);
+      await api.updateArmedParams(token, avatar.id, { judge: ALL_DUTIES, ...(untouched ? { prompt: autonomyAvatarPrompt(scope) } : {}) }, { keepArmed: false });
+      await api.setTaskAuthorization(token, avatar.id, authorization, ['use-credential:*']);
+    } else {
+      avatar = await api.runStoreTask(token, projectId, JUDGE_TEMPLATE_ID, {
+        title: scope === 'organization' ? 'Organization Avatār' : 'Project Avatār', authorization, credentialGrants: ['use-credential:*'],
+        params: { prompt: autonomyAvatarPrompt(scope), avatar: JUDGE_AVATAR, judge: ALL_DUTIES },
+      });
+      installedJudge = avatar.id;
+    }
     const budgeted = await defaultBudget(store, tokens, token, projectId, organizationId, scope);
-
 
     // The co-ordinator is the project's CEO. One nobody has touched yet is
     // replaced by one holding the same authority as the Avatār, with its budget
@@ -94,14 +104,11 @@ export async function setUpAutonomy(
 
     const wikiPage = await writeAutonomyPage(api, token, scope, scope === 'organization' ? organizationId : projectId, organizationId);
 
-    // Task defaults: nobody is asked. Other shared defaults stay as they were.
-    const responder: ResponderConfig = { kind: 'agent', ...fork, prompt: autonomyResponderInstructions(scope) };
-    const reviewer: ConfirmLayer = { kind: 'agent', ...fork, prompt: autonomyReviewerInstructions(scope) };
-    await store.setSettings(projectId, COMMON_SETTINGS_WORKFLOW, { ...common, responder, confirm: { layers: [reviewer] } });
-    defaultsWritten = true;
     const record: ProjectAutonomy = { scope, avatarTaskId: avatar.id, coordinatorTaskId: coordinatorId, wikiPage,
       ...(budgeted ? { budget: budgeted } : {}), at: Date.now() };
     await store.kvSet(AUTONOMY_KEY(projectId), JSON.stringify(record));
+    // Its Responder and Reviewer now say there is no human.
+    await syncJudgeRoutes(store, projectId);
     if (replaced) {
       await store.kvSet(CEO_KEY(projectId), coordinatorId);
       await store.deleteTask(replaced).catch(() => undefined);
@@ -109,9 +116,12 @@ export async function setUpAutonomy(
     return record;
   } catch (error) {
     if (budgetWritten) await store.setSettings(budgetWritten.scopeKey, 'payments', budgetWritten.previous).catch(() => undefined);
-    // Nothing half made is left behind: the drafts go and the Task defaults are
-    // as they were, so a retry starts clean.
-    if (defaultsWritten) await store.setSettings(projectId, COMMON_SETTINGS_WORKFLOW, common).catch(() => undefined);
+    // Nothing half made is left behind: the Avatār it installed goes, its
+    // routes back as they were, and so do the drafts, so a retry starts clean.
+    if (installedJudge) {
+      await removeJudge(store, projectId, installedJudge).catch(() => undefined);
+      created.push(installedJudge);
+    }
     for (const id of created.reverse()) await store.deleteTask(id).catch(() => undefined);
     throw error;
   }
@@ -133,13 +143,6 @@ async function writeDefaultBudget(store: Store, tokens: TokenAuthority, token: s
   const budget: AutonomyBudget = { scope: scope === 'organization' ? 'organization' : 'project', ...AUTONOMY_DEFAULT_BUDGET };
   await store.setSettings(scopeKey, 'payments', { ...previous, budget: budget.amount, currency: budget.currency });
   return { budget, undo: { scopeKey, previous } };
-}
-
-/** The autonomous project's Avatār, as a request route (`avatar:<id>`), when it
- * is among those that may decide it. */
-export async function autonomyRoute(store: Store, projectId: string, eligibleAvatarIds: string[]): Promise<string | undefined> {
-  const autonomy = await projectAutonomy(store, projectId);
-  return autonomy && eligibleAvatarIds.includes(autonomy.avatarTaskId) ? `avatar:${autonomy.avatarTaskId}` : undefined;
 }
 
 /** The `default` page, unless one at its path is already delivered to this

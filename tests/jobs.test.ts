@@ -8,6 +8,7 @@ import type { World } from '../src/world/types.js';
 import { git, gitOrThrow, ensureIdentity } from '../src/world/git.js';
 import { startJob, jobStatuses, stopJobs, startJobWaiter, listJobs, describeJobs, isJobId, WORLD_TICKS_MS } from '../src/world/jobs.js';
 import { platformToolHandlers, TOOL_SCHEMAS, SDK_CONTROL_TOOL_NAMES } from '../src/agent/tools.js';
+import { REPLY_ONCE } from '../src/agent/turn-answer.js';
 import type { AgentWait } from '../src/domain/types.js';
 
 const until = async (check: () => Promise<boolean>, ms = 10_000) => {
@@ -258,11 +259,12 @@ exec /bin/cat "$@"
       expect(ctx.waits).toEqual([]);
 
       // indike.org#2: "End your turn now" alone made agents drop a question they were just asked.
-      expect(await t.pause!({ minutes: 10 })).toBe('Pausing for 10 min. End your turn now, answering in your final response anything you were just asked; you will be resumed then, or sooner if a message arrives. Your final response alerts nobody: if it asks something, call pause again with needs_input: true (a question in prose alone is never answered); if someone must act on it, notify them.');
+      // #1134: and the reply written just before the pause is not to be restated after it.
+      expect(await t.pause!({ minutes: 10 })).toBe(`Pausing for 10 min. End your turn now; you will be resumed then, or sooner if a message arrives. ${REPLY_ONCE} It answers anything you were just asked, and alerts nobody: if it asks something, call pause again with needs_input: true (a question in prose alone is never answered); if someone must act on it, notify them.`);
       const running = await startJob(world, { command: 'sleep 30' });
       const waiting = await t.pause!({ minutes: 90, jobs: [running.id, done.id] });
       expect(waiting).toContain(`Waiting for ${running.id} (at most 90 min)`);
-      expect(waiting).toContain('End your turn now, answering in your final response anything you were just asked;');
+      expect(waiting).toContain('It answers anything you were just asked');
       // A plain pause lets a cloud world be suspended, which would freeze the job.
       expect(await t.pause!({ minutes: 10 })).toBe(`error: ${running.id} is still running. Pass it in jobs: a pause without it lets the world be suspended, which freezes it. You are still resumed after minutes at the latest.`);
       expect(ctx.waits).toEqual([{ minutes: 10 }, { minutes: 90, jobs: [running.id] }]);
@@ -351,11 +353,12 @@ exec /bin/cat "$@"
         message: 'Which region should the bucket live in?', urgency: 'high' });
       expect(asked).toContain('Asking user:ana, @team:ops');
       expect(asked).toContain('after 120 min to carry on without it');
-      // With no question, the final response is the question.
-      expect(await t.pause!({ minutes: 30, needs_input: true })).toContain('with the question as your final response');
+      // With no question, the reply is the question.
+      expect(await t.pause!({ minutes: 30, needs_input: true })).toContain('End your turn now: your reply is the question;');
       // Without minutes, an ask waits until it is answered (#1119); anything else still needs them.
       const untimed = await t.pause!({ needs_input: true, message: 'Which region?' });
       expect(untimed).toContain('you will be resumed with their answer.');
+      expect(untimed).toContain(REPLY_ONCE);
       expect(untimed).not.toContain('carry on without it');
       expect(await t.pause!({ needs_input: false })).toMatch(/^error: minutes must be between 1 and 10080$/);
       expect(await t.pause!({ needs_input: true, minutes: 0 })).toMatch(/an ask without jobs may omit it/);

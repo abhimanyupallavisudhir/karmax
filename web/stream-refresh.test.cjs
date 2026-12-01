@@ -7,7 +7,7 @@ const fn = (name) => { const start = src.search(new RegExp(`^(?:async )?function
 test('RQ-1: streaming output updates only its bubble and preserves activity history', () => {
   let renders = 0, bubbles = 0;
   const ctx = vm.createContext({ noteRowAskEvent: () => {}, rowAskEpoch: 0, S: { selected: 't', tab: 'tasks', tasks: [], taskEvents: [{ type: 'agent.activity' }], activity: [], meta: {}, liveOutput: {} },
-    location: { protocol: 'http:', host: 'test' }, WebSocket: function () {}, document: { hidden: false },
+    wsHadDropped: false, wsReplaying: false, wsCursor: { seq: 0, notices: '' }, location: { protocol: 'http:', host: 'test' }, WebSocket: function () {}, document: { hidden: false },
     patchTaskListFromEvent: () => false, patchSubTaskSummaryFromEvent: () => false, updateLiveBubble: () => bubbles++, scheduleTaskPageRender: () => renders++,
     LIST_RELOAD_EVENTS: new Set(), inboxEventChanges: () => false });
   vm.runInContext([fn('connectWs'), fn('addTaskEvent'), fn('stepKey'), fn('stepTurn'), fn('isCrossProjectList'), fn('noteLiveOutput'), fn('supersedesLiveOutput')].join('\n'), ctx); ctx.connectWs();
@@ -17,7 +17,7 @@ test('RQ-1: streaming output updates only its bubble and preserves activity hist
 test('LT-5: the live bubble holds assistant text until its message completes or the attempt ends', () => {
   let bubbles = 0;
   const ctx = vm.createContext({ noteRowAskEvent: () => {}, rowAskEpoch: 0, S: { selected: 't', tab: 'tasks', tasks: [], taskEvents: [], activity: [], meta: {}, liveOutput: {} },
-    location: { protocol: 'http:', host: 'test' }, WebSocket: function () {}, document: { hidden: false },
+    wsHadDropped: false, wsReplaying: false, wsCursor: { seq: 0, notices: '' }, location: { protocol: 'http:', host: 'test' }, WebSocket: function () {}, document: { hidden: false },
     patchTaskListFromEvent: () => false, patchSubTaskSummaryFromEvent: () => false, updateLiveBubble: () => bubbles++, scheduleTaskPageRender: () => {},
     LIST_RELOAD_EVENTS: new Set(), inboxEventChanges: () => false });
   vm.runInContext([fn('connectWs'), fn('addTaskEvent'), fn('stepKey'), fn('stepTurn'), fn('isCrossProjectList'), fn('noteLiveOutput'), fn('supersedesLiveOutput')].join('\n'), ctx); ctx.connectWs();
@@ -38,7 +38,7 @@ test('LT-5: the live bubble holds assistant text until its message completes or 
 // #396 review item 12: agents streaming at the same time keep their own text.
 test('LT-5: each agent keeps its own live text; another agent\'s events never clear it', () => {
   const ctx = vm.createContext({ noteRowAskEvent: () => {}, rowAskEpoch: 0, S: { selected: 't', tab: 'tasks', tasks: [], taskEvents: [], activity: [], meta: {}, liveOutput: {} },
-    location: { protocol: 'http:', host: 'test' }, WebSocket: function () {}, document: { hidden: false },
+    wsHadDropped: false, wsReplaying: false, wsCursor: { seq: 0, notices: '' }, location: { protocol: 'http:', host: 'test' }, WebSocket: function () {}, document: { hidden: false },
     patchTaskListFromEvent: () => false, patchSubTaskSummaryFromEvent: () => false, updateLiveBubble: () => {}, scheduleTaskPageRender: () => {}, refreshTask: () => {},
     LIST_RELOAD_EVENTS: new Set(), inboxEventChanges: () => false });
   vm.runInContext([fn('connectWs'), fn('addTaskEvent'), fn('stepKey'), fn('stepTurn'), fn('isCrossProjectList'), fn('noteLiveOutput'), fn('supersedesLiveOutput')].join('\n'), ctx); ctx.connectWs();
@@ -61,7 +61,7 @@ test('RQ-1: markdown renders are cached with bounded text size and option-sensit
 test('LT-5: streamed chunks stay out of the Activity feed', () => {
   let renders = 0;
   const ctx = vm.createContext({ noteRowAskEvent: () => {}, rowAskEpoch: 0, S: { selected: null, tab: 'activity', projectId: 'p', tasks: [], taskEvents: [], activity: [], meta: {} },
-    location: { protocol: 'http:', host: 'test' }, WebSocket: function () {}, document: { hidden: false },
+    wsHadDropped: false, wsReplaying: false, wsCursor: { seq: 0, notices: '' }, location: { protocol: 'http:', host: 'test' }, WebSocket: function () {}, document: { hidden: false },
     patchTaskListFromEvent: () => false, patchSubTaskSummaryFromEvent: () => false, bgRenderMain: () => renders++, LIST_RELOAD_EVENTS: new Set(), inboxEventChanges: () => false });
   vm.runInContext([fn('connectWs'), fn('addTaskEvent'), fn('stepKey'), fn('stepTurn'), fn('isCrossProjectList'), fn('noteLiveOutput'), fn('supersedesLiveOutput'), fn('liveOnlyEvent')].join('\n'), ctx); ctx.connectWs();
   for (let i = 0; i < 50; i++) ctx.S.ws.onmessage({ data: JSON.stringify({ taskId: 't', projectId: 'p', type: 'agent.output', payload: { text: `x${i}`, source: 'assistant' } }) });

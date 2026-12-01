@@ -303,6 +303,46 @@ describe('service connections', () => {
     expect((await service.get(org, id)).projectIds).toEqual([]);
     expect((await service.get(org, id)).taskId).toBe('task_a');
   });
+  it('answers a task’s card when its owner connects the app in Settings and shares it with the project', async () => {
+    const task = (await store.createTask({ projectId: project, title: 'Mail', workflow: 'software-dev', workflowVersion: '1', params: { prompt: '' } })).id;
+    const card = (await service.request(org, 'gmail', task, 'do', 'Read mail'));
+    vi.mocked(backend.authorize).mockResolvedValueOnce({ id: 'ca_settings', url: 'https://connect.composio.dev/link/settings' });
+    const own = (await service.connect(org, 'alice', { toolkit: 'gmail' })).connection.id;
+    vi.mocked(backend.active).mockResolvedValue(true); await service.refresh(org, own);
+    const told: string[] = [];
+    const sweep = () => service.reconcile(async c => { told.push(`${c.taskId}:${c.id}:${c.status}`); return true; });
+    await sweep();
+    // Not shared with the project yet: the task cannot use it, so its card stays.
+    expect(await service.get(org, card.id)).toMatchObject({ status: 'requested' });
+    await service.share(org, own, 'alice', [project]);
+    await sweep(); await sweep();
+    // The agent is told once, of the account it can now use; the card is answered.
+    expect(told).toEqual([`${task}:${own}:active`]);
+    await expect(service.get(org, card.id)).rejects.toThrow('not found');
+    expect((await store.eventsOfType(task, 'connection.resolved')).map(e => e.payload)).toEqual([{ requestId: card.id, connectionId: own, status: 'active' }]);
+    expect(await service.execute(org, own, task, project, 'GMAIL_FETCH_EMAILS', {})).toMatchObject({ successful: true });
+  });
+  it('reopens the same card when the agent asks again after a sign-in did not finish', async () => {
+    let now = Date.now(); vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const request = (await service.request(org, 'gmail', 'task_a', 'do', 'Read mail'));
+    await service.connect(org, 'alice', { id: request.id });
+    now += 31 * 60_000; await service.reconcile(async () => true);
+    expect(await service.get(org, request.id)).toMatchObject({ status: 'expired', attempt: { endedAt: now } });
+    const again = (await service.request(org, 'gmail', 'task_a', 'do', 'Read the mail from last week'));
+    expect(again).toMatchObject({ id: request.id, status: 'requested', why: 'Read the mail from last week' });
+    // While it is open, asking again only updates its reason.
+    expect((await service.request(org, 'gmail', 'task_a', 'do', 'Newest reason'))).toMatchObject({ id: request.id, why: 'Newest reason' });
+    expect((await service.all()).filter(c => c.taskId === 'task_a')).toHaveLength(1);
+    // Asking again while open is quiet; after an Ignore, the new ask is heard again.
+    const asks = async () => (await store.eventsOfType('task_a', 'connection.requested')).length;
+    const before = await asks();
+    await service.request(org, 'gmail', 'task_a', 'do', 'Same again');
+    expect(await asks()).toBe(before);
+    await service.dismiss(org, request.id, 'user:alice');
+    const heard = await service.request(org, 'gmail', 'task_a', 'do', 'Asked after the Ignore');
+    expect(heard.dismissed).toBeUndefined();
+    expect(await asks()).toBe(before + 1);
+  });
   it('expires abandoned sign-ins and resumes the task with an honest failure state', async () => {
     const request = (await service.request(org, 'gmail', 'task_a', 'do', 'Read mail'));
     await service.connect(org, 'alice', { id: request.id });
@@ -465,6 +505,108 @@ describe('native MCP connections', () => {
       .rejects.toThrow('Installation → Sign-in apps');
   });
 
+  // admin_docs #6 (2026-11-28): Google answered every sign-in with
+  // redirect_uri_mismatch, so each attempt expired; the agent asked again three
+  // times and every ask stacked another "reconnect needed" card, which stayed
+  // after the account finally connected.
+  it('keeps one card per task and server through expiries and re-requests, and closes it once connected (admin_docs #6)', async () => {
+    let now = Date.now(); vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const server = await service.resolveMcp('com.example/gmail');
+    const redirect = 'https://tavya.example/mcp-callback';
+    const cards = async () => (await service.list(org, { taskId: 'task_a', projectId: project }))
+      .filter(c => ['requested', 'connecting', 'expired'].includes(c.status));
+    const told: string[] = [];
+    const sweep = () => service.reconcile(async c => { told.push(`${c.id}:${c.status}`); return true; });
+    const card = (await service.requestMcp(org, server, 'task_a', 'do', 'Create the Gmail filters'));
+    const attempt = async () => { await service.connect(org, 'alice', { id: card.id, redirect }); now += 31 * 60_000; await sweep(); };
+    await attempt();
+    expect(await service.get(org, card.id)).toMatchObject({ status: 'expired', attempt: { endedAt: now } });
+    // The agent asks again, by reconnect (as #6's did) or for the server: the same card, with its newest reason.
+    for (const [i, ask] of [
+      () => service.requestReconnect(org, card.id, 'task_a', project, 'do', 'Expired before first use; sign in again'),
+      () => service.requestMcp(org, server, 'task_a', 'do', 'Create the filters (GitHub → tavya label)'),
+      () => service.requestMcp(org, server, 'task_a', 'do', 'First add https://tavya.example/mcp-callback to the OAuth client'),
+    ].entries()) {
+      const again = await ask();
+      expect(again).toMatchObject({ id: card.id, status: 'requested' });
+      expect(await cards()).toEqual([expect.objectContaining({ id: card.id })]);
+      if (i < 2) await attempt();
+    }
+    expect((await service.get(org, card.id)).why).toBe('First add https://tavya.example/mcp-callback to the OAuth client');
+    // Each re-ask is announced (it asks someone again), always as the same request.
+    const asks = await store.eventsOfType('task_a', 'connection.requested');
+    expect(asks.map(e => (e.payload as any).requestId)).toEqual([card.id, card.id, card.id, card.id]);
+    const started = await service.connect(org, 'alice', { id: card.id, redirect });
+    await service.finishMcp(org, card.id, 'alice', new URL(started.url!).searchParams.get('state')!, 'code');
+    told.length = 0; await sweep(); await sweep();
+    expect(told).toEqual([`${card.id}:active`]);
+    expect(await cards()).toEqual([]);
+  });
+  it('closes a task’s other cards for the server once any of them connects, telling the agent once', async () => {
+    let now = Date.now(); vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const server = await service.resolveMcp('com.example/gmail');
+    const redirect = 'https://tavya.example/mcp-callback';
+    const first = (await service.requestMcp(org, server, 'task_a', 'do', 'Create filters'));
+    await service.connect(org, 'alice', { id: first.id, redirect }); now += 31 * 60_000;
+    await service.reconcile(async () => true);
+    // Recorded before this fix: each re-request stacked a sign-in again of the expired one.
+    const stale = (n: number, why: string) => ({ ...first, id: `conn_stale${n}`, reconnects: first.id, why, status: 'expired' as const,
+      ownerId: 'alice', createdAt: now + n, updatedAt: now + n, notifiedAt: now + n });
+    for (const n of [1, 2, 3]) await store.kvSet(`service-connection:conn_stale${n}`, JSON.stringify(stale(n, `Attempt ${n}`)));
+    now += 60_000;
+    const started = await service.connect(org, 'alice', { id: first.id, redirect });
+    await service.finishMcp(org, first.id, 'alice', new URL(started.url!).searchParams.get('state')!, 'code');
+    const told: string[] = [];
+    await service.reconcile(async c => { told.push(`${c.id}:${c.status}`); return true; });
+    await service.reconcile(async c => { told.push(`${c.id}:${c.status}`); return true; });
+    expect(told).toEqual([`${first.id}:active`]);
+    expect((await service.list(org, { taskId: 'task_a', projectId: project })).map(c => [c.id, c.status])).toEqual([[first.id, 'active']]);
+    expect((await service.get(org, first.id)).supersedes).toEqual(['conn_stale1', 'conn_stale2', 'conn_stale3']);
+    // Their asks are settled for For me and the inbox.
+    const resolved = (await store.eventsOfType('task_a', 'connection.resolved')).map(e => (e.payload as any).requestId);
+    expect(resolved).toEqual(expect.arrayContaining(['conn_stale1', 'conn_stale2', 'conn_stale3']));
+  });
+  it('folds a task’s stacked cards for one server into the newest, keeping its reason (clean-up of older records)', async () => {
+    const server = await service.resolveMcp('com.example/gmail');
+    const first = (await service.requestMcp(org, server, 'task_a', 'do', 'Create filters'));
+    const at = first.createdAt;
+    for (const n of [1, 2]) await store.kvSet(`service-connection:conn_old${n}`, JSON.stringify({ ...first, id: `conn_old${n}`, reconnects: first.id,
+      ownerId: 'alice', status: 'expired', why: `Attempt ${n}`, createdAt: at + n, updatedAt: at + n, notifiedAt: at + n }));
+    await store.kvSet('service-connection:conn_newest', JSON.stringify({ ...first, id: 'conn_newest', status: 'requested', why: 'Newest reason', createdAt: at + 3, updatedAt: at + 3 }));
+    // Another task's card, and another server's, are their own.
+    const other = (await service.requestMcp(org, server, 'task_b', 'do', 'Mail'));
+    const open = (await service.requestMcp(org, await service.resolveMcp('https://open.example/mcp'), 'task_a', 'do', 'Public data'));
+    await service.reconcile(async () => true);
+    const cards = (await service.all()).filter(c => ['requested', 'connecting', 'expired'].includes(c.status));
+    expect(cards.map(c => c.id).sort()).toEqual(['conn_newest', open.id, other.id].sort());
+    expect(await service.get(org, 'conn_newest')).toMatchObject({ why: 'Newest reason', supersedes: [first.id, 'conn_old1', 'conn_old2'] });
+  });
+  it('does not take an account already connected for a sign-in again it was asked for', async () => {
+    const server = await service.resolveMcp('com.example/gmail');
+    const redirect = 'https://tavya.example/mcp-callback';
+    const account = (await service.requestMcp(org, server, 'task_a', 'do', 'Read my mail'));
+    const started = await service.connect(org, 'alice', { id: account.id, redirect });
+    await service.finishMcp(org, account.id, 'alice', new URL(started.url!).searchParams.get('state')!, 'code');
+    const again = await service.requestReconnect(org, account.id, 'task_a', project, 'do', 'Missing the settings scope');
+    await service.reconcile(async () => true);
+    expect(await service.get(org, again.id)).toMatchObject({ status: 'requested', reconnects: account.id });
+  });
+  it('records why a sign-in came back unfinished, and the card stays to try again', async () => {
+    const request = (await service.requestMcp(org, await service.resolveMcp('com.example/gmail'), 'task_a', 'do', 'Mail'));
+    const started = await service.connect(org, 'alice', { id: request.id, redirect: 'https://tavya.example/mcp-callback' });
+    const state = new URL(started.url!).searchParams.get('state')!;
+    await expect(service.abandonMcp(org, request.id, 'alice', 'f'.repeat(64), 'access_denied')).rejects.toThrow('another session');
+    await expect(service.abandonMcp(org, request.id, 'bob', state, 'access_denied')).rejects.toThrow('owner');
+    expect(await service.abandonMcp(org, request.id, 'alice', state, 'invalid_scope', 'Some requested scopes are not allowed for this client.'))
+      .toMatchObject({ status: 'expired', attempt: { error: 'The sign-in page said: Some requested scopes are not allowed for this client.' } });
+    const told: unknown[] = []; await service.reconcile(async c => { told.push(c.attempt?.error); return true; });
+    expect(told).toEqual(['The sign-in page said: Some requested scopes are not allowed for this client.']);
+    // Trying again is a new attempt on the same card.
+    const retried = await service.connect(org, 'alice', { id: request.id, redirect: 'https://tavya.example/mcp-callback' });
+    expect(retried.connection).toMatchObject({ id: request.id, status: 'connecting' });
+    await service.abandonMcp(org, request.id, 'alice', new URL(retried.url!).searchParams.get('state')!, 'access_denied');
+    expect((await service.get(org, request.id)).attempt?.error).toBe('Access was declined on the sign-in page.');
+  });
   it('connects servers without authentication immediately and expires abandoned sign-ins', async () => {
     vi.mocked(network.publicStreamFetch).mockResolvedValueOnce(new Response('{}', { status: 200 }));
     const open = (await service.requestMcp(org, await service.resolveMcp('https://open.example/mcp'), 'task_a', 'do', 'Public data'));

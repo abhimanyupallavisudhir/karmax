@@ -1,4 +1,5 @@
 import { createTaskWorld } from './world-setup.js';
+import { routeAgentSpec } from './route-agent.js';
 import { publishTaskView } from './view-publication.js';
 import { conversationPublisher } from '../domain/view-publication.js';
 import {
@@ -233,7 +234,8 @@ async function justDoImpl(
       // The layer's own agent spec drives this turn (each agent layer can run a
       // different reviewer); a spec-less layer falls back to the confirm profile.
       const { kind: _kind, prompt: _prompt, ...layerSpec } = layer;
-      const task = layerSpec.provider ? { ...input, agents: { ...(input.agents ?? {}), confirm: { ...layerSpec, provider: layerSpec.provider } } } : input;
+      const confirmSpec = routeAgentSpec(layerSpec);
+      const task = confirmSpec ? { ...input, agents: { ...(input.agents ?? {}), confirm: confirmSpec } } : input;
       // A fresh turn each Review so the reviewer judges the current work (up-to-date
       // system prompt); a mid-turn retry still resumes via runAgentTurn heartbeat details.
       const invoke = (lease?: {
