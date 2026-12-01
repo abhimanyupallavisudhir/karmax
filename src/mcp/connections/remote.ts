@@ -17,16 +17,9 @@ export async function openRemoteMcp(transport: RemoteMcpTransport, headers: Reco
     jsonSchemaValidator: { getValidator<T>() { return (data: unknown): import('@modelcontextprotocol/sdk/validation/types.js').JsonSchemaValidatorResult<T> => ({ valid: true, data: data as T, errorMessage: undefined }); } },
   });
   const endpoint = new URL(transport.url);
-  const fetcher: typeof fetch = async (input, init) => {
-    const request = new Request(input, init);
-    if (new URL(request.url).origin !== endpoint.origin) throw new Error('MCP endpoint changed origin');
-    const merged = new Headers(request.headers);
-    for (const [name, value] of Object.entries(headers)) merged.set(name, value);
-    const response = await publicStreamFetch(new Request(request, { headers: merged }));
-    // What the server said about its refusal (RFC 6750): a missing scope is the owner's to grant by signing in again.
-    if (response.status === 401 || response.status === 403) challenges.set(client, { status: response.status, ...bearerChallenge(response.headers.get('www-authenticate')) });
-    return response;
-  };
+  const remote = remoteFetch(transport, headers);
+  challenges.set(client, remote.challenge);
+  const fetcher = remote.fetch;
   const connection = transport.type === 'sse'
     ? new SSEClientTransport(endpoint, { fetch: fetcher, eventSourceInit: { fetch: fetcher } } as any)
     : new StreamableHTTPClientTransport(endpoint, { fetch: fetcher });
@@ -36,9 +29,30 @@ export async function openRemoteMcp(transport: RemoteMcpTransport, headers: Reco
 }
 
 export interface AuthChallenge { status: number; error?: string; scope?: string }
-const challenges = new WeakMap<Client, AuthChallenge>();
+const challenges = new WeakMap<Client, () => AuthChallenge | undefined>();
 /** The last 401/403 a session's server answered, with its `WWW-Authenticate` error and scope. */
-export const authChallenge = (client: Client): AuthChallenge | undefined => challenges.get(client);
+export const authChallenge = (client: Client): AuthChallenge | undefined => challenges.get(client)?.();
+
+/**
+ * Requests to one remote server from the shared gateway: never to another
+ * origin, through the public-network guard, with the connection's headers;
+ * it remembers what the server said about a refusal (RFC 6750): a missing
+ * scope is the owner's to grant by signing in again.
+ */
+export function remoteFetch(transport: RemoteMcpTransport, headers: Record<string, string>): { fetch: typeof fetch; challenge: () => AuthChallenge | undefined } {
+  const endpoint = new URL(transport.url);
+  let last: AuthChallenge | undefined;
+  const fetcher: typeof fetch = async (input, init) => {
+    const request = new Request(input, init);
+    if (new URL(request.url).origin !== endpoint.origin) throw new Error('MCP endpoint changed origin');
+    const merged = new Headers(request.headers);
+    for (const [name, value] of Object.entries(headers)) merged.set(name, value);
+    const response = await publicStreamFetch(new Request(request, { headers: merged }));
+    if (response.status === 401 || response.status === 403) last = { status: response.status, ...bearerChallenge(response.headers.get('www-authenticate')) };
+    return response;
+  };
+  return { fetch: fetcher, challenge: () => last };
+}
 /** `Bearer error="insufficient_scope", scope="a b"` → its error and scope (bounded, quoted or token values). */
 export function bearerChallenge(header: string | null): { error?: string; scope?: string } {
   if (!header || !/^\s*Bearer\b/i.test(header)) return {};

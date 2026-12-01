@@ -13,6 +13,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { publicStreamFetch } from './http.js';
 import { ELICITATION_CAPABILITY, ElicitingCalls, type AskResult } from './elicit-call.js';
+import { speaksStateless } from './stateless.js';
 
 /** Progress for the harness's call, when it asked for progress (its token). */
 function progressTo(token: string | number | undefined, extra: { sendNotification: (n: any) => Promise<void> }) {
@@ -107,8 +108,13 @@ client.setNotificationHandler(ResourceListChangedNotificationSchema, () => serve
 client.setNotificationHandler(PromptListChangedNotificationSchema, () => server.sendPromptListChanged());
 if (caps?.tools) server.setRequestHandler(ListToolsRequestSchema, (r) => bounded(() => client.listTools(r.params)));
 // The harness's cancellation reaches the server (notifications/cancelled), and progress extends the call.
+// A server that speaks 2026-07-28 asks its questions as results of the call (stateless.ts), not in this session.
+const stateless = asks && config.transport.type === 'http'
+  && await speaksStateless({ fetch: authenticatedFetch, url: config.transport.url, capabilities: { ...ELICITATION_CAPABILITY } });
 if (caps?.tools) server.setRequestHandler(CallToolRequestSchema, (r, extra) => bounded(() => asks
-  ? asks.call(client, r.params, { signal: extra.signal, onProgress: progressTo(r.params._meta?.progressToken, extra) })
+  ? stateless
+    ? asks.callStateless({ fetch: authenticatedFetch, url: config.transport.url }, r.params, { signal: extra.signal, onProgress: progressTo(r.params._meta?.progressToken, extra) })
+    : asks.call(client, r.params, { signal: extra.signal, onProgress: progressTo(r.params._meta?.progressToken, extra) })
   : client.callTool(r.params, undefined, { signal: extra.signal, timeout: 60_000, resetTimeoutOnProgress: true, maxTotalTimeout: 180_000, onprogress: () => {} })));
 if (caps?.resources) server.setRequestHandler(ListResourcesRequestSchema, (r) => bounded(() => client.listResources(r.params)));
 if (caps?.resources) server.setRequestHandler(ReadResourceRequestSchema, (r) => bounded(() => client.readResource(r.params)));

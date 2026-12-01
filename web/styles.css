@@ -5443,5 +5443,7 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 .field-reset[data-role-shadowed] { display: none !important; }
 .profile-password-everywhere { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-13); cursor: pointer; }
 /* An app's question (MCP elicitation): its message, then its form or its page. */
-.approval-request.elicitation .elicit-message { white-space: pre-wrap; overflow-wrap: anywhere; margin: 2px 0 8px; }
+.approval-request.elicitation .elicit-message { overflow-wrap: anywhere; margin: 2px 0 8px; font-weight: 400; }
+.approval-request.elicitation .elicit-message > :first-child { margin-top: 0; }
+.approval-request.elicitation .elicit-message > :last-child { margin-bottom: 0; }
 .approval-request.elicitation .ask-form { margin-top: 4px; }

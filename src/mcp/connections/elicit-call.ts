@@ -15,6 +15,8 @@
  */
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { ElicitRequestSchema, ElicitationCompleteNotificationSchema, UrlElicitationRequiredError } from '@modelcontextprotocol/sdk/types.js';
+import type { ElicitResult } from '@modelcontextprotocol/sdk/types.js';
+import { statelessRequest } from './stateless.js';
 
 /** What the person said, for the server; or "not done yet", for the agent. */
 export type AskResult = { answer: { action: 'accept' | 'decline' | 'cancel'; content?: Record<string, unknown> } } | { waiting: { id: string; text: string } };
@@ -63,7 +65,7 @@ export class ElicitingCalls {
       for (const c of calls) c.asking.add(pending);
       try {
         const outcome = await pending.done;
-        if ('answer' in outcome) return outcome.answer as any;
+        if ('answer' in outcome) return outcome.answer as ElicitResult;
         // Nobody answered in time: the call stops here, and says why.
         for (const c of call ? [call] : calls) { c.waiting = outcome.waiting; c.controller.abort(); }
         return { action: 'cancel' };
@@ -109,6 +111,47 @@ export class ElicitingCalls {
     } finally {
       clock.stop();
       this.active.delete(id);
+      options.signal?.removeEventListener('abort', relay);
+    }
+  }
+
+  /**
+   * The same call in 2026-07-28 form (stateless.ts): the server's questions
+   * come as `input_required` results; each is asked like any other, then the
+   * call is made again with the answers and the server's `requestState`. A
+   * server may ask again (another round), up to a few times.
+   */
+  async callStateless(http: { fetch: typeof fetch; url: string }, params: { name: string; arguments?: Record<string, unknown> },
+    options: { workMs?: number; maxWorkMs?: number; signal?: AbortSignal; onProgress?: (message?: string) => void } = {}) {
+    const controller = new AbortController();
+    const clock = new WorkClock(options.workMs ?? 60_000, options.maxWorkMs ?? 180_000, () => controller.abort(new Error('The MCP server did not answer in time')));
+    const relay = () => controller.abort(options.signal?.reason);
+    options.signal?.addEventListener('abort', relay, { once: true });
+    const binding = { tool: params.name, args: params.arguments ?? {} };
+    let retry: Record<string, unknown> = {};
+    try {
+      for (let round = 0; round < 5; round++) {
+        const result = await statelessRequest('tools/call', { name: params.name, arguments: params.arguments ?? {}, ...retry },
+          { ...http, capabilities: { ...ELICITATION_CAPABILITY }, signal: controller.signal, onProgress: (message) => { clock.bump(); options.onProgress?.(message); } });
+        if (result.resultType !== 'input_required') { const { resultType: _complete, ...complete } = result; return complete as Awaited<ReturnType<Client['callTool']>>; }
+        const answers: Record<string, unknown> = {};
+        clock.pause();
+        const beat = setInterval(() => options.onProgress?.('Waiting for a person to answer the server'), 15_000);
+        (beat as { unref?: () => void }).unref?.();
+        try {
+          for (const [key, request] of Object.entries((result.inputRequests ?? {}) as Record<string, { method?: string; params?: unknown }>)) {
+            // Only questions to the person were declared; anything else is left unanswered.
+            if (request?.method !== 'elicitation/create') continue;
+            const outcome = await this.ask(request.params, binding, controller.signal);
+            if ('waiting' in outcome) return waitingResult(outcome.waiting);
+            answers[key] = outcome.answer;
+          }
+        } finally { clearInterval(beat); clock.resume(); }
+        retry = { inputResponses: answers, ...(result.requestState !== undefined ? { requestState: result.requestState } : {}) };
+      }
+      return { isError: true, content: [{ type: 'text' as const, text: 'Not done: the server kept asking for more after five answers.' }] };
+    } finally {
+      clock.stop();
       options.signal?.removeEventListener('abort', relay);
     }
   }

@@ -28454,7 +28454,7 @@ function elicitationRows(cards, { history = false } = {}) {
       <button type="button" class="btn sm ghost" data-elicit-act="cancel" title="Close without choosing">Cancel</button>`
       : `<span class="task-sub">Waiting on ${esc(card.waitingOn || 'its owner')}</span>`;
     const title = `<div class="approval-request-title">${esc(card.source?.label || 'An app')} asks ${policyTip(`Its server (${card.source?.server || ''}) asks during the agent's ${card.tool || 'call'}. The agent never sees your answer's secrets.`)}${card.dismissed ? ignoredChip() : ''}</div>
-      <div class="elicit-message">${esc(card.message)}</div>`;
+      <div class="elicit-message md">${KarmaxMarkdown.renderMarkdown(card.message)}</div>`;
     if (card.mode === 'url') return `<div class="approval-request elicitation" data-elicitation="${esc(card.id)}">
       <div class="approval-request-main">${title}<div class="task-sub">Opens <span class="mono">${esc(card.host || '')}</span> ${policyTip(`${siteName()} won’t see what you enter there.`)}</div></div>
       <div class="approval-request-actions">${may ? `<a class="btn sm primary" href="${esc(card.url)}" target="_blank" rel="noopener noreferrer" data-elicit-act="accept">Open</a>` : ''}${no}</div></div>`;

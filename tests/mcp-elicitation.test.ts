@@ -19,6 +19,7 @@ import { openTaskRequests, settleTaskRequests } from '../src/platform/settled-re
 import { platformRequestTimeout } from '../src/agent/platform-request.js';
 import { codexMcpFlags } from '../src/mcp/connections/runtime.js';
 import { ELICITING_URL, startElicitingServer } from './helpers/eliciting-mcp-http.js';
+import { GOOGLE_URL, startFakeGoogle } from './helpers/fake-google-mcp.js';
 // @ts-expect-error a plain .mjs fixture
 import { FILTER_SCHEMA } from './fixtures/eliciting-mcp.mjs';
 
@@ -51,7 +52,8 @@ describe('elicitation requests and answers', () => {
     expect(() => checkElicitation({ message: 'x', requestedSchema: { type: 'object', properties: { a: { type: 'object' } } } })).toThrow(ElicitationRefused);
     expect(() => checkElicitation({ mode: 'url', message: 'x', url: 'http://bank.example', elicitationId: 'e' })).toThrow('HTTPS');
     expect(() => checkElicitation({ mode: 'url', message: 'x', url: 'https://u:p@bank.example', elicitationId: 'e' })).toThrow('HTTPS');
-    expect(() => checkElicitation({ mode: 'url', message: 'x', url: 'https://bank.example' })).toThrow('elicitationId');
+    // 2026-07-28 dropped the URL mode's id.
+    expect(checkElicitation({ mode: 'url', message: 'x', url: 'https://bank.example' })).toEqual({ mode: 'url', message: 'x', url: 'https://bank.example/' });
   });
 
   it('reads a missing scope from a server refusal', () => {
@@ -208,5 +210,80 @@ describe('an app connection whose server asks the person', () => {
   it('passes the tools\' hints and result shapes to the agent', async () => {
     const [tool] = await service.tools(org, connection, task, project, 'filter');
     expect(tool).toMatchObject({ slug: 'create_filter', annotations: { destructiveHint: false }, outputParameters: { type: 'object' } });
+  });
+});
+
+describe('a server that confirms the 2026-07-28 way (Google\'s Gmail)', () => {
+  let home: string, store: Store, broker: CredentialBroker, service: ServiceConnections, elicitations: McpElicitations;
+  let org: string, project: string, google: Awaited<ReturnType<typeof startFakeGoogle>>, told: string[];
+  const task = 'task_filters';
+  const filter = { criteria: { from: 'notifications@github.com' }, action: { addLabel: 'GitHub' } };
+  const execute = () => service.execute(org, 'conn_google', task, project, 'create_filter', filter, { role: 'do' }) as Promise<any>;
+  const card = async () => {
+    for (let i = 0; i < 200; i++) {
+      const open = (await elicitations.records(task)).filter((r) => r.status === 'open' && !r.waiting);
+      if (open.length) return open.at(-1)!;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error('No card appeared');
+  };
+  beforeEach(async () => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-mrtr-'));
+    store = await Store.create(':memory:');
+    broker = new CredentialBroker(new Vault(path.join(home, 'vault')));
+    org = (await store.createOrganization({ name: 'Team', ownerUserId: 'alice' })).id;
+    project = (await store.createProject('Project', {}, org)).id;
+    google = await startFakeGoogle();
+    told = [];
+    service = new ServiceConnections(store, broker, () => { throw new Error('Composio used'); });
+    elicitations = new McpElicitations({ store, broker, pollMs: 20, waitMs: 5_000, tell: async (_task, _role, text) => { told.push(text); } });
+    await store.kvSet('service-connection:conn_google', JSON.stringify({ id: 'conn_google', organizationId: org, ownerId: 'alice', toolkit: 'mcp', label: 'Gmail',
+      projectIds: [project], status: 'active', mcp: { type: 'http', url: GOOGLE_URL, auth: 'none' }, revision: 'r1', createdAt: 1, updatedAt: 1 }));
+  });
+  afterEach(async () => { await google.close(); await store.close(); fs.rmSync(home, { recursive: true, force: true }); vi.restoreAllMocks(); });
+
+  it('fails as admin_docs #6 did when tavya cannot ask', async () => {
+    await expect(execute()).rejects.toThrow('requires user confirmation');
+  });
+
+  it('asks the owner, then retries with their choice and the server\'s state', async () => {
+    service.elicitations = elicitations;
+    const call = execute();
+    const asked = await card();
+    expect(asked.request).toMatchObject({ mode: 'form', message: expect.stringContaining('Create filter') });
+    const form = JSON.parse((await elicitations.view(asked, 'alice')).form!);
+    expect(form.fields).toEqual([expect.objectContaining({ name: 'approval_choice', type: 'choice', optional: false,
+      options: [{ value: 'ALLOW_ONCE', label: 'Allow once' }, { value: 'ALLOW_TOOL_ALWAYS', label: 'Always allow this tool' }, { value: 'DENY_ONCE', label: 'Deny' }] })]);
+    await elicitations.answer(task, asked.id, 'alice', 'accept', { approval_choice: 'ALLOW_ONCE' });
+    const result = await call;
+    expect(JSON.parse(result.content[0].text)).toEqual({ id: 'filter-1', criteria: filter.criteria });
+    expect(result).not.toHaveProperty('resultType');
+    expect(google.created).toEqual([filter]);
+    // Stateless: no session, the version and capabilities on every request; the retry echoes the state.
+    const calls = google.seen.filter((s) => s.method === 'tools/call');
+    expect(google.seen.map((s) => s.method)).not.toContain('initialize');
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.params._meta).toMatchObject({ 'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+      'io.modelcontextprotocol/clientCapabilities': { elicitation: { form: {}, url: {} } } });
+    expect(calls[1]!.params).toMatchObject({ requestState: expect.any(String), inputResponses: { approval_choice: { action: 'accept', content: { approval_choice: 'ALLOW_ONCE' } } } });
+  });
+
+  it('passes a decline on; the server does nothing', async () => {
+    service.elicitations = elicitations;
+    const call = execute();
+    await elicitations.answer(task, (await card()).id, 'alice', 'decline');
+    expect((await call).content[0].text).toContain('declined');
+    expect(google.created).toEqual([]);
+  });
+
+  it('applies an answer given after the call stopped waiting to the repeated call, with the server\'s fresh state', async () => {
+    elicitations = new McpElicitations({ store, broker, pollMs: 20, waitMs: 150, tell: async (_task, _role, text) => { told.push(text); } });
+    service.elicitations = elicitations;
+    expect((await execute()).content[0].text).toMatch(/^Not done yet/);
+    const [waiting] = await elicitations.records(task);
+    await elicitations.answer(task, waiting!.id, 'alice', 'accept', { approval_choice: 'ALLOW_ONCE' });
+    expect(told).toEqual([expect.stringContaining('Make create_filter on Gmail again now')]);
+    expect(JSON.parse((await execute()).content[0].text)).toMatchObject({ id: 'filter-1' });
+    expect(google.created).toEqual([filter]);
   });
 });

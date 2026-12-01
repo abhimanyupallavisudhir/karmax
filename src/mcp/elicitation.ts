@@ -21,7 +21,7 @@ export type ElicitContent = Record<string, ElicitValue>;
 export interface ElicitAnswer { action: ElicitAction; content?: ElicitContent }
 
 export interface FormElicitation { mode: 'form'; message: string; requestedSchema: RequestedSchema }
-export interface UrlElicitation { mode: 'url'; message: string; url: string; elicitationId: string }
+export interface UrlElicitation { mode: 'url'; message: string; url: string; elicitationId?: string }
 export type Elicitation = FormElicitation | UrlElicitation;
 
 export interface RequestedSchema { type: 'object'; properties: Record<string, PropertySchema>; required?: string[] }
@@ -75,9 +75,10 @@ export function checkElicitation(params: unknown): Elicitation {
     try { parsed = new URL(url); } catch { throw new ElicitationRefused('The elicitation URL is not a URL'); }
     if (parsed.protocol !== 'https:' || parsed.username || parsed.password || url.length > LIMITS.url)
       throw new ElicitationRefused('An elicitation may only send the person to a public HTTPS page');
-    const elicitationId = String(p.elicitationId ?? '');
-    if (!elicitationId || elicitationId.length > 200) throw new ElicitationRefused('A URL elicitation needs an elicitationId');
-    return { mode: 'url', message, url: parsed.href, elicitationId };
+    // 2025-11-25 names it (for its completion notice); 2026-07-28 dropped it (the retry says how it went).
+    const elicitationId = p.elicitationId === undefined ? undefined : String(p.elicitationId);
+    if (elicitationId !== undefined && (!elicitationId || elicitationId.length > 200)) throw new ElicitationRefused('Invalid elicitationId');
+    return { mode: 'url', message, url: parsed.href, ...(elicitationId ? { elicitationId } : {}) };
   }
   if (p.mode !== undefined && p.mode !== 'form') throw new ElicitationRefused('Unknown elicitation mode');
   const schema = p.requestedSchema as RequestedSchema | undefined;
@@ -197,7 +198,7 @@ export function elicitationContent(schema: RequestedSchema, values: Record<strin
 /** Stable JSON: object keys sorted, so equal requests hash equally. */
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
-  if (value && typeof value === 'object') return `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${canonical((value as any)[k])}`).join(',')}}`;
+  if (value && typeof value === 'object') return `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${canonical((value as Record<string, unknown>)[k])}`).join(',')}}`;
   return JSON.stringify(value ?? null);
 }
 
