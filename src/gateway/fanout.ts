@@ -39,7 +39,8 @@ interface Subscriber {
  * A subscriber picking up where an earlier one stopped (a page reconnecting;
  * wiki features/live-updates § Catching up): the events after `after` that it
  * may be offered come first, then `caughtUp(true, head)`, then live ones. When
- * more than `limit` were missed, or the cursor is not one this log can resume,
+ * more than `limit` were missed, more than MAX_RESUME_BYTES of them, or the
+ * cursor is not one this log can resume,
  * none are replayed: `caughtUp(false, head)` comes first and the page reads
  * again what it shows. `head` is the last event before the live stream.
  */
@@ -48,6 +49,11 @@ export interface FanoutResume { after: number; limit: number; caughtUp: (replaye
 export type FanoutSubscription = (() => void) & { audience(organizations: FanoutAudience): void; reads(): FanoutAudience };
 /** The widest gap a resume reads through, in events of the whole log: past it, reading again is cheaper. */
 export const MAX_RESUME_SPAN = 100_000;
+/** The most events a reconnecting page is sent of what it missed; past it, it reads its page again. */
+export const MAX_RESUME_EVENTS = 500;
+/** …and the most bytes: half of what a socket may hold unsent before the gateway drops it, so a
+ * replay of large steps never has the page reconnect over and over, each time read from the log. */
+export const MAX_RESUME_BYTES = 1024 * 1024;
 
 export class DurableEventFanout {
   private everyone = new Set<Subscriber>();
@@ -135,10 +141,11 @@ export class DurableEventFanout {
         const rows = after === head ? [] : await this.store.replayEvents(after, head, audience, limit + 1);
         if (rows.length <= limit) {
           const routes = rows.length ? await this.store.taskEventRoutes(rows.map(row => row.taskId)) : new Map();
-          missed = rows.map((event) => {
+          const routed = rows.map((event) => {
             const route = routes.get(event.taskId);
             return { event, projectId: route?.projectId, siblingAttempt: route?.siblingAttempt, bytes: Buffer.byteLength(JSON.stringify(event)) };
           });
+          if (routed.reduce((sum, row) => sum + row.bytes, 0) <= MAX_RESUME_BYTES) missed = routed;
         }
       }
     } catch (error) { console.error('[fanout] replay failed:', error); }

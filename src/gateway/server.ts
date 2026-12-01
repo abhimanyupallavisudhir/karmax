@@ -131,7 +131,7 @@ import { ConversationExportExpired, createCodexConversationExport, readCodexConv
 import type { AccessMode, AccessStatus, VaultFieldName, VaultItem, VaultItemType } from '../autonomy/vault-items.js';
 import { localTaskBrowserUrl, WORLD_CDP_URL } from '../autonomy/task-browser.js';
 import { newId } from '../util/id.js';
-import { DurableEventFanout, type FanoutAudience, type FanoutSubscription } from './fanout.js';
+import { DurableEventFanout, MAX_RESUME_EVENTS, type FanoutAudience, type FanoutSubscription } from './fanout.js';
 import { APPLE_APP_SITE_ASSOCIATION_PATH, ASSET_LINKS_PATH, appLinkSettings, appStores, appleAppSiteAssociation, assetLinks, parseAppLinkSettings,
   saveAppLinkSettings } from '../platform/app-links.js';
 import { ChangeNotices, changeNoticeFor, clientId, filesChangedByEvent, filesChangedByRequest, writtenScope, type NumberedNotice } from './change-notices.js';
@@ -816,8 +816,6 @@ const CONSOLE_CLIENT_HEADER = 'x-tavya-client';
  * NAT expiry). Each side checks the other this often: the gateway with protocol
  * pings, the console with an application `ping` it can see answered. */
 const EVENT_SOCKET_PING_MS = 30_000;
-/** The most events a reconnecting page is sent of what it missed; past it, it reads its page again. */
-const SOCKET_RESUME_EVENTS = 500;
 /** Past this much unsent data a socket gets only the latest streamed text. */
 const LIVE_OUTPUT_BUFFER_BYTES = 64 * 1024;
 /** A watching socket gets these only for the task it shows (RQ-16)… */
@@ -1316,7 +1314,7 @@ export class Gateway {
     subscription = this.fanout.on(deliver, () => ws.close(1013, 'Client fell behind; reconnect to refresh'), routed, {
       // A cursor of another gateway process (a deploy: every page at once)
       // reads the page again anyway: no use reading the log for it.
-      after: resuming && missedNotices ? Number(after) : -1, limit: SOCKET_RESUME_EVENTS,
+      after: resuming && missedNotices ? Number(after) : -1, limit: MAX_RESUME_EVENTS,
       caughtUp: async (replayed, head) => {
         await noticesSent;
         if (ws.readyState !== WebSocketClient.OPEN) return;
