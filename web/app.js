@@ -4285,10 +4285,24 @@ let requestsHeldUntil = 0;
 // What the page reads by itself (live updates, polling) goes through here: at
 // once, or while the network is limited, each once when that lifts. What the
 // person does never does: it is always sent, and a refusal says when to retry.
+// A page out of sight reads nothing by itself either, but its inbox (the tab's
+// title count, a notification and its sound): what live messages ask it to read
+// waits, each read once, until it is looked at (wiki features/live-updates).
+// A reconnected socket's missed messages are one burst: what they ask for is
+// read once it has ended (`hello`), not as each arrives.
 const heldReads = new Map();
+const READS_WHILE_HIDDEN = new Set(['inbox']);
+let wsReplaying = false;
 function automatic(name, run) {
-  if (requestsHeldUntil <= Date.now()) return run();
+  if (requestsHeldUntil <= Date.now() && !wsReplaying && !(document.hidden && !READS_WHILE_HIDDEN.has(name))) return run();
   heldReads.set(name, run);
+}
+// Shown again, or caught up: what waited runs now, each once (a limit keeps them until it lifts).
+function releaseHeldReads() {
+  if (requestsHeldUntil > Date.now() || wsReplaying) return;
+  const reads = [...heldReads];
+  heldReads.clear();
+  for (const [name, read] of reads) automatic(name, read);
 }
 function retryAfterMs(res) {
   const value = res.headers.get('retry-after') || '';
@@ -4319,15 +4333,15 @@ function holdRequests(ms) {
   if (first) setTimeout(function lift() {
     const left = requestsHeldUntil - Date.now();
     if (left > 0) return void setTimeout(lift, left);
-    const reads = [...heldReads.values()];
+    const reads = [...heldReads];
     heldReads.clear();
-    for (const read of reads) read();
+    for (const [name, read] of reads) automatic(name, read);
     resumeAfterLimit();
   }, ms + Math.random() * 5_000);
 }
+// Reads refused while the limit held were lost, not waiting: read the page again once.
 function resumeAfterLimit() {
-  S.liveUpdatesStale = true; // a hidden page reads again when it is looked at
-  if (!document.hidden && S.user) resumeVisibleUpdates();
+  if (S.user) reloadShown();
 }
 
 // Why a request failed, in words; `exact` is what a report of it says.
@@ -5225,12 +5239,16 @@ async function checkConsoleRevision() {
   return false;
 }
 
-// A page that was out of sight heard nothing: events and change notices are
-// dropped while hidden, and a phone or a sleeping laptop freezes the page and
-// may lose the socket without a close. So coming back reads again whatever is
-// on screen — when something was dropped, and after any absence long enough
-// for the socket to have died unnoticed — and asks the socket to prove itself
-// quickly instead of showing the old state until the next liveness tick.
+// ── catching up ──────────────────────────────────────────────────────────────
+// One rule (wiki features/live-updates § Catching up): a page applies every
+// live message it receives, shown or not, and what one asks it to read waits
+// while nobody looks (automatic). A socket that dropped reconnects with the
+// last event and notice it had, and is sent what it missed (connectWs); only
+// when that cannot be told does the page read again all it shows (reloadShown).
+// Coming back — shown again, back online, woken from sleep, the app resumed —
+// reads what waited, each once, and asks the socket to prove itself: a phone
+// or a sleeping laptop freezes the page and may lose the socket without a
+// close, and a dead one reconnects and hears what it missed.
 const AWAY_REFRESH_MS = 15_000;
 const RESUME_PONG_WAIT_MS = 3_000;
 let hiddenSince = 0;
@@ -5238,29 +5256,47 @@ function resumeVisibleUpdates() {
   if (document.hidden) { hiddenSince ||= Date.now(); return; }
   const away = hiddenSince ? Date.now() - hiddenSince : 0;
   hiddenSince = 0;
+  catchUp(away >= AWAY_REFRESH_MS);
+}
+// `long`: away long enough for the socket to have died unnoticed: it has 3 s to answer.
+function catchUp(long = true) {
+  if (document.hidden || !S.user) return;
   checkWsLiveness(true);
-  if (away >= AWAY_REFRESH_MS) setTimeout(() => { if (wsPingSentAt && Date.now() - wsPingSentAt >= RESUME_PONG_WAIT_MS) reconnectWs(); }, RESUME_PONG_WAIT_MS);
-  // While the network is limited, resumeAfterLimit comes back here.
-  if (requestsHeldUntil > Date.now()) { S.liveUpdatesStale = true; return; }
-  if (S.liveUpdatesStale || away >= AWAY_REFRESH_MS) {
-    S.liveUpdatesStale = false;
+  if (long) setTimeout(() => { if (wsPingSentAt && Date.now() - wsPingSentAt >= RESUME_PONG_WAIT_MS) reconnectWs(); }, RESUME_PONG_WAIT_MS);
+  releaseHeldReads();
+  flushBgRender();
+  // Streamed text arrived out of sight; its bubble shows the latest.
+  if (S.selected) for (const role of Object.keys(S.liveOutput || {})) updateLiveBubble(role);
+  readAsksOnScreen();
+  if (S.onboarding?.display === 'expanded') refreshOnboarding();
+}
+// The page cannot tell what it missed (more than the socket replays, another
+// gateway process, reads a limit refused): read again all it shows, once.
+function reloadShown() {
+  automatic('catch-up', () => {
     api.defaults?.clear();
     resourceReviewCache.clear(); resourceInventoryCache.clear();
+    rowAskEpoch++;
+    S.forkHistory = {};
     loadInbox().catch(() => {});
-    if (S.selected) { S.liveOutput = {}; refreshTask(); refreshTaskHistory(S.selected); }
-    else if (S.tab === 'tasks' || S.tab === 'queue') refreshTasks();
-    else if (isCrossProjectList()) scheduleHomeRefresh();
-    else if (S.tab === 'activity') seedActivity();
-  } else readAsksOnScreen();
-  checkConsoleRevision();
-  if (S.tab === 'installation') { refreshHostDiag(); refreshProcPanel(); }
-  if (S.onboarding?.display === 'expanded') refreshOnboarding();
+    scheduleStructureReload({ projectId: S.projectId, organizationId: S.organizationId });
+    readPreferences();
+    if (S.selected) { S.liveOutput = {}; refreshTask(); refreshTaskHistory(S.selected, { quiet: true }); }
+    refreshTasks().catch(() => {});
+    if (S.tab === 'activity') seedActivity();
+    if (S.tab === 'insights') scheduleInsightsRefresh();
+    if (refreshVaultRequests) automatic('vault', () => refreshVaultRequests?.()?.catch?.(() => {}));
+    if (offlineFiles()) automatic('offline', offlineSync);
+  });
 }
 
 function watchConsoleRevision() {
   if (consoleRevisionTimer) return;
   consoleRevisionTimer = setInterval(() => automatic('revision', checkConsoleRevision), 60_000);
   document.addEventListener('visibilitychange', resumeVisibleUpdates);
+  // A page the browser froze and thawed (Chrome's page lifecycle), and the phone app brought back.
+  document.addEventListener('resume', () => catchUp());
+  nativePlugin('App')?.addListener?.('resume', () => catchUp());
   // Back at this window: what arrived for the task on screen has now been seen.
   window.addEventListener('focus', readAsksOnScreen);
 }
@@ -5610,8 +5646,7 @@ async function loadInbox(changed) {
   readAsksOnScreen();
   announceInbox(inboxArrivals(seen, S.inbox));
   updateBell();
-  // Nobody is looking: the sidebar and the list are read again when they are.
-  if (document.hidden) { S.liveUpdatesStale = true; return; }
+  // Nobody looking: the sidebar and the list are read when they are (automatic).
   refreshForMeCounts();
   // The bell's page lists what the inbox says waits on you; every other list
   // marks what is new and holds the For me view, so it follows the inbox too.
@@ -6320,10 +6355,7 @@ function applyChangeNotice(notice) {
   // or a preference that follows me (a dismissed recommendation).
   if (notice.own) {
     if (notice.area === 'inbox') scheduleInboxReload(notice);
-    else if (notice.area === 'user') api('/api/user/preferences').then((preferences) => {
-      S.preferences = preferences;
-      if (isTaskListTab() && !S.selected) bgRenderMain();
-    }).catch(() => {});
+    else if (notice.area === 'user') readPreferences();
     // Something of mine that belongs to no organization yet: one I just made.
     else scheduleStructureReload(notice);
     return;
@@ -6339,6 +6371,13 @@ function applyChangeNotice(notice) {
   // Not a task's: the project or organization itself (a project made or
   // renamed, tags, saved views). Pages with forms are left as they are.
   if (!taskId) scheduleStructureReload(notice);
+}
+// A preference that follows me (a dismissed recommendation), changed elsewhere.
+function readPreferences() {
+  automatic('preferences', () => api('/api/user/preferences').then((preferences) => {
+    S.preferences = preferences;
+    if (isTaskListTab() && !S.selected) bgRenderMain();
+  }).catch(() => {}));
 }
 // The open task, its sub-tasks, its parent and its other attempts are all on its page.
 function changeTouchesOpenTask(taskId) {
@@ -6384,28 +6423,39 @@ function connectWs() {
   }
   wsPingSentAt = 0;
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const ws = new WebSocket(`${proto}://${location.host}/ws${S.clientId ? `?client=${S.clientId}` : ''}`);
+  // Back after a drop: from the last event and notice this page had, with what
+  // it shows, so the gateway sends what it missed as it would have sent it.
+  const resuming = wsHadDropped && !!wsCursor.notices;
+  const query = [S.clientId && `client=${S.clientId}`, ...(resuming ? [`after=${wsCursor.seq}`, `notices=${encodeURIComponent(wsCursor.notices)}`,
+    `project=${encodeURIComponent(S.projectId || '')}`, `task=${encodeURIComponent(S.selected || '')}`] : [])].filter(Boolean).join('&');
+  const ws = new WebSocket(`${proto}://${location.host}/ws${query ? `?${query}` : ''}`);
+  // A drop before this page ever had a cursor: nothing can be resumed.
+  ws.readsAgain = wsHadDropped && !resuming;
+  wsReplaying = resuming;
   S.ws = ws;
   ws.onmessage = (m) => {
     wsHeardAt = Date.now(); wsPingSentAt = 0;
-    if (S.heldEvents) { S.heldEvents.push(m); return; }
     let ev;
     try { ev = JSON.parse(m.data); } catch { return; }
+    // Received is as good as applied: what is held for the shell is applied when it is drawn.
+    if (Number(ev.seq) > wsCursor.seq) wsCursor.seq = Number(ev.seq);
+    if (ev.cursor) noteNoticeCursor(ev.cursor);
     if (ev.type === 'pong') return;
+    if (ev.type === 'hello') {
+      wsReplaying = false;
+      releaseHeldReads();
+      if (ev.resync || ws.readsAgain) reloadShown();
+      return;
+    }
+    if (S.heldEvents) { S.heldEvents.push(m); return; }
     // The desktop app's push (desktop-push.ts): shown even while the window is hidden, that is when it matters.
     if (ev.type === 'push') { showDesktopPush(ev); return; }
     noteRowAskEvent(ev);
     if (ev.type === 'timing.setting') { applyTimingSetting(ev.enabled); return; }
     if (ev.type === 'timing' && !S.meta?.timingEnabled) return;
-    if (document.hidden) {
-      // Out of sight, the page waits to be looked at before it reads anything
-      // again — except what asks for the person: a notification matters most
-      // when they are elsewhere, so the inbox (the tab title's count, the
-      // alert and its sound) is kept current.
-      S.liveUpdatesStale = true;
-      if (ev.type === 'changed' ? ev.own && ev.area === 'inbox' : inboxEventChanges(ev)) scheduleInboxReload(ev);
-      return;
-    }
+    // Out of sight, every message is applied as if seen; the reads they ask
+    // for wait until someone looks (automatic), but the inbox's: a
+    // notification matters most when they are elsewhere.
     if (ev.type === 'changed') { noteOfflineFilesChange(ev); applyChangeNotice(ev); return; }
     // Streamed text chunks are the live bubble's, not activity (LT-5).
     if (S.tab === 'activity' && !liveOnlyEvent(ev.type) && (!ev.projectId || ev.projectId === S.projectId)) {
@@ -6424,7 +6474,7 @@ function connectWs() {
       resourceReviewCache.delete(ev.taskId); resourceInventoryCache.delete(ev.taskId);
     }
     if (S.selected && ev.taskId === S.selected) {
-      if (ev.type.startsWith('spend.') || ev.type.startsWith('payment.')) $('#tp-payments')?.refreshSpent?.();
+      if (ev.type.startsWith('spend.') || ev.type.startsWith('payment.')) automatic('payments', () => $('#tp-payments')?.refreshSpent?.());
       if (ev.type !== 'agent.output') {
         addTaskEvent(ev);
       }
@@ -6434,7 +6484,7 @@ function connectWs() {
         // rows of their own and never replace it. Each agent keeps its own text.
         if (ev.payload.source === 'assistant') {
           noteLiveOutput(ev);
-          updateLiveBubble(ev.payload.role || 'do');
+          if (!document.hidden) updateLiveBubble(ev.payload.role || 'do'); // else when shown (catchUp)
         }
       } else if (ev.type === 'agent.activity' || ev.type === 'conversation.message' || ev.type === 'conversation.explanation') {
         // The completed message supersedes its agent's live text; a new or
@@ -6486,32 +6536,26 @@ function connectWs() {
     }
     if (isCrossProjectList() && !S.selected && homeEventChangesList(ev)) scheduleHomeRefresh();
     if (inboxEventChanges(ev)) scheduleInboxReload(ev);
-    if (ev.type.startsWith('credential.approval-') && refreshVaultRequests) refreshVaultRequests().catch?.(() => {});
+    if (ev.type.startsWith('credential.approval-') && refreshVaultRequests) automatic('vault', () => refreshVaultRequests?.()?.catch?.(() => {}));
   };
   // The whole task page (stage chip, streaming agent bubble, conversation, merge
   // queue, activity feed) is driven only by this socket. A silent drop left the
   // page showing stale state as if it were truth, and events missed during the
-  // gap were never re-fetched. Surface the gap, and backfill on reconnect.
+  // gap were never re-fetched. Surface the gap; the gateway sends what was
+  // missed, or `hello` says to read the page again (reloadShown).
   ws.onopen = () => {
     wsRetryMs = 0;
     wsHeardAt = Date.now();
     setWsOnline(true);
     syncLiveWatch();
     announceDesktopPush();
+    // A drop is most often a deploy: perhaps a new console.
     if (wsHadDropped) automatic('revision', checkConsoleRevision);
-    // Approval events may have been missed: every list row reloads its asks.
-    if (wsHadDropped) rowAskEpoch++;
-    if (wsHadDropped && document.hidden) S.liveUpdatesStale = true;
-    else if (wsHadDropped) automatic('reconnect', () => {
-      loadInbox().catch(() => {});
-      refreshTasks().catch(() => {});
-      // Events were missed: live text is rebuilt from history, never kept stale.
-      if (S.selected) { S.liveOutput = {}; refreshTask().catch(() => {}); refreshTaskHistory(S.selected); }
-    });
     wsHadDropped = false;
   };
   ws.onclose = () => {
     wsHadDropped = true; setWsOnline(false);
+    if (wsReplaying) { wsReplaying = false; releaseHeldReads(); }
     // Most drops are over by the time anyone sees them (a background tab the
     // browser froze, a laptop that slept: the gateway let go of a socket that
     // stopped answering), so the first retry is at once. Back off only while
@@ -6534,6 +6578,14 @@ function syncLiveWatch() {
 }
 
 let wsHadDropped = false;
+// Where this page's live stream stands: the last durable event (`seq`) and
+// change notice (`<gateway process>:<n>`) it received. A reconnect resumes there.
+const wsCursor = { seq: 0, notices: '' };
+function noteNoticeCursor(cursor) {
+  const [epoch, n] = String(cursor).split(':');
+  const [had, m] = wsCursor.notices.split(':');
+  if (epoch !== had || Number(n) > Number(m)) wsCursor.notices = String(cursor);
+}
 let wsRetryMs = 0; // reconnect delay: at once, then 1.5 s doubling per failed attempt up to 30 s; reset on open
 
 // A socket can die without a close — the laptop slept, the network changed —
@@ -6560,10 +6612,18 @@ function reconnectWs() {
   setWsOnline(false);
   connectWs();
 }
+// A tick much later than asked while the page is on screen: the computer slept
+// (a hidden page's timers are only slowed down).
+const WAKE_GAP_MS = 20_000;
 function watchWsLiveness() {
   if (watchWsLiveness.started) return;
   watchWsLiveness.started = true;
-  setInterval(checkWsLiveness, 5_000);
+  let tickAt = Date.now();
+  setInterval(() => {
+    const woke = Date.now() - tickAt > WAKE_GAP_MS && !document.hidden;
+    tickAt = Date.now();
+    if (woke) catchUp(); else checkWsLiveness();
+  }, 5_000);
   // Back on a network: the old connection belonged to the previous one.
   window.addEventListener('online', () => { if (S.ws) reconnectWs(); });
 }
@@ -7552,12 +7612,13 @@ function interactionInFlight(root) {
 }
 function bgRenderMain() {
   const main = $('#main');
-  if (main && interactionInFlight(main)) { bgRenderQueued = true; return; }
+  // Out of sight, or mid-click: drawn when shown (catchUp) or released.
+  if (document.hidden || (main && interactionInFlight(main))) { bgRenderQueued = true; return; }
   bgRenderQueued = false;
   renderMain();
 }
 function flushBgRender() {
-  if (!bgRenderQueued) return;
+  if (!bgRenderQueued || document.hidden) return;
   const main = $('#main');
   if (main && interactionInFlight(main)) return; // still busy — wait for the next release
   bgRenderQueued = false;
@@ -12228,7 +12289,7 @@ function addTaskEvent(ev) {
   // A page open through a long turn goes back to what a fresh one shows, unless
   // its reader asked for earlier steps.
   if (own.length === 1 && S.taskSteps && !S.taskSteps.asked && !S.taskHistoryLoading
-    && new Set(S.taskEvents.map(stepKey)).size > LIVE_STEPS) refreshTaskHistory(ev.taskId, { quiet: true });
+    && new Set(S.taskEvents.map(stepKey)).size > LIVE_STEPS) automatic('history', () => refreshTaskHistory(ev.taskId, { quiet: true }));
 }
 // The turns a window says have more steps, each with how many it lacks of them
 // (`missing`): those counted up to its `last` event, less those held.

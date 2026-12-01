@@ -50,13 +50,9 @@ describe('toasts are reachable', () => {
 });
 
 describe('websocket reconnect', () => {
-  it('backfills the open task through the real state key', () => {
-    const reconnect = handlerAfter('ws.onopen = () => {');
-    expect(reconnect).toContain('if (wsHadDropped)');
-    expect(reconnect).toContain('refreshTasks().catch(() => {})');
-    expect(reconnect).toContain('if (S.selected)');
-    expect(reconnect).toContain('refreshTask().catch(() => {})');
-    expect(reconnect).toContain('refreshTaskHistory(S.selected)');
+  // A reconnect resumes from the page's cursor, or reads the page again on
+  // resync (#1111): web/change-notices.test.cjs, tests/live-catch-up.browser.test.ts.
+  it('never guards on a state key that does not exist', () => {
     // S.taskId never existed — the old guard was permanently false.
     expect(app).not.toMatch(/\bS\.taskId\b/);
   });

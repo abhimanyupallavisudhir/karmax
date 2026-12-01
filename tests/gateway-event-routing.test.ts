@@ -28,7 +28,7 @@ async function fixture() {
     return {
       ws,
       watch: (body: unknown) => ws.emit('message', Buffer.from(JSON.stringify({ type: 'watch', ...body as object }))),
-      received: () => ws.send.mock.calls.map(([data]) => JSON.parse(String(data))).filter((ev) => ev.type !== 'timing.setting')
+      received: () => ws.send.mock.calls.map(([data]) => JSON.parse(String(data))).filter((ev) => ev.type !== 'timing.setting' && ev.type !== 'hello')
         .map((ev) => `${ev.type} ${ev.taskId === open.id ? 'open' : ev.taskId === listed.id ? 'listed' : ev.taskId === attempt.id ? 'attempt' : 'foreign'}`),
       close: () => { ws.readyState = 3; ws.emit('close'); },
     };
