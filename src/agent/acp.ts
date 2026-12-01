@@ -716,6 +716,7 @@ export class AcpAdapter implements AgentAdapter {
     };
     const finalText = () => { endThought(); endMessage(); return messages.join('\n\n'); };
     let delivered = input.messages.length;
+    let prompting = false; // this turn's prompt was sent
     let replayAll = false; // the stored session could not be continued (see `continued`)
     let steered = false; // a mid-turn follow-up cancelled this prompt to hand it to the next turn
     let clientContext: any;
@@ -814,7 +815,9 @@ export class AcpAdapter implements AgentAdapter {
         return {};
       })
       .onNotification(methods.client.session.update, async ({ params }) => {
-        if (sessionId && params.sessionId !== sessionId) return;
+        // What comes before the prompt is history: OpenCode replays a forked
+        // (or loaded) conversation, steps and all, before it names the session.
+        if (!prompting || (sessionId && params.sessionId !== sessionId)) return;
         (await (await currentTiming())?.markOnce('provider.first-event'));
         const update = params.update;
         if (update.sessionUpdate === 'agent_thought_chunk') {
@@ -987,6 +990,7 @@ export class AcpAdapter implements AgentAdapter {
           : undefined;
         let result;
         const roundEnd = (await (await currentTiming())?.start('provider.acp-roundtrip.opaque'));
+        prompting = true;
         try {
           result = await agent.request(methods.agent.session.prompt, {
             sessionId,

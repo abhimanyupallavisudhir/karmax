@@ -35,9 +35,10 @@ const MODELS: Record<string, string> = {
   codex: process.env.KARMAX_LIVE_CODEX_MODEL ?? 'gpt-5-mini',
   opencode: process.env.KARMAX_LIVE_OPENCODE_MODEL ?? 'openai/gpt-5.4-mini',
 };
-const word = (prefix: string) => `${prefix}${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+/** A made-up word, letters only: asked for a word, a small model may drop digits. */
+const word = () => [...crypto.randomBytes(5)].map((byte) => 'BDFGKLMNPRSTVZ'[byte % 14]! + 'AEIOU'[byte % 5]!).join('');
 const ASK = 'Use no tools; answer only from this conversation. What word did note.txt hold, and what is the code word you were told? '
-  + 'Write NONE for one you do not know. Answer exactly: file=<word> code=<word>';
+  + 'Only a message saying "The code word is ..." tells you one. Write NONE for one you do not know. Answer exactly: file=<word> code=<word>';
 
 describe.skipIf(!liveEnabled())('fork at a message, live', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-fork-at-live-'));
@@ -96,7 +97,7 @@ describe.skipIf(!liveEnabled())('fork at a message, live', () => {
   it.each(['claude', 'codex', 'opencode'] as const)('%s remembers what came before the cut, natively, and nothing after it', async (provider) => {
     const key = provider === 'claude' ? ANTHROPIC_API_KEY : OPENAI_API_KEY;
     if (!key) throw new Error(`${provider} needs its API key to run live`);
-    const fileWord = word('HERON'), codeWord = word('OTTER');
+    const fileWord = word(), codeWord = word();
     const repo = fs.mkdtempSync(path.join(dir, 'repo-'));
     await gitOrThrow(repo, ['init', '-q', '-b', 'main']);
     await ensureIdentity(repo);
@@ -136,7 +137,7 @@ describe.skipIf(!liveEnabled())('fork at a message, live', () => {
     try {
       const source = await start('Source');
       fs.writeFileSync(path.join(source.world.handle.root, 'note.txt'), `${fileWord}\n`);
-      const first = await source.say('m0', 'Read the file note.txt in the working directory with a tool. Do not repeat what it says. Then reply exactly: done');
+      const first = await source.say('m0', 'Read the file note.txt in the working directory with a tool. Do not repeat what it says. Then reply exactly: ready');
       expect(first).not.toContain(fileWord);
       const reply = source.messages[1]!;
       await source.say('u2', `The code word is ${codeWord}. Reply exactly: ok`);
@@ -167,6 +168,8 @@ describe.skipIf(!liveEnabled())('fork at a message, live', () => {
         expect(forked).toEqual([expect.objectContaining({ native: true, at })]);
         expect(answer).toContain(fileWord);
         expect(answer).not.toContain(codeWord);
+        // Nothing replayed from the source comes before the fork's own answer.
+        expect(answer.trim()).toMatch(/^file=/);
         const cut = await sessionText(provider, forked[0].session);
         expect(cut).toContain(fileWord);
         expect(cut).not.toContain(codeWord);
