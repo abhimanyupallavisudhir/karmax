@@ -11,6 +11,7 @@ import { AuthorizationService } from '../src/platform/authorization.js';
 import { Store } from '../src/store/db.js';
 import {
   agentMailUsage, openRouterUsage, cloudflareR2Usage, cloudflareWorkersUsage, composioUsage, daytonaUsage, e2bUsage, githubUsage, hostUsage, NotConnected,
+  ProbeUnavailable, retryingFetch,
 } from '../src/ops/service-limit-probes.js';
 import { installationOperators, serviceLimitEmail, serviceLimitNotifier } from '../src/ops/service-limit-notices.js';
 import {
@@ -79,11 +80,26 @@ describe('alerts at 80% and 95%', () => {
     expect(evaluateAlerts(later.memory, [gauge], NOW + DAY).alerts[0]).toMatchObject({ fresh: true, period: '2026-10-09' });
   });
 
-  it('a failing probe is its own alert, once a day', () => {
-    const failure: AlertInput = { key: 'composio:probe', serviceId: 'composio', serviceName: 'Composio', error: 'Composio answered 500' };
+  it('a failing probe is one alert per incident, and its recovery is told once', () => {
+    const since = NOW - 900_000;
+    const failure: AlertInput = { key: 'composio:probe', serviceId: 'composio', serviceName: 'Composio', error: 'Composio answered 500', since };
+    const readable: AlertInput = { key: 'composio:probe', serviceId: 'composio', serviceName: 'Composio', readable: true };
     const first = evaluateAlerts({}, [failure], NOW);
-    expect(first.alerts[0]).toMatchObject({ level: 'failed', fresh: true, period: '2026-10-08' });
-    expect(evaluateAlerts(first.memory, [failure], NOW + 1000).alerts[0]!.fresh).toBe(false);
+    expect(first.alerts).toEqual([expect.objectContaining({ level: 'failed', fresh: true, period: '2026-10-08T11:45:00.000Z' })]);
+    // Still failing the next day: the same incident, not announced again.
+    const later = evaluateAlerts(first.memory, [failure], NOW + DAY);
+    expect(later.alerts.map((alert) => [alert.level, alert.fresh])).toEqual([['failed', false]]);
+    const recovered = evaluateAlerts(later.memory, [readable], NOW + DAY + 900_000);
+    expect(recovered.alerts).toEqual([expect.objectContaining({ level: 'recovered', fresh: true, since, at: NOW + DAY + 900_000 })]);
+    expect(evaluateAlerts(recovered.memory, [readable], NOW + DAY + 1_800_000).alerts).toEqual([]);
+    // A new incident is announced, and recovers, again.
+    const again = evaluateAlerts(recovered.memory, [{ ...failure, since: NOW + 2 * DAY }], NOW + 2 * DAY + 900_000);
+    expect(again.alerts.map((alert) => [alert.level, alert.fresh])).toEqual([['failed', true]]);
+    expect(evaluateAlerts(again.memory, [readable], NOW + 2 * DAY + 1_800_000).alerts.map((alert) => alert.level)).toEqual(['recovered']);
+    // A failure remembered only by its day (before incidents) ends silently.
+    const legacy = evaluateAlerts({ 'composio:probe': { failed: '2026-10-08' } }, [readable], NOW);
+    expect(legacy.alerts).toEqual([]);
+    expect(evaluateAlerts(legacy.memory, [readable], NOW).alerts).toEqual([]);
   });
 
   it('ignores meters without a limit and forgets old announcements', () => {
@@ -102,6 +118,48 @@ describe('alerts at 80% and 95%', () => {
     const both = serviceLimitEmail([alert({}), alert({ level: 'failed', serviceName: 'E2B', error: 'E2B answered 502' })], 'tavya');
     expect(both.subject).toBe('tavya: 2 service limits need attention');
     expect(both.text).toContain("Can't read E2B usage: E2B answered 502.");
+  });
+
+  it('says what to do about a probe that fails, and that nothing is needed once it reads again', () => {
+    const failed = (over: Partial<ServiceLimitAlert>): ServiceLimitAlert => ({ key: 'cloudflare-workers:probe', serviceId: 'cloudflare-workers',
+      serviceName: 'Cloudflare Workers', level: 'failed', period: '2026-12-01T13:48:00.000Z', fresh: true,
+      error: "api.cloudflare.com didn't answer within 12 s, twice", ...over });
+    const slow = serviceLimitEmail([failed({ failure: 'unavailable', statusPage: 'https://www.cloudflarestatus.com' })], 'tavya');
+    expect(slow.subject).toBe("tavya: Can't read Cloudflare Workers usage");
+    expect(slow.text).toBe("Can't read Cloudflare Workers usage: api.cloudflare.com didn't answer within 12 s, twice. Its last reading and alerts "
+      + 'stand meanwhile. This is usually Cloudflare being slow or down for a while (https://www.cloudflarestatus.com): nothing to do. '
+      + "You'll get a note when it reads again; if none comes within a day, check its credential under Service limits.");
+    expect(serviceLimitEmail([failed({ failure: 'refused', error: 'Cloudflare refused the credential (403)' })], 'tavya').text)
+      .toContain('Its credential was refused: replace it under Service limits (✎ on Cloudflare Workers).');
+    const back = serviceLimitEmail([failed({ level: 'recovered', since: Date.parse('2026-12-01T13:48:00Z'), at: Date.parse('2026-12-01T14:18:00Z') })], 'tavya');
+    expect(back).toEqual({ subject: 'tavya: Cloudflare Workers usage is read again',
+      text: 'Cloudflare Workers usage is read again, after 30 min (unreadable from 13:48 UTC). Nothing to do.' });
+  });
+});
+
+describe('a probe\'s requests', () => {
+  it('ask once more after a 5xx or a timeout, and not past the probe\'s deadline', async () => {
+    const statuses = [503, 200];
+    const flaky = stubFetch(() => reply({ ok: true }, statuses.shift()!));
+    const deadline = new AbortController();
+    const fetcher = retryingFetch(flaky.fetch, { deadline: deadline.signal, attemptMs: 100, retryDelayMs: 5 });
+    expect((await fetcher('https://api.cloudflare.com/client/v4/graphql', { method: 'POST', body: '{}' })).status).toBe(200);
+    expect(flaky.calls.map((call) => call.init?.body)).toEqual(['{}', '{}']);
+    // Still failing on the second try: the 5xx is the probe's to read.
+    const down = stubFetch(() => reply({}, 502));
+    expect((await retryingFetch(down.fetch, { deadline: deadline.signal, attemptMs: 100, retryDelayMs: 5 })('https://api.e2b.app/x')).status).toBe(502);
+    expect(down.calls).toHaveLength(2);
+    // Unreachable twice: unavailable, naming the host and the cause.
+    const refused = stubFetch(() => { throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } }); });
+    await expect(retryingFetch(refused.fetch, { deadline: deadline.signal, attemptMs: 100, retryDelayMs: 5 })('https://api.e2b.app/x'))
+      .rejects.toThrow(new ProbeUnavailable("can't reach api.e2b.app (ECONNREFUSED), twice"));
+    // The probe's deadline ends it without a retry.
+    const hung = stubFetch((_url, init) => new Promise<Response>((_, reject) => init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason))));
+    const ended = new AbortController();
+    const pending = retryingFetch(hung.fetch, { deadline: ended.signal, attemptMs: 10_000, retryDelayMs: 5 })('https://api.e2b.app/x');
+    ended.abort(new Error('deadline'));
+    await expect(pending).rejects.toThrow('deadline');
+    expect(hung.calls).toHaveLength(1);
   });
 });
 
@@ -494,16 +552,71 @@ for (const backend of ['sqlite', ...(postgresUrl ? ['postgres'] : [])]) describe
     const stub = stubFetch((url, init) => url.hostname === 'api.e2b.app'
       ? new Promise<Response>((_, reject) => init!.signal!.addEventListener('abort', () => { aborted.push(url.hostname); reject(new Error('aborted')); }))
       : reply({ data: { viewer: { accounts: [{ workersInvocationsAdaptive: [{ sum: { requests: 5 } }], operations: [], storage: [] }] } } }));
-    const { service, store, broker, dir } = await fixture({ fetch: stub.fetch, probeTimeoutMs: 200 });
+    // A deadline wide enough that a slow CI runner still fits both tries in it.
+    const { service, store, broker, dir } = await fixture({ fetch: stub.fetch, probeTimeoutMs: 1_500 });
     await service.configure({ cloudflare: { accountId: ACCOUNT, apiToken: 'cf' } });
-    const hung = new ServiceLimitsService({ store, broker, dataDir: dir, env: {}, now: () => NOW, fetch: stub.fetch, probeTimeoutMs: 200,
+    const hung = new ServiceLimitsService({ store, broker, dataDir: dir, env: {}, now: () => NOW, fetch: stub.fetch, probeTimeoutMs: 1_500,
       providerConnections: { resolve: async () => ({ apiKey: 'e2b_key', config: {} }) } });
     const started = Date.now();
     const view = await hung.run();
     expect(Date.now() - started).toBeLessThan(5_000);
-    expect(view.services.find((s) => s.id === 'e2b')).toMatchObject({ status: 'failed', error: 'no answer within 1 s' });
+    // Asked twice within the deadline, and both requests cancelled.
+    expect(view.services.find((s) => s.id === 'e2b')).toMatchObject({ status: 'failed', error: "api.e2b.app didn't answer within 1 s, twice" });
     expect(view.services.find((s) => s.id === 'cloudflare-workers')).toMatchObject({ status: 'ok' });
-    expect(aborted).toEqual(['api.e2b.app']);
+    expect(aborted).toEqual(['api.e2b.app', 'api.e2b.app']);
+  });
+
+  it('a probe that times out twice and then reads: one failure notice, one recovery, no repeats', async () => {
+    // Cloudflare's Analytics API hanging (2026-12-01): every request times out until it answers again.
+    let hanging = false;
+    const requests: number[] = [];
+    const stub = stubFetch((url, init) => {
+      if (url.hostname !== 'api.cloudflare.com') return reply({}, 404);
+      requests.push(Date.now());
+      if (hanging) return new Promise<Response>((_, reject) => init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason)));
+      return reply({ data: { viewer: { accounts: [{ workersInvocationsAdaptive: [{ sum: { requests: 42_000 } }], operations: [], storage: [] }] } } });
+    });
+    let notify: (alerts: ServiceLimitAlert[]) => Promise<void> = async () => {};
+    const { store, service, setNow } = await fixture({ fetch: stub.fetch, probeTimeoutMs: 1_500, notify: (alerts) => notify(alerts) });
+    const authorization = await AuthorizationService.create(store);
+    await store.createOrganization({ name: 'Operator', kind: 'personal', ownerUserId: 'op' });
+    await authorization.grant('system:test', { principalId: 'user:op', scopeKey: 'global', profileId: 'god' });
+    const sent: Array<{ subject: string; text: string }> = [];
+    notify = serviceLimitNotifier({ store, capabilities: (p) => authorization.capabilities(p),
+      email: { configured: async () => true, send: async (message) => { sent.push(message); } },
+      userEmail: async (userId) => `${userId}@tavya.test`, siteName: async () => 'tavya' });
+    await service.configure({ cloudflare: { accountId: ACCOUNT, apiToken: 'cf' } });
+    const inbox = async () => (await store.listInbox('op', (await store.defaultOrganization('op', true))!.id))
+      .map((item) => { const subject = item.subject as { service?: string; level?: unknown } | undefined; return [subject?.service, subject?.level]; });
+    const run = async (minutes: number) => { setNow(NOW + minutes * 60_000); return service.run(); };
+
+    await run(0);
+    hanging = true;
+    requests.length = 0;
+    const first = await run(15);
+    expect(requests).toHaveLength(4); // Workers and R2, each asked twice
+    expect(first.services.find((s) => s.id === 'cloudflare-workers')).toMatchObject({ status: 'failed',
+      error: "api.cloudflare.com didn't answer within 1 s, twice" });
+    expect(first.services.find((s) => s.id === 'cloudflare-workers')!.meters[0]).toMatchObject({ used: 42_000 });
+    expect(sent).toEqual([]); // one failed run is not an alert
+    await run(30);
+    expect(sent.map((message) => message.subject)).toEqual(['tavya: 2 service limits need attention']);
+    expect(sent[0]!.text).toContain("Can't read Cloudflare Workers usage: api.cloudflare.com didn't answer within 1 s, twice.");
+    expect(sent[0]!.text).toContain('This is usually Cloudflare being slow or down for a while (https://www.cloudflarestatus.com): nothing to do.');
+    expect(await inbox()).toEqual(expect.arrayContaining([['cloudflare-workers', 'failed'], ['cloudflare-r2', 'failed']]));
+    // Still down an hour later and past midnight: the same incident, nothing sent again.
+    await run(90);
+    await run(12 * 60 + 5);
+    expect(sent).toHaveLength(1);
+
+    hanging = false;
+    await run(12 * 60 + 20);
+    expect(sent.map((message) => message.subject)).toEqual(['tavya: 2 service limits need attention', 'tavya: 2 services are read again']);
+    expect(sent[1]!.text).toContain('Cloudflare Workers usage is read again, after 12 h (unreadable from 12:15 UTC). Nothing to do.');
+    expect(await inbox()).toEqual([]);
+    await run(12 * 60 + 35);
+    await run(12 * 60 + 50);
+    expect(sent).toHaveLength(2);
   });
 
   it('never stores, returns or announces a credential, even when a provider echoes it', async () => {
