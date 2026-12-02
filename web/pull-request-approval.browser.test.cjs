@@ -1,5 +1,5 @@
 // Real browser: approving a branch's own pull request (software-dev ≥1.30).
-// Branches heads the details rail; a pull request waiting for its approval is a
+// Branches sits under Attempts in the details rail; a pull request waiting for its approval is a
 // small box at the end of the conversation; Approve shows at once, before the
 // server answers, and the pull request stays visibly alive (Approved, Landing,
 // with what it waits for) until it lands, when the box goes.
@@ -86,7 +86,9 @@ const root = __dirname;
     const box = page.locator('#ck-thread .pr-ask');
     const row = page.locator('#tp-rail .checkout-row', { hasText: 'pramana-wiki' });
     await box.waitFor();
-    assert.match(await page.locator('#tp-rail .rail-inner > :first-child > .rail-h').innerText(), /^branches$/i, 'Branches heads the rail');
+    // Attempts (here, one: its New attempt button) sits directly above Branches.
+    assert.equal(await page.locator('#tp-rail .rail-inner > :first-child #add-attempt').count(), 1, 'Attempts heads the rail');
+    assert.match(await page.locator('#tp-rail .rail-inner > :nth-child(2) > .rail-h').innerText(), /^branches$/i, 'Branches comes next');
     assert.match(await box.innerText(), /pramana-wiki[\s\S]*→ main[\s\S]*#86[\s\S]*Approve/);
     assert.equal(await box.count(), 1, 'one box: the branch without a pull request of its own asks nothing');
     assert.match(await row.innerText(), /In review/);

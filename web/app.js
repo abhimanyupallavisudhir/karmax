@@ -15330,8 +15330,8 @@ function taskRail(v, rec = taskRecord(v.taskId)) {
   const todos = todoSection(v);
   return `<div class="rail-inner">
     ${todos}
-    ${branches}
     ${attempts > 1 ? section('Attempts', taskAttempts(v)) : attempts === 1 ? `<div class="rail-sec rail-new-attempt">${addAttemptButton('rail-link')}</div>` : ''}
+    ${branches}
     ${subTasksSection(v)}
     ${forkSourcesSection(v)}
     ${agentForksSection(v)}
