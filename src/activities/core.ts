@@ -165,7 +165,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { manifest, roleCeiling } from '../contrib/manifests.js';
 import { assembleTaskInput } from '../platform/params.js';
-import { childComputer, subTaskParams } from '../platform/agent-params.js';
+import { childComputer, inheritedAgent, subTaskParams } from '../platform/agent-params.js';
 import { allows, attenuate, CHILD_TASK_CEILING, IRREVERSIBLE_CAPABILITIES, withoutCapabilities } from '../platform/capabilities.js';
 import { Provider, Message, TaskInput, TaskView, AgentRole, remotePolicyOf, landingAuthorityOf, type Repository, type TaskPullRequest,
   type GitHubMergeAuthorization, type GithubLandingParticipant, type LandingAuthority, type UpstreamProposal, type SubTaskRequest, type SubTaskResponse, type TaskRecord, type WorldHandleRef, type AdoptedRepositories, type KeptWorkspace, type FileRef, type ImageRef } from '../domain/types.js';
@@ -2258,6 +2258,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const { computer: _own, ...rest } = args.params ?? {};
       args = { ...args, params: { ...rest, ...(computer ? { computer } : {}) } as SubTaskRequest['params'] };
     }
+    // And its parent's own Do agent, unless it chose one: a parent on Codex
+    // with the organization's OpenAI key had sub-tasks on the installation's
+    // default (Claude), which with no Claude login ran on tavya's credit (#1170).
+    const agent = args.pullRequest || args.params?.['agent:do'] ? undefined : inheritedAgent(parent?.params);
+    if (agent) args = { ...args, params: { ...args.params, 'agent:do': agent } as SubTaskRequest['params'] };
     const currentProject = (await store.getProject(args.projectId));
     const project = currentProject ? (await store.effectiveProjectConfig(currentProject)) : args.project;
     const parentHandle = (await store.currentWorld(args.parentTaskId)) as WorldHandle | undefined;
@@ -4312,6 +4317,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               const tree = await store.taskTree(args.taskId);
               const { recordTurnSpend } = await import('../scheduling/state.js');
               const { usageCostUsd } = await import('../scheduling/costs.js');
+              // Priced at the models' list prices: read the catalogue first (cached
+              // for hours), waiting at most 2 s; else the fallback table prices it.
+              const { modelListPrice } = await import('../agent/model-prices.js');
+              await Promise.race([Promise.all([...new Set([profile.model, ...Object.keys(usage.models ?? {})])]
+                .map((name) => modelListPrice(name).catch(() => undefined))), new Promise((resolve) => setTimeout(resolve, 2_000).unref())]);
               if (tree) await recordTurnSpend(store, { root: tree.root, organizationId: tree.organizationId,
                 ...(schedulingAccount ? { credential: schedulingAccount } : {}), usd: usageCostUsd(usage, profile.model),
                 minutes: providerStartedAt ? (Date.now() - providerStartedAt) / 60_000 : 0, at: Date.now() });
@@ -4815,7 +4825,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // more like work on tavya's computers.
         if (included) {
           const spent = await includedModelOutOfCredit(store, deps.broker!, organizationId,
-            { taskId: args.taskId, projectId: args.task.projectId }).catch(() => undefined);
+            { taskId: args.taskId, projectId: args.task.projectId }, Date.now(), err).catch(() => undefined);
           if (spent) throw capacityFailure(spent) ?? spent;
         }
         if (rail?.kind === 'gateway' && store.hosted) {

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { SizeModel, normalQuantile } from '../src/scheduling/size-model.js';
 import { ArrivalForecast, seeded } from '../src/scheduling/forecast.js';
 import { SampledDemand } from '../src/scheduling/pricing.js';
@@ -257,6 +257,23 @@ describe('what the scheduler learns', () => {
   it('prices Fable 5.2 at its own rates, not Fable 5.1\'s', () => {
     expect(usageCostUsd({ inputTokens: 1e6, outputTokens: 1e6, cacheReadTokens: 1e6, cacheWriteTokens: 1e6 }, 'claude-fable-5-2')).toBeCloseTo(8 + 40 + 0.2 + 10, 6);
     expect(usageCostUsd({ inputTokens: 1e6, outputTokens: 1e6, cacheReadTokens: 1e6, cacheWriteTokens: 1e6 }, 'claude-fable-5-1')).toBeCloseTo(10 + 50 + 0.25 + 12.5, 6);
+  });
+
+  // #1170: the table priced every gpt model at GPT-5's rates, so an OpenAI
+  // key's spend on gpt-6-sol read $5.30 where OpenAI's list prices say $8.12.
+  it('prices a model at its list price once the catalogue has been read', async () => {
+    const { modelListPrice, resetModelPrices } = await import('../src/agent/model-prices.js');
+    resetModelPrices();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ data: [
+      { id: 'openai/gpt-6-sol', pricing: { prompt: '0.000002', completion: '0.00001', input_cache_read: '0.0000002' } }] })));
+    try {
+      const avi = { inputTokens: 27_895_835, cacheReadTokens: 26_813_552, outputTokens: 59_697, inputTokensIncludeCacheRead: true };
+      expect(usageCostUsd(avi, 'gpt-6-sol')).toBeCloseTo(5.30, 1); // the fallback table, before the catalogue is read
+      expect(await modelListPrice('gpt-6-sol')).toBeDefined();
+      expect(usageCostUsd(avi, 'gpt-6-sol')).toBeCloseTo(1.082283 * 2 + 26.813552 * 0.2 + 0.059697 * 10, 6);
+      // A model the catalogue does not list keeps the table's price.
+      expect(usageCostUsd({ inputTokens: 1e6, outputTokens: 0 }, 'claude-opus-5-5')).toBeCloseTo(4, 6);
+    } finally { fetchSpy.mockRestore(); resetModelPrices(); }
   });
 
   it('keeps a tree\'s spend and burn rate, and learns a login\'s capacity from its readings against its spend', async () => {
