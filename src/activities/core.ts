@@ -2956,6 +2956,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         } finally { stopCancellationHeartbeat(); }
       };
       if (!routed) {
+        // A named provider dearer than the task's price ceiling waits for a
+        // machine, as a full one does, until a person raises the ceiling
+        // (wiki features/compute-routing § Quote).
+        const above = remote && executionConfig?.maxPriceMicrosPerHour != null && deps.providerConnections?.list && deps.providerConnections.managedConnections
+          ? await new ComputeRouter(store, deps.providerConnections as RouterConnections).aboveCeiling(organizationId, kind, sizedFor(kind),
+            { ...(tavyaNeed ? { reachesTavya: tavyaNeed } : {}) }) : undefined;
+        if (above) { stopCancellationHeartbeat(); throw capacityFailure(above)!; }
         // A named provider: its own refusal queues the task for that account,
         // as admission's does (account-room.ts); a machine takes it off.
         try {

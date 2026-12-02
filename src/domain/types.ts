@@ -767,6 +767,9 @@ export interface ProjectConfig {
   hibernateAfterMs?: number;
   /** Where provider "Any" may place the task's computer (wiki features/compute-routing). */
   region?: 'eu' | 'us';
+  /** A task's price ceiling: the most an hour of its computer may take from
+   * the compute credit, in USD micros (ComputerSpec.maxPriceMicrosPerHour). */
+  maxPriceMicrosPerHour?: number;
 }
 
 // ─── Project resources (SPEC §11.4) ────────────────────────────────────────

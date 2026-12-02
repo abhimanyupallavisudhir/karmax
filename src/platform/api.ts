@@ -87,6 +87,8 @@ import { ensureOrganizationWiki, organizationWikiPublishTarget } from '../wiki/o
 import { commitProjectWiki, ensureProjectWikiRepository, fetchProjectWikiBranch, mutateAndPublishProjectWiki, projectWikiBranches, projectWikiBranchView, removeProjectWikiRepository, serializeProjectWikiOperation, WikiBranchMissing, PROJECT_WIKI_BRANCH } from '../wiki/repository.js';
 import { applyAgentSpec, defaultModel, defaultEffort, ProfileResolver, profileVisibleTo } from '../agent/profiles.js';
 import { defaultAgentProfile } from './readiness.js';
+import { computerRoute, quotedComputer, readQuote, type ComputeQuote } from './computer-route.js';
+import type { RoutePreview, RouterConnections } from '../world/compute-router.js';
 import { looksLikeConversationUrl, PanagentError, publicConversationShare } from '../agent/panagent.js';
 import { stepWindow } from './step-window.js';
 import { importConversationShare } from '../agent/conversation-sources.js';
@@ -1450,6 +1452,72 @@ export class KarmaxApi {
     return computer;
   }
 
+  private routeDeps() {
+    return { store: this.deps.store, ...(this.deps.providerConnections ? { providerConnections: this.deps.providerConnections as unknown as RouterConnections } : {}),
+      hosted: this.deps.hosted };
+  }
+
+  /**
+   * The computer quote (wiki features/compute-routing § Quote): where a task
+   * of this Computer (sparse, over the project's defaults) would run in
+   * `projectId` if it started now, what it would get and what an hour takes
+   * from the compute credit; the others it would try and those it can't use.
+   * Read-only: nothing is reserved, queued or remembered.
+   */
+  async computerRoute(token: string, projectId: string, rawComputer?: unknown): Promise<RoutePreview> {
+    await this.require(token, 'get_task', { projectId });
+    const project = (await this.deps.store.getProject(projectId));
+    if (!project) throw new NotFoundError(`no project ${projectId}`);
+    let computer: ComputerSpec | undefined;
+    try { computer = normalizeComputer(rawComputer); } catch (error) { throw new ValidationError(error instanceof Error ? error.message : String(error)); }
+    return computerRoute(this.routeDeps(), project, applyComputer(await this.deps.store.effectiveProjectConfig(project), computer));
+  }
+
+  /** The quote for an existing task as its Computer stands (with `rawComputer`
+   * over its own, when given): a running task's stays where its world is when it can. */
+  async taskComputerRoute(token: string, taskId: string, rawComputer?: unknown): Promise<RoutePreview> {
+    const task = (await this.deps.store.getTask(taskId));
+    if (!task) throw new NotFoundError(`no task ${taskId}`);
+    await this.require(token, 'get_task', { projectId: task.projectId, taskId });
+    const project = (await this.deps.store.getProject(task.projectId));
+    if (!project) throw new NotFoundError(`no project ${task.projectId}`);
+    let computer: ComputerSpec | undefined;
+    try { computer = rawComputer === undefined ? undefined : normalizeComputer(rawComputer); }
+    catch (error) { throw new ValidationError(error instanceof Error ? error.message : String(error)); }
+    const config = computer ? applyComputer(await this.deps.store.effectiveProjectConfig(project), computer)
+      : await this.deps.store.effectiveTaskConfig(project, taskId);
+    const world = await this.deps.store.currentWorld(taskId);
+    return computerRoute(this.routeDeps(), project, config, { taskId, ...(world ? { worldKind: world.kind } : {}) });
+  }
+
+  /**
+   * Let a task's computer cost up to `maxPriceMicrosPerHour` an hour of
+   * compute credit (its ceiling; null: no ceiling), and try again at once if it
+   * waits for a machine: the "Run on <provider> at $X/h" fix of a task that
+   * waits because only dearer computers have room.
+   */
+  async setComputerPrice(token: string, taskId: string, maxPriceMicrosPerHour: number | null): Promise<{ maxPriceMicrosPerHour: number | null; applied: string[] }> {
+    const task = (await this.deps.store.getTask(taskId));
+    if (!task) throw new NotFoundError(`no task ${taskId}`);
+    await this.require(token, 'edit_task', { projectId: task.projectId, taskId });
+    if (maxPriceMicrosPerHour !== null && (!Number.isSafeInteger(maxPriceMicrosPerHour) || maxPriceMicrosPerHour < 0))
+      throw new ValidationError('maxPriceMicrosPerHour must be a whole number of USD micros, or null for no ceiling');
+    let own: ComputerSpec = {};
+    try { own = normalizeComputer(task.params?.computer) ?? {}; } catch { own = {}; }
+    const { maxPriceMicrosPerHour: _old, ...rest } = own;
+    const next = { ...rest, ...(maxPriceMicrosPerHour !== null ? { maxPriceMicrosPerHour } : {}) };
+    // A draft (or a waiting task) has no running workflow: its stored Computer is all there is.
+    if (task.params?.draft || !task.lastView) {
+      (await this.deps.store.patchTaskParams(taskId, { computer: Object.keys(next).length ? next as ValueMap[string] : null }));
+      return { maxPriceMicrosPerHour, applied: ['computer'] };
+    }
+    const { applied } = await this.updateParams(token, taskId, { computer: next as ValueMap[string] }, { priceAsGiven: true });
+    // Waiting for a machine: try again now, at the new price.
+    if (task.lastView?.waitingFor?.kind === 'retry')
+      (await this.signalTask(token, taskId, 'retry').catch(() => undefined));
+    return { maxPriceMicrosPerHour, applied };
+  }
+
   /** Whether a task with these params runs without a computer: its own
    * Computer, else its project's and organization's default. */
   private async computerlessParams(project: Project, params: Record<string, unknown>): Promise<boolean> {
@@ -1861,6 +1929,10 @@ export class KarmaxApi {
       /** Start from this task template (the project's or its organization's);
        *  every other argument overrides it, `params` field by field. */
       templateId?: string;
+      /** The computer quote a person saw (GET …/computer-route): a start that
+       * would now cost more is refused (409, with the new quote); otherwise
+       * its price becomes the task's ceiling (wiki features/compute-routing § Quote). */
+      computerQuote?: ComputeQuote;
     },
     receivedAt?: { monoMs: number; wallMs: number },
     /** Platform-internal: the role an Avatār called in from a route plays
@@ -2065,6 +2137,13 @@ export class KarmaxApi {
     // effective list the world will. An empty list is a supported zero-repo run.
     if (!args.draft) (await this.assertRepositoriesValid(manifest, project, resolved));
     if (!args.draft) (await this.assertTargetsExist(project, resolved, taskOverrides._forkWorld));
+    // Started with the quote its person saw: not if it now costs more; the quote is its ceiling.
+    const quote = readQuote(args.computerQuote);
+    if (!args.draft && quote) {
+      const computer = await quotedComputer(this.routeDeps(), project, await this.deps.store.effectiveProjectConfig(project),
+        normalizeComputer(taskOverrides.computer), quote);
+      if (computer) taskOverrides.computer = computer as ValueMap[string];
+    }
 
     const title = args.title?.trim() || derivedTaskTitle({ ...resolved, coordinator: taskOverrides.coordinator });
     const rolePrompt = coordinatorRoleMarker(taskOverrides, String(taskOverrides.prompt ?? resolved.prompt ?? ''));
@@ -3123,11 +3202,24 @@ export class KarmaxApi {
   }
 
   /** Start a previously-saved draft (SPEC §10.4). */
-  async queueTask(token: string, taskId: string): Promise<TaskRecord> {
+  async queueTask(token: string, taskId: string, options: { computerQuote?: unknown } = {}): Promise<TaskRecord> {
     // Read first: queueing clears the wait (Store.clearDraft).
     const stored = (await this.deps.store.getTask(taskId));
     // Its forks answer, review and decide; the Avatār itself never runs.
     if (stored?.params?.judge) throw new ValidationError('The project’s Avatār is never run: its forks answer, review and decide');
+    // Started with the quote its person saw (createTask's computerQuote).
+    const quote = readQuote(options.computerQuote);
+    if (quote && stored?.params?.draft) {
+      await this.require(token, 'create_task', { projectId: stored.projectId, taskId });
+      const project = (await this.deps.store.getProject(stored.projectId));
+      if (project) {
+        let own: ComputerSpec | undefined;
+        try { own = normalizeComputer(stored.params.computer); } catch { own = undefined; }
+        const computer = await quotedComputer(this.routeDeps(), project, await this.deps.store.effectiveProjectConfig(project), own, quote);
+        if (computer?.maxPriceMicrosPerHour !== own?.maxPriceMicrosPerHour)
+          (await this.deps.store.patchTaskParams(taskId, { computer: computer as ValueMap[string] }));
+      }
+    }
     const awaited = stored?.params?._awaitingApproval;
     const queued = (await this.queueStoredTask(token, taskId));
     if (typeof awaited === 'string') (await this.withdrawApprovalWait(token, queued, awaited));
@@ -10189,7 +10281,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
    * re-derive the window.
    */
   async updateParams(token: string, taskId: string, patch: Record<string, unknown>,
-    options: { acceptAttenuation?: boolean | string[]; replace?: boolean } = {}): Promise<{ applied: string[] }> {
+    options: { acceptAttenuation?: boolean | string[]; replace?: boolean; priceAsGiven?: boolean } = {}): Promise<{ applied: string[] }> {
     const task = (await this.deps.store.getTask(taskId));
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     const caller = (await this.require(token, 'edit_task', { projectId: task.projectId, taskId }));
@@ -10238,6 +10330,22 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       try { own = normalizeComputer(task.params?.computer) ?? {}; } catch { own = {}; }
       const next: ComputerSpec = { ...(own.flavor ? { flavor: own.flavor } : {}), ...(own.network ? { network: own.network } : {}),
         ...(await this.taskComputer(project, { computer: patch.computer })) };
+      // Its price ceiling (wiki features/compute-routing § Quote) stays unless
+      // the edit names one: as it was when the machine asked for is the same,
+      // else at what the new one costs now, where its world is. A resize must
+      // not leave a task waiting at a ceiling its new size can never meet,
+      // nor drop the ceiling that keeps Any from a dearer provider.
+      if (next.maxPriceMicrosPerHour == null && own.maxPriceMicrosPerHour != null && !options.priceAsGiven) {
+        const same = (['provider', 'cpu', 'memoryMb', 'diskGb', 'region'] as const).every((key) => next[key] === own[key]);
+        let price = own.maxPriceMicrosPerHour;
+        if (!same) {
+          const world = await this.deps.store.currentWorld(taskId);
+          const route = await computerRoute(this.routeDeps(), project, applyComputer(await this.deps.store.effectiveProjectConfig(project), next),
+            { taskId, ...(world ? { worldKind: world.kind } : {}) }).catch(() => undefined);
+          if (route?.quote) price = route.quote.priceMicrosPerHour;
+        }
+        next.maxPriceMicrosPerHour = price;
+      }
       patch.computer = Object.keys(next).length ? next : null;
     }
     // An in-flight edit can introduce a `resumeFrom` pointer at another task —

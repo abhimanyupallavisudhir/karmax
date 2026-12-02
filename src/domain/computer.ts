@@ -27,6 +27,12 @@ export interface ComputerSpec {
   network?: NonNullable<ProjectConfig['network']>;
   /** Where "Any" may run it; a named provider runs where its account is. */
   region?: ComputeRegion;
+  /** The most an hour of its computer may take from the organization's
+   * compute credit, in USD micros (wiki features/compute-routing § Quote):
+   * the price the person saw when it started, unless set. Routing, restores
+   * and moves never pick a dearer machine; with none at or below it the task
+   * waits for a machine. A task's own setting only (not a default). */
+  maxPriceMicrosPerHour?: number;
 }
 
 /** The provider of a task without a computer (wiki features/computerless-tasks):
@@ -77,7 +83,7 @@ export function isVmWorldProvider(provider: string | undefined): boolean {
 /** What a task may still change once its world exists: the machine's size and
  * how long it sleeps. A different provider, experience or network policy is a
  * different computer, not a resize. */
-export const IN_FLIGHT_COMPUTER_KEYS = ['cpu', 'memoryMb', 'diskGb', 'hibernateAfterDays'] as const;
+export const IN_FLIGHT_COMPUTER_KEYS = ['cpu', 'memoryMb', 'diskGb', 'hibernateAfterDays', 'maxPriceMicrosPerHour'] as const;
 
 /** The size karmax's default E2B template is built with. A shape equal to it
  * needs no sized template; anything else does (see `e2b-template.ts`). */
@@ -89,6 +95,7 @@ const LIMITS = {
   memoryMb: { min: 512, max: 262_144, integer: true, label: 'Memory' },
   diskGb: { min: 1, max: 10_240, integer: true, label: 'Disk' },
   hibernateAfterDays: { min: 0, max: 365, integer: false, label: 'Hibernate after' },
+  maxPriceMicrosPerHour: { min: 0, max: 1_000_000_000, integer: true, label: 'Max price (micros per hour)' },
 } as const;
 
 /** Validate and canonicalize a computer value from a form, API caller or stored
@@ -147,6 +154,7 @@ export function computerOf(config: Partial<ProjectConfig> | undefined): Computer
   if (config.hibernateAfterMs != null) out.hibernateAfterDays = config.hibernateAfterMs / DAY_MS;
   if (config.network) out.network = { ...config.network };
   if (config.region) out.region = config.region;
+  if (config.maxPriceMicrosPerHour != null) out.maxPriceMicrosPerHour = config.maxPriceMicrosPerHour;
   return out;
 }
 
@@ -166,6 +174,7 @@ export function computerConfig(spec: ComputerSpec | undefined): Partial<ProjectC
   if (spec.hibernateAfterDays != null) out.hibernateAfterMs = Math.round(spec.hibernateAfterDays * DAY_MS);
   if (spec.network) out.network = { ...spec.network };
   if (spec.region) out.region = spec.region;
+  if (spec.maxPriceMicrosPerHour != null) out.maxPriceMicrosPerHour = spec.maxPriceMicrosPerHour;
   return out;
 }
 
@@ -272,4 +281,32 @@ export function computerResizable(view: { status?: string; pointOfNoReturnPassed
 export function defaultLoginSandboxes(): number {
   const value = Number(process.env.KARMAX_LOGIN_SANDBOXES_PER_ORG);
   return Number.isSafeInteger(value) && value > 0 ? value : 2;
+}
+
+/** "$0.09/h", "$0.097/h", "$1.50/h": an hourly price in USD micros, as people
+ * read it. Quotes are whole tenths of a cent (compute-router.ts chargeOf), so
+ * the text is exact and reads back with `parseHourlyPrice`. */
+export function hourlyPrice(micros: number): string {
+  const dollars = (Math.max(0, micros) / 1e6).toFixed(3).replace(/0$/, '');
+  return `$${dollars}/h`;
+}
+
+/** The USD micros of an `hourlyPrice` text ("$0.097/h" → 97000). */
+export function parseHourlyPrice(text: string): number | undefined {
+  const match = /\$(\d+(?:\.\d{1,6})?)\/h\b/.exec(text);
+  return match ? Math.round(Number(match[1]) * 1e6) : undefined;
+}
+
+/** What the computer_route tool does (wiki features/compute-routing § Quote). */
+export const COMPUTER_ROUTE_DESCRIPTION = 'Where a task with this Computer would run in a project if it started now, the machine it would get and what an hour '
+  + 'of it takes from the compute credit (priceMicrosPerHour: tavya\'s price; 0 on the organization\'s own account), the others it would try and '
+  + 'the ones it can\'t use, with reasons. Read-only: nothing is reserved. Pass its `quote` as `computerQuote` when starting the task: a start that '
+  + 'would now cost more is refused (409) with the new quote, and the quote becomes the task\'s price ceiling (computer.maxPriceMicrosPerHour).';
+
+/** A Computer as computer-route query parameters. */
+export function computerRouteQuery(computer: Record<string, unknown> | undefined): string {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(computer ?? {})) if (value != null && typeof value !== 'object') query.set(key, String(value));
+  const text = query.toString();
+  return text ? `?${text}` : '';
 }

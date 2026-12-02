@@ -295,10 +295,15 @@ export class WorldCheckpointService {
       const routed = await this.restoreRouted(checkpointId, handle);
       if (routed) return routed;
     }
-    if (!target || target === handle.kind) return this.restore(checkpointId, handle.kind);
+    if (!target || target === handle.kind) {
+      await this.assertWithinCeiling(checkpointId, handle.id, handle.kind);
+      return this.restore(checkpointId, handle.kind);
+    }
     const event = (type: string, payload: Record<string, unknown>) => this.store.appendEvent({ taskId: handle.id, type, ts: Date.now(),
       payload: { from: handle.kind, to: target, checkpointId, ...payload } });
     try {
+      // A move dearer than the task's ceiling is refused like a full provider: it stays where it was.
+      await this.assertWithinCeiling(checkpointId, handle.id, target);
       const restored = await this.restore(checkpointId, target as WorldKind);
       await event('world.moved', { generation: restored.generation });
       await this.addNotice(handle.id, `This task moved to ${providerLabel(target)}. You are on a new machine with the same files your `
@@ -314,6 +319,7 @@ export class WorldCheckpointService {
       await event('world.move_failed', { error: reason });
       await this.addNotice(handle.id, `This task could not move to ${providerLabel(target)} (${reason}), so it stays on `
         + `${providerLabel(handle.kind)}, restored from its last checkpoint. Its Computer is set back to ${providerLabel(handle.kind)}.`);
+      await this.assertWithinCeiling(checkpointId, handle.id, handle.kind);
       return this.restore(checkpointId, handle.kind);
     }
   }
@@ -354,6 +360,22 @@ export class WorldCheckpointService {
         + 'Git-ignored files (installed dependencies, build output, caches) and running processes did not carry over: reinstall or restart what you need.');
     }
     return restored;
+  }
+
+  /** A world restored on `provider` (the task's own, not routed) must not
+   * cost more an hour than the task's price ceiling (wiki
+   * features/compute-routing § Quote): it waits for a machine instead, as
+   * on a full provider, until a person raises it. */
+  private async assertWithinCeiling(checkpointId: string, taskId: string, provider: string): Promise<void> {
+    if (!this.router) return;
+    const checkpoint = await this.store.getWorldCheckpoint(checkpointId);
+    const project = checkpoint ? await this.store.getProject(checkpoint.projectId) : undefined;
+    if (!project?.organizationId) return;
+    const config = await this.store.effectiveTaskConfig(project, taskId);
+    if (config.maxPriceMicrosPerHour == null) return;
+    const dataNeed = await setupDataNeed(this.store, checkpoint!.projectId, checkpointRevisions(checkpoint!));
+    const above = await this.router.aboveCeiling(project.organizationId, provider, config, dataNeed ? { holdsData: dataNeed } : {});
+    if (above) throw above;
   }
 
   /** Whether this world's task could run on another account now: its

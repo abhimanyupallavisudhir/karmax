@@ -1,12 +1,13 @@
 import { ProviderCapacityFull, ProviderOutage } from '../agent/limits.js';
 import { BRAND } from '../domain/brand.js';
-import { machineShape, type ComputeRegion, type MachineShape } from '../domain/computer.js';
-import { cloudProviders, ComputerUnfit, dataSize, DISK_CANNOT_HOLD_DATA, diskHolding, type DataDiskNeed, listPriceMicrosPerHour, noMachineFor, providerLabel, providerRegion, providerWakeSeconds,
-  type AccountPool, type ComputerFeatures, type ComputerLimits } from '../domain/computer-limits.js';
+import { hourlyPrice, machineShape, type ComputeRegion, type MachineShape } from '../domain/computer.js';
+import { cloudProviders, ComputerUnfit, dataSize, DISK_CANNOT_HOLD_DATA, diskHolding, type DataDiskNeed, listPriceMicrosPerHour, machineSize, noMachineFor,
+  providerDefaults, providerLabel, providerRegion, providerWakeSeconds, type AccountPool, type ComputerFeatures, type ComputerLimits } from '../domain/computer-limits.js';
+import { COMPUTE_PRICE_MULTIPLIER, computeChargeMicros } from '../domain/entitlements.js';
 import type { ProjectConfig } from '../domain/types.js';
 import type { Store } from '../store/db.js';
 import { MANAGED_COMPUTE } from './connections.js';
-import { assertComputeCredit, ComputeCreditExhausted, ManagedComputeBusy, managedRoom } from './managed-compute.js';
+import { assertComputeCredit, ComputeCreditExhausted, listRate, ManagedComputeBusy, managedRoom } from './managed-compute.js';
 import { accountRoom } from './account-room.js';
 import { accountKey, dequeue, enqueue } from './compute-queue.js';
 
@@ -82,9 +83,19 @@ export interface ComputeOption {
 export interface ComputeCandidate {
   provider: string;
   funding: ComputeFunding;
-  /** List price of this size per hour, in USD micros. */
+  /** List price of this size per hour, in USD micros: what candidates are ranked by. */
   priceMicrosPerHour?: number;
   doubt?: string;
+  /** With pricing (ComputePricing): what an hour of it takes from the
+   * organization's compute credit — tavya's price, whole tenths of a cent
+   * (chargeOf); 0 on its own account. What a quote and a ceiling are in. */
+  chargeMicrosPerHour?: number;
+  /** With pricing: the provider's own price an hour (what credit holds are
+   * made at; on its own account, what the organization's bill grows by). */
+  costMicrosPerHour?: number;
+  /** With pricing: the machine it would get (a provider that sells fixed
+   * sizes rounds up; the disk holds the project's data). */
+  machine?: Required<MachineShape>;
 }
 
 export interface RejectedOption {
@@ -93,6 +104,45 @@ export interface RejectedOption {
   reason: string;
   busy?: boolean;
   outOfCredit?: string;
+  /** It fits and has room, but costs more than the task's ceiling. */
+  aboveCeiling?: boolean;
+  /** With pricing, for one that fits (busy or above the ceiling): what an hour of it would take. */
+  chargeMicrosPerHour?: number;
+  costMicrosPerHour?: number;
+  machine?: Required<MachineShape>;
+}
+
+/** What candidates cost this organization (wiki features/compute-routing § Quote). */
+export interface ComputePricing {
+  /** tavya's multiplier on managed compute for it (its markup, else COMPUTE_PRICE_MULTIPLIER). */
+  multiplier: number;
+  /** Whether managed compute is charged to a credit here: not on an
+   * installation whose credit is unmetered. */
+  metered: boolean;
+  /** The task's ceiling (Computer.maxPriceMicrosPerHour): dearer ones are
+   * not candidates. */
+  ceiling?: number;
+}
+
+/** A quote is in whole tenths of a cent, rounded up, so the price people
+ * read ("$0.097/h") is exactly the one a quote and a ceiling hold. */
+export const QUOTE_STEP_MICROS = 1000;
+
+/** The machine `option` would give a task of `needs`, and what an hour of it
+ * costs: the provider's price (managed-compute.ts listRate, what credit is
+ * held at) and the credit it takes (× the multiplier, on managed compute
+ * only), rounded up to QUOTE_STEP_MICROS. */
+export function chargeOf(needs: ComputeNeeds, option: Pick<ComputeOption, 'provider' | 'funding'>, pricing: Pick<ComputePricing, 'multiplier' | 'metered'>):
+  { machine: Required<MachineShape>; costMicrosPerHour: number; chargeMicrosPerHour: number } {
+  const defaults = providerDefaults(option.provider) ?? { cpu: 2, memoryMb: 2048, diskGb: 20 };
+  const asked = { cpu: needs.cpu ?? defaults.cpu, memoryMb: needs.memoryMb ?? defaults.memoryMb,
+    diskGb: diskHolding(option.provider, needs.diskGb, needs.holdsData?.diskGb) ?? defaults.diskGb };
+  const machine = { ...asked, ...machineSize(option.provider, asked) };
+  const rate = listRate(option.provider, asked);
+  const cost = rate.activeMicrosPerHour + rate.diskMicrosPerHour;
+  const up = (micros: number) => Math.ceil(micros / QUOTE_STEP_MICROS) * QUOTE_STEP_MICROS;
+  return { machine, costMicrosPerHour: cost,
+    chargeMicrosPerHour: option.funding === 'managed' && pricing.metered ? up(computeChargeMicros(cost, pricing.multiplier)) : 0 };
 }
 
 export interface ComputeRoute {
@@ -104,6 +154,8 @@ export interface ComputeRoute {
   prefer?: string;
   /** The task routed: it waits in the queue of each account that has no room for it. */
   taskId?: string;
+  /** The task's price ceiling, when it has one (ComputePricing.ceiling). */
+  ceiling?: number;
 }
 
 /** A provider refusal is remembered this long, during which it is tried last. */
@@ -133,20 +185,25 @@ export function unfit(needs: ComputeNeeds, option: ComputeOption): string | unde
 const dataReasonEnd = (data: DataDiskNeed) => `, and its data needs ${data.diskGb}`;
 
 /** Filter and order the options (the rule above). Pure, so it is tested alone. */
-export function rankComputeOptions(needs: ComputeNeeds, options: ComputeOption[], prefer?: string): ComputeRoute {
+export function rankComputeOptions(needs: ComputeNeeds, options: ComputeOption[], prefer?: string, pricing?: ComputePricing): ComputeRoute {
   const order = cloudProviders();
   const rejected: RejectedOption[] = [];
   const candidates: ComputeCandidate[] = [];
   for (const option of options) {
-    const reason = unfit(needs, option) ?? option.busy;
+    const misfit = unfit(needs, option);
+    // What it would cost, for one that fits: a busy one is still what a wait may get.
+    const priced = pricing && !misfit ? chargeOf(needs, option, pricing) : undefined;
+    const above = priced && pricing?.ceiling != null && priced.chargeMicrosPerHour > pricing.ceiling;
+    const reason = misfit ?? (above ? `${hourlyPrice(priced.chargeMicrosPerHour)}, above ${hourlyPrice(pricing!.ceiling!)}` : option.busy);
     if (reason) {
       rejected.push({ provider: option.provider, funding: option.funding, reason,
-        ...(!unfit(needs, option) && option.busy ? { busy: true, ...(option.outOfCredit ? { outOfCredit: option.outOfCredit } : {}) } : {}) });
+        ...(!misfit && option.busy ? { busy: true, ...(option.outOfCredit ? { outOfCredit: option.outOfCredit } : {}) } : {}),
+        ...(above ? { aboveCeiling: true } : {}), ...(priced ?? {}) });
       continue;
     }
     const price = listPriceMicrosPerHour(option.provider, { ...needs, diskGb: diskHolding(option.provider, needs.diskGb, needs.holdsData?.diskGb) });
     candidates.push({ provider: option.provider, funding: option.funding,
-      ...(price != null ? { priceMicrosPerHour: price } : {}), ...(option.doubt ? { doubt: option.doubt } : {}) });
+      ...(price != null ? { priceMicrosPerHour: price } : {}), ...(option.doubt ? { doubt: option.doubt } : {}), ...(priced ?? {}) });
   }
   const rank = (candidate: ComputeCandidate): number[] => [
     candidate.provider === prefer ? 0 : 1,
@@ -161,7 +218,7 @@ export function rankComputeOptions(needs: ComputeNeeds, options: ComputeOption[]
     for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return x[i]! - y[i]!;
     return 0;
   });
-  return { needs, candidates, rejected, ...(prefer ? { prefer } : {}) };
+  return { needs, candidates, rejected, ...(prefer ? { prefer } : {}), ...(pricing?.ceiling != null ? { ceiling: pricing.ceiling } : {}) };
 }
 
 /** "Hetzner (yours)" / "AWS (included)". */
@@ -211,7 +268,7 @@ export class ComputeRouter {
 
   /** Every cloud account the organization can reach, with what is known about
    * its room for a machine of `needs`. */
-  async options(organizationId: string, needs: ComputeNeeds = {}, task?: { taskId: string; worldId?: string }): Promise<ComputeOption[]> {
+  async options(organizationId: string, needs: ComputeNeeds = {}, task?: { taskId?: string; worldId?: string; peek?: boolean }): Promise<ComputeOption[]> {
     const views = (await this.connections.list(organizationId))
       .filter((view) => cloudProviders().includes(view.provider) && view.enabled && view.credentialConfigured);
     const managed = views.some((view) => view.managed);
@@ -227,7 +284,7 @@ export class ComputeRouter {
       if (funding === 'managed') {
         // Room in the credit for this machine's first minutes, as admission
         // will judge it (holds, top-ups: managed-compute.ts).
-        const short = await assertComputeCredit(this.store, organizationId, view.provider, this.now(), { shape: needs })
+        const short = await assertComputeCredit(this.store, organizationId, view.provider, this.now(), { shape: needs, ...(task?.peek ? { peek: true } : {}) })
           .then(() => undefined, (error: unknown) => { if (error instanceof ComputeCreditExhausted) return error; throw error; });
         if (short) return { ...option, busy: 'out of credits this month', outOfCredit: short.message };
         // The account's budget, its queue and this organization's fair share of it.
@@ -250,11 +307,61 @@ export class ComputeRouter {
     }));
   }
 
+  /** The candidates for a task of `config`, in the order they are tried:
+   * each priced for this organization, and none dearer than the task's
+   * ceiling (`config.maxPriceMicrosPerHour`). With `task.peek` it only looks:
+   * it joins no queue and asks for no top-up. */
   async route(organizationId: string, config: Partial<ProjectConfig> | undefined, prefer?: string,
-    task?: { taskId: string; worldId?: string }, more: Pick<ComputeNeeds, 'reachesTavya' | 'holdsData'> = {}): Promise<ComputeRoute> {
+    task?: { taskId: string; worldId?: string; peek?: boolean }, more: Pick<ComputeNeeds, 'reachesTavya' | 'holdsData'> = {},
+    only?: string): Promise<ComputeRoute> {
     const needs = { ...computeNeeds(config), ...(more.reachesTavya ? { reachesTavya: more.reachesTavya } : {}),
       ...(more.holdsData ? { holdsData: more.holdsData } : {}) };
-    return { ...rankComputeOptions(needs, await this.options(organizationId, needs, task), prefer), ...(task ? { taskId: task.taskId } : {}) };
+    const pricing = await this.pricing(organizationId, config?.maxPriceMicrosPerHour);
+    const options = (await this.options(organizationId, needs, task)).filter((option) => !only || option.provider === only);
+    return { ...rankComputeOptions(needs, options, prefer, pricing), ...(task && !task.peek ? { taskId: task.taskId } : {}) };
+  }
+
+  /** What this organization pays for an hour of managed compute, and the ceiling. */
+  async pricing(organizationId: string, ceiling?: number): Promise<ComputePricing> {
+    const metered = this.store.hosted && (await this.store.organizationEntitlements(organizationId)).computeCreditMicros != null;
+    return { multiplier: metered ? await this.store.computePriceMultiplier(organizationId, this.now()) : COMPUTE_PRICE_MULTIPLIER, metered,
+      ...(ceiling != null ? { ceiling } : {}) };
+  }
+
+  /**
+   * Where a task of `config` would run if it started now, and what an hour of
+   * it would take from the compute credit (wiki features/compute-routing §
+   * Quote). Read-only: it joins no queue, remembers nothing and asks for no
+   * top-up, so a form may ask as often as it likes. `prefer`: the provider a
+   * task's world is on (a resize or restore stays there when it can).
+   */
+  async preview(organizationId: string, config: Partial<ProjectConfig> | undefined,
+    options: { prefer?: string; taskId?: string; worldId?: string; more?: Pick<ComputeNeeds, 'reachesTavya' | 'holdsData'> } = {}): Promise<RoutePreview> {
+    // A named provider is the task's choice: only its account is judged.
+    const named = config?.worldProvider && config.worldProvider !== ANY ? config.worldProvider : undefined;
+    const route = await this.route(organizationId, config, options.prefer,
+      { taskId: options.taskId ?? PREVIEW_TASK, ...(options.worldId ? { worldId: options.worldId } : {}), peek: true }, options.more, named);
+    const preview = previewOf(route);
+    return named && route.candidates.length ? { ...preview, reason: 'the provider its Computer names' } : preview;
+  }
+
+  /** Why `provider` (a task's own, not routed) may not take a task of
+   * `config` now: dearer than its ceiling. Undefined when it may, or when the
+   * task has no ceiling or the provider is not one this organization reaches. */
+  async aboveCeiling(organizationId: string, provider: string, config: Partial<ProjectConfig> | undefined,
+    more: Pick<ComputeNeeds, 'reachesTavya' | 'holdsData'> = {}): Promise<ComputeAboveCeiling | undefined> {
+    const ceiling = config?.maxPriceMicrosPerHour;
+    if (ceiling == null) return undefined;
+    const views = await this.connections.list(organizationId);
+    const view = views.find((value) => value.provider === provider && value.enabled && value.credentialConfigured);
+    if (!view) return undefined;
+    const needs = { ...computeNeeds(config), ...more };
+    const option = { provider, funding: (view.managed ? 'managed' : 'own') as ComputeFunding };
+    const { chargeMicrosPerHour } = chargeOf(needs, option, await this.pricing(organizationId));
+    if (chargeMicrosPerHour <= ceiling) return undefined;
+    const label = optionLabel(option);
+    return new ComputeAboveCeiling(`${label} costs ${hourlyPrice(chargeMicrosPerHour)}, above this task's ${hourlyPrice(ceiling)}. `
+      + `Run on ${label} at ${hourlyPrice(chargeMicrosPerHour)} to start it, or change its Computer.`);
   }
 
   /** Why `provider`'s account can never be the world of a task that needs
@@ -361,12 +468,24 @@ export function routeReason(route: ComputeRoute, chosen: ComputeCandidate,
 
 function noRoomMessage(route: ComputeRoute, full: Array<{ candidate: ComputeCandidate; detail: string }>): string {
   const busy = route.rejected.filter((option) => option.busy);
-  if (!route.candidates.length && !busy.length) return noFitMessage(route);
+  const dearer = dearerWithRoom(route);
+  if (!route.candidates.length && !busy.length && !dearer) return noFitMessage(route);
   const parts = [
     ...full.map((entry) => `${optionLabel(entry.candidate)}: ${entry.detail.replace(/\.$/, '')}`),
     ...busy.map((option) => `${optionLabel(option)}: ${option.reason}`),
   ];
-  return `Every computer this task can use is full (${parts.join('; ')}). Waiting for one to free up.`;
+  if (!dearer) return `Every computer this task can use is full (${parts.join('; ')}). Waiting for one to free up.`;
+  // Only dearer ones than the task's ceiling are left: it waits, and a person may raise it.
+  const run = `run on ${optionLabel(dearer)} at ${hourlyPrice(dearer.chargeMicrosPerHour!)}`;
+  const ceiling = hourlyPrice(route.ceiling!);
+  return parts.length ? `Every computer this task can use at up to ${ceiling} is full (${parts.join('; ')}). Waiting for one to free up, or ${run}.`
+    : `No computer this task can use costs up to ${ceiling}. Waiting for one, or ${run}.`;
+}
+
+/** The cheapest account above the task's ceiling that would take it now. */
+function dearerWithRoom(route: ComputeRoute): RejectedOption | undefined {
+  return route.rejected.filter((option) => option.aboveCeiling && !option.busy && option.chargeMicrosPerHour != null)
+    .sort((a, b) => a.chargeMicrosPerHour! - b.chargeMicrosPerHour!)[0];
 }
 
 function noFitMessage(route: ComputeRoute): string {
@@ -379,6 +498,8 @@ function noFitMessage(route: ComputeRoute): string {
  * out when some candidate is only full, else a plain error that asks people. */
 function noRoom(route: ComputeRoute, full: Array<{ candidate: ComputeCandidate; detail: string }>): Error {
   const busy = route.rejected.filter((option) => option.busy);
+  // A dearer one would take it: wait (prices are what a person decides), with the way to start it now.
+  if (dearerWithRoom(route)) return new ComputeAboveCeiling(noRoomMessage(route, full));
   if (!full.length && !busy.length) {
     // Too small for the project's data everywhere: no retry makes it fit.
     const data = route.needs.holdsData;
@@ -393,3 +514,80 @@ function noRoom(route: ComputeRoute, full: Array<{ candidate: ComputeCandidate; 
   const message = noRoomMessage(route, full);
   return full.length ? new ProviderCapacityFull(message) : new ManagedComputeBusy(message);
 }
+
+/** The task's own id for a preview, which is not a task: it judges an
+ * account's queue as a new task joining it would (account-room.ts). */
+const PREVIEW_TASK = 'preview';
+
+/** Every account that could take the task costs more than its ceiling
+ * (Computer.maxPriceMicrosPerHour). Like a full provider, it waits for a
+ * machine ('world-capacity'), and the message names the way to start it now:
+ * "run on <account> at $X/h" (the console's setup fix raises the ceiling). */
+export class ComputeAboveCeiling extends ProviderCapacityFull {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ComputeAboveCeiling';
+  }
+}
+
+/** One account in a preview, as the API gives it. */
+export interface PreviewOption {
+  provider: string;
+  funding: ComputeFunding;
+  /** The machine it would get. */
+  machine?: Required<MachineShape>;
+  /** What an hour takes from the compute credit (tavya's price; 0 on its own account). */
+  priceMicrosPerHour?: number;
+  /** The provider's own price an hour. */
+  listMicrosPerHour?: number;
+  /** Why it is not the choice (rejected ones), or why it is tried later. */
+  reason?: string;
+}
+
+/** Where a task would run now and what it would cost: the quote a form shows
+ * and sends back when it starts the task (`quote`). */
+export interface RoutePreview extends PreviewOption {
+  /** Why this one ("cheapest that fits"), or why none ("Every computer … is full"). */
+  reason: string;
+  /** No account has room now: the task would wait for a machine. Its quote is
+   * then the dearest of those it waits for. */
+  waits?: boolean;
+  /** The task's ceiling, when it has one. */
+  ceilingMicrosPerHour?: number;
+  /** The others it would try, in order. */
+  next: PreviewOption[];
+  /** The ones it can't use, and why. */
+  rejected: PreviewOption[];
+  /** What to start it with: the price it may cost at most. Absent when no
+   * computer fits at all. */
+  quote?: { provider: string; priceMicrosPerHour: number };
+}
+
+const previewOption = (option: ComputeCandidate | RejectedOption): PreviewOption => ({
+  provider: option.provider, funding: option.funding,
+  ...(option.machine ? { machine: option.machine } : {}),
+  ...(option.chargeMicrosPerHour != null ? { priceMicrosPerHour: option.chargeMicrosPerHour } : {}),
+  ...(option.costMicrosPerHour != null ? { listMicrosPerHour: option.costMicrosPerHour } : {}),
+  ...('reason' in option ? { reason: option.reason } : 'doubt' in option && option.doubt ? { reason: option.doubt } : {}),
+});
+
+/** A route as a preview (above). */
+export function previewOf(route: ComputeRoute): RoutePreview {
+  const [chosen, ...next] = route.candidates;
+  const ceiling = route.ceiling != null ? { ceilingMicrosPerHour: route.ceiling } : {};
+  const rejected = route.rejected.map(previewOption);
+  if (chosen) return { ...previewOption(chosen), reason: routeReason(route, chosen, []), next: next.map(previewOption), rejected, ...ceiling,
+    quote: { provider: chosen.provider, priceMicrosPerHour: chosen.chargeMicrosPerHour ?? 0 } };
+  const error = noRoom(route, []);
+  // None has room: it would wait for whichever frees first, so it may cost
+  // as much as the dearest of them.
+  const waitsFor = route.rejected.filter((option) => option.busy && !option.aboveCeiling && option.chargeMicrosPerHour != null);
+  const dearest = waitsFor.reduce<RejectedOption | undefined>((most, option) =>
+    (!most || option.chargeMicrosPerHour! > most.chargeMicrosPerHour! ? option : most), undefined);
+  const capacity = error instanceof ProviderCapacityFull;
+  return { provider: ANY, funding: dearest?.funding ?? 'managed', reason: error.message, next: [], rejected, ...ceiling,
+    ...(capacity ? { waits: true } : {}),
+    ...(capacity ? { quote: { provider: ANY, priceMicrosPerHour: dearest?.chargeMicrosPerHour ?? route.ceiling ?? 0 } } : {}) };
+}
+
+const ANY = 'any';
