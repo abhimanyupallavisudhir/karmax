@@ -90,17 +90,32 @@ export async function projectJudge(store: Store, projectId: string): Promise<Pro
   return { task: legacy, duties: normalizeJudge(legacy.params.judge) ?? { ...ALL_DUTIES }, scope: judgeScopeOf(legacy), active: true, legacy: true };
 }
 
-/** The judge as a request route (`avatar:<id>`), when it approves requests
- * and is among the Avatārs that may decide this one. */
-export async function judgeRoute(store: Store, projectId: string, eligibleAvatarIds: string[]): Promise<string | undefined> {
-  const judge = await projectJudge(store, projectId);
-  return judge?.active && judge.duties.approves && eligibleAvatarIds.includes(judge.task.id) ? `avatar:${judge.task.id}` : undefined;
+/** The organization's judge ("Whole organization": the one in its CEO project,
+ * organization scope) as it decides for another of its projects, when it
+ * approves requests. */
+export async function organizationJudge(store: Store, projectId: string): Promise<TaskRecord | undefined> {
+  const organizationId = (await store.getProject(projectId))?.organizationId ?? 'org_personal';
+  const ceo = await store.organizationCoordinatorProject(organizationId);
+  if (!ceo || ceo.id === projectId) return undefined;
+  const judge = await projectJudge(store, ceo.id);
+  return judge?.active && judge.duties.approves && judge.scope === 'organization' ? judge.task : undefined;
 }
 
-/** The judge that approves this project's requests, live. */
-export async function approvingJudge(store: Store, projectId: string): Promise<TaskRecord | undefined> {
-  const judge = await projectJudge(store, projectId);
-  return judge?.active && judge.duties.approves ? judge.task : undefined;
+/** The judges that approve this project's requests, live, nearest first: its
+ * own, then the organization's, which decides what the project's own cannot
+ * (an organization's vault item, organization-wide authority) and everything
+ * in a project without one. */
+export async function approvingJudges(store: Store, projectId: string): Promise<TaskRecord[]> {
+  const own = await projectJudge(store, projectId);
+  const organization = await organizationJudge(store, projectId);
+  return [...(own?.active && own.duties.approves ? [own.task] : []), ...(organization ? [organization] : [])];
+}
+
+/** The nearest judge as a request route (`avatar:<id>`), among the Avatārs
+ * that may decide this one. */
+export async function judgeRoute(store: Store, projectId: string, eligibleAvatarIds: string[]): Promise<string | undefined> {
+  const judge = (await approvingJudges(store, projectId)).find((task) => eligibleAvatarIds.includes(task.id));
+  return judge ? `avatar:${judge.id}` : undefined;
 }
 
 /** The Task defaults that make the judge answer and review. Autonomous

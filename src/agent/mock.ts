@@ -81,7 +81,9 @@ import { spawn } from 'node:child_process';
  * Scripted demos: KARMAX_MOCK_SCRIPT names a JSON file of `{ "match": <regex>,
  * "directives": <text>, "role"?: <role> }`; the directives of every entry whose
  * regex matches the message a turn acts on run before that message's own, so a
- * recorded demo can type natural prompts (design/launch-video).
+ * recorded demo can type natural prompts (design/launch-video). `$1`…`$9` in
+ * directives are the match's groups, so a script can act on what a message
+ * names (a request id in an ask to decide it).
  *
  * A Responder, Reviewer or called-in agent in a shared conversation (software-dev
  * ≥1.27) reads other agents' messages, not directive-bearing prompts, so it also
@@ -163,7 +165,7 @@ export class MockAdapter implements AgentAdapter {
         if (!news.length) break;
         for (const m of news) {
           if (m.role !== 'system' && m.role !== 'agent') {
-            await processText(m.text);
+            await processText(scriptedDirectives(m.text, input.role, input.systemPrompt) + m.text);
             injected++;
           }
           deliveredIndex++;
@@ -620,9 +622,10 @@ function scriptedDirectives(text: string, role: string, systemPrompt: string): s
   const file = process.env.KARMAX_MOCK_SCRIPT;
   if (!file) return '';
   const entries = JSON.parse(readFileSync(file, 'utf8')) as Array<{ match: string; directives: string; role?: string }>;
-  return entries.filter((entry) => (entry.role ?? 'do') === role
-    && new RegExp(entry.match, 'im').test(entry.role ? `${systemPrompt}\n${text}` : text))
-    .map((entry) => `${entry.directives}\n`).join('');
+  return entries.flatMap((entry) => {
+    const match = (entry.role ?? 'do') === role ? new RegExp(entry.match, 'im').exec(entry.role ? `${systemPrompt}\n${text}` : text) : null;
+    return match ? [`${entry.directives.replace(/\$(\d)/g, (_, group: string) => match[Number(group)] ?? '')}\n`] : [];
+  }).join('');
 }
 
 function splitOn(s: string, sep: string): [string, string] {

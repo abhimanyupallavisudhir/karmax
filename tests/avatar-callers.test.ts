@@ -172,7 +172,26 @@ describe('who calls an Avatār', () => {
     const agent = (await f.tokens.mint({ taskId: repair.id, profileId: 'do', role: 'do', principal: 'system:github-recovery',
       projectId: f.project.id, organizationId: 'org_personal', ceiling: held, grantorCaps: held })).token;
     await expect(f.api.requestPermission(agent, { capabilities: ['review:approve'], reason: 'Approve the fix',
-      audience: [`avatar:${avatar.id}`] })).rejects.toThrow('Avatār "Atlas" can\'t be called for this task: no person is behind it, and only people (and their agents) can call Avatārs');
+      audience: [`avatar:${avatar.id}`] })).rejects.toThrow('Avatār "Atlas" can\'t be called for this task: no person is behind it, and its Callable by isn\'t Everyone');
+  });
+
+  it('Callable by Everyone: any task calls it, one tavya started for nobody too; Everyone stands alone', async () => {
+    const f = await fixture();
+    const avatar = await f.saveAvatar({ callableBy: ['user:dev', '@everyone'] });
+    expect((await f.store.getTask(avatar.id))!.params.avatar).toMatchObject({ callableBy: ['@everyone'] });
+    const { token: system } = await f.tokens.mintPrincipal('system:github-recovery', ['*'], f.project.id, 60_000, 'org_personal');
+    const repair = await f.api.createTask(system, { projectId: f.project.id, draft: true, prompt: 'Repair the workflow' });
+    expect(await f.store.taskPersonUserId(repair.id)).toBeUndefined();
+    // Its fork acts for it, live, with no person behind it.
+    const forked = await f.api.createTask(system, { projectId: f.project.id, draft: true, prompt: 'x', params: f.forkSpec(avatar.id) });
+    expect(principalOf(forked)).toBe(`avatar:${avatar.id}`);
+    expect((await liveAvatar(f, forked))?.id).toBe(avatar.id);
+    // And it may decide its agent's requests.
+    await f.atWork(repair);
+    const held = await f.authorization.capabilities('user:dev', f.project.id, 'org_personal');
+    const agent = (await f.tokens.mint({ taskId: repair.id, profileId: 'do', role: 'do', principal: 'system:github-recovery',
+      projectId: f.project.id, organizationId: 'org_personal', ceiling: held, grantorCaps: held })).token;
+    expect((await f.api.permissionGrantorsFor(agent, { capabilities: ['review:approve'] })).avatars.map((candidate) => candidate.id)).toEqual([avatar.id]);
   });
 
   it('routes a request to the project’s judge for the person a task acts for', async () => {

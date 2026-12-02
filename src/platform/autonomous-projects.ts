@@ -5,6 +5,7 @@ import type { AuthorizationSelection, TaskRecord } from '../domain/types.js';
 import { BRAND } from '../domain/brand.js';
 import { ALL_DUTIES, JUDGE_AVATAR, JUDGE_TEMPLATE_ID, judgeAvatarPrompt } from '../domain/judge.js';
 import { projectJudge, removeJudge, syncJudgeRoutes } from './judge.js';
+import { EVERYONE, avatarSetting } from './avatars.js';
 import { CEO_KEY, ceoTitle, DEFAULT_COORDINATOR_WAKE_HOURS } from '../domain/coordinator.js';
 import { ensureCeo, untouchedCeoDraft } from './ceo.js';
 import {
@@ -12,6 +13,9 @@ import {
   autonomyWikiPage, organizationCoordinatorPrompt, type AutonomyScope, type ProjectAutonomy,
 } from '../domain/autonomous-projects.js';
 import { CapabilityError, NotFoundError } from './errors.js';
+
+/** An autonomous project's judge: the store's, callable by Everyone. */
+export const AUTONOMOUS_JUDGE_AVATAR = { ...JUDGE_AVATAR, callableBy: [EVERYONE] };
 
 /**
  * Make a project run itself (wiki features/autonomy). Everything goes through
@@ -24,7 +28,8 @@ import { CapabilityError, NotFoundError } from './errors.js';
  *   with every duty — the same install a person makes from the store. A
  *   project's holds Project maintainer on this project and every vault
  *   credential; an organization's, Super-administrator of the organization.
- *   Every task in the project may call it, only as Responder or Reviewer;
+ *   Callable by Everyone — every task, its own included (the error fixer,
+ *   GitHub recovery): nobody else is there to ask — only as Responder or Reviewer;
  *   requests it can decide go to it, and the Responder and a single agent
  *   Review layer fork it (src/platform/judge.ts).
  * - **Budget:** $50 where none is set.
@@ -73,12 +78,13 @@ export async function setUpAutonomy(
     if (existing) {
       avatar = existing.task;
       const untouched = String(avatar.params.prompt ?? '') === judgeAvatarPrompt(existing.scope);
-      await api.updateArmedParams(token, avatar.id, { judge: ALL_DUTIES, ...(untouched ? { prompt: autonomyAvatarPrompt(scope) } : {}) }, { keepArmed: false });
+      await api.updateArmedParams(token, avatar.id, { judge: ALL_DUTIES, avatar: { ...avatarSetting(avatar.params), callableBy: [EVERYONE] },
+        ...(untouched ? { prompt: autonomyAvatarPrompt(scope) } : {}) }, { keepArmed: false });
       await api.setTaskAuthorization(token, avatar.id, authorization, ['use-credential:*']);
     } else {
       avatar = await api.runStoreTask(token, projectId, JUDGE_TEMPLATE_ID, {
         title: scope === 'organization' ? 'Organization Avatār' : 'Project Avatār', authorization, credentialGrants: ['use-credential:*'],
-        params: { prompt: autonomyAvatarPrompt(scope), avatar: JUDGE_AVATAR, judge: ALL_DUTIES },
+        params: { prompt: autonomyAvatarPrompt(scope), avatar: AUTONOMOUS_JUDGE_AVATAR, judge: ALL_DUTIES },
       });
       installedJudge = avatar.id;
     }

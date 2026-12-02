@@ -4238,6 +4238,10 @@ html[data-theme="dark"] .github-signin-btn:active,
 .tf-avatar-options { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: center; gap: 10px 14px; }
 .tf-avatar-options .tb-label { font-size: var(--fs-12); font-weight: 600; color: var(--ink-2); }
 .tf-avatar-options .audience-combo { max-width: 420px; }
+.tf-avatar-callers-box { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; min-width: 0; }
+.tf-avatar-people { flex: 1 1 260px; min-width: 0; }
+.tf-avatar-everyone { display: inline-flex; align-items: center; gap: 5px; font-size: var(--fs-12); color: var(--ink-2); cursor: pointer; white-space: nowrap; }
+.tf-avatar-everyone input { width: auto; margin: 0; padding: 0; }
 .tf-avatar-roles { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: var(--fs-12); color: var(--ink-2); }
 .tf-avatar-roles label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
 .tf-avatar-roles input { width: auto; margin: 0; padding: 0; }
