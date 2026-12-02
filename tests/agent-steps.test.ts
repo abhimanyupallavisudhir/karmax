@@ -14,13 +14,18 @@ import { stepKey } from '../src/store/agent-steps.js';
 // one standard: what counting the task's events from scratch gives.
 
 const DAY = 86_400_000;
-const T = Date.now() - DAY;
+/** A day ago, at the start of a cycle of `activity`'s turn ids (7 of 40 ms):
+ *  the same events every run, as recent as retention expects. */
+const T = Math.floor((Date.now() - DAY) / 280) * 280;
 type Row = Record<string, any>;
 
 /** Both tables as they should be, counted from the events in plain code. */
 async function counted(store: Store, taskId: string) {
+  return countedOf(store, await store.eventsOfType(taskId, 'agent.activity') as Row[]);
+}
+function countedOf(store: Store, events: Row[]) {
   const steps = new Map<string, Row>(), turns = new Map<string, Row>();
-  for (const { seq, ts, payload: p } of await store.eventsOfType(taskId, 'agent.activity') as Row[]) {
+  for (const { seq, ts, payload: p } of events) {
     const known = p.turnId != null && p.attempt != null && p.id != null;
     const turn = known ? stepKey(sql(store).dialect, `${p.turnId}/${p.attempt}`) : '', step = known ? stepKey(sql(store).dialect, String(p.id)) : String(seq);
     const s = steps.get(`${turn} ${step}`) ?? { turn, step, first: seq, last: seq, detail: null, startedAt: ts, endedAt: ts, open: 1 };
@@ -313,23 +318,23 @@ describe.each(storeBackends)('step summaries ($name)', ({ open, name }) => {
     await f.exact(id);
   });
 
+  // Events are not in time order (their ts are jittered), so a turn's first
+  // event can be after a time some of its later ones are before: a fork at
+  // every moment, so the cut falls at every place among a turn's events.
   it('give a fork what its source had when it branched', async () => {
     const f = await fixture();
     const id = await f.task();
     await f.write(id, 400, 12);
-    const until = T + 215;
-    const all = await f.store.eventsOfType(id, 'agent.activity');
-    const read = await f.store.newestStepsUntil(id, 1000, until);
-    // The same events, cut at that time, in a task of their own.
-    const cut = await f.task('Cut');
-    const seqs = new Map<number, number>();
-    for (const event of all.filter((e) => e.ts <= until)) seqs.set(event.seq, await f.store.appendEvent({ taskId: cut, type: event.type, ts: event.ts, payload: event.payload }));
-    const want = await counted(f.store, cut);
-    const turns = read.turns.map(({ turn, steps, startedAt, endedAt, first, last }) => ({ turn, steps, startedAt, endedAt, first: seqs.get(first), last: seqs.get(last) }));
-    expect(turns.sort(by)).toEqual(want.turns.map(({ turn, steps, startedAt, endedAt, first, last }) => ({ turn, steps, startedAt, endedAt, first, last })));
-    const steps = read.newest.filter((s) => s.turn).map((s) => ({ turn: s.turn, step: s.step, first: seqs.get(s.first), last: seqs.get(s.last),
-      detail: s.detail === undefined ? null : seqs.get(s.detail), open: Number(s.open) }));
-    expect(steps.sort(by)).toEqual(want.steps.filter((s) => s.turn).map(({ turn, step, first, last, detail, open }) => ({ turn, step, first, last, detail, open })));
+    const all = await f.store.eventsOfType(id, 'agent.activity') as Row[];
+    for (let until = T + 120; until < T + 320; until++) {
+      const read = await f.store.newestStepsUntil(id, 1000, until);
+      const want = countedOf(f.store, all.filter((e) => e.ts <= until));
+      expect(read.turns.map(({ turn, steps, startedAt, endedAt, first, last }) => ({ turn, steps, startedAt, endedAt, first, last })).sort(by),
+        `turns at ${until - T} ms past T`).toEqual(want.turns);
+      expect(read.newest.filter((s) => s.turn).map((s) => ({ turn: s.turn, step: s.step, first: s.first, last: s.last,
+        detail: s.detail ?? null, open: Number(s.open) })).sort(by), `steps at ${until - T} ms past T`)
+        .toEqual(want.steps.filter((s) => s.turn).map(({ turn, step, first, last, detail, open }) => ({ turn, step, first, last, detail, open })));
+    }
   });
 
   it('page through more turns than one read names, however many began at once', async () => {

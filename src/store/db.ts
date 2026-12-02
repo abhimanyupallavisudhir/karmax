@@ -7847,7 +7847,10 @@ export class Store {
     const mine = role === undefined ? '' : 'AND role = ?', who = role === undefined ? [] : [role];
     const begun = ((await this.db.prepare(`SELECT * FROM agent_turns WHERE taskId = ? AND startedAt <= ? ${mine} ORDER BY startedAt`)
       .all(taskId, untilTs, ...who)) as Rows).map(turnOf);
-    // A turn that went on past that time is counted again from its own events up to it.
+    // A turn that went on past that time is counted again from its own events
+    // up to it, its every bound with them: events are not in time order (one
+    // can be appended with a ts of its own), so the turn's first event may be
+    // one written after that time.
     const cut: AgentStep[] = [];
     const turns: StepTurn[] = [];
     for (const turn of begun) {
@@ -7855,8 +7858,8 @@ export class Store {
       const steps = ((await this.db.prepare(`SELECT * FROM (${countSteps(this.db.dialect, 'AND seq >= ? AND seq <= ? AND ts <= ?')}) AS found
         WHERE turn = ?`).all(taskId, turn.first, turn.last, untilTs, turn.turn)) as Rows).map(stepOf);
       cut.push(...steps);
-      if (steps.length) turns.push({ ...turn, last: Math.max(...steps.map((step) => step.last)),
-        endedAt: Math.max(...steps.map((step) => step.endedAt)), steps: steps.length });
+      if (steps.length) turns.push({ ...turn, first: Math.min(...steps.map((step) => step.first)), last: Math.max(...steps.map((step) => step.last)),
+        startedAt: Math.min(...steps.map((step) => step.startedAt)), endedAt: Math.max(...steps.map((step) => step.endedAt)), steps: steps.length });
     }
     // Its other steps, newest first, from where the next turn began: not
     // through all that the task has done since.
