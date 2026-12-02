@@ -91,6 +91,8 @@ const ICON = {
   form: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/><path d="M8 13h1"/><path d="M12 13h4"/><path d="M8 17h1"/><path d="M12 17h4"/></svg>',
   more: '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg>',
   send: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>',
+  // A bookmarked message: outline to bookmark it, filled once it is (CSS).
+  bookmark: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21l-7-4.5L5 21V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>',
   copy: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
   edit: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/></svg>',
   attach: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.4 11.6-8.9 8.9a6 6 0 0 1-8.5-8.5l9.4-9.4a4 4 0 0 1 5.7 5.7l-9.5 9.5a2 2 0 0 1-2.8-2.8l8.8-8.8"/></svg>',
@@ -970,7 +972,8 @@ async function applyRoute() {
         ? taskFileAddress(taskAddress(projectBase(proj.id), { num: r.taskKey, attempt: r.attempt }), r.taskFile)
         : taskAddress(projectBase(proj.id), { num: r.taskKey, attempt: r.attempt }, r.taskTab)
       : projectRoute(proj.id, r.tab, r.q);
-    return go(dest, { replace: true });
+    // A task's `#message-…` (a link to one message) goes with it.
+    return go(`${dest}${r.taskKey ? location.hash : ''}`, { replace: true });
   }
   const pid = proj.id;
   const sameProject = pid === S.projectId;
@@ -2418,7 +2421,7 @@ function agentBlockHtml(prefix, spec, opts) {
     ${opts.fork === false ? '' : `<label class="af-resume-toggle"><input type="checkbox" class="af-resume-enabled" ${resumeEnabled ? 'checked' : ''}> Fork a previous agent</label>
     <div class="af-resume-panel" ${resumeEnabled ? '' : 'hidden'}>
       <button type="button" class="btn sm af-resume-pick">⌕ Search tasks to fork from…</button>
-      <div class="af-resume-chosen" data-resume="${esc(JSON.stringify(spec?.resumeFrom?.taskId ? { taskId: spec.resumeFrom.taskId, role: spec.resumeFrom.role } : null))}">${spec?.resumeFrom?.taskId ? resumeChosenInner(spec.resumeFrom) : ''}</div>
+      <div class="af-resume-chosen" data-resume="${esc(JSON.stringify(spec?.resumeFrom?.taskId ? { taskId: spec.resumeFrom.taskId, role: spec.resumeFrom.role, at: spec.resumeFrom.at } : null))}">${spec?.resumeFrom?.taskId ? resumeChosenInner(spec.resumeFrom) : ''}</div>
       <input class="af-resume-session" placeholder="${hostLocal() ? '...or paste a share link or provider conversation ID' : '...or paste a share link'}" title="ChatGPT, Claude, Gemini, Grok, Perplexity, DeepSeek, Le Chat, Poe, Kimi, Qwen or ${siteNameMarkup()}" value="${esc(spec?.resumeFrom?.sessionId || spec?.resumeFrom?.upload?.share || '')}" />
       ${resumeCheckHtml(spec?.resumeFrom?.upload?.share ? { ok: spec.resumeFrom.upload } : undefined)}
       <div class="af-resume-import-row">
@@ -2873,6 +2876,40 @@ function readResume(box) {
   if (upload && !upload.share) return { upload };
   try { return JSON.parse(box.querySelector('.af-resume-chosen')?.dataset.resume || 'null') || undefined; } catch {}
   return undefined;
+}
+
+// Where a fork at a message starts, as its draft says: the reply it follows,
+// what it leaves out to start there, files that are not from that point, and
+// an agent that cannot take the session as it is.
+function forkPointHtml(fork, provider) {
+  const point = fork?.point;
+  if (!point) return '';
+  const files = fork.files;
+  const notes = [
+    ...(point.skipped ? [`Starts at the end of a turn: ${point.skipped} earlier message${point.skipped === 1 ? '' : 's'} left out`] : []),
+    ...(files && !files.exact ? [`Files are from ${files.at ? new Date(files.at).toLocaleString() : 'when this starts'}, after this message`] : []),
+    ...(point.provider && provider && point.provider !== provider
+      ? ['A different agent starts from a converted copy of the conversation, not the session itself'] : []),
+  ];
+  const after = point.after ? `<span class="fork-point-after" title="${esc(point.after.text)}">after “${esc(point.after.text)}”${
+    Number(point.after.ts) > 100000000000 ? ` · ${esc(conversationTime(point.after.ts))}` : ''}</span>` : '';
+  return `${after}${notes.map((note) => `<span class="fork-point-note">${esc(note)}</span>`).join('')}`;
+}
+
+// Kept in the opened form, where the chosen source and the agent can change.
+function wireForkPoint(root, fork) {
+  const box = root?.querySelector('.agent-field[data-agent="do"], .agent-field[data-agent="unified"]');
+  if (!fork?.point || !box) return;
+  const line = document.createElement('div');
+  line.className = 'fork-point-info';
+  const paint = () => {
+    const same = readResume(box)?.at === fork.point.at;
+    const base = root.querySelector('[data-field="base"]')?.value;
+    line.innerHTML = same ? forkPointHtml(base && base !== fork.base ? { ...fork, files: undefined } : fork, readAgentSpec(box).provider) : '';
+  };
+  box.querySelector('.af-resume-chosen')?.after(line);
+  root.addEventListener('change', paint);
+  paint();
 }
 
 function readAgentSpec(box) {
@@ -4796,6 +4833,39 @@ function renderMessageBody(text, math = mathjaxEnabled()) {
 function messageCopyButton(text) {
   if (!text) return '';
   return `<button class="msg-copy" data-copy-msg="${esc(text)}" title="Copy message" aria-label="Copy message">${ICON.copy}</button>`;
+}
+
+// Fork the agent as it was at this message. In a shared conversation that is
+// the agent who said it, or whom it was said to; in an inherited part, the
+// source task's. A message no agent was given yet (it has no place in a
+// conversation) has none, nor do steps on the way: a session is cut between turns.
+function messageForkButton(entry, v) {
+  const message = entry.type === 'message' ? entry.message : undefined;
+  const id = message?.id ?? entry.messageId;
+  if (!id || !entry.conversationRole || message?.role === 'system') return '';
+  let role = entry.conversationRole;
+  if (sharedConversation(v)) {
+    if (!message) role = entry.speaker || role;
+    else if (message.role === 'agent') role = message.author || 'do';
+    else if (!entry.inherited) role = (message.to || []).find((to) => to.startsWith('agent:'))?.slice(6) || role;
+  }
+  const tip = message?.role === 'user' ? 'Fork from here: edit this message and send it again in a new task' : 'Fork from here: continue from this point in a new task';
+  return `<button type="button" class="msg-fork" data-fork-at="${esc(id)}" data-fork-task="${esc(v.taskId)}" data-fork-role="${esc(role)}" title="${esc(tip)}" aria-label="Fork from here">${ICON.fork}</button>`;
+}
+
+async function forkFromMessage(button) {
+  if (button.disabled) return;
+  button.disabled = true;
+  const { forkAt: at, forkTask, forkRole: role } = button.dataset;
+  const epoch = S.taskOpenEpoch;
+  try {
+    const draft = await api(`/api/tasks/${encodeURIComponent(forkTask)}/fork-agent`, {
+      method: 'POST', body: JSON.stringify({ at, role, draft: true }) });
+    // Someone who went elsewhere meanwhile finds it among the drafts.
+    if (S.taskOpenEpoch === epoch) await openTaskForm(draft.workflow, draft);
+    else toast('Fork saved as a draft');
+  } catch (error) { toast(error.message, true); }
+  finally { button.disabled = false; }
 }
 
 function wireMessageCopies(root = document) {
@@ -8189,6 +8259,27 @@ function storeItemKept(item) { return item.repeatable || storeItemIsAvatar(item)
 function organizationCeoProjectId(organizationId = S.organizationId) {
   return (S.projects || []).find((p) => p.organizationId === organizationId && p.coordinator)?.id || null;
 }
+// Where the Avatār decides, as the store says it: its CEO project's is the whole organization's.
+function judgeWhereLabel(project) { return project?.coordinator ? 'Whole organization' : project?.name || ''; }
+// "A specific project": the one new tasks go to, unless that is the CEO project.
+function judgeProjectChoice(organizationId = S.organizationId) {
+  const preferred = projectById(newTaskProjectId());
+  return preferred && !preferred.coordinator && preferred.organizationId === organizationId ? preferred.id
+    : ordinaryProjectForOrganization(organizationId)?.id || null;
+}
+// The store Avatār form's first question, in its head: the whole organization
+// (its CEO project) or a specific project (then, and only then, which one).
+// The route's project answers it; an answer there is no project for is off.
+function judgeWhereHtml(project) {
+  const organization = !!project.coordinator;
+  const ceo = organizationCeoProjectId(project.organizationId);
+  const ordinary = ordinaryProjectForOrganization(project.organizationId);
+  const choice = (scope, label, on, off, tip) => `<button type="button" role="radio" data-scope="${scope}" aria-checked="${on}" aria-pressed="${on}"${off ? ' disabled' : ''} title="${esc(tip)}">${label}</button>`;
+  return `<span class="segmented sm tf-where-scope" role="radiogroup" aria-label="Whole organization or a specific project?">
+      ${choice('organization', 'Whole organization', organization, !ceo, ceo ? 'Super-administrator across the organization, from its CEO project' : 'This organization has no CEO project')}
+      ${choice('project', 'A specific project', !organization, !ordinary, ordinary ? 'Project maintainer in one project' : 'This organization has no other project')}
+    </span>${organization ? '' : projectPickerHtml('tf-project', project.id, true, (p) => !p.coordinator)}`;
+}
 // The project a store row is about: on the organization home, the
 // organization's Avatār is its CEO project's, and every other row's project is chosen.
 function storeItemProjectId(item) {
@@ -8213,13 +8304,25 @@ function storeAsksProject() {
 }
 function storeRowHtml(listed) {
   const avatar = storeItemIsAvatar(listed);
-  const home = storeAsksProject() && !avatar;
+  // On the organization home the Avatār is the organization's (its CEO
+  // project's) until asked otherwise; with no CEO project it can only be a
+  // project's, chosen like any other row's.
+  const ceo = avatar && S.tab === 'home' ? organizationCeoProjectId() : null;
+  const home = storeAsksProject() && (!avatar || !ceo);
   const projectId = storeItemProjectId(listed);
   const item = S.taskStore?.[projectId]?.find((candidate) => candidate.id === listed.id) || listed;
   const installed = !home && storeItemKept(item) ? item.installed?.length || 0 : 0;
   const need = home ? null : storeNeed(item);
-  const action = home ? `<button class="btn sm${item.repeatable ? '' : ' primary'}" data-store-choose="${esc(item.id)}" title="Choose a project">${item.repeatable ? 'Install…' : 'Run…'}</button>`
+  // Not there yet, and both answers make sense: Install asks which first.
+  const asksWhere = !!ceo && !installed && !!ordinaryProjectForOrganization(S.organizationId);
+  const kept = storeItemKept(item);
+  const action = home ? `<button class="btn sm${kept ? '' : ' primary'}" data-store-choose="${esc(item.id)}" title="Choose a project">${kept ? 'Install…' : 'Run…'}</button>`
+    : asksWhere ? `<button class="btn sm" data-store-where="${esc(item.id)}" title="Whole organization or a specific project?">Install…</button>`
     : storeActionHtml(item, projectId);
+  // Where it decides: under its name, once that is settled.
+  const where = avatar && !home && !asksWhere ? projectById(projectId) : null;
+  const whereTip = !where ? '' : where.coordinator ? 'In the CEO project: it decides for the whole organization'
+    : S.tab === 'home' ? `In ${where.name}, the only project` : `In ${where.name}, the project you are in`;
   // The project's Avatār, once there, opens itself: there is only ever one.
   const href = avatar && installed ? storeInstalledRoute(item, projectId) : storeTaskRoute(projectId, item.id);
   const link = home ? `<a class="row-link" href="${esc(href)}" data-store-choose="${esc(item.id)}" draggable="false" tabindex="-1" aria-hidden="true"></a>`
@@ -8227,7 +8330,7 @@ function storeRowHtml(listed) {
   return `<div class="task-row store-row has-row-link" data-store-task="${esc(item.id)}" tabindex="0" role="group" aria-label="${esc(item.name)}">
       <div class="task-main">
         <div class="task-title">${esc(item.name)} ${item.summary ? policyTip(item.summary) : ''}</div>
-        ${need ? `<div class="task-sub"><span>${esc(need[0])}</span></div>` : ''}
+        ${need || where ? `<div class="task-sub">${where ? `<span class="store-where" title="${esc(whereTip)}">${esc(judgeWhereLabel(where))}</span>` : ''}${need ? `<span>${esc(need[0])}</span>` : ''}</div>` : ''}
       </div>
       <div class="task-right">${installed ? `<span class="store-installed">✓ ${installed > 1 ? `${installed} installed` : 'Installed'}</span>` : ''}${action}</div>
       ${link}
@@ -8257,7 +8360,7 @@ async function applyStoreTaskRoute(projectId, id, routeIsCurrent) {
   const carried = carriedStoreForm?.projectId === projectId && carriedStoreForm.id === id ? carriedStoreForm.params : null;
   carriedStoreForm = null;
   openTaskForm(item.task.workflow || NEW_TASK_WORKFLOW, undefined, '',
-    carried || { ...item.task.params, prompt: item.task.prompt, template: item.id }, { projectId, store: item });
+    { ...item.task.params, prompt: item.task.prompt, template: item.id, ...carried }, { projectId, store: item });
 }
 // A series' newest run (null when it has none, or they cannot be read).
 function newestRun(seriesId) {
@@ -8353,28 +8456,54 @@ function wireTaskStore() {
   main.querySelectorAll('a[data-store-view]').forEach((a) => a.addEventListener('click', plainClick(() => setQuery(STORE_VIEW_QUERY))));
   $('#store-recs-dismiss')?.addEventListener('click', () => dismissStoreRecs(projectId));
   main.querySelectorAll('[data-store-choose]').forEach((el) => el.addEventListener('click', plainClick(() => chooseStoreProject(el.dataset.storeChoose))));
-  main.querySelectorAll('[data-store-run]').forEach((button) => button.addEventListener('click', async () => {
-    const projectId = button.dataset.storeProject || storeProjectId();
-    const item = (S.taskStore?.[projectId] || []).find((candidate) => candidate.id === button.dataset.storeRun);
-    // Installing an Avatār says what it risks first, as making one does.
-    if (storeItemIsAvatar(item) && !(await confirmAvatar())) return;
-    button.disabled = true;
-    try {
-      const task = await api(`/api/projects/${encodeURIComponent(projectId)}/task-store/${encodeURIComponent(button.dataset.storeRun)}`, { method: 'POST', body: '{}' });
-      await loadTaskStore(projectId, { force: true });
-      refreshTasks();
-      // One that starts its first run when installed shows that run, as Run does.
-      const run = item?.runOnInstall ? await newestRun(task.id) : null;
-      if (run) { toast('Installed'); go(taskUrl(run.id, run)); }
-      else if (storeItemKept(item || {})) { toast('Installed'); renderMain(); }
-      else go(taskUrl(task.id, task));
-    } catch (e) {
-      button.disabled = false;
-      // It needs more authority than this person can grant: its form asks whom to ask.
-      if (isAuthorizationGrantGap(e)) return go(storeTaskRoute(projectId, button.dataset.storeRun));
-      showTaskError(e, projectId);
-    }
-  }));
+  main.querySelectorAll('[data-store-where]').forEach((button) => button.addEventListener('click', () => chooseJudgeWhere(button.dataset.storeWhere, button)));
+  main.querySelectorAll('[data-store-run]').forEach((button) => button.addEventListener('click',
+    () => runStoreItem(button.dataset.storeProject || storeProjectId(), button.dataset.storeRun, button)));
+}
+// Run or install a store task in one click.
+async function runStoreItem(projectId, id, button) {
+  const item = (S.taskStore?.[projectId] || []).find((candidate) => candidate.id === id);
+  const avatar = storeItemIsAvatar(item);
+  // Installing an Avatār says what it risks first, as making one does.
+  if (avatar && !(await confirmAvatar())) return;
+  if (button) button.disabled = true;
+  try {
+    const body = avatar ? { scope: projectById(projectId)?.coordinator ? 'organization' : 'project' } : {};
+    const task = await api(`/api/projects/${encodeURIComponent(projectId)}/task-store/${encodeURIComponent(id)}`, { method: 'POST', body: JSON.stringify(body) });
+    await loadTaskStore(projectId, { force: true });
+    refreshTasks();
+    // One that starts its first run when installed shows that run, as Run does.
+    const run = item?.runOnInstall ? await newestRun(task.id) : null;
+    if (run) { toast('Installed'); go(taskUrl(run.id, run)); }
+    else if (storeItemKept(item || {})) {
+      // A project's Avatār installed from the organization home is not the row's: say where it went.
+      const elsewhere = avatar && S.tab === 'home' && projectId !== organizationCeoProjectId();
+      toast(elsewhere ? `Installed in ${projectById(projectId)?.name || 'the project'}` : 'Installed', false,
+        elsewhere ? { label: 'Open', fn: () => go(taskUrl(task.id, task)) } : undefined);
+      renderMain();
+    } else go(taskUrl(task.id, task));
+  } catch (e) {
+    if (button?.isConnected) button.disabled = false;
+    // It needs more authority than this person can grant: its form asks whom to ask.
+    if (isAuthorizationGrantGap(e)) return go(storeTaskRoute(projectId, id));
+    showTaskError(e, projectId);
+  }
+}
+// The store Avatār's first question on the organization home: the whole
+// organization (its CEO project) or a specific project — and only then which.
+// A project that has one already opens it.
+function chooseJudgeWhere(id, button) {
+  const ceo = organizationCeoProjectId();
+  openNumberedPicker({ id: 'jw', label: 'Whole organization or a specific project?', placeholder: 'Whole organization or a specific project?',
+    inputLabel: 'Whole organization or a specific project', empty: 'No such choice',
+    entries: [{ n: 1, name: 'Whole organization', scope: 'organization' }, { n: 2, name: 'A specific project…', scope: 'project' }],
+    pick: (entry) => (entry.scope === 'organization' ? runStoreItem(ceo, id, button)
+      : pickProject('In which project?', async (projectId) => {
+        await loadTaskStore(projectId);
+        const there = (S.taskStore?.[projectId] || []).find((candidate) => candidate.id === id);
+        if (there?.installed?.length) return go(storeInstalledRoute(there, projectId));
+        return runStoreItem(projectId, id, null);
+      }, (project) => !project.coordinator)) });
 }
 
 // Why a row is in a `for:` list, from the inbox kind of the ask, most pressing first.
@@ -8463,12 +8592,12 @@ function rememberNewTaskProject(projectId) {
 // The project a new task is created in, as its slug: a menu of the
 // organization's projects when there is a choice to make, else just the label.
 const CHEVRON = '<svg class="project-pick-caret" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
-function projectPickerHtml(id, projectId, editable = true) {
+function projectPickerHtml(id, projectId, editable = true, keep = () => true) {
   const project = projectById(projectId);
   if (!project) return '';
   // The task form names its project as the task page does: by name, not slug.
   const label = (p) => `<span class="task-project project-name">${esc(projectPath(p) || p.name)}</span>`;
-  const choices = editable ? (S.projects || []).filter((p) => p.organizationId === project.organizationId) : [];
+  const choices = editable ? (S.projects || []).filter((p) => p.organizationId === project.organizationId && (p.id === project.id || keep(p))) : [];
   if (choices.length < 2) return `<span class="project-pick static" id="${esc(id)}" title="${esc(projectPath(project))}">${label(project)}</span>`;
   return `<span class="project-pick-wrap">
     <button type="button" class="project-pick" id="${esc(id)}" data-project="${esc(project.id)}" aria-haspopup="listbox" aria-expanded="false" title="Project: ${esc(projectPath(project))}">${label(project)}${CHEVRON}</button>
@@ -10148,8 +10277,8 @@ function openNumberedPicker({ id, label, placeholder, inputLabel, empty, entries
 // sidebar's order so a number always means the same project. Enter takes the
 // one new tasks went to last; the choice is remembered. With one project there
 // is nothing to ask.
-function pickProject(placeholder, onPick) {
-  const projects = inSidebarOrder((S.projects || []).filter((project) => project.organizationId === S.organizationId));
+function pickProject(placeholder, onPick, keep = () => true) {
+  const projects = inSidebarOrder((S.projects || []).filter((project) => project.organizationId === S.organizationId && keep(project)));
   const open = (projectId) => { rememberNewTaskProject(projectId); onPick(projectId); };
   if (projects.length < 2) return projects[0] && open(projects[0].id);
   const preferred = newTaskProjectId();
@@ -11200,6 +11329,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
           <button class="icon-btn" id="tf-close" data-shortcut="nav.close" title="${editInPlace ? 'Back (Esc) — your changes are kept' : 'Back (Esc) — your work is kept as a draft'}">←</button>
           <h2>${formTitle ? esc(formTitle) : taskFormTitle(draft)}</h2>${store?.summary ? policyTip(store.summary) : ''}
           ${templateEdit ? `<input id="tf-template-name" class="tf-template-name" placeholder="Template name" aria-label="Template name" maxlength="120" value="${esc(templateEdit.name ?? templateEdit.template?.name ?? '')}">`
+            : proj && judgeForm && store ? judgeWhereHtml(proj)
             : proj ? `<span class="tf-crumb">in</span>${projectPickerHtml('tf-project', projectId, !draft)}` : ''}
           ${formAttemptGroup?.attempts?.length > 1 ? `<nav class="attempts-list tf-attempts" aria-label="Choose an attempt">
             ${formAttemptGroup.attempts.map((a) => attemptCard(a, formAttemptGroup, { taskId: draft.id }, { form: true })).join('')}
@@ -11255,10 +11385,10 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
         <div class="tf-foot-inner">
           ${templateEdit ? '<span class="tf-hint"></span>' : `<button class="btn ghost" id="tf-save-template" title="Save this form as a template, to start new tasks from" aria-label="Save as template">${ICON.template}<span class="tf-save-template-label">Save as template</span></button>
           <span class="tf-hint">${store ? storeFormHint(store) : ''}</span>
-          ${judgeForm ? '' : `<button class="btn" id="tf-save-avatar" ${values.avatar ? '' : 'hidden'}>Save as Avatār without running</button>
-          <button class="btn" id="tf-draft">${editInPlace ? 'Return to draft' : 'Save draft'}</button>`}`}
+          ${judgeForm ? '' : `<button class="btn" id="tf-draft">${editInPlace ? 'Return to draft' : 'Save draft'}</button>`}`}
           <button class="btn primary" id="tf-queue">${templateEdit ? 'Save template' : editInPlace ? 'Save' : judgeForm ? (store ? 'Install' : 'Save')
             : store?.repeatable && values.repeatable ? 'Install' : 'Run task'}<span class="kbd">${esc(fmtKeys(SEND_KEYS))}</span></button>
+          ${judgeForm || templateEdit ? '' : `<button class="btn" id="tf-save-avatar" hidden title="Saved, never run: its forks act for it">Save as Avatār<span class="kbd">${esc(fmtKeys(SEND_KEYS))}</span></button>`}
         </div>
       </div>
     </div>`;
@@ -11276,16 +11406,25 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   let closeForm = () => { const navigating = navigatingAway(); releaseFormKeys(); root.innerHTML = ''; leavePage(navigating); };
   // Another project: the same form there, with what you wrote. Its settings
   // are that project's defaults; the draft auto-save made here moves with you.
-  wireProjectPicker($('#tf-project'), async (nextProjectId) => {
+  const moveForm = async (nextProjectId) => {
     const promptName = consumingField(fields)?.name;
     const carried = promptName ? $('#tf-body')?.querySelector(`[data-field="${CSS.escape(promptName)}"]`)?.value || '' : '';
     const hadAttachments = formImages.length + formFiles.length > 0;
     // A store task keeps what it is (its triggers, title, store link) and your prompt.
     const edited = store ? formState().body : {};
-    const storeParams = store ? { ...seedParams, triggers: edited.triggers, repeatable: edited.repeatable,
-      ...(promptName && carried.trim() ? { [promptName]: carried } : {}) } : null;
+    // The store Avatār's words and authority are its new place's; what you chose
+    // (what it does, who may call it, instructions you rewrote) comes along.
+    const storeParams = !store ? null : judgeForm
+      ? { judge: readJudgeSection($('#tf-body')), avatar: { ...seedParams.avatar, ...readAvatarSection($('#tf-body')) },
+        ...(promptName && carried.trim() && carried !== store.task.prompt ? { [promptName]: carried } : {}) }
+      : { ...seedParams, triggers: edited.triggers, repeatable: edited.repeatable,
+        ...(promptName && carried.trim() ? { [promptName]: carried } : {}) };
     clearTimeout(saveTimer);
-    rememberNewTaskProject(nextProjectId);
+    // The CEO project is where the organization's Avatār goes, not where new tasks
+    // do: leaving a project for it remembers that project, which "A specific
+    // project" then comes back to.
+    if (!projectById(nextProjectId)?.coordinator) rememberNewTaskProject(nextProjectId);
+    else if (!proj?.coordinator) rememberNewTaskProject(projectId);
     releaseFormKeys();
     await saveChain;
     if (draftId) {
@@ -11306,6 +11445,15 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     }
     openTaskForm(wf, undefined, carried.trim(), undefined, { projectId: nextProjectId,
       ...(opts?.share ? { share: { ...opts.share, text: carried.trim() } } : {}) });
+  };
+  wireProjectPicker($('#tf-project'), moveForm);
+  // The store Avatār's "Whole organization or a specific project?": each is a
+  // project of its own (the CEO project, or one to pick), so choosing moves the form.
+  root.querySelector('.tf-where-scope')?.addEventListener('click', (event) => {
+    const choice = event.target.closest('[data-scope]');
+    if (!choice || choice.disabled || choice.getAttribute('aria-checked') === 'true') return;
+    const next = choice.dataset.scope === 'organization' ? organizationCeoProjectId(proj.organizationId) : judgeProjectChoice(proj.organizationId);
+    if (next) moveForm(next);
   });
   // Add to task… or Ask: what was shared goes to a task's message box or to
   // Ask instead; the draft made here goes.
@@ -11408,6 +11556,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   }
   paintFormChips();
   if ((values['agent:do'] || values['agent:unified'])?.resumeFrom?.taskId) showForkWorldHelp($('#tf-body'));
+  wireForkPoint($('#tf-body'), values._forkWorld);
   // Focus the consuming field (prompt/command) with the caret at the end, so
   // writing starts at once. `cf`
   // (the consuming field) is resolved once at the top of this function.
@@ -11844,11 +11993,12 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     if (templateEdit) return saveTemplate();
     const ownsFeedback = !activeFeedback;
     if (ownsFeedback && submitInFlight) return false;
-    const submitButtons = [$('#tf-draft'), $('#tf-queue')].filter(Boolean);
+    const submitButtons = [$('#tf-draft'), $('#tf-queue'), $('#tf-save-avatar')].filter(Boolean);
     const previousDisabled = ownsFeedback ? submitButtons.map((button) => button.disabled) : [];
     if (ownsFeedback) {
       submitInFlight = true;
-      activeFeedback = beginActionFeedback(draftMode && !judgeForm ? $('#tf-draft') : $('#tf-queue'));
+      const draftButton = $('#tf-avatar')?.checked && $('#tf-save-avatar') ? $('#tf-save-avatar') : $('#tf-draft');
+      activeFeedback = beginActionFeedback(draftMode && !judgeForm ? draftButton : $('#tf-queue'));
       submitButtons.forEach((button) => { button.disabled = true; });
       paintSaveState($('#tf-savestate'), 'saving', draftMode
         ? 'Saving draft…'
@@ -12058,10 +12208,31 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   const avatarBox = $('#tf-avatar');
   const avatarCombo = root.querySelector('.tf-avatar .audience-combo');
   if (avatarCombo) wireCombo(avatarCombo, humanAudienceOptions, null, { multiple: true });
+  // Ticked, an Avatār is saved rather than run: "Save as Avatār" is the primary
+  // button and ⌘/Ctrl+Enter, Run task stays beside it as a plain one, and Save
+  // draft (the same save) goes. Editing an armed task in place keeps its Save first.
+  const avatarSaves = () => !!avatarBox?.checked && !judgeForm && !editInPlace;
+  const paintAvatarFoot = () => {
+    const saveAvatar = $('#tf-save-avatar');
+    if (!saveAvatar) return;
+    const first = avatarSaves();
+    saveAvatar.hidden = !avatarBox?.checked;
+    saveAvatar.classList.toggle('primary', first);
+    saveAvatar.querySelector('.kbd').hidden = !first;
+    const queue = $('#tf-queue');
+    queue.classList.toggle('primary', !first);
+    queue.querySelector('.kbd').hidden = first;
+    const draftButton = $('#tf-draft');
+    if (draftButton) draftButton.hidden = first;
+  };
+  paintAvatarFoot();
   avatarBox?.addEventListener('change', () => {
     root.querySelector('.tf-avatar-options').hidden = !avatarBox.checked;
-    const saveAvatar = $('#tf-save-avatar');
-    if (saveAvatar) saveAvatar.hidden = !avatarBox.checked;
+    paintAvatarFoot();
+  });
+  // Everyone covers every person: their box goes while it is ticked.
+  root.querySelector('#tf-avatar-everyone')?.addEventListener('change', (event) => {
+    root.querySelector('.tf-avatar-people').hidden = event.target.checked;
   });
   // A fork has to be able to play some role: the last one stays ticked.
   root.querySelector('.tf-avatar-roles')?.addEventListener('change', (event) => {
@@ -12106,11 +12277,13 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     if (e.key === 'Escape' && e.target.closest?.('.task-payments')?.querySelector('[aria-expanded="true"]')) return;
     // Escape in an open dropdown (the model field, people pickers) closes just the dropdown.
     if (e.key === 'Escape' && e.target.closest?.('.combo')?.querySelector(':scope > .combo-menu:not([hidden])')) return;
+    // …and in the open project menu, just the menu.
+    if (e.key === 'Escape' && e.target.closest?.('.project-pick-wrap')?.querySelector('.project-pick-menu:not([hidden])')) return;
     const action = taskFormKeyAction(e, secondaryModalOpen);
     if (!action) return;
     e.preventDefault();
     e.stopPropagation();
-    if (action === 'submit') submitCommitted(judgeForm);
+    if (action === 'submit') submitCommitted(judgeForm || avatarSaves());
     else closeForm();
   };
   document.addEventListener('keydown', taskFormKeydown, { capture: true, signal: formKeyController.signal });
@@ -12456,6 +12629,64 @@ const EARLIER_MESSAGES_PAGE = 200;
 function taskViewUrl(taskId, known) {
   return `/api/tasks/${encodeURIComponent(taskId)}?messages=${CONVERSATION_WINDOW}${known ? `&known=${encodeURIComponent(known)}` : ''}`;
 }
+// ── conversation runs ──
+// A page holds each transcript as runs of consecutive messages: the newest
+// window, pages read above it, and windows read around a message far back (a
+// bookmark, a link to a message), with the gaps between them read only when
+// the reader asks (wiki features/bookmarks). `messages` is the runs one after
+// another; the window's `runs` says where each starts and ends when there are
+// several (one run is `from` to `total`, as before).
+function transcriptMessagesOf(v, role) {
+  return (role === 'do' ? v?.messages : v?.transcripts?.find((t) => t.role === role)?.messages) || [];
+}
+function heldRuns(v, role) {
+  const messages = transcriptMessagesOf(v, role);
+  const at = v?.conversationWindow?.roles?.[role];
+  if (!at) return [{ from: 0, messages }];
+  let offset = 0;
+  return (at.runs || [{ from: at.from, to: at.from + messages.length }]).map((span) => {
+    const run = { from: span.from, messages: messages.slice(offset, offset + span.to - span.from) };
+    offset += span.to - span.from;
+    return run;
+  });
+}
+// `runs` with `read` in them: runs that overlap or touch become one, and what was just read wins.
+function mergeRuns(runs, read) {
+  const groups = [];
+  for (const run of [...runs, read].sort((a, b) => a.from - b.from)) {
+    const end = run.from + run.messages.length, last = groups.at(-1);
+    if (last && run.from <= last.end) { last.parts.push(run); last.end = Math.max(last.end, end); } else groups.push({ from: run.from, end, parts: [run] });
+  }
+  return groups.map(({ from, end, parts }) => {
+    const messages = Array.from({ length: end - from });
+    for (const part of [...parts.filter((p) => p !== read), ...parts.filter((p) => p === read)])
+      part.messages.forEach((message, i) => { messages[part.from - from + i] = message; });
+    return { from, messages };
+  }).filter((run) => run.messages.length);
+}
+// What a transcript's window says of `runs` of `total` messages, and the messages themselves.
+function runsWindow(runs, total) {
+  const spans = runs.map((run) => ({ from: run.from, to: run.from + run.messages.length }));
+  return { messages: runs.flatMap((run) => run.messages), at: { from: spans[0]?.from ?? total, total, ...(spans.length > 1 ? { runs: spans } : {}) } };
+}
+// `view` with `role`'s transcript held as `runs`.
+function withRuns(view, role, runs, total) {
+  const { messages, at } = runsWindow(runs, total);
+  const doMessages = role === 'do' ? messages : view.messages;
+  const transcripts = view.transcripts?.map((t) => t.role === 'do' ? { ...t, messages: doMessages } : t.role === role ? { ...t, messages } : t);
+  return { ...view, messages: doMessages, ...(transcripts ? { transcripts } : {}),
+    conversationWindow: { ...view.conversationWindow, roles: { ...view.conversationWindow?.roles, [role]: at } } };
+}
+// The gaps between a transcript's runs: which messages (`from` to `to`), and
+// the times of the messages either side (what happened between them waits too).
+function conversationGaps(v, role) {
+  const realTs = (message) => Number(message?.ts) > 100000000000 ? Number(message.ts) : undefined;
+  const runs = heldRuns(v, role);
+  return runs.slice(1).map((run, k) => ({ from: runs[k].from + runs[k].messages.length, to: run.from,
+    afterTs: runs[k].messages.map(realTs).findLast((ts) => ts) ?? 0,
+    beforeTs: run.messages.map(realTs).find((ts) => ts) ?? Infinity }));
+}
+
 // The view a page shows: `view`'s window, after the earlier messages the page
 // already holds (messages are only ever added at the end, and changed near it).
 // Null when the server said the window was unchanged but there is none to keep.
@@ -12470,13 +12701,12 @@ function adoptConversation(view, previous) {
   const merge = (role, fresh) => {
     const at = win.roles?.[role] || { from: 0, total: fresh.length };
     const held = prior?.conversationWindow.roles?.[role];
-    const old = held && (role === 'do' ? prior.messages : prior.transcripts?.find((t) => t.role === role)?.messages);
-    if (old && held.from < at.from && held.total <= at.total) {
-      roles[role] = { from: held.from, total: at.total };
-      return [...old.slice(0, at.from - held.from), ...fresh];
-    }
-    roles[role] = at;
-    return fresh;
+    if (!held || held.total > at.total) { roles[role] = at; return fresh; }
+    // What the page read before the new window stays; the window itself is fresh.
+    const kept = heldRuns(prior, role).map((run) => ({ from: run.from, messages: run.messages.slice(0, Math.max(0, at.from - run.from)) }));
+    const window = runsWindow(mergeRuns(kept, { from: at.from, messages: fresh }), at.total);
+    roles[role] = window.at;
+    return window.messages;
   };
   const messages = merge('do', view.messages || []);
   const transcripts = view.transcripts?.map((t) => t.sameAsMessages
@@ -12490,35 +12720,83 @@ async function fetchTaskView(taskId, previous) {
   if (!view) return view;
   return adoptConversation(view, previous) ?? adoptConversation(await api(taskViewUrl(taskId)), null);
 }
-// Earlier messages of the open conversation: a page of them, or `all`.
-async function loadEarlierMessages(role, { all = false } = {}) {
+// Read more of the open conversation (`query` of GET …/transcript) into what
+// the page holds, once at a time per `key`; what it read, or undefined when the
+// page moved on meanwhile. Errors are the caller's to say.
+function readTranscript(role, key, query) {
   const v = S.view;
-  const held = v?.conversationWindow?.roles?.[role];
-  if (!held?.from) return;
-  const key = `${v.taskId}/${role}/${held.from}`;
-  const pending = loadEarlierMessages.pending ||= new Map();
-  if (pending.has(key)) return pending.get(key);
+  if (!v?.conversationWindow) return Promise.resolve(undefined);
+  const pending = readTranscript.pending ||= new Map();
+  const id = `${v.taskId}/${role}/${key}`;
+  if (pending.has(id)) return pending.get(id);
   const promise = (async () => {
-    const limit = all ? held.from : EARLIER_MESSAGES_PAGE;
-    const page = await api(`/api/tasks/${encodeURIComponent(v.taskId)}/transcript?role=${encodeURIComponent(role)}&before=${held.from}&limit=${Math.min(limit, 1000)}`);
+    const page = await api(`/api/tasks/${encodeURIComponent(v.taskId)}/transcript?role=${encodeURIComponent(role)}&${query}`);
     const now = S.view;
-    if (now?.taskId !== v.taskId || now.conversationWindow?.roles?.[role]?.from !== held.from) return;
-    const prepend = (messages) => [...(page.messages || []), ...messages];
-    const messages = role === 'do' ? prepend(now.messages || []) : now.messages;
-    const transcripts = now.transcripts?.map((t) => t.role === 'do' ? { ...t, messages } : t.role === role ? { ...t, messages: prepend(t.messages || []) } : t);
-    S.view = { ...now, messages, ...(transcripts ? { transcripts } : {}),
-      conversationWindow: { ...now.conversationWindow, roles: { ...now.conversationWindow.roles, [role]: { ...held, from: page.from } } } };
+    if (now?.taskId !== v.taskId || !now.conversationWindow) return undefined;
+    const total = Math.max(page.total, now.conversationWindow.roles?.[role]?.total ?? 0);
+    S.view = withRuns(now, role, mergeRuns(heldRuns(now, role), { from: page.from, messages: page.messages || [] }), total);
     renderTaskPage();
-    // A page of up to 1000 at a time: `all` goes on until none is left.
-    if (all && page.from > 0) await loadEarlierMessages(role, { all });
-  })().catch((error) => toast(error.message, true)).finally(() => pending.delete(key));
-  pending.set(key, promise);
+    return page;
+  })().finally(() => { pending.delete(id); if (S.selected === v.taskId) scheduleTaskPageRender(); });
+  pending.set(id, promise);
   if (S.selected === v.taskId) scheduleTaskPageRender(); // shows it loading
   return promise;
 }
+function readingTranscript(v, role, key) { return !!readTranscript.pending?.has(`${v?.taskId}/${role}/${key}`); }
+// A page of the messages before the first the page holds.
+async function loadEarlierMessages(role) {
+  const from = heldRuns(S.view, role)[0]?.from;
+  if (!from) return;
+  return readTranscript(role, `before:${from}`, `before=${from}&limit=${EARLIER_MESSAGES_PAGE}`).catch((error) => toast(error.message, true));
+}
 function loadingEarlierMessages(v, role) {
-  const from = v?.conversationWindow?.roles?.[role]?.from;
-  return !!from && !!loadEarlierMessages.pending?.has(`${v.taskId}/${role}/${from}`);
+  const from = heldRuns(v, role)[0]?.from;
+  return !!from && readingTranscript(v, role, `before:${from}`);
+}
+// Part of a gap: the `way` 'later' reads on from the run above it, 'earlier'
+// back from the run below it, a page at a time, never more than the gap. The
+// reader keeps their place: the new messages show where they were looking.
+async function fillConversationGap(role, at, way) {
+  const gap = conversationGaps(S.view, role).find((g) => g.from === at);
+  if (!gap) return;
+  const limit = Math.min(EARLIER_MESSAGES_PAGE, gap.to - gap.from);
+  const thread = document.getElementById('ck-thread');
+  // Keep in place the run the reader is continuing: above a page read later, below one read earlier.
+  const keep = way === 'later' ? thread?.querySelector(`[data-gap-at="${at}"]`) : null;
+  const below = way === 'earlier' ? heldRuns(S.view, role).find((run) => run.from === gap.to)?.messages[0] : null;
+  const pin = keep || (below && thread && messageRow(thread, below.id));
+  const top = pin && thread ? pin.getBoundingClientRect().top : null;
+  try {
+    const page = await readTranscript(role, `gap:${at}:${way}`, way === 'later' ? `after=${gap.from}&limit=${limit}` : `before=${gap.to}&limit=${limit}`);
+    const now = document.getElementById('ck-thread');
+    if (!page || !now || top == null) return;
+    // A page read later: its first message where the gap's row was. Earlier: the run below stays put.
+    const anchor = way === 'later' ? messageRow(now, page.messages?.[0]?.id) : below && messageRow(now, below.id);
+    if (anchor) now.scrollTop += anchor.getBoundingClientRect().top - top;
+  } catch (error) { toast(error.message, true); }
+}
+function fillingConversationGap(v, role, at, way) { return readingTranscript(v, role, `gap:${at}:${way}`); }
+// The message `messageId` with a page either side, when the page does not hold
+// it: one read, however far back it is. Throws what the server says (it is not
+// in this conversation).
+async function loadMessagesAround(role, messageId) {
+  if (transcriptMessagesOf(S.view, role).some((message) => message.id === messageId)) return true;
+  const page = await readTranscript(role, `around:${messageId}`, `around=${encodeURIComponent(messageId)}&limit=${CONVERSATION_WINDOW}`);
+  return !!page;
+}
+// The whole conversation (Find looks through all of it): above the first run, and every gap.
+async function loadAllMessages(role) {
+  const v = S.view;
+  try {
+    for (let from = heldRuns(S.view, role)[0]?.from; from && S.view?.taskId === v?.taskId; from = heldRuns(S.view, role)[0]?.from) {
+      const page = await readTranscript(role, `before:${from}`, `before=${from}&limit=1000`);
+      if (!page) return;
+    }
+    for (let gap = conversationGaps(S.view, role)[0]; gap && S.view?.taskId === v?.taskId; gap = conversationGaps(S.view, role)[0]) {
+      const page = await readTranscript(role, `gap:${gap.from}:later`, `after=${gap.from}&limit=${Math.min(1000, gap.to - gap.from)}`);
+      if (!page?.messages?.length) return;
+    }
+  } catch (error) { toast(error.message, true); }
 }
 
 // A task page reads the newest STEP_WINDOW steps of its agents' turns, not
@@ -12604,8 +12882,10 @@ async function loadEarlierSteps(turn) {
 // The window names only its newest turns. A page showing messages from before
 // them reads earlier ones, so that work is not missing between them.
 function loadEarlierTurns(v, t) {
+  loadRunTurns(v, t);
   const steps = S.taskSteps;
-  const oldest = (t.messages || []).map((message) => Number(message.ts)).find((ts) => ts > 100000000000);
+  // The newest run's: one read far back has its own (loadRunTurns).
+  const oldest = heldRuns(v, t.role).at(-1)?.messages.map((message) => Number(message.ts)).find((ts) => ts > 100000000000);
   if (!steps?.turnsFrom || !oldest || oldest >= steps.turnsFrom || steps.readingTurns) return;
   steps.readingTurns = true; // once failed, until the next refresh
   api(`/api/tasks/${encodeURIComponent(v.taskId)}/events?turns=${STEP_WINDOW}&before=${steps.turnsFrom}`).then((page) => {
@@ -12619,6 +12899,46 @@ function loadEarlierTurns(v, t) {
     steps.readingTurns = false;
     scheduleTaskPageRender();
   }, () => {});
+}
+
+// A run read far back (a jump to a message) reads the turns that overlap it,
+// so its work shows folded with its number of steps, as near the end; not every
+// turn since. Each stretch of time once per history read (a failure too).
+function loadRunTurns(v, t) {
+  const steps = S.taskSteps;
+  const runs = heldRuns(v, t.role);
+  if (!steps?.turnsFrom || runs.length < 2) return;
+  const real = (message) => Number(message.ts) > 100000000000;
+  const read = steps.spans ||= [];
+  for (const run of runs.slice(0, -1)) {
+    const times = run.messages.filter(real).map((message) => Number(message.ts));
+    if (!times.length) continue;
+    for (const [from, to] of uncoveredSpans(Math.min(...times), Math.max(...times), [...read, [steps.turnsFrom, Infinity]])) {
+      read.push([from, to]);
+      api(`/api/tasks/${encodeURIComponent(v.taskId)}/events?turns=${STEP_WINDOW}&after=${from}&before=${to}`).then((page) => {
+        if (S.taskSteps !== steps) return;
+        const known = new Set(steps.known);
+        const found = page.turns.filter((turn) => !known.has(turn.turn));
+        steps.known = [...known, ...found.map((turn) => turn.turn)];
+        steps.turns = [...steps.turns, ...found];
+        if (found.length) scheduleTaskPageRender();
+      }, () => {});
+    }
+  }
+}
+// The parts of the time from `from` to `to` (inclusive) that none of `spans` covers.
+function uncoveredSpans(from, to, spans) {
+  const out = [];
+  let at = from;
+  for (const [a, b] of [...spans].sort((x, y) => x[0] - y[0])) {
+    if (b < at) continue;
+    if (a > to) break;
+    if (a > at) out.push([at, a]);
+    at = Math.max(at, b + 1);
+    if (at > to) break;
+  }
+  if (at <= to) out.push([at, to]);
+  return out;
 }
 
 async function refreshTaskHistory(taskId, options) {
@@ -13451,6 +13771,7 @@ function renderTaskPage() {
       </div>
     </div>`);
   syncDocumentTitle();
+  fitTaskBar(main.querySelector('.tp-bar'));
   $('#tp-back').addEventListener('click', plainClick(closeTask));
   // The tabs are real links (Ctrl/⌘-click or middle-click opens the pinned tab in
   // a new browser tab); a plain click switches in place without a refetch.
@@ -13478,6 +13799,7 @@ function renderTaskPage() {
     wireExplainMessages(v);
     wireConversationSearch();
     wireEarlierMessages(document.getElementById('ck-thread'));
+    wireBookmarks(main, document.getElementById('ck-thread'));
   } else if (tab === 'parameters') {
     wireParams(v);
     paintParticipantStates(v);
@@ -13514,6 +13836,7 @@ function renderTaskPage() {
   wireChromeTuck(scroller, `${v.taskId}/${tab}/${thread?.dataset.role || ''}`);
   const overlayOpen = $('#overlay-root')?.childElementCount > 0 || $('#modal-root')?.childElementCount > 0;
   if (scroller && shouldFocusTaskBody(main, document.activeElement, overlayOpen)) scroller.focus({ preventScroll: true });
+  if (thread) revealMessageFromAddress(v);
 }
 
 // On a phone, scrolling down the page tucks its top away — the app bar, the
@@ -14145,7 +14468,7 @@ const ARTIFACT_TEXT_PREVIEW_BYTES = 10 * 1024 * 1024;
 // and seeks), never through a popup the browser could block after an await.
 // The URL is served under a `sandbox` policy, so an HTML page in the frame
 // runs with an opaque origin, as it would in its own tab.
-async function showArtifactViewer({ name, url, view, text, images, refresh, gallery, links: places, writer }) {
+async function showArtifactViewer({ name, url, view, text, images, refresh, gallery, links: places, writer, tex }) {
   const previousFocus = document.activeElement;
   const dialog = document.createElement('dialog');
   dialog.setAttribute('aria-labelledby', 'artifact-reader-title');
@@ -14156,7 +14479,7 @@ async function showArtifactViewer({ name, url, view, text, images, refresh, gall
   const content = dialog.querySelector('.artifact-reader-content');
   const links = () => dialog.querySelectorAll('[data-download], [data-new-tab]');
   let media = null, current = null, refreshedAt = 0, closed = false;
-  const point = (href) => links().forEach((link) => { link.href = link.hasAttribute('data-download') ? downloadHref(href) : href; });
+  const point = (href) => href && links().forEach((link) => { link.href = link.hasAttribute('data-download') ? downloadHref(href) : href; });
   const stopMedia = () => { if (media) { media.removeAttribute('src'); media.load?.(); } media = null; };
   // Show one file in the open card (the first, or the next one stepped to).
   const mount = (item) => {
@@ -14164,10 +14487,12 @@ async function showArtifactViewer({ name, url, view, text, images, refresh, gall
     current = item;
     dialog.className = `modal-card artifact-reader artifact-${item.view || 'file'}${gallery ? ' artifact-gallery' : ''}`;
     dialog.querySelector('#artifact-reader-title').textContent = item.name;
-    dialog.querySelector('.artifact-reader-tools').innerHTML = `${item.links || ''}${item.view === 'markdown' ? texToggleHtml() : ''}${item.view === 'pdf' || item.view === 'page'
+    dialog.querySelector('.artifact-reader-tools').innerHTML = `${item.links || ''}${item.view === 'markdown' && item.tex !== false ? texToggleHtml() : ''}${item.view === 'pdf' || item.view === 'page'
       ? '<a class="btn sm" data-new-tab target="_blank" rel="noopener" title="Open in a new tab">↗</a>' : ''}`;
     point(item.url);
     dialog.querySelector('[data-download]').download = item.name;
+    // A bookmarked message has no file to download.
+    dialog.querySelector('[data-download]').hidden = !item.url;
     content.className = 'artifact-reader-content';
     content.innerHTML = '';
     if (!item.view) {
@@ -14228,7 +14553,7 @@ async function showArtifactViewer({ name, url, view, text, images, refresh, gall
       mount(item);
     } catch (error) { toast(error.message, true); }
   };
-  mount({ name, url, view, text, images, refresh, links: places, writer });
+  mount({ name, url, view, text, images, refresh, links: places, writer, tex });
   dialog.querySelectorAll('[data-step]').forEach((button) => button.addEventListener('click', () => step(Number(button.dataset.step))));
   dialog.querySelector('[data-close]').addEventListener('click', () => dialog.close());
   // A link to somewhere else in the console (a gallery file's task, its place in Files) leaves the viewer.
@@ -15295,7 +15620,7 @@ function openConversationSearch() {
   if (fromSelection) Object.assign(S.conversationSearch, { query: fromSelection, index: -1 });
   renderTaskPage();
   // Find looks through the whole conversation: read what the page has not.
-  loadEarlierMessages(thread.dataset.role, { all: true });
+  loadAllMessages(thread.dataset.role);
   const input = document.getElementById('ck-find-input');
   input?.focus();
   input?.select();
@@ -15452,7 +15777,9 @@ function inheritedConversationHtml(v, t, opened) {
   return segments.map((segment) => {
     const prefix = `fork:${segment.taskId}:`;
     // Drawn as that task's: its speakers, its files; nothing in it acts.
-    const source = { taskId: segment.taskId, messages: segment.messages, ...(segment.shared ? { participants: segment.participants || [] } : {}) };
+    const source = { taskId: segment.taskId, messages: segment.messages, ...(segment.shared ? { participants: segment.participants || [] } : {}),
+      // Its own bookmarks, shown read-only: they are that task's (wiki features/bookmarks).
+      inheritedBookmarks: { ids: segment.bookmarks || [], num: segment.num } };
     const entries = conversationEntries({ role: segment.role, messages: segment.messages, shared: !!segment.shared }, segment.events, segment)
       .map((entry) => ({ ...entry, inherited: true }));
     const row = (entry) => renderConversationEntry(entry, source)
@@ -15474,7 +15801,7 @@ function pendingMessagesHtml(v, t, entries, canUnsend) {
   const tip = ended ? 'Not sent: the task ended before its agent could take it.' : 'Not sent yet. The agent gets it as soon as it can take messages.';
   const said = new Set(entries.filter((entry) => entry.type === 'message').map((entry) => entry.message.id));
   return (v.pendingMessages || []).filter((p) => p.role === t.role && !said.has(p.message.id)).map((p) => {
-    const html = renderConversationEntry({ type: 'message', message: p.message }, v);
+    const html = renderConversationEntry({ type: 'message', message: p.message, pending: true }, v);
     const mark = `<button type="button" class="info-dot pending-mark" title="${esc(tip)}" aria-label="${esc(tip)}">${ICON.clock}</button>`;
     const unsend = p.mine && canUnsend ? `<button type="button" class="btn sm ghost unsend-pending" data-pending-id="${esc(p.message.id)}" title="Take it back to edit">Unsend</button>` : '';
     return html.replace('<div class="msg ', `<div data-pending="${esc(p.message.id)}" class="msg pending `)
@@ -15484,7 +15811,7 @@ function pendingMessagesHtml(v, t, entries, canUnsend) {
 
 function conversationPane(v, t) {
   if (!t) return '<div class="empty"><div class="big">No conversations yet</div>Agents appear here once the workflow starts one.</div>';
-  const entries = conversationEntries({ ...t, messages: withRolePrompt(t, t.messages || []) });
+  const entries = conversationEntries({ ...t, gaps: conversationGaps(v, t.role), messages: withRolePrompt(t, t.messages || []) });
   const historyStatus = S.taskHistoryLoading
     ? '<div class="msg system" role="status">Loading conversation history…</div>'
     : S.taskHistoryError
@@ -15572,6 +15899,10 @@ function wireEarlierMessages(thread) {
     const opening = event.target.closest('.fold-head')?.parentElement;
     const unread = opening && !opening.open && opening.querySelectorAll('.fold-body > *').length === 1
       ? opening.querySelector('.fold-body > * [data-earlier-steps]') : null;
+    const gap = event.target.closest('button[data-gap-way]');
+    if (gap) { fillConversationGap(thread.dataset.role, Number(gap.dataset.gapAt), gap.dataset.gapWay); return; }
+    const forkAt = event.target.closest('.msg-fork');
+    if (forkAt) return void forkFromMessage(forkAt);
     const button = event.target.closest('[data-earlier-steps]') || unread;
     if (button) loadEarlierSteps(button.dataset.earlierSteps);
   });
@@ -15612,6 +15943,23 @@ function taskBar(v, tab) {
   </div>`;
 }
 
+// The toolbar keeps one row: when its tools would wrap (a narrow column, a
+// waiting task's state, bookmarks), they show as icons, each naming itself in
+// its tooltip, as on a phone. Fitted again only when its width changes.
+function fitTaskBar(bar) {
+  if (!bar) return;
+  const fit = () => {
+    bar.classList.remove('tools-compact');
+    const first = bar.firstElementChild, last = bar.lastElementChild;
+    if (first && last && last.offsetTop > first.offsetTop + 4) bar.classList.add('tools-compact');
+  };
+  fit();
+  if (bar.fitObserved || typeof ResizeObserver !== 'function') return;
+  bar.fitObserved = true;
+  let width = bar.clientWidth;
+  new ResizeObserver(() => { if (bar.clientWidth !== width) { width = bar.clientWidth; fit(); } }).observe(bar);
+}
+
 // The conversation's part of the toolbar.
 // A task's own Files and Wiki (its world, live or as last saved), beside Work locally.
 function taskPlacesLinks(v) {
@@ -15622,6 +15970,220 @@ function taskPlacesLinks(v) {
   const view = `task:${record?.num ?? v.taskId}`;
   return `<a class="btn tool" id="task-files" data-spa href="${esc(filesRoute(pid, '', view))}" data-tool="Files" title="This task’s files" aria-label="Files">${ICON.files}<span class="tool-label">Files</span></a>
       <a class="btn tool" id="task-wiki" data-spa href="${esc(wikiRoute(pid, view))}" data-tool="Wiki" title="This task’s wiki" aria-label="Wiki">${ICON.wiki}<span class="tool-label">Wiki</span></a>`;
+}
+
+// ── bookmarks (wiki features/bookmarks) ──
+// Any message can be bookmarked: a shared pin, seen by everyone who reads the
+// task and listed under Artifacts in Files. The toggle sits with the message's
+// copy button (on hover; on a phone, a tap on the message shows them); a
+// bookmarked message keeps it showing, filled. The conversation's toolbar steps
+// through them (↑ n / N ↓, b / B); one the page has not read is read with a
+// page either side (a gap row stands for what lies between). `#message-<id>` (`#message-<role>/<id>` for another agent's
+// transcript) opens a task on that message.
+function messageHash(role, messageId) {
+  return `#message-${role && role !== 'do' ? `${encodeURIComponent(role)}/` : ''}${encodeURIComponent(messageId)}`;
+}
+function parseMessageHash(hash) {
+  const match = /^#message-(?:([A-Za-z0-9_.:-]{1,64})\/)?(.+)$/.exec(hash || '');
+  if (!match) return null;
+  try { return { role: match[1] || 'do', messageId: decodeURIComponent(match[2]) }; } catch { return null; }
+}
+// A conversation's bookmarks in the order it draws them (as the server sorts them).
+function conversationBookmarks(v, role) {
+  return (v?.bookmarks || []).filter((b) => b.role === role)
+    .sort((a, b) => (a.at - b.at) || ((a.index ?? Infinity) - (b.index ?? Infinity)) || a.messageId.localeCompare(b.messageId));
+}
+function bookmarkOf(v, role, messageId) {
+  return (v?.bookmarks || []).find((b) => b.role === role && b.messageId === messageId);
+}
+// The message a conversation row is: its own, or the one an agent's answer drawn from its steps stands for.
+function entryMessageId(entry) {
+  if (entry.type === 'message') return entry.message?.id;
+  return entry.type === 'activity' && entry.activity?.kind === 'message' ? entry.messageId : undefined;
+}
+const BOOKMARK_TIP = 'Bookmark: pins it for everyone on this task, and lists it under Artifacts in Files';
+// What a row shows of its bookmark: the toggle (or, in a fork's inherited
+// part, its source's mark, read-only), a class and the attributes it is found by.
+function bookmarkMark(entry, v) {
+  const none = { html: '', cls: '', attrs: '' };
+  const id = entryMessageId(entry);
+  if (!id || entry.pending) return none;
+  if (entry.inherited) {
+    const source = v.inheritedBookmarks;
+    if (!source?.ids?.includes(id)) return none;
+    const where = source.num != null ? ` in #${source.num}` : '';
+    return { html: `<span class="msg-bookmark on" role="img" title="Bookmarked${esc(where)}" aria-label="Bookmarked${esc(where)}">${ICON.bookmark}</span>`, cls: ' bookmarked', attrs: '' };
+  }
+  const role = entry.conversationRole || 'do';
+  const mark = bookmarkOf(v, role, id);
+  const attrs = ` data-message-id="${esc(id)}"`;
+  if (!v.mayBookmark) return mark
+    ? { html: `<span class="msg-bookmark on" role="img" title="${esc(bookmarkedBy(mark))}" aria-label="Bookmarked">${ICON.bookmark}</span>`, cls: ' bookmarked', attrs }
+    : { ...none, attrs };
+  const tip = mark ? `${bookmarkedBy(mark)} · click to remove` : BOOKMARK_TIP;
+  return { html: `<button type="button" class="msg-bookmark${mark ? ' on' : ''}" data-bookmark="${esc(id)}" data-bookmark-role="${esc(role)}" aria-pressed="${mark ? 'true' : 'false'}" title="${esc(tip)}" aria-label="${mark ? 'Remove bookmark' : 'Bookmark'}">${ICON.bookmark}</button>`,
+    cls: mark ? ' bookmarked' : '', attrs };
+}
+function bookmarkedBy(mark) {
+  return mark.mine ? 'Bookmarked by you' : mark.createdByLabel ? `Bookmarked by ${mark.createdByLabel}` : 'Bookmarked';
+}
+
+// One click toggles it: the row shows it at once, the server's answer settles it.
+async function toggleBookmark(button) {
+  const v = S.view;
+  const thread = button.closest('#ck-thread');
+  if (!v || !thread || thread.dataset.taskId !== v.taskId || button.disabled) return;
+  const role = button.dataset.bookmarkRole || 'do', messageId = button.dataset.bookmark;
+  const marked = !!bookmarkOf(v, role, messageId);
+  const row = button.closest('.msg');
+  const show = (on) => { button.classList.toggle('on', on); button.setAttribute('aria-pressed', String(on)); row?.classList.toggle('bookmarked', on); };
+  show(!marked);
+  button.disabled = true;
+  const path = `/api/tasks/${encodeURIComponent(v.taskId)}/bookmarks`;
+  try {
+    const answer = marked
+      ? await api(`${path}/${encodeURIComponent(messageId)}${role === 'do' ? '' : `?role=${encodeURIComponent(role)}`}`, { method: 'DELETE' })
+      : await api(path, { method: 'POST', body: JSON.stringify({ messageId, role }) });
+    const now = S.view;
+    if (now?.taskId === v.taskId) {
+      const others = (now.bookmarks || []).filter((b) => !(b.role === role && b.messageId === messageId));
+      S.view = { ...now, bookmarks: marked ? others : [...others, answer] };
+    }
+    forgetArtifactGalleries();
+  } catch (error) {
+    show(marked);
+    toast(plainError(error.message), true);
+  } finally {
+    button.disabled = false;
+    if (S.selected === v.taskId) scheduleTaskPageRender();
+  }
+}
+// Files shows bookmarks among its artifacts: read them again next time.
+function forgetArtifactGalleries() {
+  filesState().artifacts.clear();
+}
+
+// The toolbar's ↑ n / N ↓, when the conversation has any.
+function bookmarkNavHtml(v, t) {
+  const list = conversationBookmarks(v, t.role);
+  if (!list.length) return '';
+  const cursor = S.bookmarkCursor;
+  const at = cursor?.taskId === v.taskId && cursor.role === t.role ? list.findIndex((b) => b.messageId === cursor.messageId) : -1;
+  const count = at >= 0 ? `${at + 1} / ${list.length}` : String(list.length);
+  return `<span class="ck-bookmark-nav" role="group" aria-label="Bookmarks">
+      <button type="button" class="btn tool icon ck-bookmark-prev" data-bookmark-step="-1" data-shortcut="task.bookmark.prev" title="Previous bookmark (B)" aria-label="Previous bookmark">${ICON.chevron}</button>
+      <span class="ck-bookmark-count" title="${esc(`${list.length} bookmarked message${list.length === 1 ? '' : 's'}`)}">${ICON.bookmark}<span>${esc(count)}</span></span>
+      <button type="button" class="btn tool icon ck-bookmark-next" data-bookmark-step="1" data-shortcut="task.bookmark.next" title="Next bookmark (b)" aria-label="Next bookmark">${ICON.chevron}</button>
+    </span>`;
+}
+// The row drawn for a message of this task's own conversation (not a fork's inherited part).
+function messageRow(thread, messageId) {
+  return [...thread.querySelectorAll('[data-message-id]')].find((row) => row.dataset.messageId === messageId) || null;
+}
+// Where a row is, from the top of the thread; one in a closed fold is where the fold is.
+function messageRowTop(thread, row) {
+  const shown = row.closest('details:not([open])') || row;
+  return shown.getBoundingClientRect().top - thread.getBoundingClientRect().top;
+}
+// The previous or next bookmark from the one last stepped to while it is in
+// view, else from where the reader is; round at the ends. One the page has not
+// read is where it would be: above all, or at its gap.
+async function stepBookmark(delta) {
+  const v = S.view;
+  const thread = document.getElementById('ck-thread');
+  if (!v || !thread || thread.dataset.taskId !== v.taskId) return;
+  const role = thread.dataset.role;
+  const list = conversationBookmarks(v, role);
+  if (!list.length) return;
+  // One not read yet is where its gap is, or above all when it is before the first read.
+  const gaps = [...thread.querySelectorAll('.conv-gap[data-gap-at]')];
+  const top = (b) => {
+    const row = messageRow(thread, b.messageId) || (b.index != null && gaps.find((gap) => {
+      const at = Number(gap.dataset.gapAt);
+      return b.index >= at && b.index < at + (conversationGaps(v, role).find((g) => g.from === at)?.to - at || 0);
+    }));
+    return row ? messageRowTop(thread, row) : -Infinity;
+  };
+  const cursor = S.bookmarkCursor;
+  let at = cursor?.taskId === v.taskId && cursor.role === role ? list.findIndex((b) => b.messageId === cursor.messageId) : -1;
+  if (at >= 0) {
+    const y = top(list[at]);
+    if (!(y > -thread.clientHeight / 2 && y < thread.clientHeight)) at = -1;
+  }
+  if (at >= 0) at = (at + delta + list.length) % list.length;
+  else if (delta > 0) { at = list.findIndex((b) => top(b) > 8); if (at < 0) at = 0; }
+  else { at = list.findLastIndex((b) => top(b) < -8); if (at < 0) at = list.length - 1; }
+  await revealMessage(role, list[at].messageId);
+}
+// Bring a message of the open conversation into view, highlighted: read the
+// earlier messages up to it if the page has not, and open the fold it is in.
+// Says so when it cannot: never skips silently.
+async function revealMessage(role, messageId) {
+  const v = S.view;
+  if (!v) return false;
+  const taskId = v.taskId;
+  if (S.taskTab !== 'checkin') { setTaskTab('checkin'); await new Promise((resolve) => setTimeout(resolve, 0)); }
+  let thread = document.getElementById('ck-thread');
+  if (thread && thread.dataset.role !== role && taskTranscripts(S.view).some((t) => t.role === role)) {
+    selectCheckinPane(S.view, role);
+    renderTaskPage();
+    thread = document.getElementById('ck-thread');
+  }
+  if (!thread || thread.dataset.taskId !== taskId || thread.dataset.role !== role) return false;
+  S.bookmarkCursor = { taskId, role, messageId };
+  let row = messageRow(thread, messageId);
+  if (!row) {
+    // One read of it and a page either side, however far back: what lies
+    // between stays a gap until the reader asks for it.
+    let failure = '';
+    if (!transcriptMessagesOf(S.view, role).some((message) => message.id === messageId)) {
+      try { await loadMessagesAround(role, messageId); } catch (error) { failure = error.message; }
+    }
+    thread = document.getElementById('ck-thread');
+    row = thread && thread.dataset.taskId === taskId && messageRow(thread, messageId);
+    if (!row) {
+      if (S.selected === taskId) toast(plainError(failure) || 'That message is not in this conversation any more.', true);
+      return false;
+    }
+  }
+  for (let d = row.closest('details'); d; d = d.parentElement?.closest('details')) d.open = true;
+  thread.scrollTop += row.getBoundingClientRect().top - thread.getBoundingClientRect().top - 16;
+  for (const old of thread.querySelectorAll('.msg.msg-target')) old.classList.remove('msg-target');
+  row.classList.add('msg-target');
+  setTimeout(() => row.classList.remove('msg-target'), 2400);
+  scheduleTaskPageRender();
+  return true;
+}
+// Opening a task at `#message-…` shows that message, once its history is read.
+function revealMessageFromAddress(v) {
+  const target = parseMessageHash(location.hash);
+  if (!target || S.taskTab !== 'checkin' || S.taskHistoryLoading) return;
+  // Once per opening of the task at that address.
+  const key = `${S.taskOpenEpoch}:${v.taskId}${location.hash}`;
+  if (S.revealedAddress === key) return;
+  S.revealedAddress = key;
+  setTimeout(() => revealMessage(target.role, target.messageId), 0);
+}
+function wireBookmarks(main, thread) {
+  main.querySelectorAll('[data-bookmark-step]:not([data-wired])').forEach((button) => {
+    button.dataset.wired = '1';
+    button.addEventListener('click', () => stepBookmark(Number(button.dataset.bookmarkStep)));
+  });
+  if (!thread || thread.bookmarksWired) return;
+  thread.bookmarksWired = true;
+  thread.addEventListener('click', (event) => {
+    const toggle = event.target.closest?.('.msg-bookmark[data-bookmark]');
+    if (toggle) { event.preventDefault(); event.stopPropagation(); toggleBookmark(toggle); return; }
+    // Without hover (a phone), a tap on a message shows its tools, as pointing at it does.
+    if (!window.matchMedia?.('(hover: none)').matches) return;
+    if (event.target.closest?.('a, button, input, textarea, select, summary, label, form')) return;
+    if (String(window.getSelection?.() || '')) return;
+    const message = event.target.closest?.('.msg');
+    if (!message) return;
+    const shown = message.classList.contains('tools-shown');
+    thread.querySelectorAll('.msg.tools-shown').forEach((row) => row.classList.remove('tools-shown'));
+    message.classList.toggle('tools-shown', !shown);
+  });
 }
 
 function conversationBar(v, t) {
@@ -15644,6 +16206,7 @@ function conversationBar(v, t) {
       : presence.tone === 'idle' || presence.tone === 'done' ? '' : `<span class="conversation-presence ${presence.tone}" title="${esc(presence.label)}"><span class="presence-dot"></span><span class="presence-label">${esc(presence.label)}</span></span>`}
     <span class="tp-bar-fill"></span>
     <div class="ck-tools">
+      ${bookmarkNavHtml(v, t)}
       <button class="btn tool" id="find-in-conversation" data-tool="Find" data-shortcut="task.find" title="Find in conversation (${esc(fmtKeys('meta+f'))})" aria-label="Find" aria-pressed="${conversationSearchOpen(v, t)}">${ICON.find}<span class="tool-label">Find</span></button>
       <button class="btn tool" id="share-task-conversation" data-tool="Share" data-role="${esc(t.role)}" title="Share this conversation" aria-label="Share">${ICON.share}<span class="tool-label">Share</span></button>
       <button class="btn tool" id="fork-task-agent" data-tool="Fork" data-role="${esc(t.role)}" title="Create a new task from this agent’s conversation" aria-label="Fork">${ICON.fork}<span class="tool-label">Fork</span></button>
@@ -15803,7 +16366,11 @@ function conversationEntries(t, events = S.taskEvents, steps = S.taskSteps) {
   let carriedTs = 0;
   // The provider item a transcript reply stands for is the turn's final answer
   // (what the agent said when its turn ended), not narration on the way.
-  const answer = (entry) => { if (entry) entry.answer = true; return false; };
+  // It stands for that transcript message, by id: what a bookmark names (wiki features/bookmarks).
+  const answer = (entry, message) => {
+    if (entry) { entry.answer = true; if (message) entry.messageId ??= message.id; }
+    return false;
+  };
   const inTranscript = new Set(); // provider items shown as their transcript copy
   const messages = (t.messages || [])
     .filter((message) => {
@@ -15819,20 +16386,21 @@ function conversationEntries(t, events = S.taskEvents, steps = S.taskSteps) {
             for (const part of [...parts, ref]) inTranscript.add(part);
             return true;
           }
-          for (const part of parts) answer(activities.get(part));
-          return answer(activities.get(ref));
+          // The message is marked where it starts: its first part.
+          for (const part of parts) answer(activities.get(part), part === parts[0] ? message : undefined);
+          return answer(activities.get(ref), parts.length ? undefined : message);
         }
         // A provider may replace the final item id while completing a streamed
         // message. Keep the identity check primary, then fall back only inside
         // that same turn/attempt so a genuinely repeated reply in another turn
         // remains visible.
         const group = `${source.turnId}/${source.attempt}/${conversationTextKey(message.text)}`;
-        return !providerGroupTexts.has(group) || answer(lastProviderMessage.get(group));
+        return !providerGroupTexts.has(group) || answer(lastProviderMessage.get(group), message);
       }
       // Replay/back-compat for messages recorded before sourceActivity existed.
       if (!providerTexts.has(conversationTextKey(message.text))) return true;
       for (const entry of visibleActivities) {
-        if (entry.activity.kind === 'message' && conversationTextKey(entry.activity.title) === conversationTextKey(message.text)) answer(entry);
+        if (entry.activity.kind === 'message' && conversationTextKey(entry.activity.title) === conversationTextKey(message.text)) answer(entry, message);
       }
       return false;
     })
@@ -15887,13 +16455,18 @@ function conversationEntries(t, events = S.taskEvents, steps = S.taskSteps) {
       sortTs: first ? first.sortTs : turn.startedAt, order: first ? first.order - 0.5 : Number.MAX_SAFE_INTEGER,
       sourceKey: `earlier-steps:${turn.turn}`, conversationRole: t.role };
   });
+  // Where the page has not read the messages (wiki features/bookmarks), a row
+  // says how many, after the last message before them.
+  const gaps = (t.gaps || []).map((gap) => ({ type: 'gap', gap, ts: gap.afterTs, sortTs: gap.afterTs, order: Number.MAX_SAFE_INTEGER,
+    sourceKey: `gap:${gap.from}`, conversationRole: t.role }));
   let combined = [...messages, ...posted.values(), ...visibleActivities.filter((entry) => !inTranscript.has(entry.activityRef)),
-    ...unread, ...requests.values()];
+    ...unread, ...requests.values(), ...gaps];
   combined.sort((a, b) => (Number(a.sortTs || 0) - Number(b.sortTs || 0)) || (Number(a.order || 0) - Number(b.order || 0)));
-  // A page that has not read the earlier messages (`from`) shows nothing from
-  // before the first it has: the rest comes with them.
+  // A page that has not read the earlier messages (`from`), or those of a gap,
+  // shows nothing from then: the rest comes with them.
   const since = t.from > 0 ? messages.find((entry) => Number(entry.sortTs) > 100000000000)?.sortTs : undefined;
-  if (since) combined = combined.filter((entry) => messages.includes(entry) || entry.answer || Number(entry.sortTs) >= since);
+  const unheld = (ts) => (since && ts < since) || (t.gaps || []).some((gap) => ts > gap.afterTs && ts < gap.beforeTs);
+  if (since || gaps.length) combined = combined.filter((entry) => messages.includes(entry) || entry.answer || entry.type === 'gap' || !unheld(Number(entry.sortTs)));
   const explanations = new Map();
   for (const event of orderedEvents) {
     if (event.type !== 'conversation.explanation' || event.payload?.role !== t.role || !event.payload?.sourceKey) continue;
@@ -15914,7 +16487,7 @@ function conversationEntries(t, events = S.taskEvents, steps = S.taskSteps) {
     const target = targetByKey.get(explanation.explanation.sourceKey)
       ?? (explanation.activityRef ? targetByKey.get(`activity-ref:${explanation.activityRef}`) : undefined);
     // One about a message the page has not read yet comes with that message.
-    if (target == null && since && Number(explanation.sortTs) < since) continue;
+    if (target == null && unheld(Number(explanation.sortTs))) continue;
     if (target == null) { orphaned.push(explanation); continue; }
     const list = byTarget.get(target) || [];
     list.push(explanation);
@@ -15981,6 +16554,7 @@ function conversationOutline(entries, options) {
     if (entry.type === 'input-request') return 'spine';
     if (entry.type === 'explanation') return 'note';
     if (entry.type === 'earlier-steps') return 'work';
+    if (entry.type === 'gap') return 'gap';
     if (entry.type === 'activity') return entry.activity?.kind !== 'message' ? 'work' : entry.answer ? 'answer' : 'said';
     const m = entry.message || {};
     const origin = messageOrigin(m);
@@ -15992,15 +16566,16 @@ function conversationOutline(entries, options) {
     if (origin === 'platform') return returnsWork(m) ? 'prompt' : 'work';
     return (m.to || []).some((selector) => !selector.startsWith('agent:')) ? 'spine' : 'answer';
   });
-  const spine = kinds.map((kind) => kind === 'person' || kind === 'spine');
+  // A gap (messages not read) stays in view, and work never folds across it.
+  const spine = kinds.map((kind) => kind === 'person' || kind === 'spine' || kind === 'gap');
   const reply = new Set();
   const keep = (i) => { if (i >= 0) spine[i] = true; };
   const said = (kind) => kind === 'said' || kind === 'answer';
   const lastSaid = (from, to) => { for (let i = to - 1; i >= from; i--) if (said(kinds[i])) return i; return -1; };
-  const starts = [0, ...kinds.flatMap((kind, i) => kind === 'person' && i > 0 ? [i] : [])];
+  const starts = [0, ...kinds.flatMap((kind, i) => (kind === 'person' || kind === 'gap') && i > 0 ? [i] : [])];
   starts.forEach((start, r) => {
     const end = starts[r + 1] ?? entries.length;
-    let prompt = kinds[start] === 'person' ? start + 1 : start;
+    let prompt = kinds[start] === 'person' || kinds[start] === 'gap' ? start + 1 : start;
     while (prompt < end && kinds[prompt] !== 'prompt') prompt++;
     for (let i = start; i < prompt; i++) if (kinds[i] === 'answer') keep(i);
     // The person's message is answered by the last thing the agent said before
@@ -16657,6 +17232,17 @@ function renderConversationEntry(entry, v = S.view) {
       ? `<button class="btn sm ghost escalate-request" title="Pass this to someone who can answer">Escalate…</button>` : '';
     return `<div class="msg agent input-request"><div class="msg-meta"><span class="role">${v.waitingFor?.reason === 'error' ? 'Needs attention' : v.waitingFor?.reason === 'ci' ? 'CI failed' : 'Input requested'}</span><span class="msg-meta-gap"></span>${waitDismissHtml(v, (item) => item.wait)}${escalate}</div>${v.waitingFor?.reason === 'error' ? taskErrorHtml(entry.request.text, v.projectId, v.taskId) : `<div class="msg-text${md}">${renderWaitDetail(entry.request.text, v, math, formContext(entry))}</div>`}${entry.resourceReview ? resourceReviewPlaceholder() : ''}${explainMessageAffordance(entry, v)}</div>`;
   }
+  if (entry.type === 'gap') {
+    const { from, to } = entry.gap;
+    const role = entry.conversationRole, count = to - from, page = Math.min(count, EARLIER_MESSAGES_PAGE);
+    const button = (way, label) => {
+      const loading = fillingConversationGap(v, role, from, way);
+      return `<button type="button" class="btn sm" data-gap-at="${from}" data-gap-way="${way}"${loading ? ' disabled aria-busy="true"' : ''}>${loading ? 'Loading…' : label}</button>`;
+    };
+    const plural = (n) => `${n.toLocaleString()} message${n === 1 ? '' : 's'}`;
+    return `<div class="conv-earlier conv-gap" data-gap-at="${from}">${count <= EARLIER_MESSAGES_PAGE ? button('later', `Show ${plural(count)}`)
+      : `${button('later', `Show ${page} later`)}<span class="conv-gap-count">${plural(count)}</span>${button('earlier', `Show ${page} earlier`)}`}</div>`;
+  }
   if (entry.type === 'earlier-steps') {
     const { turn, missing } = entry.turn;
     const label = `${missing} earlier step${missing === 1 ? '' : 's'}`;
@@ -16677,7 +17263,8 @@ function renderConversationEntry(entry, v = S.view) {
     const platform = m.role === 'user' && messageOrigin(m) === 'platform' ? ' platform' : '';
     // A form's answer goes back to the agent that asked (in a shared conversation).
     const asker = shared && m.role === 'agent' && entry.formLive ? ` data-form-author="agent:${esc(m.author || 'do')}"` : '';
-    return `<div class="msg ${m.role}${otherAgent}${platform}"${asker}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) : ''}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
+    const mark = bookmarkMark(entry, v);
+    return `<div class="msg ${m.role}${otherAgent}${platform}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) : ''}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
   }
   if (entry.type === 'explanation') {
     const e = entry.explanation;
@@ -16687,7 +17274,8 @@ function renderConversationEntry(entry, v = S.view) {
   const speaker = entry.speaker ? participantLabelOf(entry.speaker, v) : 'Agent';
   if (a.kind === 'message') {
     const asker = sharedConversation(v) && entry.formLive ? ` data-form-author="agent:${esc(entry.speaker || 'do')}"` : '';
-    return `<div class="msg agent${entry.speaker && entry.speaker !== 'do' ? ' other-agent' : ''}"${asker}><div class="msg-meta"><span class="role">${esc(speaker)}</span>${conversationTimeHtml(entry.ts)}<span class="msg-meta-gap"></span>${messageCopyButton(a.title)}</div><div class="msg-text${md}">${renderAgentMessageBody(a.title, v, math, formContext(entry))}</div>${explainMessageAffordance(entry, v)}</div>`;
+    const mark = bookmarkMark(entry, v);
+    return `<div class="msg agent${entry.speaker && entry.speaker !== 'do' ? ' other-agent' : ''}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(speaker)}</span>${conversationTimeHtml(entry.ts)}<span class="msg-meta-gap"></span>${mark.html}${messageForkButton(entry, v)}${messageCopyButton(a.title)}</div><div class="msg-text${md}">${renderAgentMessageBody(a.title, v, math, formContext(entry))}</div>${explainMessageAffordance(entry, v)}</div>`;
   }
   const icons = { reasoning: '◇', command: '›_', file: '±', tool: '⚙', search: '⌕', subagent: '⑂', status: '·', turn: '●', error: '!' };
   const detail = a.detail
@@ -16938,6 +17526,11 @@ function portableForkCommandFor(session, cwd) {
     'cd "$tavya_cwd"',
     `CLAUDE_CONFIG_DIR="$HOME/.claude" claude --resume ${JSON.stringify(sessionId)} --fork-session`,
   ].join('\n');
+  if (session.provider === 'opencode') return [
+    `opencode import "${source}"`,
+    `cd ${shellQuote(cwd)}`,
+    `opencode --session ${shellQuote(sessionId)} --fork`,
+  ].join('\n');
   return '';
 }
 
@@ -16978,9 +17571,9 @@ function localConversationHandoff(v, cwd, portable = false, preparedSessions = S
     .map(([role, session]) => `<p class="task-sub" role="alert">${esc(role)} conversation export: ${esc(session.exportError)}</p>`).join('');
   const transcripts = new Map(taskTranscripts(v).map((transcript) => [transcript.role, transcript.label || transcript.role]));
   const sessions = Object.entries(preparedSessions || {})
-    .filter(([, session]) => session?.id && session?.downloadable && ['codex', 'claude'].includes(session.provider))
+    .filter(([, session]) => session?.id && session?.downloadable && ['codex', 'claude', 'opencode'].includes(session.provider))
     .map(([role, session]) => {
-      const installDownloaded = portable || !session.home || session.generated || session.provider === 'codex';
+      const installDownloaded = portable || !session.home || session.generated || session.provider !== 'claude';
       return { role, session, installDownloaded, command: installDownloaded
         ? portableForkCommandFor(session, cwd)
         : forkCommandFor({ ...session, id: session.exportId || session.id }, cwd) };
@@ -16989,7 +17582,7 @@ function localConversationHandoff(v, cwd, portable = false, preparedSessions = S
   if (!sessions.length) return errors;
   const installsDownload = sessions.some((item) => item.installDownloaded);
   return `${errors}<div class="section-h" style="margin-top:18px">Fork an agent locally</div>
-    <p class="task-sub">Download a native JSONL, then fork it without changing the cloud conversation.${installsDownload ? ' Commands expect the browser download in <span class="mono">~/Downloads</span>; replace that path if you saved it elsewhere.' : ''}</p>
+    <p class="task-sub">Download its native history, then fork it without changing the cloud conversation.${installsDownload ? ' Commands expect the browser download in <span class="mono">~/Downloads</span>; replace that path if you saved it elsewhere.' : ''}</p>
     <div class="local-agent-forks">${sessions.map(({ role, session, command }) => {
       const label = transcripts.get(role) || role;
       const href = session.downloadUrl || `/api/tasks/${encodeURIComponent(v.taskId)}/conversation.jsonl?role=${encodeURIComponent(role)}`;
@@ -22127,6 +22720,12 @@ async function hydrateSettingsForms(scope, projectId, organizationId) {
 
 // ── Avatars (wiki features/avatars) ─────────────────────
 // What making or enabling an Avatar risks, in the same words everywhere.
+// Callable by lists people: an agent's task is judged as the person it acts
+// for (wiki features/avatars § Who calls an Avatār).
+const AVATAR_CALLERS_TIP = 'People; their agents’ tasks count as them.';
+// "Everyone" (`@everyone`): every task, a person behind it or not — on for an autonomous project's.
+const AVATAR_EVERYONE = '@everyone';
+const AVATAR_EVERYONE_TIP = 'Any task, also tavya’s own that act for no one — they read untrusted input like CI logs.';
 const AVATAR_DISCLAIMER = 'Forks of an Avatār act with its authorization — its level, projects, vault credentials and its creator’s GitHub account — without anyone approving it again. Anyone it is callable by can fork it, as a task’s agent, Responder or Reviewer, and a prompt injection in anything a fork reads can steer it. Give an Avatār only what you would trust all of them with.';
 
 // The roles a fork of an Avatār may play (`params.avatar.roles`; none listed: all).
@@ -22165,14 +22764,17 @@ function readJudgeSection(root) {
 // does instead — its duties are its roles, so it has one set of switches.
 function avatarSectionHtml(value, judge) {
   const setting = value && typeof value === 'object' ? value : null;
-  const callers = (setting?.callableBy?.length ? setting.callableBy : ['@project']).join(', ');
+  const everyone = !!setting?.callableBy?.includes(AVATAR_EVERYONE);
+  const callers = (setting?.callableBy?.length && !everyone ? setting.callableBy : ['@project']).join(', ');
   return `<div class="form-row" data-row="__avatar">
     <div class="tf-avatar-line">
       <label class="tf-avatar-toggle"><input type="checkbox" class="toggle" id="tf-avatar" ${setting ? 'checked' : ''}> Avatār</label>
       <span class="risk-chip">! At your own risk</span>${policyTip(AVATAR_DISCLAIMER)}
     </div>
     <div class="tf-avatar-options" ${setting ? '' : 'hidden'}>
-      <span class="tb-label">Callable by</span>${audienceComboHtml('tf-avatar-callers', callers, 'Callable by')}
+      <span class="tb-label">Callable by ${policyTip(AVATAR_CALLERS_TIP)}</span><span class="tf-avatar-callers-box">
+        <label class="tf-avatar-everyone"><input type="checkbox" id="tf-avatar-everyone" ${everyone ? 'checked' : ''}> Everyone${policyTip(AVATAR_EVERYONE_TIP)}</label>
+        <span class="tf-avatar-people" ${everyone ? 'hidden' : ''}>${audienceComboHtml('tf-avatar-callers', callers, 'Callable by')}</span></span>
       ${judge ? judgeSectionHtml(judge) : `<span class="tb-label">Forked as</span><span class="tf-avatar-roles">${AVATAR_ROLE_CHOICES.map(([role, label]) =>
         `<label><input type="checkbox" value="${role}" ${!setting?.roles?.length || setting.roles.includes(role) ? 'checked' : ''}> ${label}</label>`).join('')}</span>
       <label class="tf-avatar-forks"><input type="checkbox" id="tf-avatar-forks" ${setting?.forksMayBeAvatars ? 'checked' : ''}> Forks can be Avatārs
@@ -22182,7 +22784,8 @@ function avatarSectionHtml(value, judge) {
 }
 function readAvatarSection(root) {
   if (!root?.querySelector('#tf-avatar')?.checked) return undefined;
-  const callableBy = (root.querySelector('.tf-avatar-callers')?.value || '').split(',').map((value) => value.trim()).filter(Boolean);
+  const callableBy = root.querySelector('#tf-avatar-everyone')?.checked ? [AVATAR_EVERYONE]
+    : (root.querySelector('.tf-avatar-callers')?.value || '').split(',').map((value) => value.trim()).filter(Boolean);
   const roles = [...(root.querySelectorAll?.('.tf-avatar-roles input:checked') || [])].map((input) => input.value);
   return { callableBy: callableBy.length ? callableBy : ['@project'],
     ...(root.querySelector('#tf-avatar-forks')?.checked ? { forksMayBeAvatars: true } : {}),
@@ -23490,7 +24093,7 @@ const ARTIFACT_GALLERY_FIRST = 24;
 
 function artifactGalleryShellHtml() {
   return `<section class="files-artifacts" id="files-artifacts" aria-labelledby="files-artifacts-title" hidden>
-    <h2 class="files-artifacts-title" id="files-artifacts-title">Artifacts ${policyTip('Files tasks attached for review: what running tasks attach now, and the latest of what finished ones left.')}</h2>
+    <h2 class="files-artifacts-title" id="files-artifacts-title">Artifacts ${policyTip('Files tasks attached for review (what running tasks attach now, and the latest of what finished ones left), and messages people bookmarked.')}</h2>
     <div class="review-gallery files-gallery" id="files-gallery" role="list"></div>
   </section>`;
 }
@@ -23540,6 +24143,7 @@ async function loadArtifactGallery(scope) {
 }
 
 function artifactGalleryTile(item, i, across) {
+  if (item.kind === 'message') return artifactMessageTile(item, i, across);
   const kind = reviewTileKind(item.name);
   const media = kind === 'image' || kind === 'video' ? `<span class="review-tile-media" data-thumb="${kind}" aria-hidden="true">${kind === 'video' ? '<span class="review-tile-play">▶</span>' : ''}</span>`
     : `<span class="review-tile-media review-tile-file" aria-hidden="true">${esc(kind.slice(0, 4).toUpperCase())}</span>`;
@@ -23549,6 +24153,36 @@ function artifactGalleryTile(item, i, across) {
   return `<button type="button" class="review-tile gallery-tile" role="listitem" data-i="${i}" title="${esc(hint)}">
     ${media}<span class="review-tile-label">${esc(item.label || item.name)}</span>
     <span class="gallery-tile-meta">${item.state === 'active' ? '<span class="gallery-tile-live" aria-label="Task still underway"></span>' : ''}${esc(where)}</span></button>`;
+}
+
+// A bookmarked message (wiki features/bookmarks): its first words, who said it
+// and when, and its task.
+function artifactMessageTile(item, i, across) {
+  const project = projectById(item.projectId);
+  const where = [across ? projectSlug(project) : '', item.num != null ? `#${item.num}` : ''].filter(Boolean).join(' ');
+  const when = conversationTime(item.written);
+  const said = `${item.authorLabel}${when ? ` · ${when}` : ''}`;
+  const hint = [said, item.num != null ? `#${item.num} ${item.title}` : item.title, item.createdByLabel ? `Bookmarked by ${item.createdByLabel}` : '',
+    item.state === 'active' ? 'Task still underway' : ''].filter(Boolean).join('\n');
+  return `<button type="button" class="review-tile gallery-tile gallery-message" role="listitem" data-i="${i}" title="${esc(hint)}">
+    <span class="review-tile-media gallery-message-text" aria-hidden="true"><span class="gallery-message-mark">${ICON.bookmark}</span>${esc(item.excerpt)}</span>
+    <span class="review-tile-label">${esc(said)}</span>
+    <span class="gallery-tile-meta">${item.state === 'active' ? '<span class="gallery-tile-live" aria-label="Task still underway"></span>' : ''}${esc(where)}</span></button>`;
+}
+// Where a bookmarked message is said: its task's readable address, at that message.
+function bookmarkedMessageHref(item) {
+  return `${taskAddress(projectBase(item.projectId), { id: item.taskId, num: item.num, attempt: item.attempt })}${messageHash(item.role, item.messageId)}`;
+}
+// The viewer shows a bookmarked message as it is drawn in its conversation:
+// its Markdown, with Open in conversation.
+async function galleryMessageItem(item) {
+  const one = await api(`/api/tasks/${encodeURIComponent(item.taskId)}/bookmarks/${encodeURIComponent(item.messageId)}${item.role === 'do' ? '' : `?role=${encodeURIComponent(item.role)}`}`);
+  const when = conversationTime(item.written);
+  const task = `<a class="btn sm" data-spa data-viewer-leave href="${esc(taskAddress(projectBase(item.projectId), { id: item.taskId, num: item.num, attempt: item.attempt }))}" title="${esc(item.title)}">#${esc(item.num ?? '')}</a>`;
+  const text = one.text ?? item.excerpt;
+  // The TeX button only where there is math, as in the conversation.
+  return { name: `${item.authorLabel}${when ? ` · ${when}` : ''}`, view: 'markdown', text, tex: hasMath(text),
+    links: `${task}<a class="btn sm" data-spa data-viewer-leave href="${esc(bookmarkedMessageHref(item))}">Open in conversation</a>` };
 }
 
 // What the viewer opens for a gallery file: its task's Review action (a signed
@@ -23605,6 +24239,7 @@ function loadArtifactThumbnails(grid, items) {
 async function openArtifactGallery(items, at) {
   const load = async (i) => {
     const item = items[i];
+    if (item.kind === 'message') return galleryMessageItem(item);
     const resolved = await resolveGalleryArtifact(item);
     return { ...(await artifactItem(resolved, () => resolveGalleryArtifact(item, { fresh: true }), galleryMarkdownImages(item))), links: artifactGalleryLinks(item) };
   };
@@ -28503,10 +29138,13 @@ function elicitationRows(cards, { history = false } = {}) {
   S.elicitDrafts ||= {};
   const row = (card) => {
     const may = card.mayDecide === true;
-    const no = may ? `<button type="button" class="btn sm" data-elicit-act="decline">Decline</button>
+    const app = card.source?.label || 'this app';
+    // "Always allow from <app>": until someone chooses who answers its account's questions (Settings → Connected apps).
+    const always = may && card.mayAlwaysAllow ? `<button type="button" class="btn sm" data-elicit-act="always" aria-label="Always allow from ${esc(app)}" title="${esc(`Accept, and approve ${app}'s confirmations automatically from now on. Change it in Settings → Passwords & payments → Connected apps.`)}">Always allow from ${esc(app)}</button>` : '';
+    const no = may ? `${always}<button type="button" class="btn sm" data-elicit-act="decline">Decline</button>
       <button type="button" class="btn sm ghost" data-elicit-act="cancel" title="Close without choosing">Cancel</button>`
       : `<span class="task-sub">Waiting on ${esc(card.waitingOn || 'its owner')}</span>`;
-    const title = `<div class="approval-request-title">${esc(card.source?.label || 'An app')} asks ${policyTip(`Its server (${card.source?.server || ''}) asks during the agent's ${card.tool || 'call'}. The agent never sees your answer's secrets.`)}${card.dismissed ? ignoredChip() : ''}</div>
+    const title = `<div class="approval-request-title">${esc(card.source?.label || 'An app')} asks ${policyTip(`Its server (${card.source?.server || ''}) asks during the agent's ${card.tool || 'call'}. The agent never sees your answer's secrets.${card.policy ? ` Who answers ${app}: ${ELICITATION_POLICY_CHOICES.find(([value]) => value === card.policy)?.[1] || card.policy} (Settings → Passwords & payments → Connected apps).` : ''}`)}${elicitationRouteChip(card)}${card.dismissed ? ignoredChip() : ''}</div>
       <div class="elicit-message md">${KarmaxMarkdown.renderMarkdown(card.message)}</div>`;
     if (card.mode === 'url') return `<div class="approval-request elicitation" data-elicitation="${esc(card.id)}">
       <div class="approval-request-main">${title}<div class="task-sub">Opens <span class="mono">${esc(card.host || '')}</span> ${policyTip(`${siteName()} won’t see what you enter there.`)}</div></div>
@@ -28516,10 +29154,28 @@ function elicitationRows(cards, { history = false } = {}) {
       <div class="approval-request-main">${title}${form ? KarmaxMarkdown.renderForm(form, { key: `elicit-${card.id}`, live: may, values: S.elicitDrafts[card.id] || {}, note: may ? no : '' }) : ''}
       ${may ? '' : `<div class="approval-request-actions">${no}</div>`}</div></div>`;
   };
-  const done = (card) => ({ accepted: ['Accepted', 'done'], declined: ['Declined', 'failed'], cancelled: ['Cancelled', ''], expired: ['Expired', ''] }[card.status] || [card.status, '']);
+  // Who answered: a person, the Avatār, or the account's policy (wiki features/mcp-elicitation § Answer policy).
+  const done = (card) => card.decidedAs === 'auto' ? ['Approved automatically', 'done']
+    : card.decidedAs === 'avatar' ? [{ accepted: 'Approved by the Avatār', declined: 'Declined by the Avatār', cancelled: 'Cancelled by the Avatār' }[card.status] || card.status, card.status === 'accepted' ? 'done' : card.status === 'declined' ? 'failed' : '']
+    : ({ accepted: ['Accepted', 'done'], declined: ['Declined', 'failed'], cancelled: ['Cancelled', ''], expired: ['Expired', ''] }[card.status] || [card.status, '']);
   const historyHtml = settled.length ? `<div class="approval-history"><div class="section-h">Apps' questions</div>${settled.map((card) =>
-    `<div class="approval-history-row"><span class="chip ${done(card)[1]}">${esc(done(card)[0])}</span><span>${esc(card.source?.label || '')}: ${esc(card.message)}</span></div>`).join('')}</div>` : '';
+    `<div class="approval-history-row"><span class="chip ${done(card)[1]}">${esc(done(card)[0])}</span><span>${esc(card.source?.label || '')}: ${esc(String(card.message || '').replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim())}</span></div>`).join('')}</div>` : '';
   return open.map(row).join('') + historyHtml;
+}
+
+// Who answers an app account's questions: its answer policy (wiki features/mcp-elicitation § Answer policy).
+const ELICITATION_POLICY_CHOICES = [['ask', 'Ask me'], ['avatar', 'Avatār decides'], ['auto', 'Approve automatically']];
+function elicitationPolicyTip(app) {
+  return `When ${app} asks to confirm something an agent does: Ask me — you answer on the task. Avatār decides — the project's Avatār answers for you, when it approves requests. Approve automatically — ${siteName()} says yes at once. Sign-ins, passwords, card numbers and personal details always come to you.`;
+}
+const ELICITATION_PERSON_ONLY = { url: 'it opens a page only you can use', secret: 'it asks for a secret', personal: 'it asks for personal details' };
+// On an open card: that the Avatār is deciding it, or that it came to the person although the account answers without them.
+function elicitationRouteChip(card) {
+  if (card.status !== 'open') return '';
+  const app = card.source?.label || 'This app';
+  if (card.avatar) return ` <span class="chip" title="${esc(`${app}'s account lets the project's Avatār decide. You can still answer.`)}">Avatār deciding</span>`;
+  if (card.personOnly && card.policy && card.policy !== 'ask') return ` <span class="chip" title="${esc(`Never answered without you: ${ELICITATION_PERSON_ONLY[card.personOnly] || 'only you can answer it'}.`)}">Needs you</span>`;
+  return '';
 }
 
 function wireElicitationActions(root, taskId, onDone) {
@@ -28532,10 +29188,12 @@ function wireElicitationActions(root, taskId, onDone) {
     const send = async (action, content, button) => {
       row.querySelectorAll('button, input, select, textarea').forEach((el) => { el.disabled = true; });
       try {
+        // Always allow: accepted as tavya would, and from now on automatically.
+        const body = action === 'dismiss' ? {} : action === 'always' ? { action: 'accept', always: true } : { action, ...(content ? { content } : {}) };
         await api(`/api/tasks/${encodeURIComponent(taskId)}/elicitations/${encodeURIComponent(id)}${action === 'dismiss' ? '/dismiss' : ''}`,
-          { method: 'POST', body: JSON.stringify(action === 'dismiss' ? {} : { action, ...(content ? { content } : {}) }) });
+          { method: 'POST', body: JSON.stringify(body) });
         delete S.elicitDrafts?.[id];
-        toast({ accept: card?.mode === 'url' ? 'Opened' : 'Sent', decline: 'Declined', cancel: 'Cancelled', dismiss: 'Request ignored' }[action]);
+        toast({ accept: card?.mode === 'url' ? 'Opened' : 'Sent', always: `Allowed — ${card?.source?.label || 'this app'} won't ask again`, decline: 'Declined', cancel: 'Cancelled', dismiss: 'Request ignored' }[action]);
         await onDone?.();
       } catch (error) {
         row.querySelectorAll('button, input, select, textarea').forEach((el) => { el.disabled = false; });
@@ -28580,6 +29238,30 @@ function connectionAccountNames(accounts) {
   const when = (a, time) => new Date(a.createdAt).toLocaleString(undefined, { month: 'short', day: 'numeric', ...(time ? { hour: 'numeric', minute: '2-digit' } : {}) });
   const named = accounts.map(a => accounts.some(b => b !== a && b.label === a.label) ? `${a.label} · ${when(a, false)}` : a.label);
   return named.map((name, i) => named.indexOf(name) === named.lastIndexOf(name) ? name : `${accounts[i].label} · ${when(accounts[i], true)}`);
+}
+
+// Beside an app account in Connected apps: who answers its app's confirmations. Its owner (a project's: its maintainers) chooses; others see it.
+function elicitationPolicyControl(connector, ownId) {
+  if (!connector?.elicitationPolicy) return '';
+  const may = connector.ownerProjectId ? connector.canManage !== false : connector.ownerId === ownId;
+  const label = ELICITATION_POLICY_CHOICES.find(([value]) => value === connector.elicitationPolicy)?.[1] || connector.elicitationPolicy;
+  const tip = policyTip(elicitationPolicyTip(connector.label));
+  if (!may) return `<span class="chip" title="${esc(elicitationPolicyTip(connector.label))}">${esc(label)}</span>`;
+  return `<span class="elicitation-policy"><select class="connection-account" data-elicitation-policy="${esc(connector.id)}" aria-label="Who answers ${esc(connector.label)}'s confirmations">${ELICITATION_POLICY_CHOICES.map(([value, text]) => `<option value="${value}"${value === connector.elicitationPolicy ? ' selected' : ''}>${esc(text)}</option>`).join('')}</select>${tip}</span>`;
+}
+function wireElicitationPolicyControls(root, query) {
+  root.querySelectorAll('[data-elicitation-policy]').forEach((select) => {
+    let saved = select.value;
+    select.addEventListener('change', async () => {
+      select.disabled = true;
+      try {
+        await api(`/api/connections/${encodeURIComponent(select.dataset.elicitationPolicy)}/elicitation-policy${query}`, { method: 'PUT', body: JSON.stringify({ policy: select.value }) });
+        saved = select.value;
+        toast('Saved');
+      } catch (error) { select.value = saved; toast(plainError(error), true); }
+      finally { select.disabled = false; }
+    });
+  });
 }
 
 function wireConnectionActions(root, organizationId, refresh, query) {
@@ -34614,6 +35296,10 @@ function allCommands() {
   // ⌘F finds in the conversation; pressed again in its box, the browser's own find.
   add({ id: 'task.find', title: 'Find in conversation', keybinding: 'meta+f', group: 'Task', help: false,
     available: !!(S.selected && S.view && $('#find-in-conversation')) && document.activeElement?.id !== 'ck-find-input', run: () => openConversationSearch() });
+  // b / B step through the conversation's bookmarks (wiki features/bookmarks).
+  const bookmarked = !!(S.selected && S.view && $('#main .ck-bookmark-nav'));
+  add({ id: 'task.bookmark.next', title: 'Next bookmark', keybinding: 'b', group: 'Task', help: false, available: bookmarked, run: () => stepBookmark(1) });
+  add({ id: 'task.bookmark.prev', title: 'Previous bookmark', keybinding: 'B', group: 'Task', help: false, available: bookmarked, run: () => stepBookmark(-1) });
   add({ id: 'task.desktop', title: 'Open the desktop', keybinding: 'd', group: 'Task', help: false, available: !!(S.selected && S.view?.worldDesktop && $('#desktop-open')), run: () => openTaskDesktop() });
   add({ id: 'task.terminal', title: 'Terminal / conversation', keybinding: 't', group: 'Task', help: false, available: !!(S.selected && S.view && $('#tp-rail [data-open-terminal]:not(:disabled)')), run: () => toggleTaskTerminal() });
   // { / } also walk the settings rail's panes (project or organization settings).
@@ -35160,6 +35846,7 @@ function openHelp() {
       + row('1–9', 'Action buttons')
       + row('. 1–9', 'Find, Share, Fork, Work locally, Save as template, Full screen')
       + row(fmtKeys('meta+f'), 'Find in conversation')
+      + row('b / B', 'Next / previous bookmark')
       + row('[ / ]', 'Chat / Parameters')
       + row('{ / }', 'Previous / next attempt')
       + row('a n', 'New attempt')
@@ -36064,7 +36751,7 @@ async function wireMcpPicker(picker, query = mcpScope()) {
     if (manager) {
       const list = picker.parentElement.querySelector('.connected-app-list');
       const ownId = typeof S.user === 'string' ? S.user : S.user?.id;
-      list.innerHTML = connections.map(c => `<div class="approval-request" data-connection="${esc(c.connector?.id || c.id)}"><span>${esc(c.label)} <span class="chip">${c.connector ? 'Composio' : 'MCP'} · ${c.connected ? 'connected' : 'needs connection'}</span></span><div class="approval-request-actions"><button type="button" class="btn sm" data-manage="${esc(c.id)}">Manage</button>
+      list.innerHTML = connections.map(c => `<div class="approval-request" data-connection="${esc(c.connector?.id || c.id)}"><span>${esc(c.label)} <span class="chip">${c.connector ? 'Composio' : 'MCP'} · ${c.connected ? 'connected' : 'needs connection'}</span></span><div class="approval-request-actions">${elicitationPolicyControl(c.connector, ownId)}<button type="button" class="btn sm" data-manage="${esc(c.id)}">Manage</button>
         ${!c.connector || c.connector.ownerId === ownId || c.connector.canManage ? `${c.connector || c.auth === 'oauth' ? `<button type="button" class="btn sm" data-reconnect="${esc(c.id)}">Reconnect</button>` : ''}<button type="button" class="btn sm" ${c.connector ? 'data-connection-action="disconnect"' : `data-native-disconnect="${esc(c.id)}"`}>Disconnect</button>` : ''}<span data-connection-result role="status"></span></div></div>`).join('');
       list.querySelectorAll('[data-manage]').forEach(button => button.onclick = () => { const c = connections.find(c => c.id === button.dataset.manage); c.connector ? connector(undefined, c.connector) : install(undefined, c); });
       list.querySelectorAll('[data-reconnect]').forEach(button => button.onclick = () => { const c = connections.find(c => c.id === button.dataset.reconnect); c.connector ? connector(undefined, c.connector) : openMcpEditor(query, reload, undefined, c, true); });
@@ -36074,6 +36761,7 @@ async function wireMcpPicker(picker, query = mcpScope()) {
         catch (error) { toast(error.message, true); }
       });
       wireConnectionActions(list, scope.organizationId, reload, scope.query);
+      wireElicitationPolicyControls(list, scope.query);
     }
     const registry = servers.filter(s => !connections.some(c => c.registry?.name === s.name));
     options.innerHTML = saved.map(c => `<div class="mcp-option-row"><button type="button" role="option" id="${options.id}-${index++}" aria-selected="${selected.has(c.id)}" aria-disabled="${!c.enabled && !selected.has(c.id)}" data-mcp-id="${esc(c.id)}"><span>${esc(c.label)}${c.connector ? '<small>Composio</small>' : c.id.startsWith('mcp_') ? '<small>MCP</small>' : ''}${!c.enabled ? '<small>Unavailable</small>' : c.connected === false ? '<small>Needs sign-in</small>' : ''}</span><span>${selected.has(c.id) ? '✓' : ''}</span></button>${!c.id.startsWith('browser:') ? `<button type="button" class="mcp-edit" data-edit="${esc(c.id)}" aria-label="Manage ${esc(c.label)}">Manage</button>` : ''}</div>`).join('')

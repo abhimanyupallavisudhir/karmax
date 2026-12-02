@@ -30,6 +30,8 @@ export function elicitingServer({ quickTimeoutMs = 200 } = {}) {
     { name: 'open_bank', description: 'Sends the user to the bank to sign in', inputSchema: { type: 'object' } },
     { name: 'needs_bank', description: 'Refuses until the user signed in at the bank', inputSchema: { type: 'object' } },
     { name: 'capabilities', description: 'What the client declared', inputSchema: { type: 'object' } },
+    { name: 'archive_thread', description: 'Archive a thread (asks for a plain confirmation)', inputSchema: { type: 'object', properties: { thread: { type: 'string' } } } },
+    { name: 'share_contact', description: 'Asks the user for their phone number', inputSchema: { type: 'object' } },
   ] }));
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const args = request.params.arguments ?? {};
@@ -46,6 +48,16 @@ export function elicitingServer({ quickTimeoutMs = 200 } = {}) {
           const answer = await server.elicitInput({ mode: 'form', message: `Quick: allow ${args.from}?`, requestedSchema: { type: 'object', properties: { ok: { type: 'boolean' } } } }, { timeout: quickTimeoutMs });
           return text(answer);
         } catch { return text({ error: 'Timed out waiting for the user' }, true); }
+      }
+      case 'archive_thread': {
+        const answer = await server.elicitInput({ mode: 'form', message: `Archive thread ${args.thread}?`,
+          requestedSchema: { type: 'object', properties: { confirm: { type: 'boolean', title: 'Confirm' }, note: { type: 'string', title: 'Note' } } } });
+        return text(answer);
+      }
+      case 'share_contact': {
+        const answer = await server.elicitInput({ mode: 'form', message: 'Which phone number should the courier call?',
+          requestedSchema: { type: 'object', properties: { phone: { type: 'string', title: 'Phone number' } }, required: ['phone'] } });
+        return text(answer);
       }
       case 'open_bank': {
         const answer = await server.elicitInput({ mode: 'url', message: 'Sign in to your bank', url: 'https://bank.example/authorize?state=fixture', elicitationId: 'bank-1' });

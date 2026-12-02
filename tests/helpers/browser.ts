@@ -42,8 +42,9 @@ export interface ConsolePage {
 /** A fresh browser context (own cookies, no service worker) and one page.
  *  `ip` gives the context its own client address: Better Auth's in-memory rate
  *  limiter is process-wide, so every sign-in from 127.0.0.1 would share a bucket. */
-export async function openConsole(browser: Browser, options: { ip?: string; viewport?: { width: number; height: number } } = {}): Promise<ConsolePage> {
+export async function openConsole(browser: Browser, options: { ip?: string; viewport?: { width: number; height: number }; hasTouch?: boolean; isMobile?: boolean } = {}): Promise<ConsolePage> {
   const context = await browser.newContext({ serviceWorkers: 'block', ...(options.viewport ? { viewport: options.viewport } : {}),
+    ...(options.hasTouch ? { hasTouch: true } : {}), ...(options.isMobile ? { isMobile: true } : {}),
     ...(options.ip ? { extraHTTPHeaders: { 'x-forwarded-for': options.ip } } : {}) });
   context.setDefaultTimeout(10_000);
   const page = await context.newPage();

@@ -8,6 +8,7 @@
 import type { FollowUpTrigger, TaskTrigger, TriggerState } from './triggers.js';
 import type { HostedPlanId } from './entitlements.js';
 import type { TodoList } from './todos.js';
+import type { BookmarkView } from './bookmarks.js';
 import type { StepTurn } from './agent-steps.js';
 export type { FollowUpTrigger, TaskTrigger, TriggerState } from './triggers.js';
 
@@ -1844,6 +1845,9 @@ export interface AgentSpec {
   resumeFrom?: {
     taskId?: string;
     role?: string;
+    /** Fork `taskId` at this message of its conversation, not whole: after the
+     * turn that said it, or before someone else's message (`forkCut`). */
+    at?: string;
     /** A native provider id when the Karmax console is host-local. A public
      * share URL (src/agent/conversation-shares.ts) given here is read when the task
      * is saved and replaced by `upload` (src/agent/conversation-sources.ts). */
@@ -1988,6 +1992,8 @@ export interface InheritedConversation {
   events: (KarmaxEvent & { seq: number })[];
   /** The turns some of whose steps are not in `events` (src/platform/step-window.ts). */
   turns: StepTurn[];
+  /** Ids of its `messages` bookmarked in that task (wiki features/bookmarks): shown in the fork, read-only. */
+  bookmarks?: string[];
 }
 
 export interface TaskView {
@@ -2030,6 +2036,11 @@ export interface TaskView {
   /** Its to-do list as the reader sees it (wiki features/task-todos), mirrored
    *  from the database; absent while it has never had an item and no Review waits on them. */
   todos?: TodoList;
+  /** Its bookmarked messages (wiki features/bookmarks), in conversation order, without
+   *  their text; read from the database, never produced by the workflow. */
+  bookmarks?: BookmarkView[];
+  /** The reader may add and remove bookmarks (task:conversation:message). */
+  mayBookmark?: true;
   messages: Message[];
   /**
    * Per-role conversation transcripts. `messages` above is

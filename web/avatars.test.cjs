@@ -26,7 +26,7 @@ function section(value) {
     policyTip: (text) => `<button class="info-dot" title="${text}">ⓘ</button>`,
     audienceComboHtml: (className, value) => `<input class="${className}" value="${value}">`,
   });
-  vm.runInContext(`${constant('AVATAR_DISCLAIMER')}\n${constant('AVATAR_ROLE_CHOICES')}\n${fn('avatarSectionHtml')}`, context);
+  vm.runInContext(`${constant('AVATAR_DISCLAIMER')}\n${constant('AVATAR_CALLERS_TIP')}\n${constant('AVATAR_EVERYONE')}\n${constant('AVATAR_EVERYONE_TIP')}\n${constant('AVATAR_ROLE_CHOICES')}\n${fn('avatarSectionHtml')}`, context);
   return context.avatarSectionHtml(value);
 }
 
@@ -37,6 +37,8 @@ test('the form’s Avatar row: the setting, its red risk label and full disclaim
   assert.match(off, /<span class="risk-chip">! At your own risk<\/span><button class="info-dot" title="Forks of an Avatār act with its authorization/);
   assert.match(off, /class="tf-avatar-options" hidden/);
   assert.match(off, /class="tf-avatar-callers" value="@project"/, 'callable by the project by default');
+  // Callable by lists people, and says so in one line: an agent's task is its person's.
+  assert.match(off, /<span class="tb-label">Callable by <button class="info-dot" title="People; their agents’ tasks count as them.">ⓘ<\/button><\/span>/);
   const on = section({ callableBy: ['@maintainers', 'user:dev'], forksMayBeAvatars: true });
   assert.match(on, /id="tf-avatar" checked/);
   assert.match(on, /class="tf-avatar-options" >/);
@@ -47,13 +49,21 @@ test('the form’s Avatar row: the setting, its red risk label and full disclaim
   const some = section({ callableBy: ['@project'], roles: ['responder'] });
   assert.match(some, /value="responder" checked/);
   assert.match(some, /value="do" >/);
+  // Everyone: one choice beside the people, off by default, its risk in one line.
+  assert.match(off, /id="tf-avatar-everyone" > Everyone<button class="info-dot" title="Any task, also tavya’s own that act for no one — they read untrusted input like CI logs.">/);
+  assert.match(off, /class="tf-avatar-people" >/);
+  const everyone = section({ callableBy: ['@everyone'] });
+  assert.match(everyone, /id="tf-avatar-everyone" checked/);
+  assert.match(everyone, /class="tf-avatar-people" hidden/, 'the people box goes while Everyone is ticked');
+  assert.match(everyone, /class="tf-avatar-callers" value="@project"/, 'unticking Everyone falls back to the project');
 });
 
 test('reading the row: nothing unticked, the callers and the forks option ticked', () => {
   const context = vm.createContext({});
-  vm.runInContext(`${constant('AVATAR_ROLE_CHOICES')}\n${fn('readAvatarSection')}`, context);
+  vm.runInContext(`${constant('AVATAR_EVERYONE')}\n${constant('AVATAR_ROLE_CHOICES')}\n${fn('readAvatarSection')}`, context);
   const root = (checked, callers, forks, roles = ['do', 'responder', 'confirm', 'agent'], roleRow = true) => ({ querySelector: (selector) => ({
     '#tf-avatar': { checked }, '.tf-avatar-callers': { value: callers }, '#tf-avatar-forks': { checked: forks },
+    '#tf-avatar-everyone': { checked: callers === '@everyone' },
     ...(roleRow ? { '.tf-avatar-roles': {} } : {}) })[selector],
     querySelectorAll: () => roles.map((value) => ({ value })) });
   assert.equal(context.readAvatarSection(root(false, '@project', true)), undefined);
@@ -63,6 +73,7 @@ test('reading the row: nothing unticked, the callers and the forks option ticked
   assert.deepEqual(read(true, '@project', false, ['responder', 'confirm']), { callableBy: ['@project'], roles: ['responder', 'confirm'] });
   // The project's Avatār has no "Forked as" (its duties are its roles): it sends none.
   assert.deepEqual(read(true, '@project', false, [], false), { callableBy: ['@project'] });
+  assert.deepEqual(read(true, '@everyone', false, [], false), { callableBy: ['@everyone'] });
 });
 
 test('the project’s Avatār shows one set of switches: what it does, not "Forked as"', () => {
@@ -73,10 +84,12 @@ test('the project’s Avatār shows one set of switches: what it does, not "Fork
 
 test('the form saves an Avatar only once its risk is acknowledged, and offers saving one without running', () => {
   assert.match(app, /const avatar = avatarCommitted \? readAvatarSection\(\$\('#tf-body'\)\) : undefined;/);
-  assert.match(app, /<button class="btn" id="tf-save-avatar" \$\{values\.avatar \? '' : 'hidden'\}>Save as Avatār without running<\/button>/);
+  assert.match(app, /<button class="btn" id="tf-save-avatar" hidden title="[^"]+">Save as Avatār<span class="kbd">/);
   assert.match(app, /\$\('#tf-save-avatar'\)\?\.addEventListener\('click', \(\) => submitCommitted\(true\)\);/);
   // The primary button runs the task — except on the store Avatār's form, which only ever saves it.
   assert.match(app, /\$\('#tf-queue'\)\.addEventListener\('click', \(\) => submitCommitted\(judgeForm\)\);/);
+  // Ticked, Save as Avatār is the primary button and ⌘/Ctrl+Enter.
+  assert.match(app, /if \(action === 'submit'\) submitCommitted\(judgeForm \|\| avatarSaves\(\)\);/);
   assert.match(fn('confirmAvatar'), /Avatārs automatically grant their authorizations to their future forks\./);
   assert.match(fn('confirmAvatar'), /Don’t show this again/);
 });
