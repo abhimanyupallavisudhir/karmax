@@ -58,6 +58,8 @@ import { beginRuntimeLifecycle, endRuntimeLifecycle } from './util/runtime-lifec
 import type { WorldHandle } from './world/types.js';
 import type { KarmaxEvent } from './domain/types.js';
 
+/** Bytes of agent conversation records one hourly run moves to the object store. */
+const HISTORY_ARCHIVE_RUN_BYTES = 8 * 1024 ** 3;
 const VERSION = '1.0.0';
 
 /**
@@ -264,7 +266,7 @@ async function main() {
   if (installationOwner) (await store.claimPersonalOrganization(installationOwner.id, installationOwner.name));
   (await store.migratePersonalOrganizationNames((await identity.listUsers())));
   const { worlds, adapters, profiles, tokens, providerConnections, objectStore, storageLocations,
-    resources, checkpoints, runners, worldAccess, payments, paymentRegistry, configHomes, hostedGit } =
+    resources, checkpoints, runners, worldAccess, payments, paymentRegistry, configHomes, hostedGit, histories } =
     await createExecutionServices({ store, client, broker, githubApp, p, deployment, provider, bootstrap: true,
       ...(separateWorker ? { coordinationDirectory: path.join(p.state, 'world-coordination') } : {}) });
   // Kimi Code keys ran with no switch before kimi-code-login: keep them running where they exist (once).
@@ -405,6 +407,7 @@ async function main() {
     providerConnections,
     loginSandboxes,
     objects: objectStore,
+    histories,
     contentDir: p.content,
     hostLocal: deployment.hostLocal,
     taskQueue: TASK_QUEUE,
@@ -468,6 +471,7 @@ async function main() {
     resources,
     checkpoints,
     hostedGit,
+    histories,
     projectFiles,
     subscriptions: subscriptionBilling,
     computeTopUps,
@@ -586,6 +590,19 @@ async function main() {
   }, 3600_000);
   managedStorageTimer.unref();
   startupJobs.push(() => managedStorageTimer.run());
+  // Older agent conversation records move to the object store (wiki
+  // features/agent-history-archive): only to a store off this host, a few GB per run.
+  if (process.env.KARMAX_OBJECT_STORE === 's3') {
+    const { historyArchiveDays } = await import('./agent/history-archive.js');
+    const historyTimer = new AsyncInterval(async () => {
+      const result = await histories.run({ days: historyArchiveDays(), maxBytes: HISTORY_ARCHIVE_RUN_BYTES });
+      if (result.archived.sessions || result.failed.length)
+        console.log(`  • Agent conversation records: moved ${result.archived.sessions} session(s), ${result.archived.bytes} bytes `
+          + `(${result.archived.storedBytes} stored) to the object store${result.failed.length ? `; ${result.failed.length} failed, first: ${result.failed[0]!.error}` : ''}`);
+    }, 3600_000);
+    historyTimer.unref();
+    startupJobs.push(() => historyTimer.run());
+  }
   // Managed compute (and the included model, which shares its credit): tell owners when the compute credit is spent, hibernate
   // parked disks after their grace (wiki features/managed-compute § Spent credit),
   // close settled months of top-up credit and prune old holds.
