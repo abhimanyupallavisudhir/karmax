@@ -7,6 +7,7 @@ import { VM_ETC, VM_HOME, VM_SSH_PORT, vmBootScript } from './vm/provision.js';
 import { PublishedVmImage } from './vm/image.js';
 import { diskHours, FINAL_USAGE_WINDOW_MS, type FinalUsage } from './vm/runs.js';
 import { ProviderCapacityFull } from '../agent/limits.js';
+import { FLY_DEFAULT_REGION, flyComputeDollarsPerSecond, flyGuest, flyVolumeDollarsPerSecond, type FlyGuest } from '../domain/fly-machines.js';
 
 /**
  * Fly.io Machines as VM worlds (`vm/provider.ts`). One Fly app per world: the
@@ -24,48 +25,13 @@ const GRAPHQL = 'https://api.fly.io/graphql';
 /** Fly's own limits: a volume is at most 500 GB; a machine at most 16 performance CPUs / 128 GB. */
 export const FLY_MAX_DISK_GB = 500;
 export const FLY_DEFAULT_DISK_GB = 20;
-export const FLY_DEFAULT_REGION = 'fra';
 /** A world boots karmax's published VM image (src/world/vm/image.ts) when it
  * exists for this provisioning version; until then stock Debian, which
  * provisions itself once (minutes) and keeps its root filesystem. */
 const publishedImage = new PublishedVmImage();
 
-/** docs.fly.io/about/pricing (checked 2026-10-10): per second, before the region's multiplier. */
-const PRICE_PER_VCPU_SECOND = { shared: 0.0000008465, performance: 0.000012732 } as const;
-const INCLUDED_RAM_GB_PER_VCPU = { shared: 0.25, performance: 2 } as const;
-const RAM_PRICE_PER_GB_SECOND = 0.000002316;
-const VOLUME_PRICE_PER_GB_SECOND = 0.15 / (30 * 86_400);
-const REGION_MULTIPLIER: Record<string, number> = {
-  iad: 1, ewr: 1, ams: 1.038461538, arn: 1.038461538, fra: 1.153846154, lhr: 1.134615385, cdg: 1.134615385,
-};
-
-export interface FlyGuest { cpu_kind: 'shared' | 'performance'; cpus: number; memory_mb: number }
-
-/**
- * The smallest Fly guest that covers a shape, always of performance CPUs
- * (2–8 GB each; memory in 1 GB steps): a Computer's CPUs are whole CPUs on
- * every provider. A shared vCPU is not one: Fly guarantees it 6.25% of a core
- * (docs.fly.io/machines/cpu-performance), and sizes a volume's bandwidth by the
- * guest (docs.fly.io/volumes/overview): shared-cpu-2x 16 MiB/s, which wrote
- * 11.4 MiB/s when measured, against performance-2x's 64 MiB/s. Restoring
- * pramana's 31 GB of data on a "2 CPU" shared-cpu-2x took longer than setup's
- * 30 minutes (#191/#192, 2026-11-09), a 500 MB restore 3.2× as long as on
- * performance-2x (wiki incidents/lessons).
- */
-export function flyGuest(shape: { cpu: number; memoryMb: number }): FlyGuest {
-  const memory = Math.ceil(shape.memoryMb / 1024) * 1024;
-  for (const cpus of [1, 2, 4, 8, 16].filter((value) => value >= shape.cpu))
-    if (memory <= cpus * 8192) return { cpu_kind: 'performance', cpus, memory_mb: Math.max(memory, cpus * 2048) };
-  throw new Error(`Fly machines have at most 16 CPUs and 128 GB of memory, not ${shape.cpu} CPU · ${Math.round(shape.memoryMb / 1024)} GB`);
-}
-
-/** US dollars per second for a started machine of `guest` in `region`. */
-export function flyComputeDollarsPerSecond(guest: FlyGuest, region?: string): number {
-  const extra = Math.max(0, guest.memory_mb / 1024 - guest.cpus * INCLUDED_RAM_GB_PER_VCPU[guest.cpu_kind]);
-  return (guest.cpus * PRICE_PER_VCPU_SECOND[guest.cpu_kind] + extra * RAM_PRICE_PER_GB_SECOND) * (REGION_MULTIPLIER[region ?? ''] ?? 1.2);
-}
-
-export function flyVolumeDollarsPerSecond(sizeGb: number): number { return sizeGb * VOLUME_PRICE_PER_GB_SECOND; }
+// Fly's sizes and prices live in the domain, where ranking and credit holds read them too.
+export { FLY_DEFAULT_REGION, flyComputeDollarsPerSecond, flyGuest, flyVolumeDollarsPerSecond, type FlyGuest } from '../domain/fly-machines.js';
 
 type Fetch = typeof fetch;
 
