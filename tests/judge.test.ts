@@ -9,7 +9,7 @@ import { TokenAuthority } from '../src/platform/tokens.js';
 import { WorldRegistry } from '../src/world/registry.js';
 import { avatarForRole } from '../src/platform/avatars.js';
 import { taskAuthorityNow } from '../src/platform/task-authority.js';
-import { JUDGE_KEY, JUDGE_TEMPLATE_ID } from '../src/domain/judge.js';
+import { JUDGE_KEY, JUDGE_TEMPLATE_ID, JUDGE_TITLE } from '../src/domain/judge.js';
 import { VaultItems } from '../src/autonomy/vault-items.js';
 
 /**
@@ -74,15 +74,15 @@ describe('the Avatār from the Task store', () => {
   it('installs in a plain project: it approves requests, answers questions and reviews work, and a second install opens it', async () => {
     const f = await fixture();
     const offered = await entry(f);
-    expect(offered).toMatchObject({ name: 'Avatār — decides for you', repeatable: false, installed: [],
+    expect(offered).toMatchObject({ name: 'Approve agent requests on your behalf (risky)', repeatable: false, installed: [], scope: 'project',
       can: 'Everything a Project maintainer can do in this project, with every vault credential',
-      task: { title: 'Project Avatār', authorization: { level: 'maintainer' }, credentialGrants: ['use-credential:*'],
+      task: { title: 'Approve agent requests on your behalf (risky)', authorization: { level: 'maintainer' }, credentialGrants: ['use-credential:*'],
         params: { avatar: { callableBy: ['@project'], roles: ['responder', 'confirm'] }, judge: { approves: true, answers: true, reviews: true } } } });
     await f.store.setSettings(f.project.id, '__common__', { responder: { kind: 'human', audience: ['@maintainers'] }, otherAttempts: 'keep' });
 
     const avatar = await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID);
     const stored = (await f.store.getTask(avatar.id))!;
-    expect(stored).toMatchObject({ title: 'Project Avatār', params: { draft: true, template: JUDGE_TEMPLATE_ID,
+    expect(stored).toMatchObject({ title: JUDGE_TITLE, params: { draft: true, template: JUDGE_TEMPLATE_ID,
       judge: { approves: true, answers: true, reviews: true }, avatar: { callableBy: ['@project'], roles: ['responder', 'confirm'] } } });
     expect(stored.params._authorization).toMatchObject({ level: 'maintainer', scope: 'projects', projectIds: [f.project.id] });
     expect((stored.params._authorization as any).capabilities).toContain('use-credential:*');
@@ -185,8 +185,8 @@ describe('the Avatār from the Task store', () => {
   it('on the organization’s CEO project it is the organization’s: Super-administrator across the organization', async () => {
     const f = await fixture();
     const { project: ceo } = await f.store.ensureOrganizationCoordinatorProject('org_personal');
-    expect(await entry(f, ceo.id)).toMatchObject({ installed: [], can: 'Everything a Super-administrator can do in this organization, with every vault credential',
-      task: { title: 'Organization Avatār', authorization: { level: 'superadmin', scope: 'organization' } } });
+    expect(await entry(f, ceo.id)).toMatchObject({ installed: [], scope: 'organization', can: 'Everything a Super-administrator can do in this organization, with every vault credential',
+      task: { title: JUDGE_TITLE, authorization: { level: 'superadmin', scope: 'organization' } } });
     await expect(f.api.runStoreTask(await f.tokenFor('lead', ceo.id), ceo.id, JUDGE_TEMPLATE_ID)).rejects.toThrow();
     const avatar = await f.api.runStoreTask(f.owner, ceo.id, JUDGE_TEMPLATE_ID);
     const stored = (await f.store.getTask(avatar.id))!;
@@ -201,6 +201,30 @@ describe('the Avatār from the Task store', () => {
     expect((await f.store.listTasks(ceo.id)).some((t) => t.title.endsWith('decide credential request'))).toBe(true);
     // The other projects are their own: nothing changed there.
     expect((await entry(f)).installed).toEqual([]);
+  });
+
+  it('takes scope=organization|project: the whole organization installs in its CEO project from any project, a project in that one', async () => {
+    const f = await fixture();
+    // No CEO project yet: only a project can be meant.
+    await expect(f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID, { scope: 'organization' })).rejects.toThrow(/no CEO project/);
+    const { project: ceo } = await f.store.ensureOrganizationCoordinatorProject('org_personal');
+    await expect(f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID, { scope: 'everywhere' })).rejects.toThrow(/scope must be organization or project/);
+    await expect(f.api.runStoreTask(f.owner, ceo.id, JUDGE_TEMPLATE_ID, { scope: 'project' })).rejects.toThrow(/CEO project/);
+    await expect(f.api.runStoreTask(f.owner, f.project.id, 'tag-tasks', { scope: 'organization' })).rejects.toThrow(/Avatār only/);
+    // Someone who may not create tasks in the CEO project cannot put it there from theirs.
+    await expect(f.api.runStoreTask(await f.tokenFor('lead'), f.project.id, JUDGE_TEMPLATE_ID, { scope: 'organization' })).rejects.toThrow();
+
+    const organization = await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID, { scope: 'organization' });
+    expect(organization).toMatchObject({ projectId: ceo.id, title: JUDGE_TITLE });
+    expect((await f.store.getTask(organization.id))!.params._authorization).toMatchObject({ level: 'superadmin', scope: 'organization' });
+    expect((await entry(f, ceo.id)).installed).toEqual([organization.id]);
+    expect((await entry(f)).installed).toEqual([]);
+    // Asked again, from anywhere, it is the one it has.
+    expect((await f.api.runStoreTask(f.owner, ceo.id, JUDGE_TEMPLATE_ID, { scope: 'organization' })).id).toBe(organization.id);
+
+    const project = await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID, { scope: 'project' });
+    expect(project).toMatchObject({ projectId: f.project.id, title: JUDGE_TITLE });
+    expect((await f.store.getTask(project.id))!.params._authorization).toMatchObject({ level: 'maintainer', scope: 'projects', projectIds: [f.project.id] });
   });
 });
 

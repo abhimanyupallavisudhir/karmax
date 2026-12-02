@@ -8255,6 +8255,27 @@ function storeItemKept(item) { return item.repeatable || storeItemIsAvatar(item)
 function organizationCeoProjectId(organizationId = S.organizationId) {
   return (S.projects || []).find((p) => p.organizationId === organizationId && p.coordinator)?.id || null;
 }
+// Where the Avatār decides, as the store says it: its CEO project's is the whole organization's.
+function judgeWhereLabel(project) { return project?.coordinator ? 'Whole organization' : project?.name || ''; }
+// "A specific project": the one new tasks go to, unless that is the CEO project.
+function judgeProjectChoice(organizationId = S.organizationId) {
+  const preferred = projectById(newTaskProjectId());
+  return preferred && !preferred.coordinator && preferred.organizationId === organizationId ? preferred.id
+    : ordinaryProjectForOrganization(organizationId)?.id || null;
+}
+// The store Avatār form's first question, in its head: the whole organization
+// (its CEO project) or a specific project (then, and only then, which one).
+// The route's project answers it; an answer there is no project for is off.
+function judgeWhereHtml(project) {
+  const organization = !!project.coordinator;
+  const ceo = organizationCeoProjectId(project.organizationId);
+  const ordinary = ordinaryProjectForOrganization(project.organizationId);
+  const choice = (scope, label, on, off, tip) => `<button type="button" role="radio" data-scope="${scope}" aria-checked="${on}" aria-pressed="${on}"${off ? ' disabled' : ''} title="${esc(tip)}">${label}</button>`;
+  return `<span class="segmented sm tf-where-scope" role="radiogroup" aria-label="Whole organization or a specific project?">
+      ${choice('organization', 'Whole organization', organization, !ceo, ceo ? 'Super-administrator across the organization, from its CEO project' : 'This organization has no CEO project')}
+      ${choice('project', 'A specific project', !organization, !ordinary, ordinary ? 'Project maintainer in one project' : 'This organization has no other project')}
+    </span>${organization ? '' : projectPickerHtml('tf-project', project.id, true, (p) => !p.coordinator)}`;
+}
 // The project a store row is about: on the organization home, the
 // organization's Avatār is its CEO project's, and every other row's project is chosen.
 function storeItemProjectId(item) {
@@ -8279,13 +8300,25 @@ function storeAsksProject() {
 }
 function storeRowHtml(listed) {
   const avatar = storeItemIsAvatar(listed);
-  const home = storeAsksProject() && !avatar;
+  // On the organization home the Avatār is the organization's (its CEO
+  // project's) until asked otherwise; with no CEO project it can only be a
+  // project's, chosen like any other row's.
+  const ceo = avatar && S.tab === 'home' ? organizationCeoProjectId() : null;
+  const home = storeAsksProject() && (!avatar || !ceo);
   const projectId = storeItemProjectId(listed);
   const item = S.taskStore?.[projectId]?.find((candidate) => candidate.id === listed.id) || listed;
   const installed = !home && storeItemKept(item) ? item.installed?.length || 0 : 0;
   const need = home ? null : storeNeed(item);
-  const action = home ? `<button class="btn sm${item.repeatable ? '' : ' primary'}" data-store-choose="${esc(item.id)}" title="Choose a project">${item.repeatable ? 'Install…' : 'Run…'}</button>`
+  // Not there yet, and both answers make sense: Install asks which first.
+  const asksWhere = !!ceo && !installed && !!ordinaryProjectForOrganization(S.organizationId);
+  const kept = storeItemKept(item);
+  const action = home ? `<button class="btn sm${kept ? '' : ' primary'}" data-store-choose="${esc(item.id)}" title="Choose a project">${kept ? 'Install…' : 'Run…'}</button>`
+    : asksWhere ? `<button class="btn sm" data-store-where="${esc(item.id)}" title="Whole organization or a specific project?">Install…</button>`
     : storeActionHtml(item, projectId);
+  // Where it decides: under its name, once that is settled.
+  const where = avatar && !home && !asksWhere ? projectById(projectId) : null;
+  const whereTip = !where ? '' : where.coordinator ? 'In the CEO project: it decides for the whole organization'
+    : S.tab === 'home' ? `In ${where.name}, the only project` : `In ${where.name}, the project you are in`;
   // The project's Avatār, once there, opens itself: there is only ever one.
   const href = avatar && installed ? storeInstalledRoute(item, projectId) : storeTaskRoute(projectId, item.id);
   const link = home ? `<a class="row-link" href="${esc(href)}" data-store-choose="${esc(item.id)}" draggable="false" tabindex="-1" aria-hidden="true"></a>`
@@ -8293,7 +8326,7 @@ function storeRowHtml(listed) {
   return `<div class="task-row store-row has-row-link" data-store-task="${esc(item.id)}" tabindex="0" role="group" aria-label="${esc(item.name)}">
       <div class="task-main">
         <div class="task-title">${esc(item.name)} ${item.summary ? policyTip(item.summary) : ''}</div>
-        ${need ? `<div class="task-sub"><span>${esc(need[0])}</span></div>` : ''}
+        ${need || where ? `<div class="task-sub">${where ? `<span class="store-where" title="${esc(whereTip)}">${esc(judgeWhereLabel(where))}</span>` : ''}${need ? `<span>${esc(need[0])}</span>` : ''}</div>` : ''}
       </div>
       <div class="task-right">${installed ? `<span class="store-installed">✓ ${installed > 1 ? `${installed} installed` : 'Installed'}</span>` : ''}${action}</div>
       ${link}
@@ -8323,7 +8356,7 @@ async function applyStoreTaskRoute(projectId, id, routeIsCurrent) {
   const carried = carriedStoreForm?.projectId === projectId && carriedStoreForm.id === id ? carriedStoreForm.params : null;
   carriedStoreForm = null;
   openTaskForm(item.task.workflow || NEW_TASK_WORKFLOW, undefined, '',
-    carried || { ...item.task.params, prompt: item.task.prompt, template: item.id }, { projectId, store: item });
+    { ...item.task.params, prompt: item.task.prompt, template: item.id, ...carried }, { projectId, store: item });
 }
 // A series' newest run (null when it has none, or they cannot be read).
 function newestRun(seriesId) {
@@ -8419,28 +8452,54 @@ function wireTaskStore() {
   main.querySelectorAll('a[data-store-view]').forEach((a) => a.addEventListener('click', plainClick(() => setQuery(STORE_VIEW_QUERY))));
   $('#store-recs-dismiss')?.addEventListener('click', () => dismissStoreRecs(projectId));
   main.querySelectorAll('[data-store-choose]').forEach((el) => el.addEventListener('click', plainClick(() => chooseStoreProject(el.dataset.storeChoose))));
-  main.querySelectorAll('[data-store-run]').forEach((button) => button.addEventListener('click', async () => {
-    const projectId = button.dataset.storeProject || storeProjectId();
-    const item = (S.taskStore?.[projectId] || []).find((candidate) => candidate.id === button.dataset.storeRun);
-    // Installing an Avatār says what it risks first, as making one does.
-    if (storeItemIsAvatar(item) && !(await confirmAvatar())) return;
-    button.disabled = true;
-    try {
-      const task = await api(`/api/projects/${encodeURIComponent(projectId)}/task-store/${encodeURIComponent(button.dataset.storeRun)}`, { method: 'POST', body: '{}' });
-      await loadTaskStore(projectId, { force: true });
-      refreshTasks();
-      // One that starts its first run when installed shows that run, as Run does.
-      const run = item?.runOnInstall ? await newestRun(task.id) : null;
-      if (run) { toast('Installed'); go(taskUrl(run.id, run)); }
-      else if (storeItemKept(item || {})) { toast('Installed'); renderMain(); }
-      else go(taskUrl(task.id, task));
-    } catch (e) {
-      button.disabled = false;
-      // It needs more authority than this person can grant: its form asks whom to ask.
-      if (isAuthorizationGrantGap(e)) return go(storeTaskRoute(projectId, button.dataset.storeRun));
-      showTaskError(e, projectId);
-    }
-  }));
+  main.querySelectorAll('[data-store-where]').forEach((button) => button.addEventListener('click', () => chooseJudgeWhere(button.dataset.storeWhere, button)));
+  main.querySelectorAll('[data-store-run]').forEach((button) => button.addEventListener('click',
+    () => runStoreItem(button.dataset.storeProject || storeProjectId(), button.dataset.storeRun, button)));
+}
+// Run or install a store task in one click.
+async function runStoreItem(projectId, id, button) {
+  const item = (S.taskStore?.[projectId] || []).find((candidate) => candidate.id === id);
+  const avatar = storeItemIsAvatar(item);
+  // Installing an Avatār says what it risks first, as making one does.
+  if (avatar && !(await confirmAvatar())) return;
+  if (button) button.disabled = true;
+  try {
+    const body = avatar ? { scope: projectById(projectId)?.coordinator ? 'organization' : 'project' } : {};
+    const task = await api(`/api/projects/${encodeURIComponent(projectId)}/task-store/${encodeURIComponent(id)}`, { method: 'POST', body: JSON.stringify(body) });
+    await loadTaskStore(projectId, { force: true });
+    refreshTasks();
+    // One that starts its first run when installed shows that run, as Run does.
+    const run = item?.runOnInstall ? await newestRun(task.id) : null;
+    if (run) { toast('Installed'); go(taskUrl(run.id, run)); }
+    else if (storeItemKept(item || {})) {
+      // A project's Avatār installed from the organization home is not the row's: say where it went.
+      const elsewhere = avatar && S.tab === 'home' && projectId !== organizationCeoProjectId();
+      toast(elsewhere ? `Installed in ${projectById(projectId)?.name || 'the project'}` : 'Installed', false,
+        elsewhere ? { label: 'Open', fn: () => go(taskUrl(task.id, task)) } : undefined);
+      renderMain();
+    } else go(taskUrl(task.id, task));
+  } catch (e) {
+    if (button?.isConnected) button.disabled = false;
+    // It needs more authority than this person can grant: its form asks whom to ask.
+    if (isAuthorizationGrantGap(e)) return go(storeTaskRoute(projectId, id));
+    showTaskError(e, projectId);
+  }
+}
+// The store Avatār's first question on the organization home: the whole
+// organization (its CEO project) or a specific project — and only then which.
+// A project that has one already opens it.
+function chooseJudgeWhere(id, button) {
+  const ceo = organizationCeoProjectId();
+  openNumberedPicker({ id: 'jw', label: 'Whole organization or a specific project?', placeholder: 'Whole organization or a specific project?',
+    inputLabel: 'Whole organization or a specific project', empty: 'No such choice',
+    entries: [{ n: 1, name: 'Whole organization', scope: 'organization' }, { n: 2, name: 'A specific project…', scope: 'project' }],
+    pick: (entry) => (entry.scope === 'organization' ? runStoreItem(ceo, id, button)
+      : pickProject('In which project?', async (projectId) => {
+        await loadTaskStore(projectId);
+        const there = (S.taskStore?.[projectId] || []).find((candidate) => candidate.id === id);
+        if (there?.installed?.length) return go(storeInstalledRoute(there, projectId));
+        return runStoreItem(projectId, id, null);
+      }, (project) => !project.coordinator)) });
 }
 
 // Why a row is in a `for:` list, from the inbox kind of the ask, most pressing first.
@@ -8528,12 +8587,12 @@ function rememberNewTaskProject(projectId) {
 // The project a new task is created in, as its slug: a menu of the
 // organization's projects when there is a choice to make, else just the label.
 const CHEVRON = '<svg class="project-pick-caret" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
-function projectPickerHtml(id, projectId, editable = true) {
+function projectPickerHtml(id, projectId, editable = true, keep = () => true) {
   const project = projectById(projectId);
   if (!project) return '';
   // The task form names its project as the task page does: by name, not slug.
   const label = (p) => `<span class="task-project project-name">${esc(projectPath(p) || p.name)}</span>`;
-  const choices = editable ? (S.projects || []).filter((p) => p.organizationId === project.organizationId) : [];
+  const choices = editable ? (S.projects || []).filter((p) => p.organizationId === project.organizationId && (p.id === project.id || keep(p))) : [];
   if (choices.length < 2) return `<span class="project-pick static" id="${esc(id)}" title="${esc(projectPath(project))}">${label(project)}</span>`;
   return `<span class="project-pick-wrap">
     <button type="button" class="project-pick" id="${esc(id)}" data-project="${esc(project.id)}" aria-haspopup="listbox" aria-expanded="false" title="Project: ${esc(projectPath(project))}">${label(project)}${CHEVRON}</button>
@@ -10213,8 +10272,8 @@ function openNumberedPicker({ id, label, placeholder, inputLabel, empty, entries
 // sidebar's order so a number always means the same project. Enter takes the
 // one new tasks went to last; the choice is remembered. With one project there
 // is nothing to ask.
-function pickProject(placeholder, onPick) {
-  const projects = inSidebarOrder((S.projects || []).filter((project) => project.organizationId === S.organizationId));
+function pickProject(placeholder, onPick, keep = () => true) {
+  const projects = inSidebarOrder((S.projects || []).filter((project) => project.organizationId === S.organizationId && keep(project)));
   const open = (projectId) => { rememberNewTaskProject(projectId); onPick(projectId); };
   if (projects.length < 2) return projects[0] && open(projects[0].id);
   const preferred = newTaskProjectId();
@@ -11265,6 +11324,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
           <button class="icon-btn" id="tf-close" data-shortcut="nav.close" title="${editInPlace ? 'Back (Esc) — your changes are kept' : 'Back (Esc) — your work is kept as a draft'}">←</button>
           <h2>${formTitle ? esc(formTitle) : taskFormTitle(draft)}</h2>${store?.summary ? policyTip(store.summary) : ''}
           ${templateEdit ? `<input id="tf-template-name" class="tf-template-name" placeholder="Template name" aria-label="Template name" maxlength="120" value="${esc(templateEdit.name ?? templateEdit.template?.name ?? '')}">`
+            : proj && judgeForm && store ? judgeWhereHtml(proj)
             : proj ? `<span class="tf-crumb">in</span>${projectPickerHtml('tf-project', projectId, !draft)}` : ''}
           ${formAttemptGroup?.attempts?.length > 1 ? `<nav class="attempts-list tf-attempts" aria-label="Choose an attempt">
             ${formAttemptGroup.attempts.map((a) => attemptCard(a, formAttemptGroup, { taskId: draft.id }, { form: true })).join('')}
@@ -11320,10 +11380,10 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
         <div class="tf-foot-inner">
           ${templateEdit ? '<span class="tf-hint"></span>' : `<button class="btn ghost" id="tf-save-template" title="Save this form as a template, to start new tasks from" aria-label="Save as template">${ICON.template}<span class="tf-save-template-label">Save as template</span></button>
           <span class="tf-hint">${store ? storeFormHint(store) : ''}</span>
-          ${judgeForm ? '' : `<button class="btn" id="tf-save-avatar" ${values.avatar ? '' : 'hidden'}>Save as Avatār without running</button>
-          <button class="btn" id="tf-draft">${editInPlace ? 'Return to draft' : 'Save draft'}</button>`}`}
+          ${judgeForm ? '' : `<button class="btn" id="tf-draft">${editInPlace ? 'Return to draft' : 'Save draft'}</button>`}`}
           <button class="btn primary" id="tf-queue">${templateEdit ? 'Save template' : editInPlace ? 'Save' : judgeForm ? (store ? 'Install' : 'Save')
             : store?.repeatable && values.repeatable ? 'Install' : 'Run task'}<span class="kbd">${esc(fmtKeys(SEND_KEYS))}</span></button>
+          ${judgeForm || templateEdit ? '' : `<button class="btn" id="tf-save-avatar" hidden title="Saved, never run: its forks act for it">Save as Avatār<span class="kbd">${esc(fmtKeys(SEND_KEYS))}</span></button>`}
         </div>
       </div>
     </div>`;
@@ -11341,16 +11401,25 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   let closeForm = () => { const navigating = navigatingAway(); releaseFormKeys(); root.innerHTML = ''; leavePage(navigating); };
   // Another project: the same form there, with what you wrote. Its settings
   // are that project's defaults; the draft auto-save made here moves with you.
-  wireProjectPicker($('#tf-project'), async (nextProjectId) => {
+  const moveForm = async (nextProjectId) => {
     const promptName = consumingField(fields)?.name;
     const carried = promptName ? $('#tf-body')?.querySelector(`[data-field="${CSS.escape(promptName)}"]`)?.value || '' : '';
     const hadAttachments = formImages.length + formFiles.length > 0;
     // A store task keeps what it is (its triggers, title, store link) and your prompt.
     const edited = store ? formState().body : {};
-    const storeParams = store ? { ...seedParams, triggers: edited.triggers, repeatable: edited.repeatable,
-      ...(promptName && carried.trim() ? { [promptName]: carried } : {}) } : null;
+    // The store Avatār's words and authority are its new place's; what you chose
+    // (what it does, who may call it, instructions you rewrote) comes along.
+    const storeParams = !store ? null : judgeForm
+      ? { judge: readJudgeSection($('#tf-body')), avatar: { ...seedParams.avatar, ...readAvatarSection($('#tf-body')) },
+        ...(promptName && carried.trim() && carried !== store.task.prompt ? { [promptName]: carried } : {}) }
+      : { ...seedParams, triggers: edited.triggers, repeatable: edited.repeatable,
+        ...(promptName && carried.trim() ? { [promptName]: carried } : {}) };
     clearTimeout(saveTimer);
-    rememberNewTaskProject(nextProjectId);
+    // The CEO project is where the organization's Avatār goes, not where new tasks
+    // do: leaving a project for it remembers that project, which "A specific
+    // project" then comes back to.
+    if (!projectById(nextProjectId)?.coordinator) rememberNewTaskProject(nextProjectId);
+    else if (!proj?.coordinator) rememberNewTaskProject(projectId);
     releaseFormKeys();
     await saveChain;
     if (draftId) {
@@ -11371,6 +11440,15 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     }
     openTaskForm(wf, undefined, carried.trim(), undefined, { projectId: nextProjectId,
       ...(opts?.share ? { share: { ...opts.share, text: carried.trim() } } : {}) });
+  };
+  wireProjectPicker($('#tf-project'), moveForm);
+  // The store Avatār's "Whole organization or a specific project?": each is a
+  // project of its own (the CEO project, or one to pick), so choosing moves the form.
+  root.querySelector('.tf-where-scope')?.addEventListener('click', (event) => {
+    const choice = event.target.closest('[data-scope]');
+    if (!choice || choice.disabled || choice.getAttribute('aria-checked') === 'true') return;
+    const next = choice.dataset.scope === 'organization' ? organizationCeoProjectId(proj.organizationId) : judgeProjectChoice(proj.organizationId);
+    if (next) moveForm(next);
   });
   // Add to task… or Ask: what was shared goes to a task's message box or to
   // Ask instead; the draft made here goes.
@@ -11910,11 +11988,12 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     if (templateEdit) return saveTemplate();
     const ownsFeedback = !activeFeedback;
     if (ownsFeedback && submitInFlight) return false;
-    const submitButtons = [$('#tf-draft'), $('#tf-queue')].filter(Boolean);
+    const submitButtons = [$('#tf-draft'), $('#tf-queue'), $('#tf-save-avatar')].filter(Boolean);
     const previousDisabled = ownsFeedback ? submitButtons.map((button) => button.disabled) : [];
     if (ownsFeedback) {
       submitInFlight = true;
-      activeFeedback = beginActionFeedback(draftMode && !judgeForm ? $('#tf-draft') : $('#tf-queue'));
+      const draftButton = $('#tf-avatar')?.checked && $('#tf-save-avatar') ? $('#tf-save-avatar') : $('#tf-draft');
+      activeFeedback = beginActionFeedback(draftMode && !judgeForm ? draftButton : $('#tf-queue'));
       submitButtons.forEach((button) => { button.disabled = true; });
       paintSaveState($('#tf-savestate'), 'saving', draftMode
         ? 'Saving draft…'
@@ -12124,10 +12203,27 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   const avatarBox = $('#tf-avatar');
   const avatarCombo = root.querySelector('.tf-avatar .audience-combo');
   if (avatarCombo) wireCombo(avatarCombo, humanAudienceOptions, null, { multiple: true });
+  // Ticked, an Avatār is saved rather than run: "Save as Avatār" is the primary
+  // button and ⌘/Ctrl+Enter, Run task stays beside it as a plain one, and Save
+  // draft (the same save) goes. Editing an armed task in place keeps its Save first.
+  const avatarSaves = () => !!avatarBox?.checked && !judgeForm && !editInPlace;
+  const paintAvatarFoot = () => {
+    const saveAvatar = $('#tf-save-avatar');
+    if (!saveAvatar) return;
+    const first = avatarSaves();
+    saveAvatar.hidden = !avatarBox?.checked;
+    saveAvatar.classList.toggle('primary', first);
+    saveAvatar.querySelector('.kbd').hidden = !first;
+    const queue = $('#tf-queue');
+    queue.classList.toggle('primary', !first);
+    queue.querySelector('.kbd').hidden = first;
+    const draftButton = $('#tf-draft');
+    if (draftButton) draftButton.hidden = first;
+  };
+  paintAvatarFoot();
   avatarBox?.addEventListener('change', () => {
     root.querySelector('.tf-avatar-options').hidden = !avatarBox.checked;
-    const saveAvatar = $('#tf-save-avatar');
-    if (saveAvatar) saveAvatar.hidden = !avatarBox.checked;
+    paintAvatarFoot();
   });
   // A fork has to be able to play some role: the last one stays ticked.
   root.querySelector('.tf-avatar-roles')?.addEventListener('change', (event) => {
@@ -12172,11 +12268,13 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     if (e.key === 'Escape' && e.target.closest?.('.task-payments')?.querySelector('[aria-expanded="true"]')) return;
     // Escape in an open dropdown (the model field, people pickers) closes just the dropdown.
     if (e.key === 'Escape' && e.target.closest?.('.combo')?.querySelector(':scope > .combo-menu:not([hidden])')) return;
+    // …and in the open project menu, just the menu.
+    if (e.key === 'Escape' && e.target.closest?.('.project-pick-wrap')?.querySelector('.project-pick-menu:not([hidden])')) return;
     const action = taskFormKeyAction(e, secondaryModalOpen);
     if (!action) return;
     e.preventDefault();
     e.stopPropagation();
-    if (action === 'submit') submitCommitted(judgeForm);
+    if (action === 'submit') submitCommitted(judgeForm || avatarSaves());
     else closeForm();
   };
   document.addEventListener('keydown', taskFormKeydown, { capture: true, signal: formKeyController.signal });

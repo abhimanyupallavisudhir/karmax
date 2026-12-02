@@ -4890,6 +4890,9 @@ input.toggle:disabled { opacity:.45; cursor:not-allowed; }
 .segmented button { padding:4px 12px; border:0; border-radius:6px; background:none; color:var(--ink-3); font-size:var(--fs-12h); cursor:pointer; }
 .segmented button:hover { color:var(--ink); }
 .segmented button[aria-pressed="true"] { background:var(--surface); color:var(--ink); font-weight:600; box-shadow:0 1px 2px rgb(0 0 0 / .1); }
+.segmented button:disabled { opacity:.45; cursor:not-allowed; }
+.tf-where-scope { flex:none; }
+.tf-where-scope button { padding:2px 9px; font-size:var(--fs-12); white-space:nowrap; }
 /* Bare fields inside cards look like every other field; any class rule wins. */
 :where(.card, .modal-card) :where(input:not([type="checkbox"], [type="radio"], [type="color"], [type="range"], [type="file"], [type="hidden"]), select, textarea) {
   padding:7px 10px; border:1px solid var(--line); border-radius:7px; background:var(--surface-2); color:var(--ink); outline:none;

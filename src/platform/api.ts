@@ -5,7 +5,7 @@ import { withSpendResolutions } from './spend-review.js';
 import { withReviewArtifacts } from '../store/review-artifacts.js';
 import { projectAutonomy, setUpAutonomy } from './autonomous-projects.js';
 import { activateJudge, approvingJudge, judgeAuthorized, judgeRoute, projectJudge, recordJudge, removeJudge, syncJudgeRoutes } from './judge.js';
-import { JUDGE_AVATAR_ROLES, JUDGE_TEMPLATE_ID, judgeAuthorityText, judgeAvatarPrompt, normalizeJudge, type JudgeDuties, type JudgeScope } from '../domain/judge.js';
+import { JUDGE_AVATAR_ROLES, JUDGE_SCOPES, JUDGE_TEMPLATE_ID, judgeAuthorityText, judgeAvatarPrompt, normalizeJudge, type JudgeDuties, type JudgeScope } from '../domain/judge.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { AutonomyScope, ProjectAutonomy } from '../domain/autonomous-projects.js';
 import { resolvePaymentPolicy, samePaymentPolicy, validatePaymentPolicy, withPolicyCurrency } from '../autonomy/payments.js';
@@ -4223,8 +4223,8 @@ export class KarmaxApi {
    *  the project lacks for it. */
   async listTaskStore(token: string, projectId: string): Promise<Array<Omit<StoreTask, 'task'> & { task: Omit<StoreTask['task'], 'hostedPrompt'>;
     repeatable: boolean; installed: string[]; missing: StoreNeed[];
-    /** An Avatār's authority, in plain words. */
-    can?: string }>> {
+    /** An Avatār's authority, in plain words, and how far it decides from this project. */
+    can?: string; scope?: JudgeScope }>> {
     (await this.require(token, 'list_tasks', { projectId }));
     const project = (await this.deps.store.getProject(projectId));
     if (!project) throw new NotFoundError(`no project ${projectId}`);
@@ -4246,7 +4246,7 @@ export class KarmaxApi {
           : tasks.filter((candidate) => takenFromStore(candidate, { id: template.id, task }))
             .sort((a, b) => b.createdAt - a.createdAt).map((candidate) => candidate.id),
         missing: storeTaskNeeds({ task, needs: template.needs }).filter((need) => !has[need]),
-        ...(template.id === JUDGE_TEMPLATE_ID ? { can: judgeAuthorityText(this.judgeScopeIn(project)) } : {}) };
+        ...(template.id === JUDGE_TEMPLATE_ID ? { can: judgeAuthorityText(this.judgeScopeIn(project)), scope: this.judgeScopeIn(project) } : {}) };
     });
   }
 
@@ -4259,29 +4259,51 @@ export class KarmaxApi {
     return project.coordinator ? 'organization' : 'project';
   }
 
-  /** A store task as it is in this project: the Avatār's level, name and words
+  /** A store task as it is in this project: the Avatār's level and words
    * follow its scope there. */
   private storeTaskIn(template: StoreTask, project: Project): StoreTask['task'] {
     const task = { ...template.task, prompt: this.storePrompt(template) };
     if (template.id !== JUDGE_TEMPLATE_ID) return task;
     const scope = this.judgeScopeIn(project);
     return scope === 'organization'
-      ? { ...task, title: 'Organization Avatār', prompt: judgeAvatarPrompt(scope), authorization: { level: 'superadmin', scope: 'organization' } }
+      ? { ...task, prompt: judgeAvatarPrompt(scope), authorization: { level: 'superadmin', scope: 'organization' } }
       : task;
+  }
+
+  /** Where the Avatār goes when asked for `scope` from `project`: the whole
+   * organization is its CEO project's (`project.coordinator`), a project is
+   * that project — never the CEO project, whose Avatār is the organization's. */
+  private async judgeProjectFor(project: Project, scope: unknown): Promise<Project> {
+    if (scope === undefined) return project;
+    if (!JUDGE_SCOPES.includes(scope as JudgeScope)) throw new ValidationError(`scope must be ${JUDGE_SCOPES.join(' or ')}`);
+    if (scope === 'project') {
+      if (project.coordinator) throw new ValidationError(`${project.name} is the organization's CEO project: its Avatār decides for the whole organization (scope organization), or choose another project`);
+      return project;
+    }
+    const ceo = project.coordinator ? project : await this.deps.store.organizationCoordinatorProject(project.organizationId ?? 'org_personal');
+    if (!ceo) throw new ValidationError('This organization has no CEO project for an organization-wide Avatār; install it in a project (scope project)');
+    return ceo;
   }
 
   /** Take a task from the store: an ordinary one starts now, a repeatable one
    *  becomes an armed series of the project — as often as asked, each one
    *  its own (say, one per label it builds).
    *  `overrides` customize it as createTask's arguments do, `params` field by
-   *  field (what the task form sends when it is opened from the store). */
+   *  field (what the task form sends when it is opened from the store).
+   *  The Avatār also takes `scope`: `organization` installs it in the
+   *  organization's CEO project from any of its projects, `project` in this one. */
   async runStoreTask(token: string, projectId: string, templateId: string,
-    overrides: Omit<Parameters<KarmaxApi['createTask']>[1], 'projectId' | 'templateId'> = {}): Promise<TaskRecord> {
-    (await this.require(token, 'create_task', { projectId }));
-    const project = (await this.deps.store.getProject(projectId));
-    if (!project) throw new NotFoundError(`no project ${projectId}`);
+    { scope, ...overrides }: Omit<Parameters<KarmaxApi['createTask']>[1], 'projectId' | 'templateId'> & { scope?: unknown } = {}): Promise<TaskRecord> {
     const template = STORE_TASKS.find((candidate) => candidate.id === templateId);
     if (!template) throw new NotFoundError(`no store task ${templateId}`);
+    if (scope !== undefined && templateId !== JUDGE_TEMPLATE_ID) throw new ValidationError('scope is for the Avatār only');
+    const asked = (await this.deps.store.getProject(projectId));
+    if (!asked) throw new NotFoundError(`no project ${projectId}`);
+    // Who cannot see the project it was asked from learns nothing of its organization.
+    if (scope !== undefined) (await this.require(token, 'list_tasks', { projectId }));
+    const project = templateId === JUDGE_TEMPLATE_ID ? await this.judgeProjectFor(asked, scope) : asked;
+    projectId = project.id;
+    (await this.require(token, 'create_task', { projectId }));
     // The project's Avatār is one per project: installing it again opens it.
     const judge = templateId === JUDGE_TEMPLATE_ID ? (await projectJudge(this.deps.store, projectId)) : undefined;
     if (judge) return judge.task;
