@@ -1,5 +1,7 @@
 import { BRAND } from './brand.js';
 import { describeMachine, type ComputeRegion, type MachineShape } from './computer.js';
+import { FLY_DEFAULT_REGION, FLY_INCLUDED_RAM_GB_PER_VCPU, FLY_PRICE_PER_VCPU_SECOND, FLY_RAM_PRICE_PER_GB_SECOND, FLY_REGION_MULTIPLIER,
+  FLY_VOLUME_PRICE_PER_GB_MONTH, flyGuest } from './fly-machines.js';
 
 /**
  * What one provider account lets a Computer be (wiki features/computers).
@@ -91,6 +93,10 @@ interface ProviderFacts {
    * (and is ranked at the price of) the smallest one that covers it, its disk
    * included (machineSize). */
   sizes?: readonly MachineSize[];
+  /** The machine it gives for a size, when it rounds sizes up by a rule
+   * rather than from a short list (Fly: CPUs in powers of two, at least 2 GB
+   * each); ranked at that machine's price (machineSize). */
+  machine?(wanted: { cpu: number; memoryMb: number }): { cpu: number; memoryMb: number } | undefined;
   /** Typical seconds from a parked world to a working one (measured, wiki
    * features/vm-worlds); breaks a tie in price. */
   wakeSeconds: number;
@@ -126,6 +132,11 @@ const VM_FEATURES: ComputerFeatures = { desktop: false, allowlist: false, intern
 // Prices are the providers' public list prices (2026-10, USD; EUR at 1.17),
 // reduced to a line per resource so any size can be compared. They rank
 // candidates only: usage is billed from each provider's own records.
+const FLY_HOURLY = 3600 * FLY_REGION_MULTIPLIER[FLY_DEFAULT_REGION]!;
+const FLY_GB_HOUR = FLY_RAM_PRICE_PER_GB_SECOND * FLY_HOURLY;
+const FLY_PERFORMANCE_CPU_HOUR = FLY_PRICE_PER_VCPU_SECOND.performance * FLY_HOURLY
+  - FLY_INCLUDED_RAM_GB_PER_VCPU.performance * FLY_GB_HOUR;
+
 const PROVIDERS: Record<string, ProviderFacts> = {
   // Agent37 (wiki features/vm-worlds § Agent37): a `vm` instance, its own
   // kernel, the disk mounted as the home; five shapes up to 8 CPU / 64 GB
@@ -154,7 +165,16 @@ const PROVIDERS: Record<string, ProviderFacts> = {
   // home, the size `df ~` shows. Fly: a volume holds at most 500 GB, the
   // largest machine is performance-16x with 128 GB; no account API says more.
   fly: { label: 'Fly.io', defaults: { cpu: 2, memoryMb: 2048, diskGb: 20 }, limits: { cpu: 16, memoryMb: 131_072, diskGb: 500 }, features: VM_FEATURES,
-    price: { cpuHour: 0.0037, gbHour: 0.01, diskGbMonth: 0.15 }, wakeSeconds: 5, region: (config) => flyRegion(config.region ?? 'fra'),
+    // Performance CPUs only (fly-machines.ts flyGuest), each with 2 GB, in
+    // tavya's region: a line of (vCPU − its 2 GB) + every GB, priced at the
+    // machine flyGuest gives (machine), which always has 2 GB per CPU.
+    price: { cpuHour: FLY_PERFORMANCE_CPU_HOUR, gbHour: FLY_GB_HOUR, diskGbMonth: FLY_VOLUME_PRICE_PER_GB_MONTH },
+    machine: (wanted) => {
+      if (wanted.cpu > 16 || wanted.memoryMb > 131_072) return undefined;
+      const guest = flyGuest(wanted);
+      return { cpu: guest.cpus, memoryMb: guest.memory_mb };
+    },
+    wakeSeconds: 5, region: (config) => flyRegion(config.region ?? FLY_DEFAULT_REGION),
     parked: { machine: true, disk: true } },
   // Hetzner: volumes up to 10 TB; the largest machine is whatever server type
   // the location offers (the connection test asks), else the shared CPX51.
@@ -210,12 +230,13 @@ export function listPriceMicrosPerHour(provider: string, shape: MachineShape): n
 }
 
 /** The machine `provider` gives for `shape` (the provider's default for what
- * it leaves out): the smallest of its sizes with CPU, memory and disk enough,
- * or the shape itself where any size is sold; undefined when none of its
- * sizes has enough. */
+ * it leaves out): the one its rule gives (`machine`), else the smallest of its
+ * sizes with CPU, memory and disk enough, or the shape itself where any size
+ * is sold; undefined when none of its machines has enough. */
 export function machineSize(provider: string, shape: MachineShape): { cpu: number; memoryMb: number } | undefined {
   const facts = PROVIDERS[provider];
   const wanted = { cpu: shape.cpu ?? facts?.defaults.cpu ?? 2, memoryMb: shape.memoryMb ?? facts?.defaults.memoryMb ?? 2048 };
+  if (facts?.machine) return facts.machine(wanted);
   if (!facts?.sizes) return wanted;
   const size = smallestSize(facts.sizes, { ...wanted, diskGb: shape.diskGb ?? facts.defaults.diskGb });
   return size && { cpu: size.cpu, memoryMb: size.memoryMb };
