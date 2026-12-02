@@ -34,7 +34,7 @@ export interface JudgeRecord {
   routes: Partial<Record<RouteKey, { had: boolean; before?: unknown; set: unknown }>>;
 }
 
-export type RouteKey = 'responder' | 'confirm';
+type RouteKey = 'responder' | 'confirm';
 
 export interface ProjectJudge {
   task: TaskRecord;
@@ -165,7 +165,7 @@ function forks(route: unknown, taskId: string): boolean {
  * stands). A route still as the judge set it follows its current text (an
  * autonomous project's says there is no human). Idempotent.
  */
-export async function syncJudgeRoutes(store: Store, projectId: string, { reclaim = [] }: { reclaim?: RouteKey[] } = {}): Promise<void> {
+export async function syncJudgeRoutes(store: Store, projectId: string): Promise<void> {
   const record = await readRecord(store, projectId);
   if (!record) return;
   const task = await store.getTask(record.taskId);
@@ -176,9 +176,7 @@ export async function syncJudgeRoutes(store: Store, projectId: string, { reclaim
   const routes = { ...record.routes };
   let changed = false;
   for (const [key, on] of [['responder', duties.answers], ['confirm', duties.reviews]] as Array<[RouteKey, boolean]>) {
-    // Asked for again (Task defaults' Avatār choice) after someone changed the
-    // route it set: their route is now the one switching it off puts back.
-    const applied = reclaim.includes(key) && on && routes[key] && !isDeepStrictEqual(common[key], routes[key]!.set) ? undefined : routes[key];
+    const applied = routes[key];
     if (on && want) {
       if (!applied) {
         routes[key] = { had: Object.hasOwn(common, key), ...(Object.hasOwn(common, key) ? { before: common[key] } : {}), set: want[key] };
@@ -201,24 +199,6 @@ export async function syncJudgeRoutes(store: Store, projectId: string, { reclaim
   if (changed) await store.setSettings(projectId, COMMON_SETTINGS_WORKFLOW, common);
   if (present) await store.kvSet(JUDGE_KEY(projectId), JSON.stringify({ ...record, routes } satisfies JudgeRecord));
   else await store.kvDelete(JUDGE_KEY(projectId));
-}
-
-/** What switching each duty off would put back in the project's Task
- * defaults, for the routes the judge set: the project's own route before
- * (`null`: it had none, so the inherited one applies again). A route someone
- * changed since is theirs, and stays (not listed). */
-export async function judgeRestores(store: Store, projectId: string): Promise<Partial<Record<RouteKey, unknown>>> {
-  const record = await readRecord(store, projectId);
-  if (!record) return {};
-  const common = (await store.getSettings(projectId, COMMON_SETTINGS_WORKFLOW)) ?? {};
-  return Object.fromEntries((Object.entries(record.routes) as Array<[RouteKey, NonNullable<JudgeRecord['routes'][RouteKey]>]>)
-    .filter(([key, applied]) => isDeepStrictEqual(common[key], applied.set))
-    .map(([key, applied]) => [key, applied.had ? applied.before ?? null : null]));
-}
-
-/** Whether a Task default is the route the judge `taskId` set: an agent forking it. */
-export function routeForksJudge(route: unknown, taskId: string): boolean {
-  return forks(route, taskId);
 }
 
 /** Take the judge away: its routes go back as they were, and the record goes. */

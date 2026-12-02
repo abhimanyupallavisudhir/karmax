@@ -4,8 +4,8 @@ import { cleanedReviewFiles } from '../domain/changed-files.js';
 import { withSpendResolutions } from './spend-review.js';
 import { withReviewArtifacts } from '../store/review-artifacts.js';
 import { projectAutonomy, setUpAutonomy } from './autonomous-projects.js';
-import { activateJudge, approvingJudges, judgeAuthorized, judgeRestores, judgeRoute, organizationJudge, projectJudge, recordJudge, removeJudge, routeForksJudge, syncJudgeRoutes, type RouteKey } from './judge.js';
-import { JUDGE_AVATAR_ROLES, JUDGE_DUTIES, JUDGE_SCOPES, JUDGE_TEMPLATE_ID, judgeAuthorityText, judgeAvatarPrompt, normalizeJudge, type JudgeDuties, type JudgeScope, type ProjectAvatarView } from '../domain/judge.js';
+import { activateJudge, approvingJudges, judgeAuthorized, judgeRoute, organizationJudge, projectJudge, recordJudge, removeJudge, syncJudgeRoutes } from './judge.js';
+import { JUDGE_AVATAR_ROLES, JUDGE_SCOPES, JUDGE_TEMPLATE_ID, judgeAuthorityText, judgeAvatarPrompt, normalizeJudge, type JudgeDuties, type JudgeScope } from '../domain/judge.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { AutonomyScope, ProjectAutonomy } from '../domain/autonomous-projects.js';
 import { resolvePaymentPolicy, samePaymentPolicy, validatePaymentPolicy, withPolicyCurrency } from '../autonomy/payments.js';
@@ -71,7 +71,7 @@ import { taskProvider } from '../world/task-provider.js';
 import { ANY_PROVIDER, applyComputer, assertInFlightComputerEdit, computerOf, computerResizable, describeMachine, isAnyProvider, isComputerless, machineShape, normalizeComputer, sameMachine,
   type ComputerSpec, type MachineShape, worldMachine, LOCAL_WORLD_KINDS, runsOnHost } from '../domain/computer.js';
 import { resolveParamsLayers, assembleTaskInput, projectSettingsFor, globalSettingsFor, effectiveRepos, ValueMap } from './params.js';
-import { COMMON_SETTINGS_WORKFLOW, splitSharedSettings } from '../domain/shared-settings.js';
+import { splitSharedSettings } from '../domain/shared-settings.js';
 import { coordinatorRetryMinutes, coordinatorSetting, normalizeCoordinatorSetting, coordinatorRolePrompt, rolePromptMarkerFor,
   readRolePromptMarker, ROLE_PROMPT_PARAM, type RolePromptMarker } from '../domain/coordinator.js';
 import { REPOSITORY_BRANCHES_RESOLVED_PARAM, TARGET_CHOSEN_PARAM, applyRepoBranches, normalizeRepoBranches, planRepositoryBranches, repoBranchesFor, repositoryBranchDefaults, targetChosen } from './branch-defaults.js';
@@ -4275,61 +4275,6 @@ export class KarmaxApi {
         missing: storeTaskNeeds({ task, needs: template.needs }).filter((need) => !has[need]),
         ...(template.id === JUDGE_TEMPLATE_ID ? { can: judgeAuthorityText(this.judgeScopeIn(project)), scope: this.judgeScopeIn(project) } : {}) };
     });
-  }
-
-  /**
-   * The project's Avatār as Task defaults offer it for the Responder and the
-   * Review route (wiki features/avatars § Task defaults): the store Avatār
-   * this project would use — its own; in the CEO project, the whole
-   * organization's — what it does, whether each route is now the one it set,
-   * and what switching that off puts back. Without one, where the store would
-   * install it from here (`scope`), and the organization's, which decides
-   * requests here but answers and reviews only in its CEO project.
-   */
-  async projectAvatar(token: string, projectId: string): Promise<ProjectAvatarView> {
-    (await this.require(token, 'list_tasks', { projectId }));
-    const project = (await this.deps.store.getProject(projectId));
-    if (!project) throw new NotFoundError(`no project ${projectId}`);
-    const judge = (await projectJudge(this.deps.store, projectId));
-    const common = (await this.deps.store.getSettings(projectId, COMMON_SETTINGS_WORKFLOW)) ?? {};
-    const ceo = project.coordinator ? undefined : (await this.deps.store.organizationCoordinatorProject(project.organizationId ?? 'org_personal'));
-    const organization = ceo ? (await projectJudge(this.deps.store, ceo.id)) : undefined;
-    const brief = (task: TaskRecord) => ({ taskId: task.id, ...(task.num != null ? { num: task.num } : {}), title: task.title });
-    return { projectId, scope: this.judgeScopeIn(project), canChange: (await this.maySetRoutes(token, projectId)),
-      ...(judge ? { avatar: { ...brief(judge.task), scope: judge.scope, active: judge.active, duties: judge.duties,
-        routes: { responder: routeForksJudge(common.responder, judge.task.id), confirm: routeForksJudge(common.confirm, judge.task.id) },
-        restores: (await judgeRestores(this.deps.store, projectId)) } } : {}),
-      ...(organization?.scope === 'organization' ? { organization: { ...brief(organization.task), projectId: ceo!.id } } : {}) };
-  }
-
-  /**
-   * Switch what the project's Avatār does, duty by duty (`{approves?,
-   * answers?, reviews?}`; the rest stay): the same edit as its form's
-   * switches, so switching one off puts the route back exactly. Turning
-   * `answers` or `reviews` on makes the Avatār the route again even when
-   * someone changed it since (their route is then what switching off restores).
-   */
-  async setProjectAvatarDuties(token: string, projectId: string, raw: unknown): Promise<ProjectAvatarView> {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new ValidationError('send { approves?, answers?, reviews? }');
-    const asked = raw as Record<string, unknown>;
-    const unknown = Object.keys(asked).filter((key) => !(JUDGE_DUTIES as readonly string[]).includes(key));
-    if (unknown.length) throw new ValidationError(`unknown ${unknown.join(', ')} (it takes ${JUDGE_DUTIES.join(', ')})`);
-    for (const duty of JUDGE_DUTIES) if (asked[duty] !== undefined && typeof asked[duty] !== 'boolean')
-      throw new ValidationError(`${duty} must be true or false`);
-    (await this.require(token, 'list_tasks', { projectId }));
-    const judge = (await projectJudge(this.deps.store, projectId));
-    if (!judge) throw new NotFoundError('This project has no Avatār: install it from the Task store (POST /api/projects/:id/task-store/avatar)');
-    const duties = { ...judge.duties, ...(asked as Partial<JudgeDuties>) };
-    const common = (await this.deps.store.getSettings(projectId, COMMON_SETTINGS_WORKFLOW)) ?? {};
-    const reclaim = ([['responder', 'answers'], ['confirm', 'reviews']] as Array<[RouteKey, 'answers' | 'reviews']>)
-      .filter(([key, duty]) => asked[duty] === true && judge.duties[duty] && judge.active && !routeForksJudge(common[key], judge.task.id))
-      .map(([key]) => key);
-    if (reclaim.length && !(await this.maySetRoutes(token, projectId)))
-      throw new CapabilityError('Changing who answers or reviews in the project needs project:settings:write');
-    if (!isDeepStrictEqual(duties, judge.duties) || (judge.legacy && reclaim.length))
-      (await this.updateArmedParams(token, judge.task.id, { judge: duties }, { keepArmed: false }));
-    if (reclaim.length) (await syncJudgeRoutes(this.deps.store, projectId, { reclaim }));
-    return this.projectAvatar(token, projectId);
   }
 
   private storePrompt(template: Pick<StoreTask, 'task'>): string {

@@ -8464,12 +8464,11 @@ function wireTaskStore() {
 async function runStoreItem(projectId, id, button) {
   const item = (S.taskStore?.[projectId] || []).find((candidate) => candidate.id === id);
   const avatar = storeItemIsAvatar(item);
-  // Installing an Avatār says what it risks first, as making one does, and
-  // asks whether it answers and reviews (its Task defaults).
-  const body = avatar ? await judgeInstallBody(projectId) : {};
-  if (!body) return;
+  // Installing an Avatār says what it risks first, as making one does.
+  if (avatar && !(await confirmAvatar())) return;
   if (button) button.disabled = true;
   try {
+    const body = avatar ? { scope: projectById(projectId)?.coordinator ? 'organization' : 'project' } : {};
     const task = await api(`/api/projects/${encodeURIComponent(projectId)}/task-store/${encodeURIComponent(id)}`, { method: 'POST', body: JSON.stringify(body) });
     await loadTaskStore(projectId, { force: true });
     refreshTasks();
@@ -8486,7 +8485,7 @@ async function runStoreItem(projectId, id, button) {
   } catch (e) {
     if (button?.isConnected) button.disabled = false;
     // It needs more authority than this person can grant: its form asks whom to ask.
-    if (isAuthorizationGrantGap(e)) return openStoreFormFor(projectId, id, body.params);
+    if (isAuthorizationGrantGap(e)) return go(storeTaskRoute(projectId, id));
     showTaskError(e, projectId);
   }
 }
@@ -12241,16 +12240,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   });
   const commitAvatar = async () => {
     if (!avatarBox?.checked || avatarCommitted) return true;
-    // The project's Avatār: its notice shows the form's Answers and Reviews
-    // switches in Task-defaults words — the same switches, both ways.
-    const duties = judgeForm ? root.querySelector('.tf-judge-duties') : null;
-    const chosen = await confirmAvatar(duties ? { judge: { projectId, duties: readJudgeSection(root),
-      replaces: avatarNoticeDismissed() ? {} : await judgeReplaces(projectId) } } : {});
-    if (!chosen) return false;
-    if (duties) for (const [, duty] of JUDGE_ROUTE_DUTIES) {
-      const input = duties.querySelector(`input[value="${duty}"]`);
-      if (input) input.checked = !!chosen[duty];
-    }
+    if (!(await confirmAvatar())) return false;
     avatarCommitted = true;
     return true;
   };
@@ -22534,16 +22524,8 @@ function wireTaskDefaultsSave(scope, projectId, organizationId) {
       const routes = card.querySelector(`#review-route-${scope} .wf-form`);
       const where = card.querySelector('[data-wf="__common__"]:not([data-part]) .wf-form');
       const computer = card.querySelector('[data-part="computer"] .wf-form');
-      // The Avatār chosen (or no longer) as Responder or Reviewer: its switch,
-      // which sets (or restores) the route itself, first; a route it holds is its own.
-      const judge = card.querySelector(`#review-route-${scope}`)?._judgeSave;
-      const duties = judge?.duties() || {};
-      if (Object.keys(duties).length) await api(`/api/projects/${encodeURIComponent(projectId)}/avatar`, { method: 'PATCH', body: JSON.stringify(duties) });
-      judge?.saved();
-      const held = judge?.held() || new Set();
-      const routeFields = routes ? agentRouteSettingsFields(scope).filter((field) => !held.has(field.name)) : [];
-      const owned = [...routeFields, ...(where ? commonSettingsFields(scope) : [])];
-      const values = { ...(routes ? collectForm(routes, routeFields) : {}),
+      const owned = [...(routes ? agentRouteSettingsFields(scope) : []), ...(where ? commonSettingsFields(scope) : [])];
+      const values = { ...(routes ? collectForm(routes, agentRouteSettingsFields(scope)) : {}),
         ...(where ? collectForm(where, commonSettingsFields(scope)) : {}) };
       // Always sent: the Computer is stored as the execution policy, and null
       // (nothing changed from what it inherits) resets this scope to inherit.
@@ -22956,219 +22938,33 @@ function coordinatorIntervalText(setting) {
 const coordinatorChip = (t) => `<span class="chip coordinator-chip" title="Permanent co-ordinator: checks in ${esc(coordinatorIntervalText(t.params.coordinator))}">Co-ordinator</span>`;
 
 // Making a task an Avatar says what it risks, until "Don't show this again".
-// The Task store's Avatār (`judge`: {projectId, duties, replaces, always?,
-// settingsLink?}) also asks, in Task-defaults words, whether it answers and
-// reviews — the same switches as its form's — and resolves to them (or false).
-// `always`: shown even after "Don't show this again", whose warning it then
-// leaves out (nothing else asks these); it offers no such box itself.
 const AVATAR_NOTICE_KEY = 'tavya.avatarNoticeDismissed';
-function avatarNoticeDismissed() {
-  try { return localStorage.getItem(AVATAR_NOTICE_KEY) === '1'; } catch { return false; /* private mode */ }
-}
-function confirmAvatar({ judge } = {}) {
-  const dismissed = avatarNoticeDismissed();
-  if (dismissed && !judge?.always) return Promise.resolve(judge ? { ...judge.duties } : true);
+function confirmAvatar() {
+  try { if (localStorage.getItem(AVATAR_NOTICE_KEY) === '1') return Promise.resolve(true); } catch { /* private mode */ }
   return new Promise((resolve) => {
     const overlay = document.createElement('div');
     overlay.className = 'modal-overlay avatar-notice-overlay';
     overlay.innerHTML = `<div class="modal-card avatar-notice" role="dialog" aria-modal="true" aria-labelledby="avatar-notice-title">
       <h2 id="avatar-notice-title">Avatārs automatically grant their authorizations to their future forks.</h2>
-      ${dismissed ? '' : `<p>${esc(AVATAR_DISCLAIMER)}</p>`}
-      ${judge ? judgeDutiesNoticeHtml(judge) : ''}
-      ${judge?.always ? '' : `<label class="avatar-notice-dismiss"><input type="checkbox"> Don’t show this again</label>`}
+      <p>${esc(AVATAR_DISCLAIMER)}</p>
+      <label class="avatar-notice-dismiss"><input type="checkbox"> Don’t show this again</label>
       <div class="avatar-notice-actions"><button type="button" class="btn avatar-notice-cancel">Cancel</button>
-        <button type="button" class="btn primary avatar-notice-ok">${judge ? 'Install' : 'Make it an Avatār'}</button></div>
+        <button type="button" class="btn primary avatar-notice-ok">Make it an Avatār</button></div>
     </div>`;
     document.body.appendChild(overlay);
     const finish = (ok) => {
-      if (ok && overlay.querySelector('.avatar-notice-dismiss input')?.checked) {
+      if (ok && overlay.querySelector('.avatar-notice-dismiss input').checked) {
         try { localStorage.setItem(AVATAR_NOTICE_KEY, '1'); } catch { /* private mode */ }
       }
-      const duties = judge && Object.fromEntries(JUDGE_ROUTE_DUTIES.map(([, duty]) =>
-        [duty, !!overlay.querySelector(`.avatar-notice-duties input[data-duty="${duty}"]`)?.checked]));
       overlay.remove();
-      resolve(ok && (duties || true));
+      resolve(ok);
     };
     overlay.querySelector('.avatar-notice-ok').addEventListener('click', () => finish(true));
     overlay.querySelector('.avatar-notice-cancel').addEventListener('click', () => finish(false));
-    // Settings → Task defaults: where these change later; going there now installs nothing.
-    overlay.querySelector('.avatar-notice-where a')?.addEventListener('click', (event) => {
-      if (event.metaKey || event.ctrlKey || event.shiftKey || event.button) return;
-      event.preventDefault();
-      finish(false);
-      go(event.currentTarget.getAttribute('href'));
-    });
     overlay.addEventListener('click', (event) => { if (event.target === overlay) finish(false); });
     overlay.addEventListener('keydown', (event) => { if (event.key === 'Escape') { event.stopPropagation(); finish(false); } });
     overlay.querySelector('.avatar-notice-ok').focus();
   });
-}
-
-// ── The store Avatār as Responder and Reviewer (wiki features/avatars § Task defaults) ──
-// Its Answers and Reviews switches are the project's Task defaults: said so
-// in the install notice, and offered as a one-click choice in Task defaults.
-const JUDGE_STORE_ID = 'avatar';
-const JUDGE_ROUTE_DUTIES = [['responder', 'answers', 'Default Responder for future tasks'], ['confirm', 'reviews', 'Default Reviewer for future tasks']];
-const judgeDefaultsRoute = (projectId) => `${projectRoute(projectId, 'settings')}#project-defaults`;
-function judgeDutyTip(duty, projectId, replaces) {
-  const where = projectById(projectId)?.name || 'this project';
-  return `${duty === 'answers' ? `Agents’ questions in ${where} go to it.` : `It reviews ${where}’s work before it lands.`}${replaces ? ` Replaces ${replaces}; switching it off restores it.` : ''}`;
-}
-function judgeDutiesNoticeHtml({ projectId, duties, replaces = {}, settingsLink = true }) {
-  return `<div class="avatar-notice-duties">
-      ${JUDGE_ROUTE_DUTIES.map(([key, duty, label]) => `<label><input type="checkbox" data-duty="${duty}" ${duties?.[duty] ? 'checked' : ''}> ${label}${policyTip(judgeDutyTip(duty, projectId, replaces[key]))}</label>`).join('')}
-      ${settingsLink ? `<span class="avatar-notice-where">Change anytime in <a href="${esc(judgeDefaultsRoute(projectId))}">Settings → Task defaults</a></span>` : ''}
-    </div>`;
-}
-// A route in a few words, for "replaces …": who answers, or who reviews in turn.
-function routeText(route, layered) {
-  const names = new Map(humanAudienceOptions().map((option) => [option.value, option.label.replace(/^(Person|Team) · /, '')]));
-  const one = (r) => {
-    if (r?.kind !== 'agent') return (r?.audience?.length ? r.audience : ['@creator']).map((who) => names.get(who) || who).join(', ');
-    const forked = r.resumeFrom?.taskId && taskRecord(r.resumeFrom.taskId);
-    return r.resumeFrom?.taskId ? `a fork of ${forked?.num != null ? `#${forked.num}` : forked?.title || 'another task'}` : 'an agent';
-  };
-  if (!layered) return one(responderOf(route));
-  const layers = cfLayersOf(route);
-  return layers.length ? layers.map(one).join(' → ') : 'auto-confirm';
-}
-// What the Avatār would replace in the project's Task defaults: each route
-// someone set (not the built-in "the task's creator"), in a few words.
-async function judgeReplaces(projectId) {
-  const defaults = await api(`/api/defaults/${encodeURIComponent(projectId)}/software-dev`).catch(() => null);
-  const own = defaults?.project?.own || {}, inherited = defaults?.project?.inherited || {};
-  const route = (key) => (Object.hasOwn(own, key) ? own[key] : inherited[key]);
-  const plain = { kind: 'human', audience: ['@creator'] };
-  const replaces = {};
-  const responder = route('responder');
-  if (responder && !sameJson(normResponder(responderOf(responder)), normResponder(plain))) replaces.responder = routeText(responder);
-  const confirm = route('confirm');
-  if (confirm && !sameJson(normLayers(cfLayersOf(confirm)), normLayers([plain]))) replaces.confirm = routeText(confirm, true);
-  return replaces;
-}
-// The install notice for the store Avatār in a project (the CEO project's is
-// the whole organization's), its duties ticked as `duties` says; the POST body
-// it chose, or null when cancelled.
-async function judgeInstallBody(projectId, duties = { answers: true, reviews: true }, { settingsLink = true } = {}) {
-  const chosen = await confirmAvatar({ judge: { projectId, duties, replaces: await judgeReplaces(projectId), always: true, settingsLink } });
-  if (!chosen) return null;
-  return { scope: projectById(projectId)?.coordinator ? 'organization' : 'project',
-    params: { judge: { approves: true, answers: !!chosen.answers, reviews: !!chosen.reviews } } };
-}
-// A store task's form, carrying what was chosen already (its params): for
-// someone who cannot grant what it needs, whose Install there asks whom to ask.
-function openStoreFormFor(projectId, id, params) {
-  carriedStoreForm = params ? { projectId, id, params } : null;
-  return go(storeTaskRoute(projectId, id));
-}
-
-// Task defaults' Responder and Review route offer the Avatār in one click:
-// chosen, its Answers or Reviews switch goes on when the card is saved (the
-// same switch as its form's, so switching back restores the route exactly);
-// with none installed, "Install Avatār…" installs it with that duty only.
-// `view`: GET /api/projects/:id/avatar.
-function judgeRouteLabel(view, named) {
-  const avatar = view.avatar;
-  if (!avatar) return '';
-  const where = view.scope === 'organization' ? 'Whole organization' : projectById(view.projectId)?.name || 'This project';
-  return `✦ ${named ? 'Avatār · ' : ''}${where}`;
-}
-function judgeChoiceTip(view, duty) {
-  const avatar = view.avatar;
-  const job = duty === 'answers' ? 'answers agents’ questions' : 'reviews work before it lands';
-  if (!avatar) {
-    const organization = view.organization ? ` The organization’s decides requests here, but answers and reviews only in its CEO project.` : '';
-    return `Install the Task store’s Avatār for ${view.scope === 'organization' ? 'the whole organization' : 'this project'}: it ${job}.${organization}`;
-  }
-  if (!view.canChange) return 'Needs permission to change this project’s settings';
-  if (!avatar.active) return 'Waiting for its authorization to be approved';
-  const which = `${view.scope === 'organization' ? 'The whole organization’s' : 'This project’s'} Avatār${avatar.num != null ? ` (#${avatar.num})` : ''}`;
-  return `${which} ${job}. Switching back restores the route before.`;
-}
-function wireJudgeRoutes(box, projectId, view) {
-  if (!view || !box.isConnected) return;
-  const usable = !!view.avatar && view.canChange && view.avatar.active;
-  const save = { fields: [] };
-  for (const [key, duty] of JUDGE_ROUTE_DUTIES) {
-    const field = box.querySelector(key === 'responder' ? `.responder-field[data-responder="${key}"]` : `.confirmer-field[data-confirmer="${key}"]`);
-    if (!field) continue;
-    const was = !!view.avatar?.routes?.[key];
-    const tip = judgeChoiceTip(view, duty);
-    const label = view.avatar ? 'Avatār' : 'Install Avatār…';
-    const disabled = view.avatar && !usable ? ' disabled' : '';
-    // Its state, for the card's unsaved-changes note.
-    field.insertAdjacentHTML('beforeend', `<span class="route-avatar-state" hidden data-unsaved-value="${was}"></span>`);
-    // Which Avatār, opening it: beside the Responder's pressed "Avatār", and as the Review route's one step.
-    const line = (named) => `<span class="route-avatar" hidden>${view.avatar ? `<a data-spa href="${esc(taskUrl(view.avatar.taskId, { projectId }))}" title="${esc(tip)}">${esc(judgeRouteLabel(view, named))}</a>` : ''}</span>`;
-    if (key === 'responder') {
-      field.querySelector('.route-kind')?.insertAdjacentHTML('beforeend',
-        `<button type="button" data-route-avatar aria-pressed="false" title="${esc(tip)}"${disabled}>${label}</button>`);
-      field.querySelector('.route-row')?.insertAdjacentHTML('beforeend', line(false));
-    } else {
-      field.querySelector('.cf-add')?.insertAdjacentHTML('afterend',
-        `<button type="button" class="btn sm" data-route-avatar title="${esc(tip)}"${disabled}>${view.avatar ? '✦ Avatār' : label}</button>`);
-      field.querySelector('.cf-layers')?.insertAdjacentHTML('beforebegin',
-        `<div class="route-avatar-layer" hidden><div class="route-row"><span class="route-avatar-num">1.</span>${line(true).replace(' hidden', '')}
-          <span class="cf-layer-tools"><button type="button" class="btn sm cf-avatar-off" title="Back to the steps before" aria-label="Back to the steps before">✕</button></span></div></div>`);
-    }
-    const state = field.querySelector('.route-avatar-state');
-    const on = () => state.dataset.unsavedValue === 'true';
-    const paint = () => {
-      const avatar = on();
-      if (key === 'responder') {
-        const kind = field.querySelector('.rf-kind')?.value;
-        field.querySelectorAll('.route-kind [data-route-kind]').forEach((b) => b.setAttribute('aria-pressed', String(!avatar && b.dataset.routeKind === kind)));
-        field.querySelector('[data-route-avatar]').setAttribute('aria-pressed', String(avatar));
-        field.querySelector('.rf-human').hidden = avatar || kind === 'agent';
-        field.querySelector('.rf-agent').hidden = avatar || kind !== 'agent';
-        field.querySelector('.route-row > .route-avatar').hidden = !avatar;
-      } else {
-        const empty = !field.querySelector('.cf-layers .cf-layer');
-        field.querySelector('.route-avatar-layer').hidden = !avatar;
-        field.querySelector('.cf-layers').hidden = avatar;
-        field.querySelector('.cf-empty').hidden = avatar || !empty;
-        field.querySelector('.cf-add').hidden = avatar;
-        field.querySelector('[data-route-avatar]').hidden = avatar;
-      }
-      field.closest('.form-row')?.querySelector(`.field-reset[data-reset="${key}"]`)?.toggleAttribute('data-avatar-shadowed', avatar);
-    };
-    const set = (avatar) => {
-      if (on() === avatar) return;
-      state.dataset.unsavedValue = String(avatar);
-      paint();
-      checkUnsaved(field);
-    };
-    field.querySelector('[data-route-avatar]').addEventListener('click', async (event) => {
-      if (view.avatar) return set(true);
-      // None yet: install it now, answering or reviewing only as chosen here.
-      const button = event.currentTarget;
-      const body = await judgeInstallBody(projectId, { answers: duty === 'answers', reviews: duty === 'reviews' }, { settingsLink: false });
-      if (!body) return;
-      button.disabled = true;
-      try {
-        await api(`/api/projects/${encodeURIComponent(projectId)}/task-store/${JUDGE_STORE_ID}`, { method: 'POST', body: JSON.stringify(body) });
-        toast('Installed');
-        loadTaskStore(projectId, { force: true }).catch(() => {});
-        hydrateReviewRoute('project', projectId);
-      } catch (e) {
-        if (button.isConnected) button.disabled = false;
-        if (isAuthorizationGrantGap(e)) return openStoreFormFor(projectId, JUDGE_STORE_ID, body.params);
-        toast(e.message, true);
-      }
-    });
-    // Human or Agent again (a step, for the Review route): back to the route before it.
-    field.addEventListener('click', (event) => {
-      if (on() && event.target.closest('.route-kind [data-route-kind], .cf-avatar-off')) set(false);
-    });
-    paint();
-    save.fields.push({ key, duty, was, on });
-  }
-  // The card's save: switch the duties that changed, and leave each route the Avatār holds to it.
-  box._judgeSave = {
-    duties: () => Object.fromEntries(save.fields.filter((f) => f.on() !== f.was).map((f) => [f.duty, f.on()])),
-    held: () => new Set(save.fields.filter((f) => f.on()).map((f) => f.key)),
-    saved: () => save.fields.forEach((f) => { f.was = f.on(); }),
-  };
 }
 
 // ── Files (wiki features/project-files) ─────────────────────────────────────
@@ -30700,28 +30496,18 @@ async function hydrateReviewRoute(scope, projectId, organizationId) {
   if (!fields.length) { box.innerHTML = ''; return; }
   let own = {};
   let inherited = {};
-  // A project's Task defaults offer its Avatār (wiki features/avatars § Task defaults).
-  const judge = scope === 'project' ? api(`/api/projects/${encodeURIComponent(projectId)}/avatar`).catch(() => null) : null;
   try {
     const orgQuery = organizationId ? `?organizationId=${encodeURIComponent(organizationId)}` : '';
     const d = await api(`/api/defaults/${projectId || 'global'}/software-dev${orgQuery}`);
-    own = { ...d[scope].own };
+    own = d[scope].own;
     inherited = d[scope].inherited;
   } catch {}
-  const view = await judge;
   if (!renderIsCurrent()) return;
-  // A route the Avatār holds shows, behind its choice, the one switching back restores.
-  for (const [key] of JUDGE_ROUTE_DUTIES) {
-    if (!view?.avatar?.routes?.[key] || !Object.hasOwn(view.avatar.restores || {}, key)) continue;
-    if (view.avatar.restores[key] == null) delete own[key];
-    else own[key] = view.avatar.restores[key];
-  }
   // Saved by the card's "Save task defaults" (wireTaskDefaultsSave).
   box.innerHTML = `<div class="wf-form parameter-fields">${renderFields(fields, own, inherited)}</div>`;
   box.dataset.mcpScope = mcpScope(projectId || null, organizationId);
   wireAgentFields(box, { projectId, organizationId, inheritedAuthority: () => taskDefaultsAuthority(scope) });
   wireFieldResets(box, fields);
-  wireJudgeRoutes(box, projectId, view);
 }
 
 // The organization's logins and API keys, one row each (#cred-editor-global in
