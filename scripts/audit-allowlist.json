@@ -4,5 +4,53 @@
     "package": "tar",
     "reason": "node-tar's UnpackSync (synchronous extraction) never completes after a failing entry: a hang, published 2026-12-01, fixed only in tar 8 (a major version). tar 7.5.22 comes only through @daytona/sdk and e2b, which use tar.create (packing an upload), never sync extraction; tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8.",
     "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-mhqm-9wj8-w7r4",
+    "package": "tar",
+    "reason": "node-tar extraction: a nested symlink plus '..' escapes the extraction directory (lexical linkpath check), published 2026-12-02. tar 7.5.22 comes only through @daytona/sdk and e2b, which call tar.create (Daytona's uploadAsTar, e2b's template file context), never extraction; tavya's own code runs the tar command, not this library. Fixed only in tar 8, a new API (create returns a web stream, which Daytona pipes as a Node stream), so it cannot be overridden; remove once both SDKs take tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-jmj2-9c5q-vw73",
+    "package": "tar",
+    "reason": "node-tar extraction: a symlink linkpath escapes the extraction directory through entry paths ending in '/.', published 2026-12-02. tar 7.5.22 comes only through @daytona/sdk and e2b, which call tar.create (Daytona's uploadAsTar, e2b's template file context), never extraction; tavya's own code runs the tar command, not this library. Fixed only in tar 8, a new API (create returns a web stream, which Daytona pipes as a Node stream), so it cannot be overridden; remove once both SDKs take tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-hqgx-p3r3-2cfg",
+    "package": "tar",
+    "reason": "node-tar extraction: a SymbolicLink entry escapes the extraction directory on non-Windows hosts through a backslash separator, published 2026-12-02. tar 7.5.22 comes only through @daytona/sdk and e2b, which call tar.create (Daytona's uploadAsTar, e2b's template file context), never extraction; tavya's own code runs the tar command, not this library. Fixed only in tar 8, a new API (create returns a web stream, which Daytona pipes as a Node stream), so it cannot be overridden; remove once both SDKs take tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-gvrf-jx37-rjv5",
+    "package": "tar",
+    "reason": "node-tar extraction: '..' after an in-archive symlink creates symlinks outside the extraction directory, published 2026-12-02. tar 7.5.22 comes only through @daytona/sdk and e2b, which call tar.create (Daytona's uploadAsTar, e2b's template file context), never extraction; tavya's own code runs the tar command, not this library. Fixed only in tar 8, a new API (create returns a web stream, which Daytona pipes as a Node stream), so it cannot be overridden; remove once both SDKs take tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-6wwr-g865-f46r",
+    "package": "tar",
+    "reason": "node-tar extraction: a nested symlink target escapes the extraction root, published 2026-12-02. tar 7.5.22 comes only through @daytona/sdk and e2b, which call tar.create (Daytona's uploadAsTar, e2b's template file context), never extraction; tavya's own code runs the tar command, not this library. Fixed only in tar 8, a new API (create returns a web stream, which Daytona pipes as a Node stream), so it cannot be overridden; remove once both SDKs take tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-4pf9-5fpx-xmr6",
+    "package": "tar",
+    "reason": "node-tar extraction: a symlink target escapes the extraction directory through an in-archive symlink chain, published 2026-12-02. tar 7.5.22 comes only through @daytona/sdk and e2b, which call tar.create (Daytona's uploadAsTar, e2b's template file context), never extraction; tavya's own code runs the tar command, not this library. Fixed only in tar 8, a new API (create returns a web stream, which Daytona pipes as a Node stream), so it cannot be overridden; remove once both SDKs take tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-3wwj-8j6r-q339",
+    "package": "tar",
+    "reason": "node-tar extraction: chained symlinks let tar.x() create links that resolve outside the extraction directory, published 2026-12-02. tar 7.5.22 comes only through @daytona/sdk and e2b, which call tar.create (Daytona's uploadAsTar, e2b's template file context), never extraction; tavya's own code runs the tar command, not this library. Fixed only in tar 8, a new API (create returns a web stream, which Daytona pipes as a Node stream), so it cannot be overridden; remove once both SDKs take tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-98v3-7xjr-fg83",
+    "package": "tar",
+    "reason": "node-tar async extraction deadlocks when an entry's linkpath is a hierarchical relative of its own path, published 2026-12-02. tar 7.5.22 comes only through @daytona/sdk and e2b, which call tar.create (Daytona's uploadAsTar, e2b's template file context), never extraction; tavya's own code runs the tar command, not this library. Fixed only in tar 8, a new API (create returns a web stream, which Daytona pipes as a Node stream), so it cannot be overridden; remove once both SDKs take tar 8.",
+    "expires": "2027-01-15"
   }
 ]
