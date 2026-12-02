@@ -28405,6 +28405,9 @@ async function importFromConnector(sync, externalIds, onProgress, batchSize = 25
 }
 
 function connectionRows(connections, inTask = false) {
+  // What a sign-in again adds, in plain words; the scope itself on hover.
+  const connectionAddsHtml = (c) => c.adds?.length
+    ? `<p class="task-sub connection-adds">Adds ${c.adds.map(a => `<span title="${esc(a.scope)}">${esc(a.label)}</span>`).join(', ')}</p>` : '';
   const userId = typeof S.user === 'string' ? S.user : S.user?.id;
   return connections.map(c => {
     const own = c.ownerId === userId;
@@ -28423,6 +28426,7 @@ function connectionRows(connections, inTask = false) {
     if (unfinished) return `<div class="approval-request" data-connection="${esc(c.id)}">
       <div class="approval-request-main"><div class="approval-request-title">${esc(c.label)} <span class="chip" title="Nobody finished signing in. Try again; the task waits for it.">${esc(status)}</span></div>
         ${c.why && inTask ? `<p class="task-sub">${esc(c.why)}</p>` : ''}
+        ${connectionAddsHtml(c)}
         ${attemptError ? `<p class="task-sub connection-attempt-error">${esc(attemptError)}</p>` : ''}
         <span data-connection-result role="status"></span>
       </div><div class="approval-request-actions">
@@ -28431,6 +28435,7 @@ function connectionRows(connections, inTask = false) {
     return `<div class="approval-request${open && c.dismissed ? ' approval-request-dismissed' : ''}" data-connection="${esc(c.id)}">
       <div class="approval-request-main"><div class="approval-request-title">${esc(c.label)} <span class="chip">${esc(status)}</span>${open && c.dismissed ? ` ${ignoredChip()}` : ''}</div>
         ${c.why && (inTask || (c.reconnects && open)) ? `<p class="task-sub">${esc(c.why)}</p>` : ''}
+        ${open ? connectionAddsHtml(c) : ''}
         ${attemptError ? `<p class="task-sub connection-attempt-error">Last sign-in: ${esc(attemptError)}</p>` : ''}
         ${open ? subTaskAskLine(c) : ''}
         <p class="task-sub">${c.reconnects && open ? 'The account keeps working meanwhile.' : c.ownerProjectId ? 'This project’s account: only its tasks use it.' : c.taskId ? 'This account may be used by the requesting task.' : 'Private until you share it with a project.'}</p>
