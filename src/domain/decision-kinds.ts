@@ -10,7 +10,7 @@ export type DecisionKind =
   | 'question' | 'attention'
   | 'permission' | 'authorization' | 'credential'
   | 'connection' | 'account' | 'project-account'
-  | 'spend' | 'repository-access'
+  | 'spend' | 'repository-access' | 'elicitation'
   | 'review' | 'review-named';
 
 export interface DecisionKindInfo {
@@ -42,6 +42,9 @@ export const DECISION_KINDS: Readonly<Record<DecisionKind, DecisionKindInfo>> = 
   spend: { label: 'Spending request', decidedBy: 'authority', dismiss: 'ignore', events: ['spend.requested'] },
   'repository-access': { label: 'GitHub repository access', decidedBy: 'authority', dismiss: 'ignore',
     events: ['repository-access.approval-requested'] },
+  // An MCP server's question during a tool call (wiki features/mcp-elicitation): the
+  // account's owner answers it (a project's or a Tools connection's: who keeps that connection).
+  elicitation: { label: 'An app asks you', decidedBy: 'owner', dismiss: 'ignore', events: ['mcp.elicitation-requested'] },
   // (Any `…review-requested` event too: src/store/db.ts isReviewRequestEvent.)
   review: { label: 'Review', decidedBy: 'authority', events: ['view.updated:review', 'review.requested', 'software-dev.review-requested'] },
   'review-named': { label: 'Review by named reviewers', decidedBy: 'owner', events: ['view.updated:review', 'review.requested'] },
