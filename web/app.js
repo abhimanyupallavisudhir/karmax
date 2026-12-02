@@ -11415,8 +11415,11 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       : { ...seedParams, triggers: edited.triggers, repeatable: edited.repeatable,
         ...(promptName && carried.trim() ? { [promptName]: carried } : {}) };
     clearTimeout(saveTimer);
-    // The CEO project is where the organization's Avatār goes, not where new tasks do.
+    // The CEO project is where the organization's Avatār goes, not where new tasks
+    // do: leaving a project for it remembers that project, which "A specific
+    // project" then comes back to.
     if (!projectById(nextProjectId)?.coordinator) rememberNewTaskProject(nextProjectId);
+    else if (!proj?.coordinator) rememberNewTaskProject(projectId);
     releaseFormKeys();
     await saveChain;
     if (draftId) {

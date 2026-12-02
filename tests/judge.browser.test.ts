@@ -194,9 +194,9 @@ describe('the Avatār in the Task store', () => {
     expect(await moved.locator('.tf-judge-duties label', { hasText: 'Reviews work' }).locator('input').isChecked()).toBe(false);
     expect(await moved.locator('textarea[data-field="prompt"]').inputValue()).toMatch(/people of this organization/);
     if (shots) { await page.waitForTimeout(600); await moved.locator('.tf-head').screenshot({ path: path.join(shots, 'store-form-head-organization.png') }); }
-    // And back: a specific project again, with its picker.
+    // And back: a specific project again — the one it came from — with its picker.
     await segment(page, 'project').click();
-    await expect.poll(() => page.url()).toMatch(/\/personal\/(factory|plant)\/store\/avatar$/);
+    await expect.poll(() => page.url()).toMatch(/\/personal\/plant\/store\/avatar$/);
     await page.locator('#tf-page:not([aria-busy]) #tf-project').waitFor();
     expect(errors).toEqual([]);
   });
