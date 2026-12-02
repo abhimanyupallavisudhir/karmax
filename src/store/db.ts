@@ -137,6 +137,7 @@ import { withPullRequestStates } from '../integrations/github-pr.js';
 import { lifecycleEventPayload } from '../domain/view-publication.js';
 import { listState } from '../domain/list-state.js';
 import { taskForkSourceIds } from '../domain/forks.js';
+import { expiredVersions, loadVersionHolders } from './data-retention.js';
 import { coordinatorSetting } from '../domain/coordinator.js';
 import { STEP_ID_MAX_BYTES, type AgentStep, type StepTurn } from '../domain/agent-steps.js';
 import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, countSteps, countTurns, eventTurns, mergeCountedSteps, postgresStepTriggers,
@@ -7456,7 +7457,7 @@ export class Store {
       // Turn ids are `<task>#n` (older runs) or `<task>:<run>#n`; both carry the
       // turn's session checkpoint and journal.
       for (const value of [`session:${taskId}:`, `sessionmeta:${taskId}:`, `turnsession:${taskId}#`, `turnsession:${taskId}:`, `turnresult:${taskId}:`, `task-create:${taskId}:`,
-        `view-conversation:${taskId}:`, `view-publication-fence:${taskId}:`, `resource-checkpoint:${taskId}:`, `resource-stamp:${taskId}:`,
+        `view-conversation:${taskId}:`, `view-publication-fence:${taskId}:`, `resource-checkpoint:${taskId}:`, `resource-stamp:${taskId}:`, `resource-changes:${taskId}:`,
         `secretref:${taskId}:`]) await this.kvDeletePrefix(value);
     }
   
@@ -9015,31 +9016,8 @@ export class Store {
    * revision, an unreleased lease's base, a retained world checkpoint, or a
    * park's incremental baseline. */
   private async referencedResourceRevisionIds(): Promise<Set<string>> {
-    const ids = new Set<string>();
-    for (const row of (await this.db.prepare('SELECT currentRevisionId FROM resource_attachments WHERE currentRevisionId IS NOT NULL').all()) as Array<{ currentRevisionId: string }>)
-      ids.add(String(row.currentRevisionId));
-    for (const row of (await this.db.prepare("SELECT revisionId FROM resource_leases WHERE state<>'released' AND revisionId IS NOT NULL").all()) as Array<{ revisionId: string }>)
-      ids.add(String(row.revisionId));
-    for (const row of (await this.db.prepare(`SELECT manifest FROM world_checkpoints WHERE manifest LIKE '%"resources"%'`).all()) as Array<{ manifest: string }>)
-      for (const ref of (JSON.parse(row.manifest) as WorldCheckpoint).resources ?? []) ids.add(ref.revisionId);
-    for (const entry of (await this.kvEntries('resource-checkpoint:'))) {
-      try { const revisionId = JSON.parse(entry.value)?.revisionId; if (revisionId) ids.add(String(revisionId)); } catch {}
-    }
-    // The data a pull request of a task will publish (snapshots and the versions they build on).
-    for (const entry of (await this.kvEntries('resource-pull-request:'))) {
-      try {
-        for (const item of JSON.parse(entry.value) as Array<{ revisionId?: string; baseRevisionId?: string }>)
-          for (const id of [item?.revisionId, item?.baseRevisionId]) if (id) ids.add(String(id));
-      } catch {}
-    }
-    // A sub-task's output waiting for its parent's world, and the version it is relative to.
-    for (const entry of (await this.kvEntries('resource-delivery:'))) {
-      try {
-        const delivery = JSON.parse(entry.value);
-        for (const id of [delivery?.revisionId, delivery?.baseRevisionId]) if (id) ids.add(String(id));
-      } catch {}
-    }
-    return ids;
+    return new Set((await loadVersionHolders(async (sql) => (await this.db.prepare(sql).all()) as Array<Record<string, unknown>>))
+      .map((holder) => holder.revisionId));
   }
 
   /** Park-time captures of a task's private resource copy (`metadata.checkpoint`)
@@ -9066,40 +9044,12 @@ export class Store {
       LEFT JOIN storage_locations l ON l.id=r.storageLocationId
       WHERE a.currentRevisionId IS NOT NULL ORDER BY r.attachmentId, r.createdAt`).all()) as Array<Parameters<typeof resourceRevisionRow>[0]
         & { currentId: string; locationKind: string | null }>);
-    const byId = new Map<string, ResourceRevision>();
-    const byAttachment = new Map<string, Array<{ revision: ResourceRevision; current: string; managed: boolean }>>();
-    for (const row of rows) {
-      const revision = resourceRevisionRow(row);
-      byId.set(revision.id, revision);
-      const list = byAttachment.get(revision.attachmentId) ?? [];
-      list.push({ revision, current: String(row.currentId), managed: !revision.storageLocationId || row.locationKind === 'managed' });
-      byAttachment.set(revision.attachmentId, list);
-    }
     const kept = (await this.referencedResourceRevisionIds());
     for (const entry of (await this.kvEntries('resource-delivered:'))) kept.add(entry.value);
-    // A capture's copy starts from the published version its parents lead to.
-    for (const id of kept) {
-      const seen = new Set<string>();
-      for (let revision = byId.get(id); revision?.metadata?.checkpoint && revision.parentRevisionId && !seen.has(revision.id);
-        revision = byId.get(revision.parentRevisionId)) {
-        seen.add(revision.id);
-        kept.add(revision.parentRevisionId);
-      }
-    }
-    const expired: ResourceRevision[] = [];
-    for (const list of byAttachment.values()) {
-      const current = byId.get(list[0]!.current);
-      if (!current) continue;
-      // Each version's replacement: the next later version that is not a park capture or a delivery.
-      let replacement: ResourceRevision | undefined;
-      for (let i = list.length - 1; i >= 0; i--) {
-        const { revision, managed } = list[i]!;
-        if (revision.createdAt < current.createdAt && replacement && replacement.createdAt < replacedBefore
-          && managed && !revision.metadata?.checkpoint && revision.id !== current.id && !kept.has(revision.id)) expired.push(revision);
-        if (!revision.metadata?.checkpoint && !revision.metadata?.deliveredTo && revision.createdAt <= current.createdAt) replacement = revision;
-      }
-    }
-    return expired.sort((a, b) => a.createdAt - b.createdAt).slice(0, limit);
+    return expiredVersions(rows.map((row) => {
+      const revision = resourceRevisionRow(row);
+      return { revision, current: String(row.currentId), managed: !revision.storageLocationId || row.locationKind === 'managed' };
+    }), kept, replacedBefore).slice(0, limit);
   }
 
   /** Delete a revision row only if nothing references it now. The caller then
@@ -12313,7 +12263,7 @@ function resourceAttachmentRow(row: any): ResourceAttachment {
     createdAt: Number(row.createdAt), updatedAt: Number(row.updatedAt) };
 }
 
-function resourceRevisionRow(row: any): ResourceRevision {
+export function resourceRevisionRow(row: any): ResourceRevision {
   return { id: row.id, attachmentId: row.attachmentId, parentRevisionId: row.parentRevisionId ?? undefined,
     engine: row.engine, storageLocationId: row.storageLocationId ?? undefined,
     sealedRef: row.sealedRef, rootDigest: row.rootDigest, bytes: Number(row.bytes),

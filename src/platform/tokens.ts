@@ -3,6 +3,7 @@ import { Capability, allows, attenuate, OWN_TASK_CAPABILITIES } from './capabili
 import type { TaskRecord } from '../domain/types.js';
 import type { Store } from '../store/db.js';
 import { DELEGATION_NO_EXPIRY } from '../domain/delegation-expiry.js';
+import { CapabilityError } from './errors.js';
 export { DELEGATION_NO_EXPIRY };
 
 export type TokenActor =
@@ -36,6 +37,10 @@ export interface HumanDelegation {
   /** Its GitHub account is the person's own choice (their active account when
    * the task was made), not the one of the agent it was derived from. */
   githubAccountChosenByPerson?: true;
+  /** Its GitHub account is the one its task's earlier delegation (this id)
+   * carried, kept when another person's or agent's bearer re-made it for a
+   * wider scope: the task goes on acting as the account it has. */
+  githubAccountKeptFrom?: string;
   parentDelegationId?: string;
   issuedAt: number;
   expiresAt: number;
@@ -63,6 +68,12 @@ export class HumanDelegationWithdrawn extends Error {
           + 'Someone who may work in this project can authorize it again (Parameters → Authorization) to continue.');
     this.name = 'HumanDelegationWithdrawn';
   }
+}
+
+/** An agent's bearer would make a task act as a GitHub account other than
+ * the one it has (`TokenAuthority.githubAccountRefusal`). */
+export class GithubAccountSubstitution extends CapabilityError {
+  constructor(message: string) { super(message); this.name = 'GithubAccountSubstitution'; }
 }
 
 /** Who stopped a task acting for its person, kept on the task as
@@ -108,6 +119,11 @@ export interface HumanDelegationArgs {
    * input: an agent creating a task for them may then name it although its own
    * delegation pinned another of their accounts. */
   githubAccountChosenByPerson?: boolean;
+  /** The receiving task's own delegation, re-made here for another scope (a
+   * project access request approved, its authorization edited):
+   * `externalIdentities.githubAccountId` is the account that delegation already
+   * carries for this task, kept, never one the caller chose. */
+  keepsGithubAccountOf?: string;
 }
 
 /**
@@ -260,7 +276,7 @@ export class TokenAuthority {
       const parentProjects = projectsOf(parent);
       if (parentProjects.length && (!recordProjects.length
         || recordProjects.some((projectId) => !parentProjects.includes(projectId)))) return undefined;
-      if (!record.githubAccountChosenByPerson
+      if (!record.githubAccountChosenByPerson && !record.githubAccountKeptFrom
         && record.externalIdentities?.githubAccountId !== parent.externalIdentities?.githubAccountId) return undefined;
     }
     return record;
@@ -343,6 +359,14 @@ export class TokenAuthority {
     return { delegation, ...(from ? { from } : {}) };
   }
 
+  /** The person a delegation acts for and the GitHub account it carries, while
+   * it holds; undefined once withdrawn or invalid. */
+  async delegationIdentity(id: string): Promise<{ humanUserId: string; githubAccountId?: string } | undefined> {
+    const delegation = await this.delegation(id);
+    return delegation ? { humanUserId: delegation.humanUserId,
+      ...(delegation.externalIdentities?.githubAccountId ? { githubAccountId: delegation.externalIdentities.githubAccountId } : {}) } : undefined;
+  }
+
   /** Whether a token for this scope may carry the human delegation `id`. */
   async delegationCovers(id: string, scope: { projectId?: string; projectIds?: string[]; organizationId?: string }): Promise<boolean> {
     const delegation = await this.delegation(id);
@@ -375,24 +399,57 @@ export class TokenAuthority {
 
   /** Pin a human subject to a task from an already verified bearer. For an
    * interactive human, the external identity was selected by trusted host code;
-   * an agent may only inherit its existing pinned identity unchanged, or carry
+   * an agent may only inherit its existing pinned identity unchanged, carry
    * the person's own active account that host code read for it
-   * (`githubAccountChosenByPerson`). */
+   * (`githubAccountChosenByPerson`), or keep the receiving task's own
+   * (`keepsGithubAccountOf`; `githubAccountRefusal` says when it may not). */
   async delegateHuman(token: string, args: HumanDelegationArgs): Promise<HumanDelegation | undefined> {
     const parent = (await this.verify(token));
     if (!parent?.humanSubject) return undefined;
     this.assertScopeWithin(parent, args);
-    const chosenByPerson = parent.kind === 'agent' && args.githubAccountChosenByPerson === true
-      && !!args.externalIdentities?.githubAccountId
-      && args.externalIdentities.githubAccountId !== parent.externalIdentities?.githubAccountId;
-    if (parent.kind === 'agent' && !chosenByPerson
-      && args.externalIdentities?.githubAccountId !== parent.externalIdentities?.githubAccountId)
-      throw new Error('an agent cannot substitute a delegated GitHub account');
-    const { githubAccountChosenByPerson: _chosen, ...delegated } = args;
+    const refusal = await this.githubAccountRefusal(parent, args);
+    if (refusal) throw new GithubAccountSubstitution(refusal);
+    const differs = parent.kind === 'agent'
+      && args.externalIdentities?.githubAccountId !== parent.externalIdentities?.githubAccountId;
+    const kept = differs && !!args.keepsGithubAccountOf && !!args.externalIdentities?.githubAccountId
+      && (await this.taskDelegationAccount(args.keepsGithubAccountOf, args.taskId)) === args.externalIdentities?.githubAccountId;
+    const chosenByPerson = differs && !kept && args.githubAccountChosenByPerson === true;
+    const { githubAccountChosenByPerson: _chosen, keepsGithubAccountOf: _kept, ...delegated } = args;
     return (await this.issueDelegation({ ...delegated, humanUserId: parent.humanSubject.userId,
       ...(chosenByPerson ? { githubAccountChosenByPerson: true as const } : {}),
+      ...(kept ? { githubAccountKeptFrom: args.keepsGithubAccountOf } : {}),
       externalIdentities: args.externalIdentities ?? parent.externalIdentities,
       parentDelegationId: parent.delegationId }));
+  }
+
+  /**
+   * Why a delegation for `args` may not be made from `parent`, an agent's
+   * bearer, for the GitHub account it names; undefined when it may. An agent
+   * never makes a task act as an account other than the one it has: its own
+   * pin, the person's active account host code read for it, or the receiving
+   * task's own account, carried by that task's earlier delegation (approving
+   * another task's project access re-makes that task's delegation from the
+   * approver's bearer, and must not move it to the approver's account, nor
+   * depend on it).
+   */
+  async githubAccountRefusal(parent: Pick<ScopedToken, 'kind' | 'externalIdentities'>, args: HumanDelegationArgs): Promise<string | undefined> {
+    if (parent.kind !== 'agent') return undefined;
+    const wanted = args.externalIdentities?.githubAccountId;
+    const own = parent.externalIdentities?.githubAccountId;
+    if (wanted === own) return undefined;
+    if (wanted && args.githubAccountChosenByPerson === true) return undefined;
+    // (Kept only as an account: a delegation without one falls back to the bearer's.)
+    if (wanted && args.keepsGithubAccountOf && (await this.taskDelegationAccount(args.keepsGithubAccountOf, args.taskId)) === wanted) return undefined;
+    return `an agent acting as ${own ? `GitHub account ${own}` : 'no GitHub account'} cannot make a task act as `
+      + `${wanted ? `GitHub account ${wanted}` : 'no GitHub account'}: that is not the account the task already has`;
+  }
+
+  /** The GitHub account `id`, a delegation of `taskId`, carries (`null` for
+   * none); undefined when it is not one of that task's. */
+  private async taskDelegationAccount(id: string, taskId: string): Promise<string | null | undefined> {
+    const record = ((await this.store?.getHumanDelegation(id)) as unknown as HumanDelegation | undefined) ?? this.delegations.get(id);
+    if (!record || record.taskId !== taskId) return undefined;
+    return record.externalIdentities?.githubAccountId ?? null;
   }
 
   /** Pin the subject of a live human session to a scope already authorized by
@@ -407,7 +464,7 @@ export class TokenAuthority {
     if (!parent?.humanSubject) return undefined;
     if (parent.kind !== 'human' || parent.humanSubject.presence !== 'interactive')
       throw new Error('authorized delegation requires an interactive human');
-    const { githubAccountChosenByPerson: _root, ...delegated } = args;
+    const { githubAccountChosenByPerson: _root, keepsGithubAccountOf: _kept, ...delegated } = args;
     return (await this.issueDelegation({ ...delegated, humanUserId: parent.humanSubject.userId,
       externalIdentities: args.externalIdentities ?? parent.externalIdentities }));
   }
@@ -418,7 +475,7 @@ export class TokenAuthority {
    * to their tavya account (src/integrations/chat-links.ts), and has already
    * cut the run's grant to what they hold. Never reachable from a request. */
   async delegateLinkedPerson(userId: string, args: HumanDelegationArgs): Promise<HumanDelegation> {
-    const { githubAccountChosenByPerson: _root, ...delegated } = args;
+    const { githubAccountChosenByPerson: _root, keepsGithubAccountOf: _kept, ...delegated } = args;
     return this.issueDelegation({ ...delegated, humanUserId: userId });
   }
 
@@ -436,7 +493,7 @@ export class TokenAuthority {
 
   private async issueDelegation(args: {
     taskId: string; humanUserId: string; projectId?: string; projectIds?: string[]; organizationId?: string;
-    externalIdentities?: ExternalIdentityClaims; githubAccountChosenByPerson?: true; parentDelegationId?: string;
+    externalIdentities?: ExternalIdentityClaims; githubAccountChosenByPerson?: true; githubAccountKeptFrom?: string; parentDelegationId?: string;
   }): Promise<HumanDelegation> {
     const issuedAt = Date.now();
     const expiresAt = DELEGATION_NO_EXPIRY;
@@ -445,6 +502,7 @@ export class TokenAuthority {
       projectId: args.projectId, projectIds: args.projectIds?.length ? [...new Set(args.projectIds)] : undefined,
       organizationId: args.organizationId, externalIdentities: args.externalIdentities,
       ...(args.githubAccountChosenByPerson ? { githubAccountChosenByPerson: true as const } : {}),
+      ...(args.githubAccountKeptFrom ? { githubAccountKeptFrom: args.githubAccountKeptFrom } : {}),
       parentDelegationId: args.parentDelegationId, issuedAt, expiresAt,
     };
     if (this.store) (await this.store.putHumanDelegation(record.id, record as unknown as Record<string, unknown>, expiresAt));

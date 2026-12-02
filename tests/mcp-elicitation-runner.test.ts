@@ -62,7 +62,7 @@ describe('a Tools connection whose server asks the person', () => {
       // The harness: an MCP client of the runner, which never sees the question.
       const client = await connectWorldMcp(world, servers[0]!);
       try {
-        const call = client.callTool({ name: 'create_filter', arguments: { from: 'github.com' } }, undefined, { timeout: 60_000 });
+        const call = client.callTool({ name: 'create_filter', arguments: { from: 'github.com' } }, { timeout: 60_000 });
         const asked = await card('fixture');
         expect(asked).toMatchObject({ tool: 'create_filter', source: { kind: 'tools', label: 'Mail tools' }, request: { message: 'Create a filter for mail from github.com?' } });
         await new Promise((resolve) => setTimeout(resolve, 600));
@@ -88,7 +88,7 @@ describe('a Tools connection whose server asks the person', () => {
       });
       const client = await connectWorldMcp(world, servers[0]!);
       try {
-        const result = await client.callTool({ name: 'create_filter', arguments: { from: 'github.com' } }, undefined, { timeout: 60_000 }) as any;
+        const result = await client.callTool({ name: 'create_filter', arguments: { from: 'github.com' } }, { timeout: 60_000 }) as any;
         expect(result.isError).toBe(true);
         expect(result.content[0].text).toMatch(/^Not done yet: Mail tools asked .* to confirm/);
         expect((await elicitations.records('slow'))[0]).toMatchObject({ status: 'open', waiting: true });

@@ -102,7 +102,7 @@ import { confirmLayersOf } from '../domain/confirm.js';
 import { untrustedBlock } from '../domain/untrusted.js';
 import { baseTaskAuthority, endedTaskGrants, previousTaskGrants, taskAuthorityNow, taskGrants, tokenScopeOf } from './task-authority.js';
 import { DELEGATED_PROFILE, delegatedFromParent } from './delegation.js';
-import { permissionAsk, taskAgent, type PermissionAsk } from '../domain/permission-ask.js';
+import { authorizationAsk, permissionAsk, taskAgent, type PermissionAsk } from '../domain/permission-ask.js';
 export { previousTaskGrants };
 import type { KarmaxBus } from '../contrib/bus.js';
 import type { WorldRegistry } from '../world/registry.js';
@@ -3451,7 +3451,8 @@ export class KarmaxApi {
     // already-pinned account with the caller's currently-active account.
     const pinnedGithubAccountId = typeof task.params?._githubAccountId === 'string'
       ? task.params._githubAccountId : undefined;
-    const newAccount = pinnedGithubAccountId ? { githubAccountId: pinnedGithubAccountId } : (await this.newTaskGithubAccount(caller));
+    const kept = this.keptGithubAccount(task);
+    const newAccount = kept.githubAccountId ? kept : (await this.newTaskGithubAccount(caller));
     const delegatedGithubAccountId = newAccount.githubAccountId;
     const delegation = (await this.delegateTaskHuman(token, caller, {
       taskId,
@@ -3461,6 +3462,7 @@ export class KarmaxApi {
         : (authorizationScope.organizationId ?? organizationId),
       externalIdentities: delegatedGithubAccountId ? { githubAccountId: delegatedGithubAccountId } : undefined,
       githubAccountChosenByPerson: newAccount.chosenByPerson,
+      keepsGithubAccountOf: kept.keepsGithubAccountOf,
     }));
     if (!editInPlace) {
       // The workflow validator is the single source of truth for the in-flight
@@ -3763,13 +3765,14 @@ export class KarmaxApi {
         { kind: 'task', taskId: task.id, participant: key }, { credentialGrants: missingCredentialGrants }),
         { participant: key, authorization: selection });
     const scoped = authorization as typeof authorization & { scope?: AuthorizationSelection['scope']; projectIds?: string[]; organizationId?: string };
-    const pinnedGithubAccountId = typeof task.params?._githubAccountId === 'string' ? task.params._githubAccountId : undefined;
+    const kept = this.keptGithubAccount(task);
     const delegation = (await this.delegateTaskHuman(token, caller, {
       taskId: task.id,
       projectId: scoped.scope ? undefined : task.projectId,
       projectIds: scoped.scope === 'projects' ? scoped.projectIds : undefined,
       organizationId: scoped.scope === 'global' ? undefined : (scoped.organizationId ?? organizationId),
-      externalIdentities: pinnedGithubAccountId ? { githubAccountId: pinnedGithubAccountId } : undefined,
+      externalIdentities: kept.githubAccountId ? { githubAccountId: kept.githubAccountId } : undefined,
+      keepsGithubAccountOf: kept.keepsGithubAccountOf,
     }).catch((error) => {
       // An agent bearer may hold no human subject to delegate; its turns then
       // run without one, as the task's own would.
@@ -3911,6 +3914,20 @@ export class KarmaxApi {
       ? (await this.deps.githubApp?.activeUserAccountId(caller.humanSubject.userId)) : undefined;
     if (chosen) return { githubAccountId: chosen, chosenByPerson: true };
     return { githubAccountId: caller.kind === 'agent' ? caller.externalIdentities?.githubAccountId : undefined };
+  }
+
+  /**
+   * The GitHub account a task goes on acting as when its delegation is re-made
+   * for another scope — a project access request approved, its authorization
+   * edited: its own (`_githubAccountId`), with the delegation that carries it
+   * as proof for an agent's bearer (`keepsGithubAccountOf`). Never the
+   * caller's: granting a task access does not move it to another account.
+   */
+  private keptGithubAccount(task: Pick<TaskRecord, 'params'>): { githubAccountId?: string; keepsGithubAccountOf?: string; chosenByPerson?: undefined } {
+    const pinned = typeof task.params?._githubAccountId === 'string' ? task.params._githubAccountId : undefined;
+    if (!pinned) return {};
+    const delegationId = (task.params?._authorization as { delegationId?: unknown } | undefined)?.delegationId;
+    return { githubAccountId: pinned, ...(typeof delegationId === 'string' ? { keepsGithubAccountOf: delegationId } : {}) };
   }
 
   private async delegateTaskHuman(token: string, caller: ScopedToken, args: HumanDelegationArgs) {
@@ -4358,7 +4375,8 @@ export class KarmaxApi {
     const organizationId = project?.organizationId ?? 'org_personal';
     const notNowRoute = (itemId: string): TodoRoute => ({ method: 'POST', path: `/api/tasks/${encodeURIComponent(task.id)}/todos/${encodeURIComponent(itemId)}/dismiss` });
     const requests = await taskRequests(this.deps.store, organizationId, task.id,
-      reader ? (raw) => this.decideTaskRequest(token, reader, task, organizationId, raw, notNowRoute) : undefined).catch(() => []);
+      reader ? (raw) => this.decideTaskRequest(token, reader, task, organizationId, raw, notNowRoute) : undefined,
+      async (request) => (await this.authorizationAskOf(request, task, { token })).question).catch(() => []);
     const userId = reader && speakingUser(reader);
     const names = async (users: string[]) => (await decidersText(this.deps.store, users.map((id) => `user:${id}`))) || undefined;
     let question: TodoAskContext['question'];
@@ -6584,6 +6602,47 @@ Prefer declining what the task does not need. Then briefly report the decision.`
     return permissionAsk({ agent, capabilities: request.capabilities, projects, ...(level ? { level } : {}) });
   }
 
+  /** What an authorization request grants, in words (src/domain/permission-ask.ts),
+   * and who asked: the agent that did, not whoever it acts for. `it`: for an
+   * event, whose notification already names the task. Task numbers are per
+   * project, so an asking task elsewhere is named with its project, and only to
+   * a reader (`token`) who may read it. */
+  private async authorizationAskOf(request: Pick<AuthorizationRequest, 'authorization' | 'credentialGrants' | 'missingCapabilities'
+    | 'target' | 'requestedBy' | 'askedBy' | 'projectId' | 'organizationId'>, task: TaskRecord | undefined,
+  options: { token?: string; it?: boolean } = {}): Promise<NonNullable<AuthorizationRequest['ask']>> {
+    const { level: levelId, scope } = request.authorization;
+    const projects = scope !== 'projects' ? []
+      : await Promise.all((request.authorization.projectIds ?? []).map(async (id) => (await this.deps.store.getProject(id))?.name ?? id));
+    const level = levelId && levelId !== DELEGATED_PROFILE ? { id: levelId, name:
+      (await this.deps.authorization?.profile(levelId, request.projectId).catch(() => undefined))?.name ?? levelId } : undefined;
+    let by: string | undefined, asker: { taskId: string; label: string } | undefined;
+    if (request.target.queueAfterApproval) {
+      // Requests from before askedBy name only the authority: a task an agent
+      // created was asked for by that agent (routesAuthorizationOf).
+      const askingTaskId = principalTaskId(request.askedBy ?? request.requestedBy)
+        ?? (!request.askedBy && task?.createdBy?.kind === 'task-agent' ? task.createdBy.taskId : undefined);
+      const source = askingTaskId ? await this.deps.store.taskMetadataAsync(askingTaskId) : undefined;
+      if (!askingTaskId) by = (await decisionMaker(this.deps.store, request.askedBy ?? request.requestedBy))?.label;
+      else if (source?.num != null && source.projectId === request.projectId) asker = { taskId: source.id, label: `#${source.num}` };
+      else if (source?.num != null && options.token
+        && await this.requireAsPerson(options.token, 'get_task', { projectId: source.projectId, taskId: source.id }).then(() => true, () => false))
+        asker = { taskId: source.id, label: `${(await this.deps.store.getProject(source.projectId))?.name ?? ''} #${source.num}`.trim() };
+      if (askingTaskId) by = asker ? `${asker.label}'s agent` : 'another task\'s agent';
+    }
+    const participant = request.target.participant;
+    const named = task?.num != null ? `#${task.num}` : 'this task';
+    const credentials = [...(request.credentialGrants ?? []), ...request.missingCapabilities]
+      .filter((capability) => capability.startsWith('use-credential:'));
+    const ask = authorizationAsk({
+      ...(request.target.queueAfterApproval ? { start: by ? { by } : {} } : {}),
+      task: options.it ? 'it' : named,
+      agent: `${options.it ? 'its' : `${named}'s`} ${participant ? participantLabel(participant) : 'agent'}`,
+      ...(level ? { level } : {}), scope, projects, credentials, missingCapabilities: request.missingCapabilities,
+      ...(scope === 'organization' ? { organization: (await this.deps.store.getOrganization(request.organizationId))?.name } : {}),
+    });
+    return { ...ask, ...(asker ? { asker } : {}) };
+  }
+
   /** Call each Avatār to decide a permission request. */
   private async askAvatarsToDecide(token: string, task: TaskRecord, request: PermissionRequest, organizationId: string, avatarIds: string[]) {
     for (const avatarId of avatarIds) {
@@ -7030,6 +7089,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       reason: String(input.reason ?? '').trim() || `Grant ${input.authorization.level} authorization`
         + `${credentialNames.length ? ` with ${credentialNames.join(', ')}` : ''} to this task.`,
       requestedBy: caller.principal,
+      askedBy: decidingPrincipal(caller),
     }));
     // Asked to run once approved: it is no longer a draft to anyone looking at
     // it, but a numbered task waiting for approval (task #716).
@@ -7038,7 +7098,10 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       (await this.deps.store.numberTask(input.target.taskId));
     }
     const event = { taskId: input.target.taskId, type: 'authorization.approval-requested', ts: Date.now(), payload: {
-      requestId: request.id, recipients: request.recipients, audience: request.audience,
+      requestId: request.id,
+      // What it grants, for the inbox and notifications, whose row already names the task.
+      ask: (await this.authorizationAskOf(request, targetTask, { it: true })).question,
+      recipients: request.recipients, audience: request.audience,
       authorization: request.authorization, missingCapabilities: request.missingCapabilities,
       urgency: normalizeUrgency(undefined, DEFAULT_URGENCY['approval-requested']),
     } };
@@ -7088,12 +7151,13 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     token: string,
     input: { organizationId: string; status?: AuthorizationRequest['status']; taskId?: string },
   ): Promise<AuthorizationRequest[]> {
-    const projectId = input.taskId ? (await this.deps.store.getTask(input.taskId))?.projectId : undefined;
-    if (!projectId) throw new ValidationError('taskId is required');
-    const caller = (await this.require(token, 'task:read', { projectId, organizationId: input.organizationId,
+    const task = input.taskId ? ((await this.deps.store.getTask(input.taskId)) ?? undefined) : undefined;
+    if (!task) throw new ValidationError('taskId is required');
+    const caller = (await this.require(token, 'task:read', { projectId: task.projectId, organizationId: input.organizationId,
       ...(input.taskId ? { taskId: input.taskId } : {}) }));
     return __asyncCollections.map(await new AuthorizationRequests(this.deps.store, input.organizationId).requests(input),
       async (request) => ({ ...(await withDecisionMaker(this.deps.store, request)),
+        ...(request.status === 'pending' ? { ask: await this.authorizationAskOf(request, task, { token }) } : {}),
         ...(await this.authorizationDecisionView(token, caller, request)) }));
   }
 
@@ -7444,6 +7508,17 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       throw new CapabilityError(`You cannot ${action === 'approve' ? 'grant' : 'decide'} this: it needs ${capability} in ${project}`
         + ` (${held.reason ?? 'permission denied'}).${await who()}`);
     }
+    // Approving re-makes the task's permission from the approver's bearer, with
+    // the task's own GitHub account (keptGithubAccount): an agent may carry it
+    // only as that task's, never its own instead.
+    if (action !== 'approve' || satisfied || !task || !request.projectIds?.length) return;
+    const kept = this.keptGithubAccount(task);
+    if (!kept.githubAccountId || !(await this.deps.tokens.githubAccountRefusal(caller, { taskId: task.id,
+      externalIdentities: { githubAccountId: kept.githubAccountId }, keepsGithubAccountOf: kept.keepsGithubAccountOf }))) return;
+    const people = await decidersText(this.deps.store,
+      (await this.permissionDeciders(task, request, organizationId)).filter((principal) => principal.startsWith('user:')));
+    throw new CapabilityError(`You cannot grant this: approving it as an agent would move ${task.num ? `#${task.num}` : 'the task'}`
+      + ` to another GitHub account than its own.${people ? ` ${people} can.` : ' A person who holds this access can.'}`);
   }
 
   /** A request as its GET route shows it to `caller`: whether they may
@@ -7509,12 +7584,12 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const authorization = { ...stored, addedProjectIds: [...new Set([...stored.addedProjectIds ?? [], ...projectIds])] };
     const scope = (await baseTaskAuthority(this.deps.store, this.deps.authorization,
       { ...task, params: { ...task.params, _authorization: authorization } }));
-    const pinned = typeof task.params._githubAccountId === 'string' ? task.params._githubAccountId : undefined;
-    const account = pinned ? { githubAccountId: pinned } : (await this.newTaskGithubAccount(caller));
+    const kept = this.keptGithubAccount(task);
+    const account = kept.githubAccountId ? kept : (await this.newTaskGithubAccount(caller));
     const delegation = (await this.delegateTaskHuman(token, caller, { taskId: task.id,
       ...tokenScopeOf(scope, task.projectId, organizationId),
       ...(account.githubAccountId ? { externalIdentities: { githubAccountId: account.githubAccountId } } : {}),
-      githubAccountChosenByPerson: account.chosenByPerson }));
+      githubAccountChosenByPerson: account.chosenByPerson, keepsGithubAccountOf: kept.keepsGithubAccountOf }));
     (await this.deps.store.patchTaskParams(task.id, { _authorization: { ...authorization,
       ...(delegation ? { delegationId: delegation.id } : {}) } }));
   }

@@ -63,7 +63,7 @@ describe('delegated human identity authority', () => {
       ceiling: ['repository:write'], grantorCaps: ['repository:write'], delegationId: root.id }));
 
     await expect((async () => (await tokens.delegateHuman(agent.token, { taskId: 't2', projectId: 'p1', organizationId: 'o1',
-      externalIdentities: { githubAccountId: '99' } })))()).rejects.toThrow(/cannot substitute/i);
+      externalIdentities: { githubAccountId: '99' } })))()).rejects.toThrow(/cannot make a task act as GitHub account 99/);
     // Host code may give an agent-created task the person's own active account
     // (KarmaxApi.newTaskGithubAccount); the derived delegation then holds.
     const chosen = (await tokens.delegateHuman(agent.token, { taskId: 't3', projectId: 'p1', organizationId: 'o1',

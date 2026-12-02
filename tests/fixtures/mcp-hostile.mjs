@@ -18,7 +18,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     if (mode === 'hang') return;
     if (mode === 'many') return send(id, { tools: Array.from({ length: 201 }, (_, n) => ({ ...tool, name: `tool_${n}` })) });
     if (mode === 'duplicate') return send(id, { tools: [tool, tool] });
-    if (mode === 'pages') return send(id, { tools: [], nextCursor: 'forever' });
+    if (mode === 'pages') return send(id, { tools: [], nextCursor: `page-${Number(request.params?.cursor?.slice(5) ?? 0) + 1}` });
     return send(id, { tools: [tool] });
   }
   if (method === 'tools/call') return send(id, { content: [{ type: 'text', text: JSON.stringify({ text: request.params.arguments?.text, cwd: process.cwd(), secret: process.env.FIXTURE_SECRET, platform: process.env.KARMAX_TOKEN ?? null }) }] });
