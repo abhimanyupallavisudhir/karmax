@@ -55,6 +55,8 @@ export interface ObjectReferences {
   artifacts: Set<string>;
   uploadParts: Set<string>;
   conversationExports: Set<string>;
+  /** Parts of agent conversation records moved to the store (`agent_history_archives`). */
+  agentHistories: Set<string>;
   /** Object keys of resource repository files (restic) in the managed store. */
   repositoryFiles: Set<string>;
   /** Deleted objects awaiting their purge (`object_tombstones`), and when. */
@@ -70,7 +72,7 @@ export interface ObjectReferences {
 export async function loadObjectReferences(db: { query(sql: string): Promise<Array<Record<string, unknown>>> }): Promise<ObjectReferences> {
   const json = (value: unknown): any => { try { return JSON.parse(String(value)); } catch { return undefined; } };
   const references: ObjectReferences = { chunks: new Set(), manifests: new Set(), attachments: new Map(), checkpoints: new Set(),
-    pendingCheckpointGc: new Set(), artifacts: new Set(), uploadParts: new Set(), conversationExports: new Set(), repositoryFiles: new Set(),
+    pendingCheckpointGc: new Set(), artifacts: new Set(), uploadParts: new Set(), conversationExports: new Set(), agentHistories: new Set(), repositoryFiles: new Set(),
     tombstones: new Map(), pendingWrites: new Map(), taskOrganizations: new Map(), projectOrganizations: new Map(), gitPacks: new Set() };
   for (const row of await db.query('SELECT organizationId, chunkId, storageLocationId FROM resource_snapshot_chunks WHERE refs > 0')) {
     const location = row.storageLocationId == null ? '' : String(row.storageLocationId);
@@ -102,6 +104,10 @@ export async function loadObjectReferences(db: { query(sql: string): Promise<Arr
   }
   for (const row of await db.query('SELECT objectKey FROM promoted_artifacts')) references.artifacts.add(String(row.objectKey));
   for (const row of await db.query('SELECT objectKey FROM conversation_exports')) references.conversationExports.add(String(row.objectKey));
+  // Absent from a database older than this release, which the read-only dry run may be given.
+  for (const row of await db.query('SELECT files FROM agent_history_archives').catch(() => []))
+    for (const file of (json(row.files) ?? []) as Array<{ parts?: Array<{ key?: unknown }> }>)
+      for (const part of file?.parts ?? []) if (typeof part?.key === 'string') references.agentHistories.add(part.key);
   for (const row of await db.query("SELECT v FROM kv WHERE k LIKE 'resource-upload:%'")) {
     for (const file of Object.values(json(row.v)?.files ?? {}) as Array<{ parts?: Array<{ objectKey?: unknown }> } | undefined>)
       for (const part of file?.parts ?? []) if (typeof part?.objectKey === 'string') references.uploadParts.add(part.objectKey);
@@ -136,6 +142,7 @@ export function objectFamily(key: string): { family: string; owned: boolean } {
   if (parts[0] === 'artifacts') return { family: 'artifact', owned: true };
   if (parts[0] === 'resource-uploads') return { family: 'resource upload part', owned: true };
   if (parts[0] === 'conversation-exports') return { family: 'conversation export', owned: true };
+  if (parts[0] === 'agent-histories') return { family: 'agent conversation record', owned: true };
   if (parts[0] === '.karmax-connection-test') return { family: 'connection probe', owned: true };
   if (parts[0] === 'conversation-imports') return { family: 'conversation import', owned: false };
   return { family: 'unknown', owned: false };
@@ -145,7 +152,7 @@ export function objectFamily(key: string): { family: string; owned: boolean } {
 export function objectOrganization(key: string, references: Pick<ObjectReferences, 'attachments' | 'taskOrganizations'
   | 'projectOrganizations'>): string | undefined {
   const parts = key.split('/');
-  if (['resources', 'checkpoints', 'artifacts', 'resource-uploads', 'git'].includes(parts[0]!)) return parts[1] || undefined;
+  if (['resources', 'checkpoints', 'artifacts', 'resource-uploads', 'git', 'agent-histories'].includes(parts[0]!)) return parts[1] || undefined;
   if (parts[0] === 'resource-repositories')
     return parts[2]?.startsWith('storage-managed-') ? parts[2].slice('storage-managed-'.length) : references.attachments.get(parts[1] ?? '');
   if (parts[0] === 'conversation-exports') return references.taskOrganizations.get(parts[1] ?? '');
@@ -168,6 +175,7 @@ function referenceState(key: string, references: ObjectReferences): string {
   if (parts[0] === 'artifacts') return references.artifacts.has(key) ? 'referenced' : 'no artifact row';
   if (parts[0] === 'resource-uploads') return references.uploadParts.has(key) ? 'referenced' : 'no upload session';
   if (parts[0] === 'conversation-exports') return references.conversationExports.has(key) ? 'referenced' : 'no export row';
+  if (parts[0] === 'agent-histories') return references.agentHistories.has(key) ? 'referenced' : 'no archive row';
   if (parts[0] === '.karmax-connection-test') return 'left by a connection check';
   return 'not indexed by any table';
 }

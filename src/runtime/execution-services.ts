@@ -24,6 +24,7 @@ import { LocalObjectStore, S3ObjectStore, managedS3Options } from '../store/obje
 import { DeferredDeleteObjectStore, objectDeleteDelayMs } from '../store/deferred-delete.js';
 import { StorageLocationService } from '../store/storage-locations.js';
 import { backfillConversationExports } from '../store/conversation-exports.js';
+import { HistoryArchive } from '../agent/history-archive.js';
 import { WorldCheckpointService } from '../world/checkpoint.js';
 import { ComputeRouter } from '../world/compute-router.js';
 import { RunnerPoolService } from '../world/runners.js';
@@ -177,6 +178,9 @@ export async function createExecutionServices(input: {
   }
   useModelLogins(logins);
   const configHomes = new ConfigHomeManager(p.configHomes, logins);
+  // Older agent conversation records live in the object store (wiki features/agent-history-archive).
+  const histories = new HistoryArchive({ store, objects: objectStore, broker, root: p.configHomes,
+    log: (line) => console.log(`  • ${line}`) });
   return { worlds, adapters, profiles, tokens, providerConnections, objectStore, storageLocations,
-    resources, checkpoints, runners, worldAccess, payments, paymentRegistry, configHomes, hostedGit };
+    resources, checkpoints, runners, worldAccess, payments, paymentRegistry, configHomes, hostedGit, histories };
 }

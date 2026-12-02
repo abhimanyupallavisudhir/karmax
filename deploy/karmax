@@ -604,7 +604,11 @@ cmd_pg_restore() {
   trap 'rm -rf "$keydir"; [ -n "$keep" ] || docker volume rm -f "$volume" >/dev/null 2>&1 || true' EXIT
   docker volume create "$volume" >/dev/null
   note "Restoring ${target:+to $target }into the scratch volume $volume…"
+  # The archiver's own cap (512m) is too small to fetch and unpack a base
+  # backup of a cluster of several GB: wal-g was OOM-killed restoring
+  # tavya.io's 9 GB one (2026-12-02). A one-off restore gets its own cap.
   # shellcheck disable=SC2016 # expanded by the container's shell
+  KARMAX_PG_BACKUP_MEM_LIMIT=${KARMAX_PG_RESTORE_MEM_LIMIT:-2g} \
   dc run --rm --no-deps -T --user root -v "$volume:/restore" -v "$keydir/private.asc:/run/pitr/private.asc:ro" \
     -e KARMAX_PG_BACKUP_PRIVATE_KEY=/run/pitr/private.asc -e PGDATA=/restore/data -e TARGET="$target" \
     --entrypoint sh pg-backup -c 'install -d -o postgres -g postgres -m 700 /restore/data \
