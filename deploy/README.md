@@ -520,6 +520,10 @@ and prints what it recovered. The volume is deleted afterwards unless you pass
 ./deploy/karmax pg-restore --private-key ~/backup-private.asc --to '2026-10-08 12:00:00+00'
 ```
 
+The restore runs with its own memory cap, `KARMAX_PG_RESTORE_MEM_LIMIT`
+(default `2g`): the archiver's 512 MB cap cannot fetch a base backup of a
+cluster of several GB (wal-g is OOM-killed).
+
 A restored cluster is only PostgreSQL. To serve from it, the installation also
 needs `deploy/.secrets/` (`vault_key`, `auth_secret`, `world_ref_key`), and the
 data volume, which holds config homes and the local object store. From data
