@@ -332,6 +332,21 @@ describe.each(storeBackends)('step summaries ($name)', ({ open, name }) => {
     expect(steps.sort(by)).toEqual(want.steps.filter((s) => s.turn).map(({ turn, step, first, last, detail, open }) => ({ turn, step, first, last, detail, open })));
   });
 
+  it('give a fork a cut turn that begins at its first event before the cut, whatever came earlier in sequence', async () => {
+    const f = await fixture();
+    const id = await f.task();
+    const until = T + 1000;
+    // Written in this order; the first is stamped after the cut (events are not written in time order).
+    const late = await f.store.appendEvent({ taskId: id, type: 'agent.activity', ts: until + 5, payload: { id: 'a', phase: 'started', turnId: 't', attempt: 1, role: 'do' } });
+    const early = await f.store.appendEvent({ taskId: id, type: 'agent.activity', ts: until - 5, payload: { id: 'b', phase: 'completed', turnId: 't', attempt: 1, role: 'do' } });
+    await f.store.appendEvent({ taskId: id, type: 'agent.activity', ts: until + 10, payload: { id: 'a', phase: 'completed', turnId: 't', attempt: 1, role: 'do' } });
+    const { turns, newest } = await f.store.newestStepsUntil(id, 10, until);
+    expect(turns.map(({ first, last, startedAt, endedAt, steps }) => ({ first, last, startedAt, endedAt, steps })))
+      .toEqual([{ first: early, last: early, startedAt: until - 5, endedAt: until - 5, steps: 1 }]);
+    expect(newest.map((step) => step.step)).toEqual(['b']);
+    expect(late).toBeLessThan(early);
+  });
+
   it('page through more turns than one read names, however many began at once', async () => {
     const f = await fixture();
     const id = await f.task();

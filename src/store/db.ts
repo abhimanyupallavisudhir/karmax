@@ -7855,7 +7855,9 @@ export class Store {
       const steps = ((await this.db.prepare(`SELECT * FROM (${countSteps(this.db.dialect, 'AND seq >= ? AND seq <= ? AND ts <= ?')}) AS found
         WHERE turn = ?`).all(taskId, turn.first, turn.last, untilTs, turn.turn)) as Rows).map(stepOf);
       cut.push(...steps);
-      if (steps.length) turns.push({ ...turn, last: Math.max(...steps.map((step) => step.last)),
+      // Both ends from what it had by then: an event written earlier may be stamped later.
+      if (steps.length) turns.push({ ...turn, first: Math.min(...steps.map((step) => step.first)),
+        last: Math.max(...steps.map((step) => step.last)), startedAt: Math.min(...steps.map((step) => step.startedAt)),
         endedAt: Math.max(...steps.map((step) => step.endedAt)), steps: steps.length });
     }
     // Its other steps, newest first, from where the next turn began: not
