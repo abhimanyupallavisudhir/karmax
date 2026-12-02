@@ -1,9 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { makeCoreActivities } from '../src/activities/core.js';
+import { ProfileResolver } from '../src/agent/profiles.js';
+import { WorldRegistry } from '../src/world/registry.js';
 import { Store } from '../src/store/db.js';
 import { TokenAuthority } from '../src/platform/tokens.js';
 import { followActiveGithubAccount } from '../src/platform/coordinator-github-account.js';
 import type { TaskRecord } from '../src/domain/types.js';
-import type { WorldHandle } from '../src/world/types.js';
+import { worldRepos, type WorldHandle } from '../src/world/types.js';
 
 /** A world as setup leaves it: no checkout (a zero-repo co-ordinator's), or these. */
 const world = (...checkouts: string[]): WorldHandle => ({ kind: 'e2b', id: 'w', root: '/home/user/karmax', branch: 'tavya/ceo', base: 'master',
@@ -133,5 +139,57 @@ describe('a permanent co-ordinator follows its person\'s Active GitHub account',
     const after = (await followActiveGithubAccount(deps(), withdrawn.task, world()));
     expect(after.params._githubAccountId).toBe('tshangdas');
     expect((after.params._authorization as { delegationId: string }).delegationId).toBe(withdrawn.delegation.id);
+  });
+});
+
+// The seam #1112's unit tests missed: what the turn hands the rule. A zero-repo
+// co-ordinator's world, made before #1160 with the project wiki in its
+// `meta.repositoryIds`, takes the Active account at its next turn.
+describe('a co-ordinator\'s turn follows the Active GitHub account', () => {
+  it('from a world made before #1160 that checked nothing out', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-coordinator-account-'));
+    const previous = { home: process.env.KARMAX_HOME, memory: process.env.KARMAX_AGENT_MIN_FREE_MB, load: process.env.KARMAX_AGENT_MAX_LOAD_FACTOR };
+    process.env.KARMAX_HOME = dir;
+    process.env.KARMAX_AGENT_MIN_FREE_MB = '0';
+    process.env.KARMAX_AGENT_MAX_LOAD_FACTOR = '0';
+    try {
+      const store = (await Store.create(':memory:'));
+      (await store.claimPersonalOrganization('owner'));
+      const project = (await store.createProject('Plans'));
+      const task = (await store.createTask({ projectId: project.id, title: 'CEO (Organization Co-ordinator)', workflow: 'software-dev',
+        workflowVersion: '1.30.0', params: { prompt: 'Run it', coordinator: { wakeHours: 24 } }, createdBy: { kind: 'user', userId: 'owner' } }));
+      const tokens = new TokenAuthority(store);
+      const human = (await tokens.mintPrincipal('user:owner', ['task:create'], project.id, 60_000, project.organizationId));
+      const delegation = (await tokens.delegateHuman(human.token, { taskId: task.id, projectId: project.id,
+        organizationId: project.organizationId, externalIdentities: { githubAccountId: 'tshangdas' } }))!;
+      (await store.patchTaskParams(task.id, { _authorization: { principal: 'user:owner', capabilities: ['task:create'], delegationId: delegation.id },
+        _githubAccountId: 'tshangdas' }));
+      const adapter = {
+        provider: 'mock' as const,
+        async runTurn() { return { termination: { kind: 'success' as const, status: 'mock.completed' }, output: 'done' }; },
+      };
+      const githubApp = { activeUserAccountId: async (userId: string) => userId === 'owner' ? 'abhimanyu' : undefined } as never;
+      const core = makeCoreActivities({ store, worlds: new WorldRegistry(), tokens, githubApp,
+        adapters: new Map([['mock', adapter]]), profiles: new ProfileResolver(store, 'mock') });
+      const made = await core.createWorld({ taskId: task.id, projectId: project.id, kind: 'memory', base: 'main' });
+      expect(worldRepos(made)).toEqual([]);
+      // As setup recorded it before #1160: the project's wiki, never cloned.
+      const wiki = (await store.projectWiki(project.id))?.repository
+        ?? (await store.upsertRepository({ organizationId: project.organizationId!, provider: 'github', owner: 'acme', name: 'ceo-wiki',
+          sshUrl: 'git@github.com:acme/ceo-wiki.git', defaultBranch: 'main', private: true }));
+      (await store.setProjectWikiRepository(project.id, wiki.id));
+      const stale = (await store.registerWorld({ ...made, generation: (made.generation ?? 1) + 1, meta: { ...made.meta, repositoryIds: [wiki.id] } }, project.id));
+
+      await core.runAgentTurn({ taskId: task.id, role: 'do', worldHandle: stale, messages: [],
+        task: { projectId: project.id, title: task.title, prompt: 'Run it', project: {}, workflow: 'software-dev' } as never });
+
+      expect((await store.getTask(task.id))?.params._githubAccountId).toBe('abhimanyu');
+      expect((await store.eventsOfTypes(task.id, ['github.account.followed']))[0]?.payload).toEqual({ from: 'tshangdas', to: 'abhimanyu' });
+      expect(await store.eventsOfTypes(task.id, ['github.account.kept'])).toEqual([]);
+    } finally {
+      for (const [key, value] of [['KARMAX_HOME', previous.home], ['KARMAX_AGENT_MIN_FREE_MB', previous.memory], ['KARMAX_AGENT_MAX_LOAD_FACTOR', previous.load]] as const)
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
