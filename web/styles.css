@@ -5455,3 +5455,4 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 .approval-request.elicitation .elicit-message > :first-child { margin-top: 0; }
 .approval-request.elicitation .elicit-message > :last-child { margin-bottom: 0; }
 .approval-request.elicitation .ask-form { margin-top: 4px; }
+.approval-request-actions .elicitation-policy { display: inline-flex; align-items: center; gap: 2px; }

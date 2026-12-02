@@ -158,7 +158,8 @@ import { ensureProjectWikiRemote, moveProjectWikiToGithub } from '../wiki/projec
 import { worldRepos, worldWorkingDirectory, worldWorkingRelativePath, type WorldHandle } from '../world/types.js';
 import { enumerateCredentials, normalizePolicy, resolveCredentials } from '../platform/credentials.js';
 import { clientWentAway, errorStatus } from './error-status.js';
-import { decidedText, withDecisionMaker } from '../platform/decision-maker.js';
+import { decidedText, decidingPrincipal, withDecisionMaker } from '../platform/decision-maker.js';
+import { ELICITATION_POLICY_LABELS, elicitationPolicy, isElicitationPolicy, loosens, setElicitationPolicy } from '../platform/elicitation-policy.js';
 import { defaultAgentProfile, projectReadiness, usableAgentCredentials, type ReadinessDeps } from '../platform/readiness.js';
 import { errorReporter, reportError, reportFromPerson } from '../platform/error-reports.js';
 import { errorReportSettings, saveErrorReportSettings } from '../platform/error-fixer.js';
@@ -6552,17 +6553,33 @@ export class Gateway {
         if (!service) return this.json(res, 503, { error: 'Credential vault unavailable' });
         const task = await store.getTask(elicitationMatch[1]!);
         if (!task || !(await this.deps.tokens.check(token, 'task:read', { projectId: task.projectId })).ok) return this.json(res, 404, { error: 'Task not found' });
-        const reader = callerIdentity.humanSubject?.userId;
+        // A person reads it as one of those it asks (or not); an agent, by the agents' rule (wiki features/mcp-elicitation § Who answers).
+        const agentReader = authRecord.kind !== 'human' && authRecord.taskId && authRecord.taskId !== '*'
+          ? { taskId: authRecord.taskId, ...(authRecord.principal.startsWith('avatar:') ? { avatarId: authRecord.principal.slice(7) } : {}) } : undefined;
+        const reader = agentReader ?? callerIdentity.humanSubject?.userId;
         if (!elicitationMatch[2] && method === 'GET')
           return this.json(res, 200, await Promise.all((await service.records(task.id)).map((record) => service.view(record, reader))));
         if (elicitationMatch[2] && method === 'POST') {
-          // The person decides, never an agent: only a live session of one of the people it asks.
-          const subject = requireInteractiveHuman(callerIdentity);
           const b = elicitationMatch[3] ? {} : await this.body(req);
+          const elicitationId = decodeURIComponent(elicitationMatch[2]);
+          const content = b.content && typeof b.content === 'object' && !Array.isArray(b.content) ? b.content : undefined;
           try {
-            if (elicitationMatch[3]) return this.json(res, 200, await service.dismiss(task.id, decodeURIComponent(elicitationMatch[2]), subject.userId));
-            return this.json(res, 200, await service.answer(task.id, decodeURIComponent(elicitationMatch[2]), subject.userId, b.action,
-              b.content && typeof b.content === 'object' && !Array.isArray(b.content) ? b.content : undefined));
+            if (agentReader) {
+              // An agent answers only as the Avatār the card was routed to, or for an approval the account's policy makes automatic;
+              // never the asking task's own agent, which is the party being checked.
+              const record = await service.get(task.id, elicitationId);
+              if (!record) return this.json(res, 404, { error: 'Request not found' });
+              if (elicitationMatch[3]) return this.json(res, 403, { error: 'An agent cannot ignore an app\'s request; it stays for the people it asks.' });
+              const refusal = await service.agentRefusal(record, agentReader, b.action);
+              if (refusal) return this.json(res, 403, { error: refusal });
+              const avatarRouted = !!agentReader.avatarId && record.route?.avatar === agentReader.avatarId;
+              return this.json(res, 200, await service.answer(task.id, elicitationId,
+                avatarRouted ? { avatarId: agentReader.avatarId! } : { auto: true, requestedBy: decidingPrincipal(authRecord) }, b.action, content));
+            }
+            // A person decides only from a live session of one of the people it asks.
+            const subject = requireInteractiveHuman(callerIdentity);
+            if (elicitationMatch[3]) return this.json(res, 200, await service.dismiss(task.id, elicitationId, subject.userId));
+            return this.json(res, 200, await service.answer(task.id, elicitationId, subject.userId, b.action, content, { always: b.always === true }));
           } catch (error) {
             const status = (error as { status?: number }).status;
             if (status) return this.json(res, status, { error: (error as Error).message });
@@ -8711,7 +8728,9 @@ export class Gateway {
               const waitingOn = canManage || !CONNECTION_CARD.includes(c.status) || (!c.ownerId && !c.ownerProjectId) ? undefined
                 : c.ownerProjectId ? await api.holdersText(org, [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: c.ownerProjectId }])
                 : (await store.userDisplayName(c.ownerId!)) ?? undefined;
-              return { ...c, canManage, ...(waitingOn ? { waitingOn } : {}) };
+              // Who answers its app's questions (wiki features/mcp-elicitation § Answer policy): an account's own setting.
+              const answers = c.mcp && !c.grantedConnectionId && !c.instant && (c.ownerId || c.ownerProjectId) ? (await elicitationPolicy(store, c.id)).policy : undefined;
+              return { ...c, canManage, ...(waitingOn ? { waitingOn } : {}), ...(answers ? { elicitationPolicy: answers } : {}) };
             }));
             // A person answering a task request may reuse their own connected account.
             if (!callerTaskId && ownerId && taskId) for (const c of listed as Array<typeof listed[number] & { reusable?: unknown }>)
@@ -8799,10 +8818,35 @@ export class Gateway {
             return this.json(res, 200, await service.readResource(org, resource[1]!, callerTaskId, projectId, String(b.uri ?? ''),
               { role: authRecord.role ?? 'do', signal: gone.signal, asked: (card) => routeRequest(callerTaskId, card) }));
           }
-          const match = p.match(/^\/api\/connections\/([^/]+)\/(refresh|access|disconnect|dismiss|callback|tools|execute)$/);
+          const match = p.match(/^\/api\/connections\/([^/]+)\/(refresh|access|disconnect|dismiss|callback|tools|execute|elicitation-policy)$/);
           if (match) {
             const id = match[1]!; const action = match[2]!;
             const c = (await service.get(org, id));
+            if (action === 'elicitation-policy') {
+              // Who answers the app's questions for this account (wiki features/mcp-elicitation § Answer policy).
+              if (c.grantedConnectionId || c.instant || !(c.ownerId || c.ownerProjectId) || !c.mcp)
+                return this.json(res, 400, { error: c.grantedConnectionId ? 'Set the answer policy on the account itself, not on a task’s use of it.'
+                  : 'Only an app account connected through its MCP server asks questions, and so has an answer policy.' });
+              const current = await elicitationPolicy(store, c.id);
+              const view = (record: typeof current) => ({ connectionId: c.id, ...record, label: ELICITATION_POLICY_LABELS[record.policy] });
+              if (method === 'GET') return this.json(res, 200, view(current));
+              if (method !== 'PUT') return this.json(res, 405, { error: 'GET or PUT /api/connections/:id/elicitation-policy {policy: ask|avatar|auto}' });
+              const policy: unknown = b.policy;
+              if (!isElicitationPolicy(policy)) return this.json(res, 400, { error: 'policy must be ask, avatar or auto' });
+              // The account's owner sets it; a project's account, its maintainers (people and agents alike).
+              const manages = c.ownerProjectId ? await maintains(c.ownerProjectId) : !callerTaskId && !!ownerId && c.ownerId === ownerId;
+              if (!manages) {
+                const holders = c.ownerProjectId ? await api.holdersText(org, [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: c.ownerProjectId }]) : undefined;
+                const who = c.ownerProjectId ? `this project’s maintainers${holders ? ` (${holders})` : ''}` : (await store.userDisplayName(c.ownerId!)) ?? 'the account’s owner';
+                return this.json(res, 403, { error: `Only ${who} can choose who answers ${c.label}'s requests.` });
+              }
+              // Loosening it is a person's choice: an agent may make an account more careful, never less.
+              if (loosens(current.policy, policy) && (callerTaskId || authRecord.kind !== 'human'))
+                return this.json(res, 403, { error: `Only a person can make ${c.label} ask less (from "${ELICITATION_POLICY_LABELS[current.policy]}" to "${ELICITATION_POLICY_LABELS[policy]}"); an agent may only make it ask more.` });
+              if (loosens(current.policy, policy)) requireInteractiveHuman(callerIdentity);
+              const by = callerTaskId ? decidingPrincipal(authRecord) : `user:${ownerId}`;
+              return this.json(res, 200, view(await setElicitationPolicy(store, { connectionId: c.id, organizationId: org, policy: policy, by, from: current.policy })));
+            }
             if (action === 'tools' || action === 'execute') {
               if (!callerTaskId || !projectId) return this.json(res, 403, { error: 'A task-agent token is required' });
               const trace = (await installationTiming(this.deps.store, { taskId: callerTaskId, role: authRecord.role,
@@ -8818,7 +8862,10 @@ export class Gateway {
                 const gone = new AbortController();
                 res.once('close', () => { if (!res.writableFinished) gone.abort(); });
                 return this.json(res, 200, await withTiming(trace, () => trace.measure('service.execution', () => service.execute(org, id, callerTaskId, projectId, String(b.tool ?? ''), b.arguments,
-                  { role: authRecord.role ?? 'do', signal: gone.signal, asked: (card) => routeRequest(callerTaskId, card) }), undefined, undefined, toolFailed)));
+                  { role: authRecord.role ?? 'do', signal: gone.signal, asked: (card) => routeRequest(callerTaskId, card),
+                    // An account whose answer policy lets the project's Avatār decide its app's questions (wiki features/mcp-elicitation).
+                    ...(typeof api.elicitationAvatar === 'function' ? { elicitationAvatar: (account: ServiceConnection) => api.elicitationAvatar(token, callerTaskId, account) } : {}) }),
+                  undefined, undefined, toolFailed)));
               }
             } else if (c.ownerProjectId) {
               // The project's account is its maintainers', people and agents alike.

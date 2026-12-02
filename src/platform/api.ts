@@ -100,6 +100,8 @@ import { AuthorizationRequests, type AuthorizationRequest } from './authorizatio
 import { RESOLVE_AGENT_ENABLED } from '../config/features.js';
 import { confirmLayersOf } from '../domain/confirm.js';
 import { untrustedBlock } from '../domain/untrusted.js';
+import type { McpElicitation } from './mcp-elicitations.js';
+import { elicitationFields } from '../mcp/elicitation.js';
 import { baseTaskAuthority, endedTaskGrants, previousTaskGrants, taskAuthorityNow, taskGrants, tokenScopeOf } from './task-authority.js';
 import { DELEGATED_PROFILE, delegatedFromParent } from './delegation.js';
 import { authorizationAsk, permissionAsk, taskAgent, type PermissionAsk } from '../domain/permission-ask.js';
@@ -4517,9 +4519,11 @@ export class KarmaxApi {
         // The person whose connection it is; a project's or a Tools connection's: who keeps it (wiki features/mcp-elicitation).
         const r = raw.request;
         const deciders = r.deciders;
-        const may = 'userId' in deciders ? !!userId && deciders.userId === userId
-          : await check(deciders.capability, deciders.projectId ? { projectId: deciders.projectId } : { organizationId });
-        const waitingOn = may ? undefined : 'userId' in deciders ? (await this.deps.store.userDisplayName(deciders.userId)) ?? undefined
+        // A "You" item is a person's ask: no agent decides it here, whatever it holds (an Avatār a card is
+        // routed to answers the card itself: wiki features/mcp-elicitation § Who answers).
+        const may = !!userId && ('userId' in deciders ? deciders.userId === userId
+          : await check(deciders.capability, deciders.projectId ? { projectId: deciders.projectId } : { organizationId }));
+        const waitingOn = may ? undefined : 'userId' in deciders ? (await this.deps.store.userDisplayName(deciders.userId)) ?? 'the account’s owner'
           : await this.holdersText(organizationId, [{ capabilities: [deciders.capability], ...(deciders.projectId ? { projectId: deciders.projectId } : {}) }]);
         return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}),
           ...(may ? { dismissRoute: { method: 'POST', path: `/api/tasks/${encodeURIComponent(r.taskId)}/elicitations/${encodeURIComponent(r.id)}/dismiss` } } : {}) };
@@ -6360,18 +6364,63 @@ When ready, call signal_task for task id ${task.id} with signal "followUp" and t
   /** Call an Avatar in: a task whose agent forks it (and so acts with its
    * authority) to do `prompt`. A failure is recorded on `failure.taskId`. */
   private async callAvatar(token: string, avatar: Avatar, role: AvatarRole, title: string, prompt: string,
-    failure: { taskId: string; type: string; payload: Record<string, unknown> }): Promise<void> {
+    failure: { taskId: string; type: string; payload: Record<string, unknown> }): Promise<boolean> {
     try {
       await this.createTask(token, {
         projectId: avatar.projectId, workflow: 'just-do', title, prompt,
         params: { 'agent:do': { ...avatar.runtime, resumeFrom: { taskId: avatar.id, role: MAIN_AGENT } } },
       }, undefined, { avatarRole: role });
+      return true;
     } catch (error) {
       const failed = { taskId: failure.taskId, type: failure.type, ts: Date.now(),
         payload: { ...failure.payload, error: error instanceof Error ? error.message : String(error) } };
       const seq = (await this.deps.store.appendEvent(failed));
       this.deps.bus?.emit({ ...failed, seq });
+      return false;
     }
+  }
+
+  /**
+   * The project's Avatār for an app's question (MCP elicitation) whose
+   * account lets it decide (wiki features/mcp-elicitation § Answer policy):
+   * the judge that approves requests, callable by the asking task's creator,
+   * and — for a project's account — holding its maintainers' authority. A
+   * person's account is theirs to delegate: their policy says so. `call`
+   * starts a fork of it that reads the card and answers it through
+   * POST /api/tasks/:id/elicitations/:id, as the Avatār.
+   */
+  elicitationAvatar(token: string, taskId: string, account: Pick<ServiceConnection, 'ownerId' | 'ownerProjectId' | 'label'>):
+    { judge(): Promise<string | undefined>; call(record: McpElicitation): Promise<boolean> } {
+    let chosen: Avatar | undefined;
+    return {
+      judge: async () => {
+        const task = await this.deps.store.getTask(taskId);
+        if (!task) return undefined;
+        const judge = await approvingJudge(this.deps.store, task.projectId);
+        const avatar = judge ? await this.deps.store.getAvatar(judge.id) : undefined;
+        if (!avatar || !(await avatarEnabled(this.deps.store, avatar)) || !avatarAllows(avatar, 'decide')) return undefined;
+        const creator = await this.deps.store.taskCreatorUserId(task.id);
+        if (!creator || !(await avatarCallableBy(this.deps.store, avatar, creator))) return undefined;
+        if (account.ownerProjectId) {
+          const held = await avatarAuthorizationCapabilities(this.deps.store, this.deps.authorization, avatar, task.projectId);
+          if (!ownerAuthority(held, 'manage', account.ownerProjectId, task.projectId)) return undefined;
+        }
+        chosen = avatar;
+        return avatar.id;
+      },
+      call: async (record) => {
+        const task = await this.deps.store.getTask(taskId);
+        if (!chosen || !task || record.request.mode !== 'form') return false;
+        const owner = account.ownerProjectId ? 'this project' : (await this.deps.store.userDisplayName(account.ownerId ?? '')) ?? 'its owner';
+        const route = `/api/tasks/${encodeURIComponent(task.id)}/elicitations/${encodeURIComponent(record.id)}`;
+        return this.callAvatar(token, chosen, 'decide', `${chosen.name}: decide ${record.source.label}'s question`,
+          `Task #${task.num ?? task.id} (${JSON.stringify(task.title)}) called ${record.tool ?? 'a tool'} on ${record.source.label} (${record.source.server}), an app account of ${owner}, and the app asks for a confirmation before it acts. The account lets you decide its questions for ${owner}.
+${untrustedBlock(`question from ${record.source.label}`, record.request.message)}
+Its form (fill these fields to accept): ${JSON.stringify(elicitationFields(record.request.requestedSchema))}
+Read the task (get_task, get_conversation; GET ${route.replace(/\/[^/]+$/, '')} shows the card) and judge whether this call serves the task and is what ${owner} would want. Then answer exactly once with platform_request POST ${route} and body {"action":"accept","content":{…the form's values…}} (prefer the narrowest choice, such as allowing once), {"action":"decline"}, or {"action":"defer"} to leave it to ${owner} when only a person should decide. Then briefly report the decision.`,
+          { taskId: task.id, type: 'avatar.elicitation-dispatch-failed', payload: { requestId: record.id, avatarId: chosen.id } });
+      },
+    };
   }
 
   /** A vault request goes to the project's Avatār (src/platform/judge.ts), when
