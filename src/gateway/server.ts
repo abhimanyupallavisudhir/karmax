@@ -6533,7 +6533,10 @@ export class Gateway {
         if (!service) return this.json(res, 503, { error: 'Credential vault unavailable' });
         const task = await store.getTask(elicitationMatch[1]!);
         if (!task || !(await this.deps.tokens.check(token, 'task:read', { projectId: task.projectId })).ok) return this.json(res, 404, { error: 'Task not found' });
-        const reader = callerIdentity.humanSubject?.userId;
+        // Only a person's own live session may answer (below), so only theirs is told it may: an
+        // agent acting for the decider reads mayDecide false and whom the card waits on.
+        const reader = callerIdentity.actor.kind === 'interactive-human' && callerIdentity.humanSubject?.presence === 'interactive'
+          ? callerIdentity.humanSubject.userId : null;
         if (!elicitationMatch[2] && method === 'GET')
           return this.json(res, 200, await Promise.all((await service.records(task.id)).map((record) => service.view(record, reader))));
         if (elicitationMatch[2] && method === 'POST') {

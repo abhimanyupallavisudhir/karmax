@@ -244,10 +244,15 @@ export class McpElicitations {
     return record;
   }
 
-  /** The card as `reader` sees it: never an answer's values. */
-  async view(record: McpElicitation, readerUserId?: string): Promise<McpElicitationView> {
+  /**
+   * The card as `reader` sees it: never an answer's values. `reader` is the
+   * person reading from their own live session; `null` is any other reader (an
+   * agent, also one acting for a decider), who may never answer it (SPEC §8);
+   * undefined leaves `mayDecide` out.
+   */
+  async view(record: McpElicitation, readerUserId?: string | null): Promise<McpElicitationView> {
     const open = record.status === 'open';
-    const may = open && readerUserId ? await this.mayDecide(readerUserId, record) : undefined;
+    const may = !open || readerUserId === undefined ? undefined : readerUserId === null ? false : await this.mayDecide(readerUserId, record);
     return {
       id: record.id, taskId: record.taskId, status: record.status, createdAt: record.createdAt, source: record.source,
       ...(record.tool ? { tool: record.tool } : {}), mode: record.request.mode, message: record.request.message,
