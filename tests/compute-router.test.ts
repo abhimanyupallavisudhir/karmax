@@ -18,6 +18,7 @@ import { ProviderCapacityFull, ProviderOutage } from '../src/agent/limits.js';
 import { ANY_PROVIDER, assertInFlightComputerEdit, normalizeComputer } from '../src/domain/computer.js';
 import { BASIC_INTERNET_CANNOT_REACH, DISK_CANNOT_HOLD_DATA, listPriceMicrosPerHour, providerFeatures, providerRegion } from '../src/domain/computer-limits.js';
 import { isComputerChoiceEscalation } from '../src/domain/escalation.js';
+import { flyComputeDollarsPerSecond, flyGuest, flyVolumeDollarsPerSecond } from '../src/domain/fly-machines.js';
 import { LocalObjectStore } from '../src/store/objects.js';
 import { StorageLocationService } from '../src/store/storage-locations.js';
 import { taskProvider } from '../src/world/task-provider.js';
@@ -127,6 +128,23 @@ describe('the rule', () => {
     // Two of the organization's own: the cheaper first.
     expect(rankComputeOptions({}, [option('e2b', 'own'), option('hetzner', 'own')]).candidates.map((candidate) => candidate.provider))
       .toEqual(['hetzner', 'e2b']);
+  });
+
+  it('ranks Fly.io at the performance machine it really runs, not at shared CPUs', () => {
+    // Task #1164: the ranking line priced Fly at shared CPUs ($0.0037 per vCPU-hour)
+    // while every Fly machine runs on performance CPUs ($0.053 in fra), so "Any"
+    // sent 8- and 16-CPU machines to Fly over Google Cloud and AWS: $460.96 in November.
+    for (const shape of [{}, { cpu: 2, memoryMb: 4096 }, { cpu: 3, memoryMb: 4096, diskGb: 50 }, { cpu: 8, memoryMb: 16_384, diskGb: 500 },
+      { cpu: 16, memoryMb: 32_768, diskGb: 136 }]) {
+      const asked = { cpu: 2, memoryMb: 2048, diskGb: 20, ...shape };
+      const hourly = (flyComputeDollarsPerSecond(flyGuest(asked), 'fra') + flyVolumeDollarsPerSecond(asked.diskGb) * 30 / 30.4167) * 3600;
+      expect(listPriceMicrosPerHour('fly', shape)! / 1e6).toBeCloseTo(hourly, 4);
+    }
+    const managed = [option('fly', 'managed', { region: 'eu' }), option('gcp', 'managed'), option('aws', 'managed')];
+    for (const size of [{}, { cpu: 8, memoryMb: 16_384, diskGb: 500 }, { cpu: 16, memoryMb: 32_768, diskGb: 136 }])
+      expect(rankComputeOptions(size, managed).candidates.map((candidate) => candidate.provider)).toEqual(['gcp', 'aws', 'fly']);
+    // Too big for any Fly machine (the limits reject it): priced, never a throw.
+    expect(() => listPriceMicrosPerHour('fly', { cpu: 32, memoryMb: 65_536 })).not.toThrow();
   });
 
   it('tries a recently full or failing account last, and a restored world where it was first', () => {
