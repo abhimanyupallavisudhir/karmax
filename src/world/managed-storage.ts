@@ -1,4 +1,6 @@
 import type { Store } from '../store/db.js';
+import { holdKey, previewDataRetention, type DataRetentionPreview, type FinishedHold } from '../store/data-retention.js';
+import { resourceRevisionRow } from '../store/db.js';
 import type { ObjectStore } from '../store/objects.js';
 import type { StorageReconciliation } from '../store/object-reconciliation.js';
 import type { ProjectResourceService } from './resources.js';
@@ -17,12 +19,35 @@ export const STORAGE_POLICY = Object.freeze({
   /** A park's capture of a task's private data copy that nothing references
    * any more is deleted once it is this old (in-flight parks are younger). */
   unreferencedCheckpointRevisionMs: DAY,
+  /** A finished task with nothing left to restore releases its data holds
+   * (leases, park baselines, delivery records) this long after it ended, once
+   * its own end-of-task work is surely over. */
+  finishedTaskHoldMs: DAY,
   /** An organization over its quota is read-only for new data; after this its
    * managed data is deleted, older versions first, until it fits. */
   overQuotaDeletionMs: 365 * DAY,
   /** Notices before deletion, besides the one when it first goes over. */
   noticeLeadMs: Object.freeze({ '30d': 30 * DAY, '7d': 7 * DAY }),
 });
+
+/** Finished tasks' holds that existed when releasing them first ran: only an
+ * approved run releases these (wiki features/managed-storage). */
+export const EARLIER_HOLDS_KEY = 'storage-retention:earlier-finished-holds';
+interface EarlierHolds { at: number; holds: string[] }
+
+export interface ApprovedReleaseResult {
+  /** Approved holds still there to release, and how many were released. */
+  holds: number;
+  released: number;
+  /** Versions the release would also free that were not approved: the run was refused. */
+  unapproved: string[];
+  refused: boolean;
+  deleted: string[];
+  /** Approved but not deleted: protected again, or already gone. */
+  skipped: string[];
+  /** The deleted versions' logical size: at most what is freed. */
+  deletedBytes: number;
+}
 
 /** `resolved`: back within the quota; withdraw the notice (no email). */
 export type StorageNoticeStage = 'over' | '30d' | '7d' | 'deleted' | 'resolved';
@@ -81,10 +106,11 @@ export class ManagedStorageService {
     reconciler?: { run(now?: number): Promise<unknown>; report(): Promise<StorageReconciliation | undefined> };
   }) {}
 
-  async run(now = Date.now()): Promise<{ expiredCheckpoints: number; deletedRevisions: number; expiredVersions: number; notices: number }> {
+  async run(now = Date.now()): Promise<{ expiredCheckpoints: number; releasedHolds: number; deletedRevisions: number; expiredVersions: number; notices: number }> {
     const { store } = this.deps;
     const expiredCheckpoints = (await store.expireFinishedWorldCheckpoints(now - STORAGE_POLICY.finishedTaskCheckpointMs));
     if (expiredCheckpoints) await this.deps.checkpoints?.collectGarbage();
+    const releasedHolds = (await this.releaseFinishedHolds(now));
     let deletedRevisions = 0;
     for (const revision of (await store.unreferencedCheckpointRevisions(now - STORAGE_POLICY.unreferencedCheckpointRevisionMs)))
       if ((await this.deps.resources.deleteRevision(revision.id))) deletedRevisions++;
@@ -106,7 +132,93 @@ export class ManagedStorageService {
     for (const organization of (await store.listOrganizations()))
       await recordStorageDay(store, organization.id, now)
         .catch((error) => console.warn(`[storage] could not record ${organization.id}'s storage for today: ${error instanceof Error ? error.message : String(error)}`));
-    return { expiredCheckpoints, deletedRevisions, expiredVersions, notices };
+    return { expiredCheckpoints, releasedHolds, deletedRevisions, expiredVersions, notices };
+  }
+
+  /**
+   * End the holds of finished tasks that nothing can need any more. Holds
+   * that already existed when this rule first ran are left alone (the
+   * retention would otherwise delete what they kept with no one having seen
+   * it): they are recorded once, in kv {@link EARLIER_HOLDS_KEY}, and only an
+   * approved run ({@link releaseApproved}) releases them.
+   */
+  async releaseFinishedHolds(now = Date.now()): Promise<number> {
+    const { store } = this.deps;
+    const endedBefore = now - STORAGE_POLICY.finishedTaskHoldMs;
+    const holds = (await store.finishedTaskHolds(endedBefore));
+    const earlier = (await this.earlierHolds());
+    if (!earlier) {
+      (await store.kvSet(EARLIER_HOLDS_KEY, JSON.stringify({ at: now, holds: holds.map(holdKey) } satisfies EarlierHolds)));
+      return 0;
+    }
+    const held = new Set(earlier.holds);
+    return (await store.releaseFinishedHolds(holds.filter((hold) => !held.has(holdKey(hold))), endedBefore, 'system:storage-retention')).length;
+  }
+
+  /** What releasing the earlier holds would let the retention delete: every
+   * item with its size and the tasks whose holds keep it. Reads only. */
+  async previewEarlierHolds(now = Date.now(), keep: string[] = []): Promise<DataRetentionPreview & { recordedAt?: number }> {
+    const earlier = (await this.earlierHolds());
+    // Before the first run, every finished hold is an earlier one.
+    const held = earlier ? new Set(earlier.holds) : undefined;
+    return { ...(await this.preview(now, (hold) => !held || held.has(holdKey(hold)), keep)), ...(earlier ? { recordedAt: earlier.at } : {}) };
+  }
+
+  /**
+   * The owner's approved run: release exactly the `holds` approved (keys from
+   * {@link holdKey}) and delete exactly the approved `revisions`, a few at a
+   * time. Refused, changing nothing, if releasing those holds would now let
+   * the retention delete anything not approved. Each version is rechecked
+   * immediately before it is deleted: still selected by the retention's own
+   * rules, and nothing referencing it (under its attachment's lock, by
+   * `deleteRevision`). `dryRun` only checks. Deleted data is gone from tavya
+   * at once; its bytes leave the bucket at the next prune plus the delayed delete.
+   */
+  async releaseApproved(approved: { holds: string[]; revisions: string[] }, options: { now?: number; batch?: number; dryRun?: boolean } = {})
+    : Promise<ApprovedReleaseResult> {
+    const { store } = this.deps;
+    const now = options.now ?? Date.now();
+    const batch = Math.max(1, Math.min(options.batch ?? 10, 100));
+    const holdKeys = new Set(approved.holds), revisions = new Set(approved.revisions);
+    const preview = (await this.preview(now, (hold) => holdKeys.has(holdKey(hold))));
+    const unapproved = preview.items.filter((item) => !revisions.has(item.revisionId)).map((item) => item.revisionId);
+    const base = { holds: preview.holds.length, unapproved, released: 0, deleted: [] as string[], skipped: [] as string[], deletedBytes: 0 };
+    if (unapproved.length || options.dryRun) return { ...base, refused: unapproved.length > 0 };
+    const endedBefore = now - STORAGE_POLICY.finishedTaskHoldMs;
+    const released = (await store.releaseFinishedHolds(preview.holds, endedBefore, 'system:storage-retention:approved'));
+    const earlier = (await this.earlierHolds());
+    if (earlier) {
+      const gone = new Set(released.map(holdKey));
+      (await store.kvSet(EARLIER_HOLDS_KEY, JSON.stringify({ ...earlier, holds: earlier.holds.filter((key) => !gone.has(key)) })));
+    }
+    // Captures first, as a run does: a version can be a kept capture's fork point until then.
+    const order = [...preview.items].sort((a, b) => Number(a.kind === 'version') - Number(b.kind === 'version') || a.createdAt - b.createdAt);
+    const result = { ...base, released: released.length, refused: false };
+    for (let i = 0; i < order.length; i += batch) {
+      for (const item of order.slice(i, i + batch)) {
+        const selected = item.kind === 'capture'
+          ? (await store.unreferencedCheckpointRevisions(now - STORAGE_POLICY.unreferencedCheckpointRevisionMs, Infinity))
+          : store.hosted ? (await store.expiredResourceVersions(now - STORAGE_POLICY.olderVersionMs, Infinity)) : [];
+        const deleted = selected.some((revision) => revision.id === item.revisionId)
+          ? (await this.deps.resources.deleteRevision(item.revisionId)) : undefined;
+        if (deleted) { result.deleted.push(item.revisionId); result.deletedBytes += item.bytes; }
+        else result.skipped.push(item.revisionId);
+      }
+    }
+    return result;
+  }
+
+  private async preview(now: number, release: (hold: FinishedHold) => boolean, keep: string[] = []): Promise<DataRetentionPreview> {
+    return previewDataRetention(async (sql) => (await this.deps.store.db.prepare(sql).all()) as Array<Record<string, unknown>>,
+      resourceRevisionRow, { now, endedBefore: now - STORAGE_POLICY.finishedTaskHoldMs, replacedBefore: now - STORAGE_POLICY.olderVersionMs,
+        capturesBefore: now - STORAGE_POLICY.unreferencedCheckpointRevisionMs }, { release, keep });
+  }
+
+  private async earlierHolds(): Promise<EarlierHolds | undefined> {
+    const value = (await this.deps.store.kvGet(EARLIER_HOLDS_KEY));
+    if (value === undefined) return undefined;
+    const parsed = JSON.parse(value) as EarlierHolds;
+    return { at: Number(parsed.at), holds: Array.isArray(parsed.holds) ? parsed.holds.map(String) : [] };
   }
 
   /** The over-quota policy for one organization: record when it went over,

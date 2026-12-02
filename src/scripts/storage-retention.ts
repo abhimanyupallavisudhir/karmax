@@ -3,33 +3,32 @@ import path from 'node:path';
 import { paths } from '../config/paths.js';
 import { hydrateEnvFile, hydrateSecretFiles } from '../config/deployment.js';
 import { openReferenceDatabase } from '../ops/object-store-migrate.js';
-import { previewDataRetention } from '../store/data-retention.js';
+import { holdKey, previewDataRetention } from '../store/data-retention.js';
+import { approvalList, retentionListMarkdown } from '../store/data-retention-report.js';
 import { resourceRevisionRow } from '../store/db.js';
-import { formatBytes } from '../store/object-reconciliation.js';
-import { STORAGE_POLICY } from '../world/managed-storage.js';
+import { EARLIER_HOLDS_KEY, STORAGE_POLICY } from '../world/managed-storage.js';
 
-// npm run storage-retention
-// deploy/karmax storage-retention runs it in a one-off app container. Reports
-// the data versions that long-finished tasks still hold, which the retention
-// would delete if their holds were released (store/data-retention.ts). It
-// opens the database read-only, needs no object-store key, and has no way to
-// delete anything. Wiki: features/managed-storage.
+// npm run storage-retention [-- --json] [--keep <version id>,…]
+// deploy/karmax storage-retention runs it in a one-off app container. Lists,
+// item by item, what releasing finished tasks' earlier data holds would let
+// the retention delete (store/data-retention.ts): the list the owner approves
+// before the approved run (POST /api/settings/storage-retention/earlier-holds).
+// It opens the database read-only, needs no object-store or vault key, and has
+// no way to delete anything. `--json` prints what that run takes; `--keep`
+// names versions to keep (production test fixtures): the holds keeping them stay. Wiki:
+// features/managed-storage.
+const option = (name: string) => { const at = process.argv.indexOf(name); return at < 0 ? undefined : process.argv[at + 1]; };
 hydrateEnvFile(process.env, (filename) => fs.readFileSync(filename, 'utf8'));
 hydrateSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'), ['KARMAX_DATABASE_URL']);
 const db = openReferenceDatabase(process.env.KARMAX_DATABASE_URL?.trim() || path.join(paths().state, 'karmax.db'));
 try {
   const now = Date.now();
-  const report = await previewDataRetention(db.query, resourceRevisionRow, { now, finishedBefore: now - STORAGE_POLICY.finishedTaskCheckpointMs,
-    replacedBefore: now - STORAGE_POLICY.olderVersionMs, capturesBefore: now - STORAGE_POLICY.unreferencedCheckpointRevisionMs });
-  const counts = ({ versions, captures }: { versions: number; captures: number }) => `${versions} older version(s), ${captures} task data copies`;
-  console.log('Dry run: nothing is deleted.');
-  console.log(`Retention as it runs would delete now: ${counts(report.today)}`);
-  console.log(`Held by ${report.stale.tasks} long-finished task(s) with nothing left to restore: ${report.stale.leases} lease(s), `
-    + `${report.stale.baselines} baseline(s), ${report.stale.deliveries} delivery record(s)`);
-  console.log(`Releasing those holds would let it delete: ${counts(report.released)}`);
-  const total = report.resources.reduce((sum, entry) => sum + entry.atMostBytes, 0);
-  console.log(`Roughly at most ${formatBytes(total)} freed (versions share data, so less is usual; a prune rewrites packs, so dates are approximate)`);
-  for (const entry of report.resources)
-    console.log(`  ${entry.organizationId} ${entry.projectId} ${entry.attachmentId}: ${counts(entry)}, `
-      + `at most ${formatBytes(entry.atMostBytes)} of ${formatBytes(entry.storedBytes)} stored`);
+  // The holds the retention recorded as earlier ones; before it first ran, every finished hold is.
+  const recorded = (await db.query(`SELECT v FROM kv WHERE k='${EARLIER_HOLDS_KEY}'`))[0]?.v;
+  const earlier = recorded === undefined ? undefined : new Set<string>(JSON.parse(String(recorded)).holds ?? []);
+  const report = await previewDataRetention(db.query, resourceRevisionRow, { now, endedBefore: now - STORAGE_POLICY.finishedTaskHoldMs,
+    replacedBefore: now - STORAGE_POLICY.olderVersionMs, capturesBefore: now - STORAGE_POLICY.unreferencedCheckpointRevisionMs },
+  { release: (hold) => !earlier || earlier.has(holdKey(hold)), keep: option('--keep')?.split(',').filter(Boolean) ?? [] });
+  console.log(process.argv.includes('--json') ? JSON.stringify(approvalList(report), null, 1) : retentionListMarkdown(report));
 } finally { await db.close(); }
+

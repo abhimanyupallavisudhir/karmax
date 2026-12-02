@@ -3651,6 +3651,27 @@ export class Gateway {
         const body = (await this.body(req).catch(() => ({}))) as { dryRun?: unknown } | undefined;
         return this.json(res, 200, { report: await reconciler.reconcile({ dryRun: body?.dryRun === true }) });
       }
+      // Finished tasks' data holds that existed before they were released
+      // automatically (wiki features/managed-storage): GET lists what releasing
+      // them would let the retention delete, item by item; POST is the
+      // approved run, releasing exactly the approved holds and deleting
+      // exactly the approved versions ({dryRun: true} only checks).
+      if (p === '/api/settings/storage-retention/earlier-holds') {
+        const managed = this.deps.managedStorage;
+        if (!managed) return this.json(res, 503, { error: 'managed storage is unavailable' });
+        if (method !== 'GET' && method !== 'POST') return this.json(res, 405, { error: 'method not allowed' });
+        if (!(await this.deps.tokens.check(token, method === 'GET' ? 'settings:read' : 'settings:write')).ok)
+          return this.json(res, 403, { error: `Only a ${(await this.siteName)} installation operator can release stored data` });
+        // ?keep=<version id>,…: versions to keep (a production test fixture): the holds keeping them stay.
+        if (method === 'GET') return this.json(res, 200, await managed.previewEarlierHolds(Date.now(),
+          (url.searchParams.get('keep') ?? '').split(',').map((id) => id.trim()).filter(Boolean)));
+        const body = (await this.body(req).catch(() => ({}))) as { holds?: unknown; revisions?: unknown; batch?: unknown; dryRun?: unknown } | undefined;
+        const strings = (value: unknown) => Array.isArray(value) && value.every((each) => typeof each === 'string') ? value as string[] : undefined;
+        const holds = strings(body?.holds), revisions = strings(body?.revisions);
+        if (!holds || !revisions) return this.json(res, 400, { error: 'send the approved list: {holds: [...], revisions: [...]}' });
+        return this.json(res, 200, await managed.releaseApproved({ holds, revisions },
+          { dryRun: body?.dryRun === true, ...(typeof body?.batch === 'number' ? { batch: body.batch } : {}) }));
+      }
       if (p === '/api/settings/paid-launch/paddle/provision' && method === 'POST') {
         if (!(await this.deps.tokens.check(token, 'settings:write')).ok)
           return this.json(res, 403, { error: 'installation administrator access is required' });
