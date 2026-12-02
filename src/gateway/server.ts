@@ -534,6 +534,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // A series' keys: a run of the series may correct them, so the API decides who may write.
   if (/^\/api\/tasks\/[^/]+\/keys$/.test(p)) return 'task:read';
   if (/^\/api\/projects\/[^/]+\/(?:task-store|automations)(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:create';
+  // The project's Avatār in Task defaults: the API checks project:settings:write where it changes a route.
+  if (/^\/api\/projects\/[^/]+\/avatar$/.test(p)) return read ? 'task:read' : 'task:edit';
   if (/^\/api\/projects\/[^/]+\/webhooks$/.test(p)) return read ? 'project:settings:read' : 'project:settings:write';
   if (/^\/api\/webhooks\/[^/]+(?:\/rotate)?$/.test(p)) return 'project:settings:write';
   if (/^\/api\/projects\/[^/]+\/search$/.test(p)) return 'task:read';
@@ -6551,6 +6553,10 @@ export class Gateway {
           return this.json(res, 201, await api.runStoreTask(token, storeMatch[1]!, storeMatch[2], overrides));
         }
       }
+      // The project's Avatār as Task defaults offer it (wiki features/avatars § Task defaults).
+      const avatarMatch = p.match(/^\/api\/projects\/([^/]+)\/avatar$/);
+      if (avatarMatch && method === 'GET') return this.json(res, 200, await api.projectAvatar(token, avatarMatch[1]!));
+      if (avatarMatch && method === 'PATCH') return this.json(res, 200, await api.setProjectAvatarDuties(token, avatarMatch[1]!, await this.body(req)));
       const todosMatch = p.match(/^\/api\/tasks\/([^/]+)\/todos(?:\/([^/]+))?(\/dismiss)?$/);
       if (todosMatch) {
         const taskId = todosMatch[1]!;

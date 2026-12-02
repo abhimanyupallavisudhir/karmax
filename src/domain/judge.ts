@@ -40,6 +40,29 @@ export const JUDGE_KEY = (projectId: string) => `judge:project:${projectId}`;
 export type JudgeScope = 'project' | 'organization';
 export const JUDGE_SCOPES: readonly JudgeScope[] = ['organization', 'project'];
 
+/** `GET /api/projects/:id/avatar`: the store Avatār a project's Task defaults
+ * offer as its Responder and Reviewer (KarmaxApi.projectAvatar). */
+export interface ProjectAvatarView {
+  projectId: string;
+  /** Where the Task store installs it from this project: the CEO project's is the whole organization's. */
+  scope: JudgeScope;
+  /** Whether the caller may change who answers and reviews here (project:settings:write). */
+  canChange: boolean;
+  /** The project's own (in the CEO project, the whole organization's). */
+  avatar?: {
+    taskId: string; num?: number; title: string; scope: JudgeScope;
+    /** It decides: until its authorization is approved, its duties set no route. */
+    active: boolean;
+    duties: JudgeDuties;
+    /** Whether each Task default is now the route it set. */
+    routes: { responder: boolean; confirm: boolean };
+    /** What switching each off puts back: the project's own route before, `null` for none (it inherits). */
+    restores: { responder?: unknown; confirm?: unknown };
+  };
+  /** The organization's, in another project: it approves requests here, and answers and reviews only in its CEO project. */
+  organization?: { taskId: string; num?: number; title: string; projectId: string };
+}
+
 /** `params.judge` as stored, or undefined when the task is no judge. `true`
  * is every duty; a duty left out is off. Throws on anything else. */
 export function normalizeJudge(raw: unknown): JudgeDuties | undefined {
