@@ -263,7 +263,8 @@ jobs:
   ios-release:
     name: ios release (TestFlight)
     needs: ios
-    if: github.event_name == 'workflow_dispatch' && inputs.release
+    # `ios` runs after the skipped `changes` job, which would skip this one too without the explicit result check.
+    if: ${{ !cancelled() && needs.ios.result == 'success' && github.event_name == 'workflow_dispatch' && inputs.release }}
     runs-on: macos-26
     timeout-minutes: 60
     defaults:
