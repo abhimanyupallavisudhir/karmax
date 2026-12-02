@@ -1,6 +1,6 @@
 import { BRAND } from './brand.js';
 import type { EventTrigger, TaskTrigger } from './triggers.js';
-import { ALL_DUTIES, JUDGE_AVATAR, JUDGE_TEMPLATE_ID, judgeAvatarPrompt } from './judge.js';
+import { ALL_DUTIES, JUDGE_AVATAR, JUDGE_TEMPLATE_ID, JUDGE_TITLE, judgeAvatarPrompt } from './judge.js';
 
 /**
  * The task store (wiki features/events-and-automations): ready-made tasks.
@@ -225,11 +225,12 @@ export const STORE_TASKS: readonly StoreTask[] = [
     // The project's Avatār (src/domain/judge.ts): saved, never run, it decides
     // for the project. In the organization's CEO project it is the
     // organization's: Super-administrator, organization scope (the API picks
-    // the level from the project).
+    // the level from the project; installing with `scope: 'organization'` puts
+    // it in the CEO project from any of the organization's projects).
     id: JUDGE_TEMPLATE_ID,
-    name: 'Avatār — decides for you',
-    summary: 'An Avatār with the project’s full authority approves requests, answers agents’ questions and reviews their work, so nobody waits for a person.',
-    task: { title: 'Project Avatār', prompt: judgeAvatarPrompt('project'), authorization: { level: 'maintainer' }, credentialGrants: ['use-credential:*'],
+    name: JUDGE_TITLE,
+    summary: 'An Avatār with the full authority of a project, or of the whole organization, approves agents’ requests, answers their questions and reviews their work, so nobody waits for a person.',
+    task: { title: JUDGE_TITLE, prompt: judgeAvatarPrompt('project'), authorization: { level: 'maintainer' }, credentialGrants: ['use-credential:*'],
       params: { avatar: JUDGE_AVATAR, judge: ALL_DUTIES } },
   },
 ];
