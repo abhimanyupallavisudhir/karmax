@@ -48,8 +48,9 @@ async function shoot(theme: 'light' | 'dark') {
       await ui.run(`quote.show(${JSON.stringify(hetzner(97_000))})`);
       await ui.page.waitForTimeout(100);
       await area.screenshot({ path: path.join(OUT, `changed-${theme}.png`), animations: 'allow' });
-      // Tapped: the details (desktop shows the same on hover).
-      // Tapped (or hovered on a computer): the details, as the console's toast shows them.
+      // Tapped (or hovered on a computer): the details, as the console's toast shows them,
+      // once the highlight has faded.
+      await ui.page.waitForTimeout(2600);
       await ui.run(`document.querySelector('#tf-page .tf-main').insertAdjacentHTML('beforeend',
         '<div class="toast" style="position:static;margin-top:12px;max-width:560px;opacity:1;transform:none"><span>' + esc(document.getElementById('tf-quote').title) + '</span></div>')`);
       await area.screenshot({ path: path.join(OUT, `details-${theme}.png`) });
