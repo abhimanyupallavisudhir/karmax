@@ -9182,7 +9182,7 @@ export class Store {
   async worldCheckpoints(worldId: string): Promise<WorldCheckpoint[]> {
     return ((await this.db.prepare(`SELECT manifest FROM world_checkpoints WHERE worldId=?
       AND NOT EXISTS (SELECT 1 FROM kv WHERE k = 'checkpoint-gc:' || world_checkpoints.id)
-      ORDER BY createdAt, id`).all(worldId)) as any[]).map((row) => JSON.parse(row.manifest));
+      ORDER BY createdAt, id`).all(worldId)) as Array<{ manifest: string }>).map((row) => JSON.parse(row.manifest) as WorldCheckpoint);
   }
 
   async latestWorldCheckpoint(worldId: string): Promise<WorldCheckpoint | undefined> {
