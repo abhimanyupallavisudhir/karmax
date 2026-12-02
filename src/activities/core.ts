@@ -2886,11 +2886,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             }
             if (profile) world.handle.meta = { ...world.handle.meta,
               gitProfile: profile.name, gitProfileScope: gitBinding.scope };
-            if (projectId) world.handle.meta = { ...world.handle.meta, projectId,
-              // What it checked out: a zero-repo world has no wiki checkout either,
-              // and a co-ordinator holding none follows its person's account (#1112).
-              repositoryIds: [...linkedRepositories.map((candidate) => candidate.repository.id),
-                ...(wikiCheckedOut && wikiRepository ? [wikiRepository.id] : [])] };
+            if (projectId) world.handle.meta = { ...world.handle.meta, projectId };
             if (acquired) world.handle.meta = { ...world.handle.meta, worldLeaseId: acquired.leaseId };
             // The machine this world was made as: the lifecycle sweep resizes it
             // when the task's Computer later asks for another (src/world/runners.ts).
@@ -3371,7 +3367,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       if (deps.tokens && deps.githubApp) {
         const stored = (await store.getTask(args.taskId));
         if (stored) (await followActiveGithubAccount({ store, tokens: deps.tokens, activeAccount: activeGithubAccountId },
-          stored, world.handle.meta as { repositoryIds?: unknown } | undefined).catch(async (error) => {
+          stored, world.handle).catch(async (error) => {
           const detail = error instanceof Error ? error.message : String(error);
           console.warn(`[karmax] ${args.taskId} could not follow its person's GitHub account:`, detail);
           await recordGithubAccountKept(store, stored, { reason: 'error', detail }).catch(() => undefined);
