@@ -85,6 +85,26 @@ describe('a permanent co-ordinator follows its person\'s Active GitHub account',
     expect((await followActiveGithubAccount(deps(), withPr.task, { repositoryIds: [] })).params._githubAccountId).toBe('tshangdas');
   });
 
+  it('says why it keeps another account than the Active one, once per reason', async () => {
+    const { task } = await coordinator();
+    const kept = async () => (await store.eventsOfTypes(task.id, ['github.account.kept'])).map((event) => event.payload);
+    (await followActiveGithubAccount(deps(), task, { repositoryIds: ['repo_karmax'] }));
+    (await followActiveGithubAccount(deps(), task, { repositoryIds: ['repo_karmax'] }));
+    expect(await kept()).toEqual([{ reason: 'repositories', account: 'tshangdas', active: 'abhimanyu' }]);
+    // Nothing to say once it is on the Active account, or there is none.
+    active = 'tshangdas';
+    (await followActiveGithubAccount(deps(), task, { repositoryIds: ['repo_karmax'] }));
+    expect(await kept()).toHaveLength(1);
+    // A new reason is said again; following leaves no such record.
+    active = 'abhimanyu';
+    const withPr = (await coordinator({}, { prs: [{ repo: 'karmax', slug: 'acme/karmax', number: 7, url: 'https://github.test/acme/karmax/pull/7',
+      state: 'open', merged: false, headSha: 'h' }] }));
+    (await followActiveGithubAccount(deps(), withPr.task, { repositoryIds: [] }));
+    expect((await store.eventsOfTypes(withPr.task.id, ['github.account.kept']))[0]?.payload).toMatchObject({ reason: 'pull-request' });
+    (await followActiveGithubAccount(deps(), task, { repositoryIds: [] }));
+    expect(await kept()).toHaveLength(1);
+  });
+
   it('never moves an ordinary task, nor one whose permission was withdrawn', async () => {
     const ordinary = (await coordinator({ coordinator: undefined }));
     expect((await followActiveGithubAccount(deps(), ordinary.task, { repositoryIds: [] })).params._githubAccountId).toBe('tshangdas');

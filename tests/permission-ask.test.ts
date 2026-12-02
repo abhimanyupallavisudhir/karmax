@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { capabilityPhrases, nameList, permissionAsk, taskAgent } from '../src/domain/permission-ask.js';
+import { authorizationAsk, capabilityPhrases, nameList, permissionAsk, taskAgent } from '../src/domain/permission-ask.js';
 import { CAPABILITIES, capabilityPhrase } from '../src/platform/capabilities.js';
 import { exactCapability } from '../src/platform/permission-requests.js';
 
@@ -74,5 +74,49 @@ describe('permissionAsk', () => {
       .toEqual(['', 'a', 'a and b', 'a, b and c', 'a, b, c and 1 more']);
     expect(taskAgent({ num: 1060 })).toBe('#1060\'s agent');
     expect(taskAgent({})).toBe('this task\'s agent');
+  });
+});
+
+// The one phrasing of an authorization request (a held task's, #1089).
+describe('authorizationAsk', () => {
+  const maintainer = { id: 'maintainer', name: 'Project maintainer' };
+  const held = { start: { by: '#1060\'s agent' }, task: '#1089', agent: '#1089\'s agent' };
+  it('says who asks to start which task, as what and where', () => {
+    const ask = authorizationAsk({ ...held, level: maintainer, scope: 'projects', projects: ['tavya', 'admin_docs'],
+      missingCapabilities: ['project:edit', 'use-credential:item:vault_1'] });
+    expect(ask.question).toBe('Let #1060\'s agent start #1089 as Maintainer in tavya and admin_docs?');
+    expect(ask.detail).toBe('Access: Project maintainer in tavya and admin_docs\nAdds: project:edit');
+  });
+
+  it('counts vault credentials without naming them, and says when access is wider than projects', () => {
+    expect(authorizationAsk({ ...held, level: { id: 'developer', name: 'Developer' }, scope: 'projects', projects: ['Site'], credentials: ['use-credential:item:a', 'use-credential:item:a'] }).question)
+      .toBe('Let #1060\'s agent start #1089 as Developer in Site with a vault credential?');
+    expect(authorizationAsk({ ...held, level: { id: 'administrator', name: 'Administrator' }, scope: 'organization', organization: 'Acme', credentials: ['use-credential:item:a', 'use-credential:item:b'] }).question)
+      .toBe('Let #1060\'s agent start #1089 as Administrator across Acme with 2 vault credentials?');
+    expect(authorizationAsk({ ...held, level: { id: 'god', name: 'God' }, scope: 'global' }).question)
+      .toBe('Let #1060\'s agent start #1089 as God?');
+  });
+
+  it('never understates credentials: all of them, or a tag or domain that may cover several', () => {
+    const ask = (...credentials: string[]) => authorizationAsk({ ...held, level: maintainer, scope: 'projects', projects: ['Site'], credentials });
+    expect(ask('use-credential:item:a', 'use-credential:*').question).toContain('in Site with every vault credential?');
+    for (const some of ['use-credential:tag:prod', 'use-credential:domain:stripe.com']) {
+      expect(ask(some).question).toContain('in Site with vault credentials?');
+      expect(ask(some).detail).toContain(`Vault credentials: ${some}`);
+    }
+    expect(ask('use-credential:item:a').detail).not.toContain('item:a');
+  });
+
+  it('cuts a long list of projects in the question, never in its tooltip', () => {
+    const ask = authorizationAsk({ ...held, level: maintainer, scope: 'projects', projects: ['a', 'b', 'c', 'd', 'e'] });
+    expect(ask.question).toContain('in a, b, c and 2 more?');
+    expect(ask.detail).toBe('Access: Project maintainer in a, b, c, d and e');
+  });
+
+  it('asks only for access when nothing starts, and names no one it does not know', () => {
+    expect(authorizationAsk({ task: '#12', agent: '#12\'s agent', level: maintainer, scope: 'projects', projects: ['Site'] }).question)
+      .toBe('Let #12\'s agent act as Maintainer in Site?');
+    expect(authorizationAsk({ ...held, start: {}, level: maintainer, scope: 'projects', projects: ['Site'] }).question)
+      .toBe('Start #1089 as Maintainer in Site?');
   });
 });

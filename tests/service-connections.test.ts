@@ -452,7 +452,7 @@ describe('native MCP connections', () => {
     expect((await service.tools(org, request.id, 'task_a', project, 'search mail')).map(t => t.slug)).toEqual(['search_emails']);
     expect(open).toHaveBeenLastCalledWith({ type: 'http', url: 'https://mail.example/mcp' }, { Authorization: 'Bearer access-secret' });
     expect(await service.execute(org, request.id, 'task_a', project, 'search_emails', { query: 'invoice' })).toEqual({ content: [{ type: 'text', text: 'Fixture mail' }] });
-    expect(callTool).toHaveBeenCalledWith({ name: 'search_emails', arguments: { query: 'invoice' } }, undefined, { timeout: 60_000 });
+    expect(callTool).toHaveBeenCalledWith({ name: 'search_emails', arguments: { query: 'invoice' } }, { timeout: 60_000 });
     await expect(service.execute(org, request.id, 'task_b', project, 'search_emails', {})).rejects.toThrow('not been shared');
     const views = JSON.stringify([await service.list(org, { ownerId: 'alice' }), await service.list(org, { taskId: 'task_a', projectId: project })]);
     for (const secret of ['access-secret', 'refresh-secret', state]) expect(views).not.toContain(secret);

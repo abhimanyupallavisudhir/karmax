@@ -62,11 +62,7 @@ export class WorldAccessService {
           releaseAccess();
           if (parkIfIdle && remote && (await this.store.activeWorldLeaseCount(openedHandle.id)) === 0
             && !(await this.worlds.hasActiveAccess(openedHandle.id))) {
-            if ((await this.store.worldState(openedHandle.id)) === 'parked') return;
-            await this.resources?.scrubSecrets(openedHandle).catch(() => undefined);
-            await this.worlds.park(openedHandle).catch(() => undefined);
-            if (await this.worlds.status(openedHandle).catch(() => 'ready') === 'parked')
-              (await this.store.setWorldState(((await this.store.currentWorld(openedHandle.id)) ?? openedHandle) as WorldHandle, 'parked'));
+            await this.parkIdle(openedHandle);
           }
         }),
       };
@@ -85,7 +81,15 @@ export class WorldAccessService {
     if (leaseId) (await this.runners?.release(leaseId, handle.kind));
     if (this.worlds.get(handle.kind).capabilities?.remote !== true || (await this.store.activeWorldLeaseCount(handle.id)) > 0
       || await this.worlds.hasActiveAccess(handle.id)) return;
+    await this.parkIdle(handle);
+  }
+
+  /** Park a world nothing uses any more. Unlike a wait's park, this takes no
+   * checkpoint: what someone changed of the data its Review lists is saved
+   * and measured first, or Review would go on showing it as it was. */
+  private async parkIdle(handle: WorldHandle): Promise<void> {
     if ((await this.store.worldState(handle.id)) === 'parked') return;
+    await this.resources?.saveReviewed(handle.id).catch(() => undefined);
     await this.resources?.scrubSecrets(handle).catch(() => undefined);
     await this.worlds.park(handle).catch(() => undefined);
     if (await this.worlds.status(handle).catch(() => 'ready') === 'parked')
