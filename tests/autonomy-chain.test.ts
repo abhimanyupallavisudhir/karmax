@@ -76,7 +76,7 @@ describe('autonomy without friction: CEO → A → B, B’s requests decided wit
       ...also,
       // A told its sub-task's last request came through it: it passes them all on, with its note.
       ...(passOnTo ? [{ match: 'asks people for permission to .* through you.* task_id: "([^"]+)"',
-        directives: `@tool escalate {"to":["${passOnTo}"],"note":"B takes the shop's orders: it needs these.","task_id":"$1"}` }] : []),
+        directives: `@tool escalate {"to":["${passOnTo}"],"note":"B takes the shop's orders: it needs these.","task_id":"{{1}}"}` }] : []),
       { match: '^Run the firm', directives: tool('create_task', { project_id: shop, title: 'Task A', prompt: 'Task A: build the shop.',
         authorization: { level: 'developer', scope: 'projects', projectIds: [shop] } }) },
       // A also makes B2 with more authority than it holds: B2 waits for that to be approved.
@@ -89,15 +89,15 @@ describe('autonomy without friction: CEO → A → B, B’s requests decided wit
       ].join('\n') },
       // A task asked to grant what it holds (askTaskToGrant), or an Avatār's fork asked to decide.
       { match: 'platform_request\\(POST, "(/api/permission-requests/[^"]+)", \\{"action": "approve"\\}\\)',
-        directives: '@tool platform_request {"method":"POST","path":"$1","body":{"action":"approve"}}' },
+        directives: '@tool platform_request {"method":"POST","path":"{{1}}","body":{"action":"approve"}}' },
       { match: 'POST (/api/permission-requests/\\S+) and body \\{"action":"approve"\\}',
-        directives: '@tool platform_request {"method":"POST","path":"$1","body":{"action":"approve"}}' },
+        directives: '@tool platform_request {"method":"POST","path":"{{1}}","body":{"action":"approve"}}' },
       { match: 'POST (/api/authorization-requests/\\S+) and body \\{"action":"approve"\\}',
-        directives: '@tool platform_request {"method":"POST","path":"$1","body":{"action":"approve"}}' },
+        directives: '@tool platform_request {"method":"POST","path":"{{1}}","body":{"action":"approve"}}' },
       { match: 'POST (/api/vault/requests/\\S+) and body \\{"action":"once"\\}',
-        directives: '@tool platform_request {"method":"POST","path":"$1","body":{"action":"task"}}' },
+        directives: '@tool platform_request {"method":"POST","path":"{{1}}","body":{"action":"task"}}' },
       { match: 'POST (/api/connections/connect\\?projectId=\\S+) with body (\\{.*?\\})\\. If',
-        directives: '@tool platform_request {"method":"POST","path":"$1","body":$2}' },
+        directives: '@tool platform_request {"method":"POST","path":"{{1}}","body":{{2}}}' },
       // A decision reaching B: it reads what it may do now.
       { match: 'permission decision', directives: '@tool my_authorization {}' },
     ]));
