@@ -229,6 +229,73 @@ describe('the Avatār from the Task store', () => {
 });
 
 /**
+ * Task defaults offer the Avatār as the Responder and the Reviewer in one
+ * click (wiki features/avatars § Task defaults): `GET|PATCH
+ * /api/projects/:id/avatar` reads which one a project would use and switches
+ * its duties — the same edit as its form's switches, so off restores exactly.
+ */
+describe('the Avatār in Task defaults', () => {
+  it('says which Avatār a project would use, and where the store would install one', async () => {
+    const f = await fixture();
+    expect(await f.api.projectAvatar(f.owner, f.project.id)).toEqual({ projectId: f.project.id, scope: 'project', canChange: true });
+    expect((await f.api.projectAvatar(await f.tokenFor('dev'), f.project.id)).canChange).toBe(false);
+    const { project: ceo } = await f.store.ensureOrganizationCoordinatorProject('org_personal');
+    expect(await f.api.projectAvatar(f.owner, ceo.id)).toMatchObject({ scope: 'organization' });
+    const organization = await f.api.runStoreTask(f.owner, ceo.id, JUDGE_TEMPLATE_ID, { params: { judge: { approves: true, answers: false, reviews: false } } });
+    // The organization's answers and reviews in its CEO project only: another project is told it is there, not given it.
+    expect(await f.api.projectAvatar(f.owner, f.project.id)).toEqual({ projectId: f.project.id, scope: 'project', canChange: true,
+      organization: { taskId: organization.id, num: organization.num, title: JUDGE_TITLE, projectId: ceo.id } });
+    expect(await f.api.projectAvatar(f.owner, ceo.id)).toMatchObject({ scope: 'organization',
+      avatar: { taskId: organization.id, scope: 'organization', active: true, duties: { approves: true, answers: false, reviews: false },
+        routes: { responder: false, confirm: false }, restores: {} } });
+  });
+
+  it('choosing it as Responder or Reviewer switches that duty on; switching back restores the route exactly', async () => {
+    const f = await fixture();
+    const before = { responder: { kind: 'human', audience: ['@maintainers'] } };
+    await f.store.setSettings(f.project.id, '__common__', before);
+    const avatar = await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID, { params: { judge: { approves: true, answers: false, reviews: false } } });
+    expect((await common(f)).responder).toEqual(before.responder);
+
+    const on = await f.api.setProjectAvatarDuties(f.owner, f.project.id, { answers: true });
+    expect(on.avatar).toMatchObject({ duties: { approves: true, answers: true, reviews: false }, routes: { responder: true, confirm: false },
+      restores: { responder: before.responder } });
+    expect((await common(f)).responder).toMatchObject(fork(avatar.id));
+    // The same switch as its form's.
+    expect((await f.store.getTask(avatar.id))!.params.judge).toEqual({ approves: true, answers: true, reviews: false });
+
+    const reviews = await f.api.setProjectAvatarDuties(f.owner, f.project.id, { reviews: true });
+    expect(reviews.avatar).toMatchObject({ routes: { responder: true, confirm: true }, restores: { responder: before.responder, confirm: null } });
+    await f.api.setProjectAvatarDuties(f.owner, f.project.id, { answers: false, reviews: false });
+    expect(await common(f)).toEqual(before);
+  });
+
+  it('chosen again after someone changed the route, it is the route again, and theirs is what switching off restores', async () => {
+    const f = await fixture();
+    const avatar = await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID);
+    const theirs = { kind: 'human', audience: ['user:lead'] };
+    await f.store.setSettings(f.project.id, '__common__', { ...(await common(f)), responder: theirs });
+    expect((await f.api.projectAvatar(f.owner, f.project.id)).avatar).toMatchObject({ duties: { answers: true }, routes: { responder: false } });
+    const again = await f.api.setProjectAvatarDuties(f.owner, f.project.id, { answers: true });
+    expect(again.avatar).toMatchObject({ routes: { responder: true }, restores: { responder: theirs } });
+    expect((await common(f)).responder).toMatchObject(fork(avatar.id));
+    await f.api.setProjectAvatarDuties(f.owner, f.project.id, { answers: false });
+    expect((await common(f)).responder).toEqual(theirs);
+  });
+
+  it('needs what changing the routes needs, and an Avatār to switch', async () => {
+    const f = await fixture();
+    await expect(f.api.setProjectAvatarDuties(f.owner, f.project.id, { answers: true })).rejects.toThrow(/no Avatār/);
+    await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID);
+    await expect(f.api.setProjectAvatarDuties(f.owner, f.project.id, { answers: 'yes' })).rejects.toThrow(/true or false/);
+    await expect(f.api.setProjectAvatarDuties(f.owner, f.project.id, { decides: true })).rejects.toThrow(/unknown decides/);
+    // A developer may neither edit it nor change the routes.
+    await expect(f.api.setProjectAvatarDuties(await f.tokenFor('dev'), f.project.id, { answers: false })).rejects.toThrow();
+    expect((await common(f)).responder).toMatchObject({ kind: 'agent' });
+  });
+});
+
+/**
  * Each "Does" switch does exactly its job, and only it: its route forks the
  * Avatār, the fork acts with the Avatār's authority, and nothing else may fork
  * it. Requests here (the decision is an API call); answering and reviewing in
