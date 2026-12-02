@@ -266,7 +266,8 @@ export interface GithubProjectWebhookEvent {
     headSha: string;
     branch: string;
     url: string;
-    source: 'workflow_run' | 'check_run' | 'deployment_monitor';
+    /** `landing`: pull requests wait on a failure they share (shared-ci-failures.ts). */
+    source: 'workflow_run' | 'check_run' | 'deployment_monitor' | 'landing';
     originatingTaskId?: string;
     incidentKey?: string;
     evidence?: Record<string, unknown>;

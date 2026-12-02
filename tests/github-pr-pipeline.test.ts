@@ -15,7 +15,9 @@ import { GithubActionsApi, githubRequiredCheckKey } from '../src/integrations/gi
 import { brokerPublishBranch } from '../src/world/git-broker.js';
 import { expectedTaskRemoteHeads, recordTaskPublication } from '../src/world/publication.js';
 import { reconcileTasks } from '../src/platform/reconcile.js';
-import { TriggerScheduler } from '../src/platform/trigger-scheduler.js';
+import { TriggerScheduler, createTriggerFire, createTriggerTell } from '../src/platform/trigger-scheduler.js';
+import { GithubEvents } from '../src/integrations/github-events.js';
+import { SharedCiRepairs } from '../src/integrations/shared-ci-failures.js';
 
 /** The PR stage end to end under remote policy 'pr' (SPEC §5.2): the workflow
  *  opens the pull request, carries it on the view, and reconciles it with the
@@ -65,7 +67,12 @@ let actionsInspectionForbidden = false;
 let checkAnnotations: unknown[] = [];
 let annotationReads = 0;
 let branchUpdates = 0;
-let afterBranchUpdate: (() => void) | undefined;
+let afterBranchUpdate: ((pr: any) => void) | undefined;
+// A second pull request with a CI run of its own (44, job 101).
+let secondPrRun = false;
+const githubReadinessByPr = new Map<number, Record<string, unknown>>();
+/** Holds the turn of a "Repair GitHub workflow" run until the test is done. */
+let repairTaskGate: Promise<void> | undefined;
 
 async function remoteForBranch(branch: string, slug?: string): Promise<string | undefined> {
   if (slug && remoteBySlug.has(slug)) return remoteBySlug.get(slug);
@@ -130,6 +137,23 @@ const fetcher = (async (url: string, init: RequestInit = {}) => {
     head_sha: prs[0]?.head?.sha, html_url: `https://github.com/${SLUG}/actions/runs/42`,
     created_at: '2026-08-10T00:00:00Z', updated_at: '2026-08-10T00:01:00Z',
   });
+  const secondRun = () => ({
+    id: 44, name: 'CI', workflow_id: 7, run_number: 3, run_attempt: 1, event: 'pull_request', status: 'completed',
+    conclusion: 'failure', head_branch: prs[1]?.head?.ref, head_sha: prs[1]?.head?.sha,
+    html_url: `https://github.com/${SLUG}/actions/runs/44`, created_at: '2026-08-10T00:00:00Z', updated_at: '2026-08-10T00:01:00Z',
+  });
+  if (secondPrRun && method === 'GET') {
+    if (u.pathname === `/repos/${SLUG}/actions/runs/44`) return json(200, secondRun());
+    if (u.pathname === `/repos/${SLUG}/actions/runs/44/jobs`) return json(200, { jobs: [{
+      id: 101, name: 'unit tests', status: 'completed', conclusion: 'failure',
+      html_url: `https://github.com/${SLUG}/actions/runs/44/job/101`,
+      steps: [{ number: 1, name: 'Run tests', status: 'completed', conclusion: 'failure' }],
+    }] });
+    if (u.pathname === `/repos/${SLUG}/actions/runs/44/artifacts`) return json(200, { artifacts: [] });
+    if (u.pathname === `/repos/${SLUG}/actions/jobs/101/logs`) return new Response(actionsJobLog);
+    if (u.pathname === `/repos/${SLUG}/check-runs/101`) return json(200, { output: {} });
+    if (u.pathname === `/repos/${SLUG}/check-runs/101/annotations`) return json(200, []);
+  }
   if (u.pathname === `/repos/${SLUG}/actions/workflows/7/runs` && method === 'GET' && u.searchParams.get('event') === 'push')
     return json(200, { total_count: targetRunConclusion ? 1 : 0, workflow_runs: targetRunConclusion ? [{
       id: 50, name: 'CI', workflow_id: 7, run_number: 9, run_attempt: 1, event: 'push', status: 'completed',
@@ -160,7 +184,7 @@ const fetcher = (async (url: string, init: RequestInit = {}) => {
       event: 'pull_request', status: 'completed', conclusion: 'success', head_branch: prs[0]?.head?.ref,
       head_sha: prs[0]?.head?.sha, html_url: `https://github.com/${SLUG}/actions/runs/43`,
       created_at: '2026-08-10T00:02:00Z', updated_at: '2026-08-10T00:03:00Z',
-    }] : [])],
+    }] : []), ...(secondPrRun ? [secondRun()] : [])],
   });
   if (u.pathname === `/repos/${SLUG}/actions/runs/42/jobs` && method === 'GET') return json(200, { jobs: [{
     id: 99, name: 'unit tests', status: 'completed', conclusion: actionsJobConclusion,
@@ -214,6 +238,7 @@ const fetcher = (async (url: string, init: RequestInit = {}) => {
       ...(pr?.queueAccepted ? { mergeQueueEntry: { id: `MQ_${pr?.number ?? 'pipeline'}` } } : {}),
       ...githubReadiness,
       ...(pr?.repo ? githubReadinessBySlug.get(pr.repo) : undefined),
+      ...(pr ? githubReadinessByPr.get(pr.number) : undefined),
     } } } });
   }
   if (u.pathname === '/graphql' && method === 'POST' && String(body.query).includes('enqueuePullRequest')) {
@@ -272,7 +297,7 @@ const fetcher = (async (url: string, init: RequestInit = {}) => {
       'commit-tree', tree, '-p', pr.head.sha, '-p', target, '-m', `Merge branch '${pr.base.ref}' into ${pr.head.ref}`])).trim();
     await gitOrThrow(remote, ['update-ref', `refs/heads/${pr.head.ref}`, merged, pr.head.sha]);
     branchUpdates++;
-    afterBranchUpdate?.();
+    afterBranchUpdate?.(pr);
     return json(202, { message: 'Updating pull request branch.' });
   }
   const merge = u.pathname.match(/^\/repos\/([^/]+\/[^/]+)\/pulls\/(\d+)\/merge$/);
@@ -329,6 +354,8 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
       provider: 'mock',
       async runTurn(input, ctx) {
         if (publicationTurn && input.role === 'do') return publicationTurn(input, ctx);
+        if (repairTaskGate && input.role === 'do' && input.messages.some((message) => message.text.includes('A post-merge GitHub workflow')))
+          await repairTaskGate;
         if (input.role === 'do' && blockFrontHeldRepair
           && input.messages.at(-1)?.text.includes('retains the front landing slot')) {
           frontHeldRepairStarted = true;
@@ -439,7 +466,9 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     await h?.stop();
     if (originDir) fs.rmSync(originDir, { recursive: true, force: true });
   });
-  beforeEach(() => {
+  beforeEach(async () => {
+    // Every test's target is the same repository's: its failures are not the next test's.
+    for (const { key } of await h.store.kvEntries('ci-shared:')) await h.store.kvDelete(key);
     publicationTurn = undefined;
     prs.length = 0;
     comments.length = 0;
@@ -476,6 +505,9 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     annotationReads = 0;
     branchUpdates = 0;
     afterBranchUpdate = undefined;
+    secondPrRun = false;
+    githubReadinessByPr.clear();
+    repairTaskGate = undefined;
   });
 
   /** origin reads as GitHub (so the PR is keyed on the slug) and pushes to a
@@ -1037,6 +1069,9 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     };
     const beforeLanding = (await h.store.eventsSince(task.id, 0)).at(-1)?.seq ?? 0;
     await handle.signal('confirm');
+    // A failing test the change does not touch is rerun once first (#1140); it fails again.
+    await expect.poll(() => actionsReruns, { timeout: 30_000 }).toBe(1);
+    actionsRunAttempt = 2;
 
     await expect.poll(async () => {
       const current = await view(handle);
@@ -1088,7 +1123,8 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     };
     await handle.signal('confirm');
     await expect.poll(() => actionsReruns, { timeout: 30_000 }).toBe(1);
-    await expect.poll(async () => (await view(handle)).waitingFor?.detail, { timeout: 30_000 }).toBe('Waiting for CI');
+    await expect.poll(async () => (await view(handle)).waitingFor?.detail, { timeout: 30_000 })
+      .toMatch(/^GitHub’s runner shut down mid-job\. Not this change: it failed before any of its code ran\. Rerunning the failed jobs\./);
     expect((await h.store.eventsSince(task.id, 0)).filter((event) => event.type === 'github.ci.rerun-requested')).toHaveLength(1);
     // GitHub now reports the same exact head green. No Do repair/re-review turn
     // was needed for a provider interruption.
@@ -1133,20 +1169,24 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     const head = prs[0].head.sha;
     await handle.signal('confirm');
 
+    // A failing test the change does not touch is rerun once first (#1140); it fails again.
     await expect.poll(() => actionsReruns, { timeout: 30_000 }).toBe(1);
+    actionsRunAttempt = 2;
+    await expect.poll(() => actionsReruns, { timeout: 30_000 }).toBe(2);
     const events = await h.store.eventsSince(task.id, 0);
     expect(events.filter((event) => event.type === 'github.ci.repair-requested')).toHaveLength(1);
     expect(events.filter((event) => event.type === 'github.ci.rerun-requested')).toEqual([
-      expect.objectContaining({ payload: expect.objectContaining({ runId: 42, observedAttempt: 1, reason: 'unchanged-after-repair' }) }),
+      expect.objectContaining({ payload: expect.objectContaining({ runId: 42, observedAttempt: 1, reason: 'flake-check' }) }),
+      expect.objectContaining({ payload: expect.objectContaining({ runId: 42, observedAttempt: 2, reason: 'unchanged-after-repair' }) }),
     ]);
     expect(prs[0].head.sha).toBe(head);
     // The rerun passes on the same head.
-    actionsRunAttempt = 2;
+    actionsRunAttempt = 3;
     actionsRunConclusion = 'success';
     actionsJobConclusion = 'success';
     githubReadiness = {};
     expect(await handle.result()).toMatchObject({ stage: 'done' });
-    expect(actionsReruns).toBe(1);
+    expect(actionsReruns).toBe(2);
     // No person was asked anything after the initial Review.
     expect((await h.store.eventsSince(task.id, 0)).filter((event) => event.type === 'view.updated'
       && event.payload?.waitingFor === 'human' && event.payload?.stage !== 'review')).toHaveLength(0);
@@ -1224,6 +1264,8 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
       }] } },
     };
     await handle.signal('confirm');
+    // The log's tail names no test, so it goes to Do at once (which finds
+    // nothing to change), then is rerun once.
     await expect.poll(() => actionsReruns, { timeout: 30_000 }).toBe(1);
     // The rerun fails the same way.
     actionsRunAttempt = 2;
@@ -1231,7 +1273,8 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     await expect.poll(async () => (await view(handle)).waitingFor?.kind, { timeout: 30_000 }).toBe('human');
     const waiting = (await view(handle)).waitingFor!;
     expect(waiting.summary).toBe('CI failed again after a rerun');
-    expect(waiting.detail).toMatch(/failed again after an automatic rerun/i);
+    expect(waiting.reason).toBe('ci');
+    expect(waiting.detail).toMatch(/found nothing to fix in this change, and it failed again after a rerun/i);
     expect(waiting.detail).toContain(`https://github.com/${SLUG}/actions/runs/42`);
     expect(waiting.detail).toContain('unit tests');
     expect(waiting.detail).not.toContain('noisy runner output');
@@ -1336,19 +1379,21 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     await expect.poll(() => actionsReruns, { timeout: 30_000 }).toBe(1);
     actionsRunAttempt = 2;
     await expect.poll(() => actionsReruns, { timeout: 30_000 }).toBe(2);
+    actionsRunAttempt = 3;
+    await expect.poll(() => actionsReruns, { timeout: 30_000 }).toBe(3);
     expect(branchUpdates).toBe(0);
 
-    // The fix lands on the target, and the second rerun times out again.
+    // The fix lands on the target, and the third rerun times out again.
     const origin = remoteBySlug.get(SLUG) ?? await remoteForBranch(prs[0].head.ref, SLUG);
     const fixed = (await gitOrThrow(origin!, ['-c', 'user.name=Neighbour', '-c', 'user.email=neighbour@example.test',
       'commit-tree', 'main^{tree}', '-p', 'main', '-m', 'Rebalance the shards'])).trim();
     await gitOrThrow(origin!, ['update-ref', 'refs/heads/main', fixed]);
     afterBranchUpdate = () => { githubReadiness = {}; };
-    actionsRunAttempt = 3;
+    actionsRunAttempt = 4;
 
     expect(await handle.result()).toMatchObject({ stage: 'done' });
     expect(branchUpdates).toBe(1);
-    expect(actionsReruns).toBe(2);
+    expect(actionsReruns).toBe(3);
     expect(prs[0].head.sha).not.toBe(reviewed);
     expect((await h.store.eventsSince(task.id, 0)).filter((event) => event.type === 'view.updated'
       && event.payload?.waitingFor === 'human' && event.payload?.stage !== 'review')).toHaveLength(0);
@@ -1888,6 +1933,9 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     repairFixesCi = true;
     const reviewed = prs[0].head.sha;
     await handle.signal('confirm');
+    // A failing test the change does not touch is rerun once first (#1140); it fails again.
+    await expect.poll(() => actionsReruns, { timeout: 30_000 }).toBe(1);
+    actionsRunAttempt = 2;
 
     expect(await handle.result()).toMatchObject({ stage: 'done' });
     expect(prs[0].head.sha).not.toBe(reviewed);
@@ -1966,6 +2014,171 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     events = await h.store.eventsSince(task.id, 0);
     expect(events.filter((event) => event.type === 'github.ci.repair-requested')).toEqual([]);
     expect(events.filter((event) => event.type === 'turn.prompt')).toHaveLength(turnsBefore);
+  }, 120_000);
+
+  // Two pull requests behind the same red master: one task repairs it, nobody
+  // is told, each wait links that task, and both land once master is green.
+  it('starts one repair task for a failure two pull requests share with the target, and resumes both', async () => {
+    const repo = await repoWithOrigin('github-shared-red');
+    const project = (await h.store.createProject('Shared red', { repos: [repo], remote: 'pr', defaultBase: 'main', defaultTarget: 'main' }));
+    const connection = (await h.store.upsertGitConnection({ organizationId: project.organizationId!, provider: 'github',
+      installationId: 'shared-red', accountLogin: 'acme', accountType: 'Organization' }));
+    const enrolled = (await h.store.upsertRepository({ organizationId: project.organizationId!, provider: 'github',
+      providerId: 'shared-red-repo', owner: 'acme', name: 'pipeline', sshUrl: REMOTE, defaultBranch: 'main',
+      private: true, gitConnectionId: connection.id }));
+    (await h.store.attachProjectRepository({ projectId: project.id, repositoryId: enrolled.id }));
+    let releaseRepair!: () => void;
+    repairTaskGate = new Promise<void>((resolve) => { releaseRepair = resolve; });
+    const scheduler = new TriggerScheduler({ store: h.store, bus: h.bus, fire: createTriggerFire(h.api, h.tokens),
+      tell: createTriggerTell(h.api, h.tokens), inboxSweepMs: 0, reconcileMs: 0 });
+    h.api.setTriggerArmer(scheduler);
+    await scheduler.start();
+    const repairs = new SharedCiRepairs({ store: h.store, scheduler,
+      github: new GithubEvents({ api: h.api, store: h.store, tokens: h.tokens }) });
+    const repairRuns = async () => (await h.store.listTasks(project.id)).filter((task) => task.params?.runOf);
+    try {
+      const handles = [];
+      for (const name of ['first', 'second']) {
+        const task = (await h.store.createTask({ projectId: project.id, title: `Shared red ${name}`, workflow: 'software-dev',
+          workflowVersion: '1.29.0', params: { prompt: 'x', _githubAccountId: 'a-github' },
+          createdBy: { kind: 'user', userId: 'a' } }));
+        const handle = await h.client.workflow.start('softwareDev@1.29.0', {
+          taskQueue: TASK_QUEUE, workflowId: task.id, args: [{
+            taskId: task.id, projectId: project.id, title: task.title,
+            prompt: `@write ${name}.md :: proposal\n@review Ready`, base: 'main', target: 'main',
+            project: { repos: [repo], defaultBase: 'main', defaultTarget: 'main', remote: 'pr' }, githubPollMs: 10,
+          }],
+        });
+        await expect.poll(async () => (await view(handle)).stage, { timeout: 30_000 }).toBe('review');
+        handles.push(handle);
+      }
+      expect(prs).toHaveLength(2);
+      actionsJobConclusion = 'failure';
+      actionsJobLog = 'FAIL rehearse > restore leaves the app unhealthy\n';
+      targetRunConclusion = 'failure';
+      secondPrRun = true;
+      for (const [pr, run, job] of [[1, 42, 99], [2, 44, 101]] as const) githubReadinessByPr.set(pr, {
+        mergeStateStatus: 'UNSTABLE',
+        statusCheckRollup: { state: 'FAILURE', contexts: { nodes: [{
+          __typename: 'CheckRun', name: 'unit tests', status: 'COMPLETED', conclusion: 'FAILURE',
+          detailsUrl: `https://github.com/${SLUG}/actions/runs/${run}/job/${job}`,
+        }] } },
+      });
+      for (const handle of handles) await handle.signal('confirm');
+      for (const handle of handles) await expect.poll(async () => (await view(handle)).waitingFor?.summary ?? '', { timeout: 30_000 })
+        .toBe('Waiting for main: a task to fix it is starting');
+
+      await repairs.run();
+      await scheduler.drain();
+      const [repair] = await repairRuns();
+      expect(repair).toMatchObject({ title: 'Repair GitHub workflow CI', params: { trigger: { type: 'github.workflow.failed',
+        key: `workflow:${enrolled.id}:50`, payload: { source: 'landing', runId: 50, branch: 'main', repository: SLUG } } } });
+      for (const handle of handles) {
+        await expect.poll(async () => (await view(handle)).waitingFor?.summary ?? '', { timeout: 30_000 })
+          .toBe(`Waiting for main: #${repair!.num} is fixing it`);
+        const { waitingFor } = await view(handle);
+        expect(waitingFor).toMatchObject({ kind: 'github', repairTask: { id: repair!.id, num: repair!.num,
+          url: expect.stringMatching(new RegExp(`/shared-red/tasks/${repair!.num}$`)) } });
+        expect(waitingFor.detail).toContain(`[#${repair!.num}](${waitingFor.repairTask.url}) is fixing it`);
+      }
+      // Master's own webhook, late: the same event, so no second repair, and the open one is not told again.
+      await new GithubEvents({ api: h.api, store: h.store, tokens: h.tokens }).recordFailures([{ projectId: project.id,
+        type: 'github.workflow.failed', payload: { repository: SLUG, repositoryId: enrolled.id, workflow: 'CI', runId: 50, attempt: 1,
+          conclusion: 'failure', headSha: 'target-tip', branch: 'main', url: `https://github.com/${SLUG}/actions/runs/50`, source: 'workflow_run' } }]);
+      await repairs.run();
+      await scheduler.sweepProjectEvents();
+      await scheduler.drain();
+      expect(await repairRuns()).toHaveLength(1);
+      expect(await h.store.listProjectEvents(project.id, { type: 'github.workflow.failed' })).toHaveLength(1);
+
+      // Master is fixed: both bring the fix in and land, with no turn of their agents.
+      const origin = remoteBySlug.get(SLUG)!;
+      const fixed = (await gitOrThrow(origin, ['-c', 'user.name=Neighbour', '-c', 'user.email=neighbour@example.test',
+        'commit-tree', 'main^{tree}', '-p', 'main', '-m', 'Fix the restore on the target'])).trim();
+      await gitOrThrow(origin, ['update-ref', 'refs/heads/main', fixed]);
+      afterBranchUpdate = (pr) => githubReadinessByPr.delete(pr.number);
+      targetRunConclusion = 'success';
+      for (const handle of handles) expect(await handle.result()).toMatchObject({ stage: 'done' });
+      for (const handle of handles) {
+        const events = await h.store.eventsSince(handle.workflowId, 0);
+        expect(events.filter((event) => ['github.ci.repair-requested', 'task.mentioned'].includes(event.type))).toEqual([]);
+      }
+      expect((await h.store.eventsSince(repair!.id, 0)).filter((event) => event.type === 'task.mentioned')).toEqual([]);
+      expect(await repairRuns()).toHaveLength(1);
+      await h.client.workflow.getHandle(repair!.id).signal('cancel');
+    } finally {
+      releaseRepair();
+      await scheduler.stop();
+    }
+  }, 180_000);
+
+  // #1140: two apt outages each woke the agent as a "repair". Infrastructure
+  // is rerun instead, with no turn and no repair charged; when the reruns run
+  // out, a person gets a CI hold — Retry CI, Send to the agent, Cancel — and
+  // only Send to the agent wakes it, with the diagnostics.
+  it('reruns an apt failure without waking Do, then holds it as CI with Retry CI and Send to the agent', async () => {
+    const repo = await repoWithOrigin('github-apt-outage');
+    const project = (await h.store.createProject('Apt outage', { repos: [repo], remote: 'pr' }));
+    const connection = (await h.store.upsertGitConnection({ organizationId: project.organizationId!, provider: 'github',
+      installationId: 'apt-outage', accountLogin: 'acme', accountType: 'Organization' }));
+    const enrolled = (await h.store.upsertRepository({ organizationId: project.organizationId!, provider: 'github',
+      providerId: 'apt-outage-repo', owner: 'acme', name: 'pipeline', sshUrl: REMOTE, defaultBranch: 'main',
+      private: true, gitConnectionId: connection.id }));
+    (await h.store.attachProjectRepository({ projectId: project.id, repositoryId: enrolled.id }));
+    const task = (await h.store.createTask({ projectId: project.id, title: 'Behind an apt outage', workflow: 'software-dev',
+      workflowVersion: '1.29.0', params: { prompt: 'x', _githubAccountId: 'a-github' },
+      createdBy: { kind: 'user', userId: 'a' } }));
+    const handle = await h.client.workflow.start('softwareDev@1.29.0', {
+      taskQueue: TASK_QUEUE, workflowId: task.id, args: [{
+        taskId: task.id, projectId: project.id, title: task.title,
+        prompt: '@write apt.md :: proposal\n@review Ready', base: 'main', target: 'main',
+        project: { repos: [repo], defaultBase: 'main', defaultTarget: 'main', remote: 'pr' }, githubPollMs: 10,
+      }],
+    });
+    await expect.poll(async () => (await view(handle)).stage, { timeout: 30_000 }).toBe('review');
+    actionsJobConclusion = 'failure';
+    actionsJobLog = [
+      'Err:3 http://azure.archive.ubuntu.com/ubuntu noble/universe amd64 pass all 1.7.4-6',
+      '  Could not connect to azure.archive.ubuntu.com:80 (52.252.75.106), connection timed out',
+      'E: Failed to fetch http://azure.archive.ubuntu.com/ubuntu/pool/universe/p/password-store/pass_1.7.4-6_all.deb',
+      '##[error]Process completed with exit code 100.',
+    ].join('\n');
+    targetRunConclusion = 'success';
+    githubReadiness = {
+      mergeStateStatus: 'UNSTABLE',
+      statusCheckRollup: { state: 'FAILURE', contexts: { nodes: [{
+        __typename: 'CheckRun', name: 'unit tests', status: 'COMPLETED', conclusion: 'FAILURE',
+        detailsUrl: `https://github.com/${SLUG}/actions/runs/42/job/99`,
+      }] } },
+    };
+    const turnsBefore = (await h.store.eventsSince(task.id, 0)).filter((event) => event.type === 'turn.prompt').length;
+    await handle.signal('confirm');
+
+    // Each rerun fails the same way; the failure is long past, so none waits.
+    for (let rerun = 1; rerun <= 3; rerun++) {
+      await expect.poll(() => actionsReruns, { timeout: 30_000 }).toBe(rerun);
+      actionsRunAttempt = rerun + 1;
+      await handle.signal('providerChanged');
+    }
+    await expect.poll(async () => (await view(handle)).waitingFor?.reason, { timeout: 30_000 }).toBe('ci');
+    const held = await view(handle);
+    expect(held.stage).toBe('merge');
+    expect(held.waitingFor.detail).toMatch(/^Installing system packages failed: Ubuntu’s package mirror did not answer\. Not this change: it failed before any of its code ran\. It failed 4 times in a row/);
+    expect(held.waitingFor.detail).not.toMatch(/E: Failed to fetch/);
+    expect(held.actions.filter((action: any) => !action.args).map((action: any) => [action.name, action.label]))
+      .toEqual([['confirm', expect.any(String)], ['repairCi', 'Send to the agent'], ['cancel', 'Cancel']]);
+    let events = await h.store.eventsSince(task.id, 0);
+    expect(events.filter((event) => event.type === 'github.ci.repair-requested')).toEqual([]);
+    expect(events.filter((event) => event.type === 'turn.prompt')).toHaveLength(turnsBefore);
+    expect(held.landing?.repairAttempts ?? 0).toBe(0);
+
+    // Send to the agent: Do gets the failure, diagnostics included.
+    await handle.signal('repairCi');
+    await expect.poll(async () => ((await view(handle)).messages ?? []).map((message: any) => message.text).join('\n'),
+      { timeout: 30_000 }).toMatch(/E: Failed to fetch.*A person sent you this CI failure/s);
+    expect((await view(handle)).stage).not.toBe('merge');
+    await handle.signal('cancel');
+    await handle.result().catch(() => undefined);
   }, 120_000);
 
   // task_mv4cq5d21b04c13faf (2026-10-11): the code PR landed while the wiki PR
@@ -2070,6 +2283,10 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
       }] } },
     };
     repairFixesCi = true;
+    await handle.signal('providerChanged');
+    // A failing test the change does not touch is rerun once first (#1140); it fails again.
+    await expect.poll(() => actionsReruns, { timeout: 30_000 }).toBe(1);
+    actionsRunAttempt = 2;
     await handle.signal('providerChanged');
 
     // Back in Review with the repaired head, which nobody has approved yet.

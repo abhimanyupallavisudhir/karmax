@@ -3570,8 +3570,9 @@ async function saveTaskAuthorization(taskId, projectId, values) {
  * can (redirecting the request, POST /api/tasks/:id/escalate). Resolves true to
  * go ahead with the confirmation. */
 async function confirmMergeRights(action, v) {
-  const authorizingMerge = v?.stage === 'merge' && v.waitingFor?.kind === 'human';
-  if (action !== 'confirm' || !v?.taskId || !(hasOpenPullRequest(v) || authorizingMerge)) return true;
+  // Retry CI on a CI hold reruns checks; it authorizes no merge.
+  const authorizingMerge = v?.stage === 'merge' && v.waitingFor?.kind === 'human' && v.waitingFor.reason !== 'ci';
+  if (action !== 'confirm' || !v?.taskId || v.waitingFor?.reason === 'ci' || !(hasOpenPullRequest(v) || authorizingMerge)) return true;
   let answer;
   try { answer = await api(`/api/tasks/${v.taskId}/merge-eligibility`); } catch { return true; }
   if (!answer?.blocked) return true;
@@ -8521,6 +8522,7 @@ const HOLD_REASONS = {
   error: ['Failed', 'Stopped on an error — needs you'],
   authorization: ['Needs access', 'Needs an authorization you can grant'],
   merge: ['Needs merging', 'Waiting for you to merge'],
+  ci: ['CI failed', 'CI failed and needs you'],
 };
 // What a task's pull request asks (SPEC §11.1): the task itself is not waiting on it.
 const PULL_REQUEST_REASONS = {
@@ -16869,7 +16871,8 @@ function annotateWorldFileLinks(html, v = S.view) {
 // is tavya's own text: its links are app routes and GitHub pages, never
 // citations of files in the task's world.
 function renderWaitDetail(text, v = S.view, math = mathjaxEnabled(), form = null) {
-  if (v?.waitingFor?.reason !== 'merge') return renderAgentMessageBody(text, v, math, form);
+  // tavya's own landing text (a merge to open, a CI failure): links are GitHub pages.
+  if (v?.waitingFor?.reason !== 'merge' && v?.waitingFor?.reason !== 'ci') return renderAgentMessageBody(text, v, math, form);
   if (markdownEnabled()) return renderMessageBody(text, math);
   const link = /\[([^\]\n]+)\]\(([^\s)]+)\)/g;
   let html = '';
@@ -17227,7 +17230,7 @@ function renderConversationEntry(entry, v = S.view) {
   if (entry.type === 'input-request') {
     const escalate = v.waitingFor?.kind === 'human' || v.waitingFor?.kind === 'parent'
       ? `<button class="btn sm ghost escalate-request" title="Pass this to someone who can answer">Escalate…</button>` : '';
-    return `<div class="msg agent input-request"><div class="msg-meta"><span class="role">${v.waitingFor?.reason === 'error' ? 'Needs attention' : 'Input requested'}</span><span class="msg-meta-gap"></span>${waitDismissHtml(v, (item) => item.wait)}${escalate}</div>${v.waitingFor?.reason === 'error' ? taskErrorHtml(entry.request.text, v.projectId, v.taskId) : `<div class="msg-text${md}">${renderWaitDetail(entry.request.text, v, math, formContext(entry))}</div>`}${entry.resourceReview ? resourceReviewPlaceholder() : ''}${explainMessageAffordance(entry, v)}</div>`;
+    return `<div class="msg agent input-request"><div class="msg-meta"><span class="role">${v.waitingFor?.reason === 'error' ? 'Needs attention' : v.waitingFor?.reason === 'ci' ? 'CI failed' : 'Input requested'}</span><span class="msg-meta-gap"></span>${waitDismissHtml(v, (item) => item.wait)}${escalate}</div>${v.waitingFor?.reason === 'error' ? taskErrorHtml(entry.request.text, v.projectId, v.taskId) : `<div class="msg-text${md}">${renderWaitDetail(entry.request.text, v, math, formContext(entry))}</div>`}${entry.resourceReview ? resourceReviewPlaceholder() : ''}${explainMessageAffordance(entry, v)}</div>`;
   }
   if (entry.type === 'gap') {
     const { from, to } = entry.gap;
@@ -18030,6 +18033,8 @@ function waitingText(w) {
   }
   // A paused agent's ask carries the time it carries on without an answer.
   if (w?.kind === 'human') return Number.isFinite(w.until) ? `Needs input until ${waitDeadline(w.until)}` : 'Needs input';
+  // A CI failure the target shares: who is fixing it.
+  if (w?.kind === 'github' && typeof w.summary === 'string' && w.summary.trim()) return w.summary.trim().slice(0, 96);
   // A permanent co-ordinator's rest says when it checks in; a task with
   // follow-up triggers, what it waits for.
   if (w?.kind === 'timer') {
@@ -18084,6 +18089,13 @@ function conversationWaitNotice(v) {
   // A wait for a machine is one line; what is full and where is its tooltip.
   const machine = waitTitle(v);
   if (machine) return `<div class="msg system wait-notice" role="status" title="${esc(machine)}">${esc(waitingText(w))}${setupFixHtml(machine, v.projectId, v.taskId)}</div>`;
+  if (w?.kind === 'github' && typeof w.summary === 'string' && w.summary.trim()) {
+    const said = esc(waitingText(w));
+    const name = w.repairTask?.num != null ? `#${w.repairTask.num}` : '';
+    const link = name && w.repairTask.url
+      ? said.replace(name, `<a href="${esc(safeHref(w.repairTask.url))}" data-app-link>${name}</a>`) : said;
+    return `<div class="msg system wait-notice" role="status"${w.detail ? ` title="${esc(String(w.detail).replace(/\[([^\]\n]+)\]\([^\s)]+\)/g, '$1'))}"` : ''}>${link}</div>`;
+  }
   const reason = w?.kind === 'account' ? accountWaitReason(w) : '';
   if (reason === 'held')
     return `<div class="msg system wait-notice" role="status">${esc(waitingText(w))} <button type="button" class="btn sm ghost" data-run-now="${esc(v.taskId)}" title="${esc(RUN_NOW_TIP)}">Run now</button></div>`;
@@ -19860,6 +19872,8 @@ function taskActionLabel(v, action) {
   // Waiting for the person to open the upstream pull request: Confirm checks now.
   if (action.name === 'confirm' && v?.stage === 'merge' && v.waitingFor?.kind === 'human' && v.waitingFor.reason === 'merge')
     return 'I opened it';
+  if (action.name === 'confirm' && v?.stage === 'merge' && v.waitingFor?.kind === 'human' && v.waitingFor.reason === 'ci')
+    return 'Retry CI';
   if (action.name === 'confirm' && v?.stage === 'merge' && v.waitingFor?.kind === 'human')
     return 'Authorize GitHub merge';
   return action.label || action.name;
@@ -19869,6 +19883,8 @@ function taskActionLabel(v, action) {
 function taskActionTip(v, action) {
   const target = v?.targetBranch || 'main';
   if (action.name === 'confirm' && v?.stage === 'review') return `Approve this work. tavya then adds it to ${target}.`;
+  if (action.name === 'confirm' && v?.stage === 'merge' && v.waitingFor?.reason === 'ci') return 'Run the failed CI jobs again.';
+  if (action.name === 'repairCi') return 'Ask the agent to find the cause and fix it.';
   if (action.name === 'confirm' && v?.stage === 'merge' && v.waitingFor?.reason !== 'merge') return 'Let tavya merge this on GitHub as you.';
   if (action.name === 'openPr') return 'Send the agent’s work so far to Review now.';
   if (action.name === 'cancel') return 'Stop this task. Nothing more is added to the project.';
@@ -19930,7 +19946,7 @@ function taskActions(v) {
   if (!acts.length && !refreshing && !accepted && !biggerDiskButton(v)) html = ''; // nothing to act on: the bar folds away
   return html;
 }
-const ACCEPTED_ACTION_LABELS = { confirm: 'Confirming…', openPr: 'Opening PR…', retry: 'Retrying…' };
+const ACCEPTED_ACTION_LABELS = { confirm: 'Confirming…', openPr: 'Opening PR…', retry: 'Retrying…', repairCi: 'Sending…' };
 
 /**
  * One phrasing for "that action went through", used by the task footer, the command
@@ -19948,6 +19964,8 @@ function actionToast(signal, label) {
   const text = String(label || signal).trim();
   if (signal === 'openPr' && text.toLowerCase() === 'return to review & confirm') return 'Returning to Review';
   if (signal === 'confirm' && text.toLowerCase() === 'confirm pr') return 'Confirmed';
+  if (signal === 'confirm' && text.toLowerCase() === 'retry ci') return 'Rerunning CI';
+  if (signal === 'repairCi') return 'Sent to the agent';
   return text.toLowerCase() === standard[signal] ? done[signal] : `${text} — done`;
 }
 

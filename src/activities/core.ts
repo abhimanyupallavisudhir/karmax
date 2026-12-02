@@ -125,7 +125,23 @@ import {
   summarizeGithubActionsFailure,
   type GithubActionsApi,
   type GithubActionsFailureDecision,
+  type GithubActionsRun,
 } from '../integrations/github-actions.js';
+import {
+  decideCiFault,
+  describeFailedJob,
+  failedSteps,
+  unsharded,
+  describeFailure,
+  describeFault,
+  nextInfrastructureRerunAt,
+  triageFailedJobs,
+  type CiFault,
+  type ElsewhereFailure,
+  type FailedJob,
+  type TargetEvidence,
+} from '../integrations/ci-triage.js';
+import { claimSharedFailureNotice, ensureSharedRepair, repairsWorkflow, type SharedFailure } from '../integrations/shared-ci-failures.js';
 import { isGithubWorkflowPermissionRejection, type GitHubRepositoryPermission } from '../integrations/github-app.js';
 import { mergeCapableUsers } from '../integrations/github-merge-rights.js';
 import { observeGithubRateLimits } from '../integrations/github-http.js';
@@ -383,6 +399,10 @@ class AgentAdmissionInfrastructureError extends Error {
 const pexec = promisify(execFile);
 const MAX_SUPERSEDED_CI_POLLS = 20;
 const CANCELLED_RUN_RECONCILIATIONS = 2;
+/** How far back other branches' failures count as the same failure seen elsewhere. */
+const ELSEWHERE_WINDOW_MS = 24 * 60 * 60_000;
+/** Triage of completed run attempts (immutable), shared by every landing look in this worker. */
+const triagedRuns = new Map<string, FailedJob[]>();
 
 /** What a person reads about an agent stopped by a signal from outside its
  * turn (agentStopSignal): what happened, that it resumes by itself, and what
@@ -6354,6 +6374,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         'task.confirmation-voted', 'github.merge.authorization-revoked', 'github.merge.review-stale',
         'github.ci.external-wait', 'github.ci.cancelled-reconciled', 'github.ci.repair-requested',
         'github.ci.rerun-requested', 'github.ci.superseded', 'github.ci.target-red', 'github.ci.terminal-observed',
+        'github.ci.triaged', 'github.ci.held', 'github.ci.elsewhere-red', 'github.ci.target-related-change',
         'github.ci.validation-current', 'github.pr.branch-update-requested', 'github.pr.queued',
         'github.pr.review-approved', 'github.pr.review-skipped',
       ]);
@@ -6846,137 +6867,343 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           return behind ? updateFromTarget(ref, current, (message) =>
             `${ref.slug.toLowerCase()}#${ref.number}:${ref.headSha}:${readiness.baseSha}:conflict:${message}`) : undefined;
         };
-        // A failure the target shares is the target's to fix (#597, #553: the
-        // upgrade rehearsal failed on master, and every open PR woke its agent
-        // to find nothing of its own). Wait for the target's fix instead, and
-        // once it is fixed bring it into this head rather than charging Do.
-        const targetFailure = async ({ decision }: (typeof decisions)[number]) => {
-          if (!fairLanding || !target || !inspection.actions) return undefined;
-          const failedHere = new Set([...decision.inspection.jobs, ...decision.inspection.failedJobs]
-            .filter((job) => job.conclusion?.toLowerCase() === 'failure').map((job) => job.name));
-          if (!failedHere.size) return undefined;
-          try {
-            const listed = await inspection.actions.listRuns(ref.slug, {
-              workflow: decision.inspection.run.workflowId, branch: target, event: 'push', status: 'completed', perPage: 5,
-            });
-            const latest = listed.runs.find((run) => run.branch === target && run.event === 'push');
-            if (!latest || String(latest.conclusion ?? '').toLowerCase() !== 'failure') return undefined;
-            const there = await inspection.actions.inspectFailure(ref.slug, latest.id);
-            const failedThere = new Set([...there.jobs, ...there.failedJobs]
-              .filter((job) => job.conclusion?.toLowerCase() === 'failure').map((job) => job.name));
-            return [...failedHere].every((name) => failedThere.has(name))
-              ? { run: latest, checks: [...failedHere].sort() } : undefined;
-          } catch { return undefined; }
-        };
-        const targetRed = async (candidate: (typeof decisions)[number]): Promise<GitHubMergeAuthorization | undefined> => {
-          const failure = await targetFailure(candidate);
-          if (!failure) {
-            if (!events.some((event) => event.type === 'github.ci.target-red' && event.payload?.key === candidate.key)) return undefined;
-            // The target was red when this head failed and is no longer: its fix
-            // may be all this head lacks.
-            return updateFromMovedTarget();
+        // Each failed job is triaged before anyone is woken (src/integrations/
+        // ci-triage.ts; #1140: an audit advisory, a test timing out on every
+        // branch, a flake and two apt outages each woke the agent, which patched
+        // master-wide problems into its own pull request and spent its repairs):
+        // - infrastructure is rerun with backoff;
+        // - a failure the target shares, or other branches share, waits for the
+        //   target's fix, which is then brought in (#597, #553);
+        // - a test failure this change does not touch is rerun once first;
+        // - only what remains is this change's: Do repairs it, and it counts.
+        // A person is reached only when that runs out, in plain words, with
+        // Retry CI (Confirm) and Send to the agent.
+        const fullDetail = detail;
+        const failing = decisions.filter(({ decision }) => decision.disposition === 'revision' || decision.disposition === 'retry');
+        const firstHuman = decisions.find(({ decision }) => decision.disposition === 'human');
+        const runLinks = [...new Set(decisions.map(({ decision }) => decision.inspection.run.url).filter(Boolean))]
+          .map((url) => `Run: ${url}`).join('\n');
+        const heldAt = (candidate: (typeof decisions)[number]) => events.filter((event) => event.type === 'github.ci.held'
+          && event.payload?.key === candidate.key && Number(event.payload?.runId) === candidate.decision.inspection.run.id
+          && Number(event.payload?.attempt) === candidate.decision.inspection.run.attempt).at(-1)?.seq;
+        // A hold a person answers with Retry CI (Confirm) or Send to the agent.
+        // Its text says what failed and whose fault it is; the logs stay on
+        // GitHub and in what the agent gets if it is sent to it.
+        const ciHold = async (text: string, waitReason: string, links = true): Promise<GitHubMergeAuthorization> => {
+          for (const candidate of [...failing, ...(firstHuman ? [firstHuman] : [])]) if (heldAt(candidate) === undefined) {
+            const { id, attempt } = candidate.decision.inspection.run;
+            (await record(handle.id, 'github.ci.held', { key: candidate.key, slug: ref.slug, number: ref.number,
+              candidateHead: ref.headSha, runId: id, attempt }));
           }
-          if (!events.some((event) => event.type === 'github.ci.target-red' && event.payload?.key === candidate.key
-            && Number(event.payload?.targetRunId) === failure.run.id)) {
-            (await record(handle.id, 'github.ci.target-red', {
-              key: candidate.key, slug: ref.slug, number: ref.number, candidateHead: ref.headSha,
-              target, targetRunId: failure.run.id, checks: failure.checks,
-            }));
-          }
+          const shown = `${text}${links && runLinks ? `\n\n${runLinks}` : ''}`;
           return {
-            status: 'waiting', prs: current, actorUserId, releaseAdmission: true,
-            detail: `"${target}" fails the same check on its own latest run (${failure.checks.join(', ')}: ${failure.run.url}), so this failure is not the proposal's. Waiting for "${target}" to be fixed; its fix is then brought into this pull request. Nothing for the agent to repair.`,
+            status: 'needs-human', prs: current, actorUserId, releaseAdmission: true,
+            detail: shown, brief: shown, waitReason, eligibleUserIds: [actorUserId],
+            ci: { repair: fullDetail },
           };
         };
-        const human = decisions.find(({ decision }) => decision.disposition === 'human');
-        if (human) {
-          // The hold asks a person to resolve what GitHub reports. Their
-          // Confirm after it says they did, but this attempt stays failed
-          // until it runs again (task #735: a billing lock lifted, yet each
-          // Confirm re-read the same unstarted jobs). One rerun per Confirm.
-          const { id, attempt } = human.decision.inspection.run;
-          const heldAt = events.find((event) => event.type === 'github.ci.terminal-observed'
-            && event.payload?.key === human.key && Number(event.payload?.runId) === id
-            && Number(event.payload?.attempt) === attempt)?.seq;
-          const confirmedSince = heldAt !== undefined && events.some((event) => event.seq > heldAt
-            && event.type === 'task.confirmation-voted' && event.payload?.satisfied !== false);
-          const reruns = events.filter((event) => event.type === 'github.ci.rerun-requested'
-            && event.payload?.key === human.key && event.payload?.reason === 'confirmed-after-hold');
-          if (reruns.some((event) => Number(event.payload?.runId) === id && Number(event.payload?.observedAttempt) === attempt))
-            return { status: 'waiting', prs: current, actorUserId, detail: 'Rerunning CI' };
-          if (confirmedSince && inspection.actions)
-            return (await rerun(human, reruns.length + 1, 'confirmed-after-hold'))
-              ?? { status: 'waiting', prs: current, actorUserId, detail: 'Rerunning CI' };
-          return {
-            status: 'needs-human', prs: current, actorUserId,
-            detail: `${brief}\n\n${human.decision.reason}\n\nOnce it is resolved, Confirm reruns the failed jobs.`,
-            waitReason: human.decision.waitReason,
-            eligibleUserIds: [actorUserId],
-          };
-        }
-        const revision = decisions.find(({ decision }) => decision.disposition === 'revision');
-        if (revision) {
-          const shared = await targetRed(revision);
-          if (shared) return shared;
-          const repairRequested = events.some((event) => event.type === 'github.ci.repair-requested'
-            && event.payload?.key === revision.key);
-          // The key pins the head, so a repair that is already recorded means
-          // Do resubmitted the exact revision: it found nothing to fix. Only a
-          // new run can change GitHub's answer, so start one (task 389). A
-          // second failure on the same revision is evidence the agent missed
-          // something, which a person must weigh.
-          if (repairRequested) {
-            const run = revision.decision.inspection.run;
-            const reruns = events.filter((event) => event.type === 'github.ci.rerun-requested'
-              && event.payload?.key === revision.key && event.payload?.reason === 'unchanged-after-repair');
-            if (reruns.some((event) => Number(event.payload?.runId) === run.id
-              && Number(event.payload?.observedAttempt) === run.attempt))
-              return { status: 'waiting', prs: current, actorUserId, detail: 'Rerunning CI' };
-            const updated = await updateFromMovedTarget();
-            if (updated) return updated;
-            if (reruns.length) return {
-              status: 'needs-human', prs: current, actorUserId,
-              waitReason: 'CI failed again after a rerun',
-              detail: `The agent found no code problem, but CI failed again after an automatic rerun of the same commit.\n${brief}\n\nSend a follow-up to return it to the agent, or rerun CI on GitHub and confirm.`,
-              eligibleUserIds: [actorUserId],
-            };
-            return (await rerun(revision, reruns.length + 1, 'unchanged-after-repair'))
-              ?? { status: 'waiting', prs: current, actorUserId, detail: 'Rerunning CI' };
+        // Retry CI on a hold: this attempt stays failed until it runs again
+        // (task #735: a billing lock lifted, yet each Confirm re-read the same
+        // unstarted jobs). One rerun per Confirm.
+        const retried = async (): Promise<GitHubMergeAuthorization | undefined> => {
+          const held = [...failing, ...(firstHuman ? [firstHuman] : [])]
+            .map((candidate) => ({ candidate, seq: heldAt(candidate) }))
+            .filter((entry): entry is { candidate: (typeof decisions)[number]; seq: number } => entry.seq !== undefined);
+          if (!held.length) {
+            // A hold from before `github.ci.held` was recorded: its run's first
+            // observation stands for it.
+            if (!firstHuman) return undefined;
+            const { id, attempt } = firstHuman.decision.inspection.run;
+            const observed = events.find((event) => event.type === 'github.ci.terminal-observed'
+              && event.payload?.key === firstHuman.key && Number(event.payload?.runId) === id
+              && Number(event.payload?.attempt) === attempt)?.seq;
+            if (observed === undefined) return undefined;
+            held.push({ candidate: firstHuman, seq: observed });
           }
-          (await record(handle.id, 'github.ci.repair-requested', {
-            key: revision.key, slug: ref.slug, number: ref.number, candidateHead: ref.headSha,
-            runId: revision.decision.inspection.run.id, attempt: revision.decision.inspection.run.attempt,
-          }));
-          return {
-            status: 'needs-revision', prs: current, actorUserId, detail,
-            ...(intentAuthorizedLanding ? { repair: { kind: 'ci' as const, preserveAuthorization: true,
-              fingerprint: revision.key } } : {}),
-          };
-        }
-        const retry = decisions.find(({ decision }) => decision.disposition === 'retry');
-        if (retry && inspection.actions) {
-          const reruns = events.filter((event) => event.type === 'github.ci.rerun-requested'
-            && event.payload?.key === retry.key);
-          const alreadyRequested = reruns.some((event) =>
-            Number(event.payload?.runId) === retry.decision.inspection.run.id
-            && Number(event.payload?.observedAttempt) === retry.decision.inspection.run.attempt);
-          if (!alreadyRequested && reruns.length < 2) {
-            const rejected = await rerun(retry, reruns.length + 1);
+          const since = Math.min(...held.map((entry) => entry.seq));
+          if (!events.some((event) => event.seq > since && event.type === 'task.confirmation-voted'
+            && event.payload?.satisfied !== false)) return undefined;
+          const reruns = events.filter((event) => event.type === 'github.ci.rerun-requested' && event.payload?.reason === 'confirmed-after-hold');
+          for (const { candidate } of held) {
+            const { id, attempt } = candidate.decision.inspection.run;
+            if (reruns.some((event) => event.payload?.key === candidate.key && Number(event.payload?.runId) === id
+              && Number(event.payload?.observedAttempt) === attempt)) continue;
+            const rejected = await rerun(candidate, reruns.filter((event) => event.payload?.key === candidate.key).length + 1, 'confirmed-after-hold');
             if (rejected) return rejected;
-          } else if (!alreadyRequested && reruns.length >= 2) {
-            const updated = await updateFromMovedTarget();
-            if (updated) return updated;
-            return {
-              status: 'needs-human', prs: current, actorUserId,
-              detail: `${brief}\n\nThe exact workflow run remained transiently broken after two automatic reruns. Inspect GitHub's runner or repository configuration before retrying.`,
-              eligibleUserIds: [actorUserId],
-            };
           }
-          return { status: 'waiting', prs: current, actorUserId, detail: 'Waiting for CI' };
-        }
-        return {
+          return { status: 'waiting', prs: current, actorUserId, detail: 'Rerunning CI' };
+        };
+        const retry = await retried();
+        if (retry) return retry;
+        if (firstHuman) return (await ciHold(`${brief}\n\n${firstHuman.decision.reason}\n\nOnce it is resolved, Retry CI reruns the failed jobs.`,
+          firstHuman.decision.waitReason ?? 'GitHub Actions needs attention', false));
+        if (!failing.length) return {
           status: 'needs-revision', prs: current, actorUserId, detail,
           ...(intentAuthorizedLanding ? { repair: { kind: 'ci' as const, preserveAuthorization: true } } : {}),
+        };
+
+        const actions = inspection.actions!;
+        const now = Date.now();
+        // A completed run attempt never changes, so its triage is kept for
+        // every poll (and for every task that consults the same run).
+        // Another run's logs are read only for jobs that failed in a step one
+        // of this run's failures did: nothing else could be the same failure.
+        const ownSteps = new Set(failing.flatMap(({ decision }) => decision.inspection.failedJobs)
+          .flatMap((job) => failedSteps(job).map((step) => unsharded(step.name))));
+        const triagedRun = async (run: GithubActionsRun): Promise<FailedJob[]> => {
+          const cacheKey = `${ref.slug.toLowerCase()}#${run.id}#${run.attempt}#${[...ownSteps].sort().join('|')}`;
+          const cached = triagedRuns.get(cacheKey);
+          if (cached) return cached;
+          const jobs = triageFailedJobs(await actions.inspectFailure(ref.slug, run.id, {
+            logsFor: (job) => failedSteps(job).some((step) => ownSteps.has(unsharded(step.name))),
+          }));
+          triagedRuns.set(cacheKey, jobs);
+          if (triagedRuns.size > 200) triagedRuns.delete(triagedRuns.keys().next().value!);
+          return jobs;
+        };
+        // The same failure on other branches' recent runs: one run (the newest
+        // failure) per branch, at most five branches, from the last day.
+        const elsewhereFailures = async (run: GithubActionsRun) => {
+          const listed = await actions.listRuns(ref.slug, { workflow: run.workflowId || undefined, status: 'completed', perPage: 50 });
+          const since = (Date.parse(run.updatedAt) || now) - ELSEWHERE_WINDOW_MS;
+          const picked: GithubActionsRun[] = [];
+          for (const other of listed.runs) {
+            if (picked.length >= 5) break;
+            if (other.id === run.id || other.headSha === run.headSha || !other.branch || other.branch === run.branch) continue;
+            if (String(other.conclusion ?? '').toLowerCase() !== 'failure' || (Date.parse(other.updatedAt) || 0) < since) continue;
+            if (picked.some((seen) => seen.branch === other.branch)) continue;
+            picked.push(other);
+          }
+          const failures: Array<ElsewhereFailure & { signature: string }> = [];
+          for (const other of picked) {
+            const jobs = await triagedRun(other).catch(() => []);
+            for (const job of jobs) for (const signature of job.signatures)
+              failures.push({ signature, branch: other.branch!, at: Date.parse(other.updatedAt) || 0, url: other.url });
+          }
+          return failures;
+        };
+        const targetEvidence = async (run: GithubActionsRun) => {
+          if (!target) return undefined;
+          const listed = await actions.listRuns(ref.slug, {
+            workflow: run.workflowId || undefined, branch: target, event: 'push', status: 'completed', perPage: 5,
+          });
+          const latest = listed.runs.find((candidate) => candidate.branch === target && candidate.event === 'push');
+          if (!latest) return undefined;
+          const conclusion = String(latest.conclusion ?? '').toLowerCase();
+          const jobs = conclusion === 'failure' ? await triagedRun(latest) : [];
+          return { run: latest, jobs, evidence: { url: latest.url, conclusion, at: Date.parse(latest.updatedAt) || 0,
+            signatures: new Set(jobs.flatMap((job) => job.signatures)) } satisfies TargetEvidence };
+        };
+        // What this run attempt shows, kept in the task's events so every
+        // later look weighs the same facts. The target is read again each time:
+        // its fix is what a waiting proposal is waiting for.
+        type Facts = { jobs: FailedJob[]; elsewhere: Array<ElsewhereFailure & { signature: string }>; changedFiles?: string[] };
+        const factsOf = async (candidate: (typeof decisions)[number]): Promise<Facts> => {
+          const { run } = candidate.decision.inspection;
+          const recorded = events.find((event) => event.type === 'github.ci.triaged' && event.payload?.key === candidate.key
+            && Number(event.payload?.runId) === run.id && Number(event.payload?.attempt) === run.attempt)?.payload?.facts as Facts | undefined;
+          if (recorded) return recorded;
+          const jobs = triageFailedJobs(candidate.decision.inspection);
+          const real = jobs.filter((job) => !job.infrastructure);
+          const elsewhere = real.length ? await elsewhereFailures(run).catch(() => []) : [];
+          const changedFiles = real.some((job) => job.tests.length) && readiness.baseSha && ref.headSha
+            ? await inspection.api.compare(ref.slug, readiness.baseSha, ref.headSha).then((comparison) => comparison.files, () => undefined)
+            : undefined;
+          const facts: Facts = { jobs, elsewhere, ...(changedFiles ? { changedFiles } : {}) };
+          (await record(handle.id, 'github.ci.triaged', { key: candidate.key, slug: ref.slug, number: ref.number,
+            candidateHead: ref.headSha, runId: run.id, attempt: run.attempt, facts }));
+          return facts;
+        };
+        type Assessed = (typeof decisions)[number] & { facts: Facts; verdict: ReturnType<typeof decideCiFault>;
+          targetRun?: Awaited<ReturnType<typeof targetEvidence>> };
+        const assessed: Assessed[] = [];
+        for (const candidate of failing) {
+          const facts = await factsOf(candidate);
+          const targetRun = await targetEvidence(candidate.decision.inspection.run).catch(() => undefined);
+          const elsewhere = new Map<string, ElsewhereFailure[]>();
+          for (const { signature, ...failure } of facts.elsewhere) elsewhere.set(signature, [...(elsewhere.get(signature) ?? []), failure]);
+          const flakeReruns = events.filter((event) => event.type === 'github.ci.rerun-requested' && event.payload?.key === candidate.key
+            && ['flake-check', 'elsewhere-check', 'unchanged-after-repair'].includes(String(event.payload?.reason))).length;
+          const verdict = decideCiFault(facts.jobs, { target: targetRun?.evidence, elsewhere, changedFiles: facts.changedFiles, flakeReruns });
+          // The task repairing this workflow never waits for the target: what
+          // the target still fails is its own to fix, and nobody else's.
+          if ((verdict.fault === 'target' || verdict.fault === 'elsewhere')
+            && await repairsWorkflow(store, task, ref.slug, candidate.decision.inspection.run.name)) verdict.fault = 'repairing';
+          assessed.push({ ...candidate, facts, verdict, targetRun });
+        }
+        const rank: Record<CiFault, number> = { 'this-change': 0, repairing: 1, unproven: 2, target: 3, elsewhere: 4, infrastructure: 5 };
+        assessed.sort((a, b) => rank[a.verdict.fault] - rank[b.verdict.fault]);
+        const worst = assessed[0]!;
+        const targetName = target ?? 'the target';
+        const said = `${describeFailure(worst.verdict)}. ${describeFault(worst.verdict, targetName)}`;
+        const plainly = (next: string) => `${said} ${next}${runLinks ? `\n\n${runLinks}` : ''}`;
+        const recordedFor = (type: string, key: string) => events.some((event) => event.type === type && event.payload?.key === key);
+        const rerunsOf = (candidate: (typeof assessed)[number], reason: string, after = -1) => events.filter((event) =>
+          event.type === 'github.ci.rerun-requested' && event.payload?.key === candidate.key
+          && event.payload?.reason === reason && (event.seq ?? 0) > after);
+        const rerunRequested = (candidate: (typeof assessed)[number]) => events.some((event) => event.type === 'github.ci.rerun-requested'
+          && event.payload?.key === candidate.key && Number(event.payload?.runId) === candidate.decision.inspection.run.id
+          && Number(event.payload?.observedAttempt) === candidate.decision.inspection.run.attempt);
+        // Reruns every failing run once, for `reason`, unless already done.
+        const rerunAll = async (reason: string, waiting: string): Promise<GitHubMergeAuthorization> => {
+          for (const candidate of assessed) {
+            if (rerunRequested(candidate)) continue;
+            const rejected = await rerun(candidate, rerunsOf(candidate, reason).length + 1, reason);
+            if (rejected) return rejected;
+          }
+          // A rerun of the failed jobs is an ordinary CI wait: admission is kept.
+          return { status: 'waiting', prs: current, actorUserId, detail: plainly(waiting) };
+        };
+        // Waiting on a failure that is not this change's means someone is
+        // fixing it: one repair task per repository and failure, shared by
+        // every pull request that waits (src/integrations/shared-ci-failures.ts).
+        // People hear of it once, and only when nobody could be put on it or it
+        // has lasted hours.
+        const awaitRepair = async (reason: string): Promise<GitHubMergeAuthorization> => {
+          const repository = (await enrolledGithubRepository(task.projectId, ref.slug));
+          const onTarget = worst.verdict.fault === 'target';
+          const run = onTarget ? worst.targetRun!.run : worst.decision.inspection.run;
+          // What several branches share is fixed on the default branch, even
+          // for a sub-task that lands on its parent's.
+          const branch = onTarget || !repository ? targetName : repository.defaultBranch;
+          // The same failure before and after the branch was green is two.
+          // Unknown (GitHub did not answer): the next look asks.
+          const lastPassedRunId = await actions.listRuns(ref.slug, {
+            workflow: run.workflowId || undefined, branch, event: 'push', status: 'success', perPage: 1,
+          }).then(({ runs }) => runs.find((candidate) => candidate.branch === branch
+            && candidate.conclusion?.toLowerCase() === 'success')?.id ?? 0, () => undefined);
+          const shared: SharedFailure | undefined = repository && lastPassedRunId !== undefined ? {
+            repository, projectId: task.projectId, branch, lastPassedRunId,
+            signatures: worst.verdict.deciding.flatMap((job) => job.signatures),
+            run, onBranch: onTarget,
+            failure: describeFailure(worst.verdict), branches: worst.verdict.branches,
+          } : undefined;
+          const state = shared ? (await ensureSharedRepair(store, shared, now)) : undefined;
+          const repair = state?.repair;
+          const pointer = repair && 'taskId' in repair ? (await store.taskPointerAsync(repair.taskId)) : undefined;
+          const project = pointer ? (await store.getProject(pointer.projectId)) : undefined;
+          const organization = project?.organizationId ? (await store.getOrganization(project.organizationId)) : undefined;
+          const name = pointer ? (pointer.num != null ? `#${pointer.num}` : 'Its repair task') : '';
+          const url = pointer && project ? consoleOrigin() + taskPath(pointer, project, organization) : undefined;
+          const status = (who: string) => repair?.state === 'working' ? `${who} is fixing it`
+            : repair?.state === 'finished' ? `${who} finished, but it has not passed CI yet`
+              : repair?.state === 'starting' ? 'a task to fix it is starting'
+                : repair ? 'no task could be started to fix it' : 'its fix';
+          const summary = `Waiting for ${branch}: ${status(name)}`;
+          const linked = status(url ? `[${name}](${url})` : name);
+          if (shared && state && (await claimSharedFailureNotice(store, shared, state, now))) {
+            const why = state.repair.state === 'none' && state.repair.reason ? ` (${state.repair.reason})` : '';
+            (await record(handle.id, 'task.mentioned', { recipients: ['@admins'], by: 'tavya', ask: false,
+              text: `${branch} needs a fix in ${ref.slug}: ${linked}${why}. ${describeFailure(worst.verdict)} (${shared.run.url}).${
+                state.repair.state === 'none' ? '' : ' It has lasted over 4 hours.'} Pull requests that fail the same way wait for it.`.slice(0, 900) }));
+          }
+          return {
+            status: 'waiting', prs: current, actorUserId, releaseAdmission: true, waitReason: summary,
+            ...(repair && 'taskId' in repair && url ? { repairTask: { id: repair.taskId, ...(pointer?.num != null ? { num: pointer.num } : {}), url } } : {}),
+            detail: plainly(`${reason} Waiting for "${branch}": ${linked}. The fix is then brought into this pull request and CI runs again. Nothing for this task's agent to repair.`),
+          };
+        };
+        // A rerun asked for this very attempt: GitHub has not started it yet.
+        if (assessed.some(rerunRequested)) return { status: 'waiting', prs: current, actorUserId,
+          detail: plainly('Rerunning the failed jobs.') };
+
+        // The target was failing the same way, or other branches were, and is
+        // no longer: its fix may be all this head lacks (#597). Bring it in
+        // before anything else is tried.
+        if (worst.verdict.fault !== 'target'
+          && assessed.some((candidate) => recordedFor('github.ci.target-red', candidate.key) || recordedFor('github.ci.elsewhere-red', candidate.key))) {
+          const updated = await updateFromMovedTarget();
+          if (updated) return updated;
+        }
+        switch (worst.verdict.fault) {
+          case 'infrastructure': {
+            // Reruns since a person's last Retry CI count; each Retry starts afresh.
+            const afterRetry = Math.max(-1, ...rerunsOf(worst, 'confirmed-after-hold').map((event) => event.seq ?? -1));
+            const done = rerunsOf(worst, 'infrastructure', afterRetry).length;
+            const failedAt = Date.parse(worst.decision.inspection.run.updatedAt) || now;
+            const due = nextInfrastructureRerunAt(failedAt, done);
+            if (due === undefined) {
+              const updated = await updateFromMovedTarget();
+              if (updated) return updated;
+              return ciHold(`${said} It failed ${done + 1} times in a row, with automatic reruns in between.`, 'CI keeps failing on GitHub’s side');
+            }
+            if (now < due) return { status: 'waiting', prs: current, actorUserId, releaseAdmission: true,
+              detail: plainly(`Rerunning the failed jobs at ${new Date(due).toISOString().slice(11, 16)} UTC.`) };
+            return rerunAll('infrastructure', 'Rerunning the failed jobs.');
+          }
+          case 'unproven':
+            return rerunAll('flake-check', 'Rerunning the failed jobs once to see whether it is flaky.');
+          case 'target': {
+            const run = worst.targetRun!.run;
+            const checks = [...new Set(worst.verdict.deciding.map(describeFailedJob))];
+            if (!events.some((event) => event.type === 'github.ci.target-red' && event.payload?.key === worst.key
+              && Number(event.payload?.targetRunId) === run.id)) {
+              (await record(handle.id, 'github.ci.target-red', {
+                key: worst.key, slug: ref.slug, number: ref.number, candidateHead: ref.headSha,
+                target, targetRunId: run.id, checks,
+              }));
+            }
+            return awaitRepair(`"${targetName}" fails the same check on its own latest run (${run.url}).`);
+          }
+          case 'elsewhere': {
+            if (!rerunsOf(worst, 'elsewhere-check').length) return rerunAll('elsewhere-check', 'Rerunning the failed jobs once first.');
+            // The target may have the fix already.
+            const updated = await updateFromMovedTarget();
+            if (updated) return updated;
+            const branches = worst.verdict.branches ?? [];
+            if (!recordedFor('github.ci.elsewhere-red', worst.key))
+              (await record(handle.id, 'github.ci.elsewhere-red', { key: worst.key, slug: ref.slug, number: ref.number,
+                candidateHead: ref.headSha, branches }));
+            return awaitRepair(`It fails on ${branches.slice(0, 5).join(', ')} too.`);
+          }
+          case 'repairing':
+          case 'this-change':
+            break;
+        }
+
+        // This change's own failure. Before the agent repairs it, bring in a
+        // target that may already carry the fix: one that was failing the same
+        // way (#597), or that has since changed the files the failure names —
+        // otherwise the agent re-makes a fix master already has (#1140).
+        const revision = worst;
+        const named = new Set(revision.verdict.deciding.flatMap((job) => job.files));
+        if (named.size && target && ref.headSha && fairLanding && !reviewCi
+          && !events.some((event) => event.type === 'github.ci.target-related-change' && event.payload?.candidateHead === ref.headSha)) {
+          const moved = await inspection.api.compare(ref.slug, ref.headSha, target).catch(() => undefined);
+          const overlap = (moved?.files ?? []).filter((file) => named.has(file));
+          if (moved && moved.aheadBy > 0 && overlap.length) {
+            (await record(handle.id, 'github.ci.target-related-change', { key: revision.key, slug: ref.slug, number: ref.number,
+              candidateHead: ref.headSha, target, files: overlap.slice(0, 20) }));
+            return updateFromTarget(ref, current, (message) =>
+              `${ref.slug.toLowerCase()}#${ref.number}:${ref.headSha}:${target}:conflict:${message}`);
+          }
+        }
+        const repairRequested = recordedFor('github.ci.repair-requested', revision.key);
+        // The key pins the head, so a repair that is already recorded means
+        // Do resubmitted the exact revision: it found nothing to fix. Only a
+        // new run can change GitHub's answer, so start one (task 389). A
+        // second failure on the same revision is evidence the agent missed
+        // something, which a person must weigh.
+        if (repairRequested) {
+          const updated = await updateFromMovedTarget();
+          if (updated) return updated;
+          if (rerunsOf(revision, 'unchanged-after-repair').length)
+            return ciHold(`${describeFailure(revision.verdict)}. The agent found nothing to fix in this change, and it failed again after a rerun.`,
+              'CI failed again after a rerun');
+          return (await rerun(revision, 1, 'unchanged-after-repair'))
+            ?? { status: 'waiting', prs: current, actorUserId, detail: 'Rerunning CI' };
+        }
+        (await record(handle.id, 'github.ci.repair-requested', {
+          key: revision.key, slug: ref.slug, number: ref.number, candidateHead: ref.headSha,
+          runId: revision.decision.inspection.run.id, attempt: revision.decision.inspection.run.attempt,
+        }));
+        const why = `Why this comes to you: ${describeFailure(revision.verdict)}. ${describeFault(revision.verdict, targetName)}`
+          + ` If "${targetName}" has moved on since this branch, merge it in first and check that the failure remains: do not re-make a fix it already has.`;
+        return {
+          status: 'needs-revision', prs: current, actorUserId, detail: `${why}\n\n${detail}`,
+          brief: `${describeFailure(revision.verdict)}. ${describeFault(revision.verdict, targetName)}${runLinks ? `\n\n${runLinks}` : ''}`,
+          ...(intentAuthorizedLanding ? { repair: { kind: 'ci' as const, preserveAuthorization: true,
+            fingerprint: revision.key } } : {}),
         };
       };
       // GitHub reports BEHIND only under strict required checks, which a

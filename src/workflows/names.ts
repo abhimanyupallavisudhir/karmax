@@ -167,6 +167,8 @@ export const SIG = {
   retry: 'retry',
   /** Publish again, keeping this task's version of the files a newer version changed differently. */
   keepOwnResources: 'keepOwnResources',
+  /** A CI hold (`waitingFor.reason` `ci`): send the failure to the agent to repair. */
+  repairCi: 'repairCi',
 } as const;
 
 /** Activity → owning workflow transition after host agent-slot admission. */
