@@ -12228,6 +12228,10 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     root.querySelector('.tf-avatar-options').hidden = !avatarBox.checked;
     paintAvatarFoot();
   });
+  // Everyone covers every person: their box goes while it is ticked.
+  root.querySelector('#tf-avatar-everyone')?.addEventListener('change', (event) => {
+    root.querySelector('.tf-avatar-people').hidden = event.target.checked;
+  });
   // A fork has to be able to play some role: the last one stays ticked.
   root.querySelector('.tf-avatar-roles')?.addEventListener('change', (event) => {
     if (!root.querySelector('.tf-avatar-roles input:checked')) event.target.checked = true;
@@ -22701,6 +22705,9 @@ async function hydrateSettingsForms(scope, projectId, organizationId) {
 // Callable by lists people: an agent's task is judged as the person it acts
 // for (wiki features/avatars § Who calls an Avatār).
 const AVATAR_CALLERS_TIP = 'People; their agents’ tasks count as them.';
+// "Everyone" (`@everyone`): every task, a person behind it or not — on for an autonomous project's.
+const AVATAR_EVERYONE = '@everyone';
+const AVATAR_EVERYONE_TIP = 'Any task, also tavya’s own that act for no one — they read untrusted input like CI logs.';
 const AVATAR_DISCLAIMER = 'Forks of an Avatār act with its authorization — its level, projects, vault credentials and its creator’s GitHub account — without anyone approving it again. Anyone it is callable by can fork it, as a task’s agent, Responder or Reviewer, and a prompt injection in anything a fork reads can steer it. Give an Avatār only what you would trust all of them with.';
 
 // The roles a fork of an Avatār may play (`params.avatar.roles`; none listed: all).
@@ -22739,14 +22746,17 @@ function readJudgeSection(root) {
 // does instead — its duties are its roles, so it has one set of switches.
 function avatarSectionHtml(value, judge) {
   const setting = value && typeof value === 'object' ? value : null;
-  const callers = (setting?.callableBy?.length ? setting.callableBy : ['@project']).join(', ');
+  const everyone = !!setting?.callableBy?.includes(AVATAR_EVERYONE);
+  const callers = (setting?.callableBy?.length && !everyone ? setting.callableBy : ['@project']).join(', ');
   return `<div class="form-row" data-row="__avatar">
     <div class="tf-avatar-line">
       <label class="tf-avatar-toggle"><input type="checkbox" class="toggle" id="tf-avatar" ${setting ? 'checked' : ''}> Avatār</label>
       <span class="risk-chip">! At your own risk</span>${policyTip(AVATAR_DISCLAIMER)}
     </div>
     <div class="tf-avatar-options" ${setting ? '' : 'hidden'}>
-      <span class="tb-label">Callable by ${policyTip(AVATAR_CALLERS_TIP)}</span>${audienceComboHtml('tf-avatar-callers', callers, 'Callable by')}
+      <span class="tb-label">Callable by ${policyTip(AVATAR_CALLERS_TIP)}</span><span class="tf-avatar-callers-box">
+        <label class="tf-avatar-everyone"><input type="checkbox" id="tf-avatar-everyone" ${everyone ? 'checked' : ''}> Everyone${policyTip(AVATAR_EVERYONE_TIP)}</label>
+        <span class="tf-avatar-people" ${everyone ? 'hidden' : ''}>${audienceComboHtml('tf-avatar-callers', callers, 'Callable by')}</span></span>
       ${judge ? judgeSectionHtml(judge) : `<span class="tb-label">Forked as</span><span class="tf-avatar-roles">${AVATAR_ROLE_CHOICES.map(([role, label]) =>
         `<label><input type="checkbox" value="${role}" ${!setting?.roles?.length || setting.roles.includes(role) ? 'checked' : ''}> ${label}</label>`).join('')}</span>
       <label class="tf-avatar-forks"><input type="checkbox" id="tf-avatar-forks" ${setting?.forksMayBeAvatars ? 'checked' : ''}> Forks can be Avatārs
@@ -22756,7 +22766,8 @@ function avatarSectionHtml(value, judge) {
 }
 function readAvatarSection(root) {
   if (!root?.querySelector('#tf-avatar')?.checked) return undefined;
-  const callableBy = (root.querySelector('.tf-avatar-callers')?.value || '').split(',').map((value) => value.trim()).filter(Boolean);
+  const callableBy = root.querySelector('#tf-avatar-everyone')?.checked ? [AVATAR_EVERYONE]
+    : (root.querySelector('.tf-avatar-callers')?.value || '').split(',').map((value) => value.trim()).filter(Boolean);
   const roles = [...(root.querySelectorAll?.('.tf-avatar-roles input:checked') || [])].map((input) => input.value);
   return { callableBy: callableBy.length ? callableBy : ['@project'],
     ...(root.querySelector('#tf-avatar-forks')?.checked ? { forksMayBeAvatars: true } : {}),

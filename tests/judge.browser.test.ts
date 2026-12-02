@@ -228,6 +228,14 @@ describe('the Avatār in the Task store', () => {
       await page.screenshot({ path: path.join(shots, 'store-form.png') });
       await form.locator('.tf-avatar').screenshot({ path: path.join(shots, 'store-form-avatar.png') });
     }
+    // Callable by Everyone: off here (an ordinary project); ticked, the people box goes; unticked, it is back.
+    const everyone = form.locator('#tf-avatar-everyone');
+    expect(await everyone.isChecked()).toBe(false);
+    await everyone.check();
+    expect(await form.locator('.tf-avatar-people').isHidden()).toBe(true);
+    if (shots) await form.locator('.tf-avatar').screenshot({ path: path.join(shots, 'store-form-everyone.png') });
+    await everyone.uncheck();
+    expect(await form.locator('.tf-avatar-people').isVisible()).toBe(true);
 
     await duty('Reviews work').uncheck();
     await form.locator('.tf-avatar-callers').focus();

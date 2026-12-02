@@ -22,6 +22,14 @@ export function avatarPrincipal(id: string): string {
 /** Who may call an Avatar when its setting names nobody. */
 export const DEFAULT_AVATAR_CALLERS = ['@project'];
 
+/** Callable by "Everyone": every task, whoever it acts for — a person, their
+ * agents, or nobody (tasks tavya starts itself: the error fixer, GitHub
+ * recovery, a trigger with no person). Such tasks read untrusted input (CI
+ * logs, error reports), so a prompt injection there reaches the Avatār: off
+ * unless chosen, on for an autonomous project's, where nobody else could be
+ * asked (wiki features/avatars § Who calls an Avatār). */
+export const EVERYONE = '@everyone';
+
 /** The roles a fork can play, as an Avatār's setting lists them ("Forked
  * as"): the main agent, a Responder (or an escalation answered), a Reviewer,
  * an agent called in with @. */
@@ -72,13 +80,14 @@ export function avatarSetting(params: Record<string, unknown> | undefined): Avat
     ? record.callableBy.map(String).map((value) => value.trim()).filter(Boolean) : [];
   const roles = Array.isArray(record.roles)
     ? AVATAR_ROLES.filter((role) => (record.roles as unknown[]).includes(role)) : [];
-  return { callableBy: callableBy.length ? [...new Set(callableBy)] : [...DEFAULT_AVATAR_CALLERS],
+  // Everyone covers every other caller.
+  return { callableBy: callableBy.includes(EVERYONE) ? [EVERYONE] : callableBy.length ? [...new Set(callableBy)] : [...DEFAULT_AVATAR_CALLERS],
     ...(record.forksMayBeAvatars === true ? { forksMayBeAvatars: true } : {}),
     // Every role, or none named, is no restriction.
     ...(roles.length && roles.length < AVATAR_ROLES.length ? { roles } : {}) };
 }
 
-const CALLER = /^(@project|@all|@owners|@creator|@maintainers|@admins|@superadmins|user:[^\s,]+|@team:[^\s,]+|team:[^\s,]+)$/;
+const CALLER = /^(@everyone|@project|@all|@owners|@creator|@maintainers|@admins|@superadmins|user:[^\s,]+|@team:[^\s,]+|team:[^\s,]+)$/;
 
 /** A task-form `avatar` value, normalized; `false`/`null` clears it. Throws on
  * an unknown caller selector. */
@@ -175,11 +184,14 @@ export async function avatarAuthorizationCapabilities(
   return attenuate(avatar.authorization.capabilities, backing);
 }
 
-/** Whether a task acting for `userId` may call the Avatār — Callable by lists
- * people, and an agent's task is its person's (`Store.taskPersonUserId`). Its
- * own person always may. Groups and teams are resolved live, so a change of
- * membership changes who can call it at once. */
-export async function avatarCallableBy(store: Store, avatar: Avatar, userId: string): Promise<boolean> {
+/** Whether a task acting for `userId` (none: tavya made it for nobody) may
+ * call the Avatār — Callable by lists people, and an agent's task is its
+ * person's (`Store.taskPersonUserId`); "Everyone" is every task, a person
+ * behind it or not. Its own person always may. Groups and teams are resolved
+ * live, so a change of membership changes who can call it at once. */
+export async function avatarCallableBy(store: Store, avatar: Pick<Avatar, 'id' | 'ownerUserId' | 'callableBy'>, userId: string | undefined): Promise<boolean> {
+  if (avatar.callableBy.includes(EVERYONE)) return true;
+  if (!userId) return false;
   if (avatar.ownerUserId === userId) return true;
   if (!avatar.callableBy.length) return false;
   return (await store.humanAudience(avatar.id, avatar.callableBy)).includes(userId);
@@ -189,7 +201,7 @@ export async function avatarCallableBy(store: Store, avatar: Avatar, userId: str
  * the Avatār, in plain words naming whom it checked. */
 export async function notCallableReason(store: Store, avatar: Pick<Avatar, 'name'>, userId: string | undefined): Promise<string> {
   const name = JSON.stringify(avatar.name);
-  if (!userId) return `Avatār ${name} can't be called for this task: no person is behind it, and only people (and their agents) can call Avatārs`;
+  if (!userId) return `Avatār ${name} can't be called for this task: no person is behind it, and its Callable by isn't Everyone`;
   const person = (await store.userDisplayName(userId)) ?? userId;
   return `Avatār ${name} can't be called for this task: it acts for ${person}, who isn't on its Callable by list`;
 }
@@ -198,7 +210,7 @@ export async function notCallableReason(store: Store, avatar: Pick<Avatar, 'name
  * enabled there, and `userId` may call it. */
 export async function callableAvatar(store: Store, projectId: string, id: string | undefined,
   userId: string | undefined): Promise<Avatar | undefined> {
-  if (!id || !userId) return undefined;
+  if (!id) return undefined;
   const avatar = (await store.getAvatar(id));
   if (!avatar || avatar.projectId !== projectId || !(await avatarEnabled(store, avatar))) return undefined;
   return (await avatarCallableBy(store, avatar, userId)) ? avatar : undefined;

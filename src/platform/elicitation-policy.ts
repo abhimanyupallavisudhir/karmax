@@ -3,7 +3,9 @@
  * answer policy, set by whoever owns the account (wiki features/mcp-elicitation
  * § Answer policy):
  * - `ask`: the person (or, for a project's account, its maintainers) answers
- *   on the card. The default.
+ *   on the card. The default — but for an autonomous project's own account
+ *   (or one of a project of an autonomous organization), `avatar`: nobody is
+ *   there to answer (wiki features/autonomy).
  * - `avatar`: the project's Avatār decides, when it approves requests
  *   (src/platform/judge.ts); people may still answer first. Without one, it asks.
  * - `auto`: tavya accepts at once with the server's defaults (and a required
@@ -16,6 +18,8 @@
  * "Always allow" until someone has chosen.
  */
 import type { Store } from '../store/db.js';
+import { CONNECTION_PREFIX } from '../integrations/connection-requests.js';
+import { AUTONOMY_KEY } from '../domain/autonomous-projects.js';
 
 export const ELICITATION_POLICIES = ['ask', 'avatar', 'auto'] as const;
 export type ElicitationPolicy = typeof ELICITATION_POLICIES[number];
@@ -41,9 +45,25 @@ export function isElicitationPolicy(value: unknown): value is ElicitationPolicy 
   return typeof value === 'string' && (ELICITATION_POLICIES as readonly string[]).includes(value);
 }
 
-export async function elicitationPolicy(store: Pick<Store, 'kvGet'>, connectionId: string): Promise<ElicitationPolicyRecord> {
+/** Whether an account is a project's own, in a project that runs itself
+ * (it, or its organization, is autonomous). */
+async function autonomousAccount(store: Pick<Store, 'kvGet'> & Partial<Pick<Store, 'getProject' | 'organizationCoordinatorProject'>>,
+  connectionId: string): Promise<boolean> {
+  let projectId: string | undefined;
+  try { projectId = (JSON.parse((await store.kvGet(CONNECTION_PREFIX + connectionId)) ?? '{}') as { ownerProjectId?: string }).ownerProjectId; }
+  catch { return false; }
+  if (!projectId) return false;
+  if (await store.kvGet(AUTONOMY_KEY(projectId))) return true;
+  const organizationId = (await store.getProject?.(projectId))?.organizationId;
+  const ceo = organizationId ? await store.organizationCoordinatorProject?.(organizationId) : undefined;
+  const raw = ceo ? await store.kvGet(AUTONOMY_KEY(ceo.id)) : undefined;
+  try { return !!raw && (JSON.parse(raw) as { scope?: string }).scope === 'organization'; } catch { return false; }
+}
+
+export async function elicitationPolicy(store: Pick<Store, 'kvGet'> & Partial<Pick<Store, 'getProject' | 'organizationCoordinatorProject'>>,
+  connectionId: string): Promise<ElicitationPolicyRecord> {
   const raw = await store.kvGet(key(connectionId));
-  if (!raw) return { policy: 'ask', set: false };
+  if (!raw) return { policy: (await autonomousAccount(store, connectionId)) ? 'avatar' : 'ask', set: false };
   try {
     const record = JSON.parse(raw) as Partial<ElicitationPolicyRecord>;
     if (isElicitationPolicy(record.policy)) return { policy: record.policy, set: true, ...(record.by ? { by: record.by } : {}), ...(record.at ? { at: record.at } : {}) };

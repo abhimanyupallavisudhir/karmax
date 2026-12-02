@@ -392,3 +392,29 @@ describe('agents and the policy through the gateway', () => {
     await putPolicy('ask');
   }, 30_000);
 });
+
+describe('an autonomous project’s own app accounts: its Avatār answers their questions by default', () => {
+  it('reads unset as Avatār decides for a project account where the project or its organization runs itself; a person’s stays Ask me', async () => {
+    const store = await Store.create(':memory:');
+    await store.claimPersonalOrganization('owner');
+    const shop = await store.createProject('Shop');
+    const save = (id: string, owner: Record<string, string>) => store.kvSet(`service-connection:${id}`, JSON.stringify({ id, organizationId: 'org_personal', ...owner }));
+    await save('conn_project', { ownerProjectId: shop.id });
+    await save('conn_person', { ownerId: 'owner' });
+    expect(await elicitationPolicy(store, 'conn_project')).toEqual({ policy: 'ask', set: false });
+    // The project runs itself.
+    await store.kvSet(`autonomy:project:${shop.id}`, JSON.stringify({ scope: 'project' }));
+    expect(await elicitationPolicy(store, 'conn_project')).toEqual({ policy: 'avatar', set: false });
+    expect(await elicitationPolicy(store, 'conn_person')).toEqual({ policy: 'ask', set: false });
+    // Another project, of an organization that runs itself.
+    const lab = await store.createProject('Lab');
+    await save('conn_lab', { ownerProjectId: lab.id });
+    expect((await elicitationPolicy(store, 'conn_lab')).policy).toBe('ask');
+    const { project: hq } = await store.ensureOrganizationCoordinatorProject('org_personal');
+    await store.kvSet(`autonomy:project:${hq.id}`, JSON.stringify({ scope: 'organization' }));
+    expect((await elicitationPolicy(store, 'conn_lab')).policy).toBe('avatar');
+    // Someone's choice stands.
+    await store.kvSet('mcp-answer-policy:conn_lab', JSON.stringify({ policy: 'ask', by: 'user:owner', at: 1 }));
+    expect(await elicitationPolicy(store, 'conn_lab')).toMatchObject({ policy: 'ask', set: true });
+  });
+});

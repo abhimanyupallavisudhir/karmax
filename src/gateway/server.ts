@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { computerDefaults, saveOrganizationComputer, saveProjectComputer, splitComputerValues } from '../platform/computer-settings.js';
 import { ASK_SETTINGS, ASK_TARGETS, askTarget, coordinatorRolePrompt, COORDINATOR_ROLE_VERSION } from '../domain/coordinator.js';
 import { CEO_CREDENTIAL_GRANTS, CEO_PRINCIPAL, ceoAuthorization, ceoScopeOf, coordinatorRoleKind, ensureCeo } from '../platform/ceo.js';
@@ -12262,13 +12263,20 @@ export class Gateway {
     const file = path.join(dir, id);
     let size = 0;
     const sink = fs.createWriteStream(file, { mode: 0o600 });
+    // A write still in flight when a cancelled upload destroys the sink fails
+    // after we stopped listening; without this listener that is an uncaught
+    // error. Errors we wait on reach us through `once` and `sink.errored`.
+    sink.on('error', () => {});
     try {
       for await (const chunk of req) {
         size += (chunk as Buffer).length;
         if (size > CHANGE_LIMITS.file) throw Object.assign(new Error('Files over 512 MB can’t be uploaded here.'), { status: 413 });
-        if (!sink.write(chunk)) await new Promise<void>((resolve) => sink.once('drain', () => resolve()));
+        if (sink.errored) throw sink.errored;
+        if (!sink.write(chunk)) await once(sink, 'drain');
       }
-      await new Promise<void>((resolve, reject) => { sink.end(); sink.once('finish', resolve); sink.once('error', reject); });
+      if (sink.errored) throw sink.errored;
+      sink.end();
+      await once(sink, 'finish');
     } catch (error) {
       sink.destroy();
       fs.rmSync(file, { force: true });
