@@ -138,7 +138,7 @@ import { withPullRequestStates } from '../integrations/github-pr.js';
 import { lifecycleEventPayload } from '../domain/view-publication.js';
 import { listState } from '../domain/list-state.js';
 import { taskForkSourceIds } from '../domain/forks.js';
-import { expiredVersions, loadVersionHolders } from './data-retention.js';
+import { expiredVersions, loadFinishedHolds, loadVersionHolders, nothingToRestore, taskEnded, unreferencedCaptures, type FinishedHold } from './data-retention.js';
 import { coordinatorSetting } from '../domain/coordinator.js';
 import { STEP_ID_MAX_BYTES, type AgentStep, type StepTurn } from '../domain/agent-steps.js';
 import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, countSteps, countTurns, eventTurns, mergeCountedSteps, postgresStepTriggers,
@@ -9150,9 +9150,64 @@ export class Store {
    * checkpoint that pointed at them was pruned, or the task ended. */
   async unreferencedCheckpointRevisions(olderThan: number, limit = 100): Promise<ResourceRevision[]> {
     const referenced = (await this.referencedResourceRevisionIds());
-    return ((await this.db.prepare(`SELECT * FROM resource_revisions WHERE metadata LIKE '%"checkpoint":true%'
-      AND createdAt < ? ORDER BY createdAt`).all(olderThan)) as Parameters<typeof resourceRevisionRow>[0][])
-      .map(resourceRevisionRow).filter((revision) => !referenced.has(revision.id)).slice(0, limit);
+    // Every version, for the chains from kept captures to their fork points.
+    const revisions = ((await this.db.prepare('SELECT * FROM resource_revisions').all()) as Parameters<typeof resourceRevisionRow>[0][])
+      .map(resourceRevisionRow);
+    return unreferencedCaptures(revisions, referenced, olderThan).slice(0, limit);
+  }
+
+  /** Holds of finished tasks that nothing can need any more (data-retention.ts loadFinishedHolds). */
+  async finishedTaskHolds(endedBefore: number): Promise<FinishedHold[]> {
+    return loadFinishedHolds(async (sql) => (await this.db.prepare(sql).all()) as Array<Record<string, unknown>>, endedBefore);
+  }
+
+  /**
+   * End finished tasks' holds: release each lease, delete each baseline and
+   * delivery record. Each is rechecked first, in its own transaction: its task
+   * must still be finished with nothing to restore, and a record is deleted
+   * only if it still holds the same value. Returns the holds released.
+   */
+  async releaseFinishedHolds(holds: FinishedHold[], endedBefore: number, principalId: string): Promise<FinishedHold[]> {
+    const done: FinishedHold[] = [];
+    for (const hold of holds) {
+      const released = await this.db.transaction(async () => {
+        if (!(await this.holdStillFinished(hold, endedBefore))) return false;
+        if (hold.kind === 'lease') {
+          const lease = (await this.db.prepare(`SELECT l.attachmentId, a.projectId FROM resource_leases l
+            LEFT JOIN resource_attachments a ON a.id=l.attachmentId WHERE l.id=?`).get(hold.id)) as { attachmentId: string; projectId: string | null } | undefined;
+          const result = await this.db.prepare("UPDATE resource_leases SET state='released', releasedAt=? WHERE id=? AND state<>'released'")
+            .run(Date.now(), hold.id);
+          if (Number(result.changes) !== 1) return false;
+          await this.appendAudit({ principalId, action: 'resource:release', ...(lease?.projectId ? { scopeKey: `project:${lease.projectId}` } : {}),
+            detail: { attachmentId: lease?.attachmentId, leaseId: hold.id, taskId: hold.taskId, reason: 'task-finished' } });
+          return true;
+        }
+        return Number((await this.db.prepare('DELETE FROM kv WHERE k=? AND v=?').run(hold.id, hold.value ?? '')).changes) === 1;
+      });
+      if (released) done.push(hold);
+    }
+    return done;
+  }
+
+  /** {@link loadFinishedHolds}'s rule, for one hold, read now. */
+  private async holdStillFinished(hold: FinishedHold, endedBefore: number): Promise<boolean> {
+    const finished = async (taskId: string, worldId = taskId) => {
+      const task = (await this.db.prepare(`SELECT json_extract(lastView, '$.status') AS status, completedAt, statusChangedAt
+        FROM tasks WHERE id=?`).get(taskId)) as Record<string, unknown> | undefined;
+      if (!task || !taskEnded(task, endedBefore)) return false;
+      const world = (await this.db.prepare('SELECT state FROM world_instances WHERE worldId=? ORDER BY generation DESC LIMIT 1')
+        .get(worldId)) as { state: string } | undefined;
+      const checkpoint = await this.db.prepare('SELECT 1 FROM world_checkpoints WHERE worldId=? LIMIT 1').get(worldId);
+      return nothingToRestore(world?.state, !!checkpoint);
+    };
+    if (hold.kind === 'lease') {
+      const lease = (await this.db.prepare("SELECT revisionId, taskId, worldId FROM resource_leases WHERE id=? AND state<>'released'")
+        .get(hold.id)) as { revisionId: string | null; taskId: string; worldId: string } | undefined;
+      return !!lease && String(lease.revisionId ?? '') === hold.revisionId && await finished(lease.taskId, lease.worldId);
+    }
+    if ((await this.kvGet(hold.id)) !== hold.value) return false;
+    const [, first = '', , child = ''] = hold.id.split(':');
+    return hold.kind === 'baseline' ? finished(first) : (await finished(first)) && finished(child);
   }
 
   /** Older versions of data in managed storage whose replacement was saved
