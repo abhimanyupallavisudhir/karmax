@@ -101,7 +101,7 @@ jobs:
     needs: plan
     if: github.ref == 'refs/heads/master' && needs.plan.outputs.models == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     environment: live
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -110,6 +110,22 @@ jobs:
       - uses: ./.github/actions/install
       # Each provider's block skips itself when its key is absent.
       - run: npx vitest run tests/live-providers.test.ts
+        env:
+          KARMAX_RUN_LIVE: '1'
+          ANTHROPIC_API_KEY: ${{ secrets.LIVE_ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.LIVE_OPENAI_API_KEY }}
+      # Claude Code and Codex: high effort thinks more than low (about $0.03).
+      # OpenCode's cases need the OpenRouter key, so they run in `gateways`.
+      - run: npx vitest run tests/effort-live.test.ts
+        if: ${{ !cancelled() }}
+        env:
+          KARMAX_RUN_LIVE: '1'
+          ANTHROPIC_API_KEY: ${{ secrets.LIVE_ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.LIVE_OPENAI_API_KEY }}
+      # Claude Code, Codex and OpenCode forked at a message, in local worlds:
+      # what came after the cut is gone, a tool's result stays (a few cents).
+      - run: npx vitest run tests/fork-at-live.test.ts
+        if: ${{ !cancelled() }}
         env:
           KARMAX_RUN_LIVE: '1'
           ANTHROPIC_API_KEY: ${{ secrets.LIVE_ANTHROPIC_API_KEY }}
@@ -165,11 +181,11 @@ jobs:
           KARMAX_LIVE_QWEN_SHARE: ${{ vars.LIVE_QWEN_SHARE }}
 
   gateways:
-    name: model gateways (Claude Code and Codex via OpenRouter)
+    name: OpenRouter (model gateways, OpenCode effort)
     needs: plan
     if: github.ref == 'refs/heads/master' && needs.plan.outputs.gateways == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     environment: live
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -178,6 +194,13 @@ jobs:
       - uses: ./.github/actions/install
       # A few cents of Haiku and GPT-6 Luna; stops past KARMAX_LIVE_GATEWAY_BUDGET_USD.
       - run: npx vitest run tests/model-gateways-live.test.ts
+        env:
+          KARMAX_RUN_LIVE: '1'
+          OPENROUTER_API_KEY: ${{ secrets.LIVE_OPENROUTER_API_KEY }}
+      # OpenCode on Gemini 4 Neon: high effort thinks more than low, also in a
+      # fork (about $1.10 and 9 minutes; not under the budget above).
+      - run: npx vitest run tests/effort-live.test.ts
+        if: ${{ !cancelled() }}
         env:
           KARMAX_RUN_LIVE: '1'
           OPENROUTER_API_KEY: ${{ secrets.LIVE_OPENROUTER_API_KEY }}

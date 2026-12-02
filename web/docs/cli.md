@@ -72,7 +72,7 @@ Clone a task by its number to pick up where its agent left off:
 tavya clone my-org/my-project#42
 ```
 
-`tavya push` then sends your commits and data into the task's world. `tavya resume` continues the agent's conversation in Claude Code or Codex on your machine.
+`tavya push` then sends your commits and data into the task's world. `tavya resume` continues the agent's conversation in Claude Code or Codex on your machine. `tavya fork <task> --at <message id> --draft` saves a new task whose agent is as it was at that message, like **Fork from here** on a message.
 
 ## Tasks from the terminal
 

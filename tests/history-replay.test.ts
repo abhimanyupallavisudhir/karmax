@@ -23,6 +23,9 @@ import { historyFromJson } from './helpers/stub-task-worker.js';
 // that failed outright, each a whole closed execution.
 // Recorded at fd30b490: a Do turn that failed on infrastructure, waited out the
 // first backoff as `active` and ran again, before that wait became visible.
+// Recorded at de85885d, before Review measured which resources changed (#1153):
+// software-dev and just-do through Review with resource review, Confirm and
+// settlement, when beginResourceReview returned nothing.
 it('replays task histories recorded before history bounding', async () => {
   const workflowBundle = await bundleWorkflowCode({
     workflowsPath: fileURLToPath(new URL('../src/workflows/index.ts', import.meta.url)),
@@ -31,7 +34,7 @@ it('replays task histories recorded before history bounding', async () => {
     'history-admission-prechange', 'history-admission-justdo-prechange', 'history-long-past-threshold-prechange',
     'history-landing-duplicate-v1_20-prechange', 'history-long-v1_23-prechange', 'history-merge-queue-prechange',
     'history-subtask-barrier-prechange', 'history-merge-failed-prechange', 'history-turn-failed-prechange',
-    'history-infra-retry-prechange']) {
+    'history-infra-retry-prechange', 'history-resource-review-prechange', 'history-resource-review-justdo-prechange']) {
     const file = new URL(`./fixtures/${name}.json`, import.meta.url);
     const json = JSON.parse(fs.existsSync(file) ? fs.readFileSync(file, 'utf8')
       : zlib.gunzipSync(fs.readFileSync(new URL(`${file.href}.gz`))).toString('utf8'));

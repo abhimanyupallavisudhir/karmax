@@ -1723,9 +1723,9 @@ details.rail-widgets[open] > summary::after { transform: rotate(90deg); }
 .agent-activity time { color: currentColor; opacity: .58; font: var(--fs-10)/1.2 var(--font-ui); white-space: nowrap;  font-variant-numeric: tabular-nums; }
 
 /* A little copy control per message — faint until the bubble is hovered. */
-.msg-copy { display: inline-flex; align-items: center; justify-content: center; padding: 2px; border: 0; background: transparent; color: currentColor; opacity: 0; cursor: pointer; border-radius: 5px; transition: opacity .12s, background .12s; }
-.msg:hover .msg-copy, .msg-copy:focus-visible { opacity: .55; }
-.msg-copy:hover { opacity: 1; background: rgba(127, 127, 127, .18); }
+.msg-copy, .msg-fork { display: inline-flex; align-items: center; justify-content: center; padding: 2px; border: 0; background: transparent; color: currentColor; opacity: 0; cursor: pointer; border-radius: 5px; transition: opacity .12s, background .12s; }
+.msg:hover :is(.msg-copy, .msg-fork), :is(.msg-copy, .msg-fork):focus-visible { opacity: .55; }
+:is(.msg-copy, .msg-fork):hover { opacity: 1; background: rgba(127, 127, 127, .18); }
 .msg-copy.copied { opacity: 1; color: var(--ok, #2f9e44); }
 .msg-copy.copied::after { content: "✓"; }
 .msg-copy.copied svg { display: none; }
@@ -3327,6 +3327,10 @@ html[data-theme="dark"] .github-signin-btn:active,
 .af-resume-chosen { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: var(--fs-12); color: var(--accent); margin-top: 6px; }
 .af-resume-chosen:empty { display: none; }
 .af-resume-label { min-width: 0; }
+.fork-point-info { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; font-size: var(--fs-12); color: var(--ink-3); }
+.fork-point-info:empty { display: none; }
+.fork-point-after { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fork-point-note { color: var(--warn, var(--ink-2)); }
 .af-resume-source { color: inherit; text-decoration: underline dotted; text-underline-offset: 2px; }
 .af-resume-source:hover { text-decoration-style: solid; }
 /* Fork options each occupy their own line under the source chip. */
@@ -4410,9 +4414,10 @@ html[data-theme="dark"] .github-signin-btn:active,
 .resource-review-list { border-top:1px solid var(--line); }
 .resource-review-row { display:flex; align-items:center; gap:12px; min-height:42px; padding:5px 0; border-bottom:1px solid var(--line); }
 .resource-review-name { display:flex; flex:1; min-width:0; flex-direction:column; }
-.resource-review-name > * { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.resource-review-name > * { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .resource-review-controls { display:flex; align-items:center; gap:8px; flex-shrink:0; }
-@media (max-width:480px) { .resource-review-controls .resource-selection-state { display:none; } }
+.resource-change-size + .resource-review-path::before { content:' · '; }
+@media (max-width:480px) { .resource-review-controls .resource-selection-state, .resource-change-size + .resource-review-path { display:none; } }
 
 .text-prompt { width:min(480px,92vw); padding:20px; border:1px solid var(--line); border-radius:12px; background:var(--surface); color:var(--ink); }
 .text-prompt::backdrop { background:rgba(0,0,0,.4); }
@@ -4885,6 +4890,9 @@ input.toggle:disabled { opacity:.45; cursor:not-allowed; }
 .segmented button { padding:4px 12px; border:0; border-radius:6px; background:none; color:var(--ink-3); font-size:var(--fs-12h); cursor:pointer; }
 .segmented button:hover { color:var(--ink); }
 .segmented button[aria-pressed="true"] { background:var(--surface); color:var(--ink); font-weight:600; box-shadow:0 1px 2px rgb(0 0 0 / .1); }
+.segmented button:disabled { opacity:.45; cursor:not-allowed; }
+.tf-where-scope { flex:none; }
+.tf-where-scope button { padding:2px 9px; font-size:var(--fs-12); white-space:nowrap; }
 /* Bare fields inside cards look like every other field; any class rule wins. */
 :where(.card, .modal-card) :where(input:not([type="checkbox"], [type="radio"], [type="color"], [type="range"], [type="file"], [type="hidden"]), select, textarea) {
   padding:7px 10px; border:1px solid var(--line); border-radius:7px; background:var(--surface-2); color:var(--ink); outline:none;
@@ -5337,7 +5345,7 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 .rail .project-link, .rail .folder-toggle { align-self: stretch; min-height: 36px; }
 .btn.tool { height: 32px; }
 .btn.tool.icon { width: 32px; }
-.msg-copy { min-width: 24px; min-height: 24px; }
+.msg-copy, .msg-fork { min-width: 24px; min-height: 24px; }
 @media (pointer: coarse) {
   .icon-btn, .rail-icon, .btn.tool.icon, .rail .rail-add, .rail .rail-edit-action { min-width: 44px; min-height: 44px; }
   .rail-row, .rail .project-link, .rail .folder-toggle, .btn.tool, .btn { min-height: 44px; }
