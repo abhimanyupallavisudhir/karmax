@@ -3,6 +3,11 @@ import { Store } from '../src/store/db.js';
 import { TokenAuthority } from '../src/platform/tokens.js';
 import { followActiveGithubAccount } from '../src/platform/coordinator-github-account.js';
 import type { TaskRecord } from '../src/domain/types.js';
+import type { WorldHandle } from '../src/world/types.js';
+
+/** A world as setup leaves it: no checkout (a zero-repo co-ordinator's), or these. */
+const world = (...checkouts: string[]): WorldHandle => ({ kind: 'e2b', id: 'w', root: '/home/user/karmax', branch: 'tavya/ceo', base: 'master',
+  repos: checkouts.map((name) => ({ name, repo: `git@github.com:acme/${name}.git`, root: `/home/user/karmax/${name}`, branch: 'tavya/ceo', base: 'master' })) });
 
 // #1112: the organization CEO was pinned to the account the owner had active
 // when it started (@tshangdas), and kept handing it to its sub-tasks after the
@@ -25,6 +30,10 @@ describe('a permanent co-ordinator follows its person\'s Active GitHub account',
 
   async function coordinator(params: Record<string, unknown> = {}, lastView?: Partial<NonNullable<TaskRecord['lastView']>>) {
     const project = (await store.createProject(`Plans ${++projects}`));
+    // Setup gives every project's wiki a repository, also one a zero-repo world never clones.
+    const wiki = (await store.upsertRepository({ organizationId: project.organizationId!, provider: 'github', owner: 'acme',
+      name: `wiki-${projects}`, sshUrl: `git@github.com:acme/wiki-${projects}.git`, defaultBranch: 'main', private: true }));
+    (await store.setProjectWikiRepository(project.id, wiki.id));
     let task = (await store.createTask({ projectId: project.id, title: 'CEO (Organization Co-ordinator)', workflow: 'software-dev',
       workflowVersion: '1.30.0', params: { prompt: 'Run it', coordinator: { wakeHours: 24 }, ...params },
       createdBy: { kind: 'user', userId: 'owner' } }));
@@ -45,7 +54,7 @@ describe('a permanent co-ordinator follows its person\'s Active GitHub account',
     const subTaskBefore = (await tokens.deriveHumanDelegation(delegation.id, { taskId: 'sub-before', projectId: project.id,
       organizationId: project.organizationId }));
 
-    const followed = (await followActiveGithubAccount(deps(), task, { repositoryIds: [] }));
+    const followed = (await followActiveGithubAccount(deps(), task, world()));
 
     expect(followed.params._githubAccountId).toBe('abhimanyu');
     const delegationId = (followed.params._authorization as { delegationId: string }).delegationId;
@@ -69,48 +78,59 @@ describe('a permanent co-ordinator follows its person\'s Active GitHub account',
   it('does nothing when the account is already the Active one, or the person chose none', async () => {
     const { task, delegation } = await coordinator();
     active = 'tshangdas';
-    const same = (await followActiveGithubAccount(deps(), task, { repositoryIds: [] }));
+    const same = (await followActiveGithubAccount(deps(), task, world()));
     expect((same.params._authorization as { delegationId: string }).delegationId).toBe(delegation.id);
     active = undefined;
-    const none = (await followActiveGithubAccount(deps(), task, { repositoryIds: [] }));
+    const none = (await followActiveGithubAccount(deps(), task, world()));
     expect(none.params._githubAccountId).toBe('tshangdas');
   });
 
   it('keeps the account of a co-ordinator whose world holds repositories, or that has a pull request open', async () => {
     const withRepositories = (await coordinator());
-    expect((await followActiveGithubAccount(deps(), withRepositories.task, { repositoryIds: ['repo_karmax'] }))
+    expect((await followActiveGithubAccount(deps(), withRepositories.task, world('karmax')))
       .params._githubAccountId).toBe('tshangdas');
     const withPr = (await coordinator({}, { prs: [{ repo: 'karmax', slug: 'acme/karmax', number: 7, url: 'https://github.test/acme/karmax/pull/7',
       state: 'open', merged: false, headSha: 'h' }] }));
-    expect((await followActiveGithubAccount(deps(), withPr.task, { repositoryIds: [] })).params._githubAccountId).toBe('tshangdas');
+    expect((await followActiveGithubAccount(deps(), withPr.task, world())).params._githubAccountId).toBe('tshangdas');
+  });
+
+  // The CEO's world was made on 2026-11-27, when setup recorded the project
+  // wiki in `meta.repositoryIds` although a zero-repo world never checks it out
+  // (#1160 fixed that for new worlds only), and the project has a wiki
+  // repository. What a world holds is its checkouts, nothing else.
+  it('follows from a world that checked nothing out, whatever its older meta or its project\'s wiki say', async () => {
+    const { task } = await coordinator();
+    const followed = (await followActiveGithubAccount(deps(), task, { ...world(), meta: { repositoryIds: ['repo_wiki'] } }));
+    expect(followed.params._githubAccountId).toBe('abhimanyu');
+    expect(await store.eventsOfTypes(task.id, ['github.account.kept'])).toEqual([]);
   });
 
   it('says why it keeps another account than the Active one, once per reason', async () => {
     const { task } = await coordinator();
     const kept = async () => (await store.eventsOfTypes(task.id, ['github.account.kept'])).map((event) => event.payload);
-    (await followActiveGithubAccount(deps(), task, { repositoryIds: ['repo_karmax'] }));
-    (await followActiveGithubAccount(deps(), task, { repositoryIds: ['repo_karmax'] }));
+    (await followActiveGithubAccount(deps(), task, world('karmax')));
+    (await followActiveGithubAccount(deps(), task, world('karmax')));
     expect(await kept()).toEqual([{ reason: 'repositories', account: 'tshangdas', active: 'abhimanyu' }]);
     // Nothing to say once it is on the Active account, or there is none.
     active = 'tshangdas';
-    (await followActiveGithubAccount(deps(), task, { repositoryIds: ['repo_karmax'] }));
+    (await followActiveGithubAccount(deps(), task, world('karmax')));
     expect(await kept()).toHaveLength(1);
     // A new reason is said again; following leaves no such record.
     active = 'abhimanyu';
     const withPr = (await coordinator({}, { prs: [{ repo: 'karmax', slug: 'acme/karmax', number: 7, url: 'https://github.test/acme/karmax/pull/7',
       state: 'open', merged: false, headSha: 'h' }] }));
-    (await followActiveGithubAccount(deps(), withPr.task, { repositoryIds: [] }));
+    (await followActiveGithubAccount(deps(), withPr.task, world()));
     expect((await store.eventsOfTypes(withPr.task.id, ['github.account.kept']))[0]?.payload).toMatchObject({ reason: 'pull-request' });
-    (await followActiveGithubAccount(deps(), task, { repositoryIds: [] }));
+    (await followActiveGithubAccount(deps(), task, world()));
     expect(await kept()).toHaveLength(1);
   });
 
   it('never moves an ordinary task, nor one whose permission was withdrawn', async () => {
     const ordinary = (await coordinator({ coordinator: undefined }));
-    expect((await followActiveGithubAccount(deps(), ordinary.task, { repositoryIds: [] })).params._githubAccountId).toBe('tshangdas');
+    expect((await followActiveGithubAccount(deps(), ordinary.task, world())).params._githubAccountId).toBe('tshangdas');
     const withdrawn = (await coordinator());
     (await tokens.revokeTaskDelegation(withdrawn.task.id));
-    const after = (await followActiveGithubAccount(deps(), withdrawn.task, { repositoryIds: [] }));
+    const after = (await followActiveGithubAccount(deps(), withdrawn.task, world()));
     expect(after.params._githubAccountId).toBe('tshangdas');
     expect((after.params._authorization as { delegationId: string }).delegationId).toBe(withdrawn.delegation.id);
   });
