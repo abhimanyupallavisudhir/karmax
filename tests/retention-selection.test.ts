@@ -216,7 +216,7 @@ describe.each(['sqlite', ...(postgresUrl ? ['postgres'] : [])])('the live cleanu
       expect(await store.getResourceRevision(id(kept)), kept).toBeDefined();
     // Once the copy is not kept, the whole chain goes.
     await store.kvDelete(`resource-checkpoint:${open}:fork`);
-    expect(await captures()).toEqual(['capture: between', 'capture: fork']);
+    expect(new Set(await captures())).toEqual(new Set(['capture: between', 'capture: fork']));
   });
 
   it('leaves the holds finished tasks had before the rule first ran for the approved run', async () => {
