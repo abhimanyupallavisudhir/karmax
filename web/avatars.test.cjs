@@ -26,7 +26,7 @@ function section(value) {
     policyTip: (text) => `<button class="info-dot" title="${text}">ⓘ</button>`,
     audienceComboHtml: (className, value) => `<input class="${className}" value="${value}">`,
   });
-  vm.runInContext(`${constant('AVATAR_DISCLAIMER')}\n${constant('AVATAR_ROLE_CHOICES')}\n${fn('avatarSectionHtml')}`, context);
+  vm.runInContext(`${constant('AVATAR_DISCLAIMER')}\n${constant('AVATAR_CALLERS_TIP')}\n${constant('AVATAR_ROLE_CHOICES')}\n${fn('avatarSectionHtml')}`, context);
   return context.avatarSectionHtml(value);
 }
 
@@ -37,6 +37,8 @@ test('the form’s Avatar row: the setting, its red risk label and full disclaim
   assert.match(off, /<span class="risk-chip">! At your own risk<\/span><button class="info-dot" title="Forks of an Avatār act with its authorization/);
   assert.match(off, /class="tf-avatar-options" hidden/);
   assert.match(off, /class="tf-avatar-callers" value="@project"/, 'callable by the project by default');
+  // Callable by lists people, and says so in one line: an agent's task is its person's.
+  assert.match(off, /<span class="tb-label">Callable by <button class="info-dot" title="People; their agents’ tasks count as them.">ⓘ<\/button><\/span>/);
   const on = section({ callableBy: ['@maintainers', 'user:dev'], forksMayBeAvatars: true });
   assert.match(on, /id="tf-avatar" checked/);
   assert.match(on, /class="tf-avatar-options" >/);
