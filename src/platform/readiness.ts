@@ -201,7 +201,8 @@ async function computeReadiness(deps: ReadinessDeps, organizationId: string): Pr
   // A self-hosted installation runs tasks on its own machine.
   if (!deps.hosted) return { ready: true, local: true, managed: false, own: false };
   if (!deps.providerConnections) return { ready: false, local: false, managed: false, own: false, need: 'computer' };
-  const options = await new ComputeRouter(deps.store, deps.providerConnections).options(organizationId);
+  // Only a look: opening a form asks auto top-up for nothing.
+  const options = await new ComputeRouter(deps.store, deps.providerConnections).options(organizationId, {}, { peek: true });
   const managed = options.some((option) => option.funding === 'managed' && !option.outOfCredit);
   const own = options.some((option) => option.funding === 'own');
   const outOfCredit = !managed && !own ? options.find((option) => option.outOfCredit)?.outOfCredit : undefined;
