@@ -37,6 +37,7 @@ describe('service limits API authorization', () => {
   const call = (token: string, method: string, route = '/api/settings/service-limits', body?: unknown) =>
     fetch(`${base}${route}`, { method, headers: as(token), ...(body ? { body: JSON.stringify(body) } : {}) });
   const tokenFor: Record<string, string> = {};
+  const retentionCalls: unknown[] = [];
 
   beforeAll(async () => {
     home = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-service-limits-api-'));
@@ -51,6 +52,8 @@ describe('service limits API authorization', () => {
       storageReconciler: new ObjectReconciler({ store, mode: 'delete',
         objects: new DeferredDeleteObjectStore(new LocalObjectStore(path.join(home, 'objects')), store, { delayMs: 0 }) }),
       agentInfo: { provider: 'mock', reason: 'service limits test' }, worlds: new WorldRegistry(),
+      managedStorage: { previewEarlierHolds: async () => ({ holds: [], items: [{ revisionId: 'rev_1' }] }),
+        releaseApproved: async (approved: unknown, options: unknown) => { retentionCalls.push({ approved, options }); return { refused: false }; } },
     } as any);
     const running = await gateway.listen(await findFreePortFrom(48_500));
     base = running.url;
@@ -99,6 +102,22 @@ describe('service limits API authorization', () => {
     expect(fs.existsSync(orphan)).toBe(true);
     const last = (await (await call(tokenFor.reader!, 'GET', '/api/settings/storage-reconciliation')).json()) as { report: { orphans: { count: number } } };
     expect(last.report.orphans.count).toBe(1);
+  });
+
+  it('lists and runs the approved release of finished tasks\' earlier data holds for installation operators only', async () => {
+    const route = '/api/settings/storage-retention/earlier-holds';
+    expect(routeCapability('GET', route)).toBe('settings:read');
+    expect(routeCapability('POST', route)).toBe('settings:write');
+    expect(PLATFORM_API_CATALOG.installation.some((entry: string) => entry.startsWith(`GET|POST ${route} `))).toBe(true);
+    for (const who of ['tenantOwner', 'projectAgent']) expect((await call(tokenFor[who]!, 'GET', route)).status).toBe(403);
+    for (const who of ['tenantOwner', 'projectAgent', 'reader'])
+      expect((await call(tokenFor[who]!, 'POST', route, { holds: [], revisions: [] })).status).toBe(403);
+    expect(retentionCalls).toEqual([]);
+    expect(await (await call(tokenFor.reader!, 'GET', route)).json()).toEqual({ holds: [], items: [{ revisionId: 'rev_1' }] });
+    expect((await call(tokenFor.agent!, 'POST', route, { holds: 'all' })).status).toBe(400);
+    const ran = await call(tokenFor.agent!, 'POST', route, { holds: ['lease:l:r'], revisions: ['r'], batch: 5, dryRun: true });
+    expect(ran.status).toBe(200);
+    expect(retentionCalls).toEqual([{ approved: { holds: ['lease:l:r'], revisions: ['r'] }, options: { dryRun: true, batch: 5 } }]);
   });
 
   it('shows the page to installation readers and operators only', async () => {

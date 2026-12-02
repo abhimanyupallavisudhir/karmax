@@ -23,13 +23,19 @@ import { collectStartupProbe, StartupProtocolTrace } from './startup-diagnostics
 import { AgentToolsUnavailable } from './limits.js';
 import { BRAND } from '../domain/brand.js';
 import { acpHomeEnv, isAcpProvider } from './provider-registry.js';
-import { OPENCODE_PACKAGE as PINNED_OPENCODE_PACKAGE } from './acp-packages.js';
+import { bearerRefresh } from './opencode-logins.js';
+import { ANTIGRAVITY_BUILDS, ANTIGRAVITY_VERSION, KIMI_CODE_PACKAGE, OPENCODE_PACKAGE as PINNED_OPENCODE_PACKAGE } from './acp-packages.js';
+import { isKimiCredential, kimiSandboxCredential } from './acp-harnesses.js';
+import { antigravitySandboxCredential } from './antigravity-logins.js';
+import { ANTIGRAVITY_TOKEN_FILE } from './provider-registry.js';
 
 // CheckpointService already excludes this injection surface. Keep it under the
 // world root only because every remote provider exposes that portable write API.
-const REMOTE_ROOT = '.karmax-injection/agent';
+/** Where every agent home (and the memory guard) lives in a cloud world. */
+export const REMOTE_ROOT = '.karmax-injection/agent';
 const CODEX_PACKAGE = process.env.KARMAX_REMOTE_CODEX_PACKAGE ?? PINNED_CODEX_PACKAGE;
 const opencodePackage = () => process.env.KARMAX_REMOTE_OPENCODE_PACKAGE ?? PINNED_OPENCODE_PACKAGE;
+const kimiPackage = () => process.env.KARMAX_REMOTE_KIMI_PACKAGE ?? KIMI_CODE_PACKAGE;
 const REMOTE_NODE_VERSION = process.env.KARMAX_REMOTE_NODE_VERSION ?? PINNED_REMOTE_NODE_VERSION;
 const REMOTE_NPM_VERSION = process.env.KARMAX_REMOTE_NPM_VERSION ?? PINNED_REMOTE_NPM_VERSION;
 const READY = '\u001eKARMAX_AGENT_READY\u001e';
@@ -70,6 +76,17 @@ export interface RemoteAgentHome {
   unavailableTools?: string[];
 }
 
+export interface SeedOptions {
+  /** 'none': prepare no browser tools, whatever the login's config names. */
+  browser?: 'none';
+  onStartupStep?: (step: string) => Promise<void>;
+  /** Go on without browser tools that cannot be made ready (a retry). */
+  toolsOptional?: boolean;
+  /** The agent this home is seeded for ({@link remoteAgentProcessFiles}): a
+   * Codex bootstrap stops this agent's earlier writer, never another's. */
+  agent?: string;
+}
+
 /** Seed the leased subscription credentials/config into this task's persistent
  * sandbox. Provider session/cache directories are deliberately left sandbox-
  * local. OAuth remains control-plane-owned: every turn replaces the sandbox
@@ -81,8 +98,8 @@ export interface RemoteAgentHome {
  * config files upload beside it. History the sandbox already holds byte for
  * byte is not sent again (AD-13). */
 export async function seedRemoteAgentHome(world: World, provider: Provider, localHome: string,
-  session?: string, browserOverride?: 'none', onStartupStep?: (step: string) => Promise<void>,
-  toolsOptional = false): Promise<RemoteAgentHome> {
+  session?: string, options: SeedOptions = {}): Promise<RemoteAgentHome> {
+  const { browser: browserOverride, onStartupStep, toolsOptional = false, agent } = options;
   if (!localHome) throw new Error(`${provider} subscription has no config home to seed`);
   const relative = remoteAgentHomeRelative(provider, localHome);
   const absolute = path.posix.join(world.handle.root, relative);
@@ -100,7 +117,7 @@ export async function seedRemoteAgentHome(world: World, provider: Provider, loca
     const content = controlledAuth ? remoteAuthProjection(provider, file.relative, file.content) : file.content;
     await world.writeFileBuffer(target, content);
   }
-  const request = bootstrapRequest(world, provider, absolute, session, history);
+  const request = bootstrapRequest(world, provider, absolute, session, history, agent);
   // The bootstrap also stops a previous writer and protects the home, so
   // nothing below lands before either. One prewarmed for this very home,
   // session and history is used once; a failed one is rerun at once, and one
@@ -167,7 +184,7 @@ export async function seedRemoteAgentHome(world: World, provider: Provider, loca
  * turn's browser smoke test. The seed reuses the home half when provider,
  * home and session match; connection preparation reuses the rest. */
 export function prewarmRemoteAgentHome(world: World, provider: Provider, localHome: string | undefined, session?: string,
-  mcpConnections?: readonly string[]): void {
+  mcpConnections?: readonly string[], agent?: string): void {
   const runtimeWorld = world.withoutProjectEnvironment?.() ?? world;
   if (!isRemoteAgentWorld(runtimeWorld) || bootstraps.has(runtimeWorld)) return;
   const browser = mcpConnections ? mcpConnections.some((id) => id.startsWith('browser:')) : !!localHome && !!configuredBrowser(localHome, provider);
@@ -179,7 +196,7 @@ export function prewarmRemoteAgentHome(world: World, provider: Provider, localHo
       ? acpBootstrapRequest(runtimeWorld, provider, path.posix.join(runtimeWorld.handle.root, remoteAcpHomeRelative(provider, localHome)), session)
       : localHome
       ? bootstrapRequest(runtimeWorld, provider, path.posix.join(runtimeWorld.handle.root, remoteAgentHomeRelative(provider, localHome)),
-        session, hostHistoryFiles(localHome, provider, session))
+        session, hostHistoryFiles(localHome, provider, session), agent)
       : { key: '' };
     const bootstrap = runBootstrap(runtimeWorld, { ...request, browser });
     bootstrap.catch(() => undefined);
@@ -257,9 +274,10 @@ interface RemoteBootstrap {
 
 interface BootstrapRequest {
   key: string;
-  /** The agent home: its previous writer is stopped (Codex) and it is made private. */
+  /** The agent home: it is made private. */
   home?: string;
-  quiesce?: boolean;
+  /** Stop this agent's earlier writer in `home` first (Codex). */
+  quiesce?: { agent: string };
   inventory?: HistoryInventoryRequest;
   systemCodexConfig?: boolean;
   /** Probe the browser tools' readiness (LT-22). */
@@ -269,18 +287,20 @@ interface BootstrapRequest {
   /** An npm package whose CLI the turn will run: fetched into npx's cache now,
    * beside prompt preparation, unless the template bakes that version. */
   warm?: { spec: string; bin: string; version: string };
+  /** A CLI that is not an npm package (Antigravity): the shell that installs it. */
+  install?: string;
 }
 
 interface HistoryInventoryRequest { home: string; provider: Provider; session: string; known: Record<string, number> }
 
 function bootstrapRequest(world: World, provider: Provider, absolute: string, session: string | undefined,
-  history: Array<{ relative: string; content: Buffer }>): BootstrapRequest {
+  history: Array<{ relative: string; content: Buffer }>, agent?: string): BootstrapRequest {
   const known: Record<string, number> = {};
   for (const file of history) known[historyKey(provider, file.relative)] = file.content.length;
   return {
-    key: JSON.stringify([world.handle.root, provider, absolute, session ?? null, known]),
+    key: JSON.stringify([world.handle.root, provider, absolute, session ?? null, known, agent ?? null]),
     home: absolute,
-    ...(provider === 'codex' ? { quiesce: true, systemCodexConfig: true } : {}),
+    ...(provider === 'codex' ? { systemCodexConfig: true, ...(agent ? { quiesce: { agent } } : {}) } : {}),
     ...(session ? { inventory: { home: absolute, provider, session, known } } : {}),
   };
 }
@@ -317,6 +337,43 @@ function syncedCodexHistory(relative: string, history: Array<{ relative: string;
  * so the agent the launcher becomes has the identity the launcher recorded. */
 const PROCESS_IDENTITY = `identity() { s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1; s=\${s##*) }; set -- $s; `
   + `[ -n "\${20:-}" ] && printf '%s:%s' "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" "\${20}"; }`;
+
+/** Shell function: `stop_recorded PIDFILE` stops the process a launcher
+ * recorded in PIDFILE, if that very process (boot and start time) still runs,
+ * with its process group, and removes the record. */
+const STOP_RECORDED = `stop_recorded() { [ -s "$1" ] || return 0; read -r old launched id < "$1"; case "$old" in ''|*[!0-9]*) ;; *) `
+  + `if [ -n "\${id:-}" ] && [ "$(identity "$old")" = "$id" ]; then kill -TERM -- "-$old" 2>/dev/null || kill -TERM "$old" 2>/dev/null || true; `
+  + `i=0; while kill -0 "$old" 2>/dev/null && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i+1)); done; kill -KILL -- "-$old" 2>/dev/null || kill -KILL "$old" 2>/dev/null || true; fi;; esac; rm -f "$1"; }`;
+
+/** Where an agent's process is recorded in its login's sandbox home, and its
+ * stderr kept. Each launch stops what its agent's previous attempt left
+ * running (a worker that died mid-turn), so that two writers never share one
+ * session. Several agents of one login may work in one world at once: a
+ * task's Do agent and its pull request's Reviewer, a Responder, an @-called
+ * agent. One record per home let the Reviewer's launch stop the working Do
+ * agent (exit 143, tavya-error a4e530f886122123), so each agent has its own.
+ * `agent` is `<task id>:<participant>` (TurnInput.agent). */
+export function remoteAgentProcessFiles(home: string, agent: string): { pidFile: string; stderr: string } {
+  const id = agentRecordId(agent);
+  return { pidFile: path.posix.join(home, `karmax-agent-${id}.pid`), stderr: path.posix.join(home, `agent-stderr-${id}.log`) };
+}
+
+/** The id an agent's process files carry (`karmax-agent-<id>.pid`,
+ * `agent-stderr-<id>.log`) for `agent` = `<task id>:<participant>`. */
+export function agentRecordId(agent: string): string {
+  return crypto.createHash('sha256').update(agent).digest('hex').slice(0, 16);
+}
+
+/** This turn's agent, as {@link remoteAgentProcessFiles} names it: the
+ * activity's `<task id>:<participant>`, else the task and role. */
+export function turnAgent(input: { agent?: string; role: string; world: World }, ctx: { taskId?: string }): string {
+  return input.agent ?? `${ctx.taskId ?? input.world.handle.id}:${input.role}`;
+}
+
+/** The one record per home that releases before {@link remoteAgentProcessFiles}
+ * kept. No launcher writes it now, so a process it still names was started by
+ * a worker that a deploy replaced: an orphan, whichever agent it was. */
+export const LEGACY_PID_FILE = 'karmax-agent.pid';
 
 /** The launcher's status when the agent's CLI still does not run after
  * {@link REMOTE_CLI_INSTALLS} fresh installs (sysexits' EX_UNAVAILABLE). */
@@ -371,7 +428,7 @@ async function runBootstrap(world: World, request: Omit<BootstrapRequest, 'key'>
     // A single-repo world's root is itself a checkout. Keep injected auth out of
     // `git add -A` without modifying the user's tracked .gitignore.
     "exclude=$(git rev-parse --git-path info/exclude 2>/dev/null) && mkdir -p \"$(dirname \"$exclude\")\" && { grep -qxF '.karmax-injection/' \"$exclude\" 2>/dev/null || printf '%s\\n' '.karmax-injection/' >> \"$exclude\"; } || true",
-    ...(request.home && request.quiesce ? [`( ${quiesceCommand(request.home, issued)} ) || exit ${BOOTSTRAP_QUIESCE}`] : []),
+    ...(request.home && request.quiesce ? [`( ${quiesceCommand(request.home, request.quiesce.agent, issued)} ) || exit ${BOOTSTRAP_QUIESCE}`] : []),
     // Credentials land only inside private directories: upload creates files
     // and directories with the sandbox's default modes.
     ...(request.home ? [`( mkdir -p ${quote(request.home)} && find ${quote(request.home)} -type d -exec chmod 700 {} + && find ${quote(request.home)} -type f -exec chmod 600 {} + ) || exit ${BOOTSTRAP_PROTECT}`,
@@ -385,6 +442,7 @@ async function runBootstrap(world: World, request: Omit<BootstrapRequest, 'key'>
     // Never fails the bootstrap: the launcher resolves the package again and reports.
     ...(request.warm ? [`if ! ${quote(`/opt/karmax/bin/${request.warm.bin}`)} --version 2>/dev/null | grep -Fq -- ${quote(request.warm.version)}; then `
       + `( export PATH=${quote(runtime.bin)}:"$PATH"; npx ${NPX_INSTALL} --package=${quote(request.warm.spec)} -c true ) >/dev/null 2>&1 || true; fi`] : []),
+    ...(request.install ? [`( ${request.install} ) >/dev/null 2>&1 || true`] : []),
     'exit 0',
   ].join('\n');
   const result = await world.exec('bash', ['-lc', command], { timeoutMs: 5 * 60_000 });
@@ -537,8 +595,41 @@ function acpBootstrapRequest(world: World, provider: Provider, absolute: string,
     key: JSON.stringify([world.handle.root, provider, absolute, session ?? null, 'acp']),
     home: absolute,
     ...(session && validAcpSessionId(session) ? { acpSession: { home: absolute, session } } : {}),
-    warm: { spec, bin: provider, version: spec.slice(spec.lastIndexOf('@') + 1) },
+    ...(provider === 'antigravity' ? { install: antigravityInstall(world) }
+      : { warm: { spec, bin: provider, version: spec.slice(spec.lastIndexOf('@') + 1) } }),
   };
+}
+
+/** Where a sandbox keeps the pinned Antigravity CLI: the injection surface,
+ * which no checkpoint holds (a restored world fetches it again). */
+const antigravityDirectory = (world: World) =>
+  path.posix.join(world.handle.root, REMOTE_ROOT, 'tools', 'antigravity', ANTIGRAVITY_VERSION);
+
+/**
+ * Shell that leaves the pinned Antigravity CLI at "$bin": Google's build for
+ * this machine, downloaded once and refused unless its sha512 is the one
+ * Google's release manifest gave (acp-packages.ts). It is not on npm, so this
+ * is its `npx`. Exit {@link REMOTE_CLI_UNAVAILABLE} when it cannot be had.
+ */
+export function antigravityInstall(world: World): string {
+  const dir = antigravityDirectory(world);
+  const builds = Object.entries(ANTIGRAVITY_BUILDS).filter(([name]) => name.startsWith('linux-'))
+    .map(([name, build]) => `${name}) url=${quote(build.url)}; sum=${quote(build.sha512)};;`).join(' ');
+  return [
+    `dir=${quote(dir)}; bin="$dir/antigravity"`,
+    'if [ ! -x "$bin" ]; then',
+    'case "$(uname -m)" in x86_64|amd64) a=x64;; aarch64|arm64) a=arm64;; *) a=unknown;; esac',
+    'if ldd /bin/ls 2>&1 | grep -q musl; then a="$a-musl"; fi',
+    `case "linux-$a" in ${builds} *) echo 'Antigravity has no build for this machine' >&2; exit ${REMOTE_CLI_UNAVAILABLE};; esac`,
+    'mkdir -p "$(dirname "$dir")" && tmp=$(mktemp -d "$dir.XXXXXX") || exit ' + REMOTE_CLI_UNAVAILABLE,
+    'if command -v curl >/dev/null 2>&1; then curl -fsSL --retry 2 -o "$tmp/cli.tgz" "$url"; else wget -q -O "$tmp/cli.tgz" "$url"; fi'
+      + ' && printf \'%s  %s\\n\' "$sum" "$tmp/cli.tgz" | sha512sum -c - >/dev/null 2>&1'
+      + ' && tar -xzf "$tmp/cli.tgz" -C "$tmp" antigravity && rm -f "$tmp/cli.tgz" && chmod 755 "$tmp/antigravity"'
+      + ` || { rm -rf "$tmp"; echo 'could not install the Antigravity CLI ${ANTIGRAVITY_VERSION}' >&2; exit ${REMOTE_CLI_UNAVAILABLE}; }`,
+    // A turn beside this one may have installed it meanwhile: the same verified build.
+    'if [ -e "$dir" ]; then rm -rf "$tmp"; else mv "$tmp" "$dir"; fi',
+    'fi',
+  ].join('\n');
 }
 
 export interface RemoteAcpHome {
@@ -810,6 +901,8 @@ export function isControlPlaneAuth(provider: Provider, relative: string): boolea
   // those turns authenticate as whoever it chose.
   if (normalized === KARMAX_TOKEN_FILE) return true;
   if (provider === 'opencode') return normalized === 'data/opencode/auth.json';
+  if (provider === 'kimi') return isKimiCredential(normalized);
+  if (provider === 'antigravity') return normalized === ANTIGRAVITY_TOKEN_FILE.split(path.sep).join('/');
   return provider === 'codex'
     ? normalized === 'auth.json'
     : provider === 'claude'
@@ -821,6 +914,8 @@ export function isControlPlaneAuth(provider: Provider, relative: string): boolea
  * its otherwise-valid access token. Claude's SDK has an explicit host refresh
  * callback, so its refresh token is removed completely. */
 export function remoteAuthProjection(provider: Provider, relative: string, content: Buffer): Buffer {
+  if (provider === 'kimi' && isControlPlaneAuth(provider, relative)) return kimiSandboxCredential(content);
+  if (provider === 'antigravity' && isControlPlaneAuth(provider, relative)) return antigravitySandboxCredential(content);
   try {
     const parsed = JSON.parse(content.toString('utf8'));
     if (provider === 'codex' && isControlPlaneAuth(provider, relative)) {
@@ -831,9 +926,11 @@ export function remoteAuthProjection(provider: Provider, relative: string, conte
       delete parsed.refresh_token;
       delete parsed.refreshToken;
     } else if (provider === 'opencode' && isControlPlaneAuth(provider, relative)) {
-      // API-key and well-known entries carry no rotating secret.
-      for (const entry of Object.values<Record<string, unknown> | null>(parsed && typeof parsed === 'object' ? parsed : {})) {
-        if (!entry || typeof entry !== 'object' || entry.type !== 'oauth') continue;
+      // API-key and well-known entries carry no rotating secret; nor does an
+      // entry whose `refresh` is the bearer credential itself (GitHub Copilot:
+      // OpenCode calls Copilot with it, and nothing ever rotates it).
+      for (const [vendor, entry] of Object.entries<Record<string, unknown> | null>(parsed && typeof parsed === 'object' ? parsed : {})) {
+        if (!entry || typeof entry !== 'object' || entry.type !== 'oauth' || bearerRefresh(vendor, entry)) continue;
         entry.refresh = OPENCODE_REMOTE_REFRESH_SENTINEL;
         delete entry.refreshToken;
         delete entry.refresh_token;
@@ -889,7 +986,13 @@ export function remoteAgentEnv(provider: Provider, home: string, source: Record<
     'CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS',
     'ANTHROPIC_BASE_URL', 'OPENAI_BASE_URL', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
     // OpenCode's turn configuration (system prompt by `{file:}` reference).
-    ...(provider === 'opencode' ? ['OPENCODE_CONFIG_CONTENT', 'OPENCODE_DISABLE_AUTOUPDATE', 'OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX'] : []),
+    ...(provider === 'opencode' ? ['OPENCODE_CONFIG_CONTENT', 'OPENCODE_DISABLE_AUTOUPDATE', 'OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX', 'OPENCODE_ENABLE_EXA'] : []),
+    // Kimi Code's documented turn-scoped model channel (an API-key turn) and
+    // endpoints; Antigravity's Gemini endpoint.
+    ...(provider === 'kimi' ? ['KIMI_CODE_NO_AUTO_UPDATE', 'KIMI_MODEL_NAME', 'KIMI_MODEL_API_KEY', 'KIMI_MODEL_PROVIDER_TYPE',
+      'KIMI_MODEL_BASE_URL', 'KIMI_MODEL_THINKING_EFFORT', 'KIMI_WEB_SEARCH_BASE_URL', 'KIMI_WEB_SEARCH_API_KEY',
+      'KIMI_CODE_BASE_URL', 'KIMI_CODE_OAUTH_HOST'] : []),
+    ...(provider === 'antigravity' ? ['GOOGLE_GEMINI_BASE_URL'] : []),
     ...forward.filter((name) => /^[A-Z_][A-Z0-9_]*$/.test(name)),
   ])) {
     if (key in homeEnv) continue;
@@ -920,6 +1023,9 @@ export function remoteAgentCommand(provider: Provider, command: string, args: st
     return { command: 'npx', args: ['--yes', packageSpec, ...forwarded] };
   }
   if (provider === 'opencode') return { command: 'npx', args: ['--yes', opencodePackage(), ...args] };
+  if (provider === 'kimi') return { command: 'npx', args: ['--yes', kimiPackage(), ...args] };
+  // Not on npm: installed from Google's release (`antigravityInstall`).
+  if (provider === 'antigravity') return { command: 'release', args: ['--release', `antigravity@${ANTIGRAVITY_VERSION}`, ...args] };
   if (provider !== 'codex') throw new Error(`the ${provider} agent has no remote (cloud sandbox) package`);
   return { command: 'npx', args: ['--yes', CODEX_PACKAGE, ...args] };
 }
@@ -962,6 +1068,10 @@ export function spawnRemoteAgentProcess(opts: {
   /** The agent's home in the sandbox, for its pidfile and logs. Claude and
    * Codex name it in their environment already. */
   home?: string;
+  /** Who this process is: `<task id>:<participant>` ({@link remoteAgentProcessFiles}).
+   * The launcher stops this agent's earlier process and records itself. Without
+   * it (a one-off command such as `codex mcp list`) it does neither. */
+  agent?: string;
   /** ACP harnesses run under the relay (`acp-relay.mjs`), which also serves
    * the turn's control socket over this PTY. Absolute sandbox paths. */
   relay?: { script: string; socket: string };
@@ -970,9 +1080,10 @@ export function spawnRemoteAgentProcess(opts: {
 }): RemoteSpawnedProcess {
   const executable = remoteAgentCommand(opts.provider, opts.command, opts.args);
   const home = opts.home ?? opts.env[opts.provider === 'codex' ? 'CODEX_HOME' : 'CLAUDE_CONFIG_DIR']!;
-  const pidFile = path.posix.join(home, 'karmax-agent.pid');
-  const stderr = path.posix.join(home, 'agent-stderr.log');
-  const startupTrace = path.posix.join(home, `startup-${crypto.randomUUID()}.log`);
+  const spawnId = crypto.randomUUID();
+  const recorded = opts.agent ? remoteAgentProcessFiles(home, opts.agent) : undefined;
+  const stderr = recorded?.stderr ?? path.posix.join(home, `agent-stderr-${spawnId}.log`);
+  const startupTrace = path.posix.join(home, `startup-${spawnId}.log`);
   // Separate per-spawn journal: a retry cannot overwrite the failed launch's
   // milestones. All labels are constants; no arguments or environments enter it.
   const trace = (phase: string) => `printf '{"phase":"${phase}","pid":%s,"at":%s}\\n' "$$" "$(date +%s)" >> ${quote(startupTrace)}`;
@@ -1021,7 +1132,10 @@ export function spawnRemoteAgentProcess(opts: {
     + `"$bin" --version </dev/null >/dev/null 2>&1 && break; tries=$((tries+1)); install="\${bin%/node_modules/.bin/*}"; `
     + `case "$install" in */_npx/*) if [ "$tries" -lt ${REMOTE_CLI_INSTALLS} ]; then ${trace('cli-reinstall')}; rm -rf -- "$install"; continue; fi;; esac; `
     + `printf '%s does not run (%s --version failed)\\n' ${quote(packageSpec)} "$bin" >&2; exit ${REMOTE_CLI_UNAVAILABLE}; done`;
-  const selectedCommand = `${trace('cli-version-check')}; if ${bakedMatches}; then bin=${quote(bakedExecutable)}; else ${trace('cli-resolve')}; ${runnable}; fi; `
+  const resolve = opts.provider === 'antigravity'
+    ? `${antigravityInstall(opts.world)}\n"$bin" --version </dev/null >/dev/null 2>&1 || { printf '%s does not run\\n' ${quote(packageSpec)} >&2; exit ${REMOTE_CLI_UNAVAILABLE}; }`
+    : runnable;
+  const selectedCommand = `${trace('cli-version-check')}; if ${bakedMatches}; then bin=${quote(bakedExecutable)}; else ${trace('cli-resolve')}; ${resolve}; fi; `
     // Later commands of this turn (an ACP session export) run the same CLI.
     + `printf '%s' "$bin" > ${quote(path.posix.join(home, 'karmax-agent-bin'))}; `
     + (opts.prelude ? `${trace('cli-prelude')}; ${opts.prelude}; ` : '')
@@ -1036,15 +1150,18 @@ export function spawnRemoteAgentProcess(opts: {
   const shell = [
     'stty raw -echo',
     `(umask 077; ${trace('shell-started')})`,
-    `pidfile=${quote(pidFile)}`,
-    PROCESS_IDENTITY,
-    trace('previous-process-check'),
-    // Only the very process a previous launcher recorded: a pidfile without an
-    // identity (from an older release) or from another boot names no process.
-    `if [ -s "$pidfile" ]; then read -r old launched id < "$pidfile"; case "$old" in ''|*[!0-9]*) ;; *) if [ -n "\${id:-}" ] && [ "$(identity "$old")" = "$id" ]; then kill -TERM -- "-$old" 2>/dev/null || kill -TERM "$old" 2>/dev/null || true; i=0; while kill -0 "$old" 2>/dev/null && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i+1)); done; kill -KILL -- "-$old" 2>/dev/null || kill -KILL "$old" 2>/dev/null || true; fi;; esac; rm -f "$pidfile"; fi`,
-    // With the host's launch time: a bootstrap requested before it never stops it.
-    `printf '%s %s %s\\n' "$$" ${Date.now()} "$(identity $$)" > "$pidfile"`,
-    trace('previous-process-stopped'),
+    ...(recorded ? [
+      PROCESS_IDENTITY,
+      STOP_RECORDED,
+      trace('previous-process-check'),
+      // Only the very process this agent's previous launcher recorded: a record
+      // without an identity (from an older release) or from another boot names
+      // no process. Another agent's record is never read.
+      `stop_recorded ${quote(recorded.pidFile)}; stop_recorded ${quote(path.posix.join(home, LEGACY_PID_FILE))}`,
+      // With the host's launch time: a bootstrap requested before it never stops it.
+      `printf '%s %s %s\\n' "$$" ${Date.now()} "$(identity $$)" > ${quote(recorded.pidFile)}`,
+      trace('previous-process-stopped'),
+    ] : []),
     // The seed uploads config and credentials with the sandbox's default modes
     // into a home the bootstrap made private: close them too before the agent runs.
     `chmod -R go= -- ${quote(home)} 2>/dev/null`,
@@ -1409,7 +1526,7 @@ export async function ensureRemoteCodexSessionTools(world: World, home: RemoteAg
 /** Copy a native session and its physical history dependencies between worlds.
  * The source remains untouched; unrelated conversations are never copied. */
 export async function materializeRemoteSession(source: World, destination: World,
-  provider: Provider, session: string, destinationLocalHome: string): Promise<boolean> {
+  provider: Provider, session: string, destinationLocalHome: string, agent?: string): Promise<boolean> {
   if (!destination.writeFileBuffer) return false;
   const budget: HistoryBudget = { bytes: 0, files: 0 };
   const prefix = `${REMOTE_ROOT}/${provider}/`;
@@ -1454,7 +1571,7 @@ export async function materializeRemoteSession(source: World, destination: World
     }
     const destinationPrefix = `${remoteAgentHomeRelative(provider, destinationLocalHome)}/`;
     const runtimeBin = provider === 'codex' ? await ensureRemoteNode(destination) : undefined;
-    if (provider === 'codex') await quiesceRemoteCodexHome(destination, path.posix.join(destination.handle.root, destinationPrefix));
+    if (provider === 'codex' && agent) await quiesceRemoteCodexHome(destination, path.posix.join(destination.handle.root, destinationPrefix), agent);
     for (const entry of pending.reverse()) {
       if (provider === 'codex') {
         const id = path.posix.basename(entry.file).match(/([0-9a-f-]{36})\.jsonl$/i)?.[1]
@@ -1476,22 +1593,24 @@ export async function materializeRemoteSession(source: World, destination: World
 }
 
 /** Reap an interrupted attempt before any history publication, not merely
- * before starting its replacement. The pid belongs to this account/task home. */
-async function quiesceRemoteCodexHome(world: World, absolute: string): Promise<void> {
-  const result = await world.exec('bash', ['-lc', quiesceCommand(absolute, Date.now())]);
+ * before starting its replacement: this agent's, never another's. */
+async function quiesceRemoteCodexHome(world: World, absolute: string, agent: string): Promise<void> {
+  const result = await world.exec('bash', ['-lc', quiesceCommand(absolute, agent, Date.now())]);
   if (result.code !== 0) throw new CodexHistoryError(`could not stop previous writer: ${result.stderr || result.stdout}`);
 }
 
-/** Stop the home's previous writer, if the host launched it before it asked
- * for this command (`issued`, host milliseconds, as the launcher records its
- * own launch). A provider may run a command whose stream it already dropped
- * long after: that late command must never stop a newer turn's agent. */
-function quiesceCommand(absolute: string, issued: number): string {
-  return `pidfile=${quote(path.posix.join(absolute, 'karmax-agent.pid'))};
-if [ -s "$pidfile" ]; then
+/** Stop this agent's previous writer in the home (and an orphan of a release
+ * before per-agent records), if the host launched it before it asked for this
+ * command (`issued`, host milliseconds, as the launcher records its own
+ * launch). A provider may run a command whose stream it already dropped long
+ * after: that late command must never stop a newer turn's agent. */
+function quiesceCommand(absolute: string, agent: string, issued: number): string {
+  const files = [remoteAgentProcessFiles(absolute, agent).pidFile, path.posix.join(absolute, LEGACY_PID_FILE)];
+  return `${PROCESS_IDENTITY}
+for pidfile in ${files.map(quote).join(' ')}; do
+  [ -s "$pidfile" ] || continue
   read -r old launched id < "$pidfile" || [ -n "$old" ]; case "$old" in ''|*[!0-9]*) exit 1;; esac
-  case "$launched" in ''|*[!0-9]*) ;; *) [ "$launched" -ge ${issued} ] && exit 0;; esac
-  ${PROCESS_IDENTITY}
+  case "$launched" in ''|*[!0-9]*) ;; *) [ "$launched" -ge ${issued} ] && continue;; esac
   if [ -n "\${id:-}" ] && [ "$(identity "$old")" = "$id" ]; then
     kill -TERM -- "-$old" 2>/dev/null || kill -TERM "$old" 2>/dev/null || true
     i=0; while kill -0 "$old" 2>/dev/null && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i+1)); done
@@ -1500,7 +1619,7 @@ if [ -s "$pidfile" ]; then
     if kill -0 "$old" 2>/dev/null; then echo 'previous Codex writer did not stop' >&2; exit 1; fi
   fi
   rm -f "$pidfile"
-fi`;
+done`;
 }
 
 function claudeCwdSlug(worldPath: string): string { return worldPath.replace(/[^a-zA-Z0-9]/g, '-'); }

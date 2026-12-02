@@ -170,8 +170,8 @@ export const CAPABILITY_GROUPS: CapabilityGroup[] = [
       ['team:write', 'Manage teams', 'Create teams and change their membership.'],
       ['repository:read', 'View repositories', 'View repositories imported into an organization.'],
       ['repository:write', 'Manage repositories', 'Connect GitHub installations and attach repositories to projects.'],
-      ['github:actions:read', 'Inspect GitHub Actions', 'List workflow runs and read bounded failure diagnostics for repositories attached to the calling task’s project.'],
-      ['github:actions:write', 'Operate GitHub Actions', 'Rerun or cancel workflow runs and dispatch workflows for repositories attached to the calling task’s project.'],
+      ['github:actions:read', 'Inspect GitHub Actions', 'List workflow runs and read bounded failure diagnostics for repositories attached to projects this grant covers.'],
+      ['github:actions:write', 'Operate GitHub Actions', 'Rerun or cancel workflow runs and dispatch workflows for repositories attached to projects this grant covers.'],
       ['inbox:read', 'View inbox', 'Read the signed-in user’s organization inbox.'],
       ['inbox:write', 'Manage inbox', 'Mark inbox items and set delivery preferences.'],
     ].map((entry) => definition(entry as [KnownCapability, string, string])),
@@ -259,6 +259,26 @@ function definition([id, label, description]: readonly [KnownCapability, string,
   return { id, label, description };
 }
 
+const CAPABILITY_LABELS = new Map<string, string>(CAPABILITY_GROUPS.flatMap((group) =>
+  group.capabilities.map((capability) => [capability.id, capability.label] as const)));
+
+/**
+ * What a capability lets its holder do, in words a person reads without
+ * decoding ids: its catalogue label in a sentence ("edit global settings",
+ * "operate GitHub Actions"); a concrete one of a family by its kind ("merge
+ * into main", "use a payment card"). An unknown one is its id.
+ */
+export function capabilityPhrase(raw: Capability): string {
+  const capability = normalizeCapability(raw);
+  const label = CAPABILITY_LABELS.get(capability);
+  if (label) return label[0]!.toLowerCase() + label.slice(1);
+  if (capability.startsWith('merge-into:') && capability.length > 'merge-into:'.length) return `merge into ${capability.slice('merge-into:'.length)}`;
+  if (capability.startsWith('use-credential:item:')) return 'use a credential from the vault';
+  if (capability.startsWith('use-credential:') && capability.length > 'use-credential:'.length) return `use the ${capability.slice('use-credential:'.length)} credential`;
+  if (capability.startsWith('use-card:') && capability !== 'use-card:*') return 'use a payment card';
+  return capability;
+}
+
 /** Does `pattern` (possibly with trailing `*` segment or bare `*`) cover `cap`? */
 export function capMatches(pattern: Capability, cap: Capability): boolean {
   // Before workflow installation was split from editing, the single legacy
@@ -337,14 +357,14 @@ export const TOOL_CAPABILITY: Record<string, KnownCapability> = {
   publish_task_branch: 'task:git:publish', import_task_branch: 'task:git:import', refresh_upstream: 'task:git:import',
   propose_project_resource: 'task:review:write', adopt_project_resource: 'task:review:execute',
   discard_project_resource: 'task:review:execute',
-  list_events: 'task:event:read', add_follow_up_trigger: 'task:edit', remove_follow_up_trigger: 'task:edit', diagnostics: 'diagnostic:read', list_processes: 'process:read', kill_process: 'process:kill',
+  list_events: 'task:event:read', add_follow_up_trigger: 'task:edit', remove_follow_up_trigger: 'task:edit', update_todo: 'task:conversation:message', diagnostics: 'diagnostic:read', list_processes: 'process:read', kill_process: 'process:kill',
   list_github_actions_workflows: 'github:actions:read',
   list_github_actions_runs: 'github:actions:read', inspect_github_actions_run: 'github:actions:read',
   manage_github_actions_run: 'github:actions:write', dispatch_github_actions_workflow: 'github:actions:write',
   execute_review_action: 'task:review:execute', stop_review_action: 'task:review:execute',
   list_credentials: 'credential:read', manage_credentials: 'credential:write',
   get_credential: 'credential:read', fill_credential: 'credential:read',
-  list_connections: 'credential:read', request_connection: 'connection:use', search_connection_tools: 'credential:read', execute_connection_tool: 'connection:use',
+  list_connections: 'credential:read', request_connection: 'connection:use', search_connection_tools: 'credential:read', execute_connection_tool: 'connection:use', read_connection_resource: 'connection:use',
   request_credential: 'credential:read', store_credential: 'vault:store',
   check_agent_mail: 'credential:read', enroll_passkey: 'credential:read', generate: 'connection:use',
   use_passkey: 'credential:read', save_passkey: 'vault:store',

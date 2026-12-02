@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import type { Api } from '../api.js';
+import { projectPath, taskPath } from '../../domain/console-links.js';
 import { namesOrganization, resolveTarget, slug, type Target } from '../refs.js';
 import { CliError, EXIT, readStdin, table, type Output } from '../util.js';
 import type { Workspace } from '../workspace.js';
@@ -28,13 +29,11 @@ export async function resolveProject(api: Api, ref: string | undefined, workspac
 }
 
 export function taskUrl(server: string, target: Target, organization?: { name: string; slug?: string }): string {
-  const org = target.organization ?? organization;
-  const key = target.taskNumber ?? target.taskId;
-  return org ? `${server}/${org.slug ?? slug(org.name)}/${slug(target.project.name)}/tasks/${key}` : `${server}/projects/${slug(target.project.name)}/tasks/${key}`;
+  return server + taskPath({ id: target.taskId ?? '', num: target.taskNumber, attempt: target.taskAttempt }, target.project, target.organization ?? organization);
 }
 
 export function projectUrl(server: string, project: { name: string }, organization?: { name: string; slug?: string }): string {
-  return organization ? `${server}/${organization.slug ?? slug(organization.name)}/${slug(project.name)}` : `${server}/projects/${slug(project.name)}`;
+  return server + projectPath(project, organization);
 }
 
 /** The projects you can open, as `<organization>/<project>` (what clone and --project take). */
@@ -185,8 +184,146 @@ export async function task(api: Api, args: string[], out: Output, flags: Record<
       out.result({ signal: action }, `${action[0]!.toUpperCase()}${action.slice(1)} sent.`);
       return 0;
     }
+    // A permanent co-ordinator (a CEO) has no Cancel: a person retires it (wiki features/coordinator § Retiring).
+    case 'retire': {
+      const target = await resolveTask(api, rest[0], workspace);
+      await api.post(`/api/tasks/${encodeURIComponent(target.taskId)}/stage`, { target: 'cancelled' });
+      out.result({ retired: true }, 'Retired.');
+      return 0;
+    }
     default:
-      throw new CliError('usage: tavya task new|list|show|open|logs|say|confirm|cancel|retry', EXIT.usage);
+      throw new CliError('usage: tavya task new|list|show|open|logs|say|confirm|cancel|retry|retire', EXIT.usage);
+  }
+}
+
+interface TodoItem {
+  id: string; title: string; body?: string; owner: 'you' | 'agent'; done: boolean; doneByLabel?: string;
+  /** What the task waits on from people, listed read-only (wiki features/task-todos § Derived "You" items). */
+  kind?: string; path?: string; waitingOn?: string; dismissed?: { byLabel?: string };
+  dismissRoute?: { method: string; path: string; body?: Record<string, unknown> };
+}
+
+/** `tavya todo`: a task's to-do list (wiki features/task-todos) — what its
+ * agent still does and what it waits on from you; as in the console. */
+export async function todo(api: Api, args: string[], out: Output, flags: Record<string, any>, workspace?: Workspace): Promise<number> {
+  const actions = new Set(['list', 'ls', 'show', 'add', 'edit', 'done', 'undo', 'rm', 'order', 'dismiss']);
+  const [action, ...rest] = actions.has(args[0] ?? '') ? args : ['list', ...args];
+  // A task named first (#12, org/project#12), else the workspace's own.
+  const [ref, ...words] = /^#?\d+$|[/#]/.test(rest[0] ?? '') && (action === 'list' || action === 'ls' || rest.length > 1) ? rest : [undefined, ...rest];
+  const target = await resolveTask(api, ref, workspace);
+  const base = `/api/tasks/${encodeURIComponent(target.taskId)}/todos`;
+  const list = async () => (await api.get<{ items: TodoItem[] }>(base)).items;
+  const body = async (): Promise<string | undefined> => flags['body-file']
+    ? (await import('node:fs/promises')).readFile(String(flags['body-file']), 'utf8') : flags.body;
+  const state = (item: TodoItem) => item.done ? '[x]' : item.dismissed ? '[-]' : '[ ]';
+  const asked = (item: TodoItem) => [item.kind, item.waitingOn && `waiting on ${item.waitingOn}`].filter(Boolean).join(', ');
+  const needId = (verb: string) => {
+    if (!words[0]) throw new CliError(`usage: tavya todo ${verb} [<task>] <id>`, EXIT.usage);
+    return words[0];
+  };
+  switch (action) {
+    case 'list': case 'ls': {
+      const items = await list();
+      const line = (item: TodoItem) => [state(item), item.owner, item.id,
+        item.kind ? `${item.title} (${asked(item)})${item.path ? ` ${api.server}${item.path}` : ''}` : `${item.title}${item.body ? ' …' : ''}`];
+      out.result(items, table(items.map(line)) || 'No to-dos.');
+      return 0;
+    }
+    case 'show': {
+      const id = needId('show');
+      const item = (await list()).find((candidate) => candidate.id === id);
+      if (!item) throw new CliError(`no to-do item ${id}`, EXIT.usage);
+      const head = `${state(item)} ${item.title}${item.kind ? `  (${asked(item)})` : ''}`;
+      out.result(item, [head, item.body, item.kind && item.path ? `Answer it: ${api.server}${item.path}` : ''].filter(Boolean).join('\n\n'));
+      return 0;
+    }
+    case 'add': {
+      const title = words.join(' ').trim();
+      if (!title) throw new CliError('usage: tavya todo add [<task>] <title> [--you] [--body <markdown>]', EXIT.usage);
+      const text = await body();
+      const item = await api.post<TodoItem>(base, { title, owner: flags.you ? 'you' : 'agent', ...(text !== undefined ? { body: text } : {}) });
+      out.result(item, `Added ${item.id}.`);
+      return 0;
+    }
+    case 'edit': {
+      const id = needId('edit');
+      const text = await body();
+      const change = { ...(flags.title !== undefined ? { title: flags.title } : {}), ...(text !== undefined ? { body: text } : {}) };
+      if (!Object.keys(change).length) throw new CliError('usage: tavya todo edit [<task>] <id> [--title <title>] [--body <markdown>]', EXIT.usage);
+      const item = await api.request<TodoItem>('PATCH', `${base}/${encodeURIComponent(id)}`, change);
+      out.result(item, `Changed ${id}.`);
+      return 0;
+    }
+    case 'done': case 'undo': case 'rm': {
+      const id = needId(action);
+      const at = `${base}/${encodeURIComponent(id)}`;
+      if (action === 'rm') { await api.request('DELETE', at); out.result({ deleted: id }, `Deleted ${id}.`); return 0; }
+      const item = await api.request<TodoItem>('PATCH', at, { done: action === 'done' });
+      out.result(item, `${action === 'done' ? 'Ticked off' : 'Unticked'} ${id}.`);
+      return 0;
+    }
+    case 'order': {
+      if (!words.length) throw new CliError('usage: tavya todo order [<task>] <id>…', EXIT.usage);
+      const result = await api.request<{ items: TodoItem[] }>('PUT', base, { order: words });
+      out.result(result, `Reordered ${words.length} item${words.length === 1 ? '' : 's'}.`);
+      return 0;
+    }
+    case 'dismiss': {
+      // Through the ask's own route: a request's Ignore, a question's Not now.
+      const id = needId('dismiss');
+      const item = (await list()).find((candidate) => candidate.id === id);
+      if (!item?.kind) throw new CliError(`${id} is not a question or request of this task`, EXIT.usage);
+      if (!item.dismissRoute) throw new CliError(item.waitingOn ? `This waits on ${item.waitingOn}.` : `${id} cannot be put aside.`, EXIT.usage);
+      await api.request(item.dismissRoute.method, item.dismissRoute.path, item.dismissRoute.body ?? {});
+      out.result({ dismissed: id }, `${item.kind === 'question' || item.kind === 'attention' ? 'Put aside' : 'Ignored'} ${id}.`);
+      return 0;
+    }
+    default: throw new CliError('usage: tavya todo [list|show|add|edit|done|undo|rm|order|dismiss]', EXIT.usage);
+  }
+}
+
+interface Bookmark { messageId: string; role: string; authorLabel: string; at: number; excerpt: string; text?: string; createdByLabel?: string; path?: string }
+
+/** `tavya bookmark`: a task's bookmarked messages (wiki features/bookmarks) —
+ * shared pins, as the console's conversation and Files show them. */
+export async function bookmark(api: Api, args: string[], out: Output, flags: Record<string, any>, workspace?: Workspace): Promise<number> {
+  const actions = new Set(['list', 'ls', 'show', 'add', 'rm']);
+  const [action, ...rest] = actions.has(args[0] ?? '') ? args : ['list', ...args];
+  // A task named first (#12, org/project#12), else the workspace's own.
+  const [ref, ...words] = /^#?\d+$|[/#]/.test(rest[0] ?? '') && (action === 'list' || action === 'ls' || rest.length > 1) ? rest : [undefined, ...rest];
+  const target = await resolveTask(api, ref, workspace);
+  const base = `/api/tasks/${encodeURIComponent(target.taskId)}/bookmarks`;
+  const role = typeof flags.role === 'string' && flags.role ? flags.role : 'do';
+  const at = (id: string) => `${base}/${encodeURIComponent(id)}${role === 'do' ? '' : `?role=${encodeURIComponent(role)}`}`;
+  const needId = (verb: string) => {
+    if (!words[0]) throw new CliError(`usage: tavya bookmark ${verb} [<task>] <message-id> [--role <agent>]`, EXIT.usage);
+    return words[0];
+  };
+  const when = (ms: number) => ms ? new Date(ms).toISOString().slice(0, 16).replace('T', ' ') : '';
+  switch (action) {
+    case 'list': case 'ls': {
+      const { bookmarks } = await api.get<{ bookmarks: Bookmark[] }>(base);
+      out.result(bookmarks, table(bookmarks.map((item) => [item.messageId, when(item.at), item.authorLabel, item.excerpt])) || 'No bookmarks.');
+      return 0;
+    }
+    case 'show': {
+      const item = await api.get<Bookmark>(at(needId('show')));
+      out.result(item, [`${item.authorLabel} · ${when(item.at)}`, item.text ?? item.excerpt, item.path ? `Open: ${api.server}${item.path}` : ''].filter(Boolean).join('\n\n'));
+      return 0;
+    }
+    case 'add': {
+      const id = needId('add');
+      const item = await api.post<Bookmark>(base, { messageId: id, role });
+      out.result(item, `Bookmarked ${id}.`);
+      return 0;
+    }
+    case 'rm': {
+      const id = needId('rm');
+      const result = await api.request<{ removed: boolean }>('DELETE', at(id));
+      out.result(result, result.removed ? `Removed the bookmark on ${id}.` : `${id} was not bookmarked.`);
+      return 0;
+    }
+    default: throw new CliError('usage: tavya bookmark [list|show|add|rm]', EXIT.usage);
   }
 }
 
@@ -235,6 +372,25 @@ export async function attach(server: string, taskId: string, credential: { token
     process.on('SIGTERM', () => ws.close());
     process.on('exit', restore);
   });
+}
+
+interface Forked { id: string; num?: number; fork?: { after?: string; skipped?: string[]; files?: { kind: string; at?: number; exact: boolean } } }
+
+/** A new task whose agent remembers another's conversation: whole, or as it
+ * was at one message. Starting it needs something to say, so a bare
+ * `tavya fork` does not set an agent to work. */
+export async function fork(api: Api, taskId: string, out: Output, options: { role?: string; at?: string; prompt?: string; draft: boolean }): Promise<void> {
+  if (!options.draft && !options.at && !options.prompt?.trim())
+    throw new CliError('say what the fork should do with --prompt, or save it with --draft', EXIT.usage);
+  const made = await api.post<Forked>(`/api/tasks/${encodeURIComponent(taskId)}/fork-agent`, {
+    ...(options.role ? { role: options.role } : {}), ...(options.at ? { at: options.at } : {}),
+    ...(options.prompt !== undefined ? { message: options.prompt } : {}), ...(options.draft ? { draft: true } : {}) });
+  const { fork: point } = made;
+  const notes = [
+    ...(point?.skipped?.length ? [`It starts after ${point.after ? `message ${point.after}` : 'nothing'}: ${point.skipped.join(', ')} left out, read in the same turn.`] : []),
+    ...(point?.files && !point.files.exact ? [`Files are from ${point.files.at ? new Date(point.files.at).toLocaleString() : 'when it starts'}, after this message.`] : []),
+  ];
+  out.result(made, [`${options.draft ? 'Saved draft' : 'Started'} ${made.num != null ? `#${made.num} ` : ''}(${made.id})`, ...notes].join('\n'));
 }
 
 interface Session { id?: string; exportId?: string; provider?: string; downloadable?: boolean; requiredCodexVersion?: string; filename?: string }

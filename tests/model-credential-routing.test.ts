@@ -12,6 +12,7 @@ import { Store } from '../src/store/db.js';
 import { MemoryWorldProvider } from '../src/world/memory.js';
 import { WorldRegistry } from '../src/world/registry.js';
 import { INSTALLATION_SCOPE } from '../src/autonomy/vault-keys.js';
+import { setRolloutStage } from '../src/platform/early-access.js';
 
 describe('model-agnostic harness credential routing', () => {
   let dir: string;
@@ -112,6 +113,10 @@ describe('model-agnostic harness credential routing', () => {
       capabilities: [],
     }));
 
+    // A SuperGrok login and a Kimi Code key are plans behind the operator's
+    // switches (tests/plan-switches.test.ts covers them off): on here.
+    await setRolloutStage(store, 'supergrok-login', 'on');
+    await setRolloutStage(store, 'kimi-code-login', 'on');
     const core = makeCoreActivities({
       store,
       worlds: new WorldRegistry(),

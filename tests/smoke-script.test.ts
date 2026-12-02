@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
 // @ts-expect-error plain ESM script without types
-import { checkSyntax, pageAssets, runSmoke } from '../scripts/smoke.mjs';
+import { checkSyntax, pageAssets, runCheck, runSmoke } from '../scripts/smoke.mjs';
 
 const REVISION = 'a'.repeat(40);
 const html = `<!doctype html><html><head><link rel="stylesheet" href="/styles.css"><script src="/markdown.js"></script>
-<script type="module" src="/app.js"></script><script src="https://cdn.example/x.js"></script></head></html>`;
+<script type="module" src="/app.js?v=0123456789abcdef"></script><script src="https://cdn.example/x.js"></script></head></html>`;
 
 /** A deployed tavya, answering what the suite asks; `override` breaks one route. */
 /** `answers`: what its agent replies to the prompt — the code it was asked for by default. */
@@ -51,7 +51,7 @@ describe('smoke suite', () => {
     const results = await runSmoke({ url: 'https://staging.example/', revision: REVISION, fetch: fetchImpl }, {}, quiet);
     expect(failures(results)).toEqual([]);
     // Every same-origin asset of the console page, nothing from elsewhere.
-    expect(calls.map((call) => call.route)).toEqual(expect.arrayContaining(['/app.js', '/markdown.js', '/styles.css']));
+    expect(calls.map((call) => call.route)).toEqual(expect.arrayContaining(['/app.js?v=0123456789abcdef', '/markdown.js', '/styles.css']));
     expect(calls.some((call) => call.route.includes('cdn.example'))).toBe(false);
     expect(calls.some((call) => call.auth)).toBe(false);
   });
@@ -67,7 +67,7 @@ describe('smoke suite', () => {
 
   it('catches a console script that does not parse', async () => {
     const broken = fakeTavya({ 'GET /app.js': () => new Response('export const app = () => {;\n') });
-    expect(failures(await runSmoke({ url: 'https://s.example', fetch: broken.fetchImpl }, {}, quiet))[0]).toMatch(/^console: \/app\.js does not parse/);
+    expect(failures(await runSmoke({ url: 'https://s.example', fetch: broken.fetchImpl }, {}, quiet))[0]).toMatch(/^console: \/app\.js\?v=0123456789abcdef does not parse/);
     expect(() => checkSyntax('import x from "./y.js"; export default x;', 'ok.js')).not.toThrow();
   });
 
@@ -136,7 +136,74 @@ describe('smoke suite', () => {
     expect(wrong.calls.some((call) => call.route === '/api/tasks/task_smoke/archive')).toBe(true);
   });
 
+  // 2026-12-01: Production check run 46745600565 asked staging while its deploy replaced
+  // the app container (every route 502, deploy in progress 21:06:43-21:10:04); run
+  // 46112702619 had met a promotion to production the same way on 2026-11-28.
+  describe('around deploys', () => {
+    const env = { GITHUB_REPOSITORY: 'acme/app', GH_TOKEN: 'gh' };
+    /** An instance whose first `down` readiness checks answer 502, and GitHub's deployments of it. */
+    const instance = (down: number, deployments: () => Array<{ state: string; at: number }> | number) => {
+      let asked = 0;
+      const tavya = fakeTavya({ 'GET /api/health/ready': () => ++asked <= down
+        ? new Response('', { status: 502 }) : Response.json({ ok: true, revision: REVISION }),
+      'GET /': () => asked <= down ? new Response('', { status: 502 })
+        : new Response(html, { headers: { 'content-type': 'text/html' } }) });
+      const github: string[] = [];
+      const fetchImpl = async (url: string, init: RequestInit) => {
+        const { host, pathname, search } = new URL(url);
+        if (host !== 'api.github.com') return tavya.fetchImpl(url, init);
+        github.push(pathname + search);
+        expect((init.headers as Record<string, string>).authorization).toBe('Bearer gh');
+        const listed = deployments();
+        if (typeof listed === 'number') return new Response('', { status: listed });
+        if (pathname === '/repos/acme/app/deployments') return Response.json(listed.map((_, id) => ({ id })));
+        const one = listed[Number(pathname.match(/^\/repos\/acme\/app\/deployments\/(\d+)\/statuses$/)![1])]!;
+        return Response.json([{ state: one.state, created_at: new Date(one.at).toISOString() }]);
+      };
+      const check = (options = {}) => runCheck({ url: 'https://s.example', environment: 'staging', fetch: fetchImpl,
+        retryMs: 1, ...options }, env, quiet);
+      return { check, github, asked: () => asked };
+    };
+    const HOUR = 3600_000;
+
+    it('checks again while a deploy restarts the instance, also behind a queued one', async () => {
+      const restarting = instance(2, () => [{ state: 'queued', at: Date.now() }, { state: 'in_progress', at: Date.now() - HOUR }]);
+      expect(failures(await restarting.check())).toEqual([]);
+      expect(restarting.asked()).toBe(3);
+      expect(restarting.github[0]).toBe('/repos/acme/app/deployments?environment=staging&per_page=5');
+    });
+
+    it('checks again after a deploy that ended during the check, then believes the answer', async () => {
+      let ended = 0;
+      const broken = instance(Infinity, () => [{ state: 'failure', at: ended ||= Date.now() }]);
+      expect(failures(await broken.check({ retryMs: 20 }))[0]).toMatch(/^ready: readiness answered 502/);
+      expect(broken.asked()).toBe(2);
+    });
+
+    it('fails at once without a deploy, or when GitHub cannot say', async () => {
+      for (const deployments of [() => [], () => [{ state: 'success', at: Date.now() - HOUR }],
+        () => [{ state: 'queued', at: Date.now() }], () => 503]) {
+        const down = instance(1, deployments);
+        expect(failures(await down.check())[0]).toMatch(/^ready: readiness answered 502/);
+        expect(down.asked()).toBe(1);
+      }
+    });
+
+    it('gives up on an instance a deploy keeps down, and asks GitHub nothing when healthy or unnamed', async () => {
+      const stuck = instance(Infinity, () => [{ state: 'in_progress', at: Date.now() }]);
+      expect(failures(await stuck.check({ deployWaitMs: 500 }))[0]).toMatch(/^ready: readiness answered 502/);
+      expect(stuck.asked()).toBeGreaterThan(1);
+      const healthy = instance(0, () => [{ state: 'in_progress', at: Date.now() }]);
+      expect(failures(await healthy.check())).toEqual([]);
+      expect(healthy.github).toEqual([]);
+      const unnamed = instance(1, () => [{ state: 'in_progress', at: Date.now() }]);
+      expect(failures(await unnamed.check({ environment: undefined }))[0]).toMatch(/^ready: readiness answered 502/);
+      expect(unnamed.asked()).toBe(1);
+      expect(unnamed.github).toEqual([]);
+    });
+  });
+
   it('lists the page assets from its own origin', () => {
-    expect(pageAssets(html).sort()).toEqual(['/app.js', '/markdown.js', '/styles.css']);
+    expect(pageAssets(html).sort()).toEqual(['/app.js?v=0123456789abcdef', '/markdown.js', '/styles.css']);
   });
 });

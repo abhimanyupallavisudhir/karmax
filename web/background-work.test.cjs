@@ -4,37 +4,51 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const src = fs.readFileSync(`${__dirname}/app.js`, 'utf8');
 const fn = (name) => { const start = src.search(new RegExp(`^(?:async )?function ${name}\\(`, 'm')); return src.slice(start, src.indexOf('\n}', start) + 2); };
-test('RQ-11: hidden tabs defer websocket work until visibility returns', () => {
-  let inboxReloads = 0;
-  const ctx = vm.createContext({ noteRowAskEvent: () => {}, rowAskEpoch: 0, S: { meta: {}, inbox: [] }, document: { hidden: true }, location: { protocol: 'http:', host: 'test' }, WebSocket: function () {},
-    scheduleInboxReload: () => inboxReloads++ });
-  vm.runInContext(`${fn('connectWs')}\n${fn('inboxEventChanges')}`, ctx); ctx.connectWs();
-  const hear = (event) => ctx.S.ws.onmessage({ data: JSON.stringify(event) });
-  assert.doesNotThrow(() => hear({ type: 'view.updated', taskId: 't', payload: { status: 'active' } }));
-  assert.equal(ctx.S.liveUpdatesStale, true);
-  assert.equal(inboxReloads, 0);
+// RQ-11: a hidden tab spends nothing on what nobody sees. It used to drop
+// every live message instead and read its whole page again when shown, so
+// whatever a message did besides asking for a read (a cache it voided, a
+// review file's address) was lost (#1108, #1111). It now applies every message
+// and holds the reads they ask for, each until it is shown, then once.
+function heldReads(document, now = () => 0) {
+  const ctx = vm.createContext({ document, Map, Set, Date: { now } });
+  vm.runInContext(`let requestsHeldUntil = 0;\n${src.match(/^const heldReads = new Map\(\);[\s\S]*?^function releaseHeldReads\(\) \{[\s\S]*?^\}/m)[0]}`, ctx);
+  return ctx;
+}
+test('RQ-11: a hidden tab holds the reads live messages ask for, and reads each once when shown', () => {
+  const document = { hidden: true };
+  const ctx = heldReads(document);
+  const reads = [];
+  for (const name of ['task', 'counts', 'task', 'home', 'task']) ctx.automatic(name, () => reads.push(name));
+  ctx.automatic('inbox', () => reads.push('inbox'));
+  assert.deepEqual(reads, ['inbox'], 'only the inbox is read out of sight: the title count, the notification');
+  document.hidden = false;
+  ctx.releaseHeldReads();
+  assert.deepEqual(reads, ['inbox', 'task', 'counts', 'home'], 'each held read once, the latest of its kind');
+  ctx.releaseHeldReads();
+  assert.equal(reads.length, 4);
+  ctx.automatic('task', () => reads.push('task'));
+  assert.equal(reads.at(-1), 'task', 'shown, reads go at once');
 });
-// The same rule left a background tab deaf to what asks for its person: no
-// count in the tab title, no notification, no sound until they came back —
-// which is when none of them is needed any more.
-test('a hidden tab still hears what asks for its person, and only that', () => {
+// The same rule once left a background tab deaf to what asks for its person:
+// no count in the tab title, no notification, no sound until they came back.
+test('a hidden tab applies every message, and reads at once only what asks for its person', () => {
   let inboxReloads = 0;
-  const ctx = vm.createContext({ noteRowAskEvent: () => {}, rowAskEpoch: 0, S: { meta: {}, inbox: [] }, document: { hidden: true }, location: { protocol: 'http:', host: 'test' }, WebSocket: function () {},
-    scheduleInboxReload: () => inboxReloads++, applyChangeNotice: () => { throw new Error('a hidden page re-reads nothing else'); } });
-  vm.runInContext(`${fn('connectWs')}\n${fn('inboxEventChanges')}`, ctx); ctx.connectWs();
+  const notices = [];
+  const ctx = vm.createContext({ noteRowAskEvent: () => {}, rowAskEpoch: 0, S: { meta: {}, inbox: [], tasks: [] }, document: { hidden: true }, location: { protocol: 'http:', host: 'test' }, WebSocket: function () {},
+    URLSearchParams, scheduleInboxReload: () => inboxReloads++, applyChangeNotice: (notice) => notices.push(notice), noteOfflineFilesChange: () => {},
+    patchTaskListFromEvent: () => false, noteTriggerFired: () => false, isCrossProjectList: () => false, LIST_RELOAD_EVENTS: new Set(),
+    scheduleTaskListReload: () => {}, liveOnlyEvent: () => false });
+  vm.runInContext(`let wsHadDropped = false; let wsReplaying = false; const wsCursor = { seq: 0, notices: '' }; const releaseHeldReads = () => {};\n${fn('noteNoticeCursor')}\n${fn('connectWs')}\n${fn('inboxEventChanges')}`, ctx); ctx.connectWs();
   const hear = (event) => ctx.S.ws.onmessage({ data: JSON.stringify(event) });
   hear({ type: 'view.updated', taskId: 't', payload: { status: 'waiting', waitingFor: 'human' } });
   hear({ type: 'task.mentioned', taskId: 't', payload: {} });
   assert.equal(inboxReloads, 2);
-  hear({ type: 'changed', area: 'inbox', own: true }); // read on another device: the title's count follows
-  assert.equal(inboxReloads, 3);
   hear({ type: 'changed', area: 'task', taskId: 't', projectId: 'p' });
-  hear({ type: 'agent.activity', taskId: 't', payload: {} });
-  assert.equal(inboxReloads, 3);
-  // The reload keeps the bell and its alerts; the sidebar and the list wait.
+  assert.equal(notices.length, 1, 'a notice is applied out of sight too: what it asks to read waits (automatic)');
+  // The inbox's reload keeps the bell and its alerts; the sidebar and the list go through automatic, so they wait.
   const loadInbox = fn('loadInbox');
-  assert.ok(loadInbox.indexOf('updateBell()') < loadInbox.indexOf('if (document.hidden)'));
-  assert.ok(loadInbox.indexOf('if (document.hidden)') < loadInbox.indexOf('refreshForMeCounts()'));
+  assert.doesNotMatch(loadInbox, /document\.hidden/);
+  assert.match(fn('refreshForMeCounts'), /automatic\('counts'/);
 });
 test('RQ-12/UI-9: minimized onboarding does not poll', () => {
   let timers = 0;

@@ -36,14 +36,14 @@ function setup(api) {
     document: { getElementById: (id) => id === 'review-resource-inventory' ? inventory : wrap }, esc: String, formatBytes: String, policyTip: (text) => `<button class="info-dot" title="${text}">ⓘ</button>`, confirm: () => true, toast: () => {},
     S: {}, ICON: {}, siteNameMarkup: () => 'Karmax', siteName: () => 'Karmax', markdownEnabled: () => false, mathjaxEnabled: () => true, renderAgentMessageBody: String, renderWaitDetail: String, explainMessageAffordance: () => '',
     waitingText: () => 'Waiting', liveRoleFor: () => 'do', conversationPresence: () => ({ tone: 'waiting', label: 'Waiting' }),
-    conversationEntries: () => [], subTasksSection: () => '', forkSourcesSection: () => '', agentForksSection: () => '',
+    conversationEntries: () => [], withRolePrompt: (t, messages) => messages, subTasksSection: () => '', forkSourcesSection: () => '', agentForksSection: () => '',
     checkoutsSection: () => '', renderWidgetGroups: () => '', notesSection: () => '',
     conversationApprovalRequests: () => '', conversationPullRequestAsks: () => '', taskTranscripts: () => [{ role: 'do' }],
     parametersTab: () => 'parameters', timingTab: () => 'timing', micButtonHtml: () => '',
-    narrowViewport: () => false,
+    narrowViewport: () => false, messageDraft: () => ({ text: '', images: [], files: [] }), SEND_KEYS: 'meta+Enter', fmtKeys: String,
   });
   vm.runInContext(`${freshness}\n${tabs}\n${wire}`, context);
-  for (const name of ['humanWaitDetail', 'conversationTextKey', 'conversationInputRequest', 'safeHref', 'contentKey', 'conversationError', 'reviewActionBtn', 'conversationReviewInfo', 'conversationFullscreenButton', 'hasMessageForm', 'agentEntryText', 'personMessageText', 'messageFormsIn', 'formSubject', 'answersForm', 'messageFormStates', 'conversationEntryKey', 'conversationFoldHtml', 'loadForkHistory', 'inheritedConversationHtml', 'conversationSearchKey', 'conversationSearchOpen', 'conversationSearchBar', 'pendingMessagesHtml', 'followupPlaceholder', 'earlierMessagesHtml', 'loadingEarlierMessages', 'conversationPane', 'messageOrigin', 'conversationOutline', 'foldDuration', 'foldPreview', 'conversationFoldHead', 'liveOutputFor', 'formEntryKey', 'formContext', 'withMessageForms', 'renderConversationEntry', 'presenceDetail', 'waitTitle', 'conversationWaitNotice']) {
+  for (const name of ['composerHtml', 'transcriptMessagesOf', 'heldRuns', 'conversationGaps', 'loadRunTurns', 'uncoveredSpans', 'readingTranscript', 'humanWaitDetail', 'conversationTextKey', 'conversationInputRequest', 'safeHref', 'contentKey', 'conversationError', 'reviewActionBtn', 'conversationReviewInfo', 'conversationFullscreenButton', 'hasMessageForm', 'agentEntryText', 'personMessageText', 'messageFormsIn', 'formSubject', 'answersForm', 'messageFormStates', 'conversationEntryKey', 'conversationFoldHtml', 'loadForkHistory', 'loadEarlierTurns', 'inheritedConversationHtml', 'conversationSearchKey', 'conversationSearchOpen', 'conversationSearchBar', 'pendingMessagesHtml', 'followupPlaceholder', 'earlierMessagesHtml', 'loadingEarlierMessages', 'conversationPane', 'messageOrigin', 'conversationOutline', 'foldDuration', 'foldPreview', 'conversationFoldHead', 'liveOutputFor', 'formEntryKey', 'formContext', 'withMessageForms', 'waitDismissHtml', 'todoDismissTip', 'renderConversationEntry', 'presenceDetail', 'waitTitle', 'conversationWaitNotice']) {
     vm.runInContext(extract(name), context);
   }
   context.checkinTab = (v) => context.conversationPane(v, { role: 'do' });
@@ -86,6 +86,27 @@ test('first-open review shows candidate buttons while the ignored-file scan is s
   assert.match(h.inventory.innerHTML, /ignored.log/);
   assert.match(h.inventory.innerHTML, /^<details class="ignored-output">\s*<summary>1 ignored path not saved/, 'the ignored paths are folded by default');
   assert.doesNotMatch(h.inventory.innerHTML, /<details[^>]* open/);
+  assert.match(h.wrap.innerHTML, /Exclude/);
+});
+
+const writable = (name, rest) => ({ resource: { id: 'r1', name, target: { kind: 'path', path: `data/${name}` }, publish: 'review' }, ...rest });
+const change = (added, modified, deleted, changedPaths = []) => ({ summary: { added, modified, deleted, changedPaths } });
+
+test('a changed resource shows how much it changes; an unchanged one is not listed', async () => {
+  const h = setup(async () => [writable('changed', change(1200, 1, 2, Array.from({ length: 100 }, (_, i) => `f${i}`))),
+    writable('unchanged', change(0, 0, 0)), writable('failed', { error: 'Data kept changing' })]);
+  await h.context.wireResourceReview({ ...reviewView, updatedAt: 2 });
+  assert.match(h.wrap.innerHTML, /title="f0\nf1[^"]*f9\nand 1,193 more">1,200 added, 1 changed, 2 removed</);
+  assert.doesNotMatch(h.wrap.innerHTML, /unchanged/);
+  assert.match(h.wrap.innerHTML, /title="Data kept changing">Not compared</, 'one that could not be saved says so');
+});
+
+test('copies not compared yet wait for the comparison, and are offered if it never came', async () => {
+  const h = setup(async () => [writable('data', { pendingInspection: true })]);
+  await h.context.wireResourceReview({ ...reviewView, status: 'active', updatedAt: 3 });
+  assert.equal(h.wrap.innerHTML, '');
+  await h.context.wireResourceReview({ ...reviewView, updatedAt: 4 });
+  assert.match(h.wrap.innerHTML, /Not compared/);
   assert.match(h.wrap.innerHTML, /Exclude/);
 });
 

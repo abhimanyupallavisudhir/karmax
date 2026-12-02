@@ -144,5 +144,5 @@ export async function cliFixture(cleanups: Array<() => Promise<void> | void>, op
 
   const laptop = path.join(dir, 'laptop'); fs.mkdirSync(laptop);
   return { dir, store, tokens, project, data, first, corpus, server, tavya, laptop, remotes, maintainer, viewer, tokenFor, gitconfig,
-    resources, worlds, cloudTask, post, commit };
+    resources, worlds, cloudTask, post, commit, broker };
 }

@@ -28,7 +28,13 @@ export function makeDefaultProfiles(provider: Provider): AgentProfile[] {
 }
 
 export function defaultModel(provider: Provider): string | undefined {
-  if (provider === 'codex') return process.env.KARMAX_OPENAI_MODEL ?? 'gpt-5.5';
+  // Codex: none, i.e. whatever the login's own catalog marks default. Every
+  // id written here went stale (gpt-4.1, then gpt-5.5, which OpenAI had retired
+  // for ChatGPT logins by 2026-11-30 and so stopped every task that switched
+  // to Codex without naming a model), and it was copied into task forms and
+  // seeded profiles as if someone had chosen it. A turn resolves it against
+  // the login (resolveCodexModel).
+  if (provider === 'codex') return process.env.KARMAX_OPENAI_MODEL || undefined;
   // The same constant the metered rail falls back to for a model-less profile,
   // imported rather than duplicated so the two cannot drift again.
   if (provider === 'claude') return process.env.KARMAX_CLAUDE_MODEL ?? CLAUDE_DEFAULT_MODEL;

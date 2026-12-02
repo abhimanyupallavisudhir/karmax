@@ -6,17 +6,25 @@ import type { Store } from '../store/db.js';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import { INSTALLATION_SCOPE, organizationScope } from '../autonomy/vault-keys.js';
 import { newId } from '../util/id.js';
-import { CONNECTION_PREFIX as PREFIX, OPEN_CONNECTION as OPEN } from './connection-requests.js';
+import { CONNECTION_PREFIX as PREFIX, OPEN_CONNECTION as OPEN, CONNECTION_CARD as CARD, signInError } from './connection-requests.js';
 import { delegatingAncestors } from '../platform/delegation.js';
 import type { Via } from '../platform/sub-task-asks.js';
-import { beginOAuth, finishOAuth, connectionHeaders, leasedOAuthRefresh, type OAuthVault, type OAuthTarget } from '../mcp/connections/oauth.js';
+import { abandonOAuth, beginOAuth, finishOAuth, connectionHeaders, leasedOAuthRefresh, type OAuthVault, type OAuthTarget } from '../mcp/connections/oauth.js';
 import { RefreshLeases } from '../autonomy/refresh-lease.js';
-import { authorizesWithGitHub, openRemoteMcp, remoteMcpAuth, type RemoteMcpTransport } from '../mcp/connections/remote.js';
+import { authChallenge, authorizesWithGitHub, openRemoteMcp, remoteMcpAuth, type RemoteMcpTransport } from '../mcp/connections/remote.js';
+import { ProtocolError, InsufficientScopeError, computeScopeUnion } from '@modelcontextprotocol/client';
+import { scopeLabels, scopeList } from '../domain/oauth-scopes.js';
+import { ElicitingCalls } from '../mcp/connections/elicit-call.js';
+import type { AskInput, McpElicitations } from '../platform/mcp-elicitations.js';
+import { PROJECT_OWNER_CAPABILITY } from '../platform/owner-authority.js';
 import { registryServer } from '../mcp/connections/registry.js';
 import { validateTransport } from '../mcp/connections/store.js';
+import { publicResourceFetch } from '../mcp/connections/http.js';
 import { OAuthApps } from '../mcp/connections/oauth-apps.js';
 
 const MCP_CREDENTIALS = 'service-connection-mcp:';
+/** The most of an app's resource an agent opens at once (decoded bytes). */
+export const RESOURCE_MAX_BYTES = 8_000_000;
 const KEY = 'service-connections:composio:api-key';
 /** Composio Instant (wiki features/service-connections § Paid tools): the
  * installation's switch, and what one call holds on the organization's credit
@@ -57,6 +65,9 @@ export interface ServiceConnection {
    * id, grants and sharing; until then the account works as before. A task's
    * then becomes its grant of the account; its owner's own is forgotten. */
   reconnects?: string;
+  /** A sign-in again for permissions the app's server said the account lacks
+   * (`insufficient_scope`): the sign-in asks for these on top of those granted. */
+  scopes?: string[];
   /** Provider accounts a newer sign-in replaced that the provider could not
    * sign out yet: `reconcile` retries. */
   retiring?: string[];
@@ -68,47 +79,32 @@ export interface ServiceConnection {
   instant?: boolean;
   /** Changes on every sign-in, so a stale OAuth exchange cannot overwrite it. */
   revision?: string;
-  /** On an expired connection: its sign-in was started and never finished
-   * (nobody came back from the provider's page, which may have shown an error),
-   * so nothing was connected. Absent when an account that worked stopped working. */
-  unfinished?: boolean;
   notifiedAt?: number;
   /** An open request a person ignored: it no longer notifies anyone, but stays open. */
   dismissed?: { by: string; at: number };
+  /** The last sign-in that ended without an account: it timed out, or the
+   *  person came back from the provider with an error (in plain words). The
+   *  card stays, to try again; cleared once the connection is active. */
+  attempt?: { endedAt: number; error?: string };
+  /** When it last became active through a sign-in: a task's earlier asks for
+   *  the app it answers close (`settleCards`). */
+  connectedAt?: number;
+  /** The task's earlier cards for this app it replaced (one card per task and app). */
+  supersedes?: string[];
   /** Whom a task's request asks, when its parent named them (sub-task-asks.ts);
    * absent ⇒ its creator and the organization's owners. */
   audience?: string[];
   /** A sub-task's request: the parent it came through, and its agent's note. */
   via?: Via;
 }
-/**
- * What a task's agent is told once its connection request settles. `account`
- * is the account a sign-in again was for (`reconnects`), as it is now. It must
- * not mislead: an unfinished sign-in is not an expired token (admin_docs #6 went
- * looking for a refresh-token bug after Google refused the redirect URI), and an
- * account that never worked does not "work as before".
- */
-export function connectionOutcome(c: ServiceConnection, account?: ServiceConnection): string {
-  const minutes = TTL / 60_000;
-  if (c.status === 'active') return c.reconnects
-    ? `${c.label} was signed in again. Retry with connection ${c.id}: it and every connection to this account now use the new sign-in.`
-    : `${c.label} is connected. Use list_connections, search_connection_tools, and execute_connection_tool with connection ${c.id}. The account is authorized for this task; continue the requested work.`;
-  const notFinished = `nobody came back from ${c.label}'s sign-in page within ${minutes} minutes, so nothing was connected and no token expired; the page may have shown an error`;
-  if (c.reconnects) {
-    const why = c.status === 'expired' ? notFinished : 'the sign-in was declined';
-    if (account?.status === 'active') return `${c.label} was not signed in again (${why}); the account works as before. Continue without the missing access or explain what it needs.`;
-    const state = !account ? 'no longer exists' : account.status === 'expired' && account.unfinished ? 'was never signed in either' : `is ${account.status}`;
-    return `${c.label} was not signed in again (${why}), and the account it was for ${state}, so it cannot be used. Ask for it again with request_connection, or continue without it.`;
-  }
-  if (c.status === 'expired') return c.unfinished
-    ? `${c.label} was not connected: ${notFinished}. Ask for it again with request_connection, or continue without it.`
-    : `${c.label} stopped working: the provider no longer accepts the account. Ask for it to be signed in again with request_connection({reconnect: "${c.id}"}), or continue without it.`;
-  return `${c.label} connection is ${c.status}. Continue without it or explain the remaining connection step.`;
-}
 /** `github`: the server authorizes through GitHub, so the owner signs in with
  * the installation's GitHub App; `githubAccountId` pins the account used. */
 export interface McpServer extends RemoteMcpTransport { auth: 'oauth' | 'none' | 'github'; githubAccountId?: string; registry?: { name: string; version: string } }
 type OpenMcp = typeof openRemoteMcp;
+/** Who makes an app call, and what tells their task's parent or Avatār of a card it opens. */
+export interface SignInContext { role?: string; signal?: AbortSignal; asked?: (card: ServiceConnection) => Promise<void>;
+  /** The project's Avatār, for an account whose answer policy lets it decide the app's questions (wiki features/mcp-elicitation § Answer policy). */
+  elicitationAvatar?: (account: ServiceConnection) => AskInput['avatar'] }
 /** The installation's GitHub App, as a person's GitHub sign-in. */
 export interface GitHubSignIn {
   /** The person's signed-in GitHub account (their active one), if any. */
@@ -117,7 +113,11 @@ export interface GitHubSignIn {
   /** Where the person signs in to GitHub; returning finishes their pending GitHub connections. */
   authorizationUrl(organizationId: string, userId: string): Promise<string>;
 }
-export interface ServiceTool { slug: string; name: string; description?: string; inputParameters?: unknown }
+export interface ServiceTool { slug: string; name: string; description?: string; inputParameters?: unknown;
+  /** MCP tool annotations (readOnlyHint, destructiveHint, idempotentHint, openWorldHint): hints, never trusted for policy. */
+  annotations?: Record<string, unknown>;
+  /** MCP output schema: the shape of the call's structuredContent. */
+  outputParameters?: unknown }
 export interface ConnectionBackend {
   catalog(search: string): Promise<Array<{ slug: string; name: string }>>;
   authorize(userId: string, toolkit: string): Promise<{ id: string; url: string }>;
@@ -188,9 +188,24 @@ export class ComposioBackend implements ConnectionBackend {
 export class ConnectionError extends Error {
   constructor(message: string, public status = 400) { super(message); }
 }
+/** The app's server refused for permissions the account's sign-in lacks (`insufficient_scope`). */
+export class ScopeMissing extends ConnectionError {
+  constructor(public account: ServiceConnection, public scopes: string[]) {
+    super(`${account.label} refused: its sign-in lacks a permission${scopes.length ? ` (${scopes.join(' ').slice(0, 300)})` : ''}. `
+      + `Ask its owner to sign in again with request_connection({reconnect: "${account.id}", why}); the new sign-in asks for it.`, 403);
+  }
+}
+/** How long a call that needs a sign-in again waits for it before saying "not done yet" (as for a question to a person). */
+export const SIGN_IN_WAIT_MS = 120_000;
+/** Marks a result that is tavya's, not the server's: the call waits for a sign-in again. */
+export const SIGN_IN_META = 'io.tavya/sign-in';
+
+const hostOf = (url: string) => { try { return new URL(url).host; } catch { return url; } };
 
 export class ServiceConnections {
   private client?: ConnectionBackend;
+  /** Where an MCP server's questions go (set by the gateway): without it, servers are not told tavya can ask. */
+  elicitations?: McpElicitations;
   private locks = new Map<string, Promise<unknown>>();
   constructor(private store: Store, private broker: CredentialBroker,
     private factory: (key: string) => ConnectionBackend = key => new ComposioBackend(key),
@@ -253,6 +268,9 @@ export class ServiceConnections {
     try { return await work; } finally { if (this.locks.get(key) === work) this.locks.delete(key); }
   }
   /** Whether agents may use paid tools through Composio Instant, on their organization's credit. */
+  /** How long a call waits for a sign-in again, and how often it looks (tests shorten them). */
+  signInWaitMs = SIGN_IN_WAIT_MS;
+  signInPollMs = 1_000;
   async instantEnabled(): Promise<boolean> { return (await this.store.kvGet(INSTANT_KEY)) === 'on'; }
   async setInstant(enabled: boolean) {
     if (enabled && !await this.configured()) throw new ConnectionError('Save the Composio key first');
@@ -274,20 +292,25 @@ export class ServiceConnections {
     c.updatedAt = Date.now();
     // Ignoring silences one open request; an account that later needs attention asks afresh.
     if (!OPEN.includes(c.status)) delete c.dismissed;
-    if (c.status !== 'expired' || !c.unfinished) delete c.unfinished;
-    if (!c.taskId) { (await this.store.kvSet(PREFIX + c.id, JSON.stringify(c))); return c; }
+    if (c.status === 'active') delete c.attempt;
+    const stamp = (before?: ServiceConnection) => { if (c.status === 'active' && before?.status !== 'active') c.connectedAt = c.updatedAt; };
+    const read = async () => { const raw = (await this.store.kvGet(PREFIX + c.id)); return raw ? JSON.parse(raw) as ServiceConnection : undefined; };
+    if (!c.taskId) { stamp(await read()); (await this.store.kvSet(PREFIX + c.id, JSON.stringify(c))); return c; }
     // A task's request is announced on the task with the write that changed it,
     // whichever path changed it: its conversation and inbox follow the events.
     return this.store.transaction(async () => {
-      const raw = (await this.store.kvGet(PREFIX + c.id));
-      const before: ServiceConnection | undefined = raw ? JSON.parse(raw) : undefined;
+      const before = await read();
+      stamp(before);
       (await this.store.kvSet(PREFIX + c.id, JSON.stringify(c)));
       const announce = async (type: string, payload: Record<string, unknown>) =>
         (await this.store.appendEvent({ taskId: c.taskId!, type, ts: c.updatedAt, payload: { requestId: c.id, ...payload } }));
-      // A paid tool (Composio Instant) is usable at once: nobody is asked.
-      if (!before) { if (!c.instant) (await announce('connection.requested', { connectionId: c.id, toolkit: c.toolkit, ...(c.why ? { why: c.why } : {}),
+      const ask = () => announce('connection.requested', { connectionId: c.id, toolkit: c.toolkit, ...(c.why ? { why: c.why } : {}),
         ...(c.via ? { via: c.via } : {}), ...(c.reconnects ? { reconnects: c.reconnects } : {}), ...(c.audience ? { audience: c.audience } : {}),
-        ...(c.ownerProjectId ? { ownerProjectId: c.ownerProjectId } : {}) })); }
+        ...(c.ownerProjectId ? { ownerProjectId: c.ownerProjectId } : {}) });
+      // A paid tool (Composio Instant) is usable at once: nobody is asked.
+      if (!before) { if (!c.instant) (await ask()); }
+      // Asked again after a sign-in that did not finish: the same request asks again.
+      else if (c.status === 'requested' && (!OPEN.includes(before.status) || (before.dismissed && !c.dismissed))) (await ask());
       else if (before.status !== c.status) (await announce('connection.updated', { connectionId: c.id, status: c.status }));
       if (c.dismissed && !before?.dismissed) (await announce('connection.dismissed', {}));
       return c;
@@ -295,7 +318,31 @@ export class ServiceConnections {
   }
   view(c: ServiceConnection) {
     const { accountId, sessionId, notifiedAt, retiring, ...view } = c;
-    return { ...view, ...(c.status === 'disconnected' && accountId ? { disconnectPending: true } : {}) };
+    return { ...view, ...(c.status === 'disconnected' && accountId ? { disconnectPending: true } : {}),
+      // What a sign-in again adds, in plain words (the card says it).
+      ...(c.scopes?.length ? { adds: scopeLabels(c.scopes) } : {}),
+      // Recorded before attempts were: an MCP account and a sign-in again never
+      // lapse to expired, so theirs is a sign-in that did not finish.
+      ...(c.status === 'expired' && !c.attempt && (c.mcp || c.reconnects) ? { attempt: { endedAt: c.updatedAt } } : {}) };
+  }
+  /** A task's cards: one per app, at most (`CONNECTION_CARD`). */
+  async cards(taskId: string) { return (await this.all()).filter(c => c.taskId === taskId && CARD.includes(c.status)); }
+  /** What a task already has for an app: an account it uses, its card (the newest, if older records stacked), a declined request. */
+  private async taskHas(org: string, taskId: string, app: Pick<ServiceConnection, 'toolkit' | 'mcp'>) {
+    const mine = (await this.all()).filter(c => c.organizationId === org && c.taskId === taskId && this.sameApp(app as ServiceConnection, c));
+    return { active: mine.find(c => c.status === 'active'), denied: mine.find(c => c.status === 'denied'),
+      card: mine.filter(c => CARD.includes(c.status)).sort((a, b) => b.createdAt - a.createdAt)[0] };
+  }
+  /** The agent asks for an app its task already has a card for: that card, with
+   * the newest reason; one whose sign-in did not finish asks again. Never a second card. */
+  private async askAgain(c: ServiceConnection, why: string, via?: Via, scopes?: string[]) {
+    c.why = why.slice(0, 2000);
+    if (scopes?.length) c.scopes = scopeList([...(c.scopes ?? []), ...scopes].join(' '));
+    if (via) c.via = via;
+    // An Ignore silenced the ask it was given; a new ask is heard again (as a question's Not now is).
+    delete c.dismissed;
+    if (c.status === 'expired') { c.status = 'requested'; c.notifiedAt = undefined; }
+    return this.save(c);
   }
   /** Whose account it is: `project:<id>` or `user:<id>`. */
   private actor(c: ServiceConnection): string {
@@ -343,10 +390,12 @@ export class ServiceConnections {
     const instant = await this.instantEnabled() && !(await this.all()).some(c => c.organizationId === org && c.toolkit === toolkit && this.isAccount(c))
       && await (async () => { const backend = await this.backend(); return !!backend.instantSupported && await backend.instantSupported(toolkit).catch(() => false); })();
     return this.store.transaction(async () => {
-    // One open request per task and app.
+    // One card per task and app.
     (await this.store.lock(`service-connections:${org}:${taskId}`));
-    const existing = (await this.all()).find(c => c.organizationId === org && c.toolkit === toolkit && c.taskId === taskId && !['disconnected', 'expired'].includes(c.status));
-    if (existing) return existing;
+    const has = await this.taskHas(org, taskId, { toolkit });
+    if (has.active) return has.active;
+    if (has.card) return this.askAgain(has.card, why, via);
+    if (has.denied) return has.denied;
     // A sub-task uses the account its parent connected.
     const ancestors = (await this.taskChain(taskId)).slice(1);
     const inherited = (await this.all()).find(c => c.organizationId === org && c.toolkit === toolkit && c.status === 'active'
@@ -379,14 +428,20 @@ export class ServiceConnections {
   }
   async requestMcp(org: string, server: Awaited<ReturnType<ServiceConnections['resolveMcp']>>, taskId: string, role: string, why: string, via?: Via) {
     const ancestors = (await this.taskChain(taskId)).slice(1);
-    const open = async () => (await this.all()).find(c => c.organizationId === org && c.mcp?.url === server.transport.url && c.taskId === taskId && !['disconnected', 'expired'].includes(c.status))
-      ?? (await this.all()).find(c => c.organizationId === org && c.mcp?.url === server.transport.url && c.status === 'active' && !!c.taskId && ancestors.includes(c.taskId));
-    const prior = (await open());
+    // One card per task and server; a sub-task uses the account its parent connected.
+    const open = async () => {
+      (await this.store.lock(`service-connections:${org}:${taskId}`));
+      const has = await this.taskHas(org, taskId, { toolkit: '', mcp: server.transport as McpServer });
+      if (has.active) return has.active;
+      if (has.card) return this.askAgain(has.card, why, via);
+      return has.denied ?? (await this.all()).find(c => c.organizationId === org && c.mcp?.url === server.transport.url && c.status === 'active' && !!c.taskId && ancestors.includes(c.taskId));
+    };
+    const prior = (await this.store.transaction(open));
     if (prior) return prior;
     let auth: McpServer['auth'];
     try { auth = await remoteMcpAuth(server.transport); } catch { throw new ConnectionError('Could not reach that MCP server. Check its URL.', 502); }
     if (auth === 'oauth' && await authorizesWithGitHub(server.transport)) auth = 'github';
-    return this.store.transaction(async () => (await this.store.lock(`service-connections:${org}:${taskId}`), await open()) ?? (await this.save({ id: newId('conn'), organizationId: org,
+    return this.store.transaction(async () => (await open()) ?? (await this.save({ id: newId('conn'), organizationId: org,
       toolkit: `mcp:${server.registry?.name ?? new URL(server.transport.url).hostname}`.slice(0, 120), label: server.label.slice(0, 120),
       mcp: { ...server.transport, auth, ...(server.registry ? { registry: server.registry } : {}) },
       taskId, role, why: why.slice(0, 2000), projectIds: [], status: 'requested', createdAt: Date.now(), updatedAt: Date.now(),
@@ -399,7 +454,9 @@ export class ServiceConnections {
    * account; it asks whoever the account is (its owner, or the project's
    * maintainers), and the account stays usable until the new sign-in completes.
    */
-  async requestReconnect(org: string, connectionId: string, taskId: string, projectId: string, role: string, why: string, via?: Via) {
+  async requestReconnect(org: string, connectionId: string, taskId: string, projectId: string, role: string, why: string, via?: Via,
+    /** Permissions the server said the account lacks: the sign-in asks for them too. */
+    scopes?: string[]) {
     const used = (await this.get(org, connectionId));
     if (!this.canUse(used, await this.taskChain(taskId), projectId)) throw new ConnectionError('This account has not been shared with this task or project', 403);
     const account = used.grantedConnectionId ? (await this.get(org, used.grantedConnectionId)) : used;
@@ -408,14 +465,17 @@ export class ServiceConnections {
       throw new ConnectionError(`This account is ${account.status}: ask for the app again with request_connection (mcp or toolkit), not reconnect`, 409);
     return this.store.transaction(async () => {
       (await this.store.lock(`service-connections:${org}:${taskId}`));
-      const open = (await this.all()).find(c => c.organizationId === org && c.taskId === taskId && c.reconnects === account.id && OPEN.includes(c.status));
-      if (open) return open;
+      // The task's card for this app, whatever it asked: asking again refreshes it.
+      const card = (await this.taskHas(org, taskId, account)).card;
+      // A sign-in again asks only an account that can get more by signing in: one signed in with OAuth.
+      const adds = account.mcp?.auth === 'oauth' && scopes?.length ? scopeList(scopes.join(' ')) : undefined;
+      if (card) return this.askAgain(card, why, via, card.reconnects ? adds : undefined);
       return this.save({ id: newId('conn'), organizationId: org, toolkit: account.toolkit, label: account.label,
         ...(account.mcp ? { mcp: { ...account.mcp, githubAccountId: undefined } } : {}),
         ...(account.ownerProjectId ? { ownerProjectId: account.ownerProjectId, projectIds: [account.ownerProjectId] }
           : { ownerId: account.ownerId, projectIds: [], audience: [`user:${account.ownerId}`] }),
         taskId, role, why: why.slice(0, 2000), reconnects: account.id, status: 'requested', createdAt: Date.now(), updatedAt: Date.now(),
-        ...(via ? { via } : {}) });
+        ...(adds?.length ? { scopes: adds } : {}), ...(via ? { via } : {}) });
     });
   }
   /**
@@ -442,7 +502,7 @@ export class ServiceConnections {
         if (r.signedInBy) account.signedInBy = r.signedInBy;
       } else Object.assign(account, { accountId: r.accountId, sessionId: r.sessionId });
       if (account.status !== 'active') account.notifiedAt = undefined;
-      Object.assign(account, { status: 'active', revision: crypto.randomUUID() });
+      Object.assign(account, { status: 'active', revision: crypto.randomUUID(), connectedAt: Date.now() });
       if (replaced) account.retiring = [...(account.retiring ?? []), replaced];
       (await this.save(account));
       (await this.audit(account, r.signedInBy ?? r.ownerId ?? this.actor(r), 'reconnected'));
@@ -520,7 +580,7 @@ export class ServiceConnections {
         if (input.useConnectionId) throw new ConnectionError('A project’s account is its own sign-in');
       } else {
         if (!ownerId) throw new ConnectionError('Sign in as a person to connect your own account', 403);
-        if (c?.ownerId && c.ownerId !== ownerId) throw new ConnectionError('This connection belongs to another person', 403);
+        if (c?.ownerId && c.ownerId !== ownerId) throw await this.ownerOnly(c, c.reconnects ? 'sign in again to' : 'sign in to', 'This connection belongs to another person');
       }
       // Signing an account in again happens apart, so it keeps working until the new sign-in completes.
       if (c?.status === 'active' && input.restart && !c.grantedConnectionId && !c.instant && !c.reconnects) {
@@ -583,6 +643,14 @@ export class ServiceConnections {
       return { connection: this.view(c), url: auth.url };
     });
   }
+  /**
+   * A person's own account is owner-based: only they sign in to it, share or
+   * disconnect it, whatever another's rank (task #1093). The refusal names them.
+   */
+  private async ownerOnly(c: ServiceConnection, doing: string, unnamed = `Only the connection owner can ${doing} this account`): Promise<ConnectionError> {
+    const owner = c.ownerId ? (await this.store.userDisplayName(c.ownerId)) : undefined;
+    return new ConnectionError(owner ? `Only ${owner} can ${doing} their ${c.label} account.` : unnamed, 403);
+  }
   /** Signs the owner in to a native MCP server. Each sign-in stores fresh credentials. */
   private async connectMcp(c: ServiceConnection, ownerId: string | undefined, redirect?: string) {
     Object.assign(c, { ...(c.ownerProjectId ? { signedInBy: ownerId } : { ownerId }), grantedConnectionId: undefined, revision: crypto.randomUUID(), notifiedAt: undefined });
@@ -602,9 +670,16 @@ export class ServiceConnections {
     if (!redirect) throw new ConnectionError('Configure the public Tavya URL before signing in to MCP servers', 503);
     c.status = 'connecting'; (await this.save(c));
     try {
-      const { authorizationUrl } = await beginOAuth(this.vault, this.target(c), this.actor(c), redirect);
+      const { authorizationUrl } = await beginOAuth(this.vault, this.target(c), this.actor(c), redirect, await this.stepUp(c));
       return { connection: this.view(c), url: authorizationUrl, callback: 'mcp' as const };
     } catch (e) { throw new ConnectionError(e instanceof Error ? e.message : 'MCP authorization failed', 502); }
+  }
+  /** A sign-in again for more permissions: those, and what the account was granted (or asked for) before. */
+  private async stepUp(c: ServiceConnection): Promise<{ add: string[]; granted?: string } | undefined> {
+    if (!c.reconnects || !c.scopes?.length) return undefined;
+    const account = await this.get(c.organizationId, c.reconnects).catch(() => undefined);
+    const data = account?.mcp ? await this.vault.secret(this.target(account)).catch(() => undefined) : undefined;
+    return { add: c.scopes, granted: computeScopeUnion(data?.tokens?.scope, data?.scope) };
   }
   /** Activates a GitHub-authorized connection once its owner is signed in to GitHub. */
   private async signedInWithGitHub(c: ServiceConnection) {
@@ -621,13 +696,27 @@ export class ServiceConnections {
   async finishMcp(org: string, id: string, ownerId: string | undefined, state: unknown, code: unknown) {
     return this.locked(id, async () => {
       const c = (await this.get(org, id));
-      if (!c.mcp || (!c.ownerProjectId && c.ownerId !== ownerId)) throw new ConnectionError('Only the connection owner can finish this sign-in', 403);
+      if (!c.mcp || (!c.ownerProjectId && c.ownerId !== ownerId)) throw c.mcp && c.ownerId ? await this.ownerOnly(c, 'finish signing in to') : new ConnectionError('Only the connection owner can finish this sign-in', 403);
       if (c.status !== 'connecting') throw new ConnectionError('This sign-in is no longer pending. Connect again.', 409);
       try { await finishOAuth(this.vault, this.target(c), this.actor(c), state as string, code as string); }
       catch (e) { throw new ConnectionError(e instanceof Error ? e.message : 'MCP authorization failed'); }
       c.status = 'active'; c.notifiedAt = undefined;
       (await this.save(c)); (await this.audit(c, ownerId ?? this.actor(c), 'connected'));
       return this.view(await this.signedIn(c));
+    });
+  }
+  /** The owner came back from the MCP server's sign-in page with an error
+   * (declined, a misconfigured app…): that sign-in is over, and the card says
+   * why. Only the sign-in it belongs to (its state) can end it. */
+  async abandonMcp(org: string, id: string, ownerId: string | undefined, state: unknown, error: string, description?: string) {
+    return this.locked(id, async () => {
+      const c = (await this.get(org, id));
+      if (!c.mcp || (!c.ownerProjectId && c.ownerId !== ownerId)) throw c.mcp && c.ownerId ? await this.ownerOnly(c, 'finish signing in to') : new ConnectionError('Only the connection owner can finish this sign-in', 403);
+      if (c.status !== 'connecting') throw new ConnectionError('This sign-in is no longer pending. Connect again.', 409);
+      try { await abandonOAuth(this.vault, this.target(c), this.actor(c), state as string); }
+      catch (e) { throw new ConnectionError(e instanceof Error ? e.message : 'MCP authorization failed'); }
+      Object.assign(c, { status: 'expired', attempt: { endedAt: Date.now(), error: signInError(String(error).slice(0, 100), description?.slice(0, 1000)) }, notifiedAt: undefined });
+      return this.view((await this.save(c)));
     });
   }
   async refresh(org: string, id: string) {
@@ -637,7 +726,7 @@ export class ServiceConnections {
         // MCP sign-in completes only through its callback (or, for GitHub, the
         // owner's GitHub sign-in); abandoned sign-ins expire.
         if (c.status === 'connecting' && c.mcp.auth === 'github' && this.githubUser(c) && await this.signedInWithGitHub(c)) return this.signedIn(c);
-        if (c.status === 'connecting' && Date.now() - c.updatedAt > TTL) { Object.assign(c, { status: 'expired', unfinished: true, notifiedAt: undefined }); (await this.save(c)); }
+        if (c.status === 'connecting' && Date.now() - c.updatedAt > TTL) { c.status = 'expired'; c.attempt = { endedAt: Date.now() }; c.notifiedAt = undefined; (await this.save(c)); }
         return c;
       }
       if (!['connecting', 'active'].includes(c.status) || !c.accountId) return c;
@@ -649,7 +738,9 @@ export class ServiceConnections {
         (await this.save(c));
         return this.signedIn(c);
       } else if (!active && (c.status === 'active' || Date.now() - c.updatedAt > TTL)) {
-        Object.assign(c, { status: 'expired', unfinished: c.status === 'connecting' || undefined, sessionId: undefined, notifiedAt: undefined });
+        // A sign-in that did not finish, or an account whose access lapsed.
+        if (c.status === 'connecting') c.attempt = { endedAt: Date.now() };
+        c.status = 'expired'; c.sessionId = undefined; c.notifiedAt = undefined;
         (await this.broker.deleteHandle(PREFIX + c.id)); (await this.save(c));
       }
       return c;
@@ -659,7 +750,7 @@ export class ServiceConnections {
     return this.locked(id, async () => {
     const c = (await this.get(org, id));
     if (c.ownerProjectId) throw new ConnectionError('This account belongs to the project that connected it; only its tasks use it', 403);
-    if (c.ownerId !== ownerId) throw new ConnectionError('Only the connection owner can change access', 403);
+    if (c.ownerId !== ownerId) throw await this.ownerOnly(c, 'share');
     if (projectIds.length > 100 || (await __asyncCollections.some(projectIds, async id => (await this.store.getProject(id))?.organizationId !== org)))
       throw new ConnectionError('Projects must belong to this organization');
     c.projectIds = [...new Set(projectIds)];
@@ -682,7 +773,7 @@ export class ServiceConnections {
   async disconnect(org: string, id: string, ownerId: string | undefined) {
     return this.locked(id, async () => {
       const c = (await this.get(org, id));
-      if (c.ownerId && c.ownerId !== ownerId) throw new ConnectionError('Only the connection owner can disconnect', 403);
+      if (c.ownerId && c.ownerId !== ownerId) throw await this.ownerOnly(c, 'disconnect');
       // Revoke local access first, even if upstream deletion is unavailable.
       if (!['disconnected', 'denied'].includes(c.status)) c.notifiedAt = undefined;
       // A project's account stays the project's, to reconnect.
@@ -709,8 +800,6 @@ export class ServiceConnections {
     } else if (!c.ownerId || !(await this.store.organizationMembership(org, c.ownerId))) throw new ConnectionError('The account owner is no longer a member of this organization', 403);
     if (!this.canUse(c, await this.taskChain(taskId), projectId)) throw new ConnectionError('This account has not been shared with this task or project', 403);
     const account = c.grantedConnectionId && c.status === 'active' ? (await this.get(org, c.grantedConnectionId)) : c;
-    if (account.status === 'expired' && account.unfinished)
-      throw new ConnectionError(`${account.label} was never connected: its sign-in was not finished. Ask for it again with request_connection`, 409);
     if (c.status !== 'active' || account.ownerId !== c.ownerId || account.status !== 'active' || !(account.mcp || account.sessionId))
       throw new ConnectionError(`Reconnect this account in ${c.ownerProjectId ? 'Project settings' : 'Settings'} → Connected apps before using it`, 409);
     return account;
@@ -718,25 +807,44 @@ export class ServiceConnections {
   async tools(org: string, id: string, taskId: string, projectId: string, search: string) {
     const c = (await this.authorized(org, id, taskId, projectId));
     if (c.mcp) return timed('service.catalog.remote', () => this.mcpCall(c, taskId, async client => {
-      const tools = [];
-      for (let cursor: string | undefined, page = 0; page < 10 && (page === 0 || cursor); page++) {
-        const result = await client.listTools(cursor ? { cursor } : undefined, { timeout: 30_000 });
-        tools.push(...result.tools); cursor = result.nextCursor;
-      }
+      // The SDK walks the pages (at most ten: `openRemoteMcp`).
+      const { tools } = await client.listTools(undefined, { timeout: 30_000 });
       const words = search.toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length > 2);
       const matches = tools.filter(t => words.some(w => `${t.name} ${t.title ?? ''} ${t.description ?? ''}`.toLowerCase().includes(w)));
-      return (matches.length ? matches : tools).slice(0, 30).map(t => ({ slug: t.name, name: t.title ?? t.name, description: t.description, inputParameters: t.inputSchema }));
+      // Its hints (read-only, destructive…) and the shape of its structured result help the agent choose and read it.
+      return (matches.length ? matches : tools).slice(0, 30).map(t => ({ slug: t.name, name: t.title ?? t.annotations?.title ?? t.name, description: t.description,
+        inputParameters: t.inputSchema, ...(t.annotations ? { annotations: t.annotations } : {}), ...(t.outputSchema ? { outputParameters: t.outputSchema } : {}) }));
     }));
     return timed('service.catalog.remote', () => this.remote(async () => (await this.backend()).tools(c.toolkit, search.slice(0, 200))));
   }
-  async execute(org: string, id: string, taskId: string, projectId: string, slug: string, args: Record<string, unknown>) {
+  async execute(org: string, id: string, taskId: string, projectId: string, slug: string, args: Record<string, unknown>,
+    context: SignInContext = {}) {
+    // A native MCP call runs outside the account's lock: its server may ask
+    // the person something (elicitation) and wait for minutes, and nothing it
+    // does needs the lock (OAuth refresh has its own lease).
+    const native = (await this.authorized(org, id, taskId, projectId));
+    if (native.mcp) {
+      const c = native;
+      if (!/^[A-Za-z0-9_.\-/]{1,128}$/.test(slug)) throw new ConnectionError('Invalid tool name');
+      (await this.audit(c, `task:${taskId}`, 'execute', slug));
+      const elicitations = this.elicitations;
+      // Only where a person can answer is the capability declared (wiki features/mcp-elicitation).
+      const eliciting = elicitations && new ElicitingCalls((params, binding, stop) => elicitations.ask({
+        organizationId: org, projectId, taskId, role: context.role ?? 'do', params, tool: binding?.tool, args: binding?.args,
+        signal: context.signal ? AbortSignal.any([stop, context.signal]) : stop,
+        // The account's answer policy applies (a task's grant uses its owner's account, and so its policy).
+        source: { kind: 'account', connectionId: id, label: c.label, server: hostOf(c.mcp!.url), accountId: c.id },
+        deciders: c.ownerProjectId ? { capability: PROJECT_OWNER_CAPABILITY, projectId: c.ownerProjectId } : { userId: c.ownerId! },
+        ...(context.elicitationAvatar ? { avatar: context.elicitationAvatar(c) } : {}),
+      }), (elicitationId) => { void elicitations.completed(taskId, id, elicitationId).catch(() => {}); });
+      const call = () => timed('service.action.remote', () => this.mcpCall(c, taskId, client => eliciting
+        ? eliciting.call(client, { name: slug, arguments: args }, { signal: context.signal })
+        : client.callTool({ name: slug, arguments: args }, { timeout: 60_000 }), eliciting), undefined, toolFailed);
+      return this.signingIn(org, id, taskId, projectId, context, `to run ${slug}`, call, (text, meta) =>
+        ({ isError: true, content: [{ type: 'text' as const, text }], _meta: { [SIGN_IN_META]: meta } }));
+    }
     return this.locked(id, async () => {
       const c = (await this.authorized(org, id, taskId, projectId));
-      if (c.mcp) {
-        if (!/^[A-Za-z0-9_.\-/]{1,128}$/.test(slug)) throw new ConnectionError('Invalid tool name');
-        (await this.audit(c, `task:${taskId}`, 'execute', slug));
-        return timed('service.action.remote', () => this.mcpCall(c, taskId, client => client.callTool({ name: slug, arguments: args }, undefined, { timeout: 60_000 })), undefined, toolFailed);
-      }
       // The session is pinned to exactly one toolkit and connected account.
       // Reject meta-tools, including proxy, remote bash and connection managers.
       if (!/^[A-Z][A-Z0-9_]{1,199}$/.test(slug) || !slug.startsWith(c.toolkit.toUpperCase() + '_') || slug.startsWith('COMPOSIO_'))
@@ -745,7 +853,7 @@ export class ServiceConnections {
       if (!await timed('service.account-check.remote', () => this.remote(async () => (await this.backend()).active(c.accountId!, c.toolkit)))) {
         // Unless a sign-in again replaced the account meanwhile (`adopt`).
         const current = (await this.get(c.organizationId, c.id));
-        if (current.accountId === c.accountId) { Object.assign(current, { status: 'expired', unfinished: undefined, sessionId: undefined }); (await this.save(current)); }
+        if (current.accountId === c.accountId) { current.status = 'expired'; current.sessionId = undefined; (await this.save(current)); }
         throw new ConnectionError(`Account access expired; reconnect it in ${c.ownerProjectId ? 'Project settings' : 'Settings'} → Connected apps`, 409);
       }
       // Membership may have changed while checking the provider account.
@@ -757,6 +865,72 @@ export class ServiceConnections {
         return await timed('service.action.remote', () => this.remote(async () => (await (await this.backend()).execute(c.sessionId!, slug, args))), undefined, toolFailed);
       } finally { await this.store.countServiceUsage('composio.tool-calls').catch(() => {}); }
     });
+  }
+  /**
+   * Opens a resource of an app's MCP server (`resources/read`), as a tool's
+   * `resource_link` names it: under the same authorization as a tool call on
+   * the account, audited as one. At most `RESOURCE_MAX_BYTES` of content
+   * (decoded); text comes back as text, anything else as base64 with its size.
+   */
+  async readResource(org: string, id: string, taskId: string, projectId: string, uri: string, context: SignInContext = {}) {
+    if (typeof uri !== 'string' || !uri || uri.length > 2048 || /[\u0000-\u001f\s]/.test(uri) || !/^[a-z][a-z0-9+.-]*:/i.test(uri))
+      throw new ConnectionError('uri must be the resource\'s URI, as the tool returned it');
+    const c = (await this.authorized(org, id, taskId, projectId));
+    if (!c.mcp) throw new ConnectionError(`${c.label} has no resources to open: only an app's own MCP server offers them`, 409);
+    (await this.audit(c, `task:${taskId}`, 'read-resource', uri.slice(0, 200)));
+    const read = () => timed('service.resource.remote', () => this.mcpCall(c, taskId, async (client) => {
+      if (!client.getServerCapabilities()?.resources) throw new ConnectionError(`${c.label} offers no resources to open`, 409);
+      const { contents } = await client.readResource({ uri }, { timeout: 60_000 });
+      let total = 0;
+      const out = contents.map((item) => {
+        const text = 'text' in item && typeof item.text === 'string' ? item.text : undefined;
+        const blob = 'blob' in item && typeof item.blob === 'string' ? item.blob : undefined;
+        const bytes = text !== undefined ? Buffer.byteLength(text) : blob !== undefined ? Buffer.byteLength(blob, 'base64') : 0;
+        total += bytes;
+        return { uri: item.uri, ...(item.mimeType ? { mimeType: item.mimeType } : {}), bytes, ...(text !== undefined ? { text } : {}), ...(blob !== undefined ? { blob } : {}) };
+      });
+      if (total > RESOURCE_MAX_BYTES)
+        throw new ConnectionError(`${uri} is ${(total / 1e6).toFixed(1)} MB; tavya opens resources up to ${RESOURCE_MAX_BYTES / 1e6} MB`, 413);
+      return { contents: out };
+    }, undefined, publicResourceFetch), undefined, toolFailed);
+    return this.signingIn(org, id, taskId, projectId, context, `to open ${uri.slice(0, 200)}`, read, (text) => { throw new ConnectionError(text, 403); });
+  }
+  /**
+   * Runs an app call; one the server refuses for permissions the sign-in
+   * lacks asks the account's owner to sign in again for exactly those, on the
+   * task's card for the app (one per app: an open one is refreshed), and waits
+   * up to `signInWaitMs` for it: signed in, the call is made again. Otherwise
+   * `waiting` says "not done yet", and the task is told once it is signed in
+   * (as for any sign-in again).
+   */
+  private async signingIn<T, W>(org: string, id: string, taskId: string, projectId: string, context: SignInContext, doing: string,
+    run: () => Promise<T>, waiting: (text: string, meta: { id: string; status: 'waiting'; scopes: string[] }) => W): Promise<T | W> {
+    try { return await run(); }
+    catch (error) {
+      if (!(error instanceof ScopeMissing) || error.account.mcp?.auth !== 'oauth' || !error.scopes.length) throw error;
+      const { account, scopes } = error;
+      const labels = scopeLabels(scopes).map((s) => s.label);
+      const since = Date.now();
+      const opened = new Set((await this.cards(taskId)).map((card) => card.id));
+      const card = await this.requestReconnect(org, id, taskId, projectId, context.role ?? 'do',
+        `${account.label} needs ${scopes.length > 1 ? 'more permissions' : 'one more permission'} ${doing}.`, undefined, scopes);
+      if (!opened.has(card.id)) await context.asked?.(card).catch(() => {});
+      const deadline = Date.now() + this.signInWaitMs;
+      while (Date.now() < deadline && !context.signal?.aborted) {
+        await new Promise((resolve) => setTimeout(resolve, Math.min(this.signInPollMs, Math.max(0, deadline - Date.now()))));
+        const now = await this.get(org, account.id).catch(() => undefined);
+        // Signed in again since it was asked: the account has the new credentials.
+        if (now?.status === 'active' && (now.connectedAt ?? 0) > since) {
+          try { return await run(); }
+          catch (again) { throw again instanceof ScopeMissing ? new ConnectionError(`${account.label} still refused after its sign-in again: `
+            + `the permission (${scopes.join(' ').slice(0, 300)}) was not granted. Tell the person; do not ask again.`, 403) : again; }
+        }
+      }
+      const who = account.ownerProjectId ? 'a maintainer of this project' : (account.ownerId && await this.store.userDisplayName(account.ownerId)) || 'its owner';
+      return waiting(`Not done yet: ${account.label} needs a permission its sign-in lacks (${labels.join('; ')}). ${who} is asked to sign in again on the card ${card.id} in this task. `
+        + 'Do not ask for it again or repeat the call now: continue other work or pause; you are told once they have signed in, then make the same call again.',
+        { id: card.id, status: 'waiting', scopes });
+    }
   }
   /** A paid tool through Composio Instant: hold a bound on the organization's
    * credit, call, book what Composio says it charged, release the hold. */
@@ -795,7 +969,8 @@ export class ServiceConnections {
     }
   }
   /** One bounded MCP session with the account's current credentials. Never retried. */
-  private async mcpCall<T>(c: ServiceConnection, taskId: string, run: (client: Awaited<ReturnType<OpenMcp>>) => Promise<T>): Promise<T> {
+  private async mcpCall<T>(c: ServiceConnection, taskId: string, run: (client: Awaited<ReturnType<OpenMcp>>) => Promise<T>, eliciting?: ElicitingCalls,
+    network?: typeof fetch): Promise<T> {
     let headers: Record<string, string>;
     try {
       headers = c.mcp!.auth === 'github'
@@ -805,10 +980,22 @@ export class ServiceConnections {
     catch { throw new ConnectionError(`Account access expired; reconnect it in ${c.ownerProjectId ? 'Project settings' : 'Settings'} → Connected apps`, 409); }
     let client: Awaited<ReturnType<OpenMcp>> | undefined;
     try {
-      client = await this.openMcp({ type: c.mcp!.type, url: c.mcp!.url }, headers);
+      client = eliciting || network ? await this.openMcp({ type: c.mcp!.type, url: c.mcp!.url }, headers, undefined, eliciting, network)
+        : await this.openMcp({ type: c.mcp!.type, url: c.mcp!.url }, headers);
       return await run(client);
     } catch (e) {
       if (e instanceof ConnectionError) throw e;
+      const place = c.ownerProjectId ? 'Project settings' : 'Settings';
+      const challenge = authChallenge(client) ?? authChallenge(e);
+      // A refusal for a missing permission is the owner's to fix by signing in again (RFC 6750 insufficient_scope).
+      const scope = challenge?.scope ?? (InsufficientScopeError.isInstance(e) ? e.requiredScope : undefined);
+      if (challenge?.error === 'insufficient_scope' || InsufficientScopeError.isInstance(e) || (challenge?.status === 403 && challenge.scope))
+        throw new ScopeMissing(c, scopeList(scope));
+      if (challenge?.status === 401) throw new ConnectionError(`Account access expired; reconnect it in ${place} → Connected apps`, 409);
+      // The server's own JSON-RPC error (bad arguments, unknown tool): the agent can act on what it says.
+      if (ProtocolError.isInstance(e) && (e.code === -32602 || e.code === -32002) && /resource/i.test(e.message))
+        throw new ConnectionError(`${c.label} has no such resource: ${e.message.slice(0, 300)}`, 404);
+      if (e instanceof ProtocolError) throw new ConnectionError(`The MCP server answered: ${e.message.slice(0, 500)}`, 502);
       throw new ConnectionError('The MCP server could not complete this request. Retry or reconnect the account.', 502);
     } finally { await client?.close().catch(() => {}); }
   }
@@ -848,6 +1035,102 @@ export class ServiceConnections {
   /** Durable polling/outbox: a restart retries unfinished auth and undelivered
    * task notifications. Provider callbacks and browser query strings are not proof. */
   async reconcile(resume: (c: ServiceConnection) => Promise<boolean>) {
+    await this.settleCards(resume).catch(() => { /* the next sweep retries */ });
+    await this.reconcileEach(resume);
+    await this.settleCards(resume).catch(() => { /* the next sweep retries */ });
+  }
+  /**
+   * One card per task and app, in every record (admin_docs #6: four stacked
+   * "reconnect needed" cards for one Gmail server, still up after it
+   * connected). Run by every sweep, so records from before this rule are
+   * folded on the first one.
+   * - An account the task can use answers its cards: one that is the task's own
+   *   record tells the agent itself; another (a person's account shared with the
+   *   project in Settings, the project's, a parent's) is announced to the agent
+   *   here, once, and then the cards go. A sign-in again is answered only by a
+   *   sign-in after it was asked: the account it signs in was already there.
+   * - Otherwise the newest card (an open one first) stays, with the newest reason.
+   * Cards that go are recorded on the one that stays (`supersedes`), and their
+   * asks are settled (`connection.resolved`), so For me and the inbox drop them.
+   */
+  private async settleCards(resume: (c: ServiceConnection) => Promise<boolean>) {
+    const all = await this.all();
+    const groups = new Map<string, ServiceConnection[]>();
+    for (const c of all) if (c.taskId && CARD.includes(c.status)) {
+      const key = JSON.stringify([c.organizationId, c.taskId, c.mcp ? `mcp:${c.mcp.url}` : c.toolkit]);
+      groups.set(key, [...(groups.get(key) ?? []), c]);
+    }
+    for (const cards of groups.values()) {
+      const { organizationId: org, taskId } = cards[0]!;
+      // Most sweeps: one card, and no account of its app anywhere to answer it.
+      if (cards.length === 1 && !all.some(a => a.organizationId === org && a.status === 'active' && this.sameApp(cards[0]!, a))) continue;
+      const chain = await this.taskChain(taskId!);
+      const projectId = (await this.store.getTask(taskId!))?.projectId ?? '';
+      const accounts = all.filter(a => a.organizationId === org && a.status === 'active' && this.sameApp(cards[0]!, a) && this.canUse(a, chain, projectId))
+        .sort((a, b) => (b.connectedAt ?? b.updatedAt) - (a.connectedAt ?? a.updatedAt));
+      const answer = (card: ServiceConnection) => accounts.find(a => !card.reconnects || (a.connectedAt ?? a.updatedAt) > card.createdAt);
+      const cardOnly = cards.filter(card => this.onlyCard(card, all));
+      const answered = cardOnly.filter(card => answer(card));
+      const left = cardOnly.filter(card => !answer(card)).sort((a, b) => b.createdAt - a.createdAt);
+      if (answered.length) {
+        const own = accounts.find(a => a.taskId === taskId);
+        const by = own ?? answer(answered[0]!)!;
+        if (own) await this.fold(own, answered, 'active');
+        else {
+          // Told once, before the cards go: a delivery that fails is retried by
+          // the next sweep, and cards already told are not told again.
+          const at = by.connectedAt ?? by.updatedAt;
+          if (answered.some(c => (c.notifiedAt ?? 0) < at)) {
+            if (!await resume({ ...by, taskId, role: answered[0]!.role, notifiedAt: undefined })) continue;
+            for (const c of answered) await this.locked(c.id, async () => {
+              const current = await this.get(c.organizationId, c.id).catch(() => undefined);
+              if (current) { current.notifiedAt = Date.now(); (await this.save(current)); }
+            });
+          }
+          await this.fold(undefined, answered, 'active', by.id);
+        }
+      }
+      if (left.length > 1) {
+        const keep = left.find(c => OPEN.includes(c.status)) ?? left[0]!;
+        await this.fold(keep, left.filter(c => c !== keep), 'superseded', keep.id, left[0]!.why);
+      }
+    }
+  }
+  /** A card that is only a request: never an account someone else relies on
+   * (one that was connected, shared with projects, or granted to other tasks). */
+  private onlyCard(c: ServiceConnection, all: ServiceConnection[]) {
+    return !c.connectedAt && !(c.projectIds.length && !c.ownerProjectId) && !all.some(o => o.grantedConnectionId === c.id);
+  }
+  /**
+   * Cards that go: signed out at the provider (an unfinished sign-in may hold
+   * an account there) and forgotten, their asks settled. `into`, the task's
+   * record that stays, lists them; `connectionId` is what replaced them.
+   */
+  private async fold(into: ServiceConnection | undefined, gone: ServiceConnection[], status: 'active' | 'superseded',
+    connectionId = into?.id, why?: string) {
+    const folded: string[] = [];
+    for (const g of [...gone].sort((a, b) => a.createdAt - b.createdAt)) {
+      const went = await this.locked(g.id, async () => {
+        const c = await this.get(g.organizationId, g.id).catch(() => undefined);
+        if (!c || !CARD.includes(c.status) || !this.onlyCard(c, (await this.all()))) return false;
+        if (c.accountId) await this.signOut(c, c.accountId);
+        (await this.forget(c));
+        (await this.store.appendEvent({ taskId: c.taskId!, type: 'connection.resolved', ts: Date.now(),
+          payload: { requestId: c.id, connectionId, status } }));
+        return true;
+      }).catch(() => false);
+      if (went) folded.push(g.id, ...(g.supersedes ?? []));
+    }
+    if (!into || !folded.length) return;
+    await this.locked(into.id, async () => {
+      const c = await this.get(into.organizationId, into.id).catch(() => undefined);
+      if (!c) return;
+      c.supersedes = [...new Set([...(c.supersedes ?? []), ...folded])];
+      if (why !== undefined) c.why = why;
+      (await this.save(c));
+    });
+  }
+  private async reconcileEach(resume: (c: ServiceConnection) => Promise<boolean>) {
     for (const c of (await this.all())) {
       try {
         let current = c.status === 'connecting' ? await this.refresh(c.organizationId, c.id) : c;

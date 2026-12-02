@@ -70,7 +70,7 @@ function constant(name) {
     });
     await page.addScriptTag({ content: [
       constant('URGENCY_LEVELS'), 'const systemNotifications = new Map();', 'function syncDocumentTitle() {}',
-      ...['updateBell', 'syncNotificationAlerts', 'urgencyRank', 'inboxUnreadCount', 'taskHasUnreadAsk', 'inboxRowLabel', 'inboxTitle', 'urgencyChip',
+      ...['updateBell', 'syncNotificationAlerts', 'urgencyRank', 'inboxUnreadCount', 'taskHasUnreadAsk', 'unreadRow', 'inboxRowLabel', 'inboxTitle', 'urgencyChip',
         'inboxNotices', 'inboxNoticesHtml', 'wireInboxNotices', 'isNewTabClick', 'wireRowLink', 'markInboxItemRead', 'slugify', 'projectSlug', 'projectPath', 'orgSlug', 'projectLabel',
         'rowKey', 'cursorRows', 'applyCursor', 'moveCursor', 'openListRow', 'isSeries', 'rowTime', 'fmtWhen', 'rowWhen', 'rowQuickQuestion', 'rowAskHtml', 'accountWaitReason', 'statusTone', 'statusHtml', 'viewStatusHtml', 'taskRow'].map(fn),
       src.match(/const PARKED_WAITS = [^\n]*/)[0],
@@ -151,7 +151,7 @@ function constant(name) {
     await page.setViewportSize({ width: 320, height: 700 });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'no overflow on small phones');
     // The real loader: one badge over every organization, whichever page is open.
-    await page.addScriptTag({ content: ['loadInbox', 'inboxState', 'inboxArrivals', 'scheduleHomeRefresh'].map(fn).join('\n') + '\nlet homeRefreshTimer = null; const HOME_REFRESH_MS = 10; function refreshForMeCounts() {} function readAsksOnScreen() {} function refreshListQuietly() {}' });
+    await page.addScriptTag({ content: ['loadInbox', 'inboxState', 'inboxArrivals', 'spaceOut', 'scheduleHomeRefresh'].map(fn).join('\n') + '\nconst automatic = (_name, run) => run(); let homeRefreshTimer = null; const HOME_REFRESH_MS = 10; function refreshForMeCounts() {} function readAsksOnScreen() {} function refreshListQuietly() {}' });
     await page.evaluate(() => {
       document.body.insertAdjacentHTML('afterbegin', '<a id="bell"><span id="bell-badge"></span></a>');
       S.organizations = [{ id: 'personal' }, { id: 'team' }];

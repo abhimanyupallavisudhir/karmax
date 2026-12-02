@@ -27,7 +27,7 @@ import { CodexAdapter, codexDynamicTools } from '../src/agent/codex.js';
 import { ensureRemoteBrowser, installedClaudeCodeVersion, materializeRemoteSession, remoteAgentCommand, remoteAgentEnv,
   remoteAgentHomeRelative, seedRemoteAgentHome, syncRemoteAgentHome,
   reconcileRemoteCodexSessionCopies, RemoteSpawnedProcess, CODEX_REMOTE_REFRESH_SENTINEL, installMemoryGuard,
-  spawnRemoteAgentProcess, REMOTE_CLI_UNAVAILABLE, RemoteAgentCliUnavailable } from '../src/agent/remote-process.js';
+  remoteAgentProcessFiles, spawnRemoteAgentProcess, REMOTE_CLI_UNAVAILABLE, RemoteAgentCliUnavailable } from '../src/agent/remote-process.js';
 import { ensureClaudeAccessTokenFresh } from '../src/agent/usage.js';
 import { classifyProviderTurnError, isTransportError, ProviderFailure, ProviderOutage, SandboxProviderFailure } from '../src/agent/limits.js';
 import type { World, WorldPty, WorldPtySpec, WorldPtyTermination } from '../src/world/types.js';
@@ -262,7 +262,7 @@ describe('remote subscription agents', () => {
     } } as unknown as World;
     try {
       await installMemoryGuard(world);
-      const child = spawnRemoteAgentProcess({ world, provider: 'claude', command: '/sdk/claude', args: ['--output-format', 'stream-json'],
+      const child = spawnRemoteAgentProcess({ world, provider: 'claude', agent: 'task:do', command: '/sdk/claude', args: ['--output-format', 'stream-json'],
         cwd: root, env: { CLAUDE_CONFIG_DIR: home } });
       await new Promise((resolve) => setTimeout(resolve, 0));
       const run = spawnSync('bash', ['-c', spec!.command!], { cwd: root, encoding: 'utf8',
@@ -318,13 +318,13 @@ describe('remote subscription agents', () => {
         return { onData: () => () => {}, onExit: () => () => {}, write: async () => {}, resize: async () => {}, close: async () => {} };
       } } as unknown as World;
       return { root, home, world, count, run: async () => {
-        const child = spawnRemoteAgentProcess({ world, provider: 'claude', command: '/sdk/claude', args: ['--output-format', 'stream-json'],
+        const child = spawnRemoteAgentProcess({ world, provider: 'claude', agent: 'task:do', command: '/sdk/claude', args: ['--output-format', 'stream-json'],
           cwd: root, env: { CLAUDE_CONFIG_DIR: home } });
         await new Promise((resolve) => setTimeout(resolve, 0));
         const run = spawnSync('bash', ['-c', spec!.command!], { cwd: root, encoding: 'utf8',
           env: { ...process.env, ...spec!.env, PATH: `${stubs}:${process.env.PATH}` } });
         const steps = ((await child.startupDiagnostics() as any).sandbox.steps as any[]).map(step => step.phase);
-        return { run, steps, stderr: fs.readFileSync(path.join(home, 'agent-stderr.log'), 'utf8'), installs: Number(fs.readFileSync(count, 'utf8')) };
+        return { run, steps, stderr: fs.readFileSync(remoteAgentProcessFiles(home, 'task:do').stderr, 'utf8'), installs: Number(fs.readFileSync(count, 'utf8')) };
       } };
     };
 
@@ -885,6 +885,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     send({ id: request.id, result: { account: { type: 'chatgpt' } } });
   }
   else if (request.method === 'account/rateLimits/read') send({ id: request.id, result: { rateLimits: {} } });
+  else if (request.method === 'model/list') send({ id: request.id, result: { data: [], nextCursor: null } });
 });`);
     fs.chmodSync(usageStub, 0o755);
     process.env.KARMAX_CODEX_USAGE_CMD = usageStub;
@@ -935,6 +936,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   if (request.method === 'initialize') send({ id: request.id, result: {} });
   else if (request.method === 'account/read') send({ id: request.id, result: { account: { type: 'chatgpt' } } });
   else if (request.method === 'account/rateLimits/read') send({ id: request.id, result: { rateLimits: {} } });
+  else if (request.method === 'model/list') send({ id: request.id, result: { data: [], nextCursor: null } });
 });`);
     fs.chmodSync(usageStub, 0o755);
     process.env.KARMAX_CODEX_USAGE_CMD = usageStub;
@@ -966,6 +968,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   if (request.method === 'initialize') send({ id: request.id, result: {} });
   else if (request.method === 'account/read') send({ id: request.id, result: { account: null, requiresOpenaiAuth: true } });
   else if (request.method === 'account/rateLimits/read') send({ id: request.id, result: { rateLimits: {} } });
+  else if (request.method === 'model/list') send({ id: request.id, result: { data: [], nextCursor: null } });
 });`);
     fs.chmodSync(usageStub, 0o755);
     process.env.KARMAX_CODEX_USAGE_CMD = usageStub;
@@ -1011,6 +1014,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     fs.writeFileSync(authPath, JSON.stringify(auth));
     send({ id: request.id, result: { account: { type: 'chatgpt' } } });
   } else if (request.method === 'account/rateLimits/read') send({ id: request.id, result: { rateLimits: {} } });
+  else if (request.method === 'model/list') send({ id: request.id, result: { data: [], nextCursor: null } });
 });`);
     fs.chmodSync(usageStub, 0o755);
     process.env.KARMAX_CODEX_USAGE_CMD = usageStub;
@@ -1197,6 +1201,7 @@ function fakeWorld(appServer = false, browserReady = false, expiredTurns: boolea
               rateLimits: { primary: { usedPercent: 12, windowDurationMins: 10080, resetsAt: 1999999999 } },
             } });
             else if (request.method === 'mcpServerStatus/list') send({ id: request.id, result: { data: [], nextCursor: null } });
+            else if (request.method === 'model/list') send({ id: request.id, result: { data: [], nextCursor: null } });
             else if (request.method === 'thread/start') {
               world.dynamicTools = request.params.dynamicTools;
               writeFakeHistory(world, undefined, '22222222-2222-4222-8222-222222222222');

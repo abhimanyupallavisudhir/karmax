@@ -35,7 +35,7 @@ describe('credential incident panel', () => {
     expect(attention).toContain('Last issue');
     expect(attention).toContain('Needs-attention · anthropic · billing_error · HTTP 402 · model claude-opus · messages · request req_123 · retry 2/3');
     expect(attention).toContain('Credit balance is too low');
-    expect(await rows.nth(0).getByRole('link', { name: 'Task #7 — Fix login' }).getAttribute('href')).toMatch(/\/tasks\/t1$/);
+    expect(await rows.nth(0).getByRole('link', { name: 'Task #7 — Fix login' }).getAttribute('href')).toMatch(/\/org\/workspace\/tasks\/7$/);
     await rows.nth(1).locator('.acct-expand').click();
     expect(await rows.nth(1).locator('.acct-incident').textContent()).toContain('task_raw'); // an unresolved source task still names its id
     expect(ui.errors).toEqual([]);

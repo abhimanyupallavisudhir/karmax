@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import process from 'node:process';
 import { parseArgs } from 'node:util';
 import { Api, resolveServer } from './api.js';
@@ -5,13 +6,13 @@ import { Credentials } from './config.js';
 import { parseRef, type Target } from './refs.js';
 import { CliError, EXIT, interactive, output, readStdin, type Output } from './util.js';
 import { Workspace } from './workspace.js';
-import { login, logout, token, whoami } from './commands/auth.js';
+import { login, logout, logoutEverywhere, token, whoami } from './commands/auth.js';
 import { clone, diff, pull, push, status } from './commands/sync.js';
 import { env, run, secrets, setup } from './commands/env.js';
-import { attach, openUrl, projects, projectUrl, resolveTask, resume, task, taskUrl } from './commands/tasks.js';
+import { attach, bookmark, fork, openUrl, projects, projectUrl, resolveTask, resume, task, taskUrl, todo } from './commands/tasks.js';
 import { importProject } from './commands/import.js';
 import { add, untrack } from './commands/track.js';
-import { exec, preview } from './commands/world.js';
+import { diagnose, exec, preview } from './commands/world.js';
 import { gitCredential } from './commands/git-credential.js';
 import { emit } from './commands/events.js';
 import { updateCheck, updateCheckWanted } from './update.js';
@@ -27,6 +28,7 @@ Workspaces (a project or task, assembled as its cloud world is)
   clone <org>/<project>[#<task>] [dir]   Repositories, the wiki, data and secret files
                                          (--git-via-tavya: no GitHub account needed, if your organization allows it)
   pull                                   Bring repositories, data and secrets up to date
+       [--force]                         … discarding local edits, and checking every data file's contents
   push                                   Push commits and changed data (into the task's world, in a task)
   status                                 Repositories, data and secrets at a glance
   diff [resource]                        Files changed in data since the last pull or push
@@ -50,27 +52,44 @@ Tasks
            [--network full|basic]        … basic: registries, Git, AI APIs are enough
   task list|templates|show|open|logs [-f]|say   Follow and steer tasks; list the templates
   task confirm|cancel|retry [<task>]
+  task retire [<task>]                   Stop a permanent co-ordinator (a CEO) for good; it has no cancel
+  todo [<task>]                          The task's to-do list: what its agent does, what it waits on from you
+                                         (its questions and requests too, with where to answer them)
+  todo show [<task>] <id>                One item in full, its markdown body
+  todo add [<task>] <title> [--you]      Add one (for the agent; --you: for you) [--body <md>|--body-file <f>]
+  todo edit [<task>] <id> [--title <t>] [--body <md>|--body-file <f>]   Change one you added
+  todo done|undo|rm [<task>] <id>        Tick it off, untick it, or delete one you added
+  todo order [<task>] <id>…              Put these first, in this order
+  todo dismiss [<task>] <id>             Ignore a request, or put a question aside (Not now)
+  bookmark [<task>]                      Its bookmarked messages (shared; also under Artifacts in Files)
+  bookmark show|add|rm [<task>] <message-id> [--role <agent>]   Read one in full, bookmark a message, or remove one
   emit <type> [-d <json>|@file|@-]       Record a project event; tasks waiting on it start runs
                                          (--key collapses repeats, --subject links what it is about)
   attach [<task>]                        A terminal in the task's cloud world
+  diagnose [<task>]                      Read what its agents left in its world (startup journals,
+                                         processes, stderr): read-only, before reaching for exec
   exec [<task>] -- <command>             Run one command in the task's cloud world
   preview [<task>] [--port <n>]          Open a port of the task's world in the browser
+  fork [<task>] [--at <message id>]      A new task whose agent remembers this one's conversation, whole or
+                                         up to a message (its ids: api GET /api/tasks/<id>/conversation);
+                                         at your own message, sends it again. --prompt <text> | --draft, --role
   resume [<task>] [--fork]               Continue the task's agent conversation here (Claude Code, Codex)
 
 Account
   projects [--organization <org>]        Projects you can open
   open [<org>/<project>[#<task>]]        Open the workspace's project or task in the browser
   login [--url <server>] | logout | whoami
+  logout --everywhere [--yes]            End every session and sign-in of yours, and stop the tasks acting for you
   token create|list|revoke               Tokens for CI and scripts (--level, --project, --expires <days>)
   api <METHOD> <path> [-d <json>|@file]  Any API call (--list prints the catalog)
   git-credential                         Git credential helper (organizations that allow it)
 
-Options: --url <server>  --json  --help  --version
+Options: --url <server>  --json  --quiet (-q: no progress)  --verbose (each file)  --help  --version
 Inside a task world, KARMAX_GATEWAY_URL and KARMAX_TOKEN already sign tavya in.
 `;
 
 const OPTIONS = {
-  url: { type: 'string' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
+  url: { type: 'string' }, json: { type: 'boolean' }, quiet: { type: 'boolean', short: 'q' }, verbose: { type: 'boolean' }, help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
   resources: { type: 'boolean' }, secrets: { type: 'boolean' }, git: { type: 'boolean' }, force: { type: 'boolean' },
   overwrite: { type: 'boolean' }, name: { type: 'string' }, browser: { type: 'boolean' }, format: { type: 'string' },
   file: { type: 'string' }, value: { type: 'string' }, level: { type: 'string' }, project: { type: 'string', multiple: true },
@@ -80,7 +99,7 @@ const OPTIONS = {
   data: { type: 'string', short: 'd', multiple: true }, list: { type: 'boolean' }, yes: { type: 'boolean', short: 'y' }, port: { type: 'string' },
   cwd: { type: 'string' }, 'git-via-tavya': { type: 'boolean' }, secret: { type: 'string', multiple: true },
   skip: { type: 'string', multiple: true }, github: { type: 'string' }, 'dry-run': { type: 'boolean' }, repository: { type: 'string' },
-  key: { type: 'string' }, subject: { type: 'string' }, template: { type: 'string' },
+  key: { type: 'string' }, subject: { type: 'string' }, template: { type: 'string' }, everywhere: { type: 'boolean' }, you: { type: 'boolean' }, at: { type: 'string' }, body: { type: 'string' }, 'body-file': { type: 'string' }, title: { type: 'string' },
   computer: { type: 'string' }, cpu: { type: 'string' }, memory: { type: 'string' }, disk: { type: 'string' }, region: { type: 'string' }, network: { type: 'string' },
 } as const;
 
@@ -94,7 +113,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   catch (error) { throw new CliError(`${(error as Error).message}\nRun \`tavya --help\`.`, EXIT.usage); }
   const flags = parsed.values as Record<string, any>;
   const [command, ...args] = parsed.positionals;
-  const out = output(Boolean(flags.json));
+  const out = output(Boolean(flags.json), process.stdout, process.stderr, { quiet: Boolean(flags.quiet), verbose: Boolean(flags.verbose) });
   if (flags.version) { out.result({ version: VERSION }, VERSION); return 0; }
   if (!command || flags.help || command === 'help') { process.stdout.write(HELP); return command || flags.help ? 0 : EXIT.usage; }
 
@@ -113,9 +132,19 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     return plainApi();
   };
 
+  try { return await dispatch(command, args, flags, out, { server, workspace, plainApi, api, passthrough }); }
+  catch (error) { out.progress.abort(); throw error; }
+}
+
+async function dispatch(command: string, args: string[], flags: Record<string, any>, out: Output, context: { server: string;
+  workspace: Workspace | undefined; plainApi: () => Api; api: () => Promise<Api>; passthrough: string[] }): Promise<number> {
+  const { server, workspace, plainApi, api, passthrough } = context;
   switch (command) {
     case 'login': await login(server, out, { ...(flags.name ? { name: flags.name } : {}), browser: flags.browser !== false }); return 0;
-    case 'logout': await logout(server, out); return 0;
+    case 'logout':
+      if (flags.everywhere) await logoutEverywhere(await api(), out, { yes: Boolean(flags.yes) });
+      else await logout(server, out);
+      return 0;
     case 'whoami': await whoami(await api(), out); return 0;
     case 'token': case 'tokens': await token(await api(), args, out, flags); return 0;
     case 'clone':
@@ -164,6 +193,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       return 0;
     }
     case 'task': case 'tasks': return task(await api(), args, out, { ...flags, project: flags.project?.[0] }, workspace);
+    case 'todo': case 'todos': return todo(await api(), args, out, flags, workspace);
+    case 'bookmark': case 'bookmarks': return bookmark(await api(), args, out, flags, workspace);
     case 'emit': return emit(await api(), args, out, { ...flags, project: flags.project?.[0] }, workspace);
     case 'attach': {
       const client = await api();
@@ -173,6 +204,17 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       }
       const taskId = args[0] && /^task[_-]/.test(args[0]) ? args[0] : (await resolveTask(client, args[0], workspace)).taskId;
       return attach(server, taskId, { token: await client.token() });
+    }
+    case 'fork': {
+      const client = await api();
+      await fork(client, (await resolveTask(client, args[0], workspace)).taskId, out, { role: flags.role, at: flags.at,
+        draft: Boolean(flags.draft), prompt: flags['prompt-file'] ? fs.readFileSync(flags['prompt-file'], 'utf8') : flags.prompt });
+      return 0;
+    }
+    case 'diagnose': {
+      const client = await api();
+      await diagnose(client, (await resolveTask(client, args[0], workspace)).taskId, out);
+      return 0;
     }
     case 'exec': {
       const client = await api();

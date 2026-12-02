@@ -1,5 +1,5 @@
 import type { Store } from '../store/db.js';
-import { projectPath } from '../domain/console-links.js';
+import { taskPath } from '../domain/console-links.js';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import type { KarmaxEvent, TaskRecord } from '../domain/types.js';
 import type { ProjectEvent } from '../domain/project-events.js';
@@ -133,15 +133,11 @@ export class ChatReplies {
 
   private async link(taskId: string, known?: TaskRecord): Promise<string | undefined> {
     const task = known ?? await this.deps.store.getTask(taskId);
-    return task ? this.projectUrl(task.projectId, `tasks/${task.num ?? task.id}`) : undefined;
-  }
-
-  private async projectUrl(projectId: string, rest: string): Promise<string | undefined> {
     const base = this.deps.publicUrl()?.replace(/\/+$/, '');
-    const project = await this.deps.store.getProject(projectId);
+    const project = task && await this.deps.store.getProject(task.projectId);
     if (!base || !project) return undefined;
     const organization = project.organizationId ? await this.deps.store.getOrganization(project.organizationId) : undefined;
-    return `${base}${projectPath(project, organization)}/${rest}`;
+    return base + taskPath(await this.deps.store.taskPointerAsync(task.id) ?? task, project, organization);
   }
 }
 

@@ -121,7 +121,7 @@ async function main() {
       return new Promise((resolve) => { authComplete = resolve; });
     },
   });
-  vm.runInContext([fn('paintSaveState'), fn('isAuthorizationGrantGap'), fn('saveTaskAuthorization'), fn('wireTaskAuthorization')].join('\n'), authContext);
+  vm.runInContext([fn('paintSaveState'), fn('isAuthorizationGrantGap'), fn('saveTaskAuthorization'), fn('delegationWithdrawn'), fn('wireTaskAuthorization')].join('\n'), authContext);
   const renderAuth = async (selection) => {
     const select = new Element(), button = new Element(), vault = new Element(), status = new Element(), bar = new Element();
     select.selection = selection; select.closest = () => null; button.closest = () => bar;

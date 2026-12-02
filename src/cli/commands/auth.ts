@@ -1,9 +1,9 @@
 import { spawn } from 'node:child_process';
 import os from 'node:os';
 import process from 'node:process';
-import { Api, CLI_CLIENT_ID, HttpError, tokenCredential } from '../api.js';
+import { Api, CLI_CLIENT_ID, HttpError, retryAfterSeconds, statusWords, tokenCredential } from '../api.js';
 import { Credentials } from '../config.js';
-import { CliError, EXIT, interactive, table, type Output } from '../util.js';
+import { CliError, EXIT, confirm, interactive, table, type Output } from '../util.js';
 
 interface DeviceCode { device_code: string; user_code: string; verification_uri: string; verification_uri_complete?: string;
   expires_in: number; interval?: number }
@@ -17,7 +17,8 @@ export async function login(server: string, out: Output, options: { name?: strin
   let response: Response;
   try { response = await fetch(new URL('/oauth/device', server), form({ client_id: CLI_CLIENT_ID, name })); }
   catch (error) { throw new CliError(`cannot reach ${server}: ${(error as Error & { cause?: Error }).cause?.message ?? (error as Error).message}`); }
-  if (!response.ok) throw new CliError(`${server} does not offer CLI sign-in (HTTP ${response.status}); is it a tavya server?`);
+  if (response.status === 429 || response.status >= 500) throw new CliError(`cannot sign in yet: ${statusWords(response.status, response.headers)}`);
+  if (!response.ok) throw new CliError(`${server} does not offer CLI sign-in; is it a tavya server?`);
   const device = await response.json() as DeviceCode;
   const link = device.verification_uri_complete ?? device.verification_uri;
   process.stderr.write(`\nOpen ${link}\nand confirm the code ${device.user_code}\n\n`);
@@ -38,11 +39,13 @@ export async function login(server: string, out: Output, options: { name?: strin
       credentials.setDefault(server);
       return out.result({ server, user }, `Signed in to ${server}${user?.name ? ` as ${user.name}` : ''}.`);
     }
+    // The network's limit, not an answer about this code: wait as it says.
+    if (polled.status === 429 && body.error !== 'slow_down') { await new Promise((resolve) => setTimeout(resolve, (retryAfterSeconds(polled.headers) ?? 5) * 1000)); continue; }
     if (body.error === 'authorization_pending') continue;
     if (body.error === 'slow_down') { interval += 5000; continue; }
     if (body.error === 'access_denied') throw new CliError('sign-in was denied', EXIT.auth);
     if (body.error === 'expired_token') break;
-    throw new CliError(`sign-in failed: ${String(body.error_description ?? body.error ?? `HTTP ${polled.status}`)}`, EXIT.auth);
+    throw new CliError(`sign-in failed: ${String(body.error_description ?? body.error ?? statusWords(polled.status, polled.headers))}`, EXIT.auth);
   }
   throw new CliError('the code expired before it was confirmed; run `tavya login` again', EXIT.auth);
 }
@@ -56,6 +59,27 @@ export async function logout(server: string, out: Output) {
       body: new URLSearchParams({ token, client_id: credential.clientId ?? CLI_CLIENT_ID }) }).catch(() => undefined);
   credentials.remove(server);
   out.result({ server, signedIn: false }, `Signed out of ${server}.`);
+}
+
+/**
+ * `tavya logout --everywhere`: end every session and sign-in of yours, on
+ * every device, and stop every task acting for you (wiki
+ * features/sign-out-everywhere). Says what stops and asks first, unless --yes.
+ */
+export async function logoutEverywhere(api: Api, out: Output, options: { yes: boolean }) {
+  const preview = await api.get<{ sessions: number; apps: number; total: number;
+    stopping: Array<{ num?: number; title: string; kind: string; inside?: number }> }>('/api/user/sign-out-everywhere');
+  const lines = preview.stopping.slice(0, 20).map((item) => `  ${item.num ? `#${item.num} ` : ''}${item.title}${item.kind === 'task' ? '' : ` (${item.kind})`}${item.inside ? ` +${item.inside}` : ''}`);
+  process.stderr.write(`Ends ${preview.sessions} session${preview.sessions === 1 ? '' : 's'} and ${preview.apps} app sign-in${preview.apps === 1 ? '' : 's'} (this one too)`
+    + ` and stops ${preview.total} task${preview.total === 1 ? '' : 's'} acting for you${lines.length ? ':' : '.'}\n${lines.join('\n')}${lines.length ? '\n' : ''}`
+    + `${preview.stopping.length > 20 ? `  … and ${preview.stopping.length - 20} more\n` : ''}`);
+  if (!options.yes) {
+    if (!interactive()) throw new CliError('pass --yes to sign out everywhere without a terminal', EXIT.usage);
+    if (!(await confirm('Sign out everywhere?'))) return out.result({ signedOut: false }, 'Nothing changed.');
+  }
+  const result = await api.post<{ stopped: string[] }>('/api/user/sign-out-everywhere', {});
+  new Credentials().remove(api.server);
+  out.result(result, `Signed out everywhere. ${result.stopped.length} task${result.stopped.length === 1 ? '' : 's'} stopped; sign in again and authorize again what you want to keep.`);
 }
 
 export interface Me { id?: string; name?: string; email?: string }

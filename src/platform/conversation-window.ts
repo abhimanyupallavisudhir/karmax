@@ -52,13 +52,39 @@ export function windowedConversation<T extends Conversation>(view: T, size: numb
     conversationWindow: { revision, roles } };
 }
 
+type Readable = Pick<TaskView, 'messages' | 'transcripts'>;
+const transcript = (view: Readable, role: string): Message[] =>
+  role === 'do' ? view.messages ?? [] : view.transcripts?.find((t) => t.role === role)?.messages ?? [];
+
 /** The `limit` messages of `role`'s transcript before index `before`. */
-export function conversationSlice(view: Pick<TaskView, 'messages' | 'transcripts'>, role: string, before: number, limit: number)
+export function conversationSlice(view: Readable, role: string, before: number, limit: number)
   : { role: string; from: number; total: number; messages: Message[] } {
-  const all = role === 'do' ? view.messages ?? [] : view.transcripts?.find((transcript) => transcript.role === role)?.messages ?? [];
+  const all = transcript(view, role);
   const end = Math.max(0, Math.min(before, all.length));
   const from = Math.max(0, end - limit);
   return { role, from, total: all.length, messages: all.slice(from, end) };
+}
+
+/** The `limit` messages of `role`'s transcript from index `after` on: a gap the
+ * page left, filled downward. */
+export function conversationAfter(view: Readable, role: string, after: number, limit: number)
+  : { role: string; from: number; total: number; messages: Message[] } {
+  const all = transcript(view, role);
+  const from = Math.max(0, Math.min(after, all.length));
+  return { role, from, total: all.length, messages: all.slice(from, from + limit) };
+}
+
+/** Message `messageId` of `role`'s transcript with up to `limit` before and
+ * after it (`index` is where it is): a page jumping to a message far back reads
+ * this, never what lies between it and what the page holds (wiki
+ * features/bookmarks). Undefined when the transcript has no such message. */
+export function conversationAround(view: Readable, role: string, messageId: string, limit: number)
+  : { role: string; from: number; total: number; index: number; messages: Message[] } | undefined {
+  const all = transcript(view, role);
+  const index = all.findIndex((message) => message.id === messageId);
+  if (index < 0) return undefined;
+  const from = Math.max(0, index - limit);
+  return { role, from, total: all.length, index, messages: all.slice(from, index + limit + 1) };
 }
 
 /** A `messages`/`limit` query value: 0 when absent, null when it is not a

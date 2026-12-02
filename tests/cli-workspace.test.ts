@@ -6,6 +6,7 @@ import { parseRef, resolveTarget } from '../src/cli/refs.js';
 import type { Api } from '../src/cli/api.js';
 import { githubSshAliases, latestGitProgress } from '../src/cli/commands/sync.js';
 import { cliFixture, files } from './helpers/cli-fixture.js';
+import { hostResticBinary } from '../src/world/restic.js';
 import { VERSION } from '../src/cli/version.js';
 import { MIN_CLI_VERSION } from '../src/world/workspace.js';
 
@@ -81,9 +82,32 @@ it('pushes commits and data, pulls them into another workspace, and refuses a st
 
   // Laptop two: status sees the newer version; pull brings code and data.
   expect(JSON.parse((await f.tavya(two, ['status', '--json'])).stdout).resources.raw_data.newerOnServer).toBe(true);
-  const pulled = await f.tavya(two, ['pull', '--json']);
+  // restic, watched: what each pull runs.
+  const log = path.join(f.laptop, 'restic.log');
+  const watched = path.join(f.laptop, 'restic-watched');
+  fs.writeFileSync(watched, `#!/bin/sh\necho "$*" >> ${JSON.stringify(log)}\nexec ${JSON.stringify(hostResticBinary())} "$@"\n`, { mode: 0o755 });
+  const pulled = await f.tavya(two, ['pull', '--json'], { env: { TAVYA_RESTIC: watched } });
   expect(pulled.code, pulled.stderr).toBe(0);
   expect(JSON.parse(pulled.stdout)).toMatchObject({ repositories: { site: 'updated' }, resources: { raw_data: 'pulled' } });
+  // Into the folder holding the older version: files whose size and mtime match are not read back
+  // and hashed; restic's cache (index, directories) is kept from the clone instead of re-read.
+  const restore = fs.readFileSync(log, 'utf8').trim().split('\n').find((line) => line.includes(' restore '))!;
+  expect(restore).toContain('--overwrite if-changed');
+  expect(restore).toContain(`--cache-dir ${path.join(f.dir, 'cache', 'restic-cache')}`);
+  expect(restore).not.toContain('--no-cache');
+  expect(fs.readdirSync(path.join(f.dir, 'cache', 'restic-cache')).length).toBeGreaterThan(0);
+  // Nothing new: nothing is transferred, and the report says so.
+  fs.rmSync(log);
+  const again = await f.tavya(two, ['pull'], { env: { TAVYA_RESTIC: watched } });
+  expect(again.code, again.stderr).toBe(0);
+  expect(fs.existsSync(log)).toBe(false);
+  expect(again.stdout.trim()).toBe('Everything is up to date.');
+  // Piped, progress is plain lines: a summary per phase, no carriage returns.
+  expect(again.stderr).not.toMatch(/\r|\x1b/);
+  expect(again.stderr).toMatch(/^Project: .*: 2 repositories, 1 data resource \(.*\) \(\d/m);
+  expect(again.stderr).toMatch(/^Repositories: 2 up to date \(\d/m);
+  expect(again.stderr).toMatch(/^Data: 1 up to date \(\d/m);
+  expect((await f.tavya(two, ['pull', '--quiet'])).stderr).toBe('');
   expect(fs.readFileSync(path.join(two, 'site', 'CHANGELOG.md'), 'utf8')).toBe('change\n');
   expect(files(path.join(two, 'site', 'data'))).toEqual(files(path.join(one, 'site', 'data')));
   expect(fs.existsSync(path.join(two, 'site', 'data', 'pages', '0.txt'))).toBe(false);
@@ -134,6 +158,57 @@ it('clones, pulls and pushes an on-demand resource whole, part by part', async (
   expect(files(two)).toEqual(files(one));
   expect(fs.existsSync(path.join(two, 'big.bin'))).toBe(false);
   expect(fs.existsSync(path.join(two, 'pages', '0.txt'))).toBe(false);
+});
+
+// Size + mtime is the fast check (as rsync's and git's); --force is the content check (rsync --checksum).
+it('pull --force compares contents with the version and repairs an edit that kept size and mtime; plain pull trusts them', async () => {
+  const f = await fixture();
+  expect((await f.tavya(f.laptop, ['clone', f.project.id, 'ws'])).code).toBe(0);
+  const root = path.join(f.laptop, 'ws');
+  const original = f.corpus.find((file) => file.data.length > 0)!;
+  const target = path.join(root, 'site', 'data', original.path);
+  const before = fs.statSync(target);
+  const edited = Buffer.from(original.data.map((byte) => byte ^ 0xff));
+  fs.writeFileSync(target, edited);
+  // The same millisecond as before (a Date would round through float seconds, sometimes to the one below).
+  fs.utimesSync(target, before.atime, (Math.floor(before.mtimeMs) + 0.5) / 1000);
+  expect(fs.statSync(target).size).toBe(before.size);
+
+  const plain = await f.tavya(root, ['pull', '--json']);
+  expect(plain.code, plain.stderr).toBe(0);
+  expect(JSON.parse(plain.stdout).resources.raw_data).toBe('current');
+  expect(fs.readFileSync(target).equals(edited)).toBe(true);
+
+  const log = path.join(f.laptop, 'restic.log');
+  const watched = path.join(f.laptop, 'restic-watched');
+  fs.writeFileSync(watched, `#!/bin/sh\necho "$*" >> ${JSON.stringify(log)}\nexec ${JSON.stringify(hostResticBinary())} "$@"\n`, { mode: 0o755 });
+  const forced = await f.tavya(root, ['pull', '--force', '--json'], { env: { TAVYA_RESTIC: watched } });
+  expect(forced.code, forced.stderr).toBe(0);
+  expect(JSON.parse(forced.stdout).resources.raw_data).toBe('verified');
+  expect(fs.readFileSync(target).equals(original.data)).toBe(true);
+  expect(fs.statSync(path.join(root, 'site', 'data', 'big.bin')).size).toBe(2 * 1024 * 1024);
+  expect(fs.readFileSync(log, 'utf8')).toContain('--overwrite always');
+  // Repaired, the folder is current again: the next plain pull has nothing to do.
+  expect(JSON.parse((await f.tavya(root, ['pull', '--json'])).stdout).resources.raw_data).toBe('current');
+});
+
+it('counts what every resource pulled at once already had in place', async () => {
+  const f = await fixture();
+  const notes = await f.store.createResourceAttachment({ organizationId: f.project.organizationId!, projectId: f.project.id,
+    name: 'notes', driver: 'volume@1', target: { kind: 'path', path: 'notes' }, access: 'write', isolation: 'fork',
+    source: {}, credentialHandles: [], publish: 'review' });
+  await f.resources.importFiles(notes.id, [{ path: 'scan.bin', data: Buffer.alloc(1_000_000, 7) }]);
+  expect((await f.tavya(f.laptop, ['clone', f.project.id, 'one'])).code).toBe(0);
+  const root = path.join(f.laptop, 'one');
+  // The server has newer versions of both, holding the same files: each restore finds everything in place.
+  const state = path.join(root, '.tavya', 'workspace.json');
+  const workspace = JSON.parse(fs.readFileSync(state, 'utf8'));
+  for (const resource of Object.values(workspace.resources) as Array<{ revisionId?: string }>) resource.revisionId = 'revision_older';
+  fs.writeFileSync(state, JSON.stringify(workspace));
+  const pulled = await f.tavya(root, ['pull']);
+  expect(pulled.code, pulled.stderr).toBe(0);
+  // raw_data is 2.1 MB and notes 1.0 MB: both restores ran side by side and both count.
+  expect(pulled.stderr).toMatch(/^Data: 3\.1 MB, 14 files \(3\.1 MB of it already here\); 2 pulled \(/m);
 });
 
 it('resolves a renamed organization\'s old slug in references and console URLs', async () => {

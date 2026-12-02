@@ -1,16 +1,21 @@
+import { reviewedBy } from '../domain/sub-task-responses.js';
 import { applyComputer, isAnyProvider, isCloudProvider, isComputerless, machineShape, normalizeComputer, withoutCheckoutsIfComputerless, worldMachine } from '../domain/computer.js';
 import { computerlessApiKey, computerlessModelNeed, runsLoginCli } from '../agent/computerless.js';
 import { LoginSandboxes, type LoginSandbox } from '../agent/login-sandbox.js';
 import { taskEnded } from '../world/task-ended.js';
 import { CheckpointRefusedError } from '../world/checkpoint-chunks.js';
 import { conversationFor, participantLabel, workDigest } from '../domain/participants.js';
-import { forkSourceRole } from '../domain/forks.js';
+import { forkCut, forkSourceRole } from '../domain/forks.js';
+import { currentSessionPoint, materializeForkAt, readTurnEnd, saveTurnEnd, turnCommits } from '../agent/fork-at.js';
+import { refusedFormsNotice, withRefusedForms } from '../domain/message-forms.js';
+import { gitDerivedReviewSummary, isGitDerivedReviewSummary, placedByTavya, withoutPlatformPaths, workspaceReviewSummary, type ChangedFilesReview } from '../domain/changed-files.js';
 import { createHash } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { buildVersionedBundle } from '../packages/bundle.js';
 import type { WorkflowBundle } from '@temporalio/worker';
 import { concurrentMap } from '../util/concurrent-map.js';
 import { notifyChildSettlement } from '../platform/child-settlement.js';
+import { coordinatorTurnPrompt } from '../domain/coordinator.js';
 import { AdmissionBackpressureError } from '../domain/admission-error.js';
 import { snapshotReplayHistories } from './replay-histories.js';
 import { turnPlatformRequest } from '../agent/platform-request.js';
@@ -20,7 +25,9 @@ import { mapBatches } from '../util/async-batch.js';
 import { ResourceConflictError, type ResourceRefresh, type ResourceSaveProgress, type StagingProgress } from '../world/resources.js';
 import { ResourceKeptChangingError } from '../world/resource-conflict.js';
 import { timingEnabled, installationTiming, withTiming, timed } from '../timing/index.js';
-import { McpConnections } from '../mcp/connections/store.js';
+import { McpConnections, type McpConnection } from '../mcp/connections/store.js';
+import { McpElicitations } from '../platform/mcp-elicitations.js';
+import { PROJECT_OWNER_CAPABILITY } from '../platform/owner-authority.js';
 import { preserveReviewArtifacts, unsavedReviewArtifacts } from '../store/review-artifacts.js';
 import { prepareConnections } from '../mcp/connections/runtime.js';
 import { checkoutBranches, expectedTaskRemoteHeads } from '../world/publication.js';
@@ -35,7 +42,7 @@ import { capacityCause, ComputeRouter, type RouterConnections } from '../world/c
 import { accountKey, dequeue, enqueue, wakeFullKey } from '../world/compute-queue.js';
 import { MachineQueued, leaseWaitDeadline } from '../world/machine-wait.js';
 import { SetupClock } from '../world/setup-clock.js';
-import { AgentChannelLost, AgentToolsUnavailable, toolsUnavailableActivity, toolsUnavailableNotice, ProviderCapacityFull, ProviderOutage, ProviderPolicyFailure, SandboxProviderFailure, confirmSandboxFailure, isProviderPolicyRejection, classifyProviderTurnError, isTransportError, isResourceKill, isContextOverflow, freshSessionNotice, type LimitClassification } from '../agent/limits.js';
+import { AgentChannelLost, AgentToolsUnavailable, toolsUnavailableActivity, toolsUnavailableNotice, ProviderCapacityFull, ProviderOutage, ProviderPolicyFailure, SandboxProviderFailure, confirmSandboxFailure, isProviderPolicyRejection, classifyProviderTurnError, isTransportError, isResourceKill, agentStopSignal, isUnsendableSession, freshSessionNotice, type LimitClassification } from '../agent/limits.js';
 import { cacheUsageReading, cappedModelLogins, probeClaudeUsage, probeCodexUsage, type UsageResult } from '../agent/usage.js';
 import { clearBranchUnpublished, markBranchUnpublished, markCheckpointStale } from '../world/checkpoint-staleness.js';
 import { usageAdmissionId as admissionIdFor } from '../domain/turn-admission.js';
@@ -56,8 +63,12 @@ import {
   credentialServesProfile,
   credentialProvider,
   MODEL_PROVIDERS,
+  openCodeSubscription,
   modelProviderFromModel,
+  planAllowed,
+  profilePlanFlag,
 } from '../agent/provider-registry.js';
+import { enabledFeatures } from '../platform/early-access.js';
 import { AgentAdapter, type TurnResult, type AdapterTurn, type TurnInput } from '../agent/types.js';
 import { KARMAX_RUNTIME_PROTOCOL, runRuntimeTurn } from '../agent/runtime.js';
 import { TaskSecrets, cardRef, handleRef, paymentCardDetails, recordSecretRefs, secretScope, taskRef } from '../autonomy/task-secrets.js';
@@ -65,6 +76,7 @@ import { gateFollowUps } from './follow-up-gate.js';
 import { FOLLOW_UP_JOURNAL_TYPES, followUpMark } from './follow-up-wakes.js';
 import { acquireAgentSlot, awaitAgentResources, AgentResourcesUnavailableError } from './agent-slots.js';
 import { assemblePrompt } from '../agent/prompt.js';
+import { TaskTodos } from '../platform/task-todos.js';
 import { consoleOrigin, organizationPath, projectPath, taskPath } from '../domain/console-links.js';
 import { GLOBAL_INSTRUCTIONS } from '../agent/instructions.js';
 import { jobStatuses, listJobs, startJob, startJobWaiter, stopJobs, describeJobs } from '../world/jobs.js';
@@ -77,9 +89,11 @@ import type { AuthorizationService } from '../platform/authorization.js';
 import { CredentialBroker } from '../autonomy/broker.js';
 import { VaultItems, removeTurnKeys, turnKeyDirectory } from '../autonomy/vault-items.js';
 import { PermissionRequests } from '../platform/permission-requests.js';
-import { authorizingAvatar, avatarAllows, avatarAuthorizationCapabilities, avatarForRole, avatarPrincipal, avatarRoleFor } from '../platform/avatars.js';
+import { authorizingAvatar, avatarAllows, avatarAuthorizationCapabilities, avatarForRole, avatarPrincipal, avatarRoleFor, avatarRoleOf } from '../platform/avatars.js';
 import { DELEGATED_PROFILE, delegatedFromParent } from '../platform/delegation.js';
 import { baseTaskAuthority, delegationReaching, personGrantNow, taskAuthorityNow, tokenScopeOf } from '../platform/task-authority.js';
+import { restoreLapsedDelegations } from '../platform/delegation-restore.js';
+import { followActiveGithubAccount, recordGithubAccountKept } from '../platform/coordinator-github-account.js';
 import { GitProfiles, userGitScope } from '../autonomy/git-profiles.js';
 import { recordedBase, worldRepos, worldRepoSource, worldRepoTarget } from '../world/types.js';
 import { pullRequestHandle, pullRequestView, isPullRequestView, proposalCheckouts } from '../world/pr-view.js';
@@ -111,11 +125,28 @@ import {
   summarizeGithubActionsFailure,
   type GithubActionsApi,
   type GithubActionsFailureDecision,
+  type GithubActionsRun,
 } from '../integrations/github-actions.js';
+import {
+  decideCiFault,
+  describeFailedJob,
+  failedSteps,
+  unsharded,
+  describeFailure,
+  describeFault,
+  nextInfrastructureRerunAt,
+  triageFailedJobs,
+  type CiFault,
+  type ElsewhereFailure,
+  type FailedJob,
+  type TargetEvidence,
+} from '../integrations/ci-triage.js';
+import { claimSharedFailureNotice, ensureSharedRepair, repairsWorkflow, type SharedFailure } from '../integrations/shared-ci-failures.js';
 import { isGithubWorkflowPermissionRejection, type GitHubRepositoryPermission } from '../integrations/github-app.js';
 import { mergeCapableUsers } from '../integrations/github-merge-rights.js';
 import { observeGithubRateLimits } from '../integrations/github-http.js';
 import { connectionHoldsTask } from '../integrations/connection-requests.js';
+import { openTaskRequests } from '../platform/settled-requests.js';
 import { cloudGitSource, type CloudGitSource } from '../world/cloud-source.js';
 import { PaymentProvider, PaymentRegistry, BudgetService, paymentPromptContext } from '../autonomy/payments.js';
 import { defaultParticipant, participantAuthorization } from '../platform/agent-authority.js';
@@ -150,7 +181,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { manifest, roleCeiling } from '../contrib/manifests.js';
 import { assembleTaskInput } from '../platform/params.js';
-import { childComputer, subTaskParams } from '../platform/agent-params.js';
+import { childComputer, inheritedAgent, subTaskParams } from '../platform/agent-params.js';
 import { allows, attenuate, CHILD_TASK_CEILING, IRREVERSIBLE_CAPABILITIES, withoutCapabilities } from '../platform/capabilities.js';
 import { Provider, Message, TaskInput, TaskView, AgentRole, remotePolicyOf, landingAuthorityOf, type Repository, type TaskPullRequest,
   type GitHubMergeAuthorization, type GithubLandingParticipant, type LandingAuthority, type UpstreamProposal, type SubTaskRequest, type SubTaskResponse, type TaskRecord, type WorldHandleRef, type AdoptedRepositories, type KeptWorkspace, type FileRef, type ImageRef } from '../domain/types.js';
@@ -159,8 +190,9 @@ import { SIG_AGENT_TURN_STATE } from '../workflows/names.js';
 import { destroyWorldServices } from '../world/services.js';
 import { sameRepository } from '../world/repository-identity.js';
 import { STORAGE_POLICY } from '../world/managed-storage.js';
-import { forkDevelopmentSources, forkRecordedAuthority, type ForkWorldSource } from '../world/fork.js';
-import { REPOSITORY_BRANCHES_RESOLVED_PARAM, normalizeRepoBranches, repoBranchesFor } from '../platform/branch-defaults.js';
+import { forkFilesFor, sourceConversation } from '../world/fork-files.js';
+import { resetForkCommits, forkDevelopmentSources, forkRecordedAuthority, type ForkWorldSource } from '../world/fork.js';
+import { REPOSITORY_BRANCHES_RESOLVED_PARAM, TARGET_CHOSEN_PARAM, normalizeRepoBranches, planRepositoryBranches, repoBranchesFor } from '../platform/branch-defaults.js';
 
 /** A sub-task's task param: the versions of its parent's writable resources it starts from. */
 const PARENT_RESOURCES_PARAM = '_parentResources';
@@ -178,8 +210,8 @@ import {
 } from '../coordinators/names.js';
 import { lifecycleReplacementKey, lifecycleReplacementMatches } from '../platform/lifecycle-replacement.js';
 import { BRAND } from '../domain/brand.js';
-import { ERROR_EVENT_TYPE, reportError, taskFailure } from '../platform/error-reports.js';
-import { isCapacityEscalation, isComputerChoiceEscalation, isDelegationLapseOfItsOwn } from '../domain/escalation.js';
+import { ERROR_EVENT_TYPE, errorFingerprint, reportError, taskFailure } from '../platform/error-reports.js';
+import { isCapacityEscalation, isComputerChoiceEscalation, isDelegationWithdrawal } from '../domain/escalation.js';
 import { screenEnvironment, skippedEnvNotice, type SkippedEnv } from '../util/work-env.js';
 
 /** How often staging records its progress as a task event. */
@@ -299,17 +331,21 @@ function classifyTurnError(err: unknown, provider?: Provider, sandbox?: { diagno
       ...(metadata ? { details: [metadata] } : {}),
     });
   }
-  // Not the agent's mistake and not transient: the session no longer fits the
-  // model. The workflow restarts the stage on a fresh session (agent-context).
-  if (isContextOverflow(msg)) return ApplicationFailure.create({ message: msg, type: 'agent-context', nonRetryable: true, cause });
+  // Not the agent's mistake and not transient: the provider refuses the session
+  // itself. The workflow restarts the stage on a fresh session (agent-context).
+  if (isUnsendableSession(msg)) return ApplicationFailure.create({ message: msg, type: 'agent-context', nonRetryable: true, cause });
   // A remote sandbox's own metrics outrank any reading of the error text: a
   // frozen sandbox fails with whatever the next provider call happens to say
   // (tasks 348/349: an exit "-1", "Sandbox is probably not running anymore").
+  const stop = agentStopSignal(msg);
   if (sandbox?.diagnosis) {
     const { summary, memoryExhausted } = sandbox.diagnosis;
     return ApplicationFailure.create({ type: 'agent-infra', nonRetryable: false, cause,
-      message: `${msg} — ${summary}${memoryExhausted ? '; a command in the sandbox likely used more memory than it has.' : '.'}` });
+      message: `${stop ? stopSignalMessage(stop, msg) : msg} — ${summary}${memoryExhausted ? '; a command in the sandbox likely used more memory than it has.' : '.'}` });
   }
+  // Stopped by a signal nobody chose for this turn (#1079: another agent's
+  // launcher in the same world): infrastructure, never a person's to fix.
+  if (stop) return ApplicationFailure.create({ message: stopSignalMessage(stop, msg), type: 'agent-infra', nonRetryable: false, cause });
   // The control plane's memory says nothing about a kill inside a sandbox.
   if (sandbox && isResourceKill(msg)) return ApplicationFailure.create({ message: msg, type: 'agent-infra', nonRetryable: false, cause });
   // A signal-9/SIGKILL agent death is environmental, not a code bug (karmax#4):
@@ -363,6 +399,24 @@ class AgentAdmissionInfrastructureError extends Error {
 const pexec = promisify(execFile);
 const MAX_SUPERSEDED_CI_POLLS = 20;
 const CANCELLED_RUN_RECONCILIATIONS = 2;
+/** How far back other branches' failures count as the same failure seen elsewhere. */
+const ELSEWHERE_WINDOW_MS = 24 * 60 * 60_000;
+/** Triage of completed run attempts (immutable), shared by every landing look in this worker. */
+const triagedRuns = new Map<string, FailedJob[]>();
+
+/** What a person reads about an agent stopped by a signal from outside its
+ * turn (agentStopSignal): what happened, that it resumes by itself, and what
+ * to do if it does not, rather than the bare "exited with code 143". */
+function stopSignalMessage(signal: NodeJS.Signals, raw: string): string {
+  return `The agent's process was stopped by ${signal} from outside its turn (neither tavya nor a person stopped it); `
+    + `its session resumes by itself. If this keeps happening, report it. [${raw.slice(0, 200)}]`;
+}
+
+/** What the resumed attempt is told about such a stop: it may have been its own command. */
+function stopSignalInterruption(signal: NodeJS.Signals): string {
+  return `your process was stopped by ${signal} from outside (not by tavya or a person); `
+    + 'if a command of yours signals processes by name or group (pkill, killall, kill 0), it may have stopped you';
+}
 
 function signalKillMessage(raw: string): string {
   const h = hostStats();
@@ -469,15 +523,6 @@ function upstreamPrBody(details: OpenPrDetails, title: string, commits: string[]
   return summary.length > 60_000 ? `${summary.slice(0, 60_000)}\n… (summary truncated)` : summary;
 }
 
-/** The review summary buildReview writes when the agent wrote none. */
-export function gitDerivedReviewSummary(changed: number, shown?: number): string {
-  if (!changed) return 'No file changes detected.';
-  return `${changed} file(s) changed.${shown != null ? ` Showing ${shown}; inspect the checkouts for the full list.` : ''}`;
-}
-
-export function isGitDerivedReviewSummary(summary: string): boolean {
-  return /^(?:\d+ file\(s\) changed\.(?: Showing \d+; inspect the checkouts for the full list\.)?|No file changes detected\.)$/.test(summary.trim());
-}
 
 function upstreamRef(repo: string, slug: string, headRepository: string, pr: GithubPullRequest): TaskPullRequest {
   return {
@@ -509,6 +554,12 @@ export interface CreateWorldArgs {
 
 /** Consecutive interrupted waits before admission gives up as an outage. */
 const QUEUE_RUN_INTERRUPTIONS = 5;
+
+/** The timeline item a turn's reply links to: its last, with every item it joins (src/agent/turn-answer.ts). */
+function answerActivity(last: NonNullable<Message['sourceActivity']>, ids: string[] | undefined): NonNullable<Message['sourceActivity']> {
+  if (!ids?.length) return last;
+  return { ...last, id: ids.at(-1)!, ...(ids.length > 1 ? { parts: ids } : {}) };
+}
 
 /** The queue's workflow task or run ended under this Update rather than
  * answering it: a rotation's task failed because a signal arrived meanwhile
@@ -698,8 +749,9 @@ export async function ownSubTaskResponses(store: Pick<Store, 'getTask'>, taskId:
   const refused: string[] = [];
   for (const response of responses ?? []) {
     const target = response.childTaskId ? await store.getTask(response.childTaskId) : undefined;
-    // Its sub-task, or a task waiting for it to review it (ConfirmLayer.live).
-    if (!response.childTaskId || target?.parentTaskId === taskId || target?.lastView?.waitingFor?.reviewerTask === taskId) kept.push(response);
+    // Its sub-task, or a task waiting for it to review it (ConfirmLayer.live),
+    // also while a fork of it reviews.
+    if (!response.childTaskId || target?.parentTaskId === taskId || reviewedBy(target?.lastView, taskId)) kept.push(response);
     else refused.push(response.childTaskId);
   }
   return { ...(kept.length ? { kept } : {}), refused };
@@ -722,8 +774,8 @@ async function commitInto(world: World, root: string, head: string, source: stri
  * was already stopped on the same error, the failure is the organization's to
  * fix (a credential, a hard limit: its audience is only the admins), a
  * provider account's limit stayed full for its whole wait for a machine
- * (people's to free or raise), its permission to act for a person expired
- * (theirs to renew), its computer cannot reach tavya for the project's data
+ * (people's to free or raise), its permission to act for a person was
+ * withdrawn (a person's doing), its computer cannot reach tavya for the project's data
  * (another computer is theirs to choose), or the task is itself fixing a reported error
  * (it would report itself in a loop).
  */
@@ -732,14 +784,16 @@ function reportEscalation(task: { id: string; projectId: string; params: Record<
   if (before?.status === 'blocked' && before.error === view.error) return;
   const audience = (view.waitingFor as { audience?: string[] } | undefined)?.audience;
   if (audience?.length === 1 && audience[0] === '@admins') return;
-  if (isCapacityEscalation(view.error) || isDelegationLapseOfItsOwn(view.error) || isComputerChoiceEscalation(view.error)) return;
+  if (isCapacityEscalation(view.error) || isDelegationWithdrawal(view.error) || isComputerChoiceEscalation(view.error)) return;
   if ((task.params?.trigger as { type?: string } | undefined)?.type === ERROR_EVENT_TYPE) return;
   // The task says what failed; the activity that failed says where (its stack),
   // which is what tells one bug from another.
   const cause = taskFailure(task.id, String(view.error));
   const error = Object.assign(new Error(String(view.error)), { name: cause?.name && cause.name !== 'Error' ? cause.name : 'Escalation' });
   if (cause) error.stack = cause.stack;
-  reportError({ kind: 'escalation', error,
+  // Counted by the failure itself, not by how the task worded it afterwards:
+  // a provider's refusal is told apart by what the provider said.
+  reportError({ kind: 'escalation', error, ...(cause ? { fingerprint: errorFingerprint('escalation', error.name, cause.message, cause.stack) } : {}),
     where: `stage ${view.stage}`, taskId: task.id, projectId: task.projectId,
     detail: { ...(audience ? { audience } : {}), ...(view.waitingFor?.kind ? { waitingFor: view.waitingFor.kind } : {}) } });
 }
@@ -773,6 +827,23 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       return `- ${attempt.num ? `#${attempt.num} ` : ''}${attempt.id}: ${view ? `${view.stage}/${view.status}` : 'not started'}${view?.branch ? `, branch ${view.branch}` : ''}`;
     });
     return `\nThe other attempts:\n${lines.join('\n')}\nCompare them before choosing: get_conversation(task_id) shows an attempt's conversation, and import_task_branch(task_id) fetches its branch so you can diff it against this one.`;
+  };
+  /** The agent spec a Responder's or Reviewer's turn runs with. A task keeps
+   * the routes it was made with; one the project's Avatār set forks it, and
+   * once that switch is off — or the Avatār, or any task such an agent forks,
+   * is gone — it is the role's default agent again, as the route put back is
+   * (wiki features/avatars § The judge), rather than a fork that can no longer
+   * read what it forks. The main agent's fork is someone's own choice: kept. */
+  const routedSpec = async (taskId: string, role: AgentRole, participant: string | undefined, spec: NonNullable<TaskInput['agents']>[string] | undefined) => {
+    const from = spec?.resumeFrom?.taskId;
+    if (!spec || !from || avatarRoleOf(participant ?? role) === 'do') return spec;
+    const source = await store.getTask(from);
+    const avatar = source ? await store.getAvatar(source.id) : undefined;
+    const lapsed = !source || (!!avatar?.duties && !avatarAllows(avatar, await avatarRoleFor(store, taskId, participant ?? role)));
+    if (!lapsed) return spec;
+    await record(taskId, 'session.fork-skipped', { from: spec.resumeFrom, role: participant ?? role, reason: source ? 'avatar-duty-off' : 'source-gone' });
+    const { resumeFrom: _resumeFrom, ...own } = spec;
+    return own as typeof spec;
   };
   const turnProfile = async (task: TaskInput, role: AgentRole, explicitProfileId?: string) => {
     const base = (await profiles.resolve(role, task.profiles, explicitProfileId, task.projectId));
@@ -1697,7 +1768,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     // Requesting human input is a non-removable safety valve for every task
     // agent. The API restricts task-scoped callers to their own task, so this
     // cannot be used to interrupt peer work or widen the agent's authority.
-    const preparationTask = await store.getTask(args.taskId);
+    // A delegation that lapsed only by the old 30-day clock is re-made from the
+    // task's recorded grant while its person still acts here (#1078/#1080).
+    let preparationTask = await store.getTask(args.taskId);
+    if (preparationTask && deps.tokens) preparationTask = await restoreLapsedDelegations(store, deps.tokens, preparationTask);
     // An agent other than the main one acts with its own authority when it has
     // one (wiki features/collaboration-model); otherwise with the task's.
     const agentAuthorization = participantAuthorization(preparationTask?.params, participant);
@@ -1772,7 +1846,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         : (storedAuthorization?.delegationId ?? args.task.delegationId),
       externalIdentities: avatar?.githubAccountId ? { githubAccountId: avatar.githubAccountId } : undefined,
     };
-    if (delegated && deps.tokens) Object.assign(mintScope, await delegationReaching(store, deps.tokens, preparationTask!, mintScope));
+    if (delegated && deps.tokens) {
+      // A sub-task's delegation derives from its parent's: that one first.
+      const parentTask = await store.getTask(preparationTask!.parentTaskId!);
+      if (parentTask) await restoreLapsedDelegations(store, deps.tokens, parentTask);
+      Object.assign(mintScope, await delegationReaching(store, deps.tokens, preparationTask!, mintScope));
+    }
     return { participant, preparationTask, orgVaultItems, grant, ceiling, effective, mintScope };
   }
 
@@ -2199,6 +2278,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const { computer: _own, ...rest } = args.params ?? {};
       args = { ...args, params: { ...rest, ...(computer ? { computer } : {}) } as SubTaskRequest['params'] };
     }
+    // And its parent's own Do agent, unless it chose one: a parent on Codex
+    // with the organization's OpenAI key had sub-tasks on the installation's
+    // default (Claude), which with no Claude login ran on tavya's credit (#1170).
+    const agent = args.pullRequest || args.params?.['agent:do'] ? undefined : inheritedAgent(parent?.params);
+    if (agent) args = { ...args, params: { ...args.params, 'agent:do': agent } as SubTaskRequest['params'] };
     const currentProject = (await store.getProject(args.projectId));
     const project = currentProject ? (await store.effectiveProjectConfig(currentProject)) : args.project;
     const parentHandle = (await store.currentWorld(args.parentTaskId)) as WorldHandle | undefined;
@@ -2384,14 +2468,33 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const forkPlan = (await store.getTask(args.taskId))?.params._forkWorld as ForkWorldSource | undefined;
       const forkSource = forkPlan && forkPlan.base === args.base ? forkPlan : undefined;
       let forkCheckpoint: import('../domain/types.js').WorldCheckpoint | undefined;
+      let lateForkFiles = false;
       if (forkSource) {
         const sourceTask = (await store.getTask(forkSource.taskId));
         if (!sourceTask || sourceTask.projectId !== projectId)
           throw new Error('fork world does not belong to this project');
-        if (forkSource.unpublished) {
+        // A fork at a message starts from that point's commits (reset below)
+        // or checkpoint, pinned when it was made, rather than the source's now.
+        let files = forkSource.files;
+        // "Now" was exact when the fork was made: is it still?
+        if (files?.kind === 'now' && files.exact && forkSource.point) {
+          const { messages, agent } = await sourceConversation(store, forkSource.taskId, forkSource.point.role);
+          const cut = forkCut(messages, forkSource.point.at, agent);
+          files = (cut && await forkFilesFor(store, { taskId: forkSource.taskId, participant: forkSource.point.role,
+            landed: !forkSource.unpublished }, cut)) ?? { kind: 'now', exact: false };
+          forkSource.files = files;
+          if (!files.exact) lateForkFiles = true;
+        }
+        if (files?.kind === 'checkpoint' || (forkSource.unpublished && files?.kind !== 'commits')) {
           if (!deps.checkpoints) throw new Error('world checkpoints are required to fork unpublished work');
           const saved = (await store.kvGet(`fork-checkpoint:${args.taskId}`));
           if (saved) forkCheckpoint = (await store.getWorldCheckpoint(saved));
+          if (!forkCheckpoint && files?.kind === 'checkpoint') {
+            forkCheckpoint = await store.getWorldCheckpoint(files.checkpointId);
+            if (!forkCheckpoint) throw ApplicationFailure.create({ type: 'agent-error', nonRetryable: true,
+              message: 'The saved files this fork starts from are no longer kept. Choose another starting branch to fork only the conversation.' });
+            (await store.pinWorldCheckpointForFork(args.taskId, forkCheckpoint.id));
+          }
           if (!forkCheckpoint) {
             // Wait for an idle source, including workflow-owned Git operations.
             // A gap between two agent turns is not an idle world.
@@ -2517,10 +2620,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         if (!(await projectWikiRemoteReady(wikiRoot, wikiRepository)))
           throw new Error(`the project wiki has no repository a cloud world can clone it from: ${ensured.reason ?? 'its repository is not private'}`);
       }
-      const requestedSources = [
-        ...developmentSources,
-        ...(developmentSources.length > 0 && wikiRoot && (!remote || wikiRepository) ? [wikiRoot] : []),
-      ];
+      // The wiki is checked out beside source work only (see above).
+      const wikiCheckedOut = developmentSources.length > 0 && !!wikiRoot && (!remote || !!wikiRepository);
+      const requestedSources = [...developmentSources, ...(wikiCheckedOut ? [wikiRoot!] : [])];
       const executionConfig = project ? (await store.effectiveTaskConfig(project, args.taskId)) : undefined;
       // The resource versions setup restores: a sub-task starts from its
       // parent's copy of each writable resource, saved when it was created
@@ -2581,28 +2683,24 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // to merge back into. prepareChildTask publishes this parent ref before
       // provisioning, including repositories attached after the parent started.
       const childStack = Boolean(taskRecord?.parentTaskId && args.base);
-      // The task's own per-repository branches (resolved and persisted when it
-      // was queued) outrank every project-level policy. A repository whose
-      // target is the common one stays unpinned, so a retarget still moves it.
+      // Each repository's branches, in order: the task's own per-repository
+      // entry (resolved and persisted when it was queued) or its project's
+      // attachment policy, the forked task's own branches for it, then the
+      // common pair (planRepositoryBranches). A common target nobody chose is
+      // inherited: a repository lacking it lands on its own default.
       const taskRepoBranches = normalizeRepoBranches(taskRecord?.params.repoBranches);
-      const repositoryBranches: Record<string, { base: string; target?: string }> = Object.fromEntries(worldSources.flatMap((source, index) => {
-        const own = childStack ? undefined : repoBranchesFor(taskRepoBranches, [requestedSources[index], transportSources[index], source]);
-        const ownBase = own?.base ?? args.base;
-        if (own && ownBase) return [[source, { base: ownBase,
-          ...(own.target && own.target !== (args.target ?? args.base) ? { target: own.target } : {}) }]];
+      const common = { base: args.base, target: args.target, resolved: commonBranchesResolved,
+        targetChosen: taskRecord?.params[TARGET_CHOSEN_PARAM] === true };
+      const repositoryBranches: NonNullable<WorldSpec['repositoryBranches']> = Object.fromEntries(worldSources.flatMap((source, index) => {
         const candidate = linkedRepositories.find((entry) => sameRepository(entry.repository.sshUrl, transportSources[index]!));
-        if (!candidate) return [];
-        if (childStack) return [[source, { base: args.base, target: args.target ?? args.base }]];
-        // New task records have already resolved the common base/target through
-        // task → project → organization → repository fallback. Only an explicit
-        // per-repository policy may override those values. Records without the
-        // marker predate that resolver, so retain the old catalog fallback for
-        // already-queued/in-flight work whose input may still say "main".
-        if (commonBranchesResolved && !candidate.baseBranch && !candidate.targetBranch) return [];
-        const base = candidate.baseBranch ?? (commonBranchesResolved ? args.base : candidate.repository.defaultBranch);
-        const target = candidate.targetBranch
-          ?? (candidate.baseBranch ? base : commonBranchesResolved ? args.target ?? base : candidate.repository.defaultBranch);
-        return [[source, { base, target }]];
+        const saved = forkSource?.repos.find((repo) => sameRepository(repo.source, source)
+          || sameRepository(repo.source, transportSources[index]!));
+        const plan = planRepositoryBranches({ common, childStack,
+          own: childStack ? undefined : repoBranchesFor(taskRepoBranches, [requestedSources[index], transportSources[index], source]),
+          ...(candidate ? { attachment: { baseBranch: candidate.baseBranch, targetBranch: candidate.targetBranch,
+            defaultBranch: candidate.repository.defaultBranch } } : {}),
+          ...(saved ? { fork: { base: saved.base, target: saved.target } } : {}) });
+        return plan ? [[source, plan]] : [];
       }));
       const repositoryAuthorities: Record<string, 'project' | 'origin'> = Object.fromEntries(worldSources.flatMap((source, index) =>
         githubIsAuthority && githubSlug(transportSources[index]!) ? [[source, 'origin' as const]] : []));
@@ -2617,21 +2715,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // it stacks on the parent's branch and reaches main with the parent's
       // proposal. Otherwise a sub-task that merged its parent's branch carried
       // the parent's unreviewed wiki commits onto main (pramana#39).
-      if (wikiRoot && requestedSources.includes(wikiRoot))
-        repositoryBranches[remote ? worldSources[worldSources.length - 1]! : wikiRoot] = childStack
-          ? { base: args.base!, target: args.target ?? args.base! }
-          : { base: PROJECT_WIKI_BRANCH, target: PROJECT_WIKI_BRANCH };
-      if (forkSource) {
-        for (const [index, source] of worldSources.entries()) {
-          const saved = forkSource.repos.find((repo) => sameRepository(repo.source, source)
-            || sameRepository(repo.source, transportSources[index]!));
-          if (saved) repositoryBranches[source] = { base: saved.base,
-            // Companion and explicit repository destinations outrank the
-            // task-wide target, including when an attempt inherits that field.
-            target: repositoryBranches[source]?.target
-              ?? (typeof taskRecord?.params.target === 'string' ? args.target || args.base
-                : saved.target || args.target || args.base) };
-        }
+      // A fork's wiki starts from its source's wiki checkout and still lands there.
+      if (wikiRoot && requestedSources.includes(wikiRoot)) {
+        const wikiSource = remote ? worldSources[worldSources.length - 1]! : wikiRoot;
+        const saved = forkSource?.repos.find((repo) => sameRepository(repo.source, wikiSource) || sameRepository(repo.source, wikiRoot));
+        repositoryBranches[wikiSource] = { base: saved?.base ?? (childStack ? args.base! : PROJECT_WIKI_BRANCH),
+          target: childStack ? args.target ?? args.base! : PROJECT_WIKI_BRANCH, targetInherited: false };
       }
       if (linkedRepositories.length || wikiRepository || hasCatalogedLocalSource) {
         if (!deps.githubApp && remote && !linkedRepositories.every(({ repository }) => isHostedRepository(repository)))
@@ -2726,6 +2815,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               ...(args.multiPr ? { layout: 'nested' as const } : {}),
               base: args.base,
               target: args.target,
+              // Nobody chose the common target: a repository lacking it lands on its own default.
+              ...(!childStack && !common.targetChosen ? { targetInherited: true } : {}),
               branch: args.branch,
               resetBranch: args.resetBranch,
               copyGlobs: args.copyGlobs,
@@ -2802,6 +2893,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                 world.handle.warnings = [...(world.handle.warnings ?? []),
                   'The source checkpoint excludes unmanaged Git-ignored files. Recreate caches or attach required data as a project resource.'];
             }
+            if (lateForkFiles) world.handle.warnings = [...(world.handle.warnings ?? []),
+              'The source task worked on before this fork started, so its files are from after the message it forks from.'];
+            if (forkSource?.files?.kind === 'commits')
+              world.handle.warnings = [...(world.handle.warnings ?? []), ...await resetForkCommits(world, forkSource.files.commits)];
             if (projectId && deps.resources) {
               activitySignal?.throwIfAborted();
               world.handle = await timed('world.resources', () => deps.resources!.materialize(projectId, args.taskId, world, generation, setupRevisions,
@@ -2816,9 +2911,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             }
             if (profile) world.handle.meta = { ...world.handle.meta,
               gitProfile: profile.name, gitProfileScope: gitBinding.scope };
-            if (projectId) world.handle.meta = { ...world.handle.meta, projectId,
-              repositoryIds: [...linkedRepositories.map((candidate) => candidate.repository.id),
-                ...(wikiRepository ? [wikiRepository.id] : [])] };
+            if (projectId) world.handle.meta = { ...world.handle.meta, projectId };
             if (acquired) world.handle.meta = { ...world.handle.meta, worldLeaseId: acquired.leaseId };
             // The machine this world was made as: the lifecycle sweep resizes it
             // when the task's Computer later asks for another (src/world/runners.ts).
@@ -2841,7 +2934,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             activitySignal?.throwIfAborted();
             (await record(args.taskId, 'world.created', { handle: world.handle }));
             if (forkPlan) (await record(args.taskId, 'world.forked', { sourceTaskId: forkPlan.taskId,
-              base: args.base, checkpointId: forkCheckpoint?.id, unpublished: Boolean(forkCheckpoint) }));
+              base: args.base, checkpointId: forkCheckpoint?.id, unpublished: Boolean(forkCheckpoint),
+              ...(forkSource?.files ? { files: forkSource.files } : {}) }));
             (await record(args.taskId, 'world.ready', { provider: world.handle.kind, generation: world.handle.generation ?? 1 }));
             for (const warning of world.handle.warnings ?? []) (await record(args.taskId, 'world.warning', { warning }));
           } catch (error) {
@@ -2945,11 +3039,15 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const profile = args.role && args.task
         ? (await turnProfile(args.task, args.role)).profile
         : undefined;
-      const enabled = resolveCredentials(all, layers);
+      // A plan the operator keeps off here (feature-flags.ts) runs nothing:
+      // neither its logins and keys, nor the harness it is.
+      const features = await enabledFeatures(store, organizationId);
+      const enabled = resolveCredentials(all, layers).filter((credential) => planAllowed(credential, features));
+      const profileFlag = profile ? profilePlanFlag(profile) : undefined;
       let missingNamespace = args.provider;
       const openCodePrefix = profile?.provider === 'opencode' ? modelProviderFromModel(profile.model) : undefined;
       const recognizedOpenCodePrefix = !!openCodePrefix && (
-        (MODEL_PROVIDERS as readonly string[]).includes(openCodePrefix)
+        (MODEL_PROVIDERS as readonly string[]).includes(openCodePrefix) || !!openCodeSubscription(openCodePrefix)
         || all.some((candidate) =>
           candidate.kind === 'key' && credentialAliases(openCodePrefix).includes(candidate.provider),
         )
@@ -2995,6 +3093,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           }
         }
       }
+      // `:operator`: what would serve this turn is switched off on this
+      // installation; the task waits and says so rather than failing.
+      const operatorOff = !!profile && ((!!profileFlag && !features.includes(profileFlag))
+        || (!ordered.length && all.some((credential) => credentialServesProfile(profile, credential, all) && !planAllowed(credential, features))));
+      if (operatorOff) return [`missing:${organizationId}:${missingNamespace}:operator`];
       const keys = ordered.map((c) => c.key);
       // A login whose usage shows this model's own weekly cap full serves other
       // models, not this one: leave it out until the cap resets. When every one
@@ -3023,7 +3126,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // the fix is switching it on rather than adding another.
       // Only logins would serve it, and nothing can run their CLI: the turn says why.
       if (computerlessTask && !loginRuns) return [];
-      const switchedOff = !!profile && all.some((credential) => credentialServesProfile(profile, credential, all));
+      const switchedOff = !!profile && all.some((credential) => planAllowed(credential, features) && credentialServesProfile(profile, credential, all));
       return keys.length || profile?.provider === 'mock'
         ? keys
         : [`missing:${organizationId}:${missingNamespace}${switchedOff ? ':off' : ''}`];
@@ -3071,8 +3174,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       try {
       return await withTiming(trace, () => trace.measure('agent.attempt', async () => {
       (await trace.mark('activity.started', { scheduleToStartWallEstimateMs }));
-      const spec = args.task.agents?.[args.role];
-      const selectedTurn = (await turnProfile(args.task, args.role, args.explicitProfileId));
+      const spec = await routedSpec(args.taskId, args.role, args.participant, args.task.agents?.[args.role]);
+      const turnTask = spec === args.task.agents?.[args.role] ? args.task : { ...args.task, agents: { ...args.task.agents, [args.role]: spec! } };
+      const selectedTurn = (await turnProfile(turnTask, args.role, args.explicitProfileId));
       const avatar = selectedTurn.avatar;
       let profile = selectedTurn.profile;
       try { assertRunnableProvider(profile); } catch (error) {
@@ -3145,6 +3249,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // materializing the source session needs this turn's config home + world path.
       // The agent speaking (v1.27 shared conversation), else the historical role.
       const speaker = args.participant ?? args.role;
+      // Who this agent is in its world, which other tasks' agents may share (a
+      // pull request's Reviewer works in its task's world): what a cloud
+      // world's launcher records, and the only earlier process it may stop.
+      const agent = `${args.taskId}:${speaker}`;
       const sharedConversation = !!args.participant;
       const conversationTaskId = args.role === 'confirm' && !sharedConversation ? (args.task.intentId ?? args.taskId) : args.taskId;
       let session = args.session;
@@ -3279,6 +3387,17 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // Approved credential escalations recorded after creation
       // (wiki plans/PLAN-passwords §7 approve-for-task) extend the stored grant here,
       // so the next minted token carries them without touching workflow input.
+      // Between turns a permanent co-ordinator that holds nothing bound to a
+      // GitHub account takes its person's Active one (#1112).
+      if (deps.tokens && deps.githubApp) {
+        const stored = (await store.getTask(args.taskId));
+        if (stored) (await followActiveGithubAccount({ store, tokens: deps.tokens, activeAccount: activeGithubAccountId },
+          stored, world.handle).catch(async (error) => {
+          const detail = error instanceof Error ? error.message : String(error);
+          console.warn(`[karmax] ${args.taskId} could not follow its person's GitHub account:`, detail);
+          await recordGithubAccountKept(store, stored, { reason: 'error', detail }).catch(() => undefined);
+        }));
+      }
       const { participant, preparationTask, orgVaultItems, grant, ceiling, effective, mintScope } = await turnAuthority({
         taskId: args.taskId, task: args.task, role: args.role, participant: args.participant, organizationId, avatar });
       let token: string | undefined;
@@ -3603,7 +3722,52 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           const metaRaw = (await store.kvGet(`sessionmeta:${spec.resumeFrom.taskId}:${srcRole}`));
           if (metaRaw) { try { const m = JSON.parse(metaRaw); srcHome = m.home || undefined; srcProvider = m.provider || undefined; } catch { /* ignore */ } }
           let prepared = false;
-          if (srcSession && (!srcProvider || srcProvider === profile.provider)) {
+          // "Fork from here": the session as it was at the end of one turn, from
+          // the host's own copy (what came later never reaches this world).
+          // Never the whole session: what cannot be cut starts from the
+          // conversation's text up to there, and says why.
+          const at = spec.resumeFrom.at;
+          const conversation = at ? await sourceConversation(store, spec.resumeFrom.taskId, srcRole) : undefined;
+          const cut = at ? forkCut(conversation!.messages, at, conversation!.agent) : undefined;
+          if (at && !cut?.last) {
+            (await record(args.taskId, 'session.fork-failed', { from: spec.resumeFrom, role: args.role, reason: 'message-not-found' }));
+            throw ApplicationFailure.create({ type: 'agent-error', nonRetryable: true,
+              message: 'The message this task forks from is no longer in its source conversation. Choose another message to fork from.' });
+          }
+          let uncut: string | undefined;
+          if (cut?.last) {
+            const end = await readTurnEnd(store, spec.resumeFrom.taskId, srcRole, cut.last);
+            const turnProvider = (end?.provider ?? srcProvider ?? profile.provider) as typeof profile.provider;
+            const source = { provider: turnProvider, last: cut.last, ...(end ? { end } : {}), ...(srcSession ? { session: srcSession } : {}),
+              ...(srcHome ? { srcHome } : {}), worldPath: worldWorkingDirectory(world.handle), seed: `${args.taskId}:${speaker}` };
+            if (turnProvider === profile.provider) {
+              const made = await materializeForkAt({ ...source, forkHome, remote: isRemote(args.worldHandle.kind) });
+              if ('session' in made) {
+                prepared = true;
+                session = made.session;
+                fork = true;
+                (await record(args.taskId, 'session.forked', { from: spec.resumeFrom, role: args.role, session: made.session, native: true, at }));
+              } else uncut = made.reason;
+            } else if (turnProvider === 'claude' || turnProvider === 'codex') {
+              // Another harness: the cut history, converted like a whole one.
+              const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-fork-'));
+              try {
+                const made = await materializeForkAt({ ...source, forkHome: directory, remote: false });
+                const file = 'session' in made ? findProviderSession({ provider: turnProvider, session: made.session, srcHome: directory }) : undefined;
+                if (file) {
+                  const kind = await applyPanagent({ path: file }, 'transcript',
+                    `task:${spec.resumeFrom.taskId}:${srcRole}:${turnProvider}:${(made as { session: string }).session}`);
+                  prepared = true;
+                  (await record(args.taskId, 'session.forked', { from: spec.resumeFrom, role: args.role, native: kind === 'native',
+                    converted: true, sourceProvider: turnProvider, provider: profile.provider, at }));
+                } else uncut = 'reason' in made ? made.reason : 'its history is not kept';
+              } catch (error) {
+                uncut = error instanceof Error ? error.message : String(error);
+                (await record(args.taskId, 'session.fork-conversion-failed', { from: spec.resumeFrom, reason: uncut }));
+              } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+            } else uncut = `${turnProvider} sessions continue only in ${turnProvider}`;
+          }
+          if (!cut && srcSession && (!srcProvider || srcProvider === profile.provider)) {
             // OpenCode sessions live inside the harness's isolated XDG data home.
             // A native fork must start in the SOURCE home; otherwise account
             // rotation can hand session/fork to a different empty store. The
@@ -3647,7 +3811,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                 if (sourceHandle && isRemote(sourceHandle.kind) && (sourceState === 'ready' || sourceState === 'parked')) {
                   try {
                     const sourceWorld = await openWorld(sourceHandle, spec.resumeFrom.taskId, { recover: false });
-                    prepared = await materializeRemoteSession(sourceWorld, world, profile.provider, srcSession, forkHome);
+                    prepared = await materializeRemoteSession(sourceWorld, world, profile.provider, srcSession, forkHome, agent);
                   } catch (error) {
                     if (error instanceof CodexHistoryError) throw error;
                     /* Source world may have expired; try the durable local home. */
@@ -3666,7 +3830,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           // When the selected destination agent differs, panagent translates the
           // source's real native history into a fresh destination session. A missing
           // native file still degrades safely to the stored visible transcript.
-          if (!prepared && srcSession && srcProvider && srcProvider !== profile.provider
+          if (!cut && !prepared && srcSession && srcProvider && srcProvider !== profile.provider
             && ['claude', 'codex'].includes(srcProvider)) {
             const sourceFile = findProviderSession({ provider: srcProvider, session: srcSession, srcHome });
             if (sourceFile) {
@@ -3688,14 +3852,15 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             }
           }
           if (!prepared) {
-            if (srcSession && srcHome && profile.provider === 'codex' && !apiRail)
+            if (!cut && srcSession && srcHome && profile.provider === 'codex' && !apiRail)
               throw new CodexHistoryError(`native source ${srcSession} is unavailable; preserving the task for recovery`);
             // Degraded fallback (no real source session file — e.g. the mock adapter,
             // a cleaned source, or a cross-provider jump): replay the source transcript
             // as context. NOT a native fork — flagged `native: false`.
             const srcView = (await store.getTask(spec.resumeFrom.taskId))?.lastView;
-            const srcMsgs =
-              (srcView?.participants?.length && srcView.messages ? conversationFor(srcView.messages, srcRole) : undefined) ??
+            const srcMsgs = cut
+              ? (conversation!.agent === srcRole ? conversationFor(cut.kept, srcRole) : cut.kept)
+              : (srcView?.participants?.length && srcView.messages ? conversationFor(srcView.messages, srcRole) : undefined) ??
               srcView?.transcripts?.find((t) => t.role === srcRole)?.messages ??
               (srcRole === 'do' ? srcView?.messages : undefined) ??
               [];
@@ -3709,7 +3874,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               : srcMsgs;
             if (seed.length) {
               messages = [...seed, ...ownView];
-              (await record(args.taskId, 'session.forked', { from: spec.resumeFrom, role: args.role, replayed: seed.length, native: false }));
+              (await record(args.taskId, 'session.forked', { from: spec.resumeFrom, role: args.role, replayed: seed.length, native: false,
+                ...(at ? { at, reason: uncut } : {}) }));
+              if (cut) (await record(args.taskId, 'agent.activity', { id: 'fork-from-text', kind: 'status', phase: 'completed',
+                title: "Started from the conversation's text, without the agent's own steps", detail: uncut, role: args.role,
+                attempt: activityAttempt, workflowRunId, ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) }));
             }
           }
         }
@@ -3741,7 +3910,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           } }).then(async (opened) => {
           if (queued) await record(args.taskId, 'agent.activity', { id: 'login-sandbox-wait', kind: 'status', phase: 'completed',
             title: 'Cloud computer ready', role: args.role, attempt: activityAttempt, workflowRunId, ...(turnId ? { turnId } : {}) });
-          prewarmRemoteAgentHome(opened.world, profile.provider, resolvedAuth?.configHome, session, []);
+          prewarmRemoteAgentHome(opened.world, profile.provider, resolvedAuth?.configHome, session, [], agent);
           return opened;
         });
         loginSandboxOpening.catch(() => undefined);
@@ -3758,7 +3927,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       prewarmRemoteAgentHome(world, profile.provider, profile.provider === 'opencode'
         ? (resolvedAuth?.apiKey ? undefined : resolvedAuth?.configHome)
         : remoteSubscriptionRail && (profile.provider === 'codex' || profile.provider === 'claude')
-          ? resolvedAuth?.configHome : undefined, session, profile.mcpConnections);
+          ? resolvedAuth?.configHome : undefined, session, profile.mcpConnections, agent);
 
       // Self-healing loop (SPEC §3.4): show the Resolve agent the INDEX of prior saved
       // resolutions (`{{skills}}`) so it reuses a known fix rather than rediscovering
@@ -3807,6 +3976,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           organizationId: (await store.getProject(args.task.projectId))?.organizationId,
           projectId: args.task.projectId,
           projectRoot: wikiSnapshot?.root,
+          projectWikiCheckout: worldRepos(world.handle).find((repo) => repo.role === 'project-wiki')?.root,
           builtinInstructions,
           taggedText,
           contextTokens: Array.isArray(wikiContext) ? wikiContext.map(String) : undefined,
@@ -3818,8 +3988,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         wikiSnapshot?.release();
       }
       const liveTarget = preparationTask?.lastView?.targetBranch ?? args.task.target;
-      const promptTask = liveTarget && liveTarget !== args.task.target
-        ? { ...args.task, target: liveTarget }
+      // A co-ordinator's role prompt nobody edited reads as stored now, newer
+      // role text included (wiki features/coordinator § Role prompt).
+      const livePrompt = args.role === 'do' && args.task.coordinator && !args.task.parentTaskId
+        ? coordinatorTurnPrompt(preparationTask?.params, args.task.prompt) : args.task.prompt;
+      const promptTask = (liveTarget && liveTarget !== args.task.target) || livePrompt !== args.task.prompt
+        ? { ...args.task, target: liveTarget, prompt: livePrompt }
         : args.task;
       const forkOrigin = preparationTask?.params._forkWorld as ForkWorldSource | undefined;
       const forkContext = forkOrigin ? `\n\nThis task forks the conversation of ${forkOrigin.taskId}. Starting branch: ${args.task.base}. `
@@ -3835,6 +4009,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const agentForkContext = !agentFork ? ''
         : agentFork.taskId
           ? `\n\nYour earlier conversation is forked from task #${agentForkSource?.num ?? agentFork.taskId}'s ${participantLabel(forkSourceRole(agentFork, args.role))}, which worked in its own world. You now work in this task's world: check the files, branches and processes you remember before relying on them.`
+            // A fork reviewing in place of that agent keeps its habits (#1121):
+            // say plainly whose Review it is and how it is decided.
+            + (args.role === 'confirm' ? ` Here you are not that agent: you are the REVIEWER of task #${preparationTask?.num ?? args.taskId}. End by calling confirm_decision ("confirm", "revise" with what to change, or "reject"); a report without it decides nothing. Your decision is the answer; nobody else is asked unless you do not decide.` : '')
           : '\n\nYour earlier conversation was imported from outside this task; that work did not happen in this world. Check the files, branches and processes it mentions before relying on them.';
       const attemptGroup = (await store.attemptSummary(args.taskId));
       const attemptContext = attemptGroup && attemptGroup.attempts > 1
@@ -3917,7 +4094,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           if (!project) return undefined;
           const organization = project.organizationId ? await store.getOrganization(project.organizationId) : undefined;
           const origin = consoleOrigin();
-          return { task: origin + taskPath({ id: args.taskId, num: preparationTask?.num }, project, organization),
+          const pointer = await store.taskPointerAsync(args.taskId);
+          return { task: origin + taskPath(pointer ?? { id: args.taskId, num: preparationTask?.num }, project, organization),
             project: origin + projectPath(project, organization),
             ...(organization ? { organization: origin + organizationPath(organization) } : {}) };
         } catch { return undefined; }
@@ -4019,6 +4197,29 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         messages = messages.map((message, index) => index === last ? { ...message, text: `${message.text}\n\n(${forkNotice})` } : message);
         forkNotice = undefined;
       }
+      // A form in the agent's last message nobody was shown (its final message
+      // could not be refused as a tool call is): say why, on the newest message
+      // it has not read (wiki features/message-forms).
+      const formNoticeKey = `form-notice:${args.taskId}:${speaker}`;
+      if (!resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
+        const notice = await store.kvGet(formNoticeKey).catch(() => undefined);
+        if (notice) {
+          const last = messages.length - 1;
+          messages = messages.map((message, index) => index === last ? { ...message, text: `${message.text}\n\n(${notice})` } : message);
+          await store.kvDelete(formNoticeKey);
+        }
+      }
+      // What people changed on the task's to-do list since the agent was last
+      // told: a quiet note on the newest message it has not read, never a wake
+      // of its own (wiki features/task-todos). Read once: a retried attempt
+      // resumes a session that already has it.
+      if (args.role === 'do' && !resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
+        const notice = await new TaskTodos(store).takeNotice(args.taskId).catch(() => undefined);
+        if (notice) {
+          const last = messages.length - 1;
+          messages = messages.map((message, index) => index === last ? { ...message, text: `${message.text}\n\n(${notice})` } : message);
+        }
+      }
       // What the agent should know about its disk rides on the newest message it
       // has not read; with none, on its instructions for this turn.
       let diskPromptNotice = forkNotice ? `\n\n${forkNotice}` : '';
@@ -4076,6 +4277,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       let lastEmit: string | undefined;
       let lastPressureDetail: string | undefined;
       let finalActivity: NonNullable<Message['sourceActivity']> | undefined;
+      /** What was wrong with forms the agent said this turn (told to it at its next). */
+      const refusedForms = new Set<string>();
       // Whatever the agent prints is archived (RT-12): its events, final answer,
       // journal and review info. Scrub every value this task was handed — the
       // turn's own credentials below, and every secret recorded as delivered to
@@ -4134,6 +4337,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               const tree = await store.taskTree(args.taskId);
               const { recordTurnSpend } = await import('../scheduling/state.js');
               const { usageCostUsd } = await import('../scheduling/costs.js');
+              // Priced at the models' list prices: read the catalogue first (cached
+              // for hours), waiting at most 2 s; else the fallback table prices it.
+              const { modelListPrice } = await import('../agent/model-prices.js');
+              await Promise.race([Promise.all([...new Set([profile.model, ...Object.keys(usage.models ?? {})])]
+                .map((name) => modelListPrice(name).catch(() => undefined))), new Promise((resolve) => setTimeout(resolve, 2_000).unref())]);
               if (tree) await recordTurnSpend(store, { root: tree.root, organizationId: tree.organizationId,
                 ...(schedulingAccount ? { credential: schedulingAccount } : {}), usd: usageCostUsd(usage, profile.model),
                 minutes: providerStartedAt ? (Date.now() - providerStartedAt) / 60_000 : 0, at: Date.now() });
@@ -4241,7 +4449,19 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const unreadyTools: string[] = [];
         const chosenMcp = profile.mcpConnections === undefined || computerless ? [] : await timed('tool.connection.prepare', () => prepareConnections(
           deps.broker ? new McpConnections(store, deps.broker, organizationId) : undefined, world, profile.mcpConnections!, args.task.projectId, args.taskId, (cleanup) => { mcpCleanup = cleanup; },
-          (values) => secrets.add(...values), { toolsOptional: activityAttempt > 1, onUnavailable: (name) => unreadyTools.push(name) }));
+          (values) => secrets.add(...values), { toolsOptional: activityAttempt > 1, onUnavailable: (name) => unreadyTools.push(name),
+            // A server's question goes to whoever keeps the connection, as a card in this task (wiki features/mcp-elicitation).
+            ...(deps.broker ? { elicit: (() => {
+              const elicitations = new McpElicitations({ store, broker: deps.broker, authorization: deps.authorization,
+                emit: async (event) => { await record(event.taskId, event.type, event.payload); } });
+              return ({ connection, tool, args: toolArgs, params, signal: stop }: { connection: McpConnection; tool?: string; args?: unknown; params: unknown; signal: AbortSignal }) => elicitations.ask({
+                organizationId, projectId: args.task.projectId, taskId: args.taskId, role: args.role, tool, args: toolArgs, params,
+                signal: signal ? AbortSignal.any([stop, signal]) : stop,
+                source: { kind: 'tools', connectionId: connection.id, label: connection.label,
+                  server: connection.transport.type === 'stdio' ? path.basename(connection.transport.command) : new URL(connection.transport.url).host },
+                deciders: connection.projectId ? { capability: PROJECT_OWNER_CAPABILITY, projectId: connection.projectId } : { capability: 'organization:edit' },
+              });
+            })() } : {}) }));
         // A retry goes on without a tool that still would not start; the agent and the conversation are told.
         if (unreadyTools.length) (await record(args.taskId, 'agent.activity', { ...toolsUnavailableActivity(unreadyTools),
           role: args.role, attempt: activityAttempt, workflowRunId,
@@ -4322,6 +4542,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           session,
           deliveredMessages,
           fork,
+          agent,
           systemPrompt: systemPrompt + diskPromptNotice + skippedEnvNotice(skippedEnv) + (unreadyTools.length ? `\n\n${toolsUnavailableNotice(unreadyTools)}` : '') + (profile.mcpConnections?.some(id => id.startsWith('composio:')) ? '\nSelected app accounts (use list_connections and the connection tools; existing sharing permissions still apply): ' + profile.mcpConnections.filter(id => id.startsWith('composio:')).map(id => id.slice(9)).join(', ') : ''),
           role: args.role,
           maxTurns: profile.maxTurns,
@@ -4330,6 +4551,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           // MCP servers the workflow gives its agents (SPEC §7.5).
           agentMcp: computerless ? [] : [...(args.task.workflow ? manifest(args.task.workflow)?.agentMcp ?? [] : []), ...chosenMcp],
           ...(activityAttempt > 1 ? { toolsOptional: true } : {}),
+          // Codex picks a model itself when its login lacks the one asked for.
+          ...(profile.provider === 'codex' ? { allowedModels: (await store.getOrganizationUsagePolicy(organizationId)).allowedModels } : {}),
         } }, {
           adapters: deps.adapters,
           onProviderStart: async () => {
@@ -4400,9 +4623,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             (await store.checkpointReviewInfo(args.taskId, (await taskSecrets.refresh()).scrubValue(info)));
             (await record(args.taskId, 'review.updated', {}));
           },
-          onActivity: async (activity) => {
+          onActivity: async (said) => {
             const turnId = args.agentTurnId ?? legacyAgentTurnId;
-            if (activity.kind === 'message' && turnId) {
+            // A bad form in what the agent says is shown as refused, with why (wiki features/message-forms).
+            const checked = said.kind === 'message' && said.title ? withRefusedForms(said.title) : undefined;
+            for (const problem of checked?.problems ?? []) refusedForms.add(problem);
+            const activity = checked?.problems.length ? { ...said, title: checked.text } : said;
+            if (activity.kind === 'message' && !activity.bySubagent && turnId) {
               finalActivity = { turnId, id: activity.id, attempt: activityAttempt };
             }
             (await record(args.taskId, 'agent.activity', {
@@ -4526,7 +4753,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // sub-task prompts and skills are stored. Read once more what the task
         // received before anything leaves the activity.
         result = (await taskSecrets.refresh()).scrubValue(result);
-        if (result.output?.trim() && finalActivity) result.finalActivity = finalActivity;
+        if (result.output) {
+          const checked = withRefusedForms(result.output);
+          for (const problem of checked.problems) refusedForms.add(problem);
+          if (checked.problems.length) result = { ...result, output: checked.text };
+        }
+        if (refusedForms.size) await store.kvSet(`form-notice:${args.taskId}:${speaker}`, refusedFormsNotice([...refusedForms]));
+        if (result.output?.trim() && finalActivity) result.finalActivity = answerActivity(finalActivity, result.outputActivities);
         if (resultKey) {
           await store.kvSet(resultKey, JSON.stringify({ result, admissionId: usageAdmissionId }));
           resultCheckpointed = true;
@@ -4541,7 +4774,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         }
         await finishUsage(true);
         if (result.output?.trim() && finalActivity) {
-          result.finalActivity = finalActivity;
+          result.finalActivity = answerActivity(finalActivity, result.outputActivities);
         }
         // A resumed attempt was handed only a continuation notice, so its adapter's
         // count is not in the workflow's index space. The replaced attempt already
@@ -4589,6 +4822,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // Tell the resumed attempt why it was interrupted, as for a sandbox freeze.
         if (err instanceof AgentChannelLost && turnSessionKey)
           (await store.kvSet(`${turnSessionKey}:interruption`, JSON.stringify({ summary: err.summary })));
+        const stoppedBy = agentStopSignal(err instanceof Error ? err.message : String(err));
+        if (stoppedBy && turnSessionKey)
+          (await store.kvSet(`${turnSessionKey}:interruption`, JSON.stringify({ summary: stopSignalInterruption(stoppedBy) })));
         // A limit reported from inside a sandbox changes shared login availability
         // only when the host's own reading of the leased login confirms it (AD-7);
         // otherwise it stays with this task, which waits instead of escalating.
@@ -4609,7 +4845,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // more like work on tavya's computers.
         if (included) {
           const spent = await includedModelOutOfCredit(store, deps.broker!, organizationId,
-            { taskId: args.taskId, projectId: args.task.projectId }).catch(() => undefined);
+            { taskId: args.taskId, projectId: args.task.projectId }, Date.now(), err).catch(() => undefined);
           if (spent) throw capacityFailure(spent) ?? spent;
         }
         if (rail?.kind === 'gateway' && store.hosted) {
@@ -4682,6 +4918,19 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         ));
       }
 
+      // Where this turn left the session and the code, for a fork at its reply
+      // ("Fork from here"). Best effort: without it the fork finds the turn by
+      // its reply's own record, and says which files it starts from.
+      if (result.session && result.finalActivity) {
+        const home = resolvedAuth?.configHome;
+        const point = currentSessionPoint(profile.provider, result.session, home, result.finalActivity.id);
+        const commits = computerless ? undefined : await timed('turn.commits', () => turnCommits(world)).catch(() => undefined);
+        await saveTurnEnd(store, conversationTaskId, speaker, result.finalActivity.turnId, { provider: profile.provider,
+          ...(profile.model ? { model: profile.model } : {}), ...(profile.effort ? { effort: profile.effort } : {}),
+          session: result.session, ...(home ? { home } : {}), ...(point ? { point } : {}), ...(commits ? { commits } : {}), endedAt: Date.now() })
+          .catch((error) => console.warn(`[karmax] could not keep where ${args.taskId}'s turn ended:`, error instanceof Error ? error.message : error));
+      }
+
       // A branch the agent added with `create_branch` exists on disk now, but the
       // DURABLE handle is what merge, the PR stage and check-in re-open the world
       // from — so persist it here as well as returning it for the workflow to
@@ -4727,6 +4976,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         providerTermination: result.providerTermination,
         subTasks: result.subTasks?.length ?? 0,
         hasReview: !!result.reviewInfo,
+        // How a turn with no text handed over, so silent turns can be counted (#1114).
+        ...(result.openPrRequested ? { openPr: true } : {}),
+        ...(result.wait ? { paused: true } : {}),
+        ...(result.raise ? { raised: true } : {}),
         output: result.output.slice(0, 2000),
       }));
       return result;
@@ -4749,15 +5002,21 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
      *  `landed`: per checkout, the head its latest pull request landed at (several
      *  branches): work up to it is no longer the task's to show, however it landed
      *  (a squash leaves no ancestry) and whether or not this world fetched it. */
-    async buildReview(handle: WorldHandle, base: string, landed?: Record<string, string>): Promise<{ summary: string; changedFiles: string[] }> {
+    async buildReview(handle: WorldHandle, base: string, landed?: Record<string, string>): Promise<ChangedFilesReview> {
       const world = await openWorld(handle);
       const repos = worldRepos(handle);
+      // One computation for every view: the list, its count and the summary.
+      // tavya's own files (.karmax-injection) are never the task's work.
+      const reviewed = (files: string[], summarize: (count: number, shown?: number) => string): ChangedFilesReview => {
+        const own = withoutPlatformPaths(files);
+        const { changedFiles, truncated } = reviewFiles(own);
+        return { summary: summarize(own.length, truncated ? changedFiles.length : undefined), changedFiles, changedFileCount: own.length };
+      };
       if (!repos.length) {
-        const files = (await world.listFiles()).map((file) => `${file} (new)`);
-        const { changedFiles, truncated } = reviewFiles(files);
-        const summary = files.length ? `${files.length} file(s) in the task workspace.${truncated ? ` Showing ${changedFiles.length}; inspect the workspace for the full list.` : ''}` : 'No file changes detected.';
-        (await record(handle.id, 'review.built', { files: changedFiles.length }));
-        return { summary, changedFiles };
+        const placed = placedByTavya(world.handle.meta);
+        const review = reviewed((await world.listFiles()).filter((file) => !placed(file)).map((file) => `${file} (new)`), workspaceReviewSummary);
+        (await record(handle.id, 'review.built', { files: review.changedFileCount }));
+        return review;
       }
       const roots = repos;
       const developmentRepos = repos.filter((repo) => repo.role !== 'project-wiki');
@@ -4797,10 +5056,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           ...untracked.stdout.split('\0').filter(Boolean).map((file) => `${prefix}${file} (new)`),
         );
       }
-      const bounded = reviewFiles(changedFiles);
-      const summary = gitDerivedReviewSummary(changedFiles.length, bounded.truncated ? bounded.changedFiles.length : undefined);
-      (await record(handle.id, 'review.built', { files: changedFiles.length }));
-      return { summary, changedFiles: bounded.changedFiles };
+      const review = reviewed(changedFiles, gitDerivedReviewSummary);
+      (await record(handle.id, 'review.built', { files: review.changedFileCount }));
+      return review;
     },
 
     /** Readiness check for the explicit Open PR transition. The Do agent owns
@@ -5606,6 +5864,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       return exited ? { state: 'exited', exitCode: job!.exitCode!, tail } : { state: 'lost', tail: tail || 'The command stopped without an exit code.' };
     },
 
+    /** Requests of the task that still wait on someone (an ask: software-dev EXPLICIT_ASKS). */
+    async openRequests(taskId: string): Promise<number> {
+      const task = (await store.getTask(taskId));
+      const organizationId = task ? (await store.getProject(task.projectId))?.organizationId : undefined;
+      return organizationId ? openTaskRequests(store, organizationId, taskId) : 0;
+    },
+
     async pendingServiceConnections(taskId: string): Promise<number> {
       return (await store.kvEntries('service-connection:')).filter(row => {
         const c = JSON.parse(row.value);
@@ -5613,8 +5878,33 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       }).length;
     },
 
-    async beginResourceReview(taskId: string, reviewId: string): Promise<void> {
-      await leasedResources((resources) => resources.beginReview(taskId, reviewId));
+    /** Returns how many writable copies its Review decides on (inspectReviewResources). */
+    async beginResourceReview(taskId: string, reviewId: string): Promise<number> {
+      return (await leasedResources((resources) => resources.beginReview(taskId, reviewId))) ?? 0;
+    },
+
+    /** Save the writable copies Review decides on and measure what each
+     * changes, so that it lists only those that changed. */
+    async inspectReviewResources(taskId: string): Promise<void> {
+      let context: ReturnType<typeof activityContext.current> | undefined;
+      try { context = activityContext.current(); } catch { /* direct tests */ }
+      let progress: StagingProgress | undefined;
+      let reported = 0;
+      const pulse = setInterval(() => {
+        try { context?.heartbeat({ taskId, operation: 'inspecting-resources', ...(progress ? { progress } : {}) }); }
+        catch { /* activity completion/cancellation */ }
+      }, 5_000);
+      try {
+        await leasedResources((resources) => resources.inspectReview(taskId, {
+          checkContinue: async () => { context?.cancellationSignal.throwIfAborted(); },
+          onProgress: (next) => {
+            progress = next;
+            if (Date.now() - reported < STAGING_PROGRESS_EVERY_MS) return;
+            reported = Date.now();
+            void record(taskId, 'staging.progress', { ...next }).catch(() => undefined);
+          },
+        }));
+      } catch (error) { throw providerUnavailable(error); } finally { clearInterval(pulse); }
     },
 
     /** `keepOwn`: files this task and a newer version changed differently keep
@@ -6084,6 +6374,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         'task.confirmation-voted', 'github.merge.authorization-revoked', 'github.merge.review-stale',
         'github.ci.external-wait', 'github.ci.cancelled-reconciled', 'github.ci.repair-requested',
         'github.ci.rerun-requested', 'github.ci.superseded', 'github.ci.target-red', 'github.ci.terminal-observed',
+        'github.ci.triaged', 'github.ci.held', 'github.ci.elsewhere-red', 'github.ci.target-related-change',
         'github.ci.validation-current', 'github.pr.branch-update-requested', 'github.pr.queued',
         'github.pr.review-approved', 'github.pr.review-skipped',
       ]);
@@ -6120,11 +6411,17 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const requiresFreshReview = !intentAuthorizedLanding && events.some((event) => event.type === 'github.merge.review-stale'
         && prs.some((ref) => event.payload?.slug === ref.slug && event.payload?.number === ref.number
           && event.payload?.liveHead === ref.headSha));
+      // Consent is not authorship: whoever confirmed, the pull requests are
+      // merged as the person whose work it is, with the account the task acts
+      // as (the one that pushed and opened them). A confirmer's own account
+      // lands them only when that one cannot (GitHub refuses it the merge), and
+      // never instead of it (#1112).
+      const sponsor = creator && (!requiresFreshReview || voters.includes(creator)) ? creator : undefined;
       const candidates = [...new Set([
-        ...voters.reverse(), ...(!requiresFreshReview && creator ? [creator] : []),
+        ...(sponsor ? [sponsor] : []), ...voters.reverse(),
       ])];
       const accountFor = async (userId: string) => userId === creator
-        ? (typeof task.params?._githubAccountId === 'string' ? task.params._githubAccountId : (await deps.githubApp!.activeUserAccountId(userId)))
+        ? (await taskGithubAccountId(handle.id)) ?? (await deps.githubApp!.activeUserAccountId(userId))
         : (await deps.githubApp!.activeUserAccountId(userId));
 
       let actorUserId: string | undefined;
@@ -6183,6 +6480,21 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
 
       const accountId = landedByApp ? undefined : (await accountFor(actorUserId));
       const api = landedByApp?.api ?? prApiForUser(actorUserId, accountId);
+      // A Review is mirrored on GitHub as the person who gave it, while the
+      // merge stays the task's (#1112): when the one merging gave no Review,
+      // the latest voter with a GitHub account approves as themselves. (A pull
+      // request's author cannot approve it on GitHub anyway.)
+      let reviewerUserId = actorUserId;
+      let reviewApi = api;
+      if (!voters.includes(actorUserId)) {
+        for (const userId of voters) {
+          const reviewerAccount = (await accountFor(userId));
+          if (!reviewerAccount) continue;
+          reviewerUserId = userId;
+          reviewApi = prApiForUser(userId, reviewerAccount);
+          break;
+        }
+      }
       if (landedByApp && !readyCheck && !observeOnly && !inspectExact && !participantPreflight && !claimProviderOnly && !reviewCi)
         (await record(handle.id, 'github.merge.by-app', { userId: actorUserId, requestedBy: landedByApp.requestedBy,
           repositories: prs.filter((ref) => !ref.merged).map((ref) => ref.slug),
@@ -6555,137 +6867,343 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           return behind ? updateFromTarget(ref, current, (message) =>
             `${ref.slug.toLowerCase()}#${ref.number}:${ref.headSha}:${readiness.baseSha}:conflict:${message}`) : undefined;
         };
-        // A failure the target shares is the target's to fix (#597, #553: the
-        // upgrade rehearsal failed on master, and every open PR woke its agent
-        // to find nothing of its own). Wait for the target's fix instead, and
-        // once it is fixed bring it into this head rather than charging Do.
-        const targetFailure = async ({ decision }: (typeof decisions)[number]) => {
-          if (!fairLanding || !target || !inspection.actions) return undefined;
-          const failedHere = new Set([...decision.inspection.jobs, ...decision.inspection.failedJobs]
-            .filter((job) => job.conclusion?.toLowerCase() === 'failure').map((job) => job.name));
-          if (!failedHere.size) return undefined;
-          try {
-            const listed = await inspection.actions.listRuns(ref.slug, {
-              workflow: decision.inspection.run.workflowId, branch: target, event: 'push', status: 'completed', perPage: 5,
-            });
-            const latest = listed.runs.find((run) => run.branch === target && run.event === 'push');
-            if (!latest || String(latest.conclusion ?? '').toLowerCase() !== 'failure') return undefined;
-            const there = await inspection.actions.inspectFailure(ref.slug, latest.id);
-            const failedThere = new Set([...there.jobs, ...there.failedJobs]
-              .filter((job) => job.conclusion?.toLowerCase() === 'failure').map((job) => job.name));
-            return [...failedHere].every((name) => failedThere.has(name))
-              ? { run: latest, checks: [...failedHere].sort() } : undefined;
-          } catch { return undefined; }
-        };
-        const targetRed = async (candidate: (typeof decisions)[number]): Promise<GitHubMergeAuthorization | undefined> => {
-          const failure = await targetFailure(candidate);
-          if (!failure) {
-            if (!events.some((event) => event.type === 'github.ci.target-red' && event.payload?.key === candidate.key)) return undefined;
-            // The target was red when this head failed and is no longer: its fix
-            // may be all this head lacks.
-            return updateFromMovedTarget();
+        // Each failed job is triaged before anyone is woken (src/integrations/
+        // ci-triage.ts; #1140: an audit advisory, a test timing out on every
+        // branch, a flake and two apt outages each woke the agent, which patched
+        // master-wide problems into its own pull request and spent its repairs):
+        // - infrastructure is rerun with backoff;
+        // - a failure the target shares, or other branches share, waits for the
+        //   target's fix, which is then brought in (#597, #553);
+        // - a test failure this change does not touch is rerun once first;
+        // - only what remains is this change's: Do repairs it, and it counts.
+        // A person is reached only when that runs out, in plain words, with
+        // Retry CI (Confirm) and Send to the agent.
+        const fullDetail = detail;
+        const failing = decisions.filter(({ decision }) => decision.disposition === 'revision' || decision.disposition === 'retry');
+        const firstHuman = decisions.find(({ decision }) => decision.disposition === 'human');
+        const runLinks = [...new Set(decisions.map(({ decision }) => decision.inspection.run.url).filter(Boolean))]
+          .map((url) => `Run: ${url}`).join('\n');
+        const heldAt = (candidate: (typeof decisions)[number]) => events.filter((event) => event.type === 'github.ci.held'
+          && event.payload?.key === candidate.key && Number(event.payload?.runId) === candidate.decision.inspection.run.id
+          && Number(event.payload?.attempt) === candidate.decision.inspection.run.attempt).at(-1)?.seq;
+        // A hold a person answers with Retry CI (Confirm) or Send to the agent.
+        // Its text says what failed and whose fault it is; the logs stay on
+        // GitHub and in what the agent gets if it is sent to it.
+        const ciHold = async (text: string, waitReason: string, links = true): Promise<GitHubMergeAuthorization> => {
+          for (const candidate of [...failing, ...(firstHuman ? [firstHuman] : [])]) if (heldAt(candidate) === undefined) {
+            const { id, attempt } = candidate.decision.inspection.run;
+            (await record(handle.id, 'github.ci.held', { key: candidate.key, slug: ref.slug, number: ref.number,
+              candidateHead: ref.headSha, runId: id, attempt }));
           }
-          if (!events.some((event) => event.type === 'github.ci.target-red' && event.payload?.key === candidate.key
-            && Number(event.payload?.targetRunId) === failure.run.id)) {
-            (await record(handle.id, 'github.ci.target-red', {
-              key: candidate.key, slug: ref.slug, number: ref.number, candidateHead: ref.headSha,
-              target, targetRunId: failure.run.id, checks: failure.checks,
-            }));
-          }
+          const shown = `${text}${links && runLinks ? `\n\n${runLinks}` : ''}`;
           return {
-            status: 'waiting', prs: current, actorUserId, releaseAdmission: true,
-            detail: `"${target}" fails the same check on its own latest run (${failure.checks.join(', ')}: ${failure.run.url}), so this failure is not the proposal's. Waiting for "${target}" to be fixed; its fix is then brought into this pull request. Nothing for the agent to repair.`,
+            status: 'needs-human', prs: current, actorUserId, releaseAdmission: true,
+            detail: shown, brief: shown, waitReason, eligibleUserIds: [actorUserId],
+            ci: { repair: fullDetail },
           };
         };
-        const human = decisions.find(({ decision }) => decision.disposition === 'human');
-        if (human) {
-          // The hold asks a person to resolve what GitHub reports. Their
-          // Confirm after it says they did, but this attempt stays failed
-          // until it runs again (task #735: a billing lock lifted, yet each
-          // Confirm re-read the same unstarted jobs). One rerun per Confirm.
-          const { id, attempt } = human.decision.inspection.run;
-          const heldAt = events.find((event) => event.type === 'github.ci.terminal-observed'
-            && event.payload?.key === human.key && Number(event.payload?.runId) === id
-            && Number(event.payload?.attempt) === attempt)?.seq;
-          const confirmedSince = heldAt !== undefined && events.some((event) => event.seq > heldAt
-            && event.type === 'task.confirmation-voted' && event.payload?.satisfied !== false);
-          const reruns = events.filter((event) => event.type === 'github.ci.rerun-requested'
-            && event.payload?.key === human.key && event.payload?.reason === 'confirmed-after-hold');
-          if (reruns.some((event) => Number(event.payload?.runId) === id && Number(event.payload?.observedAttempt) === attempt))
-            return { status: 'waiting', prs: current, actorUserId, detail: 'Rerunning CI' };
-          if (confirmedSince && inspection.actions)
-            return (await rerun(human, reruns.length + 1, 'confirmed-after-hold'))
-              ?? { status: 'waiting', prs: current, actorUserId, detail: 'Rerunning CI' };
-          return {
-            status: 'needs-human', prs: current, actorUserId,
-            detail: `${brief}\n\n${human.decision.reason}\n\nOnce it is resolved, Confirm reruns the failed jobs.`,
-            waitReason: human.decision.waitReason,
-            eligibleUserIds: [actorUserId],
-          };
-        }
-        const revision = decisions.find(({ decision }) => decision.disposition === 'revision');
-        if (revision) {
-          const shared = await targetRed(revision);
-          if (shared) return shared;
-          const repairRequested = events.some((event) => event.type === 'github.ci.repair-requested'
-            && event.payload?.key === revision.key);
-          // The key pins the head, so a repair that is already recorded means
-          // Do resubmitted the exact revision: it found nothing to fix. Only a
-          // new run can change GitHub's answer, so start one (task 389). A
-          // second failure on the same revision is evidence the agent missed
-          // something, which a person must weigh.
-          if (repairRequested) {
-            const run = revision.decision.inspection.run;
-            const reruns = events.filter((event) => event.type === 'github.ci.rerun-requested'
-              && event.payload?.key === revision.key && event.payload?.reason === 'unchanged-after-repair');
-            if (reruns.some((event) => Number(event.payload?.runId) === run.id
-              && Number(event.payload?.observedAttempt) === run.attempt))
-              return { status: 'waiting', prs: current, actorUserId, detail: 'Rerunning CI' };
-            const updated = await updateFromMovedTarget();
-            if (updated) return updated;
-            if (reruns.length) return {
-              status: 'needs-human', prs: current, actorUserId,
-              waitReason: 'CI failed again after a rerun',
-              detail: `The agent found no code problem, but CI failed again after an automatic rerun of the same commit.\n${brief}\n\nSend a follow-up to return it to the agent, or rerun CI on GitHub and confirm.`,
-              eligibleUserIds: [actorUserId],
-            };
-            return (await rerun(revision, reruns.length + 1, 'unchanged-after-repair'))
-              ?? { status: 'waiting', prs: current, actorUserId, detail: 'Rerunning CI' };
+        // Retry CI on a hold: this attempt stays failed until it runs again
+        // (task #735: a billing lock lifted, yet each Confirm re-read the same
+        // unstarted jobs). One rerun per Confirm.
+        const retried = async (): Promise<GitHubMergeAuthorization | undefined> => {
+          const held = [...failing, ...(firstHuman ? [firstHuman] : [])]
+            .map((candidate) => ({ candidate, seq: heldAt(candidate) }))
+            .filter((entry): entry is { candidate: (typeof decisions)[number]; seq: number } => entry.seq !== undefined);
+          if (!held.length) {
+            // A hold from before `github.ci.held` was recorded: its run's first
+            // observation stands for it.
+            if (!firstHuman) return undefined;
+            const { id, attempt } = firstHuman.decision.inspection.run;
+            const observed = events.find((event) => event.type === 'github.ci.terminal-observed'
+              && event.payload?.key === firstHuman.key && Number(event.payload?.runId) === id
+              && Number(event.payload?.attempt) === attempt)?.seq;
+            if (observed === undefined) return undefined;
+            held.push({ candidate: firstHuman, seq: observed });
           }
-          (await record(handle.id, 'github.ci.repair-requested', {
-            key: revision.key, slug: ref.slug, number: ref.number, candidateHead: ref.headSha,
-            runId: revision.decision.inspection.run.id, attempt: revision.decision.inspection.run.attempt,
-          }));
-          return {
-            status: 'needs-revision', prs: current, actorUserId, detail,
-            ...(intentAuthorizedLanding ? { repair: { kind: 'ci' as const, preserveAuthorization: true,
-              fingerprint: revision.key } } : {}),
-          };
-        }
-        const retry = decisions.find(({ decision }) => decision.disposition === 'retry');
-        if (retry && inspection.actions) {
-          const reruns = events.filter((event) => event.type === 'github.ci.rerun-requested'
-            && event.payload?.key === retry.key);
-          const alreadyRequested = reruns.some((event) =>
-            Number(event.payload?.runId) === retry.decision.inspection.run.id
-            && Number(event.payload?.observedAttempt) === retry.decision.inspection.run.attempt);
-          if (!alreadyRequested && reruns.length < 2) {
-            const rejected = await rerun(retry, reruns.length + 1);
+          const since = Math.min(...held.map((entry) => entry.seq));
+          if (!events.some((event) => event.seq > since && event.type === 'task.confirmation-voted'
+            && event.payload?.satisfied !== false)) return undefined;
+          const reruns = events.filter((event) => event.type === 'github.ci.rerun-requested' && event.payload?.reason === 'confirmed-after-hold');
+          for (const { candidate } of held) {
+            const { id, attempt } = candidate.decision.inspection.run;
+            if (reruns.some((event) => event.payload?.key === candidate.key && Number(event.payload?.runId) === id
+              && Number(event.payload?.observedAttempt) === attempt)) continue;
+            const rejected = await rerun(candidate, reruns.filter((event) => event.payload?.key === candidate.key).length + 1, 'confirmed-after-hold');
             if (rejected) return rejected;
-          } else if (!alreadyRequested && reruns.length >= 2) {
-            const updated = await updateFromMovedTarget();
-            if (updated) return updated;
-            return {
-              status: 'needs-human', prs: current, actorUserId,
-              detail: `${brief}\n\nThe exact workflow run remained transiently broken after two automatic reruns. Inspect GitHub's runner or repository configuration before retrying.`,
-              eligibleUserIds: [actorUserId],
-            };
           }
-          return { status: 'waiting', prs: current, actorUserId, detail: 'Waiting for CI' };
-        }
-        return {
+          return { status: 'waiting', prs: current, actorUserId, detail: 'Rerunning CI' };
+        };
+        const retry = await retried();
+        if (retry) return retry;
+        if (firstHuman) return (await ciHold(`${brief}\n\n${firstHuman.decision.reason}\n\nOnce it is resolved, Retry CI reruns the failed jobs.`,
+          firstHuman.decision.waitReason ?? 'GitHub Actions needs attention', false));
+        if (!failing.length) return {
           status: 'needs-revision', prs: current, actorUserId, detail,
           ...(intentAuthorizedLanding ? { repair: { kind: 'ci' as const, preserveAuthorization: true } } : {}),
+        };
+
+        const actions = inspection.actions!;
+        const now = Date.now();
+        // A completed run attempt never changes, so its triage is kept for
+        // every poll (and for every task that consults the same run).
+        // Another run's logs are read only for jobs that failed in a step one
+        // of this run's failures did: nothing else could be the same failure.
+        const ownSteps = new Set(failing.flatMap(({ decision }) => decision.inspection.failedJobs)
+          .flatMap((job) => failedSteps(job).map((step) => unsharded(step.name))));
+        const triagedRun = async (run: GithubActionsRun): Promise<FailedJob[]> => {
+          const cacheKey = `${ref.slug.toLowerCase()}#${run.id}#${run.attempt}#${[...ownSteps].sort().join('|')}`;
+          const cached = triagedRuns.get(cacheKey);
+          if (cached) return cached;
+          const jobs = triageFailedJobs(await actions.inspectFailure(ref.slug, run.id, {
+            logsFor: (job) => failedSteps(job).some((step) => ownSteps.has(unsharded(step.name))),
+          }));
+          triagedRuns.set(cacheKey, jobs);
+          if (triagedRuns.size > 200) triagedRuns.delete(triagedRuns.keys().next().value!);
+          return jobs;
+        };
+        // The same failure on other branches' recent runs: one run (the newest
+        // failure) per branch, at most five branches, from the last day.
+        const elsewhereFailures = async (run: GithubActionsRun) => {
+          const listed = await actions.listRuns(ref.slug, { workflow: run.workflowId || undefined, status: 'completed', perPage: 50 });
+          const since = (Date.parse(run.updatedAt) || now) - ELSEWHERE_WINDOW_MS;
+          const picked: GithubActionsRun[] = [];
+          for (const other of listed.runs) {
+            if (picked.length >= 5) break;
+            if (other.id === run.id || other.headSha === run.headSha || !other.branch || other.branch === run.branch) continue;
+            if (String(other.conclusion ?? '').toLowerCase() !== 'failure' || (Date.parse(other.updatedAt) || 0) < since) continue;
+            if (picked.some((seen) => seen.branch === other.branch)) continue;
+            picked.push(other);
+          }
+          const failures: Array<ElsewhereFailure & { signature: string }> = [];
+          for (const other of picked) {
+            const jobs = await triagedRun(other).catch(() => []);
+            for (const job of jobs) for (const signature of job.signatures)
+              failures.push({ signature, branch: other.branch!, at: Date.parse(other.updatedAt) || 0, url: other.url });
+          }
+          return failures;
+        };
+        const targetEvidence = async (run: GithubActionsRun) => {
+          if (!target) return undefined;
+          const listed = await actions.listRuns(ref.slug, {
+            workflow: run.workflowId || undefined, branch: target, event: 'push', status: 'completed', perPage: 5,
+          });
+          const latest = listed.runs.find((candidate) => candidate.branch === target && candidate.event === 'push');
+          if (!latest) return undefined;
+          const conclusion = String(latest.conclusion ?? '').toLowerCase();
+          const jobs = conclusion === 'failure' ? await triagedRun(latest) : [];
+          return { run: latest, jobs, evidence: { url: latest.url, conclusion, at: Date.parse(latest.updatedAt) || 0,
+            signatures: new Set(jobs.flatMap((job) => job.signatures)) } satisfies TargetEvidence };
+        };
+        // What this run attempt shows, kept in the task's events so every
+        // later look weighs the same facts. The target is read again each time:
+        // its fix is what a waiting proposal is waiting for.
+        type Facts = { jobs: FailedJob[]; elsewhere: Array<ElsewhereFailure & { signature: string }>; changedFiles?: string[] };
+        const factsOf = async (candidate: (typeof decisions)[number]): Promise<Facts> => {
+          const { run } = candidate.decision.inspection;
+          const recorded = events.find((event) => event.type === 'github.ci.triaged' && event.payload?.key === candidate.key
+            && Number(event.payload?.runId) === run.id && Number(event.payload?.attempt) === run.attempt)?.payload?.facts as Facts | undefined;
+          if (recorded) return recorded;
+          const jobs = triageFailedJobs(candidate.decision.inspection);
+          const real = jobs.filter((job) => !job.infrastructure);
+          const elsewhere = real.length ? await elsewhereFailures(run).catch(() => []) : [];
+          const changedFiles = real.some((job) => job.tests.length) && readiness.baseSha && ref.headSha
+            ? await inspection.api.compare(ref.slug, readiness.baseSha, ref.headSha).then((comparison) => comparison.files, () => undefined)
+            : undefined;
+          const facts: Facts = { jobs, elsewhere, ...(changedFiles ? { changedFiles } : {}) };
+          (await record(handle.id, 'github.ci.triaged', { key: candidate.key, slug: ref.slug, number: ref.number,
+            candidateHead: ref.headSha, runId: run.id, attempt: run.attempt, facts }));
+          return facts;
+        };
+        type Assessed = (typeof decisions)[number] & { facts: Facts; verdict: ReturnType<typeof decideCiFault>;
+          targetRun?: Awaited<ReturnType<typeof targetEvidence>> };
+        const assessed: Assessed[] = [];
+        for (const candidate of failing) {
+          const facts = await factsOf(candidate);
+          const targetRun = await targetEvidence(candidate.decision.inspection.run).catch(() => undefined);
+          const elsewhere = new Map<string, ElsewhereFailure[]>();
+          for (const { signature, ...failure } of facts.elsewhere) elsewhere.set(signature, [...(elsewhere.get(signature) ?? []), failure]);
+          const flakeReruns = events.filter((event) => event.type === 'github.ci.rerun-requested' && event.payload?.key === candidate.key
+            && ['flake-check', 'elsewhere-check', 'unchanged-after-repair'].includes(String(event.payload?.reason))).length;
+          const verdict = decideCiFault(facts.jobs, { target: targetRun?.evidence, elsewhere, changedFiles: facts.changedFiles, flakeReruns });
+          // The task repairing this workflow never waits for the target: what
+          // the target still fails is its own to fix, and nobody else's.
+          if ((verdict.fault === 'target' || verdict.fault === 'elsewhere')
+            && await repairsWorkflow(store, task, ref.slug, candidate.decision.inspection.run.name)) verdict.fault = 'repairing';
+          assessed.push({ ...candidate, facts, verdict, targetRun });
+        }
+        const rank: Record<CiFault, number> = { 'this-change': 0, repairing: 1, unproven: 2, target: 3, elsewhere: 4, infrastructure: 5 };
+        assessed.sort((a, b) => rank[a.verdict.fault] - rank[b.verdict.fault]);
+        const worst = assessed[0]!;
+        const targetName = target ?? 'the target';
+        const said = `${describeFailure(worst.verdict)}. ${describeFault(worst.verdict, targetName)}`;
+        const plainly = (next: string) => `${said} ${next}${runLinks ? `\n\n${runLinks}` : ''}`;
+        const recordedFor = (type: string, key: string) => events.some((event) => event.type === type && event.payload?.key === key);
+        const rerunsOf = (candidate: (typeof assessed)[number], reason: string, after = -1) => events.filter((event) =>
+          event.type === 'github.ci.rerun-requested' && event.payload?.key === candidate.key
+          && event.payload?.reason === reason && (event.seq ?? 0) > after);
+        const rerunRequested = (candidate: (typeof assessed)[number]) => events.some((event) => event.type === 'github.ci.rerun-requested'
+          && event.payload?.key === candidate.key && Number(event.payload?.runId) === candidate.decision.inspection.run.id
+          && Number(event.payload?.observedAttempt) === candidate.decision.inspection.run.attempt);
+        // Reruns every failing run once, for `reason`, unless already done.
+        const rerunAll = async (reason: string, waiting: string): Promise<GitHubMergeAuthorization> => {
+          for (const candidate of assessed) {
+            if (rerunRequested(candidate)) continue;
+            const rejected = await rerun(candidate, rerunsOf(candidate, reason).length + 1, reason);
+            if (rejected) return rejected;
+          }
+          // A rerun of the failed jobs is an ordinary CI wait: admission is kept.
+          return { status: 'waiting', prs: current, actorUserId, detail: plainly(waiting) };
+        };
+        // Waiting on a failure that is not this change's means someone is
+        // fixing it: one repair task per repository and failure, shared by
+        // every pull request that waits (src/integrations/shared-ci-failures.ts).
+        // People hear of it once, and only when nobody could be put on it or it
+        // has lasted hours.
+        const awaitRepair = async (reason: string): Promise<GitHubMergeAuthorization> => {
+          const repository = (await enrolledGithubRepository(task.projectId, ref.slug));
+          const onTarget = worst.verdict.fault === 'target';
+          const run = onTarget ? worst.targetRun!.run : worst.decision.inspection.run;
+          // What several branches share is fixed on the default branch, even
+          // for a sub-task that lands on its parent's.
+          const branch = onTarget || !repository ? targetName : repository.defaultBranch;
+          // The same failure before and after the branch was green is two.
+          // Unknown (GitHub did not answer): the next look asks.
+          const lastPassedRunId = await actions.listRuns(ref.slug, {
+            workflow: run.workflowId || undefined, branch, event: 'push', status: 'success', perPage: 1,
+          }).then(({ runs }) => runs.find((candidate) => candidate.branch === branch
+            && candidate.conclusion?.toLowerCase() === 'success')?.id ?? 0, () => undefined);
+          const shared: SharedFailure | undefined = repository && lastPassedRunId !== undefined ? {
+            repository, projectId: task.projectId, branch, lastPassedRunId,
+            signatures: worst.verdict.deciding.flatMap((job) => job.signatures),
+            run, onBranch: onTarget,
+            failure: describeFailure(worst.verdict), branches: worst.verdict.branches,
+          } : undefined;
+          const state = shared ? (await ensureSharedRepair(store, shared, now)) : undefined;
+          const repair = state?.repair;
+          const pointer = repair && 'taskId' in repair ? (await store.taskPointerAsync(repair.taskId)) : undefined;
+          const project = pointer ? (await store.getProject(pointer.projectId)) : undefined;
+          const organization = project?.organizationId ? (await store.getOrganization(project.organizationId)) : undefined;
+          const name = pointer ? (pointer.num != null ? `#${pointer.num}` : 'Its repair task') : '';
+          const url = pointer && project ? consoleOrigin() + taskPath(pointer, project, organization) : undefined;
+          const status = (who: string) => repair?.state === 'working' ? `${who} is fixing it`
+            : repair?.state === 'finished' ? `${who} finished, but it has not passed CI yet`
+              : repair?.state === 'starting' ? 'a task to fix it is starting'
+                : repair ? 'no task could be started to fix it' : 'its fix';
+          const summary = `Waiting for ${branch}: ${status(name)}`;
+          const linked = status(url ? `[${name}](${url})` : name);
+          if (shared && state && (await claimSharedFailureNotice(store, shared, state, now))) {
+            const why = state.repair.state === 'none' && state.repair.reason ? ` (${state.repair.reason})` : '';
+            (await record(handle.id, 'task.mentioned', { recipients: ['@admins'], by: 'tavya', ask: false,
+              text: `${branch} needs a fix in ${ref.slug}: ${linked}${why}. ${describeFailure(worst.verdict)} (${shared.run.url}).${
+                state.repair.state === 'none' ? '' : ' It has lasted over 4 hours.'} Pull requests that fail the same way wait for it.`.slice(0, 900) }));
+          }
+          return {
+            status: 'waiting', prs: current, actorUserId, releaseAdmission: true, waitReason: summary,
+            ...(repair && 'taskId' in repair && url ? { repairTask: { id: repair.taskId, ...(pointer?.num != null ? { num: pointer.num } : {}), url } } : {}),
+            detail: plainly(`${reason} Waiting for "${branch}": ${linked}. The fix is then brought into this pull request and CI runs again. Nothing for this task's agent to repair.`),
+          };
+        };
+        // A rerun asked for this very attempt: GitHub has not started it yet.
+        if (assessed.some(rerunRequested)) return { status: 'waiting', prs: current, actorUserId,
+          detail: plainly('Rerunning the failed jobs.') };
+
+        // The target was failing the same way, or other branches were, and is
+        // no longer: its fix may be all this head lacks (#597). Bring it in
+        // before anything else is tried.
+        if (worst.verdict.fault !== 'target'
+          && assessed.some((candidate) => recordedFor('github.ci.target-red', candidate.key) || recordedFor('github.ci.elsewhere-red', candidate.key))) {
+          const updated = await updateFromMovedTarget();
+          if (updated) return updated;
+        }
+        switch (worst.verdict.fault) {
+          case 'infrastructure': {
+            // Reruns since a person's last Retry CI count; each Retry starts afresh.
+            const afterRetry = Math.max(-1, ...rerunsOf(worst, 'confirmed-after-hold').map((event) => event.seq ?? -1));
+            const done = rerunsOf(worst, 'infrastructure', afterRetry).length;
+            const failedAt = Date.parse(worst.decision.inspection.run.updatedAt) || now;
+            const due = nextInfrastructureRerunAt(failedAt, done);
+            if (due === undefined) {
+              const updated = await updateFromMovedTarget();
+              if (updated) return updated;
+              return ciHold(`${said} It failed ${done + 1} times in a row, with automatic reruns in between.`, 'CI keeps failing on GitHub’s side');
+            }
+            if (now < due) return { status: 'waiting', prs: current, actorUserId, releaseAdmission: true,
+              detail: plainly(`Rerunning the failed jobs at ${new Date(due).toISOString().slice(11, 16)} UTC.`) };
+            return rerunAll('infrastructure', 'Rerunning the failed jobs.');
+          }
+          case 'unproven':
+            return rerunAll('flake-check', 'Rerunning the failed jobs once to see whether it is flaky.');
+          case 'target': {
+            const run = worst.targetRun!.run;
+            const checks = [...new Set(worst.verdict.deciding.map(describeFailedJob))];
+            if (!events.some((event) => event.type === 'github.ci.target-red' && event.payload?.key === worst.key
+              && Number(event.payload?.targetRunId) === run.id)) {
+              (await record(handle.id, 'github.ci.target-red', {
+                key: worst.key, slug: ref.slug, number: ref.number, candidateHead: ref.headSha,
+                target, targetRunId: run.id, checks,
+              }));
+            }
+            return awaitRepair(`"${targetName}" fails the same check on its own latest run (${run.url}).`);
+          }
+          case 'elsewhere': {
+            if (!rerunsOf(worst, 'elsewhere-check').length) return rerunAll('elsewhere-check', 'Rerunning the failed jobs once first.');
+            // The target may have the fix already.
+            const updated = await updateFromMovedTarget();
+            if (updated) return updated;
+            const branches = worst.verdict.branches ?? [];
+            if (!recordedFor('github.ci.elsewhere-red', worst.key))
+              (await record(handle.id, 'github.ci.elsewhere-red', { key: worst.key, slug: ref.slug, number: ref.number,
+                candidateHead: ref.headSha, branches }));
+            return awaitRepair(`It fails on ${branches.slice(0, 5).join(', ')} too.`);
+          }
+          case 'repairing':
+          case 'this-change':
+            break;
+        }
+
+        // This change's own failure. Before the agent repairs it, bring in a
+        // target that may already carry the fix: one that was failing the same
+        // way (#597), or that has since changed the files the failure names —
+        // otherwise the agent re-makes a fix master already has (#1140).
+        const revision = worst;
+        const named = new Set(revision.verdict.deciding.flatMap((job) => job.files));
+        if (named.size && target && ref.headSha && fairLanding && !reviewCi
+          && !events.some((event) => event.type === 'github.ci.target-related-change' && event.payload?.candidateHead === ref.headSha)) {
+          const moved = await inspection.api.compare(ref.slug, ref.headSha, target).catch(() => undefined);
+          const overlap = (moved?.files ?? []).filter((file) => named.has(file));
+          if (moved && moved.aheadBy > 0 && overlap.length) {
+            (await record(handle.id, 'github.ci.target-related-change', { key: revision.key, slug: ref.slug, number: ref.number,
+              candidateHead: ref.headSha, target, files: overlap.slice(0, 20) }));
+            return updateFromTarget(ref, current, (message) =>
+              `${ref.slug.toLowerCase()}#${ref.number}:${ref.headSha}:${target}:conflict:${message}`);
+          }
+        }
+        const repairRequested = recordedFor('github.ci.repair-requested', revision.key);
+        // The key pins the head, so a repair that is already recorded means
+        // Do resubmitted the exact revision: it found nothing to fix. Only a
+        // new run can change GitHub's answer, so start one (task 389). A
+        // second failure on the same revision is evidence the agent missed
+        // something, which a person must weigh.
+        if (repairRequested) {
+          const updated = await updateFromMovedTarget();
+          if (updated) return updated;
+          if (rerunsOf(revision, 'unchanged-after-repair').length)
+            return ciHold(`${describeFailure(revision.verdict)}. The agent found nothing to fix in this change, and it failed again after a rerun.`,
+              'CI failed again after a rerun');
+          return (await rerun(revision, 1, 'unchanged-after-repair'))
+            ?? { status: 'waiting', prs: current, actorUserId, detail: 'Rerunning CI' };
+        }
+        (await record(handle.id, 'github.ci.repair-requested', {
+          key: revision.key, slug: ref.slug, number: ref.number, candidateHead: ref.headSha,
+          runId: revision.decision.inspection.run.id, attempt: revision.decision.inspection.run.attempt,
+        }));
+        const why = `Why this comes to you: ${describeFailure(revision.verdict)}. ${describeFault(revision.verdict, targetName)}`
+          + ` If "${targetName}" has moved on since this branch, merge it in first and check that the failure remains: do not re-make a fix it already has.`;
+        return {
+          status: 'needs-revision', prs: current, actorUserId, detail: `${why}\n\n${detail}`,
+          brief: `${describeFailure(revision.verdict)}. ${describeFault(revision.verdict, targetName)}${runLinks ? `\n\n${runLinks}` : ''}`,
+          ...(intentAuthorizedLanding ? { repair: { kind: 'ci' as const, preserveAuthorization: true,
+            fingerprint: revision.key } } : {}),
         };
       };
       // GitHub reports BEHIND only under strict required checks, which a
@@ -6990,32 +7508,32 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const mirroredReviews = reviewEvents.filter((event) =>
           event.type === 'github.pr.review-approved'
           && event.payload?.slug === ref.slug && event.payload?.number === ref.number
-          && event.payload?.actorUserId === actorUserId);
+          && event.payload?.actorUserId === reviewerUserId);
         const alreadyMirrored = reviewEvents.some((event) =>
           (event.type === 'github.pr.review-approved'
             || (event.type === 'github.pr.review-skipped'
               && /cannot approve your own pull request|can not approve your own pull request/i.test(String(event.payload?.detail ?? ''))))
           && event.payload?.slug === ref.slug && event.payload?.number === ref.number
-          && event.payload?.headSha === ref.headSha && event.payload?.actorUserId === actorUserId);
-        const exactHeadConfirmed = currentHeadVoters.includes(actorUserId);
+          && event.payload?.headSha === ref.headSha && event.payload?.actorUserId === reviewerUserId);
+        const exactHeadConfirmed = currentHeadVoters.includes(reviewerUserId);
         if (intentAuthorizedLanding && readiness?.reviewDecision === 'REVIEW_REQUIRED'
           && mirroredReviews.length > 0 && !exactHeadConfirmed) {
           return {
             status: 'needs-human', prs: current, actorUserId,
             detail: `Repository policy requires a fresh human approval of repaired pull request ${ref.slug}#${ref.number}. This PR is parked outside the provider queue; confirm here after reviewing the current head, or approve it on GitHub and retry.`,
-            eligibleUserIds: [actorUserId],
+            eligibleUserIds: [reviewerUserId],
           };
         }
         const mayMirrorApproval = exactHeadConfirmed
-          || (!intentAuthorizedLanding && voters.includes(actorUserId))
-          || (intentAuthorizedLanding && mirroredReviews.length === 0 && voters.includes(actorUserId));
+          || (!intentAuthorizedLanding && voters.includes(reviewerUserId))
+          || (intentAuthorizedLanding && mirroredReviews.length === 0 && voters.includes(reviewerUserId));
         // An author's approval of their own upstream proposal means nothing there.
         if (mayMirrorApproval && !alreadyMirrored && !ref.headRepository) {
-          await api.approve(ref.slug, ref.number, ref.headSha,
+          await reviewApi.approve(ref.slug, ref.number, ref.headSha,
             `Approved in ${BRAND} after reviewing this exact pull-request head.`)
-            .then(async () => (await record(handle.id, 'github.pr.review-approved', { ...ref, actorUserId })))
+            .then(async () => (await record(handle.id, 'github.pr.review-approved', { ...ref, actorUserId: reviewerUserId })))
             .catch(async (error) => (await record(handle.id, 'github.pr.review-skipped', {
-              ...ref, actorUserId, detail: error instanceof Error ? error.message : String(error),
+              ...ref, actorUserId: reviewerUserId, detail: error instanceof Error ? error.message : String(error),
             })));
         }
         // A mirrored approval may have satisfied GitHub's own required-review
@@ -7567,9 +8085,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         reconciled: prs,
       };
       const accountId = actor === (await store.taskCreatorUserId(handle.id))
-        ? (typeof task.params?._githubAccountId === 'string'
-            ? task.params._githubAccountId
-            : (await deps.githubApp.activeUserAccountId(actor)))
+        ? (await taskGithubAccountId(handle.id)) ?? (await deps.githubApp.activeUserAccountId(actor))
         : (await deps.githubApp.activeUserAccountId(actor));
       const api = prApiForUser(actor, accountId);
       const withdrawn: string[] = [];

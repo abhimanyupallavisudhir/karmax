@@ -1,5 +1,5 @@
 import { scrubbedEnv } from '../autonomy/config-homes.js';
-import { missingBaseAdjustment } from './branch-fallback.js';
+import { missingBaseAdjustment, missingTargetAdjustment } from './branch-fallback.js';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -16,6 +16,7 @@ import { addCheckoutWith } from './checkout.js';
 import { materializeGitCredential } from './git-credential.js';
 import { readRegularFilePrefix, regularFileSize } from './file-prefix.js';
 import { taskBranch } from '../domain/brand.js';
+import { PLATFORM_DIR, withoutPlatformPaths } from '../domain/changed-files.js';
 
 const pexec = promisify(execFile);
 const managedRepoClones = new Map<string, Promise<string>>();
@@ -25,7 +26,7 @@ function listPlainFiles(root: string, relative = ''): string[] {
   const files: string[] = [];
   for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
     const next = relative ? path.join(relative, entry.name) : entry.name;
-    if (entry.isDirectory()) files.push(...listPlainFiles(root, next));
+    if (entry.isDirectory()) { if (entry.name !== PLATFORM_DIR) files.push(...listPlainFiles(root, next)); }
     else if (entry.isFile() || entry.isSymbolicLink()) files.push(next.split(path.sep).join('/'));
   }
   return files;
@@ -161,6 +162,13 @@ export class WorktreeProvider implements WorldProvider {
         target = branchAdjustment.target;
         warnings?.push(branchAdjustment.warning);
       }
+      if (refreshed.missingTarget && target) {
+        const fallback = missingTargetAdjustment(name, base, target, refreshed.missingTarget.defaultBranch, branchAdjustment);
+        branchAdjustment = fallback.adjustment;
+        target = branchAdjustment.target;
+        pinnedTarget = true;
+        warnings?.push(fallback.warning);
+      }
       baseSha = refreshed.sha;
       const local = await git(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${spec.base}`]);
       if (local.code === 0 && local.stdout.trim() !== baseSha) {
@@ -238,7 +246,8 @@ export class WorktreeProvider implements WorldProvider {
     const sourceAuthority = spec.repositoryAuthorities?.[source] ?? spec.sourceAuthority;
     return {
       ...spec,
-      ...(policy ? { base: policy.base, target: policy.target ?? spec.target } : {}),
+      ...(policy ? { base: policy.base, target: policy.target ?? spec.target,
+        targetInherited: policy.targetInherited ?? spec.targetInherited } : {}),
       ...(sourceAuthority ? { sourceAuthority } : {}),
     };
   }
@@ -248,7 +257,7 @@ export class WorktreeProvider implements WorldProvider {
    * while a `pr` task must start from GitHub's protected target. Credentials are
    * materialized for this one trusted fetch and removed immediately. */
   private async refreshOriginRefs(repo: string, base: string, branch: string | undefined, credentialSource: string,
-    spec: WorldSpec): Promise<{ ref: string; sha: string; base: string }> {
+    spec: WorldSpec): Promise<{ ref: string; sha: string; base: string; missingTarget?: { defaultBranch: string } }> {
     const origin = await git(repo, ['remote']);
     const names = origin.stdout.split(/\r?\n/).map((name) => name.trim()).filter(Boolean);
     const remote = names.includes('origin') ? 'origin' : names.length === 1 ? names[0]! : undefined;
@@ -274,10 +283,18 @@ export class WorktreeProvider implements WorldProvider {
         if (!fallback) throw new Error(`PR base "${base}" is missing and ${remote} has no resolvable default branch`);
         base = missingBaseAdjustment(credentialSource, base, spec.target, fallback).base;
       }
+      let missingTarget: { defaultBranch: string } | undefined;
       if (spec.target && spec.target !== spec.base && !branch) {
         const advertisedTarget = await git(repo, ['ls-remote', '--heads', remote, `refs/heads/${spec.target}`], { env });
         if (advertisedTarget.code !== 0) throw new Error(`Could not verify PR target "${spec.target}": ${advertisedTarget.stderr || advertisedTarget.stdout}`);
-        if (!advertisedTarget.stdout.trim()) throw new Error(`repository "${credentialSource}": target branch "${spec.target}" does not exist; choose an existing target before starting the task`);
+        if (!advertisedTarget.stdout.trim() && !spec.targetInherited) throw new Error(`repository "${credentialSource}": target branch "${spec.target}" does not exist; choose an existing target before starting the task`);
+        // A target nobody chose gives way to the repository's own default.
+        if (!advertisedTarget.stdout.trim()) {
+          const head = await git(repo, ['ls-remote', '--symref', remote, 'HEAD'], { env });
+          const defaultBranch = head.code === 0 ? head.stdout.match(/^ref: refs\/heads\/(.+)\tHEAD$/m)?.[1] : undefined;
+          if (!defaultBranch) throw new Error(`PR target "${spec.target}" is missing and ${remote} has no resolvable default branch`);
+          missingTarget = { defaultBranch };
+        }
       }
       const ref = `refs/remotes/origin/${base}`;
       const wanted = [...new Set([base, branch].filter((value): value is string => Boolean(value)))];
@@ -290,7 +307,7 @@ export class WorktreeProvider implements WorldProvider {
       const sha = resolved.stdout.trim();
       if (resolved.code !== 0 || !/^[0-9a-f]{40,64}$/i.test(sha))
         throw new Error(`PR base "${base}" fetched from ${remote} has no resolvable commit`);
-      return { ref, sha, base };
+      return { ref, sha, base, ...(missingTarget ? { missingTarget } : {}) };
     } finally {
       fs.rmSync(credentialDir, { recursive: true, force: true });
     }
@@ -554,13 +571,13 @@ class WorktreeWorld implements World {
     if (repos.length === 1) {
       const dir = repos[0]!.root;
       const r = await git(dir, ['ls-files', '--cached', '--others', '--exclude-standard']);
-      return r.stdout.split('\n').map((s) => s.trim()).filter(Boolean);
+      return withoutPlatformPaths(r.stdout.split('\n').map((s) => s.trim()).filter(Boolean));
     }
     // Multi-repo world: root is the parent — aggregate each repo, prefixed by its subdir.
     const out: string[] = [];
     for (const r of repos) {
       const listed = await git(r.root, ['ls-files', '--cached', '--others', '--exclude-standard']);
-      for (const f of listed.stdout.split('\n').map((s) => s.trim()).filter(Boolean)) out.push(`${r.name}/${f}`);
+      for (const f of withoutPlatformPaths(listed.stdout.split('\n').map((s) => s.trim()).filter(Boolean))) out.push(`${r.name}/${f}`);
     }
     return out;
   }

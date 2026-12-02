@@ -2,6 +2,8 @@ import type { AuthorizationSelection } from '../domain/types.js';
 import type { Store } from '../store/db.js';
 import { newId } from '../util/id.js';
 import type { Capability } from './capabilities.js';
+import { ConflictError } from './errors.js';
+import type { PermissionAsk } from '../domain/permission-ask.js';
 
 export type AuthorizationRequestTarget =
   { kind: 'task'; taskId: string; /** One of the task's agents other than the
@@ -22,10 +24,16 @@ export interface AuthorizationRequest {
   capabilities: Capability[];
   missingCapabilities: Capability[];
   audience: string[];
+  /** Whom it was told to. Who may decide is whoever could grant it all
+   * (KarmaxApi.assertMayDecideAuthorization, task #1093). */
   recipients: string[];
   avatarRecipients?: string[];
   reason: string;
+  /** The authority it was asked with: for a task's agent, whoever it acts for. */
   requestedBy: string;
+  /** Who asked (decidingPrincipal): a task's agent as itself. Absent on
+   * requests made before 2026-12-01. */
+  askedBy?: string;
   status: 'pending' | 'granted' | 'denied' | 'withdrawn';
   claim?: { id: string; action: 'approve' | 'deny'; by: string; at: number };
   dismissed?: { by: string; at: number };
@@ -33,6 +41,14 @@ export interface AuthorizationRequest {
   /** Settled without a decision: someone ran the task with authority they chose. */
   withdrawn?: { by: string; at: number; reason: string };
   createdAt: number;
+  /** Whether the reader may approve or deny it now, else whom it waits on in
+   * words (KarmaxApi.authorizationDecisionView); projected, never persisted. */
+  mayApprove?: boolean;
+  mayDeny?: boolean;
+  waitingOn?: string;
+  /** What it grants, in words, and the task whose agent asked as the words
+   * name it, for a link (KarmaxApi.authorizationAskOf); projected, never persisted. */
+  ask?: Pick<PermissionAsk, 'question' | 'detail'> & { asker?: { taskId: string; label: string } };
 }
 
 const key = (organizationId: string) => `authorization:requests:${organizationId}`;
@@ -96,7 +112,7 @@ export class AuthorizationRequests {
       const all = await this.requests();
       const request = all.find((candidate) => candidate.id === id);
       if (!request) throw new Error(`no authorization request ${id}`);
-      if (request.status !== 'pending') throw new Error(`request ${id} is already ${request.status}`);
+      if (request.status !== 'pending') throw new ConflictError(`request ${id} is already ${request.status}`);
       if (request.claim) throw new Error('authorization request decision is already in progress');
       request.claim = { id: newId('claim'), action, by, at: Date.now() };
       await this.save(all);
@@ -110,7 +126,7 @@ export class AuthorizationRequests {
     const all = (await this.requests());
     const request = all.find((candidate) => candidate.id === id);
     if (!request) throw new Error(`no authorization request ${id}`);
-    if (request.status !== 'pending') throw new Error(`request ${id} is already ${request.status}`);
+    if (request.status !== 'pending') throw new ConflictError(`request ${id} is already ${request.status}`);
     if (request.claim && (request.claim.id !== claimId || request.claim.action !== action || request.claim.by !== by))
       throw new Error('authorization request decision is already in progress');
     if (claimId && !request.claim) throw new Error('authorization request decision claim is no longer active');
@@ -135,7 +151,7 @@ export class AuthorizationRequests {
     const all = (await this.requests());
     const request = all.find((candidate) => candidate.id === id);
     if (!request) throw new Error(`no authorization request ${id}`);
-    if (request.status !== 'pending') throw new Error(`request ${id} is already ${request.status}`);
+    if (request.status !== 'pending') throw new ConflictError(`request ${id} is already ${request.status}`);
     if (request.claim) throw new Error('authorization request decision is already in progress');
     request.dismissed ??= { by, at: Date.now() };
     (await this.save(all));

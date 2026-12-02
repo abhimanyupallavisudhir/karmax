@@ -33,6 +33,7 @@
     "model-logins": "tsx src/scripts/model-logins.ts",
     "migrate-objects": "tsx src/scripts/object-store-migrate.ts",
     "reconcile-storage": "tsx src/scripts/reconcile-storage.ts",
+    "storage-retention": "tsx src/scripts/storage-retention.ts",
     "object-store-check": "tsx src/scripts/object-store-check.ts",
     "replay-check": "tsx src/scripts/replay-check.ts",
     "benchmark:latency": "tsx benchmarks/latency.ts",
@@ -48,7 +49,10 @@
     "@composio/client": "0.1.0-alpha.76",
     "@daytona/sdk": "^0.218.0",
     "@e2b/desktop": "^2.3.1",
+    "@modelcontextprotocol/client": "^2.4.0",
     "@modelcontextprotocol/sdk": "^1.32.1",
+    "@modelcontextprotocol/server": "^2.4.0",
+    "@moonshot-ai/kimi-code": "2.8.1",
     "@openai/codex": "0.171.0",
     "@temporalio/activity": "^1.24.0",
     "@temporalio/client": "^1.24.0",
@@ -66,7 +70,7 @@
     "ssh2": "^1.17.0",
     "tldts": "^7.4.15",
     "tsx": "^4.19.2",
-    "ws": "^8.18.0",
+    "ws": "^8.23.1",
     "yaml": "^2.9.0",
     "zod": "^4.6.7"
   },
@@ -85,8 +89,17 @@
     "vitest": "^4.1.11"
   },
   "overrides": {
+    "cross-spawn": "^7.1.2",
+    "ws": "$ws",
     "e2b": {
       "undici8": "npm:undici@8.12.3"
-    }
+    },
+    "ws": "^8.23.1"
+  },
+  "optionalDependencies": {
+    "opencode-darwin-arm64": "1.18.35",
+    "opencode-darwin-x64": "1.18.35",
+    "opencode-linux-arm64": "1.18.35",
+    "opencode-linux-x64": "1.18.35"
   }
 }

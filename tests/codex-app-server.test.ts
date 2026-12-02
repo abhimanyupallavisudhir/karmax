@@ -5,6 +5,7 @@ import path from 'node:path';
 import { CodexAdapter, codexDynamicTools, isRecoverableRemoteCodexCredentialFailure } from '../src/agent/codex.js';
 import { providerFailure } from '../src/agent/limits.js';
 import { SDK_CONTROL_TOOL_NAMES } from '../src/agent/tools.js';
+import { REPLY_ONCE } from '../src/agent/turn-answer.js';
 
 const STUB = `#!/usr/bin/env node
 const fs = require('fs');
@@ -19,7 +20,28 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   else if (msg.method === 'account/rateLimits/read') send({ id: msg.id, result: {
     rateLimits: { primary: { usedPercent: 28, windowDurationMins: 10080, resetsAt: 1999999999 } },
   } });
-  else if (msg.method === 'thread/start') send({ id: msg.id, result: { thread: { id: 'thread-new' } } });
+  else if (msg.method === 'model/list') {
+    // The login's catalog; without one, answer like an app-server too old to have it.
+    if (process.env.STUB_MODELS) send({ id: msg.id, result: { data: JSON.parse(process.env.STUB_MODELS), nextCursor: null } });
+    else send({ id: msg.id, error: { code: -32601, message: 'method not found' } });
+  }
+  else if (msg.method === 'thread/start') send({ id: msg.id, result: { thread: { id: process.env.STUB_REPLAY ? 'thread-main' : 'thread-new' } } });
+  else if (process.env.STUB_REPLAY && (msg.method === 'turn/steer' || msg.method === 'turn/interrupt')) send({ id: msg.id, result: {} });
+  else if (process.env.STUB_REPLAY && msg.method === 'turn/start') {
+    // Codex's own notifications, recorded from the real binary, paced so the
+    // adapter acts on each before the next arrives.
+    send({ id: msg.id, result: { turn: { id: 'turn-main-1' } } });
+    const events = JSON.parse(fs.readFileSync(process.env.STUB_REPLAY, 'utf8')).events;
+    if (process.env.STUB_MODE === 'replay-sub-fails') {
+      // The same run, but the sub-agent's model fails: its terminal error and failed turn.
+      const at = events.findIndex((e) => e.method === 'turn/completed' && e.params.threadId !== 'thread-main');
+      events.splice(at, 1,
+        { method: 'error', params: { threadId: events[at].params.threadId, turnId: events[at].params.turn.id, willRetry: false, error: { message: 'sub-agent model failed' } } },
+        { method: 'turn/completed', params: { ...events[at].params, turn: { ...events[at].params.turn, status: 'failed', error: { message: 'sub-agent model failed' } } } });
+    }
+    const next = (i) => { if (i < events.length) { send(events[i]); setTimeout(() => next(i + 1), 40); } };
+    next(0);
+  }
   else if (msg.method === 'thread/resume') send({ id: msg.id, result: { thread: { id: msg.params.threadId } } });
   else if (msg.method === 'thread/fork') send({ id: msg.id, result: { thread: { id: 'thread-forked' } } });
   else if (msg.id === 5000) {
@@ -40,6 +62,10 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       for (const delta of ['d', 'o', 'ne']) send({ method: 'item/agentMessage/delta', params: { threadId: 'thread-new', turnId: 'turn-1', itemId: 'msg-1', delta } });
     }
     send({ method: 'item/completed', params: { item: { type: 'agentMessage', id: 'msg-1', text: 'done' } } });
+    if (process.env.STUB_MODE === 'subagent') {
+      send({ method: 'item/started', params: { threadId: 'thread-child', turnId: 'turn-c', item: { type: 'commandExecution', id: 'child-cmd', command: 'npm test' } } });
+      send({ method: 'item/completed', params: { threadId: 'thread-child', turnId: 'turn-c', item: { type: 'agentMessage', id: 'child-msg', text: 'sub-agent finished' } } });
+    }
     const mode = process.env.STUB_MODE || 'completed';
     if (mode === 'steer-race') { send({ method: 'turn/started', params: { turn: { id: 'turn-1' } } }); return; }
     if (mode === 'tool') {
@@ -121,6 +147,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     else if (mode === 'unsupported-model') {
       // Production 2026-10-12: Codex logs in colour even to a pipe.
       process.stderr.write('\\x1b[2m2026-10-12T00:00:00Z\\x1b[0m \\x1b[31mERROR\\x1b[0m \\x1b[2mcodex_app_server\\x1b[0m\\x1b[2m:\\x1b[0m Codex could not find bubblewrap on PATH.\\n');
+      process.stderr.write('\\x1b[2m2026-10-12T00:00:01Z\\x1b[0m \\x1b[33mWARN\\x1b[0m \\x1b[2mcodex_core\\x1b[0m\\x1b[2m:\\x1b[0m Model metadata for gpt-6.1-sol not found.\\n');
       send({ method: 'error', params: { error: { message: '{"type":"error","status":400,"error":{"type":"invalid_request_error","message":"The \\'gpt-6.1-sol\\' model is not supported when using Codex with a ChatGPT account."}}' }, willRetry: false } });
     }
     else if (mode === 'failed') send({ method: 'turn/completed', params: { turn: { id: 'turn-1', status: 'failed', error: { message: 'model execution failed' } } } });
@@ -137,12 +164,14 @@ describe('CodexAdapter app-server security policy', () => {
     delete process.env.KARMAX_CODEX_USE_EXEC;
     delete process.env.STUB_REQUESTS_OUT;
     delete process.env.STUB_MODE;
+    delete process.env.STUB_MODELS;
     if (dir) fs.rmSync(dir, { recursive: true, force: true });
     dir = undefined;
   });
 
   let lastResult: any;
   let auth: Record<string, unknown> | undefined;
+  let profileModel: string | undefined = 'gpt-5.5';
   async function run(session?: string, mode?: string, fork = false, ctx: any = {}, secretEnv?: Record<string, string>): Promise<any[]> {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-codex-app-server-'));
     const stub = path.join(dir, 'codex-stub.cjs');
@@ -164,7 +193,7 @@ describe('CodexAdapter app-server security policy', () => {
 
     lastResult = await new CodexAdapter().runTurn(
       {
-        profile: { id: 'p', name: 'codex', provider: 'codex', model: 'gpt-5.5', role: 'merge', capabilities: [] },
+        profile: { id: 'p', name: 'codex', provider: 'codex', ...(profileModel ? { model: profileModel } : {}), role: 'merge', capabilities: [] },
         world: { handle: { id: 'w', root: dir, branch: 'task', base: 'main' } },
         messages: [{ id: 'm', role: 'user', text: 'prepare the branch', ts: 0 }],
         systemPrompt: 'Prepare the branch for merge.',
@@ -190,7 +219,68 @@ describe('CodexAdapter app-server security policy', () => {
     expect(records.find(r => r.method === method).params.config['shell_environment_policy.set']).toEqual(secretEnv);
   });
 
+  // A sub-agent's thread reports its turns on the main agent's connection
+  // (#1103): recorded from Codex 0.171.0 by scripts/record-codex-subagent-events.mjs.
+  const SUBAGENT_EVENTS = path.join(import.meta.dirname, 'fixtures', 'codex-subagent-events.json');
+  const replay = (mode = 'replay', ctx: any = {}) => {
+    process.env.STUB_REPLAY = SUBAGENT_EVENTS;
+    return run(undefined, mode, false, ctx).finally(() => { delete process.env.STUB_REPLAY; });
+  };
+
+  it("Codex reports a sub-agent's turns on the main connection, under the sub-agent's thread (recorded)", () => {
+    // What the adapter's scoping relies on. If a Codex upgrade changes it, re-record
+    // and revisit the turn lifecycle in runAppServer.
+    const { events, mainThread, codexVersion } = JSON.parse(fs.readFileSync(SUBAGENT_EVENTS, 'utf8'));
+    const pinned = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '..', 'package.json'), 'utf8')).dependencies['@openai/codex'];
+    // Upgrading Codex? node scripts/record-codex-subagent-events.mjs tests/fixtures/codex-subagent-events.json
+    expect(codexVersion).toBe(pinned);
+    const lifecycle = events.filter((e: any) => e.method === 'turn/started' || e.method === 'turn/completed')
+      .map((e: any) => [e.method, e.params.threadId, e.params.turn.id, e.params.turn.rootTurnId]);
+    expect(lifecycle).toEqual([
+      ['turn/started', mainThread, 'turn-main-1', 'turn-main-1'],
+      ['turn/started', 'thread-sub-1', 'turn-sub-1', 'turn-main-1'],
+      ['turn/completed', 'thread-sub-1', 'turn-sub-1', 'turn-main-1'],
+      ['turn/completed', mainThread, 'turn-main-1', 'turn-main-1'],
+    ]);
+    const subDone = events.findIndex((e: any) => e.method === 'turn/completed' && e.params.threadId !== mainThread);
+    const mainAnswer = events.findIndex((e: any) => e.method === 'item/completed' && e.params.item.text === 'parent done');
+    expect(subDone).toBeLessThan(mainAnswer);
+  });
+
+  it("waits for the main agent's turn to end, not a sub-agent's, and counts both agents' tokens", async () => {
+    const activities: any[] = [];
+    await replay('replay', { emitActivity: (activity: any) => { activities.push(activity); } });
+    expect(lastResult.output).toBe('parent done');
+    // Main: 100+10, then 300+30 twice; sub-agent: 200+20.
+    expect(lastResult.usage).toMatchObject({ inputTokens: 900, outputTokens: 90 });
+    expect(activities.filter((a) => a.bySubagent).map((a) => a.id)).toContain('m-c1');
+  });
+
+  it("stops the main agent's turn, not the sub-agent's", async () => {
+    const controller = new AbortController();
+    const records = await replay('replay', { signal: controller.signal, emitActivity: (activity: any) => {
+      if (activity.bySubagent && activity.id === 'm-c1') controller.abort();
+    } }).catch(() => fs.readFileSync(path.join(dir!, 'requests.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line)));
+    expect(records.filter((r) => r.method === 'turn/interrupt').map((r) => r.params))
+      .toEqual([{ threadId: 'thread-main', turnId: 'turn-main-1' }]);
+  });
+
+  it("a sub-agent's failed turn does not fail the main agent's", async () => {
+    const activities: any[] = [];
+    await replay('replay-sub-fails', { emitActivity: (activity: any) => { activities.push(activity); } });
+    expect(lastResult.output).toBe('parent done');
+    expect(activities.find((a) => a.bySubagent && a.kind === 'error')?.detail).toMatch(/sub-agent model failed/);
+  });
+
   // Model gateways (wiki features/model-gateways): Codex itself, with a model provider for the gateway.
+  it("keeps a sub-agent thread's work and words out of the agent's answer (#1099)", async () => {
+    const activities: any[] = [];
+    await run(undefined, 'subagent', false, { emitActivity: (activity: any) => { activities.push(activity); } });
+    expect(lastResult.output).toBe('done');
+    expect(activities.filter((a) => a.bySubagent).map((a) => a.id)).toEqual(['child-cmd', 'child-msg']);
+    expect(activities.find((a) => a.id === 'msg-1')).not.toHaveProperty('bySubagent');
+  });
+
   it('runs Codex through a model gateway as a Responses provider, its key in the environment only', async () => {
     auth = { gateway: { baseUrl: 'https://openrouter.example/api/v1', apiKey: 'sk-or-org', model: 'openai/gpt-6.1-sol' } };
     try {
@@ -204,6 +294,54 @@ describe('CodexAdapter app-server security policy', () => {
         'model_providers.tavya.env_key="TAVYA_MODEL_KEY"', 'model_providers.tavya.wire_api="responses"']));
       expect(records.find((r) => r.method === 'thread/start')?.params).toMatchObject({ model: 'openai/gpt-6.1-sol' });
     } finally { auth = undefined; }
+  });
+
+  // OpenAI refuses a ChatGPT login any model its catalog does not list: tavya's
+  // old Codex default gpt-5.5 stopped task #1123 on 2026-11-30 (tavya-error
+  // 3cf7e3b3d723746a), and a model someone chose can be retired the same way.
+  describe("runs on a model the login lists", () => {
+    const LOGIN_MODELS = [
+      { id: 'gpt-6.2-sol', model: 'gpt-6.2-sol', isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: 'high' }] },
+      { id: 'gpt-6.1-sol', model: 'gpt-6.1-sol', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] },
+    ];
+    const modelOf = (records: any[], method: string) => records.find((r) => r.method === method)?.params?.model;
+    afterEach(() => { profileModel = 'gpt-5.5'; });
+
+    it("runs a model the login no longer lists on the nearest one it lists, and says so", async () => {
+      process.env.STUB_MODELS = JSON.stringify(LOGIN_MODELS);
+      const activities: any[] = [];
+      const records = await run(undefined, undefined, false, { emitActivity: (activity: any) => { activities.push(activity); } });
+      expect(records.find((r) => r.method === 'model/list')?.params).toMatchObject({ includeHidden: true });
+      expect(modelOf(records, 'thread/start')).toBe('gpt-6.2-sol');
+      expect(modelOf(records, 'turn/start')).toBe('gpt-6.2-sol');
+      expect(activities.find((a) => a.id === 'model-replaced')?.title).toBe("Ran on gpt-6.2-sol: gpt-5.5 isn't offered for this login");
+    });
+
+    it('keeps a model the login lists', async () => {
+      process.env.STUB_MODELS = JSON.stringify(LOGIN_MODELS);
+      profileModel = 'gpt-6.1-sol';
+      const activities: any[] = [];
+      const records = await run(undefined, undefined, false, { emitActivity: (activity: any) => { activities.push(activity); } });
+      expect(modelOf(records, 'thread/start')).toBe('gpt-6.1-sol');
+      expect(modelOf(records, 'turn/start')).toBe('gpt-6.1-sol');
+      expect(activities.some((a) => a.id === 'model-replaced')).toBe(false);
+    });
+
+    it("names the login's default for a profile without a model, so a resumed thread leaves its old one", async () => {
+      process.env.STUB_MODELS = JSON.stringify(LOGIN_MODELS);
+      profileModel = undefined;
+      const activities: any[] = [];
+      const records = await run('11111111-1111-4111-8111-111111111111', undefined, false, { emitActivity: (activity: any) => { activities.push(activity); } });
+      expect(modelOf(records, 'thread/resume')).toBe('gpt-6.2-sol');
+      expect(modelOf(records, 'turn/start')).toBe('gpt-6.2-sol');
+      expect(activities.some((a) => a.id === 'model-replaced')).toBe(false);
+    });
+
+    it("keeps the asked model when the login's list can't be read", async () => {
+      const records = await run();
+      expect(modelOf(records, 'thread/start')).toBe('gpt-5.5');
+      expect(modelOf(records, 'turn/start')).toBe('gpt-5.5');
+    });
   });
 
   it('reports provider token usage for the requests this turn made', async () => {
@@ -275,7 +413,7 @@ describe('CodexAdapter app-server security policy', () => {
     // …and the app-server got a successful tool result back.
     expect(requests.find((r) => r.id === 5000)?.result).toMatchObject({
       success: true,
-      contentItems: [{ type: 'inputText', text: 'confirm decision recorded: confirm' }],
+      contentItems: [{ type: 'inputText', text: `confirm decision recorded: confirm. ${REPLY_ONCE}` }],
     });
   });
 
@@ -331,7 +469,9 @@ describe('CodexAdapter app-server security policy', () => {
   it('reports a provider refusal as readable text, without terminal colour codes', async () => {
     const failure = await run(undefined, 'unsupported-model').then(() => undefined, (error: Error) => error);
     expect(failure?.message).toContain("The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account.");
-    expect(failure?.message).toContain('ERROR codex_app_server: Codex could not find bubblewrap on PATH.');
+    // Codex's bubblewrap warning is harmless and not part of the failure.
+    expect(failure?.message).not.toContain('bubblewrap');
+    expect(failure?.message).toContain('WARN codex_core: Model metadata for gpt-6.1-sol not found.');
     expect(failure?.message).not.toMatch(/\x1b/);
   });
 

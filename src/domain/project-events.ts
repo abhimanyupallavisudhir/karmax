@@ -149,7 +149,10 @@ export interface KeyedRun {
 /** Thrown by a start that must never happen for this event (the person a
  *  chat-started run would act as may no longer start tasks): the dispatcher
  *  skips the event for that task instead of retrying it. */
-export class EventRunRefused extends Error {}
+export class EventRunRefused extends Error {
+  /** Answered as a conflict (gateway error-status.ts) when a person starts it by hand. */
+  readonly status = 409;
+}
 
 export const MAX_EVENT_PAYLOAD_BYTES = 64 * 1024;
 export const MAX_EVENT_HOPS = 8;

@@ -1,8 +1,9 @@
 // Avatars in the full console shell (wiki features/avatars), with trusted
 // Chromium input:
 // - the task form's Avatar row, at its bottom: ticking it reveals Callable by
-//   (the project by default), "Forks can be Avatars" and "Save as Avatar
-//   without running";
+//   (the project by default), "Forks can be Avatars", and makes "Save as
+//   Avatār" the primary button and ⌘/Ctrl+Enter (Run task stays, plain;
+//   Save draft, the same save, goes);
 // - saving says what an Avatar risks first, once "Don't show this again" is
 //   ticked never again, and auto-save never makes one;
 // - a task saved as an Avatar rests in the list as ✦ Avatar with a Fork button.
@@ -57,6 +58,24 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     assert.equal(await page.locator('.tf-avatar-options').isVisible(), true);
     assert.equal(await page.locator('.tf-avatar-callers').inputValue(), '@project');
     assert.equal(await page.locator('#tf-save-avatar').isVisible(), true);
+    // Saved, not run: Save as Avatār is the primary button with the keyboard hint; Run task stays, plain.
+    const primaryOf = async (selector) => /\bprimary\b/.test(await page.locator(selector).getAttribute('class'));
+    assert.equal((await page.locator('#tf-save-avatar').innerText()).split('\n')[0].trim(), 'Save as Avatār');
+    assert.equal(await primaryOf('#tf-save-avatar'), true);
+    assert.equal(await page.locator('#tf-save-avatar .kbd').isVisible(), true);
+    assert.equal(await page.locator('#tf-queue').isVisible(), true, 'Run task stays available');
+    assert.equal(await primaryOf('#tf-queue'), false);
+    assert.equal(await page.locator('#tf-queue .kbd').isHidden(), true);
+    assert.equal(await page.locator('#tf-draft').isHidden(), true, 'Save draft is the same save');
+    assert.equal(await page.locator('.tf-foot button.primary:visible').count(), 1);
+    if (shots) { await page.waitForTimeout(400); await page.locator('.tf-foot').screenshot({ path: `${shots}/avatar-form-foot.png` }); }
+    // Unticked, the task runs again by default.
+    await avatar.uncheck();
+    assert.equal(await primaryOf('#tf-queue'), true);
+    assert.equal(await page.locator('#tf-queue .kbd').isVisible(), true);
+    assert.equal(await page.locator('#tf-save-avatar').isHidden(), true);
+    assert.equal(await page.locator('#tf-draft').isVisible(), true);
+    await avatar.check();
     await page.locator('#tf-avatar-forks').check();
     // Forked as: every role until some are unticked; the last one cannot be.
     const role = (value) => page.locator(`.tf-avatar-roles input[value="${value}"]`);
@@ -71,8 +90,9 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     await page.locator('.tf-avatar').scrollIntoViewIfNeeded();
     if (shots) await page.locator('.tf-avatar').screenshot({ path: `${shots}/avatar-form-row.png` });
 
-    // ── saving it says what it risks; Cancel keeps it unsaved ──
-    await page.locator('#tf-save-avatar').click();
+    // ── ⌘/Ctrl+Enter saves it (never runs it), saying first what it risks; Cancel keeps it unsaved ──
+    await page.locator('#tf-page textarea[data-field="prompt"]').focus();
+    await page.keyboard.press('ControlOrMeta+Enter');
     const notice = page.locator('.avatar-notice');
     await notice.waitFor();
     assert.match(await notice.innerText(), /Avatārs automatically grant their authorizations to their future forks\./);
@@ -84,7 +104,7 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     assert.equal(await page.locator('#tf-page').count(), 1, 'cancelling stays in the form');
 
     // ── acknowledged (and never again), it saves as an Avatar without running ──
-    await page.locator('#tf-save-avatar').click();
+    await page.keyboard.press('ControlOrMeta+Enter');
     await notice.waitFor();
     await notice.getByLabel('Don’t show this again').check();
     await notice.getByRole('button', { name: 'Make it an Avatār' }).click();

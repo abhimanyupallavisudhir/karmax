@@ -1,5 +1,6 @@
 import { BRAND } from './brand.js';
 import type { EventTrigger, TaskTrigger } from './triggers.js';
+import { ALL_DUTIES, JUDGE_AVATAR, JUDGE_TEMPLATE_ID, JUDGE_TITLE, judgeAvatarPrompt } from './judge.js';
 
 /**
  * The task store (wiki features/events-and-automations): ready-made tasks.
@@ -17,8 +18,11 @@ export interface StoreTask {
   task: { title: string; prompt: string; workflow?: string; params: Record<string, unknown>;
     /** The prompt on hosted installations, where some steps do not apply. */
     hostedPrompt?: string;
-    /** The authorization level its agent needs in the project (default: the project's). */
-    authorization?: { level: string } };
+    /** The authorization its agent needs (default: the project's): a level in
+     * the project, or across the organization (`scope: 'organization'`). */
+    authorization?: { level: string; scope?: 'organization' };
+    /** Vault credentials it is granted (`use-credential:*`: every one). */
+    credentialGrants?: string[] };
   /** What the project must have for it to do anything (default: what its triggers listen to). */
   needs?: StoreNeed[];
   /** A repeatable one's first run starts when it is installed, not at its first trigger. */
@@ -50,7 +54,7 @@ export const RECOVERY_TITLE = 'Repair GitHub workflow {{workflow}}';
 
 export const RECOVERY_PROMPT = [
   'A post-merge GitHub workflow on the default branch failed, or GitHub never created its run. The event below names the repository, workflow, exact revision (`headSha`) and run (`url`).',
-  '`source: deployment_monitor` with `conclusion: missing` means no run was created; its `evidence` records what was checked. `attempt` above 1 means the run failed again after a rerun, so the failure reproduces. `originatingTaskId` names the merged task whose change it followed.',
+  '`source: deployment_monitor` with `conclusion: missing` means no run was created; its `evidence` records what was checked. `attempt` above 1 means the run failed again after a rerun, so the failure reproduces. `originatingTaskId` names the merged task whose change it followed. `source: landing` means pull requests wait for this fix: its `evidence` says what they share, and when the default branch\'s own run passed, `headSha` and `url` are one of those pull requests\' runs.',
   '',
   'Inspect the complete GitHub evidence and classify it before changing code. For a missing run, check workflow schema/registration and triggers first; the evidence distinguishes direct API absence from webhook delay and records file/API permission failures. If a run exists, distinguish queued/waiting environment approval from a terminal failure. If it is a transient GitHub runner failure, rerun the exact revision once and verify it. If it is billing, permissions, protected-environment approval, secrets, or repository configuration, report the precise human action required and do not manufacture a code change. If it is a deterministic deployment or code defect, repair it through the normal reviewed pull-request workflow and verify recovery. The already-merged originating task is immutable and must remain complete.',
 ].join('\n');
@@ -217,6 +221,18 @@ export const STORE_TASKS: readonly StoreTask[] = [
       params: { repeatable: true, confirm: AGENT_REVIEW, triggers: [{ kind: 'event', type: 'chat.mention', recurring: true }] },
     },
   },
+  {
+    // The project's Avatār (src/domain/judge.ts): saved, never run, it decides
+    // for the project. In the organization's CEO project it is the
+    // organization's: Super-administrator, organization scope (the API picks
+    // the level from the project; installing with `scope: 'organization'` puts
+    // it in the CEO project from any of the organization's projects).
+    id: JUDGE_TEMPLATE_ID,
+    name: JUDGE_TITLE,
+    summary: 'An Avatār with the full authority of a project, or of the whole organization, approves agents’ requests, answers their questions and reviews their work, so nobody waits for a person.',
+    task: { title: JUDGE_TITLE, prompt: judgeAvatarPrompt('project'), authorization: { level: 'maintainer' }, credentialGrants: ['use-credential:*'],
+      params: { avatar: JUDGE_AVATAR, judge: ALL_DUTIES } },
+  },
 ];
 
 /** Whether choosing it installs a series rather than running a task. */
@@ -224,12 +240,20 @@ export function storeTaskRepeatable(template: Pick<StoreTask, 'task'>): boolean 
   return template.task.params.repeatable === true;
 }
 
+/** Whether choosing it saves an Avatār (never run) rather than a task that runs. */
+export function storeTaskIsAvatar(template: Pick<StoreTask, 'task'>): boolean {
+  return !!template.task.params.avatar;
+}
+
 /** Whether a task is one the project took from store task `template`: a
- *  repeatable one's armed series, an ordinary one's runs. A draft is not taken
- *  yet, and a series' runs belong to their series. */
+ *  repeatable one's armed series, an ordinary one's runs, an Avatār (saved
+ *  without running, so a draft). Another draft is not taken yet, and a series'
+ *  runs belong to their series. */
 export function takenFromStore(task: { params?: Record<string, unknown> }, template: Pick<StoreTask, 'id' | 'task'>): boolean {
   const params = task.params ?? {};
-  if (params.template !== template.id || params.runOf || params.draft) return false;
+  if (params.template !== template.id || params.runOf) return false;
+  if (storeTaskIsAvatar(template)) return !!params.avatar;
+  if (params.draft) return false;
   return !storeTaskRepeatable(template) || params.repeatable === true;
 }
 

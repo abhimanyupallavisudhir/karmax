@@ -805,6 +805,83 @@ describe('GitHub-authoritative merge activity', () => {
       });
   });
 
+  // #1112: consent is not authorship. The pull request lands as the person
+  // whose work it is, with the account the task pushed and opened it with.
+  describe('the account a pull request lands with', () => {
+    async function land(options: { stamped: 'task' | 'parent'; creatorCanMerge?: boolean }) {
+      const puts: Array<{ auth: string; body: any }> = [];
+      const approvals: Array<{ auth: string; body: any }> = [];
+      const fetcher = (async (input: string | URL | Request, init: RequestInit = {}) => {
+        const url = new URL(String(input));
+        const method = init.method ?? 'GET';
+        if (method === 'GET') return Response.json({
+          number: 7, node_id: 'PR_node', html_url: 'https://github.test/acme/widgets/pull/7', state: 'open',
+          merged: false, head: { ref: 'tavya/task_merge', sha: 'reviewed-head' }, base: { ref: 'main' },
+        });
+        if (method === 'PUT' && url.pathname.endsWith('/merge')) {
+          puts.push({ auth: new Headers(init.headers).get('authorization') ?? '', body: JSON.parse(String(init.body)) });
+          return Response.json({ merged: true, sha: 'merge-sha', message: 'merged' });
+        }
+        if (method === 'POST' && url.pathname.endsWith('/reviews')) {
+          approvals.push({ auth: new Headers(init.headers).get('authorization') ?? '', body: JSON.parse(String(init.body)) });
+          return Response.json({ id: 1 });
+        }
+        return Response.json({ message: 'not found' }, { status: 404 });
+      }) as typeof fetch;
+      // The owner's Active account is another of theirs: what a coordinator was
+      // pinned to (#1070) or what they switched to after the task started.
+      const app = {
+        activeUserAccountId: async (userId: string) => `${userId}-active`,
+        repositoryPermission: async (userId: string, _slug: string, accountId?: string) => {
+          const canMerge = userId === 'owner' ? (options.creatorCanMerge ?? true) && accountId === '111' : true;
+          return { slug: SLUG, permission: canMerge ? 'write' : 'read', canMerge };
+        },
+        userAccessToken: async (userId: string, opts: { accountId?: string } = {}) =>
+          `${userId}:${opts.accountId ?? (await app.activeUserAccountId(userId))}`,
+      };
+      const core = await coreFor({ options: { apiBase: 'https://api.github.test', fetch: fetcher } }, app);
+      (await core.store.claimPersonalOrganization('owner'));
+      const project = (await core.store.createProject('Merge as the task'));
+      (await core.store.setOrganizationMembership(project.organizationId!, 'reviewer', 'member'));
+      const parent = options.stamped === 'parent'
+        ? (await core.store.createTask({ projectId: project.id, title: 'Parent', workflow: 'software-dev',
+          workflowVersion: '1.12.0', params: { prompt: 'x', _githubAccountId: '111' }, createdBy: { kind: 'user', userId: 'owner' } }))
+        : undefined;
+      const task = (await core.store.createTask({ projectId: project.id, title: 'Merge me', workflow: 'software-dev',
+        workflowVersion: '1.12.0', params: { prompt: 'x', ...(options.stamped === 'task' ? { _githubAccountId: '111' } : {}) },
+        ...(parent ? { parentTaskId: parent.id } : {}), createdBy: { kind: 'user', userId: 'owner' } }));
+      // A reviewer who can merge confirmed it (as the CEO did #1099).
+      (await core.store.appendEvent({ taskId: task.id, type: 'task.confirmation-voted', ts: 1,
+        payload: { userId: 'reviewer', satisfied: true, githubMergeAuthorized: true,
+          githubPrHeads: [{ slug: SLUG, number: 7, headSha: 'reviewed-head' }] } }));
+      const result = await core.mergeGithubPrs({ id: task.id, kind: 'worktree', branch: 'tavya/task_merge',
+        base: 'main', repo: tmp, root: tmp } as any, [{ repo: 'widgets', slug: SLUG, number: 7,
+        url: 'https://github.test/acme/widgets/pull/7', state: 'open', headSha: 'reviewed-head' }]);
+      return { result, puts, approvals };
+    }
+
+    it('is the task\'s own, never the confirmer\'s, when the task\'s account can merge', async () => {
+      const { result, puts, approvals } = await land({ stamped: 'task' });
+      expect(result).toMatchObject({ status: 'merged', actorUserId: 'owner' });
+      expect(puts).toEqual([{ auth: 'Bearer owner:111', body: expect.objectContaining({ sha: 'reviewed-head' }) }]);
+      // The Review is still mirrored on GitHub as the reviewer who gave it.
+      expect(approvals).toEqual([{ auth: 'Bearer reviewer:reviewer-active',
+        body: expect.objectContaining({ commit_id: 'reviewed-head', event: 'APPROVE' }) }]);
+    });
+
+    it('is the one its pull request was opened with when the task inherits it, not the person\'s Active one', async () => {
+      const { result, puts } = await land({ stamped: 'parent' });
+      expect(result).toMatchObject({ status: 'merged', actorUserId: 'owner' });
+      expect(puts.map((put) => put.auth)).toEqual(['Bearer owner:111']);
+    });
+
+    it('falls to a confirmer only when GitHub refuses the task\'s account the merge', async () => {
+      const { result, puts } = await land({ stamped: 'task', creatorCanMerge: false });
+      expect(result).toMatchObject({ status: 'merged', actorUserId: 'reviewer' });
+      expect(puts.map((put) => put.auth)).toEqual(['Bearer reviewer:reviewer-active']);
+    });
+  });
+
   describe('a person without GitHub whom tavya lets land the work', () => {
     async function landing(options: { linked?: boolean; level?: 'developer' | 'viewer' } = {}) {
       const requests: Array<{ auth: string | null; method: string; path: string; body: any }> = [];
@@ -912,7 +989,8 @@ describe('GitHub-authoritative merge activity', () => {
       base: 'main', repo: tmp, root: tmp } as any, [{ repo: 'widgets', slug: SLUG, number: 17,
       nodeId: 'PR_conflict', url: 'https://github.test/acme/widgets/pull/17', state: 'open',
       headSha: 'reviewed-head' }])).resolves.toMatchObject({
-        status: 'needs-revision', actorUserId: 'reviewer',
+        // The task's person lands it; the reviewer only consented (#1112).
+        status: 'needs-revision', actorUserId: 'owner',
         detail: expect.stringMatching(/conflicts with its target/i),
       });
     expect(methods).not.toContain('PUT');
@@ -1088,7 +1166,7 @@ describe('GitHub-authoritative merge activity', () => {
       detail: expect.stringMatching(/bounded exact-head reconciliation/is) });
     expect(first).not.toHaveProperty('releaseAdmission');
     expect(repeated).toMatchObject({ status: 'waiting',
-      detail: 'Waiting for CI' });
+      detail: expect.stringMatching(/^GitHub cancelled the job\. Not this change.*Rerunning the failed jobs/s) });
     expect(repeated).not.toHaveProperty('releaseAdmission');
     expect((await core.store.eventsSince(task.id, 0))
       .filter((event) => event.type === 'github.ci.terminal-observed')).toHaveLength(1);
@@ -1127,7 +1205,7 @@ describe('GitHub-authoritative merge activity', () => {
     (await core.store.close());
     core = await coreFor({ options: { apiBase: 'https://api.github.test', fetch: fetcher } }, app, dbPath);
     await expect(core.mergeGithubPrs(handle, refs, { mode: 'preflight', authority: 'auto' })).resolves.toMatchObject({
-      status: 'waiting', detail: 'Waiting for CI',
+      status: 'waiting', detail: expect.stringMatching(/Rerunning the failed jobs/),
     });
     expect(reruns).toBe(2);
     await core.mergeGithubPrs(handle, refs, { mode: 'preflight', authority: 'auto' });
@@ -1245,8 +1323,8 @@ describe('GitHub-authoritative merge activity', () => {
     const refs: TaskPullRequest[] = [{ repo: 'widgets', slug: SLUG, number: 114, nodeId: 'PR_locked',
       url: 'https://github.test/acme/widgets/pull/114', state: 'open', headSha: 'pr-head' }];
     const land = () => core.mergeGithubPrs(handle, refs, { mode: 'preflight', authority: 'auto' });
-    const held = { status: 'needs-human', waitReason: 'GitHub Actions failure needs inspection',
-      detail: expect.stringMatching(/account is locked due to a billing issue.*Confirm reruns the failed jobs/s) };
+    const held = { status: 'needs-human', waitReason: 'GitHub Actions failure needs inspection', ci: expect.any(Object),
+      detail: expect.stringMatching(/account is locked due to a billing issue.*Retry CI reruns the failed jobs/s) };
 
     // The Confirm that started landing came before the hold: it cannot have resolved it.
     await expect(land()).resolves.toMatchObject(held);
@@ -1276,6 +1354,214 @@ describe('GitHub-authoritative merge activity', () => {
       detail: expect.stringMatching(/GitHub rejected the automatic rerun.*account locked/s) });
     expect(reruns).toEqual([1, 2]);
     (await core.store.close());
+  });
+
+  // Task #1140 (2026-12-01): an approved fix failed CI five times, none of
+  // them its own doing — an audit advisory every branch failed, a test master
+  // itself failed, a flake, two apt outages — and each woke its agent as a
+  // repair until all five were spent and it parked on the owner. Replayed
+  // here, only the control (a failure in the change's own test) reaches Do.
+  it('replays #1140: infrastructure reruns, shared failures wait, only the change\'s own failure is a repair', async () => {
+    const { REPLAY_1140, OWN_FAILURE, PR_FILES } = await import('./fixtures/ci-1140.js');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      let step = REPLAY_1140[0]!;
+      let attempt = 1;
+      let failedAt = step.failed.run.updatedAt;
+      let green = false;
+      /** What the next rerun of the failed jobs does. */
+      let rerunOutcome: 'fail' | 'pass' = 'fail';
+      const reruns: Array<{ ci: number; attempt: number }> = [];
+      const ourRun = () => ({ ...step.failed.run, attempt, updatedAt: failedAt, conclusion: green ? 'success' : 'failure' });
+      const fetcher = (async (input: string | URL | Request, init: RequestInit = {}) => {
+        const url = new URL(String(input));
+        const body = init.body ? JSON.parse(String(init.body)) : {};
+        const headSha = step.failed.run.headSha;
+        if ((init.method ?? 'GET') === 'GET' && url.pathname.endsWith('/pulls/1034')) return Response.json({
+          number: 1034, node_id: 'PR_1140', html_url: 'https://github.test/acme/widgets/pull/1034', state: 'open',
+          merged: false, head: { ref: 'tavya/task_mx4n3cww86dd32a2fc', sha: headSha }, base: { ref: 'master' },
+        });
+        if (url.pathname.includes('/compare/')) {
+          const [base] = decodeURIComponent(url.pathname.split('/compare/')[1]!).split('...');
+          // The head against master: nothing new on master. The PR's own diff: its files.
+          return Response.json(base === headSha ? { ahead_by: 0, behind_by: 0, files: [] }
+            : { ahead_by: 1, behind_by: 0, files: PR_FILES.map((filename) => ({ filename })) });
+        }
+        if (url.pathname === '/graphql' && String(body.query).includes('PullRequestReadiness'))
+          return Response.json({ data: { repository: { pullRequest: {
+            id: 'PR_1140', url: 'https://github.test/acme/widgets/pull/1034', state: 'OPEN', isDraft: false,
+            merged: false, headRefOid: headSha, baseRefOid: 'master-base', viewerCanEnableAutoMerge: false,
+            viewerCanMergeAsAdmin: false, mergeable: 'MERGEABLE', mergeStateStatus: green ? 'CLEAN' : 'UNSTABLE',
+            statusCheckRollup: { state: green ? 'SUCCESS' : 'FAILURE', contexts: { nodes: green ? [] : [{
+              __typename: 'CheckRun', databaseId: 701, name: 'typecheck + tests', status: 'COMPLETED', conclusion: 'FAILURE',
+              detailsUrl: `https://github.com/${SLUG}/actions/runs/${step.failed.run.id}/job/701`,
+            }] } },
+          } } } });
+        if ((init.method ?? 'GET') === 'GET' && /\/check-runs\/\d+$/.test(url.pathname))
+          return Response.json({ output: { title: '', summary: '' } });
+        return Response.json({ message: `unexpected ${init.method ?? 'GET'} ${url.pathname}` }, { status: 500 });
+      }) as typeof fetch;
+      const actions = {
+        inspectFailure: async (_slug: string, id: number) => {
+          if (id === step.failed.run.id) return { ...step.failed.inspection, run: ourRun() };
+          const other = [step.target, ...step.elsewhere].find((fixture) => fixture.run.id === id);
+          if (!other) throw new GithubActionsApiError(404, `no run ${id}`);
+          return other.inspection;
+        },
+        listRuns: async (_slug: string, options: { branch?: string; event?: string } = {}) => {
+          const runs = options.branch === 'master' ? [step.target.run] : [ourRun(), ...step.elsewhere.map((other) => other.run)];
+          return { total: runs.length, page: 1, perPage: 100, runs };
+        },
+        rerun: async () => {
+          reruns.push({ ci: step.ci, attempt });
+          attempt++;
+          // GitHub finishes the failed jobs again a quarter of an hour later.
+          failedAt = new Date(Date.now() + 15 * 60_000).toISOString();
+          if (rerunOutcome === 'pass') green = true;
+          return { accepted: true as const, action: 'rerun-failed' as const };
+        },
+      };
+      const app = {
+        activeUserAccountId: () => 'owner-account',
+        repositoryPermission: async () => ({ slug: SLUG, permission: 'write', canMerge: true }),
+        userAccessToken: async () => 'owner-token',
+        installationToken: async () => 'installation-token',
+        actions: () => actions,
+      };
+      vi.setSystemTime(new Date('2026-12-01T10:06:00Z'));
+      const core = await coreFor({ options: { apiBase: 'https://api.github.test', fetch: fetcher } }, app);
+      (await core.store.claimPersonalOrganization('owner'));
+      const project = (await core.store.createProject('Replay 1140', { landingAuthority: 'auto' }));
+      const connection = (await core.store.upsertGitConnection({ organizationId: project.organizationId!, provider: 'github',
+        installationId: 'replay', accountLogin: 'acme', accountType: 'Organization' }));
+      const repository = (await core.store.upsertRepository({ organizationId: project.organizationId!, provider: 'github',
+        providerId: 'replay-repo', owner: 'acme', name: 'widgets', sshUrl: REMOTE, defaultBranch: 'master',
+        private: true, gitConnectionId: connection.id }));
+      (await core.store.attachProjectRepository({ projectId: project.id, repositoryId: repository.id }));
+      const task = (await core.store.createTask({ projectId: project.id, title: 'Stream Claude histories over 512 MiB',
+        workflow: 'software-dev', workflowVersion: '1.29.0', params: { prompt: 'x', _githubAccountId: 'owner-account' },
+        createdBy: { kind: 'user', userId: 'owner' } }));
+      const confirm = async () => (await core.store.appendEvent({ taskId: task.id, type: 'task.confirmation-voted',
+        ts: Date.now(), payload: { userId: 'owner', satisfied: true, githubMergeAuthorized: true,
+          githubMergeIntentAuthorized: true, githubPrHeads: [{ slug: SLUG, number: 1034, headSha: step.failed.run.headSha }] } }));
+      const handle = { id: task.id, kind: 'worktree', branch: 'tavya/task_mx4n3cww86dd32a2fc', base: 'master', repo: tmp, root: tmp } as any;
+      const land = () => core.mergeGithubPrs(handle, [{ repo: 'widgets', slug: SLUG, number: 1034, nodeId: 'PR_1140',
+        url: 'https://github.test/acme/widgets/pull/1034', state: 'open', headSha: step.failed.run.headSha }],
+        { mode: 'preflight', authority: 'auto' });
+      const at = (time: string) => vi.setSystemTime(new Date(`2026-12-01T${time}:00Z`));
+      const begin = async (ci: number, time: string, outcome: 'fail' | 'pass') => {
+        step = [...REPLAY_1140, OWN_FAILURE].find((candidate) => candidate.ci === ci)!;
+        attempt = 1; failedAt = step.failed.run.updatedAt; green = false; rerunOutcome = outcome;
+        at(time);
+        (await confirm());
+      };
+      const events = async (type: string) => (await core.store.eventsSince(task.id, 0)).filter((event) => event.type === type);
+
+      // 1. CI #3392 — the audit failed on every branch: rerun once, then wait for master's fix.
+      await begin(3392, '10:06', 'fail');
+      await expect(land()).resolves.toMatchObject({ status: 'waiting', detail: expect.stringMatching(
+        /^The dependency audit failed \(a new security advisory\)\. Not this change: 2 other branches fail the same way\. Rerunning the failed jobs once first\./) });
+      expect(reruns).toEqual([{ ci: 3392, attempt: 1 }]);
+      at('10:25');
+      const waiting = await land();
+      expect(waiting).toMatchObject({ status: 'waiting', releaseAdmission: true, detail: expect.stringMatching(
+        /fails on tavya\/task_mx4m1aaaaa, tavya\/task_mx4m2bbbbb too\. Waiting for "master": a task to fix it is starting.*Nothing for this task's agent to repair/s),
+        waitReason: 'Waiting for master: a task to fix it is starting' });
+      expect(waiting.detail).not.toMatch(/GHSA|npm audit report/);
+      expect(await events('github.ci.elsewhere-red')).toHaveLength(1);
+      // One repair is asked for, however often it is looked at, and nobody is
+      // told until it has lasted four hours: then the admins are, once.
+      at('11:00');
+      await land();
+      await land();
+      const asks = async () => (await core.store.kvEntries('ci-shared:ask:')).map(({ value }) => JSON.parse(value).event.payload);
+      expect(await asks()).toEqual([expect.objectContaining({ source: 'landing', branch: 'master',
+        incidentKey: expect.stringMatching(/^shared:/), evidence: expect.objectContaining({ signatures: ['audit'],
+          branches: ['tavya/task_mx4m1aaaaa', 'tavya/task_mx4m2bbbbb'] }) })]);
+      at('14:20');
+      await land();
+      expect(await events('task.mentioned')).toEqual([]);
+      at('14:26');
+      await land();
+      await land();
+      expect((await events('task.mentioned')).map((event) => event.payload)).toEqual([expect.objectContaining({
+        recipients: ['@admins'], ask: false, text: expect.stringMatching(/^master needs a fix in acme\/widgets.*dependency audit.*over 4 hours/) })]);
+
+      // 2. CI #3395 — master fails the same two tests (on other shards): wait for it.
+      await begin(3395, '11:21', 'fail');
+      await expect(land()).resolves.toMatchObject({ status: 'waiting', releaseAdmission: true,
+        detail: expect.stringMatching(/^Tests failed: tests\/opencode-tools\.test\.ts; tests failed: tests\/opencode-effort\.test\.ts\. Not this change: master fails the same way\. "master" fails the same check on its own latest run/) });
+      expect(await events('github.ci.target-red')).toHaveLength(1);
+      expect(reruns).toHaveLength(1);
+      // Asked for under the key master's own webhook uses, so the two never start two repairs.
+      expect((await asks()).map((payload) => payload.incidentKey ?? payload.runId)).toContain(step.target.run.id);
+
+      // 3. CI #3399 — a flake in a test the change does not touch: one rerun, and it passes.
+      await begin(3399, '12:31', 'pass');
+      await expect(land()).resolves.toMatchObject({ status: 'waiting', detail: expect.stringMatching(/Probably not this change.*Rerunning the failed jobs once to see whether it is flaky/s) });
+      at('12:50');
+      await expect(land()).resolves.toMatchObject({ status: 'planned' });
+      expect(reruns.at(-1)).toEqual({ ci: 3399, attempt: 1 });
+
+      // 4. CI #3401 — Ubuntu's mirror: reruns with backoff (1, 5, 20 minutes after each failure), then a person.
+      await begin(3401, '13:10', 'fail');
+      await expect(land()).resolves.toMatchObject({ status: 'waiting', releaseAdmission: true,
+        detail: expect.stringMatching(/^Installing system packages failed: Ubuntu’s package mirror did not answer\. Not this change: it failed before any of its code ran\. Rerunning the failed jobs at 13:11 UTC\./) });
+      const apt = () => reruns.filter((rerun) => rerun.ci === 3401).length;
+      expect(apt()).toBe(0);
+      at('13:12'); await land();
+      expect(apt()).toBe(1);
+      // The rerun failed at 13:27: the next one waits five minutes.
+      at('13:28'); await expect(land()).resolves.toMatchObject({ detail: expect.stringMatching(/at 13:32 UTC/) });
+      at('13:33'); await land();
+      at('13:49'); await land();
+      expect(apt()).toBe(2);
+      at('14:09'); await land();
+      expect(apt()).toBe(3);
+      at('14:25');
+      const held = await land();
+      expect(held).toMatchObject({ status: 'needs-human', waitReason: 'CI keeps failing on GitHub’s side', ci: { repair: expect.stringMatching(/E: Failed to fetch/) },
+        detail: expect.stringMatching(/^Installing system packages failed.*Not this change.*failed 4 times in a row/s) });
+      // The hold says it in words and links the run; the log is for the agent.
+      expect(held.detail).not.toMatch(/E: Failed to fetch|##\[error\]/);
+      expect(held.detail).toContain(`Run: ${step.failed.run.url}`);
+      // Retry CI (Confirm) reruns it, with a fresh set of reruns after.
+      (await confirm());
+      await expect(land()).resolves.toMatchObject({ status: 'waiting' });
+      expect(apt()).toBe(4);
+
+      // 5. CI #3402 — apt again: one rerun after a minute, and it passes.
+      await begin(3402, '13:40', 'pass');
+      await expect(land()).resolves.toMatchObject({ detail: expect.stringMatching(/Rerunning the failed jobs at 13:41 UTC/) });
+      expect(reruns.filter((rerun) => rerun.ci === 3402)).toHaveLength(0);
+      at('13:42'); await land();
+      expect(reruns.filter((rerun) => rerun.ci === 3402)).toHaveLength(1);
+      await expect(land()).resolves.toMatchObject({ status: 'planned' });
+
+      // Not one of the five asked the agent for a repair.
+      expect(await events('github.ci.repair-requested')).toEqual([]);
+
+      // The control: the change's own test fails. That is the agent's, and it counts.
+      await begin(3403, '14:11', 'fail');
+      const repair = await land();
+      expect(repair).toMatchObject({ status: 'needs-revision', repair: { kind: 'ci', preserveAuthorization: true, fingerprint: expect.any(String) },
+        brief: expect.stringMatching(/^Tests failed: tests\/claude-history\.test\.ts\. Probably this change: it fails only here\./) });
+      expect(repair.detail).toMatch(/^Why this comes to you: .*merge it in first/s);
+      expect(repair.detail).toContain('AssertionError: expected 536870913 to be 536870912');
+      expect(await events('github.ci.repair-requested')).toHaveLength(1);
+
+      // The task repairing master would wait for itself: what master still
+      // fails goes to its agent.
+      (await core.store.updateTaskParams(task.id, { ...task.params, trigger: { eventId: 'pev_1', source: 'github',
+        type: 'github.workflow.failed', key: 'workflow:r:1', receivedAt: 0, hops: 0,
+        payload: { repository: SLUG, workflow: REPLAY_1140[1]!.failed.run.name } } } as any));
+      await begin(3395, '14:40', 'fail');
+      await expect(land()).resolves.toMatchObject({ status: 'needs-revision', brief: expect.stringMatching(
+        /^Tests failed: tests\/opencode-tools\.test\.ts.*This task is repairing master, and this failure is part of what it still has to fix\./) });
+      (await core.store.close());
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('recognizes a recorded legacy conflict wait without mistaking pending GitHub work for a repair', async () => {

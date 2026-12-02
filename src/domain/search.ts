@@ -302,7 +302,16 @@ function personFor(value: string, ctx?: EvalContext): string | undefined {
   return ctx?.people?.get(v.toLowerCase());
 }
 const ownDraft = (t: SearchTask, userId: string): boolean =>
-  !!t.params?.draft && !awaitingApproval(t) && !restingAvatar(t) && !projectsCeoDraft(t) && t.createdBy?.kind === 'user' && t.createdBy.userId === userId;
+  !!t.params?.draft && !awaitingApproval(t) && !restingAvatar(t) && !projectsCeoDraft(t)
+  && (t.createdBy?.kind === 'user' && t.createdBy.userId === userId || stoppedAutomationOf(t) === userId);
+/** The person whose "Sign out everywhere" disarmed this series or trigger
+ * (`_authorization.revokedBy.signedOut`): theirs to authorize again, whoever
+ * created it, so it is in their For me like a draft of their own — once. */
+const stoppedAutomationOf = (t: SearchTask): string | undefined => {
+  const signedOut = (t.params?._authorization as { revokedBy?: { signedOut?: unknown } } | undefined)?.revokedBy?.signedOut;
+  return typeof signedOut === 'string' && signedOut.startsWith('user:') && (t.params?.repeatable || normalizeTriggers(t.params).length)
+    ? signedOut.slice(5) : undefined;
+};
 /** Why `t` needs `userId`: the kinds of the live asks routed to them (matched on
  *  the attempt or its logical task), plus `draft` for their own draft. */
 function attentionReasons(t: SearchTask, userId: string, ctx?: EvalContext): string[] {
@@ -679,6 +688,35 @@ export interface EvalResult {
 }
 
 const DEFAULT_SORT: SortClause[] = [{ field: 'updated', dir: 'desc' }];
+
+/** The most rows one list read returns (a console list's Show more stops here:
+ *  past it, a narrower search finds a task sooner than scrolling would). */
+export const MAX_PAGE_ROWS = 2000;
+
+/** A page of an evaluated list, rows in the list's own order; its groups and
+ *  per-row maps keep only the page's rows, `total` stays the whole list's.
+ *  `limit` is clamped to 1…MAX_PAGE_ROWS (default 200). */
+export function pageOfResult(result: EvalResult, page: { limit?: number; offset?: number } = {}): EvalResult & { offset: number; limit: number } {
+  const limit = Math.max(1, Math.min(Number(page.limit) || 200, MAX_PAGE_ROWS));
+  const offset = Math.max(0, Math.floor(Number(page.offset) || 0));
+  const tasks = result.tasks.slice(offset, offset + limit);
+  const ids = new Set(tasks.map((task) => task.id));
+  const prune = (groups: TaskGroup[]): TaskGroup[] => groups.map((group) => {
+    const children = group.children ? prune(group.children) : undefined;
+    const own = group.tasks.filter((task) => ids.has(task.id));
+    return { ...group, tasks: own, count: own.length + (children ?? []).reduce((n, child) => n + child.count, 0), ...(children ? { children } : {}) };
+  }).filter((group) => group.count > 0);
+  const only = <T>(map: Record<string, T> | undefined) => map && Object.fromEntries(Object.entries(map).filter(([id]) => ids.has(id)));
+  return {
+    ...result, tasks, total: result.total, offset, limit,
+    ...(result.groups ? { groups: prune(result.groups) } : {}),
+    ...(result.reasons ? { reasons: only(result.reasons) } : {}),
+    ...(result.pullRequestAsks ? { pullRequestAsks: only(result.pullRequestAsks) } : {}),
+    ...(result.mine ? { mine: only(result.mine) } : {}),
+    ...(result.updated ? { updated: only(result.updated) } : {}),
+    ...(result.runCounts ? { runCounts: only(result.runCounts) } : {}),
+  };
+}
 
 /**
  * Enrich the caller's `{ now, tags }` with cross-task indices so relational/time fields

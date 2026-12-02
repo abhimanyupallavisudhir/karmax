@@ -3,19 +3,19 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { PassThrough } from 'node:stream';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AcpAdapter } from '../src/agent/acp.js';
 import { remoteControlBridge, type ControlFrame } from '../src/agent/control-bridge.js';
 import { hostAcpSessionFile, multiplexAcpChannel, validAcpExport } from '../src/agent/remote-acp.js';
-import { OPENCODE_PACKAGE, OPENCODE_VERSION } from '../src/agent/acp-packages.js';
+import { ANTIGRAVITY_VERSION, KIMI_CODE_PACKAGE, OPENCODE_PACKAGE, OPENCODE_VERSION } from '../src/agent/acp-packages.js';
 import { OPENCODE_REMOTE_REFRESH_SENTINEL, isControlPlaneAuth, prewarmRemoteAgentHome, remoteAgentCommand, remoteAgentEnv,
   remoteAuthProjection } from '../src/agent/remote-process.js';
 import { PINNED_REMOTE_NODE_VERSION } from '../src/agent/remote-node.js';
-import { ProviderStreamError, SandboxProviderFailure } from '../src/agent/limits.js';
-import type { World, WorldPty } from '../src/world/types.js';
-import { linkHostNodeRuntime, offlineNpmRegistry } from './helpers/offline-npm.js';
+import { ProviderOutage, ProviderStreamError, SandboxProviderFailure } from '../src/agent/limits.js';
+import type { World } from '../src/world/types.js';
+import { offlineNpmRegistry } from './helpers/offline-npm.js';
+import { sandboxWorld } from './helpers/sandbox-world.js';
 
 /**
  * Remote OpenCode end to end, without a cloud: a world shaped like an E2B
@@ -76,11 +76,23 @@ function mcp(server) {
 readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   const msg = JSON.parse(line);
   if (msg.method === 'initialize') {
+    const authFile = path.join(process.env.XDG_DATA_HOME || '/nonexistent', 'opencode', 'auth.json');
+    if (fs.existsSync(authFile)) record({ auth: JSON.parse(fs.readFileSync(authFile, 'utf8')) });
     record({ initialize: msg.params.clientCapabilities, env: { XDG_DATA_HOME: process.env.XDG_DATA_HOME,
       XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, KARMAX_TOKEN: process.env.KARMAX_TOKEN,
-      MODEL_KEY: process.env.ANTHROPIC_API_KEY, DATABASE_URL: process.env.DATABASE_URL } });
+      MODEL_KEY: process.env.ANTHROPIC_API_KEY, CODING_PLAN_KEY: process.env.ALIBABA_CODING_PLAN_API_KEY, DATABASE_URL: process.env.DATABASE_URL },
+      provider: config.provider, model: config.model });
+    record({ plugins: config.plugin || [], enableExa: process.env.OPENCODE_ENABLE_EXA });
+    // What OpenCode's Npm.install reads before it installs @opencode-ai/plugin
+    // into its config directory (and a turn with plugins waits for it).
+    const configDir = process.env.OPENCODE_CONFIG_DIR || '';
+    const lockFile = path.join(configDir, 'package-lock.json');
+    const lock = configDir && fs.existsSync(lockFile) ? JSON.parse(fs.readFileSync(lockFile, 'utf8')) : {};
+    record({ configDir, pluginInstalled: !!configDir && fs.existsSync(path.join(configDir, 'node_modules'))
+      && !!(((lock.packages || {})[''] || {}).dependencies || {})['@opencode-ai/plugin'] });
     for (const url of config.plugin || []) {
       const plugin = await (await import(url)).default();
+      if (!plugin['shell.env']) continue;
       const output = { env: {} };
       await plugin['shell.env']({}, output);
       record({ shellEnv: output.env });
@@ -110,6 +122,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   } else if (msg.method === 'session/prompt') {
     const id = msg.params.sessionId;
     const text = msg.params.prompt.filter((b) => b.type === 'text').map((b) => b.text).join('');
+    if (text.includes('STUB_LAPSE')) { setTimeout(() => send({ id: msg.id, error: { code: -32603, message: 'xAI token refresh failed (400): invalid_grant' } }), 1500); return; }
     if (text.includes('STUB_QUOTA')) { send({ id: msg.id, error: { code: -32603, message: 'Internal error: You have reached your specified workspace API usage limits.' } }); return; }
     const session = load(id);
     session.messages.push({ role: 'user', text: text.slice(0, 200) }, { role: 'assistant', text: 'done' });
@@ -135,61 +148,6 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   } else if (msg.id !== undefined) send({ id: msg.id, result: {} });
 });
 `;
-
-/** A world shaped like an E2B sandbox whose sandbox is `root` on this host. */
-function sandboxWorld(root: string): World & { ptys: number; bootstraps: string[] } {
-  linkHostNodeRuntime(root);
-  const live = new Set<ChildProcess>();
-  const world: World & { ptys: number; bootstraps: string[] } = {
-    ptys: 0,
-    bootstraps: [],
-    handle: { version: 2, kind: 'e2b', provider: 'e2b', sealedProviderRef: 'sealed', id: 'task', root, branch: 'task', base: 'main' } as any,
-    async exec(command, args, opts = {}) {
-      // The runtime bootstrap: answered, never run on this machine.
-      if (command === 'bash' && args[0] === '-lc' && args[1]?.includes('KARMAX_WORK_DIRECTORY_READY')) {
-        world.bootstraps.push(args[1]);
-        const home = /mkdir -p '([^']+)' && find/.exec(args[1])?.[1];
-        if (home) fs.mkdirSync(home, { recursive: true, mode: 0o700 });
-        fs.mkdirSync(path.join(root, '.karmax-injection/work-env'), { recursive: true, mode: 0o700 });
-        const digest = /if \[ -r '([^']+\.sha256)' \]/.exec(args[1])?.[1];
-        const marker = digest && fs.existsSync(digest) ? `\nKARMAX_ACP_SESSION ${fs.readFileSync(digest, 'utf8').slice(0, 64)}\n` : '';
-        return { code: 0, stdout: `\nKARMAX_WORK_DIRECTORY_READY\n${marker}`, stderr: '' };
-      }
-      const result = spawnSync(command, args, { cwd: opts.cwd ?? root, env: { ...process.env, ...opts.env },
-        input: opts.input, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-      return { code: result.status ?? 1, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
-    },
-    async readFile(name) { return fs.readFileSync(path.join(root, name), 'utf8'); },
-    async readFileBuffer(name) { return fs.readFileSync(path.join(root, name)); },
-    async writeFile(name, content) { await world.writeFileBuffer!(name, Buffer.from(content)); },
-    async writeFileBuffer(name, content) {
-      if (name.endsWith('memory-guard.sh')) return; // never start a guard on the test machine
-      fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
-      fs.writeFileSync(path.join(root, name), content);
-    },
-    async listFiles() { return []; },
-    async startProcess() { throw new Error('unused'); },
-    async openPty(spec = {}) {
-      world.ptys++;
-      const child = spawn('bash', ['-c', spec.command ?? 'bash'], { cwd: spec.cwd ?? root,
-        env: { ...process.env, ...spec.env }, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
-      live.add(child);
-      child.stdin!.on('error', () => {});
-      const exits = new Set<(code: number | null) => void>();
-      child.on('exit', (code) => { live.delete(child); for (const listener of exits) listener(code); });
-      const pty: WorldPty = {
-        onData(listener) { const on = (chunk: Buffer) => listener(chunk.toString()); child.stdout!.on('data', on); return () => child.stdout!.off('data', on); },
-        onExit(listener) { exits.add(listener); return () => exits.delete(listener); },
-        async write(data) { child.stdin!.write(data); },
-        async resize() {},
-        async close() { try { process.kill(-child.pid!, 'SIGTERM'); } catch { /* gone */ } },
-      };
-      return pty;
-    },
-    async destroy() { for (const child of live) { try { process.kill(-child.pid!, 'SIGKILL'); } catch { /* gone */ } } },
-  };
-  return world;
-}
 
 function records(root: string): any[] {
   const file = path.join(root, '.stub-records.jsonl');
@@ -230,16 +188,17 @@ describe('remote OpenCode (ACP in a cloud sandbox)', () => {
   }
 
   async function turn(world: World, opts: { session?: string; fork?: boolean; text?: string; systemPrompt?: string;
-    secretEnv?: Record<string, string>; reviews?: any[]; activities?: any[]; provider?: 'opencode' | 'kimi' } = {}) {
+    secretEnv?: Record<string, string>; reviews?: any[]; activities?: any[]; provider?: 'opencode' | 'kimi';
+    model?: string; resolvedAuth?: Record<string, unknown> } = {}) {
     const output: string[] = [];
     let session: string | undefined;
     const result = await new AcpAdapter(opts.provider ?? 'opencode').runTurn({
-      profile: { id: 'p', name: 'Agent', provider: opts.provider ?? 'opencode', model: 'anthropic/claude-haiku-4-5', role: 'do' },
+      profile: { id: 'p', name: 'Agent', provider: opts.provider ?? 'opencode', model: opts.model ?? 'anthropic/claude-haiku-4-5', role: 'do' },
       world,
       messages: [{ id: 'm1', role: 'user', text: opts.text ?? 'make it work', ts: 0 }],
       systemPrompt: opts.systemPrompt ?? 'Work carefully.',
       role: 'do',
-      resolvedAuth: { apiKey: 'sk-ant-test-key' },
+      resolvedAuth: opts.resolvedAuth ?? { apiKey: 'sk-ant-test-key' },
       extraEnv: { KARMAX_TOKEN: 'scoped-token' },
       ...(opts.secretEnv ? { secretEnv: opts.secretEnv } : {}),
       agentMcp: [{ name: 'chrome-devtools', command: '/sandbox/node', args: ['/sandbox/chrome-cdp-launcher.mjs'], env: { KARMAX_CDP_PORT: '9222' } }],
@@ -253,6 +212,86 @@ describe('remote OpenCode (ACP in a cloud sandbox)', () => {
     } as any);
     return { result, output, session: session! };
   }
+
+  it('runs a SuperGrok login: renewed on the host before the turn, the sandbox given only the access token', async () => {
+    setup();
+    const world = sandbox('supergrok');
+    const login = path.join(dir, 'config-homes', 'opencode-grok');
+    fs.mkdirSync(path.join(login, 'data', 'opencode'), { recursive: true });
+    const hostAuth = () => JSON.parse(fs.readFileSync(path.join(login, 'data', 'opencode', 'auth.json'), 'utf8'));
+    fs.writeFileSync(path.join(login, 'data', 'opencode', 'auth.json'),
+      JSON.stringify({ xai: { type: 'oauth', refresh: 'r0', access: 'a0', expires: Date.now() + 60_000 } }));
+    let lifetime = 3600;
+    const renewals: string[] = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      expect(url).toBe('https://auth.x.ai/oauth2/token');
+      const refresh = new URLSearchParams(String(init.body)).get('refresh_token')!;
+      renewals.push(refresh);
+      return new Response(JSON.stringify({ access_token: `a${renewals.length}`, refresh_token: `r${renewals.length}`, expires_in: lifetime }));
+    });
+    try {
+      const activities: any[] = [];
+      const { result } = await turn(world, { model: 'xai/grok-4.7', resolvedAuth: { configHome: login }, activities });
+      expect(result.termination).toEqual({ kind: 'success', status: 'end_turn' });
+      expect(renewals).toEqual(['r0']);
+      expect(activities.map((a) => `${a.id}:${a.phase}`)).toEqual(expect.arrayContaining(['opencode-credential-preflight:completed']));
+      // The host keeps the rotated refresh token; the sandbox never sees one.
+      expect(hostAuth().xai).toMatchObject({ access: 'a1', refresh: 'r1' });
+      expect(records(world.handle.root).find((r) => r.auth).auth.xai)
+        .toEqual({ type: 'oauth', access: 'a1', refresh: OPENCODE_REMOTE_REFRESH_SENTINEL, expires: hostAuth().xai.expires });
+
+      // A token that lapses during the turn is no sign-in failure: the turn is
+      // retried (ProviderOutage), and the retry's preflight renews it.
+      lifetime = 1;
+      fs.writeFileSync(path.join(login, 'data', 'opencode', 'auth.json'),
+        JSON.stringify({ xai: { ...hostAuth().xai, expires: Date.now() - 1 } }));
+      const lapsed = await turn(world, { model: 'xai/grok-4.7', resolvedAuth: { configHome: login }, text: 'STUB_LAPSE' }).catch((error) => error);
+      expect(lapsed).toBeInstanceOf(ProviderOutage);
+      expect(lapsed.message).toMatch(/sign-in lapsed during the turn/);
+      expect(renewals).toEqual(['r0', 'r1']);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('runs a ChatGPT login signed in through OpenCode: renewed on the host as OpenCode would, the sandbox given only the access token', async () => {
+    setup();
+    const world = sandbox('chatgpt');
+    const login = path.join(dir, 'config-homes', 'opencode-chatgpt');
+    fs.mkdirSync(path.join(login, 'data', 'opencode'), { recursive: true });
+    const hostAuth = () => JSON.parse(fs.readFileSync(path.join(login, 'data', 'opencode', 'auth.json'), 'utf8'));
+    fs.writeFileSync(path.join(login, 'data', 'opencode', 'auth.json'),
+      JSON.stringify({ openai: { type: 'oauth', refresh: 'rt-0', access: 'at-0', expires: Date.now() + 60_000, accountId: 'acct-1' } }));
+    const idToken = `x.${Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'acct-1' } })).toString('base64url')}.y`;
+    const requests: Array<{ url: string; body: URLSearchParams; headers: Headers }> = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      requests.push({ url, body: new URLSearchParams(String(init.body)), headers: new Headers(init.headers) });
+      return new Response(JSON.stringify({ access_token: `at-${requests.length}`, refresh_token: `rt-${requests.length}`, id_token: idToken, expires_in: 864000 }));
+    });
+    try {
+      const { result } = await turn(world, { model: 'openai/gpt-5.5', resolvedAuth: { configHome: login } });
+      expect(result.termination).toEqual({ kind: 'success', status: 'end_turn' });
+      // OpenCode's own grant and client (the one the token was issued to), and
+      // no client headers of anyone's: tavya names itself nowhere as OpenCode or Codex.
+      expect(requests.map((request) => request.url)).toEqual(['https://auth.openai.com/oauth/token']);
+      expect(Object.fromEntries(requests[0]!.body)).toEqual({ grant_type: 'refresh_token', refresh_token: 'rt-0', client_id: 'app_EMoamEEZ73f0CkXaXp7hrann' });
+      expect(requests[0]!.headers.get('originator')).toBeNull();
+      expect(requests[0]!.headers.get('user-agent')).toBeNull();
+      // The host keeps the rotated refresh token and the account; the sandbox never sees the refresh token.
+      expect(hostAuth().openai).toMatchObject({ access: 'at-1', refresh: 'rt-1', accountId: 'acct-1' });
+      expect(records(world.handle.root).find((r) => r.auth).auth.openai)
+        .toEqual({ type: 'oauth', access: 'at-1', refresh: OPENCODE_REMOTE_REFRESH_SENTINEL, expires: hostAuth().openai.expires, accountId: 'acct-1' });
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('runs an Alibaba Coding Plan key on OpenCode’s own Coding Plan provider', async () => {
+    setup();
+    const world = sandbox('qwen');
+    const { result } = await turn(world, { model: 'alibaba-coding-plan/qwen3-coder-next', resolvedAuth: { apiKey: 'sk-sp-test-plan-key' } });
+    expect(result.termination).toEqual({ kind: 'success', status: 'end_turn' });
+    const init = records(world.handle.root).find((r) => r.initialize);
+    expect(init.env.CODING_PLAN_KEY).toBe('sk-sp-test-plan-key');
+    expect(init.model).toBe('alibaba-coding-plan/qwen3-coder-next');
+    expect(init.provider).toEqual({ 'alibaba-coding-plan': { options: { apiKey: '{env:ALIBABA_CODING_PLAN_API_KEY}' } } });
+  });
 
   it('runs a turn in the sandbox: relay, a control tool round trip, a 128 KiB+ prompt, and the session kept on the host', async () => {
     setup();
@@ -276,6 +315,15 @@ describe('remote OpenCode (ACP in a cloud sandbox)', () => {
     // Work secrets reach commands through the plugin only, never the harness.
     expect(init.env.DATABASE_URL).toBeUndefined();
     expect(seen.find((r) => r.shellEnv)?.shellEnv).toEqual({ DATABASE_URL: 'postgres://work-only' });
+    // Web search on, and tavya's attachment check loaded from the sandbox's own copy.
+    const loaded = seen.find((r) => r.plugins);
+    expect(loaded.enableExa).toBe('1');
+    const check = loaded.plugins.find((url: string) => url.endsWith('/opencode-attachments.mjs'));
+    expect(check).toBe(`file://${world.handle.root}/.karmax-injection/agent/acp/opencode-attachments.mjs`);
+    // …with nothing for OpenCode to npm-install first, which a turn with a
+    // plugin would wait for (CI #3411).
+    expect(seen.find((r) => 'pluginInstalled' in r)).toEqual({
+      configDir: `${world.handle.root}/.karmax-injection/agent/opencode/api/config/opencode`, pluginInstalled: true });
     // A >128 KiB system prompt travels as a file, a >128 KiB prompt in one line.
     expect(seen.find((r) => 'systemPrompt' in r)).toEqual({ systemPrompt: systemPrompt.length, inline: false });
     expect(seen.find((r) => r.prompt)?.prompt).toBeGreaterThan(128 * 1024);
@@ -381,7 +429,7 @@ describe('remote OpenCode (ACP in a cloud sandbox)', () => {
 
   it('refuses ACP harnesses without a remote implementation instead of running them on the host', async () => {
     setup();
-    await expect(turn(sandbox('kimi'), { provider: 'kimi' })).rejects.toThrow(/cannot run in a remote \(cloud sandbox\) world/);
+    await expect(turn(sandbox('grok'), { provider: 'grok' as any })).rejects.toThrow(/cannot run in a remote \(cloud sandbox\) world/);
   });
 });
 
@@ -389,17 +437,20 @@ describe('remote OpenCode pieces', () => {
   it('pins the OpenCode package and keeps the sandbox environment to the allowlist', () => {
     expect(OPENCODE_PACKAGE).toBe(`opencode-ai@${OPENCODE_VERSION}`);
     expect(remoteAgentCommand('opencode', 'opencode', ['acp'])).toEqual({ command: 'npx', args: ['--yes', OPENCODE_PACKAGE, 'acp'] });
-    expect(() => remoteAgentCommand('kimi', 'kimi', ['acp'])).toThrow(/no remote/);
+    expect(remoteAgentCommand('kimi', 'kimi', ['acp'])).toEqual({ command: 'npx', args: ['--yes', KIMI_CODE_PACKAGE, 'acp'] });
+    // Antigravity is not on npm: the launcher installs Google's build (antigravityInstall).
+    expect(remoteAgentCommand('antigravity', 'antigravity', ['acp'])).toEqual({ command: 'release', args: ['--release', `antigravity@${ANTIGRAVITY_VERSION}`, 'acp'] });
+    expect(() => remoteAgentCommand('grok', 'grok', ['agent'])).toThrow(/no remote/);
     const env = remoteAgentEnv('opencode', '/w/.karmax-injection/agent/opencode/api', {
       KARMAX_TOKEN: 't', OPENCODE_CONFIG_CONTENT: '{}', OPENCODE_DISABLE_AUTOUPDATE: '1', ANTHROPIC_API_KEY: 'k',
-      OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX: '64000', KARMAX_VAULT_KEY: 'never', XDG_DATA_HOME: '/host/data', DATABASE_URL: 'work-only',
+      OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX: '64000', OPENCODE_ENABLE_EXA: '1', KARMAX_VAULT_KEY: 'never', XDG_DATA_HOME: '/host/data', DATABASE_URL: 'work-only',
     }, ['ANTHROPIC_API_KEY']);
     expect(env).toEqual({
       XDG_DATA_HOME: '/w/.karmax-injection/agent/opencode/api/data',
       XDG_CONFIG_HOME: '/w/.karmax-injection/agent/opencode/api/config',
       OPENCODE_CONFIG_DIR: '/w/.karmax-injection/agent/opencode/api/config/opencode',
       KARMAX_TOKEN: 't', OPENCODE_CONFIG_CONTENT: '{}', OPENCODE_DISABLE_AUTOUPDATE: '1', ANTHROPIC_API_KEY: 'k',
-      OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX: '64000',
+      OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX: '64000', OPENCODE_ENABLE_EXA: '1',
     });
   });
 
@@ -413,6 +464,16 @@ describe('remote OpenCode pieces', () => {
       anthropic: { type: 'oauth', refresh: OPENCODE_REMOTE_REFRESH_SENTINEL, access: 'access-token', expires: 1 },
       openrouter: { type: 'api', key: 'sk-or' },
     });
+  });
+
+  it('gives a sandbox GitHub Copilot\'s sign-in whole: its `refresh` is the bearer token OpenCode calls Copilot with', () => {
+    const copilot = { type: 'oauth', refresh: 'gho_github-token', access: 'gho_github-token', expires: 0 };
+    const projected = JSON.parse(remoteAuthProjection('opencode', 'data/opencode/auth.json', Buffer.from(JSON.stringify({
+      'github-copilot': copilot,
+      xai: { type: 'oauth', refresh: 'xai-refresh', access: 'xai-access', expires: 2 },
+    }))).toString());
+    expect(projected['github-copilot']).toEqual(copilot);
+    expect(projected.xai).toEqual({ type: 'oauth', refresh: OPENCODE_REMOTE_REFRESH_SENTINEL, access: 'xai-access', expires: 2 });
   });
 
   it('demultiplexes control frames from ACP lines however the PTY splits them, and writes frames between lines', async () => {

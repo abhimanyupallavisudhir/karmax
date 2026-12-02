@@ -7,7 +7,7 @@ const fn = (name) => { const start = src.search(new RegExp(`^(?:async )?function
 test('RQ-3/UI-7: foreign projects and known sibling attempts do not reload the current list', () => {
   let reloads = 0;
   const ctx = vm.createContext({ noteRowAskEvent: () => {}, rowAskEpoch: 0, S: { projectId: 'p', selected: null, tab: 'tasks', tasks: [], taskEvents: [], activity: [], meta: {}, attemptGroup: { principalAttemptId: 'a', attempts: [{ id: 'a' }, { id: 'b' }] } },
-    location: { protocol: 'http:', host: 'test' }, WebSocket: function () {}, document: { hidden: false },
+    wsHadDropped: false, wsReplaying: false, wsCursor: { seq: 0, notices: '' }, location: { protocol: 'http:', host: 'test' }, WebSocket: function () {}, document: { hidden: false },
     patchTaskListFromEvent: () => false, noteTriggerFired: () => false, patchSubTaskSummaryFromEvent: () => false, LIST_RELOAD_EVENTS: new Set(['subtask.created']), inboxEventChanges: () => false, scheduleTaskListReload: () => reloads++, siblingAttemptChangesSearch: () => false });
   vm.runInContext(`${fn('connectWs')}\n${fn('isCrossProjectList')}`, ctx); ctx.connectWs();
   for (const event of [{ taskId: 'foreign', projectId: 'other', type: 'view.updated' }, { taskId: 'foreign', projectId: 'other', type: 'subtask.created' }, { taskId: 'b', projectId: 'p', type: 'view.updated' }]) ctx.S.ws.onmessage({ data: JSON.stringify(event) });
@@ -17,7 +17,7 @@ test('RQ-3: a non-principal attempt re-runs the search when it may change it, an
   let reloads = 0, searches = 0;
   const ctx = vm.createContext({ noteRowAskEvent: () => {}, rowAskEpoch: 0, S: { projectId: 'p', selected: null, tab: 'tasks', tasks: [{ id: 'a' }], taskEvents: [], activity: [], meta: {}, attemptGroup: null,
     searchResult: { tasks: [{ id: 'shown', otherAttempt: true, lastView: { stage: 'do', status: 'active' } }] } },
-    location: { protocol: 'http:', host: 'test' }, WebSocket: function () {}, document: { hidden: false },
+    wsHadDropped: false, wsReplaying: false, wsCursor: { seq: 0, notices: '' }, location: { protocol: 'http:', host: 'test' }, WebSocket: function () {}, document: { hidden: false },
     patchTaskListFromEvent: () => false, noteTriggerFired: () => false, patchSubTaskSummaryFromEvent: () => false, LIST_RELOAD_EVENTS: new Set(), inboxEventChanges: () => false,
     scheduleTaskListReload: () => reloads++, scheduleSearch: () => searches++, pendingCancellationView: (view) => view, listState: () => '' });
   vm.runInContext(`${fn('connectWs')}\n${fn('isCrossProjectList')}\n${fn('patchLifecycleView')}\nconst attemptListStates = new Map();\n${fn('siblingAttemptChangesSearch')}`, ctx); ctx.connectWs();
@@ -38,8 +38,8 @@ test('RQ-16: the socket says which project and task this tab shows, once per cha
   const sent = [];
   function WebSocket() { this.readyState = 1; this.send = (data) => sent.push(JSON.parse(data)); }
   WebSocket.OPEN = 1;
-  const ctx = vm.createContext({ noteRowAskEvent: () => {}, rowAskEpoch: 0, S: { projectId: 'p', selected: null }, location: { protocol: 'http:', host: 'test' }, WebSocket, document: { hidden: false },
-    setWsOnline: () => {}, checkConsoleRevision: () => {}, wsHadDropped: false });
+  const ctx = vm.createContext({ noteRowAskEvent: () => {}, rowAskEpoch: 0, S: { projectId: 'p', selected: null }, wsHadDropped: false, wsReplaying: false, wsCursor: { seq: 0, notices: '' }, location: { protocol: 'http:', host: 'test' }, WebSocket, document: { hidden: false },
+    setWsOnline: () => {}, checkConsoleRevision: () => {}, announceDesktopPush: () => {} });
   vm.runInContext(`${fn('connectWs')}\n${fn('syncLiveWatch')}\n${fn('isCrossProjectList')}`, ctx); ctx.connectWs();
   ctx.S.ws.onopen();
   ctx.S.selected = 't'; ctx.syncLiveWatch(); ctx.syncLiveWatch();

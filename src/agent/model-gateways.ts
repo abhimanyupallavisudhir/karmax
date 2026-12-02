@@ -32,6 +32,7 @@ import type { Store } from '../store/db.js';
 import { includedModel, isIncludedModel } from './included-model.js';
 import { catalogueModelId, modelListPrice, openRouterApiBase, openRouterPrices, type ModelPrice } from './model-prices.js';
 import { defaultModel } from './profiles.js';
+import { CODEX_FALLBACK_DEFAULT_MODEL } from './codex-models.js';
 
 /** The harnesses a gateway can serve: Claude Code speaks Anthropic's Messages
  * API, Codex OpenAI's Responses API. */
@@ -139,7 +140,9 @@ export async function modelGatewaysView(store: Store, broker: CredentialBroker, 
 
 /** The model a profile runs, as matched against what a gateway serves. */
 export function harnessModel(profile: Pick<AgentProfile, 'provider' | 'model'>): string | undefined {
-  return profile.model ?? defaultModel(profile.provider);
+  // Codex's default is its login's; a gateway has no login, so it names one.
+  return profile.model ?? defaultModel(profile.provider)
+    ?? (profile.provider === 'codex' ? CODEX_FALLBACK_DEFAULT_MODEL : undefined);
 }
 
 const bare = (model: string) => model.replace(/\[[^\]]*\]$/, '');
@@ -207,12 +210,21 @@ function claudeAliases(pick: (family: typeof CLAUDE_FAMILIES[number]) => string)
   return Object.fromEntries(CLAUDE_FAMILIES.map((family) => [`ANTHROPIC_DEFAULT_${family.toUpperCase()}_MODEL`, pick(family)]));
 }
 
+/** The most output Claude Code asks for per request on the credit. OpenRouter
+ * refuses a request whose most it could cost (its prompt and all the output
+ * it asks for) exceeds the key's limit, and Claude Code asks for 128,000
+ * tokens on current models (about $2 at $15 per million output tokens), so a
+ * task stopped with about $2 of credit left unusable (#1170). 32,000 is
+ * enough for any one reply, and leaves a quarter of that unusable. */
+export const CREDIT_CLAUDE_OUTPUT_TOKEN_MAX = 32_000;
+
 /** OpenRouter's Anthropic-compatible root (Claude Code adds `/v1/messages`)
  * and Responses base (Codex adds `/responses`). */
 export function openRouterTurnAuth(harness: GatewayHarness, model: string, key: string): GatewayAuth {
   const v1 = openRouterApiBase();
   return harness === 'claude'
-    ? { baseUrl: v1.replace(/\/v1$/, ''), apiKey: key, model, env: claudeAliases((family) => `~anthropic/claude-${family}-latest`) }
+    ? { baseUrl: v1.replace(/\/v1$/, ''), apiKey: key, model, env: { ...claudeAliases((family) => `~anthropic/claude-${family}-latest`),
+      CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(CREDIT_CLAUDE_OUTPUT_TOKEN_MAX) } }
     : { baseUrl: v1, apiKey: key, model };
 }
 

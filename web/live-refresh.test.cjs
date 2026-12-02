@@ -77,7 +77,7 @@ ok(!ws.includes("['view.updated', 'task.responsibility-changed'"), 'view updates
 ok(ws.includes('LIST_RELOAD_EVENTS.has(ev.type)'), 'only structural events schedule a full list reload');
 
 const open = extractFn('openTask');
-ok(extractFn('refreshTaskHistory').includes('/events?since=0&limit=300'), 'initial task history is bounded');
+ok(extractFn('refreshTaskHistory').includes('/events?steps=${STEP_WINDOW}'), 'initial task history is bounded');
 ok(open.indexOf('renderTaskLoadingPage(rec);') < open.indexOf('const view = await fetchTaskView'),
   'opening a task owns the main cell before its compact view request');
 ok(open.indexOf('renderTaskPage();') < open.indexOf('await details'), 'the compact task view paints before secondary resources finish');

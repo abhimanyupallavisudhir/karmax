@@ -1,0 +1,41 @@
+name: Pinned download
+description: >-
+  One file pinned by its SHA-256, from the Actions cache when an earlier run
+  fetched it, else downloaded with backoff (fetch.sh) and checked. A GitHub
+  release asset is otherwise fetched by every job of every run, so a
+  release-CDN outage (HTTP 504 on 2026-11-09, HTTP 618 for an hour on
+  2026-12-01) failed whole CI runs before any test ran.
+
+inputs:
+  url:
+    description: Where the file is published.
+    required: true
+  sha256:
+    description: Its SHA-256; also the cache key, so an entry never goes stale.
+    required: true
+  path:
+    description: Where to put the checked file.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/karmax/downloads/${{ inputs.sha256 }}
+        key: pinned-download-${{ inputs.sha256 }}
+    - shell: bash
+      env:
+        URL: ${{ inputs.url }}
+        SHA256: ${{ inputs.sha256 }}
+        DEST: ${{ inputs.path }}
+      run: |
+        cached="$HOME/.cache/karmax/downloads/$SHA256"
+        if ! { [ -f "$cached" ] && echo "$SHA256  $cached" | sha256sum -c --quiet - ; }; then
+          mkdir -p "$(dirname "$cached")"
+          "$GITHUB_ACTION_PATH/fetch.sh" "$URL" "$SHA256" "$cached"
+        else
+          echo "from the cache: $URL"
+        fi
+        mkdir -p "$(dirname "$DEST")"
+        cp "$cached" "$DEST"

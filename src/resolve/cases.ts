@@ -3,7 +3,7 @@
  * signature. A hit returns a vetted action (e.g. retry); a miss falls through to
  * the Resolve agent. Agents extend this list through the reviewed PR path.
  */
-import { classifyLimitError, isResourceKill, isTransportError } from '../agent/limits.js';
+import { agentStopSignal, classifyLimitError, isResourceKill, isTransportError } from '../agent/limits.js';
 import { Script } from 'node:vm';
 
 export interface ResolveOutcome {
@@ -37,7 +37,7 @@ const CASES: ResolveCase[] = [
     // Most agent-turn failures are tagged `agent-infra` before they get here. This
     // shared fallback covers legacy histories plus setup/merge activities without
     // maintaining a second, inevitably divergent list of network/process strings.
-    match: (_s, e) => isTransportError(e) || isResourceKill(e),
+    match: (_s, e) => isTransportError(e) || isResourceKill(e) || !!agentStopSignal(e),
     outcome: { resolved: true, action: 'retry', note: 'transient infrastructure error — retrying' },
   },
   {

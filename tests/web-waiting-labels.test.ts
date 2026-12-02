@@ -28,6 +28,7 @@ const context = vm.createContext({
   pipeline: () => '',
   fmtReset: (at: number) => `at ${at}`,
   liveRoleFor: () => 'do',
+  organizationById: () => ({ features: [] }),
   globalRoute: () => '/org/settings',
   // `cancelling` holds the tasks whose cancel click has not yet been reflected by
   // the server; the list patcher reads it through pendingCancellationView().
@@ -51,7 +52,10 @@ vm.runInContext(
     extractFunction('setupFixHtml'),
     extractFunction('fixesHtml'),
     extractConst('SUBSCRIPTION_LOGINS'),
-    extractConst('API_KEY_PROVIDERS'),
+    extractConst('PLAN_FLAGS'),
+    extractConst('featureOn'),
+    extractConst('ALL_API_KEY_PROVIDERS'),
+    extractConst('apiKeyProviders'),
     extractConst('INSTALLATION_PLACES'),
     extractConst('PROVIDER_BILLING'),
     extractFunction('addAccountHref'),

@@ -33,13 +33,16 @@ const scopeOf = (from: Partial<TaskAuthority> | undefined) => ({
  * A person's stored grant as it holds now: no more than they could grant the
  * same selection today. Delegations no longer expire (domain/delegation-expiry.ts),
  * so this is what bounds them: removing someone from a project or organization,
- * or lowering their role, narrows every task they authorized at its next turn.
- * Anything else (an Avatār's, a legacy grant without a level) is unchanged.
+ * or lowering their role, narrows every task they authorized at its next turn,
+ * a grant saved without a level too. Anything else (an Avatār's) is unchanged.
  */
 export async function personGrantNow(authorization: AuthorizationService | undefined,
   stored: { capabilities?: Capability[]; principal?: string; level?: string; scope?: AuthorizationSelection['scope']; projectIds?: string[] } | undefined,
   projectId: string, capabilities: Capability[] = stored?.capabilities ?? []): Promise<Capability[]> {
-  if (!authorization || !stored?.principal?.startsWith('user:') || !stored.level || !stored.scope) return capabilities;
+  if (!authorization || !stored?.principal?.startsWith('user:')) return capabilities;
+  // A grant saved without a level (an older shape): what they hold in the project now.
+  if (!stored.level || !stored.scope)
+    return attenuate(capabilities, (await authorization.capabilities(stored.principal, projectId).catch(() => [])));
   const selection: AuthorizationSelection = { level: stored.level, scope: stored.scope,
     ...(stored.projectIds?.length ? { projectIds: stored.projectIds } : {}) };
   const principal = stored.principal;
@@ -217,9 +220,12 @@ type TokenScope = { projectId?: string; projectIds?: string[]; organizationId?: 
  * parent's scope grew) is derived again from the parent's and kept. If that is
  * impossible the token is minted for the sub-task's own project, as before.
  */
-export async function delegationReaching(store: Store, tokens: Pick<TokenAuthority, 'delegationCovers' | 'deriveHumanDelegation'>,
+export async function delegationReaching(store: Store, tokens: Pick<TokenAuthority, 'delegationCovers' | 'deriveHumanDelegation' | 'withdrawal'>,
   task: TaskRecord, scope: TokenScope): Promise<TokenScope> {
   if (!scope.delegationId || !task.parentTaskId || await tokens.delegationCovers(scope.delegationId, scope)) return scope;
+  // One withdrawn (stopped by hand, its person removed) stays so: its parent's never stands in for it.
+  const withdrawal = await tokens.withdrawal(scope.delegationId);
+  if (withdrawal === 'revoked' || withdrawal === 'no-access') return scope;
   const parentDelegation = ((await store.getTask(task.parentTaskId))?.params?._authorization as { delegationId?: string } | undefined)?.delegationId;
   const derived = parentDelegation ? await tokens.deriveHumanDelegation(parentDelegation, { taskId: task.id,
     projectId: scope.projectId, projectIds: scope.projectIds, organizationId: scope.organizationId }).catch(() => undefined) : undefined;

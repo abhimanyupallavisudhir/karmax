@@ -4,6 +4,7 @@ import { AuthorizationRequests } from './authorization-requests.js';
 import { VaultItems } from '../autonomy/vault-items.js';
 import { CONNECTION_PREFIX, OPEN_CONNECTION, ignoreTaskConnectionRequests } from '../integrations/connection-requests.js';
 import { tasksWithPendingRepositoryAccess, withdrawRepositoryAccessRequests } from '../integrations/repository-access.js';
+import { ELICITATION_PREFIX, openElicitations, type McpElicitation } from './mcp-elicitations.js';
 
 /** Who ignored a request whose task settled. */
 export const TASK_SETTLED = 'system:task-settled';
@@ -36,6 +37,14 @@ export async function settleTaskRequests(store: Store, organizationId: string, t
     (await store.appendEvent({ taskId, type: 'authorization.approval-dismissed', ts: Date.now(), payload: { requestId: request.id } }));
   }
   (await ignoreTaskConnectionRequests(store, taskId, TASK_SETTLED));
+  // An MCP server's open questions expire: no call is left to answer.
+  for (const row of (await store.kvEntries(`${ELICITATION_PREFIX}${taskId}:`))) {
+    let r: McpElicitation;
+    try { r = JSON.parse(row.value); } catch { continue; }
+    if (r.status !== 'open') continue;
+    if (await store.kvCompareAndSet(row.key, row.value, JSON.stringify({ ...r, status: 'expired' })))
+      (await store.appendEvent({ taskId, type: 'mcp.elicitation-resolved', ts: Date.now(), payload: { requestId: r.id, action: 'expired', reason } }));
+  }
 }
 
 /** Every task with a request still asking someone, of any kind. */
@@ -57,4 +66,30 @@ export async function tasksWithOpenRequests(store: Store): Promise<Set<string>> 
     } catch { /* an unreadable record is left alone */ }
   }
   return tasks;
+}
+
+/**
+ * How many requests of one task still wait on someone: permissions,
+ * credentials, authorizations, repository access, app connections and
+ * payments. Such a request is an ask, so a Do turn that ends with one open
+ * waits for its answer rather than going to Review (software-dev
+ * EXPLICIT_ASKS); its decision reaches the agent as a message.
+ */
+export async function openTaskRequests(store: Store, organizationId: string, taskId: string): Promise<number> {
+  let open = (await new PermissionRequests(store, organizationId).requests({ taskId, status: 'pending' })).length;
+  open += (await new VaultItems(store, undefined, undefined, organizationId).requests({ taskId, status: 'pending' }))
+    .filter((request) => !request.dismissed).length;
+  open += (await new AuthorizationRequests(store, organizationId).requests({ status: 'pending' }))
+    .filter((request) => !request.dismissed && request.target.kind === 'task' && request.target.taskId === taskId).length;
+  open += (await tasksWithPendingRepositoryAccess(store, organizationId)).filter((id) => id === taskId).length;
+  for (const { value } of (await store.kvEntries(CONNECTION_PREFIX))) {
+    try {
+      const c = JSON.parse(value);
+      if (c.taskId === taskId && OPEN_CONNECTION.includes(c.status) && !c.dismissed) open++;
+    } catch { /* an unreadable record is left alone */ }
+  }
+  open += (await store.listPaymentSpendRequests({ taskId }))
+    .filter((request) => request.status === 'pending_approval' || request.status === 'needs_funding').length;
+  open += await openElicitations(store, taskId);
+  return open;
 }

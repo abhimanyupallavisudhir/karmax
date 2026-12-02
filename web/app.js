@@ -91,6 +91,8 @@ const ICON = {
   form: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/><path d="M8 13h1"/><path d="M12 13h4"/><path d="M8 17h1"/><path d="M12 17h4"/></svg>',
   more: '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg>',
   send: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>',
+  // A bookmarked message: outline to bookmark it, filled once it is (CSS).
+  bookmark: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21l-7-4.5L5 21V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>',
   copy: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
   edit: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/></svg>',
   attach: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.4 11.6-8.9 8.9a6 6 0 0 1-8.5-8.5l9.4-9.4a4 4 0 0 1 5.7 5.7l-9.5 9.5a2 2 0 0 1-2.8-2.8l8.8-8.8"/></svg>',
@@ -181,15 +183,17 @@ const S = {
   tab: 'tasks',
   selected: null, // taskId of the open task page (null when a list view is showing)
   viewingAttempt: null, // explicit attempt selection; prevents principal auto-redirection
+  taskRef: null, // what the open page's address names ({id, num, projectId, attempt}) and the address it last had (`at`)
   view: null, // selected task view
   taskTab: null, // open view of the task page ('checkin'|'parameters'|'timing'; null → auto)
   checkinSel: null, // selected check-in pane: an agent role, or 'terminal' (null → the stage's agent)
   taskEvents: [],
+  taskSteps: null, // the window of steps it holds (refreshTaskHistory)
   approvalRequests: [], // credential decisions for the selected task
   permissionRequests: [], // exact capability elevations requested by the selected task
   approvalItems: [], // organization vault metadata used to label/bind those requests
   liveOutput: {}, // role → { text, seq, turnId, attempt }: each agent's streamed text so far
-  followupDrafts: {}, // (taskId/role) -> half-typed follow-up text, so it survives re-renders and pane switches
+  messageDrafts: {}, // half-typed messages (follow-ups by taskId/role, Ask by ask:<org>), read through messageDraft()
   followupHeights: {}, // manual minimum height for each draft, preserved across background renders
   // In-flight parameter edits are deliberately manual-save. Keep their working
   // values outside the DOM so a live task refresh cannot silently erase them.
@@ -203,7 +207,10 @@ const S = {
   orgViewsFor: null, // which organization S.orgViews were loaded for
   fields: [], // searchable-field registry (drives the filter/sort/group menus)
   searchResult: null, // { tasks, groups, total } from the last server evaluation
+  searchResultKey: null, // which list, query and page searchResult answers (`<scope> <query> <limit>`)
+  searchLimit: 200, // rows the list asks for (LIST_PAGE, and LIST_PAGE more per Show more)
   searchFailed: false, // last evaluation errored — distinct from "nothing matched"
+  searchTimedOut: false, // …because it did not answer within LIST_READ_TIMEOUT_MS
   searchRefusal: '', // …because the server refused it (4xx), in the server's words
   searchPending: false, // a new query is being evaluated; the list labels its interim local preview
   wsOnline: true, // live socket up; false for 4 s shows the floating "Reconnecting" pill
@@ -321,10 +328,12 @@ function unsavedState(region) {
 }
 const SAVE_STATE_TEXT = { dirty: 'Unsaved changes', saving: 'Saving…', saved: 'Saved', error: 'Not saved' };
 /** Paint a `.save-state` note: dirty | saving | saved | error, or '' to hide it. */
-function paintSaveState(note, state, text = SAVE_STATE_TEXT[state] || '') {
+// `why`: the full reason, on hover, for a note too short to hold it.
+function paintSaveState(note, state, text = SAVE_STATE_TEXT[state] || '', why = '') {
   if (!note) return;
   note.dataset.state = state || '';
   note.textContent = state ? text : '';
+  note.title = why;
 }
 function paintUnsaved(region) {
   const button = region.querySelector('[data-unsaved-save]');
@@ -495,7 +504,9 @@ function taskRecord(id) {
 //   /<org>/wiki                          → organization wiki
 //   /<org>/<project>                     → task list (also /queue, /activity, /wiki, /settings)
 //   /<org>/<project>/tasks/:num          → the task's own page (permalink)
-//   /<org>/<project>/tasks/:num/:tab     → the task page pinned to one of its tabs
+//   /<org>/<project>/tasks/:num/:tab     → a view someone chose: parameters or timing (Chat is the bare address)
+//   …/tasks/:num?attempt=N               → that attempt, whichever is the principal
+// Old task links (by id, or ending in /checkin) open too, then syncTaskAddress rewrites them.
 // A task list's query rides in ?q=; no ?q means the default `for:me -is:archived`,
 // and an empty ?q= is every task.
 // Pre-organization URLs (/dashboard, /organization, /projects/:name/…) are still
@@ -620,8 +631,9 @@ function parseRoute(url) {
     const tab = PROJECT_SCOPED_TABS.includes(seg[2]) ? seg[2] : 'tasks';
     const taskKey = seg[2] === 'tasks' && seg[3] ? seg[3] : null;
     const taskTab = taskKey ? taskTabOf(seg[4]) : null;
+    const attempt = taskKey && attemptFromQuery(query);
     const taskFile = taskKey && seg[4] === 'file' ? fileRouteTarget(query) : null;
-    return { name: 'project', slug: seg[1], tab, taskKey, taskTab, q, legacy: true, ...(taskFile ? { taskFile } : {}) };
+    return { name: 'project', slug: seg[1], tab, taskKey, taskTab, q, legacy: true, ...(attempt ? { attempt } : {}), ...(taskFile ? { taskFile } : {}) };
   }
   // New scheme: /<org>/… — everything is namespaced under the organization slug.
   const org = seg[0];
@@ -640,6 +652,7 @@ function parseRoute(url) {
   const tab = PROJECT_SCOPED_TABS.includes(seg[2]) ? seg[2] : 'tasks';
   const taskKey = seg[2] === 'tasks' && seg[3] ? seg[3] : null;
   const taskTab = taskKey ? taskTabOf(seg[4]) : null;
+  const attempt = taskKey && attemptFromQuery(query);
   const taskFile = taskKey && seg[4] === 'file' ? fileRouteTarget(query) : null;
   const wikiView = tab === 'wiki' ? wikiViewFromQuery(query) : '';
   const filesPath = tab === 'files' ? rawSegments.slice(3).map((part) => decodeRoutePart(part, true)).join('/') : null;
@@ -647,27 +660,35 @@ function parseRoute(url) {
   const filesView = tab === 'files' ? filesViewFromQuery(query) : '';
   // A Task store entry, opened to read before running or installing it.
   const storeKey = seg[2] === 'store' && seg[3] ? seg[3] : null;
-  return { name: 'project', org, slug: seg[1], tab, taskKey, taskTab, q, ...(taskFile ? { taskFile } : {}),
+  return { name: 'project', org, slug: seg[1], tab, taskKey, taskTab, q, ...(attempt ? { attempt } : {}), ...(taskFile ? { taskFile } : {}),
     ...(wikiView ? { wikiView } : {}), ...(storeKey ? { storeKey } : {}), ...(filesPath !== null ? { filesPath, filesView } : {}) };
 }
 
+function attemptFromQuery(query) {
+  const attempt = query.get('attempt') || '';
+  return /^[1-9]\d{0,8}$/.test(attempt) ? Number(attempt) : null;
+}
+
 function filesViewFromQuery(query) {
-  return query.get('task') ? `task:${query.get('task')}` : query.get('branch') ? `branch:${query.get('branch')}` : '';
+  return query.get('task') ? `task:${query.get('task')}` : query.get('branch') ? `branch:${query.get('branch')}` : query.has('offline') ? 'offline'
+    : query.get('from') ? `from:${query.get('from')}` : '';
 }
 
 // Which branch the project wiki shows is part of the page, so it lives in the
-// URL: `?task=<num>` (a task's live checkout) or `?branch=<name>`; the open
-// entry rides in the hash.
+// URL: `?task=<num>` (a task's live checkout; an attempt other than the
+// principal by its id) or `?branch=<name>`; the open entry rides in the hash.
+// `?from=<task>` is a link that task wrote without naming a branch: the page
+// opens it on that task's branch, or the default once it has landed: the
+// server resolves it on every read, so it stays in the URL.
 function wikiViewFromQuery(query) {
-  const task = query.get('task'), branch = query.get('branch');
-  return task ? `task:${task}` : branch ? `branch:${branch}` : '';
+  const task = query.get('task'), branch = query.get('branch'), from = query.get('from');
+  return task ? `task:${task}` : branch ? `branch:${branch}` : from ? `from:${from}` : '';
 }
 
 function wikiRoute(pid, view = '', entry = '') {
   const [kind, ...rest] = String(view).split(':');
   const value = rest.join(':');
-  const query = kind === 'task' && value ? `?task=${encodeURIComponent(value)}`
-    : kind === 'branch' && value ? `?branch=${encodeURIComponent(value)}` : '';
+  const query = (kind === 'task' || kind === 'branch' || kind === 'from') && value ? `?${kind}=${encodeURIComponent(value)}` : '';
   return `${projectRoute(pid, 'wiki')}${query}${entry ? `#${encodeURIComponent(entry)}` : ''}`;
 }
 
@@ -685,9 +706,10 @@ function orgFilesRoute(org = currentOrg()) { return globalRoute('orgfiles', org)
 function filesProjectId() { return S.tab === 'orgfiles' ? S.filesProjectId || null : S.projectId; }
 function isFilesTab(tab = S.tab) { return tab === 'files' || tab === 'orgfiles'; }
 function filesViewQuery(view, lead = '&') {
+  if (view === 'offline') return `${lead}offline`;
   const [kind, ...rest] = String(view || '').split(':');
   const value = rest.join(':');
-  return (kind === 'task' || kind === 'branch') && value ? `${lead}${kind}=${encodeURIComponent(value)}` : '';
+  return (kind === 'task' || kind === 'branch' || kind === 'from') && value ? `${lead}${kind}=${encodeURIComponent(value)}` : '';
 }
 
 function fileRouteTarget(query) {
@@ -797,6 +819,30 @@ async function resolveProjectTaskKey(projectId, key) {
   return local ? local.id : key; // raw-id fallback
 }
 
+// What a task address names: {id, num, projectId, attempt}. `attempt` is set when
+// the address pins one: by its number, or (an old link) by the id of an attempt
+// other than the principal. A draft has no number, so its id stands.
+async function resolveTaskAddress(projectId, key, attempt) {
+  if (!/^\d+$/.test(key)) {
+    const group = S.attemptGroup?.attempts?.find((t) => t.id === key && t.num != null);
+    if (group) return { id: key, num: group.num, projectId: group.projectId,
+      ...(key !== S.attemptGroup.principalAttemptId ? { attempt: group.attemptNumber } : {}) };
+    const listed = (S.tasks || []).find((t) => t.id === key); // lists hold principals only
+    if (listed) return { id: key, num: listed.num, projectId: listed.projectId };
+    // One the server does not know (deleted, not readable) opens all the same: the page says so.
+    const found = await api(`/api/tasks/${encodeURIComponent(key)}/address`).catch(() => null);
+    return found?.id === key ? found : { id: key };
+  }
+  if (!attempt) {
+    const id = await resolveProjectTaskKey(projectId, key);
+    return id ? { id, num: Number(key), projectId } : null;
+  }
+  const known = [...(S.attemptGroup?.attempts || []), ...(S.tasks || []), ...(S.searchResult?.tasks || [])]
+    .find((t) => t.projectId === projectId && String(t.num) === key && t.attemptNumber === attempt);
+  const id = known?.id || (await api(`/api/projects/${projectId}/tasks/by-num/${key}?attempt=${attempt}`).catch(() => null))?.id;
+  return id ? { id, num: Number(key), projectId, attempt } : null;
+}
+
 // Cross-project/organization navigation may genuinely need data that is not in
 // memory. It still owns the main cell synchronously, so the previous page never
 // masquerades as an ignored click while those requests run.
@@ -815,6 +861,8 @@ async function applyRoute() {
   const routePath = location.pathname;
   const routeIsCurrent = () => S.routeEpoch === routeEpoch && location.pathname === routePath;
   const r = parseRoute(currentPath());
+  // The to-do overlay belongs to the page it was opened on.
+  if (S.todoOverlay && S.todoOverlay.path !== routePath) closeTodoOverlay();
   S.storeOpen = r.storeKey || null;
   const renamed = renamedOrganizationPath(r);
   if (renamed) return go(renamed, { replace: true });
@@ -921,10 +969,11 @@ async function applyRoute() {
   if (r.legacy) {
     const dest = r.taskKey
       ? r.taskFile
-        ? `${projectBase(proj.id)}/tasks/${r.taskKey}/file?${fileTargetQuery(r.taskFile)}`
-        : `${projectBase(proj.id)}/tasks/${r.taskKey}${r.taskTab ? `/${r.taskTab}` : ''}`
+        ? taskFileAddress(taskAddress(projectBase(proj.id), { num: r.taskKey, attempt: r.attempt }), r.taskFile)
+        : taskAddress(projectBase(proj.id), { num: r.taskKey, attempt: r.attempt }, r.taskTab)
       : projectRoute(proj.id, r.tab, r.q);
-    return go(dest, { replace: true });
+    // A task's `#message-…` (a link to one message) goes with it.
+    return go(`${dest}${r.taskKey ? location.hash : ''}`, { replace: true });
   }
   const pid = proj.id;
   const sameProject = pid === S.projectId;
@@ -1008,16 +1057,22 @@ async function applyRoute() {
   // is loaded re-reads none of it, so opening or j/k-walking tasks costs only the
   // task's own reads (UI-6); the list refreshes it when shown again. First visits
   // and cross-project routes wait so they never render foreign tags.
-  if (!(r.taskKey || r.storeKey) || !projectOrganizationLoaded) await (organizationRead || loadOrg().catch(() => false));
+  // Boot read them for this first route a moment ago (readInitialList).
+  const readAtBoot = S.initialListReads === pid && S.orgProjectId === pid;
+  if ((!(r.taskKey || r.storeKey) || !projectOrganizationLoaded) && !readAtBoot) await (organizationRead || loadOrg().catch(() => false));
   if (!routeIsCurrent()) return;
   if (r.storeKey) return applyStoreTaskRoute(pid, r.storeKey, routeIsCurrent);
   // Resolve the open task from the URL BEFORE painting, so a permalink paints once
   // (its task page), not the list with a page swapped in a beat later.
-  let taskId = null;
+  let taskId = null, taskRef = null;
   if (r.taskKey) {
-    taskId = await resolveProjectTaskKey(pid, r.taskKey);
+    taskRef = await resolveTaskAddress(pid, r.taskKey, r.attempt);
     if (!routeIsCurrent()) return;
-    if (!taskId) toast(`Task #${r.taskKey} not found`, true);
+    // An id names a task wherever it is: under another project, its own address opens it.
+    if (taskRef?.projectId && taskRef.projectId !== pid && !r.taskFile && projectById(taskRef.projectId))
+      return go(taskAddress(projectBase(taskRef.projectId), taskRef, r.taskTab), { replace: true });
+    taskId = taskRef?.id ?? null;
+    if (!taskId) toast(`Task #${r.taskKey}${r.attempt ? ` (attempt ${r.attempt})` : ''} not found`, true);
   }
   S.tab = tab;
   if (!taskId) closeTaskDom();
@@ -1025,16 +1080,19 @@ async function applyRoute() {
     // The list is query-driven and the URL owns the query: a pasted, bookmarked,
     // reloaded or Back-navigated link paints the same filtered/grouped/sorted view.
     S.search = incomingListQuery;
-    await (listSearch || runSearch().catch(() => {}));
+    await (listSearch || routeSearch().catch(() => {}));
     if (!routeIsCurrent()) return;
   }
   // An agent's cited file (/tasks/<n>/file?path=…&line=…) opens in Files.
   if (taskId && r.taskFile) return openCitedFile(taskId, r.taskFile, routeIsCurrent);
   renderRail();
   if (taskId) {
-    if (S.selected !== taskId) return openTask(taskId, r.taskTab, r.taskKey === taskId);
-    S.viewingAttempt = r.taskKey === taskId ? taskId : null;
-    if (r.taskTab) S.taskTab = r.taskTab;
+    S.taskRef = { ...taskRef, at: currentPath() };
+    const pinned = !!taskRef.attempt;
+    if (S.selected !== taskId) return openTask(taskId, r.taskTab, pinned);
+    S.viewingAttempt = pinned ? taskId : null;
+    S.taskTab = r.taskTab; // the bare address is the default view (renderTaskPage picks it)
+    syncTaskAddress();
     showDraftPage(taskId);
     return renderTaskPage();
   }
@@ -1070,21 +1128,56 @@ async function applyListRoute(tab, scope, r, routeIsCurrent) {
   const fields = S.fields.length || !readable ? null
     : api(`/api/search/fields?projectId=${encodeURIComponent(readable.id)}`).then((value) => { S.fields = value || []; }).catch(() => {});
   const views = tab === 'home' && S.orgViewsFor !== S.organizationId ? loadOrgViews() : null;
-  await Promise.all([runSearch().catch(() => {}), fields, views]);
+  await Promise.all([routeSearch().catch(() => {}), fields, views]);
   if (!routeIsCurrent() || S.tab !== tab) return;
   renderMain();
 }
 
-// The permalink for a task (/<org>/<project>/tasks/:num) — used for in-place
-// navigation and for "open in a new tab" (Ctrl/⌘-click, middle-click). It stays
-// free of the list's ?q=: a task link is about the task, and the query you came
-// from is remembered in S.returnRoute (and in the history entry behind you).
-function taskUrl(id, record) {
-  const rec = record || taskRecord(id);
-  const p = projectById(rec?.projectId || S.projectId);
-  // A search row standing in through another attempt opens that attempt, not the principal.
-  const keyPart = S.viewingAttempt !== id && rec && rec.num != null && !rec.otherAttempt ? String(rec.num) : id;
-  return p ? `${projectBase(p.id)}/tasks/${keyPart}` : currentPath();
+// A task's one address, as the server writes it (src/domain/console-links.ts
+// taskPath; tests/console-links.test.ts holds them together): its number, the
+// view someone chose (never Chat, which opens by default), and `?attempt=` for
+// one attempt. Only what has no number (a draft, a task's pull request) is
+// named by its id. Every task link in the console is made here.
+function taskAddress(base, task, tab) {
+  const key = task.num ?? encodeURIComponent(task.id);
+  return `${base}/tasks/${key}${tab && tab !== 'checkin' ? `/${tab}` : ''}${task.num != null && task.attempt ? `?attempt=${task.attempt}` : ''}`;
+}
+
+// The permalink for a task — used for in-place navigation and for "open in a
+// new tab" (Ctrl/⌘-click, middle-click). It stays free of the list's ?q=: a
+// task link is about the task, and the query you came from is remembered in
+// S.returnRoute (and in the history entry behind you). `record` is whatever
+// names the task: its record, or just {num, projectId}.
+function taskUrl(id, record, tab) {
+  const open = S.taskRef?.id === id ? S.taskRef : null;
+  const rec = record || taskRecord(id) || open;
+  const p = projectById(rec?.projectId || open?.projectId || S.projectId);
+  return p ? taskAddress(projectBase(p.id), { id, num: rec?.num ?? open?.num, attempt: taskUrlAttempt(id, rec) }, tab) : currentPath();
+}
+// The attempt a task's address names: the one the open page is pinned to, or
+// one that is not its task's principal, which the number alone would not open.
+function taskUrlAttempt(id, rec) {
+  const group = S.attemptGroup?.attempts?.some((t) => t.id === id) ? S.attemptGroup : null;
+  const numbered = group?.attempts.find((t) => t.id === id).attemptNumber;
+  if (S.viewingAttempt === id) return group?.attempts.length === 1 ? undefined : numbered ?? S.taskRef?.attempt ?? rec?.attemptNumber;
+  if (S.selected === id) return undefined; // the number follows the principal, and so does its page
+  if (group) return group.principalAttemptId === id ? undefined : numbered;
+  return rec?.attempt ?? (rec?.otherAttempt ? rec.attemptNumber : undefined);
+}
+
+// The open task's address is always its readable one: an old link (its id, or
+// /checkin) is replaced in place, with no reload and no history entry, as is a
+// draft's id once it has a number. Only while the address is the one this page
+// opened at: the URL leads, and may already name where the reader goes next.
+function syncTaskAddress(tab = parseRoute(currentPath()).taskTab) {
+  if (!S.selected || S.taskRef?.id !== S.selected || S.taskRef.at !== currentPath()) return;
+  const address = new URL(taskUrl(S.selected, null, visibleTaskTabs().some((t) => t.key === tab) ? tab : null), location.origin);
+  const url = new URL(location.href);
+  url.pathname = address.pathname;
+  url.searchParams.delete('attempt');
+  if (address.searchParams.has('attempt')) url.searchParams.set('attempt', address.searchParams.get('attempt'));
+  if (url.href !== location.href) history.replaceState(history.state, '', `${url.pathname}${url.search}${url.hash}`);
+  S.taskRef = { ...S.taskRef, attempt: Number(address.searchParams.get('attempt')) || undefined, at: currentPath() };
 }
 
 // True when a click means "open in a new tab/window" by browser convention: any
@@ -1275,13 +1368,27 @@ const NODES = [
 ];
 
 // Harness → model choices for the model field (free text also allowed).
-// `mock` is a hermetic test adapter, not a user-selectable agent; Kimi Code and
-// Grok Build are not admitted by the server, so their models run through OpenCode.
-const AGENT_PROVIDERS = ['claude', 'codex', 'opencode'];
+// `mock` is a hermetic test adapter, not a user-selectable agent; Grok Build is
+// not admitted by the server, so its models run through OpenCode. Kimi Code and
+// Antigravity are offered only where their plans' switches are on (PLAN_FLAGS).
+const AGENT_PROVIDERS = ['claude', 'codex', 'opencode', 'kimi', 'antigravity'];
+// Plans the operator turns on one by one (server: feature-flags.ts, planFlag):
+// a harness, an API-key vendor, or a subscription signed in through OpenCode.
+const PLAN_FLAGS = {
+  harness: { kimi: 'kimi-code-login', antigravity: 'antigravity-login' },
+  key: { kimi: 'kimi-code-login', 'alibaba-coding-plan': 'qwen-coding-plan', 'alibaba-coding-plan-cn': 'qwen-coding-plan' },
+  opencode: { xai: 'supergrok-login', openai: 'chatgpt-opencode-login' },
+};
+const featureOn = (flag, organizationId = S.organizationId) => !flag || (organizationById(organizationId)?.features || []).includes(flag);
+/** The harnesses this organization may pick. */
+const offeredHarnesses = () => AGENT_PROVIDERS.filter((provider) => featureOn(PLAN_FLAGS.harness[provider]));
 const MODELS = {
   claude: ['default', 'opus[1m]', { id: 'claude-opus-5-5', displayName: 'Opus 5.5' }, { id: 'claude-fable-5-2', displayName: 'Fable 5.2' }, { id: 'claude-fable-5-1', displayName: 'Fable 5.1' }, { id: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5' }, { id: 'claude-haiku-5-5', displayName: 'Haiku 5.5' }, 'sonnet', 'haiku'],
-  codex: ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini'],
+  codex: ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'],
   opencode: ['kimi/k3', 'kimi/kimi-for-coding', 'openai/gpt-5.5', 'anthropic/claude-sonnet-5', 'google/gemini-3-pro', 'xai/grok-code-fast-1'],
+  kimi: [{ id: 'kimi-for-coding', displayName: 'Kimi for coding' }],
+  antigravity: [{ id: 'gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen' }, { id: 'gemini-4-carbon', displayName: 'Gemini 4 Carbon' },
+    { id: 'gemini-4-neon', displayName: 'Gemini 4 Neon' }, { id: 'gemini-3.8-flash', displayName: 'Gemini 3.8 Flash' }],
 };
 const agentProviderChoice = (provider) => AGENT_PROVIDERS.includes(provider) ? provider : AGENT_PROVIDERS[0];
 function modelOptions(provider) {
@@ -1337,7 +1444,7 @@ function inferHarness(model) {
   if (m.includes('/')) return 'opencode';
   if (/^(?:claude-|opus|sonnet|haiku|fable|mythos|default$)/.test(m)) return 'claude';
   if (/^(?:gpt-|o\d|codex)/.test(m)) return 'codex';
-  return AGENT_PROVIDERS.find((provider) => modelOptions(provider).some((option) => modelIdOf(option) === model)) || '';
+  return offeredHarnesses().find((provider) => modelOptions(provider).some((option) => modelIdOf(option) === model)) || '';
 }
 function parseModelRef(text, fallbackProvider) {
   const parts = String(text || '').trim().split(':').map((part) => part.trim());
@@ -1352,7 +1459,7 @@ function parseModelRef(text, fallbackProvider) {
 const formatModelRef = (spec) => [spec?.provider, spec?.model, spec?.effort].filter(Boolean).join(':');
 const modelRefKey = (spec) => `${spec.provider}:${spec.model || ''}:${spec.effort || ''}`;
 // Harnesses by their product names (the stored key stays lowercase).
-const HARNESS_LABELS = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode' };
+const HARNESS_LABELS = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', kimi: 'Kimi Code', antigravity: 'Antigravity' };
 const harnessLabel = (provider) => HARNESS_LABELS[provider] || provider;
 function modelLabel(provider, model) {
   if (!model) return 'Default model';
@@ -1363,7 +1470,20 @@ function modelFaceHtml(spec) {
   if (!spec?.provider) return '';
   return `<span class="mf-harness" data-harness="${esc(spec.provider)}">${esc(harnessLabel(spec.provider))}</span>`
     + `<span class="mf-name">${esc(modelLabel(spec.provider, spec.model))}</span>`
-    + (spec.effort ? `<span class="mf-effort">${esc(spec.effort)}</span>` : '');
+    + (spec.effort ? `<span class="mf-effort${effortTip(spec) ? ' mf-effort-off' : ''}">${esc(spec.effort)}</span>` : '');
+}
+// What the catalog says of a model's effort: its levels, [] when it has no
+// effort setting, undefined when it does not say (a model typed by hand).
+function catalogEffort(provider, model) {
+  const levels = S.modelCatalog?.[provider]?.find((x) => x.id === model)?.effort;
+  return Array.isArray(levels) ? levels : undefined;
+}
+const NO_EFFORT_TIP = 'This model has no effort setting';
+// Why a chosen effort does nothing, when the catalog knows it does nothing.
+function effortTip(spec) {
+  const levels = spec?.effort ? catalogEffort(spec.provider, spec.model) : undefined;
+  if (!levels || levels.includes(spec.effort)) return '';
+  return levels.length ? `This model has no ${spec.effort} effort` : NO_EFFORT_TIP;
 }
 
 // Models someone picks, most frequent and recent first (per browser, like the
@@ -1393,7 +1513,8 @@ function modelFrecency(now = Date.now()) {
 function modelPickerRows(now = Date.now()) {
   const scores = modelFrecency(now);
   const rows = [];
-  for (const provider of AGENT_PROVIDERS) {
+  const harnesses = offeredHarnesses();
+  for (const provider of harnesses) {
     for (const option of modelOptions(provider)) {
       const model = modelIdOf(option);
       if (!model || rows.some((row) => row.provider === provider && row.model === model)) continue;
@@ -1415,7 +1536,7 @@ function modelPickerRows(now = Date.now()) {
     const provider = key.slice(0, key.indexOf(':'));
     const model = key.slice(key.indexOf(':') + 1, key.lastIndexOf(':'));
     const effort = key.slice(key.lastIndexOf(':') + 1);
-    if (!AGENT_PROVIDERS.includes(provider) || !model) continue;
+    if (!harnesses.includes(provider) || !model) continue;
     const row = rows.find((candidate) => candidate.provider === provider && candidate.model === model);
     if (row?.typed) {
       row.score += score;
@@ -1448,7 +1569,7 @@ function filterModelRows(rows, query) {
 const CHART_ICON = '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M2 2v12h12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="6" cy="10" r="1.3" fill="currentColor"/><circle cx="9" cy="6.5" r="1.3" fill="currentColor"/><circle cx="12.5" cy="4.5" r="1.3" fill="currentColor"/><circle cx="11" cy="10.5" r="1.3" fill="currentColor"/></svg>';
 function modelFieldHtml(cls, spec, { placeholder = 'harness:model:effort' } = {}) {
   return `<div class="combo model-field">
-    <input class="${esc(cls)}" value="${esc(formatModelRef(spec))}" aria-label="Model" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false" />
+    <input class="${esc(cls)}" value="${esc(formatModelRef(spec))}" aria-label="Model" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false"${effortTip(spec) ? ` title="${esc(effortTip(spec))}"` : ''} />
     <div class="mf-face" aria-hidden="true">${spec?.provider ? modelFaceHtml(spec) : ''}</div>
     ${S.meta?.modelBenchmarks ? `<button type="button" class="mf-chart" title="Compare models by intelligence, cost and time" aria-label="Compare models">${CHART_ICON}</button>` : ''}
     <button type="button" class="combo-caret" tabindex="-1" aria-label="Show models">▾</button>
@@ -1464,6 +1585,8 @@ function setModelField(root, spec) {
   const input = modelFieldInput(root);
   if (!input) return;
   input.value = formatModelRef(spec);
+  // The face lets the pointer through to the input, so the input says why.
+  if (effortTip(spec)) input.title = effortTip(spec); else input.removeAttribute('title');
   const face = root.querySelector('.mf-face');
   if (face) face.innerHTML = spec?.provider ? modelFaceHtml(spec) : '';
 }
@@ -1485,7 +1608,10 @@ function wireModelField(field, { fallbackProvider } = {}) {
         <span class="mf-row-name" title="${esc(row.description || row.model)}">${esc(row.label)}${row.label !== row.model ? ` <code>${esc(row.model)}</code>` : ''}</span>
         <span class="mf-efforts">${row.efforts.length ? ['', ...EFFORT_ORDER].map((effort) => effort && !row.efforts.includes(effort)
           ? `<span class="mf-effort-chip mf-effort-gap" aria-hidden="true">${esc(effort)}</span>`
-          : `<button type="button" tabindex="-1" class="mf-effort-chip${effort === (row.effort || '') && (effort || row.isCurrent) ? ' on' : ''}" data-effort="${esc(effort)}"${effort ? '' : ' title="Provider default"'}>${esc(effort || 'auto')}</button>`).join('') : ''}</span>
+          : `<button type="button" tabindex="-1" class="mf-effort-chip${effort === (row.effort || '') && (effort || row.isCurrent) ? ' on' : ''}" data-effort="${esc(effort)}"${effort ? '' : ' title="Provider default"'}>${esc(effort || 'auto')}</button>`).join('')
+          // In the "auto" slot, the other slots kept so it lines up with the chips above.
+          : catalogEffort(row.provider, row.model)?.length === 0 ? `<span class="mf-effort-chip mf-effort-none" title="${NO_EFFORT_TIP}" aria-label="${NO_EFFORT_TIP}">auto</span>`
+            + EFFORT_ORDER.map((effort) => `<span class="mf-effort-chip mf-effort-gap" aria-hidden="true">${effort}</span>`).join('') : ''}</span>
       </div>`).join('')
       : '<div class="combo-empty">No matching models — any harness:model:effort works</div>';
     menu.querySelector('.mf-row.active')?.scrollIntoView({ block: 'nearest' });
@@ -2086,12 +2212,12 @@ function renderField(f, own, inherited, withChips, alt, agentOpts) {
     // For the prompt field, pasted images render inside the box (below the text),
     // growing it as needed — rather than in a separate "Images" section.
     if (withChips)
-      // The prompt box's clean bottom row: the wiki context as chips (seeded
-      // elsewhere with the default [[proj:tag:default]] / [[org:tag:default]]), so
-      // the user sees (and can remove) what's inlined by default; [[ adds more.
-      return `<div class="form-row" data-row="${esc(f.name)}">${label}<div class="prompt-field">${ta}<div class="img-chips attachment-chips" id="tf-chips" style="display:none"></div>
-        <div class="prompt-attach-row"><label class="attach-file-button" tabindex="0">Attach files<input id="tf-files" type="file" multiple hidden></label>${policyTip('Drop or paste files here (25 MB each, 50 MB per task). Type [[ to add a wiki page.')}${micButtonHtml('prompt')}</div>
-        <div class="prompt-context-row"><span class="pc-prefix">Context</span>${policyTip('Wiki pages the agent reads before it starts.')}<input type="hidden" id="tf-context"><span class="pc-chips" id="tf-context-chips"></span><textarea id="tf-context-add" class="prompt-context" rows="1" spellcheck="false" aria-label="Add wiki context" placeholder="type [[ to attach a wiki page, label, or folder"></textarea></div></div></div>`;
+      // The composer, and below it the wiki context as chips (seeded elsewhere
+      // with the default [[proj:tag:default]] / [[org:tag:default]]), so the user
+      // sees (and can remove) what's inlined by default; [[ adds more.
+      return `<div class="form-row" data-row="${esc(f.name)}">${label}${composerHtml({ field: ta, id: 'tf', mic: 'prompt',
+        tip: 'Drop or paste files here (25 MB each, 50 MB per task). Type [[ to add a wiki page.',
+        after: `<div class="prompt-context-row"><span class="pc-prefix">Context</span>${policyTip('Wiki pages the agent reads before it starts.')}<input type="hidden" id="tf-context"><span class="pc-chips" id="tf-context-chips"></span><textarea id="tf-context-add" class="prompt-context" rows="1" spellcheck="false" aria-label="Add wiki context" placeholder="type [[ to attach a wiki page, label, or folder"></textarea></div>` })}</div>`;
     return `<div class="form-row" data-row="${esc(f.name)}">${label}${ta}</div>`;
   }
   if (f.type === 'boolean')
@@ -2295,7 +2421,7 @@ function agentBlockHtml(prefix, spec, opts) {
     ${opts.fork === false ? '' : `<label class="af-resume-toggle"><input type="checkbox" class="af-resume-enabled" ${resumeEnabled ? 'checked' : ''}> Fork a previous agent</label>
     <div class="af-resume-panel" ${resumeEnabled ? '' : 'hidden'}>
       <button type="button" class="btn sm af-resume-pick">⌕ Search tasks to fork from…</button>
-      <div class="af-resume-chosen" data-resume="${esc(JSON.stringify(spec?.resumeFrom?.taskId ? { taskId: spec.resumeFrom.taskId, role: spec.resumeFrom.role } : null))}">${spec?.resumeFrom?.taskId ? resumeChosenInner(spec.resumeFrom) : ''}</div>
+      <div class="af-resume-chosen" data-resume="${esc(JSON.stringify(spec?.resumeFrom?.taskId ? { taskId: spec.resumeFrom.taskId, role: spec.resumeFrom.role, at: spec.resumeFrom.at } : null))}">${spec?.resumeFrom?.taskId ? resumeChosenInner(spec.resumeFrom) : ''}</div>
       <input class="af-resume-session" placeholder="${hostLocal() ? '...or paste a share link or provider conversation ID' : '...or paste a share link'}" title="ChatGPT, Claude, Gemini, Grok, Perplexity, DeepSeek, Le Chat, Poe, Kimi, Qwen or ${siteNameMarkup()}" value="${esc(spec?.resumeFrom?.sessionId || spec?.resumeFrom?.upload?.share || '')}" />
       ${resumeCheckHtml(spec?.resumeFrom?.upload?.share ? { ok: spec.resumeFrom.upload } : undefined)}
       <div class="af-resume-import-row">
@@ -2352,7 +2478,8 @@ function agentAuthoritySummary(authority, projects = S.projects) {
   const parts = authorization ? [authorization.scope === 'projects' && !authorization.projectIds?.length
     ? `${authorizationSummary(authorization, projects).replace(/ · $/, '')} · its project` : authorizationSummary(authorization, projects)] : [];
   const credentials = (authority.credentialGrants || []).length;
-  if (credentials) parts.push(`${credentials} credential${credentials === 1 ? '' : 's'}`);
+  if ((authority.credentialGrants || []).includes('use-credential:*')) parts.push('every credential');
+  else if (credentials) parts.push(`${credentials} credential${credentials === 1 ? '' : 's'}`);
   const payments = authority.paymentPolicy;
   // Only what it holds: no cards is the default, not news.
   if (payments?.cardIds?.length) parts.push(`${payments.cardIds.length} card${payments.cardIds.length === 1 ? '' : 's'}`);
@@ -2734,7 +2861,7 @@ async function checkConversationShare(url) {
     body: JSON.stringify({ url }),
   });
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body?.error || `couldn't read this link (HTTP ${res.status})`);
+  if (!res.ok) throw failedResponse(res, body);
   return body;
 }
 
@@ -2749,6 +2876,40 @@ function readResume(box) {
   if (upload && !upload.share) return { upload };
   try { return JSON.parse(box.querySelector('.af-resume-chosen')?.dataset.resume || 'null') || undefined; } catch {}
   return undefined;
+}
+
+// Where a fork at a message starts, as its draft says: the reply it follows,
+// what it leaves out to start there, files that are not from that point, and
+// an agent that cannot take the session as it is.
+function forkPointHtml(fork, provider) {
+  const point = fork?.point;
+  if (!point) return '';
+  const files = fork.files;
+  const notes = [
+    ...(point.skipped ? [`Starts at the end of a turn: ${point.skipped} earlier message${point.skipped === 1 ? '' : 's'} left out`] : []),
+    ...(files && !files.exact ? [`Files are from ${files.at ? new Date(files.at).toLocaleString() : 'when this starts'}, after this message`] : []),
+    ...(point.provider && provider && point.provider !== provider
+      ? ['A different agent starts from a converted copy of the conversation, not the session itself'] : []),
+  ];
+  const after = point.after ? `<span class="fork-point-after" title="${esc(point.after.text)}">after “${esc(point.after.text)}”${
+    Number(point.after.ts) > 100000000000 ? ` · ${esc(conversationTime(point.after.ts))}` : ''}</span>` : '';
+  return `${after}${notes.map((note) => `<span class="fork-point-note">${esc(note)}</span>`).join('')}`;
+}
+
+// Kept in the opened form, where the chosen source and the agent can change.
+function wireForkPoint(root, fork) {
+  const box = root?.querySelector('.agent-field[data-agent="do"], .agent-field[data-agent="unified"]');
+  if (!fork?.point || !box) return;
+  const line = document.createElement('div');
+  line.className = 'fork-point-info';
+  const paint = () => {
+    const same = readResume(box)?.at === fork.point.at;
+    const base = root.querySelector('[data-field="base"]')?.value;
+    line.innerHTML = same ? forkPointHtml(base && base !== fork.base ? { ...fork, files: undefined } : fork, readAgentSpec(box).provider) : '';
+  };
+  box.querySelector('.af-resume-chosen')?.after(line);
+  root.addEventListener('change', paint);
+  paint();
 }
 
 function readAgentSpec(box) {
@@ -3409,8 +3570,9 @@ async function saveTaskAuthorization(taskId, projectId, values) {
  * can (redirecting the request, POST /api/tasks/:id/escalate). Resolves true to
  * go ahead with the confirmation. */
 async function confirmMergeRights(action, v) {
-  const authorizingMerge = v?.stage === 'merge' && v.waitingFor?.kind === 'human';
-  if (action !== 'confirm' || !v?.taskId || !(hasOpenPullRequest(v) || authorizingMerge)) return true;
+  // Retry CI on a CI hold reruns checks; it authorizes no merge.
+  const authorizingMerge = v?.stage === 'merge' && v.waitingFor?.kind === 'human' && v.waitingFor.reason !== 'ci';
+  if (action !== 'confirm' || !v?.taskId || v.waitingFor?.reason === 'ci' || !(hasOpenPullRequest(v) || authorizingMerge)) return true;
   let answer;
   try { answer = await api(`/api/tasks/${v.taskId}/merge-eligibility`); } catch { return true; }
   if (!answer?.blocked) return true;
@@ -4156,9 +4318,84 @@ function api(path, opts = {}) {
   return request;
 }
 
-async function fetchApi(path, opts = {}) {
+// `timeoutMs`: a read that has not answered by then fails (AbortSignal.timeout),
+// so what waits on it ends in its error path instead of waiting for ever.
+let requestsHeldUntil = 0;
+// What the page reads by itself (live updates, polling) goes through here: at
+// once, or while the network is limited, each once when that lifts. What the
+// person does never does: it is always sent, and a refusal says when to retry.
+// A page out of sight reads nothing by itself either, but its inbox (the tab's
+// title count, a notification and its sound): what live messages ask it to read
+// waits, each read once, until it is looked at (wiki features/live-updates).
+// A reconnected socket's missed messages are one burst: what they ask for is
+// read once it has ended (`hello`), not as each arrives.
+const heldReads = new Map();
+const READS_WHILE_HIDDEN = new Set(['inbox']);
+let wsReplaying = false;
+function automatic(name, run) {
+  if (requestsHeldUntil <= Date.now() && !wsReplaying && !(document.hidden && !READS_WHILE_HIDDEN.has(name))) return run();
+  heldReads.set(name, run);
+}
+// Shown again, or caught up: what waited runs now, each once (a limit keeps them until it lifts).
+function releaseHeldReads() {
+  if (requestsHeldUntil > Date.now() || wsReplaying) return;
+  const reads = [...heldReads];
+  heldReads.clear();
+  for (const [name, read] of reads) automatic(name, read);
+}
+function retryAfterMs(res) {
+  const value = res.headers.get('retry-after') || '';
+  const ms = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+  return ms > 0 ? ms : undefined;
+}
+function waitText(ms) {
+  const seconds = Math.max(1, Math.ceil(ms / 1000));
+  const [n, unit] = seconds < 90 ? [seconds, 'second'] : seconds < 5400 ? [Math.ceil(seconds / 60), 'minute'] : [Math.ceil(seconds / 3600), 'hour'];
+  return `${n} ${unit}${n === 1 ? '' : 's'}`;
+}
+// What is limited and when to try again. An empty answer is the edge's shared limit.
+// A limit that gives advice of its own and no time keeps its words: waiting may not lift it.
+function rateLimitError(res, body) {
+  const told = retryAfterMs(res);
+  if (!told && body?.error) return Object.assign(new Error(body.error.charAt(0).toUpperCase() + body.error.slice(1)), { status: 429, code: body.code });
+  const ms = told || 5_000;
+  const said = String(body?.error || 'Too many requests from this network').replace(/[;,.]? *(?:please )?(?:try|wait) (?:again|a|in)\b.*$/i, '').replace(/[.;]$/, '');
+  return Object.assign(new Error(`${said.charAt(0).toUpperCase()}${said.slice(1)}. Try again in ${waitText(ms)}.`),
+    { status: 429, retryAfterMs: ms, code: body?.code || (body ? undefined : 'network_limit') });
+}
+// The limit everything on this network shares: this page refreshes nothing by
+// itself until it lifts, then catches up once, at its own moment (other tabs
+// wait too). `api` shares identical reads, so a held one costs nothing twice.
+function holdRequests(ms) {
+  const first = requestsHeldUntil <= Date.now();
+  requestsHeldUntil = Math.max(requestsHeldUntil, Date.now() + ms);
+  if (first) setTimeout(function lift() {
+    const left = requestsHeldUntil - Date.now();
+    if (left > 0) return void setTimeout(lift, left);
+    const reads = [...heldReads];
+    heldReads.clear();
+    for (const [name, read] of reads) automatic(name, read);
+    resumeAfterLimit();
+  }, ms + Math.random() * 5_000);
+}
+// Reads refused while the limit held were lost, not waiting: read the page again once.
+function resumeAfterLimit() {
+  if (S.user) reloadShown();
+}
+
+// Why a request failed, in words; `exact` is what a report of it says.
+function failedResponse(res, body) {
+  if (res.status !== 429) return Object.assign(new Error(body?.error || plainError(`HTTP ${res.status}`)),
+    { status: res.status, ...(body?.error ? {} : { exact: `HTTP ${res.status}` }) });
+  const error = rateLimitError(res, body);
+  if (error.code === 'network_limit') holdRequests(error.retryAfterMs);
+  return error;
+}
+
+async function fetchApi(path, { timeoutMs, ...opts } = {}) {
   const res = await feedbackFetch(path, {
     ...opts,
+    ...(timeoutMs && !opts.signal ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
     headers: { 'content-type': 'application/json', ...(S.token ? { authorization: `Bearer ${S.token}` } : {}),
       ...(S.clientId ? { 'x-tavya-client': S.clientId } : {}), ...(opts.headers || {}) },
   });
@@ -4169,9 +4406,9 @@ async function fetchApi(path, opts = {}) {
   }
   const ct = res.headers.get('content-type') || '';
   const body = ct.includes('json') ? await res.json() : await res.text();
+  if (res.status === 429) throw failedResponse(res, body);
   if (!res.ok) {
-    const error = new Error(body?.error || `HTTP ${res.status}`);
-    error.status = res.status;
+    const error = failedResponse(res, body);
     if (body && typeof body === 'object') Object.assign(error, body);
     throw error;
   }
@@ -4202,7 +4439,7 @@ function postAttachment(kind, body, projectId, upload) {
       let out = {};
       try { out = JSON.parse(xhr.responseText); } catch {}
       if (xhr.status >= 200 && xhr.status < 300) resolve(out); // ImageRef | FileRef
-      else reject(new Error(out?.error || `upload failed (HTTP ${xhr.status})`));
+      else reject(failedResponse({ status: xhr.status, headers: new Headers({ 'retry-after': xhr.getResponseHeader('retry-after') || '' }) }, out));
     };
     xhr.onerror = () => reject(new Error(`Couldn’t upload ${body.name || 'the attachment'} — check your connection`));
     xhr.onabort = () => reject(Object.assign(new Error('cancelled'), { cancelled: true }));
@@ -4256,7 +4493,7 @@ async function uploadConversationFile(file) {
     body: file,
   });
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body?.error || `upload failed (HTTP ${res.status})`);
+  if (!res.ok) throw failedResponse(res, body);
   return body;
 }
 
@@ -4343,15 +4580,27 @@ function renderAttachmentChips(container, images = [], files = [], onChange, pro
         upload.cancelled = true;
         upload.abort?.();
         list.splice(list.indexOf(upload), 1);
+        uploadsInFlight.delete(upload);
       }
       renderAttachmentChips(container, images, files, onChange, projectId);
     }),
   );
 }
 
+// Every upload in flight on this page: leaving it (a reload, closing the tab)
+// would lose them, so the browser asks first. Closing a box does not: its
+// uploads go on and land in its draft.
+const uploadsInFlight = new Set();
+if (typeof window !== 'undefined') window.addEventListener('beforeunload', (event) => {
+  if (!uploadsInFlight.size) return;
+  event.preventDefault();
+  event.returnValue = '';
+});
+
 // Starts uploading one file into a prompt's attachment lists; its chip shows
 // at once, through `onChange`, which repaints the chips. Uploads of one prompt
-// go one at a time, so they arrive in the order given.
+// go one at a time, so they arrive in the order given. `projectId` may be a
+// promise (Ask's project, still being read).
 function attachToPrompt(file, { images, files, onChange, projectId, fromClipboard }) {
   const image = !!file.type?.startsWith('image/');
   try {
@@ -4365,15 +4614,17 @@ function attachToPrompt(file, { images, files, onChange, projectId, fromClipboar
   const upload = { key: `upload-${++attachmentUploadSeq}`, image, name: file.name || (image ? 'image' : 'attachment'),
     bytes: file.size, progress: null, preview: image ? URL.createObjectURL(file) : null };
   const previous = list.at(-1)?.done ?? Promise.resolve();
+  uploadsInFlight.add(upload);
   upload.done = previous.then(async () => {
     let kept = null;
     try {
       if (upload.cancelled) return;
       const body = image ? await compactImage(file, fromClipboard) : file;
+      const project = await projectId;
       if (upload.cancelled) return;
       upload.bytes = body.size;
       paintUploadProgress(upload, 0);
-      const ref = await postAttachment(image ? 'attachments' : 'files', body, projectId, upload);
+      const ref = await postAttachment(image ? 'attachments' : 'files', body, project, upload);
       if (upload.cancelled) return;
       if (image) {
         kept = body === file ? upload.preview : URL.createObjectURL(body);
@@ -4383,6 +4634,7 @@ function attachToPrompt(file, { images, files, onChange, projectId, fromClipboar
     } catch (error) {
       if (!upload.cancelled) toast(error.message, true);
     } finally {
+      uploadsInFlight.delete(upload);
       if (list.includes(upload)) list.splice(list.indexOf(upload), 1);
       if (!upload.cancelled) onChange();
       if (upload.preview && upload.preview !== kept) URL.revokeObjectURL(upload.preview);
@@ -4429,12 +4681,70 @@ function wireAttachmentPicker(input, getImages, getFiles, onChange, projectOf = 
     event.preventDefault();
     input.click();
   });
+  // Files from outside the page (Share to tavya) take the same way as picked ones.
+  input._attach = (selected) => {
+    for (const file of selected)
+      attachToPrompt(file, { images: getImages(), files: getFiles(), onChange, projectId: projectOf(), fromClipboard: false });
+  };
   input.addEventListener('change', () => {
     const selected = [...(input.files || [])];
     input.value = '';
-    for (const file of selected)
-      attachToPrompt(file, { images: getImages(), files: getFiles(), onChange, projectId: projectOf(), fromClipboard: false });
+    input._attach(selected);
   });
+}
+
+// ── the composer ─────────────────────────────────────────────────────────────
+// The one box a person writes to agents in: a task's prompt (the task form), a
+// task's message box and Ask. Text with [[ for a wiki page (highlighted,
+// ⌘/Ctrl-click opens it); pictures and files pasted or dropped into it or
+// chosen with Attach files, as chips (a preview, progress while uploading, ✕);
+// the mic; Enter is a new line and ⌘/Ctrl+Enter sends. One markup and one
+// wiring, so the three cannot drift apart again.
+const COMPOSER_TIP = 'Drop or paste files here (25 MB each, 50 MB per message). Type [[ to add a wiki page.';
+// `field`: its textarea's HTML; `id`: ids for the chips and file input (`<id>-chips`,
+// `<id>-files`); `mic`: the dictation key; `buttons`: the end of its bottom row
+// (Send); `inner`: between the text and the chips; `after`: below the bottom row.
+function composerHtml(options) {
+  const { field, id = '', tip = COMPOSER_TIP, mic = '', buttons = '', inner = '', after = '' } = options;
+  const idOf = (part) => (id ? ` id="${esc(id)}-${part}"` : '');
+  return `<div class="prompt-field message-composer">${field}${inner}<div class="img-chips attachment-chips composer-chips"${idOf('chips')} style="display:none"></div>
+    <div class="prompt-attach-row"><label class="attach-file-button" tabindex="0">Attach files<input class="composer-files"${idOf('files')} type="file" multiple hidden></label>${policyTip(tip)}${
+      mic || buttons ? `<span class="followup-buttons">${mic ? micButtonHtml(mic) : ''}${buttons}</span>` : ''}</div>${after}</div>`;
+}
+// Wires a composer (`root`, its .prompt-field or an ancestor). `images`/`files`
+// are the lists its attachments fill; `changed()` runs after each change to
+// them (a draft saves). `project()` is the project they upload to and whose
+// wiki [[ offers (a promise while it is being read). `chips()` finds its chip
+// row, which a repaint may have replaced. `send()`: what ⌘/Ctrl+Enter does.
+// `wiki: false` leaves [[ alone (a shell command's field).
+// Kept fields (retainedComposer) are wired once; a call again repaints the chips.
+function wireComposer(root, { images, files, project, changed = () => {}, chips, send, wiki = true }) {
+  const box = root.matches('.prompt-field') ? root : root.querySelector('.prompt-field');
+  const field = box.querySelector(':scope > textarea, :scope > .wiki-ref-editor > textarea');
+  const chipRow = () => chips?.() || root.querySelector('.composer-chips');
+  const known = () => { const id = project(); return typeof id === 'string' ? id : S.projectId; };
+  const paint = () => renderAttachmentChips(chipRow(), images, files, changed, known());
+  const onChange = () => { paint(); changed(); };
+  // The whole box takes a paste or a drop, not just its text.
+  wirePromptAttachments(box, () => images, () => files, onChange, project);
+  wireAttachmentPicker(root.querySelector('.composer-files'), () => images, () => files, onChange, project);
+  // Registered before the send key, so the [[ menu's Enter picks a page instead.
+  if (wiki) wireWikiMention(field, project);
+  if (send && field && !field.composerSendWired) {
+    field.composerSendWired = true;
+    field.addEventListener('keydown', (event) => {
+      if (!isSendKey(event)) return;
+      event.preventDefault();
+      send();
+    });
+  }
+  paint();
+  return { field, paint };
+}
+/** A message as the composer holds it, once its uploads have landed: `{ text, images?, files? }`. */
+async function composedMessage(text, images, files) {
+  await attachmentsSettled(images);
+  return { text, ...(images.length ? { images: [...images] } : {}), ...(files.length ? { files: [...files] } : {}) };
 }
 
 // Render read-only image thumbnails for a message that carried attachments.
@@ -4525,6 +4835,39 @@ function messageCopyButton(text) {
   return `<button class="msg-copy" data-copy-msg="${esc(text)}" title="Copy message" aria-label="Copy message">${ICON.copy}</button>`;
 }
 
+// Fork the agent as it was at this message. In a shared conversation that is
+// the agent who said it, or whom it was said to; in an inherited part, the
+// source task's. A message no agent was given yet (it has no place in a
+// conversation) has none, nor do steps on the way: a session is cut between turns.
+function messageForkButton(entry, v) {
+  const message = entry.type === 'message' ? entry.message : undefined;
+  const id = message?.id ?? entry.messageId;
+  if (!id || !entry.conversationRole || message?.role === 'system') return '';
+  let role = entry.conversationRole;
+  if (sharedConversation(v)) {
+    if (!message) role = entry.speaker || role;
+    else if (message.role === 'agent') role = message.author || 'do';
+    else if (!entry.inherited) role = (message.to || []).find((to) => to.startsWith('agent:'))?.slice(6) || role;
+  }
+  const tip = message?.role === 'user' ? 'Fork from here: edit this message and send it again in a new task' : 'Fork from here: continue from this point in a new task';
+  return `<button type="button" class="msg-fork" data-fork-at="${esc(id)}" data-fork-task="${esc(v.taskId)}" data-fork-role="${esc(role)}" title="${esc(tip)}" aria-label="Fork from here">${ICON.fork}</button>`;
+}
+
+async function forkFromMessage(button) {
+  if (button.disabled) return;
+  button.disabled = true;
+  const { forkAt: at, forkTask, forkRole: role } = button.dataset;
+  const epoch = S.taskOpenEpoch;
+  try {
+    const draft = await api(`/api/tasks/${encodeURIComponent(forkTask)}/fork-agent`, {
+      method: 'POST', body: JSON.stringify({ at, role, draft: true }) });
+    // Someone who went elsewhere meanwhile finds it among the drafts.
+    if (S.taskOpenEpoch === epoch) await openTaskForm(draft.workflow, draft);
+    else toast('Fork saved as a draft');
+  } catch (error) { toast(error.message, true); }
+  finally { button.disabled = false; }
+}
+
 function wireMessageCopies(root = document) {
   root.querySelectorAll('.msg-copy').forEach((btn) => {
     if (btn.dataset.wired) return;
@@ -4609,8 +4952,12 @@ function plainError(error) {
   if (/^HTTP 50[234]$/.test(text) || /runtime is not ready/i.test(text)) return 'tavya is busy or restarting. Try again in a moment.';
   if (/^HTTP 5\d\d$|^Internal Server Error$/i.test(text)) return 'Something went wrong on our side. Try again in a moment.';
   if (/^HTTP 404$/.test(text)) return 'This no longer exists, or you can’t see it.';
+  if (/^HTTP 403$/.test(text)) return 'You don’t have permission to do that.';
+  if (/^HTTP 413$/.test(text)) return 'That’s too big to send.';
+  if (/^HTTP (?!429)\d{3}$/.test(text)) return 'That didn’t work. Refresh the page and try again.';
   if (/missing capability |^denied: [\w:*.-]+$|capability_denied/.test(text) || error?.code === 'capability_denied') return permissionSentence(text);
-  if (/too many requests/i.test(text)) return 'Too many requests at once. Wait a few seconds and try again.';
+  if (/\btry again in \d+ (?:second|minute|hour)s?\.$/i.test(text)) return text; // a limit that says when it lifts
+  if (/^HTTP 429$|too many requests/i.test(text)) return 'Too many requests at once. Wait a few seconds and try again.';
   const tooLarge = /upload too large \(> (\d+) bytes\)/i.exec(text);
   if (tooLarge) return `That file is too big. The limit is ${Math.round(Number(tooLarge[1]) / 1048576)} MB.`;
   if (/^message too large/i.test(text)) return 'That message is too long. Shorten it, or attach the text as a file.';
@@ -4623,6 +4970,8 @@ function plainError(error) {
     return 'Your GitHub connection has expired. Reconnect GitHub on your profile.';
   // GitHub's own answer, as the server passed it through: its message, in words.
   const github = /GitHub API (\d{3}): ([\s\S]*)$/.exec(text);
+  if (github && (github[1] === '429' || /rate limit/i.test(github[2])))
+    return 'GitHub is limiting how often tavya may ask it. Try again in a few minutes.';
   if (github) {
     let said = github[2].trim();
     try { said = String(JSON.parse(said).message || said); } catch { /* not JSON */ }
@@ -4700,10 +5049,23 @@ function toolsDidNotStart(text) {
 function storageFull(text) { return /storage quota exceeded|organization's storage is full/i.test(String(text || '')); }
 // Where a model login or key is added, with its provider already chosen
 // (Settings → Agents → Add an account; applyAddAccountHint reads `add`).
-const SUBSCRIPTION_LOGINS = new Set(['claude', 'codex']);
-const API_KEY_PROVIDERS = ['anthropic', 'openai', 'google', 'xai', 'kimi', 'moonshotai', 'openrouter', 'groq', 'mistral', 'deepseek'];
+// Subscriptions people sign in to: Claude Code, Codex, Kimi Code and
+// Antigravity natively, the rest through OpenCode (by the vendor OpenCode files
+// them under; the server's OPENCODE_SUBSCRIPTIONS). Each plan behind a switch
+// is listed only where it is on (PLAN_FLAGS).
+const OPENCODE_LOGINS = { 'github-copilot': 'GitHub Copilot', xai: 'SuperGrok', openai: 'ChatGPT (OpenCode)' };
+function subscriptionLogins(organizationId = S.organizationId) {
+  return [['claude', 'Claude Code'], ['codex', 'Codex'],
+    ...Object.entries(OPENCODE_LOGINS).filter(([id]) => featureOn(PLAN_FLAGS.opencode[id], organizationId)),
+    ...[['kimi', 'Kimi Code'], ['antigravity', 'Antigravity']].filter(([id]) => featureOn(PLAN_FLAGS.harness[id], organizationId))];
+}
+const subscriptionLoginNames = () => subscriptionLogins().map(([id, name]) => id === 'codex' ? 'ChatGPT (Codex)' : name);
+const SUBSCRIPTION_LOGINS = new Set(['claude', 'codex', 'github-copilot', 'kimi', 'antigravity']);
+const ALL_API_KEY_PROVIDERS = ['anthropic', 'openai', 'google', 'xai', 'kimi', 'moonshotai', 'openrouter', 'groq', 'mistral', 'deepseek', 'alibaba-coding-plan', 'alibaba-coding-plan-cn'];
+/** The API-key vendors this organization may add. */
+const apiKeyProviders = () => ALL_API_KEY_PROVIDERS.filter((id) => featureOn(PLAN_FLAGS.key[id]));
 function addAccountHref(provider) {
-  const add = SUBSCRIPTION_LOGINS.has(provider) || API_KEY_PROVIDERS.includes(provider) ? `?add=${encodeURIComponent(provider)}` : '';
+  const add = SUBSCRIPTION_LOGINS.has(provider) || apiKeyProviders().includes(provider) ? `?add=${encodeURIComponent(provider)}` : '';
   return `${globalRoute('organization')}${add}#account-add`;
 }
 /** A link from a fix (addAccountHref) chooses the provider to add, once. */
@@ -4714,8 +5076,8 @@ function applyAddAccountHint() {
   params.delete('add');
   history.replaceState(history.state, '', `${location.pathname}${params.size ? `?${params}` : ''}${location.hash}`);
   const login = $('#login-provider'), key = $('#acct-provider');
-  if (login && SUBSCRIPTION_LOGINS.has(provider)) { login.value = provider; $('#login-name')?.focus({ preventScroll: true }); }
-  else if (key && API_KEY_PROVIDERS.includes(provider)) { key.value = provider; $('#acct-name')?.focus({ preventScroll: true }); }
+  if (login && SUBSCRIPTION_LOGINS.has(provider) && login.querySelector(`option[value="${provider}"]`)) { login.value = provider; $('#login-name')?.focus({ preventScroll: true }); }
+  else if (key && apiKeyProviders().includes(provider)) { key.value = provider; $('#acct-name')?.focus({ preventScroll: true }); }
 }
 /** Another login for work that waits on, or was stopped by, a login's limit. */
 function addLoginFix(provider) {
@@ -4795,7 +5157,7 @@ function setupFixes(text, projectId, taskId) {
   if (/waiting ahead of this one for \S+'s |\S+'s? disks take \d+ of (?:their|its) \d+ GB/.test(raw)) return [own];
   // The task's computer ran out of memory: a bigger one, in its Parameters.
   if (taskId && /more memory than it has|ran out of memory and was stopped|out of memory: killed process/i.test(raw))
-    return [{ label: 'Bigger computer', href: `${taskUrl(taskId)}/parameters` }];
+    return [{ label: 'Bigger computer', href: taskUrl(taskId, null, 'parameters') }];
   // Otherwise: the places it names.
   return namedPlaces(raw, projectId, taskId);
 }
@@ -4806,7 +5168,7 @@ function namedPlaces(text, projectId, taskId) {
   const settings = globalRoute('organization');
   const project = projectId ? projectRoute(projectId, 'settings') : '';
   const places = [
-    [/\b(?:in|under) (?:its |this task's |the task's )?Parameters\b/, 'Parameters', taskId && `${taskUrl(taskId)}/parameters`],
+    [/\b(?:in|under) (?:its |this task's |the task's )?Parameters\b/, 'Parameters', taskId && taskUrl(taskId, null, 'parameters')],
     [/Plan & billing/, 'Plan & billing', `${settings}#settings-plan`],
     [/Settings \u2192 Computers?\b/, 'Computers', `${settings}#settings-computers`],
     [/Settings \u2192 Agents\b/, 'Agents', `${settings}#settings-agents`],
@@ -4883,10 +5245,10 @@ document.addEventListener('click', (event) => {
 // The Report action of a failed request's toast (wiki features/error-reports); none where reports go nowhere.
 function reportAction(error) {
   if (!S.meta?.errorReports || !serverSideFailure(error)) return undefined;
-  return { label: 'Report', fn: () => reportShownError({ message: String(error?.message ?? error), where: location.pathname.replace(/\/\d+(?=\/|$)/g, '/:n') }) };
+  return { label: 'Report', fn: () => reportShownError({ message: String(error?.exact ?? error?.message ?? error), where: location.pathname.replace(/\/\d+(?=\/|$)/g, '/:n') }) };
 }
 function serverSideFailure(error) {
-  return Number(error?.status) >= 500 || /^HTTP 5\d\d$|^Internal Server Error$/i.test(String(error?.message ?? error ?? '').trim());
+  return Number(error?.status) >= 500 || /^HTTP 5\d\d$|^Internal Server Error$|^Something went wrong on our side\.|^tavya is busy or restarting\./i.test(String(error?.message ?? error ?? '').trim());
 }
 
 // Why a sign-in was refused, in words: a wrong password is only one reason.
@@ -4904,7 +5266,7 @@ function toast(msg, err = false, action) {
   t.className = 'toast' + (err ? ' err' : '');
   const span = document.createElement('span');
   span.textContent = err ? plainError(msg) : msg;
-  if (span.textContent !== String(msg)) span.title = String(msg); // the exact text, for whoever reports it
+  if (msg?.exact || span.textContent !== String(msg)) span.title = String(msg?.exact ?? msg); // the exact text, for whoever reports it
   t.appendChild(span);
   // An error a setting fixes (storage full, out of compute) links to it; one on tavya's side can be reported.
   if (err && !action) action = setupFix(String(msg?.message ?? msg ?? '')) ?? reportAction(msg);
@@ -4944,7 +5306,7 @@ function toast(msg, err = false, action) {
 function unhandledRequestFailure(reason) {
   const message = String(reason?.message ?? '');
   const request = typeof reason?.status === 'number' || /^(?:Failed to fetch|Load failed|NetworkError)/i.test(message);
-  return request && reason?.status !== 401 && message !== 'unauthorized' ? message || `HTTP ${reason.status}` : '';
+  return request && reason?.status !== 401 && message !== 'unauthorized' ? message || plainError(`HTTP ${reason.status}`) : '';
 }
 window.addEventListener('unhandledrejection', (event) => {
   const message = unhandledRequestFailure(event.reason);
@@ -4995,7 +5357,17 @@ async function checkConsoleRevision() {
   if (document.hidden) return false;
   try {
     const meta = await api('/api/meta');
+    // Where forms may save is the server's to say: a deploy may have changed it.
+    if (S.meta && meta.messageForms && JSON.stringify(meta.messageForms) !== JSON.stringify(S.meta.messageForms)) {
+      S.meta.messageForms = meta.messageForms;
+      if (S.selected && document.querySelector('#ck-thread .ask-form-problem')) scheduleTaskPageRender();
+    }
     if (consoleRevisionChanged(S.meta?.consoleRevision, meta.consoleRevision)) {
+      // A form this console refused may be one the new console shows (formProblemHtml).
+      if (!S.consoleOutdated) {
+        S.consoleOutdated = true;
+        if (S.selected && document.querySelector('#ck-thread .ask-form-problem')) scheduleTaskPageRender();
+      }
       if (S.offeredConsoleRevision !== meta.consoleRevision) {
         S.offeredConsoleRevision = meta.consoleRevision;
         toast('Update available', false, { label: 'Reload', fn: () => location.reload() });
@@ -5008,12 +5380,16 @@ async function checkConsoleRevision() {
   return false;
 }
 
-// A page that was out of sight heard nothing: events and change notices are
-// dropped while hidden, and a phone or a sleeping laptop freezes the page and
-// may lose the socket without a close. So coming back reads again whatever is
-// on screen — when something was dropped, and after any absence long enough
-// for the socket to have died unnoticed — and asks the socket to prove itself
-// quickly instead of showing the old state until the next liveness tick.
+// ── catching up ──────────────────────────────────────────────────────────────
+// One rule (wiki features/live-updates § Catching up): a page applies every
+// live message it receives, shown or not, and what one asks it to read waits
+// while nobody looks (automatic). A socket that dropped reconnects with the
+// last event and notice it had, and is sent what it missed (connectWs); only
+// when that cannot be told does the page read again all it shows (reloadShown).
+// Coming back — shown again, back online, woken from sleep, the app resumed —
+// reads what waited, each once, and asks the socket to prove itself: a phone
+// or a sleeping laptop freezes the page and may lose the socket without a
+// close, and a dead one reconnects and hears what it missed.
 const AWAY_REFRESH_MS = 15_000;
 const RESUME_PONG_WAIT_MS = 3_000;
 let hiddenSince = 0;
@@ -5021,27 +5397,47 @@ function resumeVisibleUpdates() {
   if (document.hidden) { hiddenSince ||= Date.now(); return; }
   const away = hiddenSince ? Date.now() - hiddenSince : 0;
   hiddenSince = 0;
+  catchUp(away >= AWAY_REFRESH_MS);
+}
+// `long`: away long enough for the socket to have died unnoticed: it has 3 s to answer.
+function catchUp(long = true) {
+  if (document.hidden || !S.user) return;
   checkWsLiveness(true);
-  if (away >= AWAY_REFRESH_MS) setTimeout(() => { if (wsPingSentAt && Date.now() - wsPingSentAt >= RESUME_PONG_WAIT_MS) reconnectWs(); }, RESUME_PONG_WAIT_MS);
-  if (S.liveUpdatesStale || away >= AWAY_REFRESH_MS) {
-    S.liveUpdatesStale = false;
+  if (long) setTimeout(() => { if (wsPingSentAt && Date.now() - wsPingSentAt >= RESUME_PONG_WAIT_MS) reconnectWs(); }, RESUME_PONG_WAIT_MS);
+  releaseHeldReads();
+  flushBgRender();
+  // Streamed text arrived out of sight; its bubble shows the latest.
+  if (S.selected) for (const role of Object.keys(S.liveOutput || {})) updateLiveBubble(role);
+  readAsksOnScreen();
+  if (S.onboarding?.display === 'expanded') refreshOnboarding();
+}
+// The page cannot tell what it missed (more than the socket replays, another
+// gateway process, reads a limit refused): read again all it shows, once.
+function reloadShown() {
+  automatic('catch-up', () => {
     api.defaults?.clear();
     resourceReviewCache.clear(); resourceInventoryCache.clear();
+    rowAskEpoch++;
+    S.forkHistory = {};
     loadInbox().catch(() => {});
-    if (S.selected) { S.liveOutput = {}; refreshTask(); refreshTaskHistory(S.selected); }
-    else if (S.tab === 'tasks' || S.tab === 'queue') refreshTasks();
-    else if (isCrossProjectList()) scheduleHomeRefresh();
-    else if (S.tab === 'activity') seedActivity();
-  } else readAsksOnScreen();
-  checkConsoleRevision();
-  if (S.tab === 'installation') { refreshHostDiag(); refreshProcPanel(); }
-  if (S.onboarding?.display === 'expanded') refreshOnboarding();
+    scheduleStructureReload({ projectId: S.projectId, organizationId: S.organizationId });
+    readPreferences();
+    if (S.selected) { S.liveOutput = {}; refreshTask(); refreshTaskHistory(S.selected, { quiet: true }); }
+    refreshTasks().catch(() => {});
+    if (S.tab === 'activity') seedActivity();
+    if (S.tab === 'insights') scheduleInsightsRefresh();
+    if (refreshVaultRequests) automatic('vault', () => refreshVaultRequests?.()?.catch?.(() => {}));
+    if (offlineFiles()) automatic('offline', offlineSync);
+  });
 }
 
 function watchConsoleRevision() {
   if (consoleRevisionTimer) return;
-  consoleRevisionTimer = setInterval(checkConsoleRevision, 60_000);
+  consoleRevisionTimer = setInterval(() => automatic('revision', checkConsoleRevision), 60_000);
   document.addEventListener('visibilitychange', resumeVisibleUpdates);
+  // A page the browser froze and thawed (Chrome's page lifecycle), and the phone app brought back.
+  document.addEventListener('resume', () => catchUp());
+  nativePlugin('App')?.addListener?.('resume', () => catchUp());
   // Back at this window: what arrived for the task on screen has now been seen.
   window.addEventListener('focus', readAsksOnScreen);
 }
@@ -5132,7 +5528,8 @@ async function boot() {
   S.pendingInvite = location.pathname === '/invite' && !!new URLSearchParams(location.search).get('token');
   if (session.authRequired && !session.authenticated && !session.token) {
     // The phone app signs in through the system browser (wiki features/phone-apps).
-    if (nativeApp()) return renderAppSignIn();
+    // Signed out (or its app revoked): nothing of the last person stays on the device.
+    if (nativeApp()) { offlineFiles()?.wipe().catch(() => {}); return renderAppSignIn(); }
     // The public root explains the product before asking for an account. Auth
     // callbacks, invitations and explicit auth routes still land directly on
     // the form they need, so a person following a link never has to hunt.
@@ -5145,7 +5542,9 @@ async function boot() {
     history.replaceState({ kx: 1 }, '', '/');
   S.token = session.token || null; // Better Auth uses an HttpOnly same-origin cookie.
   S.user = session.user || null;
+  forgetOldDrafts();
   wireNativeApp().catch(() => {});
+  startOfflineFiles(S.user).catch(() => {});
   if (location.pathname === '/mcp-callback') return finishMcpCallback();
   if (location.pathname === '/device') return renderDeviceApproval();
   if (location.pathname === '/link/chat') return renderChatLink();
@@ -5203,8 +5602,13 @@ async function boot() {
   const projectScope = S.projectId
     ? `?projectId=${encodeURIComponent(S.projectId)}`
     : S.organizationId ? `?organizationId=${encodeURIComponent(S.organizationId)}` : '';
+  // The live socket opens before the first reads go out, so a write that lands
+  // while they are in flight is still heard; its events wait for the shell.
+  S.heldEvents = [];
+  connectWs();
   loadModelCatalog(projectScope, S.organizationId);
   await Promise.all([
+    readInitialList(initialRoute),
     loadCollaboration().catch(() => {}),
     loadInbox().catch(() => {}),
     api(`/api/contributions${projectScope}`).then((contributions) => { S.contributions = contributions; }).catch(() => {}),
@@ -5219,13 +5623,35 @@ async function boot() {
       .then((connections) => { S.worldProviderConnections = connections; }).catch(() => { S.worldProviderConnections = []; }),
     refreshOnboarding(),
   ]);
-  connectWs();
   watchWsLiveness();
   renderShell();
+  releaseHeldEvents();
   if (S.justVerified) { toast('✓ Email confirmed', false); S.justVerified = false; }
   installShellListeners();
   await applyRoute(); // honor the initial URL (deep link / bookmark)
+  runSearch.bootKey = null; S.initialListReads = null; // read for this first route only
+  markConsoleReady();
   if (S.inviteWelcome) { toast(`Welcome to ${organizationById(S.inviteWelcome)?.name || 'the team'}`); S.inviteWelcome = null; }
+}
+
+// The list the URL names is read with the organization's reads above, not one
+// round trip after them: its project's tasks, Avatars, tags and views, and the
+// list's search, which its route then finds done or joins (task #1091). Only the
+// first route takes them as they are (routeSearch, S.initialListReads); any
+// later one reads again.
+function readInitialList(r) {
+  const pid = r.name === 'project' && !r.legacy && S.projectId && projectBySlug(r.slug, S.organizationId)?.id === S.projectId ? S.projectId : null;
+  const reads = pid ? [loadTasks(), loadAvatars(), loadOrg()] : [];
+  S.initialListReads = pid;
+  const scope = pid && (r.tab || 'tasks') === 'tasks' && !r.taskKey && !r.storeKey && !r.taskFile ? pid
+    : r.name === 'global' && r.tab === 'home' && S.organizationId ? `org:${S.organizationId}` : null;
+  if (scope) {
+    S.searchScope = scope;
+    S.search = r.q ?? DEFAULT_LIST_QUERY;
+    runSearch(); // not awaited: a slow search must not hold the shell back; the route joins it
+    runSearch.bootKey = runSearch.flight?.key ?? null;
+  }
+  return Promise.all(reads.map((read) => read.catch(() => {})));
 }
 
 function installShellListeners() {
@@ -5336,17 +5762,24 @@ async function loadCollaboration() {
   if (failed) throw failed.reason;
 }
 
-async function loadInbox() {
-  const epoch = S.inboxLoadEpoch = (S.inboxLoadEpoch || 0) + 1;
+// `changed`: the organizations whose inbox may have changed; all of them by
+// default, and until each has been read once.
+async function loadInbox(changed) {
   // The inbox belongs to the signed-in person, independent of the current route.
   // Keep organization-scoped requests so each inbox retains its authorization check.
-  // Publish the complete snapshot together; a failed request preserves the old one.
-  const inboxes = await Promise.all(S.organizations.map((organization) =>
-    api(`/api/inbox?organizationId=${encodeURIComponent(organization.id)}`)));
-  if (S.inboxLoadEpoch !== epoch) return;
+  // Publish what was read together; a failed request preserves the old snapshot,
+  // and a newer read of an organization's inbox wins over an older one.
+  const parts = S.inboxParts ||= new Map(), epochs = S.inboxLoadEpochs ||= new Map();
+  const all = S.organizations.map((organization) => organization.id);
+  const read = changed && all.every((id) => parts.has(id)) ? all.filter((id) => changed.has(id)) : all;
+  const mine = new Map(read.map((id) => [id, (epochs.get(id) || 0) + 1]));
+  for (const [id, epoch] of mine) epochs.set(id, epoch);
+  const inboxes = await Promise.all(read.map((id) => api(`/api/inbox?organizationId=${encodeURIComponent(id)}`)));
+  const fresh = read.filter((id, index) => epochs.get(id) === mine.get(id) && (parts.set(id, inboxes[index]), true));
+  if (read.length && !fresh.length) return;
   const seen = S.announcedInbox;
   const before = S.inboxState;
-  S.inbox = inboxes.flat();
+  S.inbox = S.organizations.flatMap((organization) => parts.get(organization.id) || []);
   S.inboxState = inboxState(S.inbox);
   S.announcedInbox = new Map(S.inbox.map((item) => [item.id, urgencyRank(item.urgency)]));
   // What arrives about the task in front of the person is read as it arrives,
@@ -5354,8 +5787,7 @@ async function loadInbox() {
   readAsksOnScreen();
   announceInbox(inboxArrivals(seen, S.inbox));
   updateBell();
-  // Nobody is looking: the sidebar and the list are read again when they are.
-  if (document.hidden) { S.liveUpdatesStale = true; return; }
+  // Nobody looking: the sidebar and the list are read when they are (automatic).
   refreshForMeCounts();
   // The bell's page lists what the inbox says waits on you; every other list
   // marks what is new and holds the For me view, so it follows the inbox too.
@@ -5383,16 +5815,29 @@ function inboxEventChanges(ev) {
       'credential.approval-requested', 'credential.approval-resolved', 'credential.approval-dismissed',
       'connection.requested', 'connection.resolved', 'connection.dismissed', 'permission.approval-requested', 'permission.approval-resolved', 'permission.approval-dismissed',
       'authorization.approval-requested', 'authorization.approval-resolved', 'authorization.approval-dismissed',
-      'repository-access.approval-requested', 'repository-access.approval-resolved'].includes(ev.type);
+      'repository-access.approval-requested', 'repository-access.approval-resolved',
+      'mcp.elicitation-requested', 'mcp.elicitation-resolved', 'mcp.elicitation-dismissed'].includes(ev.type);
+}
+// How long until `owner`'s next background read: `delay` gathers a burst, and
+// reads start at least `gap` apart, so a steady stream costs the same however
+// fast it comes. The last update is always read: callers keep one timer pending.
+function spaceOut(owner, delay, gap) {
+  return Math.max(delay, (owner.startedAt || 0) + gap - Date.now());
 }
 let inboxRefreshTimer;
-function scheduleInboxReload() {
+// `source`: the event or notice; only its organization's inbox is read again.
+function scheduleInboxReload(source) {
+  const due = scheduleInboxReload.due ||= new Set();
+  due.add(source?.organizationId || (source?.projectId && projectById(source.projectId)?.organizationId) || '');
   // Coalesce a burst without starving delivery during continuous task activity.
   if (inboxRefreshTimer) return;
-  inboxRefreshTimer = setTimeout(() => {
+  inboxRefreshTimer = setTimeout(() => automatic('inbox', () => {
     inboxRefreshTimer = null;
-    loadInbox().catch(() => {});
-  }, 200);
+    scheduleInboxReload.startedAt = Date.now();
+    const changed = new Set(due);
+    due.clear();
+    loadInbox(changed.has('') ? undefined : changed).catch(() => {});
+  }), spaceOut(scheduleInboxReload, 200, document.hidden ? 5_000 : 2_000));
 }
 
 async function loadTasks() {
@@ -5404,7 +5849,7 @@ async function loadTasks() {
   // read in SQL instead of repeatedly downloading the project's entire archive.
   const fetched = [];
   for (let offset = 0; ; offset += 200) {
-    const page = await api(`/api/projects/${projectId}/tasks?page=1&limit=200&offset=${offset}`);
+    const page = await api(`/api/projects/${projectId}/tasks?page=1&limit=200&offset=${offset}`, { timeoutMs: LIST_READ_TIMEOUT_MS });
     if (S.taskLoadEpoch !== epoch || S.projectId !== projectId) return false;
     // Compatibility with an older gateway during console/image transitions.
     if (Array.isArray(page)) { fetched.push(...page); break; }
@@ -5425,7 +5870,7 @@ async function loadAvatars() {
   const projectId = S.projectId;
   if (!projectId) return false;
   const epoch = S.avatarLoadEpoch = (S.avatarLoadEpoch || 0) + 1;
-  const result = await api(`/api/projects/${encodeURIComponent(projectId)}/avatars`);
+  const result = await api(`/api/projects/${encodeURIComponent(projectId)}/avatars`, { timeoutMs: LIST_READ_TIMEOUT_MS });
   if (S.avatarLoadEpoch !== epoch || S.projectId !== projectId) return false;
   S.avatars = result.avatars || [];
   S.avatarAvailability = result.availability || null;
@@ -5442,9 +5887,9 @@ async function loadOrg() {
   const pid = S.projectId;
   const epoch = S.orgLoadEpoch = (S.orgLoadEpoch || 0) + 1;
   const [tags, views, fields] = await Promise.all([
-    api(`/api/projects/${pid}/tags`).catch(() => []),
-    api(`/api/projects/${pid}/views`).catch(() => []),
-    S.fields.length ? Promise.resolve(S.fields) : api(`/api/search/fields?projectId=${encodeURIComponent(pid)}`).catch(() => []),
+    api(`/api/projects/${pid}/tags`, { timeoutMs: LIST_READ_TIMEOUT_MS }).catch(() => []),
+    api(`/api/projects/${pid}/views`, { timeoutMs: LIST_READ_TIMEOUT_MS }).catch(() => []),
+    S.fields.length ? Promise.resolve(S.fields) : api(`/api/search/fields?projectId=${encodeURIComponent(pid)}`, { timeoutMs: LIST_READ_TIMEOUT_MS }).catch(() => []),
   ]);
   if (S.orgLoadEpoch !== epoch || S.projectId !== pid) return false;
   S.tags = tags || [];
@@ -5595,32 +6040,111 @@ function rowWhen(t, now = Date.now()) {
   return `<time class="row-when" datetime="${new Date(at).toISOString()}" title="Updated ${esc(full)}">${esc(fmtWhen(at, now))}</time>`;
 }
 
+// How long a list's search may take before the list says so, with Try again.
+// The slowest real search (the largest organization's home) answers in a few
+// seconds; a read past this has lost its connection or its server.
+const LIST_READ_TIMEOUT_MS = 20_000;
+
+// The list the search state (S.search, S.searchResult) belongs to: a project's
+// list — and a task page in it — is its project id, the organization home is
+// `org:<id>`, the bell's page `all`. Routes set S.searchScope when they arrive at
+// a list; a search is for the list it was started for, never for whatever S.tab
+// says mid-navigation (task #1091: opening a project from the home searched the
+// organization, and its answer was dropped as stale with the spinner up).
+function listScope() {
+  return S.searchScope ?? (S.tab === 'inbox' ? 'all' : S.tab === 'home' ? (S.organizationId ? `org:${S.organizationId}` : null) : S.projectId);
+}
+function searchPath(scope, q, limit) {
+  const query = `q=${encodeURIComponent(q)}&limit=${limit}`;
+  if (scope === 'all') return `/api/search?${query}`;
+  if (scope.startsWith('org:')) return `/api/organizations/${encodeURIComponent(scope.slice(4))}/search?${query}`;
+  return `/api/projects/${encodeURIComponent(scope)}/search?${query}`;
+}
+// A list shows its first LIST_PAGE rows, and LIST_PAGE more each time Show more
+// is pressed, up to LIST_MAX (the server's MAX_PAGE_ROWS, src/domain/search.ts):
+// a project's whole archive was megabytes, and slow to paint.
+const LIST_PAGE = 200;
+const LIST_MAX = 2000;
+
 // Evaluate the working query on the server and stash the result. The default list
 // (empty query) is just an evaluation too. We overlay each result's freshest live
 // `lastView` from S.tasks so status chips reflect the latest transition.
-async function runSearch() {
-  // The organization home searches every project of the organization, the
-  // bell's page every organization; a project list (and a task page in it)
-  // searches that project.
-  const home = isCrossProjectList();
-  const organizationId = S.organizationId;
-  const projectId = S.projectId;
-  const scopeOf = () => (S.tab === 'inbox' ? 'all' : S.tab === 'home' ? `org:${S.organizationId}` : S.projectId);
-  const scope = scopeOf();
-  if (S.tab === 'home' ? !organizationId : S.tab !== 'inbox' && !projectId) return false;
-  const store = taskStoreForQuery();
-  if (store) { S.searchPending = false; S.searchFailed = false; return store; }
-  const isCurrent = () => scopeOf() === scope;
-  const q = effectiveQuery(S.search); // adds the default -is:folded unless overridden
-  const epoch = S.searchEpoch = (S.searchEpoch || 0) + 1;
-  S.searchPending = true;
+//
+// Every call settles the list: its promise resolves once the list has a result,
+// an empty result or S.searchFailed (Try again) — never with S.searchPending left
+// up (task #1091). One search per list and query is in flight at a time:
+//  - the same search asked again (a live event, a mutation) runs once more after
+//    the one in flight, quietly, however often it is asked meanwhile. (Its own
+//    AbortSignal takes it out of api()'s sharing of identical reads; superseding
+//    it instead would keep a busy project's list at "Searching…" for as long as
+//    events came faster than answers);
+//  - a different query or list supersedes it: it is aborted, and its callers
+//    wait for the newer search;
+//  - an answer for a list no longer shown starts the shown list's own search;
+//  - a read that never answers is aborted after LIST_READ_TIMEOUT_MS.
+// S.searchPending is "the rows on screen do not answer this query yet": a
+// refresh of the result already shown never puts "Searching…" up.
+function runSearch() {
+  const scope = listScope();
+  const store = scope && taskStoreForQuery();
+  const query = effectiveQuery(S.search); // adds the default -is:folded unless overridden
+  // Show more lasts while the list and its query do.
+  if (S.searchLimitFor !== `${scope} ${query}`) { S.searchLimitFor = `${scope} ${query}`; S.searchLimit = LIST_PAGE; }
+  const limit = S.searchLimit;
+  const key = scope && !store ? `${scope} ${query} ${limit}` : null;
+  const flight = runSearch.flight;
+  // Joining callers share one queued run; each caller resolves with its own run's
+  // answer, so a list repaints after every answer even while events keep coming.
+  if (key && flight?.key === key) return flight.queued ||= flight.running.then(() => {
+    flight.queued = null;
+    return runSearch.flight === flight ? (flight.running = searchRun(flight)) : runSearch.latest;
+  });
+  S.searchEpoch = (S.searchEpoch || 0) + 1;
+  flight?.control?.abort();
+  runSearch.flight = null;
+  if (!key) {
+    S.searchPending = false;
+    if (store) S.searchFailed = false;
+    return runSearch.latest = store || Promise.resolve(false);
+  }
+  const next = runSearch.flight = { key, scope, query, limit, epoch: S.searchEpoch, control: null, queued: null };
+  return runSearch.latest = next.running = searchRun(next);
+}
+// A route's search. The first route after boot takes the search boot started
+// for it (readInitialList), in flight or answered, instead of asking again;
+// anything else asking meanwhile (a live event) still gets its own run.
+function routeSearch() {
+  const key = runSearch.bootKey;
+  runSearch.bootKey = null;
+  if (key && key === `${listScope()} ${effectiveQuery(S.search)} ${S.searchLimit}`) {
+    if (runSearch.flight?.key === key) return runSearch.flight.running;
+    if (S.searchResultKey === key) return Promise.resolve(true);
+  }
+  return runSearch();
+}
+async function searchRun(flight) {
   try {
-    const r = await api(scope === 'all' ? `/api/search?q=${encodeURIComponent(q)}`
-      : home ? `/api/organizations/${encodeURIComponent(organizationId)}/search?q=${encodeURIComponent(q)}`
-      : `/api/projects/${projectId}/search?q=${encodeURIComponent(q)}`);
-    if (S.searchEpoch !== epoch || !isCurrent()) return false;
-    // Rows of other projects have no live copy in S.tasks (the open project's).
-    const live = new Map(home ? [] : S.tasks.map((t) => [t.id, t]));
+    const outcome = await searchOnce(flight);
+    if (outcome === 'superseded') return runSearch.latest;
+    if (outcome === 'moved') return runSearch();
+    return outcome;
+  } finally {
+    if (runSearch.flight === flight && !flight.queued) runSearch.flight = null;
+  }
+}
+async function searchOnce(flight) {
+  const { key, scope, query, limit } = flight;
+  // Rows of other projects have no live copy in S.tasks (the open project's).
+  const crossProject = scope === 'all' || scope.startsWith('org:');
+  const control = flight.control = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; control.abort(); }, LIST_READ_TIMEOUT_MS);
+  if (!(S.searchResult && S.searchResultKey === key)) S.searchPending = true;
+  try {
+    const r = await api(searchPath(scope, query, limit), { signal: control.signal });
+    if (S.searchEpoch !== flight.epoch) return 'superseded';
+    if (listScope() !== scope) return 'moved';
+    const live = new Map(crossProject ? [] : S.tasks.map((t) => [t.id, t]));
     const overlay = (t) => pendingCancellationTask({ ...t, lastView: live.get(t.id)?.lastView ?? t.lastView });
     r.tasks = (r.tasks || []).map(overlay);
     const overlayGroups = (groups) => (groups || []).map((g) => ({
@@ -5632,22 +6156,29 @@ async function runSearch() {
     // A search issued before a draft DELETE may resolve afterwards. Apply the same
     // session tombstones as loadTasks so that late response cannot restore its row.
     S.searchResult = filterDeletedFromSearchResult(r);
+    S.searchResultKey = key;
     S.searchFailed = false;
+    S.searchTimedOut = false;
     S.searchPending = false;
     // An open series re-reads its runs with the list: one may have finished (and archived).
     for (const id of S.expandedSeries || []) if (r.runCounts?.[id] != null) loadSeriesRuns(id);
     return true;
   } catch (error) {
+    if (S.searchEpoch !== flight.epoch) return 'superseded';
+    if (listScope() !== scope) return 'moved';
+    // A quiet refresh that fails keeps the answer already on screen.
+    if (S.searchResult && S.searchResultKey === key) return false;
     // Distinguish "the server couldn't evaluate this" from "nothing matched".
     // Without the flag the view falls back to a client-side filter and shows
     // "No matching tasks", so a server outage reads as a bad query and the user
     // edits a perfectly good one. A refusal (4xx) is the server's answer, not an
     // outage: it is shown in the server's words, with no retry.
-    if (S.searchEpoch === epoch && isCurrent()) {
-      S.searchResult = null; S.searchFailed = true; S.searchPending = false;
-      S.searchRefusal = error?.status >= 400 && error.status < 500 ? String(error.message || `HTTP ${error.status}`) : '';
-    }
+    S.searchResult = null; S.searchFailed = true; S.searchPending = false;
+    S.searchTimedOut = timedOut;
+    S.searchRefusal = error?.status >= 400 && error.status < 500 ? String(error.message || plainError(`HTTP ${error.status}`)) : '';
     return false;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -5679,13 +6210,14 @@ function isCrossProjectList(tab = S.tab) {
 let searchDebounce = null;
 function scheduleSearch(background = false) {
   clearTimeout(searchDebounce);
-  searchDebounce = setTimeout(async () => {
+  const run = async () => {
     syncQueryUrl();
     const search = runSearch();
     if (isTaskListTab() && !background) renderMain();
     await search;
     if (isTaskListTab() && !S.selected) bgRenderMain();
-  }, 180);
+  };
+  searchDebounce = setTimeout(() => background ? automatic('search', run) : run(), 180);
 }
 
 // The view a query starts from ("for:me -is:archived bug" → For me, narrowed
@@ -5807,6 +6339,7 @@ const LIST_RELOAD_EVENTS = new Set([
   'authorization.approval-dismissed',
   'repository-access.approval-requested',
   'repository-access.approval-resolved',
+  'mcp.elicitation-requested', 'mcp.elicitation-resolved', 'mcp.elicitation-dismissed',
   // A task started or stopped waiting for a machine (its runner lease): rows read it from the server.
   'world.machine-wait',
 ]);
@@ -5934,19 +6467,20 @@ function homeEventChangesList(ev) {
 // Coalesced re-search of the list over many projects (Home or the bell's page).
 function scheduleHomeRefresh() {
   if (homeRefreshTimer) return;
-  homeRefreshTimer = setTimeout(async () => {
+  homeRefreshTimer = setTimeout(() => automatic('home', async () => {
     homeRefreshTimer = null;
+    scheduleHomeRefresh.startedAt = Date.now();
     if (!isCrossProjectList() || S.selected) return;
     await runSearch();
     if (isCrossProjectList() && !S.selected) bgRenderMain();
-  }, HOME_REFRESH_MS);
+  }), spaceOut(scheduleHomeRefresh, HOME_REFRESH_MS, 2_000));
 }
 
 function scheduleTaskListReload() {
   clearTimeout(refreshTimer);
-  refreshTimer = setTimeout(() => {
+  refreshTimer = setTimeout(() => automatic('list', () => {
     if (S.tab === 'tasks' || S.tab === 'queue') refreshTasks();
-  }, 350);
+  }), 350);
 }
 
 // ── writes made elsewhere ────────────────────────────────────────────────────
@@ -5963,18 +6497,15 @@ function applyChangeNotice(notice) {
   // My own state changed on another of my tabs or devices: what I have read,
   // or a preference that follows me (a dismissed recommendation).
   if (notice.own) {
-    if (notice.area === 'inbox') scheduleInboxReload();
-    else if (notice.area === 'user') api('/api/user/preferences').then((preferences) => {
-      S.preferences = preferences;
-      if (isTaskListTab() && !S.selected) bgRenderMain();
-    }).catch(() => {});
+    if (notice.area === 'inbox') scheduleInboxReload(notice);
+    else if (notice.area === 'user') readPreferences();
     // Something of mine that belongs to no organization yet: one I just made.
     else scheduleStructureReload(notice);
     return;
   }
   const { taskId, projectId, organizationId } = notice;
-  if (taskId && (S.inbox || []).some((item) => item.taskId === taskId)) scheduleInboxReload();
-  if (S.selected && taskId && changeTouchesOpenTask(taskId)) refreshTask('changed attempt');
+  if (taskId && (S.inbox || []).some((item) => item.taskId === taskId)) scheduleInboxReload(notice);
+  if (S.selected && taskId && changeTouchesOpenTask(taskId)) refreshTaskSoon('changed attempt');
   if (isCrossProjectList()) {
     if (S.tab === 'inbox' || organizationId === S.organizationId) scheduleHomeRefresh();
   } else if (projectId && projectId === S.projectId) scheduleTaskListReload();
@@ -5983,6 +6514,13 @@ function applyChangeNotice(notice) {
   // Not a task's: the project or organization itself (a project made or
   // renamed, tags, saved views). Pages with forms are left as they are.
   if (!taskId) scheduleStructureReload(notice);
+}
+// A preference that follows me (a dismissed recommendation), changed elsewhere.
+function readPreferences() {
+  automatic('preferences', () => api('/api/user/preferences').then((preferences) => {
+    S.preferences = preferences;
+    if (isTaskListTab() && !S.selected) bgRenderMain();
+  }).catch(() => {}));
 }
 // The open task, its sub-tasks, its parent and its other attempts are all on its page.
 function changeTouchesOpenTask(taskId) {
@@ -5996,8 +6534,9 @@ function scheduleStructureReload(notice) {
   const pending = structureReload ||= { projects: new Set(), organizations: new Set(), timer: null };
   if (notice.projectId) pending.projects.add(notice.projectId);
   if (notice.organizationId) pending.organizations.add(notice.organizationId);
-  pending.timer ||= setTimeout(async () => {
+  pending.timer ||= setTimeout(() => automatic('structure', async () => {
     structureReload = null;
+    scheduleStructureReload.startedAt = Date.now();
     try {
       await Promise.all([loadProjects(), loadOrganizations()]);
       renderRail();
@@ -6009,7 +6548,14 @@ function scheduleStructureReload(notice) {
       if (S.selected) scheduleTaskPageRender();
       else if (isTaskListTab()) bgRenderMain();
     } catch { /* the next notice or navigation reads again */ }
-  }, 500);
+  }), spaceOut(scheduleStructureReload, 500, 3_000));
+}
+
+// Socket events that arrived during boot, before the shell existed to show them.
+function releaseHeldEvents() {
+  const held = S.heldEvents || [];
+  S.heldEvents = null;
+  for (const message of held) S.ws?.onmessage?.(message);
 }
 
 function connectWs() {
@@ -6020,26 +6566,40 @@ function connectWs() {
   }
   wsPingSentAt = 0;
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const ws = new WebSocket(`${proto}://${location.host}/ws${S.clientId ? `?client=${S.clientId}` : ''}`);
+  // Back after a drop: from the last event and notice this page had, with what
+  // it shows, so the gateway sends what it missed as it would have sent it.
+  const resuming = wsHadDropped && !!wsCursor.notices;
+  const query = [S.clientId && `client=${S.clientId}`, ...(resuming ? [`after=${wsCursor.seq}`, `notices=${encodeURIComponent(wsCursor.notices)}`,
+    `project=${encodeURIComponent(S.projectId || '')}`, `task=${encodeURIComponent(S.selected || '')}`] : [])].filter(Boolean).join('&');
+  const ws = new WebSocket(`${proto}://${location.host}/ws${query ? `?${query}` : ''}`);
+  // A drop before this page ever had a cursor: nothing can be resumed.
+  ws.readsAgain = wsHadDropped && !resuming;
+  wsReplaying = resuming;
   S.ws = ws;
   ws.onmessage = (m) => {
     wsHeardAt = Date.now(); wsPingSentAt = 0;
     let ev;
     try { ev = JSON.parse(m.data); } catch { return; }
+    // Received is as good as applied: what is held for the shell is applied when it is drawn.
+    if (Number(ev.seq) > wsCursor.seq) wsCursor.seq = Number(ev.seq);
+    if (ev.cursor) noteNoticeCursor(ev.cursor);
     if (ev.type === 'pong') return;
+    if (ev.type === 'hello') {
+      wsReplaying = false;
+      releaseHeldReads();
+      if (ev.resync || ws.readsAgain) reloadShown();
+      return;
+    }
+    if (S.heldEvents) { S.heldEvents.push(m); return; }
+    // The desktop app's push (desktop-push.ts): shown even while the window is hidden, that is when it matters.
+    if (ev.type === 'push') { showDesktopPush(ev); return; }
     noteRowAskEvent(ev);
     if (ev.type === 'timing.setting') { applyTimingSetting(ev.enabled); return; }
     if (ev.type === 'timing' && !S.meta?.timingEnabled) return;
-    if (document.hidden) {
-      // Out of sight, the page waits to be looked at before it reads anything
-      // again — except what asks for the person: a notification matters most
-      // when they are elsewhere, so the inbox (the tab title's count, the
-      // alert and its sound) is kept current.
-      S.liveUpdatesStale = true;
-      if (ev.type === 'changed' ? ev.own && ev.area === 'inbox' : inboxEventChanges(ev)) scheduleInboxReload();
-      return;
-    }
-    if (ev.type === 'changed') { applyChangeNotice(ev); return; }
+    // Out of sight, every message is applied as if seen; the reads they ask
+    // for wait until someone looks (automatic), but the inbox's: a
+    // notification matters most when they are elsewhere.
+    if (ev.type === 'changed') { noteOfflineFilesChange(ev); applyChangeNotice(ev); return; }
     // Streamed text chunks are the live bubble's, not activity (LT-5).
     if (S.tab === 'activity' && !liveOnlyEvent(ev.type) && (!ev.projectId || ev.projectId === S.projectId)) {
       S.activity.unshift(ev);
@@ -6053,15 +6613,13 @@ function connectWs() {
       && S.attemptGroup.principalAttemptId !== ev.taskId;
     const fired = ev.type === 'view.updated' && !!ev.taskId && noteTriggerFired(ev.taskId);
     const patchedList = currentProject && patchTaskListFromEvent(ev) || fired;
-    if (ev.type === 'review.updated' || ev.type.startsWith('resource.')) {
+    if (ev.type === 'review.updated' || ev.type === 'checkpoint.created' || ev.type.startsWith('resource.')) {
       resourceReviewCache.delete(ev.taskId); resourceInventoryCache.delete(ev.taskId);
     }
-    if (ev.type === 'review.updated') forgetReviewArtifactUrls(ev.taskId);
     if (S.selected && ev.taskId === S.selected) {
-      if (ev.type.startsWith('spend.') || ev.type.startsWith('payment.')) $('#tp-payments')?.refreshSpent?.();
+      if (ev.type.startsWith('spend.') || ev.type.startsWith('payment.')) automatic('payments', () => $('#tp-payments')?.refreshSpent?.());
       if (ev.type !== 'agent.output') {
-        S.taskEvents.push(ev);
-        if (S.taskEvents.length > 400) S.taskEvents.shift();
+        addTaskEvent(ev);
       }
       if (ev.type === 'agent.output' && ev.payload?.text) {
         // Adapters publish the whole text so far of the block being generated,
@@ -6069,7 +6627,7 @@ function connectWs() {
         // rows of their own and never replace it. Each agent keeps its own text.
         if (ev.payload.source === 'assistant') {
           noteLiveOutput(ev);
-          updateLiveBubble(ev.payload.role || 'do');
+          if (!document.hidden) updateLiveBubble(ev.payload.role || 'do'); // else when shown (catchUp)
         }
       } else if (ev.type === 'agent.activity' || ev.type === 'conversation.message' || ev.type === 'conversation.explanation') {
         // The completed message supersedes its agent's live text; a new or
@@ -6090,21 +6648,22 @@ function connectWs() {
       if (ev.type === 'conversation.pending') for (const { messageId, task } of ev.payload?.continued || [])
         if (S.view?.pendingMessages?.some((p) => p.mine && p.message.id === messageId)) toast(`Continued in #${task.num ?? task.id}`);
       if (ev.type === 'view.updated' || ev.type.includes('stage') || ev.type === 'merge.result' || ev.type === 'turn.result'
-        || ev.type.endsWith('.approval-requested') || ev.type.endsWith('.approval-resolved')) {
-        refreshTask(ev.type);
+        || ev.type.endsWith('.approval-requested') || ev.type.endsWith('.approval-resolved') || ev.type.startsWith('mcp.elicitation-')) {
+        if (ev.type.startsWith('mcp.elicitation-')) ensureTaskApprovals(ev.taskId, { force: true });
+        refreshTaskSoon(ev.type);
       } else if (ev.type === 'session.started' || ev.type === 'review.updated' || ev.type.startsWith('connection.') || ev.type.endsWith('.approval-dismissed')
         // A draft sub-task saved, queued or started: only the server's summaries know it.
         || ev.type === 'subtask.created' || ev.type === 'subtask.queued' || ev.type === 'subtask.started'
         || ev.type === 'conversation.pending' || ev.type === 'world.machine-wait') {
         // Mid-turn metadata changes must not clear output or patch lifecycle state.
-        refreshTask(ev.type);
+        refreshTaskSoon(ev.type);
       } else if (ev.type !== 'agent.output') scheduleTaskPageRender(); // sub-task fan-out, pushes, PR/world events: sections derived from S.taskEvents
     }
     if (S.selected && ev.taskId !== S.selected && patchSubTaskSummaryFromEvent(ev)) scheduleTaskPageRender();
-    if (S.selected && ev.taskId !== S.selected && subTaskSummaryEventNeedsRefresh(ev)) refreshTask('subtask.approval');
+    if (S.selected && ev.taskId !== S.selected && subTaskSummaryEventNeedsRefresh(ev)) refreshTaskSoon('subtask.approval');
     if (S.selected && ev.taskId !== S.selected
       && S.attemptGroup?.attempts?.some((a) => a.id === ev.taskId)
-      && ['view.updated', 'task.stage', 'merge.result', 'turn.result'].includes(ev.type)) refreshTask('attempt.sibling'); // its card, not our details
+      && ['view.updated', 'task.stage', 'merge.result', 'turn.result'].includes(ev.type)) refreshTaskSoon('attempt.sibling'); // its card, not our details
     if (patchedList) {
       // Re-evaluate only the active query: stage/status changes can alter filter
       // membership, but they do not require the expensive all-tasks endpoint.
@@ -6120,32 +6679,27 @@ function connectWs() {
       scheduleTaskListReload();
     }
     if (isCrossProjectList() && !S.selected && homeEventChangesList(ev)) scheduleHomeRefresh();
-    if (inboxEventChanges(ev)) scheduleInboxReload();
-    if (ev.type.startsWith('credential.approval-') && refreshVaultRequests) refreshVaultRequests().catch?.(() => {});
+    if (inboxEventChanges(ev)) scheduleInboxReload(ev);
+    if (ev.type.startsWith('credential.approval-') && refreshVaultRequests) automatic('vault', () => refreshVaultRequests?.()?.catch?.(() => {}));
   };
   // The whole task page (stage chip, streaming agent bubble, conversation, merge
   // queue, activity feed) is driven only by this socket. A silent drop left the
   // page showing stale state as if it were truth, and events missed during the
-  // gap were never re-fetched. Surface the gap, and backfill on reconnect.
+  // gap were never re-fetched. Surface the gap; the gateway sends what was
+  // missed, or `hello` says to read the page again (reloadShown).
   ws.onopen = () => {
     wsRetryMs = 0;
     wsHeardAt = Date.now();
     setWsOnline(true);
     syncLiveWatch();
-    if (wsHadDropped) checkConsoleRevision();
-    // Approval events may have been missed: every list row reloads its asks.
-    if (wsHadDropped) rowAskEpoch++;
-    if (wsHadDropped && document.hidden) S.liveUpdatesStale = true;
-    else if (wsHadDropped) {
-      loadInbox().catch(() => {});
-      refreshTasks().catch(() => {});
-      // Events were missed: live text is rebuilt from history, never kept stale.
-      if (S.selected) { S.liveOutput = {}; refreshTask().catch(() => {}); refreshTaskHistory(S.selected); }
-    }
+    announceDesktopPush();
+    // A drop is most often a deploy: perhaps a new console.
+    if (wsHadDropped) automatic('revision', checkConsoleRevision);
     wsHadDropped = false;
   };
   ws.onclose = () => {
     wsHadDropped = true; setWsOnline(false);
+    if (wsReplaying) { wsReplaying = false; releaseHeldReads(); }
     // Most drops are over by the time anyone sees them (a background tab the
     // browser froze, a laptop that slept: the gateway let go of a socket that
     // stopped answering), so the first retry is at once. Back off only while
@@ -6168,6 +6722,14 @@ function syncLiveWatch() {
 }
 
 let wsHadDropped = false;
+// Where this page's live stream stands: the last durable event (`seq`) and
+// change notice (`<gateway process>:<n>`) it received. A reconnect resumes there.
+const wsCursor = { seq: 0, notices: '' };
+function noteNoticeCursor(cursor) {
+  const [epoch, n] = String(cursor).split(':');
+  const [had, m] = wsCursor.notices.split(':');
+  if (epoch !== had || Number(n) > Number(m)) wsCursor.notices = String(cursor);
+}
 let wsRetryMs = 0; // reconnect delay: at once, then 1.5 s doubling per failed attempt up to 30 s; reset on open
 
 // A socket can die without a close — the laptop slept, the network changed —
@@ -6194,10 +6756,18 @@ function reconnectWs() {
   setWsOnline(false);
   connectWs();
 }
+// A tick much later than asked while the page is on screen: the computer slept
+// (a hidden page's timers are only slowed down).
+const WAKE_GAP_MS = 20_000;
 function watchWsLiveness() {
   if (watchWsLiveness.started) return;
   watchWsLiveness.started = true;
-  setInterval(checkWsLiveness, 5_000);
+  let tickAt = Date.now();
+  setInterval(() => {
+    const woke = Date.now() - tickAt > WAKE_GAP_MS && !document.hidden;
+    tickAt = Date.now();
+    if (woke) catchUp(); else checkWsLiveness();
+  }, 5_000);
   // Back on a network: the old connection belonged to the previous one.
   window.addEventListener('online', () => { if (S.ws) reconnectWs(); });
 }
@@ -6908,7 +7478,8 @@ function forMeCountHtml(projectId) {
 let forMeCountTimer = null;
 function refreshForMeCounts(delay = 300) {
   clearTimeout(forMeCountTimer);
-  forMeCountTimer = setTimeout(async () => {
+  forMeCountTimer = setTimeout(() => automatic('counts', async () => {
+    if (delay) refreshForMeCounts.startedAt = Date.now();
     const organizationId = S.organizationId;
     if (!organizationId || !S.user) return;
     try {
@@ -6917,8 +7488,9 @@ function refreshForMeCounts(delay = 300) {
       const before = JSON.stringify(S.forMeCounts);
       S.forMeCounts = { organizationId, counts: counts || {} };
       if (JSON.stringify(S.forMeCounts) !== before) renderRail();
+      syncAppBadge(forMeTotal());
     } catch {}
-  }, delay);
+  }), delay && spaceOut(refreshForMeCounts, delay, 2_000));
 }
 
 // The organization's views, rows at the top of the sidebar:
@@ -7184,12 +7756,13 @@ function interactionInFlight(root) {
 }
 function bgRenderMain() {
   const main = $('#main');
-  if (main && interactionInFlight(main)) { bgRenderQueued = true; return; }
+  // Out of sight, or mid-click: drawn when shown (catchUp) or released.
+  if (document.hidden || (main && interactionInFlight(main))) { bgRenderQueued = true; return; }
   bgRenderQueued = false;
   renderMain();
 }
 function flushBgRender() {
-  if (!bgRenderQueued) return;
+  if (!bgRenderQueued || document.hidden) return;
   const main = $('#main');
   if (main && interactionInFlight(main)) return; // still busy — wait for the next release
   bgRenderQueued = false;
@@ -7561,6 +8134,8 @@ function tasksView() {
   const row = (t, opts = {}) => taskRow(t, { ...opts, ...(across ? { showTags: false, project: true } : {}) });
   const groups = r && r.groups ? r.groups : null;
   const count = flat.length;
+  const more = r && r.total > r.tasks.length ? r.total - r.tasks.length : 0;
+  const canShowMore = more && r.tasks.length < LIST_MAX;
   const notices = inboxNoticesHtml();
   const store = isStoreQuery(S.search);
   let body;
@@ -7586,7 +8161,7 @@ function tasksView() {
   const empty = S.searchFailed
     ? `<div class="card queue-empty">Search didn’t run · ${S.searchRefusal
       ? esc(S.searchRefusal.replace(/[.!]?$/, '.'))
-      : 'Couldn’t reach the server <button class="btn sm" id="retry-search">Try again</button>'}</div>`
+      : `${S.searchTimedOut ? 'The server took too long' : 'Couldn’t reach the server'} <button class="btn sm" id="retry-search">Try again</button>`}</div>`
     : !r && S.searchPending ? ''
     : viewIdForQuery(S.search) === FOR_ME_VIEW
       ? (notices ? '' : `<div class="card queue-empty for-me-empty">Nothing is waiting on you</div>`)
@@ -7612,13 +8187,14 @@ function tasksView() {
         <span class="search-ic">⌕</span>
         <input id="task-search" class="task-search" data-shortcut="nav.search" spellcheck="false" autocomplete="off" value="${esc(boxText)}"
           placeholder="Search tasks" aria-label="Search and filter tasks" />
-        ${S.searchPending ? '<span class="search-pending" role="status">Searching…</span>' : store ? '' : `<span class="search-count">${count} task${count === 1 ? '' : 's'}</span>`}
+        ${S.searchPending ? '<span class="search-pending" role="status">Searching…</span>' : store ? '' : `<span class="search-count">${more ? `${count} of ${r.total}` : count} task${(more ? r.total : count) === 1 ? '' : 's'}</span>`}
         ${policyTip('Type words to search, or filters: status:active  -tag:bug  priority:>=2  group:stage  sort:updated-desc')}
         ${boxText ? `<button class="search-x" id="q-clear" title="Clear (Esc)">✕</button>` : ''}
       </div>
       <div class="organizer-row">${viewsBar()}${queryToolbarHtml(S.search || '', 'q', trailing)}</div>
     </div>
-    ${notices ? `<div class="task-list">${notices}</div>` : ''}${store ? body : body || empty}${storeRecsHtml()}`;
+    ${notices ? `<div class="task-list">${notices}</div>` : ''}${store ? body : body || empty}${!store && canShowMore
+      ? `<button type="button" class="btn sm list-more" id="list-more"${S.searchPending ? ' disabled' : ''}>Show ${Math.min(more, LIST_PAGE)} more</button>` : ''}${storeRecsHtml()}`;
 }
 
 // The organization home's project filter: a `project:` clause in the query, so
@@ -7676,10 +8252,44 @@ function storeInstalledRoute(item, projectId) {
   return item.installed.length === 1 ? taskUrl(item.installed[0], taskRecord(item.installed[0]) || { projectId })
     : listRoute(projectBase(projectId), `store:${item.id} is:series`);
 }
+// The project's Avatār (src/domain/judge.ts): one per project, saved rather than run.
+function storeItemIsAvatar(item) { return !!item?.task?.params?.avatar; }
+// Kept rather than run: what it installed is there to open.
+function storeItemKept(item) { return item.repeatable || storeItemIsAvatar(item); }
+function organizationCeoProjectId(organizationId = S.organizationId) {
+  return (S.projects || []).find((p) => p.organizationId === organizationId && p.coordinator)?.id || null;
+}
+// Where the Avatār decides, as the store says it: its CEO project's is the whole organization's.
+function judgeWhereLabel(project) { return project?.coordinator ? 'Whole organization' : project?.name || ''; }
+// "A specific project": the one new tasks go to, unless that is the CEO project.
+function judgeProjectChoice(organizationId = S.organizationId) {
+  const preferred = projectById(newTaskProjectId());
+  return preferred && !preferred.coordinator && preferred.organizationId === organizationId ? preferred.id
+    : ordinaryProjectForOrganization(organizationId)?.id || null;
+}
+// The store Avatār form's first question, in its head: the whole organization
+// (its CEO project) or a specific project (then, and only then, which one).
+// The route's project answers it; an answer there is no project for is off.
+function judgeWhereHtml(project) {
+  const organization = !!project.coordinator;
+  const ceo = organizationCeoProjectId(project.organizationId);
+  const ordinary = ordinaryProjectForOrganization(project.organizationId);
+  const choice = (scope, label, on, off, tip) => `<button type="button" role="radio" data-scope="${scope}" aria-checked="${on}" aria-pressed="${on}"${off ? ' disabled' : ''} title="${esc(tip)}">${label}</button>`;
+  return `<span class="segmented sm tf-where-scope" role="radiogroup" aria-label="Whole organization or a specific project?">
+      ${choice('organization', 'Whole organization', organization, !ceo, ceo ? 'Super-administrator across the organization, from its CEO project' : 'This organization has no CEO project')}
+      ${choice('project', 'A specific project', !organization, !ordinary, ordinary ? 'Project maintainer in one project' : 'This organization has no other project')}
+    </span>${organization ? '' : projectPickerHtml('tf-project', project.id, true, (p) => !p.coordinator)}`;
+}
+// The project a store row is about: on the organization home, the
+// organization's Avatār is its CEO project's, and every other row's project is chosen.
+function storeItemProjectId(item) {
+  return S.tab === 'home' && storeItemIsAvatar(item) ? organizationCeoProjectId() || storeProjectId() : storeProjectId();
+}
 function storeActionHtml(item, projectId) {
   const need = storeNeed(item);
   const disabled = need ? ` disabled title="${esc(need[1])}"` : '';
-  if (item.repeatable && item.installed?.length) return `<a class="btn sm" data-spa href="${esc(storeInstalledRoute(item, projectId))}">Open</a>`;
+  if (storeItemKept(item) && item.installed?.length) return `<a class="btn sm" data-spa href="${esc(storeInstalledRoute(item, projectId))}">Open</a>`;
+  if (storeItemIsAvatar(item)) return `<button class="btn sm" data-store-run="${esc(item.id)}" data-store-project="${esc(projectId)}"${disabled}>Install</button>`;
   return item.repeatable
     ? `<button class="btn sm" data-store-run="${esc(item.id)}"${disabled}>Install</button>`
     : `<button class="btn sm primary" data-store-run="${esc(item.id)}"${disabled}>Run</button>`;
@@ -7692,19 +8302,35 @@ function storeTaskRoute(projectId, id) { return `${projectBase(projectId)}/store
 function storeAsksProject() {
   return S.tab === 'home' && (S.projects || []).filter((project) => project.organizationId === S.organizationId).length > 1;
 }
-function storeRowHtml(item) {
-  const home = storeAsksProject();
-  const projectId = storeProjectId();
-  const installed = !home && item.repeatable ? item.installed?.length || 0 : 0;
+function storeRowHtml(listed) {
+  const avatar = storeItemIsAvatar(listed);
+  // On the organization home the Avatār is the organization's (its CEO
+  // project's) until asked otherwise; with no CEO project it can only be a
+  // project's, chosen like any other row's.
+  const ceo = avatar && S.tab === 'home' ? organizationCeoProjectId() : null;
+  const home = storeAsksProject() && (!avatar || !ceo);
+  const projectId = storeItemProjectId(listed);
+  const item = S.taskStore?.[projectId]?.find((candidate) => candidate.id === listed.id) || listed;
+  const installed = !home && storeItemKept(item) ? item.installed?.length || 0 : 0;
   const need = home ? null : storeNeed(item);
-  const action = home ? `<button class="btn sm${item.repeatable ? '' : ' primary'}" data-store-choose="${esc(item.id)}" title="Choose a project">${item.repeatable ? 'Install…' : 'Run…'}</button>`
+  // Not there yet, and both answers make sense: Install asks which first.
+  const asksWhere = !!ceo && !installed && !!ordinaryProjectForOrganization(S.organizationId);
+  const kept = storeItemKept(item);
+  const action = home ? `<button class="btn sm${kept ? '' : ' primary'}" data-store-choose="${esc(item.id)}" title="Choose a project">${kept ? 'Install…' : 'Run…'}</button>`
+    : asksWhere ? `<button class="btn sm" data-store-where="${esc(item.id)}" title="Whole organization or a specific project?">Install…</button>`
     : storeActionHtml(item, projectId);
-  const link = home ? `<a class="row-link" href="${esc(storeTaskRoute(projectId, item.id))}" data-store-choose="${esc(item.id)}" draggable="false" tabindex="-1" aria-hidden="true"></a>`
-    : `<a class="row-link" data-spa href="${esc(storeTaskRoute(projectId, item.id))}" draggable="false" tabindex="-1" aria-hidden="true"></a>`;
+  // Where it decides: under its name, once that is settled.
+  const where = avatar && !home && !asksWhere ? projectById(projectId) : null;
+  const whereTip = !where ? '' : where.coordinator ? 'In the CEO project: it decides for the whole organization'
+    : S.tab === 'home' ? `In ${where.name}, the only project` : `In ${where.name}, the project you are in`;
+  // The project's Avatār, once there, opens itself: there is only ever one.
+  const href = avatar && installed ? storeInstalledRoute(item, projectId) : storeTaskRoute(projectId, item.id);
+  const link = home ? `<a class="row-link" href="${esc(href)}" data-store-choose="${esc(item.id)}" draggable="false" tabindex="-1" aria-hidden="true"></a>`
+    : `<a class="row-link" data-spa href="${esc(href)}" draggable="false" tabindex="-1" aria-hidden="true"></a>`;
   return `<div class="task-row store-row has-row-link" data-store-task="${esc(item.id)}" tabindex="0" role="group" aria-label="${esc(item.name)}">
       <div class="task-main">
         <div class="task-title">${esc(item.name)} ${item.summary ? policyTip(item.summary) : ''}</div>
-        ${need ? `<div class="task-sub"><span>${esc(need[0])}</span></div>` : ''}
+        ${need || where ? `<div class="task-sub">${where ? `<span class="store-where" title="${esc(whereTip)}">${esc(judgeWhereLabel(where))}</span>` : ''}${need ? `<span>${esc(need[0])}</span>` : ''}</div>` : ''}
       </div>
       <div class="task-right">${installed ? `<span class="store-installed">✓ ${installed > 1 ? `${installed} installed` : 'Installed'}</span>` : ''}${action}</div>
       ${link}
@@ -7729,10 +8355,12 @@ async function applyStoreTaskRoute(projectId, id, routeIsCurrent) {
     toast('Not in the Task store', true);
     return go(listRoute(projectBase(projectId), STORE_VIEW_QUERY), { replace: true });
   }
+  // A second install of the project's Avatār opens the one it has.
+  if (storeItemIsAvatar(item) && item.installed?.length) return go(storeInstalledRoute(item, projectId), { replace: true });
   const carried = carriedStoreForm?.projectId === projectId && carriedStoreForm.id === id ? carriedStoreForm.params : null;
   carriedStoreForm = null;
   openTaskForm(item.task.workflow || NEW_TASK_WORKFLOW, undefined, '',
-    carried || { ...item.task.params, prompt: item.task.prompt, template: item.id }, { projectId, store: item });
+    { ...item.task.params, prompt: item.task.prompt, template: item.id, ...carried }, { projectId, store: item });
 }
 // A series' newest run (null when it has none, or they cannot be read).
 function newestRun(seriesId) {
@@ -7771,7 +8399,12 @@ function storeViewHtml() {
 // The Task store view is not a search of tasks: it loads the store (a promise
 // in place of the search). The default view loads it alongside, to recommend from.
 function taskStoreForQuery() {
-  if (isStoreQuery(S.search)) return loadTaskStore(storeProjectId(), { force: true });
+  if (isStoreQuery(S.search)) {
+    // On the organization home the Avatār row is the CEO project's.
+    const ceo = S.tab === 'home' ? organizationCeoProjectId() : null;
+    return Promise.all([loadTaskStore(storeProjectId(), { force: true }), ceo && ceo !== storeProjectId() ? loadTaskStore(ceo, { force: true }) : false])
+      .then((changed) => changed.some(Boolean));
+  }
   if (viewIdForQuery(S.search) === FOR_ME_VIEW && !storeRecsDismissed(storeProjectId()))
     Promise.all([loadTaskStore(storeProjectId()), loadPreferences()])
       .then((changed) => { if (changed.some(Boolean) && isTaskListTab() && !S.selected) bgRenderMain(); });
@@ -7799,7 +8432,8 @@ async function dismissStoreRecs(projectId) {
 function storeRecsHtml() {
   const projectId = storeProjectId();
   if (S.tab === 'inbox' || viewIdForQuery(S.search) !== FOR_ME_VIEW || !projectId || !S.preferences || storeRecsDismissed(projectId)) return '';
-  const items = (S.taskStore?.[projectId] || []).filter((item) => !item.installed?.length);
+  // An Avatār is at your own risk: there to take, never recommended.
+  const items = (S.taskStore?.[projectId] || []).filter((item) => !item.installed?.length && !storeItemIsAvatar(item));
   // Only what can run now: the rest wait in the store, and the one thing most of
   // them lack (a GitHub repository) is said once, not on every row.
   const ready = items.filter((item) => !item.missing?.length);
@@ -7822,25 +8456,54 @@ function wireTaskStore() {
   main.querySelectorAll('a[data-store-view]').forEach((a) => a.addEventListener('click', plainClick(() => setQuery(STORE_VIEW_QUERY))));
   $('#store-recs-dismiss')?.addEventListener('click', () => dismissStoreRecs(projectId));
   main.querySelectorAll('[data-store-choose]').forEach((el) => el.addEventListener('click', plainClick(() => chooseStoreProject(el.dataset.storeChoose))));
-  main.querySelectorAll('[data-store-run]').forEach((button) => button.addEventListener('click', async () => {
-    const item = (S.taskStore?.[projectId] || []).find((candidate) => candidate.id === button.dataset.storeRun);
-    button.disabled = true;
-    try {
-      const task = await api(`/api/projects/${encodeURIComponent(projectId)}/task-store/${encodeURIComponent(button.dataset.storeRun)}`, { method: 'POST', body: '{}' });
-      await loadTaskStore(projectId, { force: true });
-      refreshTasks();
-      // One that starts its first run when installed shows that run, as Run does.
-      const run = item?.runOnInstall ? await newestRun(task.id) : null;
-      if (run) { toast('Installed'); go(taskUrl(run.id, run)); }
-      else if (item?.repeatable) { toast('Installed'); renderMain(); }
-      else go(taskUrl(task.id, task));
-    } catch (e) {
-      button.disabled = false;
-      // It needs more authority than this person can grant: its form asks whom to ask.
-      if (isAuthorizationGrantGap(e)) return go(storeTaskRoute(projectId, button.dataset.storeRun));
-      showTaskError(e, projectId);
-    }
-  }));
+  main.querySelectorAll('[data-store-where]').forEach((button) => button.addEventListener('click', () => chooseJudgeWhere(button.dataset.storeWhere, button)));
+  main.querySelectorAll('[data-store-run]').forEach((button) => button.addEventListener('click',
+    () => runStoreItem(button.dataset.storeProject || storeProjectId(), button.dataset.storeRun, button)));
+}
+// Run or install a store task in one click.
+async function runStoreItem(projectId, id, button) {
+  const item = (S.taskStore?.[projectId] || []).find((candidate) => candidate.id === id);
+  const avatar = storeItemIsAvatar(item);
+  // Installing an Avatār says what it risks first, as making one does.
+  if (avatar && !(await confirmAvatar())) return;
+  if (button) button.disabled = true;
+  try {
+    const body = avatar ? { scope: projectById(projectId)?.coordinator ? 'organization' : 'project' } : {};
+    const task = await api(`/api/projects/${encodeURIComponent(projectId)}/task-store/${encodeURIComponent(id)}`, { method: 'POST', body: JSON.stringify(body) });
+    await loadTaskStore(projectId, { force: true });
+    refreshTasks();
+    // One that starts its first run when installed shows that run, as Run does.
+    const run = item?.runOnInstall ? await newestRun(task.id) : null;
+    if (run) { toast('Installed'); go(taskUrl(run.id, run)); }
+    else if (storeItemKept(item || {})) {
+      // A project's Avatār installed from the organization home is not the row's: say where it went.
+      const elsewhere = avatar && S.tab === 'home' && projectId !== organizationCeoProjectId();
+      toast(elsewhere ? `Installed in ${projectById(projectId)?.name || 'the project'}` : 'Installed', false,
+        elsewhere ? { label: 'Open', fn: () => go(taskUrl(task.id, task)) } : undefined);
+      renderMain();
+    } else go(taskUrl(task.id, task));
+  } catch (e) {
+    if (button?.isConnected) button.disabled = false;
+    // It needs more authority than this person can grant: its form asks whom to ask.
+    if (isAuthorizationGrantGap(e)) return go(storeTaskRoute(projectId, id));
+    showTaskError(e, projectId);
+  }
+}
+// The store Avatār's first question on the organization home: the whole
+// organization (its CEO project) or a specific project — and only then which.
+// A project that has one already opens it.
+function chooseJudgeWhere(id, button) {
+  const ceo = organizationCeoProjectId();
+  openNumberedPicker({ id: 'jw', label: 'Whole organization or a specific project?', placeholder: 'Whole organization or a specific project?',
+    inputLabel: 'Whole organization or a specific project', empty: 'No such choice',
+    entries: [{ n: 1, name: 'Whole organization', scope: 'organization' }, { n: 2, name: 'A specific project…', scope: 'project' }],
+    pick: (entry) => (entry.scope === 'organization' ? runStoreItem(ceo, id, button)
+      : pickProject('In which project?', async (projectId) => {
+        await loadTaskStore(projectId);
+        const there = (S.taskStore?.[projectId] || []).find((candidate) => candidate.id === id);
+        if (there?.installed?.length) return go(storeInstalledRoute(there, projectId));
+        return runStoreItem(projectId, id, null);
+      }, (project) => !project.coordinator)) });
 }
 
 // Why a row is in a `for:` list, from the inbox kind of the ask, most pressing first.
@@ -7859,6 +8522,7 @@ const HOLD_REASONS = {
   error: ['Failed', 'Stopped on an error — needs you'],
   authorization: ['Needs access', 'Needs an authorization you can grant'],
   merge: ['Needs merging', 'Waiting for you to merge'],
+  ci: ['CI failed', 'CI failed and needs you'],
 };
 // What a task's pull request asks (SPEC §11.1): the task itself is not waiting on it.
 const PULL_REQUEST_REASONS = {
@@ -7928,12 +8592,12 @@ function rememberNewTaskProject(projectId) {
 // The project a new task is created in, as its slug: a menu of the
 // organization's projects when there is a choice to make, else just the label.
 const CHEVRON = '<svg class="project-pick-caret" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
-function projectPickerHtml(id, projectId, editable = true) {
+function projectPickerHtml(id, projectId, editable = true, keep = () => true) {
   const project = projectById(projectId);
   if (!project) return '';
   // The task form names its project as the task page does: by name, not slug.
   const label = (p) => `<span class="task-project project-name">${esc(projectPath(p) || p.name)}</span>`;
-  const choices = editable ? (S.projects || []).filter((p) => p.organizationId === project.organizationId) : [];
+  const choices = editable ? (S.projects || []).filter((p) => p.organizationId === project.organizationId && (p.id === project.id || keep(p))) : [];
   if (choices.length < 2) return `<span class="project-pick static" id="${esc(id)}" title="${esc(projectPath(project))}">${label(project)}</span>`;
   return `<span class="project-pick-wrap">
     <button type="button" class="project-pick" id="${esc(id)}" data-project="${esc(project.id)}" aria-haspopup="listbox" aria-expanded="false" title="Project: ${esc(projectPath(project))}">${label(project)}${CHEVRON}</button>
@@ -8100,17 +8764,18 @@ function seriesRow(t, where = '') {
   const runsHtml = expanded ? runs.map(runSubRow).join('') : '';
   const summary = bits.join('  ·  ');
   return `
-    <div class="task-row series-row" data-series="${t.id}">
+    <div class="task-row series-row${unreadRow(t)}" data-series="${t.id}">
       <button class="icon-btn series-caret task-lead" data-expand="${t.id}" title="Show runs" aria-expanded="${expanded}">${expanded ? '▾' : '▸'}</button>
       <div class="task-main">
         <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)} <span class="chip">repeatable</span></div>
         <div class="task-sub">${where}</div>
       </div>
-      <div class="task-state" title="${esc(summary)}"><span class="task-state-more">${esc(summary)}</span></div>
+      <div class="task-state" title="${esc(summary)}">${attentionChip(t)}<span class="task-state-more">${esc(summary)}</span></div>
       <div class="task-right">
         <button class="btn sm" data-runagain="${t.id}">Run again</button>
         <button class="icon-btn danger" data-delseries="${t.id}" title="Delete" aria-label="Delete">${ICON.trash}</button>
       </div>
+      ${rowAskHtml(t)}
     </div>${runsHtml}`;
 }
 
@@ -8136,6 +8801,11 @@ function awaitingApprovalStatus() {
 function restingAvatar(t) { return !!t?.params?.avatar && !!t.params.draft && !t.lastView; }
 const avatarChip = '<span class="chip avatar-chip" title="Avatār: its forks act with its authorization">✦ Avatār</span>';
 
+function unreadRow(t) { return taskHasUnreadAsk(t.id) ? ' unread' : ''; }
+
+// Every kind of row — started or not — says what it asks of you (attentionChip)
+// and takes your answer (rowAskHtml): #1089 waited three days for an approval
+// its draft row never showed.
 // A list row reads across in columns: its status glyph (`.task-lead`, a status
 // whose label is the status column's), the title with where it lives and its
 // labels, the status in words, then stage and age. Whose move it is reads down
@@ -8147,18 +8817,20 @@ function taskRow(t, { showTags = true, project = false } = {}) {
   if (isSeries(t.params) && !archived) return seriesRow(t, where);
   if (t.params?.triggerState === 'armed' && !archived) {
     const trigger = triggerSummary(t.params.triggers);
+    const why = attentionChip(t);
     return `
-    <div class="task-row" data-armed="${t.id}">
-      ${statusHtml('', 'waiting', { className: 'task-lead' })}
+    <div class="task-row${unreadRow(t)}" data-armed="${t.id}">
+      ${statusHtml('', why || rowOwnAsk(t) === 'approval-requested' ? 'human' : 'waiting', { className: 'task-lead' })}
       <div class="task-main">
         <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)}</div>
         <div class="task-sub">${where}</div>
       </div>
-      <div class="task-state" title="${esc(`Waiting for trigger · ${trigger}`)}">${statusHtml('Waiting for trigger', 'waiting')}<span class="task-state-more">${esc(trigger)}</span></div>
+      <div class="task-state" title="${esc(`Waiting for trigger · ${trigger}`)}">${why}${statusHtml('Waiting for trigger', 'waiting')}<span class="task-state-more">${esc(trigger)}</span></div>
       <div class="task-right">
         <button class="btn sm" data-runnow="${t.id}">Run now</button>
         <button class="icon-btn" data-canceltrig="${t.id}" title="Cancel the trigger — keep it as a draft" aria-label="Cancel trigger">${ICON.close}</button>
       </div>
+      ${rowAskHtml(t)}
     </div>`;
   }
   // An archived row represents the whole logical task even when its current
@@ -8168,20 +8840,25 @@ function taskRow(t, { showTags = true, project = false } = {}) {
   if (isDraft && !archived) {
     const awaiting = awaitingApproval(t);
     const avatar = restingAvatar(t);
+    const why = attentionChip(t);
+    // "Needs approval" says whose move it is; "Waiting for approval" would repeat it.
+    const state = awaiting ? (rowAsk(t)?.kind === 'approval-requested' ? '' : awaitingApprovalStatus())
+      : avatar ? avatarChip : statusHtml('Draft', 'draft');
     return `
-    <div class="task-row" data-draft="${t.id}" tabindex="0" role="group" aria-label="${esc(t.title)}">
-      ${statusHtml('', awaiting ? 'human' : 'draft', { className: 'task-lead' })}
+    <div class="task-row${unreadRow(t)}" data-draft="${t.id}" tabindex="0" role="group" aria-label="${esc(t.title)}">
+      ${statusHtml('', awaiting || why || rowOwnAsk(t) === 'approval-requested' ? 'human' : 'draft', { className: 'task-lead' })}
       <div class="task-main">
         <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)}</div>
         <div class="task-sub">${where}${priorityFlag(t)}${showTags ? tagChips(t) : ''}</div>
       </div>
-      <div class="task-state">${awaiting ? awaitingApprovalStatus() : avatar ? avatarChip : statusHtml('Draft', 'draft')}</div>
+      <div class="task-state">${why}${state}</div>
       <div class="task-right">
         ${rowWhen(t)}
         ${avatar ? `<button class="btn sm" data-fork-avatar="${t.id}">${ICON.fork}Fork</button>`
           : awaiting ? '' : `<button class="btn sm" data-queue="${t.id}">Run task</button>`}
         <button class="icon-btn danger" data-deldraft="${t.id}" title="Delete" aria-label="Delete">${ICON.trash}</button>
       </div>
+      ${rowAskHtml(t)}
     </div>`;
   }
   const v = t.lastView || {};
@@ -8200,7 +8877,7 @@ function taskRow(t, { showTags = true, project = false } = {}) {
   // (its reason, or a pending approval) over what the task itself is doing.
   const lead = why || (v.approvalRequests && !v.state?.draft) ? 'human' : tone;
   return `
-    <div class="task-row ${archived ? 'archived' : ''}${taskHasUnreadAsk(t.id) ? ' unread' : ''}" data-id="${t.id}" tabindex="0" role="group" aria-label="${esc(t.title)}">
+    <div class="task-row ${archived ? 'archived' : ''}${unreadRow(t)}" data-id="${t.id}" tabindex="0" role="group" aria-label="${esc(t.title)}">
       ${statusHtml('', lead, { className: 'task-lead' })}
       <div class="task-main">
         <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)}${archived ? ' <span class="chip">archived</span>' : ''}${t.params?.coordinator ? ` ${coordinatorChip(t)}` : ''}</div>
@@ -8271,7 +8948,7 @@ function rowAskHtml(t) {
   const pending = (list) => (list || []).filter((request) => request.status === 'pending' && !request.dismissed && !rowAnswered.has(request.id));
   const itemLabel = (id) => loaded.items.find((item) => item.id === id)?.label || 'a saved credential';
   const decisions = [
-    ...pending(loaded.credential).map((request) => {
+    ...pending(loaded.credential).filter(mayApproveRequest).map((request) => {
       const item = loaded.items.find((candidate) => candidate.id === request.itemId);
       const question = request.kind === 'reset' ? `“${itemLabel(request.itemId)}” didn’t work`
         : request.mode === 'reveal' ? `Show “${itemLabel(request.itemId)}” to the agent?` : `Use “${itemLabel(request.itemId)}” without seeing it?`;
@@ -8291,12 +8968,13 @@ function rowAskHtml(t) {
       <span class="row-ask-actions">${reusable.length ? `<button type="button" class="btn sm primary" data-connection-action="allow" data-use-connection="${esc(reusable[0].id)}" title="Use your connected ${esc(connectionAccountNames(reusable)[0])} account">Allow</button>` : ''}<button type="button" class="btn sm${reusable.length ? '' : ' primary'}" data-connection-action="connect"${reusable.length ? ' title="Sign in with another account"' : ''}>${reusable.length ? 'Other account' : 'Connect'}</button></span>
       <span data-connection-result hidden></span></div>`;
     }),
-    ...pending(loaded.permission).map((request) => `<div class="row-decision" data-preq="${esc(request.id)}">
-      <span class="row-ask-q" title="${esc(request.capabilities.join(', '))}">Give the agent ${request.capabilities.length === 1 ? `<code>${esc(request.capabilities[0])}</code>` : `${request.capabilities.length} permissions`}?</span>
+    // Anyone who may decide answers here, routed or not (task #1093).
+    ...pending(loaded.permission).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-preq="${esc(request.id)}">
+      ${permissionAskHtml(request, 'row-ask-q')}
       <span class="row-ask-actions"><button type="button" class="btn sm primary" data-preq-act="approve">Allow</button><button type="button" class="btn sm" data-preq-act="deny">Deny</button></span></div>`),
-    ...pending(loaded.authorization).filter((request) => request.recipients?.includes(signedIn)).map((request) => `<div class="row-decision" data-areq="${esc(request.id)}">
-      <span class="row-ask-q">Give this task ${esc(authorizationSummary(request.authorization, S.projects.filter((project) => project.organizationId === request.organizationId)))}?</span>
-      <span class="row-ask-actions"><button type="button" class="btn sm primary" data-areq-act="approve">Allow</button><button type="button" class="btn sm" data-areq-act="deny">Deny</button></span></div>`),
+    ...pending(loaded.authorization).filter((request) => request.mayApprove ?? request.recipients?.includes(signedIn)).map((request) => `<div class="row-decision" data-areq="${esc(request.id)}">
+      ${authorizationAskHtml(request, loaded.items, 'row-ask-q')}
+      <span class="row-ask-actions"><button type="button" class="btn sm primary" data-areq-act="approve" title="${authorizationApproveTip(request)}">${authorizationApproveLabel(request)}</button><button type="button" class="btn sm" data-areq-act="deny">Deny</button></span></div>`),
     ...pending(loaded.repository).filter((request) => request.recipients?.includes(signedIn)).map((request) => `<div class="row-decision" data-raccess="${esc(request.id)}">
       <span class="row-ask-q">Give <span class="mono">${esc(request.login)}</span> access to <span class="mono">${esc(request.slug)}</span>?</span>
       <span class="row-ask-actions"><button type="button" class="btn sm primary" data-raccess-act="approve">Give access</button><button type="button" class="btn sm" data-raccess-act="deny">Deny</button></span></div>`),
@@ -8323,6 +9001,7 @@ async function loadRowDecisions(t) {
       api(`/api/authorization-requests?${query}`).catch(() => []), api(`/api/repository-access-requests?${query}`).catch(() => []),
       api(`/api/connections?${query}`).catch(() => [])]);
     const items = credential.some((request) => request.status === 'pending')
+      || authorization.some((request) => request.status === 'pending' && requestedCredentialIds(request).length)
       ? await api(`/api/vault/items?organizationId=${encodeURIComponent(organizationId || '')}`).catch(() => []) : [];
     // A load overtaken by a newer one (its key changed meanwhile) leaves the newer one's answer alone.
     if (rowDecisionLoads.get(t.id) !== load) return;
@@ -8483,6 +9162,8 @@ const PARKED_WAITS = new Set(['timer', 'job', 'subtask', 'collaboration', 'paren
 // the task ever leaving Landing. The short wait reason is rendered separately.
 function stageLabel(v) {
   if (v.state?.draft) return 'Draft';
+  // A permanent co-ordinator is retired, never cancelled (wiki features/coordinator § Retiring).
+  if (v.status === 'cancelled' && taskRecord(v.taskId)?.params?.coordinator) return 'Retired';
   // A full disk stopped the task: say so, not "blocked" (wiki features/computers).
   if (v.outOfDisk) return 'Out of disk';
   // A co-ordinator that failed says when it tries again.
@@ -8578,9 +9259,44 @@ function stageIndicator(v, taskId, compact = false) {
     <span class="sr-only">Move ${esc(label)} stage</span>
     <select data-stage-move="${esc(taskId)}" aria-label="Move attempt from ${esc(label)}">
       <option value="" selected>${esc(label)} ▾</option>
-      ${moves.map((move) => `<option value="${esc(move.target)}" ${move.danger ? 'data-danger="true"' : ''}>→ ${esc(move.label)}</option>`).join('')}
+      ${moves.map((move) => `<option value="${esc(move.target)}" ${move.danger ? 'data-danger="true"' : ''}>→ ${esc(move.label)}${retireMove(v, move) ? '…' : ''}</option>`).join('')}
     </select>
   </label>`;
+}
+
+// A permanent co-ordinator has no Cancel or Done: its stage menu's Retire is
+// the one way to stop it, after a confirmation (wiki features/coordinator §
+// Retiring). From a manual Done, a move to Cancelled is a restore instead.
+function retireMove(v, move) {
+  return move?.target === 'cancelled' && !['cancelled', 'done'].includes(v?.status);
+}
+
+async function confirmRetire(v, move) {
+  const ceo = /\bCEO\b/.test(move.label);
+  const what = ceo ? 'CEO' : 'co-ordinator';
+  const tip = `Its open pull requests close.${ceo ? ' The project gets a new CEO draft to start when you want.' : ''} Restore brings it back.`;
+  const previousFocus = document.activeElement;
+  const dialog = document.createElement('dialog');
+  dialog.className = 'modal-card retire-dialog';
+  dialog.setAttribute('aria-labelledby', 'retire-title');
+  dialog.setAttribute('aria-describedby', 'retire-what');
+  dialog.innerHTML = `<header class="retire-head"><h2 id="retire-title">Retire this ${what}?</h2>${policyTip(tip)}</header>
+    <p id="retire-what">It stops checking in and waking on messages, and its sub-tasks stop with it; tasks it created keep running.</p>
+    <div class="retire-actions"><button class="btn" type="button" data-keep>Keep</button><button class="btn danger" type="button" data-retire>Retire</button></div>`;
+  return new Promise((resolve) => {
+    let retired = false;
+    dialog.querySelector('[data-keep]').onclick = () => dialog.close();
+    dialog.querySelector('[data-retire]').onclick = () => { retired = true; dialog.close(); };
+    dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
+    dialog.addEventListener('close', () => {
+      dialog.remove();
+      if (previousFocus?.isConnected) previousFocus.focus();
+      resolve(retired);
+    }, { once: true });
+    document.body.appendChild(dialog);
+    dialog.showModal();
+    dialog.querySelector('[data-keep]').focus();
+  });
 }
 
 // The workflow's declared stages (SPEC §5), or the software-dev default.
@@ -8862,8 +9578,9 @@ function openTaskPicker({ title, hint, mode = 'task', defaults = ['run'], query 
     try {
       next = await api(organizationWide
         ? `/api/organizations/${encodeURIComponent(S.organizationId)}/search?q=${encodeURIComponent(effectiveQuery(q, defaults))}`
-        : `/api/projects/${S.projectId}/search?q=${encodeURIComponent(effectiveQuery(q, defaults))}`);
-    } catch { next = { tasks: [] }; }
+        : `/api/projects/${S.projectId}/search?q=${encodeURIComponent(effectiveQuery(q, defaults))}`,
+        { signal: AbortSignal.timeout(LIST_READ_TIMEOUT_MS) });
+    } catch { next = { failed: true, tasks: [] }; }
     if (epoch !== runEpoch) return; // a newer query (a click after a slow keystroke) already owns the list
     result = next;
     hi = 0;
@@ -8907,6 +9624,11 @@ function openTaskPicker({ title, hint, mode = 'task', defaults = ['run'], query 
 
   const paintList = () => {
     if (!result) { list.innerHTML = `<div class="pk-empty">Searching…</div>`; return; }
+    if (result.failed) {
+      list.innerHTML = `<div class="pk-empty">Search didn’t run <button type="button" class="btn sm" data-pk-retry>Try again</button></div>`;
+      list.querySelector('[data-pk-retry]').addEventListener('click', () => { result = null; paintList(); run(); });
+      return;
+    }
     const keep = (t) => !(exclude && exclude(t));
     let body;
     if (result.groups) {
@@ -9147,7 +9869,7 @@ function wireTasksView() {
   // project, so it navigates to its own project's page.
   $('#main').querySelectorAll('[data-draft], [data-armed]').forEach((e) => wireTaskNav(e, () => e.dataset.draft || e.dataset.armed));
   const editInPlace = (e, id) => e.addEventListener('click', (ev) => {
-    if (!ev.target.closest('button')) plainClick(() => openTaskForm(undefined, taskRecord(id)))(ev);
+    if (!ev.target.closest('button')) plainClick(() => { markTaskAsksRead(id); openTaskForm(undefined, taskRecord(id)); })(ev);
   });
   if (!home) $('#main').querySelectorAll('[data-draft]').forEach((e) => editInPlace(e, e.dataset.draft));
   $('#main').querySelectorAll('[data-queue]').forEach((b) =>
@@ -9213,7 +9935,12 @@ function wireTasksView() {
   $('#main').querySelectorAll('[data-unarchive]').forEach((b) =>
     b.addEventListener('click', (ev) => { ev.stopPropagation(); setArchived(b.dataset.unarchive, false); }),
   );
-  $('#retry-search')?.addEventListener('click', async () => { await runSearch(); renderMain(); });
+  $('#retry-search')?.addEventListener('click', async () => { const search = runSearch(); renderMain(); await search; renderMain(); });
+  $('#list-more')?.addEventListener('click', async () => {
+    S.searchLimit = Math.min((S.searchResult?.tasks?.length || S.searchLimit) + LIST_PAGE, LIST_MAX);
+    const search = runSearch(); renderMain(); await search;
+    if (isTaskListTab() && !S.selected) renderMain();
+  });
   $('#q-project')?.addEventListener('change', (e) => setQuery(setProjectClause(S.search, e.target.value)));
   if (S.tab !== 'inbox') wireNewTaskComposer();
   wireInboxNotices();
@@ -9233,71 +9960,212 @@ function openNewTaskForm(template, projectId = template?.projectId) {
 }
 function newTaskTarget() { return S.tab === 'home' ? newTaskProjectId() : S.projectId; }
 
-// "Ask tavya" (wiki features/computerless-tasks § Ask): what you type goes where
+// ── message drafts ────────────────────────────────────────────────────────────
+// What someone has half written in a message box (a task's follow-up, Ask) —
+// its text, dictation included, and its attachments — is kept per person in
+// this browser as they write: it outlives repaints, closing the box, a reload
+// and a server restart, and only a send that went through clears it. Signing
+// out forgets it; untouched for 30 days it goes. An attachment is kept as the
+// reference its upload returned (its bytes are on the server already), with
+// the project it was uploaded to, where alone it can be read. One still
+// uploading goes on when its box closes and lands in the draft; leaving the
+// page then asks first (uploadsInFlight).
+// (A task's prompt is a draft task on the server: the task form saves it.)
+const DRAFT_STORE = 'tavya.draft.';
+const DRAFT_MAX_AGE_MS = 30 * 24 * 3600_000;
+function draftStoreKey(key) { return `${DRAFT_STORE}${S.user?.id || 'local'}:${key}`; }
+function storedDraft(key) {
+  let stored = null;
+  try { stored = JSON.parse(localStorage.getItem(draftStoreKey(key)) || 'null'); } catch { /* private mode */ }
+  const refs = (list) => (Array.isArray(list) ? list.filter((ref) => ref && typeof ref.id === 'string') : []);
+  return { text: typeof stored?.text === 'string' ? stored.text : '', images: refs(stored?.images), files: refs(stored?.files),
+    projectId: typeof stored?.projectId === 'string' ? stored.projectId : null };
+}
+/** The draft of a message box: `{ text, images, files, projectId }`, one object per key, its lists filled in place. */
+function messageDraft(key) {
+  if (!Object.hasOwn(S.messageDrafts, key)) S.messageDrafts[key] = storedDraft(key);
+  return S.messageDrafts[key];
+}
+function saveMessageDraft(key) {
+  const { text, images, files, projectId } = messageDraft(key);
+  try {
+    if (text || images.length || files.length) localStorage.setItem(draftStoreKey(key), JSON.stringify({ text,
+      ...(images.length ? { images } : {}), ...(files.length ? { files } : {}), ...(projectId ? { projectId } : {}), at: Date.now() }));
+    else localStorage.removeItem(draftStoreKey(key));
+  } catch { /* private mode or full: kept for this page */ }
+}
+function setMessageDraft(key, text) {
+  messageDraft(key).text = text || '';
+  saveMessageDraft(key);
+}
+/** Sent: the draft goes, text and attachments. */
+function clearMessageDraft(key) {
+  const draft = messageDraft(key);
+  draft.text = '';
+  draft.images.length = 0;
+  draft.files.length = 0;
+  saveMessageDraft(key);
+}
+/** Drafts typed in another tab are read afresh; old ones go, and a sign-out takes this person's. */
+function storedDraftKeys() {
+  try { return Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i)).filter((k) => k?.startsWith(DRAFT_STORE)); } catch { return []; }
+}
+function forgetOldDrafts(now = Date.now()) {
+  for (const k of storedDraftKeys()) {
+    let at = 0;
+    try { at = Number(JSON.parse(localStorage.getItem(k) || 'null')?.at) || 0; } catch {}
+    if (now - at > DRAFT_MAX_AGE_MS) try { localStorage.removeItem(k); } catch {}
+  }
+}
+function forgetMyDrafts() {
+  const mine = `${DRAFT_STORE}${S.user?.id || 'local'}:`;
+  for (const k of storedDraftKeys()) if (k.startsWith(mine)) try { localStorage.removeItem(k); } catch {}
+  S.messageDrafts = {};
+}
+// A draft written in another tab is read afresh, into the same object and lists
+// (an open box and its uploads hold them).
+if (typeof window !== 'undefined') window.addEventListener('storage', (event) => {
+  const mine = `${DRAFT_STORE}${S.user?.id || 'local'}:`;
+  if (!event.key?.startsWith(mine)) return;
+  const key = event.key.slice(mine.length);
+  const draft = S.messageDrafts[key];
+  if (!draft) return;
+  const fresh = storedDraft(key);
+  draft.text = fresh.text;
+  draft.projectId = fresh.projectId;
+  draft.images.splice(0, draft.images.length, ...fresh.images);
+  draft.files.splice(0, draft.files.length, ...fresh.files);
+});
+
+// "Ask tavya" (wiki features/computerless-tasks § Ask): what you write goes where
 // the organization sends Ask — a quick task without a computer in its CEO
 // project, acting with your own authority (one conversation is one task), or
 // its CEO (the first Ask starts it). Its page opens with the message box ready.
-// Someone whose authority covers only some projects asks in one of those.
-function askTavya() {
+// Someone who may not create tasks in the CEO project asks in a project of
+// their own (askRoute). The box is the composer: pictures, files and [[ wiki
+// pages as in any message box, kept as a draft, attachments too, until an Ask
+// goes through. Attachments are readable only in the project they were
+// uploaded to, so an Ask with attachments goes where they are.
+// `listen`: dictation starts at once (the phone's assistant gesture, the tile, the widget's mic).
+// `share`: `{ text, files }` shared to the app (Share to tavya's Ask), added to the draft.
+function askTavya({ listen = false, share = null } = {}) {
+  // Opened again (a second gesture while it is open): the open one stays.
+  const open = document.querySelector('dialog.ask-dialog[open]');
+  if (open) {
+    if (listen && S.dictation?.key !== 'ask') toggleDictation('ask');
+    if (share) addToAsk(open, share);
+    return;
+  }
   const organizationId = S.organizationId;
+  const draftKey = `ask:${organizationId}`;
+  const draft = messageDraft(draftKey);
+  const route = askRoute(organizationId);
+  let routed = null;
+  route.then((where) => { routed = where.projectId; }).catch(() => {});
+  // Attachments are uploaded to the project the Ask goes to; a draft's are where they went.
+  const attached = () => draft.images.length + draft.files.length > 0;
+  const project = () => (attached() && draft.projectId) || routed || route.then((where) => where.projectId);
   const previousFocus = document.activeElement;
   const dialog = document.createElement('dialog');
   dialog.className = 'text-prompt ask-dialog';
   dialog.setAttribute('aria-label', `Ask ${siteName()}`);
-  const mic = micButtonHtml('ask');
-  dialog.innerHTML = `<form method="dialog"><div class="prompt-field"><textarea name="ask" rows="3" required maxlength="20000" aria-label="Ask ${esc(siteName())}"
-      placeholder="Ask ${esc(siteName())} anything: change a setting, find what waits on you, start a task…"></textarea>
-      ${mic ? `<div class="prompt-attach-row ask-mic">${mic}</div>` : ''}</div>
-    <div class="inline-form ask-foot"><span class="ask-where">${policyTip(ASK_CEO_TIP)}</span>
-      <button class="btn primary" value="submit" title="Ask (Enter)">Ask</button></div></form>`;
-  const input = dialog.querySelector('textarea');
+  dialog.innerHTML = `<form method="dialog">${composerHtml({
+    field: `<textarea name="ask" rows="3" required maxlength="20000" aria-label="Ask ${esc(siteName())}"
+      placeholder="Ask ${esc(siteName())} anything: change a setting, find what waits on you, start a task…"></textarea>`,
+    mic: 'ask',
+    buttons: `<span class="ask-where">${policyTip(ASK_CEO_TIP)}</span><button class="btn primary" value="submit" data-keys="${SEND_KEYS}" title="Ask (${esc(fmtKeys(SEND_KEYS))})">Ask</button>`,
+  })}</form>`;
   const form = dialog.querySelector('form');
-  let sending = false;
-  api(`/api/organizations/${encodeURIComponent(organizationId)}/ask-settings`, { maxAge: 30_000 }).then((ask) => {
-    const where = dialog.querySelector('.ask-where');
-    if (ask?.target === 'task' && where) where.innerHTML = policyTip(NO_COMPUTER_TIP);
+  const input = dialog.querySelector('textarea');
+  const button = dialog.querySelector('button[value="submit"]');
+  input.value = draft.text;
+  input.addEventListener('input', () => setMessageDraft(draftKey, input.value));
+  route.then((where) => {
+    if (where.target === 'task') dialog.querySelector('.ask-where').innerHTML = policyTip(NO_COMPUTER_TIP);
   }).catch(() => {});
+  let sending = false;
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
+    // What is sent is what the box shows: the mic stops here, not into an emptied box.
+    if (S.dictation?.key === 'ask') stopDictation();
     const text = input.value.trim();
     if (!text || sending) return;
     sending = true;
-    dialog.querySelector('button[value="submit"]').disabled = true;
+    button.disabled = true;
+    // Attachments still uploading go with this Ask: the button shows it is waiting for them.
+    const waiting = pendingAttachments(draft.images).length ? beginActionFeedback(button) : null;
+    let asked = false;
     try {
-      let created;
-      try {
-        created = await api(`/api/organizations/${encodeURIComponent(organizationId)}/ask`, { method: 'POST', body: JSON.stringify({ prompt: text }) });
-      } catch (error) {
-        if (error.status !== 403) throw error;
-        // Not someone who acts for the whole organization: ask in the project
-        // their new tasks go to.
-        const projectId = newTaskProjectId(organizationId);
-        if (!projectId) throw error;
-        created = await api(`/api/projects/${encodeURIComponent(projectId)}/tasks`, { method: 'POST', body: JSON.stringify({
-          workflow: NEW_TASK_WORKFLOW, ownAuthority: true, params: { prompt: text, computer: { provider: NO_COMPUTER } } }) });
-      }
+      const { images, files } = await composedMessage(text, draft.images, draft.files);
+      const where = await route;
+      // Kept from an earlier Ask's route (the CEO project not made yet, or access changed), attachments decide.
+      const home = (images || files) && draft.projectId;
+      const projectId = home || where.projectId;
+      const created = where.canAsk && (!home || home === where.ceoProjectId)
+        ? await api(`/api/organizations/${encodeURIComponent(organizationId)}/ask`, { method: 'POST',
+          body: JSON.stringify({ prompt: text, ...(images ? { images } : {}), ...(files ? { files } : {}) }) })
+        : await api(`/api/projects/${encodeURIComponent(projectId)}/tasks`, { method: 'POST', body: JSON.stringify({
+          workflow: NEW_TASK_WORKFLOW, ownAuthority: true,
+          params: { prompt: text, computer: { provider: NO_COMPUTER }, ...(images ? { images } : {}), ...(files ? { files } : {}) } }) });
+      asked = true;
+      // Asked: the draft goes (unless more was written meanwhile, which stays for next time).
+      if (draft.text.trim() === text) clearMessageDraft(draftKey);
+      else { draft.images.length = 0; draft.files.length = 0; saveMessageDraft(draftKey); }
       // A co-ordinator project made just now joins the sidebar.
       if (!projectById(created.projectId)) { await loadProjects(); renderRail(); }
       dialog.close();
-      await spaNavigate(`${projectBase(created.projectId)}/tasks/${created.num ?? created.id}`);
+      await spaNavigate(taskUrl(created.id, created));
       // Started by someone who holds its authority; anyone else asked for it to be approved.
       if (created.awaitingApproval) toast('Waiting for approval — the CEO starts once approved');
       else focusWhenReady('.followup-input');
     } catch (error) {
       toast(error.message, true);
       sending = false;
-      dialog.querySelector('button[value="submit"]').disabled = false;
+      button.disabled = false;
+    } finally {
+      if (waiting) finishActionFeedback(waiting, asked);
     }
   });
+  wireComposer(dialog, { images: draft.images, files: draft.files, project, send: () => form.requestSubmit(),
+    changed: () => { draft.projectId = attached() ? draft.projectId || routed : null; saveMessageDraft(draftKey); } });
   dialog.addEventListener('keydown', (event) => {
     event.stopPropagation(); // the console's shortcuts stay outside, but for dictation
-    if (runDictationShortcut(event)) return;
-    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); form.requestSubmit(); }
+    runDictationShortcut(event);
   });
   dialog.addEventListener('close', () => { stopDictation(); dialog.remove(); if (!sending) previousFocus?.focus?.(); });
   document.body.appendChild(dialog);
   dialog.showModal();
   input.focus();
+  input.setSelectionRange(input.value.length, input.value.length); // a kept draft goes on where it stopped
+  if (listen) toggleDictation('ask');
+  if (share) addToAsk(dialog, share);
+}
+// What was shared joins an open Ask's draft: the text after what is written, the files uploading.
+function addToAsk(dialog, { text = '', files = [] }) {
+  const input = dialog.querySelector('textarea');
+  if (text) {
+    input.value = input.value.trim() ? `${input.value.trimEnd()}\n\n${text}` : text;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  if (files.length) dialog.querySelector('.composer-files')?._attach?.(files);
+  input.focus();
+}
+// Where an organization's Ask goes: `{ target, canAsk, ceoProjectId, projectId }`
+// — through …/ask when the person may (`canAsk`), into the CEO project
+// (`ceoProjectId`; null until …/ask makes it); otherwise a quick task in the
+// project their new tasks go to. `projectId`: where attachments upload.
+function askRoute(organizationId) {
+  return api(`/api/organizations/${encodeURIComponent(organizationId)}/ask-settings`, { maxAge: 30_000 })
+    .catch((error) => {
+      if (error.status !== 403) throw error;
+      return { target: 'task', canAsk: false }; // not someone who reads the whole organization
+    })
+    .then((where) => {
+      const ceoProjectId = where.canAsk ? where.projectId || null : null;
+      const projectId = ceoProjectId || newTaskProjectId(organizationId);
+      if (!projectId && !where.canAsk) throw new Error('Create a project first');
+      return { target: where.target, canAsk: !!where.canAsk, ceoProjectId, projectId };
+    });
 }
 /** Focus what a page is about to render (a task page's message box). */
 function focusWhenReady(selector, deadline = Date.now() + 8000) {
@@ -9409,8 +10277,8 @@ function openNumberedPicker({ id, label, placeholder, inputLabel, empty, entries
 // sidebar's order so a number always means the same project. Enter takes the
 // one new tasks went to last; the choice is remembered. With one project there
 // is nothing to ask.
-function pickProject(placeholder, onPick) {
-  const projects = inSidebarOrder((S.projects || []).filter((project) => project.organizationId === S.organizationId));
+function pickProject(placeholder, onPick, keep = () => true) {
+  const projects = inSidebarOrder((S.projects || []).filter((project) => project.organizationId === S.organizationId && keep(project)));
   const open = (projectId) => { rememberNewTaskProject(projectId); onPick(projectId); };
   if (projects.length < 2) return projects[0] && open(projects[0].id);
   const preferred = newTaskProjectId();
@@ -9473,7 +10341,7 @@ function templateSaveDialog(initialName = '') {
     dialog.querySelector('[data-cancel]').onclick = () => dialog.close();
     dialog.addEventListener('keydown', (event) => {
       event.stopPropagation();
-      if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); dialog.querySelector('form').requestSubmit(dialog.querySelector('button[value="submit"]')); }
+      if (isSendKey(event)) { event.preventDefault(); dialog.querySelector('form').requestSubmit(dialog.querySelector('button[value="submit"]')); }
     });
     dialog.addEventListener('close', () => {
       const name = dialog.querySelector('input[name="name"]').value.trim();
@@ -10148,7 +11016,7 @@ function initialTaskFormSavedSignature(draft, seedText, signature) {
 // secondary modals still get first ownership of their own keyboard interactions.
 function taskFormKeyAction(e, secondaryModalOpen) {
   if (secondaryModalOpen) return null;
-  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) return 'submit';
+  if (isSendKey(e)) return 'submit';
   if (e.key === 'Escape') return 'close';
   return null;
 }
@@ -10251,12 +11119,15 @@ function readinessGaps(readiness, projectId) {
         : { label: fix === 'key' ? `Add a ${name} API key` : 'Pick another model', href: `${settings}#settings-agents`, tip: need.computerless });
       continue;
     }
-    gaps.push(need.off === 'project'
+    gaps.push(need.off === 'installation'
+      // A plan the operator keeps off here: nothing to add, so no link.
+      ? { label: `${name} is switched off`, tip: `${name} isn't turned on on this installation. Pick another model.` }
+      : need.off === 'project'
       ? { label: `Turn on ${name}`, href: `${projectRoute(projectId, 'settings')}#project-agents`,
         tip: `Your ${name} account is switched off for this project.` }
       : need.off === 'organization'
         ? { label: `Turn on ${name}`, href: `${settings}#settings-agents`, tip: `Your ${name} account is switched off.` }
-        : { label: `Add ${/^[aeiou]/i.test(name) ? 'an' : 'a'} ${name} account`, href: `${settings}#settings-agents`,
+        : { label: `Add ${/^[aeiou]/i.test(name) ? 'an' : 'a'} ${name} account`, href: addAccountHref(need.provider),
           tip: `No ${name} login or API key yet.` });
   }
   const compute = readiness.compute;
@@ -10284,7 +11155,8 @@ function basicModelNoteHtml(readiness) {
 }
 function readinessNoticeHtml(gaps) {
   if (!gaps.length) return '';
-  const link = (gap) => `<a data-spa href="${esc(gap.href)}" title="${esc(gap.tip)}">${esc(gap.label)}</a>`;
+  const link = (gap) => gap.href ? `<a data-spa href="${esc(gap.href)}" title="${esc(gap.tip)}">${esc(gap.label)}</a>`
+    : `<span title="${esc(gap.tip)}">${esc(gap.label)}</span>`;
   const sep = '<span class="tf-ready-sep" aria-hidden="true">·</span>';
   const blocking = gaps.filter((gap) => !gap.warn);
   // Warnings, each kind under its own lead ("Storage is full:", "On your credit:").
@@ -10360,6 +11232,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   const templateEdit = opts?.templateEdit || null;
   const seed = draft ? null : templateEdit?.template || opts?.template || null;
   const store = draft ? null : opts?.store || null;
+  // The project's Avatār (src/domain/judge.ts): saved, never run, it says what it does.
+  const judgeForm = !!(values.avatar && values.judge);
   // Priority and tags: a task's own once it has an id; until then a
   // template's (its tags where this project has them), applied on create.
   const orgRec = draft
@@ -10440,6 +11314,11 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
         <span>Vault credentials</span><span class="tf-vault-count" id="tf-vault-count">Loading…</span></button></div>
       ${taskPaymentsHtml('tf-payments')}
     </div>`;
+  // The Avatār row; the project's Avatār's comes first, under its instructions:
+  // what it can and does is the point of it, and nothing else of it runs.
+  const avatarSectionTag = `<section class="tf-section tf-avatar">${avatarSectionHtml(values.avatar, judgeForm
+    ? { duties: values.judge, can: store?.can || judgeCanText({ ...selectedAuthorization, capabilities: draft?.params?._authorization?.capabilities }) }
+    : undefined)}</section>`;
   const agentSectionHtml = (f) => f === mainAgentField
     ? renderField(f, values[f.name], inherited[f.name], false, undefined, { authority: { html: mainAuthorityHtml, summary: authorizationSummary(selectedAuthorization, authorizationProjects) } })
     : renderField(f, values[f.name], inherited[f.name]);
@@ -10450,12 +11329,14 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
           <button class="icon-btn" id="tf-close" data-shortcut="nav.close" title="${editInPlace ? 'Back (Esc) — your changes are kept' : 'Back (Esc) — your work is kept as a draft'}">←</button>
           <h2>${formTitle ? esc(formTitle) : taskFormTitle(draft)}</h2>${store?.summary ? policyTip(store.summary) : ''}
           ${templateEdit ? `<input id="tf-template-name" class="tf-template-name" placeholder="Template name" aria-label="Template name" maxlength="120" value="${esc(templateEdit.name ?? templateEdit.template?.name ?? '')}">`
+            : proj && judgeForm && store ? judgeWhereHtml(proj)
             : proj ? `<span class="tf-crumb">in</span>${projectPickerHtml('tf-project', projectId, !draft)}` : ''}
           ${formAttemptGroup?.attempts?.length > 1 ? `<nav class="attempts-list tf-attempts" aria-label="Choose an attempt">
             ${formAttemptGroup.attempts.map((a) => attemptCard(a, formAttemptGroup, { taskId: draft.id }, { form: true })).join('')}
           </nav>` : ''}
           <div class="tf-head-end">
             <span class="tf-savestate save-state quiet" id="tf-savestate" role="status"></span>
+            ${opts?.share ? `<button type="button" class="btn sm" id="tf-share-ask" title="Ask ${esc(siteName())} about it instead">Ask</button><button type="button" class="btn sm" id="tf-add-to-task" title="Send it to one of your tasks instead">Add to task…</button>` : ''}
             ${templatePickable ? `<button type="button" class="tf-template" id="tf-template" title="Start from a template" aria-label="Template${opts?.template ? `: ${esc(opts.template.name)}` : ''}">${ICON.template}${opts?.template ? `<span class="tf-template-label">${esc(opts.template.name)}</span>` : ''}</button>` : ''}
           </div>
         </div>
@@ -10468,23 +11349,24 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
             ${templateEdit ? '' : '<div class="tf-ready" id="tf-ready" role="status" hidden></div>'}
             ${draft?.id && !templateEdit ? taskCreatorHtml({ taskId: draft.id, creator: recordCreator(draft) }) : ''}
             ${promptField ? renderField(promptField, values[promptField.name], inherited[promptField.name], true) : ''}
-            ${agentFields.map((f) => `<section class="tf-section tf-${esc(f.type)}">${agentSectionHtml(f)}${f === agentFields.find((a) => a.type === 'agent') && !templateEdit
+            ${judgeForm ? avatarSectionTag : ''}
+            ${(judgeForm ? [mainAgentField].filter(Boolean) : agentFields).map((f) => `<section class="tf-section tf-${esc(f.type)}">${agentSectionHtml(f)}${f === agentFields.find((a) => a.type === 'agent') && !templateEdit
               ? '<p class="tf-basic-model" id="tf-basic-model" hidden></p>' : ''}</section>`).join('')}
-            ${otherFields.length ? `<section class="tf-section tf-where">${renderFields(otherFields, values, inherited)}</section>` : ''}
+            ${otherFields.length && !judgeForm ? `<section class="tf-section tf-where">${renderFields(otherFields, values, inherited)}</section>` : ''}
             ${promptField ? '' : `<div class="form-row" data-row="__images">
               <div class="label-row"><label>Attachments</label></div>
               <div class="img-chips attachment-chips" id="tf-chips" style="display:none"></div>
               <div class="prompt-attach-row"><label class="attach-file-button" tabindex="0">Attach files<input id="tf-files" type="file" multiple hidden></label>${policyTip('Drop files into a field above, or choose up to 8 (25 MB each, 50 MB in all).')}</div>
             </div>`}
-            <section class="tf-section tf-triggers">${triggersSection(values, draft?.id)}</section>
-            ${templateEdit ? '' : `<section class="tf-section tf-avatar">${avatarSectionHtml(values.avatar)}</section>`}
-            ${coordinatorSelectable(fields) ? `<section class="tf-section tf-coordinator">${coordinatorSectionHtml(values.coordinator)}</section>` : ''}
+            ${judgeForm ? '' : `<section class="tf-section tf-triggers">${triggersSection(values, draft?.id)}</section>`}
+            ${templateEdit || judgeForm ? '' : avatarSectionTag}
+            ${coordinatorSelectable(fields) && !judgeForm ? `<section class="tf-section tf-coordinator">${coordinatorSectionHtml(values.coordinator)}</section>` : ''}
           </div>
           <aside class="tf-side">
             <div class="form-row" data-row="__org">
               ${orgEditorHtml(orgRec)}
             </div>
-            ${!draft && !templateEdit ? `<div class="form-row tf-inline" data-row="__attempts" title="Attempts created here are queued together. Attempts added later start as editable drafts.">
+            ${!draft && !templateEdit && !judgeForm ? `<div class="form-row tf-inline" data-row="__attempts" title="Attempts created here are queued together. Attempts added later start as editable drafts.">
               <label for="tf-attempt-count">Attempts</label>
               <input id="tf-attempt-count" type="number" min="1" max="8" value="1">
             </div>` : ''}
@@ -10503,9 +11385,10 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
         <div class="tf-foot-inner">
           ${templateEdit ? '<span class="tf-hint"></span>' : `<button class="btn ghost" id="tf-save-template" title="Save this form as a template, to start new tasks from" aria-label="Save as template">${ICON.template}<span class="tf-save-template-label">Save as template</span></button>
           <span class="tf-hint">${store ? storeFormHint(store) : ''}</span>
-          <button class="btn" id="tf-save-avatar" ${values.avatar ? '' : 'hidden'}>Save as Avatār without running</button>
-          <button class="btn" id="tf-draft">${editInPlace ? 'Return to draft' : 'Save draft'}</button>`}
-          <button class="btn primary" id="tf-queue">${templateEdit ? 'Save template' : editInPlace ? 'Save' : store?.repeatable && values.repeatable ? 'Install' : 'Run task'}<span class="kbd">${esc(fmtKeys('meta+Enter'))}</span></button>
+          ${judgeForm ? '' : `<button class="btn" id="tf-draft">${editInPlace ? 'Return to draft' : 'Save draft'}</button>`}`}
+          <button class="btn primary" id="tf-queue">${templateEdit ? 'Save template' : editInPlace ? 'Save' : judgeForm ? (store ? 'Install' : 'Save')
+            : store?.repeatable && values.repeatable ? 'Install' : 'Run task'}<span class="kbd">${esc(fmtKeys(SEND_KEYS))}</span></button>
+          ${judgeForm || templateEdit ? '' : `<button class="btn" id="tf-save-avatar" hidden title="Saved, never run: its forks act for it">Save as Avatār<span class="kbd">${esc(fmtKeys(SEND_KEYS))}</span></button>`}
         </div>
       </div>
     </div>`;
@@ -10523,16 +11406,25 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   let closeForm = () => { const navigating = navigatingAway(); releaseFormKeys(); root.innerHTML = ''; leavePage(navigating); };
   // Another project: the same form there, with what you wrote. Its settings
   // are that project's defaults; the draft auto-save made here moves with you.
-  wireProjectPicker($('#tf-project'), async (nextProjectId) => {
+  const moveForm = async (nextProjectId) => {
     const promptName = consumingField(fields)?.name;
     const carried = promptName ? $('#tf-body')?.querySelector(`[data-field="${CSS.escape(promptName)}"]`)?.value || '' : '';
     const hadAttachments = formImages.length + formFiles.length > 0;
     // A store task keeps what it is (its triggers, title, store link) and your prompt.
     const edited = store ? formState().body : {};
-    const storeParams = store ? { ...seedParams, triggers: edited.triggers, repeatable: edited.repeatable,
-      ...(promptName && carried.trim() ? { [promptName]: carried } : {}) } : null;
+    // The store Avatār's words and authority are its new place's; what you chose
+    // (what it does, who may call it, instructions you rewrote) comes along.
+    const storeParams = !store ? null : judgeForm
+      ? { judge: readJudgeSection($('#tf-body')), avatar: { ...seedParams.avatar, ...readAvatarSection($('#tf-body')) },
+        ...(promptName && carried.trim() && carried !== store.task.prompt ? { [promptName]: carried } : {}) }
+      : { ...seedParams, triggers: edited.triggers, repeatable: edited.repeatable,
+        ...(promptName && carried.trim() ? { [promptName]: carried } : {}) };
     clearTimeout(saveTimer);
-    rememberNewTaskProject(nextProjectId);
+    // The CEO project is where the organization's Avatār goes, not where new tasks
+    // do: leaving a project for it remembers that project, which "A specific
+    // project" then comes back to.
+    if (!projectById(nextProjectId)?.coordinator) rememberNewTaskProject(nextProjectId);
+    else if (!proj?.coordinator) rememberNewTaskProject(projectId);
     releaseFormKeys();
     await saveChain;
     if (draftId) {
@@ -10542,14 +11434,50 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       removeDeletedTaskLocally(autoSaved);
     }
     // Attachments are uploaded into a project; they cannot follow the task elsewhere.
-    if (hadAttachments) toast('Attachments removed — attach them again for this project');
+    // What was shared to the app is attached again there.
+    const shared = opts?.share?.files?.length || 0;
+    if (hadAttachments && formImages.length + formFiles.length > shared) toast('Attachments removed — attach them again for this project');
     if (store) {
       // Its route is that project's: whether it is installed there, and where Back goes.
       root.innerHTML = '';
       carriedStoreForm = { projectId: nextProjectId, id: store.id, params: storeParams };
       return go(storeTaskRoute(nextProjectId, store.id), { replace: true });
     }
-    openTaskForm(wf, undefined, carried.trim(), undefined, { projectId: nextProjectId });
+    openTaskForm(wf, undefined, carried.trim(), undefined, { projectId: nextProjectId,
+      ...(opts?.share ? { share: { ...opts.share, text: carried.trim() } } : {}) });
+  };
+  wireProjectPicker($('#tf-project'), moveForm);
+  // The store Avatār's "Whole organization or a specific project?": each is a
+  // project of its own (the CEO project, or one to pick), so choosing moves the form.
+  root.querySelector('.tf-where-scope')?.addEventListener('click', (event) => {
+    const choice = event.target.closest('[data-scope]');
+    if (!choice || choice.disabled || choice.getAttribute('aria-checked') === 'true') return;
+    const next = choice.dataset.scope === 'organization' ? organizationCeoProjectId(proj.organizationId) : judgeProjectChoice(proj.organizationId);
+    if (next) moveForm(next);
+  });
+  // Add to task… or Ask: what was shared goes to a task's message box or to
+  // Ask instead; the draft made here goes.
+  const leaveForShare = async () => {
+    const promptName = consumingField(fields)?.name;
+    const text = (promptName ? $('#tf-body')?.querySelector(`[data-field="${CSS.escape(promptName)}"]`)?.value || '' : '').trim();
+    clearTimeout(saveTimer);
+    releaseFormKeys();
+    await saveChain;
+    if (draftId) {
+      const autoSaved = draftId;
+      draftId = null;
+      await api(`/api/tasks/${autoSaved}`, { method: 'DELETE' }).catch(() => {});
+      removeDeletedTaskLocally(autoSaved);
+    }
+    root.innerHTML = '';
+    if (activeFormToken === formToken) activeFormToken = null;
+    return { text, files: opts.share.files || [] };
+  };
+  $('#tf-add-to-task')?.addEventListener('click', () => chooseTaskForShare(async (task) => addShareToTask(task, await leaveForShare())));
+  $('#tf-share-ask')?.addEventListener('click', async () => {
+    const share = await leaveForShare();
+    leavePage(false);
+    askTavya({ share });
   });
   // Another template: the form starts over from it, keeping what you wrote
   // (an untouched prompt is the old template's, so the new one's replaces it)
@@ -10579,7 +11507,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   // The other agents' Authorization rows start from the main agent's, live.
   const mainAuthority = () => ({
     authorization: readAuthorizationEditor($('#tf-authorization')),
-    credentialGrants: [...vaultGrantIds].map((id) => `use-credential:item:${id}`),
+    credentialGrants: [...vaultOtherGrants, ...[...vaultGrantIds].map((id) => `use-credential:item:${id}`)],
     credentialPolicies: vaultCredentialPolicies,
     paymentPolicy: readTaskPayments($('#tf-payments')) ?? values.paymentPolicy,
   });
@@ -10603,13 +11531,16 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   // 'input' event, so the debounced auto-save wouldn't otherwise pick it up.
   // `autoSaveSoon` is a hoisted declaration further down this same scope.
   const paintFormChips = (save) => { renderAttachmentChips($('#tf-chips'), formImages, formFiles, () => autoSaveSoon(), projectId); if (save) autoSaveSoon(); };
+  // The prompt is the composer (the form's own keys send it: taskFormKeyAction);
+  // files dropped or pasted into any other field of the form attach to it too.
+  const composer = $('#tf-body')?.querySelector('.prompt-field.message-composer');
+  // A command's [[ is the shell's, not a wiki page.
+  if (composer) wireComposer(composer, { images: formImages, files: formFiles, project: () => projectId, changed: () => autoSaveSoon(),
+    wiki: !!composer.querySelector('textarea[data-field="prompt"]') });
   $('#tf-body')
     .querySelectorAll('textarea, input[type="text"], input:not([type])')
-    .forEach((el) => wirePromptAttachments(el, () => formImages, () => formFiles, () => paintFormChips(true), () => projectId));
+    .forEach((el) => !el.closest('.message-composer') && wirePromptAttachments(el, () => formImages, () => formFiles, () => paintFormChips(true), () => projectId));
   wireAttachmentPicker($('#tf-files'), () => formImages, () => formFiles, () => paintFormChips(true), () => projectId);
-  // Typing "[[" in the prompt references wiki pages/labels/folders in the task context.
-  const promptTa = $('#tf-body')?.querySelector('textarea[data-field="prompt"]');
-  if (promptTa) wireWikiMention(promptTa, projectId);
   // The prompt's "wiki context" bottom row: seed with the task's tokens, or the
   // defaults so the user can see (and remove) what's inlined by default.
   const contextValue = $('#tf-context');
@@ -10625,6 +11556,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   }
   paintFormChips();
   if ((values['agent:do'] || values['agent:unified'])?.resumeFrom?.taskId) showForkWorldHelp($('#tf-body'));
+  wireForkPoint($('#tf-body'), values._forkWorld);
   // Focus the consuming field (prompt/command) with the caret at the end, so
   // writing starts at once. `cf`
   // (the consuming field) is resolved once at the top of this function.
@@ -10657,8 +11589,11 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   // sidebar stays one compact button; the full checkbox list lives in a modal.
   // Applying a selection dispatches a change event into the form's auto-save
   // listener; grants persist via createTask/PATCH authorization.
-  const vaultGrantIds = new Set((draft?.params?._authorization?.capabilities ?? seed?.credentialGrants ?? inheritedVault.credentialGrants ?? [])
+  const storedVaultGrants = draft?.params?._authorization?.capabilities ?? seed?.credentialGrants ?? store?.task?.credentialGrants ?? inheritedVault.credentialGrants ?? [];
+  const vaultGrantIds = new Set(storedVaultGrants
     .filter((c) => c.startsWith('use-credential:item:')).map((c) => c.slice('use-credential:item:'.length)));
+  // The project's Avatār's "every credential", which the picker does not list, stays as it is.
+  const vaultOtherGrants = judgeForm ? storedVaultGrants.filter((c) => c === 'use-credential:*') : [];
   let vaultCredentialPolicies = JSON.parse(JSON.stringify(draft?.params?._authorization?.credentialPolicies ?? seed?.credentialPolicies ?? inheritedVault.credentialPolicies ?? {}));
   let refreshVaultCount = () => {};
   // A fork's "Re-authorize previous grants?" writes into these same controls.
@@ -10690,7 +11625,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     catch { button.closest('[data-row="__vault"]')?.remove(); return; }
     const refreshCount = () => {
       const selected = items.filter((i) => vaultGrantIds.has(i.id)).length;
-      count.textContent = `${selected} selected`;
+      count.textContent = vaultOtherGrants.includes('use-credential:*') ? 'All' : `${selected} selected`;
     };
     refreshVaultCount = refreshCount;
     refreshCount();
@@ -10720,8 +11655,9 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   const hasPolicy = () => !!(taskCredPolicy.order?.length || taskCredPolicy.on?.length || taskCredPolicy.off?.length);
   // Prompt attachments ride inside `params` (references only), so they flow
   // through auto-save, draft, and queue the same way the prompt text does.
-  // An Avatar the user has acknowledged (confirmAvatar) or that already was one.
-  let avatarCommitted = !!values.avatar;
+  // An Avatar the user has acknowledged (confirmAvatar) or that already was one
+  // (a store entry's is not one yet: installing it says what it risks).
+  let avatarCommitted = !!values.avatar && !store;
   const formState = () => {
     const body = collectForm($('#tf-body'), fields);
     const paymentPolicy = readTaskPayments($('#tf-payments')) ?? values.paymentPolicy;
@@ -10739,6 +11675,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     // An Avatar only once its risk was acknowledged: auto-save never makes one.
     const avatar = avatarCommitted ? readAvatarSection($('#tf-body')) : undefined;
     if (avatar) body.avatar = avatar;
+    // What the project's Avatār does; no longer an Avatār, it decides nothing.
+    if (judgeForm) body.judge = avatar ? readJudgeSection($('#tf-body')) : false;
     const coordinator = readCoordinatorSection($('#tf-body'));
     if (coordinator) body.coordinator = coordinator;
     // Where it came from in the Task store, which counts what the project took.
@@ -10752,7 +11690,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       body, notes: $('#tf-notes')?.value ?? '',
       authorization: readAuthorizationEditor($('#tf-authorization')),
       // Per-task vault item grants (wiki plans/PLAN-passwords §6) — the credential picker.
-      credentialGrants: inheritedVault.error ? undefined : [...vaultGrantIds].map((id) => `use-credential:item:${id}`),
+      credentialGrants: inheritedVault.error ? undefined : [...vaultOtherGrants, ...[...vaultGrantIds].map((id) => `use-credential:item:${id}`)],
       credentialPolicies: inheritedVault.error ? undefined : vaultCredentialPolicies,
     };
   };
@@ -10835,7 +11773,10 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
         // the latest edit existed only in this tab. Keep the form open and the
         // dirty signature retryable, but tell the user the durable write missed.
         if (activeFormToken === formToken) {
-          paintSaveState($('#tf-savestate'), 'error', `${editInPlace ? 'Not saved' : 'Draft not saved'} — keep editing to retry`);
+          // An edit never disarms it by accident: with no trigger left the
+          // server refuses (would_disarm) and says why; Return to draft is the way.
+          if (error?.code === 'would_disarm') paintSaveState($('#tf-savestate'), 'error', 'Not saved — add a trigger, or Return to draft', error.message);
+          else paintSaveState($('#tf-savestate'), 'error', `${editInPlace ? 'Not saved' : 'Draft not saved'} — keep editing to retry`);
         }
       }
     });
@@ -10850,7 +11791,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     renderTaskLoadingPage(taskRecord(draft.id) || draft);
     await refreshTasks();
     if (S.selected === draft.id) {
-      history.replaceState({ kx: 1 }, '', taskUrl(draft.id));
+      syncTaskAddress();
       openTask(draft.id, null, S.viewingAttempt === draft.id);
     }
   };
@@ -11052,11 +11993,12 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     if (templateEdit) return saveTemplate();
     const ownsFeedback = !activeFeedback;
     if (ownsFeedback && submitInFlight) return false;
-    const submitButtons = [$('#tf-draft'), $('#tf-queue')].filter(Boolean);
+    const submitButtons = [$('#tf-draft'), $('#tf-queue'), $('#tf-save-avatar')].filter(Boolean);
     const previousDisabled = ownsFeedback ? submitButtons.map((button) => button.disabled) : [];
     if (ownsFeedback) {
       submitInFlight = true;
-      activeFeedback = beginActionFeedback(draftMode ? $('#tf-draft') : $('#tf-queue'));
+      const draftButton = $('#tf-avatar')?.checked && $('#tf-save-avatar') ? $('#tf-save-avatar') : $('#tf-draft');
+      activeFeedback = beginActionFeedback(draftMode && !judgeForm ? draftButton : $('#tf-queue'));
       submitButtons.forEach((button) => { button.disabled = true; });
       paintSaveState($('#tf-savestate'), 'saving', draftMode
         ? 'Saving draft…'
@@ -11077,14 +12019,17 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       let primaryId = draftId || draft?.id || null;
       let createdWithAttempts = false;
       let knownDraftAttemptIds = [];
+      // Installing the project's Avatār is a grant like running a task: one its
+      // installer cannot make asks whom to ask (below), never saves it quietly weaker.
+      const lenient = draftMode && !judgeForm;
       const authorizationOptions = {
-        ...(draftMode ? { allowAttenuation: true } : {}),
+        ...(lenient ? { allowAttenuation: true } : {}),
         ...(accepted.includes('do') ? { acceptAttenuation: true } : {}),
       };
       // Agents other than the main one carry their authority in their specs.
       const agentAccepted = accepted.filter((key) => key !== 'do');
       const paramsOptions = { ...(draftMode ? { allowAttenuation: true } : {}), ...(agentAccepted.length ? { acceptAttenuation: agentAccepted } : {}) };
-      const createOptions = { ...(draftMode ? { allowAttenuation: true } : {}), ...(accepted.length ? { acceptAttenuation: accepted } : {}) };
+      const createOptions = { ...(lenient ? { allowAttenuation: true } : {}), ...(accepted.length ? { acceptAttenuation: accepted } : {}) };
       if (editInPlace) {
         // A waiting (armed) task or a repeatable series edits in place (incl. its
         // triggers) — it has no running workflow to queue. "Save" re-arms / keeps
@@ -11171,7 +12116,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       // A store task's form leaves its route: for the task it started, else
       // (installed, or kept as a draft) for the store it came from.
       if (store && S.storeOpen === store.id) {
-        toast(draftMode ? 'Draft saved' : st.body.repeatable ? 'Installed' : 'Task started');
+        toast(judgeForm ? 'Installed' : draftMode ? 'Draft saved' : st.body.repeatable ? 'Installed' : 'Task started');
         await refreshTasks();
         if (!draftMode && !st.body.repeatable && primaryId) go(taskUrl(primaryId), { replace: true });
         else closeStoreTask();
@@ -11195,7 +12140,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
         succeeded = true;
         return true;
       }
-      if (!draftMode && isAuthorizationGrantGap(e)) {
+      if ((!draftMode || judgeForm) && isAuthorizationGrantGap(e)) {
         try {
           // The refusal names the agent whose authority exceeds the user's (`do`,
           // or absent, is the main agent): ask about exactly that one.
@@ -11205,7 +12150,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
             participant ? agentParticipantLabel(participant) : 'task agent', credentialGrants);
           if (!decision) return false;
           if (decision.action === 'limit') {
-            succeeded = await submit(false, [...new Set([...accepted, participant || 'do'])], activeFeedback);
+            succeeded = await submit(draftMode, [...new Set([...accepted, participant || 'do'])], activeFeedback);
             return succeeded;
           }
           let targetId = draftId || draft?.id;
@@ -11226,14 +12171,15 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
               await api(`/api/tasks/${targetId}/attempts`, { method: 'POST', body: '{}' });
           }
           await api(`/api/authorization-requests?projectId=${encodeURIComponent(projectId)}`, { method: 'POST', body: JSON.stringify({
-            projectId, target: { kind: 'task', taskId: targetId, queueAfterApproval: true, ...(participant ? { participant } : {}) },
+            // The project's Avatār is never run: approving it is what makes it decide.
+            projectId, target: { kind: 'task', taskId: targetId, queueAfterApproval: !judgeForm, ...(participant ? { participant } : {}) },
             authorization: participant ? e.authorization || st.authorization : st.authorization,
             ...(credentialGrants.length ? { credentialGrants } : {}), audience: decision.audience, reason: decision.reason,
           }) });
           releaseFormKeys();
           root.innerHTML = '';
           leavePage(false);
-          toast('Waiting for approval — it starts once approved');
+          toast(judgeForm ? 'Waiting for approval — it decides once approved' : 'Waiting for approval — it starts once approved');
           refreshTasks();
           succeeded = true;
           return true;
@@ -11262,10 +12208,31 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   const avatarBox = $('#tf-avatar');
   const avatarCombo = root.querySelector('.tf-avatar .audience-combo');
   if (avatarCombo) wireCombo(avatarCombo, humanAudienceOptions, null, { multiple: true });
+  // Ticked, an Avatār is saved rather than run: "Save as Avatār" is the primary
+  // button and ⌘/Ctrl+Enter, Run task stays beside it as a plain one, and Save
+  // draft (the same save) goes. Editing an armed task in place keeps its Save first.
+  const avatarSaves = () => !!avatarBox?.checked && !judgeForm && !editInPlace;
+  const paintAvatarFoot = () => {
+    const saveAvatar = $('#tf-save-avatar');
+    if (!saveAvatar) return;
+    const first = avatarSaves();
+    saveAvatar.hidden = !avatarBox?.checked;
+    saveAvatar.classList.toggle('primary', first);
+    saveAvatar.querySelector('.kbd').hidden = !first;
+    const queue = $('#tf-queue');
+    queue.classList.toggle('primary', !first);
+    queue.querySelector('.kbd').hidden = first;
+    const draftButton = $('#tf-draft');
+    if (draftButton) draftButton.hidden = first;
+  };
+  paintAvatarFoot();
   avatarBox?.addEventListener('change', () => {
     root.querySelector('.tf-avatar-options').hidden = !avatarBox.checked;
-    const saveAvatar = $('#tf-save-avatar');
-    if (saveAvatar) saveAvatar.hidden = !avatarBox.checked;
+    paintAvatarFoot();
+  });
+  // Everyone covers every person: their box goes while it is ticked.
+  root.querySelector('#tf-avatar-everyone')?.addEventListener('change', (event) => {
+    root.querySelector('.tf-avatar-people').hidden = event.target.checked;
   });
   // A fork has to be able to play some role: the last one stays ticked.
   root.querySelector('.tf-avatar-roles')?.addEventListener('change', (event) => {
@@ -11280,8 +12247,11 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   const submitCommitted = async (draftMode) => (await commitAvatar()) && submit(draftMode);
   $('#tf-save-avatar')?.addEventListener('click', () => submitCommitted(true));
   wireCoordinatorSection(root);
+  wireRolePrompt(root, projectId, draft);
+  wireDraftPending(root, draft);
   $('#tf-draft')?.addEventListener('click', () => submitCommitted(true));
-  $('#tf-queue').addEventListener('click', () => submitCommitted(false));
+  // The project's Avatār's one button saves it (it never runs).
+  $('#tf-queue').addEventListener('click', () => submitCommitted(judgeForm));
   // A repeatable store task installs; unticked, it runs once.
   if (store?.repeatable) $('#trig-repeatable')?.addEventListener('change', (event) => {
     $('#tf-queue').firstChild.textContent = event.target.checked ? 'Install' : 'Run task';
@@ -11307,14 +12277,18 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     if (e.key === 'Escape' && e.target.closest?.('.task-payments')?.querySelector('[aria-expanded="true"]')) return;
     // Escape in an open dropdown (the model field, people pickers) closes just the dropdown.
     if (e.key === 'Escape' && e.target.closest?.('.combo')?.querySelector(':scope > .combo-menu:not([hidden])')) return;
+    // …and in the open project menu, just the menu.
+    if (e.key === 'Escape' && e.target.closest?.('.project-pick-wrap')?.querySelector('.project-pick-menu:not([hidden])')) return;
     const action = taskFormKeyAction(e, secondaryModalOpen);
     if (!action) return;
     e.preventDefault();
     e.stopPropagation();
-    if (action === 'submit') submitCommitted(false);
+    if (action === 'submit') submitCommitted(judgeForm || avatarSaves());
     else closeForm();
   };
   document.addEventListener('keydown', taskFormKeydown, { capture: true, signal: formKeyController.signal });
+  // Shared to the app (Share to tavya): its files upload like picked ones, once the form is whole.
+  if (opts?.share?.files?.length) $('#tf-files')?._attach?.(opts.share.files);
 }
 
 // ── task page ─────────────────────────────────────────────────────────────────
@@ -11460,7 +12434,7 @@ function runPageRow(r) {
   return `<div class="run-row" data-runopen="${r.id}">${viewStatusHtml(v)}<span class="run-when">${new Date(r.createdAt).toLocaleString()}</span></div>`;
 }
 
-// Attempt links pin the execution id; the numbered task permalink follows the
+// Attempt links pin that attempt (?attempt=); the bare task permalink follows the
 // principal. Keep navigation separate from the selected attempt's stage control.
 function taskAttempts(v) {
   const g = S.attemptGroup;
@@ -11488,7 +12462,8 @@ function attemptCard(a, g, v, { tab = '', form = false } = {}) {
   const draft = !!a.params?.draft;
   const label = stageLabel(draft ? { ...av, state: { ...av.state, draft: true } } : av);
   const pinnedTab = draft ? '' : tab;
-  const href = `${projectBase(a.projectId || taskRecord(v.taskId)?.projectId || S.projectId)}/tasks/${encodeURIComponent(a.id)}${pinnedTab ? `/${pinnedTab}` : ''}`;
+  const href = taskAddress(projectBase(a.projectId || taskRecord(v.taskId)?.projectId || S.projectId),
+    { id: a.id, num: a.num, attempt: a.attemptNumber || 1 }, pinnedTab);
   const body = `<span class="attempt-name">Attempt ${a.attemptNumber || 1}</span>
       ${statusHtml(label, draft ? 'draft' : statusTone(av), { className: 'attempt-state' })}
       ${committed ? (g.otherAttempts === 'keep' ? '<span class="attempt-note" title="Other attempts are kept">Selected to merge</span>' : '<span class="attempt-note">Selected to merge</span>') : ''}`;
@@ -11522,6 +12497,7 @@ function wireAttempts(v) {
         await refreshTasks();
         if (S.selected === v.taskId) {
           S.viewingAttempt = v.taskId;
+          syncTaskAddress();
           await refreshTask();
         }
       } catch (e) { toast(e.message, true); }
@@ -11538,7 +12514,11 @@ function wireAttempts(v) {
       const draft = await api(`/api/tasks/${v.taskId}/attempts`, { method: 'POST', body: '{}' });
       await refreshTasks();
       if (S.selected !== v.taskId) return;
-      await spaNavigate(`${projectBase(draft.projectId || S.projectId)}/tasks/${encodeURIComponent(draft.id)}`);
+      // Its address names it by attempt number: the group resolves that without asking again.
+      if (S.attemptGroup?.attempts && !S.attemptGroup.attempts.some((t) => t.id === draft.id))
+        S.attemptGroup = { ...S.attemptGroup, attempts: [...S.attemptGroup.attempts, { ...draft, num: draft.num ?? v.num }] };
+      await spaNavigate(taskAddress(projectBase(draft.projectId || S.projectId),
+        { id: draft.id, num: draft.attemptNumber ? draft.num ?? v.num : undefined, attempt: draft.attemptNumber }));
     } catch (e) { toast(e.message, true); }
     finally {
       S.addingAttempt = false;
@@ -11562,15 +12542,18 @@ function wireStageTransitions(v) {
     const attempt = S.attemptGroup?.attempts?.find((candidate) => candidate.id === taskId);
     const sourceView = taskId === v.taskId ? v : attempt?.lastView || {};
     const move = (sourceView.stageTransitions || []).find((candidate) => candidate.target === target);
-    const destructive = move?.danger;
-    if (destructive && !confirm(`${move.label} will permanently discard this attempt's existing execution progress. Continue?`)) {
+    const retiring = retireMove(sourceView, move);
+    if (retiring) select.value = ''; // the menu says where it is while the question is open
+    if (retiring ? !(await confirmRetire(sourceView, move))
+      : move?.danger && !confirm(`${move.label} will permanently discard this attempt's existing execution progress. Continue?`)) {
       select.value = '';
       return;
     }
     select.disabled = true;
     try {
       await api(`/api/tasks/${taskId}/stage`, { method: 'POST', body: JSON.stringify({ target }) });
-      toast(`Moved to ${move?.label || target}`);
+      if (retiring) reflectAcceptedTaskAction(taskId, 'cancel');
+      toast(retiring ? 'Retired' : `Moved to ${move?.label || target}`);
       await refreshTasks();
       if (S.selected !== v.taskId) return;
       if (taskId === v.taskId) await refreshTask();
@@ -11596,13 +12579,15 @@ function mergeTaskHistory(events) {
     ...events.filter((event) => event.type !== 'conversation.explanation'),
     ...currentEvents.filter((event) => event.type !== 'conversation.explanation'
       && (event.seq == null || !durableSeqs.has(event.seq))),
-  ].sort((a, b) => (a.seq ?? a.ts) - (b.seq ?? b.ts)).slice(-400);
+  ].sort((a, b) => (a.seq ?? a.ts) - (b.seq ?? b.ts));
+  const steps = ordinary.filter((event) => event.type === 'agent.activity');
+  const others = ordinary.filter((event) => event.type !== 'agent.activity').slice(-400);
   const explanations = new Map();
   for (const event of [...events, ...currentEvents]) {
     if (event.type === 'conversation.explanation')
       explanations.set(event.seq ?? `${event.payload?.sourceKey}/${event.ts}/${event.payload?.text}`, event);
   }
-  S.taskEvents = [...ordinary, ...explanations.values()].filter(e => e.type !== 'timing' || S.meta?.timingEnabled === true);
+  S.taskEvents = [...steps, ...others, ...explanations.values()].filter(e => e.type !== 'timing' || S.meta?.timingEnabled === true);
   // History carries each agent's latest streamed text, so a page opened
   // mid-stream (or back from a drop) shows it until what supersedes it arrives.
   for (const event of events) if (event.type === 'agent.output' && event.payload?.source === 'assistant' && event.payload.text) noteLiveOutput(event);
@@ -11644,6 +12629,64 @@ const EARLIER_MESSAGES_PAGE = 200;
 function taskViewUrl(taskId, known) {
   return `/api/tasks/${encodeURIComponent(taskId)}?messages=${CONVERSATION_WINDOW}${known ? `&known=${encodeURIComponent(known)}` : ''}`;
 }
+// ── conversation runs ──
+// A page holds each transcript as runs of consecutive messages: the newest
+// window, pages read above it, and windows read around a message far back (a
+// bookmark, a link to a message), with the gaps between them read only when
+// the reader asks (wiki features/bookmarks). `messages` is the runs one after
+// another; the window's `runs` says where each starts and ends when there are
+// several (one run is `from` to `total`, as before).
+function transcriptMessagesOf(v, role) {
+  return (role === 'do' ? v?.messages : v?.transcripts?.find((t) => t.role === role)?.messages) || [];
+}
+function heldRuns(v, role) {
+  const messages = transcriptMessagesOf(v, role);
+  const at = v?.conversationWindow?.roles?.[role];
+  if (!at) return [{ from: 0, messages }];
+  let offset = 0;
+  return (at.runs || [{ from: at.from, to: at.from + messages.length }]).map((span) => {
+    const run = { from: span.from, messages: messages.slice(offset, offset + span.to - span.from) };
+    offset += span.to - span.from;
+    return run;
+  });
+}
+// `runs` with `read` in them: runs that overlap or touch become one, and what was just read wins.
+function mergeRuns(runs, read) {
+  const groups = [];
+  for (const run of [...runs, read].sort((a, b) => a.from - b.from)) {
+    const end = run.from + run.messages.length, last = groups.at(-1);
+    if (last && run.from <= last.end) { last.parts.push(run); last.end = Math.max(last.end, end); } else groups.push({ from: run.from, end, parts: [run] });
+  }
+  return groups.map(({ from, end, parts }) => {
+    const messages = Array.from({ length: end - from });
+    for (const part of [...parts.filter((p) => p !== read), ...parts.filter((p) => p === read)])
+      part.messages.forEach((message, i) => { messages[part.from - from + i] = message; });
+    return { from, messages };
+  }).filter((run) => run.messages.length);
+}
+// What a transcript's window says of `runs` of `total` messages, and the messages themselves.
+function runsWindow(runs, total) {
+  const spans = runs.map((run) => ({ from: run.from, to: run.from + run.messages.length }));
+  return { messages: runs.flatMap((run) => run.messages), at: { from: spans[0]?.from ?? total, total, ...(spans.length > 1 ? { runs: spans } : {}) } };
+}
+// `view` with `role`'s transcript held as `runs`.
+function withRuns(view, role, runs, total) {
+  const { messages, at } = runsWindow(runs, total);
+  const doMessages = role === 'do' ? messages : view.messages;
+  const transcripts = view.transcripts?.map((t) => t.role === 'do' ? { ...t, messages: doMessages } : t.role === role ? { ...t, messages } : t);
+  return { ...view, messages: doMessages, ...(transcripts ? { transcripts } : {}),
+    conversationWindow: { ...view.conversationWindow, roles: { ...view.conversationWindow?.roles, [role]: at } } };
+}
+// The gaps between a transcript's runs: which messages (`from` to `to`), and
+// the times of the messages either side (what happened between them waits too).
+function conversationGaps(v, role) {
+  const realTs = (message) => Number(message?.ts) > 100000000000 ? Number(message.ts) : undefined;
+  const runs = heldRuns(v, role);
+  return runs.slice(1).map((run, k) => ({ from: runs[k].from + runs[k].messages.length, to: run.from,
+    afterTs: runs[k].messages.map(realTs).findLast((ts) => ts) ?? 0,
+    beforeTs: run.messages.map(realTs).find((ts) => ts) ?? Infinity }));
+}
+
 // The view a page shows: `view`'s window, after the earlier messages the page
 // already holds (messages are only ever added at the end, and changed near it).
 // Null when the server said the window was unchanged but there is none to keep.
@@ -11658,13 +12701,12 @@ function adoptConversation(view, previous) {
   const merge = (role, fresh) => {
     const at = win.roles?.[role] || { from: 0, total: fresh.length };
     const held = prior?.conversationWindow.roles?.[role];
-    const old = held && (role === 'do' ? prior.messages : prior.transcripts?.find((t) => t.role === role)?.messages);
-    if (old && held.from < at.from && held.total <= at.total) {
-      roles[role] = { from: held.from, total: at.total };
-      return [...old.slice(0, at.from - held.from), ...fresh];
-    }
-    roles[role] = at;
-    return fresh;
+    if (!held || held.total > at.total) { roles[role] = at; return fresh; }
+    // What the page read before the new window stays; the window itself is fresh.
+    const kept = heldRuns(prior, role).map((run) => ({ from: run.from, messages: run.messages.slice(0, Math.max(0, at.from - run.from)) }));
+    const window = runsWindow(mergeRuns(kept, { from: at.from, messages: fresh }), at.total);
+    roles[role] = window.at;
+    return window.messages;
   };
   const messages = merge('do', view.messages || []);
   const transcripts = view.transcripts?.map((t) => t.sameAsMessages
@@ -11678,47 +12720,243 @@ async function fetchTaskView(taskId, previous) {
   if (!view) return view;
   return adoptConversation(view, previous) ?? adoptConversation(await api(taskViewUrl(taskId)), null);
 }
-// Earlier messages of the open conversation: a page of them, or `all`.
-async function loadEarlierMessages(role, { all = false } = {}) {
+// Read more of the open conversation (`query` of GET …/transcript) into what
+// the page holds, once at a time per `key`; what it read, or undefined when the
+// page moved on meanwhile. Errors are the caller's to say.
+function readTranscript(role, key, query) {
   const v = S.view;
-  const held = v?.conversationWindow?.roles?.[role];
-  if (!held?.from) return;
-  const key = `${v.taskId}/${role}/${held.from}`;
-  const pending = loadEarlierMessages.pending ||= new Map();
-  if (pending.has(key)) return pending.get(key);
+  if (!v?.conversationWindow) return Promise.resolve(undefined);
+  const pending = readTranscript.pending ||= new Map();
+  const id = `${v.taskId}/${role}/${key}`;
+  if (pending.has(id)) return pending.get(id);
   const promise = (async () => {
-    const limit = all ? held.from : EARLIER_MESSAGES_PAGE;
-    const page = await api(`/api/tasks/${encodeURIComponent(v.taskId)}/transcript?role=${encodeURIComponent(role)}&before=${held.from}&limit=${Math.min(limit, 1000)}`);
+    const page = await api(`/api/tasks/${encodeURIComponent(v.taskId)}/transcript?role=${encodeURIComponent(role)}&${query}`);
     const now = S.view;
-    if (now?.taskId !== v.taskId || now.conversationWindow?.roles?.[role]?.from !== held.from) return;
-    const prepend = (messages) => [...(page.messages || []), ...messages];
-    const messages = role === 'do' ? prepend(now.messages || []) : now.messages;
-    const transcripts = now.transcripts?.map((t) => t.role === 'do' ? { ...t, messages } : t.role === role ? { ...t, messages: prepend(t.messages || []) } : t);
-    S.view = { ...now, messages, ...(transcripts ? { transcripts } : {}),
-      conversationWindow: { ...now.conversationWindow, roles: { ...now.conversationWindow.roles, [role]: { ...held, from: page.from } } } };
+    if (now?.taskId !== v.taskId || !now.conversationWindow) return undefined;
+    const total = Math.max(page.total, now.conversationWindow.roles?.[role]?.total ?? 0);
+    S.view = withRuns(now, role, mergeRuns(heldRuns(now, role), { from: page.from, messages: page.messages || [] }), total);
     renderTaskPage();
-    // A page of up to 1000 at a time: `all` goes on until none is left.
-    if (all && page.from > 0) await loadEarlierMessages(role, { all });
-  })().catch((error) => toast(error.message, true)).finally(() => pending.delete(key));
-  pending.set(key, promise);
+    return page;
+  })().finally(() => { pending.delete(id); if (S.selected === v.taskId) scheduleTaskPageRender(); });
+  pending.set(id, promise);
   if (S.selected === v.taskId) scheduleTaskPageRender(); // shows it loading
   return promise;
 }
+function readingTranscript(v, role, key) { return !!readTranscript.pending?.has(`${v?.taskId}/${role}/${key}`); }
+// A page of the messages before the first the page holds.
+async function loadEarlierMessages(role) {
+  const from = heldRuns(S.view, role)[0]?.from;
+  if (!from) return;
+  return readTranscript(role, `before:${from}`, `before=${from}&limit=${EARLIER_MESSAGES_PAGE}`).catch((error) => toast(error.message, true));
+}
 function loadingEarlierMessages(v, role) {
-  const from = v?.conversationWindow?.roles?.[role]?.from;
-  return !!from && !!loadEarlierMessages.pending?.has(`${v.taskId}/${role}/${from}`);
+  const from = heldRuns(v, role)[0]?.from;
+  return !!from && readingTranscript(v, role, `before:${from}`);
+}
+// Part of a gap: the `way` 'later' reads on from the run above it, 'earlier'
+// back from the run below it, a page at a time, never more than the gap. The
+// reader keeps their place: the new messages show where they were looking.
+async function fillConversationGap(role, at, way) {
+  const gap = conversationGaps(S.view, role).find((g) => g.from === at);
+  if (!gap) return;
+  const limit = Math.min(EARLIER_MESSAGES_PAGE, gap.to - gap.from);
+  const thread = document.getElementById('ck-thread');
+  // Keep in place the run the reader is continuing: above a page read later, below one read earlier.
+  const keep = way === 'later' ? thread?.querySelector(`[data-gap-at="${at}"]`) : null;
+  const below = way === 'earlier' ? heldRuns(S.view, role).find((run) => run.from === gap.to)?.messages[0] : null;
+  const pin = keep || (below && thread && messageRow(thread, below.id));
+  const top = pin && thread ? pin.getBoundingClientRect().top : null;
+  try {
+    const page = await readTranscript(role, `gap:${at}:${way}`, way === 'later' ? `after=${gap.from}&limit=${limit}` : `before=${gap.to}&limit=${limit}`);
+    const now = document.getElementById('ck-thread');
+    if (!page || !now || top == null) return;
+    // A page read later: its first message where the gap's row was. Earlier: the run below stays put.
+    const anchor = way === 'later' ? messageRow(now, page.messages?.[0]?.id) : below && messageRow(now, below.id);
+    if (anchor) now.scrollTop += anchor.getBoundingClientRect().top - top;
+  } catch (error) { toast(error.message, true); }
+}
+function fillingConversationGap(v, role, at, way) { return readingTranscript(v, role, `gap:${at}:${way}`); }
+// The message `messageId` with a page either side, when the page does not hold
+// it: one read, however far back it is. Throws what the server says (it is not
+// in this conversation).
+async function loadMessagesAround(role, messageId) {
+  if (transcriptMessagesOf(S.view, role).some((message) => message.id === messageId)) return true;
+  const page = await readTranscript(role, `around:${messageId}`, `around=${encodeURIComponent(messageId)}&limit=${CONVERSATION_WINDOW}`);
+  return !!page;
+}
+// The whole conversation (Find looks through all of it): above the first run, and every gap.
+async function loadAllMessages(role) {
+  const v = S.view;
+  try {
+    for (let from = heldRuns(S.view, role)[0]?.from; from && S.view?.taskId === v?.taskId; from = heldRuns(S.view, role)[0]?.from) {
+      const page = await readTranscript(role, `before:${from}`, `before=${from}&limit=1000`);
+      if (!page) return;
+    }
+    for (let gap = conversationGaps(S.view, role)[0]; gap && S.view?.taskId === v?.taskId; gap = conversationGaps(S.view, role)[0]) {
+      const page = await readTranscript(role, `gap:${gap.from}:later`, `after=${gap.from}&limit=${Math.min(1000, gap.to - gap.from)}`);
+      if (!page?.messages?.length) return;
+    }
+  } catch (error) { toast(error.message, true); }
 }
 
-async function refreshTaskHistory(taskId) {
+// A task page reads the newest STEP_WINDOW steps of its agents' turns, not
+// events: a step writes one each time it changes. The server names each turn it
+// did not give in full, with the turn's own start, end and number of steps, so
+// a fold never takes them from the first step read (src/platform/step-window.ts).
+const STEP_WINDOW = 300;
+// A page open through a long turn draws at most this many steps on each event.
+const LIVE_STEPS = 400;
+function stepTurn(event) {
+  const p = event.payload || {};
+  return p.turnId == null || p.attempt == null || p.id == null ? null : `${p.turnId}/${p.attempt}`;
+}
+function stepKey(event) {
+  const turn = event.type === 'agent.activity' ? stepTurn(event) : null;
+  return turn && `${turn}/${event.payload.id}`;
+}
+// An event arriving live. A step keeps its first event, its latest, and the
+// latest with a detail, as a fresh read gives them: what they add up to is the same.
+function addTaskEvent(ev) {
+  S.taskEvents.push(ev);
+  const key = stepKey(ev);
+  if (!key) {
+    // Steps are bounded by their number (below); what else arrives, by count.
+    const others = S.taskEvents.filter((event) => event.type !== 'agent.activity');
+    if (others.length > 400) S.taskEvents.splice(S.taskEvents.indexOf(others[0]), 1);
+    return;
+  }
+  const own = S.taskEvents.filter((event) => stepKey(event) === key).sort((a, b) => (a.seq ?? a.ts) - (b.seq ?? b.ts));
+  if (own.length > 2) {
+    const keep = new Set([own[0], own.at(-1), own.findLast((event) => event.payload.detail != null)]);
+    S.taskEvents = S.taskEvents.filter((event) => !own.includes(event) || keep.has(event));
+  }
+  // A page open through a long turn goes back to what a fresh one shows, unless
+  // its reader asked for earlier steps.
+  if (own.length === 1 && S.taskSteps && !S.taskSteps.asked && !S.taskHistoryLoading
+    && new Set(S.taskEvents.map(stepKey)).size > LIVE_STEPS) automatic('history', () => refreshTaskHistory(ev.taskId, { quiet: true }));
+}
+// The turns a window says have more steps, each with how many it lacks of them
+// (`missing`): those counted up to its `last` event, less those held.
+function unreadTurns(events, steps) {
+  if (!steps?.turns?.length) return [];
+  const counted = new Map(steps.turns.map((turn) => [turn.turn, turn.last]));
+  const held = new Map();
+  for (const event of events) {
+    const key = stepKey(event);
+    const turn = key && stepTurn(event);
+    if (!key || !counted.has(turn) || (event.seq != null && event.seq > counted.get(turn))) continue;
+    if (!held.has(turn)) held.set(turn, new Set());
+    held.get(turn).add(key);
+  }
+  return steps.turns.map((turn) => ({ ...turn, missing: turn.steps - (held.get(turn.turn)?.size || 0) }))
+    .filter((turn) => turn.missing > 0);
+}
+// Earlier steps of a turn: a page of them, going on past pages it already held.
+async function loadEarlierSteps(turn) {
+  const taskId = S.selected, steps = S.taskSteps;
+  if (!steps || steps.loading?.has(turn)) return;
+  (steps.loading ||= new Set()).add(turn);
+  scheduleTaskPageRender(); // shows it loading
+  const missing = () => unreadTurns(S.taskEvents, steps).find((t) => t.turn === turn)?.missing || 0;
+  try {
+    const before = missing();
+    while (missing() === before && before) {
+      const cursor = steps.read?.[turn] ?? steps.from;
+      const page = await api(`/api/tasks/${encodeURIComponent(taskId)}/events?steps=${STEP_WINDOW}&turn=${encodeURIComponent(turn)}&before=${cursor}`);
+      // A refresh since read the window again: what it says goes.
+      if (S.selected !== taskId || S.taskSteps !== steps) return;
+      steps.asked = true;
+      mergeTaskHistory(page.events);
+      (steps.read ||= {})[turn] = page.from;
+      // Nothing earlier is left, whatever the count said.
+      if (!page.from) { steps.turns = steps.turns.filter((t) => t.turn !== turn); break; }
+    }
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    steps.loading.delete(turn);
+    if (S.selected === taskId) scheduleTaskPageRender();
+  }
+}
+
+// The window names only its newest turns. A page showing messages from before
+// them reads earlier ones, so that work is not missing between them.
+function loadEarlierTurns(v, t) {
+  loadRunTurns(v, t);
+  const steps = S.taskSteps;
+  // The newest run's: one read far back has its own (loadRunTurns).
+  const oldest = heldRuns(v, t.role).at(-1)?.messages.map((message) => Number(message.ts)).find((ts) => ts > 100000000000);
+  if (!steps?.turnsFrom || !oldest || oldest >= steps.turnsFrom || steps.readingTurns) return;
+  steps.readingTurns = true; // once failed, until the next refresh
+  api(`/api/tasks/${encodeURIComponent(v.taskId)}/events?turns=${STEP_WINDOW}&before=${steps.turnsFrom}`).then((page) => {
+    if (S.taskSteps !== steps) return;
+    const known = new Set(steps.known);
+    const earlier = page.turns.filter((turn) => !known.has(turn.turn));
+    steps.known = [...known, ...earlier.map((turn) => turn.turn)];
+    steps.turns = [...steps.turns, ...earlier];
+    // Only turns that began at once, all read already, could repeat a page.
+    steps.turnsFrom = earlier.length ? page.turnsFrom : 0;
+    steps.readingTurns = false;
+    scheduleTaskPageRender();
+  }, () => {});
+}
+
+// A run read far back (a jump to a message) reads the turns that overlap it,
+// so its work shows folded with its number of steps, as near the end; not every
+// turn since. Each stretch of time once per history read (a failure too).
+function loadRunTurns(v, t) {
+  const steps = S.taskSteps;
+  const runs = heldRuns(v, t.role);
+  if (!steps?.turnsFrom || runs.length < 2) return;
+  const real = (message) => Number(message.ts) > 100000000000;
+  const read = steps.spans ||= [];
+  for (const run of runs.slice(0, -1)) {
+    const times = run.messages.filter(real).map((message) => Number(message.ts));
+    if (!times.length) continue;
+    for (const [from, to] of uncoveredSpans(Math.min(...times), Math.max(...times), [...read, [steps.turnsFrom, Infinity]])) {
+      read.push([from, to]);
+      api(`/api/tasks/${encodeURIComponent(v.taskId)}/events?turns=${STEP_WINDOW}&after=${from}&before=${to}`).then((page) => {
+        if (S.taskSteps !== steps) return;
+        const known = new Set(steps.known);
+        const found = page.turns.filter((turn) => !known.has(turn.turn));
+        steps.known = [...known, ...found.map((turn) => turn.turn)];
+        steps.turns = [...steps.turns, ...found];
+        if (found.length) scheduleTaskPageRender();
+      }, () => {});
+    }
+  }
+}
+// The parts of the time from `from` to `to` (inclusive) that none of `spans` covers.
+function uncoveredSpans(from, to, spans) {
+  const out = [];
+  let at = from;
+  for (const [a, b] of [...spans].sort((x, y) => x[0] - y[0])) {
+    if (b < at) continue;
+    if (a > to) break;
+    if (a > at) out.push([at, a]);
+    at = Math.max(at, b + 1);
+    if (at > to) break;
+  }
+  if (at <= to) out.push([at, to]);
+  return out;
+}
+
+async function refreshTaskHistory(taskId, options) {
+  const quiet = !!options?.quiet;
   const rec = taskRecord(taskId);
   if (rec?.params?.draft || rec?.params?.repeatable) return [];
   const epoch = S.taskHistoryEpoch = (S.taskHistoryEpoch || 0) + 1;
-  S.taskHistoryLoading = true;
+  S.taskHistoryLoading = !quiet;
   S.taskHistoryError = null;
-  if (S.taskTab === 'checkin') scheduleTaskPageRender();
+  if (!quiet && S.taskTab === 'checkin') scheduleTaskPageRender();
   try {
-    const events = await api(`/api/tasks/${taskId}/events?since=0&limit=300`);
+    const { events, ...steps } = await api(`/api/tasks/${taskId}/events?steps=${STEP_WINDOW}`);
     if (S.selected !== taskId || S.taskHistoryEpoch !== epoch) return [];
+    // The window replaces the steps held before it: between them there may be
+    // some the page missed while it was away. Those its reader asked for stay.
+    const asked = !!S.taskSteps?.asked;
+    if (!asked) S.taskEvents = (S.taskEvents || []).filter((event) => event.type !== 'agent.activity' || event.seq == null || event.seq > steps.seq);
+    S.taskSteps = { ...steps, known: steps.turns.map((turn) => turn.turn), asked };
     mergeTaskHistory(events);
     return events;
   } catch (error) {
@@ -11758,17 +12996,18 @@ function ensureTaskApprovals(taskId, { force = false } = {}) {
   // What the server counted when this read began; refreshTask reloads on any other count.
   const count = S.view?.pendingDecisions || 0;
   const promise = (async () => {
-    const [approvalRequests, permissionRequests, authorizationRequests, connections, repositoryAccessRequests] = await Promise.all([
+    const [approvalRequests, permissionRequests, authorizationRequests, connections, repositoryAccessRequests, elicitations] = await Promise.all([
       draft ? [] : api(`/api/vault/requests?${query}`).catch(() => []),
       draft ? [] : api(`/api/permission-requests?${query}`).catch(() => []),
       api(`/api/authorization-requests?${query}`).catch(() => []),
       force ? api(`/api/connections?${query}`).catch(() => undefined) : undefined,
       draft ? [] : api(`/api/repository-access-requests?${query}`).catch(() => []),
+      draft ? [] : api(`/api/tasks/${encodeURIComponent(taskId)}/elicitations`).catch(() => []),
     ]);
     const approvalItems = approvalRequests.length
       ? await api(`/api/vault/items?organizationId=${encodeURIComponent(organizationId || '')}`).catch(() => []) : [];
     if (S.selected !== taskId || S.taskOpenEpoch !== epoch || ensureTaskApprovals.pending?.promise !== promise) return;
-    Object.assign(S, { approvalRequests, permissionRequests, authorizationRequests, repositoryAccessRequests, approvalItems,
+    Object.assign(S, { approvalRequests, permissionRequests, authorizationRequests, repositoryAccessRequests, approvalItems, elicitations,
       ...(connections ? { connections } : {}), taskApprovalsFor: taskId, taskApprovalsCount: count });
     scheduleTaskPageRender();
   })().finally(() => { if (ensureTaskApprovals.pending?.promise === promise) ensureTaskApprovals.pending = null; });
@@ -11787,9 +13026,11 @@ function showDraftPage(taskId) {
   const armed = rec?.params?.triggerState === 'armed' && !rec.lastView && S.view?.taskId !== taskId;
   const unstarted = rec?.params?.draft || armed;
   if (S.selected !== taskId || !unstarted || rec.params.archived || $('#tf-page')) return false;
-  // The URL leads: a late load must not reopen a draft the user just left.
-  const key = parseRoute(currentPath())?.taskKey;
-  if (key !== taskId && key !== String(rec.num)) return false;
+  // The URL leads: a late load must not reopen a draft the user just left
+  // (its number is also its other attempts').
+  const route = parseRoute(currentPath());
+  if (route?.taskKey !== taskId && route?.taskKey !== String(rec.num)) return false;
+  if (route.attempt && route.attempt !== (rec.attemptNumber || 1)) return false;
   openTaskForm(rec.workflow, rec, undefined, undefined, { page: true });
   return true;
 }
@@ -11814,6 +13055,7 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
   syncLiveWatch();
   S.viewingAttempt = explicitAttempt ? taskId : null;
   S.view = null;
+  syncTaskAddress();
   renderTaskLoadingPage(rec);
   // j/k outpaces loading: each step paints its title at once, and only the task
   // the walk settles on is fetched (UI-6).
@@ -11833,6 +13075,7 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
   // the server says it has not started: it may have since this page read it.
   if (rec?.params?.draft) showDraftPage(taskId);
   S.taskEvents = [];
+  S.taskSteps = null;
   S.taskHistoryLoading = false;
   S.taskHistoryError = null;
   // Reset the live-output accumulator on task switch. It's only cleared by a
@@ -11860,6 +13103,7 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
   S.approvalRequests = [];
   S.connections = [];
   S.permissionRequests = [];
+  S.elicitations = [];
   S.authorizationRequests = [];
   S.repositoryAccessRequests = [];
   S.approvalItems = [];
@@ -11925,6 +13169,22 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
     if (S.taskTab === 'parameters') renderTaskPage();
   });
 }
+// A live update's refresh of the open task: at once, then at most once a
+// second with every reason since. What the person does refreshes it directly.
+function refreshTaskSoon(reason) {
+  (refreshTaskSoon.reasons ||= new Set()).add(reason);
+  if (refreshTaskSoon.timer) return;
+  refreshTaskSoon.timer = true; // until it has run, also while a limit holds it
+  const run = () => automatic('task', () => {
+    refreshTaskSoon.timer = null;
+    refreshTaskSoon.startedAt = Date.now();
+    const reasons = [...refreshTaskSoon.reasons];
+    refreshTaskSoon.reasons.clear();
+    refreshTask(reasons);
+  });
+  const wait = spaceOut(refreshTaskSoon, 0, 1_000);
+  if (wait > 0) refreshTaskSoon.timer = setTimeout(run, wait); else run();
+}
 async function refreshTask(reason = 'all') {
   if (!S.selected) return;
   // The series config page holds an editable form — don't live-refresh it (that
@@ -11933,8 +13193,8 @@ async function refreshTask(reason = 'all') {
   const id = S.selected;
   const pending = refreshTask.pending ||= new Map();
   const existing = pending.get(id);
-  if (existing) { existing.reasons.add(reason); return existing.promise; }
-  const entry = { reasons: new Set([reason]) };
+  if (existing) { for (const one of [reason].flat()) existing.reasons.add(one); return existing.promise; }
+  const entry = { reasons: new Set([reason].flat()) };
   pending.set(id, entry);
   entry.promise = (async () => {
     do {
@@ -11967,6 +13227,8 @@ async function refreshTask(reason = 'all') {
     if (S.selected !== id || S.taskViewRefreshEpoch !== epoch) return;
     if (!view) return; // not started: nothing to paint over its form or notice
     if (attempts?.principalAttemptId && attempts.principalAttemptId !== id && S.viewingAttempt !== id) {
+      // The address is the task's, not an attempt's: it stays, and now means this one.
+      if (S.taskRef?.id === id) S.taskRef = { ...S.taskRef, id: attempts.principalAttemptId };
       await openTask(attempts.principalAttemptId, S.taskTab);
       return;
     }
@@ -12026,6 +13288,7 @@ function closeTaskDom() {
   S.selected = null;
   syncLiveWatch();
   S.viewingAttempt = null;
+  S.taskRef = null;
   S.view = null;
   S.attemptGroup = null;
   S.taskTab = null;
@@ -12123,7 +13386,8 @@ async function openCitedFile(taskId, target, routeIsCurrent = () => true) {
   try {
     const found = await api(`/api/tasks/${encodeURIComponent(taskId)}/file-location?path=${encodeURIComponent(target.path)}`);
     if (!routeIsCurrent()) return;
-    return go(`${filesRoute(found.projectId, found.path, `task:${found.num ?? found.taskId}`)}${target.line ? `#L${target.line}` : ''}`, { replace: true });
+    // On the task's branch until it lands, then the default branch (a `from` view).
+    return go(`${filesRoute(found.projectId, found.path, `from:${found.key ?? found.num ?? found.taskId}`)}${target.line ? `#L${target.line}` : ''}`, { replace: true });
   } catch (error) {
     if (!routeIsCurrent()) return;
     toast(plainError(error.message), true);
@@ -12212,8 +13476,8 @@ function openTagPicker(rec, setTags) {
 function captureConversationScroll(thread) {
   if (!thread) return null;
   const top = thread.getBoundingClientRect().top;
-  // The Earlier control stays at the top as messages arrive above it: never the anchor.
-  const anchor = [...thread.querySelectorAll('[data-conversation-key]:not([data-conversation-key="earlier"])')]
+  // The Earlier controls stay put as what they read arrives above or below them: never the anchor.
+  const anchor = [...thread.querySelectorAll('[data-conversation-key]:not([data-conversation-key="earlier"], [data-conversation-key^="earlier-steps:"])')]
     .find((row) => row.getBoundingClientRect().bottom > top);
   return { top: thread.scrollTop, atBottom: thread.scrollHeight - thread.scrollTop - thread.clientHeight <= 2,
     key: anchor?.dataset.conversationKey, offset: anchor ? anchor.getBoundingClientRect().top - top : 0 };
@@ -12356,7 +13620,7 @@ function retainedComposer(main, fragment) {
 function adoptComposerState(live, fresh) {
   const field = live.matches('textarea') ? live : live.querySelector('textarea');
   const box = fresh.closest('.followup-box');
-  const draft = S.followupDrafts?.[`${box.dataset.taskId}/${box.dataset.role}`] ?? '';
+  const draft = messageDraft(`${box.dataset.taskId}/${box.dataset.role}`).text;
   if (field.value !== draft && document.activeElement !== field) {
     field.value = draft;
     field.dispatchEvent(new Event('input', { bubbles: true })); // its height and highlighting follow
@@ -12452,6 +13716,7 @@ function renderTaskPage() {
   if (S.taskTab === 'timing' && !S.meta?.timingEnabled) S.taskTab = null;
   if (!S.taskTab) S.taskTab = defaultTaskTab(v); // resolved once at open; never auto-switches under the user
   const tab = S.taskTab;
+  syncTaskAddress();
   // A background refresh (or a just-sent follow-up) re-renders the whole page,
   // which would otherwise reset the scroll and drop the caret out of whatever
   // follow-up box the user is composing in. Snapshot the scroll offsets + focused
@@ -12506,6 +13771,7 @@ function renderTaskPage() {
       </div>
     </div>`);
   syncDocumentTitle();
+  fitTaskBar(main.querySelector('.tp-bar'));
   $('#tp-back').addEventListener('click', plainClick(closeTask));
   // The tabs are real links (Ctrl/⌘-click or middle-click opens the pinned tab in
   // a new browser tab); a plain click switches in place without a refetch.
@@ -12533,6 +13799,7 @@ function renderTaskPage() {
     wireExplainMessages(v);
     wireConversationSearch();
     wireEarlierMessages(document.getElementById('ck-thread'));
+    wireBookmarks(main, document.getElementById('ck-thread'));
   } else if (tab === 'parameters') {
     wireParams(v);
     paintParticipantStates(v);
@@ -12569,6 +13836,7 @@ function renderTaskPage() {
   wireChromeTuck(scroller, `${v.taskId}/${tab}/${thread?.dataset.role || ''}`);
   const overlayOpen = $('#overlay-root')?.childElementCount > 0 || $('#modal-root')?.childElementCount > 0;
   if (scroller && shouldFocusTaskBody(main, document.activeElement, overlayOpen)) scroller.focus({ preventScroll: true });
+  if (thread) revealMessageFromAddress(v);
 }
 
 // On a phone, scrolling down the page tucks its top away — the app bar, the
@@ -12675,13 +13943,13 @@ function restoreThreadSelection(thread, snap) {
   } catch {}
 }
 
-// Switch the open task page to another of its tabs, pinning the tab in the URL
-// (replace, not push — Back should leave the task, not walk through its tabs).
+// Switch the open task page to another of its tabs, kept in the URL unless it is
+// Chat (replace, not push — Back should leave the task, not walk through its tabs).
 function setTaskTab(key) {
   if (!visibleTaskTabs().some((t) => t.key === key) || S.taskTab === key) return;
   S.conversationFullscreen = false;
   S.taskTab = key;
-  if (S.selected) history.replaceState({}, '', `${taskUrl(S.selected)}/${key}`);
+  syncTaskAddress(key);
   renderTaskPage();
 }
 
@@ -12702,6 +13970,7 @@ function taskTabBody(v, tab) {
 function approvalHistoryHtml() {
   if (S.taskApprovalsFor !== S.selected) return '<span class="global-search-loading">Loading…</span>';
   return `<div class="approval-list">
+    ${elicitationRows(S.elicitations || [], { history: true })}
     ${connectionRows(S.connections || [], true)}
     ${permissionRequestRows(S.permissionRequests, { inTask: true })}
     ${authorizationRequestRows(S.authorizationRequests || [])}
@@ -12709,7 +13978,7 @@ function approvalHistoryHtml() {
     ${credentialRequestRows(S.approvalRequests, S.approvalItems, {
       historyLimit: 20, inTask: true,
       showEmpty: !S.permissionRequests.length && !(S.authorizationRequests || []).length && !(S.connections || []).length
-        && !(S.repositoryAccessRequests || []).length,
+        && !(S.repositoryAccessRequests || []).length && !(S.elicitations || []).length,
     })}
   </div>`;
 }
@@ -12756,7 +14025,8 @@ function conversationApprovalRequests() {
   const pending = (requests) => (requests || []).filter((request) => request.status === 'pending' && !request.dismissed);
   const connections = (S.connections || []).filter((connection) => !connection.dismissed
     && (['requested', 'connecting', 'expired'].includes(connection.status) || connection.disconnectPending));
-  const rows = connectionRows(connections, true)
+  const rows = elicitationRows((S.elicitations || []).filter((card) => card.status === 'open' && !card.dismissed))
+    + connectionRows(connections, true)
     + permissionRequestRows(pending(S.permissionRequests), { inTask: true })
     + authorizationRequestRows(pending(S.authorizationRequests))
     + repositoryAccessRequestRows(pending(S.repositoryAccessRequests))
@@ -12771,6 +14041,7 @@ function wireTaskApprovalRequests(v, id = 'task-approval-requests') {
   const refreshAll = async () => {
     await Promise.all([refreshTask(), refreshTasks(), loadCollaboration().catch(() => {}), loadInbox().catch(() => {})]);
   };
+  wireElicitationActions(root, v.taskId, async () => { await ensureTaskApprovals(v.taskId, { force: true }); await refreshAll(); });
   wireConnectionActions(root, organizationId, refreshTask);
   wireCredentialRequestActions(root, organizationId, refreshAll);
   wirePermissionRequestActions(root, organizationId, refreshAll);
@@ -13108,7 +14379,7 @@ function reviewTile(a, i) {
     ${media}<span class="review-tile-label">${esc(a.label || 'Open')}</span></button>`;
 }
 
-function reviewActionBtn(a, i) {
+function reviewActionBtn(a, i, v) {
   // A decided spend asks nothing more: its approve button becomes the outcome,
   // its deny button and funding link go (#960).
   if (a.resolved) return a.kind === 'payment' && a.operation === 'approve'
@@ -13120,8 +14391,10 @@ function reviewActionBtn(a, i) {
   const title = isPayment ? `Payment request ${esc(a.requestId || '')}` : isRun ? esc(a.command || '') : esc(a.target || '');
   // A web page is a plain link: the click itself opens it, so no popup blocker can.
   if (a.kind === 'open' && /^https?:\/\//i.test(a.target || ''))
-    return `<a class="btn sm" href="${esc(safeHref(a.target))}" target="_blank" rel="noopener" title="${title}">${label}</a>`;
-  return `<button class="btn sm review-action" data-idx="${i}" data-kind="${esc(a.kind)}" title="${title}">${label}</button>`;
+    return `<a class="btn sm" href="${esc(safeHref(taskLinkHref(a.target, taskLinkWriter(v))))}" target="_blank" rel="noopener" title="${title}">${label}</a>`;
+  // A spend asked of people can be ignored like any request (its to-do item's ✕).
+  const ignore = isPayment && a.operation === 'approve' ? waitDismissHtml(v, (item) => item.kind === 'spend' && item.requestId === a.requestId) : '';
+  return `<button class="btn sm review-action" data-idx="${i}" data-kind="${esc(a.kind)}" title="${title}">${label}</button>${ignore}`;
 }
 
 /** Ask for one line of text. With `options.toggle` ({label, tip}) it also offers
@@ -13195,7 +14468,7 @@ const ARTIFACT_TEXT_PREVIEW_BYTES = 10 * 1024 * 1024;
 // and seeks), never through a popup the browser could block after an await.
 // The URL is served under a `sandbox` policy, so an HTML page in the frame
 // runs with an opaque origin, as it would in its own tab.
-async function showArtifactViewer({ name, url, view, text, images, refresh, gallery, links: places }) {
+async function showArtifactViewer({ name, url, view, text, images, refresh, gallery, links: places, writer, tex }) {
   const previousFocus = document.activeElement;
   const dialog = document.createElement('dialog');
   dialog.setAttribute('aria-labelledby', 'artifact-reader-title');
@@ -13206,7 +14479,7 @@ async function showArtifactViewer({ name, url, view, text, images, refresh, gall
   const content = dialog.querySelector('.artifact-reader-content');
   const links = () => dialog.querySelectorAll('[data-download], [data-new-tab]');
   let media = null, current = null, refreshedAt = 0, closed = false;
-  const point = (href) => links().forEach((link) => { link.href = link.hasAttribute('data-download') ? downloadHref(href) : href; });
+  const point = (href) => href && links().forEach((link) => { link.href = link.hasAttribute('data-download') ? downloadHref(href) : href; });
   const stopMedia = () => { if (media) { media.removeAttribute('src'); media.load?.(); } media = null; };
   // Show one file in the open card (the first, or the next one stepped to).
   const mount = (item) => {
@@ -13214,10 +14487,12 @@ async function showArtifactViewer({ name, url, view, text, images, refresh, gall
     current = item;
     dialog.className = `modal-card artifact-reader artifact-${item.view || 'file'}${gallery ? ' artifact-gallery' : ''}`;
     dialog.querySelector('#artifact-reader-title').textContent = item.name;
-    dialog.querySelector('.artifact-reader-tools').innerHTML = `${item.links || ''}${item.view === 'markdown' ? texToggleHtml() : ''}${item.view === 'pdf' || item.view === 'page'
+    dialog.querySelector('.artifact-reader-tools').innerHTML = `${item.links || ''}${item.view === 'markdown' && item.tex !== false ? texToggleHtml() : ''}${item.view === 'pdf' || item.view === 'page'
       ? '<a class="btn sm" data-new-tab target="_blank" rel="noopener" title="Open in a new tab">↗</a>' : ''}`;
     point(item.url);
     dialog.querySelector('[data-download]').download = item.name;
+    // A bookmarked message has no file to download.
+    dialog.querySelector('[data-download]').hidden = !item.url;
     content.className = 'artifact-reader-content';
     content.innerHTML = '';
     if (!item.view) {
@@ -13225,7 +14500,7 @@ async function showArtifactViewer({ name, url, view, text, images, refresh, gall
     } else if (item.view === 'markdown') {
       content.classList.add('msg-text', 'md');
       // Its images sit beside it (`item.images` says where); without that, their alt text.
-      mountMarkdownSurface(content, (math) => renderMarkdown(item.text, { math }), (body) => FV.resolveImages(body, item.images || (() => null)));
+      mountMarkdownSurface(content, (math) => withTaskLinks(renderMarkdown(item.text, { math }), item.writer), (body) => FV.resolveImages(body, item.images || (() => null)));
       wireTexToggles(dialog);
     } else if (item.view === 'text') {
       const pre = document.createElement('pre');
@@ -13278,7 +14553,7 @@ async function showArtifactViewer({ name, url, view, text, images, refresh, gall
       mount(item);
     } catch (error) { toast(error.message, true); }
   };
-  mount({ name, url, view, text, images, refresh, links: places });
+  mount({ name, url, view, text, images, refresh, links: places, writer, tex });
   dialog.querySelectorAll('[data-step]').forEach((button) => button.addEventListener('click', () => step(Number(button.dataset.step))));
   dialog.querySelector('[data-close]').addEventListener('click', () => dialog.close());
   // A link to somewhere else in the console (a gallery file's task, its place in Files) leaves the viewer.
@@ -13356,40 +14631,57 @@ async function artifactItem(resolved, refresh, images) {
   return { name, url: resolved.url, view, text: await res.text(), ...(view === 'markdown' && images ? { images } : {}) };
 }
 
-async function openArtifact(resolved, refresh, images) {
+async function openArtifact(resolved, refresh, images, writer) {
   const item = await artifactItem(resolved, refresh, images);
-  return item.view ? showArtifactViewer(item) : downloadArtifact(item);
+  return item.view ? showArtifactViewer({ ...item, writer }) : downloadArtifact(item);
 }
 // Files the Review gallery shows (web pages stay links).
 function isReviewTile(a) { return a.kind === 'open' && !/^https?:\/\//i.test(a.target || ''); }
 
-// Signed artifact URLs of a task's open actions, shared by the thumbnails and
-// the viewer: one resolve per action an hour (a signed URL lasts one). A saved
-// file's URL names its content, so the browser keeps its bytes for that hour;
-// a republished Review gets new URLs.
+// Signed URLs of saved copies, shared by the thumbnails and the viewer, by the
+// copy they name (its artifact id): a copy's bytes never change, so the browser
+// keeps them while its URL lasts (an hour). Which copy a file shows is never
+// kept: a page out of sight, or whose socket dropped, misses that it was
+// attached again, so opening it asks (and a thumbnail follows the view's copy).
+const REVIEW_URL_MS = 50 * 60_000;
 const reviewArtifactUrls = new Map();
-function forgetReviewArtifactUrls(taskId) {
-  for (const key of reviewArtifactUrls.keys()) if (key.startsWith(`${taskId}\n`)) reviewArtifactUrls.delete(key);
+function keptReviewArtifact(taskId, artifact) {
+  const kept = artifact && reviewArtifactUrls.get(`${taskId}\n${artifact}`);
+  return kept && Date.now() - kept.at < REVIEW_URL_MS ? kept.resolved : null;
 }
-function resolveReviewArtifact(v, index, fresh = false) {
-  const action = v.reviewInfo?.actions?.[index];
-  const key = `${v.taskId}\n${index}\n${action?.target || ''}`;
-  const cached = reviewArtifactUrls.get(key);
-  if (!fresh && cached && Date.now() - cached.at < 50 * 60_000) return cached.promise;
-  const entry = { at: Date.now(), promise: api(`/api/tasks/${v.taskId}/review-action`, { method: 'POST', body: JSON.stringify({ index }) }) };
-  entry.promise.catch(() => { if (reviewArtifactUrls.get(key) === entry) reviewArtifactUrls.delete(key); });
-  reviewArtifactUrls.set(key, entry);
-  return entry.promise;
+async function resolveReviewArtifact(v, index, fresh = false) {
+  const target = v.reviewInfo?.actions?.[index]?.target;
+  const resolved = await api(`/api/tasks/${v.taskId}/review-action`, { method: 'POST', body: JSON.stringify({ index, target }) });
+  const kept = !fresh && keptReviewArtifact(v.taskId, resolved?.artifact);
+  if (kept) return kept;
+  if (resolved?.artifact) reviewArtifactUrls.set(`${v.taskId}\n${resolved.artifact}`, { at: Date.now(), resolved });
+  return resolved;
+}
+// A row redrawn while its thumbnail is being asked for shares that answer.
+const reviewThumbnailsAsked = new Map();
+async function resolveReviewThumbnail(v, index) {
+  const { target, artifact } = v.reviewInfo?.actions?.[index] || {};
+  const kept = keptReviewArtifact(v.taskId, artifact);
+  if (kept) return kept;
+  const key = `${v.taskId}\n${target}\n${artifact || ''}`;
+  if (!reviewThumbnailsAsked.has(key))
+    reviewThumbnailsAsked.set(key, resolveReviewArtifact(v, index).finally(() => reviewThumbnailsAsked.delete(key)));
+  return reviewThumbnailsAsked.get(key);
 }
 
 // Fill each image/video tile with the file itself. A tile that cannot load
-// (no access, a file gone) keeps its plain look.
+// (no access, a file gone) keeps its plain look. The conversation keeps an
+// unchanged row across renders, so a tile remembers the copy it shows and
+// loads again once its file was attached again.
 function loadReviewThumbnails(v) {
-  document.querySelectorAll('#review-actions .review-tile-media[data-thumb]:not([data-thumbed])').forEach((slot) => {
-    slot.dataset.thumbed = '1';
+  document.querySelectorAll('#review-actions .review-tile-media[data-thumb]').forEach((slot) => {
     const index = Number(slot.closest('.review-tile')?.dataset.idx);
-    resolveReviewArtifact(v, index).then((r) => {
-      if (!slot.isConnected || !r?.url) return;
+    const shows = v.reviewInfo?.actions?.[index]?.artifact || 'unsaved';
+    if (slot.dataset.thumbed === shows) return;
+    slot.dataset.thumbed = shows;
+    resolveReviewThumbnail(v, index).then((r) => {
+      if (!slot.isConnected || slot.dataset.thumbed !== shows || !r?.url) return;
+      slot.querySelector('img, video')?.remove();
       const media = document.createElement(slot.dataset.thumb === 'video' ? 'video' : 'img');
       if (media.tagName === 'VIDEO') { media.muted = true; media.preload = 'metadata'; media.playsInline = true; media.src = `${r.url}#t=0.1`; }
       else { media.alt = ''; media.loading = 'lazy'; media.decoding = 'async'; media.src = r.url; }
@@ -13416,8 +14708,10 @@ async function openReviewGallery(v, index) {
   const refresh = (i) => () => resolveReviewArtifact(v, i, true);
   const images = (i) => reviewMarkdownImages(v, v.reviewInfo?.actions?.[i]?.target);
   // Only one file: what it can't show, the browser downloads.
-  if (order.length < 2) return openArtifact(await resolveReviewArtifact(v, index), refresh(index), images(index));
-  const load = async (i) => artifactItem(await resolveReviewArtifact(v, i), refresh(i), images(i));
+  // Its links to the wiki and Files open on the task's branch, as its messages' do.
+  const writer = taskLinkWriter(v);
+  if (order.length < 2) return openArtifact(await resolveReviewArtifact(v, index), refresh(index), images(index), writer);
+  const load = async (i) => ({ ...(await artifactItem(await resolveReviewArtifact(v, i), refresh(i), images(i))), writer });
   return showArtifactViewer({ ...(await load(index)), gallery: { order, at: order.indexOf(index), load } });
 }
 
@@ -13425,24 +14719,23 @@ async function openReviewGallery(v, index) {
 // the same Confirm its page offers, from its row under Branches.
 function wirePullRequestApprovals() {
   document.querySelectorAll('[data-approve-pr]').forEach((btn) =>
-    btn.addEventListener('click', async () => {
-      const id = btn.dataset.approvePr;
-      // Shown approved at once (rail row and conversation box); the record's
-      // own updates take over as it lands.
-      (S.prApprovals ||= {})[id] = Date.now();
-      scheduleTaskPageRender();
-      try {
-        await api(`/api/tasks/${encodeURIComponent(id)}/signal`, {
-          method: 'POST',
-          body: JSON.stringify({ signal: 'confirm' }),
-        });
-      } catch (e) {
-        delete S.prApprovals[id];
-        scheduleTaskPageRender();
-        toast(e?.message || 'Could not approve that pull request', true);
-      }
-    }),
-  );
+    btn.addEventListener('click', () => approvePullRequest(btn.dataset.approvePr)));
+}
+async function approvePullRequest(id) {
+  // Shown approved at once (rail row, conversation box, to-do card); the
+  // record's own updates take over as it lands.
+  (S.prApprovals ||= {})[id] = Date.now();
+  scheduleTaskPageRender();
+  try {
+    await api(`/api/tasks/${encodeURIComponent(id)}/signal`, {
+      method: 'POST',
+      body: JSON.stringify({ signal: 'confirm' }),
+    });
+  } catch (e) {
+    delete S.prApprovals[id];
+    scheduleTaskPageRender();
+    toast(e?.message || 'Could not approve that pull request', true);
+  }
 }
 
 function wireReviewActions(v) {
@@ -13568,6 +14861,16 @@ function resourceReviewNeedsAction(item, all = []) {
   return item.resource.publish === 'review' && !item.summary.promoted
     && item.summary.added + item.summary.modified + item.summary.deleted > 0;
 }
+// How much a listed resource changes, and which files on hover.
+function resourceChangeSize(item) {
+  if (!item.summary) return item.candidate ? ''
+    : `<span class="resource-change-size" title="${esc(item.error || 'Updated on confirmation if its files changed.')}">Not compared</span>`;
+  const { added, modified, deleted, changedPaths = [] } = item.summary;
+  const size = [[added, 'added'], [modified, 'changed'], [deleted, 'removed']].filter(([n]) => n).map(([n, what]) => `${n.toLocaleString()} ${what}`).join(', ');
+  const more = added + modified + deleted - Math.min(changedPaths.length, 10);
+  const files = [...changedPaths.slice(0, 10), ...(changedPaths.length && more > 0 ? [`and ${more.toLocaleString()} more`] : [])].join('\n');
+  return `<span class="resource-change-size" title="${esc(files)}">${esc(size)}</span>`;
+}
 
 async function wireResourceReview(v, force = false) {
   const wrap = document.getElementById('review-resources');
@@ -13575,7 +14878,8 @@ async function wireResourceReview(v, force = false) {
   const isCurrent = beginAsyncElementRender(wrap);
   try {
     const all = await loadResourceReview(v, force);
-    const items = all.filter((item) => resourceReviewNeedsAction(item, all));
+    // Until its copies are compared (as it enters Review), none is known to have changed.
+    const items = all.filter((item) => resourceReviewNeedsAction(item, all) && !(item.pendingInspection && v.status === 'active'));
     if (!isCurrent()) return;
     if (!items.length) {
       wrap.classList.add('hidden');
@@ -13590,14 +14894,14 @@ async function wireResourceReview(v, force = false) {
         return `<div class="resource-review-row"><div class="resource-review-name"><b>${esc(item.candidate.sourcePath || item.resource.name)}</b></div><div class="resource-review-controls"><span class="task-sub" style="color:var(--danger)" title="${esc(`Couldn’t save a snapshot: ${item.candidate.error}`)}">Not saved</span></div></div>`;
       const resource = item.resource;
       const target = resource.target?.kind === 'path' ? resource.target.path : resource.target?.name;
-      const detail = item.error || (item.candidate ? 'New resource' : 'Update if changed');
+      const detail = item.error || (item.candidate ? 'New resource' : target || '');
       const legacy = item.automaticReview === false;
       const controls = item.candidate?.state === 'discarding'
         ? `<span class="task-sub">Discard pending</span>${legacy ? `<button class="btn sm resource-legacy" data-resource-id="${esc(resource.id)}" data-action="discard">Retry discard</button>` : ''}`
         : legacy
         ? `<button class="btn sm resource-legacy" data-resource-id="${esc(resource.id)}" data-action="${item.candidate ? 'adopt' : 'promote'}">${item.candidate ? 'Adopt' : 'Update'}</button><button class="btn sm resource-legacy" data-resource-id="${esc(resource.id)}" data-action="discard">Discard</button>`
         : `${resourceNotSaved(item) ? `<span class="task-sub resource-not-saved" style="color:var(--danger)" title="${esc(`Couldn’t save it: ${item.candidate.error}`)}">Not saved</span>` : ''}<span class="task-sub resource-selection-state">${item.excluded ? 'Excluded' : 'Included'}</span><button class="btn sm resource-exclude" data-resource-id="${esc(resource.id)}" aria-label="${item.excluded ? 'Include' : 'Exclude'} ${esc(resource.name)}" aria-pressed="${!!item.excluded}" ${item.selectionFrozen || v.state?.applyingResources ? 'disabled' : ''}>${item.excluded ? 'Include' : 'Exclude'}</button>`;
-      return `<div class="resource-review-row"><div class="resource-review-name"><b>${esc(resource.name)}</b><span class="task-sub" title="${esc(detail)}">${esc(target || detail)}</span></div><div class="resource-review-controls">${controls}</div></div>`;
+      return `<div class="resource-review-row"><div class="resource-review-name"><b>${esc(resource.name)}</b><span class="task-sub">${resourceChangeSize(item)}<span class="resource-review-path" title="${esc(detail)}">${esc(target || detail)}</span></span></div><div class="resource-review-controls">${controls}</div></div>`;
     }).join('')}</div>`;
     if (atBottom) thread.scrollTop = thread.scrollHeight;
     wrap.querySelectorAll('.resource-exclude').forEach((button) => {
@@ -13823,7 +15127,7 @@ function forkTreeHtml(nodes) {
   return `<ul class="fork-tree">${nodes.map(({ task, children }) => {
     const state = subTaskState(task);
     return `<li class="fork-tree-item">
-      <a class="fork-row" data-spa href="${esc(taskUrl(task.id))}" aria-label="Open ${esc(task.title)} — ${esc(state.label)}">
+      <a class="fork-row" data-spa href="${esc(taskUrl(task.id, task))}" aria-label="Open ${esc(task.title)} — ${esc(state.label)}">
         <span class="fork-identity">
           <span class="fork-title">${task.num != null ? `<span class="task-num">#${task.num}</span>` : ''}<strong>${esc(task.title)}</strong></span>
           ${subTaskStateHtml(state, 'fork-state')}
@@ -14023,7 +15327,9 @@ function taskRail(v, rec = taskRecord(v.taskId)) {
     freeComputerButton(v),
   ].filter(Boolean).join('');
   const attempts = S.attemptGroup?.attempts?.length || 0;
+  const todos = todoSection(v);
   return `<div class="rail-inner">
+    ${todos}
     ${branches}
     ${attempts > 1 ? section('Attempts', taskAttempts(v)) : attempts === 1 ? `<div class="rail-sec rail-new-attempt">${addAttemptButton('rail-link')}</div>` : ''}
     ${subTasksSection(v)}
@@ -14033,6 +15339,7 @@ function taskRail(v, rec = taskRecord(v.taskId)) {
     ${renderWidgetGroups(S.widgets)}
     ${notesSection(v)}
     <div class="rail-links">
+      ${rec?.params?.draft || todos ? '' : '<button type="button" class="btn tool rail-link" id="todo-plus" title="Add a to-do">+ To-do</button>'}
       ${rec?.params?.draft ? '' : approvalHistoryLink(v)}
       ${railDesktop(v)}
       ${railTerminal(v)}
@@ -14140,6 +15447,9 @@ function wireTaskRail(v) {
   });
   wireTaskOrg(v);
   wireNotes(v);
+  wireTodos();
+  restoreTodoFocus();
+  wireWaitDismiss(document.getElementById('main'), v);
   wirePullRequestApprovals();
   $('#desktop-open')?.addEventListener('click', () => openTaskDesktop(v));
   $('#tp-rail [data-open-terminal]')?.addEventListener('click', () => {
@@ -14233,7 +15543,11 @@ function checkinTab(v) {
 // save. `resourcesShown` — an input request above already carries them.
 function conversationReviewInfo(v, resourcesShown = false) {
   const info = v.reviewInfo || {};
-  const caption = info.caption || info.summary;
+  // A summary that only counts changed files (src/domain/changed-files.ts
+  // isGitDerivedReviewSummary): the rail's "Changed files" shows that count.
+  const COUNT_ONLY_SUMMARY = /^\d+ file\(s\) (?:changed\.(?: Showing \d+; inspect the checkouts for the full list\.)?|in the task workspace\.(?: Showing \d+; inspect the workspace for the full list\.)?)$/;
+  // One count on the page: the rail's, not a second copy here.
+  const caption = info.caption || (COUNT_ONLY_SUMMARY.test(String(info.summary || '').trim()) ? '' : info.summary);
   const atReview = v.stage === 'review';
   const resources = atReview && !resourcesShown;
   if (!caption && !info.actions?.length && !info.links?.length && !info.html && !atReview) return '';
@@ -14244,7 +15558,7 @@ function conversationReviewInfo(v, resourcesShown = false) {
     ${stalled}
     ${info.actions?.length || info.links?.length ? `<div class="review-actions" id="review-actions">${(info.actions || []).some(isReviewTile)
       ? `<div class="review-gallery">${(info.actions || []).map((action, index) => isReviewTile(action) ? reviewTile(action, index) : '').join('')}</div>` : ''}${
-      (info.actions || []).map((action, index) => isReviewTile(action) ? '' : reviewActionBtn(action, index)).join('')}${(info.links || []).map((link) => `<a class="btn sm" href="${esc(safeHref(link.url))}" target="_blank" rel="noopener">${esc(link.label)} ↗</a>`).join('')}</div><pre class="raw hidden" id="review-action-out"></pre>` : ''}
+      (info.actions || []).map((action, index) => isReviewTile(action) ? '' : reviewActionBtn(action, index, v)).join('')}${(info.links || []).map((link) => `<a class="btn sm" href="${esc(safeHref(taskLinkHref(link.url, taskLinkWriter(v))))}" target="_blank" rel="noopener">${esc(link.label)} ↗</a>`).join('')}</div><pre class="raw hidden" id="review-action-out"></pre>` : ''}
     ${info.html ? `<iframe id="review-info-frame" data-live-key="${esc(v.taskId)}:${contentKey(info.html)}" sandbox="allow-scripts" src="/api/tasks/${encodeURIComponent(v.taskId)}/review-info.html" title="Review details"></iframe>` : ''}
     ${resources ? resourceReviewPlaceholder() : ''}${atReview ? '<div id="review-resource-inventory"></div>' : ''}
   </div>`;
@@ -14306,7 +15620,7 @@ function openConversationSearch() {
   if (fromSelection) Object.assign(S.conversationSearch, { query: fromSelection, index: -1 });
   renderTaskPage();
   // Find looks through the whole conversation: read what the page has not.
-  loadEarlierMessages(thread.dataset.role, { all: true });
+  loadAllMessages(thread.dataset.role);
   const input = document.getElementById('ck-find-input');
   input?.focus();
   input?.select();
@@ -14431,7 +15745,7 @@ function wireConversationSearch() {
 
 // One folded stretch of work; `opened` holds the folds a reader opened or closed.
 function conversationFoldHtml(item, key, opened, row) {
-  const open = opened[key] ?? item.live;
+  const open = opened[key] ?? (item.live || item.silent);
   return `<details class="conv-fold${item.automatic ? ' automatic' : ''}" data-conversation-key="${esc(key)}" data-fold="${esc(key)}" data-drawn-open="${open ? '1' : '0'}"${open ? ' open' : ''}>${conversationFoldHead(item)}<div class="fold-body">${item.entries.map((entry) => row(entry)).join('')}</div></details>`;
 }
 
@@ -14463,15 +15777,17 @@ function inheritedConversationHtml(v, t, opened) {
   return segments.map((segment) => {
     const prefix = `fork:${segment.taskId}:`;
     // Drawn as that task's: its speakers, its files; nothing in it acts.
-    const source = { taskId: segment.taskId, messages: segment.messages, ...(segment.shared ? { participants: segment.participants || [] } : {}) };
-    const entries = conversationEntries({ role: segment.role, messages: segment.messages, shared: !!segment.shared }, segment.events)
+    const source = { taskId: segment.taskId, messages: segment.messages, ...(segment.shared ? { participants: segment.participants || [] } : {}),
+      // Its own bookmarks, shown read-only: they are that task's (wiki features/bookmarks).
+      inheritedBookmarks: { ids: segment.bookmarks || [], num: segment.num } };
+    const entries = conversationEntries({ role: segment.role, messages: segment.messages, shared: !!segment.shared }, segment.events, segment)
       .map((entry) => ({ ...entry, inherited: true }));
     const row = (entry) => renderConversationEntry(entry, source)
       .replace(' ', ` data-conversation-key="${esc(prefix + conversationEntryKey(entry))}" `);
     const body = conversationOutline(entries).map((item) => item.fold
       ? conversationFoldHtml(item, prefix + item.key, opened, row) : row(item.entry)).join('');
     const name = `${segment.num != null ? `#${segment.num} ` : ''}${segment.title || ''}`.trim();
-    return `${body}<div class="fork-point" data-conversation-key="${esc(prefix)}point"><a data-spa href="${esc(taskUrl(segment.taskId))}" title="Said in that task before this one forked from it">${ICON.fork}<span>Forked from ${esc(name)}</span></a></div>`;
+    return `${body}<div class="fork-point" data-conversation-key="${esc(prefix)}point"><a data-spa href="${esc(taskUrl(segment.taskId, segment))}" title="Said in that task before this one forked from it">${ICON.fork}<span>Forked from ${esc(name)}</span></a></div>`;
   }).join('');
 }
 
@@ -14485,7 +15801,7 @@ function pendingMessagesHtml(v, t, entries, canUnsend) {
   const tip = ended ? 'Not sent: the task ended before its agent could take it.' : 'Not sent yet. The agent gets it as soon as it can take messages.';
   const said = new Set(entries.filter((entry) => entry.type === 'message').map((entry) => entry.message.id));
   return (v.pendingMessages || []).filter((p) => p.role === t.role && !said.has(p.message.id)).map((p) => {
-    const html = renderConversationEntry({ type: 'message', message: p.message }, v);
+    const html = renderConversationEntry({ type: 'message', message: p.message, pending: true }, v);
     const mark = `<button type="button" class="info-dot pending-mark" title="${esc(tip)}" aria-label="${esc(tip)}">${ICON.clock}</button>`;
     const unsend = p.mine && canUnsend ? `<button type="button" class="btn sm ghost unsend-pending" data-pending-id="${esc(p.message.id)}" title="Take it back to edit">Unsend</button>` : '';
     return html.replace('<div class="msg ', `<div data-pending="${esc(p.message.id)}" class="msg pending `)
@@ -14495,7 +15811,7 @@ function pendingMessagesHtml(v, t, entries, canUnsend) {
 
 function conversationPane(v, t) {
   if (!t) return '<div class="empty"><div class="big">No conversations yet</div>Agents appear here once the workflow starts one.</div>';
-  const entries = conversationEntries(t);
+  const entries = conversationEntries({ ...t, gaps: conversationGaps(v, t.role), messages: withRolePrompt(t, t.messages || []) });
   const historyStatus = S.taskHistoryLoading
     ? '<div class="msg system" role="status">Loading conversation history…</div>'
     : S.taskHistoryError
@@ -14537,27 +15853,23 @@ function conversationPane(v, t) {
   const question = before?.entry.type === 'message' && messageOrigin(before.entry.message) === 'person' ? before : null;
   const opened = S.conversationFolds?.[`${v.taskId}/${t.role}`] || {};
   loadForkHistory(v, t.role);
+  loadEarlierTurns(v, t);
   const inherited = t.from > 0 ? '' : inheritedConversationHtml(v, t, opened);
   const msgs = historyStatus + inherited + earlierMessagesHtml(v, t) + (outline.map((item) => item.fold
     ? conversationFoldHtml(item, item.key, opened, row)
     : row(item.entry, item === land ? ' data-land' : item === question ? ' data-land-question' : '')).join('')
     || (historyStatus || inherited ? '' : '<div class="msg system">No messages yet</div>'));
-  const draft = (S.followupDrafts || {})[`${v.taskId}/${t.role}`] || '';
+  const draft = messageDraft(`${v.taskId}/${t.role}`);
   const pending = pendingMessagesHtml(v, t, entries, canFollowUp);
   const fu = canFollowUp
-    ? `<div class="ck-compose"><div class="followup-box" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}">
-        <div class="prompt-field">
-          <textarea class="followup-input"${narrowViewport() ? ' rows="1"' : ''} placeholder="${followupPlaceholder(v, t, agentName)}" ${followUp.enabled ? '' : 'disabled'}>${esc(draft)}</textarea>
-          ${t.shared ? newAgentFormsHtml(v, `${v.taskId}/${t.role}`) : ''}
-          <div class="img-chips attachment-chips followup-chips" style="display:none"></div>
-          <div class="prompt-attach-row"><label class="attach-file-button" tabindex="0">Attach files<input class="followup-files" type="file" multiple hidden></label>${policyTip(`Drop or paste files here (25 MB each, 50 MB per message). Type ${t.shared ? '@ to bring in an agent or a person, ' : ''}[[ to add a wiki page.`)}
-            <span class="followup-buttons">
-              ${followUp.enabled ? micButtonHtml(`followup:${v.taskId}/${t.role}`) : ''}
-              ${t.shared && stoppableAgent(v) ? stopAgentButton(stoppableAgent(v), 'btn followup-stop') : ''}
-              <button class="btn primary followup-send" data-keys="meta+Enter" ${followUp.enabled ? '' : 'disabled'}${continues ? ' title="The approved PR lands as it is. The agent carries on in a new task."' : ''}>${continues ? 'Continue' : 'Send'}</button>
-            </span></div>
-        </div>
-      </div></div>`
+    ? `<div class="ck-compose"><div class="followup-box" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}">${composerHtml({
+        field: `<textarea class="followup-input"${narrowViewport() ? ' rows="1"' : ''} placeholder="${followupPlaceholder(v, t, agentName)}" ${followUp.enabled ? '' : 'disabled'}>${esc(draft.text)}</textarea>`,
+        inner: t.shared ? newAgentFormsHtml(v, `${v.taskId}/${t.role}`) : '',
+        tip: `Drop or paste files here (25 MB each, 50 MB per message). Type ${t.shared ? '@ to bring in an agent or a person, ' : ''}[[ to add a wiki page.`,
+        mic: followUp.enabled ? `followup:${v.taskId}/${t.role}` : '',
+        buttons: `${t.shared && stoppableAgent(v) ? stopAgentButton(stoppableAgent(v), 'btn followup-stop') : ''}
+              <button class="btn primary followup-send" data-keys="${SEND_KEYS}" ${followUp.enabled ? '' : 'disabled'} title="${continues ? `Continue (${esc(fmtKeys(SEND_KEYS))}): the approved PR lands as it is; the agent carries on in a new task.` : `Send (${esc(fmtKeys(SEND_KEYS))})`}">${continues ? 'Continue' : 'Send'}</button>`,
+      })}</div></div>`
     : '';
   return `${conversationSearchBar(v, t)}
     <div class="ck-thread" id="ck-thread" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}" tabindex="-1"><div class="thread">${msgs}${pending}${live}${conversationWaitNotice(v)}${conversationError(v)}${conversationApprovalRequests()}${conversationPullRequestAsks(v)}${conversationReviewInfo(v, resourceRequestIndex >= 0)}</div></div>
@@ -14582,6 +15894,18 @@ function wireEarlierMessages(thread) {
   // page putting the thread somewhere (a landing, a refresh) does not.
   if (!thread || thread.earlierWired) return;
   thread.earlierWired = true;
+  thread.addEventListener('click', (event) => {
+    // Opening work of which nothing was read yet reads it.
+    const opening = event.target.closest('.fold-head')?.parentElement;
+    const unread = opening && !opening.open && opening.querySelectorAll('.fold-body > *').length === 1
+      ? opening.querySelector('.fold-body > * [data-earlier-steps]') : null;
+    const gap = event.target.closest('button[data-gap-way]');
+    if (gap) { fillConversationGap(thread.dataset.role, Number(gap.dataset.gapAt), gap.dataset.gapWay); return; }
+    const forkAt = event.target.closest('.msg-fork');
+    if (forkAt) return void forkFromMessage(forkAt);
+    const button = event.target.closest('[data-earlier-steps]') || unread;
+    if (button) loadEarlierSteps(button.dataset.earlierSteps);
+  });
   let intent = 0;
   const touched = () => { intent = Date.now(); };
   for (const type of ['touchstart', 'touchmove', 'wheel']) thread.addEventListener(type, touched, { passive: true });
@@ -14610,14 +15934,30 @@ function followupPlaceholder(v, t, agentName) {
 function taskBar(v, tab) {
   const sel = tab === 'checkin' ? checkinSelection(v) : null;
   const t = sel && sel !== 'terminal' ? taskTranscripts(v).find((x) => x.role === sel) : null;
-  const base = taskUrl(v.taskId);
   return `<div class="tp-bar">
     <nav class="tp-views segmented" aria-label="Task view">
-      ${visibleTaskTabs().map((x) => `<a class="tab${x.key === tab ? ' active' : ''}" data-tasktab="${x.key}" href="${esc(base)}/${x.key}" aria-label="${x.label}" title="${x.label}"${x.key === tab ? ' aria-current="page"' : ''}>${ICON[x.icon]}<span class="tool-label">${x.label}</span></a>`).join('')}
+      ${visibleTaskTabs().map((x) => `<a class="tab${x.key === tab ? ' active' : ''}" data-tasktab="${x.key}" href="${esc(taskUrl(v.taskId, null, x.key))}" aria-label="${x.label}" title="${x.label}"${x.key === tab ? ' aria-current="page"' : ''}>${ICON[x.icon]}<span class="tool-label">${x.label}</span></a>`).join('')}
     </nav>
     ${t ? `${conversationBar(v, t)}<span class="tool-sep tp-rail-sep" aria-hidden="true"></span>` : '<span class="tp-bar-fill"></span>'}
     <button type="button" class="btn tool icon tp-rail-toggle" id="tp-rail-toggle" data-shortcut="task.rail" aria-controls="tp-rail" aria-expanded="${taskRailOpen()}" aria-label="Details" title="Details (i)">${ICON.sidebar}</button>
   </div>`;
+}
+
+// The toolbar keeps one row: when its tools would wrap (a narrow column, a
+// waiting task's state, bookmarks), they show as icons, each naming itself in
+// its tooltip, as on a phone. Fitted again only when its width changes.
+function fitTaskBar(bar) {
+  if (!bar) return;
+  const fit = () => {
+    bar.classList.remove('tools-compact');
+    const first = bar.firstElementChild, last = bar.lastElementChild;
+    if (first && last && last.offsetTop > first.offsetTop + 4) bar.classList.add('tools-compact');
+  };
+  fit();
+  if (bar.fitObserved || typeof ResizeObserver !== 'function') return;
+  bar.fitObserved = true;
+  let width = bar.clientWidth;
+  new ResizeObserver(() => { if (bar.clientWidth !== width) { width = bar.clientWidth; fit(); } }).observe(bar);
 }
 
 // The conversation's part of the toolbar.
@@ -14630,6 +15970,220 @@ function taskPlacesLinks(v) {
   const view = `task:${record?.num ?? v.taskId}`;
   return `<a class="btn tool" id="task-files" data-spa href="${esc(filesRoute(pid, '', view))}" data-tool="Files" title="This task’s files" aria-label="Files">${ICON.files}<span class="tool-label">Files</span></a>
       <a class="btn tool" id="task-wiki" data-spa href="${esc(wikiRoute(pid, view))}" data-tool="Wiki" title="This task’s wiki" aria-label="Wiki">${ICON.wiki}<span class="tool-label">Wiki</span></a>`;
+}
+
+// ── bookmarks (wiki features/bookmarks) ──
+// Any message can be bookmarked: a shared pin, seen by everyone who reads the
+// task and listed under Artifacts in Files. The toggle sits with the message's
+// copy button (on hover; on a phone, a tap on the message shows them); a
+// bookmarked message keeps it showing, filled. The conversation's toolbar steps
+// through them (↑ n / N ↓, b / B); one the page has not read is read with a
+// page either side (a gap row stands for what lies between). `#message-<id>` (`#message-<role>/<id>` for another agent's
+// transcript) opens a task on that message.
+function messageHash(role, messageId) {
+  return `#message-${role && role !== 'do' ? `${encodeURIComponent(role)}/` : ''}${encodeURIComponent(messageId)}`;
+}
+function parseMessageHash(hash) {
+  const match = /^#message-(?:([A-Za-z0-9_.:-]{1,64})\/)?(.+)$/.exec(hash || '');
+  if (!match) return null;
+  try { return { role: match[1] || 'do', messageId: decodeURIComponent(match[2]) }; } catch { return null; }
+}
+// A conversation's bookmarks in the order it draws them (as the server sorts them).
+function conversationBookmarks(v, role) {
+  return (v?.bookmarks || []).filter((b) => b.role === role)
+    .sort((a, b) => (a.at - b.at) || ((a.index ?? Infinity) - (b.index ?? Infinity)) || a.messageId.localeCompare(b.messageId));
+}
+function bookmarkOf(v, role, messageId) {
+  return (v?.bookmarks || []).find((b) => b.role === role && b.messageId === messageId);
+}
+// The message a conversation row is: its own, or the one an agent's answer drawn from its steps stands for.
+function entryMessageId(entry) {
+  if (entry.type === 'message') return entry.message?.id;
+  return entry.type === 'activity' && entry.activity?.kind === 'message' ? entry.messageId : undefined;
+}
+const BOOKMARK_TIP = 'Bookmark: pins it for everyone on this task, and lists it under Artifacts in Files';
+// What a row shows of its bookmark: the toggle (or, in a fork's inherited
+// part, its source's mark, read-only), a class and the attributes it is found by.
+function bookmarkMark(entry, v) {
+  const none = { html: '', cls: '', attrs: '' };
+  const id = entryMessageId(entry);
+  if (!id || entry.pending) return none;
+  if (entry.inherited) {
+    const source = v.inheritedBookmarks;
+    if (!source?.ids?.includes(id)) return none;
+    const where = source.num != null ? ` in #${source.num}` : '';
+    return { html: `<span class="msg-bookmark on" role="img" title="Bookmarked${esc(where)}" aria-label="Bookmarked${esc(where)}">${ICON.bookmark}</span>`, cls: ' bookmarked', attrs: '' };
+  }
+  const role = entry.conversationRole || 'do';
+  const mark = bookmarkOf(v, role, id);
+  const attrs = ` data-message-id="${esc(id)}"`;
+  if (!v.mayBookmark) return mark
+    ? { html: `<span class="msg-bookmark on" role="img" title="${esc(bookmarkedBy(mark))}" aria-label="Bookmarked">${ICON.bookmark}</span>`, cls: ' bookmarked', attrs }
+    : { ...none, attrs };
+  const tip = mark ? `${bookmarkedBy(mark)} · click to remove` : BOOKMARK_TIP;
+  return { html: `<button type="button" class="msg-bookmark${mark ? ' on' : ''}" data-bookmark="${esc(id)}" data-bookmark-role="${esc(role)}" aria-pressed="${mark ? 'true' : 'false'}" title="${esc(tip)}" aria-label="${mark ? 'Remove bookmark' : 'Bookmark'}">${ICON.bookmark}</button>`,
+    cls: mark ? ' bookmarked' : '', attrs };
+}
+function bookmarkedBy(mark) {
+  return mark.mine ? 'Bookmarked by you' : mark.createdByLabel ? `Bookmarked by ${mark.createdByLabel}` : 'Bookmarked';
+}
+
+// One click toggles it: the row shows it at once, the server's answer settles it.
+async function toggleBookmark(button) {
+  const v = S.view;
+  const thread = button.closest('#ck-thread');
+  if (!v || !thread || thread.dataset.taskId !== v.taskId || button.disabled) return;
+  const role = button.dataset.bookmarkRole || 'do', messageId = button.dataset.bookmark;
+  const marked = !!bookmarkOf(v, role, messageId);
+  const row = button.closest('.msg');
+  const show = (on) => { button.classList.toggle('on', on); button.setAttribute('aria-pressed', String(on)); row?.classList.toggle('bookmarked', on); };
+  show(!marked);
+  button.disabled = true;
+  const path = `/api/tasks/${encodeURIComponent(v.taskId)}/bookmarks`;
+  try {
+    const answer = marked
+      ? await api(`${path}/${encodeURIComponent(messageId)}${role === 'do' ? '' : `?role=${encodeURIComponent(role)}`}`, { method: 'DELETE' })
+      : await api(path, { method: 'POST', body: JSON.stringify({ messageId, role }) });
+    const now = S.view;
+    if (now?.taskId === v.taskId) {
+      const others = (now.bookmarks || []).filter((b) => !(b.role === role && b.messageId === messageId));
+      S.view = { ...now, bookmarks: marked ? others : [...others, answer] };
+    }
+    forgetArtifactGalleries();
+  } catch (error) {
+    show(marked);
+    toast(plainError(error.message), true);
+  } finally {
+    button.disabled = false;
+    if (S.selected === v.taskId) scheduleTaskPageRender();
+  }
+}
+// Files shows bookmarks among its artifacts: read them again next time.
+function forgetArtifactGalleries() {
+  filesState().artifacts.clear();
+}
+
+// The toolbar's ↑ n / N ↓, when the conversation has any.
+function bookmarkNavHtml(v, t) {
+  const list = conversationBookmarks(v, t.role);
+  if (!list.length) return '';
+  const cursor = S.bookmarkCursor;
+  const at = cursor?.taskId === v.taskId && cursor.role === t.role ? list.findIndex((b) => b.messageId === cursor.messageId) : -1;
+  const count = at >= 0 ? `${at + 1} / ${list.length}` : String(list.length);
+  return `<span class="ck-bookmark-nav" role="group" aria-label="Bookmarks">
+      <button type="button" class="btn tool icon ck-bookmark-prev" data-bookmark-step="-1" data-shortcut="task.bookmark.prev" title="Previous bookmark (B)" aria-label="Previous bookmark">${ICON.chevron}</button>
+      <span class="ck-bookmark-count" title="${esc(`${list.length} bookmarked message${list.length === 1 ? '' : 's'}`)}">${ICON.bookmark}<span>${esc(count)}</span></span>
+      <button type="button" class="btn tool icon ck-bookmark-next" data-bookmark-step="1" data-shortcut="task.bookmark.next" title="Next bookmark (b)" aria-label="Next bookmark">${ICON.chevron}</button>
+    </span>`;
+}
+// The row drawn for a message of this task's own conversation (not a fork's inherited part).
+function messageRow(thread, messageId) {
+  return [...thread.querySelectorAll('[data-message-id]')].find((row) => row.dataset.messageId === messageId) || null;
+}
+// Where a row is, from the top of the thread; one in a closed fold is where the fold is.
+function messageRowTop(thread, row) {
+  const shown = row.closest('details:not([open])') || row;
+  return shown.getBoundingClientRect().top - thread.getBoundingClientRect().top;
+}
+// The previous or next bookmark from the one last stepped to while it is in
+// view, else from where the reader is; round at the ends. One the page has not
+// read is where it would be: above all, or at its gap.
+async function stepBookmark(delta) {
+  const v = S.view;
+  const thread = document.getElementById('ck-thread');
+  if (!v || !thread || thread.dataset.taskId !== v.taskId) return;
+  const role = thread.dataset.role;
+  const list = conversationBookmarks(v, role);
+  if (!list.length) return;
+  // One not read yet is where its gap is, or above all when it is before the first read.
+  const gaps = [...thread.querySelectorAll('.conv-gap[data-gap-at]')];
+  const top = (b) => {
+    const row = messageRow(thread, b.messageId) || (b.index != null && gaps.find((gap) => {
+      const at = Number(gap.dataset.gapAt);
+      return b.index >= at && b.index < at + (conversationGaps(v, role).find((g) => g.from === at)?.to - at || 0);
+    }));
+    return row ? messageRowTop(thread, row) : -Infinity;
+  };
+  const cursor = S.bookmarkCursor;
+  let at = cursor?.taskId === v.taskId && cursor.role === role ? list.findIndex((b) => b.messageId === cursor.messageId) : -1;
+  if (at >= 0) {
+    const y = top(list[at]);
+    if (!(y > -thread.clientHeight / 2 && y < thread.clientHeight)) at = -1;
+  }
+  if (at >= 0) at = (at + delta + list.length) % list.length;
+  else if (delta > 0) { at = list.findIndex((b) => top(b) > 8); if (at < 0) at = 0; }
+  else { at = list.findLastIndex((b) => top(b) < -8); if (at < 0) at = list.length - 1; }
+  await revealMessage(role, list[at].messageId);
+}
+// Bring a message of the open conversation into view, highlighted: read the
+// earlier messages up to it if the page has not, and open the fold it is in.
+// Says so when it cannot: never skips silently.
+async function revealMessage(role, messageId) {
+  const v = S.view;
+  if (!v) return false;
+  const taskId = v.taskId;
+  if (S.taskTab !== 'checkin') { setTaskTab('checkin'); await new Promise((resolve) => setTimeout(resolve, 0)); }
+  let thread = document.getElementById('ck-thread');
+  if (thread && thread.dataset.role !== role && taskTranscripts(S.view).some((t) => t.role === role)) {
+    selectCheckinPane(S.view, role);
+    renderTaskPage();
+    thread = document.getElementById('ck-thread');
+  }
+  if (!thread || thread.dataset.taskId !== taskId || thread.dataset.role !== role) return false;
+  S.bookmarkCursor = { taskId, role, messageId };
+  let row = messageRow(thread, messageId);
+  if (!row) {
+    // One read of it and a page either side, however far back: what lies
+    // between stays a gap until the reader asks for it.
+    let failure = '';
+    if (!transcriptMessagesOf(S.view, role).some((message) => message.id === messageId)) {
+      try { await loadMessagesAround(role, messageId); } catch (error) { failure = error.message; }
+    }
+    thread = document.getElementById('ck-thread');
+    row = thread && thread.dataset.taskId === taskId && messageRow(thread, messageId);
+    if (!row) {
+      if (S.selected === taskId) toast(plainError(failure) || 'That message is not in this conversation any more.', true);
+      return false;
+    }
+  }
+  for (let d = row.closest('details'); d; d = d.parentElement?.closest('details')) d.open = true;
+  thread.scrollTop += row.getBoundingClientRect().top - thread.getBoundingClientRect().top - 16;
+  for (const old of thread.querySelectorAll('.msg.msg-target')) old.classList.remove('msg-target');
+  row.classList.add('msg-target');
+  setTimeout(() => row.classList.remove('msg-target'), 2400);
+  scheduleTaskPageRender();
+  return true;
+}
+// Opening a task at `#message-…` shows that message, once its history is read.
+function revealMessageFromAddress(v) {
+  const target = parseMessageHash(location.hash);
+  if (!target || S.taskTab !== 'checkin' || S.taskHistoryLoading) return;
+  // Once per opening of the task at that address.
+  const key = `${S.taskOpenEpoch}:${v.taskId}${location.hash}`;
+  if (S.revealedAddress === key) return;
+  S.revealedAddress = key;
+  setTimeout(() => revealMessage(target.role, target.messageId), 0);
+}
+function wireBookmarks(main, thread) {
+  main.querySelectorAll('[data-bookmark-step]:not([data-wired])').forEach((button) => {
+    button.dataset.wired = '1';
+    button.addEventListener('click', () => stepBookmark(Number(button.dataset.bookmarkStep)));
+  });
+  if (!thread || thread.bookmarksWired) return;
+  thread.bookmarksWired = true;
+  thread.addEventListener('click', (event) => {
+    const toggle = event.target.closest?.('.msg-bookmark[data-bookmark]');
+    if (toggle) { event.preventDefault(); event.stopPropagation(); toggleBookmark(toggle); return; }
+    // Without hover (a phone), a tap on a message shows its tools, as pointing at it does.
+    if (!window.matchMedia?.('(hover: none)').matches) return;
+    if (event.target.closest?.('a, button, input, textarea, select, summary, label, form')) return;
+    if (String(window.getSelection?.() || '')) return;
+    const message = event.target.closest?.('.msg');
+    if (!message) return;
+    const shown = message.classList.contains('tools-shown');
+    thread.querySelectorAll('.msg.tools-shown').forEach((row) => row.classList.remove('tools-shown'));
+    message.classList.toggle('tools-shown', !shown);
+  });
 }
 
 function conversationBar(v, t) {
@@ -14652,6 +16206,7 @@ function conversationBar(v, t) {
       : presence.tone === 'idle' || presence.tone === 'done' ? '' : `<span class="conversation-presence ${presence.tone}" title="${esc(presence.label)}"><span class="presence-dot"></span><span class="presence-label">${esc(presence.label)}</span></span>`}
     <span class="tp-bar-fill"></span>
     <div class="ck-tools">
+      ${bookmarkNavHtml(v, t)}
       <button class="btn tool" id="find-in-conversation" data-tool="Find" data-shortcut="task.find" title="Find in conversation (${esc(fmtKeys('meta+f'))})" aria-label="Find" aria-pressed="${conversationSearchOpen(v, t)}">${ICON.find}<span class="tool-label">Find</span></button>
       <button class="btn tool" id="share-task-conversation" data-tool="Share" data-role="${esc(t.role)}" title="Share this conversation" aria-label="Share">${ICON.share}<span class="tool-label">Share</span></button>
       <button class="btn tool" id="fork-task-agent" data-tool="Fork" data-role="${esc(t.role)}" title="Create a new task from this agent’s conversation" aria-label="Fork">${ICON.fork}<span class="tool-label">Fork</span></button>
@@ -14682,7 +16237,22 @@ function stagingProgress() {
     title: p.count > 1 ? `Resource ${p.index + 1} of ${p.count}` : '' };
 }
 
-function conversationEntries(t, events = S.taskEvents) {
+// A co-ordinator's first message is its prompt as stored now (wiki
+// features/coordinator § Role prompt): a role prompt nobody edited shows the
+// role text its turns now read, and one started before the role was its prompt
+// shows the role above what it started with.
+function withRolePrompt(t, messages) {
+  if (t.role !== 'do' || t.from > 0) return messages;
+  const rec = taskRecord(S.view?.taskId);
+  const marker = rec?.params?._rolePrompt;
+  const prompt = rec?.params?.coordinator && marker ? String(rec.params.prompt || '') : '';
+  if (!prompt.trim()) return messages;
+  if (marker.outsideConversation)
+    return [{ id: 'role-prompt', role: 'user', text: prompt, ts: Number(rec.createdAt) || 0 }, ...messages];
+  return messages.map((message) => (message.id === 'm0' ? { ...message, text: prompt } : message));
+}
+
+function conversationEntries(t, events = S.taskEvents, steps = S.taskSteps) {
   // Fetch/WS races can merge an older durable window with newer events in either
   // array order. Fold provider updates in their durable order so a stale
   // "started" update can never replace a later "completed" one. Explanations
@@ -14711,8 +16281,8 @@ function conversationEntries(t, events = S.taskEvents) {
       return (Number(a.event.ts || 0) - Number(b.event.ts || 0)) || (a.index - b.index);
     })
     .map(({ event }) => event);
-  const updates = orderedEvents.filter((event) => event.type === 'agent.activity'
-    && (t.shared ? (event.payload?.participant ? true : event.payload?.role === 'do') : event.payload?.role === t.role));
+  const inConversation = (agent) => (t.shared ? (agent?.participant ? true : agent?.role === 'do') : agent?.role === t.role);
+  const updates = orderedEvents.filter((event) => event.type === 'agent.activity' && inConversation(event.payload));
   const activities = new Map();
   const activityRefsBySource = new Map();
   // A Temporal activity retry continues the same logical turn, so provider item
@@ -14749,6 +16319,7 @@ function conversationEntries(t, events = S.taskEvents) {
       type: 'activity',
       activity: { ...prior?.activity, ...displayed },
       ts: prior?.ts || event.ts,
+      endTs: event.ts,
       sortTs: Number(prior?.ts || event.ts),
       order: prior?.order ?? event.seq ?? event.ts,
       // Point at the latest durable update: for a streaming provider message the
@@ -14795,25 +16366,41 @@ function conversationEntries(t, events = S.taskEvents) {
   let carriedTs = 0;
   // The provider item a transcript reply stands for is the turn's final answer
   // (what the agent said when its turn ended), not narration on the way.
-  const answer = (entry) => { if (entry) entry.answer = true; return false; };
+  // It stands for that transcript message, by id: what a bookmark names (wiki features/bookmarks).
+  const answer = (entry, message) => {
+    if (entry) { entry.answer = true; if (message) entry.messageId ??= message.id; }
+    return false;
+  };
+  const inTranscript = new Set(); // provider items shown as their transcript copy
   const messages = (t.messages || [])
     .filter((message) => {
       if (message.role !== 'agent') return true;
       const source = message.sourceActivity;
       if (source) {
         const ref = `${source.turnId}/${source.id}/${source.attempt}`;
-        if (providerActivityRefs.has(ref)) return answer(activities.get(ref));
+        if (providerActivityRefs.has(ref)) {
+          // A reply joining its closing text around open_pr or pause: each part is the answer.
+          const parts = (source.parts || []).map((part) => `${source.turnId}/${part}/${source.attempt}`);
+          // Some may be among the steps not read yet: then its transcript copy, which has them all.
+          if (parts.some((part) => !providerActivityRefs.has(part))) {
+            for (const part of [...parts, ref]) inTranscript.add(part);
+            return true;
+          }
+          // The message is marked where it starts: its first part.
+          for (const part of parts) answer(activities.get(part), part === parts[0] ? message : undefined);
+          return answer(activities.get(ref), parts.length ? undefined : message);
+        }
         // A provider may replace the final item id while completing a streamed
         // message. Keep the identity check primary, then fall back only inside
         // that same turn/attempt so a genuinely repeated reply in another turn
         // remains visible.
         const group = `${source.turnId}/${source.attempt}/${conversationTextKey(message.text)}`;
-        return !providerGroupTexts.has(group) || answer(lastProviderMessage.get(group));
+        return !providerGroupTexts.has(group) || answer(lastProviderMessage.get(group), message);
       }
       // Replay/back-compat for messages recorded before sourceActivity existed.
       if (!providerTexts.has(conversationTextKey(message.text))) return true;
       for (const entry of visibleActivities) {
-        if (entry.activity.kind === 'message' && conversationTextKey(entry.activity.title) === conversationTextKey(message.text)) answer(entry);
+        if (entry.activity.kind === 'message' && conversationTextKey(entry.activity.title) === conversationTextKey(message.text)) answer(entry, message);
       }
       return false;
     })
@@ -14859,12 +16446,27 @@ function conversationEntries(t, events = S.taskEvents) {
       sourceKey: e.sourceKey, conversationRole: t.role, ts,
       sortTs: ts, order: wait?.seq ?? event.seq ?? event.ts });
   }
-  let combined = [...messages, ...posted.values(), ...visibleActivities, ...requests.values()];
+  // A turn's steps the page has not read stand where they were: before the
+  // first it has, after the turn's own start.
+  const unread = unreadTurns(events || [], steps).filter(inConversation).map((turn) => {
+    const first = visibleActivities.filter((entry) => entry.activityGroup === turn.turn && entry.activity.kind !== 'turn')
+      .sort((a, b) => a.sortTs - b.sortTs || a.order - b.order)[0];
+    return { type: 'earlier-steps', turn, ts: turn.startedAt, endTs: first ? first.ts : turn.endedAt,
+      sortTs: first ? first.sortTs : turn.startedAt, order: first ? first.order - 0.5 : Number.MAX_SAFE_INTEGER,
+      sourceKey: `earlier-steps:${turn.turn}`, conversationRole: t.role };
+  });
+  // Where the page has not read the messages (wiki features/bookmarks), a row
+  // says how many, after the last message before them.
+  const gaps = (t.gaps || []).map((gap) => ({ type: 'gap', gap, ts: gap.afterTs, sortTs: gap.afterTs, order: Number.MAX_SAFE_INTEGER,
+    sourceKey: `gap:${gap.from}`, conversationRole: t.role }));
+  let combined = [...messages, ...posted.values(), ...visibleActivities.filter((entry) => !inTranscript.has(entry.activityRef)),
+    ...unread, ...requests.values(), ...gaps];
   combined.sort((a, b) => (Number(a.sortTs || 0) - Number(b.sortTs || 0)) || (Number(a.order || 0) - Number(b.order || 0)));
-  // A page that has not read the earlier messages (`from`) shows nothing from
-  // before the first it has: the rest comes with them.
+  // A page that has not read the earlier messages (`from`), or those of a gap,
+  // shows nothing from then: the rest comes with them.
   const since = t.from > 0 ? messages.find((entry) => Number(entry.sortTs) > 100000000000)?.sortTs : undefined;
-  if (since) combined = combined.filter((entry) => messages.includes(entry) || entry.answer || Number(entry.sortTs) >= since);
+  const unheld = (ts) => (since && ts < since) || (t.gaps || []).some((gap) => ts > gap.afterTs && ts < gap.beforeTs);
+  if (since || gaps.length) combined = combined.filter((entry) => messages.includes(entry) || entry.answer || entry.type === 'gap' || !unheld(Number(entry.sortTs)));
   const explanations = new Map();
   for (const event of orderedEvents) {
     if (event.type !== 'conversation.explanation' || event.payload?.role !== t.role || !event.payload?.sourceKey) continue;
@@ -14885,7 +16487,7 @@ function conversationEntries(t, events = S.taskEvents) {
     const target = targetByKey.get(explanation.explanation.sourceKey)
       ?? (explanation.activityRef ? targetByKey.get(`activity-ref:${explanation.activityRef}`) : undefined);
     // One about a message the page has not read yet comes with that message.
-    if (target == null && since && Number(explanation.sortTs) < since) continue;
+    if (target == null && unheld(Number(explanation.sortTs))) continue;
     if (target == null) { orphaned.push(explanation); continue; }
     const list = byTarget.get(target) || [];
     list.push(explanation);
@@ -14920,7 +16522,7 @@ function messageOrigin(m) {
   if (m.role === 'system') return 'platform';
   if (m.author) return 'person';
   if (/^u[0-9a-f]{8}-/.test(m.id || '') && /^\[[^\]\n]+ (credential|permission) decision\]/.test(m.text || '')) return 'platform';
-  return /^n[0-9a-f]{8}-|^(wait|jobs|sa|sh|kg|prn|repos|st|review-ci|cv|prd|pr|pru|mode|r-in|m-in|c-in|command-fix|integration|integration-wait|ir|restore-refused|pr-refused|pr-conflict|landing-retry|merge-revise|resource-merge|resource-integrate)-?\d+$/.test(m.id || '')
+  return /^n[0-9a-f]{8}-|^(wait|jobs|silent|sa|sh|kg|prn|repos|st|review-ci|cv|prd|pr|pru|mode|r-in|m-in|c-in|command-fix|integration|integration-wait|ir|restore-refused|pr-refused|pr-conflict|landing-retry|merge-revise|resource-merge|resource-integrate)-?\d+$/.test(m.id || '')
     ? 'platform' : 'person';
 }
 
@@ -14943,12 +16545,16 @@ function returnsWork(m) {
 // handed-back work — folds into one line. The agent's answer to a person's
 // message (`reply`) is its last before the work came back to it. `live`: the
 // agent is working, so the latest work is not yet answered and stays open;
-// `asking`: the task waits on a person's answer to its latest message.
+// `asking`: the task waits on a person's answer to its latest message. If the
+// agent has said nothing since theirs (a model may end its turn with no reply),
+// its work is all it has to show, so that stays open too (`silent`).
 function conversationOutline(entries, options) {
   const live = !!options?.live, asking = !!options?.asking;
   const kinds = entries.map((entry) => {
     if (entry.type === 'input-request') return 'spine';
     if (entry.type === 'explanation') return 'note';
+    if (entry.type === 'earlier-steps') return 'work';
+    if (entry.type === 'gap') return 'gap';
     if (entry.type === 'activity') return entry.activity?.kind !== 'message' ? 'work' : entry.answer ? 'answer' : 'said';
     const m = entry.message || {};
     const origin = messageOrigin(m);
@@ -14960,15 +16566,16 @@ function conversationOutline(entries, options) {
     if (origin === 'platform') return returnsWork(m) ? 'prompt' : 'work';
     return (m.to || []).some((selector) => !selector.startsWith('agent:')) ? 'spine' : 'answer';
   });
-  const spine = kinds.map((kind) => kind === 'person' || kind === 'spine');
+  // A gap (messages not read) stays in view, and work never folds across it.
+  const spine = kinds.map((kind) => kind === 'person' || kind === 'spine' || kind === 'gap');
   const reply = new Set();
   const keep = (i) => { if (i >= 0) spine[i] = true; };
   const said = (kind) => kind === 'said' || kind === 'answer';
   const lastSaid = (from, to) => { for (let i = to - 1; i >= from; i--) if (said(kinds[i])) return i; return -1; };
-  const starts = [0, ...kinds.flatMap((kind, i) => kind === 'person' && i > 0 ? [i] : [])];
+  const starts = [0, ...kinds.flatMap((kind, i) => (kind === 'person' || kind === 'gap') && i > 0 ? [i] : [])];
   starts.forEach((start, r) => {
     const end = starts[r + 1] ?? entries.length;
-    let prompt = kinds[start] === 'person' ? start + 1 : start;
+    let prompt = kinds[start] === 'person' || kinds[start] === 'gap' ? start + 1 : start;
     while (prompt < end && kinds[prompt] !== 'prompt') prompt++;
     for (let i = start; i < prompt; i++) if (kinds[i] === 'answer') keep(i);
     // The person's message is answered by the last thing the agent said before
@@ -14977,6 +16584,7 @@ function conversationOutline(entries, options) {
     if (end < entries.length) keep(lastSaid(start, end)); // what they answered
   });
   if (asking) keep(lastSaid(0, entries.length));
+  const silentFrom = asking && lastSaid(starts.at(-1), entries.length) < 0 ? starts.at(-1) : Infinity;
   reply.delete(-1);
   reply.forEach(keep);
   for (let i = 1; i < entries.length; i++) if (kinds[i] === 'note') spine[i] = spine[i - 1];
@@ -14989,13 +16597,17 @@ function conversationOutline(entries, options) {
     // One tool step stays a line of its own; a prompt of tavya's, long words
     // meant for the agent, folds even alone.
     const tavyas = run[0].type === 'message' && run[0].message?.role === 'user';
-    if (run.length === 1 && !tavyas) items.push({ entry: run[0] });
+    if (run.length === 1 && !tavyas && run[0].type !== 'earlier-steps') items.push({ entry: run[0] });
     else {
       const latest = run.findLast((entry, k) => said(kinds[i + k]));
-      items.push({ fold: true, entries: run, key: `fold:${run[0].sourceKey || run[0].activityRef || i}`,
+      // Named by what it follows, so reading its earlier steps keeps it open.
+      // What was said around it bounds its time: a turn may go on past it.
+      const after = entries[i - 1], before = entries[end];
+      items.push({ fold: true, entries: run, key: `fold:${after ? after.activityRef || after.sourceKey || i : ''}`,
+        after: Number(after?.ts) || 0, before: Number(before?.ts) || Infinity,
         automatic: run.filter((entry, k) => kinds[i + k] === 'prompt').length,
         latest: latest || run.find((entry, k) => kinds[i + k] === 'prompt'),
-        live: live && end === entries.length });
+        live: live && end === entries.length, silent: i >= silentFrom && !tavyas });
     }
     i = end;
   }
@@ -15010,6 +16622,18 @@ function foldDuration(from, to) {
   return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h${minutes % 60 ? ` ${minutes % 60} min` : ''}`;
 }
 
+// When a fold's work began and ended: its turns' own start and end, read or
+// not, but never past what was said just before and after it.
+function foldSpan(fold) {
+  const times = (pick) => fold.entries.map(pick).map(Number).filter((ts) => ts > 100000000000);
+  const starts = times((entry) => entry.message?.ts ?? entry.ts);
+  const ends = times((entry) => entry.message?.ts ?? entry.endTs ?? entry.ts);
+  if (!starts.length) return { from: 0, to: 0 };
+  const after = fold.after > 100000000000 ? fold.after : 0;
+  const before = fold.before > 100000000000 ? fold.before : Infinity;
+  return { from: Math.max(Math.min(...starts), after), to: Math.min(Math.max(...ends), before) };
+}
+
 // One line of a message, without its Markdown, to say where things stand.
 function foldPreview(text) {
   const line = String(text ?? '').split('\n').map((l) => l.trim()).find(Boolean) || '';
@@ -15019,9 +16643,9 @@ function foldPreview(text) {
 // A fold's one line: how long the agent worked, or how many follow-ups tavya
 // sent it on its own and where things stand now.
 function conversationFoldHead(fold) {
-  const real = fold.entries.map((entry) => Number(entry.message?.ts ?? entry.ts)).filter((ts) => ts > 100000000000);
-  const span = real.length > 1 ? foldDuration(real[0], real.at(-1)) : '';
-  const steps = fold.entries.length;
+  const { from, to } = foldSpan(fold);
+  const span = to > from ? foldDuration(from, to) : '';
+  const steps = fold.entries.reduce((sum, entry) => sum + (entry.type === 'earlier-steps' ? entry.turn.missing : 1), 0);
   const latest = fold.latest?.message?.text ?? fold.latest?.activity?.title;
   // Only tavya's notes (a grant, a pause ending): say what the first one is.
   const notes = fold.entries.every((entry) => entry.type === 'message' && entry.message?.role === 'user');
@@ -15076,7 +16700,7 @@ function renderConversationText(text, role, v = S.view) {
     const fileUrl = worldFileHref(href, v);
     html += fileUrl
       ? `${worldFileAnchor(fileUrl)}${esc(match[1])}</a>`
-      : `<a href="${esc(safeHref(href))}" data-app-link target="_blank" rel="noopener">${esc(match[1])}</a>`;
+      : `<a href="${esc(safeHref(taskLinkHref(href, taskLinkWriter(v))))}" data-app-link target="_blank" rel="noopener">${esc(match[1])}</a>`;
     at = match.index + match[0].length;
   }
   return html + esc(source.slice(at));
@@ -15119,6 +16743,12 @@ function fileTargetQuery(target) {
   return query.toString();
 }
 
+// The address of a file a task cites: /tasks/<n>/file?path=…, in the attempt that cites it.
+function taskFileAddress(address, target) {
+  const [path, attempt] = address.split('?');
+  return `${path}/file?${fileTargetQuery(target)}${attempt ? `&${attempt}` : ''}`;
+}
+
 function worldFileHref(raw, v = S.view) {
   // The conversation outlives its execution world. Completed/released task
   // views intentionally stop advertising terminal availability, but their
@@ -15129,7 +16759,7 @@ function worldFileHref(raw, v = S.view) {
   if (appRoutePath(raw)) return null; // a page of this console, not a file
   const target = worldFileTarget(raw, v?.worldPath, !!v?.taskId && !v?.worldPath);
   if (!target || !v?.taskId) return null;
-  return worldWikiHref(target, v) || `${taskUrl(v.taskId)}/file?${fileTargetQuery(target)}`;
+  return worldWikiHref(target, v) || taskFileAddress(taskUrl(v.taskId), target);
 }
 
 // A file in the task's wiki checkout is a wiki entry (its SKILL.md/MEMORY.md,
@@ -15144,7 +16774,58 @@ function worldWikiHref(target, v) {
   const entry = parts.slice(at + 1).filter((part) => part && part !== '.');
   if (entry.length && /\.[A-Za-z0-9]+$/.test(entry[entry.length - 1])) entry.pop();
   const projectId = taskRecord(v.taskId)?.projectId || S.projectId;
-  return wikiRoute(projectId, `task:${v.num ?? v.taskId}`, entry.join('/'));
+  return wikiRoute(projectId, `from:${taskLinkKey(v.taskId, v.num)}`, entry.join('/'));
+}
+
+// ── Task links (wiki features/agent-links § Task links) ──
+// A wiki page or a place in Files that a task's message links without naming a
+// view opens on that task's (attempt's) branch while it can and the task has
+// not landed, else on the default branch. The stored message is never changed:
+// its link is drawn with `from=<task>`, which stays in the address: the server
+// resolves it on every read (src/platform/task-branch-views.ts), so a reload or
+// a copied link follows the same live rule.
+// A link that names a view (`task`, `branch`, even the default branch) keeps it.
+// The writer's key names its attempt as `?task=` does: the number for the
+// principal attempt, the id for another.
+function taskLinkKey(taskId, num) {
+  const group = (S.attemptGroup?.attempts || []).some((attempt) => attempt.id === taskId) ? S.attemptGroup : null;
+  const principal = group ? group.principalAttemptId === taskId : !taskRecord(taskId)?.otherAttempt;
+  return principal && num != null ? String(num) : taskId;
+}
+// Who wrote what is on screen: a task view `v`, or a task named by id.
+function taskLinkWriter(v) {
+  if (!v?.taskId) return null;
+  return { key: taskLinkKey(v.taskId, v.num ?? taskRecord(v.taskId)?.num), projectId: taskProjectId(v) };
+}
+function taskLinkHref(href, writer) {
+  if (!writer?.key) return href;
+  const inApp = appRoutePath(href);
+  if (!inApp) return href;
+  const url = new URL(inApp, location.origin);
+  const route = parseRoute(`${url.pathname}${url.search}`);
+  if (route.name !== 'project' || (route.tab !== 'wiki' && route.tab !== 'files')) return href;
+  if (['task', 'branch', 'from', 'offline'].some((name) => url.searchParams.has(name))) return href;
+  // A task's branch is in its own project; a number means a task only there.
+  const project = projectBySlug(route.slug, organizationBySlug(route.org)?.id);
+  if (writer.projectId ? project?.id !== writer.projectId : /^\d+$/.test(writer.key)) return href;
+  url.searchParams.set('from', writer.key);
+  const relative = `${url.pathname}${url.search}${url.hash}`;
+  return /^https?:/i.test(String(href)) ? `${location.origin}${relative}` : relative;
+}
+// Whose version a message's bare links open: what another task's agent sent
+// here, that task's — but its review of this task (a live Review's comment) is
+// about this task, so it links this task's pages. Anyone else's: none.
+function messageLinkWriter(m, v) {
+  if (m.role !== 'user' || !(m.author || '').startsWith('task:')) return null;
+  return /^review-\d+$/.test(m.id || '') ? taskLinkWriter(v) : { key: m.author.slice(5) };
+}
+// The same for every app link in rendered HTML (a message's Markdown).
+function withTaskLinks(html, writer) {
+  if (!writer?.key) return html;
+  return String(html).replace(/<a href="([^"]*)"/g, (whole, href) => {
+    const linked = taskLinkHref(decodeMarkdownAttribute(href), writer);
+    return linked === decodeMarkdownAttribute(href) ? whole : `<a href="${esc(linked)}"`;
+  });
 }
 
 function worldFileAnchor(href) {
@@ -15174,12 +16855,13 @@ function annotateWorldFileLinks(html, v = S.view) {
   const projectId = taskProjectId(v);
   if (projectId) html = String(html).replace(/<img data-md-src="([^"]*)"/g, (whole, src) =>
     `<img src="${esc(citedFileRaw(projectId, v.num ?? v.taskId, decodeMarkdownAttribute(src)))}" data-md-src="${src}"`);
+  const writer = taskLinkWriter(v);
   return String(html).replace(/<a href="([^"]*)"([^>]*)>/g, (anchor, href, attrs) => {
     const local = attrs.match(/\sdata-md-local="([^"]*)"/);
     const fileUrl = worldFileHref(decodeMarkdownAttribute(local ? local[1] : href), v);
     return fileUrl
       ? worldFileAnchor(fileUrl)
-      : anchor;
+      : withTaskLinks(anchor, writer);
   });
 }
 
@@ -15189,7 +16871,8 @@ function annotateWorldFileLinks(html, v = S.view) {
 // is tavya's own text: its links are app routes and GitHub pages, never
 // citations of files in the task's world.
 function renderWaitDetail(text, v = S.view, math = mathjaxEnabled(), form = null) {
-  if (v?.waitingFor?.reason !== 'merge') return renderAgentMessageBody(text, v, math, form);
+  // tavya's own landing text (a merge to open, a CI failure): links are GitHub pages.
+  if (v?.waitingFor?.reason !== 'merge' && v?.waitingFor?.reason !== 'ci') return renderAgentMessageBody(text, v, math, form);
   if (markdownEnabled()) return renderMessageBody(text, math);
   const link = /\[([^\]\n]+)\]\(([^\s)]+)\)/g;
   let html = '';
@@ -15206,16 +16889,16 @@ function renderAgentMessageBody(text, v = S.view, math = mathjaxEnabled(), form 
 }
 
 // With Markdown rendering off an agent's text stays plain, but its forms are
-// controls, not formatting: each ```form fence becomes the block withMessageForms
-// draws (in messageFormsIn's order), so a secure form is never shown as JSON.
+// controls, not formatting: each ```form (or ```form-refused) fence becomes the
+// block withMessageForms draws, so a secure form is never shown as JSON.
 function plainWithFormBlocks(text, v) {
   const source = String(text ?? '');
   let html = '';
   let at = 0;
   // The form is a block of its own: the blank lines around it in the text are not.
   const plain = (part) => renderConversationText(part.replace(/^\n+/, at ? '' : '$&').replace(/\n+$/, ''), 'agent', v);
-  for (const match of source.matchAll(/^[ \t]*```form[ \t]*\n([\s\S]*?)\n[ \t]*```[ \t]*$\n?/gm)) {
-    html += plain(source.slice(at, match.index)) + `<pre class="md-code lang-form"><code>${esc(match[1])}</code></pre>`;
+  for (const match of source.matchAll(/^[ \t]*```(form(?:-refused)?)[ \t]*\n([\s\S]*?)\n[ \t]*```[ \t]*$\n?/gm)) {
+    html += plain(source.slice(at, match.index)) + `<pre class="md-code lang-${match[1]}"><code>${esc(match[2])}</code></pre>`;
     at = match.index + match[0].length;
   }
   return html + (at ? plain(source.slice(at)) : renderConversationText(source, 'agent', v));
@@ -15230,49 +16913,54 @@ function plainWithFormBlocks(text, v) {
 // it had been typed. A form is answered when a later reply of the person's
 // reads as its answer (messageFormStates): the conversation is the record.
 //
-// A form with `save` first makes that request from this browser, as the person
-// and with their authority (so it can only change what they could change in
-// Settings), then tells the agent it was saved and where. It may only write
-// settings (SETTINGS_TARGETS), and a secret field only into the write-only
-// secret field of a secret store, as a whole value: a secret typed into a form
-// is never shown in the conversation, kept in its history or read back.
-const FORM_BLOCK = /<pre class="md-code lang-form"><code>([\s\S]*?)<\/code><\/pre>/g;
-const SECRET_FIELD_KEY = /^(?:value|secret|secrets|key|apiKey|api_key|managementKey|token|password|clientSecret|privateKey|totp|serviceAccount)$/i;
-// [method, path, what it is (from the path's ids and the body), a secret store?]
-const SETTINGS_TARGETS = [
-  ['POST', /^\/api\/projects\/([^/]+)\/secrets$/, (m, b) => `${formLiteral(b.name) ? `${b.name} · ` : ''}${formProjectName(m[1])} secrets`, true],
-  ['PUT', /^\/api\/projects\/([^/]+)\/environment$/, (m) => `${formProjectName(m[1])} environment`],
-  ['PATCH', /^\/api\/projects\/([^/]+)$/, (m) => `${formProjectName(m[1])} settings`],
-  ['PUT', /^\/api\/settings\/project\/([^/]+)\/[^/]+$/, (m) => `${formProjectName(m[1])} task defaults`],
-  ['PUT', /^\/api\/settings\/managed-compute\/([^/]+)$/, (m) => `Managed compute · ${formProviderName(m[1])}`, true],
-  ['PUT', /^\/api\/settings\/native-push$/, () => 'Phone apps · Firebase key', true],
-  ['PUT', /^\/api\/settings\/included-model$/, () => 'Managed compute · Included model', true],
-  ['POST', /^\/api\/settings\/model-gateways$/, () => 'Managed compute · Model gateways', true],
-  ['PUT', /^\/api\/settings\/model-gateways\/[^/]+$/, () => 'Managed compute · Model gateways', true],
-  ['PUT', /^\/api\/settings\/generation-providers\/[^/]+$/, () => 'Managed compute · Generation', true],
-  ['PUT', /^\/api\/settings\/oauth-apps\/[^/]+$/, () => 'Sign-in apps', true],
-  ['PUT', /^\/api\/settings\/[\w/-]+$/, () => 'Installation settings'],
-  ['PATCH', /^\/api\/organizations\/([^/]+)$/, (m) => `${formOrganizationName(m[1])} settings`],
-  ['POST', /^\/api\/organizations\/([^/]+)\/accounts$/, (m) => `${formOrganizationName(m[1])} agent accounts`, true],
-  ['PATCH', /^\/api\/organizations\/([^/]+)\/accounts\/keys\/[^/]+\/[^/]+$/, (m) => `${formOrganizationName(m[1])} agent accounts`, true],
-  ['PUT', /^\/api\/organizations\/([^/]+)\/world-providers\/([^/]+)$/, (m) => `${formProviderName(m[2])} computers · ${formOrganizationName(m[1])}`, true],
-  ['POST', /^\/api\/organizations\/([^/]+)\/storage$/, (m) => `${formOrganizationName(m[1])} storage`, true],
-  ['POST', /^\/api\/vault\/items$/, (m, b) => `Passwords${formLiteral(b.label) ? ` · ${b.label}` : ''}`, true],
-  ['POST', /^\/api\/mcp$/, (m, b) => `MCP servers${formLiteral(b.label) ? ` · ${b.label}` : ''}`, true],
-  ['PUT', /^\/api\/connections\/config$/, () => 'App connections', true],
-  ['PATCH', /^\/api\/user\/preferences$/, () => 'Your preferences'],
-];
+// A form with `save` is saved by the server as the person, with their
+// authority (POST /api/message-forms/save: so it can only change what they
+// could change in Settings), then the agent is told it was saved and where.
+// Where a form may save is the server's list (src/domain/message-forms.ts,
+// served in /api/meta), which this console draws forms by: only settings, and a
+// secret field only into the write-only secret field of a secret store, as a
+// whole value — a secret typed into a form is never shown in the conversation,
+// kept in its history or read back. The server checks forms when an agent sends
+// them, and marks one it could not refuse (a ```form-refused fence: its reason,
+// then its source).
+const FORM_BLOCK = /<pre class="md-code lang-form(-refused)?"><code>([\s\S]*?)<\/code><\/pre>/g;
+/** The server's save targets, compiled (once per list it serves). */
+function formSaveTargets() {
+  const policy = S.meta?.messageForms;
+  if (formSaveTargets.policy !== policy || !formSaveTargets.compiled) {
+    formSaveTargets.policy = policy;
+    formSaveTargets.compiled = (policy?.targets || []).map((target) => {
+      const [method, route] = String(target.route).split(' ');
+      const source = String(route).split('/').map((segment) => segment === '*' ? '[\\w/-]+'
+        : segment.startsWith(':') ? `(?<${segment.slice(1)}>[^/?]+)` : segment.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('/');
+      return { ...target, method, pattern: new RegExp(`^${source}$`) };
+    });
+    formSaveTargets.secretKey = new RegExp(policy?.secretKeys?.length ? `^(?:${policy.secretKeys.join('|')})$` : '(?!)', 'i');
+  }
+  return formSaveTargets.compiled;
+}
 function formLiteral(value) { return typeof value === 'string' && value && !value.includes('{{'); }
 function formProjectName(id) { const p = projectById(decodeURIComponent(id)); return p ? p.name : 'Project'; }
 function formOrganizationName(id) { return organizationById(decodeURIComponent(id))?.name || 'Organization'; }
 function formProviderName(id) { return S.meta?.worldProviders?.find?.((p) => p.id === id)?.label || id; }
+/** A target's label for these path ids and body: `{project}` → its name, `{body.x}` → a literal x, `[…]` only when all of it is known. */
+function formTargetLabel(label, params, body) {
+  const names = { project: formProjectName, organization: formOrganizationName, provider: formProviderName };
+  const value = (key) => key.startsWith('body.') ? (formLiteral(body?.[key.slice(5)]) ? body[key.slice(5)] : '')
+    : params[key] ? (names[key] ? names[key](params[key]) : params[key]) : '';
+  return String(label).replace(/\[([^\]]*)\]|\{([\w.]+)\}/g, (_, part, key) => {
+    if (key) return value(key);
+    let missing = false;
+    const filled = part.replace(/\{([\w.]+)\}/g, (__, inner) => value(inner) || (missing = true, ''));
+    return missing ? '' : filled;
+  });
+}
 
 /** Where a form's `save` writes, in words, and whether it may hold secrets — or null when a form may not write there. */
 function settingsTarget(save) {
-  const path = save.path.split('?')[0];
-  for (const [method, pattern, describe, secret] of SETTINGS_TARGETS) {
-    const match = save.method === method && pattern.exec(path);
-    if (match) return { label: describe(match, save.body || {}), secret: !!secret };
+  for (const target of formSaveTargets()) {
+    const match = save.method === target.method && target.pattern.exec(save.path);
+    if (match) return { label: formTargetLabel(target.label, match.groups || {}, save.body || {}), secret: !!target.secret };
   }
   return null;
 }
@@ -15282,12 +16970,13 @@ function formSecretLeak(form, target) {
   const secrets = new Set(form.fields.filter((field) => field.type === 'secret').map((field) => field.name));
   if (!secrets.size) return '';
   if (!target.secret) return 'This form would save a secret where it can be read back, so it was not shown.';
+  formSaveTargets();
   let leak = '';
   const walk = (value, key) => {
     if (typeof value === 'string') {
       for (const [, name] of value.matchAll(/\{\{\s*([\w.-]+)\s*\}\}/g)) {
         if (!secrets.has(name)) continue;
-        if (!/^\{\{\s*[\w.-]+\s*\}\}$/.test(value) || !SECRET_FIELD_KEY.test(String(key))) leak = 'This form would save a secret where it can be read back, so it was not shown.';
+        if (!/^\{\{\s*[\w.-]+\s*\}\}$/.test(value) || !formSaveTargets.secretKey.test(String(key))) leak = 'This form would save a secret where it can be read back, so it was not shown.';
       }
     } else if (Array.isArray(value)) value.forEach((item) => walk(item, key));
     else if (value && typeof value === 'object') Object.entries(value).forEach(([k, item]) => walk(item, k));
@@ -15306,25 +16995,49 @@ function decodeHtml(html) {
 function withMessageForms(html, ctx, v = S.view) {
   if (!html.includes('lang-form')) return html;
   let index = 0;
-  return html.replace(FORM_BLOCK, (block, code) => {
+  return html.replace(FORM_BLOCK, (block, refused, code) => {
+    // One the server refused when the agent said it: its reason, then its source.
+    if (refused) {
+      const [reason, ...source] = decodeHtml(code).split('\n');
+      return formProblemHtml(reason, `<pre class="md-code"><code>${esc(source.join('\n'))}</code></pre>`, 'server');
+    }
     const at = index++;
     const key = `${v?.taskId || 'task'}/${ctx?.key || 'message'}/${at}`;
-    const parsed = KarmaxMarkdown.parseForm(decodeHtml(code));
-    const target = parsed.form?.save ? settingsTarget(parsed.form.save) : null;
-    const problem = parsed.error || (parsed.form.save && !target ? 'This form would change something outside settings, so it was not shown.' : '')
-      || (target ? formSecretLeak(parsed.form, target) : '');
+    const source = decodeHtml(code);
+    const parsed = KarmaxMarkdown.parseForm(source);
     // The agent's mistake stays readable: what went wrong, with its source folded.
-    if (problem) return `<details class="ask-form-problem"><summary>${esc(problem)}</summary>${block}</details>`;
+    if (parsed.error) return formProblemHtml(parsed.error, block, 'console');
+    const target = parsed.form.save ? settingsTarget(parsed.form.save) : null;
+    const problem = (parsed.form.save && !target ? 'This form would change something outside settings, so it was not shown.' : '')
+      || (target ? formSecretLeak(parsed.form, target) : '');
+    if (problem) return formProblemHtml(problem, block, 'policy');
     const form = parsed.form;
     const live = !!ctx?.live && !ctx.answered?.has(at) && !S.answeredForms?.has(key);
-    // What wireMessageForms submits: the form as read, by its key on the page —
-    // with what it asks, when the conversation has moved on since it was asked.
-    if (live) (S.formSpecs ||= new Map()).set(key, ctx.moved ? { ...form, quote: formSubject(form) } : form);
+    // What wireMessageForms submits: the form as read (and its source, for the
+    // server to save from), by its key on the page — with what it asks, when the
+    // conversation has moved on since it was asked.
+    if (live) (S.formSpecs ||= new Map()).set(key, { ...form, source, ...(ctx.moved ? { quote: formSubject(form) } : {}) });
     const secret = form.fields.some((field) => field.type === 'secret');
     const note = target ? `${secret ? ICON.lock : ''}<span>${secret ? 'Saved to' : 'Saves to'} <b>${esc(target.label)}</b>${secret ? ', not into the conversation' : ''}</span>` : '';
     return KarmaxMarkdown.renderForm(form, { key, live, values: S.formDrafts?.[key] || {}, note, error: S.formErrors?.[key] || '' });
   });
 }
+
+/**
+ * A form this console will not show, and whose verdict that is (`by`): the
+ * server's when the agent sent it ('server') or by the server's list of targets
+ * ('policy'), else this console's own reading ('console'). Only the last can be
+ * a console out of date — a tab opened before a deploy, whose code reads forms
+ * as then (#1060: "the form did not load"): so it asks whether a newer console
+ * is out, and once one is, offers it instead. A refusal by the list re-reads the
+ * list (checkConsoleRevision), which a deploy may have changed.
+ */
+function formProblemHtml(problem, block, by) {
+  if (by === 'console' && S.consoleOutdated) return `<div class="ask-form-problem outdated" role="status"><span>This form needs the latest ${esc(siteName())}.</span><button type="button" class="btn sm primary" data-reload-console>Reload</button></div>`;
+  if (by !== 'server' && Date.now() - formRevisionCheckedAt > 30_000) { formRevisionCheckedAt = Date.now(); setTimeout(checkConsoleRevision); }
+  return `<details class="ask-form-problem"><summary>${esc(problem)}</summary>${block}</details>`;
+}
+let formRevisionCheckedAt = 0;
 
 /** Whether a message holds a form (cheap: before rendering). */
 function hasMessageForm(text) { return /```form[ \t]*\n/i.test(String(text || '')); }
@@ -15432,22 +17145,11 @@ function messageFormAnswer(form, values, target) {
   return quoted(`${lines.join('\n')}${target ? `\n\nSaved to ${target.label}.` : ''}`);
 }
 
-/** `{{name}}` in a save's body → that field's value (a whole "{{name}}" keeps the value's type). */
-function fillFormTemplate(body, values) {
-  if (typeof body === 'string') {
-    const whole = /^\{\{\s*([\w.-]+)\s*\}\}$/.exec(body);
-    if (whole) return values[whole[1]] ?? '';
-    return body.replace(/\{\{\s*([\w.-]+)\s*\}\}/g, (_, name) => values[name] == null ? '' : String(values[name]));
-  }
-  if (Array.isArray(body)) return body.map((item) => fillFormTemplate(item, values));
-  if (body && typeof body === 'object') return Object.fromEntries(Object.entries(body).map(([key, item]) => [key, fillFormTemplate(item, values)]));
-  return body;
-}
-
 function wireMessageForms(root, v) {
   S.formDrafts ||= {};
   S.formErrors ||= {};
   S.answeredForms ||= new Set();
+  root.querySelectorAll('[data-reload-console]').forEach((button) => { button.onclick = () => location.reload(); });
   root.querySelectorAll('form.ask-form.live:not([data-wired])').forEach((formEl) => {
     formEl.dataset.wired = '1';
     const key = formEl.dataset.form;
@@ -15475,7 +17177,7 @@ function wireMessageForms(root, v) {
       try {
         if (form.save) {
           try {
-            await api(form.save.path, { method: form.save.method, body: JSON.stringify(fillFormTemplate(form.save.body, values)) });
+            await api('/api/message-forms/save', { method: 'POST', body: JSON.stringify({ form: form.source, values }) });
           } catch (error) {
             throw Object.assign(error, { formMessage: `Not saved: ${plainError(error)}` });
           }
@@ -15544,18 +17246,41 @@ function renderConversationEntry(entry, v = S.view) {
   if (entry.type === 'input-request') {
     const escalate = v.waitingFor?.kind === 'human' || v.waitingFor?.kind === 'parent'
       ? `<button class="btn sm ghost escalate-request" title="Pass this to someone who can answer">Escalate…</button>` : '';
-    return `<div class="msg agent input-request"><div class="msg-meta"><span class="role">${v.waitingFor?.reason === 'error' ? 'Needs attention' : 'Input requested'}</span><span class="msg-meta-gap"></span>${escalate}</div>${v.waitingFor?.reason === 'error' ? taskErrorHtml(entry.request.text, v.projectId, v.taskId) : `<div class="msg-text${md}">${renderWaitDetail(entry.request.text, v, math, formContext(entry))}</div>`}${entry.resourceReview ? resourceReviewPlaceholder() : ''}${explainMessageAffordance(entry, v)}</div>`;
+    return `<div class="msg agent input-request"><div class="msg-meta"><span class="role">${v.waitingFor?.reason === 'error' ? 'Needs attention' : v.waitingFor?.reason === 'ci' ? 'CI failed' : 'Input requested'}</span><span class="msg-meta-gap"></span>${waitDismissHtml(v, (item) => item.wait)}${escalate}</div>${v.waitingFor?.reason === 'error' ? taskErrorHtml(entry.request.text, v.projectId, v.taskId) : `<div class="msg-text${md}">${renderWaitDetail(entry.request.text, v, math, formContext(entry))}</div>`}${entry.resourceReview ? resourceReviewPlaceholder() : ''}${explainMessageAffordance(entry, v)}</div>`;
+  }
+  if (entry.type === 'gap') {
+    const { from, to } = entry.gap;
+    const role = entry.conversationRole, count = to - from, page = Math.min(count, EARLIER_MESSAGES_PAGE);
+    const button = (way, label) => {
+      const loading = fillingConversationGap(v, role, from, way);
+      return `<button type="button" class="btn sm" data-gap-at="${from}" data-gap-way="${way}"${loading ? ' disabled aria-busy="true"' : ''}>${loading ? 'Loading…' : label}</button>`;
+    };
+    const plural = (n) => `${n.toLocaleString()} message${n === 1 ? '' : 's'}`;
+    return `<div class="conv-earlier conv-gap" data-gap-at="${from}">${count <= EARLIER_MESSAGES_PAGE ? button('later', `Show ${plural(count)}`)
+      : `${button('later', `Show ${page} later`)}<span class="conv-gap-count">${plural(count)}</span>${button('earlier', `Show ${page} earlier`)}`}</div>`;
+  }
+  if (entry.type === 'earlier-steps') {
+    const { turn, missing } = entry.turn;
+    const label = `${missing} earlier step${missing === 1 ? '' : 's'}`;
+    if (entry.inherited) return `<div class="fold-earlier"><a data-spa href="${esc(taskUrl(v.taskId))}">${label}</a></div>`;
+    const loading = !!S.taskSteps?.loading?.has(turn);
+    return `<div class="fold-earlier"><button type="button" class="btn sm" data-earlier-steps="${esc(turn)}"${loading ? ' disabled aria-busy="true"' : ''}>${loading ? 'Loading earlier steps…' : `Show ${label}`}</button></div>`;
   }
   if (entry.type === 'message') {
     const m = entry.message;
     const shared = sharedConversation(v);
     const role = shared ? messageSpeaker(m, v) : m.role === 'user' ? (messageOrigin(m) === 'platform' ? siteName() : 'You') : m.role === 'agent' ? 'Agent' : 'System';
-    const body = m.role === 'agent' ? renderAgentMessageBody(m.text, v, math, formContext(entry)) : renderMessageBody(m.text, math);
+    const sender = messageLinkWriter(m, v);
+    const said = m.role === 'agent' ? renderAgentMessageBody(m.text, v, math, formContext(entry))
+      : sender && markdownEnabled() ? withTaskLinks(renderMessageBody(m.text, math), sender) : renderMessageBody(m.text, math);
+    // A person's [[wiki]] references open their pages, as in the box they were written in.
+    const body = m.role === 'user' ? withWikiRefLinks(said, taskRecord(v.taskId)?.projectId || S.projectId) : said;
     const otherAgent = shared && m.role === 'agent' && m.author && m.author !== 'do' ? ' other-agent' : '';
     const platform = m.role === 'user' && messageOrigin(m) === 'platform' ? ' platform' : '';
     // A form's answer goes back to the agent that asked (in a shared conversation).
     const asker = shared && m.role === 'agent' && entry.formLive ? ` data-form-author="agent:${esc(m.author || 'do')}"` : '';
-    return `<div class="msg ${m.role}${otherAgent}${platform}"${asker}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
+    const mark = bookmarkMark(entry, v);
+    return `<div class="msg ${m.role}${otherAgent}${platform}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) : ''}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
   }
   if (entry.type === 'explanation') {
     const e = entry.explanation;
@@ -15565,7 +17290,8 @@ function renderConversationEntry(entry, v = S.view) {
   const speaker = entry.speaker ? participantLabelOf(entry.speaker, v) : 'Agent';
   if (a.kind === 'message') {
     const asker = sharedConversation(v) && entry.formLive ? ` data-form-author="agent:${esc(entry.speaker || 'do')}"` : '';
-    return `<div class="msg agent${entry.speaker && entry.speaker !== 'do' ? ' other-agent' : ''}"${asker}><div class="msg-meta"><span class="role">${esc(speaker)}</span>${conversationTimeHtml(entry.ts)}<span class="msg-meta-gap"></span>${messageCopyButton(a.title)}</div><div class="msg-text${md}">${renderAgentMessageBody(a.title, v, math, formContext(entry))}</div>${explainMessageAffordance(entry, v)}</div>`;
+    const mark = bookmarkMark(entry, v);
+    return `<div class="msg agent${entry.speaker && entry.speaker !== 'do' ? ' other-agent' : ''}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(speaker)}</span>${conversationTimeHtml(entry.ts)}<span class="msg-meta-gap"></span>${mark.html}${messageForkButton(entry, v)}${messageCopyButton(a.title)}</div><div class="msg-text${md}">${renderAgentMessageBody(a.title, v, math, formContext(entry))}</div>${explainMessageAffordance(entry, v)}</div>`;
   }
   const icons = { reasoning: '◇', command: '›_', file: '±', tool: '⚙', search: '⌕', subagent: '⑂', status: '·', turn: '●', error: '!' };
   const detail = a.detail
@@ -15671,8 +17397,9 @@ function presenceDetail(v) {
   // A retry waits out an error: say it the way the task's error box does.
   const detail = raw && w.kind === 'retry' ? plainTaskError(raw).summary
     // The coordinator names a harness by its id ("No claude credential"); say it the way Settings does.
-    : raw.replace(/^No (\w+) credential\b/, (_, id) => `No ${ACCOUNT_PROVIDER_LABELS[id] || id} account`)
-      .replace(/^Your (\w+) account is switched off\b/, (_, id) => `Your ${ACCOUNT_PROVIDER_LABELS[id] || id} account is switched off`);
+    : raw.replace(/^No ([\w-]+) credential\b/, (_, id) => `No ${ACCOUNT_PROVIDER_LABELS[id] || id} account`)
+      .replace(/^Your ([\w-]+) account is switched off\b/, (_, id) => `Your ${ACCOUNT_PROVIDER_LABELS[id] || id} account is switched off`)
+      .replace(/^([\w-]+) is switched off on this installation\b/, (_, id) => `${ACCOUNT_PROVIDER_LABELS[id] || id} is switched off on this installation`);
   return [detail, w.earliestResetAt ? `Earliest ${fmtReset(w.earliestResetAt)}` : ''].filter(Boolean).join(' · ');
 }
 
@@ -15815,6 +17542,11 @@ function portableForkCommandFor(session, cwd) {
     'cd "$tavya_cwd"',
     `CLAUDE_CONFIG_DIR="$HOME/.claude" claude --resume ${JSON.stringify(sessionId)} --fork-session`,
   ].join('\n');
+  if (session.provider === 'opencode') return [
+    `opencode import "${source}"`,
+    `cd ${shellQuote(cwd)}`,
+    `opencode --session ${shellQuote(sessionId)} --fork`,
+  ].join('\n');
   return '';
 }
 
@@ -15828,7 +17560,7 @@ async function downloadNativeConversation(button) {
     });
     if (!response.ok) {
       const body = await response.json().catch(() => ({}));
-      throw new Error(body.error || `download failed (HTTP ${response.status})`);
+      throw failedResponse(response, body);
     }
     let notes = [];
     try { notes = JSON.parse(decodeURIComponent(response.headers.get('x-karmax-conversation-warnings') || '[]')).map((note) => note.message); }
@@ -15855,9 +17587,9 @@ function localConversationHandoff(v, cwd, portable = false, preparedSessions = S
     .map(([role, session]) => `<p class="task-sub" role="alert">${esc(role)} conversation export: ${esc(session.exportError)}</p>`).join('');
   const transcripts = new Map(taskTranscripts(v).map((transcript) => [transcript.role, transcript.label || transcript.role]));
   const sessions = Object.entries(preparedSessions || {})
-    .filter(([, session]) => session?.id && session?.downloadable && ['codex', 'claude'].includes(session.provider))
+    .filter(([, session]) => session?.id && session?.downloadable && ['codex', 'claude', 'opencode'].includes(session.provider))
     .map(([role, session]) => {
-      const installDownloaded = portable || !session.home || session.generated || session.provider === 'codex';
+      const installDownloaded = portable || !session.home || session.generated || session.provider !== 'claude';
       return { role, session, installDownloaded, command: installDownloaded
         ? portableForkCommandFor(session, cwd)
         : forkCommandFor({ ...session, id: session.exportId || session.id }, cwd) };
@@ -15866,7 +17598,7 @@ function localConversationHandoff(v, cwd, portable = false, preparedSessions = S
   if (!sessions.length) return errors;
   const installsDownload = sessions.some((item) => item.installDownloaded);
   return `${errors}<div class="section-h" style="margin-top:18px">Fork an agent locally</div>
-    <p class="task-sub">Download a native JSONL, then fork it without changing the cloud conversation.${installsDownload ? ' Commands expect the browser download in <span class="mono">~/Downloads</span>; replace that path if you saved it elsewhere.' : ''}</p>
+    <p class="task-sub">Download its native history, then fork it without changing the cloud conversation.${installsDownload ? ' Commands expect the browser download in <span class="mono">~/Downloads</span>; replace that path if you saved it elsewhere.' : ''}</p>
     <div class="local-agent-forks">${sessions.map(({ role, session, command }) => {
       const label = transcripts.get(role) || role;
       const href = session.downloadUrl || `/api/tasks/${encodeURIComponent(v.taskId)}/conversation.jsonl?role=${encodeURIComponent(role)}`;
@@ -15915,7 +17647,8 @@ async function localHandoffDialog({ loading, load, title = () => 'Work locally',
 function cliTarget(project, taskNumber) {
   const org = organizationById(project?.organizationId);
   if (location.origin === 'https://tavya.io' && org) return `${orgSlug(org)}/${projectSlug(project)}${taskNumber != null ? `#${taskNumber}` : ''}`;
-  return `${location.origin}${projectBase(project?.id)}${taskNumber != null ? `/tasks/${taskNumber}` : ''}`;
+  const base = `${location.origin}${projectBase(project?.id)}`;
+  return taskNumber != null ? taskAddress(base, { num: taskNumber }) : base;
 }
 
 // Work locally is one CLI command; the Git-only steps (and their slower
@@ -16115,10 +17848,29 @@ function mainAuthorityParams(v) {
         ${payments}
       </div>
       <div class="params-save-bar" data-save-state="saved">
+        ${stored.revokedBy ? `<span class="task-sub" id="tp-auth-revoked" title="${esc(new Date(stored.revokedBy.at).toLocaleString())}">Revoked by ${esc(revokerLabel(stored.revokedBy.principal, stored.revokedBy.signedOut, stored.revokedBy.organizationId))}</span>`
+          : stored.delegationId && !delegationWithdrawn(v) ? `<button class="btn sm" id="tp-auth-revoke" type="button" hidden
+          title="Stop this task acting for the person who authorized it, for good. Someone can authorize it again to carry it on.">Revoke</button>` : ''}
         <span class="save-state" id="tp-auth-status" role="status"></span>
-        <button class="btn sm primary" id="tp-auth-save" disabled>Save authorization</button>
+        <button class="btn sm primary" id="tp-auth-save" disabled>${delegationWithdrawn(v) ? 'Authorize again' : 'Save authorization'}</button>
       </div>
     </div>` };
+}
+
+// The task stopped because its permission to act for its person was withdrawn
+// (tokens.ts HumanDelegationWithdrawn): saving its authorization, unchanged,
+// authorizes it again as you.
+function delegationWithdrawn(v) {
+  return !!taskRecord(v?.taskId)?.params?._authorization?.revokedBy
+    || /permission to act for the person who authorized it|can no longer act for the person who authorized it/.test(v?.error || '');
+}
+
+// Who revoked a task's authorization by hand (`_authorization.revokedBy.principal`).
+function revokerLabel(principal, signedOut, organizationId) {
+  const who = (p) => String(p || '').startsWith('user:') ? principalLabel({ kind: 'user', userId: p.slice(5) }) : 'an agent';
+  if (!signedOut) return who(principal);
+  if (organizationId) return `${who(principal)} (stopped ${who(signedOut)}'s tasks here)`;
+  return `${who(principal)} (${signedOut === principal ? 'signed out everywhere' : `signed ${who(signedOut)} out everywhere`})`;
 }
 
 // Fill + wire the in-flight authorization controls (profiles + vault items load
@@ -16160,7 +17912,7 @@ async function wireTaskAuthorization(v) {
     const dirty = !sameJson(draft.saved, draft.values) || paymentsDirty();
     if (!sameJson(draft.saved, draft.values) || draft.saving) edits[v.taskId] = draft;
     else delete edits[v.taskId];
-    saveBtn.disabled = draft.saving || !dirty;
+    saveBtn.disabled = draft.saving || (!dirty && !delegationWithdrawn(v));
     const bar = saveBtn.closest('.params-save-bar');
     const state = draft.saving ? 'saving' : dirty ? 'dirty' : 'saved';
     // "Saved" shows once, as a save lands; an untouched form says nothing.
@@ -16174,8 +17926,20 @@ async function wireTaskAuthorization(v) {
   // After the payments control has recorded the edit.
   paymentsBox?.addEventListener('input', () => queueMicrotask(() => syncAuthorization()));
   paymentsBox?.addEventListener('change', () => queueMicrotask(() => syncAuthorization()));
+  // Revoke shows only to who may use it: the person, or whoever may edit the task.
+  const revokeBtn = document.getElementById('tp-auth-revoke');
+  if (revokeBtn) api(`/api/tasks/${encodeURIComponent(v.taskId)}/delegation`)
+    .then((state) => { revokeBtn.hidden = !state?.revocable; }, () => undefined);
+  revokeBtn?.addEventListener('click', async () => {
+    if (!confirm('Stop this task acting for the person who authorized it? It stops at its next turn; a waiting trigger pauses until it is authorized again.')) return;
+    try {
+      await api(`/api/tasks/${encodeURIComponent(v.taskId)}/delegation`, { method: 'DELETE' });
+      toast('Revoked');
+      setTimeout(refreshTasks, 400);
+    } catch (e) { toast(e.message, true); }
+  });
   saveBtn.addEventListener('click', async () => {
-    const authorizationDirty = !sameJson(draft.saved, draft.values);
+    const authorizationDirty = !sameJson(draft.saved, draft.values) || delegationWithdrawn(v);
     if (draft.saving || (!authorizationDirty && !paymentsDirty())) return;
     const submitted = structuredClone(draft.values);
     draft.saving = true; draft.sync();
@@ -16285,6 +18049,8 @@ function waitingText(w) {
   }
   // A paused agent's ask carries the time it carries on without an answer.
   if (w?.kind === 'human') return Number.isFinite(w.until) ? `Needs input until ${waitDeadline(w.until)}` : 'Needs input';
+  // A CI failure the target shares: who is fixing it.
+  if (w?.kind === 'github' && typeof w.summary === 'string' && w.summary.trim()) return w.summary.trim().slice(0, 96);
   // A permanent co-ordinator's rest says when it checks in; a task with
   // follow-up triggers, what it waits for.
   if (w?.kind === 'timer') {
@@ -16339,6 +18105,13 @@ function conversationWaitNotice(v) {
   // A wait for a machine is one line; what is full and where is its tooltip.
   const machine = waitTitle(v);
   if (machine) return `<div class="msg system wait-notice" role="status" title="${esc(machine)}">${esc(waitingText(w))}${setupFixHtml(machine, v.projectId, v.taskId)}</div>`;
+  if (w?.kind === 'github' && typeof w.summary === 'string' && w.summary.trim()) {
+    const said = esc(waitingText(w));
+    const name = w.repairTask?.num != null ? `#${w.repairTask.num}` : '';
+    const link = name && w.repairTask.url
+      ? said.replace(name, `<a href="${esc(safeHref(w.repairTask.url))}" data-app-link>${name}</a>`) : said;
+    return `<div class="msg system wait-notice" role="status"${w.detail ? ` title="${esc(String(w.detail).replace(/\[([^\]\n]+)\]\([^\s)]+\)/g, '$1'))}"` : ''}>${link}</div>`;
+  }
   const reason = w?.kind === 'account' ? accountWaitReason(w) : '';
   if (reason === 'held')
     return `<div class="msg system wait-notice" role="status">${esc(waitingText(w))} <button type="button" class="btn sm ghost" data-run-now="${esc(v.taskId)}" title="${esc(RUN_NOW_TIP)}">Run now</button></div>`;
@@ -16463,8 +18236,9 @@ async function runLoginFlow(out, { organizationId, provider, account, modelProvi
 }
 
 // Model and agent providers, by name.
-const ACCOUNT_PROVIDER_LABELS = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', kimi: 'Kimi', grok: 'Grok', anthropic: 'Anthropic',
-  openai: 'OpenAI', google: 'Google', xai: 'xAI', moonshotai: 'Moonshot AI', openrouter: 'OpenRouter', groq: 'Groq', mistral: 'Mistral', deepseek: 'DeepSeek' };
+const ACCOUNT_PROVIDER_LABELS = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', 'github-copilot': 'GitHub Copilot', kimi: 'Kimi Code', grok: 'Grok', anthropic: 'Anthropic',
+  openai: 'OpenAI', google: 'Google', xai: 'xAI', moonshotai: 'Moonshot AI', openrouter: 'OpenRouter', groq: 'Groq', mistral: 'Mistral', deepseek: 'DeepSeek',
+  antigravity: 'Antigravity', 'alibaba-coding-plan': 'Alibaba Coding Plan', 'alibaba-coding-plan-cn': 'Alibaba Coding Plan (China)' };
 async function renderCredentialEditor(el, scope, opts = {}) {
   if (!el) return;
   const renderIsCurrent = beginAsyncElementRender(el);
@@ -16795,7 +18569,8 @@ function renderWidgetGroups(groups) {
     .map((g) => {
       const widgets = g.widgets || [];
       const counted = widgets.length && widgets.every((w) => w.type === 'list' || w.type === 'table');
-      const count = counted ? widgets.reduce((n, w) => n + (w.type === 'table' ? w.data?.rows?.length || 0 : Array.isArray(w.data) ? w.data.length : 0), 0) : null;
+      // A shortened list carries its full count (`total`): the one number shown.
+      const count = counted ? widgets.reduce((n, w) => n + (w.type === 'table' ? w.data?.rows?.length || 0 : Number.isInteger(w.total) ? w.total : Array.isArray(w.data) ? w.data.length : 0), 0) : null;
       if (count === 0) return '';
       const key = String(g.title || g.workflow);
       return `<details class="rail-sec rail-widgets" data-widget-group="${esc(key)}"${open.has(key) ? ' open' : ''}>
@@ -16824,10 +18599,13 @@ function renderWidget(w) {
       return head + (Array.isArray(d) && d.length
         ? `<div class="wk-kv">${d.map((r) => `<div class="task-sub"><b>${esc(r.label)}</b>: ${esc(r.value)}</div>`).join('')}</div>`
         : empty(w.empty));
-    case 'list':
+    case 'list': {
+      const more = Array.isArray(d) && Number.isInteger(w.total) && w.total > d.length ? w.total - d.length : 0;
       return head + (Array.isArray(d) && d.length
-        ? `<div class="task-sub" style="flex-wrap:wrap">${d.map((x) => `<span class="branch">${esc(x)}</span>`).join('')}</div>`
+        ? `<div class="task-sub" style="flex-wrap:wrap">${d.map((x) => `<span class="branch">${esc(x)}</span>`).join('')}${more
+          ? `<span class="branch" style="color:var(--ink-3)" title="Too many to list here; the task's terminal shows them all">+${more} more</span>` : ''}</div>`
         : empty(w.empty));
+    }
     case 'table':
       return head + (d && d.rows && d.rows.length
         ? `<table class="wk-table"><thead><tr>${d.columns.map((c) => `<th>${esc(c)}</th>`).join('')}</tr></thead>`
@@ -16901,6 +18679,764 @@ function wireNotes(v) {
   };
   // Saved on blur, so notes aren't lost when the page closes.
   ta.addEventListener('blur', save);
+}
+
+// ── to-do list (wiki features/task-todos) ──
+// One compact card at the top of the rail: what the task waits on from people
+// ("You": the questions and requests it asked, read from the asks themselves,
+// and the steps people take outside tavya) and what the agent still has to do.
+// Titles only; clicking one opens the whole list in an overlay with it
+// expanded. Emptied out while a Review waits on the reader, the card turns
+// into the one button that confirms: the same Confirm the Review uses.
+
+// What each kind of derived "You" item is: a glyph and its tooltip.
+const TODO_KINDS = {
+  question: ['?', 'Question'],
+  attention: ['!', 'Needs attention'],
+  permission: ['⚿', 'Permission request'],
+  authorization: ['⚿', 'Authorization request'],
+  credential: ['⚷', 'Vault credential request'],
+  connection: ['⇄', 'App connection request'],
+  account: ['⇄', 'Your app account'],
+  'project-account': ['⇄', "Project's app account"],
+  spend: ['$', 'Spending request'],
+  'repository-access': ['⎇', 'GitHub access request'],
+  review: ['✓', 'Review'],
+  'review-named': ['✓', 'Review'],
+};
+const TODO_TITLE_MAX = 120;
+const todoIsDerived = (item) => !!item.kind;
+const todoIsReview = (item) => item.kind === 'review' || item.kind === 'review-named';
+// Done for the list's purposes: ticked, answered, or put off (Not now).
+const todoClosed = (item) => !!item.done || !!item.dismissed;
+// A step the agent wrote for a person: ticking it says "I did it", and the agent hears.
+const todoAgentAsks = (item) => !todoIsDerived(item) && item.owner === 'you' && item.createdBy === 'agent';
+
+// The list in reading order: You before Agent, open before done; within those,
+// what the task waits on (derived) in the server's order, then the list's
+// items in the order people put them (else oldest first).
+function sortedTodos(items) {
+  const rank = (item) => (item.owner === 'you' ? 0 : 2) + (todoClosed(item) ? 1 : 0);
+  const index = new Map(items.map((item, i) => [item, i]));
+  return [...items].sort((a, b) => rank(a) - rank(b)
+    || (todoIsDerived(b) - todoIsDerived(a))
+    || (todoIsDerived(a) ? index.get(a) - index.get(b)
+      : (a.position ?? Number.MAX_SAFE_INTEGER) - (b.position ?? Number.MAX_SAFE_INTEGER) || (a.createdAt || 0) - (b.createdAt || 0) || index.get(a) - index.get(b)));
+}
+
+// What the card's Confirm would act on: the task's own proposal in Review and
+// each pull request of its own (several branches) not confirmed yet. `mine`:
+// it waits on this person; `blocked`: it cannot be confirmed now, and why.
+function todoConfirmTargets(v) {
+  const mine = new Set(v.todos?.reviewsForYou || []);
+  const targets = [];
+  const rows = pullRequestRows(v);
+  const ownBranch = new Set(rows.map((row) => row.lane.checkout));
+  if (v.stage === 'review' && !['done', 'cancelled', 'failed'].includes(v.status)) {
+    const confirm = (v.actions || []).find((action) => action.name === 'confirm' && action.enabled);
+    const prs = (v.checkouts || []).filter((c) => !ownBranch.has(c.name) && c.pr && c.pr.state === 'open' && !c.pr.merged)
+      .map((c) => ({ ...c.pr, checkout: c.name }));
+    const pending = v.acceptedAction?.name === 'confirm';
+    targets.push({ kind: 'own', id: v.taskId, prs, label: prs.map((pr) => pr.checkout).join(', ') || 'This task',
+      mine: !!confirm && mine.has(v.taskId), pending, other: !pending && (!confirm || !mine.has(v.taskId)),
+      action: confirm, waiting: v.waitingFor?.summary || v.waitingFor?.detail || '' });
+  }
+  for (const row of rows) {
+    if (['Approved', 'Landing', 'Landed', 'Closed'].includes(row.label) || row.lane.state !== 'open') continue;
+    const id = row.lane.childTaskId;
+    const reviewing = row.label === 'In review';
+    targets.push({ kind: 'branch', id, prs: row.pr ? [{ ...row.pr, checkout: row.lane.checkout }] : [], label: row.lane.checkout,
+      target: row.lane.target, mine: row.approvable && mine.has(id), other: reviewing && !(row.approvable && mine.has(id)),
+      blocked: reviewing ? '' : row.detail || row.label, waiting: row.detail });
+  }
+  return targets;
+}
+
+// "Confirm PR", or "Confirm N PRs" for more than one.
+function todoConfirmLabel(targets) {
+  const count = targets.reduce((sum, target) => sum + Math.max(1, target.prs.length), 0);
+  if (count > 1) return `Confirm ${count} PRs`;
+  const only = targets[0];
+  return only?.kind === 'own' && !only.prs.length && !/\bPR\b/.test(only.action?.label || '') ? 'Confirm' : 'Confirm PR';
+}
+
+// Who added it and who did it, for its tooltip.
+function todoByline(item) {
+  return [
+    item.createdByLabel && !todoIsDerived(item) && `Added by ${item.createdByLabel}`,
+    item.dismissed && `Not now${item.dismissed.byLabel ? `, ${item.dismissed.byLabel}` : ''}`,
+    item.done && item.doneByLabel && `Done by ${item.doneByLabel}${item.doneAt ? `, ${fmtWhen(item.doneAt)}` : ''}`,
+    todoIsDerived(item) && item.mayDecide === false && item.waitingOn && `Waiting on ${item.waitingOn}`,
+  ].filter(Boolean).join(' · ');
+}
+
+// Its mark: a checkbox to tick, or — for what the task waits on, answered where
+// it was asked — the kind's glyph (✓ once done).
+function todoMarkHtml(item, where) {
+  if (todoIsDerived(item)) {
+    const [glyph, label] = TODO_KINDS[item.kind] || ['•', 'Request'];
+    return `<span class="todo-kind" data-kind="${esc(item.kind)}" title="${esc(label)}" aria-label="${esc(label)}">${todoClosed(item) ? '✓' : esc(glyph)}</span>`;
+  }
+  const tip = item.done ? 'Not done' : todoAgentAsks(item) ? 'I did it' : 'Done';
+  return `<input type="checkbox" data-todo-tick="${esc(item.id)}" ${item.done ? 'checked' : ''} title="${tip}" aria-label="${esc(`${tip}: ${item.title}`)}"${where === 'overlay' ? ' tabindex="-1"' : ''}>`;
+}
+
+function todoItemHtml(item) {
+  const by = todoByline(item);
+  const muted = todoIsDerived(item) && item.mayDecide === false;
+  return `<li class="todo-item${todoClosed(item) ? ' done' : ''}${muted ? ' muted' : ''}" data-todo-id="${esc(item.id)}"${by ? ` title="${esc(by)}"` : ''}>
+    ${todoMarkHtml(item, 'card')}
+    <button type="button" class="todo-text" data-todo-open="${esc(item.id)}">${esc(item.title)}</button>
+    ${item.dismissed ? '<span class="todo-tag">Not now</span>' : ''}
+  </li>`;
+}
+
+// The "All done" line: the Confirm the Review would offer this person, or —
+// when it is someone else's — just "All done".
+function todoAllDoneHtml(v, targets) {
+  const mine = targets.filter((target) => target.mine);
+  const blocked = targets.filter((target) => target.blocked);
+  const pending = targets.some((target) => target.pending);
+  const waiting = targets.filter((target) => target.other).map((target) => target.waiting).filter(Boolean);
+  if (!mine.length) {
+    const tip = pending ? 'Confirming…' : waiting[0] || 'Someone else confirms this';
+    return `<div class="todo-alldone" id="todo-alldone"><span class="todo-alldone-text" title="${esc(tip)}">All done</span>${pending
+      ? '<button type="button" class="btn sm primary action-pending" disabled aria-busy="true">Confirming…</button>' : ''}</div>`;
+  }
+  const label = todoConfirmLabel(mine);
+  const reasons = blocked.map((target) => `${target.label}: ${target.blocked}`).join('\n');
+  const several = targets.length > 1;
+  const open = S.todoPrsOpen === v.taskId;
+  const prLink = (pr) => pr?.url ? `<a href="${esc(safeHref(pr.url))}" target="_blank" rel="noopener" class="todo-pr-link">#${esc(pr.number)}</a>` : '';
+  const rows = targets.map((target) => `<li class="todo-pr" data-todo-target="${esc(target.id)}">
+      <span class="todo-pr-name" title="${esc(target.label)}">${esc(target.label)}</span>${target.prs.map(prLink).join(' ')}
+      ${target.mine ? `<button type="button" class="btn sm" data-todo-confirm-one="${esc(target.id)}">Confirm</button>`
+        : `<span class="chip ${target.blocked ? 'blocked' : 'waiting'}" title="${esc(target.blocked || target.waiting || 'Someone else confirms this')}">${esc(target.blocked ? 'Blocked' : 'Not yours')}</span>`}
+    </li>`).join('');
+  return `<div class="todo-alldone" id="todo-alldone">
+      <span class="todo-alldone-text">All done</span>
+      <span class="todo-confirm-wrap"${blocked.length ? ` title="${esc(`Can't confirm yet:\n${reasons}`)}"` : ''}>
+        <button type="button" class="btn sm primary" id="todo-confirm" data-label="Confirm PR" ${blocked.length ? 'disabled' : ''}>${esc(label)}</button>
+      </span>
+      ${several ? `<button type="button" class="btn sm ghost todo-prs-toggle" id="todo-prs-toggle" aria-expanded="${open}" title="Each pull request">${open ? '▴' : '▾'}</button>` : ''}
+    </div>
+    ${several && open ? `<ul class="todo-prs" id="todo-prs">${rows}</ul>` : ''}`;
+}
+
+// What the card and the overlay show: the items, minus a Review the card's
+// "All done → Confirm" already offers (one Confirm, never two).
+function todoView(v) {
+  const all = sortedTodos(v.todos?.items || []);
+  const targets = todoConfirmTargets(v);
+  const open = all.filter((item) => !todoClosed(item) && !todoIsReview(item));
+  // Someone else's Review reads "All done" only on a list that had items: a
+  // card that never had one shows only for a Confirm that is the reader's.
+  const listed = all.filter((item) => !todoIsReview(item));
+  const allDone = !open.length && targets.some((target) => target.mine || (listed.length && (target.other || target.pending)));
+  const items = allDone ? listed : all;
+  return { items, targets, allDone };
+}
+
+function todoSection(v) {
+  const { items, targets, allDone } = todoView(v);
+  const adding = S.todoDraft?.taskId === v.taskId ? S.todoDraft : null;
+  if (!items.length && !allDone && !adding) return '';
+  const open = (owner) => items.filter((item) => !todoClosed(item) && item.owner === owner);
+  const done = items.filter(todoClosed);
+  const group = (owner, title) => open(owner).length ? `<div class="todo-group" data-owner="${owner}"><div class="todo-gh">${title}</div>
+      <ul class="todo-list">${open(owner).map(todoItemHtml).join('')}</ul></div>` : '';
+  const showDone = S.todoDoneOpen === v.taskId;
+  // Its own live key: an item arriving while one is typed keeps the field, its text and caret.
+  const add = adding ? `<div class="todo-add-row" id="todo-add-row" data-live-key="${esc(adding.owner)}">
+      <button type="button" class="todo-owner" id="todo-owner" data-owner="${adding.owner}" title="Who does it">${adding.owner === 'you' ? 'You' : 'Agent'}</button>
+      <input class="todo-input" id="todo-new" value="${esc(adding.text || '')}" maxlength="${TODO_TITLE_MAX}" placeholder="Add a to-do" aria-label="New to-do">
+    </div>` : '';
+  const key = JSON.stringify([items.map((item) => [item.id, item.title, item.done, item.dismissed?.at, item.owner, item.mayDecide, item.waitingOn]),
+    targets, adding?.owner ?? null, showDone, S.todoPrsOpen === v.taskId]);
+  return `<section class="rail-sec todo-card" id="task-todos" data-live-key="${esc(key)}">
+    <div class="rail-h">To-do<span class="todo-h-tools">${items.length ? `<button type="button" class="todo-plus" id="todo-expand" title="Open the list" aria-label="Open the to-do list">${ICON.expand}</button>` : ''}<button type="button" class="todo-plus" id="todo-plus" title="Add a to-do" aria-label="Add a to-do">+</button></span></div>
+    ${group('you', 'You')}${group('agent', 'Agent')}${add}
+    ${done.length ? `<button type="button" class="todo-done-toggle" id="todo-done-toggle" aria-expanded="${showDone}">${done.length} done</button>
+      ${showDone ? `<ul class="todo-list todo-done-list">${done.map(todoItemHtml).join('')}</ul>` : ''}` : ''}
+    ${allDone ? todoAllDoneHtml(v, targets) : ''}
+  </section>`;
+}
+
+// A to-do write, then the page reads the task again (this tab's own write
+// brings no change notice back to it).
+async function todoRequest(v, method, itemId, body) {
+  const base = `/api/tasks/${encodeURIComponent(v.taskId)}/todos`;
+  let ok = true;
+  try {
+    await api(itemId ? `${base}/${encodeURIComponent(itemId)}` : base, { method, ...(body ? { body: JSON.stringify(body) } : {}) });
+  } catch (e) { ok = false; toast(e.message, true); }
+  await refreshTask('todos');
+  return ok;
+}
+
+// Patch the list in hand at once, so a tick shows before the server answers.
+function todoPatchLocal(v, id, change) {
+  const items = v.todos?.items;
+  const item = items?.find((candidate) => candidate.id === id);
+  if (item) Object.assign(item, change);
+  scheduleTaskPageRender();
+  paintTodoOverlay();
+}
+
+// Ignore or Not now, by the route the server named for it (its request's own
+// Ignore, or the list's for a question): hidden at once, then read again.
+async function dismissTodo(v, item) {
+  const route = item?.dismissRoute;
+  if (!route?.path) return;
+  todoPatchLocal(v, item.id, { dismissed: { at: Date.now(), byLabel: 'You' } });
+  try {
+    await api(route.path, { method: route.method || 'POST', body: JSON.stringify(route.body ?? {}) });
+    toast(item.dismiss === 'not-now' ? 'Not now' : 'Request ignored');
+  } catch (e) { toast(e.message, true); }
+  await refreshTask('todos');
+}
+
+// Put list items in this order (derived ones keep their place): shown at once, saved.
+async function reorderTodos(v, order) {
+  const items = v.todos?.items || [];
+  order.forEach((id, index) => { const item = items.find((candidate) => candidate.id === id); if (item) item.position = index + 1; });
+  scheduleTaskPageRender();
+  paintTodoOverlay();
+  try {
+    await api(`/api/tasks/${encodeURIComponent(v.taskId)}/todos`, { method: 'PUT', body: JSON.stringify({ order }) });
+  } catch (e) { toast(e.message, true); }
+  await refreshTask('todos');
+}
+
+function wireTodos() {
+  const card = document.getElementById('task-todos');
+  const plus = document.getElementById('todo-plus');
+  paintTodoOverlay();
+  if (!card && !plus) return;
+  // Kept across repaints while its state is unchanged (data-live-key): wired
+  // once, so its handlers read the page's current view, not this render's.
+  const view = () => S.view;
+  if (card?.todoWired) return;
+  if (card) card.todoWired = true;
+  const startAdding = () => {
+    S.todoDraft = { taskId: view().taskId, owner: S.todoDraft?.owner || 'agent', text: '' };
+    S.todoFocus = 'new';
+    scheduleTaskPageRender();
+  };
+  plus?.addEventListener('click', startAdding);
+  if (!card) return;
+  card.addEventListener('change', (event) => {
+    const id = event.target.dataset?.todoTick;
+    if (!id) return;
+    const done = event.target.checked;
+    todoPatchLocal(view(), id, { done });
+    todoRequest(view(), 'PATCH', id, { done });
+  });
+  card.addEventListener('click', async (event) => {
+    const target = event.target.closest('button');
+    if (!target) return;
+    if (target.id === 'todo-owner') {
+      S.todoDraft = { ...S.todoDraft, owner: S.todoDraft?.owner === 'you' ? 'agent' : 'you', text: document.getElementById('todo-new')?.value || '' };
+      S.todoFocus = 'new';
+      scheduleTaskPageRender();
+    } else if (target.id === 'todo-done-toggle') {
+      S.todoDoneOpen = S.todoDoneOpen === view().taskId ? null : view().taskId;
+      scheduleTaskPageRender();
+    } else if (target.id === 'todo-prs-toggle') {
+      S.todoPrsOpen = S.todoPrsOpen === view().taskId ? null : view().taskId;
+      scheduleTaskPageRender();
+    } else if (target.dataset.todoOpen) {
+      openTodoOverlay(view(), target.dataset.todoOpen);
+    } else if (target.id === 'todo-expand') {
+      openTodoOverlay(view());
+    } else if (target.id === 'todo-confirm') {
+      await confirmFromTodos(view(), target, todoConfirmTargets(view()).filter((t) => t.mine));
+    } else if (target.dataset.todoConfirmOne) {
+      await confirmFromTodos(view(), target, todoConfirmTargets(view()).filter((t) => t.mine && t.id === target.dataset.todoConfirmOne));
+    }
+  });
+  card.addEventListener('keydown', async (event) => {
+    const input = event.target.closest?.('.todo-input');
+    if (!input) return;
+    if (event.key === 'Escape') {
+      event.preventDefault(); event.stopPropagation();
+      S.todoDraft = null;
+      scheduleTaskPageRender();
+      return;
+    }
+    if (event.key !== 'Enter' || event.isComposing) return;
+    event.preventDefault();
+    const title = input.value.trim();
+    if (input.id !== 'todo-new' || !title) return;
+    const owner = S.todoDraft?.owner || 'agent';
+    // The row stays open for the next one; the new item shows as it is saved.
+    S.todoDraft = { taskId: view().taskId, owner, text: '' };
+    S.todoFocus = 'new';
+    input.value = '';
+    (view().todos ||= { items: [], reviewsForYou: [] }).items.push({ id: `pending-${Date.now()}`, title, owner, done: false, mine: true, createdAt: Date.now() });
+    scheduleTaskPageRender();
+    await todoRequest(view(), 'POST', null, { title, owner });
+  });
+  card.addEventListener('input', (event) => {
+    if (event.target.id === 'todo-new' && S.todoDraft) S.todoDraft.text = event.target.value;
+  });
+  card.addEventListener('focusout', (event) => {
+    // Leaving an empty new-item row (not for its owner chip) closes it.
+    if (event.target.id === 'todo-new' && !event.target.value.trim() && event.relatedTarget?.id !== 'todo-owner') {
+      setTimeout(() => { if (S.todoDraft && !S.todoDraft.text && document.activeElement?.id !== 'todo-new') { S.todoDraft = null; scheduleTaskPageRender(); } }, 0);
+    }
+  });
+}
+
+// Put the caret back in the row being typed in after a repaint built it anew.
+function restoreTodoFocus() {
+  const focus = S.todoFocus;
+  if (!focus) return;
+  S.todoFocus = null;
+  const input = document.getElementById('todo-new');
+  if (!input || document.activeElement === input) return;
+  input.focus();
+  input.setSelectionRange(input.value.length, input.value.length);
+}
+
+// The card's Confirm runs exactly what the Review offers: the footer's Confirm
+// for the task's own proposal, each pull request's own Approve for those of
+// several branches — never a second path.
+async function confirmFromTodos(v, button, targets) {
+  for (const target of targets.filter((t) => t.kind === 'branch')) await approvePullRequest(target.id);
+  const own = targets.find((t) => t.kind === 'own');
+  if (own) await runTaskAction(v, 'confirm', button);
+}
+
+// ── to-do overlay ──
+// The whole list, as a dialog (a full-screen sheet on a phone and in the
+// phone apps): each item's markdown, forms answered in place, ticking, adding,
+// editing title and body (Write/Preview), deleting one's own, dragging to
+// reorder, done items shown or hidden. ↑/↓ move, Enter opens, Space ticks,
+// Alt+↑/↓ moves an item, Esc closes. `S.todoOverlay`: { taskId, expanded
+// (Set of ids), focus (id), showDone, edit: {id, title, body, preview}, add }.
+
+function openTodoOverlay(v, itemId) {
+  const state = S.todoOverlay?.taskId === v.taskId ? S.todoOverlay
+    : { taskId: v.taskId, expanded: new Set(), showDone: false, returnFocus: document.activeElement };
+  if (!S.todoOverlay) state.returnFocus = document.activeElement;
+  if (itemId) {
+    state.expanded.add(itemId);
+    state.focus = itemId;
+    const item = (v.todos?.items || []).find((candidate) => candidate.id === itemId);
+    if (item && todoClosed(item)) state.showDone = true;
+  }
+  state.scrollTo = itemId || null;
+  state.path = location.pathname;
+  S.todoOverlay = state;
+  paintTodoOverlay();
+}
+
+function closeTodoOverlay() {
+  const state = S.todoOverlay;
+  S.todoOverlay = null;
+  document.getElementById('todo-overlay')?.remove();
+  const back = state?.returnFocus;
+  if (back?.isConnected) back.focus?.();
+  else document.querySelector(`#task-todos [data-todo-open="${CSS.escape(state?.focus || '')}"]`)?.focus?.();
+}
+
+// A markdown body, through the console's renderer and its sanitising.
+function todoMarkdownHtml(body) {
+  return `<div class="todo-md md">${renderMarkdown(String(body || ''))}</div>`;
+}
+
+// Title and body fields, with Write/Preview for the body (`which`: 'edit' or 'add').
+function todoEditorHtml(which, draft) {
+  const preview = !!draft.preview;
+  return `<div class="todo-editor" data-todo-editor="${which}">
+    <input class="todo-input todo-title-input" data-todo-field="title" value="${esc(draft.title || '')}" maxlength="${TODO_TITLE_MAX}" placeholder="Title" aria-label="Title">
+    <div class="todo-editor-tabs segmented" role="group" aria-label="Details">
+      <button type="button" aria-pressed="${!preview}" data-todo-preview="0">Write</button>
+      <button type="button" aria-pressed="${preview}" data-todo-preview="1">Preview</button>
+    </div>
+    ${preview ? `<div class="todo-preview">${draft.body?.trim() ? todoMarkdownHtml(draft.body) : '<span class="setting-muted">Nothing to preview</span>'}</div>`
+      : `<textarea class="todo-body-input" data-todo-field="body" rows="5" placeholder="Details (markdown)" aria-label="Details (markdown)">${esc(draft.body || '')}</textarea>`}
+    <div class="todo-editor-actions">
+      ${which === 'add' ? `<button type="button" class="todo-owner" data-todo-add-owner data-owner="${draft.owner}" title="Who does it">${draft.owner === 'you' ? 'You' : 'Agent'}</button>` : ''}
+      <span class="q-spacer"></span>
+      <button type="button" class="btn sm" data-todo-cancel>Cancel</button>
+      <button type="button" class="btn sm primary" data-todo-save data-submit>${which === 'add' ? 'Add' : 'Save'}</button>
+    </div>
+  </div>`;
+}
+
+// One item of the overlay; its key changes only with what it shows.
+function todoOverlayItemHtml(v, item, state) {
+  const expanded = state.expanded.has(item.id);
+  const editing = state.edit?.id === item.id;
+  const derived = todoIsDerived(item);
+  const muted = derived && item.mayDecide === false;
+  const draggable = !derived && !todoClosed(item);
+  const by = todoByline(item);
+  const dismiss = derived && item.dismiss && item.dismissRoute && !todoClosed(item) && item.mayDecide !== false
+    ? `<button type="button" class="todo-delete" data-todo-dismiss="${esc(item.id)}" title="${esc(todoDismissTip(item.dismiss))}" aria-label="${esc(item.dismiss === 'not-now' ? 'Not now' : 'Ignore')}">✕</button>` : '';
+  let detail = '';
+  if (expanded && editing) detail = todoEditorHtml('edit', state.edit);
+  else if (expanded) {
+    const form = derived && item.form && !todoClosed(item) && item.mayDecide !== false
+      ? withMessageForms(renderMarkdown(`\`\`\`form\n${item.form}\n\`\`\``), { key: `todo:${item.id}`, live: true }, v) : '';
+    const act = derived && !todoClosed(item) && item.mayDecide !== false && !form
+      ? (item.kind === 'question' || item.kind === 'attention'
+        ? '<button type="button" class="btn sm" data-todo-reply>Reply</button>'
+        : item.path ? `<a class="btn sm" data-spa href="${esc(item.path)}" data-todo-go>Open</a>` : '') : '';
+    const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>` : '';
+    const own = item.mine && !derived
+      ? `<button type="button" class="btn sm ghost" data-todo-edit="${esc(item.id)}">Edit</button><button type="button" class="btn sm ghost danger" data-todo-delete="${esc(item.id)}">Delete</button>` : '';
+    const meta = by ? `<span class="todo-meta">${esc(by)}</span>` : '';
+    detail = `<div class="todo-detail">
+      ${item.body ? todoMarkdownHtml(item.body) : ''}
+      ${form ? `<div class="todo-form" data-form-author="${esc(item.formAuthor || '')}">${form}</div>` : ''}
+      <div class="todo-detail-foot">${act}${waiting}${meta}<span class="q-spacer"></span>${own}</div>
+    </div>`;
+  }
+  const key = JSON.stringify([item.id, item.title, item.body, item.done, item.dismissed?.at, item.mayDecide, item.waitingOn, item.form, item.mine,
+    item.doneByLabel, expanded, editing && `editing:${!!state.edit.preview}`, item.position]);
+  return `<li class="todo-ov-item${todoClosed(item) ? ' done' : ''}${muted ? ' muted' : ''}${expanded ? ' open' : ''}" data-todo-id="${esc(item.id)}" data-owner="${esc(item.owner)}"
+      data-key="${esc(key)}" tabindex="-1" role="treeitem" aria-expanded="${expanded}"${draggable ? ' data-draggable' : ''}>
+    <div class="todo-ov-row">
+      ${draggable ? '<span class="todo-grip" title="Drag to reorder (Alt+↑/↓)" aria-hidden="true">⋮⋮</span>' : '<span class="todo-grip-gap"></span>'}
+      ${todoMarkHtml(item, 'overlay')}
+      <button type="button" class="todo-ov-title" data-todo-toggle="${esc(item.id)}" tabindex="-1"${muted && item.waitingOn ? ` title="${esc(`Waiting on ${item.waitingOn}`)}"` : ''}>${esc(item.title)}</button>
+      ${item.dismissed ? '<span class="todo-tag">Not now</span>' : ''}
+      ${dismiss}
+      <span class="todo-chevron" aria-hidden="true">${expanded ? '▾' : '▸'}</span>
+    </div>
+    ${detail}
+  </li>`;
+}
+
+// The overlay's rows: group headings, then items, then the add row — one flat
+// list, so a repaint can keep every row whose key is unchanged (an open editor,
+// a half-filled form, the caret) and replace only what changed.
+function todoOverlayRows(v, state) {
+  const { items } = todoView(v);
+  const shown = state.showDone ? items : items.filter((item) => !todoClosed(item));
+  const rows = [];
+  for (const [owner, label] of [['you', 'You'], ['agent', 'Agent']]) {
+    const mine = shown.filter((item) => item.owner === owner);
+    if (!mine.length) continue;
+    rows.push(`<li class="todo-ov-gh" data-key="gh:${owner}" role="presentation">${label}</li>`);
+    rows.push(...mine.map((item) => todoOverlayItemHtml(v, item, state)));
+  }
+  if (!rows.length && !state.add) rows.push('<li class="todo-ov-empty setting-muted" data-key="empty" role="presentation">Nothing open</li>');
+  if (state.add) rows.push(`<li class="todo-ov-add" data-key="${esc(`add:${state.add.owner}:${!!state.add.preview}`)}" role="presentation">${todoEditorHtml('add', state.add)}</li>`);
+  return rows.join('');
+}
+
+// Draw (or redraw) the overlay from S.view, keeping rows that did not change.
+function paintTodoOverlay() {
+  const state = S.todoOverlay;
+  const v = S.view;
+  const existing = document.getElementById('todo-overlay');
+  if (!state || !v || v.taskId !== state.taskId) { if (existing) { S.todoOverlay = null; existing.remove(); } return; }
+  const done = todoView(v).items.filter(todoClosed).length;
+  const sheet = nativeApp() || !!window.matchMedia?.('(max-width: 640px)').matches;
+  let host = existing;
+  if (!host) {
+    host = document.createElement('div');
+    host.id = 'todo-overlay';
+    host.className = 'todo-scrim';
+    host.innerHTML = `<div class="todo-dialog" role="dialog" aria-modal="true" aria-labelledby="todo-ov-title">
+      <div class="todo-ov-head"><span id="todo-ov-title">To-do</span><span class="q-spacer"></span>
+        <button type="button" class="btn sm ghost" id="todo-ov-done" aria-pressed="false"></button>
+        <button type="button" class="icon-btn" id="todo-ov-add" title="Add a to-do" aria-label="Add a to-do">${ICON.plus}</button>
+        <button type="button" class="icon-btn" id="todo-ov-close" title="Close (Esc)" aria-label="Close">✕</button></div>
+      <ul class="todo-ov-list" id="todo-ov-list" role="tree" aria-labelledby="todo-ov-title"></ul>
+    </div>`;
+    (document.getElementById('modal-root') || document.body).appendChild(host);
+    wireTodoOverlay(host);
+  }
+  host.classList.toggle('sheet', sheet);
+  const doneBtn = host.querySelector('#todo-ov-done');
+  doneBtn.hidden = !done;
+  doneBtn.textContent = state.showDone ? `Hide ${done} done` : `Show ${done} done`;
+  doneBtn.setAttribute('aria-pressed', String(!!state.showDone));
+  const list = host.querySelector('#todo-ov-list');
+  const scroll = list.scrollTop;
+  const template = document.createElement('template');
+  template.innerHTML = todoOverlayRows(v, state);
+  const old = new Map([...list.children].map((row) => [row.dataset.key, row]));
+  const next = [...template.content.children].map((row) => old.get(row.dataset.key) || row);
+  const active = document.activeElement;
+  next.forEach((row, index) => { if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null); });
+  while (list.children.length > next.length) list.lastElementChild.remove();
+  list.scrollTop = scroll;
+  // One row is reached by Tab (roving): the focused one, else the first.
+  const rowEls = [...list.querySelectorAll('.todo-ov-item')];
+  const current = rowEls.find((row) => row.dataset.todoId === state.focus) || rowEls[0];
+  rowEls.forEach((row) => { row.tabIndex = row === current ? 0 : -1; });
+  if (active && active.isConnected && host.contains(active) && document.activeElement !== active) active.focus();
+  wireMessageForms(list, v);
+  typesetMath(list);
+  if (state.scrollTo) {
+    const row = list.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(state.scrollTo)}"]`);
+    state.scrollTo = null;
+    if (row) { row.scrollIntoView({ block: 'nearest' }); row.focus({ preventScroll: true }); }
+  } else if (!host.contains(document.activeElement)) {
+    const row = state.focus && list.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(state.focus)}"]`);
+    (row || host.querySelector('#todo-ov-close')).focus({ preventScroll: true });
+  }
+  if (state.focusField) {
+    const field = list.querySelector(`[data-todo-editor="${state.focusField}"] [data-todo-field="${state.focusFieldName || 'title'}"]`);
+    state.focusField = null;
+    if (field) { field.focus(); field.setSelectionRange?.(field.value.length, field.value.length); }
+  }
+}
+
+// Which item a row of the overlay is.
+function todoOverlayItem(id) { return (S.view?.todos?.items || []).find((item) => item.id === id); }
+
+function wireTodoOverlay(host) {
+  const list = host.querySelector('#todo-ov-list');
+  const state = () => S.todoOverlay;
+  const v = () => S.view;
+  const rows = () => [...list.querySelectorAll('.todo-ov-item')];
+  const repaint = () => paintTodoOverlay();
+  const focusRow = (row) => { if (!row) return; state().focus = row.dataset.todoId; row.focus(); row.scrollIntoView({ block: 'nearest' }); };
+  const toggle = (id) => {
+    const expanded = state().expanded;
+    if (expanded.has(id)) expanded.delete(id); else expanded.add(id);
+    state().focus = id;
+    repaint();
+  };
+  const tick = (id) => {
+    const item = todoOverlayItem(id);
+    if (!item || todoIsDerived(item)) return;
+    // With done items hidden, a ticked one goes: the next one takes the focus.
+    if (!item.done && !state().showDone) {
+      const all = rows();
+      const at = all.findIndex((row) => row.dataset.todoId === id);
+      const next = all[at + 1] || all[at - 1];
+      if (next && state().focus === id) state().focus = next.dataset.todoId;
+    }
+    const done = !item.done;
+    todoPatchLocal(v(), id, { done });
+    todoRequest(v(), 'PATCH', id, { done });
+  };
+  const listOrder = () => sortedTodos((v().todos?.items || []).filter((item) => !todoIsDerived(item))).map((item) => item.id);
+  // Move one list item next to another of its group (by drag or Alt+↑/↓).
+  const moveItem = (id, beforeId, after) => {
+    const moving = todoOverlayItem(id);
+    const target = todoOverlayItem(beforeId);
+    if (!moving || !target || moving === target || todoIsDerived(target) || target.owner !== moving.owner) return;
+    const order = listOrder().filter((candidate) => candidate !== id);
+    order.splice(order.indexOf(beforeId) + (after ? 1 : 0), 0, id);
+    state().focus = id;
+    reorderTodos(v(), order);
+  };
+  const saveEditor = async (which) => {
+    const st = state();
+    const draft = which === 'add' ? st.add : st.edit;
+    if (!draft) return;
+    const title = String(draft.title || '').replace(/\s+/g, ' ').trim();
+    if (!title) { st.focusField = which; repaint(); return; }
+    const body = String(draft.body || '');
+    if (which === 'add') {
+      st.add = null;
+      const owner = draft.owner || 'agent';
+      (v().todos ||= { items: [], reviewsForYou: [] }).items.push({ id: `pending-${Date.now()}`, title, ...(body.trim() ? { body } : {}), owner,
+        done: false, mine: true, createdBy: 'me', createdAt: Date.now() });
+      repaint();
+      scheduleTaskPageRender();
+      await todoRequest(v(), 'POST', null, { title, owner, ...(body.trim() ? { body } : {}) });
+    } else {
+      st.edit = null;
+      const item = todoOverlayItem(draft.id);
+      const change = { ...(item?.title !== title ? { title } : {}), ...((item?.body || '') !== body.trim() ? { body: body.trim() || null } : {}) };
+      todoPatchLocal(v(), draft.id, { title, body: body.trim() || undefined });
+      if (Object.keys(change).length) await todoRequest(v(), 'PATCH', draft.id, change);
+    }
+  };
+  const cancelEditor = (which) => {
+    if (which === 'add') state().add = null; else state().edit = null;
+    repaint();
+    const row = state().focus && list.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(state().focus)}"]`);
+    (row || host.querySelector('#todo-ov-close')).focus();
+  };
+
+  host.addEventListener('click', async (event) => {
+    if (event.target === host) { closeTodoOverlay(); return; }
+    // A link to another page of the console (in a body) leaves the overlay behind.
+    const link = event.target.closest('a[data-spa]:not([data-todo-go]), a[data-app-link]');
+    if (link && link.target !== '_blank' && !isNewTabClick(event)) { setTimeout(closeTodoOverlay); return; }
+    const button = event.target.closest('button, a[data-todo-go]');
+    if (!button) {
+      const row = event.target.closest('.todo-ov-item');
+      if (row && !event.target.closest('.todo-detail, input, textarea, form')) toggle(row.dataset.todoId);
+      return;
+    }
+    const st = state();
+    if (button.id === 'todo-ov-close') closeTodoOverlay();
+    else if (button.id === 'todo-ov-done') { st.showDone = !st.showDone; repaint(); }
+    else if (button.id === 'todo-ov-add') { st.add = st.add || { owner: 'agent', title: '', body: '' }; st.focusField = 'add'; repaint(); list.querySelector('.todo-ov-add')?.scrollIntoView({ block: 'nearest' }); }
+    else if (button.dataset.todoToggle) toggle(button.dataset.todoToggle);
+    else if (button.dataset.todoDismiss) await dismissTodo(v(), todoOverlayItem(button.dataset.todoDismiss));
+    else if (button.dataset.todoEdit) {
+      const item = todoOverlayItem(button.dataset.todoEdit);
+      st.edit = { id: item.id, title: item.title, body: item.body || '' };
+      st.focusField = 'edit';
+      repaint();
+    } else if (button.dataset.todoDelete) {
+      const id = button.dataset.todoDelete;
+      v().todos.items = v().todos.items.filter((item) => item.id !== id);
+      repaint();
+      scheduleTaskPageRender();
+      await todoRequest(v(), 'DELETE', id);
+    } else if (button.dataset.todoPreview !== undefined) {
+      const which = button.closest('[data-todo-editor]').dataset.todoEditor;
+      const draft = which === 'add' ? st.add : st.edit;
+      if (draft) { draft.preview = button.dataset.todoPreview === '1'; repaint(); }
+    } else if (button.hasAttribute('data-todo-add-owner')) {
+      st.add.owner = st.add.owner === 'you' ? 'agent' : 'you';
+      repaint();
+    } else if (button.hasAttribute('data-todo-save')) await saveEditor(button.closest('[data-todo-editor]').dataset.todoEditor);
+    else if (button.hasAttribute('data-todo-cancel')) cancelEditor(button.closest('[data-todo-editor]').dataset.todoEditor);
+    else if (button.hasAttribute('data-todo-reply')) {
+      closeTodoOverlay();
+      const input = document.querySelector('.followup-box[data-role="do"] .followup-input') || document.querySelector('.followup-input');
+      input?.focus();
+    } else if (button.hasAttribute('data-todo-go')) {
+      // The task's own page: the request's card is in the conversation.
+      closeTodoOverlay();
+      setTimeout(() => document.getElementById('task-approval-requests')?.scrollIntoView({ block: 'center' }), 50);
+    }
+  });
+  host.addEventListener('change', (event) => {
+    const id = event.target.dataset?.todoTick;
+    if (id) tick(id);
+  });
+  host.addEventListener('input', (event) => {
+    const field = event.target.dataset?.todoField;
+    if (!field) return;
+    const which = event.target.closest('[data-todo-editor]').dataset.todoEditor;
+    const draft = which === 'add' ? state().add : state().edit;
+    if (draft) draft[field] = event.target.value;
+  });
+  // Drag a list item by its grip; it drops before or after another of its group.
+  let dragging = null;
+  list.addEventListener('pointerdown', (event) => {
+    const grip = event.target.closest('.todo-grip');
+    const row = grip?.closest('.todo-ov-item[data-draggable]');
+    if (row) row.draggable = true;
+  });
+  list.addEventListener('dragstart', (event) => {
+    const row = event.target.closest?.('.todo-ov-item[data-draggable]');
+    if (!row) return;
+    dragging = row.dataset.todoId;
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData('text/plain', dragging);
+    row.classList.add('dragging');
+  });
+  list.addEventListener('dragover', (event) => {
+    const row = event.target.closest?.('.todo-ov-item[data-draggable]');
+    if (!dragging || !row || row.dataset.owner !== todoOverlayItem(dragging)?.owner) return;
+    event.preventDefault();
+    const after = event.clientY > row.getBoundingClientRect().top + row.getBoundingClientRect().height / 2;
+    list.querySelectorAll('.drop-before, .drop-after').forEach((el) => el.classList.remove('drop-before', 'drop-after'));
+    row.classList.add(after ? 'drop-after' : 'drop-before');
+  });
+  list.addEventListener('drop', (event) => {
+    const row = event.target.closest?.('.todo-ov-item[data-draggable]');
+    if (!dragging || !row) return;
+    event.preventDefault();
+    const after = row.classList.contains('drop-after');
+    moveItem(dragging, row.dataset.todoId, after);
+  });
+  list.addEventListener('dragend', () => {
+    list.querySelectorAll('.dragging, .drop-before, .drop-after').forEach((el) => el.classList.remove('dragging', 'drop-before', 'drop-after'));
+    list.querySelectorAll('[draggable="true"]').forEach((el) => { el.draggable = false; });
+    dragging = null;
+  });
+  // Keys stay in the dialog: the page's shortcuts never see them.
+  host.addEventListener('keydown', async (event) => {
+    event.stopPropagation();
+    const typing = event.target.matches?.('input:not([type=checkbox]):not([type=radio]), textarea, select, [contenteditable]');
+    const editor = event.target.closest?.('[data-todo-editor]');
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      if (editor) cancelEditor(editor.dataset.todoEditor);
+      else closeTodoOverlay();
+      return;
+    }
+    if (event.key === 'Tab') {
+      // Focus stays in the dialog.
+      const focusable = [...host.querySelectorAll('button:not([disabled]):not([tabindex="-1"]), [href], input:not([tabindex="-1"]), textarea, select, .todo-ov-item[tabindex="0"]')]
+        .filter((el) => el.offsetParent !== null || el === document.activeElement);
+      const first = focusable[0];
+      const last = focusable.at(-1);
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
+      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+      return;
+    }
+    if (editor && event.key === 'Enter' && (event.metaKey || event.ctrlKey || (event.target.dataset.todoField === 'title' && !event.isComposing))) {
+      event.preventDefault();
+      await saveEditor(editor.dataset.todoEditor);
+      return;
+    }
+    if (typing || event.target.closest?.('form')) return;
+    const row = event.target.closest?.('.todo-ov-item');
+    const all = rows();
+    const at = row ? all.indexOf(row) : -1;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const down = event.key === 'ArrowDown';
+      if (event.altKey && row?.hasAttribute('data-draggable')) {
+        const group = all.filter((candidate) => candidate.dataset.owner === row.dataset.owner && candidate.hasAttribute('data-draggable'));
+        const neighbour = group[group.indexOf(row) + (down ? 1 : -1)];
+        if (neighbour) moveItem(row.dataset.todoId, neighbour.dataset.todoId, down);
+        return;
+      }
+      focusRow(all[at < 0 ? 0 : Math.max(0, Math.min(all.length - 1, at + (down ? 1 : -1)))]);
+    } else if (event.key === 'Home' || event.key === 'End') {
+      event.preventDefault();
+      focusRow(event.key === 'Home' ? all[0] : all.at(-1));
+    } else if (row && event.target === row && event.key === 'Enter') {
+      event.preventDefault();
+      toggle(row.dataset.todoId);
+    } else if (row && event.target === row && event.key === ' ') {
+      event.preventDefault();
+      const item = todoOverlayItem(row.dataset.todoId);
+      if (item && !todoIsDerived(item)) tick(item.id);
+      else toggle(row.dataset.todoId);
+    }
+  });
+  list.addEventListener('focusin', (event) => {
+    const row = event.target.closest?.('.todo-ov-item');
+    if (!row || !state()) return;
+    state().focus = row.dataset.todoId;
+    list.querySelectorAll('.todo-ov-item').forEach((el) => { el.tabIndex = el === row ? 0 : -1; });
+  });
+}
+
+// A waiting card's ✕: the derived "You" item the card shows, when it can be put off.
+// (Self-contained: the conversation's tests extract it alone.)
+function waitDismissHtml(v, match) {
+  const item = (v?.todos?.items || []).find((candidate) => candidate.kind && match(candidate) && candidate.dismiss && candidate.dismissRoute
+    && !candidate.done && !candidate.dismissed && candidate.mayDecide !== false);
+  if (!item) return '';
+  const notNow = item.dismiss === 'not-now';
+  return `<button type="button" class="btn sm ghost wait-dismiss" data-wait-dismiss="${esc(item.id)}" title="${esc(todoDismissTip(item.dismiss))}" aria-label="${notNow ? 'Not now' : 'Ignore'}">✕</button>`;
+}
+function todoDismissTip(kind) {
+  return kind === 'not-now' ? 'Not now: hide it without answering. It comes back if the agent asks again.'
+    : 'Ignore: stop notifying anyone. It stays answerable.';
+}
+function wireWaitDismiss(root, v) {
+  root?.querySelectorAll('[data-wait-dismiss]:not([data-wired])').forEach((button) => {
+    button.dataset.wired = '1';
+    button.addEventListener('click', () => {
+      const item = (S.view?.todos?.items || []).find((candidate) => candidate.id === button.dataset.waitDismiss);
+      if (!item) return;
+      button.disabled = true;
+      dismissTodo(S.view || v, item);
+    });
+  });
 }
 
 // The fields the Parameters tab shows: the workflow's task fields plus one
@@ -17352,6 +19888,8 @@ function taskActionLabel(v, action) {
   // Waiting for the person to open the upstream pull request: Confirm checks now.
   if (action.name === 'confirm' && v?.stage === 'merge' && v.waitingFor?.kind === 'human' && v.waitingFor.reason === 'merge')
     return 'I opened it';
+  if (action.name === 'confirm' && v?.stage === 'merge' && v.waitingFor?.kind === 'human' && v.waitingFor.reason === 'ci')
+    return 'Retry CI';
   if (action.name === 'confirm' && v?.stage === 'merge' && v.waitingFor?.kind === 'human')
     return 'Authorize GitHub merge';
   return action.label || action.name;
@@ -17361,11 +19899,15 @@ function taskActionLabel(v, action) {
 function taskActionTip(v, action) {
   const target = v?.targetBranch || 'main';
   if (action.name === 'confirm' && v?.stage === 'review') return `Approve this work. tavya then adds it to ${target}.`;
+  if (action.name === 'confirm' && v?.stage === 'merge' && v.waitingFor?.reason === 'ci') return 'Run the failed CI jobs again.';
+  if (action.name === 'repairCi') return 'Ask the agent to find the cause and fix it.';
   if (action.name === 'confirm' && v?.stage === 'merge' && v.waitingFor?.reason !== 'merge') return 'Let tavya merge this on GitHub as you.';
   if (action.name === 'openPr') return 'Send the agent’s work so far to Review now.';
   if (action.name === 'cancel') return 'Stop this task. Nothing more is added to the project.';
   if (action.name === 'finish') return 'Stop this task. Approved pull requests may still land.';
   if (action.name === 'retry' && v?.waitingFor?.kind === 'account') return 'Check now whether an AI login can be used again.';
+  // Do waits with Retry only after a turn that ended without a reply.
+  if (action.name === 'retry' && v?.stage === 'do' && v.waitingFor?.kind === 'human' && !v.error) return 'Ask the agent to reply again.';
   // Why it failed, on the button itself: the error is at the end of the conversation.
   if (action.name === 'retry' && v?.error) return plainTaskError(v.error).summary.replace(/(?<=[.!?])\s+(?:Press )?Retry\b[^.]*\.$/, '') || 'Try the last step again.';
   if (action.name === 'retry') return 'Try the last step again.';
@@ -17420,7 +19962,7 @@ function taskActions(v) {
   if (!acts.length && !refreshing && !accepted && !biggerDiskButton(v)) html = ''; // nothing to act on: the bar folds away
   return html;
 }
-const ACCEPTED_ACTION_LABELS = { confirm: 'Confirming…', openPr: 'Opening PR…', retry: 'Retrying…' };
+const ACCEPTED_ACTION_LABELS = { confirm: 'Confirming…', openPr: 'Opening PR…', retry: 'Retrying…', repairCi: 'Sending…' };
 
 /**
  * One phrasing for "that action went through", used by the task footer, the command
@@ -17438,6 +19980,8 @@ function actionToast(signal, label) {
   const text = String(label || signal).trim();
   if (signal === 'openPr' && text.toLowerCase() === 'return to review & confirm') return 'Returning to Review';
   if (signal === 'confirm' && text.toLowerCase() === 'confirm pr') return 'Confirmed';
+  if (signal === 'confirm' && text.toLowerCase() === 'retry ci') return 'Rerunning CI';
+  if (signal === 'repairCi') return 'Sent to the agent';
   return text.toLowerCase() === standard[signal] ? done[signal] : `${text} — done`;
 }
 
@@ -17518,34 +20062,38 @@ function wireActions(v) {
     }
   });
   $('#tp-foot').querySelectorAll('[data-act]').forEach((btn) =>
-    btn.addEventListener('click', async () => {
-      const act = btn.dataset.act;
-      if (btn.disabled || !confirmTaskAction(act, v)) return;
-      const feedback = beginActionFeedback(btn);
-      let succeeded = false;
-      const cancelling = act === 'cancel';
-      const label = btn.innerHTML;
-      btn.disabled = true;
-      btn.textContent = cancelling ? 'Cancelling…' : 'Sending…';
-      try {
-        if (!(await confirmMergeRights(act, v))) return;
-        const choice = await otherAttemptsConfirmation(act, v.taskId);
-        if (choice === null) return;
-        if (act === 'confirm' || act === 'openPr') await waitResourceChoices(v.taskId);
-        await api(`/api/tasks/${v.taskId}/signal`, { method: 'POST', body: JSON.stringify({ signal: act, ...choice }) });
-        succeeded = true;
-        reflectAcceptedTaskAction(v.taskId, act);
-        toast(actionToast(act, btn.dataset.label));
-        setTimeout(refreshTask, 250);
-        setTimeout(refreshTasks, 400);
-      } catch (e) {
-        toast(e.message, true);
-      } finally {
-        if (!cancelling || !succeeded) { btn.disabled = false; btn.innerHTML = label; }
-        finishActionFeedback(feedback, succeeded);
-      }
-    }),
+    btn.addEventListener('click', () => runTaskAction(v, btn.dataset.act, btn)),
   );
+}
+
+// A task's declared action, as its footer button runs it — and every other
+// button that offers the same action (the to-do card's Confirm): the same
+// checks, dialogs, signal and feedback.
+async function runTaskAction(v, act, btn) {
+  if (btn.disabled || !confirmTaskAction(act, v)) return;
+  const feedback = beginActionFeedback(btn);
+  let succeeded = false;
+  const cancelling = act === 'cancel';
+  const label = btn.innerHTML;
+  btn.disabled = true;
+  btn.textContent = cancelling ? 'Cancelling…' : 'Sending…';
+  try {
+    if (!(await confirmMergeRights(act, v))) return;
+    const choice = await otherAttemptsConfirmation(act, v.taskId);
+    if (choice === null) return;
+    if (act === 'confirm' || act === 'openPr') await waitResourceChoices(v.taskId);
+    await api(`/api/tasks/${v.taskId}/signal`, { method: 'POST', body: JSON.stringify({ signal: act, ...choice }) });
+    succeeded = true;
+    reflectAcceptedTaskAction(v.taskId, act);
+    toast(actionToast(act, btn.dataset.label));
+    setTimeout(refreshTask, 250);
+    setTimeout(refreshTasks, 400);
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    if (!cancelling || !succeeded) { btn.disabled = false; btn.innerHTML = label; }
+    finishActionFeedback(feedback, succeeded);
+  }
 }
 
 function wireFollowupSizing(ta, key) {
@@ -17774,7 +20322,7 @@ function wireNewAgentForms(box, v, key) {
         if (ta) ta.value = ta.value.split(mention.token).join('');
       }
       S.followupMentions[key] = mentions.filter((m) => m.selector !== `agent:${agentKey}`);
-      if (ta) S.followupDrafts[key] = ta.value;
+      if (ta) setMessageDraft(key, ta.value);
       renderTaskPage();
     });
   });
@@ -17968,41 +20516,35 @@ function showSentReply(v, role, result, repaint = true) {
 }
 
 function wireFollowups(v) {
-  if (!S.followupImages) S.followupImages = {};
-  if (!S.followupFiles) S.followupFiles = {};
   $('#main').querySelectorAll('.unsend-pending').forEach((btn) => btn.addEventListener('click', () => unsendPending(v, btn)));
   $('#main').querySelectorAll('.followup-box').forEach((box) => {
     const role = box.dataset.role;
     const ta = box.querySelector('.followup-input');
     const btn = box.querySelector('.followup-send');
     if (!ta || !btn) return;
-    // Per-(task,role) stores for pasted images AND half-typed text, so a draft
-    // follow-up survives the page's frequent WS-driven re-renders and switching
-    // between check-in panes (which destroys the textarea's DOM).
+    // The draft — half-typed text and attachments — is kept per (task, role), so
+    // it survives the page's frequent re-renders, switching conversations and a reload.
     const key = `${v.taskId}/${role}`;
-    const images = (S.followupImages[key] ||= []);
-    const files = (S.followupFiles[key] ||= []);
+    const draft = messageDraft(key);
+    const { images, files } = draft;
     // The field outlives repaints (retainedComposer): what is wired on it is wired once.
-    const firstWiring = !ta.followupWired;
+    if (!ta.followupWired) ta.addEventListener('input', () => setMessageDraft(key, ta.value));
     ta.followupWired = true;
-    if (firstWiring) ta.addEventListener('input', () => { S.followupDrafts[key] = ta.value; });
-    const chips = box.querySelector('.followup-chips');
+    const projectId = taskRecord(v.taskId)?.projectId || S.projectId;
     // An upload outlives this render: paint whichever box is on the page when it lands.
     const roleSelector = window.CSS && CSS.escape ? CSS.escape(role) : role;
-    const paint = () => renderAttachmentChips(chips.isConnected ? chips
-      : $('#main').querySelector(`.followup-box[data-role="${roleSelector}"] .followup-chips`), images, files);
-    wirePromptAttachments(ta, () => images, () => files, paint);
-    wireAttachmentPicker(box.querySelector('.followup-files'), () => images, () => files, paint);
-    // Wiki references in follow-ups use the same picker and backend scanner as
-    // the task prompt.
-    wireWikiMention(ta, taskRecord(v.taskId)?.projectId || S.projectId);
+    const chips = box.querySelector('.composer-chips');
+    const { paint } = wireComposer(box, { images, files, project: () => projectId,
+      chips: () => (chips.isConnected ? chips : $('#main').querySelector(`.followup-box[data-role="${roleSelector}"] .composer-chips`)),
+      changed: () => { draft.projectId = projectId; saveMessageDraft(key); },
+      // Through the Send on the page now, which a repaint may have replaced.
+      send: () => ta.closest('.followup-box')?.querySelector('.followup-send')?.click() });
     const shared = sharedConversation(v) && role === 'do';
     if (shared) {
       wireAgentMention(ta, box, v, key);
       wireNewAgentForms(box, v, key);
     }
     wireFollowupSizing(ta, key);
-    paint();
     const send = async () => {
       // What is sent is what the box shows: the mic stops here, not into an emptied box.
       if (S.dictation?.key === `followup:${key}`) stopDictation();
@@ -18016,7 +20558,7 @@ function wireFollowups(v) {
       const waiting = uploading ? beginActionFeedback(btn) : null;
       let sent = false;
       try {
-        if (uploading) await attachmentsSettled(images);
+        const message = await composedMessage(text, images, files);
         if (!text && !images.length && !files.length) return;
         // A shared conversation addresses whoever was mentioned, in order;
         // new agents travel with the message that calls them.
@@ -18025,9 +20567,8 @@ function wireFollowups(v) {
         const newAgents = shared ? Object.fromEntries(Object.entries(followupNewAgents(key))
           .filter(([agentKey]) => mentions.some((m) => m.selector === `agent:${agentKey}`))) : {};
         const to = shared ? composeRecipients(text, mentions, defaultRecipientFor(v)) : undefined;
-        const result = await postReply(v, role, { text, ...(shared ? { to } : {}),
-          ...(Object.keys(newAgents).length ? { agents: newAgents } : {}),
-          ...(images.length ? { images: [...images] } : {}), ...(files.length ? { files: [...files] } : {}) });
+        const result = await postReply(v, role, { ...message, ...(shared ? { to } : {}),
+          ...(Object.keys(newAgents).length ? { agents: newAgents } : {}) });
         sent = true;
         if (shared) {
           countMentions(to);
@@ -18035,10 +20576,8 @@ function wireFollowups(v) {
           delete S.followupNewAgents[key];
         }
         if (result?.continuedIn) {
-          delete S.followupDrafts[key];
+          clearMessageDraft(key);
           delete S.followupHeights[key];
-          images.length = 0;
-          files.length = 0;
           followContinuation(v, result);
           return;
         }
@@ -18048,14 +20587,12 @@ function wireFollowups(v) {
           S.view.pendingMessages = [...(S.view.pendingMessages || []).filter((p) => p.message.id !== message.id),
             { message, role, mine: true }];
         } else showSentReply(v, role, result, false);
-        // Clear the persisted draft + image store FIRST, so neither the re-render
-        // below nor a background refresh can repopulate the box from them. The box
-        // content is sourced from S.followupDrafts on every render, so this — not
-        // touching the DOM — is what actually empties it.
-        delete S.followupDrafts[key];
+        // Clear the persisted draft (text and attachments) FIRST, so neither the
+        // re-render below nor a background refresh can repopulate the box from it.
+        // The box content is sourced from messageDraft() on every render, so this —
+        // not touching the DOM — is what actually empties it.
+        clearMessageDraft(key);
         delete S.followupHeights[key];
-        images.length = 0;
-        files.length = 0;
         // The captured `ta`/`chips` may be detached if a background WS refresh
         // swapped the page during the await above, in which case clearing `ta`
         // would leave the *live* box untouched. Clear the current DOM textarea by
@@ -18081,13 +20618,6 @@ function wireFollowups(v) {
       }
     };
     btn.addEventListener('click', send);
-    // ⌘/Ctrl-Enter sends, matching the rest of the console's compose affordances:
-    // through the Send on the page now, which a repaint may have replaced.
-    if (firstWiring) ta.addEventListener('keydown', (e) => {
-      if (!(e.metaKey || e.ctrlKey) || e.key !== 'Enter') return;
-      e.preventDefault();
-      ta.closest('.followup-box')?.querySelector('.followup-send')?.click();
-    });
   });
 }
 
@@ -18098,10 +20628,12 @@ async function unsendPending(v, btn) {
   try {
     const { message, role } = await api(`/api/tasks/${encodeURIComponent(v.taskId)}/messages/${encodeURIComponent(btn.dataset.pendingId)}`, { method: 'DELETE' });
     const key = `${v.taskId}/${role}`;
-    const typed = S.followupDrafts[key] || '';
-    S.followupDrafts[key] = typed ? `${message.text}\n\n${typed}` : message.text;
-    (S.followupImages[key] ||= []).unshift(...(message.images || []));
-    (S.followupFiles[key] ||= []).unshift(...(message.files || []));
+    const draft = messageDraft(key);
+    draft.text = draft.text ? `${message.text}\n\n${draft.text}` : message.text;
+    draft.images.unshift(...(message.images || []));
+    draft.files.unshift(...(message.files || []));
+    draft.projectId = taskRecord(v.taskId)?.projectId || S.projectId;
+    saveMessageDraft(key);
     if (S.view?.taskId === v.taskId) S.view.pendingMessages = (S.view.pendingMessages || []).filter((p) => p.message.id !== message.id);
     renderTaskPage();
     const sel = window.CSS && CSS.escape ? CSS.escape(role) : role;
@@ -18688,7 +21220,7 @@ async function refreshHostDiag() {
   if (S.hostDiagEpoch !== epoch) return;
   const el = $('#host-diag');
   if (el && S.tab === 'installation') el.innerHTML = hostDiagHtml(diag);
-  if (S.tab === 'installation') { clearTimeout(S.hostDiagTimer); S.hostDiagTimer = setTimeout(refreshHostDiag, 5000); }
+  if (S.tab === 'installation') { clearTimeout(S.hostDiagTimer); S.hostDiagTimer = setTimeout(() => automatic('host', refreshHostDiag), 5000); }
 }
 
 // ── processes (task manager) ─────────────────────────────────────────────────
@@ -18806,7 +21338,7 @@ async function refreshProcPanel(now = false) {
     el.innerHTML = procPanelHtml(sample);
     wireProcPanel(el);
   }
-  if (S.tab === 'installation') { clearTimeout(S.procTimer); S.procTimer = setTimeout(refreshProcPanel, now ? 1200 : 5000); }
+  if (S.tab === 'installation') { clearTimeout(S.procTimer); S.procTimer = setTimeout(() => automatic('processes', refreshProcPanel), now ? 1200 : 5000); }
 }
 
 // ── agent account status (Settings → Agents) ──────────────────────────────
@@ -19119,7 +21651,7 @@ function insightModelColors(models) {
 
 function insightTaskHref(ref) {
   const base = projectBase(ref.projectId);
-  return base ? `${base}/tasks/${ref.num ?? ref.taskId}` : null;
+  return base ? taskAddress(base, { id: ref.taskId, num: ref.num }) : null;
 }
 
 function insightTaskRow(ref, kind) {
@@ -19808,10 +22340,10 @@ function insightsIsEmpty(data) {
 // Task transitions arrive over the socket; coalesce a burst into one refresh.
 function scheduleInsightsRefresh() {
   if (S.insightsLiveTimer) return;
-  S.insightsLiveTimer = setTimeout(() => {
+  S.insightsLiveTimer = setTimeout(() => automatic('insights', () => {
     S.insightsLiveTimer = null;
     if (S.tab === 'insights' && !document.hidden) renderInsights({ refresh: true });
-  }, 2000);
+  }), 2000);
 }
 
 function wireInsights() {
@@ -19838,7 +22370,7 @@ function accountIncidentHtml(account) {
   ].filter(Boolean).map(esc).join(' · ');
   const sourceTask = incident.sourceTask;
   const source = sourceTask
-    ? `<a data-spa href="${esc(taskUrl(sourceTask.id))}" title="${esc(sourceTask.title || '')}">Task #${esc(sourceTask.num ?? sourceTask.id)} — ${esc(sourceTask.title || sourceTask.id)}</a>`
+    ? `<a data-spa href="${esc(taskUrl(sourceTask.id, sourceTask))}" title="${esc(sourceTask.title || '')}">Task #${esc(sourceTask.num ?? sourceTask.id)} — ${esc(sourceTask.title || sourceTask.id)}</a>`
     : incident.sourceTaskId ? `<span class="mono">${esc(incident.sourceTaskId)}</span>` : esc(incident.source || '');
   const at = incident.at ? new Date(incident.at) : null;
   return `<div class="acct-incident">
@@ -20204,38 +22736,77 @@ async function hydrateSettingsForms(scope, projectId, organizationId) {
 
 // ── Avatars (wiki features/avatars) ─────────────────────
 // What making or enabling an Avatar risks, in the same words everywhere.
+// Callable by lists people: an agent's task is judged as the person it acts
+// for (wiki features/avatars § Who calls an Avatār).
+const AVATAR_CALLERS_TIP = 'People; their agents’ tasks count as them.';
+// "Everyone" (`@everyone`): every task, a person behind it or not — on for an autonomous project's.
+const AVATAR_EVERYONE = '@everyone';
+const AVATAR_EVERYONE_TIP = 'Any task, also tavya’s own that act for no one — they read untrusted input like CI logs.';
 const AVATAR_DISCLAIMER = 'Forks of an Avatār act with its authorization — its level, projects, vault credentials and its creator’s GitHub account — without anyone approving it again. Anyone it is callable by can fork it, as a task’s agent, Responder or Reviewer, and a prompt injection in anything a fork reads can steer it. Give an Avatār only what you would trust all of them with.';
 
 // The roles a fork of an Avatār may play (`params.avatar.roles`; none listed: all).
 const AVATAR_ROLE_CHOICES = [['do', 'Agent'], ['responder', 'Responder'], ['confirm', 'Reviewer'], ['agent', 'Called in']];
 
+// The project's Avatār (src/domain/judge.ts): what it does, each a switch.
+const JUDGE_DUTY_CHOICES = [
+  ['approves', 'Approves requests', 'Requests for permissions, vault credentials and app accounts that it can grant go to it instead of to people.'],
+  ['answers', 'Answers questions', 'Agents’ questions in this project go to it, as the project’s Responder.'],
+  ['reviews', 'Reviews work', 'It reviews the project’s work before it lands, as the project’s Reviewer.'],
+];
+// What it can do, in plain words: its level, where, and its vault.
+function judgeCanText(authorization) {
+  if (!authorization?.level) return '';
+  const level = authorizationLevels().find((candidate) => candidate.id === authorization.level)?.name || authorization.level;
+  const where = authorization.scope === 'organization' || authorization.scope === 'global' ? 'this organization' : 'this project';
+  const vault = (authorization.capabilities || []).includes('use-credential:*') ? ', with every vault credential' : '';
+  return `Everything a ${level} can do in ${where}${vault}`;
+}
+function judgeSectionHtml(judge) {
+  return `<div class="tf-judge">
+      ${judge.can ? `<span class="tb-label">Can</span><span class="tf-judge-can">${esc(judge.can)}</span>` : ''}
+      <span class="tb-label">Does</span><span class="tf-judge-duties">${JUDGE_DUTY_CHOICES.map(([duty, label, tip]) =>
+        `<label><input type="checkbox" value="${duty}" ${judge.duties?.[duty] ? 'checked' : ''}> ${label}${policyTip(tip)}</label>`).join('')}</span>
+    </div>`;
+}
+function readJudgeSection(root) {
+  const box = root?.querySelector('.tf-judge-duties');
+  if (!box) return undefined;
+  return Object.fromEntries(JUDGE_DUTY_CHOICES.map(([duty]) => [duty, !!box.querySelector(`input[value="${duty}"]`)?.checked]));
+}
+
 // The task form's Avatar row, at its bottom like Repeatable: the setting
-// (`params.avatar`), who may call it, and whether its forks may be Avatars.
-function avatarSectionHtml(value) {
+// (`params.avatar`), who may call it, the roles its forks may play and whether
+// they may be Avatars; for the project's Avatār (`judge`), what it can and
+// does instead — its duties are its roles, so it has one set of switches.
+function avatarSectionHtml(value, judge) {
   const setting = value && typeof value === 'object' ? value : null;
-  const callers = (setting?.callableBy?.length ? setting.callableBy : ['@project']).join(', ');
+  const everyone = !!setting?.callableBy?.includes(AVATAR_EVERYONE);
+  const callers = (setting?.callableBy?.length && !everyone ? setting.callableBy : ['@project']).join(', ');
   return `<div class="form-row" data-row="__avatar">
     <div class="tf-avatar-line">
       <label class="tf-avatar-toggle"><input type="checkbox" class="toggle" id="tf-avatar" ${setting ? 'checked' : ''}> Avatār</label>
       <span class="risk-chip">! At your own risk</span>${policyTip(AVATAR_DISCLAIMER)}
     </div>
     <div class="tf-avatar-options" ${setting ? '' : 'hidden'}>
-      <span class="tb-label">Callable by</span>${audienceComboHtml('tf-avatar-callers', callers, 'Callable by')}
-      <span class="tb-label">Forked as</span><span class="tf-avatar-roles">${AVATAR_ROLE_CHOICES.map(([role, label]) =>
+      <span class="tb-label">Callable by ${policyTip(AVATAR_CALLERS_TIP)}</span><span class="tf-avatar-callers-box">
+        <label class="tf-avatar-everyone"><input type="checkbox" id="tf-avatar-everyone" ${everyone ? 'checked' : ''}> Everyone${policyTip(AVATAR_EVERYONE_TIP)}</label>
+        <span class="tf-avatar-people" ${everyone ? 'hidden' : ''}>${audienceComboHtml('tf-avatar-callers', callers, 'Callable by')}</span></span>
+      ${judge ? judgeSectionHtml(judge) : `<span class="tb-label">Forked as</span><span class="tf-avatar-roles">${AVATAR_ROLE_CHOICES.map(([role, label]) =>
         `<label><input type="checkbox" value="${role}" ${!setting?.roles?.length || setting.roles.includes(role) ? 'checked' : ''}> ${label}</label>`).join('')}</span>
       <label class="tf-avatar-forks"><input type="checkbox" id="tf-avatar-forks" ${setting?.forksMayBeAvatars ? 'checked' : ''}> Forks can be Avatārs
-        ${policyTip('A fork acting with this task’s authorization may itself be marked Avatār, handing that authorization on to whoever may call it.')}</label>
+        ${policyTip('A fork acting with this task’s authorization may itself be marked Avatār, handing that authorization on to whoever may call it.')}</label>`}
     </div>
   </div>`;
 }
 function readAvatarSection(root) {
   if (!root?.querySelector('#tf-avatar')?.checked) return undefined;
-  const callableBy = (root.querySelector('.tf-avatar-callers')?.value || '').split(',').map((value) => value.trim()).filter(Boolean);
+  const callableBy = root.querySelector('#tf-avatar-everyone')?.checked ? [AVATAR_EVERYONE]
+    : (root.querySelector('.tf-avatar-callers')?.value || '').split(',').map((value) => value.trim()).filter(Boolean);
   const roles = [...(root.querySelectorAll?.('.tf-avatar-roles input:checked') || [])].map((input) => input.value);
   return { callableBy: callableBy.length ? callableBy : ['@project'],
     ...(root.querySelector('#tf-avatar-forks')?.checked ? { forksMayBeAvatars: true } : {}),
-    // Every role ticked is no restriction.
-    ...(roles.length < AVATAR_ROLE_CHOICES.length ? { roles } : {}) };
+    // Every role ticked is no restriction; the project's Avatār has none to tick (its duties are its roles).
+    ...(root.querySelector('.tf-avatar-roles') && roles.length < AVATAR_ROLE_CHOICES.length ? { roles } : {}) };
 }
 // ── Permanent co-ordinator (wiki features/coordinator) ─────────────────────
 // The task form's last row: a task that runs the project like its CEO, and
@@ -20285,6 +22856,71 @@ function wireCoordinatorSection(root) {
   };
   box.addEventListener('change', apply);
   apply();
+}
+// A co-ordinator's prompt is its role (wiki features/coordinator § Role prompt):
+// ticking the box puts it in the prompt — above anything written there —
+// unticking takes it back out while it is unchanged, and a prompt that differs
+// from it offers a quiet Reset.
+const ROLE_RESET_TIP = 'Use the standard co-ordinator role again. Left as it is, it keeps up with improvements to it.';
+function wireRolePrompt(root, projectId, draft) {
+  const box = root?.querySelector('#tf-coordinator');
+  const prompt = root?.querySelector('.prompt-field textarea[data-field]');
+  const labels = prompt?.closest('.form-row')?.querySelector('.label-row');
+  if (!labels || (!box && !draft?.params?.coordinator)) return;
+  labels.querySelector('.label-row-fill')?.insertAdjacentHTML('afterend',
+    `<button type="button" class="field-reset" id="tf-role-reset" hidden title="${esc(ROLE_RESET_TIP)}">↺ Reset to default</button>`);
+  const reset = labels.querySelector('#tf-role-reset');
+  let role = null;
+  const load = () => role || (role = api(`/api/projects/${encodeURIComponent(projectId)}/coordinator-role${draft?.id ? `?taskId=${encodeURIComponent(draft.id)}` : ''}`)
+    .catch(() => { role = null; return null; }));
+  const coordinator = () => (box ? box.checked : true);
+  // While it is a co-ordinator, its prompt's default is its role, not the inherited empty prompt.
+  const shadow = () => labels.querySelectorAll('.field-reset:not(#tf-role-reset)')
+    .forEach((button) => button.toggleAttribute('data-role-shadowed', coordinator()));
+  const sync = async () => {
+    shadow();
+    const known = await load();
+    reset.hidden = !(known && coordinator() && prompt.value.trim() !== known.prompt.trim());
+  };
+  const write = (text) => {
+    prompt.value = text;
+    prompt.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  box?.addEventListener('change', async () => {
+    const known = await load();
+    if (!known) return;
+    const role = known.prompt.trim(), text = prompt.value.trim();
+    if (box.checked && !text) write(known.prompt);
+    else if (box.checked && !text.includes(role)) write(`${known.prompt}\n\n${prompt.value}`);
+    else if (!box.checked && text === role) write('');
+    else if (!box.checked && text.startsWith(`${role}\n\n`)) write(text.slice(role.length).trimStart());
+    sync();
+  });
+  reset.addEventListener('click', async () => {
+    const known = await load();
+    if (!known) return;
+    write(known.prompt);
+    reset.hidden = true;
+    prompt.focus();
+  });
+  prompt.addEventListener('input', () => { if (role) sync(); });
+  if (coordinator()) sync();
+}
+// Messages waiting for a draft — an Ask to a CEO not started yet, or the words
+// the role prompt's migration moved out of its prompt — show under the prompt,
+// as they will be sent (wiki features/queued-messages).
+const DRAFT_PENDING_TIP = 'Not sent yet. The agent gets it once the task starts.';
+async function wireDraftPending(root, draft) {
+  const row = draft?.id && root?.querySelector('.prompt-field')?.closest('.form-row');
+  if (!row) return;
+  const { pendingMessages = [] } = await api(`/api/tasks/${encodeURIComponent(draft.id)}/pending-messages`).catch(() => ({}));
+  if (!pendingMessages.length || !row.isConnected || root.querySelector('.tf-pending')) return;
+  const mark = `<button type="button" class="info-dot pending-mark" title="${esc(DRAFT_PENDING_TIP)}" aria-label="${esc(DRAFT_PENDING_TIP)}">${ICON.clock}</button>`;
+  const html = pendingMessages.filter((p) => p.role === 'do').map((p) =>
+    renderConversationEntry({ type: 'message', message: p.message }, { participants: [] })
+      .replace('<div class="msg ', `<div data-pending="${esc(p.message.id)}" class="msg pending `)
+      .replace('<span class="msg-meta-gap"></span>', `${mark}<span class="msg-meta-gap"></span>`)).join('');
+  if (html) row.insertAdjacentHTML('afterend', `<div class="form-row tf-pending">${html}</div>`);
 }
 // The Parameters tab's row: the interval, changeable all the task's life.
 function coordinatorParamRow(field, value, editable, frozenLabel) {
@@ -20365,6 +23001,7 @@ function filesBarHtml({ pid, view, crumbs, tools = '' }) {
 
 function filesView(proj) {
   if (!proj) return '<div class="empty">No project.</div>';
+  if (S.filesView === 'offline') return offlineViewHtml({ pid: proj.id });
   const filePath = S.filesPath || '';
   const parts = FV.parts(filePath);
   const sharing = filesState().sharing.get(proj.id);
@@ -20501,8 +23138,9 @@ function installFilesKeys() {
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Backspace' || event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented) return;
     const page = $('#files-page');
-    if (!isFilesTab() || !page || document.querySelector('dialog[open]')) return;
+    if (!(isFilesTab() || S.tab === 'offline') || !page || document.querySelector('dialog[open], .files-menu')) return;
     if (event.target.closest?.('input, textarea, select, [contenteditable], dialog, .modal-overlay')) return;
+    if (page.dataset.view === 'offline') { if (offlineUp()) event.preventDefault(); return; }
     const up = filesUpRoute(page.dataset.project, page.dataset.path);
     if (!up) return;
     event.preventDefault();
@@ -20512,6 +23150,7 @@ function installFilesKeys() {
 
 async function wireFilesView(proj) {
   if (!proj) return;
+  if (S.filesView === 'offline') return wireOfflineView();
   const pid = proj.id;
   const filePath = S.filesPath || '';
   const bar = $('#files-address');
@@ -20540,6 +23179,9 @@ async function wireFilesView(proj) {
   try { node = await filesLoad(pid, filePath); }
   catch (error) {
     if (!shows()) return;
+    // Out of reach, and this device keeps it: its copy.
+    const held = KarmaxOffline.unreachable(error) && offlineViewable() ? offlineFiles()?.covering(pid, S.filesView || '', filePath) : null;
+    if (held) { S.offlineAt = { pin: held.pin.id, sub: held.sub }; return go(filesRoute(pid, '', 'offline')); }
     $('#files-body').innerHTML = `<div class="files-status error" role="alert"><span>${esc(plainError(error.message))}</span>
       <button class="btn sm" id="files-retry">Try again</button></div>`;
     $('#files-retry')?.addEventListener('click', () => { filesState().cache.clear(); $('#files-page').dataset.path = '\u0000'; renderMain(); });
@@ -20547,8 +23189,13 @@ async function wireFilesView(proj) {
   }
   if (!shows()) return;
   S.filesNode = node;
-  $('#files-source').innerHTML = FV.sourceHtml(node.source);
-  if (node.view) { S.filesViewInfo = { ...S.filesViewInfo, [`${pid}\n${S.filesView}`]: node.view }; $('#files-view').innerHTML = filesViewLabelHtml(pid, S.filesView); }
+  const paintSource = () => { $('#files-source').innerHTML = FV.sourceHtml(node.source) + filesToDefaultHtml(pid, node); };
+  paintSource();
+  // The way back names the default branch: the picker's list knows it.
+  if (node.view && !filesState().views.get(pid)?.data) filesViews(pid).then(() => { if (shows() && S.filesNode === node) paintSource(); }, () => {});
+  // A `from` link's view is the one the server resolved it to (or the default): label the picker by it.
+  S.filesViewInfo = { ...S.filesViewInfo, [`${pid}\n${S.filesView}`]: node.view };
+  $('#files-view').innerHTML = filesViewLabelHtml(pid, S.filesView);
   // Arriving from a subfolder: its row gets the focus, so ↑/↓ carry on from there.
   const from = S.filesFrom && FV.parent(S.filesFrom) === node.path ? FV.parts(S.filesFrom).pop() : null;
   FV.render($('#files-body'), node, {
@@ -20561,6 +23208,7 @@ async function wireFilesView(proj) {
     ...(node.kind === 'file' && node.writable ? { textTools: filesEditButtonHtml(), onText: (body, text) => wireFilesEditButton(pid, node, body, text) } : {}),
   });
   wireFileManager(pid, node);
+  paintOfflineState();
 }
 
 // ── Files: the file manager (wiki features/project-files) ──
@@ -20597,7 +23245,7 @@ function setFilesClip(clip) {
 }
 // The folder the page shows (a file's own folder when a file is open).
 function filesFolder(node = S.filesNode) { return !node ? '' : node.kind === 'directory' ? node.path : FV.parent(node.path); }
-function filesChangesUrl(pid, view = S.filesView) {
+function filesChangesUrl(pid, view = filesShownView()) {
   return `/api/projects/${encodeURIComponent(pid)}/files/changes${filesViewQuery(view, '?')}`;
 }
 // What an action applies to: the selected rows, else the focused one, else the open file.
@@ -20622,7 +23270,7 @@ function paintFilesSelection() {
     const said = row.querySelector('.files-selected-note');
     if (selected && !said) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', '<span class="sr-only files-selected-note">, selected</span>');
     else if (!selected) said?.remove();
-    row.classList.toggle('cut', !!(clip?.cut && clip.pid === filesProjectId() && clip.view === (S.filesView || '') && clip.paths.includes(where)));
+    row.classList.toggle('cut', !!(clip?.cut && clip.pid === filesProjectId() && clip.view === filesShownView() && clip.paths.includes(where)));
   });
 }
 function selectFilesRow(name, { toggle = false, range = false } = {}) {
@@ -20648,7 +23296,8 @@ function refreshFilesPage() {
 
 // One batch of changes to the view shown; a commit, when it made one, is named.
 // Saying what it does (`busy`) shows in a tray if the server takes a moment.
-async function applyFileChanges(pid, changes, done = 'Done', { view = S.filesView, refresh = true, quiet = false, busy = 'Saving…' } = {}) {
+// Writes go where the page shows (a `from` link's resolved view), never re-resolved mid-way.
+async function applyFileChanges(pid, changes, done = 'Done', { view = filesShownView(), refresh = true, quiet = false, busy = 'Saving…' } = {}) {
   const request = () => api(filesChangesUrl(pid, view), { method: 'POST', body: JSON.stringify({ changes }) });
   const result = quiet ? await request() : await filesTrayWhile(busy, request);
   if (!quiet) { const kept = fileChangesSummary(result); toast(kept ? `${done} · ${kept}` : done); }
@@ -20682,7 +23331,7 @@ function filesFromView(view) {
 function copyFilesTargets(cut, event) {
   const targets = filesTargets().filter((target) => !(cut && target.mount));
   if (!targets.length) return false;
-  setFilesClip({ pid: filesProjectId(), view: S.filesView || '', paths: targets.map((target) => target.path), cut });
+  setFilesClip({ pid: filesProjectId(), view: filesShownView(), paths: targets.map((target) => target.path), cut });
   event?.clipboardData?.setData('text/plain', targets.map((target) => target.path).join('\n'));
   paintFilesSelection();
   const what = targets.length === 1 ? FV.parts(targets[0].path).pop() : `${targets.length} items`;
@@ -20694,7 +23343,7 @@ async function pasteFiles(pid) {
   const clip = filesClip(), node = S.filesNode;
   if (!clip || !node?.writable) return;
   if (clip.pid !== pid) return toast('Paste within the project you copied from', true);
-  const dir = filesFolder(node), view = S.filesView || '';
+  const dir = filesFolder(node), view = filesShownView();
   const taken = filesNamesHere();
   const changes = [];
   for (const from of clip.paths) {
@@ -20715,7 +23364,7 @@ async function deleteFilesTargets(pid) {
   if (!targets.length || !S.filesNode?.writable) return;
   const what = targets.length === 1 ? `“${FV.parts(targets[0].path).pop()}”` : `${targets.length} items`;
   // A branch keeps what a commit removed; a task's world does not.
-  if (!confirm(`Delete ${what}?${(S.filesView || '').startsWith('task:') ? ' This can’t be undone.' : ''}`)) return;
+  if (!confirm(`Delete ${what}?${filesShownView().startsWith('task:') ? ' This can’t be undone.' : ''}`)) return;
   const node = S.filesNode;
   try {
     await applyFileChanges(pid, targets.map((target) => ({ op: 'delete', path: target.path })), 'Deleted', { refresh: node.kind === 'directory', busy: 'Deleting…' });
@@ -20859,7 +23508,7 @@ function stageFileUpload(pid, file, onProgress, signal) {
       let out = {};
       try { out = JSON.parse(xhr.responseText); } catch {}
       if (xhr.status >= 200 && xhr.status < 300) return resolve(out);
-      reject(Object.assign(new Error(out?.error || `HTTP ${xhr.status}`), { status: xhr.status }));
+      reject(failedResponse({ status: xhr.status, headers: new Headers({ 'retry-after': xhr.getResponseHeader('retry-after') || '' }) }, out));
     };
     // Nothing answered: the connection dropped, or the browser could not read the file.
     xhr.onerror = () => reject(Object.assign(new Error('unsent'), { status: 0 }));
@@ -20925,7 +23574,7 @@ async function uploadFilesInto(pid, dir, itemsOrPromise) {
   let what = 'files';
   let landed = 0;
   // Where it goes is fixed now: moving to another view meanwhile must not move the upload.
-  const view = S.filesView || '';
+  const view = filesShownView();
   try {
     let items = await itemsOrPromise;
     if (tray.cancelled) return;
@@ -20970,6 +23619,7 @@ async function uploadFilesInto(pid, dir, itemsOrPromise) {
     const unreadable = [], refused = [];
     const sendOne = async (item) => {
       going.add(item); paint();
+      let limited = 0;
       for (let attempt = 0; ; attempt++) {
         try {
           staged.set(item, await stageFileUpload(pid, item.file, (loaded) => { sent.set(item, loaded); paint(); }, controller.signal));
@@ -20987,6 +23637,12 @@ async function uploadFilesInto(pid, dir, itemsOrPromise) {
           }
           // The server said no to this file (too big, …): the rest go on.
           if (error.status === 400 || error.status === 413) { refused.push({ item, why: error.message }); break; }
+          // Too fast for a limit: wait as long as it says, then go on with this file.
+          if (error.status === 429 && error.retryAfterMs <= 120_000 && limited++ < 20) {
+            await new Promise((done) => setTimeout(done, error.retryAfterMs + Math.random() * 1000));
+            if (tray.cancelled) return;
+            attempt--; continue;
+          }
           // A dropped connection or a busy server: twice more, then the upload stops.
           if (attempt < 2 && (error.status === 0 || error.status >= 500)) { await new Promise((done) => setTimeout(done, 1000 * 3 ** attempt)); continue; }
           throw error;
@@ -21156,7 +23812,7 @@ function openFilesMenu(at, items) {
   menu.className = 'files-menu';
   menu.setAttribute('role', 'menu');
   menu.innerHTML = items.map((item, i) => item === '-' ? '<div class="files-menu-sep" role="separator"></div>'
-    : `<button type="button" role="menuitem" data-i="${i}"${item.disabled ? ' disabled' : ''}><span>${esc(item.label)}</span>${item.keys ? `<kbd>${esc(item.keys)}</kbd>` : ''}</button>`).join('');
+    : `<button type="button" role="${item.checked === undefined ? 'menuitem' : 'menuitemcheckbox'}" data-i="${i}"${item.checked === undefined ? '' : ` aria-checked="${!!item.checked}"`}${item.title ? ` title="${esc(item.title)}"` : ''}${item.disabled ? ' disabled' : ''}><span>${esc(item.label)}</span>${item.keys ? `<kbd>${esc(item.keys)}</kbd>` : ''}${item.checked ? '<span class="files-menu-check" aria-hidden="true">✓</span>' : ''}</button>`).join('');
   document.body.appendChild(menu);
   const box = at instanceof Element ? at.getBoundingClientRect() : { left: at.x, bottom: at.y, top: at.y };
   const width = menu.offsetWidth, height = menu.offsetHeight;
@@ -21196,6 +23852,7 @@ function filesItemMenu(pid) {
     '-',
     { label: 'Rename', keys: FILES_KEYS.rename, disabled: !writable || mounted || targets.length !== 1, run: () => renameFilesTarget(pid) },
     { label: 'Delete', keys: FILES_KEYS.del, disabled: !writable || mounted, run: () => deleteFilesTargets(pid) },
+    ...offlineMenuItems(pid),
   ];
 }
 function filesFolderMenu(pid) {
@@ -21211,7 +23868,7 @@ function filesFolderMenu(pid) {
 
 // ── the page's tools and rows ──
 function filesActionsHtml(node) {
-  const view = S.filesView || '';
+  const view = filesShownView();
   const folder = node.kind === 'directory' && node.writable;
   const tool = (id, label, icon, shortcut, keys) => `<button type="button" class="btn sm icon" id="${id}" data-shortcut="${shortcut}" title="${esc(label)} (${keys})" aria-label="${esc(label)}">${icon}</button>`;
   const terminal = view.startsWith('task:') && node.writable;
@@ -21332,7 +23989,8 @@ function wireFilesEditButton(pid, node, body, text) {
   body.querySelector('#files-edit')?.addEventListener('click', () => openFilesEditor(pid, node, text));
   if (S.filesEditOnOpen === node.path) { S.filesEditOnOpen = null; openFilesEditor(pid, node, text); }
 }
-function openFilesEditor(pid, node, text) {
+// `offline`: saved on this device instead (the Offline view): content → Promise, then `close()`.
+function openFilesEditor(pid, node, text, offline = null) {
   const body = $('#files-body');
   if (!body || body.querySelector('#files-editor')) return;
   const name = FV.parts(node.path).pop();
@@ -21351,17 +24009,20 @@ function openFilesEditor(pid, node, text) {
   const paint = () => { state.textContent = saving ? 'Saving…' : dirty() ? 'Edited' : ''; };
   const guard = (event) => { if (dirty()) { event.preventDefault(); event.returnValue = ''; } };
   addEventListener('beforeunload', guard);
-  const close = () => { removeEventListener('beforeunload', guard); refreshFilesPage(); };
+  const close = () => { removeEventListener('beforeunload', guard); if (offline) offline.close(); else refreshFilesPage(); };
   const save = async (overwrite = false) => {
     if (saving) return;
     if (!dirty()) return close();
     saving = true; paint();
     try {
-      await applyFileChanges(pid, [{ op: 'write', path: node.path, text: area.value, ...(overwrite ? {} : { expect: version ?? null }) }], `Saved ${name}`, { refresh: false });
+      if (offline) await offline.save(area.value);
+      else await applyFileChanges(pid, [{ op: 'write', path: node.path, text: area.value, ...(overwrite ? {} : { expect: version ?? null }) }], `Saved ${name}`, { refresh: false });
       text = area.value;
       close();
     } catch (error) {
       if (error.status === 409) toast(error.message, true, { label: 'Overwrite', fn: () => save(true) });
+      // tavya out of reach (or failing): kept on this device, uploaded once it answers.
+      else if (!offline && version && (KarmaxOffline.unreachable(error) || error.status >= 500) && await saveEditOffline(pid, node, area.value, version)) { text = area.value; close(); }
       else filesFail(error);
     } finally { saving = false; if (area.isConnected) paint(); }
   };
@@ -21378,6 +24039,18 @@ function openFilesEditor(pid, node, text) {
   });
   body.querySelector('#files-edit-save').addEventListener('click', () => save());
   body.querySelector('#files-edit-cancel').addEventListener('click', () => { if (!dirty() || confirm('Discard your changes?')) close(); });
+}
+
+// An edit tavya couldn't take now, kept in this device's outbox (wiki features/offline-files § Offline edits).
+async function saveEditOffline(pid, node, content, base) {
+  const engine = offlineFiles();
+  if (!engine || !offlineViewable()) return false;
+  try {
+    await engine.saveEdit({ projectId: pid, view: filesShownView(), path: node.path, base, content, data: node.source?.kind === 'data',
+      name: FV.parts(node.path).pop(), projectName: projectById(pid)?.name || '' });
+  } catch { return false; }
+  toast('Saved on this device · uploads when online');
+  return true;
 }
 
 // ── the terminal ──
@@ -21424,7 +24097,7 @@ function startFilesTerminal(node) {
 }
 function toggleFilesTerminal() {
   if (S.filesTermOpen) return closeFilesTerminal();
-  if ((S.filesView || '').startsWith('task:') && S.filesNode) startFilesTerminal(S.filesNode);
+  if (filesShownView().startsWith('task:') && S.filesNode) startFilesTerminal(S.filesNode);
 }
 
 // ── Files: artifacts (wiki features/project-files) ──
@@ -21436,12 +24109,12 @@ const ARTIFACT_GALLERY_FIRST = 24;
 
 function artifactGalleryShellHtml() {
   return `<section class="files-artifacts" id="files-artifacts" aria-labelledby="files-artifacts-title" hidden>
-    <h2 class="files-artifacts-title" id="files-artifacts-title">Artifacts ${policyTip('Files tasks attached for review: what running tasks attach now, and the latest of what finished ones left.')}</h2>
+    <h2 class="files-artifacts-title" id="files-artifacts-title">Artifacts ${policyTip('Files tasks attached for review (what running tasks attach now, and the latest of what finished ones left), and messages people bookmarked.')}</h2>
     <div class="review-gallery files-gallery" id="files-gallery" role="list"></div>
   </section>`;
 }
 
-// Read once a minute at most per scope; a task's Review changing reads again.
+// Read once a minute at most per scope; opening a file always asks for its current copy.
 async function artifactGallery(scope, fresh = false) {
   const key = scope.organizationId ? `org:${scope.organizationId}` : `project:${scope.projectId}`;
   const cache = filesState().artifacts;
@@ -21486,6 +24159,7 @@ async function loadArtifactGallery(scope) {
 }
 
 function artifactGalleryTile(item, i, across) {
+  if (item.kind === 'message') return artifactMessageTile(item, i, across);
   const kind = reviewTileKind(item.name);
   const media = kind === 'image' || kind === 'video' ? `<span class="review-tile-media" data-thumb="${kind}" aria-hidden="true">${kind === 'video' ? '<span class="review-tile-play">▶</span>' : ''}</span>`
     : `<span class="review-tile-media review-tile-file" aria-hidden="true">${esc(kind.slice(0, 4).toUpperCase())}</span>`;
@@ -21497,14 +24171,45 @@ function artifactGalleryTile(item, i, across) {
     <span class="gallery-tile-meta">${item.state === 'active' ? '<span class="gallery-tile-live" aria-label="Task still underway"></span>' : ''}${esc(where)}</span></button>`;
 }
 
+// A bookmarked message (wiki features/bookmarks): its first words, who said it
+// and when, and its task.
+function artifactMessageTile(item, i, across) {
+  const project = projectById(item.projectId);
+  const where = [across ? projectSlug(project) : '', item.num != null ? `#${item.num}` : ''].filter(Boolean).join(' ');
+  const when = conversationTime(item.written);
+  const said = `${item.authorLabel}${when ? ` · ${when}` : ''}`;
+  const hint = [said, item.num != null ? `#${item.num} ${item.title}` : item.title, item.createdByLabel ? `Bookmarked by ${item.createdByLabel}` : '',
+    item.state === 'active' ? 'Task still underway' : ''].filter(Boolean).join('\n');
+  return `<button type="button" class="review-tile gallery-tile gallery-message" role="listitem" data-i="${i}" title="${esc(hint)}">
+    <span class="review-tile-media gallery-message-text" aria-hidden="true"><span class="gallery-message-mark">${ICON.bookmark}</span>${esc(item.excerpt)}</span>
+    <span class="review-tile-label">${esc(said)}</span>
+    <span class="gallery-tile-meta">${item.state === 'active' ? '<span class="gallery-tile-live" aria-label="Task still underway"></span>' : ''}${esc(where)}</span></button>`;
+}
+// Where a bookmarked message is said: its task's readable address, at that message.
+function bookmarkedMessageHref(item) {
+  return `${taskAddress(projectBase(item.projectId), { id: item.taskId, num: item.num, attempt: item.attempt })}${messageHash(item.role, item.messageId)}`;
+}
+// The viewer shows a bookmarked message as it is drawn in its conversation:
+// its Markdown, with Open in conversation.
+async function galleryMessageItem(item) {
+  const one = await api(`/api/tasks/${encodeURIComponent(item.taskId)}/bookmarks/${encodeURIComponent(item.messageId)}${item.role === 'do' ? '' : `?role=${encodeURIComponent(item.role)}`}`);
+  const when = conversationTime(item.written);
+  const task = `<a class="btn sm" data-spa data-viewer-leave href="${esc(taskAddress(projectBase(item.projectId), { id: item.taskId, num: item.num, attempt: item.attempt }))}" title="${esc(item.title)}">#${esc(item.num ?? '')}</a>`;
+  const text = one.text ?? item.excerpt;
+  // The TeX button only where there is math, as in the conversation.
+  return { name: `${item.authorLabel}${when ? ` · ${when}` : ''}`, view: 'markdown', text, tex: hasMath(text),
+    links: `${task}<a class="btn sm" data-spa data-viewer-leave href="${esc(bookmarkedMessageHref(item))}">Open in conversation</a>` };
+}
+
 // What the viewer opens for a gallery file: its task's Review action (a signed
 // URL), or the repository's current file.
-function resolveGalleryArtifact(item, fresh = false) {
+function resolveGalleryArtifact(item, { fresh = false, thumbnail = false } = {}) {
   if (item.source === 'repository') return Promise.resolve({ url: filesApi(item.projectId, item.path, true, false, ''), name: item.name, mediaType: item.mediaType,
     ...(item.bytes != null ? { bytes: item.bytes } : {}) });
   const actions = [];
-  actions[item.index] = { target: `gallery:${item.path}` };
-  return resolveReviewArtifact({ taskId: item.taskId, reviewInfo: { actions } }, item.index, fresh);
+  actions[item.index] = { target: item.target, artifact: item.artifact };
+  const v = { taskId: item.taskId, reviewInfo: { actions } };
+  return thumbnail ? resolveReviewThumbnail(v, item.index) : resolveReviewArtifact(v, item.index, fresh);
 }
 
 // A gallery Markdown file's images sit beside it: in the repository (a `/…`
@@ -21528,7 +24233,7 @@ function loadArtifactThumbnails(grid, items) {
     if (!item) return;
     // One that cannot load (its world asleep, a file gone) is a plain file tile.
     const plain = () => { if (slot.dataset.thumb !== 'image') return; slot.classList.add('review-tile-file'); slot.textContent = (item.name.split('.').pop() || '').slice(0, 4).toUpperCase(); };
-    resolveGalleryArtifact(item).then((r) => {
+    resolveGalleryArtifact(item, { thumbnail: true }).then((r) => {
       if (!slot.isConnected || !r?.url) return;
       const media = document.createElement(slot.dataset.thumb === 'video' ? 'video' : 'img');
       if (media.tagName === 'VIDEO') { media.muted = true; media.preload = 'metadata'; media.playsInline = true; media.src = `${r.url}#t=0.1`; }
@@ -21550,8 +24255,9 @@ function loadArtifactThumbnails(grid, items) {
 async function openArtifactGallery(items, at) {
   const load = async (i) => {
     const item = items[i];
+    if (item.kind === 'message') return galleryMessageItem(item);
     const resolved = await resolveGalleryArtifact(item);
-    return { ...(await artifactItem(resolved, () => resolveGalleryArtifact(item, true), galleryMarkdownImages(item))), links: artifactGalleryLinks(item) };
+    return { ...(await artifactItem(resolved, () => resolveGalleryArtifact(item, { fresh: true }), galleryMarkdownImages(item))), links: artifactGalleryLinks(item) };
   };
   const first = await load(at);
   if (items.length < 2 && !first.view) return downloadArtifact(first);
@@ -21560,10 +24266,501 @@ async function openArtifactGallery(items, at) {
 
 // Where a gallery file comes from: its task, and its place in Files when it has one.
 function artifactGalleryLinks(item) {
-  const task = `<a class="btn sm" data-spa data-viewer-leave href="${esc(`${projectBase(item.projectId)}/tasks/${encodeURIComponent(item.num ?? item.taskId)}`)}" title="${esc(item.title)}">#${esc(item.num ?? '')}</a>`;
+  const task = `<a class="btn sm" data-spa data-viewer-leave href="${esc(taskAddress(projectBase(item.projectId), { id: item.taskId, num: item.num }))}" title="${esc(item.title)}">#${esc(item.num ?? '')}</a>`;
   const where = item.source === 'repository' ? filesRoute(item.projectId, item.path, '')
     : item.state === 'active' && item.num != null ? filesRoute(item.projectId, item.path, `task:${item.num}`) : '';
   return `${task}${where ? `<a class="btn sm" data-spa data-viewer-leave href="${esc(where)}" title="${esc(item.path)}">Show in Files</a>` : ''}`;
+}
+
+// ── Files: available offline (wiki features/offline-files) ──
+// In the phone and desktop apps (a shell with the TavyaOfflineFiles plugin):
+// "Available offline" in a row's ⋯ and right-click menus keeps a file or a
+// folder of the default or a branch view on this device. web/offline-files.js
+// is the one engine (pins in IndexedDB, bytes by the plugin); this is its UI:
+// marks on pinned rows, the Offline view (pins, the meter and the limit), the
+// offline shell the app opens into without a network, and its triggers (start,
+// coming back, `online`, a `files` change notice, every 15 minutes).
+const OFFLINE_SYNC_MS = 15 * 60_000;
+const OFFLINE_LIMITS = [1, 2, 5, 10, 20, 50].map((gb) => gb * 1024 ** 3);
+function offlineFiles() {
+  if (offlineFiles.engine !== undefined) return offlineFiles.engine;
+  const plugin = nativePlugin('TavyaOfflineFiles');
+  const Offline = globalThis.KarmaxOffline;
+  offlineFiles.engine = plugin && Offline ? Offline.create({ plugin, request: (path, opts) => api(path, opts), origin: location.origin,
+    kind: desktopShell() ? 'desktop' : 'phone', device: offlineDeviceName, told: offlineEditTold }) : null;
+  offlineFiles.engine?.on(() => paintOfflineState());
+  return offlineFiles.engine;
+}
+// The device, as a copy kept beside a file names it: "notes (offline edit, iPhone 2026-11-28 14.05).md".
+function offlineDeviceName() {
+  if (desktopShell()) return desktopOsName();
+  if (nativePlatform() === 'ios') return /iPad/.test(navigator.userAgent || '') ? 'iPad' : 'iPhone';
+  return nativePlatform() === 'android' ? 'Android' : '';
+}
+// An offline edit reached tavya: said once, as it lands.
+function offlineEditTold(result, edit) {
+  const name = edit.name || FV.parts(edit.path).pop();
+  if (result.result === 'merged') toast('Merged with newer changes', false, { label: 'Show', fn: () => go(filesRoute(edit.projectId, edit.path, edit.view)) });
+  else if (result.result === 'kept') toast(`Kept both: ${FV.parts(result.path).pop()}`, false, { label: 'Show', fn: () => go(filesRoute(edit.projectId, result.path, edit.view)) });
+  else toast(`Uploaded ${name}`);
+  if (isFilesTab() && S.filesView !== 'offline' && filesProjectId() === edit.projectId && !$('#files-editor')) refreshFilesPage();
+}
+// Offline copies are one person's: another account, signing out or a revoked app wipes them (never an edit not uploaded yet).
+async function startOfflineFiles(user) {
+  const engine = offlineFiles();
+  if (!engine) return;
+  await engine.ensureOwner(typeof user === 'object' ? user?.id : user);
+  if (!startOfflineFiles.wired) {
+    startOfflineFiles.wired = true;
+    const syncSoon = () => automatic('offline', offlineSync);
+    window.addEventListener('online', syncSoon);
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && Date.now() - (offlineSync.at || 0) > 60_000) syncSoon(); });
+    nativePlugin('App')?.addListener?.('resume', syncSoon);
+    setInterval(syncSoon, OFFLINE_SYNC_MS);
+  }
+  offlineSync();
+}
+function offlineSync() {
+  const engine = offlineFiles();
+  if (!engine) return Promise.resolve();
+  offlineSync.at = Date.now();
+  return engine.sync().catch(() => {});
+}
+// A project's files changed on tavya: its pins are checked again (once, for a burst of notices).
+function noteOfflineFilesChange(notice) {
+  const engine = offlineFiles();
+  if (!engine || notice.area !== 'files' || !engine.pins().some((pin) => pin.projectId === notice.projectId)) return;
+  clearTimeout(noteOfflineFilesChange.timer);
+  noteOfflineFilesChange.timer = setTimeout(() => automatic('offline', offlineSync), 1500);
+}
+
+const OFFLINE_ICON = '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="currentColor"/><path d="M8 4.6v5.2m-2.4-2.3L8 9.9l2.4-2.4" fill="none" stroke="var(--surface, #fff)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const OFFLINE_REASONS = { limit: 'over this device’s limit', offline: 'offline', failed: 'couldn’t download' };
+function offlineClock(at) {
+  if (!at) return 'never';
+  const date = new Date(at);
+  return Date.now() - at < 86_400_000 ? date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : date.toLocaleDateString();
+}
+// A pin's state, as the mark on its row shows it.
+function offlineMarkState(pin) {
+  const engine = offlineFiles();
+  if (engine?.updating(pin.id) || pin.state === 'updating') return 'updating';
+  return pin.state === 'gone' ? 'gone' : pin.state === 'stale' || pin.pending ? 'stale' : 'current';
+}
+function offlineMarkTitle(pin) {
+  const state = offlineMarkState(pin);
+  if (state === 'updating') return 'Updating…';
+  if (state === 'gone') return 'Not on tavya any more';
+  if (state === 'stale') return `Out of date${pin.reason && OFFLINE_REASONS[pin.reason] ? `: ${OFFLINE_REASONS[pin.reason]}` : ''} · checked ${offlineClock(pin.checkedAt)}`;
+  return `Available offline · checked ${offlineClock(pin.checkedAt)}`;
+}
+function offlineMarkHtml(pin) {
+  return `<span class="offline-mark" data-state="${offlineMarkState(pin)}" title="${esc(offlineMarkTitle(pin))}" role="img" aria-label="${esc(offlineMarkTitle(pin))}">${OFFLINE_ICON}</span>`;
+}
+// Views that can be kept: the default and branches (a task's world is ephemeral).
+function offlineViewable(view = S.filesView || '') { return !view || view.startsWith('branch:'); }
+
+// The marks on the Files page: pinned rows, and the place itself when a pin holds it.
+function paintOfflineState() {
+  const engine = offlineFiles();
+  if (!engine || !(isFilesTab() || S.tab === 'offline')) return;
+  const page = $('#files-page');
+  if (!page) return;
+  if (page.dataset.view === 'offline') return paintOfflineView();
+  const pid = page.dataset.project, view = page.dataset.view || '', here = page.dataset.path || '';
+  if (!pid || !offlineViewable(view)) return;
+  document.querySelectorAll('#files-body .files-row').forEach((row) => {
+    row.querySelectorAll('.offline-mark, .offline-edit-chip').forEach((old) => old.remove());
+    const at = FV.join(here, row.dataset.name);
+    const held = engine.covering(pid, view, at);
+    if (held?.exact) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', offlineMarkHtml(held.pin));
+    const edit = engine.editFor(pid, view, at);
+    if (edit) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', offlineEditChipHtml(edit));
+  });
+  const source = $('#files-source');
+  source?.querySelector('.offline-mark')?.remove();
+  const held = engine.covering(pid, view, here);
+  if (held && source) source.insertAdjacentHTML('afterbegin', offlineMarkHtml(held.pin));
+  // A file with an edit waiting here: what became of it, and what can be done.
+  const edit = S.filesNode?.kind === 'file' && S.filesNode.path === here && !$('#files-editor') ? engine.editFor(pid, view, here) : null;
+  paintOfflineEditBar(edit);
+}
+
+// ── offline edits: the outbox's marks and bar (wiki features/offline-files § Offline edits) ──
+function offlineEditTitle(edit) {
+  if (edit.state === 'refused') return `Not on tavya: ${edit.reason || 'you can’t change this file'}`;
+  if (edit.state === 'failed') return `Not on tavya yet: ${edit.reason || 'it failed'} · tries again`;
+  return 'Saved on this device · uploads when tavya can be reached';
+}
+function offlineEditChipHtml(edit) {
+  return `<span class="offline-edit-chip" data-state="${esc(edit.state || 'queued')}" title="${esc(offlineEditTitle(edit))}">Edited offline</span>`;
+}
+// Above the file (outside what the viewer redraws): the chip and, once tavya
+// refused it, Save a copy / Download; Discard always. No edit: none.
+function paintOfflineEditBar(edit) {
+  $('#offline-edit-bar')?.remove();
+  const body = $('#files-body');
+  if (!body || !edit) return;
+  const engine = offlineFiles();
+  const refused = edit.state === 'refused';
+  const opens = engine.canOpenEdit() && !desktopShell();
+  body.insertAdjacentHTML('beforebegin', `<div class="offline-edit-bar" id="offline-edit-bar" role="status">${offlineEditChipHtml(edit)}
+    ${refused ? '<span class="offline-edit-why">You can’t change this file</span>' : ''}<span class="files-spacer"></span>
+    ${refused ? `<button type="button" class="btn sm" data-edit-act="copy" title="Save it as a new file">Save a copy…</button>
+      <button type="button" class="btn sm" data-edit-act="download">${opens ? 'Open in…' : 'Download'}</button>` : ''}
+    <button type="button" class="btn sm" data-edit-act="discard" title="Throw this edit away">Discard</button></div>`);
+  const bar = $('#offline-edit-bar');
+  bar.querySelectorAll('[data-edit-act]').forEach((button) => button.addEventListener('click', () => offlineEditAction(button.dataset.editAct, edit, opens)));
+}
+async function offlineEditAction(act, edit, opens) {
+  const engine = offlineFiles();
+  const name = edit.name || FV.parts(edit.path).pop();
+  try {
+    if (act === 'discard') {
+      if (!confirm(`Discard your offline edit of ${name}?`)) return;
+      await engine.discardEdit(edit.id);
+    } else if (act === 'download') {
+      if (opens) return await engine.openEdit(edit.id, name);
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(new Blob([edit.content], { type: 'text/plain;charset=utf-8' }));
+      link.download = name;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
+      return;
+    } else if (act === 'copy') {
+      const to = (await promptText('Save a copy as', edit.path))?.trim();
+      if (!to) return;
+      await engine.saveEditCopy(edit.id, to);
+      toast(`Saved ${FV.parts(to).pop()}`, false, { label: 'Show', fn: () => go(filesRoute(edit.projectId, to, edit.view)) });
+    }
+  } catch (error) { return filesFail(error); }
+  if ($('#files-editor')) return;
+  if ($('#files-page')?.dataset.view === 'offline') { delete $('#files-body').dataset.shows; paintOfflineView(); }
+  else if (isFilesTab()) refreshFilesPage();
+}
+
+// ⋯ and right-click: keep the targets offline, or stop.
+function offlineMenuItems(pid) {
+  const engine = offlineFiles();
+  const view = S.filesView || '';
+  const targets = filesTargets();
+  if (!engine || !offlineViewable(view) || targets.length !== 1 || !['file', 'directory'].includes(targets[0].kind)) return [];
+  const [target] = targets;
+  const held = engine.covering(pid, view, target.path);
+  const file = held && target.kind === 'file' ? engine.node(held.pin, held.sub) : null;
+  return ['-',
+    held && !held.exact
+      ? { label: 'Available offline', checked: true, disabled: true, title: 'In a folder kept offline', run: () => {} }
+      : { label: 'Available offline', checked: !!held, run: () => held ? engine.unpin(held.pin.id) : keepOffline(pid, view, target) },
+    ...(file?.hash && engine.open ? [{ label: 'Open in…', run: () => openOfflineExternally(file, target.path) }] : [])];
+}
+
+// Keep a place offline: a folder first says what it takes (and refuses past the limit).
+async function keepOffline(pid, view, target) {
+  const engine = offlineFiles();
+  const name = FV.parts(target.path).pop() || projectSlug(projectById(pid));
+  let prepared;
+  try { prepared = await engine.prepare({ projectId: pid, view, path: target.path }); }
+  catch (error) { return toast(plainError(error.message), true); }
+  if (prepared.manifest.kind === 'directory') { if (!(await confirmKeepOffline(name, prepared))) return; }
+  else if (!prepared.fits) return toast(prepared.message, true);
+  const proj = projectById(pid);
+  engine.pin({ projectId: pid, view, path: target.path, info: { name, projectName: proj?.name || '', organizationId: proj?.organizationId || '' } }, prepared)
+    .catch((error) => toast(plainError(error.message), true));
+}
+function confirmKeepOffline(name, prepared) {
+  return new Promise((resolve) => {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'modal-card offline-keep-dialog';
+    dialog.setAttribute('aria-labelledby', 'offline-keep-title');
+    const count = prepared.manifest.files.length;
+    dialog.innerHTML = `<h2 id="offline-keep-title">Keep <code>${esc(name)}</code> offline?</h2>
+      <p class="offline-keep-meta">${count.toLocaleString()} file${count === 1 ? '' : 's'} · ${esc(FV.formatBytes(prepared.manifest.bytes))}</p>
+      ${prepared.fits ? '' : `<p class="offline-keep-refused" role="alert">${esc(prepared.message)}</p>`}
+      <div class="offline-keep-actions"><button class="btn primary" type="button" data-keep${prepared.fits ? '' : ' disabled'}>Keep offline</button><button class="btn" type="button" data-cancel>Cancel</button></div>`;
+    document.body.appendChild(dialog);
+    const done = (value) => { dialog.close(); dialog.remove(); resolve(value); };
+    dialog.querySelector('[data-keep]').addEventListener('click', () => done(true));
+    dialog.querySelector('[data-cancel]').addEventListener('click', () => done(false));
+    dialog.addEventListener('cancel', (event) => { event.preventDefault(); done(false); });
+    dialog.addEventListener('click', (event) => { if (event.target === dialog) done(false); });
+    dialog.showModal();
+    dialog.querySelector(prepared.fits ? '[data-keep]' : '[data-cancel]').focus();
+  });
+}
+async function openOfflineExternally(file, filePath) {
+  try { await offlineFiles().open(file.hash, FV.parts(filePath).pop() || 'file'); }
+  catch (error) { toast(plainError(error?.message || 'Couldn’t open it'), true); }
+}
+
+// ── the Offline view: what this device keeps (online in Files' view picker; offline, the whole app) ──
+// Pins first; inside one, its files as they were last downloaded, shown from
+// this device's copies. Where it is lives in S.offlineAt ({pin, sub}), not the URL.
+function offlineState() { return (S.offlineAt ||= { pin: null, sub: '' }); }
+function offlinePinName(pin) { return pin.name || FV.parts(pin.path).pop() || pin.projectName || 'project'; }
+function offlinePinMeta(pin) {
+  const branch = KarmaxOffline.branchOf(pin.view);
+  return [pin.projectName, FV.parts(pin.path).slice(0, -1).join('/'), branch && `branch ${branch}`].filter(Boolean).join(' · ');
+}
+function offlinePinSize(pin) {
+  const seen = new Map();
+  for (const file of pin.files || []) seen.set(file.version, file.size);
+  let total = 0; for (const size of seen.values()) total += size;
+  return total;
+}
+function offlineViewHtml({ shell = false, pid = null } = {}) {
+  return `<div class="files-page offline-view" id="files-page" data-scope="${shell ? 'offline' : 'project'}" data-project="${esc(pid || '')}" data-path="" data-view="offline">
+    ${filesBarHtml({ pid: shell ? null : pid, view: 'offline', crumbs: '<nav class="files-crumbs" aria-label="Path" id="offline-crumbs"></nav>',
+      tools: '<span class="files-actions" id="files-actions"></span><span class="offline-meter" id="offline-meter"></span>' })}
+    <div class="files-body" id="files-body"><div class="files-status" role="status" aria-busy="true">Loading…</div></div>
+  </div>`;
+}
+async function wireOfflineView({ shell = false } = {}) {
+  const engine = offlineFiles();
+  if (!engine) { $('#files-body').innerHTML = '<div class="files-status muted">Files are kept offline in the tavya apps.</div>'; return; }
+  const pid = $('#files-page')?.dataset.project;
+  if (pid) $('#files-view')?.addEventListener('click', () => openFilesViewPicker(pid));
+  installFilesKeys();
+  await engine.load();
+  paintOfflineView({ shell });
+}
+async function paintOfflineView({ shell = $('#files-page')?.dataset.scope === 'offline' } = {}) {
+  const engine = offlineFiles();
+  const body = $('#files-body');
+  // Never under someone typing: the editor repaints the view when it closes.
+  if (!engine || !body || $('#files-page')?.dataset.view !== 'offline' || body.querySelector('#files-editor')) return;
+  const at = offlineState();
+  // An edit no pin holds any more (let go, or a cleared WebView): shown on its own.
+  const loose = String(at.pin || '').startsWith('edit:') ? engine.edits().find((edit) => `edit:${edit.id}` === at.pin) : null;
+  if (loose) return paintLooseEdit(body, loose);
+  const shown = at.pin ? engine.get(at.pin) : null;
+  if (!shown || engine.node(shown, at.sub)?.kind !== 'file') paintOfflineEditBar(null);
+  const pin = at.pin ? engine.get(at.pin) : null;
+  if (at.pin && !pin) { at.pin = null; at.sub = ''; }
+  const crumbs = $('#offline-crumbs');
+  const segments = pin ? FV.parts(at.sub) : [];
+  if (crumbs) crumbs.innerHTML = [`<a class="files-crumb files-crumb-root" href="#" data-offline-go="" ${pin ? '' : 'aria-current="page"'} title="What this device keeps">This device</a>`,
+    ...(pin ? [`<span class="files-sep" aria-hidden="true">/</span><a class="files-crumb" href="#" data-offline-go="${esc(pin.id)}\n"${segments.length ? '' : ' aria-current="page"'}>${esc(offlinePinName(pin))}</a>`] : []),
+    ...segments.map((part, i) => `<span class="files-sep" aria-hidden="true">/</span><a class="files-crumb" href="#" data-offline-go="${esc(pin.id)}\n${esc(segments.slice(0, i + 1).join('/'))}"${i === segments.length - 1 ? ' aria-current="page"' : ''}>${esc(part)}</a>`)].join('');
+  crumbs?.querySelectorAll('[data-offline-go]').forEach((link) => link.addEventListener('click', (event) => {
+    event.preventDefault();
+    const [id, sub = ''] = link.dataset.offlineGo.split('\n');
+    offlineGo(id || null, sub);
+  }));
+  paintOfflineMeter(shell);
+  const actions = $('#files-actions');
+  if (actions) actions.innerHTML = '';
+  if (!pin) {
+    const pins = [...engine.pins()].sort((a, b) => (a.projectName || '').localeCompare(b.projectName || '') || offlinePinName(a).localeCompare(offlinePinName(b)));
+    const edits = engine.edits();
+    const loose = edits.filter((edit) => !engine.covering(edit.projectId, edit.view, edit.path));
+    const editsIn = (p) => edits.filter((edit) => engine.covering(edit.projectId, edit.view, edit.path)?.pin.id === p.id);
+    const shows = `root\n${pins.map((p) => `${p.id}:${offlineMarkState(p)}:${p.checkedAt}`).join(',')}\n${edits.map((edit) => `${edit.id}:${edit.rev}:${edit.state}`).join(',')}`;
+    if (body.dataset.shows === shows) return;
+    body.dataset.shows = shows;
+    body.innerHTML = pins.length || loose.length ? `<ul class="files-list" role="list">${loose.map((edit) => `<li class="files-row kind-file" data-edit="${esc(edit.id)}" data-name="${esc(edit.name)}">
+        <a class="files-link" href="#" data-offline-go="edit:${esc(edit.id)}\n"><span class="files-icon">${FV.ICONS.file}</span>
+          <span class="files-name">${esc(edit.name)}</span><span class="offline-pin-meta">${esc([edit.projectName, FV.parts(edit.path).slice(0, -1).join('/'), KarmaxOffline.branchOf(edit.view) && `branch ${KarmaxOffline.branchOf(edit.view)}`].filter(Boolean).join(' · '))}</span>${offlineEditChipHtml(edit)}</a>
+        <span class="files-size">${esc(FV.formatBytes(new Blob([edit.content]).size))}</span></li>`).join('')}${pins.map((p) => `<li class="files-row kind-${p.kind === 'directory' ? 'directory' : 'file'}" data-pin="${esc(p.id)}" data-name="${esc(offlinePinName(p))}">
+        <a class="files-link" href="#" data-offline-go="${esc(p.id)}\n"><span class="files-icon">${p.kind === 'directory' ? FV.ICONS.directory : FV.ICONS.file}</span>
+          <span class="files-name">${esc(offlinePinName(p))}</span><span class="offline-pin-meta">${esc(offlinePinMeta(p))}</span>${offlineMarkHtml(p)}${editsIn(p).length ? offlineEditChipHtml(editsIn(p)[0]) : ''}</a>
+        <span class="files-size">${esc(FV.formatBytes(offlinePinSize(p)))}</span>
+        <button type="button" class="files-more" title="More" aria-label="More for ${esc(offlinePinName(p))}" aria-haspopup="menu" tabindex="-1">${FM_ICON.more}</button></li>`).join('')}</ul>`
+      : `<div class="files-status muted">${shell ? 'You’re offline. Files you keep offline show here.' : 'Nothing yet. Choose Available offline in a file’s or folder’s ⋯ menu.'}</div>`;
+    body.querySelectorAll('[data-offline-go]').forEach((link) => link.addEventListener('click', (event) => { event.preventDefault(); offlineGo(link.dataset.offlineGo.split('\n')[0], ''); }));
+    const menu = (row, at) => {
+      const p = engine.get(row.dataset.pin || '');
+      if (!p) return;
+      const file = p.kind === 'file' ? engine.node(p, '') : null;
+      openFilesMenu(at, [
+        ...(!shell && projectById(p.projectId) ? [{ label: 'Show on tavya', run: () => { S.offlineAt = null; go(filesRoute(p.projectId, p.path, p.view)); } }] : []),
+        ...(file?.hash ? [{ label: 'Open in…', run: () => openOfflineExternally(file, p.path) }] : []),
+        { label: 'Remove from this device', run: () => engine.unpin(p.id) },
+      ]);
+    };
+    body.querySelectorAll('.files-more').forEach((button) => button.addEventListener('click', () => menu(button.closest('.files-row'), button)));
+    body.querySelector('.files-list')?.addEventListener('contextmenu', (event) => {
+      const row = event.target.closest('.files-row');
+      if (!row) return;
+      event.preventDefault();
+      menu(row, { x: event.clientX, y: event.clientY });
+    });
+    wireOfflineListKeys(body);
+    return;
+  }
+  const node = engine.node(pin, at.sub);
+  const key = `${pin.id}\n${at.sub}\n${pin.revision}\n${offlineMarkState(pin)}\n${engine.edits().map((edit) => `${edit.id}:${edit.rev}:${edit.state}`).join(',')}`;
+  if (body.dataset.shows === key) return;
+  body.dataset.shows = key;
+  if (!node) { body.innerHTML = `<div class="files-status muted">Nothing here on this device.</div>`; return; }
+  const status = `<div class="offline-place">${offlineMarkHtml(pin)}<span>${esc(offlineMarkTitle(pin))}</span></div>`;
+  if (node.kind === 'directory') {
+    body.innerHTML = `${status}<div id="offline-listing"></div>`;
+    FV.render(body.querySelector('#offline-listing'), { ...node, path: at.sub }, { href: () => '#', raw: () => '', emptyRoot: 'Empty folder', shows: () => true });
+    body.querySelectorAll('#offline-listing .files-row').forEach((row) => {
+      const edit = engine.editFor(pin.projectId, pin.view, FV.join(pin.path, FV.join(at.sub, row.dataset.name)));
+      if (edit) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', offlineEditChipHtml(edit));
+    });
+    body.querySelectorAll('.files-link').forEach((link) => link.addEventListener('click', (event) => {
+      event.preventDefault();
+      offlineGo(pin.id, FV.join(at.sub, link.closest('.files-row').dataset.name));
+    }));
+    wireOfflineListKeys(body);
+    return;
+  }
+  await showOfflineFile(body, pin, node, status);
+}
+function wireOfflineListKeys(body) {
+  const links = [...body.querySelectorAll('.files-link')];
+  body.querySelector('.files-list')?.addEventListener('keydown', (event) => {
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+    event.preventDefault();
+    const at = links.indexOf(document.activeElement);
+    links[Math.max(0, Math.min(links.length - 1, at < 0 ? 0 : at + (event.key === 'ArrowDown' ? 1 : -1)))]?.focus();
+  });
+}
+function offlineGo(pinId, sub = '') {
+  const at = offlineState();
+  at.pin = pinId || null;
+  at.sub = pinId ? sub : '';
+  const body = $('#files-body');
+  if (body) delete body.dataset.shows;
+  paintOfflineView();
+}
+// Backspace on the Offline view: one folder up, then the pins.
+function offlineUp() {
+  const at = offlineState();
+  if (!at.pin) return false;
+  if (at.sub) offlineGo(at.pin, FV.parent(at.sub)); else offlineGo(null);
+  return true;
+}
+// A file from this device's copy, in the Files viewer; "Open in…" hands it to the OS.
+async function showOfflineFile(body, pin, node, status) {
+  const engine = offlineFiles();
+  const shows = () => body.isConnected && offlineState().pin === pin.id && body.dataset.shows?.startsWith(`${pin.id}\n${offlineState().sub}\n`);
+  // An edit waiting to upload is what this device shows of the file.
+  const edit = engine.editFor(pin.projectId, pin.view, node.path);
+  let bytes;
+  try { bytes = edit ? { blob: new Blob([edit.content]) } : await engine.bytes(node.hash); }
+  catch (error) { body.innerHTML = `${status}<div class="files-status error" role="alert">${esc(plainError(error?.message || 'Couldn’t read the copy'))}</div>`; return; }
+  if (!shows()) return;
+  renderOfflineText(body, { projectId: pin.projectId, view: pin.view, path: node.path, version: node.version, projectName: pin.projectName,
+    node: { ...node, size: edit ? bytes.blob.size : node.size } }, edit, bytes, status, shows);
+}
+// An edit no pin holds: its own place in the Offline view, until it uploads or is discarded.
+function paintLooseEdit(body, edit) {
+  const crumbs = $('#offline-crumbs');
+  if (crumbs) {
+    crumbs.innerHTML = `<a class="files-crumb files-crumb-root" href="#" data-offline-go="" title="What this device keeps">This device</a><span class="files-sep" aria-hidden="true">/</span><a class="files-crumb" href="#" aria-current="page">${esc(edit.name)}</a>`;
+    crumbs.querySelector('[data-offline-go]').addEventListener('click', (event) => { event.preventDefault(); offlineGo(null); });
+  }
+  const key = `edit:${edit.id}\n\n${edit.rev}:${edit.state}`;
+  if (body.dataset.shows === key) return;
+  body.dataset.shows = key;
+  const shows = () => body.isConnected && body.dataset.shows === key;
+  const bytes = { blob: new Blob([edit.content]) };
+  renderOfflineText(body, { projectId: edit.projectId, view: edit.view, path: edit.path, version: edit.base, projectName: edit.projectName,
+    node: { path: edit.path, kind: 'file', size: bytes.blob.size, version: edit.base } }, edit, bytes, '', shows);
+}
+// A file of the Offline view in the Files viewer, from the device's copy or its
+// waiting edit; text gets Edit (saved here, uploaded when tavya answers).
+function renderOfflineText(body, place, edit, bytes, status, shows) {
+  const engine = offlineFiles();
+  const node = place.node;
+  const name = FV.parts(place.path).pop();
+  const actions = $('#files-actions');
+  const opensEdit = edit && engine.canOpenEdit();
+  // An edit's text gets a URL of its own (Raw, Download), the last one let go.
+  if (bytes.blob && !bytes.url) {
+    if (renderOfflineText.url) URL.revokeObjectURL(renderOfflineText.url);
+    bytes.url = renderOfflineText.url = URL.createObjectURL(bytes.blob);
+  }
+  if (actions && (node.hash || opensEdit)) {
+    actions.innerHTML = `<button type="button" class="btn sm" id="offline-open" title="Open in another app">Open in…</button>`;
+    $('#offline-open').addEventListener('click', () => opensEdit ? engine.openEdit(edit.id, name).catch((error) => filesFail(error)) : openOfflineExternally(node, node.path));
+  }
+  body.innerHTML = `${status}<div id="offline-file"></div>`;
+  paintOfflineEditBar(edit);
+  const offline = {
+    save: async (content) => {
+      await engine.saveEdit({ projectId: place.projectId, view: place.view, path: place.path, base: edit?.base || place.version, content, name, projectName: place.projectName });
+      toast('Saved on this device · uploads when online');
+      offlineSync();
+    },
+    close: () => { body.querySelector('#files-editor')?.remove(); delete body.dataset.shows; paintOfflineView(); },
+  };
+  FV.render(body.querySelector('#offline-file'), { ...node, path: node.path }, {
+    href: () => '#', raw: () => bytes.url || '', shows, from: null,
+    // The copy's bytes; text unless the first 8 KB hold a NUL, as files/raw decides.
+    fetch: async () => {
+      const blob = bytes.blob || await (await fetch(bytes.url)).blob();
+      const head = new Uint8Array(await blob.slice(0, 8192).arrayBuffer());
+      return new Response(blob, { headers: { 'content-type': head.includes(0) ? 'application/octet-stream' : 'text/plain; charset=utf-8' } });
+    },
+    markdown: (el, text, after) => mountMarkdownSurface(el, (math) => renderMarkdown(text, { math }), after),
+    markdownTools: texToggleHtml(), wireTools: wireTexToggles, copy: (text) => copyToClipboard(text).then(() => toast('Copied')), errorText: plainError,
+    ...(place.version ? { textTools: filesEditButtonHtml(), onText: (target, text) => {
+      target.querySelector('#files-edit')?.addEventListener('click', () => openFilesEditor(place.projectId, node, text, offline));
+    } } : {}),
+  });
+}
+// "1.2 GB of 2 GB", the limit chosen beside it.
+async function paintOfflineMeter(shell) {
+  const engine = offlineFiles();
+  const meter = $('#offline-meter');
+  if (!engine || !meter) return;
+  if (shell) {
+    const { checkedAt } = engine.status();
+    meter.innerHTML = `<span class="offline-pill" title="Shows what this device keeps. Reconnects by itself.">Offline · checked ${esc(checkedAt ? fmtAgo(checkedAt) : 'never')}</span>`;
+    return;
+  }
+  const { used, limit } = await engine.usage();
+  const options = [...new Set([...OFFLINE_LIMITS, limit])].sort((a, b) => a - b);
+  meter.innerHTML = `<span class="offline-meter-bar" aria-hidden="true"><span style="width:${Math.min(100, Math.round(used / limit * 100))}%"></span></span>
+    <span>${esc(FV.formatBytes(used))} of</span>
+    <select id="offline-limit" class="offline-limit" aria-label="Limit on this device" title="Space this device may use for offline files">${options.map((bytes) =>
+      `<option value="${bytes}"${bytes === limit ? ' selected' : ''}>${esc(FV.formatBytes(bytes))}</option>`).join('')}</select>`;
+  meter.querySelector('#offline-limit').addEventListener('change', (event) => engine.setLimit(Number(event.target.value)).catch(() => {}));
+}
+
+// Without a network the app opens here instead of the offline page: Files, pins only.
+async function renderOfflineShell() {
+  document.body.classList.remove('landing-active');
+  document.title = `Offline · ${siteName()}`;
+  S.tab = 'offline';
+  $('#app').innerHTML = `<div class="offline-shell">${offlineViewHtml({ shell: true })}</div>`;
+  await wireOfflineView({ shell: true });
+  // Back online: the console proper (the service worker never serves a stale one online).
+  window.addEventListener('online', () => location.reload(), { once: true });
+  offlineFiles()?.on(() => paintOfflineMeter(true));
+}
+
+// A page showing a task's or another branch's version (the wiki, Files) says
+// which branch, with one click back to the default.
+const BRANCH_ICON = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="8" r="2.5"/><path d="M6 8.5v7"/><path d="M18 10.5c0 4-6 3-11 5.5"/></svg>';
+// (The picker beside it names the task and attempt; this names the branch.)
+function branchNoticeHtml({ branch, defaultName, defaultHref }) {
+  return `<div class="branch-notice" role="status">${BRANCH_ICON}<span class="branch-notice-text">On <code title="Branch">${esc(branch)}</code></span>
+    <a class="btn sm branch-notice-default" data-spa href="${esc(defaultHref)}">Switch to ${esc(defaultName)}</a></div>`;
+}
+// Files in a task's or a branch's view: the source chip already names the
+// branch; one click beside it goes back to the default.
+function filesToDefaultHtml(pid, node) {
+  const view = filesShownView();
+  if (!view.startsWith('task:') && !view.startsWith('branch:')) return '';
+  const defaults = [...new Set((filesState().views.get(pid)?.data?.repositories || []).filter((r) => r.role !== 'project-wiki').map((r) => r.default))];
+  if (view.startsWith('branch:') && defaults.length === 1 && view.slice(7) === defaults[0]) return '';
+  const name = defaults.length === 1 ? defaults[0] : 'default branches';
+  return `<a class="btn sm files-to-default" data-spa href="${esc(filesRoute(pid, node.path || S.filesPath || '', ''))}" title="Show ${esc(name)}${node.view?.kind === 'task' && node.view.branch ? ` instead of ${esc(node.view.branch)}` : ''}">Switch to ${esc(name)}</a>`;
+}
+// The view the page shows: a `from` link's is what the server resolved it to
+// (its task's view, or the default), read back from the place it answered.
+function filesShownView(view = S.filesView || '') {
+  if (!view.startsWith('from:')) return view;
+  const shown = S.filesNode?.view;
+  return shown?.kind === 'task' && shown.key ? `task:${shown.key}` : '';
 }
 
 // ── Files: which tree (the view picker) ──
@@ -21572,8 +24769,10 @@ function artifactGalleryLinks(item) {
 // else as last saved (each checkout's commit plus its uncommitted files).
 function filesViewLabelHtml(pid, view) {
   const info = S.filesViewInfo?.[`${pid}\n${view || ''}`];
-  const [kind, ...rest] = String(view || '').split(':');
-  const value = rest.join(':');
+  let [kind, ...rest] = String(view || '').split(':');
+  let value = rest.join(':');
+  // A `from` link shows its task's view, or the default once that has landed.
+  if (kind === 'from') [kind, value] = info?.kind === 'task' ? ['task', info.key || value] : ['', ''];
   const branchIcon = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="8" r="2.5"/><path d="M6 8.5v7"/><path d="M18 10.5c0 4-6 3-11 5.5"/></svg>';
   const caret = '<span class="files-view-caret" aria-hidden="true">▾</span>';
   if (kind === 'task') {
@@ -21581,9 +24780,11 @@ function filesViewLabelHtml(pid, view) {
     const mode = info?.mode === 'live' ? '<span class="files-view-state live" title="Running: what its agent has written so far">Live</span>'
       : info?.mode === 'saved' ? `<span class="files-view-state" title="As it was when the task last paused">${esc(relativeTimeShort(info.savedAt))}</span>`
         : info?.mode === 'published' ? '<span class="files-view-state" title="Not saved yet: its branch as pushed to GitHub">On GitHub</span>' : '';
-    return `${FV.ICONS.directory}<span class="files-view-name">#${esc(value)} ${esc(info?.title || task?.title || '')}</span>${mode}${caret}`;
+    const label = info?.label || `#${task?.num ?? value}`;
+    return `${FV.ICONS.directory}<span class="files-view-name">${esc(label)} ${esc(info?.title || task?.title || '')}</span>${mode}${caret}`;
   }
   if (kind === 'branch') return `${branchIcon}<span class="files-view-name">${esc(value)}</span>${caret}`;
+  if (view === 'offline') return `${OFFLINE_ICON}<span class="files-view-name">Available offline</span>${caret}`;
   const views = filesState().views.get(pid)?.data;
   const defaults = [...new Set((views?.repositories || []).filter((r) => r.role !== 'project-wiki').map((r) => r.default))];
   return `${branchIcon}<span class="files-view-name">${esc(defaults.length === 1 ? defaults[0] : 'Default branches')}</span>${caret}`;
@@ -21630,7 +24831,8 @@ async function openFilesViewPicker(pid) {
   const close = () => { menu.remove(); button.setAttribute('aria-expanded', 'false'); document.removeEventListener('pointerdown', outside, true); };
   const outside = (event) => { if (!menu.contains(event.target) && event.target !== button && !button.contains(event.target)) close(); };
   document.addEventListener('pointerdown', outside, true);
-  const pick = (value) => { close(); go(filesRoute(pid, S.filesPath, value)); };
+  // The Offline view starts at what the device keeps; other views keep the place.
+  const pick = (value) => { close(); go(filesRoute(pid, value === 'offline' ? '' : S.filesPath, value)); };
   const paint = () => {
     const query = input.value.trim().toLowerCase();
     const shown = options.filter((option) => !query || option.search.includes(query));
@@ -21638,7 +24840,7 @@ async function openFilesViewPicker(pid) {
     let group = '';
     list.innerHTML = shown.map((option, i) => {
       const head = option.group !== group ? `<li class="files-view-group" role="presentation">${esc((group = option.group))}</li>` : '';
-      return `${head}<li role="option" data-i="${i}" aria-selected="${i === active}" class="${option.value === (S.filesView || '') ? 'current' : ''}">
+      return `${head}<li role="option" data-i="${i}" aria-selected="${i === active}" class="${option.value === filesShownView() ? 'current' : ''}">
         <span class="files-view-option">${option.html}</span>${option.note ? `<span class="files-view-note">${esc(option.note)}</span>` : ''}</li>`;
     }).join('') || '<li class="files-view-note">Nothing matches</li>';
     list.querySelectorAll('[role="option"]').forEach((row) => {
@@ -21666,14 +24868,19 @@ async function openFilesViewPicker(pid) {
     for (const repo of repos) for (const branch of repo.branches) branches.set(branch, [...(branches.get(branch) || []), repo.name]);
     options = [
       { group: 'Default', value: '', search: `${defaults.join(' ')} default`.toLowerCase(), html: esc(defaults.length === 1 ? defaults[0] : 'Default branches'), note: 'Where new tasks start' },
-      ...(views.tasks || []).map((task) => ({ group: 'Tasks', value: `task:${task.num ?? task.id}`, search: `#${task.num} ${task.title} ${task.branch || ''}`.toLowerCase(),
-        html: `<span class="files-view-num">#${esc(task.num ?? '')}</span> ${esc(task.title)}${task.live ? ' <span class="files-view-state live">Live</span>' : ''}` })),
+      // Every attempt of a task, its principal first (src/platform/task-branch-views.ts).
+      ...(views.tasks || []).map((task) => ({ group: 'Tasks', value: `task:${task.key ?? task.num ?? task.id}`,
+        search: `${task.label ?? `#${task.num}`} ${task.title} ${task.branch || ''}`.toLowerCase(),
+        html: `<span class="files-view-num" title="${esc(task.principal === false ? `${task.branch} · not the principal attempt` : task.branch || '')}">${esc(task.label ?? `#${task.num ?? ''}`)}</span> ${esc(task.title)}${task.live ? ' <span class="files-view-state live">Live</span>' : ''}` })),
       ...[...branches].filter(([branch]) => !(defaults.length === 1 && branch === defaults[0]) && !/^tavya\/task_|^karmax\/task_/.test(branch))
         .map(([branch, inRepos]) => ({ group: 'Branches', value: `branch:${branch}`, search: branch.toLowerCase(), html: esc(branch),
           note: repos.length > 1 && inRepos.length < repos.length ? inRepos.join(', ') : '' })),
     ];
     if (views.error) options.push({ group: 'Branches', value: S.filesView || '', search: '', html: `<span class="files-view-note">${esc(plainError(views.error))}</span>` });
-    active = Math.max(0, options.findIndex((option) => option.value === (S.filesView || '')));
+    // What this device keeps (the apps).
+    if (offlineFiles()) options.push({ group: 'This device', value: 'offline', search: 'available offline device', html: 'Available offline',
+      note: `${offlineFiles().pins().length} kept` });
+    active = Math.max(0, options.findIndex((option) => option.value === filesShownView()));
     paint();
     const label = $('#files-view');
     if (label) label.innerHTML = filesViewLabelHtml(pid, S.filesView);
@@ -21761,20 +24968,29 @@ function wikiView(proj) {
   // The branch picker shows only once there is another branch or task to view.
   return `<div class="organization-settings wiki-page"><div class="settings-header">${scopeTitle(proj ? 'Project wiki' : 'Organization wiki', info.title)}${proj ? `<label class="wiki-view-picker" title="Show this wiki on another branch, or live in a task's checkout"${wikiViewChoices(proj) ? '' : ' hidden'}>
       <span>Viewing</span><select id="wiki-view-select">${wikiViewOptionsHtml(proj)}</select></label>` : ''}</div>
+    ${proj ? '<div id="wiki-branch-notice"></div>' : ''}
     <div class="settings-layout"><nav class="settings-nav wiki-nav" id="wiki-nav" aria-label="Wiki entries"></nav>
     <div class="settings-content" id="wiki-pane"></div></div></div>`;
 }
 
-// The default branch, every task whose checkout can still be opened, and the
-// other branches. The current view is always an option, even before (or
-// without) the server's list, so the control never misstates what is shown.
+// The default branch, every attempt of a task whose checkout can still be
+// opened (each task's principal attempt first, labelled "#123 · attempt 2"
+// when it has several: src/platform/task-branch-views.ts), and the other
+// branches. The current view is always an option, even before (or without)
+// the server's list, so the control never misstates what is shown.
 function wikiViewOptionsHtml(proj) {
   const refs = S.wikiRefs?.[proj.id]?.data;
-  const view = S.wikiView || '';
-  const tasks = (refs?.tasks || []).map((task) => ({ value: `task:${task.num ?? task.id}`,
-    label: `#${task.num ?? '–'} ${task.title}`, title: task.branch }));
+  let view = S.wikiView || '';
+  const tasks = (refs?.tasks || []).map((task) => ({ id: task.id, value: `task:${task.key ?? task.num ?? task.id}`,
+    label: `${task.label ?? `#${task.num ?? '–'}`} ${task.title}`, title: task.principal === false ? `${task.branch} · not the principal attempt` : task.branch }));
   const branches = (refs?.branches || []).filter((branch) => branch !== refs.defaultBranch)
     .map((branch) => ({ value: `branch:${branch}`, label: branch }));
+  // A task's link shows what the server resolved it to: that attempt's view, or the default.
+  if (view.startsWith('from:')) {
+    const shown = wikiNoticeShown?.proj.id === proj.id && wikiNoticeShown.view?.taskId
+      ? tasks.find((option) => option.id === wikiNoticeShown.view.taskId)?.value : '';
+    view = shown || '';
+  }
   if (view && ![...tasks, ...branches].some((option) => option.value === view)) {
     const key = view.slice(view.indexOf(':') + 1);
     if (view.startsWith('task:')) {
@@ -21806,6 +25022,7 @@ function loadWikiRefs(proj) {
     const refresh = () => {
       select.innerHTML = wikiViewOptionsHtml(proj);
       select.closest('.wiki-view-picker').hidden = !wikiViewChoices(proj);
+      if (wikiNoticeShown?.proj.id === proj.id) paintWikiBranchNotice(proj, wikiNoticeShown.view, wikiNoticeShown.entry);
     };
     if (document.activeElement === select) select.addEventListener('blur', refresh, { once: true });
     else refresh();
@@ -21817,6 +25034,8 @@ function wikiUrl(info, suffix = '', params = {}) {
   const url = new URL(`${info.base}${suffix}`, location.origin);
   if (info.taskId) url.searchParams.set('taskId', info.taskId);
   else if (info.view?.startsWith('branch:')) url.searchParams.set('branch', info.view.slice(7));
+  // A task's link: the server resolves it on every read (its branch until it lands, else the default).
+  else if (info.view?.startsWith('from:')) url.searchParams.set('from', info.view.slice(5));
   for (const [key, value] of Object.entries(params)) if (value != null && value !== '') url.searchParams.set(key, value);
   return `${url.pathname}${url.search}`;
 }
@@ -21909,7 +25128,7 @@ async function wireWikiView(proj) {
     if (info.view.startsWith('task:')) {
       const taskKey = info.view.slice(5);
       info.taskId = wikiTaskIds.get(`${proj.id}:${taskKey}`)
-        || (S.wikiRefs?.[proj.id]?.data?.tasks || []).find((task) => String(task.num) === taskKey)?.id
+        || (S.wikiRefs?.[proj.id]?.data?.tasks || []).find((task) => String(task.key ?? task.num) === taskKey || task.id === taskKey)?.id
         || await resolveProjectTaskKey(proj.id, taskKey);
       if (!current()) return;
       if (!info.taskId) { nav.textContent = ''; pane.innerHTML = '<span class="task-sub">Task not found.</span>'; return; }
@@ -21950,6 +25169,7 @@ async function wireWikiView(proj) {
     if (!current()) return;
     indexData = data;
     paintNav(data);
+    if (proj) paintWikiBranchNotice(proj, data.view, sel);
     if (!sel) renderWikiHome(info, proj, pane, data);
   }, (error) => {
     if (current() && !sel) pane.innerHTML = `<span class="task-sub">${inlineErrorHtml(error)}</span>`;
@@ -21969,6 +25189,26 @@ async function wireWikiView(proj) {
     if (read.page) renderWikiPage(info, proj, pane, { ...read.page, _wikiWritable: read.view?.writable !== false });
     else fallback();
   }, (error) => { if (current()) fallback(error); });
+}
+
+// The wiki on another branch than the default says which, with the way back.
+let wikiNoticeShown = null; // what the notice last described, repainted when the picker's list (the default branch's name) arrives
+function paintWikiBranchNotice(proj, view, entry) {
+  const box = $('#wiki-branch-notice');
+  wikiNoticeShown = { proj, view, entry };
+  if (!box) return;
+  const refs = S.wikiRefs?.[proj.id]?.data;
+  const defaultBranch = refs?.defaultBranch || 'main';
+  // A task view whose version no longer exists reads the default branch instead, and says why (the server's words).
+  box.innerHTML = view?.gone ? `<div class="branch-notice" role="status">${BRANCH_ICON}<span class="branch-notice-text">${esc(view.notice || `This task’s branch is gone; showing ${view.branch || defaultBranch}`)}</span></div>`
+    : view?.branch && (view.taskId || view.branch !== defaultBranch)
+      ? branchNoticeHtml({ branch: view.branch, defaultName: defaultBranch, defaultHref: wikiRoute(proj.id, '', entry) }) : '';
+  // A task's link: the picker shows the view it resolved to.
+  const select = $('#wiki-view-select');
+  if (S.wikiView?.startsWith('from:') && select && document.activeElement !== select) {
+    select.innerHTML = wikiViewOptionsHtml(proj);
+    select.closest('.wiki-view-picker').hidden = !wikiViewChoices(proj);
+  }
 }
 
 // Everything above the frontmatter fence is metadata; render only the body.
@@ -22158,11 +25398,32 @@ function wikiRefHref(ref, projectId) {
   return `${base}${ref.kind === 'page' ? `#${encodeURIComponent(ref.value)}` : ''}`;
 }
 
+// Rendered Markdown whose [[proj:…]]/[[org:…]] references link to their wiki
+// pages; one in code, or already in a link, stays text.
+function withWikiRefLinks(html, projectId) {
+  let quoted = 0;
+  return String(html).split(/(<[^>]*>)/).map((part) => {
+    if (part.startsWith('<')) {
+      if (/^<(code|pre|a)\b/i.test(part)) quoted++;
+      else if (/^<\/(code|pre|a)>/i.test(part)) quoted = Math.max(0, quoted - 1);
+      return part;
+    }
+    if (quoted) return part;
+    // Matched on the whole run of text, so `code` in plain text stays text too.
+    let out = '', at = 0;
+    for (const ref of wikiRefMatches(part)) {
+      out += `${part.slice(at, ref.start)}<a href="${esc(wikiRefHref(ref, projectId))}" class="wiki-ref-link" data-app-link>${ref.raw}</a>`;
+      at = ref.end;
+    }
+    return out + part.slice(at);
+  }).join('');
+}
+
 // A transparent textarea remains the real editable/accessibility surface; its
 // mirrored backdrop paints just the recognized ranges. Because both decoration
 // and click handling consume wikiRefMatches, code examples can never become
 // links by disagreeing with the parser.
-function wireWikiRefDecoration(ta, projectId, signal) {
+function wireWikiRefDecoration(ta, projectOf, signal) {
   if (ta.dataset.wrDecorated) return;
   ta.dataset.wrDecorated = '1';
   const shell = document.createElement('div');
@@ -22218,7 +25479,8 @@ function wireWikiRefDecoration(ta, projectId, signal) {
     if (!ref) return;
     event.preventDefault();
     event.stopPropagation();
-    window.open(wikiRefHref(ref, projectId), '_blank', 'noopener');
+    const projectId = projectOf();
+    window.open(wikiRefHref(ref, typeof projectId === 'string' ? projectId : S.projectId), '_blank', 'noopener');
   }, { signal });
   if (typeof ResizeObserver !== 'undefined') {
     const observer = new ResizeObserver(sync);
@@ -22300,14 +25562,16 @@ function sweepWikiMentionWirings() {
   }
 }
 
+// `projectId`: the project whose wiki [[proj:…]] names, or a function giving
+// it (Ask's, possibly a promise while it is being read).
 function wireWikiMention(ta, projectId) {
   if (!ta || !projectId || ta.dataset.wmWired) return;
   ta.dataset.wmWired = '1';
   sweepWikiMentionWirings();
   const controller = new AbortController();
   const { signal } = controller;
-  wireWikiRefDecoration(ta, projectId, signal);
-  const orgId = projectById(projectId)?.organizationId;
+  const projectOf = typeof projectId === 'function' ? projectId : () => projectId;
+  wireWikiRefDecoration(ta, projectOf, signal);
   let menu = null, items = [], active = 0, token = null, seq = 0;
 
   const close = () => { menu?.remove(); menu = null; items = []; token = null; };
@@ -22333,6 +25597,8 @@ function wireWikiMention(ta, projectId) {
 
   const fetchSuggestions = async (q) => {
     const { scopes, q: search } = parseQuery(q);
+    const projectId = await Promise.resolve(projectOf()).catch(() => null);
+    const orgId = projectById(projectId)?.organizationId || S.organizationId;
     const per = await Promise.all(scopes.map((scope) => {
       const id = scope === 'project' ? projectId : orgId;
       if (!id) return Promise.resolve([]);
@@ -24370,23 +27636,18 @@ function agentAccountsCard() {
       <div id="cred-editor-global">Loading…</div>
       <div class="section-h" id="account-add">Add an account</div>
       <div class="setting-rows ruled account-add">
-      <div class="setting-row"><span class="setting-label">Subscription ${policyTip('Sign in with a Claude, ChatGPT/Codex or Grok subscription.')}</span>
+      <div class="setting-row"><span class="setting-label">Subscription ${policyTip(`Sign in with your own ${subscriptionLoginNames().join(', ').replace(/, ([^,]*)$/, ' or $1')} subscription. Other plans can't run unattended under their terms: add that vendor's API key instead.`)}</span>
         <div class="setting-value">
-          <select id="login-provider" aria-label="Subscription"><option value="claude">Claude Code</option><option value="codex">Codex</option><option value="opencode">OpenCode</option></select>
-          <select id="login-opencode-target" hidden title="Subscription routed through OpenCode">
-            <option value="xai|xAI Grok OAuth (Headless / Remote / VPS)">SuperGrok / Grok or X Premium (device code)</option>
-            <option value="xai|xAI Grok OAuth (SuperGrok Subscription)">SuperGrok / Grok or X Premium (local browser)</option>
-          </select>
+          <select id="login-provider" aria-label="Subscription">${subscriptionLogins().map(([id, name]) => `<option value="${id}">${esc(name)}</option>`).join('')}</select>
           <input id="login-name" placeholder="Name, e.g. personal" aria-label="Account name" class="grow" />
         </div>
         <span class="setting-actions"><button class="btn sm primary" id="login-connect">Connect</button></span>
       </div>
       <div id="login-result" class="account-add-note"></div>
-      <div id="login-opencode-note" hidden class="account-add-note">Kimi and Google consumer subscriptions can’t be used here; add a Kimi or Google API key instead.</div>
       <div class="setting-row"><span class="setting-label">API key</span>
         <div class="setting-value">
           <select id="acct-provider" aria-label="Model provider" class="account-provider"><option value="" disabled selected>Provider</option>
-            ${API_KEY_PROVIDERS.map((id) => `<option value="${id}">${ACCOUNT_PROVIDER_LABELS[id]}</option>`).join('')}<option value="other">Other…</option></select>
+            ${apiKeyProviders().map((id) => `<option value="${id}">${ACCOUNT_PROVIDER_LABELS[id]}</option>`).join('')}<option value="other">Other…</option></select>
           <input id="acct-provider-other" hidden placeholder="Provider id, e.g. togetherai" aria-label="Other model provider" class="account-provider" spellcheck="false" />
           <input id="acct-name" placeholder="Name, e.g. work" aria-label="Account name" class="grow" />
           <input id="acct-key" type="password" placeholder="Key" aria-label="API key" class="grow" />
@@ -25429,11 +28690,22 @@ function credentialRequestTaskLink(request) {
   const task = request.task || taskRecord(request.taskId);
   if (!task) return `<span class="mono">${esc(request.taskId)}</span>`;
   const project = projectById(task.projectId);
-  const key = task.num != null ? task.num : task.id;
   const label = `${task.num != null ? `#${task.num} · ` : ''}${task.title}`;
   return project
-    ? `<a data-spa href="${projectBase(project.id)}/tasks/${encodeURIComponent(key)}/checkin">${esc(label)}</a>`
+    ? `<a data-spa href="${esc(taskUrl(task.id, task))}">${esc(label)}</a>`
     : `<span>${esc(label)}</span>`;
+}
+
+// Who decided a request (the GET routes' `decidedBy`, src/platform/decision-maker.ts):
+// a person by name, a task's agent linked to its task. Decisions recorded before
+// agents were told apart from the person they act for show that person.
+function decidedByHtml(request) {
+  const maker = request.decidedBy;
+  if (!maker) return '';
+  // Linked only when the console knows its project (it may be another project's).
+  const task = maker.taskId && taskRecord(maker.taskId);
+  const who = task ? `<a data-spa href="${esc(taskUrl(task.id, task))}">${esc(maker.label)}</a>` : esc(maker.label);
+  return `<span class="task-sub">by ${who}</span>`;
 }
 
 // The vault item chosen for each unbound credential request, by request id. It
@@ -25478,17 +28750,20 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
             ${request.dismissed ? ignoredChip() : ''}
           </div>
           ${requestReasonLine(request, request.why, inTask)}
+          ${request.asksAgain ? `<div class="approval-request-help">Asked again: ${esc(request.asksAgain)}</div>` : ''}
           ${subTaskAskLine(request)}
           ${request.kind === 'reset' ? `<div class="approval-request-help">Update it in the vault or send the task a reset code, then allow it; ${siteNameMarkup()} resumes the agent.</div>`
             : request.mode === 'reveal' ? `<div class="approval-request-warn">The agent will see it in plain text: it goes to the model provider and may end up in training data.</div>`
             : item?.type === 'passkey' ? '' : `<div class="approval-request-warn caution">The agent never sees it, but a misbehaving agent could still misuse it, e.g. on a malicious site.</div>`}
         </div>
         <div class="approval-request-actions">
-          ${request.itemId ? '' : `<a class="vreq-add" data-spa href="${globalRoute('organization')}#settings-payments" data-domain="${esc(request.domain || '')}" data-name="${esc(request.name || '')}" title="Add it in Settings → Passwords &amp; payments">Add to vault</a>
+          ${request.itemId || !mayApproveRequest(request) ? '' : `<a class="vreq-add" data-spa href="${globalRoute('organization')}#settings-payments" data-domain="${esc(request.domain || '')}" data-name="${esc(request.name || '')}" title="Add it in Settings → Passwords &amp; payments">Add to vault</a>
           <button type="button" class="btn sm vreq-pick" aria-haspopup="dialog"><span>Vault credentials</span><span class="tf-vault-count">${bound ? esc(bound.label) : 'Choose…'}</span></button>`}
-          ${choices.map(([act, label, tip, cls]) => `<button class="btn sm${cls ? ` ${cls}` : ''}" data-vreq-act="${act}" title="${esc(tip)}" ${unbound && act !== 'deny' ? 'disabled' : ''}>${label}</button>`).join('')}
-          ${request.dismissed ? '' : ignoreRequestButton('data-vreq-act')}
-          ${policyTip(choices.map(([, label, tip]) => `${label}: ${tip}`).join('\n'))}
+          ${choices.filter(([act]) => act === 'deny' ? mayDenyRequest(request) : mayApproveRequest(request))
+            .map(([act, label, tip, cls]) => `<button class="btn sm${cls ? ` ${cls}` : ''}" data-vreq-act="${act}" title="${esc(tip)}" ${unbound && act !== 'deny' ? 'disabled' : ''}>${label}</button>`).join('')}
+          ${mayApproveRequest(request) ? '' : waitingOnHtml(request)}
+          ${request.dismissed || !mayDenyRequest(request) ? '' : ignoreRequestButton('data-vreq-act')}
+          ${mayApproveRequest(request) ? policyTip(choices.map(([, label, tip]) => `${label}: ${tip}`).join('\n')) : ''}
         </div>
       </div>`;
     }).join('')
@@ -25497,7 +28772,8 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
     ? `<div class="approval-history"><div class="section-h">Recent decisions</div>${recent.map((request) =>
       `<div class="approval-history-row"><span class="chip ${request.status === 'denied' ? 'failed' : 'done'}">${esc(request.status)}</span>
         <span>${request.itemId ? esc(itemLabel(request.itemId)) : esc(request.domain || request.name || '?')}</span>
-        <span class="task-sub">${esc(({ once: 'Allowed once', task: 'Allowed for this task', always: 'Always allowed', deny: 'Denied', dismiss: 'Ignored' })[request.resolution?.action] || request.resolution?.action || '')}</span></div>`).join('')}</div>`
+        <span class="task-sub">${esc(({ once: 'Allowed once', task: 'Allowed for this task', always: 'Always allowed', deny: 'Denied', dismiss: 'Ignored' })[request.resolution?.action] || request.resolution?.action || '')}</span>
+        ${decidedByHtml(request)}</div>`).join('')}</div>`
     : '';
   return pendingHtml + history;
 }
@@ -25508,13 +28784,38 @@ function requestReasonLine(request, reason, inTask) {
   return parts.length ? `<div class="task-sub">${parts.join(' — ')}</div>` : '';
 }
 
-// "Give the agent this permission?", "…these 2 permissions and projects?",
-// "…access to this project?" — a request may add projects and nothing else.
-function permissionAskTitle(request) {
-  const caps = request.capabilities.length;
-  const projects = request.projectIds?.length || 0;
-  if (!caps) return `Give the agent access to ${projects === 1 ? 'this project' : `these ${projects} projects`}?`;
-  return `Give the agent ${caps === 1 ? 'this permission' : `these ${caps} permissions`}${projects ? ' and projects' : ''}?`;
+// What a permission request grants, as the gateway words it for every place
+// that shows one (src/domain/permission-ask.ts): "Let #1060's agent work in
+// admin_docs too (as Developer)?", every project and permission in its tooltip.
+function permissionAskHtml(request, className) {
+  const ask = request.ask || {};
+  return `<span class="${className}"${ask.detail ? ` title="${esc(ask.detail)}"` : ''}>${esc(ask.question || 'Allow this permission request?')}</span>`;
+}
+
+// What an authorization request grants, in the gateway's words (authorizationAsk
+// there), its vault credentials by name for those who may see them. `link`:
+// the task whose agent asked, linked in the words.
+function authorizationAskHtml(request, items, className, { link = false } = {}) {
+  const ask = request.ask || {};
+  const { taskId, label } = (link && ask.asker) || {};
+  let question = esc(ask.question || `Give this task ${authorizationSummary(request.authorization,
+    S.projects.filter((project) => project.organizationId === request.organizationId))}?`);
+  if (taskId) question = question.replace(esc(label), () => `<a data-spa href="${esc(taskUrl(taskId))}">${esc(label)}</a>`);
+  const credentials = requestedCredentialIds(request).map((id) => (items || []).find((item) => item.id === id)?.label).filter(Boolean);
+  return `<span class="${className}"${ask.detail ? ` title="${esc(ask.detail)}"` : ''}>${question}${
+    credentials.map((name) => ` <span class="chip" title="Vault credential">${esc(name)}</span>`).join('')}</span>`;
+}
+// Approving a task waiting for approval also starts it.
+function authorizationApproveLabel(request) { return request.target?.queueAfterApproval ? 'Approve' : 'Allow'; }
+function authorizationApproveTip(request) { return request.target?.queueAfterApproval ? 'Grant it and run the task' : 'Give this task the access shown'; }
+
+// Who may answer a request, as its GET route says for the reader (task #1093):
+// anyone whose authority covers it, routed or not. A reader who may not sees
+// whom it waits on instead of buttons that would be refused.
+function mayApproveRequest(request) { return request.mayApprove !== false; }
+function mayDenyRequest(request) { return request.mayDeny !== false; }
+function waitingOnHtml(request) {
+  return request.waitingOn ? `<span class="task-sub" title="Only they can decide this">Waiting on ${esc(request.waitingOn)}</span>` : '';
 }
 
 function permissionRequestRows(requests, { historyLimit = 20, inTask = false } = {}) {
@@ -25522,30 +28823,27 @@ function permissionRequestRows(requests, { historyLimit = 20, inTask = false } =
   const recent = requests.filter((request) => request.status !== 'pending').slice(-historyLimit).reverse();
   const pendingHtml = pending.map((request) => `<div class="approval-request${request.dismissed ? ' approval-request-dismissed' : ''}" data-preq="${esc(request.id)}">
     <div class="approval-request-main">
-      <div class="approval-request-title">${permissionAskTitle(request)}
+      <div class="approval-request-title">${permissionAskHtml(request, 'approval-request-ask')}
         ${request.dismissed ? ignoredChip() : ''}
       </div>
-      ${request.capabilities.length ? `<div class="approval-request-caps">${request.capabilities.map((capability) =>
-        `<span class="chip mono">${esc(capability)}</span>`).join(' ')}</div>` : ''}
-      ${request.projectIds?.length ? `<div class="approval-request-projects">Add projects: ${request.projectIds.map((id) => `<span class="chip mono">${esc(projectById(id)?.name || id)}</span>`).join(' ')}</div>` : ''}
       ${requestReasonLine(request, request.reason, inTask)}
       ${subTaskAskLine(request)}
       <div class="approval-request-help">Requested from ${request.audience.map((selector) => {
         const grantor = selector.startsWith('task:') ? (request.grantorTasks || []).find((task) => task.id === selector.slice(5)) : undefined;
         return grantor ? credentialRequestTaskLink({ taskId: grantor.id, task: grantor }) : esc(selector);
-      }).join(', ')}. ${request.projectIds?.length ? `Allowing gives this task its ${esc(request.baseAuthorization?.level && request.baseAuthorization.level !== 'inherited-child' ? request.baseAuthorization.level : 'current')} access in these projects too.` : 'Allowing gives only these, and only to this task.'}</div>
+      }).join(', ')}.</div>
     </div>
     <div class="approval-request-actions">
-      <button class="btn sm primary" data-preq-act="approve" title="Give this task’s agent these permissions">Allow</button>
-      <button class="btn sm" data-preq-act="deny">Deny</button>
-      ${request.dismissed ? '' : ignoreRequestButton('data-preq-act')}
+      ${mayApproveRequest(request) ? '<button class="btn sm primary" data-preq-act="approve" title="Only this task’s agent gets it">Allow</button>' : waitingOnHtml(request)}
+      ${mayDenyRequest(request) ? '<button class="btn sm" data-preq-act="deny">Deny</button>' : ''}
+      ${request.dismissed || !mayDenyRequest(request) ? '' : ignoreRequestButton('data-preq-act')}
     </div>
   </div>`).join('');
   const history = recent.length
     ? `<div class="approval-history"><div class="section-h">Recent permission decisions</div>${recent.map((request) =>
       `<div class="approval-history-row"><span class="chip ${request.status === 'denied' ? 'failed' : request.status === 'withdrawn' ? '' : 'done'}"${request.withdrawn ? ` title="${esc(`Withdrawn: ${request.withdrawn.reason}`)}"` : ''}>${esc(request.status)}</span>
         <span class="mono">${[...request.capabilities, ...(request.projectIds || []).map((id) => `+ ${projectById(id)?.name || id}`)].map(esc).join(', ')}</span>
-        <span class="task-sub">${esc(request.resolution?.action || '')}</span></div>`).join('')}</div>`
+        ${decidedByHtml(request)}</div>`).join('')}</div>`
     : '';
   return pendingHtml + history;
 }
@@ -25574,27 +28872,17 @@ function autonomyIntroHtml(autonomy, projectId) {
 function approvalBannerHtml(requests, items = []) {
   const signedInUserId = typeof S.user === 'string' ? S.user : S.user?.id;
   return requests.map((request) => {
-    const askingTask = /^task-agent:([^:]+):/.exec(request.requestedBy || '')?.[1];
-    const asker = askingTask && taskRecord(askingTask);
-    const askerHtml = asker ? `<a data-spa href="${esc(taskUrl(asker.id, asker))}" title="${esc(asker.title)}">${asker.num != null ? `#${asker.num}` : esc(asker.title)}</a> asks for`
-      : 'Asks for';
-    const missing = (request.missingCapabilities || []).filter((cap) => !cap.startsWith('use-credential:'));
-    const credentials = requestedCredentialIds(request).map((id) => items.find((item) => item.id === id)?.label || 'a vault credential');
-    const projects = S.projects.filter((project) => project.organizationId === request.organizationId);
-    const canResolve = signedInUserId && request.recipients.includes(signedInUserId);
+    const canResolve = request.mayApprove ?? (signedInUserId && request.recipients.includes(signedInUserId));
     return `<div class="tf-approval-row" data-areq="${esc(request.id)}">
       <span class="tf-ready-mark" aria-hidden="true">!</span>
       <div class="tf-approval-main">
-        <div class="tf-approval-what">${askerHtml}
-          <span class="chip"${missing.length ? ` title="${esc(`Adds ${missing.join(', ')}`)}"` : ''}>${esc(authorizationSummary(request.authorization, projects))}</span>
-          ${credentials.map((label) => `<span class="chip" title="Vault credential">${esc(label)}</span>`).join('')}
-        </div>
+        <div class="tf-approval-what">${authorizationAskHtml(request, items, 'approval-request-ask', { link: true })}</div>
         ${request.reason ? `<div class="tf-approval-reason" title="${esc(request.reason)}">${esc(request.reason)}</div>` : ''}
       </div>
       <div class="tf-approval-actions">${canResolve
         ? `<button type="button" class="btn sm primary" data-areq-act="approve" title="Grant it and run the task">Approve</button>
           <button type="button" class="btn sm" data-areq-act="deny" title="Keep it a draft">Deny</button>`
-        : `<span class="task-sub">Waiting for ${request.audience.map(esc).join(', ')}</span>`}</div>
+        : `${mayDenyRequest(request) && request.mayDeny ? '<button type="button" class="btn sm" data-areq-act="deny" title="Keep it a draft">Deny</button>' : ''}<span class="task-sub">Waiting on ${esc(request.waitingOn || request.audience.join(', '))}</span>`}</div>
     </div>`;
   }).join('');
 }
@@ -25604,14 +28892,13 @@ function authorizationRequestRows(requests, { historyLimit = 20 } = {}) {
   const pending = requests.filter((request) => request.status === 'pending');
   const recent = requests.filter((request) => request.status !== 'pending').slice(-historyLimit).reverse();
   const pendingHtml = pending.map((request) => {
-    const canResolve = signedInUserId && request.recipients.includes(signedInUserId);
+    const canResolve = request.mayApprove ?? (signedInUserId && request.recipients.includes(signedInUserId));
+    const canDeny = request.mayDeny ?? canResolve;
     return `<div class="approval-request${request.dismissed ? ' approval-request-dismissed' : ''}" data-areq="${esc(request.id)}">
     <div class="approval-request-main">
-      <div class="approval-request-title">Give this task more access?
+      <div class="approval-request-title">${authorizationAskHtml(request, S.approvalItems, 'approval-request-ask')}
         ${request.dismissed ? ignoredChip() : ''}
       </div>
-      <div class="approval-request-caps"><span class="chip">${esc(authorizationSummary(request.authorization,
-        S.projects.filter((project) => project.organizationId === request.organizationId)))}</span></div>
       <div class="task-sub">${esc(request.reason)}</div>
       <div class="approval-request-help">Requested from ${request.audience.map((selector) => {
         const grantor = selector.startsWith('task:') ? (request.grantorTasks || []).find((task) => task.id === selector.slice(5)) : undefined;
@@ -25619,16 +28906,16 @@ function authorizationRequestRows(requests, { historyLimit = 20 } = {}) {
       }).join(', ')}. Only this ${esc(request.target.kind)} gets it, not whoever asked.</div>
     </div>
     <div class="approval-request-actions">
-      ${canResolve ? '<button class="btn sm primary" data-areq-act="approve" title="Give this task the access shown">Allow</button><button class="btn sm" data-areq-act="deny">Deny</button>'
-        : '<span class="task-sub">Awaiting a routed approver</span>'}
-      ${canResolve && !request.dismissed ? ignoreRequestButton('data-areq-act') : ''}
+      ${canResolve ? `<button class="btn sm primary" data-areq-act="approve" title="${authorizationApproveTip(request)}">${authorizationApproveLabel(request)}</button>` : waitingOnHtml(request)}
+      ${canDeny ? '<button class="btn sm" data-areq-act="deny">Deny</button>' : ''}
+      ${canDeny && !request.dismissed ? ignoreRequestButton('data-areq-act') : ''}
     </div>
   </div>`;
   }).join('');
   const history = recent.length ? `<div class="approval-history"><div class="section-h">Recent authorization decisions</div>${recent.map((request) =>
     `<div class="approval-history-row"><span class="chip ${request.status === 'denied' ? 'failed' : request.status === 'withdrawn' ? '' : 'done'}"${request.withdrawn ? ` title="${esc(request.withdrawn.reason)}"` : ''}>${esc(request.status)}</span>
       <span>${esc(authorizationSummary(request.authorization, S.projects))}</span>
-      <span class="task-sub">${esc(request.resolution?.action || '')}</span></div>`).join('')}</div>` : '';
+      ${decidedByHtml(request)}</div>`).join('')}</div>` : '';
   return pendingHtml + history;
 }
 
@@ -25798,6 +29085,9 @@ async function importFromConnector(sync, externalIds, onProgress, batchSize = 25
 }
 
 function connectionRows(connections, inTask = false) {
+  // What a sign-in again adds, in plain words; the scope itself on hover.
+  const connectionAddsHtml = (c) => c.adds?.length
+    ? `<p class="task-sub connection-adds">Adds ${c.adds.map(a => `<span title="${esc(a.scope)}">${esc(a.label)}</span>`).join(', ')}</p>` : '';
   const userId = typeof S.user === 'string' ? S.user : S.user?.id;
   return connections.map(c => {
     const own = c.ownerId === userId;
@@ -25807,12 +29097,26 @@ function connectionRows(connections, inTask = false) {
     // The person's own connected accounts, newest first; Allow uses the one picked.
     const reusable = canConnect && c.status === 'requested' ? c.reusable || [] : [];
     const accountNames = connectionAccountNames(reusable);
-    const status = { requested: c.reconnects ? 'sign in again' : c.reusable?.length ? 'access requested' : 'sign-in needed', connecting: 'waiting for sign-in', active: 'connected', expired: 'reconnect needed', disconnected: 'disconnected', denied: 'declined' }[c.status] || c.status;
+    // A sign-in that did not finish is the same request, to try again (admin_docs #6): one button.
+    const unfinished = c.status === 'expired' && !!c.attempt;
+    const status = unfinished ? 'sign-in didn’t finish' : { requested: c.reconnects ? 'sign in again' : c.reusable?.length ? 'access requested' : 'sign-in needed', connecting: 'waiting for sign-in', active: 'connected', expired: 'reconnect needed', disconnected: 'disconnected', denied: 'declined' }[c.status] || c.status;
     const projects = S.projects.filter(p => p.organizationId === c.organizationId);
     const open = ['requested', 'connecting'].includes(c.status);
+    const attemptError = c.attempt?.error && (unfinished || c.status === 'requested') ? c.attempt.error : '';
+    if (unfinished) return `<div class="approval-request" data-connection="${esc(c.id)}">
+      <div class="approval-request-main"><div class="approval-request-title">${esc(c.label)} <span class="chip" title="Nobody finished signing in. Try again; the task waits for it.">${esc(status)}</span></div>
+        ${c.why && inTask ? `<p class="task-sub">${esc(c.why)}</p>` : ''}
+        ${connectionAddsHtml(c)}
+        ${attemptError ? `<p class="task-sub connection-attempt-error">${esc(attemptError)}</p>` : ''}
+        <span data-connection-result role="status"></span>
+      </div><div class="approval-request-actions">
+        ${canConnect ? '<button type="button" class="btn sm primary" data-connection-action="connect">Try again</button>' : c.waitingOn ? waitingOnHtml(c) : ''}
+      </div></div>`;
     return `<div class="approval-request${open && c.dismissed ? ' approval-request-dismissed' : ''}" data-connection="${esc(c.id)}">
       <div class="approval-request-main"><div class="approval-request-title">${esc(c.label)} <span class="chip">${esc(status)}</span>${open && c.dismissed ? ` ${ignoredChip()}` : ''}</div>
         ${c.why && (inTask || (c.reconnects && open)) ? `<p class="task-sub">${esc(c.why)}</p>` : ''}
+        ${open ? connectionAddsHtml(c) : ''}
+        ${attemptError ? `<p class="task-sub connection-attempt-error">Last sign-in: ${esc(attemptError)}</p>` : ''}
         ${open ? subTaskAskLine(c) : ''}
         <p class="task-sub">${c.reconnects && open ? 'The account keeps working meanwhile.' : c.ownerProjectId ? 'This project’s account: only its tasks use it.' : c.taskId ? 'This account may be used by the requesting task.' : 'Private until you share it with a project.'}</p>
         ${own && !inTask && !c.reconnects ? `<details data-unsaved><summary>Project access</summary><p class="task-sub">Selected projects may run app actions using this account, within the permissions you granted at sign-in.</p>
@@ -25822,6 +29126,7 @@ function connectionRows(connections, inTask = false) {
       </div><div class="approval-request-actions">
         ${reusable.length > 1 ? `<select class="connection-account" data-connection-account aria-label="Account" title="Your connected accounts, newest first">${reusable.map((account, i) => `<option value="${esc(account.id)}">${esc(accountNames[i])}</option>`).join('')}</select>` : ''}
         ${reusable.length ? `<button type="button" class="btn sm primary" data-connection-action="allow" data-use-connection="${esc(reusable[0].id)}" title="Use your connected account — no new sign-in">Allow</button>` : ''}
+        ${!canConnect && open && c.waitingOn ? waitingOnHtml(c) : ''}
         ${canConnect && ['requested', 'connecting', 'expired', 'disconnected'].includes(c.status) ? `<button type="button" class="btn sm${c.status === 'requested' && c.reusable?.length ? '' : ' primary'}" data-connection-action="connect">${c.status === 'expired' || c.reconnects ? 'Reconnect' : c.status === 'requested' && c.reusable?.length ? 'Other account' : `Connect${inTask ? ' for this task' : ''}`}</button>` : ''}
         ${mine && c.status === 'connecting' ? '<button type="button" class="btn sm" data-connection-action="restart">Start again</button>' : ''}
         ${mine && !c.grantedConnectionId && ['active', 'connecting'].includes(c.status) ? '<button type="button" class="btn sm" data-connection-action="refresh">Check status</button>' : ''}
@@ -25838,6 +29143,102 @@ function subTaskAskLine(request) {
   return `<div class="approval-request-help">Via ${credentialRequestTaskLink({ taskId: request.via.taskId })}${request.via.note ? `: ${esc(request.via.note)}` : ''}</div>`;
 }
 
+// ── MCP elicitations (wiki features/mcp-elicitation) ──────────────────────
+// An app's server asks the person whose connection it is, mid tool call: a
+// form (the message-form renderer) or a page of its own to open. Accept,
+// Decline (an explicit no) or Cancel (no choice); its "You" item's ✕ ignores
+// it (it stays answerable). Secret fields never leave their box but to the server.
+function elicitationRows(cards, { history = false } = {}) {
+  const open = cards.filter((card) => card.status === 'open');
+  const settled = history ? cards.filter((card) => card.status !== 'open').slice(-20).reverse() : [];
+  S.elicitDrafts ||= {};
+  const row = (card) => {
+    const may = card.mayDecide === true;
+    const app = card.source?.label || 'this app';
+    // "Always allow from <app>": until someone chooses who answers its account's questions (Settings → Connected apps).
+    const always = may && card.mayAlwaysAllow ? `<button type="button" class="btn sm" data-elicit-act="always" aria-label="Always allow from ${esc(app)}" title="${esc(`Accept, and approve ${app}'s confirmations automatically from now on. Change it in Settings → Passwords & payments → Connected apps.`)}">Always allow from ${esc(app)}</button>` : '';
+    const no = may ? `${always}<button type="button" class="btn sm" data-elicit-act="decline">Decline</button>
+      <button type="button" class="btn sm ghost" data-elicit-act="cancel" title="Close without choosing">Cancel</button>`
+      : `<span class="task-sub">Waiting on ${esc(card.waitingOn || 'its owner')}</span>`;
+    const title = `<div class="approval-request-title">${esc(card.source?.label || 'An app')} asks ${policyTip(`Its server (${card.source?.server || ''}) asks during the agent's ${card.tool || 'call'}. The agent never sees your answer's secrets.${card.policy ? ` Who answers ${app}: ${ELICITATION_POLICY_CHOICES.find(([value]) => value === card.policy)?.[1] || card.policy} (Settings → Passwords & payments → Connected apps).` : ''}`)}${elicitationRouteChip(card)}${card.dismissed ? ignoredChip() : ''}</div>
+      <div class="elicit-message md">${KarmaxMarkdown.renderMarkdown(card.message)}</div>`;
+    if (card.mode === 'url') return `<div class="approval-request elicitation" data-elicitation="${esc(card.id)}">
+      <div class="approval-request-main">${title}<div class="task-sub">Opens <span class="mono">${esc(card.host || '')}</span> ${policyTip(`${siteName()} won’t see what you enter there.`)}</div></div>
+      <div class="approval-request-actions">${may ? `<a class="btn sm primary" href="${esc(card.url)}" target="_blank" rel="noopener noreferrer" data-elicit-act="accept">Open</a>` : ''}${no}</div></div>`;
+    const form = card.form && KarmaxMarkdown.parseForm(card.form).form;
+    return `<div class="approval-request elicitation" data-elicitation="${esc(card.id)}">
+      <div class="approval-request-main">${title}${form ? KarmaxMarkdown.renderForm(form, { key: `elicit-${card.id}`, live: may, values: S.elicitDrafts[card.id] || {}, note: may ? no : '' }) : ''}
+      ${may ? '' : `<div class="approval-request-actions">${no}</div>`}</div></div>`;
+  };
+  // Who answered: a person, the Avatār, or the account's policy (wiki features/mcp-elicitation § Answer policy).
+  const done = (card) => card.decidedAs === 'auto' ? ['Approved automatically', 'done']
+    : card.decidedAs === 'avatar' ? [{ accepted: 'Approved by the Avatār', declined: 'Declined by the Avatār', cancelled: 'Cancelled by the Avatār' }[card.status] || card.status, card.status === 'accepted' ? 'done' : card.status === 'declined' ? 'failed' : '']
+    : ({ accepted: ['Accepted', 'done'], declined: ['Declined', 'failed'], cancelled: ['Cancelled', ''], expired: ['Expired', ''] }[card.status] || [card.status, '']);
+  const historyHtml = settled.length ? `<div class="approval-history"><div class="section-h">Apps' questions</div>${settled.map((card) =>
+    `<div class="approval-history-row"><span class="chip ${done(card)[1]}">${esc(done(card)[0])}</span><span>${esc(card.source?.label || '')}: ${esc(String(card.message || '').replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim())}</span></div>`).join('')}</div>` : '';
+  return open.map(row).join('') + historyHtml;
+}
+
+// Who answers an app account's questions: its answer policy (wiki features/mcp-elicitation § Answer policy).
+const ELICITATION_POLICY_CHOICES = [['ask', 'Ask me'], ['avatar', 'Avatār decides'], ['auto', 'Approve automatically']];
+function elicitationPolicyTip(app) {
+  return `When ${app} asks to confirm something an agent does: Ask me — you answer on the task. Avatār decides — the project's Avatār answers for you, when it approves requests. Approve automatically — ${siteName()} says yes at once. Sign-ins, passwords, card numbers and personal details always come to you.`;
+}
+const ELICITATION_PERSON_ONLY = { url: 'it opens a page only you can use', secret: 'it asks for a secret', personal: 'it asks for personal details' };
+// On an open card: that the Avatār is deciding it, or that it came to the person although the account answers without them.
+function elicitationRouteChip(card) {
+  if (card.status !== 'open') return '';
+  const app = card.source?.label || 'This app';
+  if (card.avatar) return ` <span class="chip" title="${esc(`${app}'s account lets the project's Avatār decide. You can still answer.`)}">Avatār deciding</span>`;
+  if (card.personOnly && card.policy && card.policy !== 'ask') return ` <span class="chip" title="${esc(`Never answered without you: ${ELICITATION_PERSON_ONLY[card.personOnly] || 'only you can answer it'}.`)}">Needs you</span>`;
+  return '';
+}
+
+function wireElicitationActions(root, taskId, onDone) {
+  if (!root) return;
+  root.querySelectorAll('[data-elicitation]').forEach((row) => {
+    if (row.dataset.wired) return;
+    row.dataset.wired = '1';
+    const id = row.dataset.elicitation;
+    const card = (S.elicitations || []).find((c) => c.id === id);
+    const send = async (action, content, button) => {
+      row.querySelectorAll('button, input, select, textarea').forEach((el) => { el.disabled = true; });
+      try {
+        // Always allow: accepted as tavya would, and from now on automatically.
+        const body = action === 'dismiss' ? {} : action === 'always' ? { action: 'accept', always: true } : { action, ...(content ? { content } : {}) };
+        await api(`/api/tasks/${encodeURIComponent(taskId)}/elicitations/${encodeURIComponent(id)}${action === 'dismiss' ? '/dismiss' : ''}`,
+          { method: 'POST', body: JSON.stringify(body) });
+        delete S.elicitDrafts?.[id];
+        toast({ accept: card?.mode === 'url' ? 'Opened' : 'Sent', always: `Allowed — ${card?.source?.label || 'this app'} won't ask again`, decline: 'Declined', cancel: 'Cancelled', dismiss: 'Request ignored' }[action]);
+        await onDone?.();
+      } catch (error) {
+        row.querySelectorAll('button, input, select, textarea').forEach((el) => { el.disabled = false; });
+        const box = row.querySelector('.ask-error');
+        if (box) box.textContent = plainError(error); else toast(plainError(error), true);
+      }
+    };
+    row.querySelectorAll('[data-elicit-act]').forEach((button) => button.addEventListener('click', (event) => {
+      const act = button.dataset.elicitAct;
+      // Open: the browser opens the server's page; the server hears the person agreed to go there.
+      if (act !== 'accept') event.preventDefault();
+      void send(act, undefined, button);
+    }));
+    const formEl = row.querySelector('form.ask-form.live');
+    const form = card?.form && KarmaxMarkdown.parseForm(card.form).form;
+    if (!formEl || !form) return;
+    formEl.addEventListener('input', () => {
+      const values = messageFormValues(formEl, form);
+      for (const field of form.fields) if (field.type === 'secret') delete values[field.name];
+      S.elicitDrafts[id] = values;
+    });
+    formEl.addEventListener('submit', (event) => {
+      event.preventDefault();
+      if (!formEl.reportValidity()) return;
+      void send('accept', messageFormValues(formEl, form, event.submitter), formEl.querySelector('.ask-submit'));
+    });
+  });
+}
+
 // Ignoring a request silences it — no inbox row, alert or "approval needed"
 // badge — without answering it: the agent keeps waiting, and the request stays
 // in Approval requests (and the rail's count) until someone decides it.
@@ -25845,7 +29246,7 @@ function ignoredChip() {
   return '<span class="chip">ignored</span>';
 }
 function ignoreRequestButton(attribute) {
-  return `<button type="button" class="btn sm" ${attribute}="dismiss" aria-label="Ignore request" title="Ignore: no more notifications. It stays in Approval requests.">×</button>`;
+  return `<button type="button" class="btn sm" ${attribute}="dismiss" aria-label="Ignore request" title="Ignore: stop notifying anyone. It stays answerable.">✕</button>`;
 }
 
 /** Distinct names for a person's accounts of one app: its name, then when each was connected. */
@@ -25853,6 +29254,30 @@ function connectionAccountNames(accounts) {
   const when = (a, time) => new Date(a.createdAt).toLocaleString(undefined, { month: 'short', day: 'numeric', ...(time ? { hour: 'numeric', minute: '2-digit' } : {}) });
   const named = accounts.map(a => accounts.some(b => b !== a && b.label === a.label) ? `${a.label} · ${when(a, false)}` : a.label);
   return named.map((name, i) => named.indexOf(name) === named.lastIndexOf(name) ? name : `${accounts[i].label} · ${when(accounts[i], true)}`);
+}
+
+// Beside an app account in Connected apps: who answers its app's confirmations. Its owner (a project's: its maintainers) chooses; others see it.
+function elicitationPolicyControl(connector, ownId) {
+  if (!connector?.elicitationPolicy) return '';
+  const may = connector.ownerProjectId ? connector.canManage !== false : connector.ownerId === ownId;
+  const label = ELICITATION_POLICY_CHOICES.find(([value]) => value === connector.elicitationPolicy)?.[1] || connector.elicitationPolicy;
+  const tip = policyTip(elicitationPolicyTip(connector.label));
+  if (!may) return `<span class="chip" title="${esc(elicitationPolicyTip(connector.label))}">${esc(label)}</span>`;
+  return `<span class="elicitation-policy"><select class="connection-account" data-elicitation-policy="${esc(connector.id)}" aria-label="Who answers ${esc(connector.label)}'s confirmations">${ELICITATION_POLICY_CHOICES.map(([value, text]) => `<option value="${value}"${value === connector.elicitationPolicy ? ' selected' : ''}>${esc(text)}</option>`).join('')}</select>${tip}</span>`;
+}
+function wireElicitationPolicyControls(root, query) {
+  root.querySelectorAll('[data-elicitation-policy]').forEach((select) => {
+    let saved = select.value;
+    select.addEventListener('change', async () => {
+      select.disabled = true;
+      try {
+        await api(`/api/connections/${encodeURIComponent(select.dataset.elicitationPolicy)}/elicitation-policy${query}`, { method: 'PUT', body: JSON.stringify({ policy: select.value }) });
+        saved = select.value;
+        toast('Saved');
+      } catch (error) { select.value = saved; toast(plainError(error), true); }
+      finally { select.disabled = false; }
+    });
+  });
 }
 
 function wireConnectionActions(root, organizationId, refresh, query) {
@@ -27146,11 +30571,10 @@ function wireGlobalSettings(organizationId) {
     } catch (e) { toast(e.message, true); }
   });
   $('#login-connect')?.addEventListener('click', async () => {
-    const provider = $('#login-provider').value;
+    const choice = $('#login-provider').value;
     const account = $('#login-name').value.trim();
-    const [modelProvider, authMethod] = provider === 'opencode'
-      ? $('#login-opencode-target').value.split('|', 2)
-      : [];
+    // A subscription OpenCode signs in to runs on the OpenCode harness.
+    const [provider, modelProvider, authMethod] = OPENCODE_LOGINS[choice] ? ['opencode', choice, undefined] : [choice];
     if (!account) return toast('Name required', true);
     const btn = $('#login-connect');
     btn.disabled = true;
@@ -27159,14 +30583,7 @@ function wireGlobalSettings(organizationId) {
     btn.disabled = false;
     if (started) { $('#login-name').value = ''; refresh(); }
   });
-  const syncLoginTarget = () => {
-    const show = $('#login-provider')?.value === 'opencode';
-    if ($('#login-opencode-target')) $('#login-opencode-target').hidden = !show;
-    if ($('#login-opencode-note')) $('#login-opencode-note').hidden = !show;
-  };
-  $('#login-provider')?.addEventListener('change', syncLoginTarget);
   applyAddAccountHint();
-  syncLoginTarget();
   $('#main').querySelectorAll('[data-save]').forEach((b) =>
     b.addEventListener('click', async () => {
       const wf = b.dataset.save;
@@ -27225,7 +30642,8 @@ function markTaskAsksRead(taskId) {
   for (const item of items) item.unread = false;
   S.inboxState = inboxState(S.inbox);
   // An inbox fetch already in flight predates this; it must not mark them unread again.
-  S.inboxLoadEpoch = (S.inboxLoadEpoch || 0) + 1;
+  const epochs = S.inboxLoadEpochs ||= new Map();
+  for (const id of new Set(items.map((item) => item.organizationId))) epochs.set(id, (epochs.get(id) || 0) + 1);
   updateBell();
   const byOrganization = new Map();
   for (const item of items) byOrganization.set(item.organizationId, [...(byOrganization.get(item.organizationId) || []), item]);
@@ -27253,6 +30671,8 @@ function urgencyRank(urgency) {
 // What a row is about. An ask names itself ("review requested"); an update's
 // news is the outcome it is reporting, so it names the task's status instead.
 function inboxRowLabel(item) {
+  // An approval says what it grants (Store.inboxAsks).
+  if (item.ask) return item.ask;
   if (item.subject?.kind === 'service-limit') return item.subject.level === 'failed' ? `Can’t read ${item.subject.serviceName} usage`
     : `${item.subject.serviceName} at ${Math.floor((item.subject.used / item.subject.limit) * 100)}% of its limit${item.subject.level === 95 ? ' — upgrade now' : ''}`;
   if (item.subject?.kind === 'compute') {
@@ -27333,10 +30753,14 @@ function wireInboxNotices() {
 }
 
 // ── the phone apps (wiki features/phone-apps) ────────────────────────────────
-// The Android and iOS apps (mobile/) are this console in a WebView, plus what
-// a website does badly on a phone: speech recognition, push and the sign-in.
-// Their native code reaches the page as window.Capacitor; nothing here is
-// bundled into the app, so the console stays one codebase.
+// The Android and iOS apps (mobile/) and the desktop apps (desktop/, wiki
+// features/desktop-apps) are this console in a WebView, plus what a website
+// does badly there: speech recognition, push, the sign-in, a badge. Their
+// native code reaches the page as window.Capacitor — Capacitor's own on
+// phones, the same shape from the Electron preload (getPlatform 'electron';
+// wiki planned/native-apps-round-2 § contracts) — so nothing here is bundled
+// into an app and the console stays one codebase. Code asks for a plugin
+// (nativePlugin), never a platform name, except in words people read.
 function nativeApp() {
   try { return typeof window !== 'undefined' && window.Capacitor?.isNativePlatform?.() === true; } catch { return false; }
 }
@@ -27347,6 +30771,14 @@ function nativePlugin(name) {
   return cap.Plugins?.[name] || null;
 }
 function nativePlatform() { return nativeApp() ? window.Capacitor.getPlatform?.() || '' : ''; }
+// The desktop shell's own jobs: badge, Ask hotkey, open at login, updates, raising its window.
+function desktopShell() { return nativePlugin('TavyaDesktop'); }
+// Which computer, in words: "Mac" or "Linux".
+function desktopOsName() { return /Mac/i.test(navigator.platform || navigator.userAgent || '') ? 'Mac' : /Win/i.test(navigator.platform || '') ? 'Windows' : 'Linux'; }
+// Store rules (App Store 3.1.1, Google Play payments) bind the phone apps, so
+// they sell nothing: Plan & billing is read-only there. The desktop apps are
+// downloaded from tavya.io, not a store, and keep the website's Plan & billing.
+function storeApp() { return nativeApp() && !desktopShell(); }
 
 // The platform's speech recognizer behind the browser's SpeechRecognition
 // interface, so dictation (toggleDictation) is the same code in a browser and
@@ -27362,7 +30794,9 @@ function nativeRecognitionClass() {
       this.run().catch((error) => {
         if (this.ended) return;
         const text = String(error?.message || error || '');
-        this.onerror?.({ error: error?.error || (/permission|denied|not allowed/i.test(text) ? 'not-allowed' : 'aborted'), message: text });
+        // The plugin says what went wrong in words (Android's SpeechRecognizer, Apple's Speech).
+        this.onerror?.({ error: error?.error || (/permission|denied|not allowed/i.test(text) ? 'not-allowed'
+          : /network|server|connection|internet/i.test(text) ? 'network' : /no match|no speech|speech input/i.test(text) ? 'no-speech' : 'aborted'), message: text });
         this.finish();
       });
     }
@@ -27392,6 +30826,207 @@ function nativeRecognitionClass() {
   };
 }
 
+// ── dictation on the server (wiki features/push-and-voice § Server-side dictation)
+// Where neither the app nor the browser recognizes speech (the desktop app's
+// Electron, Firefox), the microphone is recorded here and each phrase, cut at a
+// pause, is sent to POST /api/speech/transcriptions, which answers its words on
+// the organization's credit. Same SpeechRecognition interface, so dictation
+// (toggleDictation) is the same code: each phrase's words arrive as a final
+// result, in the order spoken, while "…" by the mic says one is on its way.
+const SERVER_SPEECH = {
+  frameMs: 50,
+  /** Silence that ends a phrase: a breath between words is shorter. */
+  pauseMs: 700,
+  /** Less voice than this is a click or a cough, not sent. */
+  minVoiceMs: 250,
+  /** A phrase never runs past this (the server takes ≤ 30 s). */
+  maxPhraseMs: 25_000,
+  /** A recording that heard nothing restarts, so a phrase starts at most this much before its first word. */
+  idleMs: 2_000,
+  /** Voice is this much louder than the room's quiet (and above an absolute floor). */
+  voiceOverFloor: 3,
+  minVoiceLevel: 0.01,
+  /** The room's quiet: a quiet moment of the last few seconds (speech has many), at most this. */
+  floorFrames: 100,
+  maxFloor: 0.02,
+  timeoutMs: 20_000,
+  /** A phrase that could not be sent goes again after this, doubling up to the cap. */
+  retryMs: 1_000,
+  maxRetryMs: 15_000,
+  /** Offline, a phrase waits for the browser's "online", checking again this often. */
+  offlineCheckMs: 5_000,
+};
+function serverRecognitionClass() {
+  if (typeof window === 'undefined' || !S.meta?.serverDictation || !S.organizationId) return null;
+  if (!navigator.mediaDevices?.getUserMedia || typeof window.MediaRecorder !== 'function' || !(window.AudioContext || window.webkitAudioContext)) return null;
+  return ServerSpeechRecognition;
+}
+class ServerSpeechRecognition {
+  constructor() {
+    this.lang = 'en-US'; this.interimResults = true; this.continuous = false;
+    this.onresult = this.onerror = this.onend = null;
+    /** Called with how many phrases are being transcribed (the mic's "…"). */
+    this.onpending = null;
+    /** Results may land after stop(): the phrase being transcribed when dictation ended. */
+    this.flushes = true;
+    /** Called with false while phrases cannot be sent (offline, a dropped request), true once one is. */
+    this.onconnection = null;
+    this.onspeechstart = null;
+    this.results = []; this.queue = []; this.segment = null; this.listening = false; this.ended = false; this.failed = false;
+    this.wakers = new Set();
+  }
+  start() {
+    this.listening = true;
+    this.run().catch((error) => this.fail(error?.error || (/NotAllowed|Security/.test(error?.name) ? 'not-allowed'
+      : /NotFound|NotReadable|Overconstrained|Abort/.test(error?.name) ? 'audio-capture' : 'service'), error?.message));
+  }
+  // Recording needs no connection: offline, phrases wait here and are sent once it is back.
+  async run() {
+    this.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    if (!this.listening) return this.release(); // stopped while the browser asked
+    this.context = new (window.AudioContext || window.webkitAudioContext)();
+    this.analyser = this.context.createAnalyser();
+    this.analyser.fftSize = 1024;
+    this.context.createMediaStreamSource(this.stream).connect(this.analyser);
+    this.samples = new Float32Array(this.analyser.fftSize);
+    this.type = ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus', 'audio/webm', 'audio/mp4'].find((type) => MediaRecorder.isTypeSupported?.(type)) || '';
+    this.record();
+    this.timer = setInterval(() => this.listen(), SERVER_SPEECH.frameMs);
+  }
+  /** Start recording the next phrase. */
+  record() {
+    const recorder = new MediaRecorder(this.stream, { ...(this.type ? { mimeType: this.type } : {}), audioBitsPerSecond: 32_000 });
+    const segment = { recorder, chunks: [], startedAt: performance.now(), voicedMs: 0, lastVoiceAt: 0 };
+    recorder.ondataavailable = (event) => { if (event.data?.size) segment.chunks.push(event.data); };
+    recorder.start();
+    this.segment = segment;
+  }
+  /** Each frame: is someone speaking? A pause after enough voice ends the phrase. */
+  listen() {
+    const segment = this.segment;
+    if (!segment || !this.analyser) return;
+    this.analyser.getFloatTimeDomainData(this.samples);
+    let sum = 0;
+    for (const sample of this.samples) sum += sample * sample;
+    const level = Math.sqrt(sum / this.samples.length), now = performance.now();
+    // The room's quiet: the 10th percentile of the last 5 s, so a steady hum or
+    // fan is quiet, while speech, which pauses between syllables, is not; capped,
+    // so someone who starts talking at once is heard.
+    const levels = this.levels ||= [];
+    levels.push(level);
+    if (levels.length > SERVER_SPEECH.floorFrames) levels.shift();
+    const floor = Math.min(SERVER_SPEECH.maxFloor, [...levels].sort((a, b) => a - b)[Math.floor(levels.length / 10)]);
+    if (level > Math.max(SERVER_SPEECH.minVoiceLevel, floor * SERVER_SPEECH.voiceOverFloor)) {
+      segment.voicedMs += SERVER_SPEECH.frameMs;
+      segment.lastVoiceAt = now;
+    }
+    const spoke = segment.voicedMs >= SERVER_SPEECH.minVoiceMs;
+    if (spoke && !segment.spoke) { segment.spoke = true; this.onspeechstart?.(); }
+    if (spoke && (now - segment.lastVoiceAt >= SERVER_SPEECH.pauseMs || now - segment.startedAt >= SERVER_SPEECH.maxPhraseMs)) this.cut(true);
+    else if (!spoke && now - Math.max(segment.startedAt, segment.lastVoiceAt) >= SERVER_SPEECH.idleMs) this.cut(false);
+  }
+  /** End the phrase being recorded (sending it when it held speech) and record the next. */
+  cut(send) {
+    const segment = this.segment;
+    this.segment = null;
+    if (!segment) return;
+    if (send && !this.continuous) this.listening = false; // one phrase, like a browser's recognizer
+    if (this.listening) this.record();
+    segment.recorder.onstop = () => {
+      if (send) this.send(new Blob(segment.chunks, { type: segment.recorder.mimeType || this.type || 'audio/webm' }));
+      if (!this.listening) this.release();
+      this.settle();
+    };
+    try { segment.recorder.stop(); } catch { segment.recorder.onstop(); }
+  }
+  // Each phrase is kept until it is transcribed or refused: a dropped request,
+  // a timeout, a 5xx or being offline delays its words, never loses them, and a
+  // limit (429) is waited out as Retry-After says. Only a refusal (402, 409, …) ends dictation.
+  async send(blob) {
+    const entry = { done: false, text: '' };
+    this.queue.push(entry);
+    this.onpending?.(this.queue.length);
+    const language = encodeURIComponent(String(this.lang || '').split('-')[0] || 'en');
+    for (let attempt = 0; !this.failed; attempt++) {
+      if (navigator.onLine === false) {
+        this.connection(false);
+        await this.wait(SERVER_SPEECH.offlineCheckMs);
+        attempt = -1; // back online: at once
+        continue;
+      }
+      const backoff = Math.min(SERVER_SPEECH.maxRetryMs, SERVER_SPEECH.retryMs * 2 ** attempt);
+      let response, body;
+      try {
+        response = await fetch(`/api/speech/transcriptions?organizationId=${encodeURIComponent(S.organizationId)}&language=${language}`, {
+          method: 'POST', body: blob, signal: AbortSignal.timeout(SERVER_SPEECH.timeoutMs),
+          headers: { 'content-type': blob.type, ...(S.token ? { authorization: `Bearer ${S.token}` } : {}), ...(S.clientId ? { 'x-tavya-client': S.clientId } : {}) },
+        });
+        body = await response.json().catch(() => ({}));
+      } catch {
+        this.connection(false);
+        await this.wait(backoff);
+        continue;
+      }
+      this.connection(true);
+      if (response.ok) { entry.text = String(body.text || '').trim(); break; }
+      if (response.status === 429 || response.status >= 500) { await this.wait(response.status === 429 ? retryAfterMs(response) ?? backoff : backoff); continue; }
+      this.fail('service', { 402: 'Out of credits to dictate.', 409: 'Dictation isn’t set up here.' }[response.status] || 'Dictation failed: try again.');
+    }
+    entry.done = true;
+    // Words in the order spoken, whichever phrase came back first.
+    while (this.queue[0]?.done) {
+      const { text } = this.queue.shift();
+      if (text && !this.failed) {
+        this.results.push(Object.assign([{ transcript: text, confidence: 1 }], { isFinal: true }));
+        this.onresult?.({ resultIndex: this.results.length - 1, results: this.results });
+      }
+    }
+    this.onpending?.(this.queue.length);
+    this.settle();
+  }
+  connection(ok) { this.onconnection?.(ok); }
+  /** Wait before sending again: cut short by the browser's "online", or by an abort. */
+  wait(ms) {
+    return new Promise((resolve) => {
+      const done = () => { clearTimeout(timer); window.removeEventListener('online', done); this.wakers.delete(done); resolve(); };
+      const timer = setTimeout(done, ms);
+      window.addEventListener('online', done);
+      this.wakers.add(done);
+    });
+  }
+  /** A refusal ends dictation, with one message. */
+  fail(error, message) {
+    if (this.failed) return;
+    this.failed = true;
+    this.onerror?.({ error, message });
+    this.stop();
+    for (const wake of this.wakers) wake(); // phrases still waiting to be sent go too (a Set may lose entries as it is iterated)
+  }
+  stop() {
+    if (!this.listening && !this.segment) return this.settle();
+    this.listening = false;
+    // What was said before the stop is still sent; a recording of silence is not.
+    if (this.segment) this.cut(!this.failed && this.segment.voicedMs >= SERVER_SPEECH.minVoiceMs);
+    else this.release();
+    this.settle();
+  }
+  abort() { this.failed = true; this.stop(); for (const wake of this.wakers) wake(); }
+  release() {
+    clearInterval(this.timer);
+    this.timer = null;
+    this.stream?.getTracks().forEach((track) => track.stop());
+    this.context?.close().catch(() => {});
+    this.stream = this.context = this.analyser = null;
+  }
+  /** Ended once nothing is recorded or on its way. */
+  settle() {
+    if (this.ended || this.listening || this.segment || this.queue.length) return;
+    this.ended = true;
+    this.release();
+    this.onend?.();
+  }
+}
+
 // ── voice input (wiki features/push-and-voice) ──────────────────────────────
 // A mic in a prompt field's bottom row: the browser's speech recognition types
 // into the field (interim words as they come), where they can be edited before
@@ -27400,9 +31035,10 @@ function nativeRecognitionClass() {
 // Any prompt field gets one with micButtonHtml(key) in its `.prompt-attach-row`.
 function speechRecognitionClass() {
   if (typeof window === 'undefined') return null;
-  // In the phone app the platform's recognizer (the Android WebView has none of its own).
-  if (nativeApp()) return nativeRecognitionClass();
-  return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+  // In the phone app the platform's recognizer (the Android WebView has none of
+  // its own); where there is none (the desktop app, Firefox), the server's.
+  if (nativeApp()) return nativeRecognitionClass() || serverRecognitionClass();
+  return window.SpeechRecognition || window.webkitSpeechRecognition || serverRecognitionClass();
 }
 function micButtonHtml(key) {
   if (typeof speechRecognitionClass() !== 'function') return '';
@@ -27432,9 +31068,21 @@ function paintMic(key) {
 // the page; DICTATION_SILENCE_MS without a word is only the net for a mic left
 // on, which would type whatever the room says into the message. A
 // recognizer ends on its own at a pause (Chrome on Android after a breath,
-// Android's own after the end of a sentence); dictation starts the next one,
-// keeping what was heard, so a pause mid-thought does not stop it.
+// Android's own after the end of a sentence), on silence (`no-speech`), when
+// the browser drops it (`aborted`) or on a network hiccup (`network`: Chrome's
+// recognizer is Google's servers); dictation starts the next one, keeping what
+// was heard, so neither a pause mid-thought nor a blip stops it, as with a
+// phone keyboard's mic.
 const DICTATION_SILENCE_MS = 120_000;
+// A recognizer that ends at once with nothing heard (the mic still closing,
+// Android's recognizer busy, no connection) starts again after a growing wait,
+// so it neither spins nor gives up.
+const DICTATION_RETRY_MS = [0, 250, 500, 1000, 2000, 3000];
+// Without a connection this long, dictation says so, once; it goes on by itself
+// once the connection is back (the browser's "online"), and the server's
+// recognizer sends what was said meanwhile. A shorter blip shows nothing.
+const DICTATION_OFFLINE_NOTICE_MS = 5000;
+const DICTATION_OFFLINE_TEXT = 'Dictation needs a connection: it goes on once you’re back online.';
 // The spoken stop: one of these as the last words heard, never typed. It takes
 // effect once the speaker pauses on it (a final result, the recognizer's end,
 // or DICTATION_STOP_SETTLE_MS without more words), so "stop listening to the
@@ -27447,8 +31095,8 @@ function beforeStopPhrase(text) {
 }
 // Chrome on Android repeats earlier words in each result of a continuous
 // session, so there each sentence is a recognizer of its own.
-function continuousDictation() {
-  return nativeApp() || !/Android/i.test(navigator.userAgent || '');
+function continuousDictation(Recognition) {
+  return !!nativePlugin('SpeechRecognition') || Recognition === ServerSpeechRecognition || !/Android/i.test(navigator.userAgent || '');
 }
 function joinHeard(...parts) {
   return parts.reduce((text, part) => (!part ? text : !text || /\s$/.test(text) || /^\s/.test(part) ? text + part : `${text} ${part}`), '').trim();
@@ -27464,13 +31112,16 @@ function toggleDictation(key) {
   const value = field.value, start = field.selectionStart ?? value.length, end = field.selectionEnd ?? value.length;
   const before = value.slice(0, start), after = value.slice(end);
   // `said`: what earlier recognizers heard; `written`: the field as dictation last left it.
-  const state = { key, recognition: null, placeholder: field.placeholder, heard: '', said: '', written: value, silence: null, stopping: null, quickEnds: 0 };
+  // `retries`: recognizers in a row that ended at once with nothing heard;
+  // `offlineSince`: when the connection was lost (0 while it works); `waiting`: for "online".
+  const state = { key, recognition: null, placeholder: field.placeholder, heard: '', said: '', written: value, silence: null, stopping: null,
+    retries: 0, restart: null, offlineSince: 0, notice: null, waiting: false, resume: null };
   S.dictation = state;
   // The field changed under dictation (sent, cleared, a form closed): it is no longer ours to write.
   const ours = () => { const target = micField(key).field; return target && !target.disabled && target.value === state.written ? target : null; };
   const write = (text) => {
     const target = ours();
-    if (!target) return stopDictation();
+    if (!target) { if (S.dictation === state) stopDictation(); return; }
     const lead = before && text && !/\s$/.test(before) ? ' ' : '';
     const tail = after && text && !/^\s/.test(after) ? ' ' : '';
     target.value = state.written = `${before}${lead}${text}${tail}${after}`;
@@ -27481,20 +31132,48 @@ function toggleDictation(key) {
   // The stop phrase said: what came before it stays, and dictation ends.
   const stopBySpeech = (kept) => { write(kept); if (S.dictation === state) stopDictation(); };
   const quiet = () => {
+    if (S.dictation !== state) return;
     clearTimeout(state.silence);
     state.silence = setTimeout(() => { if (S.dictation === state) stopDictation(); }, DICTATION_SILENCE_MS);
   };
+  // The connection is lost: said only if it stays lost (a blip shows nothing), and once.
+  const disconnected = () => {
+    if (S.dictation !== state || state.offlineSince) return;
+    state.offlineSince = Date.now();
+    state.notice = setTimeout(() => {
+      if (S.dictation !== state || !state.offlineSince) return;
+      micField(key).button?.classList.add('offline');
+      toast(DICTATION_OFFLINE_TEXT);
+    }, DICTATION_OFFLINE_NOTICE_MS);
+  };
+  const connected = () => {
+    if (S.dictation !== state || !state.offlineSince) return;
+    state.offlineSince = 0;
+    clearTimeout(state.notice);
+    micField(key).button?.classList.remove('offline');
+  };
   const listen = () => {
+    if (S.dictation !== state) return;
+    state.waiting = false;
     const recognition = new Recognition();
     const startedAt = Date.now();
-    let session = '', fatal = false;
+    let session = '', fatal = false, lostConnection = false;
     recognition.lang = document.documentElement.lang || navigator.language || 'en-US';
     recognition.interimResults = true;
-    recognition.continuous = continuousDictation();
+    recognition.continuous = continuousDictation(Recognition);
+    // The server's recognizer: "…" by the mic while a phrase is on its way…
+    recognition.onpending = (count) => micField(key).button?.classList.toggle('transcribing', count > 0);
+    // …and whether phrases can be sent; while they cannot, it records on and sends them later.
+    recognition.onconnection = (ok) => (ok ? connected() : disconnected());
+    // Someone speaking is not a mic left on, even before their words come back.
+    recognition.onspeechstart = quiet;
     recognition.onresult = (event) => {
-      if (S.dictation !== state || state.recognition !== recognition) return;
+      // A recognizer that flushes (the server's) still brings the phrase it was
+      // transcribing when dictation ended; it lands only in a field left as it was.
+      if (state.recognition !== recognition || (S.dictation !== state && !recognition.flushes)) return;
       session = joinHeard(...[...event.results].map((result) => result[0]?.transcript || ''));
       state.heard = joinHeard(state.said, session);
+      if (!recognition.flushes) connected(); // words came back from the browser's recognizer
       quiet();
       clearTimeout(state.stopping);
       const kept = beforeStopPhrase(state.heard);
@@ -27504,12 +31183,15 @@ function toggleDictation(key) {
       state.stopping = setTimeout(() => { if (S.dictation === state) stopBySpeech(kept); }, DICTATION_STOP_SETTLE_MS);
     };
     recognition.onerror = (event) => {
-      // Silence and our own stop are part of dictating; anything else ends it.
+      // Silence, the browser's own stop and a lost connection are part of
+      // dictating: the next recognizer follows. Anything else ends it.
       if (event.error === 'no-speech' || event.error === 'aborted') return;
+      if (event.error === 'network') { lostConnection = true; disconnected(); return; }
       fatal = true;
-      const blocked = nativeApp() ? `Allow the microphone and speech recognition for ${siteName()} in your phone’s settings to dictate.` : 'Allow the microphone for this site to dictate.';
+      const blocked = nativePlugin('SpeechRecognition') ? `Allow the microphone and speech recognition for ${siteName()} in your phone’s settings to dictate.`
+        : desktopShell() ? `Allow the microphone for ${siteName()} in your computer’s settings to dictate.` : 'Allow the microphone for this site to dictate.';
       const message = { 'not-allowed': blocked, 'service-not-allowed': blocked,
-        'audio-capture': 'No microphone found.', network: 'Dictation needs a connection.' }[event.error];
+        'audio-capture': 'No microphone found.', service: event.message }[event.error];
       if (message) toast(message, true);
     };
     recognition.onend = () => {
@@ -27517,16 +31199,27 @@ function toggleDictation(key) {
       state.said = joinHeard(state.said, session);
       const kept = beforeStopPhrase(state.said);
       if (kept != null) return stopBySpeech(kept);
-      // A recognizer that ends at once, time after time, has no microphone to listen with.
-      state.quickEnds = !session && Date.now() - startedAt < 1500 ? state.quickEnds + 1 : 0;
-      if (fatal || state.quickEnds >= 3 || !ours() || document.visibilityState === 'hidden') return stopDictation();
+      if (fatal || !ours() || document.visibilityState === 'hidden') return stopDictation();
+      // A recognizer that ran its course reached the service: the connection works.
+      if (!lostConnection) connected();
+      state.retries = session || (!lostConnection && Date.now() - startedAt >= 1500) ? 0 : state.retries + 1;
+      // Offline: the next recognizer waits for the connection (each start would beep, on a phone).
+      if (lostConnection && navigator.onLine === false) { state.waiting = true; clearTimeout(state.silence); return; }
       // Android's own recognizer is busy for a moment after it ends; a browser's starts again at once.
-      if (!nativeApp()) return listen();
-      setTimeout(() => { if (S.dictation === state && state.recognition === recognition) listen(); }, 250);
+      const wait = Math.max(nativePlugin('SpeechRecognition') ? 250 : 0, DICTATION_RETRY_MS[Math.min(state.retries, DICTATION_RETRY_MS.length - 1)]);
+      if (!wait) return listen();
+      state.restart = setTimeout(() => { if (S.dictation === state && state.recognition === recognition) listen(); }, wait);
     };
     state.recognition = recognition;
     try { recognition.start(); } catch (error) { fatal = true; stopDictation(); toast(error.message, true); }
   };
+  // Back online (the browser's "online"): a recognizer waiting for it starts.
+  state.resume = () => {
+    if (S.dictation !== state) return;
+    connected();
+    if (state.waiting) { quiet(); listen(); }
+  };
+  state.offline = disconnected;
   field.placeholder = `Listening… say “${DICTATION_STOP_PHRASE}” to end`;
   quiet();
   listen();
@@ -27540,9 +31233,12 @@ function stopDictation() {
   S.dictation = null;
   clearTimeout(state.silence);
   clearTimeout(state.stopping);
+  clearTimeout(state.restart);
+  clearTimeout(state.notice);
   try { state.recognition?.stop(); } catch {}
-  const { field } = micField(state.key);
+  const { field, button } = micField(state.key);
   if (field) field.placeholder = state.placeholder;
+  button?.classList.remove('offline');
   paintMic(state.key);
 }
 /** Dictation's shortcut, for a field inside an overlay that keeps the console's
@@ -27573,6 +31269,8 @@ if (typeof document !== 'undefined') {
   }, true);
   // Nobody dictates into a page they cannot see (a phone locked, the app switched).
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') stopDictation(); });
+  window.addEventListener('online', () => S.dictation?.resume?.());
+  window.addEventListener('offline', () => S.dictation?.offline?.());
 }
 
 // Read replies aloud (Profile, this device): each new answer that lands on the
@@ -27601,6 +31299,8 @@ if (typeof document !== 'undefined') document.addEventListener('keydown', (event
 // device a person turned push on for. Turning it on asks for the browser's
 // permission then, never before.
 function pushSupported() {
+  // In the desktop app: over its own live connection, shown with the Notification API (Electron makes it native).
+  if (desktopShell()) return typeof Notification !== 'undefined' && !!S.meta?.deliveryChannels?.includes('push');
   // In the phone app: native push, once the installation has its Firebase key (never a switch that cannot work).
   if (nativeApp()) return !!S.meta?.nativePush && !!nativePlugin('PushNotifications');
   return typeof navigator !== 'undefined' && 'serviceWorker' in navigator && typeof window.PushManager !== 'undefined'
@@ -27609,6 +31309,7 @@ function pushSupported() {
 // "Chrome on Android": what a person recognises a device by in their list.
 function deviceLabel() {
   const ua = navigator.userAgent || '';
+  if (desktopShell()) return `${siteName()} on ${desktopOsName()}`;
   if (nativeApp()) return `${siteName()} on ${nativePlatform() === 'ios' ? (/iPad/.test(ua) ? 'iPad' : 'iPhone') : 'Android'}`;
   const browser = /Edg\//.test(ua) ? 'Edge' : /OPR\//.test(ua) ? 'Opera' : /Firefox\//.test(ua) ? 'Firefox'
     : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'Browser';
@@ -27627,12 +31328,14 @@ function madeWithKey(subscription, publicKey) {
 }
 // This browser's subscription, if it is one of the person's devices on the server and can carry our pushes.
 async function thisPushDevice(devices) {
+  if (desktopShell()) return devices.find((entry) => entry.id === desktopPushState().deviceId) || null;
   if (nativeApp()) return devices.find((entry) => entry.id === nativePushDeviceId()) || null;
   const subscription = await (await pushRegistration())?.pushManager.getSubscription();
   const device = subscription && devices.find((entry) => entry.endpoint === subscription.endpoint);
   return device && madeWithKey(subscription, (await api('/api/push/key')).publicKey) ? device : null;
 }
 async function enablePush() {
+  if (desktopShell()) return enableDesktopPush();
   if (nativeApp()) return enableNativePush();
   if (await Notification.requestPermission() !== 'granted') throw new Error('Allow notifications for this site to turn push on.');
   const { publicKey } = await api('/api/push/key');
@@ -27644,6 +31347,7 @@ async function enablePush() {
   return api('/api/user/push-subscriptions', { method: 'POST', body: JSON.stringify({ ...subscription.toJSON(), label: deviceLabel() }) });
 }
 async function disablePush(devices) {
+  if (desktopShell()) return disableDesktopPush();
   if (nativeApp()) return disableNativePush();
   const subscription = await (await pushRegistration())?.pushManager.getSubscription();
   const device = subscription && devices.find((entry) => entry.endpoint === subscription.endpoint);
@@ -27652,6 +31356,7 @@ async function disablePush(devices) {
 }
 // Signing out stops this device receiving that person's pushes (a shared computer).
 async function forgetPushDevice() {
+  if (desktopShell()) return disableDesktopPush().catch(() => {});
   if (nativeApp()) return disableNativePush().catch(() => {});
   if (!pushSupported()) return;
   try {
@@ -27717,12 +31422,213 @@ async function disableNativePush() {
   await nativePlugin('PushNotifications')?.unregister().catch(() => {});
 }
 
-// Once per app start, signed in: a tapped notification opens its page, and a
-// phone with push on registers again, so a rotated FCM token replaces the old one.
+// Push in the desktop app (src/collaboration/desktop-push.ts): Electron runs
+// no service worker, so the server sends this app's pushes over its live
+// connection while it runs. The app keeps a random key (registering again keeps
+// the device) and the device's id, which it names on every connection.
+const DESKTOP_PUSH = 'karmax-desktop-push';
+function desktopPushState() {
+  try { return JSON.parse(localStorage.getItem(DESKTOP_PUSH) || '{}') || {}; } catch { return {}; }
+}
+function saveDesktopPushState(state) { try { localStorage.setItem(DESKTOP_PUSH, JSON.stringify(state)); } catch {} }
+async function enableDesktopPush() {
+  if (Notification.permission !== 'granted' && await Notification.requestPermission() !== 'granted')
+    throw new Error(`Allow notifications for ${siteName()} in your computer’s settings to turn push on.`);
+  const state = desktopPushState();
+  const key = /^[A-Za-z0-9_-]{16,64}$/.test(state.key || '') ? state.key : base64url(crypto.getRandomValues(new Uint8Array(24)));
+  const device = await api('/api/user/push-subscriptions', { method: 'POST', body: JSON.stringify({ kind: 'desktop', key, label: deviceLabel() }) });
+  saveDesktopPushState({ key, deviceId: device.id });
+  announceDesktopPush();
+  return device;
+}
+async function disableDesktopPush() {
+  const { key, deviceId } = desktopPushState();
+  saveDesktopPushState({ key });
+  if (deviceId) await api(`/api/user/push-subscriptions/${encodeURIComponent(deviceId)}`, { method: 'DELETE' }).catch((error) => { if (error.status !== 404) throw error; });
+  announceDesktopPush();
+}
+// Name this app's device on the open connection (every connect, and after turning push on or off).
+function announceDesktopPush() {
+  if (!desktopShell() || S.ws?.readyState !== WebSocket.OPEN) return;
+  S.ws.send(JSON.stringify({ type: 'push-device', deviceId: desktopPushState().deviceId || null }));
+}
+// A push for this app: the system's notification, its tag replacing an earlier
+// one for the same ask (the console's own popup has the same tag). Not when it
+// is about the page already in front of the person.
+function showDesktopPush(push) {
+  if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+  let path = '';
+  try { const url = new URL(push.url || '/', location.origin); if (url.origin === location.origin) path = url.pathname; } catch {}
+  if (path && path === location.pathname && document.visibilityState === 'visible' && document.hasFocus()) return;
+  try {
+    const notification = new Notification(push.title || siteName(), { body: push.body || '', tag: push.tag,
+      silent: !['high', 'critical'].includes(push.urgency), requireInteraction: push.urgency === 'critical' });
+    notification.onclick = () => {
+      desktopShell()?.show?.().catch?.(() => {});
+      window.focus();
+      notification.close();
+      openPushedUrl(push.url);
+    };
+  } catch {}
+}
+
+// Signing out: the shell forgets its device token (it dies with the session
+// anyway) and its badge.
+async function forgetAppIdentity() {
+  await nativePlugin('TavyaSignIn')?.clearDeviceToken?.().catch(() => {});
+  await offlineFiles()?.wipe().catch(() => {});
+  syncAppBadge(0);
+  // The widget and Siri say "Sign in" until the app is signed in again.
+  await nativePlugin('TavyaPhone')?.setContext({ organizationId: null, forMe: 0 }).catch(() => {});
+  phoneContextShown = null;
+}
+
+// The For-me count on the app's icon (the dock badge, the tray's title), and
+// what the phone shows outside the app: the Android widget's count, and the
+// organization Siri asks in and reads For me from (TavyaPhone.setContext).
+let appBadgeShown = null, phoneContextShown = null;
+function syncAppBadge(count) {
+  const phone = S.user && nativePlugin('TavyaPhone');
+  const context = { organizationId: S.organizationId || null, forMe: count };
+  if (phone && JSON.stringify(context) !== phoneContextShown) {
+    phoneContextShown = JSON.stringify(context);
+    phone.setContext(context).catch(() => {});
+  }
+  const shell = desktopShell();
+  if (!shell || count === appBadgeShown) return;
+  appBadgeShown = count;
+  shell.setBadge({ count }).catch(() => {});
+}
+function forMeTotal() {
+  return S.forMeCounts?.organizationId === S.organizationId ? Object.values(S.forMeCounts.counts || {}).reduce((sum, n) => sum + (Number(n) || 0), 0) : 0;
+}
+
+// A link into the console from outside it: io.tavya.app://open?path=/… (any
+// shell), a verified https link to this console (App Links, universal links),
+// the desktop tray's items and its Ask hotkey ({ask: true}). Only a path of
+// this console opens. The phones' OS entry points (wiki features/phone-apps
+// § Entry points) arrive as links too, so a cold start or a signed-out app
+// handles them once it is signed in (Capacitor's App plugin keeps them):
+// io.tavya.app://ask[?voice=1] (Siri, the assistant gesture, the tile, the
+// widget's mic), io.tavya.app://new, io.tavya.app://for-me (the widget's
+// count) and io.tavya.app://share (Share to tavya).
+function openAppLink({ url, path, ask } = {}) {
+  if (ask) return askTavya();
+  let target = typeof path === 'string' ? path : '';
+  try {
+    const link = url ? new URL(url) : null;
+    if (link?.protocol === 'io.tavya.app:') {
+      if (link.host === 'ask') return askTavya({ listen: link.searchParams.get('voice') === '1' });
+      if (link.host === 'new') return openNewTaskForm();
+      if (link.host === 'for-me') return spaNavigate(homeRoute(currentOrg(), DEFAULT_LIST_QUERY));
+      if (link.host === 'share') return receiveShare();
+      if (link.host === 'open') target = link.searchParams.get('path') || '/';
+    } else if (link && link.origin === location.origin) target = `${link.pathname}${link.search}${link.hash}`;
+  } catch { return; }
+  if (!target.startsWith('/') || target.startsWith('//') || target.startsWith('/\\')) return;
+  openPushedUrl(target);
+}
+
+// Share to tavya (Android's share sheet, the iOS Share Extension): the shell
+// keeps what was shared until the console takes it, then it opens the new
+// task form with the text in the prompt and the files attached through the
+// form's own upload — or, with Add to task…, a recent task's message box. The
+// bytes cross the bridge in chunks (base64), so a large file never sits in one
+// message. Files past the prompt's limits are left out, said so.
+const SHARE_CHUNK_BYTES = 512 * 1024;
+const SHARE_FILE_LIMIT_BYTES = 50 * 1024 * 1024;
+let shareTaking = null;
+function receiveShare() {
+  const phone = nativePlugin('TavyaPhone');
+  if (!phone) return null;
+  shareTaking ||= (async () => {
+    const { share } = (await phone.takeShare()) || {};
+    if (!share) return;
+    const files = [];
+    try {
+      for (const [index, entry] of (share.files || []).entries()) {
+        if (Number(entry.size) > SHARE_FILE_LIMIT_BYTES) { toast(`${entry.name || 'A file'} is too large to attach`, true); continue; }
+        files.push(await readSharedFile(phone, share.id, index, entry));
+      }
+    } finally { await phone.finishShare({ id: share.id }).catch(() => {}); }
+    await openSharedTaskForm({ text: String(share.text || '').trim(), files });
+  })().catch((error) => toast(plainError(error), true)).finally(() => { shareTaking = null; });
+  return shareTaking;
+}
+async function readSharedFile(phone, id, index, entry) {
+  const parts = [];
+  for (let offset = 0, total = 0; total <= SHARE_FILE_LIMIT_BYTES;) {
+    const { data, eof } = await phone.readShareFile({ id, index, offset, length: SHARE_CHUNK_BYTES });
+    const bytes = Uint8Array.from(atob(data || ''), (c) => c.charCodeAt(0));
+    parts.push(bytes);
+    offset += bytes.length; total += bytes.length;
+    if (eof || !bytes.length) break;
+  }
+  return new File(parts, entry.name || 'shared', { type: entry.type || 'application/octet-stream' });
+}
+// The new task form in the project a new task goes to, holding what was shared.
+function openSharedTaskForm(share, projectId = newTaskProjectId()) {
+  if (!projectId) return withNewTaskProject((chosen) => openSharedTaskForm(share, chosen));
+  return openTaskForm(NEW_TASK_WORKFLOW, undefined, share.text, undefined, { projectId, share });
+}
+// Add to task…: the organization's recently updated tasks; the chosen one's
+// page opens with the shared text and files in its message box, ready to send.
+function chooseTaskForShare(onPick) {
+  const organizationId = S.organizationId;
+  const entries = (tasks) => tasks.map((task, i) => ({ n: i + 1, name: task.title || `#${task.num}`,
+    sub: projectById(task.projectId)?.name || '', search: `${task.title || ''} ${task.num ?? ''}`, task }));
+  const picker = openNumberedPicker({ id: 'share-task', label: 'Add to task', placeholder: 'Add to task…',
+    inputLabel: 'Task title or number', empty: 'No such task', entries: [], loading: true, pick: (entry) => onPick(entry.task) });
+  api(`/api/organizations/${encodeURIComponent(organizationId)}/search?q=${encodeURIComponent('-is:archived -is:draft -is:series sort:updated-desc')}&limit=9`)
+    .then((result) => picker.setEntries(entries((result?.tasks || []).filter((task) => task.projectId))))
+    .catch((error) => { picker.close(); toast(plainError(error), true); });
+}
+async function addShareToTask(task, { text, files }) {
+  await spaNavigate(taskUrl(task.id, task));
+  const box = await whenOnPage('.followup-box');
+  const input = box?.querySelector('.followup-input');
+  if (!input) return toast('This task takes no messages now', true);
+  if (text) {
+    input.value = input.value.trim() ? `${input.value.trimEnd()}\n\n${text}` : text;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  if (files.length) box.querySelector('.composer-files')?._attach?.(files);
+  input.focus();
+}
+/** Resolves with the first element matching `selector` once the page shows it (or null after `ms`). */
+function whenOnPage(selector, ms = 8000) {
+  const deadline = Date.now() + ms;
+  return new Promise((resolve) => {
+    const look = () => {
+      const el = document.querySelector(selector);
+      if (el || Date.now() > deadline) return resolve(el || null);
+      setTimeout(look, 100);
+    };
+    look();
+  });
+}
+
+// Once per app start, signed in: links and the tray open their pages, a tapped
+// notification opens its page, and a phone with push on registers again, so a
+// rotated FCM token replaces the old one.
 let nativeAppWired = false;
+// Links that arrive while the console boots (the one an app was started by) wait for its first page.
+let markConsoleReady;
+const consoleReady = new Promise((resolve) => { markConsoleReady = resolve; });
 async function wireNativeApp() {
   if (nativeAppWired || !nativeApp()) return;
   nativeAppWired = true;
+  await desktopShell()?.addListener('open', (link) => consoleReady.then(() => openAppLink(link || {})));
+  await desktopShell()?.addListener('updateStatus', (status) => paintAppUpdate(status));
+  // Capacitor's App plugin, where a phone shell has it, hands over the links it was opened with.
+  await nativePlugin('App')?.addListener('appUrlOpen', ({ url }) => consoleReady.then(() => openAppLink({ url })));
+  // A share the shell could not announce (iOS's Share Extension may be unable to
+  // open the app) is taken when the app starts or comes back to the front.
+  if (nativePlugin('TavyaPhone')) {
+    consoleReady.then(() => receiveShare());
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') consoleReady.then(() => receiveShare()); });
+  }
+  syncAppBadge(forMeTotal());
   const push = nativePlugin('PushNotifications');
   if (!push) return;
   await push.addListener('pushNotificationActionPerformed', ({ notification }) => openPushedUrl(notification?.data?.url));
@@ -27731,11 +31637,18 @@ async function wireNativeApp() {
 }
 
 // Signing the app in: the system browser (Google and GitHub refuse sign-in
-// inside an app's WebView) runs the authorization code flow with PKCE for the
-// first-party client tavya-app and returns to io.tavya.app://signed-in; this
-// page then trades the code for its own session cookie (POST /oauth/app-session).
+// inside an app's WebView) runs the authorization code flow with PKCE for a
+// first-party client — tavya-app returning to io.tavya.app://signed-in on
+// phones, tavya-desktop to the shell's one-shot loopback listener (it picks
+// the port) — and this page trades the code for its own session cookie
+// (POST /oauth/app-session). A shell that can keep a device token for its
+// native surfaces (TavyaSignIn.saveDeviceToken) is handed one, never stored here.
 const APP_CLIENT_ID = 'tavya-app';
 const APP_REDIRECT_URI = 'io.tavya.app://signed-in';
+const DESKTOP_CLIENT_ID = 'tavya-desktop';
+const DESKTOP_REDIRECT_URI = 'http://127.0.0.1/signed-in';
+// The apps' clients, as the consent page and Apps and tokens name them.
+const APP_CLIENTS = { [APP_CLIENT_ID]: { label: 'Phone', where: 'on your phone' }, [DESKTOP_CLIENT_ID]: { label: 'Desktop', where: 'on your computer' } };
 function renderAppSignIn(error = '') {
   document.body.classList.remove('landing-active');
   document.title = `Sign in · ${siteName()}`;
@@ -27754,10 +31667,13 @@ async function appSignIn() {
   const random = (bytes) => base64url(crypto.getRandomValues(new Uint8Array(bytes)));
   const verifier = random(32), state = random(16);
   const challenge = base64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
-  const authorize = `${location.origin}/oauth/authorize?${new URLSearchParams({ response_type: 'code', client_id: APP_CLIENT_ID,
-    redirect_uri: APP_REDIRECT_URI, code_challenge: challenge, code_challenge_method: 'S256', state })}`;
+  const desktop = !!desktopShell();
+  const clientId = desktop ? DESKTOP_CLIENT_ID : APP_CLIENT_ID;
+  const authorize = `${location.origin}/oauth/authorize?${new URLSearchParams({ response_type: 'code', client_id: clientId,
+    redirect_uri: desktop ? DESKTOP_REDIRECT_URI : APP_REDIRECT_URI, code_challenge: challenge, code_challenge_method: 'S256', state })}`;
+  const signIn = nativePlugin('TavyaSignIn');
   let back;
-  try { back = new URL((await nativePlugin('TavyaSignIn').open({ url: authorize, callbackScheme: 'io.tavya.app' })).url); }
+  try { back = new URL((await signIn.open({ url: authorize, callbackScheme: 'io.tavya.app' })).url); }
   catch (error) {
     if (error?.code === 'cancelled') return renderAppSignIn();
     throw error;
@@ -27769,10 +31685,14 @@ async function appSignIn() {
     if (back.searchParams.get('error') === 'access_denied') return renderAppSignIn();
     throw new Error(back.searchParams.get('error_description') || 'Sign-in failed. Try again.');
   }
+  // The loopback redirect carries the port the shell listened on: the code is bound to it.
+  const keepsToken = typeof signIn.saveDeviceToken === 'function';
   const response = await fetch('/oauth/app-session', { method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ client_id: APP_CLIENT_ID, code: back.searchParams.get('code') || '', code_verifier: verifier,
-      redirect_uri: APP_REDIRECT_URI, name: deviceLabel() }) });
-  if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error_description || 'Sign-in failed. Try again.');
+    body: JSON.stringify({ client_id: clientId, code: back.searchParams.get('code') || '', code_verifier: verifier,
+      redirect_uri: desktop ? `${back.origin}${back.pathname}` : APP_REDIRECT_URI, name: deviceLabel(), ...(keepsToken ? { device_token: true } : {}) }) });
+  const answer = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(answer.error_description || 'Sign-in failed. Try again.');
+  if (keepsToken && answer.deviceToken) await signIn.saveDeviceToken({ token: answer.deviceToken }).catch(() => {});
   return boot();
 }
 function pushDevicesHtml(devices, current, blocked = false) {
@@ -27780,7 +31700,7 @@ function pushDevicesHtml(devices, current, blocked = false) {
   return `<div class="setting-row" id="push-device-row">
       <span class="setting-label nowrap"><label for="push-this-device">Push to this device</label> ${policyTip('Notifications reach this device even when the app is closed. The Push column chooses which.')}</span>
       <span class="setting-value"></span>
-      <span class="setting-actions"><input class="toggle" type="checkbox" id="push-this-device" ${current ? 'checked' : ''} ${blocked ? `disabled title="${esc(nativeApp() ? `Notifications are off for ${siteName()} in this phone’s settings.` : 'Notifications are blocked in this browser’s site settings.')}"` : ''}/></span>
+      <span class="setting-actions"><input class="toggle" type="checkbox" id="push-this-device" ${current ? 'checked' : ''} ${blocked ? `disabled title="${esc(desktopShell() ? `Notifications are off for ${siteName()} in your computer’s settings.` : nativeApp() ? `Notifications are off for ${siteName()} in this phone’s settings.` : 'Notifications are blocked in this browser’s site settings.')}"` : ''}/></span>
     </div>${others.map((device) => `<div class="setting-row push-device">
       <span class="setting-label">${esc(device.label || 'Device')}</span>
       <span class="setting-value setting-muted">${device.lastPushedAt ? `Last push ${esc(fmtAgo(device.lastPushedAt))}` : `Added ${esc(fmtAgo(device.createdAt))}`}</span>
@@ -27794,7 +31714,7 @@ async function wirePushDevices() {
   const paint = async () => {
     devices = await api('/api/user/push-subscriptions');
     const current = await thisPushDevice(devices).catch(() => null);
-    const blocked = nativeApp() ? await nativePushBlocked() : Notification.permission === 'denied';
+    const blocked = storeApp() ? await nativePushBlocked() : Notification.permission === 'denied';
     if (!slot.isConnected) return;
     slot.innerHTML = pushDevicesHtml(devices, current, blocked);
     slot.querySelector('#push-this-device')?.addEventListener('change', async (event) => {
@@ -27995,9 +31915,7 @@ function inboxItemRoute(item) {
   if (item?.subject?.kind === 'service-limit') return `${installationRoute()}#installation-limits`;
   const project = item?.task && projectById(item.task.projectId);
   if (!project) return null;
-  // A pending request waits in the task's conversation.
-  const tab = item.kind === 'approval-requested' ? '/checkin' : '';
-  return `${projectBase(project.id)}/tasks/${item.task.num ?? item.task.id}${tab}`;
+  return taskUrl(item.task.id, item.task);
 }
 
 // The signed-in person's display name for the sidebar. The legacy single-user
@@ -28227,6 +32145,8 @@ function profileView() {
                 <input id="profile-confirm-password" type="password" autocomplete="new-password" minlength="10" required />
               </label>
             </div>
+            <label class="profile-password-everywhere" for="profile-password-everywhere" title="Also ends your app sign-ins (CLI, MCP, tokens) and stops every task acting for you. You sign in again with the new password.">
+              <input id="profile-password-everywhere" type="checkbox" /> Also sign out everywhere</label>
             <p class="profile-password-error" id="profile-password-error" role="alert" aria-live="polite"></p>
             <div class="profile-edit-actions">
               <button class="btn primary" id="profile-password-save" type="submit">Update password</button>
@@ -28271,6 +32191,7 @@ function profileView() {
         ${profileWalkthroughRow(u?.id)}
       </div>
     </div>
+    ${desktopShell() ? thisAppCard() : nativePlugin('TavyaPhone') ? phoneAppCard() : ''}
     ${notificationsCard()}
     ${S.meta?.hosted ? '<div class="card" id="profile-plans-card"><div class="section-h">Plans &amp; billing</div><div id="profile-plans" aria-live="polite"><span class="task-sub">Loading…</span></div></div>' : ''}
     ${u ? appGrantsCard() : ''}
@@ -28286,7 +32207,8 @@ function profileView() {
         ${u ? `<div class="setting-row">
           <span class="setting-label">Session</span>
           <span class="setting-value"></span>
-          <span class="setting-actions"><button class="btn sm" id="profile-logout">Sign out</button></span>
+          <span class="setting-actions"><button class="btn sm" id="profile-logout">Sign out</button><button class="btn sm danger" id="profile-sign-out-everywhere" type="button"
+            title="Every device and app, this one too, and every task acting for you">Sign out everywhere</button></span>
         </div>` : ''}
         <div class="setting-row danger">
           <span class="setting-label">Delete account ${policyTip(`Permanent. We verify ownership and any organization or resource transfer, then confirm what is removed or kept. Cancel active subscriptions first. Account compromised? Contact ${incident || 'security'}.`)}</span>
@@ -28307,7 +32229,7 @@ function notificationsCard() {
   // Push is a column wherever this installation sends it; the device switch below only where this browser can receive it.
   // In the phone app, push is offered only once it can reach the phone.
   const behaviours = NOTIFY_BEHAVIOURS.filter((behaviour) => behaviour.key !== 'push'
-    || (S.meta?.deliveryChannels?.includes('push') && (!nativeApp() || S.meta?.nativePush)));
+    || (S.meta?.deliveryChannels?.includes('push') && (!storeApp() || S.meta?.nativePush)));
   const permission = typeof Notification === 'undefined' ? 'unsupported' : Notification.permission;
   const permissionNote = {
     denied: '<p class="notify-note">System notifications are blocked in this browser’s site settings.</p>',
@@ -28489,6 +32411,138 @@ async function hydrateProfilePlans() {
   });
 }
 
+// The desktop app's own settings (its shell, TavyaDesktop): the Ask shortcut,
+// opening at login, and its version and updates. Each row is filled from the
+// shell when Profile opens, so the tray's switch and this one agree.
+function thisAppCard() {
+  return `<div class="card" id="this-app">
+    <div class="section-h">This app</div>
+    <div class="setting-rows">
+      <div class="setting-row">
+        <span class="setting-label">Ask shortcut ${policyTip(`Opens Ask from anywhere, even when ${siteName()} is in the background. Click, then press the keys.`)}</span>
+        <span class="setting-value setting-muted" id="app-hotkey-note"></span>
+        <span class="setting-actions"><button class="btn sm" type="button" id="app-hotkey" aria-label="Ask shortcut">…</button></span>
+      </div>
+      <label class="setting-row" for="app-login">
+        <span class="setting-label">Open at login</span>
+        <span class="setting-value"></span>
+        <span class="setting-actions"><input class="toggle" type="checkbox" id="app-login" /></span>
+      </label>
+      <div class="setting-row" id="app-update"><span class="setting-label">Version</span><span class="setting-value setting-muted">…</span><span class="setting-actions"></span></div>
+    </div>
+  </div>`;
+}
+// A phone app's own settings: on Android, whether tavya is the phone's digital
+// assistant (the system's setting; the app can only open it). Hidden where the
+// phone has no such role (iOS: Siri asks tavya through App Shortcuts).
+function phoneAppCard() {
+  return `<div class="card" id="this-app" hidden>
+    <div class="section-h">This app</div>
+    <div class="setting-rows">
+      <div class="setting-row" id="app-assistant">
+        <span class="setting-label">Digital assistant ${policyTip(`Long-press the power or home button to ask ${siteName()}. Choosing ${siteName()} replaces Google’s assistant and “Hey Google” on this phone.`)}</span>
+        <span class="setting-value setting-muted"></span>
+        <span class="setting-actions"><button class="btn sm" type="button" id="app-assistant-open">Change</button></span>
+      </div>
+    </div>
+  </div>`;
+}
+async function wirePhoneApp() {
+  const phone = nativePlugin('TavyaPhone'), card = $('#this-app');
+  if (!phone || !card || desktopShell()) return;
+  const paint = async () => {
+    const state = await phone.assistant().catch(() => null);
+    if (!card.isConnected) return;
+    card.hidden = !state?.available;
+    card.querySelector('#app-assistant .setting-value').textContent = state?.held ? siteName() : 'Another app';
+  };
+  card.querySelector('#app-assistant-open').addEventListener('click', () => phone.openAssistantSettings().catch((error) => toast(plainError(error), true)));
+  // Back from the system's settings: show what was chosen there.
+  const onVisible = () => { if (!card.isConnected) return document.removeEventListener('visibilitychange', onVisible); if (document.visibilityState === 'visible') paint(); };
+  document.addEventListener('visibilitychange', onVisible);
+  await paint();
+}
+// Electron's names for keys (its accelerators), from a keydown.
+function acceleratorOf(event) {
+  const named = { ' ': 'Space', ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right', Enter: 'Return', Escape: 'Esc' };
+  if (['Control', 'Shift', 'Alt', 'Meta'].includes(event.key)) return null;
+  const key = named[event.key] || (/^F\d{1,2}$/.test(event.key) ? event.key : event.code?.startsWith('Key') ? event.code.slice(3)
+    : event.code?.startsWith('Digit') ? event.code.slice(5) : event.key.length === 1 ? event.key.toUpperCase() : null);
+  const modifiers = [event.ctrlKey && 'Control', event.metaKey && (desktopOsName() === 'Mac' ? 'Command' : 'Super'), event.altKey && 'Alt', event.shiftKey && 'Shift'].filter(Boolean);
+  return key && modifiers.length ? [...modifiers, key].join('+') : null;
+}
+function acceleratorLabel(accelerator) {
+  const mac = desktopOsName() === 'Mac';
+  return String(accelerator || '').split('+').map((part) => mac ? { Command: '⌘', CommandOrControl: '⌘', Control: '⌃', Alt: '⌥', Option: '⌥', Shift: '⇧' }[part] || part
+    : { Control: 'Ctrl', CommandOrControl: 'Ctrl', Command: 'Super' }[part] || part).join(mac ? '' : '+');
+}
+function paintAppHotkey(state) {
+  const button = $('#app-hotkey'), note = $('#app-hotkey-note');
+  if (!button) return;
+  button.textContent = state?.accelerator ? acceleratorLabel(state.accelerator) : 'Set';
+  button.dataset.accelerator = state?.accelerator || '';
+  if (note) note.textContent = state && state.registered === false ? state.reason || 'Another app uses it.' : '';
+}
+// The update row: what is installed, and what to do about a newer one.
+function paintAppUpdate(status) {
+  const row = $('#app-update');
+  if (!row || !status) return;
+  const value = row.querySelector('.setting-value'), actions = row.querySelector('.setting-actions');
+  const said = { checking: 'Checking…', downloading: 'Downloading…', none: 'Up to date', available: `${status.version || 'A new version'} available`,
+    ready: `${status.version || 'Update'} ready`, error: 'Couldn’t check' }[status.state] || '';
+  value.innerHTML = `${esc(status.current || '')}${said ? ` · <span${status.state === 'error' && status.error ? ` title="${esc(status.error)}"` : ''}>${esc(said)}</span>` : ''}`;
+  actions.innerHTML = status.state === 'ready' ? '<button class="btn sm primary" type="button" id="app-update-install">Restart to update</button>'
+    : status.state === 'available' && status.url ? `<a class="btn sm" id="app-update-download" href="${esc(status.url)}" target="_blank" rel="noopener">Download</a>`
+    : status.state === 'unsupported' || status.state === 'checking' || status.state === 'downloading' ? ''
+    : '<button class="btn sm" type="button" id="app-update-check">Check for updates</button>';
+  actions.querySelector('#app-update-install')?.addEventListener('click', () => desktopShell()?.installUpdate?.().catch((error) => toast(plainError(error), true)));
+  actions.querySelector('#app-update-check')?.addEventListener('click', async (event) => {
+    event.currentTarget.disabled = true;
+    paintAppUpdate({ ...status, state: 'checking' });
+    try { paintAppUpdate(await desktopShell().checkForUpdates()); }
+    catch (error) { paintAppUpdate({ ...status, state: 'error', error: plainError(error) }); }
+  });
+}
+async function wireThisApp() {
+  const shell = desktopShell();
+  if (!shell || !$('#this-app')) return;
+  const [hotkey, login, update] = await Promise.all([shell.getHotkey().catch(() => null), shell.getLaunchAtLogin().catch(() => null),
+    shell.getUpdateStatus().catch(() => null)]);
+  paintAppHotkey(hotkey);
+  const toggle = $('#app-login');
+  if (toggle) {
+    toggle.checked = !!login?.enabled;
+    toggle.addEventListener('change', async () => {
+      try { await shell.setLaunchAtLogin({ enabled: toggle.checked }); }
+      catch (error) { toggle.checked = !toggle.checked; toast(plainError(error), true); }
+    });
+  }
+  paintAppUpdate(update);
+  const button = $('#app-hotkey');
+  button?.addEventListener('click', () => {
+    if (button.classList.contains('recording')) return;
+    button.classList.add('recording');
+    button.textContent = 'Press keys…';
+    const finish = async (accelerator) => {
+      document.removeEventListener('keydown', record, true);
+      button.removeEventListener('blur', cancel);
+      button.classList.remove('recording');
+      if (!accelerator) return paintAppHotkey({ accelerator: button.dataset.accelerator, registered: true });
+      try { paintAppHotkey(await shell.setHotkey({ accelerator })); }
+      catch (error) { toast(plainError(error), true); paintAppHotkey({ accelerator: button.dataset.accelerator, registered: true }); }
+    };
+    const cancel = () => finish(null);
+    const record = (event) => {
+      event.preventDefault(); event.stopPropagation();
+      if (event.key === 'Escape') return finish(null);
+      const accelerator = acceleratorOf(event);
+      if (accelerator) finish(accelerator);
+    };
+    document.addEventListener('keydown', record, true);
+    button.addEventListener('blur', cancel);
+  });
+}
+
 function wireProfileView() {
   const reset = $('#profile-reset-onboarding');
   reset?.addEventListener('click', async () => {
@@ -28504,6 +32558,8 @@ function wireProfileView() {
   });
   if (S.profileUserId && S.profileUserId !== S.user?.id) return;
   wireNotificationsCard();
+  wireThisApp().catch(() => {});
+  wirePhoneApp().catch(() => {});
   void hydrateProfilePlans();
   void hydrateAppGrants();
   void hydrateChatLinks();
@@ -28617,10 +32673,14 @@ function wireProfileView() {
         const body = await response.json().catch(() => ({}));
         throw new Error(body.message || body.error || 'Couldn’t change the password.');
       }
+      // Also everywhere: what changing it does not end (app sign-ins, the tasks
+      // acting for you) — after a look at what stops, as from Session.
+      const everywhere = $('#profile-password-everywhere')?.checked;
       form.reset();
       setProfileEditor(null);
       actionSucceeded = true;
       toast('Password changed. Other signed-in sessions were closed.');
+      if (everywhere) openSignOutEverywhere({ path: '/api/user/sign-out-everywhere', self: true });
     } catch (cause) {
       error.textContent = cause.message || 'Couldn’t change the password.';
     } finally {
@@ -28646,11 +32706,69 @@ function wireProfileView() {
     if (!e.target.checked) speechSynthesis.cancel();
   });
   $('#export-user-data')?.addEventListener('click', () => location.assign('/api/user/export'));
+  $('#profile-sign-out-everywhere')?.addEventListener('click', () => openSignOutEverywhere({ path: '/api/user/sign-out-everywhere', self: true }));
   $('#profile-logout')?.addEventListener('click', async () => {
     await forgetPushDevice();
+    await forgetAppIdentity();
+    forgetMyDrafts();
     try { await api('/api/logout', { method: 'POST', body: '{}' }); } catch {}
     location.reload();
   });
+}
+
+// "Sign out everywhere" (wiki features/sign-out-everywhere): what ends and what
+// stops, then one button. `self`: the person's own (this device too, so the
+// page goes to sign-in); `organization`: an organization's administrator stops
+// what acts for `name` there only (their sessions are personal: they stay);
+// otherwise an installation administrator's, everywhere.
+const STOPPING_KIND = { series: 'series', trigger: 'trigger', task: '' };
+async function openSignOutEverywhere({ path, self = false, organization = false, name = '' }) {
+  let preview;
+  try { preview = await api(path); } catch (error) { return toast(plainError(error.message), true); }
+  const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+  const previousFocus = document.activeElement;
+  const dialog = document.createElement('dialog');
+  dialog.className = 'modal-card sign-out-dialog';
+  dialog.setAttribute('aria-labelledby', 'sign-out-title');
+  const whom = self ? 'you' : 'them';
+  const ends = organization ? (preview.apps ? `<p class="sign-out-ends">Ends ${plural(preview.apps, 'app sign-in')} limited to this organization.</p>` : '')
+    : `<p class="sign-out-ends">Ends ${plural(preview.sessions, 'session')}${self && preview.sessions ? ' (this one too)' : ''} and ${plural(preview.apps, 'app sign-in')}.</p>`;
+  const rows = preview.stopping.map((item) => `<li><a data-spa data-goto href="${esc(taskUrl(item.id, item))}">${item.num ? `<span class="mono">#${item.num}</span> ` : ''}${esc(item.title)}</a>`
+    + `${STOPPING_KIND[item.kind] ? ` <span class="chip">${STOPPING_KIND[item.kind]}</span>` : ''}${item.inside ? ` <span class="task-sub">+${plural(item.inside, item.kind === 'series' ? 'run' : 'sub-task')}</span>` : ''}</li>`).join('');
+  const title = self ? 'Sign out everywhere?' : organization ? `Stop what acts for ${esc(name)} here?` : `Sign ${esc(name)} out everywhere?`;
+  const tip = self ? 'For when someone else may have used your account. Afterwards, sign in again and authorize again what you want to keep.'
+    : organization ? 'Stops their tasks, series and triggers in this organization and revokes their tokens for it. They are emailed.'
+      : 'For a compromised account. Ends their sessions and sign-ins on every device and stops every task acting for them. They are emailed.';
+  dialog.innerHTML = `<header class="files-share-head"><h2 id="sign-out-title">${title}</h2>
+      ${policyTip(tip)}
+      <span class="files-spacer"></span><button class="icon-btn" data-close aria-label="Close" title="Close (Esc)">${ICON.close}</button></header>
+    ${ends}
+    ${preview.total ? `<details class="sign-out-stopping"><summary>Stops ${plural(preview.total, 'task')} acting for ${whom}</summary><ul>${rows}</ul></details>`
+      : `<p class="task-sub">No tasks act for ${whom}${organization ? ' here' : ''}.</p>`}
+    ${organization ? `<p class="task-sub">They stay signed in: sessions are personal. To lock a compromised account out, remove them.</p>` : ''}
+    <div class="sign-out-actions"><button class="btn" data-close type="button">Cancel</button><button class="btn danger" data-submit type="button">${organization ? 'Stop their tasks' : 'Sign out everywhere'}</button></div>`;
+  dialog.querySelectorAll('[data-close]').forEach((button) => { button.onclick = () => dialog.close(); });
+  dialog.querySelectorAll('[data-goto]').forEach((anchor) => anchor.addEventListener('click', () => dialog.close()));
+  dialog.querySelector('[data-submit]').addEventListener('click', async (event) => {
+    event.currentTarget.disabled = true;
+    try {
+      const result = await api(path, { method: 'POST', body: '{}' });
+      if (self) {
+        await forgetPushDevice().catch(() => undefined);
+        await forgetAppIdentity().catch(() => undefined);
+        forgetMyDrafts();
+        return location.assign('/');
+      }
+      dialog.close();
+      toast(`${organization ? '' : `${name || 'They'} signed out everywhere · `}${plural(result.stopped.length, 'task')} stopped`);
+    } catch (error) { event.currentTarget.disabled = false; toast(plainError(error.message), true); }
+  });
+  dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
+  dialog.addEventListener('keydown', (event) => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); dialog.close(); } });
+  dialog.addEventListener('close', () => { dialog.remove(); if (previousFocus?.isConnected) previousFocus.focus(); }, { once: true });
+  document.body.appendChild(dialog);
+  dialog.showModal();
+  dialog.querySelector('[data-close]').focus();
 }
 
 // The settings rail is real navigation, not a scroll-spy: exactly one section is
@@ -28786,8 +32904,10 @@ async function wireInstallationUsers() {
       return [request && !record ? tipChip('Deletion requested', `Requested ${new Date(request.requestedAt).toLocaleString()}`, 'waiting') : '',
         record ? erasureStateChip(record) : ''].join('');
     };
-    const action = (userId) => !reviews ? ''
+    const erasure = (userId) => !reviews ? ''
       : `<button class="btn sm" data-erasure-user="${esc(userId)}">${cases.has(userId) ? 'Review' : 'Close account…'}</button>`;
+    // A compromised account: everything, everywhere (wiki features/sign-out-everywhere).
+    const action = (userId) => `${known.has(userId) && userId !== S.user?.id ? `<button class="btn sm" data-sign-out-user="${esc(userId)}" title="End their sessions and sign-ins everywhere and stop every task acting for them">Sign out</button>` : ''}${erasure(userId)}`;
     const known = new Set(users.map((user) => user.id));
     // A closed account has left the user directory; its case still needs review.
     const closed = [...cases.values()].filter((record) => !known.has(record.userId)).map((record) => {
@@ -28801,6 +32921,9 @@ async function wireInstallationUsers() {
       ${reviews ? '<div id="account-erasure-panel" aria-live="polite"></div>' : ''}`;
     box.querySelectorAll('[data-erasure-user]').forEach(button => button.addEventListener('click', () =>
       loadAccountErasure(button.dataset.erasureUser).catch(error => toast(error.message, true))));
+    box.querySelectorAll('[data-sign-out-user]').forEach(button => button.addEventListener('click', () => openSignOutEverywhere({
+      path: `/api/users/${encodeURIComponent(button.dataset.signOutUser)}/sign-out-everywhere`,
+      name: users.find((user) => user.id === button.dataset.signOutUser)?.name || '' })));
   } catch (error) { box.innerHTML = `<p class="task-sub">${inlineErrorHtml(error)}</p>`; }
 }
 
@@ -29047,7 +33170,7 @@ function installationView() {
       <div class="settings-section-title" id="installation-paid-launch"><div>Paid launch</div></div>${paidLaunchCard()}
       <div class="settings-section-title" id="installation-stripe"><div>Agent cards ${policyTip(`Optional: the Stripe Connect application behind the cards agents spend from. Not used for plan subscriptions.`)}</div></div>${stripePlatformCard()}
       <div class="settings-section-title" id="installation-email"><div>Email</div></div>${outboundEmailCard()}
-      <div class="settings-section-title" id="installation-phone-apps"><div>Phone apps ${policyTip(`The ${siteName()} apps for Android and iOS`)}</div></div><div class="card" id="native-push-card"><span class="task-sub">Loading…</span></div>
+      <div class="settings-section-title" id="installation-phone-apps"><div>Phone apps ${policyTip(`The ${siteName()} apps for Android and iOS`)}</div></div><div class="card" id="native-push-card"><span class="task-sub">Loading…</span></div><div class="card" id="app-links-card"><span class="task-sub">Loading…</span></div>
       <div class="settings-section-title" id="installation-access"><div>Phone access ${policyTip(`Open ${siteName()} from your phone over a private Tailscale network`)}</div></div>${phone}
       ${S.meta.hosted ? `<div class="settings-section-title" id="installation-users"><div>Users ${policyTip('Close a person’s account and erase their data. Closing removes sign-in and access, not shared work. Erasure reviews need a documented decision per item; replacing a name is not anonymisation.')}</div></div><div class="card" id="installation-users-card"><span class="task-sub">Loading…</span></div>` : ''}
     </div>
@@ -29149,6 +33272,63 @@ async function wireNativePushCard() {
     catch (error) { toast(error.message, true); }
     await wireNativePushCard();
   });
+}
+// Verified links and store listings (src/platform/app-links.ts): what
+// /.well-known/assetlinks.json and apple-app-site-association name, and the
+// listings /download shows.
+async function wireAppLinksCard() {
+  const card = $('#app-links-card');
+  if (!card) return;
+  let settings;
+  try { ({ settings } = await api('/api/settings/app-links')); }
+  catch (error) { if (card.isConnected) paneError(card, error, () => wireAppLinksCard()); return; }
+  settings = { androidCertFingerprints: [], ...settings };
+  if (!card.isConnected) return;
+  const on = (set, label) => `<span class="chip${set ? ' done' : ''}">${label}</span>`;
+  const store = (url, label) => url ? `<a href="${esc(url)}" target="_blank" rel="noopener">${label}</a>` : '';
+  const listings = [store(settings.appStoreUrl, 'App Store'), store(settings.playStoreUrl, 'Google Play')].filter(Boolean).join(' · ');
+  card.innerHTML = `<div class="setting-rows">
+    <div class="setting-row" id="app-links-row">
+      <span class="setting-label">Links ${policyTip(`Opens ${siteName()} links in the apps instead of the browser. Needs the apps’ signing certificates (Android) and Team ID (iOS).`)}</span>
+      <span class="setting-value">${on(settings.androidCertFingerprints.length, 'Android')} ${on(settings.appleTeamId, 'iOS')}</span>
+      <span class="setting-actions"><button class="btn sm" type="button" data-app-links-edit>Edit</button></span></div>
+    <div class="setting-row" id="app-stores-row">
+      <span class="setting-label">Store listings ${policyTip('Shown on the download page once set.')}</span>
+      <span class="setting-value">${listings || '<span class="setting-muted">None yet</span>'}</span>
+      <span class="setting-actions"><button class="btn sm" type="button" data-app-links-edit>Edit</button></span></div></div>`;
+  card.querySelectorAll('[data-app-links-edit]').forEach((button) => button.addEventListener('click', () => openAppLinksDialog(settings, wireAppLinksCard)));
+}
+function openAppLinksDialog(settings, onSaved) {
+  const overlay = document.createElement('div'); overlay.className = 'modal-overlay';
+  overlay.innerHTML = `<div class="modal-card computer-dialog" role="dialog" aria-modal="true" aria-label="Phone app links">
+    <div class="modal-head"><b>Links and listings</b><span class="label-row-fill"></span><button class="icon-btn app-links-close" type="button" aria-label="Close">×</button></div>
+    <div class="settings-grid">
+      <label class="form-row"><span>Android certificates ${policyTip('SHA-256 fingerprints, one per line: Play Console → Test and release → App integrity (the app signing key, and the upload key).')}</span>
+        <textarea class="app-links-fingerprints" rows="3" autocomplete="off" spellcheck="false" placeholder="AB:CD:…">${esc(settings.androidCertFingerprints.join('\n'))}</textarea></label>
+      <label class="form-row"><span>Apple Team ID ${policyTip('Apple Developer → Membership.')}</span>
+        <input class="app-links-team" autocomplete="off" spellcheck="false" maxlength="10" value="${esc(settings.appleTeamId || '')}" placeholder="ABCDE12345"></label>
+      <label class="form-row"><span>App Store URL</span><input class="app-links-ios" type="url" value="${esc(settings.appStoreUrl || '')}" placeholder="https://apps.apple.com/…"></label>
+      <label class="form-row"><span>Google Play URL</span><input class="app-links-android" type="url" value="${esc(settings.playStoreUrl || '')}" placeholder="https://play.google.com/…"></label></div>
+    <div class="modal-actions"><span class="label-row-fill"></span><button class="btn app-links-cancel" type="button">Cancel</button><button class="btn primary app-links-save" type="button" data-submit>Save</button></div></div>`;
+  const close = () => { document.removeEventListener('keydown', keydown); overlay.remove(); };
+  const keydown = (event) => { if (event.key === 'Escape') close(); };
+  const value = (selector) => overlay.querySelector(selector).value.trim();
+  overlay.addEventListener('click', (event) => { if (event.target === overlay) close(); });
+  overlay.querySelector('.app-links-close').addEventListener('click', close);
+  overlay.querySelector('.app-links-cancel').addEventListener('click', close);
+  overlay.querySelector('.app-links-save').addEventListener('click', async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      await api('/api/settings/app-links', { method: 'PUT', body: JSON.stringify({
+        androidCertFingerprints: value('.app-links-fingerprints').split(/[\s,]+/).filter(Boolean),
+        appleTeamId: value('.app-links-team') || null, appStoreUrl: value('.app-links-ios') || null, playStoreUrl: value('.app-links-android') || null }) });
+    } catch (error) { toast(error.message, true); button.disabled = false; return; }
+    close(); toast('Saved'); onSaved?.();
+  });
+  document.addEventListener('keydown', keydown);
+  document.body.appendChild(overlay);
+  overlay.querySelector('.app-links-fingerprints').focus();
 }
 function openNativePushDialog(onSaved) {
   const overlay = document.createElement('div'); overlay.className = 'modal-overlay';
@@ -29643,9 +33823,9 @@ function planBillingMarkup(e, state) {
 async function hydratePlanAndBilling(organizationId, box = $('#org-plan')) {
   if (!box) return;
   const base = `/api/organizations/${encodeURIComponent(organizationId)}`;
-  // The phone apps sell nothing (App Store 3.1.1, Play's payments policy): the plan and its limits, read-only, with no checkout.
+  // The phone apps sell nothing (App Store 3.1.1, Play's payments policy): the plan and its limits, read-only, with no checkout (storeApp).
   const [entitlements, state] = await Promise.all([api(`${base}/entitlements`).catch(() => null),
-    nativeApp() ? null : api(`${base}/subscription/status`).catch(() => null)]);
+    storeApp() ? null : api(`${base}/subscription/status`).catch(() => null)]);
   if (!box.isConnected || (box.id === 'org-plan' && S.organizationId !== organizationId)) return;
   const giftsOpen = box.querySelector('.plan-operator')?.open;
   box.innerHTML = planBillingMarkup(entitlements, state?.managed ? state : null);
@@ -29902,7 +34082,8 @@ function earlyAccessMarkup(view) {
   const opted = `${count} organization${count === 1 ? '' : 's'} opted in`;
   if (!view.flags?.length) return `<div class="setting-rows"><div class="setting-row setting-muted">Nothing is rolling out · ${opted}</div></div>`;
   const audience = `<div class="setting-row setting-muted early-access-audience">${opted}</div>`;
-  return `<div class="setting-rows">${view.flags.map((flag) => `<div class="setting-row"><span class="setting-label">${esc(flag.title)} ${policyTip(flag.description)}</span>
+  // A vendor plan's switch says what its terms say, and that it is the operator's call.
+  return `<div class="setting-rows">${view.flags.map((flag) => `<div class="setting-row"><span class="setting-label">${esc(flag.title)} ${policyTip(flag.terms || flag.description)}</span>
     <span class="setting-value"><select data-feature-flag="${esc(flag.name)}" aria-label="${esc(flag.title)}" ${view.canManage ? '' : 'disabled'}>${ROLLOUT_STAGES.map(([stage, label]) =>
       `<option value="${stage}" ${flag.stage === stage ? 'selected' : ''}>${label}</option>`).join('')}</select></span></div>`).join('')}${audience}</div>`;
 }
@@ -29939,6 +34120,7 @@ function wireInstallationSettings() {
   wireServiceLimitsCard();
   wireManagedComputeCard();
   wireNativePushCard();
+  wireAppLinksCard();
   wireHostCapacityCard();
   $('#timing-enabled')?.addEventListener('change', async event => {
     const control = event.currentTarget; control.disabled = true;
@@ -30031,7 +34213,7 @@ const HELD_STATE_LABELS = { ready: 'Running', parked: 'Parked', degraded: 'Lost'
 // One task's machine at a provider: what it is, and Free when it does not work.
 function heldComputerRow(held) {
   const project = projectById(held.projectId);
-  const href = project ? `${projectBase(project.id)}/tasks/${held.num ?? held.taskId}` : '';
+  const href = project ? taskUrl(held.taskId, held) : '';
   const name = `${held.num != null ? `#${held.num} ` : ''}${held.title}`;
   const size = held.machine ? describeMachineShape(held.machine) : '';
   const since = `${HELD_STATE_LABELS[held.state] || held.state} since ${new Date(held.since).toLocaleString()}${held.taskStatus ? `; the task is ${held.taskStatus}` : ''}`;
@@ -30435,7 +34617,7 @@ async function hydrateOrganizationView(panes = ORGANIZATION_PANES) {
       renderOrganizationRoles();
       $('#org-members').innerHTML = S.organizationMembers.length ? S.organizationMembers.map((m) => {
         const current = m.authorization || { level: m.profileId || 'viewer', scope: 'organization' };
-        return `<div class="member-row authz-member-row" data-org-member="${esc(m.userId)}">${personMarkup(m.userId, m.user)}${m.protectedOwner ? '<span class="chip" title="Recovery ownership is protected; authorization remains editable">Owner</span>' : ''}${authorizationEditorHtml(`org-authorization-${m.userId}`, current, authorizationProjects)}<button class="icon-btn org-member-remove" type="button" title="Remove from organization" aria-label="Remove ${esc(userName(m.userId, m.user))}">×</button></div>`;
+        return `<div class="member-row authz-member-row" data-org-member="${esc(m.userId)}">${personMarkup(m.userId, m.user)}${m.protectedOwner ? '<span class="chip" title="Recovery ownership is protected; authorization remains editable">Owner</span>' : ''}${authorizationEditorHtml(`org-authorization-${m.userId}`, current, authorizationProjects)}${m.userId === S.user?.id ? '' : `<button class="btn sm org-member-sign-out" type="button" title="Stop every task acting for them here and revoke their tokens for this organization">Stop tasks</button>`}<button class="icon-btn org-member-remove" type="button" title="Remove from organization" aria-label="Remove ${esc(userName(m.userId, m.user))}">×</button></div>`;
       }).join('') : '<span class="task-sub">No members.</span>';
       const [teamMembers, invitationList] = await Promise.all([
         Promise.all(S.teams.map((team) => read(`teams/${team.id}/members`).catch(() => []).then((members) => ({ team, members })))),
@@ -30453,6 +34635,9 @@ async function hydrateOrganizationView(panes = ORGANIZATION_PANES) {
           try { await api(`/api/organizations/${S.organizationId}/members`, { method: 'POST', body: JSON.stringify({ userId: row.dataset.orgMember, authorization }) }); }
           catch (e) { toast(e.message, true); await refresh('people'); }
         });
+        row.querySelector('.org-member-sign-out')?.addEventListener('click', () => openSignOutEverywhere({
+          path: `/api/organizations/${encodeURIComponent(S.organizationId)}/members/${encodeURIComponent(row.dataset.orgMember)}/sign-out-everywhere`,
+          organization: true, name: userName(row.dataset.orgMember) }));
         row.querySelector('.org-member-remove')?.addEventListener('click', async () => { if (!confirm('Remove this member from the organization?')) return; try { await api(`/api/organizations/${S.organizationId}/members/${encodeURIComponent(row.dataset.orgMember)}`, { method: 'DELETE' }); await refresh('people'); } catch (e) { toast(e.message, true); } });
       });
       $('#org-teams')?.querySelectorAll('[data-team]').forEach((block) => {
@@ -30616,7 +34801,7 @@ async function createOrganization() {
     await refreshOnboarding();
     renderShell();
     // An autonomous organization opens on its co-ordinator, which starts it.
-    await go(organization.autonomy ? `${projectBase(organization.project.id)}/tasks/${organization.autonomy.coordinatorTaskId}` : globalRoute('organization'));
+    await go(organization.autonomy ? taskUrl(organization.autonomy.coordinatorTaskId, { projectId: organization.project.id }) : globalRoute('organization'));
     if (organization.autonomyError) toast(`Organization created, but couldn’t make it autonomous: ${organization.autonomyError}`, true);
   } catch (error) { toast(error.message, true); syncOrganizationSwitcher(); }
 }
@@ -30937,7 +35122,7 @@ function newProject(options) {
     closed = true;
     await loadProjects();
     // An autonomous project opens on its co-ordinator, which starts it.
-    await go(project.autonomy ? `${projectBase(project.id)}/tasks/${project.autonomy.coordinatorTaskId}` : projectRoute(project.id));
+    await go(project.autonomy ? taskUrl(project.autonomy.coordinatorTaskId, { projectId: project.id }) : projectRoute(project.id));
     if (project.autonomyError) failed.push(`autonomy: ${project.autonomyError}`);
     if (failed.length) toast(`Project created, but couldn’t save ${failed.join('; ')}`, true, { label: 'Settings', href: projectRoute(project.id, 'settings') });
   });
@@ -31009,6 +35194,13 @@ function fmtKeys(binding) {
     .map((s) => `${s.ctrl ? 'Ctrl+' : ''}${s.alt ? (mac ? '⌥' : 'Alt+') : ''}${s.meta ? (mac ? '⌘' : 'Ctrl+') : ''}${s.shift ? '⇧' : ''}${NAME[s.key] || s.key}`)
     .join(' ');
 }
+// ⌘/Ctrl+Enter sends every message box (Ask, a task's prompt, a follow-up); a
+// bare Enter is a new line, and Enter that ends an IME composition never sends
+// (Safari reports it as keyCode 229). On a touch keyboard the Send button sends.
+const SEND_KEYS = 'meta+Enter';
+function isSendKey(e) {
+  return e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && !e.isComposing && e.keyCode !== 229;
+}
 function commandHint(label, id) {
   const declared = (S.contributions?.commands || []).find((command) => command.id === id);
   const binding = declared ? declared.keybinding : HOST_COMMANDS.find((command) => command.id === id)?.key;
@@ -31055,7 +35247,7 @@ const HOST_COMMANDS = [
   { id: 'files.newFile', title: 'New file', key: 'T', group: 'Files', available: () => isFilesTab() && !!$('#files-new-file'), run: () => $('#files-new-file')?.click() },
   { id: 'files.newFolder', title: 'New folder', key: 'F', group: 'Files', available: () => isFilesTab() && !!$('#files-new-folder'), run: () => $('#files-new-folder')?.click() },
   { id: 'files.upload', title: 'Upload files', key: 'U', group: 'Files', available: () => isFilesTab() && !!$('#files-upload'), run: () => pickFilesToUpload(filesProjectId(), false) },
-  { id: 'files.edit', title: 'Edit file', key: 'e', group: 'Files', available: () => isFilesTab() && !!$('#files-edit'), run: () => $('#files-edit')?.click() },
+  { id: 'files.edit', title: 'Edit file', key: 'e', group: 'Files', available: () => (isFilesTab() || S.tab === 'offline') && !!$('#files-edit'), run: () => $('#files-edit')?.click() },
   { id: 'files.terminal', title: 'Terminal', key: 'ctrl+`', group: 'Files', available: () => isFilesTab() && !!$('#files-terminal'), run: () => $('#files-terminal')?.click() },
   { id: 'nav.orgfiles', title: 'Go to organization files', key: 'g F', ...navCommand(() => orgFilesRoute()) },
   { id: 'nav.orgwiki', title: 'Go to organization wiki', key: 'g W', ...navCommand(() => globalRoute('orgwiki')) },
@@ -31120,6 +35312,10 @@ function allCommands() {
   // ⌘F finds in the conversation; pressed again in its box, the browser's own find.
   add({ id: 'task.find', title: 'Find in conversation', keybinding: 'meta+f', group: 'Task', help: false,
     available: !!(S.selected && S.view && $('#find-in-conversation')) && document.activeElement?.id !== 'ck-find-input', run: () => openConversationSearch() });
+  // b / B step through the conversation's bookmarks (wiki features/bookmarks).
+  const bookmarked = !!(S.selected && S.view && $('#main .ck-bookmark-nav'));
+  add({ id: 'task.bookmark.next', title: 'Next bookmark', keybinding: 'b', group: 'Task', help: false, available: bookmarked, run: () => stepBookmark(1) });
+  add({ id: 'task.bookmark.prev', title: 'Previous bookmark', keybinding: 'B', group: 'Task', help: false, available: bookmarked, run: () => stepBookmark(-1) });
   add({ id: 'task.desktop', title: 'Open the desktop', keybinding: 'd', group: 'Task', help: false, available: !!(S.selected && S.view?.worldDesktop && $('#desktop-open')), run: () => openTaskDesktop() });
   add({ id: 'task.terminal', title: 'Terminal / conversation', keybinding: 't', group: 'Task', help: false, available: !!(S.selected && S.view && $('#tp-rail [data-open-terminal]:not(:disabled)')), run: () => toggleTaskTerminal() });
   // { / } also walk the settings rail's panes (project or organization settings).
@@ -31666,6 +35862,7 @@ function openHelp() {
       + row('1–9', 'Action buttons')
       + row('. 1–9', 'Find, Share, Fork, Work locally, Save as template, Full screen')
       + row(fmtKeys('meta+f'), 'Find in conversation')
+      + row('b / B', 'Next / previous bookmark')
       + row('[ / ]', 'Chat / Parameters')
       + row('{ / }', 'Previous / next attempt')
       + row('a n', 'New attempt')
@@ -31790,7 +35987,7 @@ function readPolicyAcceptance(context) {
 }
 
 function legalFooter() {
-  return `<footer class="legal-footer"><a href="/">${siteNameMarkup()}</a><a href="/docs">Docs</a><a href="/pricing">Pricing</a><a href="/legal">Policies</a>
+  return `<footer class="legal-footer"><a href="/">${siteNameMarkup()}</a><a href="/docs">Docs</a><a href="/pricing">Pricing</a><a href="/download">Download</a><a href="/legal">Policies</a>
     <a href="/legal/security">Security</a><a href="/legal/dpa">DPA requests</a></footer>`;
 }
 
@@ -31800,7 +35997,8 @@ function legalFooter() {
 // under one sidebar. `{{origin}}` in a page is this server, so the commands it
 // shows work on a self-hosted installation too.
 const sitePages = () => globalThis.KarmaxSite?.pages || [];
-const PUBLIC_PATH = /^\/(docs|pricing|legal|compare|about|changelog)(\/|$)/;
+// /download is a page; /download/desktop/<file> are files the gateway serves.
+const PUBLIC_PATH = /^\/(?:(docs|pricing|legal|compare|about|changelog)(\/|$)|download\/?$)/;
 
 function docsAnchor(text) { return text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''); }
 
@@ -31866,6 +36064,8 @@ async function renderSitePage(path = '/docs') {
     if (PUBLIC_PATH.test(anchor.getAttribute('href'))) anchor.dataset.public = '';
   }
   for (const table of template.content.querySelectorAll('table')) {
+    const scroller = table.closest('.md-table-scroll');
+    if (scroller) { scroller.classList.add('docs-table'); continue; }
     const wrap = document.createElement('div');
     wrap.className = 'docs-table';
     table.replaceWith(wrap);
@@ -31882,6 +36082,7 @@ async function renderSitePage(path = '/docs') {
   article.className = 'docs-page';
   article.append(template.content);
   renderPublicShell(page.path, `<main>${article.outerHTML}</main>`);
+  if (page.path === '/download') enhanceDownloadPage();
   for (const button of document.querySelectorAll('.docs-copy')) button.addEventListener('click', async () => {
     try {
       await navigator.clipboard.writeText(button.previousElementSibling.textContent);
@@ -31889,6 +36090,47 @@ async function renderSitePage(path = '/docs') {
       setTimeout(() => button.classList.remove('copied'), 1200);
     } catch { /* the text stays selectable */ }
   });
+}
+
+// /download (web/download.md; wiki features/desktop-apps): the button for this
+// computer first, with the version it gets (/download/desktop/latest.json), and
+// the phone stores once the installation has their links (/api/launch appStores).
+function downloadTarget(agent = navigator.userAgent, platform = navigator.platform || '') {
+  if (/iPhone|iPad|Android/i.test(agent)) return null;
+  if (/Macintosh|Mac OS X/.test(agent)) return { file: 'tavya-mac.dmg', label: 'Download for Mac' };
+  if (!/Linux|X11/.test(agent)) return null;
+  const arch = /aarch64|arm64|armv8/i.test(`${platform} ${agent}`) ? 'arm64' : 'x64';
+  // Debian and Ubuntu say so in some browsers' user agent; otherwise the AppImage runs anywhere.
+  return /Ubuntu|Debian/i.test(agent) ? { file: `tavya-linux-${arch}.deb`, label: 'Download for Linux', detail: '.deb' }
+    : { file: `tavya-linux-${arch}.AppImage`, label: 'Download for Linux', detail: 'AppImage' };
+}
+async function enhanceDownloadPage() {
+  const article = $('.docs-page');
+  if (!article) return;
+  const stores = S.launch?.appStores || {};
+  const badges = [stores.ios && `<a href="${esc(stores.ios)}" class="store-badge" target="_blank" rel="noopener noreferrer"><img src="/media/badges/app-store.svg" alt="Download on the App Store" height="40"></a>`,
+    stores.android && `<a href="${esc(stores.android)}" class="store-badge" target="_blank" rel="noopener noreferrer"><img src="/media/badges/google-play.png" alt="Get it on Google Play" height="58"></a>`].filter(Boolean);
+  if (badges.length) {
+    const using = article.querySelector('#using-it');
+    const section = `<h2 id="phones">Phones</h2><div class="store-badges">${badges.join('')}</div>`;
+    if (using) using.insertAdjacentHTML('beforebegin', section);
+    else article.insertAdjacentHTML('beforeend', section);
+  }
+  const lede = article.querySelector('h1 + .md-p') || article.querySelector('h1');
+  // The app itself, in the visitor's look (shot from the demo organization: tests/store-screens.browser.test.ts).
+  if (!article.querySelector('.download-shot')) lede.insertAdjacentHTML('afterend', `<figure class="download-shot">${['light', 'dark'].map((look) =>
+    `<img class="lp-${look}" src="/media/download/desktop-${look}.webp" alt="${look === 'light' ? 'The tavya desktop app: the tasks waiting for you' : ''}"${look === 'dark' ? ' aria-hidden="true"' : ''} width="1600" height="1000" decoding="async">`).join('')}</figure>`);
+  const target = downloadTarget();
+  if (!target) return;
+  lede.insertAdjacentHTML('afterend', `<div class="download-hero"><a class="landing-start lp-large" id="download-this" href="/download/desktop/${target.file}">${esc(target.label)}</a>
+    <span class="download-version" id="download-version">${target.detail ? esc(target.detail) : ''}</span></div>`);
+  const latest = await fetch('/download/desktop/latest.json').then((response) => response.ok ? response.json() : null).catch(() => null);
+  const version = $('#download-version');
+  if (!version) return;
+  if (latest && !latest.version) {
+    $('#download-this')?.replaceWith(Object.assign(document.createElement('span'), { className: 'landing-sign-in lp-large', textContent: 'Coming soon' }));
+    version.textContent = '';
+  } else if (latest?.version) version.textContent = [`Version ${latest.version}`, target.detail].filter(Boolean).join(' · ');
 }
 
 async function renderLegalPage(slug) {
@@ -32026,6 +36268,7 @@ function renderLanding() {
       <nav class="landing-nav-actions" aria-label="Site">
         <a href="/docs" class="landing-text-link">Docs</a>
         <a href="/pricing" class="landing-text-link">Pricing</a>
+        <a href="/download" class="landing-text-link">Download</a>
         <a href="${source}" class="landing-text-link">GitHub</a>
         <a class="landing-sign-in" id="landing-sign-in" href="/login">Sign in</a>
         <a class="landing-start" id="landing-start" href="/signup">Get started</a>
@@ -32361,6 +36604,7 @@ function renderAccessPending() {
     } catch (error) { toast(error.message, true); }
   });
   $('#pending-logout').addEventListener('click', async () => {
+    forgetMyDrafts();
     await feedbackFetch('/api/logout', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }).catch(() => {});
     location.reload();
   });
@@ -32429,6 +36673,8 @@ fitToVisualViewport();
 // The console could not start (the server restarting, the network down): say
 // so plainly, keep the exact error one hover away, and offer to try again.
 function bootFailed(e) {
+  // No network in an app that keeps files offline: open into them (wiki features/offline-files).
+  if (offlineFiles() && KarmaxOffline.unreachable(e)) return renderOfflineShell().catch(() => {});
   console.error(e);
   document.getElementById('app').innerHTML = `<div class="empty boot-failed" role="alert"><div class="big">Couldn’t load</div>
     <p title="${esc(String(e?.message ?? e))}">${esc(plainError(e))}</p><button class="btn primary" id="boot-retry" type="button">Try again</button></div>`;
@@ -32521,7 +36767,7 @@ async function wireMcpPicker(picker, query = mcpScope()) {
     if (manager) {
       const list = picker.parentElement.querySelector('.connected-app-list');
       const ownId = typeof S.user === 'string' ? S.user : S.user?.id;
-      list.innerHTML = connections.map(c => `<div class="approval-request" data-connection="${esc(c.connector?.id || c.id)}"><span>${esc(c.label)} <span class="chip">${c.connector ? 'Composio' : 'MCP'} · ${c.connected ? 'connected' : 'needs connection'}</span></span><div class="approval-request-actions"><button type="button" class="btn sm" data-manage="${esc(c.id)}">Manage</button>
+      list.innerHTML = connections.map(c => `<div class="approval-request" data-connection="${esc(c.connector?.id || c.id)}"><span>${esc(c.label)} <span class="chip">${c.connector ? 'Composio' : 'MCP'} · ${c.connected ? 'connected' : 'needs connection'}</span></span><div class="approval-request-actions">${elicitationPolicyControl(c.connector, ownId)}<button type="button" class="btn sm" data-manage="${esc(c.id)}">Manage</button>
         ${!c.connector || c.connector.ownerId === ownId || c.connector.canManage ? `${c.connector || c.auth === 'oauth' ? `<button type="button" class="btn sm" data-reconnect="${esc(c.id)}">Reconnect</button>` : ''}<button type="button" class="btn sm" ${c.connector ? 'data-connection-action="disconnect"' : `data-native-disconnect="${esc(c.id)}"`}>Disconnect</button>` : ''}<span data-connection-result role="status"></span></div></div>`).join('');
       list.querySelectorAll('[data-manage]').forEach(button => button.onclick = () => { const c = connections.find(c => c.id === button.dataset.manage); c.connector ? connector(undefined, c.connector) : install(undefined, c); });
       list.querySelectorAll('[data-reconnect]').forEach(button => button.onclick = () => { const c = connections.find(c => c.id === button.dataset.reconnect); c.connector ? connector(undefined, c.connector) : openMcpEditor(query, reload, undefined, c, true); });
@@ -32531,6 +36777,7 @@ async function wireMcpPicker(picker, query = mcpScope()) {
         catch (error) { toast(error.message, true); }
       });
       wireConnectionActions(list, scope.organizationId, reload, scope.query);
+      wireElicitationPolicyControls(list, scope.query);
     }
     const registry = servers.filter(s => !connections.some(c => c.registry?.name === s.name));
     options.innerHTML = saved.map(c => `<div class="mcp-option-row"><button type="button" role="option" id="${options.id}-${index++}" aria-selected="${selected.has(c.id)}" aria-disabled="${!c.enabled && !selected.has(c.id)}" data-mcp-id="${esc(c.id)}"><span>${esc(c.label)}${c.connector ? '<small>Composio</small>' : c.id.startsWith('mcp_') ? '<small>MCP</small>' : ''}${!c.enabled ? '<small>Unavailable</small>' : c.connected === false ? '<small>Needs sign-in</small>' : ''}</span><span>${selected.has(c.id) ? '✓' : ''}</span></button>${!c.id.startsWith('browser:') ? `<button type="button" class="mcp-edit" data-edit="${esc(c.id)}" aria-label="Manage ${esc(c.label)}">Manage</button>` : ''}</div>`).join('')
@@ -32763,7 +37010,18 @@ async function finishMcpCallback() {
   const status = document.querySelector('.mcp-callback p');
   try {
     if (!pending) throw new Error('Connection session expired. Return to settings and connect again.');
-    if (params.get('error')) throw new Error('Authorization was declined. You can try again in connection settings.');
+    if (params.get('error')) {
+      // Tell the card why (a task's request keeps its card, to try again), then say it here.
+      if (typeof pending.path === 'string' && pending.path.startsWith('/api/connections/')) {
+        const ended = await api(pending.path, { method: 'POST', body: JSON.stringify({ state, error: params.get('error'), errorDescription: params.get('error_description') || undefined }) }).catch(() => null);
+        sessionStorage.removeItem(key);
+        if (pending.popup) { const channel = new BroadcastChannel(`mcp-oauth:${state}`); channel.postMessage('connected'); channel.close(); }
+        document.querySelector('.mcp-callback h1').textContent = 'Sign-in didn’t finish';
+        status.textContent = `${ended?.attempt?.error || 'The sign-in page returned an error.'} Close this tab and try again from your task.`;
+        return;
+      }
+      throw new Error('Authorization was declined. You can try again in connection settings.');
+    }
     const path = typeof pending.path === 'string' && pending.path.startsWith('/api/connections/') ? pending.path : `/api/mcp/${pending.id}/callback${pending.query}`;
     await api(path, { method: 'POST', body: JSON.stringify({ state, code: params.get('code') }) });
     sessionStorage.removeItem(key);
@@ -33102,9 +37360,10 @@ async function renderOAuthConsent() {
   try { [request, projects] = await Promise.all([api(`/api/oauth/authorizations/${encodeURIComponent(id)}`), grantLimitOptions()]); }
   catch (error) { return grantDone('Sign-in expired', error.message); }
   const client = request.client || {};
-  // The phone app is the person's own console: no limit to choose.
-  const phone = client.id === APP_CLIENT_ID;
-  grantFrame(`<h1 class="grant-title">${phone ? `${siteNameMarkup()} on your phone` : esc(client.name || 'An app')}</h1>
+  // The apps are the person's own console: no limit to choose.
+  const app = APP_CLIENTS[client.id];
+  const phone = !!app;
+  grantFrame(`<h1 class="grant-title">${phone ? `${siteNameMarkup()} ${app.where}` : esc(client.name || 'An app')}</h1>
     <p class="grant-who">${grantClientChip(client)} <span class="task-sub" title="${esc(`Returns to ${request.redirectHost || ''}`)}">${phone ? 'Sign the app in as you' : `will act as you${client.kind === 'metadata' ? '' : ` · ${esc(request.redirectHost || '')}`}`}</span></p>
     <div id="consent-limit">${phone ? '' : grantLimitMarkup(request.levels || [], projects, request.requested || {})}</div>
     <div class="grant-actions"><button class="btn primary" id="consent-allow">Allow</button><button class="btn" id="consent-deny">Deny</button></div>
@@ -33192,7 +37451,7 @@ async function hydrateAppGrants() {
   const levels = result.levels || [];
   const day = (epoch) => new Date(epoch).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
   box.innerHTML = result.grants.length ? result.grants.map((grant) => `<div class="member-row app-grant-row" data-grant="${esc(grant.id)}">
-      <div><b>${esc(grant.name)}</b> <span class="chip">${GRANT_KIND_LABEL[grant.kind] || esc(grant.kind)}</span>${grant.current ? ' <span class="chip active">This one</span>' : ''}
+      <div><b>${esc(grant.name)}</b> <span class="chip">${(grant.kind === 'app' && APP_CLIENTS[grant.clientId]?.label) || GRANT_KIND_LABEL[grant.kind] || esc(grant.kind)}</span>${grant.current ? ' <span class="chip active">This one</span>' : ''}
         <p class="task-sub">${esc(grantLimitSummary(levels, projects, grant.ceiling || {}))}${grant.limitedByCreator ? ` ${policyTip('Created by an agent: also limited to what that agent could do.')}` : ''}
           · ${grant.lastUsedAt ? `used ${esc(fmtAgo(grant.lastUsedAt))}` : 'never used'}
           · <span title="${esc(`Created ${new Date(grant.createdAt).toLocaleString()}`)}">${grant.kind === 'token' ? 'expires' : 'expires if unused by'} ${esc(day(grant.expiresAt))}</span></p></div>

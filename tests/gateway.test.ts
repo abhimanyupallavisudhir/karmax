@@ -19,6 +19,7 @@ import { ConfigHomeManager } from '../src/autonomy/config-homes.js';
 import { INSTALLATION_SCOPE } from '../src/autonomy/vault-keys.js';
 import { totpCode } from '../src/autonomy/vault-items.js';
 import { EXPLANATIONS_ENABLED } from '../src/config/features.js';
+import { coordinatorRolePrompt } from '../src/domain/coordinator.js';
 
 const webDir = fileURLToPath(new URL('../web', import.meta.url));
 
@@ -1452,6 +1453,27 @@ describe('gateway HTTP API (real server end-to-end)', () => {
     expect(typeof login.loggedIn).toBe('boolean');
   });
 
+  it('signs in through OpenCode only to the subscriptions offered, by their own method', async () => {
+    const connect = async (body: Record<string, unknown>) => {
+      const response = await fetch(`${base}/api/accounts/connect`, { method: 'POST', headers: auth(), body: JSON.stringify({ provider: 'opencode', ...body }) });
+      return { status: response.status, body: await response.json() as any };
+    };
+    // GitHub Copilot: offered, and the method is the server's, whatever was sent.
+    const copilot = await connect({ account: 'work', modelProvider: 'github-copilot' });
+    expect(copilot.status).toBe(200);
+    expect(copilot.body.status).toBe('awaiting_oauth');
+    // A vendor OpenCode can sign in to but tavya does not offer, a foreign
+    // method label, and SuperGrok while its Early-access flag is off: refused.
+    for (const body of [{ account: 'chatgpt', modelProvider: 'openai' }, { account: 'x', modelProvider: 'github-copilot', authMethod: 'Something else' },
+      { account: 'grok', modelProvider: 'xai' }]) {
+      const refused = await connect(body);
+      expect(refused.status).toBe(400);
+      // Only the switched-on plans are named: SuperGrok's switch is off here.
+      expect(refused.body.error).toMatch(/offered for GitHub Copilot; add other model vendors as an API key/);
+      expect(refused.body.error).not.toMatch(/SuperGrok|ChatGPT/);
+    }
+  });
+
   it('adds a device login to the runnable pool when OAuth completes after the connect response', async () => {
     const delayedGateway = await h.startGateway({
       loginCommand: (_provider, home) => ({
@@ -1847,9 +1869,9 @@ describe('gateway HTTP API (real server end-to-end)', () => {
       const name = path.includes('/organizations/') ? 'Fresh via organization route' : 'Fresh via legacy route';
       const project: any = await post(path, { name });
       const all: any = await fetch(`${base}/api/projects/${project.id}/tasks`, { headers: auth() }).then((r) => r.json());
-      // Every project also has its CEO, a draft with nothing in it yet (wiki features/coordinator § CEOs).
+      // Every project also has its CEO, a draft whose prompt is its role (wiki features/coordinator § Role prompt).
       expect(all.filter((task: any) => task.params?.coordinator).map((task: any) => ({ title: task.title, draft: task.params.draft, prompt: task.params.prompt })))
-        .toEqual([{ title: 'CEO (Project Co-ordinator)', draft: true, prompt: '' }]);
+        .toEqual([{ title: 'CEO (Project Co-ordinator)', draft: true, prompt: coordinatorRolePrompt('project') }]);
       const tasks = all.filter((task: any) => !task.params?.coordinator);
       expect(tasks.map((task: any) => ({ title: task.title, template: task.params?.template, armed: task.params?.triggerState,
         confirm: task.params?.confirm })), `new project via ${path}`)

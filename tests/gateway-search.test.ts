@@ -96,6 +96,32 @@ describe('search across every organization (RQ-14/UI-18)', () => {
     } finally { await f.store.close(); }
   });
 
+  // Task #1091: the console reads a project's list a page at a time; agents and
+  // the CLI, which send no limit, still get every row.
+  it('pages a project\'s list when asked, and answers every row when not', async () => {
+    const f = await fixture();
+    try {
+      for (let i = 0; i < 4; i++) await f.store.createTask({ projectId: f.own.id, title: `hello ${i}`, workflow: 'just-do',
+        workflowVersion: '1', params: { prompt: 'fixture' } });
+      const token = (await f.tokens.mintPrincipal('user:alice', ['*'], f.own.id, undefined, f.mine.id)).token;
+      const read = async (query: string) => {
+        let status = 0, body = '';
+        const res = { destroyed: false, writeHead: (code: number) => { status = code; }, end: (text: string) => { body = text; } };
+        await f.gateway.searchProject(res, token, f.own.id, new URL(`http://gateway.invalid/api/projects/${f.own.id}/search?${query}`));
+        return { status, body: JSON.parse(body) };
+      };
+      const every = await read('q=hello');
+      expect(every.status).toBe(200);
+      expect(every.body.tasks).toHaveLength(5);
+      expect(every.body.limit).toBeUndefined();
+      const first = await read('q=hello&limit=2');
+      expect(first.body).toMatchObject({ total: 5, limit: 2, offset: 0 });
+      expect(first.body.tasks.map((t: any) => t.id)).toEqual(every.body.tasks.slice(0, 2).map((t: any) => t.id));
+      const rest = await read('q=hello&limit=2&offset=4');
+      expect(rest.body.tasks.map((t: any) => t.id)).toEqual(every.body.tasks.slice(4).map((t: any) => t.id));
+    } finally { await f.store.close(); }
+  });
+
   it('does not disguise a search failure as an empty result', async () => {
     const f = await fixture();
     try {

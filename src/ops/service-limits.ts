@@ -22,7 +22,7 @@ import { INCLUDED_MODEL_MANAGEMENT_HANDLE } from '../agent/included-model.js';
 import { GITHUB_CALLS_METER, GITHUB_SAVED_METER, githubCallLabel } from '../integrations/github-http.js';
 import {
   agentMailUsage, openRouterUsage, cloudflareR2Usage, cloudflareWorkersUsage, composioUsage, daytonaUsage, e2bUsage, githubUsage,
-  hostUsage, managedStorageUsage, NotConnected, NotNeeded, type ProbeReading, type ProbeResult,
+  hostUsage, managedStorageUsage, NotConnected, NotNeeded, ProbeRefused, ProbeUnavailable, retryingFetch, type ProbeReading, type ProbeResult,
 } from './service-limit-probes.js';
 
 export type MeterUnit = 'count' | 'bytes' | 'hours' | 'usd';
@@ -37,6 +37,8 @@ export interface ServiceSpec {
   link?: { url: string; label: string };
   /** What to do when it isn't connected. */
   connect: string;
+  /** The provider's status page, for when its API is slow or down. */
+  status?: string;
   meters: MeterSpec[];
 }
 
@@ -49,12 +51,14 @@ export const SERVICE_CATALOG: ServiceSpec[] = [
     link: { url: 'https://dash.cloudflare.com/?to=/:account/workers/plans', label: 'Upgrade' },
     tip: 'Project data is saved and restored through Cloudflare Workers. The Free plan serves 100,000 requests a day; above that, saves and restores fail until midnight UTC. Workers Paid is $5/month.',
     connect: 'Add a Cloudflare API token that can read account analytics.',
+    status: 'https://www.cloudflarestatus.com',
     meters: [{ id: 'cloudflare-workers.requests', label: 'Requests today', unit: 'count', window: 'day', source: 'api', limit: 100_000,
       tip: 'Requests to your Workers since midnight UTC, from Cloudflare’s analytics.' }] },
   { id: 'cloudflare-r2', name: 'Cloudflare R2', plan: 'Free allowance',
     link: { url: 'https://dash.cloudflare.com/?to=/:account/r2/overview', label: 'Billing' },
     tip: 'Project data is stored in R2. Past the free allowance R2 charges the card on the account; nothing stops working.',
     connect: 'Add a Cloudflare API token that can read account analytics.',
+    status: 'https://www.cloudflarestatus.com',
     meters: [
       { id: 'cloudflare-r2.class-a', label: 'Writes this month', unit: 'count', window: 'month', source: 'api', limit: 1_000_000,
         tip: 'Uploads and listings this month (Class A operations). 1 million a month are free.' },
@@ -134,6 +138,7 @@ export const SERVICE_CATALOG: ServiceSpec[] = [
     link: { url: 'https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api', label: 'Limits' },
     tip: 'Each installation of the GitHub App may make 5,000 or more API calls an hour; past that GitHub refuses them until the hour resets.',
     connect: 'Set up the GitHub App under Installation → GitHub.',
+    status: 'https://www.githubstatus.com',
     meters: [{ id: 'github.api', label: 'API calls this hour', unit: 'count', window: 'hour', source: 'api',
       tip: 'Calls this hour by the busiest installation, from GitHub.' }] },
   { id: 'host', name: 'This server',
@@ -230,7 +235,12 @@ export function mergeServiceLimitSettings(current: ServiceLimitSettings, input: 
 
 // ─── Alerts: thresholds, deduplication and clearing (pure) ─────────────────────
 
-export type AlertLevel = 80 | 95 | 'failed';
+/** `recovered` is not an alert that stands: it is the one note that a
+ * `failed` alert, once announced, has cleared. */
+export type AlertLevel = 80 | 95 | 'failed' | 'recovered';
+/** Why a probe failed: its provider was slow, down or unreachable (even when
+ * asked twice), refused the credential, or anything else. */
+export type ProbeFailure = 'unavailable' | 'refused' | 'error';
 export interface AlertInput {
   key: string;
   serviceId: string; serviceName: string;
@@ -238,15 +248,26 @@ export interface AlertInput {
   used?: number; limit?: number; unit?: MeterUnit;
   /** A probe that kept failing: the alert is about not being able to read it. */
   error?: string;
+  failure?: ProbeFailure;
+  /** When the probe started failing. However long it lasts, one failure is
+   * one incident, announced once. */
+  since?: number;
+  /** The probe read this run: if its failure was announced, say it recovered. */
+  readable?: boolean;
+  /** The provider's status page. */
+  statusPage?: string;
   link?: string;
 }
 export interface ServiceLimitAlert extends AlertInput {
   level: AlertLevel; period: string;
   /** First time this level is reached in this period: notify (push and email). */
   fresh: boolean;
+  /** When a `recovered` probe read again. */
+  at?: number;
 }
-/** key → level → the last period that level was announced in. */
-export type AlertMemory = Record<string, Partial<Record<'80' | '95' | 'failed', string>>>;
+/** key → level → the last period that level was announced in (for `failed`,
+ * the incident's start; `recovered`, the incident whose recovery was told). */
+export type AlertMemory = Record<string, Partial<Record<'80' | '95' | 'failed' | 'recovered', string>>>;
 
 const isoDay = (now: number) => new Date(now).toISOString().slice(0, 10);
 /** Alerts are deduplicated per period: the counter's own window for daily and
@@ -267,16 +288,29 @@ export function alertLevel(used: number | undefined, limit: number | undefined):
  * alert; below 80% it has none, which withdraws it. Each level is announced
  * (`fresh`) once per period: crossing 95% also counts as having announced 80%,
  * and falling back and rising again within the period shows the alert without
- * announcing it again. Failures are inputs with `error`.
+ * announcing it again. Failures are inputs with `error`, announced once per
+ * incident (from `since`); a `readable` input for the same key ends the
+ * incident, and if it was announced, one `recovered` note says so.
  */
 export function evaluateAlerts(memory: AlertMemory, inputs: AlertInput[], now: number): { memory: AlertMemory; alerts: ServiceLimitAlert[] } {
   const next: AlertMemory = structuredClone(memory);
   const alerts: ServiceLimitAlert[] = [];
   for (const input of inputs) {
+    const announced = next[input.key] ?? {};
+    if (input.readable) {
+      const incident = announced.failed;
+      if (incident && announced.recovered !== incident) {
+        announced.recovered = incident;
+        next[input.key] = announced;
+        // Before incidents, a failure was remembered by its day, which says
+        // nothing of whether it still stood: such a one ends silently.
+        if (incident.length > 10) alerts.push({ ...input, level: 'recovered', period: incident, fresh: true, since: Date.parse(incident), at: now });
+      }
+      continue;
+    }
     const level: AlertLevel | 0 = input.error !== undefined ? 'failed' : alertLevel(input.used, input.limit);
     if (!level) continue;
-    const period = alertPeriod(input.error !== undefined ? 'day' : input.window, now);
-    const announced = next[input.key] ?? {};
+    const period = input.error !== undefined ? new Date(input.since ?? now).toISOString() : alertPeriod(input.window, now);
     const fresh = announced[String(level) as '80'] !== period;
     if (fresh) {
       announced[String(level) as '80'] = period;
@@ -298,7 +332,11 @@ export function evaluateAlerts(memory: AlertMemory, inputs: AlertInput[], now: n
 // ─── The service ─────────────────────────────────────────────────────────────
 
 interface StoredReading { used: number; limit?: number; label?: string; unit?: MeterUnit; source?: UsedSource; detail?: string; at: number }
-interface StoredService { status: 'ok' | 'not-connected' | 'not-needed' | 'failed'; checkedAt: number; error?: string; failures?: number; plan?: string; note?: string }
+interface StoredService {
+  status: 'ok' | 'not-connected' | 'not-needed' | 'failed'; checkedAt: number; plan?: string; note?: string;
+  /** While failing: why, how many runs in a row, and since when. */
+  error?: string; failure?: ProbeFailure; failures?: number; failingSince?: number;
+}
 export interface ServiceLimitState {
   checkedAt?: number;
   services: Record<string, StoredService>;
@@ -547,19 +585,22 @@ export class ServiceLimitsService {
     const state = await this.state();
     const secrets = new Set<string>();
     const probes = this.probes(settings, now, secrets);
-    const timeout = this.deps.probeTimeoutMs ?? 30_000;
+    const timeout = this.deps.probeTimeoutMs ?? PROBE_TIMEOUT_MS;
     const fetcher = this.deps.fetch ?? fetch;
     // Probes run concurrently, each against its own deadline: at the deadline
-    // its requests are aborted and the run goes on without it.
+    // its requests are aborted and the run goes on without it. Within it, a
+    // request that times out or meets a 5xx is asked once more; both tries
+    // and the pause between them take 85% of the deadline, leaving the rest
+    // for the probe's own work (at 30 s: 12 s, 1.5 s, 12 s).
     const results = await Promise.all(SERVICE_CATALOG.map(async (spec) => {
       const deadline = new AbortController();
       let timer: NodeJS.Timeout | undefined;
-      const bounded: typeof fetch = (input, init) => fetcher(input, { ...init,
-        signal: init?.signal ? AbortSignal.any([init.signal, deadline.signal]) : deadline.signal });
+      const bounded = retryingFetch(fetcher, { deadline: deadline.signal,
+        attemptMs: Math.floor(timeout * 0.4), retryDelayMs: Math.floor(timeout * 0.05) });
       try {
         const result = await Promise.race([probes[spec.id]!(bounded, deadline.signal), new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
-            reject(new Error(`no answer within ${Math.ceil(timeout / 1000)} s`));
+            reject(new ProbeUnavailable(`no answer within ${Math.ceil(timeout / 1000)} s`));
             deadline.abort();
           }, timeout);
         })]);
@@ -577,8 +618,10 @@ export class ServiceLimitsService {
         continue;
       }
       if (error || !result) {
-        state.services[spec.id] = { ...previous, status: 'failed', checkedAt: now,
-          error: probeError(error, secrets), failures: (previous?.status === 'failed' ? previous.failures ?? 1 : 0) + 1 };
+        const failing = previous?.status === 'failed';
+        state.services[spec.id] = { ...previous, status: 'failed', checkedAt: now, error: probeError(error, secrets),
+          failure: probeFailure(error), failures: (failing ? previous.failures ?? 1 : 0) + 1,
+          failingSince: failing ? previous.failingSince ?? now : now };
         continue;
       }
       state.services[spec.id] = { status: 'ok', checkedAt: now, ...(result.plan ? { plan: result.plan } : {}) };
@@ -659,15 +702,29 @@ export class ServiceLimitsService {
 /** A probe has to fail twice in a row (about 30 minutes) before it is an
  * alert: one network blip is not worth waking the operator. */
 const FAILURES_BEFORE_ALERT = 2;
+/** Each probe's deadline: room for a request and one retry. */
+const PROBE_TIMEOUT_MS = 30_000;
+const SPECS = new Map(SERVICE_CATALOG.map((spec) => [spec.id, spec]));
+
+function probeFailure(error: unknown): ProbeFailure {
+  if (error instanceof ProbeRefused) return 'refused';
+  if (error instanceof ProbeUnavailable || (error instanceof Error && ['TimeoutError', 'AbortError'].includes(error.name))) return 'unavailable';
+  return 'error';
+}
 
 function alertInputs(view: ServiceLimitsView, state: ServiceLimitState): AlertInput[] {
   return view.services.flatMap((service): AlertInput[] => {
-    const base = { serviceId: service.id, serviceName: service.name, ...(service.link ? { link: service.link.url } : {}) };
-    const failing = service.status === 'failed' && (state.services[service.id]?.failures ?? 0) >= FAILURES_BEFORE_ALERT
-      ? [{ ...base, key: `${service.id}:probe`, error: service.error ?? 'no answer' }] : [];
+    const statusPage = SPECS.get(service.id)?.status;
+    const base = { serviceId: service.id, serviceName: service.name, ...(service.link ? { link: service.link.url } : {}),
+      ...(statusPage ? { statusPage } : {}) };
+    const stored = state.services[service.id];
+    const probe = service.status === 'failed' && (stored?.failures ?? 0) >= FAILURES_BEFORE_ALERT
+      ? [{ ...base, key: `${service.id}:probe`, error: service.error ?? 'no answer', failure: stored?.failure ?? 'error',
+        ...(stored?.failingSince ? { since: stored.failingSince } : {}) }]
+      : service.status === 'ok' ? [{ ...base, key: `${service.id}:probe`, readable: true }] : [];
     // A failed probe keeps its last readings: an alert it raised stands until a
     // reading shows usage has dropped.
-    return [...failing, ...service.meters.map((meter) => ({ ...base, key: meter.id, meterId: meter.id, label: meter.label,
+    return [...probe, ...service.meters.map((meter) => ({ ...base, key: meter.id, meterId: meter.id, label: meter.label,
       window: meter.window, used: meter.used, limit: meter.limit, unit: meter.unit }))];
   });
 }

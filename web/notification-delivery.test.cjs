@@ -26,25 +26,26 @@ function extractFn(name) {
 function browser() {
   const alerts = [];
   const timers = [];
+  const reloads = [];
   const state = { organizationId: 'org', organizations: [{ id: 'org' }], inbox: [], activity: [], tab: 'inbox' };
   let response = [];
-  const ctx = vm.createContext({ noteRowAskEvent: () => {}, rowAskEpoch: 0,
+  const ctx = vm.createContext({ automatic: (_name, run) => run(), requestsHeldUntil: 0, noteRowAskEvent: () => {}, rowAskEpoch: 0,
     document: { hidden: false }, resourceReviewCache: new Map(), resourceInventoryCache: new Map(), reviewArtifactUrls: new Map(),
     S: state, Map, Set, URGENCY_LEVELS: ['low', 'normal', 'high', 'critical'],
     location: { protocol: 'https:', host: 'example.test' },
-    WebSocket: function () {},
+    WebSocket: function () { this.close = () => {}; },
     api: async () => { if (response instanceof Error) throw response; return response; },
     announceInbox: (items) => alerts.push(...items),
     updateBell() {}, refreshForMeCounts() {}, bgRenderMain() {}, scheduleHomeRefresh() {}, readAsksOnScreen() {}, refreshListQuietly() {}, homeEventChangesList: () => false, patchTaskListFromEvent: () => false, patchSubTaskSummaryFromEvent: () => false,
-    LIST_RELOAD_EVENTS: new Set(), setWsOnline() {}, checkConsoleRevision() {}, syncLiveWatch() {},
-    refreshTasks: async () => {},
-    setTimeout: (fn) => { timers.push(fn); return timers.length; },
+    LIST_RELOAD_EVENTS: new Set(), setWsOnline() {}, checkConsoleRevision() {}, syncLiveWatch() {}, announceDesktopPush() {},
+    refreshTasks: async () => {}, releaseHeldReads() {}, reloadShown: () => { reloads.push('page'); },
+    setTimeout: (fn) => { timers.push(fn); return timers.length; }, clearTimeout() {},
   });
   // Module-level state connectWs reads: reconnect backoff and the vault-approvals repaint hook.
-  vm.runInContext('let inboxRefreshTimer; let wsHadDropped = false; let wsRetryMs = 1500; let refreshVaultRequests = null;\n' +
-    ['urgencyRank', 'inboxArrivals', 'loadInbox', 'inboxState', 'inboxEventChanges', 'scheduleInboxReload', 'connectWs', 'isCrossProjectList', 'forgetReviewArtifactUrls']
+  vm.runInContext('let inboxRefreshTimer; let wsHadDropped = false; let wsRetryMs = 1500; let refreshVaultRequests = null; let wsReplaying = false; const wsCursor = { seq: 0, notices: \'\' };\n' +
+    ['urgencyRank', 'inboxArrivals', 'loadInbox', 'inboxState', 'inboxEventChanges', 'spaceOut', 'scheduleInboxReload', 'refreshTaskSoon', 'connectWs', 'noteNoticeCursor', 'addTaskEvent', 'stepKey', 'stepTurn', 'isCrossProjectList']
       .map(extractFn).join('\n'), ctx);
-  return { ctx, state, alerts, timers, respond: (value) => { response = value; } };
+  return { ctx, state, alerts, timers, reloads, respond: (value) => { response = value; } };
 }
 const ask = (id, urgency = 'high') => ({ id, urgency, unread: true });
 const flush = () => new Promise((resolve) => setImmediate(resolve));
@@ -73,11 +74,17 @@ test('reconnection fetches missed asks; first load and organization switches sta
   await b.ctx.loadInbox();
   assert.equal(b.alerts.length, 0);
   b.ctx.connectWs();
+  b.state.ws.onmessage({ data: JSON.stringify({ type: 'hello', seq: 10, cursor: 'g:1' }) });
   b.state.ws.onclose();
   b.respond([ask('old'), ask('missed')]);
+  b.ctx.connectWs(); // the retry: the gateway sends what was missed, then hello
   b.state.ws.onopen();
+  b.state.ws.onmessage({ data: JSON.stringify({ type: 'task.escalated', taskId: 't', seq: 11, payload: {} }) });
+  b.state.ws.onmessage({ data: JSON.stringify({ type: 'hello', seq: 11, cursor: 'g:1' }) });
+  while (b.timers.length) b.timers.shift()();
   await flush();
   assert.equal(b.alerts[0].id, 'missed');
+  assert.deepEqual(b.reloads, [], 'what was missed came over the socket: nothing else is read');
   b.state.organizationId = 'other';
   b.respond([ask('old'), ask('missed')]);
   await b.ctx.loadInbox();
@@ -98,7 +105,7 @@ test('failed fetch preserves arrivals and inbox instead of replaying the backlog
 
 test('review checkpoint refreshes the selected task without clearing streaming output or notifying the inbox', () => {
   const b = browser();
-  b.ctx.reviewArtifactUrls.set('task\n0\nlaunch.mp4', {}).set('other\n0\nlaunch.mp4', {});
+  b.ctx.reviewArtifactUrls.set('task\nart_old', {}).set('other\nart_other', {});
   b.state.selected = 'task';
   b.state.taskEvents = [];
   b.state.liveOutput = 'Still working';
@@ -109,8 +116,9 @@ test('review checkpoint refreshes the selected task without clearing streaming o
   assert.equal(refreshes, 1);
   assert.equal(b.state.liveOutput, 'Still working');
   assert.equal(b.timers.length, 0);
-  // A republished Review names new saved copies: its old signed URLs are dropped.
-  assert.deepEqual([...b.ctx.reviewArtifactUrls.keys()], ['other\n0\nlaunch.mp4']);
+  // Signed URLs are kept by the saved copy they name, whose bytes never change:
+  // a republished Review names new copies, so nothing needs dropping here.
+  assert.deepEqual([...b.ctx.reviewArtifactUrls.keys()], ['task\nart_old', 'other\nart_other']);
 });
 
 test('opening a task reads its asks, winning over an in-flight inbox fetch without hiding later arrivals', async () => {
@@ -193,13 +201,14 @@ test('one failed organization request preserves the complete previous count', as
 
 test('opening a notification marks it read in its own organization before navigating', async () => {
   const b = browser();
-  const item = { ...ask('a'), organizationId: 'personal', task: { id: 'task', num: 7, projectId: 'project' } };
+  // An approval opens the task itself: its conversation is where it waits, and needs no suffix.
+  const item = { ...ask('a'), kind: 'approval-requested', organizationId: 'personal', task: { id: 'task', num: 7, projectId: 'project' } };
   const requests = [];
   b.ctx.api = async url => { requests.push(url); return {}; };
   b.ctx.projectById = () => ({ id: 'project' });
   b.ctx.projectBase = () => '/personal/project';
   b.ctx.go = async url => { requests.push(url); };
-  vm.runInContext(['markInboxItemReadLocally', 'markInboxItemRead', 'inboxItemRoute', 'openInboxItem'].map(extractFn).join('\n'), b.ctx);
+  vm.runInContext(['markInboxItemReadLocally', 'markInboxItemRead', 'inboxItemRoute', 'taskRecord', 'taskAddress', 'taskUrlAttempt', 'taskUrl', 'openInboxItem'].map(extractFn).join('\n'), b.ctx);
   await b.ctx.openInboxItem(item);
   assert.equal(item.unread, false);
   assert.deepEqual(requests, ['/api/inbox/a?organizationId=personal', '/personal/project/tasks/7']);

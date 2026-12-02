@@ -1,0 +1,144 @@
+import type { Store } from '../store/db.js';
+import { PermissionRequests, type PermissionRequest } from './permission-requests.js';
+import { AuthorizationRequests, type AuthorizationRequest } from './authorization-requests.js';
+import { VaultItems, type CredentialAccessRequest } from '../autonomy/vault-items.js';
+import { CONNECTION_PREFIX, OPEN_CONNECTION } from '../integrations/connection-requests.js';
+import type { ServiceConnection } from '../integrations/service-connections.js';
+import { taskRepositoryAccessRequests, type RepositoryAccessRequest } from '../integrations/repository-access.js';
+import type { RequestRecord } from '../domain/task-asks.js';
+import type { RequestKind } from '../domain/decision-kinds.js';
+import { ELICITATION_PREFIX, type McpElicitation } from './mcp-elicitations.js';
+
+/** A task's spend request as the to-do list reads it (Store.taskSpendRequests). */
+export interface SpendRequestRow { id: string; amount: number; currency: string; merchant?: string; why?: string;
+  status: string; resolvedBy?: string; createdAt: number; updatedAt: number }
+
+/** Each request kind's record, for the reader's decision (KarmaxApi.decideTaskRequest). */
+export type RawRequest =
+  | { kind: 'permission'; request: PermissionRequest }
+  | { kind: 'authorization'; request: AuthorizationRequest }
+  | { kind: 'credential'; request: CredentialAccessRequest }
+  | { kind: 'connection' | 'account' | 'project-account'; request: ServiceConnection }
+  | { kind: 'repository-access'; request: RepositoryAccessRequest }
+  | { kind: 'spend'; request: SpendRequestRow }
+  | { kind: 'elicitation'; request: McpElicitation };
+
+/** For an open request: whether the reader may decide it, whom it waits on otherwise, and its Ignore if theirs to use. */
+export type DecideRequest = (raw: RawRequest) => Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'dismissRoute'>>;
+
+/**
+ * A task's requests of people, every kind of task #1093's catalogue
+ * (src/domain/decision-kinds.ts), as its to-do list's "You" items read them
+ * (wiki features/task-todos § Derived "You" items). The kinds and states are
+ * those #1119's openTaskRequests counts as an ask: permission requests;
+ * credential, authorization and repository-access requests not ignored; open
+ * app connections; spend requests waiting on approval or funding. Read from
+ * each request's own record, never copied: deciding, ignoring or withdrawing
+ * one changes it here. `decide` adds the reader's part to each open one;
+ * `authorizationTitle` words an authorization request as everywhere else
+ * (KarmaxApi.authorizationAskOf).
+ */
+export async function taskRequests(store: Store, organizationId: string, taskId: string, decide?: DecideRequest,
+  authorizationTitle?: (request: AuthorizationRequest) => Promise<string>): Promise<RequestRecord[]> {
+  const records: RequestRecord[] = [];
+  const actor = (by?: string) => !by ? undefined : by.includes(':') ? by : `user:${by}`;
+  const decided = (resolution?: { action: string; by: string; at: number }) => resolution
+    ? { decidedBy: actor(resolution.by), decidedAt: resolution.at, ...(resolution.action === 'deny' ? { declined: true } : {}) } : {};
+  const read = async <T>(load: () => Promise<T[]>): Promise<T[]> => load().catch(() => []);
+  const push = async (record: RequestRecord, raw: RawRequest) => {
+    records.push(record.state === 'open' && decide ? { ...record, ...(await decide(raw).catch(() => ({}))) } : record);
+  };
+
+  for (const request of await read(() => new PermissionRequests(store, organizationId).requests({ taskId }))) {
+    await push({ kind: 'permission', id: request.id, title: `Allow ${capabilityWords(request.capabilities)}`, why: request.reason,
+      state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
+      ...decided(request.resolution), createdAt: request.createdAt }, { kind: 'permission', request });
+  }
+  for (const request of await read(() => new VaultItems(store, undefined, undefined, organizationId).requests({ taskId }))) {
+    const what = request.name || request.domain || request.itemId || 'a vault item';
+    await push({ kind: 'credential', id: request.id, title: `${request.mode === 'reveal' ? 'Reveal' : 'Use'} ${what}`,
+      ...(request.why ? { why: request.why } : {}),
+      state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : 'done',
+      ...decided(request.resolution), createdAt: Number((request as { createdAt?: number }).createdAt ?? 0) }, { kind: 'credential', request });
+  }
+  for (const request of await read(() => new AuthorizationRequests(store, organizationId).requests({ taskId }))) {
+    if (request.target.kind !== 'task') continue;
+    const fallback = `Authorize this task as ${request.authorization.level}`;
+    const title = (await authorizationTitle?.(request).catch(() => undefined)) ?? fallback;
+    await push({ kind: 'authorization', id: request.id, title, why: request.reason,
+      state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
+      ...decided(request.resolution), createdAt: Number((request as { createdAt?: number }).createdAt ?? 0) }, { kind: 'authorization', request });
+  }
+  for (const request of await read(() => taskRepositoryAccessRequests(store, organizationId, taskId))) {
+    await push({ kind: 'repository-access', id: request.id, title: `Give ${request.login} access to ${request.slug}`,
+      why: `On GitHub, so this task can push.`,
+      state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
+      ...decided(request.resolution), createdAt: request.createdAt }, { kind: 'repository-access', request });
+  }
+  for (const { value } of await read(() => store.kvEntries(CONNECTION_PREFIX))) {
+    let c: ServiceConnection;
+    try { c = JSON.parse(value); } catch { continue; }
+    if (c.taskId !== taskId || c.organizationId !== organizationId) continue;
+    const kind = connectionKind(c);
+    const open = OPEN_CONNECTION.includes(c.status);
+    const title = kind === 'account' ? `${c.reconnects ? 'Sign in again to' : 'Connect'} your ${c.label || c.toolkit} account`
+      : kind === 'project-account' ? `Connect the project's ${c.label || c.toolkit} account` : `Connect ${c.label || c.toolkit}`;
+    await push({ kind, id: c.id, title, ...(c.why ? { why: c.why } : {}),
+      state: open ? (c.dismissed ? 'closed' : 'open') : c.status === 'active' || c.status === 'denied' ? 'done' : 'closed',
+      ...(c.status === 'denied' ? { declined: true } : {}), ...(!open ? { decidedAt: c.updatedAt } : {}), createdAt: c.createdAt },
+    { kind, request: c });
+  }
+  // An MCP server's questions (wiki features/mcp-elicitation): open until answered; an ignored one asks nobody.
+  for (const { value } of await read(() => store.kvEntries(`${ELICITATION_PREFIX}${taskId}:`))) {
+    let r: McpElicitation;
+    try { r = JSON.parse(value); } catch { continue; }
+    if (r.organizationId !== organizationId) continue;
+    const open = r.status === 'open';
+    const question = r.request.message.replace(/\s+/g, ' ').trim();
+    await push({ kind: 'elicitation', id: r.id, title: `${r.source.label}: ${question}`,
+      ...(r.request.mode === 'url' ? { why: `Opens ${hostOf(r.request.url)}` } : {}),
+      state: open ? (r.dismissed ? 'closed' : 'open') : r.status === 'expired' ? 'closed' : 'done',
+      ...(r.decidedBy ? { decidedBy: r.decidedBy } : {}), ...(r.decidedAt ? { decidedAt: r.decidedAt } : {}),
+      ...(r.status === 'declined' || r.status === 'cancelled' ? { declined: true } : {}), createdAt: r.createdAt }, { kind: 'elicitation', request: r });
+  }
+  for (const request of await read(() => store.taskSpendRequests(taskId))) {
+    const asked = SPEND_ASKING.has(request.status);
+    // A spend within its policy asked nobody: only one a person decided was an ask.
+    const person = request.resolvedBy && !String(request.resolvedBy).startsWith('system');
+    if (!asked && !person) continue;
+    const amount = money(request.amount, request.currency) + (request.merchant ? ` at ${request.merchant}` : '');
+    await push({ kind: 'spend', id: request.id, title: request.status === 'needs_funding' ? `Fund the card for ${amount}` : `Approve ${amount}`,
+      ...(request.why ? { why: request.why } : {}),
+      state: asked ? 'open' : request.status === 'expired' || request.status === 'canceled' ? 'closed' : 'done',
+      ...(!asked && person ? { decidedBy: actor(request.resolvedBy), decidedAt: request.updatedAt } : {}),
+      ...(request.status === 'denied' ? { declined: true } : {}), createdAt: request.createdAt }, { kind: 'spend', request });
+  }
+  return records.sort((a, b) => a.createdAt - b.createdAt);
+}
+
+/**
+ * Which of task #1093's connection kinds a request is: a person's own account
+ * (sign in again, or one they connect for a task as theirs) is theirs alone;
+ * a project's is its maintainers'; a new connection anyone who may edit the
+ * task answers with their own account.
+ */
+export function connectionKind(c: Pick<ServiceConnection, 'ownerId' | 'ownerProjectId' | 'reconnects'>): Extract<RequestKind, 'connection' | 'account' | 'project-account'> {
+  if (c.ownerProjectId) return 'project-account';
+  if (c.ownerId) return 'account';
+  return 'connection';
+}
+
+const hostOf = (url: string) => { try { return new URL(url).host; } catch { return url; } };
+
+/** Spend requests a person still has to approve or fund. */
+const SPEND_ASKING = new Set(['pending_approval', 'needs_funding']);
+
+function money(amount: number, currency: string): string {
+  try { return new Intl.NumberFormat('en', { style: 'currency', currency }).format(amount / 100); } catch { return `${amount / 100} ${currency}`; }
+}
+
+/** What a permission request asks for, in a few words. */
+function capabilityWords(capabilities: readonly string[]): string {
+  const shown = capabilities.slice(0, 2).join(', ');
+  return capabilities.length > 2 ? `${shown} and ${capabilities.length - 2} more` : shown || 'a permission';
+}

@@ -55,8 +55,9 @@ describe('post-push deployment to the public instance', () => {
     expect(steps).toContain('npx playwright install-deps chromium');
   });
   it('schema-validates every workflow with a version-and-checksum-pinned actionlint', () => {
-    expect(ciSource).toContain("ACTIONLINT_VERSION: '1.7.12'");
-    expect(ciSource).toContain('ACTIONLINT_LINUX_AMD64_SHA256');
+    const download = ci.jobs.checks.steps.find((step: { uses?: string }) => step.uses === './.github/actions/pinned-download');
+    expect(download.with.url).toContain('/actionlint/releases/download/v1.7.12/');
+    expect(download.with.sha256).toMatch(/^[0-9a-f]{64}$/);
     expect(ciSource).toContain('Validate every repository workflow');
     expect(ciSource).toContain('unexpected key "queue"');
   });
@@ -66,9 +67,11 @@ describe('post-push deployment to the public instance', () => {
     for (const step of steps) {
       if (step.uses && !step.uses.startsWith('./')) expect(step.uses).toMatch(/^[\w.-]+\/[^@]+@[0-9a-f]{40}$/);
     }
-    const temporal = fs.readFileSync(path.join(repoRoot, '.github', 'actions', 'temporal-cli', 'action.yml'), 'utf8');
-    expect(temporal).toContain('TEMPORAL_CLI_LINUX_AMD64_SHA256');
-    expect(temporal).toContain('sha256sum -c -');
+    // Release assets come through the checksum-keyed cache (tests/ci-workflow.test.ts, "pinned downloads").
+    const temporal = parse(fs.readFileSync(path.join(repoRoot, '.github', 'actions', 'temporal-cli', 'action.yml'), 'utf8'));
+    const download = temporal.runs.steps.find((step: { uses?: string }) => step.uses === './.github/actions/pinned-download');
+    expect(download.with.url).toMatch(/\/temporalio\/cli\/releases\/download\/v[\d.]+\//);
+    expect(download.with.sha256).toMatch(/^[0-9a-f]{64}$/);
     expect(ci.jobs.test.steps.map((step: { uses?: string }) => step.uses)).toContain('./.github/actions/temporal-cli');
   });
 
@@ -390,6 +393,17 @@ describe('build once, staging, promotion', () => {
     expect(check.on.schedule[0].cron).toBe('*/15 * * * *');
     expect(JSON.stringify(check.jobs.production.steps)).toContain('node scripts/smoke.mjs');
     expect(check.jobs.staging.if).toBe("vars.STAGING_URL != ''");
-    expect(check.permissions).toEqual({ contents: 'read' });
+    // It tells a deploy's restart from an outage by GitHub's deployments (Deploy's
+    // `environment`), never by joining Deploy's concurrency group: GitHub keeps one
+    // pending run per group, so a check there would cancel a waiting deploy.
+    expect(check.permissions).toEqual({ contents: 'read', deployments: 'read' });
+    for (const environment of ['production', 'staging']) {
+      const smoke = check.jobs[environment].steps.at(-1);
+      expect(smoke.run).toContain(`--environment ${environment}`);
+      expect(smoke.env.GH_TOKEN).toBe('${{ secrets.GITHUB_TOKEN }}');
+      expect(check.jobs[environment].concurrency).toBeUndefined();
+    }
+    expect(check.concurrency.group).toBe('production-check');
+    expect(script).not.toContain('--environment');
   });
 });

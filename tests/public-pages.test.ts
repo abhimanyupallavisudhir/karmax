@@ -207,7 +207,7 @@ describe('public pages for search engines and link previews (hosted)', () => {
       const page = await get(pathname);
       expect(page.status).toBe(404);
       expect(page.headers['x-robots-tag']).toBe('noindex');
-      expect(page.body).toContain('<script type="module" src="/app.js">');
+      expect(page.body).toMatch(/<script type="module" src="\/app\.js\?v=[0-9a-f]{16}">/);
       expect(canonical(page.body)).toBeUndefined();
     }
   });
@@ -275,7 +275,7 @@ describe('public pages for search engines and link previews (hosted)', () => {
     }
     const listed = site.pages.map((entry) => entry.file).sort();
     const files = ['docs', 'compare'].flatMap((dir) => fs.readdirSync(path.join(web, dir)).filter((name) => name.endsWith('.md')).map((name) => `${dir}/${name}`));
-    expect(listed).toEqual([...files, 'about.md', 'changelog.md'].sort());
+    expect(listed).toEqual([...files, 'about.md', 'changelog.md', 'download.md'].sort());
     expect(new Set(site.pages.map((entry) => entry.path)).size).toBe(site.pages.length);
   });
 });

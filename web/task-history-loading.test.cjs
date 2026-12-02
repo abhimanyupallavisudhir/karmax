@@ -13,25 +13,26 @@ function deferred() {
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
   return { promise, resolve, reject };
 }
+const steps = (events) => ({ events, turns: [], from: 0, seq: Math.max(...events.map((e) => e.seq)) });
 const tick = () => new Promise(resolve => setImmediate(resolve));
 async function main() {
   const history = deferred(), sessions = deferred();
   const paints = [];
   const view = { taskId: 'task', messages: [{ role: 'user', text: 'review' }] };
   const event = { seq: 10, type: 'agent.activity', payload: { role: 'do', kind: 'message', title: 'Findings' } };
-  const c = vm.createContext({ CONVERSATION_WINDOW: 100, noteRowAskEvent: () => {}, rowAskEpoch: 0,
+  const c = vm.createContext({ automatic: (_name, run) => run(), requestsHeldUntil: 0, CONVERSATION_WINDOW: 100, STEP_WINDOW: 300, noteRowAskEvent: () => {}, rowAskEpoch: 0,
     document: { hidden: false }, resourceReviewCache: new Map(), resourceInventoryCache: new Map(),
     S: { tasks: [], organizationId: 'org' }, term: null,
     DEFAULT_EXPLANATION_SETTINGS: {},
     taskRecord: () => ({ projectId: 'project', params: {} }),
     projectById: () => ({ organizationId: 'org' }),
-    renderTaskLoadingPage: () => {},
+    renderTaskLoadingPage: () => {}, syncTaskAddress: () => {},
     renderTaskPage: () => { if (c.S.view) paints.push(c.S.taskEvents.length); },
     pendingCancellationView: v => v, defaultTaskTab: () => 'checkin', taskTabOf: (key) => key,
     scheduleTaskPageRender: () => c.renderTaskPage(),
     loadParamDefaults: async () => ({}), syncLiveWatch: () => {}, markTaskAsksRead: () => {}, toast: message => { throw new Error(message); },
     api: async url => {
-      if (url.endsWith('/events?since=0&limit=300')) return history.promise;
+      if (url.endsWith('/events?steps=300')) return history.promise;
       if (url.split('?')[0].endsWith('/sessions')) return sessions.promise;
       if (url.split('?')[0] === '/api/tasks/task') return view;
       if (url.endsWith('/explanation-settings')) return { effective: {} };
@@ -43,7 +44,7 @@ async function main() {
   const opening = c.openTask('task', 'checkin').then(() => { opened = true; });
   await tick();
   assert.equal(c.S.taskHistoryLoading, true);
-  history.resolve([event]);
+  history.resolve(steps([event]));
   await tick();
   assert.equal(opened, false, 'unrelated session lookup is still pending');
   assert.equal(paints.at(-1), 1, 'history paints before unrelated resources finish');
@@ -56,9 +57,9 @@ async function main() {
   let calls = 0;
   c.api = () => (++calls === 1 ? older.promise : newer.promise);
   const first = c.refreshTaskHistory('task'), second = c.refreshTaskHistory('task');
-  newer.resolve([{ ...event, seq: 11 }]);
+  newer.resolve(steps([{ ...event, seq: 11 }]));
   await second;
-  older.resolve([{ ...event, seq: 9 }]);
+  older.resolve(steps([{ ...event, seq: 9 }]));
   await first;
   assert.equal(c.S.taskEvents.some(e => e.seq === 9), false, 'late superseded history does not overwrite a newer load');
 
@@ -67,9 +68,9 @@ async function main() {
   const staleAttemptHistory = deferred();
   let attemptReads = 0;
   c.api = async url => {
-    if (url.endsWith('/events?since=0&limit=300')) {
+    if (url.endsWith('/events?steps=300')) {
       if (url.includes('/attempt-a/') && ++attemptReads === 1) return staleAttemptHistory.promise;
-      return [{ ...event, taskId: url.includes('/attempt-a/') ? 'attempt-a' : 'attempt-b', seq: 30 }];
+      return steps([{ ...event, taskId: url.includes('/attempt-a/') ? 'attempt-a' : 'attempt-b', seq: 30 }]);
     }
     const path = url.split('?')[0];
     if (path === '/api/tasks/attempt-a' || path === '/api/tasks/attempt-b')
@@ -81,7 +82,7 @@ async function main() {
   await tick();
   await c.openTask('attempt-b', 'checkin', true);
   await c.openTask('attempt-a', 'checkin', true);
-  staleAttemptHistory.resolve([{ ...event, taskId: 'attempt-a', seq: 9 }]);
+  staleAttemptHistory.resolve(steps([{ ...event, taskId: 'attempt-a', seq: 9 }]));
   await staleAttempt;
   assert.equal(c.S.view.taskId, 'attempt-a');
   assert.equal(c.S.viewingAttempt, 'attempt-a', 'the selected execution remains pinned');
@@ -96,23 +97,23 @@ async function main() {
   assert.equal(c.S.taskHistoryLoading, false);
   assert.ok(c.S.taskEvents.length, 'a failed reload preserves already visible conversation');
 
-  let backfills = 0, inboxReloads = 0;
+  // A reconnect resumes from the page's cursor: the gateway sends what was
+  // missed. Only when it cannot (hello says resync) is the page read again.
+  let reloads = 0;
   Object.assign(c, {
     location: { protocol: 'https:', host: 'example.test' },
-    WebSocket: function () {}, setWsOnline() {}, checkConsoleRevision() {},
-    refreshTasks: async () => {}, refreshTask: async () => {},
-    loadInbox: async () => { inboxReloads++; },
-    refreshTaskHistory: async id => { assert.equal(id, 'task'); backfills++; },
-    wsHadDropped: true,
+    WebSocket: function () {}, setWsOnline() {}, checkConsoleRevision() {}, announceDesktopPush() {}, releaseHeldReads() {},
+    reloadShown: () => { reloads++; }, noteNoticeCursor() {},
+    wsHadDropped: true, wsReplaying: false, wsCursor: { seq: 7, notices: 'g:2' },
   });
   vm.runInContext(extract('connectWs'), c);
   c.connectWs();
   c.S.ws.onopen();
-  assert.equal(backfills, 1, 'reconnect reloads missed conversation events');
-  assert.equal(inboxReloads, 1, 'reconnect reloads missed inbox notifications');
-  c.S.ws.onopen();
-  assert.equal(backfills, 1, 'ordinary connection open does not reload history');
-  assert.equal(inboxReloads, 1, 'ordinary connection open does not reload the inbox');
-  console.log('Task history loading, request races, errors, and reconnect backfill passed');
+  assert.equal(reloads, 0, 'opening reads nothing by itself');
+  c.S.ws.onmessage({ data: JSON.stringify({ type: 'hello', seq: 9, cursor: 'g:2' }) });
+  assert.equal(reloads, 0, 'what was missed came over the socket');
+  c.S.ws.onmessage({ data: JSON.stringify({ type: 'hello', seq: 9, cursor: 'h:0', resync: true }) });
+  assert.equal(reloads, 1, 'the gateway could not tell what was missed: the page is read again');
+  console.log('Task history loading, request races, errors, and reconnect catch-up passed');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

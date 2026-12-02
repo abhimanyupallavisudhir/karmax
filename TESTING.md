@@ -84,7 +84,7 @@ shard and `deploy artifacts` pass. To reproduce a failing shard, run the same
 slice locally:
 
 ```bash
-npx vitest run --shard=2/9
+npx vitest run --shard=2/10
 ```
 
 A few files take minutes while most take under a second, so shards are
@@ -157,19 +157,28 @@ environment's branch rule is the control.
 
 | Suite | Secret | Runs |
 | --- | --- | --- |
-| `models` | `LIVE_ANTHROPIC_API_KEY`, `LIVE_OPENAI_API_KEY` (either) | `live-providers` |
+| `models` | `LIVE_ANTHROPIC_API_KEY`, `LIVE_OPENAI_API_KEY` (either) | `live-providers`, `effort-live` (its Claude Code and Codex cases, about $0.03) |
 | `agent` | `LIVE_OPENAI_API_KEY` | `live-agent` |
 | `claude` | `LIVE_CLAUDE_CODE_OAUTH_TOKEN` (+ repository variables `LIVE_<PROVIDER>_SHARE`, one public share link each for CLAUDE, CHATGPT, GEMINI, DEEPSEEK, GROK, PERPLEXITY, POE, MISTRAL, KIMI, QWEN, for the share imports) | `claude-permission`, `conversation-shares-live` (reads each link the way the task form does; Cloudflare and Gemini's RPC decide what a server may read) |
-| `gateways` | `LIVE_OPENROUTER_API_KEY` | `model-gateways-live` (Claude Code via OpenRouter, and Claude Code and Codex through tavya's model-gateway proxy; wiki features/model-gateways; about $0.01 a run, capped by `KARMAX_LIVE_GATEWAY_BUDGET_USD`) |
+| `gateways` | `LIVE_OPENROUTER_API_KEY` | `model-gateways-live` (Claude Code via OpenRouter, and Claude Code and Codex through tavya's model-gateway proxy; wiki features/model-gateways; about $0.01 a run, capped by `KARMAX_LIVE_GATEWAY_BUDGET_USD`), `effort-live` (its OpenCode cases on Gemini 4 Neon, about $1.10 and 9 minutes a run, outside that cap) |
 | `e2b` | `LIVE_E2B_API_KEY` | `cloud-live`, `e2b-workflow-live` (a task that pauses at Review, resumes and tears down), `e2b-computer-live` (a sized template really has its CPU, memory and disk) |
 | `daytona` | `LIVE_DAYTONA_API_KEY` (+ `LIVE_OPENCODE_ANTHROPIC_API_KEY` for OpenCode) | `daytona-live`, `daytona-environment-live`, `daytona-workflow-live`, `remote-acp-live`, `remote-acp-workflow-live` (OpenCode in a sandbox; skip without their model key) |
 | `vm` | `LIVE_FLY_API_TOKEN`, `LIVE_HETZNER_API_TOKEN` (either; + `LIVE_VM_OPENAI_API_KEY` for the agent turn) | `vm-world-live` (per provider: a 100 GB world, a real OpenCode turn, park and wake, growth to 150 GB; deletes everything. A Fly organization needs a payment method: its free trial stops machines at 5 minutes) |
 | `move` | `LIVE_E2B_API_KEY` and `LIVE_HETZNER_API_TOKEN` (both: the e2b and vm suites' own keys) | `computer-move-live` (an E2B world checkpointed and restored on a 100 GB Hetzner volume through `restoreWhereTaskRuns`, and the fallback to E2B when Hetzner refuses; ~4 min, deletes everything) |
 | `github` | `LIVE_GITHUB_TOKEN`: a fine-grained token for the private `karmax-e2e-tests` repository only (Contents, Issues and Pull requests read and write; Commit statuses read). Clones and pushes go over HTTPS with it. | `github-live` |
 
+In `tests/effort-live.test.ts` OpenCode, Claude Code and Codex each answer one
+hard question at low and at high effort, through a recording proxy, and the
+vendor's thinking tokens must grow with the effort that was sent. A case
+without its key is skipped, so it runs in two suites, each with its own keys.
+Run it too after bumping a harness or when an effort looks ignored, by hand
+with `OPENROUTER_KEY`, `ANTHROPIC_API_KEY` and/or `OPENAI_API_KEY`: about $1.20
+and 10 minutes for everything, nearly all of it Gemini 4 Neon.
+
 The Daytona snapshot build keeps its own switch (`KARMAX_DAYTONA_LIVE_BUILD`)
 and does not run there. The `e2b` and `daytona` suites together use about ten
-minutes of sandbox time (2026-09-29); the model suites send a few small requests.
+minutes of sandbox time (2026-09-29); the model suites send a few small requests,
+except `effort-live`.
 
 ## Docker test
 

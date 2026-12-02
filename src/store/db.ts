@@ -1,7 +1,18 @@
 import { notPullRequestSql, pullRequestOf, type PullRequestOf } from '../domain/pull-requests.js';
 
 /** A task as a list row or a notification names it. */
-export interface TaskHeader { id: string; num?: number; title: string; projectId: string; status?: string; stage?: string;
+/** What names a task in its address (domain/console-links.ts taskPath): its
+ *  number, which its attempts share, and which attempt it is unless the principal. */
+export interface TaskNumber { num?: number; attempt?: number }
+export interface TaskPointer extends TaskNumber { id: string; projectId: string }
+/** A task row `t`'s TaskNumber, with the joins it needs; taskNumber() reads it. */
+const TASK_NUMBER_SQL = 'COALESCE(t.num, root.num) AS num, CASE WHEN i.principalAttemptId<>t.id THEN t.attemptNumber END AS attempt';
+const TASK_NUMBER_JOINS = 'LEFT JOIN tasks root ON root.id=t.intentId LEFT JOIN task_intents i ON i.id=t.intentId';
+type TaskNumberRow = { num: number | null; attempt: number | null };
+function taskNumber(row: TaskNumberRow): TaskNumber {
+  return { ...(row.num != null ? { num: Number(row.num) } : {}), ...(row.attempt != null ? { attempt: Number(row.attempt) } : {}) };
+}
+export interface TaskHeader extends TaskNumber { id: string; title: string; projectId: string; status?: string; stage?: string;
   /** Set when the row is a pull request of its task (SPEC §11.1): the header is its task's. */
   pullRequest?: { taskId: string; checkout: string } }
 import { CEO_PROJECT_NAME, LEGACY_CEO_PROJECT_NAME, RESERVED_PROJECT_SLUGS } from '../domain/coordinator.js';
@@ -13,6 +24,7 @@ import { ConflictError, ValidationError } from '../platform/errors.js';
 import { utf8Tail } from '../util/utf8-tail.js';
 import * as __asyncCollections from '../util/async-collections.js';
 import { DELEGATION_NO_EXPIRY } from '../domain/delegation-expiry.js';
+import { isDelegationWithdrawal } from '../domain/escalation.js';
 import { humanAudience, reviewAudience, runAudience, runAudienceAsync } from './task-audience.js';
 import { credentialIds, taskSelectionTimes, decayVaultUsage, type VaultSelectionUsage, type VaultUsage } from '../util/vault-usage.js';
 import { assertAccountNameAllowed, canonicalAccountName } from '../domain/account-names.js';
@@ -110,6 +122,9 @@ import {
 } from '../domain/entitlements.js';
 import { newId } from '../util/id.js';
 import type { TaskTemplateContent } from '../domain/task-templates.js';
+import { TODO_TITLE_SPLIT, splitTodoText, type TodoChange, type TodoRow } from '../domain/todos.js';
+import { BookmarkLimitError, type BookmarkRow } from '../domain/bookmarks.js';
+import { askDismissalsKey, readAskDismissals, waitSignature } from '../domain/task-asks.js';
 import { normalizeFollowUpTriggers, taskUnstarted, type FollowUpTrigger } from '../domain/triggers.js';
 import { EVENT_RETENTION_MS as PROJECT_EVENT_RETENTION_MS, EVENT_DISTINCT_VALUES, EVENT_OCCURRENCE_BYTES, EVENT_RECENT_OCCURRENCES,
   boundEventPayload, valuesAtPath, type EventFollow, type EventOccurrence, type KeyedRun, type ProjectEvent, type ProjectEventClaim, type ProjectEventRecord,
@@ -118,11 +133,16 @@ import { paymentMerchantMatches } from '../util/payment-merchant.js';
 import { previewHostname } from '../gateway/previews.js';
 import { SETTLES_REQUESTS, settleTaskRequests, tasksWithOpenRequests } from '../platform/settled-requests.js';
 import { avatarOfTask } from '../platform/avatars.js';
+import { reportError } from '../platform/error-reports.js';
 import { withPullRequestStates } from '../integrations/github-pr.js';
 import { lifecycleEventPayload } from '../domain/view-publication.js';
 import { listState } from '../domain/list-state.js';
 import { taskForkSourceIds } from '../domain/forks.js';
+import { expiredVersions, loadFinishedHolds, loadVersionHolders, nothingToRestore, taskEnded, unreferencedCaptures, type FinishedHold } from './data-retention.js';
 import { coordinatorSetting } from '../domain/coordinator.js';
+import { STEP_ID_MAX_BYTES, type AgentStep, type StepTurn } from '../domain/agent-steps.js';
+import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, countSteps, countTurns, eventTurns, mergeCountedSteps, postgresStepTriggers,
+  sqliteStepTriggers, stepOf, turnOf } from './agent-steps.js';
 import type { SiteAnalyticsCount, SiteAnalyticsRow, SiteVisitorMark } from '../domain/site-analytics.js';
 
 /** How many dismissals a person's preferences keep (the newest). */
@@ -143,6 +163,9 @@ function foreignRows(rows: any[]): { seqs: number[]; events: Array<KarmaxEvent &
 }
 
 export type CollaborationRequestStatus = 'pending' | 'completed' | 'failed';
+
+/** Where a person's delegations are looked for (`Store.revokePersonDelegations`). */
+export type PersonDelegationScope = { organizationId?: string; projectId?: string } | 'everywhere';
 
 export interface CollaborationRequest {
   id: string;
@@ -170,7 +193,7 @@ export interface ViewPublicationOrder {
   revision?: number;
 }
 
-type TaskSummaryRow = { id: string; num: number | null; title: string; workflow: string; lastView: string | null };
+type TaskSummaryRow = TaskNumberRow & { id: string; title: string; workflow: string; lastView: string | null };
 
 /** A related task's list fields, without its conversation. `params` tells a
  * draft that never ran (a draft sub-task), which has no view of its own. */
@@ -179,7 +202,7 @@ function taskSummary(row: TaskSummaryRow, params?: string | Record<string, unkno
   const fields = !view && params ? (typeof params === 'string' ? JSON.parse(params) : params) as Record<string, unknown> : undefined;
   return {
     id: row.id,
-    ...(row.num != null ? { num: row.num } : {}),
+    ...taskNumber(row),
     title: row.title,
     workflow: row.workflow,
     ...(fields?.draft ? { lastView: { stage: 'setup', status: 'waiting',
@@ -236,11 +259,11 @@ const PRUNE_OUTPUT_STATUS = new Set<string>(['done', 'cancelled']);
  * them (a person ignored the ask; the task still waits on it). As SQL lists. */
 const sqlList = (types: string[]) => types.map((type) => `'${type}'`).join(', ');
 const APPROVAL_ASKS = sqlList(['credential.approval-requested', 'permission.approval-requested',
-  'authorization.approval-requested', 'connection.requested', 'repository-access.approval-requested']);
+  'authorization.approval-requested', 'connection.requested', 'repository-access.approval-requested', 'mcp.elicitation-requested']);
 const APPROVAL_DECISION_TYPES = ['credential.approval-resolved', 'connection.resolved',
-  'permission.approval-resolved', 'authorization.approval-resolved', 'repository-access.approval-resolved'];
+  'permission.approval-resolved', 'authorization.approval-resolved', 'repository-access.approval-resolved', 'mcp.elicitation-resolved'];
 const APPROVAL_DISMISSAL_TYPES = ['credential.approval-dismissed', 'permission.approval-dismissed',
-  'authorization.approval-dismissed', 'connection.dismissed', 'repository-access.approval-dismissed'];
+  'authorization.approval-dismissed', 'connection.dismissed', 'repository-access.approval-dismissed', 'mcp.elicitation-dismissed'];
 const APPROVAL_DECISIONS = sqlList(APPROVAL_DECISION_TYPES);
 const APPROVAL_DISMISSALS = sqlList(APPROVAL_DISMISSAL_TYPES);
 const APPROVAL_SILENCERS = sqlList([...APPROVAL_DECISION_TYPES, ...APPROVAL_DISMISSAL_TYPES]);
@@ -309,9 +332,19 @@ export const STORE_LOCK_ORDER = [
 /** Advisory lock namespaces registering in-flight seqs per table (PostgreSQL); see migrate(). */
 const SEQ_KEYS = { events: 1802661240, audit_log: 1802661340 } as const;
 
-/** What the retention sweep leaves of a lapsed human delegation, and for how long. */
+/** What the retention sweep leaves of a revoked human delegation: nothing of
+ * the person or what they allowed, only its task's id (`{"taskId":…}`; `{}` for
+ * those purged before 2026-11-28), kept while that task exists so that its
+ * revocation is never mistaken for a lapse and restored (delegation-restore.ts). */
 const PURGED_DELEGATION = '{}';
-const PURGED_DELEGATION_KEPT_MS = 365 * 86_400_000;
+const purgedDelegation = (json: string): boolean => {
+  if (json === PURGED_DELEGATION) return true;
+  try { return !(JSON.parse(json) as { humanUserId?: unknown }).humanUserId; } catch { return true; }
+};
+/** A row of `events`, and the event it stores. */
+type EventRow = { seq: number; type: string; taskId: string; ts: number; payload: string };
+const storedEvent = (row: EventRow): KarmaxEvent & { seq: number } =>
+  ({ seq: row.seq, type: row.type, taskId: row.taskId, ts: row.ts, payload: JSON.parse(row.payload) });
 
 export class Store {
   /** Compound service mutations must include their reads in this boundary. */
@@ -554,6 +587,34 @@ export class Store {
     }
     (await this.kvSet(marker, '1'));
     });
+  }
+
+  /** The summaries of agents' steps and the triggers that keep them. Boot
+   * counts nothing: a task from before them is only named pending, and is
+   * counted when it is read or by `countPendingSteps`, whichever is first. */
+  private async migrateAgentSteps(): Promise<void> {
+    await this.db.exec(AGENT_STEP_TABLES);
+    if (this.db.dialect === 'postgres') {
+      const { functions, triggers } = postgresStepTriggers();
+      for (const sql of functions) await this.db.exec(sql);
+      for (const [name, sql] of Object.entries(triggers))
+        if (!(await this.db.prepare("SELECT 1 FROM pg_trigger WHERE tgrelid = 'events'::regclass AND tgname = ?").get(name))) await this.db.exec(sql);
+    } else for (const sql of sqliteStepTriggers()) await this.db.prepare(sql).run();
+    // After the triggers: what committed before them is listed, what comes after is recorded.
+    if (await this.kvGet('migration:agent-steps')) return;
+    await this.db.prepare('INSERT INTO agent_steps_pending (taskId) SELECT id FROM tasks WHERE 1 = 1 ON CONFLICT (taskId) DO NOTHING').run();
+    await this.kvSet('migration:agent-steps', '1');
+  }
+
+  /** Summaries kept before their keys were bounded hold a step (Claude's
+   * thinking signatures, ~2.5 KB) under its whole id, where later events of it
+   * would be keyed by its digest: their tasks are counted again. Once, after
+   * the triggers: what comes after them is keyed short. SQLite keys any length. */
+  private async migrateBoundedStepKeys(): Promise<void> {
+    if (await this.kvGet('migration:agent-steps-bounded-keys')) return;
+    if (this.db.dialect === 'postgres') await this.db.prepare(`INSERT INTO agent_steps_pending (taskId) SELECT DISTINCT taskId FROM agent_steps
+      WHERE octet_length(step) > ${STEP_ID_MAX_BYTES} OR octet_length(turn) > ${STEP_ID_MAX_BYTES} ON CONFLICT (taskId) DO NOTHING`).run();
+    await this.kvSet('migration:agent-steps-bounded-keys', '1');
   }
 
   /** One-time data migrations. Legacy imports explicitly rerun them after copying rows. */
@@ -1214,6 +1275,25 @@ export class Store {
         id TEXT PRIMARY KEY, projectId TEXT NOT NULL, name TEXT NOT NULL,
         parentId TEXT, color TEXT, kind TEXT, description TEXT, createdAt INTEGER NOT NULL
       );
+      -- A task's to-do list (wiki features/task-todos): rows keyed by an id the
+      -- agent or the console picks. A deleted row stays (deletedAt) until the
+      -- agent was told of it (notice, by noticeBy); the agent's own changes need no notice.
+      -- \`text\` holds the item's title; \`body\` its markdown; \`position\` its place in its group.
+      CREATE TABLE IF NOT EXISTS task_todos (
+        taskId TEXT NOT NULL, id TEXT NOT NULL, text TEXT NOT NULL, body TEXT, position REAL, owner TEXT NOT NULL,
+        done INTEGER NOT NULL DEFAULT 0, doneBy TEXT, doneAt INTEGER,
+        createdBy TEXT NOT NULL, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL,
+        deletedAt INTEGER, notice TEXT, noticeBy TEXT,
+        PRIMARY KEY (taskId, id)
+      );
+      -- Bookmarked messages of a task's conversation (wiki features/bookmarks),
+      -- shared with whoever reads the task; \`text\` is the message as it was pinned.
+      CREATE TABLE IF NOT EXISTS task_bookmarks (
+        taskId TEXT NOT NULL, role TEXT NOT NULL, messageId TEXT NOT NULL,
+        messageRole TEXT NOT NULL, author TEXT, authorLabel TEXT NOT NULL, messageTs INTEGER NOT NULL, text TEXT NOT NULL,
+        createdBy TEXT NOT NULL, createdAt INTEGER NOT NULL,
+        PRIMARY KEY (taskId, role, messageId)
+      );
       CREATE TABLE IF NOT EXISTS task_tags (
         taskId TEXT NOT NULL, tagId TEXT NOT NULL, PRIMARY KEY (taskId, tagId)
       );
@@ -1383,6 +1463,8 @@ export class Store {
         await this.db.exec(`ALTER TABLE ${table} ALTER COLUMN seq SET DEFAULT karmax_seq('${table}', ${ns})`);
       }
     }
+    await this.migrateAgentSteps();
+    await this.migrateBoundedStepKeys();
     if (!(await this.kvGet('migration:delegations-without-expiry'))) {
       await this.extendDelegationsWithoutExpiry();
       await this.kvSet('migration:delegations-without-expiry', '1');
@@ -1449,6 +1531,17 @@ export class Store {
       await this.db.exec("ALTER TABLE push_subscriptions ADD COLUMN kind TEXT NOT NULL DEFAULT 'web'");
       await this.db.exec('ALTER TABLE push_subscriptions ADD COLUMN platform TEXT');
     }
+    // To-do items got a title and a markdown body (wiki features/task-todos):
+    // an item from before keeps its text as its title, a long one is split.
+    const todoCols = await this.db.prepare('PRAGMA table_info(task_todos)').all() as { name: string }[];
+    if (!todoCols.some(column => column.name === 'body')) {
+      await this.db.exec('ALTER TABLE task_todos ADD COLUMN body TEXT');
+      for (const row of (await this.db.prepare(`SELECT taskId, id, text FROM task_todos WHERE LENGTH(text) > ${TODO_TITLE_SPLIT}`).all()) as Array<{ taskId: string; id: string; text: string }>) {
+        const { title, body } = splitTodoText(String(row.text));
+        await this.db.prepare('UPDATE task_todos SET text=?, body=? WHERE taskId=? AND id=?').run(title, body ?? null, row.taskId, row.id);
+      }
+    }
+    if (!todoCols.some(column => column.name === 'position')) await this.db.exec('ALTER TABLE task_todos ADD COLUMN position REAL');
     const repositoryCols = await this.db.prepare('PRAGMA table_info(repositories)').all() as { name: string }[];
     if (!repositoryCols.some(column => column.name === 'upstream')) await this.db.exec('ALTER TABLE repositories ADD COLUMN upstream TEXT');
     // The person a chat-started run acts as (src/integrations/chat-links.ts).
@@ -2273,9 +2366,12 @@ export class Store {
       (await deleteRows(this.db, 'task_confirmation', 'taskId', taskIds));
       (await deleteRows(this.db, 'confirmation_votes', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_tags', 'taskId', taskIds));
+      (await deleteRows(this.db, 'task_todos', 'taskId', taskIds));
+      (await deleteRows(this.db, 'task_bookmarks', 'taskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
+      for (const table of AGENT_STEP_TABLE_NAMES) (await deleteRows(this.db, table, 'taskId', taskIds));
       (await deleteRows(this.db, 'world_instances', 'worldId', taskIds));
       (await deleteRows(this.db, 'task_intents', 'id', intentIds));
       (await this.db.prepare('DELETE FROM inbox WHERE taskId IN (SELECT id FROM tasks WHERE projectId=?)').run(id));
@@ -2926,6 +3022,8 @@ export class Store {
       events: (await rowsFor(this.db, 'events', 'taskId', taskIds)).filter(row => includeTiming || row.type !== 'timing'),
       tags: (await rowsFor(this.db, 'tags', 'projectId', projectIds)),
       task_tags: (await rowsFor(this.db, 'task_tags', 'taskId', taskIds)),
+      task_todos: (await rowsFor(this.db, 'task_todos', 'taskId', taskIds)),
+      task_bookmarks: (await rowsFor(this.db, 'task_bookmarks', 'taskId', taskIds)),
       saved_views: [...(await rowsFor(this.db, 'saved_views', 'projectId', projectIds)),
         ...(await selectRows(this.db, 'saved_views', "organizationId=? AND projectId=''", [organizationId]))],
       task_templates: (await selectRows(this.db, 'task_templates', 'organizationId=?', [organizationId])),
@@ -3237,9 +3335,12 @@ export class Store {
       (await deleteRows(this.db, 'task_confirmation', 'taskId', taskIds));
       (await deleteRows(this.db, 'confirmation_votes', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_tags', 'taskId', taskIds));
+      (await deleteRows(this.db, 'task_todos', 'taskId', taskIds));
+      (await deleteRows(this.db, 'task_bookmarks', 'taskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
+      for (const table of AGENT_STEP_TABLE_NAMES) (await deleteRows(this.db, table, 'taskId', taskIds));
       (await deleteRows(this.db, 'world_instances', 'worldId', taskIds));
       (await deleteRows(this.db, 'task_intents', 'id', intentIds));
       (await deleteRows(this.db, 'settings', 'scopeKey', projectSettingKeys));
@@ -3553,7 +3654,8 @@ export class Store {
       (await this.db.prepare('DELETE FROM principal_grants WHERE principalId=? AND scopeKey=?').run(`user:${userId}`, `organization:${organizationId}`));
       (await this.db.prepare('UPDATE scoped_tokens SET revokedAt=? WHERE principal=? AND revokedAt IS NULL')
         .run(Date.now(), `user:${userId}`));
-      (await this.revokeHumanDelegations({ humanUserId: userId }));
+      // Theirs in this organization only: elsewhere they still act.
+      (await this.revokePersonDelegations(userId, { organizationId }));
       (await this.db.exec('COMMIT'));
     } catch (error) {
       (await this.db.exec('ROLLBACK'));
@@ -3935,6 +4037,15 @@ export class Store {
 
   async listRepositories(organizationId: string): Promise<Repository[]> {
     return ((await this.db.prepare('SELECT * FROM repositories WHERE organizationId=? ORDER BY owner, name').all(organizationId)) as any[]).map(rowToRepository);
+  }
+
+  /** GitHub repositories connected through the App whose id, name or
+   * owner/name is `name`, in any case: one organization's, or everyone's. */
+  async githubRepositoriesNamed(name: string, organizationId?: string): Promise<Repository[]> {
+    const value = name.toLowerCase();
+    return (await this.db.prepare(`SELECT * FROM repositories WHERE provider='github' AND gitConnectionId IS NOT NULL
+      AND (LOWER(id)=? OR LOWER(name)=? OR LOWER(owner || '/' || name)=?)${organizationId ? ' AND organizationId=?' : ''}
+      ORDER BY owner, name, id`).all(value, value, value, ...(organizationId ? [organizationId] : []))).map(rowToRepository);
   }
 
   async projectIdsForRepository(repositoryId: string): Promise<string[]> {
@@ -4909,7 +5020,8 @@ export class Store {
     const rows = await this.readRows<TaskSummaryRow & { params: string }>(
       // Children spawned in one turn share a millisecond and ids end in random
       // bytes; `ord` is the list position allocated at insert on both databases.
-      'SELECT id, num, title, workflow, lastView, params FROM tasks WHERE parentTaskId = ? ORDER BY createdAt, ord, rowid', [parentTaskId]);
+      `SELECT t.id, ${TASK_NUMBER_SQL}, t.title, t.workflow, t.lastView, t.params FROM tasks t ${TASK_NUMBER_JOINS}
+      WHERE t.parentTaskId = ? ORDER BY t.createdAt, t.ord, t.rowid`, [parentTaskId]);
     return rows.map((row) => {
       const summary = taskSummary(row, row.params);
       // A pull request of the parent (SPEC §11.1) is part of it, not a sub-task:
@@ -4932,8 +5044,8 @@ export class Store {
    * ones too, for its Agent forks panel (`TaskView.forkSummaries`). Forks are
    * found within the source's project, like the panel's live task list. */
   async forkTaskSummaries(sourceTaskId: string): Promise<ForkTaskSummary[]> {
-    const rows = await this.readRows<TaskSummaryRow & { params: string }>(`SELECT t.id, t.num, t.title, t.workflow, t.lastView,
-      t.params FROM tasks t JOIN tasks source ON source.projectId = t.projectId
+    const rows = await this.readRows<TaskSummaryRow & { params: string }>(`SELECT t.id, ${TASK_NUMBER_SQL}, t.title, t.workflow, t.lastView,
+      t.params FROM tasks t JOIN tasks source ON source.projectId = t.projectId ${TASK_NUMBER_JOINS}
       WHERE source.id = ? AND t.id <> source.id AND t.params LIKE ? ORDER BY t.createdAt, t.ord, t.rowid`,
     [sourceTaskId, '%"resumeFrom"%']);
     const candidates = rows.map((row) => ({ row, forkOf: taskForkSourceIds(JSON.parse(row.params)) }));
@@ -4964,18 +5076,26 @@ export class Store {
       for (const row of rows) { const sources = taskForkSourceIds(JSON.parse(row.params)); forkOf.set(row.id, sources); next.push(...sources); }
     }
     if (!forkOf.size) return [];
-    const rows = await this.readRows<TaskSummaryRow>(`SELECT id, num, title, workflow, lastView FROM tasks
-      WHERE id IN (${[...forkOf.keys()].map(() => '?').join(',')}) ORDER BY createdAt, ord, rowid`, [...forkOf.keys()]);
+    const rows = await this.readRows<TaskSummaryRow>(`SELECT t.id, ${TASK_NUMBER_SQL}, t.title, t.workflow, t.lastView FROM tasks t ${TASK_NUMBER_JOINS}
+      WHERE t.id IN (${[...forkOf.keys()].map(() => '?').join(',')}) ORDER BY t.createdAt, t.ord, t.rowid`, [...forkOf.keys()]);
     return rows.map((row) => ({ ...taskSummary(row), forkOf: forkOf.get(row.id)!.filter((id) => forkOf.has(id)) }));
   }
 
-  /** Resolve a task by its per-project sequential number (SPEC §10.6). */
-  async taskPointerByNumAsync(projectId: string, num: number): Promise<Pick<TaskRecord, 'id' | 'num' | 'projectId'> | undefined> {
-    const [row] = await this.readRows<{ id: string; num: number; projectId: string }>(`SELECT t.id,
-      COALESCE(t.num, root.num) AS num, t.projectId FROM tasks root
-      JOIN task_intents i ON i.id=root.intentId JOIN tasks t ON t.id=i.principalAttemptId
-      WHERE root.projectId=? AND root.num=?`, [projectId, num]);
-    return row;
+  /** Resolve a task by its per-project sequential number (SPEC §10.6): its
+   * principal attempt, or the one `attempt` numbers. */
+  async taskPointerByNumAsync(projectId: string, num: number, attempt?: number): Promise<TaskPointer | undefined> {
+    const [row] = await this.readRows<{ id: string }>(`SELECT t.id FROM tasks root
+      JOIN task_intents i ON i.id=root.intentId
+      JOIN tasks t ON ${attempt === undefined ? 't.id=i.principalAttemptId' : 't.intentId=i.id AND t.attemptNumber=?'}
+      WHERE root.projectId=? AND root.num=?`, [...(attempt === undefined ? [] : [attempt]), projectId, num]);
+    return row && this.taskPointerAsync(row.id);
+  }
+
+  /** What a task's address is made of (domain/console-links.ts taskPath). */
+  async taskPointerAsync(id: string): Promise<TaskPointer | undefined> {
+    const [row] = await this.readRows<TaskNumberRow & { id: string; projectId: string }>(
+      `SELECT t.id, t.projectId, ${TASK_NUMBER_SQL} FROM tasks t ${TASK_NUMBER_JOINS} WHERE t.id=?`, [id]);
+    return row && { id: row.id, projectId: row.projectId, ...taskNumber(row) };
   }
 
   async getTaskByNum(projectId: string, num: number): Promise<TaskRecord | undefined> {
@@ -5036,6 +5156,17 @@ export class Store {
       const failedAt = Number(row.statusChangedAt ?? 0);
       const failures = Number(row.failures ?? 0);
       return setting ? [{ id: row.id, failedAt: Number.isFinite(failedAt) ? failedAt : 0, failures: Number.isFinite(failures) ? failures : 0 }] : [];
+    });
+  }
+
+  /** Every permanent co-ordinator, with its params (wiki features/coordinator
+   * § Role prompt: the boot refresh of role prompts nobody edited). */
+  async coordinatorTasks(): Promise<Array<{ id: string; projectId: string; params: Record<string, unknown>; status?: string }>> {
+    const rows = (await this.db.prepare(`SELECT id, projectId, params, json_extract(lastView, '$.status') AS status FROM tasks
+      WHERE json_extract(params, '$.coordinator') IS NOT NULL ORDER BY createdAt`).all()) as Array<{ id: string; projectId: string; params: unknown; status?: string | null }>;
+    return rows.flatMap((row) => {
+      const params = (typeof row.params === 'string' ? JSON.parse(row.params) : row.params) as Record<string, unknown>;
+      return coordinatorSetting(params) ? [{ id: row.id, projectId: row.projectId, params, ...(row.status ? { status: row.status } : {}) }] : [];
     });
   }
 
@@ -5576,7 +5707,10 @@ export class Store {
       (await deleteRows(this.db, 'delivery_outbox', 'inboxId', inboxIds));
       (await this.db.prepare('DELETE FROM inbox WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM events WHERE taskId = ?').run(taskId));
+      for (const table of AGENT_STEP_TABLE_NAMES) (await this.db.prepare(`DELETE FROM ${table} WHERE taskId = ?`).run(taskId));
       (await this.db.prepare('DELETE FROM task_tags WHERE taskId = ?').run(taskId));
+      (await this.db.prepare('DELETE FROM task_todos WHERE taskId = ?').run(taskId));
+      (await this.db.prepare('DELETE FROM task_bookmarks WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_subscribers WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_follows WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_confirmation WHERE taskId = ?').run(taskId));
@@ -5740,6 +5874,18 @@ export class Store {
     return ((await this.db.prepare(sql).all(userId, organizationId, Math.max(1, Math.min(opts.limit ?? 200, 1000)))) as any[]).map(rowToInbox);
   }
 
+  /** What each approval row asks, in words, where its event says
+   * (`payload.ask`: src/domain/permission-ask.ts): inbox id → text. */
+  async inboxAsks(items: readonly InboxItem[]): Promise<Map<string, string>> {
+    const out = new Map<string, string>();
+    for (const item of items) {
+      if (item.kind !== 'approval-requested' || item.subject) continue;
+      const ask = (await this.eventBySeq(item.taskId, item.eventSeq))?.payload?.ask;
+      if (typeof ask === 'string' && ask) out.set(item.id, ask);
+    }
+    return out;
+  }
+
   /**
    * What needs this person in this organization now: task id → the kinds of the
    * live asks routed to them, and when the newest arrived. A hold on the person
@@ -5787,13 +5933,13 @@ export class Store {
     const out = new Map<string, TaskHeader>();
     const pullRequests = new Map<string, PullRequestOf>();
     (await chunked([...new Set(taskIds)], async (chunk) => {
-      const rows = (await this.db.prepare(`SELECT id, num, title, projectId, parentTaskId,
-        json_extract(lastView, '$.status') status, json_extract(lastView, '$.stage') stage,
-        json_extract(params, '$._shippedFrom') shippedFrom
-        FROM tasks WHERE id IN (${chunk.map(() => '?').join(',')})`).all(...chunk)) as any[];
+      const rows = (await this.db.prepare(`SELECT t.id, ${TASK_NUMBER_SQL}, t.title, t.projectId, t.parentTaskId,
+        json_extract(t.lastView, '$.status') status, json_extract(t.lastView, '$.stage') stage,
+        json_extract(t.params, '$._shippedFrom') shippedFrom
+        FROM tasks t ${TASK_NUMBER_JOINS} WHERE t.id IN (${chunk.map(() => '?').join(',')})`).all(...chunk)) as any[];
       for (const row of rows) {
         out.set(String(row.id), { id: String(row.id),
-          ...(row.num == null ? {} : { num: Number(row.num) }), title: String(row.title), projectId: String(row.projectId),
+          ...taskNumber(row), title: String(row.title), projectId: String(row.projectId),
           ...(row.status ? { status: String(row.status) } : {}), ...(row.stage ? { stage: String(row.stage) } : {}) });
         const shippedFrom = typeof row.shippedFrom === 'string' ? JSON.parse(row.shippedFrom) : row.shippedFrom;
         const of = pullRequestOf({ parentTaskId: row.parentTaskId ?? undefined, params: { _shippedFrom: shippedFrom } });
@@ -5961,11 +6107,13 @@ export class Store {
         (await deleteRows(this.db, 'delivery_outbox', 'inboxId', stale));
         (await deleteRows(this.db, 'inbox', 'id', stale));
       }
-      for (const [id, entry] of rows) {
+      // Each row its own eventSeq: (userId, eventSeq, kind) is unique, so
+      // alerts raised by one run would otherwise keep only the first.
+      for (const [index, [id, entry]] of [...rows].entries()) {
         const inserted = (await this.db.prepare(`INSERT OR IGNORE INTO inbox
           (id, organizationId, userId, eventSeq, taskId, kind, urgency, unread, actionable, createdAt, subject)
           VALUES (?, ?, ?, ?, ?, 'escalated', ?, 1, 1, ?, ?)`).run(
-          id, entry.organizationId, entry.userId, createdAt * 1000, `service-limit:${entry.key}`, urgencyRank(entry.urgency), createdAt,
+          id, entry.organizationId, entry.userId, createdAt * 1000 + index, `service-limit:${entry.key}`, urgencyRank(entry.urgency), createdAt,
           JSON.stringify({ ...entry.subject, kind: 'service-limit' })));
         if (!Number(inserted.changes) || !entry.deliver) continue;
         // Email is the notifier's own (service-limits).
@@ -5999,31 +6147,32 @@ export class Store {
       .run(newId('delivery'), inboxId, channel, at, at));
   }
 
-  /** Subscribe a device to a person's pushes. An endpoint (a browser) or an
-   * FCM token (a phone app) is one device: the same one subscribed again keeps
+  /** Subscribe a device to a person's pushes. An endpoint (a browser), an
+   * FCM token (a phone app) or a desktop app's key is one device: the same one subscribed again keeps
    * its row (fresh keys), and subscribed by someone else moves to them. A phone
    * whose token rotated names its previous row in `replaces`, which goes if it
    * is the caller's own. */
   async savePushSubscription(userId: string, input: PushSubscriptionInput, now = Date.now()): Promise<PushSubscriptionRecord> {
-    const native = 'kind' in input && input.kind === 'fcm';
-    const address = native ? input.token : input.endpoint;
-    const [p256dh, auth] = native ? ['', ''] : [input.keys.p256dh, input.keys.auth];
-    const platform = native ? input.platform : null;
+    const kind = input.kind ?? 'web';
+    // A desktop app's key, prefixed so it can never equal a browser endpoint or an FCM token.
+    const address = input.kind === 'fcm' ? input.token : input.kind === 'desktop' ? `desktop:${input.key}` : input.endpoint;
+    const [p256dh, auth] = input.kind === 'web' || input.kind === undefined ? [input.keys.p256dh, input.keys.auth] : ['', ''];
+    const platform = input.kind === 'fcm' ? input.platform : null;
     return this.db.transaction(async () => {
       (await this.db.lock(`push-subscription:${address}`));
-      if (native && input.replaces)
+      if (input.kind === 'fcm' && input.replaces)
         (await this.db.prepare('DELETE FROM push_subscriptions WHERE id=? AND userId=? AND endpoint<>?').run(input.replaces, userId, address));
       const existing = (await this.db.prepare('SELECT id, userId FROM push_subscriptions WHERE endpoint=?').get(address)) as PushSubscriptionRow | undefined;
       const label = input.label?.trim().slice(0, 80) || null;
       if (existing && String(existing.userId) === userId) {
         (await this.db.prepare('UPDATE push_subscriptions SET p256dh=?, auth=?, label=?, kind=?, platform=? WHERE id=?')
-          .run(p256dh, auth, label, native ? 'fcm' : 'web', platform, existing.id));
+          .run(p256dh, auth, label, kind, platform, existing.id));
         return (await this.pushSubscription(String(existing.id)))!;
       }
       if (existing) (await this.db.prepare('DELETE FROM push_subscriptions WHERE id=?').run(existing.id));
       const id = newId('push');
       (await this.db.prepare(`INSERT INTO push_subscriptions (id, userId, endpoint, p256dh, auth, label, createdAt, kind, platform)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, userId, address, p256dh, auth, label, now, native ? 'fcm' : 'web', platform));
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, userId, address, p256dh, auth, label, now, kind, platform));
       return (await this.pushSubscription(id))!;
     });
   }
@@ -6088,6 +6237,34 @@ export class Store {
     return undefined;
   }
 
+  /** The person a task acts for, as whom it calls Avatārs (wiki features/avatars
+   * § Who calls an Avatār): whose authority it uses — its delegation's person —
+   * or, when an Avatār backs its authority instead, the person it was called for
+   * (`_authorization.calledFor`). A task with neither (one from before, a
+   * sub-task of an Avatār's fork) acts for the person behind whoever made it: a
+   * person, or the task whose agent did. Undefined for a task tavya made for
+   * nobody (GitHub recovery): it acts for no person. */
+  async taskPersonUserId(taskId: string): Promise<string | undefined> {
+    let task = (await this.getTaskShallow(taskId));
+    const visited = new Set<string>();
+    while (task && !visited.has(task.id)) {
+      visited.add(task.id);
+      const authorization = task.params?._authorization as { delegationId?: unknown; calledFor?: unknown } | undefined;
+      if (typeof authorization?.delegationId === 'string') {
+        // Its person stays its person once the delegation is withdrawn (it then acts for nobody at all).
+        const person = (await this.humanDelegationRow(authorization.delegationId))?.record?.humanUserId;
+        if (typeof person === 'string' && person) return person;
+      }
+      if (typeof authorization?.calledFor === 'string' && authorization.calledFor) return authorization.calledFor;
+      const creator = task.createdBy;
+      if (creator?.kind === 'user') return creator.userId;
+      if (creator?.kind === 'task-agent') task = (await this.getTaskShallow(creator.taskId));
+      else if (creator?.kind === 'avatar') task = (await this.getTaskShallow(creator.avatarId));
+      else return undefined;
+    }
+    return undefined;
+  }
+
   private async expandPrincipal(principal: ProjectPrincipalRef, projectId: string): Promise<string[]> {
     if (principal.kind === 'user') return [principal.userId];
     if (principal.kind === 'team') return ((await this.listTeamMemberships(principal.teamId))).map((m) => m.userId);
@@ -6110,6 +6287,12 @@ export class Store {
 
   async humanMayAct(taskId: string, userId: string): Promise<boolean> {
     return (await this.humanAudience(taskId)).includes(userId);
+  }
+
+  /** The people a task's Review confirmation waits on (its reviewers). */
+  async reviewAudienceOf(taskId: string): Promise<string[]> {
+    const task = (await this.getTask(taskId));
+    return task ? this.reviewAudience(task) : [];
   }
 
   private async reviewAudience(task: TaskRecord): Promise<string[]> {
@@ -6225,6 +6408,28 @@ export class Store {
       (await this.deleteInbox(`taskId=? AND kind IN (${stale.join(', ')})`, [task.id]));
     }
 
+    // A run stopped with its series ("Sign out everywhere", `revokedBy.series`)
+    // asks nothing of its own: its series stands for it, so For me lists it once
+    // and authorizing the series again carries the run on (KarmaxApi.carryRunsOn).
+    if (ev.type === 'view.updated' && stoppedWithItsSeries(task)) {
+      (await this.deleteInbox("taskId=? AND kind IN ('escalated', 'review-requested')", [task.id]));
+      return;
+    }
+
+    // A question a person put aside ("Not now", wiki features/task-todos): off
+    // For me, and kept off while the task waits on that same ask; asked again
+    // (another question or deadline), it is an ask again.
+    if (ev.type === 'ask.dismissed') {
+      if (ev.payload.wait) (await this.deleteInbox("taskId=? AND kind='escalated'", [task.id]));
+      return;
+    }
+    if (ev.type === 'view.updated' && ev.payload.waitingFor === 'human' && ev.payload.stage !== 'review') {
+      const raw = (await this.kvGet(askDismissalsKey(task.id)));
+      let putAside = false;
+      try { putAside = !!raw && readAskDismissals(JSON.parse(raw)).waits.includes(waitSignature(ev.payload.waitingDetail, ev.payload.waitingUntil)); } catch { /* unreadable: still an ask */ }
+      if (putAside) { (await this.deleteInbox("taskId=? AND kind='escalated'", [task.id])); return; }
+    }
+
     // ── Classify: what is this event asking of whom ─────────────────────────
     let kind: InboxItem['kind'] | undefined;
     let actionable = false;
@@ -6263,7 +6468,7 @@ export class Store {
           users.push(...(await this.humanAudience(task.id, ['@maintainers'])));
       }
     } else if (ev.type === 'permission.approval-requested' || ev.type === 'authorization.approval-requested'
-      || ev.type === 'repository-access.approval-requested') {
+      || ev.type === 'repository-access.approval-requested' || ev.type === 'mcp.elicitation-requested') {
       kind = 'approval-requested'; actionable = true;
       users = Array.isArray(ev.payload.recipients) ? ev.payload.recipients.map(String) : [];
     } else if (isReviewRequestEvent(ev.type)) {
@@ -6415,6 +6620,8 @@ export class Store {
     const task = (await this.getTaskShallow(taskId));
     const project = task && (await this.getProject(task.projectId));
     if (!task || !project?.organizationId) return;
+    // A run stopped with its series asks nothing of its own (materializeInbox).
+    if (stoppedWithItsSeries(task)) return;
     const kind: InboxItem['kind'] = state.stage === 'review' ? 'review-requested' : 'escalated';
     const createdAt = at ?? (Number(state.updatedAt) || Date.now());
     for (const userId of new Set(await this.escalationAudience(task))) {
@@ -6715,6 +6922,149 @@ export class Store {
     (await this.db.prepare('DELETE FROM task_tags WHERE taskId = ? AND tagId = ?').run(taskId, tagId));
   
     });
+  }
+
+  // ─── To-do lists (wiki features/task-todos) ───────────────────────────────────
+
+  /** A task's to-do rows, oldest first; deleted ones only when asked for. */
+  async todoRows(taskId: string, opts: { deleted?: boolean } = {}): Promise<TodoRow[]> {
+    const rows = (await this.db.prepare(`SELECT * FROM task_todos WHERE taskId=?${opts.deleted ? '' : ' AND deletedAt IS NULL'}
+      ORDER BY createdAt, id`).all(taskId)) as TodoDbRow[];
+    return rows.map(rowToTodo);
+  }
+
+  async todoRow(taskId: string, id: string): Promise<TodoRow | undefined> {
+    const row = (await this.db.prepare('SELECT * FROM task_todos WHERE taskId=? AND id=?').get(taskId, id)) as TodoDbRow | undefined;
+    return row ? rowToTodo(row) : undefined;
+  }
+
+  /**
+   * Write one row as `change` makes it, under the task's lock so a person's
+   * tick and an agent's update of the same list never interleave. `change`
+   * gets the current row (a deleted one too: re-adding an id revives it) and
+   * returns the row to keep, or undefined to remove it outright.
+   */
+  async changeTodo(taskId: string, id: string, change: (current: TodoRow | undefined, live: TodoRow[]) => TodoRow | undefined | null): Promise<TodoRow | undefined> {
+    return this.db.transaction(async () => {
+      (await this.db.lock(`task-todos:${taskId}`));
+      const current = (await this.todoRow(taskId, id));
+      const next = change(current, (await this.todoRows(taskId)));
+      if (next === null) return current;
+      if (!next) {
+        (await this.db.prepare('DELETE FROM task_todos WHERE taskId=? AND id=?').run(taskId, id));
+        return undefined;
+      }
+      (await this.db.prepare(`INSERT INTO task_todos (taskId, id, text, body, position, owner, done, doneBy, doneAt, createdBy, createdAt, updatedAt, deletedAt, notice, noticeBy)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (taskId, id) DO UPDATE SET text=excluded.text, body=excluded.body, position=excluded.position, owner=excluded.owner,
+          done=excluded.done, doneBy=excluded.doneBy,
+          doneAt=excluded.doneAt, createdBy=excluded.createdBy, createdAt=excluded.createdAt, updatedAt=excluded.updatedAt,
+          deletedAt=excluded.deletedAt, notice=excluded.notice, noticeBy=excluded.noticeBy`)
+        .run(taskId, id, next.title, next.body ?? null, next.position ?? null, next.owner, next.done ? 1 : 0, next.doneBy ?? null, next.doneAt ?? null, next.createdBy,
+          next.createdAt, next.updatedAt, next.deletedAt ?? null, next.notice ?? null, next.noticeBy ?? null));
+      return next;
+    });
+  }
+
+  /**
+   * Put items in the order given (people drag them): each listed id takes
+   * its place, under the list's lock. Ids not on the list are refused by the
+   * caller; the rest keep their order after the listed ones.
+   */
+  async orderTodos(taskId: string, order: (live: TodoRow[]) => string[]): Promise<TodoRow[]> {
+    return this.db.transaction(async () => {
+      (await this.db.lock(`task-todos:${taskId}`));
+      const ids = order((await this.todoRows(taskId)));
+      for (const [index, id] of ids.entries())
+        (await this.db.prepare('UPDATE task_todos SET position=? WHERE taskId=? AND id=?').run(index + 1, taskId, id));
+      return this.todoRows(taskId);
+    });
+  }
+
+  /** What people changed that the agent has not been told, cleared as it is
+   *  read: rows with a notice (deleted ones are then gone for good). */
+  async takeTodoNotices(taskId: string): Promise<TodoRow[]> {
+    return this.db.transaction(async () => {
+      (await this.db.lock(`task-todos:${taskId}`));
+      const rows = (await this.todoRows(taskId, { deleted: true })).filter((row) => row.notice);
+      if (!rows.length) return rows;
+      (await this.db.prepare('UPDATE task_todos SET notice=NULL, noticeBy=NULL WHERE taskId=? AND notice IS NOT NULL').run(taskId));
+      (await this.db.prepare('DELETE FROM task_todos WHERE taskId=? AND deletedAt IS NOT NULL').run(taskId));
+      return rows;
+    });
+  }
+
+  // ─── Bookmarks (wiki features/bookmarks) ───────────────────────────────────────
+
+  /** A task's bookmarks, in the order they were added. */
+  async bookmarkRows(taskId: string): Promise<BookmarkRow[]> {
+    const rows = (await this.db.prepare('SELECT * FROM task_bookmarks WHERE taskId=? ORDER BY createdAt, role, messageId').all(taskId)) as BookmarkDbRow[];
+    return rows.map(rowToBookmark);
+  }
+
+  /** The messages bookmarked in each of `taskIds` (a fork's inherited conversations). */
+  async bookmarkedMessageIds(taskIds: string[]): Promise<Map<string, Array<{ role: string; messageId: string }>>> {
+    const out = new Map<string, Array<{ role: string; messageId: string }>>();
+    const ids = [...new Set(taskIds)].slice(0, 200);
+    if (!ids.length) return out;
+    const rows = (await this.db.prepare(`SELECT taskId, role, messageId FROM task_bookmarks WHERE taskId IN (${ids.map(() => '?').join(',')})`)
+      .all(...ids)) as Array<{ taskId: string; role: string; messageId: string }>;
+    for (const row of rows) {
+      const list = out.get(String(row.taskId)) ?? [];
+      list.push({ role: String(row.role), messageId: String(row.messageId) });
+      out.set(String(row.taskId), list);
+    }
+    return out;
+  }
+
+  /** Add `row` unless that message is bookmarked already (then the existing one stands); at most `max` per task. */
+  async addBookmark(row: BookmarkRow, max: number): Promise<{ row: BookmarkRow; created: boolean }> {
+    return this.db.transaction(async () => {
+      (await this.db.lock(`task-bookmarks:${row.taskId}`));
+      const existing = (await this.db.prepare('SELECT * FROM task_bookmarks WHERE taskId=? AND role=? AND messageId=?')
+        .get(row.taskId, row.role, row.messageId)) as BookmarkDbRow | undefined;
+      if (existing) return { row: rowToBookmark(existing), created: false };
+      const count = Number(((await this.db.prepare('SELECT COUNT(*) AS n FROM task_bookmarks WHERE taskId=?').get(row.taskId)) as { n: number }).n);
+      if (count >= max) throw new BookmarkLimitError(max);
+      (await this.db.prepare(`INSERT INTO task_bookmarks (taskId, role, messageId, messageRole, author, authorLabel, messageTs, text, createdBy, createdAt)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(row.taskId, row.role, row.messageId, row.messageRole, row.author ?? null, row.authorLabel, row.messageTs, row.text, row.createdBy, row.createdAt));
+      return { row, created: true };
+    });
+  }
+
+  /** Remove one; the row it was, if there was one. */
+  async removeBookmark(taskId: string, role: string, messageId: string): Promise<BookmarkRow | undefined> {
+    return this.db.transaction(async () => {
+      (await this.db.lock(`task-bookmarks:${taskId}`));
+      const existing = (await this.db.prepare('SELECT * FROM task_bookmarks WHERE taskId=? AND role=? AND messageId=?')
+        .get(taskId, role, messageId)) as BookmarkDbRow | undefined;
+      if (!existing) return undefined;
+      (await this.db.prepare('DELETE FROM task_bookmarks WHERE taskId=? AND role=? AND messageId=?').run(taskId, role, messageId));
+      return rowToBookmark(existing);
+    });
+  }
+
+  /**
+   * A project's bookmarks with the task each is in (its number, and attempt
+   * when it is not its task's principal; title; status), newest first: the
+   * artifact gallery's messages.
+   */
+  async projectBookmarks(projectId: string, limit = 2000): Promise<Array<BookmarkRow & TaskNumber & { title: string; status?: string }>> {
+    const rows = (await this.db.prepare(`SELECT b.*, ${TASK_NUMBER_SQL}, t.title AS taskTitle, json_extract(t.lastView, '$.status') AS taskStatus
+      FROM task_bookmarks b JOIN tasks t ON t.id=b.taskId ${TASK_NUMBER_JOINS}
+      WHERE t.projectId=? ORDER BY b.createdAt DESC LIMIT ?`).all(projectId, limit)) as Array<BookmarkDbRow & TaskNumberRow & { taskTitle: string; taskStatus?: string | null }>;
+    return rows.map((row) => ({ ...rowToBookmark(row), ...taskNumber(row), title: String(row.taskTitle),
+      ...(row.taskStatus ? { status: String(row.taskStatus) } : {}) }));
+  }
+
+  /** Which of `taskIds` wait on this person's Review now: a live review ask of theirs. */
+  async reviewAsksFor(userId: string, taskIds: string[]): Promise<string[]> {
+    if (!taskIds.length) return [];
+    const ids = [...new Set(taskIds)].slice(0, 500);
+    const rows = (await this.db.prepare(`SELECT DISTINCT taskId FROM inbox WHERE userId=? AND kind='review-requested' AND actionable=1
+      AND taskId IN (${ids.map(() => '?').join(',')})`).all(userId, ...ids)) as Array<{ taskId: string }>;
+    return rows.map((row) => String(row.taskId));
   }
 
   // ─── Saved views (a view is a saved query) ────────────────────────────────────
@@ -7208,11 +7558,11 @@ export class Store {
       await this.kvDeletePrefix(sharePrefix);
       for (const key of [`task-agents:${taskId}`, `confirm-transcript:${taskId}`, `spent:${taskId}`, `credpolicy:task:${taskId}`,
         `permission:grant:${taskId}`, `pending-review:${taskId}`, `review-artifacts:${taskId}`, `resource-review:${taskId}`,
-        `retention:settled:${taskId}`, `retention:view:${taskId}`, `view-order:${taskId}`, `vault:session-holds:${taskId}`, `accepted-action:${taskId}`]) (await exact.run(key));
+        `fork-checkpoint:${taskId}`, `retention:settled:${taskId}`, `retention:view:${taskId}`, `view-order:${taskId}`, `vault:session-holds:${taskId}`, `accepted-action:${taskId}`]) (await exact.run(key));
       // Turn ids are `<task>#n` (older runs) or `<task>:<run>#n`; both carry the
       // turn's session checkpoint and journal.
       for (const value of [`session:${taskId}:`, `sessionmeta:${taskId}:`, `turnsession:${taskId}#`, `turnsession:${taskId}:`, `turnresult:${taskId}:`, `task-create:${taskId}:`,
-        `view-conversation:${taskId}:`, `view-publication-fence:${taskId}:`, `resource-checkpoint:${taskId}:`, `resource-stamp:${taskId}:`,
+        `turnend:${taskId}:`, `view-conversation:${taskId}:`, `view-publication-fence:${taskId}:`, `resource-checkpoint:${taskId}:`, `resource-stamp:${taskId}:`, `resource-changes:${taskId}:`,
         `secretref:${taskId}:`]) await this.kvDeletePrefix(value);
     }
   
@@ -7505,14 +7855,19 @@ export class Store {
       const rows = (await this.db
         .prepare(`SELECT * FROM events WHERE taskId = ? AND seq > ? AND seq <= ? AND type != 'agent.output' ${excludeTiming ? "AND type != 'timing'" : ''} ORDER BY seq DESC LIMIT ?`)
         .all(taskId, seq, final, limit)) as any[];
-      rows.push(...(await this.db.prepare(`SELECT * FROM events WHERE seq IN (SELECT MAX(seq) FROM events
-        WHERE type = 'agent.output' AND taskId = ? AND seq > ? AND seq <= ? AND json_extract(payload, '$.source') = 'assistant'
-        GROUP BY json_extract(payload, '$.role'))`).all(taskId, seq, final)) as any[]);
+      rows.push(...(await this.latestAgentOutput(taskId, seq, final)));
       rows.sort((a, b) => Number(a.seq) - Number(b.seq));
       return rows.map((r) => ({ seq: r.seq, type: r.type, taskId: r.taskId, ts: r.ts, payload: JSON.parse(r.payload) }));
     }
     return ((await this.db.prepare(`SELECT * FROM events WHERE taskId = ? AND seq > ? AND seq <= ? ${excludeTiming ? "AND type != 'timing'" : ''} ORDER BY seq`).all(taskId, seq, final)) as any[])
       .map((r) => ({ seq: r.seq, type: r.type, taskId: r.taskId, ts: r.ts, payload: JSON.parse(r.payload) }));
+  }
+
+  /** Each agent's latest streamed text. */
+  private async latestAgentOutput(taskId: string, after: number, final: number): Promise<EventRow[]> {
+    return (await this.db.prepare(`SELECT * FROM events WHERE seq IN (SELECT MAX(seq) FROM events
+      WHERE type = 'agent.output' AND taskId = ? AND seq > ? AND seq <= ? AND json_extract(payload, '$.source') = 'assistant'
+      GROUP BY json_extract(payload, '$.role'))`).all(taskId, after, final)) as EventRow[];
   }
 
   async hasMergedTaskEvent(taskId: string): Promise<boolean> {
@@ -7529,14 +7884,223 @@ export class Store {
       .map((r) => ({ seq: r.seq, type: r.type, taskId: r.taskId, ts: r.ts, payload: JSON.parse(r.payload) }));
   }
 
-  /** The newest `limit` events of the kinds a conversation is drawn from, up to
-   *  time `untilTs`, oldest first: another task's conversation as it stood when
-   *  a fork branched from it (`KarmaxApi.taskForkHistory`). */
-  async conversationEventsUntil(taskId: string, untilTs: number, limit: number): Promise<(KarmaxEvent & { seq: number })[]> {
-    const rows = (await this.db.prepare(`SELECT * FROM events WHERE taskId = ? AND ts <= ? AND seq <= ?
-      AND type IN ('agent.activity', 'conversation.message', 'conversation.explanation') ORDER BY seq DESC LIMIT ?`)
-      .all(taskId, untilTs, await this.eventWatermark(), limit)) as any[];
-    return rows.reverse().map((r) => ({ seq: r.seq, type: r.type, taskId: r.taskId, ts: r.ts, payload: JSON.parse(r.payload) }));
+  /** What a conversation is drawn from besides its agents' steps, oldest first:
+   *  the newest `limit` messages and explanations, up to time `untilTs`; without
+   *  it, for a page of the live task, also its recent waits, each agent's latest
+   *  streamed text and the save in flight. */
+  async conversationEvents(taskId: string, limit: number, untilTs?: number): Promise<(KarmaxEvent & { seq: number })[]> {
+    const final = await this.eventWatermark();
+    // `+seq` keeps either database from walking the task's whole log backwards
+    // for the few events of these types: it reads those, and sorts them.
+    const rows = (await this.db.prepare(`SELECT * FROM events WHERE taskId = ? AND type IN ('conversation.message', 'conversation.explanation')
+      AND seq <= ? ${untilTs === undefined ? '' : 'AND ts <= ?'} ORDER BY +seq DESC LIMIT ?`)
+      .all(taskId, final, ...(untilTs === undefined ? [] : [untilTs]), limit)) as EventRow[];
+    if (untilTs === undefined) {
+      rows.push(...(await this.latestAgentOutput(taskId, 0, final)));
+      const recent = (await this.db.prepare(`SELECT * FROM (SELECT * FROM events WHERE taskId = ? AND seq <= ? ORDER BY seq DESC LIMIT 1000) AS newest
+        WHERE type IN ('view.updated', 'staging.progress') ORDER BY seq DESC`).all(taskId, final)) as EventRow[];
+      rows.push(...recent.filter((row) => row.type === 'view.updated').slice(0, limit));
+      rows.push(...recent.filter((row) => row.type === 'staging.progress').slice(0, 1));
+    }
+    rows.sort((a, b) => Number(a.seq) - Number(b.seq));
+    return rows.map(storedEvent);
+  }
+
+  /** The `limit + 1` steps of a task that changed most recently, the unfinished
+   *  ones of their turns, and those turns: one statement, so one moment. */
+  async newestSteps(taskId: string, limit: number): Promise<{ newest: AgentStep[]; unfinished: AgentStep[]; turns: StepTurn[] }> {
+    await this.countBeforeRead(taskId);
+    const rows = (await this.db.prepare(`WITH newest AS (SELECT * FROM agent_steps WHERE taskId = ? ORDER BY last DESC LIMIT ?)
+      SELECT s.*, t.first AS t_first, t.last AS t_last, t.startedAt AS t_started, t.endedAt AS t_ended, t.steps AS t_steps,
+        t.role AS t_role, t.participant AS t_participant
+      FROM (SELECT * FROM newest UNION ALL
+        SELECT * FROM agent_steps WHERE taskId = ? AND open = 1 AND turn <> '' AND turn IN (SELECT turn FROM newest)
+          AND last < (SELECT MIN(last) FROM newest)) AS s
+      LEFT JOIN agent_turns t ON t.taskId = s.taskId AND t.turn = s.turn ORDER BY s.last DESC`)
+      .all(taskId, limit + 1, taskId)) as Record<string, string | number | null>[];
+    const turns = new Map(rows.filter((r) => r.t_steps != null).map((r) => [String(r.turn), turnOf({ turn: r.turn!, first: r.t_first!,
+      last: r.t_last!, startedAt: r.t_started!, endedAt: r.t_ended!, steps: r.t_steps!, role: r.t_role!, participant: r.t_participant! })]));
+    const steps = rows.map(stepOf);
+    return { newest: steps.slice(0, limit + 1), unfinished: steps.slice(limit + 1), turns: [...turns.values()] };
+  }
+
+  /** The `limit + 1` newest steps of one turn whose latest event is before `before`. */
+  async stepsOfTurn(taskId: string, turn: string, limit: number, before = Number.MAX_SAFE_INTEGER): Promise<AgentStep[]> {
+    await this.countBeforeRead(taskId);
+    // From the turn's own end: the steps of later turns are not walked.
+    const whole = (await this.db.prepare('SELECT first, last FROM agent_turns WHERE taskId = ? AND turn = ?').get(taskId, turn)) as
+      { first: number; last: number } | undefined;
+    if (!whole) return [];
+    return ((await this.db.prepare(`SELECT * FROM agent_steps WHERE taskId = ? AND turn = ? AND last >= ? AND last <= ?
+      ORDER BY last DESC LIMIT ?`).all(taskId, turn, Number(whole.first), Math.min(Number(whole.last), before - 1), limit + 1)) as
+      Record<string, string | number | null>[]).map(stepOf);
+  }
+
+  /** The newest `limit` turns that began by time `startedBy`, newest first. */
+  async agentTurns(taskId: string, limit: number, startedBy = Number.MAX_SAFE_INTEGER): Promise<StepTurn[]> {
+    await this.countBeforeRead(taskId);
+    return ((await this.db.prepare('SELECT * FROM agent_turns WHERE taskId = ? AND startedAt <= ? ORDER BY startedAt DESC LIMIT ?')
+      .all(taskId, startedBy, limit)) as Record<string, string | number | null>[]).map(turnOf);
+  }
+
+  /** The newest `limit` turns that overlap the time from `from` to `to`, newest
+   * first: those begun in it, and the one begun before it still going at
+   * `from` (an agent's turns follow one another). A page showing messages
+   * from far back reads these for them, not every turn since (wiki
+   * features/bookmarks). Both reads walk idx_agent_turns_started. */
+  async agentTurnsBetween(taskId: string, from: number, to: number, limit: number): Promise<StepTurn[]> {
+    await this.countBeforeRead(taskId);
+    type Rows = Record<string, string | number | null>[];
+    const begun = ((await this.db.prepare('SELECT * FROM agent_turns WHERE taskId = ? AND startedAt >= ? AND startedAt <= ? ORDER BY startedAt DESC LIMIT ?')
+      .all(taskId, from, to, limit)) as Rows).map(turnOf);
+    if (begun.length >= limit) return begun;
+    // Several may have begun at once just before it; a few is plenty.
+    const going = ((await this.db.prepare('SELECT * FROM agent_turns WHERE taskId = ? AND startedAt < ? ORDER BY startedAt DESC LIMIT 3')
+      .all(taskId, from)) as Rows).map(turnOf).filter((turn) => turn.endedAt >= from);
+    return [...begun, ...going].slice(0, limit);
+  }
+
+  /** `newestSteps` as it stood at time `untilTs` (of the agent in `role`, if
+   *  given), with every turn begun by then: what a fork began with. */
+  async newestStepsUntil(taskId: string, limit: number, untilTs: number, role?: string):
+    Promise<{ newest: AgentStep[]; unfinished: AgentStep[]; turns: StepTurn[] }> {
+    await this.countBeforeRead(taskId);
+    type Rows = Record<string, string | number | null>[];
+    const mine = role === undefined ? '' : 'AND role = ?', who = role === undefined ? [] : [role];
+    const begun = ((await this.db.prepare(`SELECT * FROM agent_turns WHERE taskId = ? AND startedAt <= ? ${mine} ORDER BY startedAt`)
+      .all(taskId, untilTs, ...who)) as Rows).map(turnOf);
+    // A turn that went on past that time is counted again from its own events
+    // up to it, its every bound with them: events are not in time order (one
+    // can be appended with a ts of its own), so the turn's first event may be
+    // one written after that time.
+    const cut: AgentStep[] = [];
+    const turns: StepTurn[] = [];
+    for (const turn of begun) {
+      if (turn.endedAt <= untilTs) { turns.push(turn); continue; }
+      const steps = ((await this.db.prepare(`SELECT * FROM (${countSteps(this.db.dialect, 'AND seq >= ? AND seq <= ? AND ts <= ?')}) AS found
+        WHERE turn = ?`).all(taskId, turn.first, turn.last, untilTs, turn.turn)) as Rows).map(stepOf);
+      cut.push(...steps);
+      if (steps.length) turns.push({ ...turn, first: Math.min(...steps.map((step) => step.first)), last: Math.max(...steps.map((step) => step.last)),
+        startedAt: Math.min(...steps.map((step) => step.startedAt)), endedAt: Math.max(...steps.map((step) => step.endedAt)), steps: steps.length });
+    }
+    // Its other steps, newest first, from where the next turn began: not
+    // through all that the task has done since.
+    const next = (await this.db.prepare('SELECT first FROM agent_turns WHERE taskId = ? AND startedAt > ? ORDER BY startedAt LIMIT 1')
+      .get(taskId, untilTs)) as { first: number } | undefined;
+    const top = next ? Math.max(Number(next.first), ...begun.map((turn) => turn.last)) : Number.MAX_SAFE_INTEGER;
+    const again = new Set(cut.map((step) => step.turn));
+    const not = again.size ? `AND turn NOT IN (${[...again].map(() => '?').join(', ')})` : '';
+    const whole = ((await this.db.prepare(`SELECT * FROM agent_steps WHERE taskId = ? AND last <= ? AND endedAt <= ? ${mine} ${not}
+      ORDER BY last DESC LIMIT ?`).all(taskId, top, untilTs, ...who, ...again, limit + 1)) as Rows).map(stepOf);
+    const all = [...cut, ...whole].sort((a, b) => b.last - a.last);
+    const newest = all.slice(0, limit + 1);
+    const read = [...new Set(newest.flatMap((step) => step.turn ?? []))].filter((turn) => !again.has(turn));
+    const open = read.length ? ((await this.db.prepare(`SELECT * FROM agent_steps WHERE taskId = ? AND open = 1
+      AND turn IN (${read.map(() => '?').join(', ')}) AND endedAt <= ?`).all(taskId, ...read, untilTs)) as Rows).map(stepOf) : [];
+    return { newest, unfinished: [...cut.filter((step) => step.open), ...open], turns };
+  }
+
+  /** Summaries are what a page reads in place of the task's events: one that
+   *  cannot be counted is reported, and the page shows what is kept rather
+   *  than failing (tavya-error 109153baee9d0eb3: a step key the B-tree refused
+   *  failed GET /api/tasks/:id/events, and with it the task's Chat). */
+  private async countBeforeRead(taskId: string): Promise<void> {
+    try { await this.countStepsIfPending(taskId); }
+    catch (error) { reportError({ kind: 'sweep', error, where: 'agent step summaries', taskId }); }
+  }
+
+  /** Count a task's steps from its events if its summaries may not match them.
+   *  Returns whether they might not have. */
+  async countStepsIfPending(taskId: string): Promise<boolean> {
+    const pending = () => this.db.prepare('SELECT 1 FROM agent_steps_pending WHERE taskId = ?').get(taskId);
+    if (!(await pending())) return false;
+    return this.db.transaction(async () => {
+      // No event of the task is written meanwhile, and no one else counts it.
+      (await this.lockTask(taskId));
+      if (!(await pending())) return false;
+      (await this.db.prepare('DELETE FROM agent_steps WHERE taskId = ?').run(taskId));
+      (await this.db.prepare('DELETE FROM agent_turns WHERE taskId = ?').run(taskId));
+      // A page of events per statement, each well within its time limit.
+      const page = this.db.prepare(`SELECT MAX(seq) AS seq FROM (SELECT seq FROM events WHERE taskId = ? AND type = 'agent.activity'
+        AND seq > ? ORDER BY seq LIMIT ${Store.COUNT_STEPS_PAGE}) AS page`);
+      for (let from = 0; ;) {
+        const to = ((await page.get(taskId, from)) as { seq: number | null }).seq;
+        if (to == null) break;
+        (await this.db.prepare(mergeCountedSteps(this.db.dialect, 'AND seq > ? AND seq <= ?')).run(taskId, from, Number(to)));
+        from = Number(to);
+      }
+      (await this.db.prepare(countTurns()).run(taskId));
+      (await this.db.prepare('DELETE FROM agent_steps_pending WHERE taskId = ?').run(taskId));
+      return true;
+    });
+  }
+  static COUNT_STEPS_PAGE = 10_000;
+
+  /** Count every pending task, one transaction each, pausing between them so a
+   *  large installation's first boot goes on serving. A task that fails stays
+   *  pending, and the rest are still counted. */
+  async countPendingSteps({ pauseMs = 20, signal }: { pauseMs?: number; signal?: AbortSignal } = {}): Promise<{ counted: number; failed: string[] }> {
+    let counted = 0, after = '';
+    const failed: string[] = [];
+    while (!signal?.aborted) {
+      const next = (await this.db.prepare('SELECT taskId FROM agent_steps_pending WHERE taskId > ? ORDER BY taskId LIMIT 1').get(after)) as
+        { taskId: string } | undefined;
+      if (!next) break;
+      after = next.taskId;
+      try { if (await this.countStepsIfPending(after)) counted++; }
+      catch (error) {
+        failed.push(`${after}: ${error instanceof Error ? error.message : String(error)}`);
+        reportError({ kind: 'sweep', error, where: 'agent step summaries', taskId: after });
+      }
+      await new Promise((resolve) => setTimeout(resolve, pauseMs));
+    }
+    return { counted, failed };
+  }
+
+  /** Delete events, and count again the turns they were in. */
+  private async deleteEventsOfTask(taskId: string, events: { seq: number; turn?: string }[]): Promise<number> {
+    return this.db.transaction(async () => {
+      (await this.lockTask(taskId));
+      const pending = await this.db.prepare('SELECT 1 FROM agent_steps_pending WHERE taskId = ?').get(taskId);
+      let deleted = 0;
+      for (let i = 0; i < events.length; i += 500) {
+        const some = events.slice(i, i + 500).map((event) => event.seq);
+        deleted += Number((await this.db.prepare(`DELETE FROM events WHERE taskId = ? AND seq IN (${some.map(() => '?').join(', ')})`)
+          .run(taskId, ...some)).changes);
+      }
+      // Deleting marked the task pending. It is not, once its turns match
+      // again; one that was already stays so, and is counted whole.
+      if (pending || !events.some((event) => event.turn !== undefined)) return deleted;
+      const alone = events.filter((event) => event.turn === '').map((event) => String(event.seq));
+      for (let i = 0; i < alone.length; i += 500) {
+        const some = alone.slice(i, i + 500);
+        (await this.db.prepare(`DELETE FROM agent_steps WHERE taskId = ? AND turn = '' AND step IN (${some.map(() => '?').join(', ')})`)
+          .run(taskId, ...some));
+      }
+      for (const turn of new Set(events.flatMap((event) => event.turn || []))) {
+        const was = (await this.db.prepare('SELECT first, last FROM agent_turns WHERE taskId = ? AND turn = ?').get(taskId, turn)) as
+          { first: number; last: number } | undefined;
+        (await this.db.prepare('DELETE FROM agent_steps WHERE taskId = ? AND turn = ?').run(taskId, turn));
+        (await this.db.prepare('DELETE FROM agent_turns WHERE taskId = ? AND turn = ?').run(taskId, turn));
+        if (!was) continue;
+        (await this.db.prepare(`INSERT INTO agent_steps SELECT * FROM (${countSteps(this.db.dialect, 'AND seq >= ? AND seq <= ?')}) AS found
+          WHERE turn = ?`).run(taskId, Number(was.first), Number(was.last), turn));
+        (await this.db.prepare(countTurns('AND turn = ?')).run(taskId, turn));
+      }
+      (await this.db.prepare('DELETE FROM agent_steps_pending WHERE taskId = ?').run(taskId));
+      return deleted;
+    });
+  }
+
+  /** A task's events with these sequence numbers, in order. */
+  async eventsBySeq(taskId: string, seqs: number[]): Promise<(KarmaxEvent & { seq: number })[]> {
+    const rows: EventRow[] = [];
+    for (let i = 0; i < seqs.length; i += 500) {
+      const some = seqs.slice(i, i + 500);
+      rows.push(...(await this.db.prepare(`SELECT * FROM events WHERE taskId = ? AND seq IN (${some.map(() => '?').join(', ')}) ORDER BY seq`)
+        .all(taskId, ...some)) as EventRow[]);
+    }
+    return rows.map(storedEvent);
   }
 
   /** Read only the sparse evidence a consumer needs, preserving revocation order. */
@@ -7584,6 +8148,26 @@ export class Store {
     const rows = await this.readRows<any>('SELECT * FROM events WHERE seq > ? AND seq <= ? ORDER BY seq LIMIT ?',
       [seq, await this.eventWatermark(), limit]);
     return rows.map((r) => ({ seq: r.seq, type: r.type, taskId: r.taskId, ts: r.ts, payload: JSON.parse(r.payload) }));
+  }
+
+  /**
+   * What a live socket missed (wiki features/live-updates § Catching up): the
+   * events after `after`, up to `upTo` (a cursor already behind the watermark),
+   * of tasks in these organizations (or of every task), oldest first and at
+   * most `limit`. Streamed text and timing are
+   * left out: each supersedes the last, and a page rebuilds them.
+   */
+  async replayEvents(after: number, upTo: number, organizations: readonly string[] | 'all', limit: number): Promise<(KarmaxEvent & { seq: number })[]> {
+    if (organizations !== 'all' && !organizations.length) return [];
+    const scope = organizations === 'all' ? ''
+      : `AND COALESCE(p.organizationId, 'org_personal') IN (${organizations.map(() => '?').join(',')})`;
+    const rows = await this.readRows<any>(
+      `SELECT e.seq, e.taskId, e.type, e.ts, e.payload FROM events e
+       ${organizations === 'all' ? '' : 'JOIN tasks t ON t.id=e.taskId LEFT JOIN projects p ON p.id=t.projectId'}
+       WHERE e.seq > ? AND e.seq <= ? AND e.type NOT IN ('agent.output', 'timing') ${scope}
+       ORDER BY e.seq LIMIT ?`,
+      [after, upTo, ...(organizations === 'all' ? [] : organizations), limit]);
+    return rows.map((r) => ({ seq: Number(r.seq), type: r.type, taskId: r.taskId, ts: Number(r.ts), payload: JSON.parse(r.payload) }));
   }
 
   /** Advance across local rows too, but only decode/deliver foreign events.
@@ -8453,18 +9037,18 @@ export class Store {
   /** The worlds that hold a machine or disk at their provider (running,
    * parked or lost), with their tasks, in these projects: what each task holds. */
   async heldWorlds(projectIds: string[]): Promise<Array<{ handle: WorldHandleRef; state: string; updatedAt: number;
-    task: { id: string; num?: number; title: string; projectId: string; status?: string } }>> {
+    task: TaskPointer & { title: string; status?: string } }>> {
     if (!projectIds.length) return [];
-    const rows = (await this.db.prepare(`SELECT w.handle, w.state, w.updatedAt, t.id, t.num, t.title, t.projectId, t.lastView
-      FROM world_instances w JOIN tasks t ON t.id = w.worldId
+    const rows = (await this.db.prepare(`SELECT w.handle, w.state, w.updatedAt, t.id, ${TASK_NUMBER_SQL}, t.title, t.projectId, t.lastView
+      FROM world_instances w JOIN tasks t ON t.id = w.worldId ${TASK_NUMBER_JOINS}
       WHERE w.state IN ('ready', 'parked', 'degraded') AND t.projectId IN (${projectIds.map(() => '?').join(', ')})
-      ORDER BY w.updatedAt DESC`).all(...projectIds)) as Array<{ handle: string; state: string; updatedAt: number; id: string;
-      num: number | null; title: string; projectId: string; lastView: string | null }>;
+      ORDER BY w.updatedAt DESC`).all(...projectIds)) as Array<TaskNumberRow & { handle: string; state: string; updatedAt: number; id: string;
+      title: string; projectId: string; lastView: string | null }>;
     return rows.map((row) => {
       let status: string | undefined;
       try { status = row.lastView ? (JSON.parse(row.lastView) as TaskView).status : undefined; } catch { status = undefined; }
       return { handle: JSON.parse(row.handle), state: row.state, updatedAt: Number(row.updatedAt),
-        task: { id: row.id, ...(row.num != null ? { num: Number(row.num) } : {}), title: row.title, projectId: row.projectId,
+        task: { id: row.id, ...taskNumber(row), title: row.title, projectId: row.projectId,
           ...(status ? { status } : {}) } };
     });
   }
@@ -8557,31 +9141,8 @@ export class Store {
    * revision, an unreleased lease's base, a retained world checkpoint, or a
    * park's incremental baseline. */
   private async referencedResourceRevisionIds(): Promise<Set<string>> {
-    const ids = new Set<string>();
-    for (const row of (await this.db.prepare('SELECT currentRevisionId FROM resource_attachments WHERE currentRevisionId IS NOT NULL').all()) as Array<{ currentRevisionId: string }>)
-      ids.add(String(row.currentRevisionId));
-    for (const row of (await this.db.prepare("SELECT revisionId FROM resource_leases WHERE state<>'released' AND revisionId IS NOT NULL").all()) as Array<{ revisionId: string }>)
-      ids.add(String(row.revisionId));
-    for (const row of (await this.db.prepare(`SELECT manifest FROM world_checkpoints WHERE manifest LIKE '%"resources"%'`).all()) as Array<{ manifest: string }>)
-      for (const ref of (JSON.parse(row.manifest) as WorldCheckpoint).resources ?? []) ids.add(ref.revisionId);
-    for (const entry of (await this.kvEntries('resource-checkpoint:'))) {
-      try { const revisionId = JSON.parse(entry.value)?.revisionId; if (revisionId) ids.add(String(revisionId)); } catch {}
-    }
-    // The data a pull request of a task will publish (snapshots and the versions they build on).
-    for (const entry of (await this.kvEntries('resource-pull-request:'))) {
-      try {
-        for (const item of JSON.parse(entry.value) as Array<{ revisionId?: string; baseRevisionId?: string }>)
-          for (const id of [item?.revisionId, item?.baseRevisionId]) if (id) ids.add(String(id));
-      } catch {}
-    }
-    // A sub-task's output waiting for its parent's world, and the version it is relative to.
-    for (const entry of (await this.kvEntries('resource-delivery:'))) {
-      try {
-        const delivery = JSON.parse(entry.value);
-        for (const id of [delivery?.revisionId, delivery?.baseRevisionId]) if (id) ids.add(String(id));
-      } catch {}
-    }
-    return ids;
+    return new Set((await loadVersionHolders(async (sql) => (await this.db.prepare(sql).all()) as Array<Record<string, unknown>>))
+      .map((holder) => holder.revisionId));
   }
 
   /** Park-time captures of a task's private resource copy (`metadata.checkpoint`)
@@ -8589,9 +9150,64 @@ export class Store {
    * checkpoint that pointed at them was pruned, or the task ended. */
   async unreferencedCheckpointRevisions(olderThan: number, limit = 100): Promise<ResourceRevision[]> {
     const referenced = (await this.referencedResourceRevisionIds());
-    return ((await this.db.prepare(`SELECT * FROM resource_revisions WHERE metadata LIKE '%"checkpoint":true%'
-      AND createdAt < ? ORDER BY createdAt`).all(olderThan)) as Parameters<typeof resourceRevisionRow>[0][])
-      .map(resourceRevisionRow).filter((revision) => !referenced.has(revision.id)).slice(0, limit);
+    // Every version, for the chains from kept captures to their fork points.
+    const revisions = ((await this.db.prepare('SELECT * FROM resource_revisions').all()) as Parameters<typeof resourceRevisionRow>[0][])
+      .map(resourceRevisionRow);
+    return unreferencedCaptures(revisions, referenced, olderThan).slice(0, limit);
+  }
+
+  /** Holds of finished tasks that nothing can need any more (data-retention.ts loadFinishedHolds). */
+  async finishedTaskHolds(endedBefore: number): Promise<FinishedHold[]> {
+    return loadFinishedHolds(async (sql) => (await this.db.prepare(sql).all()) as Array<Record<string, unknown>>, endedBefore);
+  }
+
+  /**
+   * End finished tasks' holds: release each lease, delete each baseline and
+   * delivery record. Each is rechecked first, in its own transaction: its task
+   * must still be finished with nothing to restore, and a record is deleted
+   * only if it still holds the same value. Returns the holds released.
+   */
+  async releaseFinishedHolds(holds: FinishedHold[], endedBefore: number, principalId: string): Promise<FinishedHold[]> {
+    const done: FinishedHold[] = [];
+    for (const hold of holds) {
+      const released = await this.db.transaction(async () => {
+        if (!(await this.holdStillFinished(hold, endedBefore))) return false;
+        if (hold.kind === 'lease') {
+          const lease = (await this.db.prepare(`SELECT l.attachmentId, a.projectId FROM resource_leases l
+            LEFT JOIN resource_attachments a ON a.id=l.attachmentId WHERE l.id=?`).get(hold.id)) as { attachmentId: string; projectId: string | null } | undefined;
+          const result = await this.db.prepare("UPDATE resource_leases SET state='released', releasedAt=? WHERE id=? AND state<>'released'")
+            .run(Date.now(), hold.id);
+          if (Number(result.changes) !== 1) return false;
+          await this.appendAudit({ principalId, action: 'resource:release', ...(lease?.projectId ? { scopeKey: `project:${lease.projectId}` } : {}),
+            detail: { attachmentId: lease?.attachmentId, leaseId: hold.id, taskId: hold.taskId, reason: 'task-finished' } });
+          return true;
+        }
+        return Number((await this.db.prepare('DELETE FROM kv WHERE k=? AND v=?').run(hold.id, hold.value ?? '')).changes) === 1;
+      });
+      if (released) done.push(hold);
+    }
+    return done;
+  }
+
+  /** {@link loadFinishedHolds}'s rule, for one hold, read now. */
+  private async holdStillFinished(hold: FinishedHold, endedBefore: number): Promise<boolean> {
+    const finished = async (taskId: string, worldId = taskId) => {
+      const task = (await this.db.prepare(`SELECT json_extract(lastView, '$.status') AS status, completedAt, statusChangedAt
+        FROM tasks WHERE id=?`).get(taskId)) as Record<string, unknown> | undefined;
+      if (!task || !taskEnded(task, endedBefore)) return false;
+      const world = (await this.db.prepare('SELECT state FROM world_instances WHERE worldId=? ORDER BY generation DESC LIMIT 1')
+        .get(worldId)) as { state: string } | undefined;
+      const checkpoint = await this.db.prepare('SELECT 1 FROM world_checkpoints WHERE worldId=? LIMIT 1').get(worldId);
+      return nothingToRestore(world?.state, !!checkpoint);
+    };
+    if (hold.kind === 'lease') {
+      const lease = (await this.db.prepare("SELECT revisionId, taskId, worldId FROM resource_leases WHERE id=? AND state<>'released'")
+        .get(hold.id)) as { revisionId: string | null; taskId: string; worldId: string } | undefined;
+      return !!lease && String(lease.revisionId ?? '') === hold.revisionId && await finished(lease.taskId, lease.worldId);
+    }
+    if ((await this.kvGet(hold.id)) !== hold.value) return false;
+    const [, first = '', , child = ''] = hold.id.split(':');
+    return hold.kind === 'baseline' ? finished(first) : (await finished(first)) && finished(child);
   }
 
   /** Older versions of data in managed storage whose replacement was saved
@@ -8608,40 +9224,12 @@ export class Store {
       LEFT JOIN storage_locations l ON l.id=r.storageLocationId
       WHERE a.currentRevisionId IS NOT NULL ORDER BY r.attachmentId, r.createdAt`).all()) as Array<Parameters<typeof resourceRevisionRow>[0]
         & { currentId: string; locationKind: string | null }>);
-    const byId = new Map<string, ResourceRevision>();
-    const byAttachment = new Map<string, Array<{ revision: ResourceRevision; current: string; managed: boolean }>>();
-    for (const row of rows) {
-      const revision = resourceRevisionRow(row);
-      byId.set(revision.id, revision);
-      const list = byAttachment.get(revision.attachmentId) ?? [];
-      list.push({ revision, current: String(row.currentId), managed: !revision.storageLocationId || row.locationKind === 'managed' });
-      byAttachment.set(revision.attachmentId, list);
-    }
     const kept = (await this.referencedResourceRevisionIds());
     for (const entry of (await this.kvEntries('resource-delivered:'))) kept.add(entry.value);
-    // A capture's copy starts from the published version its parents lead to.
-    for (const id of kept) {
-      const seen = new Set<string>();
-      for (let revision = byId.get(id); revision?.metadata?.checkpoint && revision.parentRevisionId && !seen.has(revision.id);
-        revision = byId.get(revision.parentRevisionId)) {
-        seen.add(revision.id);
-        kept.add(revision.parentRevisionId);
-      }
-    }
-    const expired: ResourceRevision[] = [];
-    for (const list of byAttachment.values()) {
-      const current = byId.get(list[0]!.current);
-      if (!current) continue;
-      // Each version's replacement: the next later version that is not a park capture or a delivery.
-      let replacement: ResourceRevision | undefined;
-      for (let i = list.length - 1; i >= 0; i--) {
-        const { revision, managed } = list[i]!;
-        if (revision.createdAt < current.createdAt && replacement && replacement.createdAt < replacedBefore
-          && managed && !revision.metadata?.checkpoint && revision.id !== current.id && !kept.has(revision.id)) expired.push(revision);
-        if (!revision.metadata?.checkpoint && !revision.metadata?.deliveredTo && revision.createdAt <= current.createdAt) replacement = revision;
-      }
-    }
-    return expired.sort((a, b) => a.createdAt - b.createdAt).slice(0, limit);
+    return expiredVersions(rows.map((row) => {
+      const revision = resourceRevisionRow(row);
+      return { revision, current: String(row.currentId), managed: !revision.storageLocationId || row.locationKind === 'managed' };
+    }), kept, replacedBefore).slice(0, limit);
   }
 
   /** Delete a revision row only if nothing references it now. The caller then
@@ -8768,6 +9356,13 @@ export class Store {
     if (await this.kvGet(`checkpoint-gc:${id}`)) return undefined;
     const r = (await this.db.prepare('SELECT manifest FROM world_checkpoints WHERE id=?').get(id)) as any;
     return r ? JSON.parse(r.manifest) : undefined;
+  }
+
+  /** The checkpoints kept of a world, oldest first. */
+  async worldCheckpoints(worldId: string): Promise<WorldCheckpoint[]> {
+    return ((await this.db.prepare(`SELECT manifest FROM world_checkpoints WHERE worldId=?
+      AND NOT EXISTS (SELECT 1 FROM kv WHERE k = 'checkpoint-gc:' || world_checkpoints.id)
+      ORDER BY createdAt, id`).all(worldId)) as Array<{ manifest: string }>).map((row) => JSON.parse(row.manifest) as WorldCheckpoint);
   }
 
   async latestWorldCheckpoint(worldId: string): Promise<WorldCheckpoint | undefined> {
@@ -10539,6 +11134,18 @@ export class Store {
   
     });
   }
+  /** A task's spend requests as they are, oldest first: read-only (unlike
+   *  listPaymentSpendRequests, it expires nothing), for its to-do list. */
+  async taskSpendRequests(taskId: string): Promise<Array<{ id: string; amount: number; currency: string; merchant?: string; why?: string;
+    status: string; resolvedBy?: string; createdAt: number; updatedAt: number }>> {
+    const rows = (await this.db.prepare(`SELECT id, amount, currency, merchant, why, status, resolvedBy, createdAt, updatedAt
+      FROM payment_spend_requests WHERE taskId=? ORDER BY createdAt`).all(taskId)) as any[];
+    return rows.map((row) => ({ id: String(row.id), amount: Number(row.amount), currency: String(row.currency),
+      ...(row.merchant ? { merchant: String(row.merchant) } : {}), ...(row.why ? { why: String(row.why) } : {}),
+      status: String(row.status),
+      ...(row.resolvedBy ? { resolvedBy: String(row.resolvedBy) } : {}), createdAt: Number(row.createdAt), updatedAt: Number(row.updatedAt) }));
+  }
+
   /** `amount` is patchable because a request starts life as a *reservation* — an
    * upper bound the agent asked for — and the rail later reports what it really
    * moved. Everything that counts against a cap or an allowance sums this column,
@@ -10793,6 +11400,12 @@ export class Store {
 
   async getProjectEvent(id: string): Promise<ProjectEvent | undefined> {
     const row = await this.db.prepare('SELECT * FROM project_events WHERE id=?').get(id);
+    return row ? projectEventFromRow(row) : undefined;
+  }
+
+  /** The event a source recorded under `key` in a project. */
+  async projectEventByKey(projectId: string, source: string, key: string): Promise<ProjectEvent | undefined> {
+    const row = await this.db.prepare('SELECT * FROM project_events WHERE projectId=? AND source=? AND eventKey=?').get(projectId, source, key);
     return row ? projectEventFromRow(row) : undefined;
   }
 
@@ -11106,6 +11719,7 @@ export class Store {
       .all(PURGED_DELEGATION)) as Array<{ id: string; json: string }>;
     let extended = 0;
     for (const row of rows) {
+      if (purgedDelegation(row.json)) continue;
       let record: Record<string, unknown>;
       try { record = JSON.parse(row.json); } catch { continue; }
       (await this.db.prepare('UPDATE human_delegations SET json=?, expiresAt=? WHERE id=? AND revokedAt IS NULL')
@@ -11116,10 +11730,12 @@ export class Store {
     });
   }
 
+  /** A delegation that holds by the store's lights: kept and not revoked. It
+   * does not expire (tokens.ts DELEGATION_NO_EXPIRY); its person's live
+   * authority is TokenAuthority's to check. */
   async getHumanDelegation(id: string): Promise<Record<string, unknown> | undefined> {
-    const r = (await this.db.prepare('SELECT json FROM human_delegations WHERE id=? AND revokedAt IS NULL AND expiresAt>?')
-      .get(id, Date.now())) as any;
-    return r ? JSON.parse(r.json) : undefined;
+    const r = (await this.db.prepare('SELECT json FROM human_delegations WHERE id=? AND revokedAt IS NULL').get(id)) as { json: string } | undefined;
+    return r && !purgedDelegation(r.json) ? JSON.parse(r.json) : undefined;
   }
 
   /** A delegation's row whatever its state (revoked, expired): why it lapsed. */
@@ -11128,7 +11744,7 @@ export class Store {
   async humanDelegationRow(id: string): Promise<{ record?: Record<string, unknown>; expiresAt: number; revokedAt?: number } | undefined> {
     const r = (await this.db.prepare('SELECT json, expiresAt, revokedAt FROM human_delegations WHERE id=?').get(id)) as any;
     if (!r) return undefined;
-    const record = r.json === PURGED_DELEGATION ? undefined : JSON.parse(r.json) as Record<string, unknown>;
+    const record = purgedDelegation(r.json) ? undefined : JSON.parse(r.json) as Record<string, unknown>;
     return { ...(record ? { record } : {}), expiresAt: Number(r.expiresAt), ...(r.revokedAt == null ? {} : { revokedAt: Number(r.revokedAt) }) };
   }
 
@@ -11176,6 +11792,93 @@ export class Store {
     return (await this.revokeHumanDelegations({ taskId }));
   
     });
+  }
+
+  /**
+   * A person no longer acts somewhere (removed from an organization or a
+   * project, deprovisioned by its identity provider): every delegation of
+   * theirs whose task is there is revoked at once. The live check
+   * (TokenAuthority `personActs`) would refuse them at the next mint anyway;
+   * revoking makes it durable, so their access coming back later does not
+   * restart tasks they had stopped acting for. Elsewhere theirs stand.
+   */
+  async revokePersonDelegations(userId: string, where: PersonDelegationScope): Promise<number> {
+    return this.db.transaction(async () => {
+    const update = this.db.prepare('UPDATE human_delegations SET revokedAt=? WHERE id=? AND revokedAt IS NULL');
+    const gone = new Map<string, Record<string, unknown>>();
+    for (const { id, record } of (await this.personDelegationRows(userId, where)))
+      if (Number((await update.run(Date.now(), id)).changes)) gone.set(id, record);
+    (await this.handDerivedDelegationsUp(gone));
+    return gone.size;
+    });
+  }
+
+  /** The live delegations `userId` issued (each task acting for them, its
+   * agents', its runs' and sub-tasks') whose task is `where`: an organization,
+   * a project, or `everywhere` ("Sign out everywhere"). */
+  async livePersonDelegations(userId: string, where: PersonDelegationScope): Promise<Array<{ id: string; taskId?: string }>> {
+    return (await this.personDelegationRows(userId, where))
+      .map(({ id, record }) => ({ id, ...(typeof record.taskId === 'string' ? { taskId: record.taskId } : {}) }));
+  }
+
+  private async personDelegationRows(userId: string, where: PersonDelegationScope): Promise<Array<{ id: string; record: Record<string, unknown> }>> {
+    const out: Array<{ id: string; record: Record<string, unknown> }> = [];
+    for (const row of (await this.db.prepare(`SELECT id, json FROM human_delegations WHERE revokedAt IS NULL
+      AND json_extract(json, '$.humanUserId')=?`).all(userId)) as Array<{ id: string; json: string }>) {
+      try {
+        const record = JSON.parse(row.json) as Record<string, unknown>;
+        if (where === 'everywhere') { out.push({ id: String(row.id), record }); continue; }
+        const task = typeof record.taskId === 'string'
+          ? (await this.db.prepare('SELECT projectId FROM tasks WHERE id=?').get(record.taskId)) as { projectId: string } | undefined : undefined;
+        const projectId = task?.projectId ?? (typeof record.projectId === 'string' ? record.projectId : undefined);
+        const organizationId = projectId ? (await this.getProject(projectId))?.organizationId : record.organizationId;
+        const there = (where.projectId && projectId === where.projectId)
+          || (where.organizationId && (organizationId === where.organizationId || record.organizationId === where.organizationId));
+        if (there) out.push({ id: String(row.id), record });
+      } catch { /* malformed historical state is unusable, but must not block revocation */ }
+    }
+    return out;
+  }
+
+  /**
+   * Every API token that acts as `userId` stops working ("Sign out
+   * everywhere"): the tokens their sessions, CLI logins and apps were given
+   * (principal `user:<id>`), and the ones minted for tasks acting for them
+   * (`humanSubject`). With `organizationId` (an organization's administrator)
+   * only those scoped to that organization: a token of theirs that reaches
+   * elsewhere, a session's included, is not the organization's to end.
+   * Returns how many were live.
+   */
+  async revokeUserScopedTokens(userId: string, organizationId?: string): Promise<number> {
+    return this.db.transaction(async () => {
+      const now = Date.now();
+      const own = 'UPDATE scoped_tokens SET revokedAt=? WHERE principal=? AND revokedAt IS NULL';
+      let revoked = Number((await (organizationId
+        ? this.db.prepare(`${own} AND organizationId=?`).run(now, `user:${userId}`, organizationId)
+        : this.db.prepare(own).run(now, `user:${userId}`))).changes);
+      const acting = `UPDATE scoped_tokens SET revokedAt=? WHERE revokedAt IS NULL
+        AND (json_extract(json, '$.humanSubject.userId')=? OR json_extract(json, '$.actor.userId')=?)`;
+      revoked += Number((await (organizationId
+        ? this.db.prepare(`${acting} AND organizationId=?`).run(now, userId, userId, organizationId)
+        : this.db.prepare(acting).run(now, userId, userId))).changes);
+      return revoked;
+    });
+  }
+
+  /** A person's push devices are forgotten (web, phone, desktop): a device
+   * signed out everywhere receives no more of their notifications. */
+  async deletePushSubscriptionsOf(userId: string): Promise<number> {
+    return Number((await this.db.prepare('DELETE FROM push_subscriptions WHERE userId=?').run(userId)).changes);
+  }
+
+  /** The tasks that hold a human delegation and may act again: open ones,
+   *  series and tasks waiting for a trigger (`KarmaxApi.repairLapsedDelegations`). */
+  async tasksWithDelegations(): Promise<TaskRecord[]> {
+    const rows = (await this.db.prepare(`SELECT id FROM tasks WHERE params LIKE ?
+      AND COALESCE(json_extract(lastView, '$.status'), '') NOT IN ('done', 'cancelled', 'failed')`).all('%"delegationId"%')) as Array<{ id: string }>;
+    const out: TaskRecord[] = [];
+    for (const row of rows) { const task = await this.getTask(String(row.id)); if (task) out.push(task); }
+    return out;
   }
 
   async revokeHumanDelegations(scope: { taskId?: string; projectId?: string; organizationId?: string; humanUserId?: string }): Promise<number> {
@@ -11295,7 +11998,7 @@ export class Store {
     });
   }
 
-  async purgeHumanDelegations(now = Date.now()): Promise<number> {
+  async purgeHumanDelegations(): Promise<number> {
     return this.db.transaction(async () => {
 
     // Before this sweep forgets them: a live delegation whose source was
@@ -11304,7 +12007,7 @@ export class Store {
     const rows = (await this.db.prepare('SELECT id, json, revokedAt FROM human_delegations').all()) as any[];
     const records = new Map<string, { record: Record<string, unknown>; revoked: boolean }>();
     for (const row of rows) {
-      if (row.json === PURGED_DELEGATION) continue; // purged: as good as gone
+      if (purgedDelegation(row.json)) continue; // purged: as good as gone
       try { records.set(String(row.id), { record: JSON.parse(row.json), revoked: row.revokedAt != null }); } catch { /* unusable */ }
     }
     const lapsed = new Map<string, Record<string, unknown>>();
@@ -11314,13 +12017,23 @@ export class Store {
       if (!revoked && parent && !records.has(parent)) lapsed.set(parent, {});
     }
     (await this.handDerivedDelegationsUp(lapsed));
-    // A lapsed delegation keeps only how it lapsed (its expiry, its revocation),
-    // nothing of the person or what they allowed, so that a task holding it can
-    // still say "expired on …" (theirs to renew) rather than "withdrawn" (a
-    // fault to look into). That too is forgotten after a year.
-    (await this.db.prepare('DELETE FROM human_delegations WHERE json=? AND COALESCE(revokedAt, expiresAt)<=?').run(PURGED_DELEGATION, now - PURGED_DELEGATION_KEPT_MS));
-    return Number((await this.db.prepare('UPDATE human_delegations SET json=? WHERE (expiresAt<=? OR revokedAt IS NOT NULL) AND json<>?')
-      .run(PURGED_DELEGATION, now, PURGED_DELEGATION)).changes);
+    // A revoked delegation keeps only that it was revoked, and for which task,
+    // nothing of the person or what they allowed: while its task exists, a
+    // revocation must never read as a lapse to restore. Delegations do not
+    // expire, so nothing else is purged; tombstones of the old expiry stay
+    // (they are restored from their task's grant either way).
+    (await this.db.prepare(`DELETE FROM human_delegations WHERE revokedAt IS NOT NULL AND json<>?
+      AND json_extract(json, '$.humanUserId') IS NULL AND json_extract(json, '$.taskId') IS NOT NULL
+      AND json_extract(json, '$.taskId') NOT IN (SELECT id FROM tasks)`).run(PURGED_DELEGATION));
+    let purged = 0;
+    for (const row of (await this.db.prepare(`SELECT id, json FROM human_delegations WHERE revokedAt IS NOT NULL
+      AND json_extract(json, '$.humanUserId') IS NOT NULL`).all()) as Array<{ id: string; json: string }>) {
+      let taskId: unknown;
+      try { taskId = (JSON.parse(row.json) as { taskId?: unknown }).taskId; } catch { taskId = undefined; }
+      purged += Number((await this.db.prepare('UPDATE human_delegations SET json=? WHERE id=? AND revokedAt IS NOT NULL')
+        .run(typeof taskId === 'string' ? JSON.stringify({ taskId }) : PURGED_DELEGATION, row.id)).changes);
+    }
+    return purged;
   
     });
   }
@@ -11368,7 +12081,7 @@ export class Store {
   async retentionSweep(now = Date.now()): Promise<{ scopedTokens: number; humanDelegations: number; githubDeliveries: number;
     githubPrObservations: number; subscriptionRequests: number; viewSnapshots: number; publicationFences: number; turnSessions: number;
     permissionRequests: number; events: number; auditEntries: number; projectEvents: number }> {
-    return this.db.transaction(async () => {
+    const swept = await this.db.transaction(async () => {
 
     // Keep immutable snapshots through a retry window. A late activity retry can
     // still refer to an older revision while the workflow is live; settled tasks
@@ -11437,7 +12150,7 @@ export class Store {
 
     return {
       scopedTokens: (await this.purgeScopedTokens(now)),
-      humanDelegations: (await this.purgeHumanDelegations(now)),
+      humanDelegations: (await this.purgeHumanDelegations()),
       githubDeliveries: (await this.purgeGithubDeliveries(Store.GITHUB_DELIVERY_RETENTION_MS, now)),
       githubPrObservations: Number((await this.db.prepare(`DELETE FROM github_pr_observations WHERE digest IN
         (SELECT digest FROM github_pr_observations WHERE createdAt<? ORDER BY createdAt LIMIT 10000)`)
@@ -11445,8 +12158,21 @@ export class Store {
       subscriptionRequests: Number((await this.db.prepare(`DELETE FROM subscription_billing_requests
         WHERE createdAt<? AND responseJson IS NOT NULL`).run(now - 30 * 24 * 60 * 60 * 1000)).changes),
       viewSnapshots, publicationFences, turnSessions, permissionRequests,
-      events: Number((await this.db.prepare(`DELETE FROM events WHERE seq IN
-        (SELECT e.seq FROM events e WHERE e.ts<?
+      auditEntries: Number((await this.db.prepare(`DELETE FROM audit_log WHERE seq IN
+        (SELECT seq FROM audit_log WHERE ts<? ORDER BY ts, seq LIMIT 10000)`)
+        .run(now - 365 * 86400_000)).changes),
+      projectEvents: (await this.pruneProjectEvents(now - PROJECT_EVENT_RETENTION_MS)),
+    };
+  
+    });
+    // One transaction per task, so no task's row stays locked for the whole sweep.
+    return { ...swept, events: await this.pruneEvents(now - 90 * 86400_000) };
+  }
+
+  /** Delete up to 10,000 events from before `cutoff`, oldest first, keeping
+   *  each task's step summaries exact. */
+  private async pruneEvents(cutoff: number): Promise<number> {
+    const aged = (await this.db.prepare(`SELECT e.seq, e.taskId, e.type FROM events e WHERE e.ts<?
           -- An ignored ask is still pending, so only a decision lets it (and
           -- the Ignore that keeps it silent) age out.
           AND (e.type NOT IN (${APPROVAL_ASKS}, ${APPROVAL_DISMISSALS})
@@ -11458,15 +12184,22 @@ export class Store {
           AND NOT (e.type IN ('push.head', 'pr.opened', 'pr.updated') AND NOT EXISTS (SELECT 1 FROM events n
             WHERE n.taskId=e.taskId AND n.seq>e.seq AND n.type IN ('push.head', 'pr.opened', 'pr.updated')
               AND json_extract(n.payload, '$.repo')=json_extract(e.payload, '$.repo')))
-          ORDER BY e.ts, e.seq LIMIT 10000)`)
-        .run(now - 90 * 86400_000)).changes),
-      auditEntries: Number((await this.db.prepare(`DELETE FROM audit_log WHERE seq IN
-        (SELECT seq FROM audit_log WHERE ts<? ORDER BY ts, seq LIMIT 10000)`)
-        .run(now - 365 * 86400_000)).changes),
-      projectEvents: (await this.pruneProjectEvents(now - PROJECT_EVENT_RETENTION_MS)),
-    };
-  
-    });
+          ORDER BY e.ts, e.seq LIMIT 10000`).all(cutoff)) as { seq: number; taskId: string; type: string }[];
+    const tasks = new Map<string, { seq: number; turn?: string }[]>();
+    const steps = aged.filter((event) => event.type === 'agent.activity').map((event) => Number(event.seq));
+    const turnOfEvent = new Map<number, string>();
+    for (let i = 0; i < steps.length; i += 500) {
+      const some = steps.slice(i, i + 500);
+      for (const row of (await this.db.prepare(`${eventTurns(this.db.dialect)} WHERE seq IN (${some.map(() => '?').join(', ')})`).all(...some)) as
+        { seq: number; turn: string }[]) turnOfEvent.set(Number(row.seq), row.turn);
+    }
+    for (const event of aged) {
+      const seq = Number(event.seq), turn = turnOfEvent.get(seq);
+      tasks.set(event.taskId, [...(tasks.get(event.taskId) ?? []), { seq, ...(turn === undefined ? {} : { turn }) }]);
+    }
+    let deleted = 0;
+    for (const [taskId, events] of tasks) deleted += await this.deleteEventsOfTask(taskId, events);
+    return deleted;
   }
 
   /** Undo a delivery claim so a GitHub redelivery is processed instead of being
@@ -11646,6 +12379,8 @@ export async function openStore(sqliteFile: string, databaseUrl?: string,
   try {
     const migration = (await importSqliteDatabase(sqliteFile, store.db, 'store', {
       sentinelTable: 'tasks',
+      // Counted from the events as they are copied.
+      skipTables: AGENT_STEP_TABLE_NAMES,
       transformRows: (table, rows) => table === 'organizations'
         ? disambiguateLegacyOrganizationNames(rows as LegacyOrganizationNameRow[])
         : rows,
@@ -11721,7 +12456,7 @@ function resourceAttachmentRow(row: any): ResourceAttachment {
     createdAt: Number(row.createdAt), updatedAt: Number(row.updatedAt) };
 }
 
-function resourceRevisionRow(row: any): ResourceRevision {
+export function resourceRevisionRow(row: any): ResourceRevision {
   return { id: row.id, attachmentId: row.attachmentId, parentRevisionId: row.parentRevisionId ?? undefined,
     engine: row.engine, storageLocationId: row.storageLocationId ?? undefined,
     sealedRef: row.sealedRef, rootDigest: row.rootDigest, bytes: Number(row.bytes),
@@ -11795,6 +12530,13 @@ function redactWorldHandle(value: string): Record<string, unknown> {
   } catch { return { redacted: true }; }
 }
 
+/** A run that "Sign out everywhere" stopped together with its series
+ * (`_authorization.revokedBy.series`), blocked on it: its series stands for it. */
+function stoppedWithItsSeries(task: TaskRecord): boolean {
+  return !!(task.params?._authorization as { revokedBy?: { series?: string } } | undefined)?.revokedBy?.series
+    && isDelegationWithdrawal(task.lastView?.error);
+}
+
 function jsonOrNull(value: unknown): string | null {
   return value === undefined ? null : JSON.stringify(value);
 }
@@ -11840,7 +12582,7 @@ const RESERVED_ROUTE_SLUGS = new Set([
 /** Top-level public pages (web/app.js boot: renderDocsPage, renderPricing,
  *  renderLegal*). Only an organization owns the first URL segment, so only an
  *  organization can be shadowed by them; a project at /<org>/docs is fine. */
-const RESERVED_ORGANIZATION_SLUGS = new Set(['docs', 'pricing', 'legal', 'compare', 'about', 'changelog']);
+const RESERVED_ORGANIZATION_SLUGS = new Set(['docs', 'pricing', 'legal', 'compare', 'about', 'changelog', 'download']);
 
 /** Throw a user-facing error if `name` (or an explicit `slug`) resolves to a
  *  reserved routing word. Applied at the single creation choke points for
@@ -12036,9 +12778,29 @@ type PushSubscriptionRow = Record<string, unknown>;
 function rowToPushSubscription(r: PushSubscriptionRow): PushSubscriptionRecord {
   const base = { id: String(r.id), userId: String(r.userId), ...(r.label ? { label: String(r.label) } : {}),
     createdAt: Number(r.createdAt), ...(r.lastPushedAt == null ? {} : { lastPushedAt: Number(r.lastPushedAt) }) };
-  return r.kind === 'fcm'
-    ? { ...base, kind: 'fcm', token: String(r.endpoint), platform: r.platform === 'ios' ? 'ios' : 'android' }
-    : { ...base, kind: 'web', endpoint: String(r.endpoint), keys: { p256dh: String(r.p256dh), auth: String(r.auth) } };
+  if (r.kind === 'fcm') return { ...base, kind: 'fcm', token: String(r.endpoint), platform: r.platform === 'ios' ? 'ios' : 'android' };
+  if (r.kind === 'desktop') return { ...base, kind: 'desktop', key: String(r.endpoint).replace(/^desktop:/, '') };
+  return { ...base, kind: 'web', endpoint: String(r.endpoint), keys: { p256dh: String(r.p256dh), auth: String(r.auth) } };
+}
+
+/** A task_bookmarks row as SQLite or PostgreSQL returns it. */
+type BookmarkDbRow = Record<keyof BookmarkRow, string | number | null>;
+function rowToBookmark(row: BookmarkDbRow): BookmarkRow {
+  const messageRole = row.messageRole === 'agent' || row.messageRole === 'system' ? row.messageRole : 'user';
+  return { taskId: String(row.taskId), role: String(row.role), messageId: String(row.messageId), messageRole,
+    ...(row.author ? { author: String(row.author) } : {}), authorLabel: String(row.authorLabel ?? ''), messageTs: Number(row.messageTs ?? 0),
+    text: String(row.text ?? ''), createdBy: String(row.createdBy), createdAt: Number(row.createdAt) };
+}
+
+/** A task_todos row as SQLite or PostgreSQL returns it. */
+type TodoDbRow = Record<keyof TodoRow, string | number | null>;
+function rowToTodo(row: TodoDbRow & { text?: unknown }): TodoRow {
+  return { id: String(row.id), title: String(row.text), ...(row.body ? { body: String(row.body) } : {}),
+    ...(row.position != null ? { position: Number(row.position) } : {}), owner: row.owner === 'you' ? 'you' : 'agent', done: !!Number(row.done),
+    ...(row.doneBy ? { doneBy: String(row.doneBy) } : {}), ...(row.doneAt != null ? { doneAt: Number(row.doneAt) } : {}),
+    createdBy: String(row.createdBy), createdAt: Number(row.createdAt), updatedAt: Number(row.updatedAt),
+    ...(row.deletedAt != null ? { deletedAt: Number(row.deletedAt) } : {}),
+    ...(row.notice ? { notice: String(row.notice) as TodoChange } : {}), ...(row.noticeBy ? { noticeBy: String(row.noticeBy) } : {}) };
 }
 
 function rowToInbox(r: any): InboxItem {

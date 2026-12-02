@@ -47,6 +47,7 @@ global.api = (p, opts = {}) => {
 };
 const releaseGet = () => pendingGets.shift()();
 
+global.LIST_READ_TIMEOUT_MS = 20_000;
 eval(extractFn('pendingCancellationView'));
 eval(extractFn('pendingCancellationTask'));
 eval(extractFn('loadTasks'));

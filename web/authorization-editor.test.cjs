@@ -91,8 +91,11 @@ ok(!/api\('\/api\/authorization-requests', \{ method: 'POST'/.test(source)
   'authorization requests name their project in the URL');
 ok(source.includes("target: { kind: 'task'") && !source.includes("target: { kind: 'avatar'"),
   'approval is routed to the task it is for (an Avatar is a task)');
-ok(source.includes('Awaiting a routed approver') && source.includes('request.recipients.includes(signedInUserId)'),
-  'only a routed human sees controls for deciding an authorization request');
+// Who may decide is whoever could grant it all, routed or not (task #1093): the
+// gateway says so per reader (mayApprove/mayDeny), and else whom it waits on.
+ok(!source.includes('Awaiting a routed approver') && (source.match(/request\.mayApprove \?\?/g) || []).length >= 2
+  && source.includes('waitingOnHtml(request)'),
+  'an authorization request shows Allow to whoever may decide it, and whom it waits on to anyone else');
 
 // Stacked, and styled from inside .authz-editor: the generic `.form-row input`
 // rules are more specific than a bare `.authz-scope-input`, so without the

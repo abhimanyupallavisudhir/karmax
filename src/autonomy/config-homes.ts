@@ -564,6 +564,8 @@ export function scrubbedEnv(opts: { provider: Provider; configHome?: string; ext
   delete env.KIMI_MODEL_API_KEY;
   delete env.KIMI_MODEL_NAME;
   delete env.KIMI_MODEL_BASE_URL;
+  delete env.KIMI_WEB_SEARCH_API_KEY;
+  delete env.KIMI_WEB_SEARCH_BASE_URL;
   for (const provider of MODEL_PROVIDERS) delete env[apiKeyEnv(provider)];
   // Nor the control plane's own secrets: the agent runs untrusted code, and the
   // vault key, auth secret, database URL, provider and billing keys all live in

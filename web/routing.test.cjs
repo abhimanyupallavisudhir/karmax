@@ -71,6 +71,7 @@ eval(extractFn('currentOrg'));
 eval(extractFn('syncOrganizationSwitcher'));
 eval(extractFn('orgBase'));
 eval(extractFn('fileRouteTarget'));
+eval(extractFn('attemptFromQuery'));
 eval(extractFn('parseRoute'));
 eval(extractFn('wikiViewFromQuery'));
 eval(extractFn('wikiRoute'));
@@ -84,6 +85,8 @@ eval(extractFn('organizationLandingRoute'));
 eval(extractFn('installationRoute'));
 eval(extractFn('profileRoute'));
 eval(extractFn('taskRecord'));
+eval(extractFn('taskAddress'));
+eval(extractFn('taskUrlAttempt'));
 eval(extractFn('taskUrl'));
 global.location = { pathname: '/' };
 
@@ -110,7 +113,7 @@ eq(ordinaryProjectForOrganization('org_globex'), undefined, 'with nothing else, 
 S.projects = [S.projects.find((project) => project.id === 'P1'), { id: 'P2', name: 'Mobile App', organizationId: 'org_globex' },
   S.projects.find((project) => project.id === 'P3')];
 eq(taskUrl('T9'), '/acme/website-redesign/tasks/42', 'task permalink nests under /<org>/<project>/tasks/:num');
-eq(taskUrl('A2', { id: 'A2', projectId: 'P1', num: 42, otherAttempt: true }), '/acme/website-redesign/tasks/A2',
+eq(taskUrl('A2', { id: 'A2', projectId: 'P1', num: 42, otherAttempt: true, attemptNumber: 2 }), '/acme/website-redesign/tasks/42?attempt=2',
   'a search row standing in through another attempt opens that attempt, not the principal behind #42');
 eq(globalRoute('insights'), '/acme/insights', 'insights route is org-prefixed');
 eq(globalRoute('organization'), '/acme/settings', 'internal tab "organization" → URL segment "settings"');

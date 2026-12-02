@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 /**
  * Change notices: "something the console shows was written through the API".
  *
@@ -16,11 +17,11 @@
  * of that scope. A notice carries no content, so hearing one too many costs a
  * read; missing one is the stale page this exists to prevent.
  *
- * Notices are not durable and not ordered with events: a socket that was not
- * connected re-reads everything when it connects, as it does for events. They
- * are published in this process; a deployment with several gateways would
- * carry them between gateways (the console also re-reads when a page comes
- * back into view).
+ * Notices are not durable and not ordered with events. Each is numbered, and
+ * this process keeps the last ones, so a socket that reconnects hears what it
+ * missed, as it does of events (`ChangeNotices.since`); one that reconnects to
+ * another process, or after more than are kept, reads again what it shows. A
+ * deployment with several gateways would carry them between gateways.
  */
 export interface ChangeNotice {
   /** The capability's resource (`task`, `project`, `inbox`, …). */
@@ -43,6 +44,8 @@ const PERSONAL = /^\/api\/(?:inbox|user)(?:\/|$)/;
  * Review asks for its files' signed URLs with a POST; were that a change, two
  * tabs on one task would re-read each other's renders. */
 const READ_ONLY_CAPABILITIES = new Set(['task:review:execute']);
+/** POSTs that only read: an app checking its offline pins (many at once, so a body). */
+const READ_ONLY_PATHS = new Set(['/api/offline-files/check']);
 
 const CLIENT_ID = /^[A-Za-z0-9_-]{8,64}$/;
 export const clientId = (value: unknown): string | undefined =>
@@ -71,7 +74,7 @@ export function changeNoticeFor(request: {
   /** The `x-tavya-client` header, as received. */
   client?: unknown;
 }): ChangeNotice | undefined {
-  if (['GET', 'HEAD', 'OPTIONS'].includes(request.method) || request.status >= 400) return undefined;
+  if (['GET', 'HEAD', 'OPTIONS'].includes(request.method) || request.status >= 400 || READ_ONLY_PATHS.has(request.path)) return undefined;
   const capability = request.capability && request.capability !== 'none' ? request.capability : undefined;
   if (capability && (capability.endsWith(':read') || READ_ONLY_CAPABILITIES.has(capability))) return undefined;
   const area = capability?.split(':')[0] ?? request.path.split('/')[2] ?? '';
@@ -91,13 +94,72 @@ export function changeNoticeFor(request: {
     ...(client ? { client } : {}) };
 }
 
+/**
+ * A project's files changed (wiki features/live-updates, features/offline-files):
+ * the apps' offline copies re-check their pins on `{type: 'changed', area:
+ * 'files', projectId}`. These routes write what project Files shows — a Files
+ * change, a resource version, a wiki page. (Uploads only stage bytes; the
+ * change that commits them is the write.)
+ */
+const FILES_ROUTES = [
+  /^\/api\/projects\/[^/]+\/files\/changes$/,
+  /^\/api\/projects\/[^/]+\/resources(?:\/[^/]+(?:\/(?:import|revisions))?)?$/,
+  /^\/api\/tasks\/[^/]+\/resources\/[^/]+\/promote$/,
+  /^\/api\/projects\/[^/]+\/wiki\/page$/,
+];
+export function filesChangedByRequest(request: { method: string; path: string; status: number }): boolean {
+  return !['GET', 'HEAD', 'OPTIONS'].includes(request.method) && request.status < 400 && FILES_ROUTES.some((route) => route.test(request.path));
+}
+
+/** Durable events after which a project's files may differ: a branch moved
+ * (a merge landed, a branch was pushed) or a task finished (its code or data
+ * landed). The gateway turns them into the same notice for the task's project. */
+export function filesChangedByEvent(event: { type: string; payload?: unknown }): boolean {
+  const payload = (event.payload ?? {}) as Record<string, unknown>;
+  switch (event.type) {
+    case 'merge.result': return payload.merged === true;
+    case 'github.pr.merged': case 'push.head': case 'push.branch': return true;
+    case 'view.updated': return payload.status === 'done';
+    default: return false;
+  }
+}
+
+/** A notice as published: numbered, so a page that lost its socket asks for what came after the last it heard. */
+export type NumberedNotice = ChangeNotice & { seq: number };
+
+/**
+ * The notices published in this process, the last `capacity` of them kept so a
+ * page that lost its socket hears what it missed when it reconnects (wiki
+ * features/live-updates § Catching up). `epoch` names this process's sequence:
+ * a cursor from another process (a restart, a deploy) cannot be resumed, nor one
+ * older than what is kept — the page then reads again what it shows.
+ */
 export class ChangeNotices {
-  private listeners = new Set<(notice: ChangeNotice) => unknown>();
-  on(listener: (notice: ChangeNotice) => unknown): () => void {
+  readonly epoch = randomUUID().slice(0, 8);
+  private seq = 0;
+  private recent: NumberedNotice[] = [];
+  private listeners = new Set<(notice: NumberedNotice) => unknown>();
+  constructor(private capacity = 10_000) {}
+  on(listener: (notice: NumberedNotice) => unknown): () => void {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
   }
-  publish(notice: ChangeNotice): void {
+  /** The last notice's number. */
+  head(): number { return this.seq; }
+  /** The notices after `cursor` (`<epoch>:<seq>`), oldest first; undefined when it cannot be resumed here. */
+  since(cursor: string): NumberedNotice[] | undefined {
+    const [epoch, value] = cursor.split(':');
+    const after = Number(value);
+    if (epoch !== this.epoch || !Number.isSafeInteger(after) || after < 0 || after > this.seq) return undefined;
+    if (after === this.seq) return [];
+    const first = this.recent[0]?.seq ?? this.seq + 1;
+    if (after < first - 1) return undefined;
+    return this.recent.slice(after - first + 1);
+  }
+  publish(change: ChangeNotice): void {
+    const notice = { ...change, seq: ++this.seq };
+    this.recent.push(notice);
+    if (this.recent.length > this.capacity * 1.25) this.recent = this.recent.slice(-this.capacity);
     for (const listener of this.listeners) {
       try {
         const result = listener(notice);

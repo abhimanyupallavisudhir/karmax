@@ -364,9 +364,22 @@ describe('Asking a repository\'s GitHub admins for access', () => {
     const request = (await ask())!;
     github.collaborators.set(OWNER, 'push');
     await expect(requests.resolve({ organizationId, requestId: request.id, userId: 'owner', action: 'approve' }))
-      .rejects.toThrow(`Only an admin of ${OWNER}/${REPO} on GitHub can give access to it`);
+      .rejects.toThrow(`Only an admin of ${OWNER}/${REPO} on GitHub can decide this.`);
     expect(github.collaborators.has('dharmaarthamaxxer-damx')).toBe(false);
     expect((await requests.requests(organizationId, { taskId }))[0]).toMatchObject({ status: 'pending' });
+  });
+
+  it('lets an admin who was not asked decide, and tells anyone else who can (task #1093)', async () => {
+    const request = (await ask())!;
+    expect(request.recipients).toEqual(['owner']);
+    // Not an admin: refused, naming the admins as GitHub lists them now.
+    await expect(requests.resolve({ organizationId, requestId: request.id, userId: 'maintainer', action: 'deny' }))
+      .rejects.toThrow(`Only an admin of ${OWNER}/${REPO} on GitHub can decide this: ${OWNER}.`);
+    // Made an admin on GitHub after it was asked: they decide, though it never reached them.
+    github.collaborators.set('tavya-maintainer', 'admin');
+    await expect(requests.resolve({ organizationId, requestId: request.id, userId: 'maintainer', action: 'approve' }))
+      .resolves.toMatchObject({ status: 'granted', resolution: { by: 'maintainer' } });
+    expect(github.collaborators.get('dharmaarthamaxxer-damx')).toBe('push');
   });
 
   it('records a denial without touching GitHub or the task', async () => {

@@ -257,7 +257,9 @@ describe('software-dev pipeline: follow-ups, confirmation modes and recovery (re
     expect((await git(repo, ['show', 'main:c.txt'])).stdout).toContain('custom');
   });
 
-  it('agent Responder answers an ordinary input pause and returns control to Do', async () => {
+  it('agent Responder answers an explicit ask and returns control to Do', async () => {
+    // Before #1119 a turn ending in prose reached the Responder; now the agent asks
+    // with pause (needs_input, no minutes), which waits until it is answered.
     const repo = await h.makeRepo('responder-agent');
     const taskId = newId('task');
     const handle = await h.client.workflow.start('softwareDev@1.24.0', {
@@ -265,7 +267,7 @@ describe('software-dev pipeline: follow-ups, confirmation modes and recovery (re
       workflowId: taskId,
       args: [
         {
-          ...input({ taskId, repo, title: 'AgentResponder', prompt: 'Start the work.\n@write response.txt :: resumed\n@incomplete' }),
+          ...input({ taskId, repo, title: 'AgentResponder', prompt: 'Start the work.\n@write response.txt :: resumed\n@pause :: input -- Which file comes next?' }),
           responder: { kind: 'agent', provider: 'mock', prompt: 'Answer the working agent now.' },
           confirm: { layers: [] },
         },
@@ -600,6 +602,27 @@ describe('software-dev pipeline: follow-ups, confirmation modes and recovery (re
     await handle.result();
   }, 60_000);
 
+  // tavya-error f09e12b58cece40d again (2026-11-30): an HTML "Access Denied" page saved
+  // as a .pdf, attached by OpenCode's read tool as a PDF, and Google refused every
+  // request of that session ("Request contains an invalid argument").
+  it('restarts Do on a fresh session, told why, when the provider refuses what the session holds', async () => {
+    const repo = await h.makeRepo('app-content-refused');
+    const taskId = newId('task');
+    const handle = await h.client.workflow.start('softwareDev', {
+      taskQueue: TASK_QUEUE, workflowId: taskId,
+      args: [input({ taskId, repo, title: 'Refused', prompt: 'Start.\n@incomplete', resolveAgentEnabled: false })],
+    });
+    await expect.poll(async () => (await view(handle)).stage, { timeout: 15_000 }).toBe('review');
+    await handle.signal('followUp', { id: 'f1', role: 'user', text: '@overflow refused\n@review carried on', ts: 0 });
+    await expect.poll(async () => (await view(handle)).messages.some((m: any) => m.role === 'agent' && m.text?.includes('fresh session, told why')),
+      { timeout: 30_000 }).toBe(true);
+    await expect.poll(async () => (await view(handle)).stage, { timeout: 15_000 }).toBe('review');
+    expect((await view(handle)).error).toBeUndefined();
+    expect((await h.store.eventsSince(taskId, 0)).some((e) => e.type === 'resolve.auto')).toBe(false);
+    await handle.signal('cancel');
+    await handle.result();
+  }, 60_000);
+
   it('asks a person when even a fresh session is larger than the model\'s context', async () => {
     const repo = await h.makeRepo('app-context-overflow-fresh');
     const taskId = newId('task');
@@ -612,7 +635,7 @@ describe('software-dev pipeline: follow-ups, confirmation modes and recovery (re
     await expect.poll(async () => (await view(handle)).stage, { timeout: 30_000 }).toBe('escalated');
     const v = await view(handle);
     expect(v.status).toBe('blocked');
-    expect(v.error).toMatch(/prompt is too long.*too large for the model even in a fresh session/);
+    expect(v.error).toMatch(/prompt is too long.*refuses this conversation even in a fresh session/);
     expect((await h.store.eventsSince(taskId, 0)).some((e) => e.type === 'resolve.auto')).toBe(false);
     await handle.signal('cancel');
     await handle.result();
@@ -647,6 +670,33 @@ describe('software-dev pipeline: follow-ups, confirmation modes and recovery (re
     await handle.signal('confirm');
     expect((await handle.result()).stage).toBe('done');
   });
+
+  // #1079 (2026-11-28): another agent's launcher SIGTERMed a working Do agent
+  // ("Claude Code process exited with code 143"), and the task stopped for a
+  // person who could only press Retry. With Resolve off, an agent error asks a
+  // person at once (above); an outside stop must not: it resumes the session.
+  it('resumes a turn whose agent was stopped by SIGTERM from outside, asking nobody', async () => {
+    const repo = await h.makeRepo('app-agent-sigterm');
+    const taskId = newId('task');
+    const handle = await h.client.workflow.start('softwareDev', {
+      taskQueue: TASK_QUEUE,
+      workflowId: taskId,
+      args: [input({ taskId, repo, title: 'Stopped from outside', prompt: '@write ok.txt :: hi\n@sigtermonce',
+        resolveAgentEnabled: false })],
+    });
+    await expect.poll(async () => (await view(handle)).stage, { timeout: 45_000 }).toBe('review');
+    const v = await view(handle);
+    expect(v.error).toBeUndefined();
+    const events = await h.store.eventsSince(taskId, 0);
+    expect(events.some((e) => e.type === 'resolve.auto')).toBe(false);
+    expect(events.filter((e) => e.type === 'turn.resumed')).toEqual([
+      expect.objectContaining({ payload: expect.objectContaining({ role: 'do', attempt: 2 }) })]);
+    // Review waits for a person by design; Do never did.
+    expect(events.filter((e) => e.type === 'view.updated').map((e) => e.payload as any)
+      .some((p) => p.stage === 'escalated' || (p.stage === 'do' && p.waitingFor === 'human'))).toBe(false);
+    await handle.signal('confirm');
+    expect((await handle.result()).stage).toBe('done');
+  }, 90_000);
 
   it('escalates when the Resolve agent itself fails instead of failing the workflow', async () => {
     const repo = await h.makeRepo('app-resolver-fail');

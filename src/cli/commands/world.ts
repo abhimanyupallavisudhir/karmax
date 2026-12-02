@@ -28,6 +28,62 @@ export async function exec(api: Api, taskId: string, argv: string[], out: Output
   return code ?? 1;
 }
 
+interface DiagnosticLog { file: string; bytes: number; modifiedAt: number; truncated: boolean; lines: string[]; agent?: string; legacy?: boolean }
+interface AgentDiagnostics {
+  world: { id: string; kind: string }; readAt: number; bootId?: string; homesFound: number;
+  memoryGuard?: { running: boolean; log?: DiagnosticLog };
+  homes: Array<{ path: string; provider: string; counts: { processes: number; startupJournals: number; stderr: number };
+    processes: Array<{ file: string; agent?: string; legacy?: boolean; pid?: number; launchedAt?: number; sameBoot?: boolean; running: boolean }>;
+    startupJournals: Array<{ file: string; modifiedAt: number; truncated: boolean; omitted?: number;
+      entries: Array<{ phase: string; pid?: number; at?: number; exitCode?: number | null; code?: string; child?: number }> }>;
+    stderr: DiagnosticLog[] }>;
+}
+
+/** What the task's agents left in its running world (startup journals,
+ * process records, stderr and memory-guard tails), read-only: the first look
+ * before `tavya exec`, and all it needs is diagnostic:read. */
+export async function diagnose(api: Api, taskId: string, out: Output): Promise<void> {
+  const report = await api.get<AgentDiagnostics>(`/api/tasks/${encodeURIComponent(taskId)}/agent-diagnostics`);
+  out.result(report, diagnosticsText(report));
+}
+
+export function diagnosticsText(report: AgentDiagnostics): string {
+  const time = (ms?: number) => ms ? new Date(ms).toISOString().replace('T', ' ').replace(/\.\d+Z$/, 'Z') : '?';
+  const clock = (seconds?: number) => seconds ? new Date(seconds * 1000).toISOString().slice(11, 19) : '        ';
+  const tail = (log: DiagnosticLog, indent: string) => [
+    ...(log.truncated ? [`${indent}…`] : []), ...(log.lines.length ? log.lines.map((line) => `${indent}${line}`) : [`${indent}(empty)`])];
+  const lines = [`World ${report.world.kind} ${report.world.id} · boot ${report.bootId ?? 'unknown'} · read ${time(report.readAt)}`];
+  if (report.memoryGuard) {
+    lines.push('', `Memory guard: ${report.memoryGuard.running ? 'running' : 'not running'}`);
+    if (report.memoryGuard.log) lines.push(...tail(report.memoryGuard.log, '  '));
+  }
+  if (!report.homes.length) lines.push('', 'No agent homes in this world.');
+  for (const home of report.homes) {
+    lines.push('', `${home.provider}  ${home.path}`);
+    const more = (shown: number, total: number) => total > shown ? ` (newest ${shown} of ${total})` : '';
+    lines.push(`  Processes${more(home.processes.length, home.counts.processes)}`);
+    if (!home.processes.length) lines.push('    none recorded');
+    for (const record of home.processes)
+      lines.push(`    ${record.agent ?? (record.legacy ? 'shared record (older release)' : record.file)}  pid ${record.pid ?? '?'}  `
+        + `launched ${time(record.launchedAt)}  ${record.running ? 'running' : record.sameBoot === false ? 'stopped (earlier boot)' : 'stopped'}`);
+    lines.push(`  Startup journals${more(home.startupJournals.length, home.counts.startupJournals)}`);
+    for (const journal of home.startupJournals) {
+      lines.push(`    ${journal.file}  ${time(journal.modifiedAt)}${journal.truncated ? '  (tail)' : ''}`);
+      for (const entry of journal.entries)
+        lines.push(`      ${clock(entry.at)}  ${entry.phase}${entry.pid ? `  pid ${entry.pid}` : ''}${entry.child ? `  child ${entry.child}` : ''}`
+          + `${entry.exitCode !== undefined ? `  exit ${entry.exitCode}` : ''}${entry.code ? `  ${entry.code}` : ''}`);
+      if (journal.omitted) lines.push(`      (${journal.omitted} unrecognised ${journal.omitted === 1 ? 'line' : 'lines'} left out)`);
+    }
+    lines.push(`  stderr${more(home.stderr.length, home.counts.stderr)}`);
+    for (const log of home.stderr) {
+      lines.push(`    ${log.agent ?? (log.legacy ? 'shared log (older release)' : log.file)}  ${log.bytes} B  ${time(log.modifiedAt)}`);
+      lines.push(...tail(log, '      '));
+    }
+  }
+  if (report.homesFound > report.homes.length) lines.push('', `${report.homesFound - report.homes.length} older agent homes not shown.`);
+  return lines.join('\n');
+}
+
 interface ReviewAction { label?: string; server?: boolean; openUrls?: string[] }
 
 /** Open a port of the task's world: one a review action declared (the same

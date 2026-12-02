@@ -10,23 +10,50 @@ async function console_() {
   return ui;
 }
 
+describe('plans behind the operator’s switches', () => {
+  it('lists a plan only where its switch is on, and says a switched-off one is switched off, with nothing to add', async () => {
+    const ui = await console_();
+    const lists = () => ui.run<any>(`({ logins: subscriptionLogins().map(([id]) => id), keys: apiKeyProviders(), harnesses: offeredHarnesses() })`);
+    expect(await lists()).toEqual({ logins: ['claude', 'codex', 'github-copilot'],
+      keys: ['anthropic', 'openai', 'google', 'xai', 'moonshotai', 'openrouter', 'groq', 'mistral', 'deepseek'],
+      harnesses: ['claude', 'codex', 'opencode'] });
+    await ui.run(`S.organizations[0].features = ['antigravity-login', 'kimi-code-login', 'qwen-coding-plan', 'chatgpt-opencode-login', 'supergrok-login']`);
+    expect(await lists()).toEqual({ logins: ['claude', 'codex', 'github-copilot', 'xai', 'openai', 'kimi', 'antigravity'],
+      keys: ['anthropic', 'openai', 'google', 'xai', 'kimi', 'moonshotai', 'openrouter', 'groq', 'mistral', 'deepseek', 'alibaba-coding-plan', 'alibaba-coding-plan-cn'],
+      harnesses: ['claude', 'codex', 'opencode', 'kimi', 'antigravity'] });
+    // Readiness wording once on: the harness's own name.
+    const add = await ui.run<any[]>(`readinessGaps({ agents: [{ provider: 'antigravity', ready: false, need: { provider: 'antigravity' } },
+      { provider: 'kimi', ready: false, need: { provider: 'kimi' } }], compute: { ready: true } })`);
+    expect(add.map((gap) => [gap.label, gap.href])).toEqual([['Add an Antigravity account', '/org/settings?add=antigravity#account-add'],
+      ['Add a Kimi Code account', '/org/settings?add=kimi#account-add']]);
+    const off = await ui.run<any[]>(`readinessGaps({ agents: [{ provider: 'antigravity', ready: false, need: { provider: 'antigravity', off: 'installation' } }], compute: { ready: true } })`);
+    expect(off).toEqual([{ label: 'Antigravity is switched off', tip: expect.stringMatching(/isn't turned on on this installation/) }]);
+    expect((await ui.run<string>(`readinessNoticeHtml(readinessGaps({ agents: [{ provider: 'kimi', ready: false, need: { provider: 'kimi', off: 'installation' } }], compute: { ready: true } }))`)))
+      .not.toMatch(/<a /);
+    // A turn waiting on it says the same, by the plan's name.
+    expect(await ui.run(`presenceDetail({ waitingFor: { kind: 'account', detail: 'antigravity is switched off on this installation — choose another model, or stop this agent' } })`))
+      .toBe('Antigravity is switched off on this installation — choose another model, or stop this agent');
+  });
+});
+
 describe('what a person does about a task that cannot start', () => {
   it('names a missing agent account and computer as links to their settings', async () => {
     const ui = await console_();
     const gaps = await ui.run<any[]>(`readinessGaps({ agents: [{ provider: 'claude', ready: false }, { provider: 'claude', model: 'x', ready: false },
       { provider: 'codex', ready: true }], compute: { ready: false } })`);
     expect(gaps.map((gap) => [gap.label, gap.href])).toEqual([
-      ['Add a Claude account', '/org/settings#settings-agents'], ['Connect a computer', '/org/settings#settings-computers']]);
+      ['Add a Claude account', '/org/settings?add=claude#account-add'], ['Connect a computer', '/org/settings#settings-computers']]);
     // OpenCode runs on its model's vendor: an OpenRouter key, not an "OpenCode account"; one that is
     // only switched off says where to switch it on.
     await ui.run(`S.projects = [{ id: 'p', name: 'Web', slug: 'web', organizationId: 'o' }]`);
     const vendor = await ui.run<any[]>(`readinessGaps({ agents: [
       { provider: 'opencode', model: 'openrouter/google/gemini-4-argon', ready: false, need: { provider: 'openrouter', off: 'project' } },
       { provider: 'opencode', model: 'openai/gpt-6', ready: false, need: { provider: 'openai' } },
-      { provider: 'opencode', model: 'xai/grok-5', ready: false, need: { provider: 'xai', off: 'organization' } }], compute: { ready: true } }, 'p')`);
+      { provider: 'opencode', model: 'xai/grok-5', ready: false, need: { provider: 'xai', off: 'organization' } },
+      { provider: 'opencode', model: 'github-copilot/gpt-5.5', ready: false, need: { provider: 'github-copilot' } }], compute: { ready: true } }, 'p')`);
     expect(vendor.map((gap) => [gap.label, gap.href])).toEqual([
-      ['Turn on OpenRouter', '/org/web/settings#project-agents'], ['Add an OpenAI account', '/org/settings#settings-agents'],
-      ['Turn on xAI', '/org/settings#settings-agents']]);
+      ['Turn on OpenRouter', '/org/web/settings#project-agents'], ['Add an OpenAI account', '/org/settings?add=openai#account-add'],
+      ['Turn on xAI', '/org/settings#settings-agents'], ['Add a GitHub Copilot account', '/org/settings?add=github-copilot#account-add']]);
     // tavya's computers out of credits: more credits on the plan, or one's own account; the reason is one hover away.
     const credit = await ui.run<any[]>(`readinessGaps({ agents: [], compute: { ready: false, need: 'credit', outOfCredit: 'Out of credits: spent.' } })`);
     expect(credit.map((gap) => [gap.label, gap.href, gap.tip])).toEqual([
@@ -296,6 +323,16 @@ describe('what a person does about a task that cannot start', () => {
       document.getElementById('main').innerHTML = agentAccountsCard(); applyAddAccountHint()`);
     expect(await ui.run(`[document.getElementById('login-provider').value, document.activeElement.id, location.search, location.hash]`))
       .toEqual(['claude', 'login-name', '', '#account-add']);
+    // A subscription OpenCode signs in to is one more choice in the same list;
+    // SuperGrok only where its Early-access flag is on.
+    await ui.run(`history.replaceState(null, '', '/org/settings?add=github-copilot#account-add');
+      document.getElementById('main').innerHTML = agentAccountsCard(); applyAddAccountHint()`);
+    expect(await ui.run(`[...document.querySelectorAll('#login-provider option')].map((o) => o.textContent)`))
+      .toEqual(['Claude Code', 'Codex', 'GitHub Copilot']);
+    expect(await ui.run(`document.getElementById('login-provider').value`)).toBe('github-copilot');
+    await ui.run(`S.organizations[0].features = ['supergrok-login']; document.getElementById('main').innerHTML = agentAccountsCard()`);
+    expect(await ui.run(`[...document.querySelectorAll('#login-provider option')].map((o) => o.value)`))
+      .toEqual(['claude', 'codex', 'github-copilot', 'xai']);
     await ui.run(`history.replaceState(null, '', '/org/settings?add=openrouter#account-add');
       document.getElementById('main').innerHTML = agentAccountsCard(); applyAddAccountHint()`);
     expect(await ui.run(`[document.getElementById('acct-provider').value, document.activeElement.id]`)).toEqual(['openrouter', 'acct-name']);

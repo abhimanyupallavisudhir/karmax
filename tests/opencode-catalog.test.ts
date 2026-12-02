@@ -1,5 +1,8 @@
-import { describe, expect, it } from 'vitest';
-import { openCodeKeyModels } from '../src/agent/models.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import { openCodeKeyModels, openCodeLoginModels } from '../src/agent/models.js';
 
 const catalog = {
   openrouter: { models: {
@@ -56,5 +59,28 @@ describe('OpenCode models for an organization\'s API keys (task #515)', () => {
     const fetch = (async () => { throw new Error('offline'); }) as typeof globalThis.fetch;
     // A fresh process-wide cache is not guaranteed here: a later "now" expires it.
     expect(await openCodeKeyModels(['xai'], { fetch, now: Date.UTC(2027, 0, 1) })).toEqual([]);
+  });
+});
+
+describe('OpenCode models for a subscription signed in through OpenCode', () => {
+  it('lists a Copilot login\'s own models as `opencode models` reports them, else its vendor\'s catalog', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-opencode-models-'));
+    try {
+      // A stand-in `opencode models` that sees the login's credential.
+      const stub = path.join(dir, 'opencode');
+      fs.writeFileSync(stub, '#!/bin/sh\nif [ -f "$XDG_DATA_HOME/opencode/auth.json" ]; then printf "github-copilot/gpt-5.5\\ngithub-copilot/claude-sonnet-5\\nopencode/free-model\\n"; fi\n', { mode: 0o755 });
+      vi.stubEnv('KARMAX_OPENCODE_CMD', stub);
+      const copilot = path.join(dir, 'opencode-work');
+      fs.mkdirSync(path.join(copilot, 'data', 'opencode'), { recursive: true });
+      fs.writeFileSync(path.join(copilot, 'data', 'opencode', 'auth.json'), '{}');
+      const fetch = (async () => new Response(JSON.stringify({ xai: { models: { 'grok-4.7': { id: 'grok-4.7', name: 'Grok 4.7', tool_call: true } } } }))) as typeof globalThis.fetch;
+      const models = await openCodeLoginModels([
+        { provider: 'opencode', kind: 'login', configHome: copilot, modelProvider: 'github-copilot' },
+        // `opencode models` lists nothing of xAI for this one: models.dev's list.
+        { provider: 'opencode', kind: 'login', configHome: path.join(dir, 'empty'), modelProvider: 'xai' },
+        { provider: 'xai', kind: 'key' },
+      ], { fetch });
+      expect(models.map((model) => model.id)).toEqual(['github-copilot/gpt-5.5', 'github-copilot/claude-sonnet-5', 'xai/grok-4.7']);
+    } finally { vi.unstubAllEnvs(); fs.rmSync(dir, { recursive: true, force: true }); }
   });
 });

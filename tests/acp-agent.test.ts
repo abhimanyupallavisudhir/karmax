@@ -23,8 +23,11 @@ record({ env: {
   KIMI_MODEL_API_KEY: process.env.KIMI_MODEL_API_KEY,
   KIMI_MODEL_NAME: process.env.KIMI_MODEL_NAME,
   KIMI_MODEL_BASE_URL: process.env.KIMI_MODEL_BASE_URL,
+  KIMI_WEB_SEARCH_BASE_URL: process.env.KIMI_WEB_SEARCH_BASE_URL,
+  KIMI_WEB_SEARCH_API_KEY: process.env.KIMI_WEB_SEARCH_API_KEY,
   OPENCODE_CONFIG_CONTENT: process.env.OPENCODE_CONFIG_CONTENT,
   OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX: process.env.OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX,
+  OPENCODE_ENABLE_EXA: process.env.OPENCODE_ENABLE_EXA,
   XDG_DATA_HOME: process.env.XDG_DATA_HOME,
   XAI_API_KEY: process.env.XAI_API_KEY,
   GROK_HOME: process.env.GROK_HOME,
@@ -68,8 +71,17 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   record(msg);
   if (msg.method === 'initialize' && process.env.OPENCODE_CONFIG_CONTENT) {
     const config = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT);
+    record({ plugins: config.plugin || [], enableExa: process.env.OPENCODE_ENABLE_EXA });
+    // What OpenCode's Npm.install reads before it installs @opencode-ai/plugin
+    // into its config directory (and a turn with plugins waits for it).
+    const configDir = process.env.OPENCODE_CONFIG_DIR || '';
+    const lockFile = configDir + '/package-lock.json';
+    const lock = configDir && fs.existsSync(lockFile) ? JSON.parse(fs.readFileSync(lockFile, 'utf8')) : {};
+    record({ configDir, pluginInstalled: !!configDir && fs.existsSync(configDir + '/node_modules')
+      && !!(((lock.packages || {})[''] || {}).dependencies || {})['@opencode-ai/plugin'] });
     for (const url of config.plugin || []) {
       const plugin = await (await import(url)).default();
+      if (!plugin['shell.env']) continue;
       const output = { env: {} };
       await plugin['shell.env']({}, output);
       record({ nativeShellEnv: output.env });
@@ -98,8 +110,13 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   else if (msg.method === 'authenticate') send({ jsonrpc: '2.0', id: msg.id, result: {} });
   else if (msg.method === 'session/resume' || msg.method === 'session/load')
     send({ jsonrpc: '2.0', id: msg.id, result: {} });
-  else if (msg.method === 'session/fork')
+  else if (msg.method === 'session/fork') {
+    // OpenCode 1.18.35 replays the copied conversation before it answers.
+    const replay = (update) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'session-forked', update } });
+    replay({ sessionUpdate: 'tool_call', toolCallId: 'old-tool', title: 'An old step', kind: 'read', status: 'completed' });
+    replay({ sessionUpdate: 'agent_message_chunk', messageId: 'old-message', content: { type: 'text', text: 'Said before the fork.' } });
     send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'session-forked' } });
+  }
   else if (msg.method === 'session/set_config_option')
     send({ jsonrpc: '2.0', id: msg.id, result: { configOptions: [] } });
   else if (msg.method === 'session/cancel') {
@@ -171,8 +188,13 @@ describe('generic ACP agent adapter', () => {
     modelProvider?: string;
     pullFollowUps?: (from: number) => Promise<any[]>;
     systemPrompt?: string;
+    homeLock?: unknown;
   } = {}) {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-acp-'));
+    if (opts.homeLock) {
+      fs.mkdirSync(path.join(dir, 'home', 'config', 'opencode'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'home', 'config', 'opencode', 'package-lock.json'), JSON.stringify(opts.homeLock));
+    }
     const stub = path.join(dir, 'agent.cjs');
     const requests = path.join(dir, 'requests.jsonl');
     fs.writeFileSync(stub, opts.hugeOutput ? STUB.replace('outputByteLimit: 1024', 'outputByteLimit: 1e12').replace('process.stdout.write("terminal-ok:"', 'process.stdout.write("x".repeat(2 * 1024 * 1024) + "terminal-ok:"') : STUB);
@@ -362,6 +384,13 @@ describe('generic ACP agent adapter', () => {
     expect(forked.turn.session).toBe('session-forked');
   });
 
+  it("takes nothing a fork replays from its source for this turn's work", async () => {
+    const { turn, activities } = await run({ session: 'session-old', fork: true });
+    expect(turn.output).not.toContain('Said before the fork.');
+    expect(JSON.stringify(activities)).not.toMatch(/old-tool|old-message/);
+    expect(turn.output).toBe((await run({ session: 'session-old' })).turn.output);
+  });
+
   it('binds an unprefixed custom model to the provider selected by Credentials', async () => {
     const { records } = await run({ model: 'custom-design-model', modelProvider: 'google' });
     expect(JSON.parse(records[0].env.OPENCODE_CONFIG_CONTENT)).toMatchObject({
@@ -386,12 +415,40 @@ describe('generic ACP agent adapter', () => {
     expect(JSON.stringify(JSON.parse(subscription.records[0].env.OPENCODE_CONFIG_CONTENT).provider ?? {})).not.toContain('zdr');
   });
 
+  it('turns on OpenCode\'s web search and loads tavya\'s attachment check (admin_docs #8)', async () => {
+    const { records } = await run({ model: 'openrouter/google/gemini-4-neon', modelProvider: 'openrouter' });
+    // Without it OpenCode offers `websearch` only on its own Zen provider, and
+    // the agent could only guess URLs for webfetch.
+    expect(records[0].env.OPENCODE_ENABLE_EXA).toBe('1');
+    const plugins: string[] = records.find((r) => r.plugins).plugins;
+    expect(plugins.some((url) => url.endsWith('/src/agent/opencode-attachments.mjs'))).toBe(true);
+  });
+
+  it('starts OpenCode with nothing to install first, though it loads plugins (CI #3411)', async () => {
+    // OpenCode npm-installs @opencode-ai/plugin into its config directory and a
+    // turn with any plugin waits for that before it answers: on a fresh home,
+    // every turn, and one that never starts without a fast registry.
+    const { records } = await run({ model: 'openrouter/google/gemini-4-neon', modelProvider: 'openrouter' });
+    expect(records.find((r) => 'pluginInstalled' in r)).toEqual({ configDir: path.join(dir!, 'home', 'config', 'opencode'), pluginInstalled: true });
+    // A lock of the home's own keeps what it lists, so OpenCode still installs
+    // a plugin package a person added there.
+    const again = await run({ model: 'openrouter/google/gemini-4-neon', modelProvider: 'openrouter',
+      homeLock: { lockfileVersion: 3, packages: { '': { dependencies: { 'opencode-wakatime': '^1.0.0' } } } } });
+    expect(again.records.find((r) => 'pluginInstalled' in r).pluginInstalled).toBe(true);
+    const lock = JSON.parse(fs.readFileSync(path.join(dir!, 'home', 'config', 'opencode', 'package-lock.json'), 'utf8'));
+    expect(lock.packages[''].dependencies).toEqual({ 'opencode-wakatime': '^1.0.0', '@opencode-ai/plugin': '*' });
+  });
+
   it('uses Kimi Code’s documented ephemeral model channel for vault API keys', async () => {
     const { records } = await run({ provider: 'kimi' });
     expect(records[0].env).toMatchObject({
       KIMI_MODEL_API_KEY: 'secret-kimi-key',
       KIMI_MODEL_NAME: 'k3',
       KIMI_MODEL_BASE_URL: 'https://api.kimi.com/coding/v1',
+      // Kimi Code offers WebSearch only when a search service is configured:
+      // `kimi login` writes one; a key turn is given the same one by env.
+      KIMI_WEB_SEARCH_BASE_URL: 'https://api.kimi.com/coding/v1/search',
+      KIMI_WEB_SEARCH_API_KEY: 'secret-kimi-key',
     });
     expect(records.some((r) => r.method === 'authenticate')).toBe(false);
   });
@@ -413,7 +470,8 @@ describe('ACP adapters and remote worlds', () => {
    * `spawn` with a cwd that exists only inside the sandbox failed with a
    * swallowed ENOENT and the turn hung on the ACP `initialize` handshake.
    */
-  it.each(['kimi', 'grok'] as const)('refuses to run %s in a remote world with an actionable message instead of hanging', async (provider) => {
+  // Kimi Code and Antigravity now run in cloud worlds (tests/remote-plan-harnesses.test.ts).
+  it.each(['grok'] as const)('refuses to run %s in a remote world with an actionable message instead of hanging', async (provider) => {
     const remoteWorld = {
       handle: { id: 'w', root: '/home/user/karmax', branch: 'task', base: 'main',
         version: 2, sealedProviderRef: 'sealed:e2b:abc' },
@@ -427,5 +485,32 @@ describe('ACP adapters and remote worlds', () => {
       role: 'do',
     } as any, { emit() {}, emitActivity() {}, onSession() {} } as any))
       .rejects.toThrow(/cannot run in a remote \(cloud sandbox\) world/);
+  });
+});
+
+// Antigravity caps the tool declarations it sends a model and drops the largest
+// past the cap, so tavya chooses what it gets (acp-harnesses.ts).
+describe('tools offered to a harness with a tool budget', () => {
+  it('gives Antigravity every turn-local control and the essential platform tools, within its share', async () => {
+    const { harnessTools, toolBytes, ANTIGRAVITY_TOOL_BYTES } = await import('../src/agent/acp-harnesses.js');
+    const { PLATFORM_TOOL_SCHEMAS, SDK_CONTROL_TOOL_NAMES } = await import('../src/agent/tools.js');
+    const offered = harnessTools('antigravity', PLATFORM_TOOL_SCHEMAS, SDK_CONTROL_TOOL_NAMES);
+    const names = offered.map((tool) => tool.name);
+    expect(names).toEqual(expect.arrayContaining([...SDK_CONTROL_TOOL_NAMES, 'platform_request', 'notify', 'escalate_to_human', 'update_todo']));
+    expect(offered.reduce((sum, tool) => sum + toolBytes(tool), 0)).toBeLessThanOrEqual(ANTIGRAVITY_TOOL_BYTES);
+    expect(offered.length).toBeLessThan(PLATFORM_TOOL_SCHEMAS.length);
+    // In the catalog's own order, and every other harness gets them all.
+    expect(names).toEqual(PLATFORM_TOOL_SCHEMAS.map((tool) => tool.name).filter((name) => names.includes(name)));
+    for (const provider of ['opencode', 'kimi', 'claude', 'codex'] as const)
+      expect(harnessTools(provider, PLATFORM_TOOL_SCHEMAS, SDK_CONTROL_TOOL_NAMES)).toBe(PLATFORM_TOOL_SCHEMAS);
+  });
+
+  it('lists only the chosen tools from the local platform MCP server', async () => {
+    const { PLATFORM_MCP_TOOLS_ENV, platformMcpTools } = await import('../src/mcp/tool-filter.js');
+    expect(platformMcpTools({})).toBeUndefined();
+    expect([...platformMcpTools({ [PLATFORM_MCP_TOOLS_ENV]: 'notify,platform_request' })!]).toEqual(['notify', 'platform_request']);
+    const { createPlatformMcpServer } = await import('../src/platform/mcp.js');
+    const server: any = createPlatformMcpServer({} as any, { tools: new Set(['notify', 'platform_request']) });
+    expect(Object.keys(server._registeredTools).sort()).toEqual(['notify', 'platform_request']);
   });
 });

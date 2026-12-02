@@ -7,7 +7,8 @@ import type { AgentMcpServer } from '../../contrib/manifests.js';
 import { isRemoteAgentWorld, ensureRemoteNode, ensureRemoteBrowser } from '../../agent/remote-process.js';
 import { mcpServerMap } from '../../autonomy/config-homes.js';
 import { AgentToolsUnavailable } from '../../agent/limits.js';
-import { BUILTIN_MCPS, McpConnections, validateMcpSelection } from './store.js';
+import { BUILTIN_MCPS, McpConnections, validateMcpSelection, type McpConnection } from './store.js';
+import type { AskResult } from './elicit-call.js';
 import { connectionHeaders } from './oauth.js';
 const quote = (s: string) => "'" + s.replace(/'/g, "'\"'\"'") + "'";
 let bundle: Promise<string> | undefined;
@@ -22,7 +23,9 @@ export async function prepareConnections(service: McpConnections | undefined, wo
   onSecrets?: (values: string[]) => void,
   /** A browser that cannot be made ready fails the turn as `AgentToolsUnavailable`
    *  (retried as infrastructure), unless `toolsOptional`: then it is left out and named. */
-  tools: { toolsOptional?: boolean; onUnavailable?: (name: string) => void } = {}): Promise<AgentMcpServer[]> {
+  tools: { toolsOptional?: boolean; onUnavailable?: (name: string) => void;
+    /** A connection's server asks the person something (wiki features/mcp-elicitation): without this, servers are not told tavya can ask. */
+    elicit?: (input: { connection: McpConnection; requestId: string; tool?: string; args?: unknown; params: unknown; signal: AbortSignal }) => Promise<AskResult> } = {}): Promise<AgentMcpServer[]> {
   validateMcpSelection(ids);
   const remote = isRemoteAgentWorld(world);
   if (process.env.KARMAX_DEPLOYMENT === 'hosted' && !remote) throw new Error('Hosted MCP connections require a remote execution environment');
@@ -56,7 +59,9 @@ export async function prepareConnections(service: McpConnections | undefined, wo
   if (mkdir.code !== 0) throw new Error('Could not prepare MCP connection directory');
   let timer: ReturnType<typeof setInterval> | undefined;
   let refreshing: Promise<void> | undefined;
+  let watching = false;
   onCleanup(async () => {
+    watching = false;
     clearInterval(timer); await refreshing;
     const result = await world.exec('rm', ['-rf', '--', absolute]);
     if (result.code !== 0) throw new Error('Could not remove temporary MCP credentials');
@@ -65,6 +70,16 @@ export async function prepareConnections(service: McpConnections | undefined, wo
   const permissions = await world.exec('chmod', ['700', absolute]);
   if (permissions.code !== 0) throw new Error('Could not protect MCP directory');
   await world.writeFile(`${relative}/runner.mjs`, await runnerBundle());
+  // Servers' questions: the runner writes them here; only the host's signature answers them.
+  const asking = tools.elicit && (() => {
+    const keys = crypto.generateKeyPairSync('ed25519');
+    return { dir: path.posix.join(absolute, 'elicit'), relative: `${relative}/elicit`, key: keys.publicKey.export({ type: 'spki', format: 'pem' }).toString(), sign: keys.privateKey };
+  })();
+  if (asking) {
+    const made = await world.exec('mkdir', ['-m', '700', '-p', asking.dir]);
+    if (made.code !== 0) throw new Error('Could not prepare MCP connection directory');
+  }
+  const elicitationOf = (c: McpConnection) => asking ? { elicitation: { dir: asking.dir, key: asking.key, connectionId: c.id } } : {};
   for (const c of selected) {
     const secrets = await connectionHeaders(service, c, taskId);
     onSecrets?.(headerSecrets(secrets));
@@ -76,7 +91,7 @@ export async function prepareConnections(service: McpConnections | undefined, wo
       if (uv.code !== 0) throw new Error('Could not prepare Python MCP tools. The task environment needs Python 3 with venv support.');
       transport = { ...transport, command: path.posix.join(uvHome, 'bin/uvx') };
     }
-    await world.writeFile(config, JSON.stringify({ transport, secrets, leaseExpiresAt: Date.now() + 120_000 }));
+    await world.writeFile(config, JSON.stringify({ transport, secrets, leaseExpiresAt: Date.now() + 120_000, ...elicitationOf(c) }));
     const protectedFile = await world.exec('chmod', ['600', path.posix.join(root, config)]);
     if (protectedFile.code !== 0) throw new Error('Could not protect MCP credentials');
     projections.push({ connection: c, file: config, transport });
@@ -98,7 +113,7 @@ export async function prepareConnections(service: McpConnections | undefined, wo
           if (current.enabled && current.revision === c.revision) {
             const secrets = await connectionHeaders(service, current, taskId);
             onSecrets?.(headerSecrets(secrets));
-            value = { transport, secrets, leaseExpiresAt: Date.now() + 120_000 };
+            value = { transport, secrets, leaseExpiresAt: Date.now() + 120_000, ...elicitationOf(c) };
           }
         } catch { /* removed/revoked credentials close the connection */ }
         const temporary = file + '.next';
@@ -112,8 +127,56 @@ export async function prepareConnections(service: McpConnections | undefined, wo
     timer = setInterval(() => { if (!refreshing) refreshing = refresh().catch(() => {}).finally(() => { refreshing = undefined; }); }, 30_000);
     timer.unref();
   }
+  if (asking && projections.length) {
+    watching = true;
+    void watchElicitations(world, asking, () => watching, async (request, signal) => {
+      const connection = projections.find((p) => p.connection.id === request.connectionId)?.connection;
+      // A question names one of this turn's connections, or nobody is asked.
+      if (!connection) return { answer: { action: 'decline' } };
+      return tools.elicit!({ connection, requestId: request.id, tool: typeof request.tool === 'string' ? request.tool : undefined, args: request.args, params: request.params, signal });
+    });
+  }
   return out;
 }
+
+/**
+ * The host side of the runners' questions: a long poll in the world for
+ * request files (one exec per ~20 s while idle), each answered — by the person,
+ * through `answer` — with a file the runner checks against the turn's key.
+ */
+async function watchElicitations(world: World, asking: { dir: string; relative: string; sign: crypto.KeyObject }, live: () => boolean,
+  answer: (request: { id: string; connectionId: string; tool?: unknown; args?: unknown; params: unknown }, signal: AbortSignal) => Promise<AskResult>) {
+  // Up to 20 s: print every waiting request, and every call that ended while its question waits
+  // (`<id>.cancel`), one JSON line each, and stop; or stop with nothing.
+  const script = `cd ${quote(asking.dir)} 2>/dev/null || exit 3; for i in $(seq 1 80); do found=0; for f in *.req.json; do `
+    + `[ -e "$f" ] || continue; mv -- "$f" "$f.taken" || continue; head -c 300000 -- "$f.taken"; printf '\\n'; rm -f -- "$f.taken"; found=1; done; `
+    + `for f in *.cancel; do [ -e "$f" ] || continue; rm -f -- "$f"; printf '{"cancel":"%s"}\\n' "\${f%.cancel}"; found=1; done; `
+    + `[ $found = 1 ] && exit 0; sleep 0.25; done`;
+  const pending = new Map<string, AbortController>();
+  let failures = 0;
+  while (live()) {
+    const result = await world.exec('bash', ['-c', script], { timeoutMs: 60_000 }).catch(() => ({ code: 1, stdout: '', stderr: '' }));
+    if (!live() || result.code === 3) return;
+    if (result.code !== 0) { if (++failures > 20) return; await new Promise((resolve) => setTimeout(resolve, 1000)); continue; }
+    failures = 0;
+    for (const line of result.stdout.split('\n').filter((l) => l.trim())) {
+      let request: { id: string; connectionId: string; tool?: unknown; args?: unknown; params: unknown; cancel?: unknown };
+      try { request = JSON.parse(line); } catch { continue; }
+      if (typeof request?.cancel === 'string') { pending.get(request.cancel)?.abort(); continue; }
+      if (typeof request?.id !== 'string' || !/^[a-f0-9]{24}$/.test(request.id)) continue;
+      const stop = new AbortController();
+      pending.set(request.id, stop);
+      void answer(request, stop.signal).catch(() => ({ answer: { action: 'cancel' as const } })).then(async (outcome) => {
+        pending.delete(request.id);
+        const payload = JSON.stringify({ id: request.id, outcome });
+        const signature = crypto.sign(null, Buffer.from(payload), asking.sign).toString('base64');
+        await world.writeFile(`${asking.relative}/${request.id}.res.json`, JSON.stringify({ payload, signature })).catch(() => {});
+      });
+    }
+  }
+}
+/** What a harness allows one MCP tool call: past the gateway's and the runner's own bounds. */
+export const MCP_TOOL_TIMEOUT_SEC = 420;
 /** A header value and the credential inside it (`Bearer <token>`). */
 const headerSecrets = (headers: Record<string, string>) =>
   Object.values(headers).flatMap((value) => [value, String(value).replace(/^(?:Bearer|Basic|token)\s+/i, '')]);
@@ -129,7 +192,9 @@ export function codexMcpFlags(servers: AgentMcpServer[] = [], explicit = false):
   for (const s of servers) {
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(s.name)) throw new Error('Invalid MCP server name');
     const key = `mcp_servers.${s.name}`;
-    flags.push('-c', `${key}.command=${JSON.stringify(s.command)}`, '-c', `${key}.args=${JSON.stringify(s.args ?? [])}`, '-c', `${key}.enabled=true`);
+    flags.push('-c', `${key}.command=${JSON.stringify(s.command)}`, '-c', `${key}.args=${JSON.stringify(s.args ?? [])}`, '-c', `${key}.enabled=true`,
+      // Codex gives up on a tool call after 60 s by default; a call may wait minutes for a person's answer (wiki features/mcp-elicitation).
+      '-c', `${key}.tool_timeout_sec=${MCP_TOOL_TIMEOUT_SEC}`);
     if ((s as any).forwardEnv?.length) flags.push('-c', `${key}.env_vars=${JSON.stringify((s as any).forwardEnv)}`);
     for (const [k, v] of Object.entries(s.env ?? {})) {
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) throw new Error('Invalid MCP environment name');

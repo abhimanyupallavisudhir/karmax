@@ -321,6 +321,8 @@ Changed files:
 {{changedFiles}}
 {{agentInstructions}}
 
+A turn that ends without opening a PR or asking anything also comes to you, as its report (often with no changes): judge whether it did what was asked. A report that still asks something nobody has answered is never acceptable: send it back with action:"revise" when the agent can settle it itself, or, when only a person can answer, call no decision and say what they must answer, so it goes to them.
+
 Say briefly what you found, then call confirm_decision exactly once:
 - action:"confirm" — acceptable as it stands; it proceeds.
 - action:"revise" — it needs changes; your message (or \`text\`) goes to the agent, who continues in this conversation.
@@ -456,7 +458,7 @@ export const MANIFESTS: WorkflowManifest[] = [
         // The stage and merge-queue place already head the task page.
         title: 'Changed files',
         widgets: [
-          { type: 'list', bind: 'reviewInfo.changedFiles', empty: 'Nothing to land.' },
+          { type: 'list', bind: 'reviewInfo.changedFiles', total: 'reviewInfo.changedFileCount', empty: 'Nothing to land.' },
         ],
       },
       { slot: 'review-area', tier: 4, component: 'review-iframe', title: 'Review' },
@@ -704,7 +706,7 @@ export const PROJECT_EVENTS: EventSchemaDecl[] = [
   { type: 'github.push', description: 'Commits were pushed.', fields: { ref: 'refs/heads/<branch>', after: 'new head', 'pusher.name': 'string' } },
   { type: 'github.release.published', description: 'A release was published.', fields: { 'release.tag_name': 'string', 'release.name': 'string' } },
   { type: 'github.deployment_status.created', description: 'A deployment changed state.', fields: { 'deployment_status.state': 'success | failure | error | …', 'deployment.environment': 'string' } },
-  { type: 'github.workflow.failed', description: 'A default-branch workflow failed, or GitHub created no deployment run.', fields: { repository: 'owner/name on GitHub', workflow: 'workflow name', runId: 'GitHub Actions run id', attempt: 'run attempt', conclusion: 'failure | timed_out | startup_failure | missing | …', headSha: 'exact failed revision', branch: 'default branch', url: 'run URL', source: 'workflow_run | check_run | deployment_monitor', originatingTaskId: 'task id when GitHub supplied one', evidence: 'what the deployment monitor checked' } },
+  { type: 'github.workflow.failed', description: 'A default-branch workflow failed, or GitHub created no deployment run.', fields: { repository: 'owner/name on GitHub', workflow: 'workflow name', runId: 'GitHub Actions run id', attempt: 'run attempt', conclusion: 'failure | timed_out | startup_failure | missing | …', headSha: 'exact failed revision', branch: 'default branch', url: 'run URL', source: 'workflow_run | check_run | deployment_monitor | landing (pull requests wait on a failure they share)', originatingTaskId: 'task id when GitHub supplied one', evidence: 'what the deployment monitor checked, or what the waiting pull requests share' } },
 ];
 
 /** The full event catalog: every workflow's declared events + the platform events,

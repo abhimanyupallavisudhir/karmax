@@ -72,13 +72,25 @@ export function consoleContentSecurityPolicy(host?: string, edge = artifactEdgeO
 /** The policy with no socket host named (every browser but older Safari). */
 export const CONSOLE_CONTENT_SECURITY_POLICY = consoleContentSecurityPolicy();
 
+const SERVICE_WORKER = 'service-worker.js';
+/**
+ * A service worker runs under its own script's policy. Without one, tavya.io's
+ * proxy gives every answer that has none `default-src 'none'` (deploy/Caddyfile),
+ * so the offline shell's fetches were all refused and the desktop app opened
+ * its offline page from its second launch on (task #1079). Same origin only:
+ * the console's own files, and the notification icon.
+ */
+export const SERVICE_WORKER_CONTENT_SECURITY_POLICY =
+  "default-src 'none'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
 /** `host` is the request's Host header, for the console shell's policy. */
 export function staticAssetHeaders(file: string, host?: string): Record<string, string> {
   const headers: Record<string, string> = {
     'content-type': MIME[path.extname(file)] ?? 'application/octet-stream',
     // The console has no build step or content-hashed asset names, so a cached
-    // app.js can keep running old UI code after a deploy. Force revalidation of
-    // the SPA shell and its assets (cheap: every response carries an ETag); the
+    // app.js can keep running old UI code after a deploy. Force revalidation
+    // (cheap: every response carries an ETag), except at an address naming the
+    // content, as the shell's are, and of fonts and media (cacheControl); the
     // service worker deliberately follows the network response instead of
     // maintaining a second application cache.
     'cache-control': 'no-cache',
@@ -89,6 +101,8 @@ export function staticAssetHeaders(file: string, host?: string): Record<string, 
       ? "default-src 'none'; script-src 'self' https://cdn.paddle.com; connect-src 'self' https://*.paddle.com; frame-src https://*.paddle.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://*.paddle.com; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
       : consoleContentSecurityPolicy(host);
     headers['x-frame-options'] = 'SAMEORIGIN';
+  } else if (path.basename(file) === SERVICE_WORKER) {
+    headers['content-security-policy'] = SERVICE_WORKER_CONTENT_SECURITY_POLICY;
   }
   return headers;
 }
@@ -161,6 +175,27 @@ export function staticAssetRevision(file: string): string | undefined {
   }
 }
 
+/** How much of a file's revision its versioned address (`?v=`) carries. */
+const VERSION_LENGTH = 16;
+/** The shell's own scripts and styles, at addresses naming their content, so a
+ *  browser keeps them until a release changes them (serveStaticAsset). */
+export function versionedAssets(root: string, html: string): string {
+  return html.replace(/(<(?:script|link rel="stylesheet")[^>]*? (?:src|href)=")(\/[\w.-]+\.(?:js|css))"/g, (tag, open: string, asset: string) => {
+    const revision = staticAssetRevision(path.join(root, asset));
+    return revision ? `${open}${asset}?v=${revision.slice(0, VERSION_LENGTH)}"` : tag;
+  });
+}
+
+/** Files at unversioned addresses that rarely change and break nothing when a day
+ *  old. Not brand/: an installation changes its icon at the same address. */
+const STEADY = /^(?:fonts|media)\//;
+function cacheControl(root: string | undefined, file: string, version: string | null, revision: string): string | undefined {
+  // Only the very content the address names: a page from before a release
+  // never fixes new content under its old address, or the reverse.
+  if (version) return version === revision.slice(0, VERSION_LENGTH) ? 'public, max-age=31536000, immutable' : undefined;
+  return root && STEADY.test(path.relative(root, file).split(path.sep).join('/')) ? 'public, max-age=86400, stale-while-revalidate=604800' : undefined;
+}
+
 /** Whether `file` is a real file inside `root` (anything else gets the SPA shell). */
 export async function assetExists(root: string, file: string): Promise<boolean> {
   const relative = path.relative(root, file);
@@ -185,12 +220,17 @@ export async function serveStaticAsset(
   res: http.ServerResponse,
   file: string,
   transform?: (data: Buffer) => Buffer | Promise<Buffer>,
-  { status = 200, headers: extra = {} }: { status?: number; headers?: Record<string, string> } = {},
+  { status = 200, headers: extra = {}, root }: { status?: number; headers?: Record<string, string>; root?: string } = {},
 ): Promise<void> {
   const source = await readFile(file);
   const data = transform ? await transform(source.data) : source.data;
   const revision = transform ? revisionOf(data) : source.revision;
   const headers = { ...staticAssetHeaders(file, req?.headers.host), ...extra };
+  const extension = path.extname(file);
+  if (root && status === 200 && !transform && extension !== '.html' && path.basename(file) !== SERVICE_WORKER) {
+    const version = new URLSearchParams((req?.url ?? '').split('?')[1] ?? '').get('v');
+    headers['cache-control'] = cacheControl(root, file, extension === '.js' || extension === '.css' ? version : null, revision) ?? headers['cache-control']!;
+  }
   const compressible = COMPRESSIBLE.has(path.extname(file)) && data.length >= MIN_COMPRESS_BYTES;
   const encoding = compressible ? preferredEncoding(req?.headers['accept-encoding']) : undefined;
   if (compressible) headers.vary = 'accept-encoding';

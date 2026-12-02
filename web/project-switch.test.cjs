@@ -39,6 +39,8 @@ global.loadOrganizationRuntimeCatalog = async () => {};
 global.syncLiveWatch = () => {};
 global.loadCollaboration = async () => { calls.push(`loadCollaboration:${S.organizationId}`); };
 global.runSearch = async () => { calls.push('runSearch'); S.searchResult = { tasks: S.tasks }; };
+// With nothing read at boot, a route's search is runSearch.
+global.routeSearch = () => runSearch();
 global.renderRail = () => { calls.push('renderRail'); };
 global.renderMain = () => { calls.push('renderMain'); };
 global.renderOnboarding = () => { calls.push(`renderOnboarding:${S.organizationId}`); };
@@ -47,7 +49,7 @@ global.renderRouteLoadingPage = (title, label) => { calls.push(`renderRouteLoadi
 global.seedActivity = () => {};
 global.seedQueue = () => {};
 global.renderDashboard = () => {};
-global.resolveProjectTaskKey = async () => null;
+global.resolveTaskAddress = async () => null;
 global.openTask = async (id) => { calls.push(`openTask:${id}`); };
 global.renderTaskPage = () => {};
 global.taskRecord = (id) => S.tasks.find((task) => task.id === id) || null;
@@ -149,7 +151,7 @@ const ok = (cond, msg) => { if (cond) { pass++; } else { fail++; console.error('
   // the list refreshes them when it is shown again (UI-6).
   calls = [];
   global.parseRoute = () => ({ name: 'project', slug: 'b', tab: 'tasks', taskKey: '7', q: '' });
-  global.resolveProjectTaskKey = async () => 't7';
+  global.resolveTaskAddress = async () => ({ id: 't7', num: 7 });
   global.loadOrg = () => { calls.push('loadOrg:task'); return new Promise(() => {}); };
   await applyRoute();
   ok(calls.includes('openTask:t7'), 'task opening does not await a cached metadata refresh');
@@ -159,7 +161,7 @@ const ok = (cond, msg) => { if (cond) { pass++; } else { fail++; console.error('
   // A task permalink carries no ?q= (it is about the task): it must leave the
   // working query alone so closing the task returns to the same filtered list.
   global.parseRoute = () => ({ name: 'project', slug: 'b', tab: 'tasks', taskKey: '7', q: '' });
-  global.resolveProjectTaskKey = async () => 't7';
+  global.resolveTaskAddress = async () => ({ id: 't7', num: 7 });
   await applyRoute();
   ok(S.search === 'tag:bug sort:priority-desc', 'opening a task does not wipe the list query');
 
@@ -176,7 +178,7 @@ const ok = (cond, msg) => { if (cond) { pass++; } else { fail++; console.error('
   global.projectBySlug = (slug, organizationId) => slug === 'b' && organizationId === 'org_globex'
     ? { id: 'B', name: 'B', organizationId: 'org_globex' }
     : null;
-  global.resolveProjectTaskKey = async () => null;
+  global.resolveTaskAddress = async () => null;
   await applyRoute();
   ok(S.organizationId === 'org_globex', 'the project URL selects its owning organization');
   ok(calls.includes('syncOrganizationSwitcher:org_globex'), 'the top-left organization picker follows the project URL');
@@ -214,7 +216,7 @@ const ok = (cond, msg) => { if (cond) { pass++; } else { fail++; console.error('
   S.search = 'project:c status:waiting';
   global.parseRoute = () => ({ name: 'project', org: 'initech', slug: 'c', tab: 'tasks', taskKey: '3', q: 'for:me' });
   global.projectBySlug = (slug) => (slug === 'c' ? { id: 'C', name: 'C', organizationId: 'org_initech' } : null);
-  global.resolveProjectTaskKey = async () => 't3';
+  global.resolveTaskAddress = async () => ({ id: 't3', num: 7 });
   S.projectId = 'C';
   await applyRoute();
   ok(S.searchScope === 'C' && S.search === 'for:me', 'a task opened from the home leaves its project list at the default view');

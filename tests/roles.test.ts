@@ -100,7 +100,10 @@ describe('workflow-owned agent roles (SPEC §7.1 / PLAN-dynamic-repos §2b)', ()
       { provider: 'codex' },
     );
     expect(switched.provider).toBe('codex');
-    expect(switched.model).toBe(defaultModel('codex'));
+    // No model: Codex runs on whatever its login marks default. tavya's own
+    // default (gpt-5.5) went stale and stopped task #1123 (tavya-error 3cf7e3b3d723746a).
+    expect(switched.model).toBeUndefined();
+    expect(defaultModel('codex')).toBeUndefined();
     expect(switched.effort).toBeUndefined();
     expect(switched.auth).toBeUndefined();
     expect(switched.allowedAccounts).toBeUndefined();
@@ -136,9 +139,12 @@ describe('prompt assembly derives from the declared role (not a hardcoded map)',
   it('tells every Do agent its own shell dies with the turn, and how to wait on long work (videos #1)', () => {
     const out = assemblePrompt({ profile: profile({ role: 'do' }), role: 'do', task, world, globalInstructions: GLOBAL_INSTRUCTIONS });
     expect(out).toContain('- start_job(command, cwd?, name?):');
-    expect(out).toContain('- pause(minutes, jobs?, needs_input?):');
-    expect(out).toContain('the task shows Needs input and notifies them');
-    expect(out).toContain('pause is for waiting, not for asking');
+    expect(out).toContain('- pause(minutes?, jobs?, needs_input?):');
+    // It is also how an agent asks: a turn that ends otherwise goes to Review (#1119).
+    expect(out).toContain('It is also how you ask: to get an answer, call pause with needs_input and no minutes');
+    expect(out).toContain('a turn that ends otherwise goes to Review');
+    expect(GLOBAL_INSTRUCTIONS).toContain('To get an answer, ask explicitly');
+    expect(`${out}\n${GLOBAL_INSTRUCTIONS}`).not.toMatch(/end your turn with (the|a) question/i);
     expect(out).toContain('- stop_job(jobs):');
     expect(out).toContain('Anything you run from your own shell stops when your turn ends.');
     // The default organization prompt carries the working practice.
@@ -292,12 +298,30 @@ describe('prompt preamble (SPEC §5.4)', () => {
     expect(manifest('software-dev')!.promptPreamble).toBeUndefined();
   });
 
+  // pramana#137: unable to read an armed task's prompt, and unsure an edit would
+  // keep it armed, an agent asked its person to paste text into it.
+  it('tells agents how to read and edit another task\'s prompt themselves', () => {
+    const out = assemblePrompt({ profile: profile(), role: 'do', task: { ...task, workflow: 'software-dev' } as any, world });
+    expect(out).toContain('platform_request(PATCH, "/api/tasks/<id>/params", {"params": {"prompt": "…"}})');
+    expect(out).toContain('get_task returns its stored form instead');
+    expect(out).toContain('an armed task or a series stays armed with its triggers');
+    expect(out).toContain('never ask a person to paste text into a task\'s prompt');
+  });
+
   // indike.org#2: told its final response "notifies nobody", an agent asked a
   // question mid-pause answered only in its reasoning, then posted a status line.
   it('says the final response is posted in the conversation, so answers go there even before a pause', () => {
     const out = assemblePrompt({ profile: profile(), role: 'do', task: { ...task, workflow: 'software-dev' } as any, world });
     expect(out).not.toContain('Your final response notifies nobody');
-    expect(out).toContain('Your final response is posted in the conversation: answer there whatever you were just asked, even when you then pause.');
+    expect(out).toContain('answer there whatever you were just asked, in full and never as a pointer to an earlier message, even when you then pause.');
+  });
+
+  // #1134: told to answer "in full" there, agents wrote the report, called
+  // open_pr, then wrote it again, and both halves were posted as one reply.
+  it('says the reply is written once, before open_pr or pause, with nothing after', () => {
+    const out = assemblePrompt({ profile: profile(), role: 'do', task: { ...task, workflow: 'software-dev' } as any, world });
+    expect(out).toContain('Your reply is posted in the conversation: everything you write after your last other tool call, before and after open_pr, pause, update_todo or create_review_info, joined as one message;');
+    expect(out).toContain('So write your reply once, as the last thing before open_pr or pause, and nothing after it');
   });
 
   // #797: told only to "use connected apps", agents with nothing in list_connections

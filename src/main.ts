@@ -47,6 +47,7 @@ import { WorldLifecycleManager } from './world/runners.js';
 import { LoginSandboxes } from './agent/login-sandbox.js';
 import { BrowserDeliveryAdapter, DeliveryDispatcher, WebhookDeliveryAdapter } from './collaboration/delivery.js';
 import { PushDeliveryAdapter, vaultVapidKeys } from './collaboration/push-delivery.js';
+import { DesktopPushSockets } from './collaboration/desktop-push.js';
 import { NativePush } from './collaboration/native-push.js';
 import { hydrateEnvFile, hydrateSecretFiles, validateDeployment } from './config/deployment.js';
 import { WorldHandoffService } from './world/handoff.js';
@@ -266,6 +267,12 @@ async function main() {
     resources, checkpoints, runners, worldAccess, payments, paymentRegistry, configHomes, hostedGit } =
     await createExecutionServices({ store, client, broker, githubApp, p, deployment, provider, bootstrap: true,
       ...(separateWorker ? { coordinationDirectory: path.join(p.state, 'world-coordination') } : {}) });
+  // Kimi Code keys ran with no switch before kimi-code-login: keep them running where they exist (once).
+  // A failure leaves it unmarked, so the next boot tries again; it never stops this one.
+  try {
+    const kimiCode = await (await import('./platform/plan-switch-migration.js')).keepKimiCodeRunning({ store, broker, configHomes });
+    if (kimiCode.turnedOn) console.log(`  • Kimi Code kept on: ${kimiCode.credentials.length} existing Kimi Code credential(s) (audit: feature-flag.stage)`);
+  } catch (error) { console.error(`  • Kimi Code switch migration failed (retried at the next boot): ${(error as Error).message}`); }
   const bus = new KarmaxBus();
   // Every event this process records reaches its subscribers once committed —
   // including a manual Done's lifecycle change, which no writer emitted (#367).
@@ -323,9 +330,11 @@ async function main() {
   const pushKeys = vaultVapidKeys(broker);
   // The phone apps' native push needs the installation's Firebase key (Installation → Phone apps; wiki features/phone-apps).
   const nativePush = new NativePush({ broker, log: (line) => console.warn(`[push] ${line}`) });
+  // The desktop apps' pushes ride their console's /ws connection (wiki features/desktop-apps).
+  const desktopPush = new DesktopPushSockets();
   const delivery = new DeliveryDispatcher(store, {
     browser: new BrowserDeliveryAdapter(),
-    push: new PushDeliveryAdapter({ store, keys: pushKeys, native: nativePush, publicUrl: process.env.KARMAX_PUBLIC_URL,
+    push: new PushDeliveryAdapter({ store, keys: pushKeys, native: nativePush, desktop: desktopPush, publicUrl: process.env.KARMAX_PUBLIC_URL,
       siteName: async () => siteNameOf((await store.getSettings('global', 'appearance'))),
       log: (line) => console.warn(`[push] ${line}`) }),
     ...(process.env.KARMAX_EMAIL_DELIVERY_URL ? { email: new WebhookDeliveryAdapter(process.env.KARMAX_EMAIL_DELIVERY_URL, 'email') } : {}),
@@ -472,6 +481,7 @@ async function main() {
     // can disable a switch it cannot honour instead of reporting a false "saved".
     pushKeys,
     nativePush,
+    desktopPush,
     deliveryChannels: [
       'browser',
       'push',
@@ -544,12 +554,35 @@ async function main() {
   const retentionTimer = new AsyncInterval(sweepRetention, 3600_000);
   retentionTimer.unref();
   startupJobs.push(() => retentionTimer.run());
+  // Tasks whose step summaries may not match their events are counted again
+  // (src/store/agent-steps.ts): every one from before the summaries existed,
+  // once, and any whose events something else deleted. A task being read is
+  // counted first whatever this is doing. It can take a while, so it holds
+  // none of the startup jobs' places, and stops between two tasks.
+  const stepCountStop = new AbortController();
+  const stepCountTimer = new AsyncInterval(async () => {
+    const { counted, failed } = await store.countPendingSteps({ signal: stepCountStop.signal });
+    if (counted) console.log(`  • Counted the agent steps of ${counted} task(s)`);
+    if (failed.length) console.warn(`  • Could not count the agent steps of ${failed.length} task(s): ${failed.slice(0, 3).join('; ')}`);
+  }, 3600_000);
+  stepCountTimer.unref();
+  startupJobs.push(async () => { void stepCountTimer.run(); });
+  // Delegations that lapsed only by the old 30-day clock are re-made from their
+  // tasks' recorded grants; the tasks that stopped on them in the last week
+  // are retried (#1078/#1080, wiki incidents/lessons), older ones wait for
+  // their person's Retry.
+  startupJobs.push(async () => {
+    const repaired = await api.repairLapsedDelegations();
+    if (repaired.restored.length) console.log(`  • Restored ${repaired.restored.length} task(s)' permission to act for their person`
+      + `${repaired.retried.length ? `; retried ${repaired.retried.length} that had stopped on it` : ''}`
+      + `${repaired.held.length ? `; ${repaired.held.length} that stopped over a week ago wait for Retry (${repaired.held.join(', ')})` : ''}`);
+  });
   // Managed storage: expire finished tasks' saved workspaces, delete leaked
   // park-time data captures, and apply the over-quota policy (hosted).
   const managedStorageTimer = new AsyncInterval(async () => {
     const result = (await managedStorage.run());
-    if (result.expiredCheckpoints || result.deletedRevisions || result.expiredVersions)
-      console.log(`  • Storage retention: ${result.expiredCheckpoints} finished-task checkpoint(s), ${result.deletedRevisions} unreferenced data capture(s), ${result.expiredVersions} older data version(s)`);
+    if (result.expiredCheckpoints || result.releasedHolds || result.deletedRevisions || result.expiredVersions)
+      console.log(`  • Storage retention: ${result.expiredCheckpoints} finished-task checkpoint(s), ${result.releasedHolds} finished task data hold(s), ${result.deletedRevisions} unreferenced data capture(s), ${result.expiredVersions} older data version(s)`);
   }, 3600_000);
   managedStorageTimer.unref();
   startupJobs.push(() => managedStorageTimer.run());
@@ -617,8 +650,11 @@ async function main() {
   // Every organization has a CEO project, and every project a CEO (src/platform/ceo.ts);
   // those made before that get theirs here.
   startupJobs.push(async () => {
-    const { ensureEveryCeo } = await import('./platform/ceo.js');
+    const { ensureEveryCeo, refreshCoordinatorPrompts } = await import('./platform/ceo.js');
     await ensureEveryCeo({ api, store, tokens });
+    // Role prompts nobody edited take the current role text (wiki features/coordinator § Role prompt).
+    await refreshCoordinatorPrompts(store, {
+      keepMessage: (taskId, message, userId) => api.keepMessageFromPerson(taskId, message, userId) });
   });
   // Every organization's wiki is a Git repository, published where tavya hosts repositories.
   startupJobs.push(async () => {
@@ -842,6 +878,12 @@ async function main() {
   // before creating a run, no deployment webhook exists to wake us. One sweep at
   // boot makes crash/restart recovery immediate; the KV expectation and gateway
   // incident claim make every repeat safe.
+  // Pull requests that wait on a failure of master's: one repair task for it
+  // (src/integrations/shared-ci-failures.ts). The asks come from the worker.
+  const { SharedCiRepairs } = await import('./integrations/shared-ci-failures.js');
+  const sharedCiRepairs = new SharedCiRepairs({ store, github: gateway.githubEvents, scheduler: triggerScheduler });
+  const sharedCiRepairTimer = new AsyncInterval(() => sharedCiRepairs.run(), 15_000);
+  sharedCiRepairTimer.unref();
   const deploymentMonitor = new GitHubDeploymentMonitor(store, githubApp);
   let deploymentSweepRunning = false;
   const reconcileDeployments = async () => {
@@ -906,11 +948,12 @@ async function main() {
     // Stop admission immediately. Drain alongside the worker so a slow external
     // service cannot consume the worker's shutdown grace period. The existing
     // process-exit backstop bounds shutdown; do not close Store under these jobs.
+    stepCountStop.abort();
     const maintenanceDrain = Promise.allSettled([
-      startupMaintenance,
+      startupMaintenance, stepCountTimer.stop(),
       retentionTimer.stop(), serviceLimitsTimer.stop(), computeQueueTimer.stop(), inboxCleanup.stop(), credentialAttentionTimer.stop(), subscriptionEntitlementTimer.stop(),
       subscriptionSeatTimer.stop(),
-      reconcileSweep.stop(), deploymentSweep.stop(),
+      reconcileSweep.stop(), deploymentSweep.stop(), sharedCiRepairTimer.stop(),
       triggerScheduler.stop(), mailPoller.stop(), worldLifecycle.stop(), delivery.stop(), githubCalls.stop(),
     ]);
     await step(entitlementQueues.stop());

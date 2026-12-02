@@ -29,8 +29,8 @@ global.S = {
   attemptGroup: {
     principalAttemptId: 'attempt-1',
     attempts: [
-      { id: 'attempt-1', attemptNumber: 1, params: {}, lastView: { stage: 'do', status: 'active', state: {}, stageTransitions: [{ target: 'human', label: 'Waiting for human input' }, { target: 'done', label: 'Done' }] } },
-      { id: 'attempt-2', attemptNumber: 2, params: { draft: true }, lastView: { stage: 'setup', status: 'waiting', state: { draft: true }, stageTransitions: [{ target: 'do', label: 'Run task' }, { target: 'done', label: 'Done' }] } },
+      { id: 'attempt-1', num: 14, attemptNumber: 1, params: {}, lastView: { stage: 'do', status: 'active', state: {}, stageTransitions: [{ target: 'human', label: 'Waiting for human input' }, { target: 'done', label: 'Done' }] } },
+      { id: 'attempt-2', num: 14, attemptNumber: 2, params: { draft: true }, lastView: { stage: 'setup', status: 'waiting', state: { draft: true }, stageTransitions: [{ target: 'do', label: 'Run task' }, { target: 'done', label: 'Done' }] } },
     ],
   },
 };
@@ -41,6 +41,8 @@ eval(extractFn('stageLabel'));
 eval(extractFn('waitTitle'));
 eval(extractFn('stageIndicator'));
 eval(extractFn('taskAttempts'));
+eval(extractFn('taskAddress'));
+eval(extractFn('taskUrlAttempt'));
 eval(extractFn('attemptCard'));
 eval(extractFn('addAttemptButton'));
 global.workflowLabel = (workflow) => workflow;
@@ -52,6 +54,9 @@ global.attentionChip = () => '';
 global.rowAskHtml = () => '';
 global.projectLabel = () => '';
 global.taskHasUnreadAsk = () => false;
+global.unreadRow = () => '';
+global.rowAsk = () => undefined;
+global.rowOwnAsk = () => undefined;
 global.markTaskAsksRead = () => {};
 global.ICON = { fork: '', trash: '', close: '' };
 for (const name of ['rowTime', 'fmtWhen', 'rowWhen', 'awaitingApproval', 'awaitingApprovalStatus', 'restingAvatar', 'taskRow', 'taskFormTitle',
@@ -75,11 +80,14 @@ ok(html.includes('data-attempt-select="attempt-2"'), 'draft can be selected');
 ok(html.includes('attempt-card selected') && html.includes('aria-current="true"'), 'current attempt is visibly and semantically selected');
 ok(!html.includes('<details') && !html.includes('View full attempt'), 'switching needs no expansion or secondary action');
 ok(!html.includes('data-stage-move='), 'attempt navigation has no nested stage mutation controls');
-ok(html.includes('href="/org/project/tasks/attempt-1/parameters"'), 'links pin the execution id and preserve the tab');
-ok(html.includes('href="/org/project/tasks/attempt-2"'), 'a draft link pins no tab: its page is its form');
+ok(html.includes('href="/org/project/tasks/14/parameters?attempt=1"'), 'links pin the attempt by its number and preserve the tab');
+S.taskTab = 'checkin';
+ok(taskAttempts({ taskId: 'attempt-2' }).includes('href="/org/project/tasks/14?attempt=1"'), 'the default tab is never spelled out');
+S.taskTab = 'parameters';
+ok(html.includes('href="/org/project/tasks/14?attempt=2"'), 'a draft link pins no tab: its page is its form');
 const formHtml = attemptCard(S.attemptGroup.attempts[1], S.attemptGroup, { taskId: 'attempt-2' }, { form: true });
 ok(!formHtml.includes('<a') && formHtml.includes('aria-current="true"'), 'the draft form marks its own attempt without linking to it');
-ok(attemptCard(S.attemptGroup.attempts[0], S.attemptGroup, { taskId: 'attempt-2' }, { form: true }).includes('href="/org/project/tasks/attempt-1"'),
+ok(attemptCard(S.attemptGroup.attempts[0], S.attemptGroup, { taskId: 'attempt-2' }, { form: true }).includes('href="/org/project/tasks/14?attempt=1"'),
   'the draft form links other attempts without pinning a tab');
 ok((html.match(/data-spa/g) || []).length === 2, 'attempts use native links and the shared router');
 ok(html.includes('Working') && html.includes('Draft'), 'attempts show readable stage labels');
@@ -87,9 +95,14 @@ ok(taskRecord('attempt-2')?.params?.draft === true, 'task page resolves non-prin
 global.projectById = () => ({ id: 'p' });
 eval(extractFn('taskUrl'));
 S.viewingAttempt = 'attempt-2';
-ok(taskUrl('attempt-2', { num: 14 }) === '/org/project/tasks/attempt-2', 'explicit attempt tabs retain the execution permalink');
+ok(taskUrl('attempt-2', { num: 14 }) === '/org/project/tasks/14?attempt=2', 'a pinned attempt keeps its address');
+ok(taskUrl('attempt-2', null, 'parameters') === '/org/project/tasks/14/parameters?attempt=2', 'with the view someone chose');
 S.viewingAttempt = null;
-ok(taskUrl('attempt-2', { num: 14 }) === '/org/project/tasks/14', 'logical task links retain their task number');
+ok(taskUrl('attempt-2') === '/org/project/tasks/14?attempt=2', 'a link to another attempt than the principal names it');
+ok(taskUrl('attempt-1') === '/org/project/tasks/14', 'the principal is the task itself');
+S.selected = 'attempt-2';
+ok(taskUrl('attempt-2') === '/org/project/tasks/14', 'an unpinned page keeps the task address, which follows the principal');
+S.selected = null;
 
 const currentHtml = taskAttempts({ taskId: 'attempt-1', stage: 'done', status: 'done', state: {} });
 const currentCard = currentHtml.match(/<a[^>]*aria-current="true"[^>]*>[\s\S]*?<\/a>/)?.[0] || '';
@@ -125,6 +138,7 @@ const button = {
 };
 global.document = { getElementById: () => button, querySelectorAll: () => [] };
 const navigated = [];
+global.syncTaskAddress = () => {};
 global.spaNavigate = async (href) => { navigated.push(href); S.selected = 'new-draft'; };
 global.refreshTasks = async () => {};
 global.openTaskForm = async () => {};
@@ -166,9 +180,9 @@ eval(extractFn('wireAttempts'));
   ok(!S.addingAttempt && !button.disabled, 'creation releases its pending state');
   S.selected = 'attempt-2';
   const next = button.click({ currentTarget: button });
-  resolve({ id: 'new-draft', projectId: 'p' });
+  resolve({ id: 'new-draft', projectId: 'p', num: 14, attemptNumber: 3 });
   await next;
-  ok(navigated[0] === '/org/project/tasks/new-draft', 'new draft navigates to its durable execution permalink (its page is its form)');
+  ok(navigated[0] === '/org/project/tasks/14?attempt=3', 'new draft navigates to its own attempt (its page is its form)');
   global.api = async () => { throw new Error('Failed'); };
   await button.click({ currentTarget: button });
   ok(!S.addingAttempt && !button.disabled, 'failed creation can be retried');

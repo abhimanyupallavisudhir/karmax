@@ -12,6 +12,8 @@ import { World } from '../world/types.js';
 export interface PlatformToolContext {
   /** The task this turn belongs to (its world's handle id where absent). */
   taskId?: string;
+  /** The role this turn's agent plays in it (a Reviewer is `confirm`). */
+  role?: AgentRole;
   /** Do-agent ONLY: declare that the completed, committed proposal is ready to
    *  publish and enter Review. This is deliberately distinct from merely ending
    *  a model turn or asking a human for input. */
@@ -142,6 +144,12 @@ export interface TurnInput {
   /** Assembled system prompt (role template + bindings + instructions), snapshotted upstream. */
   systemPrompt: string;
   role: AgentRole;
+  /** Who this agent is in its world: `<task id>:<participant>`. Several agents
+   *  of one login may work in one world at once (a task's Do agent and its pull
+   *  request's Reviewer, a Responder, an @-called agent); a cloud world's launcher
+   *  stops only this agent's earlier process (remoteAgentProcessFiles). Absent:
+   *  the turn's task and role. */
+  agent?: string;
   /** Max tool/agent iterations for this turn. */
   maxTurns?: number;
   /** Credentials resolved JIT by the broker (never journaled); preferred over env. */
@@ -175,6 +183,10 @@ export interface TurnInput {
    *  `AgentToolsUnavailable` (often only a busy machine), the next carries on
    *  without what still will not start rather than stopping the task. */
   toolsOptional?: boolean;
+  /** The organization's model allow-list (absent or empty: any model). A
+   *  harness that chooses the model itself (Codex's login default, or the one
+   *  replacing a model the login no longer offers) chooses among these. */
+  allowedModels?: readonly string[];
 }
 
 /** When no turn cap is set, agents run "unlimited" — this is only a runaway
@@ -254,6 +266,8 @@ export interface TurnResult {
   usage?: AdapterTurn['usage'];
   /** Provider timeline item carrying `output`, when the adapter emitted one. */
   finalActivity?: NonNullable<Message['sourceActivity']>;
+  /** The message items `output` joins (src/agent/turn-answer.ts), in order. */
+  outputActivities?: string[];
   reviewInfo?: ReviewInfo;
   subTasks?: SubTaskRequest[];
   /** Parent-agent responses to child raises this turn (SPEC §5.3). */

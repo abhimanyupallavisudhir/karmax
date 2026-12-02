@@ -26,6 +26,7 @@ let mathPreference = true;
 global.mathjaxEnabled = () => mathPreference;
 global.renderMessageBody = (t) => global.esc(t);
 global.messageCopyButton = () => '';
+global.messageForkButton = () => '';
 global.hostLocal = () => true;
 global.siteName = () => 'tavya';
 global.ICON = { more: '<svg></svg>', form: '<svg data-icon="file"></svg>' };
@@ -34,7 +35,10 @@ global.projectById = () => ({ id: 'project-1', organizationId: 'org-1' });
 global.organizationById = () => ({ id: 'org-1' });
 global.currentOrg = () => ({ id: 'org-1' });
 global.globalRoute = () => '/org/settings';
-for (const name of ['SUBSCRIPTION_LOGINS', 'API_KEY_PROVIDERS', 'INSTALLATION_PLACES']) eval(`${src.match(new RegExp(`const ${name} = [^\\n]*`))[0]} global.${name} = ${name};`);
+// Every plan switched on: the lists as an organization that has them all sees them.
+global.PLAN_FLAGS = { harness: {}, key: {}, opencode: {} };
+global.featureOn = () => true;
+for (const name of ['SUBSCRIPTION_LOGINS', 'ALL_API_KEY_PROVIDERS', 'apiKeyProviders', 'INSTALLATION_PLACES']) eval(`${src.match(new RegExp(`const ${name} = [^\\n]*`))[0]} global.${name} = ${name};`);
 global.projectRoute = () => '/org/project/settings';
 global.taskUrl = (id) => `/acme/app/tasks/${id}`;
 global.appRoutePath = () => null; // web/app-links.test.cjs covers it
@@ -61,7 +65,7 @@ global.S = {
 };
 
 global.DEFAULT_EXPLANATION_SETTINGS = { model: 'google/gemini-3.6-flash' };
-for (const fn of ['safeHref', 'attachmentUrl', 'formatAttachmentBytes', 'renderMessageFiles', 'conversationTextKey', 'conversationEntries', 'conversationTime', 'conversationTimeHtml', 'worldFileTarget', 'fileTargetQuery', 'worldFileHref', 'worldWikiHref', 'worldFileAnchor', 'wikiRoute', 'decodeMarkdownAttribute', 'citedFileRaw', 'taskProjectId', 'renderConversationText', 'plainWithFormBlocks', 'annotateWorldFileLinks', 'renderAgentMessageBody', 'renderWaitDetail', 'explanationModelLabel', 'explanationsEnabled', 'texToggleHtml', 'hasMath', 'plainError', 'permissionSentence', 'plainTaskError', 'toolsDidNotStart', 'storageFull', 'namedPlaces', 'setupFixes', 'setupFix', 'setupFixHtml', 'fixesHtml', 'addLoginFix', 'addAccountHref', 'providerBillingFix', 'reportErrorHtml', 'taskErrorHtml', 'explainMessageAffordance', 'sharedConversation', 'participantLabelOf', 'messageOrigin', 'messageSpeaker', 'recipientLabel', 'recipientsHtml', 'formEntryKey', 'formContext', 'withMessageForms', 'renderConversationEntry']) eval(extractFn(fn));
+for (const fn of ['wikiMarkdownCodeRanges', 'wikiRefMatches', 'wikiRefHref', 'withWikiRefLinks', 'safeHref', 'attachmentUrl', 'formatAttachmentBytes', 'renderMessageFiles', 'conversationTextKey', 'unreadTurns', 'stepTurn', 'stepKey', 'conversationEntries', 'entryMessageId', 'bookmarkOf', 'bookmarkedBy', 'bookmarkMark', 'conversationBookmarks', 'bookmarkNavHtml', 'withRolePrompt', 'conversationTime', 'conversationTimeHtml', 'worldFileTarget', 'fileTargetQuery', 'taskFileAddress', 'worldFileHref', 'worldWikiHref', 'worldFileAnchor', 'wikiRoute', 'decodeMarkdownAttribute', 'citedFileRaw', 'taskProjectId', 'taskLinkKey', 'taskLinkWriter', 'taskLinkHref', 'messageLinkWriter', 'withTaskLinks', 'renderConversationText', 'plainWithFormBlocks', 'annotateWorldFileLinks', 'renderAgentMessageBody', 'renderWaitDetail', 'explanationModelLabel', 'explanationsEnabled', 'texToggleHtml', 'hasMath', 'plainError', 'permissionSentence', 'plainTaskError', 'toolsDidNotStart', 'storageFull', 'namedPlaces', 'setupFixes', 'setupFix', 'setupFixHtml', 'fixesHtml', 'addLoginFix', 'addAccountHref', 'providerBillingFix', 'reportErrorHtml', 'taskErrorHtml', 'explainMessageAffordance', 'sharedConversation', 'participantLabelOf', 'messageOrigin', 'messageSpeaker', 'recipientLabel', 'recipientsHtml', 'formEntryKey', 'formContext', 'withMessageForms', 'waitDismissHtml', 'todoDismissTip', 'renderConversationEntry']) eval(extractFn(fn));
 
 let pass = 0;
 let fail = 0;
@@ -83,10 +87,31 @@ ok(entries[0].message?.role === 'user', 'the real user prompt stays first');
 const html = entries.map(renderConversationEntry).join('');
 ok(html.includes('You') && html.includes('Please run the tests'), 'user message is visibly attributed');
 ok(html.includes('brief.pdf') && html.includes('2 KB'), 'ordinary file attachments render with their name and size');
+// A person's [[wiki]] reference opens its page, as in the box it was written in; one in code stays text.
+const wikiSaid = renderConversationEntry(conversationEntries({ role: 'do', messages: [{ id: 'u2', role: 'user', text: 'See [[proj:ops/ci]] not `[[proj:x]]`', ts: 3 }] })
+  .find((entry) => entry.message?.id === 'u2'));
+ok(wikiSaid.includes('<a href="/org/project/settings#ops%2Fci" class="wiki-ref-link" data-app-link>[[proj:ops/ci]]</a>')
+  && !wikiSaid.includes('>[[proj:x]]</a>'), 'a person\'s [[proj:…]] reference links to its wiki page');
 ok(html.includes('npm test') && html.includes('completed'), 'agent action and its state are visible');
 ok(html.includes('<time'), 'timestamps are rendered');
 ok((html.match(/All done/g) || []).length === 1, 'assistant final text is shown exactly once');
 ok(!html.includes('need not text-match'), 'the linked workflow transcript copy is suppressed by provider identity');
+// Bookmarks (wiki features/bookmarks): the answer drawn from its step is its transcript message.
+ok(entries.find((e) => e.activity?.id === 'reply')?.messageId === 'a1', 'an answer drawn from its step stands for its transcript message');
+ok(!entries.find((e) => e.activity?.id === 'cmd')?.messageId, 'a step that is no message is not bookmarkable');
+global.ICON.bookmark = '<svg data-icon="bookmark"></svg>';
+global.BOOKMARK_TIP = 'Bookmark';
+const markView = { taskId: 'task-1', mayBookmark: true, bookmarks: [{ messageId: 'a1', role: 'do', at: 2, createdByLabel: 'Ann' }] };
+const marked = entries.map((entry) => renderConversationEntry(entry, markView)).join('');
+ok(/class="msg agent bookmarked" data-message-id="a1"/.test(marked), 'the bookmarked answer carries its mark and its message id');
+ok(marked.includes('data-bookmark="a1"') && marked.includes('aria-pressed="true"') && marked.includes('Bookmarked by Ann'), 'its toggle is on, saying who pinned it');
+ok(marked.includes('data-bookmark="u1"') && marked.includes('aria-pressed="false"'), 'any other message offers the toggle');
+const readOnly = entries.map((entry) => renderConversationEntry(entry, { ...markView, mayBookmark: undefined })).join('');
+ok(!readOnly.includes('data-bookmark=') && readOnly.includes('class="msg-bookmark on" role="img"'), 'a reader who may not change them sees the mark, no toggle');
+const inherited = renderConversationEntry({ ...entries.find((e) => e.activity?.id === 'reply'), inherited: true }, { inheritedBookmarks: { ids: ['a1'], num: 7 } });
+ok(inherited.includes('Bookmarked in #7') && !inherited.includes('data-bookmark=') && !inherited.includes('data-message-id'), 'a fork shows its source’s bookmark read-only');
+ok(!renderConversationEntry({ type: 'message', message: { id: 'p1', role: 'user', text: 'Later', ts: 3 }, pending: true }, markView).includes('msg-bookmark'),
+  'a message not sent yet cannot be bookmarked');
 ok(html.includes('Explain this with gemini-3.6-flash'), 'agent messages offer the effective explanation model');
 S.meta.explanationsEnabled = false;
 const unexplained = explainMessageAffordance({ sourceKey: 'activity:4', conversationRole: 'do', activity: { title: 'Area: $x^2$' } }, S.view);
@@ -148,6 +173,22 @@ ok(answerOf(conversationEntries({ role: 'do', messages: [
 ok(answerOf(conversationEntries({ role: 'do', messages: [{ id: 'legacy-a1', role: 'agent', text: 'All done', ts: 2 }] })) === 'All done',
   'a historical transcript copy marks its answer by text');
 ok(answerOf(conversationEntries({ role: 'do', messages: [] })) === '', 'without a transcript reply nothing is an answer yet');
+// #1099: the report written before open_pr and the line after it are one reply;
+// both stay in view, not just the line that points to the report.
+S.taskEvents.push({ seq: 4.5, ts: 1710000004500, type: 'agent.activity', payload: {
+  role: 'do', turnId: 'turn-1', attempt: 1, id: 'after-open-pr', kind: 'message', phase: 'completed', title: 'Sent back to Review.',
+} });
+const joined = conversationEntries({ role: 'do', messages: [{ id: 'a-joined', role: 'agent', text: 'All done\n\nSent back to Review.', ts: 2,
+  sourceActivity: { turnId: 'turn-1', id: 'after-open-pr', attempt: 1, parts: ['reply', 'after-open-pr'] } }] });
+ok(answerOf(joined) === 'All done|Sent back to Review.', 'every part of a joined reply is an answer; narration is not');
+ok(!joined.some((entry) => entry.message?.id === 'a-joined'), 'a joined reply is shown once, as its parts');
+// #1105: a page that has read only the end of it shows the whole reply instead, once.
+const partly = conversationEntries({ role: 'do', messages: [{ id: 'a-joined', role: 'agent', text: 'All done\n\nSent back to Review.', ts: 2,
+  sourceActivity: { turnId: 'turn-1', id: 'after-open-pr', attempt: 1, parts: ['reply', 'after-open-pr'] } }] },
+S.taskEvents.filter((event) => event.payload.id !== 'reply'));
+ok(partly.some((entry) => entry.message?.id === 'a-joined') && !partly.some((entry) => entry.activity?.id === 'after-open-pr'),
+  'a joined reply read in part is shown whole, once');
+S.taskEvents = S.taskEvents.filter((event) => event.seq !== 4.5);
 S.taskEvents = S.taskEvents.filter((event) => event.seq !== 3.5);
 S.explanationErrors['activity:4'] = { code: 'explanation_api_key_missing', provider: 'openrouter' };
 const missingKey = renderConversationEntry(entries.find((entry) => entry.sourceKey === 'activity:4'));
@@ -223,15 +264,15 @@ ok(renderConversationText('[app](/work/task-1/app.js)', 'user', S.view).includes
 
 // Task 367: a citation of a file in the task's wiki checkout opened a file
 // handoff, which cannot contain the wiki. It links to the entry in the wiki
-// view, on the task's own branch, whatever form the agent cited it in.
+// view, on the task’s own branch until it lands (`from`), whatever form the agent cited it in.
 global.projectRoute = (pid, tab) => `/acme/app/${tab}`;
 const wikiView = { taskId: 'task-cloud', num: 367, worldWiki: 'app-wiki' };
 const wikiLinked = renderConversationText('[review](app-wiki/reviews/2026-09-26/SKILL.md)', 'agent', wikiView);
-ok(wikiLinked.includes('href="/acme/app/wiki?task=367#reviews%2F2026-09-26"') && wikiLinked.includes('Open in the wiki'),
+ok(wikiLinked.includes('href="/acme/app/wiki?from=367#reviews%2F2026-09-26"') && wikiLinked.includes('Open in the wiki'),
   'a relative wiki citation links to its entry on the task branch');
-ok(renderConversationText('[m](/home/user/app/app-wiki/notes/MEMORY.md)', 'agent', wikiView).includes('href="/acme/app/wiki?task=367#notes"'),
+ok(renderConversationText('[m](/home/user/app/app-wiki/notes/MEMORY.md)', 'agent', wikiView).includes('href="/acme/app/wiki?from=367#notes"'),
   'an absolute wiki citation links to its entry');
-ok(annotateWorldFileLinks('<a href="../app-wiki/SPEC/diagram.png">d</a>', wikiView).includes('href="/acme/app/wiki?task=367#SPEC"'),
+ok(annotateWorldFileLinks('<a href="../app-wiki/SPEC/diagram.png">d</a>', wikiView).includes('href="/acme/app/wiki?from=367#SPEC"'),
   'an attachment links to the entry holding it');
 ok(renderConversationText('[x](src/app-wiki/x.ts)', 'agent', wikiView).includes('/tasks/task-cloud/file?'),
   'a same-named folder elsewhere in a repository is still an ordinary file');
@@ -261,13 +302,16 @@ eval(extractFn('waitTitle'));
 eval(extractFn('conversationWaitNotice'));
 eval(extractFn('contentKey'));
 eval(extractFn('conversationFullscreenButton'));
-for (const fn of ['hasMessageForm', 'agentEntryText', 'personMessageText', 'messageFormsIn', 'formSubject', 'answersForm', 'messageFormStates', 'conversationEntryKey', 'conversationFoldHtml', 'loadForkHistory', 'inheritedConversationHtml', 'conversationSearchKey', 'conversationSearchOpen', 'conversationSearchBar', 'pendingMessagesHtml', 'followupPlaceholder', 'earlierMessagesHtml', 'loadingEarlierMessages', 'conversationPane']) eval(extractFn(fn));
+for (const fn of ['transcriptMessagesOf', 'heldRuns', 'conversationGaps', 'loadRunTurns', 'uncoveredSpans', 'readingTranscript', 'hasMessageForm', 'agentEntryText', 'personMessageText', 'messageFormsIn', 'formSubject', 'answersForm', 'messageFormStates', 'conversationEntryKey', 'conversationFoldHtml', 'loadForkHistory', 'loadEarlierTurns', 'inheritedConversationHtml', 'conversationSearchKey', 'conversationSearchOpen', 'conversationSearchBar', 'pendingMessagesHtml', 'followupPlaceholder', 'earlierMessagesHtml', 'loadingEarlierMessages', 'conversationPane']) eval(extractFn(fn));
 global.narrowViewport = () => false;
 global.fmtKeys = (keys) => keys;
 global.micButtonHtml = () => '';
+global.messageDraft = () => ({ text: '', images: [], files: [] });
+eval(extractFn('composerHtml'));
+global.SEND_KEYS = 'meta+Enter';
 eval(extractFn('taskPlacesLinks'));
 eval(extractFn('conversationBar'));
-for (const fn of ['humanWaitDetail', 'conversationOutline', 'foldDuration', 'foldPreview', 'conversationFoldHead']) eval(extractFn(fn));
+for (const fn of ['humanWaitDetail', 'conversationOutline', 'foldDuration', 'foldSpan', 'foldPreview', 'conversationFoldHead']) eval(extractFn(fn));
 eval(extractFn('liveOutputFor'));
 eval(extractFn('forkBranchDefaults'));
 eval(extractFn('taskRecord'));
@@ -488,6 +532,51 @@ ok(conversationPane({ ...revisionView, status: 'active', waitingFor: undefined }
   ok(!pendingMessagesHtml({ ...revisionView, pendingMessages: [kept] }, { role: 'do' }, [{ type: 'message', message: kept.message }], true),
     'once delivered it shows only as said');
   global.messageCopyButton = stubbedCopy;
+}
+
+// Runs and gaps (wiki features/bookmarks): a page holds runs of messages, read
+// around one far back, with the messages between them unread until asked for.
+for (const fn of ['mergeRuns', 'runsWindow']) eval(extractFn(fn));
+{
+  const m = (i) => ({ id: `m${i}`, role: i % 2 ? 'agent' : 'user', text: `Message ${i}`, ts: 1_710_000_000_000 + i * 60_000 });
+  const range = (from, to) => Array.from({ length: to - from }, (_, k) => m(from + k));
+  const tail = { from: 900, messages: range(900, 1000) };
+  const around = { from: 100, messages: range(100, 301) };
+  const runs = mergeRuns([tail], around);
+  ok(JSON.stringify(runs.map((r) => [r.from, r.messages.length])) === '[[100,201],[900,100]]', 'a window read far back is a run of its own');
+  // Touching or overlapping runs become one; what was just read wins.
+  const fresh = { ...m(300), text: 'edited' };
+  const joined = mergeRuns(runs, { from: 300, messages: [fresh, ...range(301, 900)] });
+  ok(joined.length === 1 && joined[0].from === 100 && joined[0].messages.length === 900, 'filling a gap whole joins the runs');
+  ok(joined[0].messages[200].text === 'edited', 'what was just read replaces what was held');
+  const win = runsWindow(runs, 1000);
+  ok(JSON.stringify(win.at) === '{"from":100,"total":1000,"runs":[{"from":100,"to":301},{"from":900,"to":1000}]}', 'the window says where each run is');
+  ok(JSON.stringify(runsWindow([tail], 1000).at) === '{"from":900,"total":1000}', 'one run is from and total, as before');
+
+  // The view as a page holds it; its gap, and what conversationEntries draws for it.
+  const view = { taskId: 'long', messages: win.messages, conversationWindow: { roles: { do: win.at } } };
+  ok(JSON.stringify(heldRuns(view, 'do').map((r) => [r.from, r.messages[0].id])) === '[[100,"m100"],[900,"m900"]]', 'the runs read back from the view');
+  const gaps = conversationGaps(view, 'do');
+  ok(gaps.length === 1 && gaps[0].from === 301 && gaps[0].to === 900 && gaps[0].afterTs === m(300).ts && gaps[0].beforeTs === m(900).ts, 'a gap names its messages and the times either side');
+  const step = (id, ts) => ({ type: 'agent.activity', seq: ts, ts, payload: { role: 'do', turnId: id, attempt: 1, id: 's', kind: 'command', title: `work ${id}`, phase: 'completed' } });
+  const gapped = conversationEntries({ role: 'do', from: 100, gaps, messages: win.messages },
+    [step('in-run', m(150).ts + 1), step('in-gap', m(500).ts), step('in-tail', m(950).ts + 1)], null);
+  ok(gapped.filter((e) => e.type === 'gap').length === 1, 'the gap has one row');
+  ok(!gapped.some((e) => e.activity?.title === 'work in-gap'), 'work in a gap waits with its messages');
+  ok(gapped.some((e) => e.activity?.title === 'work in-run') && gapped.some((e) => e.activity?.title === 'work in-tail'), 'work in the runs shows');
+  const at = gapped.findIndex((e) => e.type === 'gap');
+  ok(gapped[at - 1]?.message?.id === 'm300' && gapped[at + 1]?.message?.id === 'm900', 'the gap stands between the runs');
+  global.EARLIER_MESSAGES_PAGE = 200;
+  global.fillingConversationGap = () => false;
+  const gapHtml = renderConversationEntry(gapped[at], { taskId: 'long' });
+  ok(/Show 200 later.*599 messages.*Show 200 earlier/.test(gapHtml) && gapHtml.includes('data-gap-at="301"'), 'its row reads a page from either side');
+  ok(/Show 5 messages/.test(renderConversationEntry({ ...gapped[at], gap: { ...gaps[0], to: 306 } }, { taskId: 'long' })), 'a small gap reads whole');
+  // Never folded into work, nor work folded across it.
+  const outline = conversationOutline(gapped, {});
+  ok(outline.some((item) => !item.fold && item.entry.type === 'gap'), 'the gap stays in view');
+  ok(!outline.some((item) => item.fold && item.entries.some((e) => e.message?.id === 'm300') && item.entries.some((e) => e.message?.id === 'm900')), 'no fold spans a gap');
+  ok(JSON.stringify(uncoveredSpans(10, 100, [[0, 20], [50, 60], [90, Infinity]])) === '[[21,50],[61,90]]', 'turns are read only for the time not read yet');
+  ok(JSON.stringify(uncoveredSpans(5, 5, [])) === '[[5,5]]', 'a run of one message reads its moment');
 }
 
 endedGrantsChecked.then(() => {

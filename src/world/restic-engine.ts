@@ -124,8 +124,41 @@ export function isPartsCapture(capture: ResticCapture | PartsCapture): capture i
 }
 
 /** A resource's repository in one storage location ({@link repositoryName}). */
-/** One entry of a snapshot directory (`ResticResources.entries`). */
-export interface SnapshotEntry { name: string; type: 'dir' | 'file' | 'symlink' | 'other'; size?: number; linkTarget?: string; modifiedAt?: number }
+/** One entry of a snapshot directory (`ResticResources.entries`, `tree`).
+ * From a tree, a file also has `identity` (its content: `contentIdentity`)
+ * and a folder `tree` (its own tree's id). */
+export interface SnapshotEntry { name: string; type: 'dir' | 'file' | 'symlink' | 'other'; size?: number; linkTarget?: string; modifiedAt?: number;
+  identity?: string; tree?: string }
+
+/** What a file holds, as restic stores it: a digest of its content blobs'
+ * ids (each the SHA-256 of a chunk). The same bytes give the same identity in
+ * every snapshot, whatever their metadata (wiki features/offline-files). */
+export function contentIdentity(content: readonly string[]): string {
+  return crypto.createHash('sha256').update(`restic-content\n${content.join('\n')}`).digest('hex').slice(0, 40);
+}
+
+/** Trees and snapshots never change: read once per process, kept by id. */
+const TREE_CACHE = 4_000;
+const treeCache = new Map<string, Promise<SnapshotEntry[] | undefined>>();
+const snapshotTrees = new Map<string, Promise<string>>();
+function cached<T>(cache: Map<string, Promise<T>>, key: string, read: () => Promise<T>): Promise<T> {
+  const known = cache.get(key);
+  if (known) { cache.delete(key); cache.set(key, known); return known; }
+  const pending = read();
+  pending.catch(() => cache.delete(key));
+  if (cache.size >= TREE_CACHE) cache.delete(cache.keys().next().value!);
+  cache.set(key, pending);
+  return pending;
+}
+/** restic's tree JSON as entries. */
+function treeEntries(stdout: string): SnapshotEntry[] {
+  const nodes = (JSON.parse(stdout).nodes ?? []) as Array<Record<string, any>>;
+  return nodes.map((node) => ({ name: String(node.name), type: node.type === 'dir' || node.type === 'file' || node.type === 'symlink' ? node.type : 'other',
+    ...(node.type === 'file' ? { size: Number(node.size ?? 0), identity: contentIdentity(Array.isArray(node.content) ? node.content : []) } : {}),
+    ...(node.type === 'dir' && typeof node.subtree === 'string' ? { tree: node.subtree } : {}),
+    ...(node.type === 'symlink' && typeof node.linktarget === 'string' ? { linkTarget: node.linktarget } : {}),
+    ...(node.mtime ? { modifiedAt: Date.parse(node.mtime) } : {}) }));
+}
 export interface Repository { attachment: ResourceAttachment; storageLocationId?: string; name: string }
 
 export interface ChangeSet { files: Map<string, '+' | 'M' | '-'>; removedDirectories: string[]; addedDirectories: string[] }
@@ -270,13 +303,22 @@ export class ResticResources {
     // Files its `.tavyamerge` says to skip are never saved (resource-policy.ts).
     const exclude = place.entries ? [] : skipExcludes(await readPolicies(place.world, place), place.path);
     for (let round = 0; round < SETTLE_ROUNDS; round++) {
-      const summary = await this.backupOnce(place, attachment, { ...options, parent, exclude, key: `${options.key}:${round}` })
-        .catch(async (error) => {
-          // What it uploaded before failing is in no index: the next prune deletes it.
-          await this.deps.store.kvSet(`restic-prune:${attachment.name}`, String(Date.now()));
-          throw error;
-        });
-      const settled = await this.backupOnce(place, attachment, { ...options, parent: summary.snapshot, exclude, dryRun: true, key: `${options.key}:${round}:check` });
+      let summary: ResticCapture & { changed: boolean };
+      try { summary = await this.backupOnce(place, attachment, { ...options, parent, exclude, key: `${options.key}:${round}` }); }
+      catch (error) {
+        // Every file deleted: a folder is saved as an empty snapshot.
+        if (error instanceof NothingToSave && !place.file && !place.entries) {
+          const empty = await this.emptySnapshot(attachment, options);
+          if (superseded.length) await this.discard(attachment, superseded);
+          return empty;
+        }
+        // What it uploaded before failing is in no index: the next prune deletes it.
+        await this.deps.store.kvSet(`restic-prune:${attachment.name}`, String(Date.now()));
+        throw error instanceof NothingToSave ? error.failure : error;
+      }
+      // Emptied while it was saved: changed, so the next round saves it empty.
+      const settled = await this.backupOnce(place, attachment, { ...options, parent: summary.snapshot, exclude, dryRun: true, key: `${options.key}:${round}:check` })
+        .catch((error) => { if (error instanceof NothingToSave) return { changed: true }; throw error; });
       if (!settled.changed) {
         if (superseded.length) await this.discard(attachment, superseded);
         // The finished figures, also for a save shorter than restic's progress interval.
@@ -570,6 +612,43 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
     return entries;
   }
 
+  /** The id of a snapshot's root tree. */
+  snapshotTree(repository: Repository, snapshot: string): Promise<string> {
+    return cached(snapshotTrees, `${repository.name}\n${snapshot}`, async () => {
+      const run = await this.onHost(repository, 'read', false, ['cat', '--no-lock', 'snapshot', snapshot], { key: 'host' });
+      if (run.code !== 0) throw resticFailure(run, 'reading the resource');
+      const tree = JSON.parse(run.stdout).tree;
+      if (typeof tree !== 'string') throw new Error('reading the resource failed: a snapshot without a tree');
+      return tree;
+    });
+  }
+
+  /** What one tree holds (`restic cat blob`): each file with its content
+   * identity, each folder with its tree's id. A tree is immutable, so a new
+   * snapshot that left a folder alone costs nothing to read again. */
+  tree(repository: Repository, id: string): Promise<SnapshotEntry[]> {
+    if (!/^[0-9a-f]{64}$/.test(id)) return Promise.reject(new Error('reading the resource failed: not a tree id'));
+    return cached(treeCache, `${repository.name}\n${id}`, async () => {
+      const run = await this.onHost(repository, 'read', false, ['cat', '--no-lock', 'blob', id], { key: 'host' });
+      if (run.code !== 0) throw resticFailure(run, 'reading the resource');
+      return treeEntries(run.stdout);
+    }) as Promise<SnapshotEntry[]>;
+  }
+
+  /** What the folder `dir` of a snapshot holds (`restic cat tree`, one run
+   * however deep), as `tree` gives it; none when nothing (or a file) is there. */
+  treeAt(repository: Repository, snapshot: string, dir: string): Promise<SnapshotEntry[] | undefined> {
+    const at = dir.replace(/^\/+|\/+$/g, '');
+    return cached(treeCache, `${repository.name}\n${snapshot}\n${at}`, async () => {
+      const run = await this.onHost(repository, 'read', false, ['cat', '--no-lock', 'tree', at ? `${snapshot}:/${at}` : snapshot], { key: 'host' });
+      if (run.code !== 0) {
+        if (/: not (?:a directory|found)\s*$/m.test(run.stderr)) return undefined;
+        throw resticFailure(run, 'reading the resource');
+      }
+      return treeEntries(run.stdout);
+    }) as Promise<SnapshotEntry[] | undefined>;
+  }
+
   /** One file of a snapshot, streamed as it is decrypted (`restic dump`).
    * `done` rejects if restic fails, even after some bytes were read. */
   async open(repository: Repository, snapshot: string, file: string): Promise<{ stream: import('node:stream').Readable; done: Promise<void>; stop: () => void }> {
@@ -602,13 +681,9 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
       const rewrite = async (name: string, filter: string[]) => {
         // A part that is already the whole snapshot is not rewritten: restic says so.
         if ((name === ROOT_PART ? !folders.length : !loose && folders.length === 1)) { made.push({ name, snapshot }); return; }
-        const run = await this.onHost(repository, 'append', false, ['rewrite', snapshot, ...filter, '-v', '--retry-lock', SAVE_LOCK_WAIT], { key: 'host' });
-        if (run.code !== 0) throw resticFailure(run, 'splitting the resource into parts');
-        const short = /saved new snapshot ([0-9a-f]{8,64})/.exec(`${run.stdout}\n${run.stderr}`)?.[1];
-        if (!short) { made.push({ name, snapshot }); return; }
-        const full = (await this.deps.store.listRepositoryFiles(repository.name, 'snapshots')).map((file) => file.name).filter((id) => id.startsWith(short));
-        if (full.length !== 1) throw new Error('splitting the resource into parts failed: restic\'s new snapshot is not listed');
-        made.push({ name, snapshot: full[0]! }); fresh.push(full[0]!);
+        const rewritten = await this.rewrite(repository, snapshot, filter, false, 'splitting the resource into parts');
+        if (!rewritten) { made.push({ name, snapshot }); return; }
+        made.push({ name, snapshot: rewritten }); fresh.push(rewritten);
       };
       for (const [index, folder] of folders.entries()) {
         const include = path.join(scratch, `include-${index}`);
@@ -899,6 +974,41 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
    * made them: before, its forget met another world's save holding the
    * repository and failed it with exit 11 (pramana, 2026-10-14: hibernations,
    * parks and sub-task preparations). */
+  /** `snapshot` rewritten through `filter` on this host (new trees only, no
+   * data moves): the new snapshot's id, or undefined when restic found
+   * nothing to change. */
+  private async rewrite(repository: Repository, snapshot: string, filter: string[], quota: boolean, what: string): Promise<string | undefined> {
+    const run = await this.onHost(repository, 'append', quota, ['rewrite', snapshot, ...filter, '-v', '--retry-lock', SAVE_LOCK_WAIT], { key: 'host' });
+    if (run.code !== 0) throw resticFailure(run, what);
+    const short = /saved new snapshot ([0-9a-f]{8,64})/.exec(`${run.stdout}\n${run.stderr}`)?.[1];
+    if (!short) return undefined;
+    const full = (await this.deps.store.listRepositoryFiles(repository.name, 'snapshots')).map((file) => file.name).filter((id) => id.startsWith(short));
+    if (full.length !== 1) throw new Error(`${what} failed: restic's new snapshot is not listed`);
+    return full[0]!;
+  }
+
+  /** A snapshot of a folder with nothing in it (every file deleted, or only
+   * what is never saved left). restic saves none ("snapshot is empty") but
+   * rewrites one down to nothing: this host saves a folder holding one empty
+   * folder, rewrites it without that folder and discards the first. */
+  private async emptySnapshot(repository: Repository, options: ResticRunOptions & { quota: boolean }): Promise<ResticCapture> {
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-empty-'));
+    try {
+      fs.mkdirSync(path.join(scratch, 'empty'));
+      return await this.saving(repository, `host:${options.key}:empty`, options, async () => {
+        const saved = await this.onHost(repository, 'append', options.quota, [...backupArgs(), '.'], { key: 'host', cwd: scratch,
+          ...(options.checkContinue ? { checkContinue: options.checkContinue } : {}) });
+        if (saved.code !== 0) throw resticFailure(saved, 'saving the resource');
+        const placeholder = captureOf(saved.stdout).snapshot;
+        const empty = await this.rewrite(repository, placeholder, ['--exclude', '/empty'], options.quota, 'saving the resource');
+        await this.discard(repository, [placeholder]);
+        if (!empty) throw new Error('saving the resource failed: restic did not empty the snapshot');
+        options.onProgress?.({ files: 0, totalFiles: 0, bytes: 0, totalBytes: 0 });
+        return { snapshot: empty, files: 0, bytes: 0, added: 0 };
+      });
+    } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+  }
+
   async discard(attachment: Repository, snapshots: string[]): Promise<void> {
     for (const snapshot of new Set(snapshots))
       await this.deps.store.kvSet(`${DISCARD_PREFIX}${attachment.name}:${snapshot}`, String(Date.now()));
@@ -1125,6 +1235,7 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
     // as the attempt whose restic may still run in the world.
     const run = await (options.dryRun ? save() : this.saving(attachment, `${place.world.handle.id}:${options.key}`, options, save))
       .finally(() => list && place.world.exec('rm', ['-f', '--', list], { cwd: place.world.handle.root }).catch(() => undefined));
+    if (run.code !== 0 && /snapshot is empty/.test(`${run.stdout}\n${run.stderr}`)) throw new NothingToSave(resticFailure(run, 'saving the resource'));
     if (run.code !== 0) throw resticFailure(run, 'saving the resource');
     const summary = summaryOf(run.stdout);
     return { ...captureOf(run.stdout, options.dryRun), changed: Number(summary.files_new ?? 0) + Number(summary.files_changed ?? 0) > 0 };
@@ -1333,6 +1444,11 @@ const MERGE_TREE = `merge() { local s="$1" d="$2" e n; shopt -s dotglob nullglob
     elif [ -d "$e" ] && [ ! -L "$e" ] && [ -d "$d/$n" ] && [ ! -L "$d/$n" ]; then merge "$e" "$d/$n" || return 1
     fi
   done; }`;
+
+/** restic found nothing to save in the place: no snapshot was made. */
+class NothingToSave extends Error {
+  constructor(readonly failure: Error) { super(failure.message); }
+}
 
 function backupArgs(parent?: string, connections = CONNECTIONS): string[] {
   // Inode and ctime differ in every world a resource is restored into; the

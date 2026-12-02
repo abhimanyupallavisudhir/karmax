@@ -23,6 +23,10 @@ import type { GithubProjectWebhookEvent, GithubWebhookResult } from './github-ap
 /** The marker that a project has (or had, and deleted) its recovery task. */
 export const recoverySeriesKey = (projectId: string) => `github:recovery-series:${projectId}`;
 
+/** A workflow failure's event key: one per run (or incident), whoever reports it. */
+export const workflowFailureKey = (payload: Pick<GithubProjectWebhookEvent['payload'], 'repositoryId' | 'runId' | 'incidentKey'>) =>
+  `workflow:${payload.repositoryId}:${payload.incidentKey ?? payload.runId}`;
+
 // The repair task is one of the task store's automations (src/domain/task-store.ts).
 export { RECOVERY_PROMPT, RECOVERY_TITLE, RECOVERY_TRIGGER } from '../domain/task-store.js';
 
@@ -41,7 +45,8 @@ export class GithubEvents {
     return recorded + await this.recordFailures(result.projectEvents ?? []);
   }
 
-  /** Workflow failures from a delivery or the deployment monitor. The incident
+  /** Workflow failures from a delivery, the deployment monitor or landing
+   *  (src/integrations/shared-ci-failures.ts). The incident
    *  key collapses check_run/workflow_run deliveries and repeated monitor polls. */
   async recordFailures(events: GithubProjectWebhookEvent[]): Promise<number> {
     let recorded = 0;
@@ -55,7 +60,7 @@ export class GithubEvents {
       await this.ensureRecoveryTask(event.projectId, organizationId);
       const { duplicate } = await this.deps.api.ingestProjectEvent(
         { organizationId, projectId: event.projectId, source: 'github', origin: 'external', hops: 0 },
-        { type: event.type, key: `workflow:${event.payload.repositoryId}:${incident}`,
+        { type: event.type, key: workflowFailureKey(event.payload),
           ...(event.payload.url ? { subject: event.payload.url } : {}), payload: event.payload as unknown as Record<string, unknown> });
       if (!duplicate) recorded++;
     }

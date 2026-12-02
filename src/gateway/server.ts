@@ -1,12 +1,16 @@
+import { once } from 'node:events';
 import { computerDefaults, saveOrganizationComputer, saveProjectComputer, splitComputerValues } from '../platform/computer-settings.js';
-import { ASK_SETTINGS, ASK_TARGETS, askTarget } from '../domain/coordinator.js';
-import { CEO_CREDENTIAL_GRANTS, CEO_PRINCIPAL, ceoAuthorization, ceoScopeOf, ensureCeo } from '../platform/ceo.js';
+import { ASK_SETTINGS, ASK_TARGETS, askTarget, coordinatorRolePrompt, COORDINATOR_ROLE_VERSION } from '../domain/coordinator.js';
+import { CEO_CREDENTIAL_GRANTS, CEO_PRINCIPAL, ceoAuthorization, ceoScopeOf, coordinatorRoleKind, ensureCeo } from '../platform/ceo.js';
+import { taskPath } from '../domain/console-links.js';
 import { type AutonomyScope, type ProjectAutonomy } from '../domain/autonomous-projects.js';
 import { machineWaits, type MachineWait } from '../world/machine-wait.js';
 import { REPOSITORY_ROUTE } from '../world/resource-repository.js';
 import { clientAddress, ClientRequestLimits } from './client-address.js';
 import { parseDay, SiteAnalytics, siteAnalyticsReport } from '../platform/site-analytics.js';
 import { beaconSource, crawlerOf } from '../domain/site-analytics.js';
+import { checkForm, fillFormTemplate, formValues, messageFormPolicy } from '../domain/message-forms.js';
+import { pageOfResult } from '../domain/search.js';
 import { keepAuthorized, socketLifetime } from './socket-lifetime.js';
 import type { PasskeyCredential } from '../autonomy/passkey.js';
 import { ExecutionOutput } from './execution-output.js';
@@ -15,8 +19,9 @@ import { AsyncInterval } from '../util/async-interval.js';
 import * as __asyncCollections from '../util/async-collections.js';
 import { GatewayMetrics, type MemorySource } from './metrics.js';
 import { MIME, ARTIFACT_MIME } from '../store/artifact-mime.js';
-import { assetExists, MATHJAX_SCRIPT_SOURCE, serveStaticAsset, staticAssetRevision, unpublishedAsset } from './static-assets.js';
+import { assetExists, MATHJAX_SCRIPT_SOURCE, serveStaticAsset, staticAssetRevision, unpublishedAsset, versionedAssets } from './static-assets.js';
 import { announceChangedPages, indexNowKeyFile } from './indexnow.js';
+import { DesktopReleases, serveDesktopDownload } from './desktop-downloads.js';
 import { LANDING_TAGLINE, llmsFullText, llmsPageList, markdownSource, policySlugOf, publicBody, publicEntries, publicHead, publicPath, resolvePublicRoute, robotsTxt, sitemapXml, type PublicPageContext, type PublicRoute } from './public-pages.js';
 import { SwrCache } from '../util/swr-cache.js';
 import { MAX_REVIEW_ARTIFACT_BYTES, savedReviewArtifact } from '../store/review-artifacts.js';
@@ -31,13 +36,16 @@ import { McpConnections, validateMcpSelection } from '../mcp/connections/store.j
 import { registrySearch } from '../mcp/connections/registry.js';
 import { beginOAuth, finishOAuth, mcpClientMetadata, MCP_CLIENT_METADATA_PATH } from '../mcp/connections/oauth.js';
 import { AppGrants, isAppBearer, sessionCapabilities, type AppGrant } from '../auth/app-grants.js';
+import { SignOutEverywhere } from '../platform/sign-out-everywhere.js';
 import { OAuthServer } from '../auth/oauth-server.js';
 import { OAuthRoutes, appGrantRouteCapability } from './oauth-routes.js';
 import { publicModelFetch, publicUrl } from '../mcp/connections/http.js';
 import { sharingPolicy, currentShare, createShare, revokeShare, publicShare, publicConversationHtml } from './conversation-sharing.js';
 import http from 'node:http';
-import { ServiceConnections, ConnectionError, connectionOutcome } from '../integrations/service-connections.js';
-import { OPEN_CONNECTION } from '../integrations/connection-requests.js';
+import { ServiceConnections, ConnectionError, type ServiceConnection } from '../integrations/service-connections.js';
+import { scopeLabels } from '../domain/oauth-scopes.js';
+import { ELICITATION_PREFIX, McpElicitations, type McpElicitation } from '../platform/mcp-elicitations.js';
+import { CONNECTION_CARD, OPEN_CONNECTION } from '../integrations/connection-requests.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -49,6 +57,7 @@ import { KarmaxApi, CapabilityError, ValidationError } from '../platform/api.js'
 import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PushSubscriptionRecord, TaskRecord, TaskView, WorldProviderConnection } from '../domain/types.js';
 import { BRAND_FILES, brandIconOf, isBrandIcon, isSkin, isTaskList, siteNameError, siteNameOf, skinOf, taskListOf, BRAND } from '../domain/brand.js';
 import { Store } from '../store/db.js';
+import { publicErrorMessage } from '../domain/public-error.js';
 import { ProjectTransfers, ProjectTransferError } from '../platform/project-transfer.js';
 import { AttachmentStore, AttachmentError, MAX_FILE_BYTES, MAX_IMAGE_BYTES } from '../store/attachments.js';
 import { ConversationImportError, MAX_CONVERSATION_IMPORT_BYTES } from '../store/conversation-imports.js';
@@ -58,13 +67,16 @@ import { TokenAuthority, type ScopedToken } from '../platform/tokens.js';
 import { resolveAuthorizationSummary } from '../platform/authorization-summary.js';
 import { participantAuthorization } from '../platform/agent-authority.js';
 import { compactTaskView, platformRequestPathError } from '../platform/platform-request.js';
-import { CONVERSATION_WINDOW_MAX, conversationSlice, conversationWindowSize, windowedConversation } from '../platform/conversation-window.js';
+import { CONVERSATION_WINDOW_MAX, conversationAfter, conversationAround, conversationSlice, conversationWindowSize, windowedConversation } from '../platform/conversation-window.js';
 import { ContributionRegistry } from '../contrib/registry.js';
 import { Overlays } from '../store/overlays.js';
 import { manifest } from '../contrib/manifests.js';
 import { LOCAL_WORLD_KINDS, NO_COMPUTER, isComputerless, machineShape, runsOnHost } from '../domain/computer.js';
 import { projectSettingsFor, globalSettingsFor, settingsToProjectConfig, resolveParams, effectiveRepos } from '../platform/params.js';
 import { defaultProvider } from '../agent/adapters.js';
+import { exportLocalOpenCodeSession } from '../agent/fork-at.js';
+import { hostAcpSessionFile, readHostAcpSession } from '../agent/remote-acp.js';
+import { validAcpSessionId } from '../agent/remote-process.js';
 import { findProviderSession } from '../agent/fork.js';
 import { localCodexFiles } from '../agent/codex-history-files.js';
 import { validCodexSessionId } from '../agent/codex-history.js';
@@ -92,13 +104,16 @@ import { validGitBranch } from '../util/git-ref.js';
 import { HOSTED_GIT_ROUTE, hostedRepositoryUrl, isHostedRepository, isValidHostedName, landsByPushOnTavya } from '../domain/hosted-repository.js';
 import { materializeGitCredential } from '../world/git-credential.js';
 type Repository = import('../domain/types.js').Repository;
-import { projectArtifactGallery, type GalleryArtifact } from '../platform/artifact-gallery.js';
-import { FileAccessError, FileNotFoundError, ProjectFiles, projectRepositoryCredential, splitPath, type FileNode, type FileView, type OpenedFile } from '../world/project-files.js';
-import { CHANGE_LIMITS, FileConflictError, ProjectFileChanges, type FileChange, type FileKeeping } from '../world/project-file-changes.js';
+import { projectArtifactGallery, projectBookmarkGallery, type GalleryEntry } from '../platform/artifact-gallery.js';
+import { checkOfflinePins, OFFLINE_CHECK_MAX } from '../world/offline-files.js';
+import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, projectRepositoryCredential, splitPath, type FileNode, type FileView, type OpenedFile } from '../world/project-files.js';
+import { attemptKey, filesViewOpens, linkedTaskView, listTaskBranchViews, projectTaskByKey, taskBranchView, taskViewLabel } from '../platform/task-branch-views.js';
+import { CHANGE_LIMITS, FileConflictError, ProjectFileChanges, type FileChange, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
 import { createFileShare, currentFileShare, projectFileShares, publicFileShare, publicFilesHtml, revokeFileShare, type FileShare } from './file-sharing.js';
 import { cliVersionOf, olderVersion } from '../domain/cli-version.js';
-import { ResourceTooLargeError, WorkspaceConflict, WorldNotRunningError } from '../world/resources.js';
-import { acpModels, claudeModelCatalog, claudeModels, codexModelCatalog, codexModels, opencodeModels, openCodeKeyModels, mergeModels,
+import { ResourceTooLargeError, WorkspaceConflict, WorldNotRunningError, changesToPublish, reviewedResource } from '../world/resources.js';
+import { acpModels, ANTIGRAVITY_MODELS, KIMI_CODE_MODELS, claudeModelCatalog, claudeModels, codexModelCatalog, codexModels, KIMI_HARNESS_MODELS, opencodeModels,
+  openCodeKeyModels, openCodeLoginModels, mergeModels,
   modelDiscoveryFailureReason, type ModelCatalog } from '../agent/models.js';
 import { ARTIFICIAL_ANALYSIS_KEY_ENV, ArtificialAnalysis, toBenchmarks, type ModelBenchmarks } from '../agent/model-benchmarks.js';
 import type { IdentityService } from '../auth/identity.js';
@@ -110,18 +125,22 @@ import { PLATFORM_API_CATALOG } from '../platform/catalog.js';
 import { EXPLANATIONS_ENABLED, RESOLVE_AGENT_ENABLED } from '../config/features.js';
 import { hostLocal } from '../config/deployment.js';
 import { releaseRevision } from '../config/revision.js';
-import { FEATURE_FLAGS } from '../config/feature-flags.js';
-import { enabledFeatures, hasEarlyAccess, isRolloutStage, rolloutStages, setEarlyAccess, setRolloutStage } from '../platform/early-access.js';
-import { apiKeyEnv, canonicalModelProvider, credentialAliases, isAgentProvider, isLoginProvider, MODEL_PROVIDERS } from '../agent/provider-registry.js';
+import { FEATURE_FLAGS, flagTermsTip } from '../config/feature-flags.js';
+import { enabledFeatures, featureEnabled, hasEarlyAccess, isRolloutStage, rolloutStages, setEarlyAccess, setRolloutStage } from '../platform/early-access.js';
+import { apiKeyEnv, canonicalModelProvider, credentialAliases, HARNESS_FLAGS, isAgentProvider, isLoginProvider, MODEL_PROVIDERS, OPENCODE_SUBSCRIPTIONS,
+  openCodeSubscription, planAllowed, planFlag, profilePlanFlag } from '../agent/provider-registry.js';
 import { WorldRegistry } from '../world/registry.js';
 import { worldHandleForView } from '../world/resolve.js';
+import { AGENT_DIAGNOSTIC_ROLES, readAgentDiagnostics } from '../agent/home-diagnostics.js';
 import { LocalObjectStore, type ObjectStore } from '../store/objects.js';
 import { ConversationExportExpired, createCodexConversationExport, readCodexConversationExport } from '../store/conversation-exports.js';
 import type { AccessMode, AccessStatus, VaultFieldName, VaultItem, VaultItemType } from '../autonomy/vault-items.js';
 import { localTaskBrowserUrl, WORLD_CDP_URL } from '../autonomy/task-browser.js';
 import { newId } from '../util/id.js';
-import { DurableEventFanout, type FanoutAudience } from './fanout.js';
-import { ChangeNotices, changeNoticeFor, clientId, writtenScope } from './change-notices.js';
+import { DurableEventFanout, MAX_RESUME_EVENTS, type FanoutAudience, type FanoutSubscription } from './fanout.js';
+import { APPLE_APP_SITE_ASSOCIATION_PATH, ASSET_LINKS_PATH, appLinkSettings, appStores, appleAppSiteAssociation, assetLinks, parseAppLinkSettings,
+  saveAppLinkSettings } from '../platform/app-links.js';
+import { ChangeNotices, changeNoticeFor, clientId, filesChangedByEvent, filesChangedByRequest, writtenScope, type NumberedNotice } from './change-notices.js';
 import { affects, authorityChanged, authoritySeq, changedSince, onAuthorityChange, type AuthorityChange, type AuthoritySubject } from '../store/authorization-epoch.js';
 import { AGENT_MAIL_MAX_BYTES, MAIL_FROM_HEADER, MAIL_SIGNATURE_HEADER, MAIL_TO_HEADER, verifyMail } from '../edge/agent-mail-signature.js';
 import { configuredPreviewOrigin, hashPreviewToken, newPreviewToken, previewCookieHeader,
@@ -140,6 +159,8 @@ import { ensureProjectWikiRemote, moveProjectWikiToGithub } from '../wiki/projec
 import { worldRepos, worldWorkingDirectory, worldWorkingRelativePath, type WorldHandle } from '../world/types.js';
 import { enumerateCredentials, normalizePolicy, resolveCredentials } from '../platform/credentials.js';
 import { clientWentAway, errorStatus } from './error-status.js';
+import { decidedText, decidingPrincipal, withDecisionMaker } from '../platform/decision-maker.js';
+import { ELICITATION_POLICY_LABELS, elicitationPolicy, isElicitationPolicy, loosens, setElicitationPolicy } from '../platform/elicitation-policy.js';
 import { defaultAgentProfile, projectReadiness, usableAgentCredentials, type ReadinessDeps } from '../platform/readiness.js';
 import { errorReporter, reportError, reportFromPerson } from '../platform/error-reports.js';
 import { errorReportSettings, saveErrorReportSettings } from '../platform/error-fixer.js';
@@ -233,9 +254,13 @@ export interface GatewayDeps {
   pushKeys?: () => Promise<import('../collaboration/web-push.js').VapidKeyPair>;
   /** The phone apps' native push (FCM; src/collaboration/native-push.ts): usable once its Firebase key is set. */
   nativePush?: import('../collaboration/native-push.js').NativePush;
+  /** The desktop apps' push over their `/ws` connections (src/collaboration/desktop-push.ts), shared with the push adapter. */
+  desktopPush?: import('../collaboration/desktop-push.js').DesktopPushSockets;
   remoteAccess?: RemoteAccessController;
   /** Fetches OAuth client ID metadata documents (default: the outbound SSRF guard). */
   oauthMetadataFetch?: typeof fetch;
+  /** The desktop apps' releases behind /download/desktop/ (default: GitHub, KARMAX_DESKTOP_RELEASES_REPO). */
+  desktopReleases?: DesktopReleases;
   /** Model benchmarks for the model picker (default: the bundled snapshot,
    *  refreshed daily when ARTIFICIAL_ANALYSIS_API_KEY is set). */
   artificialAnalysis?: ArtificialAnalysis;
@@ -254,7 +279,7 @@ export interface GatewayDeps {
 export function routeCapability(method: string, p: string, url?: URL): KnownCapability | 'none' | undefined {
   const read = method === 'GET';
   if (p === '/api/connections/config') return read ? 'credential:read' : 'settings:write';
-  if (p.startsWith('/api/connections')) return p.endsWith('/execute') || p === '/api/connections/request' ? 'connection:use' : 'credential:read';
+  if (p.startsWith('/api/connections')) return p.endsWith('/execute') || p.endsWith('/resources/read') || p === '/api/connections/request' ? 'connection:use' : 'credential:read';
   if (/^\/api\/organizations\/[^/]+\/conversation-sharing$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   if (/^\/api\/organizations\/[^/]+\/early-access$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   if (p === '/api/settings/feature-flags') return read ? 'settings:read' : 'settings:write';
@@ -274,10 +299,14 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (p === '/api/metrics') return 'diagnostic:read';
   if (p.startsWith('/api/processes')) return read ? 'process:read' : 'process:kill';
   if (p === '/api/users/erasure-cases' || /^\/api\/users\/[^/]+\/erasure(?:\/export)?$/.test(p)) return 'user:write';
+  // What it would stop lists someone's tasks everywhere: as much as doing it.
+  if (/^\/api\/users\/[^/]+\/sign-out-everywhere$/.test(p)) return 'user:write';
   if (p.startsWith('/api/users')) return read ? 'user:read' : 'user:write';
   // Anyone signed in may report an error they saw (wiki features/error-reports);
   // a task's is read from the task, which the handler checks they can see.
   if (p === '/api/error-reports' && !read) return 'none';
+  // The save it relays is checked as its own request (Gateway.asCaller).
+  if (p === '/api/message-forms/save' && !read) return 'none';
   if (p === '/api/user/export' || p === '/api/user/default-organization' || p === '/api/user/preferences' || p === '/api/user/paid-subscriptions' || p === '/api/user/plans'
     || p === '/api/user/onboarding' || p === '/api/user/onboarding/reset' || p === '/api/user/account-deletion-request') return 'none';
   // A signed-in person always owns their own Git identity. It is not an
@@ -289,6 +318,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (p === '/api/chat-links' || p === '/api/chat-links/pending' || /^\/api\/user\/chat-links(?:\/[^/]+)?$/.test(p)) return 'none';
   // A person's own devices, and the public key they subscribe with.
   if (p === '/api/push/key' || /^\/api\/user\/push-subscriptions(?:\/[^/]+)?$/.test(p)) return 'none';
+  // The person's own sessions and work; the handler requires unscoped personal access.
+  if (p === '/api/user/sign-out-everywhere') return 'none';
   if (p === '/api/invitations/accept') return 'none';
   if (p.startsWith('/api/inbox')) return read ? 'inbox:read' : 'inbox:write';
   if (p === '/api/organization-directory' && read) return 'none';
@@ -331,6 +362,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/organizations\/[^/]+\/github\/(?:authorize|install-url|connect-existing|refresh|identity)/.test(p)) return read ? 'repository:read' : 'repository:write';
   if (/^\/api\/organizations\/[^/]+\/git-connections/.test(p)) return read ? 'repository:read' : 'repository:write';
   if (/^\/api\/organizations\/[^/]+\/teams/.test(p)) return read ? 'team:read' : 'team:write';
+  // Even what it would stop is the member's work: for those who may change members.
+  if (/^\/api\/organizations\/[^/]+\/members\/[^/]+\/sign-out-everywhere$/.test(p)) return 'organization:member:write';
   if (/^\/api\/organizations\/[^/]+\/(members|invitations)/.test(p)) return read ? 'organization:member:read' : 'organization:member:write';
   // A full-tenant export dumps every project, the whole tasks table (prompts and
   // results included), memberships, settings and executions. `organization:read`
@@ -357,6 +390,10 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // OpenRouter connection: the capability of using a connected app.
   if (/^\/api\/organizations\/[^/]+\/generations(?:\/|$)/.test(p)) return 'connection:use';
   if (p === '/api/generation-models' && read) return 'none';
+  // Dictation (wiki features/push-and-voice § Server-side dictation): anyone of
+  // the organization, since it only turns their own voice into their own words;
+  // its few cents a minute are on the organization's credit, rate-limited per person.
+  if (p === '/api/speech/transcriptions') return 'organization:read';
   if (/^\/api\/projects\/[^/]+\/wiki(?:\/|$)/.test(p)) return read ? 'project:read' : 'skill:write';
   if (/^\/api\/projects\/[^/]+\/avatar-settings$/.test(p)) return read ? 'project:read' : 'project:settings:write';
   if (/^\/api\/projects\/[^/]+\/avatars(?:\/[^/]+)?$/.test(p)) return read ? 'project:read' : 'task:create';
@@ -451,7 +488,9 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // read, whatever the method; saving one is a settings write (or a task edit).
   if (/^\/api\/projects\/[^/]+\/workspace$/.test(p) || /^\/api\/projects\/[^/]+\/git-credential$/.test(p)) return 'repository:read';
   // The Files page: data under it also needs project:settings:read, checked there.
-  if (/^\/api\/projects\/[^/]+\/files(?:\/raw|\/views)?$/.test(p)) return 'repository:read';
+  if (/^\/api\/projects\/[^/]+\/files(?:\/raw|\/views|\/manifest)?$/.test(p)) return 'repository:read';
+  // The apps' offline files (wiki features/offline-files): each pin's project is authorized in the handler.
+  if (p === '/api/offline-files/check' && method === 'POST') return 'none';
   // Changing Files: who may write where (a task's world, a branch) is decided there.
   if (/^\/api\/projects\/[^/]+\/files\/(?:changes|uploads(?:\/[^/]+)?|plan)$/.test(p)) return 'repository:read';
   if (/^\/api\/tasks\/[^/]+\/file-location$/.test(p)) return 'task:read';
@@ -462,6 +501,9 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/projects\/[^/]+\/secrets\/values$/.test(p)) return 'project:secret:use';
   if (/^\/api\/projects\/[^/]+\/resources\/[^/]+\/read-grant$/.test(p)) return 'project:settings:read';
   if (/^\/api\/tasks\/[^/]+\/workspace$/.test(p) || /^\/api\/tasks\/[^/]+\/resources\/[^/]+\/read-grant$/.test(p)) return 'task:read';
+  // A fixed, read-only look at what the task's agents left in its world: what
+  // diagnosing a live task needs, without exec's task:edit (any command).
+  if (/^\/api\/tasks\/[^/]+\/agent-diagnostics$/.test(p) && read) return 'diagnostic:read';
   if (/^\/api\/tasks\/[^/]+\/resources\/[^/]+\/append-grant$/.test(p) || /^\/api\/tasks\/[^/]+\/(?:import-local|exec)$/.test(p)) return 'task:edit';
   if (/^\/api\/projects\/[^/]+\/(?:repositories|repository-sources|checkout)(?:\/|$)/.test(p))
     return read ? 'repository:read' : 'repository:write';
@@ -474,12 +516,21 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/projects\/[^/]+\/readiness$/.test(p)) return 'task:read';
   // Making a project run itself rewrites its Task defaults (wiki features/autonomy).
   if (/^\/api\/projects\/[^/]+\/autonomy$/.test(p)) return read ? 'project:read' : 'project:settings:write';
+  // A co-ordinator's default role text, for the task form (wiki features/coordinator § Role prompt).
+  if (/^\/api\/projects\/[^/]+\/coordinator-role$/.test(p)) return 'project:read';
   if (/^\/api\/projects\/[^/]+\/tasks/.test(p)) return read ? 'task:read' : 'task:create';
   // Project events: reading needs the event stream; emitting can start runs.
   if (/^\/api\/projects\/[^/]+\/events$/.test(p)) return read ? 'task:event:read' : 'task:create';
   if (p === '/api/events' && !read) return 'task:create';
   if (/^\/api\/project-events\/[^/]+$/.test(p)) return 'task:event:read';
   if (/^\/api\/tasks\/[^/]+\/follow-up-triggers(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:edit';
+  // A task's to-do list (wiki features/task-todos): whoever may message it may change it.
+  if (/^\/api\/tasks\/[^/]+\/todos(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:conversation:message';
+  // A task's bookmarks (wiki features/bookmarks): shared pins, changed by whoever may message it.
+  if (/^\/api\/tasks\/[^/]+\/bookmarks(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:conversation:message';
+  // An MCP server's question to a person (wiki features/mcp-elicitation): whoever reads the task sees it;
+  // the handler lets only the people it asks answer, in a live session.
+  if (/^\/api\/tasks\/[^/]+\/elicitations(?:\/[^/]+(?:\/dismiss)?)?$/.test(p)) return 'task:read';
   // A series' keys: a run of the series may correct them, so the API decides who may write.
   if (/^\/api\/tasks\/[^/]+\/keys$/.test(p)) return 'task:read';
   if (/^\/api\/projects\/[^/]+\/(?:task-store|automations)(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:create';
@@ -512,6 +563,7 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/\/artifacts(?:\/promote)?$/.test(p) || /^\/api\/artifacts\//.test(p)) return read ? 'task:read' : 'task:review:execute';
   if (/\/preview-leases$/.test(p) || /^\/api\/preview-leases\//.test(p)) return read ? 'task:read' : 'task:review:execute';
   if (/\/signal$/.test(p) || /^\/api\/tasks\/[^/]+\/agents\/[^/]+\/stop$/.test(p)) return 'task:signal';
+  if (/^\/api\/tasks\/[^/]+\/pending-messages$/.test(p)) return 'task:conversation:read';
   if (/^\/api\/tasks\/[^/]+\/messages(?:\/[^/]+)?$/.test(p)) return 'task:conversation:message';
   if (/\/escalate$/.test(p)) return 'task:escalate';
   if (p.startsWith('/api/tasks/')) return read ? 'task:read' : method === 'DELETE' ? 'task:delete' : 'task:edit';
@@ -590,6 +642,19 @@ async function storedConversationSession(store: Store, taskId: string, intentId:
     if (source) return { id, provider, home: home ?? providerHomeFromSessionFile(provider, source), source };
   }
   return { id, provider: hinted ?? metadataProvider, home };
+}
+
+/** An OpenCode agent's session, which is kept as its export (a cloud world's)
+ * or in this machine's own OpenCode: `opencode import` takes it as it is. */
+async function storedOpenCodeSession(store: Store, taskId: string, role: string):
+  Promise<{ id: string; available: boolean; read: () => Promise<Buffer | undefined> } | undefined> {
+  const id = (await store.kvGet(`session:${taskId}:${role}`)) || undefined;
+  let meta: { provider?: string; home?: string } = {};
+  try { meta = JSON.parse((await store.kvGet(`sessionmeta:${taskId}:${role}`)) ?? '{}'); } catch { /* legacy metadata */ }
+  if (!id || meta.provider !== 'opencode' || !validAcpSessionId(id)) return undefined;
+  const kept = fs.existsSync(hostAcpSessionFile('opencode', id));
+  return { id, available: kept || !store.hosted,
+    read: async () => readHostAcpSession('opencode', id) ?? (store.hosted ? undefined : await exportLocalOpenCodeSession(meta.home || undefined, id)) };
 }
 
 function requestHeaders(headers: Record<string, string | string[] | undefined>): Headers {
@@ -730,6 +795,11 @@ export function toPublicPayload(value: unknown): unknown {
     out[key] = toPublicPayload(item);
   }
   if (taskView) {
+    // A failure a task waits on is shown as every error answer is: in plain
+    // words, without the command that failed or this server's folders.
+    const waiting = out.waitingFor as { reason?: unknown; detail?: unknown } | undefined;
+    if (waiting?.reason === 'error' && typeof waiting.detail === 'string')
+      out.waitingFor = { ...waiting, detail: publicErrorMessage(waiting.detail, serverRoots()) };
     // A task without a computer has no workspace: no terminal, files or previews.
     out.worldAvailable = !(handle && isComputerless(handle.kind)) && Boolean(handle || input.worldPath);
     if (handle) {
@@ -745,6 +815,11 @@ export function toPublicPayload(value: unknown): unknown {
     }
   }
   return out;
+}
+
+/** The folders this server keeps its own things in, never named to a caller (publicErrorMessage). */
+function serverRoots(): string[] {
+  return [paths().home, paths().content, os.tmpdir(), process.cwd()];
 }
 
 /** Conventional gateway port. If it's taken we walk upward (findFreePortFrom),
@@ -765,6 +840,8 @@ const CONSOLE_CLIENT_HEADER = 'x-tavya-client';
 /** A browser's event socket can die without a close (sleep, network change,
  * NAT expiry). Each side checks the other this often: the gateway with protocol
  * pings, the console with an application `ping` it can see answered. */
+/** Messages a /ws client may send before the gateway has authorized it; more are dropped. */
+const EARLY_SOCKET_MESSAGES = 16;
 const EVENT_SOCKET_PING_MS = 30_000;
 /** Past this much unsent data a socket gets only the latest streamed text. */
 const LIVE_OUTPUT_BUFFER_BYTES = 64 * 1024;
@@ -772,6 +849,8 @@ const LIVE_OUTPUT_BUFFER_BYTES = 64 * 1024;
 const WATCHED_TASK_EVENTS = new Set(['agent.output', 'timing']);
 /** …and these only from its own project; lifecycle events still reach inbox and insights. */
 const TASK_DETAIL_EVENTS = new Set([...WATCHED_TASK_EVENTS, 'agent.activity', 'conversation.message', 'conversation.explanation']);
+/** The longest an Ask waits for its reply (`waitMs`): a voice assistant's patience. */
+const ASK_REPLY_WAIT_MAX_MS = 10_000;
 const EXPLANATIONS_OFF = 'Explanations are turned off';
 
 const USER_CAPS = ['*'];
@@ -829,6 +908,17 @@ function ssoSession(identity: { oidcProviderId?: string; ssoAvailable: boolean }
     ? { providerId: identity.oidcProviderId, ...(identity.ssoAvailable ? {} : { unavailable: true }) } : null;
 }
 
+/** `merge` of an offline edit's write: where and when it was made, for a copy's name; undefined when malformed. */
+function offlineEditOrigin(raw: unknown): OfflineEditOrigin | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw === true ? {} : undefined;
+  const value = raw as Record<string, unknown>;
+  if (value.device !== undefined && typeof value.device !== 'string') return undefined;
+  if (value.at !== undefined && !Number.isFinite(value.at)) return undefined;
+  if (value.tz !== undefined && !Number.isFinite(value.tz)) return undefined;
+  return { ...(value.device ? { device: String(value.device).slice(0, 80) } : {}), ...(value.at !== undefined ? { at: Number(value.at) } : {}),
+    ...(value.tz !== undefined ? { tz: Number(value.tz) } : {}) };
+}
+
 export class Gateway {
   private sessions = new Map<string, Session>();
   private passwordlessSession?: Promise<{ sid: string; session: Session }>;
@@ -873,7 +963,39 @@ export class Gateway {
   private wikiLocalReady = new Set<string>();
   /** App grants and the OAuth server they come from (`oauth-routes.ts`). */
   private appGrants!: AppGrants;
+  private signOutService?: SignOutEverywhere;
+  private signOutEverywhere(): SignOutEverywhere {
+    return this.signOutService ??= new SignOutEverywhere({ store: this.deps.store, api: this.deps.api, grants: this.appGrants,
+      identity: this.deps.identity });
+  }
+
+  /** An administrator signed someone out everywhere (an installation's) or
+   * stopped what acts for them in `organizationId` (an organization's): they
+   * are told by email, as a security notice. */
+  private async tellSignedOut(req: http.IncomingMessage, userId: string, by: string, organizationId?: string): Promise<void> {
+    try {
+      if (!this.deps.email || !(await this.deps.email.configured())) return;
+      const user = (await this.deps.identity?.userById(userId));
+      if (!user?.email) return;
+      const site = (await this.siteName);
+      const organization = organizationId ? (await this.deps.store.getOrganization(organizationId))?.name ?? 'an organization' : undefined;
+      const who = by.startsWith('user:') ? ((await this.deps.identity?.userById(by.slice(5)))?.name ?? 'An administrator') : 'An administrator\'s agent';
+      const link = `${this.publicUrl(req)}/`;
+      const { emailHtml } = await import('../auth/identity.js');
+      const [subject, heading, text, next] = organization
+        ? [`Your tasks in ${organization} were stopped`, 'Your tasks were stopped',
+          `${who}, an administrator of ${organization}, stopped every task there that acted for you and revoked your tokens for it.`,
+          'Authorize again what you want to keep:']
+        : [`You were signed out of ${site} everywhere`, 'You were signed out everywhere',
+          `${who}, an administrator of ${site}, signed you out everywhere. Your tasks that acted for you have stopped.`,
+          'Sign in again to carry on, and authorize again what you want to keep:'];
+      await this.deps.email.send({ to: user.email, subject, text: `${text}\n\n${next}\n\n${link}`,
+        html: emailHtml(heading, text, organization ? 'Open' : 'Sign in', link,
+          'If you did not expect this, reply to your administrator.', site) });
+    } catch (error) { console.error('[sign-out] notice failed:', error instanceof Error ? error.message : error); }
+  }
   private oauthRoutes!: OAuthRoutes;
+  private desktopReleases!: DesktopReleases;
   /** Marks the remote MCP server's loopback `/api` calls as this gateway's own. */
   private loopbackSecret = crypto.randomBytes(24).toString('hex');
   private loopbackUrl?: string;
@@ -905,6 +1027,7 @@ export class Gateway {
     const identity = deps.identity;
     this.appGrants = new AppGrants(deps.store, identity ? { sessions: {
       state: (id) => identity.sessionState(id), end: (id) => identity.endSession(id) } } : {});
+    this.desktopReleases = deps.desktopReleases ?? new DesktopReleases({ repo: process.env.KARMAX_DESKTOP_RELEASES_REPO });
     this.oauthRoutes = new OAuthRoutes({ store: deps.store, grants: this.appGrants, authorization: deps.authorization,
       oauth: new OAuthServer(deps.store, this.appGrants, { fetchMetadata: deps.oauthMetadataFetch }),
       hostLocal: () => this.hostLocal,
@@ -932,6 +1055,11 @@ export class Gateway {
     this.reviewActions = new ReviewActionRunner(deps.worlds, deps.store, deps.runners, deps.worldAccess, deps.resources,
       (taskId) => this.taskSecrets(taskId));
     this.fanout = (await DurableEventFanout.create(deps.store, deps.bus));
+    // A task landing or a branch moving changes its project's files (change-notices.ts):
+    // one listener for the whole gateway, whichever process recorded the event.
+    this.fanout.on((event, projectId) => {
+      if (projectId && filesChangedByEvent(event)) return this.filesChanged([projectId]);
+    });
     // Device OAuth finishes in the provider CLI after `/accounts/connect` has
     // returned. Refreshing only in that request races the eventual auth.json and
     // leaves a visibly connected login absent from the runnable coordinator pool.
@@ -986,9 +1114,28 @@ export class Gateway {
     };
   }
 
+  /** Tell the projects' readers their files changed (`area: 'files'`; wiki
+   * features/live-updates): the apps' offline copies re-check their pins. */
+  private async filesChanged(projectIds: Iterable<string>, client?: unknown): Promise<void> {
+    for (const projectId of new Set(projectIds)) {
+      const organizationId = await this.deps.store.projectOrganizationAsync(projectId).catch(() => undefined);
+      const tab = clientId(client);
+      if (organizationId) this.changes.publish({ area: 'files', organizationId, projectId, ...(tab ? { client: tab } : {}) });
+    }
+  }
+
   /** The live event stream (`/ws`): every durable event the caller may read. */
   private async eventStream(ws: import('ws').WebSocket, req: http.IncomingMessage): Promise<void> {
     const lifetime = socketLifetime(ws);
+    // What a console sends as its socket opens (its watch, the desktop app's
+    // push device) arrives while this still reads who the socket is: held
+    // until the handler below listens, or it would be dropped (CI #3338).
+    const early: import('ws').RawData[] = [];
+    let handle: ((data: import('ws').RawData) => Promise<void>) | undefined;
+    ws.on('message', (data: import('ws').RawData) => {
+      if (handle) void handle(data);
+      else if (early.length < EARLY_SOCKET_MESSAGES) early.push(data);
+    });
 
     const url = new URL(req.url ?? '/', 'http://localhost');
     const auth = await this.socketAuth(req, url);
@@ -1015,8 +1162,14 @@ export class Gateway {
     lifetime.add(offTiming);
     if (lifetime.closed) return;
     // What this tab shows (RQ-16). Until it says, it gets every readable event.
-    let watch: { projectId: string | null; taskId: string | null } | undefined;
+    // A page reconnecting names it in the address, so what it missed is
+    // filtered as its live events are.
+    const urlId = (name: string) => url.searchParams.get(name) || null;
+    let watch: { projectId: string | null; taskId: string | null } | undefined =
+      url.searchParams.has('project') || url.searchParams.has('task') ? { projectId: urlId('project'), taskId: urlId('task') } : undefined;
     let answered = true;
+    let forgetPushDevice: (() => void) | undefined;
+    lifetime.add(() => forgetPushDevice?.());
     ws.on('pong', () => { answered = true; });
     const pinger = setInterval(() => {
       try {
@@ -1027,12 +1180,27 @@ export class Gateway {
     }, EVENT_SOCKET_PING_MS);
     pinger.unref?.();
     lifetime.add(() => clearInterval(pinger));
-    ws.on('message', async data => {
+    handle = async (data: import('ws').RawData) => {
       if (data.toString().length > 1024) return;
       try {
         const message = JSON.parse(data.toString());
         if (message?.type === 'ping') {
           if (ws.readyState === WebSocketClient.OPEN) ws.send('{"type":"pong"}');
+          return;
+        }
+        // The desktop app's console names its push device (desktop-push.ts): only its person's own, one per socket.
+        if (message?.type === 'push-device') {
+          const sockets = this.deps.desktopPush;
+          if (!sockets || !person || typeof message.deviceId !== 'string') return;
+          const device = (await this.deps.store.listPushSubscriptions(auth.userId!)).find((entry) => entry.id === message.deviceId);
+          forgetPushDevice?.();
+          forgetPushDevice = undefined;
+          if (device?.kind !== 'desktop' || lifetime.closed) return;
+          forgetPushDevice = sockets.announce(device.id, auth.userId!, (push) => {
+            if (ws.readyState !== WebSocketClient.OPEN || ws.bufferedAmount > 2 * 1024 * 1024) return false;
+            ws.send(JSON.stringify(push));
+            return true;
+          });
           return;
         }
         if (message?.type === 'watch') {
@@ -1043,7 +1211,8 @@ export class Gateway {
         }
         (await delivery.acknowledge(message));
       } catch { /* invalid observation */ }
-    });
+    };
+    for (const data of early.splice(0)) void handle(data);
     const watched = (ev: KarmaxEvent, projectId?: string) => !watch || ev.taskId === watch.taskId
       || (projectId === watch.projectId ? !WATCHED_TASK_EVENTS.has(ev.type) : !TASK_DETAIL_EVENTS.has(ev.type));
     // Decide visibility once and reuse it (LT-15): a streaming agent publishes
@@ -1146,18 +1315,17 @@ export class Gateway {
     let routed: FanoutAudience;
     try { routed = await audience(); } catch { ws.close(1013, 'Try again later'); return; }
     if (lifetime.closed) return;
-    const subscription = this.fanout.on(deliver, () => ws.close(1013, 'Client fell behind; reconnect to refresh'), routed);
-    lifetime.add(subscription);
     // Writes no event describes (change-notices.ts): to the connections of
     // whoever may read what was written, except the tab that wrote it. A
     // person's own state (their inbox) reaches only their own connections.
     const tab = clientId(url.searchParams.get('client'));
     const self = scoped ? resolveCallerIdentity(scoped, auth.userId).humanSubject?.userId : auth.userId;
-    lifetime.add(this.changes.on(async (notice) => {
+    let subscription: FanoutSubscription | undefined;
+    const sendNotice = async (notice: NumberedNotice) => {
       if (ws.readyState !== WebSocketClient.OPEN || (notice.client && notice.client === tab)) return;
       if (notice.personal) { if (notice.personal !== self) return; }
       else {
-        const organizations = subscription.reads();
+        const organizations = subscription?.reads() ?? routed;
         if (!notice.organizationId || (organizations !== 'all' && !organizations.has(notice.organizationId))) return;
         if (scoped?.projectId && notice.projectId !== scoped.projectId) return;
         // What a project holds is its readers'; an organization-wide write
@@ -1165,9 +1333,33 @@ export class Gateway {
         if (notice.projectId ? !(await mayRead(notice.projectId, notice.taskId ?? '').catch(() => false)) : !person) return;
       }
       if (ws.readyState !== WebSocketClient.OPEN || ws.bufferedAmount > 2 * 1024 * 1024) return;
-      const { personal, client: _client, ...scope } = notice;
-      try { ws.send(JSON.stringify({ type: 'changed', ...scope, ...(personal ? { own: true } : {}) })); } catch { /* closing */ }
-    }));
+      const { personal, client: _client, seq, ...scope } = notice;
+      try { ws.send(JSON.stringify({ type: 'changed', ...scope, ...(personal ? { own: true } : {}), cursor: `${this.changes.epoch}:${seq}` })); } catch { /* closing */ }
+    };
+    // Catching up (wiki features/live-updates § Catching up): a page that lost
+    // its socket names the last event and notice it had. It hears what it
+    // missed, then `hello` with where the live stream starts — or, when that
+    // cannot be told (too much, or another gateway process), `resync`, and it
+    // reads again what it shows. Live notices wait for the missed ones.
+    const after = url.searchParams.get('after');
+    const resuming = after !== null;
+    const noticeCursor = url.searchParams.get('notices') ?? '';
+    const missedNotices = resuming ? this.changes.since(noticeCursor) : [];
+    const noticeHead = this.changes.head();
+    const noticesSent = (async () => { for (const notice of missedNotices ?? []) await sendNotice(notice); })();
+    lifetime.add(this.changes.on(async (notice) => { await noticesSent; await sendNotice(notice); }));
+    subscription = this.fanout.on(deliver, () => ws.close(1013, 'Client fell behind; reconnect to refresh'), routed, {
+      // A cursor of another gateway process (a deploy: every page at once)
+      // reads the page again anyway: no use reading the log for it.
+      after: resuming && missedNotices ? Number(after) : -1, limit: MAX_RESUME_EVENTS,
+      caughtUp: async (replayed, head) => {
+        await noticesSent;
+        if (ws.readyState !== WebSocketClient.OPEN) return;
+        const resync = resuming && (!replayed || !missedNotices);
+        try { ws.send(JSON.stringify({ type: 'hello', seq: head, cursor: `${this.changes.epoch}:${noticeHead}`, ...(resync ? { resync } : {}) })); } catch { /* closing */ }
+      },
+    });
+    lifetime.add(subscription);
     // A change to what the socket stands on drops its decisions and finds its
     // organizations again (a failed lookup keeps the previous ones); so does a
     // slow timer, for grants another process wrote.
@@ -1178,7 +1370,7 @@ export class Gateway {
       void (async () => {
         do {
           reachAgain = false;
-          try { const next = await audience(); if (!lifetime.closed) subscription.audience(next); } catch { /* the next change or tick retries */ }
+          try { const next = await audience(); if (!lifetime.closed) subscription!.audience(next); } catch { /* the next change or tick retries */ }
         } while (reachAgain && !lifetime.closed);
       })().finally(() => { reaching = false; });
     };
@@ -1217,7 +1409,17 @@ export class Gateway {
           (await this.deps.store.createGithubInstallState(organizationId, userId, { returnTo: 'connection' })), (await this.githubPublicUrl())),
       });
     }
-    return this.deps.serviceConnections;
+    const service = this.deps.serviceConnections;
+    if (service && !service.elicitations) service.elicitations = this.elicitations();
+    return service;
+  }
+  private elicitationService?: McpElicitations;
+  /** MCP servers' questions to people (wiki features/mcp-elicitation): cards, answers, and telling the agent. */
+  private elicitations(): McpElicitations | undefined {
+    if (!this.deps.broker) return undefined;
+    return this.elicitationService ??= new McpElicitations({ store: this.deps.store, broker: this.deps.broker, authorization: this.deps.authorization,
+      emit: (event) => this.emitTaskEvent(event),
+      tell: (taskId, role, text) => this.deps.api.resumeAfterCredentialDecision(taskId, text, role) });
   }
   private sweepConnections(): void {
     if (!this.githubWebhookSweep && this.deps.githubApp?.retryWebhooks) {
@@ -1229,7 +1431,20 @@ export class Gateway {
     this.connectionSweep = this.connections()!.reconcile(async (c) => {
       const task = (await this.deps.store.getTask(c.taskId!));
       if (!task || ['done', 'cancelled', 'failed'].includes(task.lastView?.status ?? '')) return true;
-      const message = connectionOutcome(c, c.reconnects ? await this.connections()!.get(c.organizationId, c.reconnects).catch(() => undefined) : undefined);
+      // A sign-in that did not finish leaves its card up to try again (admin_docs #6):
+      // asking again only refreshes it, so the agent is told not to.
+      const unfinished = c.status === 'expired' && (c.attempt || c.reconnects || c.mcp)
+        ? `the sign-in did not finish${c.attempt?.error ? ` — ${c.attempt.error}` : ''}` : undefined;
+      const stays = 'Its card stays in this task’s Approval requests for another try, and the task resumes once it is connected; do not request it again (that only re-sends the same card).';
+      const message = c.status === 'active' && c.reconnects
+        ? `${c.label} was signed in again${c.scopes?.length ? `, asking for ${scopeLabels(c.scopes).map((s) => s.label).join('; ')}` : ''}. Retry with connection ${c.id}: it and every connection to this account now use the new sign-in.`
+        : c.status === 'active'
+        ? `${c.label} is connected. Use list_connections, search_connection_tools, and execute_connection_tool with connection ${c.id}. The account is authorized for this task; continue the requested work.`
+        : c.reconnects
+        ? `${c.label} was not signed in again (${unfinished ?? 'declined'}); the account works as before.${unfinished ? ` ${stays}` : ''} Continue without the missing access or explain what it needs.`
+        : unfinished
+        ? `${c.label}: ${unfinished}. ${stays} Continue independent work, or tell the person what stops the sign-in.`
+        : `${c.label} connection is ${c.status}. Continue without it or explain the remaining connection step.`;
       const result = await this.deps.api.resumeAfterCredentialDecision(c.taskId!, message, c.role ?? 'do');
       if (result.resumed) (await this.emitTaskEvent({ taskId: c.taskId!, type: 'connection.resolved', ts: Date.now(),
         payload: { requestId: c.id, connectionId: c.id, status: c.status } }));
@@ -1261,6 +1476,13 @@ export class Gateway {
       if (['requested', 'connecting'].includes(connection.status)) add(connection.taskId, !!connection.dismissed);
     if (this.deps.githubApp) for (const request of (await new RepositoryAccessRequests({ store: this.deps.store, githubApp: this.deps.githubApp })
       .requests(organizationId, { status: 'pending' }))) add(request.taskId, !!request.dismissed);
+    // MCP servers' open questions (wiki features/mcp-elicitation).
+    for (const { value } of (await this.deps.store.kvEntries(ELICITATION_PREFIX))) {
+      try {
+        const r = JSON.parse(value) as McpElicitation;
+        if (r.organizationId === organizationId && r.status === 'open') add(r.taskId, !!r.dismissed);
+      } catch { /* unreadable: skipped */ }
+    }
     return counts;
   }
 
@@ -1297,7 +1519,7 @@ export class Gateway {
     const task = (await this.deps.store.getTask(request.taskId));
     const project = task && (await this.deps.store.getProject(task.projectId));
     if (!task || project?.organizationId !== organizationId) return request;
-    return { ...request, task: { id: task.id, ...(task.num != null ? { num: task.num } : {}),
+    return { ...(await withDecisionMaker(this.deps.store, request)), task: { id: task.id, ...(task.num != null ? { num: task.num } : {}),
       title: task.title, projectId: task.projectId } };
   }
 
@@ -1486,6 +1708,9 @@ export class Gateway {
     }
     const recorded = await this.githubEvents.ingest(result);
     for (const event of result.vaultPushes ?? []) await this.enqueueGitPassPush(event);
+    // A push to a project's repository (or its wiki's) changes what its Files shows.
+    for (const push of result.pushes ?? []) await this.filesChanged([...await this.deps.store.projectIdsForRepository(push.repositoryId),
+      ...await this.deps.store.projectIdsForWikiRepository(push.repositoryId)]).catch(() => undefined);
     return recorded;
   }
 
@@ -1895,6 +2120,10 @@ export class Gateway {
   }
 
   private async handle(req: http.IncomingMessage, res: http.ServerResponse) {
+    // A URL parser reads `//x/api/login` (or with backslashes) as host `x` and
+    // path `/api/login`; the edge's matchers read another path, so it passed
+    // their limits. The edge refuses these too (deploy/Caddyfile).
+    if (/^[/\\]{2}/.test(req.url ?? '/')) return void res.writeHead(400).end('bad request');
     const receivedAt = req.method === 'POST' && (await this.cachedTimingEnabled()) ? { monoMs: performance.now(), wallMs: Date.now() } : undefined;
     const url = new URL(req.url ?? '/', 'http://localhost');
     const p = url.pathname;
@@ -1904,9 +2133,15 @@ export class Gateway {
     if (p.startsWith(REPOSITORY_ROUTE) && this.deps.resources?.repositoryServer)
       return this.deps.resources.repositoryServer.handle(req, res, p.slice(REPOSITORY_ROUTE.length) + url.search);
     // Repositories tavya hosts: Git clients with a token as the password, never a session.
-    if (p.startsWith(HOSTED_GIT_ROUTE) && this.deps.hostedGit)
-      return this.deps.hostedGit.handle(req, res, p.slice(HOSTED_GIT_ROUTE.length) + url.search,
+    if (p.startsWith(HOSTED_GIT_ROUTE) && this.deps.hostedGit) {
+      await this.deps.hostedGit.handle(req, res, p.slice(HOSTED_GIT_ROUTE.length) + url.search,
         (token, repository, access) => this.hostedGitAllows(token, repository, access));
+      // A push to a hosted repository changes the Files of the projects that use it.
+      const pushed = p.match(/\/(repo_[a-z0-9]+)\/[A-Za-z0-9._-]+?(?:\.git)?\/git-receive-pack$/)?.[1];
+      if (pushed && res.statusCode < 400) await this.filesChanged([...await this.deps.store.projectIdsForRepository(pushed),
+        ...await this.deps.store.projectIdsForWikiRepository(pushed)]).catch(() => undefined);
+      return;
+    }
     const sensitiveNavigation = /^\/api\/tasks\/[^/]+\/(desktop|preview\/)/.test(p);
     if (p.startsWith('/api/') && (!['GET', 'HEAD', 'OPTIONS'].includes(req.method ?? 'GET') || sensitiveNavigation)
       && !this.sameOriginRequest(req)) return this.json(res, 403, { error: 'cross-origin request forbidden' });
@@ -1940,9 +2175,26 @@ export class Gateway {
     }
     // The remote MCP server's own `/api` calls were counted as its `/mcp` request.
     const loopback = req.headers['x-karmax-loopback'] === this.loopbackSecret;
-    if (this.deps.hosted && !loopback && !p.startsWith('/api/health/') && !this.requestLimits.allow(this.clientAddress(req), p))
-      return this.json(res, 429, { error: 'too many requests; try again later' });
+    const exceeded = this.deps.hosted && !loopback && !p.startsWith('/api/health/')
+      ? this.requestLimits.exceeded(this.clientAddress(req), p, Date.now(), req.method) : undefined;
+    if (exceeded) {
+      // As the edge answers (deploy/Caddyfile, karmax_limited).
+      res.setHeader('retry-after', String(exceeded.retryAfter));
+      return this.json(res, 429, exceeded.zone === 'signup' ? { error: 'Too many new accounts from this network' }
+        : exceeded.zone === 'auth' ? { error: 'Too many sign-in attempts from this network' }
+          : exceeded.zone === 'static' ? { error: 'Too many files requested from this network' }
+            : { error: 'Too many requests from this network', code: 'network_limit' });
+    }
     if (await this.oauthRoutes.handlePublic(req, res, url)) return;
+    // Verified links for the phone apps (src/platform/app-links.ts): JSON at these exact paths, never a redirect.
+    if ((p === ASSET_LINKS_PATH || p === APPLE_APP_SITE_ASSOCIATION_PATH) && (req.method === 'GET' || req.method === 'HEAD')) {
+      const settings = await appLinkSettings(this.deps.store);
+      const document = p === ASSET_LINKS_PATH ? assetLinks(settings) : appleAppSiteAssociation(settings);
+      if (!document) return this.json(res, 404, { error: 'not found' });
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'public, max-age=300' });
+      res.end(req.method === 'HEAD' ? undefined : JSON.stringify(document));
+      return;
+    }
     if (p.startsWith('/share/conversations/')) {
       const share = req.method === 'GET' ? (await publicShare(this.deps.store, p.slice('/share/conversations/'.length))) : undefined;
       const signedIn = !!(await this.deps.identity?.session(requestHeaders(req.headers)).catch(() => null));
@@ -1967,6 +2219,8 @@ export class Gateway {
     if (sharedFiles && (req.method === 'GET' || req.method === 'HEAD')) return this.serveSharedFiles(req, res, url, sharedFiles[1]!, !!sharedFiles[2]);
     if (p.startsWith('/scim/v2/')) return this.scim(req, res, url);
     if (p.startsWith('/brand/')) return this.brand(p, res, req);
+    // The desktop apps' downloads and update feed (wiki features/desktop-apps).
+    if (await serveDesktopDownload(req, res, p, this.desktopReleases)) return;
     if (p === '/app.webmanifest' && req.method === 'GET') return (await this.webManifest(res));
     // A CLI older than this server speaks to is told to update, not left to misread a newer API.
     const cliVersion = cliVersionOf(req.headers['user-agent']);
@@ -2049,7 +2303,9 @@ export class Gateway {
     if (p === '/api/launch' && method === 'GET') {
       const info = (await this.deps.paidLaunchSettings?.publicLaunchInfo((await this.siteName)))
         ?? publicLaunchInfo(process.env, undefined, (await this.siteName));
-      return this.json(res, 200, { ...info, managedCompute: await this.managedComputeProviders() });
+      return this.json(res, 200, { ...info, managedCompute: await this.managedComputeProviders(),
+        // The phone apps' store listings (Installation → Phone apps), for /download.
+        appStores: await appStores(this.deps.store) });
     }
     const legalMatch = p.match(/^\/api\/legal\/([^/]+)$/);
     if (legalMatch && method === 'GET') {
@@ -2556,8 +2812,15 @@ export class Gateway {
         modelBenchmarks: this.artificialAnalysis.available,
         // The phone apps register for native push only once the installation's Firebase key is set (wiki features/phone-apps).
         nativePush: (await this.deps.nativePush?.available()) ?? false,
+        // Dictation where the browser has no recognizer of its own (Electron,
+        // Firefox) needs an OpenRouter key to pay for it (wiki features/push-and-voice).
+        serverDictation: Boolean(process.env.OPENROUTER_API_KEY)
+          || Boolean(this.deps.broker && await includedModel(this.deps.store, this.deps.broker).catch(() => undefined)),
         // Whether an error shown in the console can be reported (wiki features/error-reports).
         errorReports: Boolean(await errorReporter()?.destination().catch(() => undefined)),
+        // Where an agent's form may save: the console draws forms by this, the
+        // server's own list, so a tab open across a deploy reads the new one (wiki features/message-forms).
+        messageForms: messageFormPolicy(),
       });
     }
     // The serving commit (public: the repository is) lets a deploy, the
@@ -2663,6 +2926,10 @@ export class Gateway {
           scope: await writtenScope(requestedScope, authRecord, store),
           userId: callerIdentity.humanSubject?.userId, client: req.headers[CONSOLE_CLIENT_HEADER] });
         if (notice) this.changes.publish(notice);
+        if (filesChangedByRequest({ method, path: p, status: res.statusCode })) {
+          const scope = await writtenScope(requestedScope, authRecord, store);
+          if (scope.projectId) await this.filesChanged([scope.projectId], req.headers[CONSOLE_CLIENT_HEADER]);
+        }
       })().catch(() => { /* a page that missed it reads again when it next comes into view */ });
     });
     if (decision.required) {
@@ -2726,6 +2993,7 @@ export class Gateway {
         const stages = (await rolloutStages(store));
         return this.json(res, 200, {
           flags: Object.entries(FEATURE_FLAGS).map(([name, flag]) => ({ name, title: flag.title, description: flag.description,
+            ...(flag.terms ? { terms: flagTermsTip(flag), termsUrl: flag.terms.url } : {}),
             stage: stages[name], shippedStage: flag.stage })),
           earlyAccessOrganizations: (await store.kvEntries('early-access:organization:')).length,
           canManage: write || (await this.deps.tokens.check(token, 'settings:write')).ok,
@@ -2778,6 +3046,54 @@ export class Gateway {
             'project:settings:write', { projectId: task.projectId, organizationId: actualScope.organizationId })).ok };
         return this.json(res, 200, { enabled: policy.effective, settings,
           url: share ? `/share/conversations/${share.id}` : null, createdAt: share?.createdAt });
+      }
+      // Sign out everywhere (wiki features/sign-out-everywhere): GET says what
+      // stops, POST does it. The person's own, with unscoped personal access
+      // (a browser session, the CLI, an unlimited personal token): not an
+      // agent acting for them, nor a token limited to some of their work.
+      if (p === '/api/user/sign-out-everywhere' && (method === 'GET' || method === 'POST')) {
+        const subject = requireHumanSubject(callerIdentity);
+        const grantCeiling = session.appGrant?.ceiling;
+        if ((authRecord.taskId && authRecord.taskId !== '*') || authRecord.kind !== 'human'
+          || (grantCeiling && (grantCeiling.level || grantCeiling.organizationId || grantCeiling.projectIds?.length)))
+          return this.json(res, 403, { error: 'only you can sign yourself out everywhere: unscoped personal access is required' });
+        const scope = { userId: subject.userId, by: `user:${subject.userId}` };
+        if (method === 'GET') return this.json(res, 200, await this.signOutEverywhere().preview(scope));
+        const result = await this.signOutEverywhere().run(scope);
+        res.setHeader('set-cookie', this.sessionCookie(req, ''));
+        return this.json(res, 200, result);
+      }
+      // An installation administrator signs someone out everywhere (a
+      // compromised account): all of it, as if they had done it themselves.
+      const userSignOut = p.match(/^\/api\/users\/([^/]+)\/sign-out-everywhere$/);
+      if (userSignOut && (method === 'GET' || method === 'POST')) {
+        const userId = userSignOut[1]!;
+        if (!(await this.deps.identity?.userById(userId))) return this.json(res, 404, { error: 'no such user' });
+        const by = actorPrincipal(callerIdentity.actor);
+        const scope = { userId, by };
+        if (method === 'GET') return this.json(res, 200, await this.signOutEverywhere().preview(scope));
+        const result = await this.signOutEverywhere().run(scope);
+        if (by !== `user:${userId}`) void this.tellSignedOut(req, userId, by);
+        else res.setHeader('set-cookie', this.sessionCookie(req, ''));
+        return this.json(res, 200, result);
+      }
+      // An organization's administrator stops what acts for a member here (its
+      // tasks, tokens and sign-ins limited to it, chat links through its bots).
+      // Their sessions are personal and span organizations, so they stay;
+      // removing the member is what cuts a compromised account off from here.
+      const memberSignOut = p.match(/^\/api\/organizations\/([^/]+)\/members\/([^/]+)\/sign-out-everywhere$/);
+      if (memberSignOut && (method === 'GET' || method === 'POST')) {
+        const [, organizationId, userId] = memberSignOut as unknown as [string, string, string];
+        if (!(await store.organizationMembership(organizationId, userId))) return this.json(res, 404, { error: 'not a member of this organization' });
+        const by = actorPrincipal(callerIdentity.actor);
+        // As for removing them: nobody signs out someone they could not change.
+        (await this.deps.authorization?.assertCanChangePrincipal(by, `user:${userId}`, organizationId,
+          authRecord?.kind === 'human' ? undefined : authRecord?.caps));
+        const scope = { userId, by, organizationId };
+        if (method === 'GET') return this.json(res, 200, await this.signOutEverywhere().preview(scope));
+        const result = await this.signOutEverywhere().run(scope);
+        if (by !== `user:${userId}`) void this.tellSignedOut(req, userId, by, organizationId);
+        return this.json(res, 200, result);
       }
       if (p === '/api/logout' && method === 'POST') {
         const bearer = req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7) : undefined;
@@ -2898,6 +3214,19 @@ export class Gateway {
       if (chatLinkMatch && method === 'DELETE') {
         requireHumanSubject(callerIdentity);
         return this.json(res, 200, await api.deleteChatLink(token, decodeURIComponent(chatLinkMatch[1]!)));
+      }
+      // A person's answer to an agent's secure form (wiki features/message-forms):
+      // the form as the agent wrote it, and what they entered. Its save is made
+      // here — checked against the one list of settings a form may write, and
+      // filled from the form's own fields — then as the caller, through the
+      // gateway's own front door, so it changes only what they could in Settings.
+      if (p === '/api/message-forms/save' && method === 'POST') {
+        const b = await this.body(req);
+        const verdict = checkForm(String(b.form ?? ''));
+        if (!verdict.ok) return this.json(res, 400, { error: `This form may not save: ${verdict.problem}.` });
+        const save = verdict.form.save;
+        if (!save) return this.json(res, 400, { error: 'This form saves nothing.' });
+        return this.asCaller(req, res, save.method, save.path, fillFormTemplate(save.body, formValues(verdict.form, b.values)));
       }
       // Report an error seen in the console (wiki features/error-reports): a
       // task's current error ({taskId}), or one in the caller's words
@@ -3161,6 +3490,18 @@ export class Gateway {
         } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
         return this.json(res, 405, { error: 'method not allowed' });
       }
+      // Verified links for the phone apps (src/platform/app-links.ts): GET the
+      // signing details the .well-known files name, PUT replaces them.
+      if (p === '/api/settings/app-links') {
+        if (method === 'GET') return this.json(res, 200, { settings: await appLinkSettings(store) });
+        if (method !== 'PUT') return this.json(res, 405, { error: 'method not allowed' });
+        const settings = parseAppLinkSettings(await this.body(req));
+        if (typeof settings === 'string') return this.json(res, 400, { error: settings });
+        await saveAppLinkSettings(store, settings);
+        await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'app-links.save', 'installation:app-links',
+          { ...settings, ...identityAuditDetail(callerIdentity) });
+        return this.json(res, 200, { settings });
+      }
       // Native push for the phone apps (wiki features/phone-apps): GET whether
       // the Firebase service account is set (never the key), PUT {serviceAccount}
       // saves it once Google accepts it, DELETE removes it.
@@ -3329,6 +3670,27 @@ export class Gateway {
         if (method === 'GET') return this.json(res, 200, { report: (await reconciler.report()) ?? null });
         const body = (await this.body(req).catch(() => ({}))) as { dryRun?: unknown } | undefined;
         return this.json(res, 200, { report: await reconciler.reconcile({ dryRun: body?.dryRun === true }) });
+      }
+      // Finished tasks' data holds that existed before they were released
+      // automatically (wiki features/managed-storage): GET lists what releasing
+      // them would let the retention delete, item by item; POST is the
+      // approved run, releasing exactly the approved holds and deleting
+      // exactly the approved versions ({dryRun: true} only checks).
+      if (p === '/api/settings/storage-retention/earlier-holds') {
+        const managed = this.deps.managedStorage;
+        if (!managed) return this.json(res, 503, { error: 'managed storage is unavailable' });
+        if (method !== 'GET' && method !== 'POST') return this.json(res, 405, { error: 'method not allowed' });
+        if (!(await this.deps.tokens.check(token, method === 'GET' ? 'settings:read' : 'settings:write')).ok)
+          return this.json(res, 403, { error: `Only a ${(await this.siteName)} installation operator can release stored data` });
+        // ?keep=<version id>,…: versions to keep (a production test fixture): the holds keeping them stay.
+        if (method === 'GET') return this.json(res, 200, await managed.previewEarlierHolds(Date.now(),
+          (url.searchParams.get('keep') ?? '').split(',').map((id) => id.trim()).filter(Boolean)));
+        const body = (await this.body(req).catch(() => ({}))) as { holds?: unknown; revisions?: unknown; batch?: unknown; dryRun?: unknown } | undefined;
+        const strings = (value: unknown) => Array.isArray(value) && value.every((each) => typeof each === 'string') ? value as string[] : undefined;
+        const holds = strings(body?.holds), revisions = strings(body?.revisions);
+        if (!holds || !revisions) return this.json(res, 400, { error: 'send the approved list: {holds: [...], revisions: [...]}' });
+        return this.json(res, 200, await managed.releaseApproved({ holds, revisions },
+          { dryRun: body?.dryRun === true, ...(typeof body?.batch === 'number' ? { batch: body.batch } : {}) }));
       }
       if (p === '/api/settings/paid-launch/paddle/provision' && method === 'POST') {
         if (!(await this.deps.tokens.check(token, 'settings:write')).ok)
@@ -4205,19 +4567,34 @@ export class Gateway {
         const b = await this.body(req);
         const prompt = typeof b.prompt === 'string' ? b.prompt.trim() : '';
         if (!prompt) return this.json(res, 400, { error: 'prompt is required' });
+        // `waitMs`: hold the answer until the agent's reply, for at most that long
+        // (a voice assistant speaks it; wiki features/phone-apps § Siri).
+        if (b.waitMs !== undefined && (typeof b.waitMs !== 'number' || !Number.isFinite(b.waitMs) || b.waitMs < 0))
+          return this.json(res, 400, { error: `waitMs is a number of milliseconds (at most ${ASK_REPLY_WAIT_MAX_MS})` });
+        const waitMs = Math.min(Number(b.waitMs ?? 0), ASK_REPLY_WAIT_MAX_MS);
         // Every organization has one; one older than that gets it now.
         const { project } = await store.ensureOrganizationCoordinatorProject(organizationId);
         await this.wikiForTaskStart(project, callerIdentity.humanSubject?.userId);
         const images = Array.isArray(b.images) ? b.images : undefined, files = Array.isArray(b.files) ? b.files : undefined;
-        if (askTarget(await store.getSettings(`organization:${organizationId}`, ASK_SETTINGS)) === 'ceo') {
-          const ceo = await this.askCeo(token, callerIdentity, project.id, prompt, images, files);
-          // Someone the CEO holds more than asks a quick task of their own instead.
-          if (ceo) return this.json(res, 200, { ...ceo, project, ceo: true });
-        }
-        const task = await api.createTask(token, { projectId: project.id, workflow: 'software-dev', prompt, ownAuthority: true,
-          ...(images ? { images } : {}), ...(files ? { files } : {}),
-          params: { computer: { provider: NO_COMPUTER } } }, receivedAt);
-        return this.json(res, 200, { ...task, project });
+        // Watching starts before the question is sent, so only a reply to it counts.
+        const replies = waitMs > 0 ? await this.watchReplies(organizationId) : undefined;
+        // Only a quick task's reply is the answer: a CEO may be mid-turn on another
+        // person's message, and its next turn's output would answer that instead.
+        const answer = async (asked: TaskRecord & { awaitingApproval?: unknown }, extra: Record<string, unknown>) => {
+          const reply = replies && !extra.ceo && !asked.awaitingApproval ? await replies.next(asked.id, waitMs) : undefined;
+          return this.json(res, 200, { ...asked, ...extra, ...(reply ? { reply } : {}) });
+        };
+        try {
+          if (askTarget(await store.getSettings(`organization:${organizationId}`, ASK_SETTINGS)) === 'ceo') {
+            const ceo = await this.askCeo(token, callerIdentity, project.id, prompt, images, files);
+            // Someone the CEO holds more than asks a quick task of their own instead.
+            if (ceo) return await answer(ceo, { project, ceo: true });
+          }
+          const task = await api.createTask(token, { projectId: project.id, workflow: 'software-dev', prompt, ownAuthority: true,
+            ...(images ? { images } : {}), ...(files ? { files } : {}),
+            params: { computer: { provider: NO_COMPUTER } } }, receivedAt);
+          return await answer(task, { project });
+        } finally { replies?.close(); }
       }
       // Where the organization's Ask goes (wiki features/computerless-tasks § Ask).
       const askSettings = p.match(/^\/api\/organizations\/([^/]+)\/ask-settings$/);
@@ -4230,8 +4607,15 @@ export class Gateway {
           if (!ASK_TARGETS.includes(body.target)) return this.json(res, 400, { error: `target is ${ASK_TARGETS.map((t) => `"${t}"`).join(' or ')}` });
           (await store.setSettings(scopeKey, ASK_SETTINGS, { ...(await store.getSettings(scopeKey, ASK_SETTINGS)), to: body.target }));
         } else if (method !== 'GET') return this.json(res, 405, { error: 'method not allowed' });
+        // Where an Ask lands, known before it is sent: the composer uploads its
+        // attachments there and offers that project's wiki [[ pages. Every
+        // organization gets its CEO project when made and at boot (ensureEveryCeo);
+        // a read never makes one, so null when that failed (POST …/ask makes it).
+        const project = await store.organizationCoordinatorProject(organizationId);
         return this.json(res, 200, { target: askTarget(await store.getSettings(scopeKey, ASK_SETTINGS)),
-          canManage: (await this.deps.tokens.check(token, 'organization:edit', { organizationId })).ok });
+          canManage: (await this.deps.tokens.check(token, 'organization:edit', { organizationId })).ok,
+          // Whether POST …/ask lets them (its route's check): without it, Ask goes to a project of their own.
+          projectId: project?.id ?? null, canAsk: (await this.deps.tokens.check(token, 'task:create', { organizationId })).ok });
       }
       const organizationProjects = p.match(/^\/api\/organizations\/([^/]+)\/projects$/);
       if (organizationProjects) {
@@ -4416,8 +4800,9 @@ export class Gateway {
         const items = (await store.listInbox(subject.userId, requestedScope.organizationId,
           { unreadOnly: url.searchParams.get('unread') === '1', limit: Number(url.searchParams.get('limit') ?? 200) }));
         const headers = await store.taskHeaders(items.map((item) => item.taskId));
+        const asks = await store.inboxAsks(items);
         return this.json(res, 200, (await __asyncCollections.map(items, async (item) => {
-          return { ...item, task: headers.get(item.taskId) };
+          return { ...item, task: headers.get(item.taskId), ...(asks.has(item.id) ? { ask: asks.get(item.id) } : {}) };
         })));
       }
       if (p === '/api/inbox' && method === 'PATCH') {
@@ -4461,10 +4846,11 @@ export class Gateway {
       const pushSubscription = p.match(/^\/api\/user\/push-subscriptions(?:\/([^/]+))?$/);
       if (pushSubscription) {
         const subject = requireHumanSubject(callerIdentity);
-        // Neither a browser's keys nor a phone's FCM token is read back: each is how the server reaches that device.
+        // Neither a browser's keys, a phone's FCM token nor a desktop's key is read back: each is how the server reaches that device.
         const shown = (device: PushSubscriptionRecord) => {
           const { userId: _userId, ...rest } = device;
           if (rest.kind === 'fcm') { const { token: _token, ...phone } = rest; return phone; }
+          if (rest.kind === 'desktop') { const { key: _key, ...desktop } = rest; return desktop; }
           const { keys: _keys, ...browser } = rest;
           return browser;
         };
@@ -4484,7 +4870,14 @@ export class Gateway {
             return this.json(res, 200, shown(await store.savePushSubscription(subject.userId,
               { kind: 'fcm', token, platform: b.platform, label: b.label, ...(b.replaces ? { replaces: b.replaces } : {}) })));
           }
-          if (b.kind !== undefined && b.kind !== 'web') return this.json(res, 400, { error: 'kind must be web or fcm' });
+          // A desktop app (wiki features/desktop-apps): reached over its own /ws connection while it runs.
+          if (b.kind === 'desktop') {
+            if (!this.deps.desktopPush) return this.json(res, 404, { error: 'Push to the desktop app is not available on this installation.' });
+            const key = typeof b.key === 'string' ? b.key : '';
+            if (!/^[A-Za-z0-9_-]{16,64}$/.test(key)) return this.json(res, 400, { error: 'key must be 16–64 letters, digits, - or _ that the app keeps' });
+            return this.json(res, 200, shown(await store.savePushSubscription(subject.userId, { kind: 'desktop', key, label: b.label })));
+          }
+          if (b.kind !== undefined && b.kind !== 'web') return this.json(res, 400, { error: 'kind must be web, fcm or desktop' });
           if (!this.deps.pushKeys) return this.json(res, 404, { error: 'Push notifications are not available on this installation.' });
           const endpoint = typeof b.endpoint === 'string' ? b.endpoint : '';
           if (endpoint.length > 2048 || !pushEndpointAllowed(endpoint))
@@ -4842,6 +5235,16 @@ export class Gateway {
           return this.json(res, 200, { autonomy: await api.makeAutonomous(token, projectId, b.scope ?? 'project') });
         }
         return this.json(res, 405, { error: 'Method not allowed.' });
+      }
+      const coordinatorRole = p.match(/^\/api\/projects\/([^/]+)\/coordinator-role$/);
+      if (coordinatorRole) {
+        if (method !== 'GET') return this.json(res, 405, { error: 'Method not allowed.' });
+        const project = await store.getProject(coordinatorRole[1]!);
+        if (!project) return this.json(res, 404, { error: 'Project not found.' });
+        const taskId = url.searchParams.get('taskId');
+        const task = taskId ? await store.getTask(taskId) : undefined;
+        const kind = await coordinatorRoleKind(store, project, task?.projectId === project.id ? task.params : undefined);
+        return this.json(res, 200, { kind, version: COORDINATOR_ROLE_VERSION, prompt: coordinatorRolePrompt(kind) });
       }
       const projectTransfer = p.match(/^\/api\/projects\/([^/]+)\/transfer$/);
       if (projectTransfer) {
@@ -5504,25 +5907,27 @@ export class Gateway {
         if (!task || !this.deps.resources) return this.json(res, task ? 503 : 404, { error: task ? 'project resources are unavailable' : 'task not found' });
         const summaries = [];
         const review = await store.resourceReview(task.id);
-        const metadataOnly = url.searchParams.get('summary') === 'metadata';
-        const world = metadataOnly ? await store.currentWorld(task.id) as import('../world/types.js').WorldHandle | undefined : undefined;
-        const leases = world ? await store.listResourceLeases(world.id, world.generation ?? 1) : [];
         const candidates = (await store.listResourceCandidates(task.id));
-        const candidateAttachments = new Set(candidates.map((candidate) => candidate.attachmentId));
-        for (const resource of (await store.listResourceAttachments(task.projectId))) {
-          if (candidateAttachments.has(resource.id)) continue;
-          if (resource.access !== 'write' || resource.target.kind !== 'path') continue;
-          if (metadataOnly) {
-            if (resource.publish === 'review' && leases.some((lease) => lease.attachmentId === resource.id && lease.state === 'active'))
-              summaries.push({ resource: redactResource(resource), pendingInspection: true });
-            continue;
-          }
-          try { summaries.push({ resource: redactResource(resource), summary: await this.deps.resources.summarize(task.id, resource.id) }); }
-          catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            summaries.push(message.includes('no active lease')
-              ? { resource: redactResource(resource), discarded: true }
-              : { resource: redactResource(resource), error: message });
+        // Only what Review decides on: resources whose files this task changed
+        // (and any that could not be compared). `summary=metadata` is what the
+        // task's world held when last saved; without it, it is inspected now.
+        if (url.searchParams.get('summary') === 'metadata') {
+          for (const { resource, ...changes } of await this.deps.resources.reviewChanges(task.id))
+            summaries.push({ resource: redactResource(resource), ...changes,
+              ...(changes.summary || changes.error ? {} : { pendingInspection: true }) });
+        } else {
+          const proposed = new Set(candidates.map((candidate) => candidate.attachmentId));
+          for (const resource of (await store.listResourceAttachments(task.projectId))) {
+            if (proposed.has(resource.id) || !reviewedResource(resource)) continue;
+            try {
+              const summary = await this.deps.resources.summarize(task.id, resource.id);
+              if (changesToPublish(summary)) summaries.push({ resource: redactResource(resource), summary });
+            } catch (error) {
+              const message = error instanceof Error ? error.message : String(error);
+              summaries.push(message.includes('no active lease')
+                ? { resource: redactResource(resource), discarded: true }
+                : { resource: redactResource(resource), error: message });
+            }
           }
         }
         for (const candidate of candidates) {
@@ -5626,8 +6031,14 @@ export class Gateway {
           : projectMember[2] === 'team' ? { kind: 'team' as const, teamId: projectMember[3]! }
           : { kind: 'organization' as const, organizationId: projectMember[3]! };
         (await store.removeProjectMembership(projectMember[1]!, principal));
-        if (principal.kind === 'user') (await this.deps.authorization?.revoke(actorPrincipal(callerIdentity.actor),
-          `user:${principal.userId}`, `project:${projectMember[1]!}`));
+        if (principal.kind === 'user') {
+          (await this.deps.authorization?.revoke(actorPrincipal(callerIdentity.actor),
+            `user:${principal.userId}`, `project:${projectMember[1]!}`));
+          // Left with no access to the project (not an organization admin, say):
+          // tasks there stop acting for them, for good (Store.revokePersonDelegations).
+          if (this.deps.authorization && !(await this.deps.authorization.capabilities(`user:${principal.userId}`, projectMember[1]!)).length)
+            (await store.revokePersonDelegations(principal.userId, { projectId: projectMember[1]! }));
+        }
         return this.json(res, 200, { ok: true });
       }
       const projectRepositories = p.match(/^\/api\/projects\/([^/]+)\/repositories$/);
@@ -5698,7 +6109,9 @@ export class Gateway {
         let relative: string;
         try { relative = await this.citedFilePath(session.apiToken, task, url.searchParams.get('path') ?? ''); }
         catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
-        return this.json(res, 200, { projectId: task.projectId, taskId: task.id, ...(task.num != null ? { num: task.num } : {}), path: relative });
+        // `key` names this attempt as `?task=`/`?from=` do (the number names the principal).
+        return this.json(res, 200, { projectId: task.projectId, taskId: task.id, ...(task.num != null ? { num: task.num } : {}),
+          key: await attemptKey(store, task), path: relative });
       }
       // Public links to a snapshot of a file or folder (wiki features/project-files).
       const fileShares = p.match(/^\/api\/projects\/([^/]+)\/file-shares$/);
@@ -5810,12 +6223,23 @@ export class Gateway {
           const refusal = view.kind === 'task' && !(await this.sessionMay(session, 'task:edit', projectId, view.taskId))
             ? 'Changing a task’s files needs task:edit on it.' : undefined;
           if (refusal) return this.json(res, 403, { error: refusal });
+          // An edit made offline (wiki features/offline-files § Offline edits): one write, merged if it changed meanwhile.
+          const merging = list.some((raw: any) => raw?.merge !== undefined);
+          const origin = merging ? offlineEditOrigin(list[0]?.merge) : undefined;
+          if (merging && (list.length !== 1 || changes[0]!.op !== 'write' || typeof (changes[0] as { expect?: unknown }).expect !== 'string' || !origin || view.kind === 'task'))
+            return this.json(res, 400, { error: 'merge is one write of the default or a branch view, with expect: the version it started from, and merge: {device?, at?, tz?}' });
           const data = (await this.deps.tokens.check(session.apiToken, 'project:settings:read', { projectId })).ok;
-          const result = await this.fileChanges(() => actorPrincipal(callerIdentity.actor)).apply(projectId, view, changes, await this.commitAuthor(session), {
-            data, mayCommit: async (branch) => (await this.deps.tokens.check(session.apiToken, `merge-into:${branch}`, { projectId })).ok,
-            mayKeep: async () => (await this.deps.tokens.check(session.apiToken, 'project:settings:write', { projectId })).ok });
+          const applyOptions = {
+            data, mayCommit: async (branch: string) => (await this.deps.tokens.check(session.apiToken, `merge-into:${branch}`, { projectId })).ok,
+            mayKeep: async () => (await this.deps.tokens.check(session.apiToken, 'project:settings:write', { projectId })).ok };
+          const changer = this.fileChanges(() => actorPrincipal(callerIdentity.actor));
+          const author = await this.commitAuthor(session);
+          const result = origin
+            ? await changer.applyOffline(projectId, view, changes[0] as Extract<FileChange, { op: 'write' }>, origin, author, applyOptions)
+            : await changer.apply(projectId, view, changes, author, applyOptions);
           await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'files.change', `project:${projectId}`,
-            { view, changes: changes.map((change) => ({ op: change.op, ...('path' in change ? { path: change.path } : { from: change.from, to: change.to }) })), commits: result.commits });
+            { view, changes: changes.map((change) => ({ op: change.op, ...('path' in change ? { path: change.path } : { from: change.from, to: change.to }) })), commits: result.commits,
+              ...('merge' in result ? { merge: result.merge } : {}) });
           return this.json(res, 200, result);
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
@@ -5827,14 +6251,34 @@ export class Gateway {
         }
       }
       // The project as a file tree (wiki features/project-files).
-      const projectFiles = p.match(/^\/api\/projects\/([^/]+)\/files(\/raw|\/views)?$/);
+      // The apps' offline files: many pins checked in one call (wiki features/offline-files).
+      if (p === '/api/offline-files/check' && method === 'POST') {
+        const body = await this.body(req);
+        const pins = Array.isArray(body.pins) ? body.pins : undefined;
+        if (!pins || pins.length > OFFLINE_CHECK_MAX) return this.json(res, 400, { error: `pins must list up to ${OFFLINE_CHECK_MAX} pins` });
+        const access = new Map<string, Promise<{ read: boolean; data: boolean } | undefined>>();
+        const accessTo = (projectId: string) => access.get(projectId) ?? access.set(projectId, (async () => {
+          if (!(await store.getProject(projectId))) return undefined;
+          const [read, data] = await Promise.all([this.deps.tokens.check(session.apiToken, 'repository:read', { projectId }),
+            this.deps.tokens.check(session.apiToken, 'project:settings:read', { projectId })]);
+          return { read: read.ok, data: data.ok };
+        })()).get(projectId)!;
+        const checkedAt = Date.now();
+        const results = await checkOfflinePins(pins, { access: accessTo, revision: (pin, data) => this.projectFiles().revision(pin.projectId, pin.path,
+          { data, view: pin.branch ? { kind: 'branch', name: pin.branch } : { kind: 'default' } }) });
+        res.setHeader('cache-control', 'private, no-store');
+        return this.json(res, 200, { checkedAt, results });
+      }
+      const projectFiles = p.match(/^\/api\/projects\/([^/]+)\/files(\/raw|\/views|\/manifest)?$/);
       if (projectFiles && (method === 'GET' || method === 'HEAD')) {
         const projectId = projectFiles[1]!;
         if (projectFiles[2] === '/views') {
           if (!(await store.getProject(projectId))) return this.json(res, 404, { error: 'project not found' });
           const [repositories, tasks] = await Promise.all([
             this.projectFiles().branches(projectId).catch((error) => ({ error: error instanceof Error ? error.message : String(error) })),
-            (await this.deps.tokens.check(session.apiToken, 'task:read', { projectId })).ok ? this.filesTaskViews(projectId) : []]);
+            (await this.deps.tokens.check(session.apiToken, 'task:read', { projectId })).ok
+              ? listTaskBranchViews(this.deps.store, projectId, filesViewOpens, { limit: 100 })
+                .then((views) => views.map((task) => ({ ...task, live: task.state === 'ready' }))) : []]);
           res.setHeader('cache-control', 'private, no-cache');
           return this.json(res, 200, Array.isArray(repositories) ? { repositories, tasks } : { repositories: [], tasks, error: repositories.error });
         }
@@ -5851,7 +6295,14 @@ export class Gateway {
           if (!projectFiles[2]) {
             res.setHeader('cache-control', 'private, no-cache');
             const node = await this.projectFiles().stat(projectId, relative, { data, view });
-            return this.json(res, 200, { ...node, writable: await this.filesWritable(session, projectId, view, node) });
+            // A task's view names the attempt and branch it shows, as the picker does.
+            const named = view.kind === 'task' && node.view?.kind === 'task' ? await this.taskViewName(view.taskId) : undefined;
+            return this.json(res, 200, { ...node, ...(named ? { view: { ...node.view, ...named } } : {}),
+              writable: await this.filesWritable(session, projectId, view, node) });
+          }
+          if (projectFiles[2] === '/manifest') {
+            res.setHeader('cache-control', 'private, no-cache');
+            return this.json(res, 200, await this.projectFiles().manifest(projectId, relative, { data, view }));
           }
           return await this.projectFiles().open(projectId, relative, { data, view },
             (file) => this.sendProjectFile(req, res, file, url.searchParams.has('download')));
@@ -5859,7 +6310,7 @@ export class Gateway {
           if (res.headersSent) return void res.destroy();
           const message = error instanceof Error ? error.message : String(error);
           return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403
-            : /project not found/.test(message) ? 404 : 502, { error: message });
+            : error instanceof ManifestTooLargeError ? 413 : /project not found/.test(message) ? 404 : 502, { error: message });
         }
       }
       const projectWorkspace = p.match(/^\/api\/projects\/([^/]+)\/workspace$/);
@@ -6058,13 +6509,11 @@ export class Gateway {
 
       // Evaluate a query against a project: `?q=<query string>` (Linear-style token
       // syntax) → { tasks, groups, total }. Every list surface — the default list
-      // included — is just an evaluation of one of these.
+      // included — is just an evaluation of one of these. `limit`/`offset` page it
+      // like an organization's list (the console asks for 200 rows at a time: a
+      // project's whole archive was megabytes); without them it is every row.
       const searchMatch = p.match(/^\/api\/projects\/([^/]+)\/search$/);
-      if (searchMatch && method === 'GET') {
-        const q = url.searchParams.get('q') ?? '';
-        const r = await api.searchTasks(token, searchMatch[1]!, q);
-        return this.json(res, 200, r);
-      }
+      if (searchMatch && method === 'GET') return await this.searchProject(res, token, searchMatch[1]!, url);
 
       // Project events (the inbox) and the incoming webhooks that feed it.
       const projectEventsMatch = p.match(/^\/api\/projects\/([^/]+)\/events$/);
@@ -6101,6 +6550,81 @@ export class Gateway {
           const { projectId: _project, templateId: _template, ...overrides } = await this.body(req);
           return this.json(res, 201, await api.runStoreTask(token, storeMatch[1]!, storeMatch[2], overrides));
         }
+      }
+      const todosMatch = p.match(/^\/api\/tasks\/([^/]+)\/todos(?:\/([^/]+))?(\/dismiss)?$/);
+      if (todosMatch) {
+        const taskId = todosMatch[1]!;
+        const itemId = todosMatch[2] ? decodeURIComponent(todosMatch[2]) : undefined;
+        if (todosMatch[3]) {
+          if (itemId && method === 'POST') return this.json(res, 200, await api.dismissTodo(token, taskId, itemId));
+          return this.json(res, 405, { error: 'POST /api/tasks/:id/todos/:itemId/dismiss' });
+        }
+        if (!itemId && method === 'GET') return this.json(res, 200, await api.listTodos(token, taskId));
+        if (!itemId && method === 'PUT') return this.json(res, 200, await api.orderTodos(token, taskId, (await this.body(req)).order));
+        if (!itemId && method === 'POST') {
+          const added = await api.addTodo(token, taskId, await this.body(req));
+          return this.json(res, added.created ? 201 : 200, added.item);
+        }
+        if (itemId && method === 'PATCH') return this.json(res, 200, await api.updateTodo(token, taskId, itemId, await this.body(req)));
+        if (itemId && method === 'DELETE') {
+          await api.deleteTodo(token, taskId, itemId);
+          return this.json(res, 200, { ok: true });
+        }
+      }
+      const bookmarksMatch = p.match(/^\/api\/tasks\/([^/]+)\/bookmarks(?:\/([^/]+))?$/);
+      if (bookmarksMatch) {
+        const taskId = bookmarksMatch[1]!;
+        const messageId = bookmarksMatch[2] ? decodeURIComponent(bookmarksMatch[2]) : undefined;
+        const role = url.searchParams.get('role') || 'do';
+        if (!messageId && method === 'GET') return this.json(res, 200, await api.listBookmarks(token, taskId, { text: url.searchParams.get('text') === '1' }));
+        if (!messageId && method === 'POST') {
+          const added = await api.addBookmark(token, taskId, await this.body(req));
+          return this.json(res, added.created ? 201 : 200, added.bookmark);
+        }
+        if (messageId && method === 'GET') return this.json(res, 200, await api.getBookmark(token, taskId, messageId, role));
+        if (messageId && method === 'DELETE') return this.json(res, 200, await api.removeBookmark(token, taskId, messageId, role));
+        return this.json(res, 405, { error: 'GET|POST /api/tasks/:id/bookmarks, GET|DELETE /api/tasks/:id/bookmarks/:messageId' });
+      }
+      const elicitationMatch = p.match(/^\/api\/tasks\/([^/]+)\/elicitations(?:\/([^/]+))?(\/dismiss)?$/);
+      if (elicitationMatch) {
+        const service = this.elicitations();
+        if (!service) return this.json(res, 503, { error: 'Credential vault unavailable' });
+        const task = await store.getTask(elicitationMatch[1]!);
+        if (!task || !(await this.deps.tokens.check(token, 'task:read', { projectId: task.projectId })).ok) return this.json(res, 404, { error: 'Task not found' });
+        // A person reads it as one of those it asks (or not); an agent, by the agents' rule (wiki features/mcp-elicitation § Who answers).
+        const agentReader = authRecord.kind !== 'human' && authRecord.taskId && authRecord.taskId !== '*'
+          ? { taskId: authRecord.taskId, ...(authRecord.principal.startsWith('avatar:') ? { avatarId: authRecord.principal.slice(7) } : {}) } : undefined;
+        const reader = agentReader ?? callerIdentity.humanSubject?.userId;
+        if (!elicitationMatch[2] && method === 'GET')
+          return this.json(res, 200, await Promise.all((await service.records(task.id)).map((record) => service.view(record, reader))));
+        if (elicitationMatch[2] && method === 'POST') {
+          const b = elicitationMatch[3] ? {} : await this.body(req);
+          const elicitationId = decodeURIComponent(elicitationMatch[2]);
+          const content = b.content && typeof b.content === 'object' && !Array.isArray(b.content) ? b.content : undefined;
+          try {
+            if (agentReader) {
+              // An agent answers only as the Avatār the card was routed to, or for an approval the account's policy makes automatic;
+              // never the asking task's own agent, which is the party being checked.
+              const record = await service.get(task.id, elicitationId);
+              if (!record) return this.json(res, 404, { error: 'Request not found' });
+              if (elicitationMatch[3]) return this.json(res, 403, { error: 'An agent cannot ignore an app\'s request; it stays for the people it asks.' });
+              const refusal = await service.agentRefusal(record, agentReader, b.action);
+              if (refusal) return this.json(res, 403, { error: refusal });
+              const avatarRouted = !!agentReader.avatarId && record.route?.avatar === agentReader.avatarId;
+              return this.json(res, 200, await service.answer(task.id, elicitationId,
+                avatarRouted ? { avatarId: agentReader.avatarId! } : { auto: true, requestedBy: decidingPrincipal(authRecord) }, b.action, content));
+            }
+            // A person decides only from a live session of one of the people it asks.
+            const subject = requireInteractiveHuman(callerIdentity);
+            if (elicitationMatch[3]) return this.json(res, 200, await service.dismiss(task.id, elicitationId, subject.userId));
+            return this.json(res, 200, await service.answer(task.id, elicitationId, subject.userId, b.action, content, { always: b.always === true }));
+          } catch (error) {
+            const status = (error as { status?: number }).status;
+            if (status) return this.json(res, status, { error: (error as Error).message });
+            throw error;
+          }
+        }
+        return this.json(res, 405, { error: 'GET /api/tasks/:id/elicitations, POST /api/tasks/:id/elicitations/:elicitationId {action, content} or …/dismiss' });
       }
       const followUpsMatch = p.match(/^\/api\/tasks\/([^/]+)\/follow-up-triggers(?:\/([^/]+))?$/);
       if (followUpsMatch) {
@@ -6306,9 +6830,21 @@ export class Gateway {
       // isn't in the client's loaded list (e.g. an archived task).
       const byNumMatch = p.match(/^\/api\/projects\/([^/]+)\/tasks\/by-num\/(\d+)$/);
       if (byNumMatch && method === 'GET') {
-        const rec = await store.taskPointerByNumAsync(byNumMatch[1]!, Number(byNumMatch[2]!));
+        // `attempt` names another attempt than the principal, which the number alone opens.
+        const attempt = url.searchParams.get('attempt');
+        if (attempt !== null && !/^[1-9]\d{0,8}$/.test(attempt)) return this.json(res, 400, { error: 'attempt must be a positive number' });
+        const rec = await store.taskPointerByNumAsync(byNumMatch[1]!, Number(byNumMatch[2]!), attempt === null ? undefined : Number(attempt));
         if (!rec) return this.json(res, 404, { error: 'no such task' });
-        return this.json(res, 200, { id: rec.id, num: rec.num, projectId: rec.projectId });
+        return this.json(res, 200, rec);
+      }
+      // A task's readable address, from its id.
+      const addressMatch = p.match(/^\/api\/tasks\/([^/]+)\/address$/);
+      if (addressMatch && method === 'GET') {
+        const pointer = await store.taskPointerAsync(addressMatch[1]!);
+        const project = pointer && await store.getProject(pointer.projectId);
+        if (!pointer || !project) return this.json(res, 404, { error: 'no such task' });
+        const organization = project.organizationId ? await store.getOrganization(project.organizationId) : undefined;
+        return this.json(res, 200, { ...pointer, path: taskPath(pointer, project, organization) });
       }
       const viewMatch = p.match(/^\/api\/tasks\/([^/]+)$/);
       if (viewMatch && method === 'GET') {
@@ -6331,16 +6867,26 @@ export class Gateway {
         if (size === null) return this.json(res, 400, { error: `messages must be a whole number from 1 to ${CONVERSATION_WINDOW_MAX}` });
         return this.json(res, 200, size ? windowedConversation(numbered, size, url.searchParams.get('known') ?? undefined) : numbered);
       }
-      // Earlier messages of a transcript, for a page that read a window of it.
+      // More of a transcript, for a page that read a window of it: the messages
+      // `before` an index, `after` one (a gap filled downward), or `around` a
+      // message (a jump to one far back: wiki features/bookmarks).
       const transcriptMatch = p.match(/^\/api\/tasks\/([^/]+)\/transcript$/);
       if (transcriptMatch && method === 'GET') {
-        const before = Number(url.searchParams.get('before'));
+        const around = url.searchParams.get('around');
+        const at = Number(url.searchParams.get(url.searchParams.has('after') ? 'after' : 'before'));
         const limit = conversationWindowSize(url.searchParams.get('limit'));
-        if (!Number.isSafeInteger(before) || before < 0 || !limit)
-          return this.json(res, 400, { error: `before must be a message index, and limit a whole number from 1 to ${CONVERSATION_WINDOW_MAX}` });
+        if ((around === null && (!Number.isSafeInteger(at) || at < 0)) || (around !== null && !around) || !limit)
+          return this.json(res, 400, { error: `name a message (around) or an index (before, after), and limit a whole number from 1 to ${CONVERSATION_WINDOW_MAX}` });
+        // Authorized before anything is looked up: a caller who may not read the
+        // task learns nothing of it, nor of its messages.
         const view = await api.getTaskView(token, transcriptMatch[1]!);
         if (!view) return this.json(res, 404, { error: 'this task has no conversation yet' });
-        return this.json(res, 200, conversationSlice(view, url.searchParams.get('role') ?? 'do', before, limit));
+        const role = url.searchParams.get('role') ?? 'do';
+        if (around !== null) {
+          const window = conversationAround(view, role, around, limit);
+          return window ? this.json(res, 200, window) : this.json(res, 404, { error: 'That message is not in this conversation.' });
+        }
+        return this.json(res, 200, url.searchParams.has('after') ? conversationAfter(view, role, at, limit) : conversationSlice(view, role, at, limit));
       }
       // Agent-authored review HTML is its own document under the untrusted-content
       // sandbox; as a srcdoc it would inherit the console's policy and lose its script.
@@ -6453,6 +6999,11 @@ export class Gateway {
         }
       }
       const editMatch = p.match(/^\/api\/tasks\/([^/]+)\/params$/);
+      // Its form as stored — the only read of a task that has not started.
+      if (editMatch && method === 'GET') {
+        try { return this.json(res, 200, await api.taskParams(token, editMatch[1]!)); }
+        catch (e) { return this.fail(res, e, req); }
+      }
       if (editMatch && method === 'PATCH') {
         const b = await this.body(req);
         const id = editMatch[1]!;
@@ -6485,7 +7036,9 @@ export class Gateway {
             const updated = await api.updateArmedParams(token, id, b.params ?? {}, { replace: b.replace === true, keepArmed: b.keepArmed !== false, ...attenuation });
             return this.json(res, 200, updated);
           } catch (e) {
-            return this.json(res, grantRefusal(e).code ? 403 : 400, { error: e instanceof Error ? e.message : String(e), ...grantRefusal(e) });
+            // An error that names its status keeps it (a refused disarm is a 409,
+            // a started task a 409, a missing one a 404); a grant's refusal is a 403.
+            return this.json(res, errorStatus(e, grantRefusal(e).code ? 403 : 400), { error: e instanceof Error ? e.message : String(e), ...grantRefusal(e) });
           }
         }
         // Once queued, params are frozen except the ones the workflow declares
@@ -6580,6 +7133,10 @@ export class Gateway {
       const stopAgentMatch = p.match(/^\/api\/tasks\/([^/]+)\/agents\/([^/]+)\/stop$/);
       if (stopAgentMatch && method === 'POST')
         return this.json(res, 200, { ok: true, ...(await api.stopAgent(token, stopAgentMatch[1]!, decodeURIComponent(stopAgentMatch[2]!))) });
+      // What waits for a task not started yet: a draft's form shows it (wiki features/queued-messages).
+      const pendingMatch = p.match(/^\/api\/tasks\/([^/]+)\/pending-messages$/);
+      if (pendingMatch && method === 'GET')
+        return this.json(res, 200, { pendingMessages: await api.pendingMessagesOf(token, pendingMatch[1]!) });
       // Take back a message that is still waiting for its task (wiki features/queued-messages).
       const unsendMatch = p.match(/^\/api\/tasks\/([^/]+)\/messages\/([^/]+)$/);
       if (unsendMatch && method === 'DELETE')
@@ -6649,6 +7206,13 @@ export class Gateway {
       if (runAgainMatch && method === 'POST') {
         return this.json(res, 200, await api.runAgain(token, runAgainMatch[1]!));
       }
+      const delegationMatch = p.match(/^\/api\/tasks\/([^/]+)\/delegation$/);
+      if (delegationMatch && method === 'DELETE') {
+        return this.json(res, 200, await api.revokeTaskDelegation(token, delegationMatch[1]!));
+      }
+      if (delegationMatch && method === 'GET') {
+        return this.json(res, 200, await api.taskDelegationState(token, delegationMatch[1]!));
+      }
       const runsMatch = p.match(/^\/api\/tasks\/([^/]+)\/runs$/);
       if (runsMatch && method === 'GET') {
         return this.json(res, 200, (await store.runsOf(runsMatch[1]!)));
@@ -6674,6 +7238,26 @@ export class Gateway {
         // A path into this install's checkout only means something to the machine it lives on.
         const attachArgv = this.hostLocal ? [process.execPath, fileURLToPath(new URL('../../bin/tavya.js', import.meta.url))] : [BRAND];
         return this.json(res, 200, { taskId, ticket, expiresAt, gatewayUrl: this.publicUrl(req), attachArgv });
+      }
+      // `tavya diagnose`: what the task's agents left in their homes in its
+      // world, read by one fixed program (src/agent/home-diagnostics.ts).
+      const agentDiagnosticsMatch = p.match(/^\/api\/tasks\/([^/]+)\/agent-diagnostics$/);
+      if (agentDiagnosticsMatch && method === 'GET') {
+        const taskId = agentDiagnosticsMatch[1]!;
+        const task = await store.getTask(taskId);
+        if (!task) return this.json(res, 404, { error: 'task not found' });
+        // diagnostic:read is the route's; seeing the task at all is task:read's.
+        if (!(await this.deps.tokens.check(token, 'task:read', { projectId: task.projectId, taskId })).ok)
+          return this.json(res, 403, { error: 'missing capability task:read' });
+        const viewHandle = worldHandleForView(task.lastView, taskId, await store.effectiveProjectConfig(task.projectId));
+        if (!viewHandle) return this.json(res, 404, { error: 'this task has no world yet' });
+        const handle = ((await store.currentWorld(viewHandle.id)) ?? viewHandle) as WorldHandle;
+        try { return this.json(res, 200, await this.agentDiagnostics(task, handle)); }
+        catch (error) {
+          if (!(error instanceof WorldNotRunningError)) throw error;
+          const state = (error as WorldNotRunningError & { state?: string }).state ?? 'not running';
+          return this.json(res, 409, { error: `The task's computer is not running (${state}). Its agent diagnostics are only in it, and reading them never starts it.`, state });
+        }
       }
       // `tavya exec`: one command in the task's world, its output streamed as
       // NDJSON ({type: output|exit}). It runs as a review action does (same lease,
@@ -7039,8 +7623,8 @@ export class Gateway {
             action,
           }));
         } catch (error) {
-          return this.json(res, error instanceof CapabilityError ? 403 : 400,
-            { error: error instanceof Error ? error.message : String(error) });
+          // 403 not routed to you, 404 no such request, 409 already decided.
+          return this.json(res, errorStatus(error, 400), { error: error instanceof Error ? error.message : String(error) });
         }
       }
       if (p === '/api/agent/collaboration/request' && method === 'POST') {
@@ -7105,7 +7689,9 @@ export class Gateway {
       // ── review actions (SPEC §5.5): click-to-verify affordances ──
       // Start a "run" action (or resolve an "open" one). The command is looked up
       // from the task's stored review info by index — the client only sends the
-      // index, so it can never inject an arbitrary command.
+      // index, so it can never inject an arbitrary command. A file is opened by
+      // its target (which must be an attached one): attaching again may have
+      // moved it from the index an older page knows.
       const raStartMatch = p.match(/^\/api\/tasks\/([^/]+)\/review-action$/);
       if (raStartMatch && method === 'POST') {
         const taskId = raStartMatch[1]!;
@@ -7118,7 +7704,10 @@ export class Gateway {
         const record = await store.getTask(taskId);
         const stored = record?.lastView;
         const shown = stored && (await store.withPendingReviewInfoAsync(taskId, stored));
-        const opensFile = shown?.reviewInfo?.actions?.[Number(b.index)]?.kind === 'open';
+        const target = typeof b.target === 'string' ? b.target : undefined;
+        const requested = (from: typeof stored) => target === undefined ? from?.reviewInfo?.actions?.[Number(b.index)]
+          : from?.reviewInfo?.actions?.find((a) => a.kind === 'open' && a.target === target);
+        const opensFile = requested(shown)?.kind === 'open';
         // Skipping the query must not skip what it checks: reading the task.
         if (opensFile) {
           const readable = await this.deps.tokens.check(token, 'task:read', { projectId: record!.projectId, taskId });
@@ -7126,8 +7715,8 @@ export class Gateway {
         }
         const view = opensFile ? shown
           : (await api.getTaskView(token, taskId, { live: true }).catch(liveViewUnavailable)) ?? stored;
-        const action = view?.reviewInfo?.actions?.[Number(b.index)];
-        if (!action) return this.json(res, 404, { error: 'no such review action' });
+        const action = requested(view);
+        if (!action) return this.json(res, 404, { error: target === undefined ? 'no such review action' : 'This file is no longer attached' });
         const task = record;
         if (action.kind === 'payment') {
           const request = action.requestId ? (await store.getPaymentSpendRequest(action.requestId)) : undefined;
@@ -7186,7 +7775,7 @@ export class Gateway {
             : `/api/artifact-content/${await this.artifactUrls.mint({ taskId, path: target,
               ...(saved ? { artifact: saved.id } : {}) })}/${encodeURIComponent(name)}`;
           return this.json(res, 200, { kind: 'open', url: signed, external: false, name, mediaType,
-            ...(saved ? { bytes: saved.bytes } : {}) });
+            ...(saved ? { bytes: saved.bytes, artifact: saved.id } : {}) });
         }
         // kind: 'run'
         if (!action.command) return this.json(res, 400, { error: 'run action has no command' });
@@ -7335,6 +7924,23 @@ export class Gateway {
       const timingMatch = p.match(/^\/api\/tasks\/([^/]+)\/timing$/);
       if (timingMatch && method === 'GET') return this.json(res, 200, await api.taskTiming(token, timingMatch[1]!));
       const eventsMatch = p.match(/^\/api\/tasks\/([^/]+)\/events$/);
+      if (eventsMatch && method === 'GET' && url.searchParams.has('steps')) {
+        // `steps=N`: the console's task page reads steps, not events (src/platform/step-window.ts).
+        const steps = conversationWindowSize(url.searchParams.get('steps'));
+        const turn = url.searchParams.get('turn') ?? undefined;
+        const before = url.searchParams.has('before') ? Number(url.searchParams.get('before')) : undefined;
+        if (!steps || (before !== undefined && (!Number.isSafeInteger(before) || before < 0)))
+          return this.json(res, 400, { error: `steps must be a whole number from 1 to ${CONVERSATION_WINDOW_MAX}, and before an event's seq` });
+        return this.json(res, 200, await api.taskSteps(token, eventsMatch[1]!, { limit: steps, turn, before }));
+      }
+      if (eventsMatch && method === 'GET' && url.searchParams.has('turns')) {
+        const turns = conversationWindowSize(url.searchParams.get('turns'));
+        const before = Number(url.searchParams.get('before'));
+        const after = url.searchParams.has('after') ? Number(url.searchParams.get('after')) : undefined;
+        if (!turns || !Number.isSafeInteger(before) || before <= 0 || (after !== undefined && (!Number.isSafeInteger(after) || after < 0 || after > before)))
+          return this.json(res, 400, { error: `turns must be a whole number from 1 to ${CONVERSATION_WINDOW_MAX}, and before (and after) times in milliseconds` });
+        return this.json(res, 200, await api.taskTurns(token, eventsMatch[1]!, turns, before, after));
+      }
       if (eventsMatch && method === 'GET') {
         const since = Number(url.searchParams.get('since') ?? '0');
         const rawLimit = Number(url.searchParams.get('limit') ?? '0');
@@ -7363,7 +7969,13 @@ export class Gateway {
           const objects = this.deps.objects ?? new LocalObjectStore(paths().objects);
           const boundId = url.searchParams.get('exportId');
           let data: Buffer, filename: string, source: string, warnings: PanagentWarning[] = [];
-          if (boundId) {
+          const openCode = boundId ? undefined : await storedOpenCodeSession(store, taskId, requestedRole);
+          const openCodeData = await openCode?.read();
+          if (openCode && openCodeData) {
+            data = openCodeData;
+            filename = `opencode-${openCode.id}.json`;
+            source = 'native';
+          } else if (boundId) {
             const exported = await readCodexConversationExport(objects, taskId, requestedRole, boundId, store);
             ({ data, filename, source, warnings } = exported);
           } else {
@@ -7392,7 +8004,7 @@ export class Gateway {
           data = (await (await this.taskSecrets(taskId)).refresh()).mask(data);
           const warningsHeader = conversionWarningsHeader(warnings);
           res.writeHead(200, {
-            'content-type': 'application/x-ndjson; charset=utf-8',
+            'content-type': filename.endsWith('.json') ? 'application/json; charset=utf-8' : 'application/x-ndjson; charset=utf-8',
             'content-disposition': `attachment; filename="${filename}"`,
             'content-length': String(data.length),
             'cache-control': 'private, no-store',
@@ -7566,6 +8178,12 @@ export class Gateway {
             } catch { /* ignore */ }
           }
           const spec = agents?.[role];
+          const openCode = await storedOpenCodeSession(store, id, role);
+          if (openCode) {
+            out[role] = { id: openCode.id, provider: 'opencode', ...(model ? { model } : {}), ...(effort ? { effort } : {}),
+              ...(home ? { home } : {}), ...(openCode.available ? { downloadable: true, filename: `opencode-${openCode.id}.json` } : {}) };
+            continue;
+          }
           try {
             const stored = (await storedConversationSession(store, id, t?.intentId, role, spec?.provider ?? provider, metadataOnly));
             const resolvedProvider = stored.provider ?? spec?.provider ?? provider;
@@ -7612,8 +8230,10 @@ export class Gateway {
       if (widgetsMatch && method === 'GET') {
         const id = widgetsMatch[1]!;
         const t = (await store.getTask(id));
-        const view = (await api.getTaskView(token, id).catch(liveViewUnavailable)) ?? t?.lastView;
-        if (!t || !view) return this.json(res, 200, []);
+        const live = (await api.getTaskView(token, id).catch(liveViewUnavailable)) ?? t?.lastView;
+        if (!t || !live) return this.json(res, 200, []);
+        const { cleanedReviewFiles } = await import('../domain/changed-files.js');
+        const view = { ...live, reviewInfo: cleanedReviewFiles(live.reviewInfo) };
         const { resolveWidgets } = await import('../contrib/widgets.js');
         const slot = (url.searchParams.get('slot') ?? 'task-detail') as any;
         const groups = this.deps.contributions
@@ -7680,7 +8300,12 @@ export class Gateway {
         const sub = wikiMatch[3];
         const selector = {
           ...(url.searchParams.get('taskId') ? { taskId: String(url.searchParams.get('taskId')) } : {}),
+          // A task's version as `?task=` names it (its number, or an attempt's id), another attempt by `attempt`.
+          ...(url.searchParams.get('task') ? { task: String(url.searchParams.get('task')) } : {}),
+          ...(url.searchParams.get('attempt') ? { attempt: attemptParam(url.searchParams.get('attempt')!) } : {}),
           ...(url.searchParams.get('branch') ? { branch: String(url.searchParams.get('branch')) } : {}),
+          // A link a task wrote without naming a branch: resolved by KarmaxApi on every request.
+          ...(url.searchParams.get('from') ? { from: String(url.searchParams.get('from')) } : {}),
         };
         try {
           if (!sub && method === 'GET') return this.json(res, 200, await api.readWikiResolved(token, scope, id, url.searchParams.get('path') ?? '', selector));
@@ -7693,8 +8318,13 @@ export class Gateway {
           }
           if (sub === 'page') {
             if (method === 'GET') {
-              const read = await api.readWikiResolved(token, scope, id, String(url.searchParams.get('path') ?? ''), selector);
-              return 'page' in read ? this.json(res, 200, read.page) : this.json(res, 404, { error: 'wiki page not found' });
+              const asked = String(url.searchParams.get('path') ?? '');
+              const read = await api.readWikiResolved(token, scope, id, asked, selector);
+              // One page of the version asked for: a task's version that is gone is no page of it.
+              const view = read.view as { gone?: true; notice?: string; taskId?: string; branch?: string } | undefined;
+              if (view?.gone) return this.json(res, 404, { error: view.notice });
+              return 'page' in read ? this.json(res, 200, read.page)
+                : this.json(res, 404, { error: await wikiPageMissing(asked, view, this.deps.store) });
             }
             if (method === 'PUT') {
               const b = await this.body(req);
@@ -8118,6 +8748,16 @@ export class Gateway {
         const maintains = async (owner: string | undefined) => !!owner
           && (await this.deps.tokens.check(token, PROJECT_OWNER_CAPABILITY, { projectId: owner, organizationId: org })).ok;
         const actingPrincipal = callerTaskId ? `task:${callerTaskId}` : ownerId;
+        /** A task's new card for an app: told to its parent and its project's Avatār, if any. */
+        const routeRequest = async (asking: string, c: ServiceConnection) => {
+          // A sub-task's new request comes through its parent, whose agent is told (src/platform/sub-task-asks.ts).
+          if (c.via && c.status === 'requested' && c.taskId === asking) await api.tellParentOf(asking, { connection: c });
+          // An autonomous project's Avatār may connect it for the project or decline it (wiki features/autonomy).
+          // Best effort: people are told of the request either way.
+          if (c.status === 'requested' && c.taskId === asking && typeof api.routeConnectionRequest === 'function')
+            await api.routeConnectionRequest(token, c).catch((error: unknown) =>
+              console.warn(`[autonomy] could not route connection request ${c.id} to the Avatār:`, error instanceof Error ? error.message : error));
+        };
         try {
           if (p === '/api/connections/config') {
             if (method === 'PUT' && (b.apiKey !== undefined || b.instant === undefined)) await service.configure(String(b.apiKey ?? ''));
@@ -8130,8 +8770,17 @@ export class Gateway {
           if (p === '/api/connections' && method === 'GET') {
             // A person lists their own accounts; anyone reading a project, the project's.
             if (!taskId && !ownerId && !projectId) requireOwner();
-            const listed = await Promise.all((await service.list(org, { ownerId, taskId, projectId })).map(async (c) =>
-              ({ ...c, canManage: c.ownerProjectId ? await maintains(c.ownerProjectId) : !!ownerId && c.ownerId === ownerId })));
+            const listed = await Promise.all((await service.list(org, { ownerId, taskId, projectId })).map(async (c) => {
+              const canManage = c.ownerProjectId ? await maintains(c.ownerProjectId) : !!ownerId && c.ownerId === ownerId;
+              // An open request someone else must answer says whom it waits on (task #1093):
+              // a person's own account is theirs alone; a project's, its maintainers'.
+              const waitingOn = canManage || !CONNECTION_CARD.includes(c.status) || (!c.ownerId && !c.ownerProjectId) ? undefined
+                : c.ownerProjectId ? await api.holdersText(org, [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: c.ownerProjectId }])
+                : (await store.userDisplayName(c.ownerId!)) ?? undefined;
+              // Who answers its app's questions (wiki features/mcp-elicitation § Answer policy): an account's own setting.
+              const answers = c.mcp && !c.grantedConnectionId && !c.instant && (c.ownerId || c.ownerProjectId) ? (await elicitationPolicy(store, c.id)).policy : undefined;
+              return { ...c, canManage, ...(waitingOn ? { waitingOn } : {}), ...(answers ? { elicitationPolicy: answers } : {}) };
+            }));
             // A person answering a task request may reuse their own connected account.
             if (!callerTaskId && ownerId && taskId) for (const c of listed as Array<typeof listed[number] & { reusable?: unknown }>)
               if (c.status === 'requested' && !c.reconnects && (!c.ownerId || c.ownerId === ownerId))
@@ -8142,6 +8791,8 @@ export class Gateway {
             if (!callerTaskId || !task) return this.json(res, 400, { error: 'A task-agent token is required' });
             const why = String(b.why ?? '');
             const opened = new Set((await service.pending(task.id)).map((pending) => pending.id));
+            // The task's cards before this ask: one it asks for again is refreshed, never doubled (admin_docs #6).
+            const cards = new Map((await service.cards(task.id)).map((card) => [card.id, card.status]));
             let c;
             if (typeof b.reconnect === 'string' && b.reconnect) {
               // The account the task has falls short (a permission it lacks, access the provider withdrew): its owner signs in again.
@@ -8158,18 +8809,15 @@ export class Gateway {
               if (available) return this.json(res, 200, { status: 'connected', connection: available });
               c = (await service.request(org, toolkit, task.id, authRecord.role ?? 'do', why, await api.viaParent(task.id)));
             }
-            // A sub-task's new request comes through its parent, whose agent is told (src/platform/sub-task-asks.ts).
-            if (c.via && c.status === 'requested' && c.taskId === task.id && !opened.has(c.id)) await api.tellParentOf(task.id, { connection: c });
-            // An autonomous project's Avatār may connect it for the project or decline it (wiki features/autonomy).
-            // Best effort: people are told of the request either way.
-            if (c.status === 'requested' && c.taskId === task.id && !opened.has(c.id) && typeof api.routeConnectionRequest === 'function')
-              await api.routeConnectionRequest(token, c).catch((error: unknown) =>
-                console.warn(`[autonomy] could not route connection request ${c.id} to the Avatār:`, error instanceof Error ? error.message : error));
+            if (!opened.has(c.id)) await routeRequest(task.id, c);
             // Paid through Composio Instant: usable now, nobody to ask.
             if (c.status === 'active' && c.instant) return this.json(res, 200, { status: 'connected', connection: service.view(c),
               detail: 'No account needed: Composio pays for each call and it is charged to your organization’s credit.' });
+            const refreshed = cards.has(c.id) && CONNECTION_CARD.includes(c.status);
             return this.json(res, 200, { status: c.status === 'denied' || c.status === 'disconnected' ? 'denied' : 'needs_connection',
-              connection: service.view(c), detail: c.reconnects
+              connection: service.view(c), ...(refreshed ? { refreshed: true } : {}), detail: refreshed
+                ? `You already asked for this: the same request (${c.id}) is in this task’s Approval Requests${cards.get(c.id) === 'expired' ? ', asking again after its last sign-in did not finish' : ''}, now with your reason. Do not ask again; continue independent work, and the task resumes after sign-in.`
+                : c.reconnects
                 ? 'The account’s owner is asked to sign in again from this task’s Approval Requests; the account keeps working meanwhile. Continue independent work; the task resumes after sign-in.'
                 : 'A Connect button is available in this task’s Approval Requests. Continue independent work; the task resumes after sign-in.' });
           }
@@ -8178,7 +8826,10 @@ export class Gateway {
             const ownerProjectId = typeof b.ownerProjectId === 'string' && b.ownerProjectId ? b.ownerProjectId : target?.ownerProjectId;
             if (ownerProjectId) {
               // The project's account: its maintainers connect it, agents included.
-              if (!(await maintains(ownerProjectId))) return this.json(res, 403, { error: 'Only this project’s maintainers can connect its accounts' });
+              if (!(await maintains(ownerProjectId))) {
+                const who = await api.holdersText(org, [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: ownerProjectId }]);
+                return this.json(res, 403, { error: `Only this project’s maintainers${who ? ` (${who})` : ''} can connect its accounts` });
+              }
               const origin = process.env.KARMAX_PUBLIC_URL ?? (hostLocal() ? url.origin : undefined);
               const result = await service.connect(org, callerTaskId ? undefined : ownerId, { id: b.id, toolkit: b.toolkit, label: b.label, restart: b.restart === true,
                 ownerProjectId, redirect: origin ? new URL('/mcp-callback', origin).href : undefined });
@@ -8189,6 +8840,11 @@ export class Gateway {
             if (callerTaskId) return this.json(res, 403, { error: 'Connect accounts from the Connections or task page' });
             if (b.id) {
               const c = (await service.get(org, String(b.id)));
+              // A person's own account is theirs alone to sign in to (task #1093).
+              if (c.ownerId && c.ownerId !== userId) {
+                const owner = await store.userDisplayName(c.ownerId);
+                if (owner) return this.json(res, 403, { error: `Only ${owner} can ${c.reconnects ? 'sign in again to' : 'sign in to'} their ${c.label} account.` });
+              }
               if (c.taskId) {
                 const t = (await store.getTask(c.taskId));
                 if (!t || !(await this.deps.tokens.check(token, 'task:edit', { projectId: t.projectId, organizationId: org })).ok)
@@ -8202,10 +8858,44 @@ export class Gateway {
             if (result.connection.status === 'active') this.sweepConnections();
             return this.json(res, 200, result);
           }
-          const match = p.match(/^\/api\/connections\/([^/]+)\/(refresh|access|disconnect|dismiss|callback|tools|execute)$/);
+          // A resource an app tool linked (resource_link): opened with the same authority as a tool call on the account.
+          const resource = p.match(/^\/api\/connections\/([^/]+)\/resources\/read$/);
+          if (resource && method === 'POST') {
+            if (!callerTaskId || !projectId) return this.json(res, 403, { error: 'A task-agent token is required' });
+            const gone = new AbortController();
+            res.once('close', () => { if (!res.writableFinished) gone.abort(); });
+            return this.json(res, 200, await service.readResource(org, resource[1]!, callerTaskId, projectId, String(b.uri ?? ''),
+              { role: authRecord.role ?? 'do', signal: gone.signal, asked: (card) => routeRequest(callerTaskId, card) }));
+          }
+          const match = p.match(/^\/api\/connections\/([^/]+)\/(refresh|access|disconnect|dismiss|callback|tools|execute|elicitation-policy)$/);
           if (match) {
             const id = match[1]!; const action = match[2]!;
             const c = (await service.get(org, id));
+            if (action === 'elicitation-policy') {
+              // Who answers the app's questions for this account (wiki features/mcp-elicitation § Answer policy).
+              if (c.grantedConnectionId || c.instant || !(c.ownerId || c.ownerProjectId) || !c.mcp)
+                return this.json(res, 400, { error: c.grantedConnectionId ? 'Set the answer policy on the account itself, not on a task’s use of it.'
+                  : 'Only an app account connected through its MCP server asks questions, and so has an answer policy.' });
+              const current = await elicitationPolicy(store, c.id);
+              const view = (record: typeof current) => ({ connectionId: c.id, ...record, label: ELICITATION_POLICY_LABELS[record.policy] });
+              if (method === 'GET') return this.json(res, 200, view(current));
+              if (method !== 'PUT') return this.json(res, 405, { error: 'GET or PUT /api/connections/:id/elicitation-policy {policy: ask|avatar|auto}' });
+              const policy: unknown = b.policy;
+              if (!isElicitationPolicy(policy)) return this.json(res, 400, { error: 'policy must be ask, avatar or auto' });
+              // The account's owner sets it; a project's account, its maintainers (people and agents alike).
+              const manages = c.ownerProjectId ? await maintains(c.ownerProjectId) : !callerTaskId && !!ownerId && c.ownerId === ownerId;
+              if (!manages) {
+                const holders = c.ownerProjectId ? await api.holdersText(org, [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: c.ownerProjectId }]) : undefined;
+                const who = c.ownerProjectId ? `this project’s maintainers${holders ? ` (${holders})` : ''}` : (await store.userDisplayName(c.ownerId!)) ?? 'the account’s owner';
+                return this.json(res, 403, { error: `Only ${who} can choose who answers ${c.label}'s requests.` });
+              }
+              // Loosening it is a person's choice: an agent may make an account more careful, never less.
+              if (loosens(current.policy, policy) && (callerTaskId || authRecord.kind !== 'human'))
+                return this.json(res, 403, { error: `Only a person can make ${c.label} ask less (from "${ELICITATION_POLICY_LABELS[current.policy]}" to "${ELICITATION_POLICY_LABELS[policy]}"); an agent may only make it ask more.` });
+              if (loosens(current.policy, policy)) requireInteractiveHuman(callerIdentity);
+              const by = callerTaskId ? decidingPrincipal(authRecord) : `user:${ownerId}`;
+              return this.json(res, 200, view(await setElicitationPolicy(store, { connectionId: c.id, organizationId: org, policy: policy, by, from: current.policy })));
+            }
             if (action === 'tools' || action === 'execute') {
               if (!callerTaskId || !projectId) return this.json(res, 403, { error: 'A task-agent token is required' });
               const trace = (await installationTiming(this.deps.store, { taskId: callerTaskId, role: authRecord.role,
@@ -8217,13 +8907,27 @@ export class Gateway {
               if (action === 'execute' && method === 'POST') {
                 if (!b.arguments || typeof b.arguments !== 'object' || Array.isArray(b.arguments))
                   return this.json(res, 400, { error: 'arguments must be an object' });
-                return this.json(res, 200, await withTiming(trace, () => trace.measure('service.execution', () => service.execute(org, id, callerTaskId, projectId, String(b.tool ?? ''), b.arguments), undefined, undefined, toolFailed)));
+                // The agent hanging up stops the call (and its wait for a person's answer).
+                const gone = new AbortController();
+                res.once('close', () => { if (!res.writableFinished) gone.abort(); });
+                return this.json(res, 200, await withTiming(trace, () => trace.measure('service.execution', () => service.execute(org, id, callerTaskId, projectId, String(b.tool ?? ''), b.arguments,
+                  { role: authRecord.role ?? 'do', signal: gone.signal, asked: (card) => routeRequest(callerTaskId, card),
+                    // An account whose answer policy lets the project's Avatār decide its app's questions (wiki features/mcp-elicitation).
+                    ...(typeof api.elicitationAvatar === 'function' ? { elicitationAvatar: (account: ServiceConnection) => api.elicitationAvatar(token, callerTaskId, account) } : {}) }),
+                  undefined, undefined, toolFailed)));
               }
             } else if (c.ownerProjectId) {
               // The project's account is its maintainers', people and agents alike.
-              if (!(await maintains(c.ownerProjectId))) return this.json(res, 403, { error: 'Only this project’s maintainers can manage its accounts' });
+              if (!(await maintains(c.ownerProjectId))) {
+                const who = await api.holdersText(org, [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: c.ownerProjectId }]);
+                return this.json(res, 403, { error: `Only this project’s maintainers${who ? ` (${who})` : ''} can manage its accounts` });
+              }
               if (action === 'callback' && method === 'POST') {
-                const result = await service.finishMcp(org, id, callerTaskId ? undefined : ownerId, b.state, b.code); this.sweepConnections();
+                // Back from the sign-in page with an error instead of a code: that sign-in is over, and the card says why.
+                const result = typeof b.error === 'string' && b.error
+                  ? await service.abandonMcp(org, id, callerTaskId ? undefined : ownerId, b.state, b.error, typeof b.errorDescription === 'string' ? b.errorDescription : undefined)
+                  : await service.finishMcp(org, id, callerTaskId ? undefined : ownerId, b.state, b.code);
+                this.sweepConnections();
                 return this.json(res, 200, result);
               }
               if (action === 'refresh' && method === 'POST') { const result = await service.refresh(org, id); this.sweepConnections(); return this.json(res, 200, service.view(result)); }
@@ -8248,9 +8952,19 @@ export class Gateway {
               return this.json(res, 200, dismissed);
             } else {
               const userId = requireOwner();
-              if (callerTaskId || (c.ownerId !== userId && !(['disconnect', 'dismiss'].includes(action) && !c.ownerId && c.taskId && (await this.deps.tokens.check(token, 'task:edit', { projectId: (await store.getTask(c.taskId))?.projectId, organizationId: org })).ok))) return this.json(res, 403, { error: 'Only the connection owner can manage this account' });
+              if (callerTaskId || (c.ownerId !== userId && !(['disconnect', 'dismiss'].includes(action) && !c.ownerId && c.taskId && (await this.deps.tokens.check(token, 'task:edit', { projectId: (await store.getTask(c.taskId))?.projectId, organizationId: org })).ok))) {
+                // A person's own account is owner-based: nobody else signs in to it,
+                // whatever their rank (task #1093). Say who can.
+                const owner = c.ownerId ? (await store.userDisplayName(c.ownerId)) : undefined;
+                return this.json(res, 403, { error: owner
+                  ? `Only ${owner} can ${c.reconnects ? 'sign in again to' : 'manage'} their ${c.label} account.`
+                  : 'Only the connection owner can manage this account' });
+              }
               if (action === 'callback' && method === 'POST') {
-                const result = await service.finishMcp(org, id, userId, b.state, b.code); this.sweepConnections();
+                const result = typeof b.error === 'string' && b.error
+                  ? await service.abandonMcp(org, id, userId, b.state, b.error, typeof b.errorDescription === 'string' ? b.errorDescription : undefined)
+                  : await service.finishMcp(org, id, userId, b.state, b.code);
+                this.sweepConnections();
                 return this.json(res, 200, result);
               }
               if (action === 'refresh' && method === 'POST') {
@@ -8670,7 +9384,12 @@ export class Gateway {
           // Within a project, its own tasks' requests only.
           const shown = scopeProject ? (await __asyncCollections.filter(requests, async (request) =>
             (await store.taskProjectIdAsync(request.taskId)) === scopeProject)) : requests;
-          return this.json(res, 200, (await __asyncCollections.map(shown, async (request) => (await this.credentialRequestView(request, organizationId)))));
+          // Whether this reader may decide each pending one, as the resolve route
+          // below would answer, so the console shows no button it then refuses (task #1093).
+          // One rule, which a task's to-do list reads too (KarmaxApi.credentialDecisionView).
+          const decision = (request: CredentialAccessRequest) => api.credentialDecisionView(token, authRecord, request, organizationId, requestedScope);
+          return this.json(res, 200, (await __asyncCollections.map(shown, async (request) =>
+            ({ ...(await this.credentialRequestView(request, organizationId)), ...(await decision(request)) }))));
         }
         // The pull model (§7): an agent escalates for an item it lacks.
         if (p === '/api/vault/requests' && method === 'POST') {
@@ -8697,15 +9416,25 @@ export class Gateway {
           const action = String(b.action ?? '');
           if (!['once', 'task', 'always', 'deny', 'dismiss'].includes(action)) return this.json(res, 400, { error: 'action must be once | task | always | deny | dismiss' });
           const asking = (await vault.requests()).find((candidate) => candidate.id === vres[1]);
+          // Decided already: that is the answer, before whether this caller could have.
+          if (asking && asking.status !== 'pending')
+            return this.json(res, 409, { error: `credential request ${asking.id} was already ${await decidedText(store, asking)}; nothing to do` });
           const unwritable = (await this.refusal(token, 'credential:write', requestedScope));
           if (unwritable) {
             const parentDeclines = action === 'deny' && !!callerTaskId && !!asking
               && (await store.getTask(asking.taskId))?.parentTaskId === callerTaskId;
             // A project's maintainers decide what its tasks ask for: they may
             // refuse anything, and approve what the project owns (below).
+            const askerProject = asking ? await store.taskProjectIdAsync(asking.taskId) : undefined;
             const maintainsAsker = !!asking && (await this.deps.tokens.check(token, PROJECT_OWNER_CAPABILITY,
-              { projectId: await store.taskProjectIdAsync(asking.taskId), organizationId })).ok;
-            if (!parentDeclines && !maintainsAsker) return this.json(res, 403, { error: unwritable });
+              { projectId: askerProject, organizationId })).ok;
+            // The vault's request is authority-based: anyone who holds it may decide,
+            // and the refusal names them (task #1093).
+            if (!parentDeclines && !maintainsAsker) {
+              const who = await api.holdersText(organizationId, [{ capabilities: [ORGANIZATION_OWNER_CAPABILITY.manage] },
+                ...(askerProject ? [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: askerProject }] : [])]);
+              return this.json(res, 403, { error: who ? `Only ${who} can decide this credential request (${unwritable}).` : unwritable });
+            }
           }
           if (action === 'dismiss') {
             // Silencing an ask is for whoever it would notify, never the agent asking.
@@ -8728,8 +9457,12 @@ export class Gateway {
             const itemId = asking?.itemId ?? (b.itemId ? String(b.itemId) : undefined);
             const item = itemId ? (await vault.get(itemId)) : undefined;
             if (!item) return this.json(res, 400, { error: 'bind this request to a vault item first (add the item, then resolve with its itemId)' });
-            const refused = (await ownerRefusal(item.ownerProjectId, 'reveal', 'approve credential requests'));
-            if (refused) return this.json(res, 403, { error: refused });
+            if (!(await ownerPower(item.ownerProjectId, 'reveal'))) {
+              const who = await api.holdersText(organizationId, [{ capabilities: [ORGANIZATION_OWNER_CAPABILITY.reveal] },
+                ...(item.ownerProjectId ? [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: item.ownerProjectId }] : [])]);
+              const refused = (await ownerRefusal(item.ownerProjectId, 'reveal', 'approve credential requests'))!;
+              return this.json(res, 403, { error: who ? `Only ${who} can approve use of “${item.label}”. ${refused}` : refused });
+            }
           }
           try {
             const resolved = (await vault.resolve(vres[1]!, { action: action as any, by: principal, itemId: b.itemId ? String(b.itemId) : undefined }));
@@ -9030,6 +9763,40 @@ export class Gateway {
           return this.json(res, 400, { error: `kind must be one of ${generation.GENERATION_KINDS.join(', ')}` });
         return this.json(res, 200, { kind, models: await generation.generationModels(kind as typeof generation.GENERATION_KINDS[number]) });
       }
+      // A phrase of dictation → its words (src/agent/transcription.ts): the
+      // audio is the body, read into memory, sent on and dropped; never stored.
+      if (p === '/api/speech/transcriptions') {
+        if (method !== 'POST') return this.json(res, 405, { error: 'POST the audio of one phrase (≤ 30 s) as the body, Content-Type audio/webm, audio/ogg or audio/wav' });
+        const organizationId = requestedScope.organizationId ?? authRecord.organizationId;
+        if (!organizationId) return this.json(res, 400, { error: 'organizationId is required: the organization whose credit pays' });
+        const transcription = await import('../agent/transcription.js');
+        const dictation = this.transcriptionAdmission ??= new transcription.TranscriptionAdmission();
+        const speaker = actorPrincipal(callerIdentity.actor);
+        if (!dictation.admit(speaker)) {
+          res.setHeader('retry-after', String(dictation.retryAfter(speaker)));
+          return this.json(res, 429, { error: 'Too much dictation at once' });
+        }
+        const { GenerationRequestError, GenerationUnavailable } = await import('../agent/generation.js');
+        const { ComputeCreditExhausted } = await import('../world/managed-compute.js');
+        let audio: Buffer;
+        try { audio = await this.rawBody(req, transcription.TRANSCRIPTION_MAX_BYTES); }
+        catch (error) {
+          if (error instanceof AttachmentError) return this.json(res, 413, { error: `send at most ${transcription.TRANSCRIPTION_MAX_SECONDS} s of audio a request (a phrase at a time)` });
+          throw error;
+        }
+        try {
+          const result = await transcription.transcribe({ store, broker: this.deps.broker, configHomes: this.deps.configHomes }, organizationId,
+            { audio, contentType: String(req.headers['content-type'] ?? ''), ...(url.searchParams.get('language') ? { language: url.searchParams.get('language')! } : {}) });
+          return this.json(res, 200, { text: result.text, ...(result.costUsd !== undefined ? { costUsd: result.costUsd } : {}),
+            ...(result.seconds !== undefined ? { seconds: result.seconds } : {}) });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (error instanceof ComputeCreditExhausted) return this.json(res, 402, { error: message });
+          if (error instanceof GenerationUnavailable) return this.json(res, 409, { error: message });
+          if (error instanceof GenerationRequestError) return this.json(res, error.status, { error: message });
+          throw error;
+        }
+      }
       const orgGeneration = p.match(/^\/api\/organizations\/([^/]+)\/generations(?:\/([^/]+)(\/content)?)?$/);
       if (orgGeneration) {
         const organizationId = decodeURIComponent(orgGeneration[1]!);
@@ -9322,6 +10089,10 @@ export class Gateway {
         if (!/^[a-z0-9][a-z0-9._-]*$/i.test(account)) {
           return this.json(res, 400, { error: 'account must be a simple id (letters, numbers, dot, underscore, hyphen)' });
         }
+        // A plan's key (Kimi Code, Alibaba's Coding Plan) only where its switch is on.
+        const keyFlag = planFlag({ provider, kind: 'key' });
+        if (keyFlag && !(await featureEnabled(this.deps.store, resourceOrganizationId, keyFlag)))
+          return this.json(res, 400, { error: `${FEATURE_FLAGS[keyFlag]!.title} is switched off on this installation` });
         const handle = resourceOrganizationId === 'org_personal'
           ? `${provider}:${account}`
           : `${provider}:${resourceOrganizationId}:${account}`;
@@ -9389,17 +10160,25 @@ export class Gateway {
         if (!b.account) return this.json(res, 400, { error: 'account required' });
         const modelProvider = b.modelProvider === undefined ? undefined : String(b.modelProvider);
         const authMethod = b.authMethod === undefined ? undefined : String(b.authMethod);
+        // A plan's sign-in only where its switch is on (feature-flags.ts).
+        const features = await enabledFeatures(this.deps.store, resourceOrganizationId);
         if (provider === 'opencode') {
-          if (!modelProvider || !/^[a-z0-9][a-z0-9._-]*$/i.test(modelProvider)) {
-            return this.json(res, 400, { error: 'OpenCode login requires a simple model-provider id' });
-          }
-          if (!authMethod || authMethod.length > 160 || /[\r\n\0]/.test(authMethod)) {
-            return this.json(res, 400, { error: 'OpenCode login requires a valid auth-method label' });
+          // Only the subscriptions tavya offers, each by its own sign-in method.
+          const subscription = openCodeSubscription(modelProvider);
+          if (!subscription || (authMethod !== undefined && authMethod !== subscription.method)
+            || (subscription.flag && !features.includes(subscription.flag))) {
+            const offered = Object.values(OPENCODE_SUBSCRIPTIONS).filter((entry) => !entry.flag || features.includes(entry.flag))
+              .map((entry) => entry.label);
+            return this.json(res, 400, { error: `Sign-in through OpenCode is offered for ${offered.length > 1 ? `${offered.slice(0, -1).join(', ')} and ${offered.at(-1)}` : offered[0]}; `
+              + 'add other model vendors as an API key in Settings → Agents' });
           }
         }
+        const harnessFlag = HARNESS_FLAGS[provider as Provider];
+        if (harnessFlag && !features.includes(harnessFlag))
+          return this.json(res, 400, { error: `${FEATURE_FLAGS[harnessFlag]!.title} is switched off on this installation` });
         const result = await this.deps.login.connect(provider, String(b.account), {
           modelProvider,
-          authMethod,
+          authMethod: provider === 'opencode' ? openCodeSubscription(modelProvider)!.method : authMethod,
           force: b.force === true,
         }, resourceOrganizationId);
         // Seed the config home's MCP baseline (SPEC §7.5/§3.4): the karmax platform
@@ -10049,12 +10828,14 @@ export class Gateway {
    *  deploys (src/integrations/github-events.ts). The project is made either way. */
   /**
    * Ask, where the organization sends it to its CEO (wiki features/coordinator
-   * § CEOs). A CEO not started yet takes the Ask into its instructions and is
-   * started by the asker — granting its fixed authority, which they must hold;
-   * one who does not has it sent for approval to someone who can, and approval
-   * starts it. A started CEO takes the Ask as a message, from someone who holds
-   * everything it holds and may write to it. Undefined when the asker may not
-   * steer it: then they get a quick task of their own.
+   * § CEOs). Every Ask is a message to it, never its prompt, which stays its
+   * role. A CEO not started yet is started by the asker with its role as its
+   * prompt — granting its fixed authority, which they must hold; one who does
+   * not has it sent for approval to someone who can, and approval starts it —
+   * and the Ask waits as its first message, theirs. A started CEO takes the Ask
+   * as a message from someone who holds everything it holds and may write to
+   * it. Undefined when the asker may not steer it: then they get a quick task
+   * of their own.
    */
   private async askCeo(token: string, caller: ReturnType<typeof resolveCallerIdentity>, projectId: string, prompt: string,
     images?: ImageRef[], files?: FileRef[]): Promise<(TaskRecord & { awaitingApproval?: { requestId: string; audience: string[] } }) | undefined> {
@@ -10066,28 +10847,60 @@ export class Gateway {
       const held = (ceo.params?._authorization as { capabilities?: string[] } | undefined)?.capabilities;
       const asker = (await tokens.verify(token))?.caps ?? [];
       if (!held || !held.every((capability) => allows(asker, capability as Capability))) return undefined;
-      try { await api.signalTask(token, ceo.id, WORKFLOW_SIG.followUp, prompt, undefined, images, files); }
+      try { await api.followUpAsSender(token, ceo.id, prompt, images, files); }
       catch (error) { if (error instanceof CapabilityError) return undefined; throw error; } // may not write to it
       return (await store.getTask(ceo.id)) ?? ceo;
     }
-    // The CEO is the project's, not its creator's: the Ask is written into it by the platform.
-    const organizationId = (await store.getProject(projectId))?.organizationId ?? 'org_personal';
-    const { token: writer } = await tokens.mintPrincipal(CEO_PRINCIPAL, ['task:edit', 'task:read', 'project:read'], projectId, 60_000, organizationId);
+    const ask = { text: prompt, ...(images?.length ? { images } : {}), ...(files?.length ? { files } : {}) };
+    if (!String(ceo.params?.prompt ?? '').trim()) {
+      // A draft from before the role was its prompt: it starts with its role.
+      const organizationId = (await store.getProject(projectId))?.organizationId ?? 'org_personal';
+      const { token: writer } = await tokens.mintPrincipal(CEO_PRINCIPAL, ['task:edit', 'task:read', 'project:read'], projectId, 60_000, organizationId);
+      try {
+        await api.updateArmedParams(writer, ceo.id, { prompt: coordinatorRolePrompt(await coordinatorRoleKind(store, (await store.getProject(projectId))!)) },
+          { keepArmed: false, allowAttenuation: true });
+      } finally { await tokens.revoke(writer); }
+    }
     try {
-      const written = String(ceo.params?.prompt ?? '').trim();
-      await api.updateArmedParams(writer, ceo.id, { prompt: written ? `${written}\n\n${prompt}` : prompt,
-        ...(images?.length ? { images: [...((ceo.params?.images as ImageRef[] | undefined) ?? []), ...images] } : {}),
-        ...(files?.length ? { files: [...((ceo.params?.files as FileRef[] | undefined) ?? []), ...files] } : {}) },
-        { keepArmed: false, allowAttenuation: true });
-    } finally { await tokens.revoke(writer); }
-    try { return await api.queueTask(token, ceo.id); }
-    catch (error) {
+      const started = await api.queueTask(token, ceo.id);
+      await api.keepMessageFor(token, ceo.id, ask);
+      return (await store.getTask(ceo.id)) ?? started;
+    } catch (error) {
       if (!(error instanceof AuthorizationGrantError)) throw error;
       const asked = await api.requestAuthorization(token, { projectId, target: { kind: 'task', taskId: ceo.id, queueAfterApproval: true },
         authorization: ceoAuthorization(ceoScopeOf((await store.getProject(projectId))!), projectId), credentialGrants: [...CEO_CREDENTIAL_GRANTS],
         audience: [], reason: `Start the CEO, asked: ${prompt.length > 200 ? `${prompt.slice(0, 200)}…` : prompt}` });
+      await api.keepMessageFor(token, ceo.id, ask);
       return { ...((await store.getTask(ceo.id)) ?? ceo), awaitingApproval: { requestId: asked.id, audience: asked.audience } };
     }
+  }
+
+  /** Agents' replies (a turn's output) in one organization from now on, so a
+   *  request can wait a bounded time for the reply to what it just asked. */
+  private async watchReplies(organizationId: string): Promise<{ next(taskId: string, ms: number): Promise<string | undefined>; close(): void }> {
+    const outputs = new Map<string, string>();
+    let wake: (() => void) | undefined;
+    // The fan-out may still hold events from before: only later ones are replies.
+    const after = await this.deps.store.latestEventSeq();
+    const close = this.fanout.on((event) => {
+      if (event.type !== 'turn.result' || (event.seq ?? 0) <= after) return;
+      const output = (event.payload as { output?: unknown } | undefined)?.output;
+      if (typeof output !== 'string' || !output.trim()) return;
+      outputs.set(event.taskId, output.trim());
+      wake?.();
+    }, undefined, new Set([organizationId]));
+    return {
+      close,
+      next: async (taskId, ms) => {
+        const deadline = Date.now() + ms;
+        while (!outputs.has(taskId)) {
+          const left = deadline - Date.now();
+          if (left <= 0) return undefined;
+          await new Promise<void>((resolve) => { const timer = setTimeout(resolve, left); wake = () => { clearTimeout(timer); resolve(); }; });
+        }
+        return outputs.get(taskId);
+      },
+    };
   }
 
   /** The project's CEO draft (src/platform/ceo.ts), for the person who made the
@@ -10155,11 +10968,13 @@ export class Gateway {
   private async discoverModels(organizationId: string): Promise<ModelCatalog> {
     const { gatherCredentialSources } = await import('../platform/credential-sources.js');
     const { enumerateCredentials } = await import('../platform/credentials.js');
+    // A plan the operator keeps off here lists nothing (feature-flags.ts).
+    const features = await enabledFeatures(this.deps.store, organizationId);
     const creds = enumerateCredentials(await gatherCredentialSources({
       configHomes: this.deps.configHomes,
       broker: this.deps.broker,
       organizationId,
-    }));
+    })).filter((credential) => planAllowed(credential, features));
     type CatalogProvider = Exclude<Provider, 'mock'>;
     const homes = (provider: CatalogProvider) => {
       const values = creds.filter((c) => c.provider === provider && c.kind !== 'key').map((c) => c.configHome);
@@ -10191,14 +11006,18 @@ export class Gateway {
     const included = await includedModel(this.deps.store, this.deps.broker);
     const keyVendors = [...new Set([...creds.filter((c) => c.kind === 'key').map((c) => canonicalModelProvider(c.provider)),
       ...(included ? ['openrouter'] : [])])].filter((vendor) => (MODEL_PROVIDERS as readonly string[]).includes(vendor));
-    const [claude, codex, opencodeLogins, opencodeKeys] = await Promise.all([
-      settled('claude'), settled('codex'), settled('opencode'), openCodeKeyModels(keyVendors).catch(() => []),
+    const harnessOn = (provider: 'kimi' | 'antigravity') => features.includes(HARNESS_FLAGS[provider]!);
+    const [claude, codex, opencodeLogins, opencodeKeys, kimi, antigravity] = await Promise.all([
+      settled('claude'), settled('codex'), openCodeLoginModels(creds), openCodeKeyModels(keyVendors).catch(() => []),
+      harnessOn('kimi') ? settled('kimi') : [], harnessOn('antigravity') ? settled('antigravity') : [],
     ]);
     // tavya's included model, first: it runs on the compute credit, with no
     // login or key of the organization's own (wiki features/included-model).
+    const listed = included ? (await openCodeKeyModels(['openrouter']).catch(() => []))
+      .find((model) => model.id === `openrouter/${included.model}`) : undefined;
     const includedEntry = included ? [{ id: `openrouter/${included.model}`,
-      displayName: `${(await openCodeKeyModels(['openrouter']).catch(() => []))
-        .find((model) => model.id === `openrouter/${included.model}`)?.displayName ?? included.model} · included`,
+      displayName: `${listed?.displayName ?? included.model} · included`,
+      ...(listed?.effort ? { effort: listed.effort } : {}),
       description: 'Included: charged to your compute credit, no login needed' }] : [];
     const opencode = mergeModels([includedEntry, opencodeLogins, opencodeKeys]);
     // Discovery is best-effort (offline/old CLI/expired login). Keep the existing
@@ -10211,14 +11030,14 @@ export class Gateway {
       // With no OpenCode credential at all, a few real models show what a key
       // would unlock; a task on one waits for that key (Credentials).
       opencode: opencode.length ? opencode : [
-        { id: 'kimi/kimi-for-coding' },
-        { id: 'kimi/k3', effort: ['low', 'high', 'max'] },
+        ...KIMI_CODE_MODELS,
         { id: 'anthropic/claude-sonnet-5' },
         { id: 'openrouter/anthropic/claude-sonnet-5' },
-      ],
-      // Retained only for stored-profile/backward-compatible typing. The native
-      // Kimi harness is disabled until its ACP server supports session/fork.
-      kimi: [],
+      ].filter((model) => { const flag = profilePlanFlag({ provider: 'opencode', model: model.id }); return !flag || features.includes(flag); }),
+      // Kimi Code and Antigravity, where their plans' switches are on: what
+      // their logins list, else their known models.
+      kimi: harnessOn('kimi') ? mergeModels([kimi, KIMI_HARNESS_MODELS]) : [],
+      antigravity: harnessOn('antigravity') ? mergeModels([antigravity, ANTIGRAVITY_MODELS]) : [],
       // Retained only for stored-profile/backward-compatible typing. Grok's
       // current ACP server does not advertise session/fork.
       grok: [],
@@ -10540,7 +11359,7 @@ export class Gateway {
         transform: async (data) => {
           // Replacer functions: a price ("$19") is not a replacement pattern.
           const description = escapeHtml(page?.description ?? `Do anything with agents. ${site} gives each task its own agent and computer, with your accounts and card; you approve. Use your Claude or ChatGPT plan.`);
-          let html = data.toString('utf8')
+          let html = versionedAssets(this.deps.staticDir, data.toString('utf8'))
             .replace(/(<meta name="description" content=")[^"]*(" \/>)/, (_, open: string, close: string) => `${open}${description}${close}`)
             .replace(/(<meta name="apple-mobile-web-app-title" content=")[^"]*(" \/>)/, (_, open: string, close: string) => `${open}${siteName}${close}`)
             .replace(/<title>[^<]*<\/title>/, () => `<title>${escapeHtml(page?.title ?? site)}</title>`);
@@ -10571,7 +11390,7 @@ export class Gateway {
     };
     try {
       await serveStaticAsset(req, res, file, shell?.transform ?? (name === 'llms.txt' ? brandLlms : undefined),
-        shell ? { status: shell.status, headers: shell.headers } : undefined);
+        { ...(shell ? { status: shell.status, headers: shell.headers } : {}), root: this.deps.staticDir });
     } catch {
       if (!res.headersSent) res.writeHead(404).end('not found');
     }
@@ -11202,7 +12021,9 @@ export class Gateway {
       itemId: ctx.item.id, field: ctx.field as VaultFieldName | undefined, mode: ctx.mode,
       why: ctx.why != null ? String(ctx.why) : undefined,
     }));
-    return raised.requestId ? { ...base, requestId: raised.requestId } : base;
+    // Asked again although a person decided an earlier request: say why (indike-org #36).
+    const reason = [decision.reason, raised.reason].filter(Boolean).join('; ');
+    return raised.requestId ? { ...base, ...(reason ? { reason } : {}), requestId: raised.requestId } : base;
   }
 
   /** Every credential request an agent raises: a sub-task's comes through its
@@ -11292,6 +12113,35 @@ export class Gateway {
     return handle.kind === 'container' || worldHandleIsRemote(handle) || !!this.deps.worlds.get(handle.kind)?.capabilities?.remote;
   }
 
+  /** `GET /api/tasks/:id/agent-diagnostics`: read from the world only while
+   * it runs, by the store and by the provider's control plane (an E2B sandbox
+   * pauses by itself at its runtime cap, and connecting would resume it). The
+   * access held meanwhile keeps an idle park from stopping it mid-read. */
+  private async agentDiagnostics(task: TaskRecord, handle: WorldHandle) {
+    const notRunning = (state: string) => Object.assign(new WorldNotRunningError(), { state });
+    const release = await this.deps.worlds.holdAccess(handle.id);
+    try {
+      const state = await this.deps.store.worldState(handle.id);
+      const remote = this.deps.worlds.get(handle.kind).capabilities?.remote === true || worldHandleIsRemote(handle);
+      if (remote ? state !== 'ready' : state !== undefined && state !== 'ready') throw notRunning(state ?? 'unknown');
+      if (remote) {
+        const probed = await this.deps.worlds.probe(handle).catch(() => undefined);
+        if (probed && probed !== 'ready') throw notRunning(probed);
+      } else if (!handle.root || !fs.existsSync(handle.root)) throw notRunning('missing');
+      const world = await this.deps.worlds.open(handle, { wake: false });
+      const secrets = await this.taskSecrets(task.id).then((loaded) => loaded.refresh()).catch(() => undefined);
+      // Who may have worked here: the task, the task whose world a pull
+      // request works in, and its pull requests (SPEC §11.1).
+      const sharing = [task, ...(task.parentTaskId ? [await this.deps.store.getTask(task.parentTaskId)] : []),
+        ...(await this.deps.store.childTasks(task.id)).slice(0, 200)].filter((entry): entry is TaskRecord => !!entry);
+      const participants = (entry: TaskRecord) => [...new Set([...AGENT_DIAGNOSTIC_ROLES,
+        ...((entry.lastView as TaskView | undefined)?.participants ?? []).map((participant) => participant.key)])];
+      return await readAgentDiagnostics(world, { taskId: task.id,
+        agents: sharing.flatMap((entry) => participants(entry).map((key) => `${entry.id}:${key}`)),
+        ...(secrets ? { scrub: (text: string) => secrets.scrub(text) } : {}) });
+    } finally { release(); }
+  }
+
   private workspaceService?: WorkspaceService;
   private workspaces(): WorkspaceService {
     return this.workspaceService ??= new WorkspaceService(this.deps.store, this.deps.resources, this.deps.handoffs);
@@ -11309,11 +12159,14 @@ export class Gateway {
   }
 
   /** The artifact galleries of `projectIds` the caller may read the tasks of, as one, newest first. */
-  private async artifactGallery(token: string, projectIds: string[]): Promise<GalleryArtifact[]> {
-    const galleries = await Promise.all(projectIds.map(async (projectId) => {
+  private async artifactGallery(token: string, projectIds: string[]): Promise<GalleryEntry[]> {
+    const galleries = await Promise.all(projectIds.map(async (projectId): Promise<GalleryEntry[]> => {
       if (!(await this.deps.tokens.check(token, 'task:read', { projectId })).ok) return [];
       const repository = (await this.deps.tokens.check(token, 'repository:read', { projectId })).ok;
-      return projectArtifactGallery({ store: this.deps.store, files: this.projectFiles() }, projectId, { repository });
+      // Files tasks attached for review, and messages people bookmarked (wiki features/bookmarks).
+      const [files, messages] = await Promise.all([projectArtifactGallery({ store: this.deps.store, files: this.projectFiles() }, projectId, { repository }),
+        projectBookmarkGallery(this.deps.store, projectId)]);
+      return [...files, ...messages];
     }));
     return galleries.flat().sort((a, b) => b.at - a.at);
   }
@@ -11410,6 +12263,7 @@ export class Gateway {
         if (this.deps.worldAccess) { const access = await this.deps.worldAccess.open(taskId, handle); return { world: access.world, release: () => access.release(false) }; }
         return { world: await this.deps.worlds.open(handle), release: async () => {} };
       },
+      noteWorldEdit: async (taskId, paths) => { await this.deps.resources?.noteEdited(taskId, paths); },
       afterPush: async (projectId, place) => {
         if (place.role === 'project-wiki') await this.deps.api.followProjectWikiRemote(projectId);
       } });
@@ -11430,13 +12284,20 @@ export class Gateway {
     const file = path.join(dir, id);
     let size = 0;
     const sink = fs.createWriteStream(file, { mode: 0o600 });
+    // A write still in flight when a cancelled upload destroys the sink fails
+    // after we stopped listening; without this listener that is an uncaught
+    // error. Errors we wait on reach us through `once` and `sink.errored`.
+    sink.on('error', () => {});
     try {
       for await (const chunk of req) {
         size += (chunk as Buffer).length;
         if (size > CHANGE_LIMITS.file) throw Object.assign(new Error('Files over 512 MB can’t be uploaded here.'), { status: 413 });
-        if (!sink.write(chunk)) await new Promise<void>((resolve) => sink.once('drain', () => resolve()));
+        if (sink.errored) throw sink.errored;
+        if (!sink.write(chunk)) await once(sink, 'drain');
       }
-      await new Promise<void>((resolve, reject) => { sink.end(); sink.once('finish', resolve); sink.once('error', reject); });
+      if (sink.errored) throw sink.errored;
+      sink.end();
+      await once(sink, 'finish');
     } catch (error) {
       sink.destroy();
       fs.rmSync(file, { force: true });
@@ -11521,18 +12382,36 @@ export class Gateway {
     return (await this.deps.tokens.check(session.apiToken, `merge-into:${node.source.branch}`, { projectId })).ok;
   }
 
-  /** What `?task=` (a number or id) or `?branch=` asks the Files page to show, or a refusal. */
+  /** What `?task=` (a number or id) or `?branch=` asks the Files page to show,
+   * or a refusal. `?from=<task>` — a link that task wrote without naming a view
+   * — shows that attempt's view until it lands, else the default
+   * (task-branch-views.ts): resolved on every request, so a reload or a copied
+   * link follows the same live rule. */
   private async filesView(token: string, projectId: string, url: URL): Promise<FileView | { error: string; status: number }> {
     const taskKey = url.searchParams.get('task');
     const branch = url.searchParams.get('branch');
+    const from = url.searchParams.get('from');
     if (taskKey) {
-      const task = /^\d+$/.test(taskKey) ? await this.deps.store.getTaskByNum(projectId, Number(taskKey)) : await this.deps.store.getTask(taskKey);
-      if (!task || task.projectId !== projectId) return { error: 'No such task in this project.', status: 404 };
+      const attempt = url.searchParams.get('attempt');
+      const task = await projectTaskByKey(this.deps.store, projectId, taskKey, attempt ? attemptParam(attempt) : undefined);
+      if (!task) return { error: attempt && await projectTaskByKey(this.deps.store, projectId, taskKey)
+        ? `That task has no attempt ${attempt}.` : 'No such task in this project.', status: 404 };
       if (!(await this.deps.tokens.check(token, 'task:read', { projectId, taskId: task.id })).ok) return { error: 'missing capability task:read', status: 403 };
       return { kind: 'task', taskId: task.id };
     }
     if (branch) return validGitBranch(branch) ? { kind: 'branch', name: branch } : { error: 'invalid branch', status: 400 };
+    if (from) {
+      const linked = await linkedTaskView(this.deps.store, projectId, from, filesViewOpens);
+      if (linked && (await this.deps.tokens.check(token, 'task:read', { projectId, taskId: linked.id })).ok) return { kind: 'task', taskId: linked.id };
+    }
     return { kind: 'default' };
+  }
+
+  /** How the pickers name a task's view: its attempt and branch. */
+  private async taskViewName(taskId: string) {
+    const task = await this.deps.store.getTask(taskId);
+    const view = task ? await taskBranchView(this.deps.store, task, () => true) : undefined;
+    return view ? { key: view.key, label: view.label, branch: view.branch, ...(view.attempt ? { attempt: view.attempt } : {}) } : undefined;
   }
 
   /** Where a path an agent cited (absolute in its world, or relative to its
@@ -11540,21 +12419,6 @@ export class Gateway {
   private async citedFilePath(token: string, task: import('../domain/types.js').TaskRecord, cited: string): Promise<string> {
     const data = (await this.deps.tokens.check(token, 'project:settings:read', { projectId: task.projectId })).ok;
     return this.projectFiles().citedPath(task.projectId, task.id, cited, data);
-  }
-
-  /** Tasks whose world can be shown (running, parked or saved), newest first, for the view picker. */
-  private async filesTaskViews(projectId: string) {
-    const tasks = [];
-    for (const task of (await this.deps.store.listTasks(projectId)).sort((a, b) => (b.num ?? 0) - (a.num ?? 0))) {
-      if (tasks.length >= 100) break;
-      const handle = ((await this.deps.store.currentWorld(task.id)) ?? task.lastView?.world) as WorldHandle | undefined;
-      if (!handle) continue;
-      const state = await this.deps.store.worldState(handle.id);
-      if (!state || state === 'released') continue;
-      tasks.push({ id: task.id, num: task.num, title: task.title, branch: handle.branch, status: task.lastView?.status ?? 'queued',
-        live: state === 'ready' });
-    }
-    return tasks;
   }
 
   /** `GET /api/shared-files/:share[/raw]?path=`: a public link's snapshot,
@@ -11599,6 +12463,13 @@ export class Gateway {
   private async sendProjectFile(req: http.IncomingMessage, res: http.ServerResponse, file: OpenedFile, download: boolean): Promise<void> {
     const etag = file.node.version ? `"${file.node.version}"` : undefined;
     if (etag && req.headers['if-none-match'] === etag) { file.stop(); file.done.catch(() => {}); res.writeHead(304, { etag }).end(); return; }
+    // Only the version asked for (an app keeping it offline: wiki features/offline-files), never newer bytes under its name.
+    const wanted = req.headers['if-match'];
+    if (typeof wanted === 'string' && wanted.trim() !== '*' && !wanted.split(',').some((tag) => tag.trim().replace(/^W\//, '') === etag)) {
+      file.stop(); file.done.catch(() => {});
+      res.writeHead(412, { ...(etag ? { etag } : {}), 'cache-control': 'private, no-cache' }).end();
+      return;
+    }
     const name = path.posix.basename(file.node.path) || 'file';
     const extension = path.extname(name).toLowerCase();
     // Media the browser shows as itself; everything else is shown as text
@@ -11778,6 +12649,14 @@ export class Gateway {
       : (await this.deps.tokens.verify(session.apiToken))?.principal;
     if (!principal) return this.json(res, 401, { error: 'unauthorized' });
     return this.json(res, 200, await this.deps.api.searchAuthorizedOrganization(projects, query, principal, page));
+  }
+
+  /** A project's task list: `q` evaluated over the project, a page of it when
+   *  `limit` or `offset` is given (the console's lists), else every row. */
+  private async searchProject(res: http.ServerResponse, token: string, projectId: string, url: URL) {
+    const result = await this.deps.api.searchTasks(token, projectId, url.searchParams.get('q') ?? '');
+    if (!url.searchParams.has('limit') && !url.searchParams.has('offset')) return this.json(res, 200, result);
+    return this.json(res, 200, pageOfResult(result, { limit: Number(url.searchParams.get('limit') ?? 200), offset: Number(url.searchParams.get('offset') ?? 0) }));
   }
 
   /** The organization task list: one query over every project of the
@@ -12246,11 +13125,35 @@ export class Gateway {
     return `${checked.reason ?? `missing capability ${capability}`}${checked.missing ? (await this.capabilityHint(checked.missing, checked.record, scope)) : ''}`;
   }
 
+  /** Make `method path` as the caller of `req` (its session cookie or bearer),
+   * through this gateway's front door — every check a request of theirs gets —
+   * and answer `res` with what it answered. */
+  private async asCaller(req: http.IncomingMessage, res: http.ServerResponse, method: string, target: string, body: unknown) {
+    if (!this.loopbackUrl) return this.json(res, 503, { error: 'the gateway is not listening yet' });
+    const headers: Record<string, string> = { 'content-type': 'application/json', 'x-karmax-loopback': this.loopbackSecret };
+    for (const name of ['cookie', 'authorization', 'user-agent', 'x-forwarded-proto', 'x-forwarded-for'] as const) {
+      const value = req.headers[name];
+      if (typeof value === 'string') headers[name] = value;
+    }
+    const answer = await fetch(new URL(target, this.loopbackUrl), { method, headers, body: JSON.stringify(body ?? {}), redirect: 'manual' });
+    const text = await answer.text();
+    res.writeHead(answer.status, { 'content-type': answer.headers.get('content-type') ?? 'application/json; charset=utf-8',
+      'x-karmax-cell': this.deps.cellId ?? 'local' });
+    res.end(text);
+  }
+
   private json(res: http.ServerResponse, status: number, obj: unknown) {
-    const body = JSON.stringify(toPublicPayload(obj ?? null));
+    const body = JSON.stringify(toPublicPayload(status >= 400 ? this.publicError(obj) : obj ?? null));
     res.writeHead(status, { 'content-type': 'application/json; charset=utf-8',
       'x-karmax-cell': this.deps.cellId ?? 'local' });
     res.end(body);
+  }
+  /** An error answer in plain words: never the command that failed, nor a
+   * folder of this server's (publicErrorMessage). Every route answers
+   * through `json`, so none can leak one. */
+  private publicError(obj: unknown): unknown {
+    if (!obj || typeof obj !== 'object' || typeof (obj as { error?: unknown }).error !== 'string') return obj ?? null;
+    return { ...obj, error: publicErrorMessage((obj as { error: string }).error, serverRoots()) };
   }
   private downloadJson(res: http.ServerResponse, filename: string, obj: unknown) {
     const body = `${JSON.stringify(toPublicPayload(obj ?? null), null, 2)}\n`;
@@ -12319,6 +13222,8 @@ export class Gateway {
   private badRequest(res: http.ServerResponse, e: unknown) {
     return this.json(res, errorStatus(e, 400), { error: e instanceof Error ? e.message : String(e) });
   }
+  /** Phrases of dictation a person may send (src/agent/transcription.ts). */
+  private transcriptionAdmission?: import('../agent/transcription.js').TranscriptionAdmission;
   /** Reports a person may file: 20 an hour each. Each is one write to a counted event. */
   private errorReportAdmission = (() => {
     const recent = new Map<string, number[]>();
@@ -12800,4 +13705,19 @@ async function cleanupExpiredResourceUploads(store: Store,
 function routeTemplate(path: string): string {
   return path.split('/').map((segment) => /^[a-z]{2,12}_[a-z0-9]{8,}$/i.test(segment) || /^\d+$/.test(segment)
     || /^[0-9a-f-]{16,}$/i.test(segment) ? ':id' : segment).join('/').slice(0, 200);
+}
+
+/** `?attempt=`: which attempt of the task `?task=` names, counted from 1. */
+function attemptParam(value: string): number {
+  const attempt = Number(value);
+  if (!Number.isInteger(attempt) || attempt < 1) throw new ValidationError('attempt is a whole number, counted from 1');
+  return attempt;
+}
+
+/** A wiki page the version asked for does not have, said with which version that was. */
+async function wikiPageMissing(page: string, view: { taskId?: string; branch?: string } | undefined, store: Store): Promise<string> {
+  const task = view?.taskId ? await store.getTask(view.taskId) : undefined;
+  const where = task ? ` in task ${taskViewLabel(task.num, (task.attemptNumber ?? 1) > 1 ? task.attemptNumber : undefined)}'s version of the wiki`
+    : view?.branch && view.branch !== 'main' ? ` on wiki branch ${view.branch}` : ' in the wiki';
+  return `There is no page ${page || '(none named)'}${where}`;
 }

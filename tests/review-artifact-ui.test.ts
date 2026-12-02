@@ -18,6 +18,8 @@ describe('review artifact viewer', () => {
       S: { token: 'test-token' }, feedbackFetch: fetch, fetch, window: { open }, Response,
       document: { createElement: () => anchor, body: { appendChild: vi.fn() } },
       setTimeout: vi.fn(), toast: vi.fn(), esc: (value: string) => value,
+      // Task links (web/task-links.test.cjs): no writer here, links as written.
+      taskLinkWriter: () => null, taskLinkHref: (href: string) => href,
     });
     vm.runInContext(source, context);
     context.showArtifactViewer = show;
@@ -55,7 +57,7 @@ describe('review artifact viewer', () => {
     vm.runInContext(wire, t.context);
     t.context.wireReviewActions({ taskId: 'task-1', reviewInfo: { actions: [{ kind: 'open', target: 'out/explainer.mp4' }] } });
     await click();
-    expect(api).toHaveBeenCalledWith('/api/tasks/task-1/review-action', { method: 'POST', body: JSON.stringify({ index: 0 }) });
+    expect(api).toHaveBeenCalledWith('/api/tasks/task-1/review-action', { method: 'POST', body: JSON.stringify({ index: 0, target: 'out/explainer.mp4' }) });
     expect(t.show).toHaveBeenCalledWith(expect.objectContaining({ url: resolved.url, view: 'video' }));
     expect(t.open).not.toHaveBeenCalled();
     // The viewer can ask for a fresh URL when the first one expires mid-viewing.
@@ -88,17 +90,39 @@ describe('review artifact viewer', () => {
     expect(t.show).not.toHaveBeenCalled();
   });
 
-  it('forgets a task\'s artifact URLs when its Review is republished', async () => {
+  it('asks which copy a file shows at every open, and reuses a URL only for that copy', async () => {
     const t = setup();
-    let minted = 0;
-    t.context.api = vi.fn(async () => ({ url: signed(`v${++minted}.mp4`) }));
-    const view = { taskId: 'task-1', reviewInfo: { actions: [{ kind: 'open', target: 'out/v.mp4' }] } };
-    expect((await t.context.resolveReviewArtifact(view, 0)).url).toBe(signed('v1.mp4'));
-    expect((await t.context.resolveReviewArtifact(view, 0)).url).toBe(signed('v1.mp4'));
-    t.context.forgetReviewArtifactUrls('task-2');
-    expect((await t.context.resolveReviewArtifact(view, 0)).url).toBe(signed('v1.mp4'));
-    t.context.forgetReviewArtifactUrls('task-1');
-    expect((await t.context.resolveReviewArtifact(view, 0)).url).toBe(signed('v2.mp4'));
+    let minted = 0, artifact: string | undefined = 'review-a';
+    const api = t.context.api = vi.fn(async () => ({ url: signed(`v${++minted}.mp4`), ...(artifact ? { artifact } : {}) }));
+    // The page's view stays as it was: nothing told it of the new copy.
+    const view = { taskId: 'task-1', reviewInfo: { actions: [{ kind: 'open', target: 'out/v.mp4', artifact: 'review-a' }] } };
+    const open = async (fresh = false) => (await t.context.resolveReviewArtifact(view, 0, fresh)).url;
+    expect(await open()).toBe(signed('v1.mp4'));
+    expect(await open()).toBe(signed('v1.mp4')); // the same copy: the browser has its bytes
+    artifact = 'review-b';
+    expect(await open()).toBe(signed('v3.mp4'));
+    artifact = 'review-a'; // back to the first content
+    expect(await open()).toBe(signed('v1.mp4'));
+    expect(await open(true)).toBe(signed('v5.mp4')); // its URL expired
+    expect(await open()).toBe(signed('v5.mp4'));
+    artifact = undefined; // not saved: read from its world, no URL kept
+    expect(await open()).toBe(signed('v7.mp4'));
+    expect(await open()).toBe(signed('v8.mp4'));
+    expect(api).toHaveBeenCalledTimes(8);
+  });
+
+  it('asks once for a thumbnail however often its row is redrawn, until its file is attached again', async () => {
+    const t = setup();
+    let artifact = 'review-a';
+    const api = t.context.api = vi.fn(async () => ({ url: signed(artifact), artifact }));
+    const thumbnail = () => t.context.resolveReviewThumbnail({ taskId: 'task-1',
+      reviewInfo: { actions: [{ kind: 'open', target: 'out/a.png', artifact }] } }, 0);
+    const urls = (await Promise.all([thumbnail(), thumbnail()])).map((r: any) => r.url);
+    expect([...urls, (await thumbnail()).url]).toEqual([signed('review-a'), signed('review-a'), signed('review-a')]);
+    expect(api).toHaveBeenCalledTimes(1);
+    artifact = 'review-b';
+    expect((await thumbnail()).url).toBe(signed('review-b'));
+    expect(api).toHaveBeenCalledTimes(2);
   });
 
   it('downloads text too large to lay out instead of reading it', async () => {
@@ -121,7 +145,8 @@ describe('review artifact viewer', () => {
   });
 
   it('renders a web page target as a plain link, so the click itself opens it', () => {
-    const context = vm.createContext({ esc: (value: string) => value });
+    const context = vm.createContext({ esc: (value: string) => value, safeHref: (href: string) => href,
+      taskLinkWriter: () => null, taskLinkHref: (href: string) => href });
     vm.runInContext(button + source, context);
     const html = context.reviewActionBtn({ kind: 'open', label: 'Docs', target: 'https://example.com/report' }, 0);
     expect(html).toMatch(/^<a class="btn sm" href="https:\/\/example\.com\/report" target="_blank" rel="noopener"/);

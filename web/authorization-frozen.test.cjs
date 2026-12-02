@@ -22,8 +22,9 @@ const context = vm.createContext({
   taskPaymentsHtml: (id) => `<div class="task-payments" id="${id}"></div>`,
   paymentsLiveKey: () => 'payments',
   fromMinorUnits: (minor) => String(minor),
+  principalLabel: (principal) => (principal.userId === 'u1' ? 'Ada' : principal.userId),
 });
-vm.runInContext(['normalizedAuthorization', 'authorizationSummary', 'authorizationLiveKey', 'agentAuthoritySummary', 'mainAuthorityParams'].map(fn).join('\n'), context);
+vm.runInContext(['normalizedAuthorization', 'authorizationSummary', 'authorizationLiveKey', 'agentAuthoritySummary', 'delegationWithdrawn', 'revokerLabel', 'mainAuthorityParams'].map(fn).join('\n'), context);
 
 // The main agent's Authorization row on the Parameters tab.
 const done = context.mainAuthorityParams({ taskId: 'task', stage: 'done', status: 'done' });
@@ -39,4 +40,18 @@ assert.match(landing.html, /Frozen — this task is landing/);
 const live = context.mainAuthorityParams({ taskId: 'task', stage: 'do', status: 'active' });
 assert.match(live.html, /tp-auth-save/, 'a running task keeps the editor');
 assert.match(live.html, /tp-payments/, 'its cards and budget save with it');
+
+// Revoke is drawn hidden: the page shows it only once the server says this
+// viewer may revoke (GET /api/tasks/:id/delegation → revocable).
+record.params._authorization.delegationId = 'dlg_1';
+const revocable = context.mainAuthorityParams({ taskId: 'task', stage: 'do', status: 'active' });
+assert.match(revocable.html, /<button class="btn sm" id="tp-auth-revoke" type="button" hidden/, 'Revoke starts hidden');
+// Revoked by hand: the row says who, and saving authorizes it again.
+record.params._authorization.revokedBy = { principal: 'user:u1', at: 0 };
+const revoked = context.mainAuthorityParams({ taskId: 'task', stage: 'do', status: 'active' });
+assert.match(revoked.html, /Revoked by Ada/, 'it names who revoked it');
+assert.doesNotMatch(revoked.html, /id="tp-auth-revoke"/, 'nothing left to revoke');
+assert.match(revoked.html, /Authorize again/, 'it offers to authorize it again');
+record.params._authorization.revokedBy = { principal: 'task:t9', at: 0 };
+assert.match(context.mainAuthorityParams({ taskId: 'task', stage: 'do', status: 'active' }).html, /Revoked by an agent/);
 console.log('authorization-frozen: ok');

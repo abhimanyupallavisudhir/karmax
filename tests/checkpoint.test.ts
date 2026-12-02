@@ -13,6 +13,7 @@ import { CredentialBroker } from '../src/autonomy/broker.js';
 import { WorldRegistry } from '../src/world/registry.js';
 import { WorktreeProvider } from '../src/world/worktree.js';
 import { WorldCheckpointService } from '../src/world/checkpoint.js';
+import { worldRepoTarget } from '../src/world/types.js';
 import { CHECKPOINT_LIMITS } from '../src/world/checkpoint-chunks.js';
 import type { WorldCheckpoint } from '../src/domain/types.js';
 import { git, gitOrThrow, ensureIdentity } from '../src/world/git.js';
@@ -934,6 +935,29 @@ describe('files outside every checkout', () => {
     } finally { await cleanup(); }
   });
 
+  it('never stores tavya\'s own files in a world with no repository (browser profile, agent home, ballast)', async () => {
+    const { store, worlds, service, cleanup } = await setup('checkpoint-platform-');
+    try {
+      const project = await store.createProject('Repo-less', { worldProvider: 'worktree' });
+      const task = await store.createTask({ projectId: project.id, title: 'CEO', workflow: 'software-dev',
+        workflowVersion: '1.30.0', params: { prompt: 'run the firm' } });
+      const world = await worlds.create('worktree', { taskId: task.id, base: 'main' });
+      world.handle.meta = { projectId: project.id };
+      world.handle = await store.registerWorld(world.handle, project.id) as typeof world.handle;
+      await world.writeFile('.karmax-injection/agent/browser-profile/Default/Cookies', 'cookies');
+      await world.writeFile('.karmax-injection/agent/claude/projects/memory/MEMORY.md', '# memory');
+      await world.writeFile('.karmax-injection/ballast', 'ballast');
+      await world.writeFile('plans/q1.md', '# Q1\n');
+      const checkpoint = await service.checkpoint(world.handle);
+      expect(checkpoint.filesystemDelta).toMatchObject({ files: 1 });
+      const organizationId = (await store.getProject(project.id))!.organizationId!;
+      const kept: string[] = [];
+      for await (const entry of (service as any).chunks.entries(checkpoint, organizationId)) kept.push(`${entry.repo}:${entry.path}`);
+      expect(kept).toEqual([':plans/q1.md']);
+      await world.destroy();
+    } finally { await cleanup(); }
+  });
+
   it('keeps every file it kept before when a repository is attached mid-task (andhbhakt #1: renders beside the checkout)', async () => {
     const { dir, makeRepo, store, worlds, service, cleanup } = await setup('checkpoint-no-shrink-');
     try {
@@ -1028,6 +1052,60 @@ describe('files outside every checkout', () => {
       delete process.env.GIT_CONFIG_GLOBAL;
       await cleanup();
     }
+  });
+
+  // tavya-error 99f8e0d95f2fd5b1: a world from before setup corrections named
+  // master for a repository with only main. Its restore moved the checkout to
+  // main, then put back the saved "follows the task's target", so opening its
+  // pull request asked GitHub for base master: 422 Validation Failed.
+  it('keeps a restored checkout off a target branch its repository does not have, restore after restore', async () => {
+    const { makeRepo, store, worlds, service, cleanup } = await setup('checkpoint-missing-target-');
+    try {
+      const front = await makeRepo('front');
+      await gitOrThrow(front, ['branch', '-m', 'main', 'master']);
+      const back = await makeRepo('back');
+      const project = await store.createProject('Missing target', { repos: [front, back], defaultBase: 'master', worldProvider: 'worktree' });
+      const task = await store.createTask({ projectId: project.id, title: 'Missing target', workflow: 'software-dev',
+        workflowVersion: '1.0.0', params: { prompt: 'test', base: 'master', target: 'master' } });
+      const world = await worlds.create('worktree', { taskId: task.id, repos: [front, back], base: 'master', target: 'master' });
+      // As such a world was saved: the missing name, following the task's target.
+      const saved = world.handle.repos![1]!;
+      Object.assign(saved, { base: 'master', target: 'master', targetPinned: false });
+      delete saved.branchAdjustment;
+      world.handle.meta = { projectId: project.id };
+      world.handle = await store.registerWorld(world.handle, project.id) as typeof world.handle;
+      let checkpoint = await service.checkpoint(world.handle);
+      await world.destroy();
+
+      for (const generation of [1, 2]) {
+        const restored = await service.restore(checkpoint.id, 'worktree');
+        const [restoredFront, restoredBack] = restored.repos!;
+        expect(worldRepoTarget(restoredFront!, 'master'), `restore ${generation}`).toBe('master');
+        expect(worldRepoTarget(restoredBack!, 'master'), `restore ${generation}`).toBe('main');
+        const reopened = await worlds.open(restored);
+        checkpoint = await service.checkpoint(reopened.handle);
+        await reopened.destroy();
+      }
+    } finally { await cleanup(); }
+  });
+});
+
+describe('worldRepoTarget', () => {
+  const adjusted = { name: 'cv', repo: 'git@github.com:o/cv.git', root: '/w/cv', branch: 'karmax/t', base: 'main', target: 'main',
+    targetPinned: false, branchAdjustment: { requestedBase: 'master', requestedTarget: 'master', base: 'main', target: 'main',
+      warning: 'repo "cv": Base and target branch changed to "main" because "master" did not exist.' } };
+
+  it('never follows the task\'s target to a branch setup found missing in the repository', () => {
+    // The world tavya-error 99f8e0d95f2fd5b1 came from, as it was saved.
+    expect(worldRepoTarget(adjusted, 'master')).toBe('main');
+    expect(worldRepoTarget({ ...adjusted, branchAdjustment: { ...adjusted.branchAdjustment, requestedTarget: undefined } }, 'master')).toBe('main');
+  });
+
+  it('still follows a retarget to a branch the repository was never found without', () => {
+    expect(worldRepoTarget(adjusted, 'release')).toBe('release');
+    const { branchAdjustment: _none, ...plain } = adjusted;
+    expect(worldRepoTarget({ ...plain, target: 'master' }, 'release')).toBe('release');
+    expect(worldRepoTarget({ ...plain, targetPinned: true, target: 'main' }, 'release')).toBe('main');
   });
 });
 

@@ -169,6 +169,9 @@ describe('GitHub App integration', () => {
     ]);
     await service.setActiveUserAccount('owner', '1');
     expect((await service.activeUserAccountId('owner'))).toBe('1');
+    // Recorded, so "which account was active when this task was made" can be answered.
+    expect((await store.auditSince(0, 500)).filter((entry: any) => entry.action === 'github.user-account.activated'))
+      .toEqual([expect.objectContaining({ principalId: 'user:owner' })]);
     expect(await service.removeUserAccount('owner', '2')).toBe('1');
     await expect(service.removeUserAccount('owner', '1')).rejects.toThrow('Connect a new GitHub account first');
     (await store.close()); fs.rmSync(dir, { recursive: true, force: true });
@@ -1268,6 +1271,8 @@ describe('GitHub App failure and suspension handling', () => {
       let listed: Array<Record<string, unknown>> = [];
       let rerunStatus = 201;
       let listStatus = 200;
+      // What GitHub says of a run when a rerun request failed: its latest attempt.
+      let current: { run_attempt: number; status: string } | undefined;
       const reruns: string[] = [];
       const fakeFetch = async (input: string | URL | Request, init: RequestInit = {}) => {
         const url = new URL(String(input));
@@ -1284,6 +1289,8 @@ describe('GitHub App failure and suspension handling', () => {
           return rerunStatus === 201 ? new Response(null, { status: 201 })
             : Response.json({ message: 'Resource not accessible by integration' }, { status: rerunStatus });
         }
+        const read = url.pathname.match(/^\/repos\/acme\/app\/actions\/runs\/(\d+)$/);
+        if (read && current) return Response.json({ id: Number(read[1]), workflow_id: 5, ...current });
         return Response.json({ message: `unexpected ${url.pathname}` }, { status: 404 });
       };
       const service = (await GitHubAppService.create(store, broker, { appId: '123', fetch: fakeFetch as typeof fetch,
@@ -1349,8 +1356,71 @@ describe('GitHub App failure and suspension handling', () => {
       expect(await failed({ id: 1702, number: 1702, sha: 'unlisted' })).toEqual([]);
       expect(reruns).toEqual(['1669', '1701', '1702']);
       expect(await failed({ id: 1702, number: 1702, attempt: 2, sha: 'unlisted' })).toHaveLength(1);
+
+      // A refused or lost request does not mean no rerun: GitHub may have taken it,
+      // or be running one somebody else asked for. The run itself says.
+      listStatus = 200;
+      rerunStatus = 502;
+      current = { run_attempt: 2, status: 'in_progress' };
+      expect(await failed({ id: 1703, number: 1703, sha: 'lost' })).toEqual([]);
+      expect(await failed({ id: 1703, number: 1703, sha: 'lost' })).toEqual([]);
+      expect(await failed({ id: 1703, number: 1703, attempt: 2, sha: 'lost' })).toHaveLength(1);
+      current = { run_attempt: 1, status: 'completed' };
+      expect(await failed({ id: 1704, number: 1704, sha: 'never' })).toHaveLength(1);
+      expect(reruns).toEqual(['1669', '1701', '1702', '1703', '1704']);
     } finally { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
   });
+});
+
+// Production check 46745600565 (2026-12-01): its rerun started and passed, yet a repair
+// task opened. Organizations that share an installation each have their own repository
+// row, so each asks for the rerun; GitHub takes the first and refuses the rest.
+it('opens no recovery task in any organization sharing an installation once GitHub reruns', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-github-shared-rerun-'));
+  const store = await Store.create(':memory:');
+  const broker = new CredentialBroker(new Vault(dir));
+  try {
+    await broker.registerHandle(GITHUB_APP_WEBHOOK_SECRET_HANDLE, 'webhook-secret', INSTALLATION_SCOPE);
+    const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048,
+      privateKeyEncoding: { format: 'pem', type: 'pkcs8' }, publicKeyEncoding: { format: 'pem', type: 'spki' } });
+    await broker.registerHandle(GITHUB_APP_PRIVATE_KEY_HANDLE, privateKey, INSTALLATION_SCOPE);
+    let attempt = 1;
+    const answers: number[] = [];
+    const service = await GitHubAppService.create(store, broker, { appId: '123', sleep: async () => {},
+      fetch: (async (input: string | URL | Request, init: RequestInit = {}) => {
+        const { pathname } = new URL(String(input));
+        if (pathname === '/app/installations/42/access_tokens')
+          return Response.json({ token: 'installation-token', expires_at: new Date(Date.now() + 3600_000).toISOString() });
+        if (pathname.endsWith('/rerun-failed-jobs') && init.method === 'POST') {
+          const status = attempt === 1 ? 201 : 403;
+          attempt = 2;
+          answers.push(status);
+          return status === 201 ? new Response(null, { status })
+            : Response.json({ message: 'This workflow is already running' }, { status });
+        }
+        if (pathname === '/repos/acme/app/actions/runs/7') return Response.json({ id: 7, run_attempt: attempt, status: 'queued' });
+        return Response.json({ total_count: 0, workflow_runs: [] });
+      }) as typeof fetch });
+    for (const name of ['First', 'Second']) {
+      const organization = await store.createOrganization({ name, ownerUserId: 'owner' });
+      const connection = await store.upsertGitConnection({ organizationId: organization.id, provider: 'github',
+        installationId: '42', accountLogin: 'acme', accountType: 'User' });
+      const repository = await store.upsertRepository({ organizationId: organization.id, provider: 'github',
+        providerId: '99', owner: 'acme', name: 'app', sshUrl: 'git@github.com:acme/app.git', defaultBranch: 'main',
+        private: true, gitConnectionId: connection.id });
+      const project = await store.createProject('App', {}, organization.id);
+      await store.attachProjectRepository({ projectId: project.id, repositoryId: repository.id });
+    }
+    const raw = Buffer.from(JSON.stringify({ installation: { id: 42 }, action: 'completed',
+      repository: { id: 99, full_name: 'acme/app' },
+      workflow_run: { event: 'schedule', head_repository: { id: 99 }, id: 7, name: 'Production check', workflow_id: 5,
+        run_number: 1374, run_attempt: 1, status: 'completed', conclusion: 'failure', head_branch: 'main', head_sha: 'tip',
+        html_url: 'https://github.com/acme/app/actions/runs/7' } }));
+    const result = await service.handleWebhook('workflow_run', 'delivery', raw,
+      `sha256=${crypto.createHmac('sha256', 'webhook-secret').update(raw).digest('hex')}`);
+    expect(answers).toEqual([201, 403]);
+    expect(result.projectEvents ?? []).toEqual([]);
+  } finally { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 it('bounds GitHub provisioning requests with an abort signal (PS-7)', async () => {

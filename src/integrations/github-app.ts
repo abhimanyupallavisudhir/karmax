@@ -266,7 +266,8 @@ export interface GithubProjectWebhookEvent {
     headSha: string;
     branch: string;
     url: string;
-    source: 'workflow_run' | 'check_run' | 'deployment_monitor';
+    /** `landing`: pull requests wait on a failure they share (shared-ci-failures.ts). */
+    source: 'workflow_run' | 'check_run' | 'deployment_monitor' | 'landing';
     originatingTaskId?: string;
     incidentKey?: string;
     evidence?: Record<string, unknown>;
@@ -302,6 +303,8 @@ export interface GithubWebhookResult {
   projectEvents?: GithubProjectWebhookEvent[];
   inbox?: GithubInboxEvent[];
   vaultPushes?: GithubVaultPushEvent[];
+  /** Any branch pushed to a repository tavya knows: its projects' Files changed. */
+  pushes?: { organizationId: string; repositoryId: string; ref: string }[];
 }
 
 export type GitHubRepositoryFileStatus =
@@ -794,6 +797,9 @@ export class GitHubAppService {
     const accounts = await this.listUserAccounts(userId);
     if (!accounts.some((account) => account.id === accountId)) throw new Error('GitHub account is not connected');
     (await this.store.kvSet(githubUserActiveAccountKey(userId), accountId));
+    // When the person chose which account: new tasks pin it (KarmaxApi.newTaskGithubAccount).
+    (await this.store.appendAudit({ principalId: `user:${userId}`, action: 'github.user-account.activated',
+      scopeKey: `user:${userId}`, detail: { accountId } }));
   }
 
   async removeUserAccount(userId: string, accountId: string): Promise<string> {
@@ -1236,11 +1242,13 @@ export class GitHubAppService {
       const repository = (await this.store.listRepositories(connection.organizationId)).find((candidate) =>
         (repositoryPayload?.id && candidate.providerId === String(repositoryPayload.id))
         || `${candidate.owner}/${candidate.name}`.toLowerCase() === String(repositoryPayload?.full_name ?? '').toLowerCase());
-      if (repository && payload.ref === `refs/heads/${repository.defaultBranch}`) {
-        return { accepted: true, vaultPushes: [{ organizationId: connection.organizationId,
+      if (!repository) return { accepted: true };
+      const pushes = [{ organizationId: connection.organizationId, repositoryId: repository.id, ref: String(payload.ref ?? '') }];
+      if (payload.ref === `refs/heads/${repository.defaultBranch}`) {
+        return { accepted: true, pushes, vaultPushes: [{ organizationId: connection.organizationId,
           repositoryId: repository.id, revision: String(payload.after ?? '') }] };
       }
-      return { accepted: true };
+      return { accepted: true, pushes };
     }
     const projectEvents = (await this.failedDefaultBranchWorkflowEvents(event, payload, connection.organizationId));
     if (event === 'workflow_run') {
@@ -1373,8 +1381,11 @@ export class GitHubAppService {
    * run of the same workflow on a later commit decides instead (its own
    * failure arrives here in turn). A first attempt that failed in its jobs gets
    * one rerun of the failed jobs; a flaky test passes it, and a real failure
-   * comes back as attempt 2. Unknowns (no Actions access, an API error, a
-   * refused rerun) answer false, so an unclassifiable failure still gets a task.
+   * comes back as attempt 2. A request that fails may still have a rerun behind
+   * it (GitHub took it and the answer was lost, or another organization on the
+   * same installation asked first, and GitHub refuses a second), so the run
+   * itself decides. Unknowns (no Actions access, an API error, no rerun) answer
+   * false, so an unclassifiable failure still gets a task.
    */
   private async workflowFailureSettlesItself(repository: Repository, run: {
     runId: number; attempt: number; conclusion: string; headSha: string; branch: string;
@@ -1400,14 +1411,10 @@ export class GitHubAppService {
       // A claim abandoned by a crash before the request stops holding the run.
       return state.startsWith('pending:') && Date.now() - Number(state.slice('pending:'.length)) < 10 * 60_000;
     }
-    try {
-      await actions.rerun(slug, run.runId, true);
-      (await this.store.kvSet(key, 'requested'));
-      return true;
-    } catch {
-      (await this.store.kvSet(key, 'refused'));
-      return false;
-    }
+    const rerunning = await actions.rerun(slug, run.runId, true).then(() => true,
+      () => actions.getRun(slug, run.runId).then((current) => current.attempt > run.attempt, () => false));
+    await this.store.kvSet(key, rerunning ? 'requested' : 'refused');
+    return rerunning;
   }
 
   /** Is `taskId` a live task of the organization that installed the App? */

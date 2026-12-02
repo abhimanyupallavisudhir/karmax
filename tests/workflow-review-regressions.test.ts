@@ -54,12 +54,15 @@ vi.mock('@temporalio/workflow', async (importOriginal) => ({
 }));
 import { justDoV1_7 } from '../src/workflows/just-do.js';
 import { mergeOnlyV1_7 } from '../src/workflows/merge-only.js';
-import { softwareDevV1_20, softwareDevV1_26, softwareDevV1_27, softwareDevV1_28, softwareDevV1_29, softwareDevV1_30, subtaskRaiseText } from '../src/workflows/software-dev.js';
+import { softwareDevV1_20, softwareDevV1_26, softwareDevV1_27, softwareDevV1_28, softwareDevV1_29, softwareDevV1_30, subtaskRaiseText,
+  SILENT_TURN_NOTE, SILENT_TURN_DETAIL } from '../src/workflows/software-dev.js';
 import { ActivityFailure, ApplicationFailure, RetryState } from '@temporalio/common';
 import { createAgentTurnLeaser } from '../src/workflows/agent-turn-lease.js';
 import { makeTurnPreparationActivities } from '../src/activities/turn-preparation.js';
 import { TASK_WORKFLOW_TASK_TIMEOUT } from '../src/workflows/names.js';
 
+/** Recorded before #1119, a Do turn that asked nothing waited for input. */
+const EXPLICIT_ASKS = 'software-dev-explicit-asks-v1';
 const input = { taskId: 'task', projectId: 'project', title: 'T', prompt: 'work',
   project: { repos: [] }, confirm: { layers: [] } } as any;
 beforeEach(() => {
@@ -314,6 +317,8 @@ it('WF-14: caps unanswered child nags and leaves a responsive human wait', async
 });
 
 it('WF-4: a turn records its new messages, not the whole conversation', async () => {
+  // A conversation whose replies wait for the next message, as every Do turn did before #1119.
+  wf.absentPatches = new Set([EXPLICIT_ASKS]);
   wf.activities.accountPoolSize.mockResolvedValue(0);
   const snapshots = new Map<string, any>();
   const { applyConversationPatch, transcriptOf } = await import('../src/domain/view-publication.js');
@@ -520,6 +525,8 @@ async function continuedRun(taskInput = input) {
 }
 
 it('WF-3/WF-4: signals that reach a continued run before it loads keep their effect', async () => {
+  // A conversation whose replies wait for the next message, as every Do turn did before #1119.
+  wf.absentPatches = new Set([EXPLICIT_ASKS]);
   const { next, turns, full } = await continuedRun();
   // The child failed while run 1 continued; the collaboration settles and a
   // person writes before run 2 has loaded the conversation.
@@ -572,6 +579,8 @@ it('WF-3/WF-4: a mode switch that reaches a continued run first is kept and publ
 });
 
 it('WF-3/WF-4: a refused continuation is retried once the run has grown further', async () => {
+  // A conversation whose replies wait for the next message, as every Do turn did before #1119.
+  wf.absentPatches = new Set([EXPLICIT_ASKS]);
   const { applyConversationPatch } = await import('../src/domain/view-publication.js');
   const snapshots = new Map<string, any>();
   wf.activities.accountPoolSize.mockResolvedValue(0);
@@ -595,6 +604,8 @@ it('WF-3/WF-4: a refused continuation is retried once the run has grown further'
 });
 
 it('WF-3/WF-4: a run does not continue when its carried input would exceed the payload budget in bytes', async () => {
+  // A conversation whose replies wait for the next message, as every Do turn did before #1119.
+  wf.absentPatches = new Set([EXPLICIT_ASKS]);
   wf.activities.accountPoolSize.mockResolvedValue(0);
   wf.activities.releaseTaskRun = vi.fn(async () => 'unpinned');
   let turns = 0;
@@ -1505,6 +1516,258 @@ describe('Return to Review while the world cannot wake (pramana#56)', () => {
     wf.absentPatches = new Set(['software-dev-open-pr-waits-for-world-v1']);
     drive(vi.fn(async () => { throw wakeFailure(); }));
     await expect(softwareDevV1_29(withRepo)).rejects.toThrow('Activity task failed');
+  });
+});
+
+// #1114 (nonvf #2, attempt 3): an OpenCode model reasoned up to its output cap
+// and its turn ended with no reply, which OpenCode reports as an ordinary
+// end_turn. The person saw only "The agent finished its turn".
+describe('a turn that ends without a reply (#1114)', () => {
+  const GENERIC = 'The agent finished its turn';
+  const withRepo = { ...input, project: { repos: ['/tmp/repo'] } };
+  // Runs the turns given in order, then waits in Do; `atWait` decides each
+  // wait (default: cancel). Returns every view a wait saw.
+  const drive = (turns: any[], atWait?: (view: any, waits: number) => void) => {
+    wf.activities.accountPoolSize.mockResolvedValue(0);
+    wf.activities.buildReview = vi.fn(async () => ({ summary: '', changedFiles: [] }));
+    wf.activities.checkProposal = vi.fn(async () => ({ ready: true }));
+    wf.activities.openPr = vi.fn(async () => []);
+    let next = 0;
+    wf.activities.runAgentTurn.mockImplementation(async () => turns[Math.min(next++, turns.length - 1)]);
+    const views: any[] = [];
+    wf.wait = () => {
+      const view = wf.handlers.get('view')!();
+      views.push(structuredClone(view));
+      if (atWait && view.stage === 'do') atWait(view, views.length);
+      else wf.handlers.get('cancel')!();
+    };
+    return views;
+  };
+  // The conversation as the last wait published it.
+  const said = (views: any[]) => views.at(-1).messages.map((m: any) => m.text);
+
+  it('resumes the agent once, telling it so, and sends its reply to Review', async () => {
+    const views = drive([{ output: '', providerCompleted: true }, { output: 'The proof of Theorem 3 is wrong.', providerCompleted: true }]);
+    await softwareDevV1_30(withRepo);
+    expect(wf.activities.runAgentTurn).toHaveBeenCalledTimes(2);
+    // tavya's note is in the conversation, just ahead of the answer it asked for.
+    expect(said(views).slice(-2)).toEqual([SILENT_TURN_NOTE, 'The proof of Theorem 3 is wrong.']);
+    // The reply asked nothing, so it is the report: Review, not Needs input (#1119).
+    expect(views.some((view) => view.stage === 'do' && view.waitingFor?.kind === 'human')).toBe(false);
+    expect(wf.activities.checkProposal).toHaveBeenCalled();
+  });
+
+  it('does not resume a turn that ended with open_pr', async () => {
+    const views = drive([{ output: '', providerCompleted: true, openPrRequested: true }]);
+    await softwareDevV1_30(withRepo);
+    expect(wf.activities.runAgentTurn).toHaveBeenCalledTimes(1);
+    expect(said(views)).not.toContain(SILENT_TURN_NOTE);
+    expect(views.some((view) => view.stage !== 'do')).toBe(true);
+  });
+
+  it('does not resume a turn that ended in a pause, a raise or signal_completion', async () => {
+    for (const handedOver of [
+      { wait: { minutes: 5 } },
+      { raise: { type: 'needs_info', detail: 'Which dataset?' } },
+      { completed: true },
+    ]) {
+      wf.activities.runAgentTurn.mockReset();
+      const views = drive([{ output: '', providerCompleted: true, ...handedOver }, { output: 'Carrying on.', providerCompleted: true }]);
+      await softwareDevV1_30(withRepo).catch(() => undefined);
+      expect(views.length).toBeGreaterThan(0);
+      expect(views.flatMap((view) => view.messages?.map((m: any) => m.text) ?? [])).not.toContain(SILENT_TURN_NOTE);
+    }
+  });
+
+  it('sends a second silence to Review too: only an explicit ask waits (#1119)', async () => {
+    const views = drive([{ output: '', providerCompleted: true }, { output: '', providerCompleted: true }]);
+    await softwareDevV1_30(withRepo);
+    // Exactly one automatic retry, then the turn is reviewed like any other.
+    expect(wf.activities.runAgentTurn).toHaveBeenCalledTimes(2);
+    expect(said(views).filter((text: string) => text === SILENT_TURN_NOTE)).toHaveLength(1);
+    expect(views.some((view) => view.stage === 'do' && view.waitingFor?.kind === 'human')).toBe(false);
+    expect(wf.activities.checkProposal).toHaveBeenCalled();
+  });
+
+  it('keeps histories recorded before #1119: a second silence says so plainly, with Retry, which resumes it', async () => {
+    wf.absentPatches = new Set([EXPLICIT_ASKS]);
+    let retried = false;
+    const views = drive([{ output: '', providerCompleted: true }, { output: '', providerCompleted: true }, { output: 'Here it is.', providerCompleted: true }],
+      (view) => {
+        if (view.waitingFor?.kind === 'human' && !retried) { retried = true; wf.handlers.get('retry')!(); return; }
+        wf.handlers.get('cancel')!();
+      });
+    expect(await softwareDevV1_30(withRepo)).toEqual({ stage: 'cancelled' });
+    const silent = views.find((view) => view.waitingFor?.kind === 'human');
+    expect(silent.waitingFor.detail).toBe(SILENT_TURN_DETAIL);
+    expect(silent.waitingFor.detail).not.toContain(GENERIC);
+    expect(silent.actions.map((a: any) => a.name)).toContain('retry');
+    // Exactly one automatic retry; the third turn is the person's Retry.
+    expect(wf.activities.runAgentTurn).toHaveBeenCalledTimes(3);
+    expect(said(views).filter((text: string) => text === SILENT_TURN_NOTE)).toHaveLength(2);
+    expect(views.at(-1).waitingFor.detail).toBe('Here it is.');
+    expect(views.at(-1).actions.map((a: any) => a.name)).not.toContain('retry');
+  });
+
+  it('keeps histories recorded before it as they were', async () => {
+    wf.absentPatches = new Set(['software-dev-silent-turn-retry-v1', EXPLICIT_ASKS]);
+    const views = drive([{ output: '', providerCompleted: true }]);
+    await softwareDevV1_30(withRepo);
+    expect(wf.activities.runAgentTurn).toHaveBeenCalledTimes(1);
+    expect(views.find((view) => view.waitingFor?.kind === 'human').waitingFor.detail).toContain(GENERIC);
+  });
+});
+
+// #1119 (2026-11-30): tasks reviewed by an agent or auto-confirmed, often with
+// nothing to propose ("Process submissions"), reached their person as Needs
+// input whenever the Do turn ended without open_pr. A Do turn now waits only
+// on an explicit ask; any other turn is its report, reviewed like a PR.
+describe('a Do turn that asks nothing goes to Review (#1119)', () => {
+  const REPORT = 'Processed 3 submissions; nothing to change.';
+  const withRepo = (confirm: any, extra: any = {}) => ({ ...input, project: { repos: ['/tmp/repo'] }, confirm, ...extra });
+  const AUTO = { layers: [] };
+  const HUMAN = { layers: [{ kind: 'human', audience: ['@creator'] }] };
+  const AGENT = { layers: [{ kind: 'agent' }] };
+  // Runs the Do turns given in order (other roles get `reviewer`); `atWait`
+  // decides each wait (default: cancel). Returns every view a wait saw.
+  const drive = (turns: any[], options: { atWait?: (view: any) => void; reviewer?: any; openRequests?: number } = {}) => {
+    wf.activities.accountPoolSize.mockResolvedValue(0);
+    wf.activities.buildReview = vi.fn(async () => ({ summary: 'No changes', changedFiles: [], changedFileCount: 0 }));
+    wf.activities.checkProposal = vi.fn(async () => ({ ready: true }));
+    wf.activities.openPr = vi.fn(async () => []);
+    wf.activities.openRequests = vi.fn(async () => options.openRequests ?? 0);
+    let next = 0;
+    wf.activities.runAgentTurn.mockImplementation(async (args: any) => args.role === 'do'
+      ? turns[Math.min(next++, turns.length - 1)]
+      : options.reviewer ?? { output: '', providerCompleted: true });
+    const views: any[] = [];
+    wf.wait = () => {
+      const view = wf.handlers.get('view')!();
+      views.push(structuredClone(view));
+      if (options.atWait) options.atWait(view);
+      else wf.handlers.get('cancel')!();
+    };
+    return views;
+  };
+  const neededInput = (views: any[]) => views.some((view) => view.stage === 'do' && ['human', 'responder'].includes(view.waitingFor?.kind));
+  const doTurns = () => wf.activities.runAgentTurn.mock.calls.filter(([args]: any[]) => args.role === 'do').length;
+
+  it('auto-confirm completes it: no Needs input, no person asked', async () => {
+    const views = drive([{ output: REPORT, providerCompleted: true }]);
+    const published: any[] = [];
+    wf.activities.publishView.mockImplementation(async (_id: string, view: any) => { published.push(structuredClone(view)); });
+    await softwareDevV1_30(withRepo(AUTO));
+    expect(doTurns()).toBe(1);
+    expect(neededInput(views)).toBe(false);
+    // Through Review, with nobody to ask there, and on to landing its (empty) proposal.
+    expect(published.some((view) => view.stage === 'review')).toBe(true);
+    expect(published.some((view) => view.stage === 'review' && view.waitingFor?.kind === 'human')).toBe(false);
+    expect(published.some((view) => ['merge', 'done'].includes(view.stage))).toBe(true);
+  });
+
+  it('a Reviewer agent reviews the report, told never to approve an unanswered question', async () => {
+    const views = drive([{ output: REPORT, providerCompleted: true }], { reviewer: { output: 'Fine.', providerCompleted: true, confirmDecision: { action: 'confirm' } } });
+    const published: any[] = [];
+    wf.activities.publishView.mockImplementation(async (_id: string, view: any) => { published.push(structuredClone(view)); });
+    await softwareDevV1_30(withRepo(AGENT));
+    expect(neededInput(views)).toBe(false);
+    const reviews = wf.activities.runAgentTurn.mock.calls.filter(([args]: any[]) => args.role !== 'do');
+    expect(reviews.length).toBe(1);
+    expect(published.some((view) => view.stage === 'review' && view.waitingFor?.kind === 'confirm')).toBe(true);
+    expect(published.some((view) => ['merge', 'done'].includes(view.stage))).toBe(true);
+  });
+
+  it('a person reviewing sees it in Review, never as Needs input, with Confirm (no PR to confirm)', async () => {
+    const views = drive([{ output: REPORT, providerCompleted: true }]);
+    await softwareDevV1_30(withRepo(HUMAN));
+    expect(neededInput(views)).toBe(false);
+    const review = views.find((view) => view.stage === 'review' && view.waitingFor?.kind === 'human');
+    expect(review).toBeDefined();
+    expect(review.actions.find((action: any) => action.name === 'confirm')?.label).toBe('Confirm');
+    expect(review.messages.at(-1).text).toBe(REPORT);
+  });
+
+  it('a sub-task\'s report goes to its parent\'s review, with the report', async () => {
+    const views = drive([{ output: REPORT, providerCompleted: true }]);
+    await softwareDevV1_30(withRepo(HUMAN, { parentTaskId: 'parent' }));
+    expect(views.some((view) => view.stage === 'review' && view.waitingFor?.kind === 'parent')).toBe(true);
+    expect(views.some((view) => view.stage === 'do' && view.waitingFor)).toBe(false);
+    const raise = (wf.childSignal.mock.calls as any[]).map((call) => call[1]).find((raised: any) => raised?.type === 'needs_confirmation');
+    expect(raise.detail).toContain('without a question');
+    expect(raise.detail).toContain(REPORT);
+  });
+
+  it('an explicit ask waits until answered: pause with needs_input and no minutes', async () => {
+    let answered = false;
+    const views = drive([{ output: 'Which dataset should I use?', providerCompleted: true, wait: { needsInput: {} } }, { output: REPORT, providerCompleted: true }], {
+      atWait: (view) => {
+        if (!answered && view.stage === 'do') { answered = true; wf.handlers.get('followUp')!({ id: 'u1', role: 'user', text: 'The 2025 one.', ts: 2 }); return; }
+        wf.handlers.get('cancel')!();
+      },
+    });
+    await softwareDevV1_30(withRepo(HUMAN));
+    const asked = views[0];
+    expect(asked).toMatchObject({ stage: 'do', status: 'waiting', waitingFor: { kind: 'human', detail: 'Which dataset should I use?' } });
+    // No deadline: nothing but the answer ends it.
+    expect(asked.waitingFor.until).toBeUndefined();
+    // The answer resumed the agent, whose report then went to Review.
+    expect(doTurns()).toBe(2);
+    expect(views.at(-1)).toMatchObject({ stage: 'review', waitingFor: { kind: 'human' } });
+  });
+
+  it('a question form in the final message is an ask', async () => {
+    const asking = 'Which database?\n```form\n{"label": "Which database?", "options": ["Postgres", "SQLite"]}\n```';
+    const views = drive([{ output: asking, providerCompleted: true }]);
+    await softwareDevV1_30(withRepo(AUTO));
+    expect(views[0]).toMatchObject({ stage: 'do', waitingFor: { kind: 'human', detail: asking } });
+  });
+
+  it('a request someone must still approve (permission, credential, payment) is an ask', async () => {
+    const views = drive([{ output: 'Requested access to the billing project.', providerCompleted: true }], { openRequests: 1 });
+    await softwareDevV1_30(withRepo(AUTO));
+    expect(views[0]).toMatchObject({ stage: 'do', waitingFor: { kind: 'human' } });
+    expect(wf.activities.openRequests).toHaveBeenCalledWith('task');
+  });
+
+  it('a timed pause and a raise to the parent still wait', async () => {
+    const paused = drive([{ output: 'Waiting for CI.', providerCompleted: true, wait: { minutes: 5 } }]);
+    await softwareDevV1_30(withRepo(AUTO));
+    expect(paused[0]).toMatchObject({ stage: 'do', waitingFor: { kind: 'timer' } });
+    wf.activities.runAgentTurn.mockReset();
+    const raised = drive([{ output: 'Which API?', providerCompleted: true, raise: { type: 'needs_info', detail: 'Which API?' } }]);
+    await softwareDevV1_30(withRepo(AUTO, { parentTaskId: 'parent' }));
+    expect(raised[0]).toMatchObject({ stage: 'do', waitingFor: { kind: 'parent' } });
+  });
+
+  it('a message the agent has not read yet goes to it before Review', async () => {
+    let sent = false;
+    wf.activities.runAgentTurn.mockReset();
+    drive([]);
+    wf.activities.runAgentTurn.mockImplementation(async () => {
+      if (!sent) { sent = true; wf.handlers.get('followUp')!({ id: 'u1', role: 'user', text: 'Also check the spam folder.', ts: 2 }); }
+      return { output: REPORT, providerCompleted: true };
+    });
+    await softwareDevV1_30(withRepo(HUMAN));
+    expect(doTurns()).toBe(2);
+  });
+
+  it('a report whose proposal is refused goes back to the agent, twice at most, then waits for a person', async () => {
+    const views = drive([{ output: REPORT, providerCompleted: true }]);
+    wf.activities.checkProposal = vi.fn(async () => ({ ready: false, note: 'uncommitted changes', dirty: 'scratch.txt' }));
+    await softwareDevV1_30(withRepo(AUTO));
+    // The report, then two answers to the refusal; the third report waits.
+    expect(doTurns()).toBe(3);
+    const told = views[0].messages.filter((m: any) => /without a question, so it went to Review, but the proposal is not ready/.test(m.text));
+    expect(told).toHaveLength(2);
+    expect(views[0]).toMatchObject({ stage: 'do', waitingFor: { kind: 'human', detail: REPORT } });
+  });
+
+  it('keeps runs started before it (replayed or still going) waiting for input', async () => {
+    wf.absentPatches = new Set([EXPLICIT_ASKS]);
+    const views = drive([{ output: REPORT, providerCompleted: true }]);
+    await softwareDevV1_30(withRepo(AUTO));
+    expect(views[0]).toMatchObject({ stage: 'do', waitingFor: { kind: 'human', detail: REPORT } });
+    expect(wf.activities.openRequests).not.toHaveBeenCalled();
   });
 });
 

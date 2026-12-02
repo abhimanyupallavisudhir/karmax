@@ -72,6 +72,19 @@ export function inheritedComputer(parentParams: Record<string, unknown> | undefi
   try { return normalizeComputer(parentParams?.computer); } catch { return undefined; }
 }
 
+/** The Do agent a sub-task runs when it names none of its own: its parent's
+ * own `agent:do` (the provider, model, effort and tools its task form chose),
+ * as it runs its parent's Computer. A parent whose agent came from a profile
+ * passes that profile on instead (`profiles`). Only what a sub-task could set
+ * itself carries over: never the parent's resumeFrom (a child starts its own
+ * conversation) or Avatār. Undefined when the parent set no agent:do. */
+export function inheritedAgent(parentParams: Record<string, unknown> | undefined): Partial<AgentSpec> | undefined {
+  const spec = parentParams?.['agent:do'];
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return undefined;
+  const kept = Object.fromEntries(Object.entries(spec).filter(([key, value]) => SUB_TASK_AGENT_KEYS.includes(key) && set(value)));
+  return Object.keys(kept).length ? kept as Partial<AgentSpec> : undefined;
+}
+
 /** The Computer a sub-task runs on: its parent's own, with what the child sets
  * over it. Undefined when neither sets anything. */
 export function childComputer(parentParams: Record<string, unknown> | undefined, own: unknown): ComputerSpec | undefined {

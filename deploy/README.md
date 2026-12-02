@@ -602,7 +602,9 @@ records the verdict as the commit status `deploy/<environment>` (description:
 the image). `promote.yml` moves the newest commit that passed staging an hour
 ago to production, at most every four hours, with the image staging ran;
 `DEPLOYS_PAUSED=true` stops it, and a dispatch promotes now.
-`production-check.yml` runs the smoke suite every 15 minutes. Two installations
+`production-check.yml` runs the smoke suite every 15 minutes; a failure while
+GitHub shows a deploy to that environment is checked again for up to 5 minutes,
+since a deploy restarts the app. Two installations
 that share provider accounts must name themselves apart with `KARMAX_INSTANCE`
 in `.turnkey.env`, or each one's sweep reaps the other's worlds.
 

@@ -6,7 +6,7 @@ import { dataFolder, DATA_FOLDER_BYTES, exampleEnvironmentFile, likelySecret, re
 import { aheadBehind, currentBranch, dirty, excludeFromGit, git, gitOk, isRepository } from '../git.js';
 import { accessOf, createDataResource, kindOf, placeOf, projectSecrets, sizeOf, storeEnvironmentFile, storeSecretFile, type Kind } from '../onboard.js';
 import { namesOrganization, slug, type Organization, type Project } from '../refs.js';
-import { pushProjectResource } from '../resources.js';
+import { pushResources } from '../resources.js';
 import { bytes, CliError, confirm, EXIT, interactive, table, type Output } from '../util.js';
 import { digest } from '../secrets.js';
 import { Workspace } from '../workspace.js';
@@ -352,13 +352,10 @@ export async function importProject(api: Api, dir: string, out: Output, flags: R
   adopted.manifest = manifest;
   adopted.checkouts = { ...adopted.checkouts, ...mapping };
   for (const { world, file } of secretFiles) adopted.setSecretFile(world, digest(fs.readFileSync(file, 'utf8')));
-  const uploaded: string[] = [];
-  for (const { item, id } of data) {
-    const resource = manifest.resources.find((candidate) => candidate.id === id);
-    if (!resource) continue;
-    await pushProjectResource(api, adopted, resource, out, true);
-    uploaded.push(item.local);
-  }
+  const pushing = data.map(({ item, id }) => ({ item, resource: manifest.resources.find((candidate) => candidate.id === id) }))
+    .filter((entry): entry is { item: typeof entry.item; resource: NonNullable<typeof entry.resource> } => Boolean(entry.resource));
+  await pushResources(api, adopted, pushing.map((entry) => entry.resource), out, { overwrite: true });
+  const uploaded = pushing.map((entry) => entry.item.local);
 
   const ref = `${orgSlug}/${slug(project.name)}`;
   out.result({ project, organization: { id: organization.id, slug: orgSlug }, root, repositories: done, secrets: stored, kept, data: uploaded,

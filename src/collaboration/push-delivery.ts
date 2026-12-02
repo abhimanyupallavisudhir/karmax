@@ -1,11 +1,11 @@
 import crypto from 'node:crypto';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import { INSTALLATION_SCOPE } from '../autonomy/vault-keys.js';
-import { organizationPath, taskPath } from '../domain/console-links.js';
 import type { InboxItem, NativePushDevice } from '../domain/types.js';
 import type { NativePush } from './native-push.js';
+import type { DesktopPushSockets } from './desktop-push.js';
 import type { Store } from '../store/db.js';
-import type { DeliveryAdapter, DeliveryEnvelope } from './delivery.js';
+import { inboxItemPath, type DeliveryAdapter, type DeliveryEnvelope } from './delivery.js';
 import { generateVapidKeys, sendPush, vapidKeyPair, type PushUrgency, type VapidKeyPair } from './web-push.js';
 
 /** The installation's VAPID private key (wiki features/push-and-voice). */
@@ -34,7 +34,8 @@ const clip = (text: string, max: number) => text.length > max ? `${text.slice(0,
 const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
 /** The inbox row's own words (web/app.js inboxRowLabel), for a device. */
-function label(item: InboxItem, status?: string): string {
+function label(item: InboxItem, status?: string, ask?: string): string {
+  if (ask) return ask;
   const subject = item.subject as Record<string, any> | undefined;
   if (subject?.kind === 'service-limit') return subject.level === 'failed' ? `Can’t read ${subject.serviceName} usage`
     : `${subject.serviceName} at ${Math.floor((subject.used / subject.limit) * 100)}% of its limit${subject.level === 95 ? ' — upgrade now' : ''}`;
@@ -63,19 +64,6 @@ function title(item: InboxItem, task: DeliveryEnvelope['task'], siteName: string
   return task?.title || siteName;
 }
 
-/** Where it opens (web/app.js inboxItemRoute): a same-origin path. */
-function route(item: InboxItem, task: DeliveryEnvelope['task'],
-  organization?: { name: string; slug?: string }, project?: { name: string }): string {
-  const kind = (item.subject as { kind?: string } | undefined)?.kind;
-  if (kind === 'service-limit') return '/installation#installation-limits';
-  const org = organization ? organizationPath(organization) : '';
-  const settings = { credential: 'settings-agents', storage: 'settings-storage', compute: 'settings-plan' }[kind ?? ''];
-  if (settings) return org ? `${org}/settings#${settings}` : '/inbox';
-  if (!task || !project || !org) return '/inbox';
-  return `${taskPath(task, project, organization)}${
-    item.kind === 'approval-requested' ? '/checkin' : ''}`;
-}
-
 export function pushMessage(envelope: DeliveryEnvelope, context: {
   organization?: { name: string; slug?: string }; project?: { name: string }; siteName: string;
 }): PushMessage {
@@ -83,8 +71,8 @@ export function pushMessage(envelope: DeliveryEnvelope, context: {
   const number = task?.num != null ? `#${task.num} · ` : '';
   return {
     title: clip(title(inbox, task, context.siteName), 120),
-    body: clip(`${number}${label(inbox, task?.status)}`, 240),
-    url: route(inbox, task, context.organization, context.project),
+    body: clip(`${number}${label(inbox, task?.status, envelope.ask)}`, 240),
+    url: inboxItemPath(inbox, task, context.organization, context.project),
     // The console's own popup for this ask has the same tag, so one replaces the other.
     tag: inbox.id,
     urgency: inbox.urgency,
@@ -97,7 +85,8 @@ const PUSH_TTL_SECONDS = 24 * 3600;
 
 /**
  * The inbox's `push` channel: one message to each of the person's devices —
- * encrypted Web Push to a browser, FCM to a phone app (`native-push.ts`).
+ * encrypted Web Push to a browser, FCM to a phone app (`native-push.ts`), the
+ * live connection of a running desktop app (`desktop-push.ts`; none: skipped).
  * A device its push service no longer knows (404/410, FCM UNREGISTERED) is
  * forgotten. The delivery is retried only when no device took it and one
  * might later (429, 5xx, a network error) — retrying after a partial success
@@ -113,6 +102,8 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
     publicUrl?: string;
     /** The phone apps' sender; without one, phones are skipped. */
     native?: NativePush;
+    /** The desktop apps' live connections; without them, desktops are skipped. */
+    desktop?: DesktopPushSockets;
     fetcher?: typeof fetch;
     log?: (line: string) => void;
   }) {}
@@ -127,10 +118,13 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
   }
 
   async deliver(envelope: DeliveryEnvelope): Promise<void> {
-    const { store, native } = this.options;
+    const { store, native, desktop } = this.options;
     const all = await store.listPushSubscriptions(envelope.inbox.userId);
     const phones = all.filter((device): device is NativePushDevice => device.kind === 'fcm');
-    const devices = [...all.filter((device) => device.kind === 'web'), ...(phones.length && native && await native.available() ? phones : [])];
+    // A desktop app is reachable only while it runs (a connection announced it); otherwise it is skipped, never retried.
+    const desktops = desktop ? all.filter((device) => device.kind === 'desktop' && desktop.connected(device.id) > 0) : [];
+    const devices = [...all.filter((device) => device.kind === 'web'), ...desktops,
+      ...(phones.length && native && await native.available() ? phones : [])];
     if (!devices.length) return;
     const organization = await store.getOrganization(envelope.inbox.organizationId);
     const project = envelope.task?.projectId ? await store.getProject(envelope.task.projectId) : undefined;
@@ -143,13 +137,23 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
     const retryable: string[] = [];
     await Promise.all(devices.map(async (device) => {
       try {
+        if (device.kind === 'desktop') {
+          if (desktop!.send(envelope.inbox.userId, device.id, message)) { delivered++; await store.markPushed(device.id); }
+          return;
+        }
         if (device.kind === 'fcm') {
           const { outcome, detail } = await native!.send(device.token, message, PUSH_TTL_SECONDS);
-          if (outcome === 'sent') { delivered++; await store.markPushed(device.id); }
+          if (outcome === 'sent') {
+            delivered++;
+            await store.markPushed(device.id);
+            // Its home-screen widget's count, which an alert alone does not wake the app to update.
+            if (device.platform === 'android') await native!.refresh(device.token).catch(() => undefined);
+          }
           else if (outcome === 'gone') await store.expirePushSubscription(device.id);
           else if (outcome === 'retry') retryable.push(`${device.id}: ${detail}`);
           return;
         }
+        if (device.kind !== 'web') return;
         const status = await sendPush(device, payload, { vapid: vapid!, subject: this.subject(), urgency: PUSH_URGENCY[envelope.inbox.urgency],
           ttlSeconds: PUSH_TTL_SECONDS, topic, fetcher: this.options.fetcher });
         if (status >= 200 && status < 300) { delivered++; await store.markPushed(device.id); return; }

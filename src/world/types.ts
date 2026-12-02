@@ -177,10 +177,16 @@ export interface WorldSpec {
     /** Where `tavya:` URLs point from the world: `<public URL>/git/` (world/hosted-git.ts). */
     hostedGitBase?: string;
   };
-  /** Per-repository branch policy: a task's per-repository branches, or a
-   * first-class repository attachment's. Keys are the exact sources in `repos`;
-   * without a target the repository follows the task's (unpinned). */
-  repositoryBranches?: Record<string, { base: string; target?: string }>;
+  /** Per-repository branch policy: a task's per-repository branches, a
+   * first-class repository attachment's, or a forked task's checkout. Keys are
+   * the exact sources in `repos`; without a target the repository follows the
+   * task's (unpinned). `targetInherited` overrides the world's own flag. */
+  repositoryBranches?: Record<string, { base: string; target?: string; targetInherited?: boolean }>;
+  /** Nobody chose `target` for this task (an inherited default): a repository
+   * without that branch lands on its own default branch, with a warning,
+   * instead of Setup refusing it. A chosen target that is missing is refused
+   * (and caught before the task starts: KarmaxApi.assertTargetsExist). */
+  targetInherited?: boolean;
   /** Per-source authority selected by the trusted create-world activity. A PR
    * checkout forks from and later publishes through origin; local-only and
    * none/push checkouts retain the configured project repository. */
@@ -271,9 +277,15 @@ export function worldRepoSource(repo: WorldRepo): string {
 }
 
 /** Resolve a repo's merge/publish destination without letting the task's
- * creation-time target shadow a later in-flight target update. */
+ * creation-time target shadow a later in-flight target update. A repo never
+ * follows it to a branch setup found missing there: that repo's target is the
+ * branch setup chose instead (tavya-error 99f8e0d95f2fd5b1: a restore left cv
+ * following "master", which cv lacks, and GitHub refused its pull request). */
 export function worldRepoTarget(repo: WorldRepo, liveTarget: string): string {
-  return repo.targetPinned === false ? liveTarget : (repo.target ?? liveTarget);
+  const adjusted = repo.branchAdjustment;
+  const missing = adjusted && adjusted.target !== (adjusted.requestedTarget ?? adjusted.requestedBase)
+    ? adjusted.requestedTarget ?? adjusted.requestedBase : undefined;
+  return repo.targetPinned === false && liveTarget !== missing ? liveTarget : (repo.target ?? liveTarget);
 }
 
 export interface ExecResult {
@@ -380,6 +392,8 @@ export interface World {
   fileSize?(relPath: string): Promise<number>;
   writeFile(relPath: string, content: string): Promise<void>;
   writeFileBuffer?(relPath: string, content: Buffer): Promise<void>;
+  /** World-relative paths of the task's files: never `.git` internals or
+   * tavya's own `.karmax-injection` (src/domain/changed-files.ts). */
   listFiles(): Promise<string[]>;
   startProcess(spec: WorldProcessSpec): Promise<WorldProcess>;
   openPty(spec?: WorldPtySpec): Promise<WorldPty>;

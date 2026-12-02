@@ -1,4 +1,5 @@
 import type { TurnPreparationActivities } from '../activities/turn-preparation.js';
+import { routeAgentSpec } from './route-agent.js';
 import { githubLandingWatch } from './github-landing-watch.js';
 import { mergeQueueWatch } from './merge-queue-watch.js';
 import { createTaskWorld } from './world-setup.js';
@@ -31,7 +32,7 @@ import type { WorldHandle } from '../world/types.js';
 import type { coordinatorActivities } from '../activities/coordinator.js';
 import { SIG_MERGE_GRANTED, SIG_ACCOUNT_GRANTED, SIG_AGENT_SLOT_GRANTED, RELIST_ACCOUNT_GRANT } from '../coordinators/names.js';
 import { editableInFlight } from '../platform/mutability.js';
-import { renderConfirmPrompt, CONFIRM_PROMPT_DEFAULT } from '../domain/confirm-prompt.js';
+import { renderConfirmPrompt, CONFIRM_PROMPT_DEFAULT, REPORT_REVIEW_NOTE } from '../domain/confirm-prompt.js';
 import { renderRespondPrompt, RESPOND_PROMPT_DEFAULT } from '../domain/respond-prompt.js';
 import { confirmLayersOf } from '../domain/confirm.js';
 import { failureAudience, failureCause, NO_MACHINE_FOR_A_DAY, type FailureCause } from '../domain/escalation.js';
@@ -82,6 +83,8 @@ import type { AgentWait, CheckoutApprovals } from './contract.js';
 import { SIG, SIG_AGENT_TURN_STATE, TASK_WORKFLOW_TASK_TIMEOUT } from './names.js';
 import { agentTurnId } from './turn-id.js';
 import { taskBranch } from '../domain/brand.js';
+import { withChangedFiles } from '../domain/changed-files.js';
+import { asksWithForm } from '../domain/message-forms.js';
 import { conversationPublisher, OUT_OF_CREDITS, type TurnConversationBase } from '../domain/view-publication.js';
 import { unattendedJobsReminder, waitForAgent } from './agent-wait.js';
 import { ADOPT_ATTACHED_REPOSITORIES, KEEP_FINAL_WORKSPACE, adoptedProjectConfig, adoptedRepositoriesNote, keptWorkspaceNote } from '../domain/adopted-repositories.js';
@@ -191,8 +194,11 @@ const turnPreparation = proxyActivities<TurnPreparationActivities>({
 // (and the other single-agent workflows) keep working unchanged.
 export const followUpSignal = defineSignal<[Message, string?]>('followUp');
 /** Escalate: redirect the request this task is waiting on to other people
- * (v1.27). A Responder agent's own escalation takes effect when its turn ends. */
-export const rerouteSignal = defineSignal<[{ audience: string[]; detail?: string }]>('reroute');
+ * (v1.27). A Responder agent's own escalation takes effect when its turn ends.
+ * `message`: the new wording, said in the conversation as its author's own (the
+ * task's agent rewording its question); histories before it carry none, so
+ * their replay is unchanged. */
+export const rerouteSignal = defineSignal<[{ audience: string[]; detail?: string; message?: Message }]>('reroute');
 /** Stop one agent, like Ctrl+C (v1.27): its turn ends now — working, or still
  * waiting for a credential, host capacity, a retry or people — or, if it is
  * only queued, it does not run. The task goes on; a stopped main agent waits
@@ -225,6 +231,8 @@ export const closePullRequestSignal = defineSignal('closePullRequest');
 export const lifecycleReplacementSignal = defineSignal('prepareLifecycleReplacement');
 export const retrySignal = defineSignal('retry');
 export const keepOwnResourcesSignal = defineSignal(SIG.keepOwnResources);
+/** A CI hold's "Send to the agent": the failure goes to Do for a repair. */
+export const repairCiSignal = defineSignal(SIG.repairCi);
 export const mergeGrantedSignal = defineSignal(SIG_MERGE_GRANTED);
 type CredentialKind = 'login' | 'ambient' | 'key';
 /** A sub-task to start: one an agent asked for this turn, or a queued draft
@@ -357,8 +365,47 @@ const DEFAULT_SUBTASK_NAG_MS = 60_000;
 /** A Review asks the agent that created its task while that task works, and a
  * fork of it reviews once it no longer does (ConfirmLayer.live). */
 const LIVE_CREATOR_REVIEW = 'software-dev-live-creator-review-v1';
-/** How often such a Review checks that its reviewer task still works. */
+/** How often such a Review checks that its reviewer task still works, and
+ * that its request reached it. */
 const LIVE_REVIEW_CHECK_MS = 5 * 60_000;
+/** How many checks a reviewer stopped on a failed turn has to be retried
+ * before a fork of it reviews in its place (REVIEW_HANDOFF). */
+const LIVE_REVIEW_BLOCKED_CHECKS = 2;
+/**
+ * A Review's hand-off between reviewers (#1121):
+ * - its request to a live reviewer has an id no later run of this task
+ *   repeats. A reviewer drops a message whose id it already holds, and the
+ *   per-run counter restarted at every continue-as-new, so #1098's and
+ *   #1104's second requests never reached the CEO, for 7 hours;
+ * - a reviewer stopped on a failed turn in Do (a permanent co-ordinator is
+ *   retried) is still asked, and reads the request on its next turn; only
+ *   if it stays stopped for LIVE_REVIEW_BLOCKED_CHECKS checks does a fork
+ *   review. #1120 went to a fork at once while the CEO waited 7 minutes for
+ *   its retry;
+ * - a request the reviewer's conversation does not show at a check goes to a
+ *   fork of its agent, as one it can no longer answer does;
+ * - the fork is told plainly that it is this task's reviewer and decides with
+ *   confirm_decision, and the live agent may still decide while it reviews:
+ *   the first decision wins and the fork stops;
+ * - a Reviewer turn that ends without a decision is asked once more; then the
+ *   person is asked, told that the agent reviewer did not decide.
+ */
+const REVIEW_HANDOFF = 'software-dev-review-handoff-v1';
+/** What a fork reviewing in place of a live reviewer is told: the system note
+ * saying so never reaches a model (adapters drop system messages). It carries
+ * that agent's whole conversation, so it is told whose role it now has. */
+export function reviewForkNote(reviewer: string, why: string, task: string, title: string): string {
+  return `${reviewer} ${why}, so you review ${task} "${title}" in its place. You are a fork of that agent, but here you are `
+    + `not it: you are the REVIEWER of ${task}, and nothing else is asked of you. Review its work, then end by calling `
+    + 'confirm_decision: "confirm" to approve it, "revise" with what to change, or "reject" to cancel it. '
+    + 'A report without confirm_decision decides nothing.';
+}
+/** What a Reviewer whose turn ended without a decision is told, once. */
+export const REVIEWER_UNDECIDED_NOTE = 'You are the reviewer of this task, and your turn ended without a decision on its Review. '
+  + 'Decide now by calling confirm_decision: "confirm" to approve it, "revise" with what to change, or "reject" to cancel it. '
+  + 'Only a report that still asks what only a person can answer stays undecided: say what they must answer, and it goes to them.';
+/** What the person sees when it ended without one again. */
+export const REVIEWER_UNDECIDED = "The agent reviewer didn't decide";
 /** How much of a child's last message its parent sees in the raise for a Do
  *  turn that ended without a PR; the rest is in the child's conversation. */
 const PARENT_RAISE_OUTPUT_CHARS = 2_000;
@@ -388,6 +435,9 @@ const STAGES_WAIT_FOR_CAPACITY = 'stages-wait-for-capacity-v1';
 const CAPACITY_WAIT_ENDS_IN_ASK = 'stages-capacity-wait-ends-in-ask-v1';
 /** A pause a message interrupted goes on after the turn that answered it. */
 const PAUSE_GOES_ON = 'pause-goes-on-after-interruption-v1';
+/** A `needs_input` question asked only through pause's `message` is said in
+ * the conversation, so it (and its form) outlives the wait (#1060). */
+const ASK_IN_CONVERSATION = 'needs-input-asked-in-conversation-v1';
 /** A task whose branches all landed as their own pull requests still reviews
  * the data it changed, instead of finishing and losing it with its world. */
 const SEVERAL_BRANCHES_DATA_REVIEW = 'several-branches-data-review-v1';
@@ -415,6 +465,41 @@ const CHANGED_FILES_AFTER_LANDING = 'software-dev-changed-files-after-landing-v1
  * failing pull request only: on tavya.io (2026-11-14, caren/formatter #2) a
  * person's two messages were never read while the same refusal repeated. */
 const PR_ESCALATION_MESSAGE_TO_DO = 'software-dev-pr-escalation-message-to-do-v1';
+/** A Do turn that ends saying nothing, and handing nothing over, is resumed
+ * once and told so; silent again, the person is told it did not reply and
+ * offered Retry, never "The agent finished its turn" in place of an answer
+ * (#1114: an OpenCode model reasoned up to its output cap, which OpenCode
+ * 1.18.35 reports as an ordinary end_turn). */
+const SILENT_TURN_RETRY = 'software-dev-silent-turn-retry-v1';
+/** What tavya tells an agent whose turn ended without a reply. */
+export const SILENT_TURN_NOTE = 'Your turn ended without a reply, so nobody saw an answer. Reply now: answer the last message, or say what you did and what is left. Don\'t redo the work.';
+/** What the person sees when it ended without one again. */
+export const SILENT_TURN_DETAIL = 'The agent ended its turn without replying.';
+/**
+ * A Do turn waits for an answer only when the agent asked explicitly: a
+ * `needs_input` pause, escalate_to_human, a raise to its parent, a question
+ * form in its final message, or a request someone must still approve (a
+ * permission, a credential, an app connection, a payment). Any other turn
+ * that opens no pull request is its report, and goes to Review as a proposal
+ * with no changes: auto-confirm completes it, a Reviewer agent reviews it, a
+ * person sees it in Review. It used to wait as Needs input, guessing that the
+ * final message might be a question (#1119: repeatable tasks with nothing to
+ * propose, "Process submissions", reached people as Needs input every run).
+ */
+const EXPLICIT_ASKS = 'software-dev-explicit-asks-v1';
+/**
+ * A turn that said nothing and handed nothing over: no text, and none of the
+ * calls that rightly end a turn in silence (open_pr, pause, signal_completion,
+ * a raise, a decision, sub-tasks or answers to them, a branch's pull request).
+ * An escalation never gets here: it stops the turn. A question form is text.
+ */
+export function silentTurn(turn: { output?: string; raise?: unknown; wait?: unknown; completed?: boolean; openPrRequested?: boolean;
+  confirmDecision?: unknown; resolution?: unknown; subTasks?: unknown[]; subTaskResponses?: unknown[]; shipped?: unknown[];
+  waitForSubtasks?: boolean }): boolean {
+  return !turn.output?.trim() && !turn.raise && !turn.wait && !turn.completed && !turn.openPrRequested
+    && !turn.confirmDecision && !turn.resolution && !turn.subTasks?.length && !turn.subTaskResponses?.length
+    && !turn.shipped?.length && !turn.waitForSubtasks;
+}
 const quietNotice = (m: Message): boolean => m.id.startsWith(QUIET_NOTICE);
 const clip = (text: string, max: number) => text.length > max ? `${text.slice(0, max)}…` : text;
 /** The same checkouts at the same commits. */
@@ -935,6 +1020,8 @@ async function softwareDevImpl(
   let base = input.base ?? input.project.defaultBase ?? 'main';
   let goalMode = !!input.goalMode;
   let confirmed = carried?.confirmed ?? false;
+  /** "Send to the agent" on a CI hold, not yet acted on. */
+  let ciRepairRequested = false;
   let manualPrConfirmer: string | undefined = continued?.manualPrConfirmer;
   let escalationAction: 'openPr' | 'confirm' | undefined = continued?.escalationAction;
   /** A publication refused over files both sides changed: the person may keep this task's versions. */
@@ -1051,6 +1138,17 @@ async function softwareDevImpl(
   let subagentNudges = carriedCount?.subagentNudges ?? 0;
   // Same, for backgrounded shells the agent left running (bounded by MAX_SHELL_NUDGES).
   let shellNudges = carriedCount?.shellNudges ?? 0;
+  // A silent turn was resumed once since the conversation last moved on
+  // (SILENT_TURN_RETRY); and whether Do now waits after a second silence.
+  let silentTurnRetried = false;
+  let silentHold = false;
+  /** The Do turn whose report is going to Review because it asked nothing
+   * (EXPLICIT_ASKS): its final message reaches a parent that reviews it. */
+  let reportedTurn: { output: string } | undefined;
+  /** Reports in a row whose proposal was refused (uncommitted work, a
+   *  conflict): after two, the next turn that asks nothing waits for a person
+   *  instead, so an agent that does not fix it cannot loop. */
+  let refusedReports = 0;
   const subTaskIds: string[] = [...continued?.subTasks.ids ?? []];
   // Sub-task hierarchy (SPEC §5.3). Children are managed, not blindly awaited: their
   // handles let us await completion, raised requests queue in `raises`, settlements in
@@ -1215,8 +1313,19 @@ async function softwareDevImpl(
   const multiAgent = minor >= 27;
   /** Agent Review layers may ask another task's working agent (ConfirmLayer.live). */
   const liveReviews = multiAgent && patched(LIVE_CREATOR_REVIEW);
-  /** The live reviewer this Review waits on, and its answer once given. */
-  let liveReview: { taskId: string; decision?: ParentResponse } | undefined;
+  /** A Do turn waits only on an explicit ask (EXPLICIT_ASKS). Read once, as the
+   *  run starts: a run that was already going when it shipped keeps waiting on
+   *  every turn as before, live or replayed; a new run or continuation has it. */
+  const explicitAsks = patched(EXPLICIT_ASKS);
+  /** The live reviewer this Review waits on, and its answer once given. While
+   * a fork of it reviews (`fork`: that Reviewer's key; REVIEW_HANDOFF), the
+   * live agent may still answer: the first decision wins. */
+  let liveReview: { taskId: string; decision?: ParentResponse; fork?: string; label?: string; stopped?: boolean } | undefined;
+  /** The last Reviewer turn that ended (not failed, not stopped), and what it said. */
+  let reviewerTurnEnded: { report?: string } | undefined;
+  /** Read through a call: TypeScript would keep the narrowing of an assignment
+   * across the awaited turn that sets it. */
+  const lastReviewerTurn = () => reviewerTurnEnded;
   let liveReviewAsks = 0;
   /** People (`user:<id>`) who spoke to the main agent in what its last turn
    * answered (v1.27). */
@@ -1454,7 +1563,9 @@ async function softwareDevImpl(
       enabled: !pointOfNoReturnPassed && !lifecycleTransitionBlocked,
       danger: true,
     };
-    const confirm: DeclaredAction = { name: 'confirm', kind: 'signal', label: explicitPrCycle ? 'Confirm PR' : 'Confirm', enabled: true };
+    // A report with nothing to propose (EXPLICIT_ASKS) has no PR to confirm.
+    const nothingProposed = !!reportedTurn && stage === 'review' && !prs.length && reviewInfo?.changedFiles?.length === 0;
+    const confirm: DeclaredAction = { name: 'confirm', kind: 'signal', label: explicitPrCycle && !nothingProposed ? 'Confirm PR' : 'Confirm', enabled: true };
     const openPr: DeclaredAction = { name: 'openPr', kind: 'signal', label: 'Open PR', enabled: true };
     const setTarget: DeclaredAction = {
       name: 'setTarget',
@@ -1478,7 +1589,8 @@ async function softwareDevImpl(
       case 'setup':
         return [cancel];
       case 'do':
-        return [...(explicitPrCycle && waitingFor?.kind === 'human' && !openPrInert ? [openPr] : []), followUp,
+        return [...(silentHold ? [retry] : []),
+          ...(explicitPrCycle && waitingFor?.kind === 'human' && !openPrInert ? [openPr] : []), followUp,
           ...(!repositoryless ? [setTarget] : []), cancel];
       case 'review':
         // A Reviewer agent is deciding: wait for its verdict, or stop it to decide.
@@ -1487,8 +1599,10 @@ async function softwareDevImpl(
       case 'pr':
         return [cancel];
       case 'merge':
+        // A CI hold: Retry CI (Confirm), Send to the agent, Cancel.
         return waitingFor?.kind === 'human'
-          ? [confirm, ...(classifiedGithubStates ? [followUp] : []), cancel]
+          ? [confirm, ...(waitingFor.reason === 'ci' ? [{ name: SIG.repairCi, kind: 'signal' as const, label: 'Send to the agent', enabled: true }] : []),
+            ...(classifiedGithubStates ? [followUp] : []), cancel]
           : [cancel];
       case 'resolve':
         return [cancel];
@@ -1622,6 +1736,9 @@ async function softwareDevImpl(
       error,
       ...(outOfDisk && status === 'blocked' ? { outOfDisk: true } : {}),
       waitingFor,
+      // Who may still decide this Review with respond_to_sub_task: the live
+      // reviewer, also while a fork of it reviews, until anyone has decided.
+      ...(liveReview && !liveReview.decision ? { reviewerTask: liveReview.taskId } : {}),
       agentTurn,
       pointOfNoReturnPassed,
       // The task-scope params the UI may edit right now (SPEC §5.5): declared
@@ -1684,16 +1801,27 @@ async function softwareDevImpl(
     const pending = await core.pendingResourceCandidates(taskId)
       .catch((err) => { if (isCancellation(err)) throw err; return 1; });
     if (!pending) return true;
+    await savingResources(() => waitingForWorld(() => resourceStaging.stageResourceCandidates(taskId)));
+    return true;
+  }
+  /** Review lists the writable resources whose files this task changed: each
+   * copy is saved and compared by content with the version it forked. If that
+   * fails, they are all listed; Confirm publishes what differs either way. */
+  async function inspectResources(forks: number): Promise<void> { // none in a history from before it was counted
+    if (!forks || cancelled || !patched('review-resource-changes-v1')) return;
+    await savingResources(() => resourceStaging.inspectReviewResources(taskId));
+  }
+  /** Work that saves this task's data before Review goes on. A failure is its own to report. */
+  async function savingResources(work: () => Promise<unknown>): Promise<void> {
     stagingResources = true;
     const priorStatus = status;
     status = 'active';
     await publish();
     const scope = new CancellationScope({ cancellable: true });
     activeStaging = scope; // from here a cancel reaches the activity; before, it is seen below
-    try { if (!cancelled) await scope.run(() => waitingForWorld(() => resourceStaging.stageResourceCandidates(taskId))); }
+    try { if (!cancelled) await scope.run(work); }
     catch (err) { if (isCancellation(err) && !cancelled) throw err; }
     finally { activeStaging = undefined; stagingResources = false; status = priorStatus; }
-    return true;
   }
 
   /** Proposed output that failed every staging attempt escalates the task with
@@ -1889,7 +2017,11 @@ async function softwareDevImpl(
       const integration = await integratePublishedResources();
       if (integration) return integration;
     }
-    if (automaticResources) await core.beginResourceReview(taskId, `${workflowInfo().runId}:${++resourceReviewSequence}`);
+    let reviewedForks = 0;
+    if (automaticResources) {
+      reviewedForks = await core.beginResourceReview(taskId, `${workflowInfo().runId}:${++resourceReviewSequence}`);
+      await inspectResources(reviewedForks);
+    }
     if (await stageResources() && cancelled) return 'cancelled';
     // Review shows saved output only: a save that failed every retry is an
     // infrastructure error, escalated like any other, never a routine question.
@@ -1961,7 +2093,11 @@ async function softwareDevImpl(
     if (managedByParent) {
       if (answerFirst()) return 'do';
       waitingFor = { kind: 'parent' };
-      await notifyParent(options.raise?.type ?? 'needs_confirmation', reviewInfo?.summary);
+      // A report (EXPLICIT_ASKS) is what the parent reviews: it reads only this.
+      const report = reportedTurn?.output;
+      await notifyParent(options.raise?.type ?? 'needs_confirmation', report
+        ? `Its Do turn ended without a question, so its report is in Review for you. Confirm to accept it, or comment to send it back.\n\nIts report${alsoSentTo()}:\n${clip(report, PARENT_RAISE_OUTPUT_CHARS)}`
+        : reviewInfo?.summary);
       await publish();
       const repair = await awaitReview(() => confirmed || cancelled || mainUnreadSince(options.messagesSeen));
       waitingFor = undefined;
@@ -2001,13 +2137,40 @@ async function softwareDevImpl(
           if (live === 'do') return 'do';
           if (live === 'restart') { layerIndex = 0; confirmed = false; continue; }
           if (live === 'confirm') { layerIndex++; continue; }
-          // 'fork': the reviewer no longer works — a fork of it reviews below.
+          // The reviewer no longer works or never got the request: a fork of
+          // it reviews below, told so in words a model reads, while the live
+          // agent may still decide (REVIEW_HANDOFF).
+          if (patched(REVIEW_HANDOFF)) {
+            msgs.push({ id: `review-fork-${msgs.length}`, role: 'user', to: [agentSelector(reviewer)], ts: Date.now(),
+              text: reviewForkNote(live.reviewer, live.fork, live.task, input.title) });
+            liveReview = { taskId: layer.resumeFrom.taskId, fork: reviewer, label: live.reviewer };
+          }
         }
+        // Set when this step's Reviewer ended its turns without deciding: its report.
+        let undecided: string | undefined;
         if (layer.kind === 'agent' && !revisionBound) {
           waitingFor = { kind: 'confirm', ...(gateDetail ? { detail: gateDetail } : {}) };
           await publish();
           stepConfirmedByPerson = false;
-          const decision = await confirmTurn(layer, reviewer);
+          reviewerTurnEnded = undefined;
+          let decision = liveReview?.decision ? undefined : await confirmTurn(layer, reviewer);
+          // A Reviewer that ended its turn without a decision is asked once
+          // more; then the person decides, told so (REVIEW_HANDOFF).
+          if (multiAgent && !decision && lastReviewerTurn() && !liveReview?.decision && !cancelled && confirmEpoch === epoch
+            && !confirmed && !mainUnreadSince(options.messagesSeen) && patched(REVIEW_HANDOFF)) {
+            msgs.push({ id: `undecided-${msgs.length}`, role: 'user', to: [agentSelector(reviewer)], ts: Date.now(),
+              text: REVIEWER_UNDECIDED_NOTE });
+            reviewerTurnEnded = undefined;
+            decision = await confirmTurn(layer, reviewer);
+            if (!decision && lastReviewerTurn()) undecided = lastReviewerTurn()!.report ?? '';
+          }
+          // It works in the task's world: what it left there is what is published.
+          if (decision?.action !== 'revise' && decision?.action !== 'reject') await inspectResources(reviewedForks);
+          // The live reviewer decided first: its fork was stopped, or had not decided.
+          const handedOff = liveReview;
+          liveReview = undefined;
+          const liveFirst = handedOff?.decision && (!decision || handedOff.stopped) ? handedOff.decision : undefined;
+          if (liveFirst) { decision = undefined; undecided = undefined; }
           // A Confirm that came while the Reviewer worked is not the next
           // human step's: its people decide, the gate shown first. A person
           // approving this step when its Reviewer failed is.
@@ -2015,6 +2178,11 @@ async function softwareDevImpl(
           waitingFor = undefined;
           if (cancelled) return 'cancelled';
           if (confirmEpoch !== epoch) { layerIndex = 0; continue; }
+          if (liveFirst) {
+            const outcome = liveDecision(liveFirst, handedOff!.label ?? 'Its reviewer', handedOff!.taskId);
+            if (outcome === 'confirm') { layerIndex++; continue; }
+            return outcome;
+          }
           if (decision?.action === 'confirm') { layerIndex++; continue; }
           if (decision?.action === 'reject') {
             if (decision.text) msgs.push({
@@ -2037,7 +2205,8 @@ async function softwareDevImpl(
         if (patched('human-confirm-waiting-status-v1')) status = 'waiting';
         waitingFor = {
           kind: 'human',
-          ...(revisionBound ? { detail: `${participantLabel(reviewer)} asked for changes ${automatedRevisions[reviewer]} times in a row. Confirm, or send guidance.` }
+          ...(undecided !== undefined ? { summary: REVIEWER_UNDECIDED, detail: undecided.trim() || `${REVIEWER_UNDECIDED}.` }
+            : revisionBound ? { detail: `${participantLabel(reviewer)} asked for changes ${automatedRevisions[reviewer]} times in a row. Confirm, or send guidance.` }
             : gateDetail ? { detail: gateDetail } : {}),
           audience: layer.kind === 'human' && layer.audience?.length ? layer.audience : ['@creator'],
         };
@@ -2196,11 +2365,25 @@ async function softwareDevImpl(
     if (responsiveHumanHold && humanPauseActive)
       humanPauseWake = { kind: 'followUp', role };
   });
-  setHandler(rerouteSignal, async ({ audience, detail }) => {
+  setHandler(rerouteSignal, async ({ audience, detail, message }) => {
     if (!multiAgent || !Array.isArray(audience) || !audience.length) return;
-    if (runningParticipant === 'responder') { pendingReroute = { audience: [...audience], ...(detail ? { detail } : {}) }; return; }
+    // A redirect's new wording is said in the conversation, once: addressed to
+    // the people asked, it wakes no agent, and its author has seen its own words.
+    const say = () => whenLoaded(() => {
+      if (!message?.text?.trim() || msgs.some((m) => m.id === message.id)) return;
+      if (msgs.findLast((m) => m.role === 'agent')?.text.trim() === message.text.trim()) return;
+      const caughtUp = !mainUnread();
+      msgs.push({ ...message, role: 'agent', ts: message.ts || Date.now() });
+      if (caughtUp && messageAuthor(message) === MAIN_AGENT) seen = msgs.length;
+    });
+    if (runningParticipant === 'responder') {
+      pendingReroute = { audience: [...audience], ...(detail ? { detail } : {}) };
+      say();
+      return;
+    }
     if (waitingFor?.kind !== 'human' && waitingFor?.kind !== 'parent') return;
     waitingFor = { ...waitingFor, kind: 'human', audience: [...audience], ...(detail ? { detail } : {}) };
+    say();
     await publish();
   });
   setHandler(stopAgentSignal, async ({ key, by, byLabel }) => {
@@ -2320,6 +2503,11 @@ async function softwareDevImpl(
     keepOwnRequested = true;
     retryRequested = true;
   });
+  // A CI hold (`waitingFor.reason` 'ci') a person sends to the agent. The
+  // hold's own wait sees it; anywhere else it means nothing.
+  setHandler(repairCiSignal, () => {
+    if (waitingFor?.kind === 'human' && waitingFor.reason === 'ci') ciRepairRequested = true;
+  });
   setHandler(retrySignal, () => {
     retryRequested = true;
     avoidedAccounts.clear();
@@ -2358,7 +2546,15 @@ async function softwareDevImpl(
     // A task of its own is answered only by the reviewer it waits on, and only
     // with a verdict on Review; anything else (a late answer) is dropped.
     if (liveReviews && !input.parentTaskId) {
-      if (liveReview && !liveReview.decision && ['confirm', 'comment', 'cancel'].includes(resp.action)) liveReview.decision = resp;
+      if (liveReview && !liveReview.decision && ['confirm', 'comment', 'cancel'].includes(resp.action)) {
+        liveReview.decision = resp;
+        // Its fork is reviewing: this decision came first, so the fork stops.
+        if (liveReview.fork && turnOwners.includes(liveReview.fork)) {
+          liveReview.stopped = true;
+          stopping = { key: liveReview.fork, ...(liveReview.label ? { byLabel: liveReview.label } : {}) };
+          if (halted()) activeTurn?.cancel();
+        }
+      }
       return;
     }
     if (resp.action === 'open_pr') {
@@ -2586,11 +2782,12 @@ async function softwareDevImpl(
             outOfDisk = true;
             break;
           }
-          // A Do session the provider rejects as larger than the model's context
+          // A Do session the provider refuses (larger than the model's context or
+          // than it accepts, or holding content it cannot read: isUnsendableSession)
           // fails the same way on every retry and follow-up (legibench3#18). Run
           // the stage once more on a fresh session, which rebuilds its context from
           // the task's transcript and a fork's source, as after a login change. If
-          // that overflows too, only a person can narrow the work: no Resolve turn.
+          // that is refused too, only a person can narrow the work: no Resolve turn.
           if (failureHasType(err, 'agent-context') && stageName === 'do'
             && patched('software-dev-context-overflow-fresh-session-v1')) {
             if (!freshContext && session) {
@@ -2603,7 +2800,7 @@ async function softwareDevImpl(
               continue;
             }
             cause = 'task';
-            lastError = `${describeError(err)} — the conversation is too large for the model even in a fresh session; send a narrower follow-up or start a new task`;
+            lastError = `${describeError(err)} — the model's provider refuses this conversation even in a fresh session; send a narrower follow-up or start a new task`;
             error = lastError;
             break;
           }
@@ -2844,7 +3041,7 @@ async function softwareDevImpl(
       if (manual && world && patched('software-dev-manual-error-proposal-v1')) {
         const preserved = await core.buildReview(world as any, base).catch(() => undefined);
         if (preserved?.changedFiles.length) {
-          reviewInfo = { ...reviewInfo, changedFiles: preserved.changedFiles };
+          reviewInfo = withChangedFiles(reviewInfo, preserved);
           escalationAction = manual.action;
         }
       }
@@ -3588,21 +3785,29 @@ async function softwareDevImpl(
    * that task does not work, or stops working before it answers.
    */
   async function liveReviewTurn(reviewerTaskId: string, role: string, epoch: number)
-    : Promise<'confirm' | 'do' | 'cancelled' | 'restart' | 'fork'> {
-    const names = await coreChild.liveReviewer(reviewerTaskId, taskId);
-    if (!names.live) return 'fork';
+    : Promise<'confirm' | 'do' | 'cancelled' | 'restart' | { fork: string; reviewer: string; task: string }> {
+    const handoff = patched(REVIEW_HANDOFF);
+    const names = await (handoff ? coreChild.liveReviewer(reviewerTaskId, taskId, {}) : coreChild.liveReviewer(reviewerTaskId, taskId));
+    if (!names.live) return { fork: 'is not working now', reviewer: names.reviewer, task: names.task };
+    const askNumber = ++liveReviewAsks;
     const ask: Message = {
-      id: `u-review-${taskId}-${++liveReviewAsks}`, role: 'user', author: `task:${taskId}`, authorLabel: names.task,
+      // The run makes it unique: the reviewer drops an id it already holds,
+      // and the counter restarts with every run of this task (REVIEW_HANDOFF).
+      id: handoff ? `u-review-${taskId}-${workflowInfo().runId}-${askNumber}` : `u-review-${taskId}-${askNumber}`,
+      role: 'user', author: `task:${taskId}`, authorLabel: names.task,
       to: [agentSelector(role)], ts: Date.now(),
       text: `${names.task} "${input.title}", which you created, is ready for your review.`
         + `${reviewInfo?.summary ? `\n\n${reviewInfo.summary}` : ''}\n\n`
-        + `Review its work (get_task "${taskId}" shows its branch and changed files), then answer with respond_to_sub_task `
+        + `Review its work (get_task "${taskId}" shows its branch and changed files`
+        // Its wiki edits are read as it has them, not as the reviewer's own task does.
+        + `${patched('software-dev-review-ask-wiki-v1') ? `; read_wiki and search_wiki with task: "${taskId}" read its version of the project wiki` : ''}`
+        + `), then answer with respond_to_sub_task `
         + `(child_task_id: "${taskId}"): "confirm" to approve it, "comment" with what to change, or "cancel" to abandon it.`,
     };
     try {
       await getExternalWorkflowHandle(reviewerTaskId).signal(followUpSignal, ask, role);
     } catch {
-      return 'fork';
+      return { fork: 'could not be asked', reviewer: names.reviewer, task: names.task };
     }
     liveReview = { taskId: reviewerTaskId };
     stepConfirmedByPerson = false;
@@ -3613,34 +3818,50 @@ async function softwareDevImpl(
     const reviewAskedAt = msgs.length;
     const answered = () => !!liveReview?.decision || confirmed || cancelled || confirmEpoch !== epoch
       || mainUnreadSince(reviewAskedAt);
-    let gone = false;
-    while (!(await waitServing(answered, input.liveReviewCheckMs ?? LIVE_REVIEW_CHECK_MS)))
-      if (!(await coreChild.liveReviewer(reviewerTaskId, taskId)).live) { gone = true; break; }
+    let fork: string | undefined;
+    const checkMs = input.liveReviewCheckMs ?? LIVE_REVIEW_CHECK_MS;
+    // Since when it has been stopped on a failed turn: it reads the request
+    // once retried, unless that takes longer than two checks (#1120).
+    let blockedSince = 'blocked' in names && names.blocked ? Date.now() : undefined;
+    while (!(await waitServing(answered, checkMs))) {
+      const now = await (handoff ? coreChild.liveReviewer(reviewerTaskId, taskId, { askId: ask.id }) : coreChild.liveReviewer(reviewerTaskId, taskId));
+      if (!now.live) { fork = 'stopped working before it answered'; break; }
+      // Its conversation does not show the request: it will never answer it.
+      if ('delivered' in now && now.delivered === false) { fork = "didn't get the request"; break; }
+      if (!('blocked' in now && now.blocked)) blockedSince = undefined;
+      else if (blockedSince === undefined) blockedSince = Date.now();
+      else if (Date.now() - blockedSince >= LIVE_REVIEW_BLOCKED_CHECKS * checkMs) { fork = 'is stuck on a failed turn'; break; }
+    }
     const decision = liveReview.decision;
     liveReview = undefined;
     waitingFor = undefined;
     status = 'active';
     if (cancelled) return 'cancelled';
     if (confirmEpoch !== epoch) return 'restart';
+    if (decision) return liveDecision(decision, names.reviewer, reviewerTaskId);
+    // A person approved this step themselves.
+    if (confirmed) { confirmed = false; return 'confirm'; }
+    if (fork) {
+      if (!handoff) msgs.push({ id: `review-note-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
+        text: `${names.reviewer} stopped working before it answered, so a fork of its agent reviews.` });
+      return { fork, reviewer: names.reviewer, task: names.task };
+    }
+    return 'do';
+  }
+
+  /** Act on a live reviewer's decision (ConfirmLayer.live), as its own or
+   * while a fork of it reviewed. */
+  function liveDecision(decision: ParentResponse, reviewer: string, reviewerTaskId: string): 'confirm' | 'do' | 'cancelled' {
     const note = (text: string) => msgs.push({ id: `review-note-${msgs.length}`, role: 'system', to: [], ts: Date.now(), text });
-    if (decision?.action === 'confirm') { note(`${names.reviewer} approved it.`); return 'confirm'; }
-    if (decision?.action === 'cancel') {
-      note(`${names.reviewer} cancelled it${decision.text ? `: ${decision.text}` : '.'}`);
+    if (decision.action === 'confirm') { note(`${reviewer} approved it.`); return 'confirm'; }
+    if (decision.action === 'cancel') {
+      note(`${reviewer} cancelled it${decision.text ? `: ${decision.text}` : '.'}`);
       cancelled = true;
       return 'cancelled';
     }
-    if (decision?.action === 'comment') {
-      msgs.push({ id: `review-${msgs.length}`, role: 'user', author: `task:${reviewerTaskId}`, authorLabel: names.reviewer,
-        ts: Date.now(), text: decision.text || 'Please revise the work.' });
-      reviewedHeads = undefined;
-      return 'do';
-    }
-    // A person approved this step themselves.
-    if (confirmed) { confirmed = false; return 'confirm'; }
-    if (gone) {
-      note(`${names.reviewer} stopped working before it answered, so a fork of its agent reviews.`);
-      return 'fork';
-    }
+    msgs.push({ id: `review-${msgs.length}`, role: 'user', author: `task:${reviewerTaskId}`, authorLabel: reviewer,
+      ts: Date.now(), text: decision.text || 'Please revise the work.' });
+    reviewedHeads = undefined;
     return 'do';
   }
 
@@ -3650,6 +3871,7 @@ async function softwareDevImpl(
       // is the structured decision. "Revise" is its message to the main agent.
       const turn = await participantTurn(reviewer);
       const decision = turn?.confirmDecision;
+      if (turn) reviewerTurnEnded = turn.reply?.text ? { report: turn.reply.text } : {};
       let reply = turn?.reply;
       if (decision?.action === 'revise' && !reply) {
         reply = { id: `${reviewer}-${msgs.length}`, role: 'agent', author: reviewer, ts: Date.now(),
@@ -3666,7 +3888,8 @@ async function softwareDevImpl(
     // a spec-less layer clears the slot and falls back to the confirm profile.
     const { kind: _kind, prompt: _prompt, ...layerSpec } = layer;
     const { confirm: _prev, ...otherAgents } = liveInput.agents ?? {};
-    liveInput.agents = layerSpec.provider ? { ...otherAgents, confirm: { ...layerSpec, provider: layerSpec.provider } } : otherAgents;
+    const confirmSpec = routeAgentSpec(layerSpec);
+    liveInput.agents = confirmSpec ? { ...otherAgents, confirm: confirmSpec } : otherAgents;
     // Each Review appends a fresh review-request to the Confirm transcript — the task
     // prompt + the Do agent's latest response, rendered from the (user-editable)
     // confirm prompt template — so repeated Reviews read as ONE conversation:
@@ -3681,7 +3904,7 @@ async function softwareDevImpl(
       changedFiles: (reviewInfo?.changedFiles ?? []).join('\n'),
       transcript: lastOutputs(msgs),
     });
-    confirmMsgs.push({ id: `c-in-${confirmMsgs.length}`, role: 'user', text: request, ts: Date.now() });
+    confirmMsgs.push({ id: `c-in-${confirmMsgs.length}`, role: 'user', text: reportedTurn ? `${request}\n\n${REPORT_REVIEW_NOTE}` : request, ts: Date.now() });
     const ct = await withResolve<Awaited<ReturnType<typeof agentTurns.runAgentTurn>>>('confirm', () =>
       leasedTurn('confirm', (
         accountConfigHome,
@@ -3755,9 +3978,8 @@ async function softwareDevImpl(
     }
     const { kind: _kind, prompt: _prompt, audience: _audience, ...routeSpec } = route;
     const { responder: _previous, ...otherAgents } = liveInput.agents ?? {};
-    liveInput.agents = routeSpec.provider
-      ? { ...otherAgents, responder: { ...routeSpec, provider: routeSpec.provider } }
-      : otherAgents;
+    const responderSpec = routeAgentSpec(routeSpec);
+    liveInput.agents = responderSpec ? { ...otherAgents, responder: responderSpec } : otherAgents;
     const request = renderRespondPrompt(route.prompt, {
       title: input.title,
       prompt: input.prompt,
@@ -3823,7 +4045,8 @@ async function softwareDevImpl(
     // The role's turn machinery (credential lease, profile, provider) reads the
     // spec from `liveInput.agents[role]`, as for the historical auxiliary roles.
     const { [role]: _previous, ...otherAgents } = liveInput.agents ?? {};
-    liveInput.agents = harness.provider ? { ...otherAgents, [role]: { ...harness, provider: harness.provider } as AgentSpec } : otherAgents;
+    const participantAgent = routeAgentSpec(harness as Partial<AgentSpec>);
+    liveInput.agents = participantAgent ? { ...otherAgents, [role]: participantAgent } : otherAgents;
     const state = participantSessions[key] ?? { seen: 0 };
     let home: string | undefined;
     let deliveredNow = state.seen;
@@ -4296,7 +4519,7 @@ Inspect the complete current diff and specifically compare its delta from the re
     if (!whole || cancelled) return;
     const fresh = await core.buildReview(whole as WorldHandle, base, landedHeads()).catch(() => undefined);
     if (!fresh) return;
-    reviewInfo = { ...reviewInfo, changedFiles: fresh.changedFiles };
+    reviewInfo = withChangedFiles(reviewInfo, fresh);
     await publish();
   }
 
@@ -5213,6 +5436,10 @@ Inspect the complete current diff and specifically compare its delta from the re
         pauseWait = { ...interruptedPause.wait, minutes: left / (input.waitMinuteMs ?? 60_000) };
       interruptedPause = undefined;
     }
+    // An ask without a deadline waits until answered, but a permanent
+    // co-ordinator is woken within its interval whatever it waits for.
+    if (pauseWait && pauseWait.minutes === undefined && permanentCoordinator)
+      pauseWait = { ...pauseWait, minutes: permanentCoordinator.wakeHours * 60 };
     // The agent asked to be resumed later (`pause`): park here and resume it with
     // the outcome. A message, a child's event, or a cancellation ends it early.
     if (pauseWait && patched('agent-wait-v1')) {
@@ -5223,57 +5450,80 @@ Inspect the complete current diff and specifically compare its delta from the re
       const needsInput = pauseWait.needsInput;
       if (!needsInput) await replyUnasked();
       const question = needsInput?.message ?? (turn.output?.trim() || 'The agent paused for your input.');
+      // A question asked only through pause's `message` is said in the
+      // conversation as the main agent's own words, once: there it stays after
+      // the wait, and a form in it shows as answered (ASK_IN_CONVERSATION).
+      let questionSaid = false;
+      const sayQuestion = () => {
+        if (questionSaid || !needsInput?.message || needsInput.message.trim() === turn.output?.trim()) return;
+        questionSaid = true;
+        const caughtUp = !mainUnread();
+        msgs.push({ id: `ask-${msgs.length}`, role: 'agent', text: needsInput.message, ts: Date.now() });
+        if (caughtUp) seen = msgs.length;
+      };
       const routed = !!needsInput && !needsInput.audience?.length;
       const askedParent = routed && await notifyParent('needs_info', question);
-      const route = routed && !askedParent && routedInputResponder ? liveResponder : undefined;
-      if (needsInput && route?.kind === 'agent' && responderRounds < 3) {
-        responderRounds++;
-        status = 'waiting';
-        waitingFor = { kind: 'responder', detail: question };
-        // The Responder reads the conversation, so a question asked only through
-        // pause's `message` is said there as the main agent's own words.
-        if (multiAgent && needsInput.message && needsInput.message.trim() !== turn.output?.trim()) {
-          const caughtUp = !mainUnread();
-          msgs.push({ id: `ask-${msgs.length}`, role: 'agent', text: needsInput.message, ts: Date.now() });
-          if (caughtUp) seen = msgs.length;
+      // An ask is the agent's question (EXPLICIT_ASKS): a Responder edited
+      // while it waits takes it over, as for a question ending a turn.
+      const reroutable = routed && !askedParent && mutableInputResponder && explicitAsks;
+      let note: string | undefined;
+      let responded = false;
+      for (;;) {
+        const routeEpoch = responderEpoch;
+        const route = routed && !askedParent && routedInputResponder ? liveResponder : undefined;
+        if (needsInput && route?.kind === 'agent' && responderRounds < 3) {
+          responderRounds++;
+          status = 'waiting';
+          waitingFor = { kind: 'responder', detail: question };
+          // The Responder reads the conversation, so a question asked only through
+          // pause's `message` is said there as the main agent's own words.
+          if (multiAgent) sayQuestion();
+          await publish();
+          const answer = await responderTurn(route, question);
+          waitingFor = undefined;
+          if (cancelled) return await abort();
+          if (answer) {
+            if (!multiAgent) msgs.push({ id: `responder-${msgs.length}`, role: 'user', text: `Responder: ${answer}`, ts: Date.now() });
+            responded = true;
+            break;
+          }
         }
-        await publish();
-        const answer = await responderTurn(route, question);
-        waitingFor = undefined;
-        if (cancelled) return await abort();
-        if (answer) {
-          if (!multiAgent) msgs.push({ id: `responder-${msgs.length}`, role: 'user', text: `Responder: ${answer}`, ts: Date.now() });
-          continue;
-        }
+        const rerouted = pendingReroute;
+        pendingReroute = undefined;
+        if (needsInput && patched(ASK_IN_CONVERSATION)) sayQuestion();
+        // A paused agent can be stopped too: its pause ends without resuming it.
+        if (multiAgent) turnOwners.push(MAIN_AGENT);
+        const rerouting = () => reroutable && responderEpoch !== routeEpoch;
+        note = await waitForAgent(pauseWait, {
+          world,
+          // A pause that is not an ask goes on after an interruption (PAUSE_GOES_ON).
+          ...(!needsInput && patched(PAUSE_GOES_ON) ? { goesOn: (until: number) => { interruptedPause = { wait: pauseWait!, until }; } } : {}),
+          ...(input.waitMinuteMs ? { minuteMs: input.waitMinuteMs } : {}),
+          ...(askedParent ? { ask: { kind: 'parent' as const, detail: question } }
+            : needsInput ? { ask: {
+              kind: 'human' as const,
+              audience: needsInput.audience?.length ? needsInput.audience
+                : rerouted ? rerouted.audience
+                : asked(route?.kind === 'human' && route.audience?.length ? route.audience : ['@creator']),
+              detail: question,
+              ...(needsInput.urgency ? { urgency: needsInput.urgency } : {}),
+            } } : {}),
+          park: async (next) => { status = 'waiting'; waitingFor = next; await publish(); },
+          // A Needs input hold offers Open PR, like any input hold in Do (and a parent may send it).
+          interrupted: () => cancelled || mainUnread() || raises.length > 0 || settled.length > 0
+            || (!!needsInput && prRequested) || halted() || rerouting(),
+          // Agents called while the main agent is paused run now; its pause goes
+          // on unless what they say is for it.
+          // A pull request landing meanwhile refreshes "Changed files".
+          serveable: () => (multiAgent && agentQueue.length > 0 && !cancelled) || (changedFilesStale && !cancelled),
+          serve: async () => { if (changedFilesStale && !cancelled) await refreshChangedFiles(); else await runCalledAgents(); },
+        }).finally(() => { if (multiAgent) turnOwners.pop(); });
+        // Only the edit ended it: ask again, by the new route.
+        if (rerouting() && !cancelled && !mainUnread() && !raises.length && !settled.length && !prRequested && !halted()
+          && !(multiAgent && stopping?.key === MAIN_AGENT)) continue;
+        break;
       }
-      const rerouted = pendingReroute;
-      pendingReroute = undefined;
-      // A paused agent can be stopped too: its pause ends without resuming it.
-      if (multiAgent) turnOwners.push(MAIN_AGENT);
-      const note = await waitForAgent(pauseWait, {
-        world,
-        // A pause that is not an ask goes on after an interruption (PAUSE_GOES_ON).
-        ...(!needsInput && patched(PAUSE_GOES_ON) ? { goesOn: (until: number) => { interruptedPause = { wait: pauseWait!, until }; } } : {}),
-        ...(input.waitMinuteMs ? { minuteMs: input.waitMinuteMs } : {}),
-        ...(askedParent ? { ask: { kind: 'parent' as const, detail: question } }
-          : needsInput ? { ask: {
-            kind: 'human' as const,
-            audience: needsInput.audience?.length ? needsInput.audience
-              : rerouted ? rerouted.audience
-              : asked(route?.kind === 'human' && route.audience?.length ? route.audience : ['@creator']),
-            detail: question,
-            ...(needsInput.urgency ? { urgency: needsInput.urgency } : {}),
-          } } : {}),
-        park: async (next) => { status = 'waiting'; waitingFor = next; await publish(); },
-        // A Needs input hold offers Open PR, like any input hold in Do (and a parent may send it).
-        interrupted: () => cancelled || mainUnread() || raises.length > 0 || settled.length > 0
-          || (!!needsInput && prRequested) || halted(),
-        // Agents called while the main agent is paused run now; its pause goes
-        // on unless what they say is for it.
-        // A pull request landing meanwhile refreshes "Changed files".
-        serveable: () => (multiAgent && agentQueue.length > 0 && !cancelled) || (changedFilesStale && !cancelled),
-        serve: async () => { if (changedFilesStale && !cancelled) await refreshChangedFiles(); else await runCalledAgents(); },
-      }).finally(() => { if (multiAgent) turnOwners.pop(); });
+      if (responded) continue;
       if (cancelled) return await abort();
       if (multiAgent && stopping?.key === MAIN_AGENT) {
         noteStopped(MAIN_AGENT, stopping);
@@ -5545,11 +5795,15 @@ Inspect the complete current diff and specifically compare its delta from the re
       if (landedSoFar) changedFilesStale = false;
       const auto = await (landedSoFar ? core.buildReview(world as any, base, landedSoFar) : core.buildReview(world as any, base)).catch(() => undefined);
       if (auto) {
+        // The list, its count and a summary that only counts files come from
+        // this one build, so the conversation and the rail never disagree.
+        const rebuilt = withChangedFiles(reviewInfo, auto);
         reviewInfo = {
           // Prefer the agent's terse caption; fall back to the git-derived summary.
           caption: reviewInfo?.caption,
-          summary: reviewInfo?.summary ?? auto.summary,
-          changedFiles: auto.changedFiles,
+          summary: rebuilt.summary,
+          changedFiles: rebuilt.changedFiles,
+          changedFileCount: rebuilt.changedFileCount,
           ...(reviewInfo?.actions ? { actions: reviewInfo.actions } : {}),
           ...(reviewInfo?.links ? { links: reviewInfo.links } : {}),
           ...(reviewInfo?.html ? { html: reviewInfo.html } : {}),
@@ -5623,27 +5877,51 @@ Inspect the complete current diff and specifically compare its delta from the re
         if (shipsBranches && pullRequestsOpened && !turn.raise) prRequested = true;
         // A message in Review the agent answered leaving the proposal as Review
         // showed it: nothing new to propose, so straight back to Review.
+        // A turn that said nothing is resumed once and told so; the next
+        // silence goes to the person as such (SILENT_TURN_RETRY).
+        const silent = !prRequested && turnFinished && !permanentCoordinator && silentTurn(turn) && patched(SILENT_TURN_RETRY);
+        if (!silent) silentTurnRetried = false;
+        else if (!silentTurnRetried && !mainUnread()) {
+          silentTurnRetried = true;
+          msgs.push({ id: `silent-${msgs.length}`, role: 'user', text: SILENT_TURN_NOTE, ts: Date.now() });
+          stage = 'do';
+          status = 'active';
+          continue;
+        }
         if (!prRequested && reviewedHeads && turnFinished && !turn.raise && !permanentCoordinator && world
-          && patched(UNCHANGED_PROPOSAL_RETURNS)) {
+          && !silent && patched(UNCHANGED_PROPOSAL_RETURNS)) {
           const shown = reviewedHeads;
           const heads = await core.cleanCheckoutHeads(world as WorldHandle).catch(() => undefined);
           if (heads && sameHeads(heads, shown)) prRequested = true;
         }
+        // A turn that asked nothing explicitly is its report: Review, with
+        // whatever changes it has (EXPLICIT_ASKS). A message it has not read
+        // yet goes to it first, as before.
+        reportedTurn = undefined;
+        if (!prRequested && turnFinished && !turn.raise && !permanentCoordinator && !mainUnread() && refusedReports < 2 && explicitAsks
+          && !asksWithForm(turn.output) && !(await core.openRequests(taskId))) {
+          prRequested = true;
+          reportedTurn = { output: turn.output?.trim() ?? '' };
+        }
         if (!prRequested) {
+          refusedReports = 0;
           status = 'waiting';
-          const question = turn.raise?.detail?.trim() || turn.output?.trim()
-            || 'The agent finished its turn. Send a follow-up, or open the PR if the work is truly complete.';
+          const question = turn.raise?.detail?.trim() || turn.output?.trim() || (silent ? SILENT_TURN_DETAIL
+            : 'The agent finished its turn. Send a follow-up, or open the PR if the work is truly complete.');
           if (managedByParent) {
             waitingFor = { kind: 'parent', detail: 'Waiting for the managing agent to open the PR' };
             // The parent answers from this text alone, so it carries the child's
             // own last words (its question, or what it says it finished).
             await notifyParent(turn.raise?.type ?? 'needs_confirmation', turn.raise?.detail
               ?? `Its Do turn ended without opening a PR. Confirm to open the PR if the work is truly complete; otherwise comment.${turn.output?.trim()
-                ? `\n\nIts last message${alsoSentTo()}:\n${clip(turn.output.trim(), PARENT_RAISE_OUTPUT_CHARS)}` : ''}`);
+                ? `\n\nIts last message${alsoSentTo()}:\n${clip(turn.output.trim(), PARENT_RAISE_OUTPUT_CHARS)}` : silent ? `\n\n${SILENT_TURN_DETAIL}` : ''}`);
             await publish();
             await waitServing(() => prRequested || cancelled || mainUnread());
           } else {
             let answered = false;
+            // Retry, offered beside the plain "did not reply", resumes the agent.
+            silentHold = silent;
+            if (silentHold) retryRequested = false;
             // An accepted Responder edit invalidates the route currently parked
             // on this question. Replay only this routing decision—not the Do turn—
             // so switching human ↔ agent (or changing audience) takes effect now.
@@ -5691,11 +5969,19 @@ Inspect the complete current diff and specifically compare its delta from the re
               }
               await publish();
               await waitOrCheckIn(() => prRequested || cancelled || mainUnread()
-                || (mutableInputResponder && responderEpoch !== routeEpoch));
+                || (silentHold && retryRequested) || (mutableInputResponder && responderEpoch !== routeEpoch));
               waitingFor = undefined;
-              if (mutableInputResponder && responderEpoch !== routeEpoch) continue;
+              if (mutableInputResponder && responderEpoch !== routeEpoch && !(silentHold && retryRequested)) continue;
               break;
             }
+            const retried = silentHold && retryRequested && !prRequested && !cancelled && !mainUnread();
+            if (silentHold) {
+              silentHold = false;
+              retryRequested = false;
+            }
+            // Retry is the second ask; anything said in the conversation earns a fresh one.
+            if (retried) msgs.push({ id: `silent-${msgs.length}`, role: 'user', text: SILENT_TURN_NOTE, ts: Date.now() });
+            else silentTurnRetried = false;
             if (answered) {
               stage = 'do';
               status = 'active';
@@ -5795,12 +6081,16 @@ Inspect the complete current diff and specifically compare its delta from the re
         // the result, and a refused proposal goes back to the same conversation
         // instead of invoking a second "Merge" personality.
         const readiness = await checkProposal();
+        if (readiness.ready) refusedReports = 0;
+        else if (reportedTurn) refusedReports++;
         if (!readiness.ready) {
           const detail = readiness.conflict ?? readiness.dirty ?? readiness.note ?? 'the proposal is not ready';
           msgs.push({
             id: `pr-refused-${msgs.length}`,
             role: 'user',
-            text: `Open PR was refused: ${readiness.note ?? 'proposal validation failed'}.\n${detail}\nResolve this in the task branch, verify it, then call open_pr again.`,
+            text: reportedTurn
+              ? `Your turn ended without a question, so it went to Review, but the proposal is not ready: ${readiness.note ?? 'proposal validation failed'}.\n${detail}\nCommit what should land and remove or ignore what should not, then end your turn again (or call open_pr).`
+              : `Open PR was refused: ${readiness.note ?? 'proposal validation failed'}.\n${detail}\nResolve this in the task branch, verify it, then call open_pr again.`,
             ts: Date.now(),
           });
           prRequested = false;
@@ -6658,20 +6948,37 @@ Inspect the complete current diff and specifically compare its delta from the re
             confirmed = false;
             status = 'waiting';
             const waitSeen = msgs.length;
+            // CI failures that used up the repairs: a CI hold. Retry CI reruns
+            // the failed jobs on this same head, uncharged; Send to the agent
+            // is one more repair (#1140).
+            const ciExhausted = decision.repair?.kind === 'ci' && fairLanding && patched('software-dev-ci-hold-v1');
             waitingFor = {
               kind: 'human',
+              ...(ciExhausted ? { reason: 'ci' as const, summary: 'CI still fails after repairs' } : {}),
               audience: [...new Set([
                 ...(decision.eligibleUserIds ?? []).map((userId) => `user:${userId}`),
                 ...(decision.actorUserId ? [`user:${decision.actorUserId}`] : []),
                 '@creator',
               ])],
-              detail: landingRepairExhaustionDetail(attempts, decision.repair!, decision.detail, frontHeldLanding),
+              detail: ciExhausted
+                ? `${decision.brief ?? 'CI failed on this pull request.'}\n\nThe agent has repaired CI failures here ${attempts} times. Retry CI runs the failed jobs again; Send to the agent asks it for one more repair.`
+                : landingRepairExhaustionDetail(attempts, decision.repair!, decision.brief ?? decision.detail, frontHeldLanding),
             };
+            ciRepairRequested = false;
             await publish();
-            await condition(() => confirmed || cancelled || msgs.length > waitSeen);
+            await condition(() => confirmed || cancelled || msgs.length > waitSeen || ciRepairRequested);
             waitingFor = undefined;
             if (cancelled) return await abort();
-            if (confirmed) {
+            if (ciExhausted && confirmed && !ciRepairRequested && msgs.length === waitSeen) {
+              // Retry CI: back to landing with the same head.
+              confirmed = false;
+              repairValidationPending = false;
+              landing = { ...landing, validation: 'pending', provider: 'admitting', detail: 'Retrying CI on the same head.' };
+              githubErrorPolls = 0;
+              continue;
+            }
+            ciRepairRequested = false;
+            if (confirmed && !ciExhausted) {
               msgs.push({
                 id: `landing-retry-${msgs.length}`,
                 role: 'user',
@@ -6769,6 +7076,8 @@ Inspect the complete current diff and specifically compare its delta from the re
           : '';
         waitingFor = {
           kind: 'human', audience,
+          // A CI failure landing could not settle: Retry CI, Send to the agent, Cancel.
+          ...(decision.ci ? { reason: 'ci' as const } : {}),
           ...(decision.waitReason ? { summary: decision.waitReason } : {}),
           detail: `${decision.detail ?? (decision.status === 'needs-authorizer'
             ? 'A connected human with GitHub merge access must confirm this merge.'
@@ -6785,10 +7094,18 @@ Inspect the complete current diff and specifically compare its delta from the re
             detail: waitingFor.detail,
           };
         }
+        ciRepairRequested = false;
         await publish();
-        await condition(() => confirmed || cancelled || msgs.length > waitSeen);
+        await condition(() => confirmed || cancelled || msgs.length > waitSeen || ciRepairRequested);
         waitingFor = undefined;
         if (cancelled) return await abort();
+        if (ciRepairRequested && decision.ci) msgs.push({
+          id: `ci-repair-${msgs.length}`,
+          role: 'user',
+          text: `${decision.ci.repair}\nA person sent you this CI failure from the landing hold. Inspect it: if this change causes it, repair it against the newest target, run the relevant tests, then call open_pr again. If it does not, say what does and call open_pr without changes.`,
+          ts: Date.now(),
+        });
+        ciRepairRequested = false;
         if (msgs.length > waitSeen) {
           confirmed = false;
           prRequested = false;
@@ -6816,7 +7133,12 @@ Inspect the complete current diff and specifically compare its delta from the re
           detail: decision.detail,
         };
       status = 'waiting';
-      waitingFor = { kind: 'github', detail: decision.detail ?? 'Waiting for GitHub checks or merge queue.' };
+      waitingFor = {
+        kind: 'github', detail: decision.detail ?? 'Waiting for GitHub checks or merge queue.',
+        // A failure the target shares: who is fixing it.
+        ...(decision.waitReason ? { summary: decision.waitReason } : {}),
+        ...(decision.repairTask ? { repairTask: decision.repairTask } : {}),
+      };
       await publish();
       await waitForGithubChange(classifiedGithubStates ? (input.githubPollMs ?? 30_000) : 30_000, decision);
       waitingFor = undefined;
@@ -6977,7 +7299,7 @@ Inspect the complete current diff and specifically compare its delta from the re
   status = 'done';
   // What it proposed has landed: "Changed files" no longer lists it.
   changedFilesStale = false;
-  if (reviewInfo?.changedFiles?.length && patched(CHANGED_FILES_AFTER_LANDING)) reviewInfo = { ...reviewInfo, changedFiles: [] };
+  if (reviewInfo?.changedFiles?.length && patched(CHANGED_FILES_AFTER_LANDING)) reviewInfo = { ...reviewInfo, changedFiles: [], ...(reviewInfo.changedFileCount !== undefined ? { changedFileCount: 0 } : {}) };
   // The landing adds to the work summary; it never replaces it.
   const landed = landedNote(world, target, sha);
   if (landed) reviewInfo = { ...reviewInfo, summary: reviewInfo?.summary ? `${reviewInfo.summary}\n\n${landed}` : landed };

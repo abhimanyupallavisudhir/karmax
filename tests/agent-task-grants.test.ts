@@ -46,10 +46,10 @@ async function fixture() {
   /** The Do agent of a developer's task: only its own token, no human subject. */
   const parent = await store.createTask({ projectId: project.id, title: 'Parent', workflow: 'software-dev',
     workflowVersion: '1.4.0', createdBy: { kind: 'user', userId: 'dev' }, params: { prompt: 'work' } });
-  const agentOf = async (taskId: string, extra: string[] = []) => {
+  const agentOf = async (taskId: string, extra: string[] = [], projectIds?: string[]) => {
     const held = [...await authorization.capabilities('user:dev', project.id, organization.id), ...extra];
     return (await tokens.mint({ taskId, profileId: 'do', role: 'do', principal: `task-agent:${taskId}:do`,
-      projectId: project.id, organizationId: organization.id, ceiling: held, grantorCaps: held })).token;
+      ...(projectIds ? { projectIds } : { projectId: project.id }), organizationId: organization.id, ceiling: held, grantorCaps: held })).token;
   };
   const agent = (extra: string[] = []) => agentOf(parent.id, extra);
   const developer: AuthorizationSelection = { level: 'developer', scope: 'projects', projectIds: [project.id] };
@@ -157,6 +157,47 @@ describe('an agent creating a task', () => {
     // Without the option the API still refuses, so the console can show its warning first.
     await expect(f.api.createTask(await f.agent(), { projectId: f.project.id, workflow: 'just-do', prompt: 'deploy',
       authorization: f.maintainer })).rejects.toBeInstanceOf(AuthorizationGrantError);
+  });
+
+  it('says in words what it asks and which agent asked, wherever the request is read (#1089)', async () => {
+    const f = await fixture();
+    await f.store.numberTask(f.parent.id);
+    const parent = (await f.store.getTask(f.parent.id))!;
+    const held = await f.api.createTask(await f.agent(), { projectId: f.project.id, workflow: 'just-do', prompt: 'deploy',
+      authorization: f.maintainer, credentialGrants: [f.cap], holdForAuthorization: true });
+    const list = async () => (await f.api.listAuthorizationRequests(await f.human('owner'), { organizationId: f.organization.id, taskId: held.id }))[0]!;
+    const words = `Let #${parent.num}'s agent start #${held.num} as Maintainer in Site with a vault credential?`;
+    const request = await list();
+    expect(request).toMatchObject({ askedBy: `task-agent:${f.parent.id}:do`,
+      ask: { question: words, asker: { taskId: f.parent.id, label: `#${parent.num}` } } });
+    // Whoever may read the request may not see the vault: its item is not named.
+    expect(JSON.stringify(request.ask)).not.toContain('Stripe dashboard');
+    // Notifications name the task already; the inbox row says the rest.
+    const inbox = await f.store.listInbox('owner', f.organization.id);
+    expect((await f.store.inboxAsks(inbox)).get(inbox.find((item) => item.taskId === held.id)!.id))
+      .toBe(words.replace(`#${held.num}`, 'it'));
+    // A request from before askedBy names only the authority (#1089's: its owner).
+    const key = `authorization:requests:${f.organization.id}`;
+    const stored = JSON.parse((await f.store.kvGet(key))!).map(({ askedBy: _, ...old }: any) => ({ ...old, requestedBy: 'user:owner' }));
+    await f.store.kvSet(key, JSON.stringify(stored));
+    expect((await list()).ask!.question).toBe(words);
+  });
+
+  it('names an asking agent of another project with its project, only to who may read it', async () => {
+    const f = await fixture();
+    const ceoProject = await f.store.createProject('Ops', {}, f.organization.id);
+    const ceo = await f.store.createTask({ projectId: ceoProject.id, title: 'Run it', workflow: 'software-dev',
+      workflowVersion: '1.4.0', createdBy: { kind: 'user', userId: 'owner' }, params: { prompt: 'work' } });
+    await f.store.numberTask(ceo.id);
+    const num = (await f.store.getTask(ceo.id))!.num;
+    // It works in both projects, as a CEO's agent does.
+    const held = await f.api.createTask(await f.agentOf(ceo.id, [], [ceoProject.id, f.project.id]), { projectId: f.project.id,
+      workflow: 'just-do', prompt: 'deploy', authorization: f.maintainer, holdForAuthorization: true });
+    const ask = async (userId: string) => (await f.api.listAuthorizationRequests(await f.human(userId),
+      { organizationId: f.organization.id, taskId: held.id }))[0]!.ask!;
+    expect((await ask('owner')).question).toBe(`Let Ops #${num}'s agent start #${held.num} as Maintainer in Site?`);
+    expect(await ask('dev')).toMatchObject({ question: `Let another task's agent start #${held.num} as Maintainer in Site?` });
+    expect((await ask('dev')).asker).toBeUndefined();
   });
 
   it('routes the ask to the audience it names', async () => {
@@ -280,7 +321,9 @@ describe('the agent tools', () => {
 
     const plain = await client.callTool({ name: 'create_task', arguments: { projectId: f.project.id, title: 'Small', prompt: 'small',
       workflow: 'just-do', authorization: f.developer } });
-    expect((await f.store.getTask(text(plain)))!.params._authorization).toMatchObject({ level: 'developer', profileAttenuated: false });
+    // The number is how its agent links it.
+    expect(JSON.parse(text(plain))).toEqual({ id: expect.stringMatching(/^task_/), num: expect.any(Number) });
+    expect((await f.store.getTask(JSON.parse(text(plain)).id))!.params._authorization).toMatchObject({ level: 'developer', profileAttenuated: false });
 
     const held: any = JSON.parse(text(await client.callTool({ name: 'create_task', arguments: { projectId: f.project.id,
       title: 'Deploy', prompt: 'deploy', workflow: 'just-do', authorization: f.maintainer, credentialGrants: [f.cap],

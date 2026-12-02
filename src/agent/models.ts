@@ -5,18 +5,24 @@ import path from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { client, methods, ndJsonStream, PROTOCOL_VERSION, type SessionConfigOption } from '@agentclientprotocol/sdk';
 import { CodexAppServerClient } from './codex-app-server-client.js';
-import { localProviderCli } from './provider-cli.js';
+import { ensureAntigravityCli, localProviderCli } from './provider-cli.js';
 import { capturedToken, claudeAccessToken, scrubbedEnv } from '../autonomy/config-homes.js';
 import { withTimeout } from '../util/timeout.js';
 import type { Provider } from '../domain/types.js';
-import type { AcpProvider } from './provider-registry.js';
-import { selectAcpAuthMethod } from './acp.js';
+import { acpHomeArgs, type AcpProvider } from './provider-registry.js';
+import { acpAuthentication } from './acp.js';
 import { BRAND } from '../domain/brand.js';
+import { EFFORTS, KIMI_CODE_EFFORT, openCodeEffortLevels } from './effort.js';
+import { CODEX_FALLBACK_MODELS, listCodexModels } from './codex-models.js';
+
+export { CODEX_FALLBACK_DEFAULT_MODEL, CODEX_FALLBACK_MODELS, listCodexModels, resolveCodexModel } from './codex-models.js';
 
 export interface AvailableModel {
   id: string;
   displayName?: string;
   description?: string;
+  /** The effort levels the model takes; `[]`: it has no effort setting;
+   * absent: not known. */
   effort?: string[];
   isDefault?: boolean;
 }
@@ -46,21 +52,7 @@ export function claudeModelCatalog(discovered: AvailableModel[]): AvailableModel
 
 /** Preserve the account's native picker, with current models available offline. */
 export function codexModelCatalog(discovered: AvailableModel[]): AvailableModel[] {
-  return discovered.length ? discovered : [
-    { id: 'gpt-6.2-sol', isDefault: true },
-    { id: 'gpt-6.2-astra' },
-    { id: 'gpt-6.1-sol' },
-    { id: 'gpt-6.1-terra' },
-    { id: 'gpt-6-astra' },
-    { id: 'gpt-6-sol' },
-    { id: 'gpt-6-luna' },
-    { id: 'gpt-5.6-sol' },
-    { id: 'gpt-5.6-terra' },
-    { id: 'gpt-5.6-luna' },
-    { id: 'gpt-5.5' },
-    { id: 'gpt-5.4' },
-    { id: 'gpt-5.4-mini' },
-  ];
+  return discovered.length ? discovered : CODEX_FALLBACK_MODELS.map((model) => ({ ...model }));
 }
 
 /** A credential-safe reason for provider-discovery logs. Provider exceptions can
@@ -214,41 +206,22 @@ export async function codexModels(configHome?: string, timeoutMs = 10_000): Prom
     }), timeoutMs);
     client.notify('initialized');
 
-    const out: AvailableModel[] = [];
-    let cursor: string | null = null;
-    do {
-      const page: { data?: any[]; nextCursor?: string | null } = await withTimeout(client.request('model/list', {
-        cursor,
-        limit: 100,
-        includeHidden: false,
-      }), timeoutMs);
-      for (const m of page?.data ?? []) {
-        out.push({
-          id: String(m.model ?? m.id),
-          displayName: m.displayName,
-          description: m.description,
-          ...(Array.isArray(m.supportedReasoningEfforts)
-            ? { effort: m.supportedReasoningEfforts.map((e: any) => String(e.reasoningEffort)) }
-            : {}),
-          ...(m.isDefault ? { isDefault: true } : {}),
-        });
-      }
-      cursor = page?.nextCursor ?? null;
-    } while (cursor);
-    return out;
+    return await listCodexModels(client, { timeoutMs });
   } finally {
     client.close();
     if (!child.killed) child.kill();
   }
 }
 
-/** OpenCode's documented, model-agnostic catalog (`opencode models`). */
+/** OpenCode's documented, model-agnostic catalog (`opencode models --verbose`),
+ * each model with the effort levels ("variants") this OpenCode offers for it:
+ * for a subscription they come from the vendor (Copilot's /models). */
 export async function opencodeModels(configHome?: string, timeoutMs = 10_000): Promise<AvailableModel[]> {
-  const cmd = process.env.KARMAX_OPENCODE_CMD ?? 'opencode';
+  const cmd = process.env.KARMAX_OPENCODE_CMD ?? localProviderCli('opencode');
   const env = configHome
     ? scrubbedEnv({ provider: 'opencode', configHome })
     : { ...(process.env as Record<string, string>) };
-  const child = spawn(cmd, ['models'], { env, stdio: ['ignore', 'pipe', 'ignore'] });
+  const child = spawn(cmd, ['models', '--verbose'], { env, stdio: ['ignore', 'pipe', 'ignore'] });
   let output = '';
   child.stdout?.on('data', (chunk) => { output += chunk; });
   await withTimeout(new Promise<void>((resolve, reject) => {
@@ -258,8 +231,31 @@ export async function opencodeModels(configHome?: string, timeoutMs = 10_000): P
     if (!child.killed) child.kill();
     throw error;
   });
-  return [...new Set(output.split(/\r?\n/).map((line) => line.trim()).filter((line) => /^[^\s/]+\/[^\s]+$/.test(line)))]
-    .map((id) => ({ id }));
+  return parseOpenCodeModels(output);
+}
+
+/** `opencode models --verbose` prints each model's id on a line of its own,
+ * then the model as indented JSON closed by a `}` at the start of a line. */
+export function parseOpenCodeModels(output: string): AvailableModel[] {
+  const lines = output.split(/\r?\n/);
+  const models = new Map<string, AvailableModel>();
+  for (let i = 0; i < lines.length; i++) {
+    const id = lines[i]!.trim();
+    if (!/^[^\s/{}"]+\/[^\s]+$/.test(id)) continue;
+    let effort: string[] | undefined;
+    if (lines[i + 1] === '{') {
+      const end = lines.indexOf('}', i + 1);
+      if (end > i) {
+        try {
+          const variants = JSON.parse(lines.slice(i + 1, end + 1).join('\n'))?.variants;
+          if (variants && typeof variants === 'object') effort = EFFORTS.filter((level) => Object.hasOwn(variants, level));
+        } catch { /* not this OpenCode's JSON: the id alone */ }
+        i = end;
+      }
+    }
+    if (!models.has(id)) models.set(id, { id, ...(effort ? { effort } : {}) });
+  }
+  return [...models.values()];
 }
 
 /** OpenCode's own catalog source: every provider and model `opencode models`
@@ -271,10 +267,8 @@ const MODELS_DEV_TTL_MS = 6 * 60 * 60_000;
 let modelsDev: { at: number; catalog: Record<string, any>; fetcher: typeof fetch } | undefined;
 
 /** Karmax defines Kimi Code as its own OpenCode provider (acp.ts openCodeConfig). */
-const KIMI_CODE_MODELS: AvailableModel[] = [
-  { id: 'kimi/kimi-for-coding' },
-  { id: 'kimi/k3', effort: ['low', 'high', 'max'] },
-];
+export const KIMI_CODE_MODELS: AvailableModel[] = (['kimi-for-coding', 'k3'] as const)
+  .map((id) => ({ id: `kimi/${id}`, effort: [...KIMI_CODE_EFFORT[id]!] }));
 
 /**
  * The OpenCode models an organization's API keys can run, by vendor (task
@@ -324,14 +318,38 @@ export async function openCodeKeyModels(vendors: readonly string[], options: {
         kept.set(creator, count + 1);
         return true;
       })
-      .map((model) => ({ id: `${vendor}/${model.id}`, ...(typeof model.name === 'string' ? { displayName: model.name } : {}) })));
+      .map((model) => {
+        const effort = openCodeEffortLevels(model, vendor);
+        return { id: `${vendor}/${model.id}`, ...(typeof model.name === 'string' ? { displayName: model.name } : {}), ...(effort ? { effort } : {}) };
+      }));
   }
   return out;
 }
 
-/** Ask an ACP harness for its negotiated model picker, scoped to one login home. */
+/** What an organization's OpenCode logins can run. A subscription signed in
+ * through OpenCode (GitHub Copilot, SuperGrok) lists its vendor's models as
+ * `opencode models` reports them for that login (Copilot: the models the
+ * person's plan enables), else that vendor's catalog; a login without a known
+ * vendor (an old one) lists everything it reports. */
+export async function openCodeLoginModels(credentials: ReadonlyArray<{ provider: string; kind: string; configHome?: string; modelProvider?: string }>,
+  options: { fetch?: typeof fetch } = {}): Promise<AvailableModel[]> {
+  return mergeModels(await Promise.all(credentials
+    .filter((credential) => credential.provider === 'opencode' && credential.kind !== 'key')
+    .map(async (login) => {
+      const listed = await opencodeModels(login.configHome).catch(() => []);
+      const vendor = login.modelProvider;
+      if (!vendor) return listed;
+      const own = listed.filter((model) => model.id.startsWith(`${vendor}/`));
+      return own.length ? own : await openCodeKeyModels([vendor], options).catch(() => []);
+    })));
+}
+
+/** Ask an ACP harness for its negotiated model picker, scoped to one login
+ * home (or, without one, the API key in this process's environment). The
+ * session it opens for that is deleted where the harness can (Kimi Code), or
+ * closed (Antigravity), and lives in a scratch directory either way. */
 export async function acpModels(
-  provider: Extract<AcpProvider, 'kimi' | 'grok'>,
+  provider: Extract<AcpProvider, 'kimi' | 'grok' | 'antigravity'>,
   configHome?: string,
   timeoutMs = 10_000,
 ): Promise<AvailableModel[]> {
@@ -339,10 +357,14 @@ export async function acpModels(
     ? scrubbedEnv({ provider, configHome })
     : { ...(process.env as Record<string, string>) };
   const command = provider === 'kimi'
-    ? process.env.KARMAX_KIMI_CMD ?? 'kimi'
-    : process.env.KARMAX_GROK_CMD ?? 'grok';
-  const args = provider === 'kimi' ? ['acp'] : ['--no-auto-update', 'agent', 'stdio'];
-  const child = spawn(command, args, { env, stdio: ['pipe', 'pipe', 'ignore'] });
+    ? process.env.KARMAX_KIMI_CMD ?? localProviderCli('kimi')
+    : provider === 'antigravity'
+      ? await ensureAntigravityCli()
+      : process.env.KARMAX_GROK_CMD ?? 'grok';
+  const args = provider === 'grok' ? ['--no-auto-update', 'agent', 'stdio']
+    : ['acp', ...(configHome ? acpHomeArgs(provider, configHome) : [])];
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'kx-acp-models-'));
+  const child = spawn(command, args, { env, cwd: scratch, stdio: ['pipe', 'pipe', 'ignore'] });
   const app = client({ name: `${BRAND}-model-picker` })
     .onRequest(methods.client.session.requestPermission, () => ({ outcome: { outcome: 'cancelled' as const } }))
     .onRequest(methods.client.fs.readTextFile, () => ({ content: '' }))
@@ -360,12 +382,14 @@ export async function acpModels(
         clientInfo: { name: `${BRAND}-model-picker`, version: '1.0.0' },
       });
       if (init.protocolVersion !== PROTOCOL_VERSION) return [];
-      if (init.authMethods?.length) {
-        const auth = selectAcpAuthMethod(init.authMethods, env, !!configHome);
-        if (!auth) return [];
-        await agent.request(methods.agent.authenticate, { methodId: auth.id });
-      }
-      const created = await agent.request(methods.agent.session.new, { cwd: process.cwd(), mcpServers: [] });
+      const auth = acpAuthentication(provider, init.authMethods, env, !!configHome);
+      if (auth === null) return [];
+      if (auth) await agent.request(methods.agent.authenticate, { methodId: auth.id });
+      const created = await agent.request(methods.agent.session.new, { cwd: scratch, mcpServers: [] });
+      const sessions = (init.agentCapabilities?.sessionCapabilities ?? {}) as Record<string, unknown>;
+      const done = sessions.delete ? agent.request(methods.agent.session.delete, { sessionId: created.sessionId })
+        : sessions.close ? agent.request(methods.agent.session.close, { sessionId: created.sessionId }) : undefined;
+      await Promise.resolve(done).catch(() => undefined);
       const options = created.configOptions ?? [];
       const modelOption = options.find((o) => o.category === 'model' || o.id === 'model');
       const effortOption = options.find((o) => o.category === 'thought_level' || o.id === 'thought_level');
@@ -375,7 +399,9 @@ export async function acpModels(
       };
       const effort = values(effortOption).map((entry) => entry.value);
       return values(modelOption).map((entry) => ({
-        id: entry.value,
+        // Kimi Code names its models `<provider>/<model>`; the harness's own
+        // model field takes the bare id (configureSession matches either).
+        id: provider === 'kimi' ? entry.value.slice(entry.value.lastIndexOf('/') + 1) : entry.value,
         displayName: entry.name,
         ...(entry.description ? { description: entry.description } : {}),
         ...(effort.length ? { effort } : {}),
@@ -385,8 +411,22 @@ export async function acpModels(
   } finally {
     try { child.stdin?.end(); } catch { /* closed */ }
     if (!child.killed) child.kill();
+    fs.rmSync(scratch, { recursive: true, force: true });
   }
 }
+
+/** Antigravity's models, for an organization with no Antigravity login to ask
+ * (agy 1.5.20's model ids; each takes its thinking level as the effort). */
+export const ANTIGRAVITY_MODELS: AvailableModel[] = [
+  { id: 'gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen', effort: ['low', 'medium', 'high', 'xhigh'] },
+  { id: 'gemini-4-carbon', displayName: 'Gemini 4 Carbon', effort: ['low', 'medium', 'high'] },
+  { id: 'gemini-4-neon', displayName: 'Gemini 4 Neon', effort: ['low', 'medium', 'high', 'xhigh'] },
+  { id: 'gemini-3.8-flash', displayName: 'Gemini 3.8 Flash', effort: ['low', 'medium', 'high'] },
+];
+/** The Kimi Code harness's models, before a Kimi Code login lists its own. */
+export const KIMI_HARNESS_MODELS: AvailableModel[] = [
+  { id: 'kimi-for-coding', displayName: 'Kimi for coding' },
+];
 
 export function mergeModels(groups: AvailableModel[][]): AvailableModel[] {
   const byId = new Map<string, AvailableModel>();

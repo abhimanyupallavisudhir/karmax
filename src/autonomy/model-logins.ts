@@ -46,7 +46,11 @@ const CREDENTIAL_FILES: Record<string, string[]> = {
   codex: ['auth.json'],
   opencode: ['data/opencode/auth.json'],
   grok: ['auth.json'],
-  kimi: ['credentials/'],
+  // Kimi Code: the plan's OAuth token, and the provider config and device
+  // identity its sign-in provisions (a sandbox needs all three).
+  kimi: ['credentials/', 'config.toml', 'device_id'],
+  // Antigravity with file token storage (provider-registry.ts `acpHomeEnv`).
+  antigravity: ['gemini/antigravity-cli/antigravity-oauth-token', 'config/antigravity/credential-user-scope'],
 };
 const COMMON_FILES = ['karmax-oauth.json', 'karmax-login.json'];
 export const MODEL_LOGIN_PROVIDERS = Object.keys(CREDENTIAL_FILES);

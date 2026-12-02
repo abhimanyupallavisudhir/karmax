@@ -13,6 +13,7 @@ function platformToolHandlers(world: World, ctx: PlatformToolContext) {
 }
 import { SUB_TASK_ACTIONS, type SubTaskAction } from '../domain/types.js';
 import { readFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 
 /**
  * Deterministic mock agent for hermetic tests. It executes simple directives
@@ -37,7 +38,8 @@ import { readFileSync } from 'node:fs';
  *   @namedjob <name> :: <command>   the same, with a name
  *   @pause <minutes> [:: last]      the pause tool: a timed pause, or (`last`) also wait
  *                                   for the job this turn started last; `:: input [<urgency>]
- *                                   [-- <question>]` sets needs_input (combinable with `last`)
+ *                                   [-- <question>]` sets needs_input (combinable with `last`);
+ *                                   `@pause :: input …` (no minutes) asks until answered
  *   @subagents <n>                  report in-harness sub-agents (Task tool) still running:
  *                                   N this turn, then N-1, … draining by one each turn until
  *                                   0 — models sub-agents that settle over several turns
@@ -51,6 +53,9 @@ import { readFileSync } from 'node:fs';
  *   @fail <message>                 throw (exercises Resolve)
  *   @failonce <message>             throw only the FIRST time per world (exercises the
  *                                   transient-infra retry path — no Resolve)
+ *   @sigtermonce                    the FIRST time per world, SIGTERM a stand-in harness
+ *                                   process from outside mid-turn, failing as Claude Code
+ *                                   does ("process exited with code 143"; #1079)
  *   @failworld <message>            throw on this and every later turn in this world, the
  *                                   retries' resume prompts included (a fault that persists)
  *   @capacityfull <n> <message>     fail this and the next n-1 turns in this world as a
@@ -66,6 +71,7 @@ import { readFileSync } from 'node:fs';
  *   @sleep <ms>                     await, but abort promptly if cancelled (tests mid-turn cancel)
  *   @heard                          report the conversation this turn was handed, one
  *                                   `role: first line` entry per message (shared conversations)
+ *   @heardlast                      report the newest message this turn was handed, in full
  *   @instructed <text>              report whether this turn's system prompt contains <text>
  *   @say <markdown>                 the turn's reply (\n decoded); replaces the directive log
  *   @summary <text>                 the completion summary Review shows (default: none)
@@ -75,7 +81,9 @@ import { readFileSync } from 'node:fs';
  * Scripted demos: KARMAX_MOCK_SCRIPT names a JSON file of `{ "match": <regex>,
  * "directives": <text>, "role"?: <role> }`; the directives of every entry whose
  * regex matches the message a turn acts on run before that message's own, so a
- * recorded demo can type natural prompts (design/launch-video).
+ * recorded demo can type natural prompts (design/launch-video). `{{1}}`…`{{9}}`
+ * in directives are the match's groups, so a script can act on what a message
+ * names (a request id in an ask to decide it); a bare `$1` stays text (prices).
  *
  * A Responder, Reviewer or called-in agent in a shared conversation (software-dev
  * ≥1.27) reads other agents' messages, not directive-bearing prompts, so it also
@@ -95,6 +103,18 @@ const stickySubagents = new Map<string, number>();
 // `@shells N` ledger: same draining model, for backgrounded shells (run_in_background
 // Bash) the turn returned while still running — held in Do, but with a smaller budget.
 const stickyShells = new Map<string, number>();
+
+/** A stand-in harness that exits 143 on SIGTERM, as Claude Code does, sent
+ * SIGTERM by another process once it runs (#1079: another agent's launcher);
+ * the turn then fails with the Agent SDK's words for that exit. */
+async function stoppedFromOutside(): Promise<Error> {
+  const harness = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => process.exit(143)); console.log('working'); setInterval(() => {}, 1000)"],
+    { stdio: ['ignore', 'pipe', 'ignore'] });
+  await new Promise<void>((resolve) => harness.stdout!.once('data', () => resolve()));
+  const exited = new Promise<number | null>((resolve) => harness.once('exit', (code) => resolve(code)));
+  process.kill(harness.pid!, 'SIGTERM');
+  return new Error(`Claude Code process exited with code ${await exited}`);
+}
 
 export class MockAdapter implements AgentAdapter {
   readonly provider = 'mock' as const;
@@ -145,7 +165,7 @@ export class MockAdapter implements AgentAdapter {
         if (!news.length) break;
         for (const m of news) {
           if (m.role !== 'system' && m.role !== 'agent') {
-            await processText(m.text);
+            await processText(scriptedDirectives(m.text, input.role, input.systemPrompt) + m.text);
             injected++;
           }
           deliveredIndex++;
@@ -287,7 +307,7 @@ export class MockAdapter implements AgentAdapter {
           const urgency = words.find((word) => ['low', 'normal', 'high', 'critical'].includes(word));
           const asks = words.includes('input')
             ? { needs_input: true, ...(urgency ? { urgency } : {}), ...(question?.trim() ? { message: question.trim() } : {}) } : {};
-          outputs.push(await platformToolHandlers(input.world, ctx).pause!({ minutes: Number(minutes.trim()), ...(jobs ? { jobs } : {}), ...asks }));
+          outputs.push(await platformToolHandlers(input.world, ctx).pause!({ ...(minutes.trim() ? { minutes: Number(minutes.trim()) } : {}), ...(jobs ? { jobs } : {}), ...asks }));
           complete = false;
           break;
         }
@@ -366,15 +386,24 @@ export class MockAdapter implements AgentAdapter {
         case 'fail':
           throw providerErrorFromMessage('mock', rest || 'mock failure');
         case 'overflow': {
-          // @overflow [always] [images] — the resumed session (or, with always,
-          // every session) is refused as too large: tokens, or images in bytes.
-          const images = /\bimages\b/.test(rest);
-          if (input.session || /\balways\b/.test(rest)) throw providerErrorFromMessage('mock', images
+          // @overflow [always] [images|refused] — the resumed session (or, with
+          // always, every session) is refused: too large in tokens, or in image
+          // bytes, or (refused) for content the provider cannot read.
+          const refusal = /\bimages\b/.test(rest)
             ? 'Internal error: {"code":413,"message":"Downloaded image content cannot exceed 30MB","metadata":{"error_type":"payload_too_large"}}'
-            : 'prompt is too long: 1200000 tokens > 1000000 maximum');
+            : /\brefused\b/.test(rest)
+              ? 'Internal error: [Google] Request contains an invalid argument.'
+              : 'prompt is too long: 1200000 tokens > 1000000 maximum';
+          if (input.session || /\balways\b/.test(rest)) throw providerErrorFromMessage('mock', refusal);
           const told = input.messages.some((m) => m.text.includes('Your previous session ended'));
           outputs.push(told ? 'fresh session, told why' : 'fresh session');
           break;
+        }
+        case 'sigtermonce': {
+          const key = `${input.world.handle.id}:sigterm`;
+          if (failedOnce.has(key)) break;
+          failedOnce.add(key);
+          throw await stoppedFromOutside();
         }
         case 'failworld':
           failingWorlds.set(input.world.handle.id, rest || 'mock persistent failure');
@@ -469,6 +498,9 @@ export class MockAdapter implements AgentAdapter {
         }
         case 'instructed':
           outputs.push(`${input.systemPrompt.includes(rest) ? 'instructed' : 'not instructed'}: ${rest}`);
+          break;
+        case 'heardlast':
+          outputs.push(`heard last: ${input.messages.at(-1)?.text ?? ''}`);
           break;
         case 'heard':
           outputs.push(`heard: ${input.messages.map((m) => `${m.role}: ${m.text.split('\n')[0]}`).join(' | ')}`);
@@ -590,9 +622,10 @@ function scriptedDirectives(text: string, role: string, systemPrompt: string): s
   const file = process.env.KARMAX_MOCK_SCRIPT;
   if (!file) return '';
   const entries = JSON.parse(readFileSync(file, 'utf8')) as Array<{ match: string; directives: string; role?: string }>;
-  return entries.filter((entry) => (entry.role ?? 'do') === role
-    && new RegExp(entry.match, 'im').test(entry.role ? `${systemPrompt}\n${text}` : text))
-    .map((entry) => `${entry.directives}\n`).join('');
+  return entries.flatMap((entry) => {
+    const match = (entry.role ?? 'do') === role ? new RegExp(entry.match, 'im').exec(entry.role ? `${systemPrompt}\n${text}` : text) : null;
+    return match ? [`${entry.directives.replace(/\{\{(\d)\}\}/g, (_, group: string) => match[Number(group)] ?? '')}\n`] : [];
+  }).join('');
 }
 
 function splitOn(s: string, sep: string): [string, string] {

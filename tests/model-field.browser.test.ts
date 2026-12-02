@@ -132,6 +132,47 @@ describe('model field', () => {
     await ui.close();
   });
 
+  // Task #1099: an OpenCode model showed no effort, and one with none left a
+  // dead control. The catalog's levels are offered; none says so on hover.
+  it('offers an OpenCode model\'s own effort levels, and says when a model has none', async () => {
+    const { ui, read, input } = await agentField();
+    await ui.run(`S.modelCatalog = { opencode: [
+      { id: 'google/gemini-4-neon', displayName: 'Gemini 4 Neon', effort: ['low', 'medium', 'high'] },
+      { id: 'google/gemma-4-31b-it', displayName: 'Gemma 4 31B', effort: [] },
+      { id: 'openrouter/unknown/model' },
+    ] }`);
+    await input.click();
+    await input.pressSequentially('neon med');
+    const neon = ui.page.locator('.mf-row', { hasText: 'Gemini 4 Neon' });
+    expect(await neon.locator('button.mf-effort-chip').allInnerTexts()).toEqual(['auto', 'low', 'medium', 'high']);
+    expect(await neon.locator('.mf-effort-chip.on').innerText()).toBe('medium');
+    await ui.page.keyboard.press('Enter');
+    expect(await read()).toMatchObject({ provider: 'opencode', model: 'google/gemini-4-neon', effort: 'medium' });
+
+    await input.click();
+    await input.fill('gemma');
+    const gemma = ui.page.locator('.mf-row', { hasText: 'Gemma 4 31B' });
+    expect(await gemma.locator('button.mf-effort-chip').count()).toBe(0);
+    expect(await gemma.locator('.mf-effort-none').getAttribute('title')).toBe('This model has no effort setting');
+    // A model the catalog says nothing about is not claimed to have none.
+    await input.fill('unknown/model');
+    expect(await ui.page.locator('.mf-row', { hasText: 'unknown/model' }).locator('.mf-effort-none').count()).toBe(0);
+
+    // An effort typed for a model without one is shown struck through, and why.
+    await input.fill('opencode:google/gemma-4-31b-it:high');
+    await ui.page.keyboard.press('Tab');
+    await ui.page.waitForFunction(`document.querySelector('.af-ref').value === 'opencode:google/gemma-4-31b-it:high'`);
+    expect(await ui.page.locator('.mf-face .mf-effort.mf-effort-off').innerText()).toBe('high');
+    expect(await input.getAttribute('title')).toBe('This model has no effort setting');
+    await input.fill('opencode:google/gemini-4-neon:high');
+    await ui.page.keyboard.press('Tab');
+    await ui.page.waitForFunction(`document.querySelector('.af-ref').value === 'opencode:google/gemini-4-neon:high'`);
+    expect(await ui.page.locator('.mf-face .mf-effort-off').count()).toBe(0);
+    expect(await input.getAttribute('title')).toBeNull();
+    expect(ui.errors).toEqual([]);
+    await ui.close();
+  });
+
   it('picks a model from a chart of intelligence against cost or time', async () => {
     const plain = await agentField();
     expect(await plain.ui.page.locator('.mf-chart').count()).toBe(0);

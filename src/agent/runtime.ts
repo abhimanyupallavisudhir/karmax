@@ -1,9 +1,12 @@
 import { currentTiming } from '../timing/index.js';
 import { isComputerlessWorld, runComputerlessTurn } from './computerless.js';
+import { TurnAnswer } from './turn-answer.js';
 import { AdapterTurn, AgentAdapter, PlatformToolContext, TurnInput, TurnResult } from './types.js';
 import type { Transition } from '../resolve/transitions.js';
 import { assertReviewInfoTotal, mergeReviewActions, validateReviewInfoCall } from './review-info.js';
 import { AgentActivity, AgentWait, Provider, ReviewAction, ReviewInfo, SubTaskRequest, SubTaskResponse, RaiseToParent, ConfirmDecision } from '../domain/types.js';
+import { recordsNewActivity } from './activity.js';
+import { boundedStepId } from '../domain/agent-steps.js';
 import { jobStatuses } from '../world/jobs.js';
 import { worldRepos } from '../world/types.js';
 import { BRAND } from '../domain/brand.js';
@@ -286,14 +289,19 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
   const drainObservers = async () => {
     while (observers.size) await Promise.all(observers);
   };
+  const saysSomethingNew = recordsNewActivity();
   const output = coalescedOutput((text, source) => { observe(async () => {
     const observed = text.trim() ? outputObserved() : undefined;
     const firstText = source === 'assistant' && text.trim() ? trace?.markOnce('first.text') : undefined;
     await Promise.all([deps.onEmit?.(text, source), observed, firstText]);
   }); });
 
+  // What the turn says to people: all its closing text, not just the last segment (#1099).
+  const answer = new TurnAnswer();
+
   const ctx: PlatformToolContext = {
     taskId: deps.spendCtx?.taskId ?? input.world?.handle?.id,
+    role: input.role,
     openPr() {
       if (input.role !== 'do') throw new Error('open_pr is available only to the Do agent');
       openPrRequested = true;
@@ -461,10 +469,13 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
     },
     fillPaymentCard: deps.fillPaymentCard,
     emit(text, source) { output.emit(text, source); },
-    emitActivity(activity) { output.flush(); return observe(async () => {
+    emitActivity(given) {
+      // Every harness's ids, however long, are recorded and sent short.
+      const id = boundedStepId(given.id), activity = id === given.id ? given : { ...given, id };
+      output.flush(); answer.observe(activity); return observe(async () => {
       const output = outputObserved();
       const firstText = activity.kind === 'message' && activity.title?.trim() ? trace?.markOnce('first.text') : undefined;
-      await Promise.all([deps.onActivity?.(activity), output, firstText]);
+      await Promise.all([saysSomethingNew(activity) ? deps.onActivity?.(activity) : undefined, output, firstText]);
       if ((await trace?.enabled()) && ['tool', 'command', 'search', 'file', 'subagent'].includes(activity.kind)) {
         if (activity.phase === 'started' && !observedTools.has(activity.id) && trace)
           observedTools.set(activity.id, (await trace.start('tool.provider-observed', { itemId: activity.id, operation: activity.kind })));
@@ -561,13 +572,14 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
     } catch { /* the turn's outcome never depends on this probe */ }
   }
 
+  const said = answer.answer();
   return {
     session: turn.session,
     providerCompleted: true,
     providerTermination: turn.termination,
     completed,
     ...(openPrRequested ? { openPrRequested: true } : {}),
-    output: turn.output,
+    ...(said ? { output: said.text, outputActivities: said.ids } : { output: turn.output }),
     usage: turn.usage,
     delivered: turn.delivered,
     reviewInfo,

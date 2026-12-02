@@ -279,9 +279,14 @@ describe('GitHub PR client', () => {
         errors: [{ resource: 'PullRequest', code: 'custom', message: 'No commits between main and karmax/t' }],
         documentation_url: 'https://docs.github.com/rest' })),
       on('GET', '/repos/acme/app/pulls/2', () => new Response('<html>Bad gateway</html>', { status: 502 })),
+      on('GET', '/repos/acme/app/pulls/3', () => json(422, { message: 'Validation Failed',
+        errors: [{ resource: 'PullRequest', field: 'base', code: 'invalid' }] })),
     );
     expect((await api.get(SLUG, 1).catch((error) => error)).message)
       .toBe('GitHub API 422: Validation Failed: No commits between main and karmax/t');
+    // An item without words still names what was refused (tavya-error 99f8e0d95f2fd5b1).
+    expect((await api.get(SLUG, 3).catch((error) => error)).message)
+      .toBe('GitHub API 422: Validation Failed: PullRequest base is invalid');
     expect((await api.get(SLUG, 2).catch((error) => error)).message).toBe('GitHub API 502: <html>Bad gateway</html>');
   });
 

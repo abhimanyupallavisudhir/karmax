@@ -20,6 +20,25 @@ const host = arch && ['linux', 'darwin'].includes(process.platform) ? `${process
 const wanted = [...new Set(['linux-amd64', 'linux-arm64', ...(host ? [host] : [])])];
 const sha256 = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
+// GitHub's release downloads fail now and then: HTTP 5xx, or an unlisted 618
+// for about one request in ten from 00:00 to 03:30Z on 2026-12-01 (CI #3339 to
+// #3361), and its edge has kept serving a cached error for a bare asset path
+// while the same path with a query string worked (2026-11-09). So each retry
+// asks with a fresh query string, backing off exponentially for ~3 minutes.
+async function download(url, tries = 8) {
+  for (let attempt = 1, delay = 2000; ; attempt += 1, delay = Math.min(delay * 2, 60_000)) {
+    try {
+      const response = await fetch(attempt === 1 ? url : `${url}?attempt=${attempt}`);
+      if (!response.ok) throw new Error(`downloading ${url}: HTTP ${response.status}`);
+      return Buffer.from(await response.arrayBuffer());
+    } catch (error) {
+      if (attempt >= tries) throw error;
+      console.error(`restic: ${error instanceof Error ? error.message : String(error)}; retrying`);
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+}
+
 async function install(platform) {
   const pinned = release.binaries[platform];
   const out = path.join(target, `restic-${platform}`);
@@ -28,10 +47,8 @@ async function install(platform) {
   const archive = path.join(cache, `restic_${release.version}_${platform.replace('-', '_')}.bz2`);
   if (!fs.existsSync(archive) || sha256(archive) !== pinned.archive) {
     const url = `https://github.com/restic/restic/releases/download/v${release.version}/restic_${release.version}_${platform.replace('-', '_')}.bz2`;
-    const response = await fetch(url);
-    if (!response.ok) throw new Error(`downloading ${url}: HTTP ${response.status}`);
     const temporary = `${archive}.${process.pid}.tmp`;
-    fs.writeFileSync(temporary, Buffer.from(await response.arrayBuffer()));
+    fs.writeFileSync(temporary, await download(url));
     if (sha256(temporary) !== pinned.archive) { fs.rmSync(temporary); throw new Error(`${url} does not match its pinned digest`); }
     fs.renameSync(temporary, archive);
   }

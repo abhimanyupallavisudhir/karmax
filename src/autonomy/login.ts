@@ -4,7 +4,8 @@ import path from 'node:path';
 import { ConfigHomeManager, scrubbedEnv, isLoggedIn, isFullyAuthed, KARMAX_TOKEN_FILE } from './config-homes.js';
 import { Provider } from '../domain/types.js';
 import { trackProcess } from '../util/processes.js';
-import { localProviderCli } from '../agent/provider-cli.js';
+import { ensureAntigravityCli, localProviderCli } from '../agent/provider-cli.js';
+import { acpHomeArgs } from '../agent/provider-registry.js';
 import { stripAnsi } from '../util/ansi.js';
 
 /**
@@ -44,7 +45,9 @@ export type LoginCommand = (
   provider: Provider,
   configHome: string,
   opts: LoginOptions,
-) => { cmd: string; args: string[]; env: Record<string, string> } | undefined;
+) => { cmd: string; args: string[]; env: Record<string, string>;
+  /** A choice the CLI asks before printing its URL, answered on its stdin once. */
+  answers?: Array<{ when: RegExp; input: string }> } | undefined;
 
 export type LoginStateListener = (state: {
   provider: Provider;
@@ -74,10 +77,24 @@ export const defaultLoginCommand: LoginCommand = (provider, home, opts) => {
     // only the browser/device-code step to the human.
     if (!opts.modelProvider || !opts.authMethod) return undefined;
     return {
-      cmd: process.env.KARMAX_OPENCODE_LOGIN_CMD ?? 'opencode',
+      cmd: process.env.KARMAX_OPENCODE_LOGIN_CMD ?? localProviderCli('opencode'),
       args: ['auth', 'login', '--provider', opts.modelProvider, '--method', opts.authMethod],
       env,
+      // GitHub Copilot's method asks for the deployment first; its default,
+      // GitHub.com, is the one tavya offers (Enterprise is not offered).
+      ...(opts.modelProvider === 'github-copilot' ? { answers: [{ when: /deployment type/i, input: '\r' }] } : {}),
     };
+  }
+  if (provider === 'kimi') {
+    // Kimi Code's own device-code sign-in; it also provisions the plan's
+    // models into the home's config.toml.
+    return { cmd: process.env.KARMAX_KIMI_LOGIN_CMD ?? localProviderCli('kimi'), args: ['login'], env: { ...env, KIMI_CODE_NO_AUTO_UPDATE: '1' } };
+  }
+  if (provider === 'antigravity') {
+    // Antigravity's terminal sign-in (`agy acp --login`): a Google URL, then
+    // the code the person pastes back. File token storage (acpHomeEnv), so
+    // it lands in the home instead of an OS keyring a server does not have.
+    return { cmd: process.env.KARMAX_ANTIGRAVITY_LOGIN_CMD ?? localProviderCli('antigravity'), args: ['acp', '--login', ...acpHomeArgs('antigravity', home)], env };
   }
   return undefined;
 };
@@ -125,6 +142,12 @@ export class LoginManager {
       fs.rmSync(target, { recursive: true, force: true });
       fs.mkdirSync(target, { recursive: true, mode: 0o700 });
     }
+    // Antigravity is not on npm: the host fetches its pinned build on first use.
+    if (provider === 'antigravity' && this.loginCommand === defaultLoginCommand && !process.env.KARMAX_ANTIGRAVITY_LOGIN_CMD) {
+      try { await ensureAntigravityCli(); } catch (error) {
+        return { provider, account, configHome, status: 'failed', detail: error instanceof Error ? error.message : String(error) };
+      }
+    }
     const spec = this.loginCommand(provider, target, opts);
     if (!spec) {
       const detail = provider === 'opencode'
@@ -163,6 +186,7 @@ export class LoginManager {
       child.once('exit', trackProcess({ pid: child.pid, kind: 'login', label: `${provider} login (${account})`, startedAt: Date.now() }));
     }
     persistTokenWhenPrinted(child, target);
+    answerLoginQuestions(child, spec.answers ?? []);
     const prompt = await captureLoginPrompt(child, opts.urlTimeoutMs ?? 8000);
     pending.prompt = parseLoginPrompt(prompt.output);
     child.unref(); // let it keep running while the user completes OAuth
@@ -332,6 +356,24 @@ function captureLoginPrompt(
     child.once('exit', () => setTimeout(finish, 1000));
     setTimeout(finish, timeoutMs).unref();
   });
+}
+
+/** Answer each of a CLI's known questions once, when it asks it. */
+function answerLoginQuestions(child: ChildProcess, answers: Array<{ when: RegExp; input: string }>): void {
+  if (!answers.length) return;
+  let seen = '';
+  let pending = answers;
+  const onData = (chunk: Buffer) => {
+    seen = `${seen}${stripAnsi(chunk.toString())}`.slice(-4000);
+    const asked = pending.filter((answer) => answer.when.test(seen));
+    if (!asked.length) return;
+    pending = pending.filter((answer) => !asked.includes(answer));
+    seen = '';
+    for (const answer of asked) { try { child.stdin?.write(answer.input); } catch { /* the CLI exited */ } }
+    if (!pending.length) { child.stdout?.off('data', onData); child.stderr?.off('data', onData); }
+  };
+  child.stdout?.on('data', onData);
+  child.stderr?.on('data', onData);
 }
 
 /** Parse ANSI-decorated provider prompts without coupling the UI to CLI output. */

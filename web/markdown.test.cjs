@@ -23,7 +23,7 @@ global.esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', 
 // eval'd functions can see them in this scope).
 const MD_ITEM = /^([ \t]*)([-*+]|\d+[.)])([ \t]+)(.*)$/;
 const mdListKind = (marker) => (/^\d/.test(marker) ? 'ol' : 'ul');
-for (const fn of ['renderMarkdown', 'sanitizeMarkdownHtml', 'mdBlocks', 'mdInline', 'mdIndent', 'mdParseList', 'mdSplitRow', 'mdIsDelimiterRow', 'mdCellAlign']) eval(extractFn(fn));
+for (const fn of ['renderMarkdown', 'sanitizeMarkdownHtml', 'mdBlocks', 'mdInline', 'mdIndent', 'mdParseList', 'mdSplitRow', 'mdIsDelimiterRow', 'mdIsShortCell', 'mdCellAlign']) eval(extractFn(fn));
 
 let pass = 0, fail = 0;
 const ok = (c, m) => c ? pass++ : (fail++, console.error('FAIL:', m));
@@ -140,14 +140,14 @@ ok(
 // Math: left intact for MathJax when enabled; treated as plain text when off.
 const withMath = renderMarkdown('inline $a_b=c^2$ and $$x+y$$', { math: true });
 ok(withMath.includes('<span class="md-math">$a_b=c^2$</span>'), 'inline math span preserved raw');
-ok(withMath.includes('<span class="md-math">$$x+y$$</span>'), 'display math span preserved raw');
+ok(withMath.includes('<span class="md-math md-display md-scroll">$$x+y$$</span>'), 'display math span preserved raw, in a box that scrolls');
 ok(!withMath.includes('<em>'), 'underscores inside math are not italicised');
 const withTexDelimiters = renderMarkdown(
   'Here \\(q_i\\) is reported.\n\n\\[\nV(q)=\\min_{r\\in\\operatorname{conv}(\\Omega)}\n\\sum_i D_{\\mathrm{KL}}\\!\\left(\\operatorname{Ber}(r_i)\\,\\middle\\|\\,\\operatorname{Ber}(q_i)\\right).\n\\]',
   { math: true },
 );
 ok(withTexDelimiters.includes('<span class="md-math">\\(q_i\\)</span>'), 'TeX inline delimiters preserved raw');
-ok(withTexDelimiters.includes('<span class="md-math">\\[\nV(q)=\\min_'), 'TeX display delimiters preserved raw');
+ok(withTexDelimiters.includes('<span class="md-math md-display md-scroll">\\[\nV(q)=\\min_'), 'TeX display delimiters preserved raw');
 ok(withTexDelimiters.includes('\\operatorname{conv}(\\Omega)') && withTexDelimiters.includes('\\middle\\|'), 'TeX commands survive Markdown rendering');
 ok(!withTexDelimiters.includes('<em>'), 'underscores inside TeX-delimited math are not italicised');
 // Inline math may wrap onto the next line of its paragraph (an agent's prose is
@@ -174,18 +174,22 @@ ok(noMath.includes('cost $5 and $10 today'), 'currency $ untouched when math is 
 
 // GFM pipe tables.
 const table = renderMarkdown('| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |', {});
-ok(/<table class="md-table">/.test(table), 'table element emitted');
-ok(table.includes('<thead><tr><th>A</th><th>B</th></tr></thead>'), 'header row cells');
-ok(table.includes('<tbody><tr><td>1</td><td>2</td></tr><tr><td>3</td><td>4</td></tr></tbody>'), 'body rows');
+ok(table.includes('<div class="md-scroll md-table-scroll"><table class="md-table">') && table.endsWith('</table></div>'), 'table emitted in a box of its own that scrolls sideways');
+ok(table.includes('<thead><tr><th class="md-nowrap">A</th><th class="md-nowrap">B</th></tr></thead>'), 'header row cells');
+ok(table.includes('<tbody><tr><td class="md-nowrap">1</td><td class="md-nowrap">2</td></tr><tr><td class="md-nowrap">3</td><td class="md-nowrap">4</td></tr></tbody>'), 'body rows');
+// A column of short values stays on one line; a column holding prose wraps (no class).
+const prose = renderMarkdown('| Region | Notes |\n|---|---|\n| [us-east-1](https://example.com/a/very/long/path/to/the/region) | Fast cold starts; pauses after an hour on the Hobby plan |', {});
+ok(prose.includes('<th class="md-nowrap">Region</th><th>Notes</th>') && prose.includes('<td class="md-nowrap"><a ') && /<\/a><\/td><td>Fast/.test(prose), 'short columns keep one line, a link counts by its text, prose columns wrap');
+ok(mdIsShortCell('a<br>b') && !mdIsShortCell('x'.repeat(29)) && mdIsShortCell('**' + 'x'.repeat(28) + '**'), 'a cell is short by its longest visible line');
 // Surrounding paragraphs stay separate; a table needs no blank line to be found.
 const around = renderMarkdown('before\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\nafter', {});
 ok(around.includes('<p class="md-p">before</p>') && around.includes('<p class="md-p">after</p>') && around.includes('<table'), 'table separated from surrounding paragraphs');
 // Alignment from the delimiter row.
 const aligned = renderMarkdown('| L | C | R |\n|:--|:-:|--:|\n| a | b | c |', {});
-ok(aligned.includes('<th style="text-align:left">L</th>') && aligned.includes('<th style="text-align:center">C</th>') && aligned.includes('<th style="text-align:right">R</th>'), 'per-column alignment');
+ok(aligned.includes('<th class="md-nowrap" style="text-align:left">L</th>') && aligned.includes('<th class="md-nowrap" style="text-align:center">C</th>') && aligned.includes('<th class="md-nowrap" style="text-align:right">R</th>'), 'per-column alignment');
 // Cells with fewer columns than the header pad to empty; inline formatting works in cells.
 const ragged = renderMarkdown('| A | B |\n| - | - |\n| **x** |', {});
-ok(ragged.includes('<td><strong>x</strong></td><td></td>'), 'ragged row padded, inline formatting applied in cells');
+ok(ragged.includes('<td class="md-nowrap"><strong>x</strong></td><td class="md-nowrap"></td>'), 'ragged row padded, inline formatting applied in cells');
 // A bare rule / non-table pipe content is not a table.
 ok(!renderMarkdown('---', {}).includes('<table'), 'horizontal rule is not a table');
 ok(!renderMarkdown('a | b\nc | d', {}).includes('<table'), 'pipes without a delimiter row are not a table');

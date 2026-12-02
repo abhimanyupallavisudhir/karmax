@@ -1,3 +1,4 @@
+import type { AgentActivity } from '../domain/types.js';
 import { claudeWorkEnvironment, workEnvironment } from './work-environment.js';
 import { ReportedUsage } from '../timing/usage.js';
 import { ClaudeStreamUsage } from './claude-stream-usage.js';
@@ -40,7 +41,7 @@ import { trackProcess } from '../util/processes.js';
 import { activityDetail, claudeToolActivity, toolActivityDetail } from './activity.js';
 import { hasClaudeNativeCredential, platformMcpSpec } from '../autonomy/config-homes.js';
 import { isRemoteAgentWorld, remoteAgentEnv, seedRemoteAgentHome, spawnRemoteAgentProcess, type RemoteSpawnedProcess,
-  syncRemoteAgentHomeBestEffort } from './remote-process.js';
+  syncRemoteAgentHomeBestEffort, turnAgent } from './remote-process.js';
 import { worldWorkingDirectory } from '../world/types.js';
 import { recoverClaudeToolInputs } from './claude-history.js';
 import { ensureClaudeAccessTokenFresh, refreshClaudeAccessToken } from './usage.js';
@@ -315,7 +316,16 @@ export class ClaudeAdapter implements AgentAdapter {
       ?? process.env.CLAUDE_CONFIG_DIR ?? path.join(os.homedir(), '.claude');
     input = { ...input, resolvedAuth: { ...input.resolvedAuth, configHome } };
     if (input.session) {
-      const repaired = await recoverClaudeToolInputs({ session: input.session, configHome, world: input.harnessWorld ?? input.world });
+      // A repair for old imports only: when it cannot run, resume the session as
+      // it is rather than stop the turn over it (tavya-error 41e73baa5a24ad6f).
+      const repaired = await recoverClaudeToolInputs({ session: input.session, configHome, world: input.harnessWorld ?? input.world })
+        .catch((error: unknown) => {
+          if (ctx.signal?.aborted) throw error;
+          ctx.emitActivity?.({ id: 'claude-history-recovery', kind: 'error', phase: 'failed',
+            title: 'Could not check the Claude history for imported tool inputs; resuming it as it is',
+            detail: activityDetail(error instanceof Error ? error.message : error) });
+          return undefined;
+        });
       if (repaired) {
         input = { ...input, session: repaired, fork: false };
         ctx.emitActivity?.({ id: 'claude-history-recovery', kind: 'status', phase: 'completed',
@@ -450,8 +460,9 @@ export class ClaudeAdapter implements AgentAdapter {
     }
     await startupActivity('updated', 'prepare-environment');
     const remoteHome = remote
-      ? await timed('bootstrap.home', () => seedRemoteAgentHome(runtimeWorld, 'claude', configHome ?? '', input.session,
-        input.profile.mcpConnections === undefined && !platformOnly ? undefined : 'none', step => startupActivity('updated', step), input.toolsOptional))
+      ? await timed('bootstrap.home', () => seedRemoteAgentHome(runtimeWorld, 'claude', configHome ?? '', input.session, {
+        ...(input.profile.mcpConnections === undefined && !platformOnly ? {} : { browser: 'none' as const }),
+        onStartupStep: step => startupActivity('updated', step), toolsOptional: input.toolsOptional, agent: turnAgent(input, ctx) }))
       : undefined;
     // The SDK sees a hangup when the sandbox stream drops; the process knows
     // the agent may still be running there (task 348).
@@ -814,6 +825,7 @@ export class ClaudeAdapter implements AgentAdapter {
             remoteProcess = spawnRemoteAgentProcess({
               world: runtimeWorld,
               provider: 'claude',
+              agent: turnAgent(input, ctx),
               command: o.command,
               args: o.args,
               cwd: worldWorkingDirectory(runtimeWorld.handle),
@@ -1022,7 +1034,8 @@ export class ClaudeAdapter implements AgentAdapter {
               });
             }
             else if (block?.type === 'tool_use') {
-              const activity = claudeToolActivity(block, 'started');
+              const activity: AgentActivity = { ...claudeToolActivity(block, 'started'),
+                ...(message.parent_tool_use_id ? { bySubagent: true } : {}) };
               toolActivities.set(activity.id, activity);
               toolNames.set(activity.id, String(block.name ?? ''));
               ctx.emitActivity(activity);
@@ -1071,6 +1084,7 @@ export class ClaudeAdapter implements AgentAdapter {
               phase: block.is_error ? 'failed' : 'completed',
               title: prior?.title ?? (block.is_error ? 'Tool failed' : 'Tool completed'),
               ...(detail ? { detail } : {}),
+              ...(prior?.bySubagent || message.parent_tool_use_id ? { bySubagent: true } : {}),
             });
           }
         } else if (message.type === 'rate_limit_event') {

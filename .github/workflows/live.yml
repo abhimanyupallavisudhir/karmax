@@ -56,6 +56,10 @@ jobs:
           LIVE_E2B_API_KEY: ${{ secrets.LIVE_E2B_API_KEY }}
           LIVE_DAYTONA_API_KEY: ${{ secrets.LIVE_DAYTONA_API_KEY }}
           LIVE_OPENCODE_ANTHROPIC_API_KEY: ${{ secrets.LIVE_OPENCODE_ANTHROPIC_API_KEY }}
+          LIVE_COPILOT_TOKEN: ${{ secrets.LIVE_COPILOT_TOKEN }}
+          LIVE_GEMINI_API_KEY: ${{ secrets.LIVE_GEMINI_API_KEY }}
+          LIVE_KIMI_CODE_KEY: ${{ secrets.LIVE_KIMI_CODE_KEY }}
+          LIVE_QWEN_CODING_PLAN_KEY: ${{ secrets.LIVE_QWEN_CODING_PLAN_KEY }}
           LIVE_FLY_API_TOKEN: ${{ secrets.LIVE_FLY_API_TOKEN }}
           LIVE_HETZNER_API_TOKEN: ${{ secrets.LIVE_HETZNER_API_TOKEN }}
           LIVE_VM_OPENAI_API_KEY: ${{ secrets.LIVE_VM_OPENAI_API_KEY }}
@@ -97,7 +101,7 @@ jobs:
     needs: plan
     if: github.ref == 'refs/heads/master' && needs.plan.outputs.models == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     environment: live
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -106,6 +110,22 @@ jobs:
       - uses: ./.github/actions/install
       # Each provider's block skips itself when its key is absent.
       - run: npx vitest run tests/live-providers.test.ts
+        env:
+          KARMAX_RUN_LIVE: '1'
+          ANTHROPIC_API_KEY: ${{ secrets.LIVE_ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.LIVE_OPENAI_API_KEY }}
+      # Claude Code and Codex: high effort thinks more than low (about $0.03).
+      # OpenCode's cases need the OpenRouter key, so they run in `gateways`.
+      - run: npx vitest run tests/effort-live.test.ts
+        if: ${{ !cancelled() }}
+        env:
+          KARMAX_RUN_LIVE: '1'
+          ANTHROPIC_API_KEY: ${{ secrets.LIVE_ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.LIVE_OPENAI_API_KEY }}
+      # Claude Code, Codex and OpenCode forked at a message, in local worlds:
+      # what came after the cut is gone, a tool's result stays (a few cents).
+      - run: npx vitest run tests/fork-at-live.test.ts
+        if: ${{ !cancelled() }}
         env:
           KARMAX_RUN_LIVE: '1'
           ANTHROPIC_API_KEY: ${{ secrets.LIVE_ANTHROPIC_API_KEY }}
@@ -161,11 +181,11 @@ jobs:
           KARMAX_LIVE_QWEN_SHARE: ${{ vars.LIVE_QWEN_SHARE }}
 
   gateways:
-    name: model gateways (Claude Code and Codex via OpenRouter)
+    name: OpenRouter (model gateways, OpenCode effort)
     needs: plan
     if: github.ref == 'refs/heads/master' && needs.plan.outputs.gateways == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     environment: live
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -174,6 +194,13 @@ jobs:
       - uses: ./.github/actions/install
       # A few cents of Haiku and GPT-6 Luna; stops past KARMAX_LIVE_GATEWAY_BUDGET_USD.
       - run: npx vitest run tests/model-gateways-live.test.ts
+        env:
+          KARMAX_RUN_LIVE: '1'
+          OPENROUTER_API_KEY: ${{ secrets.LIVE_OPENROUTER_API_KEY }}
+      # OpenCode on Gemini 4 Neon: high effort thinks more than low, also in a
+      # fork (about $1.10 and 9 minutes; not under the budget above).
+      - run: npx vitest run tests/effort-live.test.ts
+        if: ${{ !cancelled() }}
         env:
           KARMAX_RUN_LIVE: '1'
           OPENROUTER_API_KEY: ${{ secrets.LIVE_OPENROUTER_API_KEY }}
@@ -192,10 +219,12 @@ jobs:
       - uses: ./.github/actions/install
       - uses: ./.github/actions/temporal-cli
       # On-demand resources: the sandboxes reach this runner's repository server through a Cloudflare quick tunnel.
-      - run: |
-          curl -fsSL -o "$RUNNER_TEMP/cloudflared" https://github.com/cloudflare/cloudflared/releases/download/2026.10.0/cloudflared-linux-amd64
-          echo "d33ff2d14475178d2012c2c56beba87389ac5ded27649519f198a7d3134a99db  $RUNNER_TEMP/cloudflared" | sha256sum -c -
-          sudo install "$RUNNER_TEMP/cloudflared" /usr/local/bin/cloudflared
+      - uses: ./.github/actions/pinned-download
+        with:
+          url: https://github.com/cloudflare/cloudflared/releases/download/2026.10.0/cloudflared-linux-amd64
+          sha256: d33ff2d14475178d2012c2c56beba87389ac5ded27649519f198a7d3134a99db
+          path: ${{ runner.temp }}/cloudflared
+      - run: sudo install "$RUNNER_TEMP/cloudflared" /usr/local/bin/cloudflared
       # The smoke checks, then a whole task: pause at Review, resume, teardown.
       - run: npx vitest run tests/cloud-live.test.ts tests/e2b-workflow-live.test.ts tests/e2b-computer-live.test.ts tests/resource-on-demand-live.test.ts tests/subtask-computer-live.test.ts
         env:
@@ -217,13 +246,21 @@ jobs:
       - uses: ./.github/actions/install
       - uses: ./.github/actions/temporal-cli
       # The snapshot build stays behind its own KARMAX_DAYTONA_LIVE_BUILD switch.
-      - run: npx vitest run tests/daytona-live.test.ts tests/daytona-limits-live.test.ts tests/daytona-environment-live.test.ts tests/daytona-workflow-live.test.ts tests/remote-acp-live.test.ts tests/remote-acp-workflow-live.test.ts
+      - run: npx vitest run tests/daytona-live.test.ts tests/daytona-limits-live.test.ts tests/daytona-environment-live.test.ts tests/daytona-workflow-live.test.ts tests/remote-acp-live.test.ts tests/remote-acp-workflow-live.test.ts tests/opencode-subscription-live.test.ts tests/plan-logins-live.test.ts
         env:
           KARMAX_RUN_LIVE: '1'
           DAYTONA_API_KEY: ${{ secrets.LIVE_DAYTONA_API_KEY }}
           # OpenCode's model key, its own secret like every suite's; without it
           # the OpenCode suites skip (their E2B half runs only by hand).
           ANTHROPIC_API_KEY: ${{ secrets.LIVE_OPENCODE_ANTHROPIC_API_KEY }}
+          # A GitHub Copilot sign-in's token (it never rotates); without it the
+          # subscription suite skips. SuperGrok's single-use login runs only by hand.
+          KARMAX_LIVE_COPILOT_TOKEN: ${{ secrets.LIVE_COPILOT_TOKEN }}
+          # The plans behind the operator's switches, by their keys (each skips
+          # without its own); their sign-ins rotate single-use tokens and run only by hand.
+          GEMINI_API_KEY: ${{ secrets.LIVE_GEMINI_API_KEY }}
+          KARMAX_LIVE_KIMI_KEY: ${{ secrets.LIVE_KIMI_CODE_KEY }}
+          KARMAX_LIVE_QWEN_CODING_PLAN_KEY: ${{ secrets.LIVE_QWEN_CODING_PLAN_KEY }}
 
   vm:
     name: Fly.io and Hetzner VM worlds

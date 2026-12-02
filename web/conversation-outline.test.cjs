@@ -20,7 +20,7 @@ function extractFn(name) {
 global.esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 global.S = { user: { id: 'me' }, meta: {}, conversationFolds: {} };
 global.siteName = () => 'tavya';
-for (const fn of ['messageOrigin', 'returnsWork', 'conversationOutline', 'foldDuration', 'foldPreview', 'conversationFoldHead', 'sharedConversation', 'participantLabelOf', 'messageSpeaker']) eval(extractFn(fn));
+for (const fn of ['messageOrigin', 'returnsWork', 'conversationOutline', 'foldDuration', 'foldSpan', 'foldPreview', 'conversationFoldHead', 'sharedConversation', 'participantLabelOf', 'messageSpeaker']) eval(extractFn(fn));
 
 let pass = 0;
 let fail = 0;
@@ -41,7 +41,7 @@ ok(messageOrigin({ id: 'ux', role: 'user', author: 'user:me' }) === 'person', 'a
 ok(messageOrigin({ id: 'ux', role: 'user', author: 'task:t2', authorLabel: 'Task #2' }) === 'person', 'another task speaking is not tavya');
 ok(messageOrigin({ id: 'u0f0e0d0c-1111-2222-3333-444455556666', role: 'user' }) === 'person', 'an unsigned follow-up from before 1.27 stays a person\'s');
 ok(messageOrigin({ id: 'n0f0e0d0c-1111-2222-3333-444455556666', role: 'user' }) === 'platform', 'a gateway notice is tavya\'s');
-for (const id of ['wait-4', 'merge-revise-6', 'review-ci-3', 'pr-conflict-9', 'st-2', 'jobs-5', 'prn-12', 'cv3', 'sh-8'])
+for (const id of ['wait-4', 'merge-revise-6', 'review-ci-3', 'pr-conflict-9', 'st-2', 'jobs-5', 'prn-12', 'cv3', 'sh-8', 'silent-7'])
   ok(messageOrigin({ id, role: 'user' }) === 'platform', `${id} is one of tavya's prompts`);
 ok(messageOrigin({ id: 'p-3', role: 'user' }) === 'person', 'an answer relayed from above is not tavya\'s');
 ok(messageOrigin({ id: 'm1', role: 'user' }) === 'person' && messageOrigin({ id: 'x7', role: 'user' }) === 'person', 'an unsigned message tavya does not recognise as its own stays a person\'s');
@@ -196,6 +196,15 @@ outline = conversationOutline([
   { type: 'explanation', explanation: { text: 'In short…' }, sourceKey: 'explanation:x' },
 ]);
 ok(keys(outline) === 'm0 [1 2] a3 x', `an explanation follows its message: ${keys(outline)}`);
+
+// A turn that ended without a word: its work is all there is, so it stays open
+// while the task waits. With anything said since the person's message, it folds.
+const silentFolds = (entries, options) => conversationOutline(entries, options).filter((item) => item.fold).map((item) => !!item.silent).join();
+ok(silentFolds([msg('m0', 'user', 'Go'), act(1), act(2)], { asking: true }) === 'true', 'work with no reply after it stays open');
+ok(silentFolds([msg('m0', 'user', 'Go'), act(1), act(2)], {}) === 'false', 'a task that waits for no one folds it');
+ok(silentFolds([msg('m0', 'user', 'Go'), act(1), act(2), msg('a3', 'agent', 'Done.')], { asking: true }) === 'false', 'answered work folds');
+ok(silentFolds([msg('m0', 'user', 'Go'), act(1), act(2), msg('a3', 'agent', 'Done.'), msg('u4', 'user', 'More'), act(5), act(6)], { asking: true }) === 'false,true',
+  'only the work since the last message');
 
 // The fold line itself: a duration for work, a count and the latest state for
 // automatic rounds. The preview drops Markdown and keeps one line.

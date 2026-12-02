@@ -36,6 +36,32 @@ describe('runtime observer delivery', () => {
     })).rejects.toBe(failure);
   });
 
+  // nonvf #2: one OpenCode command reported its clipped output 700 times, identically.
+  it('records a step update once, however often the harness repeats it', async () => {
+    const recorded: string[] = [];
+    const update = (phase: 'started' | 'updated' | 'completed', detail: string) => ({ id: 'c', kind: 'command' as const, phase, title: 'make', detail });
+    await runTurn(input, { adapters: adapters(async ctx => {
+      ctx.emitActivity(update('started', ''));
+      for (let i = 0; i < 100; i++) ctx.emitActivity(update('updated', 'first 1600 characters'));
+      ctx.emitActivity(update('updated', 'more'));
+      ctx.emitActivity(update('completed', 'done'));
+    }), onActivity: activity => { if (activity.id === 'c') recorded.push(`${activity.phase} ${activity.detail}`); } });
+    expect(recorded).toEqual(['started ', 'updated first 1600 characters', 'updated more', 'completed done']);
+  });
+
+  // tavya-error 109153baee9d0eb3: Claude's thinking blocks were identified by
+  // their signature, up to 94 KB, recorded and sent with every such event.
+  it('records a step under a short id however long the id its harness gave', async () => {
+    const recorded: string[] = [];
+    const signature = 'CAQS'.padEnd(94_000, 'abc+/');
+    await runTurn(input, { adapters: adapters(async ctx => {
+      for (const id of [signature, 'toolu_01', signature]) ctx.emitActivity({ id, kind: 'reasoning', phase: 'completed', title: 'Reasoning' });
+    }), onActivity: activity => { if (activity.kind === 'reasoning') recorded.push(activity.id); } });
+    expect(recorded[1]).toBe('toolu_01');
+    expect(recorded[0]).toBe(recorded[2]);
+    expect(Buffer.byteLength(recorded[0]!)).toBeLessThanOrEqual(128);
+  });
+
   it('awaits the spend observer before acknowledging a payment request', async () => {
     let recorded = false;
     await runTurn(input, { adapters: adapters(async ctx => {

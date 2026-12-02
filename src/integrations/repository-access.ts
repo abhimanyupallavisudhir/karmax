@@ -67,6 +67,13 @@ export async function withdrawRepositoryAccessRequests(store: Pick<Store, 'trans
   return withdrawn;
 }
 
+/** One task's requests, every state (its to-do list's "You" items, src/platform/task-asks.ts). */
+export async function taskRepositoryAccessRequests(store: Pick<Store, 'kvEntries'>, organizationId: string, taskId: string): Promise<RepositoryAccessRequest[]> {
+  return (await store.kvEntries(prefix(organizationId, taskId))).flatMap(({ value }) => {
+    try { return [JSON.parse(value) as RepositoryAccessRequest]; } catch { return []; }
+  });
+}
+
 /** Tasks a pending request still asks someone about, in one organization. */
 export async function tasksWithPendingRepositoryAccess(store: Pick<Store, 'kvEntries'>, organizationId: string): Promise<string[]> {
   return (await store.kvEntries(prefix(organizationId))).flatMap(({ value }) => {
@@ -99,6 +106,21 @@ export class RepositoryAccessRequests {
       if (account) found.push({ userId: member.userId, login: account.login });
     }
     return found;
+  }
+
+  /**
+   * Routing decides who is told, not who may decide (task #1093): an admin of
+   * the repository on GitHub, as GitHub says now, decides — told or not. The
+   * refusal names who can.
+   */
+  private async assertMayDecide(request: RepositoryAccessRequest, userId: string): Promise<void> {
+    const repository = await this.deps.store.getRepository(request.repositoryId);
+    if (!repository) throw new AccessRequestError(404, `repository ${request.slug} is no longer connected`);
+    const admins = await this.approvers(repository);
+    if (admins.some((approver) => approver.userId === userId)) return;
+    const names = admins.map((approver) => approver.login);
+    const who = names.length <= 1 ? names[0] : `${names.slice(0, -1).join(', ')} or ${names.at(-1)}`;
+    throw new AccessRequestError(403, `Only an admin of ${request.slug} on GitHub can decide this${who ? `: ${who}` : ''}.`);
   }
 
   async requests(organizationId: string, filter: { taskId?: string; status?: RepositoryAccessRequest['status'] } = {}): Promise<RepositoryAccessRequest[]> {
@@ -137,7 +159,8 @@ export class RepositoryAccessRequests {
   async dismiss(input: { organizationId: string; requestId: string; userId: string }): Promise<RepositoryAccessRequest> {
     const found = (await this.requests(input.organizationId)).find((request) => request.id === input.requestId);
     if (!found) throw new AccessRequestError(404, `no GitHub access request ${input.requestId}`);
-    if (!found.recipients.includes(input.userId)) throw new AccessRequestError(403, 'this GitHub access request was not routed to you');
+    // Those told may ignore it, and so may anyone who could decide it.
+    if (!found.recipients.includes(input.userId)) await this.assertMayDecide(found, input.userId);
     const key = keyOf(found);
     const dismissed = await this.deps.store.transaction(async () => {
       await this.deps.store.lock(`kv:${key}`);
@@ -157,7 +180,10 @@ export class RepositoryAccessRequests {
   Promise<RepositoryAccessRequest & { retried: boolean }> {
     const found = (await this.requests(input.organizationId)).find((request) => request.id === input.requestId);
     if (!found) throw new AccessRequestError(404, `no GitHub access request ${input.requestId}`);
-    if (!found.recipients.includes(input.userId)) throw new AccessRequestError(403, 'this GitHub access request was not routed to you');
+    // Decided already: that is the answer, before whether this caller could have.
+    if (found.status !== 'pending') throw new AccessRequestError(409, `GitHub access request ${found.id} is already ${found.status}`);
+    // Who may decide is whoever is an admin of it on GitHub now, whoever was told (task #1093).
+    await this.assertMayDecide(found, input.userId);
     const key = keyOf(found);
     // One decision per request, on any gateway replica.
     const claimed = await this.deps.store.transaction(async () => {
@@ -175,9 +201,6 @@ export class RepositoryAccessRequests {
       try {
         const repository = await this.deps.store.getRepository(current.repositoryId);
         if (!repository) throw new AccessRequestError(404, `repository ${current.slug} is no longer connected`);
-        // Admin on GitHub when they decide, not only when they were asked.
-        if (!(await this.approvers(repository)).some((approver) => approver.userId === input.userId))
-          throw new AccessRequestError(403, `Only an admin of ${current.slug} on GitHub can give access to it`);
         const added = await this.deps.githubApp.addRepositoryCollaborator(repository, current.login, current.role);
         // Accepting as them makes access immediate; if GitHub refuses, the next
         // pull request accepts the pending invitation itself (openPr).

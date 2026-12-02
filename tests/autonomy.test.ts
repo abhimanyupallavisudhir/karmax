@@ -308,7 +308,7 @@ describe('account login (SPEC §7.3 / §6.2)', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-login-oc-'));
     const homes = new ConfigHomeManager(dir);
     const home = homes.ensure('opencode', 'grok');
-    const method = 'xAI Grok OAuth (Headless / Remote / VPS)';
+    const method = 'SuperGrok Subscription';
     const spec = defaultLoginCommand('opencode', home, { modelProvider: 'xai', authMethod: method });
     expect(spec?.args).toEqual(['auth', 'login', '--provider', 'xai', '--method', method]);
     expect(spec?.env.XDG_DATA_HOME).toBe(path.join(home, 'data'));

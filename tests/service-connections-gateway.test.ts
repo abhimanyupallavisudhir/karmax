@@ -16,6 +16,7 @@ import { Overlays } from '../src/store/overlays.js';
 import { WorldRegistry } from '../src/world/registry.js';
 import { findFreePortFrom } from '../src/util/ports.js';
 import * as network from '../src/mcp/connections/http.js';
+import { ElicitingCalls } from '../src/mcp/connections/elicit-call.js';
 
 describe('connection gateway flow', () => {
   let store: Store, tokens: TokenAuthority, home: string, base: string, close: () => Promise<void>;
@@ -24,8 +25,9 @@ describe('connection gateway flow', () => {
   const signal = vi.fn(async () => {});
   const execute = vi.fn(async () => ({ successful: true, data: { messages: [{ subject: 'Fixture mail' }] } }));
   const callTool = vi.fn(async () => ({ content: [{ type: 'text', text: 'MCP fixture mail' }] }));
+  const readResource = vi.fn(async ({ uri }: { uri: string }) => ({ contents: [{ uri, mimeType: 'text/plain', text: 'Fixture attachment' }] }));
   const openMcp = vi.fn(async () => ({ listTools: async () => ({ tools: [{ name: 'search_emails', description: 'Search mail', inputSchema: { type: 'object' } }] }),
-    callTool, close: async () => {} }) as any);
+    callTool, readResource, getServerCapabilities: () => ({ tools: {}, resources: {} }), close: async () => {} }) as any);
   const request = (p: string, options: { method?: string; body?: unknown; token?: string; user?: string } = {}) =>
     fetch(base + p, { method: options.method ?? 'GET', headers: { 'content-type': 'application/json',
       ...(options.token ? { authorization: `Bearer ${options.token}` } : { cookie: `test-user=${options.user ?? 'alice'}` }) },
@@ -214,10 +216,27 @@ describe('connection gateway flow', () => {
     expect(tools).toEqual([expect.objectContaining({ slug: 'search_emails' })]);
     const result = await request(`/api/connections/${id}/execute`, { token: agent, method: 'POST', body: { tool: 'search_emails', arguments: { query: 'invoice' } } });
     expect(await result.json()).toEqual({ content: [{ type: 'text', text: 'MCP fixture mail' }] });
-    expect(openMcp).toHaveBeenLastCalledWith({ type: 'http', url: 'https://mail.example/mcp' }, { Authorization: 'Bearer mcp-access-secret' });
+    expect(openMcp.mock.lastCall?.slice(0, 2)).toEqual([{ type: 'http', url: 'https://mail.example/mcp' }, { Authorization: 'Bearer mcp-access-secret' }]);
+    // The gateway can put a server's question to the account's owner, so its sessions say so (wiki features/mcp-elicitation).
+    expect((openMcp.mock.lastCall as unknown[] | undefined)?.[3]).toBeInstanceOf(ElicitingCalls);
     const exposed = JSON.stringify([await (await request('/api/connections', { token: agent })).json(), await (await request(`/api/connections?organizationId=${org}`)).json()]);
     for (const secret of ['mcp-access-secret', 'mcp-refresh-secret', String(state)]) expect(exposed).not.toContain(secret);
     vi.restoreAllMocks();
+  });
+  it('opens a resource an app tool linked, for the tasks the account is shared with only', async () => {
+    expect(routeCapability('POST', '/api/connections/conn_x/resources/read')).toBe('connection:use');
+    const id = 'conn_resources';
+    await store.kvSet(`service-connection:${id}`, JSON.stringify({ id, organizationId: org, ownerId: 'alice', toolkit: 'mcp', label: 'Drive', projectIds: [project],
+      status: 'active', mcp: { type: 'http', url: 'https://drive.example/mcp', auth: 'none' }, revision: 'r1', createdAt: 1, updatedAt: 1 }));
+    const read = (token: string, uri: unknown) => request(`/api/connections/${id}/resources/read`, { token, method: 'POST', body: { uri } });
+    const opened = await read(agent, 'drive://files/report.txt');
+    expect(await opened.json()).toEqual({ contents: [{ uri: 'drive://files/report.txt', mimeType: 'text/plain', bytes: 18, text: 'Fixture attachment' }] });
+    expect(readResource).toHaveBeenLastCalledWith({ uri: 'drive://files/report.txt' }, expect.anything());
+    expect((await read(agent, 'not a uri')).status).toBe(400);
+    // A person's session is not a task: resources, like tools, are opened by a task's agent.
+    expect((await request(`/api/connections/${id}/resources/read?organizationId=${org}`, { method: 'POST', body: { uri: 'drive://x' } })).status).toBe(403);
+    const audit = JSON.stringify(await store.auditRecent(20));
+    expect(audit).toContain('connection.read-resource');
   });
   it('lets a task ask for an account it uses to be signed in again', async () => {
     const account = (await service.all()).find(c => c.toolkit === 'gmail' && c.taskId === taskId && c.status === 'active' && !c.grantedConnectionId)!.id;
@@ -233,7 +252,19 @@ describe('connection gateway flow', () => {
     expect(pending.detail).toMatch(/sign in again/);
     const rows = await (await request(`/api/connections?taskId=${taskId}&organizationId=${org}`)).json() as any[];
     expect(rows.find(row => row.id === pending.connection.id)?.reusable).toBeUndefined();
-    expect((await request(`/api/connections/connect?organizationId=${org}`, { user: 'bob', method: 'POST', body: { id: pending.connection.id } })).status).toBe(403);
+    // Owner-based (task #1093): only its owner signs in again, and anyone else is told who that is.
+    store.connectUserNames(() => [{ id: 'alice', name: 'Alice Owner' }, { id: 'bob', name: 'Bob Admin' }]);
+    const refused = await request(`/api/connections/connect?organizationId=${org}`, { user: 'bob', method: 'POST', body: { id: pending.connection.id } });
+    expect(refused.status).toBe(403);
+    expect(((await refused.json()) as any).error).toBe('Only Alice Owner can sign in again to their gmail account.');
+    const forBob = await (await request(`/api/connections?taskId=${taskId}&organizationId=${org}`, { user: 'bob' })).json() as any[];
+    expect(forBob.find(row => row.id === pending.connection.id)).toMatchObject({ canManage: false, waitingOn: 'Alice Owner' });
+    const forAlice = await (await request(`/api/connections?taskId=${taskId}&organizationId=${org}`)).json() as any[];
+    expect(forAlice.find(row => row.id === pending.connection.id)).toMatchObject({ canManage: true });
+    expect(forAlice.find(row => row.id === pending.connection.id).waitingOn).toBeUndefined();
+    const refresh = await request(`/api/connections/${pending.connection.id}/refresh?organizationId=${org}`, { user: 'bob', method: 'POST', body: {} });
+    expect(refresh.status).toBe(403);
+    expect(((await refresh.json()) as any).error).toBe('Only Alice Owner can sign in again to their gmail account.');
     expect(await (await request(`/api/connections/connect?organizationId=${org}`, { method: 'POST', body: { id: pending.connection.id } })).json())
       .toMatchObject({ url: 'https://connect.composio.dev/link/private', connection: { status: 'connecting' } });
     signal.mockClear();
@@ -280,6 +311,29 @@ describe('connection gateway flow', () => {
       ['connection.updated', { requestId: id, connectionId: id, status: 'connecting' }],
       ['connection.updated', { requestId: id, connectionId: id, status: 'disconnected' }],
     ]);
+  });
+  it('refreshes the task’s one card when its agent asks again, and says so (admin_docs #6)', async () => {
+    const ask = async (why: string) => (await (await request('/api/connections/request', { token: agent, method: 'POST', body: { toolkit: 'airtable', why } })).json()) as any;
+    const first = await ask('Read the base');
+    expect(first.refreshed).toBeUndefined();
+    const again = await ask('Read the sales base');
+    expect(again).toMatchObject({ status: 'needs_connection', refreshed: true, connection: { id: first.connection.id, why: 'Read the sales base' } });
+    expect(again.detail).toMatch(/Do not ask again/);
+    // A sign-in nobody finishes: the agent hears that the card stays, and not to ask again.
+    const wasLive = live; live = false;
+    await request(`/api/connections/connect?organizationId=${org}`, { method: 'POST', body: { id: first.connection.id } });
+    const later = Date.now() + 31 * 60_000; vi.spyOn(Date, 'now').mockReturnValue(later);
+    signal.mockClear();
+    expect(await (await request(`/api/connections/${first.connection.id}/refresh?organizationId=${org}`, { method: 'POST', body: {} })).json())
+      .toMatchObject({ status: 'expired', attempt: { endedAt: later } });
+    await vi.waitFor(() => expect(signal.mock.calls.some(call => JSON.stringify(call).includes('do not request it again'))).toBe(true));
+    const rows = await (await request(`/api/connections?taskId=${taskId}&organizationId=${org}`)).json() as any[];
+    expect(rows.filter(row => row.toolkit === 'airtable')).toEqual([expect.objectContaining({ id: first.connection.id, status: 'expired', attempt: { endedAt: later } })]);
+    const reopened = await ask('Read the sales base, please');
+    expect(reopened).toMatchObject({ refreshed: true, connection: { id: first.connection.id, status: 'requested' } });
+    expect(reopened.detail).toMatch(/did not finish/);
+    vi.restoreAllMocks(); live = wasLive;
+    (await service.disconnect(org, first.connection.id, 'alice'));
   });
   it('keeps provider configuration installation-scoped and write-only', async () => {
     expect(routeCapability('PUT', '/api/connections/config')).toBe('settings:write');

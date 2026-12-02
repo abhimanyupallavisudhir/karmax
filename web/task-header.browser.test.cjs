@@ -155,7 +155,7 @@ const attempt = (n, extra = {}) => ({
     await open('checkin');
     await page.locator('[data-attempt-select="a2"]').click();
     await page.waitForSelector('#tf-page');
-    assert.match(await page.evaluate(() => location.pathname), /\/tasks\/a2$/);
+    assert.equal(await page.evaluate(() => location.pathname + location.search), '/test/project/tasks/1?attempt=2', 'the draft attempt at its readable address');
     await page.evaluate(() => document.getElementById('overlay-root').replaceChildren());
 
     // One attempt: no attempt strip, but New attempt remains reachable.

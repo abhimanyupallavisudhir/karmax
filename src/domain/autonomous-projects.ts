@@ -8,6 +8,8 @@
  * gateway and the console.
  */
 
+import { coordinatorRolePrompt } from './coordinator.js';
+
 /** How far the autonomy reaches: one project, or the whole organization (its
  * co-ordinator runs from a project of its own and manages every project). */
 export type AutonomyScope = 'project' | 'organization';
@@ -33,10 +35,6 @@ export interface AutonomyBudget { scope: 'project' | 'organization'; amount: num
 /** $50, until a person changes it. */
 export const AUTONOMY_DEFAULT_BUDGET = { amount: 5000, currency: 'usd' } as const;
 
-/** The Avatār judges: it answers and reviews for anyone's task, and is never an
- * agent someone directs (a main agent, an agent called in with @). */
-export const AUTONOMY_AVATAR_ROLES = ['responder', 'confirm'] as const;
-
 export const AUTONOMY_KEY = (projectId: string) => `autonomy:project:${projectId}`;
 
 /** The wiki page every task of an autonomous project (or organization) inlines. */
@@ -59,7 +57,7 @@ importance: 900
 
 No human works on this ${it} or watches it. You, the other agents and the co-ordinator run it end to end. Nobody will answer a question, approve a request, click a link, read an email or type a code. So never stop to wait for a person: whatever needs doing, find a way to do it yourself.
 
-- **Decisions.** Make them as the owner would, toward the goals in this wiki and the co-ordinator's plan, and record the ones that matter in the wiki. When you need a decision or an approval, end your turn with the question: your Responder and Reviewer are agents acting for the ${it} and answer at once. Never use escalate_to_human or notify a person; nobody will see it.
+- **Decisions.** Make them as the owner would, toward the goals in this wiki and the co-ordinator's plan, and record the ones that matter in the wiki. When you need a decision or an approval, ask for it with pause (needs_input, no minutes): your Responder and Reviewer are agents acting for the ${it} and answer at once. A turn that asks nothing goes to your Reviewer as a report. Never use escalate_to_human or notify a person; nobody will see it.
 - **Accounts.** Look in the vault first (list_credentials). An account that does not exist yet, sign up for yourself, then store it in the vault at once (store_credential) — password, recovery codes and TOTP seed — so every later task can use it.
 - **Email and sign-in codes.** Sign up with the organization's agent mailbox and read codes and links from it (check_agent_mail), or from a connected email account (list_connections). If neither works for a site, create an email account yourself and store it in the vault for that purpose.
 - **Two-factor authentication.** Generate TOTP codes from the seeds in the vault; whenever you turn 2FA on, store the seed first.
@@ -90,7 +88,8 @@ export function autonomyReviewerInstructions(scope: AutonomyScope): string {
   return `No human reviews this ${where(scope)}: you are its last check before the work lands. Confirm when the work does what the task asked, completely, is tested, and is safe to land (no secrets committed, nothing destructive or irreversible beyond what the task asked for). Otherwise revise, saying exactly what to change.`;
 }
 
-/** The co-ordinator's prompt in an autonomous organization: it runs every project. */
+/** The co-ordinator's prompt in an autonomous organization: its role, which
+ * includes running every project (src/domain/coordinator.ts). */
 export function organizationCoordinatorPrompt(): string {
-  return `Run this whole organization: every project in it is yours to start, steer and finish toward the organization's goals in the organization wiki. Create a project for each separate line of work (POST /api/organizations/<this organization>/projects with {"name": …, "autonomous": true} sets one up to run itself, with its own co-ordinator you then start and steer), and keep a page in the organization wiki with the organization's plan and how each project stands.`;
+  return coordinatorRolePrompt('autonomous-organization');
 }

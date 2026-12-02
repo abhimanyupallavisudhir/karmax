@@ -11,7 +11,8 @@ import { Store } from '../src/store/db.js';
 import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
 import { INCLUDED_MODEL_DEFAULT, INCLUDED_MODEL_OPTIONS, includedModel, includedModelKey, includedModelRelativeCost, resetIncludedModelPrices, includedModelOutOfCredit, includedModelView, isIncludedModel,
-  removeIncludedModelKey, saveIncludedModel, syncIncludedModelUsage } from '../src/agent/included-model.js';
+  openRouterCreditRefusal, removeIncludedModelKey, saveIncludedModel, syncIncludedModelUsage } from '../src/agent/included-model.js';
+import { openRouterTurnAuth } from '../src/agent/model-gateways.js';
 import { ComputeCreditExhausted, computeCredit, computeMonth, startComputeTrial } from '../src/world/managed-compute.js';
 import { organizationProfileId } from '../src/agent/profiles.js';
 import { defaultAgentProfile, projectReadiness } from '../src/platform/readiness.js';
@@ -168,6 +169,41 @@ describe('the organization\'s OpenRouter key', () => {
     expect(spent!.message).toMatch(/^Out of credits: your \$5\.00 free trial is used up/);
     expect(keys.get('hash1')!.limit).toBe(2.5);
     await expect(includedModelKey(f.store, f.broker, f.organization.id, T + 3000)).rejects.toBeInstanceOf(ComputeCreditExhausted);
+  });
+
+  it('#1170: a request OpenRouter refuses for credit, with some left, waits for more instead of failing', async () => {
+    // Production: Claude Code on the credit asked for 128,000 output tokens with
+    // $1.97 left on the key; OpenRouter refused every request (402), the turn
+    // was retried three times as an ordinary failure and the sub-task cancelled.
+    const f = await fixture();
+    await startComputeTrial(f.store, f.organization.id, 'owner', T); // $5 of credit: $2.50 at OpenRouter's prices
+    await includedModelKey(f.store, f.broker, f.organization.id, T + 1000);
+    f.spend(1.5); // $3 of credit used, $2 left
+    const refusal = new Error('Claude provider unknown: API Error: 402 This request requires more credits, or fewer max_tokens. '
+      + 'You requested up to 128000 tokens, but can only afford 100000. To increase, visit https://openrouter.ai/settings/keys');
+    // An ordinary failure with credit left is not a wait.
+    expect(await includedModelOutOfCredit(f.store, f.broker, f.organization.id, { taskId: 'task_1' }, T + 2000, new Error('boom'))).toBeUndefined();
+    const spent = await includedModelOutOfCredit(f.store, f.broker, f.organization.id, { taskId: 'task_1' }, T + 2000, refusal);
+    expect(spent).toBeInstanceOf(ComputeCreditExhausted);
+    // It needed 1.28× what was left: $2.56 of credit.
+    expect(spent!.message).toMatch(/^Out of credits: the model's next request may cost up to \$2\.56 of tavya credits; \$2\.00 is left\. /);
+    expect(spent!.message).toMatch(/connect your own agent login or API key in Settings → Agents/);
+    // Auto top-up is asked for what it needed.
+    expect(JSON.parse((await f.store.kvGet(`compute-short:${f.organization.id}`))!)).toMatchObject({ neededMicros: 2_560_000 });
+    // No turn starts on the key, to be refused again, until the credit covers it.
+    await expect(includedModelKey(f.store, f.broker, f.organization.id, T + 3000)).rejects.toBeInstanceOf(ComputeCreditExhausted);
+    await f.store.createComputeTopUp({ id: 'topup_1', organizationId: f.organization.id, creditMicros: 10_000_000, amountCents: 1_000,
+      subscriptionId: 'sub_1', requestedAt: T + 4000 });
+    await f.store.updateComputeTopUp('topup_1', { state: 'paid', settledAt: T + 5000 });
+    expect(await includedModelKey(f.store, f.broker, f.organization.id, T + 6000)).toBe('sk-or-hash1');
+    expect(await f.store.kvGet(`included-model:short:${f.organization.id}`)).toBeUndefined();
+  });
+
+  it('#1170: Claude Code on the credit asks OpenRouter for at most 32,000 output tokens a request', () => {
+    expect(openRouterTurnAuth('claude', 'anthropic/claude-sonnet-5', 'sk-or-x').env).toMatchObject({ CLAUDE_CODE_MAX_OUTPUT_TOKENS: '32000' });
+    expect(openRouterCreditRefusal(new Error('Key limit exceeded'))).toEqual({});
+    expect(openRouterCreditRefusal(new Error('You requested up to 128000 tokens, but can only afford 127143.'))).toEqual({ requested: 128000, affordable: 127143 });
+    expect(openRouterCreditRefusal(new Error('rate limited'))).toBeUndefined();
   });
 
   it('counts its spend against the same credit as tavya\'s computers', async () => {

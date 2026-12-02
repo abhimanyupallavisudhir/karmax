@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { untouchedCeoDraft } from '../src/platform/ceo.js';
+import { coordinatorRolePrompt } from '../src/domain/coordinator.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -67,8 +68,8 @@ describe('autonomous project', () => {
 
     // The Avatār: the most a project grant reaches — Project maintainer here — and every vault credential.
     const avatar = (await f.store.getTask(autonomy.avatarTaskId))!;
-    // Every task of the project may call it, but only to answer and review.
-    expect(avatar.params.avatar).toEqual({ callableBy: ['@project'], roles: ['responder', 'confirm'] });
+    // Every task may call it — tavya's own too: nobody else is there to ask — but only to answer and review.
+    expect(avatar.params.avatar).toEqual({ callableBy: ['@everyone'], roles: ['responder', 'confirm'] });
     expect(String(avatar.params.prompt)).toMatch(/Judge every request on its merits/);
     expect(avatar.params.draft).toBe(true);
     expect(stored(avatar.params)).toMatchObject({ level: 'maintainer', scope: 'projects', projectIds: [f.project.id] });
@@ -126,6 +127,44 @@ describe('autonomous project', () => {
       params: { 'agent:do': { resumeFrom: { taskId: autonomy.avatarTaskId, role: 'do' } } } })).rejects.toThrow(/can't be forked as a task’s agent/);
   });
 
+  it('lets the judge decide for the CEO’s agents’ tasks, as the person behind the CEO, and — callable by Everyone — for a task tavya made for nobody', async () => {
+    const f = await fixture();
+    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id);
+    // A task's agent, as a turn mints it: with its task's human delegation.
+    const turnToken = async (taskId: string) => {
+      const stored = (await f.store.getTask(taskId))!.params._authorization as { principal: string; delegationId?: string; capabilities: string[] };
+      return (await f.tokens.mint({ taskId, profileId: 'do', role: 'do', principal: stored.principal, projectId: f.project.id,
+        organizationId: 'org_personal', ceiling: stored.capabilities, grantorCaps: stored.capabilities,
+        ...(stored.delegationId ? { delegationId: stored.delegationId } : {}) })).token;
+    };
+    const atWork = (task: { id: string; title: string; workflow: string }) => f.store.saveView(task.id, { taskId: task.id, title: task.title,
+      workflow: task.workflow, stage: 'do', status: 'active', messages: [], actions: [], state: {} } as any);
+    // The CEO makes a developer-level task; its agent asks for more: the judge decides, for the owner.
+    const work = await f.api.createTask(await turnToken(autonomy.coordinatorTaskId), { projectId: f.project.id, draft: true,
+      prompt: 'Ship the landing page', authorization: { level: 'developer', scope: 'projects', projectIds: [f.project.id] } });
+    expect(await f.store.taskPersonUserId(work.id)).toBe('owner');
+    await atWork(work);
+    // (The CEO, at work and holding it, is asked first; the judge can decide it too.)
+    expect((await f.api.permissionGrantorsFor(await turnToken(work.id), { capabilities: ['review:approve'] })).avatars.map((avatar) => avatar.id))
+      .toEqual([autonomy.avatarTaskId]);
+    // GitHub recovery acts for no person: in an autonomous project the judge
+    // decides its asks too (Everyone); with Callable by people only, nobody does.
+    const { token: system } = await f.tokens.mintPrincipal('system:github-recovery', ['*'], f.project.id, 60_000, 'org_personal');
+    const repair = await f.api.createTask(system, { projectId: f.project.id, draft: true, prompt: 'Repair the workflow' });
+    expect(await f.store.taskPersonUserId(repair.id)).toBeUndefined();
+    await atWork(repair);
+    const held = await f.authorization.capabilities('user:dev', f.project.id, 'org_personal');
+    const agent = (await f.tokens.mint({ taskId: repair.id, profileId: 'do', role: 'do', principal: 'system:github-recovery',
+      projectId: f.project.id, organizationId: 'org_personal', ceiling: held, grantorCaps: held })).token;
+    const grantors = await f.api.permissionGrantorsFor(agent, { capabilities: ['review:approve'] });
+    expect(grantors.avatars.map((avatar) => avatar.id)).toEqual([autonomy.avatarTaskId]);
+    expect(grantors.default).toBe(`avatar:${autonomy.avatarTaskId}`);
+    await f.api.updateArmedParams(f.owner, autonomy.avatarTaskId, { avatar: { callableBy: ['@project'], roles: ['responder', 'confirm'] } }, { keepArmed: false });
+    expect((await f.api.permissionGrantorsFor(agent, { capabilities: ['review:approve'] })).avatars).toEqual([]);
+    await expect(f.api.requestPermission(agent, { capabilities: ['review:approve'], reason: 'Approve the fix',
+      audience: [`avatar:${autonomy.avatarTaskId}`] })).rejects.toThrow(/no person is behind it/);
+  });
+
   it('keeps a budget someone already chose', async () => {
     const f = await fixture();
     await f.store.setSettings(f.project.id, 'payments', { budget: 0, currency: 'eur' });
@@ -144,7 +183,7 @@ describe('autonomous project', () => {
     const asked = await f.api.requestPermission(agent, { capabilities: ['review:approve'], reason: 'Approve my own release review' });
     expect(asked).toMatchObject({ status: 'needs_approval', audience: [`avatar:${autonomy.avatarTaskId}`] });
     const decider = (await f.store.listTasks(f.project.id)).find((candidate) => candidate.title.endsWith('decide permission request'))!;
-    expect(decider.params).toMatchObject({ _avatarRole: 'confirm', 'agent:do': { resumeFrom: { taskId: autonomy.avatarTaskId } } });
+    expect(decider.params).toMatchObject({ _avatarRole: 'decide', 'agent:do': { resumeFrom: { taskId: autonomy.avatarTaskId } } });
     expect(String(decider.params.prompt)).toMatch(/Approve my own release review/);
   });
 
@@ -178,7 +217,7 @@ describe('autonomous project', () => {
     await f.api.routeConnectionRequest(agent, { id: 'conn_1', organizationId: 'org_personal', toolkit: 'gmail', label: 'gmail', projectIds: [],
       taskId: task.id, why: 'to answer customers', status: 'requested', createdAt: Date.now(), updatedAt: Date.now() });
     const decider = (await f.store.listTasks(f.project.id)).find((candidate) => candidate.title.endsWith('decide app connection request'))!;
-    expect(decider.params).toMatchObject({ _avatarRole: 'confirm' });
+    expect(decider.params).toMatchObject({ _avatarRole: 'decide' });
     const prompt = String(decider.params.prompt);
     expect(prompt).toMatch(/gmail/);
     expect(prompt).toMatch(/to answer customers/);
@@ -208,7 +247,7 @@ describe('autonomous project', () => {
     // Only the project's own CEO is left, as untouched as it was: no Avatār, and no CEO with its authority.
     const left = (await f.store.listTasks(f.project.id)).filter((task) => task.params.avatar || task.params.coordinator);
     expect(left).toHaveLength(1);
-    expect(untouchedCeoDraft(left[0]!)).toBe(true);
+    expect(await untouchedCeoDraft(f.store, left[0]!)).toBe(true);
     expect(await f.store.getSettings(f.project.id, '__common__')).toEqual({ otherAttempts: 'keep' });
     f.api.saveWikiPageResolved = original;
     expect((await f.api.makeAutonomous(f.owner, f.project.id)).scope).toBe('project');
@@ -221,11 +260,13 @@ describe('autonomous organization', () => {
     const autonomy = await f.api.makeAutonomous(f.owner, f.project.id, 'organization');
     expect(autonomy.wikiPage).toEqual({ scope: 'organization', path: AUTONOMY_WIKI_PATH });
     const avatar = (await f.store.getTask(autonomy.avatarTaskId))!;
-    expect(avatar.params.avatar).toEqual({ callableBy: ['@project'], roles: ['responder', 'confirm'] });
+    expect(avatar.params.avatar).toEqual({ callableBy: ['@everyone'], roles: ['responder', 'confirm'] });
     expect(stored(avatar.params)).toMatchObject({ level: 'superadmin', scope: 'organization' });
     expect(stored(avatar.params).capabilities).toEqual(expect.arrayContaining(['project:create', 'payment:write', 'credential:reveal']));
     const coordinator = (await f.store.getTask(autonomy.coordinatorTaskId))!;
-    expect(String(coordinator.params.prompt)).toMatch(/Run this whole organization/);
+    // Its role runs the organization and makes projects that run themselves; untouched, it keeps up with the role text.
+    expect(coordinator.params.prompt).toBe(coordinatorRolePrompt('autonomous-organization'));
+    expect(coordinator.params._rolePrompt).toMatchObject({ kind: 'autonomous-organization' });
     expect(stored(coordinator.params)).toMatchObject({ principal: 'user:owner', level: 'superadmin', scope: 'organization' });
     // The organization's payment defaults carry the $50, so every project's tasks start from it.
     expect(autonomy.budget).toEqual({ scope: 'organization', amount: 5000, currency: 'usd' });

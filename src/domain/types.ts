@@ -7,6 +7,9 @@
 
 import type { FollowUpTrigger, TaskTrigger, TriggerState } from './triggers.js';
 import type { HostedPlanId } from './entitlements.js';
+import type { TodoList } from './todos.js';
+import type { BookmarkView } from './bookmarks.js';
+import type { StepTurn } from './agent-steps.js';
 export type { FollowUpTrigger, TaskTrigger, TriggerState } from './triggers.js';
 
 /**
@@ -15,7 +18,7 @@ export type { FollowUpTrigger, TaskTrigger, TriggerState } from './triggers.js';
  * data but are not admitted by the current provider registry. Model vendors are
  * separate profile properties because OpenCode can use many of them.
  */
-export type Provider = 'claude' | 'codex' | 'opencode' | 'kimi' | 'grok' | 'mock';
+export type Provider = 'claude' | 'codex' | 'opencode' | 'kimi' | 'grok' | 'antigravity' | 'mock';
 
 export type AgentRole = 'do' | 'merge' | 'resolve' | 'confirm' | 'responder' | (string & {});
 
@@ -121,6 +124,10 @@ export interface Avatar {
   forksMayBeAvatars: boolean;
   /** The roles its forks may play; empty: any. */
   roles: string[];
+  /** The project's judge (wiki features/avatars § The judge): what it is
+   * forked for is exactly its duties, while it decides — its roles are only
+   * their ceiling. Absent on any other Avatār. */
+  duties?: { approves: boolean; answers: boolean; reviews: boolean };
   authorization: AuthorizationSelection & {
     profileId: string;
     capabilities: string[];
@@ -353,13 +360,22 @@ export interface NativePushDevice extends PushDeviceBase {
   platform: 'android' | 'ios';
 }
 
-/** One of a person's devices receiving push. */
-export type PushSubscriptionRecord = WebPushDevice | NativePushDevice;
+/** A desktop app (wiki features/desktop-apps): reached over the person's own
+ * `/ws` connections that announced this device's id, while the app runs. Its
+ * `key` is a random id the app keeps, so registering again keeps the row. */
+export interface DesktopPushDevice extends PushDeviceBase {
+  kind: 'desktop';
+  key: string;
+}
 
-/** What subscribing a device sends: a browser's subscription, or a phone's FCM token. */
+/** One of a person's devices receiving push. */
+export type PushSubscriptionRecord = WebPushDevice | NativePushDevice | DesktopPushDevice;
+
+/** What subscribing a device sends: a browser's subscription, a phone's FCM token, or a desktop app's key. */
 export type PushSubscriptionInput =
   | { kind?: 'web'; endpoint: string; keys: { p256dh: string; auth: string }; label?: string }
-  | { kind: 'fcm'; token: string; platform: 'android' | 'ios'; label?: string; replaces?: string };
+  | { kind: 'fcm'; token: string; platform: 'android' | 'ios'; label?: string; replaces?: string }
+  | { kind: 'desktop'; key: string; label?: string };
 
 export interface OrganizationIdentityPolicy {
   organizationId: string;
@@ -1145,6 +1161,14 @@ export interface GitHubMergeAuthorization {
   /** Concise provider-owned wait reason for task summaries. Detailed evidence
    * remains in `detail`. */
   waitReason?: string;
+  /** A wait on a failure the target shares: the task repairing it. */
+  repairTask?: { id: string; num?: number; url: string };
+  /** What a person reads about it: what failed, whether it is the proposal's
+   * fault, and links. `detail` may carry the full diagnostics for the agent. */
+  brief?: string;
+  /** A hold on a CI failure (`needs-human`): a person may Retry CI (Confirm)
+   * or send it to the agent, which then gets `repair` (the full diagnostics). */
+  ci?: { repair: string };
   /** Project members whose live GitHub role currently permits a merge request. */
   eligibleUserIds?: string[];
   /** Why landing returned to Do, and whether the already-recorded intent
@@ -1578,8 +1602,10 @@ export interface Message {
    * while the same output is also kept as an `AgentActivity` for the live UI.
    * Linking the two lets presentation de-duplicate by identity instead of
    * comparing prose (which is brittle across line-ending/format normalization).
+   * `parts`: every item a reply made of several joins (its closing text around
+   * open_pr or pause, src/agent/turn-answer.ts), `id` being the last.
    */
-  sourceActivity?: { turnId: string; id: string; attempt: number };
+  sourceActivity?: { turnId: string; id: string; attempt: number; parts?: string[] };
   /**
    * Who said it, in one shared multi-agent conversation (software-dev ≥1.27).
    * Agent messages carry the participant key (`do`, `responder`, `confirm`,
@@ -1629,6 +1655,8 @@ export interface AgentActivity {
   title: string;
   /** Optional bounded detail (command output, tool arguments/result, progress). */
   detail?: string;
+  /** A sub-agent the harness runs did it, not the task's agent: never part of its answer. */
+  bySubagent?: true;
 }
 
 /**
@@ -1663,6 +1691,9 @@ export interface ReviewAction {
   operation?: 'approve' | 'deny';
   /** Set when served: its spend request was already decided, so nobody is asked any more. */
   resolved?: 'approved' | 'denied';
+  /** Set when served: the saved copy (its artifact id, which names its content)
+   * an `open` file shows now, so a page can tell that it was attached again. */
+  artifact?: string;
 }
 
 export interface ReviewInfo {
@@ -1678,8 +1709,12 @@ export interface ReviewInfo {
   summary?: string;
   links?: { label: string; url: string }[];
   diff?: string;
-  /** Files changed vs base (auto-derived from git so Review always shows them). */
+  /** Files changed vs base (auto-derived from git so Review always shows them);
+   * bounded, never tavya's own `.karmax-injection` (src/domain/changed-files.ts). */
   changedFiles?: string[];
+  /** How many files changed, also those `changedFiles` leaves out: the one
+   * count every view shows. Absent on views from before it existed. */
+  changedFileCount?: number;
   /** Agent-authored rich HTML, rendered in a sandboxed iframe (§10.2 tier 4). */
   html?: string;
   /**
@@ -1810,6 +1845,9 @@ export interface AgentSpec {
   resumeFrom?: {
     taskId?: string;
     role?: string;
+    /** Fork `taskId` at this message of its conversation, not whole: after the
+     * turn that said it, or before someone else's message (`forkCut`). */
+    at?: string;
     /** A native provider id when the Karmax console is host-local. A public
      * share URL (src/agent/conversation-shares.ts) given here is read when the task
      * is saved and replaced by `upload` (src/agent/conversation-sources.ts). */
@@ -1917,6 +1955,8 @@ export type AccountWaitReason = 'planning' | 'held' | 'quota' | 'slot' | 'login'
 export interface ChildTaskSummary {
   id: string;
   num?: number;
+  /** Set when it is another attempt than its task's principal: `num` alone opens that one. */
+  attempt?: number;
   title: string;
   workflow: string;
   /** `approvalRequests` is the gateway's projection, as on a task-list row. */
@@ -1940,7 +1980,9 @@ export interface ForkTaskSummary extends ChildTaskSummary {
  *  the newest of its conversation events up to `until`. */
 export interface InheritedConversation {
   taskId: string;
+  projectId: string;
   num?: number;
+  attempt?: number;
   title: string;
   role: string;
   until: number;
@@ -1948,6 +1990,10 @@ export interface InheritedConversation {
   participants?: TaskParticipant[];
   messages: Message[];
   events: (KarmaxEvent & { seq: number })[];
+  /** The turns some of whose steps are not in `events` (src/platform/step-window.ts). */
+  turns: StepTurn[];
+  /** Ids of its `messages` bookmarked in that task (wiki features/bookmarks): shown in the fork, read-only. */
+  bookmarks?: string[];
 }
 
 export interface TaskView {
@@ -1987,6 +2033,14 @@ export interface TaskView {
    * even for a task not currently in the loaded list. Not produced by the workflow.
    */
   notes?: string;
+  /** Its to-do list as the reader sees it (wiki features/task-todos), mirrored
+   *  from the database; absent while it has never had an item and no Review waits on them. */
+  todos?: TodoList;
+  /** Its bookmarked messages (wiki features/bookmarks), in conversation order, without
+   *  their text; read from the database, never produced by the workflow. */
+  bookmarks?: BookmarkView[];
+  /** The reader may add and remove bookmarks (task:conversation:message). */
+  mayBookmark?: true;
   messages: Message[];
   /**
    * Per-role conversation transcripts. `messages` above is
@@ -2071,18 +2125,25 @@ export interface TaskView {
     /** `human`: why people are asked. `input` (default) is an agent's question;
      * `error` a failure automatic recovery could not fix (the stage is kept —
      * there is no Escalated stage from software-dev 1.27); `authorization` and
-     * `merge` an authority the task lacks.
+     * `merge` an authority the task lacks; `ci` a CI failure landing could
+     * not settle by itself (Retry CI is Confirm, or send it to the agent).
      * `account`: why no model login is given yet (the account coordinator's
      * answer, read when the view is served): `planning`, `held` (for
      * higher-priority work), `quota` (none has quota left until a reset),
      * `slot` (every one with quota runs all it may), `login` (none usable). */
-    reason?: 'input' | 'error' | 'authorization' | 'merge' | AccountWaitReason;
+    reason?: 'input' | 'error' | 'authorization' | 'merge' | 'ci' | AccountWaitReason;
+    /** `github`: the task repairing the failure this wait is about. */
+    repairTask?: { id: string; num?: number; url: string };
     /** `confirm`: the task whose agent reviews this one live (ConfirmLayer.live);
      * only it may answer, with respond_to_sub_task. */
     reviewerTask?: string;
     /** Durable jobs this wait watches (a `job` wait, or an ask that also waits
      * on jobs): their world must keep running, or parking it freezes them. */
     jobs?: string[] };
+  /** In Review: the task whose agent reviews this one (ConfirmLayer.live), while
+   * it may still decide with respond_to_sub_task — asked itself, or while a fork
+   * of it reviews (the first decision wins). */
+  reviewerTask?: string;
   /** Live model-turn admission/execution state, separate from account leasing. */
   agentTurn?: { turnId: string; role: AgentRole; provider?: Provider; state: 'waiting-slot' | 'running' };
   pointOfNoReturnPassed?: boolean;
@@ -2420,17 +2481,18 @@ export interface SubTaskResponse {
 
 /** An agent's request to end its turn and be resumed later: when every listed
  * durable job has exited, when a message arrives, or after `minutes` —
- * whichever comes first. Without jobs it is a timed pause. */
+ * whichever comes first. Without jobs it is a timed pause. An ask
+ * (`needsInput`) without jobs may omit `minutes`: it waits until answered. */
 export interface AgentWait {
-  minutes: number;
+  minutes?: number;
   jobs?: string[];
   /** The names the agent gave those jobs (`start_job`'s `name`), for people. */
   jobNames?: string[];
   /** The agent is waiting on an answer, not just on time: the task parks as
    * Needs input and asks `audience` (default: the task's ordinary input route —
    * a sub-task's parent, a configured Responder, or its creator),
-   * and `minutes` becomes the deadline after which the agent carries on without
-   * it. `message` defaults to the turn's final response. */
+   * and `minutes`, when given, becomes the deadline after which the agent
+   * carries on without it. `message` defaults to the turn's final response. */
   needsInput?: { message?: string; audience?: HumanAudience; urgency?: Urgency };
 }
 

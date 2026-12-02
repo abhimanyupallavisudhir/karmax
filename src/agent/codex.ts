@@ -4,6 +4,7 @@ import { readOpenAiResponse, readStreamOnceMore } from './api-streams.js';
 import { currentTiming, timed } from '../timing/index.js';
 import { platformMcpSpec } from '../autonomy/config-homes.js';
 import { selectedCodexMcpFlags } from '../mcp/connections/codex-selection.js';
+import { MCP_TOOL_TIMEOUT_SEC } from '../mcp/connections/runtime.js';
 import { apiMcpTools } from '../mcp/connections/client.js';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -15,6 +16,7 @@ import { PLATFORM_TOOL_SCHEMAS, SDK_CONTROL_TOOL_SCHEMAS, TOOL_SCHEMAS, COMPUTER
 import { AskToolset, isComputerlessWorld, loginNeedsComputer, platformOnlyHarness } from './computerless.js';
 import { CONTROL_SERVER_NAME, controlMcpServerSpec, startControlBridge } from './control-bridge.js';
 import { codexReasoningEffort } from './effort.js';
+import { CODEX_FALLBACK_DEFAULT_MODEL, listCodexModels, resolveCodexModel } from './codex-models.js';
 import { openaiUserContent, materializeImageFiles } from './images.js';
 import { messagesToDeliver, conversationToPromptText } from './history.js';
 import { scrubbedEnv } from '../autonomy/config-homes.js';
@@ -36,12 +38,13 @@ import {
   type ProviderFailureMetadata,
   SandboxProviderFailure,
   toolsUnavailableActivity,
+  modelReplacedActivity,
   toolsUnavailableNotice,
 } from './limits.js';
 import { CodexAppServerClient } from './codex-app-server-client.js';
 import { activityDetail, codexItemActivity, toolActivityDetail } from './activity.js';
 import { ensureRemoteCodexSessionTools, isRemoteAgentWorld, remoteAgentEnv, seedRemoteAgentHome,
-  spawnRemoteAgentProcess, syncRemoteAgentHomeBestEffort } from './remote-process.js';
+  spawnRemoteAgentProcess, syncRemoteAgentHomeBestEffort, turnAgent } from './remote-process.js';
 import { worldWorkingDirectory } from '../world/types.js';
 import { prepareCodexHistory } from './codex-history.js';
 import { readLocalCodexHistory, installLocalCodexSnapshot, publishLocalCodexHistory } from './codex-history-files.js';
@@ -66,9 +69,17 @@ import { BRAND } from '../domain/brand.js';
  *     is kept as a fallback (`KARMAX_CODEX_USE_EXEC=1`, or older CLIs without app-server).
  */
 
+/** Lines Codex prints on every start that say nothing about a failure: with
+ * no system bubblewrap it warns, in red, and uses its bundled one (tavya
+ * bypasses Codex's sandbox anyway). Left in, it filled the failure tail and
+ * read as the cause of two unrelated refusals (2026-10-12, tavya-error
+ * 3cf7e3b3d723746a). */
+const HARMLESS_STDERR = [/Codex could not find bubblewrap on PATH/];
+
 /** The end of a CLI's stderr as plain text, for a failure message. */
 function stderrTail(stderr: string, maxBytes: number): string {
-  return utf8Tail(stripAnsi(stderr), maxBytes).trim();
+  const lines = stripAnsi(stderr).split('\n').filter((line) => !HARMLESS_STDERR.some((pattern) => pattern.test(line)));
+  return utf8Tail(lines.join('\n'), maxBytes).trim();
 }
 
 /** Responses-API function tools: every provider-neutral schema, flat-shaped.
@@ -312,7 +323,8 @@ export class CodexAdapter implements AgentAdapter {
     const apiKey = input.resolvedAuth?.apiKey ?? process.env.OPENAI_API_KEY;
     if (!apiKey) throw new Error('CodexAdapter: OPENAI_API_KEY not set');
     const baseUrl = process.env.KARMAX_OPENAI_BASE_URL ?? 'https://api.openai.com/v1';
-    const model = input.profile.model ?? 'gpt-5.5';
+    // The metered API has no login catalog to ask for a default.
+    const model = input.profile.model ?? CODEX_FALLBACK_DEFAULT_MODEL;
     (await (await currentTiming())?.mark('provider.selected', { provider: 'codex', model }));
     // Without a computer: tavya's own tools only, and no MCP server to start.
     const computerless = isComputerlessWorld(input.world);
@@ -517,15 +529,18 @@ export class CodexAdapter implements AgentAdapter {
     const cmd = process.env.KARMAX_CODEX_EXEC_CMD ?? localProviderCli('codex');
     const gateway = input.resolvedAuth?.gateway;
     // The model as the gateway names it (OpenRouter: openai/gpt-6.1-sol); its effort by Codex's own name.
-    const model = gateway?.model ?? input.profile.model ?? undefined;
+    // On a login, the one it lists (resolveCodexModel, after the handshake).
+    let model = gateway?.model ?? input.profile.model ?? undefined;
     (await (await currentTiming())?.mark('provider.selected', { provider: 'codex', model }));
-    const effort = codexReasoningEffort(input.profile.model ?? 'gpt-5.5', input.profile.effort);
+    let effort = codexReasoningEffort(input.profile.model ?? CODEX_FALLBACK_DEFAULT_MODEL, input.profile.effort);
     const cwd = worldWorkingDirectory(runtimeWorld.handle);
     // CODEX_HOME = the leased config home (its auth.json holds the subscription
     // login). scrubbedEnv also strips OPENAI_API_KEY so a stray key can't shadow it.
     const remote = isRemoteAgentWorld(runtimeWorld);
     const remoteHome = remote
-      ? await timed('bootstrap.home', () => seedRemoteAgentHome(runtimeWorld, 'codex', input.resolvedAuth?.configHome ?? '', input.session, input.profile.mcpConnections === undefined && !platformOnly ? undefined : 'none', undefined, input.toolsOptional))
+      ? await timed('bootstrap.home', () => seedRemoteAgentHome(runtimeWorld, 'codex', input.resolvedAuth?.configHome ?? '', input.session, {
+        ...(input.profile.mcpConnections === undefined && !platformOnly ? {} : { browser: 'none' as const }),
+        toolsOptional: input.toolsOptional, agent: turnAgent(input, ctx) }))
       : undefined;
     const surface = codexToolSurface({ platformOnly, remote });
     const dynamicTools = surface.dynamicTools;
@@ -567,7 +582,7 @@ export class CodexAdapter implements AgentAdapter {
     // Detached group is the fallback; the inherited custody marker crosses groups.
     const startupEnd = (await (await currentTiming())?.start('process.startup'));
     const child: any = remote
-      ? spawnRemoteAgentProcess({ world: runtimeWorld, provider: 'codex', command: cmd, args: ['app-server', ...mcpFlags, ...gatewayFlags], cwd, env, signal: ctx.signal })
+      ? spawnRemoteAgentProcess({ world: runtimeWorld, provider: 'codex', agent: turnAgent(input, ctx), command: cmd, args: ['app-server', ...mcpFlags, ...gatewayFlags], cwd, env, signal: ctx.signal })
       : spawn(cmd, ['app-server', ...mcpFlags, ...gatewayFlags], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
     if (child.pid) registerAgent({ pid: child.pid, cmd: path.basename(cmd), provider: 'codex', taskId: input.world.handle.id, role: input.role, owner: process.pid, ...(custody ? { custodyId: custody.custodyId } : {}), startedAt: Date.now() });
     const client = new CodexAppServerClient(child.stdin!, child.stdout!);
@@ -649,7 +664,7 @@ export class CodexAdapter implements AgentAdapter {
     // re-emitted thread total is never counted twice.
     const reportedUsage = new ReportedUsage();
     const ownTurns = new Set<string>();
-    let countedThreadTotal: number | undefined;
+    const countedThreadTotals = new Map<string, number>();
     const mcpStartup: any[] = [];
     // Codex Apps is a provider-managed, optional MCP. Its OAuth token has a
     // separate lifecycle from the ChatGPT/Codex login in CODEX_HOME. In
@@ -719,12 +734,19 @@ export class CodexAdapter implements AgentAdapter {
     };
 
     const notificationTrace = await currentTiming();
+    // A sub-agent's thread reports everything on this same connection — its items,
+    // and its own turn/started, turn/completed and error (Codex 0.171.0, recorded in
+    // tests/fixtures/codex-subagent-events.json). Only the main thread's turn is the
+    // turn this activity runs, steers and stops; a sub-agent finishing ends nothing.
+    const bySubagent = (params: any) => !!threadId && !!params?.threadId && params.threadId !== threadId;
     client.onNotification((method, params) => {
       void notificationTrace?.markOnce('provider.first-event');
       switch (method) {
         case 'turn/started':
+          // A sub-agent's turn runs within ours: its tokens are this turn's too.
+          if (params?.turn?.id) ownTurns.add(params.turn.id);
+          if (bySubagent(params)) break;
           currentTurnId = params?.turn?.id ?? currentTurnId;
-          if (currentTurnId) ownTurns.add(currentTurnId);
           turnActive = true;
           break;
         case 'account/rateLimits/updated':
@@ -732,8 +754,9 @@ export class CodexAdapter implements AgentAdapter {
           break;
         case 'thread/tokenUsage/updated': {
           const threadTotal = params?.tokenUsage?.total?.totalTokens;
-          if (!ownTurns.has(params?.turnId) || threadTotal === countedThreadTotal) break;
-          countedThreadTotal = threadTotal;
+          const usageThread = String(params?.threadId ?? threadId);
+          if (!ownTurns.has(params?.turnId) || threadTotal === countedThreadTotals.get(usageThread)) break;
+          countedThreadTotals.set(usageThread, threadTotal);
           const round = reportedUsage.addCodexCli(params.tokenUsage.last);
           void notificationTrace?.mark('provider.usage', round);
           break;
@@ -743,20 +766,20 @@ export class CodexAdapter implements AgentAdapter {
           if (params?.item?.type === 'commandExecution' && typeof params.item.command === 'string') ctx.emit(`$ ${params.item.command}`);
           {
             const activity = codexItemActivity(params?.item, 'started');
-            if (activity) ctx.emitActivity(activity);
+            if (activity) ctx.emitActivity(bySubagent(params) ? { ...activity, bySubagent: true } : activity);
           }
           break;
         case 'item/agentMessage/delta':
           // Token deltas (LT-5): publish the message's growing text; its
           // item/completed below records the message itself.
-          if (typeof params?.delta === 'string' && params.delta) {
+          if (typeof params?.delta === 'string' && params.delta && !bySubagent(params)) {
             if (streamingItem !== String(params.itemId)) { streamingItem = String(params.itemId); streamingText = ''; }
             streamingText += params.delta;
             ctx.emit(streamingText, 'assistant');
           }
           break;
         case 'item/completed':
-          if (params?.item?.type === 'agentMessage' && typeof params.item.text === 'string' && params.item.text) {
+          if (params?.item?.type === 'agentMessage' && typeof params.item.text === 'string' && params.item.text && !bySubagent(params)) {
             finalText = params.item.text;
             if (finalText !== streamingText) ctx.emit(finalText, 'assistant');
             streamingItem = undefined;
@@ -764,7 +787,7 @@ export class CodexAdapter implements AgentAdapter {
           }
           {
             const activity = codexItemActivity(params?.item, 'completed');
-            if (activity) ctx.emitActivity(activity);
+            if (activity) ctx.emitActivity(bySubagent(params) ? { ...activity, bySubagent: true } : activity);
           }
           break;
         case 'item/mcpToolCall/progress':
@@ -774,6 +797,7 @@ export class CodexAdapter implements AgentAdapter {
             phase: 'updated',
             title: 'Tool call',
             ...(activityDetail(params?.message) ? { detail: activityDetail(params.message) } : {}),
+            ...(bySubagent(params) ? { bySubagent: true } : {}),
           });
           break;
         case 'mcpServer/startupStatus/updated':
@@ -795,6 +819,8 @@ export class CodexAdapter implements AgentAdapter {
           });
           break;
         case 'turn/completed':
+          // The main agent sees how its sub-agent ended (a collabAgentToolCall item).
+          if (bySubagent(params)) break;
           terminalStatus = String(params?.turn?.status ?? 'missing');
           terminalReason = params?.turn?.error?.message ?? params?.turn?.reason;
           if (terminalStatus !== 'completed') {
@@ -812,6 +838,17 @@ export class CodexAdapter implements AgentAdapter {
           break;
         case 'error': {
           const blob = JSON.stringify(params ?? {});
+          // A sub-agent's failure is the main agent's to handle, not the end of its
+          // turn. A usage limit of the shared login also fails the main thread's
+          // next request, and is classified there.
+          if (bySubagent(params)) {
+            const detail = activityDetail(params?.error?.message ?? params?.error);
+            if (params?.willRetry !== true) ctx.emitActivity({
+              id: `codex-subagent-error-${String(params?.turnId ?? params?.threadId)}`,
+              kind: 'error', phase: 'failed', title: 'Sub-agent error', bySubagent: true, ...(detail ? { detail } : {}),
+            });
+            break;
+          }
           // The app-server reports optional Codex Apps startup failures on the
           // same top-level `error` channel as model failures. It can continue the
           // model turn without that MCP, so leave the already-emitted MCP status
@@ -944,8 +981,18 @@ export class CodexAdapter implements AgentAdapter {
           await ctx.emitActivity?.(toolsUnavailableActivity(missing));
         }
       }) : undefined;
-      const [, ready] = await Promise.allSettled([accountHealth, readiness]);
+      // The models this login can run: OpenAI refuses it any other. A gateway
+      // serves what its operator listed, and has no login to ask.
+      const catalog = gateway ? Promise.resolve([]) : timed('provider.models', () =>
+        listCodexModels(client, { timeoutMs: 5_000, includeHidden: true })).catch(() => []);
+      const [, ready, models] = await Promise.allSettled([accountHealth, readiness, catalog]);
       if (ready.status === 'rejected') throw ready.reason;
+      if (!gateway) {
+        const resolved = resolveCodexModel(input.profile.model, models.status === 'fulfilled' ? models.value : [], input.allowedModels);
+        model = resolved.model;
+        effort = codexReasoningEffort(model ?? CODEX_FALLBACK_DEFAULT_MODEL, input.profile.effort);
+        if (resolved.replaced) await ctx.emitActivity?.(modelReplacedActivity(resolved.replaced, model!));
+      }
 
       const sessionEnd = (await (await currentTiming())?.start('provider.session.prepare'));
       // ── Thread: resume the prior one, or start fresh (systemPrompt → developer
@@ -1120,9 +1167,10 @@ export class CodexAdapter implements AgentAdapter {
       input = { ...input, session: await ensureLocalCodexSessionTools(home, input.session) };
     }
     const cmd = process.env.KARMAX_CODEX_EXEC_CMD ?? localProviderCli('codex');
-    const model = input.profile.model ?? 'gpt-5.5';
+    // No model: `codex exec` runs the login's default.
+    const model = input.profile.model;
     (await (await currentTiming())?.mark('provider.selected', { provider: 'codex', model }));
-    const effort = codexReasoningEffort(model, input.profile.effort);
+    const effort = codexReasoningEffort(model ?? CODEX_FALLBACK_DEFAULT_MODEL, input.profile.effort);
     const cwd = worldWorkingDirectory(input.world.handle);
     // CODEX_HOME = the leased config home (its auth.json holds the subscription
     // login). scrubbedEnv also strips OPENAI_API_KEY so a stray key can't shadow it.
@@ -1167,6 +1215,8 @@ export class CodexAdapter implements AgentAdapter {
       flags.push('-c', `mcp_servers.${CONTROL_SERVER_NAME}.args=${JSON.stringify(spec.args)}`);
       for (const [name, value] of Object.entries(spec.env))
         flags.push('-c', `mcp_servers.${CONTROL_SERVER_NAME}.env.${name}=${JSON.stringify(value)}`);
+      // execute_connection_tool may wait minutes for a person (wiki features/mcp-elicitation); Codex's default is 60 s.
+      flags.push('-c', `mcp_servers.${CONTROL_SERVER_NAME}.tool_timeout_sec=${MCP_TOOL_TIMEOUT_SEC}`);
     }
     // Image attachments: `codex exec -i <FILE>` (and `exec resume -i <FILE>`) take
     // real file paths, so materialize the referenced attachments to a temp dir and
