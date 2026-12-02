@@ -17,9 +17,10 @@ import { VaultItems } from '../src/autonomy/vault-items.js';
 
 /**
  * An autonomous project (wiki features/autonomy): nobody is asked anything.
- * The Responder and the Reviewer fork one Avatār holding the project's full
- * authority, a `default` wiki page says there is no human, and a permanent
- * co-ordinator draft — forking the same Avatār — waits to be run.
+ * One Avatār holding the project's full authority approves requests, the
+ * Responder and the Reviewer are plain agents, a `default` wiki page says
+ * there is no human, and a permanent co-ordinator draft — holding the same
+ * authority — waits to be run.
  */
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
@@ -61,15 +62,17 @@ async function agentToken(f: Awaited<ReturnType<typeof fixture>>, taskId: string
 const stored = (params: Record<string, unknown>) => params._authorization as { principal?: string; level?: string; scope?: string; projectIds?: string[]; capabilities?: string[] };
 
 describe('autonomous project', () => {
-  it('sets up a judging Avatār with the project’s full authority, agent Responder and Reviewer forking it, a $50 budget and a co-ordinator draft', async () => {
+  it('sets up an Avatār with the project’s full authority that approves requests, plain agent Responder and Reviewer, a $50 budget and a co-ordinator draft', async () => {
     const f = await fixture();
     const autonomy = await f.api.makeAutonomous(f.owner, f.project.id);
     expect(autonomy).toMatchObject({ scope: 'project', wikiPage: { scope: 'project', path: AUTONOMY_WIKI_PATH } });
 
     // The Avatār: the most a project grant reaches — Project maintainer here — and every vault credential.
     const avatar = (await f.store.getTask(autonomy.avatarTaskId))!;
-    // Every task may call it — tavya's own too: nobody else is there to ask — but only to answer and review.
-    expect(avatar.params.avatar).toEqual({ callableBy: ['@everyone'], roles: ['responder', 'confirm'] });
+    // Every task may call it — tavya's own too: nobody else is there to ask — but only to decide requests.
+    expect(avatar.params.avatar).toEqual({ callableBy: ['@everyone'], roles: ['confirm'] });
+    expect(avatar.params.judge).toEqual({ approves: true });
+    expect(String(avatar.params.prompt)).not.toMatch(/answer questions|review work/);
     expect(String(avatar.params.prompt)).toMatch(/Judge every request on its merits/);
     expect(avatar.params.draft).toBe(true);
     expect(stored(avatar.params)).toMatchObject({ level: 'maintainer', scope: 'projects', projectIds: [f.project.id] });
@@ -77,11 +80,10 @@ describe('autonomous project', () => {
     expect(stored(avatar.params).capabilities).not.toContain('payment:write');
     expect((await f.store.listAvatars(f.project.id)).map((a) => a.id)).toEqual([avatar.id]);
 
-    // Task defaults: the Responder and the one Review layer are agents forking it.
+    // Task defaults: the Responder and the Reviewer are plain agents (the default agent; the wiki page says there is no human).
     const common = (await f.store.getSettings(f.project.id, '__common__'))!;
-    const fork = { resumeFrom: { taskId: avatar.id, role: 'do' } };
-    expect(common.responder).toMatchObject({ kind: 'agent', ...fork, prompt: expect.stringMatching(/No human works on this project/) });
-    expect(common.confirm).toEqual({ layers: [{ kind: 'agent', ...fork, prompt: expect.stringMatching(/No human reviews this project/) }] });
+    expect(common.responder).toEqual({ kind: 'agent' });
+    expect(common.confirm).toEqual({ layers: [{ kind: 'agent', maxRevisions: 3 }] });
 
     // $50 by default, in the project's payment defaults, until someone changes it.
     expect(autonomy.budget).toEqual({ scope: 'project', amount: 5000, currency: 'usd' });
@@ -109,7 +111,7 @@ describe('autonomous project', () => {
     expect((await f.store.listAvatars(f.project.id))).toHaveLength(1);
   });
 
-  it('gives every task of the project — a developer’s too — a Responder and Reviewer that act for the Avatār, which nobody may direct', async () => {
+  it('gives every task of the project — a developer’s too — a plain agent Responder and Reviewer, and nobody the Avatār to direct, answer or review with', async () => {
     const f = await fixture();
     const autonomy = await f.api.makeAutonomous(f.owner, f.project.id);
     const common = (await f.store.getSettings(f.project.id, '__common__'))!;
@@ -119,12 +121,25 @@ describe('autonomous project', () => {
       return Promise.all(['responder', 'confirm'].map(async (role) =>
         (await avatarForRole(f.store, { taskId: task.id, projectId: f.project.id, agents }, role))?.id));
     };
-    expect(await actsFor(f.owner)).toEqual([autonomy.avatarTaskId, autonomy.avatarTaskId]);
+    expect(await actsFor(f.owner)).toEqual([undefined, undefined]);
     const dev = await f.tokenFor('dev');
-    expect(await actsFor(dev)).toEqual([autonomy.avatarTaskId, autonomy.avatarTaskId]);
-    // …but nobody gets it as an agent they direct.
+    expect(await actsFor(dev)).toEqual([undefined, undefined]);
+    // Nobody gets it as an agent they direct, nor as a Responder or Reviewer.
+    const fork = { resumeFrom: { taskId: autonomy.avatarTaskId, role: 'do' } };
     await expect(f.api.createTask(dev, { projectId: f.project.id, prompt: 'Do as I say', draft: true,
-      params: { 'agent:do': { resumeFrom: { taskId: autonomy.avatarTaskId, role: 'do' } } } })).rejects.toThrow(/can't be forked as a task’s agent/);
+      params: { 'agent:do': fork } })).rejects.toThrow(/can't be forked as a task’s agent/);
+    await expect(f.api.createTask(dev, { projectId: f.project.id, prompt: 'Answer me', draft: true,
+      params: { responder: { kind: 'agent', ...fork } } })).rejects.toThrow(/can't be forked as a Responder/);
+    await expect(f.api.createTask(dev, { projectId: f.project.id, prompt: 'Review me', draft: true,
+      params: { confirm: { layers: [{ kind: 'agent', ...fork }] } } })).rejects.toThrow(/can't be forked as a Reviewer/);
+  });
+
+  it('keeps a Responder and Review route that never wait for a person, and replaces one that would', async () => {
+    const f = await fixture();
+    const reviewer = { layers: [{ kind: 'agent', prompt: 'Check the numbers twice' }, { kind: 'agent' }] };
+    await f.store.setSettings(f.project.id, '__common__', { responder: { kind: 'human', audience: ['@creator'] }, confirm: reviewer });
+    await f.api.makeAutonomous(f.owner, f.project.id);
+    expect(await f.store.getSettings(f.project.id, '__common__')).toEqual({ responder: { kind: 'agent' }, confirm: reviewer });
   });
 
   it('lets the judge decide for the CEO’s agents’ tasks, as the person behind the CEO, and — callable by Everyone — for a task tavya made for nobody', async () => {
@@ -260,7 +275,7 @@ describe('autonomous organization', () => {
     const autonomy = await f.api.makeAutonomous(f.owner, f.project.id, 'organization');
     expect(autonomy.wikiPage).toEqual({ scope: 'organization', path: AUTONOMY_WIKI_PATH });
     const avatar = (await f.store.getTask(autonomy.avatarTaskId))!;
-    expect(avatar.params.avatar).toEqual({ callableBy: ['@everyone'], roles: ['responder', 'confirm'] });
+    expect(avatar.params.avatar).toEqual({ callableBy: ['@everyone'], roles: ['confirm'] });
     expect(stored(avatar.params)).toMatchObject({ level: 'superadmin', scope: 'organization' });
     expect(stored(avatar.params).capabilities).toEqual(expect.arrayContaining(['project:create', 'payment:write', 'credential:reveal']));
     const coordinator = (await f.store.getTask(autonomy.coordinatorTaskId))!;

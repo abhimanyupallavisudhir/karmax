@@ -56,17 +56,13 @@ export function avatarRoleOf(role: string): AvatarRole {
   return 'do';
 }
 
-/** Whether an Avatar may be forked to play `role`. The project's judge does
- * exactly what its duties say (each one role, nothing else: never a directed
- * agent); any other Avatār, the roles it lists (none listed: any), its
- * Reviewer deciding the requests routed to it. */
+/** Whether an Avatar may be forked to play `role`. The project's judge only
+ * decides the requests routed to it, while it approves (never a directed
+ * agent, a Responder or a Reviewer); any other Avatār, the roles it lists
+ * (none listed: any), its Reviewer deciding the requests routed to it. */
 export function avatarAllows(avatar: Pick<Avatar, 'roles' | 'duties'>, role: string): boolean {
   const purpose = avatarRoleOf(role);
-  if (avatar.duties) {
-    return purpose === 'decide' ? avatar.duties.approves
-      : purpose === 'responder' ? avatar.duties.answers
-        : purpose === 'confirm' ? avatar.duties.reviews : false;
-  }
+  if (avatar.duties) return purpose === 'decide' && avatar.duties.approves;
   const stored = purpose === 'decide' ? 'confirm' : purpose;
   return !avatar.roles?.length || avatar.roles.includes(stored);
 }

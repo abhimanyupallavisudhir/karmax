@@ -432,6 +432,7 @@
   "tests/invitation-accept-http.test.ts": 4.2,
   "tests/ios-privacy-manifest.test.ts": 0,
   "tests/jobs.test.ts": 32.4,
+  "tests/judge-migration.test.ts": 0.4,
   "tests/judge-workflow.test.ts": 18.7,
   "tests/judge.browser.test.ts": 3.8,
   "tests/judge.test.ts": 2,

@@ -4,8 +4,8 @@ import { cleanedReviewFiles } from '../domain/changed-files.js';
 import { withSpendResolutions } from './spend-review.js';
 import { withReviewArtifacts } from '../store/review-artifacts.js';
 import { projectAutonomy, setUpAutonomy } from './autonomous-projects.js';
-import { activateJudge, approvingJudges, judgeAuthorized, judgeRoute, organizationJudge, projectJudge, recordJudge, removeJudge, syncJudgeRoutes } from './judge.js';
-import { JUDGE_AVATAR_ROLES, JUDGE_SCOPES, JUDGE_TEMPLATE_ID, judgeAuthorityText, judgeAvatarPrompt, normalizeJudge, type JudgeDuties, type JudgeScope } from '../domain/judge.js';
+import { activateJudge, approvingJudges, judgeAuthorized, judgeRoute, organizationJudge, projectJudge, recordJudge, removeJudge } from './judge.js';
+import { JUDGE_AVATAR_ROLES, JUDGE_SCOPES, JUDGE_TEMPLATE_ID, judgeAuthorityText, judgeAvatarPrompt, normalizeJudge, storedJudge, type JudgeDuties, type JudgeScope } from '../domain/judge.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { AutonomyScope, ProjectAutonomy } from '../domain/autonomous-projects.js';
 import { resolvePaymentPolicy, samePaymentPolicy, validatePaymentPolicy, withPolicyCurrency } from '../autonomy/payments.js';
@@ -1599,10 +1599,10 @@ export class KarmaxApi {
   }
 
   /** Validate a judge setting (`params.judge`, src/domain/judge.ts), normalized
-   * in place: the project's Avatār, saved and never run, one per project. Its
-   * duties alone say what it is forked for (`avatarAllows`), so its Avatār
-   * setting is fixed but for who may call it: forked only as a Responder or
-   * Reviewer — the ceiling its duties narrow — and its forks never Avatārs. */
+   * in place: the project's Avatār, saved and never run, one per project. It
+   * is forked only to decide the requests routed to it (`avatarAllows`), so
+   * its Avatār setting is fixed but for who may call it, and its forks are
+   * never Avatārs. */
   private async assertJudgeSetting(project: Project, params: Record<string, unknown>, taskId?: string): Promise<JudgeDuties | undefined> {
     const duties = normalizeJudge(params.judge);
     if (!duties) { delete params.judge; return undefined; }
@@ -1619,8 +1619,8 @@ export class KarmaxApi {
     return duties;
   }
 
-  /** Whether the caller may change who answers, reviews and approves in the
-   * project (its Task defaults): what the judge's duties change. */
+  /** Whether the caller may change who approves the project's requests (as
+   * changing its settings needs): what the judge's duties change. */
   private async maySetRoutes(token: string, projectId: string): Promise<boolean> {
     const organizationId = (await this.deps.store.getProject(projectId))?.organizationId ?? 'org_personal';
     return (await this.deps.tokens.check(token, 'project:settings:write', { projectId, organizationId })).ok;
@@ -2294,10 +2294,7 @@ export class KarmaxApi {
     }));
     // The project's Avatār decides from now on, if whoever made it may set
     // the project's routes and gave it all it asks for (src/platform/judge.ts).
-    if (judge) {
-      await recordJudge(this.deps.store, task.projectId, task, judgeAuthorized(task) && (await this.maySetRoutes(token, task.projectId)));
-      await syncJudgeRoutes(this.deps.store, task.projectId);
-    }
+    if (judge) await recordJudge(this.deps.store, task.projectId, task, judgeAuthorized(task) && (await this.maySetRoutes(token, task.projectId)));
     if (args.draft) return task; // stored but not queued
 
     // A repeatable series never runs its own workflow — it spawns run records.
@@ -3127,7 +3124,7 @@ export class KarmaxApi {
     // Read first: queueing clears the wait (Store.clearDraft).
     const stored = (await this.deps.store.getTask(taskId));
     // Its forks answer, review and decide; the Avatār itself never runs.
-    if (stored?.params?.judge) throw new ValidationError('The project’s Avatār is never run: its forks answer, review and decide');
+    if (stored?.params?.judge) throw new ValidationError('The project’s Avatār is never run: its forks decide the requests routed to it');
     const awaited = stored?.params?._awaitingApproval;
     const queued = (await this.queueStoredTask(token, taskId));
     if (typeof awaited === 'string') (await this.withdrawApprovalWait(token, queued, awaited));
@@ -3597,10 +3594,8 @@ export class KarmaxApi {
     // The project's Avatār, now granted all it asks for by someone who may set
     // the project's routes (approving its request, say), decides from now on.
     if (updated.params?.judge && judgeAuthorized((await this.deps.store.getTask(taskId))!)
-      && (await projectJudge(this.deps.store, task.projectId))?.task.id === taskId && (await this.maySetRoutes(token, task.projectId))) {
+      && (await projectJudge(this.deps.store, task.projectId))?.task.id === taskId && (await this.maySetRoutes(token, task.projectId)))
       (await activateJudge(this.deps.store, task.projectId));
-      (await syncJudgeRoutes(this.deps.store, task.projectId));
-    }
     return armedWhenWithdrawn ? (await this.rearmWithdrawn(updated)) : updated;
   }
 
@@ -4173,9 +4168,9 @@ export class KarmaxApi {
    * record out from under a running workflow.
    */
   /** Make a project run itself (wiki features/autonomy): an Avatār with the
-   * project's — or, `organization`, the organization's — full authority, the
-   * Responder and Reviewer forking it, a `default` wiki page saying there is
-   * no human, and a permanent co-ordinator draft whose agent forks it. */
+   * project's — or, `organization`, the organization's — full authority that
+   * approves requests, plain agent Responder and Reviewer, a `default` wiki page
+   * saying there is no human, and a permanent co-ordinator draft holding the same authority. */
   async makeAutonomous(token: string, projectId: string, scope: AutonomyScope = 'project'): Promise<ProjectAutonomy> {
     return setUpAutonomy({ api: this, store: this.deps.store, tokens: this.deps.tokens }, token, projectId, scope);
   }
@@ -5094,10 +5089,12 @@ export class KarmaxApi {
       ...Object.fromEntries(Object.entries(task.params).filter(([key]) => key.startsWith('_'))),
     };
     const base: Record<string, unknown> = opts.replace ? { ...meta, ...params } : { ...task.params, ...params };
+    // Kept as stored, read as it is now (a judge saved before 2026-12-02 named retired duties).
+    if (params.judge === undefined && base.judge) base.judge = storedJudge(base.judge);
     if (project) (await this.assertAvatarSetting(caller, project, base, taskId));
     assertCoordinatorSetting(base, task.workflow, task.parentTaskId);
-    // The project's Avatār: what it does changes the project's routes, which
-    // needs what changing them in its settings does (src/platform/judge.ts).
+    // The project's Avatār: what it does decides who approves the project's
+    // requests, which needs what changing its settings does (src/platform/judge.ts).
     const judgeBefore = (await projectJudge(this.deps.store, task.projectId));
     const wasJudge = judgeBefore?.task.id === taskId ? judgeBefore : undefined;
     // An autonomous project's Avatār from before the store does all of it until an edit says otherwise.
@@ -5204,11 +5201,10 @@ export class KarmaxApi {
     }
     (await write({ ...base, draft: true }));
     this.armer?.disarm(taskId);
-    if (duties && !keepsLegacy) {
+    // Made the judge by this edit, or an autonomous project's from before, adopted.
+    if (duties && !keepsLegacy && (!wasJudge || wasJudge.legacy)) {
       const saved = (await this.deps.store.getTask(taskId))!;
-      // Made the judge by this edit, or an autonomous project's from before, adopted.
-      if (!wasJudge || wasJudge.legacy) (await recordJudge(this.deps.store, task.projectId, saved, !!wasJudge?.legacy || (mayRoute && judgeAuthorized(saved))));
-      (await syncJudgeRoutes(this.deps.store, task.projectId));
+      (await recordJudge(this.deps.store, task.projectId, saved, !!wasJudge?.legacy || (mayRoute && judgeAuthorized(saved))));
     }
     return (await this.deps.store.getTask(taskId))!;
   }

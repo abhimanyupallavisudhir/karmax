@@ -124,10 +124,9 @@ export interface Avatar {
   forksMayBeAvatars: boolean;
   /** The roles its forks may play; empty: any. */
   roles: string[];
-  /** The project's judge (wiki features/avatars § The judge): what it is
-   * forked for is exactly its duties, while it decides — its roles are only
-   * their ceiling. Absent on any other Avatār. */
-  duties?: { approves: boolean; answers: boolean; reviews: boolean };
+  /** The project's judge (wiki features/avatars § The judge): forked only to
+   * decide the requests routed to it, while it approves. Absent on any other Avatār. */
+  duties?: { approves: boolean };
   authorization: AuthorizationSelection & {
     profileId: string;
     capabilities: string[];
