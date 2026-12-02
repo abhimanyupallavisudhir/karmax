@@ -70,8 +70,15 @@ describe('an app server\'s question, through the gateway', () => {
     expect(cards).toEqual([expect.objectContaining({ status: 'open', mode: 'form', mayDecide: true, source: expect.objectContaining({ label: 'Gmail' }),
       message: 'Create a filter for mail from github.com?' })]);
     const card = cards[0];
-    // The agent reads its card (no values), but answering is a person's.
-    expect((await request(`/api/tasks/${taskId}/elicitations`, { token: agent })).status).toBe(200);
+    // The agent reads its card (no values), but answering is a person's — and
+    // the card says so: not "you may decide" for whoever it acts for (admin_docs #6,
+    // 2026-12-02: an agent's GET showed mayDecide: true and the answer form).
+    const agentRead = await request(`/api/tasks/${taskId}/elicitations`, { token: agent });
+    expect(agentRead.status).toBe(200);
+    expect(await agentRead.json()).toEqual([expect.objectContaining({ id: card.id, mayDecide: false, waitingOn: 'the account’s owner' })]);
+    const agentTodos = await (await request(`/api/tasks/${taskId}/todos`, { token: agent })).json() as any;
+    expect(agentTodos.items.find((item: any) => item.kind === 'elicitation')).toMatchObject({ mayDecide: false, waitingOn: 'the account’s owner' });
+    expect(agentTodos.items.find((item: any) => item.kind === 'elicitation').dismissRoute).toBeUndefined();
     const forged = await request(`/api/tasks/${taskId}/elicitations/${card.id}`, { token: agent, method: 'POST', body: { action: 'accept', content: { label: 'agent' } } });
     expect([401, 403]).toContain(forged.status);
     expect((await request(`/api/tasks/${taskId}/elicitations/${card.id}/dismiss`, { token: agent, method: 'POST' })).status).toBeGreaterThanOrEqual(401);

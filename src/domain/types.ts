@@ -8,6 +8,7 @@
 import type { FollowUpTrigger, TaskTrigger, TriggerState } from './triggers.js';
 import type { HostedPlanId } from './entitlements.js';
 import type { TodoList } from './todos.js';
+import type { BookmarkView } from './bookmarks.js';
 import type { StepTurn } from './agent-steps.js';
 export type { FollowUpTrigger, TaskTrigger, TriggerState } from './triggers.js';
 
@@ -1160,6 +1161,14 @@ export interface GitHubMergeAuthorization {
   /** Concise provider-owned wait reason for task summaries. Detailed evidence
    * remains in `detail`. */
   waitReason?: string;
+  /** A wait on a failure the target shares: the task repairing it. */
+  repairTask?: { id: string; num?: number; url: string };
+  /** What a person reads about it: what failed, whether it is the proposal's
+   * fault, and links. `detail` may carry the full diagnostics for the agent. */
+  brief?: string;
+  /** A hold on a CI failure (`needs-human`): a person may Retry CI (Confirm)
+   * or send it to the agent, which then gets `repair` (the full diagnostics). */
+  ci?: { repair: string };
   /** Project members whose live GitHub role currently permits a merge request. */
   eligibleUserIds?: string[];
   /** Why landing returned to Do, and whether the already-recorded intent
@@ -1836,6 +1845,9 @@ export interface AgentSpec {
   resumeFrom?: {
     taskId?: string;
     role?: string;
+    /** Fork `taskId` at this message of its conversation, not whole: after the
+     * turn that said it, or before someone else's message (`forkCut`). */
+    at?: string;
     /** A native provider id when the Karmax console is host-local. A public
      * share URL (src/agent/conversation-shares.ts) given here is read when the task
      * is saved and replaced by `upload` (src/agent/conversation-sources.ts). */
@@ -1980,6 +1992,8 @@ export interface InheritedConversation {
   events: (KarmaxEvent & { seq: number })[];
   /** The turns some of whose steps are not in `events` (src/platform/step-window.ts). */
   turns: StepTurn[];
+  /** Ids of its `messages` bookmarked in that task (wiki features/bookmarks): shown in the fork, read-only. */
+  bookmarks?: string[];
 }
 
 export interface TaskView {
@@ -2022,6 +2036,11 @@ export interface TaskView {
   /** Its to-do list as the reader sees it (wiki features/task-todos), mirrored
    *  from the database; absent while it has never had an item and no Review waits on them. */
   todos?: TodoList;
+  /** Its bookmarked messages (wiki features/bookmarks), in conversation order, without
+   *  their text; read from the database, never produced by the workflow. */
+  bookmarks?: BookmarkView[];
+  /** The reader may add and remove bookmarks (task:conversation:message). */
+  mayBookmark?: true;
   messages: Message[];
   /**
    * Per-role conversation transcripts. `messages` above is
@@ -2106,12 +2125,15 @@ export interface TaskView {
     /** `human`: why people are asked. `input` (default) is an agent's question;
      * `error` a failure automatic recovery could not fix (the stage is kept —
      * there is no Escalated stage from software-dev 1.27); `authorization` and
-     * `merge` an authority the task lacks.
+     * `merge` an authority the task lacks; `ci` a CI failure landing could
+     * not settle by itself (Retry CI is Confirm, or send it to the agent).
      * `account`: why no model login is given yet (the account coordinator's
      * answer, read when the view is served): `planning`, `held` (for
      * higher-priority work), `quota` (none has quota left until a reset),
      * `slot` (every one with quota runs all it may), `login` (none usable). */
-    reason?: 'input' | 'error' | 'authorization' | 'merge' | AccountWaitReason;
+    reason?: 'input' | 'error' | 'authorization' | 'merge' | 'ci' | AccountWaitReason;
+    /** `github`: the task repairing the failure this wait is about. */
+    repairTask?: { id: string; num?: number; url: string };
     /** `confirm`: the task whose agent reviews this one live (ConfirmLayer.live);
      * only it may answer, with respond_to_sub_task. */
     reviewerTask?: string;

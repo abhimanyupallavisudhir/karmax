@@ -197,12 +197,11 @@ describe.each(['sqlite', ...(postgresUrl ? ['postgres'] : [])])('the live cleanu
     expect(named((await store.kvEntries('checkpoint-gc:')).map(({ key }) => key.slice('checkpoint-gc:'.length))).sort()).toEqual(WORKSPACES);
   });
 
-  // A known gap, pinned so a refactor cannot change it unnoticed (wiki
-  // reviews/2026-12-01-r2-storage). The capture between a world's copy and its
-  // fork point is deleted first when nothing names it itself. The fork point,
-  // kept when the run began, is then unprotected and goes in the same run.
-  // Change this expectation only together with a deliberate fix.
-  it('deletes a fork point once the run deletes the capture that leads to it', async () => {
+  // Was a known gap (wiki reviews/2026-12-01-r2-storage): the capture between
+  // a world's copy and its fork point was deleted first when nothing named it
+  // itself, and the fork point, then unprotected, went in the same run. Every
+  // capture on a kept capture's chain is kept with it now.
+  it('keeps the captures that lead a kept capture to its fork point, and the fork point', async () => {
     const id = (name: string) => [...names].find(([, each]) => each === name)![0];
     const between = await store.saveResourceRevision({ attachmentId: data, engine: 'restic@1', rootDigest: 'f'.repeat(64), bytes: 64, files: 1,
       sealedRef: JSON.stringify({ snapshot: 'f'.repeat(64), storageLocationId: 'managed' }), storageLocationId: 'managed',
@@ -210,10 +209,26 @@ describe.each(['sqlite', ...(postgresUrl ? ['postgres'] : [])])('the live cleanu
     names.set(between.id, 'capture: between');
     await store.db.prepare('UPDATE resource_revisions SET parentRevisionId=? WHERE id=?').run(between.id, id('capture: fork'));
     expect(await versions()).toEqual(VERSIONS);
-    expect(new Set(await captures())).toEqual(new Set([...CAPTURES, 'capture: between']));
+    expect(await captures()).toEqual(CAPTURES);
     const resources = { deleteRevision: (each: string) => store.deleteResourceRevisionIfUnreferenced(each), maintainRepositories: async () => ({}) };
     await new ManagedStorageService({ store, resources: resources as any }).run(now);
-    expect(await store.getResourceRevision(id('capture: fork'))).toBeDefined();
-    expect(await store.getResourceRevision(id('version: fork point'))).toBeUndefined();
+    for (const kept of ['capture: fork', 'capture: between', 'version: fork point'])
+      expect(await store.getResourceRevision(id(kept)), kept).toBeDefined();
+    // Once the copy is not kept, the whole chain goes.
+    await store.kvDelete(`resource-checkpoint:${open}:fork`);
+    expect(new Set(await captures())).toEqual(new Set(['capture: between', 'capture: fork']));
+  });
+
+  it('leaves the holds finished tasks had before the rule first ran for the approved run', async () => {
+    const resources = { deleteRevision: (each: string) => store.deleteResourceRevisionIfUnreferenced(each), maintainRepositories: async () => ({}) };
+    const service = new ManagedStorageService({ store, resources: resources as any });
+    for (let i = 0; i < 2; i++) expect((await service.run(now)).releasedHolds).toBe(0);
+    expect(await versions()).toEqual([]);
+    expect(await captures()).toEqual([]);
+    // The done and cancelled tasks' holds are listed, with what they keep.
+    const listed = await service.previewEarlierHolds(now);
+    expect(new Set(named(listed.items.map((item) => item.revisionId)))).toEqual(new Set(['version: lease of done task',
+      'version: lease of cancelled task', 'version: baseline of done task', 'version: delivery record',
+      'capture: lease of done task', 'capture: lease of cancelled task', 'capture: baseline of done task']));
   });
 });

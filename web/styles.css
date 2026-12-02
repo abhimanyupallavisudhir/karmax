@@ -1580,6 +1580,9 @@ details.rail-widgets[open] > summary::after { transform: rotate(90deg); }
 .ck-pane-head { display: flex; align-items: center; gap: 10px; padding: 6px 20px; min-height: 40px; box-sizing: border-box; border-bottom: 1px solid var(--line); background: var(--surface); flex-wrap: wrap; }
 .ck-tools { display: inline-flex; align-items: center; gap: 2px; margin-right: -6px; }
 .ck-tools .tool-sep { width: 1px; height: 16px; margin: 0 4px; background: var(--line); }
+/* A toolbar that would wrap shows its tools as icons (fitTaskBar), as a phone does. */
+.tp-bar.tools-compact .ck-tools .tool-label { display: none; }
+.tp-bar.tools-compact .ck-tools .btn.tool:not(.icon) { width: 32px; padding: 0; justify-content: center; }
 /* A phone: the tools as icons (each names itself in its tooltip), one line. */
 @media (max-width: 700px) {
   .ck-tools .tool-label, .tp-views .tool-label { display: none; }
@@ -1716,6 +1719,11 @@ details.rail-widgets[open] > summary::after { transform: rotate(90deg); }
 .review-tile-file { color: var(--ink-3); font: 700 var(--fs-13)/1 var(--font-mono); letter-spacing: .06em; }
 .review-tile-play { position: relative; z-index: 1; display: grid; place-items: center; width: 34px; height: 34px; padding-left: 3px; border-radius: 50%;
   background: rgb(0 0 0 / .55); color: #fff; font-size: var(--fs-13); }
+/* A bookmarked message among the artifacts: its first words on the tile. */
+.gallery-message-text { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; place-items: initial; padding: 10px 10px 0 12px; text-align: left;
+  color: var(--ink-2); font-size: var(--fs-12h); line-height: 1.4; overflow-wrap: anywhere; }
+.gallery-message-mark { float: right; margin: -4px -4px 2px 6px; color: var(--accent); }
+.gallery-message-mark svg { width: 13px; height: 13px; fill: currentColor; }
 .review-tile-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-12h); color: var(--ink-2); }
 .review-tile:disabled { opacity: .6; cursor: progress; }
 @media (max-width: 640px) { .review-gallery { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
@@ -1723,12 +1731,30 @@ details.rail-widgets[open] > summary::after { transform: rotate(90deg); }
 .agent-activity time { color: currentColor; opacity: .58; font: var(--fs-10)/1.2 var(--font-ui); white-space: nowrap;  font-variant-numeric: tabular-nums; }
 
 /* A little copy control per message — faint until the bubble is hovered. */
-.msg-copy { display: inline-flex; align-items: center; justify-content: center; padding: 2px; border: 0; background: transparent; color: currentColor; opacity: 0; cursor: pointer; border-radius: 5px; transition: opacity .12s, background .12s; }
-.msg:hover .msg-copy, .msg-copy:focus-visible { opacity: .55; }
-.msg-copy:hover { opacity: 1; background: rgba(127, 127, 127, .18); }
+.msg-copy, .msg-fork { display: inline-flex; align-items: center; justify-content: center; padding: 2px; border: 0; background: transparent; color: currentColor; opacity: 0; cursor: pointer; border-radius: 5px; transition: opacity .12s, background .12s; }
+.msg:hover :is(.msg-copy, .msg-fork), :is(.msg-copy, .msg-fork):focus-visible { opacity: .55; }
+:is(.msg-copy, .msg-fork):hover { opacity: 1; background: rgba(127, 127, 127, .18); }
 .msg-copy.copied { opacity: 1; color: var(--ok, #2f9e44); }
 .msg-copy.copied::after { content: "✓"; }
 .msg-copy.copied svg { display: none; }
+/* Bookmarks (wiki features/bookmarks): the toggle shows with the copy button;
+   once on, it stays, filled, as the message's mark. A tap shows a phone's (tools-shown). */
+.msg-bookmark { display: inline-flex; align-items: center; justify-content: center; padding: 2px; border: 0; background: transparent; color: currentColor; opacity: 0; cursor: pointer; border-radius: 5px; transition: opacity .12s, background .12s, color .12s; }
+.msg:hover .msg-bookmark, .msg-bookmark:focus-visible, .msg.tools-shown .msg-bookmark, .msg.tools-shown .msg-copy { opacity: .55; }
+.msg-bookmark:hover { opacity: 1; background: rgba(127, 127, 127, .18); }
+.msg-bookmark.on, .msg:hover .msg-bookmark.on { opacity: 1; color: var(--accent); }
+.msg-bookmark.on svg { fill: currentColor; }
+span.msg-bookmark { cursor: default; }
+span.msg-bookmark:hover { background: transparent; }
+.msg.msg-target { animation: msg-target 2.4s ease-out; border-radius: 10px; }
+@keyframes msg-target { 0%, 45% { box-shadow: 0 0 0 2px var(--accent); background-color: var(--accent-weak); } 100% { box-shadow: 0 0 0 2px transparent; } }
+@media (prefers-reduced-motion: reduce) { .msg.msg-target { animation: none; box-shadow: 0 0 0 2px var(--accent); } }
+.ck-bookmark-nav { display: inline-flex; align-items: center; margin-right: 4px; }
+.ck-bookmark-nav .btn.tool.icon { width: 28px; padding: 0; justify-content: center; }
+.ck-bookmark-prev svg { transform: rotate(-90deg); }
+.ck-bookmark-next svg { transform: rotate(90deg); }
+.ck-bookmark-count { display: inline-flex; align-items: center; gap: 3px; padding: 0 2px; color: var(--ink-2); font-size: var(--fs-12h); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ck-bookmark-count svg { width: 13px; height: 13px; color: var(--accent); fill: currentColor; }
 .explain-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; margin-top: 8px; padding-top: 6px; border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent); }
 .explain-run, .explain-more { border: 0; background: transparent; color: var(--ink-3); cursor: pointer; font: italic 11px/1.3 var(--font-ui); padding: 2px 3px; }
 .explain-run:hover, .explain-more:hover { color: var(--accent); }
@@ -1913,6 +1939,9 @@ textarea.ask-input { resize: vertical; min-height: 4.5em; }
 /* Where a forked conversation branched off its source task: a rule naming it. */
 /* What a long conversation has not read yet: one quiet control at its top. */
 .conv-earlier { align-self: center; margin: 2px 0 6px; }
+/* Messages between two runs the page read (a jump far back): a page from either side. */
+.conv-gap { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: center; margin: 6px 0; }
+.conv-gap-count { color: var(--ink-3); font-size: var(--fs-12); font-variant-numeric: tabular-nums; }
 .fold-earlier { align-self: flex-start; }
 .fold-earlier a { color: var(--ink-3); font-size: var(--fs-12); }
 .fold-earlier .btn, .conv-earlier .btn { color: var(--ink-3); font-size: var(--fs-12); }
@@ -3327,6 +3356,10 @@ html[data-theme="dark"] .github-signin-btn:active,
 .af-resume-chosen { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: var(--fs-12); color: var(--accent); margin-top: 6px; }
 .af-resume-chosen:empty { display: none; }
 .af-resume-label { min-width: 0; }
+.fork-point-info { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; font-size: var(--fs-12); color: var(--ink-3); }
+.fork-point-info:empty { display: none; }
+.fork-point-after { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fork-point-note { color: var(--warn, var(--ink-2)); }
 .af-resume-source { color: inherit; text-decoration: underline dotted; text-underline-offset: 2px; }
 .af-resume-source:hover { text-decoration-style: solid; }
 /* Fork options each occupy their own line under the source chip. */
@@ -4205,6 +4238,10 @@ html[data-theme="dark"] .github-signin-btn:active,
 .tf-avatar-options { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: center; gap: 10px 14px; }
 .tf-avatar-options .tb-label { font-size: var(--fs-12); font-weight: 600; color: var(--ink-2); }
 .tf-avatar-options .audience-combo { max-width: 420px; }
+.tf-avatar-callers-box { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; min-width: 0; }
+.tf-avatar-people { flex: 1 1 260px; min-width: 0; }
+.tf-avatar-everyone { display: inline-flex; align-items: center; gap: 5px; font-size: var(--fs-12); color: var(--ink-2); cursor: pointer; white-space: nowrap; }
+.tf-avatar-everyone input { width: auto; margin: 0; padding: 0; }
 .tf-avatar-roles { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: var(--fs-12); color: var(--ink-2); }
 .tf-avatar-roles label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
 .tf-avatar-roles input { width: auto; margin: 0; padding: 0; }
@@ -4886,6 +4923,9 @@ input.toggle:disabled { opacity:.45; cursor:not-allowed; }
 .segmented button { padding:4px 12px; border:0; border-radius:6px; background:none; color:var(--ink-3); font-size:var(--fs-12h); cursor:pointer; }
 .segmented button:hover { color:var(--ink); }
 .segmented button[aria-pressed="true"] { background:var(--surface); color:var(--ink); font-weight:600; box-shadow:0 1px 2px rgb(0 0 0 / .1); }
+.segmented button:disabled { opacity:.45; cursor:not-allowed; }
+.tf-where-scope { flex:none; }
+.tf-where-scope button { padding:2px 9px; font-size:var(--fs-12); white-space:nowrap; }
 /* Bare fields inside cards look like every other field; any class rule wins. */
 :where(.card, .modal-card) :where(input:not([type="checkbox"], [type="radio"], [type="color"], [type="range"], [type="file"], [type="hidden"]), select, textarea) {
   padding:7px 10px; border:1px solid var(--line); border-radius:7px; background:var(--surface-2); color:var(--ink); outline:none;
@@ -5338,7 +5378,7 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 .rail .project-link, .rail .folder-toggle { align-self: stretch; min-height: 36px; }
 .btn.tool { height: 32px; }
 .btn.tool.icon { width: 32px; }
-.msg-copy { min-width: 24px; min-height: 24px; }
+.msg-copy, .msg-bookmark, .msg-fork { min-width: 24px; min-height: 24px; }
 @media (pointer: coarse) {
   .icon-btn, .rail-icon, .btn.tool.icon, .rail .rail-add, .rail .rail-edit-action { min-width: 44px; min-height: 44px; }
   .rail-row, .rail .project-link, .rail .folder-toggle, .btn.tool, .btn { min-height: 44px; }
@@ -5448,3 +5488,4 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 .approval-request.elicitation .elicit-message > :first-child { margin-top: 0; }
 .approval-request.elicitation .elicit-message > :last-child { margin-bottom: 0; }
 .approval-request.elicitation .ask-form { margin-top: 4px; }
+.approval-request-actions .elicitation-policy { display: inline-flex; align-items: center; gap: 2px; }

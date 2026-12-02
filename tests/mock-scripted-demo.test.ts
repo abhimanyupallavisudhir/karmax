@@ -49,6 +49,15 @@ describe('mock agent: scripted demos', () => {
     expect(opened).toBe(true);
   });
 
+  it('fills {{n}} with the match\'s groups, leaving a $ amount as text', async () => {
+    fs.writeFileSync(script, JSON.stringify([
+      { match: '^Decide (\\S+)', directives: '@step search Deciding {{1}} :: costs $10 ({{2}})\n@say Decided {{1}}.' }]));
+    process.env.KARMAX_MOCK_SCRIPT = script;
+    const { turn, activities } = await run('Decide req_42 now');
+    expect(activities.find((a) => a.kind === 'search')).toMatchObject({ title: 'Deciding req_42', detail: 'costs $10 ()' });
+    expect(turn.output).toBe('Decided req_42.');
+  });
+
   it('calls platform tools, naming the task itself where asked', async () => {
     const requests: Array<[string, string, unknown]> = [];
     fs.writeFileSync(script, JSON.stringify([{ match: '^Follow up', directives:

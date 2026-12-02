@@ -4,13 +4,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { resourceRevisionRow, Store } from '../src/store/db.js';
-import { previewDataRetention } from '../src/store/data-retention.js';
+import { holdKey, previewDataRetention } from '../src/store/data-retention.js';
 import { LocalObjectStore } from '../src/store/objects.js';
 import { StorageLocationService } from '../src/store/storage-locations.js';
 import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
 import { ObjectSnapshotEngine, ProjectResourceService } from '../src/world/resources.js';
 import { WorldRegistry } from '../src/world/registry.js';
+import { WorldLifecycleManager } from '../src/world/runners.js';
 import { ManagedStorageService, STORAGE_POLICY, type StorageNotice } from '../src/world/managed-storage.js';
 import { storageNotifier } from '../src/world/storage-notices.js';
 import crypto from 'node:crypto';
@@ -207,11 +208,14 @@ describe.each(BACKENDS)('%s', (name) => {
       expect(await f.store.kvEntries('restic-prune:')).toEqual([]);
     });
 
-    describe('preview of what long-finished tasks still hold', () => {
-      /** Two old versions, a replacement, and a recent current one; `hold` makes a finished task hold the first. */
-      async function held(status = 'done', endedDaysAgo: number | null = 60, state: 'released' | 'hibernated' | 'parked' | 'ready' = 'released') {
+    describe("finished tasks' data holds", () => {
+      /** Two old versions, a replacement, and a recent current one; a finished task holds the first (a lease) and a capture (its baseline). */
+      async function held(status = 'done', endedDaysAgo: number | null = 60, state: 'released' | 'hibernated' | 'parked' | 'ready' = 'released',
+        options: { firstRunBefore?: boolean; kind?: string } = {}) {
         const f = (await fixture({ hosted: true }));
         const now = Date.now();
+        // The rule's first run, before this task held anything: its holds are not earlier ones.
+        if (options.firstRunBefore ?? true) (await f.service.releaseFinishedHolds(now));
         const data = (await f.attachment('data'));
         const version = async (fill: number, daysAgo: number) => {
           const revision = (await f.resources.importFiles(data.id, [{ path: 'file.bin', data: Buffer.alloc(64, fill) }]));
@@ -225,59 +229,102 @@ describe.each(BACKENDS)('%s', (name) => {
         const at = endedDaysAgo === null ? null : now - endedDaysAgo * DAY;
         const task = (await f.task(status, status === 'done' ? at ?? undefined : undefined));
         (await f.store.db.prepare('UPDATE tasks SET statusChangedAt=? WHERE id=?').run(at, task.id));
-        (await f.world(task.id, state));
-        (await f.store.createResourceLease({ attachmentId: data.id, revisionId: old.id, taskId: task.id, worldId: task.id,
+        const handle = (await f.store.registerWorld({ id: task.id, kind: options.kind ?? 'e2b', generation: 1, root: '/w', branch: 'main', base: 'main' } as any, f.project.id));
+        (await f.store.setWorldState(handle, state));
+        const lease = (await f.store.createResourceLease({ attachmentId: data.id, revisionId: old.id, taskId: task.id, worldId: task.id,
           worldGeneration: 1, access: 'write', state: 'active' } as any));
-        (await f.store.kvSet(`resource-checkpoint:${task.id}:${data.id}`, JSON.stringify({ leaseId: 'lease', revisionId: capture.id })));
+        const baseline = `resource-checkpoint:${task.id}:${data.id}`;
+        (await f.store.kvSet(baseline, JSON.stringify({ leaseId: lease.id, revisionId: capture.id })));
         const preview = () => previewDataRetention(async (sql) => (await f.store.db.prepare(sql).all()) as any[], resourceRevisionRow,
-          { now, finishedBefore: now - 30 * DAY, replacedBefore: now - 30 * DAY, capturesBefore: now - DAY });
-        return { ...f, now, data, old, capture, finished: task, preview };
+          { now, endedBefore: now - DAY, replacedBefore: now - 30 * DAY, capturesBefore: now - DAY });
+        const leaseState = async () => ((await f.store.db.prepare('SELECT state FROM resource_leases WHERE id=?').get(lease.id)) as { state: string }).state;
+        const exists = async (revision: { id: string }) => !!(await f.store.getResourceRevision(revision.id));
+        return { ...f, now, data, old, capture, finished: task, handle, lease, baseline, preview, leaseState, exists };
       }
       const nothing = { versions: 0, captures: 0 };
 
+      it("ends a finished task's holds once the sweep has deleted its computer, and the retention then deletes what they kept", async () => {
+        const f = (await held('done', 2, 'ready', { kind: 'memory' }));
+        const worlds = new WorldRegistry();
+        const destroy = async () => {};
+        worlds.register({ kind: 'memory', open: async () => ({ handle: f.handle, destroy }), probe: async () => undefined } as any);
+        const lifecycle = new WorldLifecycleManager(f.store, worlds, { checkpoint: async () => undefined } as any);
+        // The task finished normally: the sweep deletes its leftover computer without a checkpoint ...
+        expect(await lifecycle.sweep(Date.now() + 31 * 60_000)).toBe(1);
+        expect(await f.store.worldState(f.finished.id)).toBe('released');
+        // ... and marks it released, so the task's own teardown skips releasing its data (#1151).
+        expect(await f.leaseState()).toBe('active');
+        expect(await f.store.kvGet(f.baseline)).toBeDefined();
+        const ran = (await f.service.run(f.now));
+        expect(ran.releasedHolds).toBe(2);
+        expect(await f.leaseState()).toBe('released');
+        expect(await f.store.kvGet(f.baseline)).toBeUndefined();
+        expect({ versions: ran.expiredVersions, captures: ran.deletedRevisions }).toEqual({ versions: 1, captures: 1 });
+        expect([await f.exists(f.old), await f.exists(f.capture)]).toEqual([false, false]);
+      });
+
       it.each([['done', 'released'], ['cancelled', 'hibernated']] as const)(
-        'finds what a %s task with a %s world holds, and changes nothing', async (status, state) => {
-          const f = (await held(status, 60, state));
-          const dump = async () => JSON.stringify([await f.store.db.prepare('SELECT * FROM resource_revisions ORDER BY id').all(),
-            await f.store.db.prepare('SELECT * FROM resource_leases ORDER BY id').all(),
-            await f.store.db.prepare('SELECT k, v FROM kv ORDER BY k').all(),
-            await f.store.db.prepare('SELECT * FROM object_tombstones').all()]);
-          const before = (await dump());
-          const report = (await f.preview());
-          expect(report.today).toEqual(nothing);
-          expect(report.stale).toEqual({ tasks: 1, leases: 1, baselines: 1, deliveries: 0 });
-          expect(report.released).toEqual({ versions: 1, captures: 1 });
-          expect(report.resources).toMatchObject([{ attachmentId: f.data.id, versions: 1, captures: 1 }]);
-          expect(report.resources[0]!.atMostBytes).toBeLessThanOrEqual(report.resources[0]!.storedBytes);
-          expect((await dump())).toBe(before);
-          // The retention that runs still keeps both.
-          const ran = (await f.service.run(f.now));
-          expect([ran.expiredVersions, ran.deletedRevisions]).toEqual([0, 0]);
-          expect((await f.store.getResourceRevision(f.old.id))).toBeDefined();
-          expect((await f.store.getResourceRevision(f.capture.id))).toBeDefined();
+        "ends the holds of a %s task whose %s world has nothing left to restore, the day after it ended", async (status, state) => {
+          const f = (await held(status, 1.5, state));
+          expect((await f.preview()).stale).toEqual({ tasks: 1, leases: 1, baselines: 1, deliveries: 0 });
+          expect((await f.service.run(f.now)).releasedHolds).toBe(2);
+          expect([await f.exists(f.old), await f.exists(f.capture)]).toEqual([false, false]);
         });
 
       it.each([
         ['a task that still waits', 'waiting', 60, 'released'],
-        ['a failed task', 'failed', 60, 'released'],
-        ['a task that ended recently', 'done', 10, 'released'],
+        ['a failed task (its workspace is kept for recovery)', 'failed', 60, 'released'],
+        ['a task that ended less than a day ago', 'done', 0.5, 'released'],
         ['a cancelled task with no recorded date', 'cancelled', null, 'released'],
         ['a parked world', 'done', 60, 'parked'],
         ['a live world', 'cancelled', 60, 'ready'],
       ] as const)('keeps what %s holds', async (_label, status, endedDaysAgo, state) => {
-        const report = (await (await held(status, endedDaysAgo, state)).preview());
-        expect(report.stale).toEqual({ tasks: 0, leases: 0, baselines: 0, deliveries: 0 });
-        expect(report.released).toEqual(nothing);
+        const f = (await held(status, endedDaysAgo, state));
+        expect((await f.preview()).stale).toEqual({ tasks: 0, leases: 0, baselines: 0, deliveries: 0 });
+        expect((await f.service.run(f.now)).releasedHolds).toBe(0);
+        expect([await f.leaseState(), await f.exists(f.old), await f.exists(f.capture)]).toEqual(['active', true, true]);
       });
 
-      it('keeps what a finished task holds while its workspace can be restored or its world is unknown', async () => {
+      it('keeps what a finished task holds while its workspace can be restored (also for a fork) or its world is unknown', async () => {
         const f = (await held());
-        (await f.worldCheckpoint(f.finished.id, f.now - 40 * DAY));
+        const saved = (await f.worldCheckpoint(f.finished.id, f.now - 10 * DAY));
+        // A fork of the task pins that checkpoint; the retention keeps it, and so the holds.
+        (await f.store.kvSet(`fork-checkpoint:${(await f.task('active')).id}`, saved.id));
+        expect((await f.service.run(f.now)).releasedHolds).toBe(0);
         expect((await f.preview()).released).toEqual(nothing);
         (await f.store.db.prepare('DELETE FROM world_checkpoints').run());
-        expect((await f.preview()).released).toEqual({ versions: 1, captures: 1 });
         (await f.store.db.prepare('DELETE FROM world_instances').run());
         expect((await f.preview()).released).toEqual(nothing);
+        expect((await f.service.run(f.now)).releasedHolds).toBe(0);
+        expect([await f.leaseState(), await f.exists(f.old), await f.exists(f.capture)]).toEqual(['active', true, true]);
+      });
+
+      it('releases a delivery record only when the sub-task and its parent are both finished', async () => {
+        const f = (await held());
+        (await f.store.db.prepare("UPDATE resource_leases SET state='released'").run());
+        (await f.store.kvDelete(f.baseline));
+        const parent = (await f.task('waiting'));
+        (await f.world(parent.id, 'released'));
+        const record = `resource-delivered:${parent.id}:${f.data.id}:${f.finished.id}`;
+        (await f.store.kvSet(record, f.old.id));
+        expect((await f.preview())).toMatchObject({ stale: { deliveries: 0 }, released: { versions: 0 } });
+        expect((await f.service.run(f.now)).releasedHolds).toBe(0);
+        (await f.store.db.prepare('UPDATE tasks SET lastView=?, statusChangedAt=? WHERE id=?')
+          .run(JSON.stringify({ status: 'done' }), f.now - 60 * DAY, parent.id));
+        expect((await f.preview())).toMatchObject({ stale: { deliveries: 1 }, released: { versions: 1 } });
+        expect((await f.service.run(f.now)).releasedHolds).toBe(1);
+        expect(await f.store.kvGet(record)).toBeUndefined();
+        expect(await f.exists(f.old)).toBe(false);
+      });
+
+      it('keeps a version something else holds too', async () => {
+        const f = (await held());
+        const working = (await f.task('active'));
+        (await f.store.createResourceLease({ attachmentId: f.data.id, revisionId: f.old.id, taskId: working.id, worldId: working.id,
+          worldGeneration: 1, access: 'write', state: 'active' } as any));
+        expect((await f.preview()).released).toEqual({ versions: 0, captures: 1 });
+        (await f.service.run(f.now));
+        expect([await f.exists(f.old), await f.exists(f.capture)]).toEqual([true, false]);
       });
 
       it('counts what a run deletes, with the versions only a deleted capture led to', async () => {
@@ -287,30 +334,95 @@ describe.each(BACKENDS)('%s', (name) => {
         (await f.store.db.prepare('UPDATE resource_revisions SET parentRevisionId=? WHERE id=?').run(f.old.id, f.capture.id));
         (await f.store.db.prepare('UPDATE resource_revisions SET parentRevisionId=? WHERE id=?').run(f.capture.id, kept.id));
         (await f.store.db.prepare("UPDATE resource_leases SET state='released'").run());
-        (await f.store.kvSet(`resource-checkpoint:${f.finished.id}:${f.data.id}`, JSON.stringify({ revisionId: kept.id })));
-        expect((await f.preview()).today).toEqual({ versions: 1, captures: 1 });
+        // `kept` is held; the chain from it to `old` through `capture` keeps both.
+        (await f.store.kvSet(f.baseline, JSON.stringify({ revisionId: kept.id })));
+        expect((await f.preview()).today).toEqual(nothing);
+        // Not held any more: the run deletes the captures, then the version only they led to.
+        (await f.store.kvDelete(f.baseline));
+        expect((await f.preview()).today).toEqual({ versions: 1, captures: 2 });
         const ran = (await f.service.run(f.now));
-        expect({ versions: ran.expiredVersions, captures: ran.deletedRevisions }).toEqual({ versions: 1, captures: 1 });
+        expect({ versions: ran.expiredVersions, captures: ran.deletedRevisions }).toEqual({ versions: 1, captures: 2 });
       });
 
-      it('keeps a version something else holds too', async () => {
-        const f = (await held());
-        const working = (await f.task('active'));
-        (await f.store.createResourceLease({ attachmentId: f.data.id, revisionId: f.old.id, taskId: working.id, worldId: working.id,
-          worldGeneration: 1, access: 'write', state: 'active' } as any));
-        expect((await f.preview()).released).toEqual({ versions: 0, captures: 1 });
-      });
+      describe('holds that existed before the rule first ran', () => {
+        it('are recorded at the first run and kept by every later one, while new holds are released', async () => {
+          const f = (await held('done', 60, 'released', { firstRunBefore: false }));
+          const dump = async () => JSON.stringify([await f.store.db.prepare('SELECT * FROM resource_revisions ORDER BY id').all(),
+            await f.store.db.prepare('SELECT * FROM resource_leases ORDER BY id').all(),
+            await f.store.db.prepare("SELECT k, v FROM kv WHERE k NOT LIKE 'storage-%' ORDER BY k").all()]);
+          const before = (await dump());
+          const listed = (await f.service.previewEarlierHolds(f.now));
+          expect(listed.items.map((item) => [item.revisionId, item.kind, item.tasks])).toEqual([
+            [f.old.id, 'version', [f.finished.id]], [f.capture.id, 'capture', [f.finished.id]]]);
+          expect(listed.items.map((item) => [item.resource, item.project, item.bytes])).toEqual([['data', 'Data', 64], ['data', 'Data', 64]]);
+          expect(listed.tasks[f.finished.id]).toMatchObject({ title: 'done', status: 'done' });
+          expect(listed.resources[0]!.estimatedBytes).toBeLessThanOrEqual(listed.resources[0]!.storedBytes);
+          expect(await dump()).toBe(before);
+          for (let i = 0; i < 2; i++) expect((await f.service.run(f.now)).releasedHolds).toBe(0);
+          expect([await f.leaseState(), await f.exists(f.old), await f.exists(f.capture)]).toEqual(['active', true, true]);
+          expect((await f.service.previewEarlierHolds(f.now)).recordedAt).toBe(f.now);
+          // A task finishing afterwards gets the rule.
+          const later = (await f.task('done', f.now - 2 * DAY));
+          (await f.world(later.id, 'released'));
+          const lease = (await f.store.createResourceLease({ attachmentId: f.data.id, revisionId: f.old.id, taskId: later.id, worldId: later.id,
+            worldGeneration: 1, access: 'write', state: 'active' } as any));
+          expect((await f.service.run(f.now)).releasedHolds).toBe(1);
+          expect(((await f.store.db.prepare('SELECT state FROM resource_leases WHERE id=?').get(lease.id)) as { state: string }).state).toBe('released');
+          expect(await f.exists(f.old)).toBe(true);
+        });
 
-      it('releases a delivery only when the sub-task and its parent are both long finished', async () => {
-        const f = (await held());
-        (await f.store.db.prepare("UPDATE resource_leases SET state='released'").run());
-        const parent = (await f.task('waiting'));
-        (await f.world(parent.id, 'released'));
-        (await f.store.kvSet(`resource-delivered:${parent.id}:${f.data.id}:${f.finished.id}`, f.old.id));
-        expect((await f.preview())).toMatchObject({ stale: { deliveries: 0 }, released: { versions: 0 } });
-        (await f.store.db.prepare('UPDATE tasks SET lastView=?, statusChangedAt=? WHERE id=?')
-          .run(JSON.stringify({ status: 'done' }), f.now - 60 * DAY, parent.id));
-        expect((await f.preview())).toMatchObject({ stale: { deliveries: 1 }, released: { versions: 1 } });
+        it('are released only by the approved run, which deletes exactly the approved versions', async () => {
+          const f = (await held('done', 60, 'released', { firstRunBefore: false }));
+          (await f.service.run(f.now));
+          const listed = (await f.service.previewEarlierHolds(f.now));
+          const approved = { holds: listed.holds.map(holdKey), revisions: listed.items.map((item) => item.revisionId) };
+          expect(approved.holds).toHaveLength(2);
+          // A dry run, and a list missing an item, change nothing.
+          expect(await f.service.releaseApproved(approved, { now: f.now, dryRun: true })).toMatchObject({ refused: false, released: 0, deleted: [] });
+          expect(await f.service.releaseApproved({ ...approved, revisions: [f.capture.id] }, { now: f.now }))
+            .toMatchObject({ refused: true, unapproved: [f.old.id], released: 0, deleted: [] });
+          expect([await f.leaseState(), await f.exists(f.old), await f.exists(f.capture)]).toEqual(['active', true, true]);
+          // Approving only the baseline frees only the capture: approved as listed.
+          expect(await f.service.releaseApproved({ holds: approved.holds.filter((key) => key.startsWith('baseline:')), revisions: [f.capture.id] },
+            { now: f.now, dryRun: true })).toMatchObject({ refused: false, holds: 1 });
+          const ran = (await f.service.releaseApproved(approved, { now: f.now, batch: 1 }));
+          expect(ran).toMatchObject({ refused: false, holds: 2, released: 2, deleted: [f.capture.id, f.old.id], skipped: [], deletedBytes: 128 });
+          expect([await f.leaseState(), await f.exists(f.old), await f.exists(f.capture)]).toEqual(['released', false, false]);
+          expect((await f.service.previewEarlierHolds(f.now))).toMatchObject({ holds: [], items: [] });
+        });
+
+        it('keeps a version named to keep (a production test fixture) with the holds on it, and the run then stays within the list', async () => {
+          const f = (await held('done', 60, 'released', { firstRunBefore: false }));
+          (await f.service.run(f.now));
+          const listed = (await f.service.previewEarlierHolds(f.now, [f.old.id]));
+          expect(listed.holds.map((hold) => hold.kind)).toEqual(['baseline']);
+          expect(listed.items.map((item) => item.revisionId)).toEqual([f.capture.id]);
+          const ran = (await f.service.releaseApproved({ holds: listed.holds.map(holdKey), revisions: [f.capture.id] }, { now: f.now }));
+          expect(ran).toMatchObject({ refused: false, released: 1, deleted: [f.capture.id] });
+          expect([await f.leaseState(), await f.exists(f.old)]).toEqual(['active', true]);
+          // The lease stays an earlier hold: no later run releases it.
+          expect((await f.service.run(f.now)).releasedHolds).toBe(0);
+          expect(await f.exists(f.old)).toBe(true);
+        });
+
+        it('rechecks each version just before deleting it', async () => {
+          const f = (await held('done', 60, 'released', { firstRunBefore: false }));
+          (await f.service.run(f.now));
+          const listed = (await f.service.previewEarlierHolds(f.now));
+          const working = (await f.task('active'));
+          const deleteRevision = f.resources.deleteRevision.bind(f.resources);
+          // A task starts from the old version while the first item is being deleted.
+          f.resources.deleteRevision = async (id: string, options?: { allowCurrent?: boolean }) => {
+            const deleted = await deleteRevision(id, options);
+            (await f.store.createResourceLease({ attachmentId: f.data.id, revisionId: f.old.id, taskId: working.id, worldId: working.id,
+              worldGeneration: 1, access: 'write', state: 'active' } as any));
+            return deleted;
+          };
+          const ran = (await f.service.releaseApproved({ holds: listed.holds.map(holdKey), revisions: listed.items.map((item) => item.revisionId) },
+            { now: f.now, batch: 1 }));
+          expect(ran).toMatchObject({ released: 2, deleted: [f.capture.id], skipped: [f.old.id] });
+          expect(await f.exists(f.old)).toBe(true);
+        });
       });
     });
 

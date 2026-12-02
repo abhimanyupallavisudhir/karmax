@@ -9,7 +9,7 @@ import { TokenAuthority } from '../src/platform/tokens.js';
 import { WorldRegistry } from '../src/world/registry.js';
 import { avatarForRole } from '../src/platform/avatars.js';
 import { taskAuthorityNow } from '../src/platform/task-authority.js';
-import { JUDGE_KEY, JUDGE_TEMPLATE_ID } from '../src/domain/judge.js';
+import { JUDGE_KEY, JUDGE_TEMPLATE_ID, JUDGE_TITLE } from '../src/domain/judge.js';
 import { VaultItems } from '../src/autonomy/vault-items.js';
 
 /**
@@ -74,15 +74,15 @@ describe('the Avatār from the Task store', () => {
   it('installs in a plain project: it approves requests, answers questions and reviews work, and a second install opens it', async () => {
     const f = await fixture();
     const offered = await entry(f);
-    expect(offered).toMatchObject({ name: 'Avatār — decides for you', repeatable: false, installed: [],
+    expect(offered).toMatchObject({ name: 'Approve agent requests on your behalf (risky)', repeatable: false, installed: [], scope: 'project',
       can: 'Everything a Project maintainer can do in this project, with every vault credential',
-      task: { title: 'Project Avatār', authorization: { level: 'maintainer' }, credentialGrants: ['use-credential:*'],
+      task: { title: 'Approve agent requests on your behalf (risky)', authorization: { level: 'maintainer' }, credentialGrants: ['use-credential:*'],
         params: { avatar: { callableBy: ['@project'], roles: ['responder', 'confirm'] }, judge: { approves: true, answers: true, reviews: true } } } });
     await f.store.setSettings(f.project.id, '__common__', { responder: { kind: 'human', audience: ['@maintainers'] }, otherAttempts: 'keep' });
 
     const avatar = await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID);
     const stored = (await f.store.getTask(avatar.id))!;
-    expect(stored).toMatchObject({ title: 'Project Avatār', params: { draft: true, template: JUDGE_TEMPLATE_ID,
+    expect(stored).toMatchObject({ title: JUDGE_TITLE, params: { draft: true, template: JUDGE_TEMPLATE_ID,
       judge: { approves: true, answers: true, reviews: true }, avatar: { callableBy: ['@project'], roles: ['responder', 'confirm'] } } });
     expect(stored.params._authorization).toMatchObject({ level: 'maintainer', scope: 'projects', projectIds: [f.project.id] });
     expect((stored.params._authorization as any).capabilities).toContain('use-credential:*');
@@ -185,8 +185,8 @@ describe('the Avatār from the Task store', () => {
   it('on the organization’s CEO project it is the organization’s: Super-administrator across the organization', async () => {
     const f = await fixture();
     const { project: ceo } = await f.store.ensureOrganizationCoordinatorProject('org_personal');
-    expect(await entry(f, ceo.id)).toMatchObject({ installed: [], can: 'Everything a Super-administrator can do in this organization, with every vault credential',
-      task: { title: 'Organization Avatār', authorization: { level: 'superadmin', scope: 'organization' } } });
+    expect(await entry(f, ceo.id)).toMatchObject({ installed: [], scope: 'organization', can: 'Everything a Super-administrator can do in this organization, with every vault credential',
+      task: { title: JUDGE_TITLE, authorization: { level: 'superadmin', scope: 'organization' } } });
     await expect(f.api.runStoreTask(await f.tokenFor('lead', ceo.id), ceo.id, JUDGE_TEMPLATE_ID)).rejects.toThrow();
     const avatar = await f.api.runStoreTask(f.owner, ceo.id, JUDGE_TEMPLATE_ID);
     const stored = (await f.store.getTask(avatar.id))!;
@@ -201,6 +201,30 @@ describe('the Avatār from the Task store', () => {
     expect((await f.store.listTasks(ceo.id)).some((t) => t.title.endsWith('decide credential request'))).toBe(true);
     // The other projects are their own: nothing changed there.
     expect((await entry(f)).installed).toEqual([]);
+  });
+
+  it('takes scope=organization|project: the whole organization installs in its CEO project from any project, a project in that one', async () => {
+    const f = await fixture();
+    // No CEO project yet: only a project can be meant.
+    await expect(f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID, { scope: 'organization' })).rejects.toThrow(/no CEO project/);
+    const { project: ceo } = await f.store.ensureOrganizationCoordinatorProject('org_personal');
+    await expect(f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID, { scope: 'everywhere' })).rejects.toThrow(/scope must be organization or project/);
+    await expect(f.api.runStoreTask(f.owner, ceo.id, JUDGE_TEMPLATE_ID, { scope: 'project' })).rejects.toThrow(/CEO project/);
+    await expect(f.api.runStoreTask(f.owner, f.project.id, 'tag-tasks', { scope: 'organization' })).rejects.toThrow(/Avatār only/);
+    // Someone who may not create tasks in the CEO project cannot put it there from theirs.
+    await expect(f.api.runStoreTask(await f.tokenFor('lead'), f.project.id, JUDGE_TEMPLATE_ID, { scope: 'organization' })).rejects.toThrow();
+
+    const organization = await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID, { scope: 'organization' });
+    expect(organization).toMatchObject({ projectId: ceo.id, title: JUDGE_TITLE });
+    expect((await f.store.getTask(organization.id))!.params._authorization).toMatchObject({ level: 'superadmin', scope: 'organization' });
+    expect((await entry(f, ceo.id)).installed).toEqual([organization.id]);
+    expect((await entry(f)).installed).toEqual([]);
+    // Asked again, from anywhere, it is the one it has.
+    expect((await f.api.runStoreTask(f.owner, ceo.id, JUDGE_TEMPLATE_ID, { scope: 'organization' })).id).toBe(organization.id);
+
+    const project = await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID, { scope: 'project' });
+    expect(project).toMatchObject({ projectId: f.project.id, title: JUDGE_TITLE });
+    expect((await f.store.getTask(project.id))!.params._authorization).toMatchObject({ level: 'maintainer', scope: 'projects', projectIds: [f.project.id] });
   });
 });
 
@@ -256,6 +280,29 @@ describe('each switch alone', () => {
     expect((await taskAuthorityNow(f.store, f.authorization, decider)).capabilities).toEqual([]);
     await f.api.updateArmedParams(f.owner, avatar.id, { judge: { approves: true, answers: false, reviews: false } }, { keepArmed: false });
     expect((await taskAuthorityNow(f.store, f.authorization, decider)).capabilities).toContain('review:approve');
+  });
+
+  it('Approves requests: an app\'s question whose account lets the Avatār decide is called in to it — as for any request', async () => {
+    const f = await fixture();
+    const task = await f.api.createTask(await f.tokenFor('dev'), { projectId: f.project.id, prompt: 'Archive old mail', draft: true });
+    const card = { id: 'el_1', taskId: task.id, tool: 'archive_thread', source: { kind: 'account', connectionId: 'conn_1', label: 'Gmail', server: 'mail.example' },
+      request: { mode: 'form', message: 'Archive the thread?', requestedSchema: { type: 'object', properties: { confirm: { type: 'boolean' } } } } } as any;
+    const token = await agentToken(f, task.id, 'dev');
+    // No Avatār yet, or one that does not approve requests: nobody to route it to.
+    expect(await f.api.elicitationAvatar(token, task.id, { ownerId: 'dev', label: 'Gmail' }).judge()).toBeUndefined();
+    const avatar = await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID, { params: { judge: { approves: false, answers: true, reviews: false } } });
+    expect(await f.api.elicitationAvatar(token, task.id, { ownerId: 'dev', label: 'Gmail' }).judge()).toBeUndefined();
+    await f.api.updateArmedParams(f.owner, avatar.id, { judge: { approves: true, answers: false, reviews: false } }, { keepArmed: false });
+    // A person's own account (they delegated by choosing it) and the project's own account (its maintainer's authority) alike.
+    expect(await f.api.elicitationAvatar(token, task.id, { ownerProjectId: f.project.id, label: 'Shop mail' }).judge()).toBe(avatar.id);
+    const route = f.api.elicitationAvatar(token, task.id, { ownerId: 'dev', label: 'Gmail' });
+    expect(await route.judge()).toBe(avatar.id);
+    expect(await route.call(card)).toBe(true);
+    // Its fork decides it, through the card's own route.
+    const decider = (await f.store.listTasks(f.project.id)).find((t) => t.title.endsWith('decide Gmail\'s question'))!;
+    expect(decider.params).toMatchObject({ _avatarRole: 'decide', 'agent:do': fork(avatar.id) });
+    expect(String(decider.params.prompt)).toContain(`POST /api/tasks/${task.id}/elicitations/el_1`);
+    expect(String(decider.params.prompt)).toContain('"action":"defer"');
   });
 
   it('Answers questions alone, Reviews work alone: forked for that role only — never to decide requests or as a directed agent', async () => {

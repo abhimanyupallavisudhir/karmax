@@ -609,12 +609,13 @@ cmd_reconcile_storage() {
   dc run --rm --no-deps -T app npm run --silent reconcile-storage -- "$@"
 }
 
-# The data versions long-finished tasks still hold, and what releasing them
-# would free. Read-only: it cannot delete (wiki features/managed-storage).
+# The exact list of what finished tasks' earlier data holds keep, which the
+# approved run would delete (--json: what that run takes). Read-only: it
+# cannot delete (wiki features/managed-storage).
 cmd_storage_retention() {
   need_docker
   [ -f "$ENV_FILE" ] || die 'this instance is not configured'
-  dc run --rm --no-deps -T app npm run --silent storage-retention
+  dc run --rm --no-deps -T app npm run --silent storage-retention -- "$@"
 }
 
 # The resource repositories' edge: a Cloudflare Worker that sandboxes save
@@ -1290,7 +1291,7 @@ Usage: ./deploy/karmax COMMAND
                                Copy local objects to the configured S3 store
   reconcile-storage [--orphans N]
                                Compare the object store with the database (read-only)
-  storage-retention            Report the data versions finished tasks still hold (read-only)
+  storage-retention [--json]   List what finished tasks' earlier data holds keep (read-only)
   deploy-repository-edge       Deploy the Cloudflare Worker sandboxes save resources through
                                (needs CLOUDFLARE_API_TOKEN), and use it
   deploy-agent-mail-edge MAIL-DOMAIN
@@ -1321,7 +1322,7 @@ case "$command" in
   rotate-vault-key) cmd_rotate_vault_key "$@" ;;
   migrate-objects) cmd_migrate_objects "$@" ;;
   reconcile-storage) cmd_reconcile_storage "$@" ;;
-  storage-retention) cmd_storage_retention ;;
+  storage-retention) cmd_storage_retention "$@" ;;
   deploy-repository-edge) cmd_deploy_repository_edge "$@" ;;
   deploy-agent-mail-edge) cmd_deploy_agent_mail_edge "$@" ;;
   deploy-artifact-edge) cmd_deploy_artifact_edge "$@" ;;

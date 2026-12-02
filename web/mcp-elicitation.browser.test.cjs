@@ -13,7 +13,7 @@ const styles = fs.readFileSync(`${__dirname}/styles.css`, 'utf8');
 (async () => {
   const browser = await chromium.launch({ headless: true });
   try {
-    const page = await browser.newPage({ viewport: { width: 760, height: 900 } }); const errors = [];
+    const page = await browser.newPage({ viewport: { width: 760, height: 2400 } }); const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     await page.setContent(`<style>${styles}</style><div class="approval-list" id="app" style="padding:16px"></div>`);
     await page.addScriptTag({ content: markdown });
@@ -40,14 +40,21 @@ const styles = fs.readFileSync(`${__dirname}/styles.css`, 'utf8');
           source: { kind: 'account', label: 'Bank', server: 'mcp.bank.example' } },
       ];
       // As Google's Gmail server asks (its 2026-07-28 approval form).
-      S.elicitations.unshift({ id: 'el_google', taskId: 'task', status: 'open', mode: 'form', mayDecide: true, tool: 'create_filter',
+      S.elicitations.unshift({ id: 'el_google', taskId: 'task', status: 'open', mode: 'form', mayDecide: true, mayAlwaysAllow: true, policy: 'ask', tool: 'create_filter',
         message: '**Create filter**\\n\\nMail from \`notifications@github.com\` → label **GitHub**, skip the inbox',
         source: { kind: 'account', label: 'Gmail', server: 'gmailmcp.googleapis.com' }, form: JSON.stringify({ fields: [{ name: 'approval_choice', type: 'choice',
           label: 'Allow Gmail to create this filter?', optional: false, multiple: false, options: [{ value: 'ALLOW_ONCE', label: 'Allow once' },
             { value: 'ALLOW_TOOL_ALWAYS', label: 'Always allow this tool' }, { value: 'DENY_ONCE', label: 'Deny' }] }], submit: 'Accept',
           save: { method: 'POST', path: '/api/tasks/task/elicitations/el_google', body: { action: 'accept' } } }) });
       document.getElementById('app').innerHTML = elicitationRows(S.elicitations)
-        + '<div id="other">' + elicitationRows([{ ...S.elicitations[1], id: 'el_bob', mayDecide: false, waitingOn: 'Bob' }]) + '</div>';
+        + '<div id="other">' + elicitationRows([{ ...S.elicitations[1], id: 'el_bob', mayDecide: false, waitingOn: 'Bob' }]) + '</div>'
+        // The account lets the Avatār decide; a secret asked although the account approves automatically; and answers already given.
+        + '<div id="policy-states"><div id="routed">' + elicitationRows([{ ...S.elicitations[0], id: 'el_avatar', avatar: 'task_judge', policy: 'avatar', mayAlwaysAllow: false },
+          { ...S.elicitations[1], id: 'el_secret', policy: 'auto', personOnly: 'secret' }]) + '</div>'
+        + '<div id="history">' + elicitationRows([
+          { ...S.elicitations[0], id: 'el_auto', status: 'accepted', decidedAs: 'auto' },
+          { ...S.elicitations[0], id: 'el_judged', status: 'declined', decidedAs: 'avatar' },
+          { ...S.elicitations[0], id: 'el_person', status: 'accepted', decidedAs: 'person' }], { history: true }) + '</div></div>';
       wireElicitationActions(document.getElementById('app'), 'task', async () => {});
     ` });
     const form = page.locator('[data-elicitation="el_form"]');
@@ -83,6 +90,24 @@ const styles = fs.readFileSync(`${__dirname}/styles.css`, 'utf8');
     await url.getByRole('button', { name: 'Decline' }).click();
     await page.waitForFunction(() => window.requests.length === 2);
     assert.deepEqual((await page.evaluate(() => window.requests))[1], { url: '/api/tasks/task/elicitations/el_url', body: { action: 'decline' } });
+    // The first card from an app offers "Always allow": accepted as tavya would, and from now on automatically.
+    const google = page.locator('[data-elicitation="el_google"]');
+    assert.deepEqual(await google.getByRole('button').allInnerTexts(), ['ⓘ', 'Always allow from Gmail', 'Decline', 'Cancel', 'Accept']);
+    assert.match(await google.getByRole('button', { name: 'Always allow from Gmail' }).getAttribute('title'), /automatically from now on/);
+    assert.match(await google.getByRole('button').first().getAttribute('title'), /Who answers Gmail: Ask me/);
+    if (process.env.SCREENSHOT) {
+      await google.screenshot({ path: process.env.SCREENSHOT.replace(/\.png$/, '-always.png') });
+      await page.locator('#policy-states').screenshot({ path: process.env.SCREENSHOT.replace(/\.png$/, '-states.png') });
+    }
+    await google.getByRole('button', { name: 'Always allow from Gmail' }).click();
+    await page.waitForFunction(() => window.requests.length === 3);
+    assert.deepEqual((await page.evaluate(() => window.requests))[2], { url: '/api/tasks/task/elicitations/el_google', body: { action: 'accept', always: true } });
+    assert.match((await page.evaluate(() => window.toasts)).at(-1), /Gmail won't ask again/);
+    // Who decides, compactly: a chip, its reason on hover.
+    assert.equal(await page.locator('[data-elicitation="el_avatar"] .chip').innerText(), 'Avatār deciding');
+    assert.equal(await page.locator('[data-elicitation="el_secret"] .chip').innerText(), 'Needs you');
+    assert.match(await page.locator('[data-elicitation="el_secret"] .chip').getAttribute('title'), /asks for a secret/);
+    assert.deepEqual(await page.locator('#history .approval-history-row .chip').allInnerTexts(), ['Accepted', 'Declined by the Avatār', 'Approved automatically']);
     assert.deepEqual(errors, []);
     console.log('An app\'s question is a card: its form (secrets masked) or its page, Accept / Decline / Cancel, only for its owner');
   } finally { await browser.close(); }

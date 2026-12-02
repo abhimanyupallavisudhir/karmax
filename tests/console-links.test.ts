@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { assemblePrompt } from '../src/agent/prompt.js';
-import { consoleOrigin, organizationPath, projectPath, taskPath } from '../src/domain/console-links.js';
+import { consoleOrigin, messageAnchor, organizationPath, projectPath, taskPath } from '../src/domain/console-links.js';
 import { taskUrl } from '../src/cli/commands/tasks.js';
 import { parseRef, resolveTarget } from '../src/cli/refs.js';
 import { queuedTaskReply } from '../src/platform/platform-request.js';
@@ -36,6 +36,15 @@ describe('console links', () => {
       for (const tab of [undefined, 'parameters', 'timing'] as const)
         expect(taskAddress('/acme/web-site', task, tab)).toBe(taskPath(task, project, organization, tab));
     expect(taskAddress('/acme/web-site', { num: 12 }, 'checkin')).toBe('/acme/web-site/tasks/12');
+    // A message on a task's page (wiki features/bookmarks), as the console builds and reads it.
+    const hash = app.match(/^function messageHash\([\s\S]*?^}/m)![0];
+    const parse = app.match(/^function parseMessageHash\([\s\S]*?^}/m)![0];
+    const [messageHash, parseMessageHash] = Function(`${hash}; ${parse}; return [messageHash, parseMessageHash];`)() as [(role: string, id: string) => string, (hash: string) => unknown];
+    for (const [role, id] of [['do', 'a12'], ['do', 'n0c9f3e1a-1111'], ['merge', 'm-in-3'], ['do', 'p-x y/z']]) {
+      expect(messageHash(role!, id!)).toBe(messageAnchor(role!, id!));
+      expect(parseMessageHash(messageAnchor(role!, id!))).toEqual({ role, messageId: id });
+    }
+    expect(messageAnchor('do', 'a12')).toBe('#message-a12');
     // Nothing else puts a task's address together: not the console, the server, nor the CLI.
     const built = (text: string) => text.split('\n').filter((line) => /(?:^|[^i])\/tasks\/\$\{|[`'"]tasks\/\$\{|\/checkin['"`]/.test(line)
       && !/\/api\/|\/v1\/tasks|refs\/tavya/.test(line));

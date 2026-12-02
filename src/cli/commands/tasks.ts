@@ -282,6 +282,51 @@ export async function todo(api: Api, args: string[], out: Output, flags: Record<
   }
 }
 
+interface Bookmark { messageId: string; role: string; authorLabel: string; at: number; excerpt: string; text?: string; createdByLabel?: string; path?: string }
+
+/** `tavya bookmark`: a task's bookmarked messages (wiki features/bookmarks) —
+ * shared pins, as the console's conversation and Files show them. */
+export async function bookmark(api: Api, args: string[], out: Output, flags: Record<string, any>, workspace?: Workspace): Promise<number> {
+  const actions = new Set(['list', 'ls', 'show', 'add', 'rm']);
+  const [action, ...rest] = actions.has(args[0] ?? '') ? args : ['list', ...args];
+  // A task named first (#12, org/project#12), else the workspace's own.
+  const [ref, ...words] = /^#?\d+$|[/#]/.test(rest[0] ?? '') && (action === 'list' || action === 'ls' || rest.length > 1) ? rest : [undefined, ...rest];
+  const target = await resolveTask(api, ref, workspace);
+  const base = `/api/tasks/${encodeURIComponent(target.taskId)}/bookmarks`;
+  const role = typeof flags.role === 'string' && flags.role ? flags.role : 'do';
+  const at = (id: string) => `${base}/${encodeURIComponent(id)}${role === 'do' ? '' : `?role=${encodeURIComponent(role)}`}`;
+  const needId = (verb: string) => {
+    if (!words[0]) throw new CliError(`usage: tavya bookmark ${verb} [<task>] <message-id> [--role <agent>]`, EXIT.usage);
+    return words[0];
+  };
+  const when = (ms: number) => ms ? new Date(ms).toISOString().slice(0, 16).replace('T', ' ') : '';
+  switch (action) {
+    case 'list': case 'ls': {
+      const { bookmarks } = await api.get<{ bookmarks: Bookmark[] }>(base);
+      out.result(bookmarks, table(bookmarks.map((item) => [item.messageId, when(item.at), item.authorLabel, item.excerpt])) || 'No bookmarks.');
+      return 0;
+    }
+    case 'show': {
+      const item = await api.get<Bookmark>(at(needId('show')));
+      out.result(item, [`${item.authorLabel} · ${when(item.at)}`, item.text ?? item.excerpt, item.path ? `Open: ${api.server}${item.path}` : ''].filter(Boolean).join('\n\n'));
+      return 0;
+    }
+    case 'add': {
+      const id = needId('add');
+      const item = await api.post<Bookmark>(base, { messageId: id, role });
+      out.result(item, `Bookmarked ${id}.`);
+      return 0;
+    }
+    case 'rm': {
+      const id = needId('rm');
+      const result = await api.request<{ removed: boolean }>('DELETE', at(id));
+      out.result(result, result.removed ? `Removed the bookmark on ${id}.` : `${id} was not bookmarked.`);
+      return 0;
+    }
+    default: throw new CliError('usage: tavya bookmark [list|show|add|rm]', EXIT.usage);
+  }
+}
+
 function summary(payload: Record<string, unknown> | undefined): string {
   if (!payload) return '';
   const text = payload.text ?? payload.message ?? payload.summary ?? payload.title ?? payload.error;
@@ -327,6 +372,25 @@ export async function attach(server: string, taskId: string, credential: { token
     process.on('SIGTERM', () => ws.close());
     process.on('exit', restore);
   });
+}
+
+interface Forked { id: string; num?: number; fork?: { after?: string; skipped?: string[]; files?: { kind: string; at?: number; exact: boolean } } }
+
+/** A new task whose agent remembers another's conversation: whole, or as it
+ * was at one message. Starting it needs something to say, so a bare
+ * `tavya fork` does not set an agent to work. */
+export async function fork(api: Api, taskId: string, out: Output, options: { role?: string; at?: string; prompt?: string; draft: boolean }): Promise<void> {
+  if (!options.draft && !options.at && !options.prompt?.trim())
+    throw new CliError('say what the fork should do with --prompt, or save it with --draft', EXIT.usage);
+  const made = await api.post<Forked>(`/api/tasks/${encodeURIComponent(taskId)}/fork-agent`, {
+    ...(options.role ? { role: options.role } : {}), ...(options.at ? { at: options.at } : {}),
+    ...(options.prompt !== undefined ? { message: options.prompt } : {}), ...(options.draft ? { draft: true } : {}) });
+  const { fork: point } = made;
+  const notes = [
+    ...(point?.skipped?.length ? [`It starts after ${point.after ? `message ${point.after}` : 'nothing'}: ${point.skipped.join(', ')} left out, read in the same turn.`] : []),
+    ...(point?.files && !point.files.exact ? [`Files are from ${point.files.at ? new Date(point.files.at).toLocaleString() : 'when it starts'}, after this message.`] : []),
+  ];
+  out.result(made, [`${options.draft ? 'Saved draft' : 'Started'} ${made.num != null ? `#${made.num} ` : ''}(${made.id})`, ...notes].join('\n'));
 }
 
 interface Session { id?: string; exportId?: string; provider?: string; downloadable?: boolean; requiredCodexVersion?: string; filename?: string }
