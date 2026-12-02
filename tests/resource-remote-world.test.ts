@@ -114,6 +114,20 @@ it('restores into and saves from a remote world with restic running there as a d
   void progress;
 }, REAL_RESTIC_MS);
 
+it('saves a remote world\'s copy with every file deleted as an empty version', async () => {
+  const f = await fixture();
+  const first = await f.resources.importFiles(f.attachment.id, [{ path: 'a.txt', data: Buffer.from('a') }, { path: 'pages/b.txt', data: Buffer.from('b') }]);
+  const { task, world } = await f.sandbox('Remote emptying');
+  world.handle = await f.resources.materialize(f.project.id, task.id, world, 1);
+  world.handle = (await f.store.registerWorld(world.handle, f.project.id)) as typeof world.handle;
+  fs.rmSync(path.join(world.handle.root, 'data/a.txt'));
+  fs.rmSync(path.join(world.handle.root, 'data/pages'), { recursive: true });
+  expect(await f.resources.summarize(task.id, f.attachment.id)).toMatchObject({ added: 0, modified: 0, deleted: 2 });
+  const promoted = await f.resources.promote(task.id, f.attachment.id);
+  expect(promoted.revision).toMatchObject({ engine: 'restic@1', parentRevisionId: first.id, files: 0, bytes: 0 });
+  expect((await f.resources.verifyRevision(f.project.id, f.attachment.id, promoted.revision.id, 0, 10)).files).toEqual([]);
+}, REAL_RESTIC_MS);
+
 it('reattaches to its save still running in the world instead of starting another', async () => {
   const f = await fixture();
   await f.resources.importFiles(f.attachment.id, [{ path: 'seed.txt', data: Buffer.from('seed') }]);

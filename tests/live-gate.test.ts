@@ -11,7 +11,7 @@ describe('paid live suite gate', () => {
 });
 
 it('routes every paid provider suite through the explicit live gate', () => {
-  for (const file of ['live-providers', 'claude-permission', 'daytona-live', 'daytona-environment-live']) {
+  for (const file of ['fork-at-live', 'live-providers', 'claude-permission', 'daytona-live', 'daytona-environment-live']) {
     const source = fs.readFileSync(new URL(`./${file}.test.ts`, import.meta.url), 'utf8');
     expect(source, file).toContain('liveEnabled()');
     expect(source, file).not.toContain('KARMAX_SKIP_LIVE');
