@@ -17,7 +17,8 @@ const freshness = src.slice(src.indexOf('function beginAsyncElementRender('), sr
       const esc = (s) => String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;');
       const formatBytes = String, toast = () => {};
       const view = {taskId:'task', stage:'review'};
-      const items = ['Training dataset', 'Model weights', 'Application database'].map((name, i) => ({resource:{id:'r'+i,name,target:{kind:'path',path:'resources/'+i},publish:'review'},pendingInspection:true}));
+      const items = ['Training dataset', 'Model weights', 'Application database'].map((name, i) => ({resource:{id:'r'+i,name,target:{kind:'path',path:'resources/'+i},publish:'review'},summary:{added:1200*i,modified:3,deleted:i,changedPaths:['train/part-1.parquet','train/part-2.parquet']}}));
+      items.push({resource:{id:'same',name:'Unchanged',target:{kind:'path',path:'resources/same'},publish:'review'},summary:{added:0,modified:0,deleted:0,changedPaths:[]}});
       window.saves = {}; window.reads = 0;
       async function api(url, options) {
         if (options?.method === 'PUT') return new Promise((resolve) => { saves[url.split('/').at(-2)] = () => { items.find(i => i.resource.id === url.split('/').at(-2)).excluded = JSON.parse(options.body).excluded; resolve({}); }; });
@@ -26,6 +27,8 @@ const freshness = src.slice(src.indexOf('function beginAsyncElementRender('), sr
       ${freshness}\n${review}
       wireResourceReview(view);
     ` });
+    await page.getByText('1,200 added, 3 changed, 1 removed', { exact: true }).waitFor();
+    assert.equal(await page.locator('.resource-review-row').count(), 3, 'an unchanged resource is not listed');
     await page.getByRole('button', { name: 'Exclude Training dataset', exact: true }).click();
     await page.getByRole('button', { name: 'Exclude Model weights', exact: true }).click();
     assert.equal(await page.getByText('Saving…', { exact: true }).count(), 2);
@@ -42,6 +45,8 @@ const freshness = src.slice(src.indexOf('function beginAsyncElementRender('), sr
       const box = await page.locator('.resource-review-list').boundingBox();
       assert.ok(box.height < 180, `three rows should be compact at ${width}px`);
       assert.ok(box.x + box.width <= width, 'resource list must fit on mobile');
+      const cut = await page.locator('.resource-review-name .task-sub').evaluateAll((lines) => lines.filter((line) => line.scrollWidth > line.clientWidth).length);
+      assert.equal(cut, 0, `how much changed is not cut off at ${width}px`);
       await page.screenshot({ path: `/tmp/karmax-resource-review-${width}.png` });
     }
     // A candidate the platform could not snapshot is reported, with its reason on hover.
