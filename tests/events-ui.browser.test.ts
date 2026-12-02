@@ -424,9 +424,9 @@ describe('events in the console', () => {
       const row = page.locator('.store-row[data-store-task="triage-issues"]');
       await row.waitFor();
       // Nothing about a project nobody chose: no installed/needs state, no one-click run —
-      // except the Avatār, which on the organization home is the CEO project's (no choice).
-      expect(await page.locator('.store-row:not([data-store-task="avatar"]) [data-store-run]').count()).toBe(0);
-      expect(await page.locator('.store-row[data-store-task="avatar"] [data-store-run]').textContent()).toBe('Install');
+      // the Avatār too, with no CEO project to be the whole organization's.
+      expect(await page.locator('.store-row [data-store-run]').count()).toBe(0);
+      expect(await page.locator('.store-row[data-store-task="avatar"] button[data-store-choose]').textContent()).toBe('Install…');
       expect(await row.locator('[data-store-choose]').first().textContent()).toBe('Install…');
       expect(await row.textContent()).not.toContain('Needs GitHub');
       await row.click({ position: { x: 40, y: 12 } });
