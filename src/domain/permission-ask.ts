@@ -91,3 +91,53 @@ export function permissionAsk(input: PermissionAskInput): PermissionAsk {
 export function taskAgent(task: { num?: number } | undefined): string {
   return task?.num != null ? `#${task.num}'s agent` : 'this task\'s agent';
 }
+
+export interface AuthorizationAskInput {
+  /** Approval starts the task: who asked for it to, "#1060's agent" or a
+   * person's name. Absent: more authority for a task as it is. */
+  start?: { by?: string };
+  /** The task: "#1089", or "it" where the task is already named. */
+  task: string;
+  /** Who would hold it, when nothing starts: "#12's agent". */
+  agent: string;
+  /** The level by id and name; none when it is not a named one. */
+  level?: { id: string; name: string };
+  scope: 'projects' | 'organization' | 'global';
+  /** Its projects, by name. */
+  projects?: readonly string[];
+  /** Its organization, by name. */
+  organization?: string;
+  /** The vault credentials that come with it (`use-credential:…`). Items are
+   * counted, not named: whoever may read the request may not see the vault. */
+  credentials?: readonly string[];
+  missingCapabilities?: readonly string[];
+}
+
+/**
+ * What an authorization request grants, in words — as `permissionAsk` does a
+ * permission request, and for the same places: "Let #1060's agent start #1089
+ * as Maintainer in tavya and admin_docs?".
+ */
+export function authorizationAsk(input: AuthorizationAskInput): Pick<PermissionAsk, 'question' | 'detail'> {
+  const projects = [...new Set(input.projects ?? [])];
+  const inProjects = input.scope === 'projects' && projects.length > 0;
+  // "Project maintainer in tavya" says project twice.
+  const level = inProjects && input.level?.id === 'maintainer' && input.level.name === 'Project maintainer' ? 'Maintainer' : input.level?.name;
+  const where = (shown?: number) => inProjects ? ` in ${nameList(projects, shown)}`
+    : input.scope === 'organization' ? ` across ${input.organization ?? 'the organization'}` : '';
+  const grants = [...new Set(input.credentials ?? [])];
+  // A tag, a domain or `*` covers any number of items: never counted as one.
+  const broad = grants.filter((grant) => !grant.startsWith('use-credential:item:'));
+  const credentials = !grants.length ? '' : ` with ${broad.includes('use-credential:*') ? 'every vault credential'
+    : broad.length ? 'vault credentials' : grants.length === 1 ? 'a vault credential' : `${grants.length} vault credentials`}`;
+  const access = `${level ? ` as ${level}` : ''}${where()}${credentials}`;
+  const question = !input.start ? `Let ${input.agent} act${access}?`
+    : input.start.by ? `Let ${input.start.by} start ${input.task}${access}?` : `Start ${input.task}${access}?`;
+  const missing = [...new Set(input.missingCapabilities ?? [])].filter((capability) => !capability.startsWith('use-credential:'));
+  const detail = [
+    ...(level || where() ? [`Access: ${[input.level?.name, where(Infinity).trim()].filter(Boolean).join(' ')}`] : []),
+    ...(missing.length ? [`Adds: ${missing.join(', ')}`] : []),
+    ...(broad.length ? [`Vault credentials: ${broad.join(', ')}`] : []),
+  ].join('\n');
+  return { question, detail };
+}
