@@ -80,9 +80,9 @@ it('forks at a message into a draft that keeps its point', async () => {
     await open(source.num);
     expect(await row('First answer.').locator('.msg-fork').getAttribute('title')).toMatch(/^Fork from here/);
     await row('Review this.').hover();
-    // Fork sits before Copy.
+    // Bookmark, Fork, Copy (wiki features/bookmarks).
     expect(await row('Review this.').locator('.msg-meta button').evaluateAll((buttons) => buttons.map((each) => each.className.split(' ')[0])))
-      .toEqual(['msg-fork', 'msg-copy']);
+      .toEqual(['msg-bookmark', 'msg-fork', 'msg-copy']);
     await row('Still waiting.').waitFor();
     expect(await row('Still waiting.').locator('.msg-fork').count()).toBe(0);
     if (process.env.KARMAX_SCREENSHOTS) await page.screenshot({ path: path.join(process.env.KARMAX_SCREENSHOTS, 'fork-from-here.png') });

@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Message, TaskView } from '../src/domain/types.js';
-import { conversationSlice, windowedConversation } from '../src/platform/conversation-window.js';
+import { conversationAfter, conversationAround, conversationSlice, windowedConversation } from '../src/platform/conversation-window.js';
 import { Store } from '../src/store/db.js';
 import { TokenAuthority } from '../src/platform/tokens.js';
 import { KarmaxApi } from '../src/platform/api.js';
@@ -64,6 +64,23 @@ describe('conversation window', () => {
     expect(conversationSlice(view, 'do', 3, 50)).toEqual({ role: 'do', from: 0, total: 10, messages: messages.slice(0, 3) });
     expect(conversationSlice(view, 'resolve', 3, 2)).toEqual({ role: 'resolve', from: 1, total: 3, messages: resolve.slice(1, 3) });
     expect(conversationSlice(view, 'merge', 3, 2)).toEqual({ role: 'merge', from: 0, total: 0, messages: [] });
+  });
+
+  it('reads a window around one message by its id, and onward from an index: a jump never reads what lies between', () => {
+    const messages = conversation(10_000);
+    const view = { messages };
+    // A page before it, it, and a page after: wherever it is.
+    expect(conversationAround(view, 'do', 'm37', 100)).toEqual({ role: 'do', from: 0, total: 10_000, index: 37, messages: messages.slice(0, 138) });
+    const middle = conversationAround(view, 'do', 'm5000', 100)!;
+    expect([middle.from, middle.index, middle.messages.length, middle.messages[100]!.id]).toEqual([4900, 5000, 201, 'm5000']);
+    expect(conversationAround(view, 'do', 'm9999', 100)).toMatchObject({ from: 9899, index: 9999 });
+    expect(conversationAround(view, 'do', 'm9999', 100)!.messages).toHaveLength(101);
+    expect(conversationAround(view, 'do', 'nope', 100)).toBeUndefined();
+    expect(conversationAround(view, 'merge', 'm1', 100)).toBeUndefined();
+    // Filling a gap downward: from an index on.
+    expect(conversationAfter(view, 'do', 138, 3)).toEqual({ role: 'do', from: 138, total: 10_000, messages: messages.slice(138, 141) });
+    expect(conversationAfter(view, 'do', 9_998, 50)).toEqual({ role: 'do', from: 9_998, total: 10_000, messages: messages.slice(9_998) });
+    expect(conversationAfter(view, 'do', 20_000, 5)).toEqual({ role: 'do', from: 10_000, total: 10_000, messages: [] });
   });
 });
 
@@ -136,5 +153,20 @@ describe('the task view route', () => {
     expect((await f.get(`/api/tasks/${f.task.id}/transcript?before=7&limit=0`)).status).toBe(400);
     const outsider = (await f.tokens.mintPrincipal('user:eve', ['project:read'], f.project.id)).token;
     expect((await f.get(`/api/tasks/${f.task.id}/transcript?role=do&before=7&limit=3`, outsider)).status).toBe(403);
+  });
+
+  it('serves a window around a message, and messages after an index, to those who may read the task', async () => {
+    const f = await fixture();
+    const around = await f.get(`/api/tasks/${f.task.id}/transcript?role=do&around=m3&limit=2`);
+    expect(around.status).toBe(200);
+    expect(around.body).toEqual({ role: 'do', from: 1, total: 12, index: 3, messages: f.messages.slice(1, 6) });
+    expect((await f.get(`/api/tasks/${f.task.id}/transcript?role=do&around=nope&limit=2`)).status).toBe(404);
+    const after = await f.get(`/api/tasks/${f.task.id}/transcript?role=do&after=6&limit=3`);
+    expect(after.body).toEqual({ role: 'do', from: 6, total: 12, messages: f.messages.slice(6, 9) });
+    expect((await f.get(`/api/tasks/${f.task.id}/transcript?role=do&after=-1&limit=3`)).status).toBe(400);
+    // Nobody else learns whether the task, or that message, exists.
+    const outsider = (await f.tokens.mintPrincipal('user:eve', ['project:read'], f.project.id)).token;
+    expect((await f.get(`/api/tasks/${f.task.id}/transcript?role=do&around=m3&limit=2`, outsider)).status).toBe(403);
+    expect((await f.get(`/api/tasks/${f.task.id}/transcript?role=do&around=nope&limit=2`, outsider)).status).toBe(403);
   });
 });
