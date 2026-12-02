@@ -238,6 +238,20 @@ export async function holdGeneration(store: Store, request: { id: string; organi
     + `or add credits or turn on auto top-up in Plan & billing (${await creditsUrl(store, request.organizationId)}).`);
 }
 
+/** A model request on the credit that the credit left cannot cover, though it
+ * is not spent (wiki features/model-gateways § Credit): OpenRouter refuses a
+ * request whose most it could cost, its prompt and all the output it asks
+ * for, is more than its key's limit. Asks auto top-up for more (kv
+ * compute-short). */
+export async function modelRequestUnaffordable(store: Store, organizationId: string, neededMicros: number,
+  now = Date.now()): Promise<ComputeCreditExhausted> {
+  const credit = await computeCredit(store, organizationId, now);
+  (await store.kvSet(`compute-short:${organizationId}`, JSON.stringify({ at: now, neededMicros })));
+  return new ComputeCreditExhausted(`Out of credits: the model's next request may cost up to ${dollars(neededMicros)} of ${BRAND} credits; `
+    + `${dollars(Math.max(0, credit.availableMicros ?? 0))} is left. Add credits or turn on auto top-up in Plan & billing `
+    + `(${await creditsUrl(store, organizationId)}), or connect your own agent login or API key in Settings → Agents.`);
+}
+
 /** Why managed work on `provider` cannot go on: the credit as it stands. `provider`
  * is a computer's provider, or `openrouter` for any model on the credit (the
  * included model, a model gateway): its way out is a login of one's own. */

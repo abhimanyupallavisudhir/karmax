@@ -444,8 +444,8 @@ export class TriggerScheduler {
     await this.armFollowUps({ ...task, params: { ...task.params, followUpTriggers: params } as TaskRecord['params'] });
   }
 
-  private async register(task: TaskRecord, triggers: TaskTrigger[], followUp?: boolean): Promise<void> {
-    const entry: ArmedEntry = {
+  private entryFor(task: TaskRecord, triggers: TaskTrigger[], followUp?: boolean): ArmedEntry {
+    return {
       task,
       triggers,
       followUp,
@@ -456,6 +456,10 @@ export class TriggerScheduler {
       fired: false,
       retryDelay: INITIAL_RETRY_MS,
     };
+  }
+
+  private async register(task: TaskRecord, triggers: TaskTrigger[], followUp?: boolean): Promise<void> {
+    const entry = this.entryFor(task, triggers, followUp);
     this.armed.set(task.id, entry);
 
     // Seed dependency satisfaction from already-recorded statuses (a dep may have
@@ -588,6 +592,26 @@ export class TriggerScheduler {
   projectEventRecorded(event: ProjectEvent): void {
     if (!this.started) return;
     this.enqueue(() => this.dispatchProjectEvent(event), 'project event');
+  }
+
+  /**
+   * Offer one recorded event to one series now, even one whose triggers are
+   * off: the platform needs this one run (a repair pull requests wait for,
+   * src/integrations/shared-ci-failures.ts). The trigger's filter, concurrency
+   * and limits hold as ever, and an event a task already took is not offered
+   * twice. True once decided; false when the dispatcher could not (stopped, or
+   * it failed), so the caller asks again.
+   */
+  async offerProjectEventTo(task: TaskRecord, event: ProjectEvent): Promise<boolean> {
+    let decided = false;
+    if (this.started) await this.enqueue(async () => {
+      const armed = this.armed.get(task.id);
+      const entry = armed && !armed.followUp ? armed : this.entryFor(task, normalizeTriggers(task.params));
+      const trigger = entry.fired ? undefined : this.projectEventTrigger(entry, event);
+      if (trigger) await this.offerProjectEvent(entry, trigger, event);
+      decided = true;
+    }, 'project event offer');
+    return decided;
   }
 
   /** Resolves once queued event work has run (tests, shutdown). */

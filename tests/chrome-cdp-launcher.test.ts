@@ -255,7 +255,13 @@ const tools = {
     const socket = new WebSocket(page.webSocketDebuggerUrl);
     await new Promise((resolve) => { socket.onopen = resolve; });
     return new Promise((resolve, reject) => {
-      socket.onmessage = (event) => resolve(JSON.parse(event.data).result.result.value);
+      // A closing page first sends an Inspector.detached event, which is no answer.
+      socket.onmessage = (event) => {
+        const message = JSON.parse(event.data);
+        if (message.id !== 1) return;
+        if (message.error) reject(new Error(message.error.message));
+        else resolve(message.result.result.value);
+      };
       socket.onclose = () => reject(new Error('Target closed'));
       socket.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: 'document.title' } }));
     });

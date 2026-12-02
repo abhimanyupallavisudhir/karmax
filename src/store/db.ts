@@ -123,6 +123,7 @@ import {
 import { newId } from '../util/id.js';
 import type { TaskTemplateContent } from '../domain/task-templates.js';
 import { TODO_TITLE_SPLIT, splitTodoText, type TodoChange, type TodoRow } from '../domain/todos.js';
+import { BookmarkLimitError, type BookmarkRow } from '../domain/bookmarks.js';
 import { askDismissalsKey, readAskDismissals, waitSignature } from '../domain/task-asks.js';
 import { normalizeFollowUpTriggers, taskUnstarted, type FollowUpTrigger } from '../domain/triggers.js';
 import { EVENT_RETENTION_MS as PROJECT_EVENT_RETENTION_MS, EVENT_DISTINCT_VALUES, EVENT_OCCURRENCE_BYTES, EVENT_RECENT_OCCURRENCES,
@@ -137,6 +138,7 @@ import { withPullRequestStates } from '../integrations/github-pr.js';
 import { lifecycleEventPayload } from '../domain/view-publication.js';
 import { listState } from '../domain/list-state.js';
 import { taskForkSourceIds } from '../domain/forks.js';
+import { expiredVersions, loadVersionHolders } from './data-retention.js';
 import { coordinatorSetting } from '../domain/coordinator.js';
 import { STEP_ID_MAX_BYTES, type AgentStep, type StepTurn } from '../domain/agent-steps.js';
 import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, countSteps, countTurns, eventTurns, mergeCountedSteps, postgresStepTriggers,
@@ -257,11 +259,11 @@ const PRUNE_OUTPUT_STATUS = new Set<string>(['done', 'cancelled']);
  * them (a person ignored the ask; the task still waits on it). As SQL lists. */
 const sqlList = (types: string[]) => types.map((type) => `'${type}'`).join(', ');
 const APPROVAL_ASKS = sqlList(['credential.approval-requested', 'permission.approval-requested',
-  'authorization.approval-requested', 'connection.requested', 'repository-access.approval-requested']);
+  'authorization.approval-requested', 'connection.requested', 'repository-access.approval-requested', 'mcp.elicitation-requested']);
 const APPROVAL_DECISION_TYPES = ['credential.approval-resolved', 'connection.resolved',
-  'permission.approval-resolved', 'authorization.approval-resolved', 'repository-access.approval-resolved'];
+  'permission.approval-resolved', 'authorization.approval-resolved', 'repository-access.approval-resolved', 'mcp.elicitation-resolved'];
 const APPROVAL_DISMISSAL_TYPES = ['credential.approval-dismissed', 'permission.approval-dismissed',
-  'authorization.approval-dismissed', 'connection.dismissed', 'repository-access.approval-dismissed'];
+  'authorization.approval-dismissed', 'connection.dismissed', 'repository-access.approval-dismissed', 'mcp.elicitation-dismissed'];
 const APPROVAL_DECISIONS = sqlList(APPROVAL_DECISION_TYPES);
 const APPROVAL_DISMISSALS = sqlList(APPROVAL_DISMISSAL_TYPES);
 const APPROVAL_SILENCERS = sqlList([...APPROVAL_DECISION_TYPES, ...APPROVAL_DISMISSAL_TYPES]);
@@ -1283,6 +1285,14 @@ export class Store {
         createdBy TEXT NOT NULL, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL,
         deletedAt INTEGER, notice TEXT, noticeBy TEXT,
         PRIMARY KEY (taskId, id)
+      );
+      -- Bookmarked messages of a task's conversation (wiki features/bookmarks),
+      -- shared with whoever reads the task; \`text\` is the message as it was pinned.
+      CREATE TABLE IF NOT EXISTS task_bookmarks (
+        taskId TEXT NOT NULL, role TEXT NOT NULL, messageId TEXT NOT NULL,
+        messageRole TEXT NOT NULL, author TEXT, authorLabel TEXT NOT NULL, messageTs INTEGER NOT NULL, text TEXT NOT NULL,
+        createdBy TEXT NOT NULL, createdAt INTEGER NOT NULL,
+        PRIMARY KEY (taskId, role, messageId)
       );
       CREATE TABLE IF NOT EXISTS task_tags (
         taskId TEXT NOT NULL, tagId TEXT NOT NULL, PRIMARY KEY (taskId, tagId)
@@ -2357,6 +2367,7 @@ export class Store {
       (await deleteRows(this.db, 'confirmation_votes', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_tags', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_todos', 'taskId', taskIds));
+      (await deleteRows(this.db, 'task_bookmarks', 'taskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
@@ -3012,6 +3023,7 @@ export class Store {
       tags: (await rowsFor(this.db, 'tags', 'projectId', projectIds)),
       task_tags: (await rowsFor(this.db, 'task_tags', 'taskId', taskIds)),
       task_todos: (await rowsFor(this.db, 'task_todos', 'taskId', taskIds)),
+      task_bookmarks: (await rowsFor(this.db, 'task_bookmarks', 'taskId', taskIds)),
       saved_views: [...(await rowsFor(this.db, 'saved_views', 'projectId', projectIds)),
         ...(await selectRows(this.db, 'saved_views', "organizationId=? AND projectId=''", [organizationId]))],
       task_templates: (await selectRows(this.db, 'task_templates', 'organizationId=?', [organizationId])),
@@ -3324,6 +3336,7 @@ export class Store {
       (await deleteRows(this.db, 'confirmation_votes', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_tags', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_todos', 'taskId', taskIds));
+      (await deleteRows(this.db, 'task_bookmarks', 'taskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
@@ -5697,6 +5710,7 @@ export class Store {
       for (const table of AGENT_STEP_TABLE_NAMES) (await this.db.prepare(`DELETE FROM ${table} WHERE taskId = ?`).run(taskId));
       (await this.db.prepare('DELETE FROM task_tags WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_todos WHERE taskId = ?').run(taskId));
+      (await this.db.prepare('DELETE FROM task_bookmarks WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_subscribers WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_follows WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_confirmation WHERE taskId = ?').run(taskId));
@@ -6223,6 +6237,34 @@ export class Store {
     return undefined;
   }
 
+  /** The person a task acts for, as whom it calls Avatārs (wiki features/avatars
+   * § Who calls an Avatār): whose authority it uses — its delegation's person —
+   * or, when an Avatār backs its authority instead, the person it was called for
+   * (`_authorization.calledFor`). A task with neither (one from before, a
+   * sub-task of an Avatār's fork) acts for the person behind whoever made it: a
+   * person, or the task whose agent did. Undefined for a task tavya made for
+   * nobody (GitHub recovery): it acts for no person. */
+  async taskPersonUserId(taskId: string): Promise<string | undefined> {
+    let task = (await this.getTaskShallow(taskId));
+    const visited = new Set<string>();
+    while (task && !visited.has(task.id)) {
+      visited.add(task.id);
+      const authorization = task.params?._authorization as { delegationId?: unknown; calledFor?: unknown } | undefined;
+      if (typeof authorization?.delegationId === 'string') {
+        // Its person stays its person once the delegation is withdrawn (it then acts for nobody at all).
+        const person = (await this.humanDelegationRow(authorization.delegationId))?.record?.humanUserId;
+        if (typeof person === 'string' && person) return person;
+      }
+      if (typeof authorization?.calledFor === 'string' && authorization.calledFor) return authorization.calledFor;
+      const creator = task.createdBy;
+      if (creator?.kind === 'user') return creator.userId;
+      if (creator?.kind === 'task-agent') task = (await this.getTaskShallow(creator.taskId));
+      else if (creator?.kind === 'avatar') task = (await this.getTaskShallow(creator.avatarId));
+      else return undefined;
+    }
+    return undefined;
+  }
+
   private async expandPrincipal(principal: ProjectPrincipalRef, projectId: string): Promise<string[]> {
     if (principal.kind === 'user') return [principal.userId];
     if (principal.kind === 'team') return ((await this.listTeamMemberships(principal.teamId))).map((m) => m.userId);
@@ -6426,7 +6468,7 @@ export class Store {
           users.push(...(await this.humanAudience(task.id, ['@maintainers'])));
       }
     } else if (ev.type === 'permission.approval-requested' || ev.type === 'authorization.approval-requested'
-      || ev.type === 'repository-access.approval-requested') {
+      || ev.type === 'repository-access.approval-requested' || ev.type === 'mcp.elicitation-requested') {
       kind = 'approval-requested'; actionable = true;
       users = Array.isArray(ev.payload.recipients) ? ev.payload.recipients.map(String) : [];
     } else if (isReviewRequestEvent(ev.type)) {
@@ -6952,6 +6994,70 @@ export class Store {
     });
   }
 
+  // ─── Bookmarks (wiki features/bookmarks) ───────────────────────────────────────
+
+  /** A task's bookmarks, in the order they were added. */
+  async bookmarkRows(taskId: string): Promise<BookmarkRow[]> {
+    const rows = (await this.db.prepare('SELECT * FROM task_bookmarks WHERE taskId=? ORDER BY createdAt, role, messageId').all(taskId)) as BookmarkDbRow[];
+    return rows.map(rowToBookmark);
+  }
+
+  /** The messages bookmarked in each of `taskIds` (a fork's inherited conversations). */
+  async bookmarkedMessageIds(taskIds: string[]): Promise<Map<string, Array<{ role: string; messageId: string }>>> {
+    const out = new Map<string, Array<{ role: string; messageId: string }>>();
+    const ids = [...new Set(taskIds)].slice(0, 200);
+    if (!ids.length) return out;
+    const rows = (await this.db.prepare(`SELECT taskId, role, messageId FROM task_bookmarks WHERE taskId IN (${ids.map(() => '?').join(',')})`)
+      .all(...ids)) as Array<{ taskId: string; role: string; messageId: string }>;
+    for (const row of rows) {
+      const list = out.get(String(row.taskId)) ?? [];
+      list.push({ role: String(row.role), messageId: String(row.messageId) });
+      out.set(String(row.taskId), list);
+    }
+    return out;
+  }
+
+  /** Add `row` unless that message is bookmarked already (then the existing one stands); at most `max` per task. */
+  async addBookmark(row: BookmarkRow, max: number): Promise<{ row: BookmarkRow; created: boolean }> {
+    return this.db.transaction(async () => {
+      (await this.db.lock(`task-bookmarks:${row.taskId}`));
+      const existing = (await this.db.prepare('SELECT * FROM task_bookmarks WHERE taskId=? AND role=? AND messageId=?')
+        .get(row.taskId, row.role, row.messageId)) as BookmarkDbRow | undefined;
+      if (existing) return { row: rowToBookmark(existing), created: false };
+      const count = Number(((await this.db.prepare('SELECT COUNT(*) AS n FROM task_bookmarks WHERE taskId=?').get(row.taskId)) as { n: number }).n);
+      if (count >= max) throw new BookmarkLimitError(max);
+      (await this.db.prepare(`INSERT INTO task_bookmarks (taskId, role, messageId, messageRole, author, authorLabel, messageTs, text, createdBy, createdAt)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(row.taskId, row.role, row.messageId, row.messageRole, row.author ?? null, row.authorLabel, row.messageTs, row.text, row.createdBy, row.createdAt));
+      return { row, created: true };
+    });
+  }
+
+  /** Remove one; the row it was, if there was one. */
+  async removeBookmark(taskId: string, role: string, messageId: string): Promise<BookmarkRow | undefined> {
+    return this.db.transaction(async () => {
+      (await this.db.lock(`task-bookmarks:${taskId}`));
+      const existing = (await this.db.prepare('SELECT * FROM task_bookmarks WHERE taskId=? AND role=? AND messageId=?')
+        .get(taskId, role, messageId)) as BookmarkDbRow | undefined;
+      if (!existing) return undefined;
+      (await this.db.prepare('DELETE FROM task_bookmarks WHERE taskId=? AND role=? AND messageId=?').run(taskId, role, messageId));
+      return rowToBookmark(existing);
+    });
+  }
+
+  /**
+   * A project's bookmarks with the task each is in (its number, and attempt
+   * when it is not its task's principal; title; status), newest first: the
+   * artifact gallery's messages.
+   */
+  async projectBookmarks(projectId: string, limit = 2000): Promise<Array<BookmarkRow & TaskNumber & { title: string; status?: string }>> {
+    const rows = (await this.db.prepare(`SELECT b.*, ${TASK_NUMBER_SQL}, t.title AS taskTitle, json_extract(t.lastView, '$.status') AS taskStatus
+      FROM task_bookmarks b JOIN tasks t ON t.id=b.taskId ${TASK_NUMBER_JOINS}
+      WHERE t.projectId=? ORDER BY b.createdAt DESC LIMIT ?`).all(projectId, limit)) as Array<BookmarkDbRow & TaskNumberRow & { taskTitle: string; taskStatus?: string | null }>;
+    return rows.map((row) => ({ ...rowToBookmark(row), ...taskNumber(row), title: String(row.taskTitle),
+      ...(row.taskStatus ? { status: String(row.taskStatus) } : {}) }));
+  }
+
   /** Which of `taskIds` wait on this person's Review now: a live review ask of theirs. */
   async reviewAsksFor(userId: string, taskIds: string[]): Promise<string[]> {
     if (!taskIds.length) return [];
@@ -7452,11 +7558,11 @@ export class Store {
       await this.kvDeletePrefix(sharePrefix);
       for (const key of [`task-agents:${taskId}`, `confirm-transcript:${taskId}`, `spent:${taskId}`, `credpolicy:task:${taskId}`,
         `permission:grant:${taskId}`, `pending-review:${taskId}`, `review-artifacts:${taskId}`, `resource-review:${taskId}`,
-        `retention:settled:${taskId}`, `retention:view:${taskId}`, `view-order:${taskId}`, `vault:session-holds:${taskId}`, `accepted-action:${taskId}`]) (await exact.run(key));
+        `fork-checkpoint:${taskId}`, `retention:settled:${taskId}`, `retention:view:${taskId}`, `view-order:${taskId}`, `vault:session-holds:${taskId}`, `accepted-action:${taskId}`]) (await exact.run(key));
       // Turn ids are `<task>#n` (older runs) or `<task>:<run>#n`; both carry the
       // turn's session checkpoint and journal.
       for (const value of [`session:${taskId}:`, `sessionmeta:${taskId}:`, `turnsession:${taskId}#`, `turnsession:${taskId}:`, `turnresult:${taskId}:`, `task-create:${taskId}:`,
-        `view-conversation:${taskId}:`, `view-publication-fence:${taskId}:`, `resource-checkpoint:${taskId}:`, `resource-stamp:${taskId}:`,
+        `turnend:${taskId}:`, `view-conversation:${taskId}:`, `view-publication-fence:${taskId}:`, `resource-checkpoint:${taskId}:`, `resource-stamp:${taskId}:`, `resource-changes:${taskId}:`,
         `secretref:${taskId}:`]) await this.kvDeletePrefix(value);
     }
   
@@ -7837,6 +7943,23 @@ export class Store {
       .all(taskId, startedBy, limit)) as Record<string, string | number | null>[]).map(turnOf);
   }
 
+  /** The newest `limit` turns that overlap the time from `from` to `to`, newest
+   * first: those begun in it, and the one begun before it still going at
+   * `from` (an agent's turns follow one another). A page showing messages
+   * from far back reads these for them, not every turn since (wiki
+   * features/bookmarks). Both reads walk idx_agent_turns_started. */
+  async agentTurnsBetween(taskId: string, from: number, to: number, limit: number): Promise<StepTurn[]> {
+    await this.countBeforeRead(taskId);
+    type Rows = Record<string, string | number | null>[];
+    const begun = ((await this.db.prepare('SELECT * FROM agent_turns WHERE taskId = ? AND startedAt >= ? AND startedAt <= ? ORDER BY startedAt DESC LIMIT ?')
+      .all(taskId, from, to, limit)) as Rows).map(turnOf);
+    if (begun.length >= limit) return begun;
+    // Several may have begun at once just before it; a few is plenty.
+    const going = ((await this.db.prepare('SELECT * FROM agent_turns WHERE taskId = ? AND startedAt < ? ORDER BY startedAt DESC LIMIT 3')
+      .all(taskId, from)) as Rows).map(turnOf).filter((turn) => turn.endedAt >= from);
+    return [...begun, ...going].slice(0, limit);
+  }
+
   /** `newestSteps` as it stood at time `untilTs` (of the agent in `role`, if
    *  given), with every turn begun by then: what a fork began with. */
   async newestStepsUntil(taskId: string, limit: number, untilTs: number, role?: string):
@@ -7846,7 +7969,10 @@ export class Store {
     const mine = role === undefined ? '' : 'AND role = ?', who = role === undefined ? [] : [role];
     const begun = ((await this.db.prepare(`SELECT * FROM agent_turns WHERE taskId = ? AND startedAt <= ? ${mine} ORDER BY startedAt`)
       .all(taskId, untilTs, ...who)) as Rows).map(turnOf);
-    // A turn that went on past that time is counted again from its own events up to it.
+    // A turn that went on past that time is counted again from its own events
+    // up to it, its every bound with them: events are not in time order (one
+    // can be appended with a ts of its own), so the turn's first event may be
+    // one written after that time.
     const cut: AgentStep[] = [];
     const turns: StepTurn[] = [];
     for (const turn of begun) {
@@ -7854,8 +7980,8 @@ export class Store {
       const steps = ((await this.db.prepare(`SELECT * FROM (${countSteps(this.db.dialect, 'AND seq >= ? AND seq <= ? AND ts <= ?')}) AS found
         WHERE turn = ?`).all(taskId, turn.first, turn.last, untilTs, turn.turn)) as Rows).map(stepOf);
       cut.push(...steps);
-      if (steps.length) turns.push({ ...turn, last: Math.max(...steps.map((step) => step.last)),
-        endedAt: Math.max(...steps.map((step) => step.endedAt)), steps: steps.length });
+      if (steps.length) turns.push({ ...turn, first: Math.min(...steps.map((step) => step.first)), last: Math.max(...steps.map((step) => step.last)),
+        startedAt: Math.min(...steps.map((step) => step.startedAt)), endedAt: Math.max(...steps.map((step) => step.endedAt)), steps: steps.length });
     }
     // Its other steps, newest first, from where the next turn began: not
     // through all that the task has done since.
@@ -9015,31 +9141,8 @@ export class Store {
    * revision, an unreleased lease's base, a retained world checkpoint, or a
    * park's incremental baseline. */
   private async referencedResourceRevisionIds(): Promise<Set<string>> {
-    const ids = new Set<string>();
-    for (const row of (await this.db.prepare('SELECT currentRevisionId FROM resource_attachments WHERE currentRevisionId IS NOT NULL').all()) as Array<{ currentRevisionId: string }>)
-      ids.add(String(row.currentRevisionId));
-    for (const row of (await this.db.prepare("SELECT revisionId FROM resource_leases WHERE state<>'released' AND revisionId IS NOT NULL").all()) as Array<{ revisionId: string }>)
-      ids.add(String(row.revisionId));
-    for (const row of (await this.db.prepare(`SELECT manifest FROM world_checkpoints WHERE manifest LIKE '%"resources"%'`).all()) as Array<{ manifest: string }>)
-      for (const ref of (JSON.parse(row.manifest) as WorldCheckpoint).resources ?? []) ids.add(ref.revisionId);
-    for (const entry of (await this.kvEntries('resource-checkpoint:'))) {
-      try { const revisionId = JSON.parse(entry.value)?.revisionId; if (revisionId) ids.add(String(revisionId)); } catch {}
-    }
-    // The data a pull request of a task will publish (snapshots and the versions they build on).
-    for (const entry of (await this.kvEntries('resource-pull-request:'))) {
-      try {
-        for (const item of JSON.parse(entry.value) as Array<{ revisionId?: string; baseRevisionId?: string }>)
-          for (const id of [item?.revisionId, item?.baseRevisionId]) if (id) ids.add(String(id));
-      } catch {}
-    }
-    // A sub-task's output waiting for its parent's world, and the version it is relative to.
-    for (const entry of (await this.kvEntries('resource-delivery:'))) {
-      try {
-        const delivery = JSON.parse(entry.value);
-        for (const id of [delivery?.revisionId, delivery?.baseRevisionId]) if (id) ids.add(String(id));
-      } catch {}
-    }
-    return ids;
+    return new Set((await loadVersionHolders(async (sql) => (await this.db.prepare(sql).all()) as Array<Record<string, unknown>>))
+      .map((holder) => holder.revisionId));
   }
 
   /** Park-time captures of a task's private resource copy (`metadata.checkpoint`)
@@ -9066,40 +9169,12 @@ export class Store {
       LEFT JOIN storage_locations l ON l.id=r.storageLocationId
       WHERE a.currentRevisionId IS NOT NULL ORDER BY r.attachmentId, r.createdAt`).all()) as Array<Parameters<typeof resourceRevisionRow>[0]
         & { currentId: string; locationKind: string | null }>);
-    const byId = new Map<string, ResourceRevision>();
-    const byAttachment = new Map<string, Array<{ revision: ResourceRevision; current: string; managed: boolean }>>();
-    for (const row of rows) {
-      const revision = resourceRevisionRow(row);
-      byId.set(revision.id, revision);
-      const list = byAttachment.get(revision.attachmentId) ?? [];
-      list.push({ revision, current: String(row.currentId), managed: !revision.storageLocationId || row.locationKind === 'managed' });
-      byAttachment.set(revision.attachmentId, list);
-    }
     const kept = (await this.referencedResourceRevisionIds());
     for (const entry of (await this.kvEntries('resource-delivered:'))) kept.add(entry.value);
-    // A capture's copy starts from the published version its parents lead to.
-    for (const id of kept) {
-      const seen = new Set<string>();
-      for (let revision = byId.get(id); revision?.metadata?.checkpoint && revision.parentRevisionId && !seen.has(revision.id);
-        revision = byId.get(revision.parentRevisionId)) {
-        seen.add(revision.id);
-        kept.add(revision.parentRevisionId);
-      }
-    }
-    const expired: ResourceRevision[] = [];
-    for (const list of byAttachment.values()) {
-      const current = byId.get(list[0]!.current);
-      if (!current) continue;
-      // Each version's replacement: the next later version that is not a park capture or a delivery.
-      let replacement: ResourceRevision | undefined;
-      for (let i = list.length - 1; i >= 0; i--) {
-        const { revision, managed } = list[i]!;
-        if (revision.createdAt < current.createdAt && replacement && replacement.createdAt < replacedBefore
-          && managed && !revision.metadata?.checkpoint && revision.id !== current.id && !kept.has(revision.id)) expired.push(revision);
-        if (!revision.metadata?.checkpoint && !revision.metadata?.deliveredTo && revision.createdAt <= current.createdAt) replacement = revision;
-      }
-    }
-    return expired.sort((a, b) => a.createdAt - b.createdAt).slice(0, limit);
+    return expiredVersions(rows.map((row) => {
+      const revision = resourceRevisionRow(row);
+      return { revision, current: String(row.currentId), managed: !revision.storageLocationId || row.locationKind === 'managed' };
+    }), kept, replacedBefore).slice(0, limit);
   }
 
   /** Delete a revision row only if nothing references it now. The caller then
@@ -9226,6 +9301,13 @@ export class Store {
     if (await this.kvGet(`checkpoint-gc:${id}`)) return undefined;
     const r = (await this.db.prepare('SELECT manifest FROM world_checkpoints WHERE id=?').get(id)) as any;
     return r ? JSON.parse(r.manifest) : undefined;
+  }
+
+  /** The checkpoints kept of a world, oldest first. */
+  async worldCheckpoints(worldId: string): Promise<WorldCheckpoint[]> {
+    return ((await this.db.prepare(`SELECT manifest FROM world_checkpoints WHERE worldId=?
+      AND NOT EXISTS (SELECT 1 FROM kv WHERE k = 'checkpoint-gc:' || world_checkpoints.id)
+      ORDER BY createdAt, id`).all(worldId)) as Array<{ manifest: string }>).map((row) => JSON.parse(row.manifest) as WorldCheckpoint);
   }
 
   async latestWorldCheckpoint(worldId: string): Promise<WorldCheckpoint | undefined> {
@@ -11266,6 +11348,12 @@ export class Store {
     return row ? projectEventFromRow(row) : undefined;
   }
 
+  /** The event a source recorded under `key` in a project. */
+  async projectEventByKey(projectId: string, source: string, key: string): Promise<ProjectEvent | undefined> {
+    const row = await this.db.prepare('SELECT * FROM project_events WHERE projectId=? AND source=? AND eventKey=?').get(projectId, source, key);
+    return row ? projectEventFromRow(row) : undefined;
+  }
+
   /** Newest first, for the project's event list and the trigger form's samples. */
   async listProjectEvents(projectId: string, options: { limit?: number; before?: number; type?: string; source?: string } = {}): Promise<ProjectEvent[]> {
     const where = ['projectId=?'];
@@ -12313,7 +12401,7 @@ function resourceAttachmentRow(row: any): ResourceAttachment {
     createdAt: Number(row.createdAt), updatedAt: Number(row.updatedAt) };
 }
 
-function resourceRevisionRow(row: any): ResourceRevision {
+export function resourceRevisionRow(row: any): ResourceRevision {
   return { id: row.id, attachmentId: row.attachmentId, parentRevisionId: row.parentRevisionId ?? undefined,
     engine: row.engine, storageLocationId: row.storageLocationId ?? undefined,
     sealedRef: row.sealedRef, rootDigest: row.rootDigest, bytes: Number(row.bytes),
@@ -12638,6 +12726,15 @@ function rowToPushSubscription(r: PushSubscriptionRow): PushSubscriptionRecord {
   if (r.kind === 'fcm') return { ...base, kind: 'fcm', token: String(r.endpoint), platform: r.platform === 'ios' ? 'ios' : 'android' };
   if (r.kind === 'desktop') return { ...base, kind: 'desktop', key: String(r.endpoint).replace(/^desktop:/, '') };
   return { ...base, kind: 'web', endpoint: String(r.endpoint), keys: { p256dh: String(r.p256dh), auth: String(r.auth) } };
+}
+
+/** A task_bookmarks row as SQLite or PostgreSQL returns it. */
+type BookmarkDbRow = Record<keyof BookmarkRow, string | number | null>;
+function rowToBookmark(row: BookmarkDbRow): BookmarkRow {
+  const messageRole = row.messageRole === 'agent' || row.messageRole === 'system' ? row.messageRole : 'user';
+  return { taskId: String(row.taskId), role: String(row.role), messageId: String(row.messageId), messageRole,
+    ...(row.author ? { author: String(row.author) } : {}), authorLabel: String(row.authorLabel ?? ''), messageTs: Number(row.messageTs ?? 0),
+    text: String(row.text ?? ''), createdBy: String(row.createdBy), createdAt: Number(row.createdAt) };
 }
 
 /** A task_todos row as SQLite or PostgreSQL returns it. */

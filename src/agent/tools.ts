@@ -57,6 +57,17 @@ export function mediaPath(target: string, mediaType: string, index: number, coun
   const stem = hasExtension ? target.slice(0, dot) : target, suffix = hasExtension ? target.slice(dot) : extension ? `.${extension}` : '';
   return `${stem}${count > 1 && index > 0 ? `-${index + 1}` : ''}${suffix}`;
 }
+/** read_connection_resource: where content that is not shown inline is saved, by default (out of Git and checkpoints). */
+const RESOURCE_DIR = '.karmax-injection/resources';
+/** A file name for a resource, from its URI's last segment, with the extension its media type implies. */
+export function resourceFileName(uri: string, mimeType?: string): string {
+  let last = '';
+  try { const url = new URL(uri); last = decodeURIComponent(`${url.host}/${url.pathname}`.split('/').filter(Boolean).pop() ?? ''); } catch { /* not a URL */ }
+  const name = last.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^\.+/, '').slice(0, 100) || 'resource';
+  const extension = mimeType ? MEDIA_EXTENSIONS[mimeType] ?? { 'application/pdf': 'pdf', 'text/plain': 'txt', 'text/markdown': 'md', 'text/html': 'html',
+    'text/csv': 'csv', 'application/json': 'json', 'application/zip': 'zip' }[mimeType.split(';')[0]!.trim()] : undefined;
+  return extension && !name.includes('.') ? `${name}.${extension}` : name;
+}
 const truncate = (s: string) => (s.length > MAX_OUTPUT ? s.slice(0, MAX_OUTPUT) + '\n…(truncated)' : s);
 /** UTF-8 spends at most 3 bytes per UTF-16 unit, so this many bytes always decode past MAX_OUTPUT. */
 const READ_FILE_MAX_BYTES = MAX_OUTPUT * 4;
@@ -373,8 +384,16 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     parameters: { type: 'object', properties: { connection_id: { type: 'string' }, search: { type: 'string' } }, required: ['connection_id', 'search'] },
   },
   {
-    name: 'execute_connection_tool', description: 'Execute one app tool on the exact connected account within the user’s task instructions. Search its schema first. Writes take effect immediately; connecting an account does not authorize unrelated actions. Before retrying a failed write, check whether it succeeded.',
+    name: 'execute_connection_tool', description: 'Execute one app tool on the exact connected account within the user’s task instructions. Search its schema first. Writes take effect immediately; connecting an account does not authorize unrelated actions. Before retrying a failed write, check whether it succeeded. '
+      + 'If the app asks the account’s owner to confirm, the call waits up to two minutes for their answer on a card in this task; a result starting "Not done yet" means they have not answered: do not repeat the call or answer it yourself — continue other work or pause; you are told when they answer, then make the same call again. '
+      + 'Likewise when the app refuses for a permission the account lacks: its owner is asked to sign in again for exactly that permission, and the call waits for it.',
     parameters: { type: 'object', properties: { connection_id: { type: 'string' }, tool: { type: 'string' }, arguments: { type: 'object', additionalProperties: true } }, required: ['connection_id', 'tool', 'arguments'] },
+  },
+  {
+    name: 'read_connection_resource', description: 'Open a resource of a connected app (a resource_link an app tool returned: a file, a document, an image) by its URI, on the same account. '
+      + `Text up to ${MAX_OUTPUT} characters comes back here; longer text and any other content (PDFs, images, archives) is saved as a file in this computer, at path if given, else under ${RESOURCE_DIR}/. At most 8 MB.`,
+    parameters: { type: 'object', properties: { connection_id: { type: 'string' }, uri: { type: 'string', description: 'The resource\'s URI, exactly as the tool returned it.' },
+      path: { type: 'string', description: 'Where to save it in this computer (a file; with several parts, -2, -3… are added).' } }, required: ['connection_id', 'uri'] },
   },
   {
     name: 'list_credentials',
@@ -748,12 +767,12 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'signal_task',
-    description: `Send a signal to a task (confirm, cancel, retry, or followUp with text). For a followUp, \`role\` optionally addresses one of the task's attached agents (${AGENT_ROLE_NAMES.join(', ')}); it defaults to the Do agent.`,
+    description: `Send a signal to a task (confirm, cancel, retry, or followUp with text; on a CI hold, confirm is Retry CI and repairCi sends the failure to its agent). For a followUp, \`role\` optionally addresses one of the task's attached agents (${AGENT_ROLE_NAMES.join(', ')}); it defaults to the Do agent.`,
     parameters: {
       type: 'object',
       properties: {
         task_id: { type: 'string' },
-        signal: { type: 'string', enum: ['confirm', 'cancel', 'retry', 'followUp'] },
+        signal: { type: 'string', enum: ['confirm', 'cancel', 'retry', 'followUp', 'repairCi'] },
         otherAttempts: { type: 'string', enum: ['keep', 'cancel'] },
         saveOtherAttemptsDefault: { type: 'boolean', description: 'Save the choice for this project; requires project:settings:write.' },
         text: { type: 'string' },
@@ -870,16 +889,18 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'fork_agent',
-    description: 'Branch an attached agent into an independent new task/session, optionally with a different provider/model. Defaults to the source task branch and unpublished checkpoint, or its merge target after landing. Set base to another branch for normal project initialization. The source remains untouched. reauthorize=true starts the fork with the grants the source task ended with (authorization level/scope and approved vault credentials), checked against your own authority.',
+    description: 'Branch an attached agent into an independent new task/session, optionally with a different provider/model. Defaults to the source task branch and unpublished checkpoint, or its merge target after landing. Set base to another branch for normal project initialization. The source remains untouched. reauthorize=true starts the fork with the grants the source task ended with (authorization level/scope and approved vault credentials), checked against your own authority. Set at to a message\'s id (from get_conversation) to fork the agent as it was then instead of whole: at the end of the turn that said it or, for someone else\'s message, before it, sending that message again (message then replaces its text). draft=true saves the fork to edit and queue. The result\'s fork field says which reply it starts after, which messages it leaves out, and whether its files are from that point (files.exact) or later.',
     parameters: {
       type: 'object',
       properties: {
-        task_id: { type: 'string' }, role: { type: 'string' }, title: { type: 'string' }, message: { type: 'string' },
+        task_id: { type: 'string' }, role: { type: 'string' }, title: { type: 'string' },
+        message: { type: 'string', description: 'Its first message; required unless at names someone else\'s message or draft is true.' },
+        at: { type: 'string', description: 'Id of the message to fork at.' }, draft: { type: 'boolean' },
         base: { type: 'string', description: 'Starting branch; defaults to the source task branch, or its merge target after landing. Changing it excludes unpublished source state.' }, target: { type: 'string' }, authorization_profile: { type: 'string' }, reauthorize: { type: 'boolean' },
         provider: { type: 'string', enum: ['claude', 'codex', 'opencode', 'kimi', 'grok', 'mock'] },
         model: { type: 'string' }, effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'] },
       },
-      required: ['task_id', 'message'],
+      required: ['task_id'],
     },
   },
   {
@@ -1205,8 +1226,9 @@ export const SDK_CONTROL_TOOL_NAMES = new Set([
   'stop_job',
   'request_spend',
   'fill_payment_card',
-  // Saves what it made into this turn's world.
+  // Save what they made or opened into this turn's world.
   'generate',
+  'read_connection_resource',
   'open_pr',
   'signal_completion',
   'resolve_decision',
@@ -1548,6 +1570,24 @@ export function platformToolHandlers(
     async request_connection(args) { return JSON.stringify(await platformRequest('POST', '/api/connections/request', { mcp: args?.mcp, toolkit: args?.toolkit, reconnect: args?.reconnect, why: args?.why })); },
     async search_connection_tools(args) { return JSON.stringify(await platformRequest('GET', `/api/connections/${encodeURIComponent(String(args?.connection_id ?? ''))}/tools?search=${encodeURIComponent(String(args?.search ?? ''))}`)); },
     async execute_connection_tool(args) { return JSON.stringify(await platformRequest('POST', `/api/connections/${encodeURIComponent(String(args?.connection_id ?? ''))}/execute`, { tool: args?.tool, arguments: args?.arguments })); },
+    async read_connection_resource(args) {
+      const read = await platformRequest('POST', `/api/connections/${encodeURIComponent(String(args?.connection_id ?? ''))}/resources/read`, { uri: args?.uri }) as {
+        contents: Array<{ uri: string; mimeType?: string; bytes: number; text?: string; blob?: string }> };
+      const target = String(args?.path ?? '').trim();
+      const contents = [];
+      for (const [index, item] of read.contents.entries()) {
+        const { text, blob, ...about } = item;
+        // Short text is read here; anything else is a file to open with the computer's tools.
+        if (blob === undefined && text !== undefined && text.length <= MAX_OUTPUT && !target) { contents.push({ ...about, text }); continue; }
+        const where = target ? mediaPath(target, item.mimeType ?? '', index, read.contents.length)
+          : `${RESOURCE_DIR}/${read.contents.length > 1 ? `${index + 1}-` : ''}${resourceFileName(item.uri, item.mimeType)}`;
+        if (!world.writeFileBuffer) { contents.push({ ...about, ...(text !== undefined ? { text: truncate(text) } : { note: 'Not shown: this task has no computer to save it in.' }) }); continue; }
+        await world.writeFileBuffer(where, blob !== undefined ? Buffer.from(blob, 'base64') : Buffer.from(text ?? '', 'utf8'));
+        contents.push({ ...about, saved: where, ...(text !== undefined && text.length > MAX_OUTPUT ? { text: `${text.slice(0, 2_000)}\n…(the rest is in ${where})` } : {}) });
+      }
+      if (contents.some((item) => 'saved' in item)) ctx.emit(`saved ${contents.flatMap((item) => 'saved' in item ? [item.saved] : []).join(', ')}`);
+      return JSON.stringify({ contents });
+    },
     async list_credentials(args) {
       const query = String(args?.query ?? '').trim();
       return JSON.stringify(await platformRequest('GET', `/api/vault/available${query ? `?query=${encodeURIComponent(query)}` : ''}`));
@@ -1870,7 +1910,7 @@ export function platformToolHandlers(
     async fork_agent(args) {
       const taskId = encodeURIComponent(String(args?.task_id ?? ''));
       return JSON.stringify(await platformRequest('POST', `/api/tasks/${taskId}/fork-agent`, {
-        role: args?.role ?? 'do', title: args?.title, message: args?.message, base: args?.base, target: args?.target,
+        role: args?.role ?? 'do', title: args?.title, message: args?.message, at: args?.at, draft: args?.draft === true, base: args?.base, target: args?.target,
         authorizationProfile: args?.authorization_profile, reauthorize: args?.reauthorize === true,
         provider: args?.provider, model: args?.model, effort: args?.effort,
       }));

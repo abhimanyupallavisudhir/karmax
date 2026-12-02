@@ -878,6 +878,12 @@ async function main() {
   // before creating a run, no deployment webhook exists to wake us. One sweep at
   // boot makes crash/restart recovery immediate; the KV expectation and gateway
   // incident claim make every repeat safe.
+  // Pull requests that wait on a failure of master's: one repair task for it
+  // (src/integrations/shared-ci-failures.ts). The asks come from the worker.
+  const { SharedCiRepairs } = await import('./integrations/shared-ci-failures.js');
+  const sharedCiRepairs = new SharedCiRepairs({ store, github: gateway.githubEvents, scheduler: triggerScheduler });
+  const sharedCiRepairTimer = new AsyncInterval(() => sharedCiRepairs.run(), 15_000);
+  sharedCiRepairTimer.unref();
   const deploymentMonitor = new GitHubDeploymentMonitor(store, githubApp);
   let deploymentSweepRunning = false;
   const reconcileDeployments = async () => {
@@ -947,7 +953,7 @@ async function main() {
       startupMaintenance, stepCountTimer.stop(),
       retentionTimer.stop(), serviceLimitsTimer.stop(), computeQueueTimer.stop(), inboxCleanup.stop(), credentialAttentionTimer.stop(), subscriptionEntitlementTimer.stop(),
       subscriptionSeatTimer.stop(),
-      reconcileSweep.stop(), deploymentSweep.stop(),
+      reconcileSweep.stop(), deploymentSweep.stop(), sharedCiRepairTimer.stop(),
       triggerScheduler.stop(), mailPoller.stop(), worldLifecycle.stop(), delivery.stop(), githubCalls.stop(),
     ]);
     await step(entitlementQueues.stop());

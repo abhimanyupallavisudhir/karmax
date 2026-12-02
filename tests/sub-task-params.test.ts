@@ -113,6 +113,27 @@ it('PL-11: a child created without params still inherits its parent\'s agent', a
   } finally { await f.close(); }
 });
 
+it('#1170: a child created without params runs its parent\'s own agent:do, not the installation default', async () => {
+  // Production: a parent on Codex (the organization's only login, an OpenAI
+  // key) had sub-tasks on the installation's default Claude, which with no
+  // Claude login ran on tavya's credit through OpenRouter.
+  const f = await fixture({ 'agent:do': { provider: 'codex', model: 'gpt-6-sol', effort: 'high',
+    resumeFrom: { taskId: 'task_avatar', role: 'do' } } });
+  try {
+    const { children } = await f.spawn([{ title: 'Same agent', prompt: 'inherit' },
+      { title: 'Own agent', prompt: 'mine', params: { 'agent:do': { provider: 'claude', model: 'claude-child' } } }]);
+    const [same, own] = children;
+    expect(f.ran.find((r) => r.taskId === same!.taskId)).toEqual(
+      { taskId: same!.taskId, provider: 'codex', model: 'gpt-6-sol', effort: 'high' });
+    // Its own record keeps it (a restarted run re-resolves it), without the
+    // parent's conversation: a child starts its own.
+    expect((await f.store.getTask(same!.taskId))!.params['agent:do']).toEqual({ provider: 'codex', model: 'gpt-6-sol', effort: 'high' });
+    // A child that chose its agent runs that one, nothing of the parent's merged in.
+    expect(f.ran.find((r) => r.taskId === own!.taskId)).toMatchObject({ provider: 'claude', model: 'claude-child' });
+    expect((await f.store.getTask(own!.taskId))!.params['agent:do']).toEqual({ provider: 'claude', model: 'claude-child' });
+  } finally { await f.close(); }
+});
+
 it('PL-11: an invalid or unavailable agent, or a field a sub-task cannot set, is refused with a tool error and no child is created', async () => {
   const f = await fixture();
   try {

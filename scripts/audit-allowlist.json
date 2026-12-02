@@ -2,7 +2,97 @@
   {
     "id": "GHSA-25mm-r35j-6hgm",
     "package": "tar",
-    "reason": "UnpackSync never finishes a sync-stream extraction after a failing entry (a hang, no file write). It affects tar >=7.5.22 <8.0.0 and is fixed only in tar 8, a major version both dependents exclude (e2b and @daytona/sdk declare tar ^7.5.22). Neither extracts anything: e2b imports tar only for create() in spoolTarArchive (template build context upload), and @daytona/sdk only for create() in ObjectStorage (image context upload). No src/ or scripts/ file imports tar. So no UnpackSync, or any Unpack, runs here. Look again when either SDK moves to tar 8.",
-    "expires": "2026-12-31"
+    "reason": "node-tar's UnpackSync (synchronous extraction) never completes after a failing entry: a hang, published 2026-12-01, fixed only in tar 8 (a major version). tar 7.5.22 comes only through @daytona/sdk and e2b, which use tar.create (packing an upload), never sync extraction; tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-mhqm-9wj8-w7r4",
+    "package": "tar",
+    "reason": "node-tar extraction (tar.x / Unpack): symlink containment bypass (nested symlink + '..'), published 2026-12-02, fixed only in tar 8 (a major version). tar 7.5.x comes only through @daytona/sdk and e2b, which call tar.create (packing an upload), never extraction; tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-jmj2-9c5q-vw73",
+    "package": "tar",
+    "reason": "node-tar extraction (tar.x / Unpack): symlink containment bypass (entry paths ending in '/.'), published 2026-12-02, fixed only in tar 8 (a major version). tar 7.5.x comes only through @daytona/sdk and e2b, which call tar.create (packing an upload), never extraction; tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-hqgx-p3r3-2cfg",
+    "package": "tar",
+    "reason": "node-tar extraction (tar.x / Unpack): symlink escape (backslash separator on non-Windows), published 2026-12-02, fixed only in tar 8 (a major version). tar 7.5.x comes only through @daytona/sdk and e2b, which call tar.create (packing an upload), never extraction; tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-gvrf-jx37-rjv5",
+    "package": "tar",
+    "reason": "node-tar extraction (tar.x / Unpack): symlink escape ('..' after an in-archive symlink), published 2026-12-02, fixed only in tar 8 (a major version). tar 7.5.x comes only through @daytona/sdk and e2b, which call tar.create (packing an upload), never extraction; tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-6wwr-g865-f46r",
+    "package": "tar",
+    "reason": "node-tar extraction (tar.x / Unpack): nested symlink target escapes the extraction root, published 2026-12-02, fixed only in tar 8 (a major version). tar 7.5.x comes only through @daytona/sdk and e2b, which call tar.create (packing an upload), never extraction; tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-4pf9-5fpx-xmr6",
+    "package": "tar",
+    "reason": "node-tar extraction (tar.x / Unpack): symlink chain escapes the extraction directory, published 2026-12-02, fixed only in tar 8 (a major version). tar 7.5.x comes only through @daytona/sdk and e2b, which call tar.create (packing an upload), never extraction; tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-3wwj-8j6r-q339",
+    "package": "tar",
+    "reason": "node-tar extraction (tar.x / Unpack): chained symlinks resolve outside the extraction directory, published 2026-12-02, fixed only in tar 8 (a major version). tar 7.5.x comes only through @daytona/sdk and e2b, which call tar.create (packing an upload), never extraction; tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-98v3-7xjr-fg83",
+    "package": "tar",
+    "reason": "node-tar extraction (tar.x / Unpack): async extraction deadlocks on a linkpath that is an ancestor of its own path, published 2026-12-02, fixed only in tar 8 (a major version). tar 7.5.x comes only through @daytona/sdk and e2b, which call tar.create (packing an upload), never extraction; tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-wpwg-r92p-fjjh",
+    "package": "tar",
+    "reason": "node-tar reading (Parser / tar.x): NUL bytes in ustar, GNU and PAX names are truncated inconsistently (name differentials, async crashes), published 2026-12-02, fixed only in tar 8 (a major version). tar 7.5.24 comes only through @daytona/sdk and e2b, which call tar.create (packing an upload), never parse or extract an archive; tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-rgjp-p5j7-w36x",
+    "package": "tar",
+    "reason": "node-tar reading (Parser / tar.x): PAX extended headers split on newlines instead of by length (dropped records, forged fields), published 2026-12-02, fixed only in tar 8 (a major version). tar 7.5.24 comes only through @daytona/sdk and e2b, which call tar.create (packing an upload), never parse or extract an archive; tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-qv2w-fc3h-pm27",
+    "package": "tar",
+    "reason": "node-tar reading (ReadEntry / Parser): a PAX size applied to GNU/PAX meta entries frames the archive differently, published 2026-12-02, fixed only in tar 8 (a major version). tar 7.5.24 comes only through @daytona/sdk and e2b, which call tar.create (packing an upload), never parse or extract an archive; tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-ffhw-4r4q-5cwv",
+    "package": "tar",
+    "reason": "node-tar reading (Parser): a global PAX header injects a linkpath into later entries past strict-mode validation, published 2026-12-02, fixed only in tar 8 (a major version). tar 7.5.24 comes only through @daytona/sdk and e2b, which call tar.create (packing an upload), never parse or extract an archive; tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-7c32-79xj-j3jp",
+    "package": "tar",
+    "reason": "node-tar extraction (tar.x / Unpack): path-reservation bookkeeping lets a small archive exhaust memory or CPU, published 2026-12-02, fixed only in tar 8 (a major version). tar 7.5.24 comes only through @daytona/sdk and e2b, which call tar.create (packing an upload), never parse or extract an archive; tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-72fp-85cc-g945",
+    "package": "tar",
+    "reason": "node-tar reading (Parser): a 4-byte zstd magic header throws an uncaught exception when Node lacks native zstd, published 2026-12-02, fixed only in tar 8 (a major version). tar 7.5.24 comes only through @daytona/sdk and e2b, which call tar.create (packing an upload), never parse or extract an archive; tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-mpg7-vg3p-wc3m",
+    "package": "tar",
+    "reason": "node-tar PAX records do not escape newlines, so an entry name holding one forges attributes for whoever reads the archive, published 2026-12-02, fixed only in tar 8 (a major version). tar 7.5.24 comes only through @daytona/sdk and e2b, whose tar.create packs a build context from the project's own files for that project's own sandbox: whoever could put a newline in a file name there already controls every byte sent, so no boundary is crossed; nothing in tavya reads such an archive with node-tar (the harmful case is npm installing a crafted package on Windows). Remove once both SDKs accept tar 8.",
+    "expires": "2027-01-15"
   }
 ]

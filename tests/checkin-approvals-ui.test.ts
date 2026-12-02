@@ -8,13 +8,20 @@ function fn(name: string) {
   if (start < 0) throw new Error(`Missing ${name}`);
   return app.slice(start, app.indexOf('\n}', start) + 2);
 }
+function constant(name: string) {
+  const start = app.indexOf(`const ${name} = `);
+  if (start < 0) throw new Error(`Missing ${name}`);
+  return app.slice(start, app.indexOf(';\n', start) + 1).replace(/^const /, 'var ');
+}
 function setup() {
-  const S = { approvalRequests: [], permissionRequests: [], authorizationRequests: [], repositoryAccessRequests: [], connections: [], approvalItems: [], user: { id: 'user' }, projects: [] };
-  const context = vm.createContext({ S, esc: String, credentialRequestTaskLink: () => '',
+  const S = { approvalRequests: [], permissionRequests: [], authorizationRequests: [], repositoryAccessRequests: [], connections: [], approvalItems: [], elicitations: [], user: { id: 'user' }, projects: [] };
+  const KarmaxMarkdown = { renderMarkdown: String, parseForm: (source: string) => ({ form: JSON.parse(source) }), renderForm: () => '<form class="ask-form"></form>' };
+  const context = vm.createContext({ S, KarmaxMarkdown, siteName: () => 'tavya', esc: String, credentialRequestTaskLink: () => '',
     authorizationSummary: () => 'Developer', policyTip: () => '', sortVaultItems: (v: any) => v });
-  for (const name of ['mayApproveRequest', 'mayDenyRequest', 'waitingOnHtml', 'decidedByHtml', 'credentialChoices', 'credentialRequestRows', 'requestReasonLine', 'permissionAskHtml', 'permissionRequestRows', 'authorizationRequestRows', 'repositoryAccessRequestRows', 'connectionAccountNames', 'connectionRows', 'subTaskAskLine', 'ignoredChip', 'ignoreRequestButton', 'conversationApprovalRequests', 'resourceReviewNeedsAction']) {
+  for (const name of ['mayApproveRequest', 'mayDenyRequest', 'waitingOnHtml', 'decidedByHtml', 'credentialChoices', 'credentialRequestRows', 'requestReasonLine', 'permissionAskHtml', 'permissionRequestRows', 'requestedCredentialIds', 'authorizationAskHtml', 'authorizationApproveLabel', 'authorizationApproveTip', 'authorizationRequestRows', 'repositoryAccessRequestRows', 'connectionAccountNames', 'connectionRows', 'subTaskAskLine', 'ignoredChip', 'ignoreRequestButton', 'elicitationPolicyTip', 'elicitationRouteChip', 'elicitationRows', 'conversationApprovalRequests', 'resourceReviewNeedsAction']) {
     vm.runInContext(fn(name), context);
   }
+  for (const name of ['ELICITATION_POLICY_CHOICES', 'ELICITATION_PERSON_ONLY']) vm.runInContext(constant(name), context);
   return context;
 }
 describe('check-in pending decisions', () => {
@@ -25,14 +32,16 @@ describe('check-in pending decisions', () => {
     c.S.authorizationRequests = [{ id: 'authorization', status: 'pending', recipients: ['user'], target: { kind: 'task' }, audience: [] }];
     c.S.connections = [{ id: 'connection', status: 'requested' }];
     c.S.repositoryAccessRequests = [{ id: 'access', status: 'pending', recipients: ['user'], approvers: [], login: 'member', slug: 'owner/repo' }];
+    c.S.elicitations = [{ id: 'el_1', status: 'open', mode: 'form', message: 'Create it?', mayDecide: true, source: { label: 'Gmail', server: 'gmailmcp.googleapis.com' }, form: '{"fields":[]}' }];
     const html = c.conversationApprovalRequests();
-    for (const attr of ['data-vreq', 'data-preq', 'data-areq', 'data-connection', 'data-raccess']) expect(html).toContain(attr);
+    for (const attr of ['data-vreq', 'data-preq', 'data-areq', 'data-connection', 'data-raccess', 'data-elicitation']) expect(html).toContain(attr);
     expect(html).not.toContain('Recent decisions');
     c.S.approvalRequests[0].status = 'approved';
     c.S.permissionRequests[0].status = 'denied';
     c.S.authorizationRequests[0].status = 'approved';
     c.S.connections[0].status = 'active';
     c.S.repositoryAccessRequests[0].status = 'granted';
+    c.S.elicitations[0].status = 'accepted';
     expect(c.conversationApprovalRequests()).toBe('');
   });
   it('leaves ignored requests to Approval requests and keeps reconnects visible', () => {

@@ -3,6 +3,7 @@ import type { Store } from '../store/db.js';
 import { ARTIFACT_MIME } from '../store/artifact-mime.js';
 import { reviewTargetKey } from '../store/review-artifacts.js';
 import { worldFilesPath, type ProjectFiles } from '../world/project-files.js';
+import { bookmarkExcerpt } from '../domain/bookmarks.js';
 import type { WorldHandle } from '../world/types.js';
 
 /**
@@ -42,6 +43,36 @@ export interface GalleryArtifact {
   bytes?: number;
   mediaType: string;
 }
+
+/**
+ * A bookmarked message (wiki features/bookmarks): every message someone
+ * pinned in a task's conversation, beside the files. Its identity is its task
+ * and message; removing the bookmark removes it. Unlike a file, nothing
+ * supersedes it and its task's outcome does not hide it: someone chose to keep it.
+ */
+export interface GalleryMessage {
+  kind: 'message';
+  projectId: string;
+  taskId: string;
+  num?: number;
+  /** The attempt it was said in, when that is not its task's principal one. */
+  attempt?: number;
+  title: string;
+  state: 'active' | 'done';
+  role: string;
+  messageId: string;
+  messageRole: 'user' | 'agent' | 'system';
+  author?: string;
+  authorLabel: string;
+  excerpt: string;
+  /** When the message was written. */
+  written: number;
+  createdByLabel?: string;
+  /** When it was bookmarked: the gallery's order, as a file's attachment. */
+  at: number;
+}
+
+export type GalleryEntry = GalleryArtifact | GalleryMessage;
 
 export interface GalleryDeps {
   store: Store;
@@ -109,4 +140,22 @@ export async function projectArtifactGallery(deps: GalleryDeps, projectId: strin
 
 function mediaTypeOf(name: string): string {
   return ARTIFACT_MIME[path.extname(name).toLowerCase()] ?? 'application/octet-stream';
+}
+
+/** One project's bookmarked messages, newest bookmark first (KarmaxApi checks the reader may read its tasks). */
+export async function projectBookmarkGallery(store: Pick<Store, 'projectBookmarks' | 'userDisplayName'>, projectId: string): Promise<GalleryMessage[]> {
+  const rows = await store.projectBookmarks(projectId);
+  const names = new Map<string, string | undefined>();
+  const label = async (actor: string) => {
+    if (!actor.startsWith('user:')) return actor === 'agent' ? 'Agent' : undefined;
+    if (!names.has(actor)) names.set(actor, await store.userDisplayName(actor.slice(5)).catch(() => undefined));
+    return names.get(actor);
+  };
+  return Promise.all(rows.map(async (row) => {
+    const createdByLabel = await label(row.createdBy);
+    return { kind: 'message' as const, projectId, taskId: row.taskId, ...(row.num != null ? { num: row.num } : {}), ...(row.attempt ? { attempt: row.attempt } : {}),
+      title: row.title, state: ['done', 'failed', 'cancelled'].includes(row.status ?? '') ? 'done' as const : 'active' as const,
+      role: row.role, messageId: row.messageId, messageRole: row.messageRole, ...(row.author ? { author: row.author } : {}), authorLabel: row.authorLabel,
+      excerpt: bookmarkExcerpt(row.text), written: row.messageTs, ...(createdByLabel ? { createdByLabel } : {}), at: row.createdAt };
+  }));
 }

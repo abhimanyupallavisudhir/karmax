@@ -205,7 +205,11 @@ describe('events through an agent\'s task token', () => {
     expect(await store.listAvatars(projectId)).toEqual([]);
     const admin = await agent('superadmin');
     try {
-      const installed = json(await admin.request('POST', `/api/projects/${projectId}/task-store/avatar`));
+      // Where it decides is the body's `scope` (organization | project), as the console sends it.
+      expect(String(await admin.request('POST', `/api/projects/${projectId}/task-store/avatar`, { scope: 'everywhere' }).catch((error: Error) => error.message)))
+        .toMatch(/scope must be organization or project/);
+      const installed = json(await admin.request('POST', `/api/projects/${projectId}/task-store/avatar`, { scope: 'project' }));
+      expect(installed.projectId).toBe(projectId);
       expect(installed.params).toMatchObject({ template: 'avatar', draft: true, judge: { approves: true, answers: true, reviews: true } });
       expect(json(await admin.request('POST', `/api/projects/${projectId}/task-store/avatar`)).id).toBe(installed.id);
       expect(json(await admin.request('GET', `/api/projects/${projectId}/task-store`)).tasks.find((t: any) => t.id === 'avatar').installed).toEqual([installed.id]);

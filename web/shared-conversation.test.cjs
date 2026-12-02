@@ -26,6 +26,7 @@ global.mathjaxEnabled = () => false;
 global.renderMessageBody = (t) => global.esc(t);
 global.renderAgentMessageBody = (t) => global.esc(t);
 global.messageCopyButton = () => '';
+global.messageForkButton = () => '';
 global.explainMessageAffordance = () => '';
 global.conversationTimeHtml = () => '';
 global.resourceReviewPlaceholder = () => '';
@@ -42,7 +43,7 @@ global.S = {
 };
 global.ICON = { stop: '<svg></svg>' };
 for (const fn of ['defaultRecipientFor', 'sharedConversation', 'participantLabelOf', 'messageOrigin', 'messageSpeaker', 'recipientLabel', 'recipientsHtml', 'composeRecipients',
-  'nextAgentKeyFor', 'locateMentions', 'taskTranscripts', 'conversationTextKey', 'unreadTurns', 'stepTurn', 'stepKey', 'conversationEntries', 'withRolePrompt', 'taskRecord', 'formEntryKey', 'formContext', 'messageLinkWriter', 'waitDismissHtml', 'todoDismissTip', 'wikiMarkdownCodeRanges', 'wikiRefMatches', 'withWikiRefLinks', 'renderConversationEntry',
+  'wikiMarkdownCodeRanges', 'wikiRefMatches', 'withWikiRefLinks', 'nextAgentKeyFor', 'locateMentions', 'taskTranscripts', 'conversationTextKey', 'unreadTurns', 'stepTurn', 'stepKey', 'conversationEntries', 'entryMessageId', 'bookmarkOf', 'bookmarkedBy', 'bookmarkMark', 'withRolePrompt', 'taskRecord', 'formEntryKey', 'formContext', 'messageLinkWriter', 'waitDismissHtml', 'todoDismissTip', 'renderConversationEntry',
   'activeAgentsHtml', 'waitingText', 'waitingLabel', 'accountWaitReason', 'stoppableAgent', 'stopAgentButton', 'conversationPresence']) eval(extractFn(fn));
 
 const view = {

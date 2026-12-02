@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { computerDefaults, saveOrganizationComputer, saveProjectComputer, splitComputerValues } from '../platform/computer-settings.js';
 import { ASK_SETTINGS, ASK_TARGETS, askTarget, coordinatorRolePrompt, COORDINATOR_ROLE_VERSION } from '../domain/coordinator.js';
 import { CEO_CREDENTIAL_GRANTS, CEO_PRINCIPAL, ceoAuthorization, ceoScopeOf, coordinatorRoleKind, ensureCeo } from '../platform/ceo.js';
@@ -41,7 +42,9 @@ import { OAuthRoutes, appGrantRouteCapability } from './oauth-routes.js';
 import { publicModelFetch, publicUrl } from '../mcp/connections/http.js';
 import { sharingPolicy, currentShare, createShare, revokeShare, publicShare, publicConversationHtml } from './conversation-sharing.js';
 import http from 'node:http';
-import { ServiceConnections, ConnectionError } from '../integrations/service-connections.js';
+import { ServiceConnections, ConnectionError, type ServiceConnection } from '../integrations/service-connections.js';
+import { scopeLabels } from '../domain/oauth-scopes.js';
+import { ELICITATION_PREFIX, McpElicitations, type McpElicitation } from '../platform/mcp-elicitations.js';
 import { CONNECTION_CARD, OPEN_CONNECTION } from '../integrations/connection-requests.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -64,13 +67,16 @@ import { TokenAuthority, type ScopedToken } from '../platform/tokens.js';
 import { resolveAuthorizationSummary } from '../platform/authorization-summary.js';
 import { participantAuthorization } from '../platform/agent-authority.js';
 import { compactTaskView, platformRequestPathError } from '../platform/platform-request.js';
-import { CONVERSATION_WINDOW_MAX, conversationSlice, conversationWindowSize, windowedConversation } from '../platform/conversation-window.js';
+import { CONVERSATION_WINDOW_MAX, conversationAfter, conversationAround, conversationSlice, conversationWindowSize, windowedConversation } from '../platform/conversation-window.js';
 import { ContributionRegistry } from '../contrib/registry.js';
 import { Overlays } from '../store/overlays.js';
 import { manifest } from '../contrib/manifests.js';
 import { LOCAL_WORLD_KINDS, NO_COMPUTER, isComputerless, machineShape, runsOnHost } from '../domain/computer.js';
 import { projectSettingsFor, globalSettingsFor, settingsToProjectConfig, resolveParams, effectiveRepos } from '../platform/params.js';
 import { defaultProvider } from '../agent/adapters.js';
+import { exportLocalOpenCodeSession } from '../agent/fork-at.js';
+import { hostAcpSessionFile, readHostAcpSession } from '../agent/remote-acp.js';
+import { validAcpSessionId } from '../agent/remote-process.js';
 import { findProviderSession } from '../agent/fork.js';
 import { localCodexFiles } from '../agent/codex-history-files.js';
 import { validCodexSessionId } from '../agent/codex-history.js';
@@ -98,14 +104,14 @@ import { validGitBranch } from '../util/git-ref.js';
 import { HOSTED_GIT_ROUTE, hostedRepositoryUrl, isHostedRepository, isValidHostedName, landsByPushOnTavya } from '../domain/hosted-repository.js';
 import { materializeGitCredential } from '../world/git-credential.js';
 type Repository = import('../domain/types.js').Repository;
-import { projectArtifactGallery, type GalleryArtifact } from '../platform/artifact-gallery.js';
+import { projectArtifactGallery, projectBookmarkGallery, type GalleryEntry } from '../platform/artifact-gallery.js';
 import { checkOfflinePins, OFFLINE_CHECK_MAX } from '../world/offline-files.js';
 import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, projectRepositoryCredential, splitPath, type FileNode, type FileView, type OpenedFile } from '../world/project-files.js';
 import { attemptKey, filesViewOpens, linkedTaskView, listTaskBranchViews, projectTaskByKey, taskBranchView, taskViewLabel } from '../platform/task-branch-views.js';
 import { CHANGE_LIMITS, FileConflictError, ProjectFileChanges, type FileChange, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
 import { createFileShare, currentFileShare, projectFileShares, publicFileShare, publicFilesHtml, revokeFileShare, type FileShare } from './file-sharing.js';
 import { cliVersionOf, olderVersion } from '../domain/cli-version.js';
-import { ResourceTooLargeError, WorkspaceConflict, WorldNotRunningError } from '../world/resources.js';
+import { ResourceTooLargeError, WorkspaceConflict, WorldNotRunningError, changesToPublish, reviewedResource } from '../world/resources.js';
 import { acpModels, ANTIGRAVITY_MODELS, KIMI_CODE_MODELS, claudeModelCatalog, claudeModels, codexModelCatalog, codexModels, KIMI_HARNESS_MODELS, opencodeModels,
   openCodeKeyModels, openCodeLoginModels, mergeModels,
   modelDiscoveryFailureReason, type ModelCatalog } from '../agent/models.js';
@@ -153,7 +159,8 @@ import { ensureProjectWikiRemote, moveProjectWikiToGithub } from '../wiki/projec
 import { worldRepos, worldWorkingDirectory, worldWorkingRelativePath, type WorldHandle } from '../world/types.js';
 import { enumerateCredentials, normalizePolicy, resolveCredentials } from '../platform/credentials.js';
 import { clientWentAway, errorStatus } from './error-status.js';
-import { decidedText, withDecisionMaker } from '../platform/decision-maker.js';
+import { decidedText, decidingPrincipal, withDecisionMaker } from '../platform/decision-maker.js';
+import { ELICITATION_POLICY_LABELS, elicitationPolicy, isElicitationPolicy, loosens, setElicitationPolicy } from '../platform/elicitation-policy.js';
 import { defaultAgentProfile, projectReadiness, usableAgentCredentials, type ReadinessDeps } from '../platform/readiness.js';
 import { errorReporter, reportError, reportFromPerson } from '../platform/error-reports.js';
 import { errorReportSettings, saveErrorReportSettings } from '../platform/error-fixer.js';
@@ -272,7 +279,7 @@ export interface GatewayDeps {
 export function routeCapability(method: string, p: string, url?: URL): KnownCapability | 'none' | undefined {
   const read = method === 'GET';
   if (p === '/api/connections/config') return read ? 'credential:read' : 'settings:write';
-  if (p.startsWith('/api/connections')) return p.endsWith('/execute') || p === '/api/connections/request' ? 'connection:use' : 'credential:read';
+  if (p.startsWith('/api/connections')) return p.endsWith('/execute') || p.endsWith('/resources/read') || p === '/api/connections/request' ? 'connection:use' : 'credential:read';
   if (/^\/api\/organizations\/[^/]+\/conversation-sharing$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   if (/^\/api\/organizations\/[^/]+\/early-access$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   if (p === '/api/settings/feature-flags') return read ? 'settings:read' : 'settings:write';
@@ -519,6 +526,11 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/tasks\/[^/]+\/follow-up-triggers(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:edit';
   // A task's to-do list (wiki features/task-todos): whoever may message it may change it.
   if (/^\/api\/tasks\/[^/]+\/todos(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:conversation:message';
+  // A task's bookmarks (wiki features/bookmarks): shared pins, changed by whoever may message it.
+  if (/^\/api\/tasks\/[^/]+\/bookmarks(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:conversation:message';
+  // An MCP server's question to a person (wiki features/mcp-elicitation): whoever reads the task sees it;
+  // the handler lets only the people it asks answer, in a live session.
+  if (/^\/api\/tasks\/[^/]+\/elicitations(?:\/[^/]+(?:\/dismiss)?)?$/.test(p)) return 'task:read';
   // A series' keys: a run of the series may correct them, so the API decides who may write.
   if (/^\/api\/tasks\/[^/]+\/keys$/.test(p)) return 'task:read';
   if (/^\/api\/projects\/[^/]+\/(?:task-store|automations)(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:create';
@@ -630,6 +642,19 @@ async function storedConversationSession(store: Store, taskId: string, intentId:
     if (source) return { id, provider, home: home ?? providerHomeFromSessionFile(provider, source), source };
   }
   return { id, provider: hinted ?? metadataProvider, home };
+}
+
+/** An OpenCode agent's session, which is kept as its export (a cloud world's)
+ * or in this machine's own OpenCode: `opencode import` takes it as it is. */
+async function storedOpenCodeSession(store: Store, taskId: string, role: string):
+  Promise<{ id: string; available: boolean; read: () => Promise<Buffer | undefined> } | undefined> {
+  const id = (await store.kvGet(`session:${taskId}:${role}`)) || undefined;
+  let meta: { provider?: string; home?: string } = {};
+  try { meta = JSON.parse((await store.kvGet(`sessionmeta:${taskId}:${role}`)) ?? '{}'); } catch { /* legacy metadata */ }
+  if (!id || meta.provider !== 'opencode' || !validAcpSessionId(id)) return undefined;
+  const kept = fs.existsSync(hostAcpSessionFile('opencode', id));
+  return { id, available: kept || !store.hosted,
+    read: async () => readHostAcpSession('opencode', id) ?? (store.hosted ? undefined : await exportLocalOpenCodeSession(meta.home || undefined, id)) };
 }
 
 function requestHeaders(headers: Record<string, string | string[] | undefined>): Headers {
@@ -1384,7 +1409,17 @@ export class Gateway {
           (await this.deps.store.createGithubInstallState(organizationId, userId, { returnTo: 'connection' })), (await this.githubPublicUrl())),
       });
     }
-    return this.deps.serviceConnections;
+    const service = this.deps.serviceConnections;
+    if (service && !service.elicitations) service.elicitations = this.elicitations();
+    return service;
+  }
+  private elicitationService?: McpElicitations;
+  /** MCP servers' questions to people (wiki features/mcp-elicitation): cards, answers, and telling the agent. */
+  private elicitations(): McpElicitations | undefined {
+    if (!this.deps.broker) return undefined;
+    return this.elicitationService ??= new McpElicitations({ store: this.deps.store, broker: this.deps.broker, authorization: this.deps.authorization,
+      emit: (event) => this.emitTaskEvent(event),
+      tell: (taskId, role, text) => this.deps.api.resumeAfterCredentialDecision(taskId, text, role) });
   }
   private sweepConnections(): void {
     if (!this.githubWebhookSweep && this.deps.githubApp?.retryWebhooks) {
@@ -1402,7 +1437,7 @@ export class Gateway {
         ? `the sign-in did not finish${c.attempt?.error ? ` — ${c.attempt.error}` : ''}` : undefined;
       const stays = 'Its card stays in this task’s Approval requests for another try, and the task resumes once it is connected; do not request it again (that only re-sends the same card).';
       const message = c.status === 'active' && c.reconnects
-        ? `${c.label} was signed in again. Retry with connection ${c.id}: it and every connection to this account now use the new sign-in.`
+        ? `${c.label} was signed in again${c.scopes?.length ? `, asking for ${scopeLabels(c.scopes).map((s) => s.label).join('; ')}` : ''}. Retry with connection ${c.id}: it and every connection to this account now use the new sign-in.`
         : c.status === 'active'
         ? `${c.label} is connected. Use list_connections, search_connection_tools, and execute_connection_tool with connection ${c.id}. The account is authorized for this task; continue the requested work.`
         : c.reconnects
@@ -1441,6 +1476,13 @@ export class Gateway {
       if (['requested', 'connecting'].includes(connection.status)) add(connection.taskId, !!connection.dismissed);
     if (this.deps.githubApp) for (const request of (await new RepositoryAccessRequests({ store: this.deps.store, githubApp: this.deps.githubApp })
       .requests(organizationId, { status: 'pending' }))) add(request.taskId, !!request.dismissed);
+    // MCP servers' open questions (wiki features/mcp-elicitation).
+    for (const { value } of (await this.deps.store.kvEntries(ELICITATION_PREFIX))) {
+      try {
+        const r = JSON.parse(value) as McpElicitation;
+        if (r.organizationId === organizationId && r.status === 'open') add(r.taskId, !!r.dismissed);
+      } catch { /* unreadable: skipped */ }
+    }
     return counts;
   }
 
@@ -5844,25 +5886,27 @@ export class Gateway {
         if (!task || !this.deps.resources) return this.json(res, task ? 503 : 404, { error: task ? 'project resources are unavailable' : 'task not found' });
         const summaries = [];
         const review = await store.resourceReview(task.id);
-        const metadataOnly = url.searchParams.get('summary') === 'metadata';
-        const world = metadataOnly ? await store.currentWorld(task.id) as import('../world/types.js').WorldHandle | undefined : undefined;
-        const leases = world ? await store.listResourceLeases(world.id, world.generation ?? 1) : [];
         const candidates = (await store.listResourceCandidates(task.id));
-        const candidateAttachments = new Set(candidates.map((candidate) => candidate.attachmentId));
-        for (const resource of (await store.listResourceAttachments(task.projectId))) {
-          if (candidateAttachments.has(resource.id)) continue;
-          if (resource.access !== 'write' || resource.target.kind !== 'path') continue;
-          if (metadataOnly) {
-            if (resource.publish === 'review' && leases.some((lease) => lease.attachmentId === resource.id && lease.state === 'active'))
-              summaries.push({ resource: redactResource(resource), pendingInspection: true });
-            continue;
-          }
-          try { summaries.push({ resource: redactResource(resource), summary: await this.deps.resources.summarize(task.id, resource.id) }); }
-          catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            summaries.push(message.includes('no active lease')
-              ? { resource: redactResource(resource), discarded: true }
-              : { resource: redactResource(resource), error: message });
+        // Only what Review decides on: resources whose files this task changed
+        // (and any that could not be compared). `summary=metadata` is what the
+        // task's world held when last saved; without it, it is inspected now.
+        if (url.searchParams.get('summary') === 'metadata') {
+          for (const { resource, ...changes } of await this.deps.resources.reviewChanges(task.id))
+            summaries.push({ resource: redactResource(resource), ...changes,
+              ...(changes.summary || changes.error ? {} : { pendingInspection: true }) });
+        } else {
+          const proposed = new Set(candidates.map((candidate) => candidate.attachmentId));
+          for (const resource of (await store.listResourceAttachments(task.projectId))) {
+            if (proposed.has(resource.id) || !reviewedResource(resource)) continue;
+            try {
+              const summary = await this.deps.resources.summarize(task.id, resource.id);
+              if (changesToPublish(summary)) summaries.push({ resource: redactResource(resource), summary });
+            } catch (error) {
+              const message = error instanceof Error ? error.message : String(error);
+              summaries.push(message.includes('no active lease')
+                ? { resource: redactResource(resource), discarded: true }
+                : { resource: redactResource(resource), error: message });
+            }
           }
         }
         for (const candidate of candidates) {
@@ -6506,6 +6550,61 @@ export class Gateway {
           return this.json(res, 200, { ok: true });
         }
       }
+      const bookmarksMatch = p.match(/^\/api\/tasks\/([^/]+)\/bookmarks(?:\/([^/]+))?$/);
+      if (bookmarksMatch) {
+        const taskId = bookmarksMatch[1]!;
+        const messageId = bookmarksMatch[2] ? decodeURIComponent(bookmarksMatch[2]) : undefined;
+        const role = url.searchParams.get('role') || 'do';
+        if (!messageId && method === 'GET') return this.json(res, 200, await api.listBookmarks(token, taskId, { text: url.searchParams.get('text') === '1' }));
+        if (!messageId && method === 'POST') {
+          const added = await api.addBookmark(token, taskId, await this.body(req));
+          return this.json(res, added.created ? 201 : 200, added.bookmark);
+        }
+        if (messageId && method === 'GET') return this.json(res, 200, await api.getBookmark(token, taskId, messageId, role));
+        if (messageId && method === 'DELETE') return this.json(res, 200, await api.removeBookmark(token, taskId, messageId, role));
+        return this.json(res, 405, { error: 'GET|POST /api/tasks/:id/bookmarks, GET|DELETE /api/tasks/:id/bookmarks/:messageId' });
+      }
+      const elicitationMatch = p.match(/^\/api\/tasks\/([^/]+)\/elicitations(?:\/([^/]+))?(\/dismiss)?$/);
+      if (elicitationMatch) {
+        const service = this.elicitations();
+        if (!service) return this.json(res, 503, { error: 'Credential vault unavailable' });
+        const task = await store.getTask(elicitationMatch[1]!);
+        if (!task || !(await this.deps.tokens.check(token, 'task:read', { projectId: task.projectId })).ok) return this.json(res, 404, { error: 'Task not found' });
+        // A person reads it as one of those it asks (or not); an agent, by the agents' rule (wiki features/mcp-elicitation § Who answers).
+        const agentReader = authRecord.kind !== 'human' && authRecord.taskId && authRecord.taskId !== '*'
+          ? { taskId: authRecord.taskId, ...(authRecord.principal.startsWith('avatar:') ? { avatarId: authRecord.principal.slice(7) } : {}) } : undefined;
+        const reader = agentReader ?? callerIdentity.humanSubject?.userId;
+        if (!elicitationMatch[2] && method === 'GET')
+          return this.json(res, 200, await Promise.all((await service.records(task.id)).map((record) => service.view(record, reader))));
+        if (elicitationMatch[2] && method === 'POST') {
+          const b = elicitationMatch[3] ? {} : await this.body(req);
+          const elicitationId = decodeURIComponent(elicitationMatch[2]);
+          const content = b.content && typeof b.content === 'object' && !Array.isArray(b.content) ? b.content : undefined;
+          try {
+            if (agentReader) {
+              // An agent answers only as the Avatār the card was routed to, or for an approval the account's policy makes automatic;
+              // never the asking task's own agent, which is the party being checked.
+              const record = await service.get(task.id, elicitationId);
+              if (!record) return this.json(res, 404, { error: 'Request not found' });
+              if (elicitationMatch[3]) return this.json(res, 403, { error: 'An agent cannot ignore an app\'s request; it stays for the people it asks.' });
+              const refusal = await service.agentRefusal(record, agentReader, b.action);
+              if (refusal) return this.json(res, 403, { error: refusal });
+              const avatarRouted = !!agentReader.avatarId && record.route?.avatar === agentReader.avatarId;
+              return this.json(res, 200, await service.answer(task.id, elicitationId,
+                avatarRouted ? { avatarId: agentReader.avatarId! } : { auto: true, requestedBy: decidingPrincipal(authRecord) }, b.action, content));
+            }
+            // A person decides only from a live session of one of the people it asks.
+            const subject = requireInteractiveHuman(callerIdentity);
+            if (elicitationMatch[3]) return this.json(res, 200, await service.dismiss(task.id, elicitationId, subject.userId));
+            return this.json(res, 200, await service.answer(task.id, elicitationId, subject.userId, b.action, content, { always: b.always === true }));
+          } catch (error) {
+            const status = (error as { status?: number }).status;
+            if (status) return this.json(res, status, { error: (error as Error).message });
+            throw error;
+          }
+        }
+        return this.json(res, 405, { error: 'GET /api/tasks/:id/elicitations, POST /api/tasks/:id/elicitations/:elicitationId {action, content} or …/dismiss' });
+      }
       const followUpsMatch = p.match(/^\/api\/tasks\/([^/]+)\/follow-up-triggers(?:\/([^/]+))?$/);
       if (followUpsMatch) {
         const taskId = followUpsMatch[1]!;
@@ -6747,16 +6846,26 @@ export class Gateway {
         if (size === null) return this.json(res, 400, { error: `messages must be a whole number from 1 to ${CONVERSATION_WINDOW_MAX}` });
         return this.json(res, 200, size ? windowedConversation(numbered, size, url.searchParams.get('known') ?? undefined) : numbered);
       }
-      // Earlier messages of a transcript, for a page that read a window of it.
+      // More of a transcript, for a page that read a window of it: the messages
+      // `before` an index, `after` one (a gap filled downward), or `around` a
+      // message (a jump to one far back: wiki features/bookmarks).
       const transcriptMatch = p.match(/^\/api\/tasks\/([^/]+)\/transcript$/);
       if (transcriptMatch && method === 'GET') {
-        const before = Number(url.searchParams.get('before'));
+        const around = url.searchParams.get('around');
+        const at = Number(url.searchParams.get(url.searchParams.has('after') ? 'after' : 'before'));
         const limit = conversationWindowSize(url.searchParams.get('limit'));
-        if (!Number.isSafeInteger(before) || before < 0 || !limit)
-          return this.json(res, 400, { error: `before must be a message index, and limit a whole number from 1 to ${CONVERSATION_WINDOW_MAX}` });
+        if ((around === null && (!Number.isSafeInteger(at) || at < 0)) || (around !== null && !around) || !limit)
+          return this.json(res, 400, { error: `name a message (around) or an index (before, after), and limit a whole number from 1 to ${CONVERSATION_WINDOW_MAX}` });
+        // Authorized before anything is looked up: a caller who may not read the
+        // task learns nothing of it, nor of its messages.
         const view = await api.getTaskView(token, transcriptMatch[1]!);
         if (!view) return this.json(res, 404, { error: 'this task has no conversation yet' });
-        return this.json(res, 200, conversationSlice(view, url.searchParams.get('role') ?? 'do', before, limit));
+        const role = url.searchParams.get('role') ?? 'do';
+        if (around !== null) {
+          const window = conversationAround(view, role, around, limit);
+          return window ? this.json(res, 200, window) : this.json(res, 404, { error: 'That message is not in this conversation.' });
+        }
+        return this.json(res, 200, url.searchParams.has('after') ? conversationAfter(view, role, at, limit) : conversationSlice(view, role, at, limit));
       }
       // Agent-authored review HTML is its own document under the untrusted-content
       // sandbox; as a srcdoc it would inherit the console's policy and lose its script.
@@ -7806,9 +7915,10 @@ export class Gateway {
       if (eventsMatch && method === 'GET' && url.searchParams.has('turns')) {
         const turns = conversationWindowSize(url.searchParams.get('turns'));
         const before = Number(url.searchParams.get('before'));
-        if (!turns || !Number.isSafeInteger(before) || before <= 0)
-          return this.json(res, 400, { error: `turns must be a whole number from 1 to ${CONVERSATION_WINDOW_MAX}, and before a time in milliseconds` });
-        return this.json(res, 200, await api.taskTurns(token, eventsMatch[1]!, turns, before));
+        const after = url.searchParams.has('after') ? Number(url.searchParams.get('after')) : undefined;
+        if (!turns || !Number.isSafeInteger(before) || before <= 0 || (after !== undefined && (!Number.isSafeInteger(after) || after < 0 || after > before)))
+          return this.json(res, 400, { error: `turns must be a whole number from 1 to ${CONVERSATION_WINDOW_MAX}, and before (and after) times in milliseconds` });
+        return this.json(res, 200, await api.taskTurns(token, eventsMatch[1]!, turns, before, after));
       }
       if (eventsMatch && method === 'GET') {
         const since = Number(url.searchParams.get('since') ?? '0');
@@ -7838,7 +7948,13 @@ export class Gateway {
           const objects = this.deps.objects ?? new LocalObjectStore(paths().objects);
           const boundId = url.searchParams.get('exportId');
           let data: Buffer, filename: string, source: string, warnings: PanagentWarning[] = [];
-          if (boundId) {
+          const openCode = boundId ? undefined : await storedOpenCodeSession(store, taskId, requestedRole);
+          const openCodeData = await openCode?.read();
+          if (openCode && openCodeData) {
+            data = openCodeData;
+            filename = `opencode-${openCode.id}.json`;
+            source = 'native';
+          } else if (boundId) {
             const exported = await readCodexConversationExport(objects, taskId, requestedRole, boundId, store);
             ({ data, filename, source, warnings } = exported);
           } else {
@@ -7867,7 +7983,7 @@ export class Gateway {
           data = (await (await this.taskSecrets(taskId)).refresh()).mask(data);
           const warningsHeader = conversionWarningsHeader(warnings);
           res.writeHead(200, {
-            'content-type': 'application/x-ndjson; charset=utf-8',
+            'content-type': filename.endsWith('.json') ? 'application/json; charset=utf-8' : 'application/x-ndjson; charset=utf-8',
             'content-disposition': `attachment; filename="${filename}"`,
             'content-length': String(data.length),
             'cache-control': 'private, no-store',
@@ -8041,6 +8157,12 @@ export class Gateway {
             } catch { /* ignore */ }
           }
           const spec = agents?.[role];
+          const openCode = await storedOpenCodeSession(store, id, role);
+          if (openCode) {
+            out[role] = { id: openCode.id, provider: 'opencode', ...(model ? { model } : {}), ...(effort ? { effort } : {}),
+              ...(home ? { home } : {}), ...(openCode.available ? { downloadable: true, filename: `opencode-${openCode.id}.json` } : {}) };
+            continue;
+          }
           try {
             const stored = (await storedConversationSession(store, id, t?.intentId, role, spec?.provider ?? provider, metadataOnly));
             const resolvedProvider = stored.provider ?? spec?.provider ?? provider;
@@ -8605,6 +8727,16 @@ export class Gateway {
         const maintains = async (owner: string | undefined) => !!owner
           && (await this.deps.tokens.check(token, PROJECT_OWNER_CAPABILITY, { projectId: owner, organizationId: org })).ok;
         const actingPrincipal = callerTaskId ? `task:${callerTaskId}` : ownerId;
+        /** A task's new card for an app: told to its parent and its project's Avatār, if any. */
+        const routeRequest = async (asking: string, c: ServiceConnection) => {
+          // A sub-task's new request comes through its parent, whose agent is told (src/platform/sub-task-asks.ts).
+          if (c.via && c.status === 'requested' && c.taskId === asking) await api.tellParentOf(asking, { connection: c });
+          // An autonomous project's Avatār may connect it for the project or decline it (wiki features/autonomy).
+          // Best effort: people are told of the request either way.
+          if (c.status === 'requested' && c.taskId === asking && typeof api.routeConnectionRequest === 'function')
+            await api.routeConnectionRequest(token, c).catch((error: unknown) =>
+              console.warn(`[autonomy] could not route connection request ${c.id} to the Avatār:`, error instanceof Error ? error.message : error));
+        };
         try {
           if (p === '/api/connections/config') {
             if (method === 'PUT' && (b.apiKey !== undefined || b.instant === undefined)) await service.configure(String(b.apiKey ?? ''));
@@ -8624,7 +8756,9 @@ export class Gateway {
               const waitingOn = canManage || !CONNECTION_CARD.includes(c.status) || (!c.ownerId && !c.ownerProjectId) ? undefined
                 : c.ownerProjectId ? await api.holdersText(org, [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: c.ownerProjectId }])
                 : (await store.userDisplayName(c.ownerId!)) ?? undefined;
-              return { ...c, canManage, ...(waitingOn ? { waitingOn } : {}) };
+              // Who answers its app's questions (wiki features/mcp-elicitation § Answer policy): an account's own setting.
+              const answers = c.mcp && !c.grantedConnectionId && !c.instant && (c.ownerId || c.ownerProjectId) ? (await elicitationPolicy(store, c.id)).policy : undefined;
+              return { ...c, canManage, ...(waitingOn ? { waitingOn } : {}), ...(answers ? { elicitationPolicy: answers } : {}) };
             }));
             // A person answering a task request may reuse their own connected account.
             if (!callerTaskId && ownerId && taskId) for (const c of listed as Array<typeof listed[number] & { reusable?: unknown }>)
@@ -8654,13 +8788,7 @@ export class Gateway {
               if (available) return this.json(res, 200, { status: 'connected', connection: available });
               c = (await service.request(org, toolkit, task.id, authRecord.role ?? 'do', why, await api.viaParent(task.id)));
             }
-            // A sub-task's new request comes through its parent, whose agent is told (src/platform/sub-task-asks.ts).
-            if (c.via && c.status === 'requested' && c.taskId === task.id && !opened.has(c.id)) await api.tellParentOf(task.id, { connection: c });
-            // An autonomous project's Avatār may connect it for the project or decline it (wiki features/autonomy).
-            // Best effort: people are told of the request either way.
-            if (c.status === 'requested' && c.taskId === task.id && !opened.has(c.id) && typeof api.routeConnectionRequest === 'function')
-              await api.routeConnectionRequest(token, c).catch((error: unknown) =>
-                console.warn(`[autonomy] could not route connection request ${c.id} to the Avatār:`, error instanceof Error ? error.message : error));
+            if (!opened.has(c.id)) await routeRequest(task.id, c);
             // Paid through Composio Instant: usable now, nobody to ask.
             if (c.status === 'active' && c.instant) return this.json(res, 200, { status: 'connected', connection: service.view(c),
               detail: 'No account needed: Composio pays for each call and it is charged to your organization’s credit.' });
@@ -8709,10 +8837,44 @@ export class Gateway {
             if (result.connection.status === 'active') this.sweepConnections();
             return this.json(res, 200, result);
           }
-          const match = p.match(/^\/api\/connections\/([^/]+)\/(refresh|access|disconnect|dismiss|callback|tools|execute)$/);
+          // A resource an app tool linked (resource_link): opened with the same authority as a tool call on the account.
+          const resource = p.match(/^\/api\/connections\/([^/]+)\/resources\/read$/);
+          if (resource && method === 'POST') {
+            if (!callerTaskId || !projectId) return this.json(res, 403, { error: 'A task-agent token is required' });
+            const gone = new AbortController();
+            res.once('close', () => { if (!res.writableFinished) gone.abort(); });
+            return this.json(res, 200, await service.readResource(org, resource[1]!, callerTaskId, projectId, String(b.uri ?? ''),
+              { role: authRecord.role ?? 'do', signal: gone.signal, asked: (card) => routeRequest(callerTaskId, card) }));
+          }
+          const match = p.match(/^\/api\/connections\/([^/]+)\/(refresh|access|disconnect|dismiss|callback|tools|execute|elicitation-policy)$/);
           if (match) {
             const id = match[1]!; const action = match[2]!;
             const c = (await service.get(org, id));
+            if (action === 'elicitation-policy') {
+              // Who answers the app's questions for this account (wiki features/mcp-elicitation § Answer policy).
+              if (c.grantedConnectionId || c.instant || !(c.ownerId || c.ownerProjectId) || !c.mcp)
+                return this.json(res, 400, { error: c.grantedConnectionId ? 'Set the answer policy on the account itself, not on a task’s use of it.'
+                  : 'Only an app account connected through its MCP server asks questions, and so has an answer policy.' });
+              const current = await elicitationPolicy(store, c.id);
+              const view = (record: typeof current) => ({ connectionId: c.id, ...record, label: ELICITATION_POLICY_LABELS[record.policy] });
+              if (method === 'GET') return this.json(res, 200, view(current));
+              if (method !== 'PUT') return this.json(res, 405, { error: 'GET or PUT /api/connections/:id/elicitation-policy {policy: ask|avatar|auto}' });
+              const policy: unknown = b.policy;
+              if (!isElicitationPolicy(policy)) return this.json(res, 400, { error: 'policy must be ask, avatar or auto' });
+              // The account's owner sets it; a project's account, its maintainers (people and agents alike).
+              const manages = c.ownerProjectId ? await maintains(c.ownerProjectId) : !callerTaskId && !!ownerId && c.ownerId === ownerId;
+              if (!manages) {
+                const holders = c.ownerProjectId ? await api.holdersText(org, [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: c.ownerProjectId }]) : undefined;
+                const who = c.ownerProjectId ? `this project’s maintainers${holders ? ` (${holders})` : ''}` : (await store.userDisplayName(c.ownerId!)) ?? 'the account’s owner';
+                return this.json(res, 403, { error: `Only ${who} can choose who answers ${c.label}'s requests.` });
+              }
+              // Loosening it is a person's choice: an agent may make an account more careful, never less.
+              if (loosens(current.policy, policy) && (callerTaskId || authRecord.kind !== 'human'))
+                return this.json(res, 403, { error: `Only a person can make ${c.label} ask less (from "${ELICITATION_POLICY_LABELS[current.policy]}" to "${ELICITATION_POLICY_LABELS[policy]}"); an agent may only make it ask more.` });
+              if (loosens(current.policy, policy)) requireInteractiveHuman(callerIdentity);
+              const by = callerTaskId ? decidingPrincipal(authRecord) : `user:${ownerId}`;
+              return this.json(res, 200, view(await setElicitationPolicy(store, { connectionId: c.id, organizationId: org, policy: policy, by, from: current.policy })));
+            }
             if (action === 'tools' || action === 'execute') {
               if (!callerTaskId || !projectId) return this.json(res, 403, { error: 'A task-agent token is required' });
               const trace = (await installationTiming(this.deps.store, { taskId: callerTaskId, role: authRecord.role,
@@ -8724,7 +8886,14 @@ export class Gateway {
               if (action === 'execute' && method === 'POST') {
                 if (!b.arguments || typeof b.arguments !== 'object' || Array.isArray(b.arguments))
                   return this.json(res, 400, { error: 'arguments must be an object' });
-                return this.json(res, 200, await withTiming(trace, () => trace.measure('service.execution', () => service.execute(org, id, callerTaskId, projectId, String(b.tool ?? ''), b.arguments), undefined, undefined, toolFailed)));
+                // The agent hanging up stops the call (and its wait for a person's answer).
+                const gone = new AbortController();
+                res.once('close', () => { if (!res.writableFinished) gone.abort(); });
+                return this.json(res, 200, await withTiming(trace, () => trace.measure('service.execution', () => service.execute(org, id, callerTaskId, projectId, String(b.tool ?? ''), b.arguments,
+                  { role: authRecord.role ?? 'do', signal: gone.signal, asked: (card) => routeRequest(callerTaskId, card),
+                    // An account whose answer policy lets the project's Avatār decide its app's questions (wiki features/mcp-elicitation).
+                    ...(typeof api.elicitationAvatar === 'function' ? { elicitationAvatar: (account: ServiceConnection) => api.elicitationAvatar(token, callerTaskId, account) } : {}) }),
+                  undefined, undefined, toolFailed)));
               }
             } else if (c.ownerProjectId) {
               // The project's account is its maintainers', people and agents alike.
@@ -11969,11 +12138,14 @@ export class Gateway {
   }
 
   /** The artifact galleries of `projectIds` the caller may read the tasks of, as one, newest first. */
-  private async artifactGallery(token: string, projectIds: string[]): Promise<GalleryArtifact[]> {
-    const galleries = await Promise.all(projectIds.map(async (projectId) => {
+  private async artifactGallery(token: string, projectIds: string[]): Promise<GalleryEntry[]> {
+    const galleries = await Promise.all(projectIds.map(async (projectId): Promise<GalleryEntry[]> => {
       if (!(await this.deps.tokens.check(token, 'task:read', { projectId })).ok) return [];
       const repository = (await this.deps.tokens.check(token, 'repository:read', { projectId })).ok;
-      return projectArtifactGallery({ store: this.deps.store, files: this.projectFiles() }, projectId, { repository });
+      // Files tasks attached for review, and messages people bookmarked (wiki features/bookmarks).
+      const [files, messages] = await Promise.all([projectArtifactGallery({ store: this.deps.store, files: this.projectFiles() }, projectId, { repository }),
+        projectBookmarkGallery(this.deps.store, projectId)]);
+      return [...files, ...messages];
     }));
     return galleries.flat().sort((a, b) => b.at - a.at);
   }
@@ -12070,6 +12242,7 @@ export class Gateway {
         if (this.deps.worldAccess) { const access = await this.deps.worldAccess.open(taskId, handle); return { world: access.world, release: () => access.release(false) }; }
         return { world: await this.deps.worlds.open(handle), release: async () => {} };
       },
+      noteWorldEdit: async (taskId, paths) => { await this.deps.resources?.noteEdited(taskId, paths); },
       afterPush: async (projectId, place) => {
         if (place.role === 'project-wiki') await this.deps.api.followProjectWikiRemote(projectId);
       } });
@@ -12090,13 +12263,20 @@ export class Gateway {
     const file = path.join(dir, id);
     let size = 0;
     const sink = fs.createWriteStream(file, { mode: 0o600 });
+    // A write still in flight when a cancelled upload destroys the sink fails
+    // after we stopped listening; without this listener that is an uncaught
+    // error. Errors we wait on reach us through `once` and `sink.errored`.
+    sink.on('error', () => {});
     try {
       for await (const chunk of req) {
         size += (chunk as Buffer).length;
         if (size > CHANGE_LIMITS.file) throw Object.assign(new Error('Files over 512 MB can’t be uploaded here.'), { status: 413 });
-        if (!sink.write(chunk)) await new Promise<void>((resolve) => sink.once('drain', () => resolve()));
+        if (sink.errored) throw sink.errored;
+        if (!sink.write(chunk)) await once(sink, 'drain');
       }
-      await new Promise<void>((resolve, reject) => { sink.end(); sink.once('finish', resolve); sink.once('error', reject); });
+      if (sink.errored) throw sink.errored;
+      sink.end();
+      await once(sink, 'finish');
     } catch (error) {
       sink.destroy();
       fs.rmSync(file, { force: true });

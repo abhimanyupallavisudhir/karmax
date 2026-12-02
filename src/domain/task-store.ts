@@ -1,6 +1,6 @@
 import { BRAND } from './brand.js';
 import type { EventTrigger, TaskTrigger } from './triggers.js';
-import { ALL_DUTIES, JUDGE_AVATAR, JUDGE_TEMPLATE_ID, judgeAvatarPrompt } from './judge.js';
+import { ALL_DUTIES, JUDGE_AVATAR, JUDGE_TEMPLATE_ID, JUDGE_TITLE, judgeAvatarPrompt } from './judge.js';
 
 /**
  * The task store (wiki features/events-and-automations): ready-made tasks.
@@ -54,7 +54,7 @@ export const RECOVERY_TITLE = 'Repair GitHub workflow {{workflow}}';
 
 export const RECOVERY_PROMPT = [
   'A post-merge GitHub workflow on the default branch failed, or GitHub never created its run. The event below names the repository, workflow, exact revision (`headSha`) and run (`url`).',
-  '`source: deployment_monitor` with `conclusion: missing` means no run was created; its `evidence` records what was checked. `attempt` above 1 means the run failed again after a rerun, so the failure reproduces. `originatingTaskId` names the merged task whose change it followed.',
+  '`source: deployment_monitor` with `conclusion: missing` means no run was created; its `evidence` records what was checked. `attempt` above 1 means the run failed again after a rerun, so the failure reproduces. `originatingTaskId` names the merged task whose change it followed. `source: landing` means pull requests wait for this fix: its `evidence` says what they share, and when the default branch\'s own run passed, `headSha` and `url` are one of those pull requests\' runs.',
   '',
   'Inspect the complete GitHub evidence and classify it before changing code. For a missing run, check workflow schema/registration and triggers first; the evidence distinguishes direct API absence from webhook delay and records file/API permission failures. If a run exists, distinguish queued/waiting environment approval from a terminal failure. If it is a transient GitHub runner failure, rerun the exact revision once and verify it. If it is billing, permissions, protected-environment approval, secrets, or repository configuration, report the precise human action required and do not manufacture a code change. If it is a deterministic deployment or code defect, repair it through the normal reviewed pull-request workflow and verify recovery. The already-merged originating task is immutable and must remain complete.',
 ].join('\n');
@@ -225,11 +225,12 @@ export const STORE_TASKS: readonly StoreTask[] = [
     // The project's Avatār (src/domain/judge.ts): saved, never run, it decides
     // for the project. In the organization's CEO project it is the
     // organization's: Super-administrator, organization scope (the API picks
-    // the level from the project).
+    // the level from the project; installing with `scope: 'organization'` puts
+    // it in the CEO project from any of the organization's projects).
     id: JUDGE_TEMPLATE_ID,
-    name: 'Avatār — decides for you',
-    summary: 'An Avatār with the project’s full authority approves requests, answers agents’ questions and reviews their work, so nobody waits for a person.',
-    task: { title: 'Project Avatār', prompt: judgeAvatarPrompt('project'), authorization: { level: 'maintainer' }, credentialGrants: ['use-credential:*'],
+    name: JUDGE_TITLE,
+    summary: 'An Avatār with the full authority of a project, or of the whole organization, approves agents’ requests, answers their questions and reviews their work, so nobody waits for a person.',
+    task: { title: JUDGE_TITLE, prompt: judgeAvatarPrompt('project'), authorization: { level: 'maintainer' }, credentialGrants: ['use-credential:*'],
       params: { avatar: JUDGE_AVATAR, judge: ALL_DUTIES } },
   },
 ];

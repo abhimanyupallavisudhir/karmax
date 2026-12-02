@@ -6,6 +6,7 @@
  * redirect without forwarding Authorization and are size/output bounded before
  * they can enter an agent conversation.
  */
+import { isRunnerSetupStep } from './ci-triage.js';
 import net from 'node:net';
 import { BRAND } from '../domain/brand.js';
 import { githubFetch } from './github-http.js';
@@ -313,7 +314,10 @@ export class GithubActionsApi {
     return { ...common, job, log };
   }
 
-  async inspectFailure(slug: string, runId: number): Promise<GithubActionsFailureInspection> {
+  /** `logsFor` limits which failed jobs' logs are downloaded (the others are
+   * still listed): reading another run only for the jobs that could match. */
+  async inspectFailure(slug: string, runId: number,
+    options: { logsFor?: (job: GithubActionsJob) => boolean } = {}): Promise<GithubActionsFailureInspection> {
     validateSlug(slug);
     const id = positiveId(runId, 'run id');
     const [rawRun, jobs, rawArtifacts] = await Promise.all([
@@ -334,7 +338,7 @@ export class GithubActionsApi {
     const notices: string[] = [];
     if (jobs.length >= MAX_JOB_PAGES * 100) notices.push('Job listing capped at 1,000; use view jobs with page/perPage for more.');
     if (Number(rawArtifacts?.total_count) > artifacts.length) notices.push('Artifact listing truncated; use view artifacts with page/perPage for more.');
-    for (const job of failures.slice(0, this.maxJobLogs)) {
+    for (const job of failures.filter((job) => options.logsFor?.(job) ?? true).slice(0, this.maxJobLogs)) {
       try {
         const log = await this.jobLog(slug, job.id);
         failedJobs.push({ ...job, ...(log.excerpt ? { log } : {}) });
@@ -556,14 +560,6 @@ export function classifyGithubActionsFailure(
     waitReason: 'GitHub Actions failure needs inspection',
     reason: 'GitHub exposed no failed execution step. Inspect the startup and check diagnostics before deciding whether to repair workflow code or resolve an external restriction.',
   };
-}
-
-/** GitHub's own first steps of a job: `Set up job` is always step 1, and
- * `Initialize containers` (service and job containers) follows it. Matched by
- * position as well as name, so a repository step cannot claim to be one. */
-function isRunnerSetupStep(step: GithubActionsStep): boolean {
-  return (step.number === 1 && step.name === 'Set up job')
-    || (step.number <= 2 && step.name === 'Initialize containers');
 }
 
 /** Fallback for permission-limited PR checks and speculative merge-group checks.

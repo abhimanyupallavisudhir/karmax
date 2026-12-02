@@ -1,5 +1,6 @@
 import type { GithubActionsInspectOptions } from '../integrations/github-actions.js';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { McpServer, type CallToolResult } from '@modelcontextprotocol/server';
+import { TOOL_NOTES, TOOL_OUTPUTS, structuredResult, toolAnnotations } from './mcp-tool-notes.js';
 import { updateTodos } from './todo-tool.js';
 import { z } from 'zod';
 import { KarmaxApi, CapabilityError } from './api.js';
@@ -92,8 +93,8 @@ export interface PlatformOps {
   findTask(projectId: string, num: number): Promise<unknown>;
   listAgents(taskId: string): Promise<unknown>;
   getConversation(taskId: string, role?: string): Promise<unknown>;
-  forkAgent(a: { taskId: string; role?: string; title?: string; message: string; base?: string; authorizationProfile?: string;
-    reauthorize?: boolean; target?: string; provider?: Provider; model?: string; effort?: AgentSpec['effort'] }): Promise<{ id: string }>;
+  forkAgent(a: { taskId: string; role?: string; title?: string; message?: string; at?: string; draft?: boolean; base?: string; authorizationProfile?: string;
+    reauthorize?: boolean; target?: string; provider?: Provider; model?: string; effort?: AgentSpec['effort'] }): Promise<{ id: string; fork?: unknown }>;
   listEvents(taskId: string, since?: number): Promise<unknown>;
   listGithubActionsRuns(a: { repository?: string; branch?: string; event?: string; status?: string;
     workflow?: string | number; page?: number; perPage?: number }): Promise<unknown>;
@@ -357,20 +358,33 @@ export function httpOps(baseUrl: string, token: string | (() => Promise<string |
 /** `tools` registers only that subset of the definitions below (the remote
  * `/mcp` server leaves out tools bound to a calling task). */
 export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: ReadonlySet<string>; name?: string;
-  /** What a client is told about each tool: its name for people and whether it reads, changes or can remove (MCP annotations). */
-  notes?: Readonly<Record<string, { title: string; readOnly?: true; destructive?: true }>> } = {}): McpServer {
+  /** Results as data too (`structuredContent`, with each tool's `outputSchema`), for apps that read them typed (remote /mcp). */
+  structured?: boolean } = {}): McpServer {
   const server = new McpServer({ name: options.name ?? 'karmax-platform', version: '1.0.0' });
-  if (options.tools) {
-    const register = server.registerTool.bind(server), tools = options.tools;
-    server.registerTool = ((name: string, config: Record<string, unknown>, ...rest: unknown[]) => {
-      if (!tools.has(name)) return undefined;
-      const note = options.notes?.[name];
-      // Both hints are stated for every tool: a client that sees neither must assume the worst of a read.
-      const described = note ? { ...config, title: note.title, annotations: { title: note.title,
-        readOnlyHint: note.readOnly === true, destructiveHint: note.destructive === true } } : config;
-      return (register as (...args: unknown[]) => unknown)(name, described, ...rest);
-    }) as typeof server.registerTool;
-  }
+  const register = server.registerTool.bind(server), tools = options.tools;
+  server.registerTool = ((name: string, config: Record<string, unknown>, handler: (...args: unknown[]) => Promise<CallToolResult>) => {
+    if (tools && !tools.has(name)) return undefined;
+    // What a client is told about it: a name for people and the four hints (mcp-tool-notes.ts).
+    const note = TOOL_NOTES[name];
+    const described = note ? { ...config, title: note.title, annotations: toolAnnotations(note) } : config;
+    // Input shapes are given as zod objects of this module's zod (the SDK's raw-shape form is deprecated).
+    const input = described.inputSchema;
+    const schema = input && !(input instanceof z.ZodType) ? { ...described, inputSchema: z.object(input as z.ZodRawShape) } : described;
+    const output = options.structured ? TOOL_OUTPUTS[name] : undefined;
+    if (!output) return (register as (...args: unknown[]) => unknown)(name, schema, handler);
+    // The same text as before, and the data it carries as the tool's typed result.
+    return (register as (...args: unknown[]) => unknown)(name, { ...schema, outputSchema: output.schema }, async (...args: unknown[]) => {
+      const result = await handler(...args);
+      if (result.isError) return result;
+      const text = result.content?.find((part) => part.type === 'text');
+      const structured = text?.type === 'text' ? structuredResult(name, text.text) : undefined;
+      // A shape the schema does not describe is tavya's bug (the SDK refuses a result without it): the caller still
+      // gets the whole text, flagged, and told the call itself went through, so that it is not repeated.
+      if (!structured) return { ...result, isError: true, content: [...(result.content ?? []),
+        { type: 'text' as const, text: `(The call succeeded; ${BRAND} could not give its result as ${name}'s declared output, so read the text above.)` }] };
+      return { ...result, structuredContent: structured };
+    });
+  }) as typeof server.registerTool;
   const ok = (text: string) => ({ content: [{ type: 'text' as const, text }] });
   const wrap = async (fn: () => Promise<any>) => {
     try {
@@ -544,15 +558,15 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
   server.registerTool(
     'fork_agent',
     {
-      description: 'Branch an attached agent into a new independent task, optionally with a different provider/model. Defaults to the source task branch and unpublished checkpoint, or its merge target after landing. Set base to another branch for normal project initialization. The source remains untouched. Use message_agent for later back-and-forth with the fork. reauthorize=true starts the fork with the grants the source task ended with (its authorization level/scope and approved vault credentials) instead of the project default; the grant is checked against your own authority like any new task.',
+      description: 'Branch an attached agent into a new independent task, optionally with a different provider/model. Defaults to the source task branch and unpublished checkpoint, or its merge target after landing. Set base to another branch for normal project initialization. The source remains untouched. Use message_agent for later back-and-forth with the fork. reauthorize=true starts the fork with the grants the source task ended with (its authorization level/scope and approved vault credentials) instead of the project default; the grant is checked against your own authority like any new task. Set at to a message\'s id (from get_conversation) to fork the agent as it was then instead of whole: at the end of the turn that said it or, for someone else\'s message, before it, sending that message again (message then replaces its text). draft=true saves the fork to edit and queue. The result\'s fork field says which reply it starts after, which messages it leaves out, and whether its files are from that point (files.exact) or later.',
       inputSchema: {
-        taskId: z.string(), role: z.string().default('do'), message: z.string(), title: z.string().optional(),
+        taskId: z.string(), role: z.string().default('do'), message: z.string().optional(), at: z.string().optional(), draft: z.boolean().optional(), title: z.string().optional(),
         base: z.string().optional(), target: z.string().optional(), authorizationProfile: z.string().optional(), reauthorize: z.boolean().optional(),
         provider: z.enum(['claude', 'codex', 'opencode', 'kimi', 'grok', 'mock']).optional(),
         model: z.string().optional(), effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).optional(),
       },
     },
-    async (a) => wrap(async () => (await ops.forkAgent(a)).id),
+    async (a) => wrap(async () => { const made = await ops.forkAgent(a); return a.at ? { id: made.id, fork: made.fork } : made.id; }),
   );
   server.registerTool(
     'message_agent',
@@ -810,7 +824,9 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     inputSchema: { connectionId: z.string(), search: z.string() },
   }, async a => wrap(async () => (await ops.platformRequest('GET', `/api/connections/${encodeURIComponent(a.connectionId)}/tools?search=${encodeURIComponent(a.search)}`))));
   server.registerTool('execute_connection_tool', {
-    description: 'Execute one app tool on the exact connected account, within the user’s task instructions. Search its schema first. Read/write actions take effect immediately; authorization to connect an account does not authorize unrelated actions. Do not blindly retry a failed write: check whether it succeeded first.',
+    description: 'Execute one app tool on the exact connected account, within the user’s task instructions. Search its schema first. Read/write actions take effect immediately; authorization to connect an account does not authorize unrelated actions. Do not blindly retry a failed write: check whether it succeeded first. '
+      + 'If the app asks the account’s owner to confirm, the call waits up to two minutes for their answer on a card in this task; a result starting "Not done yet" means they have not answered: do not repeat the call or answer it yourself — continue other work or pause; you are told when they answer, then make the same call again. '
+      + 'Likewise when the app refuses for a permission the account lacks: its owner is asked to sign in again for exactly that permission, and the call waits for it.',
     inputSchema: { connectionId: z.string(), tool: z.string(), arguments: z.record(z.string(), z.unknown()) },
   }, async a => wrap(async () => (await ops.platformRequest('POST', `/api/connections/${encodeURIComponent(a.connectionId)}/execute`, { tool: a.tool, arguments: a.arguments }))));
   server.registerTool(
@@ -1053,10 +1069,10 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
   server.registerTool(
     'signal_task',
     {
-      description: `Send a signal to a task (confirm, cancel, retry, or followUp with text). For a followUp, \`role\` optionally addresses one of the task's attached agents (${AGENT_ROLE_NAMES.join(', ')}); it defaults to the Do agent.`,
+      description: `Send a signal to a task (confirm, cancel, retry, or followUp with text; on a CI hold, confirm is Retry CI and repairCi sends the failure to its agent). For a followUp, \`role\` optionally addresses one of the task's attached agents (${AGENT_ROLE_NAMES.join(', ')}); it defaults to the Do agent.`,
       inputSchema: {
         taskId: z.string(),
-        signal: z.enum(['confirm', 'cancel', 'retry', 'followUp']),
+        signal: z.enum(['confirm', 'cancel', 'retry', 'followUp', 'repairCi']),
         otherAttempts: z.enum(['keep', 'cancel']).optional(),
         saveOtherAttemptsDefault: z.boolean().optional().describe('Save as project default; requires project:settings:write.'),
         text: z.string().optional(),
