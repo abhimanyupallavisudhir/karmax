@@ -5489,3 +5489,24 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 .approval-request.elicitation .elicit-message > :last-child { margin-bottom: 0; }
 .approval-request.elicitation .ask-form { margin-top: 4px; }
 .approval-request-actions .elicitation-policy { display: inline-flex; align-items: center; gap: 2px; }
+
+/* The store Avatār as Responder and Reviewer (wiki features/avatars § Task defaults) */
+.avatar-notice-duties { display: flex; flex-direction: column; gap: 6px; font-size: var(--fs-13); }
+.avatar-notice-duties label { display: inline-flex; align-items: center; gap: 6px; }
+.avatar-notice-duties input { width: auto; margin: 0; }
+.avatar-notice-where { font-size: var(--fs-12); color: var(--ink-3); }
+.avatar-notice-where a { color: inherit; text-decoration: underline; }
+.route-avatar a { font-size: var(--fs-13); font-weight: 600; color: var(--ink); text-decoration: none; white-space: nowrap; }
+.route-avatar a:hover { text-decoration: underline; }
+.route-avatar-layer { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; background: var(--surface); }
+.route-avatar-layer .route-avatar { flex: 1; min-width: 0; }
+.route-avatar-num { font-size: var(--fs-11); color: var(--ink-3); min-width: 14px; text-align: right; }
+.route-avatar-layer .cf-avatar-off { padding: 2px 8px; font-size: var(--fs-12); color: var(--ink-3); }
+.confirmer-field [data-route-avatar] { margin-left: 6px; }
+.field-reset[data-avatar-shadowed] { display: none !important; }
+.route-avatar[hidden], .route-avatar-layer[hidden], .confirmer-field .cf-layers[hidden], .confirmer-field .cf-add[hidden], .confirmer-field [data-route-avatar][hidden] { display: none; }
+/* A phone puts the Responder's people on their own line under Human | Agent | Avatār, as a review step does. */
+@media (max-width: 560px) {
+  .responder-field > .route-row { flex-wrap: wrap; }
+  .responder-field > .route-row > .cf-human { flex-basis: 100%; }
+}
