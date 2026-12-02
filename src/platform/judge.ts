@@ -94,11 +94,27 @@ export async function projectJudge(store: Store, projectId: string): Promise<Pro
  * organization scope) as it decides for another of its projects, when it
  * approves requests. */
 export async function organizationJudge(store: Store, projectId: string): Promise<TaskRecord | undefined> {
+  const judge = await organizationJudgeOf(store, projectId);
+  return judge?.active && judge.duties.approves ? judge.task : undefined;
+}
+
+/**
+ * The organization's judge whose authority reaches `projectId`, another
+ * project of its organization, whatever its duties are now: what backs an
+ * authorization it approved there (`authorizingAvatar`). Switching approving
+ * off stops it deciding new requests; it does not take back what it decided,
+ * as for a project's own judge and for a person (#1185).
+ */
+export async function organizationJudgeReaching(store: Store, projectId: string): Promise<TaskRecord | undefined> {
+  return (await organizationJudgeOf(store, projectId))?.task;
+}
+
+async function organizationJudgeOf(store: Store, projectId: string): Promise<ProjectJudge | undefined> {
   const organizationId = (await store.getProject(projectId))?.organizationId ?? 'org_personal';
   const ceo = await store.organizationCoordinatorProject(organizationId);
   if (!ceo || ceo.id === projectId) return undefined;
   const judge = await projectJudge(store, ceo.id);
-  return judge?.active && judge.duties.approves && judge.scope === 'organization' ? judge.task : undefined;
+  return judge?.scope === 'organization' ? judge : undefined;
 }
 
 /** The judges that approve this project's requests, live, nearest first: its

@@ -9,6 +9,7 @@ import { TokenAuthority } from '../src/platform/tokens.js';
 import { WorldRegistry } from '../src/world/registry.js';
 import { avatarForRole } from '../src/platform/avatars.js';
 import { taskAuthorityNow } from '../src/platform/task-authority.js';
+import { allows } from '../src/platform/capabilities.js';
 import { JUDGE_KEY, JUDGE_TEMPLATE_ID, JUDGE_TITLE } from '../src/domain/judge.js';
 import { VaultItems } from '../src/autonomy/vault-items.js';
 
@@ -225,6 +226,51 @@ describe('the Avatār from the Task store', () => {
     const project = await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID, { scope: 'project' });
     expect(project).toMatchObject({ projectId: f.project.id, title: JUDGE_TITLE });
     expect((await f.store.getTask(project.id))!.params._authorization).toMatchObject({ level: 'maintainer', scope: 'projects', projectIds: [f.project.id] });
+  });
+});
+
+describe('what the organization’s Avatār approves in another project', () => {
+  // #1185: the organization's judge (CEO project) approved a held task in
+  // another project, and the task ran with task:escalate only — its live
+  // check knew Avatārs of the task's own project alone.
+  it('the task holds it, every turn; switching approving off keeps it; deleting the Avatār takes it away', async () => {
+    const f = await fixture();
+    const { project: ceo } = await f.store.ensureOrganizationCoordinatorProject('org_personal');
+    await f.store.setProjectMembership(ceo.id, { kind: 'user', userId: 'owner' }, 'owner');
+    const judge = await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID, { scope: 'organization' });
+    const vault = new VaultItems(f.store, undefined, undefined, 'org_personal');
+    const item = await vault.save({ type: 'note', label: 'Stripe', domains: ['stripe.com'], policy: { use: 'ask', reveal: 'never' } });
+    // An agent of the owner's task, a developer, makes one that asks to start as a maintainer with the credential.
+    const parent = await f.api.createTask(f.owner, { projectId: f.project.id, prompt: 'Run the shop', draft: true,
+      authorization: { level: 'developer', scope: 'projects', projectIds: [f.project.id] } });
+    const developer = ((await f.store.getTask(parent.id))!.params._authorization as { capabilities: string[] }).capabilities;
+    const agent = (await f.tokens.mint({ taskId: parent.id, profileId: 'do', role: 'do', principal: 'user:owner', projectId: f.project.id,
+      organizationId: 'org_personal', ceiling: developer, grantorCaps: developer })).token;
+    const held = await f.api.createTask(agent, { projectId: f.project.id, prompt: 'Tune the settings', holdForAuthorization: true,
+      authorization: { level: 'maintainer', scope: 'projects', projectIds: [f.project.id] },
+      credentialGrants: [`use-credential:item:${item.id}`] });
+    expect(held.authorizationRequest?.audience).toEqual([`avatar:${judge.id}`]);
+    const asked = { id: held.authorizationRequest!.id };
+    // Its fork in the CEO project decides, as its turn's token does.
+    const decider = (await f.store.listTasks(ceo.id)).find((task) => task.params._avatarRole === 'decide')!;
+    expect(decider.params['agent:do']).toMatchObject(fork(judge.id));
+    const authority = await taskAuthorityNow(f.store, f.authorization, decider);
+    const token = (await f.tokens.mint({ taskId: decider.id, profileId: 'do', role: 'do', principal: `avatar:${judge.id}`,
+      organizationId: 'org_personal', ceiling: authority.capabilities, grantorCaps: authority.capabilities })).token;
+    expect(await f.api.resolveAuthorizationRequest(token, { organizationId: 'org_personal', requestId: asked.id, action: 'approve' }))
+      .toMatchObject({ status: 'granted', queued: true });
+    const approved = (await f.store.getTask(held.id))!;
+    expect(approved.params._authorization).toMatchObject({ principal: `avatar:${judge.id}`, calledFor: 'owner', level: 'maintainer' });
+    const holds = async () => (await taskAuthorityNow(f.store, f.authorization, (await f.store.getTask(held.id))!)).capabilities;
+    const covers = async (capability: string) => allows(await holds(), capability);
+    for (const capability of ['project:read', 'task:read', 'project:settings:write', `use-credential:item:${item.id}`])
+      expect(await covers(capability), capability).toBe(true);
+    // Approving no more: it decides nothing new, and what it approved stands (as a person's approval does).
+    await f.api.updateArmedParams(f.owner, judge.id, { judge: { approves: false, answers: true, reviews: true } }, { keepArmed: false });
+    expect(await covers('project:settings:write')).toBe(true);
+    // Gone: nothing backs it any more (fails closed).
+    await f.api.deleteTask(f.owner, judge.id);
+    expect(await holds()).toEqual([]);
   });
 });
 
