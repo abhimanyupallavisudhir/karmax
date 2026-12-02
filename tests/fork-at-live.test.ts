@@ -6,6 +6,12 @@
 // Spends a few cents.
 //
 //   KARMAX_RUN_LIVE=1 ANTHROPIC_API_KEY=… OPENAI_API_KEY=… npx vitest run tests/fork-at-live.test.ts
+//
+// With KARMAX_LIVE_FORK_WORLD=e2b (and E2B_API_KEY) each turn runs in an E2B
+// sandbox, as on tavya.io: the session is brought back to the host after each
+// turn and the cut one placed in the fork's sandbox. Claude Code there signs in
+// with a subscription token (KARMAX_LIVE_CLAUDE_TOKEN, `claude setup-token`):
+// the gateway rail's local proxy is out of the sandbox's reach.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -27,9 +33,13 @@ import { Store } from '../src/store/db.js';
 import { ensureIdentity, git, gitOrThrow } from '../src/world/git.js';
 import { WorldRegistry } from '../src/world/registry.js';
 import { WorktreeProvider } from '../src/world/worktree.js';
+import { E2BWorldProvider } from '../src/world/e2b.js';
+import { readHostAcpSession } from '../src/agent/remote-acp.js';
 import { liveEnabled } from './helpers/live-gate.js';
 
-const { ANTHROPIC_API_KEY, OPENAI_API_KEY } = process.env;
+const { ANTHROPIC_API_KEY, OPENAI_API_KEY, KARMAX_LIVE_CLAUDE_TOKEN } = process.env;
+const CLOUD = process.env.KARMAX_LIVE_FORK_WORLD === 'e2b';
+if (CLOUD && !process.env.E2B_API_KEY) throw new Error('KARMAX_LIVE_FORK_WORLD=e2b needs E2B_API_KEY');
 const MODELS: Record<string, string> = {
   claude: process.env.KARMAX_LIVE_CLAUDE_MODEL ?? 'claude-haiku-4-5',
   codex: process.env.KARMAX_LIVE_CODEX_MODEL ?? 'gpt-5-mini',
@@ -79,7 +89,9 @@ describe.skipIf(!liveEnabled())('fork at a message, live', () => {
   /** The harness's own CLI on an API key: Claude Code and Codex through the gateway rail. */
   function adapter(provider: Provider): AgentAdapter {
     const real: AgentAdapter = provider === 'claude' ? new ClaudeAdapter() : provider === 'codex' ? new CodexAdapter() : new AcpAdapter('opencode');
-    const auth = (): TurnInput['resolvedAuth'] => provider === 'claude'
+    const auth = (): TurnInput['resolvedAuth'] => provider === 'claude' && CLOUD
+      ? { configHome: path.join(os.homedir(), '.claude'), oauthToken: KARMAX_LIVE_CLAUDE_TOKEN! }
+      : provider === 'claude'
       ? { configHome: path.join(os.homedir(), '.claude'), gateway: { model: MODELS.claude!, apiKey: ANTHROPIC_API_KEY!,
         baseUrl: `http://127.0.0.1:${(anthropic.address() as AddressInfo).port}` } }
       : provider === 'codex'
@@ -89,13 +101,13 @@ describe.skipIf(!liveEnabled())('fork at a message, live', () => {
   }
 
   async function sessionText(provider: Provider, session: string): Promise<string> {
-    if (provider === 'opencode') return (await exportLocalOpenCodeSession(undefined, session))!.toString();
+    if (provider === 'opencode') return (CLOUD ? readHostAcpSession('opencode', session) : await exportLocalOpenCodeSession(undefined, session))!.toString();
     const file = findProviderSession({ provider, session, srcHome: path.join(os.homedir(), `.${provider}`) });
     return fs.readFileSync(file!, 'utf8');
   }
 
   it.each(['claude', 'codex', 'opencode'] as const)('%s remembers what came before the cut, natively, and nothing after it', async (provider) => {
-    const key = provider === 'claude' ? ANTHROPIC_API_KEY : OPENAI_API_KEY;
+    const key = provider === 'claude' ? (CLOUD ? KARMAX_LIVE_CLAUDE_TOKEN : ANTHROPIC_API_KEY) : OPENAI_API_KEY;
     if (!key) throw new Error(`${provider} needs its API key to run live`);
     const fileWord = word(), codeWord = word();
     const repo = fs.mkdtempSync(path.join(dir, 'repo-'));
@@ -108,6 +120,7 @@ describe.skipIf(!liveEnabled())('fork at a message, live', () => {
     const project = await store.createProject('Live');
     const worlds = new WorldRegistry();
     worlds.register(new WorktreeProvider(fs.mkdtempSync(path.join(dir, 'worlds-'))));
+    if (CLOUD) worlds.register(new E2BWorldProvider());
     const core = makeCoreActivities({ store, worlds, adapters: new Map([[provider, adapter(provider)]]) as any,
       profiles: new ProfileResolver(store, provider) } as any);
     const opened: Array<{ destroy(): Promise<void> }> = [];
@@ -115,7 +128,8 @@ describe.skipIf(!liveEnabled())('fork at a message, live', () => {
       const spec = { provider, model: MODELS[provider], effort: 'low', mcpConnections: [], ...(resumeFrom ? { resumeFrom } : {}) };
       const task = await store.createTask({ projectId: project.id, title, workflow: 'software-dev', workflowVersion: '1.27.0',
         params: { prompt: title, 'agent:do': spec } as any });
-      const world = await worlds.create('worktree', { taskId: task.id, repo, base: 'main', target: 'main' });
+      const world = CLOUD ? await worlds.create('e2b', { taskId: task.id, base: 'main' })
+        : await worlds.create('worktree', { taskId: task.id, repo, base: 'main', target: 'main' });
       opened.push(world);
       const messages: Message[] = [];
       let session: string | undefined, seen = 0, turns = 0;
@@ -136,7 +150,7 @@ describe.skipIf(!liveEnabled())('fork at a message, live', () => {
     };
     try {
       const source = await start('Source');
-      fs.writeFileSync(path.join(source.world.handle.root, 'note.txt'), `${fileWord}\n`);
+      await source.world.writeFile('note.txt', `${fileWord}\n`);
       const first = await source.say('m0', 'Read the file note.txt in the working directory with a tool. Do not repeat what it says. Then reply exactly: ready');
       expect(first).not.toContain(fileWord);
       const reply = source.messages[1]!;
@@ -154,7 +168,7 @@ describe.skipIf(!liveEnabled())('fork at a message, live', () => {
         const answer = await fork.say('m0', ASK);
         console.log(`[fork-at-live] ${provider}, ${title}: ${answer} (file word ${fileWord})`);
         // What the model was really given, whatever it makes of it.
-        if (provider === 'claude') {
+        if (provider === 'claude' && !CLOUD) {
           const request = asked.slice(before).filter((body) => body.includes('what is the code word you were told'));
           expect(request.length).toBeGreaterThan(0);
           const results = request.flatMap((body) => (JSON.parse(body).messages as any[]).flatMap((message) =>
