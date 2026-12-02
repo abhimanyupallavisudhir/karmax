@@ -541,6 +541,31 @@ async function renewOpenCodeLogin(configHome: string, ctx: PlatformToolContext):
   }
 }
 
+const HISTORY_MARK = 'tavya/history';
+
+/**
+ * Marks every session update read before this turn's prompt was sent as
+ * history, in the order the agent wrote it. The SDK resolves a request before
+ * it runs the handlers of notifications queued ahead of its reply, so a flag
+ * read in the handler misses part of a fork's replay (`_meta` survives the
+ * SDK's validation).
+ */
+export function markHistory<S extends { readable: ReadableStream<unknown> }>(stream: S, prompted: () => boolean): S {
+  const mark = (message: any) => {
+    if (message?.method === 'session/update' && message.params && typeof message.params === 'object')
+      message.params._meta = { ...message.params._meta, [HISTORY_MARK]: true };
+  };
+  return {
+    ...stream,
+    readable: stream.readable.pipeThrough(new TransformStream({
+      transform(message, controller) {
+        if (!prompted()) for (const one of Array.isArray(message) ? message : [message]) mark(one);
+        controller.enqueue(message);
+      },
+    })),
+  };
+}
+
 /**
  * Generic ACP adapter. OpenCode is currently admitted; dormant Kimi Code and
  * Grok Build branches remain replay/backward-compatible while registry
@@ -716,6 +741,7 @@ export class AcpAdapter implements AgentAdapter {
     };
     const finalText = () => { endThought(); endMessage(); return messages.join('\n\n'); };
     let delivered = input.messages.length;
+    let prompting = false; // this turn's prompt was sent
     let replayAll = false; // the stored session could not be continued (see `continued`)
     let steered = false; // a mid-turn follow-up cancelled this prompt to hand it to the next turn
     let clientContext: any;
@@ -814,7 +840,11 @@ export class AcpAdapter implements AgentAdapter {
         return {};
       })
       .onNotification(methods.client.session.update, async ({ params }) => {
-        if (sessionId && params.sessionId !== sessionId) return;
+        // What came before the prompt is history: OpenCode replays a forked
+        // (or loaded) conversation, steps and all, before it names the session.
+        // It is marked as it is read (`markHistory`): the SDK may run this
+        // handler after the reply that ended the replay, once `prompting` is set.
+        if (params._meta?.[HISTORY_MARK] || (sessionId && params.sessionId !== sessionId)) return;
         (await (await currentTiming())?.markOnce('provider.first-event'));
         const update = params.update;
         if (update.sessionUpdate === 'agent_thought_chunk') {
@@ -850,10 +880,10 @@ export class AcpAdapter implements AgentAdapter {
 
     try {
       if (!io.stdin || !io.stdout) throw new Error(`${this.provider} ACP process has no stdio`);
-      const stream = ndJsonStream(
+      const stream = markHistory(ndJsonStream(
         Writable.toWeb(io.stdin) as WritableStream<Uint8Array>,
         Readable.toWeb(io.stdout) as ReadableStream<Uint8Array>,
-      );
+      ), () => prompting);
       const response = await app.connectWith(stream, async (agent) => {
         clientContext = agent;
         const init = await agent.request(methods.agent.initialize, {
@@ -987,6 +1017,7 @@ export class AcpAdapter implements AgentAdapter {
           : undefined;
         let result;
         const roundEnd = (await (await currentTiming())?.start('provider.acp-roundtrip.opaque'));
+        prompting = true;
         try {
           result = await agent.request(methods.agent.session.prompt, {
             sessionId,
