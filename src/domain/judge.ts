@@ -19,6 +19,10 @@ export interface JudgeDuties { approves: boolean; answers: boolean; reviews: boo
 
 export const JUDGE_TEMPLATE_ID = 'avatar';
 
+/** Its name in the store and its title once installed, in a project and in the
+ * organization alike: where it decides is said beside it (the store row's subtitle). */
+export const JUDGE_TITLE = 'Approve agent requests on your behalf (risky)';
+
 export const JUDGE_DUTIES = ['approves', 'answers', 'reviews'] as const;
 
 export const ALL_DUTIES: JudgeDuties = { approves: true, answers: true, reviews: true };
@@ -34,6 +38,7 @@ export const JUDGE_KEY = (projectId: string) => `judge:project:${projectId}`;
 
 /** How far it decides: its project, or (the CEO project's) the whole organization. */
 export type JudgeScope = 'project' | 'organization';
+export const JUDGE_SCOPES: readonly JudgeScope[] = ['organization', 'project'];
 
 /** `params.judge` as stored, or undefined when the task is no judge. `true`
  * is every duty; a duty left out is off. Throws on anything else. */

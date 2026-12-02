@@ -7453,11 +7453,11 @@ export class Store {
       await this.kvDeletePrefix(sharePrefix);
       for (const key of [`task-agents:${taskId}`, `confirm-transcript:${taskId}`, `spent:${taskId}`, `credpolicy:task:${taskId}`,
         `permission:grant:${taskId}`, `pending-review:${taskId}`, `review-artifacts:${taskId}`, `resource-review:${taskId}`,
-        `retention:settled:${taskId}`, `retention:view:${taskId}`, `view-order:${taskId}`, `vault:session-holds:${taskId}`, `accepted-action:${taskId}`]) (await exact.run(key));
+        `fork-checkpoint:${taskId}`, `retention:settled:${taskId}`, `retention:view:${taskId}`, `view-order:${taskId}`, `vault:session-holds:${taskId}`, `accepted-action:${taskId}`]) (await exact.run(key));
       // Turn ids are `<task>#n` (older runs) or `<task>:<run>#n`; both carry the
       // turn's session checkpoint and journal.
       for (const value of [`session:${taskId}:`, `sessionmeta:${taskId}:`, `turnsession:${taskId}#`, `turnsession:${taskId}:`, `turnresult:${taskId}:`, `task-create:${taskId}:`,
-        `view-conversation:${taskId}:`, `view-publication-fence:${taskId}:`, `resource-checkpoint:${taskId}:`, `resource-stamp:${taskId}:`, `resource-changes:${taskId}:`,
+        `turnend:${taskId}:`, `view-conversation:${taskId}:`, `view-publication-fence:${taskId}:`, `resource-checkpoint:${taskId}:`, `resource-stamp:${taskId}:`, `resource-changes:${taskId}:`,
         `secretref:${taskId}:`]) await this.kvDeletePrefix(value);
     }
   
@@ -9176,6 +9176,13 @@ export class Store {
     if (await this.kvGet(`checkpoint-gc:${id}`)) return undefined;
     const r = (await this.db.prepare('SELECT manifest FROM world_checkpoints WHERE id=?').get(id)) as any;
     return r ? JSON.parse(r.manifest) : undefined;
+  }
+
+  /** The checkpoints kept of a world, oldest first. */
+  async worldCheckpoints(worldId: string): Promise<WorldCheckpoint[]> {
+    return ((await this.db.prepare(`SELECT manifest FROM world_checkpoints WHERE worldId=?
+      AND NOT EXISTS (SELECT 1 FROM kv WHERE k = 'checkpoint-gc:' || world_checkpoints.id)
+      ORDER BY createdAt, id`).all(worldId)) as Array<{ manifest: string }>).map((row) => JSON.parse(row.manifest) as WorldCheckpoint);
   }
 
   async latestWorldCheckpoint(worldId: string): Promise<WorldCheckpoint | undefined> {
