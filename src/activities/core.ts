@@ -92,7 +92,7 @@ import { authorizingAvatar, avatarAllows, avatarAuthorizationCapabilities, avata
 import { DELEGATED_PROFILE, delegatedFromParent } from '../platform/delegation.js';
 import { baseTaskAuthority, delegationReaching, personGrantNow, taskAuthorityNow, tokenScopeOf } from '../platform/task-authority.js';
 import { restoreLapsedDelegations } from '../platform/delegation-restore.js';
-import { followActiveGithubAccount } from '../platform/coordinator-github-account.js';
+import { followActiveGithubAccount, recordGithubAccountKept } from '../platform/coordinator-github-account.js';
 import { GitProfiles, userGitScope } from '../autonomy/git-profiles.js';
 import { recordedBase, worldRepos, worldRepoSource, worldRepoTarget } from '../world/types.js';
 import { pullRequestHandle, pullRequestView, isPullRequestView, proposalCheckouts } from '../world/pr-view.js';
@@ -2574,10 +2574,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         if (!(await projectWikiRemoteReady(wikiRoot, wikiRepository)))
           throw new Error(`the project wiki has no repository a cloud world can clone it from: ${ensured.reason ?? 'its repository is not private'}`);
       }
-      const requestedSources = [
-        ...developmentSources,
-        ...(developmentSources.length > 0 && wikiRoot && (!remote || wikiRepository) ? [wikiRoot] : []),
-      ];
+      // The wiki is checked out beside source work only (see above).
+      const wikiCheckedOut = developmentSources.length > 0 && !!wikiRoot && (!remote || !!wikiRepository);
+      const requestedSources = [...developmentSources, ...(wikiCheckedOut ? [wikiRoot!] : [])];
       const executionConfig = project ? (await store.effectiveTaskConfig(project, args.taskId)) : undefined;
       // The resource versions setup restores: a sub-task starts from its
       // parent's copy of each writable resource, saved when it was created
@@ -2863,8 +2862,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             if (profile) world.handle.meta = { ...world.handle.meta,
               gitProfile: profile.name, gitProfileScope: gitBinding.scope };
             if (projectId) world.handle.meta = { ...world.handle.meta, projectId,
+              // What it checked out: a zero-repo world has no wiki checkout either,
+              // and a co-ordinator holding none follows its person's account (#1112).
               repositoryIds: [...linkedRepositories.map((candidate) => candidate.repository.id),
-                ...(wikiRepository ? [wikiRepository.id] : [])] };
+                ...(wikiCheckedOut && wikiRepository ? [wikiRepository.id] : [])] };
             if (acquired) world.handle.meta = { ...world.handle.meta, worldLeaseId: acquired.leaseId };
             // The machine this world was made as: the lifecycle sweep resizes it
             // when the task's Computer later asks for another (src/world/runners.ts).
@@ -3344,8 +3345,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       if (deps.tokens && deps.githubApp) {
         const stored = (await store.getTask(args.taskId));
         if (stored) (await followActiveGithubAccount({ store, tokens: deps.tokens, activeAccount: activeGithubAccountId },
-          stored, world.handle.meta as { repositoryIds?: unknown } | undefined).catch((error) => {
-          console.warn(`[karmax] ${args.taskId} could not follow its person's GitHub account:`, error instanceof Error ? error.message : error);
+          stored, world.handle.meta as { repositoryIds?: unknown } | undefined).catch(async (error) => {
+          const detail = error instanceof Error ? error.message : String(error);
+          console.warn(`[karmax] ${args.taskId} could not follow its person's GitHub account:`, detail);
+          await recordGithubAccountKept(store, stored, { reason: 'error', detail }).catch(() => undefined);
         }));
       }
       const { participant, preparationTask, orgVaultItems, grant, ceiling, effective, mintScope } = await turnAuthority({

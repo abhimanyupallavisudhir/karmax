@@ -359,6 +359,14 @@ export class TokenAuthority {
     return { delegation, ...(from ? { from } : {}) };
   }
 
+  /** The person a delegation acts for and the GitHub account it carries, while
+   * it holds; undefined once withdrawn or invalid. */
+  async delegationIdentity(id: string): Promise<{ humanUserId: string; githubAccountId?: string } | undefined> {
+    const delegation = await this.delegation(id);
+    return delegation ? { humanUserId: delegation.humanUserId,
+      ...(delegation.externalIdentities?.githubAccountId ? { githubAccountId: delegation.externalIdentities.githubAccountId } : {}) } : undefined;
+  }
+
   /** Whether a token for this scope may carry the human delegation `id`. */
   async delegationCovers(id: string, scope: { projectId?: string; projectIds?: string[]; organizationId?: string }): Promise<boolean> {
     const delegation = await this.delegation(id);
