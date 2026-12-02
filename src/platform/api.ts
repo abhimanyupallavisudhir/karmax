@@ -4519,9 +4519,11 @@ export class KarmaxApi {
         // The person whose connection it is; a project's or a Tools connection's: who keeps it (wiki features/mcp-elicitation).
         const r = raw.request;
         const deciders = r.deciders;
-        const may = 'userId' in deciders ? !!userId && deciders.userId === userId
-          : await check(deciders.capability, deciders.projectId ? { projectId: deciders.projectId } : { organizationId });
-        const waitingOn = may ? undefined : 'userId' in deciders ? (await this.deps.store.userDisplayName(deciders.userId)) ?? undefined
+        // A "You" item is a person's ask: no agent decides it here, whatever it holds (an Avatār a card is
+        // routed to answers the card itself: wiki features/mcp-elicitation § Who answers).
+        const may = !!userId && ('userId' in deciders ? deciders.userId === userId
+          : await check(deciders.capability, deciders.projectId ? { projectId: deciders.projectId } : { organizationId }));
+        const waitingOn = may ? undefined : 'userId' in deciders ? (await this.deps.store.userDisplayName(deciders.userId)) ?? 'the account’s owner'
           : await this.holdersText(organizationId, [{ capabilities: [deciders.capability], ...(deciders.projectId ? { projectId: deciders.projectId } : {}) }]);
         return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}),
           ...(may ? { dismissRoute: { method: 'POST', path: `/api/tasks/${encodeURIComponent(r.taskId)}/elicitations/${encodeURIComponent(r.id)}/dismiss` } } : {}) };
