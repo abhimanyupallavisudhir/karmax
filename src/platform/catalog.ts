@@ -256,7 +256,7 @@ export const PLATFORM_API_CATALOG = {
     'POST /api/tasks/:taskId/review-action', 'GET /api/tasks/:taskId/review-action/:procId',
     'POST /api/tasks/:taskId/review-action/:procId/stop', 'GET /api/tasks/:taskId/artifact?path=',
     'POST /api/tasks/:taskId/desktop', 'WS /ws/review-action?procId=', 'WS /ws/terminal?taskId=[&cwd=<path from the world root>]',
-    'GET /api/tasks/:taskId/resources?summary=metadata (fast list without scanning the world; includes excluded, automaticReview, selectionFrozen)',
+    'GET /api/tasks/:taskId/resources?summary=metadata (what Review decides on: proposed outputs, and writable resources whose file contents this task changed, each with summary {added, modified, deleted, bytes, changedPaths}; unchanged ones are not listed. As last saved, never opening the world: pendingInspection marks one not compared yet, error one that could not be saved; without ?summary the world is inspected now. Includes excluded, automaticReview, selectionFrozen)',
     'PUT /api/tasks/:taskId/resources/:resourceId/selection {excluded:boolean} (task:review:execute; reversible until confirmation; included resources are adopted/updated automatically after all review layers approve)', 'POST /api/tasks/:taskId/resources/:resourceId/promote',
     'POST /api/tasks/:taskId/resources/:resourceId/discard',
     'GET /api/tasks/:taskId/resources/inventory',

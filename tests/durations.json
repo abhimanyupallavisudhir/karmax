@@ -664,6 +664,8 @@
   "tests/resource-remote-world.test.ts": 98.6,
   "tests/resource-repository-edge.test.ts": 28.6,
   "tests/resource-repository.test.ts": 29.3,
+  "tests/resource-review-changes.test.ts": 157.7,
+  "tests/resource-review-workflow.test.ts": 103.8,
   "tests/resource-secret-refresh.test.ts": 3.6,
   "tests/resource-stamp.test.ts": 23.1,
   "tests/resource-transfer.test.ts": 2,

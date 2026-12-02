@@ -284,7 +284,8 @@ describe('software-dev pipeline: landing, review and the merge queue (real Tempo
       const rows: any = await fetch(`${gateway.url}/api/tasks/${task.id}/resources?summary=metadata`, { headers }).then((r) => r.json());
       expect(rows).toEqual(expect.arrayContaining([
         expect.objectContaining({ automaticReview: true, excluded: false, candidate: expect.any(Object) }),
-        expect.objectContaining({ pendingInspection: true, resource: expect.objectContaining({ id: volume.id }) }),
+        expect.objectContaining({ resource: expect.objectContaining({ id: volume.id }),
+          summary: expect.objectContaining({ added: 0, modified: 1, deleted: 0, changedPaths: ['weights.bin'] }) }),
       ]));
       expect(rows.some((r: any) => r.error)).toBe(false);
     } finally { h.resources.summarize = summarize; }

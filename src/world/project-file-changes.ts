@@ -96,6 +96,8 @@ export interface ProjectFileChangesDeps {
   gitCredential: (projectId: string, sshUrl: string) => Promise<GitBrokerCredential>;
   /** A task's world to write into, woken when parked; released after. */
   openWorld?: (taskId: string, handle: WorldHandle) => Promise<{ world: World; release(): Promise<void> }>;
+  /** Before a task's own files (root-relative) are edited: what its Review measured of them no longer holds. */
+  noteWorldEdit?: (taskId: string, paths: string[]) => Promise<void>;
   /** After a push to `sshUrl` (the canonical wiki follows its repository). */
   afterPush?: (projectId: string, place: { sshUrl: string; role: 'development' | 'project-wiki'; branch: string }) => Promise<void>;
   /** Data and secrets; without it they are read-only here. */
@@ -345,6 +347,7 @@ export class ProjectFileChanges {
         else await world.writeFile(upload.rel, content.toString('utf8'));
       }
       const root = places.handle.root;
+      await this.deps.noteWorldEdit?.(places.taskId, ops.flatMap((op) => [op.path, op.from, op.to]).filter((edited) => typeof edited === 'string'));
       const run = await world.exec('node', ['-e', WORLD_CHANGES, JSON.stringify([root, staging, ops])], { cwd: root });
       let answer: { ok?: true; error?: string; conflict?: true; missing?: true } = {};
       try { answer = JSON.parse(run.stdout); } catch { /* reported below */ }
