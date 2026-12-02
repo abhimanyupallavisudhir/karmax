@@ -75,10 +75,12 @@ test('the project’s Avatār shows one set of switches: what it does, not "Fork
 
 test('the form saves an Avatar only once its risk is acknowledged, and offers saving one without running', () => {
   assert.match(app, /const avatar = avatarCommitted \? readAvatarSection\(\$\('#tf-body'\)\) : undefined;/);
-  assert.match(app, /<button class="btn" id="tf-save-avatar" \$\{values\.avatar \? '' : 'hidden'\}>Save as Avatār without running<\/button>/);
+  assert.match(app, /<button class="btn" id="tf-save-avatar" hidden title="[^"]+">Save as Avatār<span class="kbd">/);
   assert.match(app, /\$\('#tf-save-avatar'\)\?\.addEventListener\('click', \(\) => submitCommitted\(true\)\);/);
   // The primary button runs the task — except on the store Avatār's form, which only ever saves it.
   assert.match(app, /\$\('#tf-queue'\)\.addEventListener\('click', \(\) => submitCommitted\(judgeForm\)\);/);
+  // Ticked, Save as Avatār is the primary button and ⌘/Ctrl+Enter.
+  assert.match(app, /if \(action === 'submit'\) submitCommitted\(judgeForm \|\| avatarSaves\(\)\);/);
   assert.match(fn('confirmAvatar'), /Avatārs automatically grant their authorizations to their future forks\./);
   assert.match(fn('confirmAvatar'), /Don’t show this again/);
 });
