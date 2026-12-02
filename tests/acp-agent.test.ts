@@ -110,8 +110,13 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   else if (msg.method === 'authenticate') send({ jsonrpc: '2.0', id: msg.id, result: {} });
   else if (msg.method === 'session/resume' || msg.method === 'session/load')
     send({ jsonrpc: '2.0', id: msg.id, result: {} });
-  else if (msg.method === 'session/fork')
+  else if (msg.method === 'session/fork') {
+    // OpenCode 1.18.35 replays the copied conversation before it answers.
+    const replay = (update) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'session-forked', update } });
+    replay({ sessionUpdate: 'tool_call', toolCallId: 'old-tool', title: 'An old step', kind: 'read', status: 'completed' });
+    replay({ sessionUpdate: 'agent_message_chunk', messageId: 'old-message', content: { type: 'text', text: 'Said before the fork.' } });
     send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'session-forked' } });
+  }
   else if (msg.method === 'session/set_config_option')
     send({ jsonrpc: '2.0', id: msg.id, result: { configOptions: [] } });
   else if (msg.method === 'session/cancel') {
@@ -377,6 +382,13 @@ describe('generic ACP agent adapter', () => {
     const forked = await run({ session: 'session-old', fork: true });
     expect(forked.records.some((r) => r.method === 'session/fork' && r.params.sessionId === 'session-old')).toBe(true);
     expect(forked.turn.session).toBe('session-forked');
+  });
+
+  it("takes nothing a fork replays from its source for this turn's work", async () => {
+    const { turn, activities } = await run({ session: 'session-old', fork: true });
+    expect(turn.output).not.toContain('Said before the fork.');
+    expect(JSON.stringify(activities)).not.toMatch(/old-tool|old-message/);
+    expect(turn.output).toBe((await run({ session: 'session-old' })).turn.output);
   });
 
   it('binds an unprefixed custom model to the provider selected by Credentials', async () => {

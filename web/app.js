@@ -2418,7 +2418,7 @@ function agentBlockHtml(prefix, spec, opts) {
     ${opts.fork === false ? '' : `<label class="af-resume-toggle"><input type="checkbox" class="af-resume-enabled" ${resumeEnabled ? 'checked' : ''}> Fork a previous agent</label>
     <div class="af-resume-panel" ${resumeEnabled ? '' : 'hidden'}>
       <button type="button" class="btn sm af-resume-pick">⌕ Search tasks to fork from…</button>
-      <div class="af-resume-chosen" data-resume="${esc(JSON.stringify(spec?.resumeFrom?.taskId ? { taskId: spec.resumeFrom.taskId, role: spec.resumeFrom.role } : null))}">${spec?.resumeFrom?.taskId ? resumeChosenInner(spec.resumeFrom) : ''}</div>
+      <div class="af-resume-chosen" data-resume="${esc(JSON.stringify(spec?.resumeFrom?.taskId ? { taskId: spec.resumeFrom.taskId, role: spec.resumeFrom.role, at: spec.resumeFrom.at } : null))}">${spec?.resumeFrom?.taskId ? resumeChosenInner(spec.resumeFrom) : ''}</div>
       <input class="af-resume-session" placeholder="${hostLocal() ? '...or paste a share link or provider conversation ID' : '...or paste a share link'}" title="ChatGPT, Claude, Gemini, Grok, Perplexity, DeepSeek, Le Chat, Poe, Kimi, Qwen or ${siteNameMarkup()}" value="${esc(spec?.resumeFrom?.sessionId || spec?.resumeFrom?.upload?.share || '')}" />
       ${resumeCheckHtml(spec?.resumeFrom?.upload?.share ? { ok: spec.resumeFrom.upload } : undefined)}
       <div class="af-resume-import-row">
@@ -2873,6 +2873,40 @@ function readResume(box) {
   if (upload && !upload.share) return { upload };
   try { return JSON.parse(box.querySelector('.af-resume-chosen')?.dataset.resume || 'null') || undefined; } catch {}
   return undefined;
+}
+
+// Where a fork at a message starts, as its draft says: the reply it follows,
+// what it leaves out to start there, files that are not from that point, and
+// an agent that cannot take the session as it is.
+function forkPointHtml(fork, provider) {
+  const point = fork?.point;
+  if (!point) return '';
+  const files = fork.files;
+  const notes = [
+    ...(point.skipped ? [`Starts at the end of a turn: ${point.skipped} earlier message${point.skipped === 1 ? '' : 's'} left out`] : []),
+    ...(files && !files.exact ? [`Files are from ${files.at ? new Date(files.at).toLocaleString() : 'when this starts'}, after this message`] : []),
+    ...(point.provider && provider && point.provider !== provider
+      ? ['A different agent starts from a converted copy of the conversation, not the session itself'] : []),
+  ];
+  const after = point.after ? `<span class="fork-point-after" title="${esc(point.after.text)}">after “${esc(point.after.text)}”${
+    Number(point.after.ts) > 100000000000 ? ` · ${esc(conversationTime(point.after.ts))}` : ''}</span>` : '';
+  return `${after}${notes.map((note) => `<span class="fork-point-note">${esc(note)}</span>`).join('')}`;
+}
+
+// Kept in the opened form, where the chosen source and the agent can change.
+function wireForkPoint(root, fork) {
+  const box = root?.querySelector('.agent-field[data-agent="do"], .agent-field[data-agent="unified"]');
+  if (!fork?.point || !box) return;
+  const line = document.createElement('div');
+  line.className = 'fork-point-info';
+  const paint = () => {
+    const same = readResume(box)?.at === fork.point.at;
+    const base = root.querySelector('[data-field="base"]')?.value;
+    line.innerHTML = same ? forkPointHtml(base && base !== fork.base ? { ...fork, files: undefined } : fork, readAgentSpec(box).provider) : '';
+  };
+  box.querySelector('.af-resume-chosen')?.after(line);
+  root.addEventListener('change', paint);
+  paint();
 }
 
 function readAgentSpec(box) {
@@ -4795,6 +4829,39 @@ function renderMessageBody(text, math = mathjaxEnabled()) {
 function messageCopyButton(text) {
   if (!text) return '';
   return `<button class="msg-copy" data-copy-msg="${esc(text)}" title="Copy message" aria-label="Copy message">${ICON.copy}</button>`;
+}
+
+// Fork the agent as it was at this message. In a shared conversation that is
+// the agent who said it, or whom it was said to; in an inherited part, the
+// source task's. A message no agent was given yet (it has no place in a
+// conversation) has none, nor do steps on the way: a session is cut between turns.
+function messageForkButton(entry, v) {
+  const message = entry.type === 'message' ? entry.message : undefined;
+  const id = message?.id ?? entry.messageId;
+  if (!id || !entry.conversationRole || message?.role === 'system') return '';
+  let role = entry.conversationRole;
+  if (sharedConversation(v)) {
+    if (!message) role = entry.speaker || role;
+    else if (message.role === 'agent') role = message.author || 'do';
+    else if (!entry.inherited) role = (message.to || []).find((to) => to.startsWith('agent:'))?.slice(6) || role;
+  }
+  const tip = message?.role === 'user' ? 'Fork from here: edit this message and send it again in a new task' : 'Fork from here: continue from this point in a new task';
+  return `<button type="button" class="msg-fork" data-fork-at="${esc(id)}" data-fork-task="${esc(v.taskId)}" data-fork-role="${esc(role)}" title="${esc(tip)}" aria-label="Fork from here">${ICON.fork}</button>`;
+}
+
+async function forkFromMessage(button) {
+  if (button.disabled) return;
+  button.disabled = true;
+  const { forkAt: at, forkTask, forkRole: role } = button.dataset;
+  const epoch = S.taskOpenEpoch;
+  try {
+    const draft = await api(`/api/tasks/${encodeURIComponent(forkTask)}/fork-agent`, {
+      method: 'POST', body: JSON.stringify({ at, role, draft: true }) });
+    // Someone who went elsewhere meanwhile finds it among the drafts.
+    if (S.taskOpenEpoch === epoch) await openTaskForm(draft.workflow, draft);
+    else toast('Fork saved as a draft');
+  } catch (error) { toast(error.message, true); }
+  finally { button.disabled = false; }
 }
 
 function wireMessageCopies(root = document) {
@@ -11406,6 +11473,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   }
   paintFormChips();
   if ((values['agent:do'] || values['agent:unified'])?.resumeFrom?.taskId) showForkWorldHelp($('#tf-body'));
+  wireForkPoint($('#tf-body'), values._forkWorld);
   // Focus the consuming field (prompt/command) with the caret at the end, so
   // writing starts at once. `cf`
   // (the consuming field) is resolved once at the top of this function.
@@ -15570,6 +15638,8 @@ function wireEarlierMessages(thread) {
     const opening = event.target.closest('.fold-head')?.parentElement;
     const unread = opening && !opening.open && opening.querySelectorAll('.fold-body > *').length === 1
       ? opening.querySelector('.fold-body > * [data-earlier-steps]') : null;
+    const forkAt = event.target.closest('.msg-fork');
+    if (forkAt) return void forkFromMessage(forkAt);
     const button = event.target.closest('[data-earlier-steps]') || unread;
     if (button) loadEarlierSteps(button.dataset.earlierSteps);
   });
@@ -15801,7 +15871,10 @@ function conversationEntries(t, events = S.taskEvents, steps = S.taskSteps) {
   let carriedTs = 0;
   // The provider item a transcript reply stands for is the turn's final answer
   // (what the agent said when its turn ended), not narration on the way.
-  const answer = (entry) => { if (entry) entry.answer = true; return false; };
+  const answer = (entry, message) => {
+    if (entry) { entry.answer = true; if (message) entry.messageId ??= message.id; }
+    return false;
+  };
   const inTranscript = new Set(); // provider items shown as their transcript copy
   const messages = (t.messages || [])
     .filter((message) => {
@@ -15817,20 +15890,20 @@ function conversationEntries(t, events = S.taskEvents, steps = S.taskSteps) {
             for (const part of [...parts, ref]) inTranscript.add(part);
             return true;
           }
-          for (const part of parts) answer(activities.get(part));
-          return answer(activities.get(ref));
+          for (const part of parts) answer(activities.get(part), part === parts[0] ? message : undefined);
+          return answer(activities.get(ref), parts.length ? undefined : message);
         }
         // A provider may replace the final item id while completing a streamed
         // message. Keep the identity check primary, then fall back only inside
         // that same turn/attempt so a genuinely repeated reply in another turn
         // remains visible.
         const group = `${source.turnId}/${source.attempt}/${conversationTextKey(message.text)}`;
-        return !providerGroupTexts.has(group) || answer(lastProviderMessage.get(group));
+        return !providerGroupTexts.has(group) || answer(lastProviderMessage.get(group), message);
       }
       // Replay/back-compat for messages recorded before sourceActivity existed.
       if (!providerTexts.has(conversationTextKey(message.text))) return true;
       for (const entry of visibleActivities) {
-        if (entry.activity.kind === 'message' && conversationTextKey(entry.activity.title) === conversationTextKey(message.text)) answer(entry);
+        if (entry.activity.kind === 'message' && conversationTextKey(entry.activity.title) === conversationTextKey(message.text)) answer(entry, message);
       }
       return false;
     })
@@ -16674,7 +16747,7 @@ function renderConversationEntry(entry, v = S.view) {
     const platform = m.role === 'user' && messageOrigin(m) === 'platform' ? ' platform' : '';
     // A form's answer goes back to the agent that asked (in a shared conversation).
     const asker = shared && m.role === 'agent' && entry.formLive ? ` data-form-author="agent:${esc(m.author || 'do')}"` : '';
-    return `<div class="msg ${m.role}${otherAgent}${platform}"${asker}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) : ''}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
+    return `<div class="msg ${m.role}${otherAgent}${platform}"${asker}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) : ''}${messageForkButton(entry, v)}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
   }
   if (entry.type === 'explanation') {
     const e = entry.explanation;
@@ -16684,7 +16757,7 @@ function renderConversationEntry(entry, v = S.view) {
   const speaker = entry.speaker ? participantLabelOf(entry.speaker, v) : 'Agent';
   if (a.kind === 'message') {
     const asker = sharedConversation(v) && entry.formLive ? ` data-form-author="agent:${esc(entry.speaker || 'do')}"` : '';
-    return `<div class="msg agent${entry.speaker && entry.speaker !== 'do' ? ' other-agent' : ''}"${asker}><div class="msg-meta"><span class="role">${esc(speaker)}</span>${conversationTimeHtml(entry.ts)}<span class="msg-meta-gap"></span>${messageCopyButton(a.title)}</div><div class="msg-text${md}">${renderAgentMessageBody(a.title, v, math, formContext(entry))}</div>${explainMessageAffordance(entry, v)}</div>`;
+    return `<div class="msg agent${entry.speaker && entry.speaker !== 'do' ? ' other-agent' : ''}"${asker}><div class="msg-meta"><span class="role">${esc(speaker)}</span>${conversationTimeHtml(entry.ts)}<span class="msg-meta-gap"></span>${messageForkButton(entry, v)}${messageCopyButton(a.title)}</div><div class="msg-text${md}">${renderAgentMessageBody(a.title, v, math, formContext(entry))}</div>${explainMessageAffordance(entry, v)}</div>`;
   }
   const icons = { reasoning: '◇', command: '›_', file: '±', tool: '⚙', search: '⌕', subagent: '⑂', status: '·', turn: '●', error: '!' };
   const detail = a.detail
@@ -16935,6 +17008,11 @@ function portableForkCommandFor(session, cwd) {
     'cd "$tavya_cwd"',
     `CLAUDE_CONFIG_DIR="$HOME/.claude" claude --resume ${JSON.stringify(sessionId)} --fork-session`,
   ].join('\n');
+  if (session.provider === 'opencode') return [
+    `opencode import "${source}"`,
+    `cd ${shellQuote(cwd)}`,
+    `opencode --session ${shellQuote(sessionId)} --fork`,
+  ].join('\n');
   return '';
 }
 
@@ -16975,9 +17053,9 @@ function localConversationHandoff(v, cwd, portable = false, preparedSessions = S
     .map(([role, session]) => `<p class="task-sub" role="alert">${esc(role)} conversation export: ${esc(session.exportError)}</p>`).join('');
   const transcripts = new Map(taskTranscripts(v).map((transcript) => [transcript.role, transcript.label || transcript.role]));
   const sessions = Object.entries(preparedSessions || {})
-    .filter(([, session]) => session?.id && session?.downloadable && ['codex', 'claude'].includes(session.provider))
+    .filter(([, session]) => session?.id && session?.downloadable && ['codex', 'claude', 'opencode'].includes(session.provider))
     .map(([role, session]) => {
-      const installDownloaded = portable || !session.home || session.generated || session.provider === 'codex';
+      const installDownloaded = portable || !session.home || session.generated || session.provider !== 'claude';
       return { role, session, installDownloaded, command: installDownloaded
         ? portableForkCommandFor(session, cwd)
         : forkCommandFor({ ...session, id: session.exportId || session.id }, cwd) };
@@ -16986,7 +17064,7 @@ function localConversationHandoff(v, cwd, portable = false, preparedSessions = S
   if (!sessions.length) return errors;
   const installsDownload = sessions.some((item) => item.installDownloaded);
   return `${errors}<div class="section-h" style="margin-top:18px">Fork an agent locally</div>
-    <p class="task-sub">Download a native JSONL, then fork it without changing the cloud conversation.${installsDownload ? ' Commands expect the browser download in <span class="mono">~/Downloads</span>; replace that path if you saved it elsewhere.' : ''}</p>
+    <p class="task-sub">Download its native history, then fork it without changing the cloud conversation.${installsDownload ? ' Commands expect the browser download in <span class="mono">~/Downloads</span>; replace that path if you saved it elsewhere.' : ''}</p>
     <div class="local-agent-forks">${sessions.map(({ role, session, command }) => {
       const label = transcripts.get(role) || role;
       const href = session.downloadUrl || `/api/tasks/${encodeURIComponent(v.taskId)}/conversation.jsonl?role=${encodeURIComponent(role)}`;
