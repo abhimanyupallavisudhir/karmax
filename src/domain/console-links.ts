@@ -27,6 +27,16 @@ export function projectPath(project: LinkProject, organization?: LinkOrganizatio
 }
 
 /**
+ * Where on a task's page a message is (web/app.js messageHash builds the same):
+ * `#message-<id>`, or `#message-<role>/<id>` in another agent's transcript.
+ * The console opens the task there, reading earlier messages to reach it
+ * (wiki features/bookmarks).
+ */
+export function messageAnchor(role: string, messageId: string): string {
+  return `#message-${role && role !== 'do' ? `${encodeURIComponent(role)}/` : ''}${encodeURIComponent(messageId)}`;
+}
+
+/**
  * A task's one address (web/app.js taskAddress builds the same; tests/console-links.test.ts
  * holds them together): its number, then `?attempt=<n>` for an attempt other
  * than its principal. `tab` is one a person chose: the conversation, which

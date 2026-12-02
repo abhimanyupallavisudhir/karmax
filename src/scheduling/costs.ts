@@ -4,6 +4,8 @@
  * does not charge them; each login's real quota per dollar is learned from its
  * own usage readings (state.ts), so only their ratios matter.
  */
+import { cachedListPrice } from '../agent/model-prices.js';
+
 export interface TokenPrice {
   /** Dollars per million tokens. */
   input: number;
@@ -25,7 +27,15 @@ const PRICES: [RegExp, TokenPrice][] = [
 ];
 const DEFAULT_PRICE: TokenPrice = { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 };
 
+/** A model's price: its list price from OpenRouter's catalogue when that has
+ * been read (src/agent/model-prices.ts; a turn reads it before it is
+ * measured), else the table above. The table is a fallback that goes stale:
+ * it priced gpt-6-sol ($2 / $0.20 cached / $10) at GPT-5's $1.25 / $0.125 /
+ * $10, so an OpenAI key's spend read about a third low (#1170). */
 export function tokenPrice(model: string | undefined): TokenPrice {
+  const listed = cachedListPrice(model);
+  if (listed) return { input: listed.prompt * 1e6, output: listed.completion * 1e6,
+    cacheRead: (listed.cache ?? listed.prompt) * 1e6, cacheWrite: (listed.cacheWrite ?? listed.prompt) * 1e6 };
   const name = (model ?? '').toLowerCase();
   return PRICES.find(([pattern]) => pattern.test(name))?.[1] ?? DEFAULT_PRICE;
 }

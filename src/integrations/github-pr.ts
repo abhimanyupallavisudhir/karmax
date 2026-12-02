@@ -52,6 +52,9 @@ export interface GithubComparison {
   behindBy: number;
   /** The commit GitHub resolved `base` to for this comparison. */
   baseSha?: string;
+  /** Files `head` changed since it and `base` parted (GitHub lists at most
+   * 300). Absent when GitHub could not build the diff. */
+  files?: string[];
 }
 
 export interface GithubBranchUpdateResult {
@@ -415,7 +418,10 @@ export class GithubPrApi {
     const behindBy = Number(value?.behind_by);
     if (!Number.isSafeInteger(aheadBy) || aheadBy < 0 || !Number.isSafeInteger(behindBy) || behindBy < 0)
       throw new Error(`GitHub did not report how ${head} relates to ${base}`);
-    return { aheadBy, behindBy, ...(value?.base_commit?.sha ? { baseSha: String(value.base_commit.sha) } : {}) };
+    const files = Array.isArray(value?.files)
+      ? value.files.map((file) => String(file?.filename ?? '')).filter(Boolean) : undefined;
+    return { aheadBy, behindBy, ...(value?.base_commit?.sha ? { baseSha: String(value.base_commit.sha) } : {}),
+      ...(files ? { files } : {}) };
   }
 
   /** GitHub's REST comparison of `head` with `base`. That endpoint also builds
@@ -424,7 +430,7 @@ export class GithubPrApi {
    * needs `base` to be a branch, so a SHA base still fails, as a plain error
    * (a GitHub hiccup to retry, not a pull request for a person to fix). */
   private async comparison(slug: string, base: string, head: string):
-  Promise<{ ahead_by: number; behind_by: number; base_commit?: { sha?: string } }> {
+  Promise<{ ahead_by: number; behind_by: number; base_commit?: { sha?: string }; files?: Array<{ filename?: string }> }> {
     try {
       return await this.request(`/repos/${repositorySlug(slug)}/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}`);
     } catch (error) {

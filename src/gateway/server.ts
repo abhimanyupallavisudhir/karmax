@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { computerDefaults, saveOrganizationComputer, saveProjectComputer, splitComputerValues } from '../platform/computer-settings.js';
 import { ASK_SETTINGS, ASK_TARGETS, askTarget, coordinatorRolePrompt, COORDINATOR_ROLE_VERSION } from '../domain/coordinator.js';
 import { CEO_CREDENTIAL_GRANTS, CEO_PRINCIPAL, ceoAuthorization, ceoScopeOf, coordinatorRoleKind, ensureCeo } from '../platform/ceo.js';
@@ -66,7 +67,7 @@ import { TokenAuthority, type ScopedToken } from '../platform/tokens.js';
 import { resolveAuthorizationSummary } from '../platform/authorization-summary.js';
 import { participantAuthorization } from '../platform/agent-authority.js';
 import { compactTaskView, platformRequestPathError } from '../platform/platform-request.js';
-import { CONVERSATION_WINDOW_MAX, conversationSlice, conversationWindowSize, windowedConversation } from '../platform/conversation-window.js';
+import { CONVERSATION_WINDOW_MAX, conversationAfter, conversationAround, conversationSlice, conversationWindowSize, windowedConversation } from '../platform/conversation-window.js';
 import { ContributionRegistry } from '../contrib/registry.js';
 import { Overlays } from '../store/overlays.js';
 import { manifest } from '../contrib/manifests.js';
@@ -103,7 +104,7 @@ import { validGitBranch } from '../util/git-ref.js';
 import { HOSTED_GIT_ROUTE, hostedRepositoryUrl, isHostedRepository, isValidHostedName, landsByPushOnTavya } from '../domain/hosted-repository.js';
 import { materializeGitCredential } from '../world/git-credential.js';
 type Repository = import('../domain/types.js').Repository;
-import { projectArtifactGallery, type GalleryArtifact } from '../platform/artifact-gallery.js';
+import { projectArtifactGallery, projectBookmarkGallery, type GalleryEntry } from '../platform/artifact-gallery.js';
 import { checkOfflinePins, OFFLINE_CHECK_MAX } from '../world/offline-files.js';
 import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, projectRepositoryCredential, splitPath, type FileNode, type FileView, type OpenedFile } from '../world/project-files.js';
 import { attemptKey, filesViewOpens, linkedTaskView, listTaskBranchViews, projectTaskByKey, taskBranchView, taskViewLabel } from '../platform/task-branch-views.js';
@@ -525,6 +526,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/tasks\/[^/]+\/follow-up-triggers(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:edit';
   // A task's to-do list (wiki features/task-todos): whoever may message it may change it.
   if (/^\/api\/tasks\/[^/]+\/todos(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:conversation:message';
+  // A task's bookmarks (wiki features/bookmarks): shared pins, changed by whoever may message it.
+  if (/^\/api\/tasks\/[^/]+\/bookmarks(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:conversation:message';
   // An MCP server's question to a person (wiki features/mcp-elicitation): whoever reads the task sees it;
   // the handler lets only the people it asks answer, in a live session.
   if (/^\/api\/tasks\/[^/]+\/elicitations(?:\/[^/]+(?:\/dismiss)?)?$/.test(p)) return 'task:read';
@@ -6547,6 +6550,20 @@ export class Gateway {
           return this.json(res, 200, { ok: true });
         }
       }
+      const bookmarksMatch = p.match(/^\/api\/tasks\/([^/]+)\/bookmarks(?:\/([^/]+))?$/);
+      if (bookmarksMatch) {
+        const taskId = bookmarksMatch[1]!;
+        const messageId = bookmarksMatch[2] ? decodeURIComponent(bookmarksMatch[2]) : undefined;
+        const role = url.searchParams.get('role') || 'do';
+        if (!messageId && method === 'GET') return this.json(res, 200, await api.listBookmarks(token, taskId, { text: url.searchParams.get('text') === '1' }));
+        if (!messageId && method === 'POST') {
+          const added = await api.addBookmark(token, taskId, await this.body(req));
+          return this.json(res, added.created ? 201 : 200, added.bookmark);
+        }
+        if (messageId && method === 'GET') return this.json(res, 200, await api.getBookmark(token, taskId, messageId, role));
+        if (messageId && method === 'DELETE') return this.json(res, 200, await api.removeBookmark(token, taskId, messageId, role));
+        return this.json(res, 405, { error: 'GET|POST /api/tasks/:id/bookmarks, GET|DELETE /api/tasks/:id/bookmarks/:messageId' });
+      }
       const elicitationMatch = p.match(/^\/api\/tasks\/([^/]+)\/elicitations(?:\/([^/]+))?(\/dismiss)?$/);
       if (elicitationMatch) {
         const service = this.elicitations();
@@ -6829,16 +6846,26 @@ export class Gateway {
         if (size === null) return this.json(res, 400, { error: `messages must be a whole number from 1 to ${CONVERSATION_WINDOW_MAX}` });
         return this.json(res, 200, size ? windowedConversation(numbered, size, url.searchParams.get('known') ?? undefined) : numbered);
       }
-      // Earlier messages of a transcript, for a page that read a window of it.
+      // More of a transcript, for a page that read a window of it: the messages
+      // `before` an index, `after` one (a gap filled downward), or `around` a
+      // message (a jump to one far back: wiki features/bookmarks).
       const transcriptMatch = p.match(/^\/api\/tasks\/([^/]+)\/transcript$/);
       if (transcriptMatch && method === 'GET') {
-        const before = Number(url.searchParams.get('before'));
+        const around = url.searchParams.get('around');
+        const at = Number(url.searchParams.get(url.searchParams.has('after') ? 'after' : 'before'));
         const limit = conversationWindowSize(url.searchParams.get('limit'));
-        if (!Number.isSafeInteger(before) || before < 0 || !limit)
-          return this.json(res, 400, { error: `before must be a message index, and limit a whole number from 1 to ${CONVERSATION_WINDOW_MAX}` });
+        if ((around === null && (!Number.isSafeInteger(at) || at < 0)) || (around !== null && !around) || !limit)
+          return this.json(res, 400, { error: `name a message (around) or an index (before, after), and limit a whole number from 1 to ${CONVERSATION_WINDOW_MAX}` });
+        // Authorized before anything is looked up: a caller who may not read the
+        // task learns nothing of it, nor of its messages.
         const view = await api.getTaskView(token, transcriptMatch[1]!);
         if (!view) return this.json(res, 404, { error: 'this task has no conversation yet' });
-        return this.json(res, 200, conversationSlice(view, url.searchParams.get('role') ?? 'do', before, limit));
+        const role = url.searchParams.get('role') ?? 'do';
+        if (around !== null) {
+          const window = conversationAround(view, role, around, limit);
+          return window ? this.json(res, 200, window) : this.json(res, 404, { error: 'That message is not in this conversation.' });
+        }
+        return this.json(res, 200, url.searchParams.has('after') ? conversationAfter(view, role, at, limit) : conversationSlice(view, role, at, limit));
       }
       // Agent-authored review HTML is its own document under the untrusted-content
       // sandbox; as a srcdoc it would inherit the console's policy and lose its script.
@@ -7888,9 +7915,10 @@ export class Gateway {
       if (eventsMatch && method === 'GET' && url.searchParams.has('turns')) {
         const turns = conversationWindowSize(url.searchParams.get('turns'));
         const before = Number(url.searchParams.get('before'));
-        if (!turns || !Number.isSafeInteger(before) || before <= 0)
-          return this.json(res, 400, { error: `turns must be a whole number from 1 to ${CONVERSATION_WINDOW_MAX}, and before a time in milliseconds` });
-        return this.json(res, 200, await api.taskTurns(token, eventsMatch[1]!, turns, before));
+        const after = url.searchParams.has('after') ? Number(url.searchParams.get('after')) : undefined;
+        if (!turns || !Number.isSafeInteger(before) || before <= 0 || (after !== undefined && (!Number.isSafeInteger(after) || after < 0 || after > before)))
+          return this.json(res, 400, { error: `turns must be a whole number from 1 to ${CONVERSATION_WINDOW_MAX}, and before (and after) times in milliseconds` });
+        return this.json(res, 200, await api.taskTurns(token, eventsMatch[1]!, turns, before, after));
       }
       if (eventsMatch && method === 'GET') {
         const since = Number(url.searchParams.get('since') ?? '0');
@@ -12110,11 +12138,14 @@ export class Gateway {
   }
 
   /** The artifact galleries of `projectIds` the caller may read the tasks of, as one, newest first. */
-  private async artifactGallery(token: string, projectIds: string[]): Promise<GalleryArtifact[]> {
-    const galleries = await Promise.all(projectIds.map(async (projectId) => {
+  private async artifactGallery(token: string, projectIds: string[]): Promise<GalleryEntry[]> {
+    const galleries = await Promise.all(projectIds.map(async (projectId): Promise<GalleryEntry[]> => {
       if (!(await this.deps.tokens.check(token, 'task:read', { projectId })).ok) return [];
       const repository = (await this.deps.tokens.check(token, 'repository:read', { projectId })).ok;
-      return projectArtifactGallery({ store: this.deps.store, files: this.projectFiles() }, projectId, { repository });
+      // Files tasks attached for review, and messages people bookmarked (wiki features/bookmarks).
+      const [files, messages] = await Promise.all([projectArtifactGallery({ store: this.deps.store, files: this.projectFiles() }, projectId, { repository }),
+        projectBookmarkGallery(this.deps.store, projectId)]);
+      return [...files, ...messages];
     }));
     return galleries.flat().sort((a, b) => b.at - a.at);
   }
@@ -12232,13 +12263,20 @@ export class Gateway {
     const file = path.join(dir, id);
     let size = 0;
     const sink = fs.createWriteStream(file, { mode: 0o600 });
+    // A write still in flight when a cancelled upload destroys the sink fails
+    // after we stopped listening; without this listener that is an uncaught
+    // error. Errors we wait on reach us through `once` and `sink.errored`.
+    sink.on('error', () => {});
     try {
       for await (const chunk of req) {
         size += (chunk as Buffer).length;
         if (size > CHANGE_LIMITS.file) throw Object.assign(new Error('Files over 512 MB can’t be uploaded here.'), { status: 413 });
-        if (!sink.write(chunk)) await new Promise<void>((resolve) => sink.once('drain', () => resolve()));
+        if (sink.errored) throw sink.errored;
+        if (!sink.write(chunk)) await once(sink, 'drain');
       }
-      await new Promise<void>((resolve, reject) => { sink.end(); sink.once('finish', resolve); sink.once('error', reject); });
+      if (sink.errored) throw sink.errored;
+      sink.end();
+      await once(sink, 'finish');
     } catch (error) {
       sink.destroy();
       fs.rmSync(file, { force: true });
