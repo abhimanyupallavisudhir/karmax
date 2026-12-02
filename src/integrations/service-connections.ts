@@ -15,7 +15,7 @@ import { authChallenge, authorizesWithGitHub, openRemoteMcp, remoteMcpAuth, type
 import { ProtocolError, InsufficientScopeError, computeScopeUnion } from '@modelcontextprotocol/client';
 import { scopeLabels, scopeList } from '../domain/oauth-scopes.js';
 import { ElicitingCalls } from '../mcp/connections/elicit-call.js';
-import type { McpElicitations } from '../platform/mcp-elicitations.js';
+import type { AskInput, McpElicitations } from '../platform/mcp-elicitations.js';
 import { PROJECT_OWNER_CAPABILITY } from '../platform/owner-authority.js';
 import { registryServer } from '../mcp/connections/registry.js';
 import { validateTransport } from '../mcp/connections/store.js';
@@ -102,7 +102,9 @@ export interface ServiceConnection {
 export interface McpServer extends RemoteMcpTransport { auth: 'oauth' | 'none' | 'github'; githubAccountId?: string; registry?: { name: string; version: string } }
 type OpenMcp = typeof openRemoteMcp;
 /** Who makes an app call, and what tells their task's parent or Avatār of a card it opens. */
-export interface SignInContext { role?: string; signal?: AbortSignal; asked?: (card: ServiceConnection) => Promise<void> }
+export interface SignInContext { role?: string; signal?: AbortSignal; asked?: (card: ServiceConnection) => Promise<void>;
+  /** The project's Avatār, for an account whose answer policy lets it decide the app's questions (wiki features/mcp-elicitation § Answer policy). */
+  elicitationAvatar?: (account: ServiceConnection) => AskInput['avatar'] }
 /** The installation's GitHub App, as a person's GitHub sign-in. */
 export interface GitHubSignIn {
   /** The person's signed-in GitHub account (their active one), if any. */
@@ -830,8 +832,10 @@ export class ServiceConnections {
       const eliciting = elicitations && new ElicitingCalls((params, binding, stop) => elicitations.ask({
         organizationId: org, projectId, taskId, role: context.role ?? 'do', params, tool: binding?.tool, args: binding?.args,
         signal: context.signal ? AbortSignal.any([stop, context.signal]) : stop,
-        source: { kind: 'account', connectionId: id, label: c.label, server: hostOf(c.mcp!.url) },
+        // The account's answer policy applies (a task's grant uses its owner's account, and so its policy).
+        source: { kind: 'account', connectionId: id, label: c.label, server: hostOf(c.mcp!.url), accountId: c.id },
         deciders: c.ownerProjectId ? { capability: PROJECT_OWNER_CAPABILITY, projectId: c.ownerProjectId } : { userId: c.ownerId! },
+        ...(context.elicitationAvatar ? { avatar: context.elicitationAvatar(c) } : {}),
       }), (elicitationId) => { void elicitations.completed(taskId, id, elicitationId).catch(() => {}); });
       const call = () => timed('service.action.remote', () => this.mcpCall(c, taskId, client => eliciting
         ? eliciting.call(client, { name: slug, arguments: args }, { signal: context.signal })

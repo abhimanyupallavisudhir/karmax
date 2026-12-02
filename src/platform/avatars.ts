@@ -119,7 +119,8 @@ export async function avatarOfTask(store: Store, task: TaskRecord): Promise<Avat
     ...(task.num != null ? { num: task.num } : {}),
     organizationId,
     projectId: task.projectId,
-    ownerUserId: (await store.taskCreatorUserId(task.id)),
+    // Its person: whose authority backs it, who may always call it.
+    ownerUserId: (await store.taskPersonUserId(task.id)),
     name: task.title,
     prompt: String(task.params.prompt ?? ''),
     callableBy: setting.callableBy,
@@ -147,9 +148,9 @@ export async function avatarEnabled(store: Store, avatar: Avatar): Promise<boole
 }
 
 /** Resolve an Avatar's authority through its live backing principal: its
- * creator's grants, or — for an Avatar that is a fork of another — that one's,
- * while it still lets its forks be Avatars. Cycles, removal or disablement
- * fail closed. */
+ * person's grants, or — for an Avatar that is a fork of another — that one's,
+ * while it still lets its forks be Avatars and its person may still call it.
+ * Cycles, removal or disablement fail closed. */
 export async function avatarAuthorizationCapabilities(
   store: Store,
   authorization: AuthorizationService | undefined,
@@ -164,7 +165,7 @@ export async function avatarAuthorizationCapabilities(
   let backing: Capability[];
   if (principal.startsWith('avatar:')) {
     const parent = (await store.getAvatar(principal.slice(7)));
-    backing = parent?.forksMayBeAvatars
+    backing = parent?.forksMayBeAvatars && avatar.ownerUserId && (await avatarCallableBy(store, parent, avatar.ownerUserId))
       ? (await avatarAuthorizationCapabilities(store, authorization, parent, projectId, seen)) : [];
   } else {
     backing = authorization
@@ -174,12 +175,23 @@ export async function avatarAuthorizationCapabilities(
   return attenuate(avatar.authorization.capabilities, backing);
 }
 
-/** Calling an Avatar is its creator's delegation decision. Groups and teams are
- * resolved live, so a change of membership changes who can call it at once. */
+/** Whether a task acting for `userId` may call the Avatār — Callable by lists
+ * people, and an agent's task is its person's (`Store.taskPersonUserId`). Its
+ * own person always may. Groups and teams are resolved live, so a change of
+ * membership changes who can call it at once. */
 export async function avatarCallableBy(store: Store, avatar: Avatar, userId: string): Promise<boolean> {
   if (avatar.ownerUserId === userId) return true;
   if (!avatar.callableBy.length) return false;
   return (await store.humanAudience(avatar.id, avatar.callableBy)).includes(userId);
+}
+
+/** Why a task acting for `userId` (none: tavya made it for nobody) can't call
+ * the Avatār, in plain words naming whom it checked. */
+export async function notCallableReason(store: Store, avatar: Pick<Avatar, 'name'>, userId: string | undefined): Promise<string> {
+  const name = JSON.stringify(avatar.name);
+  if (!userId) return `Avatār ${name} can't be called for this task: no person is behind it, and only people (and their agents) can call Avatārs`;
+  const person = (await store.userDisplayName(userId)) ?? userId;
+  return `Avatār ${name} can't be called for this task: it acts for ${person}, who isn't on its Callable by list`;
 }
 
 /** The Avatar `id` names, when it is an Avatar of this project, Avatars are
@@ -193,7 +205,7 @@ export async function callableAvatar(store: Store, projectId: string, id: string
 }
 
 /** The Avatar an agent spec forks and may act for: the task it resumes from,
- * when that is an Avatar `userId` (the human behind the forking task) may call. */
+ * when that is an Avatar `userId` (the person the forking task acts for) may call. */
 export async function forkedAvatar(store: Store, projectId: string, spec: unknown,
   userId: string | undefined): Promise<Avatar | undefined> {
   const resumeFrom = spec && typeof spec === 'object' && !Array.isArray(spec)
@@ -201,14 +213,14 @@ export async function forkedAvatar(store: Store, projectId: string, spec: unknow
   return callableAvatar(store, projectId, resumeFrom?.taskId, userId);
 }
 
-/** The Avatar a task's role acts for this turn, judged live against the task's
- * creator: calling it, the Avatar setting and its project's availability may
- * all have changed since the task was made. */
+/** The Avatar a task's role acts for this turn, judged live against the person
+ * the task acts for (as it was judged when made): calling it, the Avatar
+ * setting and its project's availability may all have changed since. */
 export async function avatarForRole(store: Store, task: { taskId: string; projectId: string; agents?: Record<string, Partial<AgentSpec> | undefined> },
   role: string): Promise<Avatar | undefined> {
   const spec = task.agents?.[role];
   if (!spec?.resumeFrom?.taskId) return undefined;
-  return forkedAvatar(store, task.projectId, spec, (await store.taskCreatorUserId(task.taskId)));
+  return forkedAvatar(store, task.projectId, spec, (await store.taskPersonUserId(task.taskId)));
 }
 
 /** The role a task's `role` agent plays for an Avatar: its own, except that
@@ -227,5 +239,5 @@ export async function avatarRoleFor(store: Store, taskId: string, role: string):
 export async function authorizingAvatar(store: Store, task: { id: string; projectId: string }, principal: string | undefined)
   : Promise<Avatar | undefined> {
   if (!principal?.startsWith('avatar:')) return undefined;
-  return callableAvatar(store, task.projectId, principal.slice(7), (await store.taskCreatorUserId(task.id)));
+  return callableAvatar(store, task.projectId, principal.slice(7), (await store.taskPersonUserId(task.id)));
 }

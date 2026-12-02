@@ -101,7 +101,7 @@ export function checkElicitation(params: unknown): Elicitation {
 }
 
 /** Field names that read as a secret: these are drawn masked, and their values are never shown back, logged or put in the conversation. */
-const SECRET_WORDS = /\b(?:password|passcode|passphrase|secret|token|api ?key|otp|one time code|pin|private key|credential)s?\b/i;
+const SECRET_WORDS = /\b(?:password|passcode|passphrase|secret|token|api ?key|otp|one time code|pin|private key|credential|card number|cvv|cvc|security code|iban)s?\b/i;
 export function secretProperty(name: string, prop: PropertySchema): boolean {
   if (prop.writeOnly === true || prop.format === 'password') return true;
   const words = `${name.replace(/[_-]+/g, ' ').replace(/([a-z])([A-Z])/g, '$1 $2')} ${prop.title ?? ''}`;
@@ -213,4 +213,71 @@ export function elicitationFingerprint(input: { taskId: string; connectionId: st
     ? { mode: 'url', message: input.request.message, url: input.request.url }
     : { mode: 'form', message: input.request.message, schema: input.request.requestedSchema };
   return crypto.createHash('sha256').update(canonical([input.taskId, input.connectionId, input.tool ?? null, input.args ?? null, question])).digest('hex');
+}
+
+/**
+ * Answering without the person (wiki features/mcp-elicitation § Who answers):
+ * an account's answer policy may let the project's Avatār decide a card, or
+ * approve it automatically. Some questions are the person's whatever the
+ * policy: a page only they can visit (URL mode: a sign-in, a payment, a
+ * consent), a secret (a password, a token, a card number), or personal data
+ * nobody gave the agent (a name, an address, a phone number…). Pure.
+ */
+export type PersonOnlyReason = 'url' | 'secret' | 'personal';
+
+/** Words of a field that asks about the person themselves. */
+const PERSONAL_WORDS = /\b(?:full name|first name|last name|given name|family name|surname|birth|birthday|date of birth|dob|age|address|street|city|postcode|post code|postal code|zip|phone|mobile|telephone|e ?mail|ssn|social security|passport|national id|id number|tax id|tax number|driver'?s? licen[cs]e|account number|routing number|sort code|salary|income|gender|nationality|signature)s?\b/i;
+const words = (name: string, prop: PropertySchema) => `${name.replace(/[_-]+/g, ' ').replace(/([a-z])([A-Z])/g, '$1 $2')} ${prop.title ?? ''}`;
+
+export function personalProperty(name: string, prop: PropertySchema): boolean {
+  if (prop.format === 'email') return true;
+  // A choice reads its options, not the person: "Phone or email?" picks a channel.
+  if (prop.enum || prop.oneOf || prop.type === 'array' || prop.type === 'boolean') return false;
+  return PERSONAL_WORDS.test(words(name, prop));
+}
+
+/** Why only the person may answer this, or undefined when an Avatār or a policy may. */
+export function personOnly(request: Elicitation): { reason: PersonOnlyReason; fields?: string[] } | undefined {
+  if (request.mode === 'url') return { reason: 'url' };
+  const entries = Object.entries(request.requestedSchema.properties);
+  const secret = entries.filter(([name, prop]) => secretProperty(name, prop)).map(([name]) => name);
+  if (secret.length) return { reason: 'secret', fields: secret };
+  const personal = entries.filter(([name, prop]) => personalProperty(name, prop)).map(([name]) => name);
+  if (personal.length) return { reason: 'personal', fields: personal };
+  return undefined;
+}
+
+const APPROVES = /\b(?:allow|allowed|approve|approved|accept|yes|confirm|confirmed|ok|okay|continue|proceed|agree|grant|permit)\b/i;
+const REFUSES = /\b(?:deny|denied|decline|reject|no|not|cancel|block|refuse|never|stop|abort)\b/i;
+const LASTING = /\b(?:always|forever|permanently|remember|every|all future|from now on)\b/i;
+const spoken = (text: string) => text.replace(/[_-]+/g, ' ').replace(/([a-z])([A-Z])/g, '$1 $2');
+
+/**
+ * The answer an automatic approval sends: the server's defaults, and where a
+ * required choice has none, its narrowest approval — "Allow once" over
+ * "Always allow" (a lasting choice would be remembered by the server, where
+ * tavya's policy cannot take it back), never a refusal. A yes/no field that
+ * reads as the confirmation itself is yes. Undefined when no answer fits
+ * without the person: a question only they may answer, a required field with
+ * nothing to fill it with, or a choice with no plain approval.
+ */
+export function automaticAnswer(request: Elicitation): ElicitContent | undefined {
+  if (request.mode !== 'form' || personOnly(request)) return undefined;
+  const schema = request.requestedSchema;
+  const required = new Set(schema.required ?? []);
+  const values: Record<string, unknown> = {};
+  for (const [name, prop] of Object.entries(schema.properties)) {
+    if (prop.default !== undefined) { values[name] = prop.default; continue; }
+    if (prop.type === 'boolean') { values[name] = APPROVES.test(words(name, prop)) && !REFUSES.test(words(name, prop)); continue; }
+    if (!required.has(name)) continue;
+    if (prop.type === 'array') return undefined;
+    const options = enumOptions(prop.enum, prop.enumNames, prop.oneOf);
+    if (!options) return undefined;
+    const approvals = options.filter((o) => { const text = `${spoken(o.value)} ${o.label}`; return APPROVES.test(text) && !REFUSES.test(text); });
+    const narrow = approvals.filter((o) => !LASTING.test(`${spoken(o.value)} ${o.label}`));
+    const pick = narrow.find((o) => /\bonce\b/i.test(`${spoken(o.value)} ${o.label}`)) ?? narrow[0];
+    if (!pick) return undefined;
+    values[name] = pick.value;
+  }
+  try { return elicitationContent(schema, values); } catch (error) { if (error instanceof ElicitationRefused) return undefined; throw error; }
 }

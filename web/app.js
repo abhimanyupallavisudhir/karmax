@@ -22285,6 +22285,9 @@ async function hydrateSettingsForms(scope, projectId, organizationId) {
 
 // ── Avatars (wiki features/avatars) ─────────────────────
 // What making or enabling an Avatar risks, in the same words everywhere.
+// Callable by lists people: an agent's task is judged as the person it acts
+// for (wiki features/avatars § Who calls an Avatār).
+const AVATAR_CALLERS_TIP = 'People; their agents’ tasks count as them.';
 const AVATAR_DISCLAIMER = 'Forks of an Avatār act with its authorization — its level, projects, vault credentials and its creator’s GitHub account — without anyone approving it again. Anyone it is callable by can fork it, as a task’s agent, Responder or Reviewer, and a prompt injection in anything a fork reads can steer it. Give an Avatār only what you would trust all of them with.';
 
 // The roles a fork of an Avatār may play (`params.avatar.roles`; none listed: all).
@@ -22330,7 +22333,7 @@ function avatarSectionHtml(value, judge) {
       <span class="risk-chip">! At your own risk</span>${policyTip(AVATAR_DISCLAIMER)}
     </div>
     <div class="tf-avatar-options" ${setting ? '' : 'hidden'}>
-      <span class="tb-label">Callable by</span>${audienceComboHtml('tf-avatar-callers', callers, 'Callable by')}
+      <span class="tb-label">Callable by ${policyTip(AVATAR_CALLERS_TIP)}</span>${audienceComboHtml('tf-avatar-callers', callers, 'Callable by')}
       ${judge ? judgeSectionHtml(judge) : `<span class="tb-label">Forked as</span><span class="tf-avatar-roles">${AVATAR_ROLE_CHOICES.map(([role, label]) =>
         `<label><input type="checkbox" value="${role}" ${!setting?.roles?.length || setting.roles.includes(role) ? 'checked' : ''}> ${label}</label>`).join('')}</span>
       <label class="tf-avatar-forks"><input type="checkbox" id="tf-avatar-forks" ${setting?.forksMayBeAvatars ? 'checked' : ''}> Forks can be Avatārs
@@ -28661,10 +28664,13 @@ function elicitationRows(cards, { history = false } = {}) {
   S.elicitDrafts ||= {};
   const row = (card) => {
     const may = card.mayDecide === true;
-    const no = may ? `<button type="button" class="btn sm" data-elicit-act="decline">Decline</button>
+    const app = card.source?.label || 'this app';
+    // "Always allow from <app>": until someone chooses who answers its account's questions (Settings → Connected apps).
+    const always = may && card.mayAlwaysAllow ? `<button type="button" class="btn sm" data-elicit-act="always" aria-label="Always allow from ${esc(app)}" title="${esc(`Accept, and approve ${app}'s confirmations automatically from now on. Change it in Settings → Passwords & payments → Connected apps.`)}">Always allow from ${esc(app)}</button>` : '';
+    const no = may ? `${always}<button type="button" class="btn sm" data-elicit-act="decline">Decline</button>
       <button type="button" class="btn sm ghost" data-elicit-act="cancel" title="Close without choosing">Cancel</button>`
       : `<span class="task-sub">Waiting on ${esc(card.waitingOn || 'its owner')}</span>`;
-    const title = `<div class="approval-request-title">${esc(card.source?.label || 'An app')} asks ${policyTip(`Its server (${card.source?.server || ''}) asks during the agent's ${card.tool || 'call'}. The agent never sees your answer's secrets.`)}${card.dismissed ? ignoredChip() : ''}</div>
+    const title = `<div class="approval-request-title">${esc(card.source?.label || 'An app')} asks ${policyTip(`Its server (${card.source?.server || ''}) asks during the agent's ${card.tool || 'call'}. The agent never sees your answer's secrets.${card.policy ? ` Who answers ${app}: ${ELICITATION_POLICY_CHOICES.find(([value]) => value === card.policy)?.[1] || card.policy} (Settings → Passwords & payments → Connected apps).` : ''}`)}${elicitationRouteChip(card)}${card.dismissed ? ignoredChip() : ''}</div>
       <div class="elicit-message md">${KarmaxMarkdown.renderMarkdown(card.message)}</div>`;
     if (card.mode === 'url') return `<div class="approval-request elicitation" data-elicitation="${esc(card.id)}">
       <div class="approval-request-main">${title}<div class="task-sub">Opens <span class="mono">${esc(card.host || '')}</span> ${policyTip(`${siteName()} won’t see what you enter there.`)}</div></div>
@@ -28674,10 +28680,28 @@ function elicitationRows(cards, { history = false } = {}) {
       <div class="approval-request-main">${title}${form ? KarmaxMarkdown.renderForm(form, { key: `elicit-${card.id}`, live: may, values: S.elicitDrafts[card.id] || {}, note: may ? no : '' }) : ''}
       ${may ? '' : `<div class="approval-request-actions">${no}</div>`}</div></div>`;
   };
-  const done = (card) => ({ accepted: ['Accepted', 'done'], declined: ['Declined', 'failed'], cancelled: ['Cancelled', ''], expired: ['Expired', ''] }[card.status] || [card.status, '']);
+  // Who answered: a person, the Avatār, or the account's policy (wiki features/mcp-elicitation § Answer policy).
+  const done = (card) => card.decidedAs === 'auto' ? ['Approved automatically', 'done']
+    : card.decidedAs === 'avatar' ? [{ accepted: 'Approved by the Avatār', declined: 'Declined by the Avatār', cancelled: 'Cancelled by the Avatār' }[card.status] || card.status, card.status === 'accepted' ? 'done' : card.status === 'declined' ? 'failed' : '']
+    : ({ accepted: ['Accepted', 'done'], declined: ['Declined', 'failed'], cancelled: ['Cancelled', ''], expired: ['Expired', ''] }[card.status] || [card.status, '']);
   const historyHtml = settled.length ? `<div class="approval-history"><div class="section-h">Apps' questions</div>${settled.map((card) =>
-    `<div class="approval-history-row"><span class="chip ${done(card)[1]}">${esc(done(card)[0])}</span><span>${esc(card.source?.label || '')}: ${esc(card.message)}</span></div>`).join('')}</div>` : '';
+    `<div class="approval-history-row"><span class="chip ${done(card)[1]}">${esc(done(card)[0])}</span><span>${esc(card.source?.label || '')}: ${esc(String(card.message || '').replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim())}</span></div>`).join('')}</div>` : '';
   return open.map(row).join('') + historyHtml;
+}
+
+// Who answers an app account's questions: its answer policy (wiki features/mcp-elicitation § Answer policy).
+const ELICITATION_POLICY_CHOICES = [['ask', 'Ask me'], ['avatar', 'Avatār decides'], ['auto', 'Approve automatically']];
+function elicitationPolicyTip(app) {
+  return `When ${app} asks to confirm something an agent does: Ask me — you answer on the task. Avatār decides — the project's Avatār answers for you, when it approves requests. Approve automatically — ${siteName()} says yes at once. Sign-ins, passwords, card numbers and personal details always come to you.`;
+}
+const ELICITATION_PERSON_ONLY = { url: 'it opens a page only you can use', secret: 'it asks for a secret', personal: 'it asks for personal details' };
+// On an open card: that the Avatār is deciding it, or that it came to the person although the account answers without them.
+function elicitationRouteChip(card) {
+  if (card.status !== 'open') return '';
+  const app = card.source?.label || 'This app';
+  if (card.avatar) return ` <span class="chip" title="${esc(`${app}'s account lets the project's Avatār decide. You can still answer.`)}">Avatār deciding</span>`;
+  if (card.personOnly && card.policy && card.policy !== 'ask') return ` <span class="chip" title="${esc(`Never answered without you: ${ELICITATION_PERSON_ONLY[card.personOnly] || 'only you can answer it'}.`)}">Needs you</span>`;
+  return '';
 }
 
 function wireElicitationActions(root, taskId, onDone) {
@@ -28690,10 +28714,12 @@ function wireElicitationActions(root, taskId, onDone) {
     const send = async (action, content, button) => {
       row.querySelectorAll('button, input, select, textarea').forEach((el) => { el.disabled = true; });
       try {
+        // Always allow: accepted as tavya would, and from now on automatically.
+        const body = action === 'dismiss' ? {} : action === 'always' ? { action: 'accept', always: true } : { action, ...(content ? { content } : {}) };
         await api(`/api/tasks/${encodeURIComponent(taskId)}/elicitations/${encodeURIComponent(id)}${action === 'dismiss' ? '/dismiss' : ''}`,
-          { method: 'POST', body: JSON.stringify(action === 'dismiss' ? {} : { action, ...(content ? { content } : {}) }) });
+          { method: 'POST', body: JSON.stringify(body) });
         delete S.elicitDrafts?.[id];
-        toast({ accept: card?.mode === 'url' ? 'Opened' : 'Sent', decline: 'Declined', cancel: 'Cancelled', dismiss: 'Request ignored' }[action]);
+        toast({ accept: card?.mode === 'url' ? 'Opened' : 'Sent', always: `Allowed — ${card?.source?.label || 'this app'} won't ask again`, decline: 'Declined', cancel: 'Cancelled', dismiss: 'Request ignored' }[action]);
         await onDone?.();
       } catch (error) {
         row.querySelectorAll('button, input, select, textarea').forEach((el) => { el.disabled = false; });
@@ -28738,6 +28764,30 @@ function connectionAccountNames(accounts) {
   const when = (a, time) => new Date(a.createdAt).toLocaleString(undefined, { month: 'short', day: 'numeric', ...(time ? { hour: 'numeric', minute: '2-digit' } : {}) });
   const named = accounts.map(a => accounts.some(b => b !== a && b.label === a.label) ? `${a.label} · ${when(a, false)}` : a.label);
   return named.map((name, i) => named.indexOf(name) === named.lastIndexOf(name) ? name : `${accounts[i].label} · ${when(accounts[i], true)}`);
+}
+
+// Beside an app account in Connected apps: who answers its app's confirmations. Its owner (a project's: its maintainers) chooses; others see it.
+function elicitationPolicyControl(connector, ownId) {
+  if (!connector?.elicitationPolicy) return '';
+  const may = connector.ownerProjectId ? connector.canManage !== false : connector.ownerId === ownId;
+  const label = ELICITATION_POLICY_CHOICES.find(([value]) => value === connector.elicitationPolicy)?.[1] || connector.elicitationPolicy;
+  const tip = policyTip(elicitationPolicyTip(connector.label));
+  if (!may) return `<span class="chip" title="${esc(elicitationPolicyTip(connector.label))}">${esc(label)}</span>`;
+  return `<span class="elicitation-policy"><select class="connection-account" data-elicitation-policy="${esc(connector.id)}" aria-label="Who answers ${esc(connector.label)}'s confirmations">${ELICITATION_POLICY_CHOICES.map(([value, text]) => `<option value="${value}"${value === connector.elicitationPolicy ? ' selected' : ''}>${esc(text)}</option>`).join('')}</select>${tip}</span>`;
+}
+function wireElicitationPolicyControls(root, query) {
+  root.querySelectorAll('[data-elicitation-policy]').forEach((select) => {
+    let saved = select.value;
+    select.addEventListener('change', async () => {
+      select.disabled = true;
+      try {
+        await api(`/api/connections/${encodeURIComponent(select.dataset.elicitationPolicy)}/elicitation-policy${query}`, { method: 'PUT', body: JSON.stringify({ policy: select.value }) });
+        saved = select.value;
+        toast('Saved');
+      } catch (error) { select.value = saved; toast(plainError(error), true); }
+      finally { select.disabled = false; }
+    });
+  });
 }
 
 function wireConnectionActions(root, organizationId, refresh, query) {
@@ -36222,7 +36272,7 @@ async function wireMcpPicker(picker, query = mcpScope()) {
     if (manager) {
       const list = picker.parentElement.querySelector('.connected-app-list');
       const ownId = typeof S.user === 'string' ? S.user : S.user?.id;
-      list.innerHTML = connections.map(c => `<div class="approval-request" data-connection="${esc(c.connector?.id || c.id)}"><span>${esc(c.label)} <span class="chip">${c.connector ? 'Composio' : 'MCP'} · ${c.connected ? 'connected' : 'needs connection'}</span></span><div class="approval-request-actions"><button type="button" class="btn sm" data-manage="${esc(c.id)}">Manage</button>
+      list.innerHTML = connections.map(c => `<div class="approval-request" data-connection="${esc(c.connector?.id || c.id)}"><span>${esc(c.label)} <span class="chip">${c.connector ? 'Composio' : 'MCP'} · ${c.connected ? 'connected' : 'needs connection'}</span></span><div class="approval-request-actions">${elicitationPolicyControl(c.connector, ownId)}<button type="button" class="btn sm" data-manage="${esc(c.id)}">Manage</button>
         ${!c.connector || c.connector.ownerId === ownId || c.connector.canManage ? `${c.connector || c.auth === 'oauth' ? `<button type="button" class="btn sm" data-reconnect="${esc(c.id)}">Reconnect</button>` : ''}<button type="button" class="btn sm" ${c.connector ? 'data-connection-action="disconnect"' : `data-native-disconnect="${esc(c.id)}"`}>Disconnect</button>` : ''}<span data-connection-result role="status"></span></div></div>`).join('');
       list.querySelectorAll('[data-manage]').forEach(button => button.onclick = () => { const c = connections.find(c => c.id === button.dataset.manage); c.connector ? connector(undefined, c.connector) : install(undefined, c); });
       list.querySelectorAll('[data-reconnect]').forEach(button => button.onclick = () => { const c = connections.find(c => c.id === button.dataset.reconnect); c.connector ? connector(undefined, c.connector) : openMcpEditor(query, reload, undefined, c, true); });
@@ -36232,6 +36282,7 @@ async function wireMcpPicker(picker, query = mcpScope()) {
         catch (error) { toast(error.message, true); }
       });
       wireConnectionActions(list, scope.organizationId, reload, scope.query);
+      wireElicitationPolicyControls(list, scope.query);
     }
     const registry = servers.filter(s => !connections.some(c => c.registry?.name === s.name));
     options.innerHTML = saved.map(c => `<div class="mcp-option-row"><button type="button" role="option" id="${options.id}-${index++}" aria-selected="${selected.has(c.id)}" aria-disabled="${!c.enabled && !selected.has(c.id)}" data-mcp-id="${esc(c.id)}"><span>${esc(c.label)}${c.connector ? '<small>Composio</small>' : c.id.startsWith('mcp_') ? '<small>MCP</small>' : ''}${!c.enabled ? '<small>Unavailable</small>' : c.connected === false ? '<small>Needs sign-in</small>' : ''}</span><span>${selected.has(c.id) ? '✓' : ''}</span></button>${!c.id.startsWith('browser:') ? `<button type="button" class="mcp-edit" data-edit="${esc(c.id)}" aria-label="Manage ${esc(c.label)}">Manage</button>` : ''}</div>`).join('')

@@ -100,6 +100,8 @@ import { AuthorizationRequests, type AuthorizationRequest } from './authorizatio
 import { RESOLVE_AGENT_ENABLED } from '../config/features.js';
 import { confirmLayersOf } from '../domain/confirm.js';
 import { untrustedBlock } from '../domain/untrusted.js';
+import type { McpElicitation } from './mcp-elicitations.js';
+import { elicitationFields } from '../mcp/elicitation.js';
 import { baseTaskAuthority, endedTaskGrants, previousTaskGrants, taskAuthorityNow, taskGrants, tokenScopeOf } from './task-authority.js';
 import { DELEGATED_PROFILE, delegatedFromParent } from './delegation.js';
 import { authorizationAsk, permissionAsk, taskAgent, type PermissionAsk } from '../domain/permission-ask.js';
@@ -124,7 +126,7 @@ import { VaultItems, type CredentialAccessRequest, type VaultItemPolicy, type Va
 import { connectionRequestsVia, passOnConnectionRequest } from '../integrations/connection-requests.js';
 import type { ServiceConnection } from '../integrations/service-connections.js';
 import { itemHandle, loosensPolicy } from '../autonomy/vault-items.js';
-import { avatarAllows, avatarAuthorizationCapabilities, avatarCallableBy, avatarEnabled, avatarPrincipal, avatarRoleOf, avatarSetting, forkedAvatar,
+import { avatarAllows, avatarAuthorizationCapabilities, avatarCallableBy, avatarEnabled, avatarPrincipal, avatarRoleOf, avatarSetting, forkedAvatar, notCallableReason,
   normalizeAvatarSetting, AVATAR_ROLE_LABELS, type AvatarRole } from './avatars.js';
 import { CapabilityError, ConflictError, NotFoundError, TaskStartedError, ValidationError, WouldDisarmError } from './errors.js';
 import { decidedText, decidersText, decidingPrincipal, decisionMaker, principalTaskId, withDecisionMaker } from './decision-maker.js';
@@ -1555,13 +1557,22 @@ export class KarmaxApi {
     return { ...granted, capabilities, attenuated: false, profileAttenuated: false, principal: avatarPrincipal(avatar.id), credentialPolicies };
   }
 
-  /** The human a caller acts for: a person, the human behind a task's agent,
-   * or — for a system caller (the trigger dispatcher) starting a stored task —
-   * the human who created that task. Calling an Avatar is judged against them. */
+  /** The person a caller acts for: a person, the person its task's agent acts
+   * for (`Store.taskPersonUserId`), or — for a system caller (the trigger
+   * dispatcher) starting a stored task — the person that task acts for.
+   * Calling an Avatar is judged against them (wiki features/avatars § Who
+   * calls an Avatār). */
   private async humanBehind(caller: ScopedToken, taskId?: string): Promise<string | undefined> {
     return caller.humanSubject?.userId
-      ?? (caller.taskId && caller.taskId !== '*' ? (await this.deps.store.taskCreatorUserId(caller.taskId)) : undefined)
-      ?? (caller.kind === 'system' && taskId ? (await this.deps.store.taskCreatorUserId(taskId)) : undefined);
+      ?? (caller.taskId && caller.taskId !== '*' ? (await this.deps.store.taskPersonUserId(caller.taskId)) : undefined)
+      ?? (caller.kind === 'system' && taskId ? (await this.deps.store.taskPersonUserId(taskId)) : undefined);
+  }
+
+  /** What an authorization an Avatār backs (`principal: avatar:<id>`) records
+   * beside it: the person it was called for, as whom the task is judged on
+   * every turn after (`Store.taskPersonUserId`). Nothing for any other. */
+  private calledFor(principal: string | undefined, person: string | undefined): { calledFor?: string } {
+    return principal?.startsWith('avatar:') && person ? { calledFor: person } : {};
   }
 
   /** Validate a task's Avatar setting (`params.avatar`), normalized in place,
@@ -1718,7 +1729,7 @@ export class KarmaxApi {
       const reference = source.num != null ? `#${source.num}` : JSON.stringify(source.title);
       if ((sourceProject?.organizationId ?? 'org_personal') !== organizationId)
         throw new ValidationError(`${reference} is in another organization; an agent can only fork from this organization`);
-      const avatar = (await forkedAvatar(this.deps.store, task.projectId, spec, (await this.deps.store.taskCreatorUserId(task.id))));
+      const avatar = (await forkedAvatar(this.deps.store, task.projectId, spec, (await this.deps.store.taskPersonUserId(task.id))));
       const own = participant === MAIN_AGENT ? undefined : this.storedAgentAuthorizations(task)[participant];
       const held: Partial<AuthorizationSelection> | undefined = avatar ? avatar.authorization
         : own ?? task.params._authorization as Partial<AuthorizationSelection> | undefined;
@@ -2045,6 +2056,8 @@ export class KarmaxApi {
     const title = args.title?.trim() || derivedTaskTitle({ ...resolved, coordinator: taskOverrides.coordinator });
     const rolePrompt = coordinatorRoleMarker(taskOverrides, String(taskOverrides.prompt ?? resolved.prompt ?? ''));
     const createdBy = args.createdBy ?? (await this.taskCreator(caller, project.id));
+    const principal = mainAvatar ? avatarPrincipal(mainAvatar.id) : caller.principal;
+    const calledFor = this.calledFor(principal, (await this.humanBehind(caller)));
     const createdVia = await this.creationCredential(caller);
     // Pin the connected account when the task is created. Switching the user's
     // active account later must not silently change an existing task's commit or
@@ -2092,7 +2105,7 @@ export class KarmaxApi {
           [TARGET_CHOSEN_PARAM]: resolved[TARGET_CHOSEN_PARAM] === true,
           profiles: args.profiles,
           draft: !!args.draft,
-          _authorization: { ...authorization, profileAttenuated, principal: mainAvatar ? avatarPrincipal(mainAvatar.id) : caller.principal, credentialPolicies,
+          _authorization: { ...authorization, profileAttenuated, principal, ...calledFor, credentialPolicies,
             ...(heldBack.length ? { heldBack } : {}),
             ...(missingCredentialGrants.length ? { missingCredentialGrants } : {}),
             ...(limited ? { attenuationAccepted: acceptsTaskAttenuation } : {}) },
@@ -3421,8 +3434,9 @@ export class KarmaxApi {
     // whatever is asked for here (src/platform/avatars.ts).
     // A fork of an Avatār it may call takes what it asks for of the Avatār's
     // authorization, granted from the Avatār (src/platform/avatars.ts).
-    const mainAvatar = (await forkedAvatar(this.deps.store, task.projectId, task.params?.['agent:do'],
-      (await this.humanBehind(caller, taskId))));
+    // Whom the task acts for once this authorizes it: the person this caller acts for.
+    const person = (await this.humanBehind(caller, taskId));
+    const mainAvatar = (await forkedAvatar(this.deps.store, task.projectId, task.params?.['agent:do'], person));
     if (mainAvatar) {
       const granted = (await this.avatarGrant(mainAvatar, task.projectId, requested,
         credentialGrants ?? (options.preserveCredentialGrants ? (task.params?._authorization as { capabilities?: string[] } | undefined)
@@ -3436,7 +3450,7 @@ export class KarmaxApi {
           throw new Error(unwrapCause(e));
         }
       }
-      (await this.deps.store.patchTaskParams(taskId, { _authorization: granted,
+      (await this.deps.store.patchTaskParams(taskId, { _authorization: { ...granted, ...this.calledFor(granted.principal, person) },
         ...(mainAvatar.githubAccountId ? { _githubAccountId: mainAvatar.githubAccountId } : {}) }));
       return (await this.deps.store.getTask(taskId))!;
     }
@@ -3528,11 +3542,11 @@ export class KarmaxApi {
       }
     }
     // Authorizing it again is a fresh delegation: what revoked the last one is history.
-    const { delegationId: _staleDelegationId, revokedBy: priorRevokedBy, armedWhenWithdrawn, ...priorAuthorizationWithoutDelegation }
-      = (priorAuthorization ?? {}) as typeof priorAuthorization & { revokedBy?: RevokedBy; armedWhenWithdrawn?: boolean };
+    const { delegationId: _staleDelegationId, revokedBy: priorRevokedBy, armedWhenWithdrawn, calledFor: _staleCalledFor, ...priorAuthorizationWithoutDelegation }
+      = (priorAuthorization ?? {}) as typeof priorAuthorization & { revokedBy?: RevokedBy; armedWhenWithdrawn?: boolean; calledFor?: string };
     (await this.deps.store.patchTaskParams(taskId, {
       _authorization: { ...priorAuthorizationWithoutDelegation, ...authorization, profileAttenuated,
-        principal: caller.principal, credentialPolicies: policies,
+        principal: caller.principal, ...this.calledFor(caller.principal, person), credentialPolicies: policies,
         ...(delegation ? { delegationId: delegation.id } : {}),
         missingCredentialGrants: missingCredentialGrants.length ? missingCredentialGrants : undefined,
         attenuationAccepted: limited ? attenuationAccepted : undefined },
@@ -3756,7 +3770,7 @@ export class KarmaxApi {
       if (!requested) continue;
       // An agent that forks an Avatār it may call acts with what it asks for of
       // the Avatār's authority (all of it when it asks for nothing).
-      const avatar = (await forkedAvatar(this.deps.store, task.projectId, spec, (await this.deps.store.taskCreatorUserId(task.id))));
+      const avatar = (await forkedAvatar(this.deps.store, task.projectId, spec, (await this.deps.store.taskPersonUserId(task.id))));
       if (avatar) {
         const granted = (await this.avatarGrant(avatar, task.projectId, requested.authorization, requested.credentialGrants));
         next[key] = { ...granted, ...(requested.paymentPolicy ? { paymentPolicy: requested.paymentPolicy } : {}), requested } as StoredAgentAuthorization;
@@ -4517,9 +4531,11 @@ export class KarmaxApi {
         // The person whose connection it is; a project's or a Tools connection's: who keeps it (wiki features/mcp-elicitation).
         const r = raw.request;
         const deciders = r.deciders;
-        const may = 'userId' in deciders ? !!userId && deciders.userId === userId
-          : await check(deciders.capability, deciders.projectId ? { projectId: deciders.projectId } : { organizationId });
-        const waitingOn = may ? undefined : 'userId' in deciders ? (await this.deps.store.userDisplayName(deciders.userId)) ?? undefined
+        // A "You" item is a person's ask: no agent decides it here, whatever it holds (an Avatār a card is
+        // routed to answers the card itself: wiki features/mcp-elicitation § Who answers).
+        const may = !!userId && ('userId' in deciders ? deciders.userId === userId
+          : await check(deciders.capability, deciders.projectId ? { projectId: deciders.projectId } : { organizationId }));
+        const waitingOn = may ? undefined : 'userId' in deciders ? (await this.deps.store.userDisplayName(deciders.userId)) ?? 'the account’s owner'
           : await this.holdersText(organizationId, [{ capabilities: [deciders.capability], ...(deciders.projectId ? { projectId: deciders.projectId } : {}) }]);
         return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}),
           ...(may ? { dismissRoute: { method: 'POST', path: `/api/tasks/${encodeURIComponent(r.taskId)}/elicitations/${encodeURIComponent(r.id)}/dismiss` } } : {}) };
@@ -4949,8 +4965,9 @@ export class KarmaxApi {
       params = { ...params, paymentPolicy: withPolicyCurrency(params.paymentPolicy, (await resolvePaymentPolicy(this.deps.store, task.projectId, taskId)).currency) };
     // A fork of an Avatār acts with (up to) its authorization and spends within
     // its pool, so its own payment policy only narrows the Avatār's.
+    const editorPerson = (await this.humanBehind(caller, taskId));
     const forkOf = (await forkedAvatar(this.deps.store, task.projectId,
-      params['agent:do'] ?? task.params?.['agent:do'], (await this.humanBehind(caller, taskId))));
+      params['agent:do'] ?? task.params?.['agent:do'], editorPerson));
     if (params.paymentPolicy !== undefined && !samePaymentPolicy(params.paymentPolicy, (task.params as any).paymentPolicy)) {
       if (!forkOf) (await this.require(token, 'manage_payments', { projectId: task.projectId, taskId }));
       (await validatePaymentPolicy(this.deps.store, task.projectId, (await this.deps.store.getProject(task.projectId))!.organizationId ?? 'org_personal', params.paymentPolicy));
@@ -5059,7 +5076,8 @@ export class KarmaxApi {
     // Avatār's budget pool before its payment policy counts.
     if (_authorization !== undefined) base._authorization = _authorization;
     if (forkOf && (base._authorization as { principal?: string } | undefined)?.principal !== avatarPrincipal(forkOf.id)) {
-      base._authorization = (await this.avatarGrant(forkOf, task.projectId));
+      const granted = (await this.avatarGrant(forkOf, task.projectId));
+      base._authorization = { ...granted, ...this.calledFor(granted.principal, editorPerson) };
       if (forkOf.githubAccountId) base._githubAccountId = forkOf.githubAccountId;
     }
     delete base.triggerState; // lifecycle flags are managed below, never taken from the form
@@ -6278,7 +6296,7 @@ export class KarmaxApi {
     if (!audience.length) throw new ValidationError(unnamedAudienceError(await this.escalationTargets(task), !!task.parentTaskId));
     if (audience.length > 32) throw new Error('at most 32 audience selectors may be used');
     const avatarRecipients: import('../domain/types.js').Avatar[] = [];
-    const initiatingUserId = (await this.deps.store.taskCreatorUserId(task.id));
+    const initiatingUserId = (await this.deps.store.taskPersonUserId(task.id));
     for (const selector of audience) {
       if (selector.startsWith('avatar:')) {
         avatarRecipients.push((await this.routedAvatar(task, selector, initiatingUserId, 'responder')));
@@ -6344,14 +6362,14 @@ When ready, call signal_task for task id ${task.id} with signal "followUp" and t
     return held;
   }
 
-  /** The Avatar an `avatar:<task id>` route names, refused unless the human
-   * behind `task` may call it here. */
+  /** The Avatar an `avatar:<task id>` route names, refused unless the person
+   * `task` acts for may call it here. */
   private async routedAvatar(task: TaskRecord, selector: string, initiatingUserId: string | undefined, role: AvatarRole): Promise<Avatar> {
     const avatar = (await this.deps.store.getAvatar(selector.slice(7)));
     if (!avatar || avatar.projectId !== task.projectId || !(await avatarEnabled(this.deps.store, avatar)))
       throw new ValidationError(`Avatār route ${selector} is not available in this project`);
     if (!initiatingUserId || !(await avatarCallableBy(this.deps.store, avatar, initiatingUserId)))
-      throw new CapabilityError(`the task creator is not allowed to call Avatār "${avatar.name}"`);
+      throw new CapabilityError(await notCallableReason(this.deps.store, avatar, initiatingUserId));
     if (!avatarAllows(avatar, role))
       throw new ValidationError(`Avatār ${JSON.stringify(avatar.name)} can't be called in as ${AVATAR_ROLE_LABELS[role]}`);
     return avatar;
@@ -6360,18 +6378,63 @@ When ready, call signal_task for task id ${task.id} with signal "followUp" and t
   /** Call an Avatar in: a task whose agent forks it (and so acts with its
    * authority) to do `prompt`. A failure is recorded on `failure.taskId`. */
   private async callAvatar(token: string, avatar: Avatar, role: AvatarRole, title: string, prompt: string,
-    failure: { taskId: string; type: string; payload: Record<string, unknown> }): Promise<void> {
+    failure: { taskId: string; type: string; payload: Record<string, unknown> }): Promise<boolean> {
     try {
       await this.createTask(token, {
         projectId: avatar.projectId, workflow: 'just-do', title, prompt,
         params: { 'agent:do': { ...avatar.runtime, resumeFrom: { taskId: avatar.id, role: MAIN_AGENT } } },
       }, undefined, { avatarRole: role });
+      return true;
     } catch (error) {
       const failed = { taskId: failure.taskId, type: failure.type, ts: Date.now(),
         payload: { ...failure.payload, error: error instanceof Error ? error.message : String(error) } };
       const seq = (await this.deps.store.appendEvent(failed));
       this.deps.bus?.emit({ ...failed, seq });
+      return false;
     }
+  }
+
+  /**
+   * The project's Avatār for an app's question (MCP elicitation) whose
+   * account lets it decide (wiki features/mcp-elicitation § Answer policy):
+   * the judge that approves requests, callable by the asking task's creator,
+   * and — for a project's account — holding its maintainers' authority. A
+   * person's account is theirs to delegate: their policy says so. `call`
+   * starts a fork of it that reads the card and answers it through
+   * POST /api/tasks/:id/elicitations/:id, as the Avatār.
+   */
+  elicitationAvatar(token: string, taskId: string, account: Pick<ServiceConnection, 'ownerId' | 'ownerProjectId' | 'label'>):
+    { judge(): Promise<string | undefined>; call(record: McpElicitation): Promise<boolean> } {
+    let chosen: Avatar | undefined;
+    return {
+      judge: async () => {
+        const task = await this.deps.store.getTask(taskId);
+        if (!task) return undefined;
+        const judge = await approvingJudge(this.deps.store, task.projectId);
+        const avatar = judge ? await this.deps.store.getAvatar(judge.id) : undefined;
+        if (!avatar || !(await avatarEnabled(this.deps.store, avatar)) || !avatarAllows(avatar, 'decide')) return undefined;
+        const creator = await this.deps.store.taskCreatorUserId(task.id);
+        if (!creator || !(await avatarCallableBy(this.deps.store, avatar, creator))) return undefined;
+        if (account.ownerProjectId) {
+          const held = await avatarAuthorizationCapabilities(this.deps.store, this.deps.authorization, avatar, task.projectId);
+          if (!ownerAuthority(held, 'manage', account.ownerProjectId, task.projectId)) return undefined;
+        }
+        chosen = avatar;
+        return avatar.id;
+      },
+      call: async (record) => {
+        const task = await this.deps.store.getTask(taskId);
+        if (!chosen || !task || record.request.mode !== 'form') return false;
+        const owner = account.ownerProjectId ? 'this project' : (await this.deps.store.userDisplayName(account.ownerId ?? '')) ?? 'its owner';
+        const route = `/api/tasks/${encodeURIComponent(task.id)}/elicitations/${encodeURIComponent(record.id)}`;
+        return this.callAvatar(token, chosen, 'decide', `${chosen.name}: decide ${record.source.label}'s question`,
+          `Task #${task.num ?? task.id} (${JSON.stringify(task.title)}) called ${record.tool ?? 'a tool'} on ${record.source.label} (${record.source.server}), an app account of ${owner}, and the app asks for a confirmation before it acts. The account lets you decide its questions for ${owner}.
+${untrustedBlock(`question from ${record.source.label}`, record.request.message)}
+Its form (fill these fields to accept): ${JSON.stringify(elicitationFields(record.request.requestedSchema))}
+Read the task (get_task, get_conversation; GET ${route.replace(/\/[^/]+$/, '')} shows the card) and judge whether this call serves the task and is what ${owner} would want. Then answer exactly once with platform_request POST ${route} and body {"action":"accept","content":{…the form's values…}} (prefer the narrowest choice, such as allowing once), {"action":"decline"}, or {"action":"defer"} to leave it to ${owner} when only a person should decide. Then briefly report the decision.`,
+          { taskId: task.id, type: 'avatar.elicitation-dispatch-failed', payload: { requestId: record.id, avatarId: chosen.id } });
+      },
+    };
   }
 
   /** A vault request goes to the project's Avatār (src/platform/judge.ts), when
@@ -6389,8 +6452,8 @@ When ready, call signal_task for task id ${task.id} with signal "followUp" and t
     const judge = await approvingJudge(this.deps.store, task.projectId);
     const avatar = judge ? (await this.deps.store.getAvatar(judge.id)) : undefined;
     if (!avatar || !(await avatarEnabled(this.deps.store, avatar)) || !avatarAllows(avatar, 'decide')) return;
-    const creator = (await this.deps.store.taskCreatorUserId(task.id));
-    if (!creator || !(await avatarCallableBy(this.deps.store, avatar, creator))) return;
+    const person = (await this.deps.store.taskPersonUserId(task.id));
+    if (!person || !(await avatarCallableBy(this.deps.store, avatar, person))) return;
     const held = (await avatarAuthorizationCapabilities(this.deps.store, this.deps.authorization, avatar, task.projectId));
     const organizationId = (await this.deps.store.getProject(task.projectId))?.organizationId ?? 'org_personal';
     const item = (await new VaultItems(this.deps.store, undefined, undefined, organizationId, undefined, task.projectId).get(request.itemId));
@@ -6415,8 +6478,8 @@ Read the task (get_task, get_conversation) before you decide. Resolve the reques
     const judge = await approvingJudge(this.deps.store, task.projectId);
     const avatar = judge ? (await this.deps.store.getAvatar(judge.id)) : undefined;
     if (!avatar || !(await avatarEnabled(this.deps.store, avatar)) || !avatarAllows(avatar, 'decide')) return;
-    const creator = (await this.deps.store.taskCreatorUserId(task.id));
-    if (!creator || !(await avatarCallableBy(this.deps.store, avatar, creator))) return;
+    const person = (await this.deps.store.taskPersonUserId(task.id));
+    if (!person || !(await avatarCallableBy(this.deps.store, avatar, person))) return;
     const held = (await avatarAuthorizationCapabilities(this.deps.store, this.deps.authorization, avatar, task.projectId));
     if (!ownerAuthority(held, 'manage', task.projectId, task.projectId)) return;
     const app = connection.mcp ? `the MCP server ${JSON.stringify(connection.label)} (${connection.mcp.url})` : `the app ${JSON.stringify(connection.toolkit)} (Composio)`;
@@ -6489,7 +6552,7 @@ Prefer declining what the task does not need. Then briefly report the decision.`
     const recipients = new Set<string>();
     const avatarRecipients = new Set<string>();
     const taskRecipients = new Set<string>();
-    const initiatingUserId = (await this.deps.store.taskCreatorUserId(task.id));
+    const initiatingUserId = (await this.deps.store.taskPersonUserId(task.id));
     for (const selector of audience) {
       if (selector.startsWith('task:')) {
         if (!grantors.tasks.some((grantor) => grantor.selector === selector))
@@ -6936,10 +6999,10 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       id: team.id, name: team.name, slug: team.slug, selector: `@team:${team.slug}`,
       eligibleUserIds: (await this.deps.store.listTeamMemberships(team.id)).map((member) => member.userId).filter((id) => eligibleSet.has(id)) })))
       .filter((team) => team.eligibleUserIds.length);
-    const creatorUserId = (await this.deps.store.taskCreatorUserId(task.id));
-    const avatars = !creatorUserId ? [] : (await __asyncCollections.filter((await this.deps.store.listAvatars(task.projectId)), async (avatar) =>
+    const person = (await this.deps.store.taskPersonUserId(task.id));
+    const avatars = !person ? [] : (await __asyncCollections.filter((await this.deps.store.listAvatars(task.projectId)), async (avatar) =>
       (await avatarEnabled(this.deps.store, avatar)) && avatarAllows(avatar, 'decide')
-        && (await avatarCallableBy(this.deps.store, avatar, creatorUserId))
+        && (await avatarCallableBy(this.deps.store, avatar, person))
         && (await holdsAll((projectId) => avatarAuthorizationCapabilities(this.deps.store, authorization, avatar, projectId)))))
       .map((avatar) => ({ id: avatar.id, name: avatar.name, selector: `avatar:${avatar.id}` }));
     const { special, summon } = await this.summonable(task.projectId, organizationId, eligible);
@@ -6994,10 +7057,9 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       .filter((team) => team.eligibleUserIds.length)
       .map((team) => ({ id: team.id, name: team.name, slug: team.slug,
         selector: `@team:${team.slug}`, eligibleUserIds: team.eligibleUserIds }));
-    // An agent asks on behalf of the human its task chain started from; that
-    // person's Avatar access decides which Avatars it may call.
-    const initiatingUserId = caller.humanSubject?.userId
-      ?? (caller.taskId && caller.taskId !== '*' ? (await this.deps.store.taskCreatorUserId(caller.taskId)) : undefined);
+    // An agent asks for the person its task acts for; their Avatar access
+    // decides which Avatars it may call.
+    const initiatingUserId = (await this.humanBehind(caller));
     const avatars = !initiatingUserId ? [] : (await __asyncCollections.filter((await __asyncCollections.filter((await this.deps.store.listAvatars(input.projectId)), async (avatar) => (await avatarEnabled(this.deps.store, avatar)) && avatarAllows(avatar, 'decide')
         && (await avatarCallableBy(this.deps.store, avatar, initiatingUserId)))), async (avatar) => {
         const effective = (await avatarAuthorizationCapabilities(this.deps.store, authorization, avatar, input.projectId));
@@ -7821,10 +7883,10 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     };
     const special = (await __asyncCollections.filter(Object.entries(descriptions), async ([selector]) => (await this.deps.store.humanAudience(task.id, [selector])).length > 0))
       .map(([selector, description]) => ({ selector, description }));
-    const creatorUserId = (await this.deps.store.taskCreatorUserId(task.id));
+    const person = (await this.deps.store.taskPersonUserId(task.id));
     const avatars = (await __asyncCollections.filter((await this.deps.store.listAvatars(task.projectId)), async (avatar) => (await avatarEnabled(this.deps.store, avatar))
         && (avatarAllows(avatar, 'responder') || avatarAllows(avatar, 'confirm') || avatarAllows(avatar, 'decide'))
-        && Boolean(creatorUserId && (await avatarCallableBy(this.deps.store, avatar, creatorUserId)))))
+        && Boolean(person && (await avatarCallableBy(this.deps.store, avatar, person)))))
       .map((avatar) => ({ id: avatar.id, name: avatar.name, selector: `avatar:${avatar.id}` }));
     return { taskId: task.id, users, teams, special, avatars };
   }
@@ -8949,7 +9011,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
   /** Ask Avatars to respond to a task: each runs as its own small task that
    * answers through the same follow-up API a person uses. */
   private async dispatchAvatarResponders(token: string, task: TaskRecord, selectors: string[], detail: string, role: string): Promise<void> {
-    const initiatingUserId = (await this.deps.store.taskCreatorUserId(task.id));
+    const initiatingUserId = (await this.deps.store.taskPersonUserId(task.id));
     const avatars = await __asyncCollections.map(selectors, (selector) => this.routedAvatar(task, selector, initiatingUserId, 'responder'));
     for (const avatar of avatars) {
       await this.callAvatar(token, avatar, 'responder', `${avatar.name}: respond to task #${task.num ?? task.id}`,
@@ -9325,7 +9387,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       // same resolution Avatar invocation uses), so it passes the audience
       // check only where that human would.
       const actingUserId = userId
-        ?? (caller.taskId !== '*' ? (await this.deps.store.taskCreatorUserId(caller.taskId)) : undefined);
+        ?? (caller.taskId !== '*' ? (await this.deps.store.taskPersonUserId(caller.taskId)) : undefined);
       // Held for named people (escalate_to_human): their decision, owner-based,
       // whatever another's rank (task #1093). Say whose it is.
       if (!actingUserId || !(await this.deps.store.humanMayAct(taskId, actingUserId))) {
