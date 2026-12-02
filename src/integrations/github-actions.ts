@@ -228,6 +228,12 @@ export class GithubActionsApi {
     return { ...pagination(raw.total_count, page, perPage), workflows };
   }
 
+  /** A run as it is now: its latest attempt. */
+  async getRun(slug: string, runId: number): Promise<GithubActionsRun> {
+    validateSlug(slug);
+    return normalizeRun(await this.request<any>(`/repos/${slug}/actions/runs/${positiveId(runId, 'run id')}`));
+  }
+
   async inspectRun(slug: string, runId: number, options: GithubActionsInspectOptions = {}) {
     validateSlug(slug);
     const id = positiveId(runId, 'run id');

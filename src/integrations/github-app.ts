@@ -1381,8 +1381,11 @@ export class GitHubAppService {
    * run of the same workflow on a later commit decides instead (its own
    * failure arrives here in turn). A first attempt that failed in its jobs gets
    * one rerun of the failed jobs; a flaky test passes it, and a real failure
-   * comes back as attempt 2. Unknowns (no Actions access, an API error, a
-   * refused rerun) answer false, so an unclassifiable failure still gets a task.
+   * comes back as attempt 2. A request that fails may still have a rerun behind
+   * it (GitHub took it and the answer was lost, or another organization on the
+   * same installation asked first, and GitHub refuses a second), so the run
+   * itself decides. Unknowns (no Actions access, an API error, no rerun) answer
+   * false, so an unclassifiable failure still gets a task.
    */
   private async workflowFailureSettlesItself(repository: Repository, run: {
     runId: number; attempt: number; conclusion: string; headSha: string; branch: string;
@@ -1408,14 +1411,10 @@ export class GitHubAppService {
       // A claim abandoned by a crash before the request stops holding the run.
       return state.startsWith('pending:') && Date.now() - Number(state.slice('pending:'.length)) < 10 * 60_000;
     }
-    try {
-      await actions.rerun(slug, run.runId, true);
-      (await this.store.kvSet(key, 'requested'));
-      return true;
-    } catch {
-      (await this.store.kvSet(key, 'refused'));
-      return false;
-    }
+    const rerunning = await actions.rerun(slug, run.runId, true).then(() => true,
+      () => actions.getRun(slug, run.runId).then((current) => current.attempt > run.attempt, () => false));
+    await this.store.kvSet(key, rerunning ? 'requested' : 'refused');
+    return rerunning;
   }
 
   /** Is `taskId` a live task of the organization that installed the App? */

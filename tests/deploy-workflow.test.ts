@@ -393,6 +393,17 @@ describe('build once, staging, promotion', () => {
     expect(check.on.schedule[0].cron).toBe('*/15 * * * *');
     expect(JSON.stringify(check.jobs.production.steps)).toContain('node scripts/smoke.mjs');
     expect(check.jobs.staging.if).toBe("vars.STAGING_URL != ''");
-    expect(check.permissions).toEqual({ contents: 'read' });
+    // It tells a deploy's restart from an outage by GitHub's deployments (Deploy's
+    // `environment`), never by joining Deploy's concurrency group: GitHub keeps one
+    // pending run per group, so a check there would cancel a waiting deploy.
+    expect(check.permissions).toEqual({ contents: 'read', deployments: 'read' });
+    for (const environment of ['production', 'staging']) {
+      const smoke = check.jobs[environment].steps.at(-1);
+      expect(smoke.run).toContain(`--environment ${environment}`);
+      expect(smoke.env.GH_TOKEN).toBe('${{ secrets.GITHUB_TOKEN }}');
+      expect(check.jobs[environment].concurrency).toBeUndefined();
+    }
+    expect(check.concurrency.group).toBe('production-check');
+    expect(script).not.toContain('--environment');
   });
 });

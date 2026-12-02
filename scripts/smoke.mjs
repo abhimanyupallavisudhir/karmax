@@ -3,7 +3,12 @@
 // deploy there, against production after a promotion, and on a schedule
 // against production (.github/workflows/{deploy,production-check}.yml).
 //
-//   node scripts/smoke.mjs --url https://staging.tavya.io [--revision <sha>] [--task]
+//   node scripts/smoke.mjs --url https://staging.tavya.io [--revision <sha>] [--task] [--environment staging]
+//
+// A deploy restarts the app, so a check that meets one fails on a healthy
+// instance. With --environment (a check between deploys, never Deploy's own),
+// a failure while GitHub shows a deploy to that environment is checked again,
+// for up to 5 minutes; any other failure stands at once.
 //
 // Without credentials it checks what anyone can reach: readiness (and that the
 // expected commit serves), the console page with every script and stylesheet
@@ -35,6 +40,7 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === '--url') options.url = argv[++i];
     else if (arg === '--revision') options.revision = argv[++i];
+    else if (arg === '--environment') options.environment = argv[++i];
     else if (arg === '--task') options.task = true;
     else if (arg === '--timeout') options.taskTimeoutMs = Number(argv[++i]) * 1000;
     else fail(`unknown argument ${arg}`);
@@ -189,11 +195,49 @@ export async function runSmoke(options, env = process.env, log = console.log) {
   return results;
 }
 
+/**
+ * Was `environment` being deployed at any moment since `since`? GitHub records
+ * a deployment for each job that names an environment (deploy.yml), in progress
+ * from its start until its own smoke check is over. A queued one restarts
+ * nothing yet, and may hide the running one behind it.
+ */
+async function deployedSince(environment, since, env, fetchImpl) {
+  const github = async (route) => {
+    const response = await fetchImpl(`${env.GITHUB_API_URL ?? 'https://api.github.com'}/repos/${env.GITHUB_REPOSITORY}${route}`, {
+      headers: { accept: 'application/vnd.github+json', authorization: `Bearer ${env.GH_TOKEN}`,
+        'x-github-api-version': '2022-11-28', 'user-agent': 'tavya-smoke' }, signal: AbortSignal.timeout(30_000) });
+    if (!response.ok) throw new Error(`GitHub ${route} answered ${response.status}`);
+    return response.json();
+  };
+  for (const { id } of await github(`/deployments?environment=${encodeURIComponent(environment)}&per_page=5`)) {
+    const [latest] = await github(`/deployments/${id}/statuses?per_page=1`);
+    if (!latest || ['queued', 'waiting', 'pending'].includes(latest.state)) continue;
+    if (latest.state === 'in_progress' || Date.parse(latest.created_at) >= since) return true;
+  }
+  return false;
+}
+
+/** The smoke suite, repeated while its failure may be a deploy's restart. */
+export async function runCheck(options, env = process.env, log = console.log) {
+  const deadline = Date.now() + (options.deployWaitMs ?? 5 * 60_000);
+  for (;;) {
+    const started = Date.now();
+    const results = await runSmoke(options, env, log);
+    if (!options.environment || results.every((result) => result.ok)) return results;
+    // Unknown is not a deploy: the failure stands.
+    const deployed = await deployedSince(options.environment, started, env, options.fetch ?? fetch)
+      .catch((error) => { log(`Could not tell whether a deploy was running: ${error.message}`); return false; });
+    if (!deployed || Date.now() >= deadline) return results;
+    log(`A deploy to ${options.environment} was running; checking again`);
+    await new Promise((resolve) => setTimeout(resolve, options.retryMs ?? 15_000));
+  }
+}
+
 if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
   try {
     const options = parseArgs(process.argv.slice(2));
     console.log(`Smoke check of ${options.url}${options.revision ? ` at ${options.revision}` : ''}`);
-    const results = await runSmoke(options);
+    const results = await runCheck(options);
     const failed = results.filter((result) => !result.ok);
     if (process.env.GITHUB_STEP_SUMMARY) {
       fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### Smoke check of ${options.url}\n\n`
