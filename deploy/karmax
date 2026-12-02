@@ -96,7 +96,31 @@ prune_backups() {
 reclaim_space() {
   prune_backups || note 'Could not prune old snapshots; they are retained.'
   compact_backups
+  prune_release_images || note 'Could not remove old release images; they are retained.'
   prune_build_cache
+}
+
+# A release image arrives named only by its digest (repo@sha256:…), with no
+# tag, so `docker image prune` never counts it as dangling: every deploy left
+# its ~3.3 GB image behind, stored twice by the containerd image store
+# (compressed and unpacked). tavya.io held 54 of them, 158 GB of its 387 GB
+# disk, on 2026-12-02 (task #1179). Keep the image the app runs and the
+# rollback image (:previous); any older release is still in the registry under
+# its digest. Hosts that build their own image record no release and keep
+# everything here (their old builds dangle, and prune_build_cache takes them).
+prune_release_images() {
+  [ -f "$RELEASE_IMAGE_FILE" ] || return 0
+  repository=$(sed -n '1s/@sha256:.*//p' "$RELEASE_IMAGE_FILE")
+  [ -n "$repository" ] || return 0
+  # Never remove anything without knowing what runs.
+  running=$(docker image inspect --format '{{.Id}}' "$(app_image)" 2>/dev/null) && [ -n "$running" ] || return 0
+  rollback=$(docker image inspect --format '{{.Id}}' "$(app_image):previous" 2>/dev/null || true)
+  docker image ls --no-trunc --digests --format '{{.ID}} {{.Digest}}' "$repository" | while read -r id digest; do
+    case "$digest" in sha256:*) ;; *) continue ;; esac
+    if [ "$id" = "$running" ] || [ "$id" = "$rollback" ]; then continue; fi
+    # A container still using it keeps it: Docker refuses, and that is fine.
+    docker image rm "$repository@$digest" >/dev/null 2>&1 || true
+  done
 }
 
 # Each build leaves superseded layers behind, and the replaced image dangles;
@@ -1281,6 +1305,7 @@ Usage: ./deploy/karmax COMMAND
   logs [SERVICE]               Follow logs (app by default)
   backup [DIRECTORY]           Snapshot Karmax, object data and Temporal (never the vault key)
   prune-backups                Drop automatic snapshots past their retention
+  prune-images                 Remove release images older than the running and rollback ones
   restore [--trust-key FP] [--accept-unsigned-v1] [--vault-key FILE] DIRECTORY
                                Verify signatures and the vault key, restore a complete snapshot
   update [--accept-vault-findings] [REVISION]
@@ -1316,6 +1341,7 @@ case "$command" in
   logs) need_docker; [ -f "$ENV_FILE" ] || die 'not configured'; dc logs -f --tail=200 "${1:-app}" ;;
   backup) cmd_backup "$@" ;;
   prune-backups) prune_backups ;;
+  prune-images) need_docker; prune_release_images ;;
   restore) cmd_restore "$@" ;;
   update) cmd_update "$@" ;;
   rotate-postgres-password) cmd_rotate_postgres_password "$@" ;;

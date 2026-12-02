@@ -39,7 +39,7 @@ global.withMessageForms = (html) => html;
 global.mathjaxEnabled = () => false;
 for (const name of ['TASK_TABS', 'TASK_TAB_ALIASES', 'DEFAULT_LIST_QUERY', 'ORG_VIEWS', 'PROJECT_SCOPED_TABS']) eval(extractConst(name));
 for (const fn of ['taskTabOf', 'slugify', 'orgSlug', 'organizationBySlug', 'projectBySlug', 'decodeRoutePart', 'fileRouteTarget',
-  'wikiViewFromQuery', 'filesViewFromQuery', 'attemptFromQuery', 'parseRoute', 'appRoutePath', 'renderMarkdown', 'renderMessageBody', 'renderConversationText',
+  'wikiViewFromQuery', 'filesViewFromQuery', 'attemptFromQuery', 'parseRoute', 'appRoutePath', 'renderMarkdown', 'renderMessageBody', 'renderConversationText', 'plainWithFormBlocks',
   'renderAgentMessageBody', 'annotateWorldFileLinks', 'decodeMarkdownAttribute', 'citedFileRaw', 'worldFileTarget', 'worldFileHref', 'worldWikiHref',
   'worldFileAnchor', 'fileTargetQuery', 'taskFileAddress', 'taskRecord', 'taskProjectId', 'taskLinkKey', 'taskLinkWriter', 'messageLinkWriter', 'taskLinkHref', 'withTaskLinks', 'wikiRoute',
   'filesViewQuery']) eval(extractFn(fn));

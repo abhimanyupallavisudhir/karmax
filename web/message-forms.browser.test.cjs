@@ -49,6 +49,8 @@ const outside = `${fence({ fields: [{ name: 'who' }], save: { method: 'POST', pa
       const view = { taskId: 't', stage: 'do', status: 'waiting', workflow: 'software-dev', messages,
         actions: [{ name: 'followUp', label: 'Send', enabled: true }], waitingFor: { kind: 'human', reason: 'question' }, ...options.view };
       const context = await browser.newContext({ serviceWorkers: 'block', viewport: { width: 1280, height: 900 }, colorScheme });
+      // Profile → Markdown rendering is a per-browser switch (`options.markdown: false` turns it off).
+      if (options.markdown === false) await context.addInitScript(() => localStorage.setItem('karmax-md-render', '0'));
       const sent = [];
       const { sockets } = await fakeConsole(context, { project, tasks: [task], async api(p, request) {
         if (request.method() !== 'GET') {
@@ -136,6 +138,32 @@ const outside = `${fence({ fields: [{ name: 'who' }], save: { method: 'POST', pa
       assert.equal(await done.page.locator('#ck-thread form.ask-form.live').count(), 0, 'it shows as answered');
       assert.deepEqual(done.errors, []);
       await done.context.close();
+    }
+
+    // ── with Markdown rendering off, a form is still a form: it is a control, not formatting ──
+    {
+      const refusedPlain = 'Or:\n\n```form-refused\nForm not shown: save POST /api/organizations/o/members isn\'t an allowed settings route.\n{"fields":[{"name":"who"}]}\n```';
+      const { context, page, errors, sent } = await open([{ id: 'a1', role: 'agent', text: refusedPlain, ts: T0 }], 'light',
+        { markdown: false, view: { waitingFor: { kind: 'human', audience: ['@creator'], detail: googleClientAsk } } });
+      // A form the server refused says why, as with Markdown on.
+      assert.equal(await page.locator('#ck-thread details.ask-form-problem summary').innerText(), "Form not shown: save POST /api/organizations/o/members isn't an allowed settings route.");
+      const form = page.locator('#ck-thread form.ask-form.live');
+      await form.waitFor();
+      assert.equal(await form.locator('.ask-title').innerText(), 'Google OAuth client for tavya');
+      assert.match(await form.locator('.ask-note').innerText(), /Saved to Sign-in apps, not into the conversation/);
+      const text = await page.locator('#ck-thread .input-request').innerText();
+      assert.ok(text.includes('Sign-in apps is live on tavya.io.') && text.includes("After you save, I'll ask admin_docs #6"), 'the rest of the message stays plain text');
+      assert.ok(!text.includes('"fields"'), 'the form is not shown as its source');
+      if (shots) await page.screenshot({ path: `${shots}/form-plain-text.png` });
+      await form.getByLabel('Client ID').fill('2442-x.apps.googleusercontent.com');
+      await form.getByLabel('Client secret').fill('GOCSPX-secret');
+      await form.locator('.ask-submit').click();
+      await page.waitForFunction(() => !document.querySelector('#ck-thread form.ask-form.live'));
+      assert.deepEqual(sent.map((s) => s.path), ['/api/message-forms/save', '/api/tasks/t/signal'], 'saved first, then the answer');
+      assert.deepEqual(sent[0].body.values, { clientId: '2442-x.apps.googleusercontent.com', clientSecret: 'GOCSPX-secret' });
+      assert.ok(!JSON.stringify(sent[1].body).includes('GOCSPX'), 'the secret is not in the answer');
+      assert.deepEqual(errors, []);
+      await context.close();
     }
 
     // ── where a form may save is the server's list, read again after a deploy ──
