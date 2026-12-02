@@ -282,6 +282,29 @@ describe('each switch alone', () => {
     expect((await taskAuthorityNow(f.store, f.authorization, decider)).capabilities).toContain('review:approve');
   });
 
+  it('Approves requests: an app\'s question whose account lets the Avatār decide is called in to it — as for any request', async () => {
+    const f = await fixture();
+    const task = await f.api.createTask(await f.tokenFor('dev'), { projectId: f.project.id, prompt: 'Archive old mail', draft: true });
+    const card = { id: 'el_1', taskId: task.id, tool: 'archive_thread', source: { kind: 'account', connectionId: 'conn_1', label: 'Gmail', server: 'mail.example' },
+      request: { mode: 'form', message: 'Archive the thread?', requestedSchema: { type: 'object', properties: { confirm: { type: 'boolean' } } } } } as any;
+    const token = await agentToken(f, task.id, 'dev');
+    // No Avatār yet, or one that does not approve requests: nobody to route it to.
+    expect(await f.api.elicitationAvatar(token, task.id, { ownerId: 'dev', label: 'Gmail' }).judge()).toBeUndefined();
+    const avatar = await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID, { params: { judge: { approves: false, answers: true, reviews: false } } });
+    expect(await f.api.elicitationAvatar(token, task.id, { ownerId: 'dev', label: 'Gmail' }).judge()).toBeUndefined();
+    await f.api.updateArmedParams(f.owner, avatar.id, { judge: { approves: true, answers: false, reviews: false } }, { keepArmed: false });
+    // A person's own account (they delegated by choosing it) and the project's own account (its maintainer's authority) alike.
+    expect(await f.api.elicitationAvatar(token, task.id, { ownerProjectId: f.project.id, label: 'Shop mail' }).judge()).toBe(avatar.id);
+    const route = f.api.elicitationAvatar(token, task.id, { ownerId: 'dev', label: 'Gmail' });
+    expect(await route.judge()).toBe(avatar.id);
+    expect(await route.call(card)).toBe(true);
+    // Its fork decides it, through the card's own route.
+    const decider = (await f.store.listTasks(f.project.id)).find((t) => t.title.endsWith('decide Gmail\'s question'))!;
+    expect(decider.params).toMatchObject({ _avatarRole: 'decide', 'agent:do': fork(avatar.id) });
+    expect(String(decider.params.prompt)).toContain(`POST /api/tasks/${task.id}/elicitations/el_1`);
+    expect(String(decider.params.prompt)).toContain('"action":"defer"');
+  });
+
   it('Answers questions alone, Reviews work alone: forked for that role only — never to decide requests or as a directed agent', async () => {
     for (const [duty, role, other] of [['answers', 'responder', 'confirm'], ['reviews', 'confirm', 'responder']] as const) {
       const f = await fixture();
