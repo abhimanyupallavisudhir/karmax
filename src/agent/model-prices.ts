@@ -54,6 +54,14 @@ export function catalogueModelId(model: string | undefined): string | undefined 
   return undefined;
 }
 
+/** A model's list price from the catalogue as last read, without reading it:
+ * undefined when it has not been read (modelListPrice reads it) or does not
+ * list the model. For callers that cannot wait (scheduling/costs.ts). */
+export function cachedListPrice(model: string | undefined): ModelPrice | undefined {
+  const id = catalogueModelId(model);
+  return id ? prices?.byId.get(id) : undefined;
+}
+
 /** A model's list price, or undefined when the catalogue does not list it
  * (or cannot be read). */
 export async function modelListPrice(model: string | undefined): Promise<ModelPrice | undefined> {

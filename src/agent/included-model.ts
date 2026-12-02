@@ -21,7 +21,7 @@ import { COMPUTE_PRICE_MULTIPLIER, computeChargeMicros } from '../domain/entitle
 import type { AgentProfile } from '../domain/types.js';
 import { EFFORTS, type Effort } from './effort.js';
 import type { Store } from '../store/db.js';
-import { ComputeCreditExhausted, computeCredit, outOfCompute } from '../world/managed-compute.js';
+import { ComputeCreditExhausted, computeCredit, modelRequestUnaffordable, outOfCompute } from '../world/managed-compute.js';
 import { type ModelPrice, openRouterApiBase, openRouterPrices, resetModelPrices } from './model-prices.js';
 
 export { openRouterApiBase };
@@ -55,6 +55,10 @@ const CONFIG_KEY = 'included-model:config';
 export const INCLUDED_MODEL_MANAGEMENT_HANDLE = 'included-model:installation:openrouter:management-key';
 const MANAGEMENT_HANDLE = INCLUDED_MODEL_MANAGEMENT_HANDLE;
 const keyRecord = (organizationId: string) => `included-model:key:${organizationId}`;
+/** The credit a turn on the organization's key last needed and did not have
+ * (an OpenRouter refusal for credit): no turn starts on the key until the
+ * credit reaches it. */
+const shortRecord = (organizationId: string) => `included-model:short:${organizationId}`;
 const keyHandle = (organizationId: string) => `included-model:organization:${organizationId}:openrouter-key`;
 
 export interface IncludedModelSettings {
@@ -204,14 +208,30 @@ function limitFor(usageUsd: number, availableMicros: number, multiplier = COMPUT
   return Math.floor((usageUsd + Math.max(0, availableMicros) / multiplier / 1e6) * 10_000) / 10_000;
 }
 
+/** OpenRouter's refusal of a request its key's limit cannot cover: "This
+ * request requires more credits, or fewer max_tokens. You requested up to
+ * 128000 tokens, but can only afford 113157." (402), or the key's limit
+ * already reached. With the token counts when it names them. */
+export function openRouterCreditRefusal(error: unknown): { requested?: number; affordable?: number } | undefined {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  if (!/requires more credits|can only afford|key limit exceeded|insufficient credits/i.test(message)) return undefined;
+  const counts = message.match(/requested up to (\d+) tokens?, but can only afford (\d+)/i);
+  return counts ? { requested: Number(counts[1]), affordable: Number(counts[2]) } : {};
+}
+
 /** The organization's OpenRouter key for a turn on the included model, its
  * limit raised to what the credit has left (creating the key the first
  * time). Refused with ComputeCreditExhausted (an Out of compute wait) when
- * too little credit is left to start. */
+ * too little credit is left to start, or less than its last request was
+ * refused for (includedModelOutOfCredit). */
 export async function includedModelKey(store: Store, broker: CredentialBroker, organizationId: string, now = Date.now()): Promise<string> {
   const credit = await computeCredit(store, organizationId, now);
   if (credit.availableMicros != null && credit.availableMicros < INCLUDED_MODEL_MIN_MICROS)
     throw await outOfCompute(store, organizationId, 'openrouter', now);
+  const short = await shortOf(store, organizationId);
+  if (short && credit.availableMicros != null && credit.availableMicros < short.neededMicros)
+    throw await modelRequestUnaffordable(store, organizationId, short.neededMicros, now);
+  if (short) await store.kvDelete(shortRecord(organizationId));
   const multiplier = await store.computePriceMultiplier(organizationId, now);
   const available = await keyRoom(store, organizationId, credit.availableMicros, multiplier, now) ?? Number.MAX_SAFE_INTEGER;
   let existing = await record(store, organizationId);
@@ -291,12 +311,33 @@ export async function removeIncludedModelKey(store: Store, broker: CredentialBro
   await store.kvDelete(keyRecord(organizationId));
 }
 
-/** A turn on the included model failed: when the credit is what ran out,
- * the task waits for more (Out of compute) instead of failing. */
+async function shortOf(store: Store, organizationId: string): Promise<{ neededMicros: number } | undefined> {
+  try {
+    const value = JSON.parse((await store.kvGet(shortRecord(organizationId))) ?? 'null');
+    return Number(value?.neededMicros) > 0 ? { neededMicros: Number(value.neededMicros) } : undefined;
+  } catch { return undefined; }
+}
+
+/** A turn on the organization's OpenRouter key (the included model, or Claude
+ * Code / Codex on the credit) failed: when the credit is what ran out, the
+ * task waits for more (Out of compute) instead of failing. That includes
+ * OpenRouter refusing a request the credit left cannot cover, though some is
+ * left (#1170: $1.97 left, a request asking for 128,000 output tokens): the
+ * task then waits until the credit covers what that request needed. */
 export async function includedModelOutOfCredit(store: Store, broker: CredentialBroker, organizationId: string,
-  task: { taskId: string; projectId?: string }, now = Date.now()): Promise<ComputeCreditExhausted | undefined> {
+  task: { taskId: string; projectId?: string }, now = Date.now(), error?: unknown): Promise<ComputeCreditExhausted | undefined> {
   await syncIncludedModelUsage(store, broker, organizationId, task, now).catch(() => 0);
   const credit = await computeCredit(store, organizationId, now);
-  return credit.availableMicros != null && credit.availableMicros < INCLUDED_MODEL_MIN_MICROS
-    ? outOfCompute(store, organizationId, 'openrouter', now) : undefined;
+  if (credit.availableMicros == null) return undefined;
+  if (credit.availableMicros < INCLUDED_MODEL_MIN_MICROS) return outOfCompute(store, organizationId, 'openrouter', now);
+  const refusal = openRouterCreditRefusal(error);
+  if (!refusal) return undefined;
+  // What the refused request could have cost, at tavya's prices: the credit
+  // left scaled by how much more it asked for than the key could pay, else
+  // anything more than is left now.
+  const available = Math.max(0, credit.availableMicros);
+  const neededMicros = refusal.requested && refusal.affordable && refusal.requested > refusal.affordable
+    ? Math.ceil(available * refusal.requested / refusal.affordable) : available + 1;
+  await store.kvSet(shortRecord(organizationId), JSON.stringify({ at: now, neededMicros }));
+  return modelRequestUnaffordable(store, organizationId, neededMicros, now);
 }
