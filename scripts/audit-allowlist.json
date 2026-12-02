@@ -2,7 +2,7 @@
   {
     "id": "GHSA-25mm-r35j-6hgm",
     "package": "tar",
-    "reason": "UnpackSync (synchronous extraction) never finishes after a failing entry; every 7.x release from 7.5.22 is affected and the fix is tar 8, a rewrite whose create() without `file` returns a web ReadableStream, which breaks @daytona/sdk's uploadAsTar (it pipes the result). tavya extracts nothing with tar: it never imports it, and its only users, e2b (spoolTarArchive, template contexts) and @daytona/sdk (ObjectStorage.uploadAsTar), each call tar.create once and never extract. Review again when both SDKs move to tar 8.",
-    "expires": "2026-12-31"
+    "reason": "node-tar's UnpackSync (synchronous extraction) never completes after a failing entry: a hang, published 2026-12-01, fixed only in tar 8 (a major version). tar 7.5.22 comes only through @daytona/sdk and e2b, which use tar.create (packing an upload), never sync extraction; tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8.",
+    "expires": "2027-01-15"
   }
 ]

@@ -41,7 +41,8 @@ import { OAuthRoutes, appGrantRouteCapability } from './oauth-routes.js';
 import { publicModelFetch, publicUrl } from '../mcp/connections/http.js';
 import { sharingPolicy, currentShare, createShare, revokeShare, publicShare, publicConversationHtml } from './conversation-sharing.js';
 import http from 'node:http';
-import { ServiceConnections, ConnectionError } from '../integrations/service-connections.js';
+import { ServiceConnections, ConnectionError, type ServiceConnection } from '../integrations/service-connections.js';
+import { scopeLabels } from '../domain/oauth-scopes.js';
 import { ELICITATION_PREFIX, McpElicitations, type McpElicitation } from '../platform/mcp-elicitations.js';
 import { CONNECTION_CARD, OPEN_CONNECTION } from '../integrations/connection-requests.js';
 import fs from 'node:fs';
@@ -273,7 +274,7 @@ export interface GatewayDeps {
 export function routeCapability(method: string, p: string, url?: URL): KnownCapability | 'none' | undefined {
   const read = method === 'GET';
   if (p === '/api/connections/config') return read ? 'credential:read' : 'settings:write';
-  if (p.startsWith('/api/connections')) return p.endsWith('/execute') || p === '/api/connections/request' ? 'connection:use' : 'credential:read';
+  if (p.startsWith('/api/connections')) return p.endsWith('/execute') || p.endsWith('/resources/read') || p === '/api/connections/request' ? 'connection:use' : 'credential:read';
   if (/^\/api\/organizations\/[^/]+\/conversation-sharing$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   if (/^\/api\/organizations\/[^/]+\/early-access$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   if (p === '/api/settings/feature-flags') return read ? 'settings:read' : 'settings:write';
@@ -1416,7 +1417,7 @@ export class Gateway {
         ? `the sign-in did not finish${c.attempt?.error ? ` — ${c.attempt.error}` : ''}` : undefined;
       const stays = 'Its card stays in this task’s Approval requests for another try, and the task resumes once it is connected; do not request it again (that only re-sends the same card).';
       const message = c.status === 'active' && c.reconnects
-        ? `${c.label} was signed in again. Retry with connection ${c.id}: it and every connection to this account now use the new sign-in.`
+        ? `${c.label} was signed in again${c.scopes?.length ? `, asking for ${scopeLabels(c.scopes).map((s) => s.label).join('; ')}` : ''}. Retry with connection ${c.id}: it and every connection to this account now use the new sign-in.`
         : c.status === 'active'
         ? `${c.label} is connected. Use list_connections, search_connection_tools, and execute_connection_tool with connection ${c.id}. The account is authorized for this task; continue the requested work.`
         : c.reconnects
@@ -8653,6 +8654,16 @@ export class Gateway {
         const maintains = async (owner: string | undefined) => !!owner
           && (await this.deps.tokens.check(token, PROJECT_OWNER_CAPABILITY, { projectId: owner, organizationId: org })).ok;
         const actingPrincipal = callerTaskId ? `task:${callerTaskId}` : ownerId;
+        /** A task's new card for an app: told to its parent and its project's Avatār, if any. */
+        const routeRequest = async (asking: string, c: ServiceConnection) => {
+          // A sub-task's new request comes through its parent, whose agent is told (src/platform/sub-task-asks.ts).
+          if (c.via && c.status === 'requested' && c.taskId === asking) await api.tellParentOf(asking, { connection: c });
+          // An autonomous project's Avatār may connect it for the project or decline it (wiki features/autonomy).
+          // Best effort: people are told of the request either way.
+          if (c.status === 'requested' && c.taskId === asking && typeof api.routeConnectionRequest === 'function')
+            await api.routeConnectionRequest(token, c).catch((error: unknown) =>
+              console.warn(`[autonomy] could not route connection request ${c.id} to the Avatār:`, error instanceof Error ? error.message : error));
+        };
         try {
           if (p === '/api/connections/config') {
             if (method === 'PUT' && (b.apiKey !== undefined || b.instant === undefined)) await service.configure(String(b.apiKey ?? ''));
@@ -8702,13 +8713,7 @@ export class Gateway {
               if (available) return this.json(res, 200, { status: 'connected', connection: available });
               c = (await service.request(org, toolkit, task.id, authRecord.role ?? 'do', why, await api.viaParent(task.id)));
             }
-            // A sub-task's new request comes through its parent, whose agent is told (src/platform/sub-task-asks.ts).
-            if (c.via && c.status === 'requested' && c.taskId === task.id && !opened.has(c.id)) await api.tellParentOf(task.id, { connection: c });
-            // An autonomous project's Avatār may connect it for the project or decline it (wiki features/autonomy).
-            // Best effort: people are told of the request either way.
-            if (c.status === 'requested' && c.taskId === task.id && !opened.has(c.id) && typeof api.routeConnectionRequest === 'function')
-              await api.routeConnectionRequest(token, c).catch((error: unknown) =>
-                console.warn(`[autonomy] could not route connection request ${c.id} to the Avatār:`, error instanceof Error ? error.message : error));
+            if (!opened.has(c.id)) await routeRequest(task.id, c);
             // Paid through Composio Instant: usable now, nobody to ask.
             if (c.status === 'active' && c.instant) return this.json(res, 200, { status: 'connected', connection: service.view(c),
               detail: 'No account needed: Composio pays for each call and it is charged to your organization’s credit.' });
@@ -8757,6 +8762,15 @@ export class Gateway {
             if (result.connection.status === 'active') this.sweepConnections();
             return this.json(res, 200, result);
           }
+          // A resource an app tool linked (resource_link): opened with the same authority as a tool call on the account.
+          const resource = p.match(/^\/api\/connections\/([^/]+)\/resources\/read$/);
+          if (resource && method === 'POST') {
+            if (!callerTaskId || !projectId) return this.json(res, 403, { error: 'A task-agent token is required' });
+            const gone = new AbortController();
+            res.once('close', () => { if (!res.writableFinished) gone.abort(); });
+            return this.json(res, 200, await service.readResource(org, resource[1]!, callerTaskId, projectId, String(b.uri ?? ''),
+              { role: authRecord.role ?? 'do', signal: gone.signal, asked: (card) => routeRequest(callerTaskId, card) }));
+          }
           const match = p.match(/^\/api\/connections\/([^/]+)\/(refresh|access|disconnect|dismiss|callback|tools|execute)$/);
           if (match) {
             const id = match[1]!; const action = match[2]!;
@@ -8776,7 +8790,7 @@ export class Gateway {
                 const gone = new AbortController();
                 res.once('close', () => { if (!res.writableFinished) gone.abort(); });
                 return this.json(res, 200, await withTiming(trace, () => trace.measure('service.execution', () => service.execute(org, id, callerTaskId, projectId, String(b.tool ?? ''), b.arguments,
-                  { role: authRecord.role ?? 'do', signal: gone.signal }), undefined, undefined, toolFailed)));
+                  { role: authRecord.role ?? 'do', signal: gone.signal, asked: (card) => routeRequest(callerTaskId, card) }), undefined, undefined, toolFailed)));
               }
             } else if (c.ownerProjectId) {
               // The project's account is its maintainers', people and agents alike.

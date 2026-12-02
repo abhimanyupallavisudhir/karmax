@@ -231,7 +231,7 @@ export const PLATFORM_API_CATALOG = {
     'GET /api/repository-access-requests?taskId=&organizationId= (GitHub access a task\'s creator lacks to a repository it must open a pull request on; asked of the repository\'s GitHub admins in the organization)',
     'POST /api/repository-access-requests/:id/resolve?organizationId= (a routed person who is still an admin of the repository on GitHub: body {action: approve|deny|dismiss}; dismiss only silences the request; approve adds the creator as a collaborator with write access, accepts the invitation as them and retries the task)',
     'POST /api/authorization/escalation-targets?projectId= (who can grant a package; body {authorization}; answers missingCapabilities, eligible users/teams/Avatārs/groups and `summon`)',
-    'GET|POST /api/authorization-requests (GET by taskId; POST ?projectId= body {target: {kind: task, taskId, participant?, queueAfterApproval?}, authorization, audience, reason?} routes an over-authorization request; only the task creator — the person, or the agent whose task created it)',
+    'GET|POST /api/authorization-requests (GET by taskId: a pending one has `ask` {question, detail}, what it grants in words; POST ?projectId= body {target: {kind: task, taskId, participant?, queueAfterApproval?}, authorization, audience, reason?} routes an over-authorization request; only the task creator — the person, or the agent whose task created it)',
     'POST /api/authorization-requests/:id/resolve?organizationId= (routed user delegate or authorizer Avatar: body {action: approve|deny|dismiss}; dismiss only silences the request)',
     'POST /api/agent/collaboration/request',
   ],
