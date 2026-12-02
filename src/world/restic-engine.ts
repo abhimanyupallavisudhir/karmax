@@ -14,6 +14,7 @@ import { REPOSITORY_ROUTE, RepositoryTokens, parseRepositoryName, repositoryName
   type RepositoryAccess } from './resource-repository.js';
 import { RESTIC_VERSION, hostResticBinary, resticFailure, runHostRestic, streamHostRestic, worldResticBinary, type ResticRun } from './restic.js';
 import { ensureWorldExcluded } from './secret-exclude.js';
+import { scheduleResticCacheTrim } from './restic-cache.js';
 import { ResourceKeptChangingError } from './resource-conflict.js';
 import type { SnapshotVerification } from './resources.js';
 import type { World, WorldHandle } from './types.js';
@@ -656,7 +657,10 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
       ...(this.deps.cacheDir ? { RESTIC_CACHE_DIR: this.deps.cacheDir } : {}), GOMAXPROCS: String(HOST_CORES) };
     const run = streamHostRestic([...(this.deps.cacheDir ? [] : ['--no-cache']), 'dump', '--no-lock', snapshot, `/${file.replace(/^\/+/, '')}`], env);
     return { stream: run.stdout, stop: run.stop,
-      done: run.done.then((result) => { if (result.code !== 0) throw resticFailure(result, 'reading the resource'); }) };
+      done: run.done.then((result) => {
+        this.trimCache();
+        if (result.code !== 0) throw resticFailure(result, 'reading the resource');
+      }) };
   }
 
   /** Split a snapshot of a whole resource into parts, one per top-level
@@ -1274,7 +1278,15 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
         .catch((error) => { if (cancelled) throw cancelled; throw error; });
       if (cancelled) throw cancelled;
       return run;
-    } finally { if (watch) clearInterval(watch); }
+    } finally {
+      if (watch) clearInterval(watch);
+      this.trimCache();
+    }
+  }
+
+  /** Restic never bounds a repository's cache while it is in use (src/world/restic-cache.ts). */
+  private trimCache(): void {
+    if (this.deps.cacheDir) void scheduleResticCacheTrim(this.deps.cacheDir);
   }
 
   /** Run restic in a remote world as a durable job. An activity retried while
