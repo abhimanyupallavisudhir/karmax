@@ -9,8 +9,14 @@
  * (tools listed without a token, calls need one); Microsoft Learn and
  * gitmcp.io speak only 2025 revisions (gitmcp answers server/discover with
  * HTTP 400 "Mcp-Session-Id header is required", which must fall back).
+ *
+ * tavya's own /mcp with a personal access token (Profile → Apps and tokens):
+ *
+ *   KARMAX_RUN_LIVE=1 KARMAX_LIVE_TAVYA_TOKEN=tvp_… [KARMAX_LIVE_TAVYA_URL=https://tavya.io] [KARMAX_LIVE_TAVYA_PROJECT=proj_…] \
+ *     npx vitest run tests/mcp-live.test.ts -t "tavya's /mcp"
  */
 import { afterEach, describe, expect, it } from 'vitest';
+import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -72,4 +78,26 @@ describe.skipIf(!live)('live MCP servers', () => {
       } finally { await client.close(); }
     }, 120_000);
   });
+});
+
+const tavyaToken = process.env.KARMAX_LIVE_TAVYA_TOKEN;
+describe.skipIf(!live || !tavyaToken)("tavya's /mcp", () => {
+  it('speaks 2026-07-28 to an SDK v2 client and types search_tasks', async () => {
+    const url = new URL('/mcp', process.env.KARMAX_LIVE_TAVYA_URL ?? 'https://tavya.io');
+    const client = new Client({ name: 'tavya-live-check', version: '1' }, { versionNegotiation: { mode: 'auto' } });
+    await client.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: { authorization: `Bearer ${tavyaToken}` } } }));
+    try {
+      expect(client.getProtocolEra()).toBe('modern');
+      const tools = (await client.listTools()).tools;
+      const search = tools.find((tool) => tool.name === 'search_tasks');
+      expect(search?.outputSchema, 'search_tasks has an outputSchema').toBeTruthy();
+      expect(search?.annotations?.readOnlyHint).toBe(true);
+      const projectId = process.env.KARMAX_LIVE_TAVYA_PROJECT ?? 'proj_mslcziw9448362c77d'; // tavya's own project
+      const result = await client.callTool({ name: 'search_tasks', arguments: { projectId, query: 'is:open' } });
+      expect(result.isError, JSON.stringify(result.content).slice(0, 300)).toBeFalsy();
+      const structured = result.structuredContent as { total?: number; tasks?: unknown[] } | undefined;
+      expect(typeof structured?.total).toBe('number');
+      expect(Array.isArray(structured?.tasks)).toBe(true);
+    } finally { await client.close(); }
+  }, 60_000);
 });
