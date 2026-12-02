@@ -22,6 +22,7 @@ function extractFunction(name: string): string {
 const S: Record<string, any> = {};
 const context = vm.createContext({
   S, esc: (v: unknown) => String(v), ICON: { trash: '' }, triggerSummary: () => 'Daily',
+  unreadRow: () => '', attentionChip: () => '', rowAskHtml: () => '',
   runSubRow: (r: any) => `<run ${r.id} ${r.lastView?.status}>`,
 });
 vm.runInContext([extractFunction('seriesRuns'), extractFunction('seriesRow')].join('\n'), context);

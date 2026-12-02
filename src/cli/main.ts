@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import process from 'node:process';
 import { parseArgs } from 'node:util';
 import { Api, resolveServer } from './api.js';
@@ -8,7 +9,7 @@ import { Workspace } from './workspace.js';
 import { login, logout, logoutEverywhere, token, whoami } from './commands/auth.js';
 import { clone, diff, pull, push, status } from './commands/sync.js';
 import { env, run, secrets, setup } from './commands/env.js';
-import { attach, openUrl, projects, projectUrl, resolveTask, resume, task, taskUrl, todo } from './commands/tasks.js';
+import { attach, fork, openUrl, projects, projectUrl, resolveTask, resume, task, taskUrl, todo } from './commands/tasks.js';
 import { importProject } from './commands/import.js';
 import { add, untrack } from './commands/track.js';
 import { diagnose, exec, preview } from './commands/world.js';
@@ -67,6 +68,9 @@ Tasks
                                          processes, stderr): read-only, before reaching for exec
   exec [<task>] -- <command>             Run one command in the task's cloud world
   preview [<task>] [--port <n>]          Open a port of the task's world in the browser
+  fork [<task>] [--at <message id>]      A new task whose agent remembers this one's conversation, whole or
+                                         up to a message (its ids: api GET /api/tasks/<id>/conversation);
+                                         at your own message, sends it again. --prompt <text> | --draft, --role
   resume [<task>] [--fork]               Continue the task's agent conversation here (Claude Code, Codex)
 
 Account
@@ -93,7 +97,7 @@ const OPTIONS = {
   data: { type: 'string', short: 'd', multiple: true }, list: { type: 'boolean' }, yes: { type: 'boolean', short: 'y' }, port: { type: 'string' },
   cwd: { type: 'string' }, 'git-via-tavya': { type: 'boolean' }, secret: { type: 'string', multiple: true },
   skip: { type: 'string', multiple: true }, github: { type: 'string' }, 'dry-run': { type: 'boolean' }, repository: { type: 'string' },
-  key: { type: 'string' }, subject: { type: 'string' }, template: { type: 'string' }, everywhere: { type: 'boolean' }, you: { type: 'boolean' }, body: { type: 'string' }, 'body-file': { type: 'string' }, title: { type: 'string' },
+  key: { type: 'string' }, subject: { type: 'string' }, template: { type: 'string' }, everywhere: { type: 'boolean' }, you: { type: 'boolean' }, at: { type: 'string' }, body: { type: 'string' }, 'body-file': { type: 'string' }, title: { type: 'string' },
   computer: { type: 'string' }, cpu: { type: 'string' }, memory: { type: 'string' }, disk: { type: 'string' }, region: { type: 'string' }, network: { type: 'string' },
 } as const;
 
@@ -197,6 +201,12 @@ async function dispatch(command: string, args: string[], flags: Record<string, a
       }
       const taskId = args[0] && /^task[_-]/.test(args[0]) ? args[0] : (await resolveTask(client, args[0], workspace)).taskId;
       return attach(server, taskId, { token: await client.token() });
+    }
+    case 'fork': {
+      const client = await api();
+      await fork(client, (await resolveTask(client, args[0], workspace)).taskId, out, { role: flags.role, at: flags.at,
+        draft: Boolean(flags.draft), prompt: flags['prompt-file'] ? fs.readFileSync(flags['prompt-file'], 'utf8') : flags.prompt });
+      return 0;
     }
     case 'diagnose': {
       const client = await api();

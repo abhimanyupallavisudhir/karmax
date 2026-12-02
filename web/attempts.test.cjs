@@ -54,6 +54,9 @@ global.attentionChip = () => '';
 global.rowAskHtml = () => '';
 global.projectLabel = () => '';
 global.taskHasUnreadAsk = () => false;
+global.unreadRow = () => '';
+global.rowAsk = () => undefined;
+global.rowOwnAsk = () => undefined;
 global.markTaskAsksRead = () => {};
 global.ICON = { fork: '', trash: '', close: '' };
 for (const name of ['rowTime', 'fmtWhen', 'rowWhen', 'awaitingApproval', 'awaitingApprovalStatus', 'restingAvatar', 'taskRow', 'taskFormTitle',

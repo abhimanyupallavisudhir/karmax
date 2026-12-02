@@ -73,6 +73,9 @@ import { manifest } from '../contrib/manifests.js';
 import { LOCAL_WORLD_KINDS, NO_COMPUTER, isComputerless, machineShape, runsOnHost } from '../domain/computer.js';
 import { projectSettingsFor, globalSettingsFor, settingsToProjectConfig, resolveParams, effectiveRepos } from '../platform/params.js';
 import { defaultProvider } from '../agent/adapters.js';
+import { exportLocalOpenCodeSession } from '../agent/fork-at.js';
+import { hostAcpSessionFile, readHostAcpSession } from '../agent/remote-acp.js';
+import { validAcpSessionId } from '../agent/remote-process.js';
 import { findProviderSession } from '../agent/fork.js';
 import { localCodexFiles } from '../agent/codex-history-files.js';
 import { validCodexSessionId } from '../agent/codex-history.js';
@@ -107,7 +110,7 @@ import { attemptKey, filesViewOpens, linkedTaskView, listTaskBranchViews, projec
 import { CHANGE_LIMITS, FileConflictError, ProjectFileChanges, type FileChange, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
 import { createFileShare, currentFileShare, projectFileShares, publicFileShare, publicFilesHtml, revokeFileShare, type FileShare } from './file-sharing.js';
 import { cliVersionOf, olderVersion } from '../domain/cli-version.js';
-import { ResourceTooLargeError, WorkspaceConflict, WorldNotRunningError } from '../world/resources.js';
+import { ResourceTooLargeError, WorkspaceConflict, WorldNotRunningError, changesToPublish, reviewedResource } from '../world/resources.js';
 import { acpModels, ANTIGRAVITY_MODELS, KIMI_CODE_MODELS, claudeModelCatalog, claudeModels, codexModelCatalog, codexModels, KIMI_HARNESS_MODELS, opencodeModels,
   openCodeKeyModels, openCodeLoginModels, mergeModels,
   modelDiscoveryFailureReason, type ModelCatalog } from '../agent/models.js';
@@ -635,6 +638,19 @@ async function storedConversationSession(store: Store, taskId: string, intentId:
     if (source) return { id, provider, home: home ?? providerHomeFromSessionFile(provider, source), source };
   }
   return { id, provider: hinted ?? metadataProvider, home };
+}
+
+/** An OpenCode agent's session, which is kept as its export (a cloud world's)
+ * or in this machine's own OpenCode: `opencode import` takes it as it is. */
+async function storedOpenCodeSession(store: Store, taskId: string, role: string):
+  Promise<{ id: string; available: boolean; read: () => Promise<Buffer | undefined> } | undefined> {
+  const id = (await store.kvGet(`session:${taskId}:${role}`)) || undefined;
+  let meta: { provider?: string; home?: string } = {};
+  try { meta = JSON.parse((await store.kvGet(`sessionmeta:${taskId}:${role}`)) ?? '{}'); } catch { /* legacy metadata */ }
+  if (!id || meta.provider !== 'opencode' || !validAcpSessionId(id)) return undefined;
+  const kept = fs.existsSync(hostAcpSessionFile('opencode', id));
+  return { id, available: kept || !store.hosted,
+    read: async () => readHostAcpSession('opencode', id) ?? (store.hosted ? undefined : await exportLocalOpenCodeSession(meta.home || undefined, id)) };
 }
 
 function requestHeaders(headers: Record<string, string | string[] | undefined>): Headers {
@@ -5866,25 +5882,27 @@ export class Gateway {
         if (!task || !this.deps.resources) return this.json(res, task ? 503 : 404, { error: task ? 'project resources are unavailable' : 'task not found' });
         const summaries = [];
         const review = await store.resourceReview(task.id);
-        const metadataOnly = url.searchParams.get('summary') === 'metadata';
-        const world = metadataOnly ? await store.currentWorld(task.id) as import('../world/types.js').WorldHandle | undefined : undefined;
-        const leases = world ? await store.listResourceLeases(world.id, world.generation ?? 1) : [];
         const candidates = (await store.listResourceCandidates(task.id));
-        const candidateAttachments = new Set(candidates.map((candidate) => candidate.attachmentId));
-        for (const resource of (await store.listResourceAttachments(task.projectId))) {
-          if (candidateAttachments.has(resource.id)) continue;
-          if (resource.access !== 'write' || resource.target.kind !== 'path') continue;
-          if (metadataOnly) {
-            if (resource.publish === 'review' && leases.some((lease) => lease.attachmentId === resource.id && lease.state === 'active'))
-              summaries.push({ resource: redactResource(resource), pendingInspection: true });
-            continue;
-          }
-          try { summaries.push({ resource: redactResource(resource), summary: await this.deps.resources.summarize(task.id, resource.id) }); }
-          catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            summaries.push(message.includes('no active lease')
-              ? { resource: redactResource(resource), discarded: true }
-              : { resource: redactResource(resource), error: message });
+        // Only what Review decides on: resources whose files this task changed
+        // (and any that could not be compared). `summary=metadata` is what the
+        // task's world held when last saved; without it, it is inspected now.
+        if (url.searchParams.get('summary') === 'metadata') {
+          for (const { resource, ...changes } of await this.deps.resources.reviewChanges(task.id))
+            summaries.push({ resource: redactResource(resource), ...changes,
+              ...(changes.summary || changes.error ? {} : { pendingInspection: true }) });
+        } else {
+          const proposed = new Set(candidates.map((candidate) => candidate.attachmentId));
+          for (const resource of (await store.listResourceAttachments(task.projectId))) {
+            if (proposed.has(resource.id) || !reviewedResource(resource)) continue;
+            try {
+              const summary = await this.deps.resources.summarize(task.id, resource.id);
+              if (changesToPublish(summary)) summaries.push({ resource: redactResource(resource), summary });
+            } catch (error) {
+              const message = error instanceof Error ? error.message : String(error);
+              summaries.push(message.includes('no active lease')
+                ? { resource: redactResource(resource), discarded: true }
+                : { resource: redactResource(resource), error: message });
+            }
           }
         }
         for (const candidate of candidates) {
@@ -7885,7 +7903,13 @@ export class Gateway {
           const objects = this.deps.objects ?? new LocalObjectStore(paths().objects);
           const boundId = url.searchParams.get('exportId');
           let data: Buffer, filename: string, source: string, warnings: PanagentWarning[] = [];
-          if (boundId) {
+          const openCode = boundId ? undefined : await storedOpenCodeSession(store, taskId, requestedRole);
+          const openCodeData = await openCode?.read();
+          if (openCode && openCodeData) {
+            data = openCodeData;
+            filename = `opencode-${openCode.id}.json`;
+            source = 'native';
+          } else if (boundId) {
             const exported = await readCodexConversationExport(objects, taskId, requestedRole, boundId, store);
             ({ data, filename, source, warnings } = exported);
           } else {
@@ -7914,7 +7938,7 @@ export class Gateway {
           data = (await (await this.taskSecrets(taskId)).refresh()).mask(data);
           const warningsHeader = conversionWarningsHeader(warnings);
           res.writeHead(200, {
-            'content-type': 'application/x-ndjson; charset=utf-8',
+            'content-type': filename.endsWith('.json') ? 'application/json; charset=utf-8' : 'application/x-ndjson; charset=utf-8',
             'content-disposition': `attachment; filename="${filename}"`,
             'content-length': String(data.length),
             'cache-control': 'private, no-store',
@@ -8088,6 +8112,12 @@ export class Gateway {
             } catch { /* ignore */ }
           }
           const spec = agents?.[role];
+          const openCode = await storedOpenCodeSession(store, id, role);
+          if (openCode) {
+            out[role] = { id: openCode.id, provider: 'opencode', ...(model ? { model } : {}), ...(effort ? { effort } : {}),
+              ...(home ? { home } : {}), ...(openCode.available ? { downloadable: true, filename: `opencode-${openCode.id}.json` } : {}) };
+            continue;
+          }
           try {
             const stored = (await storedConversationSession(store, id, t?.intentId, role, spec?.provider ?? provider, metadataOnly));
             const resolvedProvider = stored.provider ?? spec?.provider ?? provider;
@@ -12134,6 +12164,7 @@ export class Gateway {
         if (this.deps.worldAccess) { const access = await this.deps.worldAccess.open(taskId, handle); return { world: access.world, release: () => access.release(false) }; }
         return { world: await this.deps.worlds.open(handle), release: async () => {} };
       },
+      noteWorldEdit: async (taskId, paths) => { await this.deps.resources?.noteEdited(taskId, paths); },
       afterPush: async (projectId, place) => {
         if (place.role === 'project-wiki') await this.deps.api.followProjectWikiRemote(projectId);
       } });
