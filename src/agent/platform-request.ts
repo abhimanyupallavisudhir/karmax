@@ -19,7 +19,7 @@ export async function turnPlatformRequest(options: {
         const chunk = await reader.read();
         if (chunk.done) break;
         bytes += chunk.value.byteLength;
-        if (bytes > 2 * 1024 * 1024) throw new Error('platform response exceeds 2 MiB; narrow or paginate the request');
+        if (bytes > platformResponseLimit(options.path)) throw new Error(`platform response exceeds ${platformResponseLimit(options.path) / 1024 / 1024} MiB; narrow or paginate the request`);
         chunks.push(chunk.value);
       }
     } catch (error) { await reader.cancel().catch(() => {}); throw error; }
@@ -29,6 +29,11 @@ export async function turnPlatformRequest(options: {
   const value = response.headers.get('content-type')?.includes('json') && text ? JSON.parse(text) : text;
   if (!response.ok) throw new Error((value as any)?.error ?? `HTTP ${response.status}`);
   return value;
+}
+
+/** The most the agent reads of one gateway answer: an app's resource (up to 8 MB, as base64 in JSON) may be larger than anything else. */
+export function platformResponseLimit(path: string): number {
+  return /^\/api\/connections\/[^/]+\/resources\/read$/.test(path) ? 12 * 1024 * 1024 : 2 * 1024 * 1024;
 }
 
 /**

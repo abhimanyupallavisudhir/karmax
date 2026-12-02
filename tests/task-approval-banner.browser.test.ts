@@ -50,9 +50,11 @@ it('shows what a task waiting for approval asks for on its form, and Approve or 
     await step('its form shows what it asks for, who asks and why', async () => {
       await page.goto(`${g.url}/acme/website/tasks/${verify.task.num}`);
       await band.waitFor();
-      expect(await band.locator('.tf-approval-what').innerText()).toMatch(new RegExp(`^#${releaseNum}\\s+asks for\\s+Developer · Website$`));
+      expect((await band.locator('.tf-approval-what').innerText()).trim())
+        .toBe(`Let #${releaseNum}'s agent start #${verify.task.num} as Developer in Website?`);
       expect(await band.locator('.tf-approval-reason').innerText()).toBe('Message the release task when the deploy is verified.');
-      expect(await band.locator('.chip').first().getAttribute('title')).toBe('Adds task:conversation:message');
+      expect(await band.locator('.approval-request-ask').getAttribute('title'))
+        .toBe('Access: Developer in Website\nAdds: task:conversation:message');
       if (shots) await page.screenshot({ path: path.join(shots, 'task-approval-banner.png') });
     });
 

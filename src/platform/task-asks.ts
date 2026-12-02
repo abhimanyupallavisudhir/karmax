@@ -34,9 +34,12 @@ export type DecideRequest = (raw: RawRequest) => Promise<Pick<RequestRecord, 'ma
  * credential, authorization and repository-access requests not ignored; open
  * app connections; spend requests waiting on approval or funding. Read from
  * each request's own record, never copied: deciding, ignoring or withdrawing
- * one changes it here. `decide` adds the reader's part to each open one.
+ * one changes it here. `decide` adds the reader's part to each open one;
+ * `authorizationTitle` words an authorization request as everywhere else
+ * (KarmaxApi.authorizationAskOf).
  */
-export async function taskRequests(store: Store, organizationId: string, taskId: string, decide?: DecideRequest): Promise<RequestRecord[]> {
+export async function taskRequests(store: Store, organizationId: string, taskId: string, decide?: DecideRequest,
+  authorizationTitle?: (request: AuthorizationRequest) => Promise<string>): Promise<RequestRecord[]> {
   const records: RequestRecord[] = [];
   const actor = (by?: string) => !by ? undefined : by.includes(':') ? by : `user:${by}`;
   const decided = (resolution?: { action: string; by: string; at: number }) => resolution
@@ -60,7 +63,9 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
   }
   for (const request of await read(() => new AuthorizationRequests(store, organizationId).requests({ taskId }))) {
     if (request.target.kind !== 'task') continue;
-    await push({ kind: 'authorization', id: request.id, title: `Authorize this task as ${request.authorization.level}`, why: request.reason,
+    const fallback = `Authorize this task as ${request.authorization.level}`;
+    const title = (await authorizationTitle?.(request).catch(() => undefined)) ?? fallback;
+    await push({ kind: 'authorization', id: request.id, title, why: request.reason,
       state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
       ...decided(request.resolution), createdAt: Number((request as { createdAt?: number }).createdAt ?? 0) }, { kind: 'authorization', request });
   }
