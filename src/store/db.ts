@@ -6224,6 +6224,34 @@ export class Store {
     return undefined;
   }
 
+  /** The person a task acts for, as whom it calls Avatārs (wiki features/avatars
+   * § Who calls an Avatār): whose authority it uses — its delegation's person —
+   * or, when an Avatār backs its authority instead, the person it was called for
+   * (`_authorization.calledFor`). A task with neither (one from before, a
+   * sub-task of an Avatār's fork) acts for the person behind whoever made it: a
+   * person, or the task whose agent did. Undefined for a task tavya made for
+   * nobody (GitHub recovery): it acts for no person. */
+  async taskPersonUserId(taskId: string): Promise<string | undefined> {
+    let task = (await this.getTaskShallow(taskId));
+    const visited = new Set<string>();
+    while (task && !visited.has(task.id)) {
+      visited.add(task.id);
+      const authorization = task.params?._authorization as { delegationId?: unknown; calledFor?: unknown } | undefined;
+      if (typeof authorization?.delegationId === 'string') {
+        // Its person stays its person once the delegation is withdrawn (it then acts for nobody at all).
+        const person = (await this.humanDelegationRow(authorization.delegationId))?.record?.humanUserId;
+        if (typeof person === 'string' && person) return person;
+      }
+      if (typeof authorization?.calledFor === 'string' && authorization.calledFor) return authorization.calledFor;
+      const creator = task.createdBy;
+      if (creator?.kind === 'user') return creator.userId;
+      if (creator?.kind === 'task-agent') task = (await this.getTaskShallow(creator.taskId));
+      else if (creator?.kind === 'avatar') task = (await this.getTaskShallow(creator.avatarId));
+      else return undefined;
+    }
+    return undefined;
+  }
+
   private async expandPrincipal(principal: ProjectPrincipalRef, projectId: string): Promise<string[]> {
     if (principal.kind === 'user') return [principal.userId];
     if (principal.kind === 'team') return ((await this.listTeamMemberships(principal.teamId))).map((m) => m.userId);

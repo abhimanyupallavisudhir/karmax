@@ -127,6 +127,39 @@ describe('autonomous project', () => {
       params: { 'agent:do': { resumeFrom: { taskId: autonomy.avatarTaskId, role: 'do' } } } })).rejects.toThrow(/can't be forked as a task’s agent/);
   });
 
+  it('lets the judge decide for the CEO’s agents’ tasks, as the person behind the CEO; never for a task tavya made for nobody', async () => {
+    const f = await fixture();
+    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id);
+    // A task's agent, as a turn mints it: with its task's human delegation.
+    const turnToken = async (taskId: string) => {
+      const stored = (await f.store.getTask(taskId))!.params._authorization as { principal: string; delegationId?: string; capabilities: string[] };
+      return (await f.tokens.mint({ taskId, profileId: 'do', role: 'do', principal: stored.principal, projectId: f.project.id,
+        organizationId: 'org_personal', ceiling: stored.capabilities, grantorCaps: stored.capabilities,
+        ...(stored.delegationId ? { delegationId: stored.delegationId } : {}) })).token;
+    };
+    const atWork = (task: { id: string; title: string; workflow: string }) => f.store.saveView(task.id, { taskId: task.id, title: task.title,
+      workflow: task.workflow, stage: 'do', status: 'active', messages: [], actions: [], state: {} } as any);
+    // The CEO makes a developer-level task; its agent asks for more: the judge decides, for the owner.
+    const work = await f.api.createTask(await turnToken(autonomy.coordinatorTaskId), { projectId: f.project.id, draft: true,
+      prompt: 'Ship the landing page', authorization: { level: 'developer', scope: 'projects', projectIds: [f.project.id] } });
+    expect(await f.store.taskPersonUserId(work.id)).toBe('owner');
+    await atWork(work);
+    // (The CEO, at work and holding it, is asked first; the judge can decide it too.)
+    expect((await f.api.permissionGrantorsFor(await turnToken(work.id), { capabilities: ['review:approve'] })).avatars.map((avatar) => avatar.id))
+      .toEqual([autonomy.avatarTaskId]);
+    // GitHub recovery acts for no person: its asks go to people, never to the judge.
+    const { token: system } = await f.tokens.mintPrincipal('system:github-recovery', ['*'], f.project.id, 60_000, 'org_personal');
+    const repair = await f.api.createTask(system, { projectId: f.project.id, draft: true, prompt: 'Repair the workflow' });
+    expect(await f.store.taskPersonUserId(repair.id)).toBeUndefined();
+    await atWork(repair);
+    const held = await f.authorization.capabilities('user:dev', f.project.id, 'org_personal');
+    const agent = (await f.tokens.mint({ taskId: repair.id, profileId: 'do', role: 'do', principal: 'system:github-recovery',
+      projectId: f.project.id, organizationId: 'org_personal', ceiling: held, grantorCaps: held })).token;
+    expect((await f.api.permissionGrantorsFor(agent, { capabilities: ['review:approve'] })).avatars).toEqual([]);
+    await expect(f.api.requestPermission(agent, { capabilities: ['review:approve'], reason: 'Approve the fix',
+      audience: [`avatar:${autonomy.avatarTaskId}`] })).rejects.toThrow(/no person is behind it/);
+  });
+
   it('keeps a budget someone already chose', async () => {
     const f = await fixture();
     await f.store.setSettings(f.project.id, 'payments', { budget: 0, currency: 'eur' });
