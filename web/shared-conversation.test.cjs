@@ -26,6 +26,7 @@ global.mathjaxEnabled = () => false;
 global.renderMessageBody = (t) => global.esc(t);
 global.renderAgentMessageBody = (t) => global.esc(t);
 global.messageCopyButton = () => '';
+global.messageForkButton = () => '';
 global.explainMessageAffordance = () => '';
 global.conversationTimeHtml = () => '';
 global.resourceReviewPlaceholder = () => '';

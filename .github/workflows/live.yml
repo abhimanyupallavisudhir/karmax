@@ -101,7 +101,7 @@ jobs:
     needs: plan
     if: github.ref == 'refs/heads/master' && needs.plan.outputs.models == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     environment: live
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -117,6 +117,14 @@ jobs:
       # Claude Code and Codex: high effort thinks more than low (about $0.03).
       # OpenCode's cases need the OpenRouter key, so they run in `gateways`.
       - run: npx vitest run tests/effort-live.test.ts
+        if: ${{ !cancelled() }}
+        env:
+          KARMAX_RUN_LIVE: '1'
+          ANTHROPIC_API_KEY: ${{ secrets.LIVE_ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.LIVE_OPENAI_API_KEY }}
+      # Claude Code, Codex and OpenCode forked at a message, in local worlds:
+      # what came after the cut is gone, a tool's result stays (a few cents).
+      - run: npx vitest run tests/fork-at-live.test.ts
         if: ${{ !cancelled() }}
         env:
           KARMAX_RUN_LIVE: '1'

@@ -26,7 +26,7 @@ function section(value) {
     policyTip: (text) => `<button class="info-dot" title="${text}">ⓘ</button>`,
     audienceComboHtml: (className, value) => `<input class="${className}" value="${value}">`,
   });
-  vm.runInContext(`${constant('AVATAR_DISCLAIMER')}\n${constant('AVATAR_ROLE_CHOICES')}\n${fn('avatarSectionHtml')}`, context);
+  vm.runInContext(`${constant('AVATAR_DISCLAIMER')}\n${constant('AVATAR_CALLERS_TIP')}\n${constant('AVATAR_ROLE_CHOICES')}\n${fn('avatarSectionHtml')}`, context);
   return context.avatarSectionHtml(value);
 }
 
@@ -37,6 +37,8 @@ test('the form’s Avatar row: the setting, its red risk label and full disclaim
   assert.match(off, /<span class="risk-chip">! At your own risk<\/span><button class="info-dot" title="Forks of an Avatār act with its authorization/);
   assert.match(off, /class="tf-avatar-options" hidden/);
   assert.match(off, /class="tf-avatar-callers" value="@project"/, 'callable by the project by default');
+  // Callable by lists people, and says so in one line: an agent's task is its person's.
+  assert.match(off, /<span class="tb-label">Callable by <button class="info-dot" title="People; their agents’ tasks count as them.">ⓘ<\/button><\/span>/);
   const on = section({ callableBy: ['@maintainers', 'user:dev'], forksMayBeAvatars: true });
   assert.match(on, /id="tf-avatar" checked/);
   assert.match(on, /class="tf-avatar-options" >/);
@@ -73,10 +75,12 @@ test('the project’s Avatār shows one set of switches: what it does, not "Fork
 
 test('the form saves an Avatar only once its risk is acknowledged, and offers saving one without running', () => {
   assert.match(app, /const avatar = avatarCommitted \? readAvatarSection\(\$\('#tf-body'\)\) : undefined;/);
-  assert.match(app, /<button class="btn" id="tf-save-avatar" \$\{values\.avatar \? '' : 'hidden'\}>Save as Avatār without running<\/button>/);
+  assert.match(app, /<button class="btn" id="tf-save-avatar" hidden title="[^"]+">Save as Avatār<span class="kbd">/);
   assert.match(app, /\$\('#tf-save-avatar'\)\?\.addEventListener\('click', \(\) => submitCommitted\(true\)\);/);
   // The primary button runs the task — except on the store Avatār's form, which only ever saves it.
   assert.match(app, /\$\('#tf-queue'\)\.addEventListener\('click', \(\) => submitCommitted\(judgeForm\)\);/);
+  // Ticked, Save as Avatār is the primary button and ⌘/Ctrl+Enter.
+  assert.match(app, /if \(action === 'submit'\) submitCommitted\(judgeForm \|\| avatarSaves\(\)\);/);
   assert.match(fn('confirmAvatar'), /Avatārs automatically grant their authorizations to their future forks\./);
   assert.match(fn('confirmAvatar'), /Don’t show this again/);
 });

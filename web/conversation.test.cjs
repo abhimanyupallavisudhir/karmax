@@ -26,6 +26,7 @@ let mathPreference = true;
 global.mathjaxEnabled = () => mathPreference;
 global.renderMessageBody = (t) => global.esc(t);
 global.messageCopyButton = () => '';
+global.messageForkButton = () => '';
 global.hostLocal = () => true;
 global.siteName = () => 'tavya';
 global.ICON = { more: '<svg></svg>', form: '<svg data-icon="file"></svg>' };

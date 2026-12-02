@@ -1837,6 +1837,9 @@ export interface AgentSpec {
   resumeFrom?: {
     taskId?: string;
     role?: string;
+    /** Fork `taskId` at this message of its conversation, not whole: after the
+     * turn that said it, or before someone else's message (`forkCut`). */
+    at?: string;
     /** A native provider id when the Karmax console is host-local. A public
      * share URL (src/agent/conversation-shares.ts) given here is read when the task
      * is saved and replaced by `upload` (src/agent/conversation-sources.ts). */
