@@ -13,7 +13,7 @@ function setup() {
   const KarmaxMarkdown = { renderMarkdown: String, parseForm: (source: string) => ({ form: JSON.parse(source) }), renderForm: () => '<form class="ask-form"></form>' };
   const context = vm.createContext({ S, KarmaxMarkdown, siteName: () => 'tavya', esc: String, credentialRequestTaskLink: () => '',
     authorizationSummary: () => 'Developer', policyTip: () => '', sortVaultItems: (v: any) => v });
-  for (const name of ['mayApproveRequest', 'mayDenyRequest', 'waitingOnHtml', 'decidedByHtml', 'credentialChoices', 'credentialRequestRows', 'requestReasonLine', 'permissionAskHtml', 'permissionRequestRows', 'authorizationRequestRows', 'repositoryAccessRequestRows', 'connectionAccountNames', 'connectionRows', 'subTaskAskLine', 'ignoredChip', 'ignoreRequestButton', 'elicitationRows', 'conversationApprovalRequests', 'resourceReviewNeedsAction']) {
+  for (const name of ['mayApproveRequest', 'mayDenyRequest', 'waitingOnHtml', 'decidedByHtml', 'credentialChoices', 'credentialRequestRows', 'requestReasonLine', 'permissionAskHtml', 'permissionRequestRows', 'requestedCredentialIds', 'authorizationAskHtml', 'authorizationApproveLabel', 'authorizationApproveTip', 'authorizationRequestRows', 'repositoryAccessRequestRows', 'connectionAccountNames', 'connectionRows', 'subTaskAskLine', 'ignoredChip', 'ignoreRequestButton', 'elicitationRows', 'conversationApprovalRequests', 'resourceReviewNeedsAction']) {
     vm.runInContext(fn(name), context);
   }
   return context;
