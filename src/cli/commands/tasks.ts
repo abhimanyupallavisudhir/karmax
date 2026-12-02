@@ -121,13 +121,13 @@ const PROVIDER_NAMES: Record<string, string> = { e2b: 'E2B', daytona: 'Daytona',
   agent37: 'Agent37', any: 'Any', none: 'No computer', worktree: 'This machine', container: 'This machine (container)' };
 const dollarsAnHour = (micros: number) => `$${(micros / 1e6).toFixed(3).replace(/0$/, '')}/h`;
 
-/** "Hetzner · 2 CPU · 4 GB · 20 GB · $0.084/h of credits — cheapest that fits". */
+/** "Hetzner · 2 CPU · 4 GB · 20 GB disk · $0.084/h of credits — cheapest that fits". */
 export function quoteLine(route: ComputerQuote): string {
   const name = PROVIDER_NAMES[route.provider] ?? route.provider;
   if (route.waits || !route.machine) return `${route.waits ? 'Waits for a computer' : name}${route.priceMicrosPerHour ? ` · up to ${dollarsAnHour(route.priceMicrosPerHour)} of credits` : ''} — ${route.reason}`;
   const { cpu, memoryMb, diskGb } = route.machine;
   const cost = route.funding === 'own' ? 'your account' : `${dollarsAnHour(route.priceMicrosPerHour ?? 0)} of credits`;
-  return `${name} · ${cpu} CPU · ${Math.round(memoryMb / 102.4) / 10} GB · ${diskGb} GB · ${cost} — ${route.reason}`;
+  return `${name} · ${cpu} CPU · ${Math.round(memoryMb / 102.4) / 10} GB · ${diskGb} GB disk · ${cost} — ${route.reason}`;
 }
 
 function computerQuery(computer: Record<string, unknown> | undefined): string {

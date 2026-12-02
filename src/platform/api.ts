@@ -10335,7 +10335,9 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       // else at what the new one costs now, where its world is. A resize must
       // not leave a task waiting at a ceiling its new size can never meet,
       // nor drop the ceiling that keeps Any from a dearer provider.
-      if (next.maxPriceMicrosPerHour == null && own.maxPriceMicrosPerHour != null && !options.priceAsGiven) {
+      // A ceiling cleared on purpose (null) is gone.
+      const cleared = (patch.computer as { maxPriceMicrosPerHour?: unknown } | null)?.maxPriceMicrosPerHour === null;
+      if (next.maxPriceMicrosPerHour == null && own.maxPriceMicrosPerHour != null && !options.priceAsGiven && !cleared) {
         const same = (['provider', 'cpu', 'memoryMb', 'diskGb', 'region'] as const).every((key) => next[key] === own[key]);
         let price = own.maxPriceMicrosPerHour;
         if (!same) {

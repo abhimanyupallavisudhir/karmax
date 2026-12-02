@@ -401,9 +401,9 @@ describe('tavya task new', () => {
     expect(await task(api, ['new', 'Try'], out, { prompt: 'x', computer: 'any', cpu: '4', 'dry-run': true }, workspace)).toBe(0);
     expect(asked.at(-1)).toBe('/api/projects/proj_1/computer-route?provider=any&cpu=4');
     expect(posted).toEqual([]);
-    expect(printed).toBe('Hetzner · 4 CPU · 8 GB · 20 GB · $0.172/h of credits — cheapest that fits');
+    expect(printed).toBe('Hetzner · 4 CPU · 8 GB · 20 GB disk · $0.172/h of credits — cheapest that fits');
     expect(quoteLine({ provider: 'e2b', funding: 'own', machine: { cpu: 2, memoryMb: 2048, diskGb: 22 }, priceMicrosPerHour: 0, reason: 'your own account' }))
-      .toBe('E2B · 2 CPU · 2 GB · 22 GB · your account — your own account');
+      .toBe('E2B · 2 CPU · 2 GB · 22 GB disk · your account — your own account');
     expect(quoteLine({ provider: 'any', waits: true, priceMicrosPerHour: 90_000, reason: 'Every computer this task can use is full (…)' }))
       .toBe('Waits for a computer · up to $0.09/h of credits — Every computer this task can use is full (…)');
   });

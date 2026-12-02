@@ -198,12 +198,12 @@ export function rankComputeOptions(needs: ComputeNeeds, options: ComputeOption[]
     if (reason) {
       rejected.push({ provider: option.provider, funding: option.funding, reason,
         ...(!misfit && option.busy ? { busy: true, ...(option.outOfCredit ? { outOfCredit: option.outOfCredit } : {}) } : {}),
-        ...(above ? { aboveCeiling: true } : {}), ...(priced ?? {}) });
+        ...(above ? { aboveCeiling: true } : {}), ...priced });
       continue;
     }
     const price = listPriceMicrosPerHour(option.provider, { ...needs, diskGb: diskHolding(option.provider, needs.diskGb, needs.holdsData?.diskGb) });
     candidates.push({ provider: option.provider, funding: option.funding,
-      ...(price != null ? { priceMicrosPerHour: price } : {}), ...(option.doubt ? { doubt: option.doubt } : {}), ...(priced ?? {}) });
+      ...(price != null ? { priceMicrosPerHour: price } : {}), ...(option.doubt ? { doubt: option.doubt } : {}), ...priced });
   }
   const rank = (candidate: ComputeCandidate): number[] => [
     candidate.provider === prefer ? 0 : 1,

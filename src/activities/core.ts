@@ -2961,7 +2961,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // (wiki features/compute-routing § Quote).
         const above = remote && executionConfig?.maxPriceMicrosPerHour != null && deps.providerConnections?.list && deps.providerConnections.managedConnections
           ? await new ComputeRouter(store, deps.providerConnections as RouterConnections).aboveCeiling(organizationId, kind, sizedFor(kind),
-            { ...(tavyaNeed ? { reachesTavya: tavyaNeed } : {}) }) : undefined;
+            tavyaNeed ? { reachesTavya: tavyaNeed } : {}) : undefined;
         if (above) { stopCancellationHeartbeat(); throw capacityFailure(above)!; }
         // A named provider: its own refusal queues the task for that account,
         // as admission's does (account-room.ts); a machine takes it off.
