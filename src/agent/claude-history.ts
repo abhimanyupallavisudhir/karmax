@@ -4,6 +4,7 @@ import { constants as bufferConstants } from 'node:buffer';
 import { claudeCwdSlug, findProviderSession } from './fork.js';
 import crypto from 'node:crypto';
 import { atomicPrivateWrite } from './codex-history-files.js';
+import { missingPoint, startsClaudePrompt } from './session-cut.js';
 import { isRemoteAgentWorld, remoteAgentHomeRelative } from './remote-process.js';
 import { worldWorkingDirectory, type World } from '../world/types.js';
 
@@ -152,17 +153,43 @@ async function firstRepair(transcript: Transcript, from: number): Promise<{ clea
  * whole. Keep native UUID chains, signed reasoning, tool results and metadata:
  * only the session identity and invalid inputs differ in this recovery copy. */
 async function writeRepairedCopy(transcript: Transcript, session: string, repaired: string, file: string): Promise<void> {
+  await writeCopy(transcript.read(0), session, repaired, file, repairToolInputs);
+}
+
+/** Copy the transcript through the end of the turn `through` names (exactly
+ * there, with `exact`) as session `next`, whatever its size (session-cut.ts).
+ * Nothing past that is copied. */
+export async function cutClaudeTranscript(source: string, file: string,
+  opts: { session: string; next: string; through: string; exact?: boolean }): Promise<void> {
+  const named = Buffer.from(opts.through);
+  let through = 0;
+  for await (const { line, end } of lines(fs.createReadStream(source), 0)) {
+    if (!through) {
+      if (line.includes(named) && parsed(line)?.uuid === opts.through) through = end;
+      if (through && opts.exact) break;
+      continue;
+    }
+    const record = parsed(line);
+    if (startsClaudePrompt(record)) break;
+    if (record?.uuid && !record.isSidechain) through = end;
+  }
+  if (!through) throw missingPoint(opts.through);
+  await writeCopy(fs.createReadStream(source, { end: through - 1 }), opts.session, opts.next, file);
+}
+
+async function writeCopy(content: AsyncIterable<Buffer>, session: string, next: string, file: string,
+  change?: (record: any) => unknown): Promise<void> {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const temporary = `${file}.${crypto.randomBytes(8).toString('hex')}.karmax-tmp`;
   const handle = await fs.promises.open(temporary, 'wx', 0o600);
   try {
     try {
-      for await (const { line, complete } of lines(transcript.read(0), 0)) {
+      for await (const { line, complete } of lines(content, 0)) {
         let out = line;
         const record = parsed(line);
         if (record && typeof record === 'object') {
-          repairToolInputs(record);
-          if (record.sessionId === session) record.sessionId = repaired;
+          change?.(record);
+          if (record.sessionId === session) record.sessionId = next;
           out = Buffer.from(JSON.stringify(record));
         }
         await handle.write(out);

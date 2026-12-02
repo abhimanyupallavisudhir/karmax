@@ -1723,9 +1723,9 @@ details.rail-widgets[open] > summary::after { transform: rotate(90deg); }
 .agent-activity time { color: currentColor; opacity: .58; font: var(--fs-10)/1.2 var(--font-ui); white-space: nowrap;  font-variant-numeric: tabular-nums; }
 
 /* A little copy control per message — faint until the bubble is hovered. */
-.msg-copy { display: inline-flex; align-items: center; justify-content: center; padding: 2px; border: 0; background: transparent; color: currentColor; opacity: 0; cursor: pointer; border-radius: 5px; transition: opacity .12s, background .12s; }
-.msg:hover .msg-copy, .msg-copy:focus-visible { opacity: .55; }
-.msg-copy:hover { opacity: 1; background: rgba(127, 127, 127, .18); }
+.msg-copy, .msg-fork { display: inline-flex; align-items: center; justify-content: center; padding: 2px; border: 0; background: transparent; color: currentColor; opacity: 0; cursor: pointer; border-radius: 5px; transition: opacity .12s, background .12s; }
+.msg:hover :is(.msg-copy, .msg-fork), :is(.msg-copy, .msg-fork):focus-visible { opacity: .55; }
+:is(.msg-copy, .msg-fork):hover { opacity: 1; background: rgba(127, 127, 127, .18); }
 .msg-copy.copied { opacity: 1; color: var(--ok, #2f9e44); }
 .msg-copy.copied::after { content: "✓"; }
 .msg-copy.copied svg { display: none; }
@@ -3327,6 +3327,10 @@ html[data-theme="dark"] .github-signin-btn:active,
 .af-resume-chosen { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: var(--fs-12); color: var(--accent); margin-top: 6px; }
 .af-resume-chosen:empty { display: none; }
 .af-resume-label { min-width: 0; }
+.fork-point-info { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; font-size: var(--fs-12); color: var(--ink-3); }
+.fork-point-info:empty { display: none; }
+.fork-point-after { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fork-point-note { color: var(--warn, var(--ink-2)); }
 .af-resume-source { color: inherit; text-decoration: underline dotted; text-underline-offset: 2px; }
 .af-resume-source:hover { text-decoration-style: solid; }
 /* Fork options each occupy their own line under the source chip. */
@@ -5341,7 +5345,7 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 .rail .project-link, .rail .folder-toggle { align-self: stretch; min-height: 36px; }
 .btn.tool { height: 32px; }
 .btn.tool.icon { width: 32px; }
-.msg-copy { min-width: 24px; min-height: 24px; }
+.msg-copy, .msg-fork { min-width: 24px; min-height: 24px; }
 @media (pointer: coarse) {
   .icon-btn, .rail-icon, .btn.tool.icon, .rail .rail-add, .rail .rail-edit-action { min-width: 44px; min-height: 44px; }
   .rail-row, .rail .project-link, .rail .folder-toggle, .btn.tool, .btn { min-height: 44px; }

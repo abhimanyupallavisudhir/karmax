@@ -4,5 +4,53 @@
     "package": "tar",
     "reason": "node-tar's UnpackSync (synchronous extraction) never completes after a failing entry: a hang, published 2026-12-01, fixed only in tar 8 (a major version). tar 7.5.22 comes only through @daytona/sdk and e2b, which use tar.create (packing an upload), never sync extraction; tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8.",
     "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-mhqm-9wj8-w7r4",
+    "package": "tar",
+    "reason": "node-tar extraction (tar.x / Unpack): symlink containment bypass (nested symlink + '..'), published 2026-12-02, fixed only in tar 8 (a major version). tar 7.5.x comes only through @daytona/sdk and e2b, which call tar.create (packing an upload), never extraction; tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-jmj2-9c5q-vw73",
+    "package": "tar",
+    "reason": "node-tar extraction (tar.x / Unpack): symlink containment bypass (entry paths ending in '/.'), published 2026-12-02, fixed only in tar 8 (a major version). tar 7.5.x comes only through @daytona/sdk and e2b, which call tar.create (packing an upload), never extraction; tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-hqgx-p3r3-2cfg",
+    "package": "tar",
+    "reason": "node-tar extraction (tar.x / Unpack): symlink escape (backslash separator on non-Windows), published 2026-12-02, fixed only in tar 8 (a major version). tar 7.5.x comes only through @daytona/sdk and e2b, which call tar.create (packing an upload), never extraction; tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-gvrf-jx37-rjv5",
+    "package": "tar",
+    "reason": "node-tar extraction (tar.x / Unpack): symlink escape ('..' after an in-archive symlink), published 2026-12-02, fixed only in tar 8 (a major version). tar 7.5.x comes only through @daytona/sdk and e2b, which call tar.create (packing an upload), never extraction; tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-6wwr-g865-f46r",
+    "package": "tar",
+    "reason": "node-tar extraction (tar.x / Unpack): nested symlink target escapes the extraction root, published 2026-12-02, fixed only in tar 8 (a major version). tar 7.5.x comes only through @daytona/sdk and e2b, which call tar.create (packing an upload), never extraction; tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-4pf9-5fpx-xmr6",
+    "package": "tar",
+    "reason": "node-tar extraction (tar.x / Unpack): symlink chain escapes the extraction directory, published 2026-12-02, fixed only in tar 8 (a major version). tar 7.5.x comes only through @daytona/sdk and e2b, which call tar.create (packing an upload), never extraction; tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-3wwj-8j6r-q339",
+    "package": "tar",
+    "reason": "node-tar extraction (tar.x / Unpack): chained symlinks resolve outside the extraction directory, published 2026-12-02, fixed only in tar 8 (a major version). tar 7.5.x comes only through @daytona/sdk and e2b, which call tar.create (packing an upload), never extraction; tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8.",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-98v3-7xjr-fg83",
+    "package": "tar",
+    "reason": "node-tar extraction (tar.x / Unpack): async extraction deadlocks on a linkpath that is an ancestor of its own path, published 2026-12-02, fixed only in tar 8 (a major version). tar 7.5.x comes only through @daytona/sdk and e2b, which call tar.create (packing an upload), never extraction; tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8.",
+    "expires": "2027-01-15"
   }
 ]
