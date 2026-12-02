@@ -8,14 +8,20 @@ function fn(name: string) {
   if (start < 0) throw new Error(`Missing ${name}`);
   return app.slice(start, app.indexOf('\n}', start) + 2);
 }
+function constant(name: string) {
+  const start = app.indexOf(`const ${name} = `);
+  if (start < 0) throw new Error(`Missing ${name}`);
+  return app.slice(start, app.indexOf(';\n', start) + 1).replace(/^const /, 'var ');
+}
 function setup() {
   const S = { approvalRequests: [], permissionRequests: [], authorizationRequests: [], repositoryAccessRequests: [], connections: [], approvalItems: [], elicitations: [], user: { id: 'user' }, projects: [] };
   const KarmaxMarkdown = { renderMarkdown: String, parseForm: (source: string) => ({ form: JSON.parse(source) }), renderForm: () => '<form class="ask-form"></form>' };
   const context = vm.createContext({ S, KarmaxMarkdown, siteName: () => 'tavya', esc: String, credentialRequestTaskLink: () => '',
     authorizationSummary: () => 'Developer', policyTip: () => '', sortVaultItems: (v: any) => v });
-  for (const name of ['mayApproveRequest', 'mayDenyRequest', 'waitingOnHtml', 'decidedByHtml', 'credentialChoices', 'credentialRequestRows', 'requestReasonLine', 'permissionAskHtml', 'permissionRequestRows', 'requestedCredentialIds', 'authorizationAskHtml', 'authorizationApproveLabel', 'authorizationApproveTip', 'authorizationRequestRows', 'repositoryAccessRequestRows', 'connectionAccountNames', 'connectionRows', 'subTaskAskLine', 'ignoredChip', 'ignoreRequestButton', 'elicitationRows', 'conversationApprovalRequests', 'resourceReviewNeedsAction']) {
+  for (const name of ['mayApproveRequest', 'mayDenyRequest', 'waitingOnHtml', 'decidedByHtml', 'credentialChoices', 'credentialRequestRows', 'requestReasonLine', 'permissionAskHtml', 'permissionRequestRows', 'requestedCredentialIds', 'authorizationAskHtml', 'authorizationApproveLabel', 'authorizationApproveTip', 'authorizationRequestRows', 'repositoryAccessRequestRows', 'connectionAccountNames', 'connectionRows', 'subTaskAskLine', 'ignoredChip', 'ignoreRequestButton', 'elicitationPolicyTip', 'elicitationRouteChip', 'elicitationRows', 'conversationApprovalRequests', 'resourceReviewNeedsAction']) {
     vm.runInContext(fn(name), context);
   }
+  for (const name of ['ELICITATION_POLICY_CHOICES', 'ELICITATION_PERSON_ONLY']) vm.runInContext(constant(name), context);
   return context;
 }
 describe('check-in pending decisions', () => {
