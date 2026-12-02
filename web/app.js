@@ -22109,6 +22109,9 @@ async function hydrateSettingsForms(scope, projectId, organizationId) {
 
 // ── Avatars (wiki features/avatars) ─────────────────────
 // What making or enabling an Avatar risks, in the same words everywhere.
+// Callable by lists people: an agent's task is judged as the person it acts
+// for (wiki features/avatars § Who calls an Avatār).
+const AVATAR_CALLERS_TIP = 'People; their agents’ tasks count as them.';
 const AVATAR_DISCLAIMER = 'Forks of an Avatār act with its authorization — its level, projects, vault credentials and its creator’s GitHub account — without anyone approving it again. Anyone it is callable by can fork it, as a task’s agent, Responder or Reviewer, and a prompt injection in anything a fork reads can steer it. Give an Avatār only what you would trust all of them with.';
 
 // The roles a fork of an Avatār may play (`params.avatar.roles`; none listed: all).
@@ -22154,7 +22157,7 @@ function avatarSectionHtml(value, judge) {
       <span class="risk-chip">! At your own risk</span>${policyTip(AVATAR_DISCLAIMER)}
     </div>
     <div class="tf-avatar-options" ${setting ? '' : 'hidden'}>
-      <span class="tb-label">Callable by</span>${audienceComboHtml('tf-avatar-callers', callers, 'Callable by')}
+      <span class="tb-label">Callable by ${policyTip(AVATAR_CALLERS_TIP)}</span>${audienceComboHtml('tf-avatar-callers', callers, 'Callable by')}
       ${judge ? judgeSectionHtml(judge) : `<span class="tb-label">Forked as</span><span class="tf-avatar-roles">${AVATAR_ROLE_CHOICES.map(([role, label]) =>
         `<label><input type="checkbox" value="${role}" ${!setting?.roles?.length || setting.roles.includes(role) ? 'checked' : ''}> ${label}</label>`).join('')}</span>
       <label class="tf-avatar-forks"><input type="checkbox" id="tf-avatar-forks" ${setting?.forksMayBeAvatars ? 'checked' : ''}> Forks can be Avatārs
