@@ -11,6 +11,9 @@
  * subtask-barrier, merge-failed (mergeOnly), turn-failed (justDo); the last two
  * record the whole closed execution. infra-retry: a Do turn fails on
  * infrastructure, waits out the first backoff and runs again (~70 s).
+ * resource-review (softwareDev or justDo): a Do turn opens its proposal, Review
+ * begins (with resource review) and a person confirms; recorded once
+ * settlement has run.
  */
 import fs from 'node:fs';
 import { ApplicationFailure } from '@temporalio/common';
@@ -33,6 +36,8 @@ const common: StubActivities = {
   agentUsesHostCapacity: async () => false, pendingServiceConnections: async () => 0,
   buildReview: async () => ({ summary: 'fixture', changedFiles: [] }), checkProposal: async () => ({ ready: true }),
   suspendWorldForRecovery: async () => {}, closePrs: async () => prs, destroyWorld: async () => {},
+  // Before #1153 it returned nothing; a history recorded then holds no count.
+  beginResourceReview: async () => undefined,
   settleResourceReview: async () => ({ settled: true }), stageResourceCandidates: async () => ({ staged: 0, failed: 0 }), pendingResourceCandidates: async () => 0, unsavedResourceCandidates: async () => [], openPr: async () => prs,
   withdrawGithubPrs: async () => ({ withdrawn: [], reconciled: prs }),
   // Landing takes the Karmax slot at once; the merge-queue wait never gets it.
@@ -46,11 +51,17 @@ const common: StubActivities = {
 };
 let turns = 0;
 const replies = (i: number) => `Reply ${i}. ${'r'.repeat(200)}`;
+// What a Review and its settlement call besides the activities above.
+const review: StubActivities = scenario !== 'resource-review' ? {} : {
+  cleanCheckoutHeads: async () => undefined,
+  integratePublishedResources: async () => [],
+};
 const counted = Object.fromEntries(Object.entries({
-  ...common,
+  ...common, ...review,
   runAgentTurn: async () => {
     if (scenario === 'turn-failed') throw ApplicationFailure.nonRetryable('agent refused the task', 'agent-error');
     if (scenario === 'infra-retry') throw ApplicationFailure.retryable('fetch failed', 'agent-infra');
+    if (scenario === 'resource-review') return { output: 'Done.', providerCompleted: true, completed: true, openPrRequested: true };
     return { output: replies(turns++), providerCompleted: true,
       ...(scenario === 'subtask-barrier' ? { waitForSubtasks: true } : {}) };
   },
@@ -75,6 +86,8 @@ const inputs: Record<string, unknown> = {
     project: { repos: ['/fixture'], worldProvider: 'e2b' } },
   'infra-retry': { taskId: workflowId, projectId: 'fixture', title: 'Infrastructure retry fixture', prompt: 'Work',
     project: { repos: ['/fixture'] }, resolveAgentEnabled: false },
+  'resource-review': { taskId: workflowId, projectId: 'fixture', title: 'Resource review fixture', prompt: 'Work',
+    project: { repos: ['/fixture'] }, resourceCandidateReview: true },
   long: { taskId: workflowId, projectId: 'fixture', title: 'Long task', prompt: `Start. ${'p'.repeat(500)}`,
     project: { repos: ['/fixture'], remote: 'pr' } },
 };
@@ -91,7 +104,13 @@ try {
   const handle = await env.client.workflow.start(workflowType, { taskQueue: env.taskQueue, workflowId, args: [inputs[scenario]] });
   const wait = async (done: () => Promise<boolean> | boolean) => {
     for (const started = Date.now(); !(await done());) {
-      if (Date.now() - started > 300_000) throw new Error(`${scenario}: timed out`);
+      const missing = ((await handle.describe()).raw.pendingActivities ?? [])
+        .find((a: any) => /is not registered/.test(a.lastFailure?.message ?? ''));
+      if (missing) throw new Error(`${scenario}: no stub for ${missing.activityType?.name}`);
+      if (Date.now() - started > 300_000) {
+        const pending = (await handle.describe()).raw.pendingActivities ?? [];
+        throw new Error(`${scenario}: timed out; pending ${JSON.stringify(pending.map((a: any) => [a.activityType?.name, a.lastFailure?.message]))}`);
+      }
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
   };
@@ -108,6 +127,11 @@ try {
     }
   } else if (scenario === 'merge-failed' || scenario === 'turn-failed') {
     await handle.result().catch(() => undefined);
+  } else if (scenario === 'resource-review') {
+    await wait(async () => { const view: any = await handle.query('view');
+      return view.stage === 'review' && view.status === 'waiting'; });
+    await handle.signal('confirm');
+    await wait(() => count('settleResourceReview') >= 1);
   } else await wait(until[scenario]!);
   if (scenario === 'subtask-barrier') {
     // A follow-up wakes the barrier, so the parked wait is followed by events

@@ -5811,7 +5811,8 @@ function inboxEventChanges(ev) {
       'credential.approval-requested', 'credential.approval-resolved', 'credential.approval-dismissed',
       'connection.requested', 'connection.resolved', 'connection.dismissed', 'permission.approval-requested', 'permission.approval-resolved', 'permission.approval-dismissed',
       'authorization.approval-requested', 'authorization.approval-resolved', 'authorization.approval-dismissed',
-      'repository-access.approval-requested', 'repository-access.approval-resolved'].includes(ev.type);
+      'repository-access.approval-requested', 'repository-access.approval-resolved',
+      'mcp.elicitation-requested', 'mcp.elicitation-resolved', 'mcp.elicitation-dismissed'].includes(ev.type);
 }
 // How long until `owner`'s next background read: `delay` gathers a burst, and
 // reads start at least `gap` apart, so a steady stream costs the same however
@@ -6334,6 +6335,7 @@ const LIST_RELOAD_EVENTS = new Set([
   'authorization.approval-dismissed',
   'repository-access.approval-requested',
   'repository-access.approval-resolved',
+  'mcp.elicitation-requested', 'mcp.elicitation-resolved', 'mcp.elicitation-dismissed',
   // A task started or stopped waiting for a machine (its runner lease): rows read it from the server.
   'world.machine-wait',
 ]);
@@ -6607,7 +6609,7 @@ function connectWs() {
       && S.attemptGroup.principalAttemptId !== ev.taskId;
     const fired = ev.type === 'view.updated' && !!ev.taskId && noteTriggerFired(ev.taskId);
     const patchedList = currentProject && patchTaskListFromEvent(ev) || fired;
-    if (ev.type === 'review.updated' || ev.type.startsWith('resource.')) {
+    if (ev.type === 'review.updated' || ev.type === 'checkpoint.created' || ev.type.startsWith('resource.')) {
       resourceReviewCache.delete(ev.taskId); resourceInventoryCache.delete(ev.taskId);
     }
     if (S.selected && ev.taskId === S.selected) {
@@ -6642,7 +6644,8 @@ function connectWs() {
       if (ev.type === 'conversation.pending') for (const { messageId, task } of ev.payload?.continued || [])
         if (S.view?.pendingMessages?.some((p) => p.mine && p.message.id === messageId)) toast(`Continued in #${task.num ?? task.id}`);
       if (ev.type === 'view.updated' || ev.type.includes('stage') || ev.type === 'merge.result' || ev.type === 'turn.result'
-        || ev.type.endsWith('.approval-requested') || ev.type.endsWith('.approval-resolved')) {
+        || ev.type.endsWith('.approval-requested') || ev.type.endsWith('.approval-resolved') || ev.type.startsWith('mcp.elicitation-')) {
+        if (ev.type.startsWith('mcp.elicitation-')) ensureTaskApprovals(ev.taskId, { force: true });
         refreshTaskSoon(ev.type);
       } else if (ev.type === 'session.started' || ev.type === 'review.updated' || ev.type.startsWith('connection.') || ev.type.endsWith('.approval-dismissed')
         // A draft sub-task saved, queued or started: only the server's summaries know it.
@@ -8697,17 +8700,18 @@ function seriesRow(t, where = '') {
   const runsHtml = expanded ? runs.map(runSubRow).join('') : '';
   const summary = bits.join('  ·  ');
   return `
-    <div class="task-row series-row" data-series="${t.id}">
+    <div class="task-row series-row${unreadRow(t)}" data-series="${t.id}">
       <button class="icon-btn series-caret task-lead" data-expand="${t.id}" title="Show runs" aria-expanded="${expanded}">${expanded ? '▾' : '▸'}</button>
       <div class="task-main">
         <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)} <span class="chip">repeatable</span></div>
         <div class="task-sub">${where}</div>
       </div>
-      <div class="task-state" title="${esc(summary)}"><span class="task-state-more">${esc(summary)}</span></div>
+      <div class="task-state" title="${esc(summary)}">${attentionChip(t)}<span class="task-state-more">${esc(summary)}</span></div>
       <div class="task-right">
         <button class="btn sm" data-runagain="${t.id}">Run again</button>
         <button class="icon-btn danger" data-delseries="${t.id}" title="Delete" aria-label="Delete">${ICON.trash}</button>
       </div>
+      ${rowAskHtml(t)}
     </div>${runsHtml}`;
 }
 
@@ -8733,6 +8737,11 @@ function awaitingApprovalStatus() {
 function restingAvatar(t) { return !!t?.params?.avatar && !!t.params.draft && !t.lastView; }
 const avatarChip = '<span class="chip avatar-chip" title="Avatār: its forks act with its authorization">✦ Avatār</span>';
 
+function unreadRow(t) { return taskHasUnreadAsk(t.id) ? ' unread' : ''; }
+
+// Every kind of row — started or not — says what it asks of you (attentionChip)
+// and takes your answer (rowAskHtml): #1089 waited three days for an approval
+// its draft row never showed.
 // A list row reads across in columns: its status glyph (`.task-lead`, a status
 // whose label is the status column's), the title with where it lives and its
 // labels, the status in words, then stage and age. Whose move it is reads down
@@ -8744,18 +8753,20 @@ function taskRow(t, { showTags = true, project = false } = {}) {
   if (isSeries(t.params) && !archived) return seriesRow(t, where);
   if (t.params?.triggerState === 'armed' && !archived) {
     const trigger = triggerSummary(t.params.triggers);
+    const why = attentionChip(t);
     return `
-    <div class="task-row" data-armed="${t.id}">
-      ${statusHtml('', 'waiting', { className: 'task-lead' })}
+    <div class="task-row${unreadRow(t)}" data-armed="${t.id}">
+      ${statusHtml('', why || rowOwnAsk(t) === 'approval-requested' ? 'human' : 'waiting', { className: 'task-lead' })}
       <div class="task-main">
         <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)}</div>
         <div class="task-sub">${where}</div>
       </div>
-      <div class="task-state" title="${esc(`Waiting for trigger · ${trigger}`)}">${statusHtml('Waiting for trigger', 'waiting')}<span class="task-state-more">${esc(trigger)}</span></div>
+      <div class="task-state" title="${esc(`Waiting for trigger · ${trigger}`)}">${why}${statusHtml('Waiting for trigger', 'waiting')}<span class="task-state-more">${esc(trigger)}</span></div>
       <div class="task-right">
         <button class="btn sm" data-runnow="${t.id}">Run now</button>
         <button class="icon-btn" data-canceltrig="${t.id}" title="Cancel the trigger — keep it as a draft" aria-label="Cancel trigger">${ICON.close}</button>
       </div>
+      ${rowAskHtml(t)}
     </div>`;
   }
   // An archived row represents the whole logical task even when its current
@@ -8765,20 +8776,25 @@ function taskRow(t, { showTags = true, project = false } = {}) {
   if (isDraft && !archived) {
     const awaiting = awaitingApproval(t);
     const avatar = restingAvatar(t);
+    const why = attentionChip(t);
+    // "Needs approval" says whose move it is; "Waiting for approval" would repeat it.
+    const state = awaiting ? (rowAsk(t)?.kind === 'approval-requested' ? '' : awaitingApprovalStatus())
+      : avatar ? avatarChip : statusHtml('Draft', 'draft');
     return `
-    <div class="task-row" data-draft="${t.id}" tabindex="0" role="group" aria-label="${esc(t.title)}">
-      ${statusHtml('', awaiting ? 'human' : 'draft', { className: 'task-lead' })}
+    <div class="task-row${unreadRow(t)}" data-draft="${t.id}" tabindex="0" role="group" aria-label="${esc(t.title)}">
+      ${statusHtml('', awaiting || why || rowOwnAsk(t) === 'approval-requested' ? 'human' : 'draft', { className: 'task-lead' })}
       <div class="task-main">
         <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)}</div>
         <div class="task-sub">${where}${priorityFlag(t)}${showTags ? tagChips(t) : ''}</div>
       </div>
-      <div class="task-state">${awaiting ? awaitingApprovalStatus() : avatar ? avatarChip : statusHtml('Draft', 'draft')}</div>
+      <div class="task-state">${why}${state}</div>
       <div class="task-right">
         ${rowWhen(t)}
         ${avatar ? `<button class="btn sm" data-fork-avatar="${t.id}">${ICON.fork}Fork</button>`
           : awaiting ? '' : `<button class="btn sm" data-queue="${t.id}">Run task</button>`}
         <button class="icon-btn danger" data-deldraft="${t.id}" title="Delete" aria-label="Delete">${ICON.trash}</button>
       </div>
+      ${rowAskHtml(t)}
     </div>`;
   }
   const v = t.lastView || {};
@@ -8797,7 +8813,7 @@ function taskRow(t, { showTags = true, project = false } = {}) {
   // (its reason, or a pending approval) over what the task itself is doing.
   const lead = why || (v.approvalRequests && !v.state?.draft) ? 'human' : tone;
   return `
-    <div class="task-row ${archived ? 'archived' : ''}${taskHasUnreadAsk(t.id) ? ' unread' : ''}" data-id="${t.id}" tabindex="0" role="group" aria-label="${esc(t.title)}">
+    <div class="task-row ${archived ? 'archived' : ''}${unreadRow(t)}" data-id="${t.id}" tabindex="0" role="group" aria-label="${esc(t.title)}">
       ${statusHtml('', lead, { className: 'task-lead' })}
       <div class="task-main">
         <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)}${archived ? ' <span class="chip">archived</span>' : ''}${t.params?.coordinator ? ` ${coordinatorChip(t)}` : ''}</div>
@@ -8893,8 +8909,8 @@ function rowAskHtml(t) {
       ${permissionAskHtml(request, 'row-ask-q')}
       <span class="row-ask-actions"><button type="button" class="btn sm primary" data-preq-act="approve">Allow</button><button type="button" class="btn sm" data-preq-act="deny">Deny</button></span></div>`),
     ...pending(loaded.authorization).filter((request) => request.mayApprove ?? request.recipients?.includes(signedIn)).map((request) => `<div class="row-decision" data-areq="${esc(request.id)}">
-      <span class="row-ask-q">Give this task ${esc(authorizationSummary(request.authorization, S.projects.filter((project) => project.organizationId === request.organizationId)))}?</span>
-      <span class="row-ask-actions"><button type="button" class="btn sm primary" data-areq-act="approve">Allow</button><button type="button" class="btn sm" data-areq-act="deny">Deny</button></span></div>`),
+      ${authorizationAskHtml(request, loaded.items, 'row-ask-q')}
+      <span class="row-ask-actions"><button type="button" class="btn sm primary" data-areq-act="approve" title="${authorizationApproveTip(request)}">${authorizationApproveLabel(request)}</button><button type="button" class="btn sm" data-areq-act="deny">Deny</button></span></div>`),
     ...pending(loaded.repository).filter((request) => request.recipients?.includes(signedIn)).map((request) => `<div class="row-decision" data-raccess="${esc(request.id)}">
       <span class="row-ask-q">Give <span class="mono">${esc(request.login)}</span> access to <span class="mono">${esc(request.slug)}</span>?</span>
       <span class="row-ask-actions"><button type="button" class="btn sm primary" data-raccess-act="approve">Give access</button><button type="button" class="btn sm" data-raccess-act="deny">Deny</button></span></div>`),
@@ -8921,6 +8937,7 @@ async function loadRowDecisions(t) {
       api(`/api/authorization-requests?${query}`).catch(() => []), api(`/api/repository-access-requests?${query}`).catch(() => []),
       api(`/api/connections?${query}`).catch(() => [])]);
     const items = credential.some((request) => request.status === 'pending')
+      || authorization.some((request) => request.status === 'pending' && requestedCredentialIds(request).length)
       ? await api(`/api/vault/items?organizationId=${encodeURIComponent(organizationId || '')}`).catch(() => []) : [];
     // A load overtaken by a newer one (its key changed meanwhile) leaves the newer one's answer alone.
     if (rowDecisionLoads.get(t.id) !== load) return;
@@ -9788,7 +9805,7 @@ function wireTasksView() {
   // project, so it navigates to its own project's page.
   $('#main').querySelectorAll('[data-draft], [data-armed]').forEach((e) => wireTaskNav(e, () => e.dataset.draft || e.dataset.armed));
   const editInPlace = (e, id) => e.addEventListener('click', (ev) => {
-    if (!ev.target.closest('button')) plainClick(() => openTaskForm(undefined, taskRecord(id)))(ev);
+    if (!ev.target.closest('button')) plainClick(() => { markTaskAsksRead(id); openTaskForm(undefined, taskRecord(id)); })(ev);
   });
   if (!home) $('#main').querySelectorAll('[data-draft]').forEach((e) => editInPlace(e, e.dataset.draft));
   $('#main').querySelectorAll('[data-queue]').forEach((b) =>
@@ -12725,17 +12742,18 @@ function ensureTaskApprovals(taskId, { force = false } = {}) {
   // What the server counted when this read began; refreshTask reloads on any other count.
   const count = S.view?.pendingDecisions || 0;
   const promise = (async () => {
-    const [approvalRequests, permissionRequests, authorizationRequests, connections, repositoryAccessRequests] = await Promise.all([
+    const [approvalRequests, permissionRequests, authorizationRequests, connections, repositoryAccessRequests, elicitations] = await Promise.all([
       draft ? [] : api(`/api/vault/requests?${query}`).catch(() => []),
       draft ? [] : api(`/api/permission-requests?${query}`).catch(() => []),
       api(`/api/authorization-requests?${query}`).catch(() => []),
       force ? api(`/api/connections?${query}`).catch(() => undefined) : undefined,
       draft ? [] : api(`/api/repository-access-requests?${query}`).catch(() => []),
+      draft ? [] : api(`/api/tasks/${encodeURIComponent(taskId)}/elicitations`).catch(() => []),
     ]);
     const approvalItems = approvalRequests.length
       ? await api(`/api/vault/items?organizationId=${encodeURIComponent(organizationId || '')}`).catch(() => []) : [];
     if (S.selected !== taskId || S.taskOpenEpoch !== epoch || ensureTaskApprovals.pending?.promise !== promise) return;
-    Object.assign(S, { approvalRequests, permissionRequests, authorizationRequests, repositoryAccessRequests, approvalItems,
+    Object.assign(S, { approvalRequests, permissionRequests, authorizationRequests, repositoryAccessRequests, approvalItems, elicitations,
       ...(connections ? { connections } : {}), taskApprovalsFor: taskId, taskApprovalsCount: count });
     scheduleTaskPageRender();
   })().finally(() => { if (ensureTaskApprovals.pending?.promise === promise) ensureTaskApprovals.pending = null; });
@@ -12831,6 +12849,7 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
   S.approvalRequests = [];
   S.connections = [];
   S.permissionRequests = [];
+  S.elicitations = [];
   S.authorizationRequests = [];
   S.repositoryAccessRequests = [];
   S.approvalItems = [];
@@ -13694,6 +13713,7 @@ function taskTabBody(v, tab) {
 function approvalHistoryHtml() {
   if (S.taskApprovalsFor !== S.selected) return '<span class="global-search-loading">Loading…</span>';
   return `<div class="approval-list">
+    ${elicitationRows(S.elicitations || [], { history: true })}
     ${connectionRows(S.connections || [], true)}
     ${permissionRequestRows(S.permissionRequests, { inTask: true })}
     ${authorizationRequestRows(S.authorizationRequests || [])}
@@ -13701,7 +13721,7 @@ function approvalHistoryHtml() {
     ${credentialRequestRows(S.approvalRequests, S.approvalItems, {
       historyLimit: 20, inTask: true,
       showEmpty: !S.permissionRequests.length && !(S.authorizationRequests || []).length && !(S.connections || []).length
-        && !(S.repositoryAccessRequests || []).length,
+        && !(S.repositoryAccessRequests || []).length && !(S.elicitations || []).length,
     })}
   </div>`;
 }
@@ -13748,7 +13768,8 @@ function conversationApprovalRequests() {
   const pending = (requests) => (requests || []).filter((request) => request.status === 'pending' && !request.dismissed);
   const connections = (S.connections || []).filter((connection) => !connection.dismissed
     && (['requested', 'connecting', 'expired'].includes(connection.status) || connection.disconnectPending));
-  const rows = connectionRows(connections, true)
+  const rows = elicitationRows((S.elicitations || []).filter((card) => card.status === 'open' && !card.dismissed))
+    + connectionRows(connections, true)
     + permissionRequestRows(pending(S.permissionRequests), { inTask: true })
     + authorizationRequestRows(pending(S.authorizationRequests))
     + repositoryAccessRequestRows(pending(S.repositoryAccessRequests))
@@ -13763,6 +13784,7 @@ function wireTaskApprovalRequests(v, id = 'task-approval-requests') {
   const refreshAll = async () => {
     await Promise.all([refreshTask(), refreshTasks(), loadCollaboration().catch(() => {}), loadInbox().catch(() => {})]);
   };
+  wireElicitationActions(root, v.taskId, async () => { await ensureTaskApprovals(v.taskId, { force: true }); await refreshAll(); });
   wireConnectionActions(root, organizationId, refreshTask);
   wireCredentialRequestActions(root, organizationId, refreshAll);
   wirePermissionRequestActions(root, organizationId, refreshAll);
@@ -14580,6 +14602,16 @@ function resourceReviewNeedsAction(item, all = []) {
   return item.resource.publish === 'review' && !item.summary.promoted
     && item.summary.added + item.summary.modified + item.summary.deleted > 0;
 }
+// How much a listed resource changes, and which files on hover.
+function resourceChangeSize(item) {
+  if (!item.summary) return item.candidate ? ''
+    : `<span class="resource-change-size" title="${esc(item.error || 'Updated on confirmation if its files changed.')}">Not compared</span>`;
+  const { added, modified, deleted, changedPaths = [] } = item.summary;
+  const size = [[added, 'added'], [modified, 'changed'], [deleted, 'removed']].filter(([n]) => n).map(([n, what]) => `${n.toLocaleString()} ${what}`).join(', ');
+  const more = added + modified + deleted - Math.min(changedPaths.length, 10);
+  const files = [...changedPaths.slice(0, 10), ...(changedPaths.length && more > 0 ? [`and ${more.toLocaleString()} more`] : [])].join('\n');
+  return `<span class="resource-change-size" title="${esc(files)}">${esc(size)}</span>`;
+}
 
 async function wireResourceReview(v, force = false) {
   const wrap = document.getElementById('review-resources');
@@ -14587,7 +14619,8 @@ async function wireResourceReview(v, force = false) {
   const isCurrent = beginAsyncElementRender(wrap);
   try {
     const all = await loadResourceReview(v, force);
-    const items = all.filter((item) => resourceReviewNeedsAction(item, all));
+    // Until its copies are compared (as it enters Review), none is known to have changed.
+    const items = all.filter((item) => resourceReviewNeedsAction(item, all) && !(item.pendingInspection && v.status === 'active'));
     if (!isCurrent()) return;
     if (!items.length) {
       wrap.classList.add('hidden');
@@ -14602,14 +14635,14 @@ async function wireResourceReview(v, force = false) {
         return `<div class="resource-review-row"><div class="resource-review-name"><b>${esc(item.candidate.sourcePath || item.resource.name)}</b></div><div class="resource-review-controls"><span class="task-sub" style="color:var(--danger)" title="${esc(`Couldn’t save a snapshot: ${item.candidate.error}`)}">Not saved</span></div></div>`;
       const resource = item.resource;
       const target = resource.target?.kind === 'path' ? resource.target.path : resource.target?.name;
-      const detail = item.error || (item.candidate ? 'New resource' : 'Update if changed');
+      const detail = item.error || (item.candidate ? 'New resource' : target || '');
       const legacy = item.automaticReview === false;
       const controls = item.candidate?.state === 'discarding'
         ? `<span class="task-sub">Discard pending</span>${legacy ? `<button class="btn sm resource-legacy" data-resource-id="${esc(resource.id)}" data-action="discard">Retry discard</button>` : ''}`
         : legacy
         ? `<button class="btn sm resource-legacy" data-resource-id="${esc(resource.id)}" data-action="${item.candidate ? 'adopt' : 'promote'}">${item.candidate ? 'Adopt' : 'Update'}</button><button class="btn sm resource-legacy" data-resource-id="${esc(resource.id)}" data-action="discard">Discard</button>`
         : `${resourceNotSaved(item) ? `<span class="task-sub resource-not-saved" style="color:var(--danger)" title="${esc(`Couldn’t save it: ${item.candidate.error}`)}">Not saved</span>` : ''}<span class="task-sub resource-selection-state">${item.excluded ? 'Excluded' : 'Included'}</span><button class="btn sm resource-exclude" data-resource-id="${esc(resource.id)}" aria-label="${item.excluded ? 'Include' : 'Exclude'} ${esc(resource.name)}" aria-pressed="${!!item.excluded}" ${item.selectionFrozen || v.state?.applyingResources ? 'disabled' : ''}>${item.excluded ? 'Include' : 'Exclude'}</button>`;
-      return `<div class="resource-review-row"><div class="resource-review-name"><b>${esc(resource.name)}</b><span class="task-sub" title="${esc(detail)}">${esc(target || detail)}</span></div><div class="resource-review-controls">${controls}</div></div>`;
+      return `<div class="resource-review-row"><div class="resource-review-name"><b>${esc(resource.name)}</b><span class="task-sub">${resourceChangeSize(item)}<span class="resource-review-path" title="${esc(detail)}">${esc(target || detail)}</span></span></div><div class="resource-review-controls">${controls}</div></div>`;
     }).join('')}</div>`;
     if (atBottom) thread.scrollTop = thread.scrollHeight;
     wrap.querySelectorAll('.resource-exclude').forEach((button) => {
@@ -28168,6 +28201,23 @@ function permissionAskHtml(request, className) {
   return `<span class="${className}"${ask.detail ? ` title="${esc(ask.detail)}"` : ''}>${esc(ask.question || 'Allow this permission request?')}</span>`;
 }
 
+// What an authorization request grants, in the gateway's words (authorizationAsk
+// there), its vault credentials by name for those who may see them. `link`:
+// the task whose agent asked, linked in the words.
+function authorizationAskHtml(request, items, className, { link = false } = {}) {
+  const ask = request.ask || {};
+  const { taskId, label } = (link && ask.asker) || {};
+  let question = esc(ask.question || `Give this task ${authorizationSummary(request.authorization,
+    S.projects.filter((project) => project.organizationId === request.organizationId))}?`);
+  if (taskId) question = question.replace(esc(label), () => `<a data-spa href="${esc(taskUrl(taskId))}">${esc(label)}</a>`);
+  const credentials = requestedCredentialIds(request).map((id) => (items || []).find((item) => item.id === id)?.label).filter(Boolean);
+  return `<span class="${className}"${ask.detail ? ` title="${esc(ask.detail)}"` : ''}>${question}${
+    credentials.map((name) => ` <span class="chip" title="Vault credential">${esc(name)}</span>`).join('')}</span>`;
+}
+// Approving a task waiting for approval also starts it.
+function authorizationApproveLabel(request) { return request.target?.queueAfterApproval ? 'Approve' : 'Allow'; }
+function authorizationApproveTip(request) { return request.target?.queueAfterApproval ? 'Grant it and run the task' : 'Give this task the access shown'; }
+
 // Who may answer a request, as its GET route says for the reader (task #1093):
 // anyone whose authority covers it, routed or not. A reader who may not sees
 // whom it waits on instead of buttons that would be refused.
@@ -28231,21 +28281,11 @@ function autonomyIntroHtml(autonomy, projectId) {
 function approvalBannerHtml(requests, items = []) {
   const signedInUserId = typeof S.user === 'string' ? S.user : S.user?.id;
   return requests.map((request) => {
-    const askingTask = /^task-agent:([^:]+):/.exec(request.requestedBy || '')?.[1];
-    const asker = askingTask && taskRecord(askingTask);
-    const askerHtml = asker ? `<a data-spa href="${esc(taskUrl(asker.id, asker))}" title="${esc(asker.title)}">${asker.num != null ? `#${asker.num}` : esc(asker.title)}</a> asks for`
-      : 'Asks for';
-    const missing = (request.missingCapabilities || []).filter((cap) => !cap.startsWith('use-credential:'));
-    const credentials = requestedCredentialIds(request).map((id) => items.find((item) => item.id === id)?.label || 'a vault credential');
-    const projects = S.projects.filter((project) => project.organizationId === request.organizationId);
     const canResolve = request.mayApprove ?? (signedInUserId && request.recipients.includes(signedInUserId));
     return `<div class="tf-approval-row" data-areq="${esc(request.id)}">
       <span class="tf-ready-mark" aria-hidden="true">!</span>
       <div class="tf-approval-main">
-        <div class="tf-approval-what">${askerHtml}
-          <span class="chip"${missing.length ? ` title="${esc(`Adds ${missing.join(', ')}`)}"` : ''}>${esc(authorizationSummary(request.authorization, projects))}</span>
-          ${credentials.map((label) => `<span class="chip" title="Vault credential">${esc(label)}</span>`).join('')}
-        </div>
+        <div class="tf-approval-what">${authorizationAskHtml(request, items, 'approval-request-ask', { link: true })}</div>
         ${request.reason ? `<div class="tf-approval-reason" title="${esc(request.reason)}">${esc(request.reason)}</div>` : ''}
       </div>
       <div class="tf-approval-actions">${canResolve
@@ -28265,11 +28305,9 @@ function authorizationRequestRows(requests, { historyLimit = 20 } = {}) {
     const canDeny = request.mayDeny ?? canResolve;
     return `<div class="approval-request${request.dismissed ? ' approval-request-dismissed' : ''}" data-areq="${esc(request.id)}">
     <div class="approval-request-main">
-      <div class="approval-request-title">Give this task more access?
+      <div class="approval-request-title">${authorizationAskHtml(request, S.approvalItems, 'approval-request-ask')}
         ${request.dismissed ? ignoredChip() : ''}
       </div>
-      <div class="approval-request-caps"><span class="chip">${esc(authorizationSummary(request.authorization,
-        S.projects.filter((project) => project.organizationId === request.organizationId)))}</span></div>
       <div class="task-sub">${esc(request.reason)}</div>
       <div class="approval-request-help">Requested from ${request.audience.map((selector) => {
         const grantor = selector.startsWith('task:') ? (request.grantorTasks || []).find((task) => task.id === selector.slice(5)) : undefined;
@@ -28277,7 +28315,7 @@ function authorizationRequestRows(requests, { historyLimit = 20 } = {}) {
       }).join(', ')}. Only this ${esc(request.target.kind)} gets it, not whoever asked.</div>
     </div>
     <div class="approval-request-actions">
-      ${canResolve ? '<button class="btn sm primary" data-areq-act="approve" title="Give this task the access shown">Allow</button>' : waitingOnHtml(request)}
+      ${canResolve ? `<button class="btn sm primary" data-areq-act="approve" title="${authorizationApproveTip(request)}">${authorizationApproveLabel(request)}</button>` : waitingOnHtml(request)}
       ${canDeny ? '<button class="btn sm" data-areq-act="deny">Deny</button>' : ''}
       ${canDeny && !request.dismissed ? ignoreRequestButton('data-areq-act') : ''}
     </div>
@@ -28456,6 +28494,9 @@ async function importFromConnector(sync, externalIds, onProgress, batchSize = 25
 }
 
 function connectionRows(connections, inTask = false) {
+  // What a sign-in again adds, in plain words; the scope itself on hover.
+  const connectionAddsHtml = (c) => c.adds?.length
+    ? `<p class="task-sub connection-adds">Adds ${c.adds.map(a => `<span title="${esc(a.scope)}">${esc(a.label)}</span>`).join(', ')}</p>` : '';
   const userId = typeof S.user === 'string' ? S.user : S.user?.id;
   return connections.map(c => {
     const own = c.ownerId === userId;
@@ -28474,6 +28515,7 @@ function connectionRows(connections, inTask = false) {
     if (unfinished) return `<div class="approval-request" data-connection="${esc(c.id)}">
       <div class="approval-request-main"><div class="approval-request-title">${esc(c.label)} <span class="chip" title="Nobody finished signing in. Try again; the task waits for it.">${esc(status)}</span></div>
         ${c.why && inTask ? `<p class="task-sub">${esc(c.why)}</p>` : ''}
+        ${connectionAddsHtml(c)}
         ${attemptError ? `<p class="task-sub connection-attempt-error">${esc(attemptError)}</p>` : ''}
         <span data-connection-result role="status"></span>
       </div><div class="approval-request-actions">
@@ -28482,6 +28524,7 @@ function connectionRows(connections, inTask = false) {
     return `<div class="approval-request${open && c.dismissed ? ' approval-request-dismissed' : ''}" data-connection="${esc(c.id)}">
       <div class="approval-request-main"><div class="approval-request-title">${esc(c.label)} <span class="chip">${esc(status)}</span>${open && c.dismissed ? ` ${ignoredChip()}` : ''}</div>
         ${c.why && (inTask || (c.reconnects && open)) ? `<p class="task-sub">${esc(c.why)}</p>` : ''}
+        ${open ? connectionAddsHtml(c) : ''}
         ${attemptError ? `<p class="task-sub connection-attempt-error">Last sign-in: ${esc(attemptError)}</p>` : ''}
         ${open ? subTaskAskLine(c) : ''}
         <p class="task-sub">${c.reconnects && open ? 'The account keeps working meanwhile.' : c.ownerProjectId ? 'This project’s account: only its tasks use it.' : c.taskId ? 'This account may be used by the requesting task.' : 'Private until you share it with a project.'}</p>
@@ -28507,6 +28550,79 @@ function connectionRows(connections, inTask = false) {
 function subTaskAskLine(request) {
   if (!request.via?.taskId) return '';
   return `<div class="approval-request-help">Via ${credentialRequestTaskLink({ taskId: request.via.taskId })}${request.via.note ? `: ${esc(request.via.note)}` : ''}</div>`;
+}
+
+// ── MCP elicitations (wiki features/mcp-elicitation) ──────────────────────
+// An app's server asks the person whose connection it is, mid tool call: a
+// form (the message-form renderer) or a page of its own to open. Accept,
+// Decline (an explicit no) or Cancel (no choice); its "You" item's ✕ ignores
+// it (it stays answerable). Secret fields never leave their box but to the server.
+function elicitationRows(cards, { history = false } = {}) {
+  const open = cards.filter((card) => card.status === 'open');
+  const settled = history ? cards.filter((card) => card.status !== 'open').slice(-20).reverse() : [];
+  S.elicitDrafts ||= {};
+  const row = (card) => {
+    const may = card.mayDecide === true;
+    const no = may ? `<button type="button" class="btn sm" data-elicit-act="decline">Decline</button>
+      <button type="button" class="btn sm ghost" data-elicit-act="cancel" title="Close without choosing">Cancel</button>`
+      : `<span class="task-sub">Waiting on ${esc(card.waitingOn || 'its owner')}</span>`;
+    const title = `<div class="approval-request-title">${esc(card.source?.label || 'An app')} asks ${policyTip(`Its server (${card.source?.server || ''}) asks during the agent's ${card.tool || 'call'}. The agent never sees your answer's secrets.`)}${card.dismissed ? ignoredChip() : ''}</div>
+      <div class="elicit-message md">${KarmaxMarkdown.renderMarkdown(card.message)}</div>`;
+    if (card.mode === 'url') return `<div class="approval-request elicitation" data-elicitation="${esc(card.id)}">
+      <div class="approval-request-main">${title}<div class="task-sub">Opens <span class="mono">${esc(card.host || '')}</span> ${policyTip(`${siteName()} won’t see what you enter there.`)}</div></div>
+      <div class="approval-request-actions">${may ? `<a class="btn sm primary" href="${esc(card.url)}" target="_blank" rel="noopener noreferrer" data-elicit-act="accept">Open</a>` : ''}${no}</div></div>`;
+    const form = card.form && KarmaxMarkdown.parseForm(card.form).form;
+    return `<div class="approval-request elicitation" data-elicitation="${esc(card.id)}">
+      <div class="approval-request-main">${title}${form ? KarmaxMarkdown.renderForm(form, { key: `elicit-${card.id}`, live: may, values: S.elicitDrafts[card.id] || {}, note: may ? no : '' }) : ''}
+      ${may ? '' : `<div class="approval-request-actions">${no}</div>`}</div></div>`;
+  };
+  const done = (card) => ({ accepted: ['Accepted', 'done'], declined: ['Declined', 'failed'], cancelled: ['Cancelled', ''], expired: ['Expired', ''] }[card.status] || [card.status, '']);
+  const historyHtml = settled.length ? `<div class="approval-history"><div class="section-h">Apps' questions</div>${settled.map((card) =>
+    `<div class="approval-history-row"><span class="chip ${done(card)[1]}">${esc(done(card)[0])}</span><span>${esc(card.source?.label || '')}: ${esc(card.message)}</span></div>`).join('')}</div>` : '';
+  return open.map(row).join('') + historyHtml;
+}
+
+function wireElicitationActions(root, taskId, onDone) {
+  if (!root) return;
+  root.querySelectorAll('[data-elicitation]').forEach((row) => {
+    if (row.dataset.wired) return;
+    row.dataset.wired = '1';
+    const id = row.dataset.elicitation;
+    const card = (S.elicitations || []).find((c) => c.id === id);
+    const send = async (action, content, button) => {
+      row.querySelectorAll('button, input, select, textarea').forEach((el) => { el.disabled = true; });
+      try {
+        await api(`/api/tasks/${encodeURIComponent(taskId)}/elicitations/${encodeURIComponent(id)}${action === 'dismiss' ? '/dismiss' : ''}`,
+          { method: 'POST', body: JSON.stringify(action === 'dismiss' ? {} : { action, ...(content ? { content } : {}) }) });
+        delete S.elicitDrafts?.[id];
+        toast({ accept: card?.mode === 'url' ? 'Opened' : 'Sent', decline: 'Declined', cancel: 'Cancelled', dismiss: 'Request ignored' }[action]);
+        await onDone?.();
+      } catch (error) {
+        row.querySelectorAll('button, input, select, textarea').forEach((el) => { el.disabled = false; });
+        const box = row.querySelector('.ask-error');
+        if (box) box.textContent = plainError(error); else toast(plainError(error), true);
+      }
+    };
+    row.querySelectorAll('[data-elicit-act]').forEach((button) => button.addEventListener('click', (event) => {
+      const act = button.dataset.elicitAct;
+      // Open: the browser opens the server's page; the server hears the person agreed to go there.
+      if (act !== 'accept') event.preventDefault();
+      void send(act, undefined, button);
+    }));
+    const formEl = row.querySelector('form.ask-form.live');
+    const form = card?.form && KarmaxMarkdown.parseForm(card.form).form;
+    if (!formEl || !form) return;
+    formEl.addEventListener('input', () => {
+      const values = messageFormValues(formEl, form);
+      for (const field of form.fields) if (field.type === 'secret') delete values[field.name];
+      S.elicitDrafts[id] = values;
+    });
+    formEl.addEventListener('submit', (event) => {
+      event.preventDefault();
+      if (!formEl.reportValidity()) return;
+      void send('accept', messageFormValues(formEl, form, event.submitter), formEl.querySelector('.ask-submit'));
+    });
+  });
 }
 
 // Ignoring a request silences it — no inbox row, alert or "approval needed"

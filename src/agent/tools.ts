@@ -57,6 +57,17 @@ export function mediaPath(target: string, mediaType: string, index: number, coun
   const stem = hasExtension ? target.slice(0, dot) : target, suffix = hasExtension ? target.slice(dot) : extension ? `.${extension}` : '';
   return `${stem}${count > 1 && index > 0 ? `-${index + 1}` : ''}${suffix}`;
 }
+/** read_connection_resource: where content that is not shown inline is saved, by default (out of Git and checkpoints). */
+const RESOURCE_DIR = '.karmax-injection/resources';
+/** A file name for a resource, from its URI's last segment, with the extension its media type implies. */
+export function resourceFileName(uri: string, mimeType?: string): string {
+  let last = '';
+  try { const url = new URL(uri); last = decodeURIComponent(`${url.host}/${url.pathname}`.split('/').filter(Boolean).pop() ?? ''); } catch { /* not a URL */ }
+  const name = last.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^\.+/, '').slice(0, 100) || 'resource';
+  const extension = mimeType ? MEDIA_EXTENSIONS[mimeType] ?? { 'application/pdf': 'pdf', 'text/plain': 'txt', 'text/markdown': 'md', 'text/html': 'html',
+    'text/csv': 'csv', 'application/json': 'json', 'application/zip': 'zip' }[mimeType.split(';')[0]!.trim()] : undefined;
+  return extension && !name.includes('.') ? `${name}.${extension}` : name;
+}
 const truncate = (s: string) => (s.length > MAX_OUTPUT ? s.slice(0, MAX_OUTPUT) + '\n…(truncated)' : s);
 /** UTF-8 spends at most 3 bytes per UTF-16 unit, so this many bytes always decode past MAX_OUTPUT. */
 const READ_FILE_MAX_BYTES = MAX_OUTPUT * 4;
@@ -373,8 +384,16 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     parameters: { type: 'object', properties: { connection_id: { type: 'string' }, search: { type: 'string' } }, required: ['connection_id', 'search'] },
   },
   {
-    name: 'execute_connection_tool', description: 'Execute one app tool on the exact connected account within the user’s task instructions. Search its schema first. Writes take effect immediately; connecting an account does not authorize unrelated actions. Before retrying a failed write, check whether it succeeded.',
+    name: 'execute_connection_tool', description: 'Execute one app tool on the exact connected account within the user’s task instructions. Search its schema first. Writes take effect immediately; connecting an account does not authorize unrelated actions. Before retrying a failed write, check whether it succeeded. '
+      + 'If the app asks the account’s owner to confirm, the call waits up to two minutes for their answer on a card in this task; a result starting "Not done yet" means they have not answered: do not repeat the call or answer it yourself — continue other work or pause; you are told when they answer, then make the same call again. '
+      + 'Likewise when the app refuses for a permission the account lacks: its owner is asked to sign in again for exactly that permission, and the call waits for it.',
     parameters: { type: 'object', properties: { connection_id: { type: 'string' }, tool: { type: 'string' }, arguments: { type: 'object', additionalProperties: true } }, required: ['connection_id', 'tool', 'arguments'] },
+  },
+  {
+    name: 'read_connection_resource', description: 'Open a resource of a connected app (a resource_link an app tool returned: a file, a document, an image) by its URI, on the same account. '
+      + `Text up to ${MAX_OUTPUT} characters comes back here; longer text and any other content (PDFs, images, archives) is saved as a file in this computer, at path if given, else under ${RESOURCE_DIR}/. At most 8 MB.`,
+    parameters: { type: 'object', properties: { connection_id: { type: 'string' }, uri: { type: 'string', description: 'The resource\'s URI, exactly as the tool returned it.' },
+      path: { type: 'string', description: 'Where to save it in this computer (a file; with several parts, -2, -3… are added).' } }, required: ['connection_id', 'uri'] },
   },
   {
     name: 'list_credentials',
@@ -1207,8 +1226,9 @@ export const SDK_CONTROL_TOOL_NAMES = new Set([
   'stop_job',
   'request_spend',
   'fill_payment_card',
-  // Saves what it made into this turn's world.
+  // Save what they made or opened into this turn's world.
   'generate',
+  'read_connection_resource',
   'open_pr',
   'signal_completion',
   'resolve_decision',
@@ -1550,6 +1570,24 @@ export function platformToolHandlers(
     async request_connection(args) { return JSON.stringify(await platformRequest('POST', '/api/connections/request', { mcp: args?.mcp, toolkit: args?.toolkit, reconnect: args?.reconnect, why: args?.why })); },
     async search_connection_tools(args) { return JSON.stringify(await platformRequest('GET', `/api/connections/${encodeURIComponent(String(args?.connection_id ?? ''))}/tools?search=${encodeURIComponent(String(args?.search ?? ''))}`)); },
     async execute_connection_tool(args) { return JSON.stringify(await platformRequest('POST', `/api/connections/${encodeURIComponent(String(args?.connection_id ?? ''))}/execute`, { tool: args?.tool, arguments: args?.arguments })); },
+    async read_connection_resource(args) {
+      const read = await platformRequest('POST', `/api/connections/${encodeURIComponent(String(args?.connection_id ?? ''))}/resources/read`, { uri: args?.uri }) as {
+        contents: Array<{ uri: string; mimeType?: string; bytes: number; text?: string; blob?: string }> };
+      const target = String(args?.path ?? '').trim();
+      const contents = [];
+      for (const [index, item] of read.contents.entries()) {
+        const { text, blob, ...about } = item;
+        // Short text is read here; anything else is a file to open with the computer's tools.
+        if (blob === undefined && text !== undefined && text.length <= MAX_OUTPUT && !target) { contents.push({ ...about, text }); continue; }
+        const where = target ? mediaPath(target, item.mimeType ?? '', index, read.contents.length)
+          : `${RESOURCE_DIR}/${read.contents.length > 1 ? `${index + 1}-` : ''}${resourceFileName(item.uri, item.mimeType)}`;
+        if (!world.writeFileBuffer) { contents.push({ ...about, ...(text !== undefined ? { text: truncate(text) } : { note: 'Not shown: this task has no computer to save it in.' }) }); continue; }
+        await world.writeFileBuffer(where, blob !== undefined ? Buffer.from(blob, 'base64') : Buffer.from(text ?? '', 'utf8'));
+        contents.push({ ...about, saved: where, ...(text !== undefined && text.length > MAX_OUTPUT ? { text: `${text.slice(0, 2_000)}\n…(the rest is in ${where})` } : {}) });
+      }
+      if (contents.some((item) => 'saved' in item)) ctx.emit(`saved ${contents.flatMap((item) => 'saved' in item ? [item.saved] : []).join(', ')}`);
+      return JSON.stringify({ contents });
+    },
     async list_credentials(args) {
       const query = String(args?.query ?? '').trim();
       return JSON.stringify(await platformRequest('GET', `/api/vault/available${query ? `?query=${encodeURIComponent(query)}` : ''}`));

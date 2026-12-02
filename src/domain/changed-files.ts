@@ -19,6 +19,16 @@ export function withoutPlatformPaths(files: string[]): string[] {
   return files.filter((file) => !isPlatformPath(file));
 }
 
+/** Whether a root-relative path is something tavya placed in the world: project
+ * data, which has versions of its own (Review's Resources list what the task
+ * changed of it), or an injected secret. Not the task's files either. */
+export function placedByTavya(meta: Record<string, unknown> | undefined): (file: string) => boolean {
+  const data = Object.values((meta?.resourceProjections ?? {}) as Record<string, { target?: string }>)
+    .map((projection) => projection.target).filter((target): target is string => Boolean(target));
+  const secrets = new Set(Array.isArray(meta?.ephemeralPaths) ? meta.ephemeralPaths : []);
+  return (file) => secrets.has(file) || data.some((target) => target === '.' || file === target || file.startsWith(`${target}/`));
+}
+
 /** What buildReview derives for Review: the list (bounded), and the one count
  * every view shows (the rail's "Changed files", the review summary). */
 export interface ChangedFilesReview {

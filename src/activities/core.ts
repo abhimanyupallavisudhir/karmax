@@ -8,7 +8,7 @@ import { conversationFor, participantLabel, workDigest } from '../domain/partici
 import { forkCut, forkSourceRole } from '../domain/forks.js';
 import { currentSessionPoint, materializeForkAt, readTurnEnd, saveTurnEnd, turnCommits } from '../agent/fork-at.js';
 import { refusedFormsNotice, withRefusedForms } from '../domain/message-forms.js';
-import { gitDerivedReviewSummary, isGitDerivedReviewSummary, withoutPlatformPaths, workspaceReviewSummary, type ChangedFilesReview } from '../domain/changed-files.js';
+import { gitDerivedReviewSummary, isGitDerivedReviewSummary, placedByTavya, withoutPlatformPaths, workspaceReviewSummary, type ChangedFilesReview } from '../domain/changed-files.js';
 import { createHash } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { buildVersionedBundle } from '../packages/bundle.js';
@@ -25,7 +25,9 @@ import { mapBatches } from '../util/async-batch.js';
 import { ResourceConflictError, type ResourceRefresh, type ResourceSaveProgress, type StagingProgress } from '../world/resources.js';
 import { ResourceKeptChangingError } from '../world/resource-conflict.js';
 import { timingEnabled, installationTiming, withTiming, timed } from '../timing/index.js';
-import { McpConnections } from '../mcp/connections/store.js';
+import { McpConnections, type McpConnection } from '../mcp/connections/store.js';
+import { McpElicitations } from '../platform/mcp-elicitations.js';
+import { PROJECT_OWNER_CAPABILITY } from '../platform/owner-authority.js';
 import { preserveReviewArtifacts, unsavedReviewArtifacts } from '../store/review-artifacts.js';
 import { prepareConnections } from '../mcp/connections/runtime.js';
 import { checkoutBranches, expectedTaskRemoteHeads } from '../world/publication.js';
@@ -91,7 +93,7 @@ import { authorizingAvatar, avatarAllows, avatarAuthorizationCapabilities, avata
 import { DELEGATED_PROFILE, delegatedFromParent } from '../platform/delegation.js';
 import { baseTaskAuthority, delegationReaching, personGrantNow, taskAuthorityNow, tokenScopeOf } from '../platform/task-authority.js';
 import { restoreLapsedDelegations } from '../platform/delegation-restore.js';
-import { followActiveGithubAccount } from '../platform/coordinator-github-account.js';
+import { followActiveGithubAccount, recordGithubAccountKept } from '../platform/coordinator-github-account.js';
 import { GitProfiles, userGitScope } from '../autonomy/git-profiles.js';
 import { recordedBase, worldRepos, worldRepoSource, worldRepoTarget } from '../world/types.js';
 import { pullRequestHandle, pullRequestView, isPullRequestView, proposalCheckouts } from '../world/pr-view.js';
@@ -2593,10 +2595,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         if (!(await projectWikiRemoteReady(wikiRoot, wikiRepository)))
           throw new Error(`the project wiki has no repository a cloud world can clone it from: ${ensured.reason ?? 'its repository is not private'}`);
       }
-      const requestedSources = [
-        ...developmentSources,
-        ...(developmentSources.length > 0 && wikiRoot && (!remote || wikiRepository) ? [wikiRoot] : []),
-      ];
+      // The wiki is checked out beside source work only (see above).
+      const wikiCheckedOut = developmentSources.length > 0 && !!wikiRoot && (!remote || !!wikiRepository);
+      const requestedSources = [...developmentSources, ...(wikiCheckedOut ? [wikiRoot!] : [])];
       const executionConfig = project ? (await store.effectiveTaskConfig(project, args.taskId)) : undefined;
       // The resource versions setup restores: a sub-task starts from its
       // parent's copy of each writable resource, saved when it was created
@@ -2886,8 +2887,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             if (profile) world.handle.meta = { ...world.handle.meta,
               gitProfile: profile.name, gitProfileScope: gitBinding.scope };
             if (projectId) world.handle.meta = { ...world.handle.meta, projectId,
+              // What it checked out: a zero-repo world has no wiki checkout either,
+              // and a co-ordinator holding none follows its person's account (#1112).
               repositoryIds: [...linkedRepositories.map((candidate) => candidate.repository.id),
-                ...(wikiRepository ? [wikiRepository.id] : [])] };
+                ...(wikiCheckedOut && wikiRepository ? [wikiRepository.id] : [])] };
             if (acquired) world.handle.meta = { ...world.handle.meta, worldLeaseId: acquired.leaseId };
             // The machine this world was made as: the lifecycle sweep resizes it
             // when the task's Computer later asks for another (src/world/runners.ts).
@@ -3368,8 +3371,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       if (deps.tokens && deps.githubApp) {
         const stored = (await store.getTask(args.taskId));
         if (stored) (await followActiveGithubAccount({ store, tokens: deps.tokens, activeAccount: activeGithubAccountId },
-          stored, world.handle.meta as { repositoryIds?: unknown } | undefined).catch((error) => {
-          console.warn(`[karmax] ${args.taskId} could not follow its person's GitHub account:`, error instanceof Error ? error.message : error);
+          stored, world.handle.meta as { repositoryIds?: unknown } | undefined).catch(async (error) => {
+          const detail = error instanceof Error ? error.message : String(error);
+          console.warn(`[karmax] ${args.taskId} could not follow its person's GitHub account:`, detail);
+          await recordGithubAccountKept(store, stored, { reason: 'error', detail }).catch(() => undefined);
         }));
       }
       const { participant, preparationTask, orgVaultItems, grant, ceiling, effective, mintScope } = await turnAuthority({
@@ -4418,7 +4423,19 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const unreadyTools: string[] = [];
         const chosenMcp = profile.mcpConnections === undefined || computerless ? [] : await timed('tool.connection.prepare', () => prepareConnections(
           deps.broker ? new McpConnections(store, deps.broker, organizationId) : undefined, world, profile.mcpConnections!, args.task.projectId, args.taskId, (cleanup) => { mcpCleanup = cleanup; },
-          (values) => secrets.add(...values), { toolsOptional: activityAttempt > 1, onUnavailable: (name) => unreadyTools.push(name) }));
+          (values) => secrets.add(...values), { toolsOptional: activityAttempt > 1, onUnavailable: (name) => unreadyTools.push(name),
+            // A server's question goes to whoever keeps the connection, as a card in this task (wiki features/mcp-elicitation).
+            ...(deps.broker ? { elicit: (() => {
+              const elicitations = new McpElicitations({ store, broker: deps.broker, authorization: deps.authorization,
+                emit: async (event) => { await record(event.taskId, event.type, event.payload); } });
+              return ({ connection, tool, args: toolArgs, params, signal: stop }: { connection: McpConnection; tool?: string; args?: unknown; params: unknown; signal: AbortSignal }) => elicitations.ask({
+                organizationId, projectId: args.task.projectId, taskId: args.taskId, role: args.role, tool, args: toolArgs, params,
+                signal: signal ? AbortSignal.any([stop, signal]) : stop,
+                source: { kind: 'tools', connectionId: connection.id, label: connection.label,
+                  server: connection.transport.type === 'stdio' ? path.basename(connection.transport.command) : new URL(connection.transport.url).host },
+                deciders: connection.projectId ? { capability: PROJECT_OWNER_CAPABILITY, projectId: connection.projectId } : { capability: 'organization:edit' },
+              });
+            })() } : {}) }));
         // A retry goes on without a tool that still would not start; the agent and the conversation are told.
         if (unreadyTools.length) (await record(args.taskId, 'agent.activity', { ...toolsUnavailableActivity(unreadyTools),
           role: args.role, attempt: activityAttempt, workflowRunId,
@@ -4970,7 +4987,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         return { summary: summarize(own.length, truncated ? changedFiles.length : undefined), changedFiles, changedFileCount: own.length };
       };
       if (!repos.length) {
-        const review = reviewed((await world.listFiles()).map((file) => `${file} (new)`), workspaceReviewSummary);
+        const placed = placedByTavya(world.handle.meta);
+        const review = reviewed((await world.listFiles()).filter((file) => !placed(file)).map((file) => `${file} (new)`), workspaceReviewSummary);
         (await record(handle.id, 'review.built', { files: review.changedFileCount }));
         return review;
       }
@@ -5834,8 +5852,33 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       }).length;
     },
 
-    async beginResourceReview(taskId: string, reviewId: string): Promise<void> {
-      await leasedResources((resources) => resources.beginReview(taskId, reviewId));
+    /** Returns how many writable copies its Review decides on (inspectReviewResources). */
+    async beginResourceReview(taskId: string, reviewId: string): Promise<number> {
+      return (await leasedResources((resources) => resources.beginReview(taskId, reviewId))) ?? 0;
+    },
+
+    /** Save the writable copies Review decides on and measure what each
+     * changes, so that it lists only those that changed. */
+    async inspectReviewResources(taskId: string): Promise<void> {
+      let context: ReturnType<typeof activityContext.current> | undefined;
+      try { context = activityContext.current(); } catch { /* direct tests */ }
+      let progress: StagingProgress | undefined;
+      let reported = 0;
+      const pulse = setInterval(() => {
+        try { context?.heartbeat({ taskId, operation: 'inspecting-resources', ...(progress ? { progress } : {}) }); }
+        catch { /* activity completion/cancellation */ }
+      }, 5_000);
+      try {
+        await leasedResources((resources) => resources.inspectReview(taskId, {
+          checkContinue: async () => { context?.cancellationSignal.throwIfAborted(); },
+          onProgress: (next) => {
+            progress = next;
+            if (Date.now() - reported < STAGING_PROGRESS_EVERY_MS) return;
+            reported = Date.now();
+            void record(taskId, 'staging.progress', { ...next }).catch(() => undefined);
+          },
+        }));
+      } catch (error) { throw providerUnavailable(error); } finally { clearInterval(pulse); }
     },
 
     /** `keepOwn`: files this task and a newer version changed differently keep

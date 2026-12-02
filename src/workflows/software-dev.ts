@@ -1795,16 +1795,27 @@ async function softwareDevImpl(
     const pending = await core.pendingResourceCandidates(taskId)
       .catch((err) => { if (isCancellation(err)) throw err; return 1; });
     if (!pending) return true;
+    await savingResources(() => waitingForWorld(() => resourceStaging.stageResourceCandidates(taskId)));
+    return true;
+  }
+  /** Review lists the writable resources whose files this task changed: each
+   * copy is saved and compared by content with the version it forked. If that
+   * fails, they are all listed; Confirm publishes what differs either way. */
+  async function inspectResources(forks: number): Promise<void> { // none in a history from before it was counted
+    if (!forks || cancelled || !patched('review-resource-changes-v1')) return;
+    await savingResources(() => resourceStaging.inspectReviewResources(taskId));
+  }
+  /** Work that saves this task's data before Review goes on. A failure is its own to report. */
+  async function savingResources(work: () => Promise<unknown>): Promise<void> {
     stagingResources = true;
     const priorStatus = status;
     status = 'active';
     await publish();
     const scope = new CancellationScope({ cancellable: true });
     activeStaging = scope; // from here a cancel reaches the activity; before, it is seen below
-    try { if (!cancelled) await scope.run(() => waitingForWorld(() => resourceStaging.stageResourceCandidates(taskId))); }
+    try { if (!cancelled) await scope.run(work); }
     catch (err) { if (isCancellation(err) && !cancelled) throw err; }
     finally { activeStaging = undefined; stagingResources = false; status = priorStatus; }
-    return true;
   }
 
   /** Proposed output that failed every staging attempt escalates the task with
@@ -2000,7 +2011,11 @@ async function softwareDevImpl(
       const integration = await integratePublishedResources();
       if (integration) return integration;
     }
-    if (automaticResources) await core.beginResourceReview(taskId, `${workflowInfo().runId}:${++resourceReviewSequence}`);
+    let reviewedForks = 0;
+    if (automaticResources) {
+      reviewedForks = await core.beginResourceReview(taskId, `${workflowInfo().runId}:${++resourceReviewSequence}`);
+      await inspectResources(reviewedForks);
+    }
     if (await stageResources() && cancelled) return 'cancelled';
     // Review shows saved output only: a save that failed every retry is an
     // infrastructure error, escalated like any other, never a routine question.
@@ -2143,6 +2158,8 @@ async function softwareDevImpl(
             decision = await confirmTurn(layer, reviewer);
             if (!decision && lastReviewerTurn()) undecided = lastReviewerTurn()!.report ?? '';
           }
+          // It works in the task's world: what it left there is what is published.
+          if (decision?.action !== 'revise' && decision?.action !== 'reject') await inspectResources(reviewedForks);
           // The live reviewer decided first: its fork was stopped, or had not decided.
           const handedOff = liveReview;
           liveReview = undefined;
