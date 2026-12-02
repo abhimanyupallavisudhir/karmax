@@ -91,6 +91,8 @@ const ICON = {
   form: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/><path d="M8 13h1"/><path d="M12 13h4"/><path d="M8 17h1"/><path d="M12 17h4"/></svg>',
   more: '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg>',
   send: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>',
+  // A bookmarked message: outline to bookmark it, filled once it is (CSS).
+  bookmark: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21l-7-4.5L5 21V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>',
   copy: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
   edit: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/></svg>',
   attach: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.4 11.6-8.9 8.9a6 6 0 0 1-8.5-8.5l9.4-9.4a4 4 0 0 1 5.7 5.7l-9.5 9.5a2 2 0 0 1-2.8-2.8l8.8-8.8"/></svg>',
@@ -970,7 +972,8 @@ async function applyRoute() {
         ? taskFileAddress(taskAddress(projectBase(proj.id), { num: r.taskKey, attempt: r.attempt }), r.taskFile)
         : taskAddress(projectBase(proj.id), { num: r.taskKey, attempt: r.attempt }, r.taskTab)
       : projectRoute(proj.id, r.tab, r.q);
-    return go(dest, { replace: true });
+    // A task's `#message-…` (a link to one message) goes with it.
+    return go(`${dest}${r.taskKey ? location.hash : ''}`, { replace: true });
   }
   const pid = proj.id;
   const sameProject = pid === S.projectId;
@@ -12620,6 +12623,64 @@ const EARLIER_MESSAGES_PAGE = 200;
 function taskViewUrl(taskId, known) {
   return `/api/tasks/${encodeURIComponent(taskId)}?messages=${CONVERSATION_WINDOW}${known ? `&known=${encodeURIComponent(known)}` : ''}`;
 }
+// ── conversation runs ──
+// A page holds each transcript as runs of consecutive messages: the newest
+// window, pages read above it, and windows read around a message far back (a
+// bookmark, a link to a message), with the gaps between them read only when
+// the reader asks (wiki features/bookmarks). `messages` is the runs one after
+// another; the window's `runs` says where each starts and ends when there are
+// several (one run is `from` to `total`, as before).
+function transcriptMessagesOf(v, role) {
+  return (role === 'do' ? v?.messages : v?.transcripts?.find((t) => t.role === role)?.messages) || [];
+}
+function heldRuns(v, role) {
+  const messages = transcriptMessagesOf(v, role);
+  const at = v?.conversationWindow?.roles?.[role];
+  if (!at) return [{ from: 0, messages }];
+  let offset = 0;
+  return (at.runs || [{ from: at.from, to: at.from + messages.length }]).map((span) => {
+    const run = { from: span.from, messages: messages.slice(offset, offset + span.to - span.from) };
+    offset += span.to - span.from;
+    return run;
+  });
+}
+// `runs` with `read` in them: runs that overlap or touch become one, and what was just read wins.
+function mergeRuns(runs, read) {
+  const groups = [];
+  for (const run of [...runs, read].sort((a, b) => a.from - b.from)) {
+    const end = run.from + run.messages.length, last = groups.at(-1);
+    if (last && run.from <= last.end) { last.parts.push(run); last.end = Math.max(last.end, end); } else groups.push({ from: run.from, end, parts: [run] });
+  }
+  return groups.map(({ from, end, parts }) => {
+    const messages = Array.from({ length: end - from });
+    for (const part of [...parts.filter((p) => p !== read), ...parts.filter((p) => p === read)])
+      part.messages.forEach((message, i) => { messages[part.from - from + i] = message; });
+    return { from, messages };
+  }).filter((run) => run.messages.length);
+}
+// What a transcript's window says of `runs` of `total` messages, and the messages themselves.
+function runsWindow(runs, total) {
+  const spans = runs.map((run) => ({ from: run.from, to: run.from + run.messages.length }));
+  return { messages: runs.flatMap((run) => run.messages), at: { from: spans[0]?.from ?? total, total, ...(spans.length > 1 ? { runs: spans } : {}) } };
+}
+// `view` with `role`'s transcript held as `runs`.
+function withRuns(view, role, runs, total) {
+  const { messages, at } = runsWindow(runs, total);
+  const doMessages = role === 'do' ? messages : view.messages;
+  const transcripts = view.transcripts?.map((t) => t.role === 'do' ? { ...t, messages: doMessages } : t.role === role ? { ...t, messages } : t);
+  return { ...view, messages: doMessages, ...(transcripts ? { transcripts } : {}),
+    conversationWindow: { ...view.conversationWindow, roles: { ...view.conversationWindow?.roles, [role]: at } } };
+}
+// The gaps between a transcript's runs: which messages (`from` to `to`), and
+// the times of the messages either side (what happened between them waits too).
+function conversationGaps(v, role) {
+  const realTs = (message) => Number(message?.ts) > 100000000000 ? Number(message.ts) : undefined;
+  const runs = heldRuns(v, role);
+  return runs.slice(1).map((run, k) => ({ from: runs[k].from + runs[k].messages.length, to: run.from,
+    afterTs: runs[k].messages.map(realTs).findLast((ts) => ts) ?? 0,
+    beforeTs: run.messages.map(realTs).find((ts) => ts) ?? Infinity }));
+}
+
 // The view a page shows: `view`'s window, after the earlier messages the page
 // already holds (messages are only ever added at the end, and changed near it).
 // Null when the server said the window was unchanged but there is none to keep.
@@ -12634,13 +12695,12 @@ function adoptConversation(view, previous) {
   const merge = (role, fresh) => {
     const at = win.roles?.[role] || { from: 0, total: fresh.length };
     const held = prior?.conversationWindow.roles?.[role];
-    const old = held && (role === 'do' ? prior.messages : prior.transcripts?.find((t) => t.role === role)?.messages);
-    if (old && held.from < at.from && held.total <= at.total) {
-      roles[role] = { from: held.from, total: at.total };
-      return [...old.slice(0, at.from - held.from), ...fresh];
-    }
-    roles[role] = at;
-    return fresh;
+    if (!held || held.total > at.total) { roles[role] = at; return fresh; }
+    // What the page read before the new window stays; the window itself is fresh.
+    const kept = heldRuns(prior, role).map((run) => ({ from: run.from, messages: run.messages.slice(0, Math.max(0, at.from - run.from)) }));
+    const window = runsWindow(mergeRuns(kept, { from: at.from, messages: fresh }), at.total);
+    roles[role] = window.at;
+    return window.messages;
   };
   const messages = merge('do', view.messages || []);
   const transcripts = view.transcripts?.map((t) => t.sameAsMessages
@@ -12654,35 +12714,83 @@ async function fetchTaskView(taskId, previous) {
   if (!view) return view;
   return adoptConversation(view, previous) ?? adoptConversation(await api(taskViewUrl(taskId)), null);
 }
-// Earlier messages of the open conversation: a page of them, or `all`.
-async function loadEarlierMessages(role, { all = false } = {}) {
+// Read more of the open conversation (`query` of GET …/transcript) into what
+// the page holds, once at a time per `key`; what it read, or undefined when the
+// page moved on meanwhile. Errors are the caller's to say.
+function readTranscript(role, key, query) {
   const v = S.view;
-  const held = v?.conversationWindow?.roles?.[role];
-  if (!held?.from) return;
-  const key = `${v.taskId}/${role}/${held.from}`;
-  const pending = loadEarlierMessages.pending ||= new Map();
-  if (pending.has(key)) return pending.get(key);
+  if (!v?.conversationWindow) return Promise.resolve(undefined);
+  const pending = readTranscript.pending ||= new Map();
+  const id = `${v.taskId}/${role}/${key}`;
+  if (pending.has(id)) return pending.get(id);
   const promise = (async () => {
-    const limit = all ? held.from : EARLIER_MESSAGES_PAGE;
-    const page = await api(`/api/tasks/${encodeURIComponent(v.taskId)}/transcript?role=${encodeURIComponent(role)}&before=${held.from}&limit=${Math.min(limit, 1000)}`);
+    const page = await api(`/api/tasks/${encodeURIComponent(v.taskId)}/transcript?role=${encodeURIComponent(role)}&${query}`);
     const now = S.view;
-    if (now?.taskId !== v.taskId || now.conversationWindow?.roles?.[role]?.from !== held.from) return;
-    const prepend = (messages) => [...(page.messages || []), ...messages];
-    const messages = role === 'do' ? prepend(now.messages || []) : now.messages;
-    const transcripts = now.transcripts?.map((t) => t.role === 'do' ? { ...t, messages } : t.role === role ? { ...t, messages: prepend(t.messages || []) } : t);
-    S.view = { ...now, messages, ...(transcripts ? { transcripts } : {}),
-      conversationWindow: { ...now.conversationWindow, roles: { ...now.conversationWindow.roles, [role]: { ...held, from: page.from } } } };
+    if (now?.taskId !== v.taskId || !now.conversationWindow) return undefined;
+    const total = Math.max(page.total, now.conversationWindow.roles?.[role]?.total ?? 0);
+    S.view = withRuns(now, role, mergeRuns(heldRuns(now, role), { from: page.from, messages: page.messages || [] }), total);
     renderTaskPage();
-    // A page of up to 1000 at a time: `all` goes on until none is left.
-    if (all && page.from > 0) await loadEarlierMessages(role, { all });
-  })().catch((error) => toast(error.message, true)).finally(() => pending.delete(key));
-  pending.set(key, promise);
+    return page;
+  })().finally(() => { pending.delete(id); if (S.selected === v.taskId) scheduleTaskPageRender(); });
+  pending.set(id, promise);
   if (S.selected === v.taskId) scheduleTaskPageRender(); // shows it loading
   return promise;
 }
+function readingTranscript(v, role, key) { return !!readTranscript.pending?.has(`${v?.taskId}/${role}/${key}`); }
+// A page of the messages before the first the page holds.
+async function loadEarlierMessages(role) {
+  const from = heldRuns(S.view, role)[0]?.from;
+  if (!from) return;
+  return readTranscript(role, `before:${from}`, `before=${from}&limit=${EARLIER_MESSAGES_PAGE}`).catch((error) => toast(error.message, true));
+}
 function loadingEarlierMessages(v, role) {
-  const from = v?.conversationWindow?.roles?.[role]?.from;
-  return !!from && !!loadEarlierMessages.pending?.has(`${v.taskId}/${role}/${from}`);
+  const from = heldRuns(v, role)[0]?.from;
+  return !!from && readingTranscript(v, role, `before:${from}`);
+}
+// Part of a gap: the `way` 'later' reads on from the run above it, 'earlier'
+// back from the run below it, a page at a time, never more than the gap. The
+// reader keeps their place: the new messages show where they were looking.
+async function fillConversationGap(role, at, way) {
+  const gap = conversationGaps(S.view, role).find((g) => g.from === at);
+  if (!gap) return;
+  const limit = Math.min(EARLIER_MESSAGES_PAGE, gap.to - gap.from);
+  const thread = document.getElementById('ck-thread');
+  // Keep in place the run the reader is continuing: above a page read later, below one read earlier.
+  const keep = way === 'later' ? thread?.querySelector(`[data-gap-at="${at}"]`) : null;
+  const below = way === 'earlier' ? heldRuns(S.view, role).find((run) => run.from === gap.to)?.messages[0] : null;
+  const pin = keep || (below && thread && messageRow(thread, below.id));
+  const top = pin && thread ? pin.getBoundingClientRect().top : null;
+  try {
+    const page = await readTranscript(role, `gap:${at}:${way}`, way === 'later' ? `after=${gap.from}&limit=${limit}` : `before=${gap.to}&limit=${limit}`);
+    const now = document.getElementById('ck-thread');
+    if (!page || !now || top == null) return;
+    // A page read later: its first message where the gap's row was. Earlier: the run below stays put.
+    const anchor = way === 'later' ? messageRow(now, page.messages?.[0]?.id) : below && messageRow(now, below.id);
+    if (anchor) now.scrollTop += anchor.getBoundingClientRect().top - top;
+  } catch (error) { toast(error.message, true); }
+}
+function fillingConversationGap(v, role, at, way) { return readingTranscript(v, role, `gap:${at}:${way}`); }
+// The message `messageId` with a page either side, when the page does not hold
+// it: one read, however far back it is. Throws what the server says (it is not
+// in this conversation).
+async function loadMessagesAround(role, messageId) {
+  if (transcriptMessagesOf(S.view, role).some((message) => message.id === messageId)) return true;
+  const page = await readTranscript(role, `around:${messageId}`, `around=${encodeURIComponent(messageId)}&limit=${CONVERSATION_WINDOW}`);
+  return !!page;
+}
+// The whole conversation (Find looks through all of it): above the first run, and every gap.
+async function loadAllMessages(role) {
+  const v = S.view;
+  try {
+    for (let from = heldRuns(S.view, role)[0]?.from; from && S.view?.taskId === v?.taskId; from = heldRuns(S.view, role)[0]?.from) {
+      const page = await readTranscript(role, `before:${from}`, `before=${from}&limit=1000`);
+      if (!page) return;
+    }
+    for (let gap = conversationGaps(S.view, role)[0]; gap && S.view?.taskId === v?.taskId; gap = conversationGaps(S.view, role)[0]) {
+      const page = await readTranscript(role, `gap:${gap.from}:later`, `after=${gap.from}&limit=${Math.min(1000, gap.to - gap.from)}`);
+      if (!page?.messages?.length) return;
+    }
+  } catch (error) { toast(error.message, true); }
 }
 
 // A task page reads the newest STEP_WINDOW steps of its agents' turns, not
@@ -12768,8 +12876,10 @@ async function loadEarlierSteps(turn) {
 // The window names only its newest turns. A page showing messages from before
 // them reads earlier ones, so that work is not missing between them.
 function loadEarlierTurns(v, t) {
+  loadRunTurns(v, t);
   const steps = S.taskSteps;
-  const oldest = (t.messages || []).map((message) => Number(message.ts)).find((ts) => ts > 100000000000);
+  // The newest run's: one read far back has its own (loadRunTurns).
+  const oldest = heldRuns(v, t.role).at(-1)?.messages.map((message) => Number(message.ts)).find((ts) => ts > 100000000000);
   if (!steps?.turnsFrom || !oldest || oldest >= steps.turnsFrom || steps.readingTurns) return;
   steps.readingTurns = true; // once failed, until the next refresh
   api(`/api/tasks/${encodeURIComponent(v.taskId)}/events?turns=${STEP_WINDOW}&before=${steps.turnsFrom}`).then((page) => {
@@ -12783,6 +12893,46 @@ function loadEarlierTurns(v, t) {
     steps.readingTurns = false;
     scheduleTaskPageRender();
   }, () => {});
+}
+
+// A run read far back (a jump to a message) reads the turns that overlap it,
+// so its work shows folded with its number of steps, as near the end; not every
+// turn since. Each stretch of time once per history read (a failure too).
+function loadRunTurns(v, t) {
+  const steps = S.taskSteps;
+  const runs = heldRuns(v, t.role);
+  if (!steps?.turnsFrom || runs.length < 2) return;
+  const real = (message) => Number(message.ts) > 100000000000;
+  const read = steps.spans ||= [];
+  for (const run of runs.slice(0, -1)) {
+    const times = run.messages.filter(real).map((message) => Number(message.ts));
+    if (!times.length) continue;
+    for (const [from, to] of uncoveredSpans(Math.min(...times), Math.max(...times), [...read, [steps.turnsFrom, Infinity]])) {
+      read.push([from, to]);
+      api(`/api/tasks/${encodeURIComponent(v.taskId)}/events?turns=${STEP_WINDOW}&after=${from}&before=${to}`).then((page) => {
+        if (S.taskSteps !== steps) return;
+        const known = new Set(steps.known);
+        const found = page.turns.filter((turn) => !known.has(turn.turn));
+        steps.known = [...known, ...found.map((turn) => turn.turn)];
+        steps.turns = [...steps.turns, ...found];
+        if (found.length) scheduleTaskPageRender();
+      }, () => {});
+    }
+  }
+}
+// The parts of the time from `from` to `to` (inclusive) that none of `spans` covers.
+function uncoveredSpans(from, to, spans) {
+  const out = [];
+  let at = from;
+  for (const [a, b] of [...spans].sort((x, y) => x[0] - y[0])) {
+    if (b < at) continue;
+    if (a > to) break;
+    if (a > at) out.push([at, a]);
+    at = Math.max(at, b + 1);
+    if (at > to) break;
+  }
+  if (at <= to) out.push([at, to]);
+  return out;
 }
 
 async function refreshTaskHistory(taskId, options) {
@@ -13615,6 +13765,7 @@ function renderTaskPage() {
       </div>
     </div>`);
   syncDocumentTitle();
+  fitTaskBar(main.querySelector('.tp-bar'));
   $('#tp-back').addEventListener('click', plainClick(closeTask));
   // The tabs are real links (Ctrl/⌘-click or middle-click opens the pinned tab in
   // a new browser tab); a plain click switches in place without a refetch.
@@ -13642,6 +13793,7 @@ function renderTaskPage() {
     wireExplainMessages(v);
     wireConversationSearch();
     wireEarlierMessages(document.getElementById('ck-thread'));
+    wireBookmarks(main, document.getElementById('ck-thread'));
   } else if (tab === 'parameters') {
     wireParams(v);
     paintParticipantStates(v);
@@ -13678,6 +13830,7 @@ function renderTaskPage() {
   wireChromeTuck(scroller, `${v.taskId}/${tab}/${thread?.dataset.role || ''}`);
   const overlayOpen = $('#overlay-root')?.childElementCount > 0 || $('#modal-root')?.childElementCount > 0;
   if (scroller && shouldFocusTaskBody(main, document.activeElement, overlayOpen)) scroller.focus({ preventScroll: true });
+  if (thread) revealMessageFromAddress(v);
 }
 
 // On a phone, scrolling down the page tucks its top away — the app bar, the
@@ -14309,7 +14462,7 @@ const ARTIFACT_TEXT_PREVIEW_BYTES = 10 * 1024 * 1024;
 // and seeks), never through a popup the browser could block after an await.
 // The URL is served under a `sandbox` policy, so an HTML page in the frame
 // runs with an opaque origin, as it would in its own tab.
-async function showArtifactViewer({ name, url, view, text, images, refresh, gallery, links: places, writer }) {
+async function showArtifactViewer({ name, url, view, text, images, refresh, gallery, links: places, writer, tex }) {
   const previousFocus = document.activeElement;
   const dialog = document.createElement('dialog');
   dialog.setAttribute('aria-labelledby', 'artifact-reader-title');
@@ -14320,7 +14473,7 @@ async function showArtifactViewer({ name, url, view, text, images, refresh, gall
   const content = dialog.querySelector('.artifact-reader-content');
   const links = () => dialog.querySelectorAll('[data-download], [data-new-tab]');
   let media = null, current = null, refreshedAt = 0, closed = false;
-  const point = (href) => links().forEach((link) => { link.href = link.hasAttribute('data-download') ? downloadHref(href) : href; });
+  const point = (href) => href && links().forEach((link) => { link.href = link.hasAttribute('data-download') ? downloadHref(href) : href; });
   const stopMedia = () => { if (media) { media.removeAttribute('src'); media.load?.(); } media = null; };
   // Show one file in the open card (the first, or the next one stepped to).
   const mount = (item) => {
@@ -14328,10 +14481,12 @@ async function showArtifactViewer({ name, url, view, text, images, refresh, gall
     current = item;
     dialog.className = `modal-card artifact-reader artifact-${item.view || 'file'}${gallery ? ' artifact-gallery' : ''}`;
     dialog.querySelector('#artifact-reader-title').textContent = item.name;
-    dialog.querySelector('.artifact-reader-tools').innerHTML = `${item.links || ''}${item.view === 'markdown' ? texToggleHtml() : ''}${item.view === 'pdf' || item.view === 'page'
+    dialog.querySelector('.artifact-reader-tools').innerHTML = `${item.links || ''}${item.view === 'markdown' && item.tex !== false ? texToggleHtml() : ''}${item.view === 'pdf' || item.view === 'page'
       ? '<a class="btn sm" data-new-tab target="_blank" rel="noopener" title="Open in a new tab">↗</a>' : ''}`;
     point(item.url);
     dialog.querySelector('[data-download]').download = item.name;
+    // A bookmarked message has no file to download.
+    dialog.querySelector('[data-download]').hidden = !item.url;
     content.className = 'artifact-reader-content';
     content.innerHTML = '';
     if (!item.view) {
@@ -14392,7 +14547,7 @@ async function showArtifactViewer({ name, url, view, text, images, refresh, gall
       mount(item);
     } catch (error) { toast(error.message, true); }
   };
-  mount({ name, url, view, text, images, refresh, links: places, writer });
+  mount({ name, url, view, text, images, refresh, links: places, writer, tex });
   dialog.querySelectorAll('[data-step]').forEach((button) => button.addEventListener('click', () => step(Number(button.dataset.step))));
   dialog.querySelector('[data-close]').addEventListener('click', () => dialog.close());
   // A link to somewhere else in the console (a gallery file's task, its place in Files) leaves the viewer.
@@ -15459,7 +15614,7 @@ function openConversationSearch() {
   if (fromSelection) Object.assign(S.conversationSearch, { query: fromSelection, index: -1 });
   renderTaskPage();
   // Find looks through the whole conversation: read what the page has not.
-  loadEarlierMessages(thread.dataset.role, { all: true });
+  loadAllMessages(thread.dataset.role);
   const input = document.getElementById('ck-find-input');
   input?.focus();
   input?.select();
@@ -15616,7 +15771,9 @@ function inheritedConversationHtml(v, t, opened) {
   return segments.map((segment) => {
     const prefix = `fork:${segment.taskId}:`;
     // Drawn as that task's: its speakers, its files; nothing in it acts.
-    const source = { taskId: segment.taskId, messages: segment.messages, ...(segment.shared ? { participants: segment.participants || [] } : {}) };
+    const source = { taskId: segment.taskId, messages: segment.messages, ...(segment.shared ? { participants: segment.participants || [] } : {}),
+      // Its own bookmarks, shown read-only: they are that task's (wiki features/bookmarks).
+      inheritedBookmarks: { ids: segment.bookmarks || [], num: segment.num } };
     const entries = conversationEntries({ role: segment.role, messages: segment.messages, shared: !!segment.shared }, segment.events, segment)
       .map((entry) => ({ ...entry, inherited: true }));
     const row = (entry) => renderConversationEntry(entry, source)
@@ -15638,7 +15795,7 @@ function pendingMessagesHtml(v, t, entries, canUnsend) {
   const tip = ended ? 'Not sent: the task ended before its agent could take it.' : 'Not sent yet. The agent gets it as soon as it can take messages.';
   const said = new Set(entries.filter((entry) => entry.type === 'message').map((entry) => entry.message.id));
   return (v.pendingMessages || []).filter((p) => p.role === t.role && !said.has(p.message.id)).map((p) => {
-    const html = renderConversationEntry({ type: 'message', message: p.message }, v);
+    const html = renderConversationEntry({ type: 'message', message: p.message, pending: true }, v);
     const mark = `<button type="button" class="info-dot pending-mark" title="${esc(tip)}" aria-label="${esc(tip)}">${ICON.clock}</button>`;
     const unsend = p.mine && canUnsend ? `<button type="button" class="btn sm ghost unsend-pending" data-pending-id="${esc(p.message.id)}" title="Take it back to edit">Unsend</button>` : '';
     return html.replace('<div class="msg ', `<div data-pending="${esc(p.message.id)}" class="msg pending `)
@@ -15648,7 +15805,7 @@ function pendingMessagesHtml(v, t, entries, canUnsend) {
 
 function conversationPane(v, t) {
   if (!t) return '<div class="empty"><div class="big">No conversations yet</div>Agents appear here once the workflow starts one.</div>';
-  const entries = conversationEntries({ ...t, messages: withRolePrompt(t, t.messages || []) });
+  const entries = conversationEntries({ ...t, gaps: conversationGaps(v, t.role), messages: withRolePrompt(t, t.messages || []) });
   const historyStatus = S.taskHistoryLoading
     ? '<div class="msg system" role="status">Loading conversation history…</div>'
     : S.taskHistoryError
@@ -15736,6 +15893,8 @@ function wireEarlierMessages(thread) {
     const opening = event.target.closest('.fold-head')?.parentElement;
     const unread = opening && !opening.open && opening.querySelectorAll('.fold-body > *').length === 1
       ? opening.querySelector('.fold-body > * [data-earlier-steps]') : null;
+    const gap = event.target.closest('button[data-gap-way]');
+    if (gap) { fillConversationGap(thread.dataset.role, Number(gap.dataset.gapAt), gap.dataset.gapWay); return; }
     const forkAt = event.target.closest('.msg-fork');
     if (forkAt) return void forkFromMessage(forkAt);
     const button = event.target.closest('[data-earlier-steps]') || unread;
@@ -15778,6 +15937,23 @@ function taskBar(v, tab) {
   </div>`;
 }
 
+// The toolbar keeps one row: when its tools would wrap (a narrow column, a
+// waiting task's state, bookmarks), they show as icons, each naming itself in
+// its tooltip, as on a phone. Fitted again only when its width changes.
+function fitTaskBar(bar) {
+  if (!bar) return;
+  const fit = () => {
+    bar.classList.remove('tools-compact');
+    const first = bar.firstElementChild, last = bar.lastElementChild;
+    if (first && last && last.offsetTop > first.offsetTop + 4) bar.classList.add('tools-compact');
+  };
+  fit();
+  if (bar.fitObserved || typeof ResizeObserver !== 'function') return;
+  bar.fitObserved = true;
+  let width = bar.clientWidth;
+  new ResizeObserver(() => { if (bar.clientWidth !== width) { width = bar.clientWidth; fit(); } }).observe(bar);
+}
+
 // The conversation's part of the toolbar.
 // A task's own Files and Wiki (its world, live or as last saved), beside Work locally.
 function taskPlacesLinks(v) {
@@ -15788,6 +15964,220 @@ function taskPlacesLinks(v) {
   const view = `task:${record?.num ?? v.taskId}`;
   return `<a class="btn tool" id="task-files" data-spa href="${esc(filesRoute(pid, '', view))}" data-tool="Files" title="This task’s files" aria-label="Files">${ICON.files}<span class="tool-label">Files</span></a>
       <a class="btn tool" id="task-wiki" data-spa href="${esc(wikiRoute(pid, view))}" data-tool="Wiki" title="This task’s wiki" aria-label="Wiki">${ICON.wiki}<span class="tool-label">Wiki</span></a>`;
+}
+
+// ── bookmarks (wiki features/bookmarks) ──
+// Any message can be bookmarked: a shared pin, seen by everyone who reads the
+// task and listed under Artifacts in Files. The toggle sits with the message's
+// copy button (on hover; on a phone, a tap on the message shows them); a
+// bookmarked message keeps it showing, filled. The conversation's toolbar steps
+// through them (↑ n / N ↓, b / B); one the page has not read is read with a
+// page either side (a gap row stands for what lies between). `#message-<id>` (`#message-<role>/<id>` for another agent's
+// transcript) opens a task on that message.
+function messageHash(role, messageId) {
+  return `#message-${role && role !== 'do' ? `${encodeURIComponent(role)}/` : ''}${encodeURIComponent(messageId)}`;
+}
+function parseMessageHash(hash) {
+  const match = /^#message-(?:([A-Za-z0-9_.:-]{1,64})\/)?(.+)$/.exec(hash || '');
+  if (!match) return null;
+  try { return { role: match[1] || 'do', messageId: decodeURIComponent(match[2]) }; } catch { return null; }
+}
+// A conversation's bookmarks in the order it draws them (as the server sorts them).
+function conversationBookmarks(v, role) {
+  return (v?.bookmarks || []).filter((b) => b.role === role)
+    .sort((a, b) => (a.at - b.at) || ((a.index ?? Infinity) - (b.index ?? Infinity)) || a.messageId.localeCompare(b.messageId));
+}
+function bookmarkOf(v, role, messageId) {
+  return (v?.bookmarks || []).find((b) => b.role === role && b.messageId === messageId);
+}
+// The message a conversation row is: its own, or the one an agent's answer drawn from its steps stands for.
+function entryMessageId(entry) {
+  if (entry.type === 'message') return entry.message?.id;
+  return entry.type === 'activity' && entry.activity?.kind === 'message' ? entry.messageId : undefined;
+}
+const BOOKMARK_TIP = 'Bookmark: pins it for everyone on this task, and lists it under Artifacts in Files';
+// What a row shows of its bookmark: the toggle (or, in a fork's inherited
+// part, its source's mark, read-only), a class and the attributes it is found by.
+function bookmarkMark(entry, v) {
+  const none = { html: '', cls: '', attrs: '' };
+  const id = entryMessageId(entry);
+  if (!id || entry.pending) return none;
+  if (entry.inherited) {
+    const source = v.inheritedBookmarks;
+    if (!source?.ids?.includes(id)) return none;
+    const where = source.num != null ? ` in #${source.num}` : '';
+    return { html: `<span class="msg-bookmark on" role="img" title="Bookmarked${esc(where)}" aria-label="Bookmarked${esc(where)}">${ICON.bookmark}</span>`, cls: ' bookmarked', attrs: '' };
+  }
+  const role = entry.conversationRole || 'do';
+  const mark = bookmarkOf(v, role, id);
+  const attrs = ` data-message-id="${esc(id)}"`;
+  if (!v.mayBookmark) return mark
+    ? { html: `<span class="msg-bookmark on" role="img" title="${esc(bookmarkedBy(mark))}" aria-label="Bookmarked">${ICON.bookmark}</span>`, cls: ' bookmarked', attrs }
+    : { ...none, attrs };
+  const tip = mark ? `${bookmarkedBy(mark)} · click to remove` : BOOKMARK_TIP;
+  return { html: `<button type="button" class="msg-bookmark${mark ? ' on' : ''}" data-bookmark="${esc(id)}" data-bookmark-role="${esc(role)}" aria-pressed="${mark ? 'true' : 'false'}" title="${esc(tip)}" aria-label="${mark ? 'Remove bookmark' : 'Bookmark'}">${ICON.bookmark}</button>`,
+    cls: mark ? ' bookmarked' : '', attrs };
+}
+function bookmarkedBy(mark) {
+  return mark.mine ? 'Bookmarked by you' : mark.createdByLabel ? `Bookmarked by ${mark.createdByLabel}` : 'Bookmarked';
+}
+
+// One click toggles it: the row shows it at once, the server's answer settles it.
+async function toggleBookmark(button) {
+  const v = S.view;
+  const thread = button.closest('#ck-thread');
+  if (!v || !thread || thread.dataset.taskId !== v.taskId || button.disabled) return;
+  const role = button.dataset.bookmarkRole || 'do', messageId = button.dataset.bookmark;
+  const marked = !!bookmarkOf(v, role, messageId);
+  const row = button.closest('.msg');
+  const show = (on) => { button.classList.toggle('on', on); button.setAttribute('aria-pressed', String(on)); row?.classList.toggle('bookmarked', on); };
+  show(!marked);
+  button.disabled = true;
+  const path = `/api/tasks/${encodeURIComponent(v.taskId)}/bookmarks`;
+  try {
+    const answer = marked
+      ? await api(`${path}/${encodeURIComponent(messageId)}${role === 'do' ? '' : `?role=${encodeURIComponent(role)}`}`, { method: 'DELETE' })
+      : await api(path, { method: 'POST', body: JSON.stringify({ messageId, role }) });
+    const now = S.view;
+    if (now?.taskId === v.taskId) {
+      const others = (now.bookmarks || []).filter((b) => !(b.role === role && b.messageId === messageId));
+      S.view = { ...now, bookmarks: marked ? others : [...others, answer] };
+    }
+    forgetArtifactGalleries();
+  } catch (error) {
+    show(marked);
+    toast(plainError(error.message), true);
+  } finally {
+    button.disabled = false;
+    if (S.selected === v.taskId) scheduleTaskPageRender();
+  }
+}
+// Files shows bookmarks among its artifacts: read them again next time.
+function forgetArtifactGalleries() {
+  filesState().artifacts.clear();
+}
+
+// The toolbar's ↑ n / N ↓, when the conversation has any.
+function bookmarkNavHtml(v, t) {
+  const list = conversationBookmarks(v, t.role);
+  if (!list.length) return '';
+  const cursor = S.bookmarkCursor;
+  const at = cursor?.taskId === v.taskId && cursor.role === t.role ? list.findIndex((b) => b.messageId === cursor.messageId) : -1;
+  const count = at >= 0 ? `${at + 1} / ${list.length}` : String(list.length);
+  return `<span class="ck-bookmark-nav" role="group" aria-label="Bookmarks">
+      <button type="button" class="btn tool icon ck-bookmark-prev" data-bookmark-step="-1" data-shortcut="task.bookmark.prev" title="Previous bookmark (B)" aria-label="Previous bookmark">${ICON.chevron}</button>
+      <span class="ck-bookmark-count" title="${esc(`${list.length} bookmarked message${list.length === 1 ? '' : 's'}`)}">${ICON.bookmark}<span>${esc(count)}</span></span>
+      <button type="button" class="btn tool icon ck-bookmark-next" data-bookmark-step="1" data-shortcut="task.bookmark.next" title="Next bookmark (b)" aria-label="Next bookmark">${ICON.chevron}</button>
+    </span>`;
+}
+// The row drawn for a message of this task's own conversation (not a fork's inherited part).
+function messageRow(thread, messageId) {
+  return [...thread.querySelectorAll('[data-message-id]')].find((row) => row.dataset.messageId === messageId) || null;
+}
+// Where a row is, from the top of the thread; one in a closed fold is where the fold is.
+function messageRowTop(thread, row) {
+  const shown = row.closest('details:not([open])') || row;
+  return shown.getBoundingClientRect().top - thread.getBoundingClientRect().top;
+}
+// The previous or next bookmark from the one last stepped to while it is in
+// view, else from where the reader is; round at the ends. One the page has not
+// read is where it would be: above all, or at its gap.
+async function stepBookmark(delta) {
+  const v = S.view;
+  const thread = document.getElementById('ck-thread');
+  if (!v || !thread || thread.dataset.taskId !== v.taskId) return;
+  const role = thread.dataset.role;
+  const list = conversationBookmarks(v, role);
+  if (!list.length) return;
+  // One not read yet is where its gap is, or above all when it is before the first read.
+  const gaps = [...thread.querySelectorAll('.conv-gap[data-gap-at]')];
+  const top = (b) => {
+    const row = messageRow(thread, b.messageId) || (b.index != null && gaps.find((gap) => {
+      const at = Number(gap.dataset.gapAt);
+      return b.index >= at && b.index < at + (conversationGaps(v, role).find((g) => g.from === at)?.to - at || 0);
+    }));
+    return row ? messageRowTop(thread, row) : -Infinity;
+  };
+  const cursor = S.bookmarkCursor;
+  let at = cursor?.taskId === v.taskId && cursor.role === role ? list.findIndex((b) => b.messageId === cursor.messageId) : -1;
+  if (at >= 0) {
+    const y = top(list[at]);
+    if (!(y > -thread.clientHeight / 2 && y < thread.clientHeight)) at = -1;
+  }
+  if (at >= 0) at = (at + delta + list.length) % list.length;
+  else if (delta > 0) { at = list.findIndex((b) => top(b) > 8); if (at < 0) at = 0; }
+  else { at = list.findLastIndex((b) => top(b) < -8); if (at < 0) at = list.length - 1; }
+  await revealMessage(role, list[at].messageId);
+}
+// Bring a message of the open conversation into view, highlighted: read the
+// earlier messages up to it if the page has not, and open the fold it is in.
+// Says so when it cannot: never skips silently.
+async function revealMessage(role, messageId) {
+  const v = S.view;
+  if (!v) return false;
+  const taskId = v.taskId;
+  if (S.taskTab !== 'checkin') { setTaskTab('checkin'); await new Promise((resolve) => setTimeout(resolve, 0)); }
+  let thread = document.getElementById('ck-thread');
+  if (thread && thread.dataset.role !== role && taskTranscripts(S.view).some((t) => t.role === role)) {
+    selectCheckinPane(S.view, role);
+    renderTaskPage();
+    thread = document.getElementById('ck-thread');
+  }
+  if (!thread || thread.dataset.taskId !== taskId || thread.dataset.role !== role) return false;
+  S.bookmarkCursor = { taskId, role, messageId };
+  let row = messageRow(thread, messageId);
+  if (!row) {
+    // One read of it and a page either side, however far back: what lies
+    // between stays a gap until the reader asks for it.
+    let failure = '';
+    if (!transcriptMessagesOf(S.view, role).some((message) => message.id === messageId)) {
+      try { await loadMessagesAround(role, messageId); } catch (error) { failure = error.message; }
+    }
+    thread = document.getElementById('ck-thread');
+    row = thread && thread.dataset.taskId === taskId && messageRow(thread, messageId);
+    if (!row) {
+      if (S.selected === taskId) toast(plainError(failure) || 'That message is not in this conversation any more.', true);
+      return false;
+    }
+  }
+  for (let d = row.closest('details'); d; d = d.parentElement?.closest('details')) d.open = true;
+  thread.scrollTop += row.getBoundingClientRect().top - thread.getBoundingClientRect().top - 16;
+  for (const old of thread.querySelectorAll('.msg.msg-target')) old.classList.remove('msg-target');
+  row.classList.add('msg-target');
+  setTimeout(() => row.classList.remove('msg-target'), 2400);
+  scheduleTaskPageRender();
+  return true;
+}
+// Opening a task at `#message-…` shows that message, once its history is read.
+function revealMessageFromAddress(v) {
+  const target = parseMessageHash(location.hash);
+  if (!target || S.taskTab !== 'checkin' || S.taskHistoryLoading) return;
+  // Once per opening of the task at that address.
+  const key = `${S.taskOpenEpoch}:${v.taskId}${location.hash}`;
+  if (S.revealedAddress === key) return;
+  S.revealedAddress = key;
+  setTimeout(() => revealMessage(target.role, target.messageId), 0);
+}
+function wireBookmarks(main, thread) {
+  main.querySelectorAll('[data-bookmark-step]:not([data-wired])').forEach((button) => {
+    button.dataset.wired = '1';
+    button.addEventListener('click', () => stepBookmark(Number(button.dataset.bookmarkStep)));
+  });
+  if (!thread || thread.bookmarksWired) return;
+  thread.bookmarksWired = true;
+  thread.addEventListener('click', (event) => {
+    const toggle = event.target.closest?.('.msg-bookmark[data-bookmark]');
+    if (toggle) { event.preventDefault(); event.stopPropagation(); toggleBookmark(toggle); return; }
+    // Without hover (a phone), a tap on a message shows its tools, as pointing at it does.
+    if (!window.matchMedia?.('(hover: none)').matches) return;
+    if (event.target.closest?.('a, button, input, textarea, select, summary, label, form')) return;
+    if (String(window.getSelection?.() || '')) return;
+    const message = event.target.closest?.('.msg');
+    if (!message) return;
+    const shown = message.classList.contains('tools-shown');
+    thread.querySelectorAll('.msg.tools-shown').forEach((row) => row.classList.remove('tools-shown'));
+    message.classList.toggle('tools-shown', !shown);
+  });
 }
 
 function conversationBar(v, t) {
@@ -15810,6 +16200,7 @@ function conversationBar(v, t) {
       : presence.tone === 'idle' || presence.tone === 'done' ? '' : `<span class="conversation-presence ${presence.tone}" title="${esc(presence.label)}"><span class="presence-dot"></span><span class="presence-label">${esc(presence.label)}</span></span>`}
     <span class="tp-bar-fill"></span>
     <div class="ck-tools">
+      ${bookmarkNavHtml(v, t)}
       <button class="btn tool" id="find-in-conversation" data-tool="Find" data-shortcut="task.find" title="Find in conversation (${esc(fmtKeys('meta+f'))})" aria-label="Find" aria-pressed="${conversationSearchOpen(v, t)}">${ICON.find}<span class="tool-label">Find</span></button>
       <button class="btn tool" id="share-task-conversation" data-tool="Share" data-role="${esc(t.role)}" title="Share this conversation" aria-label="Share">${ICON.share}<span class="tool-label">Share</span></button>
       <button class="btn tool" id="fork-task-agent" data-tool="Fork" data-role="${esc(t.role)}" title="Create a new task from this agent’s conversation" aria-label="Fork">${ICON.fork}<span class="tool-label">Fork</span></button>
@@ -15969,6 +16360,7 @@ function conversationEntries(t, events = S.taskEvents, steps = S.taskSteps) {
   let carriedTs = 0;
   // The provider item a transcript reply stands for is the turn's final answer
   // (what the agent said when its turn ended), not narration on the way.
+  // It stands for that transcript message, by id: what a bookmark names (wiki features/bookmarks).
   const answer = (entry, message) => {
     if (entry) { entry.answer = true; if (message) entry.messageId ??= message.id; }
     return false;
@@ -15988,6 +16380,7 @@ function conversationEntries(t, events = S.taskEvents, steps = S.taskSteps) {
             for (const part of [...parts, ref]) inTranscript.add(part);
             return true;
           }
+          // The message is marked where it starts: its first part.
           for (const part of parts) answer(activities.get(part), part === parts[0] ? message : undefined);
           return answer(activities.get(ref), parts.length ? undefined : message);
         }
@@ -16056,13 +16449,18 @@ function conversationEntries(t, events = S.taskEvents, steps = S.taskSteps) {
       sortTs: first ? first.sortTs : turn.startedAt, order: first ? first.order - 0.5 : Number.MAX_SAFE_INTEGER,
       sourceKey: `earlier-steps:${turn.turn}`, conversationRole: t.role };
   });
+  // Where the page has not read the messages (wiki features/bookmarks), a row
+  // says how many, after the last message before them.
+  const gaps = (t.gaps || []).map((gap) => ({ type: 'gap', gap, ts: gap.afterTs, sortTs: gap.afterTs, order: Number.MAX_SAFE_INTEGER,
+    sourceKey: `gap:${gap.from}`, conversationRole: t.role }));
   let combined = [...messages, ...posted.values(), ...visibleActivities.filter((entry) => !inTranscript.has(entry.activityRef)),
-    ...unread, ...requests.values()];
+    ...unread, ...requests.values(), ...gaps];
   combined.sort((a, b) => (Number(a.sortTs || 0) - Number(b.sortTs || 0)) || (Number(a.order || 0) - Number(b.order || 0)));
-  // A page that has not read the earlier messages (`from`) shows nothing from
-  // before the first it has: the rest comes with them.
+  // A page that has not read the earlier messages (`from`), or those of a gap,
+  // shows nothing from then: the rest comes with them.
   const since = t.from > 0 ? messages.find((entry) => Number(entry.sortTs) > 100000000000)?.sortTs : undefined;
-  if (since) combined = combined.filter((entry) => messages.includes(entry) || entry.answer || Number(entry.sortTs) >= since);
+  const unheld = (ts) => (since && ts < since) || (t.gaps || []).some((gap) => ts > gap.afterTs && ts < gap.beforeTs);
+  if (since || gaps.length) combined = combined.filter((entry) => messages.includes(entry) || entry.answer || entry.type === 'gap' || !unheld(Number(entry.sortTs)));
   const explanations = new Map();
   for (const event of orderedEvents) {
     if (event.type !== 'conversation.explanation' || event.payload?.role !== t.role || !event.payload?.sourceKey) continue;
@@ -16083,7 +16481,7 @@ function conversationEntries(t, events = S.taskEvents, steps = S.taskSteps) {
     const target = targetByKey.get(explanation.explanation.sourceKey)
       ?? (explanation.activityRef ? targetByKey.get(`activity-ref:${explanation.activityRef}`) : undefined);
     // One about a message the page has not read yet comes with that message.
-    if (target == null && since && Number(explanation.sortTs) < since) continue;
+    if (target == null && unheld(Number(explanation.sortTs))) continue;
     if (target == null) { orphaned.push(explanation); continue; }
     const list = byTarget.get(target) || [];
     list.push(explanation);
@@ -16150,6 +16548,7 @@ function conversationOutline(entries, options) {
     if (entry.type === 'input-request') return 'spine';
     if (entry.type === 'explanation') return 'note';
     if (entry.type === 'earlier-steps') return 'work';
+    if (entry.type === 'gap') return 'gap';
     if (entry.type === 'activity') return entry.activity?.kind !== 'message' ? 'work' : entry.answer ? 'answer' : 'said';
     const m = entry.message || {};
     const origin = messageOrigin(m);
@@ -16161,15 +16560,16 @@ function conversationOutline(entries, options) {
     if (origin === 'platform') return returnsWork(m) ? 'prompt' : 'work';
     return (m.to || []).some((selector) => !selector.startsWith('agent:')) ? 'spine' : 'answer';
   });
-  const spine = kinds.map((kind) => kind === 'person' || kind === 'spine');
+  // A gap (messages not read) stays in view, and work never folds across it.
+  const spine = kinds.map((kind) => kind === 'person' || kind === 'spine' || kind === 'gap');
   const reply = new Set();
   const keep = (i) => { if (i >= 0) spine[i] = true; };
   const said = (kind) => kind === 'said' || kind === 'answer';
   const lastSaid = (from, to) => { for (let i = to - 1; i >= from; i--) if (said(kinds[i])) return i; return -1; };
-  const starts = [0, ...kinds.flatMap((kind, i) => kind === 'person' && i > 0 ? [i] : [])];
+  const starts = [0, ...kinds.flatMap((kind, i) => (kind === 'person' || kind === 'gap') && i > 0 ? [i] : [])];
   starts.forEach((start, r) => {
     const end = starts[r + 1] ?? entries.length;
-    let prompt = kinds[start] === 'person' ? start + 1 : start;
+    let prompt = kinds[start] === 'person' || kinds[start] === 'gap' ? start + 1 : start;
     while (prompt < end && kinds[prompt] !== 'prompt') prompt++;
     for (let i = start; i < prompt; i++) if (kinds[i] === 'answer') keep(i);
     // The person's message is answered by the last thing the agent said before
@@ -16825,6 +17225,17 @@ function renderConversationEntry(entry, v = S.view) {
       ? `<button class="btn sm ghost escalate-request" title="Pass this to someone who can answer">Escalate…</button>` : '';
     return `<div class="msg agent input-request"><div class="msg-meta"><span class="role">${v.waitingFor?.reason === 'error' ? 'Needs attention' : 'Input requested'}</span><span class="msg-meta-gap"></span>${waitDismissHtml(v, (item) => item.wait)}${escalate}</div>${v.waitingFor?.reason === 'error' ? taskErrorHtml(entry.request.text, v.projectId, v.taskId) : `<div class="msg-text${md}">${renderWaitDetail(entry.request.text, v, math, formContext(entry))}</div>`}${entry.resourceReview ? resourceReviewPlaceholder() : ''}${explainMessageAffordance(entry, v)}</div>`;
   }
+  if (entry.type === 'gap') {
+    const { from, to } = entry.gap;
+    const role = entry.conversationRole, count = to - from, page = Math.min(count, EARLIER_MESSAGES_PAGE);
+    const button = (way, label) => {
+      const loading = fillingConversationGap(v, role, from, way);
+      return `<button type="button" class="btn sm" data-gap-at="${from}" data-gap-way="${way}"${loading ? ' disabled aria-busy="true"' : ''}>${loading ? 'Loading…' : label}</button>`;
+    };
+    const plural = (n) => `${n.toLocaleString()} message${n === 1 ? '' : 's'}`;
+    return `<div class="conv-earlier conv-gap" data-gap-at="${from}">${count <= EARLIER_MESSAGES_PAGE ? button('later', `Show ${plural(count)}`)
+      : `${button('later', `Show ${page} later`)}<span class="conv-gap-count">${plural(count)}</span>${button('earlier', `Show ${page} earlier`)}`}</div>`;
+  }
   if (entry.type === 'earlier-steps') {
     const { turn, missing } = entry.turn;
     const label = `${missing} earlier step${missing === 1 ? '' : 's'}`;
@@ -16845,7 +17256,8 @@ function renderConversationEntry(entry, v = S.view) {
     const platform = m.role === 'user' && messageOrigin(m) === 'platform' ? ' platform' : '';
     // A form's answer goes back to the agent that asked (in a shared conversation).
     const asker = shared && m.role === 'agent' && entry.formLive ? ` data-form-author="agent:${esc(m.author || 'do')}"` : '';
-    return `<div class="msg ${m.role}${otherAgent}${platform}"${asker}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) : ''}${messageForkButton(entry, v)}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
+    const mark = bookmarkMark(entry, v);
+    return `<div class="msg ${m.role}${otherAgent}${platform}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) : ''}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
   }
   if (entry.type === 'explanation') {
     const e = entry.explanation;
@@ -16855,7 +17267,8 @@ function renderConversationEntry(entry, v = S.view) {
   const speaker = entry.speaker ? participantLabelOf(entry.speaker, v) : 'Agent';
   if (a.kind === 'message') {
     const asker = sharedConversation(v) && entry.formLive ? ` data-form-author="agent:${esc(entry.speaker || 'do')}"` : '';
-    return `<div class="msg agent${entry.speaker && entry.speaker !== 'do' ? ' other-agent' : ''}"${asker}><div class="msg-meta"><span class="role">${esc(speaker)}</span>${conversationTimeHtml(entry.ts)}<span class="msg-meta-gap"></span>${messageForkButton(entry, v)}${messageCopyButton(a.title)}</div><div class="msg-text${md}">${renderAgentMessageBody(a.title, v, math, formContext(entry))}</div>${explainMessageAffordance(entry, v)}</div>`;
+    const mark = bookmarkMark(entry, v);
+    return `<div class="msg agent${entry.speaker && entry.speaker !== 'do' ? ' other-agent' : ''}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(speaker)}</span>${conversationTimeHtml(entry.ts)}<span class="msg-meta-gap"></span>${mark.html}${messageForkButton(entry, v)}${messageCopyButton(a.title)}</div><div class="msg-text${md}">${renderAgentMessageBody(a.title, v, math, formContext(entry))}</div>${explainMessageAffordance(entry, v)}</div>`;
   }
   const icons = { reasoning: '◇', command: '›_', file: '±', tool: '⚙', search: '⌕', subagent: '⑂', status: '·', turn: '●', error: '!' };
   const detail = a.detail
@@ -23651,7 +24064,7 @@ const ARTIFACT_GALLERY_FIRST = 24;
 
 function artifactGalleryShellHtml() {
   return `<section class="files-artifacts" id="files-artifacts" aria-labelledby="files-artifacts-title" hidden>
-    <h2 class="files-artifacts-title" id="files-artifacts-title">Artifacts ${policyTip('Files tasks attached for review: what running tasks attach now, and the latest of what finished ones left.')}</h2>
+    <h2 class="files-artifacts-title" id="files-artifacts-title">Artifacts ${policyTip('Files tasks attached for review (what running tasks attach now, and the latest of what finished ones left), and messages people bookmarked.')}</h2>
     <div class="review-gallery files-gallery" id="files-gallery" role="list"></div>
   </section>`;
 }
@@ -23701,6 +24114,7 @@ async function loadArtifactGallery(scope) {
 }
 
 function artifactGalleryTile(item, i, across) {
+  if (item.kind === 'message') return artifactMessageTile(item, i, across);
   const kind = reviewTileKind(item.name);
   const media = kind === 'image' || kind === 'video' ? `<span class="review-tile-media" data-thumb="${kind}" aria-hidden="true">${kind === 'video' ? '<span class="review-tile-play">▶</span>' : ''}</span>`
     : `<span class="review-tile-media review-tile-file" aria-hidden="true">${esc(kind.slice(0, 4).toUpperCase())}</span>`;
@@ -23710,6 +24124,36 @@ function artifactGalleryTile(item, i, across) {
   return `<button type="button" class="review-tile gallery-tile" role="listitem" data-i="${i}" title="${esc(hint)}">
     ${media}<span class="review-tile-label">${esc(item.label || item.name)}</span>
     <span class="gallery-tile-meta">${item.state === 'active' ? '<span class="gallery-tile-live" aria-label="Task still underway"></span>' : ''}${esc(where)}</span></button>`;
+}
+
+// A bookmarked message (wiki features/bookmarks): its first words, who said it
+// and when, and its task.
+function artifactMessageTile(item, i, across) {
+  const project = projectById(item.projectId);
+  const where = [across ? projectSlug(project) : '', item.num != null ? `#${item.num}` : ''].filter(Boolean).join(' ');
+  const when = conversationTime(item.written);
+  const said = `${item.authorLabel}${when ? ` · ${when}` : ''}`;
+  const hint = [said, item.num != null ? `#${item.num} ${item.title}` : item.title, item.createdByLabel ? `Bookmarked by ${item.createdByLabel}` : '',
+    item.state === 'active' ? 'Task still underway' : ''].filter(Boolean).join('\n');
+  return `<button type="button" class="review-tile gallery-tile gallery-message" role="listitem" data-i="${i}" title="${esc(hint)}">
+    <span class="review-tile-media gallery-message-text" aria-hidden="true"><span class="gallery-message-mark">${ICON.bookmark}</span>${esc(item.excerpt)}</span>
+    <span class="review-tile-label">${esc(said)}</span>
+    <span class="gallery-tile-meta">${item.state === 'active' ? '<span class="gallery-tile-live" aria-label="Task still underway"></span>' : ''}${esc(where)}</span></button>`;
+}
+// Where a bookmarked message is said: its task's readable address, at that message.
+function bookmarkedMessageHref(item) {
+  return `${taskAddress(projectBase(item.projectId), { id: item.taskId, num: item.num, attempt: item.attempt })}${messageHash(item.role, item.messageId)}`;
+}
+// The viewer shows a bookmarked message as it is drawn in its conversation:
+// its Markdown, with Open in conversation.
+async function galleryMessageItem(item) {
+  const one = await api(`/api/tasks/${encodeURIComponent(item.taskId)}/bookmarks/${encodeURIComponent(item.messageId)}${item.role === 'do' ? '' : `?role=${encodeURIComponent(item.role)}`}`);
+  const when = conversationTime(item.written);
+  const task = `<a class="btn sm" data-spa data-viewer-leave href="${esc(taskAddress(projectBase(item.projectId), { id: item.taskId, num: item.num, attempt: item.attempt }))}" title="${esc(item.title)}">#${esc(item.num ?? '')}</a>`;
+  const text = one.text ?? item.excerpt;
+  // The TeX button only where there is math, as in the conversation.
+  return { name: `${item.authorLabel}${when ? ` · ${when}` : ''}`, view: 'markdown', text, tex: hasMath(text),
+    links: `${task}<a class="btn sm" data-spa data-viewer-leave href="${esc(bookmarkedMessageHref(item))}">Open in conversation</a>` };
 }
 
 // What the viewer opens for a gallery file: its task's Review action (a signed
@@ -23766,6 +24210,7 @@ function loadArtifactThumbnails(grid, items) {
 async function openArtifactGallery(items, at) {
   const load = async (i) => {
     const item = items[i];
+    if (item.kind === 'message') return galleryMessageItem(item);
     const resolved = await resolveGalleryArtifact(item);
     return { ...(await artifactItem(resolved, () => resolveGalleryArtifact(item, { fresh: true }), galleryMarkdownImages(item))), links: artifactGalleryLinks(item) };
   };
@@ -34822,6 +35267,10 @@ function allCommands() {
   // ⌘F finds in the conversation; pressed again in its box, the browser's own find.
   add({ id: 'task.find', title: 'Find in conversation', keybinding: 'meta+f', group: 'Task', help: false,
     available: !!(S.selected && S.view && $('#find-in-conversation')) && document.activeElement?.id !== 'ck-find-input', run: () => openConversationSearch() });
+  // b / B step through the conversation's bookmarks (wiki features/bookmarks).
+  const bookmarked = !!(S.selected && S.view && $('#main .ck-bookmark-nav'));
+  add({ id: 'task.bookmark.next', title: 'Next bookmark', keybinding: 'b', group: 'Task', help: false, available: bookmarked, run: () => stepBookmark(1) });
+  add({ id: 'task.bookmark.prev', title: 'Previous bookmark', keybinding: 'B', group: 'Task', help: false, available: bookmarked, run: () => stepBookmark(-1) });
   add({ id: 'task.desktop', title: 'Open the desktop', keybinding: 'd', group: 'Task', help: false, available: !!(S.selected && S.view?.worldDesktop && $('#desktop-open')), run: () => openTaskDesktop() });
   add({ id: 'task.terminal', title: 'Terminal / conversation', keybinding: 't', group: 'Task', help: false, available: !!(S.selected && S.view && $('#tp-rail [data-open-terminal]:not(:disabled)')), run: () => toggleTaskTerminal() });
   // { / } also walk the settings rail's panes (project or organization settings).
@@ -35368,6 +35817,7 @@ function openHelp() {
       + row('1–9', 'Action buttons')
       + row('. 1–9', 'Find, Share, Fork, Work locally, Save as template, Full screen')
       + row(fmtKeys('meta+f'), 'Find in conversation')
+      + row('b / B', 'Next / previous bookmark')
       + row('[ / ]', 'Chat / Parameters')
       + row('{ / }', 'Previous / next attempt')
       + row('a n', 'New attempt')

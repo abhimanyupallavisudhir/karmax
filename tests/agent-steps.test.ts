@@ -179,6 +179,25 @@ describe.each(storeBackends)('step summaries ($name)', ({ open, name }) => {
     await f.exact(id);
   });
 
+  it('read the turns that overlap a stretch of time, not those before or after it', async () => {
+    const f = await fixture();
+    const id = await f.task();
+    const step = (turnId: string, ts: number, phase = 'completed') => f.store.appendEvent({ taskId: id, type: 'agent.activity', ts,
+      payload: { id: `${turnId}-${ts}`, kind: 'command', phase, title: 'step', turnId, attempt: 1, role: 'do' } });
+    // t1 [0, 100], t2 [200, 400] (still going at 300), t3 [500, 600], t4 [900, 950].
+    for (const [turn, from, to] of [['t1', 0, 100], ['t2', 200, 400], ['t3', 500, 600], ['t4', 900, 950]] as const) {
+      await step(turn, T + from);
+      await step(turn, T + to);
+    }
+    const names = async (from: number, to: number, limit = 50) => (await f.store.agentTurnsBetween(id, T + from, T + to, limit)).map((turn) => turn.turn.split('/')[0]);
+    expect(await names(300, 700)).toEqual(['t3', 't2']);
+    expect(await names(150, 199)).toEqual([]);
+    expect(await names(0, 1000)).toEqual(['t4', 't3', 't2', 't1']);
+    expect(await names(950, 2000)).toEqual(['t4']);
+    // The newest of them when there are more than asked for.
+    expect(await names(0, 1000, 2)).toEqual(['t4', 't3']);
+  });
+
   it('count a step once when its events are written at the same time', async () => {
     const f = await fixture();
     const id = await f.task();
