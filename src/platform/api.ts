@@ -5,7 +5,7 @@ import { withSpendResolutions } from './spend-review.js';
 import { withReviewArtifacts } from '../store/review-artifacts.js';
 import { projectAutonomy, setUpAutonomy } from './autonomous-projects.js';
 import { activateJudge, approvingJudge, judgeAuthorized, judgeRoute, projectJudge, recordJudge, removeJudge, syncJudgeRoutes } from './judge.js';
-import { JUDGE_AVATAR_ROLES, JUDGE_TEMPLATE_ID, judgeAuthorityText, judgeAvatarPrompt, normalizeJudge, type JudgeDuties, type JudgeScope } from '../domain/judge.js';
+import { JUDGE_AVATAR_ROLES, JUDGE_SCOPES, JUDGE_TEMPLATE_ID, judgeAuthorityText, judgeAvatarPrompt, normalizeJudge, type JudgeDuties, type JudgeScope } from '../domain/judge.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { AutonomyScope, ProjectAutonomy } from '../domain/autonomous-projects.js';
 import { resolvePaymentPolicy, samePaymentPolicy, validatePaymentPolicy, withPolicyCurrency } from '../autonomy/payments.js';
@@ -102,7 +102,7 @@ import { confirmLayersOf } from '../domain/confirm.js';
 import { untrustedBlock } from '../domain/untrusted.js';
 import { baseTaskAuthority, endedTaskGrants, previousTaskGrants, taskAuthorityNow, taskGrants, tokenScopeOf } from './task-authority.js';
 import { DELEGATED_PROFILE, delegatedFromParent } from './delegation.js';
-import { permissionAsk, taskAgent, type PermissionAsk } from '../domain/permission-ask.js';
+import { authorizationAsk, permissionAsk, taskAgent, type PermissionAsk } from '../domain/permission-ask.js';
 export { previousTaskGrants };
 import type { KarmaxBus } from '../contrib/bus.js';
 import type { WorldRegistry } from '../world/registry.js';
@@ -134,7 +134,9 @@ import type { AccountLeaseAnswer, AccountQueueView } from '../coordinators/accou
 import type { SchedulingQueueTask, SchedulingQueueView } from '../scheduling/view.js';
 import { assertAgentSpec, childComputer, subTaskParams } from './agent-params.js';
 import { CALLED_AGENT_FIELD, agentSpecsByParticipant, authorityKey, normalizeAgentAuthority, type StoredAgentAuthorization } from './agent-authority.js';
-import { continuesInNewTask, forkSourceRole } from '../domain/forks.js';
+import { continuesInNewTask, forkConversation, forkCut, forkSourceRole, type ForkCut } from '../domain/forks.js';
+import { forkFilesFor, sourceConversation } from '../world/fork-files.js';
+import { turnAgent } from '../agent/fork-at.js';
 import { AGENT_SELECTOR, MAIN_AGENT, agentSelector, conversationFor, isParticipantKey, nextAgentKey, participantLabel, selectorAgent } from '../domain/participants.js';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import type { ProjectResourceService } from '../world/resources.js';
@@ -606,6 +608,10 @@ export interface TaskParamsView {
   /** In plain words, what an edit does to it. */
   edit: string;
 }
+
+/** What a fork at a message says about where it starts: the reply it follows,
+ * the messages it leaves out to start at a turn's end, and its files. */
+export interface ForkNote { after?: string; skipped?: string[]; files?: ForkWorldSource['files'] }
 
 export class KarmaxApi {
   private remoteWikiReadCache?: RemoteWikiSnapshots;
@@ -1293,7 +1299,22 @@ export class KarmaxApi {
       const source = (await this.deps.store.getTask(sourceId));
       if (!source) throw new NotFoundError(`no task ${sourceId} to resume from`);
       (await this.requireAsPerson(token, 'get_conversation', { projectId: source.projectId, taskId: sourceId }));
+      const at = (resumeFrom as Record<string, unknown>).at;
+      if (at === undefined) continue;
+      if (typeof at !== 'string' || !(await this.sourceCut(resumeFrom as { taskId: string; role?: string; at: string })).cut.last)
+        throw new ValidationError('nothing was said before that message; start a new task instead');
     }
+  }
+
+  /** Where a fork at a message leaves its source's agent (`forkCut`). */
+  private async sourceCut(from: { taskId: string; role?: string; at: string }): Promise<{ cut: ForkCut; role: string }> {
+    const role = from.role ?? MAIN_AGENT;
+    const { messages, agent } = await sourceConversation(this.deps.store, from.taskId, role);
+    const cut = forkCut(messages, from.at, agent);
+    if (cut) return { cut, role };
+    const author = messages.find((message) => message.id === from.at)?.author;
+    throw author ? new ValidationError(`that is another agent's message; fork ${author} at it`)
+      : new NotFoundError(`no message ${from.at} in the ${role} agent's conversation`);
   }
 
   /**
@@ -1333,10 +1354,16 @@ export class KarmaxApi {
       if (!resumeFrom?.taskId) continue;
       const source = (await this.deps.store.getTask(String(resumeFrom.taskId)));
       if (!source) continue;
+      const role = String(resumeFrom.role ?? key.slice('agent:'.length));
+      // Only what the forked agent was given by then: never a later attachment.
+      if (typeof resumeFrom.at === 'string') {
+        const { cut } = await this.sourceCut({ taskId: source.id, role, at: resumeFrom.at });
+        for (const message of cut.kept) files.push(...(message.files ?? []));
+        continue;
+      }
       files.push(...((source.params.files as FileRef[] | undefined) ?? []));
       const view = source.lastView;
       if (!view) continue;
-      const role = String(resumeFrom.role ?? key.slice('agent:'.length));
       const messages = role === 'do'
         ? view.messages
         : view.transcripts?.find((transcript) => transcript.role === role)?.messages ?? [];
@@ -1625,6 +1652,14 @@ export class KarmaxApi {
     return selected;
   }
 
+  /** Keep the checkpoint a fork at a message starts from until it has run, or
+   * let go of the one it no longer does. */
+  private async pinForkFiles(taskId: string, params: ValueMap): Promise<void> {
+    const files = (params._forkWorld as ForkWorldSource | undefined)?.files;
+    if (files?.kind === 'checkpoint') (await this.deps.store.pinWorldCheckpointForFork(taskId, files.checkpointId));
+    else (await this.deps.store.kvDelete(`fork-checkpoint:${taskId}`));
+  }
+
   private async prepareForkWorld(projectId: string, params: ValueMap, previous?: ValueMap): Promise<void> {
     // Never accept a caller-supplied checkpoint or repository manifest.
     delete params._forkWorld;
@@ -1634,10 +1669,21 @@ export class KarmaxApi {
     const source = (await this.deps.store.getTask(sourceId));
     // Cross-project conversation reuse does not grant access to private worlds.
     if (!source || source.projectId !== projectId) return;
-    const retained = previous?._forkWorld as ForkWorldSource | undefined;
-    const handle = retained?.taskId === sourceId ? undefined : (await this.deps.store.currentWorld(sourceId)) as WorldHandle | undefined;
-    const start = retained?.taskId === sourceId ? retained : forkWorldSource(source, handle);
+    const at = spec?.resumeFrom?.at;
+    const role = spec?.resumeFrom?.role ?? MAIN_AGENT;
+    const before = previous?._forkWorld as ForkWorldSource | undefined;
+    const retained = before?.taskId === sourceId && before.point?.at === at && (!at || before.point?.role === role) ? before : undefined;
+    const handle = retained ? undefined : (await this.deps.store.currentWorld(sourceId)) as WorldHandle | undefined;
+    let start = retained ?? forkWorldSource(source, handle);
     if (!start) return;
+    if (at && !retained) {
+      const { cut } = await this.sourceCut({ taskId: sourceId, role, at });
+      const files = await forkFilesFor(this.deps.store, { taskId: sourceId, participant: role, landed: !start.unpublished }, cut);
+      const provider = (await turnAgent(this.deps.store, sourceId, role, cut.last))?.provider;
+      start = { ...start, ...(files ? { files } : {}), point: { role, at, ...(provider ? { provider } : {}),
+        ...(cut.last ? { after: { ts: cut.last.ts, text: cut.last.text.replace(/\s+/g, ' ').trim().slice(0, 80) } } : {}),
+        ...(cut.skipped.length ? { skipped: cut.skipped.length } : {}) } };
+    }
     params._forkWorld = start;
     if (previous) return;
     // A fork lands where its source lands unless it names its own target: an
@@ -2099,6 +2145,7 @@ export class KarmaxApi {
         task = (await this.deps.store.getTask(task.id))!;
       }
       if (!args.draft) (await this.assertForkSourcesReadable(task, specs));
+      (await this.pinForkFiles(task.id, taskOverrides));
 
       return { task, delegation };
     });
@@ -3451,7 +3498,8 @@ export class KarmaxApi {
     // already-pinned account with the caller's currently-active account.
     const pinnedGithubAccountId = typeof task.params?._githubAccountId === 'string'
       ? task.params._githubAccountId : undefined;
-    const newAccount = pinnedGithubAccountId ? { githubAccountId: pinnedGithubAccountId } : (await this.newTaskGithubAccount(caller));
+    const kept = this.keptGithubAccount(task);
+    const newAccount = kept.githubAccountId ? kept : (await this.newTaskGithubAccount(caller));
     const delegatedGithubAccountId = newAccount.githubAccountId;
     const delegation = (await this.delegateTaskHuman(token, caller, {
       taskId,
@@ -3461,6 +3509,7 @@ export class KarmaxApi {
         : (authorizationScope.organizationId ?? organizationId),
       externalIdentities: delegatedGithubAccountId ? { githubAccountId: delegatedGithubAccountId } : undefined,
       githubAccountChosenByPerson: newAccount.chosenByPerson,
+      keepsGithubAccountOf: kept.keepsGithubAccountOf,
     }));
     if (!editInPlace) {
       // The workflow validator is the single source of truth for the in-flight
@@ -3763,13 +3812,14 @@ export class KarmaxApi {
         { kind: 'task', taskId: task.id, participant: key }, { credentialGrants: missingCredentialGrants }),
         { participant: key, authorization: selection });
     const scoped = authorization as typeof authorization & { scope?: AuthorizationSelection['scope']; projectIds?: string[]; organizationId?: string };
-    const pinnedGithubAccountId = typeof task.params?._githubAccountId === 'string' ? task.params._githubAccountId : undefined;
+    const kept = this.keptGithubAccount(task);
     const delegation = (await this.delegateTaskHuman(token, caller, {
       taskId: task.id,
       projectId: scoped.scope ? undefined : task.projectId,
       projectIds: scoped.scope === 'projects' ? scoped.projectIds : undefined,
       organizationId: scoped.scope === 'global' ? undefined : (scoped.organizationId ?? organizationId),
-      externalIdentities: pinnedGithubAccountId ? { githubAccountId: pinnedGithubAccountId } : undefined,
+      externalIdentities: kept.githubAccountId ? { githubAccountId: kept.githubAccountId } : undefined,
+      keepsGithubAccountOf: kept.keepsGithubAccountOf,
     }).catch((error) => {
       // An agent bearer may hold no human subject to delegate; its turns then
       // run without one, as the task's own would.
@@ -3911,6 +3961,20 @@ export class KarmaxApi {
       ? (await this.deps.githubApp?.activeUserAccountId(caller.humanSubject.userId)) : undefined;
     if (chosen) return { githubAccountId: chosen, chosenByPerson: true };
     return { githubAccountId: caller.kind === 'agent' ? caller.externalIdentities?.githubAccountId : undefined };
+  }
+
+  /**
+   * The GitHub account a task goes on acting as when its delegation is re-made
+   * for another scope — a project access request approved, its authorization
+   * edited: its own (`_githubAccountId`), with the delegation that carries it
+   * as proof for an agent's bearer (`keepsGithubAccountOf`). Never the
+   * caller's: granting a task access does not move it to another account.
+   */
+  private keptGithubAccount(task: Pick<TaskRecord, 'params'>): { githubAccountId?: string; keepsGithubAccountOf?: string; chosenByPerson?: undefined } {
+    const pinned = typeof task.params?._githubAccountId === 'string' ? task.params._githubAccountId : undefined;
+    if (!pinned) return {};
+    const delegationId = (task.params?._authorization as { delegationId?: unknown } | undefined)?.delegationId;
+    return { githubAccountId: pinned, ...(typeof delegationId === 'string' ? { keepsGithubAccountOf: delegationId } : {}) };
   }
 
   private async delegateTaskHuman(token: string, caller: ScopedToken, args: HumanDelegationArgs) {
@@ -4159,8 +4223,8 @@ export class KarmaxApi {
    *  the project lacks for it. */
   async listTaskStore(token: string, projectId: string): Promise<Array<Omit<StoreTask, 'task'> & { task: Omit<StoreTask['task'], 'hostedPrompt'>;
     repeatable: boolean; installed: string[]; missing: StoreNeed[];
-    /** An Avatār's authority, in plain words. */
-    can?: string }>> {
+    /** An Avatār's authority, in plain words, and how far it decides from this project. */
+    can?: string; scope?: JudgeScope }>> {
     (await this.require(token, 'list_tasks', { projectId }));
     const project = (await this.deps.store.getProject(projectId));
     if (!project) throw new NotFoundError(`no project ${projectId}`);
@@ -4182,7 +4246,7 @@ export class KarmaxApi {
           : tasks.filter((candidate) => takenFromStore(candidate, { id: template.id, task }))
             .sort((a, b) => b.createdAt - a.createdAt).map((candidate) => candidate.id),
         missing: storeTaskNeeds({ task, needs: template.needs }).filter((need) => !has[need]),
-        ...(template.id === JUDGE_TEMPLATE_ID ? { can: judgeAuthorityText(this.judgeScopeIn(project)) } : {}) };
+        ...(template.id === JUDGE_TEMPLATE_ID ? { can: judgeAuthorityText(this.judgeScopeIn(project)), scope: this.judgeScopeIn(project) } : {}) };
     });
   }
 
@@ -4195,29 +4259,51 @@ export class KarmaxApi {
     return project.coordinator ? 'organization' : 'project';
   }
 
-  /** A store task as it is in this project: the Avatār's level, name and words
+  /** A store task as it is in this project: the Avatār's level and words
    * follow its scope there. */
   private storeTaskIn(template: StoreTask, project: Project): StoreTask['task'] {
     const task = { ...template.task, prompt: this.storePrompt(template) };
     if (template.id !== JUDGE_TEMPLATE_ID) return task;
     const scope = this.judgeScopeIn(project);
     return scope === 'organization'
-      ? { ...task, title: 'Organization Avatār', prompt: judgeAvatarPrompt(scope), authorization: { level: 'superadmin', scope: 'organization' } }
+      ? { ...task, prompt: judgeAvatarPrompt(scope), authorization: { level: 'superadmin', scope: 'organization' } }
       : task;
+  }
+
+  /** Where the Avatār goes when asked for `scope` from `project`: the whole
+   * organization is its CEO project's (`project.coordinator`), a project is
+   * that project — never the CEO project, whose Avatār is the organization's. */
+  private async judgeProjectFor(project: Project, scope: unknown): Promise<Project> {
+    if (scope === undefined) return project;
+    if (!JUDGE_SCOPES.includes(scope as JudgeScope)) throw new ValidationError(`scope must be ${JUDGE_SCOPES.join(' or ')}`);
+    if (scope === 'project') {
+      if (project.coordinator) throw new ValidationError(`${project.name} is the organization's CEO project: its Avatār decides for the whole organization (scope organization), or choose another project`);
+      return project;
+    }
+    const ceo = project.coordinator ? project : await this.deps.store.organizationCoordinatorProject(project.organizationId ?? 'org_personal');
+    if (!ceo) throw new ValidationError('This organization has no CEO project for an organization-wide Avatār; install it in a project (scope project)');
+    return ceo;
   }
 
   /** Take a task from the store: an ordinary one starts now, a repeatable one
    *  becomes an armed series of the project — as often as asked, each one
    *  its own (say, one per label it builds).
    *  `overrides` customize it as createTask's arguments do, `params` field by
-   *  field (what the task form sends when it is opened from the store). */
+   *  field (what the task form sends when it is opened from the store).
+   *  The Avatār also takes `scope`: `organization` installs it in the
+   *  organization's CEO project from any of its projects, `project` in this one. */
   async runStoreTask(token: string, projectId: string, templateId: string,
-    overrides: Omit<Parameters<KarmaxApi['createTask']>[1], 'projectId' | 'templateId'> = {}): Promise<TaskRecord> {
-    (await this.require(token, 'create_task', { projectId }));
-    const project = (await this.deps.store.getProject(projectId));
-    if (!project) throw new NotFoundError(`no project ${projectId}`);
+    { scope, ...overrides }: Omit<Parameters<KarmaxApi['createTask']>[1], 'projectId' | 'templateId'> & { scope?: unknown } = {}): Promise<TaskRecord> {
     const template = STORE_TASKS.find((candidate) => candidate.id === templateId);
     if (!template) throw new NotFoundError(`no store task ${templateId}`);
+    if (scope !== undefined && templateId !== JUDGE_TEMPLATE_ID) throw new ValidationError('scope is for the Avatār only');
+    const asked = (await this.deps.store.getProject(projectId));
+    if (!asked) throw new NotFoundError(`no project ${projectId}`);
+    // Who cannot see the project it was asked from learns nothing of its organization.
+    if (scope !== undefined) (await this.require(token, 'list_tasks', { projectId }));
+    const project = templateId === JUDGE_TEMPLATE_ID ? await this.judgeProjectFor(asked, scope) : asked;
+    projectId = project.id;
+    (await this.require(token, 'create_task', { projectId }));
     // The project's Avatār is one per project: installing it again opens it.
     const judge = templateId === JUDGE_TEMPLATE_ID ? (await projectJudge(this.deps.store, projectId)) : undefined;
     if (judge) return judge.task;
@@ -4358,7 +4444,8 @@ export class KarmaxApi {
     const organizationId = project?.organizationId ?? 'org_personal';
     const notNowRoute = (itemId: string): TodoRoute => ({ method: 'POST', path: `/api/tasks/${encodeURIComponent(task.id)}/todos/${encodeURIComponent(itemId)}/dismiss` });
     const requests = await taskRequests(this.deps.store, organizationId, task.id,
-      reader ? (raw) => this.decideTaskRequest(token, reader, task, organizationId, raw, notNowRoute) : undefined).catch(() => []);
+      reader ? (raw) => this.decideTaskRequest(token, reader, task, organizationId, raw, notNowRoute) : undefined,
+      async (request) => (await this.authorizationAskOf(request, task, { token })).question).catch(() => []);
     const userId = reader && speakingUser(reader);
     const names = async (users: string[]) => (await decidersText(this.deps.store, users.map((id) => `user:${id}`))) || undefined;
     let question: TodoAskContext['question'];
@@ -4965,6 +5052,7 @@ export class KarmaxApi {
       }
     }
     (await this.prepareForkWorld(task.projectId, base, task.params));
+    (await this.pinForkFiles(task.id, base));
     // Authorization is platform metadata, never a workflow-form field. A draft
     // that now forks an Avatār starts from all of the Avatār's authorization
     // (an authorization edit may then lower it), which also puts it in the
@@ -6584,6 +6672,47 @@ Prefer declining what the task does not need. Then briefly report the decision.`
     return permissionAsk({ agent, capabilities: request.capabilities, projects, ...(level ? { level } : {}) });
   }
 
+  /** What an authorization request grants, in words (src/domain/permission-ask.ts),
+   * and who asked: the agent that did, not whoever it acts for. `it`: for an
+   * event, whose notification already names the task. Task numbers are per
+   * project, so an asking task elsewhere is named with its project, and only to
+   * a reader (`token`) who may read it. */
+  private async authorizationAskOf(request: Pick<AuthorizationRequest, 'authorization' | 'credentialGrants' | 'missingCapabilities'
+    | 'target' | 'requestedBy' | 'askedBy' | 'projectId' | 'organizationId'>, task: TaskRecord | undefined,
+  options: { token?: string; it?: boolean } = {}): Promise<NonNullable<AuthorizationRequest['ask']>> {
+    const { level: levelId, scope } = request.authorization;
+    const projects = scope !== 'projects' ? []
+      : await Promise.all((request.authorization.projectIds ?? []).map(async (id) => (await this.deps.store.getProject(id))?.name ?? id));
+    const level = levelId && levelId !== DELEGATED_PROFILE ? { id: levelId, name:
+      (await this.deps.authorization?.profile(levelId, request.projectId).catch(() => undefined))?.name ?? levelId } : undefined;
+    let by: string | undefined, asker: { taskId: string; label: string } | undefined;
+    if (request.target.queueAfterApproval) {
+      // Requests from before askedBy name only the authority: a task an agent
+      // created was asked for by that agent (routesAuthorizationOf).
+      const askingTaskId = principalTaskId(request.askedBy ?? request.requestedBy)
+        ?? (!request.askedBy && task?.createdBy?.kind === 'task-agent' ? task.createdBy.taskId : undefined);
+      const source = askingTaskId ? await this.deps.store.taskMetadataAsync(askingTaskId) : undefined;
+      if (!askingTaskId) by = (await decisionMaker(this.deps.store, request.askedBy ?? request.requestedBy))?.label;
+      else if (source?.num != null && source.projectId === request.projectId) asker = { taskId: source.id, label: `#${source.num}` };
+      else if (source?.num != null && options.token
+        && await this.requireAsPerson(options.token, 'get_task', { projectId: source.projectId, taskId: source.id }).then(() => true, () => false))
+        asker = { taskId: source.id, label: `${(await this.deps.store.getProject(source.projectId))?.name ?? ''} #${source.num}`.trim() };
+      if (askingTaskId) by = asker ? `${asker.label}'s agent` : 'another task\'s agent';
+    }
+    const participant = request.target.participant;
+    const named = task?.num != null ? `#${task.num}` : 'this task';
+    const credentials = [...(request.credentialGrants ?? []), ...request.missingCapabilities]
+      .filter((capability) => capability.startsWith('use-credential:'));
+    const ask = authorizationAsk({
+      ...(request.target.queueAfterApproval ? { start: by ? { by } : {} } : {}),
+      task: options.it ? 'it' : named,
+      agent: `${options.it ? 'its' : `${named}'s`} ${participant ? participantLabel(participant) : 'agent'}`,
+      ...(level ? { level } : {}), scope, projects, credentials, missingCapabilities: request.missingCapabilities,
+      ...(scope === 'organization' ? { organization: (await this.deps.store.getOrganization(request.organizationId))?.name } : {}),
+    });
+    return { ...ask, ...(asker ? { asker } : {}) };
+  }
+
   /** Call each Avatār to decide a permission request. */
   private async askAvatarsToDecide(token: string, task: TaskRecord, request: PermissionRequest, organizationId: string, avatarIds: string[]) {
     for (const avatarId of avatarIds) {
@@ -7030,6 +7159,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       reason: String(input.reason ?? '').trim() || `Grant ${input.authorization.level} authorization`
         + `${credentialNames.length ? ` with ${credentialNames.join(', ')}` : ''} to this task.`,
       requestedBy: caller.principal,
+      askedBy: decidingPrincipal(caller),
     }));
     // Asked to run once approved: it is no longer a draft to anyone looking at
     // it, but a numbered task waiting for approval (task #716).
@@ -7038,7 +7168,10 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       (await this.deps.store.numberTask(input.target.taskId));
     }
     const event = { taskId: input.target.taskId, type: 'authorization.approval-requested', ts: Date.now(), payload: {
-      requestId: request.id, recipients: request.recipients, audience: request.audience,
+      requestId: request.id,
+      // What it grants, for the inbox and notifications, whose row already names the task.
+      ask: (await this.authorizationAskOf(request, targetTask, { it: true })).question,
+      recipients: request.recipients, audience: request.audience,
       authorization: request.authorization, missingCapabilities: request.missingCapabilities,
       urgency: normalizeUrgency(undefined, DEFAULT_URGENCY['approval-requested']),
     } };
@@ -7088,12 +7221,13 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     token: string,
     input: { organizationId: string; status?: AuthorizationRequest['status']; taskId?: string },
   ): Promise<AuthorizationRequest[]> {
-    const projectId = input.taskId ? (await this.deps.store.getTask(input.taskId))?.projectId : undefined;
-    if (!projectId) throw new ValidationError('taskId is required');
-    const caller = (await this.require(token, 'task:read', { projectId, organizationId: input.organizationId,
+    const task = input.taskId ? ((await this.deps.store.getTask(input.taskId)) ?? undefined) : undefined;
+    if (!task) throw new ValidationError('taskId is required');
+    const caller = (await this.require(token, 'task:read', { projectId: task.projectId, organizationId: input.organizationId,
       ...(input.taskId ? { taskId: input.taskId } : {}) }));
     return __asyncCollections.map(await new AuthorizationRequests(this.deps.store, input.organizationId).requests(input),
       async (request) => ({ ...(await withDecisionMaker(this.deps.store, request)),
+        ...(request.status === 'pending' ? { ask: await this.authorizationAskOf(request, task, { token }) } : {}),
         ...(await this.authorizationDecisionView(token, caller, request)) }));
   }
 
@@ -7444,6 +7578,17 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       throw new CapabilityError(`You cannot ${action === 'approve' ? 'grant' : 'decide'} this: it needs ${capability} in ${project}`
         + ` (${held.reason ?? 'permission denied'}).${await who()}`);
     }
+    // Approving re-makes the task's permission from the approver's bearer, with
+    // the task's own GitHub account (keptGithubAccount): an agent may carry it
+    // only as that task's, never its own instead.
+    if (action !== 'approve' || satisfied || !task || !request.projectIds?.length) return;
+    const kept = this.keptGithubAccount(task);
+    if (!kept.githubAccountId || !(await this.deps.tokens.githubAccountRefusal(caller, { taskId: task.id,
+      externalIdentities: { githubAccountId: kept.githubAccountId }, keepsGithubAccountOf: kept.keepsGithubAccountOf }))) return;
+    const people = await decidersText(this.deps.store,
+      (await this.permissionDeciders(task, request, organizationId)).filter((principal) => principal.startsWith('user:')));
+    throw new CapabilityError(`You cannot grant this: approving it as an agent would move ${task.num ? `#${task.num}` : 'the task'}`
+      + ` to another GitHub account than its own.${people ? ` ${people} can.` : ' A person who holds this access can.'}`);
   }
 
   /** A request as its GET route shows it to `caller`: whether they may
@@ -7509,12 +7654,12 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const authorization = { ...stored, addedProjectIds: [...new Set([...stored.addedProjectIds ?? [], ...projectIds])] };
     const scope = (await baseTaskAuthority(this.deps.store, this.deps.authorization,
       { ...task, params: { ...task.params, _authorization: authorization } }));
-    const pinned = typeof task.params._githubAccountId === 'string' ? task.params._githubAccountId : undefined;
-    const account = pinned ? { githubAccountId: pinned } : (await this.newTaskGithubAccount(caller));
+    const kept = this.keptGithubAccount(task);
+    const account = kept.githubAccountId ? kept : (await this.newTaskGithubAccount(caller));
     const delegation = (await this.delegateTaskHuman(token, caller, { taskId: task.id,
       ...tokenScopeOf(scope, task.projectId, organizationId),
       ...(account.githubAccountId ? { externalIdentities: { githubAccountId: account.githubAccountId } } : {}),
-      githubAccountChosenByPerson: account.chosenByPerson }));
+      githubAccountChosenByPerson: account.chosenByPerson, keepsGithubAccountOf: kept.keepsGithubAccountOf }));
     (await this.deps.store.patchTaskParams(task.id, { _authorization: { ...authorization,
       ...(delegation ? { delegationId: delegation.id } : {}) } }));
   }
@@ -7760,16 +7905,20 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
         .filter((event) => (event.payload as { from?: { taskId?: string } }).from?.taskId === source.id
           && [undefined, childRole].includes((event.payload as { role?: string }).role));
       if (forks[0]?.type === 'session.fork-failed') break;
-      const until = forks[0]?.ts ?? child.createdAt;
       const sourceRole = forkSourceRole(from, childRole);
       const view = (await this.deps.store.taskSnapshotAsync(source.id));
+      // A fork at a message: what its agent was given, whenever it was made.
+      const conversation = from.at ? forkConversation(view, sourceRole) : undefined;
+      const point = conversation && forkCut(conversation.messages, from.at!, conversation.agent);
+      if (conversation && !point?.last) break;
+      const until = point?.last?.ts ?? forks[0]?.ts ?? child.createdAt;
       const shared = !!view?.participants?.length;
       const transcript = shared || sourceRole === MAIN_AGENT ? undefined : view?.transcripts?.find((t) => t.role === sourceRole);
       const all = transcript?.messages ?? (shared || sourceRole === MAIN_AGENT ? view?.messages ?? [] : []);
       // Transcripts from before workflows stamped wall-clock time number their
       // messages instead: they are kept until the first one stamped after the fork.
       const cut = all.findIndex((message) => Number(message.ts) > 100_000_000_000 && Number(message.ts) > until);
-      const messages = cut < 0 ? all : all.slice(0, cut);
+      const messages = point ? point.kept : cut < 0 ? all : all.slice(0, cut);
       const mine = (event: { role?: string }) => shared || event.role === sourceRole;
       const window = stepWindow({ limit: FORK_HISTORY_STEPS,
         ...(await this.deps.store.newestStepsUntil(source.id, FORK_HISTORY_STEPS, until, shared ? undefined : sourceRole)) });
@@ -7796,33 +7945,54 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
    * The grants go through `createTask`'s ordinary checks: the caller cannot hand
    * the fork more than it could grant a fresh task, so an over-broad source
    * fails loudly rather than silently attenuating. */
-  async forkTaskAgent(token: string, args: { taskId: string; role?: string; title?: string; message: string;
+  async forkTaskAgent(token: string, args: { taskId: string; role?: string; title?: string; message?: string;
+    /** A message of the source's conversation: fork the agent as it was at the
+     * end of the turn that said it or, for anyone else's message, as it was
+     * before it, and send that message again (`message` replaces its text). */
+    at?: string;
+    /** Save it as a draft to edit and queue, rather than starting it. */
+    draft?: boolean;
     base?: string; target?: string; authorizationProfile?: string; reauthorize?: boolean; provider?: Provider; model?: string;
-    effort?: AgentSpec['effort'] }): Promise<TaskRecord> {
+    effort?: AgentSpec['effort'] }): Promise<TaskRecord & { fork?: ForkNote }> {
     const source = (await this.deps.store.getTask(args.taskId));
     (await this.require(token, 'fork_agent', { projectId: source?.projectId, taskId: args.taskId }));
     if (!source) throw new NotFoundError(`no task ${args.taskId}`);
     const role = args.role ?? 'do';
     if (!(await this.deps.store.kvGet(`session:${args.taskId}:${role}`)) && !(await this.getTaskView(token, args.taskId))?.messages?.length)
       throw new ConflictError(`the ${role} agent has no conversation to fork`);
+    const cut = args.at === undefined ? undefined : (await this.sourceCut({ taskId: args.taskId, role, at: String(args.at) })).cut;
+    const resend = cut?.resend;
+    const prompt = args.message ?? resend?.text ?? '';
+    if (!args.draft && !prompt.trim() && !resend?.images?.length && !resend?.files?.length)
+      throw new ValidationError('a fork needs a message, unless it is a draft');
+    const resumeFrom = cut && !cut.last ? await this.beforeFirstMessage(source, role)
+      : { taskId: args.taskId, role, ...(cut ? { at: String(args.at) } : {}) };
     const previous = args.reauthorize ? (await endedTaskGrants(this.deps.store, this.deps.authorization, source)) : undefined;
-    return this.createTask(token, {
+    // The agent of that turn, which alone can take its session as it is; the
+    // caller may choose another, whose own settings these would not be.
+    const ran = cut?.last && resumeFrom?.taskId ? await turnAgent(this.deps.store, args.taskId, role, cut.last) : undefined;
+    const agent = {
+      ...(ran && (!args.provider || args.provider === ran.provider) ? ran : {}),
+      ...(args.provider ? { provider: args.provider } : {}),
+      ...(args.model ? { model: args.model } : {}),
+      ...(args.effort ? { effort: args.effort } : {}),
+      ...(resumeFrom ? { resumeFrom } : {}),
+    };
+    const created = await this.createTask(token, {
       projectId: source.projectId,
       title: args.title ?? `Fork of #${source.num ?? source.id} ${role}`,
       workflow: 'software-dev',
+      ...(args.draft ? { draft: true } : {}),
+      ...(resend?.images?.length ? { images: resend.images } : {}),
+      ...(resend?.files?.length ? { files: resend.files } : {}),
       params: {
-        prompt: args.message,
+        prompt,
         ...(args.target ? { target: args.target } : {}),
         // Existing callers use target as a combined base/target override.
         // The new base field can override that legacy shorthand independently.
         ...(args.base || args.target ? { base: args.base ?? args.target } : {}),
-        'agent:do': {
-          ...(args.provider ? { provider: args.provider } : {}),
-          ...(args.model ? { model: args.model } : {}),
-          ...(args.effort ? { effort: args.effort } : {}),
-          resumeFrom: { taskId: args.taskId, role },
-        },
-      },
+        ...(Object.keys(agent).length ? { 'agent:do': agent } : {}),
+      } as ValueMap,
       // An explicit profile is the caller's choice; the source's selection only
       // fills in when none was named.
       ...(args.authorizationProfile ? { authorizationProfile: args.authorizationProfile }
@@ -7830,6 +8000,29 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       ...(previous ? { credentialGrants: previous.credentialGrants, credentialPolicies: previous.credentialPolicies,
         permissionGrants: previous.permissionGrants } : {}),
     });
+    if (!cut) return created;
+    const start = created.params._forkWorld as ForkWorldSource | undefined;
+    return { ...created, fork: {
+      ...(cut.last ? { after: cut.last.id } : {}),
+      ...(cut.skipped.length ? { skipped: cut.skipped.map((message) => message.id) } : {}),
+      ...(start?.files && start.base === created.params.base ? { files: start.files } : {}),
+    } };
+  }
+
+  /** What a task's agent had before its own first message: nothing, or, when
+   * the task is itself a fork, its source as it was when it forked. */
+  private async beforeFirstMessage(task: TaskRecord, role: string): Promise<AgentSpec['resumeFrom'] | undefined> {
+    const params = task.params as Record<string, unknown>;
+    const spec = (role === MAIN_AGENT ? params['agent:do'] ?? params['agent:unified'] : params[`agent:${role}`]) as Partial<AgentSpec> | undefined;
+    const from = spec?.resumeFrom;
+    if (!from?.taskId || from.at) return from;
+    const forked = (await this.deps.store.eventsOfType(task.id, 'session.forked'))
+      .find((event) => [undefined, role].includes((event.payload as { role?: string }).role));
+    const sourceRole = forkSourceRole(from, role);
+    const { messages, agent } = forkConversation(await this.deps.store.taskSnapshotAsync(from.taskId), sourceRole);
+    const last = messages.filter((message) => message.role === 'agent' && (message.author ?? MAIN_AGENT) === agent
+      && message.ts <= (forked?.ts ?? task.createdAt)).at(-1);
+    return last ? { ...from, role: sourceRole, at: last.id } : undefined;
   }
 
   /** The grants a task ended with (`endedTaskGrants`): what "Re-authorize

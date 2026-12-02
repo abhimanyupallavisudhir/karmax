@@ -107,7 +107,7 @@ describe.skipIf(!haveOpenCode)('the chosen effort on the request OpenCode sends'
 
   /** One turn; the agent's own request (the one with tools: OpenCode also
    * asks a small model for a title) as the vendor received it. */
-  async function turn(model: string, effort?: string, session?: string) {
+  async function turn(model: string, effort?: string, session?: string, fork = false) {
     requests = [];
     const vendor = model.slice(0, model.indexOf('/'));
     const home = path.join(dir, `home-${vendor}`);
@@ -126,6 +126,7 @@ describe.skipIf(!haveOpenCode)('the chosen effort on the request OpenCode sends'
       role: 'do',
       resolvedAuth: { apiKey: 'test-key', configHome: home },
       ...(session ? { session } : {}),
+      ...(fork ? { fork } : {}),
     } as any, {
       emit() {},
       emitActivity(activity: any) { if (activity.id === 'acp-effort') notes.push(activity.title); },
@@ -177,4 +178,20 @@ describe.skipIf(!haveOpenCode)('the chosen effort on the request OpenCode sends'
     expect(second.sent.model).toBe('grok-4.7');
     expect(second.sent.reasoning.effort).toBe('xhigh');
   }, 120_000);
+
+  // A task that continues another's agent (nonvf #3): tavya skips setting a
+  // level the session says it already has, so what it says must be what it sends.
+  it('reaches a resumed session and a fork, changed or already set', async () => {
+    const model = 'openrouter/google/gemini-4-neon';
+    const source = (await turn(model, 'low')).sessionId!;
+    const raised = await turn(model, 'high', source, true);
+    expect(raised.sessionId).not.toBe(source);
+    expect(raised.sent.reasoning.effort).toBe('high');
+    const again = await turn(model, 'high', raised.sessionId, true);
+    expect(again.sessionId).not.toBe(raised.sessionId);
+    expect(again.sent.reasoning.effort).toBe('high');
+    expect((await turn(model, 'high', again.sessionId)).sent.reasoning.effort).toBe('high');
+    expect((await turn(model, 'high', source)).sent.reasoning.effort).toBe('high');
+    expect((await turn(model, 'low', source)).sent.reasoning.effort).toBe('low');
+  }, 240_000);
 });

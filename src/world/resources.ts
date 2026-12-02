@@ -13,7 +13,7 @@ import type { Client } from '@temporalio/client';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import { organizationScope } from '../autonomy/vault-keys.js';
 import type { IgnoredResourceInventory, Project, ResourceAttachment, ResourceAccess, ResourceCandidate,
-  PullRequestData, ResourceChangeSummary, ResourcePublishPolicy, ResourceRevision, ResourceTarget, WorldLocation } from '../domain/types.js';
+  PullRequestData, ResourceChangeSummary, ResourceLease, ResourcePublishPolicy, ResourceRevision, ResourceTarget, WorldLocation } from '../domain/types.js';
 import type { ObjectStore } from '../store/objects.js';
 import type { StorageLocationService } from '../store/storage-locations.js';
 import type { Store } from '../store/db.js';
@@ -44,6 +44,7 @@ import { RESTIC_ENGINE, ROOT_PART, ResticResources, isParted, isPartsCapture, pa
   type ChangeSet, type Repository, type ResticCapture, type ResticPlace } from './restic-engine.js';
 import { pullRequestOf } from '../domain/pull-requests.js';
 import { ResourceConflictError } from './resource-conflict.js';
+import { checkpointStale } from './checkpoint-staleness.js';
 import { parseStamp, stampCopy, stampKey } from './resource-stamp.js';
 import type { SetupTime } from './setup-clock.js';
 import { applyMerged, clearMerge, conflictKind, mergeFiles, type FileMerge } from './resource-file-merge.js';
@@ -131,6 +132,32 @@ export interface RestoreOptions { signal?: AbortSignal }
  * `capture` when the copy's stamp shows it is still the version it forked
  * (resource-stamp.ts): nothing was saved, and nothing changed. */
 interface Inspection { summary: ResourceChangeSummary; repository: Repository; capture?: ResticCapture | PartsCapture }
+/** Changes to a version, without which resource and version they are to. */
+type Changes = Omit<ResourceChangeSummary, 'attachmentId' | 'baseRevisionId'>;
+/** What a world's copy changes, kept under kv `resource-changes:<task>:<attachment>`
+ * for Review to read: between two saved versions (`copy` against `base`), so
+ * it holds for exactly those. Neither: not measured yet, or it failed (`error`). */
+interface MeasuredChanges { base?: string; copy?: string; summary?: ResourceChangeSummary; error?: string }
+function changesKey(taskId: string, attachmentId: string): string { return `resource-changes:${taskId}:${attachmentId}`; }
+/** A copy Review decides on. With neither `summary` nor `error` it was not
+ * inspected: it may have changed, so it is listed. */
+export interface ReviewedCopy { resource: ResourceAttachment; summary?: ResourceChangeSummary; error?: string }
+
+/** A resource whose world copies Review decides on: one that changed is
+ * published once confirmed, unless excluded. */
+export function reviewedResource(resource: ResourceAttachment): boolean {
+  return isSnapshotDriver(resource.driver) && resource.publish === 'review' && resource.access === 'write'
+    && resource.isolation === 'fork' && resource.target.kind === 'path';
+}
+/** Whether a copy has changes to decide on, and to publish: files whose
+ * content differs (never their times or modes) that this task has not
+ * published already. The one rule for what Review lists and Confirm publishes. */
+export function changesToPublish(summary: ResourceChangeSummary): boolean {
+  return !summary.promoted && !noChanges(summary);
+}
+function noChanges(changes: Changes): boolean { return changes.added + changes.modified + changes.deleted === 0; }
+const NO_CHANGES: Readonly<Changes> = Object.freeze({ added: 0, modified: 0, deleted: 0, bytes: 0, changedPaths: [] });
+
 function savedCapture(inspection: Inspection): ResticCapture | PartsCapture {
   if (!inspection.capture) throw new Error('an unchanged copy has nothing to publish');
   return inspection.capture;
@@ -1420,6 +1447,8 @@ export class ProjectResourceService {
       fields: ReturnType<ResticResources['revisionFields']> } | undefined> {
     const restic = this.restic;
     const repository = await restic.current(attachment);
+    const elsewhere = await this.changesElsewhere(place, repository, baseline, options);
+    if (elsewhere && noChanges(elsewhere)) return undefined;
     const parent = this.parentIn(repository, baseline);
     const capture = await restic.backup(place, repository, { ...options, ...(parent ? { parent } : {}) });
     if (parent) {
@@ -1585,8 +1614,154 @@ export class ProjectResourceService {
     return candidate;
   }
 
-  async beginReview(taskId: string, reviewId = 'manual'): Promise<void> {
+  /** Start a Review of the task's resources. Returns how many copies it may
+   * publish; until {@link inspectReview} measures them, none counts as unchanged. */
+  async beginReview(taskId: string, reviewId = 'manual'): Promise<number> {
     await this.store.resourceReview(taskId, { begin: reviewId });
+    const forks = await this.reviewForks(taskId);
+    for (const { attachment } of forks) await this.store.kvSet(changesKey(taskId, attachment.id), '{}');
+    return forks.length;
+  }
+
+  /** The copies in a task's world that its Review decides on (output it
+   * proposes is decided on as a candidate). */
+  private async reviewForks(taskId: string): Promise<Array<{ handle: WorldHandle; lease: ResourceLease; attachment: ResourceAttachment }>> {
+    const handle = await this.store.currentWorld(taskId) as WorldHandle | undefined;
+    if (!handle) return [];
+    const proposed = new Set((await this.store.listResourceCandidates(taskId)).map((candidate) => candidate.attachmentId));
+    const forks: Awaited<ReturnType<typeof this.reviewForks>> = [];
+    for (const lease of await this.store.listResourceLeases(handle.id, handle.generation ?? 1)) {
+      if (lease.state !== 'active' || proposed.has(lease.attachmentId)) continue;
+      const attachment = await this.store.getResourceAttachment(lease.attachmentId);
+      if (attachment && reviewedResource(attachment)) forks.push({ handle, lease, attachment });
+    }
+    return forks;
+  }
+
+  /** What Review lists, with what each changes: the copies whose content
+   * differs from the version they forked, and those not known not to. Reads
+   * only what {@link inspectReview} and parks stored: opening a task's page
+   * must neither wake its world nor save anything. */
+  async reviewChanges(taskId: string): Promise<ReviewedCopy[]> {
+    const listed: ReviewedCopy[] = [];
+    for (const { handle, lease, attachment } of await this.reviewForks(taskId)) {
+      const known = await this.knownChanges(handle, lease, attachment);
+      if (!known.summary || changesToPublish(known.summary)) listed.push({ resource: attachment, ...known });
+    }
+    return listed;
+  }
+
+  private async knownChanges(handle: WorldHandle, lease: ResourceLease, attachment: ResourceAttachment)
+    : Promise<Pick<ReviewedCopy, 'summary' | 'error'>> {
+    let measured: MeasuredChanges | undefined;
+    try { measured = JSON.parse((await this.store.kvGet(changesKey(lease.taskId, attachment.id))) ?? 'null') ?? undefined; } catch {}
+    if (measured?.error) return { error: measured.error };
+    if (measured && !measured.summary) return {};
+    const { forkedId } = await this.measuredFrom(lease.taskId, handle, lease, attachment);
+    const copyId = (await this.worldBase(handle, lease, attachment.id))?.id;
+    if (measured?.summary && measured.base === forkedId && measured.copy === copyId) return { summary: measured.summary };
+    // Saved as the very version it forked: a Review begun before changes were
+    // measured (its park saved it), or a later park that put it back.
+    if (copyId && copyId === forkedId && await this.savedAs(handle, lease, attachment.id))
+      return { summary: { attachmentId: attachment.id, baseRevisionId: forkedId, ...NO_CHANGES } };
+    return {};
+  }
+
+  /**
+   * As a task enters Review (and after a Reviewer's turn, which may write):
+   * save each copy Review decides on as a park would (nothing is saved of one
+   * its stamp shows untouched, and the park that follows finds it saved), and
+   * measure what it changes. One that cannot be saved is listed with the
+   * reason; Confirm inspects the copies again and publishes what differs.
+   */
+  async inspectReview(taskId: string, work: ResourceWork = {}): Promise<void> {
+    return this.inspectForks(taskId, await this.reviewForks(taskId), work);
+  }
+
+  /** {@link inspectReview} again, for a world about to park without a
+   * checkpoint after someone used it while its task is in Review. One that
+   * stopped already is not started for this: its copies are then listed. */
+  async saveReviewed(taskId: string): Promise<void> {
+    if ((await this.store.taskMetadata(taskId))?.lastView?.stage !== 'review') return;
+    const measured: Awaited<ReturnType<typeof this.reviewForks>> = [];
+    for (const fork of await this.reviewForks(taskId))
+      if (await this.store.kvHas(changesKey(taskId, fork.attachment.id))) measured.push(fork);
+    await this.inspectForks(taskId, measured, {}, { wake: false });
+  }
+
+  private async inspectForks(taskId: string, forks: Awaited<ReturnType<typeof this.reviewForks>>, work: ResourceWork,
+    open?: WorldOpenOptions): Promise<void> {
+    for (const [index, { handle, lease, attachment }] of forks.entries()) {
+      await work.checkContinue?.();
+      try {
+        // A world already asleep was saved as it parked, unless that failed. Looking never wakes it.
+        const asleep = this.worlds.get(handle.kind).capabilities?.remote && (await this.store.worldState(handle.id)) !== 'ready';
+        if (asleep) {
+          if (!await checkpointStale(this.store, handle)) await this.measure(handle, lease, attachment, undefined, work.checkContinue);
+          continue;
+        }
+        const world = await this.openWorld(handle, open);
+        await this.saveCopy(world, handle, lease, attachment, { ...(work.checkContinue ? { checkContinue: work.checkContinue } : {}),
+          ...(work.onProgress ? { onProgress: (progress) => work.onProgress!({ ...progress, index, count: forks.length }) } : {}) });
+        await this.measure(handle, lease, attachment, world, work.checkContinue);
+      } catch (error) {
+        await work.checkContinue?.(); // stopped, not failed
+        await this.store.kvSet(changesKey(taskId, attachment.id),
+          JSON.stringify((error instanceof WorldNotRunningError ? {} : { error: message(error) }) satisfies MeasuredChanges));
+      }
+    }
+  }
+
+  /** Measure a copy a Review already measured again, as just saved. Never
+   * why a park or an import fails: one that cannot be measured is listed. */
+  private async measureAgain(handle: WorldHandle, lease: ResourceLease, attachment: ResourceAttachment, world: World,
+    checkContinue?: () => Promise<void>): Promise<void> {
+    if (!reviewedResource(attachment) || !await this.store.kvHas(changesKey(lease.taskId, attachment.id))) return;
+    try { await this.measure(handle, lease, attachment, world, checkContinue); }
+    catch {
+      await checkContinue?.();
+      await this.store.kvSet(changesKey(lease.taskId, attachment.id), '{}');
+    }
+  }
+
+  /** Files of a task's world were edited by a person (the Files page): a
+   * copy holding one of these root-relative paths is listed by Review until
+   * the next park measures it again. */
+  async noteEdited(taskId: string, paths: string[]): Promise<void> {
+    for (const { handle, attachment } of await this.reviewForks(taskId)) {
+      const key = changesKey(taskId, attachment.id);
+      const target = resourcePath(handle, attachment);
+      if (paths.some((edited) => target === '.' || pathsOverlap(target, edited)) && await this.store.kvHas(key))
+        await this.store.kvSet(key, '{}');
+    }
+  }
+
+  /** Measure what a world's copy, as last saved, changes from the version it
+   * forked, by content, and keep it for {@link reviewChanges}. */
+  private async measure(handle: WorldHandle, lease: ResourceLease, attachment: ResourceAttachment, world: World | undefined,
+    checkContinue?: () => Promise<void>): Promise<void> {
+    const key = changesKey(lease.taskId, attachment.id);
+    const { forkedId, forkPointId } = await this.measuredFrom(lease.taskId, handle, lease, attachment);
+    const copy = await this.worldBase(handle, lease, attachment.id);
+    const known = await this.store.kvGet(key);
+    const before: MeasuredChanges = known ? JSON.parse(known) : {};
+    if (before.summary && before.copy === copy?.id && before.base === forkedId) return;
+    const started = forkedId ? await this.store.getResourceRevision(forkedId) : undefined;
+    let changes: Changes | undefined;
+    if (copy?.id === forkedId) changes = NO_CHANGES; // neither: it never had files
+    else if (copy?.engine === RESTIC_ENGINE) {
+      const repository = this.restic.of(attachment, copy);
+      if (this.savedElsewhere(repository, started)) {
+        // Only the copy itself can be compared there; asleep, it stays unmeasured.
+        changes = world && await this.changesElsewhere({ world, path: resourceAbsolutePath(handle, attachment), file: fileShaped(attachment) },
+          repository, started, { key: `measure:${lease.id}`, ...(checkContinue ? { checkContinue } : {}) });
+      } else changes = await this.changes(repository, started,
+        isParted(started) ? { parts: await this.partsOf(attachment, copy) } : storedRef(copy));
+    }
+    if (!changes) { await this.store.kvSet(key, '{}'); return; }
+    const summary: ResourceChangeSummary = { attachmentId: attachment.id, ...(forkedId ? { baseRevisionId: forkedId } : {}), ...changes,
+      ...(forkedId !== forkPointId && noChanges(changes) ? { promoted: true } : {}) };
+    await this.store.kvSet(key, JSON.stringify({ ...(forkedId ? { base: forkedId } : {}), ...(copy ? { copy: copy.id } : {}), summary } satisfies MeasuredChanges));
   }
 
   async reviewExclusions(taskId: string): Promise<string[]> {
@@ -1604,7 +1779,7 @@ export class ProjectResourceService {
     } else {
       const world = await this.store.currentWorld(taskId) as WorldHandle | undefined;
       const leases = world ? await this.store.listResourceLeases(world.id, world.generation ?? 1) : [];
-      if (resource.publish !== 'review' || resource.access !== 'write' || resource.isolation !== 'fork'
+      if (!reviewedResource(resource)
         || !leases.some((lease) => lease.attachmentId === resourceId && lease.state === 'active'))
         throw new Error('task has no reviewable fork for resource');
     }
@@ -1630,11 +1805,11 @@ export class ProjectResourceService {
     for (const lease of world ? await this.store.listResourceLeases(world.id, world.generation ?? 1) : []) {
       if (lease.state !== 'active' || proposed.has(lease.attachmentId) || parent?.forks.has(lease.attachmentId)) continue;
       const resource = await this.store.getResourceAttachment(lease.attachmentId);
-      if (!resource || resource.publish !== 'review' || resource.access !== 'write' || resource.isolation !== 'fork' || resource.target.kind !== 'path') continue;
+      if (!resource || !reviewedResource(resource) || resource.target.kind !== 'path') continue;
       await work.checkContinue?.();
       const inspection = await this.inspect(taskId, resource.id, work);
       const { summary } = inspection;
-      if (summary.promoted || summary.added + summary.modified + summary.deleted === 0) {
+      if (!changesToPublish(summary)) {
         await this.discardCapture(inspection.repository, inspection.capture);
         continue;
       }
@@ -1704,17 +1879,9 @@ export class ProjectResourceService {
    * is worse than one Review too many. */
   async hasChangesToReview(taskId: string): Promise<boolean> {
     if ((await this.store.listResourceCandidates(taskId)).some((candidate) => candidate.state === 'pending')) return true;
-    const task = await this.store.getTask(taskId);
-    const world = await this.store.currentWorld(taskId) as WorldHandle | undefined;
-    if (!task || !world) return false;
-    const leased = new Set((await this.store.listResourceLeases(world.id, world.generation ?? 1))
-      .filter((lease) => lease.state === 'active').map((lease) => lease.attachmentId));
-    for (const resource of await this.store.listResourceAttachments(task.projectId)) {
-      if (resource.access !== 'write' || resource.publish !== 'review' || resource.isolation !== 'fork'
-        || resource.target.kind !== 'path' || !leased.has(resource.id)) continue;
+    for (const { attachment } of await this.reviewForks(taskId)) {
       try {
-        const summary = await this.summarize(taskId, resource.id);
-        if (!summary.promoted && summary.added + summary.modified + summary.deleted > 0) return true;
+        if (changesToPublish(await this.summarize(taskId, attachment.id))) return true;
       } catch { return true; }
     }
     return false;
@@ -1762,7 +1929,7 @@ export class ProjectResourceService {
     for (const lease of await this.store.listResourceLeases(world.id, world.generation ?? 1)) {
       if (lease.state !== 'active' || candidateIds.has(lease.attachmentId)) continue;
       const resource = await this.store.getResourceAttachment(lease.attachmentId);
-      if (!resource || resource.publish !== 'review' || resource.access !== 'write' || resource.isolation !== 'fork' || resource.target.kind !== 'path') continue;
+      if (!resource || !reviewedResource(resource)) continue;
       if (excluded.has(resource.id)) { await this.discard(taskId, resource.id); continue; }
       forks.push(resource);
     }
@@ -1775,9 +1942,9 @@ export class ProjectResourceService {
       const inspection = await this.inspect(taskId, resource.id, { ...work,
         onProgress: work.onProgress && ((progress) => work.onProgress!({ ...progress, index, count: forks.length })) });
       const { summary } = inspection;
-      if (summary.added + summary.modified + summary.deleted > 0 && parent?.forks.has(resource.id))
+      if (!noChanges(summary) && parent?.forks.has(resource.id))
         await this.deliver(taskId, resource, inspection, parent.taskId);
-      else if (!summary.promoted && summary.added + summary.modified + summary.deleted > 0) {
+      else if (changesToPublish(summary)) {
         try { await this.promoteReviewed(taskId, resource.id, inspection, { keepOwn: work.keepOwn }); }
         catch (error) { if (!(error instanceof ResourceConflictError)) throw error; conflicts.push(error); }
       } else await this.discardCapture(inspection.repository, inspection.capture);
@@ -1804,7 +1971,7 @@ export class ProjectResourceService {
       await work.checkContinue?.();
       const inspection = await this.inspect(taskId, resource.id, work);
       const { summary } = inspection;
-      if (summary.added + summary.modified + summary.deleted > 0) await this.deliver(taskId, resource, inspection, parent.taskId);
+      if (!noChanges(summary)) await this.deliver(taskId, resource, inspection, parent.taskId);
       else await this.discardCapture(inspection.repository, inspection.capture);
     }
     return this.takeDeliveries(parent.taskId, work);
@@ -1964,12 +2131,7 @@ export class ProjectResourceService {
   private async inspect(taskId: string, attachmentId: string, work: { checkContinue?: () => Promise<void>;
     onProgress?: (progress: Omit<StagingProgress, 'index' | 'count'>) => void; save?: boolean } = {}): Promise<Inspection> {
     const { attachment, world, lease, target, handle } = await this.worldResource(taskId, attachmentId);
-    // What changed is relative to the version the copy forked from (a
-    // sub-task's: its parent's copy), also once restored from a park's capture.
-    // Or from the newest version merged into it before Review.
-    // Or from what this task published itself since (a pull request carries its data): Review shows only what is new.
-    const forkPointId = await this.integratedBase(taskId, handle, lease, attachmentId) ?? await this.ownForkPoint(taskId, lease.revisionId);
-    const forkedId = await this.mergeBase(taskId, attachment.currentRevisionId, forkPointId);
+    const { forkedId, forkPointId } = await this.measuredFrom(taskId, handle, lease, attachment);
     const started = forkedId ? await this.store.getResourceRevision(forkedId) : undefined;
     const restoredFrom = lease.revisionId && lease.revisionId !== forkedId ? await this.store.getResourceRevision(lease.revisionId) : started;
     const label = attachment.target.kind === 'path' ? locationLabel(attachment.target) : attachment.name;
@@ -1978,31 +2140,40 @@ export class ProjectResourceService {
         work.onProgress!({ path: label, ...progress }) } : {}) };
     let repository: Repository;
     let capture: ResticCapture | PartsCapture;
+    let changes: Changes | undefined;
     const baseline = await this.worldBase(handle, lease, attachmentId);
-    if (await this.partedWorld(handle, attachment, baseline, started)) {
+    const parted = await this.partedWorld(handle, attachment, baseline, started);
+    const unchanged = async (from: Repository): Promise<Inspection> => {
+      const summary: ResourceChangeSummary = { attachmentId: attachment.id, baseRevisionId: forkedId,
+        ...NO_CHANGES, ...(forkedId !== forkPointId ? { promoted: true } : {}) };
+      (await this.store.appendAudit({ principalId: `task:${taskId}`, action: 'resource:inspect',
+        scopeKey: `project:${attachment.projectId}`, detail: { attachmentId, summary, unchangedCopy: true } }));
+      return { summary, repository: from };
+    };
+    // Untouched since it was the version it forked: no save, no changes
+    // (resource-stamp.ts). Measured against this task's own later
+    // publication by the save below instead.
+    if (!work.save && baseline && baseline.id === forkedId && await this.stampShows(taskId, lease.id, baseline.id,
+      await this.stampOf(world, handle, attachment, parted)) && !await this.publishedBy(taskId, attachment.currentRevisionId, forkedId))
+      return unchanged(await this.restic.current(attachment));
+    if (!baseline && !started && !parted && await holdsNothing(world, target)) return unchanged(await this.restic.current(attachment));
+    if (parted) {
       // Only the parts the world holds are saved; the others stay as they were.
       ({ repository, capture } = await this.saveWorldParts(world, handle, lease, attachment, baseline, saving));
     } else {
       repository = await this.restic.current(attachment);
-      // Untouched since it was the version it forked: no save, no changes
-      // (resource-stamp.ts). Measured against this task's own later
-      // publication by the save below instead.
-      if (!work.save && baseline && baseline.id === forkedId && await this.stampShows(taskId, lease.id, baseline.id,
-        await stampCopy(world, target, fileShaped(attachment))) && !await this.publishedBy(taskId, attachment.currentRevisionId, forkedId)) {
-        const summary: ResourceChangeSummary = { attachmentId: attachment.id, baseRevisionId: forkedId,
-          added: 0, modified: 0, deleted: 0, bytes: 0, changedPaths: [], ...(forkedId !== forkPointId ? { promoted: true } : {}) };
-        (await this.store.appendAudit({ principalId: `task:${taskId}`, action: 'resource:inspect',
-          scopeKey: `project:${attachment.projectId}`, detail: { attachmentId, summary, unchangedCopy: true } }));
-        return { summary, repository };
-      }
+      const place = { world, path: target, file: fileShaped(attachment) };
+      changes = await this.changesElsewhere(place, repository, started, saving);
+      if (!work.save && changes && noChanges(changes) && !await this.publishedBy(taskId, attachment.currentRevisionId, forkedId))
+        return unchanged(repository);
       // Deduplicated against the version the world was restored from, so mostly a scan.
       const parent = this.parentIn(repository, restoredFrom);
-      capture = await this.restic.backup({ world, path: target, file: fileShaped(attachment) }, repository, { ...saving, ...(parent ? { parent } : {}) });
+      capture = await this.restic.backup(place, repository, { ...saving, ...(parent ? { parent } : {}) });
     }
     const summary: ResourceChangeSummary = { attachmentId: attachment.id, baseRevisionId: forkedId,
-      ...await this.changes(repository, started, capture) };
+      ...changes ?? await this.changes(repository, started, capture) };
     // Measured from its own publication: nothing new means it is all published.
-    if (forkedId !== forkPointId && summary.added + summary.modified + summary.deleted === 0) summary.promoted = true;
+    if (forkedId !== forkPointId && noChanges(summary)) summary.promoted = true;
     // Keep the lease's original baseline (and its publication CAS fence), but
     // stop asking for a decision on bytes this task has already published.
     let publishedId = attachment.currentRevisionId;
@@ -2025,26 +2196,59 @@ export class ProjectResourceService {
     return { summary, repository, capture };
   }
 
-  /** What a capture changes relative to a revision (none: everything is new). */
-  private async changes(repository: Repository, base: ResourceRevision | undefined, to: ResticCapture | PartsCapture)
-    : Promise<Omit<ResourceChangeSummary, 'attachmentId' | 'baseRevisionId'>> {
+  /** The version a copy's changes are measured from: the one it forked (a
+   * sub-task's: its parent's copy), also once restored from a park's capture;
+   * or the newest version merged into it before Review (`forkPointId`, either
+   * way); or what this task published itself since (a pull request carries
+   * its data), so that Review shows only what is new. */
+  private async measuredFrom(taskId: string, handle: WorldHandle, lease: { id: string; revisionId?: string }, attachment: ResourceAttachment)
+    : Promise<{ forkPointId?: string; forkedId?: string }> {
+    const forkPointId = await this.integratedBase(taskId, handle, lease, attachment.id) ?? await this.ownForkPoint(taskId, lease.revisionId);
+    return { forkPointId, forkedId: await this.mergeBase(taskId, attachment.currentRevisionId, forkPointId) };
+  }
+
+  /** Whether a whole-snapshot version is in another restic repository than
+   * `repository`: the resource moved to another storage location since. */
+  private savedElsewhere(repository: Repository, base: ResourceRevision | undefined): base is ResourceRevision {
+    return base?.engine === RESTIC_ENGINE && !isParted(base) && this.restic.of(repository.attachment, base).name !== repository.name;
+  }
+
+  /** What a world's copy changes from a version saved in another repository.
+   * Repositories cut files into chunks differently, so their hashes only
+   * compare within one: the copy is saved incrementally beside that version,
+   * compared there, and its snapshot left for upkeep to forget. (Comparing
+   * sizes instead missed every edit that kept a file's size.) Undefined when
+   * the version is not elsewhere. */
+  private async changesElsewhere(place: ResticPlace, repository: Repository, base: ResourceRevision | undefined,
+    options: { key: string; checkContinue?: () => Promise<void> }): Promise<Changes | undefined> {
+    if (!this.savedElsewhere(repository, base)) return undefined;
+    const there = this.restic.of(repository.attachment, base);
+    const parent = storedRef(base).snapshot!;
+    const saved = await this.restic.backup(place, there, { key: `${options.key}:elsewhere`, quota: false, parent,
+      ...(options.checkContinue ? { checkContinue: options.checkContinue } : {}) });
+    try { return await this.restic.diff(there, parent, saved.snapshot); }
+    finally { await this.restic.discard(there, [saved.snapshot]); }
+  }
+
+  /** What a save changes relative to a revision (none: everything is new). */
+  private async changes(repository: Repository, base: ResourceRevision | undefined, to: { snapshot?: string; parts?: Parts })
+    : Promise<Changes> {
     const restic = this.restic;
     const attachment = repository.attachment;
-    if (isPartsCapture(to)) {
+    if (to.parts) {
       const comparable = !base || (base.engine === RESTIC_ENGINE && restic.of(attachment, base).name === repository.name);
       if (comparable) return partChanges(restic, repository, base ? await this.partsOf(attachment, base) : undefined, to.parts);
       return this.listingChanges(base, await restic.filesOf(repository, { parts: to.parts }));
     }
     const parent = this.parentIn(repository, base);
-    if (parent) return restic.diff(repository, parent, to.snapshot);
-    return this.listingChanges(base, await restic.files(repository, to.snapshot));
+    if (parent) return restic.diff(repository, parent, to.snapshot!);
+    return this.listingChanges(base, await restic.files(repository, to.snapshot!));
   }
 
-  /** A version in another repository (another location, or saved before
-   * restic) is compared by its listing: a file whose size is unchanged counts
-   * as unchanged. */
+  /** A version saved before restic (until it is converted) is compared by its
+   * listing: a file whose size is unchanged counts as unchanged. */
   private async listingChanges(base: ResourceRevision | undefined, after: Array<{ path: string; bytes: number }>)
-    : Promise<Omit<ResourceChangeSummary, 'attachmentId' | 'baseRevisionId'>> {
+    : Promise<Changes> {
     const restic = this.restic;
     const owner = base && await this.store.getResourceAttachment(base.attachmentId);
     const before = new Map((!base || !owner ? [] : base.engine === RESTIC_ENGINE
@@ -2081,41 +2285,54 @@ export class ProjectResourceService {
         refs.push({ attachmentId: attachment.id, revisionId: lease.revisionId });
         continue;
       }
-      // The previous park of this lease is the baseline, else the revision the
-      // world started from: an unchanged resource keeps its existing revision (LT-11).
-      const baselineKey = `resource-checkpoint:${handle.id}:${attachment.id}`;
-      let recorded: { leaseId?: string; revisionId?: string } = {};
-      try { recorded = JSON.parse((await this.store.kvGet(baselineKey)) ?? '{}'); } catch {}
-      const baselineId = recorded.leaseId === lease.id ? recorded.revisionId : lease.revisionId;
-      const found = baselineId ? (await this.store.getResourceRevision(baselineId)) : undefined;
-      const baseline = found?.attachmentId === attachment.id ? found : undefined;
       const label = locationLabel(attachment.target);
-      const progress = onProgress ? { onProgress: (p: Omit<ResourceSaveProgress, 'path'>) => onProgress({ path: label, ...p }) } : {};
-      if (await this.partedWorld(handle, attachment, baseline)) {
-        const saved = await this.saveWorldParts(world, handle, lease, attachment, baseline, { key: `checkpoint:${lease.id}`, quota: false, checkContinue, ...progress });
-        refs.push({ attachmentId: attachment.id, revisionId: await this.recordWorld(world, handle, lease, attachment, saved) });
-        continue;
-      }
-      // Untouched since it was that version: nothing to save (resource-stamp.ts).
-      // Taken before any save, so a write during the save never hides in it.
-      const place = { world, path: resourceAbsolutePath(handle, attachment), file: fileShaped(attachment) };
-      const stamp = await stampCopy(world, place.path, place.file);
-      if (baseline && await this.stampShows(lease.taskId, lease.id, baseline.id, stamp)) {
-        (await this.store.kvSet(baselineKey, JSON.stringify({ leaseId: lease.id, revisionId: baseline.id })));
-        refs.push({ attachmentId: attachment.id, revisionId: baseline.id });
-        continue;
-      }
-      // A park's capture of the task's private copy is work in progress:
-      // counted, never refused (see WorldCheckpointService).
-      const captured = await this.capture(place, attachment, baseline, { key: `checkpoint:${lease.id}`, quota: false, checkContinue, ...progress });
-      const revisionId = !captured && baseline ? baseline.id : (await this.store.saveResourceRevision({ attachmentId: attachment.id,
-        parentRevisionId: lease.revisionId, ...captured!.fields, metadata: { checkpoint: true, ...carriedIntegration(baseline, lease.taskId) },
-        createdByTaskId: lease.taskId })).id;
-      (await this.store.kvSet(baselineKey, JSON.stringify({ leaseId: lease.id, revisionId })));
-      await this.keepStamp(lease.taskId, lease.id, revisionId, stamp);
-      refs.push({ attachmentId: attachment.id, revisionId });
+      const revisionId = await this.saveCopy(world, handle, lease, attachment, { checkContinue,
+        ...(onProgress ? { onProgress: (p) => onProgress({ ...p, path: label }) } : {}) });
+      if (revisionId) refs.push({ attachmentId: attachment.id, revisionId });
+      // Written since Review measured it (a terminal, say): measured again.
+      await this.measureAgain(handle, lease, attachment, world, checkContinue);
     }
     return refs;
+  }
+
+  /** Save a world's writable copy as a version that is never current (work
+   * in progress: counted, never refused; see WorldCheckpointService), and
+   * record it as what the copy now is. An unchanged copy keeps the version it
+   * was, and one its stamp shows untouched is not read at all. Undefined for
+   * a resource that has no version and no files: there is nothing to save. */
+  private async saveCopy(world: World, handle: WorldHandle, lease: ResourceLease, attachment: ResourceAttachment,
+    work: { checkContinue?: () => Promise<void>; onProgress?: (progress: ResourceSaveProgress) => void }): Promise<string | undefined> {
+    // The previous save of this lease is the baseline, else the revision the
+    // world started from: an unchanged resource keeps its existing revision (LT-11).
+    const baseline = await this.worldBase(handle, lease, attachment.id);
+    const label = attachment.target.kind === 'path' ? locationLabel(attachment.target) : attachment.name;
+    const saving = { key: `checkpoint:${lease.id}`, quota: false, ...(work.checkContinue ? { checkContinue: work.checkContinue } : {}),
+      ...(work.onProgress ? { onProgress: (p: Omit<ResourceSaveProgress, 'path'>) => work.onProgress!({ path: label, ...p }) } : {}) };
+    const parted = await this.partedWorld(handle, attachment, baseline);
+    if (!baseline && !parted && await holdsNothing(world, resourceAbsolutePath(handle, attachment))) return undefined;
+    const recorded = (revisionId: string) => this.store.kvSet(`resource-checkpoint:${handle.id}:${attachment.id}`,
+      JSON.stringify({ leaseId: lease.id, revisionId }));
+    // Untouched since it was that version: nothing to save (resource-stamp.ts).
+    // Taken before any save, so a write during the save never hides in it.
+    const stamp = await this.stampOf(world, handle, attachment, parted);
+    if (baseline && await this.stampShows(lease.taskId, lease.id, baseline.id, stamp)) {
+      await recorded(baseline.id);
+      return baseline.id;
+    }
+    let revisionId: string;
+    if (parted) {
+      const saved = await this.saveWorldParts(world, handle, lease, attachment, baseline, saving);
+      revisionId = await this.recordWorld(world, handle, lease, attachment, saved);
+    } else {
+      const captured = await this.capture({ world, path: resourceAbsolutePath(handle, attachment), file: fileShaped(attachment) },
+        attachment, baseline, saving);
+      revisionId = !captured && baseline ? baseline.id : (await this.store.saveResourceRevision({ attachmentId: attachment.id,
+        parentRevisionId: lease.revisionId, ...captured!.fields, metadata: { checkpoint: true, ...carriedIntegration(baseline, lease.taskId) },
+        createdByTaskId: lease.taskId })).id;
+      await recorded(revisionId);
+    }
+    await this.keepStamp(lease.taskId, lease.id, revisionId, stamp);
+    return revisionId;
   }
 
   // ── On-demand resources (wiki features/resource-storage) ──
@@ -2126,6 +2343,15 @@ export class ProjectResourceService {
     if (projectionOf(handle, attachment.id)?.onDemand || onDemand(attachment)) return true;
     const current = attachment.currentRevisionId ? await this.store.getResourceRevision(attachment.currentRevisionId) : undefined;
     return [...revisions, current].some((revision) => isParted(revision));
+  }
+
+  /** A copy's stamp now (resource-stamp.ts). One saved in parts is also
+   * which parts it holds: a part it lacks is one it dropped, or deleted. */
+  private async stampOf(world: World, handle: WorldHandle, attachment: ResourceAttachment, parted: boolean): Promise<string | undefined> {
+    const digest = await stampCopy(world, resourceAbsolutePath(handle, attachment), !parted && fileShaped(attachment));
+    if (!digest || !parted) return digest;
+    const held = await readFetched(world, attachment.id);
+    return crypto.createHash('sha256').update(JSON.stringify([digest, held ? [...held].sort() : null])).digest('hex');
   }
 
   /** Whether a world's copy still is `revisionId`: its stamp now is the one
@@ -2155,12 +2381,18 @@ export class ProjectResourceService {
     return false;
   }
 
+  /** The latest save of a world's copy, if it was ever saved. */
+  private async savedAs(handle: WorldHandle, lease: { id: string }, attachmentId: string): Promise<{ revisionId?: string } | undefined> {
+    let recorded: { leaseId?: string; revisionId?: string } = {};
+    try { recorded = JSON.parse((await this.store.kvGet(`resource-checkpoint:${handle.id}:${attachmentId}`)) ?? '{}'); } catch {}
+    return recorded.leaseId === lease.id ? recorded : undefined;
+  }
+
   /** The version a world's copy of a resource last was: its latest park
    * (or merge) capture, else the version it started from. */
   private async worldBase(handle: WorldHandle, lease: { id: string; revisionId?: string }, attachmentId: string): Promise<ResourceRevision | undefined> {
-    let recorded: { leaseId?: string; revisionId?: string } = {};
-    try { recorded = JSON.parse((await this.store.kvGet(`resource-checkpoint:${handle.id}:${attachmentId}`)) ?? '{}'); } catch {}
-    const id = recorded.leaseId === lease.id ? recorded.revisionId : lease.revisionId;
+    const saved = await this.savedAs(handle, lease, attachmentId);
+    const id = saved ? saved.revisionId : lease.revisionId;
     const found = id ? await this.store.getResourceRevision(id) : undefined;
     return found?.attachmentId === attachmentId ? found : undefined;
   }
@@ -2369,6 +2601,15 @@ export class ProjectResourceService {
       const disk = await topLevel(world, resourceAbsolutePath(world.handle, attachment));
       await writeFetched(world, attachmentId, [...disk.folders, ...(disk.loose.length ? [ROOT_PART] : [])]);
     }
+    // A push into a task comes while it is in Review, which then shows what it changed.
+    const reviewed = changesKey(taskId, attachmentId);
+    if (await this.store.kvHas(reviewed)) {
+      await this.store.kvSet(reviewed, '{}');
+      try {
+        await this.saveCopy(world, world.handle, lease, attachment, {});
+        await this.measureAgain(world.handle, lease, attachment, world);
+      } catch { /* stays listed */ }
+    }
     (await this.store.appendEvent({ taskId, type: 'world.resource-imported', ts: Date.now(),
       payload: { attachmentId, snapshot } }));
   }
@@ -2430,6 +2671,11 @@ export class ProjectResourceService {
     if (started?.attachmentId === attachment.id && summary.added + summary.modified + summary.deleted === 0) {
       await this.discardCapture(repository, capture);
       return { attachment, revision: started, summary };
+    }
+    // No files, of a resource that never had any: not even a first version.
+    if (!started && noChanges(summary)) {
+      await this.discardCapture(repository, capture);
+      throw new Error('there is nothing to publish');
     }
     // Not saved, as unchanged from a version other than the one publishing measures from: save it now.
     if (!capture) return this.promoteReviewed(taskId, attachmentId, await this.inspect(taskId, attachmentId, { save: true }), choice);
@@ -2630,8 +2876,7 @@ export class ProjectResourceService {
       await work.checkContinue?.();
       if (lease.state !== 'active') continue;
       const attachment = await this.store.getResourceAttachment(lease.attachmentId);
-      if (!attachment || !isSnapshotDriver(attachment.driver) || attachment.publish !== 'review' || attachment.access !== 'write'
-        || attachment.isolation !== 'fork' || attachment.target.kind !== 'path' || parent?.forks.has(attachment.id)) continue;
+      if (!attachment || !reviewedResource(attachment) || attachment.target.kind !== 'path' || parent?.forks.has(attachment.id)) continue;
       const currentId = attachment.currentRevisionId;
       const integrated = await this.integratedBase(taskId, handle, lease, attachment.id);
       const base = await this.mergeBase(taskId, currentId, integrated ?? await this.forkPoint(lease.revisionId));
@@ -2877,6 +3122,14 @@ function pathsOverlap(left: string, right: string): boolean {
 function likelySecretPath(value: string): boolean {
   const base = path.posix.basename(value).toLowerCase();
   return /^\.env(?:\.|$)/.test(base) || /(?:secret|credential|token|private[-_.]?key|\.pem$|\.p12$|\.key$)/i.test(base);
+}
+
+/** Whether a resource's place in a world holds no file at all, or is not
+ * there (restic saves no empty snapshot, nor a missing folder). */
+async function holdsNothing(world: World, target: string): Promise<boolean> {
+  const result = await world.exec('bash', ['-c', 'if [ -d "$1" ]; then found=$(cd -- "$1" && find . -mindepth 1 -print -quit) && [ -z "$found" ];'
+    + ' else [ ! -e "$1" ] && [ ! -L "$1" ]; fi', 'empty', target], { cwd: world.handle.root });
+  return result.code === 0;
 }
 
 async function* asAsync(values: Iterable<SnapshotInputFile> | AsyncIterable<SnapshotInputFile>): AsyncGenerator<SnapshotInputFile> {
