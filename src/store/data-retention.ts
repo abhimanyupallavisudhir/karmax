@@ -215,11 +215,14 @@ export interface DataRetentionPreview {
   items: RetentionItem[];
   /** The tasks named by `items` and `holds`. */
   tasks: Record<string, { title: string; num?: number; projectId: string; status?: string; endedAt?: number }>;
-  /** Per resource, largest first. `storedBytes`: all its data; `atMostBytes`:
-   * the most that could be freed, the data saved by the time of the newest
-   * item listed. Versions share data, so less is usually freed. */
+  /** Per resource, largest first. `storedBytes`: all its recorded data;
+   * `estimatedBytes`: the recorded data saved by the time of the newest item
+   * listed. An estimate from the database alone, not a bound: versions share
+   * data, so usually less is freed, but data files saved before the
+   * repository recorded its files are not counted (the LegiBench ledger: 0 B
+   * estimated, 7.6 MB freed). Only restic, with the keys, gives the figure. */
   resources: Array<RetentionCounts & { attachmentId: string; resource: string; organizationId: string; projectId: string; project: string;
-    storedBytes: number; atMostBytes: number; logicalBytes: number }>;
+    storedBytes: number; estimatedBytes: number; logicalBytes: number }>;
 }
 
 /**
@@ -282,7 +285,7 @@ export async function previewDataRetention(query: ReadQuery, revisionRow: (row: 
   for (const item of items) {
     let entry = entries.get(item.attachmentId);
     if (!entry) entries.set(item.attachmentId, entry = { attachmentId: item.attachmentId, resource: item.resource, organizationId: item.organizationId,
-      projectId: item.projectId, project: item.project, versions: 0, captures: 0, storedBytes: 0, atMostBytes: 0, logicalBytes: 0, newest: 0 });
+      projectId: item.projectId, project: item.project, versions: 0, captures: 0, storedBytes: 0, estimatedBytes: 0, logicalBytes: 0, newest: 0 });
     entry[item.kind === 'version' ? 'versions' : 'captures']++;
     entry.logicalBytes += item.bytes;
     entry.newest = Math.max(entry.newest, item.createdAt);
@@ -291,7 +294,7 @@ export async function previewDataRetention(query: ReadQuery, revisionRow: (row: 
     const entry = entries.get(String(row.attachmentId));
     if (!entry) continue;
     entry.storedBytes += Number(row.bytes);
-    if (Number(row.createdAt) <= entry.newest) entry.atMostBytes += Number(row.bytes);
+    if (Number(row.createdAt) <= entry.newest) entry.estimatedBytes += Number(row.bytes);
   }
 
   const named = new Set([...holds.map((hold) => hold.taskId), ...items.flatMap((item) => item.tasks)]);
@@ -312,6 +315,6 @@ export async function previewDataRetention(query: ReadQuery, revisionRow: (row: 
     released: { versions: items.filter((item) => item.kind === 'version').length, captures: items.filter((item) => item.kind === 'capture').length },
     items,
     tasks,
-    resources: [...entries.values()].map(({ newest: _newest, ...entry }) => entry).sort((a, b) => b.atMostBytes - a.atMostBytes),
+    resources: [...entries.values()].map(({ newest: _newest, ...entry }) => entry).sort((a, b) => b.estimatedBytes - a.estimatedBytes),
   };
 }

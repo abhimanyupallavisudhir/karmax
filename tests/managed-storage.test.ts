@@ -356,7 +356,7 @@ describe.each(BACKENDS)('%s', (name) => {
             [f.old.id, 'version', [f.finished.id]], [f.capture.id, 'capture', [f.finished.id]]]);
           expect(listed.items.map((item) => [item.resource, item.project, item.bytes])).toEqual([['data', 'Data', 64], ['data', 'Data', 64]]);
           expect(listed.tasks[f.finished.id]).toMatchObject({ title: 'done', status: 'done' });
-          expect(listed.resources[0]!.atMostBytes).toBeLessThanOrEqual(listed.resources[0]!.storedBytes);
+          expect(listed.resources[0]!.estimatedBytes).toBeLessThanOrEqual(listed.resources[0]!.storedBytes);
           expect(await dump()).toBe(before);
           for (let i = 0; i < 2; i++) expect((await f.service.run(f.now)).releasedHolds).toBe(0);
           expect([await f.leaseState(), await f.exists(f.old), await f.exists(f.capture)]).toEqual(['active', true, true]);

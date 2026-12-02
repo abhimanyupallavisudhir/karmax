@@ -45,7 +45,7 @@ export function retentionListMarkdown(report: DataRetentionPreview, exact?: Exac
   const measured = (value: { storedBytes?: number; freedBytes?: number; error?: string } | undefined, field: 'storedBytes' | 'freedBytes') =>
     value?.[field] !== undefined ? size(value[field]!) : value?.error ? 'unreadable' : '—';
   const logical = report.items.reduce((sum, item) => sum + item.bytes, 0);
-  const atMost = report.resources.reduce((sum, entry) => sum + entry.atMostBytes, 0);
+  const estimate = report.resources.reduce((sum, entry) => sum + entry.estimatedBytes, 0);
   const freed = exact ? report.resources.reduce((sum, entry) => sum + (exact.resources[entry.attachmentId]?.freedBytes ?? 0), 0) : undefined;
   const unmeasured = exact ? report.resources.filter((entry) => exact.resources[entry.attachmentId]?.freedBytes === undefined) : [];
   const { holds, revisions } = approvalList(report);
@@ -60,11 +60,12 @@ export function retentionListMarkdown(report: DataRetentionPreview, exact?: Exac
     '',
     ...(freed !== undefined
       ? [`- **Stored data freed: ${size(freed)} exactly**${unmeasured.length ? ` (${unmeasured.length} resource(s) could not be measured; `
-        + `their upper bound is ${size(unmeasured.reduce((sum, entry) => sum + entry.atMostBytes, 0))})` : ''}: the data only these items `
+        + `their estimate is ${size(unmeasured.reduce((sum, entry) => sum + entry.estimatedBytes, 0))})` : ''}: the data only these items `
         + 'reference, compressed as stored, measured with restic. It leaves R2 after the next prune and the 30-day delayed delete.']
       : []),
-    `- ${freed !== undefined ? 'Upper bound from the database alone' : '**Stored data freed'}: at most ${size(atMost)}, probably less, because versions `
-      + `share data${freed !== undefined ? '' : '.**'} (what each resource had stored by the time of its newest item listed).`,
+    `- ${freed !== undefined ? 'Estimate from the database alone:' : '**Stored data freed: about'} ${size(estimate)}${freed !== undefined ? '' : '**'} `
+      + '(what each resource had stored by the time of its newest item listed). Not a bound: usually less is freed, because versions share data, '
+      + 'but data saved before a repository recorded its files is not counted.',
     `- Their logical sizes (the files each holds) add up to ${size(logical)}.`,
     `- Held by ${report.stale.tasks} finished tasks: ${report.stale.leases} data leases, ${report.stale.baselines} park baselines, `
       + `${report.stale.deliveries} delivery records${nonData > 0 ? ` (and ${nonData} leases of data with no version, such as secrets)` : ''}.`,
@@ -81,13 +82,13 @@ export function retentionListMarkdown(report: DataRetentionPreview, exact?: Exac
     '',
     '## By resource',
     '',
-    `| Project | Resource | Older versions | Task data copies | Logical size |${exact ? ' Freed (exact) |' : ''} Freed, at most |`,
+    `| Project | Resource | Older versions | Task data copies | Logical size |${exact ? ' Freed (exact) |' : ''} Estimate (database) |`,
     `|---|---|---:|---:|---:|${exact ? '---:|' : ''}---:|`,
     ...report.resources.map((entry) => `| ${cell(entry.project)} | ${cell(entry.resource)} (\`${entry.attachmentId}\`) | ${entry.versions} | `
       + `${entry.captures} | ${size(entry.logicalBytes)} |${exact ? ` ${measured(exact.resources[entry.attachmentId], 'freedBytes')} |` : ''} `
-      + `${size(entry.atMostBytes)} of ${size(entry.storedBytes)} stored |`),
+      + `${size(entry.estimatedBytes)} of ${size(entry.storedBytes)} stored |`),
     `| **Total** | | **${report.released.versions}** | **${report.released.captures}** | **${size(logical)}** |`
-      + `${freed !== undefined ? ` **${size(freed)}** |` : ''} **at most ${size(atMost)}** |`,
+      + `${freed !== undefined ? ` **${size(freed)}** |` : ''} **${size(estimate)}** |`,
     '',
     '## Every item',
     '',
