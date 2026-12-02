@@ -89,6 +89,27 @@ test('first-open review shows candidate buttons while the ignored-file scan is s
   assert.match(h.wrap.innerHTML, /Exclude/);
 });
 
+const writable = (name, rest) => ({ resource: { id: 'r1', name, target: { kind: 'path', path: `data/${name}` }, publish: 'review' }, ...rest });
+const change = (added, modified, deleted, changedPaths = []) => ({ summary: { added, modified, deleted, changedPaths } });
+
+test('a changed resource shows how much it changes; an unchanged one is not listed', async () => {
+  const h = setup(async () => [writable('changed', change(1200, 1, 2, Array.from({ length: 100 }, (_, i) => `f${i}`))),
+    writable('unchanged', change(0, 0, 0)), writable('failed', { error: 'Data kept changing' })]);
+  await h.context.wireResourceReview({ ...reviewView, updatedAt: 2 });
+  assert.match(h.wrap.innerHTML, /title="f0\nf1[^"]*f9\nand 1,193 more">1,200 added, 1 changed, 2 removed</);
+  assert.doesNotMatch(h.wrap.innerHTML, /unchanged/);
+  assert.match(h.wrap.innerHTML, /title="Data kept changing">Not compared</, 'one that could not be saved says so');
+});
+
+test('copies not compared yet wait for the comparison, and are offered if it never came', async () => {
+  const h = setup(async () => [writable('data', { pendingInspection: true })]);
+  await h.context.wireResourceReview({ ...reviewView, status: 'active', updatedAt: 3 });
+  assert.equal(h.wrap.innerHTML, '');
+  await h.context.wireResourceReview({ ...reviewView, updatedAt: 4 });
+  assert.match(h.wrap.innerHTML, /Not compared/);
+  assert.match(h.wrap.innerHTML, /Exclude/);
+});
+
 test('the second first-open paint subscribes to the same pending read and receives its buttons', async () => {
   let finishResources, calls = 0;
   const h = setup(() => { calls++; return new Promise((r) => { finishResources = r; }); });

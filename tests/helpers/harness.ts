@@ -86,6 +86,7 @@ export async function bootHarness(
   /** Activity-dep overrides a test needs the worker to run with (e.g. a stub
    *  GitHub endpoint for the pull-request integration). */
   overrides: {
+    store?: Store;
     checkpoints?: boolean;
     configHomes?: ConfigHomeManager;
     githubPr?: import('../../src/integrations/github-pr.js').GithubPrApiOptions;
@@ -107,7 +108,8 @@ export async function bootHarness(
   const c = await makeClient(conn);
   const client = c.client;
 
-  const store = (await Store.create(':memory:'));
+  // A suite that also runs on PostgreSQL passes its own (store-backends.ts).
+  const store = overrides.store ?? (await Store.create(':memory:'));
   // Direct API tests use this stable human principal. Production establishes
   // the same membership during first-account setup or invitation acceptance.
   (await store.claimPersonalOrganization('a'));

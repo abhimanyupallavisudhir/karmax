@@ -2,6 +2,7 @@ import { coordinatorSetting } from '../domain/coordinator.js';
 import type { TaskRecord } from '../domain/types.js';
 import type { Store } from '../store/db.js';
 import type { TokenAuthority } from './tokens.js';
+import { worldRepos, type WorldHandle } from '../world/types.js';
 
 /**
  * A permanent co-ordinator follows its person's Active GitHub account.
@@ -21,7 +22,10 @@ import type { TokenAuthority } from './tokens.js';
  * was derived from it, stay valid), and `_githubAccountId`. Tasks it already
  * made keep their own account. A co-ordinator with repositories keeps its
  * account, as any task does: its world's git identity was set when the world
- * was made.
+ * was made. What it holds is read from the world's own checkouts
+ * (`worldRepos`), never from a second record of them: the CEO's world, made
+ * before #1160, still listed the project wiki it never checked out in
+ * `meta.repositoryIds`, and that alone kept it on @tshangdas.
  *
  * Returns the task as it now is. One that stays on another account than the
  * person's Active one says why, once per reason (`github.account.kept`): the
@@ -32,7 +36,7 @@ export async function followActiveGithubAccount(deps: {
   store: Store;
   tokens: TokenAuthority;
   activeAccount: (userId: string) => Promise<string | undefined>;
-}, task: TaskRecord, world: { repositoryIds?: unknown } | undefined): Promise<TaskRecord> {
+}, task: TaskRecord, world: WorldHandle): Promise<TaskRecord> {
   if (!coordinatorSetting(task.params)) return task;
   const authorization = task.params?._authorization as { delegationId?: string } | undefined;
   if (!authorization?.delegationId) return task;
@@ -47,7 +51,7 @@ export async function followActiveGithubAccount(deps: {
     await kept('pull-request');
     return task;
   }
-  if (await holdsRepositories(deps.store, task, world)) {
+  if (worldRepos(world).length) {
     await kept('repositories');
     return task;
   }
@@ -85,12 +89,4 @@ export async function recordGithubAccountKept(store: Store, task: Pick<TaskRecor
   const last = (await store.eventsOfTypes(task.id, ['github.account.kept'])).at(-1)?.payload as GithubAccountKept | undefined;
   if (last && last.reason === kept.reason && last.account === kept.account && last.active === kept.active && last.detail === kept.detail) return;
   await store.appendEventIfTaskExists({ taskId: task.id, type: 'github.account.kept', ts: Date.now(), payload: { ...kept } });
-}
-
-/** Whether the co-ordinator's world has a checkout it could commit to: what the
- * world was made with when known, else what its project would give it. */
-async function holdsRepositories(store: Store, task: TaskRecord, world: { repositoryIds?: unknown } | undefined): Promise<boolean> {
-  if (world && Array.isArray(world.repositoryIds)) return world.repositoryIds.length > 0;
-  if ((await store.listProjectRepositories(task.projectId)).length) return true;
-  return Boolean((await store.projectWiki(task.projectId))?.repository);
 }

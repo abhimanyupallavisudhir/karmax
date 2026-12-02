@@ -97,6 +97,20 @@ describe('a world with no repository', () => {
     expect(review.summary).toBe('2 file(s) in the task workspace.');
   });
 
+  it('never counts project data or secrets tavya placed there: the data a task changed is in Review\'s Resources', async () => {
+    const { core, world } = await memoryFixture('repo-less-data');
+    world.handle.meta = { ...world.handle.meta, ephemeralPaths: ['config/creds.json'],
+      resourceProjections: { video: { target: 'launch-video' }, weights: { target: 'model.bin' } } };
+    for (const file of ['launch-video/tavya-launch.mp4', 'launch-video/cuts/1.mp4', 'model.bin', 'config/creds.json']) await world.writeFile(file, 'x');
+    expect(await core.buildReview(world.handle, 'main'))
+      .toEqual({ summary: 'No file changes detected.', changedFiles: [], changedFileCount: 0 });
+    await world.writeFile('launch-video-notes.md', 'mine');
+    await world.writeFile('config/mine.json', '{}');
+    const review = await core.buildReview(world.handle, 'main');
+    expect(review.changedFiles.sort()).toEqual(['config/mine.json (new)', 'launch-video-notes.md (new)']);
+    expect(review.changedFileCount).toBe(2);
+  });
+
   it('filters a provider that still lists .karmax-injection (one source for every view)', async () => {
     const { core, world } = await memoryFixture('repo-less-provider');
     vi.spyOn(world, 'listFiles').mockResolvedValue(['notes.md', '.karmax-injection/ballast', '.karmax-injection/agent/browser-profile/Local State']);
