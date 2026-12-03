@@ -87,7 +87,10 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     if (c.taskId !== taskId || c.organizationId !== organizationId) continue;
     const kind = connectionKind(c);
     const open = OPEN_CONNECTION.includes(c.status);
-    const title = kind === 'account' ? `${c.reconnects ? 'Sign in again to' : 'Connect'} your ${c.label || c.toolkit} account`
+    // A request for a person's own account says whose: "Let Jane's task #42 use Abhimanyu's Gmail account?"
+    const offered = kind === 'connection' && c.offers?.length ? (await offeredOwners(store, c))[0] : undefined;
+    const title = offered ? await personalRequestTitle(store, taskId, 'use', offered, c.label || c.toolkit, 'account')
+      : kind === 'account' ? `${c.reconnects ? 'Sign in again to' : 'Connect'} your ${c.label || c.toolkit} account`
       : kind === 'project-account' ? `Connect the project's ${c.label || c.toolkit} account` : `Connect ${c.label || c.toolkit}`;
     await push({ kind, id: c.id, title, ...(c.why ? { why: c.why } : {}),
       state: open ? (c.dismissed ? 'closed' : 'open') : c.status === 'active' || c.status === 'denied' ? 'done' : 'closed',
@@ -155,5 +158,15 @@ export async function personalRequestTitle(store: Pick<Store, 'taskPersonUserId'
   const person = await store.taskPersonUserId(taskId);
   const task = await store.getTask(taskId);
   return personalAskText({ requester: person ? (await store.userDisplayName(person)) ?? undefined : undefined, taskNum: task?.num ?? undefined,
-    owner: (await store.userDisplayName(owner)) ?? 'a member', label, what: type === 'login' ? 'login' : undefined, mode, ownTask: person === owner });
+    owner: (await store.userDisplayName(owner)) ?? 'a member', label, what: type === 'login' || type === 'account' ? type : undefined, mode, ownTask: person === owner });
+}
+
+/** The owners of the people's accounts a connection request asks for. */
+export async function offeredOwners(store: Pick<Store, 'kvGet'>, c: Pick<ServiceConnection, 'offers'>): Promise<string[]> {
+  const owners = new Set<string>();
+  for (const id of c.offers ?? []) {
+    try { const owner = (JSON.parse((await store.kvGet(CONNECTION_PREFIX + id)) ?? '{}') as ServiceConnection).ownerId; if (owner) owners.add(owner); }
+    catch { /* gone */ }
+  }
+  return [...owners];
 }

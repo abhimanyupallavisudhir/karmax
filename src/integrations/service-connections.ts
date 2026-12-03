@@ -6,7 +6,8 @@ import type { Store } from '../store/db.js';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import { INSTALLATION_SCOPE, organizationScope } from '../autonomy/vault-keys.js';
 import { newId } from '../util/id.js';
-import { CONNECTION_PREFIX as PREFIX, OPEN_CONNECTION as OPEN, CONNECTION_CARD as CARD, signInError } from './connection-requests.js';
+import { CONNECTION_PREFIX as PREFIX, OPEN_CONNECTION as OPEN, CONNECTION_CARD as CARD, signInError, accountSharing } from './connection-requests.js';
+export { accountSharing, LEGACY_ACCOUNT_SHARING } from './connection-requests.js';
 import { delegatingAncestors } from '../platform/delegation.js';
 import type { Via } from '../platform/sub-task-asks.js';
 import { abandonOAuth, beginOAuth, finishOAuth, connectionHeaders, leasedOAuthRefresh, type OAuthVault, type OAuthTarget } from '../mcp/connections/oauth.js';
@@ -21,6 +22,9 @@ import { registryServer } from '../mcp/connections/registry.js';
 import { validateTransport } from '../mcp/connections/store.js';
 import { publicResourceFetch } from '../mcp/connections/http.js';
 import { OAuthApps } from '../mcp/connections/oauth-apps.js';
+import { DEFAULT_SHARING, inResolutionOrder, normalizeSharing, sharingAllows, sharingAlwaysFor, sharingShows,
+  type PersonalSharing, type ResolutionTier } from '../domain/personal-items.js';
+import { personalAvatar } from '../platform/personal-owner.js';
 
 const MCP_CREDENTIALS = 'service-connection-mcp:';
 /** The most of an app's resource an agent opens at once (decoded bytes). */
@@ -91,9 +95,20 @@ export interface ServiceConnection {
   connectedAt?: number;
   /** The task's earlier cards for this app it replaced (one card per task and app). */
   supersedes?: string[];
-  /** Whom a task's request asks, when its parent named them (sub-task-asks.ts);
+  /** Whom a task's request asks, when its parent named them (sub-task-asks.ts),
+   * or the owners of the people's accounts it offers (`offers`);
    * absent ⇒ its creator and the organization's owners. */
   audience?: string[];
+  /** A person's own account: who reaches it and who decides for it (wiki
+   * features/personal-items § App connections). Absent on an account
+   * connected before it existed: `LEGACY_ACCOUNT_SHARING`. */
+  sharing?: PersonalSharing;
+  /** A task's card: the people's accounts it asks to use (Allow), each decided
+   * by its owner or the Avatār they chose — never by organization authority. */
+  offers?: string[];
+  /** A task's grant of a person's account: who allowed it (`user:<owner>`, or
+   * `avatar:<id>`, which it holds only while that Avatār still decides for them). */
+  grantedBy?: string;
   /** A sub-task's request: the parent it came through, and its agent's note. */
   via?: Via;
 }
@@ -202,6 +217,10 @@ export const SIGN_IN_META = 'io.tavya/sign-in';
 
 const hostOf = (url: string) => { try { return new URL(url).host; } catch { return url; } };
 
+/** Where an account stands for a task's need (wiki features/personal-items §
+ * Resolution), and whether the task may use it now or must ask its owner. */
+interface Reach { c: ServiceConnection; tier: ResolutionTier; usable: boolean }
+
 export class ServiceConnections {
   private client?: ConnectionBackend;
   /** Where an MCP server's questions go (set by the gateway): without it, servers are not told tavya can ask. */
@@ -306,11 +325,12 @@ export class ServiceConnections {
         (await this.store.appendEvent({ taskId: c.taskId!, type, ts: c.updatedAt, payload: { requestId: c.id, ...payload } }));
       const ask = () => announce('connection.requested', { connectionId: c.id, toolkit: c.toolkit, ...(c.why ? { why: c.why } : {}),
         ...(c.via ? { via: c.via } : {}), ...(c.reconnects ? { reconnects: c.reconnects } : {}), ...(c.audience ? { audience: c.audience } : {}),
-        ...(c.ownerProjectId ? { ownerProjectId: c.ownerProjectId } : {}) });
+        ...(c.ownerProjectId ? { ownerProjectId: c.ownerProjectId } : {}), ...(c.offers?.length ? { offers: c.offers } : {}) });
       // A paid tool (Composio Instant) is usable at once: nobody is asked.
-      if (!before) { if (!c.instant) (await ask()); }
-      // Asked again after a sign-in that did not finish: the same request asks again.
-      else if (c.status === 'requested' && (!OPEN.includes(before.status) || (before.dismissed && !c.dismissed))) (await ask());
+      if (!before) { if (c.status === 'requested') (await ask()); }
+      // Asked again after a sign-in that did not finish, or of other people's accounts: the same request asks again.
+      else if (c.status === 'requested' && (!OPEN.includes(before.status) || (before.dismissed && !c.dismissed)
+        || (!!c.offers?.length && JSON.stringify(c.offers) !== JSON.stringify(before.offers)))) (await ask());
       else if (before.status !== c.status) (await announce('connection.updated', { connectionId: c.id, status: c.status }));
       if (c.dismissed && !before?.dismissed) (await announce('connection.dismissed', {}));
       return c;
@@ -335,10 +355,12 @@ export class ServiceConnections {
   }
   /** The agent asks for an app its task already has a card for: that card, with
    * the newest reason; one whose sign-in did not finish asks again. Never a second card. */
-  private async askAgain(c: ServiceConnection, why: string, via?: Via, scopes?: string[]) {
+  private async askAgain(c: ServiceConnection, why: string, via?: Via, scopes?: string[], offers?: ServiceConnection[]) {
     c.why = why.slice(0, 2000);
     if (scopes?.length) c.scopes = scopeList([...(c.scopes ?? []), ...scopes].join(' '));
     if (via) c.via = via;
+    // Whose accounts it asks for now (an account connected, shared or hidden since).
+    if (offers && c.status === 'requested' && !c.reconnects && !c.ownerId) Object.assign(c, this.offering(offers, c));
     // An Ignore silenced the ask it was given; a new ask is heard again (as a question's Not now is).
     delete c.dismissed;
     if (c.status === 'expired') { c.status = 'requested'; c.notifiedAt = undefined; }
@@ -369,6 +391,81 @@ export class ServiceConnections {
     if (c.ownerProjectId) return c.ownerProjectId === projectId;
     return (!!c.taskId && taskIds.includes(c.taskId)) || c.projectIds.includes(projectId);
   }
+  /**
+   * Where an account stands for a task acting for `person` (wiki
+   * features/personal-items § Resolution), judged live: 0 the task's own (or
+   * its parents'), 1 its person's own, 2 the project's (or shared with it), 4
+   * another member's that they show the organization. A person's account
+   * reaches nobody once its owner left the organization. `usable`: the task
+   * may use it now; otherwise its owner (or their Avatār) is asked.
+   */
+  private async reach(c: ServiceConnection, at: { chain: string[]; projectId: string; person?: string }): Promise<Reach | undefined> {
+    if (!this.isAccount(c) || c.instant) return undefined;
+    if (c.ownerProjectId) return c.ownerProjectId === at.projectId ? { c, tier: 2, usable: true } : undefined;
+    if (!c.ownerId || !(await this.store.organizationMembership(c.organizationId, c.ownerId))) return undefined;
+    const own = !!at.person && c.ownerId === at.person;
+    if (this.canUse(c, at.chain, at.projectId)) return { c, tier: c.taskId && at.chain.includes(c.taskId) ? 0 : own ? 1 : 2, usable: true };
+    const sharing = accountSharing(c);
+    if (!sharingShows(sharing, c.ownerId, at.person)) return undefined;
+    return { c, tier: own ? 1 : 4, usable: sharingAllows(sharing, c.ownerId, at.person, 'use') };
+  }
+  /** Whom a task acts for: the person whose own accounts are its own (Store.taskPersonUserId). */
+  private async personOf(taskId: string) { return (await this.store.taskPersonUserId(taskId).catch(() => undefined)) ?? undefined; }
+  /**
+   * The accounts of an app a task reaches, in the order tavya picks them: the
+   * task's own, its person's, the project's, then — only when none of those, or
+   * when the agent names it (`named`) — other members' visible ones. `use`: the
+   * first, when the task may use it now; else `offers`: the people's accounts
+   * its card asks their owners to allow (several only among other members').
+   */
+  private async resolveNeed(org: string, taskId: string, app: Pick<ServiceConnection, 'toolkit' | 'mcp'>, named?: string):
+    Promise<{ use?: ServiceConnection; offers: ServiceConnection[] }> {
+    const chain = await this.taskChain(taskId);
+    const projectId = (await this.store.getTask(taskId))?.projectId ?? '';
+    const person = await this.personOf(taskId);
+    const reached: Reach[] = [];
+    for (const c of (await this.all())) if (c.organizationId === org && this.sameApp(app as ServiceConnection, c)) {
+      const at = await this.reach(c, { chain, projectId, person });
+      if (at) reached.push(at);
+    }
+    if (named) {
+      const hit = reached.find((at) => at.c.id === named);
+      if (!hit) throw new ConnectionError(`No account ${named} of this app is one this task may use or ask for: list_connections shows those it may`, 404);
+      return hit.usable ? { use: hit.c, offers: [] } : { offers: [hit.c] };
+    }
+    // Within a tier: one usable now, then the newest.
+    reached.sort((a, b) => Number(b.usable) - Number(a.usable) || b.c.createdAt - a.c.createdAt);
+    const ordered = inResolutionOrder(reached.map((at) => ({ item: at, tier: at.tier })));
+    const first = ordered[0];
+    if (!first) return { offers: [] };
+    if (first.usable) return { use: first.c, offers: [] };
+    return { offers: first.tier === 4 ? ordered.filter((at) => !at.usable).map((at) => at.c) : [first.c] };
+  }
+  /** A card asking for people's accounts: those, and their owners as its audience. */
+  private offering(offers: ServiceConnection[], card?: Pick<ServiceConnection, 'audience' | 'offers'>): Pick<ServiceConnection, 'offers' | 'audience'> {
+    // Those its parent passed it on to (sub-task-asks.ts) stay asked.
+    const prior = card?.offers?.length ? undefined : card?.audience;
+    const owners = offers.map((o) => `user:${o.ownerId}`);
+    const audience = owners.length ? [...new Set([...owners, ...(prior ?? [])])] : prior;
+    return { offers: offers.length ? offers.map((o) => o.id) : undefined, audience };
+  }
+  /**
+   * The accounts a task reaches without having been given them: its person's
+   * own and other members' visible ones (list_connections shows them, with
+   * `usable` saying whether the task may use one now or asks for it).
+   */
+  async discoverable(org: string, taskId: string, projectId: string): Promise<Array<{ id: string; label: string; toolkit: string;
+    mcp?: { type: string; url: string }; status: ServiceConnection['status']; ownerId: string; usable: boolean }>> {
+    const chain = await this.taskChain(taskId);
+    const person = await this.personOf(taskId);
+    const out = [];
+    for (const c of (await this.all())) if (c.organizationId === org && c.ownerId && !c.ownerProjectId && !this.canUse(c, chain, projectId)) {
+      const at = await this.reach(c, { chain, projectId, person });
+      if (at) out.push({ id: c.id, label: c.label, toolkit: c.toolkit, ...(c.mcp ? { mcp: { type: c.mcp.type, url: c.mcp.url } } : {}),
+        status: c.status, ownerId: c.ownerId, usable: at.usable });
+    }
+    return out;
+  }
   /** A task and the tasks whose connections it uses, nearest first. */
   private async taskChain(taskId: string): Promise<string[]> {
     return [taskId, ...(await delegatingAncestors(this.store, taskId)).map((task) => task.id)];
@@ -381,7 +478,8 @@ export class ServiceConnections {
   async pending(taskId: string) { return (await this.all()).filter(c => c.taskId === taskId && OPEN.includes(c.status)); }
   async catalog(search = '') { return this.remote(async () => (await this.backend()).catalog(search.slice(0, 200))); }
   /** `via`: a sub-task's parent at work, which a new request comes through (sub-task-asks.ts). */
-  async request(org: string, toolkit: string, taskId: string, role: string, why: string, via?: Via) {
+  /** `named`: an account the agent asks for by its id (another member's visible one, say). */
+  async request(org: string, toolkit: string, taskId: string, role: string, why: string, via?: Via, named?: string) {
     this.slug(toolkit);
     // A paid tool Composio's wallet can pay for, when nobody in the
     // organization connected an account of their own: usable at once, each
@@ -393,20 +491,23 @@ export class ServiceConnections {
     // One card per task and app.
     (await this.store.lock(`service-connections:${org}:${taskId}`));
     const has = await this.taskHas(org, taskId, { toolkit });
-    if (has.active) return has.active;
-    if (has.card) return this.askAgain(has.card, why, via);
-    if (has.denied) return has.denied;
+    if (has.active && !named) return has.active;
     // A sub-task uses the account its parent connected.
     const ancestors = (await this.taskChain(taskId)).slice(1);
     const inherited = (await this.all()).find(c => c.organizationId === org && c.toolkit === toolkit && c.status === 'active'
       && !!c.taskId && ancestors.includes(c.taskId));
-    if (inherited) return inherited;
-    if (instant) return (await this.save({ id: newId('conn'), organizationId: org, toolkit, label: toolkit, instant: true,
+    if (inherited && !named) return inherited;
+    // Then the accounts it reaches, in the order tavya picks (wiki features/personal-items § Resolution).
+    const need = await this.resolveNeed(org, taskId, { toolkit }, named);
+    if (need.use) return need.use;
+    if (has.card) return this.askAgain(has.card, why, via, undefined, need.offers);
+    if (has.denied) return has.denied;
+    if (instant && !need.offers.length) return (await this.save({ id: newId('conn'), organizationId: org, toolkit, label: toolkit, instant: true,
       taskId, role, why: why.slice(0, 2000), projectIds: [], status: 'active', createdAt: Date.now(), updatedAt: Date.now(),
       ...(via ? { via } : {}) }));
-    return (await this.save({ id: newId('conn'), organizationId: org, toolkit, label: toolkit,
+    return (await this.save({ id: newId('conn'), organizationId: org, toolkit, label: need.offers[0]?.label ?? toolkit,
       taskId, role, why: why.slice(0, 2000), projectIds: [], status: 'requested', createdAt: Date.now(), updatedAt: Date.now(),
-      ...(via ? { via } : {}) }));
+      ...(via ? { via } : {}), ...(need.offers.length ? this.offering(need.offers) : {}) }));
       });
   }
   /** Resolves an agent's MCP request: an MCP Registry name or a public HTTPS URL. */
@@ -426,26 +527,40 @@ export class ServiceConnections {
     return { transport: remote.transport as RemoteMcpTransport, label: entry.title && entry.title !== entry.name ? entry.title : entry.name,
       registry: { name: entry.name, version: entry.version } };
   }
-  async requestMcp(org: string, server: Awaited<ReturnType<ServiceConnections['resolveMcp']>>, taskId: string, role: string, why: string, via?: Via) {
+  async requestMcp(org: string, server: Awaited<ReturnType<ServiceConnections['resolveMcp']>>, taskId: string, role: string, why: string, via?: Via,
+    named?: string) {
     const ancestors = (await this.taskChain(taskId)).slice(1);
-    // One card per task and server; a sub-task uses the account its parent connected.
+    const app = { toolkit: '', mcp: server.transport as McpServer };
+    // One card per task and server; a sub-task uses the account its parent
+    // connected; then the accounts it reaches (wiki features/personal-items § Resolution).
+    let offers: ServiceConnection[] = [];
     const open = async () => {
       (await this.store.lock(`service-connections:${org}:${taskId}`));
-      const has = await this.taskHas(org, taskId, { toolkit: '', mcp: server.transport as McpServer });
-      if (has.active) return has.active;
-      if (has.card) return this.askAgain(has.card, why, via);
-      return has.denied ?? (await this.all()).find(c => c.organizationId === org && c.mcp?.url === server.transport.url && c.status === 'active' && !!c.taskId && ancestors.includes(c.taskId));
+      const has = await this.taskHas(org, taskId, app);
+      if (has.active && !named) return has.active;
+      const inherited = (await this.all()).find(c => c.organizationId === org && c.mcp?.url === server.transport.url && c.status === 'active' && !!c.taskId && ancestors.includes(c.taskId));
+      if (inherited && !named) return inherited;
+      const need = await this.resolveNeed(org, taskId, app, named);
+      if (need.use) return need.use;
+      offers = need.offers;
+      if (has.card) return this.askAgain(has.card, why, via, undefined, offers);
+      return has.denied;
     };
     const prior = (await this.store.transaction(open));
     if (prior) return prior;
+    // An account offered already knows how its server signs in.
+    const offered = offers.find((o) => o.mcp?.url === server.transport.url)?.mcp?.auth;
     let auth: McpServer['auth'];
-    try { auth = await remoteMcpAuth(server.transport); } catch { throw new ConnectionError('Could not reach that MCP server. Check its URL.', 502); }
-    if (auth === 'oauth' && await authorizesWithGitHub(server.transport)) auth = 'github';
+    if (offered) auth = offered;
+    else {
+      try { auth = await remoteMcpAuth(server.transport); } catch { throw new ConnectionError('Could not reach that MCP server. Check its URL.', 502); }
+      if (auth === 'oauth' && await authorizesWithGitHub(server.transport)) auth = 'github';
+    }
     return this.store.transaction(async () => (await open()) ?? (await this.save({ id: newId('conn'), organizationId: org,
       toolkit: `mcp:${server.registry?.name ?? new URL(server.transport.url).hostname}`.slice(0, 120), label: server.label.slice(0, 120),
       mcp: { ...server.transport, auth, ...(server.registry ? { registry: server.registry } : {}) },
       taskId, role, why: why.slice(0, 2000), projectIds: [], status: 'requested', createdAt: Date.now(), updatedAt: Date.now(),
-      ...(via ? { via } : {}) })));
+      ...(via ? { via } : {}), ...(offers.length ? this.offering(offers) : {}) })));
   }
   /**
    * A task asks for an account it can use to be signed in again: it lacks a
@@ -595,18 +710,9 @@ export class ServiceConnections {
       if (c && project) Object.assign(c, { ownerProjectId: project, projectIds: [project], ownerId: undefined });
       if (input.useConnectionId && ownerId) {
         if (!c?.taskId) throw new ConnectionError('Only a task request can use an existing account');
-        if (c.reconnects) throw new ConnectionError('Only a new sign-in can change what the account allows: sign in again');
         const account = (await this.get(org, input.useConnectionId));
         if (account.ownerId !== ownerId) throw new ConnectionError('This connection belongs to another person', 403);
-        if (!this.sameApp(c, account) || !this.isAccount(account)) throw new ConnectionError('That account is not connected for this app');
-        // An unfinished sign-in for this request is no longer needed.
-        if (c.accountId) await this.signOut({ ...c, ownerId }, c.accountId);
-        if (c.mcp) (await this.broker.deleteHandle(MCP_CREDENTIALS + c.id));
-        Object.assign(c, { ownerId, label: account.label, grantedConnectionId: account.id, status: 'active',
-          accountId: undefined, sessionId: undefined, notifiedAt: undefined });
-        (await this.broker.deleteHandle(PREFIX + c.id)); (await this.save(c));
-        (await this.audit(c, ownerId, 'granted'));
-        return { connection: this.view(c) };
+        return { connection: this.view(await this.grantTo(c, account, `user:${ownerId}`)) };
       }
       if (c?.mcp) return this.connectMcp(c, ownerId, input.redirect);
       const toolkit = c?.toolkit ?? input.toolkit ?? '';
@@ -622,7 +728,7 @@ export class ServiceConnections {
       c ??= { id: newId('conn'), organizationId: org, toolkit, label: (input.label || toolkit).slice(0, 120),
         projectIds: project ? [project] : [], ...(project ? { ownerProjectId: project } : {}),
         status: 'requested', createdAt: Date.now(), updatedAt: Date.now() };
-      if (!project) c.ownerId = ownerId;
+      if (!project) this.ownedBy(c, ownerId!);
       c.grantedConnectionId = undefined;
       // Retire the previous provider account before replacing its only local
       // reference, so failed/abandoned sign-ins cannot leave orphaned accounts.
@@ -643,6 +749,85 @@ export class ServiceConnections {
       return { connection: this.view(c), url: auth.url };
     });
   }
+  /** The person signing in owns it. One becoming a person's account now (a
+   * new one, or a task's request) is shared as new accounts are; a sign-in
+   * again keeps its account's sharing. */
+  private ownedBy(c: ServiceConnection, ownerId: string) {
+    if (!c.ownerId && !c.reconnects && !c.sharing) c.sharing = { ...DEFAULT_SHARING };
+    c.ownerId = ownerId;
+    // A card answered by a sign-in no longer asks for others' accounts.
+    delete c.offers;
+  }
+  /**
+   * A task's open request answered with a person's existing account: it
+   * becomes the task's grant of that account. `by` decided it (the gateway
+   * checked they may: the owner, or the Avatār they chose). Call it holding
+   * the request's lock.
+   */
+  private async grantTo(c: ServiceConnection, account: ServiceConnection, by: string): Promise<ServiceConnection> {
+    if (!c.taskId || !OPEN.includes(c.status) || c.ownerProjectId) throw new ConnectionError('Only an open request for an app can be answered with an account', 409);
+    if (c.reconnects) throw new ConnectionError('Only a new sign-in can change what the account allows: sign in again');
+    if (c.ownerId && c.ownerId !== account.ownerId) throw await this.ownerOnly(c, 'answer');
+    if (!account.ownerId || !this.sameApp(c, account) || !this.isAccount(account)) throw new ConnectionError('That account is not connected for this app');
+    // An unfinished sign-in for this request is no longer needed.
+    if (c.accountId) await this.signOut({ ...c, ownerId: c.ownerId ?? account.ownerId }, c.accountId);
+    if (c.mcp) (await this.broker.deleteHandle(MCP_CREDENTIALS + c.id));
+    Object.assign(c, { ownerId: account.ownerId, label: account.label, grantedConnectionId: account.id, grantedBy: by, status: 'active',
+      accountId: undefined, sessionId: undefined, notifiedAt: undefined, offers: undefined });
+    (await this.broker.deleteHandle(PREFIX + c.id)); (await this.save(c));
+    (await this.audit(c, by, 'granted'));
+    return c;
+  }
+  /**
+   * Allow a task's request with a person's account (wiki features/personal-items):
+   * `by` is its owner (`user:<id>`) or the Avatār they chose (`avatar:<id>`),
+   * which the gateway checked. `always`: the asking task's person's tasks use
+   * it without asking from now on (their own: `ownTasks: allow`).
+   */
+  async allow(org: string, cardId: string, accountId: string, opts: { by: string; always?: boolean }) {
+    const granted = await this.locked(cardId, async () => this.grantTo((await this.get(org, cardId)), (await this.get(org, accountId)), opts.by));
+    const person = opts.always ? await this.personOf(granted.taskId!) : undefined;
+    if (person) await this.locked(accountId, async () => {
+      const account = (await this.get(org, accountId));
+      account.sharing = sharingAlwaysFor(accountSharing(account), account.ownerId!, person, 'use');
+      (await this.save(account)); (await this.audit(account, opts.by, 'sharing-changed'));
+    });
+    return this.view(granted);
+  }
+  /** The owner (or their Avatār) says no to their account for a task's
+   * request: it is no longer offered; a request left offering none is declined. */
+  async declineOffer(org: string, cardId: string, accountId: string, by: string) {
+    const left = await this.locked(cardId, async () => {
+      const c = (await this.get(org, cardId));
+      if (!c.offers?.includes(accountId) || !OPEN.includes(c.status)) throw new ConnectionError('That account is not asked for by this request', 409);
+      const rest = (await Promise.all(c.offers.filter((id) => id !== accountId).map((id) => this.get(org, id).catch(() => undefined))))
+        .filter((o): o is ServiceConnection => !!o);
+      Object.assign(c, this.offering(rest, c));
+      (await this.save(c)); (await this.audit(c, by, 'offer-declined'));
+      return rest.length;
+    });
+    return left ? this.view((await this.get(org, cardId))) : this.disconnect(org, cardId, by);
+  }
+  /** A person's own account: who reaches it and who decides for it. The
+   * gateway checks the person themself widens it. */
+  async setSharing(org: string, id: string, ownerId: string, sharing: PersonalSharing) {
+    return this.locked(id, async () => {
+      const c = (await this.get(org, id));
+      if (!c.ownerId || c.grantedConnectionId || c.instant || c.reconnects) throw new ConnectionError('Only a person’s own account has sharing');
+      if (c.ownerId !== ownerId) throw await this.ownerOnly(c, 'share');
+      c.sharing = normalizeSharing(sharing);
+      (await this.audit(c, `user:${ownerId}`, 'sharing-changed'));
+      return this.view((await this.save(c)));
+    });
+  }
+  /** A person's own accounts in every organization (Profile → Personal): not
+   * requests, grants or sign-ins again. */
+  async personalAccounts(ownerId: string) {
+    return (await this.all()).filter((c) => c.ownerId === ownerId && !c.grantedConnectionId && !c.instant && !c.reconnects
+      && ['active', 'expired'].includes(c.status))
+      .sort((a, b) => a.organizationId.localeCompare(b.organizationId) || a.label.localeCompare(b.label))
+      .map((c) => ({ ...this.view(c), sharing: accountSharing(c) }));
+  }
   /**
    * A person's own account is owner-based: only they sign in to it, share or
    * disconnect it, whatever another's rank (task #1093). The refusal names them.
@@ -653,7 +838,8 @@ export class ServiceConnections {
   }
   /** Signs the owner in to a native MCP server. Each sign-in stores fresh credentials. */
   private async connectMcp(c: ServiceConnection, ownerId: string | undefined, redirect?: string) {
-    Object.assign(c, { ...(c.ownerProjectId ? { signedInBy: ownerId } : { ownerId }), grantedConnectionId: undefined, revision: crypto.randomUUID(), notifiedAt: undefined });
+    if (c.ownerProjectId) c.signedInBy = ownerId; else this.ownedBy(c, ownerId!);
+    Object.assign(c, { grantedConnectionId: undefined, revision: crypto.randomUUID(), notifiedAt: undefined });
     (await this.broker.deleteHandle(MCP_CREDENTIALS + c.id));
     if (c.mcp!.auth === 'none') { c.status = 'active'; (await this.save(c)); (await this.audit(c, ownerId ?? this.actor(c), 'connected')); return { connection: this.view(await this.signedIn(c)) }; }
     // Requests recorded before GitHub sign-in existed say `oauth`, which GitHub cannot serve.
@@ -798,7 +984,20 @@ export class ServiceConnections {
     if (c.ownerProjectId) {
       if ((await this.store.getProject(c.ownerProjectId))?.organizationId !== org) throw new ConnectionError('The project that owned this account no longer exists', 403);
     } else if (!c.ownerId || !(await this.store.organizationMembership(org, c.ownerId))) throw new ConnectionError('The account owner is no longer a member of this organization', 403);
-    if (!this.canUse(c, await this.taskChain(taskId), projectId)) throw new ConnectionError('This account has not been shared with this task or project', 403);
+    // A person's account also reaches the tasks its sharing lets use it without
+    // asking (their own; those of people they allowed always), judged now.
+    if (!this.canUse(c, await this.taskChain(taskId), projectId)) {
+      const person = c.ownerId && !c.grantedConnectionId ? await this.personOf(taskId) : undefined;
+      if (!person || !sharingAllows(accountSharing(c), c.ownerId!, person, 'use')) {
+        // One its owner shows this task may be asked for.
+        const askable = !!person && this.isAccount(c) && sharingShows(accountSharing(c), c.ownerId!, person);
+        throw new ConnectionError(`This account has not been shared with this task or project${askable
+          ? `: it is ${(await this.store.userDisplayName(c.ownerId!)) ?? 'a member'}’s. Ask for it with request_connection({connection: "${c.id}", why})` : ''}`, 403);
+      }
+    }
+    // A grant an Avatār gave holds while it still decides for the account's owner.
+    if (c.grantedBy?.startsWith('avatar:') && (await personalAvatar(this.store, c.ownerId!, org))?.id !== c.grantedBy.slice('avatar:'.length))
+      throw new ConnectionError(`The Avatār that allowed this account no longer decides for its owner: ask for it again with request_connection`, 403);
     const account = c.grantedConnectionId && c.status === 'active' ? (await this.get(org, c.grantedConnectionId)) : c;
     if (c.status !== 'active' || account.ownerId !== c.ownerId || account.status !== 'active' || !(account.mcp || account.sessionId))
       throw new ConnectionError(`Reconnect this account in ${c.ownerProjectId ? 'Project settings' : 'Settings'} → Connected apps before using it`, 409);
@@ -1066,7 +1265,10 @@ export class ServiceConnections {
       if (cards.length === 1 && !all.some(a => a.organizationId === org && a.status === 'active' && this.sameApp(cards[0]!, a))) continue;
       const chain = await this.taskChain(taskId!);
       const projectId = (await this.store.getTask(taskId!))?.projectId ?? '';
-      const accounts = all.filter(a => a.organizationId === org && a.status === 'active' && this.sameApp(cards[0]!, a) && this.canUse(a, chain, projectId))
+      // (A person's account its sharing lets this task use without asking, too.)
+      const person = await this.personOf(taskId!);
+      const accounts = (await __asyncCollections.filter(all, async a => a.organizationId === org && a.status === 'active' && this.sameApp(cards[0]!, a)
+        && (this.canUse(a, chain, projectId) || !!(await this.reach(a, { chain, projectId, person }))?.usable)))
         .sort((a, b) => (b.connectedAt ?? b.updatedAt) - (a.connectedAt ?? a.updatedAt));
       const answer = (card: ServiceConnection) => accounts.find(a => !card.reconnects || (a.connectedAt ?? a.updatedAt) > card.createdAt);
       const cardOnly = cards.filter(card => this.onlyCard(card, all));

@@ -29561,6 +29561,39 @@ async function hydrateNativeConnections(organizationId) {
   await wireMcpPicker(picker, query);
 }
 
+// Profile → Personal → Apps: a person's own app accounts in every organization
+// they belong to (wiki features/personal-items § App connections). Each stays
+// connected within its organization; a new one is connected there.
+async function hydratePersonalApps(card) {
+  const box = card.querySelector('.personal-apps');
+  if (!box) return;
+  let apps;
+  try { apps = await api('/api/user/connections'); }
+  catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
+  const connectHref = (organizationId) => `${globalRoute('organization', organizationById(organizationId) || currentOrg())}#settings-connections`;
+  box.innerHTML = (apps.length ? apps.map((app) => {
+    const attr = `data-pa="${esc(app.id)}"`;
+    return `<div class="setting-row personal-row" ${attr}>
+      <span class="setting-label"><span class="personal-name">${esc(app.label)}</span> <a class="setting-muted" href="${esc(connectHref(app.organizationId))}" data-spa title="${esc(`Connected in ${app.organizationName}`)}">${esc(app.organizationName)}</a>${app.status === 'active' ? '' : ` <span class="setting-muted">${esc(app.status === 'expired' ? '· needs reconnecting' : app.status)}</span>`}</span>
+      <span class="setting-value">${personalSharingSelects(app.sharing, attr)}${personalPeopleHtml(app.sharing, attr, app.peopleNames)}</span>
+    </div>`;
+  }).join('') : '<div class="queue-empty">None yet.</div>')
+    + `<div class="setting-row"><span class="setting-label"></span><span class="setting-actions"><a class="btn sm" href="${esc(connectHref(S.organizationId))}" data-spa>Connect an app</a></span></div>`;
+  const save = async (id, sharing, control) => {
+    if (control) control.disabled = true;
+    try { await api(`/api/user/connections/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ sharing }) }); toast('Saved'); }
+    catch (error) { toast(plainError(error.message), true); }
+    finally { if (control) control.disabled = false; await hydratePersonalApps(card); }
+  };
+  box.querySelectorAll('select[data-sharing]').forEach((select) => select.addEventListener('change', () =>
+    save(select.dataset.pa, { [select.dataset.sharing]: select.value }, select)));
+  box.querySelectorAll('[data-unshare]').forEach((button) => button.addEventListener('click', () => {
+    const people = { ...apps.find((app) => app.id === button.dataset.pa)?.sharing?.people };
+    delete people[button.dataset.unshare];
+    void save(button.dataset.pa, { people }, button);
+  }));
+}
+
 // A project's Connected apps: the accounts it owns, and those people shared with it.
 // An account connected here is the project's (its maintainers manage it).
 async function hydrateProjectConnections(proj) {
