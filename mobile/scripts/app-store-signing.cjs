@@ -42,11 +42,11 @@ function token() {
 }
 
 async function api(method, url, body) {
-  const res = await fetch(url.startsWith('http') ? url : API + url, {
-    method,
-    headers: { authorization: `Bearer ${token()}`, ...(body ? { 'content-type': 'application/json' } : {}) },
-    body: body ? JSON.stringify(body) : undefined,
-  });
+  const headers = { authorization: `Bearer ${token()}` };
+  const init = body
+    ? { method, headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify(body) }
+    : { method, headers };
+  const res = await fetch(url.startsWith('http') ? url : API + url, init);
   const text = await res.text();
   if (!res.ok) {
     let detail = text;
