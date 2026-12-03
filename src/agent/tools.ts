@@ -1,3 +1,4 @@
+import { explainQuery } from '../domain/authorization-explain.js';
 import { LIST_PAYMENTS_DESCRIPTION, REQUEST_SPEND_DESCRIPTION } from '../domain/payment-tools.js';
 import { boundedExec } from '../world/bounded-exec.js';
 import { currentTiming, timed, withTiming } from '../timing/index.js';
@@ -1063,12 +1064,18 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'my_authorization',
-    description: 'What your authorization covers: level, projects/organization, the capabilities you hold and the exact ones you lack (ask for those with request_permission). Pass method and path to learn whether that platform_request would be allowed, and what to request if not, without making it. Check here before asking a person to do something for you.',
+    description: 'What your authorization covers: level, projects/organization, the capabilities you hold and the exact ones you lack (ask for those with request_permission). Pass method and path to learn whether that platform_request would be allowed, and what to request if not, without making it. Pass capability (optionally with task_id for another task you can read, and project_id), avatar_id, or request (credential:<id>, spend:<id>, permission:<id>, authorization:<id>) with verb to get why it is allowed or refused, step by step, with what is missing and who could grant it. Check here before asking a person to do something for you.',
     parameters: {
       type: 'object',
       properties: {
         method: { type: 'string', enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] },
         path: { type: 'string', description: 'A /api/... path, with its query string, as platform_request would call it.' },
+        capability: { type: 'string', description: 'Explain this capability, e.g. task:edit or use-credential:item:<id>.' },
+        task_id: { type: 'string', description: 'With capability: explain it for this task (as its next turn holds it) instead of you. With avatar_id: whether this task may call it.' },
+        project_id: { type: 'string' },
+        avatar_id: { type: 'string', description: 'Explain whether you (or task_id) may call this Avatār in.' },
+        request: { type: 'string', description: 'Explain who may decide this request: credential:<id>, spend:<id>, permission:<id> or authorization:<id>.' },
+        verb: { type: 'string', enum: ['approve', 'deny', 'dismiss'] },
       },
     },
   },
@@ -2022,6 +2029,8 @@ export function platformToolHandlers(
       }));
     },
     async my_authorization(args) {
+      const explain = explainQuery(args);
+      if (explain) return JSON.stringify(await platformRequest('GET', `/api/authorization/explain?${explain}`));
       const query = args?.path ? `?${new URLSearchParams({ method: String(args?.method ?? 'GET').toUpperCase(), path: String(args.path) })}` : '';
       return JSON.stringify(await platformRequest('GET', `/api/authorization/me${query}`));
     },
@@ -2163,4 +2172,5 @@ export function platformToolHandlers(
       return trace ? (await withTiming(trace, execute)) : execute();
     }]));
 }
+
 

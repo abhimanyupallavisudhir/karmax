@@ -1856,7 +1856,21 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       if (parentTask) await restoreLapsedDelegations(store, deps.tokens, parentTask);
       Object.assign(mintScope, await delegationReaching(store, deps.tokens, preparationTask!, mintScope));
     }
-    return { participant, preparationTask, orgVaultItems, grant, ceiling, effective, mintScope };
+    // A turn acting for a person holds what came from them only while they still do: every check of
+    // it asks again (TokenAuthority.check, `personBound`). What others gave it — approved permissions and
+    // credentials, its credential grants, what it holds that its person did not hold even now — is kept
+    // for the turn. An Avatār's fork, or a task an Avatār authorized, is bounded by the Avatār instead.
+    let beyondPerson: string[] | undefined;
+    if (!avatar && !authorizingAvatarId && mintScope.delegationId && deps.authorization && deps.tokens) {
+      const person = (await deps.tokens.delegationIdentity(mintScope.delegationId))?.humanUserId;
+      if (person) {
+        const personNow = await deps.authorization.capabilities(`user:${person}`, args.task.projectId, organizationId).catch(() => [] as string[]);
+        beyondPerson = [...new Set([...approvedPermissions, ...(await orgVaultItems.extensionCaps(args.taskId)), 'task:escalate',
+          ...effective.filter((capability) => capability.startsWith('use-credential:') || !allows(personNow, capability))])];
+      }
+    }
+    return { participant, preparationTask, orgVaultItems, grant, ceiling, effective,
+      mintScope: { ...mintScope, ...(beyondPerson ? { beyondPerson } : {}) } };
   }
 
   /** `recover: false` opens only a sandbox that is still there: a reader such

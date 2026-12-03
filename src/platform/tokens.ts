@@ -103,9 +103,11 @@ export type PersonAuthorityCheck = (userId: string, scope: { taskId: string; pro
  * the task may do is then the intersection of its stored grant with what they
  * hold (`personGrantNow`). */
 export function connectLiveAuthority(tokens: TokenAuthority,
-  authorization: { capabilities(principalId: string, projectId?: string): Promise<Capability[]> }): void {
+  authorization: { capabilities(principalId: string, projectId?: string, organizationId?: string): Promise<Capability[]> }): void {
   tokens.connectPersonAuthority(async (userId, { projectId }) =>
     !projectId || (await authorization.capabilities(`user:${userId}`, projectId)).length > 0);
+  tokens.connectPersonCapabilities((userId, projectId, organizationId) =>
+    authorization.capabilities(`user:${userId}`, projectId, organizationId));
 }
 
 export interface HumanDelegationArgs {
@@ -167,6 +169,10 @@ export interface ScopedToken {
   humanSubject?: VerifiedHumanSubject;
   delegationId?: string;
   externalIdentities?: ExternalIdentityClaims;
+  /** A turn acting for a person holds what came from them only while they still do (SPEC §8.2, features/permission-engine):
+   * every check of a capability not in `beyond` (what others approved for the task, its credential grants) asks
+   * whether `userId` still holds it there now. */
+  personBound?: { userId: string; beyond: Capability[] };
 }
 
 export interface MintArgs {
@@ -196,6 +202,9 @@ export interface MintArgs {
   /** Autonomous principals such as Avatars may carry an explicitly delegated
    * external account without impersonating an interactive human. */
   externalIdentities?: ExternalIdentityClaims;
+  /** The grant is its delegation's person's (bounded by them at mint): what of it they did not give —
+   * approvals by others, credential grants — so every later check bounds the rest by them, live. */
+  beyondPerson?: Capability[];
 }
 
 export class TokenAuthority {
@@ -216,6 +225,12 @@ export class TokenAuthority {
    * account is open (always) and they still hold access where its task acts
    * (`connectPersonAuthority`; production wires it in createExecutionServices). */
   private personAuthority?: PersonAuthorityCheck;
+  /** A person's capabilities now, where a person-bound token is checked (`connectLiveAuthority`). Not cached:
+   * lowering someone's role narrows every turn acting for them at its very next check. */
+  private personCapabilities?: (userId: string, projectId: string | undefined, organizationId: string | undefined) => Promise<Capability[]>;
+  connectPersonCapabilities(read: (userId: string, projectId: string | undefined, organizationId: string | undefined) => Promise<Capability[]>): void {
+    this.personCapabilities = read;
+  }
   private personAuthorityCache = new Map<string, { at: number; acts: Promise<boolean> }>();
   connectPersonAuthority(check: PersonAuthorityCheck): void {
     this.personAuthority = check;
@@ -559,6 +574,7 @@ export class TokenAuthority {
           externalIdentities: delegation.externalIdentities },
         delegationId: delegation.id,
         externalIdentities: delegation.externalIdentities,
+        ...(args.beyondPerson ? { personBound: { userId: delegation.humanUserId, beyond: [...new Set(args.beyondPerson)] } } : {}),
       } : {}),
     };
     return (await this.issue(record));
@@ -731,6 +747,14 @@ export class TokenAuthority {
       return { ok: false, record, reason: `token is scoped to selected projects ${record.projectIds.join(', ')}` };
     if (record.organizationId && scope?.organizationId && record.organizationId !== scope.organizationId)
       return { ok: false, record, reason: `token is scoped to organization ${record.organizationId}` };
+    // A turn acting for a person holds what came from them only while they still do.
+    if (record.personBound && this.personCapabilities && !allows(record.personBound.beyond, capability)) {
+      const where = projectId ?? record.projectId ?? (record.taskId !== '*' ? await this.store?.taskProjectIdAsync(record.taskId) : undefined);
+      const held = await this.personCapabilities(record.personBound.userId, where, record.organizationId ?? scope?.organizationId).catch(() => [] as Capability[]);
+      if (!allows(held, capability) && !(OWN_TASK_CAPABILITIES.has(capability) && allows(held, 'task:manage-own')))
+        return { ok: false, record, missing: capability,
+          reason: `missing capability ${capability}: the person this task acts for no longer holds it ${(await this.describeScope(record, { ...scope, ...(where ? { projectId: where } : {}) }))}` };
+    }
     // Origin task identity restricts only the explicit task:manage-own fallback.
     // Ordinary named capabilities continue to authorize peer work in scope.
     return { ok: true, record };

@@ -125,7 +125,7 @@ import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } fro
 import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
 import { DEFAULT_SHARING, normalizeSharing, sharingShows, widensSharing, type OwnerView } from '../domain/personal-items.js';
 import { TOOL_CAPABILITY, CAPABILITY_GROUPS, OWN_TASK_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, type Capability, type KnownCapability } from '../platform/capabilities.js';
-import { engineFor } from '../platform/authz/index.js';
+import { engineFor, type Decision, type Principal } from '../platform/authz/index.js';
 import { PLATFORM_API_CATALOG } from '../platform/catalog.js';
 import { EXPLANATIONS_ENABLED, RESOLVE_AGENT_ENABLED } from '../config/features.js';
 import { hostLocal } from '../config/deployment.js';
@@ -429,6 +429,10 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/tasks\/[^/]+\/explanations$/.test(p)) return read ? 'task:conversation:read' : 'task:conversation:message';
   // Every caller may learn its own authority; the answer never widens it.
   if (p === '/api/authorization/me') return read ? 'none' : undefined;
+  // Why the caller may (or may not) do something: it explains only what the caller may already see.
+  if (p === '/api/authorization/explain') return read ? 'none' : undefined;
+  // The engine's measured cost (and, on staging, its shadow comparisons): the installation's operators.
+  if (p === '/api/authorization/engine') return read ? 'diagnostic:read' : undefined;
   if (p === '/api/authorization/profiles' && read) return 'task:create';
   if (p === '/api/authorization/escalation-targets' || p === '/api/authorization-requests')
     return read ? 'task:read' : 'task:create';
@@ -1052,7 +1056,7 @@ export class Gateway {
   private gitPassAutoSyncRuns = new Map<string, Promise<void>>();
 
   /** The permission engine (src/platform/authz): every access decision here goes through it. */
-  private get authz() { return engineFor(this.deps); }
+  private get authz() { return this.deps.api?.engine ?? engineFor(this.deps); }
 
   constructor(private deps: GatewayDeps) {
   }
@@ -3412,6 +3416,18 @@ export class Gateway {
         const label = String(identityData.profile.email ?? identityData.profile.name ?? 'user')
           .split('@')[0]!.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-|-$/g, '').slice(0, 48) || 'user';
         return this.downloadJson(res, `${BRAND}-${label}-export-${new Date().toISOString().slice(0, 10)}.json`, value);
+      }
+      if (p === '/api/authorization/explain' && method === 'GET') {
+        const reader = await this.authz.principalOf(authRecord, token);
+        const explained = await this.explainAuthorization(reader, token, url);
+        return this.json(res, explained.status, explained.body);
+      }
+      if (p === '/api/authorization/engine' && method === 'GET') {
+        const { shadowCounts } = await import('../platform/authz/shadow.js');
+        const { stats } = this.authz;
+        return this.json(res, 200, { calls: stats.calls, meanMs: stats.calls ? stats.totalMs / stats.calls : 0, maxMs: stats.maxMs,
+          byAction: Object.fromEntries(Object.entries(stats.byAction).map(([kind, entry]) => [kind, { calls: entry.calls, meanMs: entry.totalMs / entry.calls }])),
+          shadow: shadowCounts() });
       }
       if (p === '/api/authorization/me' && method === 'GET') {
         const target = url.searchParams.get('path');
@@ -13688,6 +13704,70 @@ export class Gateway {
     else if (level) current = `this task is authorized as ${await name(level)}`;
     const parts = [current, holders].filter(Boolean);
     return parts.length ? `. ${parts.join('; ').replace(/^./, (first) => first.toUpperCase())}.` : '';
+  }
+
+  /**
+   * `GET /api/authorization/explain`: why the caller may or may not do one
+   * thing, as the decision path in words (wiki features/permission-engine).
+   * One of: `capability` (in `projectId`/`taskId`/`organizationId`), for the
+   * caller or — with `task=<id>` — for that task as its next turn holds it;
+   * `avatar=<id>` (may the caller, or `task`, call it in); `request=<kind>:<id>`
+   * with `verb` (approve | deny | dismiss). It explains only what the caller
+   * may see: another task, an Avatār or a request it cannot read is "not found".
+   */
+  private async explainAuthorization(reader: Principal, token: string, url: URL): Promise<{ status: number; body: unknown }> {
+    const store = this.deps.store;
+    const q = (name: string) => url.searchParams.get(name) ?? undefined;
+    const readable = async (taskId: string) => !!(await store.getTask(taskId)) && await this.authz.can(token, 'task:read', { taskId });
+    const subject = q('task');
+    if (subject && !(await readable(subject))) return { status: 404, body: { error: `no task ${subject} you can read` } };
+    const explained = async (decision: Decision) => ({ status: 200, body: await this.authz.explain(reader, decision) });
+    const capability = q('capability');
+    const avatarId = q('avatar');
+    const requested = q('request');
+    if ([capability, avatarId, requested].filter(Boolean).length !== 1)
+      return { status: 400, body: { error: 'name one of capability, avatar or request (kind:id)' } };
+    if (capability) {
+      if (subject) return explained(await this.authz.authorize(reader, { kind: 'task-can', taskId: subject, capability,
+        ...(q('projectId') ? { projectId: q('projectId') } : {}) } as never));
+      return explained(await this.authz.authorize(reader, capability, { ...(q('projectId') ? { projectId: q('projectId') } : {}),
+        ...(q('taskId') ? { taskId: q('taskId') } : {}), ...(q('organizationId') ? { organizationId: q('organizationId') } : {}) }));
+    }
+    if (avatarId) {
+      const avatar = await store.getAvatar(avatarId);
+      if (!avatar || !(await readable(avatarId))) return { status: 404, body: { error: `no Avatār ${avatarId} you can see` } };
+      const { avatarEnabled } = await import('../platform/avatars.js');
+      const task = subject ? await store.getTask(subject) : undefined;
+      const person = task ? (await store.taskPersonUserId(task.id)) ?? null : undefined;
+      return explained(await this.authz.authorize(reader, { kind: 'call-avatar', avatar, forPerson: person,
+        projectId: task?.projectId ?? avatar.projectId, enabled: await avatarEnabled(store, avatar) } as never));
+    }
+    const [kind, id] = [requested!.slice(0, requested!.indexOf(':')), requested!.slice(requested!.indexOf(':') + 1)];
+    const verb = q('verb') ?? 'approve';
+    if (!['approve', 'deny', 'dismiss'].includes(verb)) return { status: 400, body: { error: 'verb must be approve, deny or dismiss' } };
+    const organizationId = q('organizationId') ?? reader.token.organizationId ?? 'org_personal';
+    const notFound = { status: 404, body: { error: `no ${kind} request ${id} you can see` } };
+    let action: Record<string, unknown> | undefined;
+    if (kind === 'credential') {
+      const request = (await new VaultItems(store, undefined, undefined, organizationId).requests()).find((candidate) => candidate.id === id);
+      if (request) action = { type: 'credential', request };
+      if (request && !(await readable(request.taskId))) return notFound;
+    } else if (kind === 'spend') {
+      const request = await store.getPaymentSpendRequest(id).catch(() => undefined);
+      if (!request || !(await readable(request.taskId))) return notFound;
+      const card = request.cardId ? await store.getCard(request.cardId).catch(() => undefined) : undefined;
+      action = { type: 'spend', request, ...(card ? { card } : {}) };
+    } else if (kind === 'permission') {
+      const request = (await new PermissionRequests(store, organizationId).requests()).find((candidate) => candidate.id === id);
+      if (request) action = { type: 'permission', request, task: await store.getTask(request.taskId) };
+      if (request && !(await readable(request.taskId))) return notFound;
+    } else if (kind === 'authorization') {
+      const request = (await new AuthorizationRequests(store, organizationId).requests()).find((candidate) => candidate.id === id);
+      if (request) action = { type: 'authorization', request };
+      if (request && !(await readable(request.target.taskId))) return notFound;
+    } else return { status: 400, body: { error: 'request kinds: credential, spend, permission, authorization' } };
+    if (!action) return notFound;
+    return explained(await this.authz.authorize(reader, { kind: 'decide-request', organizationId, verb, ...action } as never));
   }
 
   /**

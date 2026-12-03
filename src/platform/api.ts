@@ -21,7 +21,7 @@ import { WorkflowIdReusePolicy } from '@temporalio/common';
 import { Store, slugify, type CollaborationRequest, type PersonDelegationScope } from '../store/db.js';
 import { TokenAuthority, type HumanDelegationArgs, type RevokedBy, type ScopedToken } from './tokens.js';
 import { TOOL_CAPABILITY, Capability, ORGANIZATION_WIKI_WRITE_DENIED, allows, attenuate, heldBackCapabilities, withoutCapabilities } from './capabilities.js';
-import { engineFor } from './authz/index.js';
+import { engineFor, type Decision } from './authz/index.js';
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, ownerAuthority } from './owner-authority.js';
 import { AppGrants, sessionCapabilities } from '../auth/app-grants.js';
 import { WORKFLOW_TYPE, SIG, pinnedType, TASK_WORKFLOW_TASK_TIMEOUT } from '../workflows/names.js';
@@ -666,7 +666,49 @@ export class KarmaxApi {
   private chatReplies?: ChatReplies;
   private collaborationNotificationRetries = new Map<string, number>();
   /** The permission engine (src/platform/authz): every access decision here goes through it. */
-  private get authz() { return engineFor(this.deps); }
+  /** The engine with this API's request rules registered (the gateway shares it). */
+  get engine() { return this.authz; }
+
+  private get authz() {
+    const engine = engineFor(this.deps);
+    if (!engine.requestRule('permission')) this.registerRequestRules(engine);
+    return engine;
+  }
+
+  /**
+   * Who may decide a permission or an authorization request is judged with
+   * the task-grant machinery here (what deciding takes in each project, the
+   * GitHub account it keeps, the grant it would make); the engine dispatches
+   * and explains it like every other request kind, so the resolve routes and
+   * the buttons (`mayApprove`, `mayDeny`, `waitingOn`) ask the same rule.
+   */
+  private registerRequestRules(engine: ReturnType<typeof engineFor>): void {
+    const judged = async (decide: () => Promise<void>): Promise<Decision> => {
+      try { await decide(); return { allow: true, reasons: [{ rule: 'request.decide', ok: true, text: 'may decide it' }] }; }
+      catch (error) {
+        if (!(error instanceof CapabilityError)) throw error;
+        return { allow: false, reasons: [{ rule: 'request.decide', ok: false, text: error.message }], summary: error.message };
+      }
+    };
+    engine.registerRequest<{ request: PermissionRequest; task?: TaskRecord; organizationId: string; verb: 'approve' | 'deny' | 'dismiss' }>('permission',
+      async (_engine, principal, action) => judged(() => this.assertMayDecidePermission(principal.bearer ?? '', principal.token, action.request,
+        action.task, action.organizationId, action.verb)));
+    engine.registerRequest<{ request: AuthorizationRequest; organizationId: string; verb: 'approve' | 'deny' | 'dismiss' }>('authorization',
+      async (_engine, principal, action) => judged(() => this.assertMayDecideAuthorization(principal.bearer ?? '', principal.token, action.request,
+        action.organizationId, action.verb)));
+  }
+
+  /** `decide-request` for a permission or authorization request, thrown as its refusal. */
+  private async mayDecide(token: string, caller: ScopedToken, action: Record<string, unknown>): Promise<boolean> {
+    const decision = await this.authz.authorize(await this.authz.principalOf(caller, token), { kind: 'decide-request', ...action } as never);
+    return decision.allow;
+  }
+
+  private async requireDecide(token: string, caller: ScopedToken, action: Record<string, unknown>): Promise<void> {
+    const reader = await this.authz.principalOf(caller, token);
+    const decision = await this.authz.authorize(reader, { kind: 'decide-request', ...action } as never);
+    if (!decision.allow) throw new CapabilityError(await this.authz.refusal(reader, decision));
+  }
 
   constructor(private deps: KarmaxApiDeps) {
     deps.bus?.onAny((event) => {
@@ -7885,8 +7927,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
   private async authorizationDecisionView(token: string, caller: ScopedToken, request: AuthorizationRequest)
     : Promise<{ mayApprove?: boolean; mayDeny?: boolean; waitingOn?: string }> {
     if (request.status !== 'pending') return {};
-    const may = (action: 'approve' | 'deny') => this.assertMayDecideAuthorization(token, caller, request, request.organizationId, action)
-      .then(() => true, (error) => { if (error instanceof CapabilityError) return false; throw error; });
+    const may = (verb: 'approve' | 'deny') => this.mayDecide(token, caller, { type: 'authorization', request, organizationId: request.organizationId, verb });
     const mayApprove = await may('approve');
     const mayDeny = mayApprove || await may('deny');
     const waitingOn = mayApprove ? undefined : await decidersText(this.deps.store, await this.authorizationDeciders(request));
@@ -7904,7 +7945,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     if (request.status !== 'pending') throw await this.alreadyDecided('authorization', request);
     const decider = decidingPrincipal(caller);
     // Anyone whose authority covers it may decide, whoever it was routed to (task #1093).
-    (await this.assertMayDecideAuthorization(token, caller, request, input.organizationId, input.action));
+    (await this.requireDecide(token, caller, { type: 'authorization', request, organizationId: input.organizationId, verb: input.action }));
     if (input.action === 'dismiss') {
       const dismissed = (await service.dismiss(request.id, decider));
       const event = { taskId: request.target.taskId,
@@ -8054,7 +8095,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       const current = (await service.requests({ taskId: request.taskId })).find((candidate) => candidate.id === request.id);
       if (current && current.status !== 'pending') throw await this.alreadyDecided('permission', current);
       // Anyone whose authority covers it may decide, whoever it was routed to (task #1093).
-      (await this.assertMayDecidePermission(token, caller, request, task, input.organizationId, input.action));
+      (await this.requireDecide(token, caller, { type: 'permission', request, task, organizationId: input.organizationId, verb: input.action }));
       return await this.decidePermission(token, input, service, request, task, caller, claim);
     } finally {
       (await service.release(request.id, claim));
@@ -8183,9 +8224,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
   private async permissionDecisionView(token: string, caller: ScopedToken, request: PermissionRequest,
     task: TaskRecord | undefined, organizationId: string): Promise<{ mayApprove?: boolean; mayDeny?: boolean; waitingOn?: string }> {
     if (request.status !== 'pending') return {};
-    const may = (action: 'approve' | 'deny') => this.assertMayDecidePermission(token, caller, request, task, organizationId, action)
-      .then(() => true, (error) => {
-        if (error instanceof CapabilityError) return false;
+    const may = (verb: 'approve' | 'deny') => this.mayDecide(token, caller, { type: 'permission', request, task, organizationId, verb })
+      .catch((error) => {
         // Stale: its button answers why, as it would for anyone.
         if (error instanceof ValidationError) return true;
         throw error;

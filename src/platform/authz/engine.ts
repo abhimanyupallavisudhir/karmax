@@ -181,8 +181,16 @@ export class AuthorizationEngine {
     const reasons = [step('principal', true, describePrincipal(principal)),
       step('capability', checked.ok, checked.ok ? `${capability} is held in ${where}`
         : `${checked.missing ? `${capability} is not held in ${where}` : checked.reason ?? `${capability} is refused`}`)];
-    return checked.ok ? allowed(...reasons)
-      : refused(reasons, { ...(checked.missing ? { capability: checked.missing } : {}), text: checked.reason ?? `missing ${capability}` });
+    if (checked.ok) return allowed(...reasons);
+    const decision = refused(reasons, { ...(checked.missing ? { capability: checked.missing } : {}), text: checked.reason ?? `missing ${capability}` });
+    // Who could grant it: the organization's members who hold it there now (anyone who holds a permission may grant it, #1093).
+    const organizationId = scope.organizationId ?? (scope.projectId ? await this.deps.store?.projectOrganizationAsync(scope.projectId)
+      : scope.taskId ? await this.deps.store?.taskProjectIdAsync(scope.taskId).then((id) => id ? this.deps.store?.projectOrganizationAsync(id) : undefined) : undefined)
+      ?? principal.token.organizationId;
+    const projectId = scope.projectId ?? (scope.taskId ? await this.deps.store?.taskProjectIdAsync(scope.taskId) : undefined);
+    if (!checked.missing || !organizationId) return decision;
+    return this.withGrantors(decision, async () => (await this.holders(organizationId, [{ capabilities: [capability], ...(projectId ? { projectId } : {}) }]))
+      .filter((holder) => holder !== principal.id));
   }
 
   /**
