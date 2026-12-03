@@ -8598,7 +8598,7 @@ async function runStoreItem(projectId, id, button) {
   const item = (S.taskStore?.[projectId] || []).find((candidate) => candidate.id === id);
   const avatar = storeItemIsAvatar(item);
   // Installing an Avatār says what it risks first, as making one does.
-  if (avatar && !(await confirmAvatar())) return;
+  if (avatar && !(await confirmAvatar({ judge: true }))) return;
   if (button) button.disabled = true;
   try {
     const body = avatar ? { scope: projectById(projectId)?.coordinator ? 'organization' : 'project' } : {};
@@ -12386,7 +12386,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   });
   const commitAvatar = async () => {
     if (!avatarBox?.checked || avatarCommitted) return true;
-    if (!(await confirmAvatar())) return false;
+    if (!(await confirmAvatar({ judge: judgeForm }))) return false;
     avatarCommitted = true;
     return true;
   };
@@ -22890,14 +22890,16 @@ const AVATAR_EVERYONE = '@everyone';
 const AVATAR_EVERYONE_TIP = 'Any task, also tavya’s own that act for no one — they read untrusted input like CI logs.';
 const AVATAR_DISCLAIMER = 'Forks of an Avatār act with its authorization — its level, projects, vault credentials and its creator’s GitHub account — without anyone approving it again. Anyone it is callable by can fork it, as a task’s agent, Responder or Reviewer, and a prompt injection in anything a fork reads can steer it. Give an Avatār only what you would trust all of them with.';
 
+// The same risk for the Task store's Avatār, which is forked only to decide requests.
+const JUDGE_DISCLAIMER = 'Its forks decide agents’ requests with its authorization — its level, projects, vault credentials and its creator’s GitHub account — without anyone approving it again. Every task it is callable by can ask it, and a prompt injection in anything a fork reads can steer it. Give it only what you would trust all of them with.';
+
 // The roles a fork of an Avatār may play (`params.avatar.roles`; none listed: all).
 const AVATAR_ROLE_CHOICES = [['do', 'Agent'], ['responder', 'Responder'], ['confirm', 'Reviewer'], ['agent', 'Called in']];
 
-// The project's Avatār (src/domain/judge.ts): what it does, each a switch.
+// The project's Avatār (src/domain/judge.ts): what it does — approving requests
+// only; the project's Responder and Reviewer are plain agents (Task defaults).
 const JUDGE_DUTY_CHOICES = [
   ['approves', 'Approves requests', 'Requests for permissions, vault credentials and app accounts that it can grant go to it instead of to people.'],
-  ['answers', 'Answers questions', 'Agents’ questions in this project go to it, as the project’s Responder.'],
-  ['reviews', 'Reviews work', 'It reviews the project’s work before it lands, as the project’s Reviewer.'],
 ];
 // What it can do, in plain words: its level, where, and its vault.
 function judgeCanText(authorization) {
@@ -22923,7 +22925,7 @@ function readJudgeSection(root) {
 // The task form's Avatar row, at its bottom like Repeatable: the setting
 // (`params.avatar`), who may call it, the roles its forks may play and whether
 // they may be Avatars; for the project's Avatār (`judge`), what it can and
-// does instead — its duties are its roles, so it has one set of switches.
+// does instead — approving requests is the only thing it is forked for.
 function avatarSectionHtml(value, judge) {
   const setting = value && typeof value === 'object' ? value : null;
   const everyone = !!setting?.callableBy?.includes(AVATAR_EVERYONE);
@@ -22931,7 +22933,7 @@ function avatarSectionHtml(value, judge) {
   return `<div class="form-row" data-row="__avatar">
     <div class="tf-avatar-line">
       <label class="tf-avatar-toggle"><input type="checkbox" class="toggle" id="tf-avatar" ${setting ? 'checked' : ''}> Avatār</label>
-      <span class="risk-chip">! At your own risk</span>${policyTip(AVATAR_DISCLAIMER)}
+      <span class="risk-chip">! At your own risk</span>${policyTip(judge ? JUDGE_DISCLAIMER : AVATAR_DISCLAIMER)}
     </div>
     <div class="tf-avatar-options" ${setting ? '' : 'hidden'}>
       <span class="tb-label">Callable by ${policyTip(AVATAR_CALLERS_TIP)}</span><span class="tf-avatar-callers-box">
@@ -22951,7 +22953,7 @@ function readAvatarSection(root) {
   const roles = [...(root.querySelectorAll?.('.tf-avatar-roles input:checked') || [])].map((input) => input.value);
   return { callableBy: callableBy.length ? callableBy : ['@project'],
     ...(root.querySelector('#tf-avatar-forks')?.checked ? { forksMayBeAvatars: true } : {}),
-    // Every role ticked is no restriction; the project's Avatār has none to tick (its duties are its roles).
+    // Every role ticked is no restriction; the project's Avatār has none to tick (it only approves).
     ...(root.querySelector('.tf-avatar-roles') && roles.length < AVATAR_ROLE_CHOICES.length ? { roles } : {}) };
 }
 // ── Permanent co-ordinator (wiki features/coordinator) ─────────────────────
@@ -23083,19 +23085,20 @@ function coordinatorIntervalText(setting) {
 }
 const coordinatorChip = (t) => `<span class="chip coordinator-chip" title="Permanent co-ordinator: checks in ${esc(coordinatorIntervalText(t.params.coordinator))}">Co-ordinator</span>`;
 
-// Making a task an Avatar says what it risks, until "Don't show this again".
+// Making a task an Avatar says what it risks, until "Don't show this again";
+// The Task store's Avatār (`judge`) says its own risk, and its button is Install.
 const AVATAR_NOTICE_KEY = 'tavya.avatarNoticeDismissed';
-function confirmAvatar() {
+function confirmAvatar({ judge = false } = {}) {
   try { if (localStorage.getItem(AVATAR_NOTICE_KEY) === '1') return Promise.resolve(true); } catch { /* private mode */ }
   return new Promise((resolve) => {
     const overlay = document.createElement('div');
     overlay.className = 'modal-overlay avatar-notice-overlay';
     overlay.innerHTML = `<div class="modal-card avatar-notice" role="dialog" aria-modal="true" aria-labelledby="avatar-notice-title">
       <h2 id="avatar-notice-title">Avatārs automatically grant their authorizations to their future forks.</h2>
-      <p>${esc(AVATAR_DISCLAIMER)}</p>
+      <p>${esc(judge ? JUDGE_DISCLAIMER : AVATAR_DISCLAIMER)}</p>
       <label class="avatar-notice-dismiss"><input type="checkbox"> Don’t show this again</label>
       <div class="avatar-notice-actions"><button type="button" class="btn avatar-notice-cancel">Cancel</button>
-        <button type="button" class="btn primary avatar-notice-ok">Make it an Avatār</button></div>
+        <button type="button" class="btn primary avatar-notice-ok">${judge ? 'Install' : 'Make it an Avatār'}</button></div>
     </div>`;
     document.body.appendChild(overlay);
     const finish = (ok) => {
@@ -35011,8 +35014,8 @@ function repositoryCheckoutName(source) {
 const commandLines = (text) => text.split('\n').map((line) => line.trim()).filter(Boolean);
 
 /** What the "Fully autonomous" switches mean (wiki features/autonomy). */
-const AUTONOMOUS_TIP = 'Agents run it with nobody asked: a co-ordinator plans and steers the work, and an Avatār with full authority in this project answers questions, reviews work and decides requests. Spending starts at a $50 budget.';
-const AUTONOMOUS_ORGANIZATION_TIP = 'Agents run it with nobody asked: a co-ordinator creates and steers every project, and an Avatār with Super-administrator authority answers questions, reviews work and decides requests. Spending starts at a $50 budget.';
+const AUTONOMOUS_TIP = 'Agents run it with nobody asked: a co-ordinator plans and steers the work, and agents answer questions and review work, and an Avatār with full authority in this project decides requests. Spending starts at a $50 budget.';
+const AUTONOMOUS_ORGANIZATION_TIP = 'Agents run it with nobody asked: a co-ordinator creates and steers every project, and agents answer questions and review work, and an Avatār with Super-administrator authority decides requests. Spending starts at a $50 budget.';
 
 // New project: the name, the project's GitHub repository, and folded Secrets
 // and Environment — what Project settings holds that a project needs to start.

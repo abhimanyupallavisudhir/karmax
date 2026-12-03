@@ -33,6 +33,7 @@ if (args.includes('cp')) {
   fs.writeFileSync(path.join(destination, 'manifest.json'), '{}');
   fs.writeFileSync(path.join(destination, 'manifest.sig'), 'fixture');
 }
+if (args.join(' ').includes('karmax-pg-backup restore')) fs.appendFileSync(process.env.FAKE_LOG + '.memory', (process.env.KARMAX_PG_BACKUP_MEM_LIMIT ?? '') + '\\n');
 if (args.includes('--sign-checksums')) { fs.readFileSync(0); process.stdout.write('signature-fixture'); }
 if (args.includes('pg_dump')) process.stdout.write('dump-' + args.at(-1));
 if (args.join(' ').includes('shared_buffers')) {
@@ -71,7 +72,7 @@ printf 308
   const composeAttestations = () => fs.existsSync(log + '.attestations')
     ? fs.readFileSync(log + '.attestations', 'utf8').trim().split('\n').map(line => JSON.parse(line) as string[]) : [];
   const edgeRequests = () => fs.existsSync(curls) ? fs.readFileSync(curls, 'utf8').trim().split('\n') : [];
-  return { root, deploy, run, calls, composeAttestations, edgeRequests, clear: () => fs.writeFileSync(log, '') };
+  return { root, deploy, log, run, calls, composeAttestations, edgeRequests, clear: () => fs.writeFileSync(log, '') };
 }
 
 it('names a backup taken without a destination as the operator\'s, so pruning keeps it', () => {
@@ -695,4 +696,8 @@ it('pg-restore restores into a scratch volume with the off-host private key, and
   expect(fs.existsSync(staged)).toBe(false);
   const kept = h.run(['pg-restore', '--private-key', key, '--keep']);
   expect(kept.stdout).toMatch(/Kept the restored data directory in volume karmax-pitr-/);
+  // The restore has its own memory cap: the archiver's 512m cannot fetch a
+  // base backup of a cluster of several GB (wal-g OOM-killed on tavya.io, 2026-12-02).
+  h.run(['pg-restore', '--private-key', key], '', '', { KARMAX_PG_RESTORE_MEM_LIMIT: '3g' });
+  expect(fs.readFileSync(`${h.log}.memory`, 'utf8')).toBe('2g\n2g\n3g\n');
 });

@@ -4,7 +4,9 @@ import type { KarmaxApi } from './api.js';
 import type { AuthorizationSelection, TaskRecord } from '../domain/types.js';
 import { BRAND } from '../domain/brand.js';
 import { ALL_DUTIES, JUDGE_AVATAR, JUDGE_TEMPLATE_ID, judgeAvatarPrompt } from '../domain/judge.js';
-import { projectJudge, removeJudge, syncJudgeRoutes } from './judge.js';
+import { PLAIN_RESPONDER, agentOnlyRoute, projectJudge, removeJudge } from './judge.js';
+import { AGENT_REVIEW } from '../domain/task-store.js';
+import { COMMON_SETTINGS_WORKFLOW } from '../domain/shared-settings.js';
 import { EVERYONE, avatarSetting } from './avatars.js';
 import { CEO_KEY, ceoTitle, DEFAULT_COORDINATOR_WAKE_HOURS } from '../domain/coordinator.js';
 import { ensureCeo, untouchedCeoDraft } from './ceo.js';
@@ -24,14 +26,16 @@ export const AUTONOMOUS_JUDGE_AVATAR = { ...JUDGE_AVATAR, callableBy: [EVERYONE]
  * its authorization), the Task defaults are theirs to write, the wiki page is
  * written through the wiki API, and the co-ordinator is a draft they then run.
  *
- * - **Avatār**: the Task store's (src/domain/judge.ts, `JUDGE_TEMPLATE_ID`),
- *   with every duty — the same install a person makes from the store. A
- *   project's holds Project maintainer on this project and every vault
- *   credential; an organization's, Super-administrator of the organization.
- *   Callable by Everyone — every task, its own included (the error fixer,
- *   GitHub recovery): nobody else is there to ask — only as Responder or Reviewer;
- *   requests it can decide go to it, and the Responder and a single agent
- *   Review layer fork it (src/platform/judge.ts).
+ * - **Avatār**: the Task store's (src/domain/judge.ts, `JUDGE_TEMPLATE_ID`)
+ *   — the same install a person makes from the store. A project's holds
+ *   Project maintainer on this project and every vault credential; an
+ *   organization's, Super-administrator of the organization. Callable by
+ *   Everyone — every task, its own included (the error fixer, GitHub
+ *   recovery): nobody else is there to ask — and only to decide the requests
+ *   routed to it (src/platform/judge.ts).
+ * - **Responder and Reviewer** (Task defaults): plain agents — the project's
+ *   default agent, with the asking task's own authority — where the project's
+ *   would wait for a person; an all-agent route it already has stays.
  * - **Budget:** $50 where none is set.
  * - **Wiki:** a `default` page saying there is no human — in the project's
  *   wiki, or the organization's for an organization (skipped when the
@@ -62,17 +66,17 @@ export async function setUpAutonomy(
   const created: string[] = [];
   let installedJudge: string | undefined;
   let budgetWritten: { scopeKey: string; previous: Record<string, unknown> } | undefined;
+  let routesBefore: Record<string, unknown> | undefined;
   const defaultBudget = async (...args: Parameters<typeof writeDefaultBudget>) => {
     const written = await writeDefaultBudget(...args);
     if (written) budgetWritten = written.undo;
     return written?.budget;
   };
   try {
-    // The judge is the Task store's Avatār, with every duty: it approves
-    // requests, and the project's Responder and Reviewer fork it
+    // The judge is the Task store's Avatār: it approves requests
     // (src/platform/judge.ts). One the project already took from the store is
-    // the one: given all of this authority (by the caller, as any grant) and
-    // every duty, and the autonomous words while its own are untouched.
+    // the one: given all of this authority (by the caller, as any grant), its
+    // duty on, and the autonomous words while its own are untouched.
     const existing = await projectJudge(store, projectId);
     let avatar: TaskRecord;
     if (existing) {
@@ -113,8 +117,8 @@ export async function setUpAutonomy(
     const record: ProjectAutonomy = { scope, avatarTaskId: avatar.id, coordinatorTaskId: coordinatorId, wikiPage,
       ...(budgeted ? { budget: budgeted } : {}), at: Date.now() };
     await store.kvSet(AUTONOMY_KEY(projectId), JSON.stringify(record));
-    // Its Responder and Reviewer now say there is no human.
-    await syncJudgeRoutes(store, projectId);
+    // Nobody answers or reviews as a person: plain agents do (the wiki page tells them there is no human).
+    routesBefore = await agentRoutes(store, projectId);
     if (replaced) {
       await store.kvSet(CEO_KEY(projectId), coordinatorId);
       await store.deleteTask(replaced).catch(() => undefined);
@@ -122,6 +126,7 @@ export async function setUpAutonomy(
     return record;
   } catch (error) {
     if (budgetWritten) await store.setSettings(budgetWritten.scopeKey, 'payments', budgetWritten.previous).catch(() => undefined);
+    if (routesBefore) await store.setSettings(projectId, COMMON_SETTINGS_WORKFLOW, routesBefore).catch(() => undefined);
     // Nothing half made is left behind: the Avatār it installed goes, its
     // routes back as they were, and so do the drafts, so a retry starts clean.
     if (installedJudge) {
@@ -131,6 +136,19 @@ export async function setUpAutonomy(
     for (const id of created.reverse()) await store.deleteTask(id).catch(() => undefined);
     throw error;
   }
+}
+
+/** Make the project's Responder and Review route agents where they would
+ * wait for a person: the plain agent Responder, the agent Review. Answers the
+ * Task defaults as they were, to put back if the setup fails. */
+async function agentRoutes(store: Store, projectId: string): Promise<Record<string, unknown> | undefined> {
+  const before = (await store.getSettings(projectId, COMMON_SETTINGS_WORKFLOW)) ?? {};
+  const after = { ...before,
+    ...(agentOnlyRoute('responder', before.responder) ? {} : { responder: { ...PLAIN_RESPONDER } }),
+    ...(agentOnlyRoute('confirm', before.confirm) ? {} : { confirm: structuredClone(AGENT_REVIEW) }) };
+  if (after.responder === before.responder && after.confirm === before.confirm) return undefined;
+  await store.setSettings(projectId, COMMON_SETTINGS_WORKFLOW, after);
+  return before;
 }
 
 /**

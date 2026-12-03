@@ -1,3 +1,4 @@
+import type { HistoryArchive } from '../agent/history-archive.js';
 import { once } from 'node:events';
 import { computerDefaults, saveOrganizationComputer, saveProjectComputer, splitComputerValues } from '../platform/computer-settings.js';
 import { ASK_SETTINGS, ASK_TARGETS, askTarget, coordinatorRolePrompt, COORDINATOR_ROLE_VERSION } from '../domain/coordinator.js';
@@ -212,6 +213,8 @@ export interface GatewayDeps {
   broker?: import('../autonomy/broker.js').CredentialBroker;
   email?: import('../autonomy/email.js').EmailService;
   managedStorage?: import('../world/managed-storage.js').ManagedStorageService;
+  /** Agent conversation records moved to the object store (wiki features/agent-history-archive). */
+  histories?: import('../agent/history-archive.js').HistoryArchive;
   payments?: import('../autonomy/payments.js').PaymentProvider;
   paymentRegistry?: import('../autonomy/payments.js').PaymentRegistry;
   login?: import('../autonomy/login.js').LoginManager;
@@ -623,7 +626,7 @@ function providerHomeFromSessionFile(provider: DownloadableProvider, filename: s
  * with legacy metadata that lacks its source home falls back to a generated
  * transcript export instead of sweeping the installation by opaque id. */
 async function storedConversationSession(store: Store, taskId: string, intentId: string | undefined, role: string,
-  providerHint?: unknown, metadataOnly = false): Promise<{ id?: string; provider?: DownloadableProvider; home?: string; source?: string }> {
+  providerHint?: unknown, metadataOnly = false, histories?: HistoryArchive): Promise<{ id?: string; provider?: DownloadableProvider; home?: string; source?: string }> {
   const sessionTaskId = role === 'confirm' ? (intentId ?? taskId) : taskId;
   const id = (await store.kvGet(`session:${sessionTaskId}:${role}`)) || undefined;
   let home: string | undefined;
@@ -635,6 +638,12 @@ async function storedConversationSession(store: Store, taskId: string, intentId:
   } catch { /* legacy metadata can be incomplete or malformed */ }
   const hinted = downloadableProvider(providerHint);
   if (!id) return { provider: hinted ?? metadataProvider, home };
+  // A record moved to the object store is fetched back to be read, but only
+  // looked up to say whether it can be (wiki features/agent-history-archive).
+  if (metadataOnly) {
+    const archived = await histories?.archivedProvider(id);
+    if (archived) return { id, provider: archived, ...(home ? { home } : {}), source: 'archived' };
+  } else await histories?.restore(id);
   const candidates = [...new Set([hinted, metadataProvider, 'codex', 'claude'])]
     .filter((provider): provider is DownloadableProvider => provider === 'codex' || provider === 'claude');
   for (const provider of candidates) {
@@ -3680,6 +3689,25 @@ export class Gateway {
       // them would let the retention delete, item by item; POST is the
       // approved run, releasing exactly the approved holds and deleting
       // exactly the approved versions ({dryRun: true} only checks).
+      // Agent conversation records in the object store (wiki
+      // features/agent-history-archive): GET what is archived and the policy;
+      // POST runs the hourly archive now ({dryRun: true} only reports).
+      if (p === '/api/settings/agent-histories') {
+        const histories = this.deps.histories;
+        if (!histories) return this.json(res, 503, { error: 'agent history archiving is unavailable' });
+        if (method !== 'GET' && method !== 'POST') return this.json(res, 405, { error: 'method not allowed' });
+        if (!(await this.deps.tokens.check(token, method === 'GET' ? 'settings:read' : 'settings:write')).ok)
+          return this.json(res, 403, { error: `Only a ${(await this.siteName)} installation operator can manage agent conversation records` });
+        const { historyArchiveDays } = await import('../agent/history-archive.js');
+        const days = historyArchiveDays();
+        const enabled = process.env.KARMAX_OBJECT_STORE === 's3' && days > 0;
+        if (method === 'GET') return this.json(res, 200, { enabled, days, archived: await this.deps.store.agentHistoryArchiveTotals() });
+        const body = (await this.body(req).catch(() => ({}))) as { dryRun?: unknown; maxBytes?: unknown } | undefined;
+        const dryRun = body?.dryRun === true;
+        if (!enabled && !dryRun) return this.json(res, 409, { error: 'archiving is off: it needs an object store off this host (KARMAX_OBJECT_STORE=s3) and KARMAX_AGENT_HISTORY_ARCHIVE_DAYS above 0' });
+        const maxBytes = typeof body?.maxBytes === 'number' && body.maxBytes > 0 ? body.maxBytes : undefined;
+        return this.json(res, 200, { days, report: await histories.run({ days: days > 0 ? days : 30, dryRun, ...(maxBytes ? { maxBytes } : {}) }) });
+      }
       if (p === '/api/settings/storage-retention/earlier-holds') {
         const managed = this.deps.managedStorage;
         if (!managed) return this.json(res, 503, { error: 'managed storage is unavailable' });
@@ -8000,7 +8028,7 @@ export class Gateway {
             ({ data, filename, source, warnings } = exported);
           } else {
             const stored = (await storedConversationSession(store, taskId, task.intentId, requestedRole,
-              view?.agents?.[requestedRole]?.provider));
+              view?.agents?.[requestedRole]?.provider, false, this.deps.histories));
             const provider = stored.provider;
             if (!provider || (!stored.source && !conversation.messages.length))
               return this.json(res, 404, { error: 'this agent does not have a downloadable conversation' });
@@ -8205,7 +8233,8 @@ export class Gateway {
             continue;
           }
           try {
-            const stored = (await storedConversationSession(store, id, t?.intentId, role, spec?.provider ?? provider, metadataOnly));
+            const stored = (await storedConversationSession(store, id, t?.intentId, role, spec?.provider ?? provider, metadataOnly,
+              this.deps.histories));
             const resolvedProvider = stored.provider ?? spec?.provider ?? provider;
             const transcript = role === 'do'
               ? (view?.transcripts?.find((candidate) => candidate.role === role)?.messages ?? view?.messages ?? [])

@@ -458,6 +458,8 @@ export interface CoreActivityDeps {
   providerConnections?: import('../platform/agent-params.js').ComputerChecks & Partial<RouterConnections>
     & { funding?(organizationId: string | undefined, provider: string): Promise<'managed' | 'own' | undefined> };
   objects?: ObjectStore;
+  /** Agent conversation records moved to the object store, fetched back before use. */
+  histories?: import('../agent/history-archive.js').HistoryArchive;
   contentDir?: string;
   /** Snapshot of whether this console is running on the user's own machine. */
   hostLocal?: boolean;
@@ -829,11 +831,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     return `\nThe other attempts:\n${lines.join('\n')}\nCompare them before choosing: get_conversation(task_id) shows an attempt's conversation, and import_task_branch(task_id) fetches its branch so you can diff it against this one.`;
   };
   /** The agent spec a Responder's or Reviewer's turn runs with. A task keeps
-   * the routes it was made with; one the project's Avatār set forks it, and
-   * once that switch is off — or the Avatār, or any task such an agent forks,
-   * is gone — it is the role's default agent again, as the route put back is
-   * (wiki features/avatars § The judge), rather than a fork that can no longer
-   * read what it forks. The main agent's fork is someone's own choice: kept. */
+   * the routes it was made with; one forking the project's Avatār (made while
+   * it still answered and reviewed, before 2026-12-02), or any task that is
+   * gone, runs as the role's default agent — the plain agent its project's
+   * routes now are (wiki features/avatars § The judge) — rather than a fork
+   * that may no longer act for, or read, what it forks. The main agent's fork
+   * is someone's own choice: kept. */
   const routedSpec = async (taskId: string, role: AgentRole, participant: string | undefined, spec: NonNullable<TaskInput['agents']>[string] | undefined) => {
     const from = spec?.resumeFrom?.taskId;
     if (!spec || !from || avatarRoleOf(participant ?? role) === 'do') return spec;
@@ -3263,6 +3266,17 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const sharedConversation = !!args.participant;
       const conversationTaskId = args.role === 'confirm' && !sharedConversation ? (args.task.intentId ?? args.taskId) : args.taskId;
       let session = args.session;
+      // A record moved to the object store comes back before anything looks
+      // for it: a resume, a fork of it, a seed or a repair (wiki
+      // features/agent-history-archive). A failure to fetch it is retried:
+      // going on without it would silently lose the conversation.
+      const restoreHistory = async (id: string | undefined) => {
+        try { await deps.histories?.restore(id); } catch (error) {
+          throw ApplicationFailure.create({ type: 'agent-infra', nonRetryable: false, cause: error instanceof Error ? error : undefined,
+            message: `Could not fetch this agent's earlier conversation from storage: ${error instanceof Error ? error.message : String(error)}` });
+        }
+      };
+      await restoreHistory(session);
       // One conversation, read as this agent hears it: its own replies stay its
       // own, everyone else's are labelled input (participants.ts). Historical
       // roles keep their own transcripts (and the shared confirmer transcript).
@@ -3695,6 +3709,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           // (rather than branching it), copying its native file into the selected
           // config home/world when necessary.
           session = spec.resumeFrom.sessionId;
+          await restoreHistory(session);
           let materialized =
             profile.provider === 'mock' || apiRail
               || profile.provider === 'opencode' || profile.provider === 'kimi' || profile.provider === 'grok'
@@ -3728,6 +3743,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           let srcProvider: string | undefined;
           const metaRaw = (await store.kvGet(`sessionmeta:${spec.resumeFrom.taskId}:${srcRole}`));
           if (metaRaw) { try { const m = JSON.parse(metaRaw); srcHome = m.home || undefined; srcProvider = m.provider || undefined; } catch { /* ignore */ } }
+          await restoreHistory(srcSession);
           let prepared = false;
           // "Fork from here": the session as it was at the end of one turn, from
           // the host's own copy (what came later never reaches this world).
@@ -3744,6 +3760,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           let uncut: string | undefined;
           if (cut?.last) {
             const end = await readTurnEnd(store, spec.resumeFrom.taskId, srcRole, cut.last);
+            if (end?.session !== srcSession) await restoreHistory(end?.session);
             const turnProvider = (end?.provider ?? srcProvider ?? profile.provider) as typeof profile.provider;
             const source = { provider: turnProvider, last: cut.last, ...(end ? { end } : {}), ...(srcSession ? { session: srcSession } : {}),
               ...(srcHome ? { srcHome } : {}), worldPath: worldWorkingDirectory(world.handle), seed: `${args.taskId}:${speaker}` };

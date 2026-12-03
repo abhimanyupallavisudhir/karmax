@@ -2,7 +2,7 @@
   "name": "tavya",
   "productName": "tavya",
   "desktopName": "tavya.desktop",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "tavya for Mac and Linux: the hosted console in its own window, with a tray, a global Ask shortcut and notifications.",
   "author": "tavya <hello@tavya.io>",
