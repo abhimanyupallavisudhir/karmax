@@ -1,7 +1,7 @@
 import type { Store } from '../store/db.js';
 import { PermissionRequests } from './permission-requests.js';
 import { AuthorizationRequests } from './authorization-requests.js';
-import { VaultItems } from '../autonomy/vault-items.js';
+import { VaultItems, releaseReferenceCopies } from '../autonomy/vault-items.js';
 import { CONNECTION_PREFIX, OPEN_CONNECTION, ignoreTaskConnectionRequests } from '../integrations/connection-requests.js';
 import { tasksWithPendingRepositoryAccess, withdrawRepositoryAccessRequests } from '../integrations/repository-access.js';
 import { ELICITATION_PREFIX, openElicitations, type McpElicitation } from './mcp-elicitations.js';
@@ -37,6 +37,8 @@ export async function settleTaskRequests(store: Store, organizationId: string, t
     (await store.appendEvent({ taskId, type: 'authorization.approval-dismissed', ts: Date.now(), payload: { requestId: request.id } }));
   }
   (await ignoreTaskConnectionRequests(store, taskId, TASK_SETTLED));
+  // Its copies of password-manager values, kept only to hide them from what it showed.
+  (await releaseReferenceCopies(store, taskId));
   // An MCP server's open questions expire: no call is left to answer.
   for (const row of (await store.kvEntries(`${ELICITATION_PREFIX}${taskId}:`))) {
     let r: McpElicitation;

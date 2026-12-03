@@ -174,7 +174,7 @@ import { deleteModelGateway, GATEWAY_PROXY_PATH, modelGatewaysView, saveModelGat
 import { proxyModelGateway } from './model-gateway-proxy.js';
 import type { Effort } from '../agent/effort.js';
 import { credPolicyKey, gatherCredentialSources, parsePolicy, readPolicyLayers, remapCredentialPolicy } from '../platform/credential-sources.js';
-import { ITEM_FIELDS, VaultItems, itemHandle, relatedVaultItems, searchVaultItems, weakensProtection } from '../autonomy/vault-items.js';
+import { ITEM_FIELDS, VaultItems, itemHandle, loosensPolicy, relatedVaultItems, searchVaultItems, weakensProtection } from '../autonomy/vault-items.js';
 import { MANAGER_NAMES, browseManager, getManager, linkManager, listManagers, managerView, unlinkManager } from '../autonomy/password-managers.js';
 import { INSTALLATION_SCOPE, organizationScope } from '../autonomy/vault-keys.js';
 import { pushEndpointAllowed, pushKeyBytes } from '../collaboration/web-push.js';
@@ -12427,8 +12427,11 @@ export class Gateway {
       const sharing = normalizeSharing(b.sharing ?? (prior || interactive ? undefined : { visibility: 'private' }), prior?.sharing ?? DEFAULT_SHARING);
       if (!interactive) {
         // An agent acting for the person may add a private item, update one, or narrow it; never widen.
+        // Nor add one from their password manager: it would read a secret it never knew, asking nobody.
+        if (b.reference !== undefined) return onlyYou('add an item from your password manager');
         const widens = prior ? widensSharing(prior.sharing!, sharing) ?? weakensProtection(prior, { policy: b.policy, domains })
-          : sharing.visibility === 'organization' || sharing.people || sharing.decides !== 'me' ? 'share it' : undefined;
+          : sharing.visibility === 'organization' || sharing.people || sharing.decides !== 'me' ? 'share it'
+          : loosensPolicy({ use: 'auto', reveal: 'ask' }, b.policy) ? 'loosen its policy' : undefined;
         if (widens) return onlyYou(widens);
       }
       const saved = await vault.save({

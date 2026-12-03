@@ -31,7 +31,7 @@ Each project and organization has a **wiki** of skills, memories and prompts tha
 Agents work with real accounts, within limits you set:
 
 - **Passwords**: logins, saved browser sessions and passkeys from the vault, or from a connected password manager.
-- **Your 1Password or Bitwarden, live**: link one on **Profile → Personal** (or, for the team, on the Passwords page) and add items from it. tavya reads an item from the password manager only when a task uses it and keeps no copy. 1Password needs a *service account* token (1Password → Developer → Service accounts) that can read only the vaults tavya should see. Bitwarden needs a *Secrets Manager machine account* access token, with read access to only the projects tavya should see, and your Bitwarden organization ID (in the Secrets Manager address, `…/sm/<ID>`).
+- **Your 1Password or Bitwarden, live**: link one on **Profile → Personal** (or, for the team, on the Passwords page) and add items from it. tavya reads an item from the password manager only when a task uses it, and keeps it only until that task ends, encrypted, so it can be hidden from the conversation. 1Password needs a *service account* token (1Password → Developer → Service accounts) that can read only the vaults tavya should see. Bitwarden needs a *Secrets Manager machine account* access token, with read access to only the projects tavya should see, and your Bitwarden organization ID (in the Secrets Manager address, `…/sm/<ID>`).
 - **Payments**: cards with a budget per task; spending above it waits for approval.
 - **Apps**: connected services (GitHub, Slack, Google…) through MCP or Composio.
 

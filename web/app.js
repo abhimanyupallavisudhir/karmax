@@ -29783,8 +29783,8 @@ async function openConnectorEditor(query, changed, app, existing, ownerProjectId
 // vault card ({ base, query, items: where an item is saved, ownerFor?(link) }).
 const MANAGER_NAMES = { '1password': '1Password', bitwarden: 'Bitwarden' };
 const MANAGER_TIPS = {
-  '1password': 'In 1Password, create a service account (Developer → Service accounts) that can read only the vaults tavya should see, and paste its token. tavya reads an item only at the moment a task uses it, and never keeps a copy.',
-  bitwarden: 'In Bitwarden Secrets Manager, create a machine account that can read only the projects tavya should see, then an access token for it. The organization ID is in the Secrets Manager address (…/sm/<ID>). tavya reads a secret only at the moment a task uses it, and never keeps a copy.',
+  '1password': 'In 1Password, create a service account (Developer → Service accounts) that can read only the vaults tavya should see, and paste its token. tavya reads an item only when a task uses it, and keeps it only until that task ends, encrypted, to hide it from what the task shows.',
+  bitwarden: 'In Bitwarden Secrets Manager, create a machine account that can read only the projects tavya should see, then an access token for it. The organization ID is in the Secrets Manager address (…/sm/<ID>). tavya reads a secret only when a task uses it, and keeps it only until that task ends, encrypted, to hide it from what the task shows.',
 };
 function managerRowsHtml(links) {
   const rows = links.map((link) => `<div class="setting-row manager-row" data-pm="${esc(link.id)}">
@@ -29852,7 +29852,7 @@ function pickFromManager(link, scope, onAdded) {
   overlay.className = 'modal-overlay';
   overlay.innerHTML = `<div class="modal-card manager-picker" role="dialog" aria-modal="true" aria-labelledby="pm-picker-title">
     <div class="vault-manager-head"><h2 class="vm-title" id="pm-picker-title">Add from ${esc(link.label)}</h2>
-      ${policyTip(`Each item you add is read from ${name} only when a task uses it. Its secret is never copied into ${siteName()}.`)}
+      ${policyTip(`Each item you add is read from ${name} only when a task uses it, and kept only until that task ends, encrypted, to hide it from what the task shows.`)}
       <span class="vm-spacer"></span><button type="button" class="icon-btn" data-pm-close aria-label="Close">×</button></div>
     <input class="vault-search pm-query" type="search" placeholder="Search ${esc(name)}…" aria-label="Search ${esc(name)}" />
     <div class="setting-rows ruled pm-results">Loading…</div>
@@ -29911,7 +29911,7 @@ function passwordsCard({ projectId } = {}) {
     </button>
 
     <div class="section-sub vault-import-h">Live from a password manager
-      ${policyTip(`Link 1Password or Bitwarden and add items from it: ${siteName()} reads each one from the password manager only when a task uses it, and never keeps a copy.${projectId ? ' A link made here is this project’s own.' : ''}`)}</div>
+      ${policyTip(`Link 1Password or Bitwarden and add items from it: ${siteName()} reads each one from the password manager only when a task uses it, and keeps it only until that task ends, encrypted, to hide it from what the task shows.${projectId ? ' A link made here is this project’s own.' : ''}`)}</div>
     <div class="setting-rows ruled vault-managers">Loading…</div>
 
     ${projectId ? '' : `<div class="section-sub vault-import-h">Import from a password manager
