@@ -13,7 +13,7 @@ import type { AgentActivity } from '../domain/types.js';
  *
  * So the answer is every text segment after the agent's last piece of work.
  * The calls that hand the turn over (open_pr, pause, signal_completion, an
- * ask) or record it (update_todo, create_review_info, notify) are not work,
+ * ask) or record it (update_status, create_review_info, notify) are not work,
  * nor is the harness looking such a tool up or keeping its own to-do list:
  * text on either side of them is one answer. Any other tool, command, file
  * edit, search or sub-agent the agent starts begins new work, and the text
@@ -81,7 +81,7 @@ const HARNESS_BOOKKEEPING = new Set(['ToolSearch', 'TodoWrite', 'TaskCreate', 'T
 /** tavya's tools that end, ask from or record a turn rather than do its work. */
 export const HAND_OVER_TOOLS = new Set([
   'open_pr', 'pause', 'signal_completion', 'confirm_decision', 'raise_to_parent', 'wait_for_subtasks',
-  'escalate_to_human', 'escalate', 'update_todo', 'create_review_info', 'notify',
+  'escalate_to_human', 'escalate', 'update_status', 'update_todo', 'create_review_info', 'notify',
 ]);
 
 /**

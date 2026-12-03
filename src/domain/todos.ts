@@ -1,20 +1,46 @@
 /**
- * A task's to-do list (wiki features/task-todos): what the agent still has to
- * do for the people it works for, and what it needs from them. One list per
- * task, kept by the agent (`update_todo`) and ticked by people in the task's
- * sidebar. Pure: the store keeps rows, the API decides who may change what.
+ * A task's Status card (wiki features/task-status; it began as the to-do
+ * list, so its code keeps the `todo` names): the one durable summary of what
+ * the people the task works for need to know now, because what matters keeps
+ * getting buried in the agent's messages. Four sections: **Needs you** (steps
+ * a person takes outside tavya, beside every ask the task makes, derived),
+ * **Answers** (the person's questions and their current answer), **Info**
+ * (plans, designs, trade-offs) and **Agent's work** (one user-facing item per
+ * thing asked for, with a status). Each item is a short title and an optional
+ * markdown body, updated in place. Pure: the store keeps rows, the API
+ * decides who may change what.
  *
  * It lives in the database, not in workflow state: people edit it while the
  * workflow is parked, finished or replaying, and no workflow reads it, so it
  * needs no signal, query or `patched()` branch, and every workflow kind gets
- * it at once (wiki features/task-todos § Where it lives).
+ * it at once (wiki features/task-status § Where it lives).
  */
 
 import type { DecisionKind } from './decision-kinds.js';
 
-/** `you`: whoever the task waits on (normally its creator). `agent`: its agents. */
+/** `you`: whoever the task waits on (normally its creator). `agent`: its agents.
+ *  Kept for callers from before sections: `you` is the Needs-you section, `agent` every other. */
 export type TodoOwner = 'you' | 'agent';
 export const TODO_OWNERS: readonly TodoOwner[] = ['you', 'agent'];
+
+/** The card's sections, in reading order. */
+export type StatusSection = 'you' | 'answers' | 'info' | 'work';
+export const STATUS_SECTIONS: readonly StatusSection[] = ['you', 'answers', 'info', 'work'];
+export const STATUS_SECTION_LABELS: Record<StatusSection, string> = { you: 'Needs you', answers: 'Answers', info: 'Info', work: "Agent's work" };
+/** Who may add to a section: people never write the agent's answers. */
+export const PERSON_SECTIONS: readonly StatusSection[] = ['you', 'info', 'work'];
+
+/** Where an item of the agent's work is. `blocked` says what it waits on; `dropped` why. */
+export type WorkStatus = 'todo' | 'working' | 'blocked' | 'done' | 'dropped';
+export const WORK_STATUSES: readonly WorkStatus[] = ['todo', 'working', 'blocked', 'done', 'dropped'];
+export const WORK_STATUS_LABELS: Record<WorkStatus, string> = { todo: 'Not started', working: 'Working', blocked: 'Blocked', done: 'Done', dropped: 'Dropped' };
+
+/** Seen items older than this fold into the card's Archive (a permanent task's card stays short). */
+export const STATUS_ARCHIVE_AFTER_MS = 14 * 24 * 60 * 60 * 1000;
+/** A blocked or dropped item's one line; an Info sub-section's name; the agent's "Now". */
+export const STATUS_NOTE_MAX = 120;
+export const STATUS_GROUP_MAX = 40;
+export const STATUS_NOW_MAX = 120;
 
 /** Who made a change: `user:<id>` (a person), `agent` (one of the task's own
  * agents) or `task:<id>` (another task's agent, as messages name it). */
@@ -29,15 +55,38 @@ export interface TodoItem {
   title: string;
   /** How, why, links, a list: markdown, drawn by the console's renderer. */
   body?: string;
+  /** Its section on the card. */
+  section: StatusSection;
+  /** `you` for the Needs-you section, else `agent` (what callers from before sections read). */
   owner: TodoOwner;
+  /** Agent's work: where it is (Not started … Done, Dropped). A Needs-you
+   *  step put aside (dismissed) is `dropped`. Answers and Info have none. */
+  status?: WorkStatus;
+  /** Info: the custom sub-section it is listed under ("Trade-offs"). */
+  group?: string;
+  /** Blocked: what it waits on, in a line; Dropped: why. */
+  note?: string;
+  /** Blocked: the item of this card (a Needs-you step, a request) or the task
+   *  (`#12`, `task_…`) it waits on, which the card links. */
+  waitsOn?: string;
   /** Its place in its group (people drag it); ties fall back to age. */
   position?: number;
+  /** Needs you: ticked. Agent's work: status `done`. */
   done: boolean;
   doneBy?: TodoActor;
   doneAt?: number;
   createdBy: TodoActor;
   createdAt: number;
   updatedAt: number;
+  /** When what a reader sees of it last changed (title, body, section,
+   *  status, note): seen before that, it is unseen again ("Updated"). A
+   *  reorder is not a change. */
+  changedAt: number;
+  /** When an agent last wrote it: the message of that moment is where it came from. */
+  sourceAt?: number;
+  /** Seen by everyone as of then: items finished before the card had seen
+   *  marks, so a long list does not come back as new. */
+  seenAllAt?: number;
 }
 
 /** A row as the store keeps it: deleted rows stay until the agent was told. */
@@ -49,13 +98,13 @@ export interface TodoRow extends TodoItem {
 }
 
 /** What a person did to an item, merged into the one thing the agent must hear. */
-export type TodoChange = 'added' | 'edited' | 'ticked' | 'unticked' | 'deleted';
+export type TodoChange = 'added' | 'edited' | 'ticked' | 'unticked' | 'deleted' | 'dismissed';
 
 /**
  * What a task waits on from people, read from the ask itself: a form or
  * question an agent asked, each kind of request task #1093 sorted (Allow,
  * vault, Connect, spend, repository access…) and a Review (wiki
- * features/task-todos § Derived "You" items). Listed with the "You" items,
+ * features/task-status § Derived "You" items). Listed with the "You" items,
  * read-only. The catalogue: src/domain/decision-kinds.ts.
  */
 export type TodoAskKind = DecisionKind;
@@ -92,6 +141,27 @@ export interface TodoItemView extends TodoItem {
   dismissRoute?: TodoRoute;
   /** Put aside without an answer ("Not now"): folded with the done ones. */
   dismissed?: { by: string; at: number; byLabel?: string };
+  /** For this reader (seen is per person): whether it is new to them. Only
+   *  Answers, Info and finished work are seen; `updated`: they had seen it,
+   *  and it changed since. */
+  unseen?: boolean;
+  updated?: boolean;
+  /** When this reader saw it (or put it away: `put away`), and whether that
+   *  was long enough ago (or put away) to fold it into the Archive. */
+  seenAt?: number;
+  putAway?: boolean;
+  archived?: boolean;
+  /** The message it came from: the agent's message written as it wrote the item. */
+  from?: { messageId: string; at: number };
+}
+
+/** The line at the top of the card the agent may set: what it does, waits on or is blocked on. */
+export interface StatusNow {
+  text: string;
+  at: number;
+  /** The task's state when it was written (`stage/status/wait kind`): it
+   *  stands while that state does; after, the card says the state itself. */
+  state: string;
 }
 
 /** `GET /api/tasks/:id/todos`, and `todos` on the task's view. */
@@ -102,6 +172,10 @@ export interface TodoList {
   /** The task, or its pull requests' records (several-branch tasks), whose
    *  Review waits on the reader now: what the card's Confirm acts on. */
   reviewsForYou: string[];
+  /** The agent's own "Now" line, when it set one. */
+  now?: StatusNow;
+  /** Items new to this reader (Answers, Info, finished work), for the card's header. */
+  unseen?: number;
 }
 
 /** A title is a line; anything longer goes in the body. */
@@ -157,16 +231,91 @@ export function todoOwner(raw: unknown): TodoOwner {
   throw new TypeError('owner must be "you" or "agent"');
 }
 
-/** The list in its reading order: "You" first, then "Agent"; open items
- *  before done ones; in the order people put them, else oldest first. */
+const SECTION_NAMES: Record<string, StatusSection> = {
+  you: 'you', 'needs-you': 'you', 'needs you': 'you', answers: 'answers', answer: 'answers', info: 'info', work: 'work', agent: 'work',
+};
+/** A section by its name (or an `owner` from before sections: you → Needs you, agent → Agent's work). */
+export function statusSection(raw: unknown): StatusSection {
+  const section = typeof raw === 'string' ? SECTION_NAMES[raw.trim().toLowerCase()] : undefined;
+  if (section) return section;
+  throw new TypeError('section must be "you" (Needs you), "answers", "info" or "work" (Agent\'s work)');
+}
+export const sectionOwner = (section: StatusSection): TodoOwner => (section === 'you' ? 'you' : 'agent');
+
+const STATUS_NAMES: Record<string, WorkStatus> = {
+  todo: 'todo', 'not-started': 'todo', 'not started': 'todo', working: 'working', 'in-progress': 'working', blocked: 'blocked', done: 'done', dropped: 'dropped',
+};
+export function workStatus(raw: unknown): WorkStatus {
+  const status = typeof raw === 'string' ? STATUS_NAMES[raw.trim().toLowerCase()] : undefined;
+  if (status) return status;
+  throw new TypeError('status must be "todo" (Not started), "working", "blocked", "done" or "dropped"');
+}
+
+/** One short line, or '' / null to clear it. */
+export function statusLine(raw: unknown, name: string, max: number): string | undefined {
+  if (raw === null || raw === '') return undefined;
+  if (typeof raw !== 'string') throw new TypeError(`${name} must be a string`);
+  const line = raw.replace(/\s+/g, ' ').trim();
+  if ([...line].length > max) throw new TypeError(`${name} must be at most ${max} characters: one line`);
+  return line || undefined;
+}
+
+/** What a blocked item waits on: an item of the card (its id) or a task (`#12`, `task_…`). */
+export function statusWaitsOn(raw: unknown): string | undefined {
+  if (raw === null || raw === '') return undefined;
+  if (typeof raw === 'string' && /^(?:#\d{1,9}|task_[A-Za-z0-9]{4,40}|[A-Za-z0-9][A-Za-z0-9._:-]{0,99})$/.test(raw.trim())) return raw.trim();
+  throw new TypeError('waits_on must be an item id of this card (a Needs-you step or request) or a task (#12 or its id)');
+}
+
+/** Ticked, finished, or put aside: not open any more. */
+export const todoClosed = (item: Pick<TodoItem, 'done' | 'status'>): boolean => item.done || item.status === 'dropped';
+
+/** Whether a reader marks it seen: Answers and Info always, the agent's work once it is finished (done or dropped). */
+export const seeable = (item: Pick<TodoItem, 'section' | 'status'>): boolean =>
+  item.section === 'answers' || item.section === 'info' || (item.section === 'work' && (item.status === 'done' || item.status === 'dropped'));
+
+/** A reader's mark on an item: seen at `at`, or put away (dismissed for them). */
+export interface SeenMark { at: number; putAway?: boolean }
+
+/**
+ * How one reader sees an item (seen is per person, wiki features/task-status
+ * § Seen): seen if they marked it since it last changed (or everyone did:
+ * `seenAllAt`); `updated` if their mark is older than its last change;
+ * archived when seen 14 days ago, or put away. A Needs-you item is never
+ * seen: it is done or not, for everyone.
+ */
+export function seenState(item: Pick<TodoItem, 'section' | 'status' | 'changedAt' | 'seenAllAt'>, mark: SeenMark | undefined, now: number):
+  { unseen: boolean; updated: boolean; seenAt?: number; putAway?: boolean; archived: boolean } {
+  if (item.section === 'you') return { unseen: false, updated: false, archived: false };
+  const own = mark && mark.at >= item.changedAt ? mark : undefined;
+  const everyone = item.seenAllAt != null && item.seenAllAt >= item.changedAt ? item.seenAllAt : undefined;
+  const putAway = !!own?.putAway;
+  const seenAt = own ? own.at : everyone;
+  const seen = putAway || (seeable(item) && seenAt != null);
+  const before = !!mark || item.seenAllAt != null;
+  return { unseen: seeable(item) && !seen, updated: !seen && before && (mark ? mark.at < item.changedAt : true) && seeable(item),
+    ...(seen && seenAt != null ? { seenAt } : {}), ...(putAway ? { putAway } : {}),
+    archived: putAway || (seen && seenAt != null && now - seenAt > STATUS_ARCHIVE_AFTER_MS) };
+}
+
+/** The agent's message an item came from: the first it wrote at or after the item (its reply of that moment). */
+export function sourceMessage(sourceAt: number | undefined, messages: ReadonlyArray<{ id?: string; role?: string; ts?: number }>): { messageId: string; at: number } | undefined {
+  if (sourceAt == null) return undefined;
+  const message = messages.find((candidate) => candidate.role === 'agent' && candidate.id && (candidate.ts ?? 0) >= sourceAt);
+  return message ? { messageId: message.id!, at: message.ts! } : undefined;
+}
+
+/** The card in its reading order: by section (Needs you, Answers, Info,
+ *  Agent's work); open items before closed ones; in the order people put
+ *  them, else oldest first. */
 export function sortTodos<T extends TodoItem>(items: readonly T[]): T[] {
-  const rank = (item: TodoItem) => (item.owner === 'you' ? 0 : 2) + (item.done ? 1 : 0);
+  const rank = (item: TodoItem) => STATUS_SECTIONS.indexOf(item.section) * 2 + (todoClosed(item) ? 1 : 0);
   const place = (item: TodoItem) => item.position ?? Number.MAX_SAFE_INTEGER;
   return [...items].sort((a, b) => rank(a) - rank(b) || place(a) - place(b) || a.createdAt - b.createdAt || a.id.localeCompare(b.id));
 }
 
 export const openTodos = <T extends TodoItem>(items: readonly T[], owner?: TodoOwner): T[] =>
-  items.filter((item) => !item.done && (!owner || item.owner === owner));
+  items.filter((item) => !todoClosed(item) && (item.section === 'you' || item.section === 'work') && (!owner || item.owner === owner));
 
 /**
  * The notice an item keeps after another change by a person, before the
@@ -175,30 +324,32 @@ export const openTodos = <T extends TodoItem>(items: readonly T[], owner?: TodoO
  * again is no news at all; added then deleted is dropped entirely (`drop`).
  */
 export function mergedNotice(previous: TodoChange | undefined, next: TodoChange): TodoChange | undefined | 'drop' {
-  if (previous === 'added') return next === 'deleted' ? 'drop' : 'added';
+  if (previous === 'added') return next === 'deleted' ? 'drop' : next === 'dismissed' ? 'dismissed' : 'added';
   if (next === 'deleted') return 'deleted';
   if ((previous === 'ticked' && next === 'unticked') || (previous === 'unticked' && next === 'ticked')) return undefined;
   if (previous === 'edited' && (next === 'ticked' || next === 'unticked')) return next;
   return next;
 }
 
-const VERB: Record<TodoChange, string> = { added: 'added', edited: 'edited', ticked: 'ticked off', unticked: 'unticked', deleted: 'deleted' };
+const VERB: Record<TodoChange, string> = { added: 'added', edited: 'changed', ticked: 'ticked off', unticked: 'unticked', deleted: 'deleted', dismissed: 'dismissed' };
 
-/** The quiet note an agent gets on its next turn: what people changed. */
-export function todoNoticeText(rows: ReadonlyArray<Pick<TodoRow, 'id' | 'title' | 'body' | 'owner' | 'done' | 'notice'> & { byLabel?: string }>): string | undefined {
+/** The quiet note an agent gets on its next turn: what people changed on the Status card. */
+export function todoNoticeText(rows: ReadonlyArray<Pick<TodoRow, 'id' | 'title' | 'body' | 'owner' | 'done' | 'notice'> & Partial<Pick<TodoRow, 'section' | 'status' | 'note'>> & { byLabel?: string }>): string | undefined {
   const lines = rows.filter((row) => row.notice).map((row) => {
-    const state = row.notice === 'added' && row.done ? ', already done' : '';
+    const section = row.section ?? (row.owner === 'you' ? 'you' : 'work');
+    const status = section === 'work' && row.status ? `, ${WORK_STATUS_LABELS[row.status]}${row.note ? `: ${row.note}` : ''}`
+      : row.notice === 'added' && row.done ? ', already done' : '';
     // What a person wrote in a body is part of what they asked.
     const body = row.body && (row.notice === 'added' || row.notice === 'edited') ? `\n  ${row.body.split('\n').join('\n  ')}` : '';
-    return `- ${row.byLabel || 'Someone'} ${VERB[row.notice!]} "${row.title}" (${row.owner}, id ${row.id}${state})${body}`;
+    return `- ${row.byLabel || 'Someone'} ${VERB[row.notice!]} "${row.title}" (${STATUS_SECTION_LABELS[section]}, id ${row.id}${status})${body}`;
   });
-  return lines.length ? `To-do list changes since your last turn:\n${lines.join('\n')}` : undefined;
+  return lines.length ? `Status card changes since your last turn:\n${lines.join('\n')}` : undefined;
 }
 
-/** What open_pr tells an agent that leaves its own items open. Never a refusal. */
+/** What open_pr tells an agent that leaves its own work open. Never a refusal. */
 export function openAgentTodosNote(items: readonly TodoItem[]): string | undefined {
-  const open = openTodos(items, 'agent');
+  const open = items.filter((item) => item.section === 'work' && !todoClosed(item) && !('kind' in item && item.kind));
   if (!open.length) return undefined;
-  return `Your to-do list still has ${open.length} open agent item${open.length === 1 ? '' : 's'}: ${open.map((item) => `"${item.title}" (${item.id})`).join(', ')}. `
-    + 'Tick those that are done, delete those no longer needed (update_todo), or say in your reply why they stay open.';
+  return `Your Status card still has ${open.length} item${open.length === 1 ? '' : 's'} of your work not done: ${open.map((item) => `"${item.title}" (${item.id}, ${WORK_STATUS_LABELS[item.status ?? 'todo']})`).join(', ')}. `
+    + 'Set each to done, dropped (with a note why) or blocked (with what it waits on) with update_status, or say in your reply why it stays open.';
 }

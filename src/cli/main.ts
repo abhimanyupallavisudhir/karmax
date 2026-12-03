@@ -59,14 +59,16 @@ Tasks
   task files [<task>] [path]             A task's files, read-only, from its latest state (live, else as
   task cat [<task>] <path>               last saved, else its branch); never wakes it [--attempt <n>]
   task grep [<task>] <pattern> [path]    … [--offset <line> --limit <lines>] for cat
-  todo [<task>]                          The task's to-do list: what its agent does, what it waits on from you
-                                         (its questions and requests too, with where to answer them)
-  todo show [<task>] <id>                One item in full, its markdown body
-  todo add [<task>] <title> [--you]      Add one (for the agent; --you: for you) [--body <md>|--body-file <f>]
-  todo edit [<task>] <id> [--title <t>] [--body <md>|--body-file <f>]   Change one you added
-  todo done|undo|rm [<task>] <id>        Tick it off, untick it, or delete one you added
-  todo order [<task>] <id>…              Put these first, in this order
-  todo dismiss [<task>] <id>             Ignore a request, or put a question aside (Not now)
+  task status [<task>] [--all]           The task's Status card: Needs you, Answers, Info, the agent's work (also: todo)
+  task status show [<task>] <id>         One item in full, its markdown body
+  task status add [<task>] <title> [--you|--info]   Add one (default the agent's work) [--body <md>|--body-file <f>]
+  task status edit [<task>] <id> [--title <t>] [--body <md>|--body-file <f>]   Change one you added
+  task status set [<task>] <id> <status> Work status: todo|working|blocked|done|dropped [--note <line>] [--waits-on <id|#N>]
+  task status done|undo|rm [<task>] <id> Tick a step, untick it, or delete one you added
+  task status seen|unseen [<task>] <id>… Mark seen, or new again (--all: everything new)
+  task status now [<task>] <text>        Set the Now line ('' clears it)
+  task status order [<task>] <id>…       Put these first, in this order
+  task status dismiss [<task>] <id>      Ignore a request, put a question or step aside, put an item away
   bookmark [<task>]                      Its bookmarked messages (shared; also under Artifacts in Files)
   bookmark show|add|rm [<task>] <message-id> [--role <agent>]   Read one in full, bookmark a message, or remove one
   emit <type> [-d <json>|@file|@-]       Record a project event; tasks waiting on it start runs
@@ -110,6 +112,7 @@ const OPTIONS = {
   type: { type: 'string' }, site: { type: 'string', multiple: true }, user: { type: 'string' }, private: { type: 'boolean' },
   visible: { type: 'string' }, own: { type: 'string' }, decides: { type: 'string' }, unshare: { type: 'string' }, 'bitwarden-org': { type: 'string' },
   limit: { type: 'string' }, currency: { type: 'string' }, always: { type: 'boolean' },
+  info: { type: 'boolean' }, section: { type: 'string' }, note: { type: 'string' }, 'waits-on': { type: 'string' },
   computer: { type: 'string' }, cpu: { type: 'string' }, memory: { type: 'string' }, disk: { type: 'string' }, region: { type: 'string' }, network: { type: 'string' }, 'max-price': { type: 'string' },
 } as const;
 

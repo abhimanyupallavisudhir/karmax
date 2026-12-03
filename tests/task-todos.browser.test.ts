@@ -16,13 +16,14 @@ import { KarmaxApi } from '../src/platform/api.js';
 import { seedProfiles } from '../src/agent/profiles.js';
 
 /**
- * A task's to-do card against the real gateway, API and store (wiki
- * features/task-todos): what the agent adds shows in the rail, a person ticks
- * and adds items there, another tab sees it without a reload, and once the
- * list is done and the Review waits on them, the card's Confirm PR is the
- * Review's own Confirm signal.
+ * A task's Status card against the real gateway, API and store (wiki
+ * features/task-status): what the agent writes shows in the rail by section,
+ * a person ticks, marks seen and adds items there, another tab sees it
+ * without a reload, the old /todos routes still answer, and once nothing is
+ * open and the Review waits on them, the card's Confirm PR is the Review's own
+ * Confirm signal.
  */
-it('ticks, adds and confirms from the to-do card through the real API, live in a second tab', async () => {
+it('ticks, marks seen, adds and confirms from the Status card through the real API, live in a second tab', async () => {
   const priorHome = process.env.KARMAX_HOME;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-todos-'));
   process.env.KARMAX_HOME = dir;
@@ -39,13 +40,15 @@ it('ticks, adds and confirms from the to-do card through the real API, live in a
   const task = await store.createTask({ projectId: project.id, title: 'Ship the release', workflow: 'software-dev', workflowVersion: '1.30.0',
     params: { prompt: 'Ship the release', 'agent:do': { provider: 'mock' } } });
   const base = { taskId: task.id, title: task.title, workflow: 'software-dev', branch: `tavya/${task.id}`, targetBranch: 'main', state: {},
-    messages: [{ id: 'm0', role: 'user', text: 'Ship the release', ts: 1 }, { id: 'a1', role: 'agent', text: 'Working on it.', ts: 2 }] } as any;
+    messages: [{ id: 'm0', role: 'user', text: 'Ship the release', ts: 1 }, { id: 'a1', role: 'agent', text: 'Working on it.', ts: Date.now() + 60_000 }] } as any;
   await store.saveView(task.id, { ...base, stage: 'do', status: 'active', updatedAt: 10,
     actions: [{ name: 'followUp', kind: 'signal', label: 'Send follow-up', enabled: true }, { name: 'cancel', kind: 'signal', label: 'Cancel', enabled: true, danger: true }] });
   const agent = (await tokens.mint({ taskId: task.id, profileId: 'do', role: 'do', principal: `task-agent:${task.id}`, projectId: project.id,
     ceiling: ['task:read', 'task:conversation:message'] as any, grantorCaps: ['task:read', 'task:conversation:message'] as any })).token;
-  await api.addTodo(agent, task.id, { id: 'notes', text: 'Write the release notes' });
+  await api.addTodo(agent, task.id, { id: 'notes', text: 'Write the release notes', status: 'working' });
   await api.addTodo(agent, task.id, { id: 'tag', text: 'Tag the release' });
+  await api.addTodo(agent, task.id, { id: 'domain', title: 'Which domain does it ship on?', section: 'answers', body: '**release.example.com**' });
+  await api.addTodo(agent, task.id, { id: 'dns', title: 'Add the DNS record', section: 'you', body: 'At your registrar: `TXT _verify abc`.' });
   const bus = new KarmaxBus();
   store.onEventRecorded((event) => bus.emit(event));
   const gateway = await Gateway.create({ store, tokens, worlds, client, api, authorization, bus,
@@ -62,27 +65,48 @@ it('ticks, adds and confirms from the to-do card through the real API, live in a
     const url = `${running.url}/personal/release/tasks/${task.num}`;
     await page.goto(url);
     await other.goto(url);
-    const card = page.locator('#task-todos');
+    const card = page.locator('#task-status');
     await card.locator('.todo-text', { hasText: 'Tag the release' }).waitFor();
-    expect(await card.locator('.todo-group[data-owner="agent"] .todo-text').allInnerTexts()).toEqual(['Write the release notes', 'Tag the release']);
+    expect(await card.locator('.status-sh > span:first-child').allInnerTexts()).toEqual(['Needs you', 'Answers', "Agent's work"]);
+    expect(await card.locator('.status-sec[data-section="work"] .todo-text').allInnerTexts()).toEqual(['Write the release notes', 'Tag the release']);
+    expect(await card.locator('.status-sec[data-section="work"] .status-glyph').evaluateAll((els) => els.map((el) => el.getAttribute('title')))).toEqual(['Working', 'Not started']);
+    expect(await card.locator('.status-new').innerText()).toBe('1');
+    // Each item says which message it came from, and the message links back.
+    await page.locator('.msg-status-link').first().waitFor();
 
-    // A person ticks one: saved, and the other tab follows without a reload.
-    await card.locator('[data-todo-tick="notes"]').click();
-    await expect.poll(async () => (await api.listTodos(agent, task.id)).items.find((entry) => entry.id === 'notes')?.doneBy).toMatch(/^user:/);
-    await other.locator('#task-todos #todo-done-toggle', { hasText: '1 done' }).waitFor();
+    // A person ticks their step: saved, and the other tab follows without a reload.
+    await card.locator('[data-todo-tick="dns"]').click();
+    await expect.poll(async () => (await api.listTodos(agent, task.id)).items.find((entry) => entry.id === 'dns')?.doneBy).toMatch(/^user:/);
+    await other.locator('#task-status [data-status-fold="seen:you"]', { hasText: '1 done' }).waitFor();
 
-    // …and adds one of their own, for the agent.
+    // …marks the answer seen (crossed out, under "1 seen"), for them alone…
+    await card.locator('[data-status-seen="domain"]').click();
+    await card.locator('[data-status-fold="seen:answers"]', { hasText: '1 seen' }).waitFor();
+    expect(await card.locator('.status-new').count()).toBe(0);
+
+    // …and adds one of their own, for the agent, from the overlay.
     await card.locator('#todo-plus').click();
-    await card.locator('#todo-new').fill('Announce it on the blog');
-    await card.locator('#todo-new').press('Enter');
+    const overlay = page.locator('#status-overlay');
+    await overlay.locator('[data-todo-editor="add"] [data-todo-field="title"]').fill('Announce it on the blog');
+    await overlay.locator('[data-todo-editor="add"] [data-todo-field="title"]').press('Enter');
     await expect.poll(async () => (await api.listTodos(agent, task.id)).items.map((entry) => entry.title)).toContain('Announce it on the blog');
-    await other.locator('#task-todos .todo-text', { hasText: 'Announce it on the blog' }).waitFor();
-    // The agent hears both on its next turn, quietly.
-    expect(await api.takeTodoNotice(task.id)).toMatch(/ticked off "Write the release notes"[\s\S]*added "Announce it on the blog"/);
-    expect(signals).toEqual([]);
+    await page.keyboard.press('Escape');
+    await other.locator('#task-status .todo-text', { hasText: 'Announce it on the blog' }).waitFor();
+    // Ticking the last step that waited on them told the agent at once (its "I did it"); the rest is a quiet note on its next turn.
+    expect(signals.map((signal) => [signal.name, signal.payload?.text])).toEqual([['followUp', expect.stringMatching(/^Ticked off "Add the DNS record": nothing else on the Status card waits on me/)]]);
+    expect(await api.takeTodoNotice(task.id)).toMatch(/added "Announce it on the blog"/);
+    signals.length = 0;
+
+    // The old route still answers: /todos is /status.
+    const routes = await page.evaluate(async (id) => {
+      const status = await (await fetch(`/api/tasks/${id}/status`)).json() as { items: unknown[] };
+      const todos = await (await fetch(`/api/tasks/${id}/todos`)).json() as { items: unknown[] };
+      return [status.items.length, todos.items.length];
+    }, task.id);
+    expect(routes[0]).toBe(routes[1]);
 
     // The agent finishes and opens its PR; the Review waits on this person.
-    for (const entry of (await api.listTodos(agent, task.id)).items) await api.updateTodo(agent, task.id, entry.id, { done: true });
+    for (const entry of (await api.listTodos(agent, task.id)).items.filter((item) => item.section === 'work')) await api.updateTodo(agent, task.id, entry.id, { status: 'done' });
     await store.saveView(task.id, { ...base, stage: 'review', status: 'waiting', waitingFor: { kind: 'human', audience: ['@creator'] }, updatedAt: 20,
       actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm PR', enabled: true }, { name: 'cancel', kind: 'signal', label: 'Cancel', enabled: true, danger: true }] });
     await page.reload();
@@ -90,7 +114,7 @@ it('ticks, adds and confirms from the to-do card through the real API, live in a
     await confirm.waitFor();
     expect(await confirm.innerText()).toBe('Confirm PR');
     const screenshots = process.env.KARMAX_SCREENSHOT_DIR;
-    if (screenshots) await page.locator('#tp-rail').screenshot({ path: path.join(screenshots, 'task-todos-confirm.png') });
+    if (screenshots) await page.locator('#tp-rail').screenshot({ path: path.join(screenshots, 'task-status-confirm.png') });
     await confirm.click();
     await expect.poll(() => signals.map((signal) => signal.name)).toEqual(['confirm']);
     expect(await page.locator('.toast').first().textContent()).toContain('Confirmed');

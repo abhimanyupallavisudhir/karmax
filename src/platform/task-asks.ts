@@ -31,7 +31,7 @@ export type DecideRequest = (raw: RawRequest) => Promise<Pick<RequestRecord, 'ma
 /**
  * A task's requests of people, every kind of task #1093's catalogue
  * (src/domain/decision-kinds.ts), as its to-do list's "You" items read them
- * (wiki features/task-todos § Derived "You" items). The kinds and states are
+ * (wiki features/task-status § Derived "You" items). The kinds and states are
  * those #1119's openTaskRequests counts as an ask: permission requests;
  * credential, authorization and repository-access requests not ignored; open
  * app connections; spend requests waiting on approval or funding. Read from

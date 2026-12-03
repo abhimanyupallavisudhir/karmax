@@ -2,7 +2,7 @@
  * Every kind of decision a task can wait on from people: the catalogue task
  * #1093 sorted (SPEC §8, "Each kind of request, and who decides it"), plus
  * the questions agents ask. One list, so that each kind reaches a person's
- * to-do list (wiki features/task-todos § Derived "You" items) and a kind added
+ * to-do list (wiki features/task-status § Derived "You" items) and a kind added
  * later cannot be missed: tests/decision-kinds.test.ts walks it, and fails on
  * a kind without a to-do mapping or a request event no kind covers.
  */

@@ -557,8 +557,10 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (p === '/api/events' && !read) return 'task:create';
   if (/^\/api\/project-events\/[^/]+$/.test(p)) return 'task:event:read';
   if (/^\/api\/tasks\/[^/]+\/follow-up-triggers(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:edit';
-  // A task's to-do list (wiki features/task-todos): whoever may message it may change it.
-  if (/^\/api\/tasks\/[^/]+\/todos(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:conversation:message';
+  // A task's Status card (wiki features/task-status; /todos is its name from before): whoever may
+  // message it may change it; whoever reads it marks what they have seen (their own read state).
+  if (/^\/api\/tasks\/[^/]+\/(?:status|todos)\/seen$/.test(p)) return 'task:read';
+  if (/^\/api\/tasks\/[^/]+\/(?:status|todos)(?:\/[^/]+(?:\/dismiss)?)?$/.test(p)) return read ? 'task:read' : 'task:conversation:message';
   // A task's bookmarks (wiki features/bookmarks): shared pins, changed by whoever may message it.
   if (/^\/api\/tasks\/[^/]+\/bookmarks(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:conversation:message';
   // An MCP server's question to a person (wiki features/mcp-elicitation): whoever reads the task sees it;
@@ -6638,14 +6640,21 @@ export class Gateway {
           return this.json(res, 201, await api.runStoreTask(token, storeMatch[1]!, storeMatch[2], overrides));
         }
       }
-      const todosMatch = p.match(/^\/api\/tasks\/([^/]+)\/todos(?:\/([^/]+))?(\/dismiss)?$/);
+      // A task's Status card (wiki features/task-status); /todos is the same, its name from before.
+      const todosMatch = p.match(/^\/api\/tasks\/([^/]+)\/(?:status|todos)(?:\/([^/]+))?(\/dismiss)?$/);
       if (todosMatch) {
         const taskId = todosMatch[1]!;
         const itemId = todosMatch[2] ? decodeURIComponent(todosMatch[2]) : undefined;
         if (todosMatch[3]) {
           if (itemId && method === 'POST') return this.json(res, 200, await api.dismissTodo(token, taskId, itemId));
-          return this.json(res, 405, { error: 'POST /api/tasks/:id/todos/:itemId/dismiss' });
+          return this.json(res, 405, { error: 'POST /api/tasks/:id/status/:itemId/dismiss' });
         }
+        // (No item is POSTed or PUT by its id, so these two names never hide one.)
+        if (itemId === 'seen' && method === 'POST') {
+          const body = await this.body(req);
+          return this.json(res, 200, await api.markTodosSeen(token, taskId, body.ids, body.seen !== false));
+        }
+        if (itemId === 'now' && method === 'PUT') return this.json(res, 200, await api.setStatusNow(token, taskId, (await this.body(req)).text));
         if (!itemId && method === 'GET') return this.json(res, 200, await api.listTodos(token, taskId));
         if (!itemId && method === 'PUT') return this.json(res, 200, await api.orderTodos(token, taskId, (await this.body(req)).order));
         if (!itemId && method === 'POST') {

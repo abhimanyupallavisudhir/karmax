@@ -1,14 +1,16 @@
 import { newId } from '../util/id.js';
 import { ValidationError, NotFoundError, CapabilityError } from './errors.js';
 import {
-  OWN_AGENT, TODO_ITEMS_MAX, mergedNotice, openTodos, sortTodos, todoBody, todoNoticeText, todoOwner, todoTitle, validTodoId,
-  type TodoActor, type TodoChange, type TodoItem, type TodoItemView, type TodoList, type TodoOwner, type TodoRoute, type TodoRow,
+  OWN_AGENT, PERSON_SECTIONS, STATUS_GROUP_MAX, STATUS_NOTE_MAX, STATUS_NOW_MAX, STATUS_SECTION_LABELS, TODO_ITEMS_MAX, mergedNotice, openTodos, seenState, seeable,
+  sectionOwner, sortTodos, sourceMessage, statusLine, statusSection, statusWaitsOn, todoBody, todoClosed, todoNoticeText, todoTitle, validTodoId, workStatus,
+  type SeenMark, type StatusNow, type StatusSection, type TodoActor, type TodoChange, type TodoItem, type TodoItemView, type TodoList, type TodoRoute, type TodoRow,
+  type WorkStatus,
 } from '../domain/todos.js';
 import { conversationAsks, requestAsks, withDismissals, type AskDismissals, type RequestRecord, type TodoAsk } from '../domain/task-asks.js';
 import type { ChildTaskSummary, TaskView } from '../domain/types.js';
 
 /**
- * A task's to-do list (wiki features/task-todos), behind the API's checks:
+ * A task's to-do list (wiki features/task-status), behind the API's checks:
  * KarmaxApi authorizes the caller and names it as a {@link TodoActor}; this
  * keeps the rules — who may edit what, what the agent is told, and when a
  * tick wakes it. The store is the only state: no workflow is involved.
@@ -17,6 +19,8 @@ import type { ChildTaskSummary, TaskView } from '../domain/types.js';
 export interface TodoStore {
   todoRows(taskId: string, opts?: { deleted?: boolean }): Promise<TodoRow[]>;
   orderTodos(taskId: string, order: (live: TodoRow[]) => string[]): Promise<TodoRow[]>;
+  statusSeenMarks(taskId: string, userId: string): Promise<Map<string, SeenMark>>;
+  setStatusSeen(taskId: string, userId: string, itemIds: readonly string[], mark: SeenMark | undefined): Promise<void>;
   changeTodo(taskId: string, id: string, change: (current: TodoRow | undefined, live: TodoRow[]) => TodoRow | undefined | null): Promise<TodoRow | undefined>;
   takeTodoNotices(taskId: string): Promise<TodoRow[]>;
   reviewAsksFor(userId: string, taskIds: string[]): Promise<string[]>;
@@ -30,12 +34,23 @@ export interface TodoStore {
 
 /** What the agent is told of its asks people put aside, until its next turn reads it. */
 const askNoticesKey = (taskId: string) => `todo-ask-notices:${taskId}`;
+/** The agent's "Now" line (wiki features/task-status § Now). */
+export const statusNowKey = (taskId: string) => `status-now:${taskId}`;
 
-/** `text` is the title's name from before bodies (agents mid-session, older CLIs). */
-export interface TodoInput { id?: unknown; title?: unknown; text?: unknown; body?: unknown; owner?: unknown; done?: unknown }
+/** `text` is the title's name from before bodies (agents mid-session, older CLIs); `owner` the
+ *  section's from before sections (you → Needs you, agent → Agent's work); `waits_on` the tool's spelling. */
+export interface TodoInput {
+  id?: unknown; title?: unknown; text?: unknown; body?: unknown; owner?: unknown; section?: unknown; done?: unknown;
+  status?: unknown; group?: unknown; note?: unknown; waitsOn?: unknown; waits_on?: unknown;
+}
 
 /** What the list reads besides its rows: the task as it is now. */
 export type TodoTaskView = Partial<Pick<TaskView, 'shipments' | 'subTaskSummaries' | 'messages' | 'waitingFor' | 'status' | 'stage'>>;
+
+/** The task's state as the "Now" line records it: an agent's line stands while it lasts. */
+export function statusState(view: Partial<Pick<TaskView, 'stage' | 'status' | 'waitingFor'>> | undefined): string {
+  return `${view?.stage ?? ''}/${view?.status ?? ''}/${view?.waitingFor?.kind ?? ''}`;
+}
 
 /**
  * What the list reads of the task's asks besides its view, for one reader
@@ -76,7 +91,13 @@ export interface TodoChangeResult {
   lastYouTicked?: boolean;
 }
 
-const PATCHABLE = new Set(['title', 'text', 'body', 'owner', 'done']);
+const PATCHABLE = new Set(['title', 'text', 'body', 'owner', 'section', 'done', 'status', 'group', 'note', 'waitsOn', 'waits_on']);
+
+/** An item's fields as a change names them: undefined leaves one as it is, null clears it. */
+interface ItemChange {
+  title?: string; body?: string | null; section?: StatusSection; status?: WorkStatus; done?: boolean;
+  group?: string | null; note?: string | null; waitsOn?: string | null;
+}
 
 export class TaskTodos {
   constructor(private readonly store: TodoStore, private readonly now: () => number = Date.now) {}
@@ -93,14 +114,21 @@ export class TaskTodos {
     return undefined;
   }
 
-  private async view(item: TodoItem, caller?: TodoCaller): Promise<TodoItemView> {
-    const { id, title, body, owner, position, done, doneBy, doneAt, createdBy, createdAt, updatedAt } = item;
+  private async view(item: TodoItem, caller?: TodoCaller, read?: { marks?: Map<string, SeenMark>; messages?: TodoTaskView['messages'] }): Promise<TodoItemView> {
+    const { id, title, body, section, owner, status, group, note, waitsOn, position, done, doneBy, doneAt, createdBy, createdAt, updatedAt, changedAt, sourceAt, seenAllAt } = item;
     const createdByLabel = await this.label(createdBy);
     const doneByLabel = await this.label(doneBy);
-    return { id, title, ...(body ? { body } : {}), owner, ...(position != null ? { position } : {}), done,
-      ...(doneBy ? { doneBy } : {}), ...(doneAt ? { doneAt } : {}), createdBy, createdAt, updatedAt,
+    const seen = seenState(item, read?.marks?.get(id), this.now());
+    const from = read?.messages ? sourceMessage(sourceAt, read.messages) : undefined;
+    return { id, title, ...(body ? { body } : {}), section, owner, ...(status ? { status } : {}), ...(group ? { group } : {}), ...(note ? { note } : {}),
+      ...(waitsOn ? { waitsOn } : {}), ...(position != null ? { position } : {}), done,
+      ...(doneBy ? { doneBy } : {}), ...(doneAt ? { doneAt } : {}), createdBy, createdAt, updatedAt, changedAt,
+      ...(sourceAt != null ? { sourceAt } : {}), ...(seenAllAt != null ? { seenAllAt } : {}),
       ...(createdByLabel ? { createdByLabel } : {}), ...(doneByLabel ? { doneByLabel } : {}),
-      ...(caller && caller.actor === createdBy ? { mine: true } : {}) };
+      ...(caller && caller.actor === createdBy ? { mine: true } : {}),
+      ...(read?.marks ? { ...(seen.unseen ? { unseen: true } : {}), ...(seen.updated ? { updated: true } : {}), ...(seen.seenAt != null ? { seenAt: seen.seenAt } : {}),
+        ...(seen.putAway ? { putAway: true } : {}), ...(seen.archived ? { archived: true } : {}) } : {}),
+      ...(from ? { from } : {}) };
   }
 
   /**
@@ -108,7 +136,7 @@ export class TaskTodos {
    * ones, what the task waits on from people — each form or question its
    * agents asked, each request (Allow, Connect, vault, repository, spend),
    * and a Review waiting on this reader — read from those asks themselves
-   * (wiki features/task-todos § Derived "You" items). `reviewsForYou`: the
+   * (wiki features/task-status § Derived "You" items). `reviewsForYou`: the
    * task and its pull requests' records (several-branch tasks, SPEC §11.1)
    * whose Review waits on this person now — the same live review ask that
    * lists it in their For me. `path`: the task's console page, where each
@@ -116,7 +144,9 @@ export class TaskTodos {
    */
   async list(taskId: string, caller?: TodoCaller, view?: TodoTaskView, asked: TodoAskContext = {}): Promise<TodoList> {
     const rows = sortTodos(await this.store.todoRows(taskId));
-    const items = await Promise.all(rows.map((row) => this.view(row, caller)));
+    // Seen is per person: a reader who is one reads their own marks (wiki features/task-status § Seen).
+    const marks = caller?.userId ? await this.store.statusSeenMarks(taskId, caller.userId).catch(() => new Map<string, SeenMark>()) : undefined;
+    const items = await Promise.all(rows.map((row) => this.view(row, caller, { ...(marks ? { marks } : {}), ...(view?.messages ? { messages: view.messages } : {}) })));
     let reviewsForYou: string[] = [];
     if (caller?.userId && view) {
       const children = view.subTaskSummaries ?? [];
@@ -128,13 +158,96 @@ export class TaskTodos {
     const derived = await Promise.all(asks.map(async (ask): Promise<TodoItemView> => {
       const doneByLabel = ask.doneByLabel ?? await this.label(ask.doneBy);
       const dismissed = ask.dismissed && { ...ask.dismissed, byLabel: ask.dismissed.byLabel ?? await this.label(ask.dismissed.by) };
-      return { ...ask, owner: 'you', createdBy: 'system:asks', updatedAt: ask.dismissed?.at ?? ask.doneAt ?? ask.createdAt,
+      const updatedAt = ask.dismissed?.at ?? ask.doneAt ?? ask.createdAt;
+      return { ...ask, section: 'you', owner: 'you', createdBy: 'system:asks', updatedAt, changedAt: updatedAt,
         ...(doneByLabel ? { doneByLabel } : {}), ...(dismissed ? { dismissed } : {}), ...(asked.path ? { path: asked.path } : {}) };
     }));
-    const you = (done: boolean) => items.filter((item) => item.owner === 'you' && item.done === done);
+    const you = (closed: boolean) => items.filter((item) => item.section === 'you' && todoClosed(item) === closed);
     const closed = (item: TodoItemView) => item.done || !!item.dismissed;
     const askedOpen = derived.filter((item) => !closed(item));
-    return { items: [...askedOpen, ...you(false), ...derived.filter(closed), ...you(true), ...items.filter((item) => item.owner === 'agent')], reviewsForYou };
+    const now = await this.readNow(taskId);
+    const unseen = items.filter((item) => item.unseen).length;
+    return { items: [...askedOpen, ...you(false), ...derived.filter(closed), ...you(true), ...items.filter((item) => item.section !== 'you')], reviewsForYou,
+      ...(now ? { now } : {}), ...(marks ? { unseen } : {}) };
+  }
+
+  /** The agent's "Now" line, if it set one. */
+  async readNow(taskId: string): Promise<StatusNow | undefined> {
+    const raw = await this.store.kvGet(statusNowKey(taskId)).catch(() => undefined);
+    try {
+      const value = raw ? JSON.parse(raw) as Partial<StatusNow> : undefined;
+      return value && typeof value.text === 'string' && value.text ? { text: value.text, at: Number(value.at) || 0, state: String(value.state ?? '') } : undefined;
+    } catch { return undefined; }
+  }
+
+  /**
+   * Set (or, with '' / null, clear) the card's "Now" line: what the agent is
+   * doing, waiting on or blocked on, in a line. It stands while the task stays
+   * in the state it was written in (`state`); after that the card says the
+   * state itself (wiki features/task-status § Now).
+   */
+  async setNow(taskId: string, projectId: string, caller: TodoCaller, raw: unknown, state: string): Promise<StatusNow | undefined> {
+    const text = this.field(() => statusLine(raw, 'now', STATUS_NOW_MAX));
+    const now = text ? { text, at: this.now(), state } : undefined;
+    for (let attempt = 0; attempt < 12; attempt++) {
+      const previous = await this.store.kvGet(statusNowKey(taskId));
+      if (await this.store.kvCompareAndSet(statusNowKey(taskId), previous, now ? JSON.stringify(now) : undefined)) break;
+    }
+    await this.store.appendAudit({ principalId: caller.principal, action: 'todo.now', scopeKey: `project:${projectId}`,
+      detail: { taskId, text: text ?? null, by: caller.actor } });
+    return now;
+  }
+
+  /**
+   * Mark items seen (or, `seen` false, new again) for one person: Answers,
+   * Info, and the agent's work once finished. Seen is per person, so it
+   * needs one; nothing else changes and nobody is told.
+   */
+  async markSeen(taskId: string, caller: TodoCaller, raw: unknown, seen = true): Promise<string[]> {
+    if (!caller.userId) throw new ValidationError('only a person marks items seen: seen is per person');
+    if (!Array.isArray(raw) || !raw.length || !raw.every((id) => typeof id === 'string')) throw new ValidationError('ids must be a list of item ids');
+    const ids = [...new Set(raw as string[])];
+    const rows = new Map((await this.store.todoRows(taskId)).map((row) => [row.id, row]));
+    for (const id of ids) {
+      const row = rows.get(id);
+      if (!row) throw new NotFoundError(`no Status item ${id} on task ${taskId}`);
+      if (seen && !seeable(row)) throw new ValidationError(row.section === 'you'
+        ? `"${row.title}" needs you: it is done or not, never just seen`
+        : `"${row.title}" is not finished yet: only done (or dropped) work is marked seen`);
+    }
+    await this.store.setStatusSeen(taskId, caller.userId, ids, seen ? { at: this.now() } : undefined);
+    return ids;
+  }
+
+  /**
+   * Dismiss an item of the card's own (wiki features/task-status § Dismiss):
+   * a Needs-you step is put aside for everyone (shared, like its tick) and
+   * the agent is told; anything else is put away for this person only — it
+   * goes to their Archive, and comes back if it changes.
+   */
+  async dismissItem(taskId: string, projectId: string, caller: TodoCaller, id: string): Promise<{ shared: boolean; item: TodoItemView }> {
+    const current = (await this.store.todoRows(taskId)).find((row) => row.id === id);
+    if (!current) throw new NotFoundError(`no Status item ${id} on task ${taskId}`);
+    if (current.section !== 'you') {
+      if (!caller.userId) throw new ValidationError('only a person puts an item away: it is put away for them alone');
+      await this.store.setStatusSeen(taskId, caller.userId, [id], { at: this.now(), putAway: true });
+      return { shared: false, item: await this.view(current, caller, { marks: await this.store.statusSeenMarks(taskId, caller.userId) }) };
+    }
+    const now = this.now();
+    let changed = false;
+    const row = await this.store.changeTodo(taskId, id, (step) => {
+      if (!step || step.deletedAt) throw new NotFoundError(`no Status item ${id} on task ${taskId}`);
+      if (todoClosed(step)) return null;
+      changed = true;
+      const next: TodoRow = { ...step, status: 'dropped', updatedAt: now, changedAt: now, doneBy: caller.actor, doneAt: now };
+      if (caller.actor !== OWN_AGENT) {
+        const notice = mergedNotice(step.notice, 'dismissed');
+        if (notice && notice !== 'drop') { next.notice = notice; next.noticeBy = caller.actor; }
+      }
+      return next;
+    });
+    if (changed && row) await this.audit(caller, projectId, 'todo.dismissed', taskId, row);
+    return { shared: true, item: await this.view(row ?? current, caller) };
   }
 
   /** What the task waits on from people, as it is now (read-only items). */
@@ -177,12 +290,69 @@ export class TaskTodos {
     const rows = await this.store.orderTodos(taskId, (live) => {
       const known = new Set(live.map((row) => row.id));
       const missing = ids.find((id) => !known.has(id));
-      if (missing) throw new NotFoundError(`no to-do item ${missing} on task ${taskId}`);
+      if (missing) throw new NotFoundError(`no Status item ${missing} on task ${taskId}`);
       return [...ids, ...sortTodos(live).map((row) => row.id).filter((id) => !ids.includes(id))];
     });
     await this.store.appendAudit({ principalId: caller.principal, action: 'todo.reordered', scopeKey: `project:${projectId}`,
       detail: { taskId, order: ids, by: caller.actor } });
     return Promise.all(sortTodos(rows).map((row) => this.view(row, caller)));
+  }
+
+  /** What an add or update says, read and checked (the same rules either way). */
+  private readChange(input: TodoInput, caller: TodoCaller): ItemChange {
+    const rawTitle = input.title ?? input.text;
+    const rawSection = input.section ?? input.owner;
+    const change: ItemChange = {
+      ...(rawTitle !== undefined ? { title: this.field(() => todoTitle(rawTitle)) } : {}),
+      ...(input.body !== undefined ? { body: this.field(() => todoBody(input.body) ?? null) } : {}),
+      ...(rawSection !== undefined ? { section: this.field(() => statusSection(rawSection)) } : {}),
+      ...(input.status !== undefined && input.status !== null ? { status: this.field(() => workStatus(input.status)) } : {}),
+      ...(input.group !== undefined ? { group: this.field(() => statusLine(input.group, 'group', STATUS_GROUP_MAX) ?? null) } : {}),
+      ...(input.note !== undefined ? { note: this.field(() => statusLine(input.note, 'note', STATUS_NOTE_MAX) ?? null) } : {}),
+      ...((input.waitsOn ?? input.waits_on) !== undefined ? { waitsOn: this.field(() => statusWaitsOn(input.waitsOn ?? input.waits_on) ?? null) } : {}),
+    };
+    if (input.done !== undefined) {
+      if (typeof input.done !== 'boolean') throw new ValidationError('done must be true or false');
+      change.done = input.done;
+    }
+    if (change.section === 'answers' && caller.userId)
+      throw new ValidationError('Answers are the agent\'s answers to your questions: ask in a message, or add it to Info or Agent\'s work');
+    return change;
+  }
+
+  /** The row a change makes of `current` (or of a new item), section rules applied. */
+  private applied(current: TodoRow, change: ItemChange): TodoRow {
+    const next: TodoRow = { ...current, ...(change.title !== undefined ? { title: change.title } : {}) };
+    if (change.section) { next.section = change.section; next.owner = sectionOwner(change.section); }
+    for (const key of ['body', 'group', 'note', 'waitsOn'] as const) {
+      const value = change[key];
+      if (value === undefined) continue;
+      if (value) next[key] = value; else delete next[key];
+    }
+    if (next.section === 'work') {
+      // A status says whether it is done; a bare done/undone moves it to Done / back to Working.
+      const status = change.status ?? (change.done === true ? 'done' : change.done === false && next.status === 'done' ? 'working' : next.status ?? 'todo');
+      next.status = status;
+      next.done = status === 'done';
+    } else if (next.section === 'you') {
+      if (change.status && change.status !== 'dropped') throw new ValidationError('a Needs-you step is ticked (done) or dismissed, not given a work status');
+      if (change.status === 'dropped') next.status = 'dropped';
+      else if (change.done !== undefined) { next.done = change.done; if (change.done) delete next.status; }
+      else if (next.status && next.status !== 'dropped') delete next.status;
+    } else {
+      if (change.status || change.done) throw new ValidationError(`${STATUS_SECTION_LABELS[next.section]} items have no status: people mark them seen`);
+      delete next.status;
+      next.done = false;
+    }
+    if (next.section !== 'info') delete next.group;
+    if (next.section !== 'work' && next.status !== 'dropped') { delete next.note; delete next.waitsOn; }
+    if (next.status !== 'blocked') delete next.waitsOn;
+    if (next.section === 'work' && next.status === 'blocked' && !next.note && !next.waitsOn)
+      throw new ValidationError(`"${next.title}" is blocked: say on what — waits_on (a Needs-you item's id, or a task: #12) and/or a one-line note`);
+    if (next.section === 'work' && next.status === 'dropped' && !next.note)
+      throw new ValidationError(`"${next.title}" is dropped: give the reason in note (one line)`);
+    if (next.section === 'work' && !['blocked', 'dropped'].includes(next.status ?? '')) delete next.note;
+    return next;
   }
 
   /**
@@ -193,10 +363,8 @@ export class TaskTodos {
     if (typeof input.id === 'string' && isAskId(input.id)) throw this.askRefusal(input.id);
     if (input.id !== undefined && !validTodoId(input.id))
       throw new ValidationError('id must be 1–64 letters, digits, ".", "_" or "-", starting with a letter or digit');
-    const title = this.field(() => todoTitle(input.title ?? input.text));
-    const body = input.body === undefined ? undefined : this.field(() => todoBody(input.body) ?? null);
-    const owner = input.owner === undefined ? undefined : this.field(() => todoOwner(input.owner));
-    if (input.done !== undefined && typeof input.done !== 'boolean') throw new ValidationError('done must be true or false');
+    const change = this.readChange(input, caller);
+    if (change.title === undefined) throw new ValidationError('title must not be empty');
     const id = (input.id as string | undefined) ?? newId('td');
     let created = false, unchanged = false;
     let before: TodoRow[] = [];
@@ -207,23 +375,25 @@ export class TaskTodos {
       previous = current && !current.deletedAt ? current : undefined;
       if (current?.deletedAt && current.createdBy !== caller.actor) throw new ValidationError(`id ${id} was used by another item: pick another`);
       if (previous) {
-        const change = { title, ...(body !== undefined ? { body } : {}), ...(owner ? { owner } : {}) };
         this.assertMayEdit(previous, caller, change);
-        const next = this.changed(previous, caller, now, { ...change, ...(input.done !== undefined ? { done: input.done as boolean } : {}) });
+        const next = this.changed(previous, caller, now, change);
         this.assertAgentYouItem(next, caller);
         unchanged = next === previous;
         return unchanged ? null : next;
       }
-      if (live.length >= TODO_ITEMS_MAX) throw new ValidationError(`a to-do list holds at most ${TODO_ITEMS_MAX} items: tick or delete some first`);
+      if (live.length >= TODO_ITEMS_MAX) throw new ValidationError(`a Status card holds at most ${TODO_ITEMS_MAX} items: delete some first (finished ones the person has seen are safe to delete)`);
       created = true;
-      const done = input.done === true;
+      const section = change.section ?? 'work';
+      if (caller.userId && !PERSON_SECTIONS.includes(section)) throw new ValidationError(`people add to ${PERSON_SECTIONS.map((name) => STATUS_SECTION_LABELS[name]).join(', ')}`);
       // (An id used again after its item was deleted starts afresh.)
       const notice = caller.actor === OWN_AGENT ? undefined : 'added' as const;
       // A new item goes to the end of its group.
       const position = Math.max(0, ...live.map((row) => row.position ?? 0)) + 1;
-      const fresh: TodoRow = { id, title, ...(body ? { body } : {}), owner: owner ?? 'agent', position, done,
-        ...(done ? { doneBy: caller.actor, doneAt: now } : {}), createdBy: caller.actor, createdAt: now, updatedAt: now,
+      const base: TodoRow = { id, title: change.title!, section, owner: sectionOwner(section), position, done: false,
+        createdBy: caller.actor, createdAt: now, updatedAt: now, changedAt: now, ...(caller.actor === OWN_AGENT ? { sourceAt: now } : {}),
         ...(notice ? { notice, noticeBy: caller.actor } : {}) };
+      const fresh = this.applied(base, { ...change, section });
+      if (fresh.done || fresh.status === 'dropped') { fresh.doneBy = caller.actor; fresh.doneAt = now; }
       this.assertAgentYouItem(fresh, caller);
       return fresh;
     });
@@ -231,34 +401,29 @@ export class TaskTodos {
     return { item: await this.view(row!, caller), created, ...(lastYouTicked(caller, before, previous, row) ? { lastYouTicked: true } : {}) };
   }
 
-  /** Change an item: tick or untick it (anyone who may message the task),
-   *  or edit its text or owner (only whoever made it). */
+  /** Change an item: its status or tick (anyone who may message the task),
+   *  or its words and section (only whoever made it). */
   async update(taskId: string, projectId: string, caller: TodoCaller, id: string, patch: TodoInput & Record<string, unknown>): Promise<TodoChangeResult> {
     if (isAskId(id)) throw this.askRefusal(id);
     const unknown = Object.keys(patch).filter((key) => !PATCHABLE.has(key));
-    if (unknown.length) throw new ValidationError(`cannot change ${unknown.join(', ')}: only title, body, owner and done`);
-    const rawTitle = patch.title ?? patch.text;
-    const title = rawTitle === undefined ? undefined : this.field(() => todoTitle(rawTitle));
-    const body = patch.body === undefined ? undefined : this.field(() => todoBody(patch.body) ?? null);
-    const owner = patch.owner === undefined ? undefined : this.field(() => todoOwner(patch.owner));
-    if (patch.done !== undefined && typeof patch.done !== 'boolean') throw new ValidationError('done must be true or false');
+    if (unknown.length) throw new ValidationError(`cannot change ${unknown.join(', ')}: only title, body, section, status, done, group, note and waits_on`);
+    const change = this.readChange(patch, caller);
     let before: TodoRow[] = [];
     let previous: TodoRow | undefined;
     let unchanged = false;
     const now = this.now();
     const row = await this.store.changeTodo(taskId, id, (current, live) => {
       before = live;
-      if (!current || current.deletedAt) throw new NotFoundError(`no to-do item ${id} on task ${taskId}`);
+      if (!current || current.deletedAt) throw new NotFoundError(`no Status item ${id} on task ${taskId}`);
       previous = current;
-      const change = { ...(title !== undefined ? { title } : {}), ...(body !== undefined ? { body } : {}), ...(owner ? { owner } : {}) };
       this.assertMayEdit(current, caller, change);
-      const next = this.changed(current, caller, now, { ...change, ...(patch.done !== undefined ? { done: patch.done as boolean } : {}) });
-      if (title !== undefined || body !== undefined || owner) this.assertAgentYouItem(next, caller);
+      const next = this.changed(current, caller, now, change);
+      if (change.title !== undefined || change.body !== undefined || change.section) this.assertAgentYouItem(next, caller);
       unchanged = next === current;
       return unchanged ? null : next;
     });
-    if (!unchanged) await this.audit(caller, projectId, patch.done === true && !previous!.done ? 'todo.ticked'
-      : patch.done === false && previous!.done ? 'todo.unticked' : 'todo.updated', taskId, row!);
+    if (!unchanged) await this.audit(caller, projectId, todoClosed(row!) && !todoClosed(previous!) && row!.done ? 'todo.ticked'
+      : !row!.done && previous!.done ? 'todo.unticked' : 'todo.updated', taskId, row!);
     return { item: await this.view(row!, caller), ...(lastYouTicked(caller, before, previous, row) ? { lastYouTicked: true } : {}) };
   }
 
@@ -267,7 +432,7 @@ export class TaskTodos {
     if (isAskId(id)) throw this.askRefusal(id);
     let removed: TodoRow | undefined;
     await this.store.changeTodo(taskId, id, (current) => {
-      if (!current || current.deletedAt) throw new NotFoundError(`no to-do item ${id} on task ${taskId}`);
+      if (!current || current.deletedAt) throw new NotFoundError(`no Status item ${id} on task ${taskId}`);
       if (current.createdBy !== caller.actor)
         throw new CapabilityError(`only whoever added "${current.title}" may delete it; tick it off instead`);
       removed = current;
@@ -314,7 +479,7 @@ export class TaskTodos {
     const rows = (await this.store.takeTodoNotices(taskId)).filter((row) => row.id !== item.id);
     const others = rows.length
       ? todoNoticeText(await Promise.all(rows.map(async (row) => ({ ...row, byLabel: await this.label(row.noticeBy) })))) : undefined;
-    return `Ticked off "${item.title}": nothing else on the to-do list waits on me.${others ? `\n\n${others}` : ''}`;
+    return `Ticked off "${item.title}": nothing else on the Status card waits on me.${others ? `\n\n${others}` : ''}`;
   }
 
   private field<T>(read: () => T): T {
@@ -329,35 +494,39 @@ export class TaskTodos {
 
   /**
    * An agent's "you" item is a step a person takes outside tavya, so it says
-   * how (wiki features/task-todos § Asking): input in tavya is asked for with
+   * how (wiki features/task-status § Asking): input in tavya is asked for with
    * a form, and is listed by itself. A person's own items are theirs to word.
    */
   private assertAgentYouItem(item: TodoRow, caller: TodoCaller): void {
-    if (caller.userId || item.owner !== 'you' || item.done || item.body) return;
-    throw new ValidationError(`"${item.title}": a "you" item is only for a step a person must take outside tavya, and needs a body saying how to do it. `
+    if (caller.userId || item.section !== 'you' || todoClosed(item) || item.body) return;
+    throw new ValidationError(`"${item.title}": a Needs-you item is only for a step a person must take outside tavya, and needs a body saying how to do it. `
       + 'To ask for input (a choice, a value, a secret, a decision), ask with a form in your message (or pause with needs_input): '
-      + 'the question is listed under "You" by itself and ticks when answered.');
+      + 'the question is listed under Needs you by itself and ticks when answered.');
   }
 
-  /** Ticking is anyone's; the words and whose item it is are its maker's. */
-  private assertMayEdit(current: TodoRow, caller: TodoCaller, change: { title?: string; body?: string | null; owner?: TodoOwner }): void {
-    const edits = (change.title !== undefined && change.title !== current.title) || (change.owner !== undefined && change.owner !== current.owner)
-      || (change.body !== undefined && (change.body ?? undefined) !== current.body);
+  /** Ticking and a status are anyone's; the words, the section and the sub-section are the maker's. */
+  private assertMayEdit(current: TodoRow, caller: TodoCaller, change: ItemChange): void {
+    const edits = (change.title !== undefined && change.title !== current.title) || (change.section !== undefined && change.section !== current.section)
+      || (change.body !== undefined && (change.body ?? undefined) !== current.body)
+      || (change.group !== undefined && (change.group ?? undefined) !== current.group);
     if (edits && current.createdBy !== caller.actor)
-      throw new CapabilityError(`only whoever added "${current.title}" may edit it; tick it off, or add an item of your own`);
+      throw new CapabilityError(`only whoever added "${current.title}" may edit it; change its status, or add an item of your own`);
   }
 
-  private changed(current: TodoRow, caller: TodoCaller, now: number, change: { title?: string; body?: string | null; owner?: TodoOwner; done?: boolean }): TodoRow {
-    const next: TodoRow = { ...current, ...(change.title !== undefined ? { title: change.title } : {}), ...(change.owner ? { owner: change.owner } : {}) };
-    if (change.body !== undefined) { if (change.body) next.body = change.body; else delete next.body; }
+  private changed(current: TodoRow, caller: TodoCaller, now: number, change: ItemChange): TodoRow {
+    const next = this.applied(current, change);
+    const closedBefore = todoClosed(current), closedNow = todoClosed(next);
+    if (closedNow && !closedBefore) { next.doneBy = caller.actor; next.doneAt = now; }
+    else if (!closedNow && closedBefore) { delete next.doneBy; delete next.doneAt; }
+    const seen = (row: TodoRow) => JSON.stringify([row.title, row.body ?? '', row.section, row.status ?? '', row.group ?? '', row.note ?? '', row.waitsOn ?? '', row.done]);
     let what: TodoChange | undefined;
-    if (change.done !== undefined && change.done !== current.done) {
-      next.done = change.done;
-      if (change.done) { next.doneBy = caller.actor; next.doneAt = now; } else { delete next.doneBy; delete next.doneAt; }
-      what = change.done ? 'ticked' : 'unticked';
-    } else if (next.title !== current.title || next.owner !== current.owner || next.body !== current.body) what = 'edited';
+    if (next.done !== current.done) what = next.done ? 'ticked' : 'unticked';
+    else if (seen(next) !== seen(current)) what = 'edited';
     if (!what) return current;
     next.updatedAt = now;
+    // What a reader sees changed: seen before, it is new to them again ("Updated").
+    next.changedAt = now;
+    if (caller.actor === OWN_AGENT) next.sourceAt = now;
     // The agent's own changes are no news to it: they leave what was there.
     if (caller.actor !== OWN_AGENT) {
       const notice = mergedNotice(current.notice, what);
@@ -369,17 +538,18 @@ export class TaskTodos {
 
   private async audit(caller: TodoCaller, projectId: string, action: string, taskId: string, item: TodoItem): Promise<void> {
     await this.store.appendAudit({ principalId: caller.principal, action, scopeKey: `project:${projectId}`,
-      detail: { taskId, itemId: item.id, title: item.title, ...(item.body ? { body: item.body } : {}), owner: item.owner, done: item.done, by: caller.actor } });
+      detail: { taskId, itemId: item.id, title: item.title, ...(item.body ? { body: item.body } : {}), section: item.section, owner: item.owner,
+        ...(item.status ? { status: item.status } : {}), ...(item.note ? { note: item.note } : {}), done: item.done, by: caller.actor } });
   }
 }
 
 /**
  * Whether a person just ticked the last open "you" item. Only that wakes the
- * agent (wiki features/task-todos § Agent awareness): it asked for those steps
+ * agent (wiki features/task-status § Agent awareness): it asked for those steps
  * because something it does next depends on them, and the person is done.
  */
 function lastYouTicked(caller: TodoCaller, before: readonly TodoRow[], previous: TodoRow | undefined, row: TodoRow | undefined): boolean {
-  if (!caller.userId || caller.actor === OWN_AGENT || !previous || previous.done || !row?.done || row.owner !== 'you') return false;
+  if (!caller.userId || caller.actor === OWN_AGENT || !previous || previous.done || !row?.done || row.section !== 'you') return false;
   return !openTodos(before.map((item) => (item.id === row.id ? row : item)), 'you').length;
 }
 

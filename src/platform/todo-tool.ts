@@ -1,17 +1,19 @@
-/** The `update_todo` tool (wiki features/task-todos), shared by every agent surface. */
+/** The `update_status` tool (wiki features/task-status; `update_todo` is its name from before), shared by every agent surface. */
 type PlatformRequester = (method: string, path: string, body?: unknown) => Promise<unknown>;
 
+const FIELDS = ['title', 'body', 'section', 'owner', 'status', 'done', 'group', 'note', 'waits_on'] as const;
+
 /**
- * `update_todo` on every surface (the function tools here and the platform
- * MCP): each item applied in order through the task's /todos routes, then
- * the list as the agent needs it — compact, without labels it already knows.
+ * `update_status` on every surface (the function tools here and the platform
+ * MCP): each item applied in order through the task's /status routes, the
+ * "Now" line set when given, then the card as the agent needs it — compact,
+ * without labels it already knows.
  */
-export async function updateTodos(request: PlatformRequester, taskId: string, raw: unknown): Promise<{ items: Array<Record<string, unknown>> }> {
+export async function updateTodos(request: PlatformRequester, taskId: string, raw: unknown, now?: unknown): Promise<{ now?: string; items: Array<Record<string, unknown>> }> {
   if (!taskId) throw new Error('task_id is required');
   if (raw !== undefined && !Array.isArray(raw)) throw new Error('items must be a list');
-  const base = `/api/tasks/${encodeURIComponent(taskId)}/todos`;
+  const base = `/api/tasks/${encodeURIComponent(taskId)}/status`;
   const items = (raw ?? []) as Array<Record<string, unknown>>;
-  let list = items.length ? undefined : await request('GET', base) as { items: Array<Record<string, unknown>> };
   for (const item of items) {
     const id = typeof item?.id === 'string' ? item.id : '';
     if (!id) throw new Error('each item needs an id');
@@ -19,16 +21,22 @@ export async function updateTodos(request: PlatformRequester, taskId: string, ra
     if (item.delete === true) { await request('DELETE', at); continue; }
     // (`text`: the title's name before bodies, from a session that learnt it then.)
     const title = item.title ?? item.text;
-    const change = Object.fromEntries(([['title', title], ['body', item.body], ['owner', item.owner], ['done', item.done]] as const)
+    const change = Object.fromEntries(FIELDS.map((key) => [key, key === 'title' ? title : item[key]] as const)
       .filter(([, value]) => value !== undefined));
     if (title !== undefined) await request('POST', base, { id, ...change });
     else if (Object.keys(change).length) await request('PATCH', at, change);
   }
-  list ??= await request('GET', base) as { items: Array<Record<string, unknown>> };
+  if (now !== undefined) await request('PUT', `${base}/now`, { text: now });
+  const list = await request('GET', base) as { items: Array<Record<string, unknown>>; now?: { text?: string } };
   // What the task waits on from people (forms, requests, Review) is listed too,
   // read-only: it ticks itself when answered, so the agent never adds it.
-  return { items: (list.items ?? []).map(({ id, title, body, owner, done, createdByLabel, doneByLabel, kind, waitingOn, dismissed }) =>
-    kind ? { id, kind, title, done, ...(dismissed ? { notNow: true } : {}), ...(waitingOn ? { waitingOn } : {}), readOnly: true }
-      : { id, title, ...(body ? { body } : {}), owner, done, ...(createdByLabel !== 'Agent' ? { addedBy: createdByLabel } : {}),
-        ...(done && doneByLabel ? { doneBy: doneByLabel } : {}) }) };
+  return {
+    ...(list.now?.text ? { now: list.now.text } : {}),
+    items: (list.items ?? []).map(({ id, title, body, section, status, group, note, waitsOn, done, createdByLabel, doneByLabel, kind, waitingOn, dismissed }) =>
+      kind ? { id, kind, section: 'you', title, done, ...(dismissed ? { notNow: true } : {}), ...(waitingOn ? { waitingOn } : {}), readOnly: true }
+        : { id, section, title, ...(body ? { body } : {}), ...(status ? { status } : section === 'you' ? { done } : {}),
+          ...(group ? { group } : {}), ...(note ? { note } : {}), ...(waitsOn ? { waits_on: waitsOn } : {}),
+          ...(createdByLabel !== 'Agent' ? { addedBy: createdByLabel } : {}),
+          ...(done && doneByLabel && doneByLabel !== 'Agent' ? { doneBy: doneByLabel } : {}) }),
+  };
 }

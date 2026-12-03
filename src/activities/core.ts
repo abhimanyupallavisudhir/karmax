@@ -4237,7 +4237,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       }
       // What people changed on the task's to-do list since the agent was last
       // told: a quiet note on the newest message it has not read, never a wake
-      // of its own (wiki features/task-todos). Read once: a retried attempt
+      // of its own (wiki features/task-status). Read once: a retried attempt
       // resumes a session that already has it.
       if (args.role === 'do' && !resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
         const notice = await new TaskTodos(store).takeNotice(args.taskId).catch(() => undefined);
