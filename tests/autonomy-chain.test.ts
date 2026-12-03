@@ -79,9 +79,12 @@ describe('autonomy without friction: CEO → A → B, B’s requests decided wit
         directives: `@tool escalate {"to":["${passOnTo}"],"note":"B takes the shop's orders: it needs these.","task_id":"{{1}}"}` }] : []),
       { match: '^Run the firm', directives: tool('create_task', { project_id: shop, title: 'Task A', prompt: 'Task A: build the shop.',
         authorization: { level: 'developer', scope: 'projects', projectIds: [shop] } }) },
-      // A also makes B2 with more authority than it holds: B2 waits for that to be approved.
+      // A also makes B2 with more authority than it holds, and a vault credential:
+      // B2 waits for that to be approved, then reads what it holds in its own turn.
       { match: '^Task A:', directives: `${tool('create_task', { project_id: shop, title: 'Task B2', prompt: 'Task B2: tune the settings.',
-        authorization: { level: 'maintainer', scope: 'projects', projectIds: [shop] } })}\n@subtask Task B :: Task B: take orders.\n@wait` },
+        authorization: { level: 'maintainer', scope: 'projects', projectIds: [shop] },
+        credential_grants: [`use-credential:item:${itemId}`] })}\n@subtask Task B :: Task B: take orders.\n@wait` },
+      { match: '^Task B2:', directives: tool('my_authorization', {}) },
       { match: '^Task B:', directives: [
         tool('request_credential', { item_id: itemId, why: 'Sign in to the payment provider' }),
         tool('request_connection', { toolkit: 'gmail', why: 'Answer customers' }),
@@ -113,6 +116,24 @@ describe('autonomy without friction: CEO → A → B, B’s requests decided wit
     const b2 = await titled(shopId, 'Task B2');
     const authorization = b2 ? (await new AuthorizationRequests(h.store, 'org_personal').requests({ taskId: b2.id }))[0] : undefined;
     return { b, permission, credential, connection, b2, authorization };
+  }
+  /** What a task's agent holds in its own turn: its `my_authorization` answer
+   * (the token that turn was minted, not the stored authorization). */
+  async function heldInTurn(taskId: string): Promise<{ capabilities: string[]; missing: string[] } | undefined> {
+    const view = await h.client.workflow.getHandle(taskId).query<any>('view').catch(() => undefined);
+    for (const message of view?.messages ?? []) {
+      const line = String(message.text ?? '').split('\n').find((candidate) => candidate.startsWith('my_authorization: '));
+      if (line) return JSON.parse(line.slice('my_authorization: '.length));
+    }
+    return undefined;
+  }
+  /** B2 runs with exactly what was approved: maintainer's reach and the vault credential. */
+  async function expectB2Holds(b2Id: string, itemId: string, ...projectIds: string[]) {
+    const held = await expect.poll(() => heldInTurn(b2Id), { timeout: 90_000, interval: 1_000 }).toBeDefined()
+      .then(() => heldInTurn(b2Id)).catch(async (error) => { await dump(...projectIds); throw error; });
+    expect(held!.capabilities).toContain(`use-credential:item:${itemId}`);
+    // Maintainer: it reads the project and its tasks and sets the project's settings.
+    for (const capability of ['project:read', 'task:read', 'project:settings:write']) expect(held!.missing).not.toContain(capability);
   }
   /** What every task of these projects did, for a failure's message. */
   async function dump(...projectIds: string[]) {
@@ -171,12 +192,16 @@ describe('autonomy without friction: CEO → A → B, B’s requests decided wit
     expect(await forkedBy(d.authorization!.resolution?.by)).toBe(autonomy.avatarTaskId);
     await expect.poll(async () => (await h.store.getTask(d.b2!.id))?.params._authorization, { timeout: 60_000 })
       .toMatchObject({ level: 'maintainer' });
+    // …and holds it in its turn: the Avatār is in the CEO project, B2 in Shop (#1185 ran with task:escalate only).
+    await expectB2Holds(d.b2!.id, item.id, hq.id, shop.id);
     // The organization's Avatār decided in its own (CEO) project, for tasks of another.
     await decidersFinished(hq.id, 3);
     // The project the CEO made runs itself: its Avatār decides (active), for every task of it.
     const lab = (await h.store.listProjects()).find((candidate) => candidate.name === 'Lab')!;
     const labJudge = (await projectJudge(h.store, lab.id))!;
-    expect(labJudge).toMatchObject({ active: true, duties: { approves: true, answers: true, reviews: true } });
+    expect(labJudge).toMatchObject({ active: true, duties: { approves: true } });
+    // Its Responder and Reviewer are plain agents: nobody waits for a person, and nobody answers or reviews with the Avatār's authority.
+    expect(await h.store.getSettings(lab.id, '__common__')).toMatchObject({ responder: { kind: 'agent' }, confirm: { layers: [{ kind: 'agent', maxRevisions: 3 }] } });
     expect(labJudge.task.params.avatar).toMatchObject({ callableBy: ['@everyone'] });
     expect(await h.store.taskPersonUserId(labJudge.task.id)).toBe('owner');
     // B now holds it, in a turn of its own.
@@ -191,7 +216,7 @@ describe('autonomy without friction: CEO → A → B, B’s requests decided wit
     await h.store.setProjectMembership(shop.id, { kind: 'user', userId: 'owner' }, 'owner');
     const owner = await tokenFor('owner', shop.id);
     const judge = await h.api.runStoreTask(owner, shop.id, JUDGE_TEMPLATE_ID,
-      { params: { judge: { approves: true, answers: false, reviews: false } } });
+      { params: { judge: { approves: true } } });
     expect(judge.params.avatar).toMatchObject({ callableBy: ['@project'] });
     const vault = new VaultItems(h.store, h.broker, undefined, 'org_personal');
     const item = await vault.save({ type: 'note', label: 'Payment provider', domains: ['pay.example'], ownerProjectId: shop.id,
@@ -213,6 +238,7 @@ describe('autonomy without friction: CEO → A → B, B’s requests decided wit
     expect(await forkedBy(d.credential!.resolution?.by)).toBe(judge.id);
     expect(d.connection).toMatchObject({ ownerProjectId: shop.id });
     expect(await forkedBy(d.authorization!.resolution?.by)).toBe(judge.id);
+    await expectB2Holds(d.b2!.id, item.id, shop.id);
     await decidersFinished(shop.id, 4);
     await expect.poll(async () => JSON.stringify((await h.client.workflow.getHandle(d.b.id).query<any>('view')).messages),
       { timeout: 60_000 }).toMatch(/project:settings:write/);
@@ -234,7 +260,7 @@ describe('autonomy without friction: CEO → A → B, B’s requests decided wit
     // The organization's Avatār (scenario a) would decide for this project too: here it approves nothing.
     const organizationAvatar = await organizationJudge(h.store, shop.id);
     if (organizationAvatar) await h.api.updateArmedParams(await tokenFor('owner', organizationAvatar.projectId), organizationAvatar.id,
-      { judge: { approves: false, answers: true, reviews: true } }, { keepArmed: false });
+      { judge: { approves: false } }, { keepArmed: false });
     writeScript(shop.id, item.id, `avatar:${treasurer.id}`);
     const ceo = await h.api.createTask(owner, { projectId: shop.id, workflow: 'software-dev', title: 'CEO', prompt: 'Run the firm.',
       authorization: { level: 'developer', scope: 'projects', projectIds: [shop.id] }, params: { coordinator: { wakeHours: 24 } } });

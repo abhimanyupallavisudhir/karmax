@@ -263,7 +263,7 @@ export async function outOfCompute(store: Store, organizationId: string, provide
  * a `machine`, unless the first minutes a hold would need fit
  * (`COMPUTE_HOLD.minStartMs` of it). */
 export async function assertComputeCredit(store: Store, organizationId: string, provider: string, now = Date.now(),
-  machine?: { shape?: { cpu?: number; memoryMb?: number; diskGb?: number }; taskId?: string }): Promise<void> {
+  machine?: { shape?: { cpu?: number; memoryMb?: number; diskGb?: number }; taskId?: string; peek?: boolean }): Promise<void> {
   if (!store.hosted) return;
   const credit = await computeCredit(store, organizationId, now);
   if (credit.availableMicros == null) return;
@@ -274,7 +274,8 @@ export async function assertComputeCredit(store: Store, organizationId: string, 
       await store.computePriceMultiplier(organizationId, now)));
   }
   if (credit.availableMicros >= needed) return;
-  (await store.kvSet(`compute-short:${organizationId}`, JSON.stringify({ at: now, neededMicros: needed })));
+  // A look (a preview) asks auto top-up for nothing: nothing was refused.
+  if (!machine?.peek) (await store.kvSet(`compute-short:${organizationId}`, JSON.stringify({ at: now, neededMicros: needed })));
   throw exhausted(credit, provider, await creditsUrl(store, organizationId));
 }
 

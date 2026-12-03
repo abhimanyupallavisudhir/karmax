@@ -275,6 +275,12 @@ async function main() {
     const kimiCode = await (await import('./platform/plan-switch-migration.js')).keepKimiCodeRunning({ store, broker, configHomes });
     if (kimiCode.turnedOn) console.log(`  • Kimi Code kept on: ${kimiCode.credentials.length} existing Kimi Code credential(s) (audit: feature-flag.stage)`);
   } catch (error) { console.error(`  • Kimi Code switch migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // The store Avatār approves requests only (wiki features/avatars § The judge): routes that forked it for
+  // its Responder/Reviewer duties become plain agents, before any task is made against them (once).
+  try {
+    const judges = await (await import('./platform/judge-migration.js')).retireJudgeRoutes(store);
+    if (judges) console.log(`  • Avatār approves only: ${judges.settings.length} Task default(s), ${judges.tasks.length} task route(s), ${judges.judges.length} Avatār(s) updated${judges.failures.length ? `; ${judges.failures.length} failed (retried at the next boot)` : ''}`);
+  } catch (error) { console.error(`  • Avatār route migration failed (retried at the next boot): ${(error as Error).message}`); }
   const bus = new KarmaxBus();
   // Every event this process records reaches its subscribers once committed —
   // including a manual Done's lifecycle change, which no writer emitted (#367).

@@ -831,11 +831,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     return `\nThe other attempts:\n${lines.join('\n')}\nCompare them before choosing: get_conversation(task_id) shows an attempt's conversation, and import_task_branch(task_id) fetches its branch so you can diff it against this one.`;
   };
   /** The agent spec a Responder's or Reviewer's turn runs with. A task keeps
-   * the routes it was made with; one the project's Avatār set forks it, and
-   * once that switch is off — or the Avatār, or any task such an agent forks,
-   * is gone — it is the role's default agent again, as the route put back is
-   * (wiki features/avatars § The judge), rather than a fork that can no longer
-   * read what it forks. The main agent's fork is someone's own choice: kept. */
+   * the routes it was made with; one forking the project's Avatār (made while
+   * it still answered and reviewed, before 2026-12-02), or any task that is
+   * gone, runs as the role's default agent — the plain agent its project's
+   * routes now are (wiki features/avatars § The judge) — rather than a fork
+   * that may no longer act for, or read, what it forks. The main agent's fork
+   * is someone's own choice: kept. */
   const routedSpec = async (taskId: string, role: AgentRole, participant: string | undefined, spec: NonNullable<TaskInput['agents']>[string] | undefined) => {
     const from = spec?.resumeFrom?.taskId;
     if (!spec || !from || avatarRoleOf(participant ?? role) === 'do') return spec;
@@ -2958,6 +2959,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         } finally { stopCancellationHeartbeat(); }
       };
       if (!routed) {
+        // A named provider dearer than the task's price ceiling waits for a
+        // machine, as a full one does, until a person raises the ceiling
+        // (wiki features/compute-routing § Quote).
+        const above = remote && executionConfig?.maxPriceMicrosPerHour != null && deps.providerConnections?.list && deps.providerConnections.managedConnections
+          ? await new ComputeRouter(store, deps.providerConnections as RouterConnections).aboveCeiling(organizationId, kind, sizedFor(kind),
+            tavyaNeed ? { reachesTavya: tavyaNeed } : {}) : undefined;
+        if (above) { stopCancellationHeartbeat(); throw capacityFailure(above)!; }
         // A named provider: its own refusal queues the task for that account,
         // as admission's does (account-room.ts); a machine takes it off.
         try {

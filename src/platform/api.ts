@@ -4,8 +4,8 @@ import { cleanedReviewFiles } from '../domain/changed-files.js';
 import { withSpendResolutions } from './spend-review.js';
 import { withReviewArtifacts } from '../store/review-artifacts.js';
 import { projectAutonomy, setUpAutonomy } from './autonomous-projects.js';
-import { activateJudge, approvingJudges, judgeAuthorized, judgeRestores, judgeRoute, organizationJudge, projectJudge, recordJudge, removeJudge, routeForksJudge, syncJudgeRoutes, type RouteKey } from './judge.js';
-import { JUDGE_AVATAR_ROLES, JUDGE_DUTIES, JUDGE_SCOPES, JUDGE_TEMPLATE_ID, judgeAuthorityText, judgeAvatarPrompt, normalizeJudge, type JudgeDuties, type JudgeScope, type ProjectAvatarView } from '../domain/judge.js';
+import { activateJudge, approvingJudges, judgeAuthorized, judgeRoute, organizationJudge, projectJudge, recordJudge, removeJudge } from './judge.js';
+import { JUDGE_AVATAR_ROLES, JUDGE_SCOPES, JUDGE_TEMPLATE_ID, judgeAuthorityText, judgeAvatarPrompt, normalizeJudge, storedJudge, type JudgeDuties, type JudgeScope } from '../domain/judge.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { AutonomyScope, ProjectAutonomy } from '../domain/autonomous-projects.js';
 import { resolvePaymentPolicy, samePaymentPolicy, validatePaymentPolicy, withPolicyCurrency } from '../autonomy/payments.js';
@@ -71,7 +71,7 @@ import { taskProvider } from '../world/task-provider.js';
 import { ANY_PROVIDER, applyComputer, assertInFlightComputerEdit, computerOf, computerResizable, describeMachine, isAnyProvider, isComputerless, machineShape, normalizeComputer, sameMachine,
   type ComputerSpec, type MachineShape, worldMachine, LOCAL_WORLD_KINDS, runsOnHost } from '../domain/computer.js';
 import { resolveParamsLayers, assembleTaskInput, projectSettingsFor, globalSettingsFor, effectiveRepos, ValueMap } from './params.js';
-import { COMMON_SETTINGS_WORKFLOW, splitSharedSettings } from '../domain/shared-settings.js';
+import { splitSharedSettings } from '../domain/shared-settings.js';
 import { coordinatorRetryMinutes, coordinatorSetting, normalizeCoordinatorSetting, coordinatorRolePrompt, rolePromptMarkerFor,
   readRolePromptMarker, ROLE_PROMPT_PARAM, type RolePromptMarker } from '../domain/coordinator.js';
 import { REPOSITORY_BRANCHES_RESOLVED_PARAM, TARGET_CHOSEN_PARAM, applyRepoBranches, normalizeRepoBranches, planRepositoryBranches, repoBranchesFor, repositoryBranchDefaults, targetChosen } from './branch-defaults.js';
@@ -87,6 +87,8 @@ import { ensureOrganizationWiki, organizationWikiPublishTarget } from '../wiki/o
 import { commitProjectWiki, ensureProjectWikiRepository, fetchProjectWikiBranch, mutateAndPublishProjectWiki, projectWikiBranches, projectWikiBranchView, removeProjectWikiRepository, serializeProjectWikiOperation, WikiBranchMissing, PROJECT_WIKI_BRANCH } from '../wiki/repository.js';
 import { applyAgentSpec, defaultModel, defaultEffort, ProfileResolver, profileVisibleTo } from '../agent/profiles.js';
 import { defaultAgentProfile } from './readiness.js';
+import { computerRoute, quotedComputer, readQuote, type ComputeQuote } from './computer-route.js';
+import type { RoutePreview, RouterConnections } from '../world/compute-router.js';
 import { looksLikeConversationUrl, PanagentError, publicConversationShare } from '../agent/panagent.js';
 import { stepWindow } from './step-window.js';
 import { importConversationShare } from '../agent/conversation-sources.js';
@@ -1450,6 +1452,72 @@ export class KarmaxApi {
     return computer;
   }
 
+  private routeDeps() {
+    return { store: this.deps.store, ...(this.deps.providerConnections ? { providerConnections: this.deps.providerConnections as unknown as RouterConnections } : {}),
+      hosted: this.deps.hosted };
+  }
+
+  /**
+   * The computer quote (wiki features/compute-routing § Quote): where a task
+   * of this Computer (sparse, over the project's defaults) would run in
+   * `projectId` if it started now, what it would get and what an hour takes
+   * from the compute credit; the others it would try and those it can't use.
+   * Read-only: nothing is reserved, queued or remembered.
+   */
+  async computerRoute(token: string, projectId: string, rawComputer?: unknown): Promise<RoutePreview> {
+    await this.require(token, 'get_task', { projectId });
+    const project = (await this.deps.store.getProject(projectId));
+    if (!project) throw new NotFoundError(`no project ${projectId}`);
+    let computer: ComputerSpec | undefined;
+    try { computer = normalizeComputer(rawComputer); } catch (error) { throw new ValidationError(error instanceof Error ? error.message : String(error)); }
+    return computerRoute(this.routeDeps(), project, applyComputer(await this.deps.store.effectiveProjectConfig(project), computer));
+  }
+
+  /** The quote for an existing task as its Computer stands (with `rawComputer`
+   * over its own, when given): a running task's stays where its world is when it can. */
+  async taskComputerRoute(token: string, taskId: string, rawComputer?: unknown): Promise<RoutePreview> {
+    const task = (await this.deps.store.getTask(taskId));
+    if (!task) throw new NotFoundError(`no task ${taskId}`);
+    await this.require(token, 'get_task', { projectId: task.projectId, taskId });
+    const project = (await this.deps.store.getProject(task.projectId));
+    if (!project) throw new NotFoundError(`no project ${task.projectId}`);
+    let computer: ComputerSpec | undefined;
+    try { computer = rawComputer === undefined ? undefined : normalizeComputer(rawComputer); }
+    catch (error) { throw new ValidationError(error instanceof Error ? error.message : String(error)); }
+    const config = computer ? applyComputer(await this.deps.store.effectiveProjectConfig(project), computer)
+      : await this.deps.store.effectiveTaskConfig(project, taskId);
+    const world = await this.deps.store.currentWorld(taskId);
+    return computerRoute(this.routeDeps(), project, config, { taskId, ...(world ? { worldKind: world.kind } : {}) });
+  }
+
+  /**
+   * Let a task's computer cost up to `maxPriceMicrosPerHour` an hour of
+   * compute credit (its ceiling; null: no ceiling), and try again at once if it
+   * waits for a machine: the "Run on <provider> at $X/h" fix of a task that
+   * waits because only dearer computers have room.
+   */
+  async setComputerPrice(token: string, taskId: string, maxPriceMicrosPerHour: number | null): Promise<{ maxPriceMicrosPerHour: number | null; applied: string[] }> {
+    const task = (await this.deps.store.getTask(taskId));
+    if (!task) throw new NotFoundError(`no task ${taskId}`);
+    await this.require(token, 'edit_task', { projectId: task.projectId, taskId });
+    if (maxPriceMicrosPerHour !== null && (!Number.isSafeInteger(maxPriceMicrosPerHour) || maxPriceMicrosPerHour < 0))
+      throw new ValidationError('maxPriceMicrosPerHour must be a whole number of USD micros, or null for no ceiling');
+    let own: ComputerSpec = {};
+    try { own = normalizeComputer(task.params?.computer) ?? {}; } catch { own = {}; }
+    const { maxPriceMicrosPerHour: _old, ...rest } = own;
+    const next = { ...rest, ...(maxPriceMicrosPerHour !== null ? { maxPriceMicrosPerHour } : {}) };
+    // A draft (or a waiting task) has no running workflow: its stored Computer is all there is.
+    if (task.params?.draft || !task.lastView) {
+      (await this.deps.store.patchTaskParams(taskId, { computer: Object.keys(next).length ? next as ValueMap[string] : null }));
+      return { maxPriceMicrosPerHour, applied: ['computer'] };
+    }
+    const { applied } = await this.updateParams(token, taskId, { computer: next as ValueMap[string] }, { priceAsGiven: true });
+    // Waiting for a machine: try again now, at the new price.
+    if (task.lastView?.waitingFor?.kind === 'retry')
+      (await this.signalTask(token, taskId, 'retry').catch(() => undefined));
+    return { maxPriceMicrosPerHour, applied };
+  }
+
   /** Whether a task with these params runs without a computer: its own
    * Computer, else its project's and organization's default. */
   private async computerlessParams(project: Project, params: Record<string, unknown>): Promise<boolean> {
@@ -1599,10 +1667,10 @@ export class KarmaxApi {
   }
 
   /** Validate a judge setting (`params.judge`, src/domain/judge.ts), normalized
-   * in place: the project's Avatār, saved and never run, one per project. Its
-   * duties alone say what it is forked for (`avatarAllows`), so its Avatār
-   * setting is fixed but for who may call it: forked only as a Responder or
-   * Reviewer — the ceiling its duties narrow — and its forks never Avatārs. */
+   * in place: the project's Avatār, saved and never run, one per project. It
+   * is forked only to decide the requests routed to it (`avatarAllows`), so
+   * its Avatār setting is fixed but for who may call it, and its forks are
+   * never Avatārs. */
   private async assertJudgeSetting(project: Project, params: Record<string, unknown>, taskId?: string): Promise<JudgeDuties | undefined> {
     const duties = normalizeJudge(params.judge);
     if (!duties) { delete params.judge; return undefined; }
@@ -1619,8 +1687,8 @@ export class KarmaxApi {
     return duties;
   }
 
-  /** Whether the caller may change who answers, reviews and approves in the
-   * project (its Task defaults): what the judge's duties change. */
+  /** Whether the caller may change who approves the project's requests (as
+   * changing its settings needs): what the judge's duties change. */
   private async maySetRoutes(token: string, projectId: string): Promise<boolean> {
     const organizationId = (await this.deps.store.getProject(projectId))?.organizationId ?? 'org_personal';
     return (await this.deps.tokens.check(token, 'project:settings:write', { projectId, organizationId })).ok;
@@ -1861,6 +1929,10 @@ export class KarmaxApi {
       /** Start from this task template (the project's or its organization's);
        *  every other argument overrides it, `params` field by field. */
       templateId?: string;
+      /** The computer quote a person saw (GET …/computer-route): a start that
+       * would now cost more is refused (409, with the new quote); otherwise
+       * its price becomes the task's ceiling (wiki features/compute-routing § Quote). */
+      computerQuote?: ComputeQuote;
     },
     receivedAt?: { monoMs: number; wallMs: number },
     /** Platform-internal: the role an Avatār called in from a route plays
@@ -2065,6 +2137,13 @@ export class KarmaxApi {
     // effective list the world will. An empty list is a supported zero-repo run.
     if (!args.draft) (await this.assertRepositoriesValid(manifest, project, resolved));
     if (!args.draft) (await this.assertTargetsExist(project, resolved, taskOverrides._forkWorld));
+    // Started with the quote its person saw: not if it now costs more; the quote is its ceiling.
+    const quote = readQuote(args.computerQuote);
+    if (!args.draft && quote) {
+      const computer = await quotedComputer(this.routeDeps(), project, await this.deps.store.effectiveProjectConfig(project),
+        normalizeComputer(taskOverrides.computer), quote);
+      if (computer) taskOverrides.computer = computer as ValueMap[string];
+    }
 
     const title = args.title?.trim() || derivedTaskTitle({ ...resolved, coordinator: taskOverrides.coordinator });
     const rolePrompt = coordinatorRoleMarker(taskOverrides, String(taskOverrides.prompt ?? resolved.prompt ?? ''));
@@ -2294,10 +2373,7 @@ export class KarmaxApi {
     }));
     // The project's Avatār decides from now on, if whoever made it may set
     // the project's routes and gave it all it asks for (src/platform/judge.ts).
-    if (judge) {
-      await recordJudge(this.deps.store, task.projectId, task, judgeAuthorized(task) && (await this.maySetRoutes(token, task.projectId)));
-      await syncJudgeRoutes(this.deps.store, task.projectId);
-    }
+    if (judge) await recordJudge(this.deps.store, task.projectId, task, judgeAuthorized(task) && (await this.maySetRoutes(token, task.projectId)));
     if (args.draft) return task; // stored but not queued
 
     // A repeatable series never runs its own workflow — it spawns run records.
@@ -3123,11 +3199,24 @@ export class KarmaxApi {
   }
 
   /** Start a previously-saved draft (SPEC §10.4). */
-  async queueTask(token: string, taskId: string): Promise<TaskRecord> {
+  async queueTask(token: string, taskId: string, options: { computerQuote?: unknown } = {}): Promise<TaskRecord> {
     // Read first: queueing clears the wait (Store.clearDraft).
     const stored = (await this.deps.store.getTask(taskId));
     // Its forks answer, review and decide; the Avatār itself never runs.
-    if (stored?.params?.judge) throw new ValidationError('The project’s Avatār is never run: its forks answer, review and decide');
+    if (stored?.params?.judge) throw new ValidationError('The project’s Avatār is never run: its forks decide the requests routed to it');
+    // Started with the quote its person saw (createTask's computerQuote).
+    const quote = readQuote(options.computerQuote);
+    if (quote && stored?.params?.draft) {
+      await this.require(token, 'create_task', { projectId: stored.projectId, taskId });
+      const project = (await this.deps.store.getProject(stored.projectId));
+      if (project) {
+        let own: ComputerSpec | undefined;
+        try { own = normalizeComputer(stored.params.computer); } catch { own = undefined; }
+        const computer = await quotedComputer(this.routeDeps(), project, await this.deps.store.effectiveProjectConfig(project), own, quote);
+        if (computer?.maxPriceMicrosPerHour !== own?.maxPriceMicrosPerHour)
+          (await this.deps.store.patchTaskParams(taskId, { computer: computer as ValueMap[string] }));
+      }
+    }
     const awaited = stored?.params?._awaitingApproval;
     const queued = (await this.queueStoredTask(token, taskId));
     if (typeof awaited === 'string') (await this.withdrawApprovalWait(token, queued, awaited));
@@ -3597,10 +3686,8 @@ export class KarmaxApi {
     // The project's Avatār, now granted all it asks for by someone who may set
     // the project's routes (approving its request, say), decides from now on.
     if (updated.params?.judge && judgeAuthorized((await this.deps.store.getTask(taskId))!)
-      && (await projectJudge(this.deps.store, task.projectId))?.task.id === taskId && (await this.maySetRoutes(token, task.projectId))) {
+      && (await projectJudge(this.deps.store, task.projectId))?.task.id === taskId && (await this.maySetRoutes(token, task.projectId)))
       (await activateJudge(this.deps.store, task.projectId));
-      (await syncJudgeRoutes(this.deps.store, task.projectId));
-    }
     return armedWhenWithdrawn ? (await this.rearmWithdrawn(updated)) : updated;
   }
 
@@ -4173,9 +4260,9 @@ export class KarmaxApi {
    * record out from under a running workflow.
    */
   /** Make a project run itself (wiki features/autonomy): an Avatār with the
-   * project's — or, `organization`, the organization's — full authority, the
-   * Responder and Reviewer forking it, a `default` wiki page saying there is
-   * no human, and a permanent co-ordinator draft whose agent forks it. */
+   * project's — or, `organization`, the organization's — full authority that
+   * approves requests, plain agent Responder and Reviewer, a `default` wiki page
+   * saying there is no human, and a permanent co-ordinator draft holding the same authority. */
   async makeAutonomous(token: string, projectId: string, scope: AutonomyScope = 'project'): Promise<ProjectAutonomy> {
     return setUpAutonomy({ api: this, store: this.deps.store, tokens: this.deps.tokens }, token, projectId, scope);
   }
@@ -4275,61 +4362,6 @@ export class KarmaxApi {
         missing: storeTaskNeeds({ task, needs: template.needs }).filter((need) => !has[need]),
         ...(template.id === JUDGE_TEMPLATE_ID ? { can: judgeAuthorityText(this.judgeScopeIn(project)), scope: this.judgeScopeIn(project) } : {}) };
     });
-  }
-
-  /**
-   * The project's Avatār as Task defaults offer it for the Responder and the
-   * Review route (wiki features/avatars § Task defaults): the store Avatār
-   * this project would use — its own; in the CEO project, the whole
-   * organization's — what it does, whether each route is now the one it set,
-   * and what switching that off puts back. Without one, where the store would
-   * install it from here (`scope`), and the organization's, which decides
-   * requests here but answers and reviews only in its CEO project.
-   */
-  async projectAvatar(token: string, projectId: string): Promise<ProjectAvatarView> {
-    (await this.require(token, 'list_tasks', { projectId }));
-    const project = (await this.deps.store.getProject(projectId));
-    if (!project) throw new NotFoundError(`no project ${projectId}`);
-    const judge = (await projectJudge(this.deps.store, projectId));
-    const common = (await this.deps.store.getSettings(projectId, COMMON_SETTINGS_WORKFLOW)) ?? {};
-    const ceo = project.coordinator ? undefined : (await this.deps.store.organizationCoordinatorProject(project.organizationId ?? 'org_personal'));
-    const organization = ceo ? (await projectJudge(this.deps.store, ceo.id)) : undefined;
-    const brief = (task: TaskRecord) => ({ taskId: task.id, ...(task.num != null ? { num: task.num } : {}), title: task.title });
-    return { projectId, scope: this.judgeScopeIn(project), canChange: (await this.maySetRoutes(token, projectId)),
-      ...(judge ? { avatar: { ...brief(judge.task), scope: judge.scope, active: judge.active, duties: judge.duties,
-        routes: { responder: routeForksJudge(common.responder, judge.task.id), confirm: routeForksJudge(common.confirm, judge.task.id) },
-        restores: (await judgeRestores(this.deps.store, projectId)) } } : {}),
-      ...(organization?.scope === 'organization' ? { organization: { ...brief(organization.task), projectId: ceo!.id } } : {}) };
-  }
-
-  /**
-   * Switch what the project's Avatār does, duty by duty (`{approves?,
-   * answers?, reviews?}`; the rest stay): the same edit as its form's
-   * switches, so switching one off puts the route back exactly. Turning
-   * `answers` or `reviews` on makes the Avatār the route again even when
-   * someone changed it since (their route is then what switching off restores).
-   */
-  async setProjectAvatarDuties(token: string, projectId: string, raw: unknown): Promise<ProjectAvatarView> {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new ValidationError('send { approves?, answers?, reviews? }');
-    const asked = raw as Record<string, unknown>;
-    const unknown = Object.keys(asked).filter((key) => !(JUDGE_DUTIES as readonly string[]).includes(key));
-    if (unknown.length) throw new ValidationError(`unknown ${unknown.join(', ')} (it takes ${JUDGE_DUTIES.join(', ')})`);
-    for (const duty of JUDGE_DUTIES) if (asked[duty] !== undefined && typeof asked[duty] !== 'boolean')
-      throw new ValidationError(`${duty} must be true or false`);
-    (await this.require(token, 'list_tasks', { projectId }));
-    const judge = (await projectJudge(this.deps.store, projectId));
-    if (!judge) throw new NotFoundError('This project has no Avatār: install it from the Task store (POST /api/projects/:id/task-store/avatar)');
-    const duties = { ...judge.duties, ...(asked as Partial<JudgeDuties>) };
-    const common = (await this.deps.store.getSettings(projectId, COMMON_SETTINGS_WORKFLOW)) ?? {};
-    const reclaim = ([['responder', 'answers'], ['confirm', 'reviews']] as Array<[RouteKey, 'answers' | 'reviews']>)
-      .filter(([key, duty]) => asked[duty] === true && judge.duties[duty] && judge.active && !routeForksJudge(common[key], judge.task.id))
-      .map(([key]) => key);
-    if (reclaim.length && !(await this.maySetRoutes(token, projectId)))
-      throw new CapabilityError('Changing who answers or reviews in the project needs project:settings:write');
-    if (!isDeepStrictEqual(duties, judge.duties) || (judge.legacy && reclaim.length))
-      (await this.updateArmedParams(token, judge.task.id, { judge: duties }, { keepArmed: false }));
-    if (reclaim.length) (await syncJudgeRoutes(this.deps.store, projectId, { reclaim }));
-    return this.projectAvatar(token, projectId);
   }
 
   private storePrompt(template: Pick<StoreTask, 'task'>): string {
@@ -5149,10 +5181,12 @@ export class KarmaxApi {
       ...Object.fromEntries(Object.entries(task.params).filter(([key]) => key.startsWith('_'))),
     };
     const base: Record<string, unknown> = opts.replace ? { ...meta, ...params } : { ...task.params, ...params };
+    // Kept as stored, read as it is now (a judge saved before 2026-12-02 named retired duties).
+    if (params.judge === undefined && base.judge) base.judge = storedJudge(base.judge);
     if (project) (await this.assertAvatarSetting(caller, project, base, taskId));
     assertCoordinatorSetting(base, task.workflow, task.parentTaskId);
-    // The project's Avatār: what it does changes the project's routes, which
-    // needs what changing them in its settings does (src/platform/judge.ts).
+    // The project's Avatār: what it does decides who approves the project's
+    // requests, which needs what changing its settings does (src/platform/judge.ts).
     const judgeBefore = (await projectJudge(this.deps.store, task.projectId));
     const wasJudge = judgeBefore?.task.id === taskId ? judgeBefore : undefined;
     // An autonomous project's Avatār from before the store does all of it until an edit says otherwise.
@@ -5259,11 +5293,10 @@ export class KarmaxApi {
     }
     (await write({ ...base, draft: true }));
     this.armer?.disarm(taskId);
-    if (duties && !keepsLegacy) {
+    // Made the judge by this edit, or an autonomous project's from before, adopted.
+    if (duties && !keepsLegacy && (!wasJudge || wasJudge.legacy)) {
       const saved = (await this.deps.store.getTask(taskId))!;
-      // Made the judge by this edit, or an autonomous project's from before, adopted.
-      if (!wasJudge || wasJudge.legacy) (await recordJudge(this.deps.store, task.projectId, saved, !!wasJudge?.legacy || (mayRoute && judgeAuthorized(saved))));
-      (await syncJudgeRoutes(this.deps.store, task.projectId));
+      (await recordJudge(this.deps.store, task.projectId, saved, !!wasJudge?.legacy || (mayRoute && judgeAuthorized(saved))));
     }
     return (await this.deps.store.getTask(taskId))!;
   }
@@ -10244,7 +10277,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
    * re-derive the window.
    */
   async updateParams(token: string, taskId: string, patch: Record<string, unknown>,
-    options: { acceptAttenuation?: boolean | string[]; replace?: boolean } = {}): Promise<{ applied: string[] }> {
+    options: { acceptAttenuation?: boolean | string[]; replace?: boolean; priceAsGiven?: boolean } = {}): Promise<{ applied: string[] }> {
     const task = (await this.deps.store.getTask(taskId));
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     const caller = (await this.require(token, 'edit_task', { projectId: task.projectId, taskId }));
@@ -10293,6 +10326,24 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       try { own = normalizeComputer(task.params?.computer) ?? {}; } catch { own = {}; }
       const next: ComputerSpec = { ...(own.flavor ? { flavor: own.flavor } : {}), ...(own.network ? { network: own.network } : {}),
         ...(await this.taskComputer(project, { computer: patch.computer })) };
+      // Its price ceiling (wiki features/compute-routing § Quote) stays unless
+      // the edit names one: as it was when the machine asked for is the same,
+      // else at what the new one costs now, where its world is. A resize must
+      // not leave a task waiting at a ceiling its new size can never meet,
+      // nor drop the ceiling that keeps Any from a dearer provider.
+      // A ceiling cleared on purpose (null) is gone.
+      const cleared = (patch.computer as { maxPriceMicrosPerHour?: unknown } | null)?.maxPriceMicrosPerHour === null;
+      if (next.maxPriceMicrosPerHour == null && own.maxPriceMicrosPerHour != null && !options.priceAsGiven && !cleared) {
+        const same = (['provider', 'cpu', 'memoryMb', 'diskGb', 'region'] as const).every((key) => next[key] === own[key]);
+        let price = own.maxPriceMicrosPerHour;
+        if (!same) {
+          const world = await this.deps.store.currentWorld(taskId);
+          const route = await computerRoute(this.routeDeps(), project, applyComputer(await this.deps.store.effectiveProjectConfig(project), next),
+            { taskId, ...(world ? { worldKind: world.kind } : {}) }).catch(() => undefined);
+          if (route?.quote) price = route.quote.priceMicrosPerHour;
+        }
+        next.maxPriceMicrosPerHour = price;
+      }
       patch.computer = Object.keys(next).length ? next : null;
     }
     // An in-flight edit can introduce a `resumeFrom` pointer at another task —
