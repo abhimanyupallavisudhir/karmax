@@ -8,7 +8,10 @@ import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
 import { CredentialBroker } from './broker.js';
-import { organizationScope } from './vault-keys.js';
+import { organizationScope, userScope, type VaultScope } from './vault-keys.js';
+import { DEFAULT_SHARING, inResolutionOrder, normalizeSharing, resolutionTier, sharingAllows, sharingAlwaysFor, sharingShows,
+  type PersonalSharing, type ResolutionTier } from '../domain/personal-items.js';
+import { personalAvatarId } from './personal-avatars.js';
 import { deleteItemConnectorWrites } from './connector-writes.js';
 import { Capability, allows } from '../platform/capabilities.js';
 import { ConflictError, NotFoundError, ValidationError } from '../platform/errors.js';
@@ -112,6 +115,13 @@ export interface VaultItem {
    *  The secrets stay under the organization's data key: the marker decides who,
    *  not which key (wiki features/vault-encryption). */
   ownerProjectId?: string;
+  /** The person who owns it (wiki features/personal-items): kept in their own
+   *  vault (`vault:personal-items:<id>`, secrets under their data key), usable in
+   *  every organization they belong to as `sharing` allows, decided by them
+   *  (or their Avatār) alone. Exclusive with `ownerProjectId`. */
+  ownerUserId?: string;
+  /** A person's item: who sees it, whose tasks use it without asking, who decides. */
+  sharing?: PersonalSharing;
   /** session: in at most one task's browser at a time, for sites that rotate
    *  their tokens on use and would sign the other copies out (session-holds.ts). */
   exclusive?: boolean;
@@ -176,6 +186,8 @@ export interface CredentialAccessRequest {
   audience?: string[];
   /** A sub-task's request: the parent it came through, and its agent's note. */
   via?: Via;
+  /** A person's item: its owner, who alone (or their Avatār) decides it. */
+  ownerUserId?: string;
   /** Why this task is asked again although a person decided an earlier
    * request of it for this item ("… allowed it once, and that use is spent").
    * Said to the person and to the agent, so neither is left guessing. */
@@ -208,6 +220,14 @@ export interface VaultItemStore {
   taskAttribution?(taskId: string): Promise<{ organizationId: string; projectId?: string } | undefined>;
   /** A person's name, for a request that says who allowed it before. */
   userDisplayName?(userId: string): Promise<string | undefined>;
+  /** The person a task acts for (wiki features/avatars § Who calls an Avatār):
+   * whose own personal items it uses. Stores without it see no personal items. */
+  taskPersonUserId?(taskId: string): Promise<string | undefined>;
+  /** Whether a person is still a member of an organization: their items
+   * reach its tasks only while they are (checked live, on every use). */
+  hasOrganizationMembershipAsync?(organizationId: string, userId: string): Promise<boolean>;
+  listOrganizationMemberships?(organizationId: string): Promise<Array<{ userId: string }>>;
+  getAvatar?(id: string): Promise<{ id: string; ownerUserId?: string; organizationId: string } | undefined>;
 }
 
 /** Whether a person may still approve requests for `item` from a task of
@@ -236,6 +256,10 @@ const modeCovers = (granted: AccessMode, asked: AccessMode) => granted === asked
 // passes are keyed by taskId (a task belongs to exactly one org), so they need
 // no org qualifier.
 const kvItems = (org: string) => `vault:items:${org}`;
+/** A person's own items, whichever organizations they use them in. */
+export const kvPersonalItems = (userId: string) => `vault:personal-items:${userId}`;
+/** Which person a personal item id belongs to (decisions find it by id). */
+export const kvPersonalOwner = (itemId: string) => `vault:personal-owner:${itemId}`;
 const kvRequests = (org: string) => `vault:requests:${org}`;
 /** Access statistics live beside the index, one key per item: bumping them on
  *  every access used to rewrite the whole organization index (AU-25). */
@@ -439,20 +463,122 @@ export class VaultItems {
      *  that project's own, never another project's. Absent: the whole
      *  organization (organization authority and trusted machinery). */
     private projectId?: string,
+    /** A task acting: its person's own items and other members' visible ones
+     *  join the organization's (wiki features/personal-items). Absent: the
+     *  organization's and its projects' only. */
+    private reach?: { taskId: string },
   ) {}
 
+  /** A person's own vault: their items, under their own data key, in no
+   *  organization. Its CRUD is the person's; tasks reach it through an
+   *  organization's `VaultItems` built with a `reach`. */
+  static personal(store: VaultItemStore, broker: CredentialBroker | undefined, userId: string, home = paths().state): VaultItems {
+    userScope(userId); // a valid scope id, or it throws
+    const vault = new VaultItems(store, broker, home, 'org_personal');
+    vault.person = userId;
+    return vault;
+  }
+  /** Set on a person's own vault (`VaultItems.personal`). */
+  private person?: string;
+
+  /** Where this instance's items live: an organization's index or a person's. */
+  private get itemsKey(): string { return this.person ? kvPersonalItems(this.person) : kvItems(this.organizationId); }
+  private get usagePrefix(): string { return this.person ? `vault:personal-usage:${this.person}:` : kvUsagePrefix(this.organizationId); }
+  private get secretScope(): VaultScope { return this.person ? userScope(this.person) : organizationScope(this.organizationId); }
+
   /** The organization's item index, access requests and connector outbox are
-   * rewritten under one lock (`vault:<orgId>` in STORE_LOCK_ORDER). */
+   * rewritten under one lock (`vault:<orgId>` in STORE_LOCK_ORDER); a person's
+   * own index under `vault:user:<userId>`. */
   private lockVault(): Promise<void> | undefined {
-    return this.store.lock?.(`vault:${this.organizationId}`);
+    return this.store.lock?.(this.person ? `vault:user:${this.person}` : `vault:${this.organizationId}`);
   }
 
   // ── items ──
   /** The items this caller may see: all of the organization's, or within a
-   *  project the organization's and that project's own. */
+   *  project the organization's and that project's own; with a task's `reach`,
+   *  also the personal items that task reaches. A person's own vault: theirs. */
   async list(): Promise<VaultItem[]> {
-    const items = await this.index();
-    return items.filter((item) => this.visibleIn(item, this.projectId));
+    const items = (await this.index()).filter((item) => this.visibleIn(item, this.projectId));
+    return this.reach ? [...items, ...(await this.personalReach(this.reach.taskId))] : items;
+  }
+
+  // ── a person's items, as an organization's tasks reach them ──
+
+  /** A person's own items (their whole personal vault), read-only. */
+  private async personalItems(userId: string): Promise<VaultItem[]> {
+    const raw = await this.store.kvGet(kvPersonalItems(userId));
+    if (!raw) return [];
+    const items = parseIndex<VaultItem[]>(raw, 'A personal vault item index');
+    const prefix = `vault:personal-usage:${userId}:`;
+    for (const item of items) {
+      item.ownerUserId = userId;
+      item.sharing = normalizeSharing(item.sharing);
+      const usage = await this.store.kvGet(prefix + item.id);
+      if (usage) Object.assign(item, JSON.parse(usage) as ItemUsage);
+    }
+    return items;
+  }
+
+  /** Is `userId` still a member of this organization? Live, every time. */
+  private async member(userId: string): Promise<boolean> {
+    if (this.store.hasOrganizationMembershipAsync) return this.store.hasOrganizationMembershipAsync(this.organizationId, userId);
+    if (this.store.listOrganizationMemberships)
+      return (await this.store.listOrganizationMemberships(this.organizationId)).some((member) => member.userId === userId);
+    return false;
+  }
+
+  /** The person `taskId` acts for, if the store can say. */
+  private async taskPerson(taskId: string | undefined): Promise<string | undefined> {
+    return taskId ? this.store.taskPersonUserId?.(taskId) : undefined;
+  }
+
+  /** The personal items a task of this organization reaches: its person's own
+   * and the ones other members show to the organization, while each owner is
+   * still a member. A task acting for nobody reaches none. */
+  async personalReach(taskId: string): Promise<VaultItem[]> {
+    if (this.person || !this.store.listOrganizationMemberships) return [];
+    const person = await this.taskPerson(taskId);
+    if (!person) return [];
+    const out: VaultItem[] = [];
+    for (const { userId } of await this.store.listOrganizationMemberships(this.organizationId))
+      for (const item of await this.personalItems(userId))
+        if (sharingShows(item.sharing!, userId, person)) out.push(item);
+    return out;
+  }
+
+  /** A personal item by id, whoever owns it, for deciding a request of this
+   * organization's: only while its owner is a member here. Never a lookup an
+   * agent's call reaches (that is `get`, through its task's `reach`). */
+  async personalItem(itemId: string): Promise<VaultItem | undefined> {
+    if (this.person) return (await this.index()).find((item) => item.id === itemId);
+    const owner = await this.store.kvGet(kvPersonalOwner(itemId));
+    if (!owner || !(await this.member(owner))) return undefined;
+    return (await this.personalItems(owner)).find((item) => item.id === itemId);
+  }
+
+  /** An item a request of this organization names: the organization's, a
+   * project's, or a member's own. */
+  async decisionItem(itemId: string): Promise<VaultItem | undefined> {
+    return (await this.index()).find((item) => item.id === itemId) ?? this.personalItem(itemId);
+  }
+
+  /** Where `item` stands for `taskId`'s need (`resolutionTier`): chosen on the
+   * task (an item grant naming it, or the task's own), its person's own, the
+   * project's, the organization's, another person's. */
+  async tierFor(item: VaultItem, taskId: string | undefined, caps: Capability[]): Promise<ResolutionTier> {
+    // Chosen: named in the task's credential grants (or one it was given), or made by it.
+    const chosen = !!taskId && (item.provenance.taskId === taskId
+      || [...caps, ...(await this.extensionCaps(taskId))].some((cap) => cap === `use-credential:item:${item.id}`));
+    return resolutionTier(item, { chosen, personUserId: await this.taskPerson(taskId) });
+  }
+
+  /** `items` in the order tavya picks them for `taskId` (wiki
+   * features/personal-items § Resolution): another person's only when nothing
+   * earlier fits, or when `named`. */
+  async inOrderFor(items: VaultItem[], taskId: string | undefined, caps: Capability[], named?: string): Promise<VaultItem[]> {
+    const ranked = [];
+    for (const item of items) ranked.push({ item, tier: await this.tierFor(item, taskId, caps), named: item.id === named });
+    return inResolutionOrder(ranked);
   }
 
   /** Is `item` the organization's, or `projectId`'s own? (No project: everything.) */
@@ -470,6 +596,13 @@ export class VaultItems {
    *  item of the organization is everyone's; a project's is its tasks' only.
    *  Fails closed when the task's project cannot be told. */
   private async reaches(item: VaultItem, taskId: string | undefined): Promise<boolean> {
+    // A person's item: a task of an organization they are still a member of,
+    // acting for them, or for anyone when they show it to the organization.
+    if (item.ownerUserId) {
+      if (this.person) return false;
+      const person = await this.taskPerson(taskId);
+      return !!person && (await this.member(item.ownerUserId)) && sharingShows(normalizeSharing(item.sharing), item.ownerUserId, person);
+    }
     if (!item.ownerProjectId) return true;
     if (taskId) return (await this.taskProject(taskId)) === item.ownerProjectId;
     return !this.projectId || this.projectId === item.ownerProjectId;
@@ -478,14 +611,14 @@ export class VaultItems {
   /** Every item of the organization, whoever owns it: the index writes rewrite. */
   private async index(): Promise<VaultItem[]> {
     return this.store.transaction(async () => {
-    let raw = (await this.store.kvGet(kvItems(this.organizationId)));
+    let raw = (await this.store.kvGet(this.itemsKey));
     if (!raw) return [];
     let items = parseIndex<VaultItem[]>(raw, 'The vault item index');
     let legacy = items.filter((item) => item.frecencyUpdatedAt === undefined);
     if (legacy.length && this.store.lock) {
       // Rewriting the index: re-read it under the lock its writers take.
       await this.lockVault();
-      raw = (await this.store.kvGet(kvItems(this.organizationId)));
+      raw = (await this.store.kvGet(this.itemsKey));
       if (!raw) return [];
       items = parseIndex<VaultItem[]>(raw, 'The vault item index');
       legacy = items.filter((item) => item.frecencyUpdatedAt === undefined);
@@ -500,9 +633,9 @@ export class VaultItems {
           useCount: item.useCount ?? 0, frecencyScore: item.useCount ?? 0, frecencyUpdatedAt: now,
         });
       }
-      (await this.store.kvSet(kvItems(this.organizationId), JSON.stringify(items)));
+      (await this.store.kvSet(this.itemsKey, JSON.stringify(items)));
     }
-    const prefix = kvUsagePrefix(this.organizationId);
+    const prefix = this.usagePrefix;
     const usage = this.store.kvEntries ? await this.store.kvEntries(prefix)
       : (await Promise.all(items.map(async (item) => ({ key: prefix + item.id, value: await this.store.kvGet(prefix + item.id) }))))
         .filter((row): row is { key: string; value: string } => row.value !== undefined);
@@ -511,6 +644,7 @@ export class VaultItems {
       const item = byId.get(key.slice(prefix.length));
       if (item) Object.assign(item, JSON.parse(value) as ItemUsage);
     }
+    if (this.person) for (const item of items) { item.ownerUserId = this.person; item.sharing = normalizeSharing(item.sharing); }
     return items;
 
     });
@@ -586,12 +720,22 @@ export class VaultItems {
      *  the stored owner (a new item: the organization). Who may set it is the
      *  gateway's to check (owner-authority.ts). */
     ownerProjectId?: string | null;
+    /** A person's own item (`VaultItems.personal`): how it is shared, partial
+     *  updates keeping the rest (wiki features/personal-items). */
+    sharing?: unknown;
     policy?: Partial<VaultItemPolicy>;
     secrets?: Partial<Record<VaultFieldName, string>>;
     /** Internal connector snapshot: remove fields absent from the source. */
     replaceSecrets?: boolean;
     provenance?: { source: string; taskId?: string; externalId?: string; passNotesVersion?: number; connectorFormatVersion?: number; syncedAt?: number; sourceRevision?: string };
   }): Promise<VaultItem> {
+    // A person's item reached through an organization (a task rotating a secret
+    // it uses): only its secrets change, in its owner's own vault.
+    if (!this.person && args.id && !(await this.index()).some((item) => item.id === args.id)) {
+      const owner = await this.store.kvGet(kvPersonalOwner(args.id));
+      if (owner) return VaultItems.personal(this.store, this.broker, owner, this.home)
+        .save({ id: args.id, ...(args.type ? { type: args.type } : {}), ...(args.secrets ? { secrets: args.secrets } : {}) });
+    }
     // Chosen once: a re-run transaction must write the same handles, not orphan the first attempt's.
     const freshId = newId('vi');
     return this.store.transaction(async () => {
@@ -606,7 +750,8 @@ export class VaultItems {
     if (!type) throw new ValidationError(`a new vault item needs a type (one of ${Object.keys(ITEM_FIELDS).join(', ')})`);
     const label = args.label?.trim() || prior?.label;
     if (!label) throw new ValidationError('a vault item needs a label');
-    if (!prior && (await this.index()).length >= 1000) throw new ConflictError('organization vault item quota reached (1000)');
+    if (!prior && (await this.index()).length >= 1000) throw new ConflictError(`${this.person ? 'personal' : 'organization'} vault item quota reached (1000)`);
+    if (this.person && args.ownerProjectId) throw new ValidationError('a personal item belongs to its person, not a project');
     if (Buffer.byteLength(JSON.stringify(args), 'utf8') > 65_536) throw new ValidationError('vault item exceeds size limit (64 KiB)');
     if (type === 'note' && !args.replaceSecrets && args.secrets?.note !== undefined && !args.secrets.note.trim())
       throw new ValidationError('a standalone note cannot be empty');
@@ -636,12 +781,12 @@ export class VaultItems {
       const value = args.secrets?.[field];
       // Pass notes are a complete snapshot, including an empty replacement.
       if (field === 'note' && value !== undefined) {
-        (await this.requireBroker().registerHandle(itemHandle(id, field), value, organizationScope(this.organizationId)));
+        (await this.requireBroker().registerHandle(itemHandle(id, field), value, this.secretScope));
         fields.add(field);
         continue;
       }
       if (value?.trim()) {
-        (await this.requireBroker().registerHandle(itemHandle(id, field), value, organizationScope(this.organizationId)));
+        (await this.requireBroker().registerHandle(itemHandle(id, field), value, this.secretScope));
         fields.add(field);
       }
     }
@@ -650,11 +795,13 @@ export class VaultItems {
     const username = args.username !== undefined ? args.username.trim() : prior?.username;
     const tags = args.tags !== undefined ? list(args.tags) : prior?.tags;
     const ownerProjectId = args.ownerProjectId === null ? undefined : args.ownerProjectId?.trim() || prior?.ownerProjectId;
+    const sharing = this.person ? normalizeSharing(args.sharing, prior?.sharing ?? DEFAULT_SHARING) : undefined;
     const item: VaultItem = {
       id,
       type,
       label,
-      ...(ownerProjectId ? { ownerProjectId } : {}),
+      ...(ownerProjectId && !this.person ? { ownerProjectId } : {}),
+      ...(this.person ? { ownerUserId: this.person, sharing } : {}),
       ...(domains?.length ? { domains } : {}),
       ...(username ? { username } : {}),
       ...(tags?.length ? { tags } : {}),
@@ -676,7 +823,8 @@ export class VaultItems {
       // Also serves as an optimistic revision for in-flight connector pulls.
       updatedAt: Math.max(Date.now(), (prior?.updatedAt ?? 0) + 1),
     };
-    (await this.store.kvSet(kvItems(this.organizationId), JSON.stringify([...(await this.index()).filter((i) => i.id !== id), item])));
+    (await this.store.kvSet(this.itemsKey, JSON.stringify([...(await this.index()).filter((i) => i.id !== id), item])));
+    if (this.person && !prior) (await this.store.kvSet(kvPersonalOwner(id), this.person));
     // Key material may have changed — drop any materialized copies.
     fs.rmSync(this.keyDir(id), { recursive: true, force: true });
     return item;
@@ -708,9 +856,27 @@ export class VaultItems {
         : {}),
     };
     item.updatedAt = Math.max(Date.now(), item.updatedAt + 1);
-    (await this.store.kvSet(kvItems(this.organizationId), JSON.stringify(all)));
+    (await this.store.kvSet(this.itemsKey, JSON.stringify(all)));
     return item;
 
+    });
+  }
+
+  /** Replace a person's item's sharing (their own vault, or a decision on it
+   * from an organization's: "always for this person"). */
+  async setSharing(id: string, sharing: PersonalSharing): Promise<VaultItem> {
+    const owner = this.person ?? (await this.store.kvGet(kvPersonalOwner(id)));
+    if (!owner) throw new NotFoundError(`no personal vault item ${id}`);
+    const home = this.person ? this : VaultItems.personal(this.store, this.broker, owner, this.home);
+    return this.store.transaction(async () => {
+      await home.lockVault();
+      const all = (await home.index());
+      const item = all.find((i) => i.id === id);
+      if (!item) throw new NotFoundError(`no personal vault item ${id}`);
+      item.sharing = normalizeSharing(sharing);
+      item.updatedAt = Math.max(Date.now(), item.updatedAt + 1);
+      (await this.store.kvSet(home.itemsKey, JSON.stringify(all)));
+      return item;
     });
   }
 
@@ -722,7 +888,7 @@ export class VaultItems {
     if (!item) throw new Error(`no vault item ${id}`);
     item.policy = { ...item.policy, ...patch };
     item.updatedAt = Math.max(Date.now(), item.updatedAt + 1);
-    (await this.store.kvSet(kvItems(this.organizationId), JSON.stringify(all)));
+    (await this.store.kvSet(this.itemsKey, JSON.stringify(all)));
     return item;
 
     });
@@ -732,11 +898,12 @@ export class VaultItems {
     return this.store.transaction(async () => {
     await this.lockVault();
     const item = (await this.get(id));
-    (await deleteItemConnectorWrites(this.store, this.broker, this.organizationId, id));
+    if (this.person) (await this.store.kvDelete?.(kvPersonalOwner(id)));
+    else (await deleteItemConnectorWrites(this.store, this.broker, this.organizationId, id));
     for (const field of item?.fields ?? []) (await this.broker?.deleteHandle(itemHandle(id, field)));
     fs.rmSync(this.keyDir(id), { recursive: true, force: true });
-    (await this.store.kvSet(kvItems(this.organizationId), JSON.stringify((await this.index()).filter((i) => i.id !== id))));
-    (await this.store.kvDelete?.(kvUsagePrefix(this.organizationId) + id));
+    (await this.store.kvSet(this.itemsKey, JSON.stringify((await this.index()).filter((i) => i.id !== id))));
+    (await this.store.kvDelete?.(this.usagePrefix + id));
 
     });
   }
@@ -840,6 +1007,7 @@ export class VaultItems {
   }
 
   async effectivePolicy(taskId: string | undefined, item: VaultItem): Promise<VaultItemPolicy> {
+    if (item.ownerUserId) return this.personalPolicy(taskId, item);
     // The full store also reads tasks: an agent's own overrides live in its
     // `params._agentAuthorization` entry.
     const tasks = this.store as { getTask?(id: string): Promise<{ params?: Record<string, unknown> } | undefined> };
@@ -866,7 +1034,42 @@ export class VaultItems {
       .map((item) => `use-credential:item:${item.id}`);
   }
 
+  /** A person's item as `taskId` meets it: the owner's own tasks use it as
+   * `sharing.ownTasks` says and reveal it as its policy does; everyone else's
+   * ask, unless "always for this person". A task's own overrides only tighten. */
+  private async personalPolicy(taskId: string | undefined, item: VaultItem): Promise<VaultItemPolicy> {
+    const sharing = normalizeSharing(item.sharing);
+    const person = await this.taskPerson(taskId);
+    const own = !!person && person === item.ownerUserId;
+    const override = taskId ? (await this.taskPolicies(taskId))[item.id] : undefined;
+    const use: VaultItemPolicy['use'] = sharingAllows(sharing, item.ownerUserId!, person, 'use') && override?.use !== 'ask' ? 'auto' : 'ask';
+    const stored = item.policy.reveal;
+    const tightened = override?.reveal && REVEAL_RANK[override.reveal] > REVEAL_RANK[stored] ? override.reveal : stored;
+    const reveal: VaultItemPolicy['reveal'] = tightened === 'never' ? 'never'
+      : (own && tightened === 'auto') || sharingAllows(sharing, item.ownerUserId!, person, 'reveal') ? 'auto' : 'ask';
+    return { use, reveal };
+  }
+
+  /** Decide one access to a person's item (wiki features/personal-items):
+   * only tasks of organizations its owner is a member of, acting for the owner
+   * or (when shown) anyone; organization grants never cover it — only the
+   * owner's sharing, and their (or their Avatār's) answers. */
+  private async personalAccess(taskId: string | undefined, item: VaultItem, mode: AccessMode,
+    opts: { consume?: boolean; ambient?: boolean }): Promise<{ status: AccessStatus; reason?: string }> {
+    const owner = await this.personName(`user:${item.ownerUserId}`);
+    if (!taskId || this.person) return { status: 'denied', reason: `"${item.label}" is ${owner}'s: only tasks use it` };
+    if (!(await this.reaches(item, taskId))) return { status: 'denied', reason: `"${item.label}" is ${owner}'s personal item; this task cannot use it` };
+    const policy = await this.personalPolicy(taskId, item);
+    if (mode === 'reveal' && policy.reveal === 'never') return { status: 'denied', reason: `"${item.label}" is never revealed in plaintext (${owner}'s policy)` };
+    if (!opts.ambient && (await this.takePass(taskId, item.id, mode, opts.consume ?? false))) return { status: 'granted' };
+    if ((mode === 'reveal' ? policy.reveal : policy.use) === 'auto') return { status: 'granted' };
+    if ((await this.taskApproval(taskId, item, mode)).holds) return { status: 'granted' };
+    return { status: 'needs_approval', reason: `"${item.label}" is ${owner}'s: ${owner} decides whether this task may ${mode === 'reveal' ? 'see' : 'use'} it` };
+  }
+
   async covered(caps: Capability[], taskId: string | undefined, item: VaultItem): Promise<boolean> {
+    // A person's item: covered when it would be used without asking.
+    if (item.ownerUserId) return (await this.personalAccess(taskId, item, 'use', { ambient: true })).status === 'granted';
     // A project's own item is its tasks' only, whatever a grant says.
     if (!(await this.reaches(item, taskId))) return false;
     // A task owns credentials it creates. This is deliberately only grant
@@ -897,6 +1100,7 @@ export class VaultItems {
     // `never` is absolute: it is checked before a one-shot pass so an approval
     // that was parked for another reason (a reset report, a mode the human did
     // not look at) can never be spent on plaintext.
+    if (item.ownerUserId) return this.personalAccess(taskId, item, mode, opts);
     if (!(await this.reaches(item, taskId))) return { status: 'denied', reason: `"${item.label}" belongs to another project; only its tasks use it` };
     const policyForTask = (await this.effectivePolicy(taskId, item));
     if (mode === 'reveal' && policyForTask.reveal === 'never') return { status: 'denied', reason: `"${item.label}" is never revealed in plaintext (${taskId ? 'task' : 'item'} policy)` };
@@ -938,6 +1142,7 @@ export class VaultItems {
    * Avatār or a task's agent is checked for its own authority as it decides. */
   private async approverHolds(request: CredentialAccessRequest, item: VaultItem): Promise<boolean> {
     const by = request.resolution?.by ?? '';
+    if (item.ownerUserId) return this.ownerDecided(by, item.ownerUserId);
     if (!by.startsWith('user:')) return true;
     const userId = by.slice('user:'.length);
     if (await this.store.kvGet(`account-closed:${userId}`)) return false;
@@ -945,6 +1150,21 @@ export class VaultItems {
     const projectId = (await this.store.taskAttribution?.(request.taskId))?.projectId ?? request.projectId;
     return approverCheck(userId, { organizationId: this.organizationId, ...(projectId ? { projectId } : {}),
       ...(item.ownerProjectId ? { ownerProjectId: item.ownerProjectId } : {}) }).catch(() => false);
+  }
+
+  /** Whether `by` may still answer for `owner`'s item here: the owner while a
+   * member (and their account open), or the Avatār they chose for this
+   * organization while it is still theirs (wiki features/personal-items). */
+  async ownerDecided(by: string, owner: string): Promise<boolean> {
+    if (by === `user:${owner}`)
+      return !(await this.store.kvGet(`account-closed:${owner}`)) && (await this.member(owner));
+    if (by.startsWith('avatar:')) {
+      const avatarId = by.slice('avatar:'.length);
+      if ((await personalAvatarId(this.store, owner, this.organizationId)) !== avatarId) return false;
+      const avatar = await this.store.getAvatar?.(avatarId);
+      return !!avatar && avatar.ownerUserId === owner && avatar.organizationId === this.organizationId && (await this.member(owner));
+    }
+    return false;
   }
 
   /** Why this task is asked again for `item` although a person decided an
@@ -980,7 +1200,7 @@ export class VaultItems {
     // Read fresh usage: callers may reuse an item across several fields. An item
     // without its own usage key yet reads the index, which also migrates legacy
     // history before this access is audited, so it is counted only once.
-    const usageKey = kvUsagePrefix(this.organizationId) + item.id;
+    const usageKey = (item.ownerUserId && !this.person ? `vault:personal-usage:${item.ownerUserId}:` : this.usagePrefix) + item.id;
     await this.store.lock?.(`kv:${usageKey}`);
     const stored = (await this.store.kvGet(usageKey));
     const current: ItemUsage | undefined = stored ? JSON.parse(stored) : (await this.list()).find((candidate) => candidate.id === item.id);
@@ -1024,7 +1244,8 @@ export class VaultItems {
    */
   async envFor(taskId: string, caps: Capability[], keys?: World | string, skipped?: SkippedEnv[]): Promise<Record<string, string>> {
     const env: Record<string, string> = {};
-    for (const item of (await this.list())) {
+    const items = this.reach ? await this.list() : [...(await this.list()), ...(await this.personalReach(taskId))];
+    for (const item of items) {
       if (!['env', 'api-key', 'ssh-key'].includes(item.type)) continue;
       if (item.provenance.taskId && item.provenance.taskId !== taskId
         && !caps.includes(`use-credential:item:${item.id}`)) continue;
@@ -1089,7 +1310,8 @@ export class VaultItems {
     const item = args.itemId
       ? (await this.get(args.itemId)) ?? (await this.findByName(args.itemId))
       : args.domain
-        ? (await this.findByDomain(args.domain))[0]
+        ? (await this.inOrderFor((await this.findByDomain(args.domain)).filter((i) => i.type !== 'session'), args.taskId, args.caps))[0]
+          ?? (await this.findByDomain(args.domain))[0]
         : undefined;
     if (!item) {
       if (!args.itemId && !args.domain) throw new ValidationError('itemId or domain required');
@@ -1109,7 +1331,8 @@ export class VaultItems {
       }
     }
     const asksAgain = kind === 'reset' ? undefined : (await this.whyAskedAgain(args.taskId, item, mode));
-    const parked = (await this.park({ ...args, mode, kind, itemId: item.id, ...(asksAgain ? { asksAgain } : {}) }));
+    const parked = (await this.park({ ...args, mode, kind, itemId: item.id, ...(asksAgain ? { asksAgain } : {}),
+      ...(item.ownerUserId ? { ownerUserId: item.ownerUserId } : {}) }));
     (await this.store.appendAudit({ principalId: `task:${args.taskId}`, action: 'vault.requested', detail: { itemId: item.id, mode, kind, status: 'needs_approval' } }));
     return { status: 'needs_approval', reason: kind === 'reset' ? `reported invalid: "${item.label}" — the human will update it (or send a reset code)`
       : parked.asksAgain ? `asked again: ${parked.asksAgain}` : undefined, requestId: parked.id, itemId: item.id,
@@ -1121,7 +1344,7 @@ export class VaultItems {
    * (request_credential, a blocked reveal, fill or session restore): the
    * conversation, the inbox and notifications all learn of it from that event,
    * and a route that forgot to emit it left the ask invisible until a reload. */
-  private async park(args: { taskId: string; projectId?: string; itemId?: string; domain?: string; name?: string; field?: VaultFieldName; mode: AccessMode; kind?: 'access' | 'reset'; why?: string; urgency?: Urgency; via?: Via; asksAgain?: string }): Promise<CredentialAccessRequest> {
+  private async park(args: { taskId: string; projectId?: string; itemId?: string; domain?: string; name?: string; field?: VaultFieldName; mode: AccessMode; kind?: 'access' | 'reset'; why?: string; urgency?: Urgency; via?: Via; asksAgain?: string; ownerUserId?: string }): Promise<CredentialAccessRequest> {
     return this.store.transaction(async () => {
     await this.lockVault();
     const all = (await this.requests());
@@ -1143,6 +1366,8 @@ export class VaultItems {
       ...(args.why ? { why: args.why } : {}),
       ...(args.via ? { via: args.via } : {}),
       ...(args.asksAgain ? { asksAgain: args.asksAgain } : {}),
+      // A person's item is theirs alone to decide: it asks them (wiki features/personal-items).
+      ...(args.ownerUserId ? { ownerUserId: args.ownerUserId, audience: [`user:${args.ownerUserId}`] } : {}),
       status: 'pending',
       createdAt: Date.now(),
     };
@@ -1166,6 +1391,7 @@ export class VaultItems {
       const ownerProjectId = req.itemId ? (await this.index()).find((item) => item.id === req.itemId)?.ownerProjectId : undefined;
       (await this.store.appendEvent({ taskId: req.taskId, type: 'credential.approval-requested', ts, payload: {
         ...(ownerProjectId ? { ownerProjectId } : {}),
+        ...(req.ownerUserId ? { ownerUserId: req.ownerUserId } : {}),
         requestId: req.id, status: 'approval-needed', mode: req.mode, kind: req.kind ?? 'access',
         ...(req.itemId ? { itemId: req.itemId } : {}), ...(req.domain ? { domain: req.domain } : {}),
         ...(req.name ? { name: req.name } : {}),
@@ -1184,7 +1410,8 @@ export class VaultItems {
       const req = all.find((r) => r.id === requestId);
       if (!req) throw new NotFoundError(`no credential request ${requestId}`);
       if (req.status !== 'pending') throw new ConflictError(`request ${requestId} is already ${req.status}`);
-      req.audience = audience;
+      // A person's item stays its owner's to decide: those named are told too.
+      req.audience = req.ownerUserId ? [...new Set([`user:${req.ownerUserId}`, ...audience])] : audience;
       req.via = via;
       delete req.dismissed;
       (await this.saveRequests(all));
@@ -1210,16 +1437,27 @@ export class VaultItems {
     if (req.status !== 'pending') throw new ConflictError(`request ${requestId} is already ${req.status}`);
     if (args.action !== 'deny') {
       const itemId = req.itemId ?? args.itemId;
-      const item = itemId ? (await this.index()).find((candidate) => candidate.id === itemId) : undefined;
-      if (!item || !this.visibleIn(item, this.projectId)) throw new ValidationError('bind this request to a vault item first (add the item, then resolve with its itemId)');
-      // A project's own item is never handed to another project's task.
+      const item = itemId ? (await this.decisionItem(itemId)) : undefined;
+      if (!item || (!item.ownerUserId && !this.visibleIn(item, this.projectId))) throw new ValidationError('bind this request to a vault item first (add the item, then resolve with its itemId)');
+      // A project's own item is never handed to another project's task, nor a
+      // person's to a task it is hidden from.
       if (!(await this.reaches(item, req.taskId)))
-        throw new ValidationError(`"${item.label}" belongs to another project: only that project's tasks may use it`);
+        throw new ValidationError(item.ownerUserId ? `"${item.label}" is a personal item this task cannot use`
+          : `"${item.label}" belongs to another project: only that project's tasks may use it`);
+      // A person's item binds only when the request asked for it by name or
+      // site: a request for something else is not answered with it silently.
+      if (item.ownerUserId && !req.itemId) throw new ValidationError(`"${item.label}" is a personal item: the task must ask for it itself`);
       req.itemId = item.id;
       (await this.addPass(req.taskId, item.id, req.mode));
-      if (args.action === 'task' || args.action === 'always') (await this.extend(req.taskId, `use-credential:item:${item.id}`, args.by));
-      if (args.action === 'always') {
-        (await this.setPolicy(item.id, req.mode === 'reveal' ? { reveal: 'auto' } : { use: 'auto' }));
+      if (item.ownerUserId) {
+        // "Always for this person": their tasks, never everyone's (the request's record answers "for this task").
+        const person = args.action === 'always' ? await this.taskPerson(req.taskId) : undefined;
+        if (person) (await this.setSharing(item.id, sharingAlwaysFor(normalizeSharing(item.sharing), item.ownerUserId, person, req.mode)));
+      } else {
+        if (args.action === 'task' || args.action === 'always') (await this.extend(req.taskId, `use-credential:item:${item.id}`, args.by));
+        if (args.action === 'always') {
+          (await this.setPolicy(item.id, req.mode === 'reveal' ? { reveal: 'auto' } : { use: 'auto' }));
+        }
       }
     }
     req.status = args.action === 'deny' ? 'denied' : 'granted';

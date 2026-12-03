@@ -28870,16 +28870,20 @@ function credentialChoices(request, item) {
     passkey: 'loads this passkey into the agent’s browser for one sign-in, up to 3 minutes.',
     session: 'signs the agent’s browser in to this site once; it stays signed in until the site ends the session.',
   })[item?.type] || 'for this one use only.';
+  // A person's own item: "always" is for the asking person's tasks, never everyone's.
+  const person = request.owner ? (request.requester?.name || 'this person') : '';
   return [
     ['once', 'Allow once', once.charAt(0).toUpperCase() + once.slice(1)],
     ['task', 'Allow for this task', `Until this task ends. Other tasks still ask.`, 'primary'],
-    ['always', 'Always allow', `For this task, and from now on a task given ${what} ${request.mode === 'reveal' ? 'sees' : 'uses'} it without asking.`],
+    request.owner
+      ? ['always', `Always for ${person}`, `From now on ${person}’s tasks ${request.mode === 'reveal' ? 'see' : 'use'} ${what} without asking; nobody else’s.`]
+      : ['always', 'Always allow', `For this task, and from now on a task given ${what} ${request.mode === 'reveal' ? 'sees' : 'uses'} it without asking.`],
     ['deny', 'Deny', 'Refuse; the agent is told.'],
   ];
 }
 
 function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = true, inTask = false } = {}) {
-  const itemLabel = (id) => items.find((item) => item.id === id)?.label || id;
+  const itemLabel = (id) => items.find((item) => item.id === id)?.label || requests.find((request) => request.itemId === id)?.label || id;
   const pending = requests.filter((request) => request.status === 'pending');
   const recent = requests.filter((request) => request.status !== 'pending').slice(-historyLimit).reverse();
   const pendingHtml = pending.length
@@ -28890,7 +28894,9 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
       const choices = credentialChoices(request, item);
       const name = request.itemId ? `“${esc(itemLabel(request.itemId))}”` : `a sign-in for ${esc(request.domain || request.name || 'this site')}`;
       // The question in words: what the agent wants to do with what.
+      // A person's own item says whose it is (wiki features/personal-items).
       const title = request.kind === 'reset' ? `${name} didn’t work`
+        : request.ask ? esc(request.ask)
         : request.mode === 'reveal' ? `Show ${name} to the agent?` : `Use ${name} without seeing it?`;
       return `<div class="approval-request${request.dismissed ? ' approval-request-dismissed' : ''}" data-vreq="${esc(request.id)}"${bound ? ` data-vreq-item="${esc(bound.id)}"` : ''}>
         <div class="approval-request-main">
@@ -32223,6 +32229,157 @@ function profileWalkthroughRow(userId) {
     <span class="setting-actions"><button class="btn sm" type="button" id="profile-reset-onboarding" data-user-id="${esc(userId)}" aria-label="Restart walkthrough">Restart</button></span></div>`;
 }
 
+// ── Profile → Personal: a person's own logins, keys, cards, app accounts
+// and password managers (wiki features/personal-items). Each section is one
+// `.personal-section` the card hydrates; a section's rows save on change.
+const PERSONAL_TIP = 'Yours, in every organization you belong to. Your tasks use them as you choose; anyone else’s task asks you (or your Avatār) first. Nobody else decides, not even an organization’s admins. Leaving an organization takes them with you.';
+const PERSONAL_VISIBILITY = [['organization', 'Visible to my organizations', 'Other members’ tasks see its name, sites and that it is yours (never the secret), and may ask you for it.'],
+  ['private', 'Only my tasks', 'Nobody else’s task sees it at all.']];
+const PERSONAL_OWN_TASKS = [['allow', 'My tasks: allow', 'Your own tasks use it without asking.'], ['ask', 'My tasks: ask', 'Your own tasks ask first, too.']];
+const PERSONAL_DECIDES = [['me', 'I decide', 'Requests come to you.'], ['avatar', 'My Avatār decides', 'Requests go to the Avatār you chose below for that organization (you can still answer). Without one, they come to you.']];
+// The sections other kinds add to the card: [id, heading, tip, hydrate].
+const PERSONAL_SECTIONS = [];
+
+function personalSharingSelects(sharing, attr) {
+  const select = (key, choices, value) => `<select class="personal-select" ${attr} data-sharing="${key}" aria-label="${esc(key)}" title="${esc(choices.map(([, label, tip]) => `${label}: ${tip}`).join('\n'))}">${
+    choices.map(([v, label]) => `<option value="${v}"${v === value ? ' selected' : ''}>${esc(label)}</option>`).join('')}</select>`;
+  return select('visibility', PERSONAL_VISIBILITY, sharing?.visibility || 'organization')
+    + select('ownTasks', PERSONAL_OWN_TASKS, sharing?.ownTasks || 'allow')
+    + select('decides', PERSONAL_DECIDES, sharing?.decides || 'me');
+}
+// Whose tasks use it without asking ("Always for …"), each removable.
+function personalPeopleHtml(sharing, attr, names = {}) {
+  const people = Object.entries(sharing?.people || {});
+  return people.length ? `<span class="personal-people">${people.map(([userId, mode]) => {
+    const name = names[userId] || 'Someone';
+    return `<span class="chip" title="${esc(`${name}’s tasks ${mode === 'reveal' ? 'see' : 'use'} it without asking`)}">${esc(name)}<button type="button" class="chip-x" ${attr} data-unshare="${esc(userId)}" aria-label="${esc(`Stop letting ${name} use it without asking`)}">×</button></span>`;
+  }).join('')}</span>` : '';
+}
+
+function personalCard() {
+  return `<div class="card" id="profile-personal">
+    <div class="section-h">Personal ${policyTip(PERSONAL_TIP)}</div>
+    <div class="personal-section" data-personal="logins">
+      <div class="section-sub">Logins and keys ${policyTip('Passwords, API keys, SSH keys and .env files of your own. Stored encrypted under your own key; agents use them without seeing them unless you allow it.')}</div>
+      <div class="setting-rows ruled personal-items">Loading…</div>
+      <details class="vault-custom personal-add"><summary>Add</summary>
+        <div class="form-row"><div class="personal-add-row">
+          <select class="pi-type" aria-label="Type">${Object.keys(VAULT_SECRET_LABELS).map((t) => `<option value="${t}">${VAULT_ITEM_TYPE_LABELS[t] || t}</option>`).join('')}</select>
+          <input class="pi-label" placeholder="Name, e.g. GitHub" aria-label="Name" />
+          <input class="pi-domains" placeholder="Sites, e.g. github.com" aria-label="Sites" />
+          <input class="pi-username" placeholder="Username" aria-label="Username" />
+          <input class="pi-secret" type="password" autocomplete="new-password" placeholder="Secret" aria-label="Secret" />
+          <button class="btn primary pi-add" type="button">Add</button>
+        </div></div>
+      </details>
+    </div>
+    ${PERSONAL_SECTIONS.map(([id, heading, tip]) => `<div class="personal-section" data-personal="${esc(id)}">
+      <div class="section-sub">${esc(heading)} ${policyTip(tip)}</div><div class="setting-rows ruled personal-${esc(id)}">Loading…</div></div>`).join('')}
+    <div class="personal-section" data-personal="avatars">
+      <div class="section-sub">My Avatār ${policyTip('Where an item says “My Avatār decides”, this Avatār answers requests for it in that organization. Only your own Avatārs that can review can be chosen.')}</div>
+      <div class="setting-rows personal-avatars">Loading…</div>
+    </div>
+  </div>`;
+}
+
+function personalItemRow(item) {
+  const sites = [...(item.domains || []), item.username].filter(Boolean).join(' · ');
+  const attr = `data-pi="${esc(item.id)}"`;
+  return `<div class="setting-row personal-row" ${attr}>
+    <span class="setting-label">${VAULT_TYPE_ICON[item.type] || ''}<span class="personal-name">${esc(item.label)}</span>${sites ? ` <span class="setting-muted">${esc(sites)}</span>` : ''}</span>
+    <span class="setting-value">${personalSharingSelects(item.sharing, attr)}${personalPeopleHtml(item.sharing, attr, item.peopleNames)}</span>
+    <span class="setting-actions">
+      ${item.fields?.length ? `<button type="button" class="btn sm icon-btn" ${attr} data-pi-reveal aria-label="Show ${esc(item.label)}" title="Show the secret">👁</button>` : ''}
+      <button type="button" class="btn sm icon-btn danger" ${attr} data-pi-delete aria-label="Delete ${esc(item.label)}" title="Delete">×</button>
+    </span>
+  </div>`;
+}
+
+async function hydratePersonalItems() {
+  const box = $('#profile-personal .personal-items');
+  if (!box) return;
+  let items;
+  try { items = await api('/api/user/vault/items'); }
+  catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
+  box.innerHTML = items.length ? items.map(personalItemRow).join('') : '<div class="queue-empty">None yet.</div>';
+  const save = async (id, body, control) => {
+    if (control) control.disabled = true;
+    try { await api('/api/user/vault/items', { method: 'POST', body: JSON.stringify({ id, ...body }) }); toast('Saved'); }
+    catch (error) { toast(plainError(error.message), true); }
+    finally { if (control) control.disabled = false; await hydratePersonalItems(); }
+  };
+  box.querySelectorAll('select[data-sharing]').forEach((select) => select.addEventListener('change', () =>
+    save(select.dataset.pi, { sharing: { [select.dataset.sharing]: select.value } }, select)));
+  box.querySelectorAll('[data-unshare]').forEach((button) => button.addEventListener('click', () => {
+    const item = items.find((candidate) => candidate.id === button.dataset.pi);
+    const people = { ...item?.sharing?.people };
+    delete people[button.dataset.unshare];
+    void save(button.dataset.pi, { sharing: { people } }, button);
+  }));
+  box.querySelectorAll('[data-pi-reveal]').forEach((button) => button.addEventListener('click', async () => {
+    try {
+      const { value } = await api(`/api/user/vault/items/${encodeURIComponent(button.dataset.pi)}/reveal`, { method: 'POST', body: '{}' });
+      await navigator.clipboard?.writeText(value);
+      toast('Copied to the clipboard');
+    } catch (error) { toast(plainError(error.message), true); }
+  }));
+  box.querySelectorAll('[data-pi-delete]').forEach((button) => button.addEventListener('click', async () => {
+    const item = items.find((candidate) => candidate.id === button.dataset.pi);
+    if (!confirm(`Delete “${item?.label || 'this item'}”? Tasks using it lose it at once.`)) return;
+    try { await api(`/api/user/vault/items/${encodeURIComponent(button.dataset.pi)}`, { method: 'DELETE' }); toast('Deleted'); }
+    catch (error) { toast(plainError(error.message), true); }
+    await hydratePersonalItems();
+  }));
+}
+
+async function hydratePersonalAvatars() {
+  const box = $('#profile-personal .personal-avatars');
+  if (!box) return;
+  let organizations;
+  try { ({ organizations } = await api('/api/user/personal-avatars')); }
+  catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
+  box.innerHTML = organizations.length ? organizations.map((org) => `<div class="setting-row">
+    <span class="setting-label">${esc(org.name)}</span>
+    <span class="setting-value">${org.candidates.length ? `<select class="personal-select" data-avatar-org="${esc(org.organizationId)}" aria-label="${esc(`Avatār deciding for you in ${org.name}`)}">
+      <option value="">None: ask me</option>${org.candidates.map((candidate) => `<option value="${esc(candidate.id)}"${candidate.id === org.avatarId ? ' selected' : ''}>${esc(candidate.name)}${candidate.num != null ? ` #${candidate.num}` : ''}</option>`).join('')}
+    </select>` : `<span class="setting-muted" title="Save a task as an Avatār that can be forked as a Reviewer, then choose it here.">No Avatār of yours yet</span>`}</span>
+  </div>`).join('') : '<div class="queue-empty">No organizations yet.</div>';
+  box.querySelectorAll('select[data-avatar-org]').forEach((select) => select.addEventListener('change', async () => {
+    select.disabled = true;
+    try {
+      await api('/api/user/personal-avatars', { method: 'PUT', body: JSON.stringify({ organizationId: select.dataset.avatarOrg, avatarId: select.value || null }) });
+      toast('Saved');
+    } catch (error) { toast(plainError(error.message), true); await hydratePersonalAvatars(); }
+    finally { select.disabled = false; }
+  }));
+}
+
+function wirePersonalCard() {
+  const card = $('#profile-personal');
+  if (!card) return;
+  const add = card.querySelector('.pi-add');
+  add?.addEventListener('click', async () => {
+    const type = card.querySelector('.pi-type').value;
+    const label = card.querySelector('.pi-label').value.trim();
+    const secret = card.querySelector('.pi-secret').value;
+    if (!label) { card.querySelector('.pi-label').focus(); return; }
+    const field = VAULT_SECRET_LABELS[type]?.[0]?.[0];
+    add.disabled = true;
+    try {
+      await api('/api/user/vault/items', { method: 'POST', body: JSON.stringify({ type, label,
+        domains: card.querySelector('.pi-domains').value, username: card.querySelector('.pi-username').value.trim() || undefined,
+        ...(secret && field ? { secrets: { [field]: secret } } : {}) }) });
+      for (const input of card.querySelectorAll('.personal-add input')) input.value = '';
+      toast('Added');
+      await hydratePersonalItems();
+    } catch (error) { toast(plainError(error.message), true); }
+    finally { add.disabled = false; }
+  });
+  void hydratePersonalItems();
+  void hydratePersonalAvatars();
+  for (const [, , , hydrate] of PERSONAL_SECTIONS) void hydrate?.(card);
+}
+
 function profileView() {
   if (S.profileUserId && S.profileUserId !== S.user?.id) {
     if (!S.installationAccess) return '<div class="empty">Profile unavailable</div>';
@@ -32310,6 +32467,7 @@ function profileView() {
         </div>
       </div>
     </div>` : ''}
+    ${u ? personalCard() : ''}
     <div class="card" id="profile-preferences">
       <div class="section-h">Preferences</div>
       <div class="setting-rows">
@@ -32710,6 +32868,7 @@ function wireProfileView() {
   wireThisApp().catch(() => {});
   wirePhoneApp().catch(() => {});
   void hydrateProfilePlans();
+  wirePersonalCard();
   void hydrateAppGrants();
   void hydrateChatLinks();
   hydrateProfileGithub();

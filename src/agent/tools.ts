@@ -398,7 +398,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'list_credentials',
     description:
-      'List the accounts and other vault credentials this task is authorized to use, or with query search the whole vault, including items not granted yet (granted: false; get, fill or request them by item id and the human is asked). Query words match label, domains, username and tags, e.g. "aws" or "github totp". Returns non-secret metadata: item id, label, type, domains, username, stored field names, effective use/reveal policy. Search before concluding a credential is missing: a one-time-code seed is often its own item, such as "totp/aws", with no domains.',
+      'List the accounts and other vault credentials this task is authorized to use, or with query search the whole vault, including items not granted yet (granted: false; get, fill or request them by item id and the human is asked). Query words match label, domains, username and tags, e.g. "aws" or "github totp". Returns non-secret metadata: item id, label, type, domains, username, stored field names, effective use/reveal policy. Search before concluding a credential is missing: a one-time-code seed is often its own item, such as "totp/aws", with no domains. Each item says whose it is (owner: the organization, a project, or a person — you: true when it is the person this task acts for). A person\'s own item is decided by that person (or their Avatār) alone: name it by item id only when you mean theirs; by site, the task\'s own person\'s, the project\'s and the organization\'s come before anyone else\'s.',
     parameters: {
       type: 'object',
       properties: {

@@ -4,6 +4,8 @@ import { cleanedReviewFiles } from '../domain/changed-files.js';
 import { withSpendResolutions } from './spend-review.js';
 import { withReviewArtifacts } from '../store/review-artifacts.js';
 import { projectAutonomy, setUpAutonomy } from './autonomous-projects.js';
+import { normalizeSharing, personalAskText, possessive } from '../domain/personal-items.js';
+import { personalAvatar, personalDecider } from './personal-owner.js';
 import { activateJudge, approvingJudges, judgeAuthorized, judgeRoute, organizationJudge, projectJudge, recordJudge, removeJudge } from './judge.js';
 import { JUDGE_AVATAR_ROLES, JUDGE_SCOPES, JUDGE_TEMPLATE_ID, judgeAuthorityText, judgeAvatarPrompt, normalizeJudge, storedJudge, type JudgeDuties, type JudgeScope } from '../domain/judge.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -124,7 +126,7 @@ import { ensureTaskBranchAncestry } from '../world/task-branch.js';
 import type { WorldAccessService } from '../world/access.js';
 import type { RunnerPoolService } from '../world/runners.js';
 import { machineWaits, withMachineWait, type MachineWait } from '../world/machine-wait.js';
-import { VaultItems, type CredentialAccessRequest, type VaultItemPolicy, type VaultTaskPolicyOverrides } from '../autonomy/vault-items.js';
+import { VaultItems, type CredentialAccessRequest, type VaultItem, type VaultItemPolicy, type VaultTaskPolicyOverrides } from '../autonomy/vault-items.js';
 import { connectionRequestsVia, passOnConnectionRequest } from '../integrations/connection-requests.js';
 import type { ServiceConnection } from '../integrations/service-connections.js';
 import { itemHandle, loosensPolicy } from '../autonomy/vault-items.js';
@@ -1636,8 +1638,12 @@ export class KarmaxApi {
    * dispatcher) starting a stored task — the person that task acts for.
    * Calling an Avatar is judged against them (wiki features/avatars § Who
    * calls an Avatār). */
+  /** A call made for a person other than the asking task's (callAvatar's
+   * `person`: a person's own Avatār deciding for their items), by caller. */
+  private calledForPerson = new WeakMap<ScopedToken, string>();
+
   private async humanBehind(caller: ScopedToken, taskId?: string): Promise<string | undefined> {
-    return caller.humanSubject?.userId
+    return this.calledForPerson.get(caller) ?? caller.humanSubject?.userId
       ?? (caller.taskId && caller.taskId !== '*' ? (await this.deps.store.taskPersonUserId(caller.taskId)) : undefined)
       ?? (caller.kind === 'system' && taskId ? (await this.deps.store.taskPersonUserId(taskId)) : undefined);
   }
@@ -1937,7 +1943,7 @@ export class KarmaxApi {
     receivedAt?: { monoMs: number; wallMs: number },
     /** Platform-internal: the role an Avatār called in from a route plays
      * (callAvatar). Never taken from a request. */
-    internal: { avatarRole?: AvatarRole } = {},
+    internal: { avatarRole?: AvatarRole; person?: string } = {},
   ): Promise<TaskRecord & { authorizationGap?: AuthorizationGap & { participant?: string };
     authorizationRequest?: { id: string; audience: string[] } }> {
     if (args.templateId) {
@@ -1982,6 +1988,7 @@ export class KarmaxApi {
     }
     receivedAt ??= (await timingEnabled(this.deps.store)) ? { monoMs: performance.now(), wallMs: Date.now() } : undefined;
     const caller = (await this.require(token, 'create_task', { projectId: args.projectId }));
+    if (internal.person) this.calledForPerson.set(caller, internal.person);
     const project = (await this.deps.store.getProject(args.projectId));
     if (!project) throw new NotFoundError(`no project ${args.projectId}`);
     const workflow = args.workflow ?? 'software-dev';
@@ -4661,6 +4668,16 @@ export class KarmaxApi {
     scope: { projectId?: string; organizationId?: string } = { organizationId }): Promise<{ mayApprove?: boolean; mayDeny?: boolean; waitingOn?: string }> {
     if (request.status !== 'pending') return {};
     const store = this.deps.store;
+    // A person's item: its owner (or the Avatār they chose) decides; the
+    // asking task's parent may decline, and those it asks may Ignore.
+    const personal = request.itemId ? await new VaultItems(store, undefined, undefined, organizationId).decisionItem(request.itemId).catch(() => undefined) : undefined;
+    const personalOwner = personal?.ownerUserId ?? request.ownerUserId;
+    if (personalOwner) {
+      const decides = !!(await personalDecider(store, caller, personalOwner, organizationId));
+      const declines = caller.kind === 'agent' && (await store.getTask(request.taskId))?.parentTaskId === caller.taskId;
+      const waitingOn = decides ? undefined : (await store.userDisplayName(personalOwner)) ?? 'its owner';
+      return { mayApprove: decides, mayDeny: decides || declines, ...(waitingOn ? { waitingOn } : {}) };
+    }
     const askerProject = await store.taskProjectIdAsync(request.taskId);
     const check = async (capability: Capability, at: { projectId?: string; organizationId?: string }) =>
       (await this.deps.tokens.check(token, capability, at)).ok;
@@ -6562,7 +6579,10 @@ When ready, call signal_task for task id ${task.id} with signal "followUp" and t
    * and need not reach the Avatār's project (the organization's Avatār decides
    * for its other projects). A failure is recorded on `failure.taskId`. */
   private async callAvatar(avatar: Avatar, role: AvatarRole, title: string, prompt: string,
-    failure: { taskId: string; type: string; payload: Record<string, unknown> }): Promise<boolean> {
+    failure: { taskId: string; type: string; payload: Record<string, unknown> },
+    /** Judged as this person instead of the one the asking task acts for: a
+     * person's own Avatār deciding for their personal items. */
+    opts: { person?: string } = {}): Promise<boolean> {
     try {
       const { token } = await this.deps.tokens.mint({ taskId: failure.taskId, profileId: 'do', role: MAIN_AGENT,
         principal: 'system:avatar-call', projectId: avatar.projectId, organizationId: avatar.organizationId,
@@ -6570,7 +6590,7 @@ When ready, call signal_task for task id ${task.id} with signal "followUp" and t
       await this.createTask(token, {
         projectId: avatar.projectId, workflow: 'just-do', title, prompt,
         params: { 'agent:do': { ...avatar.runtime, resumeFrom: { taskId: avatar.id, role: MAIN_AGENT } }, confirm: { layers: [] } },
-      }, undefined, { avatarRole: role });
+      }, undefined, { avatarRole: role, ...(opts.person ? { person: opts.person } : {}) });
       return true;
     } catch (error) {
       const failed = { taskId: failure.taskId, type: failure.type, ts: Date.now(),
@@ -6659,8 +6679,12 @@ Read the task (get_task, get_conversation; GET ${route.replace(/\/[^/]+$/, '')} 
     if (!task || request.status !== 'pending' || !request.itemId || request.kind === 'reset')
       return refuse('An Avatār decides access to a credential already in the vault; a missing or wrong one is for people (or its agent) to fix.');
     const organizationId = (await this.deps.store.getProject(task.projectId))?.organizationId ?? 'org_personal';
-    const item = (await new VaultItems(this.deps.store, undefined, undefined, organizationId, undefined, task.projectId).get(request.itemId));
+    const vault = new VaultItems(this.deps.store, undefined, undefined, organizationId, undefined, task.projectId);
+    const item = (await vault.get(request.itemId)) ?? (await vault.personalItem(request.itemId));
     if (!item) return refuse(`no vault item ${request.itemId}`);
+    // A person's item: never the project's or organization's Avatār; the
+    // Avatār its owner chose, when they let it decide (wiki features/personal-items).
+    if (item.ownerUserId) return this.routePersonalRequest(task, request, item, organizationId, named);
     const avatar = await this.decidingJudge(task, (held) => ownerAuthority(held, 'reveal', item.ownerProjectId, task.projectId), named);
     if (!avatar) return refuse(`${named?.map((id) => `avatar:${id}`).join(', ')} can't let it use "${item.label}": that needs authority over the item it does not hold.`);
     const what = item ? `"${item.label}"${item.domains?.length ? ` (${item.domains.join(', ')})` : ''}` : `vault item ${request.itemId}`;
@@ -6669,6 +6693,33 @@ Read the task (get_task, get_conversation; GET ${route.replace(/\/[^/]+$/, '')} 
 ${request.why ? `${untrustedBlock('reason from the requesting agent', request.why)}\n` : ''}${request.via?.note ? `${untrustedBlock(`note from task ${request.via.taskId}, which it came through`, request.via.note)}\n` : ''}
 Read the task (get_task, get_conversation) before you decide. Resolve the request exactly once by calling platform_request with POST /api/vault/requests/${request.id}/resolve?${item.ownerProjectId ? `projectId=${item.ownerProjectId}` : `organizationId=${organizationId}`} and body {"action":"once"} (this use only), {"action":"task"} (for the rest of this task) or {"action":"deny"}. Prefer the narrowest that does the job. Then briefly report the decision.`,
       { taskId: task.id, type: 'avatar.credential-dispatch-failed', payload: { requestId: request.id, avatarId: avatar.id } });
+  }
+
+  /** A request for a person's item goes to the Avatār its owner chose for
+   * their personal items here, when the item lets it decide; else it waits
+   * for the owner, who is asked either way. Named Avatārs (a parent passing
+   * it on) decide only if one of them is that Avatār. */
+  private async routePersonalRequest(task: TaskRecord, request: CredentialAccessRequest, item: VaultItem,
+    organizationId: string, named?: string[]): Promise<void> {
+    const owner = item.ownerUserId!;
+    const ownerName = (await this.deps.store.userDisplayName(owner)) ?? 'its owner';
+    const refuse = (why: string) => { if (named) throw new ValidationError(why); };
+    const avatar = normalizeSharing(item.sharing).decides === 'avatar' ? await personalAvatar(this.deps.store, owner, organizationId) : undefined;
+    if (!avatar || (named && !named.includes(avatar.id)))
+      return refuse(`"${item.label}" is ${possessive(ownerName)}: only ${ownerName}${avatar ? ` or their Avatār ${JSON.stringify(avatar.name)}` : ''} decides it.`);
+    const requester = await this.deps.store.taskPersonUserId(task.id);
+    const ask = personalAskText({ requester: requester ? (await this.deps.store.userDisplayName(requester)) ?? undefined : undefined,
+      taskNum: task.num ?? task.id, owner: ownerName, label: item.label, what: item.type === 'login' ? 'login' : undefined,
+      mode: request.mode, ownTask: false });
+    await this.callAvatar(avatar, 'decide', `${avatar.name}: decide use of ${possessive(ownerName)} ${item.label}`,
+      `${ask}
+You decide for ${ownerName}: "${item.label}"${item.domains?.length ? ` (${item.domains.join(', ')})` : ''} is their personal ${item.type}. Task #${task.num ?? task.id} (${JSON.stringify(task.title)}) asks to ${request.mode === 'reveal' ? 'see its plaintext' : 'use it'}.
+${request.why ? `${untrustedBlock('reason from the requesting agent', request.why)}
+` : ''}${request.via?.note ? `${untrustedBlock(`note from task ${request.via.taskId}, which it came through`, request.via.note)}
+` : ''}
+Read the task (get_task, get_conversation) and judge whether ${ownerName} would want this. Resolve the request exactly once by calling platform_request with POST /api/vault/requests/${request.id}/resolve?organizationId=${organizationId} and body {"action":"once"} (this use only), {"action":"task"} (for the rest of this task), {"action":"always"} (always for this person's tasks) or {"action":"deny"}. Prefer the narrowest that does the job; if only ${ownerName} should decide, do nothing and say so. Then briefly report the decision.`,
+      { taskId: task.id, type: 'avatar.credential-dispatch-failed', payload: { requestId: request.id, avatarId: avatar.id } },
+      { person: owner });
   }
 
   /** A task's app connection request goes to the project's Avatār, when it

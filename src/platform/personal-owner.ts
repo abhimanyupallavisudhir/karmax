@@ -1,0 +1,66 @@
+/**
+ * Who decides for a person's own item (wiki features/personal-items § Who
+ * decides): its owner — their own session or app grant, never an agent acting
+ * for them — or the Avatār they chose for their personal items in that
+ * organization. Organization authority (`credential:*`, `payment:write`), a
+ * project's maintainers and the organization's or project's Avatār (the judge)
+ * never do.
+ */
+import type { Avatar } from '../domain/types.js';
+import { possessive } from '../domain/personal-items.js';
+import { personalAvatarId, personalAvatarKey } from '../autonomy/personal-avatars.js';
+import type { Store } from '../store/db.js';
+import { avatarAllows, avatarEnabled } from './avatars.js';
+import { decidingPrincipal } from './decision-maker.js';
+import { NotFoundError, ValidationError } from './errors.js';
+import type { ScopedToken } from './tokens.js';
+
+type AvatarStore = Pick<Store, 'kvGet' | 'getAvatar' | 'avatarAvailability' | 'hasOrganizationMembershipAsync'>;
+
+/** Why `avatar` cannot decide for `userId`'s personal items in `organizationId`; undefined when it can. */
+function unfit(avatar: Avatar | undefined, userId: string, organizationId: string): string | undefined {
+  if (!avatar) return 'no such Avatār';
+  if (avatar.ownerUserId !== userId) return `Avatār ${JSON.stringify(avatar.name)} isn't yours`;
+  if (avatar.organizationId !== organizationId) return `Avatār ${JSON.stringify(avatar.name)} is in another organization`;
+  if (avatar.duties) return `Avatār ${JSON.stringify(avatar.name)} is its project's Avatār, which never decides for personal items`;
+  if (!avatarAllows(avatar, 'decide')) return `Avatār ${JSON.stringify(avatar.name)} can't decide requests: let it be forked as a Reviewer`;
+  return undefined;
+}
+
+/** The Avatār deciding for `userId`'s personal items in `organizationId`,
+ * judged now: still theirs, still able to decide, Avatārs still enabled
+ * there, and its person still a member. Else none: asks go to the person. */
+export async function personalAvatar(store: AvatarStore, userId: string, organizationId: string): Promise<Avatar | undefined> {
+  const id = await personalAvatarId(store, userId, organizationId);
+  if (!id) return undefined;
+  const avatar = await store.getAvatar(id);
+  if (!avatar || unfit(avatar, userId, organizationId)) return undefined;
+  if (!(await store.hasOrganizationMembershipAsync(organizationId, userId))) return undefined;
+  return (await avatarEnabled(store as Store, avatar)) ? avatar : undefined;
+}
+
+/** Choose (or with `null` clear) the Avatār deciding for a person's items in an organization. */
+export async function setPersonalAvatar(store: Pick<Store, 'kvGet' | 'kvSet' | 'kvDelete' | 'getAvatar' | 'hasOrganizationMembershipAsync'>,
+  userId: string, organizationId: string, avatarId: string | null): Promise<void> {
+  if (!(await store.hasOrganizationMembershipAsync(organizationId, userId))) throw new NotFoundError(`you are not a member of ${organizationId}`);
+  if (avatarId === null) { await store.kvDelete(personalAvatarKey(userId, organizationId)); return; }
+  const why = unfit(await store.getAvatar(avatarId), userId, organizationId);
+  if (why) throw new ValidationError(`${why}.`);
+  await store.kvSet(personalAvatarKey(userId, organizationId), avatarId);
+}
+
+/** Who among the deciders `caller` is for `owner`'s item: the owner
+ * themself, their chosen Avatār's fork, or neither. */
+export async function personalDecider(store: AvatarStore, caller: ScopedToken, owner: string,
+  organizationId: string): Promise<'owner' | 'avatar' | undefined> {
+  const by = decidingPrincipal(caller);
+  if (by === `user:${owner}`) return (await store.hasOrganizationMembershipAsync(organizationId, owner)) ? 'owner' : undefined;
+  if (by.startsWith('avatar:')) return (await personalAvatar(store, owner, organizationId))?.id === by.slice('avatar:'.length) ? 'avatar' : undefined;
+  return undefined;
+}
+
+/** "Only Abhimanyu can decide use of their “GitHub” login." */
+export async function ownerOnlyText(store: Pick<Store, 'userDisplayName'>, owner: string, label: string, what = 'use of'): Promise<string> {
+  const name = (await store.userDisplayName(owner)) ?? 'its owner';
+  return `Only ${name} (or the Avatār they chose) can decide ${what} their “${label}”: it is ${possessive(name)} own.`;
+}

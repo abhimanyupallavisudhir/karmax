@@ -9,6 +9,7 @@ import { Workspace } from './workspace.js';
 import { login, logout, logoutEverywhere, token, whoami } from './commands/auth.js';
 import { clone, diff, pull, push, status } from './commands/sync.js';
 import { env, run, secrets, setup } from './commands/env.js';
+import { personal, PERSONAL_HELP } from './commands/personal.js';
 import { attach, bookmark, fork, openUrl, projects, projectUrl, resolveTask, resume, task, taskUrl, todo } from './commands/tasks.js';
 import { importProject } from './commands/import.js';
 import { add, untrack } from './commands/track.js';
@@ -83,6 +84,7 @@ Account
   login [--url <server>] | logout | whoami
   logout --everywhere [--yes]            End every session and sign-in of yours, and stop the tasks acting for you
   token create|list|revoke               Tokens for CI and scripts (--level, --project, --expires <days>)
+${PERSONAL_HELP.trimEnd()}
   api <METHOD> <path> [-d <json>|@file]  Any API call (--list prints the catalog)
   git-credential                         Git credential helper (organizations that allow it)
 
@@ -102,6 +104,8 @@ const OPTIONS = {
   cwd: { type: 'string' }, 'git-via-tavya': { type: 'boolean' }, secret: { type: 'string', multiple: true },
   skip: { type: 'string', multiple: true }, github: { type: 'string' }, 'dry-run': { type: 'boolean' }, repository: { type: 'string' },
   key: { type: 'string' }, subject: { type: 'string' }, template: { type: 'string' }, everywhere: { type: 'boolean' }, you: { type: 'boolean' }, at: { type: 'string' }, body: { type: 'string' }, 'body-file': { type: 'string' }, title: { type: 'string' },
+  type: { type: 'string' }, site: { type: 'string', multiple: true }, user: { type: 'string' }, private: { type: 'boolean' },
+  visible: { type: 'string' }, own: { type: 'string' }, decides: { type: 'string' }, unshare: { type: 'string' },
   computer: { type: 'string' }, cpu: { type: 'string' }, memory: { type: 'string' }, disk: { type: 'string' }, region: { type: 'string' }, network: { type: 'string' }, 'max-price': { type: 'string' },
 } as const;
 
@@ -149,6 +153,7 @@ async function dispatch(command: string, args: string[], flags: Record<string, a
       return 0;
     case 'whoami': await whoami(await api(), out); return 0;
     case 'token': case 'tokens': await token(await api(), args, out, flags); return 0;
+    case 'personal': case 'mine': await personal(await api(), args, out, flags); return 0;
     case 'clone':
       if (!args[0]) throw new CliError('usage: tavya clone <organization>/<project>[#<task>] [directory]', EXIT.usage);
       await clone(await api(), args[0], args[1], out, { resources: flags.resources !== false, secrets: flags.secrets !== false,

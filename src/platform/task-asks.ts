@@ -8,6 +8,7 @@ import { taskRepositoryAccessRequests, type RepositoryAccessRequest } from '../i
 import type { RequestRecord } from '../domain/task-asks.js';
 import type { RequestKind } from '../domain/decision-kinds.js';
 import { ELICITATION_PREFIX, type McpElicitation } from './mcp-elicitations.js';
+import { personalAskText } from '../domain/personal-items.js';
 
 /** A task's spend request as the to-do list reads it (Store.taskSpendRequests). */
 export interface SpendRequestRow { id: string; amount: number; currency: string; merchant?: string; why?: string;
@@ -54,9 +55,14 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
       state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
       ...decided(request.resolution), createdAt: request.createdAt }, { kind: 'permission', request });
   }
-  for (const request of await read(() => new VaultItems(store, undefined, undefined, organizationId).requests({ taskId }))) {
+  const vault = new VaultItems(store, undefined, undefined, organizationId);
+  for (const request of await read(() => vault.requests({ taskId }))) {
     const what = request.name || request.domain || request.itemId || 'a vault item';
-    await push({ kind: 'credential', id: request.id, title: `${request.mode === 'reveal' ? 'Reveal' : 'Use'} ${what}`,
+    // A person's item says whose it is: "Let Jane's task #42 use Abhimanyu's GitHub login?"
+    const personal = request.ownerUserId && request.itemId ? await vault.decisionItem(request.itemId).catch(() => undefined) : undefined;
+    const title = personal?.ownerUserId ? await personalRequestTitle(store, taskId, request.mode, personal.ownerUserId, personal.label, personal.type)
+      : `${request.mode === 'reveal' ? 'Reveal' : 'Use'} ${what}`;
+    await push({ kind: 'credential', id: request.id, title,
       ...(request.why ? { why: request.why } : {}),
       state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : 'done',
       ...decided(request.resolution), createdAt: Number((request as { createdAt?: number }).createdAt ?? 0) }, { kind: 'credential', request });
@@ -141,4 +147,13 @@ function money(amount: number, currency: string): string {
 function capabilityWords(capabilities: readonly string[]): string {
   const shown = capabilities.slice(0, 2).join(', ');
   return capabilities.length > 2 ? `${shown} and ${capabilities.length - 2} more` : shown || 'a permission';
+}
+
+/** "Let Jane's task #42 use Abhimanyu's GitHub login?" (wiki features/personal-items). */
+export async function personalRequestTitle(store: Pick<Store, 'taskPersonUserId' | 'userDisplayName' | 'getTask'>, taskId: string,
+  mode: 'use' | 'reveal', owner: string, label: string, type?: string): Promise<string> {
+  const person = await store.taskPersonUserId(taskId);
+  const task = await store.getTask(taskId);
+  return personalAskText({ requester: person ? (await store.userDisplayName(person)) ?? undefined : undefined, taskNum: task?.num ?? undefined,
+    owner: (await store.userDisplayName(owner)) ?? 'a member', label, what: type === 'login' ? 'login' : undefined, mode, ownTask: person === owner });
 }
