@@ -32050,7 +32050,9 @@ const APP_REDIRECT_URI = 'io.tavya.app://signed-in';
 const DESKTOP_CLIENT_ID = 'tavya-desktop';
 const DESKTOP_REDIRECT_URI = 'http://127.0.0.1/signed-in';
 // The apps' clients, as the consent page and Apps and tokens name them.
-const APP_CLIENTS = { [APP_CLIENT_ID]: { label: 'Phone', where: 'on your phone' }, [DESKTOP_CLIENT_ID]: { label: 'Desktop', where: 'on your computer' } };
+const APP_CLIENTS = { [APP_CLIENT_ID]: { label: 'Phone', where: 'on your phone' }, [DESKTOP_CLIENT_ID]: { label: 'Desktop', where: 'on your computer' },
+  // The browser extension (wiki features/browser-extension): agents in this browser, on the sites you allow.
+  'tavya-browser': { label: 'Browser', where: 'in this browser', who: 'Agents work here only on sites you allow' } };
 function renderAppSignIn(error = '') {
   document.body.classList.remove('landing-active');
   document.title = `Sign in · ${siteName()}`;
@@ -37931,7 +37933,7 @@ async function renderOAuthConsent() {
   const app = APP_CLIENTS[client.id];
   const phone = !!app;
   grantFrame(`<h1 class="grant-title">${phone ? `${siteNameMarkup()} ${app.where}` : esc(client.name || 'An app')}</h1>
-    <p class="grant-who">${grantClientChip(client)} <span class="task-sub" title="${esc(`Returns to ${request.redirectHost || ''}`)}">${phone ? 'Sign the app in as you' : `will act as you${client.kind === 'metadata' ? '' : ` · ${esc(request.redirectHost || '')}`}`}</span></p>
+    <p class="grant-who">${grantClientChip(client)} <span class="task-sub" title="${esc(`Returns to ${request.redirectHost || ''}`)}">${phone ? app.who || 'Sign the app in as you' : `will act as you${client.kind === 'metadata' ? '' : ` · ${esc(request.redirectHost || '')}`}`}</span></p>
     <div id="consent-limit">${phone ? '' : grantLimitMarkup(request.levels || [], projects, request.requested || {})}</div>
     <div class="grant-actions"><button class="btn primary" id="consent-allow">Allow</button><button class="btn" id="consent-deny">Deny</button></div>
     <p class="grant-msg" id="grant-msg" role="alert"></p>`);
@@ -38018,7 +38020,7 @@ async function hydrateAppGrants() {
   const levels = result.levels || [];
   const day = (epoch) => new Date(epoch).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
   box.innerHTML = result.grants.length ? result.grants.map((grant) => `<div class="member-row app-grant-row" data-grant="${esc(grant.id)}">
-      <div><b>${esc(grant.name)}</b> <span class="chip">${(grant.kind === 'app' && APP_CLIENTS[grant.clientId]?.label) || GRANT_KIND_LABEL[grant.kind] || esc(grant.kind)}</span>${grant.current ? ' <span class="chip active">This one</span>' : ''}
+      <div><b>${esc(grant.name)}</b> <span class="chip">${((grant.kind === 'app' || grant.kind === 'browser') && APP_CLIENTS[grant.clientId]?.label) || GRANT_KIND_LABEL[grant.kind] || esc(grant.kind)}</span>${grant.current ? ' <span class="chip active">This one</span>' : ''}
         <p class="task-sub">${esc(grantLimitSummary(levels, projects, grant.ceiling || {}))}${grant.limitedByCreator ? ` ${policyTip('Created by an agent: also limited to what that agent could do.')}` : ''}
           · ${grant.lastUsedAt ? `used ${esc(fmtAgo(grant.lastUsedAt))}` : 'never used'}
           · <span title="${esc(`Created ${new Date(grant.createdAt).toLocaleString()}`)}">${grant.kind === 'token' ? 'expires' : 'expires if unused by'} ${esc(day(grant.expiresAt))}</span></p></div>

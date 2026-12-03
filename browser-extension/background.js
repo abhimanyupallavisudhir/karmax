@@ -1,0 +1,650 @@
+// tavya in your browser (wiki features/browser-extension): the extension's
+// service worker. It keeps one outbound WebSocket to tavya (nothing listens on
+// this computer), runs agents' commands in tabs it opened for them — each task
+// in a tab group of its own, in an agents' window — and refuses anything
+// outside them: other tabs, sites the person has not allowed, and actions that
+// ask the person first until tavya says they agreed.
+import { siteAccess, siteRule, hostOf } from './lib/policy.js';
+import { classifyAction, CONSEQUENCES } from './lib/classify.js';
+import * as cdp from './driver.js';
+
+const DEFAULT_SERVER = 'https://tavya.io';
+const CLIENT_ID = 'tavya-browser';
+const PROTOCOL = 'tavya-browser.v1';
+const GROUP_COLOR = 'yellow';
+const IDLE_DETACH_MS = 120_000;
+const LOG_KEPT = 300;
+const UPLOAD_MAX_BYTES = 10 * 1024 * 1024;
+const VERSION = chrome.runtime.getManifest().version;
+
+let sitesList;
+const sensitiveSites = () => sitesList ??= fetch(chrome.runtime.getURL('lib/sites.json')).then((r) => r.json());
+
+// ── stored state ──────────────────────────────────────────────────────────
+const local = (keys) => chrome.storage.local.get(keys);
+const setLocal = (values) => chrome.storage.local.set(values);
+/** Which tabs are whose: {tabs: {<tabId>: {taskId, pageId}}, tasks: {<taskId>: {num, title, groupId, next, selected, lastAt}}, windowId}. */
+async function agents() {
+  const { agents: value } = await chrome.storage.session.get('agents');
+  return value ?? { tabs: {}, tasks: {}, windowId: undefined };
+}
+let agentsWrite = Promise.resolve();
+/** Change the map one writer at a time. */
+function changeAgents(change) {
+  const next = agentsWrite.then(async () => { const value = await agents(); const result = await change(value); await chrome.storage.session.set({ agents: value }); return result; });
+  agentsWrite = next.catch(() => {});
+  return next;
+}
+
+async function deviceId() {
+  let { deviceId: id } = await local('deviceId');
+  if (!id) { id = crypto.randomUUID(); await setLocal({ deviceId: id }); }
+  return id;
+}
+
+function browserName() {
+  const brands = navigator.userAgentData?.brands?.map((b) => b.brand) ?? [];
+  const brand = brands.find((b) => /Edge|Opera|Brave|Vivaldi/.test(b)) ?? brands.find((b) => /Chrome|Chromium/.test(b)) ?? 'Chromium';
+  const platform = navigator.userAgentData?.platform || '';
+  return `${brand.replace('Microsoft ', '').replace('Google ', '')}${platform ? ` on ${platform}` : ''}`;
+}
+
+// ── the log: which task did what where (no page contents) ────────────────
+async function record(entry) {
+  const { log = [] } = await local('log');
+  log.unshift({ ts: Date.now(), ...entry });
+  await setLocal({ log: log.slice(0, LOG_KEPT) });
+}
+
+// ── sign-in (OAuth with PKCE through the browser's own sign-in window) ─────
+const b64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const random = (n) => b64url(crypto.getRandomValues(new Uint8Array(n)));
+
+async function signIn(server) {
+  server = (server || DEFAULT_SERVER).replace(/\/+$/, '');
+  if (!/^https:\/\/|^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(server)) throw new Error('Use an https address');
+  const redirect = chrome.identity.getRedirectURL('signed-in');
+  const verifier = random(48);
+  const challenge = b64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+  const state = random(16);
+  const url = `${server}/oauth/authorize?${new URLSearchParams({ client_id: CLIENT_ID, redirect_uri: redirect, response_type: 'code',
+    code_challenge: challenge, code_challenge_method: 'S256', state })}`;
+  const back = new URL(await chrome.identity.launchWebAuthFlow({ url, interactive: true }));
+  if (back.searchParams.get('state') !== state) throw new Error('Sign-in was interrupted; try again');
+  if (back.searchParams.get('error')) throw new Error(back.searchParams.get('error') === 'access_denied' ? 'Sign-in was denied' : back.searchParams.get('error'));
+  const tokens = await tokenRequest(server, { grant_type: 'authorization_code', code: back.searchParams.get('code') ?? '', redirect_uri: redirect, code_verifier: verifier });
+  await setLocal({ server, auth: tokens, stopped: false });
+  connect(true);
+}
+
+async function tokenRequest(server, params) {
+  const response = await fetch(`${server}/oauth/token`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ client_id: CLIENT_ID, ...params }) });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw Object.assign(new Error(body.error_description || body.error || `HTTP ${response.status}`), { code: body.error });
+  return { access: body.access_token, refresh: body.refresh_token, expiresAt: Date.now() + (body.expires_in ?? 3600) * 1000 - 60_000 };
+}
+
+let refreshing;
+/** A live access token, refreshed one at a time (a refresh token is single-use). */
+async function accessToken() {
+  const { auth, server } = await local(['auth', 'server']);
+  if (!auth?.refresh) return undefined;
+  if (auth.access && auth.expiresAt > Date.now()) return auth.access;
+  refreshing ??= tokenRequest(server, { grant_type: 'refresh_token', refresh_token: auth.refresh })
+    .then(async (tokens) => { await setLocal({ auth: { ...auth, ...tokens } }); return tokens.access; })
+    .catch(async (error) => { if (error.code === 'invalid_grant') await signedOut(); throw error; })
+    .finally(() => { refreshing = undefined; });
+  return refreshing;
+}
+
+async function signedOut() {
+  await setLocal({ auth: undefined, user: undefined });
+  try { socket?.close(); } catch {}
+  await releaseAll('signed out');
+  await badge();
+}
+
+async function signOut() {
+  const { auth, server } = await local(['auth', 'server']);
+  if (auth?.refresh) await fetch(`${server}/oauth/revoke`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ token: auth.refresh, client_id: CLIENT_ID }) }).catch(() => {});
+  await signedOut();
+}
+
+// ── the connection to tavya ───────────────────────────────────────────────
+let socket, connecting, retryMs = 1000, retryTimer;
+async function connect(now = false) {
+  if (connecting || (socket && socket.readyState <= 1)) return;
+  connecting = true;
+  try {
+    const { server } = await local('server');
+    const token = await accessToken().catch(() => undefined);
+    if (!token || !server) return;
+    const url = `${server.replace(/^http/, 'ws')}/ws/browser`;
+    const ws = new WebSocket(url, [PROTOCOL, token]);
+    socket = ws;
+    ws.onopen = async () => {
+      retryMs = 1000;
+      const { stopped = false } = await local('stopped');
+      const map = await agents();
+      ws.send(JSON.stringify({ type: 'hello', device: { id: await deviceId(), browser: browserName(), version: VERSION }, stopped,
+        pages: Object.values(map.tabs).map(({ taskId, pageId }) => ({ taskId, pageId })) }));
+    };
+    ws.onmessage = (event) => { void onMessage(ws, event.data); };
+    ws.onclose = () => {
+      if (socket === ws) socket = undefined;
+      void badge();
+      clearTimeout(retryTimer);
+      retryTimer = setTimeout(() => connect(), retryMs);
+      retryMs = Math.min(retryMs * 2, 60_000);
+    };
+  } finally { connecting = false; if (now) void badge(); }
+}
+
+const reply = (ws, message) => { if (ws.readyState === 1) ws.send(JSON.stringify(message)); };
+
+async function onMessage(ws, data) {
+  let message;
+  try { message = JSON.parse(data); } catch { return; }
+  if (message.type === 'ping') return reply(ws, { type: 'pong' });
+  if (message.type === 'welcome' || message.type === 'policy') {
+    await setLocal({ user: message.user ?? (await local('user')).user, policy: message.policy, consoleHosts: message.consoleHosts ?? [] });
+    if (message.policy?.stopped && !(await local('stopped')).stopped) await stopAll('stopped from tavya', false);
+    if (message.policy && !message.policy.stopped && (await local('stopped')).stopped) await setLocal({ stopped: false });
+    return badge();
+  }
+  if (message.type === 'command') {
+    const started = Date.now();
+    try {
+      const data = await run(message);
+      reply(ws, { type: 'result', id: message.id, ok: true, data });
+    } catch (error) {
+      reply(ws, { type: 'result', id: message.id, ok: false, error: String(error?.message ?? error), ...(error?.extra ?? {}) });
+    } finally {
+      if (Date.now() - started > 0) void badge();
+    }
+  }
+}
+
+// ── policy ────────────────────────────────────────────────────────────────
+async function access(url) {
+  const { policy, consoleHosts = [], server } = await local(['policy', 'consoleHosts', 'server']);
+  const hosts = [...consoleHosts, ...(server ? [new URL(server).port ? `${hostOf(server)}:${new URL(server).port}` : hostOf(server)] : [])];
+  return siteAccess(await sensitiveSites(), policy, url, { consoleHosts: hosts });
+}
+
+const refuse = (message, extra = {}) => Object.assign(new Error(message), { extra });
+
+/** Refuse a page (or a navigation's target) agents may not use; name what the agent may do about it. */
+function refusal(verdict, url) {
+  if (verdict.access === 'ask') return refuse(`${verdict.site} isn't allowed yet.`, { code: 'needs_site', site: verdict.site, url });
+  return refuse(`${verdict.site || url} is blocked${verdict.why ? `: ${verdict.why}` : ''}.`, { code: 'blocked', site: verdict.site, category: verdict.category, url });
+}
+
+// ── tabs, groups and the agents' window ────────────────────────────────────
+async function agentWindow() {
+  const map = await agents();
+  if (map.windowId !== undefined) {
+    const existing = await chrome.windows.get(map.windowId).catch(() => undefined);
+    if (existing) return { windowId: existing.id };
+  }
+  const made = await chrome.windows.create({ focused: false, url: 'about:blank', width: 1280, height: 900 });
+  await changeAgents((value) => { value.windowId = made.id; });
+  return { windowId: made.id, firstTab: made.tabs?.[0]?.id };
+}
+
+async function groupTab(task, tabId, windowId) {
+  const title = `tavya #${task.num ?? '?'}`;
+  const map = await agents();
+  const known = map.tasks[task.id]?.groupId;
+  const group = known !== undefined ? await chrome.tabGroups.get(known).catch(() => undefined) : undefined;
+  const groupId = group ? await chrome.tabs.group({ groupId: group.id, tabIds: [tabId] })
+    : await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId } });
+  await chrome.tabGroups.update(groupId, { title, color: GROUP_COLOR, collapsed: false });
+  return groupId;
+}
+
+async function openPage(task) {
+  const { windowId, firstTab } = await agentWindow();
+  const tabId = firstTab ?? (await chrome.tabs.create({ windowId, url: 'about:blank', active: true })).id;
+  const groupId = await groupTab(task, tabId, windowId);
+  const pageId = await changeAgents((value) => {
+    const entry = value.tasks[task.id] ??= { num: task.num, title: task.title, next: 1 };
+    entry.groupId = groupId; entry.num = task.num; entry.title = task.title;
+    const id = entry.next++;
+    entry.selected = id;
+    value.tabs[tabId] = { taskId: task.id, pageId: id };
+    return id;
+  });
+  await cdp.attach(tabId);
+  return { tabId, pageId };
+}
+
+/** This task's page (its id, else the one it used last), checked to still be its own. */
+async function page(task, pageId) {
+  const map = await agents();
+  const wanted = pageId ?? map.tasks[task.id]?.selected;
+  const found = Object.entries(map.tabs).find(([, entry]) => entry.taskId === task.id && entry.pageId === Number(wanted));
+  if (!found) throw refuse(wanted === undefined ? 'This task has no page open in the browser: open one with new_page.' : `No page ${wanted} of this task (closed?). list_pages shows its pages.`, { code: 'no_page' });
+  const tabId = Number(found[0]);
+  const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+  if (!tab) { await forget(tabId); throw refuse(`Page ${wanted} was closed.`, { code: 'no_page' }); }
+  // A tab the person moved out of the task's group is theirs again.
+  if (tab.groupId !== map.tasks[task.id]?.groupId) { await release(tabId); throw refuse(`Page ${wanted} was taken out of the agent's tab group, so it is the person's again.`, { code: 'no_page' }); }
+  await changeAgents((value) => { if (value.tasks[task.id]) { value.tasks[task.id].selected = Number(wanted); value.tasks[task.id].lastAt = Date.now(); } });
+  const entry = await cdp.attach(tabId);
+  entry.lastAt = Date.now();
+  return { tabId, pageId: Number(wanted), tab };
+}
+
+async function forget(tabId) {
+  cdp.tabs.delete(tabId);
+  await changeAgents((value) => { delete value.tabs[tabId]; });
+  void badge();
+}
+/** Give a tab back: detach, forget. */
+async function release(tabId) { await cdp.detach(tabId); await forget(tabId); }
+
+async function releaseAll(reason) {
+  const map = await agents();
+  for (const id of Object.keys(map.tabs)) await cdp.detach(Number(id));
+  for (const task of Object.values(map.tasks)) if (task.groupId !== undefined)
+    await chrome.tabGroups.update(task.groupId, { title: `tavya #${task.num ?? '?'} · ${reason}` }).catch(() => {});
+}
+
+async function stopAll(reason, tell = true) {
+  await setLocal({ stopped: true });
+  await releaseAll('stopped');
+  await record({ action: 'stop', outcome: reason });
+  if (tell && socket?.readyState === 1) socket.send(JSON.stringify({ type: 'stop' }));
+  await badge();
+}
+
+async function resume() {
+  await setLocal({ stopped: false });
+  const map = await agents();
+  for (const task of Object.values(map.tasks)) if (task.groupId !== undefined)
+    await chrome.tabGroups.update(task.groupId, { title: `tavya #${task.num ?? '?'}` }).catch(() => {});
+  if (socket?.readyState === 1) socket.send(JSON.stringify({ type: 'resume' }));
+  await badge();
+}
+
+async function badge() {
+  const { auth, stopped } = await local(['auth', 'stopped']);
+  const map = await agents();
+  const count = Object.keys(map.tabs).length;
+  const online = socket?.readyState === 1;
+  let text = '', color = '#7A6A3A', title = 'tavya';
+  if (!auth?.refresh) title = 'tavya — signed out';
+  else if (stopped) { text = '■'; color = '#B3261E'; title = 'tavya — agents stopped'; }
+  else if (count) { text = String(count); color = '#B8860B'; title = `tavya — agents have ${count} tab${count === 1 ? '' : 's'}. Click to stop them.`; }
+  else if (!online) { text = '…'; title = 'tavya — connecting'; }
+  await chrome.action.setBadgeText({ text });
+  await chrome.action.setBadgeBackgroundColor({ color });
+  await chrome.action.setTitle({ title });
+}
+
+// ── commands ──────────────────────────────────────────────────────────────
+async function pageInfo(tabId, pageId) {
+  const { url, title } = await cdp.location(tabId);
+  return { page_id: pageId, url, title };
+}
+
+/** Refuse a page that is now on a site agents may not use. */
+async function checkPage(tabId) {
+  const { url } = await cdp.location(tabId);
+  const blocked = cdp.state(tabId).blocked;
+  const target = blocked?.url ?? url;
+  const verdict = await access(target);
+  if (verdict.access !== 'allowed') throw refusal(verdict, target);
+  return { url, site: verdict.site };
+}
+
+/** After an action: where the page went, and what tavya stopped on the way (a blocked navigation, a download). */
+async function outcome(tabId, pageId) {
+  await cdp.settle(tabId);
+  const entry = cdp.state(tabId);
+  const notes = entry.notes.splice(0);
+  if (entry.blocked) {
+    const { url } = entry.blocked;
+    entry.blocked = undefined;
+    const verdict = await access(url);
+    if (verdict.access !== 'allowed') throw Object.assign(refusal(verdict, url), { extra: { ...refusal(verdict, url).extra, notes } });
+  }
+  return { ...(await pageInfo(tabId, pageId)), ...(notes.length ? { notes } : {}) };
+}
+
+/** Is `verdict` (a consequential action) the one tavya says the person approved? */
+const approves = (approved, verdict, site) => approved && approved.kind === verdict.kind && approved.label === verdict.label && approved.site === site;
+
+function needsApproval(verdict, site, extra = {}) {
+  return refuse(`Asks the person first: this ${CONSEQUENCES[verdict.kind]} (${verdict.why}).`, { code: 'needs_approval', kind: verdict.kind, label: verdict.label, site, ...extra });
+}
+
+async function node(tabId, uid) {
+  const id = cdp.state(tabId).uids.get(String(uid ?? ''));
+  if (!id) throw refuse(`No element uid=${uid} in the last snapshot: take_snapshot again.`, { code: 'stale_uid' });
+  return id;
+}
+
+async function run({ name, args = {}, task, approved }) {
+  const { stopped } = await local('stopped');
+  if (stopped) throw refuse('The person stopped agents in this browser.', { code: 'stopped' });
+  if (!task?.id) throw refuse('No task', { code: 'bad_request' });
+  const logged = async (site, outcomeText = 'done', kind) => record({ taskId: task.id, num: task.num, site, action: name, ...(kind ? { kind } : {}), outcome: outcomeText });
+  try {
+    const result = await act(name, args, task, approved, logged);
+    return result;
+  } catch (error) {
+    const code = error?.extra?.code;
+    if (code === 'needs_approval' || code === 'needs_site' || code === 'blocked') await logged(error.extra.site ?? '', code === 'needs_approval' ? 'asked' : code === 'needs_site' ? 'asked for site' : 'refused', error.extra.kind);
+    throw error;
+  }
+}
+
+async function act(name, args, task, approved, logged) {
+  switch (name) {
+    case 'list_pages': {
+      const map = await agents();
+      const pages = [];
+      for (const [tabId, entry] of Object.entries(map.tabs)) {
+        if (entry.taskId !== task.id) continue;
+        const tab = await chrome.tabs.get(Number(tabId)).catch(() => undefined);
+        if (!tab) { await forget(Number(tabId)); continue; }
+        const info = await cdp.attach(Number(tabId)).then(() => pageInfo(Number(tabId), entry.pageId)).catch(() => ({ page_id: entry.pageId }));
+        pages.push({ ...info, selected: map.tasks[task.id]?.selected === entry.pageId });
+      }
+      return { pages };
+    }
+    case 'new_page': {
+      const url = String(args.url ?? 'about:blank');
+      const verdict = await access(url);
+      if (verdict.access !== 'allowed') throw refusal(verdict, url);
+      const { tabId, pageId } = await openPage(task);
+      if (url !== 'about:blank') {
+        cdp.state(tabId).loading = true;
+        await cdp.send(tabId, 'Page.navigate', { url });
+      }
+      const result = await outcome(tabId, pageId);
+      await logged(verdict.site);
+      return result;
+    }
+    case 'navigate_page': {
+      const { tabId, pageId } = await page(task, args.page_id);
+      const type = args.type ?? (args.url ? 'url' : 'reload');
+      let target;
+      if (type === 'url') target = String(args.url ?? '');
+      else if (type === 'back' || type === 'forward') {
+        const { history } = await cdp.location(tabId);
+        const entry = history.entries[history.currentIndex + (type === 'back' ? -1 : 1)];
+        if (!entry) throw refuse(`Nothing to go ${type} to.`, { code: 'bad_request' });
+        target = entry.url;
+        const verdict = await access(target);
+        if (verdict.access !== 'allowed') throw refusal(verdict, target);
+        cdp.state(tabId).loading = true;
+        await cdp.send(tabId, 'Page.navigateToHistoryEntry', { entryId: entry.id });
+        const result = await outcome(tabId, pageId);
+        await logged(verdict.site);
+        return result;
+      } else target = (await cdp.location(tabId)).url;
+      const verdict = await access(target);
+      if (verdict.access !== 'allowed') throw refusal(verdict, target);
+      cdp.state(tabId).loading = true;
+      if (type === 'reload') await cdp.send(tabId, 'Page.reload', {});
+      else await cdp.send(tabId, 'Page.navigate', { url: target });
+      const result = await outcome(tabId, pageId);
+      await logged(verdict.site);
+      return result;
+    }
+    case 'close_page': {
+      const { tabId, pageId } = await page(task, args.page_id);
+      await cdp.detach(tabId);
+      await chrome.tabs.remove(tabId).catch(() => {});
+      await forget(tabId);
+      await logged('');
+      return { closed: pageId };
+    }
+    case 'take_snapshot': {
+      const { tabId, pageId } = await page(task, args.page_id);
+      const { site } = await checkPage(tabId);
+      const text = await cdp.snapshot(tabId);
+      await logged(site);
+      return { ...(await pageInfo(tabId, pageId)), site, snapshot: text };
+    }
+    case 'click': {
+      const { tabId, pageId } = await page(task, args.page_id);
+      const { site } = await checkPage(tabId);
+      const target = await node(tabId, args.uid);
+      const described = await cdp.callOn(tabId, target, cdp.DESCRIBE);
+      const verdict = classifyAction('click', described, args.consequence);
+      if (verdict && verdict.kind === 'upload') throw refuse('That is a file input: use upload_file with this uid.', { code: 'bad_request' });
+      if (verdict && !approves(approved, verdict, site)) throw needsApproval(verdict, site);
+      await cdp.click(tabId, target, args.dbl_click ? 2 : 1);
+      const result = await outcome(tabId, pageId);
+      await logged(site, approved ? 'done (approved)' : 'done', verdict?.kind);
+      return { ...result, clicked: described.label || described.tag };
+    }
+    case 'fill': {
+      const { tabId, pageId } = await page(task, args.page_id);
+      const { site } = await checkPage(tabId);
+      const elements = Array.isArray(args.elements) ? args.elements : [{ uid: args.uid, value: args.value }];
+      const targets = [];
+      for (const element of elements) {
+        const target = await node(tabId, element.uid);
+        const described = await cdp.callOn(tabId, target, cdp.DESCRIBE);
+        const verdict = classifyAction('fill', described, undefined);
+        if (verdict && !approves(approved, verdict, site)) throw needsApproval(verdict, site);
+        targets.push([target, element.value ?? '']);
+      }
+      for (const [target, value] of targets) await cdp.fill(tabId, target, value);
+      await logged(site, 'done');
+      return { ...(await pageInfo(tabId, pageId)), filled: targets.length };
+    }
+    case 'type_text': {
+      const { tabId, pageId } = await page(task, args.page_id);
+      const { site } = await checkPage(tabId);
+      if (args.text) await cdp.send(tabId, 'Input.insertText', { text: String(args.text) });
+      if (args.key) {
+        const { key, modifiers } = cdp.parseKey(args.key);
+        const active = await cdp.activeNode(tabId);
+        const described = active ? await cdp.callOn(tabId, active, cdp.DESCRIBE) : { tag: 'body' };
+        const verdict = classifyAction('key', { ...described, key, modifiers }, args.consequence);
+        if (verdict && !approves(approved, verdict, site)) throw needsApproval(verdict, site, args.text ? { typed: true } : {});
+        await cdp.press(tabId, args.key);
+        const result = await outcome(tabId, pageId);
+        await logged(site, approved ? 'done (approved)' : 'done', verdict?.kind);
+        return result;
+      }
+      await logged(site);
+      return await pageInfo(tabId, pageId);
+    }
+    case 'take_screenshot': {
+      const { tabId, pageId } = await page(task, args.page_id);
+      const { site } = await checkPage(tabId);
+      // Only the active tab of a window is painted: activate it in the agents' window (the person's own window keeps its focus).
+      await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      const png = await cdp.screenshot(tabId, args.full_page === true);
+      await logged(site);
+      return { ...(await pageInfo(tabId, pageId)), site, png };
+    }
+    case 'list_console_messages': {
+      const { tabId, pageId } = await page(task, args.page_id);
+      const { site } = await checkPage(tabId);
+      await logged(site);
+      return { ...(await pageInfo(tabId, pageId)), site, messages: cdp.state(tabId).console.slice(-100) };
+    }
+    case 'wait_for': {
+      const { tabId, pageId } = await page(task, args.page_id);
+      const { site } = await checkPage(tabId);
+      const until = Date.now() + Math.min(Number(args.timeout_ms) || 10_000, 60_000);
+      const text = String(args.text ?? '');
+      for (;;) {
+        const found = await cdp.evaluate(tabId, `(document.body?.innerText ?? '').includes(${JSON.stringify(text)})`).catch(() => false);
+        if (found) break;
+        if (Date.now() > until) throw refuse(`“${text}” did not appear on the page.`, { code: 'timeout' });
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      }
+      await checkPage(tabId);
+      await logged(site);
+      return { ...(await pageInfo(tabId, pageId)), found: true };
+    }
+    case 'upload_file': {
+      const { tabId, pageId } = await page(task, args.page_id);
+      const { site } = await checkPage(tabId);
+      const target = await node(tabId, args.uid);
+      const name = String(args.name ?? 'file').slice(0, 200);
+      if (String(args.data ?? '').length * 0.75 > UPLOAD_MAX_BYTES) throw refuse('Files up to 10 MB can be uploaded.', { code: 'bad_request' });
+      const verdict = { kind: 'upload', label: name, why: 'a file from the agent' };
+      const { policy } = await local('policy');
+      if (!siteRule(policy, site).uploads && !approves(approved, verdict, site)) throw needsApproval(verdict, site);
+      await cdp.upload(tabId, target, name, String(args.type ?? ''), String(args.data ?? ''));
+      await logged(site, approved ? 'done (approved)' : 'done', 'upload');
+      return { ...(await pageInfo(tabId, pageId)), uploaded: name };
+    }
+    default:
+      throw refuse(`Unknown action ${name}`, { code: 'bad_request' });
+  }
+}
+
+// ── what happens in the agents' tabs ──────────────────────────────────────
+const recentDownloads = new Map();
+chrome.debugger.onEvent.addListener((source, method, params) => {
+  const tabId = source.tabId;
+  if (tabId === undefined || !cdp.tabs.has(tabId)) return;
+  const entry = cdp.state(tabId);
+  if (method === 'Fetch.requestPaused') {
+    void (async () => {
+      const main = params.frameId === entry.mainFrameId;
+      const verdict = main ? await access(params.request.url) : { access: 'allowed' };
+      if (verdict.access === 'allowed') return cdp.send(tabId, 'Fetch.continueRequest', { requestId: params.requestId });
+      entry.blocked = { url: params.request.url };
+      return cdp.send(tabId, 'Fetch.failRequest', { requestId: params.requestId, errorReason: 'BlockedByClient' });
+    })().catch(() => {});
+  } else if (method === 'Page.frameStartedLoading' && params.frameId === entry.mainFrameId) {
+    entry.loading = true;
+  } else if ((method === 'Page.loadEventFired') || (method === 'Page.frameStoppedLoading' && params.frameId === entry.mainFrameId)) {
+    entry.loading = false;
+    for (const waiter of entry.waiters.splice(0)) waiter();
+  } else if (method === 'Runtime.consoleAPICalled') {
+    const text = (params.args ?? []).map((a) => a.value !== undefined ? String(a.value) : a.description ?? a.type).join(' ').slice(0, 1000);
+    entry.console.push({ type: params.type, text });
+    if (entry.console.length > 200) entry.console.shift();
+  } else if (method === 'Runtime.exceptionThrown') {
+    entry.console.push({ type: 'error', text: String(params.exceptionDetails?.exception?.description ?? params.exceptionDetails?.text ?? 'error').slice(0, 1000) });
+    if (entry.console.length > 200) entry.console.shift();
+  } else if (method === 'Page.downloadWillBegin') {
+    void (async () => {
+      const { site } = await checkPage(tabId).catch(() => ({ site: '' }));
+      const { policy } = await local('policy');
+      if (site && siteRule(policy, site).downloads) return;
+      entry.notes.push(`A download (${params.suggestedFilename || 'a file'}) was stopped: downloads are off for ${site || 'this site'}. The person can turn them on for it in the extension.`);
+      blockDownload(params.url);
+    })();
+  } else if (method === 'Page.fileChooserOpened') {
+    entry.notes.push('A file chooser opened and was dismissed: use upload_file with the file input’s uid.');
+  }
+});
+
+/** Cancel a download an agent's page started (matched by address, either order of the two events). */
+function blockDownload(url) {
+  const known = recentDownloads.get(url);
+  if (known) { void chrome.downloads.cancel(known.id).then(() => chrome.downloads.erase({ id: known.id })).catch(() => {}); recentDownloads.delete(url); return; }
+  recentDownloads.set(url, { block: true, at: Date.now() });
+  setTimeout(() => { if (recentDownloads.get(url)?.block) recentDownloads.delete(url); }, 10_000);
+}
+chrome.downloads.onCreated.addListener((item) => {
+  const known = recentDownloads.get(item.url);
+  if (known?.block) { recentDownloads.delete(item.url); void chrome.downloads.cancel(item.id).then(() => chrome.downloads.erase({ id: item.id })).catch(() => {}); return; }
+  recentDownloads.set(item.url, { id: item.id, at: Date.now() });
+  setTimeout(() => { if (recentDownloads.get(item.url)?.id === item.id) recentDownloads.delete(item.url); }, 10_000);
+});
+
+chrome.debugger.onDetach.addListener((source, reason) => {
+  if (source.tabId === undefined) return;
+  const entry = cdp.tabs.get(source.tabId);
+  if (entry) entry.attached = false;
+  // "Cancel" on Chrome's "tavya started debugging this browser" bar: the person wants it to stop.
+  if (reason === 'canceled_by_user') void stopAll('cancelled from the debugging bar');
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => { void agents().then((map) => map.tabs[tabId] && forget(tabId)); });
+// A tab the person drags out of an agent's group is theirs again.
+chrome.tabs.onUpdated.addListener((tabId, change) => {
+  if (change.groupId === undefined) return;
+  void agents().then((map) => {
+    const entry = map.tabs[tabId];
+    if (entry && map.tasks[entry.taskId]?.groupId !== change.groupId) return release(tabId);
+  });
+});
+// A tab an agent's page opens (a link to a new tab, window.open) is the agent's too, in its group.
+chrome.tabs.onCreated.addListener((tab) => {
+  if (tab.openerTabId === undefined) return;
+  void (async () => {
+    const map = await agents();
+    const opener = map.tabs[tab.openerTabId];
+    if (!opener) return;
+    const task = map.tasks[opener.taskId];
+    await cdp.attach(tab.id);
+    const pageId = await changeAgents((value) => {
+      const entry = value.tasks[opener.taskId];
+      const id = entry.next++;
+      value.tabs[tab.id] = { taskId: opener.taskId, pageId: id };
+      return id;
+    });
+    if (task?.groupId !== undefined) await chrome.tabs.group({ groupId: task.groupId, tabIds: [tab.id] }).catch(() => {});
+    // It may already be loading a site agents may not use: its next command is refused (checkPage).
+    cdp.state(tab.id).lastAt = Date.now();
+    void pageId;
+    void badge();
+  })().catch(() => {});
+});
+chrome.windows.onRemoved.addListener((windowId) => { void changeAgents((value) => { if (value.windowId === windowId) value.windowId = undefined; }); });
+
+// Idle tabs are detached, so Chrome's debugging bar shows only while an agent is at work.
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name !== 'tick') return;
+  void connect();
+  for (const [tabId, entry] of cdp.tabs) if (entry.attached && Date.now() - (entry.lastAt ?? 0) > IDLE_DETACH_MS) void cdp.detach(tabId);
+});
+chrome.alarms.create('tick', { periodInMinutes: 0.5 });
+chrome.runtime.onStartup.addListener(() => { void connect(); void badge(); });
+chrome.runtime.onInstalled.addListener(() => { void connect(); void badge(); });
+
+// ── the popup ─────────────────────────────────────────────────────────────
+chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  // The extension's own pages only (the popup). Web pages cannot message it at all: it declares no externally_connectable and no content scripts.
+  if (sender.id !== chrome.runtime.id || !String(sender.url ?? '').startsWith(chrome.runtime.getURL(''))) return false;
+  void (async () => {
+    switch (message.type) {
+      case 'state': {
+        const { auth, user, server, stopped, policy, log = [] } = await local(['auth', 'user', 'server', 'stopped', 'policy', 'log']);
+        const map = await agents();
+        const here = message.url ? await access(message.url) : undefined;
+        return { signedIn: !!auth?.refresh, user, server: server ?? DEFAULT_SERVER, online: socket?.readyState === 1, stopped: !!stopped,
+          tabs: Object.keys(map.tabs).length, tasks: Object.values(map.tasks).map((t) => ({ num: t.num, title: t.title })),
+          policy: policy ?? { sites: {}, otherSites: 'ask' }, here, log: log.slice(0, 30) };
+      }
+      case 'sign-in': await signIn(message.server); return { ok: true };
+      case 'sign-out': await signOut(); return { ok: true };
+      case 'stop': await stopAll('stopped in the extension'); return { ok: true };
+      case 'resume': await resume(); return { ok: true };
+      case 'show-window': {
+        const { windowId } = await agents();
+        if (windowId !== undefined) await chrome.windows.update(windowId, { focused: true }).catch(() => {});
+        return { ok: true };
+      }
+      case 'set-site': case 'set-other-sites': {
+        if (socket?.readyState !== 1) throw new Error('Not connected to tavya');
+        socket.send(JSON.stringify(message.type === 'set-site' ? { type: 'set-site', site: message.site, rule: message.rule } : { type: 'set-other-sites', value: message.value }));
+        return { ok: true };
+      }
+      default: throw new Error('unknown');
+    }
+  })().then(respond, (error) => respond({ error: String(error?.message ?? error) }));
+  return true;
+});
+
+void connect();
+void badge();

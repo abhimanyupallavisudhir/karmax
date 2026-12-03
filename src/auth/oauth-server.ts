@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { Store } from '../store/db.js';
 import { publicFetch } from '../mcp/connections/http.js';
+import { browserRedirectUris } from './browser-extension-ids.js';
 import { AppGrantError, AppGrants, ceilingScope, digest, scopeCeiling, type AppGrant, type AppGrantCeiling } from './app-grants.js';
 
 /**
@@ -25,6 +26,10 @@ export const APP_REDIRECT_URI = 'io.tavya.app://signed-in';
  * one-shot loopback listener (RFC 8252 §7.3, §8.3): any port, this path. */
 export const DESKTOP_CLIENT_ID = 'tavya-desktop';
 export const DESKTOP_REDIRECT_URIS = ['http://127.0.0.1/signed-in', 'http://[::1]/signed-in'];
+/** The tavya browser extension (wiki features/browser-extension): returns to
+ * its `chromiumapp.org` address, and its tokens open only its own socket
+ * (`/ws/browser`), never the API. */
+export const BROWSER_CLIENT_ID = 'tavya-browser';
 /** The first-party apps whose code buys a console session, never bearer tokens. */
 export const APP_CLIENT_IDS: readonly string[] = [APP_CLIENT_ID, DESKTOP_CLIENT_ID];
 export const DEVICE_CODE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
@@ -97,6 +102,7 @@ export class OAuthServer {
     if (clientId === CLI_CLIENT_ID) return { clientId, name: 'tavya CLI', redirectUris: [], kind: 'first-party', verified: true };
     if (clientId === APP_CLIENT_ID) return { clientId, name: 'tavya app', redirectUris: [APP_REDIRECT_URI], kind: 'first-party', verified: true };
     if (clientId === DESKTOP_CLIENT_ID) return { clientId, name: 'tavya desktop app', redirectUris: DESKTOP_REDIRECT_URIS, kind: 'first-party', verified: true };
+    if (clientId === BROWSER_CLIENT_ID) return { clientId, name: 'tavya in your browser', redirectUris: browserRedirectUris(), kind: 'first-party', verified: true };
     if (clientId.startsWith('https://')) return this.metadataClient(clientId);
     const raw = await this.store.kvGet(clientKey(clientId));
     if (!raw) return undefined;
@@ -291,9 +297,10 @@ export class OAuthServer {
     const raw = await this.store.kvGet(requestKey(id));
     const record = raw ? JSON.parse(raw) as AuthorizationRequest : undefined;
     // The apps are the person's own console: their whole access, approved by them, not by an agent or a limited token.
-    if (record && APP_CLIENT_IDS.includes(record.clientId) && decision !== 'deny'
+    if (record && [...APP_CLIENT_IDS, BROWSER_CLIENT_ID].includes(record.clientId) && decision !== 'deny'
       && (decision.createdBy?.kind === 'agent' || Object.keys(decision.ceiling ?? {}).length))
-      throw new OAuthError('invalid_request', `The ${record.clientId === APP_CLIENT_ID ? 'phone' : 'desktop'} app signs in with your whole access, approved by you; it cannot be limited.`, 400, false);
+      throw new OAuthError('invalid_request', record.clientId === BROWSER_CLIENT_ID ? 'Only you can sign your browser in to tavya, and it cannot be limited.'
+        : `The ${record.clientId === APP_CLIENT_ID ? 'phone' : 'desktop'} app signs in with your whole access, approved by you; it cannot be limited.`, 400, false);
     if (!raw || !record || record.expiresAt <= Date.now() || !(await this.store.kvCompareAndSet(requestKey(id), raw, undefined))) return undefined;
     const target = new URL(record.redirectUri);
     if (decision === 'deny') {
@@ -344,8 +351,9 @@ export class OAuthServer {
     if (APP_CLIENT_IDS.includes(client.clientId))
       throw new OAuthError('unauthorized_client', 'The tavya apps trade their code for a console session at /oauth/app-session');
     const { record, spend } = await this.redeemCode(params, client);
-    const grant = await this.grants.create({ userId: record.approval.userId, kind: 'mcp', clientId: client.clientId, name: client.name,
-      ceiling: record.approval.ceiling, resource: record.resource, createdBy: record.approval.createdBy });
+    const browser = client.clientId === BROWSER_CLIENT_ID;
+    const grant = await this.grants.create({ userId: record.approval.userId, kind: browser ? 'browser' : 'mcp', clientId: client.clientId, name: client.name,
+      ...(browser ? {} : { ceiling: record.approval.ceiling }), resource: record.resource, createdBy: record.approval.createdBy });
     await spend(grant);
     return this.tokenResponse(grant, await this.grants.issue(grant));
   }
