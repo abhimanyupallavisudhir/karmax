@@ -12253,8 +12253,19 @@ export class Gateway {
     const store = this.deps.store;
     if (!this.deps.paymentRegistry && !this.deps.payments) return { status: 503, body: { error: 'payments are unavailable' } };
     const { BudgetService } = await import('../autonomy/payments.js');
-    const card = request.cardId ? (await store.getCard(request.cardId)) as import('../autonomy/payments.js').Card | undefined : undefined;
+    const budget = new BudgetService(store, this.deps.paymentRegistry ?? this.deps.payments!);
+    // Who decides is the paying card's: one made before any card is bound to
+    // the card that would pay it when that is a person's, and asks its owner.
+    const bound = await budget.bindPersonalCard(request.id);
+    if (bound) {
+      request = await store.getPaymentSpendRequest(request.id);
+      await this.routeToOwner(request, bound);
+    }
+    const card = await budget.cardFor(request);
     const owner = card?.scope === 'user' ? card.scopeId : undefined;
+    // Out of the task's reach now (its owner left): over, whoever asks.
+    const gone = card ? await budget.retireUnreachable(request, card) : undefined;
+    if (gone) return { status: 200, body: { result: gone, resumed: false } };
     let principal = actorPrincipal(identity.actor);
     if (owner) {
       const decider = await personalDecider(store, caller, owner, request.organizationId);
@@ -12268,7 +12279,6 @@ export class Gateway {
         { organizationId: request.organizationId, projectId: request.projectId, taskId: request.taskId }));
       if (!permission.ok) return { status: 403, body: { error: permission.reason ?? 'missing capability payment:write' } };
     }
-    const budget = new BudgetService(store, this.deps.paymentRegistry ?? this.deps.payments!);
     const waiting = ['pending_approval', 'needs_funding'].includes(request.status);
     let result;
     try {
@@ -12305,11 +12315,21 @@ export class Gateway {
     if (caller.taskId !== request.taskId) return { status: 403, body: { error: 'only the asking task routes its spend request' } };
     const card = request.cardId ? (await store.getCard(request.cardId)) as import('../autonomy/payments.js').Card | undefined : undefined;
     if (card?.scope !== 'user' || !card.scopeId || request.status !== 'pending_approval') return { status: 200, body: { routed: false } };
+    if (!this.deps.paymentRegistry && !this.deps.payments) return { status: 503, body: { error: 'payments are unavailable' } };
+    const { BudgetService } = await import('../autonomy/payments.js');
+    // Its owner gone (or the card no longer shared): nobody can approve it.
+    const gone = await new BudgetService(store, this.deps.paymentRegistry ?? this.deps.payments!).retireUnreachable(request, card);
+    if (gone) return { status: 200, body: { routed: false, status: gone.status, reason: gone.reason } };
+    const routed = await this.routeToOwner(request, card);
+    return { status: 200, body: routed ? { routed: true, ...routed } : { routed: true, again: true } };
+  }
+
+  /** Ask a person's card's owner (their inbox; their Avatār when the card says so), once per request. */
+  private async routeToOwner(request: any, card: import('../autonomy/payments.js').Card): Promise<{ audience: string[]; avatarId?: string } | undefined> {
     const key = `spend-routed:${request.id}`;
-    if (await store.kvGet(key)) return { status: 200, body: { routed: true, again: true } };
-    await store.kvSet(key, String(Date.now()));
-    const routed = await this.deps.api!.routePersonalSpend(request, card);
-    return { status: 200, body: { routed: true, ...routed } };
+    if (await this.deps.store.kvGet(key)) return undefined;
+    await this.deps.store.kvSet(key, String(Date.now()));
+    return this.deps.api!.routePersonalSpend(request, card);
   }
 
   /**

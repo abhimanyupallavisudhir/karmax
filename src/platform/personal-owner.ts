@@ -82,13 +82,17 @@ export async function ownerOnlyText(store: Pick<Store, 'userDisplayName'>, owner
 }
 
 /** "Let Jane’s task #42 pay 12.00 USD at example.com with Abhimanyu’s Visa?":
- * a spend on a person's card, as it is asked of them (and shown to anyone). */
+ * a spend on a person's card, as it is asked of them (and shown to anyone).
+ * Without `merchant` (an agent chose it), for tavya's own words to an agent:
+ * the merchant then goes in an untrusted block beside it. */
 export async function personalSpendAsk(store: Pick<Store, 'userDisplayName' | 'getTask' | 'taskPersonUserId'>,
-  request: { taskId: string; amount: number; currency: string; merchant?: string | null }, card: { scopeId?: string; label: string }): Promise<string> {
+  request: { taskId: string; amount: number; currency: string; merchant?: string | null }, card: { scopeId?: string; label: string },
+  opts: { merchant?: boolean } = {}): Promise<string> {
   const task = await store.getTask(request.taskId);
   const requester = await store.taskPersonUserId(request.taskId);
   const code = String(request.currency || 'usd').toUpperCase();
-  const money = `${formatMinorUnits(request.amount, code)} ${code}${request.merchant ? ` at ${request.merchant}` : ''}`;
+  const at = opts.merchant !== false && request.merchant ? ` at ${request.merchant}` : '';
+  const money = `${formatMinorUnits(request.amount, code)} ${code}${at}`;
   return personalAskText({ requester: requester ? (await store.userDisplayName(requester)) ?? undefined : undefined,
     taskNum: task?.num ?? request.taskId, owner: (card.scopeId && (await store.userDisplayName(card.scopeId))) || 'its owner',
     label: card.label, verb: `pay ${money} with` });

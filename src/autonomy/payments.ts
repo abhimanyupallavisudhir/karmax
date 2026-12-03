@@ -1232,6 +1232,10 @@ export class BudgetService {
   async request(ctx: SpendCtx, args: SpendArgs): Promise<SpendResult> {
     if (!Number.isSafeInteger(args.amount) || args.amount <= 0)
       return { status: 'denied', reason: 'amount must be a positive whole number in the smallest unit of the card currency' };
+    // A merchant is where the card is typed: its checkout's domain, never prose
+    // (it is shown to whoever decides, and an agent chooses it).
+    if (args.merchant !== undefined && !checkoutMerchant(args.merchant))
+      return { status: 'denied', reason: 'merchant must be the checkout’s domain (e.g. shop.example.com) or its https URL' };
     if (args.cardName) {
       // A name shared by cards of different owners means the first in the
       // order tavya picks (the task's person's own before the organization's).
@@ -1359,6 +1363,59 @@ export class BudgetService {
     return results;
   }
 
+  /** The card a waiting request is (or, made before any card, would be) paid with. */
+  async cardFor(request: { cardId?: string | null; projectId: string; taskId: string; organizationId: string;
+    participant?: string | null; currency?: string | null }): Promise<Card | undefined> {
+    if (request.cardId) return (await this.store.getCard(request.cardId)) as Card | undefined;
+    return (await this.cards({ projectId: request.projectId, taskId: request.taskId, organizationId: request.organizationId,
+      participant: request.participant ?? undefined })).find((candidate) => cardCurrency(candidate) === cardCurrency(request));
+  }
+
+  /**
+   * A request made before any card, that a person's card would pay: bind it
+   * to that card, waiting on its owner (who alone decides it, and is asked).
+   * Returns the card it is bound to; nothing for an organization's card.
+   */
+  async bindPersonalCard(requestId: string): Promise<Card | undefined> {
+    const request = await this.store.getPaymentSpendRequest(requestId);
+    if (!request || request.cardId || !['pending_approval', 'needs_funding'].includes(request.status)) return undefined;
+    const card = await this.cardFor(request);
+    const personal = card ? await this.personalTerms(request, card) : undefined;
+    if (!card || !personal) return undefined;
+    return this.store.paymentTransaction(async () => {
+      const current = await this.store.getPaymentSpendRequest(requestId);
+      if (!current || current.cardId || !['pending_approval', 'needs_funding'].includes(current.status)) return undefined;
+      await this.store.setPaymentSpendRequestCard(requestId, card.id, cardCurrency(card));
+      await this.store.updatePaymentSpendRequest(requestId, { status: 'pending_approval', reason: personal.reason, shortfall: 0 });
+      return card;
+    });
+  }
+
+  /**
+   * A waiting request on a person's card its task no longer reaches — its
+   * owner left the organization, or stopped sharing it: denied, saying why,
+   * and its ask leaves the owner's inbox (`spend.approval-resolved`).
+   * Nothing for a card still in reach, or a request already decided.
+   */
+  async retireUnreachable(request: { id: string; taskId: string; projectId: string; organizationId: string; participant?: string | null },
+    card: Card): Promise<SpendResult | undefined> {
+    if (card.scope !== 'user' || !card.scopeId) return undefined;
+    const ctx = { projectId: request.projectId, taskId: request.taskId, organizationId: request.organizationId, participant: request.participant ?? undefined };
+    if (await this.reaches(ctx, card.id)) return undefined;
+    const name = (await this.store.userDisplayName(card.scopeId)) ?? 'Its owner';
+    const reason = (await this.store.hasOrganizationMembershipAsync(request.organizationId, card.scopeId))
+      ? `${possessive(name)} “${card.label}” is no longer available to this task` : `${name} is no longer in this organization`;
+    const denied = await this.store.paymentTransaction(async () => {
+      const current = await this.store.getPaymentSpendRequest(request.id);
+      if (!current || !['pending_approval', 'needs_funding'].includes(current.status)) return undefined;
+      return this.store.updatePaymentSpendRequest(request.id, { status: 'denied', reason, resolvedBy: 'system:card-unavailable' });
+    });
+    if (!denied) return undefined;
+    await this.store.appendEvent({ taskId: request.taskId, type: 'spend.approval-resolved', ts: Date.now(),
+      payload: { requestId: request.id, status: 'denied', reason, ownerUserId: card.scopeId } });
+    return this.withOwner(this.result(denied));
+  }
+
   /** Approve a waiting spend as `resolvedBy`. On a person's card only its
    * owner (or the Avatār they chose for it) approves — anyone else is refused
    * with a CapabilityError — and `always` lets the asking task's person pay
@@ -1400,6 +1457,10 @@ export class BudgetService {
           ? this.store.updatePaymentSpendRequest(request.id, { reason }) : current;
       }));
     }
+    // A person's card out of this task's reach now (its owner left, or no
+    // longer shares it): what waits on it is over, and leaves their inbox.
+    const gone = card ? await this.retireUnreachable(request, card) : undefined;
+    if (gone) return gone;
     if (card && !(await this.reaches({ projectId: request.projectId, taskId: request.taskId, organizationId: request.organizationId,
       participant: request.participant ?? undefined }, card.id)))
       return { status: 'denied', reason: 'card is no longer selected for this task', requestId };
@@ -1454,7 +1515,12 @@ export class BudgetService {
     const outcome = wonClaim ? await this.authorizeImmediate(provider, claimed, resolvedBy) : this.result(claimed);
     if (personal && opts.always && outcome.status === 'granted') {
       const person = await this.store.taskPersonUserId(request.taskId);
-      if (person) (await this.store.updateCard(card.id, { sharing: sharingAlwaysFor(normalizeSharing(card.sharing), personal.owner, person, 'use') }));
+      // Read again where it is written: what its owner changed meanwhile stays;
+      // only this person's entry (their own task: ownTasks) changes.
+      if (person) await this.store.paymentTransaction(async () => {
+        const now = (await this.store.getCard(card.id)) as Card | undefined;
+        if (now) (await this.store.updateCard(card.id, { sharing: sharingAlwaysFor(normalizeSharing(now.sharing), personal.owner, person, 'use') }));
+      });
     }
     return this.withOwner(outcome);
   }
@@ -1502,6 +1568,22 @@ export async function cardOwnerView(store: Pick<Store, 'userDisplayName' | 'getP
   if (card.scope === 'project' && card.scopeId)
     return { kind: 'project', projectId: card.scopeId, name: (await store.getProject(card.scopeId))?.name ?? card.scopeId };
   return { kind: 'organization' };
+}
+
+/** Whether `merchant` names a checkout: a domain name ("shop.example.com") or an
+ * http(s) URL of one, nothing else (no spaces, no prose). */
+export function checkoutMerchant(merchant: string): boolean {
+  const value = String(merchant).trim();
+  if (!value || /\s/.test(value) || value.length > 2048) return false;
+  let host = value;
+  if (value.includes('://')) {
+    try {
+      const url = new URL(value);
+      if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) return false;
+      host = url.hostname;
+    } catch { return false; }
+  }
+  return /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$/i.test(host);
 }
 
 /** "over Abhimanyu’s limit on “Visa” (12.00 USD left)": a person's cap is their budget for the card. */

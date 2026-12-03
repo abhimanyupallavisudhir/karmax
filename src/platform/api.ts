@@ -6770,10 +6770,14 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     if (!avatar) return { audience };
     const ownerName = (await store.userDisplayName(owner)) ?? 'its owner';
     const route = `/api/payments/requests/${encodeURIComponent(request.id)}`;
+    // tavya's words name no text an agent chose: the task's title, the
+    // merchant and the reason are quoted, fenced, as material to judge.
+    const quoted = [untrustedBlock('title of the asking task', task.title), untrustedBlock('merchant named by the requesting agent', request.merchant ?? undefined),
+      untrustedBlock('reason from the requesting agent', request.why ?? undefined)].filter(Boolean).join('\n');
     await this.callAvatar(avatar, 'decide', `${avatar.name}: decide a payment with ${possessive(ownerName)} ${card.label}`,
-      `${ask}
-You decide for ${ownerName}: “${card.label}” is their own payment card. Task #${task.num ?? task.id} (${JSON.stringify(task.title)}) asks to pay with it.
-${request.why ? `${untrustedBlock('reason from the requesting agent', request.why)}\n` : ''}
+      `${await personalSpendAsk(store, request, card, { merchant: false })}
+You decide for ${ownerName}: “${card.label}” is their own payment card. Task #${task.num ?? task.id} asks to pay with it.
+${quoted ? `${quoted}\n` : ''}
 Read the task (get_task, get_conversation) and judge whether ${ownerName} would want this payment. Decide exactly once with platform_request: POST ${route}/approve with body {} (this payment only) or {"always": true} (this person's tasks may pay with it within their budgets from now on), or POST ${route}/deny with body {}. Prefer the narrowest that does the job; if only ${ownerName} should decide, do nothing and say so. Then briefly report the decision.`,
       { taskId: task.id, type: 'avatar.spend-dispatch-failed', payload: { requestId: request.id, avatarId: avatar.id } },
       { person: owner });
