@@ -2,14 +2,26 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- App Store Connect / TestFlight export with automatic, cloud-managed signing.
+	<!-- App Store Connect / TestFlight export, signed manually with the Apple
+	     Distribution certificate and the App Store profiles that
+	     mobile/scripts/app-store-signing.cjs installs (App Store profiles need
+	     no registered device; automatic signing's development profile does).
 	     The release workflow (.github/workflows/mobile.yml) sets teamID from the
 	     APPLE_TEAM_ID secret and switches destination to "upload" for the
 	     TestFlight upload. -->
 	<key>method</key>
 	<string>app-store-connect</string>
 	<key>signingStyle</key>
-	<string>automatic</string>
+	<string>manual</string>
+	<key>signingCertificate</key>
+	<string>Apple Distribution</string>
+	<key>provisioningProfiles</key>
+	<dict>
+		<key>io.tavya.app</key>
+		<string>tavya App Store</string>
+		<key>io.tavya.app.share</key>
+		<string>tavya Share App Store</string>
+	</dict>
 	<key>teamID</key>
 	<string></string>
 	<key>destination</key>
