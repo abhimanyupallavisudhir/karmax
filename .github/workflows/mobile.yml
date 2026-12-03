@@ -279,11 +279,14 @@ jobs:
           APPSTORE_API_KEY_P8: ${{ secrets.APPSTORE_API_KEY_P8 }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           IOS_GOOGLE_SERVICE_INFO_PLIST: ${{ secrets.IOS_GOOGLE_SERVICE_INFO_PLIST }}
+          IOS_DIST_CERT_P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
+          IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
         working-directory: .
         run: |
           missing=()
           for name in APPSTORE_API_KEY_ID APPSTORE_API_ISSUER_ID APPSTORE_API_KEY_P8 \
-                      APPLE_TEAM_ID IOS_GOOGLE_SERVICE_INFO_PLIST; do
+                      APPLE_TEAM_ID IOS_GOOGLE_SERVICE_INFO_PLIST \
+                      IOS_DIST_CERT_P12_BASE64 IOS_DIST_CERT_PASSWORD; do
             if [ -z "${!name}" ]; then missing+=("$name"); fi
           done
           if [ "${#missing[@]}" -gt 0 ]; then
@@ -322,27 +325,60 @@ jobs:
           cp ios/ExportOptions.plist "$RUNNER_TEMP/ExportOptions.plist"
           plutil -replace teamID -string "$APPLE_TEAM_ID" "$RUNNER_TEMP/ExportOptions.plist"
           echo "MARKETING_VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
-      # Automatic signing with cloud-managed certificates: the API key lets
-      # xcodebuild create the distribution certificate and profiles itself, so
-      # no certificate or profile is stored anywhere. The key needs the Admin
-      # role for cloud-managed distribution signing.
+      # Manual signing: the Release configuration of App and ShareExtension
+      # names "Apple Distribution" and the App Store profiles "tavya App Store"
+      # and "tavya Share App Store". Automatic signing would archive with a
+      # development profile first, which needs a device registered to the team
+      # ("Your team has no devices from which to generate a provisioning
+      # profile"); App Store profiles need none. The certificate is a secret;
+      # the profiles are fetched by name with the API key each run, so renewing
+      # them (mobile/scripts/app-store-signing.cjs) changes no secret.
+      - name: Install the distribution certificate and App Store profiles
+        if: steps.secrets.outputs.ready == 'true'
+        env:
+          APPSTORE_API_KEY_ID: ${{ secrets.APPSTORE_API_KEY_ID }}
+          APPSTORE_API_ISSUER_ID: ${{ secrets.APPSTORE_API_ISSUER_ID }}
+          IOS_DIST_CERT_P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
+          IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          keychain_password="$(openssl rand -hex 24)"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          printf '%s' "$IOS_DIST_CERT_P12_BASE64" | base64 -d > "$RUNNER_TEMP/distribution.p12"
+          security import "$RUNNER_TEMP/distribution.p12" -k "$keychain" -P "$IOS_DIST_CERT_PASSWORD" \
+            -T /usr/bin/codesign -T /usr/bin/security
+          rm -f "$RUNNER_TEMP/distribution.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
+          # Keep the user's keychains in the search list, ours first (bash 3.2: no mapfile).
+          keychains=("$keychain")
+          while IFS= read -r line; do
+            line="${line//\"/}"
+            line="${line#"${line%%[![:space:]]*}"}"
+            if [ -n "$line" ]; then keychains+=("$line"); fi
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "${keychains[@]}"
+          security find-identity -v -p codesigning "$keychain"
+          echo "SIGNING_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+          ASC_KEY_ID="$APPSTORE_API_KEY_ID" ASC_ISSUER_ID="$APPSTORE_API_ISSUER_ID" ASC_KEY_PATH="$API_KEY_PATH" \
+            node scripts/app-store-signing.cjs install \
+            "$HOME/Library/MobileDevice/Provisioning Profiles" \
+            "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+          # App Store builds push through the production APNs environment; the
+          # file says development for builds signed for development.
+          plutil -replace aps-environment -string production ios/App/App/App.entitlements
       - name: Archive
         if: steps.secrets.outputs.ready == 'true'
         working-directory: mobile/ios/App
         env:
-          APPSTORE_API_KEY_ID: ${{ secrets.APPSTORE_API_KEY_ID }}
-          APPSTORE_API_ISSUER_ID: ${{ secrets.APPSTORE_API_ISSUER_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           BUILD_NUMBER: ${{ github.run_number }}
         run: |
           xcodebuild archive -project App.xcodeproj -scheme App \
             -configuration Release -destination 'generic/platform=iOS' \
             -archivePath "$RUNNER_TEMP/App.xcarchive" \
-            -allowProvisioningUpdates \
-            -authenticationKeyPath "$API_KEY_PATH" \
-            -authenticationKeyID "$APPSTORE_API_KEY_ID" \
-            -authenticationKeyIssuerID "$APPSTORE_API_ISSUER_ID" \
-            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" CODE_SIGN_STYLE=Automatic \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
             TAVYA_HOST="$(node -p 'new URL(process.env.TAVYA_URL).hostname')" \
             CURRENT_PROJECT_VERSION="$BUILD_NUMBER" MARKETING_VERSION="$MARKETING_VERSION"
       - name: Export IPA
@@ -387,7 +423,11 @@ jobs:
             -authenticationKeyPath "$API_KEY_PATH" \
             -authenticationKeyID "$APPSTORE_API_KEY_ID" \
             -authenticationKeyIssuerID "$APPSTORE_API_ISSUER_ID"
-      - name: Remove API key
+      - name: Remove API key and signing material
         if: always()
         working-directory: .
-        run: rm -f "$RUNNER_TEMP"/AuthKey_*.p8
+        run: |
+          rm -f "$RUNNER_TEMP"/AuthKey_*.p8 "$RUNNER_TEMP/distribution.p12"
+          if [ -n "${SIGNING_KEYCHAIN:-}" ]; then security delete-keychain "$SIGNING_KEYCHAIN" || true; fi
+          rm -f "$HOME/Library/MobileDevice/Provisioning Profiles"/*.mobileprovision \
+                "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"/*.mobileprovision

@@ -339,9 +339,9 @@ describe('the agent tools', () => {
       platformRequest: async (method: string, path: string, body: unknown) => { calls.push({ method, path, body }); return { id: 'task_x' }; } } as any);
     const authorization = { level: 'maintainer', scope: 'projects', projectIds: ['p'] };
     await handlers.create_task!({ project_id: 'p', title: 't', prompt: 'x', authorization, credential_grants: ['use-credential:item:i'],
-      authorization_audience: ['user:maint'], authorization_reason: 'needs it' });
+      credential_policies: { i: { reveal: 'auto' } }, authorization_audience: ['user:maint'], authorization_reason: 'needs it' });
     expect(calls[0]).toMatchObject({ method: 'POST', path: '/api/projects/p/tasks',
-      body: { authorization, credentialGrants: ['use-credential:item:i'], holdForAuthorization: true,
+      body: { authorization, credentialGrants: ['use-credential:item:i'], credentialPolicies: { i: { reveal: 'auto' } }, holdForAuthorization: true,
         authorizationAudience: ['user:maint'], authorizationReason: 'needs it' } });
     await handlers.request_permission!({ task_id: 'task_x', reason: 'needs it' });
     expect(calls[1]).toMatchObject({ method: 'POST', path: '/api/agent/permission-requests', body: { taskId: 'task_x', reason: 'needs it' } });

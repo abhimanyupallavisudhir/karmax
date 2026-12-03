@@ -57,6 +57,8 @@ export interface PlatformOps {
     /** Level and scope its agent gets, and vault credentials (`use-credential:…`) it may use. */
     authorization?: AuthorizationSelection;
     credentialGrants?: string[];
+    /** Per granted item: its use/reveal policy for this task (VaultTaskPolicyOverrides). */
+    credentialPolicies?: Record<string, { use?: 'auto' | 'ask'; reveal?: 'auto' | 'ask' | 'never' }>;
     /** Hold what the caller cannot grant for approval (routed at once) rather than refusing it. */
     holdForAuthorization?: boolean; authorizationAudience?: string[]; authorizationReason?: string }):
     Promise<{ id: string; num?: number; authorizationGap?: { next: string }; authorizationRequest?: { id: string; audience: string[] } }>;
@@ -441,6 +443,8 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         authorization: z.object({ level: z.string().describe('viewer, developer or maintainer (scope projects or organization); administrator or superadmin (scope organization); god (scope global); or an organization role id'),
           scope: z.enum(['projects', 'organization', 'global']), projectIds: z.array(z.string()).optional() }).optional(),
         credentialGrants: z.array(z.string()).optional(),
+        credentialPolicies: z.record(z.string(), z.object({ use: z.enum(['auto', 'ask']).optional(), reveal: z.enum(['auto', 'ask', 'never']).optional() }))
+          .optional().describe('Per granted vault item id: its use/reveal policy for this task.'),
         authorizationAudience: z.array(z.string()).optional().describe('Whom to ask for what you cannot grant (default: the lowest level that can).'),
         authorizationReason: z.string().optional().describe('Why the task needs what you cannot grant, for whoever approves it.'),
         templateId: z.string().optional().describe('Start from this task template (GET /api/projects/:projectId/templates); everything else given overrides it.'),

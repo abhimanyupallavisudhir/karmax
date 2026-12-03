@@ -702,6 +702,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           required: ['level', 'scope'],
         },
         credential_grants: { type: 'array', items: { type: 'string' } },
+        credential_policies: { type: 'object', description: 'Per granted vault item id: {"use"?: "auto"|"ask", "reveal"?: "auto"|"ask"|"never"}, overriding its policy for this task.' },
         authorization_audience: { type: 'array', items: { type: 'string' }, description: 'Whom to ask for what you cannot grant (default: the lowest level that can).' },
         authorization_reason: { type: 'string', description: 'Why the task needs what you cannot grant, for whoever approves it.' },
       },
@@ -1817,7 +1818,7 @@ export function platformToolHandlers(
       const created: any = await platformRequest('POST', `/api/projects/${projectId}/tasks`, {
         title: args?.title, prompt: args?.prompt, workflow: args?.workflow,
         wikiContext: args?.wiki_context, draft: args?.draft, params: args?.params,
-        authorization: args?.authorization, credentialGrants: args?.credential_grants, holdForAuthorization: true,
+        authorization: args?.authorization, credentialGrants: args?.credential_grants, credentialPolicies: args?.credential_policies, holdForAuthorization: true,
         authorizationAudience: args?.authorization_audience, authorizationReason: args?.authorization_reason,
         ...(priority !== undefined ? { priority } : {}), ...(tags ? { tags } : {}),
       });

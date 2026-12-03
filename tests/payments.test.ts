@@ -122,7 +122,7 @@ describe('BudgetService over the mock rail', () => {
         _authorization: { capabilities: ['use-card:*'] } } });
     // Forks acting for it are backed by it (their own budget cannot widen the pool).
     const fork = (title: string) => store.createTask({ projectId, title, workflow: 'software-dev', workflowVersion: '1',
-      params: { prompt: '', paymentPolicy: { budget: 1000, cardIds: [card.id] },
+      params: { prompt: '', paymentPolicy: { budget: 1000, cardIds: [card.id] }, 'agent:do': { resumeFrom: { taskId: avatar.id, role: 'do' } },
         _authorization: { capabilities: ['use-card:*'], principal: `avatar:${avatar.id}` } } });
     const a = await fork('Fork A'), b = await fork('Fork B');
     expect((await store.paymentBudgetFamily(a.id)).ancestorIds).toEqual([avatar.id]);
@@ -134,6 +134,42 @@ describe('BudgetService over the mock rail', () => {
     await store.patchTaskParams(avatar.id, { paymentPolicy: { budget: 200, cardIds: [card.id], currency: 'usd' } });
     expect((await budget.reconcileTask({ projectId, taskId: b.id })).map((result) => result.status)).toEqual(['granted']);
     expect(await store.paymentSpent(avatar.id, true, 'usd')).toBe(140);
+  });
+
+  it('a task an Avatār only approved keeps its own cards and budget, outside the Avatār’s pool', async () => {
+    const atlasCard = await provider.provisionCard({ scope: 'project', scopeId: projectId, label: 'Atlas', cap: 10000 });
+    const ownCard = await provider.provisionCard({ scope: 'project', scopeId: projectId, label: 'Own', cap: 10000 });
+    for (const card of [atlasCard, ownCard]) await provider.fund(card.id, 10000);
+    const avatar = await store.createTask({ projectId, title: 'Atlas', workflow: 'software-dev', workflowVersion: '1',
+      params: { prompt: '', draft: true, avatar: { callableBy: ['@project'] },
+        paymentPolicy: { budget: 100, cardIds: [atlasCard.id], currency: 'usd' }, _authorization: { capabilities: ['use-card:*'] } } });
+    // Its authority came from the Avatār's approval (principal avatar:<id>),
+    // but its agent does not fork it: an ordinary task.
+    const approved = await store.createTask({ projectId, title: 'Approved', workflow: 'software-dev', workflowVersion: '1',
+      params: { prompt: '', paymentPolicy: { budget: 500, cardIds: [ownCard.id], currency: 'usd' },
+        _authorization: { capabilities: ['use-card:*'], principal: `avatar:${avatar.id}`, calledFor: 'dev' } } });
+    const child = await store.createTask({ projectId, title: 'Its sub-task', workflow: 'software-dev', workflowVersion: '1',
+      parentTaskId: approved.id, params: { prompt: '', _authorization: { capabilities: ['use-card:*'] } } });
+    const fork = await store.createTask({ projectId, title: 'Fork', workflow: 'software-dev', workflowVersion: '1',
+      params: { prompt: '', paymentPolicy: { budget: 100, cardIds: [atlasCard.id], currency: 'usd' },
+        'agent:do': { resumeFrom: { taskId: avatar.id, role: 'do' } },
+        _authorization: { capabilities: ['use-card:*'], principal: `avatar:${avatar.id}` } } });
+
+    expect(await store.paymentBudgetFamily(approved.id)).toEqual({ taskIds: expect.arrayContaining([approved.id, child.id]), ancestorIds: [] });
+    expect((await store.paymentBudgetFamily(approved.id)).taskIds).toHaveLength(2);
+    expect((await store.paymentBudgetFamily(avatar.id)).taskIds.sort()).toEqual([avatar.id, fork.id].sort());
+    // Its own cards and budget, not narrowed to the Avatār's.
+    expect(await budget.policy(projectId, approved.id)).toMatchObject({ budget: 500, cardIds: [ownCard.id], currency: 'usd' });
+    const ctx = { projectId, taskId: approved.id, capabilities: ['use-card:*'] };
+    expect((await budget.cards(ctx)).map((card) => card.id)).toEqual([ownCard.id]);
+    expect((await budget.request(ctx, { amount: 300 })).status).toBe('granted');
+    // Nothing of it is the Avatār's: its forks still have the whole pool.
+    expect(await store.paymentSpent(avatar.id, true, 'usd')).toBe(0);
+    expect((await budget.request({ projectId, taskId: fork.id, capabilities: ['use-card:*'] }, { amount: 100 })).status).toBe('granted');
+    // Over its own budget, it asks — counted against its budget, not the Avatār's.
+    const over = await budget.request(ctx, { amount: 250, merchant: 'shop.example.com' });
+    expect(over).toMatchObject({ status: 'needs_approval', reason: expect.stringMatching(/budget/) });
+    expect(await store.paymentSpent(approved.id, true, 'usd')).toBe(300);
   });
 
   it('needs_funding when no card is configured', async () => {

@@ -1816,7 +1816,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         ? attenuate(storedAuthorization?.capabilities ?? [], authorizingAvatarBackingCaps)
         // (A sub-task's came from its parent's authority now, already so bounded.)
         : (await personGrantNow(deps.authorization, delegated ? undefined : storedAuthorization, args.task.projectId,
-          storedAuthorization?.capabilities ?? args.task.grant ?? DEFAULT_GRANT));
+          storedAuthorization?.capabilities ?? args.task.grant ?? DEFAULT_GRANT, store));
     const grant = [...new Set([
       ...principalGrant,
       ...(avatar ? [] : (await orgVaultItems.extensionCaps(args.taskId))),
