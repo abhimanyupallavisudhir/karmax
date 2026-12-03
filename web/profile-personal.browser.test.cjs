@@ -1,0 +1,86 @@
+// Profile → Personal (wiki features/personal-items): a person's own logins and
+// keys, each with its sharing (who sees it, whether their own tasks ask, who
+// decides), the people answered "Always for …", and the Avatār deciding for
+// them per organization. One compact row per item; explanations in tooltips.
+// Run: node web/profile-personal.browser.test.cjs   (PERSONAL_SCREENSHOTS=<dir> also saves a screenshot)
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
+
+(async () => {
+  const browser = await launch();
+  const shots = process.env.PERSONAL_SCREENSHOTS;
+  if (shots) fs.mkdirSync(shots, { recursive: true });
+  try {
+    const project = { id: 'p', organizationId: 'o', name: 'Website', config: {} };
+    let items = [
+      { id: 'vi1', type: 'login', label: 'GitHub', domains: ['github.com'], username: 'ada', fields: ['password'], ownerUserId: 'u',
+        sharing: { visibility: 'organization', ownTasks: 'allow', decides: 'me', people: { u2: 'use' } }, peopleNames: { u2: 'Jane' } },
+      { id: 'vi2', type: 'api-key', label: 'OpenAI key', domains: ['api.openai.com'], fields: ['apiKey'], ownerUserId: 'u',
+        sharing: { visibility: 'private', ownTasks: 'ask', decides: 'avatar' } },
+    ];
+    const posts = [];
+    let avatarPut;
+    const context = await browser.newContext({ serviceWorkers: 'block', viewport: { width: 1280, height: 900 } });
+    await fakeConsole(context, { project, async api(p, request) {
+      if (p === '/api/user/vault/items' && request.method() === 'POST') {
+        const body = JSON.parse(request.postData());
+        posts.push(body);
+        items = items.map((item) => item.id === body.id ? { ...item, sharing: { ...item.sharing, ...body.sharing } } : item);
+        return items.find((item) => item.id === body.id);
+      }
+      if (p === '/api/user/vault/items') return items;
+      if (p === '/api/user/personal-avatars' && request.method() === 'PUT') { avatarPut = JSON.parse(request.postData()); return { ok: true }; }
+      if (p === '/api/user/personal-avatars') return { organizations: [
+        { organizationId: 'o', name: 'Acme', avatarId: 'tA', candidates: [{ id: 'tA', name: 'My reviewer', num: 7 }] },
+        { organizationId: 'o2', name: 'Side project', candidates: [] },
+      ] };
+      if (p === '/api/user/app-grants') return { grants: [], levels: [] };
+    } });
+    context.setDefaultTimeout(8000);
+    const page = await context.newPage();
+    const errors = [];
+    page.on('pageerror', (error) => { errors.push(error.message); console.error('page:', error.stack); });
+    await page.goto('http://console.test/profile');
+    const card = page.locator('#profile-personal');
+    await card.locator('.personal-row').first().waitFor();
+
+    // One row per item, its sites and username beside its name; Jane answered "Always".
+    assert.deepEqual(await card.locator('.personal-row .personal-name').allTextContents(), ['GitHub', 'OpenAI key']);
+    const github = card.locator('.personal-row[data-pi="vi1"]');
+    assert.match(await github.textContent(), /github\.com · ada/);
+    assert.equal(await github.locator('.personal-people .chip').innerText().then((t) => t.replace('×', '').trim()), 'Jane');
+    // Each item's sharing as three selects; the private one shows what it was saved with.
+    const openai = card.locator('.personal-row[data-pi="vi2"]');
+    assert.equal(await openai.locator('select[data-sharing="visibility"]').inputValue(), 'private');
+    assert.equal(await openai.locator('select[data-sharing="ownTasks"]').inputValue(), 'ask');
+    assert.equal(await openai.locator('select[data-sharing="decides"]').inputValue(), 'avatar');
+    // Explanations live in tooltips, not on the page.
+    assert.ok((await github.locator('select[data-sharing="visibility"]').getAttribute('title')).length > 20, 'the visibility select explains itself on hover');
+
+    // The Avatār per organization; none of one's own yet says so.
+    const avatars = card.locator('.personal-avatars');
+    await avatars.locator('select[data-avatar-org="o"]').waitFor();
+    assert.equal(await avatars.locator('select[data-avatar-org="o"]').inputValue(), 'tA');
+    assert.match(await avatars.textContent(), /Side project\s*No Avatār of yours yet/);
+
+    if (shots) await card.screenshot({ path: path.join(shots, 'profile-personal.png') });
+
+    // Changing a select saves only that part of the sharing.
+    await github.locator('select[data-sharing="visibility"]').selectOption('private');
+    await page.waitForFunction(() => document.querySelector('.personal-row[data-pi="vi1"] select[data-sharing="visibility"]')?.value === 'private');
+    assert.deepEqual(posts.at(-1), { id: 'vi1', sharing: { visibility: 'private' } });
+    // Choosing "None: ask me" clears the Avatār.
+    await avatars.locator('select[data-avatar-org="o"]').selectOption('');
+    await page.waitForFunction(() => true);
+    for (let i = 0; i < 50 && !avatarPut; i++) await page.waitForTimeout(20);
+    assert.deepEqual(avatarPut, { organizationId: 'o', avatarId: null });
+
+    assert.deepEqual(errors, []);
+    await context.close();
+    console.log('profile personal ok');
+  } finally {
+    await browser.close();
+  }
+})().catch((error) => { console.error(error); process.exit(1); });
