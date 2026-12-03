@@ -17,9 +17,9 @@ import type { PaymentRegistry } from './payments.js';
  *    connection, per-world service value or model key the task received;
  *  - `card:<cardId>` — a payment card filled for the task (resolved through its
  *    payment rail, since an issuer's card is not in the vault);
- *  - `reference:<managerId>:<field>:<type>:<ref>` — a vault item's value read
- *    live from a linked password manager (password-managers.ts): it is stored
- *    nowhere, so the scrubber fetches it again, into its own memory only;
+ *    (A value read live from a password manager is kept for the task that used
+ *    it as such a handle, `reference-use:<intent>:…`, until the task ends:
+ *    vault-items.ts keepForTask, so scrubbing never depends on the manager.)
  *  - `task:<intentId>` — everything another task received, for a fork that
  *    carries that task's conversation.
  *
@@ -42,7 +42,7 @@ type RefStore = {
  * one conversation (the Confirm agent's session is the intent's), so what one
  * received is scrubbed from all of them, and a turn finds them under the
  * intent it already knows, with no extra read. */
-async function intentOf(store: Pick<RefStore, 'getTask'>, taskId: string): Promise<string> {
+export async function intentOf(store: Pick<RefStore, 'getTask'>, taskId: string): Promise<string> {
   return (store.getTask ? (await store.getTask(taskId))?.intentId : undefined) ?? taskId;
 }
 
@@ -193,8 +193,7 @@ function luhn(digits: string): boolean {
 }
 
 export interface SecretSources {
-  /** With `kvGet`, also what recorded password-manager references point at. */
-  store: Pick<Store, 'kvEntries'> & Partial<Pick<Store, 'kvGet'>>;
+  store: Pick<Store, 'kvEntries'>;
   broker?: Pick<CredentialBroker, 'resolve'>;
   /** A filled card's details, from its payment rail. */
   cardDetails?: (cardId: string) => Promise<{ number?: string } | undefined>;
@@ -219,10 +218,6 @@ export async function secretScope(store: Pick<Store, 'getTask'>, taskId: string,
 
 const RETRY_MS = 30_000;
 const REREAD_MS = 20_000;
-/** A reference is read from its password manager, whose reads are rate
- * limited (a 1Password service account: about a thousand an hour), so it is
- * read again for rotation rarely. */
-const REFERENCE_REREAD_MS = 10 * 60_000;
 const MAX_TASKS = 64;
 
 /**
@@ -273,8 +268,7 @@ export class TaskSecrets {
         // A card never changes; a handle can (an MCP access token is refreshed
         // into the world, an item is rotated), so it is read again now and then.
         // Earlier values stay scrubbed.
-        const reread = ref.startsWith('handle:') ? REREAD_MS : ref.startsWith('reference:') ? REFERENCE_REREAD_MS : undefined;
-        if (at !== undefined && (reread === undefined || Date.now() - at < reread)) continue;
+        if (at !== undefined && (!ref.startsWith('handle:') || Date.now() - at < REREAD_MS)) continue;
         if ((this.retryAt.get(ref) ?? 0) > Date.now()) continue;
         try {
           for (const value of await this.resolve(ref)) this.scrubber.add(...secretValues(value));
@@ -293,12 +287,6 @@ export class TaskSecrets {
       const handle = ref.slice(7);
       if (!this.sources.broker) throw new Error('no credential broker');
       return [await this.sources.broker.resolve(handle, { caps: [`use-credential:${handle}`] })];
-    }
-    if (ref.startsWith('reference:')) {
-      const { store, broker } = this.sources;
-      if (!broker || !store.kvGet) throw new Error('no credential broker');
-      const { readRecordedReference } = await import('./password-managers.js');
-      return [await readRecordedReference(store as Pick<Store, 'kvGet'>, broker as CredentialBroker, ref)];
     }
     if (ref.startsWith('card:')) {
       if (!this.sources.cardDetails) throw new Error('no payment rail');

@@ -15,7 +15,7 @@ import { ProfileResolver, seedProfiles } from '../agent/profiles.js';
 import { TokenAuthority, connectLiveAuthority } from '../platform/tokens.js';
 import { AuthorizationService } from '../platform/authorization.js';
 import { credentialApproverCheck } from '../platform/owner-authority.js';
-import { connectVaultApprovers } from '../autonomy/vault-items.js';
+import { connectVaultApprovers, connectReferenceCopies } from '../autonomy/vault-items.js';
 import { CLOUD_WORLD_PROVIDERS, WorldProviderConnectionService } from '../world/connections.js';
 import { E2BWorldProvider } from '../world/e2b.js';
 import { DaytonaWorldProvider } from '../world/daytona.js';
@@ -64,6 +64,8 @@ export async function createExecutionServices(input: {
   connectLiveAuthority(tokens, authorization);
   // A credential allowed "for this task" holds while its person could allow it again.
   connectVaultApprovers(credentialApproverCheck(authorization));
+  // A finished task's copies of password-manager values it used are deleted (vault-items.ts).
+  connectReferenceCopies(broker);
   const providerConnections = new WorldProviderConnectionService(store, broker);
   if (bootstrap) await providerConnections.importEnvironment();
   const referenceKeys = await WorldReferenceKeys.create(broker, bootstrap);

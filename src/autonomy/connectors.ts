@@ -539,6 +539,13 @@ function onePasswordField(field: any, target: VaultFieldName): boolean {
   return false;
 }
 
+/** A reference into a linked password manager (password-managers.ts) holds
+ * no secret here and is never written to another store. */
+async function refuseReference(items: VaultItems, itemId: string): Promise<void> {
+  const item = await items.get(itemId);
+  if (item?.reference) throw new ValidationError(`“${item.label}” is read live from its password manager and is never copied into another store`);
+}
+
 export function categoryType(category: string): VaultItemType {
   switch (category) {
     case 'API_CREDENTIAL':
@@ -1962,6 +1969,7 @@ export class Connectors {
     const writeId = randomUUID();
     return this.store.transaction(async () => {
     await this.lockVault();
+    await refuseReference(this.items, itemId);
     const existing = (await this.pendingWrites()).find(
       (entry) => entry.connector === name && entry.itemId === itemId && entry.field === field,
     );
@@ -2173,6 +2181,7 @@ export class Connectors {
     const item = (await this.items.get(itemId));
     if (!item) throw new Error(`no vault item ${itemId}`);
     if (item.type === 'session') throw new Error('a saved browser session stays in the vault: it expires and rotates, so it is not written to other stores');
+    await refuseReference(this.items, itemId);
     if (item.provenance.source.startsWith('import:')) {
       throw new Error('this item came from a one-way file import; write-back to the imported file is unavailable');
     }
@@ -2308,6 +2317,8 @@ export class Connectors {
   > {
     const item = (await this.items.get(itemId));
     if (!item) return undefined;
+    // A password manager's value lives there alone: never pushed to another store.
+    if (item.reference) return undefined;
     // File imports are snapshots, not bindings. Their vendor item IDs exist
     // solely to make a later file import idempotent and must never be routed to
     // any connector, including through legacy or accidentally-added bindings.

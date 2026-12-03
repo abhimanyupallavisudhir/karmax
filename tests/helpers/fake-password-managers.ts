@@ -25,8 +25,13 @@ export function fakeManagers() {
   };
   const revoked = new Set<string>();
   let unreachable = false;
+  /** While set, signing in never answers (a hung login). */
+  let hang = false;
+  /** A failure of no known kind, whose message the SDK made up. */
+  let odd: string | undefined;
   const reads: string[] = [];
   const guard = (token: string) => {
+    if (odd) throw new Error(odd);
     if (unreachable) throw new Error('fetch failed: getaddrinfo ENOTFOUND my.1password.com');
     if (revoked.has(token)) throw new Error('error initializing client: Validation: (failed to session.Init), Server: (Unauthorized): service account token revoked');
   };
@@ -84,12 +89,15 @@ export function fakeManagers() {
     };
   };
   const sdks: Partial<ManagerSdks> = {
-    onePassword: async (token) => onePassword(token),
+    onePassword: (token) => hang ? new Promise<never>(() => {}) : Promise.resolve().then(() => onePassword(token)),
     bitwarden: async (token) => bitwarden(token),
   };
   return {
     sdks, values, reads,
     revoke: (token: string) => { revoked.add(token); },
+    restore: (token: string) => { revoked.delete(token); },
+    setHang: (hung: boolean) => { hang = hung; },
+    failOddly: (message: string | undefined) => { odd = message; },
     setUnreachable: (down: boolean) => { unreachable = down; },
   };
 }
