@@ -351,7 +351,14 @@ jobs:
             -T /usr/bin/codesign -T /usr/bin/security
           rm -f "$RUNNER_TEMP/distribution.p12"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
-          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          # Keep the user's keychains in the search list, ours first (bash 3.2: no mapfile).
+          keychains=("$keychain")
+          while IFS= read -r line; do
+            line="${line//\"/}"
+            line="${line#"${line%%[![:space:]]*}"}"
+            if [ -n "$line" ]; then keychains+=("$line"); fi
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "${keychains[@]}"
           security find-identity -v -p codesigning "$keychain"
           echo "SIGNING_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
           ASC_KEY_ID="$APPSTORE_API_KEY_ID" ASC_ISSUER_ID="$APPSTORE_API_ISSUER_ID" ASC_KEY_PATH="$API_KEY_PATH" \
