@@ -32331,7 +32331,7 @@ function personalItemRow(item) {
   const sites = [...(item.domains || []), item.username].filter(Boolean).join(' · ');
   const attr = `data-pi="${esc(item.id)}"`;
   return `<div class="setting-row personal-row" ${attr}>
-    <span class="setting-label">${VAULT_TYPE_ICON[item.type] || ''}<span class="personal-name">${esc(item.label)}</span>${sites ? ` <span class="setting-muted">${esc(sites)}</span>` : ''}</span>
+    <span class="setting-label">${VAULT_TYPE_ICON[item.type] || ''}<span class="personal-what"><span class="personal-name" title="${esc(item.label)}">${esc(item.label)}</span>${sites ? `<span class="personal-sites setting-muted" title="${esc(sites)}">${esc(sites)}</span>` : ''}</span></span>
     <span class="setting-value">${personalSharingSelects(item.sharing, attr)}${personalPeopleHtml(item.sharing, attr, item.peopleNames)}</span>
     <span class="setting-actions">
       ${item.fields?.length ? `<button type="button" class="btn sm icon-btn" ${attr} data-pi-reveal aria-label="Show ${esc(item.label)}" title="Show the secret">👁</button>` : ''}
@@ -32344,7 +32344,7 @@ async function hydratePersonalItems() {
   const box = $('#profile-personal .personal-items');
   if (!box) return;
   let items;
-  try { items = await api('/api/user/vault/items'); }
+  try { items = await api('/api/user/vault/items'); if (!Array.isArray(items)) items = []; }
   catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
   box.innerHTML = items.length ? items.map(personalItemRow).join('') : '<div class="queue-empty">None yet.</div>';
   const save = async (id, body, control) => {
@@ -32381,7 +32381,7 @@ async function hydratePersonalAvatars() {
   const box = $('#profile-personal .personal-avatars');
   if (!box) return;
   let organizations;
-  try { ({ organizations } = await api('/api/user/personal-avatars')); }
+  try { ({ organizations = [] } = await api('/api/user/personal-avatars') ?? {}); }
   catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
   box.innerHTML = organizations.length ? organizations.map((org) => `<div class="setting-row">
     <span class="setting-label">${esc(org.name)}</span>
