@@ -824,6 +824,7 @@
   "tests/task-secrets.test.ts": 0.6,
   "tests/task-start-critical-path.test.ts": 7.9,
   "tests/task-status-changed.test.ts": 1.1,
+  "tests/task-status.test.ts": 8,
   "tests/task-templates.browser.test.ts": 3.3,
   "tests/task-templates.test.ts": 0.3,
   "tests/task-todos-asks.test.ts": 3.6,
