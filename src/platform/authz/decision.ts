@@ -25,6 +25,8 @@ export interface Decision {
   whoCanGrant?: string[];
   /** The same, in words ("Ada Owner or Grace Admin"). */
   whoCanGrantText?: string;
+  /** Refused: the refusal in one line, when it reads better than its failed steps ("only Ada can decide use of their “GitHub”"). */
+  summary?: string;
 }
 
 export const allowed = (...reasons: Reason[]): Decision => ({ allow: true, reasons });
@@ -42,4 +44,14 @@ export function explainText(decision: Decision): string {
   const tail = decision.allow ? 'allowed'
     : `refused${decision.whoCanGrantText ? ` — ${decision.whoCanGrantText} can` : ''}`;
   return `${path}${path ? ' ' : ''}→ ${tail}`;
+}
+
+/** A recorded principal as a reference `explain` fills in: `user:a` → `{user:a}`, `avatar:b` → `{avatar:b}`, a task's agent → its task. */
+export function principalRef(principal: string | undefined): string {
+  if (!principal) return 'someone';
+  const [kind, id] = [principal.slice(0, principal.indexOf(':')), principal.slice(principal.indexOf(':') + 1)];
+  if (kind === 'user' || kind === 'avatar') return `{${kind}:${id}}`;
+  if (kind === 'task-agent' || kind === 'task') return `{task:${id.split(':')[0]}}'s agent`;
+  if (kind === 'system') return 'tavya';
+  return principal;
 }

@@ -404,7 +404,7 @@ describe('gateway request scope for bare-id routes', () => {
       { method: 'POST', headers: { authorization: `Bearer ${bearer}`, 'content-type': 'application/json' }, body: JSON.stringify({ action: 'dismiss' }) });
     const own = await resolve(agent);
     expect(own.status).toBe(403);
-    expect(await own.json()).toMatchObject({ error: 'an agent cannot dismiss its own request' });
+    expect(await own.json()).toMatchObject({ error: 'An agent cannot dismiss its own request.' });
 
     const approver = (await tokens.mintPrincipal('user:a', ['task:read', 'credential:read', 'credential:write'], mine, 60_000, acmeId)).token;
     const viewUrl = `${base}/api/tasks/${task.id}`;

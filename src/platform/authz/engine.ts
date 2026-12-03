@@ -16,7 +16,7 @@
  */
 import type { Store } from '../../store/db.js';
 import type { AuthorizationService } from '../authorization.js';
-import type { Capability } from '../capabilities.js';
+import { allows, type Capability } from '../capabilities.js';
 import { CapabilityError } from '../errors.js';
 import type { ScopedToken, TokenAuthority } from '../tokens.js';
 import { allowed, refused, step, type Decision } from './decision.js';
@@ -45,6 +45,7 @@ export interface RuleContext { scope: Scope }
 export class AuthorizationEngine {
   readonly stats: EngineStats = { calls: 0, totalMs: 0, maxMs: 0, byAction: {} };
   private rules = new Map<string, Rule<any>>();
+  private requestRules = new Map<string, Rule<any>>();
 
   constructor(readonly deps: EngineDeps) {}
 
@@ -57,6 +58,14 @@ export class AuthorizationEngine {
     this.rules.set(kind, rule as Rule<any>);
     return this;
   }
+
+  /** Teach the engine who decides one more kind of request (`decide-request` with this `type`). */
+  registerRequest<A>(type: string, rule: Rule<A>): this {
+    this.requestRules.set(type, rule as Rule<any>);
+    return this;
+  }
+
+  requestRule(type: string): Rule<any> | undefined { return this.requestRules.get(type); }
 
   /** The principal a bearer is, verified now; undefined when it is not valid. */
   async principal(bearer: string): Promise<Principal | undefined> {
@@ -99,6 +108,18 @@ export class AuthorizationEngine {
     return decision;
   }
 
+  /** A refusal's 403 message, in words `reader` may see (#1102). */
+  async refusal(reader: Principal | undefined, decision: Decision): Promise<string> {
+    const { refusalMessage } = await import('./explain.js');
+    return refusalMessage(this, reader, decision);
+  }
+
+  /** The decision path in words, for `reader` (`GET /api/authorization/explain`). */
+  async explain(reader: Principal | undefined, decision: Decision) {
+    const { explain } = await import('./explain.js');
+    return explain(this, reader, decision);
+  }
+
   /**
    * The capability step, in its historical shape: whether the bearer holds
    * `capability` in `scope` now. Every caller that only needs that asks here.
@@ -117,6 +138,39 @@ export class AuthorizationEngine {
   /** Whether the bearer holds `capability` in `scope` (a flag for the console, or a guard). */
   async can(bearer: string, capability: Capability, scope?: Scope): Promise<boolean> {
     return (await this.check(bearer, capability, scope)).ok;
+  }
+
+  /**
+   * The organization's members who now hold every capability of any one of
+   * `alternatives` (in its project, else organization-wide), as principals:
+   * who could decide or grant something, for `whoCanGrant`.
+   */
+  async holders(organizationId: string, alternatives: Array<{ capabilities: Capability[]; projectId?: string }>): Promise<string[]> {
+    const { store, authorization } = this.deps;
+    if (!store || !authorization) return [];
+    const holders: string[] = [];
+    for (const { userId } of await store.listOrganizationMemberships(organizationId)) {
+      for (const { capabilities, projectId } of alternatives) {
+        const held = await authorization.capabilities(`user:${userId}`, projectId, organizationId);
+        if (capabilities.every((capability) => allows(held, capability))) { holders.push(`user:${userId}`); break; }
+      }
+    }
+    return holders;
+  }
+
+  /** Principals in words: "Ada Owner, Grace Admin or 3 others". */
+  async names(principals: string[]): Promise<string | undefined> {
+    if (!this.deps.store || !principals.length) return undefined;
+    const { decidersText } = await import('../decision-maker.js');
+    return decidersText(this.deps.store, principals);
+  }
+
+  /** A refusal completed with who could allow it (only computed for refusals: it reads every member). */
+  async withGrantors(decision: Decision, principals: () => Promise<string[]>): Promise<Decision> {
+    if (decision.allow) return decision;
+    const whoCanGrant = decision.whoCanGrant ?? await principals();
+    const whoCanGrantText = decision.whoCanGrantText ?? await this.names(whoCanGrant);
+    return { ...decision, ...(whoCanGrant.length ? { whoCanGrant } : {}), ...(whoCanGrantText ? { whoCanGrantText } : {}) };
   }
 
   private async capability(principal: Principal, capability: Capability, scope: Scope): Promise<Decision> {

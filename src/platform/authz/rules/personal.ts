@@ -26,6 +26,8 @@ export interface DecidePersonal {
   avatarDecides?: boolean;
   /** The item, for words: "their “GitHub” login". */
   label?: string;
+  /** What is decided, for words: "use of" (default), "payments on". */
+  what?: string;
 }
 
 export type PersonalDeciderStore = Pick<Store, 'hasOrganizationMembershipAsync' | 'getTask'>;
@@ -36,23 +38,24 @@ export async function judgePersonal(store: PersonalDeciderStore, principal: Pick
   const { owner, organizationId } = action;
   const item = action.label ? `their “${action.label}”` : 'their own item';
   const who = `{user:${owner}}`;
-  const missing = { text: `${who}'s own decision (or the Avatār they chose)` };
+  const headline = `only ${who} (or the Avatār they chose) can decide ${action.what ?? 'use of'} ${item}`;
+  const missing = { text: headline };
   if (principal.id === `user:${owner}`) {
     if (await store.hasOrganizationMembershipAsync(organizationId, owner))
       return { ...allowed(step('owner', true, `${who} decides ${item} as its owner`)), decider: 'owner' };
-    return refused([step('owner.member', false, `${who} is no longer a member of {organization:${organizationId}}`)], missing, [`user:${owner}`]);
+    return { ...refused([step('owner.member', false, `${who} is no longer a member of {organization:${organizationId}}`)], missing, [`user:${owner}`]), summary: headline };
   }
   if (!principal.id.startsWith('avatar:'))
-    return refused([step('owner', false, `only ${who} (or the Avatār they chose) decides ${item}`)], missing, [`user:${owner}`]);
+    return { ...refused([step('owner', false, headline)], missing, [`user:${owner}`]), summary: headline };
   const chosen = await personalAvatar();
   const avatarId = principal.id.slice('avatar:'.length);
   if (chosen?.id !== avatarId)
-    return refused([step('owner.avatar', false, `{avatar:${avatarId}} is not the Avatār ${who} chose for their personal items`)], missing, [`user:${owner}`]);
+    return { ...refused([step('owner.avatar', false, `{avatar:${avatarId}} is not the Avatār ${who} chose for their personal items`)], missing, [`user:${owner}`]), summary: headline };
   const params = principal.taskId ? (await store.getTask(principal.taskId))?.params as Record<string, any> | undefined : undefined;
   if (params?._avatarRole !== 'decide' || params?._authorization?.calledFor !== owner)
-    return refused([step('owner.avatar.fork', false, `this fork of {avatar:${avatarId}} was not started by tavya to decide for ${who}`)], missing, [`user:${owner}`]);
+    return { ...refused([step('owner.avatar.fork', false, `this fork of {avatar:${avatarId}} was not started by tavya to decide for ${who}`)], missing, [`user:${owner}`]), summary: headline };
   if (action.avatarDecides === false)
-    return refused([step('owner.avatar.allowed', false, `${item} is decided by ${who} alone, not their Avatār`)], missing, [`user:${owner}`]);
+    return { ...refused([step('owner.avatar.allowed', false, `${item} is decided by ${who} alone, not their Avatār`)], missing, [`user:${owner}`]), summary: headline };
   return { ...allowed(step('owner.avatar', true, `{avatar:${avatarId}} decides ${item} for ${who}, who chose it`)), decider: 'avatar' };
 }
 
