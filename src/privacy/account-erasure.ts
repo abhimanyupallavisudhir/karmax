@@ -198,6 +198,9 @@ export class AccountErasureService {
           for (const row of await this.store.kvEntries(prefix)) await this.store.kvDelete(row.key);
         // The password managers they linked (wiki features/personal-items § Password managers).
         await deleteOwnerManagers(this.store, this.broker, { userId });
+        // Their own payment cards (wiki features/personal-items § Cards): the
+        // rows go; the details go with the shred below; payments stay in the ledger.
+        await this.store.deleteUserCards(userId);
         // Crypto-shred everything else the user owns in the vault (SS-1).
         await this.broker.destroyScope(userScope(userId));
       });

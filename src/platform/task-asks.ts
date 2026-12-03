@@ -9,9 +9,10 @@ import type { RequestRecord } from '../domain/task-asks.js';
 import type { RequestKind } from '../domain/decision-kinds.js';
 import { ELICITATION_PREFIX, type McpElicitation } from './mcp-elicitations.js';
 import { personalAskText } from '../domain/personal-items.js';
+import { personalSpendAsk } from './personal-owner.js';
 
 /** A task's spend request as the to-do list reads it (Store.taskSpendRequests). */
-export interface SpendRequestRow { id: string; amount: number; currency: string; merchant?: string; why?: string;
+export interface SpendRequestRow { id: string; taskId?: string; cardId?: string; amount: number; currency: string; merchant?: string; why?: string;
   status: string; resolvedBy?: string; createdAt: number; updatedAt: number }
 
 /** Each request kind's record, for the reader's decision (KarmaxApi.decideTaskRequest). */
@@ -116,7 +117,11 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     const person = request.resolvedBy && !String(request.resolvedBy).startsWith('system');
     if (!asked && !person) continue;
     const amount = money(request.amount, request.currency) + (request.merchant ? ` at ${request.merchant}` : '');
-    await push({ kind: 'spend', id: request.id, title: request.status === 'needs_funding' ? `Fund the card for ${amount}` : `Approve ${amount}`,
+    // A person's card: whose it is, in the ask (wiki features/personal-items § Cards).
+    const card = request.cardId ? await store.getCard(request.cardId).catch(() => undefined) : undefined;
+    const title = card?.scope === 'user' && request.status !== 'needs_funding' ? await personalSpendAsk(store, { ...request, taskId }, card)
+      : request.status === 'needs_funding' ? `Fund the card for ${amount}` : `Approve ${amount}`;
+    await push({ kind: 'spend', id: request.id, title,
       ...(request.why ? { why: request.why } : {}),
       state: asked ? 'open' : request.status === 'expired' || request.status === 'canceled' ? 'closed' : 'done',
       ...(!asked && person ? { decidedBy: actor(request.resolvedBy), decidedAt: request.updatedAt } : {}),

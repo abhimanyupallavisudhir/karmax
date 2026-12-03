@@ -71,6 +71,7 @@ export const TOOL_NOTES: Readonly<Record<string, ToolNote>> = {
   search_connection_tools: reads('Search an app’s tools', { openWorld: true }),
   // An app's tool may do anything the account can, deletions included.
   execute_connection_tool: removes('Run an app’s tool', { openWorld: true }),
+  list_payments: reads('List payment cards'),
   list_credentials: reads('List available credentials'),
   request_credential: changes('Ask for a credential'),
   get_credential: reads('Read a credential'),

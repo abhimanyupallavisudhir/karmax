@@ -7,7 +7,8 @@
  * never do.
  */
 import type { Avatar } from '../domain/types.js';
-import { possessive } from '../domain/personal-items.js';
+import { personalAskText, possessive } from '../domain/personal-items.js';
+import { formatMinorUnits } from '../util/currency.js';
 import { personalAvatarId, personalAvatarKey } from '../autonomy/personal-avatars.js';
 import type { Store } from '../store/db.js';
 import { avatarAllows, avatarEnabled } from './avatars.js';
@@ -63,4 +64,17 @@ export async function personalDecider(store: AvatarStore, caller: ScopedToken, o
 export async function ownerOnlyText(store: Pick<Store, 'userDisplayName'>, owner: string, label: string, what = 'use of'): Promise<string> {
   const name = (await store.userDisplayName(owner)) ?? 'its owner';
   return `Only ${name} (or the Avatār they chose) can decide ${what} their “${label}”: it is ${possessive(name)} own.`;
+}
+
+/** "Let Jane’s task #42 pay 12.00 USD at example.com with Abhimanyu’s Visa?":
+ * a spend on a person's card, as it is asked of them (and shown to anyone). */
+export async function personalSpendAsk(store: Pick<Store, 'userDisplayName' | 'getTask' | 'taskPersonUserId'>,
+  request: { taskId: string; amount: number; currency: string; merchant?: string | null }, card: { scopeId?: string; label: string }): Promise<string> {
+  const task = await store.getTask(request.taskId);
+  const requester = await store.taskPersonUserId(request.taskId);
+  const code = String(request.currency || 'usd').toUpperCase();
+  const money = `${formatMinorUnits(request.amount, code)} ${code}${request.merchant ? ` at ${request.merchant}` : ''}`;
+  return personalAskText({ requester: requester ? (await store.userDisplayName(requester)) ?? undefined : undefined,
+    taskNum: task?.num ?? request.taskId, owner: (card.scopeId && (await store.userDisplayName(card.scopeId))) || 'its owner',
+    label: card.label, verb: `pay ${money} with` });
 }

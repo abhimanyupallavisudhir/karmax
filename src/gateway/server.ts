@@ -54,7 +54,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { WebSocket as WebSocketClient, WebSocketServer } from 'ws';
 import type { Client } from '@temporalio/client';
-import { KarmaxApi, CapabilityError, ValidationError } from '../platform/api.js';
+import { KarmaxApi, CapabilityError, NotFoundError, ValidationError } from '../platform/api.js';
 import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PushSubscriptionRecord, TaskRecord, TaskView, WorldProviderConnection } from '../domain/types.js';
 import { BRAND_FILES, brandIconOf, isBrandIcon, isSkin, isTaskList, siteNameError, siteNameOf, skinOf, taskListOf, BRAND } from '../domain/brand.js';
 import { Store } from '../store/db.js';
@@ -329,6 +329,11 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/user\/vault\/items(?:\/[^/]+(?:\/reveal)?)?$/.test(p) || p === '/api/user/personal-avatars') return 'none';
   if (/^\/api\/user\/connections(?:\/[^/]+)?$/.test(p)) return 'none';
   if (/^\/api\/user\/password-managers(?:\/[^/]+(?:\/items)?)?$/.test(p)) return 'none';
+  if (/^\/api\/user\/cards(?:\/[^/]+)?$/.test(p)) return 'none';
+  // A spend is decided by who decides its card: payment:write for an
+  // organization's or project's, only its owner for a person's (the handler checks).
+  if (/^\/api\/payments\/requests\/[^/]+\/(?:approve|deny|route)$/.test(p)
+    || /^\/api\/organizations\/[^/]+\/payments\/requests\/[^/]+\/(?:approve|deny)$/.test(p)) return 'none';
   // A person's own chat accounts (src/integrations/chat-links.ts): the handler
   // takes the human subject; linking needs the person themself.
   if (p === '/api/chat-links' || p === '/api/chat-links/pending' || /^\/api\/user\/chat-links(?:\/[^/]+)?$/.test(p)) return 'none';
@@ -7795,33 +7800,11 @@ export class Gateway {
           const organizationId = task ? (await store.getProject(task.projectId))?.organizationId : undefined;
           if (!request || request.taskId !== taskId || request.organizationId !== organizationId)
             return this.json(res, 404, { error: 'spend request not found for this task' });
-          const paymentPermission = (await this.deps.tokens.check(token, 'payment:write',
-            { organizationId, projectId: task?.projectId, taskId }));
-          if (!paymentPermission.ok)
-            return this.json(res, 403, { error: paymentPermission.reason ?? 'missing capability payment:write' });
-          if (!this.deps.paymentRegistry && !this.deps.payments)
-            return this.json(res, 503, { error: 'payments are unavailable' });
-          const { BudgetService } = await import('../autonomy/payments.js');
-          const budget = new BudgetService(store, this.deps.paymentRegistry ?? this.deps.payments!);
-          const waiting = ['pending_approval', 'needs_funding'].includes(request.status);
-          const principal = actorPrincipal(callerIdentity.actor);
-          // Either answers a request already decided with its outcome, changing nothing.
-          const result = action.operation === 'deny'
-            ? (await budget.deny(request.id, principal))
-            : await budget.approve(request.id, principal);
-          // A page that still showed the buttons (another tab, a second click)
-          // tells the agent nothing twice (#960).
-          if (!waiting) return this.json(res, 200, { kind: 'payment', result, resumed: false, alreadyResolved: true });
-          let resumed = false;
-          if (result.status === 'granted') {
-            resumed = await api.signalTask(token, taskId, 'followUp',
-              `Payment request ${request.id} is approved and ready. Continue the purchase using the same request.`)
-              .then(() => true, () => false);
-          }
-          // Its buttons are settled now (withSpendResolutions): every open page re-reads.
-          // This POST sends no change notice (task:review:execute), so an event carries it.
-          await this.emitTaskEvent({ taskId, type: 'review.updated', ts: Date.now(), payload: { requestId: request.id } });
-          return this.json(res, 200, { kind: 'payment', result, resumed });
+          // Who decides it is its card's (decideSpend); a page that still showed
+          // the buttons (another tab, a second click) tells the agent nothing twice (#960).
+          const decided = await this.decideSpend(token, authRecord!, callerIdentity, request,
+            action.operation === 'deny' ? 'deny' : 'approve', { always: action.operation === 'always' });
+          return this.json(res, decided.status, decided.status === 200 ? { kind: 'payment', ...decided.body } : decided.body);
         }
         const handle = worldHandleForView(view, taskId, task ? (await store.effectiveProjectConfig(task.projectId)) : undefined);
         if (action.kind === 'open') {
@@ -8777,26 +8760,24 @@ export class Gateway {
       const paymentTransactions = p.match(/^\/api\/organizations\/([^/]+)\/payments\/transactions$/);
       if (paymentTransactions && method === 'GET')
         return this.json(res, 200, (await store.listPaymentTransactions(paymentTransactions[1]!)));
-      const paymentResolve = p.match(/^\/api\/organizations\/([^/]+)\/payments\/requests\/([^/]+)\/(approve|deny)$/);
+      // A spend's decision (approve | deny), and routing one on a person's card to its owner.
+      const paymentResolve = p.match(/^\/api\/organizations\/([^/]+)\/payments\/requests\/([^/]+)\/(approve|deny)$/)
+        ?? p.match(/^\/api\/payments\/requests\/()([^/]+)\/(approve|deny|route)$/);
       if (paymentResolve && method === 'POST') {
         const request = (await store.getPaymentSpendRequest(paymentResolve[2]!));
-        if (!request || request.organizationId !== paymentResolve[1])
+        const caller = authRecord!;
+        // Without an organization in the path, who may decide is all decideSpend asks.
+        if (!request || (paymentResolve[1] && request.organizationId !== paymentResolve[1]))
           return this.json(res, 404, { error: 'spend request not found in this organization' });
-        const { BudgetService } = await import('../autonomy/payments.js');
-        if (!this.deps.paymentRegistry && !this.deps.payments)
-          return this.json(res, 503, { error: 'payments are unavailable' });
-        const budget = new BudgetService(store, this.deps.paymentRegistry ?? this.deps.payments!);
-        const principal = actorPrincipal(callerIdentity.actor);
-        const result = paymentResolve[3] === 'approve'
-          ? await budget.approve(request.id, principal)
-          : (await budget.deny(request.id, principal));
-        let resumed = false;
-        if (result.status === 'granted') {
-          resumed = await api.signalTask(token, request.taskId, 'followUp',
-            `Payment request ${request.id} is approved and ready. Continue the purchase using the same request.`)
-            .then(() => true, () => false);
+        if (paymentResolve[3] === 'route') {
+          const routed = await this.routeSpend(caller, request);
+          return this.json(res, routed.status, routed.body);
         }
-        return this.json(res, 200, { ...result, resumed });
+        const b = await this.body(req);
+        const decided = await this.decideSpend(token, caller, callerIdentity, request, paymentResolve[3] as 'approve' | 'deny', { always: b.always === true });
+        const body = decided.body.result ? { ...(decided.body.result as object), resumed: decided.body.resumed,
+          ...(decided.body.alreadyResolved ? { alreadyResolved: true } : {}) } : decided.body;
+        return this.json(res, decided.status, body);
       }
 
       // Application connections. Derive tenant/task identity from the verified
@@ -10162,17 +10143,28 @@ export class Gateway {
         const cardOrg = authRecord?.organizationId ?? requestedScope.organizationId;
         if (pid && cardOrg && (await store.getProject(pid))?.organizationId !== cardOrg)
           return this.json(res, 404, { error: 'project not found in this organization' });
-        const { cardRemaining } = await import('../autonomy/payments.js');
+        const { cardRemaining, cardOwnerView, BudgetService } = await import('../autonomy/payments.js');
+        // A task's agent (`list_payments`): the cards its task reaches, people's
+        // own included, in the order tavya picks them, each saying whose it is
+        // (wiki features/personal-items § Cards). Anyone else: the organization's.
+        const callerTask = authRecord?.taskId && authRecord.taskId !== '*' ? await store.getTask(authRecord.taskId) : undefined;
+        const rails = this.deps.paymentRegistry ?? this.deps.payments;
+        const listed = callerTask && rails
+          ? (await new BudgetService(store, rails).describeCards({ projectId: callerTask.projectId, taskId: callerTask.id,
+            organizationId: cardOrg, capabilities: authRecord!.caps, participant: authRecord!.participant }))
+          : await __asyncCollections.map((await store.listCards(pid, cardOrg)), async (card) => ({ card, owner: await cardOwnerView(store, card) }));
         // `available` is not what is left on the card — on an issuing rail it is
         // the organization's whole balance. Report the ceiling and what has been
         // counted against it, so the surface cannot claim more than the cap.
-        return this.json(res, 200, (await __asyncCollections.map((await store.listCards(pid, cardOrg)), async (card) => {
+        return this.json(res, 200, (await __asyncCollections.map(listed, async ({ card, owner }) => {
           const spent = (await store.cardPaymentSpent(card.id));
           // An unregistered rail (a card left behind by a provider this
           // deployment no longer loads) still has a cap worth reporting.
           let enforces = true;
-          try { enforces = this.deps.paymentRegistry?.forCard(card).enforcesCardCap !== false; } catch {}
-          return { ...card, spent, remaining: cardRemaining(card, spent, enforces) };
+          try { enforces = card.scope === 'user' || this.deps.paymentRegistry?.forCard(card).enforcesCardCap !== false; } catch {}
+          // A person's card says only what a task may know of it.
+          const { sharing, ...shown } = card as typeof card & { sharing?: unknown };
+          return { ...(card.scope === 'user' ? shown : card), owner, spent, remaining: cardRemaining(card, spent, enforces) };
         })));
       }
       if (p === '/api/cards' && method === 'POST') {
@@ -10485,6 +10477,8 @@ export class Gateway {
       if (userConnection) return this.personalConnectionsRoute(req, res, method, callerIdentity, userConnection[1]);
       const userManager = p.match(/^\/api\/user\/password-managers(?:\/([^/]+)(\/items)?)?$/);
       if (userManager) return this.personalManagersRoute(req, res, method, url, callerIdentity, userManager);
+      const userCards = p.match(/^\/api\/user\/cards(?:\/([^/]+))?$/);
+      if (userCards) return this.personalCardsRoute(req, res, method, callerIdentity, userCards[1]);
 
       // Git profiles: a person's development identity lives at /api/user/…;
       // organization profiles remain a distinct service/automation credential.
@@ -12230,6 +12224,136 @@ export class Gateway {
     // Asked again although a person decided an earlier request: say why (indike-org #36).
     const reason = [decision.reason, raised.reason].filter(Boolean).join('; ');
     return raised.requestId ? { ...base, ...(reason ? { reason } : {}), requestId: raised.requestId } : base;
+  }
+
+  /**
+   * Approve or deny a waiting spend as `caller`. An organization's or a
+   * project's card is decided with `payment:write` there; a person's only by
+   * its owner — their own session or app grant — or the Avatār they chose
+   * for it, never organization authority (wiki features/personal-items §
+   * Cards); the asking task's parent may still decline it. `always` (a
+   * person's card) lets the asking task's person pay with it from now on.
+   */
+  private async decideSpend(token: string, caller: ScopedToken, identity: CallerIdentity, request: any,
+    decision: 'approve' | 'deny', opts: { always?: boolean } = {}): Promise<{ status: number; body: Record<string, unknown> }> {
+    const store = this.deps.store;
+    if (!this.deps.paymentRegistry && !this.deps.payments) return { status: 503, body: { error: 'payments are unavailable' } };
+    const { BudgetService } = await import('../autonomy/payments.js');
+    const card = request.cardId ? (await store.getCard(request.cardId)) as import('../autonomy/payments.js').Card | undefined : undefined;
+    const owner = card?.scope === 'user' ? card.scopeId : undefined;
+    let principal = actorPrincipal(identity.actor);
+    if (owner) {
+      const decider = await personalDecider(store, caller, owner, request.organizationId);
+      const decides = decider === 'owner' || (decider === 'avatar' && normalizeSharing(card!.sharing).decides === 'avatar');
+      const declines = decision === 'deny' && !!caller.taskId && caller.taskId !== '*'
+        && (await store.getTask(request.taskId))?.parentTaskId === caller.taskId;
+      if (!decides && !declines) return { status: 403, body: { error: await ownerOnlyText(store, owner, card!.label, 'payments on') } };
+      principal = decidingPrincipal(caller);
+    } else {
+      const permission = (await this.deps.tokens.check(token, 'payment:write',
+        { organizationId: request.organizationId, projectId: request.projectId, taskId: request.taskId }));
+      if (!permission.ok) return { status: 403, body: { error: permission.reason ?? 'missing capability payment:write' } };
+    }
+    const budget = new BudgetService(store, this.deps.paymentRegistry ?? this.deps.payments!);
+    const waiting = ['pending_approval', 'needs_funding'].includes(request.status);
+    let result;
+    try {
+      // Either answers a request already decided with its outcome, changing nothing.
+      result = decision === 'deny' ? await budget.deny(request.id, principal)
+        : await budget.approve(request.id, principal, false, { always: !!owner && opts.always === true });
+    } catch (error) {
+      if (error instanceof CapabilityError) return { status: 403, body: { error: error.message } };
+      throw error;
+    }
+    if (!waiting) return { status: 200, body: { result, resumed: false, alreadyResolved: true } };
+    let resumed = false;
+    if (result.status === 'granted') {
+      const text = `Payment request ${request.id} is approved and ready. Continue the purchase using the same request.`;
+      // The owner of a person's card need not be able to signal the task: tavya tells it.
+      resumed = owner ? (await this.deps.api!.resumeAfterCredentialDecision(request.taskId, text)).resumed
+        : await this.deps.api!.signalTask(token, request.taskId, 'followUp', text).then(() => true, () => false);
+    }
+    if (owner) (await this.emitTaskEvent({ taskId: request.taskId, type: 'spend.approval-resolved', ts: Date.now(),
+      payload: { requestId: request.id, status: result.status, by: principal, ownerUserId: owner } }));
+    // Its buttons are settled now (withSpendResolutions): every open page re-reads.
+    await this.emitTaskEvent({ taskId: request.taskId, type: 'review.updated', ts: Date.now(), payload: { requestId: request.id } });
+    return { status: 200, body: { result, resumed } };
+  }
+
+  /**
+   * `POST /api/payments/requests/:id/route`: a spend on a person's card that
+   * asks them goes to them — their inbox — and, when the card lets their
+   * Avatār decide, to the Avatār they chose (called for them). Called by the
+   * asking task's own agent turn once; again, it changes nothing.
+   */
+  private async routeSpend(caller: ScopedToken, request: any): Promise<{ status: number; body: Record<string, unknown> }> {
+    const store = this.deps.store;
+    if (caller.taskId !== request.taskId) return { status: 403, body: { error: 'only the asking task routes its spend request' } };
+    const card = request.cardId ? (await store.getCard(request.cardId)) as import('../autonomy/payments.js').Card | undefined : undefined;
+    if (card?.scope !== 'user' || !card.scopeId || request.status !== 'pending_approval') return { status: 200, body: { routed: false } };
+    const key = `spend-routed:${request.id}`;
+    if (await store.kvGet(key)) return { status: 200, body: { routed: true, again: true } };
+    await store.kvSet(key, String(Date.now()));
+    const routed = await this.deps.api!.routePersonalSpend(request, card);
+    return { status: 200, body: { routed: true, ...routed } };
+  }
+
+  /**
+   * `/api/user/cards[/:id]`: a person's own payment cards (wiki
+   * features/personal-items § Cards). They themself (session or CLI) register
+   * cards and widen who reaches them; an agent acting for them may list,
+   * rename, narrow, lower a cap or remove one. Card details are write-only.
+   */
+  private async personalCardsRoute(req: http.IncomingMessage, res: http.ServerResponse, method: string,
+    identity: CallerIdentity, id: string | undefined) {
+    const store = this.deps.store;
+    let userId: string;
+    try { userId = requireHumanSubject(identity).userId; }
+    catch { return this.json(res, 403, { error: 'a person (or an agent acting for one) is required' }); }
+    if (!this.deps.paymentRegistry) return this.json(res, 400, { error: 'no payment provider configured' });
+    const interactive = identity.actor.kind === 'interactive-human';
+    const onlyYou = (what: string) => this.json(res, 403, { error: `Only you can ${what}, from your own session or the CLI; an agent acting for you cannot.` });
+    const { PersonalCards } = await import('../autonomy/personal-cards.js');
+    const cards = new PersonalCards(store, this.deps.paymentRegistry);
+    const audit = (action: string, detail: Record<string, unknown>) => store.appendAudit({ principalId: actorPrincipal(identity.actor), action, detail: { ...detail, owner: userId } });
+    const failed = (error: unknown) => this.json(res, error instanceof NotFoundError ? 404 : 400, { error: error instanceof Error ? error.message : String(error) });
+    if (!id) {
+      if (method === 'GET') return this.json(res, 200, await cards.list(userId));
+      if (method !== 'POST') return this.json(res, 405, { error: 'GET or POST /api/user/cards' });
+      if (!interactive) return onlyYou('register a card');
+      const b = await this.body(req);
+      try {
+        const card = await cards.register(userId, { label: String(b.label ?? ''), cap: Number(b.cap ?? 0),
+          currency: b.currency ? String(b.currency) : undefined, sharing: b.sharing,
+          merchantLock: Array.isArray(b.merchantLock) ? b.merchantLock.map(String) : undefined,
+          details: b.details ? { number: String(b.details.number ?? ''), cvc: String(b.details.cvc ?? ''),
+            expMonth: Number(b.details.expMonth), expYear: Number(b.details.expYear), billing: b.details.billing } : undefined as never });
+        await audit('payment.personal-card.created', { cardId: card.id, label: card.label });
+        return this.json(res, 200, card);
+      } catch (error) { return failed(error); }
+    }
+    const card = await cards.get(userId, id);
+    if (!card) return this.json(res, 404, { error: `no card ${id} of yours` });
+    if (method === 'PATCH') {
+      const b = await this.body(req);
+      try {
+        if (!interactive) {
+          const next = b.sharing === undefined ? card.sharing! : normalizeSharing(b.sharing, card.sharing);
+          const widens = widensSharing(card.sharing!, next)
+            ?? (b.cap !== undefined && Number(b.cap) > card.cap ? 'raise its limit' : undefined);
+          if (widens) return onlyYou(widens);
+        }
+        const saved = await cards.update(userId, id, { label: b.label, cap: b.cap, sharing: b.sharing });
+        await audit('payment.personal-card.updated', { cardId: id, label: saved.label });
+        return this.json(res, 200, saved);
+      } catch (error) { return failed(error); }
+    }
+    if (method === 'DELETE') {
+      await cards.remove(userId, id);
+      await audit('payment.personal-card.deleted', { cardId: id, label: card.label });
+      return this.json(res, 200, { deleted: true });
+    }
+    return this.json(res, 405, { error: 'PATCH or DELETE /api/user/cards/:id' });
   }
 
   /**

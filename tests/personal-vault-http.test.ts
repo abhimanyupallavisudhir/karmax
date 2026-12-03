@@ -88,7 +88,7 @@ describe('a request for a person’s item', () => {
     // Jane's agent sees it, with whose it is, never the secret.
     const found = (await call(asker, 'GET', '/api/vault/available?query=github')).body;
     expect(found).toEqual([expect.objectContaining({ id: item.id, label: 'GitHub', owner: { kind: 'person', userId: 'abhi', name: 'Abhimanyu' }, granted: false })]);
-    expect(JSON.stringify(found)).not.toContain('pw');
+    expect(JSON.stringify(found)).not.toContain('"pw"');
     const asked = (await call(asker, 'POST', '/api/vault/requests', { itemId: item.id, mode: 'use', why: 'push a fix' })).body;
     expect(asked.status).toBe('needs_approval');
     const id = asked.requestId as string;

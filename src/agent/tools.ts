@@ -1,3 +1,4 @@
+import { LIST_PAYMENTS_DESCRIPTION, REQUEST_SPEND_DESCRIPTION } from '../domain/payment-tools.js';
 import { boundedExec } from '../world/bounded-exec.js';
 import { currentTiming, timed, withTiming } from '../timing/index.js';
 import { PlatformToolContext } from './types.js';
@@ -335,9 +336,13 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     },
   },
   {
+    name: 'list_payments',
+    description: LIST_PAYMENTS_DESCRIPTION,
+    parameters: { type: 'object', properties: {} },
+  },
+  {
     name: 'request_spend',
-    description:
-      'Reserve authorization to pay with a permitted project/organization card. Amount in the smallest unit of the card\'s currency (cents for USD, whole yen for JPY; the task\'s payment context gives each scale). Returns granted, needs_approval, needs_funding, or denied. If not granted, stop and report — the human will raise the card limit or approve, then you can retry.',
+    description: REQUEST_SPEND_DESCRIPTION,
     parameters: {
       type: 'object',
       properties: {
@@ -1553,6 +1558,7 @@ export function platformToolHandlers(
       const id = encodeURIComponent(String(args?.id ?? ''));
       return wikiToolAnswer(await platformRequest('GET', `/api/${scope}/${id}/wiki/search?q=${encodeURIComponent(String(args?.query ?? ''))}${wikiVersionQuery(args)}`));
     },
+    async list_payments() { return JSON.stringify(await platformRequest('GET', '/api/cards')); },
     async request_spend(args) {
       const r = await ctx.requestSpend({
         amount: Number(args?.amount ?? 0),

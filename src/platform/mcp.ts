@@ -14,6 +14,7 @@ import {
 } from './platform-request.js';
 import os from 'node:os';
 import { BRAND } from '../domain/brand.js';
+import { LIST_PAYMENTS_DESCRIPTION } from '../domain/payment-tools.js';
 import { publicErrorMessage } from '../domain/public-error.js';
 import { WIKI_ATTEMPT_DESCRIPTION, WIKI_TASK_DESCRIPTION, wikiToolAnswer, wikiVersionQuery } from '../domain/wiki-versions.js';
 
@@ -842,6 +843,8 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
       + 'Likewise when the app refuses for a permission the account lacks: its owner is asked to sign in again for exactly that permission, and the call waits for it.',
     inputSchema: { connectionId: z.string(), tool: z.string(), arguments: z.record(z.string(), z.unknown()) },
   }, async a => wrap(async () => (await ops.platformRequest('POST', `/api/connections/${encodeURIComponent(a.connectionId)}/execute`, { tool: a.tool, arguments: a.arguments }))));
+  server.registerTool('list_payments', { description: LIST_PAYMENTS_DESCRIPTION, inputSchema: {} },
+    async () => wrap(async () => (await ops.platformRequest('GET', '/api/cards'))));
   server.registerTool(
     'list_credentials',
     {
