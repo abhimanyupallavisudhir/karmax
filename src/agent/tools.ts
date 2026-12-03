@@ -349,7 +349,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         amount: { type: 'number', description: 'Amount in the smallest unit of the card\'s currency, e.g. 1250 for 12.50 USD or 1250 for 1,250 JPY.' },
         card_id: { type: 'string', description: 'Optional card id, as an alternative to card_name.' },
         card_name: { type: 'string', description: 'Name of the card to use (unique within the organization). Follow the user’s instructions about which card to use.' },
-        merchant: { type: 'string' },
+        merchant: { type: 'string', description: 'The checkout’s domain, e.g. shop.example.com (or its https URL); nothing else.' },
         why: { type: 'string', description: 'Why this purchase is needed (shown to the human).' },
       },
       required: ['amount', 'why'],
