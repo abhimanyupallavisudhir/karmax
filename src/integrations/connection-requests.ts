@@ -1,6 +1,7 @@
 import type { Store } from '../store/db.js';
 import type { ServiceConnection } from './service-connections.js';
 import type { Via } from '../platform/sub-task-asks.js';
+import { normalizeSharing, type PersonalSharing } from '../domain/personal-items.js';
 
 /** Where each app connection (and request for one) is kept. */
 export const CONNECTION_PREFIX = 'service-connection:';
@@ -10,6 +11,16 @@ export const OPEN_CONNECTION: ServiceConnection['status'][] = ['requested', 'con
  * finish (`expired`). A task has at most one per app (admin_docs #6): asking
  * again refreshes it, and an account the task can use closes it. */
 export const CONNECTION_CARD: ServiceConnection['status'][] = [...OPEN_CONNECTION, 'expired'];
+
+/** An account connected before personal sharing (wiki features/personal-items
+ * § App connections) keeps how it worked: only tasks of projects it was shared
+ * with, and requests its owner answered with it, use it; nobody else's task
+ * sees it; its owner's own tasks ask. */
+export const LEGACY_ACCOUNT_SHARING: PersonalSharing = Object.freeze({ visibility: 'private', ownTasks: 'ask', decides: 'me' }) as PersonalSharing;
+/** A person's account's sharing, completed. */
+export function accountSharing(c: Pick<ServiceConnection, 'sharing'>): PersonalSharing {
+  return normalizeSharing(c.sharing ?? LEGACY_ACCOUNT_SHARING);
+}
 
 /** Why a sign-in came back without an account, in plain words: the OAuth
  * `error` (and its description) the provider returned to the callback. */
@@ -73,6 +84,13 @@ export async function passOnConnectionRequest(
     const c: ServiceConnection | undefined = raw ? JSON.parse(raw) : undefined;
     if (!c?.taskId || !OPEN_CONNECTION.includes(c.status)) return undefined;
     c.updatedAt = via.at;
+    // The owners of the people's accounts it asks for stay asked: only they decide those.
+    const owners: string[] = [];
+    for (const id of c.offers ?? []) {
+      try { const owner = (JSON.parse((await store.kvGet(CONNECTION_PREFIX + id)) ?? '{}') as ServiceConnection).ownerId; if (owner) owners.push(`user:${owner}`); }
+      catch { /* gone: not asked */ }
+    }
+    audience = [...new Set([...owners, ...audience])];
     c.audience = audience;
     c.via = via;
     delete c.dismissed;

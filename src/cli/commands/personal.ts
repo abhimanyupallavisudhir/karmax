@@ -19,10 +19,52 @@ export const PERSONAL_HELP = `  personal [list]                        Your own 
   personal show <id>                     Print its secret (you yourself, not an agent acting for you)
   personal rm <id>                       Delete it; tasks using it lose it at once
   personal avatar [<organization> <avatar task id>|none]   The Avatār deciding for your items there
+  personal apps [list]                   Your own app accounts, in each organization where you connected them
+  personal apps share <id> [--visible org|private] [--own allow|ask] [--decides me|avatar] [--unshare <user id>]
 `;
+
+interface PersonalApp { id: string; label: string; toolkit: string; mcp?: { url: string }; status: string; organizationId: string; organizationName: string;
+  sharing: PersonalItem['sharing']; peopleNames?: Record<string, string> }
+
+/** The sharing flags of `share`, as a partial sharing; `--unshare` drops one person from `people`. */
+function sharingFlags(flags: Record<string, any>, people?: Record<string, string>): Record<string, unknown> {
+  const sharing: Record<string, unknown> = {};
+  if (flags.visible) { sharing.visibility = VISIBLE[String(flags.visible)]; if (!sharing.visibility) throw new CliError('--visible is org or private', EXIT.usage); }
+  if (flags.own) sharing.ownTasks = String(flags.own);
+  if (flags.decides) sharing.decides = String(flags.decides);
+  if (flags.unshare) {
+    const kept = { ...people };
+    delete kept[String(flags.unshare)];
+    sharing.people = kept;
+  }
+  return sharing;
+}
+const sharingText = (sharing: PersonalItem['sharing']) => `${sharing.visibility === 'private' ? 'only your tasks' : 'visible to your organizations'}, your tasks ${sharing.ownTasks}, ${sharing.decides === 'avatar' ? 'your Avatār decides' : 'you decide'}`;
+
+/** `tavya personal apps`: your own app accounts (wiki features/personal-items § App connections). */
+async function personalApps(api: Api, args: string[], out: Output, flags: Record<string, any>): Promise<void> {
+  const [action = 'list', id] = args;
+  if (action === 'list' || action === 'ls') {
+    const apps = await api.get<PersonalApp[]>('/api/user/connections');
+    return out.result(apps, apps.length ? table([['ID', 'APP', 'ORGANIZATION', 'VISIBLE', 'MY TASKS', 'DECIDES', 'ALWAYS FOR'],
+      ...apps.map((app) => [app.id, app.label, app.organizationName, app.sharing.visibility === 'private' ? 'only mine' : 'organization',
+        app.sharing.ownTasks, app.sharing.decides === 'avatar' ? 'my Avatār' : 'me',
+        Object.keys(app.sharing.people ?? {}).map((person) => app.peopleNames?.[person] ?? person).join(', ') || '—'])])
+      : 'No app accounts of yours yet: connect one in Settings → Connected apps.');
+  }
+  if (action === 'share') {
+    if (!id) throw new CliError('usage: tavya personal apps share <id> [--visible org|private] [--own allow|ask] [--decides me|avatar] [--unshare <user id>]', EXIT.usage);
+    const prior = flags.unshare ? (await api.get<PersonalApp[]>('/api/user/connections')).find((app) => app.id === id) : undefined;
+    if (flags.unshare && !prior) throw new CliError(`no app account ${id} of yours`, EXIT.usage);
+    const saved = await api.request<PersonalApp>('PATCH', `/api/user/connections/${encodeURIComponent(id)}`, { sharing: sharingFlags(flags, prior?.sharing.people) });
+    return out.result(saved, `${saved.label} (${saved.organizationName}): ${sharingText(saved.sharing)}.`);
+  }
+  throw new CliError(`unknown personal apps command "${action}" (list, share)`, EXIT.usage);
+}
 
 export async function personal(api: Api, args: string[], out: Output, flags: Record<string, any>): Promise<void> {
   const [action = 'list', ...rest] = args;
+  if (action === 'apps' || action === 'app') return personalApps(api, rest, out, flags);
   if (action === 'list' || action === 'ls') {
     const items = await api.get<PersonalItem[]>('/api/user/vault/items');
     return out.result(items, items.length ? table([['ID', 'NAME', 'TYPE', 'SITES', 'VISIBLE', 'MY TASKS', 'DECIDES', 'ALWAYS FOR'],
@@ -46,19 +88,10 @@ export async function personal(api: Api, args: string[], out: Output, flags: Rec
   const [id] = rest;
   if (action === 'share') {
     if (!id) throw new CliError('usage: tavya personal share <id> [--visible org|private] [--own allow|ask] [--decides me|avatar] [--unshare <user id>]', EXIT.usage);
-    const sharing: Record<string, unknown> = {};
-    if (flags.visible) { sharing.visibility = VISIBLE[String(flags.visible)]; if (!sharing.visibility) throw new CliError('--visible is org or private', EXIT.usage); }
-    if (flags.own) sharing.ownTasks = String(flags.own);
-    if (flags.decides) sharing.decides = String(flags.decides);
-    if (flags.unshare) {
-      const item = (await api.get<PersonalItem[]>('/api/user/vault/items')).find((candidate) => candidate.id === id);
-      if (!item) throw new CliError(`no personal item ${id}`, EXIT.usage);
-      const people = { ...item.sharing.people };
-      delete people[String(flags.unshare)];
-      sharing.people = people;
-    }
-    const saved = await api.post<PersonalItem>('/api/user/vault/items', { id, sharing });
-    return out.result(saved, `${saved.label}: ${saved.sharing.visibility === 'private' ? 'only your tasks' : 'visible to your organizations'}, your tasks ${saved.sharing.ownTasks}, ${saved.sharing.decides === 'avatar' ? 'your Avatār decides' : 'you decide'}.`);
+    const item = flags.unshare ? (await api.get<PersonalItem[]>('/api/user/vault/items')).find((candidate) => candidate.id === id) : undefined;
+    if (flags.unshare && !item) throw new CliError(`no personal item ${id}`, EXIT.usage);
+    const saved = await api.post<PersonalItem>('/api/user/vault/items', { id, sharing: sharingFlags(flags, item?.sharing.people) });
+    return out.result(saved, `${saved.label}: ${sharingText(saved.sharing)}.`);
   }
   if (action === 'show' || action === 'reveal') {
     if (!id) throw new CliError('usage: tavya personal show <id>', EXIT.usage);
@@ -82,5 +115,5 @@ export async function personal(api: Api, args: string[], out: Output, flags: Rec
       ...organizations.map((org) => [`${org.name} (${org.organizationId})`, org.candidates.find((c) => c.id === org.avatarId)?.name ?? 'you',
         org.candidates.map((c) => `${c.name} (${c.id})`).join(', ') || '—'])]));
   }
-  throw new CliError(`unknown personal command "${action}" (list, add, share, show, rm, avatar)`, EXIT.usage);
+  throw new CliError(`unknown personal command "${action}" (list, add, share, show, rm, avatar, apps)`, EXIT.usage);
 }

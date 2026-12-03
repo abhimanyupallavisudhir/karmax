@@ -329,9 +329,10 @@ describe('Approves requests', () => {
     const avatar = await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID, { params: { judge: { approves: false } } });
     expect(await f.api.elicitationAvatar(token, task.id, { ownerId: 'dev', label: 'Gmail' }).judge()).toBeUndefined();
     await f.api.updateArmedParams(f.owner, avatar.id, { judge: { approves: true } }, { keepArmed: false });
-    // A person's own account (they delegated by choosing it) and the project's own account (its maintainer's authority) alike.
-    expect(await f.api.elicitationAvatar(token, task.id, { ownerProjectId: f.project.id, label: 'Shop mail' }).judge()).toBe(avatar.id);
-    const route = f.api.elicitationAvatar(token, task.id, { ownerId: 'dev', label: 'Gmail' });
+    // The project's own account (its maintainer's authority) — never a person's own: only the Avatār
+    // they chose for their personal items decides for it (wiki features/personal-items; tests/personal-connections.test.ts).
+    expect(await f.api.elicitationAvatar(token, task.id, { ownerId: 'dev', label: 'Gmail' }).judge()).toBeUndefined();
+    const route = f.api.elicitationAvatar(token, task.id, { ownerProjectId: f.project.id, label: 'Gmail' });
     expect(await route.judge()).toBe(avatar.id);
     expect(await route.call(card)).toBe(true);
     // Its fork decides it, through the card's own route.
