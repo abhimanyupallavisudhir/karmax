@@ -28135,7 +28135,7 @@ function personalCardRow(card) {
   const currency = card.currency || 'usd';
   const left = `${money(card.remaining, currency)} of ${money(card.cap, currency)} left`;
   return `<div class="setting-row personal-row" ${attr}>
-    <span class="setting-label">💳<span class="personal-name">${esc(card.label)}</span>${card.last4 ? ` <span class="setting-muted">•••• ${esc(card.last4)}</span>` : ''}</span>
+    <span class="setting-label">💳<span class="personal-what"><span class="personal-name" title="${esc(card.label)}">${esc(card.label)}</span>${card.last4 ? `<span class="personal-sites setting-muted">•••• ${esc(card.last4)}</span>` : ''}</span></span>
     <span class="setting-value"><input class="personal-select personal-limit" type="number" min="0.01" step="${currencyDigits(currency) ? (1 / 10 ** currencyDigits(currency)).toFixed(currencyDigits(currency)) : '1'}" ${attr}
       value="${esc(fromMinorUnits(card.cap, currency))}" aria-label="${esc(`Limit of ${card.label} (${currency.toUpperCase()})`)}" title="${esc(`Limit (${currency.toUpperCase()}): ${left}`)}" style="width:7em">${personalSharingSelects(card.sharing, attr)}${personalPeopleHtml(card.sharing, attr, card.peopleNames)}</span>
     <span class="setting-actions"><button type="button" class="btn sm icon-btn danger" ${attr} data-pc-delete aria-label="Remove ${esc(card.label)}" title="Remove">×</button></span>
@@ -28146,7 +28146,7 @@ async function hydratePersonalCards(card) {
   const box = card?.querySelector('.personal-cards');
   if (!box) return;
   let cards;
-  try { cards = await api('/api/user/cards'); }
+  try { cards = await api('/api/user/cards'); if (!Array.isArray(cards)) cards = []; }
   catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
   box.innerHTML = cards.length ? cards.map(personalCardRow).join('') : '<div class="queue-empty">None yet.</div>';
   const refresh = () => hydratePersonalCards(card);
