@@ -8,6 +8,7 @@ import { AuthorizationRequests } from '../src/platform/authorization-requests.js
 import { KarmaxApi } from '../src/platform/api.js';
 import { TokenAuthority } from '../src/platform/tokens.js';
 import { avatarAuthorizationCapabilities } from '../src/platform/avatars.js';
+import { BudgetService, MockPaymentProvider } from '../src/autonomy/payments.js';
 import type { AuthorizationSelection } from '../src/domain/types.js';
 
 async function fixture(dbPath = ':memory:') {
@@ -221,6 +222,56 @@ describe('initial authorization delegation requests', () => {
       .toEqual(expect.arrayContaining(avatarAuthorization.capabilities));
     (await f.store.patchTaskParams(authorizer.id, { avatar: null }));
     expect((await avatarAuthorizationCapabilities(f.store, f.authorization, delegatedAvatar, f.project.id))).toEqual([]);
+  });
+
+  it('a task an Avatār approved spends from its own cards and budget; only its forks share the Avatār’s pool', async () => {
+    const f = (await fixture());
+    const provider = new MockPaymentProvider(f.store);
+    const budget = new BudgetService(f.store, provider);
+    const atlasCard = await provider.provisionCard({ scope: 'project', scopeId: f.project.id, label: 'Atlas', cap: 10000 });
+    const ownCard = await provider.provisionCard({ scope: 'project', scopeId: f.project.id, label: 'Own', cap: 10000 });
+    for (const card of [atlasCard, ownCard]) await provider.fund(card.id, 10000);
+    // The project's default: $5 on its own card, which every new task starts with.
+    (await f.store.setSettings(f.project.id, 'payments', { budget: 500, currency: 'usd', cardIds: [ownCard.id] }));
+    const atlasTask = await f.api.createTask((await f.tokenFor('approver')), { projectId: f.project.id, draft: true,
+      prompt: 'Approve carefully.', authorization: f.requested, params: { avatar: { callableBy: ['user:requester'] } } });
+    (await f.store.patchTaskParams(atlasTask.id, { paymentPolicy: { budget: 100, currency: 'usd', cardIds: [atlasCard.id] } }));
+    const atlas = (await f.store.getAvatar(atlasTask.id))!;
+
+    // A held task of the requester's, approved by the Avatār.
+    const task = await f.api.createTask((await f.tokenFor('requester')), {
+      projectId: f.project.id, workflow: 'just-do', prompt: 'buy the domain', draft: true,
+      authorization: f.requested, allowAttenuation: true,
+    });
+    const request = await f.api.requestAuthorization((await f.tokenFor('requester')), {
+      projectId: f.project.id, target: { kind: 'task', taskId: task.id }, authorization: f.requested, audience: [`avatar:${atlas.id}`],
+    });
+    const avatarToken = (await f.tokens.mint({ taskId: 'authorization-decision-task', profileId: 'authorizer', role: 'do',
+      principal: `avatar:${atlas.id}`, projectIds: [f.project.id], organizationId: 'org_personal',
+      ceiling: atlas.authorization.capabilities, grantorCaps: atlas.authorization.capabilities })).token;
+    (await f.api.resolveAuthorizationRequest(avatarToken, { organizationId: 'org_personal', requestId: request.id, action: 'approve' }));
+    expect((await f.store.getTask(task.id))?.params._authorization).toMatchObject({ principal: `avatar:${atlas.id}` });
+
+    // Its own: budget and card from its creation, nothing of Atlas's.
+    expect((await f.store.paymentBudgetFamily(task.id)).ancestorIds).toEqual([]);
+    expect(await budget.policy(f.project.id, task.id)).toMatchObject({ budget: 500, currency: 'usd', cardIds: [ownCard.id] });
+    const ctx = { projectId: f.project.id, taskId: task.id, capabilities: ['use-card:*'] };
+    expect((await budget.cards(ctx)).map((card) => card.label)).toEqual(['Own']);
+    expect((await budget.request(ctx, { amount: 300, merchant: 'registrar.example.com' })).status).toBe('granted');
+    expect(await f.store.paymentSpent(atlas.id, true, 'usd')).toBe(0);
+    // Over its budget it asks, like any task.
+    expect((await budget.request(ctx, { amount: 250, merchant: 'registrar.example.com' })).status).toBe('needs_approval');
+
+    // A fork of Atlas still spends from Atlas's pool and card.
+    const fork = await f.api.createTask((await f.tokenFor('requester')), { projectId: f.project.id, workflow: 'just-do',
+      prompt: 'buy hosting', draft: true, params: { 'agent:do': { resumeFrom: { taskId: atlas.id, role: 'do' } } } });
+    expect((await f.store.getTask(fork.id))?.params._authorization).toMatchObject({ principal: `avatar:${atlas.id}` });
+    expect((await f.store.paymentBudgetFamily(fork.id)).ancestorIds).toEqual([atlas.id]);
+    const forkCtx = { projectId: f.project.id, taskId: fork.id, capabilities: ['use-card:*'] };
+    expect((await budget.cards(forkCtx)).map((card) => card.label)).toEqual(['Atlas']);
+    expect((await budget.request(forkCtx, { amount: 70, merchant: 'host.example.com' })).status).toBe('granted');
+    expect((await budget.request(forkCtx, { amount: 40, merchant: 'host.example.com' })).status).toBe('needs_approval');
+    expect(await f.store.paymentSpent(atlas.id, true, 'usd')).toBe(70);
   });
 
   it('deduplicates pending requests per target and records a durable decision', async () => {
