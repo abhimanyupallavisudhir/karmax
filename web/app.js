@@ -17321,13 +17321,13 @@ async function checkFormStillAsked(v, form, text) {
   const items = await api(`/api/tasks/${v.taskId}/todos`).then((list) => list?.items || [], () => null);
   const item = items?.find((candidate) => candidate.id === form.askId);
   if (!item || !(item.replaced || item.withdrawn) || item.done) return;
-  if (item.withdrawn) throw Object.assign(new Error('Withdrawn'), { formMessage: 'This question was withdrawn: it no longer needs an answer.' });
+  if (item.withdrawn) throw Object.assign(new Error('Withdrawn'), { staleForm: true, formMessage: 'This question was withdrawn: it no longer needs an answer.' });
   const current = items.find((candidate) => candidate.id === item.replaced.by);
   const fits = current?.form && !todoAskClosed(current) && (() => {
     const parsed = KarmaxMarkdown.parseForm(current.form).form;
     return !!parsed && answersForm(parsed, text);
   })();
-  if (!fits) throw Object.assign(new Error('Replaced'), { formMessage: 'This question was replaced: answer the current one.' });
+  if (!fits) throw Object.assign(new Error('Replaced'), { staleForm: true, formMessage: 'This question was replaced: answer the current one.' });
 }
 
 function wireMessageForms(root, v) {
@@ -17381,6 +17381,8 @@ function wireMessageForms(root, v) {
         showSentReply(v, role, result);
       } catch (error) {
         S.formErrors[key] = error.formMessage || plainError(error);
+        // Asked again or withdrawn meanwhile: said here and as a toast, and the page re-reads the task to show the current copy.
+        if (error.staleForm) { toast(S.formErrors[key]); setTimeout(refreshTask, 0); }
         const box = formEl.querySelector('.ask-error') || formEl.querySelector('.ask-actions, .ask-quick')?.insertAdjacentElement('afterend', Object.assign(document.createElement('div'), { className: 'ask-error', role: 'alert' }));
         if (box) box.textContent = S.formErrors[key];
       } finally {
