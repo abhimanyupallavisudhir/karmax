@@ -21,6 +21,7 @@ import { WorkflowIdReusePolicy } from '@temporalio/common';
 import { Store, slugify, type CollaborationRequest, type PersonDelegationScope } from '../store/db.js';
 import { TokenAuthority, type HumanDelegationArgs, type RevokedBy, type ScopedToken } from './tokens.js';
 import { TOOL_CAPABILITY, Capability, ORGANIZATION_WIKI_WRITE_DENIED, allows, attenuate, heldBackCapabilities, withoutCapabilities } from './capabilities.js';
+import { engineFor } from './authz/index.js';
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, ownerAuthority } from './owner-authority.js';
 import { AppGrants, sessionCapabilities } from '../auth/app-grants.js';
 import { WORKFLOW_TYPE, SIG, pinnedType, TASK_WORKFLOW_TASK_TIMEOUT } from '../workflows/names.js';
@@ -664,6 +665,9 @@ export class KarmaxApi {
   private armer?: TriggerArmer;
   private chatReplies?: ChatReplies;
   private collaborationNotificationRetries = new Map<string, number>();
+  /** The permission engine (src/platform/authz): every access decision here goes through it. */
+  private get authz() { return engineFor(this.deps); }
+
   constructor(private deps: KarmaxApiDeps) {
     deps.bus?.onAny((event) => {
       void this.routeCollaborationEvent(event).catch(() => {
@@ -1305,7 +1309,7 @@ export class KarmaxApi {
 
   private async require(token: string, tool: string, scope?: { projectId?: string; taskId?: string; organizationId?: string }) {
     const cap = TOOL_CAPABILITY[tool] ?? tool;
-    const r = (await this.deps.tokens.check(token, cap, scope));
+    const r = (await this.authz.check(token, cap, scope));
     if (!r.ok) throw new CapabilityError(r.reason ?? `denied: ${cap}`);
     return r.record!;
   }
@@ -1827,7 +1831,7 @@ export class KarmaxApi {
    * changing its settings needs): what the judge's duties change. */
   private async maySetRoutes(token: string, projectId: string): Promise<boolean> {
     const organizationId = (await this.deps.store.getProject(projectId))?.organizationId ?? 'org_personal';
-    return (await this.deps.tokens.check(token, 'project:settings:write', { projectId, organizationId })).ok;
+    return (await this.authz.check(token, 'project:settings:write', { projectId, organizationId })).ok;
   }
 
   /** Validate the task's agent fields (shared with create_sub_task) and resolve
@@ -2182,7 +2186,7 @@ export class KarmaxApi {
       catch (error) { throw new ValidationError(error instanceof Error ? error.message : String(error)); }
     }))];
     for (const capability of permissionGrants) {
-      const checked = (await this.deps.tokens.check(token, capability, { projectId: project.id, organizationId }));
+      const checked = (await this.authz.check(token, capability, { projectId: project.id, organizationId }));
       if (!checked.ok) throw new CapabilityError(`you cannot grant ${capability}: ${checked.reason ?? 'permission denied'}`);
     }
 
@@ -3038,7 +3042,7 @@ export class KarmaxApi {
     const person = (task.params?._authorization as { principal?: string } | undefined)?.principal;
     const own = !!caller.humanSubject && caller.humanSubject.presence === 'interactive' && person === `user:${caller.humanSubject.userId}`;
     const scope = { projectId: task.projectId, taskId: task.id };
-    return (await this.deps.tokens.check(token, own ? 'task:read' : 'task:edit', scope)).ok ? caller : undefined;
+    return (await this.authz.check(token, own ? 'task:read' : 'task:edit', scope)).ok ? caller : undefined;
   }
 
   /** GET /api/tasks/:id/delegation: whether the task acts for a person now,
@@ -4180,7 +4184,7 @@ export class KarmaxApi {
     if (!requested || typeof requested === 'string') return caller.caps;
     if (requested.scope === 'projects') {
       for (const projectId of requested.projectIds ?? []) {
-        const checked = (await this.deps.tokens.check(token, 'task:create', { projectId, organizationId }));
+        const checked = (await this.authz.check(token, 'task:create', { projectId, organizationId }));
         if (!checked.ok) throw new CapabilityError(`you cannot delegate access to project ${projectId}: ${checked.reason}`);
       }
     } else if (requested.scope === 'organization') {
@@ -4730,7 +4734,7 @@ export class KarmaxApi {
     const resolve = (base: string, id: string): TodoRoute => ({ method: 'POST', path: `${base}/${encodeURIComponent(id)}/resolve${org}`, body: { action: 'dismiss' } });
     const userId = speakingUser(reader);
     const check = async (capability: Capability, scope: { projectId?: string; organizationId?: string }) =>
-      (await this.deps.tokens.check(token, capability, { organizationId, ...scope })).ok;
+      (await this.authz.check(token, capability, { organizationId, ...scope })).ok;
     switch (raw.kind) {
       case 'permission': {
         const view = await this.permissionDecisionView(token, reader, raw.request, task, organizationId);
@@ -4827,7 +4831,7 @@ export class KarmaxApi {
     }
     const askerProject = await store.taskProjectIdAsync(request.taskId);
     const check = async (capability: Capability, at: { projectId?: string; organizationId?: string }) =>
-      (await this.deps.tokens.check(token, capability, at)).ok;
+      (await this.authz.check(token, capability, at)).ok;
     const writes = await check('credential:write', scope) || await check(PROJECT_OWNER_CAPABILITY, { projectId: askerProject, organizationId });
     const parentDeclines = caller.kind === 'agent' && (await store.getTask(request.taskId))?.parentTaskId === caller.taskId;
     const item = request.itemId ? await new VaultItems(store, undefined, undefined, organizationId).get(request.itemId).catch(() => undefined) : undefined;
@@ -5554,7 +5558,7 @@ export class KarmaxApi {
         .catch(() => undefined);
       // Its bookmarks (wiki features/bookmarks), likewise kept current by every re-read.
       const bookmarks = await this.bookmarks.list(taskId, { ...(viewer ? { caller: this.bookmarkCaller(viewer, taskId) } : {}), view }).catch(() => []);
-      const mayBookmark = !!task && (await this.deps.tokens.check(token, 'task:conversation:message', { projectId: task.projectId, taskId })).ok;
+      const mayBookmark = !!task && (await this.authz.check(token, 'task:conversation:message', { projectId: task.projectId, taskId })).ok;
       return {
         ...view,
         ...(creator ? { creator } : {}),
@@ -5834,7 +5838,7 @@ export class KarmaxApi {
       ...group,
       otherAttemptsChoiceAvailable: !!task && (await this.attemptsReachMerge(task)),
       otherAttemptsDefault: (await this.deps.store.otherAttemptsDefault(taskId)),
-      canSaveOtherAttemptsDefault: (await this.deps.tokens.check(token, 'project:settings:write', { projectId: task?.projectId })).ok,
+      canSaveOtherAttemptsDefault: (await this.authz.check(token, 'project:settings:write', { projectId: task?.projectId })).ok,
       attempts: (await __asyncCollections.map(group.attempts, async (attempt) => attempt.params.draft
         ? { ...attempt, lastView: (await this.getDraftView(token, attempt.id, group)) }
         : attempt.lastView
@@ -8076,7 +8080,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     if (human && perProject) return { ok: true };
     // The task's id goes only with its own project: paired with another of its
     // projects it read as "task belongs to another project" (preq_mwzzs9mwfe0322d123).
-    return this.deps.tokens.check(token, capability, { ...(taskId ? { taskId } : {}), projectId, organizationId });
+    return this.authz.check(token, capability, { ...(taskId ? { taskId } : {}), projectId, organizationId });
   }
 
   /** Whom a permission request may be decided by now, as recorded principals, nearest first. */
@@ -8831,13 +8835,13 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const readable: Project[] = [];
     for (const project of all) {
       const scope = { projectId: project.id, organizationId };
-      if ((await this.deps.tokens.check(token, 'project:read', scope)).ok && (await this.deps.tokens.check(token, 'task:read', scope)).ok)
+      if ((await this.authz.check(token, 'project:read', scope)).ok && (await this.authz.check(token, 'task:read', scope)).ok)
         readable.push(project);
     }
     // An empty list is an answer only to a caller who may read the organization's
     // tasks: inside its own organization, or with installation-wide authority.
     if (!readable.length && !(caller.organizationId === organizationId && allows(caller.caps, 'task:read'))
-      && !(await this.deps.tokens.check(token, 'task:read', { organizationId })).ok)
+      && !(await this.authz.check(token, 'task:read', { organizationId })).ok)
       throw new CapabilityError(`denied: task:read in no project of organization ${organizationId}`);
     return { readable, principal: caller.principal };
   }
@@ -9642,7 +9646,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     // A budget is money for the task it is set on: the source's (often just the
     // defaults it started with) carries on only for someone who may set one.
     // Anyone else's continuation spends under today's defaults, and asks above them.
-    if (triggered || !(await this.deps.tokens.check(token, 'payment:write', { projectId: source.projectId, taskId })).ok)
+    if (triggered || !(await this.authz.check(token, 'payment:write', { projectId: source.projectId, taskId })).ok)
       delete params.paymentPolicy;
     if (triggered?.context) params.trigger = triggered.context as unknown as ValueMap[string];
     if (triggered?.followUpTriggers.length) params.followUpTriggers = triggered.followUpTriggers as unknown as ValueMap[string];
@@ -10877,7 +10881,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     const projects = await this.deps.store.listOrganizationProjects(organizationId);
     const readable: Project[] = [];
     for (const project of projects)
-      if ((await this.deps.tokens.check(token, 'task:read', { projectId: project.id, organizationId })).ok) readable.push(project);
+      if ((await this.authz.check(token, 'task:read', { projectId: project.id, organizationId })).ok) readable.push(project);
     if (!readable.length) {
       (await this.require(token, 'get_task', { organizationId }));
       return { computers: [] };
@@ -10888,7 +10892,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     for (const held of await this.deps.store.heldWorlds(readable.map((project) => project.id))) {
       if (!isRemoteWorldKind(held.handle.kind)) continue; // a host's own worktree holds nothing at a provider
       if (!editable.has(held.task.projectId))
-        editable.set(held.task.projectId, (await this.deps.tokens.check(token, 'task:edit', { projectId: held.task.projectId, taskId: held.task.id })).ok);
+        editable.set(held.task.projectId, (await this.authz.check(token, 'task:edit', { projectId: held.task.projectId, taskId: held.task.id })).ok);
       const machine = held.handle.meta?.computer as MachineShape | undefined;
       computers.push({
         taskId: held.task.id, ...(held.task.num != null ? { num: held.task.num } : {}),
@@ -11059,7 +11063,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
         const task = id ? (await this.deps.store.taskMetadataAsync(id)) : undefined;
         if (!task || (projectId && task.projectId !== projectId)) return false;
         const organizationId = (await this.deps.store.getProject(task.projectId))?.organizationId ?? 'org_personal';
-        return (await this.deps.tokens.check(token, 'queue:read', { projectId: task.projectId, taskId: task.id, organizationId })).ok;
+        return (await this.authz.check(token, 'queue:read', { projectId: task.projectId, taskId: task.id, organizationId })).ok;
       };
       return { queue: (await __asyncCollections.filter(view.queue, async (id) => (await belongs(id)))), ...((await belongs(view.current)) ? { current: view.current } : {}) };
     } catch {
@@ -11153,7 +11157,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       const tree = await this.deps.store.taskTree(taskId);
       const task = tree && tree.organizationId === organizationId ? await this.deps.store.taskMetadataAsync(taskId) : undefined;
       let row: SchedulingQueueTask | null = null;
-      if (tree && task && (await this.deps.tokens.check(token, 'queue:read', { projectId: task.projectId, taskId, organizationId })).ok) {
+      if (tree && task && (await this.authz.check(token, 'queue:read', { projectId: task.projectId, taskId, organizationId })).ok) {
         const root = tree.root === taskId ? task : await this.deps.store.taskMetadataAsync(tree.root);
         row = { taskId, root: tree.root, projectId: task.projectId, title: task.title, ...(task.num != null ? { num: task.num } : {}),
           ...(root && tree.root !== taskId ? { rootTitle: root.title, ...(root.num != null ? { rootNum: root.num } : {}) } : {}),
@@ -11310,10 +11314,10 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       ?? 'org_personal';
     const contentDir = this.deps.contentDir ?? paths().content;
     let scope: 'project' | 'organization', skillsDir: string;
-    if ((await this.deps.tokens.check(token, 'organization:wiki:write', { organizationId })).ok) {
+    if ((await this.authz.check(token, 'organization:wiki:write', { organizationId })).ok) {
       scope = 'organization';
       skillsDir = organizationSkillsDir(contentDir, organizationId);
-    } else if (projectId && (await this.deps.tokens.check(token, 'skill:write', { projectId })).ok) {
+    } else if (projectId && (await this.authz.check(token, 'skill:write', { projectId })).ok) {
       scope = 'project';
       skillsDir = projectSkillsDir(contentDir, projectId);
     } else throw new CapabilityError('save_skill saves to your task\'s project (needs skill:write there) or, with '
@@ -11361,7 +11365,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
   // All paths are traversal-checked inside src/wiki.
 
   private async requireOrganizationWikiWrite(token: string, organizationId: string) {
-    const checked = (await this.deps.tokens.check(token, 'organization:wiki:write', { organizationId }));
+    const checked = (await this.authz.check(token, 'organization:wiki:write', { organizationId }));
     if (!checked.ok) throw new CapabilityError(checked.missing === 'organization:wiki:write'
       ? ORGANIZATION_WIKI_WRITE_DENIED : checked.reason ?? 'denied: organization:wiki:write');
     return checked.record!;
@@ -11373,7 +11377,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
   private async organizationWikiEntryWritable(token: string, organizationId: string, writable: boolean,
     entry: { path: string; labels?: string[] }): Promise<boolean> {
     if (!writable || !(entry.path.startsWith(`${BUILTIN_WIKI_PREFIX}/`) || isDefaultDelivered(entry))) return writable;
-    return (await this.deps.tokens.check(token, 'organization:edit', { organizationId })).ok;
+    return (await this.authz.check(token, 'organization:edit', { organizationId })).ok;
   }
 
   /**
@@ -11439,7 +11443,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       return { root: canonical, branch: PROJECT_WIKI_BRANCH, writable: true, principal: caller.principal };
     } else {
       caller = write ? (await this.requireOrganizationWikiWrite(token, id)) : (await this.require(token, 'organization:read', { organizationId: id }));
-      const writable = write || (await this.deps.tokens.check(token, 'organization:wiki:write', { organizationId: id })).ok;
+      const writable = write || (await this.authz.check(token, 'organization:wiki:write', { organizationId: id })).ok;
       return { root: wikiRoot(this.deps.contentDir ?? paths().content, scope, id), writable, principal: caller.principal };
     }
   }

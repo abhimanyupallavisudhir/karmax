@@ -89,6 +89,7 @@ import type { AuthorizationService } from '../platform/authorization.js';
 import { CredentialBroker } from '../autonomy/broker.js';
 import { VaultItems, removeTurnKeys, turnKeyDirectory } from '../autonomy/vault-items.js';
 import { PermissionRequests } from '../platform/permission-requests.js';
+import { engineFor } from '../platform/authz/index.js';
 import { authorizingAvatar, avatarAllows, avatarAuthorizationCapabilities, avatarForRole, avatarPrincipal, avatarRoleFor, avatarRoleOf } from '../platform/avatars.js';
 import { DELEGATED_PROFILE, delegatedFromParent } from '../platform/delegation.js';
 import { baseTaskAuthority, delegationReaching, personGrantNow, taskAuthorityNow, tokenScopeOf } from '../platform/task-authority.js';
@@ -3606,7 +3607,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           const sourceOrganization = source ? (await store.getProject(source.projectId))?.organizationId ?? 'org_personal' : undefined;
           const readable = !!source && sourceOrganization === organizationId
             && (!deps.tokens || !token
-              || (await deps.tokens.check(token, 'task:conversation:read', { taskId: source.id })).ok);
+              || (await engineFor({ store, tokens: deps.tokens, authorization: deps.authorization }).check(token, 'task:conversation:read', { taskId: source.id })).ok);
           if (!readable) {
             (await record(args.taskId, 'session.fork-failed', { from: spec.resumeFrom, role: args.role, reason: 'source-not-authorized' }));
             const sourceProject = source && sourceOrganization === organizationId ? (await store.getProject(source.projectId)) : undefined;
