@@ -1677,12 +1677,19 @@ const BROWSER_MARKER_FILE = `${BROWSER_ROOT}/ready.json`;
 const CDP_LAUNCHER = `${REMOTE_ROOT}/chrome-cdp-launcher.mjs`;
 const BROWSER_VERSIONS = { playwright: PLAYWRIGHT_VERSION, chromeMcp: CHROME_DEVTOOLS_MCP_VERSION, playwrightMcp: PLAYWRIGHT_MCP_VERSION };
 const cdpLauncherSource = () => fs.readFileSync(fileURLToPath(new URL('../autonomy/chrome-cdp-launcher.mjs', import.meta.url)), 'utf8');
+/** The task computer's half of browsing through a person's computer (wiki
+ * features/browsing-relay): the proxy the agent's browser goes through and the
+ * tunnel module it shares with the relay, shipped beside the launcher. */
+export const RELAY_DIR = `${REMOTE_ROOT}/relay`;
+export const RELAY_SESSION_FILE = `${RELAY_DIR}/session.json`;
+const RELAY_FILES = ['tunnel.mjs', 'world-proxy.mjs'] as const;
+const relaySource = (name: string) => fs.readFileSync(fileURLToPath(new URL(`../relay/${name}`, import.meta.url)), 'utf8');
 
 // Runs in the sandbox with the paired Node: the readiness marker, the
 // executables it names, the baked alternative and the launcher's digest.
 const REMOTE_BROWSER_PROBE = String.raw`
 const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
-const [marker, launcher, versionsJson] = process.argv.slice(1);
+const [marker, launcher, versionsJson, ...shipped] = process.argv.slice(1);
 const versions = JSON.parse(versionsJson);
 const executable = (file) => { try { fs.accessSync(file, fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; } };
 let ready;
@@ -1696,13 +1703,14 @@ try {
 const baked = !ready && executable('/opt/karmax/bin/playwright-mcp') && executable('/opt/karmax/bin/chrome-devtools-mcp')
   && fs.existsSync('/opt/karmax/smoke.mjs');
 let digest;
-try { digest = crypto.createHash('sha256').update(fs.readFileSync(launcher)).digest('hex'); } catch {}
+try { const hash = crypto.createHash('sha256'); for (const file of [launcher, ...shipped]) hash.update(fs.readFileSync(file)).update('\0'); digest = hash.digest('hex'); } catch {}
 process.stdout.write('\n${BROWSER_MARKER}' + JSON.stringify({ ...(ready ? { ready } : {}), baked, ...(digest ? { launcher: digest } : {}) }) + '\n');
 `;
 
 function browserProbeCommand(world: World, node: string): string {
   return [node, '-e', REMOTE_BROWSER_PROBE, path.posix.join(world.handle.root, BROWSER_MARKER_FILE),
-    path.posix.join(world.handle.root, CDP_LAUNCHER), JSON.stringify(BROWSER_VERSIONS)].map(quote).join(' ');
+    path.posix.join(world.handle.root, CDP_LAUNCHER), JSON.stringify(BROWSER_VERSIONS),
+    ...RELAY_FILES.map((name) => path.posix.join(world.handle.root, RELAY_DIR, name))].map(quote).join(' ');
 }
 
 function parseBrowserProbe(stdout: string): BrowserProbe | undefined {
@@ -1745,7 +1753,12 @@ export async function ensureRemoteBrowser(world: World, browser: BrowserKind, ru
  * are written only when the probe found them missing or different. */
 async function readyBrowser(world: World, runtimeBin: string | undefined, probe?: BrowserProbe): Promise<BrowserTools> {
   const launcher = cdpLauncherSource();
-  const launcherWrite = probe?.launcher === sha256(Buffer.from(launcher)) ? undefined : world.writeFile(CDP_LAUNCHER, launcher);
+  // The launcher and the relay files it starts are one unit: any of them changed or missing writes them all.
+  const shipped = [launcher, ...RELAY_FILES.map(relaySource)];
+  const unitDigest = crypto.createHash('sha256');
+  for (const text of shipped) unitDigest.update(Buffer.from(text)).update('\0');
+  const launcherWrite = probe?.launcher === unitDigest.digest('hex') ? undefined
+    : Promise.all([world.writeFile(CDP_LAUNCHER, launcher), ...RELAY_FILES.map((name) => world.writeFile(`${RELAY_DIR}/${name}`, relaySource(name)))]);
   launcherWrite?.catch(() => undefined);
   const tools = probe?.ready ?? await repairBrowser(world, runtimeBin, probe);
   if (!probe?.ready) await world.writeFile(BROWSER_MARKER_FILE, JSON.stringify({ ...tools, ...BROWSER_VERSIONS }));
@@ -1873,6 +1886,9 @@ function browserServers(world: World, browser: BrowserKind, tools: BrowserTools,
       // The task-isolated world owns this process and its private profile.
       KARMAX_CDP_KEEP_ALIVE: '1',
       KARMAX_CDP_USER_DATA_DIR: path.posix.join(world.handle.root, REMOTE_ROOT, 'browser-profile'),
+      // Browsing through the task's person's computer (wiki features/browsing-relay).
+      KARMAX_RELAY_PROXY: path.posix.join(world.handle.root, RELAY_DIR, 'world-proxy.mjs'),
+      KARMAX_RELAY_SESSION: path.posix.join(world.handle.root, RELAY_SESSION_FILE),
       // On a desktop world the agent's browser is the one on screen, so a
       // person can sign in for it through the desktop view (then save_session
       // keeps the sign-in). E2B Desktop and Daytona Computer Use draw on :0.

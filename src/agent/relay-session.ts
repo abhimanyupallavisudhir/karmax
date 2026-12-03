@@ -1,0 +1,36 @@
+/**
+ * Each turn, the task computer's relay proxy (src/relay/world-proxy.mjs) is
+ * told where tavya is, this turn's token and when to browse through the task's
+ * person's computer (wiki features/browsing-relay). The token is the turn's own
+ * platform token, which the agent already holds; it is revoked when the turn
+ * ends, and with it the tunnel (the proxy then connects directly). Nothing here
+ * touches workflow code: the setting is read live from the store.
+ */
+import type { World } from '../world/types.js';
+import type { Store } from '../store/db.js';
+import { browseViaOf } from '../domain/computer.js';
+import type { BrowseVia } from '../domain/browsing-relay.js';
+import { RELAY_SESSION_FILE } from './remote-process.js';
+
+/** Whether this turn's agent has the browser that goes through the proxy (chrome-devtools, the default). */
+export function relayBrowser(mcpConnections: string[] | undefined): boolean {
+  return mcpConnections === undefined || mcpConnections.includes('browser:chrome-devtools');
+}
+
+export async function prepareRelaySession(args: { world: World; store: Pick<Store, 'effectiveTaskConfig'>; projectId: string; taskId: string;
+  token: string; remote: boolean }): Promise<BrowseVia> {
+  const mode = browseViaOf(await args.store.effectiveTaskConfig(args.projectId, args.taskId).catch(() => undefined));
+  const gateway = args.remote ? process.env.KARMAX_PUBLIC_URL ?? process.env.KARMAX_GATEWAY_URL : process.env.KARMAX_GATEWAY_URL ?? 'http://127.0.0.1:4505';
+  await args.world.writeFile(RELAY_SESSION_FILE, JSON.stringify({ gateway, token: args.token, mode, taskId: args.taskId, at: Date.now() }));
+  return mode;
+}
+
+/** What the agent is told, in a few lines; nothing when it is off. */
+export function relayPromptNote(mode: BrowseVia): string {
+  if (mode === 'off') return '';
+  const when = mode === 'always'
+    ? 'Every site the browser opens goes through the computer of the person this task acts for (their home connection) while it is online.'
+    : 'Many sites turn cloud computers away. When a page answers with a block (403, 429, a bot check), the browser reloads it through the computer of the person this task acts for (their home connection) if it is online; for a site that blocks you otherwise (a captcha, an "access denied" page), call the browser tool use_person_computer.';
+  return `\n\nBrowsing: ${when} Sites then see that person's IP address, so act as they would and do not use it for bulk downloads. `
+    + 'A browser call says when a site switched or their computer is offline. Command-line tools (curl, git, package installs) always use this computer\'s own connection.';
+}

@@ -262,12 +262,12 @@ const PRUNE_OUTPUT_STATUS = new Set<string>(['done', 'cancelled']);
 const sqlList = (types: string[]) => types.map((type) => `'${type}'`).join(', ');
 const APPROVAL_ASKS = sqlList(['credential.approval-requested', 'permission.approval-requested',
   'authorization.approval-requested', 'connection.requested', 'repository-access.approval-requested', 'mcp.elicitation-requested',
-  'spend.approval-requested']);
+  'spend.approval-requested', 'relay.approval-requested']);
 const APPROVAL_DECISION_TYPES = ['credential.approval-resolved', 'connection.resolved',
   'permission.approval-resolved', 'authorization.approval-resolved', 'repository-access.approval-resolved', 'mcp.elicitation-resolved',
-  'spend.approval-resolved'];
+  'spend.approval-resolved', 'relay.approval-resolved'];
 const APPROVAL_DISMISSAL_TYPES = ['credential.approval-dismissed', 'permission.approval-dismissed',
-  'authorization.approval-dismissed', 'connection.dismissed', 'repository-access.approval-dismissed', 'mcp.elicitation-dismissed'];
+  'authorization.approval-dismissed', 'connection.dismissed', 'repository-access.approval-dismissed', 'mcp.elicitation-dismissed', 'relay.approval-dismissed'];
 const APPROVAL_DECISIONS = sqlList(APPROVAL_DECISION_TYPES);
 const APPROVAL_DISMISSALS = sqlList(APPROVAL_DISMISSAL_TYPES);
 const APPROVAL_SILENCERS = sqlList([...APPROVAL_DECISION_TYPES, ...APPROVAL_DISMISSAL_TYPES]);
@@ -2303,7 +2303,7 @@ export class Store {
     const existing = (await this.lockedProject(id));
     if (!existing) throw new Error(`no project ${id}`);
     const config: Record<string, unknown> = { ...existing.config };
-    for (const key of ['worldProvider', 'runnerPoolId', 'resources', 'network', 'environment', 'monthlyBudgetMicros', 'hibernateAfterMs', 'region'] as const) {
+    for (const key of ['worldProvider', 'runnerPoolId', 'resources', 'network', 'environment', 'monthlyBudgetMicros', 'hibernateAfterMs', 'region', 'browseVia'] as const) {
       if (!Object.prototype.hasOwnProperty.call(override, key)) continue;
       const value = override[key];
       if (value == null) delete config[key];
@@ -6488,8 +6488,9 @@ export class Store {
         if (ev.payload.ownerProjectId && ev.payload.ownerProjectId === task.projectId)
           users.push(...(await this.humanAudience(task.id, ['@maintainers'])));
       }
-    } else if (ev.type === 'spend.approval-requested') {
-      // A payment on a person's card asks its owner alone (wiki features/personal-items § Cards).
+    } else if (ev.type === 'spend.approval-requested' || ev.type === 'relay.approval-requested') {
+      // A payment on a person's card, or browsing through a person's computer,
+      // asks its owner alone (wiki features/personal-items § Cards, features/browsing-relay).
       kind = 'approval-requested'; actionable = true;
       users = Array.isArray(ev.payload.audience) ? (await this.humanAudience(task.id, ev.payload.audience.map(String))) : [];
     } else if (ev.type === 'permission.approval-requested' || ev.type === 'authorization.approval-requested'
