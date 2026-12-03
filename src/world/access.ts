@@ -19,7 +19,8 @@ export class WorldAccessService {
   constructor(private store: Store, private worlds: WorldRegistry, private runners?: RunnerPoolService,
     private resources?: import('./resources.js').ProjectResourceService) {}
 
-  async open(taskId: string, input: WorldHandle, options: { dedicated?: boolean } = {}): Promise<MeteredWorldAccess> {
+  /** `wake: false`: a parked or stopped world is not resumed; opening it fails instead. */
+  async open(taskId: string, input: WorldHandle, options: { dedicated?: boolean; wake?: boolean } = {}): Promise<MeteredWorldAccess> {
     // Admission must not hold the transition lock: an existing accessor may
     // need it to release the capacity this request is waiting for.
     // All transient access is pinned, including callers borrowing a workflow's
@@ -29,7 +30,7 @@ export class WorldAccessService {
     catch (error) { releaseAccess(); throw error; }
   }
 
-  private async openMetered(taskId: string, input: WorldHandle, options: { dedicated?: boolean }, releaseAccess: () => void): Promise<MeteredWorldAccess> {
+  private async openMetered(taskId: string, input: WorldHandle, options: { dedicated?: boolean; wake?: boolean }, releaseAccess: () => void): Promise<MeteredWorldAccess> {
     const handle = ((await this.store.currentWorld(input.id)) ?? input) as WorldHandle;
     const remote = this.worlds.get(handle.kind).capabilities?.remote === true;
     let runnerLeaseId: string | undefined;
@@ -46,7 +47,7 @@ export class WorldAccessService {
         // A park already in flight may release the lease we intended to borrow.
         // Re-enter admission outside this lock before resuming the provider.
         if (borrowing && (await this.store.activeWorldLeaseCount(handle.id)) === 0) return undefined;
-        const opened = await this.worlds.open(handle);
+        const opened = await this.worlds.open(handle, options.wake === false ? { wake: false } : undefined);
         return this.resources ? await this.resources.prepare(opened) : opened;
       });
       if (!world) return this.openMetered(taskId, input, options, releaseAccess);

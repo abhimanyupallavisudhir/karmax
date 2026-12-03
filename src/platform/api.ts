@@ -96,7 +96,9 @@ import { stepWindow } from './step-window.js';
 import { importConversationShare } from '../agent/conversation-sources.js';
 import { SHARE_APPS } from '../agent/conversation-shares.js';
 import { hostLocal as deploymentHostLocal } from '../config/deployment.js';
-import { projectRepositoryCredential } from '../world/project-files.js';
+import { FileAccessError, FileNotFoundError, projectRepositoryCredential, worldRunning } from '../world/project-files.js';
+import { TaskFiles } from './task-files.js';
+import { secretScope, TaskSecrets } from '../autonomy/task-secrets.js';
 import { AuthorizationGrantError, LEVEL_AUDIENCES, type AuthorizationGap, type AuthorizationService, type EffectiveAuthorization } from './authorization.js';
 import { PermissionRequests, exactCapability, type PermissionRequest } from './permission-requests.js';
 import { AccessRequestError, RepositoryAccessRequests, type RepositoryAccessRequest } from '../integrations/repository-access.js';
@@ -117,7 +119,7 @@ import { isRemoteWorldKind, worldRepos, worldRepoSource } from '../world/types.j
 import { linkedTaskView, listTaskBranchViews, projectTaskByKey, taskBranchView, taskLanded, taskViewLabel, wikiBranchOf, wikiViewOpens } from './task-branch-views.js';
 import { pullRequestHandle } from '../world/pr-view.js';
 import { repositoryBrokerCredentials } from '../world/hosted-git.js';
-import { brokerImportTaskBranch, brokerPublishBranch, brokerRefreshUpstream, describePublishFailures, type GitBrokerAuth } from '../world/git-broker.js';
+import { brokerImportLiveTaskBranch, brokerImportTaskBranch, brokerPublishBranch, brokerRefreshUpstream, describePublishFailures, type GitBrokerAuth } from '../world/git-broker.js';
 import { sameRepository } from '../world/repository-identity.js';
 import { remoteName } from '../domain/world-location.js';
 import { forkLandingBranch, forkSourceLanding, forkWorldSource, type ForkWorldSource } from '../world/fork.js';
@@ -775,10 +777,10 @@ export class KarmaxApi {
     }
   }
 
-  private async openCollaborationWorld(taskId: string, handle: WorldHandle) {
-    if (this.deps.worldAccess) return this.deps.worldAccess.open(taskId, handle);
+  private async openCollaborationWorld(taskId: string, handle: WorldHandle, options: { wake?: boolean } = {}) {
+    if (this.deps.worldAccess) return this.deps.worldAccess.open(taskId, handle, options);
     if (!this.deps.worlds) throw new Error('world access is unavailable');
-    return { world: await this.deps.worlds.open(handle), handle, release: async () => {} };
+    return { world: await this.deps.worlds.open(handle, options.wake === false ? { wake: false } : undefined), handle, release: async () => {} };
   }
 
   private async collaborationCaller(token: string) {
@@ -1053,34 +1055,162 @@ export class KarmaxApi {
     return result;
   }
 
-  async importTaskBranch(token: string, sourceTaskId: string) {
+  // ── another task's files (wiki features/task-files) ─────────────────────────
+
+  private projectFilesReader?: () => import('../world/project-files.js').ProjectFiles;
+  private taskFilesService?: TaskFiles;
+
+  /** The gateway's Files reader, where none was given (one process, one reader). */
+  setProjectFiles(files: () => import('../world/project-files.js').ProjectFiles) {
+    this.projectFilesReader ??= files;
+  }
+
+  private taskFiles(): TaskFiles {
+    const files = this.deps.projectFiles ?? this.projectFilesReader?.();
+    if (!files) throw new Error('Reading task files is unavailable on this server.');
+    return this.taskFilesService ??= new TaskFiles({ store: this.deps.store, files,
+      scrub: async (taskId) => {
+        const secrets = new TaskSecrets({ store: this.deps.store, broker: this.deps.broker }, await secretScope(this.deps.store, taskId));
+        const scrubber = await secrets.refresh();
+        return (text: string) => scrubber.scrub(text);
+      } });
+  }
+
+  /**
+   * The task `key` names — its id, or its number (`5`, `#5`) in `projectId`,
+   * else in the caller's own project — and whether its project's data may be
+   * read too. Allowed exactly when the caller may read its conversation
+   * (task:conversation:read there). A task the caller cannot see at all
+   * answers as one that does not exist (#1102): only someone who can see it
+   * is told which right they lack.
+   */
+  private async readableTask(token: string, key: string, options: { attempt?: number; projectId?: string } = {}) {
+    const named = String(key ?? '').trim();
+    if (!named) throw new ValidationError('Name the task: its number or id.');
+    const numbered = /^#?\d+$/.test(named);
+    const asked = numbered ? `#${named.replace(/^#/, '')}` : named;
+    let projectId = options.projectId;
+    if (numbered && !projectId) {
+      const caller = await this.deps.tokens.verify(token);
+      projectId = caller?.taskId && caller.taskId !== '*' ? (await this.deps.store.getTask(caller.taskId))?.projectId : caller?.projectId;
+      if (!projectId) throw new ValidationError(`Task ${asked}: say its project (projectId), or name it by its id.`);
+    }
+    const found = numbered ? await projectTaskByKey(this.deps.store, projectId!, named)
+      : await this.deps.store.getTask(named);
+    const missing = () => new NotFoundError(`There is no task ${asked}${numbered ? ' in this project' : ''}`);
+    if (!found || (options.projectId && found.projectId !== options.projectId)) throw missing();
+    const sees = async (tool: string) => this.requireAsPerson(token, tool, { projectId: found.projectId, taskId: found.id })
+      .then(() => true, (error) => { if (error instanceof CapabilityError) return false; throw error; });
+    if (!(await sees('get_task'))) throw missing();
+    const task = options.attempt === undefined ? found : await projectTaskByKey(this.deps.store, found.projectId, found.id, options.attempt);
+    if (!task) throw new NotFoundError(`Task ${asked} has no attempt ${options.attempt}`);
+    if (!(await sees('read_task_file')))
+      throw new CapabilityError(`Reading task ${asked}'s files needs the right to read its conversation (task:conversation:read) in its project.`);
+    return { task, data: await sees('project:settings:read') };
+  }
+
+  /** File errors as the API answers them (404, 403), in their own words. */
+  private async fileAnswer<T>(read: () => Promise<T>): Promise<T> {
+    try { return await read(); }
+    catch (error) {
+      if (error instanceof FileNotFoundError) throw new NotFoundError(error.message);
+      if (error instanceof FileAccessError) throw new CapabilityError(error.message);
+      throw error;
+    }
+  }
+
+  async listTaskFiles(token: string, key: string, input: { path?: string; attempt?: number; projectId?: string } = {}) {
+    const { task, data } = await this.readableTask(token, key, input);
+    return this.fileAnswer(() => this.taskFiles().list(task, input.path ?? '', data));
+  }
+
+  async readTaskFile(token: string, key: string, input: { path: string; attempt?: number; projectId?: string; offset?: number; limit?: number }) {
+    const { task, data } = await this.readableTask(token, key, input);
+    return this.fileAnswer(() => this.taskFiles().read(task, input, data));
+  }
+
+  async searchTaskFiles(token: string, key: string, input: { query: string; path?: string; attempt?: number; projectId?: string }) {
+    const { task, data } = await this.readableTask(token, key, input);
+    return this.fileAnswer(() => this.taskFiles().search(task, input.query, input.path ?? '', data));
+  }
+
+  /**
+   * Copy another task's branch into this task's world (`refs/tavya/tasks/<id>/<repo>`),
+   * from wherever it can be had without its agent (wiki features/task-files):
+   * its running world itself (`from: 'live'`), else what it published — its
+   * last save pushes it (`saved`), or its agent did (`published`). Otherwise
+   * its agent is asked to publish (the collaboration request,
+   * `requested`), and this task hears when it has: then import again.
+   * `sourceTask` is its id or its number in this project. Allowed to whoever
+   * may read its conversation.
+   */
+  async importTaskBranch(token: string, sourceTask: string, options: { attempt?: number } = {}): Promise<{
+    sourceTaskId: string; refs?: Array<{ repo: string; branch: string; ref: string; sha: string }>;
+    from?: 'live' | 'saved' | 'published'; at?: number; uncommitted?: number;
+    requested?: { requestId: string; status: string }; message: string;
+  }> {
     const { task, handle } = (await this.collaborationTask(token, 'import_task_branch'));
-    const source = (await this.deps.store.getTask(sourceTaskId));
-    if (!source || source.projectId !== task.projectId) throw new Error('source task must belong to the same project');
-    const sourceHandle = ((await this.deps.store.currentWorld(sourceTaskId)) ?? source.lastView?.world) as WorldHandle | undefined;
-    if (!sourceHandle) throw new Error('source task has no published world branch');
-    const requiredSourceRepos = (await this.deps.store.listProjectRepositories(task.projectId)).flatMap((attachment) => {
+    const { task: source } = await this.readableTask(token, sourceTask, { ...options, projectId: task.projectId });
+    if (source.id === task.id) throw new ValidationError('That is this task: its branch is already here.');
+    const name = `#${source.num ?? source.id}`;
+    const sourceHandle = ((await this.deps.store.currentWorld(source.id)) ?? source.lastView?.world) as WorldHandle | undefined;
+    if (!sourceHandle) throw new ValidationError(`Task ${name} has no world yet, so it has no branch to import.`);
+    const attachments = (await this.deps.store.listProjectRepositories(task.projectId));
+    const requiredSourceRepos = attachments.flatMap((attachment) => {
       const checkout = worldRepos(sourceHandle).find((repo) => sameRepository(worldRepoSource(repo), attachment.repository.sshUrl));
       return checkout ? [checkout.name] : [];
     });
-    const sourceMissing = (await this.deps.store.listProjectRepositories(task.projectId))
-      .filter((attachment) => !worldRepos(sourceHandle)
-        .some((repo) => sameRepository(worldRepoSource(repo), attachment.repository.sshUrl)));
-    if (sourceMissing.length) throw new Error(`source task is missing newly attached checkout(s): ${sourceMissing.map((entry) => entry.repository.name).join(', ')}; ask its agent to call publish_task_branch to enroll and publish them`);
-    const published = (await this.deps.store.eventsSince(sourceTaskId, 0)).some((event) => {
-      if (event.type !== 'push.branch') return false;
-      const payload = event.payload as { branch?: string; repos?: string[] } | undefined;
-      return payload?.branch === sourceHandle.branch
-        && requiredSourceRepos.every((repo) => payload.repos?.includes(repo));
-    });
-    if (!published) throw new Error('source branch is not published yet; message its agent and ask it to commit and call publish_task_branch');
+    const sourceMissing = attachments.filter((attachment) => !worldRepos(sourceHandle)
+      .some((repo) => sameRepository(worldRepoSource(repo), attachment.repository.sshUrl)));
     const access = await this.openCollaborationWorld(task.id, handle);
     try {
       await this.enrollProjectRepositories(task, access.world);
-      const refs = await brokerImportTaskBranch(access.world, sourceHandle, sourceTaskId,
-        (await this.gitBrokerAuth(task.projectId)));
-      return { sourceTaskId, refs };
+      // Its running world, read in place (never woken): what it has now, committed.
+      if (await worldRunning(this.deps.store, sourceHandle)) {
+        const live = await this.openCollaborationWorld(source.id, sourceHandle, { wake: false }).catch(() => undefined);
+        if (live) {
+          try {
+            const refs = await brokerImportLiveTaskBranch(access.world, live.world, source.id);
+            const uncommitted = await uncommittedFiles(live.world);
+            return { sourceTaskId: source.id, refs, from: 'live', ...(uncommitted ? { uncommitted } : {}),
+              message: `Imported task ${name}'s branch from its running world (its commits as of now).`
+                + (uncommitted ? ` It also has ${uncommitted} uncommitted file${uncommitted === 1 ? '' : 's'}, not in its branch: read them with read_task_file.` : '') };
+          } finally { await live.release(); }
+        }
+      }
+      if (sourceMissing.length) throw new Error(`source task is missing newly attached checkout(s): ${sourceMissing.map((entry) => entry.repository.name).join(', ')}; ask its agent to call publish_task_branch to enroll and publish them`);
+      const publication = (await this.deps.store.eventsSince(source.id, 0)).filter((event) => {
+        if (event.type !== 'push.branch') return false;
+        const payload = event.payload as { branch?: string; repos?: string[] } | undefined;
+        return payload?.branch === sourceHandle.branch && requiredSourceRepos.every((repo) => payload.repos?.includes(repo));
+      }).at(-1);
+      if (publication) {
+        const refs = await brokerImportTaskBranch(access.world, sourceHandle, source.id, (await this.gitBrokerAuth(task.projectId)));
+        const saved = (publication.payload as { reason?: string } | undefined)?.reason === 'checkpoint';
+        const checkpoint = saved ? await this.deps.store.latestWorldCheckpoint(sourceHandle.id) : undefined;
+        const uncommitted = checkpoint?.filesystemDelta?.files ?? 0;
+        const when = new Date(publication.ts).toISOString().slice(0, 16).replace('T', ' ');
+        return { sourceTaskId: source.id, refs, from: saved ? 'saved' : 'published', at: publication.ts, ...(uncommitted ? { uncommitted } : {}),
+          message: `Imported task ${name}'s branch as ${saved ? 'saved' : 'its agent published it'} at ${when} UTC.`
+            + (uncommitted ? ` Its last save also holds ${uncommitted} uncommitted file${uncommitted === 1 ? '' : 's'}, not in its branch: read them with read_task_file.` : '') };
+      }
     } finally { await access.release(); }
+    // Only its agent can: ask it (the collaboration request), once.
+    const pending = (await this.deps.store.listCollaborationRequests({ requesterTaskId: task.id, targetTaskId: source.id, status: 'pending' }))
+      .find((request) => request.action === 'publish_branch');
+    let request = pending;
+    if (!request) {
+      try {
+        request = await this.requestAgentAction(token, { taskId: source.id, action: 'publish_branch',
+          message: `Task #${task.num ?? task.id} wants to import your branch (import_task_branch), and its commits can only come from you.` });
+      } catch (error) {
+        throw new Error(`Task ${name}'s branch can't be imported without its agent (it is not running and has not published it), and asking it failed: ${unwrapCause(error)}`);
+      }
+    }
+    if (request.status === 'failed') throw new Error(`Task ${name}'s branch can't be imported: it is not running, has not published it, and could not be asked to (${String((request.result as { reason?: unknown } | undefined)?.reason ?? 'it cannot publish now')}).`);
+    return { sourceTaskId: source.id, requested: { requestId: request.id, status: request.status },
+      message: `Task ${name} is not running and has not published its branch, so its agent was asked to publish it (request ${request.id}). `
+        + 'You will be told when it has; then call import_task_branch again. Meanwhile read_task_file reads its last saved files.' };
   }
 
   async refreshUpstream(token: string, branch?: string) {
@@ -12142,3 +12272,12 @@ export type WebhookView = IncomingWebhook & { linked?: Array<LinkedPerson & { na
 /** A person's linked chat account, with the bot it was made with. */
 export type ChatLinkView = Omit<ChatLink, 'hookId' | 'projectId' | 'organizationId'> & { bot: { id: string; name: string; username?: string } };
 
+/** How many files of a world's checkouts are not committed (what an import of its branch leaves behind). */
+async function uncommittedFiles(world: import('../world/types.js').World): Promise<number> {
+  let count = 0;
+  for (const repo of worldRepos(world.handle)) {
+    const status = await world.exec('git', ['status', '--porcelain'], { cwd: repo.root }).catch(() => undefined);
+    if (status?.code === 0) count += status.stdout.split('\n').filter((line) => line.trim()).length;
+  }
+  return count;
+}

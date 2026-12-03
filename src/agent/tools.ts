@@ -23,6 +23,8 @@ import { SUB_TASK_ACTIONS, URGENCY_LEVELS, type AgentWait, type SubTaskAction, t
 import { BRAND } from '../domain/brand.js';
 import { REPLY_ONCE } from './turn-answer.js';
 import { WIKI_ATTEMPT_DESCRIPTION, WIKI_TASK_DESCRIPTION, wikiToolAnswer, wikiVersionQuery } from '../domain/wiki-versions.js';
+import { IMPORT_TASK_BRANCH, LIST_TASK_FILES, READ_TASK_FILE, SEARCH_TASK_FILES, TASK_FILES_ATTEMPT, TASK_FILES_PATH, TASK_FILES_TASK,
+  taskFileToolAnswer, taskFilesQuery, taskFilesRoute } from '../domain/task-files.js';
 import { CLOUD_WORLD_PROVIDERS, COMPUTER_ROUTE_DESCRIPTION, computerRouteQuery, isComputerless } from '../domain/computer.js';
 import { NO_COMPUTER_MESSAGE } from '../world/none.js';
 
@@ -339,6 +341,48 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     name: 'list_payments',
     description: LIST_PAYMENTS_DESCRIPTION,
     parameters: { type: 'object', properties: {} },
+  },
+  {
+    name: 'read_task_file',
+    description: READ_TASK_FILE,
+    parameters: {
+      type: 'object',
+      properties: {
+        task: { type: 'string', description: TASK_FILES_TASK },
+        path: { type: 'string', description: TASK_FILES_PATH },
+        attempt: { type: 'number', description: TASK_FILES_ATTEMPT },
+        offset: { type: 'number', description: 'First line to read (1-based); for files over 256 KB.' },
+        limit: { type: 'number', description: 'How many lines.' },
+      },
+      required: ['task', 'path'],
+    },
+  },
+  {
+    name: 'list_task_files',
+    description: LIST_TASK_FILES,
+    parameters: {
+      type: 'object',
+      properties: {
+        task: { type: 'string', description: TASK_FILES_TASK },
+        path: { type: 'string', description: 'The folder; omit for the world root.' },
+        attempt: { type: 'number', description: TASK_FILES_ATTEMPT },
+      },
+      required: ['task'],
+    },
+  },
+  {
+    name: 'search_task_files',
+    description: SEARCH_TASK_FILES,
+    parameters: {
+      type: 'object',
+      properties: {
+        task: { type: 'string', description: TASK_FILES_TASK },
+        query: { type: 'string', description: 'A regular expression (case-insensitive); invalid ones are searched as plain text.' },
+        path: { type: 'string', description: 'Only under this folder (or this one file); omit for everything.' },
+        attempt: { type: 'number', description: TASK_FILES_ATTEMPT },
+      },
+      required: ['task', 'query'],
+    },
   },
   {
     name: 'request_spend',
@@ -663,6 +707,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           required: ['level', 'scope'],
         },
         credential_grants: { type: 'array', items: { type: 'string' } },
+        credential_policies: { type: 'object', description: 'Per granted vault item id: {"use"?: "auto"|"ask", "reveal"?: "auto"|"ask"|"never"}, overriding its policy for this task.' },
         authorization_audience: { type: 'array', items: { type: 'string' }, description: 'Whom to ask for what you cannot grant (default: the lowest level that can).' },
         authorization_reason: { type: 'string', description: 'Why the task needs what you cannot grant, for whoever approves it.' },
       },
@@ -1084,8 +1129,9 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'import_task_branch',
-    description: 'Fetch another task’s published branch into a namespaced local ref for inspection, testing, cherry-picking, or merging. A sub-task\'s project data comes into your world before you confirm it with platform_request(POST, "/api/tasks/<its id>/deliver-data").',
-    parameters: { type: 'object', properties: { source_task_id: { type: 'string' } }, required: ['source_task_id'] },
+    description: IMPORT_TASK_BRANCH,
+    parameters: { type: 'object', properties: { source_task_id: { type: 'string', description: TASK_FILES_TASK },
+      attempt: { type: 'number', description: TASK_FILES_ATTEMPT } }, required: ['source_task_id'] },
   },
   {
     name: 'refresh_upstream',
@@ -1559,6 +1605,16 @@ export function platformToolHandlers(
       return wikiToolAnswer(await platformRequest('GET', `/api/${scope}/${id}/wiki/search?q=${encodeURIComponent(String(args?.query ?? ''))}${wikiVersionQuery(args)}`));
     },
     async list_payments() { return JSON.stringify(await platformRequest('GET', '/api/cards')); },
+    async read_task_file(args) {
+      return taskFileToolAnswer('read', await platformRequest('GET', taskFilesRoute(args?.task, `/read${taskFilesQuery(args, ['path', 'attempt', 'offset', 'limit'])}`)));
+    },
+    async list_task_files(args) {
+      return taskFileToolAnswer('list', await platformRequest('GET', taskFilesRoute(args?.task, taskFilesQuery(args, ['path', 'attempt']))));
+    },
+    async search_task_files(args) {
+      return taskFileToolAnswer('search', await platformRequest('GET', taskFilesRoute(args?.task,
+        `/search${taskFilesQuery({ q: args?.query, path: args?.path, attempt: args?.attempt }, ['q', 'path', 'attempt'])}`)));
+    },
     async request_spend(args) {
       const r = await ctx.requestSpend({
         amount: Number(args?.amount ?? 0),
@@ -1768,7 +1824,7 @@ export function platformToolHandlers(
       const created: any = await platformRequest('POST', `/api/projects/${projectId}/tasks`, {
         title: args?.title, prompt: args?.prompt, workflow: args?.workflow,
         wikiContext: args?.wiki_context, draft: args?.draft, params: args?.params,
-        authorization: args?.authorization, credentialGrants: args?.credential_grants, holdForAuthorization: true,
+        authorization: args?.authorization, credentialGrants: args?.credential_grants, credentialPolicies: args?.credential_policies, holdForAuthorization: true,
         authorizationAudience: args?.authorization_audience, authorizationReason: args?.authorization_reason,
         ...(priority !== undefined ? { priority } : {}), ...(tags ? { tags } : {}),
       });
@@ -2003,7 +2059,9 @@ export function platformToolHandlers(
       return JSON.stringify(await platformRequest('POST', '/api/agent/git/publish', {}));
     },
     async import_task_branch(args) {
-      return JSON.stringify(await platformRequest('POST', '/api/agent/git/import', { sourceTaskId: String(args?.source_task_id ?? '') }));
+      const attempt = Number(args?.attempt);
+      return JSON.stringify(await platformRequest('POST', '/api/agent/git/import', { sourceTaskId: String(args?.source_task_id ?? ''),
+        ...(Number.isInteger(attempt) && attempt > 0 ? { attempt } : {}) }));
     },
     async refresh_upstream(args) {
       return JSON.stringify(await platformRequest('POST', '/api/agent/git/refresh-upstream', { branch: args?.branch ? String(args.branch) : undefined }));

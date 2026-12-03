@@ -52,6 +52,8 @@ describe('Review by the agent that created the task (real Temporal + git, mock a
       const [ask] = asks(await view(creator), t.created.id);
       expect(ask.to).toEqual(['agent:do']);
       expect(ask.text).toContain('"Created", which you created, is ready for your review');
+      // How to check its work: its files, and its branch to build (wiki features/task-files).
+      expect(ask.text).toMatch(/read_task_file, list_task_files and search_task_files with task: "[^"]+" read its files, and import_task_branch\("[^"]+"\) copies its branch/);
       expect(ask.text).toContain(`respond_to_sub_task (child_task_id: "${t.created.id}")`);
 
       // It asks for a change (and works on): the created task's agent gets it from the creator, and asks again.

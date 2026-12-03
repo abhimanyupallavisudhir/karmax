@@ -73,11 +73,21 @@ The app has two targets: **App** and **ShareExtension** (`io.tavya.app.share`). 
 | `APPSTORE_API_KEY_ID`, `APPSTORE_API_ISSUER_ID` | App Store Connect → Users and Access → Integrations → App Store Connect API: the key's ID and the issuer ID. Use the Admin role, which cloud-managed distribution signing needs. |
 | `APPSTORE_API_KEY_P8` | base64 of the `AuthKey_<ID>.p8` file downloaded when the key was created (downloadable once). |
 | `APPLE_TEAM_ID` | Apple Developer → Membership details → Team ID. |
+| `IOS_DIST_CERT_P12_BASE64`, `IOS_DIST_CERT_PASSWORD` | base64 of the Apple Distribution certificate with its private key (.p12) and its password; see **App Store** below. |
 | `IOS_GOOGLE_SERVICE_INFO_PLIST` | base64 of `GoogleService-Info.plist`: Firebase console → iOS app `io.tavya.app`. Also upload an APNs auth key under Firebase → Cloud Messaging. |
 
 Before the first automated release:
 
 - **Play**: create the app in the Play Console and upload the first bundle by hand (Google requires it; the API can only add later releases). Until a release has been rolled out, run the workflow with `play_status: draft`.
-- **App Store**: create the app record for bundle ID `io.tavya.app` in App Store Connect. Signing certificates and profiles are created by `xcodebuild -allowProvisioningUpdates` with the API key; the archive step signs for development first, which needs at least one device registered to the team.
+- **App Store**: create the app record for bundle ID `io.tavya.app` in App Store Connect. The release is signed manually, so no device needs registering: the Release configuration of **App** and **ShareExtension** uses the `Apple Distribution` certificate (secrets below) and the App Store profiles **tavya App Store** and **tavya Share App Store**, which the job fetches by name with the API key (`scripts/app-store-signing.cjs install`). To make or renew them (both expire after a year):
+  ```sh
+  export ASC_KEY_ID=… ASC_ISSUER_ID=… ASC_KEY_PATH=AuthKey_….p8
+  openssl genrsa -out dist.key 2048 && openssl req -new -key dist.key -out dist.csr -subj "/CN=tavya iOS distribution"
+  node scripts/app-store-signing.cjs create-certificate dist.csr dist.cer   # prints the certificate id
+  node scripts/app-store-signing.cjs create-profiles <certificate id>      # replaces profiles of the same names
+  openssl x509 -inform der -in dist.cer -out dist.pem
+  openssl pkcs12 -export -legacy -inkey dist.key -in dist.pem -name "Apple Distribution" -out dist.p12   # → IOS_DIST_CERT_*
+  ```
+  A profile renewed for the same certificate needs no secret change. A team may hold only a few distribution certificates: revoke the old one once the new one is in the secrets.
 
 Store listing text and App Review notes are in `store/`.

@@ -56,6 +56,9 @@ Tasks
   task list|templates|show|open|logs [-f]|say   Follow and steer tasks; list the templates
   task confirm|cancel|retry [<task>]
   task retire [<task>]                   Stop a permanent co-ordinator (a CEO) for good; it has no cancel
+  task files [<task>] [path]             A task's files, read-only, from its latest state (live, else as
+  task cat [<task>] <path>               last saved, else its branch); never wakes it [--attempt <n>]
+  task grep [<task>] <pattern> [path]    … [--offset <line> --limit <lines>] for cat
   todo [<task>]                          The task's to-do list: what its agent does, what it waits on from you
                                          (its questions and requests too, with where to answer them)
   todo show [<task>] <id>                One item in full, its markdown body

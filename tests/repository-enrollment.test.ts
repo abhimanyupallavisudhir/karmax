@@ -72,7 +72,7 @@ describe('live project repository enrollment', () => {
       principal: `task-agent:${taskId}:do`, ceiling: caps, grantorCaps: caps,
     })).token;
     const parentToken = (await mint(parentTask.id, ['repository:write', 'task:git:publish']));
-    const childToken = (await mint(childTask.id, ['task:git:import']));
+    const childToken = (await mint(childTask.id, ['task:git:import', 'task:read', 'task:conversation:read']));
     const api = new KarmaxApi({
       store, tokens, client: {} as any, taskQueue: 'test', worldAccess, githubApp,
     });
