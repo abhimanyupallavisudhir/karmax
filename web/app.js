@@ -32237,8 +32237,20 @@ const PERSONAL_VISIBILITY = [['organization', 'Visible to my organizations', 'Ot
   ['private', 'Only my tasks', 'Nobody else’s task sees it at all.']];
 const PERSONAL_OWN_TASKS = [['allow', 'My tasks: allow', 'Your own tasks use it without asking.'], ['ask', 'My tasks: ask', 'Your own tasks ask first, too.']];
 const PERSONAL_DECIDES = [['me', 'I decide', 'Requests come to you.'], ['avatar', 'My Avatār decides', 'Requests go to the Avatār you chose below for that organization (you can still answer). Without one, they come to you.']];
-// The sections other kinds add to the card: [id, heading, tip, hydrate].
-const PERSONAL_SECTIONS = [];
+// The card's other sections: [id, heading, tip, hydrate(card)], each shown
+// once its kind defines its hydrate function (a function declaration, so it
+// may live beside its kind's other console code): it fills `.personal-<id>`.
+function personalSections() {
+  // (`typeof` of a name nothing declares is 'undefined', never an error.)
+  return [
+    ['cards', 'Cards', 'Payment cards of your own. Your tasks spend within each task’s budget as you choose; anyone else’s task asks you (or your Avatār) for every payment, within the card’s limit.',
+      typeof hydratePersonalCards === 'function' ? hydratePersonalCards : undefined],
+    ['apps', 'Apps', 'Your own app accounts (MCP or Composio), in each organization where you connected them.',
+      typeof hydratePersonalApps === 'function' ? hydratePersonalApps : undefined],
+    ['managers', 'Password managers', 'Link 1Password or Bitwarden: tavya fetches a secret from it only when a task uses it, and never keeps a copy.',
+      typeof hydratePersonalManagers === 'function' ? hydratePersonalManagers : undefined],
+  ].filter(([, , , hydrate]) => hydrate);
+}
 
 function personalSharingSelects(sharing, attr) {
   const select = (key, choices, value) => `<select class="personal-select" ${attr} data-sharing="${key}" aria-label="${esc(key)}" title="${esc(choices.map(([, label, tip]) => `${label}: ${tip}`).join('\n'))}">${
@@ -32273,7 +32285,7 @@ function personalCard() {
         </div></div>
       </details>
     </div>
-    ${PERSONAL_SECTIONS.map(([id, heading, tip]) => `<div class="personal-section" data-personal="${esc(id)}">
+    ${personalSections().map(([id, heading, tip]) => `<div class="personal-section" data-personal="${esc(id)}">
       <div class="section-sub">${esc(heading)} ${policyTip(tip)}</div><div class="setting-rows ruled personal-${esc(id)}">Loading…</div></div>`).join('')}
     <div class="personal-section" data-personal="avatars">
       <div class="section-sub">My Avatār ${policyTip('Where an item says “My Avatār decides”, this Avatār answers requests for it in that organization. Only your own Avatārs that can review can be chosen.')}</div>
@@ -32377,7 +32389,7 @@ function wirePersonalCard() {
   });
   void hydratePersonalItems();
   void hydratePersonalAvatars();
-  for (const [, , , hydrate] of PERSONAL_SECTIONS) void hydrate?.(card);
+  for (const [, , , hydrate] of personalSections()) void hydrate(card);
 }
 
 function profileView() {
