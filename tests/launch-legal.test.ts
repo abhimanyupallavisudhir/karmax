@@ -195,8 +195,8 @@ describe('paid-launch policies', () => {
     expect(billing).toContain('files Git ignores (such as installed dependencies, build output and caches) and running processes are deleted and not restored');
     expect(JSON.stringify(policyDocument('billing'))).toContain('compute top-ups are charged when bought');
     // A changed disclosure is a new version: acceptance evidence names the text a person saw.
-    expect(policyDocument('billing')!.version).toBe('2026-11-28.2');
-    expect(policyDocument('billing')!.effectiveDate).toBe('November 28, 2026');
+    expect(policyDocument('billing')!.version).toBe('2026-12-03.1');
+    expect(policyDocument('billing')!.effectiveDate).toBe('December 3, 2026');
   });
 
   it('says what the phone apps collect, and names FCM as a subprocessor (2026-11-17.1)', () => {
@@ -216,7 +216,7 @@ describe('paid-launch policies', () => {
     expect(dictation).toContain('tavya does not store the audio');
     const openRouter = (policyDocument('subprocessors')!.sections.flatMap((section) => section.bullets ?? [])).find((bullet) => bullet.startsWith('OpenRouter'))!;
     expect(openRouter).toContain('the audio of dictated phrases');
-    expect(privacy.version).toBe('2026-11-28.2');
+    expect(privacy.version).toBe('2026-12-03.1');
   });
 
   it('says what the desktop app and the apps’ offline copies keep, and names GitHub for desktop downloads (2026-11-28.2)', () => {
@@ -238,11 +238,16 @@ describe('paid-launch policies', () => {
     expect(desktop).toContain('no advertising, analytics or crash-reporting code');
     expect(desktop).toContain('Available offline');
     expect(desktop).not.toContain('read-only');
+    // Browsing through the person's computer (2026-12-03.1): what it does, and what tavya keeps of it.
+    expect(desktop).toContain('so the sites they visit see your computer’s IP address');
+    expect(desktop).toContain('never your home network unless you name a device on it');
+    expect(desktop).toContain('which task reached which host name');
+    expect(desktop).toContain('never the addresses of pages or what they contain');
     expect(desktop).toContain('until you upload or discard it');
     const github = (policyDocument('subprocessors')!.sections.flatMap((entry) => entry.bullets ?? [])).find((bullet) => bullet.startsWith('GitHub'))!;
     expect(github).toContain('the desktop app’s installers and updates');
     expect(github).toContain('IP address');
-    expect(privacy.version).toBe('2026-11-28.2');
+    expect(privacy.version).toBe('2026-12-03.1');
   });
 
   it('states the free trial and the included model, as a new policy version (2026-11-06.1)', () => {

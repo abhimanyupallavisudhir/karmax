@@ -248,7 +248,7 @@ export class Mux {
   /** The channel is gone: every stream ends with `code`. */
   destroy(code = 'relay-offline', message = 'the tunnel closed') {
     this.dead = true;
-    for (const stream of [...this.streams.values()]) stream.remoteClose({ code, message });
+    for (const stream of this.streams.values()) stream.remoteClose({ code, message });
     this.streams.clear();
   }
 }

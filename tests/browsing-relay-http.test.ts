@@ -160,6 +160,12 @@ describe('browsing relays through the gateway', () => {
     const me = await person('abhi');
     const view = await call(me, 'GET', '/api/user/relay');
     expect(view.body.relay).toMatchObject({ online: true, label: 'abhi’s laptop' });
+    // The sign-in it connected with ends (signed out, revoked): the relay is told and closed.
+    for (const sid of (gateway as any).sessions.keys()) if (String(sid).startsWith('session-abhi')) (gateway as any).sessions.delete(sid);
+    await gateway.relayHub!.recheckRelays();
+    await until(() => handle.status().status === 'refused');
+    expect(handle.status().detail).toBe('Your sign-in ended. Sign in to tavya again.');
+    await until(() => p.status().relay.state !== 'online');
   }, 30_000);
 
   it('another person’s task asks the owner, who alone decides — on their inbox and the task’s To-do', async () => {

@@ -1881,7 +1881,8 @@ export class Gateway {
           wssRelay.handleUpgrade(req, socket, head, (ws) => {
             ws.on('error', () => {});
             if (!admitted) { ws.close(4401, 'sign in to tavya'); return; }
-            if (admitted.kind === 'relay') this.relayHub!.acceptRelay(ws, admitted.userId);
+            if (admitted.kind === 'relay') this.relayHub!.acceptRelay(ws, admitted.userId,
+              async () => (await this.relayAdmission(req, url).catch(() => undefined))?.kind === 'relay');
             else void this.relayHub!.acceptTask(ws, admitted.token, admitted.taskId).catch(() => { try { ws.close(1011, 'relay unavailable'); } catch {} });
           });
           return;
@@ -12531,8 +12532,11 @@ export class Gateway {
       return { ...entry, ...(t?.num != null ? { taskNum: t.num } : {}), ...(t?.title ? { taskTitle: t.title } : {}) };
     }));
     const pending = await Promise.all((await relays.relayRequests(store, { owner: userId })).filter((r) => r.status === 'pending' && !r.dismissed)
-      .map(async (r) => ({ id: r.id, taskId: r.taskId, ...(await taskOf(r.taskId))?.num != null ? { taskNum: (await taskOf(r.taskId))!.num } : {},
-        requester: r.requester ? (await store.userDisplayName(r.requester)) ?? undefined : undefined, why: r.why, createdAt: r.createdAt })));
+      .map(async (r) => {
+        const num = (await taskOf(r.taskId))?.num;
+        return { id: r.id, taskId: r.taskId, ...(num != null ? { taskNum: num } : {}),
+          requester: r.requester ? (await store.userDisplayName(r.requester)) ?? undefined : undefined, why: r.why, createdAt: r.createdAt };
+      }));
     const settings = await relays.relaySettings(store, userId);
     const peopleNames = Object.fromEntries(await Promise.all(Object.keys(settings.sharing.people ?? {})
       .map(async (id) => [id, (await store.userDisplayName(id)) ?? 'Someone'] as const)));

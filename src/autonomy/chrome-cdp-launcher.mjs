@@ -242,7 +242,8 @@ async function watchBlocks() {
       if (!why || reported.has(host)) return;
       reported.add(host);
       void relayCall('/blocked', { host, status: why }).then((answer) => {
-        if (answer?.retry) { log(`${host} answered ${why}; reloading it through the person's computer`); void send('Page.reload', { ignoreCache: true }, message.sessionId); }
+        // Load the blocked address again (a reload of Chrome's error page for it would not fetch anything).
+        if (answer?.retry) { log(`${host} answered ${why}; loading it again through the person's computer`); void send('Page.navigate', { url: message.params.response.url }, message.sessionId); }
       });
     }
   };
@@ -282,8 +283,7 @@ async function relayToolCall(args = {}) {
   const status = await relayCall('/status');
   const others = status?.relay?.others?.length && status.relay.state !== 'online'
     ? ` Other people’s computers this task may ask to use: ${status.relay.others.map((o) => `${o.name} (ask: "${o.userId}")`).join(', ')}.` : '';
-  const offline = status?.relay?.state && status.relay.state !== 'online' && !args.stop ? ` ${status.relay.message}` : '';
-  return { ...text(`${answer.message}${offline}${others}`.replace(/\s+/g, ' ').trim()), ...(answer.ok ? {} : { isError: true }) };
+  return { ...text(`${answer.message}${others}`.replace(/\s+/g, ' ').trim()), ...(answer.ok ? {} : { isError: true }) };
 }
 
 /** Its 'close' (not 'exit') ends the launcher: output still in the relay is sent first. */

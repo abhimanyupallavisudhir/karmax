@@ -50,6 +50,9 @@ export function siteOf(host) {
   return labels.slice(-keep).join('.');
 }
 
+/** A message as a clause inside a sentence: no trailing full stop. */
+const clause = (text) => String(text ?? '').trim().replace(/[.\s]+$/, '');
+
 const onSite = (host, site) => { const name = String(host).toLowerCase(); return name === site || name.endsWith(`.${site}`); };
 
 /** Never through the relay: the task's own machine and network. */
@@ -119,6 +122,7 @@ export function createProxy({ port = Number(process.env.KARMAX_RELAY_PORT) || DE
     if (!current || current.mode === 'off') { if (current?.mode === 'off') relay = { state: 'off', message: 'Browsing through the person’s computer is off for this task.' }; return; }
     if (ws || !wanted) return;
     wanted = false;
+    if (typeof WS !== 'function') { relay = { state: 'unavailable', message: 'This computer’s Node has no WebSocket (Node 22 or later is needed)' }; return; }
     const url = new URL('/ws/relay/task', current.gateway);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     const socket = new WS(url.href, { headers: { authorization: `Bearer ${current.token}` } });
@@ -194,6 +198,7 @@ export function createProxy({ port = Number(process.env.KARMAX_RELAY_PORT) || DE
       try {
         const stream = await relayed(host, port);
         counts.relayed++;
+        stream.viaRelay = true;
         return stream;
       } catch (error) {
         counts.fellBack++;
@@ -206,11 +211,24 @@ export function createProxy({ port = Number(process.env.KARMAX_RELAY_PORT) || DE
           'cap-connections': error.message, 'cap-data': error.message, 'refused-private': error.message, 'refused-port': error.message,
           timeout: 'the relay did not answer in time',
         }[error.code] ?? error.message;
-        note(`${site} loaded through the task’s own connection, not the person’s computer: ${why}.`, `fallback:${site}:${error.code}`);
+        note(`${site} loaded through the task’s own connection, not the person’s computer: ${clause(why)}.`, `fallback:${site}:${error.code}`);
       }
     }
     counts.direct++;
     return direct(host, port);
+  }
+
+  /** Open browser connections: host and which way each goes. Switching a site
+   * closes the ones going the other way, or the browser would keep reusing a
+   * pooled connection (HTTP keep-alive, HTTP/2) and the switch would not take. */
+  const open_ = new Set();
+  function rerouted(site) {
+    for (const connection of open_) {
+      if (!onSite(connection.host, site) && siteOf(connection.host) !== site) continue;
+      if (connection.relayed === throughRelay(connection.host)) continue;
+      connection.socket.destroy();
+      connection.upstream.destroy();
+    }
   }
 
   // ── SOCKS5 ──
@@ -256,6 +274,9 @@ export function createProxy({ port = Number(process.env.KARMAX_RELAY_PORT) || DE
     catch (error) { if (!socket.destroyed) { reply(socket, errorReply(error)); socket.end(); } return; }
     if (socket.destroyed) { upstream.destroy(); return; }
     reply(socket, REPLY.ok);
+    const connection = { host, socket, upstream, relayed: upstream.viaRelay === true };
+    open_.add(connection);
+    socket.once('close', () => open_.delete(connection));
     if (rest.length) upstream.write(rest);
     socket.pipe(upstream);
     upstream.pipe(socket);
@@ -284,12 +305,14 @@ export function createProxy({ port = Number(process.env.KARMAX_RELAY_PORT) || DE
     if (through === 'direct') {
       sites.delete(site);
       saveSites();
+      rerouted(site);
       return { ok: true, site, message: `${site} now loads through the task’s own connection${current === 'always' ? ' — except that this task sends every site through the person’s computer (Computer → Browsing: Always)' : ''}.` };
     }
     ensureTunnel();
     if (current === 'off') return { ok: false, site, message: 'Browsing through the person’s computer is off for this task (Computer → Browsing). Ask them to turn it on if this site needs it.' };
     sites.set(site, { why: why || 'asked', at: Date.now() });
     saveSites();
+    rerouted(site);
     const where = relay.state === 'online' ? `${relay.label ? `“${relay.label}”` : 'the person’s computer'}${relay.owner ? ` (${relay.owner})` : ''}` : undefined;
     return { ok: true, site, relay: relay.state, message: where
       ? `${site} now loads through ${where}: the site sees their home connection. Reload the page to use it.`
@@ -318,11 +341,12 @@ export function createProxy({ port = Number(process.env.KARMAX_RELAY_PORT) || DE
         if (mode() !== 'blocked' || routed || local(host)) return send(200, { retry: false, routed, site, relay: relay.state });
         ensureTunnel();
         if (relay.state !== 'online') {
-          note(`${site} turned the task’s computer away (${input.status ?? 'blocked'}). Loading it through the person’s computer could help, but their relay is offline: ${relay.message || 'they can turn on “Route agents’ browsing” in the tavya app, or run `tavya relay`'}.`, `blocked-offline:${site}`);
+          note(`${site} turned the task’s computer away (${input.status ?? 'blocked'}). Loading it through the person’s computer could help, but their relay is not online: ${clause(relay.message) || 'they can turn on “Route agents’ browsing” in the tavya app, or run `tavya relay`'}.`, `blocked-offline:${site}`);
           return send(200, { retry: false, site, relay: relay.state });
         }
         sites.set(site, { why: `blocked (${input.status ?? 'challenge'})`, at: Date.now() });
         saveSites();
+        rerouted(site);
         note(`${site} turned the task’s computer away (${input.status ?? 'blocked'}), so it now loads through ${relay.label ? `“${relay.label}”` : 'the person’s computer'}${relay.owner ? ` (${relay.owner})` : ''}; the page was reloaded.`, `fallback-on:${site}`);
         return send(200, { retry: true, site, relay: relay.state });
       }

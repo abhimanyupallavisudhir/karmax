@@ -63,10 +63,12 @@ async function run(api: Api, out: Output, flags: Record<string, any>): Promise<n
         print(event, `${clock()}  ${words[event.status] ?? event.status}`);
         if (event.status === 'replaced') finished?.(0);
         if (event.status === 'refused') finished?.(EXIT.auth);
-      } else if (event.type === 'close') {
-        const outcome = event.outcome === 'refused' ? `refused: ${event.message}` : event.outcome === 'failed' ? `failed: ${event.message}` : bytes(event.bytes);
-        print(event, `${clock()}  ${taskName(event.task)}  ${event.host}  ${outcome}`);
-      }
+      } else if (event.type === 'open') {
+        // Which task reaches which host, as it happens (never a path or what it carries).
+        print(event, `${clock()}  ${taskName(event.task)}  ${event.host}`);
+      } else if (event.type === 'close' && (event.outcome === 'refused' || event.outcome === 'failed')) {
+        print(event, `${clock()}  ${taskName(event.task)}  ${event.host}  ${event.outcome}: ${event.message}`);
+      } else if (event.type === 'close' && out.json) print(event, '');
     },
   });
   const stop = () => { handle.stop(); finished?.(0); };

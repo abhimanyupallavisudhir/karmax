@@ -3233,6 +3233,8 @@ export class Store {
       pushDevices: (await this.listPushSubscriptions(userId)).map(({ id, kind, label, createdAt, lastPushedAt }) => ({ id, kind, label, createdAt, lastPushedAt })),
       // Their own payment cards (never the card details, which stay in the vault).
       paymentCards: await this.listUserCards(userId),
+      // Their browsing relay (wiki features/browsing-relay): who it serves, the hosts tasks reached through it, asks for it.
+      browsingRelay: await (await import('../platform/relays.js')).relayData(this, userId),
       security: {
         secretsIncluded: false,
         omitted: ['password hashes', 'session tokens', 'OAuth tokens and state', 'credential values and handles',

@@ -31,6 +31,8 @@ interface RelayConn {
   streams: Map<number, Pair>;
   nextId: number;
   alive: boolean;
+  /** Whether the sign-in it connected with still holds (revoked, signed out everywhere, account closed). */
+  stillValid?: () => Promise<boolean>;
 }
 
 interface TaskStatus { state: RelayState; owner?: string; message: string; label?: string; ownerName?: string; others: Array<{ userId: string; name: string }> }
@@ -67,7 +69,7 @@ export class RelayHub {
 
   constructor(private deps: { store: HubStore; tokens: Pick<TokenAuthority, 'verify'>; now?: () => number; pingMs?: number; recheckMs?: number }) {
     const ping = setInterval(() => this.heartbeat(), deps.pingMs ?? 25_000);
-    const recheck = setInterval(() => { void this.recheckAll(); }, deps.recheckMs ?? 30_000);
+    const recheck = setInterval(() => { void this.recheckRelays(); void this.recheckAll(); }, deps.recheckMs ?? 30_000);
     const flush = setInterval(() => { void this.flush(); }, 10_000);
     for (const timer of [ping, recheck, flush]) { timer.unref(); this.timers.push(timer); }
   }
@@ -76,9 +78,9 @@ export class RelayHub {
 
   // ── the person's relay ──
 
-  acceptRelay(ws: WebSocket, userId: string): void {
+  acceptRelay(ws: WebSocket, userId: string, stillValid?: () => Promise<boolean>): void {
     const conn: RelayConn = { userId, ws, label: 'A computer', version: '', caps: normalizeCaps(), lan: 0, since: this.now(),
-      streams: new Map(), nextId: 1, alive: true };
+      streams: new Map(), nextId: 1, alive: true, ...(stillValid ? { stillValid } : {}) };
     let hello = false;
     ws.on('pong', () => { conn.alive = true; });
     ws.on('message', (data, isBinary) => {
@@ -114,7 +116,7 @@ export class RelayHub {
       if (frame.type === FRAME.CLOSE) this.unpair(pair, frameJson(frame.payload).code ? 'refused' : 'done');
     });
     ws.on('close', () => {
-      for (const pair of [...conn.streams.values()]) {
+      for (const pair of conn.streams.values()) {
         this.sendFrame(pair.task.ws, FRAME.CLOSE, pair.taskSid, { code: 'relay-offline', message: 'the relay disconnected' });
         this.unpair(pair, 'done');
       }
@@ -174,7 +176,7 @@ export class RelayHub {
     });
     ws.on('close', () => {
       this.tasks.delete(conn);
-      for (const pair of [...conn.streams.values()]) {
+      for (const pair of conn.streams.values()) {
         this.sendFrame(pair.relay.ws, FRAME.CLOSE, pair.relaySid, { code: 'reset', message: 'the task’s browser went away' });
         this.unpair(pair, 'done');
       }
@@ -268,7 +270,7 @@ export class RelayHub {
     const text = JSON.stringify(wire);
     if (text !== conn.sentStatus) { conn.sentStatus = text; this.sendControl(conn.ws, wire); }
     // A relay that no longer serves this task stops carrying its streams.
-    for (const pair of [...conn.streams.values()]) {
+    for (const pair of conn.streams.values()) {
       if (status.state === 'online' && pair.relay.userId === status.owner) continue;
       this.sendFrame(pair.relay.ws, FRAME.CLOSE, pair.relaySid, { code: 'not-allowed', message: 'this relay no longer serves the task' });
       this.sendFrame(conn.ws, FRAME.CLOSE, pair.taskSid, { code: 'not-allowed', message: status.message });
@@ -277,6 +279,15 @@ export class RelayHub {
   }
 
   /** Re-read who serves every connected task (a relay came or went, a setting or approval changed). */
+  /** Relays whose sign-in no longer holds are told so and closed (4401: sign in again). */
+  async recheckRelays(): Promise<void> {
+    await Promise.all([...this.relays.values()].map(async (conn) => {
+      if (!conn.stillValid || await conn.stillValid().catch(() => true)) return;
+      this.sendControl(conn.ws, { type: 'refused', message: 'Your sign-in ended. Sign in to tavya again.' });
+      try { conn.ws.close(4401, 'signed out'); } catch { /* closed */ }
+    }));
+  }
+
   async recheckAll(taskId?: string): Promise<void> {
     await Promise.all([...this.tasks].filter((conn) => !taskId || conn.taskId === taskId).map((conn) => this.recheck(conn).catch(() => undefined)));
   }

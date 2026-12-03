@@ -2126,7 +2126,9 @@ function readComputerBlock(box) {
     network: features.allowlist && value('.cf-network') === 'restricted'
       ? { unrestricted: false, allowDomains: list('.cf-domains'), allowCidrs: list('.cf-cidrs') }
       : features.basic && value('.cf-network') === 'basic' ? { unrestricted: true, basic: true } : { unrestricted: true },
-    browseVia: value('.cf-browse') || undefined,
+    // Only when it differs from what the block inherits (the default: when a site blocks it), so a task follows its project's choice.
+    browseVia: value('.cf-browse') && value('.cf-browse') !== ((JSON.parse(box.getAttribute('data-inherit') || 'null') || {}).browseVia || 'blocked')
+      ? value('.cf-browse') : undefined,
   };
   return Object.fromEntries(Object.entries(out).filter(([, item]) => item !== undefined));
 }
@@ -28266,7 +28268,7 @@ function relayLogRows(log) {
     const what = `${row.connections} connection${row.connections === 1 ? '' : 's'}${row.refused ? ` · ${row.refused} refused` : ''}`;
     return `<tr><td class="relay-host" title="${esc(row.host)}">${esc(row.host)}</td>
       <td><a href="#" data-relay-task="${esc(row.taskId)}" title="${esc(row.taskTitle || '')}">${esc(task)}</a></td>
-      <td class="setting-muted" title="${esc(what)}">${esc(formatBytes(row.bytes))}</td><td class="setting-muted">${esc(when)}</td></tr>`;
+      <td class="setting-muted${!row.connections && row.refused ? ' relay-refused' : ''}" title="${esc(what)}">${esc(!row.connections && row.refused ? 'Refused' : formatBytes(row.bytes))}</td><td class="setting-muted">${esc(when)}</td></tr>`;
   }).join('');
 }
 async function hydratePersonalRelay(card) {

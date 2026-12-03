@@ -193,7 +193,11 @@ describe('browsing through a person’s computer', () => {
     // The agent's own ask routes a site too.
     expect(blocked.p.route(`http://${SITE}:${sitePort}/x`, 'relay')).toMatchObject({ ok: true, site: SITE });
     expect(from(await socksGet(blocked.port, SITE, sitePort))).toBe('127.0.0.2');
+    // Switching a site closes its open connections going the other way (a browser would keep reusing them).
+    const pooled = await socksOpen(blocked.port, SITE, sitePort);
+    const pooledClosed = new Promise((resolve) => pooled.once('close', resolve));
     expect(blocked.p.route(SITE, 'direct')).toMatchObject({ ok: true });
+    await pooledClosed;
     expect(from(await socksGet(blocked.port, SITE, sitePort))).toBe('127.0.0.1');
   });
 
