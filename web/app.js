@@ -19129,7 +19129,7 @@ function statusWaitsOnHtml(v, item) {
   const task = num ? (S.tasks || []).find((t) => String(t.num) === num && t.projectId === taskRecord(v.taskId)?.projectId) : ref.startsWith('task_') ? taskRecord(ref) || { id: ref } : null;
   if (num || task) {
     const base = projectBase(taskRecord(v.taskId)?.projectId || S.projectId);
-    const href = task?.num != null || !num ? taskUrl(task.id, taskRecord(task.id)) : `${base}/tasks/${num}`;
+    const href = task?.num != null || !num ? taskUrl(task.id, taskRecord(task.id)) : taskAddress(base, { num });
     return `<span class="status-waits">Waits on <a data-spa href="${esc(href)}">${esc(num ? `#${num}` : task.num != null ? `#${task.num}` : ref)}</a></span>`;
   }
   const other = (v.todos?.items || []).find((candidate) => candidate.id === ref);
