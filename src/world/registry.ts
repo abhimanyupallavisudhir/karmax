@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { WorldOperationLock } from './operation-lock.js';
 import { SharedWorldCoordination } from './shared-coordination.js';
-import { World, WorldHandle, WorldKind, WorldLifecycleState, WorldOpenOptions, WorldProvider, WorldSpec } from './types.js';
+import { World, WorldHandle, WorldKind, WorldLifecycleState, WorldOpenOptions, WorldProvider, WorldSpec, WorldNotRunningError } from './types.js';
 import { WorktreeProvider } from './worktree.js';
 import { MemoryWorldProvider } from './memory.js';
 import { NoneWorldProvider } from './none.js';
@@ -127,6 +127,11 @@ export class WorldRegistry {
       const current = (await this.resolveHandle?.(handle)) ?? handle;
       try {
         const provider = this.get(current.kind);
+        // Connecting to a paused sandbox resumes it (E2B does): ask its control plane first.
+        if (options?.wake === false && provider.probe) {
+          const probed = await provider.probe(current).catch(() => undefined);
+          if (probed && probed !== 'ready') throw new WorldNotRunningError();
+        }
         return await (options ? provider.open(current, options) : provider.open(current));
       } catch (error) {
         // Not waking it means not making it anew either.

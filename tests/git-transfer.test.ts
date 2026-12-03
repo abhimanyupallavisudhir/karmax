@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WorktreeProvider } from '../src/world/worktree.js';
 import { gitOrThrow, git, ensureIdentity } from '../src/world/git.js';
-import { brokerPublishBranch, brokerPushBranches, brokerFinalizeMerge, brokerImportTaskBranch, brokerRefreshUpstream, brokerRefreshBranch } from '../src/world/git-broker.js';
+import { brokerPublishBranch, brokerPushBranches, brokerFinalizeMerge, brokerImportLiveTaskBranch, brokerImportTaskBranch, brokerRefreshUpstream, brokerRefreshBranch } from '../src/world/git-broker.js';
 import { createGitBundle, downloadGitBundle, uploadGitBundle } from '../src/world/git-transfer.js';
 
 const roots: string[] = [];
@@ -87,6 +87,26 @@ describe('bounded incremental Git handoffs', () => {
     await gitOrThrow(f.source, ['push', f.remote, `HEAD:refs/heads/${author.handle.branch}`]);
     expect((await brokerRefreshBranch(author, f.env)).updated[0]!.sha).toBe(await gitOrThrow(f.source, ['rev-parse', 'HEAD']));
     expect(await brokerPublishBranch(author, f.env)).toEqual({ pushed: ['app'], skipped: [] });
+  });
+
+  it('imports a running task\'s unpublished commits straight from its world into another, through the host only (wiki features/task-files)', async () => {
+    const f = await fixture();
+    const author = await f.world('live-author');
+    const reader = await f.world('live-reader');
+    fs.writeFileSync(path.join(author.handle.root, 'proof.lean'), 'theorem t : True := trivial\n');
+    await commit(author.handle.root);
+    const tip = await gitOrThrow(author.handle.root, ['rev-parse', 'HEAD']);
+    const refs = await brokerImportLiveTaskBranch(reader, author, 'live-author');
+    expect(refs).toEqual([{ repo: 'app', branch: author.handle.branch, ref: 'refs/tavya/tasks/live-author/app', sha: tip }]);
+    expect(await gitOrThrow(reader.handle.root, ['show', `${refs[0]!.ref}:proof.lean`])).toBe('theorem t : True := trivial');
+    // Never pushed anywhere, and no transfer files left behind in either world.
+    expect((await git(f.remote, ['rev-parse', '--verify', '--quiet', `refs/heads/${author.handle.branch}`])).code).not.toBe(0);
+    expect((await git(author.handle.root, ['status', '--porcelain'])).stdout).toBe('');
+    expect((await git(reader.handle.root, ['status', '--porcelain'])).stdout).toBe('');
+    // Again with nothing new: no bytes move.
+    const write = vi.spyOn(reader, 'writeFileBuffer');
+    expect((await brokerImportLiveTaskBranch(reader, author, 'live-author'))[0]!.sha).toBe(tip);
+    expect(write).not.toHaveBeenCalled();
   });
 
   it('transfers genuinely new content over 256 MiB in both directions, then lands and verifies it from a fresh clone', async () => {

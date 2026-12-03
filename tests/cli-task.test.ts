@@ -175,3 +175,35 @@ it('a permanent co-ordinator has no `task cancel`: a person retires it with `tas
   expect(retire.stdout).toContain('Retired.');
   expect((await f.store.getTask(task.id))!.lastView).toMatchObject({ status: 'cancelled', stage: 'cancelled' });
 });
+
+it('reads another task\'s files from the command line, as it has them, never its secrets (wiki features/task-files)', async () => {
+  const f = await cliFixture(cleanups);
+  const { world, num } = await f.cloudTask('Write the proof');
+  fs.writeFileSync(path.join(world.handle.root, 'proof.lean'), 'theorem t : True := trivial\n');
+  fs.writeFileSync(path.join(world.handle.root, 'id_ed25519'), 'PRIVATE KEY\n');
+  const ref = `${f.project.id}#${num}`;
+  const listed = await f.tavya(f.laptop, ['task', 'files', ref]);
+  expect(listed.code, listed.stderr).toBe(0);
+  expect(listed.stdout).toMatch(/^Task #\d+, live from its running world: \/ \(\d+ hidden: secrets, Git-ignored or tavya's own\)\n/);
+  // Its data, mounted where Git ignores it, still shows.
+  expect(listed.stdout.split('\n')).toEqual(expect.arrayContaining(['data/  (data)', 'proof.lean  28', 'README.md  7']));
+  expect(listed.stdout).not.toContain('id_ed25519');
+  const cat = await f.tavya(f.laptop, ['task', 'cat', ref, 'proof.lean']);
+  expect(cat.code, cat.stderr).toBe(0);
+  expect(cat.stdout).toBe('theorem t : True := trivial\n');
+  expect(cat.stderr).toMatch(/^Task #\d+, live from its running world: proof.lean lines 1–1 of 1\n/);
+  const grep = await f.tavya(f.laptop, ['task', 'grep', ref, 'TRIVIAL', '--json']);
+  expect(JSON.parse(grep.stdout)).toMatchObject({ matches: [{ path: 'proof.lean', line: 1, text: 'theorem t : True := trivial' }], state: { mode: 'live' } });
+  const secret = await f.tavya(f.laptop, ['task', 'cat', ref, 'id_ed25519']);
+  expect(secret.code).not.toBe(0);
+  expect(secret.stderr).toContain('id_ed25519 is not shown: it may hold secrets');
+  // The API by number, in the caller's project (a person's token names it), and refusals in words.
+  const get = (route: string, token = f.maintainer) => fetch(`${f.server.url}${route}`, { headers: { authorization: `Bearer ${token}` } })
+    .then(async (response) => ({ status: response.status, body: await response.json() as any }));
+  expect((await get(`/api/tasks/${num}/files/read?path=proof.lean`)).body).toMatchObject({ content: 'theorem t : True := trivial', state: { mode: 'live' } });
+  expect(await get(`/api/tasks/%23${num}/files/search?q=trivial&projectId=${f.project.id}`)).toMatchObject({ status: 200, body: { files: expect.any(Number) } });
+  expect(await get('/api/tasks/999/files')).toEqual({ status: 404, body: { error: 'There is no task #999 in this project' } });
+  expect((await get(`/api/tasks/${num}/files/read?path=.env`)).status).toBe(403);
+  // A viewer may read a task's conversation, so its files too.
+  expect((await f.tavya(f.laptop, ['task', 'cat', ref, 'proof.lean'], { token: f.viewer })).stdout).toBe('theorem t : True := trivial\n');
+});
