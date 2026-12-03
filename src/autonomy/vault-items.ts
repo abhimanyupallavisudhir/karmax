@@ -22,7 +22,7 @@ import { isEnvName } from '../util/shell.js';
 import { envEntryProblem, type SkippedEnv } from '../util/work-env.js';
 import { parseSavedSession, sessionDomainError } from './browser-session.js';
 import { paths } from '../config/paths.js';
-import { handleRef, recordSecretRefs } from './task-secrets.js';
+import { handleRef, intentOf, recordSecretRefs } from './task-secrets.js';
 import type { VaultReference } from './password-managers.js';
 
 /**
@@ -248,6 +248,31 @@ let approverCheck: VaultApproverCheck | undefined;
  * one (tests, standalone vaults) only a closed account ends it. */
 export function connectVaultApprovers(check: VaultApproverCheck | undefined): void {
   approverCheck = check;
+}
+
+let copiesBroker: CredentialBroker | undefined;
+
+/** Production connects the broker that deletes a finished task's copies of
+ * password-manager values (`releaseReferenceCopies`, run as its requests
+ * settle; runtime/execution-services.ts). The store that settles a task has no
+ * broker of its own. */
+export function connectReferenceCopies(broker: CredentialBroker | undefined): void {
+  copiesBroker = broker;
+}
+
+/** Where a task's copy of a value it read from a password manager is kept. */
+const referenceCopy = (intent: string, itemId: string, field: VaultFieldName) => `reference-use:${intent}:${itemId}:${field}`;
+
+/** Delete the copies of password-manager values a task used, now that it has
+ * ended: they were kept only to hide those values from what it showed. */
+export async function releaseReferenceCopies(store: { kvEntries?(prefix: string): Promise<Array<{ key: string }>>; kvDelete?(k: string): void | Promise<void>;
+  getTask?(id: string): Promise<{ intentId?: string } | undefined> }, taskId: string): Promise<void> {
+  if (!copiesBroker || !store.kvEntries) return;
+  const owner = `secretref:${await intentOf(store, taskId)}:handle:`;
+  for (const { key } of await store.kvEntries(`${owner}reference-use:`)) {
+    await copiesBroker.deleteHandle(key.slice(owner.length));
+    await store.kvDelete?.(key);
+  }
 }
 
 /** A person's decision that answers later asks for the rest of a task. */
@@ -696,7 +721,8 @@ export class VaultItems {
    *  Never expose the result to an agent; the gated path is `resolveField`. */
   async readSecret(item: VaultItem, field: VaultFieldName): Promise<string | undefined> {
     if (!item.fields.includes(field)) return undefined;
-    if (item.reference) return this.fetchReference(item, field);
+    // Never past the gate: a reference is fetched only by resolveField, audited.
+    if (item.reference) throw new ValidationError(`“${item.label}” is read live from its password manager and is never copied into another store`);
     return this.requireBroker().resolve(itemHandle(item.id, field), { taskId: item.provenance.taskId, caps: [`use-credential:item:${item.id}:${field}`, `use-credential:*`] });
   }
 
@@ -1234,6 +1260,22 @@ export class VaultItems {
     return managers.readReference(this.requireBroker(), link, item.reference!, field, item.type);
   }
 
+  /** Keep a value a task read from a password manager, encrypted under its
+   * item owner's key, until the task ends (`releaseReferenceCopies`), so it is
+   * hidden from what the task shows whether or not the manager answers again.
+   * A value the manager changed meanwhile gets a copy of its own. */
+  private async keepForTask(item: VaultItem, field: VaultFieldName, secret: string, taskId: string): Promise<string> {
+    const broker = this.requireBroker();
+    const base = referenceCopy(await intentOf(this.store as Parameters<typeof intentOf>[0], taskId), item.id, field);
+    const kept = await broker.resolve(base, { caps: [`use-credential:${base}`] }).catch(() => undefined);
+    if (kept === secret) return base;
+    const handle = kept === undefined ? base : `${base}:${newId('rv')}`;
+    // Recorded first: a copy is never left that its task's end would not find.
+    await recordSecretRefs(this.store, taskId, [handleRef(handle)]);
+    await broker.registerHandle(handle, secret, item.ownerUserId ? userScope(item.ownerUserId) : organizationScope(this.organizationId));
+    return handle;
+  }
+
   /** Delete the references into a manager being unlinked: they cannot work without it. */
   async deleteReferencesTo(managerId: string): Promise<number> {
     const items = (await this.index()).filter((item) => item.reference?.managerId === managerId);
@@ -1249,8 +1291,9 @@ export class VaultItems {
     // Resolved (and audited by the broker) once, outside the re-runnable transaction.
     const secret = item.reference ? await this.fetchReference(item, field)
       : await this.requireBroker().resolve(handle, { taskId: ctx.taskId, caps: [`use-credential:${handle}`] });
-    // What scrubbing reads back: the handle, or the reference to fetch again (never the value).
-    const secretRef = item.reference ? (await import('./password-managers.js')).referenceSecretRef(item.reference, field, item.type) : handleRef(handle);
+    // What scrubbing reads back: the item's handle, or the task's own copy of a
+    // value fetched from a password manager (which may not answer again).
+    const secretRef = item.reference ? (ctx.taskId ? handleRef(await this.keepForTask(item, field, secret, ctx.taskId)) : undefined) : handleRef(handle);
     return this.store.transaction(async () => {
     // Read fresh usage: callers may reuse an item across several fields. An item
     // without its own usage key yet reads the index, which also migrates legacy

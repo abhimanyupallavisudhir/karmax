@@ -16,7 +16,9 @@ import { BRAND } from '../domain/brand.js';
  * access credential (in the vault, under the owner's data key); a referenced
  * value is fetched from the manager at the moment of use, through the same
  * gate as any item's (VaultItems.access → resolveField), and is never written
- * anywhere: not to the vault, the store, events, workflow history or logs.
+ * to the store, events, workflow history or logs. The one copy kept is the
+ * task's own: a value a task used stays encrypted in the vault until that task
+ * ends, so it can be hidden from the conversation (VaultItems.keepForTask).
  *
  *  - 1Password: a **service account token**, through the official SDK
  *    (`@1password/sdk`). The service account sees exactly the vaults it was
@@ -272,22 +274,6 @@ export async function readReference(broker: CredentialBroker, link: PasswordMana
   return withPlainErrors(link, reference.ref, (client) => client.read(reference.ref, field, type), broker);
 }
 
-/** A reference a task received, as task-secrets records it (no value): its
- * manager, field, item type and ref. Read again only in memory, to scrub. */
-export function referenceSecretRef(reference: VaultReference, field: VaultFieldName, type: VaultItemType): string {
-  return `reference:${reference.managerId}:${field}:${type}:${Buffer.from(reference.ref, 'utf8').toString('base64url')}`;
-}
-
-/** The value a recorded reference stands for now (TaskSecrets refetches it to scrub). */
-export async function readRecordedReference(store: Pick<ManagerStore, 'kvGet'>, broker: CredentialBroker, recorded: string): Promise<string> {
-  const match = /^reference:([^:]+):([^:]+):([^:]+):([A-Za-z0-9_-]+)$/.exec(recorded);
-  if (!match) throw new Error('not a recorded reference');
-  const link = await getManager(store, match[1]!);
-  if (!link) throw new Error('its password manager is no longer linked');
-  return readReference(broker, link, { managerId: link.id, ref: Buffer.from(match[4]!, 'base64url').toString('utf8') },
-    match[2] as VaultFieldName, match[3] as VaultItemType);
-}
-
 function checkRef(link: PasswordManagerLink, ref: string): string {
   const value = ref.trim();
   if (link.kind === '1password') {
@@ -360,24 +346,34 @@ export function setManagerSdks(next: Partial<ManagerSdks> | undefined): void {
   clients.clear();
 }
 
-/** Signed-in clients, in this process's memory only, for a few minutes. */
-const clients = new Map<string, { at: number; client: Promise<ManagerClient> }>();
-const CLIENT_TTL_MS = 10 * 60_000;
-const CALL_TIMEOUT_MS = 20_000;
+const TIMEOUTS = { callMs: 20_000, clientMs: 10 * 60_000 };
+let timeouts = { ...TIMEOUTS };
+/** Tests: how long one call may take, and how long a signed-in client is kept (undefined: the defaults). */
+export function setManagerTimeouts(next: Partial<typeof TIMEOUTS> | undefined): void {
+  timeouts = { ...TIMEOUTS, ...next };
+}
+
+/** Signed-in clients, in this process's memory only, for a few minutes. Only
+ * a client whose sign-in succeeded is kept: a hung or failed sign-in is tried
+ * afresh by the next call. */
+const clients = new Map<string, { at: number; client: ManagerClient }>();
+/** Tests: how many signed-in clients are kept. */
+export const cachedManagerClients = () => clients.size;
 
 function forgetClients(managerId: string): void {
   for (const key of clients.keys()) if (key.startsWith(`${managerId}:`)) clients.delete(key);
 }
 
-function clientFor(link: PasswordManagerLink, token: string): Promise<ManagerClient> {
+async function clientFor(link: PasswordManagerLink, token: string): Promise<ManagerClient> {
+  const now = Date.now();
+  for (const [key, entry] of clients) if (now - entry.at >= timeouts.clientMs) clients.delete(key);
   const key = `${link.id}:${crypto.createHash('sha256').update(token).digest('hex').slice(0, 24)}`;
   const cached = clients.get(key);
-  if (cached && Date.now() - cached.at < CLIENT_TTL_MS) return cached.client;
-  const client = (link.kind === '1password'
-    ? sdks.onePassword(token).then((sdk) => onePasswordClient(sdk))
-    : sdks.bitwarden(token, link.bitwarden?.region ?? 'us').then((sdk) => bitwardenClient(sdk, link.bitwarden!.organizationId)));
+  if (cached) return cached.client;
+  const client = link.kind === '1password'
+    ? onePasswordClient(await sdks.onePassword(token))
+    : bitwardenClient(await sdks.bitwarden(token, link.bitwarden?.region ?? 'us'), link.bitwarden!.organizationId);
   clients.set(key, { at: Date.now(), client });
-  client.catch(() => { if (clients.get(key)?.client === client) clients.delete(key); });
   return client;
 }
 
@@ -390,17 +386,21 @@ async function withPlainErrors<T>(link: PasswordManagerLink, ref: string | undef
   try {
     return await Promise.race([
       clientFor(link, token).then(operation),
-      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('timed out')), CALL_TIMEOUT_MS); }),
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('timed out')), timeouts.callMs); }),
     ]);
   } catch (error) {
+    // The caller's own mistake (an ambiguous name, the wrong type) is theirs to fix: a 400.
+    if (error instanceof ValidationError) throw error;
     const plain = plainError(link, ref, error);
     if (plain.reason === 'revoked') forgetClients(link.id);
     throw plain;
   } finally { clearTimeout(timer); }
 }
 
-/** A manager's failure in words the agent and the person understand. The SDKs'
- * own messages never hold a value, but only their gist is kept. */
+/** A manager's failure in words the agent and the person understand. An SDK's
+ * own message is read to tell what happened but never repeated, nor logged
+ * (Bitwarden's `invalidValue` quotes the value it refused): a failure of no
+ * known kind is told, and logged, by its error class alone. */
 export function plainError(link: Pick<PasswordManagerLink, 'kind' | 'label'>, ref: string | undefined, error: unknown): PasswordManagerError {
   if (error instanceof PasswordManagerError) return error;
   const name = MANAGER_NAMES[link.kind];
@@ -413,7 +413,9 @@ export function plainError(link: Pick<PasswordManagerLink, 'kind' | 'label'>, re
     return new PasswordManagerError(`${ref ? `“${ref}”` : 'That item'} is no longer in ${name}, or “${link.label}” can no longer see it.`, 'missing', 404);
   if (/timed? ?out|ENOTFOUND|ECONN|EAI_AGAIN|ETIMEDOUT|network|fetch failed|socket|dns|unreachable|\b50[234]\b|connect/i.test(message))
     return new PasswordManagerError(`${name} could not be reached just now; try again in a moment.`, 'unreachable', 503);
-  return new PasswordManagerError(`${name} could not read ${ref ? `“${ref}”` : `“${link.label}”`}: ${message.replace(/\s+/g, ' ').slice(0, 160)}`, 'unreachable', 502);
+  const kind = error instanceof Error ? error.constructor.name : typeof error;
+  console.warn(`password manager ${link.kind}: unexpected ${kind}`);
+  return new PasswordManagerError(`${name} could not read ${ref ? `“${ref}”` : `“${link.label}”`} (${kind}).`, 'unreachable', 502);
 }
 
 function matches(query: string, ...texts: Array<string | undefined>): boolean {

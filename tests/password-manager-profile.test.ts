@@ -42,16 +42,21 @@ describe('Profile → Personal → Password managers', () => {
     // Browsing is metadata: the person's agent may do it too.
     const browsed = await f.call('GET', `/api/user/password-managers/${id}/items?query=stripe`, { bearer });
     expect(browsed.body).toEqual([{ ref: 'op://vault-shared/item-stripe', title: 'Stripe live key', type: 'api-key', vault: 'Shared with tavya' }]);
-    // The agent adds a private reference; the person one their organization sees.
+    // An agent acting for the person cannot add an item from their manager: it would
+    // read a secret it never knew, with nobody asked. Nor make any item it adds easier to see.
     const byAgent = await f.call('POST', '/api/user/vault/items', { bearer }, { reference: { managerId: id, ref: 'op://vault-shared/item-stripe' } });
-    expect(byAgent.body).toMatchObject({ label: 'Stripe live key', type: 'api-key', sharing: { visibility: 'private' } });
+    expect(byAgent).toMatchObject({ status: 403, body: { error: expect.stringMatching(/^Only you can add an item from your password manager/) } });
+    const widened = await f.call('POST', '/api/user/vault/items', { bearer }, { type: 'api-key', label: 'Key', policy: { reveal: 'auto' }, secrets: { secret: 'agent-known-value' } });
+    expect(widened).toMatchObject({ status: 403, body: { error: expect.stringMatching(/loosen its policy/) } });
+    expect((await f.call('GET', '/api/user/vault/items')).body).toEqual([]);
+    expect(fake.reads).toEqual([]);
     const mine = await f.call('POST', '/api/user/vault/items', { cookie: f.cookie }, { reference: { managerId: id, ref: 'op://vault-shared/item-github' } });
     expect(mine.body).toMatchObject({ label: 'GitHub', type: 'login', reference: { managerId: id, ref: 'op://vault-shared/item-github' } });
     // Revealing on their own page fetches it now.
     expect((await f.call('POST', `/api/user/vault/items/${mine.body.id}/reveal`, { cookie: f.cookie }, {})).body).toMatchObject({ value: fake.values.githubPassword });
     // The organization's managers are another list (its admin's page).
     expect((await f.call('GET', `/api/vault/password-managers?organizationId=${f.organization.id}`)).body).toEqual([]);
-    expect((await f.call('DELETE', `/api/user/password-managers/${id}`, { bearer })).body).toEqual({ deleted: true, removedItems: 2 });
+    expect((await f.call('DELETE', `/api/user/password-managers/${id}`, { bearer })).body).toEqual({ deleted: true, removedItems: 1 });
     expect((await f.call('GET', '/api/user/vault/items')).body).toEqual([]);
   });
 
