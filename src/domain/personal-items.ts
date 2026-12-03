@@ -159,11 +159,12 @@ export function possessive(name: string): string {
   return /s$/i.test(name) ? `${name}’` : `${name}’s`;
 }
 
-/** "Let Jane's task #42 use Abhimanyu's GitHub login?" */
+/** "Let Jane's task #42 use Abhimanyu's GitHub login?"; with `verb`, "Let
+ * Jane's task #42 pay 12.00 USD with Abhimanyu's Visa?" */
 export function personalAskText(args: { requester?: string; taskNum?: number | string; owner: string; label: string;
-  what?: string; mode?: PersonalMode; ownTask?: boolean }): string {
+  what?: string; mode?: PersonalMode; ownTask?: boolean; verb?: string }): string {
   const task = `${args.ownTask ? 'your' : args.requester ? possessive(args.requester) : 'a'} task${args.taskNum !== undefined ? ` #${args.taskNum}` : ''}`;
   const whose = args.ownTask ? 'your' : possessive(args.owner);
-  const verb = args.mode === 'reveal' ? 'see' : 'use';
+  const verb = args.verb ?? (args.mode === 'reveal' ? 'see' : 'use');
   return `Let ${task} ${verb} ${whose} ${args.label}${args.what ? ` ${args.what}` : ''}?`;
 }

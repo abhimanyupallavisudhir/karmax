@@ -82,6 +82,7 @@ export interface RunTurnDeps {
       shortfall?: number;
       requestId?: string;
       cardId?: string;
+      ownerUserId?: string;
       fundingUrl?: string;
     }>;
   };
@@ -440,6 +441,9 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
           ? [
               { kind: 'payment', label: outcome.status === 'needs_funding' ? 'Retry after funding' : 'Approve spend',
                 requestId: outcome.requestId, operation: 'approve' },
+              // A person's card: its owner may let this task's person pay with it from now on.
+              ...(outcome.ownerUserId && outcome.status === 'needs_approval'
+                ? [{ kind: 'payment' as const, label: 'Always allow', requestId: outcome.requestId, operation: 'always' as const }] : []),
               { kind: 'payment', label: 'Deny spend', requestId: outcome.requestId, operation: 'deny' },
               // Its request goes with it, so it goes once the request is resolved.
               ...(outcome.fundingUrl

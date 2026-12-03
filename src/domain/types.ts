@@ -1690,7 +1690,7 @@ export interface ReviewAction {
   /** The durable spend request a payment action (or its funding link) belongs to. */
   requestId?: string;
   /** `payment` only: the reviewer operation. */
-  operation?: 'approve' | 'deny';
+  operation?: 'approve' | 'deny' | 'always';
   /** Set when served: its spend request was already decided, so nobody is asked any more. */
   resolved?: 'approved' | 'denied';
   /** Set when served: the saved copy (its artifact id, which names its content)

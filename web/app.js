@@ -14899,15 +14899,19 @@ function wireReviewActions(v) {
       btn.disabled = true;
       try {
         if (kind === 'open') { await openReviewGallery(v, idx); return; }
-        const resolve = () => api(`/api/tasks/${v.taskId}/review-action`, { method: 'POST', body: JSON.stringify({ index: idx }) });
-        const r = await resolve();
         if (kind === 'payment') {
-          toast(r.alreadyResolved ? `Already ${r.result?.status === 'denied' ? 'denied' : 'approved'}`
-            : r.result?.status === 'granted' ? `Spend approved${r.resumed ? ' — task continuing' : ''}` : r.result?.reason || 'Spend request updated',
-            !r.alreadyResolved && r.result?.status === 'denied');
+          // Decided by whoever decides its card — a person's card by its owner,
+          // who need not be able to run this task's review actions.
+          const action = v.reviewInfo?.actions?.[idx] || {};
+          const r = await api(`/api/payments/requests/${encodeURIComponent(action.requestId || '')}/${action.operation === 'deny' ? 'deny' : 'approve'}`,
+            { method: 'POST', body: JSON.stringify(action.operation === 'always' ? { always: true } : {}) });
+          toast(r.alreadyResolved ? `Already ${r.status === 'denied' ? 'denied' : 'approved'}`
+            : r.status === 'granted' ? `Spend approved${r.resumed ? ' — task continuing' : ''}` : r.reason || 'Spend request updated',
+            !r.alreadyResolved && r.status === 'denied');
           await refreshTask();
           return;
         }
+        const r = await api(`/api/tasks/${v.taskId}/review-action`, { method: 'POST', body: JSON.stringify({ index: idx }) });
         // kind === 'run': stream output; open follow-up URLs; offer Stop.
         if (out) { out.classList.remove('hidden'); out.textContent = `$ (running "${btn.textContent.trim()}")\n`; }
         if (reviewActionWs) { try { reviewActionWs.close(); } catch {} }
@@ -28122,6 +28126,90 @@ function paymentStatusLabel(status) {
   const words = raw.replace(/[_-]+/g, ' ').trim();
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
+// Profile → Personal → Cards (wiki features/personal-items § Cards): a
+// person's own cards, each a row like their logins (personalItemRow): its
+// limit (their budget for it), who sees it, whose tasks pay without asking,
+// who decides; and a one-line form to register one they hold.
+function personalCardRow(card) {
+  const attr = `data-pc="${esc(card.id)}"`;
+  const currency = card.currency || 'usd';
+  const left = `${money(card.remaining, currency)} of ${money(card.cap, currency)} left`;
+  return `<div class="setting-row personal-row" ${attr}>
+    <span class="setting-label">💳<span class="personal-name">${esc(card.label)}</span>${card.last4 ? ` <span class="setting-muted">•••• ${esc(card.last4)}</span>` : ''}</span>
+    <span class="setting-value"><input class="personal-select personal-limit" type="number" min="0.01" step="${currencyDigits(currency) ? (1 / 10 ** currencyDigits(currency)).toFixed(currencyDigits(currency)) : '1'}" ${attr}
+      value="${esc(fromMinorUnits(card.cap, currency))}" aria-label="${esc(`Limit of ${card.label} (${currency.toUpperCase()})`)}" title="${esc(`Limit (${currency.toUpperCase()}): ${left}`)}" style="width:7em">${personalSharingSelects(card.sharing, attr)}${personalPeopleHtml(card.sharing, attr, card.peopleNames)}</span>
+    <span class="setting-actions"><button type="button" class="btn sm icon-btn danger" ${attr} data-pc-delete aria-label="Remove ${esc(card.label)}" title="Remove">×</button></span>
+  </div>`;
+}
+
+async function hydratePersonalCards(card) {
+  const box = card?.querySelector('.personal-cards');
+  if (!box) return;
+  let cards;
+  try { cards = await api('/api/user/cards'); }
+  catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
+  box.innerHTML = cards.length ? cards.map(personalCardRow).join('') : '<div class="queue-empty">None yet.</div>';
+  const refresh = () => hydratePersonalCards(card);
+  const save = async (id, body, control) => {
+    if (control) control.disabled = true;
+    try { await api(`/api/user/cards/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }); toast('Saved'); }
+    catch (error) { toast(plainError(error.message), true); }
+    finally { if (control) control.disabled = false; await refresh(); }
+  };
+  const own = (id) => cards.find((candidate) => candidate.id === id);
+  box.querySelectorAll('select[data-sharing]').forEach((select) => select.addEventListener('change', () =>
+    save(select.dataset.pc, { sharing: { [select.dataset.sharing]: select.value } }, select)));
+  box.querySelectorAll('[data-unshare]').forEach((button) => button.addEventListener('click', () => {
+    const people = { ...own(button.dataset.pc)?.sharing?.people };
+    delete people[button.dataset.unshare];
+    void save(button.dataset.pc, { sharing: { people } }, button);
+  }));
+  box.querySelectorAll('.personal-limit').forEach((input) => input.addEventListener('change', () => {
+    const cap = toMinorUnits(input.value, own(input.dataset.pc)?.currency || 'usd');
+    if (!(cap > 0)) { toast('The limit must be more than zero', true); input.value = fromMinorUnits(own(input.dataset.pc)?.cap || 0, own(input.dataset.pc)?.currency || 'usd'); return; }
+    void save(input.dataset.pc, { cap }, input);
+  }));
+  box.querySelectorAll('[data-pc-delete]').forEach((button) => button.addEventListener('click', async () => {
+    if (!confirm(`Remove “${own(button.dataset.pc)?.label || 'this card'}”? Tasks using it lose it at once.`)) return;
+    try { await api(`/api/user/cards/${encodeURIComponent(button.dataset.pc)}`, { method: 'DELETE' }); toast('Removed'); }
+    catch (error) { toast(plainError(error.message), true); }
+    await refresh();
+  }));
+  // Its own Add form, once, after the rows.
+  if (card.querySelector('.personal-card-add')) return;
+  box.insertAdjacentHTML('afterend', `<details class="vault-custom personal-add personal-card-add"><summary>Add</summary>
+    <div class="form-row"><div class="personal-add-row">
+      <input class="pc-label" placeholder="Name, e.g. Visa" aria-label="Card name" />
+      <input class="pc-cap" type="number" min="0.01" step="0.01" placeholder="Limit (USD)" aria-label="Limit (USD)" title="Your budget for it: no task spends past it." />
+      <input class="pc-number" autocomplete="off" inputmode="numeric" placeholder="Card number" aria-label="Card number" />
+      <input class="pc-expiry" autocomplete="off" inputmode="numeric" placeholder="MM/YY" aria-label="Expiry" />
+      <input class="pc-cvc" type="password" autocomplete="off" inputmode="numeric" placeholder="CVC" aria-label="CVC" />
+      <button class="btn primary pc-add" type="button">Add</button>
+    </div></div></details>`);
+  const form = card.querySelector('.personal-card-add');
+  wireCardField(form.querySelector('.pc-number'), formatCardNumber);
+  wireCardField(form.querySelector('.pc-expiry'), formatExpiry);
+  wireCardField(form.querySelector('.pc-cvc'), formatCvc);
+  const add = form.querySelector('.pc-add');
+  add.addEventListener('click', async () => {
+    const field = (name) => form.querySelector(name).value.trim();
+    if (!field('.pc-label')) { form.querySelector('.pc-label').focus(); return; }
+    const expiry = parseExpiry(field('.pc-expiry'));
+    if (!expiry) return toast('Expiry must look like MM/YY', true);
+    add.disabled = true;
+    try {
+      await api('/api/user/cards', { method: 'POST', body: JSON.stringify({ label: field('.pc-label'), cap: toMinorUnits(field('.pc-cap') || 0),
+        details: { number: field('.pc-number'), cvc: field('.pc-cvc'), ...expiry } }) });
+      // The card's details leave the page as soon as they are in the vault.
+      for (const input of form.querySelectorAll('input')) input.value = '';
+      form.open = false;
+      toast('Card added');
+      await refresh();
+    } catch (error) { toast(plainError(error.message), true); }
+    finally { add.disabled = false; }
+  });
+}
+
 function paymentsCard(scope) {
   return `<div class="card" data-payments="${scope}">
     <div class="section-h">Saved cards</div>

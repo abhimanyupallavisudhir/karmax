@@ -261,9 +261,11 @@ const PRUNE_OUTPUT_STATUS = new Set<string>(['done', 'cancelled']);
  * them (a person ignored the ask; the task still waits on it). As SQL lists. */
 const sqlList = (types: string[]) => types.map((type) => `'${type}'`).join(', ');
 const APPROVAL_ASKS = sqlList(['credential.approval-requested', 'permission.approval-requested',
-  'authorization.approval-requested', 'connection.requested', 'repository-access.approval-requested', 'mcp.elicitation-requested']);
+  'authorization.approval-requested', 'connection.requested', 'repository-access.approval-requested', 'mcp.elicitation-requested',
+  'spend.approval-requested']);
 const APPROVAL_DECISION_TYPES = ['credential.approval-resolved', 'connection.resolved',
-  'permission.approval-resolved', 'authorization.approval-resolved', 'repository-access.approval-resolved', 'mcp.elicitation-resolved'];
+  'permission.approval-resolved', 'authorization.approval-resolved', 'repository-access.approval-resolved', 'mcp.elicitation-resolved',
+  'spend.approval-resolved'];
 const APPROVAL_DISMISSAL_TYPES = ['credential.approval-dismissed', 'permission.approval-dismissed',
   'authorization.approval-dismissed', 'connection.dismissed', 'repository-access.approval-dismissed', 'mcp.elicitation-dismissed'];
 const APPROVAL_DECISIONS = sqlList(APPROVAL_DECISION_TYPES);
@@ -1161,7 +1163,7 @@ export class Store {
         scopeId TEXT, label TEXT NOT NULL, cap INTEGER NOT NULL,
         available INTEGER NOT NULL, merchantLock TEXT, createdAt INTEGER NOT NULL,
         externalId TEXT, currency TEXT NOT NULL DEFAULT 'usd',
-        status TEXT NOT NULL DEFAULT 'active', cardholderId TEXT, last4 TEXT
+        status TEXT NOT NULL DEFAULT 'active', cardholderId TEXT, last4 TEXT, sharing TEXT
       );
       CREATE TABLE IF NOT EXISTS payment_connections (
         organizationId TEXT NOT NULL, provider TEXT NOT NULL, accountId TEXT NOT NULL,
@@ -1634,6 +1636,8 @@ export class Store {
     if (!cardCols.some((c) => c.name === 'status')) (await this.db.exec("ALTER TABLE cards ADD COLUMN status TEXT NOT NULL DEFAULT 'active'"));
     if (!cardCols.some((c) => c.name === 'cardholderId')) (await this.db.exec('ALTER TABLE cards ADD COLUMN cardholderId TEXT'));
     if (!cardCols.some((c) => c.name === 'last4')) (await this.db.exec('ALTER TABLE cards ADD COLUMN last4 TEXT'));
+    // A person's own card (scope 'user'): how its owner shares it (wiki features/personal-items § Cards).
+    if (!cardCols.some((c) => c.name === 'sharing')) (await this.db.exec('ALTER TABLE cards ADD COLUMN sharing TEXT'));
     // Which of the task's agents asked: an agent's own budget counts only its spend.
     const spendCols = (await this.db.prepare('PRAGMA table_info(payment_spend_requests)').all()) as { name: string }[];
     if (!spendCols.some((c) => c.name === 'participant')) (await this.db.exec('ALTER TABLE payment_spend_requests ADD COLUMN participant TEXT'));
@@ -3227,6 +3231,8 @@ export class Store {
         ...(await this.userPreferences(userId)) },
       // The devices receiving push, without their endpoint and keys (credentials, like tokens).
       pushDevices: (await this.listPushSubscriptions(userId)).map(({ id, kind, label, createdAt, lastPushedAt }) => ({ id, kind, label, createdAt, lastPushedAt })),
+      // Their own payment cards (never the card details, which stay in the vault).
+      paymentCards: await this.listUserCards(userId),
       security: {
         secretsIncluded: false,
         omitted: ['password hashes', 'session tokens', 'OAuth tokens and state', 'credential values and handles',
@@ -6482,6 +6488,10 @@ export class Store {
         if (ev.payload.ownerProjectId && ev.payload.ownerProjectId === task.projectId)
           users.push(...(await this.humanAudience(task.id, ['@maintainers'])));
       }
+    } else if (ev.type === 'spend.approval-requested') {
+      // A payment on a person's card asks its owner alone (wiki features/personal-items § Cards).
+      kind = 'approval-requested'; actionable = true;
+      users = Array.isArray(ev.payload.audience) ? (await this.humanAudience(task.id, ev.payload.audience.map(String))) : [];
     } else if (ev.type === 'permission.approval-requested' || ev.type === 'authorization.approval-requested'
       || ev.type === 'repository-access.approval-requested' || ev.type === 'mcp.elicitation-requested') {
       kind = 'approval-requested'; actionable = true;
@@ -11055,24 +11065,26 @@ export class Store {
     });
   }
 
-  async createCard(c: { id: string; provider: string; scope: 'project' | 'organization' | 'global'; scopeId?: string;
+  async createCard(c: { id: string; provider: string; scope: 'project' | 'organization' | 'global' | 'user'; scopeId?: string;
     label: string; cap: number; available: number; merchantLock?: string[]; createdAt: number;
-    externalId?: string; currency?: string; status?: string; cardholderId?: string; last4?: string }) {
+    externalId?: string; currency?: string; status?: string; cardholderId?: string; last4?: string; sharing?: unknown }) {
     return this.db.transaction(async () => {
 
     (await this.paymentTransaction(async () => {
-      const organizationId = c.scope === 'project' ? (await this.getProject(c.scopeId!))?.organizationId
-        : c.scope === 'organization' ? c.scopeId : 'org_personal';
       c.label = c.label.trim();
-      if (!c.label || (await this.listOrganizationCards(organizationId ?? 'org_personal'))
-        .some(card => card.label.trim().toLowerCase() === c.label.toLowerCase()))
-        throw new Error('Card name must be unique in the organization');
+      // A person's card is named among their own cards; any other within its organization.
+      const siblings = c.scope === 'user' ? (await this.listUserCards(c.scopeId!)).filter((card) => card.status !== 'canceled')
+        : (await this.listOrganizationCards((c.scope === 'project' ? (await this.getProject(c.scopeId!))?.organizationId
+          : c.scope === 'organization' ? c.scopeId : 'org_personal') ?? 'org_personal'));
+      if (!c.label || siblings.some(card => card.label.trim().toLowerCase() === c.label.toLowerCase()))
+        throw new Error(c.scope === 'user' ? 'Card name must be unique among your cards' : 'Card name must be unique in the organization');
       (await this.db
         .prepare(`INSERT INTO cards (id, provider, scope, scopeId, label, cap, available, merchantLock, createdAt,
-          externalId, currency, status, cardholderId, last4) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+          externalId, currency, status, cardholderId, last4, sharing) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(c.id, c.provider, c.scope, c.scopeId ?? null, c.label, c.cap, c.available,
           c.merchantLock ? JSON.stringify(c.merchantLock) : null, c.createdAt, c.externalId ?? null,
-          c.currency ?? 'usd', c.status ?? 'active', c.cardholderId ?? null, c.last4 ?? null));
+          c.currency ?? 'usd', c.status ?? 'active', c.cardholderId ?? null, c.last4 ?? null,
+          c.sharing === undefined ? null : JSON.stringify(c.sharing)));
     }));
   
     });
@@ -11107,18 +11119,33 @@ export class Store {
         OR (c.scope='project' AND p.organizationId=?)${legacyGlobal}
       ORDER BY c.createdAt`).all(organizationId, organizationId)) as any[]).map(cardRow);
   }
+  /** A person's own cards (wiki features/personal-items § Cards), whatever their status. */
+  async listUserCards(userId: string): Promise<any[]> {
+    return ((await this.db.prepare(`SELECT * FROM cards WHERE scope='user' AND scopeId=? ORDER BY createdAt, id`).all(userId)) as unknown[]).map(cardRow);
+  }
+  /** The active cards of these people (an organization's members), in one read. */
+  async listPersonalCards(userIds: string[]): Promise<any[]> {
+    if (!userIds.length) return [];
+    return ((await this.db.prepare(`SELECT * FROM cards WHERE scope='user' AND scopeId IN (${userIds.map(() => '?').join(', ')})
+      AND status NOT IN ('canceled', 'inactive') ORDER BY createdAt, id`).all(...userIds)) as unknown[]).map(cardRow);
+  }
+  /** Account closure: a person's cards go (their secrets go with their data key). */
+  async deleteUserCards(userId: string): Promise<void> {
+    (await this.db.prepare(`DELETE FROM cards WHERE scope='user' AND scopeId=?`).run(userId));
+  }
   async getCardByExternalId(provider: string, externalId: string): Promise<any> {
     const row = (await this.db.prepare('SELECT * FROM cards WHERE provider=? AND externalId=?').get(provider, externalId)) as any;
     return row ? cardRow(row) : undefined;
   }
-  async updateCard(id: string, patch: { available?: number; cap?: number; status?: string; last4?: string }) {
+  async updateCard(id: string, patch: { available?: number; cap?: number; status?: string; last4?: string; label?: string; sharing?: unknown }) {
     return this.db.transaction(async () => {
 
     // One statement: an omitted field keeps the row's value at the write, not
     // a value read earlier. Balance changes run in paymentTransaction.
     (await this.db.prepare(`UPDATE cards SET available=COALESCE(?, available), cap=COALESCE(?, cap),
-      status=COALESCE(?, status), last4=COALESCE(?, last4) WHERE id=?`)
-      .run(patch.available ?? null, patch.cap ?? null, patch.status ?? null, patch.last4 ?? null, id));
+      status=COALESCE(?, status), last4=COALESCE(?, last4), label=COALESCE(?, label), sharing=COALESCE(?, sharing) WHERE id=?`)
+      .run(patch.available ?? null, patch.cap ?? null, patch.status ?? null, patch.last4 ?? null, patch.label ?? null,
+        patch.sharing === undefined ? null : JSON.stringify(patch.sharing), id));
   
     });
   }
@@ -11254,11 +11281,12 @@ export class Store {
   }
   /** A task's spend requests as they are, oldest first: read-only (unlike
    *  listPaymentSpendRequests, it expires nothing), for its to-do list. */
-  async taskSpendRequests(taskId: string): Promise<Array<{ id: string; amount: number; currency: string; merchant?: string; why?: string;
+  async taskSpendRequests(taskId: string): Promise<Array<{ id: string; taskId: string; cardId?: string; amount: number; currency: string; merchant?: string; why?: string;
     status: string; resolvedBy?: string; createdAt: number; updatedAt: number }>> {
-    const rows = (await this.db.prepare(`SELECT id, amount, currency, merchant, why, status, resolvedBy, createdAt, updatedAt
+    const rows = (await this.db.prepare(`SELECT id, taskId, cardId, amount, currency, merchant, why, status, resolvedBy, createdAt, updatedAt
       FROM payment_spend_requests WHERE taskId=? ORDER BY createdAt`).all(taskId)) as any[];
-    return rows.map((row) => ({ id: String(row.id), amount: Number(row.amount), currency: String(row.currency),
+    return rows.map((row) => ({ id: String(row.id), taskId: String(row.taskId), ...(row.cardId ? { cardId: String(row.cardId) } : {}),
+      amount: Number(row.amount), currency: String(row.currency),
       ...(row.merchant ? { merchant: String(row.merchant) } : {}), ...(row.why ? { why: String(row.why) } : {}),
       status: String(row.status),
       ...(row.resolvedBy ? { resolvedBy: String(row.resolvedBy) } : {}), createdAt: Number(row.createdAt), updatedAt: Number(row.updatedAt) }));
@@ -12577,6 +12605,7 @@ function cardRow(r: any) {
     status: r.status ?? 'active',
     cardholderId: r.cardholderId ?? undefined,
     last4: r.last4 ?? undefined,
+    ...(r.sharing ? { sharing: JSON.parse(r.sharing) } : {}),
     createdAt: r.createdAt,
   };
 }

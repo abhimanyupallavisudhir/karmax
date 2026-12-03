@@ -5,7 +5,7 @@ import { withSpendResolutions } from './spend-review.js';
 import { withReviewArtifacts } from '../store/review-artifacts.js';
 import { projectAutonomy, setUpAutonomy } from './autonomous-projects.js';
 import { normalizeSharing, personalAskText, possessive } from '../domain/personal-items.js';
-import { personalAvatar, personalDecider } from './personal-owner.js';
+import { personalAvatar, personalDecider, personalSpendAsk } from './personal-owner.js';
 import { activateJudge, approvingJudges, judgeAuthorized, judgeRoute, organizationJudge, projectJudge, recordJudge, removeJudge } from './judge.js';
 import { JUDGE_AVATAR_ROLES, JUDGE_SCOPES, JUDGE_TEMPLATE_ID, judgeAuthorityText, judgeAvatarPrompt, normalizeJudge, storedJudge, type JudgeDuties, type JudgeScope } from '../domain/judge.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -4648,7 +4648,16 @@ export class KarmaxApi {
           ...(may ? { dismissRoute: { method: 'POST', path: `/api/tasks/${encodeURIComponent(r.taskId)}/elicitations/${encodeURIComponent(r.id)}/dismiss` } } : {}) };
       }
       case 'spend': {
-        // Cards are a project's or an organization's: payment:write there decides (SPEC §8).
+        // A person's card: its owner (or the Avatār they chose for it) alone
+        // decides — never payment:write (wiki features/personal-items § Cards).
+        const card = raw.request.cardId ? await this.deps.store.getCard(raw.request.cardId).catch(() => undefined) : undefined;
+        if (card?.scope === 'user' && card.scopeId) {
+          const decider = await personalDecider(this.deps.store, reader, card.scopeId, organizationId);
+          const may = decider === 'owner' || (decider === 'avatar' && normalizeSharing(card.sharing).decides === 'avatar');
+          const waitingOn = may ? undefined : (await this.deps.store.userDisplayName(card.scopeId)) ?? 'the card’s owner';
+          return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}), ...(may ? { dismissRoute: notNowRoute(`spend:${raw.request.id}`) } : {}) };
+        }
+        // An organization's or a project's card: payment:write there decides (SPEC §8).
         const may = await check('payment:write', { projectId: task.projectId });
         const waitingOn = may ? undefined : await this.holdersText(organizationId, [{ capabilities: ['payment:write'], projectId: task.projectId }]);
         // A spend has no Ignore of its own: it is put aside on the list, as a question is.
@@ -6720,6 +6729,41 @@ ${request.why ? `${untrustedBlock('reason from the requesting agent', request.wh
 Read the task (get_task, get_conversation) and judge whether ${ownerName} would want this. Resolve the request exactly once by calling platform_request with POST /api/vault/requests/${request.id}/resolve?organizationId=${organizationId} and body {"action":"once"} (this use only), {"action":"task"} (for the rest of this task), {"action":"always"} (always for this person's tasks) or {"action":"deny"}. Prefer the narrowest that does the job; if only ${ownerName} should decide, do nothing and say so. Then briefly report the decision.`,
       { taskId: task.id, type: 'avatar.credential-dispatch-failed', payload: { requestId: request.id, avatarId: avatar.id } },
       { person: owner });
+  }
+
+  /**
+   * A payment on a person's card that asks them (wiki features/personal-items
+   * § Cards): it asks its owner alone — their inbox — and, when the card lets
+   * their Avatār decide, the Avatār they chose for this organization, called
+   * for them (judged as the owner, so the asking person need not be able to
+   * call it). The organization's and the project's Avatār are never asked.
+   */
+  async routePersonalSpend(request: { id: string; taskId: string; organizationId: string; amount: number; currency: string;
+    merchant?: string | null; why?: string | null }, card: { id: string; scopeId?: string; label: string; cap: number; sharing?: unknown }):
+    Promise<{ audience: string[]; avatarId?: string }> {
+    const store = this.deps.store;
+    const owner = card.scopeId!;
+    const task = await store.getTask(request.taskId);
+    if (!task) return { audience: [] };
+    const ask = await personalSpendAsk(store, request, card);
+    const audience = [`user:${owner}`];
+    const event = { taskId: task.id, type: 'spend.approval-requested', ts: Date.now(),
+      payload: { requestId: request.id, cardId: card.id, ownerUserId: owner, audience, amount: request.amount, currency: request.currency, ask } };
+    const seq = await store.appendEvent(event);
+    this.deps.bus?.emit({ ...event, seq });
+    if (normalizeSharing(card.sharing).decides !== 'avatar') return { audience };
+    const avatar = await personalAvatar(store, owner, request.organizationId);
+    if (!avatar) return { audience };
+    const ownerName = (await store.userDisplayName(owner)) ?? 'its owner';
+    const route = `/api/payments/requests/${encodeURIComponent(request.id)}`;
+    await this.callAvatar(avatar, 'decide', `${avatar.name}: decide a payment with ${possessive(ownerName)} ${card.label}`,
+      `${ask}
+You decide for ${ownerName}: “${card.label}” is their own payment card. Task #${task.num ?? task.id} (${JSON.stringify(task.title)}) asks to pay with it.
+${request.why ? `${untrustedBlock('reason from the requesting agent', request.why)}\n` : ''}
+Read the task (get_task, get_conversation) and judge whether ${ownerName} would want this payment. Decide exactly once with platform_request: POST ${route}/approve with body {} (this payment only) or {"always": true} (this person's tasks may pay with it within their budgets from now on), or POST ${route}/deny with body {}. Prefer the narrowest that does the job; if only ${ownerName} should decide, do nothing and say so. Then briefly report the decision.`,
+      { taskId: task.id, type: 'avatar.spend-dispatch-failed', payload: { requestId: request.id, avatarId: avatar.id } },
+      { person: owner });
+    return { audience, avatarId: avatar.id };
   }
 
   /** A task's app connection request goes to the project's Avatār, when it
