@@ -199,7 +199,9 @@ describe('autonomy without friction: CEO → A → B, B’s requests decided wit
     // The project the CEO made runs itself: its Avatār decides (active), for every task of it.
     const lab = (await h.store.listProjects()).find((candidate) => candidate.name === 'Lab')!;
     const labJudge = (await projectJudge(h.store, lab.id))!;
-    expect(labJudge).toMatchObject({ active: true, duties: { approves: true, answers: true, reviews: true } });
+    expect(labJudge).toMatchObject({ active: true, duties: { approves: true } });
+    // Its Responder and Reviewer are plain agents: nobody waits for a person, and nobody answers or reviews with the Avatār's authority.
+    expect(await h.store.getSettings(lab.id, '__common__')).toMatchObject({ responder: { kind: 'agent' }, confirm: { layers: [{ kind: 'agent', maxRevisions: 3 }] } });
     expect(labJudge.task.params.avatar).toMatchObject({ callableBy: ['@everyone'] });
     expect(await h.store.taskPersonUserId(labJudge.task.id)).toBe('owner');
     // B now holds it, in a turn of its own.
@@ -214,7 +216,7 @@ describe('autonomy without friction: CEO → A → B, B’s requests decided wit
     await h.store.setProjectMembership(shop.id, { kind: 'user', userId: 'owner' }, 'owner');
     const owner = await tokenFor('owner', shop.id);
     const judge = await h.api.runStoreTask(owner, shop.id, JUDGE_TEMPLATE_ID,
-      { params: { judge: { approves: true, answers: false, reviews: false } } });
+      { params: { judge: { approves: true } } });
     expect(judge.params.avatar).toMatchObject({ callableBy: ['@project'] });
     const vault = new VaultItems(h.store, h.broker, undefined, 'org_personal');
     const item = await vault.save({ type: 'note', label: 'Payment provider', domains: ['pay.example'], ownerProjectId: shop.id,
@@ -258,7 +260,7 @@ describe('autonomy without friction: CEO → A → B, B’s requests decided wit
     // The organization's Avatār (scenario a) would decide for this project too: here it approves nothing.
     const organizationAvatar = await organizationJudge(h.store, shop.id);
     if (organizationAvatar) await h.api.updateArmedParams(await tokenFor('owner', organizationAvatar.projectId), organizationAvatar.id,
-      { judge: { approves: false, answers: true, reviews: true } }, { keepArmed: false });
+      { judge: { approves: false } }, { keepArmed: false });
     writeScript(shop.id, item.id, `avatar:${treasurer.id}`);
     const ceo = await h.api.createTask(owner, { projectId: shop.id, workflow: 'software-dev', title: 'CEO', prompt: 'Run the firm.',
       authorization: { level: 'developer', scope: 'projects', projectIds: [shop.id] }, params: { coordinator: { wakeHours: 24 } } });

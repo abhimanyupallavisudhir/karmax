@@ -11989,6 +11989,23 @@ export class Store {
     return Number((await this.db.prepare('DELETE FROM push_subscriptions WHERE userId=?').run(userId)).changes);
   }
 
+  /** Every task whose params' JSON contains `text` (a task id, a key), for a
+   * migration that must find what names it; LIKE's wildcards in `text` only widen the match. */
+  async tasksWhoseParamsMention(text: string): Promise<TaskRecord[]> {
+    const rows = (await this.db.prepare('SELECT id FROM tasks WHERE params LIKE ?').all(`%${text}%`)) as Array<{ id: string }>;
+    const out: TaskRecord[] = [];
+    for (const row of rows) { const task = await this.getTask(String(row.id)); if (task) out.push(task); }
+    return out;
+  }
+
+  /** Every settings row: each scope's (installation, organization, project) values per workflow. */
+  async allSettings(): Promise<Array<{ scopeKey: string; workflow: string; values: Record<string, unknown> }>> {
+    const rows = (await this.db.prepare('SELECT scopeKey, workflow, json FROM settings ORDER BY scopeKey, workflow').all()) as Array<{ scopeKey: string; workflow: string; json: string }>;
+    return rows.flatMap((row) => {
+      try { return [{ scopeKey: String(row.scopeKey), workflow: String(row.workflow), values: JSON.parse(row.json) as Record<string, unknown> }]; } catch { return []; }
+    });
+  }
+
   /** The tasks that hold a human delegation and may act again: open ones,
    *  series and tasks waiting for a trigger (`KarmaxApi.repairLapsedDelegations`). */
   async tasksWithDelegations(): Promise<TaskRecord[]> {

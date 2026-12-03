@@ -210,11 +210,11 @@ describe('events through an agent\'s task token', () => {
         .toMatch(/scope must be organization or project/);
       const installed = json(await admin.request('POST', `/api/projects/${projectId}/task-store/avatar`, { scope: 'project' }));
       expect(installed.projectId).toBe(projectId);
-      expect(installed.params).toMatchObject({ template: 'avatar', draft: true, judge: { approves: true, answers: true, reviews: true } });
+      expect(installed.params).toMatchObject({ template: 'avatar', draft: true, judge: { approves: true } });
       expect(json(await admin.request('POST', `/api/projects/${projectId}/task-store/avatar`)).id).toBe(installed.id);
       expect(json(await admin.request('GET', `/api/projects/${projectId}/task-store`)).tasks.find((t: any) => t.id === 'avatar').installed).toEqual([installed.id]);
       expect(json(await admin.request('DELETE', `/api/tasks/${installed.id}`))).toEqual({ ok: true });
-      expect(await store.getSettings(projectId, '__common__')).toEqual({});
+      expect(await store.getSettings(projectId, '__common__')).toBeUndefined(); // it never touched the Task defaults
     } finally { admin.restore(); }
   });
 
