@@ -498,7 +498,8 @@ function normalizeOnePasswordSdk(item: any, vault: { id: string; title: string }
   };
 }
 
-function onePasswordSdkSecret(item: any, externalId: string): ExternalSecretItem {
+/** A 1Password SDK item's secrets as vault fields (also how a live reference reads one: password-managers.ts). */
+export function onePasswordSdkSecret(item: any, externalId: string): ExternalSecretItem {
   const type = categoryType(item.category);
   const fields = item.fields ?? [];
   const value = (id: string) => fields.find((field: any) => field.id === id)?.value;
@@ -538,7 +539,7 @@ function onePasswordField(field: any, target: VaultFieldName): boolean {
   return false;
 }
 
-function categoryType(category: string): VaultItemType {
+export function categoryType(category: string): VaultItemType {
   switch (category) {
     case 'API_CREDENTIAL':
     case 'ApiCredentials':

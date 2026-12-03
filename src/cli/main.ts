@@ -105,7 +105,7 @@ const OPTIONS = {
   skip: { type: 'string', multiple: true }, github: { type: 'string' }, 'dry-run': { type: 'boolean' }, repository: { type: 'string' },
   key: { type: 'string' }, subject: { type: 'string' }, template: { type: 'string' }, everywhere: { type: 'boolean' }, you: { type: 'boolean' }, at: { type: 'string' }, body: { type: 'string' }, 'body-file': { type: 'string' }, title: { type: 'string' },
   type: { type: 'string' }, site: { type: 'string', multiple: true }, user: { type: 'string' }, private: { type: 'boolean' },
-  visible: { type: 'string' }, own: { type: 'string' }, decides: { type: 'string' }, unshare: { type: 'string' },
+  visible: { type: 'string' }, own: { type: 'string' }, decides: { type: 'string' }, unshare: { type: 'string' }, 'bitwarden-org': { type: 'string' },
   computer: { type: 'string' }, cpu: { type: 'string' }, memory: { type: 'string' }, disk: { type: 'string' }, region: { type: 'string' }, network: { type: 'string' }, 'max-price': { type: 'string' },
 } as const;
 

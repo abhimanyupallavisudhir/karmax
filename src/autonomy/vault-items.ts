@@ -23,6 +23,7 @@ import { envEntryProblem, type SkippedEnv } from '../util/work-env.js';
 import { parseSavedSession, sessionDomainError } from './browser-session.js';
 import { paths } from '../config/paths.js';
 import { handleRef, recordSecretRefs } from './task-secrets.js';
+import type { VaultReference } from './password-managers.js';
 
 /**
  * Vault items (wiki plans/PLAN-passwords §4): the typed product layer over the raw
@@ -125,7 +126,11 @@ export interface VaultItem {
   /** session: in at most one task's browser at a time, for sites that rotate
    *  their tokens on use and would sign the other copies out (session-holds.ts). */
   exclusive?: boolean;
-  /** Which secret fields currently have stored values (never the values). */
+  /** A live reference into a linked password manager (password-managers.ts):
+   * the item holds no secret; each use fetches its value from the manager. */
+  reference?: VaultReference;
+  /** Which secret fields currently have stored values (never the values); a
+   * reference's: the fields its manager supplies. */
   fields: VaultFieldName[];
   policy: VaultItemPolicy;
   /** `source`: manual | connector:<name> | task:<id>. `externalId` identifies
@@ -691,6 +696,7 @@ export class VaultItems {
    *  Never expose the result to an agent; the gated path is `resolveField`. */
   async readSecret(item: VaultItem, field: VaultFieldName): Promise<string | undefined> {
     if (!item.fields.includes(field)) return undefined;
+    if (item.reference) return this.fetchReference(item, field);
     return this.requireBroker().resolve(itemHandle(item.id, field), { taskId: item.provenance.taskId, caps: [`use-credential:item:${item.id}:${field}`, `use-credential:*`] });
   }
 
@@ -723,6 +729,9 @@ export class VaultItems {
     /** A person's own item (`VaultItems.personal`): how it is shared, partial
      *  updates keeping the rest (wiki features/personal-items). */
     sharing?: unknown;
+    /** A new item that is a live reference into a password manager of the
+     * same owner (password-managers.ts): it holds no secret. Fixed once made. */
+    reference?: VaultReference;
     policy?: Partial<VaultItemPolicy>;
     secrets?: Partial<Record<VaultFieldName, string>>;
     /** Internal connector snapshot: remove fields absent from the source. */
@@ -736,6 +745,9 @@ export class VaultItems {
       if (owner) return VaultItems.personal(this.store, this.broker, owner, this.home)
         .save({ id: args.id, ...(args.type ? { type: args.type } : {}), ...(args.secrets ? { secrets: args.secrets } : {}) });
     }
+    // A reference is checked against its manager before anything is written:
+    // the manager must be the item's owner's and supply what the type needs.
+    const described = args.reference && !args.id ? await this.describeReference(args.reference, args.type, args.ownerProjectId) : undefined;
     // Chosen once: a re-run transaction must write the same handles, not orphan the first attempt's.
     const freshId = newId('vi');
     return this.store.transaction(async () => {
@@ -746,9 +758,14 @@ export class VaultItems {
     if (args.id && !prior) throw new NotFoundError(`no vault item ${args.id}`);
     if (prior && args.type !== undefined && prior.type !== args.type)
       throw new ConflictError(`vault item ${prior.id} is a ${prior.type}, not a ${args.type}: an item's type cannot change. Omit type to update it, or save a new ${args.type} item`);
-    const type = args.type ?? prior?.type;
+    if (prior && args.reference && (args.reference.managerId !== prior.reference?.managerId || args.reference.ref.trim() !== prior.reference?.ref))
+      throw new ConflictError(`“${prior.label}”’s reference cannot change: delete it and add the new one`);
+    const reference = prior ? prior.reference : described?.reference;
+    if (reference && Object.values(args.secrets ?? {}).some((value) => value?.trim()))
+      throw new ValidationError(`“${args.label?.trim() || prior?.label || described?.title}” is read live from its password manager and holds no secret: change it there`);
+    const type = args.type ?? prior?.type ?? described?.type;
     if (!type) throw new ValidationError(`a new vault item needs a type (one of ${Object.keys(ITEM_FIELDS).join(', ')})`);
-    const label = args.label?.trim() || prior?.label;
+    const label = args.label?.trim() || prior?.label || described?.title;
     if (!label) throw new ValidationError('a vault item needs a label');
     if (!prior && (await this.index()).length >= 1000) throw new ConflictError(`${this.person ? 'personal' : 'organization'} vault item quota reached (1000)`);
     if (this.person && args.ownerProjectId) throw new ValidationError('a personal item belongs to its person, not a project');
@@ -766,18 +783,18 @@ export class VaultItems {
     }
     // Every granted turn exports it, so a bad name would fail them all. A stored
     // legacy name may be re-sent unchanged (envFor skips it) so other edits work.
-    const envVar = args.envVar !== undefined ? args.envVar.trim() : prior?.envVar;
+    const envVar = args.envVar !== undefined ? args.envVar.trim() : prior?.envVar ?? described?.envVar;
     if (envVar && envVar !== prior?.envVar && !isEnvName(envVar))
       throw new ValidationError('The env var name may contain only letters, digits and _, and cannot start with a digit (e.g. DEPLOY_KEY)');
     const id = prior?.id ?? freshId;
-    const fields = new Set<VaultFieldName>(prior?.fields ?? []);
-    if (args.replaceSecrets) for (const field of fields) {
+    const fields = new Set<VaultFieldName>(prior?.fields ?? described?.fields ?? []);
+    if (args.replaceSecrets && !reference) for (const field of fields) {
       if (args.secrets?.[field] === undefined || (field !== 'note' && !args.secrets[field]?.trim())) {
         (await this.requireBroker().deleteHandle(itemHandle(id, field)));
         fields.delete(field);
       }
     }
-    for (const field of ITEM_FIELDS[type]) {
+    for (const field of reference ? [] : ITEM_FIELDS[type]) {
       const value = args.secrets?.[field];
       // Pass notes are a complete snapshot, including an empty replacement.
       if (field === 'note' && value !== undefined) {
@@ -791,8 +808,8 @@ export class VaultItems {
       }
     }
     const list = (v?: string[]) => v?.map((s) => s.trim()).filter(Boolean);
-    const domains = args.domains !== undefined ? list(args.domains) : prior?.domains;
-    const username = args.username !== undefined ? args.username.trim() : prior?.username;
+    const domains = args.domains !== undefined ? list(args.domains) : prior?.domains ?? described?.websites;
+    const username = args.username !== undefined ? args.username.trim() : prior?.username ?? described?.username;
     const tags = args.tags !== undefined ? list(args.tags) : prior?.tags;
     const ownerProjectId = args.ownerProjectId === null ? undefined : args.ownerProjectId?.trim() || prior?.ownerProjectId;
     const sharing = this.person ? normalizeSharing(args.sharing, prior?.sharing ?? DEFAULT_SHARING) : undefined;
@@ -807,6 +824,7 @@ export class VaultItems {
       ...(tags?.length ? { tags } : {}),
       ...(envVar ? { envVar } : {}),
       ...(type === 'session' && (args.exclusive ?? prior?.exclusive) ? { exclusive: true } : {}),
+      ...(reference ? { reference } : {}),
       fields: [...fields],
       policy: {
         use: args.policy?.use ?? prior?.policy.use ?? 'auto',
@@ -815,7 +833,7 @@ export class VaultItems {
       // Preserve origin identity; only import format and mirror clock change on sync.
       provenance: prior
         ? { ...prior.provenance, ...(args.provenance?.syncedAt !== undefined ? { sourceRevision: args.provenance.sourceRevision } : {}), ...(args.provenance?.connectorFormatVersion ? {connectorFormatVersion:args.provenance.connectorFormatVersion} : {}), ...(args.provenance?.passNotesVersion ? { passNotesVersion: args.provenance.passNotesVersion } : {}), ...(args.provenance?.syncedAt ? { syncedAt: args.provenance.syncedAt } : {}) }
-        : { source: args.provenance?.source ?? 'manual', ...(args.provenance?.sourceRevision !== undefined ? { sourceRevision: args.provenance.sourceRevision } : {}), ...(args.provenance?.taskId ? { taskId: args.provenance.taskId } : {}), ...(args.provenance?.externalId ? { externalId: args.provenance.externalId } : {}), ...(args.provenance?.connectorFormatVersion ? {connectorFormatVersion:args.provenance.connectorFormatVersion} : {}), ...(args.provenance?.passNotesVersion ? { passNotesVersion: args.provenance.passNotesVersion } : {}), ...(args.provenance?.syncedAt ? { syncedAt: args.provenance.syncedAt } : {}), at: Date.now() },
+        : { source: reference ? 'password-manager' : args.provenance?.source ?? 'manual', ...(args.provenance?.sourceRevision !== undefined ? { sourceRevision: args.provenance.sourceRevision } : {}), ...(args.provenance?.taskId ? { taskId: args.provenance.taskId } : {}), ...(args.provenance?.externalId ? { externalId: args.provenance.externalId } : {}), ...(args.provenance?.connectorFormatVersion ? {connectorFormatVersion:args.provenance.connectorFormatVersion} : {}), ...(args.provenance?.passNotesVersion ? { passNotesVersion: args.provenance.passNotesVersion } : {}), ...(args.provenance?.syncedAt ? { syncedAt: args.provenance.syncedAt } : {}), at: Date.now() },
       useCount: prior?.useCount ?? 0,
       frecencyScore: prior?.frecencyScore ?? 0,
       frecencyUpdatedAt: prior?.frecencyUpdatedAt ?? Date.now(),
@@ -900,7 +918,7 @@ export class VaultItems {
     const item = (await this.get(id));
     if (this.person) (await this.store.kvDelete?.(kvPersonalOwner(id)));
     else (await deleteItemConnectorWrites(this.store, this.broker, this.organizationId, id));
-    for (const field of item?.fields ?? []) (await this.broker?.deleteHandle(itemHandle(id, field)));
+    for (const field of item?.reference ? [] : item?.fields ?? []) (await this.broker?.deleteHandle(itemHandle(id, field)));
     fs.rmSync(this.keyDir(id), { recursive: true, force: true });
     (await this.store.kvSet(this.itemsKey, JSON.stringify((await this.index()).filter((i) => i.id !== id))));
     (await this.store.kvDelete?.(this.usagePrefix + id));
@@ -1190,12 +1208,49 @@ export class VaultItems {
     return 'Someone';
   }
 
-  /** Resolve a secret field AFTER an access decision granted it. Audited. */
+  // ── references: values read live from a linked password manager ──
+
+  /** What a new reference supplies, checked with its manager, which must be
+   * this item's owner's (a person's, the organization's, or that project's). */
+  private async describeReference(reference: VaultReference, type: VaultItemType | undefined, ownerProjectId: string | null | undefined) {
+    const managers = await import('./password-managers.js');
+    if (!reference || typeof reference.managerId !== 'string' || typeof reference.ref !== 'string')
+      throw new ValidationError('reference is {managerId, ref}');
+    const link = await managers.getManager(this.store, reference.managerId);
+    const owner = this.person ? { ownerUserId: this.person } : { ownerProjectId: ownerProjectId?.trim() || undefined };
+    if (!link || !managers.managerServes(link, owner, this.organizationId))
+      throw new NotFoundError(`no password manager ${reference.managerId} ${this.person ? 'of yours' : owner.ownerProjectId ? 'of this project' : 'of this organization'}`);
+    const described = await managers.describeReference(this.requireBroker(), link, reference.ref, type);
+    return { ...described, reference: { managerId: link.id, ref: described.ref } };
+  }
+
+  /** A reference's value, fetched now, in memory only. Its manager must still
+   * be linked and be the item's owner's. */
+  private async fetchReference(item: VaultItem, field: VaultFieldName): Promise<string> {
+    const managers = await import('./password-managers.js');
+    const link = await managers.getManager(this.store, item.reference!.managerId);
+    if (!link || !managers.managerServes(link, item, this.organizationId))
+      throw new managers.PasswordManagerError(`“${item.label}”’s password manager is no longer linked; its owner can link it again and add the item anew.`, 'missing', 409);
+    return managers.readReference(this.requireBroker(), link, item.reference!, field, item.type);
+  }
+
+  /** Delete the references into a manager being unlinked: they cannot work without it. */
+  async deleteReferencesTo(managerId: string): Promise<number> {
+    const items = (await this.index()).filter((item) => item.reference?.managerId === managerId);
+    for (const item of items) await this.delete(item.id);
+    return items.length;
+  }
+
+  /** Resolve a secret field AFTER an access decision granted it. Audited. A
+   * reference's is fetched from its password manager now and kept nowhere. */
   async resolveField(item: VaultItem, field: VaultFieldName, ctx: { taskId?: string; principal?: string; mode: AccessMode }): Promise<string> {
     if (!item.fields.includes(field)) throw new Error(`item "${item.label}" has no ${field}`);
     const handle = itemHandle(item.id, field);
     // Resolved (and audited by the broker) once, outside the re-runnable transaction.
-    const secret = await this.requireBroker().resolve(handle, { taskId: ctx.taskId, caps: [`use-credential:${handle}`] });
+    const secret = item.reference ? await this.fetchReference(item, field)
+      : await this.requireBroker().resolve(handle, { taskId: ctx.taskId, caps: [`use-credential:${handle}`] });
+    // What scrubbing reads back: the handle, or the reference to fetch again (never the value).
+    const secretRef = item.reference ? (await import('./password-managers.js')).referenceSecretRef(item.reference, field, item.type) : handleRef(handle);
     return this.store.transaction(async () => {
     // Read fresh usage: callers may reuse an item across several fields. An item
     // without its own usage key yet reads the index, which also migrates legacy
@@ -1206,11 +1261,12 @@ export class VaultItems {
     const current: ItemUsage | undefined = stored ? JSON.parse(stored) : (await this.list()).find((candidate) => candidate.id === item.id);
     // Whatever the task does with the value from here on is scrubbed from what
     // tavya archives and serves about it (SS-3).
-    (await recordSecretRefs(this.store, ctx.taskId, [handleRef(handle)]));
+    (await recordSecretRefs(this.store, ctx.taskId, [secretRef]));
     (await this.store.appendAudit({
       principalId: ctx.principal ?? (ctx.taskId ? `task:${ctx.taskId}` : 'system'),
       action: ctx.mode === 'reveal' ? 'vault.revealed' : 'vault.used',
-      detail: { itemId: item.id, label: item.label, field, ...(ctx.taskId ? { taskId: ctx.taskId } : {}) },
+      detail: { itemId: item.id, label: item.label, field, ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
+        ...(item.reference ? { managerId: item.reference.managerId } : {}) },
     }));
     // Usage must not move updatedAt, which connector sync uses for edits.
     if (current) {
@@ -1277,7 +1333,8 @@ export class VaultItems {
           env[item.envVar] = (await this.materializeKey(item, { taskId }, keys));
         }
       } catch (e) {
-        skipped?.push({ source: `vault item "${item.label}"`, reason: 'it could not be read' });
+        // A password manager's failure says what happened (revoked, unreachable); nothing else is told.
+        skipped?.push({ source: `vault item "${item.label}"`, reason: (e as { code?: string }).code === 'password_manager' ? (e as Error).message : 'it could not be read' });
         (await this.store.appendAudit({ principalId: `task:${taskId}`, action: 'vault.inject.failed', detail: { itemId: item.id, error: e instanceof Error ? e.message : String(e) } }));
       }
     }

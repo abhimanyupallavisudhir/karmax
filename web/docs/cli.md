@@ -96,6 +96,8 @@ Inside a project's folder, a task is its number; anywhere else, `my-org/my-proje
 
 Each repository keeps its own `.env`. `tavya secrets import api/.env` stores that file's variables as lines of the `api` repository's `.env`, and every task and clone gets the file back in that place. Two repositories can each have their own `DATABASE_URL`. Variables from standard input (`tavya secrets import - < shared.env`) go to every command instead. `tavya secrets set NAME --file web/.env` adds one line to a file.
 
+Your own 1Password or Bitwarden, read live and never copied: `tavya personal managers link 1password` takes a service account token on standard input (never as an argument); `link bitwarden --bitwarden-org <ID>` a Secrets Manager access token. Then `browse <id>` lists its items and `add <id> <ref>` adds one.
+
 ## Scripts and CI
 
 ```

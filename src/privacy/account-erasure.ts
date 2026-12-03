@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { kvPersonalItems, kvPersonalOwner } from '../autonomy/vault-items.js';
 import { personalAvatarPrefix } from '../autonomy/personal-avatars.js';
+import { deleteOwnerManagers } from '../autonomy/password-managers.js';
 import type { Store } from '../store/db.js';
 import type { IdentityService } from '../auth/identity.js';
 import type { CredentialBroker } from '../autonomy/broker.js';
@@ -195,6 +196,8 @@ export class AccountErasureService {
         await this.store.kvDelete(kvPersonalItems(userId));
         for (const prefix of [`vault:personal-usage:${userId}:`, personalAvatarPrefix(userId)])
           for (const row of await this.store.kvEntries(prefix)) await this.store.kvDelete(row.key);
+        // The password managers they linked (wiki features/personal-items § Password managers).
+        await deleteOwnerManagers(this.store, this.broker, { userId });
         // Crypto-shred everything else the user owns in the vault (SS-1).
         await this.broker.destroyScope(userScope(userId));
       });
