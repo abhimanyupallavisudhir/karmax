@@ -5519,7 +5519,8 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 #profile-personal .personal-add-row { display: flex; gap: 8px; flex-wrap: wrap; }
 #profile-personal .personal-add-row input { flex: 1; min-width: 120px; }
 /* Password managers linked live (Profile → Personal and the Passwords page) */
-.manager-link-row .setting-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+/* The shared 6px gap: an ⓘ's 24px target reaches 4.5px past its mark (Target sizes, above). */
+.manager-link-row .setting-actions { display: inline-flex; flex-wrap: wrap; align-items: center; }
 .manager-link-form .manager-form-row { display: flex; gap: 8px; flex-wrap: wrap; padding: 8px 0; }
 .manager-link-form .manager-form-row input { flex: 1; min-width: 140px; }
 .manager-picker { width: min(560px, calc(100vw - 28px)); max-height: min(640px, calc(100vh - 28px)); display: grid; grid-template-rows: auto auto 1fr; gap: 10px; }
