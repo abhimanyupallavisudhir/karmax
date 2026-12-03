@@ -4564,8 +4564,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // Browsing through the task's person's computer (wiki features/browsing-relay): this turn's session for the proxy.
         let relayNote = '';
         if (!computerless && token && relayBrowser(profile.mcpConnections)) {
-          try { relayNote = relayPromptNote(await prepareRelaySession({ world, store, projectId: args.task.projectId, taskId: args.taskId, token, remote: remoteWorld })); }
-          catch (error) { console.warn(`[relay] ${args.taskId}: no relay session this turn:`, error instanceof Error ? error.message : error); }
+          const warn = (error: unknown) => console.warn(`[relay] ${args.taskId}: no relay session this turn:`, error instanceof Error ? error.message : error);
+          try {
+            const session = await prepareRelaySession({ world, store, projectId: args.task.projectId, taskId: args.taskId, token, remote: remoteWorld });
+            session.written.catch(warn);
+            relayNote = relayPromptNote(session.mode);
+          } catch (error) { warn(error); }
         }
         result = await runRuntimeTurn({ version: KARMAX_RUNTIME_PROTOCOL, input: {
           profile,

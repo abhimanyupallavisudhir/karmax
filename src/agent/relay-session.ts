@@ -11,18 +11,24 @@ import type { Store } from '../store/db.js';
 import { browseViaOf } from '../domain/computer.js';
 import type { BrowseVia } from '../domain/browsing-relay.js';
 import { RELAY_SESSION_FILE } from './remote-process.js';
+import { ensureWorldExcluded } from '../world/secret-exclude.js';
 
 /** Whether this turn's agent has the browser that goes through the proxy (chrome-devtools, the default). */
 export function relayBrowser(mcpConnections: string[] | undefined): boolean {
   return mcpConnections === undefined || mcpConnections.includes('browser:chrome-devtools');
 }
 
+/** This turn's mode, and the session file written beside it. The write is not
+ * awaited before the agent starts (one more call into a cloud world): the proxy
+ * reads the file when it appears, long before the agent's first page. */
 export async function prepareRelaySession(args: { world: World; store: Pick<Store, 'effectiveTaskConfig'>; projectId: string; taskId: string;
-  token: string; remote: boolean }): Promise<BrowseVia> {
+  token: string; remote: boolean }): Promise<{ mode: BrowseVia; written: Promise<void> }> {
   const mode = browseViaOf(await args.store.effectiveTaskConfig(args.projectId, args.taskId).catch(() => undefined));
   const gateway = args.remote ? process.env.KARMAX_PUBLIC_URL ?? process.env.KARMAX_GATEWAY_URL : process.env.KARMAX_GATEWAY_URL ?? 'http://127.0.0.1:4505';
-  await args.world.writeFile(RELAY_SESSION_FILE, JSON.stringify({ gateway, token: args.token, mode, taskId: args.taskId, at: Date.now() }));
-  return mode;
+  // Where the world's root is a checkout, tavya's own folder stays out of Git (as durable jobs keep it: src/world/jobs.ts).
+  const written = ensureWorldExcluded(args.world, '.karmax-injection').catch(() => undefined)
+    .then(() => args.world.writeFile(RELAY_SESSION_FILE, JSON.stringify({ gateway, token: args.token, mode, taskId: args.taskId, at: Date.now() })));
+  return { mode, written };
 }
 
 /** What the agent is told, in a few lines; nothing when it is off. */

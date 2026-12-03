@@ -205,3 +205,29 @@ describe('whose relay serves a task', () => {
     expect(chooseRelay({ person: 'ada', candidates: [asking], grantedOwner: 'ada' })).toEqual({ owner: 'ada', via: 'granted', others: [] });
   });
 });
+
+describe('the turn’s relay session (src/agent/relay-session.ts)', () => {
+  it('is written where the proxy reads it, stays out of the checkout’s Git, and says the mode', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const { gitOrThrow, ensureIdentity } = await import('../src/world/git.js');
+    const { WorktreeProvider } = await import('../src/world/worktree.js');
+    const { prepareRelaySession, relayPromptNote } = await import('../src/agent/relay-session.js');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-session-'));
+    try {
+      const repo = path.join(dir, 'repo'); fs.mkdirSync(repo);
+      await gitOrThrow(repo, ['init', '-q', '-b', 'main']); await ensureIdentity(repo);
+      await gitOrThrow(repo, ['commit', '--allow-empty', '-qm', 'base']);
+      const world = await new WorktreeProvider(path.join(dir, 'worlds')).create({ taskId: 'task_relay', repos: [repo], base: 'main' });
+      const store = { effectiveTaskConfig: async () => ({ browseVia: 'always' as const }) };
+      const session = await prepareRelaySession({ world, store: store as any, projectId: 'p', taskId: 'task_relay', token: 'tok', remote: false });
+      await session.written;
+      expect(session.mode).toBe('always');
+      expect(JSON.parse(await world.readFile('.karmax-injection/agent/relay/session.json'))).toMatchObject({ token: 'tok', mode: 'always', taskId: 'task_relay' });
+      expect((await world.exec('git', ['status', '--porcelain'])).stdout.trim()).toBe('');
+      expect(relayPromptNote('off')).toBe('');
+      expect(relayPromptNote('blocked')).toMatch(/use_person_computer[\s\S]*Command-line tools \(curl, git, package installs\) always use this computer's own connection/);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+});
