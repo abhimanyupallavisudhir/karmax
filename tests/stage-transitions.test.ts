@@ -125,7 +125,7 @@ describe('task stage transitions', () => {
     try {
       await f.api.signalTask(f.token, f.task.id, signal);
       expect(await f.store.eventsOfType(f.task.id, 'task.transition-requested'))
-        .toEqual([expect.objectContaining({ payload: { signal } })]);
+        .toEqual([expect.objectContaining({ payload: expect.objectContaining({ signal, by: expect.any(String) }) })]);
       vi.spyOn(f.client.workflow, 'getHandle').mockReturnValue({ signal: async () => { throw new Error('Temporal unavailable'); } });
       await expect(f.api.signalTask(f.token, f.task.id, signal)).rejects.toThrow('Temporal unavailable');
       expect(await f.store.eventsOfType(f.task.id, 'task.transition-requested')).toHaveLength(1);

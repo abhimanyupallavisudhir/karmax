@@ -22391,11 +22391,12 @@ async function renderInsights({ refresh = false } = {}) {
   const organizationId = S.organizationId || 'org_personal';
   const days = insightDays();
   clearTimeout(S.insightsTimer);
-  let data, quota;
+  let data, quota, attention;
   try {
-    [data, quota] = await Promise.all([
+    [data, quota, attention] = await Promise.all([
       api(`/api/organizations/${encodeURIComponent(organizationId)}/insights?days=${days}&utcOffset=${-new Date().getTimezoneOffset()}`),
       loadInsightQuota(organizationId),
+      loadAttention(organizationId, days),
     ]);
   } catch (e) {
     if (renderIsCurrent()) box.innerHTML = `<div class="empty">${inlineErrorHtml(e)}</div>`;
@@ -22405,10 +22406,11 @@ async function renderInsights({ refresh = false } = {}) {
   // A live refresh repaints only when something changed, so hovering the chart
   // or reading a list is never disturbed by an identical redraw.
   const signature = JSON.stringify([data.totals, data.pipeline, data.daily, data.working, data.waiting, data.recent, quota,
-    data.compute, data.storage, data.logins]);
+    data.compute, data.storage, data.logins, attention]);
   if (!refresh || signature !== box.dataset.signature) {
     box.dataset.signature = signature;
     S.insightsData = data;
+    S.insightsAttention = attention;
     insMini.clear();
     const lens = INSIGHT_LENSES.some((l) => l.key === S.insightsLens) ? S.insightsLens : 'shipped';
     if (insightsIsEmpty(data)) {
@@ -22420,6 +22422,7 @@ async function renderInsights({ refresh = false } = {}) {
       $('#insights-new-project')?.addEventListener('click', () => newProject());
     } else box.innerHTML = `
       ${insightFlowHtml(data)}
+      ${attention ? attentionHtml(attention) : ''}
       ${insightKpisHtml(data)}
       <div class="ins-grid">
         <div class="ins-col">
@@ -22449,6 +22452,20 @@ async function renderInsights({ refresh = false } = {}) {
       </div>`;
     if (!refresh) box.classList.add('ins-enter');
     drawInsightMinis(box);
+    const attentionBox = box.querySelector('.att');
+    if (attentionBox) {
+      drawAttention(attentionBox, attention);
+      wireAttention(box, organizationId, days);
+      // One observer for the page's lifetime: the section is redrawn when its width changes.
+      S.attentionObserver?.disconnect();
+      S.attentionObserver = new ResizeObserver(() => {
+        const section = box.querySelector('.att');
+        if (!box.isConnected) return S.attentionObserver?.disconnect();
+        const width = String(Math.floor(section?.clientWidth || 0));
+        if (section && width !== section.dataset.width) { section.dataset.width = width; drawAttention(section, S.insightsAttention); }
+      });
+      S.attentionObserver.observe(box);
+    }
     wireInsightCompute(box);
     const chart = box.querySelector('.ins-chart');
     if (chart) {
@@ -22501,6 +22518,236 @@ function wireInsights() {
     localStorage.setItem('karmax.insightsDays', button.dataset.insDays);
     $('#insights').querySelectorAll('[data-ins-days]').forEach((b) => { const on = b === button; b.classList.toggle('on', on); b.setAttribute('aria-checked', String(on)); });
     renderInsights();
+  }));
+}
+
+// ── Your attention (wiki features/attention) ─────────────────────────────────
+// Every time a person had to act for work to go on: the headline (touches per
+// shipped task, and how long work waited on people), its weekly trend, every
+// touch of the period as one tick on a strip, the kinds, and the avoidable
+// causes ranked with example tasks. Data: GET /api/organizations/:id/attention,
+// filtered by project and person here.
+const ATT_VERDICTS = [
+  { key: 'avoidable', label: 'Avoidable', color: 'var(--viz-2)', tip: 'tavya or its agents could have spared you this' },
+  { key: 'necessary', label: 'Necessary', color: 'var(--viz-1)', tip: 'A decision only a person can make' },
+  { key: 'unsure', label: 'Not judged', color: 'var(--viz-other)', tip: 'No rule fits, and the model has not judged it yet' },
+];
+const attVerdict = (key) => ATT_VERDICTS.find((v) => v.key === key) || ATT_VERDICTS[2];
+const attPct = (part, whole) => whole ? Math.round((part / whole) * 100) : 0;
+const attSure = (confidence) => confidence >= 0.8 ? '' : confidence >= 0.6 ? 'likely' : 'a guess';
+
+function attentionQuery(organizationId, days) {
+  const query = new URLSearchParams({ days: String(days), utcOffset: String(-new Date().getTimezoneOffset()) });
+  if (S.attentionProject) query.set('project', S.attentionProject);
+  if (S.attentionPerson) query.set('person', S.attentionPerson);
+  return `/api/organizations/${encodeURIComponent(organizationId)}/attention?${query}`;
+}
+
+// A server without the attention record (or a reader it refuses) just shows no section.
+async function loadAttention(organizationId, days) {
+  try { return await api(attentionQuery(organizationId, days)); } catch { return null; }
+}
+
+function attentionTipText(att) {
+  const since = att.coverage?.from ? new Date(att.coverage.from).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : null;
+  return ['Each time someone had to act for work to go on: an answer, an approval, a review, a retry, a sign-in, a step outside tavya, or a follow-up correcting an agent.',
+    'Waited: from when it was asked to when it was answered.',
+    since ? `Counted since ${since}.` : '',
+    att.coverage?.notBackfilled?.length ? `Not in the earlier record: ${att.coverage.notBackfilled.join('; ').toLowerCase()}.` : ''].filter(Boolean).join(' ');
+}
+
+function attentionHtml(att) {
+  const t = att.totals, p = att.previous;
+  const option = (value, label, on) => `<option value="${esc(value)}"${on ? ' selected' : ''}>${esc(label)}</option>`;
+  const filters = `<div class="att-filters">
+    <select class="att-select" data-att-filter="project" aria-label="Project">${option('', 'All projects', !S.attentionProject)}${
+      att.projects.map((project) => option(project.id, project.name, project.id === S.attentionProject)).join('')}</select>
+    <select class="att-select" data-att-filter="person" aria-label="Person">${option('', 'Everyone', !S.attentionPerson)}${
+      att.people.map((person) => option(person.id, person.name, person.id === S.attentionPerson)).join('')}</select>
+  </div>`;
+  const head = `<div class="att-h"><h2 class="att-title">Your attention ${policyTip(attentionTipText(att))}</h2>${filters}</div>`;
+  if (!t.touches) return `<section class="card att att-calm" aria-label="Your attention">${head}
+    <div class="att-none"><b>No one had to step in</b><span>in the last ${att.days} days${S.attentionProject || S.attentionPerson ? ' (filtered)' : ''}</span></div></section>`;
+  const perTask = t.perTask != null ? (t.perTask >= 10 ? Math.round(t.perTask) : t.perTask.toFixed(1)) : String(t.touches);
+  const unit = t.perTask != null ? 'touches per shipped task' : `touch${t.touches === 1 ? '' : 'es'}, nothing shipped`;
+  const avoidablePct = attPct(t.avoidable, t.touches);
+  const legend = ATT_VERDICTS.filter((v) => t[v.key]).map((v) =>
+    `<span class="att-key" title="${esc(v.tip)}"><i style="background:${v.color}"></i>${esc(v.label)} <b>${t[v.key]}</b></span>`).join('');
+  const maxKind = Math.max(1, ...att.kinds.map((kind) => kind.touches));
+  const kinds = att.kinds.map((kind) => `<div class="att-kind">
+      <button type="button" class="info-dot att-label" title="${esc(kind.tip)}">${esc(kind.label)}</button>
+      <span class="att-bar" style="--w:${(kind.touches / maxKind) * 100}%" title="${esc(`${kind.avoidable} avoidable · ${kind.necessary} necessary${kind.unsure ? ` · ${kind.unsure} not judged` : ''} · waited ${insDuration(kind.waitedMs)}`)}">${
+        ATT_VERDICTS.map((v) => kind[v.key] ? `<i style="flex:${kind[v.key]};background:${v.color}"></i>` : '').join('')}</span>
+      <b class="att-count">${kind.touches}</b></div>`).join('');
+  const avoidable = att.causes.filter((cause) => cause.verdict === 'avoidable');
+  const necessary = att.causes.filter((cause) => cause.verdict === 'necessary');
+  const example = (ref) => {
+    const href = ref.title != null ? insightTaskHref(ref) : null;
+    const label = ref.num != null ? `#${ref.num}` : 'task';
+    return href ? `<a class="att-ex" data-spa href="${esc(href)}" title="${esc(ref.title)}">${esc(label)}</a>`
+      : `<span class="att-ex muted" title="In a project you can't open">${esc(label)}</span>`;
+  };
+  const maxCause = Math.max(1, ...avoidable.map((cause) => cause.touches));
+  const causes = avoidable.length ? `<ol class="att-causes">${avoidable.slice(0, 6).map((cause) => `<li class="att-cause">
+      <span class="att-cause-main"><button type="button" class="info-dot att-label" title="${esc(cause.tip)}">${esc(cause.label)}</button>${
+        attSure(cause.confidence) ? `<span class="att-sure" title="${esc(`How sure: ${Math.round(cause.confidence * 100)}%`)}">${esc(attSure(cause.confidence))}</span>` : ''}</span>
+      <span class="att-cause-track"><span class="att-cause-bar" style="--w:${(cause.touches / maxCause) * 100}%"></span></span>
+      <span class="att-cause-n" title="${esc(`${cause.touches} touch${cause.touches === 1 ? '' : 'es'}, waited ${insDuration(cause.waitedMs)} in all`)}"><b>${cause.touches}</b><span>${esc(insDuration(cause.waitedMs))}</span></span>
+      <span class="att-exs">${cause.examples.map(example).join('')}</span></li>`).join('')}</ol>`
+    : '<div class="ins-empty">Nothing avoidable ✓</div>';
+  const necessaryLine = necessary.length ? `<div class="att-necessary"><i style="background:${attVerdict('necessary').color}"></i>${
+    necessary.map((cause) => `<button type="button" class="info-dot att-label" title="${esc(cause.tip)}">${esc(cause.label)} <b>${cause.touches}</b></button>`).join('')}</div>` : '';
+  const judged = att.judgedBy, all = judged.rule + judged.model + judged.none;
+  const foot = `<div class="att-foot"><span>Judged by rules ${attPct(judged.rule, all)}%${judged.model ? ` · by a model ${attPct(judged.model, all)}%` : ''}${judged.none ? ` · not yet ${attPct(judged.none, all)}%` : ''}</span>${
+    policyTip('Rules read what tavya recorded: a crash, a question asked twice, a request approved before, a reviewer that did not decide. A small model, on your Explain settings and key, judges the rest; its word never counts as sure.')}</div>`;
+  return `<section class="card att" aria-label="Your attention">${head}
+    <div class="att-hero">
+      <div class="att-lead">
+        <div class="att-n"><span class="att-big">${esc(perTask)}</span>${t.perTask != null ? insDelta(t.perTask, p.perTask, att.days, 'down') : ''}</div>
+        <div class="att-unit">${esc(unit)}</div>
+        <div class="att-facts"><span title="Every time someone stepped in"><b>${t.touches}</b> touch${t.touches === 1 ? '' : 'es'}</span><span title="From when people were asked to when they answered; median ${esc(insDuration(t.medianWaitMs))}"><b>${esc(insDuration(t.waitedMs))}</b> waited on people</span><span title="Could have been spared"><b>${avoidablePct}%</b> avoidable</span></div>
+      </div>
+      <div class="att-weeks" role="img" aria-label="${esc(`Touches per shipped task, the last ${att.weeks.length} weeks`)}"></div>
+    </div>
+    <div class="att-strip" role="img" aria-label="${esc(`Each of the ${t.touches} touches of the last ${att.days} days, taller when work waited longer`)}"></div>
+    <div class="att-legend">${legend}</div>
+    <div class="att-grid">
+      <div><div class="att-sub-h">By kind</div>${kinds}</div>
+      <div><div class="att-sub-h">Biggest avoidable causes</div>${causes}${necessaryLine}</div>
+    </div>
+    ${foot}
+  </section>`;
+}
+
+// The two charts, laid out in real pixels at the box's width (text never stretches).
+function drawAttention(section, att) {
+  if (!att?.totals?.touches) return;
+  drawAttentionWeeks(section.querySelector('.att-weeks'), att);
+  drawAttentionStrip(section.querySelector('.att-strip'), att);
+}
+
+function attTip(box, html, x) {
+  let tip = box.querySelector('.ins-tip');
+  if (!tip) { tip = document.createElement('div'); tip.className = 'ins-tip'; box.append(tip); }
+  if (!html) { tip.hidden = true; return; }
+  tip.innerHTML = html;
+  tip.hidden = false;
+  const width = box.clientWidth;
+  tip.style.left = `${x + 14 + tip.offsetWidth > width ? Math.max(0, x - 14 - tip.offsetWidth) : x + 14}px`;
+}
+
+function drawAttentionWeeks(box, att) {
+  if (!box) return;
+  const width = Math.max(160, Math.floor(box.clientWidth)), height = 74, padB = 14, top = 6;
+  // Weeks before the record began say nothing: show from the first counted one (at least four).
+  const first = att.weeks.findIndex((week) => week.covered);
+  const weeks = att.weeks.slice(Math.max(0, Math.min(first < 0 ? 0 : first, att.weeks.length - 4)));
+  const values = weeks.map((week) => week.covered && week.completed ? week.touches / week.completed : 0);
+  const max = Math.max(1, ...values);
+  const band = width / weeks.length, bar = Math.min(18, band - 4);
+  const y = (v) => height - padB - (v / max) * (height - padB - top);
+  const bars = weeks.map((week, i) => {
+    const x = i * band + (band - bar) / 2;
+    if (!week.covered) return `<line class="att-uncovered" x1="${x}" x2="${x + bar}" y1="${height - padB - 0.5}" y2="${height - padB - 0.5}"/>`;
+    if (!week.completed) return week.touches ? `<rect class="att-noship" x="${x + 0.5}" y="${top + 0.5}" width="${bar - 1}" height="${height - padB - top - 1}" rx="3"/>` : '';
+    let base = height - padB;
+    return ATT_VERDICTS.map((v) => {
+      const h = (week[v.key] / week.completed / max) * (height - padB - top);
+      if (h <= 0) return '';
+      const gap = base < height - padB ? 2 : 0;
+      const rect = `<rect x="${x}" y="${(base - h).toFixed(1)}" width="${bar}" height="${Math.max(0, h - gap).toFixed(1)}" fill="${v.color}"${base - h <= y(values[i]) + 0.5 ? ' rx="2"' : ''}/>`;
+      base -= h;
+      return rect;
+    }).join('');
+  }).join('');
+  const last = weeks.length - 1;
+  const label = (i, text, anchor) => `<text class="tick" x="${i * band + band / 2}" y="${height - 2}" text-anchor="${anchor}">${esc(text)}</text>`;
+  const firstCovered = weeks.findIndex((week) => week.covered);
+  const fmt = (ms) => new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  box.innerHTML = `<svg class="ins-svg att-svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" aria-hidden="true">
+    <line class="grid base" x1="0" x2="${width}" y1="${height - padB + 0.5}" y2="${height - padB + 0.5}"/>${bars}
+    ${firstCovered >= 0 && firstCovered < last ? label(firstCovered, fmt(weeks[firstCovered].from), 'start') : ''}${label(last, 'This week', 'end')}</svg>`;
+  const svg = box.querySelector('svg');
+  const show = (event) => {
+    const i = Math.floor((event.clientX - svg.getBoundingClientRect().left) / band);
+    const week = weeks[i];
+    if (!week) return attTip(box, '');
+    const rows = !week.covered ? ['<div class="ins-tip-note">Before the record starts</div>']
+      : [`<div><span>Per shipped task</span><b>${week.completed ? esc((week.touches / week.completed).toFixed(1)) : '—'}</b></div>`,
+        ...ATT_VERDICTS.filter((v) => week[v.key]).map((v) => `<div><i style="background:${v.color}"></i><span>${esc(v.label)}</span><b>${week[v.key]}</b></div>`),
+        `<div class="ins-tip-total"><i></i><span>Shipped</span><b>${week.completed}</b></div>`,
+        `<div class="ins-tip-extra"><i></i><span>Waited</span><b>${esc(insDuration(week.waitedMs))}</b></div>`];
+    attTip(box, `<div class="ins-tip-h">${esc(`${fmt(week.from)} – ${fmt(week.to - 1)}`)}</div>${rows.join('')}`, i * band + band / 2);
+  };
+  svg.addEventListener('pointermove', show);
+  svg.addEventListener('pointerdown', show);
+  svg.addEventListener('pointerleave', () => attTip(box, ''));
+}
+
+// The signature: every touch of the period, one tick each, in time order —
+// taller the longer work waited on the person, colored by whether it could
+// have been spared. Gaps are calm stretches; clusters are bad days.
+function drawAttentionStrip(box, att) {
+  if (!box) return;
+  const width = Math.max(160, Math.floor(box.clientWidth)), height = 56, padB = 14;
+  const from = att.from, to = Math.max(att.to, from + 1);
+  const touches = att.touches;
+  const maxWait = Math.max(60_000, ...touches.map((touch) => touch.at - touch.raisedAt));
+  const x = (ts) => Math.round(((ts - from) / (to - from)) * (width - 3)) + 1;
+  const h = (touch) => 6 + (height - padB - 8) * (Math.log1p(Math.max(0, touch.at - touch.raisedAt) / 60_000) / Math.log1p(maxWait / 60_000));
+  const order = { unsure: 0, necessary: 1, avoidable: 2 };
+  const ticks = [...touches].sort((a, b) => order[a.verdict] - order[b.verdict]).map((touch) =>
+    `<rect x="${x(touch.at) - 1}" y="${(height - padB - h(touch)).toFixed(1)}" width="2" height="${h(touch).toFixed(1)}" rx="1" fill="${attVerdict(touch.verdict).color}"/>`).join('');
+  const day = (ms) => new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  box.innerHTML = `<svg class="ins-svg att-svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" aria-hidden="true">
+    <line class="grid base" x1="0" x2="${width}" y1="${height - padB + 0.5}" y2="${height - padB + 0.5}"/>${ticks}
+    <rect class="ins-hover att-hover" x="0" y="0" width="6" height="${height - padB}" visibility="hidden"/>
+    <text class="tick" x="0" y="${height - 2}">${esc(day(from))}</text><text class="tick" x="${width}" y="${height - 2}" text-anchor="end">Today</text></svg>`;
+  const svg = box.querySelector('svg'), hover = svg.querySelector('.att-hover');
+  const nearest = (event) => {
+    const px = event.clientX - svg.getBoundingClientRect().left;
+    let best = null, distance = 7;
+    for (const touch of touches) { const d = Math.abs(x(touch.at) - px); if (d < distance) { distance = d; best = touch; } }
+    return best;
+  };
+  const show = (event) => {
+    const touch = nearest(event);
+    if (!touch) { hover.setAttribute('visibility', 'hidden'); return attTip(box, ''); }
+    hover.setAttribute('x', String(x(touch.at) - 3));
+    hover.setAttribute('visibility', 'visible');
+    const kind = att.kinds.find((k) => k.kind === touch.kind)?.label || touch.kind;
+    const cause = att.causes.find((c) => c.cause === touch.cause)?.label || touch.cause;
+    const who = touch.userId ? att.people.find((person) => person.id === touch.userId)?.name : null;
+    const task = touch.title != null ? `${touch.num != null ? `#${touch.num} ` : ''}${touch.title}` : 'A task in a project you can’t open';
+    attTip(box, `<div class="ins-tip-h">${esc(task)}</div>
+      <div><i style="background:${attVerdict(touch.verdict).color}"></i><span>${esc(cause)}</span></div>
+      <div class="ins-tip-extra"><i></i><span>${esc(kind)}${touch.acts > 1 ? ` ×${touch.acts}` : ''}</span><b>${esc(insDuration(touch.at - touch.raisedAt))}</b></div>
+      ${touch.detail ? `<div class="ins-tip-note">${esc(touch.detail)}</div>` : ''}
+      <div class="ins-tip-note">${esc([who, new Date(touch.at).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })].filter(Boolean).join(' · '))}</div>`, x(touch.at));
+  };
+  svg.addEventListener('pointermove', show);
+  svg.addEventListener('pointerdown', show);
+  svg.addEventListener('pointerleave', () => { hover.setAttribute('visibility', 'hidden'); attTip(box, ''); });
+  svg.addEventListener('click', (event) => {
+    const touch = nearest(event);
+    const href = touch && touch.title != null ? insightTaskHref(touch) : null;
+    if (href && event.pointerType !== 'touch') { if (typeof spaNavigate === 'function') spaNavigate(href); else location.href = href; }
+  });
+}
+
+function wireAttention(box, organizationId, days) {
+  box.querySelectorAll('[data-att-filter]').forEach((select) => select.addEventListener('change', async () => {
+    if (select.dataset.attFilter === 'project') S.attentionProject = select.value || null;
+    else S.attentionPerson = select.value || null;
+    const att = await loadAttention(organizationId, days);
+    const section = box.querySelector('.att');
+    if (!att || !section || !section.isConnected) return;
+    S.insightsAttention = att;
+    section.outerHTML = attentionHtml(att);
+    const fresh = box.querySelector('.att');
+    drawAttention(fresh, att);
+    wireAttention(box, organizationId, days);
+    fresh.querySelector(`[data-att-filter="${select.dataset.attFilter}"]`)?.focus();
   }));
 }
 

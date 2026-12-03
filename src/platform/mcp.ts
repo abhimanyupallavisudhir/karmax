@@ -26,6 +26,7 @@ const wikiSelector = (version?: WikiVersion) => (version?.task ? { task: version
 import { paths } from '../config/paths.js';
 import { continuedReply } from '../domain/forks.js';
 import { CLOUD_WORLD_PROVIDERS, COMPUTER_ROUTE_DESCRIPTION, computerRouteQuery, type CloudWorldProvider } from '../domain/computer.js';
+import { ATTENTION_REPORT_DESCRIPTION, attentionReportPath } from '../domain/attention.js';
 
 // Re-exported so the platform MCP module stays the one place a reader looks for
 // the agent-facing contract; `src/agent/tools.ts` imports the same definitions
@@ -764,6 +765,11 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     inputSchema: { taskId: z.string(), triggerId: z.string() },
   }, async (a) => wrap(async () => (await ops.removeFollowUpTrigger(a.taskId, a.triggerId))));
   server.registerTool('list_events', { description: `Read durable ${BRAND} events for a task after an optional sequence number.`, inputSchema: { taskId: z.string(), since: z.number().int().nonnegative().default(0) } }, async (a) => wrap(async () => (await ops.listEvents(a.taskId, a.since))));
+  server.registerTool('attention_report', {
+    description: ATTENTION_REPORT_DESCRIPTION,
+    inputSchema: { organization_id: z.string(), days: z.union([z.literal(7), z.literal(30), z.literal(90)]).optional(),
+      project_id: z.string().optional(), person: z.string().optional() },
+  }, async (a) => wrap(async () => (await ops.platformRequest('GET', attentionReportPath(a)))));
   server.registerTool('list_github_actions_runs', {
     description: 'List GitHub Actions workflow runs of a repository: the calling task’s project’s, or any other project’s you are authorized in. Requires github:actions:read in the repository’s project. The GitHub credential remains in the control plane.',
     inputSchema: {
