@@ -28135,7 +28135,7 @@ function personalCardRow(card) {
   const currency = card.currency || 'usd';
   const left = `${money(card.remaining, currency)} of ${money(card.cap, currency)} left`;
   return `<div class="setting-row personal-row" ${attr}>
-    <span class="setting-label">💳<span class="personal-what"><span class="personal-name" title="${esc(card.label)}">${esc(card.label)}</span>${card.last4 ? `<span class="personal-sites setting-muted">•••• ${esc(card.last4)}</span>` : ''}</span></span>
+    <span class="setting-label">💳<span class="personal-what"><span class="personal-name" title="${esc(card.label)}">${esc(card.label)}</span><span class="personal-sites setting-muted" title="${esc(left)}">${card.last4 ? `•••• ${esc(card.last4)} · ` : ''}${esc(`${money(card.remaining, currency)} left`)}</span></span></span>
     <span class="setting-value"><input class="personal-select personal-limit" type="number" min="0.01" step="${currencyDigits(currency) ? (1 / 10 ** currencyDigits(currency)).toFixed(currencyDigits(currency)) : '1'}" ${attr}
       value="${esc(fromMinorUnits(card.cap, currency))}" aria-label="${esc(`Limit of ${card.label} (${currency.toUpperCase()})`)}" title="${esc(`Limit (${currency.toUpperCase()}): ${left}`)}" style="width:7em">${personalSharingSelects(card.sharing, attr)}${personalPeopleHtml(card.sharing, attr, card.peopleNames)}</span>
     <span class="setting-actions"><button type="button" class="btn sm icon-btn danger" ${attr} data-pc-delete aria-label="Remove ${esc(card.label)}" title="Remove">×</button></span>
@@ -29662,11 +29662,11 @@ async function hydratePersonalApps(card) {
   box.innerHTML = (apps.length ? apps.map((app) => {
     const attr = `data-pa="${esc(app.id)}"`;
     return `<div class="setting-row personal-row" ${attr}>
-      <span class="setting-label"><span class="personal-name">${esc(app.label)}</span> <a class="setting-muted" href="${esc(connectHref(app.organizationId))}" data-spa title="${esc(`Connected in ${app.organizationName}`)}">${esc(app.organizationName)}</a>${app.status === 'active' ? '' : ` <span class="setting-muted">${esc(app.status === 'expired' ? '· needs reconnecting' : app.status)}</span>`}</span>
+      <span class="setting-label"><span class="personal-what"><span class="personal-name" title="${esc(app.label)}">${esc(app.label)}</span><span class="personal-sites setting-muted"><a class="setting-muted" href="${esc(connectHref(app.organizationId))}" data-spa title="${esc(`Connected in ${app.organizationName}`)}">${esc(app.organizationName)}</a>${app.status === 'active' ? '' : ` · ${esc(app.status === 'expired' ? 'needs reconnecting' : app.status)}`}</span></span></span>
       <span class="setting-value">${personalSharingSelects(app.sharing, attr)}${personalPeopleHtml(app.sharing, attr, app.peopleNames)}</span>
     </div>`;
   }).join('') : '<div class="queue-empty">None yet.</div>')
-    + `<div class="setting-row"><span class="setting-label"></span><span class="setting-actions"><a class="btn sm" href="${esc(connectHref(S.organizationId))}" data-spa>Connect an app</a></span></div>`;
+    + `<div class="setting-row"><span class="setting-value"></span><span class="setting-actions"><a class="btn sm" href="${esc(connectHref(S.organizationId))}" data-spa>Connect an app</a></span></div>`;
   const save = async (id, sharing, control) => {
     if (control) control.disabled = true;
     try { await api(`/api/user/connections/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ sharing }) }); toast('Saved'); }
