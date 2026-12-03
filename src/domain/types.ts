@@ -1634,6 +1634,13 @@ export interface Message {
    * of folding the agent's report away (web/app.js returnsWork).
    */
   returnsWork?: true;
+  /**
+   * An agent's question to people (a `needs_input` pause, escalate_to_human):
+   * open on the task's list until a person replies, it is withdrawn or asked
+   * again, or the task ends — also after a timed ask's minutes have passed
+   * (src/domain/task-asks.ts). A form in any agent message is a question by itself.
+   */
+  asks?: true;
 }
 
 /**

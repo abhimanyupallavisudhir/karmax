@@ -23,7 +23,7 @@ import { TaskInput, TaskView, Stage, Message, ReviewInfo, DeclaredAction, WorldH
   releaseWorldOnCompletion, remoteWorldProvider } from './contract.js';
 import { AgentTurnCancelled, CredentialUnavailable, createAgentTurnLeaser } from './agent-turn-lease.js';
 import { SIG } from './names.js';
-import { unattendedJobsReminder, waitForAgent } from './agent-wait.js';
+import { markAsked, unattendedJobsReminder, waitForAgent } from './agent-wait.js';
 import { ADOPT_ATTACHED_REPOSITORIES, adoptedRepositoriesNote } from '../domain/adopted-repositories.js';
 
 const resourceActivities = proxyActivities<coreActivities>({
@@ -398,13 +398,16 @@ async function justDoImpl(
       // a form in it shows as answered (#1060). The agent has read what it wrote.
       if (needsInput?.message && needsInput.message.trim() !== turn.output?.trim() && patched('needs-input-asked-in-conversation-v1')) {
         const caughtUp = msgs.length <= seen;
-        msgs.push({ id: `ask-${msgs.length}`, role: 'agent', text: needsInput.message, ts: Date.now() });
+        msgs.push({ id: `ask-${msgs.length}`, role: 'agent', text: needsInput.message, ts: Date.now(), asks: true });
         if (caughtUp) seen = msgs.length;
       }
+      // The question stays open after the wait: marked as one, its items named if nobody answers in time.
+      const askItems = needsInput ? markAsked(msgs, needsInput.message ?? turn.output ?? '') : [];
       const note = await waitForAgent(turn.wait, {
         world,
         ...(needsInput ? { ask: {
           kind: 'human' as const,
+          items: askItems,
           audience: needsInput.audience?.length ? needsInput.audience : ['@creator'],
           detail: needsInput.message ?? (turn.output?.trim() || 'The agent paused for your input.'),
           ...(needsInput.urgency ? { urgency: needsInput.urgency } : {}),

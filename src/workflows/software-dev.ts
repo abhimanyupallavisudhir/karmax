@@ -86,7 +86,7 @@ import { taskBranch } from '../domain/brand.js';
 import { withChangedFiles } from '../domain/changed-files.js';
 import { asksWithForm } from '../domain/message-forms.js';
 import { conversationPublisher, OUT_OF_CREDITS, type TurnConversationBase } from '../domain/view-publication.js';
-import { unattendedJobsReminder, waitForAgent } from './agent-wait.js';
+import { markAsked, unattendedJobsReminder, waitForAgent } from './agent-wait.js';
 import { ADOPT_ATTACHED_REPOSITORIES, KEEP_FINAL_WORKSPACE, adoptedProjectConfig, adoptedRepositoriesNote, keptWorkspaceNote } from '../domain/adopted-repositories.js';
 
 const coreChild = proxyActivities<childActivities>({ startToCloseTimeout: '20 seconds' });
@@ -5460,7 +5460,7 @@ Inspect the complete current diff and specifically compare its delta from the re
         if (questionSaid || !needsInput?.message || needsInput.message.trim() === turn.output?.trim()) return;
         questionSaid = true;
         const caughtUp = !mainUnread();
-        msgs.push({ id: `ask-${msgs.length}`, role: 'agent', text: needsInput.message, ts: Date.now() });
+        msgs.push({ id: `ask-${msgs.length}`, role: 'agent', text: needsInput.message, ts: Date.now(), asks: true });
         if (caughtUp) seen = msgs.length;
       };
       const routed = !!needsInput && !needsInput.audience?.length;
@@ -5493,6 +5493,8 @@ Inspect the complete current diff and specifically compare its delta from the re
         const rerouted = pendingReroute;
         pendingReroute = undefined;
         if (needsInput && patched(ASK_IN_CONVERSATION)) sayQuestion();
+        // The question stays open after the wait: marked as one, its items named if nobody answers in time.
+        const askItems = needsInput ? markAsked(msgs, needsInput.message ?? question) : [];
         // A paused agent can be stopped too: its pause ends without resuming it.
         if (multiAgent) turnOwners.push(MAIN_AGENT);
         const rerouting = () => reroutable && responderEpoch !== routeEpoch;
@@ -5501,9 +5503,10 @@ Inspect the complete current diff and specifically compare its delta from the re
           // A pause that is not an ask goes on after an interruption (PAUSE_GOES_ON).
           ...(!needsInput && patched(PAUSE_GOES_ON) ? { goesOn: (until: number) => { interruptedPause = { wait: pauseWait!, until }; } } : {}),
           ...(input.waitMinuteMs ? { minuteMs: input.waitMinuteMs } : {}),
-          ...(askedParent ? { ask: { kind: 'parent' as const, detail: question } }
+          ...(askedParent ? { ask: { kind: 'parent' as const, detail: question, items: askItems } }
             : needsInput ? { ask: {
               kind: 'human' as const,
+              items: askItems,
               audience: needsInput.audience?.length ? needsInput.audience
                 : rerouted ? rerouted.audience
                 : asked(route?.kind === 'human' && route.audience?.length ? route.audience : ['@creator']),
