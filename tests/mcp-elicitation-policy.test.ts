@@ -356,8 +356,13 @@ describe('agents and the policy through the gateway', () => {
     const card = await openCard();
     expect(card).toMatchObject({ policy: 'avatar', avatar: 'task_judge' });
     const fork = await store.createTask({ projectId: project, title: 'Avatār: decide Gmail\'s question', workflow: 'just-do', workflowVersion: '1.0.0',
-      params: { prompt: 'decide' }, createdBy: { kind: 'user', userId: 'alice' } });
+      params: { prompt: 'decide', _avatarRole: 'decide' }, createdBy: { kind: 'user', userId: 'alice' } });
     const avatarToken = await agentFor(fork.id, 'avatar:task_judge');
+    // A fork of the Avatār tavya did not start to decide (anyone who may call it can start one) is not the Avatār deciding.
+    const stray = await store.createTask({ projectId: project, title: 'Avatār at work', workflow: 'just-do', workflowVersion: '1.0.0',
+      params: { prompt: 'work' }, createdBy: { kind: 'user', userId: 'alice' } });
+    expect((await request(`/api/tasks/${taskId}/elicitations/${card.id}`, { token: await agentFor(stray.id, 'avatar:task_judge'), method: 'POST',
+      body: { action: 'accept', content: { confirm: true } } })).status).toBe(403);
     expect((await (await request(`/api/tasks/${taskId}/elicitations`, { token: avatarToken })).json() as any[]).at(-1)).toMatchObject({ mayDecide: true });
     // Not another agent, nor the task's own.
     expect((await request(`/api/tasks/${taskId}/elicitations/${card.id}`, { token: otherAgent, method: 'POST', body: { action: 'accept', content: { confirm: true } } })).status).toBe(403);

@@ -192,9 +192,17 @@ describe('using a person’s item', () => {
     await vault.resolve(asked.requestId!, { action: 'task', by: `avatar:${avatarTask.id}` });
     expect((await vault.access([], janes.id, item, 'use', { consume: true })).status).toBe('granted');
     expect((await vault.access([], janes.id, item, 'use')).status).toBe('granted');
-    // Choosing another Avatār (or none) ends what this one allowed.
+    // Its "always" on a reveal lets Jane's tasks use it, never see it: plaintext for good is Abhi's own call.
+    const reveal = await vault.request({ taskId: janes.id, caps: [], itemId: item.id, mode: 'reveal' });
+    await vault.resolve(reveal.requestId!, { action: 'always', by: `avatar:${avatarTask.id}` });
+    expect((await f.abhi.get(item.id))?.sharing?.people).toEqual({ jane: 'use' });
+    // An Avatār no longer able to decide (no Reviewer role) ends what it allowed, as choosing another (or none) does.
+    await f.store.patchTaskParams(avatarTask.id, { avatar: { callableBy: [], roles: ['responder'] } });
+    expect(await vault.ownerDecided(`avatar:${avatarTask.id}`, 'abhi')).toBe(false);
+    await f.store.patchTaskParams(avatarTask.id, { avatar: { callableBy: [], roles: ['confirm'] } });
+    expect(await vault.ownerDecided(`avatar:${avatarTask.id}`, 'abhi')).toBe(true);
     await f.store.kvDelete(personalAvatarKey('abhi', f.org));
-    expect((await vault.access([], janes.id, item, 'use')).status).toBe('needs_approval');
+    expect(await vault.ownerDecided(`avatar:${avatarTask.id}`, 'abhi')).toBe(false);
   });
 });
 

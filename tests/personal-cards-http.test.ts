@@ -152,7 +152,8 @@ describe('a payment with another person’s card', () => {
     const card = await register('abhi', 'Visa', { sharing: { decides: 'avatar' } });
     const avatar = await store.createTask({ projectId: shop.id, title: 'Abhi’s Avatār', workflow: 'just-do', workflowVersion: '1',
       params: { prompt: 'decide for me', avatar: { callableBy: [], roles: ['confirm'] } }, createdBy: { kind: 'user', userId: 'abhi' } });
-    const fork = await agent((await task('abhi', 'decide')).id, 'abhi', `avatar:${avatar.id}`);
+    // The fork tavya starts for Abhi's Avatār to decide (callAvatar(…, 'decide', {person: 'abhi'})).
+    const fork = await agent((await task('abhi', 'decide', { _avatarRole: 'decide', _authorization: { calledFor: 'abhi' } })).id, 'abhi', `avatar:${avatar.id}`);
     const janesTask = await task('jane');
     const first = (await spend(janesTask.id, 100, 'Visa')).requestId!;
     expect((await call(fork, 'POST', `/api/payments/requests/${first}/approve`, {})).status).toBe(403);

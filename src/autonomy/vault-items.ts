@@ -11,7 +11,7 @@ import { CredentialBroker } from './broker.js';
 import { organizationScope, userScope, type VaultScope } from './vault-keys.js';
 import { DEFAULT_SHARING, inResolutionOrder, normalizeSharing, resolutionTier, sharingAllows, sharingAlwaysFor, sharingShows,
   type PersonalSharing, type ResolutionTier } from '../domain/personal-items.js';
-import { personalAvatarId } from './personal-avatars.js';
+import { personalAvatar } from '../platform/personal-owner.js';
 import { deleteItemConnectorWrites } from './connector-writes.js';
 import { Capability, allows } from '../platform/capabilities.js';
 import { ConflictError, NotFoundError, ValidationError } from '../platform/errors.js';
@@ -1177,10 +1177,12 @@ export class VaultItems {
     if (by === `user:${owner}`)
       return !(await this.store.kvGet(`account-closed:${owner}`)) && (await this.member(owner));
     if (by.startsWith('avatar:')) {
-      const avatarId = by.slice('avatar:'.length);
-      if ((await personalAvatarId(this.store, owner, this.organizationId)) !== avatarId) return false;
-      const avatar = await this.store.getAvatar?.(avatarId);
-      return !!avatar && avatar.ownerUserId === owner && avatar.organizationId === this.organizationId && (await this.member(owner));
+      // Judged now, as when it decided: still chosen, still the owner's, still
+      // able to decide (no duties, the Reviewer role), Avatārs still enabled,
+      // the owner still a member. A store that cannot tell fails closed.
+      const store = this.store as unknown as Parameters<typeof personalAvatar>[0];
+      if (!store.getAvatar || !store.avatarAvailability || !store.hasOrganizationMembershipAsync) return false;
+      return (await personalAvatar(store, owner, this.organizationId))?.id === by.slice('avatar:'.length);
     }
     return false;
   }
@@ -1509,7 +1511,9 @@ export class VaultItems {
       if (item.ownerUserId) {
         // "Always for this person": their tasks, never everyone's (the request's record answers "for this task").
         const person = args.action === 'always' ? await this.taskPerson(req.taskId) : undefined;
-        if (person) (await this.setSharing(item.id, sharingAlwaysFor(normalizeSharing(item.sharing), item.ownerUserId, person, req.mode)));
+        // Plaintext for another person for good is the owner's own call: their Avatār's "always" covers use only.
+        const mode = req.mode === 'reveal' && args.by?.startsWith('avatar:') ? 'use' : req.mode;
+        if (person) (await this.setSharing(item.id, sharingAlwaysFor(normalizeSharing(item.sharing), item.ownerUserId, person, mode)));
       } else {
         if (args.action === 'task' || args.action === 'always') (await this.extend(req.taskId, `use-credential:item:${item.id}`, args.by));
         if (args.action === 'always') {

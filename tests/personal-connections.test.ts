@@ -200,7 +200,8 @@ describe('a person’s own app account', () => {
     // Not chosen yet: nobody is called, and its fork may not decide.
     const first = (await ask(await agent(await task('jane'), 'jane'))).body.connection.id;
     expect(called).not.toHaveBeenCalled();
-    const fork = await agent(await task('abhi', 'decide'), 'abhi', `avatar:${avatar}`);
+    // The fork tavya starts for Abhi's Avatār to decide (callAvatar(…, 'decide', {person: 'abhi'})).
+    const fork = await agent(await task('abhi', 'decide', { _avatarRole: 'decide', _authorization: { calledFor: 'abhi' } }), 'abhi', `avatar:${avatar}`);
     expect((await call(fork, 'POST', `/api/connections/${first}/allow?organizationId=${org}`, { account: id })).status).toBe(403);
     await setPersonalAvatar(store, 'abhi', org, avatar);
     const second = (await ask(await agent(await task('jane'), 'jane'))).body.connection.id;

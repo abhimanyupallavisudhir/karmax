@@ -1550,13 +1550,17 @@ export class Gateway {
       approvalRequests: count?.notify || undefined, pendingDecisions: count?.pending || undefined };
   }
 
-  private async credentialRequestView(request: CredentialAccessRequest, organizationId: string): Promise<CredentialAccessRequest> {
+  private async credentialRequestView(request: CredentialAccessRequest, organizationId: string, readerUserId?: string): Promise<CredentialAccessRequest> {
     const task = (await this.deps.store.getTask(request.taskId));
     const project = task && (await this.deps.store.getProject(task.projectId));
     if (!task || project?.organizationId !== organizationId) return request;
     // A person's item: whose it is, and the ask in words (wiki features/personal-items).
-    const personal = request.ownerUserId && request.itemId
+    const found = request.ownerUserId && request.itemId
       ? await new VaultItems(this.deps.store, undefined, undefined, organizationId).decisionItem(request.itemId).catch(() => undefined) : undefined;
+    // Only my tasks: nobody but its owner learns even its name.
+    const personal = found && found.ownerUserId !== readerUserId && normalizeSharing(found.sharing).visibility === 'private'
+      ? { ...found, label: 'a private item', domains: [] } : found;
+    if (personal !== found) request = { ...request, name: undefined, domain: undefined };
     const requester = personal?.ownerUserId ? await this.deps.store.taskPersonUserId(task.id) : undefined;
     const owner = personal?.ownerUserId ? { owner: { userId: personal.ownerUserId, name: (await this.deps.store.userDisplayName(personal.ownerUserId)) ?? 'a member' },
       ...(requester ? { requester: { userId: requester, name: (await this.deps.store.userDisplayName(requester)) ?? 'a member' } } : {}),
@@ -6668,8 +6672,12 @@ export class Gateway {
         const task = await store.getTask(elicitationMatch[1]!);
         if (!task || !(await this.deps.tokens.check(token, 'task:read', { projectId: task.projectId })).ok) return this.json(res, 404, { error: 'Task not found' });
         // A person reads it as one of those it asks (or not); an agent, by the agents' rule (wiki features/mcp-elicitation § Who answers).
+        // An Avatār's principal alone proves nothing (every fork of it has it, whoever
+        // started it): only a fork tavya started to decide answers as the Avatār.
+        const decisionFork = authRecord.kind !== 'human' && authRecord.principal.startsWith('avatar:') && authRecord.taskId && authRecord.taskId !== '*'
+          && (await store.getTask(authRecord.taskId))?.params?._avatarRole === 'decide';
         const agentReader = authRecord.kind !== 'human' && authRecord.taskId && authRecord.taskId !== '*'
-          ? { taskId: authRecord.taskId, ...(authRecord.principal.startsWith('avatar:') ? { avatarId: authRecord.principal.slice(7) } : {}) } : undefined;
+          ? { taskId: authRecord.taskId, ...(decisionFork ? { avatarId: authRecord.principal.slice(7) } : {}) } : undefined;
         const reader = agentReader ?? callerIdentity.humanSubject?.userId;
         if (!elicitationMatch[2] && method === 'GET')
           return this.json(res, 200, await Promise.all((await service.records(task.id)).map((record) => service.view(record, reader))));
@@ -9277,7 +9285,11 @@ export class Gateway {
           const powers = new Map<string, Promise<{ canManage: boolean; canReveal: boolean }>>();
           const powersOf = (owner: string | undefined) => powers.get(owner ?? '') ?? powers.set(owner ?? '', (async () => ({
             canManage: await ownerPower(owner, 'manage'), canReveal: await ownerPower(owner, 'reveal') }))()).get(owner ?? '')!;
-          return this.json(res, 200, await Promise.all((await vault.listForSelection()).map(async (item) => ({ ...item, ...(await powersOf(item.ownerProjectId)) }))));
+          // A person's item says here whose it is, never whom else they let use it
+          // (that is theirs to see, on Profile → Personal).
+          const unshared = (item: VaultItem): VaultItem => item.ownerUserId && item.sharing?.people
+            ? { ...item, sharing: { ...item.sharing, people: undefined } } : item;
+          return this.json(res, 200, await Promise.all((await vault.listForSelection()).map(async (item) => ({ ...unshared(item), ...(await powersOf(item.ownerProjectId)) }))));
         }
         if (p === '/api/vault/items' && method === 'POST') {
           const b = await this.body(req);
@@ -9546,8 +9558,9 @@ export class Gateway {
           // below would answer, so the console shows no button it then refuses (task #1093).
           // One rule, which a task's to-do list reads too (KarmaxApi.credentialDecisionView).
           const decision = (request: CredentialAccessRequest) => api.credentialDecisionView(token, authRecord, request, organizationId, requestedScope);
+          const readerUser = authRecord?.humanSubject?.userId ?? (callerTaskId ? await store.taskPersonUserId(callerTaskId) : undefined);
           return this.json(res, 200, (await __asyncCollections.map(shown, async (request) =>
-            ({ ...(await this.credentialRequestView(request, organizationId)), ...(await decision(request)) }))));
+            ({ ...(await this.credentialRequestView(request, organizationId, readerUser)), ...(await decision(request)) }))));
         }
         // The pull model (§7): an agent escalates for an item it lacks.
         if (p === '/api/vault/requests' && method === 'POST') {
@@ -9750,8 +9763,9 @@ export class Gateway {
               const prior = b.itemId ? (await vault.get(String(b.itemId))) : undefined;
               if (b.itemId && !prior) return this.json(res, 404, { error: `no vault item ${b.itemId}` });
               if (prior && prior.type !== 'session') return this.json(res, 400, { error: `vault item ${prior.id} is a ${prior.type}, not a saved session` });
-              // Replacing another task's session takes the grant that using it does.
-              if (prior && prior.provenance.taskId !== callerTaskId && !allows(caps, 'credential:write')) {
+              // Replacing another task's session takes the grant that using it does;
+              // a person's own session takes theirs, whatever the organization grants.
+              if (prior && prior.provenance.taskId !== callerTaskId && (prior.ownerUserId || !allows(caps, 'credential:write'))) {
                 const decision = (await vault.access(caps, callerTaskId, prior, 'use'));
                 if (decision.status !== 'granted') return this.json(res, 200, await raise(decision, prior));
               }
