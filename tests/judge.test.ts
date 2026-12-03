@@ -256,7 +256,7 @@ describe('what the organization’s Avatār approves in another project', () => 
     for (const capability of ['project:read', 'task:read', 'project:settings:write', `use-credential:item:${item.id}`])
       expect(await covers(capability), capability).toBe(true);
     // Approving no more: it decides nothing new, and what it approved stands (as a person's approval does).
-    await f.api.updateArmedParams(f.owner, judge.id, { judge: { approves: false, answers: true, reviews: true } }, { keepArmed: false });
+    await f.api.updateArmedParams(f.owner, judge.id, { judge: { approves: false } }, { keepArmed: false });
     expect(await covers('project:settings:write')).toBe(true);
     // Gone: nothing backs it any more (fails closed).
     await f.api.deleteTask(f.owner, judge.id);
