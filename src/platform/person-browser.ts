@@ -216,7 +216,7 @@ export class PersonBrowser {
     if (!owner) return refused('no_person', 'This task acts for nobody, so no person’s browser is its to use.');
     if (!(await store.hasOrganizationMembershipAsync(organizationId, owner))) return refused('no_person', 'That person is not a member of this organization.');
     const ownerName = (await store.userDisplayName(owner)) ?? 'The person';
-    const label = owner === person ? 'Your browser' : `${possessive(ownerName)} browser`;
+    const label = `${possessive(ownerName)} browser`;
     const context = { task, organizationId, person, owner, ownerName, label, input };
     try {
       let settings = await this.settings(owner);

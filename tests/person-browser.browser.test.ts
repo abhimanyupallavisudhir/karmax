@@ -64,7 +64,7 @@ beforeAll(async () => {
     body: JSON.stringify({ name: 'Ada', email: 'ada@example.test', password: 'correct horse battery staple' }) });
   expect(setup.status).toBe(200);
   cookie = setup.headers.get('set-cookie')!.match(/better-auth\.session_token=[^;]+/)![0];
-  userId = (await (await fetch(`${url}/api/session`, { headers: { cookie } })).json()).user.id;
+  userId = ((await (await fetch(`${url}/api/session`, { headers: { cookie } })).json()) as { user: { id: string } }).user.id;
 
   profile = fs.mkdtempSync(path.join(os.tmpdir(), 'tavya-ext-profile-'));
   context = await chromium.launchPersistentContext(profile, { channel: 'chromium', headless: true, viewport: { width: 1200, height: 800 },
@@ -133,7 +133,7 @@ it('signs the extension in through tavya’s consent page, and its socket connec
   await page.locator('#stop').waitFor({ state: 'visible' });
   await expect.poll(async () => (await api('GET', '/api/user/browser')).browsers.map((b: any) => b.online), { timeout: 15_000 }).toEqual([true]);
   // Its token opens its socket, never the API.
-  const { auth } = await worker.evaluate(() => chrome.storage.local.get('auth')) as { auth: { access: string } };
+  const { auth } = await inExtension<{ auth: { access: string } }>(`chrome.storage.local.get('auth')`);
   expect((await fetch(`${url}/api/projects`, { headers: { authorization: `Bearer ${auth.access}` } })).status).toBe(401);
   await page.close();
 }, 60_000);
@@ -275,7 +275,7 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   expect(log.some((e: any) => e.taskId === task.id && e.site === 'shop.test' && e.action === 'click' && e.kind === 'purchase' && e.outcome === 'approved')).toBe(true);
   expect(log.some((e: any) => e.site === 'blocked.test' && e.outcome === 'refused')).toBe(true);
   expect(JSON.stringify(log)).not.toContain('secret-page-text-7Q');
-  const local = await worker.evaluate(() => chrome.storage.local.get('log')) as { log: unknown[] };
+  const local = await inExtension<{ log: unknown[] }>(`chrome.storage.local.get('log')`);
   expect(JSON.stringify(local.log)).not.toContain('secret-page-text-7Q');
   expect(JSON.stringify(local.log)).not.toContain('gift wrap');
   await h.client.workflow.getHandle(task.id).cancel();

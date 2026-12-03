@@ -23,6 +23,7 @@ import { MIME, ARTIFACT_MIME } from '../store/artifact-mime.js';
 import { assetExists, MATHJAX_SCRIPT_SOURCE, serveStaticAsset, staticAssetRevision, unpublishedAsset, versionedAssets } from './static-assets.js';
 import { announceChangedPages, indexNowKeyFile } from './indexnow.js';
 import { DesktopReleases, serveDesktopDownload } from './desktop-downloads.js';
+import { serveExtensionDownload } from './extension-download.js';
 import { LANDING_TAGLINE, llmsFullText, llmsPageList, markdownSource, policySlugOf, publicBody, publicEntries, publicHead, publicPath, resolvePublicRoute, robotsTxt, sitemapXml, type PublicPageContext, type PublicRoute } from './public-pages.js';
 import { SwrCache } from '../util/swr-cache.js';
 import { MAX_REVIEW_ARTIFACT_BYTES, savedReviewArtifact } from '../store/review-artifacts.js';
@@ -2304,6 +2305,7 @@ export class Gateway {
     if (p.startsWith('/brand/')) return this.brand(p, res, req);
     // The desktop apps' downloads and update feed (wiki features/desktop-apps).
     if (await serveDesktopDownload(req, res, p, this.desktopReleases)) return;
+    if (serveExtensionDownload(req, res, p)) return;
     if (p === '/app.webmanifest' && req.method === 'GET') return (await this.webManifest(res));
     // A CLI older than this server speaks to is told to update, not left to misread a newer API.
     const cliVersion = cliVersionOf(req.headers['user-agent']);

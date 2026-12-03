@@ -5517,6 +5517,16 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 #profile-personal .personal-people { display: inline-flex; flex-wrap: wrap; gap: 4px; }
 #profile-personal .chip-x { border: 0; background: none; color: inherit; cursor: pointer; padding: 0 0 0 4px; min-width: 24px; min-height: 24px; }
 #profile-personal .personal-add-row { display: flex; gap: 8px; flex-wrap: wrap; }
+/* Profile → Personal → Browser, and the cards a person's browser raises: the agents' gold is their Chrome tab group's. */
+#profile-personal .personal-browser .presence-dot { display: inline-block; margin-right: 8px; flex: none; }
+#profile-personal .personal-browser .presence-dot.on { background: var(--merged); }
+#profile-personal .personal-browser .setting-label:has(.presence-dot) { display: flex; align-items: center; }
+#profile-personal .browser-site .setting-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#profile-personal .browser-toggle { min-width: 28px; min-height: 28px; padding: 0; font-size: var(--fs-12); color: var(--ink-3); }
+#profile-personal .browser-toggle[aria-pressed="true"] { background: color-mix(in srgb, #f9ab00 22%, var(--surface)); border-color: #f9ab00; color: var(--ink); }
+#profile-personal .browser-log summary { cursor: pointer; padding: 8px 0; color: var(--ink-2); }
+#profile-personal .browser-log-row { display: grid; grid-template-columns: 5.5rem 3rem 1fr auto; gap: 8px; align-items: center; padding: 3px 0; font-size: var(--fs-12); }
+.approval-request.browser-ask { box-shadow: inset 3px 0 0 #f9ab00; }
 #profile-personal .personal-add-row input { flex: 1; min-width: 120px; }
 /* Password managers linked live (Profile → Personal and the Passwords page) */
 /* The shared 6px gap: an ⓘ's 24px target reaches 4.5px past its mark (Target sizes, above). */
