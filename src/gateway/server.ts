@@ -498,6 +498,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // Changing Files: who may write where (a task's world, a branch) is decided there.
   if (/^\/api\/projects\/[^/]+\/files\/(?:changes|uploads(?:\/[^/]+)?|plan)$/.test(p)) return 'repository:read';
   if (/^\/api\/tasks\/[^/]+\/file-location$/.test(p)) return 'task:read';
+  // Another task's files: whoever may read its conversation, decided in the service (a task it cannot see answers as none).
+  if (/^\/api\/tasks\/[^/]+\/files(?:\/read|\/search)?$/.test(p) && read) return 'none';
   if (/^\/api\/projects\/[^/]+\/artifacts$/.test(p)) return 'task:read';
   // Public links to a snapshot of a path: anyone who reads Files sees them; making or revoking one is its own capability.
   if (/^\/api\/projects\/[^/]+\/file-shares$/.test(p)) return read ? 'repository:read' : 'project:files:share';
@@ -1035,6 +1037,8 @@ export class Gateway {
 
   private async initialize(deps: GatewayDeps) {
     this.siteAnalytics = deps.siteAnalytics ?? new SiteAnalytics(deps.store);
+    // The API reads other tasks' files through the same reader as Files (wiki features/task-files).
+    deps.api.setProjectFiles?.(this.projectFiles());
 
     // A phone app's grant is a handle on its console session (wiki features/phone-apps).
     const identity = deps.identity;
@@ -7474,8 +7478,29 @@ export class Gateway {
       }
       if (p === '/api/agent/git/import' && method === 'POST') {
         const b = await this.body(req);
-        try { return this.json(res, 200, await api.importTaskBranch(token, String(b.sourceTaskId ?? ''))); }
-        catch (error) { return this.json(res, 409, { error: error instanceof Error ? error.message : String(error) }); }
+        const attempt = b.attempt === undefined || b.attempt === null ? undefined : Number(b.attempt);
+        try { return this.json(res, 200, await api.importTaskBranch(token, String(b.sourceTaskId ?? ''), Number.isInteger(attempt) ? { attempt } : {})); }
+        catch (error) { return this.json(res, errorStatus(error, 409), { error: error instanceof Error ? error.message : String(error) }); }
+      }
+      // Another task's files, read-only, from its latest state (wiki features/task-files).
+      const taskFiles = p.match(/^\/api\/tasks\/([^/]+)\/files(?:\/(read|search))?$/);
+      if (taskFiles && method === 'GET') {
+        const key = decodeURIComponent(taskFiles[1]!);
+        const attemptText = url.searchParams.get('attempt');
+        const attempt = attemptText ? Number(attemptText) : undefined;
+        if (attempt !== undefined && !(Number.isInteger(attempt) && attempt > 0)) return this.json(res, 400, { error: 'attempt must be a positive whole number' });
+        const number = (name: string) => { const value = url.searchParams.get(name); return value ? Number(value) : undefined; };
+        const common = { ...(attempt !== undefined ? { attempt } : {}), ...(url.searchParams.get('projectId') ? { projectId: url.searchParams.get('projectId')! } : {}) };
+        const path = url.searchParams.get('path') ?? '';
+        try {
+          res.setHeader('cache-control', 'private, no-store');
+          if (taskFiles[2] === 'read') return this.json(res, 200, await api.readTaskFile(token, key, { ...common, path,
+            ...(number('offset') ? { offset: number('offset') } : {}), ...(number('limit') ? { limit: number('limit') } : {}) }));
+          if (taskFiles[2] === 'search') return this.json(res, 200, await api.searchTaskFiles(token, key, { ...common, path, query: url.searchParams.get('q') ?? '' }));
+          return this.json(res, 200, await api.listTaskFiles(token, key, { ...common, path }));
+        } catch (error) {
+          return this.json(res, errorStatus(error, 502), { error: error instanceof Error ? error.message : String(error) });
+        }
       }
       if (p === '/api/agent/git/refresh-upstream' && method === 'POST') {
         const b = await this.body(req);
@@ -12204,8 +12229,8 @@ export class Gateway {
       resources: this.deps.resources, gitCredential: projectRepositoryCredential(this.deps.store, { hosted: this.deps.hosted, githubApp: this.deps.githubApp }),
       ...(this.deps.checkpoints ? { checkpoints: this.deps.checkpoints } : {}),
       openWorld: async (taskId, handle) => {
-        if (this.deps.worldAccess) { const access = await this.deps.worldAccess.open(taskId, handle); return { world: access.world, release: () => access.release(false) }; }
-        return { world: await this.deps.worlds.open(handle), release: async () => {} };
+        if (this.deps.worldAccess) { const access = await this.deps.worldAccess.open(taskId, handle, { wake: false }); return { world: access.world, release: () => access.release(false) }; }
+        return { world: await this.deps.worlds.open(handle, { wake: false }), release: async () => {} };
       } });
   }
 

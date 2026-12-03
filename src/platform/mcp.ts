@@ -16,6 +16,8 @@ import os from 'node:os';
 import { BRAND } from '../domain/brand.js';
 import { publicErrorMessage } from '../domain/public-error.js';
 import { WIKI_ATTEMPT_DESCRIPTION, WIKI_TASK_DESCRIPTION, wikiToolAnswer, wikiVersionQuery } from '../domain/wiki-versions.js';
+import { IMPORT_TASK_BRANCH, LIST_TASK_FILES, READ_TASK_FILE, SEARCH_TASK_FILES, TASK_FILES_ATTEMPT, TASK_FILES_PATH, TASK_FILES_TASK,
+  taskFileToolAnswer, taskFilesQuery, taskFilesRoute } from '../domain/task-files.js';
 
 /** Which version of a wiki a tool call reads: another task's, as `?task=` names it. */
 type WikiVersion = { task?: string; attempt?: number };
@@ -104,7 +106,10 @@ export interface PlatformOps {
   dispatchGithubActionsWorkflow(a: { repository?: string; workflow: string | number; ref: string;
     inputs?: Record<string, string | number | boolean> }): Promise<unknown>;
   publishTaskBranch(): Promise<unknown>;
-  importTaskBranch(sourceTaskId: string): Promise<unknown>;
+  importTaskBranch(sourceTaskId: string, attempt?: number): Promise<unknown>;
+  listTaskFiles(task: string, a: { path?: string; attempt?: number }): Promise<unknown>;
+  readTaskFile(task: string, a: { path: string; attempt?: number; offset?: number; limit?: number }): Promise<unknown>;
+  searchTaskFiles(task: string, a: { query: string; path?: string; attempt?: number }): Promise<unknown>;
   refreshUpstream(branch?: string): Promise<unknown>;
   proposeProjectResource(a: { source: { kind: 'path'; path: string } | { kind: 'vault-item'; itemId: string; field?: string };
     name: string; driver?: 'volume@1' | 'object-tree@1' | 'secret@1' | 'service@1' | 'database@1';
@@ -197,7 +202,10 @@ export function apiOps(api: KarmaxApi, getToken: () => string): PlatformOps {
     manageGithubActionsRun: (a) => api.manageGithubActionsRun(getToken(), a),
     dispatchGithubActionsWorkflow: (a) => api.dispatchGithubActionsWorkflow(getToken(), a),
     publishTaskBranch: () => api.publishTaskBranch(getToken()),
-    importTaskBranch: (sourceTaskId) => api.importTaskBranch(getToken(), sourceTaskId),
+    importTaskBranch: (sourceTaskId, attempt) => api.importTaskBranch(getToken(), sourceTaskId, attempt !== undefined ? { attempt } : {}),
+    listTaskFiles: (task, a) => api.listTaskFiles(getToken(), task, a),
+    readTaskFile: (task, a) => api.readTaskFile(getToken(), task, a),
+    searchTaskFiles: (task, a) => api.searchTaskFiles(getToken(), task, a),
     refreshUpstream: (branch) => api.refreshUpstream(getToken(), branch),
     proposeProjectResource: (a) => api.proposeProjectResource(getToken(), a),
     listWorldProviders: async (organizationId) => Promise.resolve((await api.listWorldProviderConnections(getToken(), organizationId))),
@@ -333,7 +341,10 @@ export function httpOps(baseUrl: string, token: string | (() => Promise<string |
       method: 'POST', body: JSON.stringify(a),
     }),
     publishTaskBranch: () => req('/api/agent/git/publish', { method: 'POST', body: '{}' }),
-    importTaskBranch: (sourceTaskId) => req('/api/agent/git/import', { method: 'POST', body: JSON.stringify({ sourceTaskId }) }),
+    importTaskBranch: (sourceTaskId, attempt) => req('/api/agent/git/import', { method: 'POST', body: JSON.stringify({ sourceTaskId, attempt }) }),
+    listTaskFiles: (task, a) => req(taskFilesRoute(task, taskFilesQuery(a, ['path', 'attempt']))),
+    readTaskFile: (task, a) => req(taskFilesRoute(task, `/read${taskFilesQuery(a, ['path', 'attempt', 'offset', 'limit'])}`)),
+    searchTaskFiles: (task, a) => req(taskFilesRoute(task, `/search${taskFilesQuery({ q: a.query, path: a.path, attempt: a.attempt }, ['q', 'path', 'attempt'])}`)),
     refreshUpstream: (branch) => req('/api/agent/git/refresh-upstream', { method: 'POST', body: JSON.stringify({ branch }) }),
     proposeProjectResource: (a) => req('/api/agent/resource-candidates', { method: 'POST', body: JSON.stringify(a) }),
     listWorldProviders: (organizationId) => req(`/api/organizations/${organizationId}/world-providers`),
@@ -786,9 +797,27 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     description: `Publish this task’s clean, committed branch through ${BRAND}’s trusted Git broker so another agent can import it.`, inputSchema: {},
   }, async () => wrap(async () => (await ops.publishTaskBranch())));
   server.registerTool('import_task_branch', {
-    description: 'Fetch another task’s published branch into namespaced refs in this world. Inspect/test/cherry-pick or merge it locally afterward. A sub-task\'s project data comes into your world before you confirm it with platform_request POST /api/tasks/<its id>/deliver-data.',
-    inputSchema: { sourceTaskId: z.string() },
-  }, async (a) => wrap(async () => (await ops.importTaskBranch(a.sourceTaskId))));
+    description: IMPORT_TASK_BRANCH,
+    inputSchema: { sourceTaskId: z.string().describe(TASK_FILES_TASK), attempt: z.number().int().positive().optional().describe(TASK_FILES_ATTEMPT) },
+  }, async (a) => wrap(async () => (await ops.importTaskBranch(a.sourceTaskId, a.attempt))));
+  server.registerTool('read_task_file', {
+    description: READ_TASK_FILE,
+    inputSchema: { task: z.string().describe(TASK_FILES_TASK), path: z.string().describe(TASK_FILES_PATH),
+      attempt: z.number().int().positive().optional().describe(TASK_FILES_ATTEMPT),
+      offset: z.number().int().positive().optional().describe('First line to read (1-based); for files over 256 KB.'),
+      limit: z.number().int().positive().optional().describe('How many lines.') },
+  }, async (a) => wrap(async () => taskFileToolAnswer('read', await ops.readTaskFile(a.task, a))));
+  server.registerTool('list_task_files', {
+    description: LIST_TASK_FILES,
+    inputSchema: { task: z.string().describe(TASK_FILES_TASK), path: z.string().optional().describe('The folder; omit for the world root.'),
+      attempt: z.number().int().positive().optional().describe(TASK_FILES_ATTEMPT) },
+  }, async (a) => wrap(async () => taskFileToolAnswer('list', await ops.listTaskFiles(a.task, a))));
+  server.registerTool('search_task_files', {
+    description: SEARCH_TASK_FILES,
+    inputSchema: { task: z.string().describe(TASK_FILES_TASK), query: z.string().describe('A regular expression (case-insensitive); invalid ones are searched as plain text.'),
+      path: z.string().optional().describe('Only under this folder (or this one file); omit for everything.'),
+      attempt: z.number().int().positive().optional().describe(TASK_FILES_ATTEMPT) },
+  }, async (a) => wrap(async () => taskFileToolAnswer('search', await ops.searchTaskFiles(a.task, a))));
   server.registerTool('refresh_upstream', {
     description: 'Fetch the latest upstream base/target branch into refs/remotes/origin without placing Git credentials in this world. Returns refreshed refs plus per-repository skipped/errors diagnostics for any partial failure.',
     inputSchema: { branch: z.string().optional() },

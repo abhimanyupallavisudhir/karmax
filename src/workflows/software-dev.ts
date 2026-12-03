@@ -3801,6 +3801,8 @@ async function softwareDevImpl(
         + `Review its work (get_task "${taskId}" shows its branch and changed files`
         // Its wiki edits are read as it has them, not as the reviewer's own task does.
         + `${patched('software-dev-review-ask-wiki-v1') ? `; read_wiki and search_wiki with task: "${taskId}" read its version of the project wiki` : ''}`
+        // Its files, as it has them, without waking it; its branch, to build and test (wiki features/task-files).
+        + `${patched('software-dev-review-ask-files-v1') ? `; read_task_file, list_task_files and search_task_files with task: "${taskId}" read its files, and import_task_branch("${taskId}") copies its branch into your world to build and test it` : ''}`
         + `), then answer with respond_to_sub_task `
         + `(child_task_id: "${taskId}"): "confirm" to approve it, "comment" with what to change, or "cancel" to abandon it.`,
     };

@@ -711,6 +711,48 @@ export async function brokerImportTaskBranch(destination: World, source: import(
   return imported;
 }
 
+/** Import another task's branch straight from its running world, through the
+ * host: no push, no remote, and nothing asked of its agent (wiki
+ * features/task-files). Each checkout the two worlds share: a bundle of what
+ * the destination lacks, made in the source world, carried over in bounded
+ * pieces, fetched into `refs/tavya/tasks/<source>/<repo>` (where
+ * brokerImportTaskBranch puts a published branch). */
+export async function brokerImportLiveTaskBranch(destination: World, source: World, sourceTaskId: string): Promise<ImportedGitRef[]> {
+  const sourceByRemote = new Map(worldRepos(source.handle).map((repo) => [canonicalRepositoryIdentity(worldRepoSource(repo)), repo]));
+  const imported: ImportedGitRef[] = [];
+  const suffix = sourceTaskId.replace(/[^A-Za-z0-9._-]/g, '-');
+  for (const repo of worldRepos(destination.handle)) {
+    const sourceRepo = sourceByRemote.get(canonicalRepositoryIdentity(worldRepoSource(repo)));
+    if (!sourceRepo) continue;
+    if (!validGitBranch(sourceRepo.branch)) throw new Error('Git broker rejected an invalid task branch');
+    const ref = `refs/tavya/tasks/${suffix}/${repo.name.replace(/[^A-Za-z0-9._-]/g, '-')}`;
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-git-live-import-'));
+    const outgoing = `.karmax-transfer-${crypto.randomUUID()}.bundle`;
+    const incoming = `.karmax-import-${crypto.randomUUID()}.bundle`;
+    try {
+      const known = await knownGitCommits(args => destination.exec('git', args, { cwd: repo.root }),
+        [recordedBase(repo)].filter((sha): sha is string => !!sha), [ref]);
+      const bundle = await createGitBundle(args => source.exec('git', args, { cwd: sourceRepo.root, timeoutMs: 10 * 60_000 }),
+        `refs/heads/${sourceRepo.branch}`, outgoing, known);
+      if (bundle.path) {
+        const local = path.join(temp, 'live.bundle');
+        await downloadGitBundle(source, inCheckout(source, sourceRepo, outgoing), local);
+        await uploadGitBundle(destination, local, inCheckout(destination, repo, incoming));
+      }
+      const fetched = await destination.exec('git', ['fetch', bundle.path ? incoming : '.', `+${bundle.ref}:${ref}`],
+        { cwd: repo.root, timeoutMs: 10 * 60_000 });
+      if (fetched.code !== 0) throw new Error(`world could not import branch "${sourceRepo.branch}": ${fetched.stderr || fetched.stdout}`);
+      imported.push({ repo: repo.name, branch: sourceRepo.branch, ref, sha: bundle.sha });
+    } finally {
+      await source.exec('rm', ['-f', outgoing], { cwd: sourceRepo.root }).catch(() => undefined);
+      await destination.exec('rm', ['-f', incoming], { cwd: repo.root }).catch(() => undefined);
+      fs.rmSync(temp, { recursive: true, force: true });
+    }
+  }
+  if (!imported.length) throw new Error('source and destination tasks do not share an enrolled repository');
+  return imported;
+}
+
 /** Refresh an upstream branch without putting a clone key in the sandbox. The
  * resulting origin/* ref behaves exactly like a normal git fetch to the agent. */
 export async function brokerRefreshUpstream(world: World, auth: GitBrokerAuth,

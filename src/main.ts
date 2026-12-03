@@ -333,7 +333,7 @@ async function main() {
   const { WorkspaceService } = await import('./world/workspace.js');
   const projectFiles = new ProjectFiles({ store, workspaces: new WorkspaceService(store, resources, handoffs), resources, checkpoints,
     gitCredential: projectRepositoryCredential(store, { hosted: deployment.hosted, githubApp }),
-    openWorld: async (taskId, handle) => { const access = await worldAccess.open(taskId, handle); return { world: access.world, release: () => access.release(false) }; } });
+    openWorld: async (taskId, handle) => { const access = await worldAccess.open(taskId, handle, { wake: false }); return { world: access.world, release: () => access.release(false) }; } });
   // Web Push needs nothing configured: the VAPID key is made on first use and kept in the vault.
   const pushKeys = vaultVapidKeys(broker);
   // The phone apps' native push needs the installation's Firebase key (Installation → Phone apps; wiki features/phone-apps).

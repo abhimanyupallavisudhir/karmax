@@ -18,6 +18,7 @@ import { catBlob, git, gitWithInput } from './git.js';
 import { materializeGitCredential } from './git-credential.js';
 import { sameRepository } from './repository-identity.js';
 import { RESTIC_ENGINE, ROOT_PART, storedRef, type Repository as ResticRepository, type SnapshotEntry } from './restic-engine.js';
+import { HIDDEN_TASK_FILE_RULES, hiddenTaskFile } from '../domain/task-files.js';
 
 /**
  * The project as a file tree (wiki features/project-files): the layout a
@@ -69,6 +70,8 @@ export interface FileNode {
   /** Changes whenever the content does (an ETag). */
   version?: string;
   view?: FileViewInfo;
+  /** Entries a live directory leaves out: tavya's and Git's folders, secrets, and (`hideIgnored`) what Git ignores. */
+  hidden?: number;
 }
 
 /** A snapshot of the tree (a public link): the commit of each repository it
@@ -78,7 +81,13 @@ export interface FilePins { repositories: Record<string, string>; data: Record<s
 
 export type FileView = { kind: 'default' } | { kind: 'branch'; name: string } | { kind: 'task'; taskId: string };
 
-export interface FileReadOptions { data: boolean; pins?: FilePins; view?: FileView }
+export interface FileReadOptions {
+  data: boolean; pins?: FilePins; view?: FileView;
+  /** A task's live world: leave out what its repositories' Git ignores (saved states never hold it). */
+  hideIgnored?: boolean;
+  /** A task's world: its last save even while it runs (a live read failed: it parked meanwhile). */
+  saved?: boolean;
+}
 
 /** Where a view's changes go: a task's world, or each repository's branch
  * (data mounted there is read-only). */
@@ -89,6 +98,24 @@ export type WritePlaces =
 
 /** A data resource where it is mounted: a folder of files, or one file. */
 export interface DataPlace { segments: string[]; id: string; name: string; shape: 'directory' | 'file' }
+
+/** What a search looks for, and its bounds (TASK_FILE_LIMITS). */
+export interface FileSearchOptions extends FileReadOptions {
+  pattern: { source: string; flags: string };
+  limits: { matches: number; files: number; fileBytes: number; bytes: number; lineChars: number };
+}
+
+export interface FileSearchResult {
+  path: string;
+  matches: Array<{ path: string; line: number; text: string }>;
+  /** Files searched. */
+  files: number;
+  /** Files left out as secrets. */
+  hidden: number;
+  skipped: { large?: number; binary?: number; data?: string[] };
+  truncated?: true;
+  view?: FileViewInfo;
+}
 
 export interface OpenedFile { node: FileNode; size: number; stream: Readable; done: Promise<void>; stop: () => void }
 
@@ -190,7 +217,17 @@ export class ProjectFiles {
    * `data: false` (no right to read the project's data) still shows where
    * data is mounted, but refuses its contents. */
   async stat(projectId: string, relative: string, options: FileReadOptions): Promise<FileNode> {
-    return (await this.locate(projectId, relative, options)).stat();
+    return this.orSaved(options, (current) => this.locate(projectId, relative, current).then((located) => located.stat()));
+  }
+
+  /** A read of a task's live world that could not open it (it parked or
+   * stopped since: opening never wakes it) reads its last save instead. */
+  private async orSaved<T>(options: FileReadOptions, read: (options: FileReadOptions) => Promise<T>): Promise<T> {
+    try { return await read(options); }
+    catch (error) {
+      if (!(error instanceof WorldAsleepError) || options.view?.kind !== 'task' || options.saved) throw error;
+      return read({ ...options, saved: true });
+    }
   }
 
   /** Where a path a task's agent cited sits in the task's view of Files: the
@@ -211,7 +248,7 @@ export class ProjectFiles {
   /** A file's bytes. `consume` runs while the source is held open (a Git
    * mirror stays borrowed, a live world open, until it settles). */
   async open<T>(projectId: string, relative: string, options: FileReadOptions, consume: (file: OpenedFile) => Promise<T>): Promise<T> {
-    return (await this.locate(projectId, relative, options)).open(consume);
+    return this.orSaved(options, (current) => this.locate(projectId, relative, current).then((located) => located.open(consume)));
   }
 
   /** Pin what `relative` spans now (each repository's commit, each data
@@ -559,10 +596,148 @@ export class ProjectFiles {
   }
 
   /** What a live world never shows (and Files never writes): `.env` files and the project's secret files. */
-  private async hiddenInWorld(projectId: string): Promise<(rel: string) => boolean> {
-    const project = await this.deps.workspaces.project(projectId);
-    const secrets = new Set(project.secrets.flatMap((secret) => [secret.file, secret.dotenv].filter((place): place is string => Boolean(place))));
+  async hiddenInWorld(projectId: string): Promise<(rel: string) => boolean> {
+    const secrets = await this.secretPlaces(projectId);
     return (rel: string) => secrets.has(rel) || path.posix.basename(rel) === '.env' || rel.split('/').some((segment) => HIDDEN_NAMES.has(segment));
+  }
+
+  // ── search ────────────────────────────────────────────────────────────────
+
+  /** Lines matching `pattern` in the text files under `relative`: a task's
+   * world live (one script in it), else as last saved (each checkout's commit
+   * read from the host mirror, the saved changes on top), or a branch. Never
+   * searched: data (listed in `skipped.data`), binary files, files over
+   * `limits.fileBytes`, secrets (`hiddenTaskFile`, the project's secret files:
+   * counted in `hidden`) and, live, what Git ignores. Stops at
+   * `limits.matches` matches, `limits.files` files or `limits.bytes` read
+   * (`truncated`). Files are searched in path order. */
+  async search(projectId: string, relative: string, options: FileSearchOptions): Promise<FileSearchResult> {
+    return this.orSaved(options, async (current) => {
+      const segments = splitPath(relative);
+      let layout: Layout | LiveWorld | undefined;
+      if (current.view?.kind === 'task') {
+        layout = await this.taskLayout(projectId, current.view.taskId, { live: !current.saved });
+        if (!layout) throw new FileNotFoundError('This task has no files yet.');
+      } else layout = await this.projectLayout(projectId, current);
+      const secrets = await this.secretPlaces(projectId);
+      const result: FileSearchResult = { path: segments.join('/'), matches: [], files: 0, hidden: 0, skipped: {},
+        ...(layout.view ? { view: layout.view } : {}) };
+      if ('live' in layout) await this.searchLive(projectId, layout, segments, options, secrets, result);
+      else await this.searchIn(projectId, layout, segments, options, secrets, result);
+      return result;
+    });
+  }
+
+  private async searchIn(projectId: string, layout: Layout, segments: string[], options: FileSearchOptions,
+    secrets: Set<string>, result: FileSearchResult): Promise<void> {
+    const { limits } = options;
+    const pattern = new RegExp(options.pattern.source, options.pattern.flags);
+    const overlaps = (other: string[]) => startsWith(segments, other) || startsWith(other, segments);
+    const dataAt = (full: string[]) => layout.mounts.some((mount) => startsWith(full, mount.segments));
+    for (const mount of layout.mounts) if (overlaps(mount.segments)) (result.skipped.data ??= []).push(mount.segments.join('/'));
+    if (dataAt(segments)) return;
+    const owner = (full: string[]) => layout.checkouts.filter((checkout) => startsWith(full, checkout.segments))
+      .sort((a, b) => b.segments.length - a.segments.length)[0];
+    let bytes = 0;
+    /** Whether a file is searched: counts what is left out; false once a limit stops the search. */
+    const admit = (rel: string, size: number): boolean | undefined => {
+      if (result.truncated) return false;
+      if (hiddenTaskFile(rel) || secrets.has(rel)) { result.hidden++; return undefined; }
+      if (size > limits.fileBytes) { result.skipped.large = (result.skipped.large ?? 0) + 1; return undefined; }
+      if (result.files >= limits.files || bytes + size > limits.bytes) { result.truncated = true; return false; }
+      result.files++;
+      bytes += size;
+      return true;
+    };
+    const scan = (rel: string, data: Buffer) => {
+      if (data.subarray(0, 8000).includes(0)) { result.skipped.binary = (result.skipped.binary ?? 0) + 1; return; }
+      matchLines(rel, data.toString('utf8'), pattern, limits, result);
+    };
+    for (const checkout of [...layout.checkouts].sort((a, b) => collator.compare(a.segments.join('/'), b.segments.join('/')))) {
+      if (result.truncated || !overlaps(checkout.segments)) continue;
+      const inside = segments.slice(checkout.segments.length).join('/');
+      const prefix = inside ? `${inside}/` : '';
+      await this.withRepository(projectId, checkout, async (mirror, commit) => {
+        const listed = await git(mirror, ['--literal-pathspecs', 'ls-tree', '-r', '-z', '-l', commit, ...(inside ? ['--', inside] : [])]);
+        if (listed.code !== 0) throw new Error(listed.stderr || listed.stdout || 'git ls-tree failed');
+        const files = new Map<string, { size: number; blob?: string; saved?: ManifestEntry }>();
+        for (const entry of parseTree(listed.stdout)) if (entry.kind === 'file') files.set(entry.name, { size: entry.size ?? 0, blob: entry.object });
+        for (const [file, entry] of checkout.overlay?.files ?? []) {
+          if (file !== inside && !file.startsWith(prefix)) continue;
+          if ('deleted' in entry || 'link' in entry) files.delete(file);
+          else files.set(file, { size: entry.bytes, saved: entry });
+        }
+        // In path order: committed files a batch at a time through one `cat-file`, saved ones between.
+        let blobs: Array<{ rel: string; blob: string }> = [];
+        const flush = async () => {
+          const batch = blobs;
+          blobs = [];
+          await catBlobs(mirror, batch.map((entry) => entry.blob), (index, data) => scan(batch[index]!.rel, data));
+        };
+        for (const name of [...files.keys()].sort((a, b) => collator.compare(a, b))) {
+          const full = [...checkout.segments, ...name.split('/')];
+          if (dataAt(full) || owner(full) !== checkout) continue;
+          const file = files.get(name)!;
+          const admitted = admit(full.join('/'), file.size);
+          if (admitted === false) break;
+          if (!admitted) continue;
+          if (!file.saved) { blobs.push({ rel: full.join('/'), blob: file.blob! }); continue; }
+          await flush();
+          scan(full.join('/'), await readChunks(checkout.overlay!.read(file.saved)));
+        }
+        await flush();
+      });
+    }
+    // The world's own files outside its checkouts (a task's last save).
+    if (layout.rootOverlay && !result.truncated) {
+      const display = segments.join('/');
+      for (const [file, entry] of [...layout.rootOverlay.files].sort(([a], [b]) => collator.compare(a, b))) {
+        if ('deleted' in entry || 'link' in entry || (display && file !== display && !file.startsWith(`${display}/`))) continue;
+        const full = file.split('/');
+        if (owner(full) || dataAt(full)) continue;
+        const admitted = admit(file, entry.bytes);
+        if (admitted === false) break;
+        if (admitted) scan(file, await readChunks(layout.rootOverlay.read(entry)));
+      }
+    }
+  }
+
+  /** A running world searched in place: one script, which lists each
+   * checkout with Git (what it ignores left out) and walks the rest. */
+  private async searchLive(projectId: string, live: LiveWorld, segments: string[], options: FileSearchOptions,
+    secrets: Set<string>, result: FileSearchResult): Promise<void> {
+    const project = await this.deps.workspaces.project(projectId);
+    const mounts = project.resources.flatMap((resource) => rootedPlaces(project, resource.path)).map((place) => splitPath(place))
+      .filter((mount) => mount.length > 0);
+    const overlaps = (other: string[]) => startsWith(segments, other) || startsWith(other, segments);
+    for (const mount of mounts) if (overlaps(mount)) (result.skipped.data ??= []).push(mount.join('/'));
+    if (mounts.some((mount) => startsWith(segments, mount))) return;
+    let access: Awaited<ReturnType<NonNullable<ProjectFilesDeps['openWorld']>>>;
+    try { access = await this.deps.openWorld!(live.taskId, live.handle); }
+    catch (error) { throw new WorldAsleepError(firstLine(error)); }
+    try {
+      const args = [live.handle.root, segments.join('/'), options.pattern, options.limits, HIDDEN_TASK_FILE_RULES, [...secrets],
+        mounts.map((mount) => mount.join('/'))];
+      const ran = await access.world.exec('node', ['-e', LIVE_SEARCH, JSON.stringify(args)], { cwd: live.handle.root, timeoutMs: 120_000 });
+      if (ran.code !== 0) throw new Error(`Couldn’t search the task’s world: ${firstLine(ran.stderr || ran.stdout)}`);
+      const found = JSON.parse(ran.stdout) as { missing?: true; matches: FileSearchResult['matches']; files: number; hidden: number;
+        large: number; binary: number; truncated: boolean };
+      if (found.missing) throw new FileNotFoundError(`Nothing at ${segments.join('/')}`);
+      result.matches = found.matches.slice(0, options.limits.matches);
+      result.files = found.files;
+      result.hidden = found.hidden;
+      if (found.large) result.skipped.large = found.large;
+      if (found.binary) result.skipped.binary = found.binary;
+      if (found.truncated) result.truncated = true;
+    } finally { await access.release(); }
+  }
+
+  /** The project's secret files and `.env` lines' files, by their place in a
+   * world (each also as it is in a world whose root is its one checkout). */
+  private async secretPlaces(projectId: string): Promise<Set<string>> {
+    const project = await this.deps.workspaces.project(projectId);
+    return new Set(project.secrets.flatMap((secret) => [secret.file, secret.dotenv].filter((place): place is string => Boolean(place))
+      .flatMap((place) => rootedPlaces(project, place))));
   }
 
   // ── layouts ─────────────────────────────────────────────────────────────────
@@ -570,7 +745,7 @@ export class ProjectFiles {
   private async locate(projectId: string, relative: string, options: FileReadOptions): Promise<Located> {
     const segments = splitPath(relative);
     if (options.view?.kind === 'task') {
-      const layout = await this.taskLayout(projectId, options.view.taskId, { live: true });
+      const layout = await this.taskLayout(projectId, options.view.taskId, { live: !options.saved });
       if (!layout) throw new FileNotFoundError('This task has no files yet.');
       if ('live' in layout) return this.locateLive(projectId, layout, segments, options);
       return this.locateIn(projectId, layout, segments, options);
@@ -603,10 +778,7 @@ export class ProjectFiles {
     const handle = ((await this.deps.store.currentWorld(taskId)) ?? task.lastView?.world) as WorldHandle | undefined;
     if (!handle) return undefined;
     const info = { kind: 'task' as const, id: task.id, ...(task.num != null ? { num: task.num } : {}), title: task.title };
-    const state = await this.deps.store.worldState(handle.id);
-    // A world on this host (a worktree) is read in place; a remote one only while it runs.
-    const local = !isRemoteWorldKind(handle.kind) && Boolean(handle.root && fs.existsSync(handle.root));
-    if (options.live && this.deps.openWorld && (state === 'ready' || (local && state !== 'released')))
+    if (options.live && this.deps.openWorld && await worldRunning(this.deps.store, handle))
       return { live: true, handle, taskId, view: { ...info, mode: 'live' } };
     const project = await this.deps.workspaces.project(projectId);
     const checkpoint = await this.deps.store.latestWorldCheckpoint(handle.id);
@@ -806,23 +978,31 @@ export class ProjectFiles {
     const project = await this.deps.workspaces.project(projectId);
     const hidden = await this.hiddenInWorld(projectId);
     if (hidden(display)) throw new FileNotFoundError(`Nothing at ${display}`);
-    const mounts = project.resources.map((resource) => ({ ...resource, segments: splitPath(resource.path) })).filter((mount) => mount.segments.length > 0);
+    // A world whose root is the project's one checkout has its data there too.
+    const mounts = project.resources.flatMap((resource) => rootedPlaces(project, resource.path).map((place) => ({ ...resource, segments: splitPath(place) })))
+      .filter((mount) => mount.segments.length > 0);
     const dataMount = mounts.find((mount) => startsWith(segments, mount.segments));
     if (dataMount && !options.data) throw new FileAccessError('Viewing data needs access to project settings (project:settings:read).');
     const repos = worldRepos(live.handle);
     const withView = (node: FileNode): FileNode => ({ ...node, view: live.view });
     const inspect = async (world: World): Promise<LiveStat> => {
-      const result = await world.exec('node', ['-e', LIVE_STAT, JSON.stringify([live.handle.root, display])], { cwd: live.handle.root });
+      const result = await world.exec('node', ['-e', LIVE_STAT, JSON.stringify([live.handle.root, display, Boolean(options.hideIgnored), project.resources.flatMap((resource) => rootedPlaces(project, resource.path))])], { cwd: live.handle.root });
       if (result.code !== 0) throw new Error(`Couldn’t read the task’s world: ${firstLine(result.stderr || result.stdout)}`);
       return JSON.parse(result.stdout) as LiveStat;
     };
+    // Opening never wakes it: a world that parked since is read as saved (orSaved).
+    const borrow = async () => {
+      try { return await this.deps.openWorld!(live.taskId, live.handle); }
+      catch (error) { throw new WorldAsleepError(firstLine(error)); }
+    };
     const withWorld = async <T>(read: (world: World) => Promise<T>): Promise<T> => {
-      const access = await this.deps.openWorld!(live.taskId, live.handle);
+      const access = await borrow();
       try { return await read(access.world); }
       finally { await access.release(); }
     };
     const nodeOf = (stat: LiveStat): FileNode => {
       if (stat.missing || stat.outside) throw new FileNotFoundError(`Nothing at ${display}`);
+      if (stat.ignored) throw new FileAccessError(`Git ignores ${display}, so it is not shown.`);
       if (stat.kind === 'symlink') return withView({ path: display, kind: 'symlink', source: { kind: 'world' }, target: stat.target ?? '' });
       if (stat.kind === 'file') return withView({ path: display, kind: 'file', source: { kind: 'world' }, size: stat.size ?? 0,
         ...(stat.version ? { version: stat.version } : {}) });
@@ -835,12 +1015,13 @@ export class ProjectFiles {
       };
       const entries = (stat.entries ?? []).filter((entry) => !HIDDEN_NAMES.has(entry.name) && !hidden([...segments, entry.name].join('/')))
         .map((entry): FileEntry => { const mount = marks(entry.name); return { name: entry.name, kind: entry.kind, ...(entry.size !== undefined ? { size: entry.size } : {}), ...(mount ? { mount } : {}) }; });
-      return withView({ path: display, kind: 'directory', source: { kind: 'world' }, entries: sortEntries(entries) });
+      const left = (stat.entries?.length ?? 0) - entries.length + (stat.ignoredEntries ?? 0);
+      return withView({ path: display, kind: 'directory', source: { kind: 'world' }, entries: sortEntries(entries), ...(left ? { hidden: left } : {}) });
     };
     return {
       stat: () => withWorld(async (world) => nodeOf(await inspect(world))),
       open: async (consume) => {
-        const access = await this.deps.openWorld!(live.taskId, live.handle);
+        const access = await borrow();
         let released = false;
         const release = async () => { if (!released) { released = true; await access.release(); } };
         try {
@@ -943,15 +1124,44 @@ export class ProjectFiles {
 
 interface LiveWorld { live: true; handle: WorldHandle; taskId: string; view: FileViewInfo }
 
+/** A place of the project layout (`<repository>/<path>` in a one-repository
+ * project), and the same place in a world whose root is that checkout. */
+function rootedPlaces(project: Pick<WorkspaceManifest, 'workdir'>, place: string): string[] {
+  const prefix = project.workdir && project.workdir !== '.' ? `${project.workdir}/` : '';
+  return prefix && place.startsWith(prefix) ? [place, place.slice(prefix.length)] : [place];
+}
+
+/** Whether a task's world can be read in place without waking it: a world
+ * on this host (a worktree) until it is released, a remote one while it runs. */
+export async function worldRunning(store: Pick<Store, 'worldState'>, handle: WorldHandle): Promise<boolean> {
+  const state = await store.worldState(handle.id);
+  const local = !isRemoteWorldKind(handle.kind) && Boolean(handle.root && fs.existsSync(handle.root));
+  return state === 'ready' || (local && state !== 'released');
+}
+
+/** A task's running world could not be opened without waking it. */
+export class WorldAsleepError extends Error {}
+
 interface LiveStat {
-  missing?: true; outside?: true; kind?: FileKind | 'other'; size?: number; target?: string; real?: string; version?: string;
+  missing?: true; outside?: true; ignored?: true; ignoredEntries?: number;
+  kind?: FileKind | 'other'; size?: number; target?: string; real?: string; version?: string;
   entries?: Array<{ name: string; kind: FileKind; size?: number }>;
 }
 
 /** Runs in the world: what one path is, never following a link out of the
- * world root, and a folder's entries (sizes of files; links as links). */
-const LIVE_STAT = `const fs = require('node:fs'), path = require('node:path');
-const [root, rel] = JSON.parse(process.argv[1]);
+ * world root, and a folder's entries (sizes of files; links as links).
+ * \`hideIgnored\`: what Git ignores there is left out (\`git check-ignore\`
+ * in its folder; outside a repository nothing is). */
+const LIVE_STAT = `const fs = require('node:fs'), path = require('node:path'), { spawnSync } = require('node:child_process');
+const [root, rel, hideIgnored, mounts] = JSON.parse(process.argv[1]);
+// Data mounted in a checkout is usually ignored by it, and is never hidden for that.
+const mounted = (p) => (mounts || []).some((m) => m === p || m.startsWith(p + '/') || p.startsWith(m + '/'));
+const ignoredIn = (dir, names) => {
+  names = names.filter((name) => !mounted(path.relative(realRoot, path.join(dir, name)).split(path.sep).join('/')));
+  if (!hideIgnored || !names.length) return new Set();
+  const r = spawnSync('git', ['-C', dir, 'check-ignore', '-z', '--stdin'], { input: names.join('\\0'), encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  return new Set(r.status === 0 ? r.stdout.split('\\0').filter(Boolean) : []);
+};
 const out = (value) => { process.stdout.write(JSON.stringify(value)); process.exit(0); };
 const realRoot = fs.realpathSync(root);
 const target = path.join(root, rel);
@@ -963,6 +1173,7 @@ const inside = (p) => p === realRoot || p.startsWith(realRoot + path.sep);
 if (s.isSymbolicLink()) out({ kind: 'symlink', target: fs.readlinkSync(target) });
 if (!real || !inside(real)) out({ outside: true });
 const relReal = path.relative(realRoot, real).split(path.sep).join('/');
+if (rel && ignoredIn(path.dirname(real), [path.basename(real)]).size) out({ ignored: true });
 if (s.isFile()) out({ kind: 'file', size: s.size, real: relReal, version: Math.floor(s.mtimeMs) + '-' + s.size });
 if (!s.isDirectory()) out({ kind: 'other' });
 const entries = [];
@@ -973,7 +1184,9 @@ for (const entry of fs.readdirSync(real, { withFileTypes: true }).slice(0, 10000
   if (kind === 'file') { try { size = fs.lstatSync(path.join(real, entry.name)).size; } catch {} }
   entries.push(size === undefined ? { name: entry.name, kind } : { name: entry.name, kind, size });
 }
-out({ kind: 'directory', real: relReal, entries });`;
+const ignored = ignoredIn(real, entries.map((entry) => entry.name));
+const shown = entries.filter((entry) => !ignored.has(entry.name));
+out({ kind: 'directory', real: relReal, entries: shown, ...(ignored.size ? { ignoredEntries: entries.length - shown.length } : {}) });`;
 
 /** `git rev-parse` of one object name. */
 async function revParse(mirror: string, name: string): Promise<string> {
@@ -1199,3 +1412,129 @@ async function treeEntry(mirror: string, commit: string, file: string): Promise<
   const entry = parseTree(listed.stdout)[0];
   return entry && entry.name === file ? { ...entry, name: path.posix.basename(file) } : undefined;
 }
+
+/** Each line of `text` that `pattern` matches, cut to `lineChars`, into `result` until it holds `matches`. */
+function matchLines(rel: string, text: string, pattern: RegExp, limits: FileSearchOptions['limits'], result: FileSearchResult): void {
+  const lines = text.split('\n');
+  for (let at = 0; at < lines.length; at++) {
+    pattern.lastIndex = 0;
+    if (!pattern.test(lines[at]!)) continue;
+    if (result.matches.length >= limits.matches) { result.truncated = true; return; }
+    result.matches.push({ path: rel, line: at + 1, text: lines[at]!.replace(/\r$/, '').slice(0, limits.lineChars) });
+  }
+}
+
+async function readChunks(chunks: AsyncIterable<Buffer>): Promise<Buffer> {
+  const parts: Buffer[] = [];
+  for await (const chunk of chunks) parts.push(Buffer.from(chunk));
+  return Buffer.concat(parts);
+}
+
+/** Many blobs of a mirror through one `git cat-file --batch`, each handed to
+ * `visit` by its index as it arrives (one blob held at a time). */
+async function catBlobs(mirror: string, ids: string[], visit: (index: number, data: Buffer) => void): Promise<void> {
+  if (!ids.length) return;
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn('git', ['-c', 'core.hooksPath=/dev/null', 'cat-file', '--batch'], { cwd: mirror, stdio: ['pipe', 'pipe', 'pipe'] });
+    let pending: Buffer = Buffer.alloc(0), index = 0, size: number | undefined, stderr = '', failed = false;
+    const fail = (error: Error) => { if (!failed) { failed = true; child.kill(); reject(error); } };
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.stdout.on('data', (chunk: Buffer) => {
+      pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+      for (;;) {
+        if (size === undefined) {
+          const end = pending.indexOf(10);
+          if (end < 0) return;
+          const header = pending.subarray(0, end).toString('utf8');
+          pending = pending.subarray(end + 1);
+          const match = /^\S+ blob (\d+)$/.exec(header);
+          if (!match) { index++; if (header.endsWith(' missing')) continue; return fail(new Error(`git cat-file: ${header}`)); }
+          size = Number(match[1]);
+        }
+        if (pending.length < size + 1) return;
+        try { visit(index++, pending.subarray(0, size)); } catch (error) { return fail(error as Error); }
+        pending = pending.subarray(size + 1);
+        size = undefined;
+      }
+    });
+    child.on('error', fail);
+    child.on('close', (code) => { if (failed) return; if (code === 0) resolve(); else reject(new Error(stderr.trim() || 'git cat-file failed')); });
+    child.stdin.on('error', () => {});
+    child.stdin.end(`${ids.join('\n')}\n`);
+  });
+}
+
+/** Runs in the world: the text files under one path searched line by line.
+ * A checkout (or a folder inside one) is listed with `git ls-files -co
+ * --exclude-standard`, so what Git ignores is left out; folders outside
+ * checkouts are walked. tavya's folders, secrets (the rules of
+ * hiddenTaskFile, the project's secret files) and data mounts are never read;
+ * links are not followed. Arguments: [root, rel, {source, flags}, limits,
+ * rules, secret paths, data paths]. */
+const LIVE_SEARCH = `const fs = require('node:fs'), path = require('node:path'), { spawnSync } = require('node:child_process');
+const [root, rel, pattern, L, rules, secrets, data] = JSON.parse(process.argv[1]);
+const re = new RegExp(pattern.source, pattern.flags);
+const folders = new Set(rules.folders), names = new Set(rules.names), secretSet = new Set(secrets);
+const patterns = rules.patterns.map((p) => new RegExp(p, 'i')), except = rules.except.map((p) => new RegExp(p, 'i'));
+const word = new RegExp(rules.word, 'i'), code = new RegExp(rules.code, 'i');
+const hidden = (r) => {
+  const segs = r.split('/'), n = segs[segs.length - 1];
+  if (secretSet.has(r) || names.has(n) || segs.some((s) => folders.has(s))) return true;
+  if (patterns.some((p) => p.test(n)) && !except.some((p) => p.test(n))) return true;
+  return word.test(n) && !code.test(n);
+};
+const under = (r, d) => r === d || r.startsWith(d + '/');
+const out = { matches: [], files: 0, hidden: 0, large: 0, binary: 0, truncated: false };
+const files = [];
+const cap = L.files * 4 + 1000;
+const join = (a, b) => (a ? a + '/' + b : b);
+const repoFiles = (dirRel) => {
+  const r = spawnSync('git', ['-C', path.join(root, dirRel), 'ls-files', '-z', '-co', '--exclude-standard'], { encoding: 'utf8', maxBuffer: 512 * 1024 * 1024 });
+  if (r.status !== 0) return false;
+  for (const f of r.stdout.split('\\0')) if (f && !f.endsWith('/')) files.push(join(dirRel, f));
+  return true;
+};
+const walk = (dirRel) => {
+  if (files.length > cap) return;
+  let entries;
+  try { entries = fs.readdirSync(path.join(root, dirRel), { withFileTypes: true }); } catch { return; }
+  if (entries.some((e) => e.name === '.git') && repoFiles(dirRel)) return;
+  for (const e of entries) {
+    const child = join(dirRel, e.name);
+    if (folders.has(e.name) || data.some((d) => under(child, d))) continue;
+    if (e.isDirectory()) walk(child);
+    else if (e.isFile()) files.push(child);
+  }
+};
+let start;
+try { start = fs.lstatSync(path.join(root, rel)); } catch { process.stdout.write(JSON.stringify({ missing: true })); process.exit(0); }
+if (start.isFile()) files.push(rel);
+else if (start.isDirectory()) {
+  const inside = spawnSync('git', ['-C', path.join(root, rel), 'rev-parse', '--is-inside-work-tree'], { encoding: 'utf8' });
+  if (!(inside.status === 0 && inside.stdout.trim() === 'true' && repoFiles(rel))) walk(rel);
+}
+const collator = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
+const sorted = [...new Set(files)].filter((f) => !data.some((d) => under(f, d))).sort((a, b) => collator.compare(a, b) || (a < b ? -1 : 1));
+let bytes = 0;
+for (const f of sorted) {
+  if (hidden(f)) { out.hidden++; continue; }
+  let s;
+  try { s = fs.lstatSync(path.join(root, f)); } catch { continue; }
+  if (!s.isFile()) continue;
+  if (s.size > L.fileBytes) { out.large++; continue; }
+  if (out.files >= L.files || bytes + s.size > L.bytes) { out.truncated = true; break; }
+  out.files++;
+  bytes += s.size;
+  let buf;
+  try { buf = fs.readFileSync(path.join(root, f)); } catch { continue; }
+  if (buf.subarray(0, 8000).includes(0)) { out.binary++; continue; }
+  const lines = buf.toString('utf8').split('\\n');
+  for (let i = 0; i < lines.length; i++) {
+    re.lastIndex = 0;
+    if (!re.test(lines[i])) continue;
+    if (out.matches.length >= L.matches) { out.truncated = true; break; }
+    out.matches.push({ path: f, line: i + 1, text: lines[i].replace(/\\r$/, '').slice(0, L.lineChars) });
+  }
+  if (out.truncated) break;
+}
+process.stdout.write(JSON.stringify(out));`;

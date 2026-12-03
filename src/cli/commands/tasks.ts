@@ -7,6 +7,7 @@ import type { Api } from '../api.js';
 import { projectPath, taskPath } from '../../domain/console-links.js';
 import { namesOrganization, resolveTarget, slug, type Target } from '../refs.js';
 import { CliError, EXIT, readStdin, table, type Output } from '../util.js';
+import { taskFileToolAnswer } from '../../domain/task-files.js';
 import type { Workspace } from '../workspace.js';
 
 /** A task named on the command line, or the workspace's own task. `#12` and
@@ -20,6 +21,11 @@ export async function resolveTask(api: Api, ref: string | undefined, workspace?:
   const target = await resolveTarget(api, /^#?\d+$/.test(ref) ? `#${ref.replace(/^#/, '')}` : ref, workspace?.manifest.project.id);
   if (!target.taskId) throw new CliError(`"${ref}" names a project, not a task (add #<number>)`, EXIT.usage);
   return target as Target & { taskId: string };
+}
+
+/** Whether a word names a task (`12`, `#12`, `<org>/<project>#12`, a task id) rather than a path. */
+function namesTask(word: string | undefined): boolean {
+  return Boolean(word && (/^#?\d+$/.test(word) || /#\d+$/.test(word) || /^task_[A-Za-z0-9]+$/.test(word)));
 }
 
 export async function resolveProject(api: Api, ref: string | undefined, workspace?: Workspace): Promise<Target> {
@@ -232,8 +238,39 @@ export async function task(api: Api, args: string[], out: Output, flags: Record<
       out.result({ retired: true }, 'Retired.');
       return 0;
     }
+    // Another task's files, read-only (wiki features/task-files).
+    case 'files': case 'cat': case 'grep': {
+      const [ref, ...words] = namesTask(rest[0]) ? rest : [undefined, ...rest];
+      const target = await resolveTask(api, ref, workspace);
+      const query = new URLSearchParams();
+      const set = (name: string, value: unknown) => { if (value !== undefined && value !== null && value !== '' && value !== true) query.set(name, String(value)); };
+      set('attempt', flags.attempt);
+      const route = (suffix: string) => `/api/tasks/${encodeURIComponent(target.taskId)}/files${suffix}${query.size ? `?${query}` : ''}`;
+      if (action === 'files') {
+        set('path', words[0]);
+        const listing = await api.get(route(''));
+        out.result(listing, taskFileToolAnswer('list', listing));
+      } else if (action === 'cat') {
+        if (!words[0]) throw new CliError('usage: tavya task cat [<task>] <path> [--offset <line>] [--limit <lines>] [--attempt <n>]', EXIT.usage);
+        set('path', words[0]); set('offset', flags.offset); set('limit', flags.limit);
+        const read = await api.get<{ content?: string }>(route('/read'));
+        // Plain output is the file itself; what was read goes to stderr.
+        if (out.json) out.result(read, '');
+        else {
+          const [head, ...body] = taskFileToolAnswer('read', read).split('\n');
+          out.info(head!);
+          process.stdout.write(`${read.content !== undefined ? body.join('\n') : head}\n`);
+        }
+      } else {
+        if (!words[0]) throw new CliError('usage: tavya task grep [<task>] <pattern> [path] [--attempt <n>]', EXIT.usage);
+        set('q', words[0]); set('path', words[1]);
+        const found = await api.get(route('/search'));
+        out.result(found, taskFileToolAnswer('search', found));
+      }
+      return 0;
+    }
     default:
-      throw new CliError('usage: tavya task new|list|show|open|logs|say|confirm|cancel|retry|retire', EXIT.usage);
+      throw new CliError('usage: tavya task new|list|show|open|logs|say|confirm|cancel|retry|retire|files|cat|grep', EXIT.usage);
   }
 }
 
