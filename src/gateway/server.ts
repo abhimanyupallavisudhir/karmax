@@ -1038,7 +1038,8 @@ export class Gateway {
   private async initialize(deps: GatewayDeps) {
     this.siteAnalytics = deps.siteAnalytics ?? new SiteAnalytics(deps.store);
     // The API reads other tasks' files through the same reader as Files (wiki features/task-files).
-    deps.api.setProjectFiles?.(this.projectFiles());
+    // Lazily, so a reader is built only when one is read; a partial API (tests) has no such hook.
+    if (deps.api && 'setProjectFiles' in deps.api) deps.api.setProjectFiles(() => this.projectFiles());
 
     // A phone app's grant is a handle on its console session (wiki features/phone-apps).
     const identity = deps.identity;

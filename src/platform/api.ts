@@ -1055,16 +1055,16 @@ export class KarmaxApi {
 
   // ── another task's files (wiki features/task-files) ─────────────────────────
 
-  private projectFilesReader?: import('../world/project-files.js').ProjectFiles;
+  private projectFilesReader?: () => import('../world/project-files.js').ProjectFiles;
   private taskFilesService?: TaskFiles;
 
   /** The gateway's Files reader, where none was given (one process, one reader). */
-  setProjectFiles(files: import('../world/project-files.js').ProjectFiles) {
+  setProjectFiles(files: () => import('../world/project-files.js').ProjectFiles) {
     this.projectFilesReader ??= files;
   }
 
   private taskFiles(): TaskFiles {
-    const files = this.deps.projectFiles ?? this.projectFilesReader;
+    const files = this.deps.projectFiles ?? this.projectFilesReader?.();
     if (!files) throw new Error('Reading task files is unavailable on this server.');
     return this.taskFilesService ??= new TaskFiles({ store: this.deps.store, files,
       scrub: async (taskId) => {
