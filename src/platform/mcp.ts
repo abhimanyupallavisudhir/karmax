@@ -22,7 +22,7 @@ type WikiVersion = { task?: string; attempt?: number };
 const wikiSelector = (version?: WikiVersion) => (version?.task ? { task: version.task, ...(version.attempt ? { attempt: version.attempt } : {}) } : {});
 import { paths } from '../config/paths.js';
 import { continuedReply } from '../domain/forks.js';
-import { CLOUD_WORLD_PROVIDERS, type CloudWorldProvider } from '../domain/computer.js';
+import { CLOUD_WORLD_PROVIDERS, COMPUTER_ROUTE_DESCRIPTION, computerRouteQuery, type CloudWorldProvider } from '../domain/computer.js';
 
 // Re-exported so the platform MCP module stays the one place a reader looks for
 // the agent-facing contract; `src/agent/tools.ts` imports the same definitions
@@ -111,6 +111,7 @@ export interface PlatformOps {
     target: { kind: 'path'; path: string } | { kind: 'environment' | 'service'; name: string };
     access?: 'read' | 'write'; publish?: 'discard' | 'review' }): Promise<unknown>;
   listWorldProviders(organizationId: string): Promise<unknown>;
+  computerRoute(projectId: string, computer?: Record<string, unknown>): Promise<unknown>;
   connectWorldProvider(a: { organizationId: string; provider: CloudWorldProvider; apiKey?: string;
     name?: string; template?: string; snapshot?: string; image?: string; desktopTemplate?: string;
     desktopSnapshot?: string; desktopImage?: string; apiUrl?: string; target?: string; region?: string; organization?: string }): Promise<unknown>;
@@ -200,6 +201,7 @@ export function apiOps(api: KarmaxApi, getToken: () => string): PlatformOps {
     refreshUpstream: (branch) => api.refreshUpstream(getToken(), branch),
     proposeProjectResource: (a) => api.proposeProjectResource(getToken(), a),
     listWorldProviders: async (organizationId) => Promise.resolve((await api.listWorldProviderConnections(getToken(), organizationId))),
+    computerRoute: async (projectId, computer) => api.computerRoute(getToken(), projectId, computer),
     connectWorldProvider: async (a) => Promise.resolve((await api.saveWorldProviderConnection(getToken(), {
       organizationId: a.organizationId, provider: a.provider, apiKey: a.apiKey, name: a.name,
       config: { template: a.template, snapshot: a.snapshot, image: a.image,
@@ -335,6 +337,7 @@ export function httpOps(baseUrl: string, token: string | (() => Promise<string |
     refreshUpstream: (branch) => req('/api/agent/git/refresh-upstream', { method: 'POST', body: JSON.stringify({ branch }) }),
     proposeProjectResource: (a) => req('/api/agent/resource-candidates', { method: 'POST', body: JSON.stringify(a) }),
     listWorldProviders: (organizationId) => req(`/api/organizations/${organizationId}/world-providers`),
+    computerRoute: (projectId, computer) => req(`/api/projects/${encodeURIComponent(projectId)}/computer-route${computerRouteQuery(computer)}`),
     connectWorldProvider: (a) => req(`/api/organizations/${a.organizationId}/world-providers/${a.provider}`, {
       method: 'PUT', body: JSON.stringify({ apiKey: a.apiKey, name: a.name,
         config: { template: a.template, snapshot: a.snapshot, image: a.image,
@@ -449,6 +452,16 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     'list_world_providers',
     { description: 'List the cloud sandbox providers connected to an organization. Credentials are write-only and are never returned.', inputSchema: { organizationId: z.string() } },
     async (a) => wrap(async () => (await ops.listWorldProviders(a.organizationId))),
+  );
+  server.registerTool(
+    'computer_route',
+    { description: COMPUTER_ROUTE_DESCRIPTION, inputSchema: {
+      projectId: z.string(),
+      computer: z.object({ provider: z.string().optional(), cpu: z.number().optional(), memoryMb: z.number().optional(), diskGb: z.number().optional(),
+        region: z.enum(['eu', 'us']).optional(), flavor: z.enum(['headless', 'desktop']).optional(),
+        maxPriceMicrosPerHour: z.number().optional() }).optional().describe('The task\'s own Computer, over the project\'s defaults (omit for the defaults).'),
+    } },
+    async (a) => wrap(async () => (await ops.computerRoute(a.projectId, a.computer))),
   );
   server.registerTool(
     'connect_world_provider',
@@ -1120,3 +1133,4 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
   );
   return server;
 }
+

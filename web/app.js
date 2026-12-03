@@ -1248,11 +1248,27 @@ function appRoutePath(href) {
 // a module (an inline handler cannot see `toast`).
 function installInfoDotTips() {
   document.addEventListener('click', (ev) => {
-    const dot = ev.target.closest('.info-dot, .disk-meter');
+    const dot = ev.target.closest('.info-dot, .disk-meter, .computer-quote');
     if (!dot) return;
     ev.preventDefault();
     ev.stopPropagation();
     toast(dot.getAttribute('title'));
+  });
+}
+
+// "Run on <provider> at $X/h": raise a waiting task's price ceiling to what
+// the computer with room costs, and try again now. Delegated: the wait notice re-renders.
+function installComputerPriceFix() {
+  document.addEventListener('click', async (ev) => {
+    const button = ev.target.closest('[data-computer-price]');
+    if (!button) return;
+    ev.preventDefault();
+    button.disabled = true;
+    try {
+      await api(`/api/tasks/${encodeURIComponent(button.dataset.task)}/computer-price`, { method: 'POST',
+        body: JSON.stringify({ maxPriceMicrosPerHour: Number(button.dataset.computerPrice) }) });
+      toast(`Up to ${hourlyPrice(Number(button.dataset.computerPrice))}: trying now`);
+    } catch (error) { toast(plainError(error.message), true); button.disabled = false; }
   });
 }
 
@@ -1977,6 +1993,9 @@ function computerProviderOptions(current, inFlight = false) {
   return [...new Set([...any, ...connected, ...local, ...none, ...(current ? [current] : [])])];
 }
 const gbOf = (mb) => (mb == null ? '' : String(Math.round((mb / 1024) * 100) / 100));
+// The task's price ceiling (wiki features/compute-routing § Quote), a task's own setting.
+const MAX_PRICE_TIP = 'The most an hour of its computer may take from your credits. Blank: the price shown below when you run it. It never runs on a dearer computer; it waits instead.';
+const MAX_PRICE_TIP_RUNNING = 'The most an hour of its computer may take from your credits. It never runs on a dearer computer; it waits instead. Blank: no limit.';
 function computerBlockHtml(name, value, inherited, opts = {}) {
   const inh = inherited || {};
   const v = { ...inh, ...value };
@@ -2005,6 +2024,8 @@ function computerBlockHtml(name, value, inherited, opts = {}) {
         <option value="" ${v.region ? '' : 'selected'}>Anywhere</option>${Object.entries(COMPUTER_REGION_LABELS).map(([key, label]) => `<option value="${key}" ${v.region === key ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
       <label class="form-row"><span>Hibernate after (days) ${policyTip('How long a paused task keeps its computer before packing it away. Waking it afterwards takes a little longer.')}</span>
         <input class="cf-hibernate" type="number" min="0" max="365" step="1" value="${esc(v.hibernateAfterDays ?? '')}" placeholder="7"></label>
+      <label class="form-row"${opts.price ? '' : ' hidden'}><span>Max price ($/h) ${policyTip(opts.inFlight ? MAX_PRICE_TIP_RUNNING : MAX_PRICE_TIP)}</span>
+        <input class="cf-max-price" type="number" min="0" step="0.001" inputmode="decimal" value="${esc(v.maxPriceMicrosPerHour != null ? v.maxPriceMicrosPerHour / 1e6 : '')}"${v.maxPriceMicrosPerHour != null ? ' data-had-price="1"' : ''} placeholder="${opts.inFlight ? 'None' : 'As shown'}" aria-label="Max price in dollars an hour"></label>
       <label class="form-row"${computerNetworks(features).length > 1 ? '' : ' hidden'}><span>Outbound network ${policyTip(NETWORK_TIP)}</span><select class="cf-network" ${fixed}>
         ${Object.entries(COMPUTER_NETWORKS).map(([key, label]) => `<option value="${key}" ${network === key ? 'selected' : ''}${computerNetworks(features).includes(key) ? '' : ' hidden'}>${label}</option>`).join('')}</select></label>
       <div class="cf-allowlist" ${restricted && features.allowlist ? '' : 'hidden'}>
@@ -2094,6 +2115,9 @@ function readComputerBlock(box) {
     diskGb: number('.cf-disk'),
     flavor: features.desktop ? value('.cf-flavor') || undefined : 'headless',
     hibernateAfterDays: number('.cf-hibernate'),
+    // Cleared: null, so an edit drops the ceiling rather than keeping the one it had.
+    maxPriceMicrosPerHour: number('.cf-max-price') !== undefined ? Math.round(number('.cf-max-price') * 1e6)
+      : box.querySelector('.cf-max-price')?.dataset.hadPrice ? null : undefined,
     network: features.allowlist && value('.cf-network') === 'restricted'
       ? { unrestricted: false, allowDomains: list('.cf-domains'), allowCidrs: list('.cf-cidrs') }
       : features.basic && value('.cf-network') === 'basic' ? { unrestricted: true, basic: true } : { unrestricted: true },
@@ -2108,7 +2132,104 @@ function computerOverride(box, attr = 'data-inherit') {
   const network = (n) => JSON.stringify(n?.unrestricted === false
     ? { unrestricted: false, allowDomains: n.allowDomains || [], allowCidrs: n.allowCidrs || [] } : n?.basic ? { unrestricted: true, basic: true } : { unrestricted: true });
   return Object.fromEntries(Object.entries(read).filter(([key, item]) => key === 'network'
-    ? network(item) !== network(inh.network) : !sameJson(item, inh[key])));
+    ? network(item) !== network(inh.network) : (key === 'maxPriceMicrosPerHour' && item === null) || !sameJson(item, inh[key])));
+}
+// ── computer quote (wiki features/compute-routing § Quote) ──
+// One line under the task form's Computer: where the task would run if it
+// started now, the machine it gets and what an hour takes from the credit.
+// Nothing is reserved: Run sends what the line showed, and a start that would
+// now cost more comes back (409) with the new line, highlighted, so a person
+// has always seen what they start; what they saw is the task's price ceiling.
+const QUOTE_REFRESH_MS = 30_000;
+const hourlyPrice = (micros) => `$${(Math.max(0, micros) / 1e6).toFixed(3).replace(/0$/, '')}/h`;
+const quoteName = (option) => COMPUTER_PROVIDER_LABELS[option.provider] || option.provider;
+// What a Computer block asks for, as computer-route's query (over the project's defaults).
+function computerQuoteQuery(box) {
+  const own = box ? computerOverride(box) : {};
+  const query = new URLSearchParams();
+  for (const key of ['provider', 'cpu', 'memoryMb', 'diskGb', 'region', 'flavor', 'maxPriceMicrosPerHour'])
+    if (own[key] != null && own[key] !== '') query.set(key, own[key]);
+  if (own.network) query.set('network', own.network.unrestricted === false ? 'allowlist' : own.network.basic ? 'basic' : 'full');
+  return query.toString();
+}
+// The line and its tip for a route; null when there is nothing to show (no computer, this machine).
+function computerQuoteView(route) {
+  if (!route || route.reason === 'no computer' || route.reason === 'this machine') return null;
+  const others = (list, cost) => list.map((option) => `${quoteName(option)}${cost && option.priceMicrosPerHour != null
+    ? ` ${option.funding === 'own' ? '(yours)' : hourlyPrice(option.priceMicrosPerHour)}` : ` (${option.reason})`}`).join(', ');
+  const cantUse = route.rejected?.length ? `Can’t use: ${others(route.rejected, false)}.` : '';
+  if (!route.quote) return { text: 'No computer fits', state: 'unfit', tip: route.reason };
+  if (route.waits) return { text: `Waits for a computer · up to ${hourlyPrice(route.quote.priceMicrosPerHour)}`, state: 'waits',
+    tip: `${route.reason} ${cantUse}`.trim() };
+  const m = route.machine || {};
+  const own = route.funding === 'own';
+  const cost = own ? 'your account' : route.priceMicrosPerHour ? `${hourlyPrice(route.priceMicrosPerHour)} of credits` : 'included';
+  const tip = [
+    `Chosen: ${route.reason}.`,
+    own ? `On your ${quoteName(route)} account${route.listMicrosPerHour ? `, about ${hourlyPrice(route.listMicrosPerHour)} on its bill` : ''}; nothing from credits.`
+      : route.priceMicrosPerHour ? `At most ${hourlyPrice(route.priceMicrosPerHour)} of credits: it never runs on a dearer computer, and waits instead.` : '',
+    route.next?.length ? `Next: ${others(route.next, true)}.` : '',
+    cantUse,
+  ].filter(Boolean).join(' ');
+  return { text: [quoteName(route), describeMachineShape(m), cost].join(' · '), tip };
+}
+function computerQuoteHtml() {
+  return '<button type="button" class="computer-quote" id="tf-quote" aria-live="polite" hidden></button>';
+}
+// Keeps the line current: on any change to the Computer, every 30 s while the
+// form is in sight, and when the page comes back into sight.
+function wireComputerQuote(page, projectId) {
+  const el = page?.querySelector('#tf-quote');
+  if (!el || !projectId) return null;
+  let shown = null, asked = null, seq = 0;
+  const show = (route, highlight) => {
+    const before = shown;
+    shown = route;
+    const view = computerQuoteView(route);
+    el.hidden = !view;
+    if (!view) return;
+    el.className = `computer-quote${view.state ? ` ${view.state}` : ''}`;
+    el.textContent = view.text;
+    el.title = view.tip;
+    el.setAttribute('aria-label', `${view.text}. ${view.tip}`);
+    const changed = before && (before.provider !== route.provider || before.quote?.priceMicrosPerHour !== route.quote?.priceMicrosPerHour);
+    if (highlight || changed) { el.classList.remove('flash'); void el.offsetWidth; el.classList.add('flash'); }
+  };
+  const read = async (again) => {
+    if (!el.isConnected) return;
+    const query = computerQuoteQuery(page.querySelector('.computer-field'));
+    if (!again && query === asked && shown) return;
+    asked = query;
+    const mine = ++seq;
+    const route = await api(`/api/projects/${encodeURIComponent(projectId)}/computer-route${query ? `?${query}` : ''}`).catch(() => null);
+    if (mine !== seq || !el.isConnected || !route) return;
+    show(route, false);
+  };
+  let timer = null;
+  const later = (event) => {
+    if (!event.target.closest?.('.computer-field')) return;
+    clearTimeout(timer);
+    timer = setTimeout(() => read(false), 300);
+  };
+  page.addEventListener('input', later);
+  page.addEventListener('change', later);
+  const again = () => { if (el.isConnected && document.visibilityState === 'visible') automatic('computer-quote', () => read(true)); };
+  const tick = setInterval(() => {
+    if (el.isConnected) return again();
+    clearInterval(tick);
+    window.removeEventListener('focus', again);
+    document.removeEventListener('visibilitychange', again);
+  }, QUOTE_REFRESH_MS);
+  window.addEventListener('focus', again);
+  document.addEventListener('visibilitychange', again);
+  read(true);
+  return {
+    // A refused start's new quote, highlighted: the next Run starts at it.
+    show: (route) => show(route, true),
+    // What Run sends: the quote on the line; nothing shown yet is $0, so a
+    // start that costs anything comes back with its line first.
+    forStart: () => (el.hidden && shown ? undefined : shown?.quote ?? { provider: 'any', priceMicrosPerHour: 0 }),
+  };
 }
 function resetComputerBlock(box, attr = 'data-inherit') {
   const inh = JSON.parse(box.getAttribute(attr) || 'null') || {};
@@ -2116,6 +2237,7 @@ function resetComputerBlock(box, attr = 'data-inherit') {
   set('.cf-provider', inh.provider);
   set('.cf-cpu', inh.cpu); set('.cf-memory', gbOf(inh.memoryMb)); set('.cf-disk', inh.diskGb);
   set('.cf-flavor', inh.flavor || 'headless'); set('.cf-hibernate', inh.hibernateAfterDays);
+  set('.cf-max-price', inh.maxPriceMicrosPerHour != null ? inh.maxPriceMicrosPerHour / 1e6 : '');
   set('.cf-network', networkChoice(inh.network));
   set('.cf-region', inh.region);
   set('.cf-domains', (inh.network?.allowDomains || []).join(', ')); set('.cf-cidrs', (inh.network?.allowCidrs || []).join(', '));
@@ -5105,6 +5227,14 @@ function setupFixes(text, projectId, taskId) {
   // The included model draws on the same credit: there, one's own is a model login or key.
   const own = /Settings → Agents/.test(raw) ? { label: 'Use your own login', href: `${settings}#settings-agents` }
     : { label: 'Use your own account', href: computers };
+  // Only computers dearer than the task's price ceiling have room: start it on the cheapest of them
+  // at its price (wiki features/compute-routing § Quote). The message names it: "run on AWS (tavya's) at $0.19/h".
+  const dearer = /\brun on (.+?) at \$(\d+(?:\.\d+)?)\/h\b/i.exec(raw);
+  if (dearer && taskId) {
+    const name = dearer[1].replace(/ \([^)]*\)$/, '');
+    return [{ label: `Run on ${name} at $${dearer[2]}/h`, title: `Let it cost up to $${dearer[2]} an hour of credits, and try now`,
+      action: { computerPrice: Math.round(Number(dearer[2]) * 1e6), taskId } }];
+  }
   // Never bought a plan, or spent this month's credits: more on the plan, or one's own account
   // (a generation refused for its price: only more credits). The message names the
   // organization's own Plan & billing, which is where to add them.
@@ -5204,7 +5334,9 @@ function setupFixHtml(text, projectId, taskId) {
   return fixesHtml(setupFixes(text, projectId, taskId));
 }
 function fixesHtml(fixes, ghost = false) {
-  return fixes.map((fix, index) => ` <a class="btn sm setup-fix${index || ghost ? ' ghost' : ''}" ${fix.external
+  return fixes.map((fix, index) => fix.action?.computerPrice != null
+    ? ` <button type="button" class="btn sm setup-fix${index || ghost ? ' ghost' : ''}" data-computer-price="${esc(fix.action.computerPrice)}" data-task="${esc(fix.action.taskId)}"${fix.title ? ` title="${esc(fix.title)}"` : ''}>${esc(fix.label)}</button>`
+    : ` <a class="btn sm setup-fix${index || ghost ? ' ghost' : ''}" ${fix.external
     ? 'target="_blank" rel="noopener"' : 'data-spa'} href="${esc(fix.href)}"${fix.title ? ` title="${esc(fix.title)}"` : ''}>${esc(fix.label)}</a>`).join('');
 }
 // An error shown in place of what failed to load: the plain sentence, the
@@ -5662,6 +5794,7 @@ function installShellListeners() {
   installLinkRouter();
   installTagRouter();
   installInfoDotTips();
+  installComputerPriceFix();
   installRunNow();
   installRepaintGuard();
   window.addEventListener('popstate', () => { closeTaskFormPage(); applyRoute(); });
@@ -11106,7 +11239,8 @@ function readinessGaps(readiness, projectId) {
   for (const agent of (readiness.agents || []).filter((a) => a.ready && a.cost >= 1.5)) {
     const times = agent.cost >= 10 ? Math.round(agent.cost) : Math.round(agent.cost * 10) / 10;
     gaps.push({ label: `costs ${times}× the included model`, href: plan0, warn: true, lead: 'On your credit:',
-      tip: `${agent.model.replace(/^openrouter\//, '')} runs on your compute credit${agent.gateway ? ` through ${agent.gateway}` : ''} at about ${times} times what a task on the included model costs. With your own login or API key, its provider bills you instead.` });
+      // Claude Code or Codex through a gateway may name no model: then the harness.
+      tip: `${agent.model ? agent.model.replace(/^openrouter\//, '') : ACCOUNT_PROVIDER_LABELS[agent.provider] || agent.provider} runs on your compute credit${agent.gateway ? ` through ${agent.gateway}` : ''} at about ${times} times what a task on the included model costs. With your own login or API key, its provider bills you instead.` });
   }
   for (const need of needs.values()) {
     const name = ACCOUNT_PROVIDER_LABELS[need.provider] || need.provider;
@@ -11321,7 +11455,9 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     : undefined)}</section>`;
   const agentSectionHtml = (f) => f === mainAgentField
     ? renderField(f, values[f.name], inherited[f.name], false, undefined, { authority: { html: mainAuthorityHtml, summary: authorizationSummary(selectedAuthorization, authorizationProjects) } })
-    : renderField(f, values[f.name], inherited[f.name]);
+    : f.type === 'computer' && !templateEdit
+      ? `${renderField(f, values[f.name], inherited[f.name], false, undefined, { price: true })}${computerQuoteHtml()}`
+      : renderField(f, values[f.name], inherited[f.name]);
   root.innerHTML = `
     <div class="task-form-page" id="tf-page" tabindex="-1" data-title="${esc(taskFormTabTitle(draft, formTitle))}">
       <div class="tf-head">
@@ -11394,6 +11530,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     </div>`;
   const mainPaymentsReady = wireTaskPayments($('#tf-payments'), projectId, values.paymentPolicy);
   wireTaskReadiness($('#tf-page'), projectId);
+  const quoteControl = wireComputerQuote($('#tf-page'), projectId);
   const formKeyController = new AbortController();
   activeTaskFormKeyController = formKeyController;
   const releaseFormKeys = () => {
@@ -12015,6 +12152,9 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     await saveChain.catch(() => {});
     const currentStateAlreadySaved = stateSig(st) === lastSaved;
     const attemptCount = Math.max(1, Math.min(8, Number($('#tf-attempt-count')?.value || 1)));
+    // Started with the computer quote the person sees (wiki features/compute-routing § Quote).
+    const computerQuote = !draftMode && !editInPlace ? quoteControl?.forStart() : undefined;
+    const quoteBody = computerQuote ? JSON.stringify({ computerQuote }) : '{}';
     try {
       let primaryId = draftId || draft?.id || null;
       let createdWithAttempts = false;
@@ -12061,7 +12201,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
         // An explicitly-opened later attempt queues only itself. A draft created
         // while composing a brand-new task is queued as a group below, after all
         // requested siblings have been materialised.
-        if (!draftMode && draft) await api(`/api/tasks/${draftId}/queue`, { method: 'POST', body: '{}' });
+        if (!draftMode && draft) await api(`/api/tasks/${draftId}/queue`, { method: 'POST', body: quoteBody });
         primaryId = draftId;
       } else if (hasPolicy()) {
         // Custom per-task credential order/enablement: create as a draft first so the
@@ -12072,7 +12212,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
         await api(`/api/organizations/${encodeURIComponent(projectById(projectId)?.organizationId || S.organizationId)}/credentials/policy`, { method: 'POST', body: JSON.stringify({ scope: 'task', taskId: created.id, policy: taskCredPolicy }) });
         primaryId = created.id;
       } else {
-        const created = await api(`/api/projects/${projectId}/tasks`, { method: 'POST', body: JSON.stringify({ ...orgSeed(), workflow: wf, params: st.body, notes: st.notes, authorization: st.authorization, credentialGrants: st.credentialGrants, credentialPolicies: st.credentialPolicies, draft: draftMode, attempts: attemptCount, ...createOptions }) });
+        const created = await api(`/api/projects/${projectId}/tasks`, { method: 'POST', body: JSON.stringify({ ...orgSeed(), workflow: wf, params: st.body, notes: st.notes, authorization: st.authorization, credentialGrants: st.credentialGrants, credentialPolicies: st.credentialPolicies, draft: draftMode, attempts: attemptCount, ...createOptions, ...(computerQuote ? { computerQuote } : {}) }) });
         primaryId = created.id;
         createdWithAttempts = true;
       }
@@ -12090,12 +12230,12 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
         const alreadyStarted = createdWithAttempts && !hasPolicy();
         if (knownDraftAttemptIds.length) {
           await Promise.all(knownDraftAttemptIds.map((taskId) =>
-            api(`/api/tasks/${taskId}/queue`, { method: 'POST', body: '{}' })));
+            api(`/api/tasks/${taskId}/queue`, { method: 'POST', body: quoteBody })));
         } else if (!alreadyStarted) {
           const group = await api(`/api/tasks/${primaryId}/attempts`);
           await Promise.all((group?.attempts || [])
             .filter((attempt) => attempt.params?.draft)
-            .map((attempt) => api(`/api/tasks/${attempt.id}/queue`, { method: 'POST', body: '{}' })));
+            .map((attempt) => api(`/api/tasks/${attempt.id}/queue`, { method: 'POST', body: quoteBody })));
         }
       }
       succeeded = true;
@@ -12136,6 +12276,12 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
         : draftMode ? (st.body.avatar ? 'Saved as Avatār' : 'Draft saved') : 'Task started');
       refreshTasks();
     } catch (e) {
+      // The computer now costs more than the line said: show the new one; the next Run starts at it.
+      if (e?.status === 409 && e.route && quoteControl) {
+        quoteControl.show(e.route);
+        toast('The computer’s price changed. Check it, then run again.');
+        return false;
+      }
       if (await startedMeanwhile(e)) {
         succeeded = true;
         return true;
@@ -19520,7 +19666,7 @@ function paramsSection(v) {
     // The Computer, like an agent, is one block. In flight only its size and
     // hibernation change; the provider, experience and network stay.
     if (f.type === 'computer') {
-      const block = computerBlockHtml(f.name, own || undefined, inherited, { inFlight: true, frozen: !isEditable });
+      const block = computerBlockHtml(f.name, own || undefined, inherited, { inFlight: true, frozen: !isEditable, price: true });
       const label = (isEditable ? fieldLabel(f) : frozenLabel(f)).replace('</label>', `</label>${computerPendingChip(v.computerChange)}`);
       return `<div class="${isEditable ? 'pf-edit-row' : 'pf-frozen'}" data-row="${esc(f.name)}"><div class="form-row">${label}${block}</div></div>`;
     }

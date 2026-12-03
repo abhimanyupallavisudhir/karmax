@@ -95,6 +95,7 @@ export const TOOL_NOTES: Readonly<Record<string, ToolNote>> = {
   manage_github_actions_run: removes('Re-run or cancel a GitHub Actions run', { openWorld: true }),
   dispatch_github_actions_workflow: changes('Run a GitHub Actions workflow', { openWorld: true }),
   list_world_providers: reads('List cloud computer providers'),
+  computer_route: reads('Preview where a task would run and its price'),
   connect_world_provider: changes('Connect a cloud computer provider', { idempotent: true, openWorld: true }),
   test_world_provider: reads('Test a cloud computer provider', { openWorld: true }),
   disconnect_world_provider: removes('Disconnect a cloud computer provider', { idempotent: true }),

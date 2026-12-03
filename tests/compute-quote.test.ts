@@ -1,0 +1,410 @@
+// The computer quote (wiki features/compute-routing § Quote): a form shows
+// where a task would run and what an hour of it takes from the compute credit,
+// nothing is reserved, a start that would now cost more is refused with the new
+// quote, and what it started at is a ceiling routing, restores and moves keep.
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Store } from '../src/store/db.js';
+import { Vault } from '../src/autonomy/vault.js';
+import { CredentialBroker } from '../src/autonomy/broker.js';
+import { MANAGED_COMPUTE, WorldProviderConnectionService } from '../src/world/connections.js';
+import { waiters } from '../src/world/compute-queue.js';
+import { chargeOf, ComputeAboveCeiling, ComputeRouter, rankComputeOptions, type ComputeOption } from '../src/world/compute-router.js';
+import { listRate } from '../src/world/managed-compute.js';
+import { ProviderCapacityFull } from '../src/agent/limits.js';
+import { ANY_PROVIDER, hourlyPrice, parseHourlyPrice } from '../src/domain/computer.js';
+import { providerFeatures, providerRegion } from '../src/domain/computer-limits.js';
+import { WorldRegistry } from '../src/world/registry.js';
+import { RunnerPoolService } from '../src/world/runners.js';
+import { WorldCheckpointService } from '../src/world/checkpoint.js';
+import { LocalObjectStore } from '../src/store/objects.js';
+import { makeCoreActivities } from '../src/activities/core.js';
+import { ProfileResolver, seedProfiles } from '../src/agent/profiles.js';
+import { findFreePortFrom } from '../src/util/ports.js';
+import { Gateway } from '../src/gateway/server.js';
+import { TokenAuthority } from '../src/platform/tokens.js';
+import { KarmaxBus } from '../src/contrib/bus.js';
+import { ContributionRegistry } from '../src/contrib/registry.js';
+import { Overlays } from '../src/store/overlays.js';
+import { KarmaxApi } from '../src/platform/api.js';
+
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+const probes = { check: async () => {}, limits: async () => ({}) };
+
+const option = (provider: string, funding: 'own' | 'managed', extra: Partial<ComputeOption> = {}): ComputeOption => ({
+  provider, funding, limits: { cpu: 16, memoryMb: 65_536, diskGb: 2048 }, features: providerFeatures(provider),
+  region: providerRegion(provider), ...extra });
+const pricing = { multiplier: 2, metered: true };
+/** tavya's price for an hour of `provider` at `shape`: 2× the provider's, up to a tenth of a cent. */
+const charge = (provider: string, shape = { cpu: 2, memoryMb: 2048, diskGb: 20 }) => {
+  const rate = listRate(provider, shape);
+  return Math.ceil(2 * (rate.activeMicrosPerHour + rate.diskMicrosPerHour) / 1000) * 1000;
+};
+
+async function fixture(options: { plan?: string } = { plan: 'team' }) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-compute-quote-'));
+  const store = await Store.create(':memory:', { hosted: true });
+  cleanups.push(async () => { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const connections = new WorldProviderConnectionService(store, new CredentialBroker(new Vault(path.join(dir, 'vault'))), probes);
+  const organization = await store.createOrganization({ name: 'Acme', ownerUserId: 'owner' });
+  if (options.plan) await store.setOrganizationPlan(organization.id, options.plan as any);
+  const router = new ComputeRouter(store, connections);
+  return { dir, store, connections, organization, router };
+}
+
+describe('what a candidate costs', () => {
+  it('prices managed compute at tavya\'s price and an own account at nothing, for the machine it really gets', () => {
+    const route = rankComputeOptions({}, [option('hetzner', 'managed'), option('e2b', 'own'), option('fly', 'managed'), option('agent37', 'managed')],
+      undefined, pricing);
+    const by = (provider: string) => route.candidates.find((candidate) => candidate.provider === provider)!;
+    expect(by('e2b')).toMatchObject({ chargeMicrosPerHour: 0, costMicrosPerHour: expect.any(Number) });
+    expect(by('hetzner').chargeMicrosPerHour).toBe(charge('hetzner'));
+    // Whole tenths of a cent, so the price people read is the price held.
+    expect(by('hetzner').chargeMicrosPerHour! % 1000).toBe(0);
+    expect(parseHourlyPrice(hourlyPrice(by('hetzner').chargeMicrosPerHour!))).toBe(by('hetzner').chargeMicrosPerHour);
+    // Fly runs performance CPUs with 2 GB each; Agent37 sells 2 CPU / 4 GB at the least.
+    expect(by('fly').machine).toEqual({ cpu: 2, memoryMb: 4096, diskGb: 20 });
+    expect(by('agent37').machine).toEqual({ cpu: 2, memoryMb: 4096, diskGb: 20 });
+    // Nothing to charge where the credit is unmetered.
+    expect(chargeOf({}, { provider: 'hetzner', funding: 'managed' }, { multiplier: 2, metered: false }).chargeMicrosPerHour).toBe(0);
+  });
+
+  it('passes over a candidate dearer than the task\'s ceiling, saying so', () => {
+    const ceiling = charge('hetzner');
+    const route = rankComputeOptions({}, [option('hetzner', 'managed'), option('aws', 'managed')], undefined, { ...pricing, ceiling });
+    expect(route.candidates.map((candidate) => candidate.provider)).toEqual(['hetzner']);
+    expect(route.rejected).toEqual([expect.objectContaining({ provider: 'aws', aboveCeiling: true, chargeMicrosPerHour: charge('aws'),
+      reason: `${hourlyPrice(charge('aws'))}, above ${hourlyPrice(ceiling)}` })]);
+    // A ceiling of nothing (an own account was shown) keeps to own accounts.
+    expect(rankComputeOptions({}, [option('hetzner', 'managed'), option('e2b', 'own')], undefined, { ...pricing, ceiling: 0 })
+      .candidates.map((candidate) => candidate.provider)).toEqual(['e2b']);
+  });
+});
+
+describe('the preview', () => {
+  it('says where a task would run, what it gets and costs, the next ones and the rejected, and changes nothing', async () => {
+    const f = await fixture({ plan: 'free' });
+    await f.connections.save({ organizationId: MANAGED_COMPUTE, provider: 'gcp', apiKey: JSON.stringify(fakeServiceAccount()), config: {} });
+    await f.connections.save({ organizationId: MANAGED_COMPUTE, provider: 'hetzner', apiKey: 'h', config: { limits: { cpu: 4, memoryMb: 8192, diskGb: 200 } } });
+    // Out of credit on the free plan: a real start would ask auto top-up; a preview must not.
+    const spent = await f.router.preview(f.organization.id, { worldProvider: 'any' });
+    expect(spent).toMatchObject({ provider: 'any', reason: expect.stringMatching(/^Out of credits/) });
+    expect(await f.store.kvGet(`compute-short:${f.organization.id}`)).toBeUndefined();
+
+    await f.store.setOrganizationPlan(f.organization.id, 'team');
+    const preview = await f.router.preview(f.organization.id, { worldProvider: 'any', resources: { cpu: 2, memoryMb: 4096 } });
+    expect(preview).toMatchObject({ provider: 'hetzner', funding: 'managed', machine: { cpu: 2, memoryMb: 4096, diskGb: 20 },
+      priceMicrosPerHour: charge('hetzner', { cpu: 2, memoryMb: 4096, diskGb: 20 }), reason: 'cheapest that fits',
+      quote: { provider: 'hetzner', priceMicrosPerHour: charge('hetzner', { cpu: 2, memoryMb: 4096, diskGb: 20 }) },
+      next: [expect.objectContaining({ provider: 'gcp', priceMicrosPerHour: expect.any(Number) })], rejected: [] });
+    const big = await f.router.preview(f.organization.id, { worldProvider: 'any', resources: { cpu: 8 } });
+    expect(big).toMatchObject({ provider: 'gcp', rejected: [{ provider: 'hetzner', funding: 'managed', reason: 'at most 4 CPU' }] });
+    // A named provider: only its account is judged.
+    expect(await f.router.preview(f.organization.id, { worldProvider: 'gcp' }))
+      .toMatchObject({ provider: 'gcp', reason: 'the provider its Computer names', next: [] });
+    // Nothing reserved, queued or remembered.
+    expect(await waiters(f.store)).toEqual([]);
+    expect(await f.store.kvGet(`compute-short:${f.organization.id}`)).toBeUndefined();
+  });
+
+  it('quotes a task that would wait at the dearest of the computers it waits for', async () => {
+    const f = await fixture();
+    await f.connections.save({ organizationId: MANAGED_COMPUTE, provider: 'gcp', apiKey: JSON.stringify(fakeServiceAccount()),
+      config: { limits: { cpu: 8, memoryMb: 32_768, diskGb: 1024 } } });
+    await f.store.setWorldProviderConnectionLimits(MANAGED_COMPUTE, 'gcp', { cpu: 8, pool: { cpu: 8 }, checkedAt: Date.now() });
+    const project = await f.store.createProject('Busy', { worldProvider: 'any' }, f.organization.id);
+    const task = await f.store.createTask({ projectId: project.id, title: 'Big', workflow: 'just-do', workflowVersion: '1.0.0', params: { prompt: 'x' } as any });
+    await new RunnerPoolService(f.store, f.connections).acquire({ project, taskId: task.id, worldId: task.id, provider: 'gcp', resources: { cpu: 8, memoryMb: 4096 } });
+    const preview = await f.router.preview(f.organization.id, { worldProvider: 'any' });
+    expect(preview).toMatchObject({ provider: 'any', waits: true, reason: expect.stringMatching(/^Every computer this task can use is full/),
+      quote: { provider: 'any', priceMicrosPerHour: charge('gcp') } });
+    expect(await waiters(f.store)).toEqual([]);
+  });
+});
+
+describe('the ceiling', () => {
+  it('waits rather than fall over to a dearer computer, naming the way to start it now', async () => {
+    const f = await fixture();
+    const route = rankComputeOptions({}, [option('hetzner', 'managed'), option('aws', 'managed')], undefined, { ...pricing, ceiling: charge('hetzner') });
+    const tried: string[] = [];
+    const failure = await f.router.run(f.organization.id, route, async (next) => {
+      tried.push(next.provider);
+      throw new ProviderCapacityFull('Hetzner: the CPU limit is full');
+    }, async () => {}).catch((error) => error);
+    expect(tried).toEqual(['hetzner']);
+    expect(failure).toBeInstanceOf(ComputeAboveCeiling);
+    expect(failure).toBeInstanceOf(ProviderCapacityFull);
+    expect(failure.message).toBe(`Every computer this task can use at up to ${hourlyPrice(charge('hetzner'))} is full `
+      + `(Hetzner (tavya's): Hetzner: the CPU limit is full). Waiting for one to free up, or run on AWS (tavya's) at ${hourlyPrice(charge('aws'))}.`);
+    expect(parseHourlyPrice(failure.message.slice(failure.message.indexOf('run on')))).toBe(charge('aws'));
+    // None at or below it at all: it waits too, with the same way out.
+    const none = rankComputeOptions({}, [option('aws', 'managed')], undefined, { ...pricing, ceiling: 0 });
+    const nothing = await f.router.run(f.organization.id, none, async () => 'never', async () => {}).catch((error) => error);
+    expect(nothing).toBeInstanceOf(ComputeAboveCeiling);
+    expect(nothing.message).toBe(`No computer this task can use costs up to $0.00/h. Waiting for one, or run on AWS (tavya's) at ${hourlyPrice(charge('aws'))}.`);
+  });
+
+  async function activities() {
+    const f = await fixture();
+    await f.connections.save({ organizationId: MANAGED_COMPUTE, provider: 'hetzner', apiKey: 'h', config: { limits: { cpu: 4, memoryMb: 8192, diskGb: 200 } } });
+    await f.connections.save({ organizationId: MANAGED_COMPUTE, provider: 'aws', apiKey: 'AKIA1234567890ABCDEF:secretvalue' });
+    const project = await f.store.createProject('Cloud', { worldProvider: 'any' }, f.organization.id);
+    const hetzner = { made: [] as string[], full: undefined as string | undefined };
+    const aws = { made: [] as string[], full: undefined as string | undefined };
+    const worlds = new WorldRegistry();
+    worlds.register(fakeProvider('hetzner', hetzner));
+    worlds.register(fakeProvider('aws', aws));
+    const core = makeCoreActivities({ store: f.store, worlds, adapters: new Map(), profiles: new ProfileResolver(f.store, 'mock'),
+      contentDir: path.join(f.dir, 'content'), providerConnections: f.connections, runners: new RunnerPoolService(f.store, f.connections) } as any);
+    const task = async (title: string, computer?: Record<string, unknown>) => (await f.store.createTask({ projectId: project.id, title,
+      workflow: 'software-dev', workflowVersion: '1.0.0', params: { prompt: title, ...(computer ? { computer } : {}) } as any })).id;
+    return { ...f, project, core, hetzner, aws, task };
+  }
+
+  it('keeps a new world at or below the task\'s ceiling, and a raised ceiling lets it start', async () => {
+    const a = await activities();
+    a.hetzner.full = 'Hetzner: the CPU limit is full';
+    const taskId = await a.task('Capped', { maxPriceMicrosPerHour: charge('hetzner') });
+    const failure = await a.core.createWorld({ taskId, base: 'main', kind: ANY_PROVIDER }).catch((error) => error);
+    expect(failure).toMatchObject({ type: 'world-capacity' });
+    expect(failure.message).toMatch(/run on AWS \(tavya's\) at \$[\d.]+\/h\.$/);
+    expect(a.aws.made).toEqual([]);
+    // The fix: the ceiling at AWS's price (what POST …/computer-price does).
+    await a.store.patchTaskParams(taskId, { computer: { maxPriceMicrosPerHour: parseHourlyPrice(failure.message.slice(failure.message.indexOf('run on'))) } });
+    expect((await a.core.createWorld({ taskId, base: 'main', kind: ANY_PROVIDER })).kind).toBe('aws');
+    // Without a ceiling, today's behaviour: it falls over to AWS.
+    const free = await a.task('Uncapped');
+    expect((await a.core.createWorld({ taskId: free, base: 'main', kind: ANY_PROVIDER })).kind).toBe('aws');
+  });
+
+  it('keeps a named provider to the ceiling too', async () => {
+    const a = await activities();
+    const taskId = await a.task('Pinned', { provider: 'aws', maxPriceMicrosPerHour: charge('aws') - 1000 });
+    const failure = await a.core.createWorld({ taskId, base: 'main', kind: 'aws' }).catch((error) => error);
+    expect(failure).toMatchObject({ type: 'world-capacity',
+      message: `AWS (tavya's) costs ${hourlyPrice(charge('aws'))}, above this task's ${hourlyPrice(charge('aws') - 1000)}. `
+        + `Run on AWS (tavya's) at ${hourlyPrice(charge('aws'))} to start it, or change its Computer.` });
+    expect(a.aws.made).toEqual([]);
+    await a.store.patchTaskParams(taskId, { computer: { provider: 'aws', maxPriceMicrosPerHour: charge('aws') } });
+    expect((await a.core.createWorld({ taskId, base: 'main', kind: 'aws' })).kind).toBe('aws');
+  });
+
+  /** A task hibernated on its own E2B, reaching managed Hetzner too. */
+  async function restoring(computer: Record<string, unknown>) {
+    const f = await fixture();
+    const project = await f.store.createProject('Any', { worldProvider: 'any' }, f.organization.id);
+    const task = await f.store.createTask({ projectId: project.id, title: 'Restored', workflow: 'software-dev',
+      workflowVersion: '1.27.0', params: { prompt: 'x', computer } as any });
+    await f.store.saveWorldCheckpoint({ id: 'checkpoint-1', worldId: task.id, generation: 1, projectId: project.id,
+      runnerPoolId: 'local', environmentDigest: 'test', repos: [], createdAt: Date.now() });
+    const view = (provider: string, managed: boolean) => ({ provider, enabled: true, credentialConfigured: true, status: 'ready',
+      ...(managed ? { managed: true } : {}), limits: { cpu: 16, memoryMb: 65_536, diskGb: 200 }, features: providerFeatures(provider), config: {} });
+    const router = new ComputeRouter(f.store, { list: async () => [view('e2b', false), view('hetzner', true)], managedConnections: async () => [] });
+    const service = new WorldCheckpointService(f.store, new WorldRegistry(), new LocalObjectStore(path.join(f.dir, 'objects')),
+      new CredentialBroker(new Vault(f.dir)), undefined, undefined, undefined, router);
+    const handle = { version: 2, kind: 'e2b', provider: 'e2b', id: task.id, root: '/home/user/karmax', workspaceRoot: '/home/user/karmax',
+      branch: `tavya/${task.id}`, base: 'main', meta: { projectId: project.id } } as any;
+    const restored: string[] = [];
+    (service as any).addNotice = async () => {};
+    (service as any).restore = async (_id: string, kind: string) => {
+      restored.push(kind);
+      if (kind === 'e2b') throw new ProviderCapacityFull('E2B: concurrency limit reached');
+      return { ...handle, kind, provider: kind };
+    };
+    return { ...f, task, service, handle, restored };
+  }
+
+  it('restores and moves a world only within its ceiling', async () => {
+    // Quoted on its own E2B (nothing from the credit): its own E2B full, it waits rather than move to tavya's Hetzner.
+    const capped = await restoring({ maxPriceMicrosPerHour: 0 });
+    const failure = await capped.service.restoreWhereTaskRuns('checkpoint-1', capped.handle).catch((error) => error);
+    expect(failure).toBeInstanceOf(ComputeAboveCeiling);
+    expect(capped.restored).toEqual(['e2b']);
+    // Without one it moves.
+    const free = await restoring({});
+    expect((await free.service.restoreWhereTaskRuns('checkpoint-1', free.handle)).kind).toBe('hetzner');
+    // A move to a provider dearer than its ceiling is refused: it stays where it was.
+    const moving = await restoring({ provider: 'hetzner', maxPriceMicrosPerHour: 0 });
+    (moving.service as any).restore = async (_id: string, kind: string) => { moving.restored.push(kind); return { ...moving.handle, kind, provider: kind }; };
+    expect((await moving.service.restoreWhereTaskRuns('checkpoint-1', moving.handle)).kind).toBe('e2b');
+    expect(moving.restored).toEqual(['e2b']);
+    expect((await moving.store.eventsOfType(moving.task.id, 'world.move_failed')).at(-1)?.payload.error).toMatch(/above this task's \$0\.00\/h/);
+  });
+});
+
+describe('the API', () => {
+  let store: Store, gateway: Gateway, base: string, close: () => Promise<void>, token: string, dir: string, priorHome: string | undefined;
+  let connections: WorldProviderConnectionService;
+  let api: KarmaxApi;
+  let tokens: TokenAuthority;
+  const signals: unknown[][] = [];
+  const json = async (method: string, route: string, body?: unknown) => {
+    const response = await fetch(`${base}${route}`, { method, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    return { status: response.status, body: await response.json() as any };
+  };
+
+  beforeAll(async () => {
+    priorHome = process.env.KARMAX_HOME;
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'compute-quote-api-'));
+    process.env.KARMAX_HOME = dir;
+    // Hosted: tavya's computers are charged to a credit, so a quote has a price.
+    store = await Store.create(':memory:', { hosted: true });
+    await seedProfiles(store, 'mock');
+    tokens = new TokenAuthority();
+    const worlds = new WorldRegistry();
+    const client = { workflow: { getHandle: () => ({ query: async () => [], signal: async (...args: unknown[]) => { signals.push(args); },
+      executeUpdate: async () => ({ applied: [] }) }), start: async () => ({}) } } as any;
+    connections = new WorldProviderConnectionService(store, new CredentialBroker(new Vault(path.join(dir, 'vault'))), probes);
+    api = new KarmaxApi({ store, tokens, worlds, client, taskQueue: 'test', contentDir: dir, providerConnections: connections });
+    gateway = await Gateway.create({ store, tokens, worlds, client, api, bus: new KarmaxBus(), providerConnections: connections,
+      contributions: new ContributionRegistry(), overlays: new Overlays(), taskQueue: 'test', staticDir: path.resolve('web'),
+      agentInfo: { provider: 'mock', reason: 'compute quote test' } });
+    await connections.save({ organizationId: MANAGED_COMPUTE, provider: 'hetzner', apiKey: 'h', config: { limits: { cpu: 4, memoryMb: 8192, diskGb: 200 } } });
+    await connections.save({ organizationId: MANAGED_COMPUTE, provider: 'aws', apiKey: 'AKIA1234567890ABCDEF:secretvalue' });
+    const running = await gateway.listen(await findFreePortFrom(48960));
+    base = running.url;
+    close = running.close;
+    token = (await (await fetch(`${base}/api/session`)).json() as any).token;
+  });
+  afterAll(async () => {
+    await close?.();
+    if (priorHome === undefined) delete process.env.KARMAX_HOME; else process.env.KARMAX_HOME = priorHome;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** A project on "Any" of an organization on a paid plan, reaching tavya's Hetzner and AWS. */
+  async function project() {
+    const made = await store.createProject(`Quote ${Math.random()}`, { worldProvider: 'any' });
+    await store.setOrganizationPlan(made.organizationId!, 'team');
+    return made;
+  }
+
+  it('previews a Computer over the project\'s defaults, read-only', async () => {
+    const p = await project();
+    const route = await json('GET', `/api/projects/${p.id}/computer-route`);
+    expect(route.status).toBe(200);
+    expect(route.body).toMatchObject({ provider: 'hetzner', funding: 'managed', priceMicrosPerHour: charge('hetzner'),
+      quote: { provider: 'hetzner', priceMicrosPerHour: charge('hetzner') }, next: [expect.objectContaining({ provider: 'aws', priceMicrosPerHour: charge('aws') })] });
+    const big = await json('GET', `/api/projects/${p.id}/computer-route?cpu=8&memoryMb=16384&diskGb=50`);
+    expect(big.body).toMatchObject({ provider: 'aws', machine: { cpu: 8, memoryMb: 16_384, diskGb: 50 },
+      rejected: [expect.objectContaining({ provider: 'hetzner', reason: 'at most 4 CPU' })] });
+    expect((await json('GET', `/api/projects/${p.id}/computer-route?cpu=999`)).status).toBe(400);
+  });
+
+  it('starts a task with the quote its person saw as its ceiling, and refuses one that now costs more', async () => {
+    const p = await project();
+    const quote = (await json('GET', `/api/projects/${p.id}/computer-route?cpu=8`)).body.quote;
+    // The person saw less than it costs now: refused, with the new quote, and nothing made.
+    const before = (await store.listTasks(p.id)).length;
+    const dearer = await json('POST', `/api/projects/${p.id}/tasks`, { workflow: 'just-do', params: { prompt: 'x', computer: { cpu: 8 } },
+      computerQuote: { ...quote, priceMicrosPerHour: quote.priceMicrosPerHour - 1000 } });
+    expect(dearer.status).toBe(409);
+    expect(dearer.body.route).toMatchObject({ provider: 'aws', quote });
+    expect((await store.listTasks(p.id)).length).toBe(before);
+    // As shown: it starts, and the quote is its ceiling.
+    const started = await json('POST', `/api/projects/${p.id}/tasks`, { workflow: 'just-do', params: { prompt: 'x', computer: { cpu: 8 } }, computerQuote: quote });
+    expect(started.status).toBe(200);
+    expect((await store.getTask(started.body.id))?.params.computer).toEqual({ cpu: 8, maxPriceMicrosPerHour: quote.priceMicrosPerHour });
+    // A draft keeps no ceiling until it is run with one.
+    const draft = await json('POST', `/api/projects/${p.id}/tasks`, { workflow: 'just-do', params: { prompt: 'x' }, draft: true, computerQuote: quote });
+    expect((await store.getTask(draft.body.id))?.params.computer).toBeUndefined();
+    const cheap = (await json('GET', `/api/projects/${p.id}/computer-route`)).body.quote;
+    expect((await json('POST', `/api/tasks/${draft.body.id}/queue`, { computerQuote: cheap })).status).toBe(200);
+    expect((await store.getTask(draft.body.id))?.params.computer).toEqual({ maxPriceMicrosPerHour: cheap.priceMicrosPerHour });
+    // Without a quote: no ceiling, as before.
+    const plain = await json('POST', `/api/projects/${p.id}/tasks`, { workflow: 'just-do', params: { prompt: 'x' } });
+    expect((await store.getTask(plain.body.id))?.params.computer).toBeUndefined();
+  });
+
+  it('refuses to run a draft whose computer now costs more than its person saw', async () => {
+    const f = await fixture();
+    await f.connections.save({ organizationId: MANAGED_COMPUTE, provider: 'hetzner', apiKey: 'h' });
+    // A hosted organization's quote is in credit; the gateway above is self-hosted, so ask the module directly.
+    const { quotedComputer } = await import('../src/platform/computer-route.js');
+    const p = await f.store.createProject('Hosted', { worldProvider: 'any' }, f.organization.id);
+    const config = await f.store.effectiveProjectConfig(p);
+    await expect(quotedComputer({ store: f.store, providerConnections: f.connections }, p, config, undefined,
+      { provider: 'hetzner', priceMicrosPerHour: charge('hetzner') - 1000 })).rejects.toMatchObject({ status: 409,
+      route: { provider: 'hetzner', priceMicrosPerHour: charge('hetzner') } });
+    expect(await quotedComputer({ store: f.store, providerConnections: f.connections }, p, config, { cpu: 2 },
+      { provider: 'hetzner', priceMicrosPerHour: charge('hetzner') })).toEqual({ cpu: 2, maxPriceMicrosPerHour: charge('hetzner') });
+    // A cheaper computer than shown starts silently, held to what was shown.
+    expect(await quotedComputer({ store: f.store, providerConnections: f.connections }, p, config, undefined,
+      { provider: 'aws', priceMicrosPerHour: charge('aws') })).toEqual({ maxPriceMicrosPerHour: charge('aws') });
+  });
+
+  it('raises a waiting task\'s ceiling and tries again at once; a resize re-quotes it', async () => {
+    const p = await project();
+    const created = await json('POST', `/api/projects/${p.id}/tasks`, { workflow: 'just-do', params: { prompt: 'x', computer: { maxPriceMicrosPerHour: 0 } } });
+    expect(created.status).toBe(200);
+    await store.saveView(created.body.id, { taskId: created.body.id, status: 'waiting', stage: 'setup', waitingFor: { kind: 'retry', summary: 'Waiting for a machine' } } as any);
+    signals.length = 0;
+    const raised = await json('POST', `/api/tasks/${created.body.id}/computer-price`, { maxPriceMicrosPerHour: 97_000 });
+    expect(raised).toMatchObject({ status: 200, body: { maxPriceMicrosPerHour: 97_000 } });
+    expect((await store.getTask(created.body.id))?.params.computer).toEqual({ maxPriceMicrosPerHour: 97_000 });
+    expect(signals.some((args) => args[0] === 'retry')).toBe(true);
+    expect((await json('POST', `/api/tasks/${created.body.id}/computer-price`, { maxPriceMicrosPerHour: -1 })).status).toBe(400);
+    // A resize without a price: re-quoted at what the new size costs now.
+    const editor = (await tokens.mintPrincipal('user:editor', ['task:edit', 'task:read'], p.id)).token;
+    expect((await api.updateParams(editor, created.body.id, { computer: { cpu: 8 } })).applied).toContain('computer');
+    expect((await store.getTask(created.body.id))?.params.computer).toEqual({ cpu: 8, maxPriceMicrosPerHour: charge('aws', { cpu: 8, memoryMb: 2048, diskGb: 20 }) });
+    // Only the sleep changes: the ceiling stays.
+    await json('POST', `/api/tasks/${created.body.id}/computer-price`, { maxPriceMicrosPerHour: 50_000 });
+    await api.updateParams(editor, created.body.id, { computer: { cpu: 8, hibernateAfterDays: 2 } });
+    expect((await store.getTask(created.body.id))?.params.computer).toEqual({ cpu: 8, hibernateAfterDays: 2, maxPriceMicrosPerHour: 50_000 });
+    // null: no ceiling.
+    await json('POST', `/api/tasks/${created.body.id}/computer-price`, { maxPriceMicrosPerHour: null });
+    expect((await store.getTask(created.body.id))?.params.computer).toEqual({ cpu: 8, hibernateAfterDays: 2 });
+  });
+});
+
+function fakeProvider(kind: string, state: { full?: string; made: string[] }) {
+  return {
+    kind, parkable: false, capabilities: { remote: true },
+    async create(spec: any) {
+      if (state.full) throw new ProviderCapacityFull(state.full);
+      state.made.push(spec.taskId);
+      return { handle: { kind, id: spec.taskId, root: '/home/user/karmax', branch: `tavya/${spec.taskId}`, base: spec.base ?? 'main',
+        meta: { funding: 'managed' } }, async exec() { return { code: 0, stdout: '', stderr: '' }; }, async destroy() {} } as any;
+    },
+    async open() { throw new Error('unused'); },
+    async destroy() {},
+  } as any;
+}
+
+function fakeServiceAccount() {
+  const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  return { type: 'service_account', project_id: 'p', client_email: 'sa@p.iam.gserviceaccount.com',
+    private_key: privateKey.export({ type: 'pkcs8', format: 'pem' }) };
+}
+
+describe('tavya task new', () => {
+  it('previews with --dry-run, making nothing, and sets a ceiling with --max-price', async () => {
+    const { computerFlags, quoteLine, task } = await import('../src/cli/commands/tasks.js');
+    expect(computerFlags({ computer: 'any', cpu: '4', 'max-price': '$0.12/h' })).toEqual({ provider: 'any', cpu: 4, maxPriceMicrosPerHour: 120_000 });
+    expect(() => computerFlags({ 'max-price': 'lots' })).toThrow(/dollars an hour/);
+    const asked: string[] = [];
+    const posted: string[] = [];
+    const route = { provider: 'hetzner', funding: 'managed', machine: { cpu: 4, memoryMb: 8192, diskGb: 20 }, priceMicrosPerHour: 172_000, reason: 'cheapest that fits' };
+    const api = { server: 'https://tavya.example', get: async (url: string) => {
+      asked.push(url);
+      return url.includes('/computer-route') ? route : [{ id: 'proj_1', name: 'P', organizationId: 'org_1' }];
+    }, post: async (url: string) => { posted.push(url); return {}; } } as any;
+    let printed = '';
+    const out = { json: false, result: (_value: unknown, text: string) => { printed = text; } } as any;
+    const workspace = { manifest: { project: { id: 'proj_1', name: 'P' } } } as any;
+    expect(await task(api, ['new', 'Try'], out, { prompt: 'x', computer: 'any', cpu: '4', 'dry-run': true }, workspace)).toBe(0);
+    expect(asked.at(-1)).toBe('/api/projects/proj_1/computer-route?provider=any&cpu=4');
+    expect(posted).toEqual([]);
+    expect(printed).toBe('Hetzner · 4 CPU · 8 GB · 20 GB disk · $0.172/h of credits — cheapest that fits');
+    expect(quoteLine({ provider: 'e2b', funding: 'own', machine: { cpu: 2, memoryMb: 2048, diskGb: 22 }, priceMicrosPerHour: 0, reason: 'your own account' }))
+      .toBe('E2B · 2 CPU · 2 GB · 22 GB disk · your account — your own account');
+    expect(quoteLine({ provider: 'any', waits: true, priceMicrosPerHour: 90_000, reason: 'Every computer this task can use is full (…)' }))
+      .toBe('Waits for a computer · up to $0.09/h of credits — Every computer this task can use is full (…)');
+  });
+});
