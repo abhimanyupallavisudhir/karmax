@@ -14899,15 +14899,19 @@ function wireReviewActions(v) {
       btn.disabled = true;
       try {
         if (kind === 'open') { await openReviewGallery(v, idx); return; }
-        const resolve = () => api(`/api/tasks/${v.taskId}/review-action`, { method: 'POST', body: JSON.stringify({ index: idx }) });
-        const r = await resolve();
         if (kind === 'payment') {
-          toast(r.alreadyResolved ? `Already ${r.result?.status === 'denied' ? 'denied' : 'approved'}`
-            : r.result?.status === 'granted' ? `Spend approved${r.resumed ? ' — task continuing' : ''}` : r.result?.reason || 'Spend request updated',
-            !r.alreadyResolved && r.result?.status === 'denied');
+          // Decided by whoever decides its card — a person's card by its owner,
+          // who need not be able to run this task's review actions.
+          const action = v.reviewInfo?.actions?.[idx] || {};
+          const r = await api(`/api/payments/requests/${encodeURIComponent(action.requestId || '')}/${action.operation === 'deny' ? 'deny' : 'approve'}`,
+            { method: 'POST', body: JSON.stringify(action.operation === 'always' ? { always: true } : {}) });
+          toast(r.alreadyResolved ? `Already ${r.status === 'denied' ? 'denied' : 'approved'}`
+            : r.status === 'granted' ? `Spend approved${r.resumed ? ' — task continuing' : ''}` : r.reason || 'Spend request updated',
+            !r.alreadyResolved && r.status === 'denied');
           await refreshTask();
           return;
         }
+        const r = await api(`/api/tasks/${v.taskId}/review-action`, { method: 'POST', body: JSON.stringify({ index: idx }) });
         // kind === 'run': stream output; open follow-up URLs; offer Stop.
         if (out) { out.classList.remove('hidden'); out.textContent = `$ (running "${btn.textContent.trim()}")\n`; }
         if (reviewActionWs) { try { reviewActionWs.close(); } catch {} }
@@ -28122,6 +28126,90 @@ function paymentStatusLabel(status) {
   const words = raw.replace(/[_-]+/g, ' ').trim();
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
+// Profile → Personal → Cards (wiki features/personal-items § Cards): a
+// person's own cards, each a row like their logins (personalItemRow): its
+// limit (their budget for it), who sees it, whose tasks pay without asking,
+// who decides; and a one-line form to register one they hold.
+function personalCardRow(card) {
+  const attr = `data-pc="${esc(card.id)}"`;
+  const currency = card.currency || 'usd';
+  const left = `${money(card.remaining, currency)} of ${money(card.cap, currency)} left`;
+  return `<div class="setting-row personal-row" ${attr}>
+    <span class="setting-label">💳<span class="personal-what"><span class="personal-name" title="${esc(card.label)}">${esc(card.label)}</span><span class="personal-sites setting-muted" title="${esc(left)}">${card.last4 ? `•••• ${esc(card.last4)} · ` : ''}${esc(`${money(card.remaining, currency)} left`)}</span></span></span>
+    <span class="setting-value"><input class="personal-select personal-limit" type="number" min="0.01" step="${currencyDigits(currency) ? (1 / 10 ** currencyDigits(currency)).toFixed(currencyDigits(currency)) : '1'}" ${attr}
+      value="${esc(fromMinorUnits(card.cap, currency))}" aria-label="${esc(`Limit of ${card.label} (${currency.toUpperCase()})`)}" title="${esc(`Limit (${currency.toUpperCase()}): ${left}`)}" style="width:7em">${personalSharingSelects(card.sharing, attr)}${personalPeopleHtml(card.sharing, attr, card.peopleNames)}</span>
+    <span class="setting-actions"><button type="button" class="btn sm icon-btn danger" ${attr} data-pc-delete aria-label="Remove ${esc(card.label)}" title="Remove">×</button></span>
+  </div>`;
+}
+
+async function hydratePersonalCards(card) {
+  const box = card?.querySelector('.personal-cards');
+  if (!box) return;
+  let cards;
+  try { cards = await api('/api/user/cards'); if (!Array.isArray(cards)) cards = []; }
+  catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
+  box.innerHTML = cards.length ? cards.map(personalCardRow).join('') : '<div class="queue-empty">None yet.</div>';
+  const refresh = () => hydratePersonalCards(card);
+  const save = async (id, body, control) => {
+    if (control) control.disabled = true;
+    try { await api(`/api/user/cards/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }); toast('Saved'); }
+    catch (error) { toast(plainError(error.message), true); }
+    finally { if (control) control.disabled = false; await refresh(); }
+  };
+  const own = (id) => cards.find((candidate) => candidate.id === id);
+  box.querySelectorAll('select[data-sharing]').forEach((select) => select.addEventListener('change', () =>
+    save(select.dataset.pc, { sharing: { [select.dataset.sharing]: select.value } }, select)));
+  box.querySelectorAll('[data-unshare]').forEach((button) => button.addEventListener('click', () => {
+    const people = { ...own(button.dataset.pc)?.sharing?.people };
+    delete people[button.dataset.unshare];
+    void save(button.dataset.pc, { sharing: { people } }, button);
+  }));
+  box.querySelectorAll('.personal-limit').forEach((input) => input.addEventListener('change', () => {
+    const cap = toMinorUnits(input.value, own(input.dataset.pc)?.currency || 'usd');
+    if (!(cap > 0)) { toast('The limit must be more than zero', true); input.value = fromMinorUnits(own(input.dataset.pc)?.cap || 0, own(input.dataset.pc)?.currency || 'usd'); return; }
+    void save(input.dataset.pc, { cap }, input);
+  }));
+  box.querySelectorAll('[data-pc-delete]').forEach((button) => button.addEventListener('click', async () => {
+    if (!confirm(`Remove “${own(button.dataset.pc)?.label || 'this card'}”? Tasks using it lose it at once.`)) return;
+    try { await api(`/api/user/cards/${encodeURIComponent(button.dataset.pc)}`, { method: 'DELETE' }); toast('Removed'); }
+    catch (error) { toast(plainError(error.message), true); }
+    await refresh();
+  }));
+  // Its own Add form, once, after the rows.
+  if (card.querySelector('.personal-card-add')) return;
+  box.insertAdjacentHTML('afterend', `<details class="vault-custom personal-add personal-card-add"><summary>Add</summary>
+    <div class="form-row"><div class="personal-add-row">
+      <input class="pc-label" placeholder="Name, e.g. Visa" aria-label="Card name" />
+      <input class="pc-cap" type="number" min="0.01" step="0.01" placeholder="Limit (USD)" aria-label="Limit (USD)" title="Your budget for it: no task spends past it." />
+      <input class="pc-number" autocomplete="off" inputmode="numeric" placeholder="Card number" aria-label="Card number" />
+      <input class="pc-expiry" autocomplete="off" inputmode="numeric" placeholder="MM/YY" aria-label="Expiry" />
+      <input class="pc-cvc" type="password" autocomplete="off" inputmode="numeric" placeholder="CVC" aria-label="CVC" />
+      <button class="btn primary pc-add" type="button">Add</button>
+    </div></div></details>`);
+  const form = card.querySelector('.personal-card-add');
+  wireCardField(form.querySelector('.pc-number'), formatCardNumber);
+  wireCardField(form.querySelector('.pc-expiry'), formatExpiry);
+  wireCardField(form.querySelector('.pc-cvc'), formatCvc);
+  const add = form.querySelector('.pc-add');
+  add.addEventListener('click', async () => {
+    const field = (name) => form.querySelector(name).value.trim();
+    if (!field('.pc-label')) { form.querySelector('.pc-label').focus(); return; }
+    const expiry = parseExpiry(field('.pc-expiry'));
+    if (!expiry) return toast('Expiry must look like MM/YY', true);
+    add.disabled = true;
+    try {
+      await api('/api/user/cards', { method: 'POST', body: JSON.stringify({ label: field('.pc-label'), cap: toMinorUnits(field('.pc-cap') || 0),
+        details: { number: field('.pc-number'), cvc: field('.pc-cvc'), ...expiry } }) });
+      // The card's details leave the page as soon as they are in the vault.
+      for (const input of form.querySelectorAll('input')) input.value = '';
+      form.open = false;
+      toast('Card added');
+      await refresh();
+    } catch (error) { toast(plainError(error.message), true); }
+    finally { add.disabled = false; }
+  });
+}
+
 function paymentsCard(scope) {
   return `<div class="card" data-payments="${scope}">
     <div class="section-h">Saved cards</div>
@@ -28870,16 +28958,20 @@ function credentialChoices(request, item) {
     passkey: 'loads this passkey into the agent’s browser for one sign-in, up to 3 minutes.',
     session: 'signs the agent’s browser in to this site once; it stays signed in until the site ends the session.',
   })[item?.type] || 'for this one use only.';
+  // A person's own item: "always" is for the asking person's tasks, never everyone's.
+  const person = request.owner ? (request.requester?.name || 'this person') : '';
   return [
     ['once', 'Allow once', once.charAt(0).toUpperCase() + once.slice(1)],
     ['task', 'Allow for this task', `Until this task ends. Other tasks still ask.`, 'primary'],
-    ['always', 'Always allow', `For this task, and from now on a task given ${what} ${request.mode === 'reveal' ? 'sees' : 'uses'} it without asking.`],
+    request.owner
+      ? ['always', `Always for ${person}`, `From now on ${person}’s tasks ${request.mode === 'reveal' ? 'see' : 'use'} ${what} without asking; nobody else’s.`]
+      : ['always', 'Always allow', `For this task, and from now on a task given ${what} ${request.mode === 'reveal' ? 'sees' : 'uses'} it without asking.`],
     ['deny', 'Deny', 'Refuse; the agent is told.'],
   ];
 }
 
 function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = true, inTask = false } = {}) {
-  const itemLabel = (id) => items.find((item) => item.id === id)?.label || id;
+  const itemLabel = (id) => items.find((item) => item.id === id)?.label || requests.find((request) => request.itemId === id)?.label || id;
   const pending = requests.filter((request) => request.status === 'pending');
   const recent = requests.filter((request) => request.status !== 'pending').slice(-historyLimit).reverse();
   const pendingHtml = pending.length
@@ -28890,7 +28982,9 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
       const choices = credentialChoices(request, item);
       const name = request.itemId ? `“${esc(itemLabel(request.itemId))}”` : `a sign-in for ${esc(request.domain || request.name || 'this site')}`;
       // The question in words: what the agent wants to do with what.
+      // A person's own item says whose it is (wiki features/personal-items).
       const title = request.kind === 'reset' ? `${name} didn’t work`
+        : request.ask ? esc(request.ask)
         : request.mode === 'reveal' ? `Show ${name} to the agent?` : `Use ${name} without seeing it?`;
       return `<div class="approval-request${request.dismissed ? ' approval-request-dismissed' : ''}" data-vreq="${esc(request.id)}"${bound ? ` data-vreq-item="${esc(bound.id)}"` : ''}>
         <div class="approval-request-main">
@@ -29555,6 +29649,39 @@ async function hydrateNativeConnections(organizationId) {
   await wireMcpPicker(picker, query);
 }
 
+// Profile → Personal → Apps: a person's own app accounts in every organization
+// they belong to (wiki features/personal-items § App connections). Each stays
+// connected within its organization; a new one is connected there.
+async function hydratePersonalApps(card) {
+  const box = card.querySelector('.personal-apps');
+  if (!box) return;
+  let apps;
+  try { apps = await api('/api/user/connections'); }
+  catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
+  const connectHref = (organizationId) => `${globalRoute('organization', organizationById(organizationId) || currentOrg())}#settings-connections`;
+  box.innerHTML = (apps.length ? apps.map((app) => {
+    const attr = `data-pa="${esc(app.id)}"`;
+    return `<div class="setting-row personal-row" ${attr}>
+      <span class="setting-label"><span class="personal-what"><span class="personal-name" title="${esc(app.label)}">${esc(app.label)}</span><span class="personal-sites setting-muted"><a class="setting-muted" href="${esc(connectHref(app.organizationId))}" data-spa title="${esc(`Connected in ${app.organizationName}`)}">${esc(app.organizationName)}</a>${app.status === 'active' ? '' : ` · ${esc(app.status === 'expired' ? 'needs reconnecting' : app.status)}`}</span></span></span>
+      <span class="setting-value">${personalSharingSelects(app.sharing, attr)}${personalPeopleHtml(app.sharing, attr, app.peopleNames)}</span>
+    </div>`;
+  }).join('') : '<div class="queue-empty">None yet.</div>')
+    + `<div class="setting-row"><span class="setting-value"></span><span class="setting-actions"><a class="btn sm" href="${esc(connectHref(S.organizationId))}" data-spa>Connect an app</a></span></div>`;
+  const save = async (id, sharing, control) => {
+    if (control) control.disabled = true;
+    try { await api(`/api/user/connections/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ sharing }) }); toast('Saved'); }
+    catch (error) { toast(plainError(error.message), true); }
+    finally { if (control) control.disabled = false; await hydratePersonalApps(card); }
+  };
+  box.querySelectorAll('select[data-sharing]').forEach((select) => select.addEventListener('change', () =>
+    save(select.dataset.pa, { [select.dataset.sharing]: select.value }, select)));
+  box.querySelectorAll('[data-unshare]').forEach((button) => button.addEventListener('click', () => {
+    const people = { ...apps.find((app) => app.id === button.dataset.pa)?.sharing?.people };
+    delete people[button.dataset.unshare];
+    void save(button.dataset.pa, { people }, button);
+  }));
+}
+
 // A project's Connected apps: the accounts it owns, and those people shared with it.
 // An account connected here is the project's (its maintainers manage it).
 async function hydrateProjectConnections(proj) {
@@ -29650,6 +29777,125 @@ async function openConnectorEditor(query, changed, app, existing, ownerProjectId
   await changed();
 }
 
+// ── Password managers linked live (wiki features/personal-items § Password
+// managers): rows of linked managers, a Link form, and "Add from" picking a
+// remote item to reference. `scope` says where: a person's own page or a
+// vault card ({ base, query, items: where an item is saved, ownerFor?(link) }).
+const MANAGER_NAMES = { '1password': '1Password', bitwarden: 'Bitwarden' };
+const MANAGER_TIPS = {
+  '1password': 'In 1Password, create a service account (Developer → Service accounts) that can read only the vaults tavya should see, and paste its token. tavya reads an item only when a task uses it, and keeps it only until that task ends, encrypted, to hide it from what the task shows.',
+  bitwarden: 'In Bitwarden Secrets Manager, create a machine account that can read only the projects tavya should see, then an access token for it. The organization ID is in the Secrets Manager address (…/sm/<ID>). tavya reads a secret only when a task uses it, and keeps it only until that task ends, encrypted, to hide it from what the task shows.',
+};
+function managerRowsHtml(links) {
+  const rows = links.map((link) => `<div class="setting-row manager-row" data-pm="${esc(link.id)}">
+    <span class="setting-label"><span class="personal-name">${esc(link.label)}</span></span>
+    <span class="setting-value">${link.label !== MANAGER_NAMES[link.kind] ? `<span class="setting-muted">${esc(MANAGER_NAMES[link.kind] || link.kind)}</span>` : ''}</span>
+    <span class="setting-actions">${link.canManage === false ? '' : `<button type="button" class="btn sm" data-pm-add>Add from ${esc(MANAGER_NAMES[link.kind] || link.kind)}…</button>
+      <button type="button" class="btn sm icon-btn danger" data-pm-unlink aria-label="Unlink ${esc(link.label)}" title="Unlink">×</button>`}</span>
+  </div>`).join('');
+  return `${rows}<div class="setting-row manager-link-row"><span class="setting-label">${links.length ? '' : '<span class="setting-muted">None linked</span>'}</span><span class="setting-value"></span>
+    <span class="setting-actions">${Object.entries(MANAGER_NAMES).map(([kind, name]) =>
+      `<button type="button" class="btn sm" data-pm-link="${kind}">Link ${name}</button>${policyTip(MANAGER_TIPS[kind])}`).join(' ')}</span></div>
+    <div class="manager-link-form" hidden></div>`;
+}
+async function wirePasswordManagers(box, scope, { onAdded } = {}) {
+  if (!box) return;
+  const list = `${scope.base}/password-managers${scope.query || ''}`;
+  let links;
+  try { links = await api(list); }
+  catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
+  const repaint = () => wirePasswordManagers(box, scope, { onAdded });
+  box.innerHTML = managerRowsHtml(links);
+  const form = box.querySelector('.manager-link-form');
+  box.querySelectorAll('[data-pm-link]').forEach((button) => button.addEventListener('click', () => {
+    const kind = button.dataset.pmLink;
+    form.hidden = false;
+    form.innerHTML = `<div class="personal-add-row manager-form-row">
+      <input class="pm-token" type="password" autocomplete="off" placeholder="${kind === '1password' ? 'Service account token' : 'Access token'}" aria-label="${kind === '1password' ? '1Password service account token' : 'Bitwarden machine account access token'}" />
+      ${kind === 'bitwarden' ? `<input class="pm-org" placeholder="Organization ID" aria-label="Bitwarden organization ID" spellcheck="false" />
+        <select class="pm-region" aria-label="Region"><option value="us">US</option><option value="eu">EU</option></select>` : ''}
+      <input class="pm-label" placeholder="${esc(MANAGER_NAMES[kind])}" aria-label="Name" />
+      <button type="button" class="btn primary pm-save">Link</button>
+      <button type="button" class="btn pm-cancel">Cancel</button></div>`;
+    form.querySelector('.pm-token').focus();
+    form.querySelector('.pm-cancel').addEventListener('click', () => { form.hidden = true; form.innerHTML = ''; });
+    const save = form.querySelector('.pm-save');
+    save.addEventListener('click', async () => {
+      const token = form.querySelector('.pm-token').value.trim();
+      if (!token) { form.querySelector('.pm-token').focus(); return; }
+      save.disabled = true;
+      try {
+        await api(list, { method: 'POST', body: JSON.stringify({ kind, token, label: form.querySelector('.pm-label').value.trim() || undefined,
+          ...(kind === 'bitwarden' ? { bitwarden: { organizationId: form.querySelector('.pm-org').value.trim(), region: form.querySelector('.pm-region').value } } : {}) }) });
+        toast('Linked');
+        await repaint();
+      } catch (error) { toast(plainError(error.message), true); save.disabled = false; }
+    });
+  }));
+  const linkOf = (button) => links.find((link) => link.id === button.closest('[data-pm]')?.dataset.pm);
+  box.querySelectorAll('[data-pm-unlink]').forEach((button) => button.addEventListener('click', async () => {
+    const link = linkOf(button);
+    if (!confirm(`Unlink “${link.label}”? Items added from it are deleted too.`)) return;
+    try {
+      const { removedItems } = await api(`${scope.base}/password-managers/${encodeURIComponent(link.id)}${scope.query || ''}`, { method: 'DELETE' });
+      toast(removedItems ? `Unlinked; ${removedItems} item${removedItems === 1 ? '' : 's'} removed` : 'Unlinked');
+      await onAdded?.();
+    } catch (error) { toast(plainError(error.message), true); }
+    await repaint();
+  }));
+  box.querySelectorAll('[data-pm-add]').forEach((button) => button.addEventListener('click', () => pickFromManager(linkOf(button), scope, onAdded)));
+}
+// Pick items of a linked manager to reference: titles, vaults and sites only.
+function pickFromManager(link, scope, onAdded) {
+  const name = MANAGER_NAMES[link.kind] || link.kind;
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay';
+  overlay.innerHTML = `<div class="modal-card manager-picker" role="dialog" aria-modal="true" aria-labelledby="pm-picker-title">
+    <div class="vault-manager-head"><h2 class="vm-title" id="pm-picker-title">Add from ${esc(link.label)}</h2>
+      ${policyTip(`Each item you add is read from ${name} only when a task uses it, and kept only until that task ends, encrypted, to hide it from what the task shows.`)}
+      <span class="vm-spacer"></span><button type="button" class="icon-btn" data-pm-close aria-label="Close">×</button></div>
+    <input class="vault-search pm-query" type="search" placeholder="Search ${esc(name)}…" aria-label="Search ${esc(name)}" />
+    <div class="setting-rows ruled pm-results">Loading…</div>
+  </div>`;
+  document.body.appendChild(overlay);
+  const onKey = (event) => { if (event.key === 'Escape') close(); };
+  const close = () => { overlay.remove(); document.removeEventListener('keydown', onKey); };
+  overlay.addEventListener('click', (event) => { if (event.target === overlay) close(); });
+  overlay.querySelector('[data-pm-close]').addEventListener('click', close);
+  document.addEventListener('keydown', onKey);
+  const results = overlay.querySelector('.pm-results');
+  const query = overlay.querySelector('.pm-query');
+  let timer;
+  const search = async () => {
+    let items;
+    try { items = await api(`${scope.base}/password-managers/${encodeURIComponent(link.id)}/items${scope.query ? `${scope.query}&` : '?'}query=${encodeURIComponent(query.value.trim())}`); }
+    catch (error) { results.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
+    results.innerHTML = items.length ? items.map((item, index) => `<div class="setting-row">
+      <span class="setting-label">${VAULT_TYPE_ICON[item.type] || ''}<span class="personal-name">${esc(item.title)}</span></span>
+      <span class="setting-value setting-muted">${esc([item.vault, ...(item.websites || [])].filter(Boolean).join(' · '))}</span>
+      <span class="setting-actions"><button type="button" class="btn sm" data-pm-pick="${index}">Add</button></span></div>`).join('')
+      : '<div class="queue-empty">Nothing matches.</div>';
+    results.querySelectorAll('[data-pm-pick]').forEach((button) => button.addEventListener('click', async () => {
+      const item = items[Number(button.dataset.pmPick)];
+      button.disabled = true;
+      try {
+        await api(scope.items, { method: 'POST',
+          body: JSON.stringify({ reference: { managerId: link.id, ref: item.ref }, ...(scope.ownerFor ? { ownerProjectId: scope.ownerFor(link) } : {}) }) });
+        button.textContent = 'Added';
+        toast(`Added ${item.title}`);
+        await onAdded?.();
+      } catch (error) { toast(plainError(error.message), true); button.disabled = false; }
+    }));
+  };
+  query.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(search, 250); });
+  query.focus();
+  void search();
+}
+// Profile → Personal → Password managers.
+async function hydratePersonalManagers(card) {
+  await wirePasswordManagers(card.querySelector('.personal-managers'), { base: '/api/user', query: '', items: '/api/user/vault/items' }, { onAdded: hydratePersonalItems });
+}
+
 // The vault card: the organization's (with imports), or a project's — its own
 // credentials, which its maintainers manage, and the organization's it may use.
 function passwordsCard({ projectId } = {}) {
@@ -29663,6 +29909,10 @@ function passwordsCard({ projectId } = {}) {
       ${VAULT_TYPE_ICON['api-key']}<span>Vault credentials</span>
       <span class="vault-manage-count">Loading…</span><span class="vm-chevron" aria-hidden="true">›</span>
     </button>
+
+    <div class="section-sub vault-import-h">Live from a password manager
+      ${policyTip(`Link 1Password or Bitwarden and add items from it: ${siteName()} reads each one from the password manager only when a task uses it, and keeps it only until that task ends, encrypted, to hide it from what the task shows.${projectId ? ' A link made here is this project’s own.' : ''}`)}</div>
+    <div class="setting-rows ruled vault-managers">Loading…</div>
 
     ${projectId ? '' : `<div class="section-sub vault-import-h">Import from a password manager
       ${policyTip(`${siteName()} copies the credentials you pick into its own encrypted vault: a snapshot, not a live link, so agents keep working when the password manager is offline and touch only what you chose.`)}</div>
@@ -30416,6 +30666,9 @@ async function wireVaultCards(organizationId, { projectId } = {}) {
   };
   refreshVaultRequests = renderRequests; // live: a new/resolved approval repaints this list (connectWs)
   await renderItems();
+  // A reference is made where its manager belongs: the organization's, or this project's.
+  void wirePasswordManagers(box.querySelector('.vault-managers'), { base: '/api/vault', query: oq, items: `/api/vault/items${oq}`,
+    ownerFor: (link) => link.owner?.kind === 'project' ? link.owner.projectId : null }, { onAdded: renderItems });
   await renderConnectors();
   await renderRequests();
 }
@@ -32223,6 +32476,169 @@ function profileWalkthroughRow(userId) {
     <span class="setting-actions"><button class="btn sm" type="button" id="profile-reset-onboarding" data-user-id="${esc(userId)}" aria-label="Restart walkthrough">Restart</button></span></div>`;
 }
 
+// ── Profile → Personal: a person's own logins, keys, cards, app accounts
+// and password managers (wiki features/personal-items). Each section is one
+// `.personal-section` the card hydrates; a section's rows save on change.
+const PERSONAL_TIP = 'Yours, in every organization you belong to. Your tasks use them as you choose; anyone else’s task asks you (or your Avatār) first. Nobody else decides, not even an organization’s admins. Leaving an organization takes them with you.';
+const PERSONAL_VISIBILITY = [['organization', 'Visible to my organizations', 'Other members’ tasks see its name, sites and that it is yours (never the secret), and may ask you for it.'],
+  ['private', 'Only my tasks', 'Nobody else’s task sees it at all.']];
+const PERSONAL_OWN_TASKS = [['allow', 'My tasks: allow', 'Your own tasks use it without asking.'], ['ask', 'My tasks: ask', 'Your own tasks ask first, too.']];
+const PERSONAL_DECIDES = [['me', 'I decide', 'Requests come to you.'], ['avatar', 'My Avatār decides', 'Requests go to the Avatār you chose below for that organization (you can still answer). Without one, they come to you.']];
+// The card's other sections: [id, heading, tip, hydrate(card)], each shown
+// once its kind defines its hydrate function (a function declaration, so it
+// may live beside its kind's other console code): it fills `.personal-<id>`.
+function personalSections() {
+  // (`typeof` of a name nothing declares is 'undefined', never an error.)
+  return [
+    ['cards', 'Cards', 'Payment cards of your own. Your tasks spend within each task’s budget as you choose; anyone else’s task asks you (or your Avatār) for every payment, within the card’s limit.',
+      typeof hydratePersonalCards === 'function' ? hydratePersonalCards : undefined],
+    ['apps', 'Apps', 'Your own app accounts (MCP or Composio), in each organization where you connected them.',
+      typeof hydratePersonalApps === 'function' ? hydratePersonalApps : undefined],
+    ['managers', 'Password managers', 'Link 1Password or Bitwarden: tavya fetches a secret from it only when a task uses it, and never keeps a copy.',
+      typeof hydratePersonalManagers === 'function' ? hydratePersonalManagers : undefined],
+  ].filter(([, , , hydrate]) => hydrate);
+}
+
+function personalSharingSelects(sharing, attr) {
+  const select = (key, choices, value) => `<select class="personal-select" ${attr} data-sharing="${key}" aria-label="${esc(key)}" title="${esc(choices.map(([, label, tip]) => `${label}: ${tip}`).join('\n'))}">${
+    choices.map(([v, label]) => `<option value="${v}"${v === value ? ' selected' : ''}>${esc(label)}</option>`).join('')}</select>`;
+  return select('visibility', PERSONAL_VISIBILITY, sharing?.visibility || 'organization')
+    + select('ownTasks', PERSONAL_OWN_TASKS, sharing?.ownTasks || 'allow')
+    + select('decides', PERSONAL_DECIDES, sharing?.decides || 'me');
+}
+// Whose tasks use it without asking ("Always for …"), each removable.
+function personalPeopleHtml(sharing, attr, names = {}) {
+  const people = Object.entries(sharing?.people || {});
+  return people.length ? `<span class="personal-people">${people.map(([userId, mode]) => {
+    const name = names[userId] || 'Someone';
+    return `<span class="chip" title="${esc(`${name}’s tasks ${mode === 'reveal' ? 'see' : 'use'} it without asking`)}">${esc(name)}<button type="button" class="chip-x" ${attr} data-unshare="${esc(userId)}" aria-label="${esc(`Stop letting ${name} use it without asking`)}">×</button></span>`;
+  }).join('')}</span>` : '';
+}
+
+function personalCard() {
+  return `<div class="card" id="profile-personal">
+    <div class="section-h">Personal ${policyTip(PERSONAL_TIP)}</div>
+    <div class="personal-section" data-personal="logins">
+      <div class="section-sub">Logins and keys ${policyTip('Passwords, API keys, SSH keys and .env files of your own. Stored encrypted under your own key; agents use them without seeing them unless you allow it.')}</div>
+      <div class="setting-rows ruled personal-items">Loading…</div>
+      <details class="vault-custom personal-add"><summary>Add</summary>
+        <div class="form-row"><div class="personal-add-row">
+          <select class="pi-type" aria-label="Type">${Object.keys(VAULT_SECRET_LABELS).map((t) => `<option value="${t}">${VAULT_ITEM_TYPE_LABELS[t] || t}</option>`).join('')}</select>
+          <input class="pi-label" placeholder="Name, e.g. GitHub" aria-label="Name" />
+          <input class="pi-domains" placeholder="Sites, e.g. github.com" aria-label="Sites" />
+          <input class="pi-username" placeholder="Username" aria-label="Username" />
+          <input class="pi-secret" type="password" autocomplete="new-password" placeholder="Secret" aria-label="Secret" />
+          <button class="btn primary pi-add" type="button">Add</button>
+        </div></div>
+      </details>
+    </div>
+    ${personalSections().map(([id, heading, tip]) => `<div class="personal-section" data-personal="${esc(id)}">
+      <div class="section-sub">${esc(heading)} ${policyTip(tip)}</div><div class="setting-rows ruled personal-${esc(id)}">Loading…</div></div>`).join('')}
+    <div class="personal-section" data-personal="avatars">
+      <div class="section-sub">My Avatār ${policyTip('Where an item says “My Avatār decides”, this Avatār answers requests for it in that organization. Only your own Avatārs that can review can be chosen.')}</div>
+      <div class="setting-rows personal-avatars">Loading…</div>
+    </div>
+  </div>`;
+}
+
+function personalItemRow(item) {
+  const sites = [...(item.domains || []), item.username].filter(Boolean).join(' · ');
+  const attr = `data-pi="${esc(item.id)}"`;
+  return `<div class="setting-row personal-row" ${attr}>
+    <span class="setting-label">${VAULT_TYPE_ICON[item.type] || ''}<span class="personal-what"><span class="personal-name" title="${esc(item.label)}">${esc(item.label)}</span>${sites ? `<span class="personal-sites setting-muted" title="${esc(sites)}">${esc(sites)}</span>` : ''}</span></span>
+    <span class="setting-value">${personalSharingSelects(item.sharing, attr)}${personalPeopleHtml(item.sharing, attr, item.peopleNames)}</span>
+    <span class="setting-actions">
+      ${item.fields?.length ? `<button type="button" class="btn sm icon-btn" ${attr} data-pi-reveal aria-label="Show ${esc(item.label)}" title="Show the secret">👁</button>` : ''}
+      <button type="button" class="btn sm icon-btn danger" ${attr} data-pi-delete aria-label="Delete ${esc(item.label)}" title="Delete">×</button>
+    </span>
+  </div>`;
+}
+
+async function hydratePersonalItems() {
+  const box = $('#profile-personal .personal-items');
+  if (!box) return;
+  let items;
+  try { items = await api('/api/user/vault/items'); if (!Array.isArray(items)) items = []; }
+  catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
+  box.innerHTML = items.length ? items.map(personalItemRow).join('') : '<div class="queue-empty">None yet.</div>';
+  const save = async (id, body, control) => {
+    if (control) control.disabled = true;
+    try { await api('/api/user/vault/items', { method: 'POST', body: JSON.stringify({ id, ...body }) }); toast('Saved'); }
+    catch (error) { toast(plainError(error.message), true); }
+    finally { if (control) control.disabled = false; await hydratePersonalItems(); }
+  };
+  box.querySelectorAll('select[data-sharing]').forEach((select) => select.addEventListener('change', () =>
+    save(select.dataset.pi, { sharing: { [select.dataset.sharing]: select.value } }, select)));
+  box.querySelectorAll('[data-unshare]').forEach((button) => button.addEventListener('click', () => {
+    const item = items.find((candidate) => candidate.id === button.dataset.pi);
+    const people = { ...item?.sharing?.people };
+    delete people[button.dataset.unshare];
+    void save(button.dataset.pi, { sharing: { people } }, button);
+  }));
+  box.querySelectorAll('[data-pi-reveal]').forEach((button) => button.addEventListener('click', async () => {
+    try {
+      const { value } = await api(`/api/user/vault/items/${encodeURIComponent(button.dataset.pi)}/reveal`, { method: 'POST', body: '{}' });
+      await navigator.clipboard?.writeText(value);
+      toast('Copied to the clipboard');
+    } catch (error) { toast(plainError(error.message), true); }
+  }));
+  box.querySelectorAll('[data-pi-delete]').forEach((button) => button.addEventListener('click', async () => {
+    const item = items.find((candidate) => candidate.id === button.dataset.pi);
+    if (!confirm(`Delete “${item?.label || 'this item'}”? Tasks using it lose it at once.`)) return;
+    try { await api(`/api/user/vault/items/${encodeURIComponent(button.dataset.pi)}`, { method: 'DELETE' }); toast('Deleted'); }
+    catch (error) { toast(plainError(error.message), true); }
+    await hydratePersonalItems();
+  }));
+}
+
+async function hydratePersonalAvatars() {
+  const box = $('#profile-personal .personal-avatars');
+  if (!box) return;
+  let organizations;
+  try { ({ organizations = [] } = await api('/api/user/personal-avatars') ?? {}); }
+  catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
+  box.innerHTML = organizations.length ? organizations.map((org) => `<div class="setting-row">
+    <span class="setting-label">${esc(org.name)}</span>
+    <span class="setting-value">${org.candidates.length ? `<select class="personal-select" data-avatar-org="${esc(org.organizationId)}" aria-label="${esc(`Avatār deciding for you in ${org.name}`)}">
+      <option value="">None: ask me</option>${org.candidates.map((candidate) => `<option value="${esc(candidate.id)}"${candidate.id === org.avatarId ? ' selected' : ''}>${esc(candidate.name)}${candidate.num != null ? ` #${candidate.num}` : ''}</option>`).join('')}
+    </select>` : `<span class="setting-muted" title="Save a task as an Avatār that can be forked as a Reviewer, then choose it here.">No Avatār of yours yet</span>`}</span>
+  </div>`).join('') : '<div class="queue-empty">No organizations yet.</div>';
+  box.querySelectorAll('select[data-avatar-org]').forEach((select) => select.addEventListener('change', async () => {
+    select.disabled = true;
+    try {
+      await api('/api/user/personal-avatars', { method: 'PUT', body: JSON.stringify({ organizationId: select.dataset.avatarOrg, avatarId: select.value || null }) });
+      toast('Saved');
+    } catch (error) { toast(plainError(error.message), true); await hydratePersonalAvatars(); }
+    finally { select.disabled = false; }
+  }));
+}
+
+function wirePersonalCard() {
+  const card = $('#profile-personal');
+  if (!card) return;
+  const add = card.querySelector('.pi-add');
+  add?.addEventListener('click', async () => {
+    const type = card.querySelector('.pi-type').value;
+    const label = card.querySelector('.pi-label').value.trim();
+    const secret = card.querySelector('.pi-secret').value;
+    if (!label) { card.querySelector('.pi-label').focus(); return; }
+    const field = VAULT_SECRET_LABELS[type]?.[0]?.[0];
+    add.disabled = true;
+    try {
+      await api('/api/user/vault/items', { method: 'POST', body: JSON.stringify({ type, label,
+        domains: card.querySelector('.pi-domains').value, username: card.querySelector('.pi-username').value.trim() || undefined,
+        ...(secret && field ? { secrets: { [field]: secret } } : {}) }) });
+      for (const input of card.querySelectorAll('.personal-add input')) input.value = '';
+      toast('Added');
+      await hydratePersonalItems();
+    } catch (error) { toast(plainError(error.message), true); }
+    finally { add.disabled = false; }
+  });
+  void hydratePersonalItems();
+  void hydratePersonalAvatars();
+  for (const [, , , hydrate] of personalSections()) void hydrate(card);
+}
+
 function profileView() {
   if (S.profileUserId && S.profileUserId !== S.user?.id) {
     if (!S.installationAccess) return '<div class="empty">Profile unavailable</div>';
@@ -32310,6 +32726,7 @@ function profileView() {
         </div>
       </div>
     </div>` : ''}
+    ${u ? personalCard() : ''}
     <div class="card" id="profile-preferences">
       <div class="section-h">Preferences</div>
       <div class="setting-rows">
@@ -32710,6 +33127,7 @@ function wireProfileView() {
   wireThisApp().catch(() => {});
   wirePhoneApp().catch(() => {});
   void hydrateProfilePlans();
+  wirePersonalCard();
   void hydrateAppGrants();
   void hydrateChatLinks();
   hydrateProfileGithub();

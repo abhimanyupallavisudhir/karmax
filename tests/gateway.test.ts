@@ -2209,6 +2209,8 @@ describe('gateway HTTP API (real server end-to-end)', () => {
       username: 'buyer@example.com',
       fields: ['password'],
       policy: { use: 'auto', reveal: 'never' },
+      // Whose it is (wiki features/personal-items § Resolution): the organization's.
+      owner: { kind: 'organization' },
     }]);
     expect(JSON.stringify(available)).not.toContain('granted-secret');
     expect(available.map((item: any) => item.id)).not.toContain(hidden.id);

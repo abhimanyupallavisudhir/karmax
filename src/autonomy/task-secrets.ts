@@ -17,6 +17,9 @@ import type { PaymentRegistry } from './payments.js';
  *    connection, per-world service value or model key the task received;
  *  - `card:<cardId>` — a payment card filled for the task (resolved through its
  *    payment rail, since an issuer's card is not in the vault);
+ *    (A value read live from a password manager is kept for the task that used
+ *    it as such a handle, `reference-use:<intent>:…`, until the task ends:
+ *    vault-items.ts keepForTask, so scrubbing never depends on the manager.)
  *  - `task:<intentId>` — everything another task received, for a fork that
  *    carries that task's conversation.
  *
@@ -39,7 +42,7 @@ type RefStore = {
  * one conversation (the Confirm agent's session is the intent's), so what one
  * received is scrubbed from all of them, and a turn finds them under the
  * intent it already knows, with no extra read. */
-async function intentOf(store: Pick<RefStore, 'getTask'>, taskId: string): Promise<string> {
+export async function intentOf(store: Pick<RefStore, 'getTask'>, taskId: string): Promise<string> {
   return (store.getTask ? (await store.getTask(taskId))?.intentId : undefined) ?? taskId;
 }
 

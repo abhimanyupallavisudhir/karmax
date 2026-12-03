@@ -1,3 +1,4 @@
+import { LIST_PAYMENTS_DESCRIPTION, REQUEST_SPEND_DESCRIPTION } from '../domain/payment-tools.js';
 import { boundedExec } from '../world/bounded-exec.js';
 import { currentTiming, timed, withTiming } from '../timing/index.js';
 import { PlatformToolContext } from './types.js';
@@ -337,6 +338,11 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     },
   },
   {
+    name: 'list_payments',
+    description: LIST_PAYMENTS_DESCRIPTION,
+    parameters: { type: 'object', properties: {} },
+  },
+  {
     name: 'read_task_file',
     description: READ_TASK_FILE,
     parameters: {
@@ -380,15 +386,14 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'request_spend',
-    description:
-      'Reserve authorization to pay with a permitted project/organization card. Amount in the smallest unit of the card\'s currency (cents for USD, whole yen for JPY; the task\'s payment context gives each scale). Returns granted, needs_approval, needs_funding, or denied. If not granted, stop and report — the human will raise the card limit or approve, then you can retry.',
+    description: REQUEST_SPEND_DESCRIPTION,
     parameters: {
       type: 'object',
       properties: {
         amount: { type: 'number', description: 'Amount in the smallest unit of the card\'s currency, e.g. 1250 for 12.50 USD or 1250 for 1,250 JPY.' },
         card_id: { type: 'string', description: 'Optional card id, as an alternative to card_name.' },
         card_name: { type: 'string', description: 'Name of the card to use (unique within the organization). Follow the user’s instructions about which card to use.' },
-        merchant: { type: 'string' },
+        merchant: { type: 'string', description: 'The checkout’s domain, e.g. shop.example.com (or its https URL); nothing else.' },
         why: { type: 'string', description: 'Why this purchase is needed (shown to the human).' },
       },
       required: ['amount', 'why'],
@@ -416,12 +421,12 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     },
   },
   {
-    name: 'list_connections', description: 'List the app accounts this task can use now; tokens stay server-side. For an app not listed, call request_connection: the user may already have it connected and only needs to allow it.',
+    name: 'list_connections', description: 'List the app accounts this task can use now (usable: true), and people’s own accounts it may ask for (usable: false); tokens stay server-side. Each account says whose it is (owner: a project, or a person — you: true when it is the person this task acts for). For an app not listed, call request_connection: the user may already have it connected and only needs to allow it.',
     parameters: { type: 'object', properties: {} },
   },
   {
-    name: 'request_connection', description: 'Request access to an app for this task. Prefer a native MCP server: pass mcp as its MCP Registry name (e.g. com.example/gmail, find one with GET /api/mcp/registry?search=) or its public HTTPS URL; Google’s own Workspace servers, not in the Registry, are https://gmailmcp.googleapis.com/mcp/v1 (likewise drivemcp, calendarmcp, docsmcp, sheetsmcp, slidesmcp, chatmcp, tasksmcp). Use toolkit (a Composio slug such as gmail or googlecalendar) only as the fallback when no suitable remote MCP server exists. The user allows an account they already connected or signs in; a Connect button appears in this task and it resumes automatically. Continue independent work; you may end your turn while it is pending, and the task resumes once it is connected. Reuse accounts from list_connections. When one falls short (the provider refuses for a missing permission or scope, or access was withdrawn), pass reconnect as its connection id instead, with why naming what is missing: its owner signs in again and the same account gets the new sign-in. A sign-in that did not finish keeps its card in the task for another try: do not request the app again because an attempt expired (a repeat only refreshes that card, answered refreshed: true).',
-    parameters: { type: 'object', properties: { mcp: { type: 'string' }, toolkit: { type: 'string' }, reconnect: { type: 'string', description: 'A connection id from list_connections to have signed in again.' }, why: { type: 'string' } }, required: ['why'] },
+    name: 'request_connection', description: 'Request access to an app for this task. Prefer a native MCP server: pass mcp as its MCP Registry name (e.g. com.example/gmail, find one with GET /api/mcp/registry?search=) or its public HTTPS URL; Google’s own Workspace servers, not in the Registry, are https://gmailmcp.googleapis.com/mcp/v1 (likewise drivemcp, calendarmcp, docsmcp, sheetsmcp, slidesmcp, chatmcp, tasksmcp). Use toolkit (a Composio slug such as gmail or googlecalendar) only as the fallback when no suitable remote MCP server exists. The user allows an account they already connected or signs in; a Connect button appears in this task and it resumes automatically. Continue independent work; you may end your turn while it is pending, and the task resumes once it is connected. Reuse accounts from list_connections. When one falls short (the provider refuses for a missing permission or scope, or access was withdrawn), pass reconnect as its connection id instead, with why naming what is missing: its owner signs in again and the same account gets the new sign-in. A sign-in that did not finish keeps its card in the task for another try: do not request the app again because an attempt expired (a repeat only refreshes that card, answered refreshed: true). By app, tavya picks the account: this task\'s own, then its person\'s, then the project\'s, and only if none of those another member\'s that they show their organization; a person\'s own account is allowed by that person (or their Avatār) alone. Pass connection as an account id from list_connections only when you mean that very account.',
+    parameters: { type: 'object', properties: { mcp: { type: 'string' }, toolkit: { type: 'string' }, reconnect: { type: 'string', description: 'A connection id from list_connections to have signed in again.' }, connection: { type: 'string', description: 'An account id from list_connections (a person’s, usable: false) to ask for that very account.' }, why: { type: 'string' } }, required: ['why'] },
   },
   {
     name: 'search_connection_tools', description: 'Search tools and input schemas for a connected account. Use the exact returned tool slug and schema with execute_connection_tool.',
@@ -442,7 +447,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'list_credentials',
     description:
-      'List the accounts and other vault credentials this task is authorized to use, or with query search the whole vault, including items not granted yet (granted: false; get, fill or request them by item id and the human is asked). Query words match label, domains, username and tags, e.g. "aws" or "github totp". Returns non-secret metadata: item id, label, type, domains, username, stored field names, effective use/reveal policy. Search before concluding a credential is missing: a one-time-code seed is often its own item, such as "totp/aws", with no domains.',
+      'List the accounts and other vault credentials this task is authorized to use, or with query search the whole vault, including items not granted yet (granted: false; get, fill or request them by item id and the human is asked). Query words match label, domains, username and tags, e.g. "aws" or "github totp". Returns non-secret metadata: item id, label, type, domains, username, stored field names, effective use/reveal policy. Search before concluding a credential is missing: a one-time-code seed is often its own item, such as "totp/aws", with no domains. Each item says whose it is (owner: the organization, a project, or a person — you: true when it is the person this task acts for). A person\'s own item is decided by that person (or their Avatār) alone: name it by item id only when you mean theirs; by site, the task\'s own person\'s, the project\'s and the organization\'s come before anyone else\'s.',
     parameters: {
       type: 'object',
       properties: {
@@ -1599,6 +1604,7 @@ export function platformToolHandlers(
       const id = encodeURIComponent(String(args?.id ?? ''));
       return wikiToolAnswer(await platformRequest('GET', `/api/${scope}/${id}/wiki/search?q=${encodeURIComponent(String(args?.query ?? ''))}${wikiVersionQuery(args)}`));
     },
+    async list_payments() { return JSON.stringify(await platformRequest('GET', '/api/cards')); },
     async read_task_file(args) {
       return taskFileToolAnswer('read', await platformRequest('GET', taskFilesRoute(args?.task, `/read${taskFilesQuery(args, ['path', 'attempt', 'offset', 'limit'])}`)));
     },
@@ -1637,7 +1643,7 @@ export function platformToolHandlers(
       }));
     },
     async list_connections() { return JSON.stringify(await platformRequest('GET', '/api/connections')); },
-    async request_connection(args) { return JSON.stringify(await platformRequest('POST', '/api/connections/request', { mcp: args?.mcp, toolkit: args?.toolkit, reconnect: args?.reconnect, why: args?.why })); },
+    async request_connection(args) { return JSON.stringify(await platformRequest('POST', '/api/connections/request', { mcp: args?.mcp, toolkit: args?.toolkit, reconnect: args?.reconnect, connection: args?.connection, why: args?.why })); },
     async search_connection_tools(args) { return JSON.stringify(await platformRequest('GET', `/api/connections/${encodeURIComponent(String(args?.connection_id ?? ''))}/tools?search=${encodeURIComponent(String(args?.search ?? ''))}`)); },
     async execute_connection_tool(args) { return JSON.stringify(await platformRequest('POST', `/api/connections/${encodeURIComponent(String(args?.connection_id ?? ''))}/execute`, { tool: args?.tool, arguments: args?.arguments })); },
     async read_connection_resource(args) {

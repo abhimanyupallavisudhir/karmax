@@ -4047,8 +4047,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         : '';
       const paymentService = deps.payments ? new BudgetService(store, deps.paymentRegistry ?? deps.payments) : undefined;
       const paymentParticipant = args.participant ?? defaultParticipant(args.role);
-      const paymentCards = (await paymentService?.cards({ projectId: args.task.projectId, taskId: args.taskId,
-        capabilities: args.task.grant, participant: paymentParticipant })) ?? [];
+      const paymentCtx = { projectId: args.task.projectId, taskId: args.taskId, capabilities: args.task.grant, participant: paymentParticipant };
+      // The cards it may pay with, in the order request_spend picks them, each saying whose it is.
+      const paymentOwners = new Map(((await paymentService?.describeCards(paymentCtx)) ?? []).map(({ card, owner }) => [card.id, owner]));
+      const paymentCards = ((await paymentService?.cards(paymentCtx)) ?? []).map((card) => ({ ...card, owner: paymentOwners.get(card.id) }));
       // This agent's own cards and budget: the task's, narrowed by its authority.
       const paymentPolicy = (await paymentService?.participantPolicy(args.task.projectId, args.taskId, paymentParticipant));
       const paymentContext = paymentPromptContext(paymentCards, paymentPolicy,
@@ -4696,7 +4698,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                   capabilities: effective,
                   participant,
                 },
-                onSpend: async (req: any, outcome: any) => { await record(args.taskId, 'spend.requested', { ...req, status: outcome.status, reason: outcome.reason }); },
+                onSpend: async (req: any, outcome: any) => {
+                  await record(args.taskId, 'spend.requested', { ...req, status: outcome.status, reason: outcome.reason,
+                    ...(outcome.requestId ? { requestId: outcome.requestId } : {}), ...(outcome.ownerUserId ? { ownerUserId: outcome.ownerUserId } : {}) });
+                  // A person's card asks its owner (or their Avatār): the gateway routes it (wiki features/personal-items § Cards).
+                  if (outcome.ownerUserId && outcome.status === 'needs_approval' && outcome.requestId && token)
+                    await turnPlatformRequest({ token, method: 'POST', path: `/api/payments/requests/${encodeURIComponent(outcome.requestId)}/route`, signal })
+                      .catch(async (error: unknown) => { await record(args.taskId, 'spend.route-failed', { requestId: outcome.requestId, error: error instanceof Error ? error.message : String(error) }); });
+                },
                 fillPaymentCard: async (fill: {
                   requestId: string;
                   selectors: import('../autonomy/card-fill.js').CardFillSelectors;

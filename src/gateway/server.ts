@@ -43,7 +43,7 @@ import { OAuthRoutes, appGrantRouteCapability } from './oauth-routes.js';
 import { publicModelFetch, publicUrl } from '../mcp/connections/http.js';
 import { sharingPolicy, currentShare, createShare, revokeShare, publicShare, publicConversationHtml } from './conversation-sharing.js';
 import http from 'node:http';
-import { ServiceConnections, ConnectionError, type ServiceConnection } from '../integrations/service-connections.js';
+import { ServiceConnections, ConnectionError, accountSharing, type ServiceConnection } from '../integrations/service-connections.js';
 import { scopeLabels } from '../domain/oauth-scopes.js';
 import { ELICITATION_PREFIX, McpElicitations, type McpElicitation } from '../platform/mcp-elicitations.js';
 import { CONNECTION_CARD, OPEN_CONNECTION } from '../integrations/connection-requests.js';
@@ -54,7 +54,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { WebSocket as WebSocketClient, WebSocketServer } from 'ws';
 import type { Client } from '@temporalio/client';
-import { KarmaxApi, CapabilityError, ValidationError } from '../platform/api.js';
+import { KarmaxApi, CapabilityError, NotFoundError, ValidationError } from '../platform/api.js';
 import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PushSubscriptionRecord, TaskRecord, TaskView, WorldProviderConnection } from '../domain/types.js';
 import { BRAND_FILES, brandIconOf, isBrandIcon, isSkin, isTaskList, siteNameError, siteNameOf, skinOf, taskListOf, BRAND } from '../domain/brand.js';
 import { Store } from '../store/db.js';
@@ -121,6 +121,9 @@ import type { IdentityService } from '../auth/identity.js';
 import type { RepositoryFiles } from '../store/project-environment.js';
 import { AuthorizationGrantError, ORGANIZATION_GRANT_CEILING, type AuthorizationService } from '../platform/authorization.js';
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, type OwnerPower } from '../platform/owner-authority.js';
+import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } from '../platform/personal-owner.js';
+import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
+import { DEFAULT_SHARING, normalizeSharing, sharingShows, widensSharing, type OwnerView } from '../domain/personal-items.js';
 import { TOOL_CAPABILITY, CAPABILITY_GROUPS, OWN_TASK_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, type Capability, type KnownCapability } from '../platform/capabilities.js';
 import { PLATFORM_API_CATALOG } from '../platform/catalog.js';
 import { EXPLANATIONS_ENABLED, RESOLVE_AGENT_ENABLED } from '../config/features.js';
@@ -171,7 +174,8 @@ import { deleteModelGateway, GATEWAY_PROXY_PATH, modelGatewaysView, saveModelGat
 import { proxyModelGateway } from './model-gateway-proxy.js';
 import type { Effort } from '../agent/effort.js';
 import { credPolicyKey, gatherCredentialSources, parsePolicy, readPolicyLayers, remapCredentialPolicy } from '../platform/credential-sources.js';
-import { ITEM_FIELDS, VaultItems, itemHandle, relatedVaultItems, searchVaultItems, weakensProtection } from '../autonomy/vault-items.js';
+import { ITEM_FIELDS, VaultItems, itemHandle, loosensPolicy, relatedVaultItems, searchVaultItems, weakensProtection } from '../autonomy/vault-items.js';
+import { MANAGER_NAMES, browseManager, getManager, linkManager, listManagers, managerView, unlinkManager } from '../autonomy/password-managers.js';
 import { INSTALLATION_SCOPE, organizationScope } from '../autonomy/vault-keys.js';
 import { pushEndpointAllowed, pushKeyBytes } from '../collaboration/web-push.js';
 import type { CredentialAccessRequest } from '../autonomy/vault-items.js';
@@ -181,10 +185,10 @@ import { AuthorizationRequests } from '../platform/authorization-requests.js';
 import { RepositoryAccessRequests } from '../integrations/repository-access.js';
 import { inheritPersonalGithubProfile } from '../autonomy/git-profiles.js';
 import { actorPrincipal, identityAuditDetail, requireHumanSubject, requireInteractiveHuman,
-  resolveCallerIdentity } from '../platform/identity.js';
+  resolveCallerIdentity, type CallerIdentity } from '../platform/identity.js';
 import { DEFAULT_EXPLANATION_SETTINGS, explanationProvider, knownProviderEndpoint, normalizeExplanationSettings,
   requestExplanation, type ExplanationSettings } from '../agent/explanation.js';
-import { avatarCallableBy } from '../platform/avatars.js';
+import { avatarAllows, avatarCallableBy } from '../platform/avatars.js';
 import { AccountErasureService, ErasureError } from '../privacy/account-erasure.js';
 import { hostedOnboardingKey, hostedOnboardingRequired, hostedOnboardingStatus, parseHostedOnboardingRecord,
   parseHostedOnboardingDisplay, type HostedOnboardingFacts } from './hosted-onboarding.js';
@@ -283,6 +287,11 @@ export interface GatewayDeps {
 export function routeCapability(method: string, p: string, url?: URL): KnownCapability | 'none' | undefined {
   const read = method === 'GET';
   if (p === '/api/connections/config') return read ? 'credential:read' : 'settings:write';
+  // Allowing (or ignoring) a request for a person's account is its owner's (or
+  // their Avatār's) whatever their level (wiki features/personal-items): the
+  // handler checks who decides; an Ignore otherwise needs the asking task's
+  // edit authority or its project's maintainers', checked there too.
+  if (/^\/api\/connections\/[^/]+\/(?:allow|dismiss)$/.test(p)) return 'none';
   if (p.startsWith('/api/connections')) return p.endsWith('/execute') || p.endsWith('/resources/read') || p === '/api/connections/request' ? 'connection:use' : 'credential:read';
   if (/^\/api\/organizations\/[^/]+\/conversation-sharing$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   if (/^\/api\/organizations\/[^/]+\/early-access$/.test(p)) return read ? 'organization:read' : 'organization:edit';
@@ -317,6 +326,16 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // organization credential grant and must remain editable after they join a
   // project only as a Developer (or before they join any project at all).
   if (/^\/api\/user\/(?:git-profiles|github-accounts)(?:\/|$)/.test(p)) return 'none';
+  // A person's own items and who decides for them (wiki features/personal-items):
+  // theirs whatever their level anywhere; the handler takes the human subject.
+  if (/^\/api\/user\/vault\/items(?:\/[^/]+(?:\/reveal)?)?$/.test(p) || p === '/api/user/personal-avatars') return 'none';
+  if (/^\/api\/user\/connections(?:\/[^/]+)?$/.test(p)) return 'none';
+  if (/^\/api\/user\/password-managers(?:\/[^/]+(?:\/items)?)?$/.test(p)) return 'none';
+  if (/^\/api\/user\/cards(?:\/[^/]+)?$/.test(p)) return 'none';
+  // A spend is decided by who decides its card: payment:write for an
+  // organization's or project's, only its owner for a person's (the handler checks).
+  if (/^\/api\/payments\/requests\/[^/]+\/(?:approve|deny|route)$/.test(p)
+    || /^\/api\/organizations\/[^/]+\/payments\/requests\/[^/]+\/(?:approve|deny)$/.test(p)) return 'none';
   // A person's own chat accounts (src/integrations/chat-links.ts): the handler
   // takes the human subject; linking needs the person themself.
   if (p === '/api/chat-links' || p === '/api/chat-links/pending' || /^\/api\/user\/chat-links(?:\/[^/]+)?$/.test(p)) return 'none';
@@ -428,12 +447,17 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (p === '/api/vault/store' || p === '/api/vault/passkey/save' || p === '/api/vault/session/save') return 'vault:store';
   // Deciding a credential request is credential:write, checked in the handler,
   // which also lets a sub-task's parent decline one (src/platform/sub-task-asks.ts).
-  if (/^\/api\/vault\/requests\/[^/]+\/resolve$/.test(p)) return 'credential:read';
+  // A person's own item is decided by them whatever their level (wiki
+  // features/personal-items), so the handler checks credential:read itself
+  // for everything else.
+  if (/^\/api\/vault\/requests\/[^/]+\/resolve$/.test(p)) return 'none';
   if (p === '/api/vault/import/bitwarden') return 'credential:write';
   // A project's own items are its settings (owner-authority.ts): the handler
   // then checks the item is that project's, or that the caller holds the
   // organization's vault authority for it.
   if (p.startsWith('/api/vault/items')) return read ? 'credential:read' : url?.searchParams.get('projectId') ? 'project:settings:write' : 'credential:write';
+  // Linked password managers (password-managers.ts): as the items they back.
+  if (p.startsWith('/api/vault/password-managers')) return read ? 'credential:read' : url?.searchParams.get('projectId') ? 'project:settings:write' : 'credential:write';
   // Connectors: describe is read; connect/sync/config/write-back are admin.
   if (p.startsWith('/api/vault/connectors')) return read ? 'credential:read' : 'credential:write';
   if (p.startsWith('/api/vault')) return 'credential:read';
@@ -1533,11 +1557,22 @@ export class Gateway {
       approvalRequests: count?.notify || undefined, pendingDecisions: count?.pending || undefined };
   }
 
-  private async credentialRequestView(request: CredentialAccessRequest, organizationId: string): Promise<CredentialAccessRequest> {
+  private async credentialRequestView(request: CredentialAccessRequest, organizationId: string, readerUserId?: string): Promise<CredentialAccessRequest> {
     const task = (await this.deps.store.getTask(request.taskId));
     const project = task && (await this.deps.store.getProject(task.projectId));
     if (!task || project?.organizationId !== organizationId) return request;
-    return { ...(await withDecisionMaker(this.deps.store, request)), task: { id: task.id, ...(task.num != null ? { num: task.num } : {}),
+    // A person's item: whose it is, and the ask in words (wiki features/personal-items).
+    const found = request.ownerUserId && request.itemId
+      ? await new VaultItems(this.deps.store, undefined, undefined, organizationId).decisionItem(request.itemId).catch(() => undefined) : undefined;
+    // Only my tasks: nobody but its owner learns even its name.
+    const personal = found && found.ownerUserId !== readerUserId && normalizeSharing(found.sharing).visibility === 'private'
+      ? { ...found, label: 'a private item', domains: [] } : found;
+    if (personal !== found) request = { ...request, name: undefined, domain: undefined };
+    const requester = personal?.ownerUserId ? await this.deps.store.taskPersonUserId(task.id) : undefined;
+    const owner = personal?.ownerUserId ? { owner: { userId: personal.ownerUserId, name: (await this.deps.store.userDisplayName(personal.ownerUserId)) ?? 'a member' },
+      ...(requester ? { requester: { userId: requester, name: (await this.deps.store.userDisplayName(requester)) ?? 'a member' } } : {}),
+      ask: await personalRequestTitle(this.deps.store, task.id, request.mode, personal.ownerUserId, personal.label, personal.type), label: personal.label } : {};
+    return { ...(await withDecisionMaker(this.deps.store, request)), ...owner, task: { id: task.id, ...(task.num != null ? { num: task.num } : {}),
       title: task.title, projectId: task.projectId } };
   }
 
@@ -6644,8 +6679,12 @@ export class Gateway {
         const task = await store.getTask(elicitationMatch[1]!);
         if (!task || !(await this.deps.tokens.check(token, 'task:read', { projectId: task.projectId })).ok) return this.json(res, 404, { error: 'Task not found' });
         // A person reads it as one of those it asks (or not); an agent, by the agents' rule (wiki features/mcp-elicitation § Who answers).
+        // An Avatār's principal alone proves nothing (every fork of it has it, whoever
+        // started it): only a fork tavya started to decide answers as the Avatār.
+        const decisionFork = authRecord.kind !== 'human' && authRecord.principal.startsWith('avatar:') && authRecord.taskId && authRecord.taskId !== '*'
+          && (await store.getTask(authRecord.taskId))?.params?._avatarRole === 'decide';
         const agentReader = authRecord.kind !== 'human' && authRecord.taskId && authRecord.taskId !== '*'
-          ? { taskId: authRecord.taskId, ...(authRecord.principal.startsWith('avatar:') ? { avatarId: authRecord.principal.slice(7) } : {}) } : undefined;
+          ? { taskId: authRecord.taskId, ...(decisionFork ? { avatarId: authRecord.principal.slice(7) } : {}) } : undefined;
         const reader = agentReader ?? callerIdentity.humanSubject?.userId;
         if (!elicitationMatch[2] && method === 'GET')
           return this.json(res, 200, await Promise.all((await service.records(task.id)).map((record) => service.view(record, reader))));
@@ -7797,33 +7836,11 @@ export class Gateway {
           const organizationId = task ? (await store.getProject(task.projectId))?.organizationId : undefined;
           if (!request || request.taskId !== taskId || request.organizationId !== organizationId)
             return this.json(res, 404, { error: 'spend request not found for this task' });
-          const paymentPermission = (await this.deps.tokens.check(token, 'payment:write',
-            { organizationId, projectId: task?.projectId, taskId }));
-          if (!paymentPermission.ok)
-            return this.json(res, 403, { error: paymentPermission.reason ?? 'missing capability payment:write' });
-          if (!this.deps.paymentRegistry && !this.deps.payments)
-            return this.json(res, 503, { error: 'payments are unavailable' });
-          const { BudgetService } = await import('../autonomy/payments.js');
-          const budget = new BudgetService(store, this.deps.paymentRegistry ?? this.deps.payments!);
-          const waiting = ['pending_approval', 'needs_funding'].includes(request.status);
-          const principal = actorPrincipal(callerIdentity.actor);
-          // Either answers a request already decided with its outcome, changing nothing.
-          const result = action.operation === 'deny'
-            ? (await budget.deny(request.id, principal))
-            : await budget.approve(request.id, principal);
-          // A page that still showed the buttons (another tab, a second click)
-          // tells the agent nothing twice (#960).
-          if (!waiting) return this.json(res, 200, { kind: 'payment', result, resumed: false, alreadyResolved: true });
-          let resumed = false;
-          if (result.status === 'granted') {
-            resumed = await api.signalTask(token, taskId, 'followUp',
-              `Payment request ${request.id} is approved and ready. Continue the purchase using the same request.`)
-              .then(() => true, () => false);
-          }
-          // Its buttons are settled now (withSpendResolutions): every open page re-reads.
-          // This POST sends no change notice (task:review:execute), so an event carries it.
-          await this.emitTaskEvent({ taskId, type: 'review.updated', ts: Date.now(), payload: { requestId: request.id } });
-          return this.json(res, 200, { kind: 'payment', result, resumed });
+          // Who decides it is its card's (decideSpend); a page that still showed
+          // the buttons (another tab, a second click) tells the agent nothing twice (#960).
+          const decided = await this.decideSpend(token, authRecord!, callerIdentity, request,
+            action.operation === 'deny' ? 'deny' : 'approve', { always: action.operation === 'always' });
+          return this.json(res, decided.status, decided.status === 200 ? { kind: 'payment', ...decided.body } : decided.body);
         }
         const handle = worldHandleForView(view, taskId, task ? (await store.effectiveProjectConfig(task.projectId)) : undefined);
         if (action.kind === 'open') {
@@ -8779,26 +8796,24 @@ export class Gateway {
       const paymentTransactions = p.match(/^\/api\/organizations\/([^/]+)\/payments\/transactions$/);
       if (paymentTransactions && method === 'GET')
         return this.json(res, 200, (await store.listPaymentTransactions(paymentTransactions[1]!)));
-      const paymentResolve = p.match(/^\/api\/organizations\/([^/]+)\/payments\/requests\/([^/]+)\/(approve|deny)$/);
+      // A spend's decision (approve | deny), and routing one on a person's card to its owner.
+      const paymentResolve = p.match(/^\/api\/organizations\/([^/]+)\/payments\/requests\/([^/]+)\/(approve|deny)$/)
+        ?? p.match(/^\/api\/payments\/requests\/()([^/]+)\/(approve|deny|route)$/);
       if (paymentResolve && method === 'POST') {
         const request = (await store.getPaymentSpendRequest(paymentResolve[2]!));
-        if (!request || request.organizationId !== paymentResolve[1])
+        const caller = authRecord!;
+        // Without an organization in the path, who may decide is all decideSpend asks.
+        if (!request || (paymentResolve[1] && request.organizationId !== paymentResolve[1]))
           return this.json(res, 404, { error: 'spend request not found in this organization' });
-        const { BudgetService } = await import('../autonomy/payments.js');
-        if (!this.deps.paymentRegistry && !this.deps.payments)
-          return this.json(res, 503, { error: 'payments are unavailable' });
-        const budget = new BudgetService(store, this.deps.paymentRegistry ?? this.deps.payments!);
-        const principal = actorPrincipal(callerIdentity.actor);
-        const result = paymentResolve[3] === 'approve'
-          ? await budget.approve(request.id, principal)
-          : (await budget.deny(request.id, principal));
-        let resumed = false;
-        if (result.status === 'granted') {
-          resumed = await api.signalTask(token, request.taskId, 'followUp',
-            `Payment request ${request.id} is approved and ready. Continue the purchase using the same request.`)
-            .then(() => true, () => false);
+        if (paymentResolve[3] === 'route') {
+          const routed = await this.routeSpend(caller, request);
+          return this.json(res, routed.status, routed.body);
         }
-        return this.json(res, 200, { ...result, resumed });
+        const b = await this.body(req);
+        const decided = await this.decideSpend(token, caller, callerIdentity, request, paymentResolve[3] as 'approve' | 'deny', { always: b.always === true });
+        const body = decided.body.result ? { ...(decided.body.result as object), resumed: decided.body.resumed,
+          ...(decided.body.alreadyResolved ? { alreadyResolved: true } : {}) } : decided.body;
+        return this.json(res, decided.status, body);
       }
 
       // Application connections. Derive tenant/task identity from the verified
@@ -8849,17 +8864,32 @@ export class Gateway {
               const canManage = c.ownerProjectId ? await maintains(c.ownerProjectId) : !!ownerId && c.ownerId === ownerId;
               // An open request someone else must answer says whom it waits on (task #1093):
               // a person's own account is theirs alone; a project's, its maintainers'.
-              const waitingOn = canManage || !CONNECTION_CARD.includes(c.status) || (!c.ownerId && !c.ownerProjectId) ? undefined
+              // A request for people's accounts waits on their owners (wiki features/personal-items).
+              const offered = !c.ownerId && c.offers?.length && OPEN_CONNECTION.includes(c.status) && !(ownerId && (await this.offersOf(org, c, ownerId)).length)
+                ? await this.offeredText(c) : undefined;
+              const waitingOn = offered ?? (canManage || !CONNECTION_CARD.includes(c.status) || (!c.ownerId && !c.ownerProjectId) ? undefined
                 : c.ownerProjectId ? await api.holdersText(org, [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: c.ownerProjectId }])
-                : (await store.userDisplayName(c.ownerId!)) ?? undefined;
+                : (await store.userDisplayName(c.ownerId!)) ?? undefined);
               // Who answers its app's questions (wiki features/mcp-elicitation § Answer policy): an account's own setting.
               const answers = c.mcp && !c.grantedConnectionId && !c.instant && (c.ownerId || c.ownerProjectId) ? (await elicitationPolicy(store, c.id)).policy : undefined;
-              return { ...c, canManage, ...(waitingOn ? { waitingOn } : {}), ...(answers ? { elicitationPolicy: answers } : {}) };
+              return { ...c, canManage, ...(waitingOn ? { waitingOn } : {}), ...(answers ? { elicitationPolicy: answers } : {}),
+                // Whose it is, as an agent is told (wiki features/personal-items § Resolution).
+                ...(callerTaskId ? { owner: await this.connectionOwnerView(c, callerTaskId),
+                  usable: c.status === 'active' && await service.usableBy(c as ServiceConnection, callerTaskId, projectId ?? '') } : {}) };
             }));
-            // A person answering a task request may reuse their own connected account.
+            // What a task's agent is told of each: never another person's sharing, projects or who allowed it.
+            if (callerTaskId) for (const [index, c] of listed.entries())
+              listed[index] = await this.connectionForTask(c as unknown as ServiceConnection, c, callerTaskId) as typeof c;
+            // A person answering a task request may reuse their own connected account
+            // (one the request asks for, first).
             if (!callerTaskId && ownerId && taskId) for (const c of listed as Array<typeof listed[number] & { reusable?: unknown }>)
               if (c.status === 'requested' && !c.reconnects && (!c.ownerId || c.ownerId === ownerId))
-                c.reusable = (await service.reusable(org, ownerId, c)).map(({ id, label, createdAt }) => ({ id, label, createdAt }));
+                c.reusable = (await service.reusable(org, ownerId, c)).sort((a, b) => Number(!!c.offers?.includes(b.id)) - Number(!!c.offers?.includes(a.id)))
+                  .map(({ id, label, createdAt }) => ({ id, label, createdAt }));
+            // A task's agent also sees the people's accounts it may ask for: its
+            // person's own, and those other members show their organization.
+            if (callerTaskId && task) for (const c of await service.discoverable(org, task.id, task.projectId))
+              listed.push({ ...c, owner: await this.connectionOwnerView(c, task.id) } as unknown as typeof listed[number]);
             return this.json(res, 200, listed);
           }
           if (p === '/api/connections/request' && method === 'POST') {
@@ -8872,26 +8902,35 @@ export class Gateway {
             if (typeof b.reconnect === 'string' && b.reconnect) {
               // The account the task has falls short (a permission it lacks, access the provider withdrew): its owner signs in again.
               c = (await service.requestReconnect(org, b.reconnect, task.id, task.projectId, authRecord.role ?? 'do', why, await api.viaParent(task.id)));
-            } else if (typeof b.mcp === 'string' && b.mcp.trim()) {
-              const server = await service.resolveMcp(b.mcp);
-              const available = (await service.list(org, { taskId, projectId })).find(c => c.mcp?.url === server.transport.url && c.status === 'active');
-              if (available) return this.json(res, 200, { status: 'connected', connection: available });
-              c = (await service.requestMcp(org, server, task.id, authRecord.role ?? 'do', why, await api.viaParent(task.id)));
             } else {
-              const toolkit = String(b.toolkit ?? '');
-              if (!toolkit) return this.json(res, 400, { error: 'Pass mcp (an MCP Registry name or HTTPS URL) or a Composio toolkit' });
-              const available = (await service.list(org, { taskId, projectId })).find(c => !c.mcp && c.toolkit === toolkit && c.status === 'active');
-              if (available) return this.json(res, 200, { status: 'connected', connection: available });
-              c = (await service.request(org, toolkit, task.id, authRecord.role ?? 'do', why, await api.viaParent(task.id)));
+              // The account tavya picks for the need (wiki features/personal-items § Resolution),
+              // or the very one the agent names (`connection`: another member's, say).
+              const named = typeof b.connection === 'string' && b.connection ? (await service.get(org, b.connection)) : undefined;
+              if (named?.mcp || (typeof b.mcp === 'string' && b.mcp.trim())) {
+                const server = named?.mcp ? { transport: { type: named.mcp.type, url: named.mcp.url } as typeof named.mcp, label: named.label,
+                  ...(named.mcp.registry ? { registry: named.mcp.registry } : {}) } : await service.resolveMcp(String(b.mcp));
+                c = (await service.requestMcp(org, server, task.id, authRecord.role ?? 'do', why, await api.viaParent(task.id), named?.id));
+              } else {
+                const toolkit = named?.toolkit ?? String(b.toolkit ?? '');
+                if (!toolkit) return this.json(res, 400, { error: 'Pass mcp (an MCP Registry name or HTTPS URL), a Composio toolkit, or connection (an account’s id from list_connections)' });
+                c = (await service.request(org, toolkit, task.id, authRecord.role ?? 'do', why, await api.viaParent(task.id), named?.id));
+              }
             }
             if (!opened.has(c.id)) await routeRequest(task.id, c);
             // Paid through Composio Instant: usable now, nobody to ask.
             if (c.status === 'active' && c.instant) return this.json(res, 200, { status: 'connected', connection: service.view(c),
               detail: 'No account needed: Composio pays for each call and it is charged to your organization’s credit.' });
+            // An account this task may use now: its own, its person's, the project's…
+            if (c.status === 'active' && !c.reconnects) {
+              return this.json(res, 200, { status: 'connected',
+                connection: { ...(await this.connectionForTask(c, service.view(c), task.id)), owner: await this.connectionOwnerView(c, task.id) } });
+            }
             const refreshed = cards.has(c.id) && CONNECTION_CARD.includes(c.status);
             return this.json(res, 200, { status: c.status === 'denied' || c.status === 'disconnected' ? 'denied' : 'needs_connection',
               connection: service.view(c), ...(refreshed ? { refreshed: true } : {}), detail: refreshed
                 ? `You already asked for this: the same request (${c.id}) is in this task’s Approval Requests${cards.get(c.id) === 'expired' ? ', asking again after its last sign-in did not finish' : ''}, now with your reason. Do not ask again; continue independent work, and the task resumes after sign-in.`
+                : c.offers?.length
+                ? `${await this.offeredText(c)} asked to allow it from this task’s Approval Requests: only they (or the Avatār they chose) decide. Continue independent work; the task resumes once it is allowed.`
                 : c.reconnects
                 ? 'The account’s owner is asked to sign in again from this task’s Approval Requests; the account keeps working meanwhile. Continue independent work; the task resumes after sign-in.'
                 : 'A Connect button is available in this task’s Approval Requests. Continue independent work; the task resumes after sign-in.' });
@@ -8942,10 +8981,55 @@ export class Gateway {
             return this.json(res, 200, await service.readResource(org, resource[1]!, callerTaskId, projectId, String(b.uri ?? ''),
               { role: authRecord.role ?? 'do', signal: gone.signal, asked: (card) => routeRequest(callerTaskId, card) }));
           }
-          const match = p.match(/^\/api\/connections\/([^/]+)\/(refresh|access|disconnect|dismiss|callback|tools|execute|elicitation-policy)$/);
+          const match = p.match(/^\/api\/connections\/([^/]+)\/(refresh|access|disconnect|dismiss|callback|tools|execute|elicitation-policy|allow)$/);
           if (match) {
             const id = match[1]!; const action = match[2]!;
             const c = (await service.get(org, id));
+            // An Ignore by the owner of an account a request asks for (wiki
+            // features/personal-items): of a request asking only theirs, it is
+            // silenced as any; asking others' too, only theirs is withdrawn —
+            // their decline, not everyone's.
+            if (action === 'dismiss' && method === 'POST' && !c.ownerId && c.taskId && c.offers?.length && OPEN_CONNECTION.includes(c.status) && authRecord) {
+              const mine: string[] = [];
+              for (const accountId of c.offers) {
+                const owner = (await service.get(org, accountId).catch(() => undefined))?.ownerId;
+                if (owner && (await personalDecider(store, authRecord, owner, org)) === 'owner') mine.push(accountId);
+              }
+              if (mine.length) {
+                const by = decidingPrincipal(authRecord);
+                let result: unknown;
+                if (mine.length < c.offers.length) for (const accountId of mine) result = await service.declineOffer(org, id, accountId, by);
+                else result = await service.dismiss(org, id, by);
+                (await this.deps.api.connectionsChanged(c.taskId).catch(() => undefined));
+                return this.json(res, 200, result);
+              }
+            }
+            if (action === 'allow') {
+              // A task's request answered with a person's own account: its owner
+              // decides, or the Avatār they chose — never organization authority
+              // or the organization's Avatār (wiki features/personal-items).
+              if (method !== 'POST') return this.json(res, 405, { error: 'POST /api/connections/:id/allow {account?, action?: task|always|deny}' });
+              const mine = ownerId ? await this.offersOf(org, c, ownerId) : [];
+              const accountId = typeof b.account === 'string' && b.account ? b.account : c.offers?.length === 1 ? c.offers[0] : mine[0];
+              if (!accountId) return this.json(res, 400, { error: 'account required: the id of the person’s account to allow' });
+              const account = (await service.get(org, accountId));
+              if (!account.ownerId || account.grantedConnectionId || account.ownerProjectId)
+                return this.json(res, 400, { error: 'Only a person’s own account is allowed this way; a project’s is used by its tasks already' });
+              const decides = authRecord ? await personalDecider(store, authRecord, account.ownerId, org) : undefined;
+              // Their Avatār decides only what the request asks of them, as their sharing lets it.
+              // (And only while its owner still shows it to the asking task's person: they may have hidden it since.)
+              const asker = c.taskId ? await store.taskPersonUserId(c.taskId) : undefined;
+              const fits = decides === 'owner' || (decides === 'avatar' && !!c.offers?.includes(account.id) && accountSharing(account).decides === 'avatar'
+                && sharingShows(accountSharing(account), account.ownerId, asker ?? undefined));
+              if (!fits) return this.json(res, 403, { error: await ownerOnlyText(store, account.ownerId, `${account.label} account`) });
+              const answer = b.action ?? 'task';
+              if (!['task', 'always', 'deny'].includes(answer)) return this.json(res, 400, { error: 'action must be task, always or deny' });
+              const by = decidingPrincipal(authRecord);
+              const result = answer === 'deny' ? await service.declineOffer(org, id, account.id, by)
+                : await service.allow(org, id, account.id, { by, always: answer === 'always' });
+              this.sweepConnections();
+              return this.json(res, 200, result);
+            }
             if (action === 'elicitation-policy') {
               // Who answers the app's questions for this account (wiki features/mcp-elicitation § Answer policy).
               if (c.grantedConnectionId || c.instant || !(c.ownerId || c.ownerProjectId) || !c.mcp)
@@ -9081,7 +9165,11 @@ export class Gateway {
         // The project the caller acts within — a task's own, or the one a person
         // named — sees the organization's items and its own, no other project's.
         const scopeProject = requestedScope.projectId ?? authRecord?.projectId;
-        const vault = new VaultItems(store, this.deps.broker, undefined, organizationId, authRecord?.participant, scopeProject);
+        // A task's agent also reaches its person's own items and those other
+        // members show the organization (wiki features/personal-items).
+        const reachTask = authRecord?.taskId && authRecord.taskId !== '*' ? authRecord.taskId : undefined;
+        const vault = new VaultItems(store, this.deps.broker, undefined, organizationId, authRecord?.participant, scopeProject,
+          reachTask ? { taskId: reachTask } : undefined);
         // Authority over an item is its owner's (owner-authority.ts): the
         // organization's vault capability, or for a project's own item writing
         // that project's settings.
@@ -9108,9 +9196,16 @@ export class Gateway {
         const findItem = async (b: any, field?: string) => {
           if (b.itemId) return vault.get(String(b.itemId));
           if (!b.domain) return undefined;
-          const ranked = await __asyncCollections.map((await vault.findByDomain(String(b.domain))).filter((i) => i.type !== 'session'),
-            async (item) => ({ item, rank: ((await vault.covered(caps, callerTaskId, item)) ? 0 : 2) + (field && !item.fields.includes(field as VaultFieldName) ? 1 : 0) }));
-          return ranked.sort((a, c) => a.rank - c.rank)[0]?.item;
+          // In the order tavya picks (wiki features/personal-items § Resolution):
+          // chosen on the task, its person's own, the project's, the
+          // organization's, then (only if none of those) another person's;
+          // within each, one this task may already use, then one with the field.
+          const found = (await vault.findByDomain(String(b.domain))).filter((i) => i.type !== 'session');
+          const ordered = await vault.inOrderFor(found, callerTaskId, caps);
+          const ranked = await __asyncCollections.map(ordered, async (item, index) => ({ item, index,
+            tier: await vault.tierFor(item, callerTaskId, caps),
+            rank: ((await vault.covered(caps, callerTaskId, item)) ? 0 : 2) + (field && !item.fields.includes(field as VaultFieldName) ? 1 : 0) }));
+          return ranked.sort((a, c) => a.tier - c.tier || a.rank - c.rank || a.index - c.index)[0]?.item;
         };
         // What an agent sees of an item it found, never a secret.
         const itemSummary = async (item: VaultItem) => ({
@@ -9121,7 +9216,10 @@ export class Gateway {
           ...(item.username ? { username: item.username } : {}),
           ...(item.envVar ? { envVar: item.envVar } : {}),
           fields: item.fields,
+          // Read live from a password manager at each use (never its token).
+          ...(item.reference ? { from: MANAGER_NAMES[(await getManager(store, item.reference.managerId))?.kind ?? '1password'] } : {}),
           policy: (await vault.effectivePolicy(callerTaskId, item)),
+          owner: (await this.vaultOwnerView(item, callerTaskId)),
         });
         // A lookup that found no item, or one without the field, says where else
         // the field may be, so an agent does not conclude the vault lacks it.
@@ -9195,18 +9293,60 @@ export class Gateway {
             async (item) => ({ ...(await itemSummary(item)), granted: await vault.covered(caps, callerTaskId, item) }))));
           return this.json(res, 200, (await __asyncCollections.map((await __asyncCollections.filter((await vault.list()), async (item) => (await vault.covered(caps, callerTaskId, item)))), itemSummary)));
         }
+        // Password managers linked live (password-managers.ts): the organization's
+        // and, within a project, that project's own, managed by their owner's authority.
+        const vaultManager = p.match(/^\/api\/vault\/password-managers(?:\/([^/]+)(\/items)?)?$/);
+        if (vaultManager) {
+          if (!this.deps.broker) return this.json(res, 400, { error: 'no credential broker configured' });
+          const [, managerId, items] = vaultManager;
+          if (!managerId) {
+            if (method === 'GET') {
+              const links = await listManagers(store, { organizationId, ...(scopeProject ? { projectId: scopeProject } : {}) });
+              return this.json(res, 200, await Promise.all(links.map(async (link) => ({ ...managerView(link),
+                canManage: await ownerPower(link.ownerProjectId, 'manage') }))));
+            }
+            if (method !== 'POST') return this.json(res, 405, { error: 'GET or POST /api/vault/password-managers' });
+            // A link made within a project is the project's; otherwise the organization's.
+            const owner = requestedScope.projectId;
+            const refused = await ownerRefusal(owner, 'manage', 'link a password manager there');
+            if (refused) return this.json(res, 403, { error: refused });
+            const b = await this.body(req);
+            const link = await linkManager(store, this.deps.broker, { kind: b.kind, label: b.label, token: b.token, bitwarden: b.bitwarden,
+              principal, owner: { organizationId, ...(owner ? { projectId: owner } : {}) } });
+            return this.json(res, 200, managerView(link));
+          }
+          const link = await getManager(store, managerId);
+          // Another organization's, another project's or a person's link is not this caller's to know of.
+          if (!link || link.ownerUserId || link.organizationId !== organizationId || (scopeProject && link.ownerProjectId && link.ownerProjectId !== scopeProject))
+            return this.json(res, 404, { error: `no password manager ${managerId}` });
+          const refused = await ownerRefusal(link.ownerProjectId, 'manage', items ? `browse “${link.label}”` : `unlink “${link.label}”`);
+          if (refused) return this.json(res, 403, { error: refused });
+          if (items) {
+            if (method !== 'GET') return this.json(res, 405, { error: 'GET /api/vault/password-managers/:id/items' });
+            return this.json(res, 200, await browseManager(this.deps.broker, link, url.searchParams.get('query') ?? '', Number(url.searchParams.get('limit')) || undefined));
+          }
+          if (method !== 'DELETE') return this.json(res, 405, { error: 'DELETE /api/vault/password-managers/:id' });
+          const removedItems = await new VaultItems(store, this.deps.broker, undefined, organizationId).deleteReferencesTo(link.id);
+          await unlinkManager(store, this.deps.broker, link, principal);
+          return this.json(res, 200, { deleted: true, removedItems });
+        }
         if (p === '/api/vault/items' && method === 'GET') {
           // What the caller may do with each, by owner, so the console offers only that.
           const powers = new Map<string, Promise<{ canManage: boolean; canReveal: boolean }>>();
           const powersOf = (owner: string | undefined) => powers.get(owner ?? '') ?? powers.set(owner ?? '', (async () => ({
             canManage: await ownerPower(owner, 'manage'), canReveal: await ownerPower(owner, 'reveal') }))()).get(owner ?? '')!;
-          return this.json(res, 200, await Promise.all((await vault.listForSelection()).map(async (item) => ({ ...item, ...(await powersOf(item.ownerProjectId)) }))));
+          // A person's item says here whose it is, never whom else they let use it
+          // (that is theirs to see, on Profile → Personal).
+          const unshared = (item: VaultItem): VaultItem => item.ownerUserId && item.sharing?.people
+            ? { ...item, sharing: { ...item.sharing, people: undefined } } : item;
+          return this.json(res, 200, await Promise.all((await vault.listForSelection()).map(async (item) => ({ ...unshared(item), ...(await powersOf(item.ownerProjectId)) }))));
         }
         if (p === '/api/vault/items' && method === 'POST') {
           const b = await this.body(req);
           const domains = Array.isArray(b.domains) ? b.domains.map(String) : typeof b.domains === 'string' ? b.domains.split(/[,\s]+/).filter(Boolean) : undefined;
           const prior = b.id ? (await vault.get(String(b.id))) : undefined;
           if (b.id && !prior) return this.json(res, 404, { error: `no vault item ${b.id}` });
+          if (prior?.ownerUserId) return this.json(res, 403, { error: await ownerOnlyText(store, prior.ownerUserId, prior.label, 'changing') });
           // A new item belongs where it is made — a project's settings make the
           // project's — unless the caller names an owner.
           const named = Object.prototype.hasOwnProperty.call(b, 'ownerProjectId') ? (await ownerProject(b.ownerProjectId)) : undefined;
@@ -9235,6 +9375,7 @@ export class Gateway {
             ...(typeof b.exclusive === 'boolean' ? { exclusive: b.exclusive } : {}),
             policy: b.policy,
             secrets: b.secrets,
+            ...(b.reference !== undefined ? { reference: b.reference } : {}),
             provenance: { source: 'manual' },
           }));
           // A human rotating a secret propagates to its imported source or
@@ -9260,6 +9401,8 @@ export class Gateway {
         if (viReveal && method === 'POST') {
           const item = (await vault.get(viReveal[1]!));
           if (!item) return this.json(res, 404, { error: `no vault item ${viReveal[1]}` });
+          // A person's item is revealed to its owner on their own page, to a task only through its owner's decision.
+          if (item.ownerUserId) return this.json(res, 403, { error: await ownerOnlyText(store, item.ownerUserId, item.label, 'revealing') });
           const refused = (await ownerRefusal(item.ownerProjectId, 'reveal', `reveal "${item.label}"`));
           if (refused) return this.json(res, 403, { error: refused });
           const b = await this.body(req);
@@ -9275,6 +9418,7 @@ export class Gateway {
         const viDel = p.match(/^\/api\/vault\/items\/([^/]+)$/);
         if (viDel && method === 'DELETE') {
           const item = (await vault.get(viDel[1]!));
+          if (item?.ownerUserId) return this.json(res, 403, { error: await ownerOnlyText(store, item.ownerUserId, item.label, 'deleting') });
           if (item) {
             const refused = (await ownerRefusal(item.ownerProjectId, 'manage', `delete "${item.label}"`));
             if (refused) return this.json(res, 403, { error: refused });
@@ -9298,7 +9442,8 @@ export class Gateway {
           if (!callerTaskId && !allows(caps, 'credential:write')) return this.json(res, 400, { error: 'a task-agent token is required' });
           const prior = b.id ? (await vault.get(String(b.id))) : undefined;
           if (b.id && !prior) return this.json(res, 404, { error: `no vault item ${b.id}` });
-          const ownItem = !prior || !callerTaskId || prior.provenance.taskId === callerTaskId || (await ownerPower(prior.ownerProjectId, 'manage'));
+          // A person's item is never the task's to edit: at most its secret is rotated (below).
+          const ownItem = !prior || (!prior.ownerUserId && (!callerTaskId || prior.provenance.taskId === callerTaskId || (await ownerPower(prior.ownerProjectId, 'manage'))));
           // A credential an agent stores belongs to its task's project (its
           // maintainers decide and read it; it goes with the project), unless
           // the caller names an owner it manages.
@@ -9463,8 +9608,9 @@ export class Gateway {
           // below would answer, so the console shows no button it then refuses (task #1093).
           // One rule, which a task's to-do list reads too (KarmaxApi.credentialDecisionView).
           const decision = (request: CredentialAccessRequest) => api.credentialDecisionView(token, authRecord, request, organizationId, requestedScope);
+          const readerUser = authRecord?.humanSubject?.userId ?? (callerTaskId ? await store.taskPersonUserId(callerTaskId) : undefined);
           return this.json(res, 200, (await __asyncCollections.map(shown, async (request) =>
-            ({ ...(await this.credentialRequestView(request, organizationId)), ...(await decision(request)) }))));
+            ({ ...(await this.credentialRequestView(request, organizationId, readerUser)), ...(await decision(request)) }))));
         }
         // The pull model (§7): an agent escalates for an item it lacks.
         if (p === '/api/vault/requests' && method === 'POST') {
@@ -9494,7 +9640,25 @@ export class Gateway {
           // Decided already: that is the answer, before whether this caller could have.
           if (asking && asking.status !== 'pending')
             return this.json(res, 409, { error: `credential request ${asking.id} was already ${await decidedText(store, asking)}; nothing to do` });
-          const unwritable = (await this.refusal(token, 'credential:write', requestedScope));
+          // A person's item is decided by its owner (or the Avatār they chose)
+          // alone, never by organization authority (wiki features/personal-items).
+          // The asking task's parent may still decline, and anyone it asks may Ignore.
+          const personalItem = asking?.itemId ? (await vault.decisionItem(asking.itemId)) : undefined;
+          const personalOwner = personalItem?.ownerUserId ?? asking?.ownerUserId;
+          const ownerDecides = personalOwner && authRecord ? (await personalDecider(store, authRecord, personalOwner, organizationId)) : undefined;
+          if (personalOwner && !ownerDecides) {
+            const parentDeclines = action === 'deny' && !!callerTaskId && !!asking
+              && (await store.getTask(asking.taskId))?.parentTaskId === callerTaskId;
+            const told = action === 'dismiss' && !!authRecord?.humanSubject && callerTaskId !== asking?.taskId
+              && (asking?.audience ?? []).includes(`user:${authRecord.humanSubject.userId}`);
+            if (!parentDeclines && !told)
+              return this.json(res, 403, { error: await ownerOnlyText(store, personalOwner, personalItem?.label ?? 'item') });
+          }
+          if (!personalOwner) {
+            const unreadable = (await this.refusal(token, 'credential:read', requestedScope));
+            if (unreadable) return this.json(res, 403, { error: unreadable });
+          }
+          const unwritable = personalOwner ? undefined : (await this.refusal(token, 'credential:write', requestedScope));
           if (unwritable) {
             const parentDeclines = action === 'deny' && !!callerTaskId && !!asking
               && (await store.getTask(asking.taskId))?.parentTaskId === callerTaskId;
@@ -9528,9 +9692,10 @@ export class Gateway {
           }
           // Approving hands the requester the secret: its owner's read authority.
           // Anyone who decides for the asking task may refuse.
-          if (action !== 'deny') {
+          if (action !== 'deny' && !personalOwner) {
             const itemId = asking?.itemId ?? (b.itemId ? String(b.itemId) : undefined);
             const item = itemId ? (await vault.get(itemId)) : undefined;
+            if (item?.ownerUserId) return this.json(res, 403, { error: 'a request may be answered with a personal item only when the task asked for it itself' });
             if (!item) return this.json(res, 400, { error: 'bind this request to a vault item first (add the item, then resolve with its itemId)' });
             if (!(await ownerPower(item.ownerProjectId, 'reveal'))) {
               const who = await api.holdersText(organizationId, [{ capabilities: [ORGANIZATION_OWNER_CAPABILITY.reveal] },
@@ -9540,8 +9705,8 @@ export class Gateway {
             }
           }
           try {
-            const resolved = (await vault.resolve(vres[1]!, { action: action as any, by: principal, itemId: b.itemId ? String(b.itemId) : undefined }));
-            const item = resolved.itemId ? (await vault.get(resolved.itemId)) : undefined;
+            const resolved = (await vault.resolve(vres[1]!, { action: action as any, by: personalOwner && authRecord ? decidingPrincipal(authRecord) : principal, itemId: b.itemId ? String(b.itemId) : undefined }));
+            const item = resolved.itemId ? (await vault.decisionItem(resolved.itemId)) : undefined;
             const label = item?.label ?? resolved.domain ?? 'credential';
             const message = action === 'deny'
               ? `[${(await this.siteName)} credential decision]\n\nAccess to "${label}" was denied. Do not request it again; continue without it or explain why the task cannot proceed.`
@@ -9648,8 +9813,9 @@ export class Gateway {
               const prior = b.itemId ? (await vault.get(String(b.itemId))) : undefined;
               if (b.itemId && !prior) return this.json(res, 404, { error: `no vault item ${b.itemId}` });
               if (prior && prior.type !== 'session') return this.json(res, 400, { error: `vault item ${prior.id} is a ${prior.type}, not a saved session` });
-              // Replacing another task's session takes the grant that using it does.
-              if (prior && prior.provenance.taskId !== callerTaskId && !allows(caps, 'credential:write')) {
+              // Replacing another task's session takes the grant that using it does;
+              // a person's own session takes theirs, whatever the organization grants.
+              if (prior && prior.provenance.taskId !== callerTaskId && (prior.ownerUserId || !allows(caps, 'credential:write'))) {
                 const decision = (await vault.access(caps, callerTaskId, prior, 'use'));
                 if (decision.status !== 'granted') return this.json(res, 200, await raise(decision, prior));
               }
@@ -10041,17 +10207,28 @@ export class Gateway {
         const cardOrg = authRecord?.organizationId ?? requestedScope.organizationId;
         if (pid && cardOrg && (await store.getProject(pid))?.organizationId !== cardOrg)
           return this.json(res, 404, { error: 'project not found in this organization' });
-        const { cardRemaining } = await import('../autonomy/payments.js');
+        const { cardRemaining, cardOwnerView, BudgetService } = await import('../autonomy/payments.js');
+        // A task's agent (`list_payments`): the cards its task reaches, people's
+        // own included, in the order tavya picks them, each saying whose it is
+        // (wiki features/personal-items § Cards). Anyone else: the organization's.
+        const callerTask = authRecord?.taskId && authRecord.taskId !== '*' ? await store.getTask(authRecord.taskId) : undefined;
+        const rails = this.deps.paymentRegistry ?? this.deps.payments;
+        const listed = callerTask && rails
+          ? (await new BudgetService(store, rails).describeCards({ projectId: callerTask.projectId, taskId: callerTask.id,
+            organizationId: cardOrg, capabilities: authRecord!.caps, participant: authRecord!.participant }))
+          : await __asyncCollections.map((await store.listCards(pid, cardOrg)), async (card) => ({ card, owner: await cardOwnerView(store, card) }));
         // `available` is not what is left on the card — on an issuing rail it is
         // the organization's whole balance. Report the ceiling and what has been
         // counted against it, so the surface cannot claim more than the cap.
-        return this.json(res, 200, (await __asyncCollections.map((await store.listCards(pid, cardOrg)), async (card) => {
+        return this.json(res, 200, (await __asyncCollections.map(listed, async ({ card, owner }) => {
           const spent = (await store.cardPaymentSpent(card.id));
           // An unregistered rail (a card left behind by a provider this
           // deployment no longer loads) still has a cap worth reporting.
           let enforces = true;
-          try { enforces = this.deps.paymentRegistry?.forCard(card).enforcesCardCap !== false; } catch {}
-          return { ...card, spent, remaining: cardRemaining(card, spent, enforces) };
+          try { enforces = card.scope === 'user' || this.deps.paymentRegistry?.forCard(card).enforcesCardCap !== false; } catch {}
+          // A person's card says only what a task may know of it.
+          const { sharing, ...shown } = card as typeof card & { sharing?: unknown };
+          return { ...(card.scope === 'user' ? shown : card), owner, spent, remaining: cardRemaining(card, spent, enforces) };
         })));
       }
       if (p === '/api/cards' && method === 'POST') {
@@ -10356,6 +10533,16 @@ export class Gateway {
             { error: error instanceof Error ? error.message : String(error) });
         }
       }
+
+      // ── a person's own vault items and the Avatār deciding for them (wiki features/personal-items) ──
+      const userVault = p.match(/^\/api\/user\/vault\/items(?:\/([^/]+)(\/reveal)?)?$/);
+      if (userVault || p === '/api/user/personal-avatars') return this.personalVaultRoute(req, res, method, url, callerIdentity, userVault);
+      const userConnection = p.match(/^\/api\/user\/connections(?:\/([^/]+))?$/);
+      if (userConnection) return this.personalConnectionsRoute(req, res, method, callerIdentity, userConnection[1]);
+      const userManager = p.match(/^\/api\/user\/password-managers(?:\/([^/]+)(\/items)?)?$/);
+      if (userManager) return this.personalManagersRoute(req, res, method, url, callerIdentity, userManager);
+      const userCards = p.match(/^\/api\/user\/cards(?:\/([^/]+))?$/);
+      if (userCards) return this.personalCardsRoute(req, res, method, callerIdentity, userCards[1]);
 
       // Git profiles: a person's development identity lives at /api/user/…;
       // organization profiles remain a distinct service/automation credential.
@@ -12101,6 +12288,370 @@ export class Gateway {
     // Asked again although a person decided an earlier request: say why (indike-org #36).
     const reason = [decision.reason, raised.reason].filter(Boolean).join('; ');
     return raised.requestId ? { ...base, ...(reason ? { reason } : {}), requestId: raised.requestId } : base;
+  }
+
+  /**
+   * Approve or deny a waiting spend as `caller`. An organization's or a
+   * project's card is decided with `payment:write` there; a person's only by
+   * its owner — their own session or app grant — or the Avatār they chose
+   * for it, never organization authority (wiki features/personal-items §
+   * Cards); the asking task's parent may still decline it. `always` (a
+   * person's card) lets the asking task's person pay with it from now on.
+   */
+  private async decideSpend(token: string, caller: ScopedToken, identity: CallerIdentity, request: any,
+    decision: 'approve' | 'deny', opts: { always?: boolean } = {}): Promise<{ status: number; body: Record<string, unknown> }> {
+    const store = this.deps.store;
+    if (!this.deps.paymentRegistry && !this.deps.payments) return { status: 503, body: { error: 'payments are unavailable' } };
+    const { BudgetService } = await import('../autonomy/payments.js');
+    const budget = new BudgetService(store, this.deps.paymentRegistry ?? this.deps.payments!);
+    // Who decides is the paying card's: one made before any card is bound to
+    // the card that would pay it when that is a person's, and asks its owner.
+    const bound = await budget.bindPersonalCard(request.id);
+    if (bound) {
+      request = await store.getPaymentSpendRequest(request.id);
+      await this.routeToOwner(request, bound);
+    }
+    const card = await budget.cardFor(request);
+    const owner = card?.scope === 'user' ? card.scopeId : undefined;
+    // Out of the task's reach now (its owner left): over, whoever asks.
+    const gone = card ? await budget.retireUnreachable(request, card) : undefined;
+    if (gone) return { status: 200, body: { result: gone, resumed: false } };
+    let principal = actorPrincipal(identity.actor);
+    if (owner) {
+      const decider = await personalDecider(store, caller, owner, request.organizationId);
+      const decides = decider === 'owner' || (decider === 'avatar' && normalizeSharing(card!.sharing).decides === 'avatar');
+      const declines = decision === 'deny' && !!caller.taskId && caller.taskId !== '*'
+        && (await store.getTask(request.taskId))?.parentTaskId === caller.taskId;
+      if (!decides && !declines) return { status: 403, body: { error: await ownerOnlyText(store, owner, card!.label, 'payments on') } };
+      principal = decidingPrincipal(caller);
+    } else {
+      const permission = (await this.deps.tokens.check(token, 'payment:write',
+        { organizationId: request.organizationId, projectId: request.projectId, taskId: request.taskId }));
+      if (!permission.ok) return { status: 403, body: { error: permission.reason ?? 'missing capability payment:write' } };
+    }
+    const waiting = ['pending_approval', 'needs_funding'].includes(request.status);
+    let result;
+    try {
+      // Either answers a request already decided with its outcome, changing nothing.
+      result = decision === 'deny' ? await budget.deny(request.id, principal)
+        : await budget.approve(request.id, principal, false, { always: !!owner && opts.always === true });
+    } catch (error) {
+      if (error instanceof CapabilityError) return { status: 403, body: { error: error.message } };
+      throw error;
+    }
+    if (!waiting) return { status: 200, body: { result, resumed: false, alreadyResolved: true } };
+    let resumed = false;
+    if (result.status === 'granted') {
+      const text = `Payment request ${request.id} is approved and ready. Continue the purchase using the same request.`;
+      // The owner of a person's card need not be able to signal the task: tavya tells it.
+      resumed = owner ? (await this.deps.api!.resumeAfterCredentialDecision(request.taskId, text)).resumed
+        : await this.deps.api!.signalTask(token, request.taskId, 'followUp', text).then(() => true, () => false);
+    }
+    if (owner) (await this.emitTaskEvent({ taskId: request.taskId, type: 'spend.approval-resolved', ts: Date.now(),
+      payload: { requestId: request.id, status: result.status, by: principal, ownerUserId: owner } }));
+    // Its buttons are settled now (withSpendResolutions): every open page re-reads.
+    await this.emitTaskEvent({ taskId: request.taskId, type: 'review.updated', ts: Date.now(), payload: { requestId: request.id } });
+    return { status: 200, body: { result, resumed } };
+  }
+
+  /**
+   * `POST /api/payments/requests/:id/route`: a spend on a person's card that
+   * asks them goes to them — their inbox — and, when the card lets their
+   * Avatār decide, to the Avatār they chose (called for them). Called by the
+   * asking task's own agent turn once; again, it changes nothing.
+   */
+  private async routeSpend(caller: ScopedToken, request: any): Promise<{ status: number; body: Record<string, unknown> }> {
+    const store = this.deps.store;
+    if (caller.taskId !== request.taskId) return { status: 403, body: { error: 'only the asking task routes its spend request' } };
+    const card = request.cardId ? (await store.getCard(request.cardId)) as import('../autonomy/payments.js').Card | undefined : undefined;
+    if (card?.scope !== 'user' || !card.scopeId || request.status !== 'pending_approval') return { status: 200, body: { routed: false } };
+    if (!this.deps.paymentRegistry && !this.deps.payments) return { status: 503, body: { error: 'payments are unavailable' } };
+    const { BudgetService } = await import('../autonomy/payments.js');
+    // Its owner gone (or the card no longer shared): nobody can approve it.
+    const gone = await new BudgetService(store, this.deps.paymentRegistry ?? this.deps.payments!).retireUnreachable(request, card);
+    if (gone) return { status: 200, body: { routed: false, status: gone.status, reason: gone.reason } };
+    const routed = await this.routeToOwner(request, card);
+    return { status: 200, body: routed ? { routed: true, ...routed } : { routed: true, again: true } };
+  }
+
+  /** Ask a person's card's owner (their inbox; their Avatār when the card says so), once per request. */
+  private async routeToOwner(request: any, card: import('../autonomy/payments.js').Card): Promise<{ audience: string[]; avatarId?: string } | undefined> {
+    const key = `spend-routed:${request.id}`;
+    if (await this.deps.store.kvGet(key)) return undefined;
+    await this.deps.store.kvSet(key, String(Date.now()));
+    return this.deps.api!.routePersonalSpend(request, card);
+  }
+
+  /**
+   * `/api/user/cards[/:id]`: a person's own payment cards (wiki
+   * features/personal-items § Cards). They themself (session or CLI) register
+   * cards and widen who reaches them; an agent acting for them may list,
+   * rename, narrow, lower a cap or remove one. Card details are write-only.
+   */
+  private async personalCardsRoute(req: http.IncomingMessage, res: http.ServerResponse, method: string,
+    identity: CallerIdentity, id: string | undefined) {
+    const store = this.deps.store;
+    let userId: string;
+    try { userId = requireHumanSubject(identity).userId; }
+    catch { return this.json(res, 403, { error: 'a person (or an agent acting for one) is required' }); }
+    if (!this.deps.paymentRegistry) return this.json(res, 400, { error: 'no payment provider configured' });
+    const interactive = identity.actor.kind === 'interactive-human';
+    const onlyYou = (what: string) => this.json(res, 403, { error: `Only you can ${what}, from your own session or the CLI; an agent acting for you cannot.` });
+    const { PersonalCards } = await import('../autonomy/personal-cards.js');
+    const cards = new PersonalCards(store, this.deps.paymentRegistry);
+    const audit = (action: string, detail: Record<string, unknown>) => store.appendAudit({ principalId: actorPrincipal(identity.actor), action, detail: { ...detail, owner: userId } });
+    const failed = (error: unknown) => this.json(res, error instanceof NotFoundError ? 404 : 400, { error: error instanceof Error ? error.message : String(error) });
+    if (!id) {
+      if (method === 'GET') return this.json(res, 200, await cards.list(userId));
+      if (method !== 'POST') return this.json(res, 405, { error: 'GET or POST /api/user/cards' });
+      if (!interactive) return onlyYou('register a card');
+      const b = await this.body(req);
+      try {
+        const card = await cards.register(userId, { label: String(b.label ?? ''), cap: Number(b.cap ?? 0),
+          currency: b.currency ? String(b.currency) : undefined, sharing: b.sharing,
+          merchantLock: Array.isArray(b.merchantLock) ? b.merchantLock.map(String) : undefined,
+          details: b.details ? { number: String(b.details.number ?? ''), cvc: String(b.details.cvc ?? ''),
+            expMonth: Number(b.details.expMonth), expYear: Number(b.details.expYear), billing: b.details.billing } : undefined as never });
+        await audit('payment.personal-card.created', { cardId: card.id, label: card.label });
+        return this.json(res, 200, card);
+      } catch (error) { return failed(error); }
+    }
+    const card = await cards.get(userId, id);
+    if (!card) return this.json(res, 404, { error: `no card ${id} of yours` });
+    if (method === 'PATCH') {
+      const b = await this.body(req);
+      try {
+        if (!interactive) {
+          const next = b.sharing === undefined ? card.sharing! : normalizeSharing(b.sharing, card.sharing);
+          const widens = widensSharing(card.sharing!, next)
+            ?? (b.cap !== undefined && Number(b.cap) > card.cap ? 'raise its limit' : undefined);
+          if (widens) return onlyYou(widens);
+        }
+        const saved = await cards.update(userId, id, { label: b.label, cap: b.cap, sharing: b.sharing });
+        await audit('payment.personal-card.updated', { cardId: id, label: saved.label });
+        return this.json(res, 200, saved);
+      } catch (error) { return failed(error); }
+    }
+    if (method === 'DELETE') {
+      await cards.remove(userId, id);
+      await audit('payment.personal-card.deleted', { cardId: id, label: card.label });
+      return this.json(res, 200, { deleted: true });
+    }
+    return this.json(res, 405, { error: 'PATCH or DELETE /api/user/cards/:id' });
+  }
+
+  /**
+   * `/api/user/vault/items[/:id[/reveal]]` and `/api/user/personal-avatars`:
+   * a person's own vault. Their session or app grant (the CLI) does
+   * everything; an agent acting for them may add a private item, rotate or
+   * narrow, never widen who reaches one, reveal one or choose their Avatār.
+   */
+  private async personalVaultRoute(req: http.IncomingMessage, res: http.ServerResponse, method: string, url: URL,
+    identity: CallerIdentity, match: RegExpMatchArray | null) {
+    const store = this.deps.store;
+    let userId: string;
+    try { userId = requireHumanSubject(identity).userId; }
+    catch { return this.json(res, 403, { error: 'a person (or an agent acting for one) is required' }); }
+    const interactive = identity.actor.kind === 'interactive-human';
+    const onlyYou = (what: string) => this.json(res, 403, { error: `Only you can ${what}, from your own session or the CLI; an agent acting for you cannot.` });
+    if (!match) {
+      if (method === 'GET') {
+        const organizations = [];
+        for (const organizationId of (await store.personReachAsync(userId)).memberOf) {
+          const candidates = [];
+          for (const project of await store.listOrganizationProjects(organizationId))
+            for (const avatar of await store.listAvatars(project.id))
+              if (avatar.ownerUserId === userId && !avatar.duties && avatarAllows(avatar, 'decide'))
+                candidates.push({ id: avatar.id, name: avatar.name, projectId: avatar.projectId, ...(avatar.num != null ? { num: avatar.num } : {}) });
+          const chosen = await personalAvatar(store, userId, organizationId);
+          organizations.push({ organizationId, name: (await store.getOrganization(organizationId))?.name ?? organizationId,
+            avatarId: chosen?.id ?? null, candidates });
+        }
+        return this.json(res, 200, { organizations });
+      }
+      if (method === 'PUT') {
+        if (!interactive) return onlyYou('choose who decides for your items');
+        const b = await this.body(req);
+        if (typeof b.organizationId !== 'string') return this.json(res, 400, { error: 'organizationId required' });
+        if (b.avatarId !== null && typeof b.avatarId !== 'string') return this.json(res, 400, { error: 'avatarId must be an Avatār task id or null' });
+        await setPersonalAvatar(store, userId, b.organizationId, b.avatarId);
+        return this.json(res, 200, { organizationId: b.organizationId, avatarId: b.avatarId });
+      }
+      return this.json(res, 405, { error: 'GET or PUT /api/user/personal-avatars' });
+    }
+    if (!this.deps.broker) return this.json(res, 400, { error: 'no credential broker configured' });
+    const vault = VaultItems.personal(store, this.deps.broker, userId);
+    const [, id, reveal] = match;
+    if (!id) {
+      if (method === 'GET') return this.json(res, 200, await Promise.all((await vault.list()).map(async (item) => {
+        // Whose tasks use it without asking, by name.
+        const people = Object.keys(item.sharing?.people ?? {});
+        return people.length ? { ...item, peopleNames: Object.fromEntries(await Promise.all(people.map(async (id) =>
+          [id, (await store.userDisplayName(id)) ?? 'a former member'] as const))) } : item;
+      })));
+      if (method !== 'POST') return this.json(res, 405, { error: 'GET or POST /api/user/vault/items' });
+      const b = await this.body(req);
+      const prior = b.id ? await vault.get(String(b.id)) : undefined;
+      if (b.id && !prior) return this.json(res, 404, { error: `no personal vault item ${b.id}` });
+      const domains = Array.isArray(b.domains) ? b.domains.map(String) : typeof b.domains === 'string' ? b.domains.split(/[,\s]+/).filter(Boolean) : undefined;
+      const sharing = normalizeSharing(b.sharing ?? (prior || interactive ? undefined : { visibility: 'private' }), prior?.sharing ?? DEFAULT_SHARING);
+      if (!interactive) {
+        // An agent acting for the person may add a private item, update one, or narrow it; never widen.
+        // Nor add one from their password manager: it would read a secret it never knew, asking nobody.
+        if (b.reference !== undefined) return onlyYou('add an item from your password manager');
+        const widens = prior ? widensSharing(prior.sharing!, sharing) ?? weakensProtection(prior, { policy: b.policy, domains })
+          : sharing.visibility === 'organization' || sharing.people || sharing.decides !== 'me' ? 'share it'
+          : loosensPolicy({ use: 'auto', reveal: 'ask' }, b.policy) ? 'loosen its policy' : undefined;
+        if (widens) return onlyYou(widens);
+      }
+      const saved = await vault.save({
+        id: prior?.id, type: b.type === undefined ? undefined : vaultItemType(b.type), label: b.label === undefined ? undefined : String(b.label),
+        domains, username: b.username !== undefined ? String(b.username) : undefined,
+        tags: Array.isArray(b.tags) ? b.tags.map(String) : undefined, envVar: b.envVar !== undefined ? String(b.envVar) : undefined,
+        policy: b.policy, sharing, secrets: b.secrets, provenance: { source: 'manual' },
+        ...(b.reference !== undefined ? { reference: b.reference } : {}),
+      });
+      (await store.appendAudit({ principalId: actorPrincipal(identity.actor), action: prior ? 'vault.personal.updated' : 'vault.personal.created',
+        detail: { itemId: saved.id, label: saved.label, owner: userId } }));
+      return this.json(res, 200, saved);
+    }
+    const item = await vault.get(id);
+    if (!item) return this.json(res, 404, { error: `no personal vault item ${id}` });
+    if (reveal) {
+      if (method !== 'POST') return this.json(res, 405, { error: 'POST /api/user/vault/items/:id/reveal' });
+      if (!interactive) return onlyYou('reveal your items');
+      const b = await this.body(req);
+      const field = String(b.field ?? ({ login: 'password', 'api-key': 'secret', 'ssh-key': 'privateKey', env: 'env', passkey: 'passkey', session: 'session', note: 'note' } as Record<string, string>)[item.type]) as VaultFieldName;
+      if (!item.fields.includes(field)) return this.json(res, 400, { error: `item "${item.label}" has no stored ${field}` });
+      const value = await vault.resolveField(item, field, { principal: `user:${userId}`, mode: 'reveal' });
+      res.setHeader('cache-control', 'private, no-store');
+      return this.json(res, 200, { itemId: item.id, field, value });
+    }
+    if (method !== 'DELETE') return this.json(res, 405, { error: 'DELETE /api/user/vault/items/:id' });
+    await vault.delete(item.id);
+    (await store.appendAudit({ principalId: actorPrincipal(identity.actor), action: 'vault.personal.deleted', detail: { itemId: item.id, label: item.label, owner: userId } }));
+    return this.json(res, 200, { deleted: true });
+  }
+
+  /**
+   * `GET /api/user/connections` and `PATCH /api/user/connections/:id`: a
+   * person's own app accounts in every organization they belong to (Profile →
+   * Personal), and who reaches each (wiki features/personal-items § App
+   * connections). Each stays connected within its organization. An agent
+   * acting for the person may narrow one, never widen it.
+   */
+  private async personalConnectionsRoute(req: http.IncomingMessage, res: http.ServerResponse, method: string,
+    identity: CallerIdentity, id: string | undefined) {
+    const store = this.deps.store;
+    const service = this.connections();
+    if (!service) return this.json(res, 503, { error: 'Connection storage is unavailable' });
+    let userId: string;
+    try { userId = requireHumanSubject(identity).userId; }
+    catch { return this.json(res, 403, { error: 'a person (or an agent acting for one) is required' }); }
+    const memberOf = new Set((await store.personReachAsync(userId)).memberOf);
+    const names = async (people: Record<string, unknown> | undefined) => Object.fromEntries(await Promise.all(Object.keys(people ?? {})
+      .map(async (person) => [person, (await store.userDisplayName(person)) ?? 'a former member'] as const)));
+    const shown = async (c: Awaited<ReturnType<ServiceConnections['personalAccounts']>>[number]) => ({
+      id: c.id, label: c.label, toolkit: c.toolkit, ...(c.mcp ? { mcp: { type: c.mcp.type, url: c.mcp.url } } : {}), status: c.status,
+      organizationId: c.organizationId, organizationName: (await store.getOrganization(c.organizationId))?.name ?? c.organizationId,
+      projectIds: c.projectIds, sharing: c.sharing, createdAt: c.createdAt,
+      ...(Object.keys(c.sharing.people ?? {}).length ? { peopleNames: await names(c.sharing.people) } : {}) });
+    const mine = (await service.personalAccounts(userId)).filter((c) => memberOf.has(c.organizationId));
+    if (!id) {
+      if (method !== 'GET') return this.json(res, 405, { error: 'GET /api/user/connections' });
+      return this.json(res, 200, await Promise.all(mine.map(shown)));
+    }
+    if (method !== 'PATCH') return this.json(res, 405, { error: 'PATCH /api/user/connections/:id {sharing}' });
+    const prior = mine.find((c) => c.id === id);
+    if (!prior) return this.json(res, 404, { error: `no app account ${id} of yours` });
+    const b = await this.body(req);
+    let sharing;
+    try { sharing = normalizeSharing(b.sharing, prior.sharing); }
+    catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
+    const widens = widensSharing(prior.sharing, sharing);
+    if (widens && identity.actor.kind !== 'interactive-human')
+      return this.json(res, 403, { error: `Only you can ${widens}, from your own session or the CLI; an agent acting for you cannot.` });
+    await service.setSharing(prior.organizationId, id, userId, sharing);
+    return this.json(res, 200, await shown((await service.personalAccounts(userId)).find((c) => c.id === id)!));
+  }
+
+  /** Whose an app account is, as an agent is told: a project's or a person's
+   * (`you` when it is the task's own person's); none for a request or a paid tool. */
+  private async connectionOwnerView(c: Pick<ServiceConnection, 'ownerId' | 'ownerProjectId'>, taskId: string): Promise<OwnerView | undefined> {
+    if (!c.ownerId && !c.ownerProjectId) return undefined;
+    return this.vaultOwnerView({ ownerUserId: c.ownerId, ownerProjectId: c.ownerProjectId } as VaultItem, taskId);
+  }
+  /** What a task's agent is told of a connection record: another task's record
+   * says nothing of that task, and a person's account (or a grant of one) that
+   * is not the task's own person's says nothing of its sharing, the projects it
+   * is shared with or who allowed it. */
+  private async connectionForTask<V extends object>(c: Pick<ServiceConnection, 'taskId' | 'ownerId'>, view: V, taskId: string): Promise<Partial<V>> {
+    const out = { ...view } as Record<string, unknown>;
+    if (c.taskId !== taskId) for (const key of ['why', 'taskId', 'role', 'via', 'audience', 'supersedes', 'offers']) delete out[key];
+    if (c.ownerId && c.ownerId !== (await this.deps.store.taskPersonUserId(taskId))) for (const key of ['sharing', 'projectIds', 'grantedBy']) delete out[key];
+    return out as Partial<V>;
+  }
+  /** "Abhimanyu", "Abhimanyu and Jane": the owners of the accounts a request asks for. */
+  private async offeredText(c: Pick<ServiceConnection, 'offers'>): Promise<string> {
+    const names = await Promise.all((await offeredOwners(this.deps.store, c)).map(async (id) => (await this.deps.store.userDisplayName(id)) ?? 'a member'));
+    return names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)}` : names[0] ?? 'Its owner';
+  }
+  /** The accounts of `userId` a request asks for. */
+  private async offersOf(org: string, c: Pick<ServiceConnection, 'offers'>, userId: string): Promise<string[]> {
+    const service = this.connections();
+    const mine: string[] = [];
+    for (const id of c.offers ?? []) if ((await service?.get(org, id).catch(() => undefined))?.ownerId === userId) mine.push(id);
+    return mine;
+  }
+
+  /**
+   * `/api/user/password-managers[/:id[/items]]`: the password managers a
+   * person linked (password-managers.ts). Linking hands tavya a token to their
+   * vault, so only they do it (their session or the CLI); an agent acting for
+   * them may list, browse (metadata only) and unlink.
+   */
+  private async personalManagersRoute(req: http.IncomingMessage, res: http.ServerResponse, method: string, url: URL,
+    identity: CallerIdentity, match: RegExpMatchArray) {
+    const store = this.deps.store;
+    let userId: string;
+    try { userId = requireHumanSubject(identity).userId; }
+    catch { return this.json(res, 403, { error: 'a person (or an agent acting for one) is required' }); }
+    if (!this.deps.broker) return this.json(res, 400, { error: 'no credential broker configured' });
+    const principal = actorPrincipal(identity.actor);
+    const [, managerId, items] = match;
+    if (!managerId) {
+      if (method === 'GET') return this.json(res, 200, (await listManagers(store, { userId })).map(managerView));
+      if (method !== 'POST') return this.json(res, 405, { error: 'GET or POST /api/user/password-managers' });
+      if (identity.actor.kind !== 'interactive-human')
+        return this.json(res, 403, { error: 'Only you can link a password manager, from your own session or the CLI; an agent acting for you cannot.' });
+      const b = await this.body(req);
+      const link = await linkManager(store, this.deps.broker, { kind: b.kind, label: b.label, token: b.token, bitwarden: b.bitwarden, principal, owner: { userId } });
+      return this.json(res, 200, managerView(link));
+    }
+    const link = await getManager(store, managerId);
+    if (!link || link.ownerUserId !== userId) return this.json(res, 404, { error: `no password manager ${managerId} of yours` });
+    if (items) {
+      if (method !== 'GET') return this.json(res, 405, { error: 'GET /api/user/password-managers/:id/items' });
+      return this.json(res, 200, await browseManager(this.deps.broker, link, url.searchParams.get('query') ?? '', Number(url.searchParams.get('limit')) || undefined));
+    }
+    if (method !== 'DELETE') return this.json(res, 405, { error: 'DELETE /api/user/password-managers/:id' });
+    const removedItems = await VaultItems.personal(store, this.deps.broker, userId).deleteReferencesTo(link.id);
+    await unlinkManager(store, this.deps.broker, link, principal);
+    return this.json(res, 200, { deleted: true, removedItems });
+  }
+
+  /** Whose a vault item is, as an agent (and the console) is told:
+   * the organization's, a project's (by name), or a person's (by name; `you`
+   * when it is the task's own person's). Never anything secret. */
+  private async vaultOwnerView(item: VaultItem, taskId?: string): Promise<OwnerView> {
+    const store = this.deps.store;
+    if (item.ownerUserId) {
+      const person = taskId ? await store.taskPersonUserId(taskId) : undefined;
+      return { kind: 'person', userId: item.ownerUserId, name: (await store.userDisplayName(item.ownerUserId)) ?? 'a member',
+        ...(person === item.ownerUserId ? { you: true as const } : {}) };
+    }
+    if (item.ownerProjectId) return { kind: 'project', projectId: item.ownerProjectId, name: (await store.getProject(item.ownerProjectId))?.name ?? item.ownerProjectId };
+    return { kind: 'organization' };
   }
 
   /** Every credential request an agent raises: a sub-task's comes through its

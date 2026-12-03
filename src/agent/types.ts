@@ -72,6 +72,8 @@ export interface PlatformToolContext {
     shortfall?: number;
     requestId?: string;
     cardId?: string;
+    /** The card is this person's own: they (or their Avatār) decide what it asks. */
+    ownerUserId?: string;
     fundingUrl?: string;
   }>;
   /** Fill a reserved Stripe virtual card into checkout fields over loopback CDP.

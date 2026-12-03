@@ -155,6 +155,8 @@ describe('connection gateway flow', () => {
   });
   it('enforces task, tenant, owner, and execution capability independently', async () => {
     const id = (await service.all())[0]!.id;
+    // Alice's own tasks would use her account at once (wiki features/personal-items): make them ask.
+    await service.setSharing(org, id, 'alice', { visibility: 'private', ownTasks: 'ask', decides: 'me' });
     expect((await request(`/api/connections/${id}/execute`, { token: forbiddenAgent, method: 'POST', body: { tool: 'GMAIL_FETCH_EMAILS', arguments: {} } })).status).toBe(403);
     expect((await request(`/api/connections/${id}/refresh?organizationId=${org}`, { user: 'bob', method: 'POST', body: {} })).status).toBe(403);
     expect((await request(`/api/connections/${id}/refresh?organizationId=${otherOrg}`, { method: 'POST', body: {} })).status).toBe(404);
@@ -167,6 +169,7 @@ describe('connection gateway flow', () => {
   });
   it('lets the owner allow an existing account for another task without signing in again', async () => {
     const account = (await service.all()).find(c => c.toolkit === 'gmail' && c.status === 'active')!.id;
+    // (Her own tasks ask for it: set in the test above.)
     const elsewhere = (await store.createProject('Elsewhere', {}, org)).id;
     const task = (await store.createTask({ projectId: elsewhere, title: 'Mail', workflow: 'just-do', workflowVersion: '1.0.0', params: { prompt: 'Mail' }, createdBy: { kind: 'user', userId: 'alice' } })).id;
     const mint = async (caps: string[]) => (await tokens.mint({ taskId: task, profileId: 'developer', role: 'do', principal: 'user:alice',

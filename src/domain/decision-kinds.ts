@@ -39,7 +39,8 @@ export const DECISION_KINDS: Readonly<Record<DecisionKind, DecisionKindInfo>> = 
   connection: { label: 'App connection request', decidedBy: 'authority', dismiss: 'ignore', events: ['connection.requested'] },
   account: { label: 'Your app account', decidedBy: 'owner', dismiss: 'ignore', events: ['connection.requested'] },
   'project-account': { label: "Project's app account", decidedBy: 'authority', dismiss: 'ignore', events: ['connection.requested'] },
-  spend: { label: 'Spending request', decidedBy: 'authority', dismiss: 'ignore', events: ['spend.requested'] },
+  // A person's card (wiki features/personal-items § Cards): asks its owner alone (`spend.approval-requested`).
+  spend: { label: 'Spending request', decidedBy: 'authority', dismiss: 'ignore', events: ['spend.requested', 'spend.approval-requested'] },
   'repository-access': { label: 'GitHub repository access', decidedBy: 'authority', dismiss: 'ignore',
     events: ['repository-access.approval-requested'] },
   // An MCP server's question during a tool call (wiki features/mcp-elicitation): the

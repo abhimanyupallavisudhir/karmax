@@ -5,8 +5,9 @@ import type { GatewayDeps } from '../../src/gateway/server.js';
 /** A hosted gateway with real Better Auth and authorization, an owner of one
  * organization with two projects, and a helper to call it as that owner's
  * browser (cookie) or as any bearer. Shared by the app-grant/OAuth suites. */
-export async function appGrantFixture(extra: Partial<GatewayDeps> = {}) {
-  const g = await hostedGateway(() => ({ hostLocal: true, ...extra }));
+export async function appGrantFixture(extra: Partial<GatewayDeps>
+  | ((fixture: Parameters<Parameters<typeof hostedGateway>[0] & Function>[0]) => Partial<GatewayDeps>) = {}) {
+  const g = await hostedGateway((fixture) => ({ hostLocal: true, ...(typeof extra === 'function' ? extra(fixture) : extra) }));
   const password = 'long-fixture-password';
   const { user, organization } = await g.owner({ name: 'Ada', email: 'ada@example.test', password, organization: 'Acme' });
   const site = await g.store.createProject('Site', undefined, organization.id);

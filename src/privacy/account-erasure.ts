@@ -1,4 +1,7 @@
 import crypto from 'node:crypto';
+import { kvPersonalItems, kvPersonalOwner } from '../autonomy/vault-items.js';
+import { personalAvatarPrefix } from '../autonomy/personal-avatars.js';
+import { deleteOwnerManagers } from '../autonomy/password-managers.js';
 import type { Store } from '../store/db.js';
 import type { IdentityService } from '../auth/identity.js';
 import type { CredentialBroker } from '../autonomy/broker.js';
@@ -184,6 +187,20 @@ export class AccountErasureService {
             await this.broker.deleteHandle(handle);
         for (const row of await this.store.kvEntries(`github-app:user:${userId}:`))
           if (row.key.startsWith(`github-app:user:${userId}:`)) await this.store.kvDelete(row.key);
+        // A person's own vault items (wiki features/personal-items): their
+        // index, usage, owner lookups and the Avatārs deciding for them; the
+        // secrets go with the shred below.
+        const personal = await this.store.kvGet(kvPersonalItems(userId));
+        try { for (const item of personal ? JSON.parse(personal) as Array<{ id?: unknown }> : []) if (typeof item.id === 'string') await this.store.kvDelete(kvPersonalOwner(item.id)); }
+        catch { /* an unreadable index: its key is deleted below all the same */ }
+        await this.store.kvDelete(kvPersonalItems(userId));
+        for (const prefix of [`vault:personal-usage:${userId}:`, personalAvatarPrefix(userId)])
+          for (const row of await this.store.kvEntries(prefix)) await this.store.kvDelete(row.key);
+        // The password managers they linked (wiki features/personal-items § Password managers).
+        await deleteOwnerManagers(this.store, this.broker, { userId });
+        // Their own payment cards (wiki features/personal-items § Cards): the
+        // rows go; the details go with the shred below; payments stay in the ledger.
+        await this.store.deleteUserCards(userId);
         // Crypto-shred everything else the user owns in the vault (SS-1).
         await this.broker.destroyScope(userScope(userId));
       });

@@ -8,9 +8,11 @@ import { taskRepositoryAccessRequests, type RepositoryAccessRequest } from '../i
 import type { RequestRecord } from '../domain/task-asks.js';
 import type { RequestKind } from '../domain/decision-kinds.js';
 import { ELICITATION_PREFIX, type McpElicitation } from './mcp-elicitations.js';
+import { personalAskText } from '../domain/personal-items.js';
+import { personalSpendAsk } from './personal-owner.js';
 
 /** A task's spend request as the to-do list reads it (Store.taskSpendRequests). */
-export interface SpendRequestRow { id: string; amount: number; currency: string; merchant?: string; why?: string;
+export interface SpendRequestRow { id: string; taskId?: string; cardId?: string; amount: number; currency: string; merchant?: string; why?: string;
   status: string; resolvedBy?: string; createdAt: number; updatedAt: number }
 
 /** Each request kind's record, for the reader's decision (KarmaxApi.decideTaskRequest). */
@@ -54,9 +56,14 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
       state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
       ...decided(request.resolution), createdAt: request.createdAt }, { kind: 'permission', request });
   }
-  for (const request of await read(() => new VaultItems(store, undefined, undefined, organizationId).requests({ taskId }))) {
+  const vault = new VaultItems(store, undefined, undefined, organizationId);
+  for (const request of await read(() => vault.requests({ taskId }))) {
     const what = request.name || request.domain || request.itemId || 'a vault item';
-    await push({ kind: 'credential', id: request.id, title: `${request.mode === 'reveal' ? 'Reveal' : 'Use'} ${what}`,
+    // A person's item says whose it is: "Let Jane's task #42 use Abhimanyu's GitHub login?"
+    const personal = request.ownerUserId && request.itemId ? await vault.decisionItem(request.itemId).catch(() => undefined) : undefined;
+    const title = personal?.ownerUserId ? await personalRequestTitle(store, taskId, request.mode, personal.ownerUserId, personal.label, personal.type)
+      : `${request.mode === 'reveal' ? 'Reveal' : 'Use'} ${what}`;
+    await push({ kind: 'credential', id: request.id, title,
       ...(request.why ? { why: request.why } : {}),
       state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : 'done',
       ...decided(request.resolution), createdAt: Number((request as { createdAt?: number }).createdAt ?? 0) }, { kind: 'credential', request });
@@ -81,7 +88,10 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     if (c.taskId !== taskId || c.organizationId !== organizationId) continue;
     const kind = connectionKind(c);
     const open = OPEN_CONNECTION.includes(c.status);
-    const title = kind === 'account' ? `${c.reconnects ? 'Sign in again to' : 'Connect'} your ${c.label || c.toolkit} account`
+    // A request for a person's own account says whose: "Let Jane's task #42 use Abhimanyu's Gmail account?"
+    const offered = kind === 'connection' && c.offers?.length ? (await offeredOwners(store, c))[0] : undefined;
+    const title = offered ? await personalRequestTitle(store, taskId, 'use', offered, c.label || c.toolkit, 'account')
+      : kind === 'account' ? `${c.reconnects ? 'Sign in again to' : 'Connect'} your ${c.label || c.toolkit} account`
       : kind === 'project-account' ? `Connect the project's ${c.label || c.toolkit} account` : `Connect ${c.label || c.toolkit}`;
     await push({ kind, id: c.id, title, ...(c.why ? { why: c.why } : {}),
       state: open ? (c.dismissed ? 'closed' : 'open') : c.status === 'active' || c.status === 'denied' ? 'done' : 'closed',
@@ -107,7 +117,11 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     const person = request.resolvedBy && !String(request.resolvedBy).startsWith('system');
     if (!asked && !person) continue;
     const amount = money(request.amount, request.currency) + (request.merchant ? ` at ${request.merchant}` : '');
-    await push({ kind: 'spend', id: request.id, title: request.status === 'needs_funding' ? `Fund the card for ${amount}` : `Approve ${amount}`,
+    // A person's card: whose it is, in the ask (wiki features/personal-items § Cards).
+    const card = request.cardId ? await store.getCard(request.cardId).catch(() => undefined) : undefined;
+    const title = card?.scope === 'user' && request.status !== 'needs_funding' ? await personalSpendAsk(store, { ...request, taskId }, card)
+      : request.status === 'needs_funding' ? `Fund the card for ${amount}` : `Approve ${amount}`;
+    await push({ kind: 'spend', id: request.id, title,
       ...(request.why ? { why: request.why } : {}),
       state: asked ? 'open' : request.status === 'expired' || request.status === 'canceled' ? 'closed' : 'done',
       ...(!asked && person ? { decidedBy: actor(request.resolvedBy), decidedAt: request.updatedAt } : {}),
@@ -141,4 +155,23 @@ function money(amount: number, currency: string): string {
 function capabilityWords(capabilities: readonly string[]): string {
   const shown = capabilities.slice(0, 2).join(', ');
   return capabilities.length > 2 ? `${shown} and ${capabilities.length - 2} more` : shown || 'a permission';
+}
+
+/** "Let Jane's task #42 use Abhimanyu's GitHub login?" (wiki features/personal-items). */
+export async function personalRequestTitle(store: Pick<Store, 'taskPersonUserId' | 'userDisplayName' | 'getTask'>, taskId: string,
+  mode: 'use' | 'reveal', owner: string, label: string, type?: string): Promise<string> {
+  const person = await store.taskPersonUserId(taskId);
+  const task = await store.getTask(taskId);
+  return personalAskText({ requester: person ? (await store.userDisplayName(person)) ?? undefined : undefined, taskNum: task?.num ?? undefined,
+    owner: (await store.userDisplayName(owner)) ?? 'a member', label, what: type === 'login' || type === 'account' ? type : undefined, mode, ownTask: person === owner });
+}
+
+/** The owners of the people's accounts a connection request asks for. */
+export async function offeredOwners(store: Pick<Store, 'kvGet'>, c: Pick<ServiceConnection, 'offers'>): Promise<string[]> {
+  const owners = new Set<string>();
+  for (const id of c.offers ?? []) {
+    try { const owner = (JSON.parse((await store.kvGet(CONNECTION_PREFIX + id)) ?? '{}') as ServiceConnection).ownerId; if (owner) owners.add(owner); }
+    catch { /* gone */ }
+  }
+  return [...owners];
 }
