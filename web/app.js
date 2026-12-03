@@ -9045,7 +9045,7 @@ function noteRowAskEvent(ev) {
   if (ev.taskId && ROW_ASK_EVENT.test(ev.type || '')) rowAskVersions.set(ev.taskId, (rowAskVersions.get(ev.taskId) ?? 0) + 1);
 }
 /** Whether the signed-in person can connect an account for this request (connectionRows' rule). */
-function rowCanConnect(c, userId) { return c.ownerProjectId ? c.canManage !== false : !c.ownerId || c.ownerId === userId; }
+function rowCanConnect(c, userId) { return typeof c.mayConnect === 'boolean' ? c.mayConnect : c.ownerProjectId ? c.canManage === true : c.ownerId === userId; }
 function rowDecisionId(row) { return row.dataset.vreq || row.dataset.preq || row.dataset.areq || row.dataset.raccess; }
 function rowOrganizationId(t) {
   return projectById(t.projectId)?.organizationId || S.searchResult?.projects?.find((p) => p.id === t.projectId)?.organizationId || S.organizationId;
@@ -9105,10 +9105,10 @@ function rowAskHtml(t) {
     ...pending(loaded.permission).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-preq="${esc(request.id)}">
       ${permissionAskHtml(request, 'row-ask-q')}
       <span class="row-ask-actions"><button type="button" class="btn sm primary" data-preq-act="approve">Allow</button><button type="button" class="btn sm" data-preq-act="deny">Deny</button></span></div>`),
-    ...pending(loaded.authorization).filter((request) => request.mayApprove ?? request.recipients?.includes(signedIn)).map((request) => `<div class="row-decision" data-areq="${esc(request.id)}">
+    ...pending(loaded.authorization).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-areq="${esc(request.id)}">
       ${authorizationAskHtml(request, loaded.items, 'row-ask-q')}
       <span class="row-ask-actions"><button type="button" class="btn sm primary" data-areq-act="approve" title="${authorizationApproveTip(request)}">${authorizationApproveLabel(request)}</button><button type="button" class="btn sm" data-areq-act="deny">Deny</button></span></div>`),
-    ...pending(loaded.repository).filter((request) => request.recipients?.includes(signedIn)).map((request) => `<div class="row-decision" data-raccess="${esc(request.id)}">
+    ...pending(loaded.repository).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-raccess="${esc(request.id)}">
       <span class="row-ask-q">Give <span class="mono">${esc(request.login)}</span> access to <span class="mono">${esc(request.slug)}</span>?</span>
       <span class="row-ask-actions"><button type="button" class="btn sm primary" data-raccess-act="approve">Give access</button><button type="button" class="btn sm" data-raccess-act="deny">Deny</button></span></div>`),
   ];
@@ -28591,7 +28591,9 @@ function toMinorUnits(value, currency = 'usd') { return Math.round(Number(value)
 function fromMinorUnits(minor, currency = 'usd') { const digits = currencyDigits(currency); return (minor / 10 ** digits).toFixed(digits); }
 function spendRequestRow(r) {
   return `<div class="queue-item"><div style="flex:1"><b>${esc(money(r.amount, r.currency))}</b> ${r.merchant ? `at ${esc(r.merchant)}` : ''} <span class="chip">${esc(paymentStatusLabel(r.status))}</span><div class="task-sub">${esc(r.why || r.reason || '')}</div></div>
-          ${['pending_approval', 'needs_funding'].includes(r.status) ? `<button class="btn sm" data-payapprove="${r.id}">${r.status === 'needs_funding' ? 'Retry' : 'Approve'}</button><button class="btn sm danger" data-paydeny="${r.id}">Deny</button>` : ''}</div>`;
+          ${['pending_approval', 'needs_funding'].includes(r.status) ? (mayApproveRequest(r)
+    ? `<button class="btn sm" data-payapprove="${r.id}">${r.status === 'needs_funding' ? 'Retry' : 'Approve'}</button><button class="btn sm danger" data-paydeny="${r.id}">Deny</button>`
+    : waitingOnHtml(r)) : ''}</div>`;
 }
 async function wirePaymentProviders(box, organizationId, onChange) {
   const list = box.querySelector('.pay-providers-list');
@@ -29055,8 +29057,9 @@ function authorizationApproveTip(request) { return request.target?.queueAfterApp
 // Who may answer a request, as its GET route says for the reader (task #1093):
 // anyone whose authority covers it, routed or not. A reader who may not sees
 // whom it waits on instead of buttons that would be refused.
-function mayApproveRequest(request) { return request.mayApprove !== false; }
-function mayDenyRequest(request) { return request.mayDeny !== false; }
+// The server decides who may (the permission engine): a request it sent no answer for shows no button.
+function mayApproveRequest(request) { return request.mayApprove === true; }
+function mayDenyRequest(request) { return request.mayDeny === true; }
 function waitingOnHtml(request) {
   return request.waitingOn ? `<span class="task-sub" title="Only they can decide this">Waiting on ${esc(request.waitingOn)}</span>` : '';
 }
@@ -29113,9 +29116,8 @@ function autonomyIntroHtml(autonomy, projectId) {
 }
 
 function approvalBannerHtml(requests, items = []) {
-  const signedInUserId = typeof S.user === 'string' ? S.user : S.user?.id;
   return requests.map((request) => {
-    const canResolve = request.mayApprove ?? (signedInUserId && request.recipients.includes(signedInUserId));
+    const canResolve = mayApproveRequest(request);
     return `<div class="tf-approval-row" data-areq="${esc(request.id)}">
       <span class="tf-ready-mark" aria-hidden="true">!</span>
       <div class="tf-approval-main">
@@ -29131,12 +29133,11 @@ function approvalBannerHtml(requests, items = []) {
 }
 
 function authorizationRequestRows(requests, { historyLimit = 20 } = {}) {
-  const signedInUserId = typeof S.user === 'string' ? S.user : S.user?.id;
   const pending = requests.filter((request) => request.status === 'pending');
   const recent = requests.filter((request) => request.status !== 'pending').slice(-historyLimit).reverse();
   const pendingHtml = pending.map((request) => {
-    const canResolve = request.mayApprove ?? (signedInUserId && request.recipients.includes(signedInUserId));
-    const canDeny = request.mayDeny ?? canResolve;
+    const canResolve = mayApproveRequest(request);
+    const canDeny = mayDenyRequest(request);
     return `<div class="approval-request${request.dismissed ? ' approval-request-dismissed' : ''}" data-areq="${esc(request.id)}">
     <div class="approval-request-main">
       <div class="approval-request-title">${authorizationAskHtml(request, S.approvalItems, 'approval-request-ask')}
@@ -29164,12 +29165,11 @@ function authorizationRequestRows(requests, { historyLimit = 20 } = {}) {
 
 // A task's creator cannot see a repository on GitHub; its GitHub admins decide.
 function repositoryAccessRequestRows(requests, { historyLimit = 20 } = {}) {
-  const signedInUserId = typeof S.user === 'string' ? S.user : S.user?.id;
   const pending = requests.filter((request) => request.status === 'pending');
   const recent = requests.filter((request) => request.status !== 'pending').slice(-historyLimit).reverse();
   const asked = (request) => request.approvers.map((approver) => esc(approver.login)).join(', ');
   const pendingHtml = pending.map((request) => {
-    const canResolve = signedInUserId && request.recipients.includes(signedInUserId);
+    const canResolve = mayApproveRequest(request);
     return `<div class="approval-request${request.dismissed ? ' approval-request-dismissed' : ''}" data-raccess="${esc(request.id)}">
     <div class="approval-request-main">
       <div class="approval-request-title">Give <span class="mono">${esc(request.login)}</span> access to <span class="mono">${esc(request.slug)}</span> on GitHub? ${request.dismissed ? ignoredChip() : ''}</div>
@@ -29336,7 +29336,8 @@ function connectionRows(connections, inTask = false) {
     const own = c.ownerId === userId;
     // A project's account is its maintainers' to manage (the server says who).
     const mine = c.ownerProjectId ? c.canManage !== false : own;
-    const canConnect = c.ownerProjectId ? mine : !c.ownerId || own;
+    // An open request: the server says whether the reader may connect it (the permission engine).
+    const canConnect = typeof c.mayConnect === 'boolean' ? c.mayConnect : c.ownerProjectId ? mine : !c.ownerId || own;
     // The person's own connected accounts, newest first; Allow uses the one picked.
     const reusable = canConnect && c.status === 'requested' ? c.reusable || [] : [];
     const accountNames = connectionAccountNames(reusable);

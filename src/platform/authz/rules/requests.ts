@@ -48,7 +48,14 @@ export interface DecideConnection extends Base {
   offeredOwners?: string[];
 }
 
-export type DecideRequest = DecideCredential | DecideSpend | DecideConnection;
+/** A GitHub access request: the repository's GitHub admins decide (live, at the route: `RepositoryAccess.assertMayDecide`);
+ * its buttons follow the admins found when it was asked (`approvers`), not a GitHub call per page view. */
+export interface DecideRepositoryAccess extends Base {
+  type: 'repository-access';
+  request: { id: string; approvers: Array<{ userId: string }> };
+}
+
+export type DecideRequest = DecideCredential | DecideSpend | DecideConnection | DecideRepositoryAccess;
 
 const may = async (engine: AuthorizationEngine, principal: Principal, capability: string,
   scope: { projectId?: string; organizationId?: string; taskId?: string }) =>
@@ -220,6 +227,15 @@ export const decideRequestRule: Rule<DecideRequest | { type: string; kind: 'deci
     case 'credential': return credential(engine, principal, action as DecideCredential);
     case 'spend': return spend(engine, principal, action as DecideSpend);
     case 'connection': return connection(engine, principal, action as DecideConnection);
+    case 'repository-access': {
+      const { request } = action as DecideRepositoryAccess;
+      const person = principal.kind === 'person' ? principal.person : undefined;
+      const admins = request.approvers.map((approver) => `user:${approver.userId}`);
+      return person && request.approvers.some((approver) => approver.userId === person)
+        ? allowed(step('github.admin', true, `{user:${person}} administers the repository on GitHub`))
+        : refused([step('github.admin', false, 'only the repository\'s GitHub admins decide it')], { text: 'a GitHub admin of the repository' },
+          admins, await engine.names(admins));
+    }
     default: {
       const external = engine.requestRule(action.type);
       if (!external) throw new Error(`no rule for ${action.type} requests`);

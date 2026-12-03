@@ -4822,10 +4822,12 @@ export class KarmaxApi {
           ...(ignore.allow ? { dismissRoute: { method: 'POST', path: `/api/connections/${encodeURIComponent(c.id)}/dismiss${org}` } } : {}) };
       }
       case 'repository-access': {
-        const may = !!userId && raw.request.approvers.some((approver) => approver.userId === userId);
-        const waitingOn = may ? undefined : await decidersText(this.deps.store, raw.request.approvers.map((approver) => `user:${approver.userId}`));
-        return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}),
-          ...(may ? { dismissRoute: resolve('/api/repository-access-requests', raw.request.id) } : {}) };
+        const decision = await this.authz.authorize(await this.authz.principalOf(reader, token), { kind: 'decide-request',
+          type: 'repository-access', verb: 'approve', organizationId, request: raw.request } as never);
+        await this.authz.shadow('repository-access.view', decision, async () => !!userId && raw.request.approvers.some((approver) => approver.userId === userId),
+          { requestId: raw.request.id });
+        return { mayDecide: decision.allow, ...(!decision.allow && decision.whoCanGrantText ? { waitingOn: decision.whoCanGrantText } : {}),
+          ...(decision.allow ? { dismissRoute: resolve('/api/repository-access-requests', raw.request.id) } : {}) };
       }
       case 'elicitation': {
         // The person whose connection it is; a project's or a Tools connection's: who keeps it (wiki features/mcp-elicitation).
@@ -8028,8 +8030,16 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     (await this.require(token, 'task:read', { taskId: input.taskId, projectId: task?.projectId, organizationId: input.organizationId }));
     if (!task || project?.organizationId !== input.organizationId || !this.deps.githubApp) return [];
     const summary = { id: task.id, ...(task.num != null ? { num: task.num } : {}), title: task.title, projectId: task.projectId };
-    return (await this.repositoryAccess().requests(input.organizationId, { taskId: task.id }))
-      .map((request) => ({ ...request, task: summary }));
+    const caller = (await this.deps.tokens.verify(token))!;
+    const reader = await this.authz.principalOf(caller, token);
+    return __asyncCollections.map(await this.repositoryAccess().requests(input.organizationId, { taskId: task.id }), async (request) => {
+      if (request.status !== 'pending') return { ...request, task: summary };
+      // Its buttons, by the rule the to-do list reads too (src/platform/authz/rules/requests.ts).
+      const decision = await this.authz.authorize(reader, { kind: 'decide-request', type: 'repository-access', verb: 'approve',
+        organizationId: input.organizationId, request } as never);
+      return { ...request, task: summary, mayApprove: decision.allow, mayDeny: decision.allow,
+        ...(!decision.allow && decision.whoCanGrantText ? { waitingOn: decision.whoCanGrantText } : {}) };
+    });
   }
 
   /** A repository's GitHub admin decides; approval gives access and retries the task. */

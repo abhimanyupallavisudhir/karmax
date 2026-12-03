@@ -8811,8 +8811,19 @@ export class Gateway {
         }
       }
       const paymentRequests = p.match(/^\/api\/organizations\/([^/]+)\/payments\/requests$/);
-      if (paymentRequests && method === 'GET')
-        return this.json(res, 200, (await store.listPaymentSpendRequests({ organizationId: paymentRequests[1]! })));
+      if (paymentRequests && method === 'GET') {
+        // Each open one says whether the reader may decide it, by the rule decideSpend keeps (the permission engine).
+        const reader = await this.authz.principalOf(authRecord, token);
+        const requests = await store.listPaymentSpendRequests({ organizationId: paymentRequests[1]! });
+        return this.json(res, 200, await __asyncCollections.map(requests, async (request: any) => {
+          if (!['pending_approval', 'needs_funding'].includes(request.status)) return request;
+          const card = request.cardId ? await store.getCard(request.cardId).catch(() => undefined) : undefined;
+          const decision = await this.authz.authorize(reader, { kind: 'decide-request', type: 'spend', verb: 'approve',
+            organizationId: paymentRequests[1]!, request, ...(card ? { card } : {}) } as never);
+          return { ...request, mayApprove: decision.allow, mayDeny: decision.allow,
+            ...(!decision.allow && decision.whoCanGrantText ? { waitingOn: decision.whoCanGrantText } : {}) };
+        }));
+      }
       const paymentTransactions = p.match(/^\/api\/organizations\/([^/]+)\/payments\/transactions$/);
       if (paymentTransactions && method === 'GET')
         return this.json(res, 200, (await store.listPaymentTransactions(paymentTransactions[1]!)));
@@ -8880,8 +8891,15 @@ export class Gateway {
           if (p === '/api/connections' && method === 'GET') {
             // A person lists their own accounts; anyone reading a project, the project's.
             if (!taskId && !ownerId && !projectId) requireOwner();
+            const reader = await this.authz.principalOf(authRecord, token);
             const listed = await Promise.all((await service.list(org, { ownerId, taskId, projectId })).map(async (c) => {
               const canManage = c.ownerProjectId ? await maintains(c.ownerProjectId) : !!ownerId && c.ownerId === ownerId;
+              // An open request of a task: whether the reader may connect it, by the rule its connect route keeps
+              // (src/platform/authz/rules/requests.ts), so the console shows Connect only where it works.
+              const mayConnect = c.taskId && OPEN_CONNECTION.includes(c.status) && !c.grantedConnectionId
+                ? (await this.authz.authorize(reader, { kind: 'decide-request', type: 'connection', verb: 'approve', organizationId: org,
+                  request: { id: c.id, taskId: c.taskId, ownerId: c.ownerId, ownerProjectId: c.ownerProjectId, label: c.label } } as never)).allow
+                : undefined;
               // An open request someone else must answer says whom it waits on (task #1093):
               // a person's own account is theirs alone; a project's, its maintainers'.
               // A request for people's accounts waits on their owners (wiki features/personal-items).
@@ -8892,7 +8910,7 @@ export class Gateway {
                 : (await store.userDisplayName(c.ownerId!)) ?? undefined);
               // Who answers its app's questions (wiki features/mcp-elicitation § Answer policy): an account's own setting.
               const answers = c.mcp && !c.grantedConnectionId && !c.instant && (c.ownerId || c.ownerProjectId) ? (await elicitationPolicy(store, c.id)).policy : undefined;
-              return { ...c, canManage, ...(waitingOn ? { waitingOn } : {}), ...(answers ? { elicitationPolicy: answers } : {}),
+              return { ...c, canManage, ...(mayConnect === undefined ? {} : { mayConnect }), ...(waitingOn ? { waitingOn } : {}), ...(answers ? { elicitationPolicy: answers } : {}),
                 // Whose it is, as an agent is told (wiki features/personal-items § Resolution).
                 ...(callerTaskId ? { owner: await this.connectionOwnerView(c, callerTaskId),
                   usable: c.status === 'active' && await service.usableBy(c as ServiceConnection, callerTaskId, projectId ?? '') } : {}) };
