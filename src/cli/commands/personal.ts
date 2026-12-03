@@ -19,6 +19,17 @@ export const PERSONAL_HELP = `  personal [list]                        Your own 
   personal show <id>                     Print its secret (you yourself, not an agent acting for you)
   personal rm <id>                       Delete it; tasks using it lose it at once
   personal avatar [<organization> <avatar task id>|none]   The Avatār deciding for your items there
+  personal apps [list]                   Your own app accounts, in each organization where you connected them
+  personal apps share <id> [--visible org|private] [--own allow|ask] [--decides me|avatar] [--unshare <user id>]
+  personal managers [list]               Your linked password managers (1Password, Bitwarden)
+  personal managers link 1password [--name <label>] < token      A service account token, on stdin
+  personal managers link bitwarden --bitwarden-org <id> [--region us|eu] [--name <label>] < token
+                                         A Secrets Manager machine account access token, on stdin
+  personal managers browse <manager id> [query]   Its items: titles, sites, vaults (never a value)
+  personal managers add <manager id> <ref> [--type …] [--name <label>] [--private]
+                                         Reference one (op://vault/item[/field], or a Bitwarden secret id):
+                                         fetched from the manager at each use, never copied
+  personal managers rm <manager id>      Unlink it; the items referencing it go too
   personal cards [list]                  Your own payment cards (every organization you belong to)
   personal cards add <name> --limit <amount> [--currency usd] [--private]
                card details on stdin: "<number> <cvc> <MM/YYYY>"   Register one you hold; its limit is your budget for it
@@ -27,6 +38,45 @@ export const PERSONAL_HELP = `  personal [list]                        Your own 
   personal cards rm <id>                 Remove it; tasks using it lose it at once
   personal cards approve|deny <payment request id> [--always]   Decide a payment someone's task asks of your card
 `;
+
+interface PersonalApp { id: string; label: string; toolkit: string; mcp?: { url: string }; status: string; organizationId: string; organizationName: string;
+  sharing: PersonalItem['sharing']; peopleNames?: Record<string, string> }
+
+/** The sharing flags of `share`, as a partial sharing; `--unshare` drops one person from `people`. */
+function sharingFlags(flags: Record<string, any>, people?: Record<string, string>): Record<string, unknown> {
+  const sharing: Record<string, unknown> = {};
+  if (flags.visible) { sharing.visibility = VISIBLE[String(flags.visible)]; if (!sharing.visibility) throw new CliError('--visible is org or private', EXIT.usage); }
+  if (flags.own) sharing.ownTasks = String(flags.own);
+  if (flags.decides) sharing.decides = String(flags.decides);
+  if (flags.unshare) {
+    const kept = { ...people };
+    delete kept[String(flags.unshare)];
+    sharing.people = kept;
+  }
+  return sharing;
+}
+const sharingText = (sharing: PersonalItem['sharing']) => `${sharing.visibility === 'private' ? 'only your tasks' : 'visible to your organizations'}, your tasks ${sharing.ownTasks}, ${sharing.decides === 'avatar' ? 'your Avatār decides' : 'you decide'}`;
+
+/** `tavya personal apps`: your own app accounts (wiki features/personal-items § App connections). */
+async function personalApps(api: Api, args: string[], out: Output, flags: Record<string, any>): Promise<void> {
+  const [action = 'list', id] = args;
+  if (action === 'list' || action === 'ls') {
+    const apps = await api.get<PersonalApp[]>('/api/user/connections');
+    return out.result(apps, apps.length ? table([['ID', 'APP', 'ORGANIZATION', 'VISIBLE', 'MY TASKS', 'DECIDES', 'ALWAYS FOR'],
+      ...apps.map((app) => [app.id, app.label, app.organizationName, app.sharing.visibility === 'private' ? 'only mine' : 'organization',
+        app.sharing.ownTasks, app.sharing.decides === 'avatar' ? 'my Avatār' : 'me',
+        Object.keys(app.sharing.people ?? {}).map((person) => app.peopleNames?.[person] ?? person).join(', ') || '—'])])
+      : 'No app accounts of yours yet: connect one in Settings → Connected apps.');
+  }
+  if (action === 'share') {
+    if (!id) throw new CliError('usage: tavya personal apps share <id> [--visible org|private] [--own allow|ask] [--decides me|avatar] [--unshare <user id>]', EXIT.usage);
+    const prior = flags.unshare ? (await api.get<PersonalApp[]>('/api/user/connections')).find((app) => app.id === id) : undefined;
+    if (flags.unshare && !prior) throw new CliError(`no app account ${id} of yours`, EXIT.usage);
+    const saved = await api.request<PersonalApp>('PATCH', `/api/user/connections/${encodeURIComponent(id)}`, { sharing: sharingFlags(flags, prior?.sharing.people) });
+    return out.result(saved, `${saved.label} (${saved.organizationName}): ${sharingText(saved.sharing)}.`);
+  }
+  throw new CliError(`unknown personal apps command "${action}" (list, share)`, EXIT.usage);
+}
 
 interface PersonalCard { id: string; label: string; cap: number; spent: number; remaining: number; currency?: string; last4?: string;
   sharing: PersonalItem['sharing']; peopleNames?: Record<string, string> }
@@ -106,6 +156,7 @@ async function cards(api: Api, args: string[], out: Output, flags: Record<string
 
 export async function personal(api: Api, args: string[], out: Output, flags: Record<string, any>): Promise<void> {
   const [action = 'list', ...rest] = args;
+  if (action === 'apps' || action === 'app') return personalApps(api, rest, out, flags);
   if (action === 'cards' || action === 'card') return cards(api, rest, out, flags);
   if (action === 'list' || action === 'ls') {
     const items = await api.get<PersonalItem[]>('/api/user/vault/items');
@@ -130,19 +181,10 @@ export async function personal(api: Api, args: string[], out: Output, flags: Rec
   const [id] = rest;
   if (action === 'share') {
     if (!id) throw new CliError('usage: tavya personal share <id> [--visible org|private] [--own allow|ask] [--decides me|avatar] [--unshare <user id>]', EXIT.usage);
-    const sharing: Record<string, unknown> = {};
-    if (flags.visible) { sharing.visibility = VISIBLE[String(flags.visible)]; if (!sharing.visibility) throw new CliError('--visible is org or private', EXIT.usage); }
-    if (flags.own) sharing.ownTasks = String(flags.own);
-    if (flags.decides) sharing.decides = String(flags.decides);
-    if (flags.unshare) {
-      const item = (await api.get<PersonalItem[]>('/api/user/vault/items')).find((candidate) => candidate.id === id);
-      if (!item) throw new CliError(`no personal item ${id}`, EXIT.usage);
-      const people = { ...item.sharing.people };
-      delete people[String(flags.unshare)];
-      sharing.people = people;
-    }
-    const saved = await api.post<PersonalItem>('/api/user/vault/items', { id, sharing });
-    return out.result(saved, `${saved.label}: ${saved.sharing.visibility === 'private' ? 'only your tasks' : 'visible to your organizations'}, your tasks ${saved.sharing.ownTasks}, ${saved.sharing.decides === 'avatar' ? 'your Avatār decides' : 'you decide'}.`);
+    const item = flags.unshare ? (await api.get<PersonalItem[]>('/api/user/vault/items')).find((candidate) => candidate.id === id) : undefined;
+    if (flags.unshare && !item) throw new CliError(`no personal item ${id}`, EXIT.usage);
+    const saved = await api.post<PersonalItem>('/api/user/vault/items', { id, sharing: sharingFlags(flags, item?.sharing.people) });
+    return out.result(saved, `${saved.label}: ${sharingText(saved.sharing)}.`);
   }
   if (action === 'show' || action === 'reveal') {
     if (!id) throw new CliError('usage: tavya personal show <id>', EXIT.usage);
@@ -166,5 +208,50 @@ export async function personal(api: Api, args: string[], out: Output, flags: Rec
       ...organizations.map((org) => [`${org.name} (${org.organizationId})`, org.candidates.find((c) => c.id === org.avatarId)?.name ?? 'you',
         org.candidates.map((c) => `${c.name} (${c.id})`).join(', ') || '—'])]));
   }
-  throw new CliError(`unknown personal command "${action}" (list, add, share, show, rm, avatar, cards)`, EXIT.usage);
+  if (action === 'managers' || action === 'manager') return managers(api, rest, out, flags);
+  throw new CliError(`unknown personal command "${action}" (list, add, share, show, rm, avatar, apps, cards, managers)`, EXIT.usage);
+}
+
+interface ManagerLink { id: string; kind: string; label: string; createdAt: number; bitwarden?: { organizationId: string; region: string } }
+interface RemoteItem { ref: string; title: string; type: string; vault?: string; websites?: string[] }
+
+/** `tavya personal managers …`: the same routes as Profile → Personal → Password managers. */
+async function managers(api: Api, args: string[], out: Output, flags: Record<string, any>): Promise<void> {
+  const [action = 'list', ...rest] = args;
+  if (action === 'list' || action === 'ls') {
+    const links = await api.get<ManagerLink[]>('/api/user/password-managers');
+    return out.result(links, links.length ? table([['ID', 'NAME', 'KIND', 'LINKED'],
+      ...links.map((link) => [link.id, link.label, link.kind, new Date(link.createdAt).toISOString().slice(0, 10)])]) : 'No password managers linked.');
+  }
+  if (action === 'link') {
+    const [kind] = rest;
+    if (kind !== '1password' && kind !== 'bitwarden') throw new CliError('usage: tavya personal managers link 1password|bitwarden [--bitwarden-org <id>] < token', EXIT.usage);
+    // The token comes on stdin, never as an argument (shell history, ps).
+    if (process.stdin.isTTY) throw new CliError(`pipe the ${kind === '1password' ? 'service account token' : 'machine account access token'} on stdin, e.g. tavya personal managers link ${kind} < token.txt`, EXIT.usage);
+    const token = (await readStdin()).trim();
+    const link = await api.post<ManagerLink>('/api/user/password-managers', { kind, token, ...(flags.name ? { label: String(flags.name) } : {}),
+      ...(kind === 'bitwarden' ? { bitwarden: { organizationId: flags['bitwarden-org'], ...(flags.region ? { region: String(flags.region) } : {}) } } : {}) });
+    return out.result(link, `Linked ${link.label} (${link.id}).`);
+  }
+  const [id, ...more] = rest;
+  if (!id) throw new CliError(`usage: tavya personal managers ${action} <manager id> …`, EXIT.usage);
+  if (action === 'browse' || action === 'items') {
+    const query = more.join(' ').trim();
+    const items = await api.get<RemoteItem[]>(`/api/user/password-managers/${encodeURIComponent(id)}/items${query ? `?query=${encodeURIComponent(query)}` : ''}`);
+    return out.result(items, items.length ? table([['REF', 'TITLE', 'TYPE', 'VAULT', 'SITES'],
+      ...items.map((item) => [item.ref, item.title, item.type, item.vault ?? '—', (item.websites ?? []).join(',') || '—'])]) : 'Nothing matches.');
+  }
+  if (action === 'add') {
+    const [ref] = more;
+    if (!ref) throw new CliError('usage: tavya personal managers add <manager id> <ref> [--type …] [--name <label>] [--private]', EXIT.usage);
+    const created = await api.post<PersonalItem>('/api/user/vault/items', { reference: { managerId: id, ref },
+      ...(flags.type ? { type: String(flags.type) } : {}), ...(flags.name ? { label: String(flags.name) } : {}),
+      ...(flags.private ? { sharing: { visibility: 'private' } } : {}) });
+    return out.result(created, `Added ${created.label} (${created.id}), read live from the password manager.`);
+  }
+  if (action === 'rm' || action === 'unlink' || action === 'delete') {
+    const result = await api.request<{ removedItems: number }>('DELETE', `/api/user/password-managers/${encodeURIComponent(id)}`);
+    return out.result(result, `Unlinked ${id}${result?.removedItems ? `; removed ${result.removedItems} item${result.removedItems === 1 ? '' : 's'} referencing it` : ''}.`);
+  }
+  throw new CliError(`unknown command "personal managers ${action}" (list, link, browse, add, rm)`, EXIT.usage);
 }

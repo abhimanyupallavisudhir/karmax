@@ -113,6 +113,24 @@ describe('a request for a person’s item', () => {
     expect((await call(asker, 'POST', '/api/vault/resolve', { itemId: item.id, field: 'password', mode: 'use' })).status).not.toBe(403);
   });
 
+  it('keeps a person’s private item, whom they share with, and their saved sessions out of others’ hands', async () => {
+    const mine = VaultItems.personal(store, broker, 'abhi', directory);
+    const secret = await mine.save({ type: 'login', label: 'Bank', domains: ['bank.example'], sharing: { visibility: 'private', ownTasks: 'ask' }, secrets: { password: 'pw' } });
+    // Abhi's own task asks (own tasks: Ask); an Administrator listing requests learns not even its name.
+    const own = (await call(await agent((await task('abhi')).id, 'abhi'), 'POST', '/api/vault/requests', { itemId: secret.id, mode: 'use' })).body;
+    expect(own.status).toBe('needs_approval');
+    const seen = (await call(await person('owner'), 'GET', '/api/vault/requests')).body.find((r: any) => r.id === own.requestId);
+    expect(JSON.stringify(seen)).not.toMatch(/Bank|bank\.example/);
+    // A visible item says whose it is, never whom else Abhi lets use it.
+    const shared = await mine.save({ type: 'session', label: 'Notion', domains: ['notion.so'], sharing: { people: { jane: 'use' } }, secrets: { session: JSON.stringify({ version: 1, capturedAt: 1, cookies: [], storage: [] }) } });
+    const admins = await task('admin');
+    const listed = (await call(await agent(admins.id, 'admin'), 'GET', '/api/vault/items')).body.find((item: any) => item.id === shared.id);
+    expect(listed?.sharing?.people).toBeUndefined();
+    // An Administrator's task (credential:write) cannot overwrite Abhi's saved session: it asks him.
+    const replaced = await call(await agent(admins.id, 'admin'), 'POST', '/api/vault/session/save', { itemId: shared.id });
+    expect(replaced.body.status).toBe('needs_approval');
+  });
+
   it('a Viewer decides for their own item too; the Avatār they chose decides for them', async () => {
     const item = await VaultItems.personal(store, broker, 'viewer', directory).save({ type: 'api-key', label: 'Maps key',
       sharing: { decides: 'avatar' }, secrets: { secret: 'k' } });
@@ -132,7 +150,16 @@ describe('a request for a person’s item', () => {
     // Someone else's Avatār cannot be chosen; his own can.
     await expect(setPersonalAvatar(store, 'abhi', org, (await task('jane', 'x', { avatar: { callableBy: [] } })).id)).rejects.toThrow(/isn't yours/);
     await setPersonalAvatar(store, 'abhi', org, avatar.id);
-    const decided = await call(fork, 'POST', `/api/vault/requests/${second}/resolve`, { action: 'task' });
+    // Its principal alone proves nothing: every fork has it, whoever started it.
+    // Neither a fork Abhi started for something else nor one Jane started (she
+    // may call it), even dressed as a decision for herself, answers for him.
+    expect((await call(fork, 'POST', `/api/vault/requests/${second}/resolve`, { action: 'always' })).status).toBe(403);
+    const janesFork = await agent((await task('jane', 'decide', { _avatarRole: 'decide', _authorization: { calledFor: 'jane' } })).id, 'jane', `avatar:${avatar.id}`);
+    expect((await call(janesFork, 'POST', `/api/vault/requests/${second}/resolve`, { action: 'always' })).status).toBe(403);
+    expect((await VaultItems.personal(store, broker, 'abhi', directory).get(abhiItem.id))?.sharing?.people).toBeUndefined();
+    // Only the fork tavya started to decide for Abhi (callAvatar(…, 'decide', {person: 'abhi'})) does.
+    const decider = await agent((await task('abhi', 'decide', { _avatarRole: 'decide', _authorization: { calledFor: 'abhi' } })).id, 'abhi', `avatar:${avatar.id}`);
+    const decided = await call(decider, 'POST', `/api/vault/requests/${second}/resolve`, { action: 'task' });
     expect(decided.body).toMatchObject({ status: 'granted', resolution: { by: `avatar:${avatar.id}` } });
   });
 });

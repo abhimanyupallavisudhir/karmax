@@ -37,6 +37,12 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
         { organizationId: 'o2', name: 'Side project', candidates: [] },
       ] };
       if (p === '/api/user/app-grants') return { grants: [], levels: [] };
+      // The other sections, so the screenshot shows the whole card.
+      if (p === '/api/user/cards') return [{ id: 'c1', label: 'Visa', cap: 5000, spent: 1250, remaining: 3750, currency: 'usd', last4: '4242',
+        sharing: { visibility: 'organization', ownTasks: 'allow', decides: 'me' } }];
+      if (p === '/api/user/connections') return [{ id: 'sc1', label: 'Gmail', toolkit: 'gmail', status: 'active', organizationId: 'o', organizationName: 'Acme',
+        sharing: { visibility: 'private', ownTasks: 'allow', decides: 'me' } }];
+      if (p === '/api/user/password-managers') return [{ id: 'pm1', kind: '1password', label: '1Password', createdAt: Date.UTC(2026, 11, 3) }];
     } });
     context.setDefaultTimeout(8000);
     const page = await context.newPage();
@@ -47,7 +53,7 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     await card.locator('.personal-row').first().waitFor();
 
     // One row per item, its sites and username beside its name; Jane answered "Always".
-    assert.deepEqual(await card.locator('.personal-row .personal-name').allTextContents(), ['GitHub', 'OpenAI key']);
+    assert.deepEqual(await card.locator('.personal-items .personal-row .personal-name').allTextContents(), ['GitHub', 'OpenAI key']);
     const github = card.locator('.personal-row[data-pi="vi1"]');
     assert.match(await github.textContent(), /github\.com · ada/);
     assert.equal(await github.locator('.personal-people .chip').innerText().then((t) => t.replace('×', '').trim()), 'Jane');

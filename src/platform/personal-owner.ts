@@ -17,6 +17,7 @@ import { NotFoundError, ValidationError } from './errors.js';
 import type { ScopedToken } from './tokens.js';
 
 type AvatarStore = Pick<Store, 'kvGet' | 'getAvatar' | 'avatarAvailability' | 'hasOrganizationMembershipAsync'>;
+type DeciderStore = AvatarStore & Pick<Store, 'getTask'>;
 
 /** Why `avatar` cannot decide for `userId`'s personal items in `organizationId`; undefined when it can. */
 function unfit(avatar: Avatar | undefined, userId: string, organizationId: string): string | undefined {
@@ -51,13 +52,27 @@ export async function setPersonalAvatar(store: Pick<Store, 'kvGet' | 'kvSet' | '
 }
 
 /** Who among the deciders `caller` is for `owner`'s item: the owner
- * themself, their chosen Avatār's fork, or neither. */
-export async function personalDecider(store: AvatarStore, caller: ScopedToken, owner: string,
+ * themself, their chosen Avatār's fork, or neither.
+ *
+ * Every fork of an Avatār carries its principal, whoever started it and for
+ * whatever role, so the principal alone proves nothing: anyone who may call
+ * the Avatār could start one and approve their own request with it. Only a
+ * fork tavya itself started to decide for this owner counts (`callAvatar(…,
+ * 'decide', {person: owner})`: `_avatarRole` is platform metadata no caller can
+ * set, and `calledFor` names the person it was called for). */
+export async function personalDecider(store: DeciderStore, caller: ScopedToken, owner: string,
   organizationId: string): Promise<'owner' | 'avatar' | undefined> {
   const by = decidingPrincipal(caller);
   if (by === `user:${owner}`) return (await store.hasOrganizationMembershipAsync(organizationId, owner)) ? 'owner' : undefined;
-  if (by.startsWith('avatar:')) return (await personalAvatar(store, owner, organizationId))?.id === by.slice('avatar:'.length) ? 'avatar' : undefined;
-  return undefined;
+  if (!by.startsWith('avatar:')) return undefined;
+  if ((await personalAvatar(store, owner, organizationId))?.id !== by.slice('avatar:'.length)) return undefined;
+  return (await isOwnersDecisionFork(store, caller.taskId, owner)) ? 'avatar' : undefined;
+}
+
+/** Whether `taskId` is a fork tavya started for `owner`'s Avatār to decide a request of theirs. */
+export async function isOwnersDecisionFork(store: Pick<Store, 'getTask'>, taskId: string | undefined, owner: string): Promise<boolean> {
+  const params = taskId ? (await store.getTask(taskId))?.params as Record<string, any> | undefined : undefined;
+  return params?._avatarRole === 'decide' && params?._authorization?.calledFor === owner;
 }
 
 /** "Only Abhimanyu can decide use of their “GitHub” login." */

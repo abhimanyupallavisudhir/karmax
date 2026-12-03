@@ -28135,7 +28135,7 @@ function personalCardRow(card) {
   const currency = card.currency || 'usd';
   const left = `${money(card.remaining, currency)} of ${money(card.cap, currency)} left`;
   return `<div class="setting-row personal-row" ${attr}>
-    <span class="setting-label">💳<span class="personal-what"><span class="personal-name" title="${esc(card.label)}">${esc(card.label)}</span>${card.last4 ? `<span class="personal-sites setting-muted">•••• ${esc(card.last4)}</span>` : ''}</span></span>
+    <span class="setting-label">💳<span class="personal-what"><span class="personal-name" title="${esc(card.label)}">${esc(card.label)}</span><span class="personal-sites setting-muted" title="${esc(left)}">${card.last4 ? `•••• ${esc(card.last4)} · ` : ''}${esc(`${money(card.remaining, currency)} left`)}</span></span></span>
     <span class="setting-value"><input class="personal-select personal-limit" type="number" min="0.01" step="${currencyDigits(currency) ? (1 / 10 ** currencyDigits(currency)).toFixed(currencyDigits(currency)) : '1'}" ${attr}
       value="${esc(fromMinorUnits(card.cap, currency))}" aria-label="${esc(`Limit of ${card.label} (${currency.toUpperCase()})`)}" title="${esc(`Limit (${currency.toUpperCase()}): ${left}`)}" style="width:7em">${personalSharingSelects(card.sharing, attr)}${personalPeopleHtml(card.sharing, attr, card.peopleNames)}</span>
     <span class="setting-actions"><button type="button" class="btn sm icon-btn danger" ${attr} data-pc-delete aria-label="Remove ${esc(card.label)}" title="Remove">×</button></span>
@@ -29649,6 +29649,39 @@ async function hydrateNativeConnections(organizationId) {
   await wireMcpPicker(picker, query);
 }
 
+// Profile → Personal → Apps: a person's own app accounts in every organization
+// they belong to (wiki features/personal-items § App connections). Each stays
+// connected within its organization; a new one is connected there.
+async function hydratePersonalApps(card) {
+  const box = card.querySelector('.personal-apps');
+  if (!box) return;
+  let apps;
+  try { apps = await api('/api/user/connections'); }
+  catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
+  const connectHref = (organizationId) => `${globalRoute('organization', organizationById(organizationId) || currentOrg())}#settings-connections`;
+  box.innerHTML = (apps.length ? apps.map((app) => {
+    const attr = `data-pa="${esc(app.id)}"`;
+    return `<div class="setting-row personal-row" ${attr}>
+      <span class="setting-label"><span class="personal-what"><span class="personal-name" title="${esc(app.label)}">${esc(app.label)}</span><span class="personal-sites setting-muted"><a class="setting-muted" href="${esc(connectHref(app.organizationId))}" data-spa title="${esc(`Connected in ${app.organizationName}`)}">${esc(app.organizationName)}</a>${app.status === 'active' ? '' : ` · ${esc(app.status === 'expired' ? 'needs reconnecting' : app.status)}`}</span></span></span>
+      <span class="setting-value">${personalSharingSelects(app.sharing, attr)}${personalPeopleHtml(app.sharing, attr, app.peopleNames)}</span>
+    </div>`;
+  }).join('') : '<div class="queue-empty">None yet.</div>')
+    + `<div class="setting-row"><span class="setting-value"></span><span class="setting-actions"><a class="btn sm" href="${esc(connectHref(S.organizationId))}" data-spa>Connect an app</a></span></div>`;
+  const save = async (id, sharing, control) => {
+    if (control) control.disabled = true;
+    try { await api(`/api/user/connections/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ sharing }) }); toast('Saved'); }
+    catch (error) { toast(plainError(error.message), true); }
+    finally { if (control) control.disabled = false; await hydratePersonalApps(card); }
+  };
+  box.querySelectorAll('select[data-sharing]').forEach((select) => select.addEventListener('change', () =>
+    save(select.dataset.pa, { [select.dataset.sharing]: select.value }, select)));
+  box.querySelectorAll('[data-unshare]').forEach((button) => button.addEventListener('click', () => {
+    const people = { ...apps.find((app) => app.id === button.dataset.pa)?.sharing?.people };
+    delete people[button.dataset.unshare];
+    void save(button.dataset.pa, { people }, button);
+  }));
+}
+
 // A project's Connected apps: the accounts it owns, and those people shared with it.
 // An account connected here is the project's (its maintainers manage it).
 async function hydrateProjectConnections(proj) {
@@ -29744,6 +29777,125 @@ async function openConnectorEditor(query, changed, app, existing, ownerProjectId
   await changed();
 }
 
+// ── Password managers linked live (wiki features/personal-items § Password
+// managers): rows of linked managers, a Link form, and "Add from" picking a
+// remote item to reference. `scope` says where: a person's own page or a
+// vault card ({ base, query, items: where an item is saved, ownerFor?(link) }).
+const MANAGER_NAMES = { '1password': '1Password', bitwarden: 'Bitwarden' };
+const MANAGER_TIPS = {
+  '1password': 'In 1Password, create a service account (Developer → Service accounts) that can read only the vaults tavya should see, and paste its token. tavya reads an item only at the moment a task uses it, and never keeps a copy.',
+  bitwarden: 'In Bitwarden Secrets Manager, create a machine account that can read only the projects tavya should see, then an access token for it. The organization ID is in the Secrets Manager address (…/sm/<ID>). tavya reads a secret only at the moment a task uses it, and never keeps a copy.',
+};
+function managerRowsHtml(links) {
+  const rows = links.map((link) => `<div class="setting-row manager-row" data-pm="${esc(link.id)}">
+    <span class="setting-label"><span class="personal-name">${esc(link.label)}</span></span>
+    <span class="setting-value">${link.label !== MANAGER_NAMES[link.kind] ? `<span class="setting-muted">${esc(MANAGER_NAMES[link.kind] || link.kind)}</span>` : ''}</span>
+    <span class="setting-actions">${link.canManage === false ? '' : `<button type="button" class="btn sm" data-pm-add>Add from ${esc(MANAGER_NAMES[link.kind] || link.kind)}…</button>
+      <button type="button" class="btn sm icon-btn danger" data-pm-unlink aria-label="Unlink ${esc(link.label)}" title="Unlink">×</button>`}</span>
+  </div>`).join('');
+  return `${rows}<div class="setting-row manager-link-row"><span class="setting-label">${links.length ? '' : '<span class="setting-muted">None linked</span>'}</span><span class="setting-value"></span>
+    <span class="setting-actions">${Object.entries(MANAGER_NAMES).map(([kind, name]) =>
+      `<button type="button" class="btn sm" data-pm-link="${kind}">Link ${name}</button>${policyTip(MANAGER_TIPS[kind])}`).join(' ')}</span></div>
+    <div class="manager-link-form" hidden></div>`;
+}
+async function wirePasswordManagers(box, scope, { onAdded } = {}) {
+  if (!box) return;
+  const list = `${scope.base}/password-managers${scope.query || ''}`;
+  let links;
+  try { links = await api(list); }
+  catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
+  const repaint = () => wirePasswordManagers(box, scope, { onAdded });
+  box.innerHTML = managerRowsHtml(links);
+  const form = box.querySelector('.manager-link-form');
+  box.querySelectorAll('[data-pm-link]').forEach((button) => button.addEventListener('click', () => {
+    const kind = button.dataset.pmLink;
+    form.hidden = false;
+    form.innerHTML = `<div class="personal-add-row manager-form-row">
+      <input class="pm-token" type="password" autocomplete="off" placeholder="${kind === '1password' ? 'Service account token' : 'Access token'}" aria-label="${kind === '1password' ? '1Password service account token' : 'Bitwarden machine account access token'}" />
+      ${kind === 'bitwarden' ? `<input class="pm-org" placeholder="Organization ID" aria-label="Bitwarden organization ID" spellcheck="false" />
+        <select class="pm-region" aria-label="Region"><option value="us">US</option><option value="eu">EU</option></select>` : ''}
+      <input class="pm-label" placeholder="${esc(MANAGER_NAMES[kind])}" aria-label="Name" />
+      <button type="button" class="btn primary pm-save">Link</button>
+      <button type="button" class="btn pm-cancel">Cancel</button></div>`;
+    form.querySelector('.pm-token').focus();
+    form.querySelector('.pm-cancel').addEventListener('click', () => { form.hidden = true; form.innerHTML = ''; });
+    const save = form.querySelector('.pm-save');
+    save.addEventListener('click', async () => {
+      const token = form.querySelector('.pm-token').value.trim();
+      if (!token) { form.querySelector('.pm-token').focus(); return; }
+      save.disabled = true;
+      try {
+        await api(list, { method: 'POST', body: JSON.stringify({ kind, token, label: form.querySelector('.pm-label').value.trim() || undefined,
+          ...(kind === 'bitwarden' ? { bitwarden: { organizationId: form.querySelector('.pm-org').value.trim(), region: form.querySelector('.pm-region').value } } : {}) }) });
+        toast('Linked');
+        await repaint();
+      } catch (error) { toast(plainError(error.message), true); save.disabled = false; }
+    });
+  }));
+  const linkOf = (button) => links.find((link) => link.id === button.closest('[data-pm]')?.dataset.pm);
+  box.querySelectorAll('[data-pm-unlink]').forEach((button) => button.addEventListener('click', async () => {
+    const link = linkOf(button);
+    if (!confirm(`Unlink “${link.label}”? Items added from it are deleted too.`)) return;
+    try {
+      const { removedItems } = await api(`${scope.base}/password-managers/${encodeURIComponent(link.id)}${scope.query || ''}`, { method: 'DELETE' });
+      toast(removedItems ? `Unlinked; ${removedItems} item${removedItems === 1 ? '' : 's'} removed` : 'Unlinked');
+      await onAdded?.();
+    } catch (error) { toast(plainError(error.message), true); }
+    await repaint();
+  }));
+  box.querySelectorAll('[data-pm-add]').forEach((button) => button.addEventListener('click', () => pickFromManager(linkOf(button), scope, onAdded)));
+}
+// Pick items of a linked manager to reference: titles, vaults and sites only.
+function pickFromManager(link, scope, onAdded) {
+  const name = MANAGER_NAMES[link.kind] || link.kind;
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay';
+  overlay.innerHTML = `<div class="modal-card manager-picker" role="dialog" aria-modal="true" aria-labelledby="pm-picker-title">
+    <div class="vault-manager-head"><h2 class="vm-title" id="pm-picker-title">Add from ${esc(link.label)}</h2>
+      ${policyTip(`Each item you add is read from ${name} only when a task uses it. Its secret is never copied into ${siteName()}.`)}
+      <span class="vm-spacer"></span><button type="button" class="icon-btn" data-pm-close aria-label="Close">×</button></div>
+    <input class="vault-search pm-query" type="search" placeholder="Search ${esc(name)}…" aria-label="Search ${esc(name)}" />
+    <div class="setting-rows ruled pm-results">Loading…</div>
+  </div>`;
+  document.body.appendChild(overlay);
+  const onKey = (event) => { if (event.key === 'Escape') close(); };
+  const close = () => { overlay.remove(); document.removeEventListener('keydown', onKey); };
+  overlay.addEventListener('click', (event) => { if (event.target === overlay) close(); });
+  overlay.querySelector('[data-pm-close]').addEventListener('click', close);
+  document.addEventListener('keydown', onKey);
+  const results = overlay.querySelector('.pm-results');
+  const query = overlay.querySelector('.pm-query');
+  let timer;
+  const search = async () => {
+    let items;
+    try { items = await api(`${scope.base}/password-managers/${encodeURIComponent(link.id)}/items${scope.query ? `${scope.query}&` : '?'}query=${encodeURIComponent(query.value.trim())}`); }
+    catch (error) { results.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
+    results.innerHTML = items.length ? items.map((item, index) => `<div class="setting-row">
+      <span class="setting-label">${VAULT_TYPE_ICON[item.type] || ''}<span class="personal-name">${esc(item.title)}</span></span>
+      <span class="setting-value setting-muted">${esc([item.vault, ...(item.websites || [])].filter(Boolean).join(' · '))}</span>
+      <span class="setting-actions"><button type="button" class="btn sm" data-pm-pick="${index}">Add</button></span></div>`).join('')
+      : '<div class="queue-empty">Nothing matches.</div>';
+    results.querySelectorAll('[data-pm-pick]').forEach((button) => button.addEventListener('click', async () => {
+      const item = items[Number(button.dataset.pmPick)];
+      button.disabled = true;
+      try {
+        await api(scope.items, { method: 'POST',
+          body: JSON.stringify({ reference: { managerId: link.id, ref: item.ref }, ...(scope.ownerFor ? { ownerProjectId: scope.ownerFor(link) } : {}) }) });
+        button.textContent = 'Added';
+        toast(`Added ${item.title}`);
+        await onAdded?.();
+      } catch (error) { toast(plainError(error.message), true); button.disabled = false; }
+    }));
+  };
+  query.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(search, 250); });
+  query.focus();
+  void search();
+}
+// Profile → Personal → Password managers.
+async function hydratePersonalManagers(card) {
+  await wirePasswordManagers(card.querySelector('.personal-managers'), { base: '/api/user', query: '', items: '/api/user/vault/items' }, { onAdded: hydratePersonalItems });
+}
+
 // The vault card: the organization's (with imports), or a project's — its own
 // credentials, which its maintainers manage, and the organization's it may use.
 function passwordsCard({ projectId } = {}) {
@@ -29757,6 +29909,10 @@ function passwordsCard({ projectId } = {}) {
       ${VAULT_TYPE_ICON['api-key']}<span>Vault credentials</span>
       <span class="vault-manage-count">Loading…</span><span class="vm-chevron" aria-hidden="true">›</span>
     </button>
+
+    <div class="section-sub vault-import-h">Live from a password manager
+      ${policyTip(`Link 1Password or Bitwarden and add items from it: ${siteName()} reads each one from the password manager only when a task uses it, and never keeps a copy.${projectId ? ' A link made here is this project’s own.' : ''}`)}</div>
+    <div class="setting-rows ruled vault-managers">Loading…</div>
 
     ${projectId ? '' : `<div class="section-sub vault-import-h">Import from a password manager
       ${policyTip(`${siteName()} copies the credentials you pick into its own encrypted vault: a snapshot, not a live link, so agents keep working when the password manager is offline and touch only what you chose.`)}</div>
@@ -30510,6 +30666,9 @@ async function wireVaultCards(organizationId, { projectId } = {}) {
   };
   refreshVaultRequests = renderRequests; // live: a new/resolved approval repaints this list (connectWs)
   await renderItems();
+  // A reference is made where its manager belongs: the organization's, or this project's.
+  void wirePasswordManagers(box.querySelector('.vault-managers'), { base: '/api/vault', query: oq, items: `/api/vault/items${oq}`,
+    ownerFor: (link) => link.owner?.kind === 'project' ? link.owner.projectId : null }, { onAdded: renderItems });
   await renderConnectors();
   await renderRequests();
 }
