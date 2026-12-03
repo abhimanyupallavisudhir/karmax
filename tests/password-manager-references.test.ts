@@ -68,6 +68,10 @@ describe.each(storeBackends)('password manager references ($name)', ({ open }) =
       .rejects.toThrow('1Password did not accept that token: use a service account token that is still active (1Password → Developer → Service accounts).');
     await expect(linkManager(store, f.broker, { kind: 'bitwarden', token: BITWARDEN_TOKEN, principal: 'user:abhi', owner: { userId: 'abhi' } }))
       .rejects.toThrow(/organization ID is required/);
+    // A working token with another organization's ID (Bitwarden answers 404): the ID is wrong, not an item.
+    await expect(linkManager(store, f.broker, { kind: 'bitwarden', token: BITWARDEN_TOKEN, principal: 'user:abhi', owner: { userId: 'abhi' },
+      bitwarden: { organizationId: '11111111-1111-1111-1111-111111111111' } }))
+      .rejects.toMatchObject({ status: 400, message: 'That access token is not for a Bitwarden organization with that ID: copy the ID from the Secrets Manager address (…/sm/<organization ID>).' });
     const one = await f.link('1password');
     const bw = await f.link('bitwarden');
     expect(one).toMatchObject({ kind: '1password', label: '1Password', ownerUserId: 'abhi' });

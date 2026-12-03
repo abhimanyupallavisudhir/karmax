@@ -203,9 +203,13 @@ export async function linkManager(store: ManagerStore, broker: CredentialBroker,
   catch (error) {
     const plain = plainError(link, undefined, error);
     forgetClients(link.id);
+    // Nothing is referenced yet, so "missing" here is the organization: Bitwarden
+    // answers 404 when a working token is used with another organization's ID.
+    if (kind === 'bitwarden' && plain.reason === 'missing')
+      throw new PasswordManagerError('That access token is not for a Bitwarden organization with that ID: copy the ID from the Secrets Manager address (…/sm/<organization ID>).', 'missing', 400);
     throw plain.reason !== 'revoked' ? plain : new PasswordManagerError(kind === '1password'
       ? '1Password did not accept that token: use a service account token that is still active (1Password → Developer → Service accounts).'
-      : 'Bitwarden did not accept that access token for this organization: use an active machine account access token (Secrets Manager → Machine accounts → Access tokens) and the organization’s ID.', 'revoked', 400);
+      : 'Bitwarden did not accept that access token: use an active machine account access token (Secrets Manager → Machine accounts → Access tokens), in the region its organization is in (US or EU).', 'revoked', 400);
   }
   await broker.registerHandle(managerTokenHandle(link.id), token, scopeOf(link));
   await inTransaction(store, async () => {

@@ -25,7 +25,8 @@ import { browseManager, linkManager, type PasswordManagerKind } from '../src/aut
  *
  * Each case runs only with its own variables (1Password: the token; Bitwarden:
  * token and organization id) and skips otherwise; without KARMAX_RUN_LIVE=1 the
- * whole file skips. Each case checks that a wrong token is refused, links the
+ * whole file skips. Each case checks that a wrong token is refused (Bitwarden: and
+ * a wrong organization ID, plainly), links the
  * real one, browses (at least one item; no value shown), references the first
  * login or API key it finds (else the first item), reads it at use, and finds
  * neither the value nor the token in the store.
@@ -41,12 +42,14 @@ async function check(kind: PasswordManagerKind, token: string, bitwarden?: { org
   const store = await Store.create(':memory:');
   try {
     const org = (await store.createOrganization({ name: 'Live', ownerUserId: 'tester' })).id;
-    await store.setOrganizationMembership(org, 'tester', 'member');
     const project = await store.createProject('P', {}, org);
     const broker = new CredentialBroker(new Vault(path.join(home, 'vault')));
     // A wrong token is refused plainly, before anything is stored.
     await expect(linkManager(store, broker, { kind, token: kind === '1password' ? 'ops_invalid' : ['0', '00000000-0000-0000-0000-000000000000', 'x:invalid'].join('.'),
       principal: 'user:tester', owner: { userId: 'tester' }, ...(bitwarden ? { bitwarden } : {}) })).rejects.toThrow(/did not accept/);
+    // The real token with another organization's ID says the ID is wrong (Bitwarden answers 404, as the fake SDK does).
+    if (bitwarden) await expect(linkManager(store, broker, { kind, token, principal: 'user:tester', owner: { userId: 'tester' },
+      bitwarden: { ...bitwarden, organizationId: '11111111-1111-1111-1111-111111111111' } })).rejects.toThrow(/not for a Bitwarden organization with that ID/);
     const link = await linkManager(store, broker, { kind, token, principal: 'user:tester', owner: { userId: 'tester' }, ...(bitwarden ? { bitwarden } : {}) });
     const listed = await browseManager(broker, link, '');
     expect(listed.length).toBeGreaterThan(0);
