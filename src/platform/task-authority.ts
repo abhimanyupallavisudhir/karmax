@@ -9,6 +9,7 @@ import type { TokenAuthority } from './tokens.js';
 import { DELEGATED_PROFILE, delegatedFromParent, delegatingAncestors } from './delegation.js';
 import type { VaultTaskPolicyOverrides } from '../autonomy/vault-items.js';
 import { MAIN_AGENT } from '../domain/participants.js';
+import { PROJECT_OWNER_CAPABILITY } from './owner-authority.js';
 
 /** What a task may do and where (SPEC §8.2): its capabilities and the scope
  * its tokens are minted for. No scope ⇒ the task's own project. */
@@ -35,21 +36,53 @@ const scopeOf = (from: Partial<TaskAuthority> | undefined) => ({
  * so this is what bounds them: removing someone from a project or organization,
  * or lowering their role, narrows every task they authorized at its next turn,
  * a grant saved without a level too. Anything else (an Avatār's) is unchanged.
+ *
+ * Vault credentials (`use-credential:…`) are layered on top of a level when a
+ * task is granted (KarmaxApi.applyCredentialGrants), never part of its package,
+ * so they are bounded by whether the person could still grant them
+ * (`credentialGrantsNow`), not by the level: bounded by the level, every
+ * credential granted to a Developer or Maintainer task was dropped before its
+ * token was minted (#1179, #1194).
  */
 export async function personGrantNow(authorization: AuthorizationService | undefined,
   stored: { capabilities?: Capability[]; principal?: string; level?: string; scope?: AuthorizationSelection['scope']; projectIds?: string[] } | undefined,
-  projectId: string, capabilities: Capability[] = stored?.capabilities ?? []): Promise<Capability[]> {
+  projectId: string, capabilities: Capability[] = stored?.capabilities ?? [], store?: Store): Promise<Capability[]> {
   if (!authorization || !stored?.principal?.startsWith('user:')) return capabilities;
+  const principal = stored.principal;
+  const held = () => authorization.capabilities(principal, projectId).catch(() => [] as Capability[]);
+  const credentials = capabilities.filter(isCredentialGrant);
+  const rest = capabilities.filter((capability) => !isCredentialGrant(capability));
+  const keptCredentials = credentials.length ? await credentialGrantsNow(credentials, await held(), projectId, store) : [];
   // A grant saved without a level (an older shape): what they hold in the project now.
-  if (!stored.level || !stored.scope)
-    return attenuate(capabilities, (await authorization.capabilities(stored.principal, projectId).catch(() => [])));
+  if (!stored.level || !stored.scope) return [...attenuate(rest, await held()), ...keptCredentials];
   const selection: AuthorizationSelection = { level: stored.level, scope: stored.scope,
     ...(stored.projectIds?.length ? { projectIds: stored.projectIds } : {}) };
-  const principal = stored.principal;
   // A selection today's rules refuse (an older shape): what they hold in the project.
-  const now = await authorization.taskGrant(principal, projectId, selection).then((grant) => grant.capabilities,
-    () => authorization.capabilities(principal, projectId).catch(() => []));
-  return attenuate(capabilities, now);
+  const now = await authorization.taskGrant(principal, projectId, selection).then((grant) => grant.capabilities, held);
+  return [...new Set([...attenuate(rest, now), ...keptCredentials])];
+}
+
+const isCredentialGrant = (capability: Capability) => capability.startsWith('use-credential:');
+
+/**
+ * The vault credentials of `grants` their person could grant today, as a task
+ * is granted them (KarmaxApi.applyCredentialGrants): with a grant of their own
+ * that covers it or the organization's credential administration
+ * (`credential:write`) — or, for an item the task's project owns, as whoever
+ * manages it (owner-authority.ts: its maintainers; the item a task of the
+ * project stored, which that task passed on — task #716).
+ */
+async function credentialGrantsNow(grants: Capability[], held: Capability[], projectId: string, store?: Store): Promise<Capability[]> {
+  const organizationId = store ? (await store.getProject(projectId))?.organizationId ?? 'org_personal' : undefined;
+  const vault = store ? new VaultItems(store, undefined, undefined, organizationId) : undefined;
+  const kept: Capability[] = [];
+  for (const grant of grants) {
+    if (allows(held, grant) || allows(held, 'credential:write')) { kept.push(grant); continue; }
+    const itemId = grant.startsWith('use-credential:item:') ? grant.slice('use-credential:item:'.length) : undefined;
+    const item = itemId && vault ? await vault.get(itemId).catch(() => undefined) : undefined;
+    if (item?.ownerProjectId === projectId && (allows(held, PROJECT_OWNER_CAPABILITY) || item.provenance.taskId)) kept.push(grant);
+  }
+  return kept;
 }
 
 /**
@@ -63,7 +96,7 @@ export async function baseTaskAuthority(store: Store, authorization: Authorizati
   task: TaskRecord, options: { seen?: Set<string>; grant?: Capability[] } = {}): Promise<TaskAuthority> {
   const seen = options.seen ?? new Set<string>();
   const stored = task.params?._authorization as StoredAuthorization | undefined;
-  const own = { capabilities: (await personGrantNow(authorization, stored, task.projectId, stored?.capabilities ?? options.grant ?? [])),
+  const own = { capabilities: (await personGrantNow(authorization, stored, task.projectId, stored?.capabilities ?? options.grant ?? [], store)),
     ...scopeOf(stored) };
   if (!delegatedFromParent(task)) return own;
   const added = (scope: TaskAuthority) => withProjects(scope, stored?.addedProjectIds, task.projectId);

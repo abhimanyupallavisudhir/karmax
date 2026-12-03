@@ -901,12 +901,15 @@ export class VaultItems {
     const policyForTask = (await this.effectivePolicy(taskId, item));
     if (mode === 'reveal' && policyForTask.reveal === 'never') return { status: 'denied', reason: `"${item.label}" is never revealed in plaintext (${taskId ? 'task' : 'item'} policy)` };
     if (taskId && !opts.ambient && (await this.takePass(taskId, item.id, mode, opts.consume ?? false))) return { status: 'granted' };
-    if (!(await this.covered(caps, taskId, item))) return { status: 'needs_approval', reason: 'this task was not granted this credential' };
+    if (!(await this.covered(caps, taskId, item))) return { status: 'needs_approval', reason: `this task was not granted "${item.label}"` };
     const policy = mode === 'reveal' ? policyForTask.reveal : policyForTask.use;
     // "Allow for this task" answers this ask, whichever run, turn, agent or
     // machine makes it (indike-org #36: it once left only the one-shot pass).
     if (policy !== 'auto' && !(taskId && (await this.taskApproval(taskId, item, mode)).holds))
-      return { status: 'needs_approval', reason: `"${item.label}" requires per-${mode} approval (${taskId ? 'task' : 'item'} policy)` };
+      return { status: 'needs_approval', reason: mode === 'reveal' && policyForTask.use === 'auto'
+        // Granted, but only to use: say so, not "not granted" (#1194).
+        ? `this task may use "${item.label}" without seeing it; seeing its value needs approval (its ${taskId ? 'task' : 'item'} policy: reveal ${policy})`
+        : `"${item.label}" requires per-${mode} approval (${taskId ? 'task' : 'item'} policy)` };
     return { status: 'granted' };
   }
 
