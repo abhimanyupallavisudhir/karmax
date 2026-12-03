@@ -135,7 +135,9 @@ jobs:
     # `changes` is skipped on manual runs, so don't let that skip this job.
     if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.changes.outputs.mac == 'true') }}
     runs-on: macos-15
-    timeout-minutes: 60
+    # Notarization waits for Apple; a team's first submissions can take hours
+    # (the first 1.0.1 run was still "In Progress" at 60 minutes).
+    timeout-minutes: 180
     outputs:
       publishable: ${{ steps.verify.outputs.publishable }}
     defaults:
