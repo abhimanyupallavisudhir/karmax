@@ -123,7 +123,7 @@ import { AuthorizationGrantError, ORGANIZATION_GRANT_CEILING, type Authorization
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, type OwnerPower } from '../platform/owner-authority.js';
 import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } from '../platform/personal-owner.js';
 import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
-import { DEFAULT_SHARING, normalizeSharing, widensSharing, type OwnerView } from '../domain/personal-items.js';
+import { DEFAULT_SHARING, normalizeSharing, sharingShows, widensSharing, type OwnerView } from '../domain/personal-items.js';
 import { TOOL_CAPABILITY, CAPABILITY_GROUPS, OWN_TASK_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, type Capability, type KnownCapability } from '../platform/capabilities.js';
 import { PLATFORM_API_CATALOG } from '../platform/catalog.js';
 import { EXPLANATIONS_ENABLED, RESOLVE_AGENT_ENABLED } from '../config/features.js';
@@ -286,9 +286,11 @@ export interface GatewayDeps {
 export function routeCapability(method: string, p: string, url?: URL): KnownCapability | 'none' | undefined {
   const read = method === 'GET';
   if (p === '/api/connections/config') return read ? 'credential:read' : 'settings:write';
-  // Allowing a person's account is its owner's (or their Avatār's) whatever their
-  // level (wiki features/personal-items): the handler checks who decides.
-  if (/^\/api\/connections\/[^/]+\/allow$/.test(p)) return 'none';
+  // Allowing (or ignoring) a request for a person's account is its owner's (or
+  // their Avatār's) whatever their level (wiki features/personal-items): the
+  // handler checks who decides; an Ignore otherwise needs the asking task's
+  // edit authority or its project's maintainers', checked there too.
+  if (/^\/api\/connections\/[^/]+\/(?:allow|dismiss)$/.test(p)) return 'none';
   if (p.startsWith('/api/connections')) return p.endsWith('/execute') || p.endsWith('/resources/read') || p === '/api/connections/request' ? 'connection:use' : 'credential:read';
   if (/^\/api\/organizations\/[^/]+\/conversation-sharing$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   if (/^\/api\/organizations\/[^/]+\/early-access$/.test(p)) return read ? 'organization:read' : 'organization:edit';
@@ -8853,8 +8855,12 @@ export class Gateway {
               const answers = c.mcp && !c.grantedConnectionId && !c.instant && (c.ownerId || c.ownerProjectId) ? (await elicitationPolicy(store, c.id)).policy : undefined;
               return { ...c, canManage, ...(waitingOn ? { waitingOn } : {}), ...(answers ? { elicitationPolicy: answers } : {}),
                 // Whose it is, as an agent is told (wiki features/personal-items § Resolution).
-                ...(callerTaskId ? { owner: await this.connectionOwnerView(c, callerTaskId), usable: c.status === 'active' } : {}) };
+                ...(callerTaskId ? { owner: await this.connectionOwnerView(c, callerTaskId),
+                  usable: c.status === 'active' && await service.usableBy(c as ServiceConnection, callerTaskId, projectId ?? '') } : {}) };
             }));
+            // What a task's agent is told of each: never another person's sharing, projects or who allowed it.
+            if (callerTaskId) for (const [index, c] of listed.entries())
+              listed[index] = await this.connectionForTask(c as unknown as ServiceConnection, c, callerTaskId) as typeof c;
             // A person answering a task request may reuse their own connected account
             // (one the request asks for, first).
             if (!callerTaskId && ownerId && taskId) for (const c of listed as Array<typeof listed[number] & { reusable?: unknown }>)
@@ -8897,10 +8903,8 @@ export class Gateway {
               detail: 'No account needed: Composio pays for each call and it is charged to your organization’s credit.' });
             // An account this task may use now: its own, its person's, the project's…
             if (c.status === 'active' && !c.reconnects) {
-              // Another task's record (a person's account connected there) says nothing of that task.
-              const { why: _why, taskId: _task, role: _role, via: _via, audience: _audience, supersedes: _supersedes, ...account } = service.view(c);
               return this.json(res, 200, { status: 'connected',
-                connection: { ...(c.taskId === task.id ? service.view(c) : account), owner: await this.connectionOwnerView(c, task.id) } });
+                connection: { ...(await this.connectionForTask(c, service.view(c), task.id)), owner: await this.connectionOwnerView(c, task.id) } });
             }
             const refreshed = cards.has(c.id) && CONNECTION_CARD.includes(c.status);
             return this.json(res, 200, { status: c.status === 'denied' || c.status === 'disconnected' ? 'denied' : 'needs_connection',
@@ -8962,6 +8966,25 @@ export class Gateway {
           if (match) {
             const id = match[1]!; const action = match[2]!;
             const c = (await service.get(org, id));
+            // An Ignore by the owner of an account a request asks for (wiki
+            // features/personal-items): of a request asking only theirs, it is
+            // silenced as any; asking others' too, only theirs is withdrawn —
+            // their decline, not everyone's.
+            if (action === 'dismiss' && method === 'POST' && !c.ownerId && c.taskId && c.offers?.length && OPEN_CONNECTION.includes(c.status) && authRecord) {
+              const mine: string[] = [];
+              for (const accountId of c.offers) {
+                const owner = (await service.get(org, accountId).catch(() => undefined))?.ownerId;
+                if (owner && (await personalDecider(store, authRecord, owner, org)) === 'owner') mine.push(accountId);
+              }
+              if (mine.length) {
+                const by = decidingPrincipal(authRecord);
+                let result: unknown;
+                if (mine.length < c.offers.length) for (const accountId of mine) result = await service.declineOffer(org, id, accountId, by);
+                else result = await service.dismiss(org, id, by);
+                (await this.deps.api.connectionsChanged(c.taskId).catch(() => undefined));
+                return this.json(res, 200, result);
+              }
+            }
             if (action === 'allow') {
               // A task's request answered with a person's own account: its owner
               // decides, or the Avatār they chose — never organization authority
@@ -8975,7 +8998,10 @@ export class Gateway {
                 return this.json(res, 400, { error: 'Only a person’s own account is allowed this way; a project’s is used by its tasks already' });
               const decides = authRecord ? await personalDecider(store, authRecord, account.ownerId, org) : undefined;
               // Their Avatār decides only what the request asks of them, as their sharing lets it.
-              const fits = decides === 'owner' || (decides === 'avatar' && !!c.offers?.includes(account.id) && accountSharing(account).decides === 'avatar');
+              // (And only while its owner still shows it to the asking task's person: they may have hidden it since.)
+              const asker = c.taskId ? await store.taskPersonUserId(c.taskId) : undefined;
+              const fits = decides === 'owner' || (decides === 'avatar' && !!c.offers?.includes(account.id) && accountSharing(account).decides === 'avatar'
+                && sharingShows(accountSharing(account), account.ownerId, asker ?? undefined));
               if (!fits) return this.json(res, 403, { error: await ownerOnlyText(store, account.ownerId, `${account.label} account`) });
               const answer = b.action ?? 'task';
               if (!['task', 'always', 'deny'].includes(answer)) return this.json(res, 400, { error: 'action must be task, always or deny' });
@@ -9066,9 +9092,7 @@ export class Gateway {
               return this.json(res, 200, dismissed);
             } else {
               const userId = requireOwner();
-              // (Whose account a request asks for may Ignore it too.)
-              const asksMine = action === 'dismiss' && !c.ownerId && !!c.taskId && (await this.offersOf(org, c, userId)).length > 0;
-              if (callerTaskId || (c.ownerId !== userId && !asksMine && !(['disconnect', 'dismiss'].includes(action) && !c.ownerId && c.taskId && (await this.deps.tokens.check(token, 'task:edit', { projectId: (await store.getTask(c.taskId))?.projectId, organizationId: org })).ok))) {
+              if (callerTaskId || (c.ownerId !== userId && !(['disconnect', 'dismiss'].includes(action) && !c.ownerId && c.taskId && (await this.deps.tokens.check(token, 'task:edit', { projectId: (await store.getTask(c.taskId))?.projectId, organizationId: org })).ok))) {
                 // A person's own account is owner-based: nobody else signs in to it,
                 // whatever their rank (task #1093). Say who can.
                 const owner = c.ownerId ? (await store.userDisplayName(c.ownerId)) : undefined;
@@ -12322,6 +12346,16 @@ export class Gateway {
   private async connectionOwnerView(c: Pick<ServiceConnection, 'ownerId' | 'ownerProjectId'>, taskId: string): Promise<OwnerView | undefined> {
     if (!c.ownerId && !c.ownerProjectId) return undefined;
     return this.vaultOwnerView({ ownerUserId: c.ownerId, ownerProjectId: c.ownerProjectId } as VaultItem, taskId);
+  }
+  /** What a task's agent is told of a connection record: another task's record
+   * says nothing of that task, and a person's account (or a grant of one) that
+   * is not the task's own person's says nothing of its sharing, the projects it
+   * is shared with or who allowed it. */
+  private async connectionForTask<V extends object>(c: Pick<ServiceConnection, 'taskId' | 'ownerId'>, view: V, taskId: string): Promise<Partial<V>> {
+    const out = { ...view } as Record<string, unknown>;
+    if (c.taskId !== taskId) for (const key of ['why', 'taskId', 'role', 'via', 'audience', 'supersedes', 'offers']) delete out[key];
+    if (c.ownerId && c.ownerId !== (await this.deps.store.taskPersonUserId(taskId))) for (const key of ['sharing', 'projectIds', 'grantedBy']) delete out[key];
+    return out as Partial<V>;
   }
   /** "Abhimanyu", "Abhimanyu and Jane": the owners of the accounts a request asks for. */
   private async offeredText(c: Pick<ServiceConnection, 'offers'>): Promise<string> {
