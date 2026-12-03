@@ -409,6 +409,20 @@ export class ServiceConnections {
     if (!sharingShows(sharing, c.ownerId, at.person)) return undefined;
     return { c, tier: own ? 1 : 4, usable: sharingAllows(sharing, c.ownerId, at.person, 'use') };
   }
+  /**
+   * May a task use this record now, without asking — judged live: given to it
+   * (its own record, a parent's, a project's account or one shared with the
+   * project: `canUse`), or a person's account whose sharing lets the task's
+   * person use it (their own tasks; "always for" people). A person's account
+   * or grant whose owner left the organization is usable by nobody.
+   */
+  async usableBy(c: ServiceConnection, taskId: string, projectId: string): Promise<boolean> {
+    if (c.ownerId && !c.ownerProjectId && !c.instant && !(await this.store.organizationMembership(c.organizationId, c.ownerId))) return false;
+    if (this.canUse(c, await this.taskChain(taskId), projectId)) return true;
+    if (!c.ownerId || c.ownerProjectId || c.grantedConnectionId || c.instant || c.reconnects) return false;
+    const person = await this.personOf(taskId);
+    return !!person && sharingAllows(accountSharing(c), c.ownerId, person, 'use');
+  }
   /** Whom a task acts for: the person whose own accounts are its own (Store.taskPersonUserId). */
   private async personOf(taskId: string) { return (await this.store.taskPersonUserId(taskId).catch(() => undefined)) ?? undefined; }
   /**
@@ -433,13 +447,16 @@ export class ServiceConnections {
       if (!hit) throw new ConnectionError(`No account ${named} of this app is one this task may use or ask for: list_connections shows those it may`, 404);
       return hit.usable ? { use: hit.c, offers: [] } : { offers: [hit.c] };
     }
-    // Within a tier: one usable now, then the newest.
-    reached.sort((a, b) => Number(b.usable) - Number(a.usable) || b.c.createdAt - a.c.createdAt);
+    // The first account usable now, in any tier (another member's only by their
+    // own "always for"): an earlier one that would ask never hides it.
+    reached.sort((a, b) => a.tier - b.tier || b.c.createdAt - a.c.createdAt);
+    const usable = reached.find((at) => at.usable);
+    if (usable) return { use: usable.c, offers: [] };
+    // Else the earliest that asks; other members' only when nothing earlier fits.
     const ordered = inResolutionOrder(reached.map((at) => ({ item: at, tier: at.tier })));
     const first = ordered[0];
     if (!first) return { offers: [] };
-    if (first.usable) return { use: first.c, offers: [] };
-    return { offers: first.tier === 4 ? ordered.filter((at) => !at.usable).map((at) => at.c) : [first.c] };
+    return { offers: first.tier === 4 ? ordered.map((at) => at.c) : [first.c] };
   }
   /** A card asking for people's accounts: those, and their owners as its audience. */
   private offering(offers: ServiceConnection[], card?: Pick<ServiceConnection, 'audience' | 'offers'>): Pick<ServiceConnection, 'offers' | 'audience'> {
@@ -573,7 +590,7 @@ export class ServiceConnections {
     /** Permissions the server said the account lacks: the sign-in asks for them too. */
     scopes?: string[]) {
     const used = (await this.get(org, connectionId));
-    if (!this.canUse(used, await this.taskChain(taskId), projectId)) throw new ConnectionError('This account has not been shared with this task or project', 403);
+    if (!(await this.usableBy(used, taskId, projectId))) throw new ConnectionError('This account has not been shared with this task or project', 403);
     const account = used.grantedConnectionId ? (await this.get(org, used.grantedConnectionId)) : used;
     if (account.instant) throw new ConnectionError('A paid tool has no account to sign in again', 409);
     if (!['active', 'expired'].includes(account.status) || (!account.ownerId && !account.ownerProjectId))
@@ -986,14 +1003,12 @@ export class ServiceConnections {
     } else if (!c.ownerId || !(await this.store.organizationMembership(org, c.ownerId))) throw new ConnectionError('The account owner is no longer a member of this organization', 403);
     // A person's account also reaches the tasks its sharing lets use it without
     // asking (their own; those of people they allowed always), judged now.
-    if (!this.canUse(c, await this.taskChain(taskId), projectId)) {
+    if (!(await this.usableBy(c, taskId, projectId))) {
+      // One its owner shows this task may be asked for.
       const person = c.ownerId && !c.grantedConnectionId ? await this.personOf(taskId) : undefined;
-      if (!person || !sharingAllows(accountSharing(c), c.ownerId!, person, 'use')) {
-        // One its owner shows this task may be asked for.
-        const askable = !!person && this.isAccount(c) && sharingShows(accountSharing(c), c.ownerId!, person);
-        throw new ConnectionError(`This account has not been shared with this task or project${askable
-          ? `: it is ${(await this.store.userDisplayName(c.ownerId!)) ?? 'a member'}’s. Ask for it with request_connection({connection: "${c.id}", why})` : ''}`, 403);
-      }
+      const askable = !!person && this.isAccount(c) && sharingShows(accountSharing(c), c.ownerId!, person);
+      throw new ConnectionError(`This account has not been shared with this task or project${askable
+        ? `: it is ${(await this.store.userDisplayName(c.ownerId!)) ?? 'a member'}’s. Ask for it with request_connection({connection: "${c.id}", why})` : ''}`, 403);
     }
     // A grant an Avatār gave holds while it still decides for the account's owner.
     if (c.grantedBy?.startsWith('avatar:') && (await personalAvatar(this.store, c.ownerId!, org))?.id !== c.grantedBy.slice('avatar:'.length))

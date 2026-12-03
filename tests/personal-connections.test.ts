@@ -274,3 +274,119 @@ describe('leaving the organization', () => {
     expect((await call(later, 'GET', '/api/connections')).body).toEqual([]);
   });
 });
+
+/** Review of #1197 (fixes asked by #1192): each found case, first as a failing test. */
+describe('review fixes', () => {
+  const allow = (token: string, card: string, body: Record<string, unknown>) => call(token, 'POST', `/api/connections/${card}/allow?organizationId=${org}`, body);
+
+  it('a task its sharing lets use an account may ask its owner to sign it in again (own tasks; always-for people)', async () => {
+    const id = await account('abhi', { sharing: { ...DEFAULT_SHARING, people: { jane: 'use' } } });
+    for (const [userId, owner] of [['abhi', 'abhi'], ['jane', 'abhi']] as const) {
+      const asked = await ask(await agent(await task(userId), userId), { reconnect: id, why: 'needs gmail.settings.basic' });
+      expect(asked.status, JSON.stringify(asked.body)).toBe(200);
+      expect(asked.body).toMatchObject({ status: 'needs_connection', connection: { reconnects: id, audience: [`user:${owner}`] } });
+    }
+    // Ada's task is not let use it: refused.
+    expect((await ask(await agent(await task('admin'), 'admin'), { reconnect: id, why: 'x' })).status).toBe(403);
+  });
+
+  it('the first account usable now wins over an earlier one that would ask: an older account of one’s own does not hide the project’s', async () => {
+    const legacy = await account('abhi', { sharing: undefined, createdAt: 5 });
+    await store.kvSet(CONNECTION_PREFIX + 'conn_project', JSON.stringify({ id: 'conn_project', organizationId: org, ownerProjectId: shop.id,
+      toolkit: 'gmail', label: 'Shop mail', projectIds: [shop.id], status: 'active', accountId: 'ca_p', sessionId: 's_p', createdAt: 1, updatedAt: 1 }));
+    expect((await ask(await agent(await task('abhi'), 'abhi'))).body).toMatchObject({ status: 'connected', connection: { id: 'conn_project' } });
+    // Nothing usable: the earliest that would ask is offered — his own, not anyone else's.
+    await store.kvDelete(CONNECTION_PREFIX + 'conn_project');
+    await account('jane');
+    expect((await ask(await agent(await task('abhi'), 'abhi'))).body.connection.offers).toEqual([legacy]);
+  });
+
+  it('another person’s task is told nothing of the account’s sharing, projects or who allowed it', async () => {
+    const id = await account('abhi', { projectIds: [], sharing: { ...DEFAULT_SHARING, people: { jane: 'use', admin: 'use' } } });
+    const janes = await agent(await task('jane'), 'jane');
+    const connected = (await ask(janes)).body;
+    expect(connected).toMatchObject({ status: 'connected', connection: { id } });
+    for (const field of ['sharing', 'projectIds', 'grantedBy']) expect(connected.connection).not.toHaveProperty(field);
+    // A grant on Jane's task, in its listing.
+    const adasTask = await task('jane');
+    await service.setSharing(org, id, 'abhi', { ...DEFAULT_SHARING });
+    const card = (await ask(await agent(adasTask, 'jane'))).body.connection.id;
+    await allow(await person('abhi'), card, { account: id });
+    const listed = (await call(await agent(adasTask, 'jane'), 'GET', '/api/connections')).body.find((c: any) => c.id === card);
+    expect(listed).toMatchObject({ id: card, usable: true, owner: { kind: 'person', userId: 'abhi' } });
+    for (const field of ['sharing', 'projectIds', 'grantedBy']) expect(listed).not.toHaveProperty(field);
+    // Abhi's own task sees his own account's sharing.
+    expect((await ask(await agent(await task('abhi'), 'abhi'))).body.connection.sharing).toEqual(DEFAULT_SHARING);
+  });
+
+  it('after its owner leaves, a grant of the account lists as not usable', async () => {
+    const id = await account('abhi');
+    const janes = await task('jane');
+    const card = (await ask(await agent(janes, 'jane'))).body.connection.id;
+    await allow(await person('abhi'), card, { account: id });
+    const listed = async () => (await call(await agent(janes, 'jane'), 'GET', '/api/connections')).body as any[];
+    expect((await listed()).find((c) => c.id === card)).toMatchObject({ usable: true });
+    expect((await listed()).find((c) => c.id === id)).toMatchObject({ usable: false });
+    await store.removeOrganizationMembership(org, 'abhi');
+    // The grant stays the task's record, unusable; his account is no longer offered at all.
+    expect(await listed()).toEqual([expect.objectContaining({ id: card, usable: false })]);
+    expect((await run(await agent(janes, 'jane'), card)).body.error).toMatch(/no longer a member/);
+  });
+
+  it('the owner’s Avatār cannot allow an account its owner has since made Only my tasks', async () => {
+    const id = await account('abhi', { sharing: { ...DEFAULT_SHARING, decides: 'avatar' } });
+    const avatar = await task('abhi', 'Abhi’s Avatār', { avatar: { callableBy: [], roles: ['confirm'] } });
+    await setPersonalAvatar(store, 'abhi', org, avatar);
+    vi.spyOn(api as any, 'callAvatar').mockResolvedValue(true);
+    const card = (await ask(await agent(await task('jane'), 'jane'))).body.connection.id;
+    await service.setSharing(org, id, 'abhi', { ...DEFAULT_SHARING, decides: 'avatar', visibility: 'private' });
+    const fork = await agent(await task('abhi', 'decide'), 'abhi', `avatar:${avatar}`);
+    const refused = await allow(fork, card, { account: id });
+    expect(refused.status).toBe(403);
+    // Abhi himself still may.
+    expect((await allow(await person('abhi'), card, { account: id })).body).toMatchObject({ status: 'active' });
+  });
+
+  it('one owner’s Ignore of a request offering several people’s accounts withdraws only theirs', async () => {
+    const abhis = await account('abhi');
+    const janes = await account('jane');
+    const asked = (await ask(await agent(await task('owner'), 'owner'))).body.connection;
+    expect([...asked.offers].sort()).toEqual([abhis, janes].sort());
+    const ignored = await call(await person('abhi'), 'POST', `/api/connections/${asked.id}/dismiss?organizationId=${org}`, {});
+    expect(ignored.status, JSON.stringify(ignored.body)).toBe(200);
+    const after = JSON.parse((await store.kvGet(CONNECTION_PREFIX + asked.id))!) as ServiceConnection;
+    expect(after).toMatchObject({ status: 'requested', offers: [janes], audience: ['user:jane'] });
+    expect(after.dismissed).toBeUndefined();
+  });
+
+  it('the asking task’s parent may decline a request that offers a person’s account', async () => {
+    await account('abhi');
+    const parent = await task('jane', 'Parent');
+    const child = (await store.createTask({ projectId: shop.id, title: 'Child', workflow: 'just-do', workflowVersion: '1', parentTaskId: parent,
+      params: { prompt: '' }, createdBy: { kind: 'user', userId: 'jane' } })).id;
+    const card = (await ask(await agent(child, 'jane'))).body.connection;
+    expect(card.offers).toHaveLength(1);
+    // Not the parent's to allow…
+    expect((await allow(await agent(parent, 'jane'), card.id, { account: card.offers[0] })).status).toBe(403);
+    // …but to decline.
+    const declined = await call(await agent(parent, 'jane'), 'POST', `/api/connections/${card.id}/disconnect?organizationId=${org}`, {});
+    expect(declined.body).toMatchObject({ status: 'denied' });
+  });
+
+  it('the project’s Avatār is not called for a request offering people’s accounts, though it is for others', async () => {
+    const { JUDGE_TEMPLATE_ID } = await import('../src/domain/judge.js');
+    // (Callable by @project: Jane is one of its people.)
+    await store.setProjectMembership(shop.id, { kind: 'user', userId: 'jane' }, 'member');
+    await api.runStoreTask(await person('owner', shop.id), shop.id, JUDGE_TEMPLATE_ID);
+    const called = vi.spyOn(api as any, 'callAvatar').mockResolvedValue(true);
+    // No account anywhere: the project's Avatār is asked (the control).
+    await ask(await agent(await task('jane'), 'jane'), { toolkit: 'slack' });
+    expect(called).toHaveBeenCalledTimes(1);
+    expect(called.mock.calls[0]![1]).toBe('decide');
+    // Abhi's Gmail offered: nobody's Avatār but his own would be, and he chose none.
+    await account('abhi');
+    const offered = (await ask(await agent(await task('jane'), 'jane'))).body.connection;
+    expect(offered.offers).toHaveLength(1);
+    expect(called).toHaveBeenCalledTimes(1);
+  });
+});
