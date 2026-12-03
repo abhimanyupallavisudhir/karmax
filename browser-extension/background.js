@@ -160,7 +160,7 @@ async function onMessage(ws, data) {
       const data = await run(message);
       reply(ws, { type: 'result', id: message.id, ok: true, data });
     } catch (error) {
-      reply(ws, { type: 'result', id: message.id, ok: false, error: String(error?.message ?? error), ...(error?.extra ?? {}) });
+      reply(ws, { type: 'result', id: message.id, ok: false, error: String(error?.message ?? error), ...error?.extra });
     } finally {
       if (Date.now() - started > 0) void badge();
     }
@@ -433,7 +433,9 @@ async function act(name, args, task, approved, logged) {
       for (const element of elements) {
         const target = await node(tabId, element.uid);
         const described = await cdp.callOn(tabId, target, cdp.DESCRIBE);
-        const verdict = classifyAction('fill', described, undefined);
+        // Ticking a box is a click on it.
+        const verdict = classifyAction('fill', described, undefined)
+          ?? (/^(checkbox|radio)$/.test(described.inputType ?? '') || /checkbox|switch|radio/.test(described.role ?? '') ? classifyAction('click', described, undefined) : undefined);
         if (verdict && !approves(approved, verdict, site)) throw needsApproval(verdict, site);
         targets.push([target, element.value ?? '']);
       }

@@ -95,7 +95,7 @@ export class PersonBrowserRoutes {
             await service.setStopped(connection.userId, message.type === 'stop', by);
             await audit(message.type, {});
           } else if (message.type === 'set-site' && typeof message.site === 'string' && message.rule && typeof message.rule === 'object') {
-            await service.setSite(connection.userId, message.site, message.rule as any, by);
+            await service.setSite(connection.userId, message.site, message.rule as Parameters<PersonBrowser['setSite']>[2], by);
             await audit('site', { site: message.site, rule: message.rule });
           } else if (message.type === 'set-other-sites') {
             await service.setOtherSites(connection.userId, message.value as 'ask' | 'allow');

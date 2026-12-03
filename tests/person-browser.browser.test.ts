@@ -97,7 +97,9 @@ const api = async (method: string, route: string, body?: unknown) => {
 const shot = async (page: Page, name: string) => {
   if (!SHOTS) return;
   fs.mkdirSync(SHOTS, { recursive: true });
-  await page.screenshot({ path: path.join(SHOTS, `${name}.png`) });
+  // The popup is a 340-pixel-wide page: just it.
+  if (page.url().startsWith('chrome-extension://')) await page.locator('body').screenshot({ path: path.join(SHOTS, `${name}.png`) });
+  else await page.screenshot({ path: path.join(SHOTS, `${name}.png`) });
 };
 /** The extension's own view of tabs, groups and debugger attachments (its service worker). */
 const inExtension = <T>(fn: string): Promise<T> => worker.evaluate(fn) as Promise<T>;
@@ -154,9 +156,27 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   const replies = async () => (await view()).messages.filter((m: any) => m.role === 'agent' || m.role === 'assistant').map((m: any) => String(m.text));
   const results = (text: string) => text.split('\n').filter((line) => line.startsWith('person_browser: ')).map((line) => JSON.parse(line.slice('person_browser: '.length)));
   const openCards = async () => (await api('GET', `/api/tasks/${task.id}/elicitations`)).filter((c: any) => c.status === 'open');
-  const answer = async (match: RegExp, action: 'accept' | 'decline') => {
+  /** With KARMAX_SHOTS: the console's own view of this task (its card) or a page, as the person sees it. */
+  const consoleShot = async (name: string, route?: string) => {
+    if (!SHOTS) return;
+    const page = await context.newPage();
+    // The console's addresses: /<organization>/<project>/tasks/<number> (web/app.js taskAddress).
+    const slug = (text: string) => text.normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+    const organization = (await h.store.getOrganization(project.organizationId ?? 'org_personal'))!;
+    const address = route ?? `/${organization.slug || slug(organization.name)}/${slug(project.name)}/tasks/${task.num}`;
+    await page.goto(`${url}${address}`);
+    const target = route ? page.locator('[data-personal="browser"]') : page.locator('.browser-ask').first();
+    await target.waitFor();
+    await target.scrollIntoViewIfNeeded();
+    await page.waitForTimeout(300);
+    fs.mkdirSync(SHOTS, { recursive: true });
+    await (route ? target : page).screenshot({ path: path.join(SHOTS, `${name}.png`) });
+    await page.close();
+  };
+  const answer = async (match: RegExp, action: 'accept' | 'decline', shotName?: string) => {
     let card: any;
     await expect.poll(async () => (card = (await openCards()).find((c: any) => match.test(c.message))) !== undefined, { timeout: 30_000 }).toBe(true);
+    if (shotName) await consoleShot(shotName);
     expect(card.source.kind).toBe('browser');
     expect(card.mayDecide).toBe(true);
     await api('POST', `/api/tasks/${task.id}/elicitations/${card.id}`, { action });
@@ -166,7 +186,7 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   const turn = async (text?: string) => {
     if (text) await h.client.workflow.getHandle(task.id).signal('followUp', { id: newId('f'), role: 'user', ts: Date.now(), text: `${text}\n@pause 60` });
     try { await expect.poll(async () => (await replies()).length, { timeout: 90_000 }).toBeGreaterThan(seen); }
-    catch (error) {
+    catch {
       const v = await view();
       throw new Error(`no reply: ${JSON.stringify({ status: v.status, stage: v.stage, waitingFor: v.waitingFor, messages: v.messages.map((m: any) => [m.author, String(m.text).slice(0, 300)]),
         events: (await h.store.eventsSince(task.id, 0)).slice(-25).map((e: any) => [e.type, JSON.stringify(e.payload).slice(0, 300)]) }, null, 1)}`);
@@ -177,7 +197,7 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   };
 
   // 1. A site nobody decided on: a card for the person; allowed, the page opens in the agent's own group and window.
-  const siteCard = await answer(/shop\.test/, 'accept');
+  const siteCard = await answer(/shop\.test/, 'accept', 'card-site');
   expect(siteCard.message).toMatch(/Let agents use \*\*shop\.test\*\*/);
   let [opened, snapshot] = await turn();
   expect(opened).toMatchObject({ status: 'done', page_id: 1, title: 'Shop' });
@@ -204,7 +224,7 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
 
   // 3. "Place order" buys: refused until the person approves it on its card. Declined, it did not happen.
   const order = tool({ action: 'click', uid: uid('Place order') });
-  const declined = answer(/Place order/, 'decline');
+  const declined = answer(/Place order/, 'decline', 'card-place-order');
   let [refused] = await turn(order);
   await declined;
   expect(refused).toMatchObject({ status: 'refused', code: 'declined' });
@@ -269,6 +289,8 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   const mineId = (await inExtension<any[]>('chrome.tabs.query({})')).filter((t) => t.windowId !== agentTabs[0].windowId).map((t) => t.id);
   expect((await extensionAttached()).filter((id) => mineId.includes(id))).toEqual([]);
   expect(requests.filter((r) => r.includes('mine.test') && !r.includes('favicon'))).toEqual(['GET mine.test/']);
+
+  await consoleShot('profile-browser', '/profile');
 
   // The log: which task did what where, never what the page said.
   const log = (await api('GET', '/api/user/browser')).log;

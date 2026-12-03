@@ -3,7 +3,7 @@ import { Store } from '../src/store/db.js';
 import { validateDeployment } from '../src/config/deployment.js';
 import { CLOUD_WORLD_PROVIDERS } from '../src/domain/computer.js';
 import { providerName } from '../src/world/connections.js';
-import { ACCEPTANCE_POLICIES, CHECKOUT_DISCLOSURES, POLICY_SLUGS, POLICY_VERSION,
+import { ACCEPTANCE_POLICIES, CHECKOUT_DISCLOSURES, POLICY_EFFECTIVE_DATE, POLICY_SLUGS, POLICY_VERSION,
   assertPaidLaunchReady, assertPolicyAcceptance, launchConfig,
   policyDocument, policyVersions, publicLaunchInfo } from '../src/launch/legal.js';
 
@@ -195,8 +195,8 @@ describe('paid-launch policies', () => {
     expect(billing).toContain('files Git ignores (such as installed dependencies, build output and caches) and running processes are deleted and not restored');
     expect(JSON.stringify(policyDocument('billing'))).toContain('compute top-ups are charged when bought');
     // A changed disclosure is a new version: acceptance evidence names the text a person saw.
-    expect(policyDocument('billing')!.version).toBe('2026-11-28.2');
-    expect(policyDocument('billing')!.effectiveDate).toBe('November 28, 2026');
+    expect(policyDocument('billing')!.version).toBe(POLICY_VERSION);
+    expect(policyDocument('billing')!.effectiveDate).toBe(POLICY_EFFECTIVE_DATE);
   });
 
   it('says what the phone apps collect, and names FCM as a subprocessor (2026-11-17.1)', () => {
@@ -216,7 +216,17 @@ describe('paid-launch policies', () => {
     expect(dictation).toContain('tavya does not store the audio');
     const openRouter = (policyDocument('subprocessors')!.sections.flatMap((section) => section.bullets ?? [])).find((bullet) => bullet.startsWith('OpenRouter'))!;
     expect(openRouter).toContain('the audio of dictated phrases');
-    expect(privacy.version).toBe('2026-11-28.2');
+    expect(privacy.version).toBe(POLICY_VERSION);
+  });
+
+  it('says what the browser extension reads, keeps and asks first, as a new policy version (2026-12-03.1)', () => {
+    const privacy = policyDocument('privacy')!;
+    const found = privacy.sections.find((entry) => entry.heading === 'Browser extension')!;
+    const text = [...found.paragraphs, ...(found.bullets ?? [])].join(' ');
+    expect(text).toContain('cannot read your other tabs, your history, bookmarks, saved passwords or cookies');
+    expect(text).toContain('without the pages’ contents or what was typed');
+    expect(text).toContain('tavya itself is never open to agents');
+    expect(privacy.version).toBe('2026-12-03.1');
   });
 
   it('says what the desktop app and the apps’ offline copies keep, and names GitHub for desktop downloads (2026-11-28.2)', () => {
@@ -242,7 +252,7 @@ describe('paid-launch policies', () => {
     const github = (policyDocument('subprocessors')!.sections.flatMap((entry) => entry.bullets ?? [])).find((bullet) => bullet.startsWith('GitHub'))!;
     expect(github).toContain('the desktop app’s installers and updates');
     expect(github).toContain('IP address');
-    expect(privacy.version).toBe('2026-11-28.2');
+    expect(privacy.version).toBe(POLICY_VERSION);
   });
 
   it('states the free trial and the included model, as a new policy version (2026-11-06.1)', () => {

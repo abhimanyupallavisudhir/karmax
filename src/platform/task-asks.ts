@@ -105,7 +105,8 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     if (r.organizationId !== organizationId) continue;
     const open = r.status === 'open';
     const question = r.request.message.replace(/\s+/g, ' ').trim();
-    await push({ kind: 'elicitation', id: r.id, title: `${r.source.label}: ${question}`,
+    // A person's browser asks in its own words ("Click “Send” on … in your browser?", wiki features/browser-extension).
+    await push({ kind: 'elicitation', id: r.id, title: r.source.kind === 'browser' ? question.replace(/\*\*/g, '') : `${r.source.label}: ${question}`,
       ...(r.request.mode === 'url' ? { why: `Opens ${hostOf(r.request.url)}` } : {}),
       state: open ? (r.dismissed ? 'closed' : 'open') : r.status === 'expired' ? 'closed' : 'done',
       ...(r.decidedBy ? { decidedBy: r.decidedBy } : {}), ...(r.decidedAt ? { decidedAt: r.decidedAt } : {}),

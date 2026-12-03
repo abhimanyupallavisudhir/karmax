@@ -8,8 +8,8 @@
 import { COMPUTE_PACK, COMPUTE_PRICE_MULTIPLIER, COMPUTE_TERMS, COMPUTE_TRIAL, HOSTED_PLANS, STORAGE_PACK } from '../domain/entitlements.js';
 import { DEFAULT_SITE_NAME } from '../domain/brand.js';
 
-export const POLICY_VERSION = '2026-11-28.2';
-export const POLICY_EFFECTIVE_DATE = 'November 28, 2026';
+export const POLICY_VERSION = '2026-12-03.1';
+export const POLICY_EFFECTIVE_DATE = 'December 3, 2026';
 export const POLICY_DRAFT_NOTICE = 'Launch draft: these terms take effect when the operator opens paid checkout. Not legal advice or a statement of completed legal review.';
 
 export type PolicySlug = 'terms' | 'acceptable-use' | 'privacy' | 'billing' | 'subprocessors' | 'security' | 'data' | 'dpa';
@@ -129,6 +129,16 @@ const docs: Record<PolicySlug, Omit<PolicyDocument, 'version' | 'effectiveDate'>
         'Available offline: files you keep offline are stored in the app’s folder on the computer and deleted when you remove them or sign out. Text you edit while offline is kept there too until it uploads; it stays after you sign out, never uploaded as anyone else, until you upload or discard it. tavya is not told which files you keep.',
         'Updates and downloads: the app asks tavya for its newest version when it starts and every few hours, and tavya sends it on to GitHub, where the app’s files are published. GitHub therefore sees the computer’s IP address and which file it fetches; downloading the app from the website works the same way.',
         'Launch at login and the Ask shortcut are settings kept on the computer. The app contains no advertising, analytics or crash-reporting code.',
+      ] },
+      { heading: 'Browser extension', paragraphs: [
+        'The tavya extension for Chrome, Edge and other Chromium browsers lets agents of your tasks work in your own browser, with the sign-ins you already have. It connects only to tavya, and only while you are signed in. In addition:',
+      ], bullets: [
+        'What it reads: only the tabs it opens for agents, in their own tab group, and the tabs those open. An agent reads such a page as text, a screenshot or its console when the task asks, and that goes to tavya and to the agent’s model like any page an agent reads in its own browser. The extension cannot read your other tabs, your history, bookmarks, saved passwords or cookies, and has no permission to.',
+        'Where agents may go: only sites you allow. Email, banking, payments, password managers, government and sign-in sites stay blocked until you allow each one, and tavya itself is never open to agents. tavya keeps your list of allowed and blocked sites with your account.',
+        'What tavya keeps of what agents did: a log of which task used which site and what it did there (for example, “clicked” and whether you approved it), without the pages’ contents or what was typed; the newest 500 entries, shown in Profile → Personal. The extension keeps its own last 300 on your computer.',
+        'Asking first: sending, buying, deleting, changing account or security settings, posting publicly and uploading ask you (or, where you choose so, your Avatār) on the task before they happen. Downloads an agent’s page starts are cancelled unless you allow downloads for that site; an upload sends a file from the task to the site, after you agree.',
+        'Sign-in: you sign in through your browser’s own sign-in window; the extension keeps a sign-in token in its storage on your computer, listed under Profile → Apps and tokens. Signing out, or removing the browser in Profile → Personal, deletes it.',
+        'Stop: one click in the extension, or in Profile → Personal, stops every agent in all your browsers at once. The extension contains no advertising, analytics or crash-reporting code.',
       ] },
       { heading: 'Dictation', paragraphs: [
         'Where neither the browser nor the app has a speech recognizer of its own (the tavya desktop app, Firefox), the microphone button records in your browser only while you dictate, cuts what you say into phrases at each pause, and sends each phrase to tavya. tavya passes it through OpenRouter to AssemblyAI (or to Mistral when AssemblyAI is unavailable), asking for providers that keep no audio or text and train on none, and returns the words to the field, where you can edit them before sending. tavya does not store the audio: it is held in memory only while the phrase is transcribed. Its cost is charged to the organization’s compute credit. With a browser’s or phone’s own recognizer, the browser or phone vendor recognizes the speech instead, under its terms.',

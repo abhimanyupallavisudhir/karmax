@@ -136,7 +136,7 @@ export class BrowserHub {
     if (data && typeof data.page_id === 'number') connection.pages.add(`${command.taskId}:${data.page_id}`);
     if (data && typeof data.closed === 'number') connection.pages.delete(`${command.taskId}:${data.closed}`);
     if (data && Array.isArray(data.pages)) {
-      for (const page of [...connection.pages]) if (page.startsWith(`${command.taskId}:`)) connection.pages.delete(page);
+      for (const page of connection.pages) if (page.startsWith(`${command.taskId}:`)) connection.pages.delete(page);
       for (const page of data.pages as Array<{ page_id?: number }>) if (typeof page.page_id === 'number') connection.pages.add(`${command.taskId}:${page.page_id}`);
     }
     return result;

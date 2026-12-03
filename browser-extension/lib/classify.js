@@ -48,7 +48,12 @@ export function classifyAction(action, target = {}, declared) {
   }
   // Ctrl/Cmd+Enter sends in most mail and chat apps.
   if (action === 'key') {
-    if (!/^(Enter|NumpadEnter)$/.test(target.key ?? '')) return undefined;
+    const key = target.key ?? '';
+    // Enter or Space on a focused button or link presses it: judge it as a click.
+    const pressable = ['button', 'a', 'summary'].includes(target.tag) || (target.tag === 'input' && /^(submit|button|image|checkbox|radio)$/.test(target.inputType ?? ''))
+      || /button|link|menuitem|switch|checkbox|tab|option/.test(target.role ?? '');
+    if (pressable && /^(Enter|NumpadEnter|Space| )$/.test(key)) return classifyAction('click', target, undefined);
+    if (!/^(Enter|NumpadEnter)$/.test(key)) return undefined;
     if ((target.modifiers ?? []).some((m) => /^(Control|Meta)$/.test(m)) && (target.editable || target.tag === 'textarea')) return verdict('send', 'Ctrl/⌘+Enter in a message box');
     if (!form) return undefined;
     // Enter in a form submits it: judge its submit button.
