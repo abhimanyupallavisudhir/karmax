@@ -113,7 +113,7 @@ test('a confirmed “Don’t show this again” is remembered; a cancel is not',
     document: { createElement: () => (overlay = element()), body: { appendChild() {} } },
     esc: (text) => text,
   });
-  vm.runInContext(`${constant('AVATAR_DISCLAIMER')}\n${constant('AVATAR_NOTICE_KEY')}\n${fn('avatarNoticeDismissed')}\n${fn('confirmAvatar')}`, context);
+  vm.runInContext(`${constant('AVATAR_DISCLAIMER')}\n${constant('AVATAR_NOTICE_KEY')}\n${fn('confirmAvatar')}`, context);
   let answer = context.confirmAvatar();
   overlay.querySelector('.avatar-notice-dismiss input').checked = true;
   overlay.querySelector('.avatar-notice-cancel').listeners.click();
