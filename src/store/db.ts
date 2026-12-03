@@ -140,6 +140,8 @@ import { listState } from '../domain/list-state.js';
 import { taskForkSourceIds } from '../domain/forks.js';
 import { expiredVersions, loadFinishedHolds, loadVersionHolders, nothingToRestore, taskEnded, unreferencedCaptures, type FinishedHold } from './data-retention.js';
 import { coordinatorSetting } from '../domain/coordinator.js';
+import { agentHistoryArchive, type AgentHistoryArchive, type AgentHistoryRow } from './agent-histories.js';
+import { noteExternalEffect } from './transaction-effects.js';
 import { STEP_ID_MAX_BYTES, type AgentStep, type StepTurn } from '../domain/agent-steps.js';
 import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, countSteps, countTurns, eventTurns, mergeCountedSteps, postgresStepTriggers,
   sqliteStepTriggers, stepOf, turnOf } from './agent-steps.js';
@@ -1044,6 +1046,15 @@ export class Store {
         taskId TEXT NOT NULL, role TEXT NOT NULL, exportId TEXT NOT NULL,
         bytes INTEGER NOT NULL, createdAt INTEGER NOT NULL, usedAt INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS agent_history_archives (
+        id TEXT PRIMARY KEY, organizationId TEXT NOT NULL, home TEXT NOT NULL, provider TEXT NOT NULL,
+        session TEXT NOT NULL, files TEXT NOT NULL, bases TEXT NOT NULL, bytes INTEGER NOT NULL,
+        storedBytes INTEGER NOT NULL, archivedAt INTEGER NOT NULL, restoredAt INTEGER,
+        UNIQUE (home, session)
+      );
+      CREATE TABLE IF NOT EXISTS agent_history_uses (
+        session TEXT PRIMARY KEY, usedAt INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS object_tombstones (
         objectKey TEXT PRIMARY KEY, deletedAt INTEGER NOT NULL, purgeAfter INTEGER NOT NULL
       );
@@ -1382,6 +1393,8 @@ export class Store {
       CREATE INDEX IF NOT EXISTS idx_usage_managed_task ON usage_events(taskId, fundingSource, kind, endedAt);
       CREATE INDEX IF NOT EXISTS idx_artifacts_task ON promoted_artifacts(taskId, createdAt);
       CREATE INDEX IF NOT EXISTS idx_conversation_exports_used ON conversation_exports(usedAt);
+      CREATE INDEX IF NOT EXISTS idx_agent_history_archives_session ON agent_history_archives(session);
+      CREATE INDEX IF NOT EXISTS idx_agent_history_archives_organization ON agent_history_archives(organizationId);
       CREATE INDEX IF NOT EXISTS idx_conversation_exports_project ON conversation_exports(projectId);
       CREATE INDEX IF NOT EXISTS idx_resource_repository_files_location ON resource_repository_files(storageLocationId);
       CREATE INDEX IF NOT EXISTS idx_resource_repository_files_organization ON resource_repository_files(organizationId);
@@ -3047,6 +3060,7 @@ export class Store {
       usage_admissions: (await selectRows(this.db, 'usage_admissions', 'organizationId=?', [organizationId])),
       promoted_artifacts: (await selectRows(this.db, 'promoted_artifacts', 'organizationId=?', [organizationId])),
       conversation_exports: (await selectRows(this.db, 'conversation_exports', 'organizationId=?', [organizationId])),
+      agent_history_archives: (await selectRows(this.db, 'agent_history_archives', 'organizationId=?', [organizationId])),
       resource_repository_files: (await selectRows(this.db, 'resource_repository_files', 'organizationId=?', [organizationId]))
         .map(({ content: _lock, ...row }) => row),
       hosted_repositories: (await selectRows(this.db, 'hosted_repositories', 'organizationId=?', [organizationId])),
@@ -3381,6 +3395,7 @@ export class Store {
       (await this.db.prepare('DELETE FROM executions WHERE organizationId=?').run(organizationId));
       (await this.db.prepare('DELETE FROM promoted_artifacts WHERE organizationId=?').run(organizationId));
       (await this.db.prepare('DELETE FROM conversation_exports WHERE organizationId=?').run(organizationId));
+      (await this.db.prepare('DELETE FROM agent_history_archives WHERE organizationId=?').run(organizationId));
       (await this.db.prepare('DELETE FROM usage_events WHERE organizationId=?').run(organizationId));
       (await this.db.prepare('DELETE FROM usage_admissions WHERE organizationId=?').run(organizationId));
       (await this.db.prepare('DELETE FROM world_leases WHERE organizationId=?').run(organizationId));
@@ -10623,6 +10638,108 @@ export class Store {
     (await this.db.prepare('DELETE FROM conversation_exports WHERE objectKey=?').run(objectKey));
   }
 
+  // Agent conversation records moved to the object store (src/agent/history-archive.ts).
+  /** The archived copies of a native session, in every config home that has one. */
+  async agentHistoryArchives(session: string): Promise<AgentHistoryArchive[]> {
+    return ((await this.db.prepare('SELECT * FROM agent_history_archives WHERE session=? ORDER BY home').all(session)) as AgentHistoryRow[])
+      .map(agentHistoryArchive);
+  }
+
+  async agentHistoryArchive(home: string, session: string): Promise<AgentHistoryArchive | undefined> {
+    const row = (await this.db.prepare('SELECT * FROM agent_history_archives WHERE home=? AND session=?').get(home, session)) as AgentHistoryRow | undefined;
+    return row ? agentHistoryArchive(row) : undefined;
+  }
+
+  /** Every archive, without its file list: for the operator's summary. */
+  async agentHistoryArchiveTotals(): Promise<{ count: number; bytes: number; storedBytes: number; local: number }> {
+    const row = (await this.db.prepare(`SELECT COUNT(*) AS count, COALESCE(SUM(bytes), 0) AS bytes, COALESCE(SUM(storedBytes), 0) AS storedBytes,
+      COALESCE(SUM(CASE WHEN restoredAt IS NOT NULL THEN 1 ELSE 0 END), 0) AS local FROM agent_history_archives`).get()) as Record<string, unknown>;
+    return { count: Number(row.count), bytes: Number(row.bytes), storedBytes: Number(row.storedBytes), local: Number(row.local) };
+  }
+
+  /** Mark `session` as in use now and return its archives, under the lock
+   * the archive's deletion takes: a deletion either finished before (the
+   * caller finds the files missing and restores them) or sees this use and
+   * keeps the files. Every reader calls it before looking for the files. */
+  async useAgentHistory(session: string, now = Date.now()): Promise<AgentHistoryArchive[]> {
+    return this.db.transaction(async () => {
+      await this.db.lock(`kv:agent-history:${session}`);
+      (await this.db.prepare(`INSERT INTO agent_history_uses (session, usedAt) VALUES (?, ?)
+        ON CONFLICT(session) DO UPDATE SET usedAt=excluded.usedAt`).run(session, now));
+      return this.agentHistoryArchives(session);
+    });
+  }
+
+  async agentHistoryUsedAt(session: string): Promise<number | undefined> {
+    const row = (await this.db.prepare('SELECT usedAt FROM agent_history_uses WHERE session=?').get(session)) as { usedAt: number | string } | undefined;
+    return row ? Number(row.usedAt) : undefined;
+  }
+
+  /**
+   * Record an archive in one transaction under the session's lock, only if
+   * nothing used the session since `usedBefore` and `moveAside()` (the files
+   * are as uploaded, and now set aside where a crash can find them) succeeds.
+   * Returns the archive it replaced (its objects are the caller's to delete),
+   * or `false` when nothing changed.
+   */
+  async commitAgentHistoryArchive(archive: AgentHistoryArchive, usedBefore: number,
+    moveAside: () => boolean): Promise<AgentHistoryArchive | undefined | false> {
+    return this.db.transaction(async () => {
+      await this.db.lock(`kv:agent-history:${archive.session}`);
+      const used = await this.agentHistoryUsedAt(archive.session);
+      if (used !== undefined && used >= usedBefore) return false;
+      const previous = await this.agentHistoryArchive(archive.home, archive.session);
+      // Moving files is not rolled back: a re-run must start over.
+      noteExternalEffect();
+      if (!moveAside()) return false;
+      (await this.db.prepare(`INSERT INTO agent_history_archives
+        (id, organizationId, home, provider, session, files, bases, bytes, storedBytes, archivedAt, restoredAt)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+        ON CONFLICT(home, session) DO UPDATE SET id=excluded.id, organizationId=excluded.organizationId, provider=excluded.provider,
+          files=excluded.files, bases=excluded.bases, bytes=excluded.bytes, storedBytes=excluded.storedBytes,
+          archivedAt=excluded.archivedAt, restoredAt=NULL`)
+        .run(archive.id, archive.organizationId, archive.home, archive.provider, archive.session, JSON.stringify(archive.files),
+          JSON.stringify(archive.bases), archive.bytes, archive.storedBytes, archive.archivedAt));
+      return previous && previous.id !== archive.id ? previous : undefined;
+    });
+  }
+
+  async agentHistoryArchiveById(id: string): Promise<AgentHistoryArchive | undefined> {
+    const row = (await this.db.prepare('SELECT * FROM agent_history_archives WHERE id=?').get(id)) as AgentHistoryRow | undefined;
+    return row ? agentHistoryArchive(row) : undefined;
+  }
+
+  async markAgentHistoryRestored(id: string, at = Date.now()): Promise<void> {
+    (await this.db.prepare('UPDATE agent_history_archives SET restoredAt=? WHERE id=?').run(at, id));
+  }
+
+  /** Sessions used at or after `since`. */
+  async agentHistoriesUsedSince(since: number): Promise<Set<string>> {
+    return new Set(((await this.db.prepare('SELECT session FROM agent_history_uses WHERE usedAt>=?').all(since)) as Array<{ session: string }>)
+      .map((row) => String(row.session)));
+  }
+
+  /** Forget uses older than `before`: only recent ones keep files local. */
+  async pruneAgentHistoryUses(before: number): Promise<void> {
+    (await this.db.prepare('DELETE FROM agent_history_uses WHERE usedAt<?').run(before));
+  }
+
+  /** The native sessions tasks still need at hand: the current session of
+   * every agent of a task that has not ended before `endedBefore` (running,
+   * waiting, failed, or finished since). */
+  async heldAgentSessions(endedBefore: number): Promise<Set<string>> {
+    const ended = new Set<string>();
+    for (const row of (await this.db.prepare(`SELECT id, json_extract(lastView, '$.status') AS status, completedAt, statusChangedAt FROM tasks`)
+      .all()) as Array<{ id: string; status?: unknown; completedAt?: unknown; statusChangedAt?: unknown }>)
+      if (taskEnded(row, endedBefore)) ended.add(String(row.id));
+    const held = new Set<string>();
+    for (const row of (await this.db.prepare("SELECT k, v FROM kv WHERE k LIKE 'session:%'").all()) as Array<{ k: string; v: string }>) {
+      const taskId = String(row.k).split(':')[1] ?? '';
+      if (row.v && !ended.has(taskId)) held.add(String(row.v));
+    }
+    return held;
+  }
+
   // Delayed deletion of managed objects (src/store/deferred-delete.ts).
   /** `lock` (in a transaction) holds the row: a put clearing it waits for
    * the caller, e.g. a purge deleting the object, to commit. */
@@ -10706,6 +10823,7 @@ export class Store {
       case 'checkpoints': return exists("SELECT 1 FROM world_checkpoints WHERE json_extract(manifest, '$.filesystemDelta.objectKey')=?", key);
       case 'artifacts': return exists('SELECT 1 FROM promoted_artifacts WHERE objectKey=?', key);
       case 'conversation-exports': return exists('SELECT 1 FROM conversation_exports WHERE objectKey=?', key);
+      case 'agent-histories': return exists('SELECT 1 FROM agent_history_archives WHERE files LIKE ?', `%${JSON.stringify(key)}%`);
       case 'resource-uploads': return exists("SELECT 1 FROM kv WHERE k LIKE 'resource-upload:%' AND v LIKE ?", `%${key}%`);
       default: return false;
     }
@@ -11869,6 +11987,23 @@ export class Store {
    * signed out everywhere receives no more of their notifications. */
   async deletePushSubscriptionsOf(userId: string): Promise<number> {
     return Number((await this.db.prepare('DELETE FROM push_subscriptions WHERE userId=?').run(userId)).changes);
+  }
+
+  /** Every task whose params' JSON contains `text` (a task id, a key), for a
+   * migration that must find what names it; LIKE's wildcards in `text` only widen the match. */
+  async tasksWhoseParamsMention(text: string): Promise<TaskRecord[]> {
+    const rows = (await this.db.prepare('SELECT id FROM tasks WHERE params LIKE ?').all(`%${text}%`)) as Array<{ id: string }>;
+    const out: TaskRecord[] = [];
+    for (const row of rows) { const task = await this.getTask(String(row.id)); if (task) out.push(task); }
+    return out;
+  }
+
+  /** Every settings row: each scope's (installation, organization, project) values per workflow. */
+  async allSettings(): Promise<Array<{ scopeKey: string; workflow: string; values: Record<string, unknown> }>> {
+    const rows = (await this.db.prepare('SELECT scopeKey, workflow, json FROM settings ORDER BY scopeKey, workflow').all()) as Array<{ scopeKey: string; workflow: string; json: string }>;
+    return rows.flatMap((row) => {
+      try { return [{ scopeKey: String(row.scopeKey), workflow: String(row.workflow), values: JSON.parse(row.json) as Record<string, unknown> }]; } catch { return []; }
+    });
   }
 
   /** The tasks that hold a human delegation and may act again: open ones,

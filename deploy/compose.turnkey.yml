@@ -203,6 +203,10 @@ services:
       # ops/object-store. An empty delay means 30 days for s3, none for local.
       KARMAX_OBJECT_STORE: ${KARMAX_OBJECT_STORE:-local}
       KARMAX_OBJECT_DELETE_DELAY_DAYS: ${KARMAX_OBJECT_DELETE_DELAY_DAYS:-}
+      # Days without a write before a finished task's agent conversation records
+      # move to an s3 store (fetched back on use); 0 keeps them on the host.
+      # Empty means 30. Wiki features/agent-history-archive.
+      KARMAX_AGENT_HISTORY_ARCHIVE_DAYS: ${KARMAX_AGENT_HISTORY_ARCHIVE_DAYS:-}
       KARMAX_S3_ENDPOINT: ${KARMAX_S3_ENDPOINT:-}
       KARMAX_S3_BUCKET: ${KARMAX_S3_BUCKET:-}
       KARMAX_S3_REGION: ${KARMAX_S3_REGION:-}

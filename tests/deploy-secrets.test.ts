@@ -326,6 +326,7 @@ describe('turnkey deployment secrets', () => {
     expect(app.environment).toMatchObject({
       KARMAX_OBJECT_STORE: '${KARMAX_OBJECT_STORE:-local}',
       KARMAX_OBJECT_DELETE_DELAY_DAYS: '${KARMAX_OBJECT_DELETE_DELAY_DAYS:-}',
+      KARMAX_AGENT_HISTORY_ARCHIVE_DAYS: '${KARMAX_AGENT_HISTORY_ARCHIVE_DAYS:-}',
       KARMAX_S3_ENDPOINT: '${KARMAX_S3_ENDPOINT:-}',
       KARMAX_S3_BUCKET: '${KARMAX_S3_BUCKET:-}',
       KARMAX_S3_REGION: '${KARMAX_S3_REGION:-}',

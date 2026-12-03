@@ -23,9 +23,12 @@ import type { Project } from '../src/domain/types.js';
  * titled for what it does, with where it decides under it; on the
  * organization home Install asks "Whole organization or a specific project?"
  * first, and its form does too (the project picker only for a project); one
- * click installs it after the Avatār notice, its row then opens it, and its
- * form says what it can do, switches what it does, and installs on ⌘/Ctrl+Enter.
- * `SHOTS=<dir>` writes the store row and the form.
+ * click installs it after the Avatār notice (the risk warning and Install,
+ * nothing else), its row then opens it, and its form says what it can do,
+ * switches whether it approves requests — all it does — and installs on
+ * ⌘/Ctrl+Enter. It never touches the Responder or Review route: Task defaults
+ * offer people and agents there, never the Avatār.
+ * `SHOTS=<dir>` writes the store row, the notice, the form and Task defaults.
  */
 describe('the Avatār in the Task store', () => {
   let dir: string, store: Store, factory: Project, plant: Project, browser: Browser, base: string, close: () => Promise<void>;
@@ -87,6 +90,12 @@ describe('the Avatār in the Task store', () => {
     const notice = page.locator('.avatar-notice');
     await notice.waitFor();
     expect(await notice.textContent()).toMatch(/At your own risk|Avatārs automatically grant/);
+    // Just the risk warning and Install: no Responder or Reviewer choices, no way to Task defaults.
+    expect(await notice.locator('.avatar-notice-ok').textContent()).toBe('Install');
+    expect(await notice.locator('input[type="checkbox"]').count()).toBe(1); // Don't show this again
+    expect(await notice.locator('a').count()).toBe(0);
+    expect(await notice.textContent()).not.toMatch(/Responder|Reviewer|Task defaults/);
+    if (shots) { await page.waitForTimeout(300); await notice.screenshot({ path: path.join(shots, 'install-notice.png') }); }
     await notice.locator('.avatar-notice-cancel').click();
     expect(await judgeOf(factory.id)).toBeUndefined();
 
@@ -95,8 +104,8 @@ describe('the Avatār in the Task store', () => {
     await expect.poll(async () => row.textContent()).toMatch(/✓ Installed[\s\S]*Open/);
     const avatar = (await judgeOf(factory.id))!;
     expect(avatar.title).toBe(TITLE);
-    expect(avatar.params).toMatchObject({ draft: true, judge: { approves: true, answers: true, reviews: true }, avatar: { callableBy: ['@project'] } });
-    expect((await store.getSettings(factory.id, '__common__'))?.responder).toMatchObject({ resumeFrom: { taskId: avatar.id } });
+    expect(avatar.params).toMatchObject({ draft: true, judge: { approves: true }, avatar: { callableBy: ['@project'], roles: ['confirm'] } });
+    expect(await store.getSettings(factory.id, '__common__')).toBeUndefined();
     if (shots) { await page.waitForTimeout(500); await row.screenshot({ path: path.join(shots, 'store-row-installed.png') }); }
     // Never recommended: an Avatār is at your own risk.
     await page.goto(`${base}/personal/plant`);
@@ -184,14 +193,14 @@ describe('the Avatār in the Task store', () => {
     if (shots) { await page.waitForTimeout(600); await form.locator('.tf-head').screenshot({ path: path.join(shots, 'store-form-head-project.png') }); }
 
     // What you switched comes along; the words are the organization's.
-    await form.locator('.tf-judge-duties label', { hasText: 'Reviews work' }).locator('input').uncheck();
+    await form.locator('.tf-judge-duties label', { hasText: 'Approves requests' }).locator('input').uncheck();
     await segment(page, 'organization').click();
     await expect.poll(() => page.url()).toMatch(/\/personal\/ceo\/store\/avatar$/);
     const moved = page.locator('#tf-page:not([aria-busy])');
     await moved.locator('.tf-where-scope [data-scope="organization"][aria-checked="true"]').waitFor();
     expect(await moved.locator('#tf-project').count()).toBe(0);
     expect(await moved.locator('.tf-judge-can').textContent()).toBe('Everything a Super-administrator can do in this organization, with every vault credential');
-    expect(await moved.locator('.tf-judge-duties label', { hasText: 'Reviews work' }).locator('input').isChecked()).toBe(false);
+    expect(await moved.locator('.tf-judge-duties label', { hasText: 'Approves requests' }).locator('input').isChecked()).toBe(false);
     expect(await moved.locator('textarea[data-field="prompt"]').inputValue()).toMatch(/people of this organization/);
     if (shots) { await page.waitForTimeout(600); await moved.locator('.tf-head').screenshot({ path: path.join(shots, 'store-form-head-organization.png') }); }
     // And back: a specific project again — the one it came from — with its picker.
@@ -201,15 +210,17 @@ describe('the Avatār in the Task store', () => {
     expect(errors).toEqual([]);
   });
 
-  it('its form says what it can do and switches what it does; its one button, Install, is ⌘/Ctrl+Enter, and the store route then opens it', async () => {
+  it('its form says what it can do and switches whether it approves — nothing else; its one button, Install, is ⌘/Ctrl+Enter, and the store route then opens it', async () => {
     const { page, errors } = await open('/personal/plant/store/avatar');
     const form = page.locator('#tf-page:not([aria-busy])');
     await form.waitFor();
     expect(await form.locator('#tf-avatar').isChecked()).toBe(true);
-    const duty = (name: string) => form.locator('.tf-judge-duties label', { hasText: name }).locator('input');
-    for (const name of ['Approves requests', 'Answers questions', 'Reviews work']) expect(await duty(name).isChecked()).toBe(true);
-    expect(await form.locator('.tf-judge-duties .info-dot').count()).toBe(3);
-    // One set of switches: its duties are its roles, so no "Forked as" and no Avatār forks;
+    const approves = form.locator('.tf-judge-duties label', { hasText: 'Approves requests' }).locator('input');
+    expect(await approves.isChecked()).toBe(true);
+    // Its one duty: no Answers questions or Reviews work.
+    expect(await form.locator('.tf-judge-duties label').allTextContents()).toEqual([expect.stringMatching(/^ ?Approves requests/)]);
+    expect(await form.locator('.tf-judge-duties .info-dot').count()).toBe(1);
+    // It is forked only to decide requests, so no "Forked as" and no Avatār forks;
     // who may call it stays (who can get its approvals).
     expect(await form.locator('.tf-avatar-roles').count()).toBe(0);
     expect(await form.locator('#tf-avatar-forks').count()).toBe(0);
@@ -237,19 +248,17 @@ describe('the Avatār in the Task store', () => {
     await everyone.uncheck();
     expect(await form.locator('.tf-avatar-people').isVisible()).toBe(true);
 
-    await duty('Reviews work').uncheck();
+    await approves.uncheck();
     await form.locator('.tf-avatar-callers').focus();
     await page.keyboard.press('ControlOrMeta+Enter');
     await page.locator('.avatar-notice .avatar-notice-ok').click();
     await expect.poll(() => page.url()).toMatch(/\/personal\/plant\?q=is(:|%3A)store$/);
     const avatar = (await judgeOf(plant.id))!;
     expect(avatar.title).toBe(TITLE);
-    expect(avatar.params).toMatchObject({ draft: true, judge: { approves: true, answers: true, reviews: false } });
-    expect(avatar.params.avatar).toEqual({ callableBy: ['@project'], roles: ['responder', 'confirm'] });
+    expect(avatar.params).toMatchObject({ draft: true, judge: { approves: false } });
+    expect(avatar.params.avatar).toEqual({ callableBy: ['@project'], roles: ['confirm'] });
     expect((avatar.params._authorization as any).capabilities).toContain('use-credential:*');
-    const routes = (await store.getSettings(plant.id, '__common__')) ?? {};
-    expect(routes.responder).toMatchObject({ resumeFrom: { taskId: avatar.id } });
-    expect(routes.confirm).toBeUndefined();
+    expect(await store.getSettings(plant.id, '__common__')).toBeUndefined();
 
     // Installing again opens the one it has, whose form switches what it does.
     await page.goto(`${base}/personal/plant/store/avatar`);
@@ -260,12 +269,34 @@ describe('the Avatār in the Task store', () => {
     expect(await own.locator('#tf-save-avatar').count()).toBe(0);
     // (This gateway has no authorization service, so no level is stored: only its vault shows.)
     expect(await own.locator('.tf-judge-can').textContent()).toMatch(/with every vault credential$/);
-    await own.locator('.tf-judge-duties label', { hasText: 'Answers questions' }).locator('input').uncheck();
+    await own.locator('.tf-judge-duties label', { hasText: 'Approves requests' }).locator('input').check();
     await page.keyboard.press('ControlOrMeta+Enter');
-    await expect.poll(async () => (await store.getTask(avatar.id))?.params.judge).toEqual({ approves: true, answers: false, reviews: false });
-    await expect.poll(async () => (await store.getSettings(plant.id, '__common__'))?.responder).toBeUndefined();
+    await expect.poll(async () => (await store.getTask(avatar.id))?.params.judge).toEqual({ approves: true });
+    expect(await store.getSettings(plant.id, '__common__')).toBeUndefined();
     // Its vault stays every credential through the form.
     expect(((await store.getTask(avatar.id))!.params._authorization as any).capabilities).toContain('use-credential:*');
+    expect(errors).toEqual([]);
+  });
+
+  it('Task defaults offer people or agents for the Responder and the Review route — never the Avatār, installed or not', async () => {
+    expect(await judgeOf(plant.id)).toBeTruthy();
+    const { page, errors } = await open('/personal/plant/settings#project-defaults');
+    const responder = page.locator('#task-defaults-project .responder-field').first();
+    await responder.waitFor();
+    const review = page.locator('#task-defaults-project .confirmer-field').first();
+    await review.waitFor();
+    for (const field of [responder, review]) expect(await field.textContent()).not.toMatch(/Avatār/);
+    expect(await page.locator('#task-defaults-project').textContent()).not.toMatch(/Install Avatār|✦ Avatār|Approver/);
+    expect(await page.locator('#task-defaults-project .route-avatar').count()).toBe(0);
+    if (shots) {
+      await responder.scrollIntoViewIfNeeded();
+      await page.waitForTimeout(600);
+      const card = page.locator('#task-defaults-project');
+      const box = (await responder.boundingBox())!, end = (await review.boundingBox())!;
+      const cardBox = (await card.boundingBox())!;
+      await page.screenshot({ path: path.join(shots, 'task-defaults.png'),
+        clip: { x: cardBox.x, y: Math.max(0, box.y - 40), width: cardBox.width, height: end.y + end.height - box.y + 60 } });
+    }
     expect(errors).toEqual([]);
   });
 });

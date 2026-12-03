@@ -198,10 +198,12 @@ test('a pull request waiting for its approval is a small box in the conversation
   assert.equal(context.conversationPullRequestAsks(pending({ stage: 'done', status: 'done' })), '');
 });
 
-test('Branches comes first in the details rail', () => {
-  const rail = extract('taskRail');
-  assert.ok(rail.indexOf('checkoutsSection(v)') < rail.indexOf("section('Attempts'"), 'above Attempts');
-  assert.ok(rail.indexOf('checkoutsSection(v)') < rail.indexOf('subTasksSection(v)'), 'above Sub-tasks');
+test('in the details rail, Attempts sits directly above Branches, Branches above Sub-tasks', () => {
+  const slots = extract('taskRail').split('return `<div class="rail-inner">')[1].split('\n').map((line) => line.trim()).filter(Boolean);
+  const attempts = slots.findIndex((line) => line.includes("section('Attempts'"));
+  assert.ok(attempts >= 0, 'the rail has Attempts');
+  assert.equal(slots[attempts + 1], '${branches}', 'Branches comes right after Attempts');
+  assert.equal(slots[attempts + 2], '${subTasksSection(v)}', 'then Sub-tasks');
 });
 
 test('the project wiki checkout is named Wiki, its folder kept on hover', () => {

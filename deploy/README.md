@@ -386,6 +386,7 @@ release their execution lease when finished.
 ./deploy/karmax logs                # or: logs temporal
 ./deploy/karmax backup              # deploy/backups/manual-<UTC timestamp>
 ./deploy/karmax prune-backups       # drop automatic snapshots past retention
+./deploy/karmax prune-images        # remove release images other than the running and rollback ones
 ./deploy/karmax update              # backup, validate commit ancestry, rebuild
 ./deploy/karmax update SHA --image ghcr.io/…/karmax-app@sha256:…  # run CI's image for SHA instead of building
 ./deploy/karmax down                # preserves all volumes and certificates
@@ -433,8 +434,11 @@ volume is never linked to a backup.
 
 Automatic snapshots are pruned: `update` keeps the newest 10 `predeploy-*`
 snapshots, and the bare `<UTC timestamp>` snapshots earlier updaters took are
-kept for 14 days. A successful update also prunes dangling images and caps the
-Docker build cache at 8 GB. Snapshots with any other name (`manual-*` from
+kept for 14 days. A successful update also prunes dangling images, removes
+release images (`--image`, named by digest, so never dangling) other than the
+one it runs and the rollback (`karmax-app:previous`), and caps the Docker build
+cache at 8 GB. The app keeps its restic cache (`$KARMAX_HOME/cache/restic`)
+under `KARMAX_RESTIC_CACHE_MAX_GB` (default 4). Snapshots with any other name (`manual-*` from
 `backup`, or a directory you choose) are never deleted automatically.
 
 These snapshots live on the disk they protect: they undo a bad deploy, not a
@@ -519,6 +523,10 @@ and prints what it recovered. The volume is deleted afterwards unless you pass
 ```bash
 ./deploy/karmax pg-restore --private-key ~/backup-private.asc --to '2026-10-08 12:00:00+00'
 ```
+
+The restore runs with its own memory cap, `KARMAX_PG_RESTORE_MEM_LIMIT`
+(default `2g`): the archiver's 512 MB cap cannot fetch a base backup of a
+cluster of several GB (wal-g is OOM-killed).
 
 A restored cluster is only PostgreSQL. To serve from it, the installation also
 needs `deploy/.secrets/` (`vault_key`, `auth_secret`, `world_ref_key`), and the
