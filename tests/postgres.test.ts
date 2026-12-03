@@ -740,6 +740,21 @@ integration('PostgreSQL cutover', () => {
     } finally { (await store.close()); }
   });
 
+  it('pools an Avatār’s forks with it, not the tasks it only approved', async () => {
+    const store = (await Store.create(url!));
+    try {
+      const project = (await store.createProject('Postgres Avatār pool'));
+      const create = (title: string, params: Record<string, unknown>) => store.createTask({ projectId: project.id, title,
+        workflow: 'just-do', workflowVersion: '1.0.0', params: { prompt: title, ...params } });
+      const avatar = await create('Atlas', { draft: true, avatar: { callableBy: ['@project'] } });
+      const backed = { _authorization: { capabilities: [], principal: `avatar:${avatar.id}` } };
+      const fork = await create('Fork', { ...backed, 'agent:do': { resumeFrom: { taskId: avatar.id, role: 'do' } } });
+      const approved = await create('Approved', backed);
+      expect((await store.paymentBudgetFamily(fork.id)).ancestorIds).toEqual([avatar.id]);
+      expect((await store.paymentBudgetFamily(approved.id))).toEqual({ taskIds: [approved.id], ancestorIds: [] });
+    } finally { (await store.close()); }
+  });
+
   it('patches task fields without replacing unrelated metadata or merging revoked grants', async () => {
     const store = (await Store.create(url!));
     try {

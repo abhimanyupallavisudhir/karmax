@@ -20,6 +20,9 @@ export const PRIORITY_NAMES = ['none', 'low', 'medium', 'high', 'urgent'] as con
 /** How an agent gives a task it creates what it needs (create_task, both tool surfaces). */
 export const CREATE_TASK_GRANTS = 'Grant it what it needs: `authorization` {level, scope, projectIds?} and vault credentials '
   + '(`use-credential:item:<id>` | `:tag:<tag>` | `:domain:<domain>`), up to what you hold yourself. '
+  + 'A granted credential shows in its list_credentials and works from its first turn; seeing its value (get_credential) follows the item\'s '
+  + 'reveal policy, which list_credentials shows: where it is "ask", the task asks when it needs to, unless your credential policies give it '
+  + '{"<item id>": {"reveal": "auto"}} (that takes vault read access, a Super-administrator\'s). '
   + 'What you cannot grant is not refused: the task waits for approval, the request goes at once to the lowest level that can grant it '
   + '(or `authorization_audience`, with your `authorization_reason`), and approval starts it — nothing else to do. '
   + 'A `draft` is only held: ask with request_permission and its task id when it should run.';
