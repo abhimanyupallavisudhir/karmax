@@ -175,6 +175,7 @@ import { proxyModelGateway } from './model-gateway-proxy.js';
 import type { Effort } from '../agent/effort.js';
 import { credPolicyKey, gatherCredentialSources, parsePolicy, readPolicyLayers, remapCredentialPolicy } from '../platform/credential-sources.js';
 import { ITEM_FIELDS, VaultItems, itemHandle, relatedVaultItems, searchVaultItems, weakensProtection } from '../autonomy/vault-items.js';
+import { MANAGER_NAMES, browseManager, getManager, linkManager, listManagers, managerView, unlinkManager } from '../autonomy/password-managers.js';
 import { INSTALLATION_SCOPE, organizationScope } from '../autonomy/vault-keys.js';
 import { pushEndpointAllowed, pushKeyBytes } from '../collaboration/web-push.js';
 import type { CredentialAccessRequest } from '../autonomy/vault-items.js';
@@ -327,6 +328,7 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // theirs whatever their level anywhere; the handler takes the human subject.
   if (/^\/api\/user\/vault\/items(?:\/[^/]+(?:\/reveal)?)?$/.test(p) || p === '/api/user/personal-avatars') return 'none';
   if (/^\/api\/user\/connections(?:\/[^/]+)?$/.test(p)) return 'none';
+  if (/^\/api\/user\/password-managers(?:\/[^/]+(?:\/items)?)?$/.test(p)) return 'none';
   // A person's own chat accounts (src/integrations/chat-links.ts): the handler
   // takes the human subject; linking needs the person themself.
   if (p === '/api/chat-links' || p === '/api/chat-links/pending' || /^\/api\/user\/chat-links(?:\/[^/]+)?$/.test(p)) return 'none';
@@ -447,6 +449,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // then checks the item is that project's, or that the caller holds the
   // organization's vault authority for it.
   if (p.startsWith('/api/vault/items')) return read ? 'credential:read' : url?.searchParams.get('projectId') ? 'project:settings:write' : 'credential:write';
+  // Linked password managers (password-managers.ts): as the items they back.
+  if (p.startsWith('/api/vault/password-managers')) return read ? 'credential:read' : url?.searchParams.get('projectId') ? 'project:settings:write' : 'credential:write';
   // Connectors: describe is read; connect/sync/config/write-back are admin.
   if (p.startsWith('/api/vault/connectors')) return read ? 'credential:read' : 'credential:write';
   if (p.startsWith('/api/vault')) return 'credential:read';
@@ -9173,6 +9177,8 @@ export class Gateway {
           ...(item.username ? { username: item.username } : {}),
           ...(item.envVar ? { envVar: item.envVar } : {}),
           fields: item.fields,
+          // Read live from a password manager at each use (never its token).
+          ...(item.reference ? { from: MANAGER_NAMES[(await getManager(store, item.reference.managerId))?.kind ?? '1password'] } : {}),
           policy: (await vault.effectivePolicy(callerTaskId, item)),
           owner: (await this.vaultOwnerView(item, callerTaskId)),
         });
@@ -9248,6 +9254,43 @@ export class Gateway {
             async (item) => ({ ...(await itemSummary(item)), granted: await vault.covered(caps, callerTaskId, item) }))));
           return this.json(res, 200, (await __asyncCollections.map((await __asyncCollections.filter((await vault.list()), async (item) => (await vault.covered(caps, callerTaskId, item)))), itemSummary)));
         }
+        // Password managers linked live (password-managers.ts): the organization's
+        // and, within a project, that project's own, managed by their owner's authority.
+        const vaultManager = p.match(/^\/api\/vault\/password-managers(?:\/([^/]+)(\/items)?)?$/);
+        if (vaultManager) {
+          if (!this.deps.broker) return this.json(res, 400, { error: 'no credential broker configured' });
+          const [, managerId, items] = vaultManager;
+          if (!managerId) {
+            if (method === 'GET') {
+              const links = await listManagers(store, { organizationId, ...(scopeProject ? { projectId: scopeProject } : {}) });
+              return this.json(res, 200, await Promise.all(links.map(async (link) => ({ ...managerView(link),
+                canManage: await ownerPower(link.ownerProjectId, 'manage') }))));
+            }
+            if (method !== 'POST') return this.json(res, 405, { error: 'GET or POST /api/vault/password-managers' });
+            // A link made within a project is the project's; otherwise the organization's.
+            const owner = requestedScope.projectId;
+            const refused = await ownerRefusal(owner, 'manage', 'link a password manager there');
+            if (refused) return this.json(res, 403, { error: refused });
+            const b = await this.body(req);
+            const link = await linkManager(store, this.deps.broker, { kind: b.kind, label: b.label, token: b.token, bitwarden: b.bitwarden,
+              principal, owner: { organizationId, ...(owner ? { projectId: owner } : {}) } });
+            return this.json(res, 200, managerView(link));
+          }
+          const link = await getManager(store, managerId);
+          // Another organization's, another project's or a person's link is not this caller's to know of.
+          if (!link || link.ownerUserId || link.organizationId !== organizationId || (scopeProject && link.ownerProjectId && link.ownerProjectId !== scopeProject))
+            return this.json(res, 404, { error: `no password manager ${managerId}` });
+          const refused = await ownerRefusal(link.ownerProjectId, 'manage', items ? `browse “${link.label}”` : `unlink “${link.label}”`);
+          if (refused) return this.json(res, 403, { error: refused });
+          if (items) {
+            if (method !== 'GET') return this.json(res, 405, { error: 'GET /api/vault/password-managers/:id/items' });
+            return this.json(res, 200, await browseManager(this.deps.broker, link, url.searchParams.get('query') ?? '', Number(url.searchParams.get('limit')) || undefined));
+          }
+          if (method !== 'DELETE') return this.json(res, 405, { error: 'DELETE /api/vault/password-managers/:id' });
+          const removedItems = await new VaultItems(store, this.deps.broker, undefined, organizationId).deleteReferencesTo(link.id);
+          await unlinkManager(store, this.deps.broker, link, principal);
+          return this.json(res, 200, { deleted: true, removedItems });
+        }
         if (p === '/api/vault/items' && method === 'GET') {
           // What the caller may do with each, by owner, so the console offers only that.
           const powers = new Map<string, Promise<{ canManage: boolean; canReveal: boolean }>>();
@@ -9289,6 +9332,7 @@ export class Gateway {
             ...(typeof b.exclusive === 'boolean' ? { exclusive: b.exclusive } : {}),
             policy: b.policy,
             secrets: b.secrets,
+            ...(b.reference !== undefined ? { reference: b.reference } : {}),
             provenance: { source: 'manual' },
           }));
           // A human rotating a secret propagates to its imported source or
@@ -10439,6 +10483,8 @@ export class Gateway {
       if (userVault || p === '/api/user/personal-avatars') return this.personalVaultRoute(req, res, method, url, callerIdentity, userVault);
       const userConnection = p.match(/^\/api\/user\/connections(?:\/([^/]+))?$/);
       if (userConnection) return this.personalConnectionsRoute(req, res, method, callerIdentity, userConnection[1]);
+      const userManager = p.match(/^\/api\/user\/password-managers(?:\/([^/]+)(\/items)?)?$/);
+      if (userManager) return this.personalManagersRoute(req, res, method, url, callerIdentity, userManager);
 
       // Git profiles: a person's development identity lives at /api/user/…;
       // organization profiles remain a distinct service/automation credential.
@@ -12252,6 +12298,7 @@ export class Gateway {
         domains, username: b.username !== undefined ? String(b.username) : undefined,
         tags: Array.isArray(b.tags) ? b.tags.map(String) : undefined, envVar: b.envVar !== undefined ? String(b.envVar) : undefined,
         policy: b.policy, sharing, secrets: b.secrets, provenance: { source: 'manual' },
+        ...(b.reference !== undefined ? { reference: b.reference } : {}),
       });
       (await store.appendAudit({ principalId: actorPrincipal(identity.actor), action: prior ? 'vault.personal.updated' : 'vault.personal.created',
         detail: { itemId: saved.id, label: saved.label, owner: userId } }));
@@ -12334,6 +12381,42 @@ export class Gateway {
     const mine: string[] = [];
     for (const id of c.offers ?? []) if ((await service?.get(org, id).catch(() => undefined))?.ownerId === userId) mine.push(id);
     return mine;
+  }
+
+  /**
+   * `/api/user/password-managers[/:id[/items]]`: the password managers a
+   * person linked (password-managers.ts). Linking hands tavya a token to their
+   * vault, so only they do it (their session or the CLI); an agent acting for
+   * them may list, browse (metadata only) and unlink.
+   */
+  private async personalManagersRoute(req: http.IncomingMessage, res: http.ServerResponse, method: string, url: URL,
+    identity: CallerIdentity, match: RegExpMatchArray) {
+    const store = this.deps.store;
+    let userId: string;
+    try { userId = requireHumanSubject(identity).userId; }
+    catch { return this.json(res, 403, { error: 'a person (or an agent acting for one) is required' }); }
+    if (!this.deps.broker) return this.json(res, 400, { error: 'no credential broker configured' });
+    const principal = actorPrincipal(identity.actor);
+    const [, managerId, items] = match;
+    if (!managerId) {
+      if (method === 'GET') return this.json(res, 200, (await listManagers(store, { userId })).map(managerView));
+      if (method !== 'POST') return this.json(res, 405, { error: 'GET or POST /api/user/password-managers' });
+      if (identity.actor.kind !== 'interactive-human')
+        return this.json(res, 403, { error: 'Only you can link a password manager, from your own session or the CLI; an agent acting for you cannot.' });
+      const b = await this.body(req);
+      const link = await linkManager(store, this.deps.broker, { kind: b.kind, label: b.label, token: b.token, bitwarden: b.bitwarden, principal, owner: { userId } });
+      return this.json(res, 200, managerView(link));
+    }
+    const link = await getManager(store, managerId);
+    if (!link || link.ownerUserId !== userId) return this.json(res, 404, { error: `no password manager ${managerId} of yours` });
+    if (items) {
+      if (method !== 'GET') return this.json(res, 405, { error: 'GET /api/user/password-managers/:id/items' });
+      return this.json(res, 200, await browseManager(this.deps.broker, link, url.searchParams.get('query') ?? '', Number(url.searchParams.get('limit')) || undefined));
+    }
+    if (method !== 'DELETE') return this.json(res, 405, { error: 'DELETE /api/user/password-managers/:id' });
+    const removedItems = await VaultItems.personal(store, this.deps.broker, userId).deleteReferencesTo(link.id);
+    await unlinkManager(store, this.deps.broker, link, principal);
+    return this.json(res, 200, { deleted: true, removedItems });
   }
 
   /** Whose a vault item is, as an agent (and the console) is told:

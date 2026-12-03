@@ -93,6 +93,10 @@ it('cleans only personal access/settings and preserves shared work, history and 
     await store.savePushSubscription(id, { endpoint: `https://fcm.googleapis.com/fcm/send/${id}`,
       keys: { p256dh: 'BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4', auth: 'BTBZMqHH6r4Tts7J_aSIgg' } });
     await store.setPrincipalGrant(`user:${id}`, 'global', { profileId: 'developer' });
+    // A linked password manager (password-managers.ts): its record and its token.
+    await store.kvSet(`password-managers:user:${id}`, JSON.stringify([{ id: `pm_${id}`, kind: '1password', label: '1Password', ownerUserId: id, createdAt: 1 }]));
+    await store.kvSet(`password-manager:pm_${id}`, `password-managers:user:${id}`);
+    await broker.registerHandle(`password-manager:pm_${id}:token`, 'ops_fixture', userScope(id));
   }
   await store.recordPolicyAcceptance({ userId: 'u_1', email: 'person@example.test', context: 'signup', versions: { terms: 'test' } });
   const human = await tokens.mintPrincipal('user:u_1', ['*']);
@@ -132,6 +136,11 @@ it('cleans only personal access/settings and preserves shared work, history and 
   expect(await broker.hasHandle('user-owned:unlisted')).toBe(false);
   expect(fs.existsSync(path.join(dir, 'vault', 'keys', `${crypto.createHash('sha256').update('user:u_1').digest('hex')}.json`))).toBe(false);
   expect(fs.existsSync(path.join(dir, 'vault', 'keys', `${crypto.createHash('sha256').update('user:uX1').digest('hex')}.json`))).toBe(true);
+  expect(await store.kvGet('password-managers:user:u_1')).toBeUndefined();
+  expect(await store.kvGet('password-manager:pm_u_1')).toBeUndefined();
+  expect(await broker.hasHandle('password-manager:pm_u_1:token')).toBe(false);
+  expect(await store.kvGet('password-manager:pm_uX1')).toBeDefined();
+  expect(await broker.hasHandle('password-manager:pm_uX1:token')).toBe(true);
   expect(await store.kvGet('github-app:user:u_1:accounts')).toBeUndefined();
   expect(await store.kvGet('github-app:user:uX1:accounts')).toBeDefined();
   expect(await store.kvGet(`hosted:onboarding:u_1:${org.id}`)).toBeUndefined();

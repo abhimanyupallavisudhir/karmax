@@ -4,6 +4,7 @@ import type { Store } from '../store/db.js';
 import type { CredentialBroker } from './broker.js';
 import { VaultItems } from './vault-items.js';
 import { organizationScope } from './vault-keys.js';
+import { deleteOwnerManagers } from './password-managers.js';
 import { paths } from '../config/paths.js';
 
 export async function deleteAgentMail(store: Store, broker: CredentialBroker | undefined, organizationId: string): Promise<void> {
@@ -37,6 +38,8 @@ export async function deleteOrganizationAutonomy(store: Store, broker: Credentia
     if (handle.startsWith(`connector:${organizationId}:`) || handle.startsWith(`connector-export:${organizationId}:`)) await broker!.deleteHandle(handle);
   }
   await deleteAgentMail(store, broker, organizationId);
+  // Its linked password managers (their tokens go with the shred below too).
+  await deleteOwnerManagers(store, broker, { organizationId });
   for (const prefix of [`vault:connector:${organizationId}:`, `vault:usage:${organizationId}:`, `pass-writeback:${organizationId}:`]) {
     for (const { key } of await store.kvEntries(prefix)) await store.kvDelete(key);
   }
@@ -66,6 +69,8 @@ export async function deleteProjectCredentials(store: Store, broker: CredentialB
   const own = (await vault.list()).filter((item) => item.ownerProjectId === projectId);
   if (own.length && !broker) throw new Error('credential broker is required to delete the project\'s vault items');
   for (const item of own) await vault.delete(item.id);
+  // The password managers it linked, and their tokens.
+  await deleteOwnerManagers(store, broker, { organizationId, projectId });
   const taskIds = new Set((await store.listTasks(projectId)).map((task) => task.id));
   if (taskIds.size) {
     await vault.dropTaskRequests([...taskIds]);
