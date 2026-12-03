@@ -5506,9 +5506,14 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 #profile-personal .personal-section + .personal-section { margin-top: 14px; }
 #profile-personal .personal-row .setting-label { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
 #profile-personal .personal-row .setting-label svg { flex: none; }
-#profile-personal .personal-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#profile-personal .personal-row .setting-label,
+#profile-personal .personal-avatars .setting-label { width: 190px; }
+#profile-personal .personal-what { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
+#profile-personal .personal-name,
+#profile-personal .personal-sites { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#profile-personal .personal-sites { font-size: var(--fs-12); font-weight: normal; }
 #profile-personal .personal-row .setting-value { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-#profile-personal .personal-select { font-size: var(--fs-12); padding: 2px 6px; max-width: 14rem; }
+#profile-personal .personal-select { font-size: var(--fs-12); padding: 2px 4px; width: auto; max-width: 14rem; }
 #profile-personal .personal-people { display: inline-flex; flex-wrap: wrap; gap: 4px; }
 #profile-personal .chip-x { border: 0; background: none; color: inherit; cursor: pointer; padding: 0 0 0 4px; min-width: 24px; min-height: 24px; }
 #profile-personal .personal-add-row { display: flex; gap: 8px; flex-wrap: wrap; }
