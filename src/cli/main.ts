@@ -50,6 +50,8 @@ Tasks
                                          (no computer: only tavya's own tools; starts in seconds) or e.g. aws,
            [--cpu N] [--memory GB] [--disk GB] [--region eu|us]   and at least this size
            [--network full|basic]        … basic: registries, Git, AI APIs are enough
+           [--max-price <$/h>]           … never on a computer dearer than this an hour of compute credit
+           [--dry-run]                   … only say where it would run and what an hour costs
   task list|templates|show|open|logs [-f]|say   Follow and steer tasks; list the templates
   task confirm|cancel|retry [<task>]
   task retire [<task>]                   Stop a permanent co-ordinator (a CEO) for good; it has no cancel
@@ -100,7 +102,7 @@ const OPTIONS = {
   cwd: { type: 'string' }, 'git-via-tavya': { type: 'boolean' }, secret: { type: 'string', multiple: true },
   skip: { type: 'string', multiple: true }, github: { type: 'string' }, 'dry-run': { type: 'boolean' }, repository: { type: 'string' },
   key: { type: 'string' }, subject: { type: 'string' }, template: { type: 'string' }, everywhere: { type: 'boolean' }, you: { type: 'boolean' }, at: { type: 'string' }, body: { type: 'string' }, 'body-file': { type: 'string' }, title: { type: 'string' },
-  computer: { type: 'string' }, cpu: { type: 'string' }, memory: { type: 'string' }, disk: { type: 'string' }, region: { type: 'string' }, network: { type: 'string' },
+  computer: { type: 'string' }, cpu: { type: 'string' }, memory: { type: 'string' }, disk: { type: 'string' }, region: { type: 'string' }, network: { type: 'string' }, 'max-price': { type: 'string' },
 } as const;
 
 export async function main(argv = process.argv.slice(2)): Promise<number> {

@@ -22,7 +22,7 @@ import { BRAND } from '../domain/brand.js';
 export const REMOTE_MCP_TOOL_NAMES = ['create_task', 'list_tasks', 'get_task', 'search_tasks', 'find_task', 'list_tags', 'tag_task', 'set_task_priority',
   'signal_task', 'stop_agent', 'message_agent', 'get_conversation', 'list_agents', 'fork_agent', 'list_events', 'update_todo', 'reorder_queue',
   'read_wiki', 'search_wiki', 'describe_platform', 'platform_request', 'list_connections', 'generate', 'verify_resource_revision',
-  'list_world_providers', 'connect_world_provider', 'test_world_provider', 'disconnect_world_provider', 'get_execution_policy', 'set_execution_policy'] as const;
+  'list_world_providers', 'computer_route', 'connect_world_provider', 'test_world_provider', 'disconnect_world_provider', 'get_execution_policy', 'set_execution_policy'] as const;
 
 export const REMOTE_MCP_TOOLS: ReadonlySet<string> = new Set(REMOTE_MCP_TOOL_NAMES);
 

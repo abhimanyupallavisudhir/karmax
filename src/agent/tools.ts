@@ -22,7 +22,7 @@ import { SUB_TASK_ACTIONS, URGENCY_LEVELS, type AgentWait, type SubTaskAction, t
 import { BRAND } from '../domain/brand.js';
 import { REPLY_ONCE } from './turn-answer.js';
 import { WIKI_ATTEMPT_DESCRIPTION, WIKI_TASK_DESCRIPTION, wikiToolAnswer, wikiVersionQuery } from '../domain/wiki-versions.js';
-import { CLOUD_WORLD_PROVIDERS, isComputerless } from '../domain/computer.js';
+import { CLOUD_WORLD_PROVIDERS, COMPUTER_ROUTE_DESCRIPTION, computerRouteQuery, isComputerless } from '../domain/computer.js';
 import { NO_COMPUTER_MESSAGE } from '../world/none.js';
 
 /** The longest a single wait may last: a week, after which a parked world may hibernate. */
@@ -805,6 +805,20 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     name: 'list_world_providers',
     description: 'List the cloud sandbox providers connected to an organization. Credentials are write-only and are never returned.',
     parameters: { type: 'object', properties: { organization_id: { type: 'string' } }, required: ['organization_id'] },
+  },
+  {
+    name: 'computer_route',
+    description: COMPUTER_ROUTE_DESCRIPTION,
+    parameters: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string' },
+        provider: { type: 'string', description: '"any" (tavya chooses), a cloud provider, or "none"; default: the project\'s.' },
+        cpu: { type: 'number' }, memory_mb: { type: 'number' }, disk_gb: { type: 'number' },
+        region: { type: 'string', enum: ['eu', 'us'] }, max_price_micros_per_hour: { type: 'number' },
+      },
+      required: ['project_id'],
+    },
   },
   {
     name: 'connect_world_provider',
@@ -1829,6 +1843,12 @@ export function platformToolHandlers(
     // ─── cloud sandbox providers + execution policy ───────────────────────
     async list_world_providers(args) {
       return JSON.stringify(await platformRequest('GET', `/api/organizations/${encodeURIComponent(String(args?.organization_id ?? ''))}/world-providers`));
+    },
+    async computer_route(args) {
+      const computer = { provider: args?.provider, cpu: args?.cpu, memoryMb: args?.memory_mb, diskGb: args?.disk_gb, region: args?.region,
+        maxPriceMicrosPerHour: args?.max_price_micros_per_hour };
+      return JSON.stringify(await platformRequest('GET',
+        `/api/projects/${encodeURIComponent(String(args?.project_id ?? ''))}/computer-route${computerRouteQuery(computer)}`));
     },
     async connect_world_provider(args) {
       const org = encodeURIComponent(String(args?.organization_id ?? ''));

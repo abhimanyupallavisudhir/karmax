@@ -43,6 +43,11 @@ describe('what a person does about a task that cannot start', () => {
       { provider: 'codex', ready: true }], compute: { ready: false } })`);
     expect(gaps.map((gap) => [gap.label, gap.href])).toEqual([
       ['Add a Claude account', '/org/settings?add=claude#account-add'], ['Connect a computer', '/org/settings#settings-computers']]);
+    // Claude Code with no login of its own runs on the credit through OpenRouter: the agent names
+    // no model, so the warning names the harness (it threw on `agent.model.replace`, CI #3550).
+    const credit0 = await ui.run<any[]>(`readinessGaps({ agents: [{ provider: 'claude', ready: true, cost: 12, gateway: 'OpenRouter' }], compute: { ready: true } })`);
+    expect(credit0.map((gap) => [gap.label, gap.tip])).toEqual([['costs 12× the included model',
+      expect.stringMatching(/^Claude runs on your compute credit through OpenRouter at about 12 times/)]]);
     // OpenCode runs on its model's vendor: an OpenRouter key, not an "OpenCode account"; one that is
     // only switched off says where to switch it on.
     await ui.run(`S.projects = [{ id: 'p', name: 'Web', slug: 'web', organizationId: 'o' }]`);

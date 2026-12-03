@@ -163,6 +163,7 @@ import { clientWentAway, errorStatus } from './error-status.js';
 import { decidedText, decidingPrincipal, withDecisionMaker } from '../platform/decision-maker.js';
 import { ELICITATION_POLICY_LABELS, elicitationPolicy, isElicitationPolicy, loosens, setElicitationPolicy } from '../platform/elicitation-policy.js';
 import { defaultAgentProfile, projectReadiness, usableAgentCredentials, type ReadinessDeps } from '../platform/readiness.js';
+import { ComputeQuoteChanged } from '../platform/computer-route.js';
 import { errorReporter, reportError, reportFromPerson } from '../platform/error-reports.js';
 import { errorReportSettings, saveErrorReportSettings } from '../platform/error-fixer.js';
 import { includedModel, includedModelView, removeIncludedModelKey, saveIncludedModel } from '../agent/included-model.js';
@@ -517,6 +518,9 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/tasks\/[^/]+\/resources/.test(p)) return read ? 'task:read' : 'task:review:execute';
   if (/^\/api\/tasks\/[^/]+\/resource-candidates/.test(p)) return read ? 'task:read' : 'task:review:execute';
   if (/^\/api\/projects\/[^/]+\/readiness$/.test(p)) return 'task:read';
+  // The computer quote (wiki features/compute-routing § Quote): a read; raising a task's ceiling edits it.
+  if (/^\/api\/(?:projects|tasks)\/[^/]+\/computer-route$/.test(p)) return 'task:read';
+  if (/^\/api\/tasks\/[^/]+\/computer-price$/.test(p)) return 'task:edit';
   // Making a project run itself rewrites its Task defaults (wiki features/autonomy).
   if (/^\/api\/projects\/[^/]+\/autonomy$/.test(p)) return read ? 'project:read' : 'project:settings:write';
   // A co-ordinator's default role text, for the task form (wiki features/coordinator § Role prompt).
@@ -5426,6 +5430,21 @@ export class Gateway {
       }
       // Whether this project's tasks can start: an agent login for each named
       // agent (`agent=<harness>[:<model>[:<effort>]]`, repeatable) and a computer.
+      // The computer quote: where a task would run now and what an hour costs (read-only).
+      const computerRouteMatch = p.match(/^\/api\/(projects|tasks)\/([^/]+)\/computer-route$/);
+      if (computerRouteMatch && method === 'GET') {
+        const query = url.searchParams;
+        const computer = computerQuery(query);
+        return this.json(res, 200, computerRouteMatch[1] === 'projects'
+          ? await api.computerRoute(token, computerRouteMatch[2]!, computer)
+          : await api.taskComputerRoute(token, computerRouteMatch[2]!, computer));
+      }
+      const computerPriceMatch = p.match(/^\/api\/tasks\/([^/]+)\/computer-price$/);
+      if (computerPriceMatch && method === 'POST') {
+        const b = (await this.body(req)) as { maxPriceMicrosPerHour?: unknown };
+        const value = b.maxPriceMicrosPerHour;
+        return this.json(res, 200, await api.setComputerPrice(token, computerPriceMatch[1]!, value === null ? null : Number(value)));
+      }
       const projectReadinessMatch = p.match(/^\/api\/projects\/([^/]+)\/readiness$/);
       if (projectReadinessMatch && method === 'GET') {
         const project = (await store.getProject(projectReadinessMatch[1]!));
@@ -6959,7 +6978,8 @@ export class Gateway {
         const queued = (await store.getTask(queueMatch[1]!));
         const project = queued ? (await store.getProject(queued.projectId)) : undefined;
         if (project) await this.wikiForTaskStart(project, callerIdentity.humanSubject?.userId);
-        return this.json(res, 200, await api.queueTask(token, queueMatch[1]!));
+        const b = (await this.body(req)) as { computerQuote?: unknown };
+        return this.json(res, 200, await api.queueTask(token, queueMatch[1]!, { computerQuote: b?.computerQuote }));
       }
       const subTasksMatch = p.match(/^\/api\/tasks\/([^/]+)\/sub-tasks$/);
       if (subTasksMatch && method === 'POST') {
@@ -10813,7 +10833,9 @@ export class Gateway {
       const declared = errorStatus(e, 0) || undefined;
       const code = (e as { code?: unknown })?.code;
       if (declared && !(e instanceof URIError)) return this.json(res, declared, { error: (e as Error).message,
-        ...(code ? { code: String(code) } : {}), ...(e instanceof AuthorizationGrantError ? e.gap : {}) });
+        ...(code ? { code: String(code) } : {}), ...(e instanceof AuthorizationGrantError ? e.gap : {}),
+        // A start refused because the computer now costs more: the new quote, to show.
+        ...(e instanceof ComputeQuoteChanged ? { route: e.route } : {}) });
       throw e;
     }
   }
@@ -13749,4 +13771,20 @@ async function wikiPageMissing(page: string, view: { taskId?: string; branch?: s
   const where = task ? ` in task ${taskViewLabel(task.num, (task.attemptNumber ?? 1) > 1 ? task.attemptNumber : undefined)}'s version of the wiki`
     : view?.branch && view.branch !== 'main' ? ` on wiki branch ${view.branch}` : ' in the wiki';
   return `There is no page ${page || '(none named)'}${where}`;
+}
+
+/** A Computer from a computer-route query: provider, cpu, memoryMb, diskGb,
+ * region, flavor, network (full | basic | allowlist) and maxPriceMicrosPerHour;
+ * undefined when it names none of them (the defaults as they stand). */
+function computerQuery(query: URLSearchParams): Record<string, unknown> | undefined {
+  const out: Record<string, unknown> = {};
+  for (const key of ['provider', 'cpu', 'memoryMb', 'diskGb', 'region', 'flavor', 'maxPriceMicrosPerHour', 'hibernateAfterDays']) {
+    const value = query.get(key);
+    if (value != null && value !== '') out[key] = value;
+  }
+  const network = query.get('network');
+  if (network === 'basic') out.network = { unrestricted: true, basic: true };
+  else if (network === 'allowlist') out.network = { unrestricted: false };
+  else if (network === 'full') out.network = { unrestricted: true };
+  return Object.keys(out).length ? out : undefined;
 }

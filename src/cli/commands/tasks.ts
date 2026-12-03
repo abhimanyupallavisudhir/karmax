@@ -97,12 +97,47 @@ export function computerFlags(flags: Record<string, any>): Record<string, unknow
     throw new CliError('--computer none has no machine: leave out --cpu, --memory, --disk, --region and --network', EXIT.usage);
   if (flags.network !== undefined && !['full', 'basic'].includes(flags.network))
     throw new CliError('--network must be full or basic', EXIT.usage);
+  // --max-price 0.12 (dollars an hour of compute credit, "$" and "/h" allowed): the task's price ceiling.
+  let maxPriceMicrosPerHour: number | undefined;
+  if (flags['max-price'] !== undefined) {
+    const dollars = Number(String(flags['max-price']).replace(/^\$/, '').replace(/\/h$/, ''));
+    if (!Number.isFinite(dollars) || dollars < 0) throw new CliError('--max-price must be dollars an hour, e.g. 0.12', EXIT.usage);
+    maxPriceMicrosPerHour = Math.round(dollars * 1e6);
+  }
   const computer = Object.fromEntries(Object.entries({
     provider: flags.computer, cpu: number('cpu', flags.cpu), memoryMb: memory === undefined ? undefined : Math.round(memory * 1024),
     diskGb: number('disk', flags.disk), region: flags.region,
     network: flags.network === undefined ? undefined : flags.network === 'basic' ? { unrestricted: true, basic: true } : { unrestricted: true },
+    maxPriceMicrosPerHour,
   }).filter(([, value]) => value !== undefined));
   return Object.keys(computer).length ? computer : undefined;
+}
+
+/** The computer quote (GET …/computer-route), as `task new --dry-run` prints it. */
+interface ComputerQuote { provider: string; funding?: string; machine?: { cpu: number; memoryMb: number; diskGb: number };
+  priceMicrosPerHour?: number; reason: string; waits?: boolean; next?: Array<{ provider: string; priceMicrosPerHour?: number }> }
+
+const PROVIDER_NAMES: Record<string, string> = { e2b: 'E2B', daytona: 'Daytona', fly: 'Fly.io', hetzner: 'Hetzner', aws: 'AWS', gcp: 'Google Cloud',
+  agent37: 'Agent37', any: 'Any', none: 'No computer', worktree: 'This machine', container: 'This machine (container)' };
+const dollarsAnHour = (micros: number) => `$${(micros / 1e6).toFixed(3).replace(/0$/, '')}/h`;
+
+/** "Hetzner · 2 CPU · 4 GB · 20 GB disk · $0.084/h of credits — cheapest that fits". */
+export function quoteLine(route: ComputerQuote): string {
+  const name = PROVIDER_NAMES[route.provider] ?? route.provider;
+  if (route.waits || !route.machine) return `${route.waits ? 'Waits for a computer' : name}${route.priceMicrosPerHour ? ` · up to ${dollarsAnHour(route.priceMicrosPerHour)} of credits` : ''} — ${route.reason}`;
+  const { cpu, memoryMb, diskGb } = route.machine;
+  const cost = route.funding === 'own' ? 'your account' : `${dollarsAnHour(route.priceMicrosPerHour ?? 0)} of credits`;
+  return `${name} · ${cpu} CPU · ${Math.round(memoryMb / 102.4) / 10} GB · ${diskGb} GB disk · ${cost} — ${route.reason}`;
+}
+
+function computerQuery(computer: Record<string, unknown> | undefined): string {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(computer ?? {})) {
+    if (key === 'network') query.set('network', (value as { basic?: boolean }).basic ? 'basic' : 'full');
+    else if (value != null) query.set(key, String(value));
+  }
+  const text = query.toString();
+  return text ? `?${text}` : '';
 }
 
 export async function task(api: Api, args: string[], out: Output, flags: Record<string, any>, workspace?: Workspace): Promise<number> {
@@ -110,7 +145,7 @@ export async function task(api: Api, args: string[], out: Output, flags: Record<
   switch (action) {
     case 'new': case 'create': {
       const title = rest.join(' ').trim();
-      if (!title) throw new CliError('usage: tavya task new <title> [--template <number|name>] [--prompt <text> | --prompt-file <file> | stdin] [--computer any|none|<provider>] [--cpu N] [--memory GB] [--disk GB] [--region eu|us] [--network full|basic]', EXIT.usage);
+      if (!title) throw new CliError('usage: tavya task new <title> [--template <number|name>] [--prompt <text> | --prompt-file <file> | stdin] [--computer any|none|<provider>] [--cpu N] [--memory GB] [--disk GB] [--region eu|us] [--network full|basic] [--max-price <$/h>] [--dry-run]', EXIT.usage);
       const target = await resolveProject(api, flags.project, workspace);
       // A template's own prompt stands unless one is given; without one, the title is the prompt.
       const template = flags.template ? await resolveTemplate(api, target.project.id, flags.template) : undefined;
@@ -118,6 +153,12 @@ export async function task(api: Api, args: string[], out: Output, flags: Record<
       const prompt = flags.prompt ?? (flags['prompt-file'] ? fs.readFileSync(flags['prompt-file'], 'utf8')
         : process.stdin.isTTY ? fallback : (await readStdin()).trim() || fallback);
       const computer = computerFlags(flags);
+      // --dry-run: where it would run and what an hour costs; nothing is made or reserved.
+      if (flags['dry-run']) {
+        const route = await api.get<ComputerQuote>(`/api/projects/${encodeURIComponent(target.project.id)}/computer-route${computerQuery(computer)}`);
+        out.result(route, quoteLine(route));
+        return 0;
+      }
       const created = await api.post<{ id: string; num?: number }>(`/api/projects/${encodeURIComponent(target.project.id)}/tasks`,
         { title, ...(prompt !== undefined ? { prompt } : {}), ...(template ? { templateId: template.id } : {}),
           ...(flags.workflow ? { workflow: flags.workflow } : {}), ...(flags.draft ? { draft: true } : {}),

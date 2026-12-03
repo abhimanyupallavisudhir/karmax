@@ -269,7 +269,7 @@ describe('a CPU quota shared by an account\'s machines', () => {
     expect((await gcp(2))?.busy).toBeUndefined();
     expect(await gcp(4)).toMatchObject({ busy: '22 of its 24 CPUs in use' });
     expect((await f.router.route(f.organization.id, { worldProvider: 'any', resources: { cpu: 4 } })).rejected)
-      .toEqual([{ provider: 'gcp', funding: 'managed', reason: '22 of its 24 CPUs in use', busy: true }]);
+      .toEqual([expect.objectContaining({ provider: 'gcp', funding: 'managed', reason: '22 of its 24 CPUs in use', busy: true })]);
     await runners.release(lease.leaseId, 'gcp');
     expect((await gcp(4))?.busy).toBeUndefined();
   });
