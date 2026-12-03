@@ -4,7 +4,7 @@ import { attenuate, type Capability } from './capabilities.js';
 import type { AuthorizationService } from './authorization.js';
 import { ValidationError } from './errors.js';
 import { NO_DUTIES, type JudgeDuties } from '../domain/judge.js';
-import { projectJudge } from './judge.js';
+import { organizationJudgeReaching, projectJudge } from './judge.js';
 
 /**
  * An Avatar is a task marked Avatar (`params.avatar`, wiki features/avatars):
@@ -242,10 +242,19 @@ export async function avatarRoleFor(store: Store, taskId: string, role: string):
 }
 
 /** The Avatar whose authority backs a task's stored authorization
- * (`principal: avatar:<id>`), judged live like `avatarForRole`; undefined when
- * it no longer may (the authority then fails closed). */
+ * (`principal: avatar:<id>`: it approved the task's authorization, or the
+ * task forks it), judged live like `avatarForRole`; undefined when it no
+ * longer may (the authority then fails closed). It reaches the task's project
+ * as it did when it approved: its own, or — the organization's judge, which
+ * decides for every project of it — any project of its organization. Judged
+ * by its own project alone, everything the organization's judge approved
+ * elsewhere ran with nothing but task:escalate (#1185). */
 export async function authorizingAvatar(store: Store, task: { id: string; projectId: string }, principal: string | undefined)
   : Promise<Avatar | undefined> {
   if (!principal?.startsWith('avatar:')) return undefined;
-  return callableAvatar(store, task.projectId, principal.slice(7), (await store.taskPersonUserId(task.id)));
+  const id = principal.slice(7);
+  const person = await store.taskPersonUserId(task.id);
+  if ((await organizationJudgeReaching(store, task.projectId))?.id !== id) return callableAvatar(store, task.projectId, id, person);
+  const avatar = await store.getAvatar(id);
+  return avatar && (await avatarEnabled(store, avatar)) && (await avatarCallableBy(store, avatar, person)) ? avatar : undefined;
 }
