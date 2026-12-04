@@ -4,7 +4,8 @@ import { canaryDue } from '../scripts/canary/due.mjs';
 // @ts-expect-error plain ESM script without types
 import { markdownReport, summarize } from '../scripts/canary/lib.mjs';
 // @ts-expect-error plain ESM script without types
-import { LONG_STEP, SCENARIOS, UNPLACED_AVATAR_CALL, chainReport, findProjectTask, grantTurn2Finding, longStepLine, longStepShortfall, longStepText } from '../scripts/canary/scenarios.mjs';
+import { LONG_STEP, REDONE_AFTER_RESUME, SCENARIOS, UNPLACED_AVATAR_CALL, chainReport, findProjectTask, grantTurn2Finding, longStepLine, longStepShortfall, longStepText, resizeFinding } from '../scripts/canary/scenarios.mjs';
+import redoneEvents from './fixtures/canary-resize-redone.json';
 import { CLAUDE_NON_STREAMING_MAX_TOKENS } from '../src/agent/effort.js';
 // @ts-expect-error plain ESM script without types
 import { readQuarantine } from '../scripts/canary/canary.mjs';
@@ -95,6 +96,7 @@ describe('the canary report', () => {
       expect(entry.reason && entry.since).toBeTruthy();
     }
     if (entries['avatar-chain']) expect(entries['avatar-chain'].when).toBe(UNPLACED_AVATAR_CALL);
+    if (entries.resize) expect(entries.resize.when).toBe(REDONE_AFTER_RESUME);
   });
 
   // Run 47285570106: B replied APP=no while its app request was still open; the Avatār approved it seconds later,
@@ -108,6 +110,41 @@ describe('the canary report', () => {
     const later = chainReport([...said('PERMISSION=yes CREDENTIAL=yes APP=no'), { role: 'user', text: 'mcp.deepwiki.com is connected.' },
       ...said('PERMISSION=yes CREDENTIAL=yes APP=yes')]);
     expect(later).toMatchObject({ missing: [] });
+  });
+
+  // Deploy run 47408565074 (staging task task_mx9duube9f3abb80b0, its events trimmed): tavya hibernated the world for
+  // 10→14 GB and restored it, and the resumed agent's shell showed 22 GB; the agent, its earlier tool calls missing from
+  // its Messages API history (#1252), said "I never ran those calls", redid them and paused four more times.
+  it('resize names an agent that pauses again after a real move, and blames tavya for anything less', () => {
+    const word = 'lfejbtabifny';
+    const finding = resizeFinding({ events: redoneEvents, word });
+    expect(finding).toContain(REDONE_AFTER_RESUME);
+    expect(finding).toContain('22 GB');
+    // Turn 2 rewrote marker.txt before any read, so nothing proves it survived the move.
+    expect(finding).toContain('rewritten before it was read');
+    const quarantine = { resize: { reason: '#1252', when: REDONE_AFTER_RESUME } };
+    const failed = { ...result('resize', 'failed', 'it resumes on the bigger computer with its files'), error: finding };
+    failed.steps[1]!.error = finding;
+    expect(summarize([failed], quarantine).state).toBe('success');
+
+    type Event = { type: string; payload: Record<string, unknown> };
+    const events = redoneEvents as Event[];
+    // A read of the file before anything rewrote it proves it survived.
+    const read = events.map((event) => event.payload.id === 'toolu_01Q6DYBZJ3AfPYvhioyEB3YJ' && event.payload.phase === 'started'
+      ? { ...event, payload: { ...event.payload, detail: JSON.stringify({ command: 'df -BG --output=size / | tail -1; cat marker.txt' }) } } : event);
+    expect(resizeFinding({ events: read, word })).toContain('and its file intact');
+    // tavya's failures stay failures: never moved, never restored, a disk that did not grow, no resumed turn.
+    expect(resizeFinding({ events: events.filter((event) => event.type !== 'world.hibernated'), word })).toBeUndefined();
+    expect(resizeFinding({ events: events.filter((event) => event.type !== 'world.recovered'), word })).toBeUndefined();
+    const small = events.map((event) => ({ ...event, payload: { ...event.payload,
+      ...(typeof event.payload.detail === 'string' ? { detail: event.payload.detail.replace(/22G/g, '10G') } : {}) } }));
+    expect(resizeFinding({ events: small, word })).toBeUndefined();
+    const restored = events.findIndex((event) => event.type === 'world.recovered');
+    expect(resizeFinding({ events: events.slice(0, restored + 1), word })).toBeUndefined();
+    // Any other way resize fails still blocks Promote.
+    const timedOut = { ...result('resize', 'failed', 'it resumes on the bigger computer with its files'), error: 'SIZE and MARKER: not within 15 min (stage do, status waiting, waiting for timer)' };
+    timedOut.steps[1]!.error = timedOut.error;
+    expect(summarize([timedOut], quarantine).state).toBe('failure');
   });
 
   // Run 47291551492: the agent answered NOTGRANTED= without calling get_credential ("that would reveal the plaintext
