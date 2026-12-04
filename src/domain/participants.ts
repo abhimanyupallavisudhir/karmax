@@ -76,9 +76,14 @@ export function messageAuthor(m: Pick<Message, 'role' | 'author'>): string | und
   return m.author;
 }
 
-/** tavya's setup warnings, which runs before `software-dev-setup-notices-v1`
- * recorded as the main agent's own words. */
-const LEGACY_AGENT_NOTICE = /^branch-warning-\d+$/;
+/** tavya's setup warnings (software-dev's `branch-warning-N`): notices to the
+ * agent since `software-dev-setup-notices-v1`, the main agent's own words in
+ * runs before it. */
+const SETUP_NOTICE = /^branch-warning-\d+$/;
+
+export function isSetupNotice(m: Pick<Message, 'id'>): boolean {
+  return SETUP_NOTICE.test(m.id);
+}
 
 /**
  * The conversation with tavya's notices as tavya's: a setup warning an older
@@ -89,7 +94,7 @@ const LEGACY_AGENT_NOTICE = /^branch-warning-\d+$/;
  */
 export function withPlatformNotices(messages: readonly Message[]): Message[] {
   return messages.map((m) => {
-    if (m.role !== 'agent' || !LEGACY_AGENT_NOTICE.test(m.id)) return m;
+    if (m.role !== 'agent' || !isSetupNotice(m)) return m;
     const { author: _author, sourceActivity: _source, ...notice } = m;
     return { ...notice, role: 'user' };
   });

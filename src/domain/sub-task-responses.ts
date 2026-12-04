@@ -19,13 +19,16 @@ export function applicableSubTaskActions(view: {
     ...(offered.has('confirm') ? ['confirm' as const] : []), ...(offered.has('openPr') ? ['open_pr' as const] : []),
     ...(offered.has('keepOwnResources') ? ['keep_own' as const] : [])];
   if (view.stage === 'review') return ['confirm', 'comment', 'cancel'];
+  // A landing hold (LANDING_HOLD_TO_AGENT): land again, guidance, or cancel.
+  if (view.stage === 'merge') return ['retry', 'confirm', 'comment', 'cancel'];
   if (view.stage === 'do') return ['open_pr', 'confirm', 'comment', 'cancel'];
   return undefined;
 }
 
-/** Whether `reviewer` may decide this task's Review with respond_to_sub_task:
- * it is the live reviewer the Review waits on, or whose fork reviews it while
- * nothing has decided yet (ConfirmLayer.live). */
+/** Whether `reviewer` may decide this task's Review — or its landing hold —
+ * with respond_to_sub_task: it is the live reviewer the Review waits on, or
+ * whose fork reviews it while nothing has decided yet (ConfirmLayer.live), or
+ * the agent that created it, asked to decide why it can't land. */
 export function reviewedBy(view: { waitingFor?: { reviewerTask?: string }; reviewerTask?: string } | undefined, reviewer: string): boolean {
   return !!view && (view.waitingFor?.reviewerTask === reviewer || view.reviewerTask === reviewer);
 }
