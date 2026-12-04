@@ -1,4 +1,5 @@
 import { ProviderCapacityFull, ProviderOutage } from '../agent/limits.js';
+import { fitAuto, type AutoDimension } from '../domain/auto-size.js';
 import { BRAND } from '../domain/brand.js';
 import { hourlyPrice, machineShape, type ComputeRegion, type MachineShape } from '../domain/computer.js';
 import { cloudProviders, ComputerUnfit, dataSize, DISK_CANNOT_HOLD_DATA, diskHolding, type DataDiskNeed, listPriceMicrosPerHour, machineSize, noMachineFor,
@@ -54,6 +55,23 @@ export interface ComputeNeeds extends MachineShape {
    * to hold it (computer-limits.ts diskHolding). */
   holdsData?: DataDiskNeed;
   region?: ComputeRegion;
+  /** The sizes Auto chose, nobody else (wiki features/auto-computers): an
+   * account that allows less gives its most instead of being passed over. */
+  auto?: AutoDimension[];
+}
+
+/** `needs` as `limits`' account would take them: each size Auto chose at
+ * most what it allows (onAccount). A size someone set is judged as asked. */
+export function onAccount(needs: ComputeNeeds, limits: ComputerLimits): ComputeNeeds {
+  if (!needs.auto?.length) return needs;
+  const fitted = fitAuto(machineShape({ resources: needs }), needs.auto, limits);
+  return fitted.capped.length ? { ...needs, ...fitted.shape } : needs;
+}
+
+/** The sizes a candidate gives that differ from what was asked (Auto's, fitted to it). */
+function fittedSize(needs: ComputeNeeds, fitted: ComputeNeeds): MachineShape | undefined {
+  const keys = (['cpu', 'memoryMb', 'diskGb'] as const).filter((key) => fitted[key] !== needs[key]);
+  return keys.length ? Object.fromEntries(keys.map((key) => [key, fitted[key]])) as MachineShape : undefined;
 }
 
 export function computeNeeds(config: Partial<ProjectConfig> | undefined): ComputeNeeds {
@@ -96,6 +114,8 @@ export interface ComputeCandidate {
   /** With pricing: the machine it would get (a provider that sells fixed
    * sizes rounds up; the disk holds the project's data). */
   machine?: Required<MachineShape>;
+  /** The sizes Auto chose that this account gives less of: its most. */
+  size?: MachineShape;
 }
 
 export interface RejectedOption {
@@ -165,8 +185,10 @@ const gb = (mb: number) => (Number.isInteger(mb / 1024) ? String(mb / 1024) : (m
 const REGION_LABEL: Record<ComputeRegion, string> = { eu: 'the EU', us: 'the US' };
 
 /** Why an option cannot take this task, or undefined when it can. */
-export function unfit(needs: ComputeNeeds, option: ComputeOption): string | undefined {
+export function unfit(asked: ComputeNeeds, option: ComputeOption): string | undefined {
   const { limits, features } = option;
+  // A size Auto chose never makes an account unfit: it gives its most.
+  const needs = onAccount(asked, limits);
   if (needs.cpu != null && limits.cpu != null && needs.cpu > limits.cpu) return `at most ${limits.cpu} CPU`;
   if (needs.memoryMb != null && limits.memoryMb != null && needs.memoryMb > limits.memoryMb) return `at most ${gb(limits.memoryMb)} GB memory`;
   if (needs.diskGb != null && limits.diskGb != null && needs.diskGb > limits.diskGb) return `at most ${limits.diskGb} GB disk`;
@@ -191,8 +213,9 @@ export function rankComputeOptions(needs: ComputeNeeds, options: ComputeOption[]
   const candidates: ComputeCandidate[] = [];
   for (const option of options) {
     const misfit = unfit(needs, option);
+    const fitted = onAccount(needs, option.limits);
     // What it would cost, for one that fits: a busy one is still what a wait may get.
-    const priced = pricing && !misfit ? chargeOf(needs, option, pricing) : undefined;
+    const priced = pricing && !misfit ? chargeOf(fitted, option, pricing) : undefined;
     const above = priced && pricing?.ceiling != null && priced.chargeMicrosPerHour > pricing.ceiling;
     const reason = misfit ?? (above ? `${hourlyPrice(priced.chargeMicrosPerHour)}, above ${hourlyPrice(pricing!.ceiling!)}` : option.busy);
     if (reason) {
@@ -201,9 +224,11 @@ export function rankComputeOptions(needs: ComputeNeeds, options: ComputeOption[]
         ...(above ? { aboveCeiling: true } : {}), ...priced });
       continue;
     }
-    const price = listPriceMicrosPerHour(option.provider, { ...needs, diskGb: diskHolding(option.provider, needs.diskGb, needs.holdsData?.diskGb) });
+    const price = listPriceMicrosPerHour(option.provider, { ...fitted, diskGb: diskHolding(option.provider, fitted.diskGb, fitted.holdsData?.diskGb) });
+    const size = fittedSize(needs, fitted);
     candidates.push({ provider: option.provider, funding: option.funding,
-      ...(price != null ? { priceMicrosPerHour: price } : {}), ...(option.doubt ? { doubt: option.doubt } : {}), ...priced });
+      ...(price != null ? { priceMicrosPerHour: price } : {}), ...(option.doubt ? { doubt: option.doubt } : {}), ...priced,
+      ...(size ? { size } : {}) });
   }
   const rank = (candidate: ComputeCandidate): number[] => [
     candidate.provider === prefer ? 0 : 1,
@@ -250,6 +275,9 @@ export interface RouterConnections {
   list(organizationId: string): Promise<Array<{ provider: string; enabled: boolean; credentialConfigured: boolean; status?: string;
     managed?: boolean; limits: ComputerLimits; features: ComputerFeatures; config: { region?: string; target?: string } }>>;
   managedConnections(): Promise<Array<{ provider: string; config: { share?: number }; limits: { pool?: AccountPool } }>>;
+  /** What a computer on `provider` (or "Any") may be for this organization:
+   * the caps a size is judged by (WorldProviderConnectionService.limits). */
+  limits?(organizationId: string, provider: string): Promise<ComputerLimits>;
 }
 
 /** One decision, as recorded in `world.routed`. */
@@ -274,9 +302,11 @@ export class ComputeRouter {
     const managed = views.some((view) => view.managed);
     const accounts = managed ? await this.connections.managedConnections() : [];
     return Promise.all(views.map(async (view): Promise<ComputeOption> => {
-      // The disk a machine there would get: what is asked, or enough for the data.
-      const diskGb = diskHolding(view.provider, needs.diskGb, needs.holdsData?.diskGb);
-      const size = { ...(needs.cpu !== undefined ? { cpu: needs.cpu } : {}), ...(diskGb !== undefined ? { diskGb } : {}) };
+      // The machine there: Auto's sizes at most what it allows, its disk what
+      // is asked or enough for the data.
+      const fitted = onAccount(needs, view.limits);
+      const diskGb = diskHolding(view.provider, fitted.diskGb, fitted.holdsData?.diskGb);
+      const size = { ...(fitted.cpu !== undefined ? { cpu: fitted.cpu } : {}), ...(diskGb !== undefined ? { diskGb } : {}) };
       const funding: ComputeFunding = view.managed ? 'managed' : 'own';
       const region = providerRegion(view.provider, view.config);
       const option: ComputeOption = { provider: view.provider, funding, limits: view.limits, features: view.features,
@@ -284,7 +314,7 @@ export class ComputeRouter {
       if (funding === 'managed') {
         // Room in the credit for this machine's first minutes, as admission
         // will judge it (holds, top-ups: managed-compute.ts).
-        const short = await assertComputeCredit(this.store, organizationId, view.provider, this.now(), { shape: needs, ...(task?.peek ? { peek: true } : {}) })
+        const short = await assertComputeCredit(this.store, organizationId, view.provider, this.now(), { shape: fitted, ...(task?.peek ? { peek: true } : {}) })
           .then(() => undefined, (error: unknown) => { if (error instanceof ComputeCreditExhausted) return error; throw error; });
         if (short) return { ...option, busy: 'out of credits this month', outOfCredit: short.message };
         // The account's budget, its queue and this organization's fair share of it.
@@ -312,10 +342,10 @@ export class ComputeRouter {
    * ceiling (`config.maxPriceMicrosPerHour`). With `task.peek` it only looks:
    * it joins no queue and asks for no top-up. */
   async route(organizationId: string, config: Partial<ProjectConfig> | undefined, prefer?: string,
-    task?: { taskId: string; worldId?: string; peek?: boolean }, more: Pick<ComputeNeeds, 'reachesTavya' | 'holdsData'> = {},
+    task?: { taskId: string; worldId?: string; peek?: boolean }, more: Pick<ComputeNeeds, 'reachesTavya' | 'holdsData' | 'auto'> = {},
     only?: string): Promise<ComputeRoute> {
     const needs = { ...computeNeeds(config), ...(more.reachesTavya ? { reachesTavya: more.reachesTavya } : {}),
-      ...(more.holdsData ? { holdsData: more.holdsData } : {}) };
+      ...(more.holdsData ? { holdsData: more.holdsData } : {}), ...(more.auto?.length ? { auto: more.auto } : {}) };
     const pricing = await this.pricing(organizationId, config?.maxPriceMicrosPerHour);
     const options = (await this.options(organizationId, needs, task)).filter((option) => !only || option.provider === only);
     return { ...rankComputeOptions(needs, options, prefer, pricing), ...(task && !task.peek ? { taskId: task.taskId } : {}) };
@@ -336,7 +366,7 @@ export class ComputeRouter {
    * task's world is on (a resize or restore stays there when it can).
    */
   async preview(organizationId: string, config: Partial<ProjectConfig> | undefined,
-    options: { prefer?: string; taskId?: string; worldId?: string; more?: Pick<ComputeNeeds, 'reachesTavya' | 'holdsData'> } = {}): Promise<RoutePreview> {
+    options: { prefer?: string; taskId?: string; worldId?: string; more?: Pick<ComputeNeeds, 'reachesTavya' | 'holdsData' | 'auto'> } = {}): Promise<RoutePreview> {
     // A named provider is the task's choice: only its account is judged.
     const named = config?.worldProvider && config.worldProvider !== ANY ? config.worldProvider : undefined;
     const route = await this.route(organizationId, config, options.prefer,
@@ -349,13 +379,13 @@ export class ComputeRouter {
    * `config` now: dearer than its ceiling. Undefined when it may, or when the
    * task has no ceiling or the provider is not one this organization reaches. */
   async aboveCeiling(organizationId: string, provider: string, config: Partial<ProjectConfig> | undefined,
-    more: Pick<ComputeNeeds, 'reachesTavya' | 'holdsData'> = {}): Promise<ComputeAboveCeiling | undefined> {
+    more: Pick<ComputeNeeds, 'reachesTavya' | 'holdsData' | 'auto'> = {}): Promise<ComputeAboveCeiling | undefined> {
     const ceiling = config?.maxPriceMicrosPerHour;
     if (ceiling == null) return undefined;
     const views = await this.connections.list(organizationId);
     const view = views.find((value) => value.provider === provider && value.enabled && value.credentialConfigured);
     if (!view) return undefined;
-    const needs = { ...computeNeeds(config), ...more };
+    const needs = onAccount({ ...computeNeeds(config), ...more }, view.limits);
     const option = { provider, funding: (view.managed ? 'managed' : 'own') as ComputeFunding };
     const { chargeMicrosPerHour } = chargeOf(needs, option, await this.pricing(organizationId));
     if (chargeMicrosPerHour <= ceiling) return undefined;
@@ -372,6 +402,13 @@ export class ComputeRouter {
     if (!more.reachesTavya && !more.holdsData) return undefined;
     const option = (await this.options(organizationId, more)).find((candidate) => candidate.provider === provider);
     return option ? unfit(more, option) : undefined;
+  }
+
+  /** What a computer on `provider` may be for this organization: the caps
+   * its routing judges (the same account's), for Auto to fit to. */
+  async limits(organizationId: string, provider: string): Promise<ComputerLimits | undefined> {
+    if (this.connections.limits) return this.connections.limits(organizationId, provider);
+    return (await this.connections.list(organizationId)).find((view) => view.provider === provider && view.enabled && view.credentialConfigured)?.limits;
   }
 
   /** Remember that an account refused for capacity, so the next routing tries it last. */
@@ -436,10 +473,11 @@ export class ComputeRouter {
         if (capacity?.name === 'ProviderCapacityFull') {
           await this.noteFull(organizationId, candidate, cause.message).catch(() => undefined);
           // The provider refused: the task waits its turn for this account too.
-          const diskGb = diskHolding(candidate.provider, route.needs.diskGb, route.needs.holdsData?.diskGb);
+          const needs = { ...route.needs, ...candidate.size };
+          const diskGb = diskHolding(candidate.provider, needs.diskGb, needs.holdsData?.diskGb);
           if (route.taskId) await enqueue(this.store, { taskId: route.taskId, organizationId,
             account: accountKey(candidate.funding === 'managed' ? MANAGED_COMPUTE : organizationId, candidate.provider),
-            ...(route.needs.cpu !== undefined ? { cpu: route.needs.cpu } : {}),
+            ...(needs.cpu !== undefined ? { cpu: needs.cpu } : {}),
             ...(diskGb !== undefined ? { diskGb } : {}) }).catch(() => undefined);
         }
       }
