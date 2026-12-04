@@ -1,4 +1,4 @@
-import { AUTO_SIZE, autoDimensions, estimateComputer, sizeUp, type AutoSizeMeta } from '../domain/auto-size.js';
+import { AUTO_SIZE, autoDimensions, estimateComputer, fitAuto, sizeUp, type AutoSizeMeta } from '../domain/auto-size.js';
 import { LOCAL_WORLD_KINDS, isCloudProvider, machineShape, describeMachine, type MachineShape } from '../domain/computer.js';
 import type { ComputerLimits } from '../domain/computer-limits.js';
 import type { Project, ProjectConfig } from '../domain/types.js';
@@ -66,7 +66,10 @@ export async function fillAutoSize<T extends Partial<ProjectConfig>>(store: Stor
     const now = args.now ?? Date.now();
     const records = await projectUsage(store.db, args.project.id,
       { since: now - AUTO_SIZE.windowMs, limit: AUTO_SIZE.recent, excludeTaskId: args.taskId });
-    const limits = typeof args.limits === 'function' ? await args.limits().catch(() => undefined) : args.limits;
+    // Not swallowed: a lookup that fails must not size the task as if its
+    // account had no limits (the rehearsal's E2B task, #1202: a lookup that
+    // always threw left Auto unbounded, and the router refused its size).
+    const limits = typeof args.limits === 'function' ? await args.limits() : args.limits;
     const choice = estimateComputer(records, { ...(limits ? { limits } : {}), now });
     for (const key of dimensions) if (choice.shape[key] != null) filled[key] = choice.shape[key];
     auto = { dimensions, reason: choice.reason, basis: choice.basis };
@@ -90,6 +93,23 @@ export async function fillAutoSize<T extends Partial<ProjectConfig>>(store: Stor
     }
   if (!Object.keys(filled).length) return { config };
   return { config: { ...config, resources: { ...config.resources, ...filled } }, auto };
+}
+
+/**
+ * `fill` on the account its machine is made on, which allows at most
+ * `limits`: each size Auto chose above that is the account's most, and its
+ * reason says so (domain fitAuto). Auto's sizes are within what the task may
+ * run on as a whole ("Any": each size's most on some account), so only here,
+ * on the one account, do they meet its caps: a size nobody set never makes a
+ * task unfit for an account (wiki features/auto-computers § Limits).
+ */
+export function fitAutoFill<T extends Partial<ProjectConfig>>(fill: AutoFill<T>, limits: ComputerLimits | undefined): AutoFill<T> {
+  if (!fill.auto || !limits) return fill;
+  const fitted = fitAuto(machineShape(fill.config), fill.auto.dimensions, limits, fill.auto.reason);
+  if (!fitted.capped.length) return fill;
+  const resources = { ...fill.config.resources };
+  for (const key of fitted.capped) resources[key] = fitted.shape[key];
+  return { config: { ...fill.config, resources }, auto: { ...fill.auto, reason: fitted.reason ?? fill.auto.reason } };
 }
 
 /** The most one world may have in a configured runner pool whose capacity is
