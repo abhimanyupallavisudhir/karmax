@@ -1,6 +1,7 @@
 import { proxyActivities, condition, CancellationScope, isCancellation } from '@temporalio/workflow';
 import type { coreActivities } from '../activities/core.js';
-import type { AgentWait, HumanAudience, TaskView, Urgency, WorldHandleLike } from './contract.js';
+import type { AgentWait, HumanAudience, Message, TaskView, Urgency, WorldHandleLike } from './contract.js';
+import { messageAskIds } from '../domain/task-asks.js';
 
 /**
  * The Do-stage half of the agent's `pause` tool: park the task, then resume the agent when its jobs exit, when
@@ -34,13 +35,39 @@ export function unattendedJobsReminder(turn: {
   return `Your turn ended while ${list} ${one ? 'is' : 'are'} still running. If you need ${one ? 'its' : 'their'} result, call pause with ${one ? 'it' : 'them'} and a time limit, then end your turn. If ${one ? 'it is' : 'they are'} no longer needed, stop ${one ? 'it' : 'them'} with stop_job. Otherwise finish, and say why ${one ? 'it keeps' : 'they keep'} running.`;
 }
 
+/**
+ * The question a `needs_input` pause asked, marked in the conversation as one
+ * (`Message.asks`): it stays open on the task's list after the wait, until a
+ * person answers it, the agent withdraws or replaces it, or the task ends
+ * (src/domain/task-asks.ts). Returns its "You" items' ids, which the agent
+ * is told if nobody answers in time.
+ */
+export function markAsked(msgs: Message[], question: string): string[] {
+  if (!question.trim()) return [];
+  const asked = msgs.findLast((m) => m.role === 'agent' && m.text.trim() === question.trim());
+  if (!asked) return [];
+  asked.asks = true;
+  return messageAskIds(asked);
+}
+
+/** What an agent whose ask nobody answered in time is told: it is still open, so never ask it again. */
+export function unansweredAskNote(minutes: number | undefined, items: readonly string[], head?: string): string {
+  const id = items.length === 1 ? `"${items[0]}"` : items.length ? items.map((item) => `"${item}"`).join(', ') : '';
+  const named = id ? ` (${id})` : '';
+  return `${head ?? `(Resumed: nobody has answered yet within your ${minutes}-minute limit.`} Your question${named} is still open: `
+    + 'the people you asked see it on this task and can answer it at any time, and their answer will reach you as a message. '
+    + 'Do not ask it again. Carry on with what you can without it'
+    + (id ? `; if it has changed, ask the new version with replaces: ${items.length === 1 ? id : 'its id'}; if you no longer need it, withdraw it with withdraw_ask.)`
+      : '; if it has changed, ask the new version with replaces: its id; if you no longer need it, withdraw it with withdraw_ask.)');
+}
+
 export interface AgentWaitHooks {
   world: WorldHandleLike | undefined;
   /** For a `needsInput` pause: whom the workflow asked — people, or a
    * sub-task's parent agent — resolved from the agent's request and the
    * task's input route. */
-  ask?: { kind: 'human'; audience: HumanAudience; detail: string; urgency?: Urgency }
-    | { kind: 'parent'; detail: string };
+  ask?: { kind: 'human'; audience: HumanAudience; detail: string; urgency?: Urgency; items?: string[] }
+    | { kind: 'parent'; detail: string; items?: string[] };
   /** Length of one minute (ms); only tests shorten it. */
   minuteMs?: number;
   /** Record the wait in the task view (status `waiting`) and publish it. */
@@ -72,8 +99,9 @@ export async function waitForAgent(wait: AgentWait, hooks: AgentWaitHooks): Prom
   // An ask is what the task is waiting on, whatever else the agent watches:
   // it reads Needs input (or names the parent) and notifies, where a timer or
   // job wait does neither.
+  const { items: askItems = [], ...ask } = hooks.ask ?? {};
   await hooks.park(hooks.ask
-    ? { ...hooks.ask, ...(jobs.length ? { jobs } : {}), ...(untilMs === undefined ? {} : { until: untilMs }) }
+    ? { ...ask as NonNullable<AgentWaitHooks['ask']>, ...(jobs.length ? { jobs } : {}), ...(untilMs === undefined ? {} : { until: untilMs }) }
     : jobs.length
     ? { kind: 'job', detail: `Waiting for ${list}`, ...(named ? { summary: named } : {}), jobs, until: untilMs }
     : { kind: 'timer', detail: `Waiting ${wait.minutes} min`, until: untilMs });
@@ -88,9 +116,7 @@ export async function waitForAgent(wait: AgentWait, hooks: AgentWaitHooks): Prom
       await hooks.serve!();
     }
     if (interrupted) { if (untilMs !== undefined) hooks.goesOn?.(untilMs); return undefined; }
-    return hooks.ask
-      ? `(Resumed: nobody answered within your ${wait.minutes}-minute limit. Carry on without the answer, or pause again to keep waiting.)`
-      : `(Resumed: your ${wait.minutes}-minute pause is over.)`;
+    return hooks.ask ? unansweredAskNote(wait.minutes, askItems) : `(Resumed: your ${wait.minutes}-minute pause is over.)`;
   }
   const world = hooks.world;
   if (!world) return '(Resumed: the task has no world to check the jobs in.)';
@@ -125,6 +151,8 @@ export async function waitForAgent(wait: AgentWait, hooks: AgentWaitHooks): Prom
     ? `(Resumed: this computer's disk is nearly full while ${jobs.length > 1 ? 'your jobs run' : 'your job runs'}. Free space, grow the disk or stop ${jobs.length > 1 ? 'them' : 'it'} before ${jobs.length > 1 ? 'they fail' : 'it fails'}.)`
     : outcome.finished
     ? `(Resumed: ${jobs.length > 1 ? 'your jobs have' : 'your job has'} finished.)`
-    : `(Resumed: your ${wait.minutes}-minute limit passed before ${jobs.length > 1 ? 'every job finished' : 'the job finished'}${hooks.ask ? ' or anyone answered' : ''}. Call pause again to keep waiting.)`;
-  return `${head}\n\n${outcome.summary}`;
+    : `(Resumed: your ${wait.minutes}-minute limit passed before ${jobs.length > 1 ? 'every job finished' : 'the job finished'}${hooks.ask ? ' or anyone answered' : ''}. Call pause again to keep waiting${hooks.ask ? ' for the job' : ''}.)`;
+  // An ask nobody answered stays open whatever the jobs did: never asked again.
+  const unanswered = hooks.ask && !outcome.disk ? `\n\n${unansweredAskNote(wait.minutes, askItems, '(Nobody has answered yet.')}` : '';
+  return `${head}${unanswered}\n\n${outcome.summary}`;
 }

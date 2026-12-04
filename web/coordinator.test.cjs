@@ -19,6 +19,9 @@ function context() {
     esc: (text) => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;'),
     policyTip: (text) => `<button class="info-dot" title="${text}">ⓘ</button>`,
   });
+  // The ⓘ says the glossary's words (web/site.js), then the row's own.
+  vm.runInContext(fs.readFileSync(path.join(__dirname, 'site.js'), 'utf8'), ctx);
+  vm.runInContext(['const CONCEPTS = new Map(globalThis.KarmaxSite.glossary.map((entry) => [entry.id, entry]));', fn('conceptText'), fn('conceptTip')].join('\n'), ctx);
   vm.runInContext([constant('COORDINATOR_DEFAULT_HOURS'), constant('COORDINATOR_TIP'), fn('coordinatorSelectable'),
     fn('coordinatorSectionHtml'), fn('coordinatorHoursValue'), fn('readCoordinatorSection'), fn('coordinatorIntervalText')].join('\n'), ctx);
   return ctx;
@@ -35,7 +38,7 @@ test('the row sits at the very bottom of the form, right after Avatār', () => {
 test('a checkbox, and when ticked its interval pre-filled with 24 hours', () => {
   const { coordinatorSectionHtml } = context();
   const off = coordinatorSectionHtml(undefined);
-  assert.match(off, /<input type="checkbox" class="toggle" id="tf-coordinator" > Permanent co-ordinator<\/label><button class="info-dot" title="Runs the project like its CEO/);
+  assert.match(off, /<input type="checkbox" class="toggle" id="tf-coordinator" > Permanent co-ordinator<\/label><button class="info-dot" title="A task that never finishes: it runs its project or organization like a CEO[^"]* It lands its own changes/);
   assert.match(off, /class="tf-coordinator-wake" hidden/);
   assert.match(off, /id="tf-coordinator-hours"[^>]*step="any"[^>]*value="24"/, 'decimals accepted, 24 by default');
   const on = coordinatorSectionHtml({ wakeHours: 1.5 });

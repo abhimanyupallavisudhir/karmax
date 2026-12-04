@@ -80,7 +80,7 @@ export class AuthorizationRequests {
     const recipients = [...new Set(input.recipients.map(String).filter(Boolean))];
     const avatarRecipients = [...new Set((input.avatarRecipients ?? []).map(String).filter(Boolean))];
     if (!audience.length || (!recipients.length && !avatarRecipients.length))
-      throw new Error('choose at least one eligible person, team, or Avatar');
+      throw new Error('choose at least one eligible person, team, or Avatār');
     const all = (await this.requests());
     const keyOf = (target: AuthorizationRequestTarget) => `task:${target.taskId}${target.participant ? `#${target.participant}` : ''}`;
     const existing = all.find((request) => request.status === 'pending' && keyOf(request.target) === keyOf(input.target));
@@ -159,6 +159,23 @@ export class AuthorizationRequests {
       scopeKey: `project:${request.projectId}`, detail: { requestId: id } }));
     return request;
 
+    });
+  }
+
+  /** Ask more people: the summon an Avatār's undecided call leaves it to
+   * (KarmaxApi.settleAvatarCalls). Undefined when it no longer waits. */
+  async addRecipients(id: string, audience: string[], recipients: string[]): Promise<AuthorizationRequest | undefined> {
+    return this.store.transaction(async () => {
+      await this.locked();
+      const all = (await this.requests());
+      const request = all.find((candidate) => candidate.id === id);
+      if (!request || request.status !== 'pending' || request.dismissed) return undefined;
+      request.audience = [...new Set([...request.audience, ...audience])];
+      request.recipients = [...new Set([...request.recipients, ...recipients])];
+      (await this.save(all));
+      (await this.store.appendAudit({ principalId: 'system:avatar-call', action: 'authorization.request.rerouted',
+        scopeKey: `project:${request.projectId}`, detail: { requestId: id, audience, recipients } }));
+      return request;
     });
   }
 

@@ -95,3 +95,73 @@ it('adds a cross-project fork source’s project to the Authorization and refuse
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }, 60_000);
+
+/**
+ * A Reviewer that forks an agent of another project (the organization's CEO)
+ * is given that project itself (KarmaxApi.withForkReach): picking it leaves the
+ * task's own Authorization alone, offers neither the source's grants nor a
+ * dependency on it (the CEO never finishes), and Run task starts the task.
+ */
+it('leaves the task’s Authorization alone when a Reviewer forks another project’s agent', async () => {
+  const priorHome = process.env.KARMAX_HOME;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fork-cross-project-reviewer-'));
+  process.env.KARMAX_HOME = dir;
+  const store = await Store.create(':memory:');
+  const tokens = new TokenAuthority(store);
+  const authorization = await AuthorizationService.create(store);
+  const worlds = new WorldRegistry();
+  const ceoProject = await store.createProject('Head office');
+  const project = await store.createProject('Indike');
+  await seedProfiles(store, 'mock');
+  const client = { workflow: { getHandle: () => ({ query: async () => [] }), start: async () => ({}) } } as any;
+  const api = new KarmaxApi({ store, tokens, worlds, client, authorization, taskQueue: 'test', contentDir: dir });
+  const ceo = await store.createTask({ projectId: ceoProject.id, title: 'CEO', workflow: 'software-dev',
+    workflowVersion: '1.0.0', params: { prompt: 'Run the firm.', _authorization: { level: 'superadmin', scope: 'organization',
+      capabilities: [] } } });
+  await store.saveView(ceo.id, { taskId: ceo.id, status: 'waiting', stage: 'do', actions: [], messages: [], state: {} } as any);
+  await store.kvSet(`session:${ceo.id}:do`, 'ceo-session');
+  const gateway = await Gateway.create({ store, tokens, worlds, client, api, authorization, bus: new KarmaxBus(),
+    contributions: new ContributionRegistry(), overlays: new Overlays(), taskQueue: 'test', staticDir: path.resolve('web'),
+    agentInfo: { provider: 'mock', reason: 'cross-project reviewer fork test' } });
+  const running = await gateway.listen(await findFreePortFrom(48895));
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await (await browser.newContext({ viewport: { width: 1280, height: 1000 } })).newPage();
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    await page.goto(`${running.url}/personal/indike`);
+    await page.locator('#expand-task').click();
+    const scopes = () => page.locator('#tf-authorization .authz-scope-chip').evaluateAll(
+      (chips) => chips.map((chip) => chip.getAttribute('data-scope')));
+    await expect.poll(scopes).toEqual([project.id]);
+    await page.locator('#tf-body textarea[data-field="prompt"]').fill('Build it');
+    await page.locator('#tf-body .cf-add').click();
+    const reviewer = page.locator('#tf-body .cf-layer[data-kind="agent"] .agent-block');
+    await reviewer.locator('.af-resume-enabled').check();
+    await reviewer.locator('.af-resume-pick').click();
+    await page.locator('#pk-search').fill('');
+    await page.locator(`.pick-row[data-task="${ceo.id}"]`).click();
+    await expect.poll(() => reviewer.locator('.af-resume-chosen').getAttribute('data-resume')).toContain(ceo.id);
+
+    // The task keeps its own project only; nothing of the CEO's is offered to it.
+    expect(await scopes()).toEqual([project.id]);
+    expect(await reviewer.locator('.af-resume-reauth').isHidden()).toBe(true);
+    expect(await reviewer.locator('.af-resume-dependency').isHidden()).toBe(true);
+    expect(await page.locator(`#dep-chips [data-depid="${ceo.id}"]`).count()).toBe(0);
+
+    await page.locator('#tf-queue').click();
+    await expect.poll(async () => (await store.listTasks(project.id)).find((task) => !task.params.draft)?.params,
+      { timeout: 10_000 }).toMatchObject({
+      _authorization: { projectIds: [project.id] },
+      _agentAuthorization: { confirm: { projectIds: [project.id, ceoProject.id] } },
+    });
+    expect(errors).toEqual([]);
+  } finally {
+    await browser.close();
+    await running.close();
+    await store.close();
+    if (priorHome === undefined) delete process.env.KARMAX_HOME;
+    else process.env.KARMAX_HOME = priorHome;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}, 60_000);

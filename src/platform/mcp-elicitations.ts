@@ -231,6 +231,16 @@ export class McpElicitations {
     return this.wait(record, input.waitMs ?? this.deps.waitMs ?? ELICITATION_WAIT_MS, input.signal);
   }
 
+  /** An open card the Avatār it was routed to leaves to people (its "defer",
+   * or a call that ended without an answer: KarmaxApi.settleAvatarCalls):
+   * no longer routed, and its people told. Undefined once it is answered. */
+  async leaveToPeople(taskId: string, id: string): Promise<McpElicitation | undefined> {
+    const record = await this.get(taskId, id);
+    const next = record && await this.update(record, (r) => r.status === 'open' ? { ...r, route: undefined } : undefined);
+    if (next) await this.askPeople(next);
+    return next;
+  }
+
   /** Tell the people a card asks (For me, push). */
   private async askPeople(record: McpElicitation): Promise<void> {
     const recipients = await this.recipients(record).catch(() => [] as string[]);
@@ -458,11 +468,10 @@ export class McpElicitations {
     }
     if (action === 'defer') {
       if (!('avatarId' in who)) throw new ElicitationError('Only the Avatār it was routed to can leave a request to people', 400);
-      const next = await this.update(record, (r) => r.status === 'open' ? { ...r, route: undefined } : undefined);
+      const next = await this.leaveToPeople(taskId, id);
       if (!next) throw new ElicitationError('This request was already answered', 409);
       await this.deps.store.appendAudit({ principalId: `avatar:${who.avatarId}`, action: 'mcp.elicitation.defer', scopeKey: record.organizationId,
         detail: { taskId, elicitationId: id, connectionId: record.source.connectionId } });
-      await this.askPeople(next);
       return this.view(next);
     }
     if (!['accept', 'decline', 'cancel'].includes(action)) throw new ElicitationError('action must be accept, decline or cancel', 400);
