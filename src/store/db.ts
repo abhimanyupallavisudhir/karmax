@@ -10315,6 +10315,21 @@ export class Store {
       .run(now - 7 * 24 * 60 * 60_000)).changes ?? 0);
   }
 
+  /** A task's usage rows, oldest first: each agent turn's reported tokens
+   * (`agent.tokens`) and each stretch of its computer (`world.*`). What a task
+   * cost to run (GET /api/tasks/:id/usage; the canary's per-run cost). */
+  async taskUsageRows(organizationId: string, taskId: string): Promise<Array<{ kind: string; provider: string; unit: string;
+    quantity: number; costMicros: number; startedAt: number; endedAt: number; metadata: Record<string, unknown> }>> {
+    const rows = (await this.db.prepare(`SELECT kind, provider, unit, quantity, costMicros, startedAt, endedAt, metadata FROM usage_events
+      WHERE organizationId=? AND taskId=? ORDER BY startedAt LIMIT 20000`).all(organizationId, taskId)) as Array<Record<string, unknown>>;
+    return rows.map((row) => {
+      let metadata: Record<string, unknown> = {};
+      try { metadata = JSON.parse(String(row.metadata ?? '{}')) ?? {}; } catch { /* unreadable metadata */ }
+      return { kind: String(row.kind), provider: String(row.provider ?? ''), unit: String(row.unit ?? ''), quantity: Number(row.quantity) || 0,
+        costMicros: Number(row.costMicros) || 0, startedAt: Number(row.startedAt), endedAt: Number(row.endedAt), metadata };
+    });
+  }
+
   /** The task's latest booked managed usage on `provider`, per kind, within
    * `since`: what its machine actually costs, for holds. */
   async latestManagedUsage(organizationId: string, taskId: string, provider: string, since: number): Promise<{
