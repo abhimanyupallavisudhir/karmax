@@ -176,6 +176,14 @@ const describeView = (task: JsonObject) => {
   return `stage=${str(task.stage)} status=${str(task.status)} waitingFor=${str(waiting.kind) || '-'}${why.length ? ` — ${[...new Set(why)].join(' | ')}` : ''}`;
 };
 
+// How Auto sized a task's computer (world.auto-sized), as the log's evidence.
+async function logAutoSize(session: Session, taskId: string) {
+  const events = arr(await session.call('GET', `/api/tasks/${taskId}/events`)).map(obj);
+  const sized = events.filter((event) => str(event.type) === 'world.auto-sized').map((event) => obj(event.payload));
+  const last = sized.at(-1);
+  console.log(`  task ${taskId} computer: ${last ? `${JSON.stringify(last.machine)} (${str(last.reason)})` : 'not sized by Auto'}`);
+}
+
 async function settle(session: Session, taskId: string, what: string, wanted: (task: JsonObject) => boolean,
   timeoutMs = 180_000): Promise<JsonObject> {
   let last: JsonObject = {};
@@ -198,15 +206,10 @@ const parkedForInput = (task: JsonObject) => str(task.stage) === 'do' && str(tas
 // template bakes in and the rehearsal's sandbox image does not.
 const mockAgentSpec = { provider: 'mock', mcpConnections: [] };
 const mockAgent = { 'agent:do': mockAgentSpec };
-// Each task names its disk: the stand-in's sandboxes are containers that see
-// the runner's whole disk, so Auto (wiki features/auto-computers) would size
-// the next task from tens of GB "used" and ask E2B for more than its 22 GB
-// (production's E2B sandboxes are 22 GB, which is what they ask for here).
-const seedParams = { ...mockAgent, computer: { diskGb: 22 } };
 
 async function createTask(session: Session, projectId: string, title: string, prompt: string, extra: JsonObject = {}): Promise<string> {
   const task = obj(await session.call('POST', `/api/projects/${projectId}/tasks`,
-    { title, prompt, params: seedParams, ...extra }));
+    { title, prompt, params: mockAgent, ...extra }));
   const id = str(task.id);
   if (!id) throw new Error(`creating "${title}" returned no id: ${JSON.stringify(task)}`);
   console.log(`  task ${id} "${title}"`);
@@ -327,6 +330,7 @@ async function seed() {
   tasks.review = { id: reviewId, projectId: web.id, title: 'Rehearsal at review', texts: ['wrote notes/review.md'], expect: 'review' };
   save();
   await settle(owner, reviewId, 'Review', atReview);
+  await logAutoSize(owner, reviewId);
 
   // One done: two turns (a follow-up at Review sends it back to Do), then approved.
   const doneId = await createTask(owner, web.id, 'Rehearsal done', 'First draft.\n@write notes/done.md :: first');
@@ -334,6 +338,7 @@ async function seed() {
     texts: ['wrote notes/done.md', 'Second turn: tighten the wording.'] };
   save();
   await settle(owner, doneId, 'Review', atReview);
+  await logAutoSize(owner, doneId);
   await followUp(owner, doneId, 'Second turn: tighten the wording.\n@write notes/done.md :: second');
   await settle(owner, doneId, 'the second turn to reach Review', (task) => atReview(task)
     && arr(task.messages).filter((message) => str(obj(message).role) === 'user').length >= 2);
