@@ -1,3 +1,4 @@
+import { explainQuery } from '../domain/authorization-explain.js';
 import { LIST_PAYMENTS_DESCRIPTION, REQUEST_SPEND_DESCRIPTION } from '../domain/payment-tools.js';
 import { boundedExec } from '../world/bounded-exec.js';
 import { currentTiming, timed, withTiming } from '../timing/index.js';
@@ -14,7 +15,7 @@ import { ACTIONS_REPOSITORY, PLATFORM_API_CATALOG } from '../platform/catalog.js
 import { updateTodos } from '../platform/todo-tool.js';
 import { openAgentTodosNote, type TodoItem } from '../domain/todos.js';
 import {
-  PLATFORM_REQUEST_BODY_SCHEMA, PRIORITY_NAMES, AGENT_ROLE_NAMES, CREATE_TASK_GRANTS, REQUEST_FOR_TASK, PERMISSION_ROUTING, WITHDRAW_PERMISSION_REQUEST,
+  PLATFORM_REQUEST_BODY_SCHEMA, PRIORITY_NAMES, AGENT_ROLE_NAMES, CREATE_TASK_GRANTS, REQUEST_FOR_TASK, PERMISSION_ROUTING, WITHDRAW_PERMISSION_REQUEST, WITHDRAW_ASK, ASK_ONCE,
   QUEUE_TASK_DESCRIPTION, queuedTaskReply,
   compactSearch, compactOrganizationSearch, compactTags, normalizeRequestBody, platformRequestPathError,
   FIELDS_PARAMETER, UNSTARTED_TASK_READ, agentPlatformResponse, agentTaskView,
@@ -25,6 +26,7 @@ import { REPLY_ONCE } from './turn-answer.js';
 import { WIKI_ATTEMPT_DESCRIPTION, WIKI_TASK_DESCRIPTION, wikiToolAnswer, wikiVersionQuery } from '../domain/wiki-versions.js';
 import { IMPORT_TASK_BRANCH, LIST_TASK_FILES, READ_TASK_FILE, SEARCH_TASK_FILES, TASK_FILES_ATTEMPT, TASK_FILES_PATH, TASK_FILES_TASK,
   taskFileToolAnswer, taskFilesQuery, taskFilesRoute } from '../domain/task-files.js';
+import { HISTORY_KIND, HISTORY_TASK, READ_HISTORY, SEARCH_HISTORY, historyRoute, historyToolAnswer } from '../domain/task-history.js';
 import { CLOUD_WORLD_PROVIDERS, COMPUTER_ROUTE_DESCRIPTION, computerRouteQuery, isComputerless } from '../domain/computer.js';
 import { NO_COMPUTER_MESSAGE } from '../world/none.js';
 import { ATTENTION_REPORT_DESCRIPTION, attentionReportPath } from '../domain/attention.js';
@@ -254,7 +256,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     name: 'pause',
     description:
       'End your turn to wait — for durable jobs, a real-world event (CI, a deploy, a set time), or an answer — and be resumed when every listed job has finished, when a message arrives, or after `minutes`, whichever comes first. Without jobs it is a timed pause; list every job that is still running, or the paused world could freeze it. You are resumed with each job\'s exit code and last output. ' +
-      'To ask a question and wait for the answer, set needs_input with the question in `message` (or as your final response) and omit `minutes`: it goes to whoever answers this task\'s questions (for a sub-task, its parent; else its Responder or the person), the task shows Needs input, and you are resumed with the answer. With `minutes` too, you carry on without the answer once they pass. This is the way to ask: a turn that ends without an ask (or escalate_to_human, a raise, a question form) goes to Review, and a question asked only in prose is never answered. A message or a sub-task\'s news that wakes you mid-pause does not end a pause that is not an ask: if you end that turn without another pause, open_pr or an ask, it goes on to its deadline. After calling it, end your turn.',
+      'To ask a question and wait for the answer, set needs_input with the question in `message` (or as your final response) and omit `minutes`: it goes to whoever answers this task\'s questions (for a sub-task, its parent; else its Responder or the person), the task shows Needs input, and you are resumed with the answer. With `minutes` too, you carry on without the answer once they pass; the question stays open. ' + ASK_ONCE + ' This is the way to ask: a turn that ends without an ask (or escalate_to_human, a raise, a question form) goes to Review, and a question asked only in prose is never answered. A message or a sub-task\'s news that wakes you mid-pause does not end a pause that is not an ask: if you end that turn without another pause, open_pr or an ask, it goes on to its deadline. After calling it, end your turn.',
     parameters: {
       type: 'object',
       properties: {
@@ -270,6 +272,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           description: 'With needs_input: who to ask — user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all (see escalate_to_human). Default: whoever answers this task\'s questions (for a sub-task, its parent).',
         },
         urgency: URGENCY_PARAMETER,
+        replaces: { type: 'string', description: 'With needs_input: the id of an open question of yours this one replaces (as update_todo lists it, e.g. "form:ask-12:0"); it is closed as Replaced.' },
       },
     },
   },
@@ -388,6 +391,39 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     },
   },
   {
+    name: 'search_history',
+    description: SEARCH_HISTORY,
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'What to find.' },
+        task: { type: 'string', description: HISTORY_TASK },
+        kind: { type: 'string', enum: ['message', 'step'], description: HISTORY_KIND },
+        limit: { type: 'number', description: 'How many hits (default 20, at most 100).' },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'read_history',
+    description: READ_HISTORY,
+    parameters: {
+      type: 'object',
+      properties: {
+        task: { type: 'string', description: HISTORY_TASK },
+        around: { type: 'string', description: 'A ref (from search_history) to read around.' },
+        before: { type: 'number', description: 'Entries before it (default 5).' },
+        after: { type: 'number', description: 'Entries after it (default 5).' },
+        from: { type: 'string', description: 'From this time (ISO, or epoch ms).' },
+        to: { type: 'string', description: 'Up to this time (ISO, or epoch ms).' },
+        last: { type: 'number', description: 'The newest N entries (the default: 20).' },
+        ref: { type: 'string', description: 'One entry whole, read on from offset.' },
+        offset: { type: 'number', description: 'With ref: the character to read on from.' },
+        kind: { type: 'string', enum: ['message', 'step'], description: HISTORY_KIND },
+      },
+    },
+  },
+  {
     name: 'request_spend',
     description: REQUEST_SPEND_DESCRIPTION,
     parameters: {
@@ -428,7 +464,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     parameters: { type: 'object', properties: {} },
   },
   {
-    name: 'request_connection', description: 'Request access to an app for this task. Prefer a native MCP server: pass mcp as its MCP Registry name (e.g. com.example/gmail, find one with GET /api/mcp/registry?search=) or its public HTTPS URL; Google’s own Workspace servers, not in the Registry, are https://gmailmcp.googleapis.com/mcp/v1 (likewise drivemcp, calendarmcp, docsmcp, sheetsmcp, slidesmcp, chatmcp, tasksmcp). Use toolkit (a Composio slug such as gmail or googlecalendar) only as the fallback when no suitable remote MCP server exists. The user allows an account they already connected or signs in; a Connect button appears in this task and it resumes automatically. Continue independent work; you may end your turn while it is pending, and the task resumes once it is connected. Reuse accounts from list_connections. When one falls short (the provider refuses for a missing permission or scope, or access was withdrawn), pass reconnect as its connection id instead, with why naming what is missing: its owner signs in again and the same account gets the new sign-in. A sign-in that did not finish keeps its card in the task for another try: do not request the app again because an attempt expired (a repeat only refreshes that card, answered refreshed: true). By app, tavya picks the account: this task\'s own, then its person\'s, then the project\'s, and only if none of those another member\'s that they show their organization; a person\'s own account is allowed by that person (or their Avatār) alone. Pass connection as an account id from list_connections only when you mean that very account.',
+    name: 'request_connection', description: 'Request access to an app for this task. Prefer a native MCP server: pass mcp as its MCP Registry name (e.g. com.example/gmail, find one with GET /api/mcp/registry?search=) or its public HTTPS URL; Google’s own Workspace servers, not in the Registry, are https://gmailmcp.googleapis.com/mcp/v1 (likewise drivemcp, calendarmcp, docsmcp, sheetsmcp, slidesmcp, chatmcp, tasksmcp). Use toolkit (a Composio slug such as gmail or googlecalendar) only as the fallback when no suitable remote MCP server exists. The user allows an account they already connected or signs in; a Connect button appears in this task and it resumes automatically. Continue independent work; you may end your turn while it is pending, and the task resumes once it is connected. Reuse accounts from list_connections. When one falls short (the provider refuses for a missing permission or scope, or access was withdrawn), pass reconnect as its connection id instead, with why naming what is missing: its owner signs in again and the same account gets the new sign-in. A sign-in that did not finish keeps its card in the task for another try: do not request the app again because an attempt expired (a repeat only refreshes that card, answered refreshed: true). By app, tavya picks the account: this task\'s own, then its person\'s, then the project\'s, and only if none of those another member\'s that they show their organization; a person\'s own account is allowed by that person (or their Avatār) alone. Pass connection as an account id from list_connections only when you mean that very account.' + ' ' + ASK_ONCE,
     parameters: { type: 'object', properties: { mcp: { type: 'string' }, toolkit: { type: 'string' }, reconnect: { type: 'string', description: 'A connection id from list_connections to have signed in again.' }, connection: { type: 'string', description: 'An account id from list_connections (a person’s, usable: false) to ask for that very account.' }, why: { type: 'string' } }, required: ['why'] },
   },
   {
@@ -461,7 +497,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'request_credential',
     description:
-      `Ask for access to a credential in the user's vault (a site login, API key, SSH key, or .env bag) that list_credentials does not show, identified by item_id or the site's domain. Returns granted (proceed with fill_credential/get_credential), needs_approval or not_in_vault (a request is parked for the human and this turn may stop — ${BRAND} automatically resumes the task with the decision), or denied (do not re-ask). If a stored credential turns out to be WRONG (the site rejects it) and you cannot self-reset (recovery goes to the human's own inbox, not the agent mailbox), report it with kind: "reset" — the human fixes the item or sends the reset code, then ${BRAND} resumes the task. Prefer an app connection (request_connection) when the service offers one, and ask for reveal only when use cannot work: a revealed secret is sent to your model provider.`,
+      `Ask for access to a credential in the user's vault (a site login, API key, SSH key, or .env bag) that list_credentials does not show, identified by item_id or the site's domain. Returns granted (proceed with fill_credential/get_credential), needs_approval or not_in_vault (a request is parked for the human and this turn may stop — ${BRAND} automatically resumes the task with the decision), or denied (do not re-ask). If a stored credential turns out to be WRONG (the site rejects it) and you cannot self-reset (recovery goes to the human's own inbox, not the agent mailbox), report it with kind: "reset" — the human fixes the item or sends the reset code, then ${BRAND} resumes the task. Prefer an app connection (request_connection) when the service offers one, and ask for reveal only when use cannot work: a revealed secret is sent to your model provider.` + ' ' + ASK_ONCE,
     parameters: {
       type: 'object',
       properties: {
@@ -661,7 +697,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'use_session',
     description:
-      `Sign your browser into a site with a saved session (see save_session). Navigate to the site first; ${BRAND} restores its cookies and storage and reloads the page signed in, without the values entering your context. Returns granted; needs_approval (a request was raised; you are resumed when it is decided); busy (the session works in one task at a time and another task has it: pause, then retry); expired or not_in_vault. When it no longer works, the result names the site's saved password or passkey to sign in with; then call save_session with the item_id.`,
+      `Sign your browser into a site with a saved session (see save_session), or with the sign-in a person gave this task from their own browser. Navigate to the site first; ${BRAND} restores its cookies and storage and reloads the page signed in, without the values entering your context. Returns granted; needs_approval (a request was raised; you are resumed when it is decided); busy (the session works in one task at a time and another task has it: pause, then retry); rejected (the site turned a sign-in moved from the person's browser away: do not retry; the result says what to do); expired or not_in_vault. When it no longer works, the result names the site's saved password or passkey to sign in with; then call save_session with the item_id.`,
     parameters: {
       type: 'object',
       properties: {
@@ -770,6 +806,29 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       },
       required: ['task_id'],
     },
+  },
+  {
+    name: 'read_notes',
+    description: 'Read a task\'s Notes: its agent\'s working memory (plan, open threads, decisions, how-tos), the wiki page tasks/<num>/notes of its project, always as the main wiki has it. Returns the markdown and its revision (what a whole rewrite names). Defaults to your own task.',
+    parameters: { type: 'object', properties: { task: { type: 'string', description: 'A task id or its number in your project; omit for your own.' } } },
+  },
+  {
+    name: 'update_notes',
+    description: 'Write your task\'s Notes, saved at once to the main wiki (no pull request; every version kept in its history; people read and can edit them too). Prefer edits: [{old, new}], each replacing text found exactly once in the Notes as they are now. To replace them whole, send content with base_revision (the revision you read; "" when there are none yet): refused if someone changed them since. Keep them what a fresh session needs (at most 64000 characters): the plan, every open thread with its task and what it waits on, decisions people made (who, when), how-tos.',
+    parameters: { type: 'object', properties: {
+      task: { type: 'string', description: 'Omit for your own task.' },
+      edits: { type: 'array', items: { type: 'object', properties: { old: { type: 'string' }, new: { type: 'string' } }, required: ['old', 'new'] } },
+      content: { type: 'string', description: 'The whole Notes (markdown, no frontmatter).' },
+      base_revision: { type: 'string' },
+    } },
+  },
+  {
+    name: 'long_running',
+    description: 'Switch your task to (or from) long-running mode: you then work from your Notes and the to-do list, and when your session grows large or sits idle past its cache your next turn starts a fresh session given your Notes, the to-do list, the last few exchanges word for word and the new messages, instead of one ever-growing session. Use it when the work spans days or many turns, or your context was compacted. Pass notes (your plan, open threads, decisions, how-tos, written from everything you know now) when switching on, unless you already keep them.',
+    parameters: { type: 'object', properties: {
+      enabled: { type: 'boolean' },
+      notes: { type: 'string', description: 'Your Notes in full (markdown); replaces any there.' },
+    }, required: ['enabled'] },
   },
   {
     name: 'get_task',
@@ -1005,10 +1064,11 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       'For anything an agent could answer, ask with pause (needs_input, no minutes) instead; it goes to your task\'s usual input route (a sub-task\'s parent, else its Responder). ' +
       'This pauses your task at its exact stage and ends your turn. A reply resumes you, and the answer or question you end that turn with reaches them too. ' +
       'Audience selectors: avatar:<task id>, user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all. ' +
-      'Discover valid choices with platform_request(GET, "/api/agent/escalation-targets").',
+      'Discover valid choices with platform_request(GET, "/api/agent/escalation-targets"). ' + ASK_ONCE,
     parameters: {
       type: 'object',
       properties: {
+        replaces: { type: 'string', description: 'The id of an open question of yours this one replaces (as update_todo lists it, e.g. "question:ask-7"); it is closed as Replaced.' },
         audience: {
           type: 'array',
           items: { type: 'string' },
@@ -1068,22 +1128,28 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'my_authorization',
-    description: 'What your authorization covers: level, projects/organization, the capabilities you hold and the exact ones you lack (ask for those with request_permission). Pass method and path to learn whether that platform_request would be allowed, and what to request if not, without making it. Check here before asking a person to do something for you.',
+    description: 'What your authorization covers: level, projects/organization, the capabilities you hold and the exact ones you lack (ask for those with request_permission). Pass method and path to learn whether that platform_request would be allowed, and what to request if not, without making it. Pass capability (optionally with task_id for another task you can read, and project_id), avatar_id, or request (credential:<id>, spend:<id>, permission:<id>, authorization:<id>) with verb to get why it is allowed or refused, step by step, with what is missing and who could grant it. Check here before asking a person to do something for you.',
     parameters: {
       type: 'object',
       properties: {
         method: { type: 'string', enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] },
         path: { type: 'string', description: 'A /api/... path, with its query string, as platform_request would call it.' },
+        capability: { type: 'string', description: 'Explain this capability, e.g. task:edit or use-credential:item:<id>.' },
+        task_id: { type: 'string', description: 'With capability: explain it for this task (as its next turn holds it) instead of you. With avatar_id: whether this task may call it.' },
+        project_id: { type: 'string' },
+        avatar_id: { type: 'string', description: 'Explain whether you (or task_id) may call this Avatār in.' },
+        request: { type: 'string', description: 'Explain who may decide this request: credential:<id>, spend:<id>, permission:<id> or authorization:<id>.' },
+        verb: { type: 'string', enum: ['approve', 'deny', 'dismiss'] },
       },
     },
   },
   {
     name: 'request_permission',
     description:
-      `Request exact ${BRAND} capabilities and/or additional projectIds for this task. Project expansion retains existing projects and applies the task authorization in added projects. The request appears in Approval Requests and is routed ` +
+      `Request exact ${BRAND} capabilities and/or additional projectIds for this task. Project expansion retains existing projects and applies the task authorization in added projects. The request appears in Approval requests and is routed ` +
       'to the selected tasks, people, teams, or Avatārs. ' + PERMISSION_ROUTING + 'Routing decides who is told: anyone who ' +
       'holds the requested capabilities across the expanded scope may approve it, told or not. Do not request wildcards. An approval or denial resumes the task. '
-      + REQUEST_FOR_TASK,
+      + REQUEST_FOR_TASK + ' ' + ASK_ONCE,
     parameters: {
       type: 'object',
       properties: {
@@ -1113,6 +1179,18 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         urgency: URGENCY_PARAMETER,
       },
       required: ['reason'],
+    },
+  },
+  {
+    name: 'withdraw_ask',
+    description: WITHDRAW_ASK,
+    parameters: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'The question\'s or request\'s id, as update_todo lists it under "You".' },
+        reason: { type: 'string', maxLength: 1_000, description: 'Why it is no longer needed (shown to the people asked).' },
+      },
+      required: ['id'],
     },
   },
   {
@@ -1248,7 +1326,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       properties: {
         branch: { type: 'string', description: 'Several-branch tasks: a branch (checkout) name — a repository\'s checkout counts — to open or update its own pull request now while you keep working. Omit when you are finished: what was not opened this way is reviewed and lands together.' },
         title: { type: 'string', description: 'With `branch`: a title for that pull request (default: the branch name and this task\'s title).' },
-        data: { type: 'boolean', description: 'With `branch`: true makes the pull request also publish this task\'s data (its changes to writable project resources) as it is now, when approved and before its code lands; use it when that code needs the data. false removes it. Omit to keep what the pull request has; data not published this way publishes when you finish.' },
+        data: { type: 'boolean', description: 'With `branch`: true makes the pull request also publish this task\'s data (its changes to writable project data) as it is now, when approved and before its code lands; use it when that code needs the data. false removes it. Omit to keep what the pull request has; data not published this way publishes when you finish.' },
       },
     },
   },
@@ -1571,6 +1649,13 @@ export function platformToolHandlers(
       let needsInput: AgentWait['needsInput'];
       try { needsInput = await pauseInput(args); }
       catch (e: any) { return `error: ${e?.message ?? e}`; }
+      // The question it replaces is closed first: a wrong id stops the pause, saying which are open.
+      if (args?.replaces !== undefined && args?.replaces !== null) {
+        if (!needsInput) return 'error: replaces applies only with needs_input: true';
+        try {
+          await platformRequest('POST', `/api/agent/asks/${encodeURIComponent(String(args.replaces))}/withdraw`, { replaced: true });
+        } catch (e: any) { return `error: ${e?.message ?? e}`; }
+      }
       try {
         await ctx.requestWait({ ...(minutes === undefined ? {} : { minutes: Math.round(minutes) }), ...(jobs.length ? { jobs } : {}),
           ...(jobNames.length ? { jobNames } : {}), ...(needsInput ? { needsInput } : {}) });
@@ -1639,6 +1724,15 @@ export function platformToolHandlers(
     async search_task_files(args) {
       return taskFileToolAnswer('search', await platformRequest('GET', taskFilesRoute(args?.task,
         `/search${taskFilesQuery({ q: args?.query, path: args?.path, attempt: args?.attempt }, ['q', 'path', 'attempt'])}`)));
+    },
+    async search_history(args) {
+      return historyToolAnswer('search', await platformRequest('GET', historyRoute(args?.task, '/search',
+        { q: args?.query, kind: args?.kind, limit: args?.limit })));
+    },
+    async read_history(args) {
+      return historyToolAnswer('read', await platformRequest('GET', historyRoute(args?.task, '',
+        { around: args?.around, before: args?.before, after: args?.after, from: args?.from, to: args?.to, last: args?.last,
+          ref: args?.ref, offset: args?.offset, kind: args?.kind })));
     },
     async request_spend(args) {
       const r = await ctx.requestSpend({
@@ -1896,6 +1990,31 @@ export function platformToolHandlers(
     async update_todo(args) {
       return JSON.stringify(await updateTodos(platformRequest, String(args?.task_id ?? ''), args?.items));
     },
+    async read_notes(args) {
+      const task = encodeURIComponent(String(args?.task ?? ctx.taskId ?? ''));
+      const notes = await platformRequest('GET', `/api/tasks/${task}/agent-notes`) as { path: string; content: string; revision: string; exists: boolean; longRunning: boolean };
+      return JSON.stringify({ path: notes.path, revision: notes.revision, longRunning: notes.longRunning, content: notes.exists ? notes.content : '(none yet)' });
+    },
+    async update_notes(args) {
+      const task = encodeURIComponent(String(args?.task ?? ctx.taskId ?? ''));
+      return JSON.stringify(await platformRequest('PUT', `/api/tasks/${task}/agent-notes`, {
+        ...(Array.isArray(args?.edits) ? { edits: args.edits } : {}),
+        ...(typeof args?.content === 'string' ? { content: args.content } : {}),
+        ...(typeof args?.base_revision === 'string' ? { baseRevision: args.base_revision } : {}),
+      }));
+    },
+    async long_running(args) {
+      const task = encodeURIComponent(String(ctx.taskId ?? ''));
+      if (!task) throw new Error('long_running switches your own task; this agent has none');
+      let saved: unknown;
+      if (typeof args?.notes === 'string' && args.notes.trim()) {
+        const current = await platformRequest('GET', `/api/tasks/${task}/agent-notes`) as { revision: string };
+        saved = await platformRequest('PUT', `/api/tasks/${task}/agent-notes`, { content: args.notes, baseRevision: current.revision });
+      }
+      await platformRequest('PATCH', `/api/tasks/${task}/params`, { params: { longRunning: args?.enabled === true } });
+      return JSON.stringify({ longRunning: args?.enabled === true, ...(saved ? { notes: saved } : {}),
+        note: args?.enabled === true ? 'This session goes on; a fresh one starts once it grows large or idles past its cache. Keep your Notes current.' : 'Back to one ongoing session.' });
+    },
     async get_task(args) {
       const id = encodeURIComponent(String(args?.task_id ?? ''));
       const view = await platformRequest('GET', `/api/tasks/${id}`);
@@ -2070,9 +2189,16 @@ export function platformToolHandlers(
         audience: Array.isArray(args?.audience) ? args.audience.map(String) : [],
         message: String(args?.message ?? ''),
         ...(args?.urgency ? { urgency: String(args.urgency) } : {}),
+        ...(args?.replaces ? { replaces: String(args.replaces) } : {}),
       }));
     },
+    async withdraw_ask(args) {
+      return JSON.stringify(await platformRequest('POST', `/api/agent/asks/${encodeURIComponent(String(args?.id ?? ''))}/withdraw`,
+        args?.reason ? { reason: String(args.reason) } : {}));
+    },
     async my_authorization(args) {
+      const explain = explainQuery(args);
+      if (explain) return JSON.stringify(await platformRequest('GET', `/api/authorization/explain?${explain}`));
       const query = args?.path ? `?${new URLSearchParams({ method: String(args?.method ?? 'GET').toUpperCase(), path: String(args.path) })}` : '';
       return JSON.stringify(await platformRequest('GET', `/api/authorization/me${query}`));
     },
@@ -2220,4 +2346,5 @@ export function platformToolHandlers(
       return trace ? (await withTiming(trace, execute)) : execute();
     }]));
 }
+
 

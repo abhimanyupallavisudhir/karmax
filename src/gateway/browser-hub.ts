@@ -29,6 +29,8 @@ export interface HubEvents {
   message(connection: BrowserConnection, message: Record<string, unknown>): Promise<void>;
   /** Whether its grant still stands (checked on every ping: revoking signs it out at once). */
   grantLive(grantId: string): Promise<boolean>;
+  /** A question the extension asks and waits for (`{type: 'request', id, op, …}` → `{type: 'response', id, ok, data | error}`). */
+  request?(connection: BrowserConnection, message: Record<string, unknown>): Promise<unknown>;
 }
 
 const PING_MS = 20_000;
@@ -71,6 +73,13 @@ export class BrowserHub {
         return;
       }
       if (message.type === 'pong') return;
+      if (message.type === 'request' && typeof message.id === 'string') {
+        const id = message.id.slice(0, 64);
+        const answer = this.events.request ? this.events.request(connection, message) : Promise.reject(new Error('unknown request'));
+        void answer.then((data) => this.send(connection, { type: 'response', id, ok: true, data: data ?? {} }),
+          (error) => this.send(connection, { type: 'response', id, ok: false, error: error instanceof Error ? error.message : String(error) }));
+        return;
+      }
       void this.events.message(connection, message).catch(() => undefined);
     });
     ws.on('close', () => {

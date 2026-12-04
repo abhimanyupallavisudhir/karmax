@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { GLOBAL_INSTRUCTIONS } from '../agent/instructions.js';
@@ -42,6 +43,24 @@ export type WikiScope = 'organization' | 'project';
  *  the old `delivery: unconditional` used to mean — now just a label). */
 export const DEFAULT_LABEL = 'default';
 
+/** The section holding each task's own pages (its Notes: `tasks/<num>/notes`,
+ *  wiki features/long-running). Folded in the agents' table of contents. */
+export const TASK_PAGES_SECTION = 'tasks';
+
+/** A page version's identity: a write that names it (`baseRevision`) replaces
+ *  exactly this version, or is refused (WikiConflict) — never one it did not see. */
+export function pageRevision(content: string): string {
+  return crypto.createHash('sha256').update(content).digest('hex').slice(0, 16);
+}
+
+/** A write whose `baseRevision` is no longer the page's: someone else wrote it meanwhile. */
+export class WikiConflict extends Error {
+  readonly status = 409;
+  constructor(readonly path: string, readonly current?: string) {
+    super(`"${path}" changed since you read it (now revision ${current ?? 'deleted'}); read it again and reapply your change`);
+  }
+}
+
 export interface WikiEntry {
   /** Folder name (the title unless frontmatter overrides `name`). */
   name: string;
@@ -71,6 +90,8 @@ export interface WikiPage {
   overridden?: boolean;
   /** Full markdown (frontmatter included). */
   content: string;
+  /** What a write names to be sure it replaces this version (`baseRevision`). */
+  revision?: string;
   /** Other files shipped inside the skill folder (relative to it). */
   files: string[];
 }
@@ -431,6 +452,7 @@ export function readWikiPage(root: string, rel: string): WikiPage | undefined {
     labels: fm.labels.length ? fm.labels : undefined,
     importance: fm.importance,
     content,
+    revision: pageRevision(content),
     files: files.sort(),
   };
 }
@@ -447,7 +469,7 @@ export function writeWikiPage(
   rel: string,
   content: string,
   kind?: 'skill' | 'memory',
-  opts: { create?: boolean } = {},
+  opts: { create?: boolean; baseRevision?: string } = {},
 ): WikiPage {
   const safe = writableWikiPath(rel);
   // Same symlink confinement as the read path (see resolveInRoot): a symlinked
@@ -460,6 +482,11 @@ export function writeWikiPage(
   // silently become the override for one.
   if (opts.create && (existing || BUILTIN_WIKI_ENTRIES.some((b) => b.path === safe)))
     throw new Error(`an entry already exists at "${safe}"`);
+  // A write that read the page first replaces only the version it read ('' = none yet).
+  if (opts.baseRevision !== undefined) {
+    const current = existing ? pageRevision(fs.readFileSync(path.join(dir, existing.file), 'utf8')) : '';
+    if (current !== opts.baseRevision) throw new WikiConflict(safe, current || undefined);
+  }
   // Writing a page AT a section path turns that folder into a leaf: `readEntry`
   // stops recursing and the whole subtree vanishes from every wiki API while it
   // is still on disk. Reject it rather than silently hiding content.
@@ -976,6 +1003,13 @@ function renderEntries(entries: WikiEntry[], depth: number, opts: { fold: boolea
     );
   }
   for (const s of sections) {
+    // Each task's own pages (its Notes): one line, opened on demand.
+    if (depth === 0 && s.path === TASK_PAGES_SECTION) {
+      let count = 0;
+      walkLeaves(s, (e) => { if (!opts.exclude.has(e.path)) count++; });
+      if (count) lines.push(`${pad}- ${s.name}/ — ${count} page${count === 1 ? '' : 's'} of individual tasks (their Notes: tasks/<num>/notes) — read_wiki(scope: "${opts.scope}", id: "${opts.id}", path: "${TASK_PAGES_SECTION}") lists them`);
+      continue;
+    }
     const subtree = renderEntries(s.children ?? [], depth + 1, opts);
     if (!subtree) continue;
     lines.push(`${pad}- ${s.name}/`);
@@ -1021,6 +1055,9 @@ export function buildWikiPromptContext(args: {
   taggedText?: string;
   /** The task's wiki-context field tokens; `undefined` ⇒ the default tokens. */
   contextTokens?: string[];
+  /** Project pages inlined as given rather than read now: a long-running
+   *  task's Notes as its session began (wiki features/long-running). */
+  pinnedProjectPages?: Array<{ path: string; body: string }>;
 }): string {
   const orgRoot = args.organizationId ? wikiRoot(args.contentDir, 'organization', args.organizationId) : undefined;
   const builtins = args.builtinInstructions === undefined ? resolveBuiltins(orgRoot) : [];
@@ -1056,8 +1093,11 @@ export function buildWikiPromptContext(args: {
     for (const p of resolveWikiRefs(refs, scope, root, tree)) inlined.add(p);
     // Bodies are budgeted (WIKI_INLINE_TOKEN_BUDGET); anything that does not fit
     // drops out of `inlined` and is therefore listed in the TOC below instead.
+    const pinned = scope === 'project' ? args.pinnedProjectPages ?? [] : [];
+    for (const page of pinned) inlined.delete(page.path);
     const { pages, overflow } = readOrderedPages(root, inlined, WIKI_INLINE_TOKEN_BUDGET);
     for (const p of overflow) inlined.delete(p);
+    for (const page of pinned) inlined.add(page.path);
     // The TOC lists every entry NOT already inlined above (built-ins included in
     // the org catalogue; the `default` ones are inlined, so they drop out too).
     const tocTree =
@@ -1067,10 +1107,11 @@ export function buildWikiPromptContext(args: {
     const exclude = new Set(inlined);
     if (scope === 'organization') for (const b of builtins) if (isDefaultDelivered(b)) exclude.add(b.path);
     const toc = renderWikiToc(tocTree, { scope, id, exclude });
-    if (!pages.length && !toc) continue;
+    if (!pages.length && !pinned.length && !toc) continue;
     hasWiki = true;
     const parts = [`# ${heading} instructions`];
     for (const page of pages) if (page.body) parts.push(page.body);
+    for (const page of pinned) if (page.body) parts.push(page.body);
     if (toc) parts.push(`## ${heading} wiki — skills & memories (titles only; open before relying on one)\n${toc}`);
     sections.push(parts.join('\n\n'));
   }

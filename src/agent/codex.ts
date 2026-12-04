@@ -17,8 +17,9 @@ import { AskToolset, isComputerlessWorld, loginNeedsComputer, platformOnlyHarnes
 import { CONTROL_SERVER_NAME, controlMcpServerSpec, startControlBridge } from './control-bridge.js';
 import { codexReasoningEffort } from './effort.js';
 import { CODEX_FALLBACK_DEFAULT_MODEL, listCodexModels, resolveCodexModel } from './codex-models.js';
-import { openaiUserContent, materializeImageFiles } from './images.js';
-import { messagesToDeliver, conversationToPromptText } from './history.js';
+import { openaiUserContent, materializeImageFiles, materializeImages } from './images.js';
+import { messagesToDeliver, conversationToPromptText, promptSegments } from './history.js';
+import type { ImageRef, Message } from '../domain/types.js';
 import { scrubbedEnv } from '../autonomy/config-homes.js';
 import { createCustodyEnv, registerAgent, releaseAgent, killAgent } from './custody.js';
 import { trackProcess } from '../util/processes.js';
@@ -594,8 +595,8 @@ export class CodexAdapter implements AgentAdapter {
     const hb = ctx.heartbeat ? setInterval(() => { try { ctx.heartbeat!(); } catch { /* ignore */ } }, 10_000) : undefined;
     // Materialize a set of messages' image attachments to real files → `localImage`
     // input items (the app-server takes paths, like `codex exec -i`). Cleaned in finally.
-    const imageItems = async (msgs: any[]): Promise<any[]> => {
-      const { files, cleanup } = materializeImageFiles(msgs);
+    const imageItems = async (refs: ImageRef[]): Promise<any[]> => {
+      const { files, cleanup } = materializeImages(refs);
       cleanups.push(cleanup);
       if (remote) {
         const uploaded: string[] = [];
@@ -689,6 +690,8 @@ export class CodexAdapter implements AgentAdapter {
     // How many `input.messages` this turn has consumed — the initial delta up to the
     // schedule snapshot, then one more per in-flight follow-up steered/started below.
     let deliveredIndex = input.messages.length;
+    // The thread's size and whether Codex compacted it (long-running mode).
+    const sessionContext: import('./types.js').SessionContext = {};
 
     // Turn-completion signalling: each turn/start awaits the next terminal event
     // (turn/completed, or a non-retried error).
@@ -752,12 +755,20 @@ export class CodexAdapter implements AgentAdapter {
         case 'account/rateLimits/updated':
           reportCodexQuota(ctx, params);
           break;
+        case 'thread/compacted':
+          if (!bySubagent(params)) sessionContext.compacted = true;
+          break;
         case 'thread/tokenUsage/updated': {
           const threadTotal = params?.tokenUsage?.total?.totalTokens;
           const usageThread = String(params?.threadId ?? threadId);
           if (!ownTurns.has(params?.turnId) || threadTotal === countedThreadTotals.get(usageThread)) break;
           countedThreadTotals.set(usageThread, threadTotal);
           const round = reportedUsage.addCodexCli(params.tokenUsage.last);
+          // The main thread's latest request: its input (cached included) is the thread's size now.
+          if (!bySubagent(params)) {
+            const last = Number(params.tokenUsage.last?.inputTokens);
+            if (Number.isFinite(last) && last > 0) sessionContext.tokens = last;
+          }
           void notificationTrace?.mark('provider.usage', round);
           break;
         }
@@ -910,7 +921,7 @@ export class CodexAdapter implements AgentAdapter {
           if (!turnActive) break; // turn ended mid-drain → leave the rest for next turn
           if (m.role !== 'system' && m.role !== 'agent') {
             try {
-              await client.request('turn/steer', { threadId, expectedTurnId: currentTurnId, input: [{ type: 'text', text: m.text, text_elements: [] }, ...await imageItems([m])] });
+              await client.request('turn/steer', { threadId, expectedTurnId: currentTurnId, input: [{ type: 'text', text: m.text, text_elements: [] }, ...await imageItems(m.images ?? [])] });
             } catch {
               break; // steer rejected (turn no longer active) → don't advance past it
             }
@@ -1042,9 +1053,14 @@ export class CodexAdapter implements AgentAdapter {
       // ── Initial input (the delta; agent turns attributed so a fresh-thread replay
       //    never folds the agent's own prior replies back in as user input). ──
       const convo = messagesToDeliver(input).filter((m) => m.role !== 'system');
-      const initialText = [...(unavailableTools.length ? [toolsUnavailableNotice(unavailableTools)] : []),
-        conversationToPromptText(convo) || (resuming ? 'Continue.' : 'Begin the task described in the developer instructions.')].join('\n\n');
-      let nextInput: any[] = [{ type: 'text', text: initialText, text_elements: [] }, ...await imageItems(convo)];
+      // Each message's images go right after its own text, never gathered after the newest message.
+      let nextInput: any[] = [];
+      for (const segment of promptSegments(convo, {
+        ...(unavailableTools.length ? { before: toolsUnavailableNotice(unavailableTools) } : {}),
+        empty: resuming ? 'Continue.' : 'Begin the task described in the developer instructions.' })) {
+        if (segment.text || !nextInput.length) nextInput.push({ type: 'text', text: segment.text, text_elements: [] });
+        nextInput.push(...await imageItems(segment.images));
+      }
 
       (await sessionEnd?.());
       // ── Turn loop (Model-B): run a turn; follow-ups arriving DURING it are steered
@@ -1085,7 +1101,7 @@ export class CodexAdapter implements AgentAdapter {
         nextInput = [];
         if (ctx.pullFollowUps) {
           for (const m of await ctx.pullFollowUps(deliveredIndex)) {
-            if (m.role !== 'system' && m.role !== 'agent') nextInput.push({ type: 'text', text: m.text, text_elements: [] }, ...await imageItems([m]));
+            if (m.role !== 'system' && m.role !== 'agent') nextInput.push({ type: 'text', text: m.text, text_elements: [] }, ...await imageItems(m.images ?? []));
             deliveredIndex++;
             ctx.followUpsDelivered?.(deliveredIndex);
           }
@@ -1151,6 +1167,7 @@ export class CodexAdapter implements AgentAdapter {
       output: finalText,
       delivered: deliveredIndex,
       usage: reportedUsage.total(),
+      ...(sessionContext.tokens || sessionContext.compacted ? { context: sessionContext } : {}),
     };
   }
 
@@ -1182,7 +1199,9 @@ export class CodexAdapter implements AgentAdapter {
     // The messages to actually send: the whole conversation on a fresh thread, only
     // the delta new since the thread last advanced when resuming (history is held
     // server-side in the rollout).
-    const toSend = messagesToDeliver(input).filter((m) => m.role !== 'system');
+    // `-i` attaches every image to the one prompt, so a batch of several messages
+    // (a fresh thread's replay) says in its text which message each image is of.
+    const toSend = imagesNamedInText(messagesToDeliver(input).filter((m) => m.role !== 'system'));
     // `codex exec` takes a single prompt string. Fresh turn: prepend the assembled
     // system prompt (role template) to the whole conversation (exec has no separate
     // system channel). Resuming: the thread already holds the history, so send only
@@ -1418,4 +1437,17 @@ function reportCodexQuota(ctx: PlatformToolContext, payload: unknown): void {
       if (w) ctx.reportQuota({ window, utilization: w.pct / 100, ...(w.resetAt ? { resetsAt: w.resetAt } : {}) });
     }
   } catch { /* a reading is advisory */ }
+}
+
+/** For one prompt with every image attached (`codex exec -i`): a batch of
+ * several messages names, in the text of each message that has images, which
+ * of the attached images (numbered in order) are its own. */
+export function imagesNamedInText(messages: Message[]): Message[] {
+  if (messages.length < 2) return messages;
+  let n = 0;
+  return messages.map((m) => {
+    if (!m.images?.length) return m;
+    const numbers = m.images.map(() => ++n);
+    return { ...m, text: `${m.text}\n[attached image${numbers.length > 1 ? 's' : ''} ${numbers.join(', ')}]` };
+  });
 }

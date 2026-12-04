@@ -21,6 +21,7 @@ import { ValidationError } from '../platform/errors.js';
 import { organizationSettingKey, type PersonBrowser } from '../platform/person-browser.js';
 import type { BrowserConnection, BrowserHub } from './browser-hub.js';
 import { hostOf } from '../../browser-extension/lib/policy.js';
+import type { SignInHandovers } from '../platform/sign-in-handover.js';
 
 export const BROWSER_SOCKET_PATH = '/ws/browser';
 export const BROWSER_PROTOCOL = 'tavya-browser.v1';
@@ -42,6 +43,8 @@ export interface PersonBrowserRouteDeps {
   hub: BrowserHub;
   /** tavya's own hosts, for the extension's never-open list. */
   consoleHosts(): string[];
+  /** Sign-ins people give their tasks from the extension (wiki features/browser-extension § Sign-in handover). */
+  handovers?: SignInHandovers;
 }
 
 type Json = (res: http.ServerResponse, status: number, body: unknown) => void;
@@ -106,7 +109,30 @@ export class PersonBrowserRoutes {
         }
       },
       grantLive: async (grantId: string) => !!(await grants.get(grantId)),
+      request: async (connection: BrowserConnection, message: Record<string, unknown>) => this.request(connection, message),
     };
+  }
+
+  /** The extension's questions: giving a site's sign-in to a task, and the sign-ins given. */
+  private async request(connection: BrowserConnection, message: Record<string, unknown>): Promise<unknown> {
+    const handovers = this.deps.handovers;
+    if (!handovers) throw new Error('Giving sign-ins is not available on this tavya.');
+    const userId = connection.userId;
+    const by = `user:${userId}`;
+    const taskId = typeof message.taskId === 'string' ? message.taskId : '';
+    switch (message.op) {
+      case 'handover-options': return handovers.options(userId, String(message.url ?? ''));
+      case 'handover-key': return handovers.key(userId, taskId);
+      case 'handover-give': {
+        const given = await handovers.give(userId, { taskId, site: String(message.site ?? ''), scope: message.scope === 'mine' ? 'mine' : 'task',
+          ...(message.sealed ? { sealed: message.sealed as never } : {}), ...(message.session ? { session: message.session } : {}),
+          from: connection.device.browser }, by);
+        return given;
+      }
+      case 'handover-list': return { given: await handovers.list(userId) };
+      case 'handover-revoke': return handovers.revoke(userId, String(message.itemId ?? ''), by);
+      default: throw new Error('unknown request');
+    }
   }
 
   /**
@@ -198,6 +224,13 @@ export class PersonBrowserRoutes {
         await audit('signed-out', { grantId });
         return json(res, 200, await this.view(userId)), true;
       }
+      const signIn = p.match(/^\/api\/user\/browser\/sign-ins\/([^/]+)$/);
+      if (signIn) {
+        if (method !== 'DELETE') return json(res, 405, { error: 'DELETE takes the sign-in back' }), true;
+        if (!this.deps.handovers) return json(res, 404, { error: 'not found' }), true;
+        await this.deps.handovers.revoke(userId, decodeURIComponent(signIn[1]!), by);
+        return json(res, 200, await this.view(userId)), true;
+      }
       if (p === '/api/user/browser/log') {
         const limit = Math.min(Math.max(Number(url.searchParams.get('limit')) || 100, 1), 500);
         return json(res, 200, { log: await this.logView(userId, limit) }), true;
@@ -225,6 +258,7 @@ export class PersonBrowserRoutes {
     const people = Object.keys(settings.sharing.people ?? {});
     return { sharing: settings.sharing, otherSites: settings.otherSites, sites: settings.sites, stopped: settings.stopped ?? null, browsers,
       ...(people.length ? { peopleNames: Object.fromEntries(await Promise.all(people.map(async (id) => [id, (await store.userDisplayName(id)) ?? 'a former member'] as const))) } : {}),
+      ...(this.deps.handovers ? { signIns: await this.deps.handovers.list(userId) } : {}),
       log: await this.logView(userId, 50) };
   }
 

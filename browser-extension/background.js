@@ -7,6 +7,8 @@
 import { siteAccess, siteRule, hostOf } from './lib/policy.js';
 import { classifyAction, CONSEQUENCES } from './lib/classify.js';
 import * as cdp from './driver.js';
+import { MAX_SESSION_BYTES, fitSession, fromChromeCookies, sessionInPage, storageOf } from './lib/session.js';
+import { seal } from './lib/seal.js';
 
 const DEFAULT_SERVER = 'https://tavya.io';
 const CLIENT_ID = 'tavya-browser';
@@ -144,10 +146,28 @@ async function connect(now = false) {
 
 const reply = (ws, message) => { if (ws.readyState === 1) ws.send(JSON.stringify(message)); };
 
+/** Ask tavya something over the socket and wait for its answer. */
+const asked = new Map();
+function request(op, args = {}, ms = 30_000) {
+  if (socket?.readyState !== 1) return Promise.reject(new Error('Not connected to tavya'));
+  const id = crypto.randomUUID();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { asked.delete(id); reject(new Error('tavya did not answer in time')); }, ms);
+    asked.set(id, { resolve, reject, timer });
+    socket.send(JSON.stringify({ type: 'request', id, op, ...args }));
+  });
+}
+
 async function onMessage(ws, data) {
   let message;
   try { message = JSON.parse(data); } catch { return; }
   if (message.type === 'ping') return reply(ws, { type: 'pong' });
+  if (message.type === 'response' && asked.has(message.id)) {
+    const waiting = asked.get(message.id);
+    asked.delete(message.id);
+    clearTimeout(waiting.timer);
+    return message.ok ? waiting.resolve(message.data) : waiting.reject(new Error(message.error || 'failed'));
+  }
   if (message.type === 'welcome' || message.type === 'policy') {
     await setLocal({ user: message.user ?? (await local('user')).user, policy: message.policy, consoleHosts: message.consoleHosts ?? [] });
     if (message.policy?.stopped && !(await local('stopped')).stopped) await stopAll('stopped from tavya', false);
@@ -614,6 +634,73 @@ chrome.alarms.create('tick', { periodInMinutes: 0.5 });
 chrome.runtime.onStartup.addListener(() => { void connect(); void badge(); });
 chrome.runtime.onInstalled.addListener(() => { void connect(); void badge(); });
 
+// ── giving a site's sign-in to a task (wiki features/browser-extension § Sign-in handover) ──
+// The person clicks "Give sign-in" on a site in the popup. Chrome asks them to
+// let tavya read that one site (cookies + that site's pages); with that, its
+// cookies are read through chrome.cookies, which hands out only cookies the
+// extension may read, and its storage by a script in this extension's own
+// world on the person's tab (chrome.scripting) — no debugger on their tab.
+// For one task, the copy is sealed to a key its computer made, so tavya only
+// ever holds ciphertext. The permissions are given back at once.
+const SEALED_MAX = 60 * 1024;
+const siteOrigins = (site) => [`*://*.${site}/*`];
+let giving;
+
+/** Read, seal and send the sign-in the popup prepared: once, whichever of the popup or Chrome's grant comes first. */
+function giveSignIn() {
+  return giving ??= giveOnce().finally(() => { giving = undefined; });
+}
+
+async function giveOnce() {
+  const { handover: pending } = await chrome.storage.session.get('handover');
+  if (!pending || Date.now() - pending.at > 5 * 60_000) return { error: 'Nothing to give: choose the task again.' };
+  if (pending.done) return pending.done;
+  const { site, taskId, num, scope, tabId } = pending;
+  const finish = async (outcome) => {
+    await chrome.storage.session.set({ handover: { ...pending, done: outcome } });
+    await record({ taskId, num, site, action: 'give_sign_in', outcome: outcome.error ? 'failed' : 'given' });
+    return outcome;
+  };
+  try {
+    const origins = siteOrigins(site);
+    if (!(await chrome.permissions.contains({ permissions: ['cookies', 'scripting'], origins })))
+      return await finish({ error: `Allow tavya to read ${site} to give its sign-in.` });
+    const now = Date.now();
+    const cookies = fromChromeCookies(await chrome.cookies.getAll({ domain: site }), [site], now);
+    let read = { origin: '', localStorage: [], skipped: [] };
+    const omitted = [];
+    try {
+      const [injected] = await chrome.scripting.executeScript({ target: { tabId }, func: sessionInPage, args: [[site], 'read', null, null, MAX_SESSION_BYTES] });
+      if (injected?.result?.error) omitted.push(`this page’s storage (${injected.result.error})`);
+      else if (injected?.result) read = injected.result;
+    } catch (error) { omitted.push(`this page’s storage (${error?.message ?? error})`); }
+    for (const s of read.skipped ?? []) omitted.push(`IndexedDB "${s.name}" (${s.reason})`);
+    let limit = MAX_SESSION_BYTES;
+    let fitted = fitSession({ version: 1, capturedAt: now, cookies, storage: read.origin ? storageOf(read) : [] }, { limit });
+    if (!fitted.saved.cookies.length && !fitted.saved.storage.length) return await finish({ error: `You are not signed in to ${site} in this browser.` });
+    let body;
+    if (scope === 'mine') body = { session: fitted.saved };
+    else {
+      const key = await request('handover-key', { taskId }, 120_000);
+      for (;;) {
+        const sealed = await seal(key.publicKey, { session: fitted.saved, site, taskId }, { taskId, site, kid: key.kid });
+        if (JSON.stringify(sealed).length <= SEALED_MAX) { body = { sealed }; break; }
+        limit = Math.floor(limit * 0.75);
+        fitted = fitSession(fitted.saved, { limit });
+      }
+    }
+    const answer = await request('handover-give', { taskId, site, scope, ...body }, 60_000);
+    return await finish({ given: answer.given, omitted: [...omitted, ...fitted.omitted], cookies: fitted.saved.cookies.length });
+  } catch (error) {
+    return await finish({ error: String(error?.message ?? error) });
+  } finally {
+    // Nothing stays granted: the next sign-in asks Chrome again.
+    await chrome.permissions.remove({ permissions: ['cookies', 'scripting'], origins: siteOrigins(site) }).catch(() => {});
+  }
+}
+// Chrome's prompt can close the popup on some systems: the grant itself carries the sign-in on.
+chrome.permissions.onAdded.addListener(() => { void giveSignIn(); });
+
 // ── the popup ─────────────────────────────────────────────────────────────
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   // The extension's own pages only (the popup). Web pages cannot message it at all: it declares no externally_connectable and no content scripts.
@@ -636,6 +723,20 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         const { windowId } = await agents();
         if (windowId !== undefined) await chrome.windows.update(windowId, { focused: true }).catch(() => {});
         return { ok: true };
+      }
+      case 'handover-options': return await request('handover-options', { url: message.url });
+      case 'handover-prepare': {
+        // What the person chose; the tab is theirs, read only once Chrome's grant comes.
+        await chrome.storage.session.set({ handover: { id: crypto.randomUUID(), at: Date.now(), site: message.site, taskId: message.taskId,
+          num: message.num, scope: message.scope === 'mine' ? 'mine' : 'task', tabId: message.tabId } });
+        return { ok: true };
+      }
+      case 'handover-give': return await giveSignIn();
+      case 'handover-list': return await request('handover-list');
+      case 'handover-revoke': {
+        const answer = await request('handover-revoke', { itemId: message.itemId }, 90_000);
+        await record({ site: message.site ?? '', action: 'take_back_sign_in', outcome: 'done' });
+        return answer;
       }
       case 'set-site': case 'set-other-sites': {
         if (socket?.readyState !== 1) throw new Error('Not connected to tavya');

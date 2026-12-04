@@ -21,6 +21,8 @@ import type { Via } from '../platform/sub-task-asks.js';
 import { isEnvName } from '../util/shell.js';
 import { envEntryProblem, type SkippedEnv } from '../util/work-env.js';
 import { parseSavedSession, sessionDomainError } from './browser-session.js';
+import { isEnvelope } from '../../browser-extension/lib/seal.js';
+import { handoverReaches, type SignInHandover } from '../domain/sign-in-handover.js';
 import { paths } from '../config/paths.js';
 import { handleRef, intentOf, recordSecretRefs } from './task-secrets.js';
 import type { VaultReference } from './password-managers.js';
@@ -129,6 +131,9 @@ export interface VaultItem {
   /** A live reference into a linked password manager (password-managers.ts):
    * the item holds no secret; each use fetches its value from the manager. */
   reference?: VaultReference;
+  /** session: a sign-in a person gave from their own browser (wiki
+   * features/browser-extension § Sign-in handover). Fixed once made. */
+  handover?: SignInHandover;
   /** Which secret fields currently have stored values (never the values); a
    * reference's: the fields its manager supplies. */
   fields: VaultFieldName[];
@@ -182,8 +187,10 @@ export interface CredentialAccessRequest {
    *  (or send the reset code as a follow-up), then grant to let it retry. */
   kind?: 'access' | 'reset';
   why?: string;
-  status: 'pending' | 'granted' | 'denied';
+  /** `withdrawn`: the task that asked took it back (withdraw_ask): nobody decides it any more. */
+  status: 'pending' | 'granted' | 'denied' | 'withdrawn';
   resolution?: { action: 'once' | 'task' | 'always' | 'deny'; by: string; at: number };
+  withdrawn?: { by: string; at: number; reason: string };
   /** Ignored by a person: it no longer notifies anyone, but stays pending. */
   dismissed?: { by: string; at: number };
   /** Whom it asks, when its parent named them (sub-task-asks.ts); absent ⇒
@@ -572,7 +579,7 @@ export class VaultItems {
     const out: VaultItem[] = [];
     for (const { userId } of await this.store.listOrganizationMemberships(this.organizationId))
       for (const item of await this.personalItems(userId))
-        if (sharingShows(item.sharing!, userId, person)) out.push(item);
+        if (sharingShows(item.sharing!, userId, person) && handoverReaches(item, taskId)) out.push(item);
     return out;
   }
 
@@ -631,7 +638,7 @@ export class VaultItems {
     if (item.ownerUserId) {
       if (this.person) return false;
       const person = await this.taskPerson(taskId);
-      return !!person && (await this.member(item.ownerUserId)) && sharingShows(normalizeSharing(item.sharing), item.ownerUserId, person);
+      return !!person && handoverReaches(item, taskId) && (await this.member(item.ownerUserId)) && sharingShows(normalizeSharing(item.sharing), item.ownerUserId, person);
     }
     if (!item.ownerProjectId) return true;
     if (taskId) return (await this.taskProject(taskId)) === item.ownerProjectId;
@@ -758,6 +765,8 @@ export class VaultItems {
     /** A new item that is a live reference into a password manager of the
      * same owner (password-managers.ts): it holds no secret. Fixed once made. */
     reference?: VaultReference;
+    /** A person's sign-in handed over from their browser (a new item only; fixed once made). */
+    handover?: SignInHandover;
     policy?: Partial<VaultItemPolicy>;
     secrets?: Partial<Record<VaultFieldName, string>>;
     /** Internal connector snapshot: remove fields absent from the source. */
@@ -798,9 +807,12 @@ export class VaultItems {
     if (Buffer.byteLength(JSON.stringify(args), 'utf8') > 65_536) throw new ValidationError('vault item exceeds size limit (64 KiB)');
     if (type === 'note' && !args.replaceSecrets && args.secrets?.note !== undefined && !args.secrets.note.trim())
       throw new ValidationError('a standalone note cannot be empty');
+    const handover = prior ? prior.handover : args.handover;
+    if (handover && (!this.person || type !== 'session')) throw new ValidationError('a handed-over sign-in is a person’s own saved session');
     if (type === 'session') {
       if (args.secrets?.session?.trim()) {
-        try { parseSavedSession(args.secrets.session); }
+        // A sealed sign-in is ciphertext only its task's computer opens: tavya checks its shape, never its content.
+        try { if (handover?.sealed) { if (!isEnvelope(JSON.parse(args.secrets.session))) throw new Error('not a sealed sign-in'); } else parseSavedSession(args.secrets.session); }
         catch (e) { throw new ValidationError(e instanceof Error ? e.message : String(e)); }
       }
       const domains = args.domains ?? prior?.domains ?? [];
@@ -851,6 +863,7 @@ export class VaultItems {
       ...(envVar ? { envVar } : {}),
       ...(type === 'session' && (args.exclusive ?? prior?.exclusive) ? { exclusive: true } : {}),
       ...(reference ? { reference } : {}),
+      ...(handover ? { handover } : {}),
       fields: [...fields],
       policy: {
         use: args.policy?.use ?? prior?.policy.use ?? 'auto',
@@ -1605,6 +1618,21 @@ export class VaultItems {
       for (const req of ignored)
         (await this.store.appendAudit({ principalId: by, action: 'vault.request.dismissed', detail: { requestId: req.id, taskId } }));
       return ignored;
+    });
+  }
+
+  /** The task that asked takes a pending request back: it asks nobody any more and can no longer be granted. */
+  async withdraw(requestId: string, by: string, reason: string): Promise<CredentialAccessRequest | undefined> {
+    return this.store.transaction(async () => {
+      await this.lockVault();
+      const all = (await this.requests());
+      const request = all.find((r) => r.id === requestId);
+      if (!request || request.status !== 'pending') return request;
+      request.status = 'withdrawn';
+      request.withdrawn = { by, at: Date.now(), reason };
+      (await this.saveRequests(all));
+      (await this.store.appendAudit({ principalId: by, action: 'vault.request.withdrawn', detail: { requestId, taskId: request.taskId, reason } }));
+      return request;
     });
   }
 

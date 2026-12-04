@@ -1,0 +1,4 @@
+{"answers": {
+  "update_todo": ["{\"items\": [{\"id\": \"…\", \"owner\": \"agent\", \"done\": false}]} (the list as it is now)"],
+  "open_pr": ["pull request requested; finish this turn now. Your reply is everything you wrote since your last other tool call, before and after this one, posted as one message. If you already wrote it, end your turn without restating it; if not, write it now, in full."]
+ }, "default": "Done."}

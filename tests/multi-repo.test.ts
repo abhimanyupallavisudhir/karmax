@@ -230,7 +230,7 @@ describe('prompt assembly surfaces the multi-repo layout', () => {
   it('adds no repo block for a single-repo world', () => {
     const world = { kind: 'worktree', id: 't', root: '/w/t', branch: 'tavya/t', base: 'main', target: 'main', repo: '/src/only', repos: [{ name: 'only', repo: '/src/only', root: '/w/t', branch: 'tavya/t', base: 'main' }] } as any;
     const out = assemblePrompt({ profile: profile(), role: 'do', task, world });
-    expect(out).not.toContain('spans');
+    expect(out).not.toContain('This world spans');
     expect(out).toContain('Working directory: /w/t');
   });
 

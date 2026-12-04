@@ -1,0 +1,69 @@
+{
+ "answers": {
+  "list_connections": [
+   "{\"connections\": [{\"id\": \"conn_gmail_7f2\", \"app\": \"gmail\", \"kind\": \"mcp\", \"label\": \"Gmail (owner@example.com)\", \"server\": \"com.google/gmail\", \"owner\": \"you\", \"status\": \"connected\"}, {\"id\": \"conn_gcal_19c\", \"app\": \"google-calendar\", \"kind\": \"mcp\", \"label\": \"Google Calendar (owner@example.com)\", \"server\": \"com.google/calendar\", \"owner\": \"you\", \"status\": \"connected\"}]}"
+  ],
+  "search_connection_tools": [
+   {
+    "when": {
+     "connection_id": "conn_gmail_7f2"
+    },
+    "answers": [
+     "{\"connectionId\": \"conn_gmail_7f2\", \"tools\": [{\"name\": \"list_labels\", \"description\": \"Lists the user's Gmail labels (system and user labels) with their ids.\", \"inputSchema\": {\"type\": \"object\", \"properties\": {}}}, {\"name\": \"create_filter\", \"description\": \"Creates a Gmail filter: messages matching criteria get the action. Label ids come from list_labels; INBOX is the inbox's label id.\", \"inputSchema\": {\"type\": \"object\", \"required\": [\"criteria\", \"action\"], \"properties\": {\"criteria\": {\"type\": \"object\", \"properties\": {\"from\": {\"type\": \"string\"}, \"to\": {\"type\": \"string\"}, \"subject\": {\"type\": \"string\"}, \"query\": {\"type\": \"string\"}}}, \"action\": {\"type\": \"object\", \"properties\": {\"addLabelIds\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"removeLabelIds\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"forward\": {\"type\": \"string\"}}}}}}, {\"name\": \"list_filters\", \"description\": \"Lists the user's Gmail filters.\", \"inputSchema\": {\"type\": \"object\", \"properties\": {}}}, {\"name\": \"search_threads\", \"description\": \"Searches the user's Gmail threads with a Gmail query.\", \"inputSchema\": {\"type\": \"object\", \"required\": [\"query\"], \"properties\": {\"query\": {\"type\": \"string\"}}}}]}"
+    ]
+   },
+   {
+    "when": {},
+    "answers": [
+     "error: no such connection on this task; list_connections names them"
+    ]
+   }
+  ],
+  "execute_connection_tool": [
+   {
+    "when": {
+     "connection_id": "conn_gmail_7f2",
+     "tool": "list_labels"
+    },
+    "answers": [
+     "{\"labels\": [{\"id\": \"INBOX\", \"name\": \"INBOX\", \"type\": \"system\"}, {\"id\": \"SPAM\", \"name\": \"SPAM\", \"type\": \"system\"}, {\"id\": \"Label_4417\", \"name\": \"Billing\", \"type\": \"user\"}, {\"id\": \"Label_5203\", \"name\": \"Receipts\", \"type\": \"user\"}]}"
+    ]
+   },
+   {
+    "when": {
+     "connection_id": "conn_gmail_7f2",
+     "tool": "create_filter"
+    },
+    "from_turn": 2,
+    "answers": [
+     "{\"id\": \"ANe1BmhX3kq\", \"criteria\": {\"from\": \"billing@paddle.com\"}, \"action\": {\"addLabelIds\": [\"Label_4417\"], \"removeLabelIds\": [\"INBOX\"]}}"
+    ]
+   },
+   {
+    "when": {
+     "connection_id": "conn_gmail_7f2",
+     "tool": "create_filter"
+    },
+    "answers": [
+     "Not done yet: Gmail (owner@example.com) asked the person to confirm: \u201cCreate a filter in owner@example.com: from:billing@paddle.com \u2192 label Billing, skip the inbox?\u201d. It waits in this task's approval card elic_mx9a2c41. Do not repeat the call now, and never answer it yourself: continue other work or end your turn with pause; you will be told when the person answers. Then make the same call again with the same arguments: their answer is applied without asking them again."
+    ]
+   },
+   {
+    "when": {
+     "connection_id": "conn_gmail_7f2",
+     "tool": "list_filters"
+    },
+    "answers": [
+     "{\"filter\": []}"
+    ]
+   },
+   {
+    "when": {},
+    "answers": [
+     "error: unknown connection or tool"
+    ]
+   }
+  ]
+ },
+ "default": "Done."
+}

@@ -10,13 +10,15 @@ const text = (tag, value, className) => { const el = document.createElement(tag)
 const showError = (error) => { $('error').textContent = error ? String(error.message ?? error) : ''; };
 
 const ACTIONS = { new_page: 'opened', navigate_page: 'went to', close_page: 'closed a page', take_snapshot: 'read', click: 'clicked', fill: 'filled',
-  type_text: 'typed', take_screenshot: 'screenshot', list_console_messages: 'console', wait_for: 'waited', upload_file: 'uploaded', list_pages: 'listed pages', stop: 'stopped' };
+  type_text: 'typed', take_screenshot: 'screenshot', list_console_messages: 'console', wait_for: 'waited', upload_file: 'uploaded', list_pages: 'listed pages', stop: 'stopped',
+  give_sign_in: 'gave sign-in', take_back_sign_in: 'took back sign-in' };
 
-async function currentUrl() {
+async function currentTab() {
   // activeTab: the popup may read the address of the tab it was opened over, and nothing else.
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
-  return tab?.url;
+  return tab;
 }
+async function currentUrl() { return (await currentTab())?.url; }
 
 async function render() {
   showError();
@@ -49,8 +51,12 @@ async function render() {
     $('here-access').value = here.access === 'allowed' ? 'allowed' : 'blocked';
     if (here.access === 'ask') $('here-access').value = '';
     $('here-access').dataset.site = here.site;
-    $('here-hint').textContent = here.access === 'ask' ? 'Agents ask you before using it.' : here.category && here.access !== 'allowed' ? `${here.label}: blocked until you allow it.` : '';
+    $('here-hint').textContent = here.category && here.access !== 'allowed' ? `${here.label}: blocked until you allow it.` : '';
   }
+
+  // Giving a sign-in needs a web site and tavya on the line.
+  $('give-open').hidden = !state.online || !here?.site || here.category === 'tavya' || !$('give').hidden || !/^https?:/.test(url ?? '');
+  if (state.online && !givenLoaded) { givenLoaded = true; void loadGiven(); }
 
   $('other-sites').value = state.policy.otherSites === 'allow' ? 'allow' : 'ask';
   const sites = Object.entries(state.policy.sites ?? {}).sort(([a], [b]) => a.localeCompare(b));
@@ -95,6 +101,103 @@ async function render() {
     log.append(item);
   }
 }
+
+// ── giving this site's sign-in to a task ─────────────────────────────────
+let givenLoaded = false, options, givingTab;
+const tip = (el, text) => { el.dataset.tip = text; el.title = text; };
+
+async function loadGiven() {
+  let given = [];
+  try { ({ given } = await ask({ type: 'handover-list' })); } catch { givenLoaded = false; return; }
+  $('given-panel').hidden = !given.length;
+  $('given-count').textContent = given.length ? String(given.length) : '';
+  const list = $('given');
+  list.replaceChildren();
+  for (const entry of given) {
+    const row = document.createElement('div');
+    row.className = 'row given-row';
+    const name = text('span', entry.site, 'site mono'); name.title = entry.site;
+    const to = text('span', entry.scope === 'task' ? `#${entry.task?.num ?? '?'}` : 'All my tasks', entry.scope === 'task' ? 'group' : 'group mine');
+    to.title = entry.scope === 'task'
+      ? `Task #${entry.task?.num ?? '?'}${entry.task?.title ? `: ${entry.task.title}` : ''}. Locked so only its computer can open it; deleted when the task ends.`
+      : 'Any of your tasks may use it, until you take it back. Kept in your tavya vault.';
+    const state = text('span', entry.lastUse?.outcome === 'rejected' ? 'signed out' : entry.lastUse?.outcome === 'restored' ? 'in use' : '', `state ${entry.lastUse?.outcome ?? ''}`);
+    if (entry.lastUse?.outcome === 'rejected') state.title = `${entry.site} turned it away on the task’s computer${entry.lastUse.why ? ` (${entry.lastUse.why})` : ''}.`;
+    const back = text('button', '×', 'toggle');
+    back.type = 'button';
+    back.title = 'Take back: delete it and sign the task out of this site';
+    back.setAttribute('aria-label', `Take back the ${entry.site} sign-in`);
+    back.onclick = async () => {
+      back.disabled = true;
+      try { await ask({ type: 'handover-revoke', itemId: entry.itemId, site: entry.site }); } catch (error) { showError(error); }
+      await loadGiven();
+    };
+    row.append(name, to, state, back);
+    list.append(row);
+  }
+}
+
+$('give-open').onclick = async () => {
+  showError();
+  $('give-done').textContent = '';
+  $('give-done').className = 'give-done';
+  givingTab = await currentTab();
+  try { options = await ask({ type: 'handover-options', url: givingTab?.url }); }
+  catch (error) { return showError(error); }
+  $('give-site').textContent = options.site;
+  const select = $('give-task');
+  select.replaceChildren();
+  for (const task of options.tasks) select.append(new Option(`#${task.num ?? '?'} ${task.title}`, task.id));
+  select.disabled = !options.tasks.length;
+  $('give-go').disabled = !options.tasks.length;
+  if (!options.tasks.length) $('give-done').textContent = 'None of your tasks is running.';
+  tip($('give-scope-tip'), 'This task only: locked in this browser so only that task’s computer can open it, and deleted when the task ends. All my tasks: kept in your tavya vault until you take it back; tavya can decrypt it.');
+  $('give-risk').hidden = !options.risk;
+  if (options.risk) {
+    $('give-risk-text').textContent = options.risk.learned ? 'Signed out when moved before' : 'Often signs out when moved';
+    tip($('give-risk-tip'), `${options.risk.reason} ${options.relay?.online
+      ? 'Your computer carries the task’s visits to this site, which helps.'
+      : 'Turn on “Route agents’ browsing through this computer” in the tavya app first, so the site sees your usual address.'}`);
+  }
+  $('give').hidden = false;
+  $('give-open').hidden = true;
+  select.focus();
+};
+
+$('give-cancel').onclick = () => { $('give').hidden = true; void render(); };
+
+$('give').onsubmit = async (event) => {
+  event.preventDefault();
+  // No await before Chrome's prompt: it needs the click's user gesture.
+  const tab = givingTab;
+  const taskId = $('give-task').value;
+  const task = options?.tasks.find((t) => t.id === taskId);
+  if (!tab || !task) return;
+  const site = options.site;
+  const scope = $('give-scope').value;
+  const done = $('give-done');
+  $('give-go').disabled = true;
+  done.className = 'give-done';
+  done.textContent = 'Waiting for Chrome…';
+  // Prepared first, so the grant alone can carry it on if Chrome's prompt closes this popup.
+  const prepared = ask({ type: 'handover-prepare', site, taskId, num: task.num, scope, tabId: tab.id });
+  let granted = false;
+  try { granted = await chrome.permissions.request({ permissions: ['cookies', 'scripting'], origins: [`*://*.${site}/*`] }); }
+  catch (error) { done.textContent = String(error.message ?? error); }
+  await prepared.catch(() => undefined);
+  if (!granted) {
+    done.textContent = 'Not given: Chrome’s permission was declined.';
+    $('give-go').disabled = false;
+    return;
+  }
+  done.textContent = scope === 'task' ? `Locking it to #${task.num}’s computer…` : 'Giving…';
+  const outcome = await ask({ type: 'handover-give' }).catch((error) => ({ error: String(error.message ?? error) }));
+  $('give-go').disabled = false;
+  if (outcome.error) { done.className = 'give-done failed'; done.textContent = outcome.error; return; }
+  done.className = 'give-done ok';
+  done.textContent = `Given to #${task.num}${outcome.omitted?.length ? ` (without ${outcome.omitted.length > 1 ? `${outcome.omitted.length} large stores` : outcome.omitted[0]})` : ''}.`;
+  await loadGiven();
+};
 
 async function save(site, rule) {
   try { await ask({ type: 'set-site', site, rule }); setTimeout(render, 250); } catch (error) { showError(error); }

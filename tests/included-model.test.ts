@@ -54,8 +54,11 @@ beforeAll(async () => {
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
   process.env.KARMAX_OPENROUTER_API_URL = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  // Prices are cached per process, and the suite runs its files in one
+  // (isolate: false): read this stub's, never those an earlier file left.
+  resetIncludedModelPrices();
 });
-afterAll(async () => { delete process.env.KARMAX_OPENROUTER_API_URL; await new Promise((resolve) => server.close(resolve)); });
+afterAll(async () => { delete process.env.KARMAX_OPENROUTER_API_URL; resetIncludedModelPrices(); await new Promise((resolve) => server.close(resolve)); });
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); keys.clear(); calls.length = 0; });
