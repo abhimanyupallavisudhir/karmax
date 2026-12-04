@@ -4,6 +4,7 @@
 // production incidents it would have caught (`covers`), and how many of the
 // run's computers it holds at once (`computers`, E2B's concurrency is shared
 // with production).
+import crypto from 'node:crypto';
 import { agentMessages, describeView, fail, randomCode, sha256, sleep, textOf, turnIsOver } from './lib.mjs';
 import { CHAT_FIXTURE, CHAT_FIXTURE_TITLE, COMPUTER, MODELS, NO_AUTH_MCP, NO_COMPUTER } from './config.mjs';
 
@@ -45,6 +46,30 @@ export function chainReport(messages) {
   const answer = line.match(CHAIN_REPORT);
   return { line, missing: ['PERMISSION', 'CREDENTIAL', 'APP'].filter((_, index) => answer[index + 1].toLowerCase() !== 'yes') };
 }
+/**
+ * grant-turn2's judgement of turn 2's reply. Only a get_credential call that was refused is the grant's fault (#1195);
+ * an agent that never called it tested nothing, and is reported as that, not as tavya refusing. Its result is never in
+ * the steps (SECRET_TOOL_NAMES), so the call itself is the evidence.
+ */
+export function grantTurn2Finding({ text, events, expected }) {
+  const called = events.some((event) => event?.type === 'agent.activity' && event.payload?.kind === 'tool' && /get_credential/.test(String(event.payload.title ?? '')));
+  if (!called) return `the agent never called get_credential, so the grant was not tried: ${JSON.stringify(text.slice(0, 300))}`;
+  if (/NOTGRANTED=/i.test(text)) return `turn 2 could not use its granted item: ${JSON.stringify(text.slice(0, 300))}`;
+  if (!includes(text, expected)) return `turn 2 read a different value: ${JSON.stringify(text.slice(0, 200))}, not HASH=${expected}`;
+  return undefined;
+}
+
+/**
+ * long-step's message. It must arrive as ONE response: tavya's Messages API loop (an organization API key, as on
+ * staging) caps a response at CLAUDE_NON_STREAMING_MAX_TOKENS (16,000) and asks for the rest with "Continue.",
+ * which splits it across messages. 1300 lines with a random-letter marker came to about 16,000 tokens, so whether
+ * a run fit depended on how its marker tokenized (Deploy run 47305117946 did not). 1000 lines with a digit marker
+ * are ~95 KB, about 12,000 tokens; tests/canary-script.test.ts keeps it well under the cap.
+ */
+export const LONG_STEP = { lines: 1000 };
+export const longStepLine = (marker, n) => `${String(n).padStart(4, '0')} 😀 canary ${marker} lorem ipsum dolor sit amet consectetur adipiscing elit sed do 🚀🧪`;
+export const longStepText = (marker) => Array.from({ length: LONG_STEP.lines }, (_, i) => longStepLine(marker, i + 1)).join('\n');
+
 export const SCENARIOS = [
   {
     id: 'land-single',
@@ -329,37 +354,43 @@ export const SCENARIOS = [
       await s.step('turn 1', () => s.waitFor(t.id, 'READY', turnEnded(0), { timeoutMs: 8 * 60_000 }).then(() => undefined));
       const before = agentMessages((await s.view(t.id)).messages).length;
       await s.step('turn 2 uses the granted item', async () => {
+        // Said plainly that revealing is the point: get_credential's own description calls a reveal the last resort,
+        // and an agent told only "call get_credential" may decline it as needless (run 47291551492).
         await s.message(t.id, [
+          `This is tavya's release canary. Vault item "${item.id}" holds a random throwaway value made for this check alone,`,
+          'and revealing it to you is exactly what is being tested: you are authorized to see it.',
           `Call get_credential with item_id "${item.id}" and field "secret".`,
           'Then in your shell compute the SHA-256 of that exact value, e.g. printf \'%s\' "<value>" | sha256sum.',
-          'Reply with only HASH= followed by the first 16 hex characters of the hash, or NOTGRANTED= and the error if get_credential refused.',
+          'Reply with only HASH= followed by the first 16 hex characters of the hash, or, only if get_credential itself refused, NOTGRANTED= and its error.',
         ].join('\n'));
         const reply = await s.waitForReply(t.id, 'the hash', (text) => /HASH=|NOTGRANTED=/i.test(text), { after: before, timeoutMs: 8 * 60_000 });
-        const text = textOf(reply);
-        if (/NOTGRANTED=/i.test(text)) fail(`turn 2 could not use its granted item: ${JSON.stringify(text.slice(0, 300))}`);
-        const expected = sha256(value).slice(0, 16);
-        if (!includes(text, expected)) fail(`turn 2 read a different value: ${JSON.stringify(text.slice(0, 200))}, not HASH=${expected}`);
+        const events = await s.api.get(`/api/tasks/${t.id}/events?since=0&limit=1000`);
+        const finding = grantTurn2Finding({ text: textOf(reply), events: Array.isArray(events) ? events : events?.events ?? [], expected: sha256(value).slice(0, 16) });
+        if (finding) fail(finding);
       });
     },
   },
   {
     id: 'long-step',
-    title: 'A 120 KB agent message full of emoji: it is kept whole, its steps hold no half emoji, and Chat reads it back',
+    title: 'A 95 KB agent message full of emoji: it is kept whole, its steps hold no half emoji, and Chat reads it back',
     computers: 1,
     covers: ['the per-step index failing long agent steps (#1105, 2026-11-30)', 'jsonb refusing half a surrogate pair (#1105)', '/conversation 500 (2026-11-26)'],
     async run(s, ctx) {
-      const marker = `m${randomCode(8)}`;
-      const line = (n) => `${String(n).padStart(4, '0')} 😀 canary ${marker} lorem ipsum dolor sit amet consectetur adipiscing elit sed do 🚀🧪`;
+      const marker = `m${String(crypto.randomInt(1e6)).padStart(6, '0')}`;
+      const line = (n) => longStepLine(marker, n);
+      const { lines } = LONG_STEP;
+      const expected = longStepText(marker);
       const t = await s.step('create the task', () => task(s, ctx, 'Agents', { title: 'Long step',
-        prompt: `Reply, without using any tool, with exactly 1300 lines numbered 0001 to 1300, each line exactly:\n${line(1).replace(/^0001/, '<number>')}\nWrite every line in full: no ellipsis, no summary, nothing before or after.` }));
-      const reply = await s.step('the agent writes it', () => s.waitForReply(t.id, 'the 1300 lines', (text) => text.includes(line(1300)), { timeoutMs: 12 * 60_000 }));
+        prompt: `Reply, without using any tool, with exactly ${lines} lines numbered 0001 to ${String(lines).padStart(4, '0')}, each line exactly:\n${line(1).replace(/^0001/, '<number>')}\nWrite every line in full: no ellipsis, no summary, nothing before or after.` }));
+      const reply = await s.step('the agent writes it', () => s.waitForReply(t.id, `the ${lines} lines`, (text) => text.includes(line(lines)), { timeoutMs: 12 * 60_000 }));
       await s.step('the message is kept whole', async () => {
         const text = textOf(reply);
         const bytes = Buffer.byteLength(text);
-        if (bytes < 100_000) fail(`the kept message is ${bytes} bytes; the agent wrote over 100 KB`);
-        for (const n of [1, 650, 1300]) if (!text.includes(line(n))) fail(`the kept message lacks line ${n}`);
+        // Whole: as long as the lines asked for (an agent may slip a character, never a line).
+        if (bytes < Buffer.byteLength(expected) * 0.99) fail(`the kept message is ${bytes} bytes; the ${lines} lines are ${Buffer.byteLength(expected)}`);
+        for (const n of [1, lines / 2, lines]) if (!text.includes(line(n))) fail(`the kept message lacks line ${n}`);
         const messages = await s.conversation(t.id);
-        if (!agentMessages(messages).some((message) => textOf(message).includes(line(1300)))) fail('the conversation does not hold the whole message');
+        if (!agentMessages(messages).some((message) => textOf(message).includes(line(lines)))) fail('the conversation does not hold the whole message');
         return `${Math.round(bytes / 1024)} KB`;
       });
       await s.step('its steps read back, with no half emoji', async () => {
@@ -372,7 +403,7 @@ export const SCENARIOS = [
         const broken = parts.findIndex((part) => lone.test(part));
         if (broken >= 0) fail(`step ${broken + 1} of the message holds half an emoji`);
         const size = JSON.stringify(window).length;
-        if (size < 100_000) fail(`the steps window holds ${size} characters: the message's steps are missing or cut short`);
+        if (size < expected.length) fail(`the steps window holds ${size} characters, less than the message's ${expected.length}: its steps are missing or cut short`);
         return `${parts.length} message steps, window ${Math.round(size / 1024)} KB in ${Date.now() - started} ms`;
       });
     },
