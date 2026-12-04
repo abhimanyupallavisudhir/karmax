@@ -4,7 +4,8 @@ import { canaryDue } from '../scripts/canary/due.mjs';
 // @ts-expect-error plain ESM script without types
 import { markdownReport, summarize } from '../scripts/canary/lib.mjs';
 // @ts-expect-error plain ESM script without types
-import { SCENARIOS, UNPLACED_AVATAR_CALL, chainReport, grantTurn2Finding } from '../scripts/canary/scenarios.mjs';
+import { LONG_STEP, SCENARIOS, UNPLACED_AVATAR_CALL, chainReport, grantTurn2Finding, longStepText } from '../scripts/canary/scenarios.mjs';
+import { CLAUDE_NON_STREAMING_MAX_TOKENS } from '../src/agent/effort.js';
 // @ts-expect-error plain ESM script without types
 import { readQuarantine } from '../scripts/canary/canary.mjs';
 
@@ -125,6 +126,16 @@ describe('the canary report', () => {
     expect(declined).not.toContain('could not use its granted item');
     // A HASH without a get_credential call came from somewhere else.
     expect(grantTurn2Finding({ text: `HASH=${expected}`, events: [tool('Bash')], expected })).toContain('never called get_credential');
+  });
+
+  // Run 47305117946: 1300 lines (127 KB, ~8 bytes a token) sat at the Messages API loop's 16,000-token cap, so a
+  // run whose random marker tokenized longer was cut and continued in another message, and long-step failed.
+  it('long-step asks for one message comfortably inside a response\'s token cap, yet long enough to span steps', () => {
+    const text = longStepText('m123456');
+    const bytes = Buffer.byteLength(text);
+    expect(text.split('\n')).toHaveLength(LONG_STEP.lines);
+    expect(bytes / 8, 'tokens at the ~8 bytes a token this text measured on staging').toBeLessThan(0.8 * CLAUDE_NON_STREAMING_MAX_TOKENS);
+    expect(bytes, 'several ~30 KB steps').toBeGreaterThan(90_000);
   });
 
   it('has a scenario for every class the owner asked for, each naming what it would have caught', () => {

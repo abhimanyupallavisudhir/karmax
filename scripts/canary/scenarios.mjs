@@ -4,6 +4,7 @@
 // production incidents it would have caught (`covers`), and how many of the
 // run's computers it holds at once (`computers`, E2B's concurrency is shared
 // with production).
+import crypto from 'node:crypto';
 import { agentMessages, describeView, fail, randomCode, sha256, sleep, textOf, turnIsOver } from './lib.mjs';
 import { CHAT_FIXTURE, CHAT_FIXTURE_TITLE, COMPUTER, MODELS, NO_AUTH_MCP, NO_COMPUTER } from './config.mjs';
 
@@ -57,6 +58,17 @@ export function grantTurn2Finding({ text, events, expected }) {
   if (!includes(text, expected)) return `turn 2 read a different value: ${JSON.stringify(text.slice(0, 200))}, not HASH=${expected}`;
   return undefined;
 }
+
+/**
+ * long-step's message. It must arrive as ONE response: tavya's Messages API loop (an organization API key, as on
+ * staging) caps a response at CLAUDE_NON_STREAMING_MAX_TOKENS (16,000) and asks for the rest with "Continue.",
+ * which splits it across messages. 1300 lines with a random-letter marker came to about 16,000 tokens, so whether
+ * a run fit depended on how its marker tokenized (Deploy run 47305117946 did not). 1000 lines with a digit marker
+ * are ~95 KB, about 12,000 tokens; tests/canary-script.test.ts keeps it well under the cap.
+ */
+export const LONG_STEP = { lines: 1000 };
+export const longStepLine = (marker, n) => `${String(n).padStart(4, '0')} 😀 canary ${marker} lorem ipsum dolor sit amet consectetur adipiscing elit sed do 🚀🧪`;
+export const longStepText = (marker) => Array.from({ length: LONG_STEP.lines }, (_, i) => longStepLine(marker, i + 1)).join('\n');
 
 export const SCENARIOS = [
   {
@@ -360,22 +372,25 @@ export const SCENARIOS = [
   },
   {
     id: 'long-step',
-    title: 'A 120 KB agent message full of emoji: it is kept whole, its steps hold no half emoji, and Chat reads it back',
+    title: 'A 95 KB agent message full of emoji: it is kept whole, its steps hold no half emoji, and Chat reads it back',
     computers: 1,
     covers: ['the per-step index failing long agent steps (#1105, 2026-11-30)', 'jsonb refusing half a surrogate pair (#1105)', '/conversation 500 (2026-11-26)'],
     async run(s, ctx) {
-      const marker = `m${randomCode(8)}`;
-      const line = (n) => `${String(n).padStart(4, '0')} 😀 canary ${marker} lorem ipsum dolor sit amet consectetur adipiscing elit sed do 🚀🧪`;
+      const marker = `m${String(crypto.randomInt(1e6)).padStart(6, '0')}`;
+      const line = (n) => longStepLine(marker, n);
+      const { lines } = LONG_STEP;
+      const expected = longStepText(marker);
       const t = await s.step('create the task', () => task(s, ctx, 'Agents', { title: 'Long step',
-        prompt: `Reply, without using any tool, with exactly 1300 lines numbered 0001 to 1300, each line exactly:\n${line(1).replace(/^0001/, '<number>')}\nWrite every line in full: no ellipsis, no summary, nothing before or after.` }));
-      const reply = await s.step('the agent writes it', () => s.waitForReply(t.id, 'the 1300 lines', (text) => text.includes(line(1300)), { timeoutMs: 12 * 60_000 }));
+        prompt: `Reply, without using any tool, with exactly ${lines} lines numbered 0001 to ${String(lines).padStart(4, '0')}, each line exactly:\n${line(1).replace(/^0001/, '<number>')}\nWrite every line in full: no ellipsis, no summary, nothing before or after.` }));
+      const reply = await s.step('the agent writes it', () => s.waitForReply(t.id, `the ${lines} lines`, (text) => text.includes(line(lines)), { timeoutMs: 12 * 60_000 }));
       await s.step('the message is kept whole', async () => {
         const text = textOf(reply);
         const bytes = Buffer.byteLength(text);
-        if (bytes < 100_000) fail(`the kept message is ${bytes} bytes; the agent wrote over 100 KB`);
-        for (const n of [1, 650, 1300]) if (!text.includes(line(n))) fail(`the kept message lacks line ${n}`);
+        // Whole: as long as the lines asked for (an agent may slip a character, never a line).
+        if (bytes < Buffer.byteLength(expected) * 0.99) fail(`the kept message is ${bytes} bytes; the ${lines} lines are ${Buffer.byteLength(expected)}`);
+        for (const n of [1, lines / 2, lines]) if (!text.includes(line(n))) fail(`the kept message lacks line ${n}`);
         const messages = await s.conversation(t.id);
-        if (!agentMessages(messages).some((message) => textOf(message).includes(line(1300)))) fail('the conversation does not hold the whole message');
+        if (!agentMessages(messages).some((message) => textOf(message).includes(line(lines)))) fail('the conversation does not hold the whole message');
         return `${Math.round(bytes / 1024)} KB`;
       });
       await s.step('its steps read back, with no half emoji', async () => {
@@ -388,7 +403,7 @@ export const SCENARIOS = [
         const broken = parts.findIndex((part) => lone.test(part));
         if (broken >= 0) fail(`step ${broken + 1} of the message holds half an emoji`);
         const size = JSON.stringify(window).length;
-        if (size < 100_000) fail(`the steps window holds ${size} characters: the message's steps are missing or cut short`);
+        if (size < expected.length) fail(`the steps window holds ${size} characters, less than the message's ${expected.length}: its steps are missing or cut short`);
         return `${parts.length} message steps, window ${Math.round(size / 1024)} KB in ${Date.now() - started} ms`;
       });
     },
