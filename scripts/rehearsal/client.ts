@@ -168,8 +168,13 @@ async function view(session: Session, taskId: string): Promise<JsonObject> {
   return obj(await session.call('GET', `/api/tasks/${taskId}`));
 }
 
-const describeView = (task: JsonObject) =>
-  `stage=${str(task.stage)} status=${str(task.status)} waitingFor=${str(obj(task.waitingFor).kind) || '-'}`;
+// What a stuck task waits on, and why: a blocked one carries its error, a
+// wait its own words (a setup failure handed to a person says nothing else).
+const describeView = (task: JsonObject) => {
+  const waiting = obj(task.waitingFor);
+  const why = [str(waiting.summary), str(waiting.detail), str(task.error)].filter(Boolean).map((text) => text.slice(0, 600));
+  return `stage=${str(task.stage)} status=${str(task.status)} waitingFor=${str(waiting.kind) || '-'}${why.length ? ` — ${[...new Set(why)].join(' | ')}` : ''}`;
+};
 
 async function settle(session: Session, taskId: string, what: string, wanted: (task: JsonObject) => boolean,
   timeoutMs = 180_000): Promise<JsonObject> {
