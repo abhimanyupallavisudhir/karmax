@@ -333,6 +333,21 @@ export class PermissionRequests {
     });
   }
 
+  /** Ask more people: the summon an Avatār's undecided call leaves it to
+   * (KarmaxApi.settleAvatarCalls). Undefined when it no longer waits. */
+  async addRecipients(id: string, audience: string[], recipients: string[]): Promise<PermissionRequest | undefined> {
+    return this.store.transaction(async () => {
+      const request = (await this.lockedRequest(id));
+      if (!request || request.status !== 'pending' || request.dismissed) return undefined;
+      request.audience = [...new Set([...request.audience, ...audience])];
+      request.recipients = [...new Set([...request.recipients, ...recipients])];
+      (await this.save(request));
+      (await this.store.appendAudit({ principalId: 'system:avatar-call', action: 'permission.request.rerouted',
+        scopeKey: `project:${request.projectId}`, detail: { requestId: id, audience, recipients } }));
+      return request;
+    });
+  }
+
   async dismiss(id: string, by: string, claim?: string): Promise<PermissionRequest> {
     return this.store.transaction(async () => {
     const request = (await this.lockedRequest(id));
