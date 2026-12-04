@@ -447,7 +447,7 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
       const env = await this.env(item.repository, base, 'read', false);
       plan += `R[${i}]=${quote(env.RESTIC_REPOSITORY!)} T[${i}]=${quote(env.RESTIC_REST_PASSWORD!)} P[${i}]=${quote(env.RESTIC_PASSWORD!)}`
         + ` H[${i}]=${quote(env.RESTIC_KEY_HINT ?? '')} S[${i}]=${quote(item.snapshots.join(' '))} D[${i}]=${quote(item.path)}`
-        + ` F[${i}]=${item.file ? 1 : 0} W[${i}]=${item.readOnly ? 1 : 0}\n`;
+        + ` F[${i}]=${item.file ? 1 : 0} W[${i}]=${item.readOnly ? 1 : 0} O[${i}]=${item.overwrite && !item.file ? 1 : 0}\n`;
     }
     const written = await world.exec('bash', ['-c', 'umask 077; mkdir -p -- "$1" && cat > "$1/plan"', 'restore-plan', dir],
       { cwd: world.handle.root, input: plan, timeoutMs: 60_000 });
@@ -1396,7 +1396,10 @@ chmod +x "$t"; mv -f "$t" ${quote(relative)}`, 'restic-fetch', url, binary.sha25
 /** One place {@link ResticResources.restoreMany} restores: `snapshots` in
  * turn into `path` (an absolute world path), or, `file`, the one file the
  * snapshot holds put at `path`; then made read-only if `readOnly`. */
-export interface RestoreItem { repository: Repository; snapshots: string[]; path: string; file?: boolean; readOnly?: boolean }
+export interface RestoreItem { repository: Repository; snapshots: string[]; path: string; file?: boolean; readOnly?: boolean;
+  /** `path` already holds a copy of this resource (a ready image's, wiki features/ready-images):
+   * restore only the files that differ, and delete those the version lacks. */
+  overwrite?: boolean }
 
 /** `restore-many DIR RESTIC MAX CONNECTIONS`: restores the items of DIR/plan
  * (bash arrays: repository R, grant T, password P, key hint H, snapshots S,
@@ -1410,12 +1413,20 @@ const RESTORE_MANY = [
   `trap 'rm -rf -- "$d"' EXIT`,
   WORLD_TICKS_MS,
   'one() {',
-  '  local i=$1 t s e',
+  '  local i=$1 t s e o=()',
+  // Over an existing copy (a ready image's): writable again, then only what
+  // differs is written and what the version lacks deleted. A version in parts
+  // restores several snapshots into one place, so --delete would remove the
+  // earlier parts: such a copy is restored afresh instead.
+  '  if [ "${O[$i]}" = 1 ] && [ -e "${D[$i]}" ]; then',
+  '    set -- ${S[$i]}',
+  '    if [ $# -eq 1 ]; then chmod -R u+w -- "${D[$i]}" || return 1; o=(--overwrite if-changed --delete); else rm -rf -- "${D[$i]}" || return 1; fi',
+  '  fi',
   '  if [ "${F[$i]}" = 1 ]; then t="$d/$i.d"; rm -rf -- "$t"; else t=${D[$i]}; mkdir -p -- "$t" || return 1; fi',
   '  for s in ${S[$i]}; do',
   '    ( export RESTIC_REPOSITORY="${R[$i]}" RESTIC_REST_USERNAME=tavya RESTIC_REST_PASSWORD="${T[$i]}" RESTIC_PASSWORD="${P[$i]}"',
   '      [ -z "${H[$i]}" ] || export RESTIC_KEY_HINT="${H[$i]}"',
-  '      exec "$restic" restore "$s" --target "$t" --no-lock --json -o "rest.connections=$connections" ) || return $?',
+  '      exec "$restic" restore "$s" --target "$t" "${o[@]}" --no-lock --json -o "rest.connections=$connections" ) || return $?',
   '  done',
   '  if [ "${F[$i]}" = 1 ]; then',
   '    shopt -s dotglob nullglob; e=("$t"/*)',

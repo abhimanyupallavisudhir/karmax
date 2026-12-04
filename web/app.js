@@ -26720,7 +26720,9 @@ async function hydrateProjectEnvironment(proj) {
   const box = $('#project-environment-box'); if (!box || S.projectId !== proj.id) return;
   const renderIsCurrent = beginAsyncElementRender(box);
   try {
-    const { spec, digest, builds, repositories = [] } = await api(`/api/projects/${proj.id}/environment`);
+    const [{ spec, digest, builds, repositories = [] }, { images: readyImages = [] }] = await Promise.all([
+      api(`/api/projects/${proj.id}/environment`),
+      api(`/api/projects/${proj.id}/environment/ready-image`).catch(() => ({ images: [] }))]);
     const installRepos = [...new Set([...repositories, ...Object.keys(spec?.install || {})])];
     const build = (record) => `<div class="queue-item"><div style="flex:1"><b>${esc(record.provider)}</b> <span class="chip">${record.status === 'ready' ? '🟢 ready' : record.status === 'building' ? '⏳ building' : '🔴 failed'}</span> <span class="chip"${record.stale ? ' title="Built on an older base image. Rebuild to use it."' : ''}>${esc(record.digest.slice(0, 8))}${(digest && record.digest !== digest) || record.stale ? ' · stale' : ''}</span>${record.ref && record.ref !== 'host' ? ` <span class="chip">${esc(record.ref)}</span>` : ''}<div class="task-sub">${record.error ? esc(record.error) : ''}</div></div>${record.status === 'building' ? `<button class="btn sm" data-environment-recover="${esc(record.recoveryRevision)}">Recover abandoned build…</button>` : ''}</div>`;
     if (!renderIsCurrent()) return;
@@ -26741,7 +26743,16 @@ async function hydrateProjectEnvironment(proj) {
         <label class="switch form-row wide"><input id="environment-docker" type="checkbox" ${spec?.includeDocker ? 'checked' : ''}><span><b>Include Docker ${policyTip('Needed when per-task services run as containers.')}</b></span></label>
       </div>
       <div class="project-form-actions"><button class="btn sm" id="environment-save" data-unsaved-save>Save recipe</button><button class="btn sm primary" id="environment-build">Build now</button></div>
+      ${readyImagesHtml(readyImages)}
       ${builds.length ? `<div class="section-h">Builds</div>${builds.map(build).join('')}` : ''}`;
+    box.querySelectorAll('[data-ready-image-rebuild]').forEach((button) => button.addEventListener('click', async () => {
+      button.disabled = true;
+      try {
+        await api(`/api/projects/${proj.id}/environment/ready-image/rebuild`, { method: 'POST',
+          body: JSON.stringify({ provider: button.dataset.readyImageRebuild }) });
+        toast('Rebuilding within a minute'); await hydrateProjectEnvironment(proj);
+      } catch (error) { toast(error.message, true); button.disabled = false; }
+    }));
     box.querySelectorAll('[data-environment-recover]').forEach(button => button.addEventListener('click', async () => {
       const record = builds.find(build => build.recoveryRevision === button.dataset.environmentRecover);
       if (!record) return;
@@ -26798,6 +26809,28 @@ async function hydrateProjectEnvironment(proj) {
   } catch (error) { if (renderIsCurrent()) paneError(box, error, () => hydrateProjectEnvironment(proj)); }
 }
 
+
+/** Ready images (wiki features/ready-images): one row per provider — when it was built, its size, Rebuild. */
+function readyImagesHtml(images) {
+  if (!images.length) return '';
+  const providerName = (provider) => ({ e2b: 'E2B', daytona: 'Daytona' })[provider] || provider;
+  const machine = (shape = {}) => `${shape.cpu ?? 2} CPU · ${Math.round((shape.memoryMb ?? 2048) / 102.4) / 10} GB`;
+  const ago = (at) => { const minutes = Math.max(0, Math.round((Date.now() - at) / 60_000));
+    return minutes < 60 ? `${minutes} min ago` : minutes < 2880 ? `${Math.round(minutes / 60)} h ago` : `${Math.round(minutes / 1440)} d ago`; };
+  const row = (image) => {
+    const ready = image.ready, building = image.building, failure = image.lastFailure;
+    const facts = ready ? [`built ${ago(ready.readyAt)}`, machine(ready.shape), ...(ready.bytes ? [formatBytes(ready.bytes)] : []), providerName(image.provider)]
+      : [building ? 'building…' : failure ? 'build failed' : 'not built yet', providerName(image.provider)];
+    const why = [ready?.reason && `Built for: ${ready.reason}${ready.seconds ? ` (${ready.seconds} s)` : ''}`,
+      building && ready && 'A newer one is building', failure && `Last build failed: ${failure.error || 'unknown error'}`,
+      image.due && `Rebuilds soon: ${image.due}`, !image.enabled && 'Off: needs Early access and your own account for this provider']
+      .filter(Boolean).join('\n');
+    return `<div class="setting-row"><div class="setting-label">Ready image ${policyTip('New tasks start from a snapshot of a set-up computer and fetch only what changed. Rebuilt when dependencies, setup or data change, and nightly.')}</div>
+      <div class="setting-value setting-muted ready-image-facts"${why ? ` title="${esc(why)}"` : ''}>${esc(facts.join(' · '))}</div>
+      <div class="setting-actions"><button class="btn sm" data-ready-image-rebuild="${esc(image.provider)}"${building || !image.enabled ? ' disabled' : ''}>Rebuild</button></div></div>`;
+  };
+  return `<div class="setting-rows">${images.map(row).join('')}</div>`;
+}
 
 async function uploadResourceFiles(projectId, resourceId, files, progress) {
   const upload = await api(`/api/projects/${encodeURIComponent(projectId)}/resources/${encodeURIComponent(resourceId)}/uploads`, { method: 'POST' });

@@ -5578,6 +5578,18 @@ export class Gateway {
       }
 
       // Environment recipe, repo-derived proposal, and immutable provider build.
+      // Ready images (wiki features/ready-images): what the project has, and Rebuild.
+      const readyImage = p.match(/^\/api\/projects\/([^/]+)\/environment\/ready-image(\/rebuild)?$/);
+      if (readyImage && ((method === 'GET' && !readyImage[2]) || (method === 'POST' && readyImage[2]))) {
+        try {
+          if (method === 'GET') return this.json(res, 200, await api.readyImageStatus(token, readyImage[1]!));
+          const body = await this.body(req);
+          return this.json(res, 200, await api.rebuildReadyImage(token, readyImage[1]!, typeof body.provider === 'string' ? body.provider : undefined));
+        } catch (e) {
+          const status = (e as { status?: number })?.status;
+          return this.json(res, status === 403 || status === 404 ? status : 400, { error: e instanceof Error ? e.message : String(e) });
+        }
+      }
       const projectEnvironment = p.match(/^\/api\/projects\/([^/]+)\/environment(?:\/(proposal|build(?:\/recover)?))?$/);
       if (projectEnvironment && ['GET', 'PUT', 'POST'].includes(method)) {
         const project = (await store.getProject(projectEnvironment[1]!));

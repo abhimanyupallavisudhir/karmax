@@ -144,6 +144,7 @@ import { agentHistoryArchive, type AgentHistoryArchive, type AgentHistoryRow } f
 import { noteExternalEffect } from './transaction-effects.js';
 import { STEP_ID_MAX_BYTES, type AgentStep, type StepTurn } from '../domain/agent-steps.js';
 import { WORLD_USAGE_TABLE, WORLD_USAGE_TABLES } from './world-usage.js';
+import { READY_IMAGE_TABLES, READY_IMAGE_TABLE_NAMES } from './ready-images.js';
 import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, countSteps, countTurns, eventTurns, mergeCountedSteps, postgresStepTriggers,
   sqliteStepTriggers, stepOf, turnOf } from './agent-steps.js';
 import type { SiteAnalyticsCount, SiteAnalyticsRow, SiteVisitorMark } from '../domain/site-analytics.js';
@@ -601,6 +602,8 @@ export class Store {
     await this.db.exec(AGENT_STEP_TABLES);
     // What each world used at most: Auto sizes new tasks from it (store/world-usage.ts).
     await this.db.exec(WORLD_USAGE_TABLES);
+    // Each project's ready images and the plan of the next (store/ready-images.ts).
+    await this.db.exec(READY_IMAGE_TABLES);
     if (this.db.dialect === 'postgres') {
       const { functions, triggers } = postgresStepTriggers();
       for (const sql of functions) await this.db.exec(sql);
@@ -2420,6 +2423,8 @@ export class Store {
       (await deleteRows(this.db, 'inbox', 'id', authorizationInboxIds));
       (await this.db.prepare('DELETE FROM project_event_claims WHERE eventId IN (SELECT id FROM project_events WHERE projectId=?)').run(id));
       (await this.db.prepare('DELETE FROM project_events WHERE projectId=?').run(id));
+      // Its ready images' snapshots are deleted at the provider by the sweep, which finds them by name (world/ready-images.ts).
+      for (const table of READY_IMAGE_TABLE_NAMES) (await this.db.prepare(`DELETE FROM ${table} WHERE projectId=?`).run(id));
       (await this.db.prepare('DELETE FROM keyed_runs WHERE projectId=?').run(id));
       (await this.db.prepare('DELETE FROM task_follows WHERE projectId=?').run(id));
       // Incoming webhooks (src/integrations/incoming-webhooks.ts). CASE keeps
@@ -3390,6 +3395,7 @@ export class Store {
       (await deleteRows(this.db, 'world_instances', 'worldId', taskIds));
       (await deleteRows(this.db, 'task_intents', 'id', intentIds));
       (await deleteRows(this.db, 'settings', 'scopeKey', projectSettingKeys));
+      for (const table of READY_IMAGE_TABLE_NAMES) (await deleteRows(this.db, table, 'projectId', projectIds));
       (await deleteRows(this.db, 'cards', 'scopeId', [organizationId, ...projectIds]));
       (await this.db.prepare('DELETE FROM project_event_claims WHERE eventId IN (SELECT id FROM project_events WHERE organizationId=?)').run(organizationId));
       (await this.db.prepare('DELETE FROM project_events WHERE organizationId=?').run(organizationId));

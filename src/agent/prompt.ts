@@ -258,13 +258,26 @@ You are a sub-task of task ${parentTaskId}, which answers your questions and rev
 function describeEnvironment(world: WorldHandle): string {
   if (!world.meta?.projectId) return '';
   const installs = Array.isArray(world.meta.environmentInstall)
-    ? world.meta.environmentInstall as Array<{ root: string; commands: string[] }> : [];
+    ? world.meta.environmentInstall as Array<{ repository?: string; root: string; commands: string[] }> : [];
   if (!installs.length) return 'This project has no install commands in Project Settings → Environment, so nothing beyond its '
     + 'environment image is installed for you. If every task needs a step (dependencies, browsers, CLIs), work around it, then suggest '
     + 'the exact command to add there in your final response.';
-  return 'These are this project\'s install commands from Project Settings → Environment. They are not run for you: '
+  // A world made from the project's ready image whose dependency files are the
+  // ones the image installed (wiki features/ready-images). Only this world's:
+  // a restored one has no Git-ignored files, so its installs must run again.
+  const image = world.meta.readyImage as { generation?: number; installed?: string[] } | undefined;
+  const ran = new Set(image && image.generation === (world.generation ?? 1) ? image.installed ?? [] : []);
+  const done = installs.filter((entry) => entry.repository && ran.has(entry.repository));
+  const todo = installs.filter((entry) => !done.includes(entry));
+  const command = (entry: { root: string; commands: string[] }) => `in ${entry.root} \`${entry.commands.join(' && ')}\``;
+  const already = done.length ? `These already ran in this computer's ready image, on the same dependency files as your base branch, so skip them `
+    + `unless you change those files: ${done.map(command).join('; ')}. ` : '';
+  if (!todo.length) return 'These are this project\'s install commands from Project Settings → Environment. ' + already
+    + 'When something is missing (a dependency, browser or CLI), run the command that covers it again; only a step that every task needs '
+    + 'and these commands lack belongs in your final response, as the exact command to add to Project Settings → Environment.';
+  return 'These are this project\'s install commands from Project Settings → Environment. ' + already + 'They are not run for you: '
     + 'before building or running tests, run all of them yourself, once per task: '
-    + installs.map((entry) => `in ${entry.root} run \`${entry.commands.join(' && ')}\``).join('; ') + '. '
+    + todo.map((entry) => `in ${entry.root} run \`${entry.commands.join(' && ')}\``).join('; ') + '. '
     + 'When something is missing (a dependency, browser or CLI), first check whether a command above covers it and you skipped or '
     + 'shortened it; if so, run it. Only a step that every task needs and these commands lack belongs in your final response, '
     + 'as the exact command to add to Project Settings → Environment.';

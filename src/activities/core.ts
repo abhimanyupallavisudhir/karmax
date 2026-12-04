@@ -456,6 +456,8 @@ export interface CoreActivityDeps {
   /** Where the subscription-login turns of tasks without a computer run their
    * CLI (src/agent/login-sandbox.ts); by default on `providerConnections`. */
   loginSandboxes?: LoginSandboxes;
+  /** Each project's ready image, which a new world may start from (wiki features/ready-images). */
+  readyImages?: import('../world/ready-images.js').ReadyImages;
   /** The organization's provider accounts, which judge a sub-task's Computer. */
   providerConnections?: import('../platform/agent-params.js').ComputerChecks & Partial<RouterConnections>
     & { funding?(organizationId: string | undefined, provider: string): Promise<'managed' | 'own' | undefined> };
@@ -2853,10 +2855,22 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             throw capacityFailure(error) ?? error;
           }
         }
+        // The project's ready image (wiki features/ready-images): what this
+        // world will look like is the plan of the next one; whether it may
+        // start from the current one, or why not, is recorded either way.
+        const readyPlan = { sources: worldSources, bases: Object.fromEntries(worldSources.map((source) =>
+          [source, repositoryBranches[source]?.base ?? args.base])), ...(args.multiPr ? { nested: true } : {}) };
+        if (remote && projectId && deps.readyImages && !forkSource && !childStack)
+          await deps.readyImages.recordPlan({ projectId, organizationId, provider: kind, plan: readyPlan }).catch(() => undefined);
+        const readyChoice = remote && projectId && project && deps.readyImages ? await deps.readyImages.choose({ projectId,
+          organizationId, provider: kind, shape: machineShape(sized), flavor: executionConfig?.environment?.flavor,
+          environment: environmentSelection.spec ?? undefined, plan: readyPlan, fork: Boolean(forkSource) })
+          .catch(() => undefined) : undefined;
         // Keep provisioning and durable registration in the same transition as
         // allocation. The orphan reaper must not mistake an in-flight replacement
-        // for a duplicate of the previously registered sandbox.
-        const provision = async () => {
+        // for a duplicate of the previously registered sandbox. With a ready
+        // image, a failure keeps the lease: the world is made again without it.
+        const provision = async (image?: import('../store/ready-images.js').ReadyImage) => {
           let world: World;
           const generation = (((await store.currentWorld(args.taskId))?.generation ?? 0) + 1);
           try {
@@ -2883,11 +2897,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               ...(Object.keys(repositoryAuthorities).length ? { repositoryAuthorities } : {}),
               ...(Object.keys(repositoryOrigins).length ? { repositoryOrigins } : {}),
               network: executionConfig?.network,
-              environment: environmentSelection.environment,
+              environment: image?.ref ? { ...environmentSelection.environment, snapshot: image.ref } : environmentSelection.environment,
+              ...(image ? { readyImage: { repos: image.detail.repos.map((repo) => ({ source: repo.source, root: repo.root })) } } : {}),
               resources: sized?.resources,
             });
           } catch (error) {
-            if (acquired) (await deps.runners?.release(acquired.leaseId, kind));
+            if (acquired && !image) (await deps.runners?.release(acquired.leaseId, kind));
             stopCancellationHeartbeat();
             if (remote && isTransportError(error)) {
               const full = capacityFailure(error);
@@ -2953,17 +2968,25 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               'The source task worked on before this fork started, so its files are from after the message it forks from.'];
             if (forkSource?.files?.kind === 'commits')
               world.handle.warnings = [...(world.handle.warnings ?? []), ...await resetForkCommits(world, forkSource.files.commits)];
+            if (image) await deps.readyImages!.tidy(world, image);
             if (projectId && deps.resources) {
               activitySignal?.throwIfAborted();
               world.handle = await timed('world.resources', () => deps.resources!.materialize(projectId, args.taskId, world, generation, setupRevisions,
-                { signal: activitySignal, clock }));
+                { signal: activitySignal, clock, ...(image ? { overImage: image.detail.resources } : {}) }));
             }
             if (projectId) {
               activitySignal?.throwIfAborted();
+              // A ready image ran setup already.
               const runtime = await activateProjectRuntime({ world, store, projectId, taskId: args.taskId,
-                selection: environmentSelection, resources: deps.resources, services: forkCheckpoint?.services, runSetupIfUnbuilt: true });
+                selection: image ? { ...environmentSelection, built: true } : environmentSelection, resources: deps.resources,
+                services: forkCheckpoint?.services, runSetupIfUnbuilt: true });
               world.handle = runtime.handle;
               for (const warning of runtime.warnings) (await record(args.taskId, 'world.warning', { warning }));
+            }
+            if (image) {
+              const used = await deps.readyImages!.used(world, image);
+              world.handle = used.handle;
+              (await record(args.taskId, 'world.ready-image', used.event));
             }
             if (profile) world.handle.meta = { ...world.handle.meta,
               gitProfile: profile.name, gitProfileScope: gitBinding.scope };
@@ -3004,15 +3027,34 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             await deps.resources?.release(world.handle, world).catch(() => undefined);
             await destroyWorldServices(args.taskId, world).catch(() => undefined);
             await world.destroy().catch(() => undefined);
-            if (acquired) (await deps.runners?.release(acquired.leaseId, kind));
+            if (acquired && !image) (await deps.runners?.release(acquired.leaseId, kind));
             stopCancellationHeartbeat();
             throw error;
           }
           stopCancellationHeartbeat();
           return world.handle;
         };
+        /** From the ready image if it may; anything that goes wrong there makes the world as always. */
+        const provisionReady = async (): Promise<WorldHandle> => {
+          const image = readyChoice?.image;
+          if (!image) {
+            if (readyChoice?.reason) (await record(args.taskId, 'world.ready-image', { used: false, reason: readyChoice.reason }));
+            return provision();
+          }
+          try { return await provision(image); }
+          catch (error) {
+            if (activitySignal?.aborted || capacityFailure(error)) {
+              if (acquired) (await deps.runners?.release(acquired.leaseId, kind));
+              throw error;
+            }
+            const reason = await deps.readyImages!.failed(image, error);
+            (await record(args.taskId, 'world.ready-image', { used: false, imageId: image.id, reason }));
+            startCancellationHeartbeat(kind);
+            return provision();
+          }
+        };
         try {
-          return await (worlds.withOperation ? worlds.withOperation(args.taskId, provision) : provision());
+          return await (worlds.withOperation ? worlds.withOperation(args.taskId, provisionReady) : provisionReady());
         } finally { stopCancellationHeartbeat(); }
       };
       if (!routed) {

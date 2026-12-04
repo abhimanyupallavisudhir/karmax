@@ -37,6 +37,11 @@ export function flagTermsTip(flag: Pick<FeatureFlag, 'terms'>): string | undefin
  * (provider-registry.ts `planFlag`).
  */
 export const FEATURE_FLAGS: Record<string, FeatureFlag> = {
+  'ready-images': {
+    title: 'Ready images',
+    description: 'New tasks start from a snapshot of a set-up computer — repositories cloned, install commands run, project data restored — kept per project on your own E2B account.',
+    stage: 'early',
+  },
   'supergrok-login': {
     title: 'SuperGrok sign-in',
     description: 'Add a SuperGrok or X Premium subscription in Settings → Agents and run Grok models on it.',

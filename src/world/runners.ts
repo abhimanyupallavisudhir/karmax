@@ -308,6 +308,10 @@ export class WorldLifecycleManager {
    * spared by the orphan reaper while their task lives. Set where they are made. */
   loginSandboxes?: import('../agent/login-sandbox.js').LoginSandboxes;
 
+  /** Each project's ready image (wiki features/ready-images): its builds start
+   * and end here, and the orphan reaper spares a builder's machine. */
+  readyImages?: import('./ready-images.js').ReadyImages;
+
   /** Ask a task waiting for a machine to try again now (its workflow's Retry);
    * false when it is not waiting for one. Set where the workflow client is. */
   retry?: (taskId: string) => Promise<boolean>;
@@ -488,6 +492,7 @@ export class WorldLifecycleManager {
       if (probedAt < now - Math.max(2 * reconcileAfter, 60_000)) { this.probedAt.delete(key); this.strayRunning.delete(key); }
     if (this.loginSandboxes) await this.step('login sandboxes', async () => { await this.loginSandboxes!.housekeep(); });
     await this.step('orphan sandboxes', () => this.reapOrphanSandboxes());
+    if (this.readyImages) await this.step('ready images', () => this.readyImages!.housekeep());
     await this.step('provider upkeep', () => this.housekeepProviders());
     let hibernated = 0;
     const parked = await this.store.listWorldInstances('parked');
@@ -969,6 +974,8 @@ export class WorldLifecycleManager {
             if (task && !duplicate) return;
             // A task without a computer's login sandbox, or one pooled for the next, is no world of its own (login-sandbox.ts).
             if (await this.loginSandboxes?.protects(taskId, sandbox.matches)) return;
+            // A ready image's builder while its build runs (ready-images.ts); a lost build's is reaped.
+            if (await this.readyImages?.protects(taskId)) return;
             try {
               await sandbox.destroy();
               (await this.store.appendAudit({ principalId: 'system:lifecycle', action: 'world.orphanReaped',

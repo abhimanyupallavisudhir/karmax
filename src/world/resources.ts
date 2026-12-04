@@ -533,7 +533,9 @@ export class ProjectResourceService {
   /** Materialize all enabled project defaults into a newly-created generation.
    * The caller must select the agent workdir before resolving path targets. */
   async materialize(projectId: string, taskId: string, world: World, generation = world.handle.generation ?? 1,
-    revisions: Record<string, string | undefined> = {}, options: { signal?: AbortSignal; clock?: SetupTime } = {}): Promise<WorldHandle> {
+    revisions: Record<string, string | undefined> = {}, options: { signal?: AbortSignal; clock?: SetupTime;
+      /** Copies a ready image already holds (wiki features/ready-images): restored on top, only what differs. */
+      overImage?: Record<string, { target: string }> } = {}): Promise<WorldHandle> {
     const ephemeralPaths = new Set<string>(Array.isArray(world.handle.meta?.ephemeralPaths)
       ? world.handle.meta!.ephemeralPaths as string[] : []);
     const projections: Record<string, { target: string; revisionId?: string; access: string; onDemand?: true; name?: string;
@@ -644,6 +646,10 @@ export class ProjectResourceService {
       const { attachment, target, revision } = entry;
       try {
         options.signal?.throwIfAborted();
+        // A ready image never holds one (materializeImage): a copy there is stale, so it starts afresh.
+        if (options.overImage?.[attachment.id] && target !== '.')
+          await world.exec('bash', ['-c', 'chmod -R u+w -- "$1" 2>/dev/null; rm -rf -- "$1"', 'fresh', path.posix.join(world.handle.root, target)],
+            { cwd: world.handle.root });
         await announce(entry, Date.now());
         const began = performance.now();
         const relativeOf = (file: string) => fileShaped(attachment) ? target : target === '.' ? file : `${target}/${file}`;
@@ -665,7 +671,8 @@ export class ProjectResourceService {
         const ref = storedRef(entry.revision);
         return { repository: this.restic.of(entry.attachment, entry.revision), path: path.posix.join(world.handle.root, entry.target),
           snapshots: ref.snapshot ? [ref.snapshot] : Object.values(ref.parts ?? {}).map((part) => part.snapshot),
-          file: fileShaped(entry.attachment), readOnly: entry.attachment.access === 'read' };
+          file: fileShaped(entry.attachment), readOnly: entry.attachment.access === 'read',
+          ...(options.overImage?.[entry.attachment.id]?.target === entry.target ? { overwrite: true } : {}) };
       }), { key: `restore:${generation}`, hostConcurrency: HOST_RESTORES_AT_ONCE,
         checkContinue: async () => { options.signal?.throwIfAborted(); },
         started: (index, at) => announce(restic[index]!, at),
@@ -700,6 +707,47 @@ export class ProjectResourceService {
       ...(Object.keys(projections).length ? { resourceProjections: projections } : {}) } };
     await this.writeSecretFiles(world, false);
     return world.handle;
+  }
+
+  /**
+   * A ready image's copy of the project's data (wiki features/ready-images):
+   * every resource a new world restores in full — restic versions, not
+   * on-demand ones or secrets, which never go into an image — at its current
+   * version, into the place a task world has it. A resource restored into the
+   * world's root, or nested in another's place, is left to each task: only a
+   * place of its own can be brought up to date on top of an image (restored
+   * with `--delete`) without touching anything else. No leases or events: no
+   * task uses it, and a version pruned meanwhile only fails this build.
+   */
+  async materializeImage(projectId: string, world: World, options: { signal?: AbortSignal } = {}):
+    Promise<Record<string, { revisionId: string; target: string; bytes: number }>> {
+    const candidates: Array<{ attachment: ResourceAttachment; target: string; revision: ResourceRevision }> = [];
+    for (const attachment of await this.store.listResourceAttachments(projectId)) {
+      if (isSecretLike(attachment) || !isSnapshotDriver(attachment.driver) || onDemand(attachment) || !attachment.currentRevisionId) continue;
+      if (absentRepository(world.handle, attachment) || attachment.target.kind !== 'path') continue;
+      const target = worldLocationPath(world.handle, attachment.target);
+      if (!target || target === '.' || target.startsWith('..')) continue;
+      const revision = await this.store.getResourceRevision(attachment.currentRevisionId);
+      if (!revision || revision.engine !== RESTIC_ENGINE) continue;
+      candidates.push({ attachment, target, revision });
+    }
+    const inside = (a: string, b: string) => a === b || a.startsWith(`${b}/`);
+    const own = candidates.filter((entry) => !candidates.some((other) => other !== entry
+      && (inside(entry.target, other.target) || inside(other.target, entry.target))));
+    if (!own.length) return {};
+    await ensureWorldExcluded(world, own.map((entry) => entry.target));
+    let failure: Error | undefined;
+    await this.restic.restoreMany(world, own.map((entry) => {
+      const ref = storedRef(entry.revision);
+      return { repository: this.restic.of(entry.attachment, entry.revision), path: path.posix.join(world.handle.root, entry.target),
+        snapshots: ref.snapshot ? [ref.snapshot] : Object.values(ref.parts ?? {}).map((part) => part.snapshot),
+        file: fileShaped(entry.attachment), readOnly: entry.attachment.access === 'read' };
+    }), { key: `image:${world.handle.id}`, hostConcurrency: HOST_RESTORES_AT_ONCE,
+      checkContinue: async () => { options.signal?.throwIfAborted(); },
+      started: async () => {}, finished: async (_index, _ms, error) => { failure ??= error; } });
+    if (failure) throw failure;
+    return Object.fromEntries(own.map((entry) => [entry.attachment.id,
+      { revisionId: entry.revision.id, target: entry.target, bytes: Math.max(0, Number(entry.revision.bytes) || 0) }]));
   }
 
   /** An on-demand resource in a new world: the parts this task held when it
