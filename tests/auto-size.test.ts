@@ -137,6 +137,17 @@ describe.each(storeBackends)('world usage records ($name)', ({ open }) => {
     await store.close();
   });
 
+  it('never sizes past a self-hosted runner pool that holds less', async () => {
+    const store = await open();
+    const project = await store.createProject('Pool', { worldProvider: 'e2b' }, 'org_personal');
+    await store.createRunnerPool({ id: 'tiny', organizationId: 'org_personal', name: 'Tiny', provider: 'e2b', mode: 'managed',
+      capacity: { activeWorlds: 1, cpu: 2, memoryMb: 2048, gpu: 0 }, enabled: true });
+    const sized = await fillAutoSize(store, { project, taskId: 't', config: { worldProvider: 'e2b', runnerPoolId: 'tiny', resources: {} } });
+    expect(sized.config.resources).toEqual({ cpu: 2, memoryMb: 2048 });
+    expect(sized.auto?.reason).toBe('2 GB, the most its runner pool holds');
+    await store.close();
+  });
+
   it('fills the sizes nobody chose, keeps a world\'s own, and moves it up when it runs out', async () => {
     const store = await open();
     const project = { id: 'proj_auto' };

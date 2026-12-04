@@ -1,5 +1,5 @@
 import { AUTO_SIZE, autoDimensions, estimateComputer, sizeUp, type AutoSizeMeta } from '../domain/auto-size.js';
-import { isCloudProvider, machineShape, describeMachine, type MachineShape } from '../domain/computer.js';
+import { LOCAL_WORLD_KINDS, isCloudProvider, machineShape, describeMachine, type MachineShape } from '../domain/computer.js';
 import type { ComputerLimits } from '../domain/computer-limits.js';
 import type { Project, ProjectConfig } from '../domain/types.js';
 import type { Store } from '../store/db.js';
@@ -80,8 +80,26 @@ export async function fillAutoSize<T extends Partial<ProjectConfig>>(store: Stor
     }
     if (raised) auto = { ...auto, reason: bump.reason };
   }
+  // A runner pool with a fixed capacity (self-hosted) holds no world bigger
+  // than itself: Auto never asks for more than it would admit.
+  const pool = await poolLimits(store, config.runnerPoolId);
+  for (const key of ['cpu', 'memoryMb'] as const)
+    if (pool?.[key] != null && filled[key] != null && filled[key]! > pool[key]!) {
+      filled[key] = pool[key];
+      if (key === 'memoryMb') auto = { ...auto, reason: `${Math.round((pool.memoryMb! / 1024) * 10) / 10} GB, the most its runner pool holds` };
+    }
   if (!Object.keys(filled).length) return { config };
   return { config: { ...config, resources: { ...config.resources, ...filled } }, auto };
+}
+
+/** The most one world may have in a configured runner pool whose capacity is
+ * enforced (src/store/db.ts requestWorldLease: not a hosted customer world). */
+async function poolLimits(store: Store, runnerPoolId: string | undefined): Promise<ComputerLimits | undefined> {
+  if (!runnerPoolId) return undefined;
+  const pool = await store.getRunnerPool(runnerPoolId).catch(() => undefined);
+  if (!pool?.enabled) return undefined;
+  if (store.hosted && !LOCAL_WORLD_KINDS.includes(pool.provider) && (pool.mode === 'customer' || pool.mode === 'managed')) return undefined;
+  return { cpu: pool.capacity.cpu, memoryMb: pool.capacity.memoryMb };
 }
 
 /**
