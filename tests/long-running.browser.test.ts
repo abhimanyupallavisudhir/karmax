@@ -90,8 +90,10 @@ it('shows, edits and follows a long-running task\'s Notes, its mode and its new-
     if (screenshots) await page.locator('#tp-rail').screenshot({ path: path.join(screenshots, 'long-running-notes.png') });
 
     // The mode switches off from the card, which goes (the Notes stay in the
-    // wiki); the rail's Long-running link switches it back on.
-    await card.locator('#long-running-toggle').uncheck();
+    // wiki); the rail's Long-running link switches it back on. A click, not
+    // uncheck(): the switch's own effect removes it, so there is no box left
+    // for uncheck() to confirm (CI #3719 timed out waiting for one).
+    await card.locator('#long-running-toggle').click();
     await expect.poll(async () => (await store.getTask(task.id))?.params.longRunning).toBe(false);
     await card.waitFor({ state: 'detached' });
     await page.locator('#long-running-on').click();
