@@ -27408,13 +27408,15 @@ async function hydrateProjectEnvironment(proj) {
 /** Ready images (wiki features/ready-images): one row per provider — when it was built, its size, Rebuild. */
 function readyImagesHtml(images) {
   if (!images.length) return '';
-  const providerName = (provider) => ({ e2b: 'E2B', daytona: 'Daytona' })[provider] || provider;
-  const machine = (shape = {}) => `${shape.cpu ?? 2} CPU · ${Math.round((shape.memoryMb ?? 2048) / 102.4) / 10} GB`;
+  const providerName = (provider) => ({ e2b: 'E2B', daytona: 'Daytona', agent37: 'Agent37' })[provider] || provider;
+  // An image whose disk is a floor (Agent37) starts any machine with at least that disk.
+  const machine = (shape = {}, fit) => fit === 'disk-floor' && shape.diskGb ? `≥ ${shape.diskGb} GB disk`
+    : `${shape.cpu ?? 2} CPU · ${Math.round((shape.memoryMb ?? 2048) / 102.4) / 10} GB`;
   const ago = (at) => { const minutes = Math.max(0, Math.round((Date.now() - at) / 60_000));
     return minutes < 60 ? `${minutes} min ago` : minutes < 2880 ? `${Math.round(minutes / 60)} h ago` : `${Math.round(minutes / 1440)} d ago`; };
   const row = (image) => {
     const ready = image.ready, building = image.building, failure = image.lastFailure;
-    const facts = ready ? [`built ${ago(ready.readyAt)}`, machine(ready.shape), providerName(image.provider)]
+    const facts = ready ? [`built ${ago(ready.readyAt)}`, machine(ready.shape, image.fit), providerName(image.provider)]
       : [building ? 'building…' : failure ? 'build failed' : 'not built yet', providerName(image.provider)];
     const why = [ready?.reason && `Built for: ${ready.reason}${ready.seconds ? ` (${ready.seconds} s)` : ''}`,
       ready?.bytes && `Holds ${formatBytes(ready.bytes)}`,

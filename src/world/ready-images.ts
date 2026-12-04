@@ -2,7 +2,7 @@ import path from 'node:path';
 import type { Store } from '../store/db.js';
 import type { ProjectEnvironmentSpec, Repository } from '../domain/types.js';
 import { isAnyProvider, machineShape, describeMachine, type MachineShape } from '../domain/computer.js';
-import { computerLimits, diskHolding, type ComputerLimits } from '../domain/computer-limits.js';
+import { computerLimits, diskHolding, providerDefaults, readyImageFit, type ComputerLimits } from '../domain/computer-limits.js';
 import { MANAGED_COMPUTE } from './connections.js';
 import {
   READY_IMAGE_ACTIVE_MS, READY_IMAGE_BUILD_LIMIT_MS, READY_IMAGE_BUILD_STALE_MS, READY_IMAGE_HISTORY, READY_IMAGE_MAX_AGE_MS,
@@ -118,11 +118,13 @@ export class ReadyImages {
       await this.due(request.projectId, request.provider, 'the project\'s repositories changed');
       return { reason: 'the project\'s repositories changed since its ready image was built' };
     }
-    const mismatch = shapeMismatch(image.shape, request.shape);
+    // Exactly its size, or (Agent37) any machine with at least its disk: the provider's rule.
+    const mismatch = shapeMismatch(image.shape, request.shape, request.provider);
     if (mismatch) {
-      // A task sized as Auto sizes the project now: the next image is built at that size.
+      // A task sized as Auto sizes the project now, and the image does not fit
+      // that size: the next image is built at it.
       const wanted = await this.desiredShape(request.projectId, request.provider).catch(() => undefined);
-      if (wanted && !shapeMismatch(wanted, request.shape) && shapeMismatch(wanted, image.shape))
+      if (wanted && !shapeMismatch(wanted, request.shape, request.provider) && shapeMismatch(image.shape, wanted, request.provider))
         await this.due(request.projectId, request.provider, `this project's computers are now ${describeMachine(wanted)}`);
       return { reason: mismatch };
     }
@@ -158,6 +160,8 @@ export class ReadyImages {
       if (!same && hash && repo.base === was.base)
         await this.due(image.projectId, image.provider, `dependencies changed on ${was.base} in ${repo.name}`);
     }
+    // A VM made from an image built before tavya's machine provisioning changed ran it again.
+    if (world.handle.meta?.reprovisioned) await this.due(image.projectId, image.provider, 'tavya\'s machine provisioning changed');
     world.handle.meta = { ...world.handle.meta, readyImage: { id: image.id, generation: world.handle.generation ?? 1,
       builtAt: image.readyAt ?? image.createdAt, installed } };
     return { handle: world.handle, event: { used: true, imageId: image.id, provider: image.provider,
@@ -185,7 +189,9 @@ export class ReadyImages {
   /** World setup could not use `image` (it failed on top of it): a new one is due, and a vanished snapshot is forgotten. */
   async failed(image: ReadyImage, error: unknown): Promise<string> {
     const message = error instanceof Error ? error.message : String(error);
-    if (/not.?found|does not exist|404/i.test(message) && /template|snapshot|sandbox/i.test(message)) await deletedReadyImage(this.db, image.id, this.now());
+    // E2B: "404 … not found"; Agent37: `Unknown template "…"` (or revision).
+    if (/not.?found|does not exist|404|unknown (template|revision)/i.test(message) && /template|snapshot|sandbox/i.test(message))
+      await deletedReadyImage(this.db, image.id, this.now());
     await this.due(image.projectId, image.provider, 'a task could not start from the ready image');
     return `the world could not be made from the ready image (${message.slice(0, 300)}); made afresh`;
   }
@@ -225,7 +231,7 @@ export class ReadyImages {
       const ready = builds.find((build) => build.state === 'ready');
       const building = builds.find((build) => build.state === 'building');
       const last = builds.find((build) => build.state === 'failed' || build.state === 'ready');
-      out.push({ provider: plan.provider, enabled: await this.enabled(plan.organizationId, plan.provider),
+      out.push({ provider: plan.provider, fit: readyImageFit(plan.provider), enabled: await this.enabled(plan.organizationId, plan.provider),
         ...(ready ? { ready: summary(ready) } : {}), ...(building ? { building: summary(building) } : {}),
         ...(last?.state === 'failed' ? { lastFailure: summary(last) } : {}),
         ...(plan.dueReason ? { due: plan.dueReason } : {}) });
@@ -245,7 +251,9 @@ export class ReadyImages {
       ...(this.deps.limits ? { limits: () => this.deps.limits!(organizationId, provider) } : {}) });
     const need = await setupDataNeed(this.deps.store, projectId);
     const shape = machineShape(filled.config);
-    const diskGb = diskHolding(provider, shape.diskGb, need?.diskGb);
+    // An image whose disk is a floor (Agent37) records the disk it was built on, chosen or not.
+    const diskGb = diskHolding(provider, shape.diskGb, need?.diskGb)
+      ?? (readyImageFit(provider) === 'disk-floor' ? providerDefaults(provider)?.diskGb : undefined);
     return { ...shape, ...(diskGb != null ? { diskGb } : {}) };
   }
 
@@ -489,6 +497,8 @@ export interface ReadyImageSummary {
 }
 export interface ReadyImageStatus {
   provider: string;
+  /** Which machines its image can start: exactly its size, or any with at least its disk (computer-limits.ts readyImageFit). */
+  fit: import('../domain/computer-limits.js').ReadyImageFit;
   /** Early access is on for the organization and it has its own account for the provider. */
   enabled: boolean;
   ready?: ReadyImageSummary;
