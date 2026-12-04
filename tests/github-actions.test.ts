@@ -441,3 +441,69 @@ describe('GitHub Actions API', () => {
     expect(calls).not.toContain('https://127.0.0.1/private-log');
   });
 });
+
+// #1210, #1214 (2026-12-04): GitHub answered 502 "Server Error" to every
+// listing of these runs' jobs with per_page=100 (also 20 and 10), while pages
+// of 5 or 1 succeeded. Landing asked for 100, failed four times, and held both
+// tasks on a person; #1214's failure was a type error in its own new file.
+describe('listing a run GitHub cannot list in large pages', () => {
+  const jobs = Array.from({ length: 15 }, (_, index) => ({
+    id: 1000 + index, run_id: 42, name: index === 2 ? 'workflows + typecheck' : `tests ${index}/15`,
+    status: 'completed', conclusion: index === 2 ? 'failure' : 'success', html_url: `https://github.test/jobs/${1000 + index}`,
+    started_at: '2026-12-04T00:26:29Z', completed_at: '2026-12-04T00:27:59Z',
+    steps: index === 2
+      ? [{ number: 9, name: 'Run npm run typecheck', status: 'completed', conclusion: 'failure' }]
+      : [{ number: 1, name: 'Run tests', status: 'completed', conclusion: 'success' }],
+  }));
+  const github = (largestServed: number, calls: string[]) => (async (input: string | URL) => {
+    const url = new URL(String(input));
+    calls.push(`${url.pathname}?${url.searchParams}`);
+    if (url.pathname === '/repos/acme/app/actions/runs/42') return Response.json(run({ event: 'pull_request' }));
+    if (url.pathname === '/repos/acme/app/actions/runs/42/artifacts') return Response.json({ total_count: 0, artifacts: [] });
+    if (url.pathname === '/repos/acme/app/actions/runs/42/jobs') {
+      const perPage = Number(url.searchParams.get('per_page'));
+      if (perPage > largestServed) return Response.json({ message: 'Server Error' }, { status: 502 });
+      const page = Number(url.searchParams.get('page'));
+      return Response.json({ total_count: jobs.length, jobs: jobs.slice((page - 1) * perPage, page * perPage) });
+    }
+    if (url.pathname === '/repos/acme/app/actions/jobs/1002/logs')
+      return new Response("tests/authz-properties.test.ts(730,8): error TS2339: Property 'skipIf' does not exist\n##[error]Process completed with exit code 2.\n");
+    return new Response('not found', { status: 404 });
+  }) as typeof fetch;
+
+  it('lists every job in smaller pages and finds the failed step', async () => {
+    const calls: string[] = [];
+    const delays: number[] = [];
+    const api = new GithubActionsApi('token', { apiBase: 'https://api.github.test', fetch: github(5, calls),
+      sleep: async (ms) => { delays.push(ms); } });
+    const inspected = await api.inspectFailure('acme/app', 42);
+    expect(inspected.jobs.map((job) => job.id)).toEqual(jobs.map((job) => job.id));
+    expect(inspected.failedJobs).toMatchObject([{ id: 1002, log: { excerpt: expect.stringContaining("Property 'skipIf' does not exist") } }]);
+    expect(classifyGithubActionsFailure(inspected).disposition).toBe('revision');
+    // 100 and 25 fail once each, without a wait; 5 serves three pages.
+    expect(calls.filter((call) => call.includes('/jobs?')).map((call) => new URLSearchParams(call.split('?')[1]).get('per_page')))
+      .toEqual(['100', '25', '5', '5', '5']);
+    expect(delays).toEqual([]);
+  });
+
+  it('retries a momentary server error, and gives up on one that lasts', async () => {
+    let failures = 1;
+    const delays: number[] = [];
+    const flaky = (async (input: string | URL) => {
+      if (new URL(String(input)).pathname === '/repos/acme/app/actions/workflows' && failures-- > 0)
+        return Response.json({ message: 'Server Error' }, { status: 502 });
+      return Response.json({ total_count: 0, workflows: [] });
+    }) as typeof fetch;
+    const api = new GithubActionsApi('token', { apiBase: 'https://api.github.test', fetch: flaky, sleep: async (ms) => { delays.push(ms); } });
+    await expect(api.listWorkflows('acme/app')).resolves.toMatchObject({ workflows: [] });
+    expect(delays).toEqual([1000]);
+
+    const calls: string[] = [];
+    const lasting = new GithubActionsApi('token', { apiBase: 'https://api.github.test', fetch: github(0, calls),
+      sleep: async (ms) => { delays.push(ms); } });
+    await expect(lasting.inspectFailure('acme/app', 42)).rejects.toMatchObject({ status: 502 });
+    // Only the smallest page is waited for and asked again.
+    expect(calls.filter((call) => call.includes('per_page=1&'))).toHaveLength(3);
+    expect(delays).toEqual([1000, 1000, 3000]);
+  });
+});
