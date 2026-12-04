@@ -4,10 +4,10 @@
 // command, as tavya gives it. usage: npx tsx export-tools.ts <dir>
 import fs from 'node:fs';
 import path from 'node:path';
-import { PLATFORM_TOOL_SCHEMAS } from '../../src/agent/tools.ts';
-import { freehandInstructions } from '../../src/agent/freehand.ts';
-import { CONTROL_SERVER_NAME } from '../../src/agent/control-bridge.ts';
-import { TODO_GUIDE } from '../../src/agent/prompt.ts';
+import { PLATFORM_TOOL_SCHEMAS } from '../../src/agent/tools.js';
+import { freehandInstructions } from '../../src/agent/freehand.js';
+import { CONTROL_SERVER_NAME } from '../../src/agent/control-bridge.js';
+import { TODO_GUIDE } from '../../src/agent/prompt.js';
 
 const dir = process.argv[2]!;
 fs.writeFileSync(path.join(dir, 'tools.json'), JSON.stringify(PLATFORM_TOOL_SCHEMAS, null, 1));
