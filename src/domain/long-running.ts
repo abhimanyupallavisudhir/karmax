@@ -166,6 +166,14 @@ export interface BriefingInput {
   previousTokens?: number;
 }
 
+/** The conversation's marker where a fresh session began. */
+export const SESSION_RENEWED_TITLES: Record<RolloverReason | 'switched', string> = {
+  size: 'New session — the last one had grown large',
+  idle: 'New session — the last one sat idle',
+  compacted: 'New session — the last one was compacted',
+  switched: 'New session',
+};
+
 const REASONS: Record<BriefingInput['reason'], string> = {
   size: 'your last session had grown large',
   idle: 'your last session sat idle past its cache',

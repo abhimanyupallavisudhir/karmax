@@ -1870,12 +1870,12 @@ export function platformToolHandlers(
     },
     async read_notes(args) {
       const task = encodeURIComponent(String(args?.task ?? ctx.taskId ?? ''));
-      const notes = await platformRequest('GET', `/api/tasks/${task}/notes`) as { path: string; content: string; revision: string; exists: boolean; longRunning: boolean };
+      const notes = await platformRequest('GET', `/api/tasks/${task}/agent-notes`) as { path: string; content: string; revision: string; exists: boolean; longRunning: boolean };
       return JSON.stringify({ path: notes.path, revision: notes.revision, longRunning: notes.longRunning, content: notes.exists ? notes.content : '(none yet)' });
     },
     async update_notes(args) {
       const task = encodeURIComponent(String(args?.task ?? ctx.taskId ?? ''));
-      return JSON.stringify(await platformRequest('PUT', `/api/tasks/${task}/notes`, {
+      return JSON.stringify(await platformRequest('PUT', `/api/tasks/${task}/agent-notes`, {
         ...(Array.isArray(args?.edits) ? { edits: args.edits } : {}),
         ...(typeof args?.content === 'string' ? { content: args.content } : {}),
         ...(typeof args?.base_revision === 'string' ? { baseRevision: args.base_revision } : {}),
@@ -1886,8 +1886,8 @@ export function platformToolHandlers(
       if (!task) throw new Error('long_running switches your own task; this agent has none');
       let saved: unknown;
       if (typeof args?.notes === 'string' && args.notes.trim()) {
-        const current = await platformRequest('GET', `/api/tasks/${task}/notes`) as { revision: string };
-        saved = await platformRequest('PUT', `/api/tasks/${task}/notes`, { content: args.notes, baseRevision: current.revision });
+        const current = await platformRequest('GET', `/api/tasks/${task}/agent-notes`) as { revision: string };
+        saved = await platformRequest('PUT', `/api/tasks/${task}/agent-notes`, { content: args.notes, baseRevision: current.revision });
       }
       await platformRequest('PATCH', `/api/tasks/${task}/params`, { params: { longRunning: args?.enabled === true } });
       return JSON.stringify({ longRunning: args?.enabled === true, ...(saved ? { notes: saved } : {}),

@@ -8507,7 +8507,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
         // Open task pages re-read their Notes card (live updates).
         const event = { taskId: task.id, type: 'notes.updated', ts: Date.now(),
           payload: { path: place.path, revision: (page as { revision?: string }).revision, chars: body.length } };
-        this.deps.bus?.emit({ ...event, seq: await this.deps.store.appendEvent(event) });
+        const seq = await this.deps.store.appendEvent(event);
+        this.deps.bus?.emit({ ...event, seq });
         return { path: place.path, revision: (page as { revision?: string }).revision ?? '', chars: body.length };
       } catch (error) {
         // Edits apply to what is there now: read it again once.
@@ -10829,7 +10830,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
         (await this.deps.store.patchTaskParams(taskId, { longRunning }));
         result.applied = [...result.applied, 'longRunning'];
         const event = { taskId, type: 'long-running.changed', ts: Date.now(), payload: { longRunning, by: caller.principal } };
-        this.deps.bus?.emit({ ...event, seq: await this.deps.store.appendEvent(event) });
+        const seq = await this.deps.store.appendEvent(event);
+        this.deps.bus?.emit({ ...event, seq });
       }
       // Read at each spend, so it applies from the next one.
       if (paymentPolicy !== undefined) {

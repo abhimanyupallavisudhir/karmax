@@ -525,7 +525,7 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // Another task's files: whoever may read its conversation, decided in the service (a task it cannot see answers as none).
   if (/^\/api\/tasks\/[^/]+\/files(?:\/read|\/search)?$/.test(p) && read) return 'none';
   // A task's Notes: a page of its project's wiki, read and written by the wiki's own rule in the service.
-  if (/^\/api\/tasks\/[^/]+\/notes$/.test(p) && (method === 'GET' || method === 'PUT')) return 'none';
+  if (/^\/api\/tasks\/[^/]+\/agent-notes$/.test(p) && (method === 'GET' || method === 'PUT')) return 'none';
   if (/^\/api\/projects\/[^/]+\/artifacts$/.test(p)) return 'task:read';
   // Public links to a snapshot of a path: anyone who reads Files sees them; making or revoking one is its own capability.
   if (/^\/api\/projects\/[^/]+\/file-shares$/.test(p)) return read ? 'repository:read' : 'project:files:share';
@@ -7525,7 +7525,7 @@ export class Gateway {
         catch (error) { return this.json(res, errorStatus(error, 409), { error: error instanceof Error ? error.message : String(error) }); }
       }
       // A task's Notes (wiki features/long-running): its project wiki's tasks/<num>/notes, on the main wiki.
-      const taskNotes = p.match(/^\/api\/tasks\/([^/]+)\/notes$/);
+      const taskNotes = p.match(/^\/api\/tasks\/([^/]+)\/agent-notes$/);
       if (taskNotes && (method === 'GET' || method === 'PUT')) {
         const key = decodeURIComponent(taskNotes[1]!);
         try {

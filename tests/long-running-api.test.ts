@@ -82,7 +82,7 @@ describe('a task\'s Notes', () => {
     // Read by number too, and as the wiki shows it to anyone who reads the project.
     expect((await f.api.taskNotes(await f.tokenFor('user:viewer'), f.task.id)).content).toBe('# Plan\n- ship it');
     const read = await f.api.readWikiResolved(await f.tokenFor('user:owner'), 'project', f.project.id, `tasks/${f.num}/notes`);
-    expect('page' in read && read.page.content).toContain('- ship it');
+    expect('page' in read ? read.page?.content : '').toContain('- ship it');
   });
 
   it('never lose a concurrent edit: a whole rewrite names its revision, edits apply to what is there', async () => {
@@ -103,6 +103,8 @@ describe('a task\'s Notes', () => {
     // The agent hears that a person edited them; its own writes say nothing.
     expect(await f.store.kvGet(notesNoticeKey(f.task.id))).toBe('Ann');
     expect(Number(await f.store.kvGet(notesWrittenKey(f.task.id)))).toBeGreaterThan(0);
+    // Each write is an event: open task pages re-read their Notes card.
+    expect((await f.store.eventsOfType(f.task.id, 'notes.updated')).length).toBe(3);
     // Only who may edit the project wiki writes them.
     await expect(f.api.saveTaskNotes(await f.tokenFor('user:viewer'), f.task.id, { edits: [{ old: 'A', new: 'Z' }] })).rejects.toThrow();
   });
@@ -119,8 +121,8 @@ describe('a task\'s Notes', () => {
   it('the agent\'s tools read, edit and switch, defaulting to its own task', async () => {
     const f = await fixture();
     const ctx = { taskId: f.task.id, platformRequest: async (method: string, requestPath: string, body?: unknown) => {
-      const [, key] = requestPath.match(/^\/api\/tasks\/([^/]+)\/(?:notes|params)$/) ?? [];
-      if (requestPath.endsWith('/notes')) return method === 'GET' ? f.api.taskNotes(f.agentToken, decodeURIComponent(key!))
+      const [, key] = requestPath.match(/^\/api\/tasks\/([^/]+)\/(?:agent-notes|params)$/) ?? [];
+      if (requestPath.endsWith('/agent-notes')) return method === 'GET' ? f.api.taskNotes(f.agentToken, decodeURIComponent(key!))
         : f.api.saveTaskNotes(f.agentToken, decodeURIComponent(key!), body as any);
       return f.api.updateParams(f.agentToken, decodeURIComponent(key!), (body as { params: Record<string, unknown> }).params);
     } } as any;
@@ -136,7 +138,7 @@ describe('a task\'s Notes', () => {
     // The MCP surface reaches the same service.
     const ops = apiOps(f.api, () => f.agentToken);
     expect(await ops.taskNotes('GET', String(f.num))).toMatchObject({ content: '# Plan\n- one\n- two' });
-    expect(JSON.stringify(PLATFORM_API_CATALOG)).toContain('/api/tasks/:task/notes');
+    expect(JSON.stringify(PLATFORM_API_CATALOG)).toContain('/api/tasks/:task/agent-notes');
   });
 });
 

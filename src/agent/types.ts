@@ -257,6 +257,11 @@ export interface AdapterTurn {
 
 export interface AgentAdapter {
   readonly provider: Provider;
+  /** The harness shows its model its own context and cost meter (Freehand
+   *  does): tavya's meter is then not added to its turns (wiki
+   *  features/long-running). Either way the adapter reports the session's
+   *  size as AdapterTurn.context. */
+  readonly ownContextMeter?: boolean;
   /** Run one turn. Call ctx methods when the agent uses platform tools. */
   runTurn(input: TurnInput, ctx: PlatformToolContext): Promise<AdapterTurn>;
   /** Run one turn of a task without a computer (its world is `none`): host-side,
