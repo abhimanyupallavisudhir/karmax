@@ -178,14 +178,14 @@ calls in N consecutive responses". Runs are graded on their outcome.
 
 ### Tool use (the four `tools-*` tasks, 8 runs per cell)
 
-| Model · harness | Sequence right | tavya calls / run | Invalid-argument calls | Lookups / run | Model calls / run | Tokens / run (k) | $ / run |
-|---|---|---|---|---|---|---|---|
-| Opus · Claude Code | 6/8 | 3.9 | 0 | 1.2 (ToolSearch) | 8.2 | 313 | 0.229 |
-| Opus · OpenCode | 3/8 | 2.8 | 1 | 0 | 4.8 | 231 | 0.300 |
-| Opus · Freehand | 6/8 | 5.1 | 6 | 0.4 (`mcp tools`) | 8.4 | 78 | 0.112 |
-| GPT · Codex | 8/8 | 5.8 | 0 | 0 | 9.8 | 266 | 0.393 |
-| GPT · OpenCode | 6/8 | 4.6 | 0 | 0 | 7.2 | 185 | 0.345 |
-| GPT · Freehand | 8/8 | 5.6 | 6 | 1.4 (`mcp tools`) | 8.0 | 53 | 0.154 |
+| Model · harness | Sequence right | tavya calls / run | Invalid-argument calls | Failed tavya-tool attempts | Lookups / run | Model calls / run | Tokens / run (k) | $ / run |
+|---|---|---|---|---|---|---|---|---|
+| Opus · Claude Code | 6/8 | 3.9 | 0 | 0 | 1.2 (ToolSearch) | 8.2 | 313 | 0.229 |
+| Opus · OpenCode | 3/8 | 2.8 | 1 | 0 | 0 | 4.8 | 231 | 0.300 |
+| Opus · Freehand | 6/8 | 5.1 | 6 | 2 | 0.4 (`mcp tools`) | 8.4 | 78 | 0.112 |
+| GPT · Codex | 8/8 | 5.8 | 0 | 0 | 0 | 9.8 | 266 | 0.393 |
+| GPT · OpenCode | 6/8 | 4.6 | 0 | 0 | 0 | 7.2 | 185 | 0.345 |
+| GPT · Freehand | 8/8 | 5.6 | 6 | 2 | 1.4 (`mcp tools`) | 8.0 | 53 | 0.154 |
 
 ### What the runs show
 
@@ -204,6 +204,16 @@ calls in N consecutive responses". Runs are graded on their outcome.
   `freehand mcp tools` lookups per run, against Claude Code's 1.2 ToolSearch
   lookups, and about as many model calls (8.4 against 8.2 with Opus, 8.0
   against Codex's 9.8).
+- **Failed tavya-tool attempts** count calls the harness itself saw fail:
+  an MCP error for the native harnesses, and for Freehand a `freehand mcp
+  call|tools` command that exited nonzero with the call's own error. A
+  refused `pause` is a text answer, as in tavya, so no harness counts it.
+  Freehand's 2 per model are its `tools-app` commands carrying the
+  `connectionId` calls, two calls per command. In 16 Freehand tool runs, no
+  call failed from quoting, a wrong path or the CLI. (An earlier count also
+  took GPT `tools-pr` r1 and r2, where `npm test && … && freehand mcp call
+  update_todo` stopped at the failing test before reaching the call. The
+  agent made the call later, and `run.py` no longer counts those.)
 - **Cost.** Freehand cost 54–63% less per run: $0.214 against $0.464 with
   Opus, $0.265 against $0.716 with GPT. It is not faster, and it does no
   fewer steps. Each request is smaller: 10–12k input tokens per model call
@@ -232,6 +242,13 @@ calls in N consecutive responses". Runs are graded on their outcome.
 - Each harness shapes its requests its own way: system prompt, tool list,
   caching (Claude Code writes 1-hour cache entries). The cost compares
   harnesses as tavya runs them, not identical requests.
+- Two benchmark bugs cost agents extra commands in `tools-pr` without
+  changing a grade (the hidden test decides). The fixture's `npm test`
+  (`node --test test/`) fails on Node 22 in every harness. And Codex and
+  Freehand run commands in a login shell, which reset PATH to one whose
+  `node` this machine's agent user could not run, so `npm` was not found.
+  Both are fixed for later runs: `node --test`, and a `.bash_profile` in
+  each run's home that puts the runner's PATH first.
 - The tool fixture answers from scripts. It tests whether the right calls
   are made in the right order, not how the real platform responds.
 

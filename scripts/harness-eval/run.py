@@ -373,11 +373,18 @@ class Freehand(Harness):
 HARNESSES = {'claude': Claude, 'codex': Codex, 'opencode': OpenCode, 'freehand': Freehand}
 
 
+# What `freehand mcp call|tools` prints when the call itself fails (freehand/cli.py 0.1.1, and the
+# server's own `error: …` answer). A command that failed before reaching the call (`npm test && …
+# freehand mcp call …`, tools-pr GPT r1 and r2) prints none of these and is not counted.
+FREEHAND_CALL_FAILED = re.compile(r"^(error: |No MCP server is called|The arguments are not valid JSON|The arguments must be a JSON object|karmax_control: )"
+                                  r"|No such file or directory|No module named|command not found|unexpected EOF while looking for matching", re.M)
+
+
 def tavya_errors(harness, events):
     """Attempts to use a tavya tool that came back as an error, as the harness saw them: a native MCP
     call answered with an error (bad arguments included), or for Freehand a bash command running
-    `freehand mcp call|tools karmax_control` that exited nonzero (a wrong path, broken quoting, a
-    refused call). The tool plumbing's own failures, comparable across harnesses."""
+    `freehand mcp call|tools karmax_control` that exited nonzero with the call's own failure in its
+    output (a wrong path, broken quoting, a refused call: FREEHAND_CALL_FAILED). The tool plumbing's own failures, comparable across harnesses."""
     count, names, command = 0, {}, ''
     for e in events:
         if harness == 'claude':
@@ -400,7 +407,8 @@ def tavya_errors(harness, events):
             if e.get('type') == 'tool_start':
                 command = str((e.get('args') or {}).get('command') or '')
             elif e.get('type') == 'tool_end' and re.search(r'\bmcp\s+(call|tools)\s+karmax_control\b', command) \
-                    and re.search(r'\[exit [1-9]\d*, [\d.]+s\]\s*$', str(e.get('result', ''))):
+                    and re.search(r'\[exit [1-9]\d*, [\d.]+s\]\s*$', str(e.get('result', ''))) \
+                    and FREEHAND_CALL_FAILED.search(str(e.get('result', ''))):
                 count += 1
     return count
 
@@ -553,6 +561,11 @@ def run(name, task, spec, rep, args):
     # graders, hidden tests and the fixes in its history) or other runs.
     tag = secrets.token_hex(6); box = f'{BOXES}/{tag}'; work = f'{box}/work'
     os.makedirs(f'{box}/home'); os.makedirs(f'{box}/mcp')
+    # Codex and Freehand run commands in a login shell, which resets PATH to /etc/profile's. Put the
+    # runner's PATH back first, so every harness finds the same node (on tavya's computers it is on
+    # the login PATH; here /usr/local/bin/node may point into the operator's private home).
+    with open(f'{box}/home/.bash_profile', 'w') as f:
+        f.write(f'[ -f ~/.bashrc ] && . ~/.bashrc\nexport PATH="{AGENT_PATH}:$PATH"\n')
     subprocess.run([f'{task["dir"]}/setup.sh', work], check=True, capture_output=True,
                    env={**os.environ, 'MODEL_EVAL_DEPS': f'{OPT}/deps/node_modules'})
     shutil.copy(FIXTURE, f'{box}/mcp/karmax_control.py')
