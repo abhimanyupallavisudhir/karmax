@@ -95,7 +95,7 @@ import { PermissionRequests } from '../platform/permission-requests.js';
 import { engineFor } from '../platform/authz/index.js';
 import { authorizingAvatar, avatarAllows, avatarAuthorizationCapabilities, avatarForRole, avatarPrincipal, avatarRoleFor, avatarRoleOf } from '../platform/avatars.js';
 import { DELEGATED_PROFILE, delegatedFromParent } from '../platform/delegation.js';
-import { baseTaskAuthority, beyondPerson as beyondPersonOf, delegationReaching, personGrantNow, taskAuthorityNow, tokenScopeOf } from '../platform/task-authority.js';
+import { baseTaskAuthority, beyondPerson as beyondPersonOf, delegationReaching, personGrantNow, taskAuthorityNow, tokenScopeOf, turnApprovals } from '../platform/task-authority.js';
 import { restoreLapsedDelegations } from '../platform/delegation-restore.js';
 import { followActiveGithubAccount, recordGithubAccountKept } from '../platform/coordinator-github-account.js';
 import { GitProfiles, userGitScope } from '../autonomy/git-profiles.js';
@@ -1883,8 +1883,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           effective, [...approvedPermissions, ...(await orgVaultItems.extensionCaps(args.taskId))]);
       }
     }
+    // What only an approval gives the turn holds while its approver could still give it: every check of it asks
+    // again (TokenAuthority.check, `approvedBy`; approvals.ts). What its own grant holds anyway needs no approver.
+    const approvals = await turnApprovals(store, organizationId, args.taskId, args.role, effective, principalGrant, { credentials: !avatar });
     return { participant, preparationTask, orgVaultItems, grant, ceiling, effective,
-      mintScope: { ...mintScope, ...(beyondPerson ? { beyondPerson } : {}) } };
+      mintScope: { ...mintScope, ...(beyondPerson ? { beyondPerson } : {}), ...(approvals.length ? { approvals } : {}) } };
   }
 
   /** `recover: false` opens only a sandbox that is still there: a reader such

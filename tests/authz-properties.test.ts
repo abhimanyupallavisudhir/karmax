@@ -22,7 +22,7 @@ import { KarmaxApi } from '../src/platform/api.js';
 import { TokenAuthority, connectLiveAuthority } from '../src/platform/tokens.js';
 import { VaultItems, type CredentialAccessRequest, type VaultItem } from '../src/autonomy/vault-items.js';
 import { PermissionRequests } from '../src/platform/permission-requests.js';
-import { baseTaskAuthority, beyondPerson, personGrantNow, taskAuthorityNow, delegationReaching } from '../src/platform/task-authority.js';
+import { baseTaskAuthority, beyondPerson, personGrantNow, taskAuthorityNow, delegationReaching, turnApprovals } from '../src/platform/task-authority.js';
 import { allows, attenuate, OWN_TASK_CAPABILITIES } from '../src/platform/capabilities.js';
 import { PROJECT_OWNER_CAPABILITY } from '../src/platform/owner-authority.js';
 import { delegatedFromParent, DELEGATED_PROFILE } from '../src/platform/delegation.js';
@@ -314,9 +314,10 @@ async function turnToken(s: Services, world: World, taskId: string): Promise<{ t
     if (person) beyond = await beyondPerson(authorization, store, person, { projectId: task.projectId, organizationId },
       effective, [...approvedPermissions, ...vaultExtensions]);
   }
+  const approvals = await turnApprovals(store, organizationId, taskId, 'do', effective, principalGrant);
   const { token } = await tokens.mint({ ...scope, taskId, profileId: 'do-default', role: 'do',
     principal: task.parentTaskId ? `task:${task.parentTaskId}` : stored.principal ?? 'system:legacy-task',
-    ceiling, grantorCaps: grant, beyondPerson: beyond });
+    ceiling, grantorCaps: grant, beyondPerson: beyond, approvals });
   return { token, beyond, effective };
 }
 
@@ -1181,6 +1182,63 @@ describe('the eight bugs of the week (fixed examples)', () => {
     expect((await f.store.paymentBudgetFamily(approved.id)).taskIds).toHaveLength(2);
     expect((await f.store.paymentBudgetFamily(avatar.id)).taskIds.sort()).toEqual([avatar.id, fork.id].sort());
     expect((await f.store.paymentBudgetFamily(fork.id)).ancestorIds).toEqual([avatar.id]);
+  });
+
+  /**
+   * Open item of #1209 (wiki features/permission-engine § Approvals): what someone approved for a task — a
+   * request_permission ask, a vault credential "for this task" — is their authority lent to it, so it holds while
+   * they could still give it: lowering the approver ends it at the next check, mid-turn too. Before, an approved
+   * permission stayed for the task's whole life whatever happened to its approver.
+   */
+  it('approvals hold while their approver could still give them, mid-turn too', async () => {
+    const f = await organization();
+    const world = { organizationId: f.org.id } as World;
+    const reader = (await f.engine.principal(await f.session('owner')))!;
+    const task = await f.api.createTask(await f.session('dev', f.site.id), { projectId: f.site.id, workflow: 'just-do', prompt: 'ship', draft: true,
+      authorization: { level: 'developer', scope: 'projects', projectIds: [f.site.id] } });
+    await f.view(task.id);
+    const wanted = 'project:settings:write';
+    expect(allows(await f.authorization.capabilities('user:dev', f.site.id, f.org.id), wanted)).toBe(false);
+    const ask = async (capability: string) => (await f.api.requestPermission(await f.agentOf(task.id, [...f.devCaps, 'task:escalate'], { projectId: f.site.id }),
+      { capabilities: [capability], reason: 'Set the deploy hook.' })).requestId!;
+    // Grace (Administrator) approves it; the owner approves another.
+    await f.api.resolvePermissionRequest(await f.session('admin'), { organizationId: f.org.id, requestId: await ask(wanted), action: 'approve' });
+    await f.api.resolvePermissionRequest(await f.session('owner'), { organizationId: f.org.id, requestId: await ask('github:actions:write'), action: 'approve' });
+    // And, as a Super-administrator, a credential for this task.
+    await f.authorization.grant('system:test', { principalId: 'user:admin', scopeKey: organizationScope(f.org.id), profileId: 'superadmin' });
+    const vault = new VaultItems(f.store, undefined, undefined, f.org.id);
+    const key = await vault.save({ type: 'api-key', label: 'Deploy key', domains: ['deploy.example'], policy: { use: 'ask', reveal: 'ask' } });
+    const credential = `use-credential:item:${key.id}`;
+    const asked = await vault.request({ taskId: task.id, caps: [], itemId: key.id, mode: 'use' });
+    await vault.resolve(asked.requestId!, { action: 'task', by: 'user:admin' });
+
+    const authorityNow = async () => (await taskAuthorityNow(f.store, f.authorization, (await f.store.getTask(task.id))!)).capabilities;
+    const turn = await turnToken(f, world, task.id);
+    for (const capability of [wanted, 'github:actions:write', credential]) {
+      expect(allows(await authorityNow(), capability)).toBe(true);
+      expect((await f.engine.check(turn.token, capability as never, { projectId: f.site.id })).ok).toBe(true);
+    }
+    expect((await taskCan(f, reader, task.id, wanted)).allow).toBe(true);
+    // Its first use spends the one-shot pass the approval left; later ones are answered by the approval itself.
+    expect((await vault.access(await authorityNow(), task.id, (await vault.get(key.id))!, 'use', { consume: true })).status).toBe('granted');
+    expect((await vault.access(await authorityNow(), task.id, (await vault.get(key.id))!, 'use')).status).toBe('granted');
+
+    // Grace becomes a project Viewer: what she approved ends, mid-turn and at the next turn; the owner's stays.
+    await f.authorization.revoke('system:test', 'user:admin', organizationScope(f.org.id));
+    await f.authorization.grant('system:test', { principalId: 'user:admin', scopeKey: projectScope(f.site.id), profileId: 'viewer' });
+    for (const capability of [wanted, credential]) {
+      const checked = await f.engine.check(turn.token, capability as never, { projectId: f.site.id });
+      expect(checked.ok).toBe(false);
+      expect(checked.reason).toMatch(/whoever approved it for this task can no longer grant it/);
+      expect(allows(await authorityNow(), capability)).toBe(false);
+    }
+    expect((await taskCan(f, reader, task.id, wanted)).allow).toBe(false);
+    expect((await vault.access(await authorityNow(), task.id, (await vault.get(key.id))!, 'use')).status).toBe('needs_approval');
+    expect((await f.engine.check(turn.token, 'github:actions:write' as never, { projectId: f.site.id })).ok).toBe(true);
+    expect(allows(await authorityNow(), 'github:actions:write')).toBe(true);
+    // Given back, it holds again: nothing was deleted, only bounded.
+    await f.authorization.grant('system:test', { principalId: 'user:admin', scopeKey: organizationScope(f.org.id), profileId: 'administrator' });
+    expect((await f.engine.check(turn.token, wanted as never, { projectId: f.site.id })).ok).toBe(true);
   });
 
   it('#1195: credential grants survive each turn, while their person could still grant them', async () => {
