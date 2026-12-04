@@ -172,6 +172,21 @@ const DEFAULT_MAX_LOG_DOWNLOAD = 8 * 1024 * 1024;
 const DEFAULT_MAX_LOG_EXCERPT = 64 * 1024;
 const DEFAULT_MAX_JOB_LOGS = 8;
 const MAX_JOB_PAGES = 10;
+/** Most jobs a run's listing returns; the larger page sizes are tried first. */
+const MAX_LISTED_JOBS = MAX_JOB_PAGES * 100;
+/**
+ * Page sizes for listing a run's jobs, largest first. GitHub answers 502
+ * "Server Error" for a large page of some runs' jobs while small pages of the
+ * same run succeed (karmax runs 47236225432 and 47232035754 on 2026-12-04:
+ * per_page 100, 20 and 10 failed every time, 5 and 1 succeeded). Each size
+ * divides the one before it, so a listing continues at the same offset with a
+ * smaller page.
+ */
+const JOB_PAGE_SIZES = [100, 25, 5, 1] as const;
+/** Requests one jobs listing may make, across page sizes. */
+const MAX_JOB_LISTING_REQUESTS = 60;
+/** Waits before retrying a GET GitHub answered with a server error (5xx). */
+const SERVER_ERROR_RETRY_MS = [1_000, 3_000] as const;
 export class GithubActionsApi {
   private fetcher: typeof fetch;
   private apiBase: string;
@@ -389,13 +404,29 @@ export class GithubActionsApi {
     return { accepted: true, workflow: selected, ref: branch };
   }
 
+  /** Every job of a run's latest attempt. A page GitHub answers with a server
+   * error is asked again in smaller pages from the same offset (JOB_PAGE_SIZES);
+   * only the smallest is retried after a wait. */
   private async listJobs(slug: string, runId: number): Promise<GithubActionsJob[]> {
     const jobs: GithubActionsJob[] = [];
-    for (let page = 1; page <= MAX_JOB_PAGES; page++) {
-      const value = await this.request<any>(`/repos/${slug}/actions/runs/${runId}/jobs?filter=latest&per_page=100&page=${page}`);
+    let size = 0;
+    for (let requests = 0; jobs.length < MAX_LISTED_JOBS;) {
+      const perPage = JOB_PAGE_SIZES[size]!;
+      const smallest = size === JOB_PAGE_SIZES.length - 1;
+      if (++requests > MAX_JOB_LISTING_REQUESTS)
+        throw new GithubActionsApiError(502, `GitHub listed only ${jobs.length} jobs of run ${runId} in ${MAX_JOB_LISTING_REQUESTS} requests`);
+      let value: any;
+      try {
+        value = await this.request<any>(`/repos/${slug}/actions/runs/${runId}/jobs?filter=latest&per_page=${perPage}&page=${jobs.length / perPage + 1}`,
+          {}, { serverErrorRetries: smallest ? SERVER_ERROR_RETRY_MS.length : 0 });
+      } catch (error) {
+        if (smallest || !(error instanceof GithubActionsApiError) || error.status < 500) throw error;
+        size++;
+        continue;
+      }
       const batch = Array.isArray(value?.jobs) ? value.jobs : [];
       jobs.push(...batch.map(normalizeJob));
-      if (batch.length < 100) break;
+      if (batch.length < perPage || (Number.isFinite(Number(value?.total_count)) && jobs.length >= Number(value.total_count))) break;
     }
     return jobs;
   }
@@ -448,8 +479,25 @@ export class GithubActionsApi {
     };
   }
 
-  private async request<T = unknown>(pathname: string, init: RequestInit = {}): Promise<T> {
-    const response = await this.send(pathname, init);
+  /** A GET GitHub answers with a server error (5xx) or not at all is asked
+   * again after SERVER_ERROR_RETRY_MS: its 502s are mostly momentary. Writes
+   * are never repeated here. */
+  private async request<T = unknown>(pathname: string, init: RequestInit = {},
+    options: { serverErrorRetries?: number } = {}): Promise<T> {
+    const retries = (init.method ?? 'GET') === 'GET'
+      ? Math.min(options.serverErrorRetries ?? SERVER_ERROR_RETRY_MS.length, SERVER_ERROR_RETRY_MS.length) : 0;
+    let response: Response | undefined;
+    for (let attempt = 0; ; attempt++) {
+      let failure: unknown;
+      response = await this.send(pathname, init).catch((error) => { failure = error; return undefined; });
+      if (response && response.status < 500) break;
+      if (attempt >= retries) {
+        if (!response) throw failure;
+        break;
+      }
+      await response?.body?.cancel().catch(() => undefined);
+      await this.sleep(SERVER_ERROR_RETRY_MS[attempt]!);
+    }
     if (!response.ok) {
       let detail = '';
       try {

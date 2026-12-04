@@ -66,7 +66,7 @@ describe('a sub-task asks people through its parent', () => {
       principal: `task-agent:${taskId}:do`, projectId: project.id, organizationId: organization.id, ceiling: caps, grantorCaps: caps })).token;
     const inbox = async (userId: string) => (await store.listInbox(userId, organization.id)).filter((row) => row.taskId === child.id);
     const toLead = () => delivered.filter((entry) => entry.taskId === lead.id && entry.message?.author === `task:${child.id}`);
-    return { store, organization, project, api, tokens, client, lead, child, devCaps, agentOf, view, inbox, toLead };
+    return { store, organization, project, api, tokens, client, lead, child, devCaps, agentOf, view, inbox, toLead, delivered };
   }
 
   it('asks people at once for a permission its parent lacks, via the parent, whose agent can add a note', async () => {
@@ -178,6 +178,34 @@ describe('a sub-task asks people through its parent', () => {
       for (const userId of ['owner', 'dev']) expect(await f.inbox(userId)).toEqual([]);
       await f.view(f.child.id, 'blocked', { stage: 'escalated', waitingFor: { kind: 'human', audience: ['user:dev'], detail: 'x' } } as any);
       expect((await f.inbox('dev')).map((row) => row.kind)).toEqual(['escalated']);
+    } finally { await f.store.close(); }
+  });
+  // #1230: a landing hold of a task an agent created waits on that agent; it
+  // may pass the hold on to people (escalate), as a parent passes a sub-task's.
+  it('lets the agent a landing hold waits on pass it to people, and notifies nobody before', async () => {
+    const f = await fixture();
+    try {
+      const created = await f.store.createTask({ projectId: f.project.id, title: 'Draft PR', workflow: 'software-dev', workflowVersion: '1.30.0',
+        createdBy: { kind: 'task-agent', taskId: f.lead.id, role: 'do' }, params: { prompt: 'x' } });
+      await f.view(created.id, 'waiting', { stage: 'merge', reviewerTask: f.lead.id,
+        waitingFor: { kind: 'parent', reviewerTask: f.lead.id, detail: 'Pull request acme/app#1 is a draft.' } } as any);
+      for (const userId of ['owner', 'dev']) expect((await f.store.listInbox(userId, f.organization.id)).filter((row) => row.taskId === created.id)).toEqual([]);
+
+      // Another task's agent may not.
+      const stranger = await f.store.createTask({ projectId: f.project.id, title: 'Other', workflow: 'software-dev', workflowVersion: '1.30.0',
+        createdBy: { kind: 'user', userId: 'dev' }, params: { prompt: 'y' } });
+      await f.view(stranger.id);
+      const strangerAgent = await f.agentOf(stranger.id, [...f.devCaps, 'task:escalate']);
+      await expect(f.api.escalateToHuman(strangerAgent, { taskId: created.id, audience: ['user:owner'], message: 'Please look.' }))
+        .rejects.toThrow(/may only escalate its own task, a request from its sub-task, or a task waiting on its decision/);
+
+      const creator = await f.agentOf(f.lead.id, [...f.devCaps, 'task:escalate']);
+      const passed = await f.api.escalateToHuman(creator, { taskId: created.id, audience: ['user:owner'],
+        message: 'Only the owner can approve the App permission it needs.' });
+      expect(passed.waitingFor).toMatchObject({ kind: 'human', audience: ['user:owner'] });
+      // The same wait now asks them, with its words (software-dev's `reroute`).
+      expect(f.delivered.filter((entry) => entry.taskId === created.id)).toEqual([{ taskId: created.id, name: 'reroute',
+        message: { audience: ['user:owner'], detail: 'Only the owner can approve the App permission it needs.' } }]);
     } finally { await f.store.close(); }
   });
 });
