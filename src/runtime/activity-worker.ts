@@ -86,7 +86,10 @@ export async function createActivityWorkerRuntime(): Promise<WorkerProcessRuntim
       provider: defaultProvider().provider, coordinationDirectory: path.join(p.state, 'world-coordination') });
     const { worlds, adapters, profiles, tokens, checkpoints, runners, payments,
       paymentRegistry, configHomes, resources, objectStore, providerConnections, histories } = services;
-    const worker = new WorkerManager(conn, { store, client, broker, authorization, githubApp,
+    // World setup's side of ready images (choose, use); the primary's sweep builds them.
+    const { readyImagesFor } = await import('../world/ready-images.js');
+    const readyImages = readyImagesFor({ store, worlds, resources, githubApp, providerConnections });
+    const worker = new WorkerManager(conn, { store, client, broker, authorization, githubApp, readyImages,
       worlds, adapters, profiles, tokens, checkpoints, runners, payments, paymentRegistry,
       configHomes, resources, providerConnections, objects: objectStore, histories, bus: new KarmaxBus(),
       contentDir: p.content, hostLocal: deployment.hostLocal, taskQueue: TASK_QUEUE,

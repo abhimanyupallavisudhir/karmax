@@ -1,3 +1,4 @@
+import { ReadyImageUnusable } from '../src/world/types.js';
 import { describe, expect, it, vi } from 'vitest';
 import { E2BWorldProvider, DEFAULT_E2B_TEMPLATE, type E2BFactory, type E2BSandboxLike } from '../src/world/e2b.js';
 import { serviceHomeLabel } from '../src/world/services.js';
@@ -433,6 +434,24 @@ describe('E2B cloud world provider', () => {
 
     expect(creates).toBe(0);
     expect(connects).toBe(1);
+  });
+
+  it('refuses to use a ready image on an adopted sandbox, whose files may be anything, and kills it', async () => {
+    const sandbox = fakeSandbox(() => undefined);
+    sandbox.sandboxId = 'adopted-for-image';
+    let killed = 0;
+    sandbox.kill = async () => { killed++; };
+    const metadata = { karmaxHome: serviceHomeLabel(), karmaxTaskId: 'image-retry', karmaxGeneration: '1' };
+    const provider = new E2BWorldProvider({
+      async create() { throw new Error('not expected'); },
+      async connect() { return sandbox; },
+      async list(options) { return options.metadata.karmaxTaskId === 'image-retry' ? [{ sandboxId: sandbox.sandboxId, metadata }] : []; },
+    });
+    // World setup then makes the world again without the image (wiki features/ready-images).
+    await expect(provider.create({ taskId: 'image-retry', generation: 1, base: 'main', repos: ['git@github.com:acme/app.git'],
+      environment: { snapshot: 'team/tavya-ready-x:default' }, readyImage: { repos: [{ source: 'git@github.com:acme/app.git', root: '/home/user/workspace' }] } }))
+      .rejects.toThrow(ReadyImageUnusable);
+    expect(killed).toBeGreaterThan(0);
   });
 
   it('reconciles provider truth when the create response times out after allocation', async () => {

@@ -12,6 +12,9 @@ import { classifyLimitError, type LimitClassification, type ProviderFailureMetad
  *   'agent-limit'  usage/session/billing limit — non-retryable; typed metadata in
  *                  details tells account leasing whether to rotate/park/escalate
  *   'agent-policy' provider safety rejection — non-retryable, task-local human escalation
+ *   'agent-stalled' the model provider sent nothing through a request and its
+ *                  retry — non-retryable, task-local human escalation (Retry
+ *                  continues the session)
  *   'agent-error'  everything else — non-retryable; the Resolve path
  *   'world-infra'  cloud world create/connect transport failure — retryable;
  *                  setup uses the same outage backoff instead of Resolve

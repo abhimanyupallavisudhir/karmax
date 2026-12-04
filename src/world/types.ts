@@ -79,6 +79,8 @@ export interface WorldRepo {
   /** Immutable commit from which this attempt started. Read it through
    * {@link recordedBase}: checkpoints once saved a base's name here. */
   baseSha?: string;
+  /** Commits fetched on top of a ready image's checkout to reach `baseSha` (wiki features/ready-images). */
+  fetchedCommits?: number;
   /** Setup corrected a missing base; retained for durable task metadata and notices. */
   branchAdjustment?: BranchAdjustment;
 }
@@ -125,6 +127,11 @@ export interface WorldGitIdentity {
 
 export interface WorldSpec {
   taskId: string;
+  /** The project's ready image this world starts from (wiki features/ready-images):
+   * `environment.snapshot` names its snapshot, and these are its checkouts, which
+   * provisioning fetches into instead of cloning. A checkout it cannot use throws
+   * {@link ReadyImageUnusable}, and the world is made again without the image. */
+  readyImage?: { repos: Array<{ source: string; root: string }> };
   /** npm packages its first command will run (`npx`): a provider that can
    * start from a template that already holds them does (E2B), so a login
    * sandbox's CLI starts at once (src/agent/login-sandbox.ts). */
@@ -548,6 +555,15 @@ export interface WorldProvider {
   /** Periodic provider upkeep (deferred deletes, stale image builders), once
    * per lifecycle sweep for each organization connected to it. */
   housekeep?(organizationId?: string): Promise<void>;
+  /** Ready images (wiki features/ready-images): save this world as a snapshot
+   * a new world can start from (`environment.snapshot`), named `name`. The
+   * world is no longer used afterwards; the caller destroys it. */
+  captureImage?(world: World, name: string): Promise<{ ref: string }>;
+  /** Delete a snapshot `captureImage` made; a missing one is not an error. */
+  deleteImage?(ref: string, organizationId?: string): Promise<void>;
+  /** This account's snapshots whose names start with `prefix`: what the
+   * sweep compares with its records to delete those nothing refers to. */
+  listImages?(prefix: string, organizationId?: string): Promise<Array<{ ref: string; name: string }>>;
   /** Completed provider-authoritative billable executions. Lease wall time is
    * not usage: providers can auto-pause while a local capacity lease is stale. */
   listUsageEvents?(organizationId: string, since?: number, resumeAt?: number): Promise<ProviderUsagePage>;
@@ -591,4 +607,11 @@ export function worldWorkingRelativePath(handle: WorldHandle, relPath: string): 
   if (!workdir.startsWith(`${root}/`)) throw new Error('working directory escapes world');
   const prefix = workdir.slice(root.length + 1);
   return safe === '.' ? prefix : `${prefix}/${safe}`;
+}
+
+/** A ready image a world was made from could not be used (a checkout of
+ * another repository, a failed fetch): world setup makes the world again
+ * without it (wiki features/ready-images). */
+export class ReadyImageUnusable extends Error {
+  constructor(message: string) { super(message); this.name = 'ReadyImageUnusable'; }
 }

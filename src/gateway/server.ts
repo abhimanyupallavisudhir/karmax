@@ -3552,11 +3552,16 @@ export class Gateway {
         return this.json(res, explained.status, explained.body);
       }
       if (p === '/api/authorization/engine' && method === 'GET') {
-        const { shadowCounts } = await import('../platform/authz/shadow.js');
+        const { shadowCounts, flushShadowCounts, storedShadowCounts } = await import('../platform/authz/shadow.js');
+        const since = url.searchParams.get('since') ?? undefined;
+        if (since !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(since)) return this.json(res, 400, { error: 'since must be a UTC day, YYYY-MM-DD' });
         const { stats } = this.authz;
+        // Since boot (`shadow`), and as stored per UTC day across restarts and processes; this process's last minute is flushed first.
+        await flushShadowCounts(store);
+        const stored = await storedShadowCounts(store, since);
         return this.json(res, 200, { calls: stats.calls, meanMs: stats.calls ? stats.totalMs / stats.calls : 0, maxMs: stats.maxMs,
           byAction: Object.fromEntries(Object.entries(stats.byAction).map(([kind, entry]) => [kind, { calls: entry.calls, meanMs: entry.totalMs / entry.calls }])),
-          shadow: shadowCounts() });
+          shadow: shadowCounts(), shadowByDay: stored.byDay, shadowTotal: stored.total });
       }
       if (p === '/api/authorization/me' && method === 'GET') {
         const target = url.searchParams.get('path');
@@ -5746,6 +5751,18 @@ export class Gateway {
       }
 
       // Environment recipe, repo-derived proposal, and immutable provider build.
+      // Ready images (wiki features/ready-images): what the project has, and Rebuild.
+      const readyImage = p.match(/^\/api\/projects\/([^/]+)\/environment\/ready-image(\/rebuild)?$/);
+      if (readyImage && ((method === 'GET' && !readyImage[2]) || (method === 'POST' && readyImage[2]))) {
+        try {
+          if (method === 'GET') return this.json(res, 200, await api.readyImageStatus(token, readyImage[1]!));
+          const body = await this.body(req);
+          return this.json(res, 200, await api.rebuildReadyImage(token, readyImage[1]!, typeof body.provider === 'string' ? body.provider : undefined));
+        } catch (e) {
+          const status = (e as { status?: number })?.status;
+          return this.json(res, status === 403 || status === 404 ? status : 400, { error: e instanceof Error ? e.message : String(e) });
+        }
+      }
       const projectEnvironment = p.match(/^\/api\/projects\/([^/]+)\/environment(?:\/(proposal|build(?:\/recover)?))?$/);
       if (projectEnvironment && ['GET', 'PUT', 'POST'].includes(method)) {
         const project = (await store.getProject(projectEnvironment[1]!));

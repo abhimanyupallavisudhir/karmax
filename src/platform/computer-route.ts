@@ -4,6 +4,8 @@ import type { Store } from '../store/db.js';
 import { ComputeRouter, type RoutePreview, type RouterConnections } from '../world/compute-router.js';
 import { setupDataNeed } from '../world/data-disk.js';
 import { reachesTavya } from '../world/tavya-reach.js';
+import { fillAutoSize } from '../world/auto-size.js';
+import type { ComputerLimits } from '../domain/computer-limits.js';
 
 /**
  * The computer quote (wiki features/compute-routing § Quote): where a task
@@ -65,8 +67,14 @@ export async function computerRoute(deps: ComputerRouteDeps, project: Project, c
   const more = { ...(tavyaNeed ? { reachesTavya: tavyaNeed } : {}), ...(dataNeed ? { holdsData: dataNeed } : {}) };
   const router = new ComputeRouter(deps.store, deps.providerConnections);
   const prefer = task?.worldKind && isCloudProvider(task.worldKind) && !isAnyProvider(task.worldKind) ? task.worldKind : undefined;
-  return router.preview(organizationId, config, { more, ...(prefer ? { prefer } : {}),
+  // Sizes nobody set: Auto's, as a new world (or this task's world) gets them.
+  const connections = deps.providerConnections as RouterConnections & { limits?: (organizationId: string, provider: string) => Promise<ComputerLimits> };
+  const sized = await fillAutoSize(deps.store, { project, taskId: task?.taskId ?? '', config,
+    world: task ? await deps.store.currentWorld(task.taskId) : undefined,
+    ...(connections.limits ? { limits: () => connections.limits!(organizationId, provider) } : {}) });
+  const preview = await router.preview(organizationId, sized.config, { more, ...(prefer ? { prefer } : {}),
     ...(task ? { taskId: task.taskId, worldId: task.taskId } : {}) });
+  return sized.auto ? { ...preview, auto: sized.auto } : preview;
 }
 
 /** A task's own Computer as it starts with `quote`: refused (409) if its

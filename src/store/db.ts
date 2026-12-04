@@ -143,6 +143,8 @@ import { coordinatorSetting } from '../domain/coordinator.js';
 import { agentHistoryArchive, type AgentHistoryArchive, type AgentHistoryRow } from './agent-histories.js';
 import { noteExternalEffect } from './transaction-effects.js';
 import { STEP_ID_MAX_BYTES, type AgentStep, type StepTurn } from '../domain/agent-steps.js';
+import { WORLD_USAGE_TABLE, WORLD_USAGE_TABLES } from './world-usage.js';
+import { READY_IMAGE_TABLES, READY_IMAGE_TABLE_NAMES } from './ready-images.js';
 import { TASK_HISTORY_TABLE_NAMES, forgetHistorySteps, taskHistoryTables } from './task-history.js';
 import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, countSteps, countTurns, eventTurns, mergeCountedSteps, postgresStepTriggers,
   sqliteStepTriggers, stepOf, turnOf } from './agent-steps.js';
@@ -445,6 +447,7 @@ export class Store {
    hosted!: boolean;
   private userNames?: () => Array<{ id: string; name: string; email?: string }> | Promise<Array<{ id: string; name: string; email?: string }>>;
   private organizationEntitlementListeners = new Set<(organizationId: string) => unknown>();
+  private closeListeners = new Set<() => Promise<unknown> | unknown>();
   private recordedEventListeners = new Set<(event: KarmaxEvent & { seq: number }) => unknown>();
   private accessListeners = new Set<(scopeKey: string) => unknown>();
 
@@ -600,6 +603,10 @@ export class Store {
    * counted when it is read or by `countPendingSteps`, whichever is first. */
   private async migrateAgentSteps(): Promise<void> {
     await this.db.exec(AGENT_STEP_TABLES);
+    // What each world used at most: Auto sizes new tasks from it (store/world-usage.ts).
+    await this.db.exec(WORLD_USAGE_TABLES);
+    // Each project's ready images and the plan of the next (store/ready-images.ts).
+    await this.db.exec(READY_IMAGE_TABLES);
     if (this.db.dialect === 'postgres') {
       const { functions, triggers } = postgresStepTriggers();
       for (const sql of functions) await this.db.exec(sql);
@@ -1484,6 +1491,10 @@ export class Store {
     // People's attention (src/store/attention.ts): derived, rebuilt from events.
     await this.db.exec(ATTENTION_TABLES);
     await this.migrateBoundedStepKeys();
+    if (!(await this.kvGet('migration:auto-computer-size'))) {
+      await this.autoSizeStoredDefaults();
+      await this.kvSet('migration:auto-computer-size', '1');
+    }
     // A task's searchable history (wiki features/history-search): derived, indexed on demand.
     for (const sql of taskHistoryTables(this.db.dialect)) await (this.db.dialect === 'postgres' ? this.db.exec(sql) : this.db.prepare(sql).run());
     if (!(await this.kvGet('migration:delegations-without-expiry'))) {
@@ -2119,13 +2130,30 @@ export class Store {
       worldProvider: process.env.KARMAX_DEPLOYMENT === 'hosted'
         ? process.env.KARMAX_CLOUD_WORLD_PROVIDER?.trim() || ANY_PROVIDER
         : 'worktree',
-      resources: { cpu: 2, memoryMb: 2048, gpu: 0 },
+      // No CPU or memory: Auto sizes each task from what its project's recent
+      // tasks used (wiki features/auto-computers). A size someone sets wins.
+      resources: { gpu: 0 },
       // General-purpose coding agents need package registries, documentation,
       // web search, and arbitrary APIs. Restriction is an explicit hardening mode.
       network: { unrestricted: true },
       environment: { flavor: 'headless' },
       hibernateAfterMs: 7 * 24 * 60 * 60 * 1000,
     };
+  }
+
+  /** Organization policies saved before Auto (wiki features/auto-computers)
+   * hold 2 CPU / 2 GB because saving any Computer default copied the old
+   * default into them, not because anyone chose it (on tavya.io, all five
+   * held exactly that, 2026-12-04). They become Auto. Stated trade-off: an
+   * organization that really chose 2 CPU / 2 GB gets Auto and must choose again. */
+  private async autoSizeStoredDefaults(): Promise<void> {
+    for (const { key, value } of await this.kvEntries('organization-execution:')) {
+      let saved: OrganizationExecutionPolicy;
+      try { saved = JSON.parse(value) as OrganizationExecutionPolicy; } catch { continue; }
+      if (saved.resources?.cpu !== 2 || saved.resources?.memoryMb !== 2048) continue;
+      const { cpu: _cpu, memoryMb: _memoryMb, ...rest } = saved.resources;
+      await this.kvSet(key, JSON.stringify({ ...saved, resources: rest }));
+    }
   }
 
   async getOrganizationExecutionPolicy(organizationId: string): Promise<OrganizationExecutionPolicy> {
@@ -2395,6 +2423,7 @@ export class Store {
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
       for (const table of AGENT_STEP_TABLE_NAMES) (await deleteRows(this.db, table, 'taskId', taskIds));
+      (await deleteRows(this.db, WORLD_USAGE_TABLE, 'taskId', taskIds));
       for (const table of [...TASK_HISTORY_TABLE_NAMES, ...ATTENTION_TABLE_NAMES]) (await deleteRows(this.db, table, 'taskId', taskIds));
       (await deleteRows(this.db, 'world_instances', 'worldId', taskIds));
       (await deleteRows(this.db, 'task_intents', 'id', intentIds));
@@ -2402,6 +2431,8 @@ export class Store {
       (await deleteRows(this.db, 'inbox', 'id', authorizationInboxIds));
       (await this.db.prepare('DELETE FROM project_event_claims WHERE eventId IN (SELECT id FROM project_events WHERE projectId=?)').run(id));
       (await this.db.prepare('DELETE FROM project_events WHERE projectId=?').run(id));
+      // Its ready images' snapshots are deleted at the provider by the sweep, which finds them by name (world/ready-images.ts).
+      for (const table of READY_IMAGE_TABLE_NAMES) (await this.db.prepare(`DELETE FROM ${table} WHERE projectId=?`).run(id));
       (await this.db.prepare('DELETE FROM keyed_runs WHERE projectId=?').run(id));
       (await this.db.prepare('DELETE FROM task_follows WHERE projectId=?').run(id));
       // Incoming webhooks (src/integrations/incoming-webhooks.ts). CASE keeps
@@ -3370,10 +3401,12 @@ export class Store {
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
       for (const table of AGENT_STEP_TABLE_NAMES) (await deleteRows(this.db, table, 'taskId', taskIds));
+      (await deleteRows(this.db, WORLD_USAGE_TABLE, 'taskId', taskIds));
       for (const table of [...TASK_HISTORY_TABLE_NAMES, ...ATTENTION_TABLE_NAMES]) (await deleteRows(this.db, table, 'taskId', taskIds));
       (await deleteRows(this.db, 'world_instances', 'worldId', taskIds));
       (await deleteRows(this.db, 'task_intents', 'id', intentIds));
       (await deleteRows(this.db, 'settings', 'scopeKey', projectSettingKeys));
+      for (const table of READY_IMAGE_TABLE_NAMES) (await deleteRows(this.db, table, 'projectId', projectIds));
       (await deleteRows(this.db, 'cards', 'scopeId', [organizationId, ...projectIds]));
       (await this.db.prepare('DELETE FROM project_event_claims WHERE eventId IN (SELECT id FROM project_events WHERE organizationId=?)').run(organizationId));
       (await this.db.prepare('DELETE FROM project_events WHERE organizationId=?').run(organizationId));
@@ -5739,6 +5772,7 @@ export class Store {
       (await this.db.prepare('DELETE FROM inbox WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM events WHERE taskId = ?').run(taskId));
       for (const table of AGENT_STEP_TABLE_NAMES) (await this.db.prepare(`DELETE FROM ${table} WHERE taskId = ?`).run(taskId));
+      (await this.db.prepare(`DELETE FROM ${WORLD_USAGE_TABLE} WHERE taskId = ?`).run(taskId));
       for (const table of [...TASK_HISTORY_TABLE_NAMES, ...ATTENTION_TABLE_NAMES]) (await this.db.prepare(`DELETE FROM ${table} WHERE taskId = ?`).run(taskId));
       (await this.db.prepare('DELETE FROM task_tags WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_todos WHERE taskId = ?').run(taskId));
@@ -12571,7 +12605,18 @@ export class Store {
         commercialTerms: row.commercialTermsJson ? JSON.parse(String(row.commercialTermsJson)) : undefined }));
   }
 
+  /** Run `listener` once, just before this store closes (a process's shutdown): write-behind buffers flush here. */
+  onClose(listener: () => Promise<unknown> | unknown): () => void {
+    this.closeListeners.add(listener);
+    return () => this.closeListeners.delete(listener);
+  }
+
   async close() {
+    const listeners = [...this.closeListeners];
+    this.closeListeners.clear();
+    for (const listener of listeners) {
+      try { await listener(); } catch (error) { console.warn('[store] a close listener failed:', error instanceof Error ? error.message : error); }
+    }
     this.organizationEntitlementListeners.clear();
     (await this.db.close());
   }
