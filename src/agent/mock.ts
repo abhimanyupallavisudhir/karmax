@@ -525,8 +525,7 @@ export class MockAdapter implements AgentAdapter {
     // injected as a system message that never reaches the parent agent.
     const persistent = failingWorlds.get(input.world.handle.id);
     if (persistent) throw providerErrorFromMessage('mock', persistent);
-    // tavya's setup notices (a branch it changed) are context, not the request:
-    // a real agent still acts on the prompt they follow.
+    // tavya's setup notice after the prompt is read with it, not instead of it.
     const recent = input.messages.filter((m) => m.role === 'user' && !isSetupNotice(m));
     const initialText = recent.length ? recent[recent.length - 1]!.text : input.systemPrompt;
     const full = initialText.match(/^@capacityfull\s+(\d+)\s*(.*)$/m);

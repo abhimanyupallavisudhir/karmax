@@ -76,14 +76,13 @@ export function messageAuthor(m: Pick<Message, 'role' | 'author'>): string | und
   return m.author;
 }
 
-/** tavya's setup warnings, which runs before `software-dev-setup-notices-v1`
- * recorded as the main agent's own words. */
-const LEGACY_AGENT_NOTICE = /^branch-warning-\d+$/;
+/** tavya's setup warnings (software-dev's `branch-warning-N`): notices to the
+ * agent since `software-dev-setup-notices-v1`, the main agent's own words in
+ * runs before it. */
+const SETUP_NOTICE = /^branch-warning-\d+$/;
 
-/** Whether `m` is one of tavya's setup notices (a branch it changed), not
- * anything a person or agent said. */
 export function isSetupNotice(m: Pick<Message, 'id'>): boolean {
-  return LEGACY_AGENT_NOTICE.test(m.id);
+  return SETUP_NOTICE.test(m.id);
 }
 
 /**
