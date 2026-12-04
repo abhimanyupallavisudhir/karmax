@@ -26,6 +26,16 @@ const wikiSelector = (version?: WikiVersion) => (version?.task ? { task: version
 import { paths } from '../config/paths.js';
 import { continuedReply } from '../domain/forks.js';
 import { CLOUD_WORLD_PROVIDERS, COMPUTER_ROUTE_DESCRIPTION, computerRouteQuery, type CloudWorldProvider } from '../domain/computer.js';
+import { PERSON_BROWSER_ACTIONS, PERSON_BROWSER_CONSEQUENCES, PERSON_BROWSER_DESCRIPTION, PERSON_BROWSER_UPLOAD_MAX_BYTES, uploadMediaType } from '../domain/person-browser-tool.js';
+
+/** person_browser's arguments as zod (its JSON Schema is PERSON_BROWSER_PARAMETERS). */
+function personBrowserShape() {
+  return { action: z.enum(PERSON_BROWSER_ACTIONS), page_id: z.number().optional(), url: z.string().optional(),
+    type: z.enum(['url', 'back', 'forward', 'reload']).optional(), uid: z.string().optional(), value: z.string().optional(),
+    elements: z.array(z.object({ uid: z.string(), value: z.string() })).optional(), text: z.string().optional(), key: z.string().optional(),
+    dbl_click: z.boolean().optional(), consequence: z.enum(PERSON_BROWSER_CONSEQUENCES).optional(), file_path: z.string().optional(),
+    full_page: z.boolean().optional(), timeout_ms: z.number().optional(), person: z.string().optional() };
+}
 
 // Re-exported so the platform MCP module stays the one place a reader looks for
 // the agent-facing contract; `src/agent/tools.ts` imports the same definitions
@@ -1056,6 +1066,29 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
       inputSchema: { itemId: z.string().optional(), domain: z.string().optional(), why: z.string().optional() },
     },
     async (a) => wrap(async () => (await ops.platformRequest('POST', '/api/vault/session/use', a))),
+  );
+  // A person's own browser (wiki features/browser-extension): the same contract as the turn tool,
+  // with a screenshot returned as an image and an upload read from this process's files.
+  server.registerTool(
+    'person_browser',
+    { description: PERSON_BROWSER_DESCRIPTION, inputSchema: personBrowserShape() },
+    async (a: Record<string, unknown>) => {
+      try {
+        const { file_path: filePath, ...rest } = a;
+        if (rest.action === 'upload_file') {
+          const fs = await import('node:fs/promises');
+          const where = String(filePath ?? '');
+          const bytes = await fs.readFile(where);
+          if (bytes.length > PERSON_BROWSER_UPLOAD_MAX_BYTES) return ok(JSON.stringify({ status: 'refused', code: 'bad_request', reason: 'Files up to 10 MB can be uploaded.' }));
+          const name = where.split('/').pop() || 'file';
+          Object.assign(rest, { name, mime: uploadMediaType(name), data: bytes.toString('base64') });
+        }
+        const result = await ops.platformRequest('POST', '/api/person-browser', rest) as Record<string, unknown>;
+        if (typeof result?.png !== 'string') return ok(JSON.stringify(result));
+        const { png, ...text } = result;
+        return { content: [{ type: 'text' as const, text: JSON.stringify(text) }, { type: 'image' as const, data: png as string, mimeType: 'image/png' }] };
+      } catch (error) { return wrap(async () => { throw error; }); }
+    },
   );
   server.registerTool(
     'describe_platform',

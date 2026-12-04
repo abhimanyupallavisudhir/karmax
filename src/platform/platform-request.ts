@@ -40,7 +40,7 @@ export const WITHDRAW_PERMISSION_REQUEST = 'Withdraw a pending request you made 
 
 /** withdraw_ask (both tool surfaces): take back a question or request this task asked of people. */
 export const WITHDRAW_ASK = 'Take back something this task asked of people and no longer needs: a question or form, or a request of any kind '
-  + '(permission, authorization, vault credential, app connection, GitHub repository access, spend). Pass its id as update_todo lists it under "You" '
+  + '(permission, authorization, vault credential, app connection, GitHub repository access, spend, browsing through a person\'s computer). Pass its id as update_todo lists it under "You" '
   + '(e.g. "form:ask-12:0", "question:ask-7", "credential:<request id>"). It closes everywhere at once: off the task\'s list, For me and the inbox, '
   + 'and nobody can answer or approve it any more. To change a question instead, ask the new version with replaces: its id (pause, escalate_to_human). '
   + 'A request cannot be reworded: withdraw it, then request again. Already answered or decided: returned as it is.';

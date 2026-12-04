@@ -194,7 +194,7 @@ describe('agents withdraw or replace what they asked', () => {
 
   it('withdraws a request of every kind the task raises; the person\'s list and For me drop it', async () => {
     const org = 'org_personal';
-    const kinds = ['permission', 'credential', 'connection', 'project-account', 'spend', 'repository-access'] as const;
+    const kinds = ['permission', 'credential', 'connection', 'project-account', 'spend', 'repository-access', 'relay'] as const;
     for (const kind of kinds) {
       const f = await fixture();
       const owner = await f.tokenFor('user:owner');
@@ -213,6 +213,8 @@ describe('agents withdraw or replace what they asked', () => {
       if (kind === 'repository-access') await f.store.kvSet(`repository-access:request:${org}:${taskId}:racc_1`, JSON.stringify({ id: 'racc_1',
         type: 'repository-access', organizationId: org, taskId, projectId: f.project.id, repositoryId: 'repo', slug: 'acme/site', userId: 'dev', login: 'dev-gh',
         role: 'push', approvers: [{ userId: 'owner', login: 'ann-gh' }], recipients: ['owner'], status: 'pending', createdAt: now }));
+      if (kind === 'relay') await f.store.kvSet('relay:request:rrq_1', JSON.stringify({ id: 'rrq_1', taskId, projectId: f.project.id, organizationId: org,
+        owner: 'owner', requester: 'owner', why: 'Sign in to the bank', status: 'pending', createdAt: now, updatedAt: now }));
       const open = async () => (await f.api.listTodos(owner, taskId)).items.filter((i) => i.kind === kind && !i.done);
       const [item] = await open();
       expect(item, kind).toBeDefined();

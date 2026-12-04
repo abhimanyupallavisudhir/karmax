@@ -225,6 +225,9 @@ async function seedEveryKind(f: Awaited<ReturnType<typeof fixture>>, kind: Decis
       taskId, role: 'do', source: { kind: 'account', connectionId: 'conn_mine', label: 'Gmail', server: 'gmailmcp.googleapis.com' }, deciders: { userId: 'owner' },
       tool: 'create_filter', request: { mode: 'form', message: 'Create a filter for mail from github.com?', requestedSchema: { type: 'object', properties: {} } },
       fingerprint: 'f', status: 'open', createdAt: now }));
+    // Browsing through Ann's computer (wiki features/browsing-relay): hers alone to decide.
+    case 'relay': return void await f.store.kvSet('relay:request:rrq_1', JSON.stringify({ id: 'rrq_1', taskId, projectId: f.project.id, organizationId: org,
+      owner: 'owner', requester: 'dev', why: 'The shop blocks cloud servers', status: 'pending', createdAt: now, updatedAt: now }));
     case 'review': case 'review-named': return;
   }
 }

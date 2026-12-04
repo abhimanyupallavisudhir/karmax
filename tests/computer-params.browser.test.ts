@@ -25,6 +25,12 @@ it('lets a running task resize its computer, and nothing else about it', async (
   await block.locator('.cf-disk').fill('50');
   expect(await ui.run(`collectParamEdits(document.getElementById('tp-params'), paramFields({ workflow: 'software-dev', taskId: 't' }))`))
     .toEqual({ computer: { provider: 'e2b', cpu: 2, memoryMb: 2048, diskGb: 50, flavor: 'headless', network: { unrestricted: true } } });
+  // When the browser goes through the person's computer can change too (wiki features/browsing-relay).
+  expect(await block.locator('.cf-browse').evaluate((select) => (select as unknown as { disabled: boolean }).disabled)).toBe(false);
+  await block.locator('.computer-more summary').click();
+  await block.locator('.cf-browse').selectOption('always');
+  expect(await ui.run(`collectParamEdits(document.getElementById('tp-params'), paramFields({ workflow: 'software-dev', taskId: 't' }))`))
+    .toMatchObject({ computer: { diskGb: 50, browseVia: 'always' } });
   // Once used up (past the point of no return, or finished), the whole block is frozen.
   await render([]);
   expect(Object.values(await disabled()).every(Boolean)).toBe(true);

@@ -62,6 +62,8 @@ export type TodoAskKind = DecisionKind;
 
 /** A call that acts on a derived item, through the ask's own route. */
 export interface TodoRoute { method: 'POST' | 'PUT' | 'PATCH' | 'DELETE'; path: string; body?: Record<string, unknown> }
+/** An answer offered on a derived item: its label and the call it makes. */
+export interface TodoAction { label: string; route: TodoRoute; primary?: boolean; tip?: string }
 
 /** An item as a reader sees it: names for its actors, and whether they may edit it. */
 export interface TodoItemView extends TodoItem {
@@ -90,6 +92,9 @@ export interface TodoItemView extends TodoItem {
    *  call that does it: a request's own Ignore, or a question's Not now. */
   dismiss?: 'ignore' | 'not-now';
   dismissRoute?: TodoRoute;
+  /** A request decided right on the item: its answers, each through the
+   *  request's own route (a person's relay: Allow, Always, Decline). */
+  actions?: TodoAction[];
   /** Put aside without an answer ("Not now"): folded with the done ones. */
   dismissed?: { by: string; at: number; byLabel?: string };
   /** A question asked again, the same or explicitly replaced: `by` is the item

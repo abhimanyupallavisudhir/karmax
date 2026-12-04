@@ -27,6 +27,7 @@ import { IMPORT_TASK_BRANCH, LIST_TASK_FILES, READ_TASK_FILE, SEARCH_TASK_FILES,
   taskFileToolAnswer, taskFilesQuery, taskFilesRoute } from '../domain/task-files.js';
 import { CLOUD_WORLD_PROVIDERS, COMPUTER_ROUTE_DESCRIPTION, computerRouteQuery, isComputerless } from '../domain/computer.js';
 import { NO_COMPUTER_MESSAGE } from '../world/none.js';
+import { PERSON_BROWSER_DESCRIPTION, PERSON_BROWSER_PARAMETERS, PERSON_BROWSER_SHOTS, PERSON_BROWSER_UPLOAD_MAX_BYTES, uploadMediaType } from '../domain/person-browser-tool.js';
 
 /** The longest a single wait may last: a week, after which a parked world may hibernate. */
 export const MAX_WAIT_MINUTES = 7 * 24 * 60;
@@ -669,6 +670,8 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       },
     },
   },
+  // A person's own browser through their tavya extension (wiki features/browser-extension).
+  { name: 'person_browser', description: PERSON_BROWSER_DESCRIPTION, parameters: PERSON_BROWSER_PARAMETERS },
   // ─── task list operations ────────────────────────────────────────────────
   // These mirror the platform MCP server one-for-one. They used to exist ONLY
   // there, so an agent in a remote/cloud world — which falls back to these
@@ -1826,6 +1829,32 @@ export function platformToolHandlers(
     },
     async use_session(args) {
       return JSON.stringify(await platformRequest('POST', '/api/vault/session/use', { itemId: args?.item_id, domain: args?.domain, why: args?.why }));
+    },
+    // A person's own browser (wiki features/browser-extension): files cross between it and this world.
+    async person_browser(args) {
+      const { file_path: filePath, ...rest } = (args ?? {}) as Record<string, unknown>;
+      const action = String(rest.action ?? '');
+      const computerless = isComputerless(world?.handle?.kind);
+      if (action === 'upload_file') {
+        if (computerless) return JSON.stringify({ status: 'refused', code: 'bad_request', reason: `${NO_COMPUTER_MESSAGE} There is no file to upload.` });
+        const path = String(filePath ?? '').trim();
+        if (!path) return JSON.stringify({ status: 'refused', code: 'bad_request', reason: 'upload_file needs file_path: a file in your world' });
+        const bytes = await world.readFileBuffer(path);
+        if (bytes.length > PERSON_BROWSER_UPLOAD_MAX_BYTES) return JSON.stringify({ status: 'refused', code: 'bad_request', reason: 'Files up to 10 MB can be uploaded.' });
+        const name = path.split('/').pop() || 'file';
+        Object.assign(rest, { name, mime: uploadMediaType(name), data: bytes.toString('base64') });
+      }
+      const result = await platformRequest('POST', '/api/person-browser', rest) as Record<string, unknown>;
+      if (action === 'take_screenshot' && typeof result?.png === 'string') {
+        const png = Buffer.from(result.png, 'base64');
+        delete result.png;
+        if (computerless || !world.writeFileBuffer) return JSON.stringify({ ...result, screenshot: 'not saved: this task has no computer to keep it in' });
+        const where = String(filePath ?? '').trim() || `${PERSON_BROWSER_SHOTS}/page-${result.page_id ?? 0}-${Date.now()}.png`;
+        await world.writeFileBuffer(where, png);
+        ctx.emit(`screenshot ${where}`);
+        return JSON.stringify({ ...result, saved: where, next: 'Open the saved PNG with your file reader to see it.' });
+      }
+      return JSON.stringify(result);
     },
     // ─── task list operations (mirroring the platform MCP server) ─────────
     async create_task(args) {

@@ -4,8 +4,9 @@ import { cleanedReviewFiles } from '../domain/changed-files.js';
 import { withSpendResolutions } from './spend-review.js';
 import { withReviewArtifacts } from '../store/review-artifacts.js';
 import { projectAutonomy, setUpAutonomy } from './autonomous-projects.js';
-import { normalizeSharing, personalAskText, possessive } from '../domain/personal-items.js';
-import { personalAvatar, personalDecider, personalSpendAsk } from './personal-owner.js';
+import { normalizeSharing, personalAskText, possessive, sharingAllows, sharingAlwaysFor, sharingShows } from '../domain/personal-items.js';
+import { ownerOnlyText, personalAvatar, personalDecider, personalSpendAsk } from './personal-owner.js';
+import { openRelayRequest, organizationAllowsRelays, relayGrant, relayRequest, relaySettings, resolveRelayRequest, withdrawRelayRequest, type RelayRequest } from './relays.js';
 import { activateJudge, approvingJudges, judgeAuthorized, judgeRoute, organizationJudge, projectJudge, recordJudge, removeJudge } from './judge.js';
 import { JUDGE_AVATAR_ROLES, JUDGE_SCOPES, JUDGE_TEMPLATE_ID, judgeAuthorityText, judgeAvatarPrompt, normalizeJudge, storedJudge, type JudgeDuties, type JudgeScope } from '../domain/judge.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -158,7 +159,7 @@ import { TaskTodos, type TodoCaller, type TodoInput } from './task-todos.js';
 import { TaskBookmarks, type BookmarkCaller } from './task-bookmarks.js';
 import type { BookmarkView } from '../domain/bookmarks.js';
 import { OWN_AGENT, type TodoItemView, type TodoList } from '../domain/todos.js';
-import { offeredOwners, taskRequests, type RawRequest } from './task-asks.js';
+import { offeredOwners, personalRequestTitle, taskRequests, type RawRequest } from './task-asks.js';
 import { askClosuresKey, askDismissalsKey, askOpen, readAskClosures, readAskDismissals, waitSignature, type AskClosure, type RequestRecord, type AskClosures, type AskDismissals, type AskDismissalState } from '../domain/task-asks.js';
 import type { TodoAskContext } from './task-todos.js';
 import type { TodoRoute } from '../domain/todos.js';
@@ -1375,7 +1376,7 @@ export class KarmaxApi {
     if (caller.kind === 'system') return { kind: 'system', principal: caller.principal };
     const grant = caller.identitySessionId ? await new AppGrants(this.deps.store).get(caller.identitySessionId) : undefined;
     // A phone app's session is the console itself, like a browser sign-in.
-    return grant && grant.kind !== 'app' ? { kind: grant.kind, grantId: grant.id, name: grant.name } : undefined;
+    return grant && grant.kind !== 'app' && grant.kind !== 'browser' ? { kind: grant.kind, grantId: grant.id, name: grant.name } : undefined;
   }
 
   /**
@@ -4726,7 +4727,7 @@ export class KarmaxApi {
    * show — else whom it waits on, and its Ignore if they may use it.
    */
   private async decideTaskRequest(token: string, reader: ScopedToken, task: TaskRecord, organizationId: string, raw: RawRequest,
-    notNowRoute: (itemId: string) => TodoRoute): Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'dismissRoute'>> {
+    notNowRoute: (itemId: string) => TodoRoute): Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'dismissRoute' | 'actions'>> {
     const org = `?organizationId=${encodeURIComponent(organizationId)}`;
     const resolve = (base: string, id: string): TodoRoute => ({ method: 'POST', path: `${base}/${encodeURIComponent(id)}/resolve${org}`, body: { action: 'dismiss' } });
     const userId = speakingUser(reader);
@@ -4801,6 +4802,20 @@ export class KarmaxApi {
         const waitingOn = may ? undefined : await this.holdersText(organizationId, [{ capabilities: ['payment:write'], projectId: task.projectId }]);
         // A spend has no Ignore of its own: it is put aside on the list, as a question is.
         return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}), ...(may ? { dismissRoute: notNowRoute(`spend:${raw.request.id}`) } : {}) };
+      }
+      case 'relay': {
+        // A person's computer: they alone (or the Avatār they chose) decide (wiki features/browsing-relay).
+        const owner = raw.request.owner;
+        const decider = await personalDecider(this.deps.store, reader, owner, organizationId);
+        const may = decider === 'owner' || (decider === 'avatar' && (await relaySettings(this.deps.store, owner)).sharing.decides === 'avatar');
+        const waitingOn = may ? undefined : (await this.deps.store.userDisplayName(owner)) ?? 'the computer’s owner';
+        const route = `/api/relay/requests/${encodeURIComponent(raw.request.id)}`;
+        const requester = raw.request.requester && raw.request.requester !== owner ? (await this.deps.store.userDisplayName(raw.request.requester)) ?? 'their' : undefined;
+        return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}),
+          ...(may ? { dismissRoute: { method: 'POST', path: `${route}/deny`, body: { dismiss: true } },
+            actions: [{ label: 'Allow', primary: true, route: { method: 'POST', path: `${route}/allow`, body: {} }, tip: 'For this task' },
+              ...(requester ? [{ label: 'Always', route: { method: 'POST' as const, path: `${route}/allow`, body: { always: true } }, tip: `${possessive(requester)} tasks use it from now on, without asking` }] : []),
+              { label: 'Decline', route: { method: 'POST', path: `${route}/deny`, body: {} } }] } : {}) };
       }
     }
   }
@@ -4908,7 +4923,7 @@ export class KarmaxApi {
    * back something it asked of people — a question or form (one of its "You"
    * items, by id), or a request of any kind it raised (permission,
    * authorization, vault credential, app connection, GitHub repository
-   * access, spend). It closes everywhere: off the task's list, For me and the
+   * access, spend, browsing through a person's computer). It closes everywhere: off the task's list, For me and the
    * inbox, no longer answerable. `replaced`: a question the task asks again
    * reworded (`replaces` on pause or escalate_to_human), folded as Replaced
    * by that next ask. Only the asking task does this; people answer, put
@@ -4988,6 +5003,12 @@ export class KarmaxApi {
             detail: { requestId, taskId, reason } });
           await emit({ taskId, type: 'spend.approval-resolved', ts: Date.now(), payload: { requestId, status: 'canceled', reason } });
         }
+        break;
+      }
+      case 'relay': {
+        const withdrawn = await withdrawRelayRequest(this.deps.store, requestId, by, reason);
+        if (withdrawn) await emit({ taskId, type: 'relay.approval-resolved', ts: Date.now(),
+          payload: { requestId, ownerUserId: withdrawn.owner, action: 'withdraw', by, reason } });
         break;
       }
       default:
@@ -6998,6 +7019,75 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
    * for them (judged as the owner, so the asking person need not be able to
    * call it). The organization's and the project's Avatār are never asked.
    */
+  /**
+   * A task asks to browse through a person's computer (wiki
+   * features/browsing-relay § Who it serves): the task's person's own relay
+   * when it asks before their tasks use it, or another member's visible one.
+   * The ask goes to its owner alone (and their Avatār, when they let it decide).
+   */
+  async requestRelay(taskId: string, args: { owner?: string; why?: string }): Promise<{ status: 'allowed' | 'pending'; requestId?: string; message: string }> {
+    const store = this.deps.store;
+    const task = await store.getTask(taskId);
+    if (!task) throw new NotFoundError(`task ${taskId} not found`);
+    const project = await store.getProject(task.projectId);
+    const organizationId = project?.organizationId ?? 'org_personal';
+    const person = await store.taskPersonUserId(taskId);
+    if (!person) throw new ValidationError('This task acts for nobody, so no one’s computer carries its browsing.');
+    if (!(await organizationAllowsRelays(store, organizationId))) throw new ValidationError('This organization turned off browsing through people’s computers.');
+    const owner = args.owner || person;
+    const ownerName = (await store.userDisplayName(owner)) ?? undefined;
+    if (!(await store.hasOrganizationMembershipAsync(organizationId, owner)))
+      throw new NotFoundError(`${ownerName ?? owner} is not in this task’s organization`);
+    const { sharing } = await relaySettings(store, owner);
+    if (!sharingShows(sharing, owner, person)) throw new NotFoundError(`${ownerName ? possessive(ownerName) : 'That'} relay is not one this task can ask for`);
+    const granted = (await relayGrant(store, taskId))?.owner === owner;
+    if (granted || sharingAllows(sharing, owner, person, 'use'))
+      return { status: 'allowed', message: `${ownerName ? possessive(ownerName) : 'The'} computer already serves this task.` };
+    const { request, created } = await openRelayRequest(store, { taskId, projectId: task.projectId, organizationId, owner, requester: person,
+      ...(args.why ? { why: args.why } : {}) });
+    if (created) {
+      const ask = await personalRequestTitle(store, taskId, 'use', owner, 'computer to browse');
+      const audience = [`user:${owner}`];
+      const event = { taskId, type: 'relay.approval-requested', ts: Date.now(), payload: { requestId: request.id, ownerUserId: owner, audience, ask } };
+      const seq = await store.appendEvent(event);
+      this.deps.bus?.emit({ ...event, seq });
+      const avatar = sharing.decides === 'avatar' ? await personalAvatar(store, owner, organizationId) : undefined;
+      if (avatar) {
+        const route = `/api/relay/requests/${encodeURIComponent(request.id)}`;
+        const quoted = [untrustedBlock('title of the asking task', task.title), untrustedBlock('reason from the requesting agent', args.why)].filter(Boolean).join('\n');
+        await this.callAvatar(avatar, 'decide', `${avatar.name}: decide browsing through ${ownerName ? possessive(ownerName) : 'their'} computer`,
+          `${ask}
+You decide for ${ownerName ?? 'its owner'}: their computer’s relay lets tasks’ browsers reach sites through their home connection, so the sites see their IP address and the agent’s actions look like theirs. Task #${task.num ?? task.id} asks to use it.
+${quoted ? `${quoted}\n` : ''}
+Read the task (get_task, get_conversation) and judge whether ${ownerName ?? 'they'} would want this. Decide exactly once with platform_request: POST ${route}/allow with body {} (this task only) or {"always": true} (this person's tasks from now on), or POST ${route}/deny with body {}. Prefer the narrowest that does the job; if only ${ownerName ?? 'they'} should decide, do nothing and say so. Then briefly report the decision.`,
+          { taskId, type: 'avatar.relay-dispatch-failed', payload: { requestId: request.id, avatarId: avatar.id } }, { person: owner });
+      }
+    }
+    return { status: 'pending', requestId: request.id,
+      message: `Asked ${owner === person ? 'the task’s person' : ownerName ?? 'its owner'} to let this task browse through their computer; it starts once they allow it.` };
+  }
+
+  /** The owner's (or their Avatār's) answer to a relay request: this task, always this person's tasks, no, or Ignore. */
+  async decideRelayRequest(caller: ScopedToken, id: string, action: 'task' | 'always' | 'deny' | 'dismiss'): Promise<RelayRequest> {
+    const store = this.deps.store;
+    const request = await relayRequest(store, id);
+    if (!request) throw new NotFoundError(`no relay request ${id}`);
+    const decider = await personalDecider(store, caller, request.owner, request.organizationId);
+    const { sharing } = await relaySettings(store, request.owner);
+    if (decider !== 'owner' && !(decider === 'avatar' && sharing.decides === 'avatar' && action !== 'dismiss'))
+      throw new CapabilityError(await ownerOnlyText(store, request.owner, 'computer', 'browsing through'));
+    if (request.status !== 'pending') return request;
+    const by = decidingPrincipal(caller);
+    const next = await resolveRelayRequest(store, request, action, by);
+    if (action === 'always' && request.requester)
+      await store.kvSet(`relay:settings:${request.owner}`, JSON.stringify({ sharing: sharingAlwaysFor(sharing, request.owner, request.requester, 'use') }));
+    const type = action === 'dismiss' ? 'relay.approval-dismissed' : 'relay.approval-resolved';
+    const event = { taskId: request.taskId, type, ts: Date.now(), payload: { requestId: id, ownerUserId: request.owner, action, by } };
+    const seq = await store.appendEvent(event);
+    this.deps.bus?.emit({ ...event, seq });
+    return next;
+  }
+
   async routePersonalSpend(request: { id: string; taskId: string; organizationId: string; amount: number; currency: string;
     merchant?: string | null; why?: string | null }, card: { id: string; scopeId?: string; label: string; cap: number; sharing?: unknown }):
     Promise<{ audience: string[]; avatarId?: string }> {
