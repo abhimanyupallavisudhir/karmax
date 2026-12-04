@@ -9,6 +9,7 @@ import { CheckpointRefusedError } from '../world/checkpoint-chunks.js';
 import { conversationFor, participantLabel, withPlatformNotices, workDigest } from '../domain/participants.js';
 import { forkCut, forkSourceRole } from '../domain/forks.js';
 import { currentSessionPoint, materializeForkAt, readTurnEnd, saveTurnEnd, turnCommits } from '../agent/fork-at.js';
+import { isMessagesSession, messagesSessionExists } from '../agent/messages-session.js';
 import { refusedFormsNotice, withRefusedForms } from '../domain/message-forms.js';
 import { gitDerivedReviewSummary, isGitDerivedReviewSummary, placedByTavya, withoutPlatformPaths, workspaceReviewSummary, type ChangedFilesReview } from '../domain/changed-files.js';
 import { createHash } from 'node:crypto';
@@ -3714,8 +3715,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       ) {
         throw new Error(`organization ${organizationId} has no usable ${credentialProvider(profile)} credential; connect an organization login or API key`);
       }
-      // API sessions are stateless. Cloud subscription sessions live in their
-      // sandbox; a requested cross-world session is materialized explicitly below.
+      // An API key's session lives on this host (Claude's Messages loop) or with
+      // the vendor (a Responses chain), never in a world. Cloud subscription
+      // sessions live in their sandbox; a requested cross-world session is
+      // materialized explicitly below.
       const apiRail = !!resolvedAuth?.apiKey || (!resolvedAuth && (
         (profile.provider === 'claude' && !!process.env.ANTHROPIC_API_KEY) ||
         (profile.provider === 'codex' && !!process.env.OPENAI_API_KEY) ||
@@ -3901,7 +3904,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             const source = { provider: turnProvider, last: cut.last, ...(end ? { end } : {}), ...(srcSession ? { session: srcSession } : {}),
               ...(srcHome ? { srcHome } : {}), worldPath: worldWorkingDirectory(world.handle), seed: `${args.taskId}:${speaker}` };
             if (turnProvider === profile.provider) {
-              const made = await materializeForkAt({ ...source, forkHome, remote: isRemote(args.worldHandle.kind) });
+              const made = await materializeForkAt({ ...source, forkHome, remote: isRemote(args.worldHandle.kind),
+                messagesApi: apiRail && profile.provider === 'claude' });
               if ('session' in made) {
                 prepared = true;
                 session = made.session;
@@ -3962,6 +3966,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             // host's copy wherever the turn runs (freehand.ts).
             if (profile.provider === 'opencode' || profile.provider === 'freehand') {
               prepared = true;
+            } else if (profile.provider === 'claude' && (apiRail || isMessagesSession(srcSession))) {
+              // Claude on an API key continues its own sessions, kept on this
+              // host (messages-session.ts); a Claude Code one starts from text
+              // there, as one of those does on a login.
+              prepared = apiRail && messagesSessionExists(srcSession);
             } else if (profile.provider !== 'kimi' && profile.provider !== 'grok') {
               if (remoteSubscriptionRail) {
                 const sourceHandle = (await store.currentWorld(spec.resumeFrom.taskId)) as WorldHandle | undefined;
@@ -4044,6 +4053,15 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             }
           }
         }
+      }
+
+      // Claude on an API key (the Messages loop) and Claude Code continue only
+      // their own sessions: after a switch between them the agent starts a
+      // fresh one with the whole conversation, as after a login change.
+      if (session && !fork && profile.provider === 'claude' && isMessagesSession(session) !== apiRail) {
+        session = undefined;
+        messages = ownView;
+        deliveredMessages = 0;
       }
 
       // A login of a task without a computer: its sandbox (the task's own,
@@ -5212,8 +5230,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
 
       // Where this turn left the session and the code, for a fork at its reply
       // ("Fork from here"). Best effort: without it the fork finds the turn by
-      // its reply's own record, and says which files it starts from. A turn on
-      // an API key has no session, but its agent and files are kept the same.
+      // its reply's own record, and says which files it starts from.
       if (result.finalActivity) {
         const home = resolvedAuth?.configHome;
         const point = result.session ? currentSessionPoint(profile.provider, result.session, home, result.finalActivity.id) : undefined;
