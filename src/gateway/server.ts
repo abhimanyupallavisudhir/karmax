@@ -12573,7 +12573,7 @@ export class Gateway {
         void this.relayHub?.recheckAll();
       } else if (method !== 'GET') return this.json(res, 405, { error: 'GET or PUT' });
       return this.json(res, 200, { allowed: await relays.organizationAllowsRelays(store, organizationId),
-        canManage: (await this.deps.tokens.check(token, 'organization:edit', { organizationId })).ok });
+        canManage: (await this.authz.check(token, 'organization:edit', { organizationId })).ok });
     }
     const taskAsk = p.match(/^\/api\/tasks\/([^/]+)\/relay\/requests$/);
     if (taskAsk) {
@@ -12585,12 +12585,12 @@ export class Gateway {
       // the task's organization up itself (tenancy matrix).
       const scope = { projectId: task.projectId, taskId, organizationId: (await store.getProject(task.projectId))?.organizationId ?? 'org_personal' };
       if (method === 'GET') {
-        if (!(await this.deps.tokens.check(token, 'task:read', scope)).ok) return this.json(res, 404, { error: 'task not found' });
+        if (!(await this.authz.check(token, 'task:read', scope)).ok) return this.json(res, 404, { error: 'task not found' });
         return this.json(res, 200, { requests: await relays.relayRequests(store, { taskId }) });
       }
       if (method !== 'POST') return this.json(res, 405, { error: 'GET or POST' });
       const own = authRecord.kind === 'agent' && authRecord.taskId === taskId;
-      if (!own && !(await this.deps.tokens.check(token, 'task:edit', scope)).ok)
+      if (!own && !(await this.authz.check(token, 'task:edit', scope)).ok)
         return this.json(res, 403, { error: 'only the task’s own agent, or someone who may edit it, asks for a relay for it' });
       const body = await this.body(req);
       try {

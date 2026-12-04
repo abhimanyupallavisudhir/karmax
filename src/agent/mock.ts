@@ -5,6 +5,7 @@ import { worldRepoTarget, worldRepos, worldWorkingRelativePath } from '../world/
 import { computerlessToolHandlers, platformToolHandlers as allToolHandlers } from './tools.js';
 import type { World } from '../world/types.js';
 import { isComputerless } from '../domain/computer.js';
+import { isSetupNotice } from '../domain/participants.js';
 
 /** The mock's tools, as a real adapter offers them: in a world, every
  * platform tool; without a computer, tavya's own only. */
@@ -524,7 +525,9 @@ export class MockAdapter implements AgentAdapter {
     // injected as a system message that never reaches the parent agent.
     const persistent = failingWorlds.get(input.world.handle.id);
     if (persistent) throw providerErrorFromMessage('mock', persistent);
-    const recent = input.messages.filter((m) => m.role === 'user');
+    // tavya's setup notices (a branch it changed) are context, not the request:
+    // a real agent still acts on the prompt they follow.
+    const recent = input.messages.filter((m) => m.role === 'user' && !isSetupNotice(m));
     const initialText = recent.length ? recent[recent.length - 1]!.text : input.systemPrompt;
     const full = initialText.match(/^@capacityfull\s+(\d+)\s*(.*)$/m);
     if (full && !capacityFull.has(input.world.handle.id))

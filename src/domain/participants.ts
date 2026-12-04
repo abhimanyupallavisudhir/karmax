@@ -80,6 +80,12 @@ export function messageAuthor(m: Pick<Message, 'role' | 'author'>): string | und
  * recorded as the main agent's own words. */
 const LEGACY_AGENT_NOTICE = /^branch-warning-\d+$/;
 
+/** Whether `m` is one of tavya's setup notices (a branch it changed), not
+ * anything a person or agent said. */
+export function isSetupNotice(m: Pick<Message, 'id'>): boolean {
+  return LEGACY_AGENT_NOTICE.test(m.id);
+}
+
 /**
  * The conversation with tavya's notices as tavya's: a setup warning an older
  * run recorded as the agent's message becomes a notice to it, as every other
@@ -89,7 +95,7 @@ const LEGACY_AGENT_NOTICE = /^branch-warning-\d+$/;
  */
 export function withPlatformNotices(messages: readonly Message[]): Message[] {
   return messages.map((m) => {
-    if (m.role !== 'agent' || !LEGACY_AGENT_NOTICE.test(m.id)) return m;
+    if (m.role !== 'agent' || !isSetupNotice(m)) return m;
     const { author: _author, sourceActivity: _source, ...notice } = m;
     return { ...notice, role: 'user' };
   });
