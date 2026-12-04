@@ -504,6 +504,41 @@ export function turnUsd(metadata: Record<string, any>): number {
   return usageCostUsd(counters, typeof metadata.model === 'string' ? metadata.model : undefined);
 }
 
+export interface TaskUsageSummary {
+  /** Per model: turns, tokens and their API-equivalent list dollars. */
+  models: Record<string, { turns: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; usd: number }>;
+  modelUsd: number;
+  /** Per `<provider>:<kind>` (world.active, world.disk): seconds and what tavya booked. */
+  compute: Record<string, { seconds: number; costMicros: number }>;
+  computeUsd: number;
+}
+
+/** What one task's usage rows add up to (GET /api/tasks/:id/usage). */
+export function taskUsageSummary(rows: Array<{ kind: string; provider: string; unit: string; quantity: number; costMicros: number;
+  metadata: Record<string, unknown> }>): TaskUsageSummary {
+  const models: TaskUsageSummary['models'] = {};
+  const compute: TaskUsageSummary['compute'] = {};
+  for (const row of rows) {
+    if (row.kind === 'agent.tokens') {
+      const m = row.metadata as Record<string, any>;
+      const key = typeof m.model === 'string' && m.model ? m.model : row.provider || 'unknown';
+      const entry = models[key] ??= { turns: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, usd: 0 };
+      entry.turns++;
+      entry.inputTokens += Number(m.inputTokens) || 0;
+      entry.outputTokens += Number(m.outputTokens) || 0;
+      entry.cacheReadTokens += Number(m.cacheReadTokens) || 0;
+      entry.cacheWriteTokens += Number(m.cacheWriteTokens) || 0;
+      entry.usd += turnUsd(m);
+    } else if (row.kind.startsWith('world.')) {
+      const entry = compute[`${row.provider}:${row.kind}`] ??= { seconds: 0, costMicros: 0 };
+      if (row.unit === 'second') entry.seconds += row.quantity;
+      entry.costMicros += row.costMicros;
+    }
+  }
+  return { models, modelUsd: Object.values(models).reduce((sum, entry) => sum + entry.usd, 0),
+    compute, computeUsd: Object.values(compute).reduce((sum, entry) => sum + entry.costMicros, 0) / 1e6 };
+}
+
 /** Which login served which share, and each subscription's windows against
  * its capacity (wiki features/quota-scheduling). `rows` are the window's and
  * the previous week's agent.tokens rows. */

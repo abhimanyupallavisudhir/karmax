@@ -589,7 +589,7 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/tasks\/[^/]+\/template$/.test(p)) return 'task:read';
   if (/^\/api\/projects\/[^/]+\/workflow-pins$/.test(p)) return read ? 'workflow:read' : 'workflow:edit';
   if (/^\/api\/projects\/[^/]+\/propose-workflow-edit$/.test(p)) return 'workflow:edit';
-  if (/\/(events|timing)$/.test(p) || p === '/api/activity') return 'task:event:read';
+  if (/\/(events|timing)$/.test(p) || /^\/api\/tasks\/[^/]+\/usage$/.test(p) || p === '/api/activity') return 'task:event:read';
   if (/\/(sessions|agents|conversation(?:\.jsonl)?|fork-history)$/.test(p)) return 'task:conversation:read';
   if (/\/fork-agent$/.test(p)) return 'task:conversation:fork';
   if (p === '/api/agent/git/publish') return 'task:git:publish';
@@ -8106,6 +8106,8 @@ export class Gateway {
       }
       const timingMatch = p.match(/^\/api\/tasks\/([^/]+)\/timing$/);
       if (timingMatch && method === 'GET') return this.json(res, 200, await api.taskTiming(token, timingMatch[1]!));
+      const usageMatch = p.match(/^\/api\/tasks\/([^/]+)\/usage$/);
+      if (usageMatch && method === 'GET') return this.json(res, 200, await api.taskUsage(token, usageMatch[1]!));
       const eventsMatch = p.match(/^\/api\/tasks\/([^/]+)\/events$/);
       if (eventsMatch && method === 'GET' && url.searchParams.has('steps')) {
         // `steps=N`: the console's task page reads steps, not events (src/platform/step-window.ts).
