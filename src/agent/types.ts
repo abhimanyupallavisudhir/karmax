@@ -121,6 +121,9 @@ export interface PlatformToolContext {
   onSecretEnvChange?(listener: () => void | Promise<void>): () => void;
 }
 
+/** See AdapterTurn.context. */
+export interface SessionContext { tokens?: number; compacted?: boolean }
+
 export interface TurnInput {
   profile: AgentProfile;
   world: World;
@@ -222,6 +225,11 @@ export interface AdapterTurn {
     totalTokens?: number;
     /** The same counters per model, when the adapter knows them (a sub-agent may run on another model). */
     models?: Record<string, { inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number }> };
+  /** The session's size as the turn ends: the input of its last main-loop
+   *  model request (cache included), and whether the harness compacted it
+   *  this turn. Long-running mode replaces a large session (wiki
+   *  features/long-running). Absent: the harness reported neither. */
+  context?: SessionContext;
   /** How many leading `input.messages` this turn actually delivered to the agent —
    *  the initial delta PLUS any follow-ups injected in-flight (streaming adapters).
    *  Absolute index into the `msgs` conversation, so the workflow can position the
@@ -245,6 +253,11 @@ export interface AdapterTurn {
 
 export interface AgentAdapter {
   readonly provider: Provider;
+  /** The harness shows its model its own context and cost meter (Freehand
+   *  does): tavya's meter is then not added to its turns (wiki
+   *  features/long-running). Either way the adapter reports the session's
+   *  size as AdapterTurn.context. */
+  readonly ownContextMeter?: boolean;
   /** Run one turn. Call ctx methods when the agent uses platform tools. */
   runTurn(input: TurnInput, ctx: PlatformToolContext): Promise<AdapterTurn>;
   /** Run one turn of a task without a computer (its world is `none`): host-side,

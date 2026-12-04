@@ -833,6 +833,8 @@ function daytonaNetwork(spec: WorldSpec): Record<string, unknown> {
     'cdn.playwright.dev', 'playwright.download.prss.microsoft.com',
     'deb.debian.org', 'security.debian.org', 'archive.ubuntu.com', 'security.ubuntu.com', 'dl.google.com',
     'api.anthropic.com', 'claude.ai', 'api.openai.com', 'chatgpt.com', 'auth.openai.com',
+    // PyPI: tavya installs Freehand there, as the other harnesses from npm (freehand-install.ts).
+    'pypi.org', 'files.pythonhosted.org',
     ...gateway, ...(spec.network?.allowDomains ?? [])])];
   return { domainAllowList: domains.join(',') };
 }

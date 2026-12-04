@@ -384,8 +384,10 @@ const REMOTE_CLI_INSTALLS = 3;
 /** The sandbox could not install a working agent CLI. Not the agent's fault
  * and usually transient (a dropped registry download), so the turn retries. */
 export class RemoteAgentCliUnavailable extends Error {
-  constructor(readonly packageSpec: string) {
-    super(`Could not start ${packageSpec} in the sandbox: it did not run after ${REMOTE_CLI_INSTALLS} fresh installs `
+  /** `cause`: what the install said, when it is not npm's (Freehand's pip). */
+  constructor(readonly packageSpec: string, cause?: string) {
+    super(cause ? `Could not start ${packageSpec} in the sandbox: ${cause}. Retry installs it again.`
+      : `Could not start ${packageSpec} in the sandbox: it did not run after ${REMOTE_CLI_INSTALLS} fresh installs `
       + '(npm skips a native binary it fails to download). Retry installs it again.');
     this.name = 'RemoteAgentCliUnavailable';
   }

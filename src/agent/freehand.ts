@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
@@ -9,7 +8,6 @@ import type { AgentActivity } from '../domain/types.js';
 import { karmaxHome } from '../config/paths.js';
 import { scrubbedEnv } from '../autonomy/config-homes.js';
 import { worldWorkingDirectory } from '../world/types.js';
-import type { World } from '../world/types.js';
 import { activityDetail } from './activity.js';
 import { atomicPrivateWrite } from './codex-history-files.js';
 import { CONTROL_SERVER_NAME, CONTROL_SOCKET_ENV, CONTROL_TOKEN_ENV, CONTROL_TOOLS_ENV, controlMcpServerSpec,
@@ -20,7 +18,7 @@ import { conversationToPromptText, messagesToDeliver } from './history.js';
 import { ProviderStreamError, SandboxProviderFailure } from './limits.js';
 import { modelProviderFromModel } from './provider-registry.js';
 import { FREEHAND_MCP_TIMEOUT_S, FREEHAND_VENDORS, ensureLocalFreehand, freehandRemoteDirectory } from './freehand-install.js';
-import { agentRecordId, isRemoteAgentWorld, REMOTE_ROOT, remoteAgentEnv, spawnRemoteAgentProcess, turnAgent,
+import { agentRecordId, isRemoteAgentWorld, REMOTE_ROOT, RemoteAgentCliUnavailable, remoteAgentEnv, spawnRemoteAgentProcess, turnAgent,
   validAcpSessionId, type RemoteSpawnedProcess } from './remote-process.js';
 import { exportRemoteAcpSession, hostAcpSessionFile, multiplexAcpChannel, prepareRemoteAcpTurn, readHostAcpSession,
   validAcpExport, type RemoteAcpTurn } from './remote-acp.js';
@@ -142,6 +140,8 @@ const FAILED = new Set(['error', 'stopped_usage_limit', 'stopped_max_cost', 'sto
 
 export class FreehandAdapter implements AgentAdapter {
   readonly provider = 'freehand' as const;
+  /** Freehand shows its model the context used, cost and time itself (wiki features/long-running). */
+  readonly ownContextMeter = true;
 
   /** A task without a computer has no bash for Freehand: its model runs on
    * the API rail with tavya's tools, as OpenCode's does there. */
@@ -219,8 +219,9 @@ export class FreehandAdapter implements AgentAdapter {
         // The task's instructions (AGENTS.md, CLAUDE.md) are read, as Claude Code and Codex read theirs.
         projects: { [cwd]: 'trusted' },
         mcp_servers: servers,
-        // Commands get the task's environment, never the model's key.
-        shell_environment_policy: { exclude: [api.key] },
+        // Commands get the task's environment, never the model's key; and the
+        // `freehand mcp call` the model runs waits as long as tavya's tools may.
+        shell_environment_policy: { exclude: [api.key], set: { FREEHAND_MCP_TIMEOUT_S: String(FREEHAND_MCP_TIMEOUT_S) } },
       };
       const write = async (absolute: string, content: string) => {
         if (!remote) { fs.writeFileSync(absolute, content, { mode: 0o600 }); return; }
@@ -257,7 +258,6 @@ export class FreehandAdapter implements AgentAdapter {
     let child: ChildProcess | RemoteSpawnedProcess;
     let io: { stdin: Writable; stdout: Readable };
     let remoteProcess: RemoteSpawnedProcess | undefined;
-    let custodyId: string | undefined;
     if (remote) {
       const env = remoteAgentEnv('freehand', home, { ...harnessEnv,
         KARMAX_GATEWAY_URL: process.env.KARMAX_PUBLIC_URL ?? process.env.KARMAX_GATEWAY_URL }, [api.key, 'FREEHAND_MCP_TIMEOUT_S', 'PYTHONUNBUFFERED']);
@@ -273,7 +273,6 @@ export class FreehandAdapter implements AgentAdapter {
     } else {
       const base = scrubbedEnv({ provider: 'freehand', ...(input.extraEnv ? { extra: input.extraEnv } : {}) });
       const custody = createCustodyEnv({ ...base, ...work, ...harnessEnv });
-      custodyId = custody.custodyId;
       const local = spawn(bin, args, { cwd, env: custody.env as Record<string, string>, stdio: ['pipe', 'pipe', 'pipe'], detached: true, windowsHide: true });
       local.on('error', () => {});
       if (local.pid) {
@@ -292,10 +291,17 @@ export class FreehandAdapter implements AgentAdapter {
     // The message: what this turn delivers, as one text (Freehand takes text).
     const prompt = conversationToPromptText(messagesToDeliver(input)).replace(/[\x04\x1e]/g, '');
     io.stdin.on('error', () => {});
-    io.stdin.end(`${prompt}\n`);
+    // Freehand reads the message to its end. In a cloud world the PTY stays
+    // open after it, carrying tool answers back (the relay ends the harness's
+    // input at 0x04 and keeps routing control frames): ending the stream
+    // would leave every tavya tool call there unanswered.
+    if (remote) io.stdin.write(`${prompt}\n\x04\n`);
+    else io.stdin.end(`${prompt}\n`);
 
     let sessionId: string | undefined;
     let baseline: Usage | undefined;
+    let contextTokens: number | undefined;
+    let compacted = false;
     let result: { status?: string; summary?: string; usage?: Usage } | undefined;
     const messages: string[] = [];
     let message: { id: string; text: string } | undefined;
@@ -317,6 +323,8 @@ export class FreehandAdapter implements AgentAdapter {
     const onEvent = (event: any) => {
       switch (event?.type) {
         case 'karmax_usage_baseline': baseline = event; break;
+        case 'karmax_context': if (Number(event.tokens) > 0) contextTokens = Number(event.tokens); break;
+        case 'compaction': compacted = true; break;
         case 'session':
           if (typeof event.id === 'string' && validAcpSessionId(event.id)) { sessionId = event.id; ctx.onSession?.(event.id); }
           break;
@@ -384,7 +392,11 @@ export class FreehandAdapter implements AgentAdapter {
     const usage = freehandTurnUsage(result?.usage, baseline, input.profile.model!);
     if (usage) ctx.reportUsage?.(usage);
     if (ctx.signal?.aborted) throw new Error('freehand turn cancelled');
-    if (remoteProcess?.unavailable) throw remoteProcess.unavailable;
+    if (remoteProcess?.unavailable) {
+      // The install's own last words (no Python 3.10, PyPI unreachable), not npm's.
+      const said = stderr.trim().split('\n').reverse().find((line) => /freehand|python/i.test(line));
+      throw said ? new RemoteAgentCliUnavailable(remoteProcess.unavailable.packageSpec, said.trim().slice(0, 300)) : remoteProcess.unavailable;
+    }
     if (remoteProcess?.lost && !result) throw remoteProcess.lost;
     if (!result) {
       throw new Error(`Freehand ended without a result (exit ${exit.code ?? exit.signal ?? 'unknown'})${stderr.trim() ? `: ${stderr.trim().slice(-1500)}` : ''}`);
@@ -400,6 +412,7 @@ export class FreehandAdapter implements AgentAdapter {
       ...(sessionId ? { session: sessionId } : {}),
       output: messages.join('\n\n'),
       ...(usage ? { usage } : {}),
+      ...(contextTokens || compacted ? { context: { ...(contextTokens ? { tokens: contextTokens } : {}), ...(compacted ? { compacted } : {}) } } : {}),
     };
   }
 }
