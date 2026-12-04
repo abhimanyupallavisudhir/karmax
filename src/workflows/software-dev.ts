@@ -953,6 +953,8 @@ async function softwareDevImpl(
   const proposalBeforeReview = !repositoryless && minor >= 12;
   const explicitPrCycle = !repositoryless && minor >= 13;
   const classifiedGithubStates = minor >= 14;
+  /** Waiting out GitHub errors with backoff (GITHUB_ERROR_BACKOFF), which takes a follow-up. */
+  let githubBackoffWait = false;
   const intentAuthorizedLanding = !repositoryless && minor >= 16;
   // v1.17-v1.19 made Karmax's front-held queue authoritative. v1.20 replaces
   // that model with provider ownership and a fair fallback admission turn;
@@ -1640,6 +1642,8 @@ async function softwareDevImpl(
       case 'pr':
         return [cancel];
       case 'merge':
+        // Backing off GitHub errors for hours (GITHUB_ERROR_BACKOFF): a message returns it to Do.
+        if (waitingFor?.kind === 'github' && githubBackoffWait) return [followUp, cancel];
         // A CI hold: Retry CI (Confirm), Send to the agent, Cancel.
         return waitingFor?.kind === 'human'
           ? [confirm, ...(waitingFor.reason === 'ci' ? [{ name: SIG.repairCi, kind: 'signal' as const, label: 'Send to the agent', enabled: true }] : []),
@@ -7251,6 +7255,23 @@ Inspect the complete current diff and specifically compare its delta from the re
         if (cancelled) return await abort();
         continue;
       }
+      /** A message to a held landing returns the preserved proposal to Do. */
+      const returnLandingToDo = () => {
+        confirmed = false;
+        prRequested = false;
+        branchPreparedForPr = false;
+        if (intentAuthorizedLanding && landing.authorization !== 'none') repairValidationPending = true;
+        else checkoutApprovals = {};
+        githubErrorPolls = 0;
+        stage = 'do';
+        status = 'active';
+        // A run recovered into landing skipped Do on its way back, and
+        // landed again without the agent reading the message (#1230).
+        if ((recoveryStage === 'pr' || recoveryStage === 'merge') && patched(RECOVERED_LANDING_DO)) {
+          recoveredLandingNeedsDo = true;
+          reopenRecoveredDo();
+        }
+      };
       const backsOff = decision.status === 'retryable-error' && patched(GITHUB_ERROR_BACKOFF);
       if (decision.status === 'retryable-error'
         && ++githubErrorPolls < (backsOff ? MAX_GITHUB_ERROR_BACKOFF_POLLS : MAX_GITHUB_ERROR_POLLS)) {
@@ -7264,11 +7285,22 @@ Inspect the complete current diff and specifically compare its delta from the re
             ? `${decision.detail ?? 'GitHub is temporarily unavailable'} Trying again in ${waitPhrase(delay as number)} (attempt ${githubErrorPolls + 1}).`
             : `${decision.detail ?? 'GitHub is temporarily unavailable'} Retrying automatically (${githubErrorPolls}/${MAX_GITHUB_ERROR_POLLS}).`,
         };
+        // A backoff lasts hours, so it takes a message: one returns the task
+        // to Do, as a follow-up to a landing hold does.
+        const backoffSeen = msgs.length;
+        githubBackoffWait = backsOff;
         await publish();
         const providerSeen = providerChangeEpoch;
-        await condition(() => cancelled || (fairLanding && providerChangeEpoch > providerSeen), delay);
+        await condition(() => cancelled || (fairLanding && providerChangeEpoch > providerSeen)
+          || (backsOff && mainUnreadSince(backoffSeen)), delay);
+        githubBackoffWait = false;
         waitingFor = undefined;
         if (cancelled) return await abort();
+        if (backsOff && mainUnreadSince(backoffSeen)) {
+          if (frontHeldLanding) await releaseRetainedLandingDomains();
+          returnLandingToDo();
+          continue proposalCycle;
+        }
         continue;
       }
       if (decision.status === 'needs-authorizer'
@@ -7324,20 +7356,7 @@ Inspect the complete current diff and specifically compare its delta from the re
         });
         ciRepairRequested = false;
         if (msgs.length > waitSeen) {
-          confirmed = false;
-          prRequested = false;
-          branchPreparedForPr = false;
-          if (intentAuthorizedLanding && landing.authorization !== 'none') repairValidationPending = true;
-          else checkoutApprovals = {};
-          githubErrorPolls = 0;
-          stage = 'do';
-          status = 'active';
-          // A run recovered into landing skipped Do on its way back, and
-          // landed again without the agent reading the message (#1230).
-          if ((recoveryStage === 'pr' || recoveryStage === 'merge') && patched(RECOVERED_LANDING_DO)) {
-            recoveredLandingNeedsDo = true;
-            reopenRecoveredDo();
-          }
+          returnLandingToDo();
           continue proposalCycle;
         }
         confirmed = false;
