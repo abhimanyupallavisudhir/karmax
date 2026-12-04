@@ -140,7 +140,7 @@ export async function bumpAutoSize(store: Pick<Store, 'kvGet' | 'kvSet'>, taskId
   const to: MachineShape = { ...from, memoryMb: up.memoryMb, ...(auto.dimensions.includes('cpu') ? { cpu: up.cpu } : {}) };
   const gb = (mb: number | undefined) => `${Math.round((mb ?? AUTO_SIZE.minimum.memoryMb) / 1024)} GB`;
   const reason = `${gb(to.memoryMb)}, after running out of memory at ${gb(from.memoryMb)}`;
-  await store.kvSet(autoBumpKey(taskId), JSON.stringify({ ...(prior ?? {}), memoryMb: to.memoryMb,
+  await store.kvSet(autoBumpKey(taskId), JSON.stringify({ ...prior, memoryMb: to.memoryMb,
     ...(to.cpu != null ? { cpu: to.cpu } : {}), reason, generation: world.generation ?? 1, at: Date.now(),
     ...(evidence.kills != null ? { kills: evidence.kills } : prior?.kills != null ? { kills: prior.kills } : {}) } satisfies Bump));
   return { from, to, reason };
