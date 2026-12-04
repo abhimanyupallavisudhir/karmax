@@ -4,6 +4,7 @@ import { MockAdapter } from './mock.js';
 import { CodexAdapter } from './codex.js';
 import { ClaudeAdapter } from './claude.js';
 import { AcpAdapter } from './acp.js';
+import { FreehandAdapter } from './freehand.js';
 import { hasAcpAmbientLogin, isAgentProvider, mockAgentEnabled } from './provider-registry.js';
 
 /**
@@ -17,6 +18,11 @@ export function buildAdapters(): Map<Provider, AgentAdapter> {
   m.set('codex', new CodexAdapter());
   m.set('claude', new ClaudeAdapter());
   m.set('opencode', new AcpAdapter('opencode'));
+  // Behind their plans' Early-access switches (provider-registry.ts HARNESS_FLAGS):
+  // a turn on one reaches its adapter only where the switch is on.
+  m.set('kimi', new AcpAdapter('kimi'));
+  m.set('antigravity', new AcpAdapter('antigravity'));
+  m.set('freehand', new FreehandAdapter());
   return m;
 }
 

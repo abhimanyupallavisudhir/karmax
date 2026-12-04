@@ -27,6 +27,7 @@ import { bearerRefresh } from './opencode-logins.js';
 import { ANTIGRAVITY_BUILDS, ANTIGRAVITY_VERSION, KIMI_CODE_PACKAGE, OPENCODE_PACKAGE as PINNED_OPENCODE_PACKAGE } from './acp-packages.js';
 import { isKimiCredential, kimiSandboxCredential } from './acp-harnesses.js';
 import { antigravitySandboxCredential } from './antigravity-logins.js';
+import { FREEHAND_REMOTE_ASSETS, FREEHAND_VERSION, freehandInstall, freehandRemoteDirectory } from './freehand-install.js';
 import { ANTIGRAVITY_TOKEN_FILE } from './provider-registry.js';
 
 // CheckpointService already excludes this injection surface. Keep it under the
@@ -595,7 +596,9 @@ function acpBootstrapRequest(world: World, provider: Provider, absolute: string,
     key: JSON.stringify([world.handle.root, provider, absolute, session ?? null, 'acp']),
     home: absolute,
     ...(session && validAcpSessionId(session) ? { acpSession: { home: absolute, session } } : {}),
+    // Freehand installs from the files the turn uploads (freehand.ts), in its launcher.
     ...(provider === 'antigravity' ? { install: antigravityInstall(world) }
+      : provider === 'freehand' ? {}
       : { warm: { spec, bin: provider, version: spec.slice(spec.lastIndexOf('@') + 1) } }),
   };
 }
@@ -973,7 +976,7 @@ export function remoteAgentEnv(provider: Provider, home: string, source: Record<
   forward: readonly string[] = []): Record<string, string> {
   const homeEnv: Record<string, string> = isAcpProvider(provider)
     ? Object.fromEntries(Object.entries(acpHomeEnv(provider, home)).map(([key, value]) => [key, value.split(path.sep).join('/')]))
-    : provider === 'claude' ? { CLAUDE_CONFIG_DIR: home } : { CODEX_HOME: home };
+    : provider === 'claude' ? { CLAUDE_CONFIG_DIR: home } : provider === 'freehand' ? { FREEHAND_HOME: home } : { CODEX_HOME: home };
   const out: Record<string, string> = { ...homeEnv };
   for (const key of new Set([
     'KARMAX_TOKEN', 'KARMAX_GATEWAY_URL', 'CLAUDE_CODE_OAUTH_TOKEN',
@@ -1026,6 +1029,8 @@ export function remoteAgentCommand(provider: Provider, command: string, args: st
   if (provider === 'kimi') return { command: 'npx', args: ['--yes', kimiPackage(), ...args] };
   // Not on npm: installed from Google's release (`antigravityInstall`).
   if (provider === 'antigravity') return { command: 'release', args: ['--release', `antigravity@${ANTIGRAVITY_VERSION}`, ...args] };
+  // A Python package: installed from PyPI with tavya's pins (freehand.ts `freehandInstall`).
+  if (provider === 'freehand') return { command: 'release', args: ['--release', `freehand@${FREEHAND_VERSION}`, ...args] };
   if (provider !== 'codex') throw new Error(`the ${provider} agent has no remote (cloud sandbox) package`);
   return { command: 'npx', args: ['--yes', CODEX_PACKAGE, ...args] };
 }
@@ -1132,8 +1137,11 @@ export function spawnRemoteAgentProcess(opts: {
     + `"$bin" --version </dev/null >/dev/null 2>&1 && break; tries=$((tries+1)); install="\${bin%/node_modules/.bin/*}"; `
     + `case "$install" in */_npx/*) if [ "$tries" -lt ${REMOTE_CLI_INSTALLS} ]; then ${trace('cli-reinstall')}; rm -rf -- "$install"; continue; fi;; esac; `
     + `printf '%s does not run (%s --version failed)\\n' ${quote(packageSpec)} "$bin" >&2; exit ${REMOTE_CLI_UNAVAILABLE}; done`;
-  const resolve = opts.provider === 'antigravity'
-    ? `${antigravityInstall(opts.world)}\n"$bin" --version </dev/null >/dev/null 2>&1 || { printf '%s does not run\\n' ${quote(packageSpec)} >&2; exit ${REMOTE_CLI_UNAVAILABLE}; }`
+  const installed = (install: string) =>
+    `${install}\n"$bin" --version </dev/null >/dev/null 2>&1 || { printf '%s does not run\\n' ${quote(packageSpec)} >&2; exit ${REMOTE_CLI_UNAVAILABLE}; }`;
+  const resolve = opts.provider === 'antigravity' ? installed(antigravityInstall(opts.world))
+    : opts.provider === 'freehand' ? installed(freehandInstall(freehandRemoteDirectory(opts.world),
+      path.posix.join(opts.world.handle.root, FREEHAND_REMOTE_ASSETS), REMOTE_CLI_UNAVAILABLE))
     : runnable;
   const selectedCommand = `${trace('cli-version-check')}; if ${bakedMatches}; then bin=${quote(bakedExecutable)}; else ${trace('cli-resolve')}; ${resolve}; fi; `
     // Later commands of this turn (an ACP session export) run the same CLI.
