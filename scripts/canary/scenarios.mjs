@@ -95,6 +95,48 @@ export function longStepShortfall(text, marker) {
   return lines.every((got, i) => got.trim() === longStepLine(marker, i + 1)) ? lines.length : undefined;
 }
 
+/**
+ * The failure resize reports when tavya moved the task and resumed it, but the agent, instead of answering, redid its
+ * steps and paused again, turn after turn. On an organization API key (as on staging) Claude's Messages API loop
+ * replays only the conversation's text, so a resumed agent sees "the resize is applied" with no tool call behind it
+ * and may decide it never ran one (Deploy run 47408565074: four more pauses, "I never ran those calls"; #1252).
+ * quarantine.json matches it.
+ */
+export const REDONE_AFTER_RESUME = 'the agent paused again after resuming on its bigger computer instead of answering';
+
+/**
+ * resize's judgement when no SIZE/MARKER reply came: REDONE_AFTER_RESUME only if the events prove tavya's own part —
+ * the world was hibernated for the resize, restored, the resumed agent's own shell showed a disk of at least
+ * `minGb`, and the agent then called pause again. Anything short of that (no move, no restore, no resumed turn, a
+ * small disk) is undefined: tavya's failure, which the scenario exists to catch. The file is called intact only when a
+ * command that did not write it printed it before anything after the restore rewrote it.
+ */
+export function resizeFinding({ events, word, minGb = 13 }) {
+  const list = Array.isArray(events) ? events : [];
+  const moved = list.findIndex((event) => event?.type === 'world.hibernated' && event.payload?.resize);
+  const restored = moved < 0 ? -1 : list.findIndex((event, i) => i > moved && event?.type === 'world.recovered');
+  if (restored < 0) return undefined;
+  const after = list.slice(restored + 1).filter((event) => event?.type === 'agent.activity' && event.payload?.kind === 'tool');
+  const commands = new Map(after.filter((event) => event.payload.phase === 'started').map((event) => [event.payload.id, String(event.payload.detail ?? '')]));
+  const done = after.filter((event) => event.payload.phase === 'completed');
+  let size = 0;
+  let intact = false;
+  let rewritten = false;
+  for (const event of done) {
+    if (!/bash/i.test(String(event.payload.title ?? ''))) continue;
+    const output = String(event.payload.detail ?? '');
+    for (const match of output.matchAll(/^\s*(\d+)G\s*$/gm)) size = Math.max(size, Number(match[1]));
+    // A command naming the word may have written it; after one, a read proves nothing about the move.
+    const command = commands.get(event.payload.id) ?? '';
+    const writes = />\s*marker\.txt/.test(command) || includes(command, word);
+    if (!rewritten && !writes && includes(output, word)) intact = true;
+    if (writes) rewritten = true;
+  }
+  const pausedAgain = done.some((event) => /(^|__)pause$/.test(String(event.payload.title ?? '')));
+  if (!pausedAgain || size < minGb) return undefined;
+  return `${REDONE_AFTER_RESUME}: it was moved and resumed, its shell showed ${size} GB${intact ? ' and its file intact' : ' (its file was rewritten before it was read)'}, and it paused again (#1252)`;
+}
+
 export const SCENARIOS = [
   {
     id: 'land-single',
@@ -545,14 +587,20 @@ async function resize(s, ctx) {
       `Write the word ${word} into the file marker.txt in your working directory.`,
       `Then grow your computer's disk: call platform_request with method PATCH, path "/api/tasks/${created.id}/params" and body ${JSON.stringify({ params: { computer } })}.`,
       'Then call pause with minutes 3 and no jobs, and end your turn.',
-      'When you are resumed, run: df -BG --output=size / | tail -1; cat marker.txt',
+      'When you are resumed, run: df -BG --output=size / | tail -1; cat marker.txt (the size may be larger than you asked for)',
       'and reply with exactly one line: SIZE=<the size> MARKER=<the file\'s content>.',
     ].join('\n') } });
     await s.api.post(`/api/tasks/${created.id}/queue`, {});
     return created;
   });
   await s.step('it resumes on the bigger computer with its files', async () => {
-    const reply = await s.waitForReply(draft.id, 'SIZE and MARKER', (text) => /SIZE=.*MARKER=/i.test(text), { timeoutMs: 15 * 60_000 });
+    const reply = await s.waitForReply(draft.id, 'SIZE and MARKER', (text) => /SIZE=.*MARKER=/i.test(text), { timeoutMs: 15 * 60_000 })
+      .catch(async (error) => {
+        const events = await s.api.get(`/api/tasks/${draft.id}/events?since=0&limit=1000`).catch(() => []);
+        const finding = resizeFinding({ events: Array.isArray(events) ? events : events?.events ?? [], word });
+        if (finding) fail(`${finding}; ${error instanceof Error ? error.message : String(error)}`);
+        throw error;
+      });
     const text = textOf(reply);
     const size = Number(text.match(/SIZE=\s*(\d+)/i)?.[1]);
     if (!includes(text, word)) fail(`its file did not survive the move: ${JSON.stringify(text.slice(0, 200))}`);
