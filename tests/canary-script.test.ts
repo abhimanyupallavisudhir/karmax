@@ -5,6 +5,7 @@ import { canaryDue } from '../scripts/canary/due.mjs';
 import { markdownReport, summarize } from '../scripts/canary/lib.mjs';
 // @ts-expect-error plain ESM script without types
 import { SCENARIOS, UNPLACED_AVATAR_CALL } from '../scripts/canary/scenarios.mjs';
+// @ts-expect-error plain ESM script without types
 import { readQuarantine } from '../scripts/canary/canary.mjs';
 
 const NOW = Date.parse('2026-12-03T12:00:00Z');
@@ -67,14 +68,14 @@ describe('the canary report', () => {
   it('quarantines only the failure an entry names (`when`): any other failure of that scenario still fails the run', () => {
     const quarantine = { 'avatar-chain': { reason: 'decide fork fails on a full E2B (#1229)', when: UNPLACED_AVATAR_CALL } };
     const stuck = { ...result('avatar-chain', 'failed', 'C runs with it'), error: `${UNPLACED_AVATAR_CALL} (Organization Avatār: decide authorization request); C never reported what it holds (stage setup, status waiting)` };
-    stuck.steps[1].error = stuck.error;
+    stuck.steps[1]!.error = stuck.error;
     const known = summarize([result('land-single', 'passed'), stuck], quarantine);
     expect(known.state).toBe('success');
     expect(known.description).toBe('1/1 passed; quarantined: avatar-chain (failed)');
 
     // The #1188 regression: C runs, but without what was approved. Not what the entry names, so it blocks Promote.
     const regression = { ...result('avatar-chain', 'failed', 'C runs with it'), error: 'C\'s own turn lacks what was approved for it ("SETTINGS=no")' };
-    regression.steps[1].error = regression.error;
+    regression.steps[1]!.error = regression.error;
     const verdict = summarize([result('land-single', 'passed'), regression], quarantine);
     expect(verdict.state).toBe('failure');
     expect(verdict.description).toBe('1/2 passed; failed: avatar-chain at "C runs with it"');
