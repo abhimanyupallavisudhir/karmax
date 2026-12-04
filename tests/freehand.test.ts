@@ -144,8 +144,12 @@ echo '{"type":"model_call","turn":1}'
 echo '{"type":"tool_start","name":"bash","args":{"command":"freehand mcp call karmax_control open_pr {}"}}'
 echo '{"type":"tool_end","name":"bash","result":"{\\"ok\\":true}"}'
 echo '{"type":"model_call","turn":2}'
+if [ -n "$FAKE_SILENT" ]; then
+  echo '{"type":"retry","reason":"the model sent an empty reply","status":null,"wait_s":0.2,"attempt":1,"max_retries":2,"layer":"empty"}'
+else
 echo '{"type":"text","delta":"Fixed and "}'
 echo '{"type":"text","delta":"opened the PR."}'
+fi
 [ -z "$FAKE_NORESULT" ] && echo '{"type":"result","status":"'\${FAKE_STATUS:-done}'","summary":"'\${FAKE_SUMMARY:-ok}'","session":"x","usage":{"input_tokens":1100,"cached_tokens":600,"cache_write_tokens":200,"output_tokens":60}}'
 [ -z "$FAKE_NORESULT" ] && echo '{"type":"karmax_context","tokens":900}'
 exit 0
@@ -217,6 +221,21 @@ exit 0
   it('fails a turn Freehand stopped as a provider error (a usage limit is classified like every harness’s)', async () => {
     await expect(turn({}, { FAKE_STATUS: 'stopped_usage_limit', FAKE_SUMMARY: 'rate limit: usage limit reached' }))
       .rejects.toBeInstanceOf(ProviderStreamError);
+  });
+
+  it('ends a turn normally when the model stops without a word (after open_pr, as tavya’s tools invite)', async () => {
+    // Freehand 0.1.1 asks twice more, then reports status "error"; the other harnesses end such a turn quietly, and
+    // tavya's own empty-turn handling (#1114) decides what a silent turn means.
+    const { result, activities } = await turn({}, { FAKE_SILENT: '1', FAKE_STATUS: 'error',
+      FAKE_SUMMARY: 'the model returned no assistant text or tool calls in 3 consecutive responses; no final answer was received' });
+    expect(result.termination).toEqual({ kind: 'success', status: 'done' });
+    expect(result.output).toBe('');
+    expect(result.usage).toMatchObject({ outputTokens: 60 });
+    expect(activities.some((a) => /Retrying/.test(String(a.title)))).toBe(false);
+  });
+
+  it('still fails any other error Freehand reports', async () => {
+    await expect(turn({}, { FAKE_STATUS: 'error', FAKE_SUMMARY: 'model API error 400: bad request' })).rejects.toBeInstanceOf(ProviderStreamError);
   });
 
   it('fails a run that ended without its result', async () => {

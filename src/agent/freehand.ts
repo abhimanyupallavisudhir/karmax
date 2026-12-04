@@ -137,6 +137,13 @@ export function freehandTurnUsage(total: Usage | undefined, baseline: Usage | un
 
 /** Freehand statuses that end a headless run without its answer. */
 const FAILED = new Set(['error', 'stopped_usage_limit', 'stopped_max_cost', 'stopped_max_turns', 'interrupted']);
+/**
+ * Freehand's give-up after a model's empty replies (0.1.1: runtime/agent.py). An empty reply is how a model ends a
+ * turn with nothing left to say, which tavya's own tools invite ("end your turn without restating it" after
+ * open_pr or pause); the other harnesses end such a turn quietly and tavya's empty-turn handling (#1114) judges it.
+ * Freehand instead asks twice more and reports "error". Matched on its words: another wording fails the turn.
+ */
+const SILENT_END = /^the model returned no assistant text or tool calls in \d+ consecutive responses/;
 
 export class FreehandAdapter implements AgentAdapter {
   readonly provider = 'freehand' as const;
@@ -359,6 +366,7 @@ export class FreehandAdapter implements AgentAdapter {
             ...(activityDetail(event) ? { detail: activityDetail(event)! } : {}) });
           break;
         case 'retry':
+          if (event.layer === 'empty') break; // a silent model, not a failing call: see SILENT_END
           void ctx.emitActivity({ id: `freehand-${call}-retry-${++items}`, kind: 'status', phase: 'completed',
             title: `Retrying the model call (${String(event.reason ?? 'error')})` });
           break;
@@ -401,14 +409,14 @@ export class FreehandAdapter implements AgentAdapter {
     if (!result) {
       throw new Error(`Freehand ended without a result (exit ${exit.code ?? exit.signal ?? 'unknown'})${stderr.trim() ? `: ${stderr.trim().slice(-1500)}` : ''}`);
     }
-    if (FAILED.has(String(result.status))) {
+    if (FAILED.has(String(result.status)) && !(result.status === 'error' && SILENT_END.test(String(result.summary ?? '')))) {
       // The model service's own words (a quota, a refused key): classified as
       // every harness's provider errors are (limits.ts).
       const failure = new ProviderStreamError(String(result.summary || `Freehand stopped: ${result.status}`));
       throw remote ? new SandboxProviderFailure(failure) : failure;
     }
     return {
-      termination: { kind: 'success', status: String(result.status ?? 'done') },
+      termination: { kind: 'success', status: result.status === 'error' ? 'done' : String(result.status ?? 'done') },
       ...(sessionId ? { session: sessionId } : {}),
       output: messages.join('\n\n'),
       ...(usage ? { usage } : {}),
