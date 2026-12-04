@@ -4,7 +4,7 @@ import { canaryDue } from '../scripts/canary/due.mjs';
 // @ts-expect-error plain ESM script without types
 import { markdownReport, summarize } from '../scripts/canary/lib.mjs';
 // @ts-expect-error plain ESM script without types
-import { LONG_STEP, SCENARIOS, UNPLACED_AVATAR_CALL, chainReport, grantTurn2Finding, longStepText } from '../scripts/canary/scenarios.mjs';
+import { LONG_STEP, SCENARIOS, UNPLACED_AVATAR_CALL, chainReport, findProjectTask, grantTurn2Finding, longStepLine, longStepShortfall, longStepText } from '../scripts/canary/scenarios.mjs';
 import { CLAUDE_NON_STREAMING_MAX_TOKENS } from '../src/agent/effort.js';
 // @ts-expect-error plain ESM script without types
 import { readQuarantine } from '../scripts/canary/canary.mjs';
@@ -136,6 +136,38 @@ describe('the canary report', () => {
     expect(text.split('\n')).toHaveLength(LONG_STEP.lines);
     expect(bytes / 8, 'tokens at the ~8 bytes a token this text measured on staging').toBeLessThan(0.8 * CLAUDE_NON_STREAMING_MAX_TOKENS);
     expect(bytes, 'several ~30 KB steps').toBeGreaterThan(90_000);
+  });
+
+  // Deploy run 47363804432: Haiku wrote 0001–0100 and ended its turn; tavya kept all of it. The model stopping is
+  // asked once more; a reply tavya cut, split or garbled still fails.
+  it('long-step tells a model that stopped after a clean run of lines from a message tavya cut', () => {
+    const marker = 'm919103';
+    const first = (n: number) => longStepText(marker).split('\n').slice(0, n).join('\n');
+    expect(longStepShortfall(first(100), marker)).toBe(100);
+    expect(longStepShortfall(`${first(100)}\n`, marker)).toBe(100);
+    expect(longStepShortfall(longStepText(marker), marker), 'the whole reply is no shortfall').toBeUndefined();
+    expect(longStepShortfall(first(100).slice(0, -7), marker), 'cut inside a line').toBeUndefined();
+    expect(longStepShortfall(first(100).slice(0, -1), marker), 'half an emoji at the end').toBeUndefined();
+    expect(longStepShortfall([longStepLine(marker, 1), longStepLine(marker, 3)].join('\n'), marker), 'a line lost').toBeUndefined();
+    expect(longStepShortfall(first(300).split('\n').slice(200).join('\n'), marker), 'the second part of a split message').toBeUndefined();
+    expect(longStepShortfall(`Here are the lines:\n${first(10)}`, marker), 'words besides the lines').toBeUndefined();
+    expect(longStepShortfall('', marker)).toBeUndefined();
+  });
+
+  // Deploy run 47363804432: C replied and was approved within 9 s; done, it archived itself, and the default
+  // list (which hides archived tasks) no longer had it, so the step said "A made no task C" after 12 min.
+  it('avatar-chain finds its tasks after they finished and archived themselves', async () => {
+    const tasks = [{ id: 'task_a', title: 'A run1', params: {} }, { id: 'task_c', title: 'C run1', params: { archived: true } }];
+    const routes: string[] = [];
+    const api = { get: async (route: string) => {
+      routes.push(route);
+      return new URL(route, 'https://staging.tavya.io').searchParams.get('includeArchived') === '1' ? tasks : tasks.filter((t) => !t.params.archived);
+    } };
+    expect(await findProjectTask(api, 'proj_shop', 'C run1')).toMatchObject({ id: 'task_c' });
+    expect(await findProjectTask(api, 'proj_shop', 'B run1')).toBeUndefined();
+    expect(routes[0]).toBe('/api/projects/proj_shop/tasks?includeArchived=1');
+    const scenario = SCENARIOS.find((candidate: { id: string }) => candidate.id === 'avatar-chain');
+    expect(String(scenario.run), 'every lookup of the chain\'s tasks goes through findProjectTask/projectTasks').not.toMatch(/\/tasks`\)/);
   });
 
   it('has a scenario for every class the owner asked for, each naming what it would have caught', () => {
