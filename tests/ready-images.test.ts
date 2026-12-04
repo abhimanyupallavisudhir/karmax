@@ -31,6 +31,10 @@ interface FakeOptions {
   failImageCreate?: Error;
   /** The dependency hash a world reports. */
   hash?: string;
+  /** The provider it stands for (its image-size rule: computer-limits.ts readyImageFit). */
+  kind?: string;
+  /** Its world says provisioning ran again on the image (a VM whose image predates tavya's). */
+  reprovisioned?: boolean;
 }
 
 function fakeE2b(options: FakeOptions = {}) {
@@ -40,8 +44,9 @@ function fakeE2b(options: FakeOptions = {}) {
   const deleted: string[] = [];
   const commands: string[] = [];
   let sandboxes = 0;
+  const kind = options.kind ?? 'e2b';
   const provider = {
-    kind: 'e2b', parkable: true,
+    kind, parkable: true,
     capabilities: { remote: true, pty: true, snapshots: true, ports: true, networkPolicy: true },
     async create(spec: WorldSpec): Promise<World> {
       specs.push(spec);
@@ -52,9 +57,10 @@ function fakeE2b(options: FakeOptions = {}) {
         root: `/home/user/workspace/${path.basename(source).replace(/\.git$/, '')}`, branch: `tavya/${spec.taskId}`,
         base: spec.repositoryBranches?.[source]?.base ?? spec.base, baseSha: 'b'.repeat(40),
         ...(spec.readyImage ? { fetchedCommits: 3 } : {}) }));
-      const handle: WorldHandle = { version: 2, kind: 'e2b', provider: 'e2b', id: spec.taskId, root: '/home/user/workspace',
+      const handle: WorldHandle = { version: 2, kind, provider: kind, id: spec.taskId, root: '/home/user/workspace',
         branch: `tavya/${spec.taskId}`, base: spec.base, repos, sealedProviderRef: id,
-        meta: { environmentArtifact: spec.environment?.snapshot ?? 'template' } } as WorldHandle;
+        meta: { environmentArtifact: spec.environment?.snapshot ?? 'template',
+          ...(spec.readyImage && options.reprovisioned ? { reprovisioned: true } : {}) } } as WorldHandle;
       const world: World = {
         handle,
         async exec(cmd: string, args: string[]) {
@@ -82,9 +88,10 @@ async function fixture(options: FakeOptions & { flag?: boolean; connection?: boo
   const content = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-ready-images-'));
   cleanups.push(() => fs.rmSync(content, { recursive: true, force: true }));
   if (options.flag !== false) await setRolloutStage(store, READY_IMAGES_FLAG, 'on');
-  const project = await store.createProject('Ready', { worldProvider: 'e2b' } as any);
+  const kind = options.kind ?? 'e2b';
+  const project = await store.createProject('Ready', { worldProvider: kind } as any);
   if (options.connection !== false)
-    await store.upsertWorldProviderConnection({ organizationId: project.organizationId!, provider: 'e2b', credentialHandle: 'h', enabled: true });
+    await store.upsertWorldProviderConnection({ organizationId: project.organizationId!, provider: kind, credentialHandle: 'h', enabled: true });
   const environment = await new ProjectEnvironment(store).setSpec(project.id, { setup: ['apt-get install -y jq'], install: { app: ['npm ci'] } });
   const fake = fakeE2b(options);
   const worlds = new WorldRegistry();
@@ -107,12 +114,12 @@ async function fixture(options: FakeOptions & { flag?: boolean; connection?: boo
     readyImages, resources: resources as any, contentDir: content });
   const newTask = async (title = 'Task') => store.createTask({ projectId: project.id, title, workflow: 'software-dev',
     workflowVersion: '1.0.0', params: { prompt: title } });
-  const createWorld = async (taskId: string) => core.createWorld({ taskId, projectId: project.id, kind: 'e2b' as any, base: 'main' });
+  const createWorld = async (taskId: string) => core.createWorld({ taskId, projectId: project.id, kind: kind as any, base: 'main' });
   const events = async (taskId: string) => (await store.eventsOfType(taskId, 'world.ready-image'))
     .map((event) => event.payload as Record<string, any>);
   /** A ready image of the project, as a finished build leaves it. */
   const seedImage = async (shape: MachineShape, detail: Partial<ReadyImageDetail> = {}, inputs = imageInputsDigest(environment)) => {
-    const started = (await startReadyImage(store.db as any, { projectId: project.id, organizationId: project.organizationId!, provider: 'e2b',
+    const started = (await startReadyImage(store.db as any, { projectId: project.id, organizationId: project.organizationId!, provider: kind,
       reason: 'first image', shape, inputs, now: now - 60 * 60_000 }))!;
     await finishReadyImage(store.db as any, started.id, `snap-${started.id}`, { repos: [], resources: {}, sources: [], nested: false, ...detail },
       now - 59 * 60_000);
@@ -158,7 +165,7 @@ describe('choosing a ready image for a new world', () => {
     expect(handle.meta?.readyImage).toMatchObject({ id: image.id, generation: 1 });
   });
 
-  it('falls back when the image is another size than this task\'s computer, and says which', async () => {
+  it('falls back on E2B when the image is another size than this task\'s computer (exact), and says which', async () => {
     const f = await fixture();
     const shape = await f.readyImages.desiredShape(f.project.id, 'e2b');
     await f.seedImage({ ...shape, memoryMb: (shape.memoryMb ?? 2048) * 2 });
@@ -168,6 +175,56 @@ describe('choosing a ready image for a new world', () => {
     expect(event).toMatchObject({ used: false });
     expect(event!.reason).toMatch(/^ready image is .* GB; this task's computer is .* GB$/);
     expect(f.fake.specs[0]!.readyImage).toBeUndefined();
+  });
+
+  it('takes the image\'s size as a floor of disk on Agent37: any CPU and memory, a disk at least the image\'s', async () => {
+    const f = await fixture({ kind: 'agent37' });
+    const shape = await f.readyImages.desiredShape(f.project.id, 'agent37');
+    expect(shape).toMatchObject({ cpu: 2, memoryMb: 4096, diskGb: 20 });
+    const image = await f.seedImage({ ...shape, cpu: 4, memoryMb: 16_384 });
+    const choose = (task: MachineShape) => f.readyImages.choose({ projectId: f.project.id, organizationId: f.project.organizationId!,
+      provider: 'agent37', shape: task, environment: f.environment, plan: { sources: [], bases: {} } });
+    // Smaller and larger machines than the builder's, the same disk or more.
+    expect((await choose({ cpu: 2, memoryMb: 4096, diskGb: 20 }))?.image?.id).toBe(image.id);
+    expect((await choose({ cpu: 8, memoryMb: 65_536, diskGb: 80 }))?.image?.id).toBe(image.id);
+    // A disk smaller than the image's cannot hold it.
+    expect(await choose({ cpu: 4, memoryMb: 16_384, diskGb: 10 })).toEqual({ reason: 'ready image\'s disk is 20 GB; this task\'s computer has 10 GB' });
+    // And through world setup: a task of another CPU and memory starts from it.
+    const task = await f.newTask();
+    await f.createWorld(task.id);
+    expect(f.fake.specs[0]!.environment?.snapshot).toBe(image.ref);
+    expect(await f.events(task.id)).toEqual([expect.objectContaining({ used: true, imageId: image.id, provider: 'agent37' })]);
+  });
+
+  it('asks for a new Agent37 image once Auto gives the project a smaller disk than the image\'s, not for another CPU or memory', async () => {
+    const f = await fixture({ kind: 'agent37' });
+    const shape = await f.readyImages.desiredShape(f.project.id, 'agent37');
+    await f.seedImage({ ...shape, diskGb: 60 });
+    const task = await f.newTask();
+    await f.createWorld(task.id);
+    expect((await f.events(task.id))[0]).toEqual({ used: false, reason: 'ready image\'s disk is 60 GB; this task\'s computer has 20 GB' });
+    expect((await readyImagePlan(f.store.db as any, f.project.id, 'agent37'))?.dueReason).toBe('this project\'s computers are now 2 CPU · 4 GB · 20 GB disk');
+    const other = await fixture({ kind: 'agent37' });
+    await other.seedImage({ ...(await other.readyImages.desiredShape(other.project.id, 'agent37')), cpu: 8, memoryMb: 65_536 });
+    expect((await other.readyImages.choose({ projectId: other.project.id, organizationId: other.project.organizationId!, provider: 'agent37',
+      shape: { cpu: 2, memoryMb: 4096, diskGb: 20 }, environment: other.environment, plan: { sources: [], bases: {} } }))?.image).toBeDefined();
+    expect((await readyImagePlan(other.store.db as any, other.project.id, 'agent37'))?.dueReason).toBeUndefined();
+  });
+
+  it('forgets an Agent37 image whose template is gone, and asks for a new one when its machine was provisioned again', async () => {
+    const gone = await fixture({ kind: 'agent37',
+      failImageCreate: new Error('Agent37 POST /instances failed (400 invalid_request): Unknown template "tavya-ready-x".') });
+    const image = await gone.seedImage(await gone.readyImages.desiredShape(gone.project.id, 'agent37'));
+    const task = await gone.newTask();
+    await gone.createWorld(task.id);
+    expect(gone.fake.specs.map((spec) => Boolean(spec.readyImage))).toEqual([true, false]);
+    expect((await getReadyImage(gone.store.db as any, image.id))?.state).toBe('deleted');
+    const stale = await fixture({ kind: 'agent37', reprovisioned: true });
+    await stale.seedImage(await stale.readyImages.desiredShape(stale.project.id, 'agent37'));
+    const second = await stale.newTask();
+    await stale.createWorld(second.id);
+    expect((await stale.events(second.id))[0]).toMatchObject({ used: true });
+    expect((await readyImagePlan(stale.store.db as any, stale.project.id, 'agent37'))?.dueReason).toBe('tavya\'s machine provisioning changed');
   });
 
   it('falls back when the environment changed since the image, and asks for a new one', async () => {

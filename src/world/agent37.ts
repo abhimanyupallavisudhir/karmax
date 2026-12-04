@@ -7,7 +7,7 @@ import { AGENT37_SIZES, smallestSize, type ComputerLimits } from '../domain/comp
 import type { ResolvedWorldProviderConnection } from './connections.js';
 import type { ProviderUsageEvent, WorldLifecycleState } from './types.js';
 import type { VmAllocation, VmBootKeys, VmDriver, VmListing, VmShape } from './vm/provider.js';
-import { VM_BOOT_SCRIPT, VM_HOME, VM_SSH_PORT, VM_USER, bootFilesScript } from './vm/provision.js';
+import { VM_BOOT_SCRIPT, VM_HOME, VM_SSH_PORT, VM_USER, bootFilesScript, machineIdentityScript } from './vm/provision.js';
 import { sshKeyPairFromSeed, type SshKeyPair } from './vm/ssh.js';
 import { FINAL_USAGE_WINDOW_MS, type FinalUsage } from './vm/runs.js';
 import { ProviderCapacityFull } from '../agent/limits.js';
@@ -58,15 +58,18 @@ export const AGENT37_DOCKER_DATA = `${VM_HOME}/.karmax-docker`;
  * karmax's boot (`vm/provision.ts`) as Agent37 runs it, over its own sshd as
  * root: the world's keys and boot script, then the boot script itself, which
  * leaves karmax's sshd running (a second run, while it already does, too).
- * The VM user may use the machine's Docker.
+ * The VM user may use the machine's Docker. A new machine's first boot
+ * (`first`) also gives it an identity of its own: one made from a ready image
+ * holds the builder's files, keys included, until this runs.
  */
-export function agent37BootScript(keys: VmBootKeys, sshPort = VM_SSH_PORT): string {
+export function agent37BootScript(keys: VmBootKeys, sshPort = VM_SSH_PORT, options: { first?: boolean } = {}): string {
   return `#!/bin/sh
 # karmax on Agent37 (src/world/agent37.ts)
 set -e
 ${bootFilesScript(keys)}
 set +e
-sh ${VM_BOOT_SCRIPT}
+${options.first ? `${machineIdentityScript()}
+` : ''}sh ${VM_BOOT_SCRIPT}
 getent group docker > /dev/null && usermod -aG docker ${VM_USER}
 for i in $(seq 1 50); do ss -ltn 2> /dev/null | grep -q ':${sshPort} ' && exit 0; sleep 0.2; done
 echo "karmax's sshd is not listening on port ${sshPort}" >&2
@@ -113,8 +116,8 @@ export interface Agent37Options {
   tunnelUser?: string;
   /** Where karmax's sshd listens inside the machine. */
   sshPort?: number;
-  /** The root script that makes a machine reachable (tests: an unprivileged sshd). */
-  bootScript?: (keys: VmBootKeys) => string;
+  /** The root script that makes a machine reachable (tests: an unprivileged sshd); `first` at a new machine's first boot. */
+  bootScript?: (keys: VmBootKeys, options: { first?: boolean }) => string;
   /** What restarts karmax's sshd on a machine that booted without it. */
   rebootCommand?: string;
 }
@@ -141,7 +144,7 @@ export class Agent37Driver implements VmDriver {
   }
 
   async allocate(connection: ResolvedWorldProviderConnection, request: { labels: Record<string, string>; shape: VmShape;
-    keys: VmBootKeys; signal?: AbortSignal }): Promise<VmAllocation> {
+    keys: VmBootKeys; image?: string; signal?: AbortSignal }): Promise<VmAllocation> {
     await this.registerAccessKey(connection);
     request.signal?.throwIfAborted();
     const region = connection.config.region ?? AGENT37_DEFAULT_REGION;
@@ -149,8 +152,12 @@ export class Agent37Driver implements VmDriver {
     let instance: Agent37Instance;
     try {
       // Answers once the machine is running (a VM boots a kernel: tens of seconds).
+      // From a ready image (a template `captureImage` made, pinned to its
+      // revision): its disks as the builder left them, at this world's shape;
+      // Agent37 refuses another region or a smaller disk (400), and the world
+      // is then made afresh (ready-images.ts).
       instance = await this.api(connection)('POST', '/instances', {
-        template: connection.config.image ?? AGENT37_TEMPLATE, type: 'vm', region, name: world, metadata: request.labels,
+        template: request.image ?? connection.config.image ?? AGENT37_TEMPLATE, type: 'vm', region, name: world, metadata: request.labels,
         resources: { cpu: request.shape.cpu, memory: request.shape.memoryMb / 1024, disk: request.shape.diskGb },
         mount_path: VM_HOME, auto_sleep: false, network: 'allow-all', env: { AGENT37_DOCKER_DATA },
       }, 15 * 60_000) as Agent37Instance;
@@ -161,7 +168,7 @@ export class Agent37Driver implements VmDriver {
     try {
       if (instance.status !== 'running') await this.waitFor(connection, instance.id, 'running');
       request.signal?.throwIfAborted();
-      await this.boot(connection, instance.id, request.keys);
+      await this.boot(connection, instance.id, request.keys, { first: true });
       return { ref };
     } catch (error) {
       await this.destroy(connection, ref).catch(() => undefined);
@@ -370,9 +377,46 @@ export class Agent37Driver implements VmDriver {
       throw new Agent37Error('This Agent37 workspace has no balance, so it cannot start a machine. Top up at https://www.agent37.com/dashboard/cloud/billing.', 402);
   }
 
+  /**
+   * Ready images (wiki features/ready-images): the instance's disks, its home
+   * disk and every file changed outside it, as a private template named
+   * `name`, revision-pinned (`name@1`) so the ref always means this capture.
+   * Agent37 copies files, not memory, and the instance runs on while it does;
+   * an instance may be made from it at once, but the source is kept until the
+   * template reads `ready` (a delete while it saves would lose it).
+   */
+  async captureImage(connection: ResolvedWorldProviderConnection, ref: Record<string, string>, name: string,
+    signal?: AbortSignal): Promise<{ ref: string }> {
+    const api = this.api(connection);
+    const saved = await this.retrying(() => api('POST', `/instances/${ref.instance}/snapshot`,
+      { name, description: 'tavya ready image (wiki features/ready-images)' }, 5 * 60_000)) as Agent37Template;
+    const until = Date.now() + 30 * 60_000;
+    for (let template = saved; ; template = await api('GET', `/templates/${encodeURIComponent(name)}`) as Agent37Template) {
+      if (template.status === 'failed') throw new Agent37Error(`Agent37 could not save the snapshot ${name}`);
+      if (template.status === 'ready' || template.status === undefined) return { ref: `${name}@${saved.revision ?? template.revision ?? 1}` };
+      if (Date.now() > until) throw new Error(`Agent37's snapshot ${name} was still saving after 30 minutes`);
+      signal?.throwIfAborted();
+      await sleep(this.pollMs);
+    }
+  }
+
+  /** Delete a template `captureImage` made, every revision; a missing one is not an error. */
+  async deleteImage(connection: ResolvedWorldProviderConnection, image: string): Promise<void> {
+    await this.api(connection)('DELETE', `/templates/${encodeURIComponent(image.replace(/@.*$/, ''))}`).catch((error) => {
+      if ((error as Agent37Error).status !== 404) throw error;
+    });
+  }
+
+  /** The workspace's own templates whose names start with `prefix`. */
+  async listImages(connection: ResolvedWorldProviderConnection, prefix: string): Promise<Array<{ ref: string; name: string }>> {
+    const listed = ((await this.api(connection)('GET', '/templates')) as { data?: Agent37Template[] }).data ?? [];
+    return listed.filter((template) => template.scope === 'workspace' && template.name.startsWith(prefix))
+      .map((template) => ({ ref: template.name, name: template.name }));
+  }
+
   /** Run karmax's boot script as root through the tunnel: the world's keys, its user, and sshd. */
-  private async boot(connection: ResolvedWorldProviderConnection, instanceId: string, keys: VmBootKeys): Promise<void> {
-    const script = this.options.bootScript?.(keys) ?? agent37BootScript(keys, this.options.sshPort);
+  private async boot(connection: ResolvedWorldProviderConnection, instanceId: string, keys: VmBootKeys, options: { first?: boolean } = {}): Promise<void> {
+    const script = this.options.bootScript?.(keys, options) ?? agent37BootScript(keys, this.options.sshPort, options);
     const until = Date.now() + 3 * 60_000;
     // Agent37's own sshd can lag the instance's `running` by a few seconds.
     for (let attempt = 0; ; attempt++) {
@@ -571,6 +615,7 @@ interface Agent37Instance {
   resources?: { cpu: number; memory: number; disk: number };
 }
 type Agent37Resources = { cpu: number; memory: number; disk: number };
+interface Agent37Template { name: string; scope?: string; status?: 'saving' | 'ready' | 'failed'; revision?: number | null }
 interface Agent37Usage { instances?: Array<{ id: string; compute_micros?: number; awake_minutes?: number }> }
 
 /** `kx-<home>-<world>`: recognisably this deployment's in the workspace's list. */

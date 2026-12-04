@@ -19,6 +19,9 @@ import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
 import { WorldRegistry } from '../src/world/registry.js';
 import { E2BWorldProvider } from '../src/world/e2b.js';
+import { Agent37Driver } from '../src/world/agent37.js';
+import { VmWorldProvider } from '../src/world/vm/provider.js';
+import { readyImageFit } from '../src/domain/computer-limits.js';
 import { ObjectSnapshotEngine, ProjectResourceService } from '../src/world/resources.js';
 import { makeCoreActivities } from '../src/activities/core.js';
 import { ProfileResolver } from '../src/agent/profiles.js';
@@ -29,24 +32,29 @@ import { listReadyImages } from '../src/store/ready-images.js';
 import { readyImageName } from '../src/domain/ready-image.js';
 import { gitOrThrow } from '../src/world/git.js';
 import { ensureProjectWikiRepositoryAsync } from '../src/wiki/repository.js';
-import { worldLocationPath, type World, type WorldSpec } from '../src/world/types.js';
+import { worldLocationPath, type World, type WorldProvider, type WorldSpec } from '../src/world/types.js';
 
-// Ready images against the real E2B (wiki features/ready-images): this
+// Ready images against a real provider (wiki features/ready-images): this
 // repository and its real install commands, project data restored with real
-// restic, the image built and captured as an E2B snapshot, and a new task's
-// world made from it after its base moved on and its data changed — timed
-// against a world made as always. Spends E2B credit (four sandboxes for a few
-// minutes) and deletes every sandbox and snapshot it made.
+// restic, the image built and captured as the provider's snapshot (an E2B
+// snapshot; an Agent37 template), and a new task's world made from it after its
+// base moved on and its data changed — timed against a world made as always,
+// with the first full read of the data in each. On Agent37, whose image starts
+// any machine with at least its disk, one more world of another size. Spends
+// provider credit (several machines for minutes) and deletes every machine and
+// snapshot it made.
 //
 // The repository and the data are served from the machine running the test,
-// which E2B sandboxes must reach: by default this E2B sandbox's own public
+// which the provider's machines must reach: by default this E2B sandbox's own public
 // address (https://<port>-$E2B_SANDBOX_ID.e2b.app); with KARMAX_LIVE_PUBLIC_URL, a
 // template such as `https://{port}.example.test`; else a Cloudflare quick tunnel
 // (`cloudflared` on PATH or at KARMAX_LIVE_CLOUDFLARED: the CI runner).
 // The repository is served under a random path for the length of the test.
 //
 //   KARMAX_RUN_LIVE=1 E2B_API_KEY=… npx vitest run tests/ready-image-live.test.ts
-//   KARMAX_LIVE_READY_IMAGE_DATA_MB (default 2048: a 2 GB project's data; 0 for none)
+//   KARMAX_RUN_LIVE=1 KARMAX_LIVE_READY_IMAGE_PROVIDER=agent37 AGENT37_API_KEY=… npx vitest run tests/ready-image-live.test.ts
+//   KARMAX_LIVE_AGENT37_REGION (default eu)
+//   KARMAX_LIVE_READY_IMAGE_DATA_MB (default 2048 on E2B, 16384 on Agent37: a large-data project; 0 for none)
 //   KARMAX_LIVE_READY_IMAGE_INSTALL (default: this project's install commands)
 //   KARMAX_LIVE_READY_IMAGE_STARTS (default 3: worlds started each way, for a median)
 
@@ -55,8 +63,17 @@ vi.mock('../src/wiki/project-wiki-remote.js', async (original) => ({
 
 const cloudflared = process.env.KARMAX_LIVE_CLOUDFLARED
   ?? (spawnSync('bash', ['-c', 'command -v cloudflared'], { encoding: 'utf8' }).stdout.trim() || undefined);
-const run = liveEnabled() && Boolean(process.env.E2B_API_KEY)
+const PROVIDER = process.env.KARMAX_LIVE_READY_IMAGE_PROVIDER ?? 'e2b';
+const run = liveEnabled() && Boolean(PROVIDER === 'agent37' ? process.env.AGENT37_API_KEY : process.env.E2B_API_KEY)
   && Boolean(process.env.KARMAX_LIVE_PUBLIC_URL || process.env.E2B_SANDBOX_ID || cloudflared);
+
+type ImageProvider = WorldProvider & Required<Pick<WorldProvider, 'captureImage' | 'deleteImage' | 'listImages' | 'listSandboxes'>>;
+/** The provider under test, on the account in the environment. */
+function liveProvider(): ImageProvider {
+  if (PROVIDER === 'agent37') return new VmWorldProvider(new Agent37Driver(), async (organizationId) => ({ organizationId, provider: 'agent37',
+    apiKey: process.env.AGENT37_API_KEY!, config: { region: process.env.KARMAX_LIVE_AGENT37_REGION ?? 'eu' } })) as ImageProvider;
+  return new E2BWorldProvider() as ImageProvider;
+}
 
 /** The URL E2B sandboxes reach this machine's `port` at: the template, this sandbox's own address, or a quick tunnel (the CI runner). */
 async function publicUrl(port: number): Promise<string> {
@@ -84,7 +101,7 @@ async function publicUrl(port: number): Promise<string> {
 
 const INSTALL = process.env.KARMAX_LIVE_READY_IMAGE_INSTALL
   ?? 'NODE_OPTIONS=--max-old-space-size=450 npm ci --no-audit --no-fund --prefer-offline --maxsockets=3 && npm rebuild node-pty && npx playwright install --with-deps chromium';
-const DATA_MB = Number(process.env.KARMAX_LIVE_READY_IMAGE_DATA_MB ?? 2048);
+const DATA_MB = Number(process.env.KARMAX_LIVE_READY_IMAGE_DATA_MB ?? (PROVIDER === 'agent37' ? 16_384 : 2048));
 const FILE_MB = 32;
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -141,7 +158,7 @@ async function* dataFiles(megabytes: number, changed: number[] = []) {
 const seconds = (ms: number) => Math.round(ms / 100) / 10;
 const STARTS = Number(process.env.KARMAX_LIVE_READY_IMAGE_STARTS ?? 3);
 
-describe.skipIf(!run)('ready images on the real E2B', () => {
+describe.skipIf(!run)(`ready images on the real ${PROVIDER}`, () => {
   it('builds an image of this repository with its installs and data, and a new task starts from it fetching only what changed', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-ready-image-live-'));
     cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -171,11 +188,11 @@ describe.skipIf(!run)('ready images on the real E2B', () => {
     const store = await Store.create(':memory:');
     cleanups.push(() => store.close());
     await setRolloutStage(store, READY_IMAGES_FLAG, 'on');
-    const project = await store.createProject('Ready image live', { worldProvider: 'e2b', repos: [work],
+    const project = await store.createProject('Ready image live', { worldProvider: PROVIDER, repos: [work],
       // A size of its own: Auto would move this project's size as its first worlds are measured, and a
       // task of another size starts without the image (as it should; tests/ready-images.test.ts).
       resources: { cpu: 2, memoryMb: 4096 } } as any);
-    await store.upsertWorldProviderConnection({ organizationId: project.organizationId!, provider: 'e2b', credentialHandle: 'env', enabled: true });
+    await store.upsertWorldProviderConnection({ organizationId: project.organizationId!, provider: PROVIDER, credentialHandle: 'env', enabled: true });
     await new ProjectEnvironment(store).setSpec(project.id, { install: { karmax: [INSTALL] } });
     // Its wiki, which a cloud world clones beside the code. The store takes only
     // a GitHub address for it, so its origin here is this machine's copy, and the
@@ -191,8 +208,8 @@ describe.skipIf(!run)('ready images on the real E2B', () => {
     const broker = new CredentialBroker(new Vault(path.join(dir, 'vault')));
     const objects = new LocalObjectStore(path.join(dir, 'objects'));
     const worlds = new WorldRegistry();
-    const e2b = new E2BWorldProvider();
-    worlds.register(e2b);
+    const live = liveProvider();
+    worlds.register(live);
     let gatewayUrl = '';
     const resources = new ProjectResourceService(store, worlds, new ObjectSnapshotEngine(objects, broker), broker,
       undefined, undefined, { world: () => gatewayUrl });
@@ -213,8 +230,8 @@ describe.skipIf(!run)('ready images on the real E2B', () => {
     // Timings: the machine with its checkouts (create), the data (materialize).
     const phases: Array<{ label: string; phase: string; ms: number }> = [];
     let label = '';
-    const create = e2b.create.bind(e2b);
-    e2b.create = async (spec: WorldSpec) => {
+    const create = live.create.bind(live);
+    live.create = async (spec: WorldSpec) => {
       const began = performance.now();
       try {
         const world = await create({ ...spec, gitCredentials: { ...spec.gitCredentials, ...cloneCredentials,
@@ -252,8 +269,8 @@ describe.skipIf(!run)('ready images on the real E2B', () => {
     const refs: string[] = [];
     cleanups.push(async () => {
       for (const world of made) await world.destroy().catch(() => undefined);
-      for (const entry of await e2b.listSandboxes()) await entry.destroy().catch(() => undefined);
-      for (const ref of refs) await e2b.deleteImage(ref).catch(() => undefined);
+      for (const entry of await live.listSandboxes()) await entry.destroy().catch(() => undefined);
+      for (const ref of refs) await live.deleteImage(ref).catch(() => undefined);
     });
     const retries: Array<{ title: string; error: string; events: unknown[] }> = [];
     const restoredEvents: Array<{ title: string; restored: unknown[] }> = [];
@@ -261,7 +278,7 @@ describe.skipIf(!run)('ready images on the real E2B', () => {
       label = title;
       const task = await store.createTask({ projectId: project.id, title, workflow: 'software-dev', workflowVersion: '1.0.0', params: { prompt: title } });
       const began = performance.now();
-      const make = () => core.createWorld({ taskId: task.id, projectId: project.id, kind: 'e2b' as any, base: 'main', repos: [work] });
+      const make = () => core.createWorld({ taskId: task.id, projectId: project.id, kind: PROVIDER as any, base: 'main', repos: [work] });
       // Production retries a world-infra failure (Temporal's activity retry): once here, and the report says so.
       const handle = await make().catch(async (error) => {
         retries.push({ title, error: String(error?.message ?? error).slice(0, 300),
@@ -282,6 +299,18 @@ describe.skipIf(!run)('ready images on the real E2B', () => {
       return { ...result, ms: performance.now() - began };
     };
 
+    /** The first full read of the data where the world has it (a disk made from an image may load lazily), and what its disks hold. */
+    const reads: Array<{ label: string; s: number; homeUsedBytes?: number; rootUsedBytes?: number }> = [];
+    const firstRead = async (title: string, world: World) => {
+      if (!attachment) return;
+      const place = worldLocationPath(world.handle, attachment.target as { path: string })!;
+      const read = await shell(world, `cat ${place}/* > /dev/null`, world.handle.root);
+      expect(read.code, read.stderr).toBe(0);
+      const used = await shell(world, 'df -B1 --output=used ~ / | tail -n +2', world.handle.root);
+      const [home, rootfs] = used.stdout.trim().split('\n').map((line) => Number(line.trim()));
+      reads.push({ label: title, s: seconds(read.ms), ...(home ? { homeUsedBytes: home } : {}), ...(rootfs ? { rootUsedBytes: rootfs } : {}) });
+    };
+
     // 1. As always: a fresh machine, a full clone and restore; the agent then runs the installs (timed in the first).
     const freshRuns: Array<{ total: number; phases: Record<string, number> }> = [];
     let freshInstallMs = 0;
@@ -289,8 +318,9 @@ describe.skipIf(!run)('ready images on the real E2B', () => {
       const fresh = await newWorld(`Fresh ${run}`);
       expect(fresh.event).toMatchObject({ used: false, reason: 'the project has no ready image yet' });
       if (run === 1) {
+        await firstRead(fresh.task.title, fresh.world);
         const install = await shell(fresh.world, INSTALL);
-        expect(install.code, install.stderr.slice(-1500)).toBe(0);
+        expect(install.code, `${install.stdout.slice(-1500)}\n${install.stderr.slice(-1500)}`).toBe(0);
         freshInstallMs = install.ms;
       }
       freshRuns.push({ total: fresh.total, phases: of(`Fresh ${run}`) });
@@ -300,7 +330,7 @@ describe.skipIf(!run)('ready images on the real E2B', () => {
     // 2. The image: built as the sweep builds it.
     label = 'Build';
     const builtAt = performance.now();
-    const image = (await readyImages.build(project.id, 'e2b', 'first image'))!;
+    const image = (await readyImages.build(project.id, PROVIDER, 'first image'))!;
     const buildMs = performance.now() - builtAt;
     expect(image, JSON.stringify(await listReadyImages(store.db as any, project.id))).toMatchObject({ state: 'ready' });
     refs.push(image.ref!);
@@ -349,16 +379,29 @@ describe.skipIf(!run)('ready images on the real E2B', () => {
             .update(Buffer.alloc(1024 * 1024))).digest('hex').slice(0, 16);
         expect(data.stdout.split('\n').map((line) => line.trim())).toEqual([String(Math.ceil(DATA_MB / FILE_MB)), expected, '']);
       }
+      if (run === 1) await firstRead(ready.task.title, ready.world);
       if (changed) changedData = { total: ready.total, phases: of(`From image ${run}`) };
       else imageRuns.push({ total: ready.total, phases: of(`From image ${run}`) });
       await ready.world.destroy();
+    }
+
+    // 5. Where an image's size is only a floor of disk (Agent37): a task of another CPU and memory starts from it too.
+    let otherShape: { worldS: number; shape: unknown; event: unknown } | undefined;
+    if (readyImageFit(PROVIDER) === 'disk-floor') {
+      const config = (await store.getProject(project.id))!.config;
+      await store.updateProjectConfig(project.id, { ...config, resources: { ...config.resources, cpu: 4, memoryMb: 16_384 } } as any);
+      const other = await newWorld('From image, 4 CPU · 16 GB');
+      expect(other.event, JSON.stringify(other.event)).toMatchObject({ used: true, imageId: image.id });
+      otherShape = { worldS: seconds(other.total), shape: other.handle.meta?.machine, event: other.event };
+      await other.world.destroy();
+      await store.updateProjectConfig(project.id, config);
     }
 
     expect(imageRuns.length, JSON.stringify(fallbacks)).toBeGreaterThan(0);
     const runs = (list: typeof freshRuns) => list.map((entry) => ({ worldS: seconds(entry.total), ...entry.phases }));
     const median = (values: number[]) => { const sorted = [...values].sort((a, b) => a - b); return seconds(sorted[Math.floor((sorted.length - 1) / 2)]!); };
     const report = {
-      data: `${DATA_MB} MB in ${Math.ceil(DATA_MB / FILE_MB)} files`, starts: STARTS,
+      provider: PROVIDER, data: `${DATA_MB} MB in ${Math.ceil(DATA_MB / FILE_MB)} files`, starts: STARTS,
       image: { shape: image.shape, bytes: image.detail.bytes, timings: image.detail.timings, totalS: seconds(buildMs) },
       fresh: { runs: runs(freshRuns), worldMedianS: median(freshRuns.map((entry) => entry.total)), installS: seconds(freshInstallMs),
         readyToWorkMedianS: median(freshRuns.map((entry) => entry.total + freshInstallMs)) },
@@ -368,18 +411,21 @@ describe.skipIf(!run)('ready images on the real E2B', () => {
       fromImage: { runs: runs(imageRuns), worldMedianS: median(imageRuns.map((entry) => entry.total)), installS: 0,
         readyToWorkMedianS: median(imageRuns.map((entry) => entry.total)), event },
       ...(changedData ? { fromImageAfterDataChanged: { worldS: seconds(changedData.total), ...changedData.phases } } : {}),
+      ...(otherShape ? { fromImageOtherShape: otherShape } : {}),
+      firstReads: reads,
     };
     console.log(`[ready image live] ${JSON.stringify(report, null, 2)}`);
     fs.mkdirSync(path.join(process.cwd(), 'benchmarks', 'results'), { recursive: true });
-    fs.writeFileSync(path.join(process.cwd(), 'benchmarks', 'results', `ready-image-live-${DATA_MB}mb-${new Date().toISOString().slice(0, 10)}.json`), `${JSON.stringify({ at: new Date().toISOString(), ...report }, null, 2)}\n`);
+    fs.writeFileSync(path.join(process.cwd(), 'benchmarks', 'results',
+      `ready-image-live-${PROVIDER === 'e2b' ? '' : `${PROVIDER}-`}${DATA_MB}mb-${new Date().toISOString().slice(0, 10)}.json`), `${JSON.stringify({ at: new Date().toISOString(), ...report }, null, 2)}\n`);
 
-    // 5. Nothing left behind: the sandboxes and the snapshot go.
+    // 6. Nothing left behind: the sandboxes and the snapshot go.
     for (const world of made.splice(0)) await world.destroy().catch(() => undefined);
     // KARMAX_LIVE_KEEP_IMAGE=1 keeps the snapshot to probe by hand (delete it after!).
     if (process.env.KARMAX_LIVE_KEEP_IMAGE === '1') { console.log(`[ready image live] kept ${refs.splice(0).join(' ')}`); return; }
-    for (const ref of refs.splice(0)) await e2b.deleteImage(ref);
+    for (const ref of refs.splice(0)) await live.deleteImage(ref);
     const prefix = readyImageName(imageHome, '');
-    expect(await e2b.listImages(prefix)).toEqual([]);
-    expect((await e2b.listSandboxes()).length).toBe(0);
-  }, 60 * 60_000);
+    expect(await live.listImages(prefix)).toEqual([]);
+    expect((await live.listSandboxes()).length).toBe(0);
+  }, Number(process.env.KARMAX_LIVE_READY_IMAGE_TIMEOUT_MIN ?? 120) * 60_000);
 });

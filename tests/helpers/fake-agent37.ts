@@ -24,6 +24,13 @@ export class FakeAgent37 {
   balance = 10;
   /** Usage rows `GET /v1/usage?from=D&to=D` answers for day D. */
   usage = new Map<string, Array<{ id: string; compute_micros: number; awake_minutes: number }>>();
+  /** Workspace templates made by `POST /instances/{id}/snapshot`: the machine's root and disk as they were. */
+  templates = new Map<string, Template>();
+  /** How many reads a new snapshot stays `saving` for; `failSnapshot` makes it end `failed`. */
+  savingReads = 1;
+  failSnapshot = false;
+  /** Variables every session on the machine gets (sshd SetEnv), e.g. Git's `insteadOf` for a local origin. */
+  sessionEnv: Record<string, string> = {};
   /** What POST /instances answers instead of a machine (no capacity, a memory limit). */
   refuseCreate: { status: number; code: string; message: string } | undefined;
   readonly root = fs.mkdtempSync(path.join(os.tmpdir(), 'fake-agent37-'));
@@ -83,6 +90,7 @@ export class FakeAgent37 {
   /** karmax's sshd on the "machine", unprivileged: the world's keys, as the real boot installs them. */
   private bootScript(keys: VmBootKeys): string {
     const d = this.machine;
+    const env = Object.entries(this.sessionEnv).map(([key, value]) => `${key}=${value}`).join(' ');
     const b64 = (value: string) => Buffer.from(value).toString('base64');
     return `set -e
 printf %s '${b64(keys.hostPrivateKey)}' | base64 -d > ${d}/host && chmod 600 ${d}/host
@@ -100,6 +108,7 @@ KbdInteractiveAuthentication no
 MaxSessions 256
 Subsystem sftp internal-sftp
 AllowTcpForwarding yes
+${env ? `SetEnv ${env}` : ''}
 EOF
 cat > ${d}/restart.sh << 'EOF'
 [ -f ${d}/sshd.pid ] && kill $(cat ${d}/sshd.pid) 2> /dev/null && sleep 0.3
@@ -153,11 +162,42 @@ bash ${d}/restart.sh
       const day = url.searchParams.get('from')!;
       return json(200, { from: day, to: url.searchParams.get('to'), instances: this.usage.get(day) ?? [] });
     }
+    if (route === '/templates' && method === 'GET')
+      return json(200, { data: [{ name: 'agent37-ubuntu', scope: 'system' }, ...[...this.templates.values()].map(templateView)] });
+    const named = /^\/templates\/([^/]+)$/.exec(route);
+    if (named) {
+      const template = this.templates.get(decodeURIComponent(named[1]!));
+      if (!template) return error(404, 'not_found', 'Template not found.');
+      if (method === 'DELETE') {
+        this.templates.delete(template.name);
+        fs.rmSync(template.dir, { recursive: true, force: true });
+        return json(200, { name: template.name, deleted: true });
+      }
+      if (template.status === 'saving' && --template.reads <= 0) template.status = this.failSnapshot ? 'failed' : 'ready';
+      return json(200, templateView(template));
+    }
     if (route === '/instances' && method === 'POST') {
       if (this.refuseCreate) return error(this.refuseCreate.status, this.refuseCreate.code, this.refuseCreate.message);
       if (this.balance <= 0) return error(402, 'insufficient_balance', 'top up');
       const refused = diskRefusal(body.type, body.resources);
       if (refused) return error(400, 'invalid_request', refused);
+      // From a snapshot: Agent37's words when it cannot (live, 2026-12-04).
+      const [templateName, pin] = String(body.template ?? '').split('@');
+      const saved = this.templates.get(templateName!);
+      if (!String(body.template ?? '').startsWith('agent37-')) {
+        if (!saved) return error(400, 'invalid_request', `Unknown template "${templateName}".`);
+        if (pin && Number(pin) !== saved.revision)
+          return error(400, 'invalid_request', `Unknown revision "${pin}" for template "${templateName}". Published revisions: ${saved.revision}.`);
+        if (body.region && body.region !== saved.region)
+          return error(400, 'invalid_request', `This template was saved in ${saved.region}, so its instances start there: region "${saved.region}".`);
+        if (body.resources.disk < saved.disk)
+          return error(400, 'invalid_request', `disk must be at least ${saved.disk} GB, the disk this template was saved from.`);
+        // Its disks as they were saved: the home disk and the root's files.
+        for (const [from, to] of [[path.join(saved.dir, 'home'), this.home], [path.join(saved.dir, 'machine'), this.machine]] as const) {
+          fs.rmSync(to, { recursive: true, force: true });
+          fs.cpSync(from, to, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
+        }
+      }
       const id = `i${String(++this.ids).padStart(9, '0')}`;
       const instance: Instance = { id, status: 'running', type: body.type, region: body.region ?? 'us', template: body.template,
         name: body.name ?? null, metadata: body.metadata ?? null, mount_path: body.mount_path, env: body.env,
@@ -175,6 +215,22 @@ bash ${d}/restart.sh
       this.halt(instance);
       instance.status = 'deleted';
       return json(200, { id: instance.id, deleted: true });
+    }
+    if (action === 'snapshot' && method === 'POST') {
+      if (!/^[a-z][a-z0-9-]{1,62}$/.test(body?.name ?? '')) return error(400, 'invalid_request', 'not a valid template name');
+      if (!['running', 'stopped', 'sleeping'].includes(instance.status)) return error(409, 'try_again', 'the instance is changing state');
+      const was = this.templates.get(body.name);
+      const revision = (was?.revision ?? 0) + 1;
+      const dir = path.join(this.root, 'templates', `${body.name}@${revision}`);
+      fs.mkdirSync(dir, { recursive: true });
+      for (const [from, to] of [[this.home, 'home'], [this.machine, 'machine']] as const)
+        fs.cpSync(from, path.join(dir, to), { recursive: true, preserveTimestamps: true, verbatimSymlinks: true,
+          // A socket (a running ssh-agent's, a FIFO) is not a file Agent37 saves.
+          filter: (source) => { try { const stat = fs.lstatSync(source); return !stat.isSocket() && !stat.isFIFO(); } catch { return false; } } });
+      const template: Template = { name: body.name, revision, status: 'saving', reads: this.savingReads, dir, region: instance.region,
+        disk: instance.resources.disk, type: instance.type };
+      this.templates.set(body.name, template);
+      return json(201, templateView(template));
     }
     if (action === 'stop') {
       if (instance.status === 'stopped') return error(400, 'invalid_request', 'already stopped');
@@ -206,6 +262,14 @@ bash ${d}/restart.sh
     this.killMachineSshd();
     for (const socket of instance.sockets) socket.destroy();
   }
+}
+
+interface Template { name: string; revision: number; status: 'saving' | 'ready' | 'failed'; reads: number; dir: string; region: string;
+  disk: number; type: string }
+
+function templateView(template: Template) {
+  return { name: template.name, scope: 'workspace', status: template.status, revision: template.revision, image_digest: 'sha256:fake',
+    agents: [], public: false, created: 0, updated: 0 };
 }
 
 interface Instance {
