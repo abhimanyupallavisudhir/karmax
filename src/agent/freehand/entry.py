@@ -10,6 +10,9 @@ options tavya's turns give before Freehand's own:
   --karmax-workdir DIR   a resumed session works in DIR: a session restored into another world (a fork into another
                          task, a resumed task in a new sandbox) keeps working where this turn is.
 
+With any of them, the run's last line is `{"type": "karmax_context", "tokens": N}`: the whole input of the session's
+last model call (Freehand's own meter, `last_context_tokens`), which its `result` event leaves out.
+
 With these, a session's model-call cap is lifted (0.1.1 counts `max_turns`, 1000, across a whole session, so a long
 task would stop for good; tavya bounds a turn itself), and a resumed session's usage so far is printed first as
 `{"type": "karmax_usage_baseline", ...}`: Freehand's `result` event counts the whole session, the turn is the rest.
@@ -90,7 +93,27 @@ def main():
                 baseline = {k: meta.get(k) or 0 for k in USAGE}
                 print(json.dumps({"type": "karmax_usage_baseline", "session": found.name, **baseline}), flush=True)
     from freehand.cli import main as freehand
-    return freehand(args)
+    if not (prompt_file or fork or workdir) or "--json" not in args:
+        return freehand(args)
+    from freehand import ui
+    seen = {}
+    emit = ui.JsonEvents.emit
+
+    def noted(self, obj):
+        if obj.get("type") == "session" and obj.get("path"):
+            seen["path"] = obj["path"]
+        return emit(self, obj)
+    ui.JsonEvents.emit = noted
+    rc = freehand(args)
+    if "path" in seen:
+        try:
+            meta = json.loads((Path(seen["path"]) / ".state" / "meta.json").read_text(encoding="utf-8"))
+            tokens = int(meta.get("last_context_tokens") or 0)
+        except (OSError, ValueError, TypeError):
+            tokens = 0
+        if tokens > 0:
+            print(json.dumps({"type": "karmax_context", "tokens": tokens}), flush=True)
+    return rc
 
 
 if __name__ == "__main__":

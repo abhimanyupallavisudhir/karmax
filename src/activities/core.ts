@@ -67,6 +67,7 @@ import {
   modelProviderFromModel,
   planAllowed,
   profilePlanFlag,
+  vendorModelHarness,
 } from '../agent/provider-registry.js';
 import { enabledFeatures } from '../platform/early-access.js';
 import { AgentAdapter, type TurnResult, type AdapterTurn, type TurnInput } from '../agent/types.js';
@@ -3066,6 +3067,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         missingNamespace = recognizedOpenCodePrefix ? openCodePrefix! : 'opencode';
       }
       if (profile && profile.provider !== 'opencode' && enabled.length) missingNamespace = credentialProvider(profile);
+      // Freehand waits for its model's vendor's key, as OpenCode does.
+      if (profile?.provider === 'freehand') missingNamespace = credentialProvider(profile);
       // A task without a computer runs its agent on an API key host-side, or a
       // Claude Code / Codex login's CLI where one can run: a login sandbox on
       // hosted, this machine on a self-hosted install (wiki features/computerless-tasks).
@@ -3583,7 +3586,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const apiRail = !!resolvedAuth?.apiKey || (!resolvedAuth && (
         (profile.provider === 'claude' && !!process.env.ANTHROPIC_API_KEY) ||
         (profile.provider === 'codex' && !!process.env.OPENAI_API_KEY) ||
-        (profile.provider === 'opencode' && !!process.env[apiKeyEnv(credentialProvider(profile))])
+        (vendorModelHarness(profile.provider) && !!process.env[apiKeyEnv(credentialProvider(profile))])
       ));
       const remoteSubscriptionRail = isRemote(args.worldHandle.kind) && !apiRail;
       // ── Fork a prior agent (SPEC §10.5) ──────────────────────────────────────
@@ -3822,7 +3825,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             // OpenCode advertises ACP session/fork and resolves its own opaque
             // ids. Kimi and Grok currently do not; their native harnesses are not
             // admitted, and any historical profile uses the honest replay path.
-            if (profile.provider === 'opencode') {
+            // Freehand forks its own sessions too (`--karmax-fork`), from the
+            // host's copy wherever the turn runs (freehand.ts).
+            if (profile.provider === 'opencode' || profile.provider === 'freehand') {
               prepared = true;
             } else if (profile.provider !== 'kimi' && profile.provider !== 'grok') {
               if (remoteSubscriptionRail) {
