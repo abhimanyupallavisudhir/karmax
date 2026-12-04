@@ -1,0 +1,223 @@
+import type { Message } from './types.js';
+import { BRAND } from './brand.js';
+
+/**
+ * Long-running mode (wiki features/long-running): a task's agent works from a
+ * durable memory — its Notes and the task's to-do list (Status) — instead of
+ * one endless session. At a turn boundary, once its session has grown large or
+ * sat idle past the prompt cache, the next turn starts a fresh session given a
+ * compact briefing; otherwise the same session is resumed (cheap with caching).
+ *
+ * Pure: the activity (runAgentTurn) reads the store and decides with these.
+ */
+
+/** The largest Notes may be: they are in every fresh session's context. */
+export const NOTES_MAX_CHARS = 64_000;
+
+/**
+ * A task's Notes are an ordinary page of its project's wiki, written straight
+ * to the main wiki (no pull request; its history is the wiki's Git history):
+ * `tasks/<num>/notes`, labelled `task-<num>` like every other page written
+ * for that task, so `[[proj:tag:task-<num>]]` inlines them all and
+ * `[[proj:tasks/<num>/notes]]` just the Notes. Never `default`.
+ */
+export const notesPath = (task: string | number) => `tasks/${task}/notes`;
+export const taskLabel = (task: string | number) => `task-${task}`;
+
+/** The page a task's Notes are: frontmatter tavya keeps (labels a person
+ *  added stay, `default` never), then the agent's markdown. */
+export function notesPageContent(args: { task: string | number; title?: string; body: string; labels?: string[] }): string {
+  const labels = [taskLabel(args.task), ...(args.labels ?? []).filter((label) => label !== taskLabel(args.task) && label !== 'default')];
+  const title = (args.title ?? '').replace(/[\r\n"]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return ['---', `name: "Notes — #${args.task}${title ? ` ${title.slice(0, 120)}` : ''}"`,
+    `description: "Task #${args.task}'s working notes (its agent's plan, open threads, decisions, how-tos); read when working on or asking about #${args.task}."`,
+    `labels: [${labels.join(', ')}]`, '---', '', args.body.trim(), ''].join('\n');
+}
+
+/** A page's markdown without its frontmatter. */
+export function pageBodyOf(content: string): string {
+  const m = /^---\r?\n[\s\S]*?\r?\n---\r?\n?/.exec(content);
+  return (m ? content.slice(m[0].length) : content).trim();
+}
+
+/** A session this large (its last model request's input, cache included) is
+ * replaced at the next turn: well below where Claude Code (about 155k of a
+ * 200k window) or Codex compact, so the agent's own memory, not a lossy
+ * summary, carries the work on; and every request of a resumed turn rereads
+ * the whole session, so cost per turn grows with it. */
+export const ROLL_CONTEXT_TOKENS = 120_000;
+/** After the prompt cache has expired, resuming rereads the whole session at
+ * full price: a session at least this large is replaced instead. Smaller ones
+ * cost less to resume than an upkeep step plus a briefing. */
+export const IDLE_ROLL_CONTEXT_TOKENS = 40_000;
+/** How long a session's prompt cache lives: Anthropic's longest cache TTL (one
+ * hour) and about OpenAI's longest retention. Within it a resume is cached. */
+export const PROMPT_CACHE_TTL_MS = 60 * 60_000;
+/** When a harness reports no size: turns a session may run (and after the
+ *  cache expired), about what reaches the thresholds above in a busy task. */
+export const ROLL_TURNS = 30;
+export const IDLE_ROLL_TURNS = 10;
+
+/** How many of the last messages with people the briefing quotes word for word. */
+export const RECENT_EXCHANGE_MESSAGES = 6;
+/** Their total size, and the most one quoted message may take. */
+export const RECENT_EXCHANGE_CHARS = 24_000;
+export const RECENT_MESSAGE_CHARS = 8_000;
+
+/** Is a task in long-running mode? Its `longRunning` param when set; else on
+ *  for a permanent co-ordinator (a CEO), off for everything else. */
+export function longRunningOn(params: Record<string, unknown> | undefined): boolean {
+  const chosen = params?.longRunning;
+  if (typeof chosen === 'boolean') return chosen;
+  const coordinator = params?.coordinator;
+  return !!coordinator && coordinator !== false;
+}
+
+/** What tavya knows of an agent's current session at the end of its last
+ *  turn (kv `session-meter:<task>:<speaker>`). */
+export interface SessionMeter {
+  session: string;
+  /** Input of its last main-loop model request: the session's size now. */
+  contextTokens?: number;
+  /** When its last turn began and ended. */
+  turnStartedAt: number;
+  endedAt: number;
+  /** When this session began (its first turn's start). */
+  startedAt: number;
+  /** The harness compacted it during a turn (Claude Code's own summary). */
+  compacted?: boolean;
+  /** Turns it has run. */
+  turns: number;
+  /** Which fresh session of the task this is (1 = its first). */
+  number: number;
+}
+
+export type RolloverReason = 'size' | 'idle' | 'compacted';
+
+/** Should the turn about to start replace `session` with a fresh one? Only
+ *  ever at a turn boundary (the caller never asks mid-turn). No meter for this
+ *  session (written before this mode, or by another harness) keeps it. */
+export function rolloverReason(meter: SessionMeter | undefined, session: string | undefined, now: number): RolloverReason | undefined {
+  if (!session || !meter || meter.session !== session) return undefined;
+  if (meter.compacted) return 'compacted';
+  const tokens = meter.contextTokens;
+  const idle = now - meter.endedAt >= PROMPT_CACHE_TTL_MS;
+  // A harness that reports no size (OpenCode over ACP may not): its turns stand in.
+  if (tokens === undefined) return meter.turns >= ROLL_TURNS ? 'size' : idle && meter.turns >= IDLE_ROLL_TURNS ? 'idle' : undefined;
+  if (tokens >= ROLL_CONTEXT_TOKENS) return 'size';
+  if (tokens >= IDLE_ROLL_CONTEXT_TOKENS && idle) return 'idle';
+  return undefined;
+}
+
+/** Someone's message, as opposed to the platform's notices and the agent's own
+ *  replies: a person, an Avatār, a parent task, or the task's opening prompt. */
+export function fromPerson(message: Message): boolean {
+  if (message.role !== 'user') return false;
+  if (message.author) return /^(user|avatar|task):/.test(message.author);
+  return message.id === 'm0' || /^u/.test(message.id);
+}
+
+/** Bound one quoted message, keeping its start and end; the rest is one
+ *  read_history away. */
+export function clipped(text: string, max: number, ref: string): string {
+  if (text.length <= max) return text;
+  const head = Math.floor(max * 0.7), tail = max - head;
+  return `${text.slice(0, head)}\n[… ${text.length - head - tail} characters left out; read_history(around: "${ref}") reads it whole …]\n${text.slice(-tail)}`;
+}
+
+/** The last exchanges with people before `boundary` (the messages the old
+ *  session already held), word for word: from the last few person messages
+ *  on, with the agent's replies between them; the platform's notices and
+ *  other agents' work stay out (the new messages after the boundary carry
+ *  what changed). Oldest first. */
+export function recentExchanges(messages: Message[], boundary: number): Message[] {
+  const before = messages.slice(0, Math.max(0, Math.min(boundary, messages.length)));
+  const kept: Message[] = [];
+  let chars = 0;
+  for (let index = before.length - 1; index >= 0 && kept.length < RECENT_EXCHANGE_MESSAGES; index--) {
+    const message = before[index]!;
+    if (message.id === 'm0' || !(message.role === 'agent' || fromPerson(message))) continue;
+    const size = Math.min(message.text.length, RECENT_MESSAGE_CHARS);
+    if (kept.length && chars + size > RECENT_EXCHANGE_CHARS) break;
+    kept.unshift(message);
+    chars += size;
+  }
+  return kept;
+}
+
+const when = (ts: number) => Number.isFinite(ts) && ts > 100_000_000_000 ? new Date(ts).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : '';
+
+/** How the briefing labels a quoted message. */
+function speaker(message: Message): string {
+  if (message.role === 'agent') return 'You';
+  return message.authorLabel ?? (message.author?.startsWith('task:') ? `Task ${message.author.slice(5)}` : 'Person');
+}
+
+export interface BriefingInput {
+  /** The task's to-do list as the agent reads it (update_todo's answer, compact). */
+  status?: string;
+  /** The whole conversation as this agent reads it, and how much of it the old session held. */
+  messages: Message[];
+  boundary: number;
+  /** Which fresh session this is, and why the last one ended. */
+  number: number;
+  reason: RolloverReason | 'switched';
+  /** The old session's size, when known. */
+  previousTokens?: number;
+}
+
+const REASONS: Record<BriefingInput['reason'], string> = {
+  size: 'your last session had grown large',
+  idle: 'your last session sat idle past its cache',
+  compacted: 'your last session was compacted',
+  switched: 'this task was just switched to long-running mode',
+};
+
+/** The first message of a fresh session: its memory. Followed by the messages
+ *  it has not read yet (what changed since its last turn, and what to answer). */
+export function briefingText(input: BriefingInput): string {
+  const recent = recentExchanges(input.messages, input.boundary);
+  const quoted = recent.map((message) => {
+    const stamp = when(message.ts);
+    const text = message.role === 'user' && message.authorLabel && message.text.startsWith(`${message.authorLabel}: `)
+      ? message.text.slice(message.authorLabel.length + 2) : message.text;
+    return `### ${speaker(message)}${stamp ? ` · ${stamp}` : ''}\n${clipped(text, RECENT_MESSAGE_CHARS, `m:${message.id}`)}`;
+  }).join('\n\n');
+  return [
+    `(${BRAND}: this is fresh session ${input.number} of this long-running task — ${REASONS[input.reason]}. `
+      + 'Your earlier sessions are not in your context; your Notes (in your instructions) and what follows are your memory of them. '
+      + 'search_history and read_history find anything older: every message, your steps and tool output.)',
+    `## Status (the task's to-do list)\n${input.status?.trim() || '(empty)'}`,
+    recent.length ? `## The last exchanges, word for word\n${quoted}` : '',
+    '## New since your last turn\nThe messages below this one: answer what is asked there.',
+  ].filter(Boolean).join('\n\n');
+}
+
+/** The one short step an old session gets before it is replaced. */
+export function upkeepText(reason: RolloverReason | 'switched', notesEmpty: boolean): string {
+  return `(${BRAND}: this session is about to be replaced — ${REASONS[reason]}. Your next turn starts a fresh session that gets only `
+    + 'your role and task prompt, your Notes, the to-do list, the last few exchanges with people word for word, and the new messages. '
+    + (notesEmpty
+      ? 'You have no Notes yet: write them now with update_notes from everything you know — the plan, every open thread with its task and what it waits on, decisions people made, and how-tos you learned. If you keep such a plan elsewhere (a wiki page), move its content here. '
+      : 'Bring your Notes up to date now with update_notes: the plan, every open thread with its task and what it waits on, decisions people made, how-tos you learned; drop what is finished. ')
+    + 'Bring the to-do list up to date with update_todo. Do nothing else in this step (no other tools, no messages to anyone), and reply only "Saved.")';
+}
+
+/** The context meter on a long-running turn: how big its session is and what
+ *  the task has cost, so the agent can keep its own context lean. */
+export function meterText(contextTokens: number | undefined, costUsd: number | undefined): string {
+  const parts: string[] = [];
+  if (contextTokens !== undefined) parts.push(`this session holds about ${Math.round(contextTokens / 1000)}k tokens (a fresh session starts past ${ROLL_CONTEXT_TOKENS / 1000}k)`);
+  if (costUsd !== undefined) parts.push(`this task has used about $${costUsd < 10 ? costUsd.toFixed(2) : Math.round(costUsd)} of model tokens so far`);
+  return parts.length ? `Context: ${parts.join('; ')}.` : '';
+}
+
+/** The standing instruction of a long-running task's agent (system prompt). */
+export const LONG_RUNNING_GUIDE = `
+
+Long-running mode: this task's agent works from a durable memory rather than one endless session. Its memory is your Notes (update_notes; read_notes) and the to-do list. When your session grows large or sits idle past its cache, your next turn starts a fresh session that gets only your role and task prompt, your Notes, the to-do list, the last few exchanges with people word for word, and the new messages; search_history and read_history reach everything older. So keep Notes current as you go, and before ending any turn that changed something: the plan, every open thread with its task and what it waits on, decisions people made (with who and when), how-tos you learned. Notes are yours (people can read and edit them): write what you need, not a report — the to-do list and your replies are what people read.`;
+
+/** The instruction every other Do agent gets: when to switch. */
+export const LONG_RUNNING_HINT = `
+
+Long-running work: when this task's work spans days or many turns, or your context has been compacted, switch it to long-running mode with long_running(enabled: true, notes): you then work from Notes you keep (your plan, open threads, decisions, how-tos) and fresh sessions instead of one ever-growing one.`;

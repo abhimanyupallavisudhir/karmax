@@ -121,6 +121,9 @@ export interface PlatformToolContext {
   onSecretEnvChange?(listener: () => void | Promise<void>): () => void;
 }
 
+/** See AdapterTurn.context. */
+export interface SessionContext { tokens?: number; compacted?: boolean }
+
 export interface TurnInput {
   profile: AgentProfile;
   world: World;
@@ -134,6 +137,10 @@ export interface TurnInput {
    *  folds the agent's own past replies back in as user input. Ignored on a fresh
    *  session / fork (the full transcript is sent). See `messagesToDeliver`. */
   deliveredMessages?: number;
+  /** A fresh session's memory (long-running mode, wiki features/long-running):
+   *  sent first, then only the messages after `deliveredMessages` — the old
+   *  session held the rest. Set only with no `session`. */
+  briefing?: string;
   /** Fork `session` into a NEW session instead of continuing it (SPEC §10.5): the
    *  source is left untouched. Claude → `--fork-session`; Codex → resume a copied rollout. */
   fork?: boolean;
@@ -222,6 +229,11 @@ export interface AdapterTurn {
     totalTokens?: number;
     /** The same counters per model, when the adapter knows them (a sub-agent may run on another model). */
     models?: Record<string, { inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number }> };
+  /** The session's size as the turn ends: the input of its last main-loop
+   *  model request (cache included), and whether the harness compacted it
+   *  this turn. Long-running mode replaces a large session (wiki
+   *  features/long-running). Absent: the harness reported neither. */
+  context?: SessionContext;
   /** How many leading `input.messages` this turn actually delivered to the agent —
    *  the initial delta PLUS any follow-ups injected in-flight (streaming adapters).
    *  Absolute index into the `msgs` conversation, so the workflow can position the
@@ -302,6 +314,8 @@ export interface TurnResult {
    *  the turn's journal keeps of it. */
   shipped?: Array<{ checkout: string; childTaskId: string; branch: string }>;
   needsInput?: boolean;
+  /** See AdapterTurn.context. */
+  context?: SessionContext;
   /** Absolute count of conversation messages the turn delivered (see AdapterTurn.delivered). */
   delivered?: number;
   error?: string;

@@ -50,6 +50,9 @@ export const TOOL_NOTES: Readonly<Record<string, ToolNote>> = {
   remove_follow_up_trigger: removes('Stop hearing about something', { idempotent: true }),
   // It deletes the caller's own items too.
   update_todo: removes('Update a task’s to-do list', { idempotent: true }),
+  read_notes: reads('Read a task’s Notes'),
+  update_notes: changes('Write a task’s Notes'),
+  long_running: changes('Switch a task’s long-running mode', { idempotent: true }),
   reorder_queue: changes('Reorder a queue', { idempotent: true }),
   read_wiki: reads('Read a wiki'),
   search_wiki: reads('Search a wiki'),

@@ -801,6 +801,29 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     },
   },
   {
+    name: 'read_notes',
+    description: 'Read a task\'s Notes: its agent\'s working memory (plan, open threads, decisions, how-tos), the wiki page tasks/<num>/notes of its project, always as the main wiki has it. Returns the markdown and its revision (what a whole rewrite names). Defaults to your own task.',
+    parameters: { type: 'object', properties: { task: { type: 'string', description: 'A task id or its number in your project; omit for your own.' } } },
+  },
+  {
+    name: 'update_notes',
+    description: 'Write your task\'s Notes, saved at once to the main wiki (no pull request; every version kept in its history; people read and can edit them too). Prefer edits: [{old, new}], each replacing text found exactly once in the Notes as they are now. To replace them whole, send content with base_revision (the revision you read; "" when there are none yet): refused if someone changed them since. Keep them what a fresh session needs (at most 64000 characters): the plan, every open thread with its task and what it waits on, decisions people made (who, when), how-tos.',
+    parameters: { type: 'object', properties: {
+      task: { type: 'string', description: 'Omit for your own task.' },
+      edits: { type: 'array', items: { type: 'object', properties: { old: { type: 'string' }, new: { type: 'string' } }, required: ['old', 'new'] } },
+      content: { type: 'string', description: 'The whole Notes (markdown, no frontmatter).' },
+      base_revision: { type: 'string' },
+    } },
+  },
+  {
+    name: 'long_running',
+    description: 'Switch your task to (or from) long-running mode: you then work from your Notes and the to-do list, and when your session grows large or sits idle past its cache your next turn starts a fresh session given your Notes, the to-do list, the last few exchanges word for word and the new messages, instead of one ever-growing session. Use it when the work spans days or many turns, or your context was compacted. Pass notes (your plan, open threads, decisions, how-tos, written from everything you know now) when switching on, unless you already keep them.',
+    parameters: { type: 'object', properties: {
+      enabled: { type: 'boolean' },
+      notes: { type: 'string', description: 'Your Notes in full (markdown); replaces any there.' },
+    }, required: ['enabled'] },
+  },
+  {
     name: 'get_task',
     description: "Get a task's current view-model, without its conversation (its message count and last message instead). Pass fields to get only those (dotted paths, e.g. [\"stage\", \"status\", \"waitingFor\", \"subTasks\"]; [\"messages\"] for the conversation). " + UNSTARTED_TASK_READ,
     parameters: { type: 'object', properties: { task_id: { type: 'string' }, fields: FIELDS_PARAMETER }, required: ['task_id'] },
@@ -1887,6 +1910,31 @@ export function platformToolHandlers(
     },
     async update_todo(args) {
       return JSON.stringify(await updateTodos(platformRequest, String(args?.task_id ?? ''), args?.items));
+    },
+    async read_notes(args) {
+      const task = encodeURIComponent(String(args?.task ?? ctx.taskId ?? ''));
+      const notes = await platformRequest('GET', `/api/tasks/${task}/notes`) as { path: string; content: string; revision: string; exists: boolean; longRunning: boolean };
+      return JSON.stringify({ path: notes.path, revision: notes.revision, longRunning: notes.longRunning, content: notes.exists ? notes.content : '(none yet)' });
+    },
+    async update_notes(args) {
+      const task = encodeURIComponent(String(args?.task ?? ctx.taskId ?? ''));
+      return JSON.stringify(await platformRequest('PUT', `/api/tasks/${task}/notes`, {
+        ...(Array.isArray(args?.edits) ? { edits: args.edits } : {}),
+        ...(typeof args?.content === 'string' ? { content: args.content } : {}),
+        ...(typeof args?.base_revision === 'string' ? { baseRevision: args.base_revision } : {}),
+      }));
+    },
+    async long_running(args) {
+      const task = encodeURIComponent(String(ctx.taskId ?? ''));
+      if (!task) throw new Error('long_running switches your own task; this agent has none');
+      let saved: unknown;
+      if (typeof args?.notes === 'string' && args.notes.trim()) {
+        const current = await platformRequest('GET', `/api/tasks/${task}/notes`) as { revision: string };
+        saved = await platformRequest('PUT', `/api/tasks/${task}/notes`, { content: args.notes, baseRevision: current.revision });
+      }
+      await platformRequest('PATCH', `/api/tasks/${task}/params`, { params: { longRunning: args?.enabled === true } });
+      return JSON.stringify({ longRunning: args?.enabled === true, ...(saved ? { notes: saved } : {}),
+        note: args?.enabled === true ? 'This session goes on; a fresh one starts once it grows large or idles past its cache. Keep your Notes current.' : 'Back to one ongoing session.' });
     },
     async get_task(args) {
       const id = encodeURIComponent(String(args?.task_id ?? ''));

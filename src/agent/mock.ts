@@ -1,4 +1,5 @@
 import { AdapterTurn, AgentAdapter, PlatformToolContext, TurnInput } from './types.js';
+import { briefed } from './history.js';
 import { parseTransition } from '../resolve/transitions.js';
 import { ProviderCapacityFull, providerErrorFromMessage } from './limits.js';
 import { worldRepoTarget, worldRepos, worldWorkingRelativePath } from '../world/types.js';
@@ -73,6 +74,7 @@ import { spawn } from 'node:child_process';
  *                                   `role: first line` entry per message (shared conversations)
  *   @heardlast                      report the newest message this turn was handed, in full
  *   @instructed <text>              report whether this turn's system prompt contains <text>
+ *   @context <tokens> [compacted]   report the session's size (and a compaction), as a harness does
  *   @say <markdown>                 the turn's reply (\n decoded); replaces the directive log
  *   @summary <text>                 the completion summary Review shows (default: none)
  *   @step <kind> <title> [:: detail]  show one activity row (read/edit/command/search/tool)
@@ -130,7 +132,11 @@ export class MockAdapter implements AgentAdapter {
     // Mirror the real adapters: publish the session id the moment it exists and
     // beat once, so an interrupted turn's retry can resume it (heartbeat details
     // carry the session — see runAgentTurn) and pending cancellations deliver.
-    const session = input.session ?? `mock-${input.world.handle.id}`;
+    // A long-running task's fresh session is a new one, as a real harness's is.
+    const session = input.session ?? (input.briefing !== undefined ? `mock-${input.world.handle.id}-${Date.now().toString(36)}` : `mock-${input.world.handle.id}`);
+    // What the agent is handed: a fresh long-running session reads its briefing, then what is new.
+    const handed = input.briefing !== undefined ? briefed(input) : input.messages;
+    let context: import('./types.js').SessionContext | undefined;
     ctx.onSession?.(session);
     ctx.heartbeat?.();
 
@@ -500,11 +506,17 @@ export class MockAdapter implements AgentAdapter {
           outputs.push(`${input.systemPrompt.includes(rest) ? 'instructed' : 'not instructed'}: ${rest}`);
           break;
         case 'heardlast':
-          outputs.push(`heard last: ${input.messages.at(-1)?.text ?? ''}`);
+          outputs.push(`heard last: ${handed.at(-1)?.text ?? ''}`);
           break;
         case 'heard':
-          outputs.push(`heard: ${input.messages.map((m) => `${m.role}: ${m.text.split('\n')[0]}`).join(' | ')}`);
+          outputs.push(`heard: ${handed.map((m) => `${m.role}: ${m.text.split('\n')[0]}`).join(' | ')}`);
           break;
+        case 'context': {
+          // @context <tokens> [compacted]: the session's size the harness reports.
+          const [tokens, flag] = rest.trim().split(/\s+/);
+          context = { ...(Number(tokens) ? { tokens: Number(tokens) } : {}), ...(flag === 'compacted' ? { compacted: true } : {}) };
+          break;
+        }
         case 'profile':
           // Echo the model/effort this turn actually ran with, so tests can assert
           // an in-flight retune (SPEC §5.5) reaches the agent on its next turn.
@@ -524,7 +536,7 @@ export class MockAdapter implements AgentAdapter {
     // injected as a system message that never reaches the parent agent.
     const persistent = failingWorlds.get(input.world.handle.id);
     if (persistent) throw providerErrorFromMessage('mock', persistent);
-    const recent = input.messages.filter((m) => m.role === 'user');
+    const recent = handed.filter((m) => m.role === 'user');
     const initialText = recent.length ? recent[recent.length - 1]!.text : input.systemPrompt;
     const full = initialText.match(/^@capacityfull\s+(\d+)\s*(.*)$/m);
     if (full && !capacityFull.has(input.world.handle.id))
@@ -609,6 +621,7 @@ done < unresolved
       session,
       output: reply,
       delivered: deliveredIndex,
+      ...(context ? { context } : {}),
       ...(pendingSubagents ? { pendingSubagents } : {}),
       ...(pendingBackgroundShells ? { pendingBackgroundShells } : {}),
     };

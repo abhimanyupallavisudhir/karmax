@@ -689,6 +689,8 @@ export class CodexAdapter implements AgentAdapter {
     // How many `input.messages` this turn has consumed — the initial delta up to the
     // schedule snapshot, then one more per in-flight follow-up steered/started below.
     let deliveredIndex = input.messages.length;
+    // The thread's size and whether Codex compacted it (long-running mode).
+    const sessionContext: import('./types.js').SessionContext = {};
 
     // Turn-completion signalling: each turn/start awaits the next terminal event
     // (turn/completed, or a non-retried error).
@@ -752,12 +754,20 @@ export class CodexAdapter implements AgentAdapter {
         case 'account/rateLimits/updated':
           reportCodexQuota(ctx, params);
           break;
+        case 'thread/compacted':
+          if (!bySubagent(params)) sessionContext.compacted = true;
+          break;
         case 'thread/tokenUsage/updated': {
           const threadTotal = params?.tokenUsage?.total?.totalTokens;
           const usageThread = String(params?.threadId ?? threadId);
           if (!ownTurns.has(params?.turnId) || threadTotal === countedThreadTotals.get(usageThread)) break;
           countedThreadTotals.set(usageThread, threadTotal);
           const round = reportedUsage.addCodexCli(params.tokenUsage.last);
+          // The main thread's latest request: its input (cached included) is the thread's size now.
+          if (!bySubagent(params)) {
+            const last = Number(params.tokenUsage.last?.inputTokens);
+            if (Number.isFinite(last) && last > 0) sessionContext.tokens = last;
+          }
           void notificationTrace?.mark('provider.usage', round);
           break;
         }
@@ -1151,6 +1161,7 @@ export class CodexAdapter implements AgentAdapter {
       output: finalText,
       delivered: deliveredIndex,
       usage: reportedUsage.total(),
+      ...(sessionContext.tokens || sessionContext.compacted ? { context: sessionContext } : {}),
     };
   }
 

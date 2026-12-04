@@ -24,11 +24,21 @@ export class ClaudeStreamUsage {
   /** The request each agent (main loop or sub-agent) is streaming now. */
   private readonly streaming = new Map<string, string>();
 
+  /** The main loop's latest request: its input is the session's size now. */
+  private mainRequest?: string;
+  /** Claude Code compacted the session (its own summary replaced the history). */
+  private compactedSeen = false;
+
   observe(frame: any): void {
     const agent = String(frame?.parent_tool_use_id ?? '');
+    if (frame?.type === 'system' && (frame.subtype === 'compact_boundary' || (frame.subtype === 'status' && frame.status === 'compacting'))) {
+      this.compactedSeen = true;
+      return;
+    }
     if (frame?.type === 'stream_event') {
       const event = frame.event;
       if (event?.type === 'message_start' && event.message?.id) {
+        if (!agent) this.mainRequest = String(event.message.id);
         this.streaming.set(agent, String(event.message.id));
         this.add(String(event.message.id), event.message.usage, event.message.model);
       } else if (event?.type === 'message_delta') {
@@ -38,6 +48,7 @@ export class ClaudeStreamUsage {
     } else if (frame?.type === 'assistant' && frame.message?.id
       // Claude Code's own notices ("API Error: …") are `<synthetic>`: no request was made.
       && frame.message.model !== '<synthetic>') {
+      if (!agent) this.mainRequest = String(frame.message.id);
       this.add(String(frame.message.id), frame.message.usage, frame.message.model);
     }
   }
@@ -58,6 +69,15 @@ export class ClaudeStreamUsage {
     return { ...total, inputTokensIncludeCacheRead: false,
       totalTokens: total.inputTokens + total.outputTokens + total.cacheReadTokens + total.cacheWriteTokens,
       ...(byModel.size ? { models: Object.fromEntries([...byModel].map(([model, rows]) => [model, sum(rows)])) } : {}) };
+  }
+
+  /** The session's size as of the main loop's latest request (its whole
+   *  input, cache included), and whether it was compacted. */
+  context(): import('./types.js').SessionContext | undefined {
+    const request = this.mainRequest ? this.requests.get(this.mainRequest) : undefined;
+    const tokens = request ? request.inputTokens + request.cacheReadTokens + request.cacheWriteTokens : undefined;
+    if (!tokens && !this.compactedSeen) return undefined;
+    return { ...(tokens ? { tokens } : {}), ...(this.compactedSeen ? { compacted: true } : {}) };
   }
 
   private add(id: string, usage: any, model?: unknown): void {
