@@ -1,0 +1,79 @@
+{
+  "at": "2026-12-04T02:05:34.469Z",
+  "data": "0 MB in 0 files",
+  "starts": 3,
+  "image": {
+    "shape": {
+      "cpu": 2,
+      "memoryMb": 4096
+    },
+    "bytes": 2419834707,
+    "timings": {
+      "create": 15.2,
+      "setup": 0,
+      "install": 94.2,
+      "data": 0,
+      "capture": 1.1
+    },
+    "totalS": 110.8
+  },
+  "fresh": {
+    "runs": [
+      {
+        "worldS": 18.3,
+        "machine + repositories": 18.2,
+        "data": 0
+      },
+      {
+        "worldS": 18.9,
+        "machine + repositories": 18.8,
+        "data": 0
+      },
+      {
+        "worldS": 11.6,
+        "machine + repositories": 11.5,
+        "data": 0
+      }
+    ],
+    "worldMedianS": 18.3,
+    "installS": 82.3,
+    "readyToWorkMedianS": 100.6
+  },
+  "fromImage": {
+    "runs": [
+      {
+        "worldS": 9.1,
+        "machine + repositories": 8.9,
+        "data": 0
+      },
+      {
+        "worldS": 46.4,
+        "machine + repositories": 45.9,
+        "data": 0
+      },
+      {
+        "worldS": 14.3,
+        "machine + repositories": 14,
+        "data": 0
+      }
+    ],
+    "worldMedianS": 14.3,
+    "installS": 0,
+    "readyToWorkMedianS": 14.3,
+    "event": {
+      "used": true,
+      "imageId": "rimg_66f3c32c764e5ede",
+      "provider": "e2b",
+      "ageMs": 9498,
+      "fetchedCommits": {
+        "karmax": 3,
+        "wiki": 0
+      },
+      "dependencies": {
+        "karmax": "same",
+        "wiki": "same"
+      },
+      "data": 0
+    }
+  }
+}

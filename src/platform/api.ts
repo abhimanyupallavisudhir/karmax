@@ -134,6 +134,8 @@ import { enrollWorldRepositories } from '../world/repository-enrollment.js';
 import { ensureTaskBranchAncestry } from '../world/task-branch.js';
 import type { WorldAccessService } from '../world/access.js';
 import type { RunnerPoolService } from '../world/runners.js';
+import { sizedTaskConfig } from '../world/auto-size.js';
+import { autoReason } from '../domain/auto-size.js';
 import { machineWaits, withMachineWait, type MachineWait } from '../world/machine-wait.js';
 import { VaultItems, type CredentialAccessRequest, type VaultItem, type VaultItemPolicy, type VaultTaskPolicyOverrides } from '../autonomy/vault-items.js';
 import { accountSharing, CONNECTION_PREFIX, connectionRequestsVia, passOnConnectionRequest, withdrawConnectionRequest } from '../integrations/connection-requests.js';
@@ -541,6 +543,8 @@ export interface KarmaxApiDeps {
   runners?: RunnerPoolService;
   /** The world lifecycle sweep, which frees a task's computer on request. */
   worldLifecycle?: Pick<import('../world/runners.js').WorldLifecycleManager, 'release'>;
+  /** Each project's ready image (wiki features/ready-images). */
+  readyImages?: Pick<import('../world/ready-images.js').ReadyImages, 'status' | 'requestRebuild'>;
   resources?: ProjectResourceService;
   /** Where checked conversation sources are kept (conversation imports). */
   objects?: import('../store/objects.js').ObjectStore;
@@ -5843,7 +5847,8 @@ export class KarmaxApi {
         if (world && held && isRemoteWorldKind(world.kind)) {
           const machine = worldMachine(world.meta);
           view = { ...view, runsOn: { provider: world.kind, ...(world.meta?.funding === 'managed' ? { managed: true } : {}),
-            ...(machine ? { machine } : {}), ...(typeof world.meta?.routed === 'string' ? { routed: world.meta.routed } : {}) } };
+            ...(machine ? { machine } : {}), ...(typeof world.meta?.routed === 'string' ? { routed: world.meta.routed } : {}),
+            ...(autoReason(world.meta) ? { auto: autoReason(world.meta) } : {}) } };
           if (view.status !== 'active')
             view = { ...view, heldComputer: { provider: world.kind, state: held.state as 'ready' | 'parked' | 'degraded' } };
         }
@@ -11613,6 +11618,23 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
    * restores the checkpoint; Git-ignored files and processes do not come
    * back). A task that finished normally is just deleted. Not while it works.
    */
+  /** The project's ready image on each provider its tasks used (Project Settings → Environment). */
+  async readyImageStatus(token: string, projectId: string): Promise<{ images: import('../world/ready-images.js').ReadyImageStatus[] }> {
+    if (!(await this.deps.store.getProject(projectId))) throw new NotFoundError(`no project ${projectId}`);
+    (await this.require(token, 'project:settings:read', { projectId }));
+    return { images: this.deps.readyImages ? await this.deps.readyImages.status(projectId) : [] };
+  }
+
+  /** Build the project's ready image again at the next sweep (within a minute), on `provider` or every provider it has one for. */
+  async rebuildReadyImage(token: string, projectId: string, provider?: string): Promise<{ providers: string[] }> {
+    if (!(await this.deps.store.getProject(projectId))) throw new NotFoundError(`no project ${projectId}`);
+    (await this.require(token, 'project:settings:write', { projectId }));
+    if (!this.deps.readyImages) throw new ValidationError('this installation keeps no ready images');
+    const providers = await this.deps.readyImages.requestRebuild(projectId, provider);
+    if (!providers.length) throw new ValidationError('No ready image to rebuild: a task must start first, on your own E2B account with Early access on.');
+    return { providers };
+  }
+
   async releaseComputer(token: string, taskId: string): Promise<{ state: 'hibernated' | 'released' }> {
     const task = (await this.deps.store.getTask(taskId));
     if (!task) throw new NotFoundError(`no task ${taskId}`);
@@ -11682,7 +11704,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     const task = world && (await this.deps.store.getTask(taskId));
     const project = task && (await this.deps.store.getProject(task.projectId));
     if (!world || !project) return undefined;
-    const config = await this.deps.store.effectiveTaskConfig(project, taskId);
+    // Auto's sizes are the world's own, raised when it ran out of memory (auto-size.ts).
+    const config = (await sizedTaskConfig(this.deps.store, project, taskId, { world })).config;
     const to = machineShape(config);
     const from = (world.meta?.computer as MachineShape | undefined) ?? to;
     const target = await taskProvider(this.deps.store, taskId);

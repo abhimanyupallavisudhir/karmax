@@ -1907,6 +1907,7 @@ const NO_COMPUTER = 'none';
 const NO_COMPUTER_TIP = 'No computer: the agent can only use tavya itself. On an API key it starts in seconds and uses no compute; '
   + 'a Claude Code or Codex login replies from a small cloud computer of its own, a few at a time per organization.';
 const CLOUD_COMPUTERS = ['e2b', 'daytona', 'fly', 'hetzner', 'aws', 'gcp', 'agent37'];
+const AUTO_SIZE_TIP = 'Blank: Auto, sized from what this project’s recent tasks used, and a size up if it runs out';
 const COMPUTER_REGION_LABELS = { eu: 'EU', us: 'US' };
 // Provider "Any" (wiki features/compute-routing): the cloud accounts it can
 // choose among — the organization's own, and the managed compute it may use.
@@ -1979,10 +1980,13 @@ function computerLimitTip(provider, limits, key) {
 function computerSizeAttrs(provider) {
   const limits = computerLimitsFor(provider);
   const defaults = COMPUTER_DEFAULTS[provider] || {};
+  // A cloud computer's blank size is Auto: what this project's recent tasks used.
+  const auto = provider === 'any' || CLOUD_COMPUTERS.includes(provider);
+  const title = (key) => [auto ? AUTO_SIZE_TIP : '', computerLimitTip(provider, limits, key)].filter(Boolean).join('. ');
   return {
-    cpu: { max: limits?.cpu ?? 64, placeholder: defaults.cpu ?? 2, title: computerLimitTip(provider, limits, 'cpu') },
-    memory: { max: limits?.memoryMb != null ? gbOf(limits.memoryMb) : 256, placeholder: gbOf(defaults.memoryMb ?? 2048), title: computerLimitTip(provider, limits, 'memoryMb') },
-    disk: { max: limits?.diskGb ?? 2048, placeholder: defaults.diskGb ?? 'Default', title: computerLimitTip(provider, limits, 'diskGb') },
+    cpu: { max: limits?.cpu ?? 64, placeholder: auto ? 'Auto' : defaults.cpu ?? 2, title: title('cpu') },
+    memory: { max: limits?.memoryMb != null ? gbOf(limits.memoryMb) : 256, placeholder: auto ? 'Auto' : gbOf(defaults.memoryMb ?? 2048), title: title('memoryMb') },
+    disk: { max: limits?.diskGb ?? 2048, placeholder: auto ? 'Auto' : defaults.diskGb ?? 'Default', title: title('diskGb') },
   };
 }
 // The providers a task can run on here: the organization's connected cloud
@@ -2075,9 +2079,9 @@ function runsOnChip(v) {
   const at = v?.runsOn;
   if (!at) return '';
   const label = COMPUTER_PROVIDER_LABELS[at.provider] || at.provider;
-  const tip = [`Runs on ${at.managed ? `${siteName()}’s ${label}, from this organization’s compute` : `your ${label} account`}.`,
+  const tip = [at.auto ? `Auto: ${at.auto}.` : '', `Runs on ${at.managed ? `${siteName()}’s ${label}, from this organization’s compute` : `your ${label} account`}.`,
     at.routed ? `Chosen by Any: ${at.routed}.` : ''].filter(Boolean).join(' ');
-  return `<span class="runs-on" title="${esc(tip)}" aria-label="${esc(tip)}">${esc([label, ...(at.machine ? [describeMachineShape(at.machine)] : [])].join(' · '))}</span>`;
+  return `<span class="runs-on" title="${esc(tip)}" aria-label="${esc(tip)}">${esc([label, ...(at.machine ? [describeMachineShape(at.machine)] : []), ...(at.auto ? ['Auto'] : [])].join(' · '))}</span>`;
 }
 // Free computer: a task that is not working gives back the machine and disk
 // it holds at its provider, which count against that account's limits.
@@ -2177,14 +2181,17 @@ function computerQuoteView(route) {
   const m = route.machine || {};
   const own = route.funding === 'own';
   const cost = own ? 'your account' : route.priceMicrosPerHour ? `${hourlyPrice(route.priceMicrosPerHour)} of credits` : 'included';
+  // Auto (wiki features/auto-computers): the sizes nobody set, and why.
+  const auto = route.auto?.reason && route.auto.dimensions?.some((key) => key !== 'diskGb') ? route.auto.reason : '';
   const tip = [
+    auto ? `Auto: ${auto}.` : '',
     `Chosen: ${route.reason}.`,
     own ? `On your ${quoteName(route)} account${route.listMicrosPerHour ? `, about ${hourlyPrice(route.listMicrosPerHour)} on its bill` : ''}; nothing from credits.`
       : route.priceMicrosPerHour ? `At most ${hourlyPrice(route.priceMicrosPerHour)} of credits: it never runs on a dearer computer, and waits instead.` : '',
     route.next?.length ? `Next: ${others(route.next, true)}.` : '',
     cantUse,
   ].filter(Boolean).join(' ');
-  return { text: [quoteName(route), describeMachineShape(m), cost].join(' · '), tip };
+  return { text: [quoteName(route), describeMachineShape(m), ...(auto ? ['Auto'] : []), cost].join(' · '), tip };
 }
 function computerQuoteHtml() {
   return '<button type="button" class="computer-quote" id="tf-quote" aria-live="polite" hidden></button>';
@@ -26959,7 +26966,9 @@ async function hydrateProjectEnvironment(proj) {
   const box = $('#project-environment-box'); if (!box || S.projectId !== proj.id) return;
   const renderIsCurrent = beginAsyncElementRender(box);
   try {
-    const { spec, digest, builds, repositories = [] } = await api(`/api/projects/${proj.id}/environment`);
+    const [{ spec, digest, builds, repositories = [] }, { images: readyImages = [] }] = await Promise.all([
+      api(`/api/projects/${proj.id}/environment`),
+      api(`/api/projects/${proj.id}/environment/ready-image`).catch(() => ({ images: [] }))]);
     const installRepos = [...new Set([...repositories, ...Object.keys(spec?.install || {})])];
     const build = (record) => `<div class="queue-item"><div style="flex:1"><b>${esc(record.provider)}</b> <span class="chip">${record.status === 'ready' ? '🟢 ready' : record.status === 'building' ? '⏳ building' : '🔴 failed'}</span> <span class="chip"${record.stale ? ' title="Built on an older base image. Rebuild to use it."' : ''}>${esc(record.digest.slice(0, 8))}${(digest && record.digest !== digest) || record.stale ? ' · stale' : ''}</span>${record.ref && record.ref !== 'host' ? ` <span class="chip">${esc(record.ref)}</span>` : ''}<div class="task-sub">${record.error ? esc(record.error) : ''}</div></div>${record.status === 'building' ? `<button class="btn sm" data-environment-recover="${esc(record.recoveryRevision)}">Recover abandoned build…</button>` : ''}</div>`;
     if (!renderIsCurrent()) return;
@@ -26980,7 +26989,16 @@ async function hydrateProjectEnvironment(proj) {
         <label class="switch form-row wide"><input id="environment-docker" type="checkbox" ${spec?.includeDocker ? 'checked' : ''}><span><b>Include Docker ${policyTip('Needed when per-task services run as containers.')}</b></span></label>
       </div>
       <div class="project-form-actions"><button class="btn sm" id="environment-save" data-unsaved-save>Save recipe</button><button class="btn sm primary" id="environment-build">Build now</button></div>
+      ${readyImagesHtml(readyImages)}
       ${builds.length ? `<div class="section-h">Builds</div>${builds.map(build).join('')}` : ''}`;
+    box.querySelectorAll('[data-ready-image-rebuild]').forEach((button) => button.addEventListener('click', async () => {
+      button.disabled = true;
+      try {
+        await api(`/api/projects/${proj.id}/environment/ready-image/rebuild`, { method: 'POST',
+          body: JSON.stringify({ provider: button.dataset.readyImageRebuild }) });
+        toast('Rebuilding within a minute'); await hydrateProjectEnvironment(proj);
+      } catch (error) { toast(error.message, true); button.disabled = false; }
+    }));
     box.querySelectorAll('[data-environment-recover]').forEach(button => button.addEventListener('click', async () => {
       const record = builds.find(build => build.recoveryRevision === button.dataset.environmentRecover);
       if (!record) return;
@@ -27037,6 +27055,29 @@ async function hydrateProjectEnvironment(proj) {
   } catch (error) { if (renderIsCurrent()) paneError(box, error, () => hydrateProjectEnvironment(proj)); }
 }
 
+
+/** Ready images (wiki features/ready-images): one row per provider — when it was built, its size, Rebuild. */
+function readyImagesHtml(images) {
+  if (!images.length) return '';
+  const providerName = (provider) => ({ e2b: 'E2B', daytona: 'Daytona' })[provider] || provider;
+  const machine = (shape = {}) => `${shape.cpu ?? 2} CPU · ${Math.round((shape.memoryMb ?? 2048) / 102.4) / 10} GB`;
+  const ago = (at) => { const minutes = Math.max(0, Math.round((Date.now() - at) / 60_000));
+    return minutes < 60 ? `${minutes} min ago` : minutes < 2880 ? `${Math.round(minutes / 60)} h ago` : `${Math.round(minutes / 1440)} d ago`; };
+  const row = (image) => {
+    const ready = image.ready, building = image.building, failure = image.lastFailure;
+    const facts = ready ? [`built ${ago(ready.readyAt)}`, machine(ready.shape), providerName(image.provider)]
+      : [building ? 'building…' : failure ? 'build failed' : 'not built yet', providerName(image.provider)];
+    const why = [ready?.reason && `Built for: ${ready.reason}${ready.seconds ? ` (${ready.seconds} s)` : ''}`,
+      ready?.bytes && `Holds ${formatBytes(ready.bytes)}`,
+      building && ready && 'A newer one is building', failure && `Last build failed: ${failure.error || 'unknown error'}`,
+      image.due && `Rebuilds soon: ${image.due}`, !image.enabled && 'Off: needs Early access and your own account for this provider']
+      .filter(Boolean).join('\n');
+    return `<div class="setting-row"><div class="setting-label">Ready image ${policyTip('New tasks start from a snapshot of a set-up computer and fetch only what changed. Rebuilt when dependencies, setup or data change, and nightly.')}</div>
+      <div class="setting-value setting-muted ready-image-facts"${why ? ` title="${esc(why)}"` : ''}>${esc(facts.join(' · '))}</div>
+      <div class="setting-actions"><button class="btn sm" data-ready-image-rebuild="${esc(image.provider)}"${building || !image.enabled ? ' disabled' : ''}>Rebuild</button></div></div>`;
+  };
+  return `<div class="setting-rows">${images.map(row).join('')}</div>`;
+}
 
 async function uploadResourceFiles(projectId, resourceId, files, progress) {
   const upload = await api(`/api/projects/${encodeURIComponent(projectId)}/resources/${encodeURIComponent(resourceId)}/uploads`, { method: 'POST' });

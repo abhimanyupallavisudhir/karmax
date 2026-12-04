@@ -561,6 +561,8 @@ export interface RoutePreview extends PreviewOption {
   /** What to start it with: the price it may cost at most. Absent when no
    * computer fits at all. */
   quote?: { provider: string; priceMicrosPerHour: number };
+  /** The sizes Auto chose for it, and why (wiki features/auto-computers). */
+  auto?: import('../domain/auto-size.js').AutoSizeMeta;
 }
 
 const previewOption = (option: ComputeCandidate | RejectedOption): PreviewOption => ({

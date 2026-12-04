@@ -15,6 +15,10 @@
 # of its ancestors. The victim's stderr gets a one-line explanation first, so
 # the agent sees why its command died.
 #
+# It also keeps the most memory in use at once and the highest 1-minute load
+# in memory-peak ("<kb> <load×100>"), which tavya reads with its disk check
+# to size the project's next tasks (wiki features/auto-computers).
+#
 #   sh memory-guard.sh start   start one detached guard per sandbox (idempotent)
 #   sh memory-guard.sh pick    print the PID it would kill now (diagnostics/tests)
 set -u
@@ -24,7 +28,9 @@ INTERVAL=${KARMAX_GUARD_INTERVAL:-0.5}
 DIR=$(cd "$(dirname "$0")" && pwd)
 PIDFILE=$DIR/memory-guard.pid
 LOG=$DIR/memory-guard.log
+PEAK=$DIR/memory-peak
 ME=$(id -u)
+peak_kb=0 peak_load=0 ticks=0
 
 read_meminfo() {
   total_kb=0 avail_kb=0
@@ -61,6 +67,33 @@ read_cgroup() {
 }
 
 low_memory() { read_meminfo; [ "$avail_kb" -gt 0 ] && [ "$avail_kb" -lt "$limit_kb" ]; }
+
+# The 1-minute load average ×100, from "0.52 0.40 …".
+read_load() {
+  load=0
+  read -r l1 _ < "$PROC/loadavg" 2>/dev/null || return 0
+  whole=${l1%%.*} frac=${l1#*.}
+  case $whole in ''|*[!0-9]*) return 0 ;; esac
+  case $frac in ''|*[!0-9]*) frac=00 ;; esac
+  frac=$(printf '%s00' "$frac" | cut -c1-2)
+  load=$((whole * 100 + ${frac#0}))
+}
+
+# Raise the recorded peaks; written only when memory grows by 16 MB or more
+# (or the load rises), so the file changes rarely.
+note_peak() {
+  used_kb=$((total_kb - avail_kb))
+  changed=''
+  if [ "$used_kb" -gt $((peak_kb + 16384)) ]; then peak_kb=$used_kb changed=1; fi
+  ticks=$((ticks + 1))
+  if [ $((ticks % 20)) -eq 1 ]; then
+    read_load
+    if [ "$load" -gt "$peak_load" ]; then peak_load=$load changed=1; fi
+  fi
+  [ -n "$changed" ] || return 0
+  printf '%s %s\n' "$peak_kb" "$peak_load" > "$PEAK.tmp" 2>/dev/null && mv -f "$PEAK.tmp" "$PEAK" 2>/dev/null
+  return 0
+}
 
 # Sets $ppid, $owner and $rss_kb for process $1.
 read_status() {
@@ -117,13 +150,19 @@ run() {
   trap '' HUP
   running && exit 0
   echo $$ > "$PIDFILE"
+  # A guard restarted in the same world continues its peaks.
+  if [ -r "$PEAK" ]; then read -r peak_kb peak_load < "$PEAK" 2>/dev/null || true; fi
+  case $peak_kb in ''|*[!0-9]*) peak_kb=0 ;; esac
+  case $peak_load in ''|*[!0-9]*) peak_load=0 ;; esac
   while :; do
     # Stop once replaced or the injection directory is gone.
     read -r owner_pid < "$PIDFILE" 2>/dev/null || exit 0
     [ "$owner_pid" = "$$" ] || exit 0
     if low_memory; then
+      note_peak
       choose_victim
       if [ -n "$victim" ]; then kill_victim; sleep 2; continue; fi
+    else note_peak
     fi
     sleep "$INTERVAL"
   done
