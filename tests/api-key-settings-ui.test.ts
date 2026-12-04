@@ -4,7 +4,7 @@ import { closeConsoleBrowser, consolePage, type ApiCall } from './helpers/consol
 afterAll(closeConsoleBrowser);
 
 const KEY = 'key:handle:anthropic-work';
-const credential = { key: KEY, kind: 'key', provider: 'anthropic', account: 'work', label: 'anthropic:work' };
+const credential = { key: KEY, kind: 'key', provider: 'anthropic', account: 'work', label: 'anthropic:work', canManage: true };
 
 /** Render the credential editor for `scope` against a scripted credentials API. */
 async function editor(scope: 'global' | 'project' | 'task', policy: Record<string, unknown>) {
