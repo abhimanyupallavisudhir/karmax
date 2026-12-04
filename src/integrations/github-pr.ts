@@ -506,6 +506,22 @@ export class GithubPrApi {
     return { withdrawn: !value?.errors?.length, message };
   }
 
+  /** Takes a pull request out of draft (GraphQL markPullRequestReadyForReview).
+   * An App needs Pull requests: Read and write on the repository; GitHub says
+   * "Resource not accessible by integration" (FORBIDDEN) without it. */
+  async markReadyForReview(nodeId: string): Promise<{ ready: boolean; message: string; forbidden?: boolean }> {
+    const value = await this.graphql<any>(
+      'mutation($input:MarkPullRequestReadyForReviewInput!){ markPullRequestReadyForReview(input:$input){ pullRequest{ id isDraft } } }',
+      { input: { pullRequestId: nodeId } },
+    );
+    const error = value?.errors?.[0];
+    if (error) return { ready: false, message: String(error.message ?? 'GitHub did not mark it ready'),
+      ...(error.type === 'FORBIDDEN' || /not accessible by integration|permission/i.test(String(error.message)) ? { forbidden: true } : {}) };
+    const draft = value?.data?.markPullRequestReadyForReview?.pullRequest?.isDraft;
+    return draft === false ? { ready: true, message: 'Marked ready for review' }
+      : { ready: false, message: 'GitHub did not mark it ready' };
+  }
+
   async disableAutoMerge(nodeId: string): Promise<{ withdrawn: boolean; message: string }> {
     const value = await this.graphql<any>(
       'mutation($input:DisablePullRequestAutoMergeInput!){ disablePullRequestAutoMerge(input:$input){ pullRequest{ id autoMergeRequest{ enabledAt } } } }',

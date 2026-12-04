@@ -1,0 +1,172 @@
+/**
+ * Browsing relays (wiki features/browsing-relay): what tavya keeps about a
+ * person's relay — who it serves (its sharing, a personal item's), approvals
+ * for other people's tasks, the organization's switch, and the owner's log of
+ * which task reached which host. The live connections are the gateway's
+ * (src/gateway/relay-hub.ts); the LAN exceptions and limits are the relay's own
+ * (never stored here: nobody with access to tavya can open a person's network).
+ */
+import { randomUUID } from 'node:crypto';
+import type { Store } from '../store/db.js';
+import { DEFAULT_SHARING, normalizeSharing, widensSharing, type PersonalSharing } from '../domain/personal-items.js';
+import { RELAY_LOG_DAYS, RELAY_LOG_LIMIT, type RelayLogEntry } from '../domain/browsing-relay.js';
+import { ValidationError } from './errors.js';
+
+type Kv = Pick<Store, 'kvGet' | 'kvSet' | 'kvDelete' | 'kvEntries'>;
+
+const SETTINGS = (userId: string) => `relay:settings:${userId}`;
+const ORG_OFF = (organizationId: string) => `relay:org-off:${organizationId}`;
+const GRANT = (taskId: string) => `relay:grant:${taskId}`;
+export const RELAY_REQUEST_PREFIX = 'relay:request:';
+const LOG = (owner: string) => `relay:log:${owner}:`;
+
+export interface RelaySettings { sharing: PersonalSharing }
+
+/** A person's relay settings (the defaults until they change them: visible in
+ * their organizations, their own tasks use it, they decide the rest). */
+export async function relaySettings(store: Pick<Store, 'kvGet'>, userId: string): Promise<RelaySettings> {
+  try {
+    const raw = await store.kvGet(SETTINGS(userId));
+    if (raw) return { sharing: normalizeSharing(JSON.parse(raw).sharing) };
+  } catch { /* unreadable: the defaults */ }
+  return { sharing: { ...DEFAULT_SHARING } };
+}
+
+/** Change who a relay serves. Widening (more tasks, without asking) needs the
+ * person themself; an agent acting for them may only narrow. */
+export async function saveRelaySharing(store: Pick<Store, 'kvGet' | 'kvSet'>, userId: string, patch: unknown, opts: { person: boolean }): Promise<RelaySettings> {
+  const prior = (await relaySettings(store, userId)).sharing;
+  const next = normalizeSharing(patch, prior);
+  const widens = widensSharing(prior, next);
+  if (widens && !opts.person) throw new ValidationError(`Only you can ${widens}: an agent acting for you may only narrow who your relay serves.`);
+  await store.kvSet(SETTINGS(userId), JSON.stringify({ sharing: next }));
+  return { sharing: next };
+}
+
+/** Whether an organization lets its members' computers carry its tasks' browsing (on unless an admin turned it off). */
+export async function organizationAllowsRelays(store: Pick<Store, 'kvGet'>, organizationId: string): Promise<boolean> {
+  return !(await store.kvGet(ORG_OFF(organizationId)));
+}
+
+export async function setOrganizationRelays(store: Pick<Store, 'kvSet' | 'kvDelete'>, organizationId: string, allowed: boolean): Promise<void> {
+  if (allowed) await store.kvDelete(ORG_OFF(organizationId));
+  else await store.kvSet(ORG_OFF(organizationId), '1');
+}
+
+// ── approvals for another person's task ──
+
+export interface RelayGrant { owner: string; by: string; at: number; requestId?: string }
+
+export async function relayGrant(store: Pick<Store, 'kvGet'>, taskId: string): Promise<RelayGrant | undefined> {
+  try { const raw = await store.kvGet(GRANT(taskId)); return raw ? JSON.parse(raw) as RelayGrant : undefined; } catch { return undefined; }
+}
+
+export interface RelayRequest {
+  id: string;
+  taskId: string;
+  projectId: string;
+  organizationId: string;
+  /** Whose relay it asks for. */
+  owner: string;
+  /** The person the asking task acts for. */
+  requester?: string;
+  why?: string;
+  status: 'pending' | 'allowed' | 'denied' | 'withdrawn';
+  dismissed?: boolean;
+  createdAt: number;
+  updatedAt: number;
+  resolution?: { action: 'task' | 'always' | 'deny'; by: string; at: number };
+}
+
+export async function relayRequest(store: Pick<Store, 'kvGet'>, id: string): Promise<RelayRequest | undefined> {
+  try { const raw = await store.kvGet(RELAY_REQUEST_PREFIX + id); return raw ? JSON.parse(raw) as RelayRequest : undefined; } catch { return undefined; }
+}
+
+export async function relayRequests(store: Pick<Store, 'kvEntries'>, filter: { taskId?: string; owner?: string } = {}): Promise<RelayRequest[]> {
+  const out: RelayRequest[] = [];
+  for (const { value } of await store.kvEntries(RELAY_REQUEST_PREFIX)) {
+    try {
+      const request = JSON.parse(value) as RelayRequest;
+      if ((filter.taskId && request.taskId !== filter.taskId) || (filter.owner && request.owner !== filter.owner)) continue;
+      out.push(request);
+    } catch { /* skip */ }
+  }
+  return out.sort((a, b) => a.createdAt - b.createdAt);
+}
+
+/** A pending request of this task for this owner's relay, or a new one. */
+export async function openRelayRequest(store: Kv, args: Omit<RelayRequest, 'id' | 'status' | 'createdAt' | 'updatedAt'>): Promise<{ request: RelayRequest; created: boolean }> {
+  const existing = (await relayRequests(store, { taskId: args.taskId })).find((r) => r.owner === args.owner && r.status === 'pending');
+  if (existing) return { request: existing, created: false };
+  const now = Date.now();
+  const request: RelayRequest = { ...args, id: `rrq_${randomUUID().replace(/-/g, '').slice(0, 20)}`, status: 'pending', createdAt: now, updatedAt: now };
+  await store.kvSet(RELAY_REQUEST_PREFIX + request.id, JSON.stringify(request));
+  return { request, created: true };
+}
+
+/** Record an owner's answer (the caller has checked they may give it). */
+export async function resolveRelayRequest(store: Kv, request: RelayRequest, action: 'task' | 'always' | 'deny' | 'dismiss', by: string): Promise<RelayRequest> {
+  const now = Date.now();
+  if (action === 'dismiss') {
+    const next = { ...request, dismissed: true, updatedAt: now };
+    await store.kvSet(RELAY_REQUEST_PREFIX + request.id, JSON.stringify(next));
+    return next;
+  }
+  const next: RelayRequest = { ...request, status: action === 'deny' ? 'denied' : 'allowed', updatedAt: now, resolution: { action, by, at: now } };
+  await store.kvSet(RELAY_REQUEST_PREFIX + request.id, JSON.stringify(next));
+  if (action !== 'deny') await store.kvSet(GRANT(request.taskId), JSON.stringify({ owner: request.owner, by, at: now, requestId: request.id } satisfies RelayGrant));
+  return next;
+}
+
+// ── the owner's log ──
+
+export interface RelayLogDelta extends RelayLogEntry { owner: string }
+
+const LOG_KEY = (row: { owner: string; taskId: string; host: string }) => `${LOG(row.owner)}${row.taskId}:${row.host}`;
+
+/** Add a batch of rows (one per owner, task and host) to the owners' logs, and drop rows past the limits. */
+export async function flushRelayLog(store: Kv, rows: RelayLogDelta[], now = Date.now()): Promise<void> {
+  const owners = new Set<string>();
+  for (const row of rows) {
+    owners.add(row.owner);
+    const key = LOG_KEY(row);
+    let prior: RelayLogEntry | undefined;
+    try { const raw = await store.kvGet(key); prior = raw ? JSON.parse(raw) : undefined; } catch { /* replace it */ }
+    const { owner: _owner, ...entry } = row;
+    const merged: RelayLogEntry = prior ? { ...prior, connections: prior.connections + entry.connections, bytes: prior.bytes + entry.bytes,
+      refused: (prior.refused ?? 0) + (entry.refused ?? 0), first: Math.min(prior.first, entry.first), last: Math.max(prior.last, entry.last) } : entry;
+    if (!merged.refused) delete merged.refused;
+    await store.kvSet(key, JSON.stringify(merged));
+  }
+  for (const owner of owners) {
+    const entries = await relayLogEntries(store, owner);
+    const cutoff = now - RELAY_LOG_DAYS * 86_400_000;
+    for (const [index, { key, entry }] of entries.entries())
+      if (index >= RELAY_LOG_LIMIT || entry.last < cutoff) await store.kvDelete(key);
+  }
+}
+
+async function relayLogEntries(store: Pick<Store, 'kvEntries'>, owner: string): Promise<Array<{ key: string; entry: RelayLogEntry }>> {
+  const out: Array<{ key: string; entry: RelayLogEntry }> = [];
+  for (const { key, value } of await store.kvEntries(LOG(owner))) {
+    try { out.push({ key, entry: JSON.parse(value) as RelayLogEntry }); } catch { /* skip */ }
+  }
+  return out.sort((a, b) => b.entry.last - a.entry.last);
+}
+
+/** The owner's log, newest first. */
+export async function relayLog(store: Pick<Store, 'kvEntries'>, owner: string, limit = 200): Promise<RelayLogEntry[]> {
+  return (await relayLogEntries(store, owner)).slice(0, limit).map(({ entry }) => entry);
+}
+
+/** Everything tavya keeps about a person's relay (account closure, data export). */
+export async function relayData(store: Pick<Store, 'kvEntries' | 'kvGet'>, userId: string) {
+  return { settings: await relaySettings(store, userId), log: await relayLog(store, userId, RELAY_LOG_LIMIT),
+    requests: (await relayRequests(store, { owner: userId })).map(({ id, taskId, status, createdAt }) => ({ id, taskId, status, createdAt })) };
+}
+
+export async function deleteRelayData(store: Kv, userId: string): Promise<void> {
+  await store.kvDelete(SETTINGS(userId));
+  for (const { key } of await store.kvEntries(LOG(userId))) await store.kvDelete(key);
+  for (const request of await relayRequests(store, { owner: userId })) await store.kvDelete(RELAY_REQUEST_PREFIX + request.id);
+}

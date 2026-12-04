@@ -76,6 +76,30 @@ export function messageAuthor(m: Pick<Message, 'role' | 'author'>): string | und
   return m.author;
 }
 
+/** tavya's setup warnings (software-dev's `branch-warning-N`): notices to the
+ * agent since `software-dev-setup-notices-v1`, the main agent's own words in
+ * runs before it. */
+const SETUP_NOTICE = /^branch-warning-\d+$/;
+
+export function isSetupNotice(m: Pick<Message, 'id'>): boolean {
+  return SETUP_NOTICE.test(m.id);
+}
+
+/**
+ * The conversation with tavya's notices as tavya's: a setup warning an older
+ * run recorded as the agent's message becomes a notice to it, as every other
+ * notice is. Otherwise a stateless rail ends its request on it, as if the
+ * agent had begun its next answer (Anthropic: "does not support assistant
+ * message prefill"). One output message per input message.
+ */
+export function withPlatformNotices(messages: readonly Message[]): Message[] {
+  return messages.map((m) => {
+    if (m.role !== 'agent' || !isSetupNotice(m)) return m;
+    const { author: _author, sourceActivity: _source, ...notice } = m;
+    return { ...notice, role: 'user' };
+  });
+}
+
 /** Whether `m` calls agent `key` (asks it to take a turn). A message with no
  * recipients is for the main agent, as every message was before 1.27. */
 export function addressedTo(m: Pick<Message, 'role' | 'author' | 'to'>, key: string): boolean {
