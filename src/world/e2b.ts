@@ -1236,6 +1236,8 @@ function e2bNetwork(spec: WorldSpec): Pick<Parameters<E2BFactory['create']>[0], 
     'googlechromelabs.github.io', 'edgedl.me.gvt1.com', 'redirector.gvt1.com',
     'deb.debian.org', 'security.debian.org', 'archive.ubuntu.com', 'security.ubuntu.com', 'dl.google.com',
     'api.anthropic.com', 'claude.ai', 'api.openai.com', 'chatgpt.com', 'auth.openai.com',
+    // PyPI: tavya installs Freehand there, as the other harnesses from npm (freehand-install.ts).
+    'pypi.org', 'files.pythonhosted.org',
     ...publicGatewayDomains(),
     ...(spec.network?.allowDomains ?? []), ...(spec.network?.allowCidrs ?? [])])];
   // E2B requires the explicit all-traffic CIDR deny sentinel when an allowlist

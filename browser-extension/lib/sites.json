@@ -27,5 +27,10 @@
       "label": "Sign-in and account security",
       "domains": ["accounts.google.com", "myaccount.google.com", "admin.google.com", "login.microsoftonline.com", "login.live.com", "account.microsoft.com", "account.live.com", "mysignins.microsoft.com", "appleid.apple.com", "account.apple.com", "idmsa.apple.com", "iforgot.apple.com", "login.yahoo.com", "auth0.com", "okta.com", "onelogin.com", "duosecurity.com", "authy.com", "accountscenter.facebook.com", "accountscenter.instagram.com"]
     }
+  },
+  "movedSessions": {
+    "_comment": "Sites likely to turn away a sign-in handed to a task's computer (wiki features/browser-extension § Sign-in handover): they tie a session to its device or address (Google's device-bound sessions, Microsoft's token protection, Apple's trusted devices, Meta's and LinkedIn's new-location checks, banks and payments). The extension says so before the person gives one; sites that turned a restored sign-in away are learned on top (kv handover:site:<site>). A site here or under it matches, and so does any site in one of `categories`.",
+    "domains": ["google.com", "youtube.com", "gmail.com", "microsoft.com", "microsoftonline.com", "live.com", "office.com", "outlook.com", "apple.com", "icloud.com", "facebook.com", "instagram.com", "whatsapp.com", "linkedin.com"],
+    "categories": ["banking", "payments", "government", "passwords"]
   }
 }

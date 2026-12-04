@@ -24,6 +24,7 @@ function section(value) {
   const context = vm.createContext({
     esc: (text) => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;'),
     policyTip: (text) => `<button class="info-dot" title="${text}">ⓘ</button>`,
+    ...require('../tests/helpers/console-glossary.cjs')((text) => `<button class="info-dot" title="${text}">ⓘ</button>`),
     audienceComboHtml: (className, value) => `<input class="${className}" value="${value}">`,
   });
   vm.runInContext(`${constant('AVATAR_DISCLAIMER')}\n${constant('AVATAR_CALLERS_TIP')}\n${constant('AVATAR_EVERYONE')}\n${constant('AVATAR_EVERYONE_TIP')}\n${constant('AVATAR_ROLE_CHOICES')}\n${fn('avatarSectionHtml')}`, context);
@@ -134,7 +135,7 @@ test('an Avatar saved without running rests as ✦ Avatar, with Fork instead of 
   assert.equal(context.restingAvatar({ params: { avatar: { callableBy: ['@project'] }, draft: true }, lastView: {} }), false);
   assert.equal(context.restingAvatar({ params: { draft: true } }), false);
   const row = fn('taskRow');
-  assert.match(row, /avatar \? avatarChip : statusHtml\('Draft', 'draft'\)/);
+  assert.match(row, /avatar \? avatarChip\(\) : statusHtml\('Draft', 'draft'\)/);
   assert.match(row, /data-fork-avatar="\$\{t\.id\}">\$\{ICON\.fork\}Fork<\/button>/);
 });
 
@@ -155,6 +156,7 @@ for (const scope of ['organization', 'project']) {
       AVATAR_DISCLAIMER: 'Forks of an Avatār act with its authorization.',
       loadAvatars: async () => {}, renderMain: () => { renders++; }, toast: () => {},
       policyTip: (text) => `<button class="info-dot" title="${text}">ⓘ</button>`,
+      ...require('../tests/helpers/console-glossary.cjs')((text) => `<button class="info-dot" title="${text}">ⓘ</button>`),
       paneError: (_, error) => { throw error; },
     });
     vm.runInContext(hydrateSource, context);

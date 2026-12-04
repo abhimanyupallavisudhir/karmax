@@ -30,6 +30,8 @@
  *                           set, the browser goes through it (wiki features/browsing-relay)
  *   KARMAX_RELAY_PORT       its loopback port (default 18233)
  *   KARMAX_RELAY_SESSION    the turn's relay session file it reads
+ *   KARMAX_HANDOVER_DIR     where sign-in handovers live (session-handover.mjs): sites whose
+ *                           sign-in was taken back are cleared from a new browser first
  * Any extra argv is forwarded to chrome-devtools-mcp.
  */
 import { spawn, spawnSync } from 'node:child_process';
@@ -592,12 +594,23 @@ async function main() {
   }
 
   if (KEEP_ALIVE && ownerFile) fs.writeFileSync(ownerFile, JSON.stringify({ port: PORT, pid: browser.pid, ...(RELAY_PROXY ? { relay: RELAY_PORT } : {}) }), { mode: 0o600 });
+  signOutPending();
   log(`Chrome ready on :${PORT}${RELAY_PROXY ? `, through the relay proxy on :${RELAY_PORT}${relayed ? '' : ' (not answering yet: direct until it does)'}` : ''}; attaching chrome-devtools-mcp`);
   const mcp = runMcp(`http://127.0.0.1:${PORT}`);
   void watchBlocks().catch(() => {});
   const killChrome = () => { try { browser.kill('SIGKILL'); } catch { /* ignore */ } };
   if (!KEEP_ALIVE) process.on('exit', killChrome);
   mcp.on('close', (code) => { if (!KEEP_ALIVE) killChrome(); process.exit(code ?? 0); });
+}
+
+/** Sign-ins a person took back while no browser ran (wiki features/browser-extension
+ * § Sign-in handover): the profile still holds them, so the new browser is signed
+ * out of those sites before the agent gets it. */
+function signOutPending() {
+  const dir = process.env.KARMAX_HANDOVER_DIR;
+  if (!dir || !fs.existsSync(path.join(dir, 'sign-outs.json')) || !fs.existsSync(path.join(dir, 'session-handover.mjs'))) return;
+  const done = spawnSync(process.execPath, [path.join(dir, 'session-handover.mjs'), 'clear', '--pending', `http://127.0.0.1:${PORT}`], { encoding: 'utf8', timeout: 30_000 });
+  log(`signed out of sites whose sign-in was taken back: ${(done.stdout || done.stderr || '').trim().split('\n').at(-1)}`);
 }
 
 main().catch((e) => { log(`fatal: ${e?.message ?? e}`); process.exit(1); });

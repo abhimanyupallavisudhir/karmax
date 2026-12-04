@@ -61,6 +61,30 @@ export async function ignoreTaskConnectionRequests(
   });
 }
 
+/**
+ * The task that asked for an app takes the request back (withdraw_ask): it
+ * asks nobody any more, and asking for the app again makes a new card. Not
+ * while someone is signing in to it (`connecting`): that sign-in is theirs.
+ */
+export async function withdrawConnectionRequest(
+  store: Pick<Store, 'transaction' | 'kvGet' | 'kvSet' | 'appendEvent' | 'lock'>, id: string, by: string, reason: string,
+): Promise<ServiceConnection | undefined> {
+  return store.transaction(async () => {
+    await store.lock(`kv:${CONNECTION_PREFIX}${id}`);
+    const raw = await store.kvGet(CONNECTION_PREFIX + id);
+    if (!raw) return undefined;
+    const c = JSON.parse(raw) as ServiceConnection;
+    if (c.status === 'connecting') throw new Error('Someone is signing in to it now: it can no longer be withdrawn.');
+    if (c.status !== 'requested') return c;
+    const at = Date.now();
+    // Told already: the reconcile sweep resumes a task only for a decision it has not heard.
+    Object.assign(c, { status: 'withdrawn', withdrawn: { by, at, reason }, updatedAt: at, notifiedAt: at });
+    await store.kvSet(CONNECTION_PREFIX + c.id, JSON.stringify(c));
+    if (c.taskId) await store.appendEvent({ taskId: c.taskId, type: 'connection.resolved', ts: at, payload: { requestId: c.id, action: 'withdraw', reason } });
+    return c;
+  });
+}
+
 /** A task's open connection requests that came through `taskId` (its parent, sub-task-asks.ts). */
 export async function connectionRequestsVia(
   store: Pick<Store, 'kvEntries'>, requesterId: string, taskId: string,

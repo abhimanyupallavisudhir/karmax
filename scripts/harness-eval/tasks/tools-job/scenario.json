@@ -1,0 +1,6 @@
+{"answers": {
+  "start_job": ["{\"job\": \"job-976f8652\", \"log\": \"/home/user/karmax/.karmax-injection/jobs/job-976f8652/log\", \"state\": \"running\"}"],
+  "pause": [{"when": {"jobs": "job-976f8652"}, "answers": ["Waiting for title-related test files (at most 15 min). End your turn now; you will be resumed when it finishes, a message arrives, or the time is up. Your reply is everything you wrote since your last other tool call, before and after this one, posted as one message. If you already wrote it, end your turn without restating it; if not, write it now, in full. It answers anything you were just asked, and alerts nobody: if it asks something, call pause again with needs_input: true (a question in prose alone is never answered); if someone must act on it, notify them."]},
+            {"when": {}, "answers": ["error: job-976f8652 is still running. Pass it in jobs: a pause without it lets the world be suspended, which freezes it. You are still resumed after minutes at the latest."]}],
+  "update_todo": ["{\"items\": []}"]
+ }, "default": "Done."}

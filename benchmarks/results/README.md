@@ -32,6 +32,9 @@ active tenants) and its cause. Each run has a directory `load-<label>-<date>/`:
 commands, `<MB>` of data) and new task worlds started fresh and from it, three each, with each phase's seconds,
 the `world.ready-image` event, retries and fallbacks. Wiki `features/ready-images` § Numbers.
 
+- [ready-image-live-0mb-2026-12-04.json](ready-image-live-0mb-2026-12-04.json) — no project data (task #1224).
+- [ready-image-live-2048mb-2026-12-04.json](ready-image-live-2048mb-2026-12-04.json) — 2 GB of project data, then a data change (task #1224).
+
 ## Generated reports
 
 - [latency-fixture-results.md](latency-fixture-results.md) — offline fixture run (`latency-fixture-2026-09-17.json.gz`).

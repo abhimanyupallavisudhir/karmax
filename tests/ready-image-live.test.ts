@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { liveEnabled } from './helpers/live-gate.js';
 import { findFreePortFrom } from '../src/util/ports.js';
@@ -40,8 +40,9 @@ import { worldLocationPath, type World, type WorldSpec } from '../src/world/type
 //
 // The repository and the data are served from the machine running the test,
 // which E2B sandboxes must reach: by default this E2B sandbox's own public
-// address (https://<port>-$E2B_SANDBOX_ID.e2b.app); elsewhere set
-// KARMAX_LIVE_PUBLIC_URL to a template such as `https://{port}.example.test`.
+// address (https://<port>-$E2B_SANDBOX_ID.e2b.app); with KARMAX_LIVE_PUBLIC_URL, a
+// template such as `https://{port}.example.test`; else a Cloudflare quick tunnel
+// (`cloudflared` on PATH or at KARMAX_LIVE_CLOUDFLARED: the CI runner).
 // The repository is served under a random path for the length of the test.
 //
 //   KARMAX_RUN_LIVE=1 E2B_API_KEY=… npx vitest run tests/ready-image-live.test.ts
@@ -52,10 +53,34 @@ import { worldLocationPath, type World, type WorldSpec } from '../src/world/type
 vi.mock('../src/wiki/project-wiki-remote.js', async (original) => ({
   ...await original<typeof import('../src/wiki/project-wiki-remote.js')>(), projectWikiRemoteReady: async () => true }));
 
-const publicUrl = (port: number) => process.env.KARMAX_LIVE_PUBLIC_URL
-  ? process.env.KARMAX_LIVE_PUBLIC_URL.replace('{port}', String(port))
-  : process.env.E2B_SANDBOX_ID ? `https://${port}-${process.env.E2B_SANDBOX_ID}.e2b.app` : undefined;
-const run = liveEnabled() && Boolean(process.env.E2B_API_KEY) && Boolean(publicUrl(1));
+const cloudflared = process.env.KARMAX_LIVE_CLOUDFLARED
+  ?? (spawnSync('bash', ['-c', 'command -v cloudflared'], { encoding: 'utf8' }).stdout.trim() || undefined);
+const run = liveEnabled() && Boolean(process.env.E2B_API_KEY)
+  && Boolean(process.env.KARMAX_LIVE_PUBLIC_URL || process.env.E2B_SANDBOX_ID || cloudflared);
+
+/** The URL E2B sandboxes reach this machine's `port` at: the template, this sandbox's own address, or a quick tunnel (the CI runner). */
+async function publicUrl(port: number): Promise<string> {
+  if (process.env.KARMAX_LIVE_PUBLIC_URL) return process.env.KARMAX_LIVE_PUBLIC_URL.replace('{port}', String(port)).replace(/\/+$/, '');
+  if (process.env.E2B_SANDBOX_ID) return `https://${port}-${process.env.E2B_SANDBOX_ID}.e2b.app`;
+  const tunnel = spawn(cloudflared!, ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${port}`], { stdio: ['ignore', 'pipe', 'pipe'] });
+  cleanups.push(() => { tunnel.kill(); });
+  const url = await new Promise<string>((resolve, reject) => {
+    let seen = '';
+    const timer = setTimeout(() => reject(new Error(`cloudflared gave no URL: ${seen.slice(-500)}`)), 60_000);
+    const read = (chunk: Buffer) => {
+      seen += chunk;
+      const found = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/.exec(seen)?.[0];
+      if (found) { clearTimeout(timer); resolve(found); }
+    };
+    tunnel.stdout.on('data', read); tunnel.stderr.on('data', read);
+  });
+  // A new quick tunnel takes a few seconds to answer; any HTTP status means it does.
+  for (let attempt = 0; attempt < 30; attempt++) {
+    if ((await fetch(url).then((response) => response.status, () => 0)) > 0) break;
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+  return url;
+}
 
 const INSTALL = process.env.KARMAX_LIVE_READY_IMAGE_INSTALL
   ?? 'NODE_OPTIONS=--max-old-space-size=450 npm ci --no-audit --no-fund --prefer-offline --maxsockets=3 && npm rebuild node-pty && npx playwright install --with-deps chromium';
@@ -134,7 +159,7 @@ describe.skipIf(!run)('ready images on the real E2B', () => {
     cleanups.push(() => git.close());
     // Cloud worlds clone over SSH, or a repository tavya hosts over HTTPS from its
     // server: these are named as tavya hosts them, and served from here.
-    const gitBase = `${publicUrl(git.port)}/${secret}/`;
+    const gitBase = `${await publicUrl(git.port)}/${secret}/`;
     const origin = 'tavya:repo_live/karmax.git';
     const cloneCredentials = { httpsTokens: { [origin]: 'x', 'tavya:repo_live/wiki.git': 'x' }, hostedGitBase: gitBase };
     // A checkout of it here, as a self-hosted project names its repositories: setup
@@ -179,7 +204,7 @@ describe.skipIf(!run)('ready images on the real E2B', () => {
       agentInfo: { provider: 'mock', reason: 'ready image live test' } });
     const server = await gateway.listen(await findFreePortFrom(51_800));
     cleanups.push(() => server.close());
-    gatewayUrl = publicUrl(server.port)!;
+    gatewayUrl = await publicUrl(server.port);
     const attachment = DATA_MB > 0 ? await store.createResourceAttachment({ organizationId: project.organizationId!, projectId: project.id,
       name: 'Data', driver: 'volume@1', target: { kind: 'path', path: 'data' }, access: 'write', isolation: 'fork',
       source: {}, credentialHandles: [], publish: 'review' }) : undefined;

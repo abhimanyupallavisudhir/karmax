@@ -2,12 +2,15 @@ name: Promote
 
 # Moves a commit that passed staging to production (wiki ops/release-and-deploy,
 # "Promotion"). Every half hour it promotes the newest master commit that
-# passed staging at least PROMOTE_SOAK_MINUTES ago (default 60), at most every
+# passed staging at least PROMOTE_SOAK_MINUTES ago (default 60), and passed the
+# canary there (commit status canary/staging, scripts/canary), at most every
 # PROMOTE_INTERVAL_MINUTES (default 240), unless DEPLOYS_PAUSED is true; all
 # three are repository variables. A commit that failed on production is not
 # tried again unless named. A dispatch promotes now: the named commit, or the
 # newest that passed staging, waiving soak, interval and pause, but never
-# staging. Production gets the image staging ran (scripts/promote.mjs).
+# staging, nor the canary: only a named commit with skip_canary goes without
+# it, and the commit then carries canary/override naming who asked. Production
+# gets the image staging ran (scripts/promote.mjs).
 # Without a staging instance (no STAGING_URL) Deploy goes straight to
 # production and this does nothing.
 on:
@@ -20,6 +23,11 @@ on:
         required: false
         type: string
         default: ''
+      skip_canary:
+        description: Promote the named commit without a passing canary (recorded on the commit with your name)
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -53,6 +61,7 @@ jobs:
           PROMOTE_BRANCH: ${{ github.event.repository.default_branch }}
           PROMOTE_SHA: ${{ inputs.sha }}
           PROMOTE_NOW: ${{ github.event_name == 'workflow_dispatch' }}
+          PROMOTE_SKIP_CANARY: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_canary }}
           DEPLOYS_PAUSED: ${{ vars.DEPLOYS_PAUSED }}
           PROMOTE_SOAK_MINUTES: ${{ vars.PROMOTE_SOAK_MINUTES }}
           PROMOTE_INTERVAL_MINUTES: ${{ vars.PROMOTE_INTERVAL_MINUTES }}

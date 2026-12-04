@@ -769,6 +769,8 @@ async function main() {
 
     const recon = await reconcileTasks(store, client).catch(() => ({ checked: 0, settled: 0 }));
     if (recon.settled) console.log(`  • Reconciled ${recon.settled} task(s) lost/finished while offline`);
+    // An Avatār's decide calls that ended while offline (KarmaxApi.settleAvatarCalls).
+    await api.settleAvatarCalls().catch((error) => console.warn('  • Could not follow up Avatār calls:', error));
   });
 
   // …and keep reconciling while we run. A workflow can die *without* karmax
@@ -782,7 +784,12 @@ async function main() {
       .then((r) => {
         if (r.settled) console.log(`  • Reconciled ${r.settled} task(s) whose workflow ended without publishing`);
       })
-      .catch(() => undefined);
+      .catch(() => undefined)
+      // Then the Avatār calls whose tasks ended undecided: a request must not
+      // stay pending with nobody asked (#1208). After reconciling, which
+      // settles a decide task that failed without publishing.
+      .then(() => api.settleAvatarCalls())
+      .then(() => undefined, (error) => console.warn('  • Could not follow up Avatār calls:', error));
   }, RECONCILE_INTERVAL_MS);
   reconcileSweep.unref();
 

@@ -1,4 +1,5 @@
 /** The `update_todo` tool (wiki features/task-todos), shared by every agent surface. */
+import { avatarDecisionWords, type AvatarDecision } from '../domain/avatar-decision.js';
 type PlatformRequester = (method: string, path: string, body?: unknown) => Promise<unknown>;
 
 /**
@@ -27,8 +28,10 @@ export async function updateTodos(request: PlatformRequester, taskId: string, ra
   list ??= await request('GET', base) as { items: Array<Record<string, unknown>> };
   // What the task waits on from people (forms, requests, Review) is listed too,
   // read-only: it ticks itself when answered, so the agent never adds it.
-  return { items: (list.items ?? []).map(({ id, title, body, owner, done, createdByLabel, doneByLabel, kind, waitingOn, dismissed }) =>
-    kind ? { id, kind, title, done, ...(dismissed ? { notNow: true } : {}), ...(waitingOn ? { waitingOn } : {}), readOnly: true }
+  return { items: (list.items ?? []).map(({ id, title, body, owner, done, createdByLabel, doneByLabel, kind, waitingOn, dismissed, avatarDecision }) =>
+    kind ? { id, kind, title, done, ...(dismissed ? { notNow: true } : {}), ...(waitingOn ? { waitingOn } : {}),
+      // An Avatār called in to decide it (task #1205): which task, and why.
+      ...(avatarDecision ? { avatar: avatarDecisionWords(avatarDecision as AvatarDecision) } : {}), readOnly: true }
       : { id, title, ...(body ? { body } : {}), owner, done, ...(createdByLabel !== 'Agent' ? { addedBy: createdByLabel } : {}),
         ...(done && doneByLabel ? { doneBy: doneByLabel } : {}) }) };
 }

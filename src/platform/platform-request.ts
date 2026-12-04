@@ -38,6 +38,17 @@ export const WITHDRAW_PERMISSION_REQUEST = 'Withdraw a pending request you made 
   + 'or for a task you created) once you no longer need it: it leaves the inboxes of everyone asked and can no longer be approved. '
   + 'A held draft stays a draft. A request already decided is returned as it is; nothing granted is taken away.';
 
+/** withdraw_ask (both tool surfaces): take back a question or request this task asked of people. */
+export const WITHDRAW_ASK = 'Take back something this task asked of people and no longer needs: a question or form, or a request of any kind '
+  + '(permission, authorization, vault credential, app connection, GitHub repository access, spend, browsing through a person\'s computer). Pass its id as update_todo lists it under "You" '
+  + '(e.g. "form:ask-12:0", "question:ask-7", "credential:<request id>"). It closes everywhere at once: off the task\'s list, For me and the inbox, '
+  + 'and nobody can answer or approve it any more. To change a question instead, ask the new version with replaces: its id (pause, escalate_to_human). '
+  + 'A request cannot be reworded: withdraw it, then request again. Already answered or decided: returned as it is.';
+
+/** What every ask says about asking twice (pause, escalate_to_human, the request tools). */
+export const ASK_ONCE = 'Ask once: an unanswered question or request stays open, visible to the people asked, until they answer it — '
+  + 'never send it again. If it changed, replace it (replaces: its id); if you no longer need it, withdraw it (withdraw_ask).';
+
 /** queue_task (both tool surfaces): start a draft. */
 export const QUEUE_TASK_DESCRIPTION = 'Start a draft task (one saved with create_task or create_sub_task `draft: true`). '
   + 'A draft sub-task of yours starts when your current turn ends, branching off your work as it is then; '

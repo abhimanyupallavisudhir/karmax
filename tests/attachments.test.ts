@@ -6,7 +6,7 @@ import { AttachmentStore, AttachmentError, sanitizeAttachmentName, sniffImageTyp
 import {
   anthropicUserContent,
   openaiUserContent,
-  collectAnthropicImageBlocks,
+  anthropicPromptContent,
   materializeImageFiles,
   hasImages,
 } from '../src/agent/images.js';
@@ -125,7 +125,7 @@ describe('image adapter helpers', () => {
     expect(hasImages([m])).toBe(false);
     expect(anthropicUserContent(m)).toBe('hello');
     expect(openaiUserContent(m)).toBe('hello');
-    expect(collectAnthropicImageBlocks([m])).toEqual([]);
+    expect(anthropicPromptContent([m])).toBe('hello');
   });
 
   it('builds Anthropic content blocks (text + base64 image)', () => {

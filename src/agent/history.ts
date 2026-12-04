@@ -1,4 +1,4 @@
-import { Message } from '../domain/types.js';
+import { ImageRef, Message } from '../domain/types.js';
 import type { TurnInput } from './types.js';
 
 /**
@@ -45,4 +45,33 @@ export function messagesToDeliver(input: TurnInput): Message[] {
  */
 export function conversationToPromptText(messages: Message[]): string {
   return messages.map((m) => (m.role === 'agent' ? `assistant: ${m.text}` : m.text)).join('\n\n');
+}
+
+/**
+ * The delivered messages as the pieces of ONE prompt, in order: a run of text
+ * (as {@link conversationToPromptText} writes it), then the images of the
+ * message that ends the run. Each image stays right after its own message, so
+ * a fresh session's replay (a login change, an overflow, a lost sandbox) shows
+ * an earlier message's pictures where they were sent, never gathered after the
+ * newest message as if it carried them (ceo #2, 2026-12: four old screenshots
+ * arrived on every message once its turns began starting fresh sessions).
+ * Joining the texts with a blank line gives conversationToPromptText's text
+ * (framed: `empty` stands in for no text at all, `before` goes ahead of it).
+ */
+export function promptSegments(messages: Message[], frame: { before?: string; empty?: string } = {}): { text: string; images: ImageRef[] }[] {
+  const segments: { text: string; images: ImageRef[] }[] = [];
+  let text: string[] = [];
+  for (const m of messages) {
+    text.push(m.role === 'agent' ? `assistant: ${m.text}` : m.text);
+    if (m.role !== 'system' && m.images?.length) {
+      segments.push({ text: text.join('\n\n'), images: [...m.images] });
+      text = [];
+    }
+  }
+  if (text.length || !segments.length) segments.push({ text: text.join('\n\n'), images: [] });
+  // `empty`: the text when the messages have none; `before`: what goes ahead of it.
+  const first = segments[0]!;
+  if (frame.empty !== undefined && !segments.some((s) => s.text)) first.text = frame.empty;
+  if (frame.before) first.text = first.text ? `${frame.before}\n\n${first.text}` : frame.before;
+  return segments;
 }
