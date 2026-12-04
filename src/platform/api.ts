@@ -87,8 +87,8 @@ import { paths } from '../config/paths.js';
 import { defaultProvider } from '../agent/adapters.js';
 import { MAX_FILE_BYTES, MAX_FILES_BYTES_PER_MESSAGE, MAX_FILES_PER_MESSAGE, sanitizeAttachmentName } from '../store/attachments.js';
 import { WikiScope, wikiRoot, listWiki, readWikiPage, writeWikiPage, deleteWikiPage, moveWikiPage, collectDefaultPages, isDefaultDelivered, searchWiki, suggestWiki, safeWikiPath, parseFrontmatter, renderWikiToc, resolveBuiltins, BUILTIN_WIKI_ENTRIES, BUILTIN_WIKI_PREFIX, WikiConflict } from '../wiki/wiki.js';
-import { NOTES_MAX_CHARS, longRunningOn, notesPageContent, notesPath, pageBodyOf, taskLabel } from '../domain/long-running.js';
-import { notesNoticeKey, notesWrittenKey } from '../activities/long-running.js';
+import { NOTES_MAX_CHARS, longRunningOn, longRunningSwitchedText, notesPageContent, notesPath, pageBodyOf, taskLabel } from '../domain/long-running.js';
+import { longRunningToldKey, notesNoticeKey, notesWrittenKey } from '../activities/long-running.js';
 import { copyRemoteWiki, RemoteWikiSnapshots } from '../wiki/remote-snapshot.js';
 import { ensureOrganizationWiki, organizationWikiPublishTarget } from '../wiki/organization-wiki.js';
 import { commitProjectWiki, wikiPageAt, ensureProjectWikiRepository, fetchProjectWikiBranch, mutateAndPublishProjectWiki, projectWikiBranches, projectWikiBranchView, removeProjectWikiRepository, serializeProjectWikiOperation, WikiBranchMissing, PROJECT_WIKI_BRANCH } from '../wiki/repository.js';
@@ -2651,6 +2651,8 @@ export class KarmaxApi {
     // The project's Avatār decides from now on, if whoever made it may set
     // the project's routes and gave it all it asks for (src/platform/judge.ts).
     if (judge) await recordJudge(this.deps.store, task.projectId, task, judgeAuthorized(task) && (await this.maySetRoutes(token, task.projectId)));
+    // A fork, however it was made (Fork from here, the task form), starts from its source's Notes.
+    (await this.copyForkSourceNotes(token, task));
     if (args.draft) return task; // stored but not queued
 
     // A repeatable series never runs its own workflow — it spawns run records.
@@ -9297,7 +9299,6 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       ...(previous ? { credentialGrants: previous.credentialGrants, credentialPolicies: previous.credentialPolicies,
         permissionGrants: previous.permissionGrants } : {}),
     });
-    await this.copyNotesToFork(token, source, created, cut ? await this.forkPointTime(args.taskId, role, cut) : undefined);
     if (!cut) return created;
     const start = created.params._forkWorld as ForkWorldSource | undefined;
     return { ...created, fork: {
@@ -9305,6 +9306,23 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       ...(cut.skipped.length ? { skipped: cut.skipped.map((message) => message.id) } : {}),
       ...(start?.files && start.base === created.params.base ? { files: start.files } : {}),
     } };
+  }
+
+  /** The Notes of the task the main agent of `fork` resumes from, as they
+   *  stood at its fork point (`copyNotesToFork`). */
+  private async copyForkSourceNotes(token: string, fork: TaskRecord): Promise<void> {
+    const params = fork.params as Record<string, unknown>;
+    const from = ((params['agent:do'] ?? params['agent:unified']) as Partial<AgentSpec> | undefined)?.resumeFrom;
+    if (!from?.taskId) return;
+    try {
+      const source = await this.deps.store.getTask(from.taskId);
+      if (!source) return;
+      const role = from.role ?? MAIN_AGENT;
+      const until = from.at ? await this.forkPointTime(from.taskId, role, (await this.sourceCut({ taskId: from.taskId, role, at: from.at })).cut) : undefined;
+      await this.copyNotesToFork(token, source, fork, until);
+    } catch (error) {
+      console.warn(`[karmax] ${fork.id}: could not copy the Notes of ${from.taskId}:`, error instanceof Error ? error.message : error);
+    }
   }
 
   /** A fork starts from a copy of its source's Notes (wiki features/long-running):
@@ -11376,7 +11394,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
    * re-derive the window.
    */
   async updateParams(token: string, taskId: string, patch: Record<string, unknown>,
-    options: { acceptAttenuation?: boolean | string[]; replace?: boolean; priceAsGiven?: boolean } = {}): Promise<{ applied: string[] }> {
+    options: { acceptAttenuation?: boolean | string[]; replace?: boolean; priceAsGiven?: boolean } = {}): Promise<{ applied: string[]; note?: string }> {
     const task = (await this.deps.store.getTask(taskId));
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     const caller = (await this.require(token, 'edit_task', { projectId: task.projectId, taskId }));
@@ -11542,6 +11560,14 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
         const event = { taskId, type: 'long-running.changed', ts: Date.now(), payload: { longRunning, by: caller.principal } };
         const seq = await this.deps.store.appendEvent(event);
         this.deps.bus?.emit({ ...event, seq });
+        // How the mode works reaches a session that began without it once
+        // (wiki features/long-running): the Do agent that switched itself on
+        // reads it in this answer; anyone else's switch is told on its next turn.
+        if (longRunning && caller.taskId === taskId && (caller.participant ?? caller.role ?? 'do') === 'do') {
+          const notes = await this.taskNotes(token, taskId).catch(() => undefined);
+          (result as { note?: string }).note = longRunningSwitchedText(!!notes && !notes.content.trim());
+          (await this.deps.store.kvSet(longRunningToldKey(taskId), String(Date.now())));
+        } else (await this.deps.store.kvDelete(longRunningToldKey(taskId)));
       }
       // Read at each spend, so it applies from the next one.
       if (paymentPolicy !== undefined) {
