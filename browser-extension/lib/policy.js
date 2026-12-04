@@ -1,0 +1,88 @@
+// Which sites agents may use in a person's browser (wiki features/browser-extension § Sites).
+// One module for the extension (which enforces it on every navigation and
+// command) and the server (which asks the person, and checks before it sends):
+// plain JavaScript without dependencies, so the extension needs no build step.
+
+/** A host without its port, lower-case and without a trailing dot. */
+export function hostOf(url) {
+  try { return new URL(url).hostname.toLowerCase().replace(/\.$/, '').replace(/^\[|\]$/g, ''); } catch { return ''; }
+}
+
+/** The registrable domain, approximately: the last two labels, or three under a
+ * common two-letter country's second level (example.co.uk). The server uses the
+ * public suffix list instead; where they differ the extension's is longer, so
+ * it errs towards blocking. */
+export function approxSite(host) {
+  const labels = host.split('.');
+  if (labels.length <= 2) return host;
+  const [second, top] = labels.slice(-2);
+  const n = top.length === 2 && ['co', 'com', 'org', 'net', 'gov', 'ac', 'edu', 'gob', 'go', 'or', 'ne', 'gv', 'govt', 'nic'].includes(second) ? 3 : 2;
+  return labels.slice(-n).join('.');
+}
+
+const isIp = (host) => /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':');
+const covers = (entry, host) => host === entry || host.endsWith(`.${entry}`);
+
+/** The key a rule for this URL is kept under: the registrable domain
+ * (`siteOf`, the server passes the public suffix list's), else the host; an IP
+ * address or `localhost` with its port, since there the port is the site. */
+export function siteKey(url, siteOf = approxSite) {
+  let parsed;
+  try { parsed = new URL(url); } catch { return ''; }
+  const host = hostOf(url);
+  if (!host) return '';
+  if (isIp(host) || host === 'localhost') return parsed.port ? `${host}:${parsed.port}` : host;
+  return siteOf(host) || host;
+}
+
+/** The sensitive category a host is in ({category, label, entry}), from sites.json; undefined for others. */
+export function sensitive(sites, host, siteOf = approxSite) {
+  let best;
+  for (const [category, info] of Object.entries(sites.categories)) {
+    const consider = (entry) => { if (!best || entry.length > best.entry.length) best = { category, label: info.label, entry }; };
+    for (const domain of info.domains ?? []) if (covers(domain, host)) consider(domain);
+    for (const suffix of info.suffixes ?? []) if (host.endsWith(`.${suffix}`) || host === suffix) consider(siteOf(host) || host);
+    for (const word of info.words ?? []) if (host.split('.').slice(0, -1).some((label) => label.replace(/-/g, '').includes(word))) consider(siteOf(host) || host);
+  }
+  return best;
+}
+
+/**
+ * Whether agents may use this URL now:
+ * - `allowed`, `blocked` (never, the person blocked it, or a sensitive site
+ *   not allowed yet) or `ask` (the person has not decided; the agent may ask);
+ * - `rule`: the person's own rule that decided it (its site key), if any.
+ *
+ * `policy`: {sites: {<site>: {access: 'allowed'|'blocked', …}}, otherSites: 'ask'|'allow'}.
+ * `consoleHosts`: tavya's own hosts, never usable (an agent in the console would act as the person).
+ * A rule covers its site and subdomains; the longest covering rule wins, and a
+ * sensitive entry longer than it (mail.google.com under an allowed google.com) blocks.
+ */
+export function siteAccess(sites, policy, url, { consoleHosts = [], siteOf } = {}) {
+  if (url === 'about:blank') return { access: 'allowed', site: '' };
+  let parsed;
+  try { parsed = new URL(url); } catch { return { access: 'blocked', site: '', why: 'not a web address' }; }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return { access: 'blocked', site: '', why: 'only web pages (http and https)' };
+  const host = hostOf(url);
+  const site = siteKey(url, siteOf);
+  const withPort = parsed.port ? `${host}:${parsed.port}` : host;
+  if (consoleHosts.some((console) => covers(console, host) || console === withPort))
+    return { access: 'blocked', site, category: 'tavya', label: 'tavya', why: 'tavya itself is never open to agents' };
+  let rule;
+  for (const [key, value] of Object.entries(policy?.sites ?? {})) {
+    const matches = key.includes(':') ? key === withPort : covers(key, host);
+    if (matches && (!rule || key.length > rule.key.length)) rule = { key, value };
+  }
+  const risky = sensitive(sites, host, siteOf);
+  if (risky && (!rule || rule.key.length < risky.entry.length))
+    return { access: 'blocked', site: risky.entry, category: risky.category, label: risky.label, why: `${risky.label} sites stay blocked until you allow each one` };
+  if (rule) return { access: rule.value.access === 'allowed' ? 'allowed' : 'blocked', site: rule.key, rule: rule.key,
+    ...(risky ? { category: risky.category, label: risky.label } : {}) };
+  return { access: policy?.otherSites === 'allow' ? 'allowed' : 'ask', site };
+}
+
+/** The person's rule for a site key, with defaults (approvals by the person, no downloads or uploads without asking). */
+export function siteRule(policy, key) {
+  const rule = policy?.sites?.[key];
+  return { access: rule?.access ?? 'ask', approvals: rule?.approvals === 'avatar' ? 'avatar' : 'me', downloads: rule?.downloads === true, uploads: rule?.uploads === true };
+}

@@ -5517,7 +5517,31 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 #profile-personal .personal-people { display: inline-flex; flex-wrap: wrap; gap: 4px; }
 #profile-personal .chip-x { border: 0; background: none; color: inherit; cursor: pointer; padding: 0 0 0 4px; min-width: 24px; min-height: 24px; }
 #profile-personal .personal-add-row { display: flex; gap: 8px; flex-wrap: wrap; }
+/* Profile → Personal → Browser, and the cards a person's browser raises: the agents' gold is their Chrome tab group's. */
+#profile-personal .personal-browser .presence-dot { display: inline-block; margin-right: 8px; flex: none; }
+#profile-personal .personal-browser .presence-dot.on { background: var(--merged); }
+#profile-personal .personal-browser .setting-label:has(.presence-dot) { display: flex; align-items: center; }
+#profile-personal .browser-site .setting-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#profile-personal .browser-toggle { width: 26px; height: 26px; min-width: 26px; min-height: 26px; padding: 0; border-radius: 6px; font-size: var(--fs-12); line-height: 1; color: var(--ink-3); display: inline-grid; place-items: center; }
+#profile-personal .browser-toggle[aria-pressed="true"] { background: color-mix(in srgb, #f9ab00 22%, var(--surface)); border-color: #f9ab00; color: var(--ink); }
+#profile-personal .browser-log summary { cursor: pointer; padding: 8px 0; color: var(--ink-2); }
+#profile-personal .browser-log-row { display: grid; grid-template-columns: 5.5rem 3rem 1fr auto; gap: 8px; align-items: center; padding: 3px 0; font-size: var(--fs-12); }
+.approval-request.browser-ask { box-shadow: inset 3px 0 0 #f9ab00; }
 #profile-personal .personal-add-row input { flex: 1; min-width: 120px; }
+/* My computer: the browsing relay (wiki features/browsing-relay) */
+/* This app → Route agents’ browsing through this computer: its label on one line where it fits */
+#app-relay-row > .setting-label { width: auto; flex: 0 1 auto; }
+#profile-personal .relay-dot { flex: none; width: 8px; height: 8px; margin-left: 3px; border-radius: 50%; background: var(--line-strong); }
+#profile-personal .relay-log-table .relay-refused { color: var(--danger); }
+#profile-personal .relay-dot.on { background: var(--merged); box-shadow: 0 0 0 3px var(--merged-weak); }
+#profile-personal .relay-log { margin-top: 6px; }
+#profile-personal .relay-log > summary { cursor: pointer; font-size: var(--fs-12); color: var(--ink-2); padding: 4px 0; }
+#profile-personal .relay-log-table { width: 100%; border-collapse: collapse; font-size: var(--fs-12); table-layout: fixed; }
+#profile-personal .relay-log-table th { text-align: left; font-weight: 500; color: var(--ink-3); padding: 4px 6px 4px 0; border-bottom: 1px solid var(--line); }
+#profile-personal .relay-log-table td { padding: 4px 6px 4px 0; border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#profile-personal .relay-log-table th:first-child { width: 46%; }
+#profile-personal .relay-log-table .relay-host { font-family: var(--mono, ui-monospace, monospace); }
+@media (prefers-reduced-motion: no-preference) { #profile-personal .relay-dot.on { transition: box-shadow .3s; } }
 /* Password managers linked live (Profile → Personal and the Passwords page) */
 /* The shared 6px gap: an ⓘ's 24px target reaches 4.5px past its mark (Target sizes, above). */
 .manager-link-row .setting-actions { display: inline-flex; flex-wrap: wrap; align-items: center; }

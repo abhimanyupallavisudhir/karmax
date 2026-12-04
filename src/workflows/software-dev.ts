@@ -5171,8 +5171,11 @@ Inspect the complete current diff and specifically compare its delta from the re
         if (base === adjustment.requestedBase) base = adjustment.base;
         if (target === (adjustment.requestedTarget ?? adjustment.requestedBase)) target = adjustment.target;
       }
+      // tavya's notice, not the agent's words: one recorded as the agent's
+      // ended a stateless rail's request on an assistant message (#1220).
+      const role = patched('software-dev-setup-notices-v1') ? 'user' : 'agent';
       for (const repo of development) {
-        if (repo.branchAdjustment) msgs.push({ id: `branch-warning-${msgs.length}`, role: 'agent',
+        if (repo.branchAdjustment) msgs.push({ id: `branch-warning-${msgs.length}`, role,
           text: `Setup warning: ${repo.branchAdjustment.warning}`, ts: Date.now() });
       }
     }

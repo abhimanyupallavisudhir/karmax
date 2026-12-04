@@ -78,7 +78,7 @@ describe.skipIf(!runnable)('the desktop app', () => {
         desktop: Object.keys(cap.Plugins.TavyaDesktop).sort(), signIn: Object.keys(cap.Plugins.TavyaSignIn).sort(),
         offline: cap.isPluginAvailable('TavyaOfflineFiles'), ua: (globalThis as any).navigator.userAgent, node: typeof (globalThis as any).require };
     });
-    expect(bridge).toMatchObject({ native: true, platform: 'electron', plugins: ['TavyaSignIn', 'TavyaDesktop', 'TavyaOfflineFiles'], offline: true, node: 'undefined' });
+    expect(bridge).toMatchObject({ native: true, platform: 'electron', plugins: ['TavyaSignIn', 'TavyaRelay', 'TavyaDesktop', 'TavyaOfflineFiles'], offline: true, node: 'undefined' });
     expect(bridge.desktop).toEqual(['addListener', 'checkForUpdates', 'getHotkey', 'getLaunchAtLogin', 'getUpdateStatus', 'installUpdate',
       'removeAllListeners', 'setBadge', 'setHotkey', 'setLaunchAtLogin', 'show']);
     // The device token is offered only where the OS keychain can keep it (not under a bare Xvfb).
@@ -87,7 +87,8 @@ describe.skipIf(!runnable)('the desktop app', () => {
     expect(bridge.ua).toMatch(/ tavya-app$/);
     expect(bridge.ua.match(/tavya-app/g)).toHaveLength(1);
     const tray = await app.evaluate(() => (globalThis as any).tavyaDesktop.tray());
-    expect(tray).toEqual({ tooltip: 'tavya', forMe: 0, items: ['Open tavya', 'Ask tavya', 'For me', 'separator', 'Launch at login', 'separator', 'Quit tavya'] });
+    expect(tray).toEqual({ tooltip: 'tavya', forMe: 0, items: ['Open tavya', 'Ask tavya', 'For me', 'separator', 'Route agents’ browsing through this computer',
+      'separator', 'Launch at login', 'separator', 'Quit tavya'] });
   });
 
   it('shows the For-me count the console reports in the tray', async () => {
@@ -203,6 +204,28 @@ describe.skipIf(!runnable)('the desktop app', () => {
     // Not a URL of this console's authorization endpoint: refused, nothing opened.
     const refused = await page.evaluate(() => (globalThis as any).Capacitor.Plugins.TavyaSignIn.open({ url: 'https://example.com/oauth/authorize' }).catch((error: unknown) => error));
     expect(refused).toEqual({ code: 'invalid', message: 'Sign-in must go to this tavya.' });
+  });
+
+  it('routes agents’ browsing through this computer from This app, says so in the tray, and stops at once', async () => {
+    // Signed in above, in the window (Xvfb has no keychain, so no device token: the relay uses the window's session).
+    await page.goto(`${g.url}/profile`);
+    const toggle = page.locator('#app-relay');
+    await toggle.waitFor();
+    expect(await page.locator('#app-relay-row .info-dot').getAttribute('title')).toBe('Sites will see your home IP for agents’ browsing, so their actions look like yours.');
+    expect(await toggle.isChecked()).toBe(false);
+    await toggle.check();
+    await expect.poll(() => app.evaluate(() => (globalThis as any).tavyaDesktop.relay().status), { timeout: 15_000 }).toBe('online');
+    await expect.poll(() => page.locator('#app-relay-note').innerText()).toBe('On');
+    const relayView = () => page.evaluate(async () => (await fetch('/api/user/relay')).json() as Promise<{ relay: { online: boolean; version?: string } }>);
+    await expect.poll(async () => (await relayView()).relay.online).toBe(true);
+    expect((await relayView()).relay.version).toMatch(/^desktop /);
+    expect((await app.evaluate(() => (globalThis as any).tavyaDesktop.tray())).items).toEqual(expect.arrayContaining(['Route agents’ browsing through this computer', 'Ready for your agents’ browsing']));
+    await page.locator('#profile-personal [data-personal="relay"] .relay-dot.on').waitFor();
+    await page.locator('#app-relay-row').scrollIntoViewIfNeeded();
+    await shot('relay-on');
+    await toggle.uncheck();
+    await expect.poll(() => app.evaluate(() => (globalThis as any).tavyaDesktop.relay().status)).toBe('stopped');
+    await expect.poll(async () => (await relayView()).relay.online, { timeout: 5_000 }).toBe(false);
   });
 
   it('keeps a device token the server issues and refreshes it there, one rotation at a time', async () => {

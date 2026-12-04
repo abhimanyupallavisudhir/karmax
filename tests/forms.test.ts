@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { bootHarness, Harness } from './helpers/harness.js';
 import { git } from '../src/world/git.js';
 import { httpOps } from '../src/platform/mcp.js';
@@ -377,6 +379,77 @@ describe('task forms, drafts, settings, agent resume (end-to-end)', () => {
     // Two forks through Review and Done: twice the single-fork tests above,
     // which take 21-27 s on a loaded CI shard (CI #2794, #2828, #3122 timed out at 30 s).
   }, 90_000);
+
+  it("forks an API-key Claude agent at its own reply, its setup warning not taken for the agent's last words", async () => {
+    // The Anthropic Messages API, as strict as the real one: a request must end
+    // with a user message ("This model does not support assistant message
+    // prefill"). Its agent answers OK, or the words it was told to remember.
+    const requests: any[] = [];
+    const modelApi = http.createServer(async (req, res) => {
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw);
+      requests.push(body);
+      res.setHeader('content-type', 'application/json');
+      const last = body.messages.at(-1);
+      if (last?.role !== 'user') {
+        res.writeHead(400);
+        res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error',
+          message: 'This model does not support assistant message prefill. The conversation must end with a user message.' } }));
+        return;
+      }
+      const said = (content: any) => typeof content === 'string' ? content
+        : content.map((block: any) => block.text ?? '').join('\n');
+      const heard = body.messages.filter((m: any) => m.role === 'user').map((m: any) => said(m.content)).join('\n');
+      const words = [...heard.matchAll(/emember the word ([A-Z]+)/g)].map((match) => match[1]);
+      const text = /List every word/.test(heard) ? words.join(' ') : 'OK';
+      res.end(JSON.stringify({ id: `msg-${requests.length}`, type: 'message', role: 'assistant', stop_reason: 'end_turn',
+        content: [{ type: 'text', text }], usage: { input_tokens: 1, output_tokens: 1 } }));
+    });
+    await new Promise<void>((resolve) => modelApi.listen(0, '127.0.0.1', resolve));
+    const saved = { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY, KARMAX_ANTHROPIC_BASE_URL: process.env.KARMAX_ANTHROPIC_BASE_URL };
+    process.env.ANTHROPIC_API_KEY = 'sk-ant-test';
+    process.env.KARMAX_ANTHROPIC_BASE_URL = `http://127.0.0.1:${(modelApi.address() as AddressInfo).port}`;
+    try {
+      const replies = async (id: string) => ((await get(`/api/tasks/${id}`)).messages ?? []).filter((m: any) => m.role === 'agent');
+      const agent = { provider: 'claude', model: 'claude-haiku-5-5', effort: 'low' };
+      const source = await post(`/api/projects/${projectId}/tasks`, {
+        title: 'API-key Claude fork source', workflow: 'software-dev',
+        params: { prompt: 'Remember the word ALPHA. Reply with only OK.', 'agent:do': agent },
+      });
+      await poll(source.id, 'review', undefined, 30_000);
+      await post(`/api/tasks/${source.id}/signal`, { signal: 'followUp', role: 'do', text: 'Also remember the word BRAVO. Reply with only OK.' });
+      await expect.poll(async () => (await replies(source.id)).length, { timeout: 30_000 }).toBe(2);
+      await poll(source.id, 'review');
+      const [first] = await replies(source.id);
+      expect(first.text).toBe('OK');
+
+      // As on staging: the fork's base branch was never pushed, so its setup
+      // falls back to main and says so in the conversation, after the fork's message.
+      const fork = await post(`/api/tasks/${source.id}/fork-agent`, {
+        role: 'do', at: first.id, message: 'List every word I asked you to remember, separated by spaces.', base: 'never-pushed' });
+      expect(fork.fork).toMatchObject({ after: first.id });
+      // The agent of that turn, though an API key keeps no session to cut.
+      expect((await h.store.getTask(fork.id))?.params['agent:do']).toMatchObject({ ...agent, resumeFrom: { taskId: source.id, role: 'do', at: first.id } });
+      await poll(fork.id, 'review', undefined, 30_000);
+      const view = await get(`/api/tasks/${fork.id}`);
+      expect(view.messages.map((m: any) => m.id)).toEqual(['m0', 'branch-warning-1', 'a2']);
+      expect(view.messages.at(-1).text).toBe('ALPHA');
+      // What the fork's model received: the source up to that reply, then its
+      // own message with tavya's warning as context, never as the agent's words.
+      const asked = requests.at(-1);
+      expect(asked.messages.map((m: any) => m.role)).toEqual(['user', 'assistant', 'user', 'user']);
+      expect(JSON.stringify(asked.messages)).not.toContain('BRAVO');
+      expect(JSON.stringify(asked.messages.at(-1))).toContain('Base branch changed to');
+      await post(`/api/tasks/${fork.id}/signal`, { signal: 'confirm' });
+      await post(`/api/tasks/${source.id}/signal`, { signal: 'confirm' });
+      await Promise.all([poll(fork.id, 'done'), poll(source.id, 'done')]);
+    } finally {
+      for (const [name, value] of Object.entries(saved)) if (value === undefined) delete process.env[name]; else process.env[name] = value;
+      modelApi.closeAllConnections();
+      await new Promise<void>((resolve) => modelApi.close(() => resolve()));
+    }
+  }, 120_000);
 
   it('CONTINUES (not forks) when a host-local install receives a raw session id', async () => {
     const b = await post(`/api/projects/${projectId}/tasks`, {
