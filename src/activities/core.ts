@@ -4,7 +4,7 @@ import { computerlessApiKey, computerlessModelNeed, runsLoginCli } from '../agen
 import { LoginSandboxes, type LoginSandbox } from '../agent/login-sandbox.js';
 import { taskEnded } from '../world/task-ended.js';
 import { CheckpointRefusedError } from '../world/checkpoint-chunks.js';
-import { conversationFor, participantLabel, workDigest } from '../domain/participants.js';
+import { conversationFor, participantLabel, withPlatformNotices, workDigest } from '../domain/participants.js';
 import { forkCut, forkSourceRole } from '../domain/forks.js';
 import { currentSessionPoint, materializeForkAt, readTurnEnd, saveTurnEnd, turnCommits } from '../agent/fork-at.js';
 import { refusedFormsNotice, withRefusedForms } from '../domain/message-forms.js';
@@ -3299,7 +3299,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           workOf = (m) => m.sourceActivity ? workDigest([...(byTurn.get(m.sourceActivity.turnId)?.values() ?? [])]) : undefined;
         }
       }
-      const ownView = sharedConversation ? conversationFor(args.messages, speaker, undefined, workOf) : args.messages;
+      const said = withPlatformNotices(args.messages);
+      const ownView = sharedConversation ? conversationFor(said, speaker, undefined, workOf) : said;
       let messages = ownView;
       let deliveredMessages = args.deliveredMessages;
       let fork = false; // true → the adapter branches a NEW session id from `session`
@@ -3882,12 +3883,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             // a cleaned source, or a cross-provider jump): replay the source transcript
             // as context. NOT a native fork — flagged `native: false`.
             const srcView = (await store.getTask(spec.resumeFrom.taskId))?.lastView;
-            const srcMsgs = cut
-              ? (conversation!.agent === srcRole ? conversationFor(cut.kept, srcRole) : cut.kept)
-              : (srcView?.participants?.length && srcView.messages ? conversationFor(srcView.messages, srcRole) : undefined) ??
+            const srcMsgs = withPlatformNotices(cut
+              ? (conversation!.agent === srcRole ? conversationFor(withPlatformNotices(cut.kept), srcRole) : cut.kept)
+              : (srcView?.participants?.length && srcView.messages ? conversationFor(withPlatformNotices(srcView.messages), srcRole) : undefined) ??
               srcView?.transcripts?.find((t) => t.role === srcRole)?.messages ??
               (srcRole === 'do' ? srcView?.messages : undefined) ??
-              [];
+              []);
             // A source that never ran (an Avatar saved without running) has
             // no conversation yet: forking it starts from its prompt.
             const source = srcMsgs.length || srcRole !== 'do' ? undefined : (await store.getTask(spec.resumeFrom.taskId));
@@ -4953,14 +4954,16 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
 
       // Where this turn left the session and the code, for a fork at its reply
       // ("Fork from here"). Best effort: without it the fork finds the turn by
-      // its reply's own record, and says which files it starts from.
-      if (result.session && result.finalActivity) {
+      // its reply's own record, and says which files it starts from. A turn on
+      // an API key has no session, but its agent and files are kept the same.
+      if (result.finalActivity) {
         const home = resolvedAuth?.configHome;
-        const point = currentSessionPoint(profile.provider, result.session, home, result.finalActivity.id);
+        const point = result.session ? currentSessionPoint(profile.provider, result.session, home, result.finalActivity.id) : undefined;
         const commits = computerless ? undefined : await timed('turn.commits', () => turnCommits(world)).catch(() => undefined);
         await saveTurnEnd(store, conversationTaskId, speaker, result.finalActivity.turnId, { provider: profile.provider,
           ...(profile.model ? { model: profile.model } : {}), ...(profile.effort ? { effort: profile.effort } : {}),
-          session: result.session, ...(home ? { home } : {}), ...(point ? { point } : {}), ...(commits ? { commits } : {}), endedAt: Date.now() })
+          ...(result.session ? { session: result.session } : {}), ...(home ? { home } : {}), ...(point ? { point } : {}),
+          ...(commits ? { commits } : {}), endedAt: Date.now() })
           .catch((error) => console.warn(`[karmax] could not keep where ${args.taskId}'s turn ended:`, error instanceof Error ? error.message : error));
       }
 
