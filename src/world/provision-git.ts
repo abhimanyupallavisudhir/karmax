@@ -7,7 +7,7 @@ export { remoteName };
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
-import type { WorldRepo, WorldSpec } from './types.js';
+import { ReadyImageUnusable, type WorldRepo, type WorldSpec } from './types.js';
 import { git, isGitRepo } from './git.js';
 import { taskBranch, BRAND } from '../domain/brand.js';
 import { initialBaseCommand } from './initial-base.js';
@@ -146,7 +146,9 @@ export async function provisionGitRepos(target: ProvisionTarget, spec: WorldSpec
     const auth = keyIndex >= 0
       ? `GIT_SSH_COMMAND=${quote(`ssh -i ${credentialFile(options.home, keyIndex)} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new`)} `
       : tokenIndex >= 0 ? githubHttpsAuthPrefix(options.home, tokenIndex, spec.gitCredentials?.hostedGitBase) : '';
-    await cloneWithRetry(target, `${auth}git clone -q --origin origin ${quote(source)} ${quote(repoRoot)}`, repoRoot);
+    // A ready image already has this checkout: fetch what changed since it was built.
+    const imageSha = spec.readyImage ? await reuseImageCheckout(target, spec.readyImage, source, repoRoot, auth)
+      : (await cloneWithRetry(target, `${auth}git clone -q --origin origin ${quote(source)} ${quote(repoRoot)}`, repoRoot), undefined);
     const localPath = spec.copySources?.[index];
     const sourceAuthority = recorded?.sourceAuthority ?? spec.repositoryAuthorities?.[source] ?? 'project';
     if (localPath && sourceAuthority !== 'origin')
@@ -200,7 +202,8 @@ export async function provisionGitRepos(target: ProvisionTarget, spec: WorldSpec
     const baseSha = resolved.stdout.trim();
     if (!/^[0-9a-f]{40,64}$/i.test(baseSha)) throw new Error(`repository "${source}" has no resolvable base commit`);
     await configureRepo(target, repoRoot, repoSpec, branch, true, true, base);
-    return { name: names[index]!, repo: source, root: repoRoot, branch, base,
+    const fetchedCommits = imageSha ? await commitsBetween(target, repoRoot, imageSha, baseSha) : undefined;
+    return { name: names[index]!, repo: source, root: repoRoot, branch, base, ...(fetchedCommits !== undefined ? { fetchedCommits } : {}),
       ...(targetBranch ? { target: targetBranch } : {}), targetPinned: Boolean(branchPolicy?.target || targetFellBack || (branchAdjustment && index > 0)), baseSha,
       ...(branchAdjustment ? { branchAdjustment } : {}),
       ...(localPath ? { localPath } : {}), ...(sourceAuthority === 'origin' ? { sourceAuthority } : {}) };
@@ -286,6 +289,44 @@ async function uploadCopyGlobs(target: ProvisionTarget, sourceRoot: string, remo
 function globToRegExp(glob: string): RegExp {
   const escaped = glob.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
   return new RegExp(`^${escaped}$`);
+}
+
+/**
+ * Make a ready image's checkout of `source` at `root` this world's clone: the
+ * same repository, its working tree as committed (Git-ignored files such as
+ * dependencies stay: that is the point), and every branch fetched. Returns the
+ * commit the image had checked out. Anything unexpected is ReadyImageUnusable:
+ * the world is then made without the image, never half from it.
+ */
+async function reuseImageCheckout(target: ProvisionTarget, image: NonNullable<WorldSpec['readyImage']>, source: string,
+  root: string, auth: string): Promise<string> {
+  if (!image.repos.some((repo) => repo.root === root && repo.source === source))
+    throw new ReadyImageUnusable(`the ready image has no checkout of ${source} at ${root}`);
+  // As stored: `remote get-url` would show it rewritten by provisioning's own insteadOf.
+  const origin = await target.run(`git -C ${quote(root)} config --get remote.origin.url`, 120_000);
+  if (origin.code !== 0 || origin.stdout.trim() !== source)
+    throw new ReadyImageUnusable(`the ready image's checkout at ${root} is not a clone of ${source}`);
+  const head = await target.run(`git -C ${quote(root)} rev-parse --verify HEAD`, 120_000);
+  const sha = head.stdout.trim();
+  if (head.code !== 0 || !/^[0-9a-f]{40,64}$/i.test(sha)) throw new ReadyImageUnusable(`the ready image's checkout at ${root} has no commit`);
+  // `clean` without -x keeps ignored files: installed dependencies and data restored into the checkout.
+  const tidy = await target.run(`git -C ${quote(root)} reset -q --hard && git -C ${quote(root)} clean -fdq`, provisionTimeoutMs());
+  if (tidy.code !== 0) throw new ReadyImageUnusable(`could not reset the ready image's checkout at ${root}: ${(tidy.stderr || tidy.stdout).trim().slice(0, 300)}`);
+  const attempts = 1 + envInt('KARMAX_WORLD_CLONE_RETRIES', 2, 0);
+  for (let attempt = 1; ; attempt++) {
+    const fetched = await target.run(`${auth}git -C ${quote(root)} fetch -q --prune --tags --force origin`, provisionTimeoutMs());
+    if (fetched.code === 0) return sha;
+    if (attempt >= attempts)
+      throw new ReadyImageUnusable(`could not fetch ${source} into the ready image: ${(fetched.stderr || fetched.stdout).trim().slice(0, 300)}`);
+    await new Promise((resolve) => setTimeout(resolve, envInt('KARMAX_WORLD_CLONE_RETRY_MS', 2_000, 0) * attempt));
+  }
+}
+
+/** How many commits `to` has that `from` lacks; undefined when Git cannot say. */
+async function commitsBetween(target: ProvisionTarget, root: string, from: string, to: string): Promise<number | undefined> {
+  const counted = await target.run(`git -C ${quote(root)} rev-list --count ${quote(`${from}..${to}`)}`, 120_000);
+  const value = Number(counted.stdout.trim());
+  return counted.code === 0 && Number.isInteger(value) ? value : undefined;
 }
 
 /** Network clones fail transiently (DNS hiccup, provider egress warm-up); a

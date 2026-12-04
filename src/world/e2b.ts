@@ -29,7 +29,7 @@ import type {
 } from './types.js';
 import { diagnoseMetrics } from './health.js';
 import { withTimeout } from '../util/timeout.js';
-import { worldRelativePath, worldWorkingDirectory, WorldCheckoutSpec } from './types.js';
+import { ReadyImageUnusable, worldRelativePath, worldWorkingDirectory, WorldCheckoutSpec } from './types.js';
 import { addCheckoutViaExec } from './checkout.js';
 import { boundedResponseBody } from './http.js';
 import { sliceStream } from './file-prefix.js';
@@ -91,6 +91,8 @@ export interface E2BSandboxLike {
   updateNetwork(network: { allowInternetAccess?: boolean; allowOut?: string[]; denyOut?: string[] }): Promise<unknown>;
   setTimeout?(timeoutMs: number): Promise<unknown>;
   getInfo?(): Promise<{ state?: string }>;
+  /** A persistent snapshot of this sandbox, filesystem and processes (ready images). */
+  createSnapshot?(options?: { name?: string }): Promise<{ snapshotId: string; names?: string[] }>;
   /** Control-plane resource samples; served even while the sandbox is frozen. */
   getMetrics?(options: { start?: Date; end?: Date }): Promise<Array<{ timestamp: Date | string; memUsed: number; memTotal: number }>>;
   stream?: {
@@ -123,6 +125,10 @@ export interface E2BFactory {
   /** Whether a template exists, and building one whose npx cache holds `packages` (warmTemplateName). */
   templateExists?(name: string, options: { apiKey?: string }): Promise<boolean>;
   ensureWarmTemplate?(base: string, name: string, packages: readonly string[], options: { apiKey?: string }): Promise<{ name?: string } | void>;
+  /** Delete a snapshot (ready images); false when it was not there. */
+  deleteSnapshot?(id: string, options: { apiKey?: string }): Promise<boolean>;
+  /** The account's snapshots (ready images): id and full names. */
+  listSnapshots?(options: { apiKey?: string }): Promise<Array<{ snapshotId: string; names?: string[] }>>;
 }
 
 /** E2B cloud worlds: one isolated sandbox per task attempt, automatically paused
@@ -240,6 +246,7 @@ export class E2BWorldProvider implements WorldProvider {
       const provisioner = provisionTarget(sandbox, spec.signal);
       // A recovered sandbox never escaped this create activity, so anything in
       // its workspace is an incomplete provisioning attempt, not user work.
+      if (adopted && spec.readyImage) throw new ReadyImageUnusable('an earlier attempt\'s machine was adopted, which may not hold the ready image');
       if (adopted) await provisionRun(provisioner, `rm -rf ${ROOT} && mkdir -p ${ROOT}`);
       await provisionGitCredentials(provisioner, spec, HOME);
       const { repos, root, warnings, workdir, ephemeralPaths } = await provisionGitRepos(provisioner, spec, {
@@ -413,6 +420,34 @@ export class E2BWorldProvider implements WorldProvider {
   /** Every live sandbox this deployment created, for the lifecycle sweep's
    * orphan reaper. Filtered server-side on the `karmaxHome` metadata so a
    * shared E2B account's other tenants are never even enumerated. */
+  /** Ready images: E2B snapshots a running sandbox, its disk and memory, as a
+   * template-like id `Sandbox.create` starts from at the sandbox's own size
+   * (wiki features/ready-images). The sandbox is paused while it is taken. */
+  async captureImage(world: World, name: string): Promise<{ ref: string }> {
+    const sandbox = world instanceof E2BWorld ? world.sandboxForImage() : undefined;
+    if (!sandbox?.createSnapshot) throw new Error('this E2B client cannot take snapshots');
+    const snapshot = await sandbox.createSnapshot({ name });
+    return { ref: String(snapshot.snapshotId) };
+  }
+
+  async deleteImage(ref: string, organizationId?: string): Promise<void> {
+    if (!this.factory.deleteSnapshot) throw new Error('this E2B client cannot delete snapshots');
+    const connection = await this.connection(organizationId);
+    await this.factory.deleteSnapshot(ref, connection?.apiKey ? { apiKey: connection.apiKey } : {});
+  }
+
+  async listImages(prefix: string, organizationId?: string): Promise<Array<{ ref: string; name: string }>> {
+    if (!this.factory.listSnapshots) return [];
+    const connection = await this.connection(organizationId);
+    const listed = await this.factory.listSnapshots(connection?.apiKey ? { apiKey: connection.apiKey } : {});
+    // Names come as `<team slug>/<name>:<tag>`; the id is what create and delete take.
+    return listed.flatMap((snapshot) => {
+      const name = (snapshot.names ?? [snapshot.snapshotId]).map((value) => value.replace(/^.*\//, '').replace(/:.*$/, ''))
+        .find((value) => value.startsWith(prefix));
+      return name ? [{ ref: snapshot.snapshotId, name }] : [];
+    });
+  }
+
   async listSandboxes(organizationId?: string): Promise<ProviderSandboxRef[]> {
     if (!this.factory.list) return [];
     const connection = (await this.connection(organizationId));
@@ -537,6 +572,9 @@ export class E2BWorldProvider implements WorldProvider {
 
 class E2BWorld implements World {
   constructor(public handle: WorldHandle, private sandbox: E2BSandboxLike, private idleMs: number, private onDestroy: () => void) {}
+
+  /** The sandbox, for its provider to snapshot as a ready image. */
+  sandboxForImage(): E2BSandboxLike { return this.sandbox; }
 
   /** Every command holds the sandbox's lease while it runs: E2B pauses a
    * sandbox when its timeout lapses, whatever it is doing, and a long series of
@@ -1093,6 +1131,17 @@ function defaultE2BFactory(): E2BFactory {
     async kill(id, options) {
       const { Sandbox } = await sdk();
       return Sandbox.kill(id, options);
+    },
+    async deleteSnapshot(id, options) {
+      const { Sandbox } = await sdk();
+      return Sandbox.deleteSnapshot(id, options);
+    },
+    async listSnapshots(options) {
+      const { Sandbox } = await sdk();
+      const paginator = Sandbox.listSnapshots({ ...options, limit: 100 });
+      const items: Array<{ snapshotId: string; names?: string[] }> = [];
+      for (let page = 0; page < 50 && paginator?.hasNext; page++) items.push(...await paginator.nextItems(options));
+      return items;
     },
     async events(options) {
       const since = options.since;
