@@ -20,14 +20,16 @@ import { CHROME_DEVTOOLS_MCP_VERSION, PLAYWRIGHT_MCP_VERSION, PLAYWRIGHT_VERSION
 import { DEFAULT_CDP_PORT } from '../autonomy/cdp-endpoint.js';
 import { exposeRemoteNodeCommand, installRemoteNodeCommand, PINNED_REMOTE_NODE_VERSION, PINNED_REMOTE_NPM_VERSION } from './remote-node.js';
 import { collectStartupProbe, StartupProtocolTrace } from './startup-diagnostics.js';
-import { AgentToolsUnavailable } from './limits.js';
+import { AGENT_INPUT_LOST, AgentChannelLost, AgentToolsUnavailable } from './limits.js';
 import { BRAND } from '../domain/brand.js';
 import { acpHomeEnv, isAcpProvider } from './provider-registry.js';
 import { bearerRefresh } from './opencode-logins.js';
 import { ANTIGRAVITY_BUILDS, ANTIGRAVITY_VERSION, KIMI_CODE_PACKAGE, OPENCODE_PACKAGE as PINNED_OPENCODE_PACKAGE } from './acp-packages.js';
 import { isKimiCredential, kimiSandboxCredential } from './acp-harnesses.js';
 import { antigravitySandboxCredential } from './antigravity-logins.js';
+import { FREEHAND_REMOTE_ASSETS, FREEHAND_VERSION, freehandInstall, freehandRemoteDirectory } from './freehand-install.js';
 import { ANTIGRAVITY_TOKEN_FILE } from './provider-registry.js';
+import { HANDOVER_DIR } from '../autonomy/world-handover.js';
 
 // CheckpointService already excludes this injection surface. Keep it under the
 // world root only because every remote provider exposes that portable write API.
@@ -383,8 +385,10 @@ const REMOTE_CLI_INSTALLS = 3;
 /** The sandbox could not install a working agent CLI. Not the agent's fault
  * and usually transient (a dropped registry download), so the turn retries. */
 export class RemoteAgentCliUnavailable extends Error {
-  constructor(readonly packageSpec: string) {
-    super(`Could not start ${packageSpec} in the sandbox: it did not run after ${REMOTE_CLI_INSTALLS} fresh installs `
+  /** `cause`: what the install said, when it is not npm's (Freehand's pip). */
+  constructor(readonly packageSpec: string, cause?: string) {
+    super(cause ? `Could not start ${packageSpec} in the sandbox: ${cause}. Retry installs it again.`
+      : `Could not start ${packageSpec} in the sandbox: it did not run after ${REMOTE_CLI_INSTALLS} fresh installs `
       + '(npm skips a native binary it fails to download). Retry installs it again.');
     this.name = 'RemoteAgentCliUnavailable';
   }
@@ -595,7 +599,9 @@ function acpBootstrapRequest(world: World, provider: Provider, absolute: string,
     key: JSON.stringify([world.handle.root, provider, absolute, session ?? null, 'acp']),
     home: absolute,
     ...(session && validAcpSessionId(session) ? { acpSession: { home: absolute, session } } : {}),
+    // Freehand installs from the files the turn uploads (freehand.ts), in its launcher.
     ...(provider === 'antigravity' ? { install: antigravityInstall(world) }
+      : provider === 'freehand' ? {}
       : { warm: { spec, bin: provider, version: spec.slice(spec.lastIndexOf('@') + 1) } }),
   };
 }
@@ -973,7 +979,7 @@ export function remoteAgentEnv(provider: Provider, home: string, source: Record<
   forward: readonly string[] = []): Record<string, string> {
   const homeEnv: Record<string, string> = isAcpProvider(provider)
     ? Object.fromEntries(Object.entries(acpHomeEnv(provider, home)).map(([key, value]) => [key, value.split(path.sep).join('/')]))
-    : provider === 'claude' ? { CLAUDE_CONFIG_DIR: home } : { CODEX_HOME: home };
+    : provider === 'claude' ? { CLAUDE_CONFIG_DIR: home } : provider === 'freehand' ? { FREEHAND_HOME: home } : { CODEX_HOME: home };
   const out: Record<string, string> = { ...homeEnv };
   for (const key of new Set([
     'KARMAX_TOKEN', 'KARMAX_GATEWAY_URL', 'CLAUDE_CODE_OAUTH_TOKEN',
@@ -1026,6 +1032,8 @@ export function remoteAgentCommand(provider: Provider, command: string, args: st
   if (provider === 'kimi') return { command: 'npx', args: ['--yes', kimiPackage(), ...args] };
   // Not on npm: installed from Google's release (`antigravityInstall`).
   if (provider === 'antigravity') return { command: 'release', args: ['--release', `antigravity@${ANTIGRAVITY_VERSION}`, ...args] };
+  // A Python package: installed from PyPI with tavya's pins (freehand.ts `freehandInstall`).
+  if (provider === 'freehand') return { command: 'release', args: ['--release', `freehand@${FREEHAND_VERSION}`, ...args] };
   if (provider !== 'codex') throw new Error(`the ${provider} agent has no remote (cloud sandbox) package`);
   return { command: 'npx', args: ['--yes', CODEX_PACKAGE, ...args] };
 }
@@ -1132,8 +1140,11 @@ export function spawnRemoteAgentProcess(opts: {
     + `"$bin" --version </dev/null >/dev/null 2>&1 && break; tries=$((tries+1)); install="\${bin%/node_modules/.bin/*}"; `
     + `case "$install" in */_npx/*) if [ "$tries" -lt ${REMOTE_CLI_INSTALLS} ]; then ${trace('cli-reinstall')}; rm -rf -- "$install"; continue; fi;; esac; `
     + `printf '%s does not run (%s --version failed)\\n' ${quote(packageSpec)} "$bin" >&2; exit ${REMOTE_CLI_UNAVAILABLE}; done`;
-  const resolve = opts.provider === 'antigravity'
-    ? `${antigravityInstall(opts.world)}\n"$bin" --version </dev/null >/dev/null 2>&1 || { printf '%s does not run\\n' ${quote(packageSpec)} >&2; exit ${REMOTE_CLI_UNAVAILABLE}; }`
+  const installed = (install: string) =>
+    `${install}\n"$bin" --version </dev/null >/dev/null 2>&1 || { printf '%s does not run\\n' ${quote(packageSpec)} >&2; exit ${REMOTE_CLI_UNAVAILABLE}; }`;
+  const resolve = opts.provider === 'antigravity' ? installed(antigravityInstall(opts.world))
+    : opts.provider === 'freehand' ? installed(freehandInstall(freehandRemoteDirectory(opts.world),
+      path.posix.join(opts.world.handle.root, FREEHAND_REMOTE_ASSETS), REMOTE_CLI_UNAVAILABLE))
     : runnable;
   const selectedCommand = `${trace('cli-version-check')}; if ${bakedMatches}; then bin=${quote(bakedExecutable)}; else ${trace('cli-resolve')}; ${resolve}; fi; `
     // Later commands of this turn (an ACP session export) run the same CLI.
@@ -1241,13 +1252,22 @@ export class RemoteSpawnedProcess extends EventEmitter {
     // The SDK may write initialize before the provider opens the PTY or before
     // its login shell reaches `exec agent`. Gate every byte on READY; otherwise
     // the shell can consume JSON as its next command.
+    // A write the world could not deliver is a lost connection, never a
+    // dropped byte. Handed to the stream as its error, it destroyed the
+    // stream for good and silently: every later byte (a tool's answer, a
+    // follow-up) vanished, the agent waited for ever for an answer it was
+    // never sent, and the SDK, unable to write the next message, aborted
+    // itself (tavya-error a4e530f886122123: 5 h, then "aborted by user").
     this.stdin = new Writable({
       write: (chunk, _encoding, done) => {
         if (this.startup) { this.writesStarted++; this.sent.read(Buffer.from(chunk).toString()); }
         Promise.all([this.ready, this.protocolGate]).then(([pty]) => pty.write(Buffer.from(chunk).toString()))
-          .then(() => { if (this.startup) this.writesCompleted++; done(); }, done);
+          .then(() => { if (this.startup) this.writesCompleted++; done(); }, (error) => { this.inputLost(error); done(); });
       },
-      final: (done) => { Promise.all([this.ready, this.protocolGate]).then(([pty]) => pty.write('\x04')).then(() => done(), done); },
+      final: (done) => {
+        Promise.all([this.ready, this.protocolGate]).then(([pty]) => pty.write('\x04'))
+          .then(() => done(), (error) => { this.inputLost(error); done(); });
+      },
     });
     // ChildProcess stdin streams own an error listener internally; our
     // ChildProcess-shaped stream must do the same. Claude's SDK observes the
@@ -1288,6 +1308,20 @@ export class RemoteSpawnedProcess extends EventEmitter {
       }, 15_000);
       this.once('exit', done);
     });
+  }
+
+  /** Input the agent did not get: it may be waiting for it, and the protocol
+   * has lost a frame, so the agent is stopped and reported lost. The turn's
+   * retry resumes its session and tells it (AgentChannelLost is agent-infra). */
+  private inputLost(error: unknown): void {
+    if (this.finishing || this.killed) return;
+    const reason = error instanceof Error ? error.message : String(error);
+    this.lost = new AgentChannelLost(
+      `lost the connection to the agent in the sandbox; input to it could not be delivered (${reason})`, AGENT_INPUT_LOST);
+    this.killed = true;
+    void this.ready.then((pty) => pty.close()).catch(() => undefined);
+    // Its exit is reported at once: the stopped process may never say so.
+    void this.finish(null, { signal: 'SIGHUP' });
   }
 
   kill(_signal: NodeJS.Signals = 'SIGTERM'): boolean {
@@ -1677,12 +1711,19 @@ const BROWSER_MARKER_FILE = `${BROWSER_ROOT}/ready.json`;
 const CDP_LAUNCHER = `${REMOTE_ROOT}/chrome-cdp-launcher.mjs`;
 const BROWSER_VERSIONS = { playwright: PLAYWRIGHT_VERSION, chromeMcp: CHROME_DEVTOOLS_MCP_VERSION, playwrightMcp: PLAYWRIGHT_MCP_VERSION };
 const cdpLauncherSource = () => fs.readFileSync(fileURLToPath(new URL('../autonomy/chrome-cdp-launcher.mjs', import.meta.url)), 'utf8');
+/** The task computer's half of browsing through a person's computer (wiki
+ * features/browsing-relay): the proxy the agent's browser goes through and the
+ * tunnel module it shares with the relay, shipped beside the launcher. */
+export const RELAY_DIR = `${REMOTE_ROOT}/relay`;
+export const RELAY_SESSION_FILE = `${RELAY_DIR}/session.json`;
+const RELAY_FILES = ['tunnel.mjs', 'world-proxy.mjs'] as const;
+const relaySource = (name: string) => fs.readFileSync(fileURLToPath(new URL(`../relay/${name}`, import.meta.url)), 'utf8');
 
 // Runs in the sandbox with the paired Node: the readiness marker, the
 // executables it names, the baked alternative and the launcher's digest.
 const REMOTE_BROWSER_PROBE = String.raw`
 const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
-const [marker, launcher, versionsJson] = process.argv.slice(1);
+const [marker, launcher, versionsJson, ...shipped] = process.argv.slice(1);
 const versions = JSON.parse(versionsJson);
 const executable = (file) => { try { fs.accessSync(file, fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; } };
 let ready;
@@ -1696,13 +1737,14 @@ try {
 const baked = !ready && executable('/opt/karmax/bin/playwright-mcp') && executable('/opt/karmax/bin/chrome-devtools-mcp')
   && fs.existsSync('/opt/karmax/smoke.mjs');
 let digest;
-try { digest = crypto.createHash('sha256').update(fs.readFileSync(launcher)).digest('hex'); } catch {}
+try { const hash = crypto.createHash('sha256'); for (const file of [launcher, ...shipped]) hash.update(fs.readFileSync(file)).update('\0'); digest = hash.digest('hex'); } catch {}
 process.stdout.write('\n${BROWSER_MARKER}' + JSON.stringify({ ...(ready ? { ready } : {}), baked, ...(digest ? { launcher: digest } : {}) }) + '\n');
 `;
 
 function browserProbeCommand(world: World, node: string): string {
   return [node, '-e', REMOTE_BROWSER_PROBE, path.posix.join(world.handle.root, BROWSER_MARKER_FILE),
-    path.posix.join(world.handle.root, CDP_LAUNCHER), JSON.stringify(BROWSER_VERSIONS)].map(quote).join(' ');
+    path.posix.join(world.handle.root, CDP_LAUNCHER), JSON.stringify(BROWSER_VERSIONS),
+    ...RELAY_FILES.map((name) => path.posix.join(world.handle.root, RELAY_DIR, name))].map(quote).join(' ');
 }
 
 function parseBrowserProbe(stdout: string): BrowserProbe | undefined {
@@ -1745,7 +1787,12 @@ export async function ensureRemoteBrowser(world: World, browser: BrowserKind, ru
  * are written only when the probe found them missing or different. */
 async function readyBrowser(world: World, runtimeBin: string | undefined, probe?: BrowserProbe): Promise<BrowserTools> {
   const launcher = cdpLauncherSource();
-  const launcherWrite = probe?.launcher === sha256(Buffer.from(launcher)) ? undefined : world.writeFile(CDP_LAUNCHER, launcher);
+  // The launcher and the relay files it starts are one unit: any of them changed or missing writes them all.
+  const shipped = [launcher, ...RELAY_FILES.map(relaySource)];
+  const unitDigest = crypto.createHash('sha256');
+  for (const text of shipped) unitDigest.update(Buffer.from(text)).update('\0');
+  const launcherWrite = probe?.launcher === unitDigest.digest('hex') ? undefined
+    : Promise.all([world.writeFile(CDP_LAUNCHER, launcher), ...RELAY_FILES.map((name) => world.writeFile(`${RELAY_DIR}/${name}`, relaySource(name)))]);
   launcherWrite?.catch(() => undefined);
   const tools = probe?.ready ?? await repairBrowser(world, runtimeBin, probe);
   if (!probe?.ready) await world.writeFile(BROWSER_MARKER_FILE, JSON.stringify({ ...tools, ...BROWSER_VERSIONS }));
@@ -1873,6 +1920,11 @@ function browserServers(world: World, browser: BrowserKind, tools: BrowserTools,
       // The task-isolated world owns this process and its private profile.
       KARMAX_CDP_KEEP_ALIVE: '1',
       KARMAX_CDP_USER_DATA_DIR: path.posix.join(world.handle.root, REMOTE_ROOT, 'browser-profile'),
+      // Browsing through the task's person's computer (wiki features/browsing-relay).
+      KARMAX_RELAY_PROXY: path.posix.join(world.handle.root, RELAY_DIR, 'world-proxy.mjs'),
+      KARMAX_RELAY_SESSION: path.posix.join(world.handle.root, RELAY_SESSION_FILE),
+      // Sign-ins a person handed over and took back (wiki features/browser-extension § Sign-in handover).
+      KARMAX_HANDOVER_DIR: path.posix.join(world.handle.root, HANDOVER_DIR),
       // On a desktop world the agent's browser is the one on screen, so a
       // person can sign in for it through the desktop view (then save_session
       // keeps the sign-in). E2B Desktop and Daytona Computer Use draw on :0.

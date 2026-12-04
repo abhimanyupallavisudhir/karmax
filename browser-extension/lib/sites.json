@@ -1,0 +1,36 @@
+{
+  "_comment": "Sites agents may not use in a person's browser until the person allows each one (wiki features/browser-extension § Sites). Shared by the extension and the server. A host matches an entry when it is the entry or a subdomain of it; `suffixes` match the end of a host (government TLDs); `words` match any label containing them. A heuristic list: the person blocks or allows anything else themselves.",
+  "categories": {
+    "email": {
+      "label": "Email and messages",
+      "domains": ["mail.google.com", "inbox.google.com", "gmail.com", "outlook.live.com", "outlook.office.com", "outlook.office365.com", "outlook.com", "hotmail.com", "live.com", "mail.yahoo.com", "mail.aol.com", "proton.me", "protonmail.com", "icloud.com", "fastmail.com", "hey.com", "mail.zoho.com", "zoho.eu", "tutanota.com", "tuta.com", "gmx.com", "gmx.net", "mail.com", "yandex.com", "mail.ru", "superhuman.com", "app.hey.com", "web.whatsapp.com", "messenger.com", "web.telegram.org", "app.slack.com", "teams.microsoft.com", "discord.com", "signal.org"]
+    },
+    "banking": {
+      "label": "Banking",
+      "domains": ["chase.com", "bankofamerica.com", "wellsfargo.com", "citi.com", "citibank.com", "capitalone.com", "usbank.com", "pnc.com", "truist.com", "schwab.com", "fidelity.com", "vanguard.com", "ally.com", "discover.com", "americanexpress.com", "barclays.co.uk", "barclays.com", "hsbc.com", "hsbc.co.uk", "lloydsbank.com", "natwest.com", "santander.com", "santander.co.uk", "monzo.com", "starlingbank.com", "revolut.com", "n26.com", "wise.com", "bunq.com", "ing.com", "ing.de", "commerzbank.de", "sparkasse.de", "bnpparibas.com", "credit-agricole.fr", "societegenerale.fr", "unicredit.it", "intesasanpaolo.com", "bbva.com", "caixabank.es", "rabobank.nl", "abnamro.nl", "ubs.com", "credit-suisse.com", "postfinance.ch", "nordea.com", "danskebank.com", "commbank.com.au", "westpac.com.au", "anz.com", "nab.com.au", "rbc.com", "rbcroyalbank.com", "td.com", "scotiabank.com", "bmo.com", "cibc.com", "onlinesbi.sbi", "sbi.co.in", "hdfcbank.com", "icicibank.com", "axisbank.com", "kotak.com", "mufg.jp", "smbc.co.jp", "dbs.com", "ocbc.com", "robinhood.com", "etrade.com", "interactivebrokers.com", "coinbase.com", "binance.com", "kraken.com", "crypto.com", "gemini.com"],
+      "words": ["bank", "banking", "creditunion"]
+    },
+    "payments": {
+      "label": "Payments",
+      "domains": ["paypal.com", "venmo.com", "cash.app", "pay.google.com", "wallet.google.com", "payments.google.com", "dashboard.stripe.com", "checkout.stripe.com", "billing.stripe.com", "squareup.com", "zellepay.com", "klarna.com", "affirm.com", "afterpay.com", "paytm.com", "phonepe.com", "alipay.com", "pay.amazon.com", "payments.amazon.com", "remitly.com", "westernunion.com", "moneygram.com", "payoneer.com", "skrill.com"]
+    },
+    "passwords": {
+      "label": "Password manager",
+      "domains": ["1password.com", "1password.eu", "1password.ca", "bitwarden.com", "bitwarden.eu", "lastpass.com", "dashlane.com", "keepersecurity.com", "nordpass.com", "pass.proton.me", "roboform.com", "enpass.io", "passwords.google.com", "passwords.google", "keeper.io", "bitwarden.net"]
+    },
+    "government": {
+      "label": "Government ID",
+      "domains": ["login.gov", "id.me", "irs.gov", "ssa.gov", "gov.uk", "uidai.gov.in", "digilocker.gov.in", "myaadhaar.uidai.gov.in", "canada.ca", "service-public.fr", "impots.gouv.fr", "ameli.fr", "elster.de", "bund.de", "my.gov.au", "mygov.au", "servicesaustralia.gov.au", "digid.nl", "suomi.fi", "skatteverket.se", "europa.eu"],
+      "suffixes": ["gov", "mil", "gov.uk", "gov.in", "nic.in", "gc.ca", "gouv.fr", "gov.au", "govt.nz", "go.jp", "gob.mx", "gob.es", "gov.br", "gov.it", "gov.pl", "gov.za", "gov.sg", "gov.cn", "go.kr", "gov.ie", "gv.at", "admin.ch", "bund.de"]
+    },
+    "accounts": {
+      "label": "Sign-in and account security",
+      "domains": ["accounts.google.com", "myaccount.google.com", "admin.google.com", "login.microsoftonline.com", "login.live.com", "account.microsoft.com", "account.live.com", "mysignins.microsoft.com", "appleid.apple.com", "account.apple.com", "idmsa.apple.com", "iforgot.apple.com", "login.yahoo.com", "auth0.com", "okta.com", "onelogin.com", "duosecurity.com", "authy.com", "accountscenter.facebook.com", "accountscenter.instagram.com"]
+    }
+  },
+  "movedSessions": {
+    "_comment": "Sites likely to turn away a sign-in handed to a task's computer (wiki features/browser-extension § Sign-in handover): they tie a session to its device or address (Google's device-bound sessions, Microsoft's token protection, Apple's trusted devices, Meta's and LinkedIn's new-location checks, banks and payments). The extension says so before the person gives one; sites that turned a restored sign-in away are learned on top (kv handover:site:<site>). A site here or under it matches, and so does any site in one of `categories`.",
+    "domains": ["google.com", "youtube.com", "gmail.com", "microsoft.com", "microsoftonline.com", "live.com", "office.com", "outlook.com", "apple.com", "icloud.com", "facebook.com", "instagram.com", "whatsapp.com", "linkedin.com"],
+    "categories": ["banking", "payments", "government", "passwords"]
+  }
+}

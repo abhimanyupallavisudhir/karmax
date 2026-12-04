@@ -389,6 +389,63 @@ describe('build once, staging, promotion', () => {
     expect(JSON.stringify(promote.jobs.choose.steps)).toContain('DEPLOYS_PAUSED');
   });
 
+  it('runs the canary on staging only, after its smoke check, inside the deploy job that holds staging', () => {
+    const names = deploy.steps.map((candidate: any) => candidate.name ?? candidate.uses);
+    const due = step('Is a canary due?');
+    const canary = step('Canary');
+    expect(due.if).toBe("${{ env.DEPLOY_ENVIRONMENT == 'staging' }}");
+    expect(due.env.CANARY_MODE).toBe("${{ inputs.canary || 'due' }}");
+    expect(canary.if).toBe("${{ steps.due.outputs.due == 'true' }}");
+    // After the smoke check and its verdict: a failed smoke check skips it (no always()).
+    expect(names.indexOf('Canary')).toBeGreaterThan(names.indexOf('Record the verdict on the commit'));
+    expect(names.indexOf('Is a canary due?')).toBeGreaterThan(names.indexOf('Smoke-check the deployed instance'));
+    // It judges the exact commit staging runs, and records canary/staging on it.
+    expect(canary.run).toContain('--revision "$DEPLOY_SHA" --status "$DEPLOY_SHA"');
+    expect(canary.env.CANARY_TOKEN).toBe('${{ secrets.STAGING_CANARY_TOKEN }}');
+    // In this job, so no deploy changes staging under it; never a job of its own in the group.
+    expect(Object.keys(workflow.jobs)).toEqual(['deploy']);
+    expect(deploy['timeout-minutes']).toBeGreaterThanOrEqual(30 + canary['timeout-minutes']);
+    expect(workflow.on.workflow_dispatch.inputs.canary.options).toEqual(['due', 'always', 'never']);
+  });
+
+  // A workflow_run runs master head's deploy.yml but checks out the commit CI
+  // validated, which may be older: the first deploy after the canary landed ran
+  // its steps against a commit without scripts/canary (run 47281350289).
+  it('skips the canary, without failing, for a deployed commit that predates it', () => {
+    const run = step('Is a canary due?').run as string;
+    const decide = (withScript: boolean) => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'canary-due-'));
+      try {
+        if (withScript) {
+          fs.mkdirSync(path.join(root, 'scripts', 'canary'), { recursive: true });
+          fs.writeFileSync(path.join(root, 'scripts', 'canary', 'due.mjs'), "console.log('ran due.mjs')\n");
+        }
+        const output = path.join(root, 'output');
+        const result = spawnSync('bash', ['-e', '-c', run], { cwd: root, encoding: 'utf8',
+          env: { ...process.env, GITHUB_OUTPUT: output, DEPLOY_SHA: 'a'.repeat(40) } });
+        return { status: result.status, stdout: result.stdout, output: fs.existsSync(output) ? fs.readFileSync(output, 'utf8') : '' };
+      } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    };
+    const old = decide(false);
+    expect(old.status).toBe(0);
+    expect(old.output).toContain('due=false');
+    expect(old.stdout).toContain('predates the canary');
+    const current = decide(true);
+    expect(current.status).toBe(0);
+    expect(current.stdout).toContain('ran due.mjs');
+  });
+
+  it('promotes only what passed the canary, and records who promoted without it', () => {
+    const choose = promote.jobs.choose.steps.find((candidate: any) => candidate.id === 'choose');
+    expect(promote.on.workflow_dispatch.inputs.skip_canary).toMatchObject({ type: 'boolean', default: false });
+    expect(choose.env.PROMOTE_SKIP_CANARY).toBe("${{ github.event_name == 'workflow_dispatch' && inputs.skip_canary }}");
+    // The override is a commit status, which needs statuses: write in the choosing job's token.
+    expect(promote.permissions.statuses).toBe('write');
+    const script = fs.readFileSync(path.join(repoRoot, 'scripts', 'promote.mjs'), 'utf8');
+    expect(script).toContain("context: CANARY_OVERRIDE");
+    expect(script).toContain('Promoted without a passing canary by ${actor}');
+  });
+
   it('checks production every 15 minutes, and staging when there is one', () => {
     expect(check.on.schedule[0].cron).toBe('*/15 * * * *');
     expect(JSON.stringify(check.jobs.production.steps)).toContain('node scripts/smoke.mjs');

@@ -1,0 +1,23 @@
+{
+  "source": "tavya.io task #1190 (task_mx6td6s5994c918f20), 2026-12-03: the three timed asks of one question, verbatim",
+  "messages": [
+    {
+      "id": "ask-9",
+      "role": "agent",
+      "ts": 1796264776718,
+      "text": "**iOS TestFlight is blocked on Apple's side.** Mobile run [45](https://github.com/abhimanyupallavisudhir/karmax/actions/runs/47016390818) archived until code signing, then stopped. Both App Store profiles have an empty app-groups entitlement, but the app and its Share extension need `group.io.tavya.app`. The reason: App Groups is switched on for App IDs `io.tavya.app` and `io.tavya.app.share`, but the group itself was never assigned to either one. Apple's API can't make that assignment; only the developer portal can.\n\nThe fix, in three steps:\n1. developer.apple.com → Identifiers → `io.tavya.app` → App Groups → Configure → tick `group.io.tavya.app` → Save. Do the same for `io.tavya.app.share`.\n2. Rebuild both App Store profiles with the API: `app-store-signing.cjs create-profiles 925742S9KA`.\n3. Run Mobile release again.\n\nNone of the secrets change. The Play upload failed as expected (\"Package not found\"); the signed AAB is still in the run's artifacts.\n\n**Desktop:** the first notarization is still *In Progress* (3 hours 11 minutes so far). I'll keep checking it and start Desktop release only once it shows Accepted.\n\n```form\n{\"title\":\"Fix the iOS profiles\",\"fields\":[{\"name\":\"who\",\"label\":\"Who does the portal step (1)?\",\"type\":\"choice\",\"options\":[\"Agent: sign in as the owner (general/apple_id; a person relays the 2FA code)\",\"Owner: I'll do it myself and reply when done\"]},{\"name\":\"go\",\"label\":\"Then may the agent do steps 2 and 3?\",\"type\":\"toggle\",\"default\":true}]}\n```"
+    },
+    {
+      "id": "ask-12",
+      "role": "agent",
+      "ts": 1796267533412,
+      "text": "Still waiting on two things:\n\n- **iOS needs a portal step before TestFlight can work.** `group.io.tavya.app` is not assigned to App IDs `io.tavya.app` and `io.tavya.app.share`. Mobile run [45](https://github.com/abhimanyupallavisudhir/karmax/actions/runs/47016390818) was refused at Archive because of it. The fix:\n  1. In the portal: Identifiers → each App ID → App Groups → Configure → tick the group → Save.\n  2. I rebuild both App Store profiles with the API.\n  3. I run Mobile release again.\n- **Desktop is waiting for Apple.** The first notarization is still *In Progress* at 03:11 UTC, about 4 hours after it was submitted. I'm checking it every hour.\n\n```form\n{\"title\":\"Fix the iOS profiles\",\"fields\":[{\"name\":\"who\",\"label\":\"Who does the portal step?\",\"type\":\"choice\",\"options\":[\"Agent: sign in as the owner (general/apple_id; a person relays the 2FA code)\",\"Owner: I'll do it myself and reply when done\"]},{\"name\":\"go\",\"label\":\"Then may the agent rebuild the profiles and re-run Mobile?\",\"type\":\"toggle\",\"default\":true}]}\n```"
+    },
+    {
+      "id": "ask-15",
+      "role": "agent",
+      "ts": 1796271181378,
+      "text": "**iOS 1.0.1 to TestFlight needs one step in Apple's developer portal.** Mobile run [45](https://github.com/abhimanyupallavisudhir/karmax/actions/runs/47016390818) was refused at Archive. The app group `group.io.tavya.app` is not assigned to App IDs `io.tavya.app` or `io.tavya.app.share`. Because of that, both App Store profiles carry an empty app-groups entitlement. Apple's API can't assign it.\n\nThe fix, in three steps:\n1. developer.apple.com → Identifiers → `io.tavya.app` → App Groups → Configure → tick `group.io.tavya.app` → Save. Then do the same for `io.tavya.app.share`.\n2. I rebuild both profiles with the API.\n3. I run Mobile release again.\n\n**Desktop:** Apple's first notarization is still *In Progress* after 5 hours. I'll start Desktop release once it shows Accepted.\n\n```form\n{\"title\":\"Fix the iOS profiles\",\"fields\":[{\"name\":\"who\",\"label\":\"Who does the portal step?\",\"type\":\"choice\",\"options\":[\"Agent: sign in as you (general/apple_id; you relay the 2FA code)\",\"Me: I'll do it and reply when done\"]},{\"name\":\"go\",\"label\":\"Then may the agent rebuild the profiles and re-run Mobile?\",\"type\":\"toggle\",\"default\":true}]}\n```"
+    }
+  ]
+}

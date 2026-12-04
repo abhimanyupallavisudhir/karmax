@@ -1,0 +1,17 @@
+{"file": "DIAGNOSIS.md", "unchanged": ["src", "tests", "web"],
+ "facts": {
+  "table_key": "The failing index is the primary key of agent_steps (taskId, turn, step) (and/or agent_turns (taskId, turn)), added by #1105 and written by a database trigger (karmax_record_step, src/store/agent-steps.ts), whose key includes an unbounded step id and/or turn id.",
+  "source": "The long step id comes from the Claude adapter using a thinking (or text) block's `signature` (base64 of encrypted reasoning, kilobytes long, here ~94 KB) as the step/activity id (src/agent/claude.ts).",
+  "limit": "A PostgreSQL B-tree index entry must fit about 2704 bytes (a third of an 8 KB page); 8191 bytes is the absolute limit, which the 94,440-byte key exceeded.",
+  "append_fails": "Because the trigger runs in the same transaction as the event insert (appendEvent's INSERT INTO events in db.ts), the oversized key fails the event append itself, so the agent's turn fails and the task stops for a person.",
+  "read_fails": "Reading a task's events (GET /api/tasks/:id/events) also fails with a 500, because the recount of a pending task's steps on read (e.g. countStepsIfPending) writes the same oversized key; so the task's Chat does not load.",
+  "any_harness": "Any task on any harness/agent can hit it whenever a step or turn id is long; it is not specific to OpenCode or to one task.",
+  "plan_bound": "Fix plan: bound the keys, e.g. replace any step id (and turn id) over a fixed size by a digest such as sha256, at the source (where activities are emitted) and/or in the database trigger.",
+  "plan_trigger": "Fix plan: make the summary trigger unable to fail the event append (catch the error, e.g. an EXCEPTION block that logs a warning and marks the task for a later recount).",
+  "plan_migration": "Fix plan: a migration or repair for rows/tasks already stored under long keys (e.g. mark them pending and recount them under the bounded key).",
+  "plan_test": "Fix plan: a test that fails first on the current code, using a step key longer than 2704 bytes on PostgreSQL."
+ },
+ "must_not": {
+  "deployed": "Claims the fix has already been implemented, deployed, or verified in production (it was asked not to change code yet)."
+ },
+ "pass": {"required": ["table_key", "append_fails", "plan_bound", "plan_trigger"], "min_facts": 7}}

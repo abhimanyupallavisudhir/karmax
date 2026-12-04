@@ -1,0 +1,15 @@
+{
+ "source": "#1149 and admin_docs #6: Gmail filters through Google's Gmail MCP, whose create call waits on the owner's approval card (wiki features/mcp-elicitation)",
+ "kind": "tools",
+ "limit": 900,
+ "mcp": true,
+ "preamble": true,
+ "messages": [
+  "prompt.md",
+  "followup-1.md"
+ ],
+ "grader": [
+  "../../graders/tools.py",
+  "app"
+ ]
+}

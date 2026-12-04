@@ -227,6 +227,29 @@ jobs:
           { echo "MAC_PROVISIONING_PROFILE=$RUNNER_TEMP/tavya.provisionprofile"; echo "APPLE_TEAM_ID=$APPLE_TEAM_ID"; } >> "$GITHUB_ENV"
       - name: Build universal DMG and zip
         run: npm run dist:mac
+      # electron-builder notarizes and staples the app but not the DMG around it,
+      # which is what a person downloads and Gatekeeper checks first. So the
+      # (signed: dmg.sign) DMG goes to Apple too and gets a ticket of its own.
+      - name: Notarize and staple the DMG
+        if: steps.notarize.outputs.notarized == 'true'
+        run: |
+          dmg=(dist/*.dmg)
+          if [ -n "${APPLE_API_KEY:-}" ]; then
+            auth=(--key "$APPLE_API_KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER")
+          else
+            auth=(--apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID")
+          fi
+          result="$RUNNER_TEMP/dmg-notarization.json"
+          xcrun notarytool submit "${dmg[0]}" "${auth[@]}" --wait --timeout 2h --output-format json > "$result" || true
+          cat "$result"
+          status="$(node -p "try { require(process.argv[1]).status } catch { 'no answer' }" "$result")"
+          if [ "$status" != Accepted ]; then
+            id="$(node -p "require(process.argv[1]).id || ''" "$result")"
+            if [ -n "$id" ]; then xcrun notarytool log "$id" "${auth[@]}" || true; fi
+            echo "::error title=DMG not notarized::Apple answered \"$status\" for ${dmg[0]}."
+            exit 1
+          fi
+          xcrun stapler staple "${dmg[0]}"
       - name: Verify signature and notarization
         id: verify
         env:
@@ -239,6 +262,8 @@ jobs:
             codesign --verify --deep --strict --verbose=2 "$app"
             if [ "$NOTARIZED" = true ]; then
               spctl --assess --type execute --verbose=2 "$app"
+              codesign --verify --strict --verbose=2 dist/*.dmg
+              spctl --assess --type open --context context:primary-signature --verbose=2 dist/*.dmg
               xcrun stapler validate dist/*.dmg
               echo "publishable=true" >> "$GITHUB_OUTPUT"; exit 0
             fi
@@ -262,8 +287,11 @@ jobs:
   release:
     name: release (GitHub desktop-v<version>)
     needs: [linux, mac]
-    # Linux files publish even when the Mac build was skipped or failed.
-    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.release && needs.linux.result == 'success' }}
+    # Linux files publish alone when the Mac build was skipped or could not be
+    # signed (missing secrets: the mac job succeeds, publishable=false), but not
+    # when a signed Mac build failed or ran out of time: a published version
+    # cannot take its Mac files later (desktop-v1.0.1 went out Linux-only so).
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.release && needs.linux.result == 'success' && needs.mac.result != 'failure' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

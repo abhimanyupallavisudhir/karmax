@@ -16,6 +16,8 @@ import { add, untrack } from './commands/track.js';
 import { diagnose, exec, preview } from './commands/world.js';
 import { gitCredential } from './commands/git-credential.js';
 import { emit } from './commands/events.js';
+import { glossary } from './commands/glossary.js';
+import { relay, RELAY_HELP } from './commands/relay.js';
 import { updateCheck, updateCheckWanted } from './update.js';
 import { VERSION } from './version.js';
 
@@ -47,6 +49,7 @@ Workspaces (a project or task, assembled as its cloud world is)
 Tasks
   task new <title> [--prompt <text>]     Start a task (in the workspace's project, or --project)
            [--template <number|name>]    … from a template, as numbered by 'task templates'
+           [--draft]                     … saved, not started: run it later
            [--computer any|none|<provider>]  … on a computer: any (tavya picks one with room), none
                                          (no computer: only tavya's own tools; starts in seconds) or e.g. aws,
            [--cpu N] [--memory GB] [--disk GB] [--region eu|us]   and at least this size
@@ -54,7 +57,7 @@ Tasks
            [--max-price <$/h>]           … never on a computer dearer than this an hour of compute credit
            [--dry-run]                   … only say where it would run and what an hour costs
   task list|templates|show|open|logs [-f]|say   Follow and steer tasks; list the templates
-  task confirm|cancel|retry [<task>]
+  task confirm|cancel|retry [<task>]     Confirm its Review (it lands), cancel it, or retry a failed step
   task retire [<task>]                   Stop a permanent co-ordinator (a CEO) for good; it has no cancel
   task files [<task>] [path]             A task's files, read-only, from its latest state (live, else as
   task cat [<task>] <path>               last saved, else its branch); never wakes it [--attempt <n>]
@@ -90,7 +93,9 @@ Account
   logout --everywhere [--yes]            End every session and sign-in of yours, and stop the tasks acting for you
   token create|list|revoke               Tokens for CI and scripts (--level, --project, --expires <days>)
 ${PERSONAL_HELP.trimEnd()}
+${RELAY_HELP.trimEnd()}
   api <METHOD> <path> [-d <json>|@file]  Any API call (--list prints the catalog)
+  glossary [<word>]                      What a tavya word means: the same words as the console's ⓘ tips
   git-credential                         Git credential helper (organizations that allow it)
 
 Options: --url <server>  --json  --quiet (-q: no progress)  --verbose (each file)  --help  --version
@@ -113,6 +118,7 @@ const OPTIONS = {
   visible: { type: 'string' }, own: { type: 'string' }, decides: { type: 'string' }, unshare: { type: 'string' }, 'bitwarden-org': { type: 'string' },
   limit: { type: 'string' }, currency: { type: 'string' }, always: { type: 'boolean' },
   info: { type: 'boolean' }, section: { type: 'string' }, note: { type: 'string' }, 'waits-on': { type: 'string' },
+  'allow-lan': { type: 'string', multiple: true }, 'max-connections': { type: 'string' }, 'max-mbps': { type: 'string' }, 'daily-gb': { type: 'string' },
   computer: { type: 'string' }, cpu: { type: 'string' }, memory: { type: 'string' }, disk: { type: 'string' }, region: { type: 'string' }, network: { type: 'string' }, 'max-price': { type: 'string' },
 } as const;
 
@@ -161,6 +167,7 @@ async function dispatch(command: string, args: string[], flags: Record<string, a
     case 'whoami': await whoami(await api(), out); return 0;
     case 'token': case 'tokens': await token(await api(), args, out, flags); return 0;
     case 'personal': case 'mine': await personal(await api(), args, out, flags); return 0;
+    case 'relay': return relay(await api(), args, out, flags);
     case 'clone':
       if (!args[0]) throw new CliError('usage: tavya clone <organization>/<project>[#<task>] [directory]', EXIT.usage);
       await clone(await api(), args[0], args[1], out, { resources: flags.resources !== false, secrets: flags.secrets !== false,
@@ -248,6 +255,7 @@ async function dispatch(command: string, args: string[], flags: Record<string, a
         { ...(flags.role ? { role: flags.role } : {}), fork: Boolean(flags.fork), print: Boolean(flags.print) });
     }
     case 'api': return apiCommand(await api(), args, flags, out);
+    case 'glossary': return glossary(server, args, out);
     case 'git-credential': return gitCredential(plainApi, args[0] ?? 'get');
     default: throw new CliError(`unknown command "${command}"\nRun \`tavya --help\`.`, EXIT.usage);
   }

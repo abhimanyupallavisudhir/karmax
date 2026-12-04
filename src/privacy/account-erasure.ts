@@ -201,6 +201,8 @@ export class AccountErasureService {
         // Their own payment cards (wiki features/personal-items § Cards): the
         // rows go; the details go with the shred below; payments stay in the ledger.
         await this.store.deleteUserCards(userId);
+        // Their browsing relay's settings, log and requests (wiki features/browsing-relay).
+        await (await import('../platform/relays.js')).deleteRelayData(this.store, userId);
         // Crypto-shred everything else the user owns in the vault (SS-1).
         await this.broker.destroyScope(userScope(userId));
       });

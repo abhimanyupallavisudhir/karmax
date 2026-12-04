@@ -63,7 +63,8 @@ global.ICON = { fork: '', trash: '', close: '' };
 for (const name of ['rowTime', 'fmtWhen', 'rowWhen', 'awaitingApproval', 'awaitingApprovalStatus', 'restingAvatar', 'taskRow', 'taskFormTitle',
   'statusTone', 'statusHtml', 'viewStatusHtml', 'accountWaitReason']) eval(extractFn(name));
 global.PARKED_WAITS = eval(src.match(/const PARKED_WAITS = ([^\n]*);/)[1]);
-global.avatarChip = eval(src.match(/const avatarChip = ('[^\n]*');/)[1]);
+global.conceptText = () => '';
+global.avatarChip = eval(src.match(/const avatarChip = (\(\) => [^\n]*);/)[1]);
 
 let pass = 0, fail = 0;
 const ok = (condition, message) => {

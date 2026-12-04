@@ -157,6 +157,6 @@ describe('task messages, mentions, notify and escalation (real Temporal + git, m
     const stranger = (await h.tokens.mint({ taskId: other.id, profileId: 'do', role: 'do', principal: 'user:a',
       projectId: p.id, ceiling: ['*'], grantorCaps: ['*'] })).token;
     await expect(h.api.escalateToHuman(stranger, { taskId: task.id, audience: ['user:a'], message: 'x' }))
-      .rejects.toThrow(/own task or a request from its sub-task/);
+      .rejects.toThrow(/may only escalate its own task, a request from its sub-task, or a task waiting on its decision/);
   });
 });

@@ -1,10 +1,12 @@
+import { prepareRelaySession, relayBrowser, relayPromptNote } from '../agent/relay-session.js';
+import { SignInHandovers } from '../platform/sign-in-handover.js';
 import { reviewedBy } from '../domain/sub-task-responses.js';
 import { applyComputer, isAnyProvider, isCloudProvider, isComputerless, machineShape, normalizeComputer, withoutCheckoutsIfComputerless, worldMachine } from '../domain/computer.js';
 import { computerlessApiKey, computerlessModelNeed, runsLoginCli } from '../agent/computerless.js';
 import { LoginSandboxes, type LoginSandbox } from '../agent/login-sandbox.js';
 import { taskEnded } from '../world/task-ended.js';
 import { CheckpointRefusedError } from '../world/checkpoint-chunks.js';
-import { conversationFor, participantLabel, workDigest } from '../domain/participants.js';
+import { conversationFor, participantLabel, withPlatformNotices, workDigest } from '../domain/participants.js';
 import { forkCut, forkSourceRole } from '../domain/forks.js';
 import { currentSessionPoint, materializeForkAt, readTurnEnd, saveTurnEnd, turnCommits } from '../agent/fork-at.js';
 import { refusedFormsNotice, withRefusedForms } from '../domain/message-forms.js';
@@ -67,6 +69,7 @@ import {
   modelProviderFromModel,
   planAllowed,
   profilePlanFlag,
+  vendorModelHarness,
 } from '../agent/provider-registry.js';
 import { enabledFeatures } from '../platform/early-access.js';
 import { AgentAdapter, type TurnResult, type AdapterTurn, type TurnInput } from '../agent/types.js';
@@ -877,6 +880,16 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     } catch (error) {
       console.warn(`[vault] saved sessions of ${taskId} not settled: ${error instanceof Error ? error.message : String(error)}`);
     }
+  };
+  /** Sign-ins people gave this installation's tasks (wiki features/browser-extension § Sign-in handover): what activities do with them. */
+  let handoverService: import('../platform/sign-in-handover.js').SignInHandovers | undefined;
+  const taskHandovers = () => handoverService ??= new SignInHandovers({ store, broker: deps.broker,
+    taskComputer: async () => undefined, computerRunning: async () => false, tell: async () => undefined,
+    relayOnline: () => false, organizationEnabled: async () => true });
+  /** The task ended: sign-ins given to it alone are deleted with it. */
+  const endHandovers = async (taskId: string) => {
+    try { await taskHandovers().taskEnded(taskId); }
+    catch (error) { console.warn(`[handover] ${taskId}: sign-ins not deleted at task end:`, error instanceof Error ? error.message : error); }
   };
   const activeGithubAccountId = async (userId: string) => typeof deps.githubApp?.activeUserAccountId === 'function'
     ? (await deps.githubApp.activeUserAccountId(userId)) : undefined;
@@ -3066,6 +3079,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         missingNamespace = recognizedOpenCodePrefix ? openCodePrefix! : 'opencode';
       }
       if (profile && profile.provider !== 'opencode' && enabled.length) missingNamespace = credentialProvider(profile);
+      // Freehand waits for its model's vendor's key, as OpenCode does.
+      if (profile?.provider === 'freehand') missingNamespace = credentialProvider(profile);
       // A task without a computer runs its agent on an API key host-side, or a
       // Claude Code / Codex login's CLI where one can run: a login sandbox on
       // hosted, this machine on a self-hosted install (wiki features/computerless-tasks).
@@ -3299,7 +3314,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           workOf = (m) => m.sourceActivity ? workDigest([...(byTurn.get(m.sourceActivity.turnId)?.values() ?? [])]) : undefined;
         }
       }
-      const ownView = sharedConversation ? conversationFor(args.messages, speaker, undefined, workOf) : args.messages;
+      const said = withPlatformNotices(args.messages);
+      const ownView = sharedConversation ? conversationFor(said, speaker, undefined, workOf) : said;
       let messages = ownView;
       let deliveredMessages = args.deliveredMessages;
       let fork = false; // true → the adapter branches a NEW session id from `session`
@@ -3583,7 +3599,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const apiRail = !!resolvedAuth?.apiKey || (!resolvedAuth && (
         (profile.provider === 'claude' && !!process.env.ANTHROPIC_API_KEY) ||
         (profile.provider === 'codex' && !!process.env.OPENAI_API_KEY) ||
-        (profile.provider === 'opencode' && !!process.env[apiKeyEnv(credentialProvider(profile))])
+        (vendorModelHarness(profile.provider) && !!process.env[apiKeyEnv(credentialProvider(profile))])
       ));
       const remoteSubscriptionRail = isRemote(args.worldHandle.kind) && !apiRail;
       // ── Fork a prior agent (SPEC §10.5) ──────────────────────────────────────
@@ -3822,7 +3838,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             // OpenCode advertises ACP session/fork and resolves its own opaque
             // ids. Kimi and Grok currently do not; their native harnesses are not
             // admitted, and any historical profile uses the honest replay path.
-            if (profile.provider === 'opencode') {
+            // Freehand forks its own sessions too (`--karmax-fork`), from the
+            // host's copy wherever the turn runs (freehand.ts).
+            if (profile.provider === 'opencode' || profile.provider === 'freehand') {
               prepared = true;
             } else if (profile.provider !== 'kimi' && profile.provider !== 'grok') {
               if (remoteSubscriptionRail) {
@@ -3882,12 +3900,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             // a cleaned source, or a cross-provider jump): replay the source transcript
             // as context. NOT a native fork — flagged `native: false`.
             const srcView = (await store.getTask(spec.resumeFrom.taskId))?.lastView;
-            const srcMsgs = cut
-              ? (conversation!.agent === srcRole ? conversationFor(cut.kept, srcRole) : cut.kept)
-              : (srcView?.participants?.length && srcView.messages ? conversationFor(srcView.messages, srcRole) : undefined) ??
+            const srcMsgs = withPlatformNotices(cut
+              ? (conversation!.agent === srcRole ? conversationFor(withPlatformNotices(cut.kept), srcRole) : cut.kept)
+              : (srcView?.participants?.length && srcView.messages ? conversationFor(withPlatformNotices(srcView.messages), srcRole) : undefined) ??
               srcView?.transcripts?.find((t) => t.role === srcRole)?.messages ??
               (srcRole === 'do' ? srcView?.messages : undefined) ??
-              [];
+              []);
             // A source that never ran (an Avatar saved without running) has
             // no conversation yet: forking it starts from its prompt.
             const source = srcMsgs.length || srcRole !== 'do' ? undefined : (await store.getTask(spec.resumeFrom.taskId));
@@ -4560,6 +4578,20 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           try { harnessWorld = (await timed('login-sandbox.ready', () => loginSandboxOpening!)).world; }
           catch (error) { throw capacityFailure(error) ?? error; }
         }
+        // Sign-ins a person took back while this world slept: signed out before the agent works (wiki features/browser-extension § Sign-in handover).
+        if (!computerless) await taskHandovers().beforeTurn(args.taskId, () => ({ world, release: async () => {},
+          cdpUrl: isRemoteAgentWorld(world) ? WORLD_CDP_URL : (() => { try { return localTaskBrowserUrl(args.taskId); } catch { return 'http://127.0.0.1:0'; } })() }))
+          .catch((error) => console.warn(`[handover] ${args.taskId}: sign-outs not done:`, error instanceof Error ? error.message : error));
+        // Browsing through the task's person's computer (wiki features/browsing-relay): this turn's session for the proxy.
+        let relayNote = '';
+        if (!computerless && token && relayBrowser(profile.mcpConnections)) {
+          const warn = (error: unknown) => console.warn(`[relay] ${args.taskId}: no relay session this turn:`, error instanceof Error ? error.message : error);
+          try {
+            const session = await prepareRelaySession({ world, store, projectId: args.task.projectId, taskId: args.taskId, token, remote: remoteWorld });
+            session.written.catch(warn);
+            relayNote = relayPromptNote(session.mode);
+          } catch (error) { warn(error); }
+        }
         result = await runRuntimeTurn({ version: KARMAX_RUNTIME_PROTOCOL, input: {
           profile,
           world,
@@ -4569,7 +4601,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           deliveredMessages,
           fork,
           agent,
-          systemPrompt: systemPrompt + diskPromptNotice + skippedEnvNotice(skippedEnv) + (unreadyTools.length ? `\n\n${toolsUnavailableNotice(unreadyTools)}` : '') + (profile.mcpConnections?.some(id => id.startsWith('composio:')) ? '\nSelected app accounts (use list_connections and the connection tools; existing sharing permissions still apply): ' + profile.mcpConnections.filter(id => id.startsWith('composio:')).map(id => id.slice(9)).join(', ') : ''),
+          systemPrompt: systemPrompt + diskPromptNotice + relayNote + skippedEnvNotice(skippedEnv) + (unreadyTools.length ? `\n\n${toolsUnavailableNotice(unreadyTools)}` : '') + (profile.mcpConnections?.some(id => id.startsWith('composio:')) ? '\nSelected app accounts (use list_connections and the connection tools; existing sharing permissions still apply): ' + profile.mcpConnections.filter(id => id.startsWith('composio:')).map(id => id.slice(9)).join(', ') : ''),
           role: args.role,
           maxTurns: profile.maxTurns,
           ...(resolvedAuth ? { resolvedAuth } : {}),
@@ -4953,14 +4985,16 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
 
       // Where this turn left the session and the code, for a fork at its reply
       // ("Fork from here"). Best effort: without it the fork finds the turn by
-      // its reply's own record, and says which files it starts from.
-      if (result.session && result.finalActivity) {
+      // its reply's own record, and says which files it starts from. A turn on
+      // an API key has no session, but its agent and files are kept the same.
+      if (result.finalActivity) {
         const home = resolvedAuth?.configHome;
-        const point = currentSessionPoint(profile.provider, result.session, home, result.finalActivity.id);
+        const point = result.session ? currentSessionPoint(profile.provider, result.session, home, result.finalActivity.id) : undefined;
         const commits = computerless ? undefined : await timed('turn.commits', () => turnCommits(world)).catch(() => undefined);
         await saveTurnEnd(store, conversationTaskId, speaker, result.finalActivity.turnId, { provider: profile.provider,
           ...(profile.model ? { model: profile.model } : {}), ...(profile.effort ? { effort: profile.effort } : {}),
-          session: result.session, ...(home ? { home } : {}), ...(point ? { point } : {}), ...(commits ? { commits } : {}), endedAt: Date.now() })
+          ...(result.session ? { session: result.session } : {}), ...(home ? { home } : {}), ...(point ? { point } : {}),
+          ...(commits ? { commits } : {}), endedAt: Date.now() })
           .catch((error) => console.warn(`[karmax] could not keep where ${args.taskId}'s turn ended:`, error instanceof Error ? error.message : error));
       }
 
@@ -5611,6 +5645,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         }
         try {
           if (!(await owns()) || alreadyReleased) return;
+          await endHandovers(handle.id);
           if ((await store.taskMetadata(handle.id))?.lastView?.status === 'cancelled')
             await deps.resources?.discardTaskCandidates(handle.id, 'system:task-cancel');
           if (!(await owns())) return;
@@ -5672,6 +5707,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       };
       try {
         if (!(await valid())) return;
+        // Cancelled: the task has ended, and the sign-ins given to it with it.
+        await endHandovers(handle.id);
         let current = (await store.currentWorld(handle.id)) as WorldHandle;
         // A parked VM is already what this makes of a world: parking pushed its
         // branch, took its checkpoint, released its capacity and stopped every
@@ -6616,6 +6653,39 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           landingOwner: 'karmax',
         };
       };
+      /** Marks a reviewed draft pull request ready with the repository's App
+       * installation. When GitHub refuses, `why` names the permission it
+       * lacks, and where (the App's registration or its installation). */
+      const markDraftReady = async (ref: TaskPullRequest, nodeId: string,
+        inspection: Awaited<ReturnType<typeof inspectionFor>>): Promise<{ ready: true } | { ready: false; why: string }> => {
+        if (!inspection.connectionId)
+          return { ready: false, why: `its GitHub App is not installed on ${ref.slug}, and ${BRAND} never uses a person's GitHub account for this` };
+        let result: Awaited<ReturnType<GithubPrApi['markReadyForReview']>>;
+        try { result = await inspection.api.markReadyForReview(nodeId); }
+        catch (error) {
+          result = { ready: false, message: error instanceof Error ? error.message : String(error),
+            forbidden: error instanceof GithubApiError && [401, 403, 404].includes(error.status) };
+        }
+        if (result.ready) {
+          (await record(handle.id, 'github.pr.marked-ready', { ...ref, by: 'app', connectionId: inspection.connectionId }));
+          return { ready: true };
+        }
+        let missing = '';
+        if (result.forbidden) {
+          const connection = (await store.getGitConnection(inspection.connectionId));
+          const status = connection
+            ? (await deps.githubApp!.permissionStatus(connection).catch(() => undefined)) : undefined;
+          const pulls = status?.permissions.find((permission) => permission.key === 'pull_requests');
+          missing = !pulls ? ' It needs Pull requests: Read and write on this repository.'
+            : pulls.app !== 'write'
+              ? ` Its App registration lacks Pull requests: Read and write${status!.appSettingsUrl ? ` (${status!.appSettingsUrl})` : ''}.`
+              : pulls.installation !== undefined && pulls.installation !== 'write'
+                ? ` Its installation on ${connection!.accountLogin} has not approved Pull requests: Read and write${status!.installationSettingsUrl ? ` (${status!.installationSettingsUrl})` : ''}.`
+                : ' Its App holds Pull requests: Read and write, so GitHub refused for another reason.';
+        }
+        (await record(handle.id, 'github.pr.mark-ready-failed', { ...ref, detail: result.message }));
+        return { ready: false, why: `GitHub answered "${result.message}".${missing}` };
+      };
       // `brief` is for people: a line of each check's output, not its log.
       const ciFailureDetail = (ref: TaskPullRequest, readiness: GithubPullRequestReadiness, brief = false) => {
         const failures = (readiness.failedChecks ?? []).slice(0, 12).map((check) => {
@@ -7374,10 +7444,18 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                 ...(repairFingerprint('conflict') ? { fingerprint: repairFingerprint('conflict') } : {}) } } : {}),
             };
           }
+          // A reviewed draft is marked ready by tavya's GitHub App, never a
+          // person's account (#1202): the task's agent cannot (no `gh`
+          // login), and nothing a person decides is left in it.
           if (readiness?.draft) {
+            const marked = reviewCi ? undefined : (await markDraftReady(ref, live.nodeId, inspection));
+            if (marked?.ready) return {
+              status: 'waiting', prs: current, actorUserId,
+              detail: `${BRAND} marked pull request ${ref.slug}#${ref.number} ready for review; waiting for its checks.`,
+            };
             return {
               status: 'needs-human', prs: current, actorUserId,
-              detail: `Pull request ${ref.slug}#${ref.number} is a draft. Mark it ready for review on GitHub and retry, send it back to Do, or cancel it.`,
+              detail: `Pull request ${ref.slug}#${ref.number} is a draft${marked ? ` and ${BRAND} could not mark it ready: ${marked.why}` : ''}. Mark it ready for review on GitHub and retry, send it back to Do, or cancel it.`,
             };
           }
           if (readiness?.checks === 'FAILURE' || readiness?.checks === 'ERROR') {

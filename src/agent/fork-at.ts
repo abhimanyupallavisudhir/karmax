@@ -23,7 +23,8 @@ export interface TurnEnd {
   provider: Provider;
   model?: string;
   effort?: AgentSpec['effort'];
-  session: string;
+  /** None on a stateless rail (an API key's Messages or Responses loop). */
+  session?: string;
   home?: string;
   /** The last record the harness wrote (`lastSessionPoint`). */
   point?: string;
@@ -150,6 +151,9 @@ async function cutInto(opts: { provider: Provider; session: string; srcHome?: st
     publishLocalCodexHistory(opts.forkHome, { file: cut!.filename, content: cut!.content }, cut!.session);
     return cut!.session;
   }
+  // Freehand's model edits its own context, and a later edit may hold what
+  // came after the message (its own rewind keeps such edits): never cut.
+  if (opts.provider === 'freehand') throw new SessionCutError('Freehand edits its own context, so an earlier point of it is not kept');
   if (opts.provider !== 'opencode' || !validAcpSessionId(opts.session)) return undefined;
   // A cloud world's sessions are kept as exports. In a world on this machine
   // OpenCode keeps them in a database of its own; a cloud turn's control plane

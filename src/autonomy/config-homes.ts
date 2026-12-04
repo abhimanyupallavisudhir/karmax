@@ -344,7 +344,11 @@ export function mcpServerMap(spec: McpBaseline): Record<string, McpServerSpec> {
     out['chrome-devtools'] = {
       command: process.execPath,
       args: [launcher],
-      env: { KARMAX_CDP_MCP_VERSION: CHROME_DEVTOOLS_MCP_VERSION, KARMAX_CDP_PORT: String(DEFAULT_CDP_PORT) },
+      env: { KARMAX_CDP_MCP_VERSION: CHROME_DEVTOOLS_MCP_VERSION, KARMAX_CDP_PORT: String(DEFAULT_CDP_PORT),
+        // Browsing through the task's person's computer (wiki features/browsing-relay); the
+        // session file is the world's (relative to the agent's working directory, the world).
+        KARMAX_RELAY_PROXY: fileURLToPath(new URL('../relay/world-proxy.mjs', import.meta.url)),
+        KARMAX_RELAY_SESSION: '.karmax-injection/agent/relay/session.json' },
       // The custody marker is how a fill finds this task's browser (task-browser.ts);
       // Codex passes an MCP server only the variables it is told to.
       forwardEnv: [CUSTODY_ENV],

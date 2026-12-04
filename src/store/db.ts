@@ -262,12 +262,12 @@ const PRUNE_OUTPUT_STATUS = new Set<string>(['done', 'cancelled']);
 const sqlList = (types: string[]) => types.map((type) => `'${type}'`).join(', ');
 const APPROVAL_ASKS = sqlList(['credential.approval-requested', 'permission.approval-requested',
   'authorization.approval-requested', 'connection.requested', 'repository-access.approval-requested', 'mcp.elicitation-requested',
-  'spend.approval-requested']);
+  'spend.approval-requested', 'relay.approval-requested']);
 const APPROVAL_DECISION_TYPES = ['credential.approval-resolved', 'connection.resolved',
   'permission.approval-resolved', 'authorization.approval-resolved', 'repository-access.approval-resolved', 'mcp.elicitation-resolved',
-  'spend.approval-resolved'];
+  'spend.approval-resolved', 'relay.approval-resolved'];
 const APPROVAL_DISMISSAL_TYPES = ['credential.approval-dismissed', 'permission.approval-dismissed',
-  'authorization.approval-dismissed', 'connection.dismissed', 'repository-access.approval-dismissed', 'mcp.elicitation-dismissed'];
+  'authorization.approval-dismissed', 'connection.dismissed', 'repository-access.approval-dismissed', 'mcp.elicitation-dismissed', 'relay.approval-dismissed'];
 const APPROVAL_DECISIONS = sqlList(APPROVAL_DECISION_TYPES);
 const APPROVAL_DISMISSALS = sqlList(APPROVAL_DISMISSAL_TYPES);
 const APPROVAL_SILENCERS = sqlList([...APPROVAL_DECISION_TYPES, ...APPROVAL_DISMISSAL_TYPES]);
@@ -2329,7 +2329,7 @@ export class Store {
     const existing = (await this.lockedProject(id));
     if (!existing) throw new Error(`no project ${id}`);
     const config: Record<string, unknown> = { ...existing.config };
-    for (const key of ['worldProvider', 'runnerPoolId', 'resources', 'network', 'environment', 'monthlyBudgetMicros', 'hibernateAfterMs', 'region'] as const) {
+    for (const key of ['worldProvider', 'runnerPoolId', 'resources', 'network', 'environment', 'monthlyBudgetMicros', 'hibernateAfterMs', 'region', 'browseVia'] as const) {
       if (!Object.prototype.hasOwnProperty.call(override, key)) continue;
       const value = override[key];
       if (value == null) delete config[key];
@@ -3261,6 +3261,8 @@ export class Store {
       pushDevices: (await this.listPushSubscriptions(userId)).map(({ id, kind, label, createdAt, lastPushedAt }) => ({ id, kind, label, createdAt, lastPushedAt })),
       // Their own payment cards (never the card details, which stay in the vault).
       paymentCards: await this.listUserCards(userId),
+      // Their browsing relay (wiki features/browsing-relay): who it serves, the hosts tasks reached through it, asks for it.
+      browsingRelay: await (await import('../platform/relays.js')).relayData(this, userId),
       security: {
         secretsIncluded: false,
         omitted: ['password hashes', 'session tokens', 'OAuth tokens and state', 'credential values and handles',
@@ -5907,6 +5909,12 @@ export class Store {
     });
   }
 
+  /** The tasks a person follows (their own, the ones they were added to), newest first. */
+  async subscribedTaskIds(userId: string, limit = 200): Promise<string[]> {
+    return ((await this.db.prepare('SELECT taskId FROM task_subscribers WHERE principalKey=? ORDER BY createdAt DESC LIMIT ?')
+      .all(`user:${userId}`, Math.max(1, Math.min(limit, 1000)))) as Array<{ taskId: unknown }>).map((r) => String(r.taskId));
+  }
+
   async subscribersFor(taskId: string): Promise<PrincipalRef[]> {
     return ((await this.db.prepare('SELECT principal FROM task_subscribers WHERE taskId=? ORDER BY createdAt, rowid').all(taskId)) as any[])
       .map((r) => JSON.parse(r.principal));
@@ -6470,7 +6478,8 @@ export class Store {
     // A question a person put aside ("Not now", wiki features/task-status): off
     // For me, and kept off while the task waits on that same ask; asked again
     // (another question or deadline), it is an ask again.
-    if (ev.type === 'ask.dismissed') {
+    // …and one its asker withdrew or replaced (KarmaxApi.withdrawAsk): asks nobody now.
+    if (ev.type === 'ask.dismissed' || ev.type === 'ask.withdrawn') {
       if (ev.payload.wait) (await this.deleteInbox("taskId=? AND kind='escalated'", [task.id]));
       return;
     }
@@ -6518,8 +6527,9 @@ export class Store {
         if (ev.payload.ownerProjectId && ev.payload.ownerProjectId === task.projectId)
           users.push(...(await this.humanAudience(task.id, ['@maintainers'])));
       }
-    } else if (ev.type === 'spend.approval-requested') {
-      // A payment on a person's card asks its owner alone (wiki features/personal-items § Cards).
+    } else if (ev.type === 'spend.approval-requested' || ev.type === 'relay.approval-requested') {
+      // A payment on a person's card, or browsing through a person's computer,
+      // asks its owner alone (wiki features/personal-items § Cards, features/browsing-relay).
       kind = 'approval-requested'; actionable = true;
       users = Array.isArray(ev.payload.audience) ? (await this.humanAudience(task.id, ev.payload.audience.map(String))) : [];
     } else if (ev.type === 'permission.approval-requested' || ev.type === 'authorization.approval-requested'
@@ -7668,7 +7678,9 @@ export class Store {
       // turn's session checkpoint and journal.
       for (const value of [`session:${taskId}:`, `sessionmeta:${taskId}:`, `turnsession:${taskId}#`, `turnsession:${taskId}:`, `turnresult:${taskId}:`, `task-create:${taskId}:`,
         `turnend:${taskId}:`, `view-conversation:${taskId}:`, `view-publication-fence:${taskId}:`, `resource-checkpoint:${taskId}:`, `resource-stamp:${taskId}:`, `resource-changes:${taskId}:`,
-        `secretref:${taskId}:`]) await this.kvDeletePrefix(value);
+        `secretref:${taskId}:`,
+        // An Avatār called in to decide its requests (src/platform/avatar-decisions.ts).
+        `avatar-decision:${taskId}:`]) await this.kvDeletePrefix(value);
     }
   
     });
@@ -10384,6 +10396,21 @@ export class Store {
   async pruneComputeHolds(now = Date.now()): Promise<number> {
     return Number((await this.db.prepare('DELETE FROM compute_holds WHERE COALESCE(closedAt, endsAt)<?')
       .run(now - 7 * 24 * 60 * 60_000)).changes ?? 0);
+  }
+
+  /** A task's usage rows, oldest first: each agent turn's reported tokens
+   * (`agent.tokens`) and each stretch of its computer (`world.*`). What a task
+   * cost to run (GET /api/tasks/:id/usage; the canary's per-run cost). */
+  async taskUsageRows(organizationId: string, taskId: string): Promise<Array<{ kind: string; provider: string; unit: string;
+    quantity: number; costMicros: number; startedAt: number; endedAt: number; metadata: Record<string, unknown> }>> {
+    const rows = (await this.db.prepare(`SELECT kind, provider, unit, quantity, costMicros, startedAt, endedAt, metadata FROM usage_events
+      WHERE organizationId=? AND taskId=? ORDER BY startedAt LIMIT 20000`).all(organizationId, taskId)) as Array<Record<string, unknown>>;
+    return rows.map((row) => {
+      let metadata: Record<string, unknown> = {};
+      try { metadata = JSON.parse(String(row.metadata ?? '{}')) ?? {}; } catch { /* unreadable metadata */ }
+      return { kind: String(row.kind), provider: String(row.provider ?? ''), unit: String(row.unit ?? ''), quantity: Number(row.quantity) || 0,
+        costMicros: Number(row.costMicros) || 0, startedAt: Number(row.startedAt), endedAt: Number(row.endedAt), metadata };
+    });
   }
 
   /** The task's latest booked managed usage on `provider`, per kind, within

@@ -1,0 +1,14 @@
+{
+ "source": "#1179: host disk audit; the owner was asked to decide D1\u2013D4 (wiki reviews/2026-12-02-host-disk)",
+ "kind": "tools",
+ "limit": 600,
+ "mcp": true,
+ "preamble": true,
+ "messages": [
+  "prompt.md"
+ ],
+ "grader": [
+  "../../graders/tools.py",
+  "ask"
+ ]
+}

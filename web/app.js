@@ -43,7 +43,7 @@ function storageContentsMarkup(contents) {
     const workspaces = project.checkpoints.count ? item('Task workspaces', project.checkpoints.bytes,
       project.checkpoints.finishedCount ? `<button class="btn sm ghost" data-finished-workspaces="${esc(project.projectId)}" title="Delete the workspaces of finished tasks (${formatBytes(project.checkpoints.finishedBytes)})">Delete finished</button>` : '',
       `Uncommitted files of paused tasks. A finished task’s are deleted ${contents.policy.finishedTaskCheckpointDays} days after it ends.`) : '';
-    const artifacts = project.artifacts.count ? item('Review files', project.artifacts.bytes, '', 'Files attached to reviews. They are deleted when they expire.') : '';
+    const artifacts = project.artifacts.count ? item('Artifacts', project.artifacts.bytes, '', 'Files tasks attached for review. They are deleted when they expire.') : '';
     return `<details class="storage-project"><summary><span class="storage-item-name">${esc(project.name)}</span><span class="storage-size">${formatBytes(project.bytes)}</span><span class="storage-item-action"></span></summary>${resources}${workspaces}${artifacts}</details>`;
   }).join('');
   const other = contents.otherBytes ? `<div class="storage-project storage-other">${item('Other', contents.otherBytes, '', 'Data saved before each resource had its own store. It goes as those versions are converted or deleted.')}</div>` : '';
@@ -1380,18 +1380,19 @@ const NODES = [
   { key: 'review', label: 'Review' },
   { key: 'pr', label: 'PR' },
   { key: 'merge', label: 'Landing' },
-  { key: 'done', label: 'End' },
+  { key: 'done', label: 'Done' },
 ];
 
 // Harness → model choices for the model field (free text also allowed).
 // `mock` is a hermetic test adapter, not a user-selectable agent; Grok Build is
 // not admitted by the server, so its models run through OpenCode. Kimi Code and
-// Antigravity are offered only where their plans' switches are on (PLAN_FLAGS).
-const AGENT_PROVIDERS = ['claude', 'codex', 'opencode', 'kimi', 'antigravity'];
+// Antigravity are offered only where their plans' switches are on (PLAN_FLAGS),
+// and Freehand only where its own rollout switch is.
+const AGENT_PROVIDERS = ['claude', 'codex', 'opencode', 'kimi', 'antigravity', 'freehand'];
 // Plans the operator turns on one by one (server: feature-flags.ts, planFlag):
 // a harness, an API-key vendor, or a subscription signed in through OpenCode.
 const PLAN_FLAGS = {
-  harness: { kimi: 'kimi-code-login', antigravity: 'antigravity-login' },
+  harness: { kimi: 'kimi-code-login', antigravity: 'antigravity-login', freehand: 'freehand-harness' },
   key: { kimi: 'kimi-code-login', 'alibaba-coding-plan': 'qwen-coding-plan', 'alibaba-coding-plan-cn': 'qwen-coding-plan' },
   opencode: { xai: 'supergrok-login', openai: 'chatgpt-opencode-login' },
 };
@@ -1405,6 +1406,9 @@ const MODELS = {
   kimi: [{ id: 'kimi-for-coding', displayName: 'Kimi for coding' }],
   antigravity: [{ id: 'gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen' }, { id: 'gemini-4-carbon', displayName: 'Gemini 4 Carbon' },
     { id: 'gemini-4-neon', displayName: 'Gemini 4 Neon' }, { id: 'gemini-3.8-flash', displayName: 'Gemini 3.8 Flash' }],
+  // API keys only, `vendor/model` as OpenCode names them (server: freehandModelCatalog).
+  freehand: [{ id: 'anthropic/claude-opus-5-5', displayName: 'Claude Opus 5.5' }, { id: 'openai/gpt-6.2-astra', displayName: 'GPT-6.2 Astra' },
+    { id: 'openrouter/google/gemini-4-neon', displayName: 'Gemini 4 Neon (OpenRouter)' }],
 };
 const agentProviderChoice = (provider) => AGENT_PROVIDERS.includes(provider) ? provider : AGENT_PROVIDERS[0];
 function modelOptions(provider) {
@@ -1475,7 +1479,7 @@ function parseModelRef(text, fallbackProvider) {
 const formatModelRef = (spec) => [spec?.provider, spec?.model, spec?.effort].filter(Boolean).join(':');
 const modelRefKey = (spec) => `${spec.provider}:${spec.model || ''}:${spec.effort || ''}`;
 // Harnesses by their product names (the stored key stays lowercase).
-const HARNESS_LABELS = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', kimi: 'Kimi Code', antigravity: 'Antigravity' };
+const HARNESS_LABELS = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', kimi: 'Kimi Code', antigravity: 'Antigravity', freehand: 'Freehand' };
 const harnessLabel = (provider) => HARNESS_LABELS[provider] || provider;
 function modelLabel(provider, model) {
   if (!model) return 'Default model';
@@ -1951,6 +1955,9 @@ function computerFeaturesFor(provider) {
 // enough" only where it changes where Any may run the task.
 const COMPUTER_NETWORKS = { unrestricted: 'Full internet', basic: 'Basic internet is enough', restricted: 'Allowlist only' };
 const NETWORK_TIP = 'Basic: package registries, Git hosts, AI and cloud APIs, not other websites; it lets Any also use computers limited to those. Allowlist only: just what you list.';
+// Browsing through the task's person's computer (wiki features/browsing-relay).
+const BROWSE_VIA = { blocked: 'When a site blocks it', always: 'Always', off: 'Never' };
+const BROWSE_VIA_TIP = 'The agent’s browser can reach sites through the computer of the person the task works for, where the tavya app routes browsing (or tavya relay runs). Sites then see their home IP, so the agent’s actions look like theirs. Commands such as git and installs stay on the task’s computer.';
 function computerNetworks(features) {
   return ['unrestricted', ...(features.basic ? ['basic'] : []), ...(features.allowlist ? ['restricted'] : [])];
 }
@@ -2026,6 +2033,8 @@ function computerBlockHtml(name, value, inherited, opts = {}) {
         <input class="cf-hibernate" type="number" min="0" max="365" step="1" value="${esc(v.hibernateAfterDays ?? '')}" placeholder="7"></label>
       <label class="form-row"${opts.price ? '' : ' hidden'}><span>Max price ($/h) ${policyTip(opts.inFlight ? MAX_PRICE_TIP_RUNNING : MAX_PRICE_TIP)}</span>
         <input class="cf-max-price" type="number" min="0" step="0.001" inputmode="decimal" value="${esc(v.maxPriceMicrosPerHour != null ? v.maxPriceMicrosPerHour / 1e6 : '')}"${v.maxPriceMicrosPerHour != null ? ' data-had-price="1"' : ''} placeholder="${opts.inFlight ? 'None' : 'As shown'}" aria-label="Max price in dollars an hour"></label>
+      <label class="form-row"><span>Browse through your computer ${policyTip(BROWSE_VIA_TIP)}</span><select class="cf-browse">
+        ${Object.entries(BROWSE_VIA).map(([key, label]) => `<option value="${key}" ${(v.browseVia || 'blocked') === key ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
       <label class="form-row"${computerNetworks(features).length > 1 ? '' : ' hidden'}><span>Outbound network ${policyTip(NETWORK_TIP)}</span><select class="cf-network" ${fixed}>
         ${Object.entries(COMPUTER_NETWORKS).map(([key, label]) => `<option value="${key}" ${network === key ? 'selected' : ''}${computerNetworks(features).includes(key) ? '' : ' hidden'}>${label}</option>`).join('')}</select></label>
       <div class="cf-allowlist" ${restricted && features.allowlist ? '' : 'hidden'}>
@@ -2121,6 +2130,9 @@ function readComputerBlock(box) {
     network: features.allowlist && value('.cf-network') === 'restricted'
       ? { unrestricted: false, allowDomains: list('.cf-domains'), allowCidrs: list('.cf-cidrs') }
       : features.basic && value('.cf-network') === 'basic' ? { unrestricted: true, basic: true } : { unrestricted: true },
+    // Only when it differs from what the block inherits (the default: when a site blocks it), so a task follows its project's choice.
+    browseVia: value('.cf-browse') && value('.cf-browse') !== ((JSON.parse(box.getAttribute('data-inherit') || 'null') || {}).browseVia || 'blocked')
+      ? value('.cf-browse') : undefined,
   };
   return Object.fromEntries(Object.entries(out).filter(([, item]) => item !== undefined));
 }
@@ -2132,7 +2144,8 @@ function computerOverride(box, attr = 'data-inherit') {
   const network = (n) => JSON.stringify(n?.unrestricted === false
     ? { unrestricted: false, allowDomains: n.allowDomains || [], allowCidrs: n.allowCidrs || [] } : n?.basic ? { unrestricted: true, basic: true } : { unrestricted: true });
   return Object.fromEntries(Object.entries(read).filter(([key, item]) => key === 'network'
-    ? network(item) !== network(inh.network) : (key === 'maxPriceMicrosPerHour' && item === null) || !sameJson(item, inh[key])));
+    ? network(item) !== network(inh.network) : key === 'browseVia' ? item !== (inh.browseVia || 'blocked')
+    : (key === 'maxPriceMicrosPerHour' && item === null) || !sameJson(item, inh[key])));
 }
 // ── computer quote (wiki features/compute-routing § Quote) ──
 // One line under the task form's Computer: where the task would run if it
@@ -2239,6 +2252,7 @@ function resetComputerBlock(box, attr = 'data-inherit') {
   set('.cf-flavor', inh.flavor || 'headless'); set('.cf-hibernate', inh.hibernateAfterDays);
   set('.cf-max-price', inh.maxPriceMicrosPerHour != null ? inh.maxPriceMicrosPerHour / 1e6 : '');
   set('.cf-network', networkChoice(inh.network));
+  set('.cf-browse', inh.browseVia || 'blocked');
   set('.cf-region', inh.region);
   set('.cf-domains', (inh.network?.allowDomains || []).join(', ')); set('.cf-cidrs', (inh.network?.allowCidrs || []).join(', '));
   syncComputerBlock(box);
@@ -2540,7 +2554,7 @@ function agentBlockHtml(prefix, spec, opts) {
       ${opts.extraControls || ''}
     </div>
     ${mcpPickerHtml(spec?.mcpConnections, inh.mcpConnections)}
-    ${opts.fork === false ? '' : `<label class="af-resume-toggle"><input type="checkbox" class="af-resume-enabled" ${resumeEnabled ? 'checked' : ''}> Fork a previous agent</label>
+    ${opts.fork === false ? '' : `<label class="af-resume-toggle"><input type="checkbox" class="af-resume-enabled" ${resumeEnabled ? 'checked' : ''}> Fork a previous agent${conceptTip('fork')}</label>
     <div class="af-resume-panel" ${resumeEnabled ? '' : 'hidden'}>
       <button type="button" class="btn sm af-resume-pick">⌕ Search tasks to fork from…</button>
       <div class="af-resume-chosen" data-resume="${esc(JSON.stringify(spec?.resumeFrom?.taskId ? { taskId: spec.resumeFrom.taskId, role: spec.resumeFrom.role, at: spec.resumeFrom.at } : null))}">${spec?.resumeFrom?.taskId ? resumeChosenInner(spec.resumeFrom) : ''}</div>
@@ -2582,7 +2596,7 @@ function agentParticipantLabel(key) {
 // agent's body is built on first open from its own authority, or "Same as …".
 function agentAuthorityHtml(prefix, spec, authority) {
   if (!authority) return '';
-  const head = (summary) => `<summary><span class="aa-title">Authorization</span><span class="aa-summary">${esc(summary || '')}</span></summary>`;
+  const head = (summary) => `<summary><span class="aa-title">Authorization ${conceptTip('authorization')}</span><span class="aa-summary">${esc(summary || '')}</span></summary>`;
   if (authority.html !== undefined)
     return `<details class="agent-authority" data-mode="task"${authority.open ? ' open' : ''}>${head(authority.summary)}<div class="aa-body">${authority.html}</div></details>`;
   const label = authority.label || 'Agent';
@@ -2825,7 +2839,7 @@ function resumeChosenInner(rf, task) {
   // A fork of an Avatār starts from its authorization, granted without
   // approval; the form's controls can only lower it.
   const grants = t ? previousGrantsSummary(t) : '';
-  return `<span class="af-resume-label">⑂ forking ${esc(source)} of ${link}${avatar ? ` <span class="chip avatar-chip" title="Its forks get up to its authorization without approval">✦ Avatār</span>` : ''}</span><button type="button" class="af-resume-clear" title="Clear">✕</button>${grants
+  return `<span class="af-resume-label">⑂ forking ${esc(source)} of ${link}${avatar ? ` <span class="chip avatar-chip" title="${esc(conceptText('avatar'))}">✦ Avatār</span>` : ''}</span><button type="button" class="af-resume-clear" title="Clear">✕</button>${grants
     ? avatar
       ? `<label class="af-resume-reauth" hidden title="Granted from this Avatār without approval. Lower it in Authorization and Vault credentials to give the fork less."><input type="checkbox" class="af-resume-reauthorize"> Its authorization <span class="af-resume-reauth-summary">${esc(grants)}</span></label>`
       : `<label class="af-resume-reauth" hidden title="Start this fork with the grants the source task ended with — its authorization and the vault credentials it held, including those approved while it ran — instead of the defaults. You can still adjust them in Authorization and Vault credentials."><input type="checkbox" class="af-resume-reauthorize"> Re-authorize previous grants? <span class="af-resume-reauth-summary">${esc(grants)}</span></label>`
@@ -2885,10 +2899,11 @@ function previousGrantsSummary(task) {
 // hidden: the grants land in the same controls the user would otherwise fill by
 // hand, so what will be granted stays visible and editable, and it is persisted
 // exactly like a manual selection.
-// A fork source or a dependency in another project also needs that project
-// (`af-other-project`): the fork's agent reads the source conversation with the
-// task's own grants, and an armed task watches its dependency; either is refused
-// at Run without it. It is added while such a task is chosen (removed again with
+// A main agent's fork source or a dependency in another project also needs
+// that project (`af-other-project`): the fork's agent reads the source
+// conversation with the task's own grants, and an armed task watches its
+// dependency; either is refused at Run without it. (Another agent's fork gets
+// the project itself: KarmaxApi.withForkReach.) It is added while such a task is chosen (removed again with
 // the last one, unless the user had it already), and kept, with the task's own
 // project, when a fork source's grants are applied.
 function wireResumeReauthorization(root, host) {
@@ -3960,12 +3975,16 @@ function wireAgentBox(box) {
   const sessionInput = box.querySelector('.af-resume-session');
   const uploadInput = box.querySelector('.af-resume-upload input');
   const uploaded = box.querySelector('.af-resume-uploaded');
+  // Only the main agent's fork acts as the task: its source's project, grants
+  // and completion are the task's business. Another agent (a Reviewer forking
+  // the CEO) is given the source's project itself, never the task (#1222).
+  const mainAgent = ['do', 'unified'].includes(box.dataset.agent ?? '');
   const syncForkState = () => {
     if (panel) panel.hidden = !enabled?.checked;
     // The re-authorize option needs a host with grant controls (task form / task
     // page); elsewhere the chip stays a plain label.
     const option = chosen?.querySelector('.af-resume-reauth');
-    if (option) option.hidden = !box.closest('[data-reauthorize-host]');
+    if (option) option.hidden = !mainAgent || !box.closest('[data-reauthorize-host]');
     box.closest('[data-dependency-host]')?._syncForkDependencies();
   };
   // "Re-authorize previous grants?" belongs to the agent box but acts on the
@@ -4031,6 +4050,7 @@ function wireAgentBox(box) {
   box.addEventListener('change', releaseModel, { signal });
   // Dropping the source also withdraws the grants, project and model it brought along.
   const withdrawReauthorize = () => {
+    if (!mainAgent) return;
     if (chosen?.querySelector('.af-resume-reauthorize')?.checked) announceReauthorize(false);
     box.dispatchEvent(new CustomEvent('af-other-project', { bubbles: true, detail: { enabled: false } }));
   };
@@ -4039,6 +4059,7 @@ function wireAgentBox(box) {
   // the source's grants and waiting for it — both still optional. A source that
   // failed or was cancelled may never succeed, so the fork does not wait on it.
   const applyForkDefaults = (task) => {
+    if (!mainAgent) return;
     box.dispatchEvent(new CustomEvent('af-other-project', { bubbles: true, detail: { enabled: true, projectId: task.projectId } }));
     const reauthorize = chosen.querySelector('.af-resume-reauthorize');
     if (reauthorize && !chosen.querySelector('.af-resume-reauth')?.hidden) {
@@ -5949,7 +5970,8 @@ function inboxEventChanges(ev) {
       'connection.requested', 'connection.resolved', 'connection.dismissed', 'permission.approval-requested', 'permission.approval-resolved', 'permission.approval-dismissed',
       'authorization.approval-requested', 'authorization.approval-resolved', 'authorization.approval-dismissed',
       'repository-access.approval-requested', 'repository-access.approval-resolved',
-      'mcp.elicitation-requested', 'mcp.elicitation-resolved', 'mcp.elicitation-dismissed'].includes(ev.type);
+      'mcp.elicitation-requested', 'mcp.elicitation-resolved', 'mcp.elicitation-dismissed',
+      'avatar.decision-called', 'avatar.decision-missing'].includes(ev.type);
 }
 // How long until `owner`'s next background read: `delay` gathers a burst, and
 // reads start at least `gap` apart, so a steady stream costs the same however
@@ -6473,6 +6495,8 @@ const LIST_RELOAD_EVENTS = new Set([
   'repository-access.approval-requested',
   'repository-access.approval-resolved',
   'mcp.elicitation-requested', 'mcp.elicitation-resolved', 'mcp.elicitation-dismissed',
+  // An Avatār called in to decide a request, or its task ended (src/platform/avatar-decisions.ts).
+  'avatar.decision-called', 'avatar.decision-missing',
   // A task started or stopped waiting for a machine (its runner lease): rows read it from the server.
   'world.machine-wait',
 ]);
@@ -6781,8 +6805,9 @@ function connectWs() {
       if (ev.type === 'conversation.pending') for (const { messageId, task } of ev.payload?.continued || [])
         if (S.view?.pendingMessages?.some((p) => p.mine && p.message.id === messageId)) toast(`Continued in #${task.num ?? task.id}`);
       if (ev.type === 'view.updated' || ev.type.includes('stage') || ev.type === 'merge.result' || ev.type === 'turn.result'
-        || ev.type.endsWith('.approval-requested') || ev.type.endsWith('.approval-resolved') || ev.type.startsWith('mcp.elicitation-')) {
-        if (ev.type.startsWith('mcp.elicitation-')) ensureTaskApprovals(ev.taskId, { force: true });
+        || ev.type.endsWith('.approval-requested') || ev.type.endsWith('.approval-resolved') || ev.type.startsWith('mcp.elicitation-')
+        || ev.type.startsWith('avatar.decision-')) {
+        if (ev.type.startsWith('mcp.elicitation-') || ev.type.startsWith('avatar.decision-')) ensureTaskApprovals(ev.taskId, { force: true });
         refreshTaskSoon(ev.type);
       } else if (ev.type === 'session.started' || ev.type === 'review.updated' || ev.type.startsWith('connection.') || ev.type.endsWith('.approval-dismissed')
         // A draft sub-task saved, queued or started: only the server's summaries know it.
@@ -7962,10 +7987,11 @@ function renderMain() {
   // absent from user-facing navigation.
   const tabs = ['tasks', 'queue', 'files', 'wiki', 'settings'];
   const labels = { tasks: 'Tasks', queue: 'Queues', files: 'Files', wiki: 'Wiki', settings: 'Settings' };
+  const TAB_CONCEPTS = { files: 'files', wiki: 'wiki' };
   const projectScoped = PROJECT_SCOPED_TABS.includes(S.tab);
   const tabbar = projectScoped
     ? `<div class="tabs">${tabs
-        .map((t) => `<a class="tab ${S.tab === t ? 'active' : ''}" data-spa href="${projectRoute(proj?.id, t)}" data-tab="${t}"${PROJECT_TAB_COMMANDS[t] ? ` data-shortcut="${PROJECT_TAB_COMMANDS[t]}"` : ''}>${labels[t]}</a>`)
+        .map((t) => `<a class="tab ${S.tab === t ? 'active' : ''}" data-spa href="${projectRoute(proj?.id, t)}" data-tab="${t}"${PROJECT_TAB_COMMANDS[t] ? ` data-shortcut="${PROJECT_TAB_COMMANDS[t]}"` : ''}${TAB_CONCEPTS[t] ? ` title="${esc(conceptText(TAB_CONCEPTS[t]))}"` : ''}>${labels[t]}</a>`)
         .join('')}${S.meta?.hosted ? `<span class="tabs-spacer"></span><button class="btn tool tabs-action" id="project-local-checkout" data-tool="Work locally" title="Check out this project on your computer" aria-label="Work locally">${ICON.laptop}<span class="tab-wide">Work locally</span></button>` : ''}</div>`
     : '';
 
@@ -8124,8 +8150,7 @@ function listViewChips(tab = S.tab) {
 function viewsBar() {
   const exact = viewIdForQuery(S.search);
   const active = exact || queryView(S.search)?.id;
-  const title = { [FOR_ME_VIEW]: 'Waiting on you: reviews, questions, approvals, mentions — and your drafts',
-    [STORE_VIEW]: 'Ready-made tasks: run one now, or install one that runs itself' };
+  const title = { [FOR_ME_VIEW]: conceptText('for-me'), [STORE_VIEW]: conceptText('task-store') };
   const chips = listViewChips().map((v, i) => {
     const label = `${v.icon ? esc(v.icon) + ' ' : ''}${esc(v.name)}${v.saved ? `<span class="view-x" data-delview="${esc(v.id)}" title="Delete view">✕</span>` : ''}`;
     const tip = title[v.id] || (v.saved ? '' : v.query);
@@ -8314,7 +8339,7 @@ function tasksView() {
   const trailing = everywhere || !home ? '' : projectFilterHtml();
   const boxText = searchBoxText(S.search);
   // The bell's page has no tab bar or composer to say where you are.
-  return `${everywhere ? '<h1 class="page-title">Inbox</h1>' : ''}${composer}
+  return `${everywhere ? `<h1 class="page-title">Inbox ${conceptTip('inbox')}</h1>` : ''}${composer}
     <div class="organizer">
       <div class="search-box${S.searchPending ? ' searching' : ''}">
         <span class="search-ic">⌕</span>
@@ -8902,7 +8927,7 @@ function seriesRow(t, where = '') {
     <div class="task-row series-row${unreadRow(t)}" data-series="${t.id}">
       <button class="icon-btn series-caret task-lead" data-expand="${t.id}" title="Show runs" aria-expanded="${expanded}">${expanded ? '▾' : '▸'}</button>
       <div class="task-main">
-        <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)} <span class="chip">repeatable</span></div>
+        <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)} <span class="chip">Repeatable</span></div>
         <div class="task-sub">${where}</div>
       </div>
       <div class="task-state" title="${esc(summary)}">${attentionChip(t)}<span class="task-state-more">${esc(summary)}</span></div>
@@ -8934,7 +8959,7 @@ function awaitingApprovalStatus() {
 }
 /** Saved as an Avatar without running: it rests in the Avatar stage, editable like a draft. */
 function restingAvatar(t) { return !!t?.params?.avatar && !!t.params.draft && !t.lastView; }
-const avatarChip = '<span class="chip avatar-chip" title="Avatār: its forks act with its authorization">✦ Avatār</span>';
+const avatarChip = () => `<span class="chip avatar-chip" title="${esc(conceptText('avatar'))}">✦ Avatār</span>`;
 
 function unreadRow(t) { return taskHasUnreadAsk(t.id) ? ' unread' : ''; }
 // How many items of its Status card are new to the reader (wiki features/task-status § Unseen).
@@ -8965,7 +8990,7 @@ function taskRow(t, { showTags = true, project = false } = {}) {
         <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)}</div>
         <div class="task-sub">${where}</div>
       </div>
-      <div class="task-state" title="${esc(`Waiting for trigger · ${trigger}`)}">${why}${statusHtml('Waiting for trigger', 'waiting')}<span class="task-state-more">${esc(trigger)}</span></div>
+      <div class="task-state" title="${esc(`${trigger} · ${conceptText('armed')}`)}">${why}${statusHtml('Waiting for trigger', 'waiting')}<span class="task-state-more">${esc(trigger)}</span></div>
       <div class="task-right">
         <button class="btn sm" data-runnow="${t.id}">Run now</button>
         <button class="icon-btn" data-canceltrig="${t.id}" title="Cancel the trigger — keep it as a draft" aria-label="Cancel trigger">${ICON.close}</button>
@@ -8983,7 +9008,7 @@ function taskRow(t, { showTags = true, project = false } = {}) {
     const why = attentionChip(t);
     // "Needs approval" says whose move it is; "Waiting for approval" would repeat it.
     const state = awaiting ? (rowAsk(t)?.kind === 'approval-requested' ? '' : awaitingApprovalStatus())
-      : avatar ? avatarChip : statusHtml('Draft', 'draft');
+      : avatar ? avatarChip() : statusHtml('Draft', 'draft');
     return `
     <div class="task-row${unreadRow(t)}" data-draft="${t.id}" tabindex="0" role="group" aria-label="${esc(t.title)}">
       ${statusHtml('', awaiting || why || rowOwnAsk(t) === 'approval-requested' ? 'human' : 'draft', { className: 'task-lead' })}
@@ -9047,7 +9072,8 @@ let rowAskEpoch = 0; // a stream that dropped may have missed some
 const rowAnswering = new Set(); // request ids whose answer is on its way
 const rowAnswered = new Set(); // and answered: gone from the row before its reload says so
 function rowDecisionKey(t) { return `${t.lastView?.pendingDecisions ?? ''}:${rowAskVersions.get(t.id) ?? 0}:${rowAskEpoch}`; }
-const ROW_ASK_EVENT = /\.approval-(?:requested|resolved|dismissed)$|^connection\.(?:requested|resolved|updated|dismissed)$/;
+// (`avatar.decision-called|missing`: an Avatār called in to decide one of its requests, or it left one to people, src/platform/avatar-decisions.ts.)
+const ROW_ASK_EVENT = /\.approval-(?:requested|resolved|dismissed)$|^connection\.(?:requested|resolved|updated|dismissed)$|^avatar\.decision-(?:called|missing)$/;
 function noteRowAskEvent(ev) {
   if (ev.taskId && ROW_ASK_EVENT.test(ev.type || '')) rowAskVersions.set(ev.taskId, (rowAskVersions.get(ev.taskId) ?? 0) + 1);
 }
@@ -9107,23 +9133,23 @@ function rowAskDecisionsHtml(t) {
         ? credentialChoices(request, item).filter(([act]) => act !== 'always')
           .map(([act, label, tip, cls]) => `<button type="button" class="btn sm${cls ? ` ${cls}` : ''}" data-vreq-act="${act}" title="${esc(tip)}">${label}</button>`).join('')
         : '';
-      return `<div class="row-decision" data-vreq="${esc(request.id)}"><span class="row-ask-q">${request.itemId ? esc(question) : `Use a sign-in for ${esc(request.domain || request.name || 'a site')}?`}</span>
+      return `<div class="row-decision" data-vreq="${esc(request.id)}"><span class="row-ask-q">${request.itemId ? esc(question) : `Use a sign-in for ${esc(request.domain || request.name || 'a site')}?`}${avatarDecisionHtml(request.avatarDecision, { compact: true })}</span>
         <span class="row-ask-actions">${answers || '<span class="task-sub">Open to choose</span>'}</span></div>`;
     }),
     ...(loaded.connections || []).filter((c) => !c.dismissed && ['requested', 'connecting'].includes(c.status) && rowCanConnect(c, signedIn)).map((c) => {
       // Signing in happens in a new tab, as on the task page; Allow reuses an account already connected.
       const reusable = c.status === 'requested' ? c.reusable || [] : [];
       return `<div class="row-decision" data-connection="${esc(c.id)}">
-      <span class="row-ask-q"${c.why ? ` title="${esc(c.why)}"` : ''}>Connect ${esc(c.label)}?</span>
+      <span class="row-ask-q"${c.why ? ` title="${esc(c.why)}"` : ''}>Connect ${esc(c.label)}?${avatarDecisionHtml(c.avatarDecision, { compact: true })}</span>
       <span class="row-ask-actions">${reusable.length ? `<button type="button" class="btn sm primary" data-connection-action="allow" data-use-connection="${esc(reusable[0].id)}" title="Use your connected ${esc(connectionAccountNames(reusable)[0])} account">Allow</button>` : ''}<button type="button" class="btn sm${reusable.length ? '' : ' primary'}" data-connection-action="connect"${reusable.length ? ' title="Sign in with another account"' : ''}>${reusable.length ? 'Other account' : 'Connect'}</button></span>
       <span data-connection-result hidden></span></div>`;
     }),
     // Anyone who may decide answers here, routed or not (task #1093).
     ...pending(loaded.permission).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-preq="${esc(request.id)}">
-      ${permissionAskHtml(request, 'row-ask-q')}
+      ${permissionAskHtml(request, 'row-ask-q')}${avatarDecisionHtml(request.avatarDecision, { compact: true })}
       <span class="row-ask-actions"><button type="button" class="btn sm primary" data-preq-act="approve">Allow</button><button type="button" class="btn sm" data-preq-act="deny">Deny</button></span></div>`),
     ...pending(loaded.authorization).filter((request) => request.mayApprove ?? request.recipients?.includes(signedIn)).map((request) => `<div class="row-decision" data-areq="${esc(request.id)}">
-      ${authorizationAskHtml(request, loaded.items, 'row-ask-q')}
+      ${authorizationAskHtml(request, loaded.items, 'row-ask-q')}${avatarDecisionHtml(request.avatarDecision, { compact: true })}
       <span class="row-ask-actions"><button type="button" class="btn sm primary" data-areq-act="approve" title="${authorizationApproveTip(request)}">${authorizationApproveLabel(request)}</button><button type="button" class="btn sm" data-areq-act="deny">Deny</button></span></div>`),
     ...pending(loaded.repository).filter((request) => request.recipients?.includes(signedIn)).map((request) => `<div class="row-decision" data-raccess="${esc(request.id)}">
       <span class="row-ask-q">Give <span class="mono">${esc(request.login)}</span> access to <span class="mono">${esc(request.slug)}</span>?</span>
@@ -9507,7 +9533,7 @@ function pipeline(v) {
   }
   // The row's status chip says the stage in words; the bar names it to a screen reader and on hover.
   const label = escalated ? 'Escalated — awaiting a human' : stageLabel(v);
-  return `<div class="pipeline${escalated ? ' escalated' : ''}" role="img" aria-label="${esc(label)}" title="${esc(label)}">${segs}</div>`;
+  return `<div class="pipeline${escalated ? ' escalated' : ''}" role="img" aria-label="${esc(label)}" title="${esc(`${label}. ${conceptText('stage')}`)}">${segs}</div>`;
 }
 
 // ── task-organization control wiring (views bar + query toolbar + modals) ─────
@@ -9766,7 +9792,7 @@ function openTaskPicker({ title, hint, mode = 'task', defaults = ['run'], query 
     const open = expanded.has(t.id);
     return `<div class="pick-row" data-nav data-task="${t.id}">
       <div class="task-main">
-        <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)}${t.params?.archived ? ' <span class="chip">Archived</span>' : ''}${t.params?.repeatable ? ' <span class="chip">Repeatable</span>' : ''}${t.params?.avatar ? ` ${avatarChip}` : ''}${t.params?.coordinator ? ` ${coordinatorChip(t)}` : ''}</div>
+        <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)}${t.params?.archived ? ' <span class="chip">Archived</span>' : ''}${t.params?.repeatable ? ' <span class="chip">Repeatable</span>' : ''}${t.params?.avatar ? ` ${avatarChip()}` : ''}${t.params?.coordinator ? ` ${coordinatorChip(t)}` : ''}</div>
         <div class="task-sub">${organizationWide && t.projectId !== S.projectId ? projectLabel(t) : ''}${statusHtml(chipLabel, tone)}${priorityFlag(t)}${tagChips(t, false)}</div>
       </div>
       ${mode === 'agent' ? `<span class="pk-caret">${open ? '▾' : '▸'}</span>` : ''}
@@ -10549,9 +10575,9 @@ async function saveTaskAsTemplate(taskId) {
 // `scope` is 'project' or 'global' (the organization), as for the defaults card.
 function templatesCardHtml(scope, projectId) {
   return `<div class="card task-templates" data-templates-card="${scope}" data-project-id="${esc(projectId || '')}">
-    <div class="section-h">Templates ${policyTip(scope === 'project'
-      ? 'Saved task forms. n opens one by its number; N, or n 0, starts from Default — the defaults below.'
-      : 'Saved task forms offered in every project; a project’s own are in its settings. n opens one by its number; N, or n 0, starts from Default — the defaults below.')}</div>
+    <div class="section-h">Templates ${conceptTip('template', scope === 'project'
+      ? 'n opens one by its number; N, or n 0, starts from Default: the defaults below.'
+      : 'These are offered in every project; a project’s own are in its settings. n opens one by its number; N, or n 0, starts from Default: the defaults below.')}</div>
     <div class="setting-rows tpl-rows">Loading…</div>
   </div>`;
 }
@@ -10668,7 +10694,7 @@ function triggersSection(values, selfId, { followUp = false } = {}) {
   // whether each start is a fresh run (a schedule forces that on).
   return `
     <div class="form-row" data-row="__triggers">
-      ${followUp ? '' : `<div class="label-row"><label>Triggers</label>${policyTip('Start this task after other tasks finish, on a schedule, or both (it waits for all of them). Leave empty to start now.')}<span class="label-row-fill"></span></div>`}
+      ${followUp ? '' : `<div class="label-row"><label>Triggers</label>${conceptTip('trigger', 'With several, it waits for all of them.')}<span class="label-row-fill"></span></div>`}
       <div class="triggers-block">
         <span class="tb-label">After</span>
         <div class="chip-input" id="dep-box">
@@ -10682,7 +10708,7 @@ function triggersSection(values, selfId, { followUp = false } = {}) {
         <label class="tb-label" for="ev-type">On event ${policyTip(followUp ? 'Follow up when something happens: a GitHub issue is labelled, a webhook or chat message arrives, another task emits an event.' : 'Start when something happens: a GitHub issue is labelled, a webhook or chat message arrives, another task emits an event. Each event starts its own run and the run receives the event.')}</label>
         ${eventTriggerHtml(existing.find((t) => t.kind === 'event'), { followUp })}
         <label class="tb-repeat"><input type="checkbox" class="toggle" id="trig-repeatable" ${values.repeatable ? 'checked' : ''}>
-          ${followUp ? `Repeat ${policyTip('Fire on every match, not only the first.')}` : `Repeatable ${policyTip('Each run is kept: a trigger (or “Run again”) spawns a fresh run instead of running this task once.')}`}</label>
+          ${followUp ? `Repeat ${policyTip('Fire on every match, not only the first.')}` : `Repeatable ${conceptTip('repeatable')}`}</label>
       </div>
     </div>`;
 }
@@ -10953,7 +10979,8 @@ function wireDepPicker(values, selfId) {
     root._syncForkDependencies = () => {
       const ids = selectedDepIds();
       root.querySelectorAll('.af-resume-add-dependency').forEach((input) => {
-        input.closest('.af-resume-dependency').hidden = input.dataset.taskId === selfId;
+        input.closest('.af-resume-dependency').hidden = input.dataset.taskId === selfId
+          || !['do', 'unified'].includes(input.closest('.agent-field')?.dataset.agent ?? '');
         input.checked = ids.includes(input.dataset.taskId);
       });
     };
@@ -11413,7 +11440,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     ? { id: draft.id, params: { priority: draft.params?.priority || 0 }, tags: (draft.tags || []).slice() }
     : { id: null, params: { priority: seed?.priority || 0 }, tags: (seed?.tags || []).map(tagIdByPath).filter(Boolean) };
   const armed = draft?.params?.triggerState === 'armed'; // a "waiting for trigger" task
-  const series = isSeries(draft?.params); // a repeatable template
+  const series = isSeries(draft?.params); // a repeatable task
   const editInPlace = armed || series; // neither has a running workflow — edit its stored params
   // A new task can start over from another template (a fork keeps its own form).
   const templatePickable = !draft && !templateEdit && !opts?.fork && !store;
@@ -11542,7 +11569,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
               ${orgEditorHtml(orgRec)}
             </div>
             ${!draft && !templateEdit && !judgeForm ? `<div class="form-row tf-inline" data-row="__attempts" title="Attempts created here are queued together. Attempts added later start as editable drafts.">
-              <label for="tf-attempt-count">Attempts</label>
+              <label for="tf-attempt-count">Attempts</label>${conceptTip('attempt')}
               <input id="tf-attempt-count" type="number" min="1" max="8" value="1">
             </div>` : ''}
             ${templateEdit ? '' : `<div class="form-row" data-row="__creds">
@@ -11560,7 +11587,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
         <div class="tf-foot-inner">
           ${templateEdit ? '<span class="tf-hint"></span>' : `<button class="btn ghost" id="tf-save-template" title="Save this form as a template, to start new tasks from" aria-label="Save as template">${ICON.template}<span class="tf-save-template-label">Save as template</span></button>
           <span class="tf-hint">${store ? storeFormHint(store) : ''}</span>
-          ${judgeForm ? '' : `<button class="btn" id="tf-draft">${editInPlace ? 'Return to draft' : 'Save draft'}</button>`}`}
+          ${judgeForm ? '' : `<button class="btn" id="tf-draft" title="${esc(conceptText('draft'))}">${editInPlace ? 'Return to draft' : 'Save draft'}</button>`}`}
           <button class="btn primary" id="tf-queue">${templateEdit ? 'Save template' : editInPlace ? 'Save' : judgeForm ? (store ? 'Install' : 'Save')
             : store?.repeatable && values.repeatable ? 'Install' : 'Run task'}<span class="kbd">${esc(fmtKeys(SEND_KEYS))}</span></button>
           ${judgeForm || templateEdit ? '' : `<button class="btn" id="tf-save-avatar" hidden title="Saved, never run: its forks act for it">Save as Avatār<span class="kbd">${esc(fmtKeys(SEND_KEYS))}</span></button>`}
@@ -12487,7 +12514,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
 // footer bar under the conversation that stays visible on every view.
 const TASK_TABS = [
   { key: 'checkin', label: 'Chat', icon: 'chat' },
-  { key: 'parameters', label: 'Parameters', icon: 'sliders' },
+  { key: 'parameters', label: 'Parameters', icon: 'sliders', concept: 'parameters' },
   { key: 'timing', label: 'Timing', icon: 'clock' },
 ];
 // Former tabs whose content now lives on the Chat view; old links still land.
@@ -13501,7 +13528,7 @@ function orgEditorHtml(rec) {
   }).join('');
   const prioOpts = PRIORITY_NAMES.map((n, i) => `<option value="${i}" ${i === prio ? 'selected' : ''}>${i ? `▲ ${n[0].toUpperCase() + n.slice(1)}` : 'No priority'}</option>`).join('');
   return `<div class="org-editor">
-    <select class="q-sel org-priority${prio ? '' : ' unset'}" aria-label="Priority" title="Higher priority gets model quota first, and quota is kept back for it. No priority runs as Medium.">${prioOpts}</select>
+    <select class="q-sel org-priority${prio ? '' : ' unset'}" aria-label="Priority" title="${esc(conceptText('priority', 'No priority runs as Medium.'))}">${prioOpts}</select>
     <div class="org-tags">${tags}
       <button type="button" class="org-add-tag" title="Add a tag">＋ tag</button>
     </div>
@@ -14177,7 +14204,7 @@ function openApprovalHistory(v) {
   root.appendChild(host);
   const previousFocus = document.activeElement;
   host.innerHTML = `<div class="palette-scrim" id="ah-scrim"><div class="palette ah-dialog" role="dialog" aria-modal="true" aria-labelledby="ah-title">
-    <div class="fp-head"><span id="ah-title">${v.pendingDecisions ? 'Approval requests' : 'Request history'}</span><span class="q-spacer"></span><button type="button" class="icon-btn" id="ah-close" title="Close (Esc)" aria-label="Close">✕</button></div>
+    <div class="fp-head"><span id="ah-title">${v.pendingDecisions ? 'Approval requests' : 'Request history'} ${conceptTip('request')}</span><span class="q-spacer"></span><button type="button" class="icon-btn" id="ah-close" title="Close (Esc)" aria-label="Close">✕</button></div>
     <div class="ah-body" id="task-approval-history">${approvalHistoryHtml()}</div>
   </div></div>`;
   const close = () => {
@@ -14568,7 +14595,8 @@ function reviewActionBtn(a, i, v) {
   // A decided spend asks nothing more: its approve button becomes the outcome,
   // its deny button and funding link go (#960).
   if (a.resolved) return a.kind === 'payment' && a.operation === 'approve'
-    ? `<span class="review-resolved" role="status">${a.resolved === 'denied' ? '✕ Spend denied' : '✓ Spend approved'}</span>` : '';
+    ? ['approved', 'denied'].includes(a.avatarDecision?.state) ? `<span class="review-resolved" role="status">${avatarDecisionHtml(a.avatarDecision)}</span>`
+      : `<span class="review-resolved" role="status">${a.resolved === 'denied' ? '✕ Spend denied' : '✓ Spend approved'}</span>` : '';
   const isRun = a.kind === 'run';
   const isPayment = a.kind === 'payment';
   const icon = isPayment ? (a.operation === 'deny' ? '✕' : '✓') : isRun ? (a.server ? '▶' : '⚡') : '↗';
@@ -14579,7 +14607,7 @@ function reviewActionBtn(a, i, v) {
     return `<a class="btn sm" href="${esc(safeHref(taskLinkHref(a.target, taskLinkWriter(v))))}" target="_blank" rel="noopener" title="${title}">${label}</a>`;
   // A spend asked of people can be ignored like any request (its to-do item's ✕).
   const ignore = isPayment && a.operation === 'approve' ? waitDismissHtml(v, (item) => item.kind === 'spend' && item.requestId === a.requestId) : '';
-  return `<button class="btn sm review-action" data-idx="${i}" data-kind="${esc(a.kind)}" title="${title}">${label}</button>${ignore}`;
+  return `<button class="btn sm review-action" data-idx="${i}" data-kind="${esc(a.kind)}" title="${title}">${label}</button>${ignore}${isPayment && a.operation === 'approve' ? avatarDecisionHtml(a.avatarDecision) : ''}`;
 }
 
 /** Ask for one line of text. With `options.toggle` ({label, tip}) it also offers
@@ -15021,7 +15049,7 @@ async function wireResourceInventory(v, force = false) {
     const entries = inventory.entries || [];
     // Folded: a list of paths is rarely what a reviewer acts on.
     wrap.innerHTML = entries.length ? `<details class="ignored-output">
-      <summary>${entries.length}${inventory.truncated ? '+' : ''} ignored ${entries.length === 1 ? 'path' : 'paths'} not saved ${policyTip(`Git-ignored output that is not a project resource is not in the checkpoint, so it is lost with the workspace. Only names and sizes were read; ${siteName()} uploaded nothing.`)}</summary>
+      <summary>${entries.length}${inventory.truncated ? '+' : ''} ignored ${entries.length === 1 ? 'path' : 'paths'} not saved ${policyTip(`Git-ignored output that is not project data is not in the saved workspace, so it is lost with it. Only names and sizes were read; ${siteName()} uploaded nothing.`)}</summary>
       <ul>${entries.slice(0, 20).map((entry) => `<li><span class="mono">${esc(entry.path)}</span><span class="task-sub">${formatBytes(entry.bytes)}</span>${entry.likelySecret ? '<span class="chip warn">possible secret</span>' : ''}</li>`).join('')}${inventory.truncated || entries.length > 20 ? '<li class="task-sub">…</li>' : ''}</ul></details>` : '';
   } catch (error) {
     if (!isCurrent()) return;
@@ -15075,7 +15103,7 @@ async function wireResourceReview(v, force = false, wrap = document.getElementBy
     const thread = wrap.closest?.('.ck-thread');
     const atBottom = thread && thread.scrollHeight - thread.scrollTop - thread.clientHeight <= 2;
     wrap.classList.remove('hidden');
-    wrap.innerHTML = `<div class="resource-review-heading"><b>Resources</b>${items.some((item) => item.automaticReview === false) ? '' : '<span class="task-sub">Included on confirmation</span>'}</div><div class="resource-review-list">${items.map((item) => {
+    wrap.innerHTML = `<div class="resource-review-heading"><b>Data</b> ${conceptTip('data')}${items.some((item) => item.automaticReview === false) ? '' : '<span class="task-sub">Included on confirmation</span>'}</div><div class="resource-review-list">${items.map((item) => {
       if (item.candidate?.state === 'discarded')
         return `<div class="resource-review-row"><div class="resource-review-name"><b>${esc(item.candidate.sourcePath || item.resource.name)}</b></div><div class="resource-review-controls"><span class="task-sub" style="color:var(--danger)" title="${esc(`Couldn’t save a snapshot: ${item.candidate.error}`)}">Not saved</span></div></div>`;
       const resource = item.resource;
@@ -15262,7 +15290,7 @@ function subTasksSection(v) {
     return state.draft ? `<div class="subtask-draft">${row}<button type="button" class="btn sm" data-run-subtask="${esc(id)}" title="Start it from this task's current work">Run</button></div>` : row;
   }).join('');
   return `<section class="rail-sec subtasks" aria-labelledby="subtasks-title">
-    <div class="rail-h" id="subtasks-title">Sub-tasks <span class="rail-count" title="${complete} of ${children.length} done">${complete}/${children.length}</span></div>
+    <div class="rail-h" id="subtasks-title">Sub-tasks ${conceptTip('sub-task')}<span class="rail-count" title="${complete} of ${children.length} done">${complete}/${children.length}</span></div>
     <div class="subtask-list">${rows}</div>
   </section>`;
 }
@@ -16122,7 +16150,7 @@ function taskBar(v, tab) {
   const t = sel && sel !== 'terminal' ? taskTranscripts(v).find((x) => x.role === sel) : null;
   return `<div class="tp-bar">
     <nav class="tp-views segmented" aria-label="Task view">
-      ${visibleTaskTabs().map((x) => `<a class="tab${x.key === tab ? ' active' : ''}" data-tasktab="${x.key}" href="${esc(taskUrl(v.taskId, null, x.key))}" aria-label="${x.label}" title="${x.label}"${x.key === tab ? ' aria-current="page"' : ''}>${ICON[x.icon]}<span class="tool-label">${x.label}</span></a>`).join('')}
+      ${visibleTaskTabs().map((x) => `<a class="tab${x.key === tab ? ' active' : ''}" data-tasktab="${x.key}" href="${esc(taskUrl(v.taskId, null, x.key))}" aria-label="${x.label}" title="${x.concept ? esc(conceptText(x.concept)) : x.label}"${x.key === tab ? ' aria-current="page"' : ''}>${ICON[x.icon]}<span class="tool-label">${x.label}</span></a>`).join('')}
     </nav>
     ${t ? `${conversationBar(v, t)}<span class="tool-sep tp-rail-sep" aria-hidden="true"></span>` : '<span class="tp-bar-fill"></span>'}
     <button type="button" class="btn tool icon tp-rail-toggle" id="tp-rail-toggle" data-shortcut="task.rail" aria-controls="tp-rail" aria-expanded="${taskRailOpen()}" aria-label="Details" title="Details (i)">${ICON.sidebar}</button>
@@ -16187,7 +16215,6 @@ function entryMessageId(entry) {
   if (entry.type === 'message') return entry.message?.id;
   return entry.type === 'activity' && entry.activity?.kind === 'message' ? entry.messageId : undefined;
 }
-const BOOKMARK_TIP = 'Bookmark: pins it for everyone on this task, and lists it under Artifacts in Files';
 // What a row shows of its bookmark: the toggle (or, in a fork's inherited
 // part, its source's mark, read-only), a class and the attributes it is found by.
 function bookmarkMark(entry, v) {
@@ -16206,7 +16233,7 @@ function bookmarkMark(entry, v) {
   if (!v.mayBookmark) return mark
     ? { html: `<span class="msg-bookmark on" role="img" title="${esc(bookmarkedBy(mark))}" aria-label="Bookmarked">${ICON.bookmark}</span>`, cls: ' bookmarked', attrs }
     : { ...none, attrs };
-  const tip = mark ? `${bookmarkedBy(mark)} · click to remove` : BOOKMARK_TIP;
+  const tip = mark ? `${bookmarkedBy(mark)} · click to remove` : `Bookmark: ${conceptText('bookmark')}`;
   return { html: `<button type="button" class="msg-bookmark${mark ? ' on' : ''}" data-bookmark="${esc(id)}" data-bookmark-role="${esc(role)}" aria-pressed="${mark ? 'true' : 'false'}" title="${esc(tip)}" aria-label="${mark ? 'Remove bookmark' : 'Bookmark'}">${ICON.bookmark}</button>`,
     cls: mark ? ' bookmarked' : '', attrs };
 }
@@ -16395,7 +16422,7 @@ function conversationBar(v, t) {
       ${bookmarkNavHtml(v, t)}
       <button class="btn tool" id="find-in-conversation" data-tool="Find" data-shortcut="task.find" title="Find in conversation (${esc(fmtKeys('meta+f'))})" aria-label="Find" aria-pressed="${conversationSearchOpen(v, t)}">${ICON.find}<span class="tool-label">Find</span></button>
       <button class="btn tool" id="share-task-conversation" data-tool="Share" data-role="${esc(t.role)}" title="Share this conversation" aria-label="Share">${ICON.share}<span class="tool-label">Share</span></button>
-      <button class="btn tool" id="fork-task-agent" data-tool="Fork" data-role="${esc(t.role)}" title="Create a new task from this agent’s conversation" aria-label="Fork">${ICON.fork}<span class="tool-label">Fork</span></button>
+      <button class="btn tool" id="fork-task-agent" data-tool="Fork" data-role="${esc(t.role)}" title="${esc(conceptText('fork'))}" aria-label="Fork">${ICON.fork}<span class="tool-label">Fork</span></button>
       ${taskPlacesLinks(v)}
       ${S.meta?.hosted ? `<button type="button" class="btn tool" id="local-checkout" data-tool="Work locally" title="Check out this task on your computer" aria-label="Work locally">${ICON.laptop}<span class="tool-label">Work locally</span></button>` : ''}
       ${copy}
@@ -16708,7 +16735,7 @@ function messageOrigin(m) {
   if (m.role === 'system') return 'platform';
   if (m.author) return 'person';
   if (/^u[0-9a-f]{8}-/.test(m.id || '') && /^\[[^\]\n]+ (credential|permission) decision\]/.test(m.text || '')) return 'platform';
-  return /^n[0-9a-f]{8}-|^(wait|jobs|silent|sa|sh|kg|prn|repos|st|review-ci|cv|prd|pr|pru|mode|r-in|m-in|c-in|command-fix|integration|integration-wait|ir|restore-refused|pr-refused|pr-conflict|landing-retry|merge-revise|resource-merge|resource-integrate)-?\d+$/.test(m.id || '')
+  return /^n[0-9a-f]{8}-|^(wait|jobs|silent|sa|sh|kg|prn|repos|st|review-ci|cv|prd|pr|pru|mode|r-in|m-in|c-in|command-fix|integration|integration-wait|ir|restore-refused|pr-refused|pr-conflict|landing-retry|merge-revise|resource-merge|resource-integrate|branch-warning)-?\d+$/.test(m.id || '')
     ? 'platform' : 'person';
 }
 
@@ -17198,15 +17225,29 @@ function withMessageForms(html, ctx, v = S.view) {
       || (target ? formSecretLeak(parsed.form, target) : '');
     if (problem) return formProblemHtml(problem, block, 'policy');
     const form = parsed.form;
+    // Its "You" item: one its asker replaced or withdrew folds, no longer answerable (wiki features/task-todos).
+    const askId = ctx?.askId || (ctx?.messageId ? `form:${ctx.messageId}:${at}` : '');
+    const closed = askClosedHtml(askId && (v?.todos?.items || []).find((item) => item.id === askId), () => KarmaxMarkdown.renderForm(form, { key, live: false, values: {} }));
+    if (closed) return closed;
     const live = !!ctx?.live && !ctx.answered?.has(at) && !S.answeredForms?.has(key);
     // What wireMessageForms submits: the form as read (and its source, for the
     // server to save from), by its key on the page — with what it asks, when the
     // conversation has moved on since it was asked.
-    if (live) (S.formSpecs ||= new Map()).set(key, { ...form, source, ...(ctx.moved ? { quote: formSubject(form) } : {}) });
+    if (live) (S.formSpecs ||= new Map()).set(key, { ...form, source, ...(askId ? { askId } : {}), ...(ctx.moved ? { quote: formSubject(form) } : {}) });
     const secret = form.fields.some((field) => field.type === 'secret');
     const note = target ? `${secret ? ICON.lock : ''}<span>${secret ? 'Saved to' : 'Saves to'} <b>${esc(target.label)}</b>${secret ? ', not into the conversation' : ''}</span>` : '';
     return KarmaxMarkdown.renderForm(form, { key, live, values: S.formDrafts?.[key] || {}, note, error: S.formErrors?.[key] || '' });
   });
+}
+
+/** Whether a derived ask was closed by its asker: replaced by a later copy, or withdrawn. */
+function todoAskClosed(item) { return !!item && (!!item.done || !!item.dismissed || !!item.replaced || !!item.withdrawn); }
+/** A form its asker replaced or withdrew: folded under what happened to it, read-only. */
+function askClosedHtml(item, formHtml) {
+  if (!item || item.done || !(item.replaced || item.withdrawn)) return '';
+  const label = item.replaced ? 'Replaced' : 'Withdrawn';
+  const tip = item.replaced ? 'Asked again below: answer the current one.' : item.withdrawn.reason || 'No longer needed.';
+  return `<details class="ask-form-closed"><summary title="${esc(tip)}">${label}</summary>${formHtml()}</details>`;
 }
 
 /**
@@ -17293,7 +17334,8 @@ function formEntryKey(entry) {
 }
 /** How an entry's forms are drawn (withMessageForms' `ctx`). */
 function formContext(entry) {
-  return { key: formEntryKey(entry), live: !!entry.formLive, answered: entry.forms?.answered, moved: !!entry.forms?.moved };
+  return { key: formEntryKey(entry), live: !!entry.formLive, answered: entry.forms?.answered, moved: !!entry.forms?.moved,
+    messageId: entry.message?.id || entry.messageId || '' };
 }
 
 /** The values a person entered, by field name, as the form's fields say. */
@@ -17329,6 +17371,26 @@ function messageFormAnswer(form, values, target) {
     .filter(([, text]) => text !== '')
     .map(([label, text, long]) => long && text.includes('\n') ? `- ${label}:\n\n${text.split('\n').map((line) => `  ${line}`).join('\n')}` : `- ${label}: ${text}`);
   return quoted(`${lines.join('\n')}${target ? `\n\nSaved to ${target.label}.` : ''}`);
+}
+
+/**
+ * Before an answer is sent: the question as the server has it now. One its
+ * asker replaced takes the answer if the current copy asks the same (an answer
+ * to one is an answer to the other); otherwise, and for one withdrawn, it
+ * says so instead of sending.
+ */
+async function checkFormStillAsked(v, form, text) {
+  if (!form.askId) return;
+  const items = await api(`/api/tasks/${v.taskId}/todos`).then((list) => list?.items || [], () => null);
+  const item = items?.find((candidate) => candidate.id === form.askId);
+  if (!item || !(item.replaced || item.withdrawn) || item.done) return;
+  if (item.withdrawn) throw Object.assign(new Error('Withdrawn'), { staleForm: true, formMessage: 'This question was withdrawn: it no longer needs an answer.' });
+  const current = items.find((candidate) => candidate.id === item.replaced.by);
+  const fits = current?.form && !todoAskClosed(current) && (() => {
+    const parsed = KarmaxMarkdown.parseForm(current.form).form;
+    return !!parsed && answersForm(parsed, text);
+  })();
+  if (!fits) throw Object.assign(new Error('Replaced'), { staleForm: true, formMessage: 'This question was replaced: answer the current one.' });
 }
 
 function wireMessageForms(root, v) {
@@ -17369,7 +17431,10 @@ function wireMessageForms(root, v) {
           }
         }
         const author = formEl.closest('[data-form-author]')?.dataset.formAuthor;
-        const result = await postReply(v, role, { text: messageFormAnswer(form, values, target), to: [author || defaultRecipientFor(v)] });
+        const text = messageFormAnswer(form, values, target);
+        // Asked again or withdrawn since this page read it (an old tab): the answer goes to the current copy if it fits it.
+        await checkFormStillAsked(v, form, text);
+        const result = await postReply(v, role, { text, to: [author || defaultRecipientFor(v)] });
         ok = true;
         S.answeredForms.add(key);
         delete S.formDrafts[key];
@@ -17379,6 +17444,8 @@ function wireMessageForms(root, v) {
         showSentReply(v, role, result);
       } catch (error) {
         S.formErrors[key] = error.formMessage || plainError(error);
+        // Asked again or withdrawn meanwhile: said here and as a toast, and the page re-reads the task to show the current copy.
+        if (error.staleForm) { toast(S.formErrors[key]); setTimeout(refreshTask, 0); }
         const box = formEl.querySelector('.ask-error') || formEl.querySelector('.ask-actions, .ask-quick')?.insertAdjacentElement('afterend', Object.assign(document.createElement('div'), { className: 'ask-error', role: 'alert' }));
         if (box) box.textContent = S.formErrors[key];
       } finally {
@@ -17431,7 +17498,7 @@ function renderConversationEntry(entry, v = S.view) {
   const md = markdownEnabled() ? ' md' : '';
   if (entry.type === 'input-request') {
     const escalate = v.waitingFor?.kind === 'human' || v.waitingFor?.kind === 'parent'
-      ? `<button class="btn sm ghost escalate-request" title="Pass this to someone who can answer">Escalate…</button>` : '';
+      ? `<button class="btn sm ghost escalate-request" title="Pass this to someone who can answer. ${esc(conceptText('escalation'))}">Escalate…</button>` : '';
     return `<div class="msg agent input-request"><div class="msg-meta"><span class="role">${v.waitingFor?.reason === 'error' ? 'Needs attention' : v.waitingFor?.reason === 'ci' ? 'CI failed' : 'Input requested'}</span><span class="msg-meta-gap"></span>${waitDismissHtml(v, (item) => item.wait)}${escalate}</div>${v.waitingFor?.reason === 'error' ? taskErrorHtml(entry.request.text, v.projectId, v.taskId) : `<div class="msg-text${md}">${renderWaitDetail(entry.request.text, v, math, formContext(entry))}</div>`}${entry.resourceReview ? resourceReviewPlaceholder() : ''}${explainMessageAffordance(entry, v)}</div>`;
   }
   if (entry.type === 'gap') {
@@ -18204,7 +18271,8 @@ function waitingLabel(w) {
     case 'collaboration': return 'collaborator';
     case 'subagent': return 'sub-agents';
     case 'shell': return 'command';
-    case 'parent': return 'parent';
+    // A landing hold asks the agent that created the task (it is not its parent).
+    case 'parent': return w.reviewerTask ? 'creator' : 'parent';
     case 'confirm': return 'review';
     case 'responder': return 'responder';
     case 'job': return 'job';
@@ -18890,6 +18958,7 @@ const TODO_KINDS = {
   'project-account': ['⇄', "Project's app account"],
   spend: ['$', 'Spending request'],
   'repository-access': ['⎇', 'GitHub access request'],
+  relay: ['⌂', 'Browsing through your computer'],
   review: ['✓', 'Review'],
   'review-named': ['✓', 'Review'],
 };
@@ -19002,6 +19071,8 @@ function todoByline(item) {
   return [
     item.createdByLabel && !todoIsDerived(item) && `Added by ${item.createdByLabel}`,
     item.dismissed && `Not now${item.dismissed.byLabel ? `, ${item.dismissed.byLabel}` : ''}`,
+    item.replaced && 'Asked again',
+    item.withdrawn && `Withdrawn${item.withdrawn.reason ? `: ${item.withdrawn.reason}` : ''}`,
     item.done && item.doneByLabel && `Done by ${item.doneByLabel}${item.doneAt ? `, ${fmtWhen(item.doneAt)}` : ''}`,
     todoIsDerived(item) && item.mayDecide === false && item.waitingOn && `Waiting on ${item.waitingOn}`,
     item.seenAt && !item.unseen && (item.putAway ? `Put away ${fmtWhen(item.seenAt)}` : `Seen ${fmtWhen(item.seenAt)}`),
@@ -19033,6 +19104,8 @@ function statusTagsHtml(item, where) {
   if (item.updated) tags.push('<span class="status-tag updated" title="Changed since you saw it">Updated</span>');
   const closed = statusClosedTag(item);
   if (closed) tags.push(`<span class="todo-tag">${closed}</span>`);
+  // An Avatār called in to decide a request (task #1205).
+  if (item.avatarDecision) tags.push(avatarDecisionHtml(item.avatarDecision, { compact: true }));
   if (where === 'card' && item.note && ['blocked', 'dropped'].includes(item.status)) tags.push(`<span class="status-note" title="${esc(item.note)}">${esc(item.note)}</span>`);
   if (item.unseen && statusSeeable(item))
     tags.push(`<button type="button" class="status-seen-btn" data-status-seen="${esc(item.id)}" title="Mark as seen" aria-label="${esc(`Mark as seen: ${item.title}`)}">✓</button>`);
@@ -19082,7 +19155,7 @@ function statusSection(v) {
   const archive = archived.length ? `<button type="button" class="todo-done-toggle status-archive" data-status-fold="archive" aria-expanded="${archiveOpen}" title="Seen over two weeks ago, or put away">Archive ${archived.length}</button>
     ${archiveOpen ? `<ul class="todo-list todo-done-list">${archived.map(todoItemHtml).join('')}</ul>` : ''}` : '';
   const key = JSON.stringify([items.map((item) => [item.id, item.title, item.done, item.status, item.note, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
-    item.mayDecide, item.waitingOn, item.unseen, item.updated, item.seenAt, item.archived]), targets, now, [...(S.statusFolds?.[v.taskId] || [])], S.todoPrsOpen === v.taskId]);
+    item.mayDecide, item.waitingOn, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.archived]), targets, now, [...(S.statusFolds?.[v.taskId] || [])], S.todoPrsOpen === v.taskId]);
   return `<section class="rail-sec todo-card status-card" id="task-status" data-live-key="${esc(key)}">
     <div class="rail-h"><span class="status-h">Status${unseen ? `<span class="status-new" title="New since you last looked" aria-label="${unseen} new">${unseen}</span>` : ''}</span><span class="todo-h-tools"><button type="button" class="todo-plus" id="todo-expand" title="Open Status" aria-label="Open the Status card">${ICON.expand}</button><button type="button" class="todo-plus" id="todo-plus" title="Add to Status" aria-label="Add to the Status card">+</button></span></div>
     ${statusNowHtml(v, 'card')}
@@ -19250,6 +19323,20 @@ async function dismissTodo(v, item) {
   await refreshTask('todos');
 }
 
+// A request answered on its item (its `actions`): the request's own route.
+async function answerTodo(v, item, index, button) {
+  const action = item?.actions?.[index];
+  if (!action?.route?.path) return;
+  if (button) button.disabled = true;
+  try {
+    await api(action.route.path, { method: action.route.method || 'POST', body: JSON.stringify(action.route.body ?? {}) });
+    todoPatchLocal(v, item.id, { done: true, doneByLabel: 'You', doneAt: Date.now() });
+    toast(action.label === 'Decline' ? 'Declined' : 'Allowed');
+  } catch (e) { toast(e.message, true); if (button) button.disabled = false; }
+  await refreshTask('todos');
+}
+
+// Put list items in this order (derived ones keep their place): shown at once, saved.
 async function reorderTodos(v, order) {
   const items = v.todos?.items || [];
   order.forEach((id, index) => { const item = items.find((candidate) => candidate.id === id); if (item) item.position = index + 1; });
@@ -19453,10 +19540,12 @@ function todoOverlayItemHtml(v, item, state) {
   if (expanded && editing) detail = todoEditorHtml('edit', state.edit);
   else if (expanded) {
     const form = derived && item.form && !todoClosed(item) && item.mayDecide !== false
-      ? withMessageForms(renderMarkdown(`\`\`\`form\n${item.form}\n\`\`\``), { key: `todo:${item.id}`, live: true }, v) : '';
+      ? withMessageForms(renderMarkdown(`\`\`\`form\n${item.form}\n\`\`\``), { key: `todo:${item.id}`, live: true, askId: item.id }, v) : '';
     const act = derived && !todoClosed(item) && item.mayDecide !== false && !form
       ? (item.kind === 'question' || item.kind === 'attention'
         ? '<button type="button" class="btn sm" data-todo-reply>Reply</button>'
+        // Decided right here, through the request's own routes.
+        : item.actions?.length ? item.actions.map((action, index) => `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" data-todo-action="${index}" data-todo-of="${esc(item.id)}"${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)}</button>`).join('')
         : item.path ? `<a class="btn sm" data-spa href="${esc(item.path)}" data-todo-go>Open</a>` : '') : '';
     const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>` : '';
     const own = item.mine && !derived
@@ -19471,11 +19560,11 @@ function todoOverlayItemHtml(v, item, state) {
       ${note}${item.status === 'blocked' ? statusWaitsOnHtml(v, item) : ''}
       ${item.body ? todoMarkdownHtml(item.body) : ''}
       ${form ? `<div class="todo-form" data-form-author="${esc(item.formAuthor || '')}">${form}</div>` : ''}
-      <div class="todo-detail-foot">${picker}${act}${seen}${waiting}${meta}<span class="q-spacer"></span>${own}</div>
+      <div class="todo-detail-foot">${picker}${act}${seen}${waiting}${avatarDecisionHtml(item.avatarDecision)}${meta}<span class="q-spacer"></span>${own}</div>
     </div>`;
   }
   const key = JSON.stringify([item.id, item.title, item.body, item.done, item.status, item.note, item.waitsOn, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
-    item.mayDecide, item.waitingOn, item.form, item.mine, item.doneByLabel, item.unseen, item.updated, item.seenAt, item.putAway, item.from?.messageId,
+    item.mayDecide, item.waitingOn, item.form, item.mine, item.doneByLabel, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.putAway, item.from?.messageId,
     expanded, editing && `editing:${!!state.edit.preview}`, item.position, state.statusDraft?.id === item.id && JSON.stringify(state.statusDraft)]);
   return `<li class="todo-ov-item${struck ? ' done' : ''}${muted ? ' muted' : ''}${expanded ? ' open' : ''}${item.unseen ? ' unseen' : ''}" data-todo-id="${esc(item.id)}" data-section="${section}"
       data-key="${esc(key)}" tabindex="-1" role="treeitem" aria-expanded="${expanded}"${draggable ? ' data-draggable' : ''}>
@@ -19748,6 +19837,7 @@ function wireTodoOverlay(host) {
       await setStatus(id, draft.status, note);
     } else if (button.dataset.todoToggle) toggle(button.dataset.todoToggle);
     else if (button.dataset.todoDismiss) await dismissTodo(v(), todoOverlayItem(button.dataset.todoDismiss));
+    else if (button.dataset.todoAction !== undefined) await answerTodo(v(), todoOverlayItem(button.dataset.todoOf), Number(button.dataset.todoAction), button);
     else if (button.dataset.todoEdit) {
       const item = todoOverlayItem(button.dataset.todoEdit);
       st.edit = { id: item.id, title: item.title, body: item.body || '' };
@@ -19917,7 +20007,7 @@ function wireTodoOverlay(host) {
 // (Self-contained: the conversation's tests extract it alone.)
 function waitDismissHtml(v, match) {
   const item = (v?.todos?.items || []).find((candidate) => candidate.kind && match(candidate) && candidate.dismiss && candidate.dismissRoute
-    && !candidate.done && !candidate.dismissed && candidate.mayDecide !== false);
+    && !candidate.done && !candidate.dismissed && !candidate.replaced && !candidate.withdrawn && candidate.mayDecide !== false);
   if (!item) return '';
   const notNow = item.dismiss === 'not-now';
   return `<button type="button" class="btn sm ghost wait-dismiss" data-wait-dismiss="${esc(item.id)}" title="${esc(todoDismissTip(item.dismiss))}" aria-label="${notNow ? 'Not now' : 'Ignore'}">✕</button>`;
@@ -20085,7 +20175,7 @@ function followUpPanel(v, rec) {
   const shown = followUpTriggersOf(rec).filter((t) => !t.whileRunning);
   const repeat = !!shown.find((t) => t.kind === 'event')?.recurring;
   return `<details class="tp-follow-ups" id="tp-follow-ups" ${shown.length ? 'open' : ''}>
-    <summary>Follow-up triggers${shown.length ? `<span class="pf-summary">${esc(triggerSummary(shown))}</span>` : ''}${policyTip('Tell the agent when other tasks finish, at a time, or when something happens. If it is busy it hears when it can; if the task is done, a fork carries on.')}</summary>
+    <summary>Follow-up triggers${shown.length ? `<span class="pf-summary">${esc(triggerSummary(shown))}</span>` : ''}${conceptTip('follow-up-trigger', 'If it is busy, it hears when it can.')}</summary>
     ${triggersSection({ triggers: shown, repeatable: repeat }, v.taskId, { followUp: true })}
     <div class="params-save-bar" data-save-state="saved"><span class="save-state" id="fu-status" role="status"></span><button class="btn sm primary" id="fu-save" disabled>Save follow-up triggers</button></div>
   </details>`;
@@ -22035,7 +22125,7 @@ const INSIGHT_SPLITS = {
 const INSIGHT_STORAGE_KINDS = [
   { key: 'resources', label: 'Data versions', color: 'var(--viz-1)', tip: 'Project data resources, every version kept' },
   { key: 'workspaces', label: 'Task workspaces', color: 'var(--viz-2)', tip: 'Saved workspaces of tasks: uncommitted work kept while a task sleeps' },
-  { key: 'reviewFiles', label: 'Review files', color: 'var(--viz-3)', tip: 'Files agents attached for review: screenshots, reports, videos' },
+  { key: 'reviewFiles', label: 'Artifacts', color: 'var(--viz-3)', tip: 'Files agents attached for review: screenshots, reports, videos' },
   { key: 'other', label: 'Other', color: 'var(--viz-other)', tip: 'Stored before data had its own repositories' },
 ];
 const INSIGHT_FUNDING = {
@@ -23285,7 +23375,7 @@ function avatarSectionHtml(value, judge) {
   const callers = (setting?.callableBy?.length && !everyone ? setting.callableBy : ['@project']).join(', ');
   return `<div class="form-row" data-row="__avatar">
     <div class="tf-avatar-line">
-      <label class="tf-avatar-toggle"><input type="checkbox" class="toggle" id="tf-avatar" ${setting ? 'checked' : ''}> Avatār</label>
+      <label class="tf-avatar-toggle"><input type="checkbox" class="toggle" id="tf-avatar" ${setting ? 'checked' : ''}> Avatār</label>${conceptTip('avatar')}
       <span class="risk-chip">! At your own risk</span>${policyTip(judge ? JUDGE_DISCLAIMER : AVATAR_DISCLAIMER)}
     </div>
     <div class="tf-avatar-options" ${setting ? '' : 'hidden'}>
@@ -23313,7 +23403,8 @@ function readAvatarSection(root) {
 // The task form's last row: a task that runs the project like its CEO, and
 // the longest it rests after it stops (`params.coordinator.wakeHours`).
 const COORDINATOR_DEFAULT_HOURS = 24;
-const COORDINATOR_TIP = 'Runs the project like its CEO: creates and steers other tasks, lands its own changes as separate pull requests, and never finishes. Whenever it stops, it checks in again within this many hours. If it fails, you get a critical notification and it retries, waiting longer each time.';
+// What the glossary's co-ordinator says, plus what this row's interval does.
+const COORDINATOR_TIP = 'It lands its own changes as separate pull requests. Whenever it stops, it checks in again within this many hours. If it fails, you get a critical notification and it retries, waiting longer each time.';
 // Only a Software dev task can be one (it lands work and makes sub-tasks).
 function coordinatorSelectable(fields) {
   return (fields || []).some((f) => f.name === 'multiPr');
@@ -23323,7 +23414,7 @@ function coordinatorSectionHtml(value) {
   const hours = Number(setting?.wakeHours) > 0 ? Number(setting.wakeHours) : COORDINATOR_DEFAULT_HOURS;
   return `<div class="form-row" data-row="__coordinator">
     <div class="tf-coordinator-line">
-      <label class="tf-coordinator-toggle"><input type="checkbox" class="toggle" id="tf-coordinator" ${setting ? 'checked' : ''}> Permanent co-ordinator</label>${policyTip(COORDINATOR_TIP)}
+      <label class="tf-coordinator-toggle"><input type="checkbox" class="toggle" id="tf-coordinator" ${setting ? 'checked' : ''}> Permanent co-ordinator</label>${conceptTip('coordinator', COORDINATOR_TIP)}
       <label class="tf-coordinator-wake" ${setting ? '' : 'hidden'}>Checks in every
         <input type="number" id="tf-coordinator-hours" min="0.02" max="8760" step="any" inputmode="decimal" value="${esc(String(hours))}" aria-label="Check-in interval (hours)"> h</label>
     </div>
@@ -24611,7 +24702,7 @@ const ARTIFACT_GALLERY_FIRST = 24;
 
 function artifactGalleryShellHtml() {
   return `<section class="files-artifacts" id="files-artifacts" aria-labelledby="files-artifacts-title" hidden>
-    <h2 class="files-artifacts-title" id="files-artifacts-title">Artifacts ${policyTip('Files tasks attached for review (what running tasks attach now, and the latest of what finished ones left), and messages people bookmarked.')}</h2>
+    <h2 class="files-artifacts-title" id="files-artifacts-title">Artifacts ${conceptTip('artifact', 'Bookmarked messages are here too.')}</h2>
     <div class="review-gallery files-gallery" id="files-gallery" role="list"></div>
   </section>`;
 }
@@ -26441,9 +26532,9 @@ function settingsView(proj) {
     <div class="settings-section-title" id="project"><div>Project</div></div>
     <div class="project-config-section" id="project-git"><div><h2>Git &amp; GitHub ${policyTip('Everyone in this project gets access to its repositories on GitHub automatically.')}</h2></div></div>
     <div class="card"><div id="project-repositories">Loading…</div></div>
-    <div class="project-config-section" id="project-secrets"><div><h2>Secrets</h2></div></div>
+    <div class="project-config-section" id="project-secrets"><div><h2>Secrets ${conceptTip('secret', 'Passwords and keys agents use without seeing them belong in the vault instead.')}</h2></div></div>
     <div class="card"><div id="project-secrets-box">Loading…</div></div>
-    <div class="project-config-section" id="project-data"><div><h2>Data ${policyTip(`Files ${siteName()} snapshots and versions: datasets, model weights, fixtures, development databases. Choose Data when ${siteName()} should capture and version the files; Storage only decides where the encrypted revisions live. A live S3 bucket, database or API that tasks call directly belongs under Services, with its access key under Secrets.`)}</h2></div></div>
+    <div class="project-config-section" id="project-data"><div><h2>Data ${conceptTip('data', `Choose Data when ${siteName()} should capture and version the files; Storage only decides where the encrypted revisions live. A live S3 bucket, database or API that tasks call directly belongs under Services, with its access key under Secrets.`)}</h2></div></div>
     <div class="card"><div id="project-data-box">Loading…</div></div>
     <div class="project-config-section" id="project-services"><div><h2>Services ${policyTip('Live systems tasks connect to. Use an external service for an API, hosted database or S3 bucket that tasks call directly, and a per-task container for an isolated dependency such as Postgres or Redis. Credentials belong in Secrets.')}</h2></div></div>
     <div class="card"><div id="project-services-box">Loading…</div></div>
@@ -26452,7 +26543,7 @@ function settingsView(proj) {
     <div class="card" id="project-computers"><div class="setting-rows"><div class="setting-row"><span class="setting-label">Computers ${policyTip('The cloud computers tasks run on are shared by the organization’s projects. A task’s own computer (its size, experience and network) is set in Task defaults and the task form.')}</span>
       <span class="setting-value setting-muted">Organization-wide</span>
       <span class="setting-actions"><a class="btn sm ghost" data-spa href="${globalRoute('organization', organizationById(proj.organizationId))}#settings-code">Manage</a></span></div></div></div>
-    <div class="project-config-section" id="project-events"><div><h2>Events ${policyTip('What happens outside a task: GitHub activity, webhook deliveries, chat messages to your bot, events tasks emit. A task with an “On event” trigger starts a run for each one it matches.')}</h2></div></div>
+    <div class="project-config-section" id="project-events"><div><h2>Events ${conceptTip('event', 'A task with an “On event” trigger starts a run for each one it matches.')}</h2></div></div>
     <div class="card"><div id="project-events-box">Loading…</div></div>
     <div class="settings-section-title" id="project-agents"><div>Agents</div></div>
     <div class="card"><div class="section-h section-h-action"><span>Account order ${policyTip('Tasks in this project use the first available account. Drag to reorder; switch one off to skip it here.')}</span><a class="btn sm ghost organization-settings-link" data-spa href="${globalRoute('organization', organizationById(proj.organizationId))}#settings-agents">Manage accounts</a></div><div id="cred-editor-project">Loading…</div></div>
@@ -26755,7 +26846,7 @@ async function hydrateEarlyAccess(organizationId) {
   try {
     const access = await api(url);
     if (!box.isConnected) return;
-    box.innerHTML = `<div class="setting-row"><span class="setting-label">Early access ${policyTip('Get new features before everyone else. They may still change.')}</span>
+    box.innerHTML = `<div class="setting-row"><span class="setting-label">Early access ${conceptTip('early-access')}</span>
       <span class="setting-value"><input type="checkbox" class="toggle" id="early-access-toggle" aria-label="Early access" ${access.enabled ? 'checked' : ''} ${access.canManage ? '' : 'disabled'}></span></div>`;
     const input = box.querySelector('input');
     input.onchange = async () => {
@@ -26773,10 +26864,30 @@ async function hydrateEarlyAccess(organizationId) {
   } catch (error) { paneError(box, error, () => hydrateEarlyAccess(organizationId)); }
 }
 
+// Whether members' computers may carry this organization's tasks' browsing (wiki features/browsing-relay).
+async function hydrateOrganizationRelays(organizationId) {
+  const box = $('#organization-relays');
+  if (!box) return;
+  const url = `/api/organizations/${encodeURIComponent(organizationId)}/relay-settings`;
+  try {
+    const settings = await api(url);
+    if (!box.isConnected) return;
+    box.innerHTML = `<div class="setting-row"><label class="setting-label" for="organization-relays-toggle">Browsing through members’ computers ${policyTip('Members can let agents’ browsing for their own tasks go through their computer (the tavya app or tavya relay), for sites that block cloud servers. Off, no task here uses anyone’s computer.')}</label>
+      <span class="setting-value"><input type="checkbox" class="toggle" id="organization-relays-toggle" ${settings.allowed ? 'checked' : ''} ${settings.canManage ? '' : 'disabled'}></span></div>`;
+    const input = box.querySelector('input');
+    input.onchange = async () => {
+      input.disabled = true;
+      try { const saved = await api(url, { method: 'PUT', body: JSON.stringify({ allowed: input.checked }) }); toast(saved.allowed ? 'Members’ computers allowed' : 'Members’ computers turned off'); }
+      catch (error) { input.checked = !input.checked; toast(error.message, true); }
+      finally { input.disabled = false; }
+    };
+  } catch (error) { paneError(box, error, () => hydrateOrganizationRelays(organizationId)); }
+}
+
 // Where Ask goes (wiki features/computerless-tasks § Ask): a quick task per
 // question, or the organization's CEO.
 const ASK_CEO_TIP = 'Goes to the organization’s CEO: it can do any work and remembers every Ask.';
-const ASK_TARGET_TIP = 'Where Ask sends what you type. CEO: the organization’s co-ordinator, which can do any work and remembers every Ask. Quick task: a new conversation that starts in seconds and can use ' + 'tavya, but not a computer.';
+const ASK_TARGET_TIP = 'CEO: it can do any work and remembers every Ask. Quick task: it starts in seconds.';
 async function hydrateAskTarget(organizationId) {
   const box = $('#organization-ask');
   if (!box) return;
@@ -26784,7 +26895,7 @@ async function hydrateAskTarget(organizationId) {
   try {
     const ask = await api(url);
     if (!box.isConnected) return;
-    box.innerHTML = `<div class="setting-row"><span class="setting-label">Ask ${policyTip(ASK_TARGET_TIP.replace('tavya', siteName()))}</span>
+    box.innerHTML = `<div class="setting-row"><span class="setting-label">Ask ${conceptTip('ask', ASK_TARGET_TIP)}</span>
       <span class="setting-value"><select id="ask-target" aria-label="Where Ask goes" ${ask.canManage ? '' : 'disabled'}>
         <option value="ceo" ${ask.target === 'ceo' ? 'selected' : ''}>CEO</option>
         <option value="task" ${ask.target === 'task' ? 'selected' : ''}>Quick task</option></select></span></div>`;
@@ -26834,6 +26945,26 @@ async function hydrateAvatarAvailability(scope, id) {
       scope === 'organization' ? { enabled: !enabled } : { value: enabled ? 'disabled' : 'enabled' }));
     box.querySelector('.avatar-availability-inherit')?.addEventListener('click', (event) => save(event.currentTarget, { value: 'inherit' }));
   } catch (error) { paneError(box, error, () => hydrateAvatarAvailability(scope, id)); }
+}
+
+// Agents in people's own browsers (wiki features/browser-extension): on unless the organization's admins turn it off.
+async function hydrateBrowserAvailability(organizationId) {
+  const box = $('#organization-browser-settings');
+  if (!box) return;
+  if (!(organizationById(organizationId)?.features || []).includes('person-browser')) { box.innerHTML = ''; return; }
+  const url = `/api/organizations/${encodeURIComponent(organizationId)}/browser-settings`;
+  try {
+    const { enabled } = await api(url);
+    box.innerHTML = `<div class="setting-row"><span class="setting-label">Agents in people’s browsers ${policyTip('Members can let agents work in their own browser through the tavya extension, on sites they allow. Off, no task here can use anyone’s browser.')}</span>
+      <span class="setting-value"><input type="checkbox" class="toggle" id="browser-availability" aria-label="Agents in people’s browsers"${enabled ? ' checked' : ''}></span><span class="setting-actions"></span></div>`;
+    $('#browser-availability').addEventListener('change', async (event) => {
+      const toggle = event.currentTarget;
+      toggle.disabled = true;
+      try { await api(url, { method: 'PUT', body: JSON.stringify({ enabled: toggle.checked }) }); toast(toggle.checked ? 'Agents may use people’s browsers' : 'Agents in people’s browsers are off'); }
+      catch (error) { toggle.checked = !toggle.checked; toast(plainError(error.message), true); }
+      finally { toggle.disabled = false; }
+    });
+  } catch (error) { paneError(box, error, () => hydrateBrowserAvailability(organizationId)); }
 }
 
 // Where a secret goes: blank exports it to every command; a .env file makes it
@@ -26913,13 +27044,13 @@ async function hydrateProjectData(proj) {
     const storageName = (id) => storageLocations.find((location) => location.id === id)?.name
       || storageLocations.find((location) => location.isDefault)?.name || 'Managed storage';
     if (!renderIsCurrent()) return;
-    box.innerHTML = `      ${resources.map((resource) => `<div class="project-resource-row" data-data-resource="${esc(resource.id)}"><div class="project-resource-main"><b>${esc(resource.name)}</b><div class="project-resource-meta"><span class="project-resource-location"><span>Inside each task</span><code>${esc(resource.target.path)}</code></span><span class="chip">${esc(storageName(resource.storageLocationId))}</span><span class="chip">${resource.access === 'write' ? 'Writable copy' : 'Read-only'}</span><span class="chip">${resource.publish === 'review' ? 'Changes can be promoted' : 'Changes discarded'}</span>${resource.revision ? `<span title="Revision ${esc(resource.revision.id)}">${formatBytes(resource.revision.bytes)}</span>` : '<span>No data yet</span>'}</div></div>${resource.source?.shape === 'file' ? '' : `<label class="resource-on-demand">On demand ${policyTip(ON_DEMAND_TIP)}<input class="toggle resource-on-demand-toggle" type="checkbox" ${resource.onDemand ? 'checked' : ''} aria-label="Load ${esc(resource.name)} on demand"></label>`}<button class="btn sm resource-toggle">${resource.enabled ? 'Disable' : 'Enable'}</button><button class="btn sm danger resource-delete">Remove</button></div>`).join('')}
+    box.innerHTML = `      ${resources.map((resource) => `<div class="project-resource-row" data-data-resource="${esc(resource.id)}"><div class="project-resource-main"><b>${esc(resource.name)}</b><div class="project-resource-meta"><span class="project-resource-location"><span>Inside each task</span><code>${esc(resource.target.path)}</code></span><span class="chip">${esc(storageName(resource.storageLocationId))}</span><span class="chip">${resource.access === 'write' ? 'Writable copy' : 'Read-only'}</span><span class="chip">${resource.publish === 'review' ? 'Changes go to Review' : 'Changes discarded'}</span>${resource.revision ? `<span title="Revision ${esc(resource.revision.id)}">${formatBytes(resource.revision.bytes)}</span>` : '<span>No data yet</span>'}</div></div>${resource.source?.shape === 'file' ? '' : `<label class="resource-on-demand">On demand ${policyTip(ON_DEMAND_TIP)}<input class="toggle resource-on-demand-toggle" type="checkbox" ${resource.onDemand ? 'checked' : ''} aria-label="Load ${esc(resource.name)} on demand"></label>`}<button class="btn sm resource-toggle">${resource.enabled ? 'Disable' : 'Enable'}</button><button class="btn sm danger resource-delete">Remove</button></div>`).join('')}
       <details class="settings-disclosure compact" id="data-add-panel"><summary><b>Add data</b></summary>
         <div class="project-form-grid">
           <label class="form-row"><span>Name</span><input id="data-name" placeholder="Training data"></label>
           <label class="form-row"><span>Mount at path <small>(repo-relative)</small></span><input id="data-path" placeholder="data/training-data"></label>
           <label class="form-row"><span>Task access</span><select id="data-access"><option value="read">Read-only</option><option value="write">Writable private copy per task</option></select></label>
-          <label class="form-row"><span>If a task changes it</span><select id="data-publish"><option value="discard">Discard its changes</option><option value="review">Offer “Promote” during Review</option></select></label>
+          <label class="form-row"><span>If a task changes it</span><select id="data-publish"><option value="discard">Discard its changes</option><option value="review">Offer them at Review</option></select></label>
           <label class="form-row form-row-toggle"><span>On demand ${policyTip(ON_DEMAND_TIP)}</span><input id="data-on-demand" class="toggle" type="checkbox"></label>
           <div class="form-row"><span>Storage ${policyTip(`Where the encrypted revisions are kept. To add your own S3 bucket, connect it in Organization settings → Resources.`)}</span>${readyStorage.length > 1
             ? `<select id="data-storage" aria-label="Storage">${readyStorage.map((location) => `<option value="${esc(location.id)}" ${location.isDefault ? 'selected' : ''}>${esc(location.name)}${location.kind === 's3' ? ' · customer bucket' : ''}</option>`).join('')}</select>`
@@ -28165,13 +28296,13 @@ function globalSettingsView(embedded = false) {
     ${embedded ? `<div class="settings-section-title" id="settings-defaults"><div>Task defaults</div></div>` : '<div class="page-title">Organization settings</div><p style="color:var(--ink-2);margin-top:-8px">How new tasks behave unless a project or task deliberately changes something.</p>'}
     ${settingsForms('global')}
     <div class="settings-section-title" id="settings-payments"><div>Passwords &amp; payments</div></div>
-    <div class="card" id="settings-connections"><div class="section-h">Connected apps ${policyTip('Apps agents can use through MCP or Composio. Choose which ones new tasks get in Task defaults.')}</div>
+    <div class="card" id="settings-connections"><div class="section-h">Connected apps ${conceptTip('app', 'Choose which ones new tasks get in Task defaults.')}</div>
       <div id="native-connections">Loading connections…</div></div>
     ${passwordsCard()}
     ${vaultRequestsCard()}
     ${agentMailCard()}
     ${paymentsCard('global')}
-    <div class="settings-section-title" id="settings-agents"><div>Agents</div></div>
+    <div class="settings-section-title" id="settings-agents"><div>Agents ${conceptTip('agent-account')}</div></div>
     ${embedded ? '<div class="card"><div class="setting-rows" id="organization-ask"><div class="setting-row setting-muted">Loading…</div></div></div>' : ''}
     ${agentAccountsCard()}
     <div class="settings-section-title" id="settings-installation"><div>Workflows ${policyTip(`The recipes tasks run on. Built-ins ship with ${siteName()} and change only with platform releases; each task keeps the version it started on.${S.meta?.hosted ? ` Installing your own isn’t available on hosted ${siteName()}.` : ''}`)}</div></div>
@@ -28559,9 +28690,71 @@ async function hydratePersonalCards(card) {
   });
 }
 
+// Profile → Personal → My computer (wiki features/browsing-relay): whether a
+// computer of yours routes agents' browsing now, whose tasks it serves (the
+// sharing every personal item has), asks from others' tasks, and the log of
+// which task reached which host.
+function relayLogRows(log) {
+  return log.map((row) => {
+    const task = row.taskNum != null ? `#${row.taskNum}` : 'a task';
+    const when = new Date(row.last).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    const what = `${row.connections} connection${row.connections === 1 ? '' : 's'}${row.refused ? ` · ${row.refused} refused` : ''}`;
+    return `<tr><td class="relay-host" title="${esc(row.host)}">${esc(row.host)}</td>
+      <td><a href="#" data-relay-task="${esc(row.taskId)}" title="${esc(row.taskTitle || '')}">${esc(task)}</a></td>
+      <td class="setting-muted${!row.connections && row.refused ? ' relay-refused' : ''}" title="${esc(what)}">${esc(!row.connections && row.refused ? 'Refused' : formatBytes(row.bytes))}</td><td class="setting-muted">${esc(when)}</td></tr>`;
+  }).join('');
+}
+async function hydratePersonalRelay(card) {
+  const box = card?.querySelector('.personal-relay');
+  if (!box) return;
+  let view;
+  try { view = await api('/api/user/relay'); }
+  catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
+  const r = view.relay || {};
+  const attr = 'data-relay-sharing';
+  const since = r.since ? new Date(r.since).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+  const status = r.online
+    ? `<span class="relay-dot on" aria-hidden="true"></span><span class="personal-what"><span class="personal-name" title="${esc(r.version || '')}">${esc(r.label || 'A computer')}</span><span class="personal-sites setting-muted">${esc(r.connections ? `${r.connections} connection${r.connections === 1 ? '' : 's'} now` : `On since ${since}`)}</span></span>`
+    : `<span class="relay-dot" aria-hidden="true"></span><span class="personal-what"><span class="personal-name">Off</span><span class="personal-sites setting-muted">${desktopShell() ? 'Turn it on in This app' : 'Turn it on in the tavya app, or run tavya relay'}</span></span>`;
+  box.innerHTML = `<div class="setting-row personal-row">
+      <span class="setting-label">${status}</span>
+      <span class="setting-value">${personalSharingSelects(view.sharing, attr)}${personalPeopleHtml(view.sharing, attr, view.peopleNames)}</span>
+      <span class="setting-actions"></span></div>
+    ${(view.requests || []).map((q) => `<div class="setting-row personal-row" data-relay-request="${esc(q.id)}">
+      <span class="setting-label"><span class="personal-what"><span class="personal-name">${esc(`${q.requester ? `${q.requester}’s` : 'A'} task ${q.taskNum != null ? `#${q.taskNum}` : ''} asks to browse through it`)}</span>${q.why ? `<span class="personal-sites setting-muted" title="${esc(q.why)}">${esc(q.why)}</span>` : ''}</span></span>
+      <span class="setting-value"></span>
+      <span class="setting-actions"><button class="btn sm primary" type="button" data-relay-allow>Allow</button><button class="btn sm" type="button" data-relay-allow="always" title="${esc(`${q.requester || 'Their'} tasks use it from now on, without asking`)}">Always</button><button class="btn sm ghost" type="button" data-relay-deny>Decline</button></span></div>`).join('')}
+    ${view.log?.length ? `<details class="relay-log"><summary>Log · ${view.log.length} ${view.log.length === 1 ? 'site' : 'sites'}</summary>
+      <table class="relay-log-table"><thead><tr><th>Site</th><th>Task</th><th>Data</th><th>Last</th></tr></thead><tbody>${relayLogRows(view.log)}</tbody></table></details>` : ''}`;
+  const refresh = () => hydratePersonalRelay(card);
+  const save = async (sharing, control) => {
+    if (control) control.disabled = true;
+    try { await api('/api/user/relay', { method: 'PATCH', body: JSON.stringify({ sharing }) }); toast('Saved'); }
+    catch (error) { toast(plainError(error.message), true); }
+    finally { await refresh(); }
+  };
+  box.querySelectorAll('select[data-sharing]').forEach((select) => select.addEventListener('change', () => save({ [select.dataset.sharing]: select.value }, select)));
+  box.querySelectorAll('[data-unshare]').forEach((button) => button.addEventListener('click', () => {
+    const people = { ...view.sharing?.people };
+    delete people[button.dataset.unshare];
+    void save({ people }, button);
+  }));
+  box.querySelectorAll('[data-relay-request]').forEach((row) => {
+    const decide = async (path, body, control) => {
+      control.disabled = true;
+      try { await api(`/api/relay/requests/${encodeURIComponent(row.dataset.relayRequest)}/${path}`, { method: 'POST', body: JSON.stringify(body) }); toast(path === 'deny' ? 'Declined' : 'Allowed'); }
+      catch (error) { toast(plainError(error.message), true); }
+      finally { await refresh(); }
+    };
+    row.querySelectorAll('[data-relay-allow]').forEach((button) => button.addEventListener('click', () => decide('allow', button.dataset.relayAllow === 'always' ? { always: true } : {}, button)));
+    row.querySelector('[data-relay-deny]')?.addEventListener('click', (event) => decide('deny', {}, event.currentTarget));
+  });
+  box.querySelectorAll('[data-relay-task]').forEach((link) => link.addEventListener('click', (event) => { event.preventDefault(); void openTask(link.dataset.relayTask); }));
+}
+
 function paymentsCard(scope) {
   return `<div class="card" data-payments="${scope}">
-    <div class="section-h">Saved cards</div>
+    <div class="section-h">Saved cards ${conceptTip('card')}</div>
     <div class="cards-list" style="margin-bottom:10px"></div>
     <details class="payment-add-card"><summary>Add card</summary>
     <div class="payment-card-form">
@@ -29206,6 +29399,12 @@ const POL_REVEAL_TIP = 'Agent sees = the plaintext secret is handed to the agent
 // function` on every tap — silently breaking the affordance for exactly the
 // touch users it was added for.
 function policyTip(text, icon = 'ⓘ') { return `<button type="button" class="info-dot" title="${esc(text)}" aria-label="${esc(text)}">${esc(icon)}</button>`; }
+// One idea, one explanation (wiki glossary): the ⓘ beside an idea's name says the
+// words of web/site.js's glossary, which /docs/glossary and `tavya glossary` say too.
+// `more` adds what only this place needs; keep it to a short sentence.
+const CONCEPTS = new Map((globalThis.KarmaxSite?.glossary || []).map((entry) => [entry.id, entry]));
+function conceptText(id, more = '') { return [CONCEPTS.get(id)?.tip || '', more].filter(Boolean).join(' '); }
+function conceptTip(id, more = '') { const text = conceptText(id, more); return text ? policyTip(text) : ''; }
 
 function clearTotpQrPreview(control, clearValue = false) {
   if (!control) return;
@@ -29294,6 +29493,40 @@ function decidedByHtml(request) {
   return `<span class="task-sub">by ${who}</span>`;
 }
 
+// An Avatār called in to decide a request (the GET routes' `avatarDecision`,
+// src/platform/avatar-decisions.ts): one compact chip wherever the request shows —
+// deciding, what it decided and how far, or that it stopped and the request is
+// the people's again. It links the task it decides in; its reason is an ⓘ
+// (hover, or a tap on a phone), never a paragraph.
+function avatarDecisionHtml(decision, options) {
+  if (!decision?.state) return '';
+  const compact = !!options?.compact;
+  const where = decision.num != null ? `#${decision.num}` : 'its task';
+  let [label, tip] = ({
+    deciding: ['Avatār deciding…', `${where} is deciding. You can still answer.`],
+    approved: [compact ? 'Avatār approved' : 'Approved by the Avatār', `Decided in ${where}.`],
+    denied: [compact ? 'Avatār denied' : 'Denied by the Avatār', `Decided in ${where}.`],
+    stopped: decision.stopped === 'failed'
+      ? ['Avatār couldn’t decide', `It couldn’t be called in${decision.error ? ` (${decision.error})` : ''}. It’s yours to decide.`]
+      : ['Avatār didn’t decide', `${where} ended without deciding. It’s yours to decide.`],
+  })[decision.state] || [];
+  if (!label) return '';
+  // Compact (a list's narrow row): the reason joins the tooltip instead of an ⓘ.
+  if (compact) return ` <span class="avatar-decision compact" data-state="${esc(decision.state)}" title="${esc([decision.reason && `“${decision.reason}”`, tip].filter(Boolean).join(' '))}"><span class="avatar-decision-mark" aria-hidden="true">✦</span>${esc(label)}</span>`;
+  const href = decision.taskId ? taskUrl(decision.taskId, { id: decision.taskId, num: decision.num, projectId: decision.projectId }) : '';
+  const linked = href && href !== currentPath();
+  const text = `<span class="avatar-decision-mark" aria-hidden="true">✦</span>${esc(label)}${decision.scope ? `<span class="avatar-decision-scope"> · ${esc(decision.scope)}</span>` : ''}`;
+  const body = linked ? `<a class="avatar-decision-link" data-spa href="${esc(href)}" title="${esc(tip)}">${text}</a>`
+    : `<span class="avatar-decision-link" title="${esc(tip)}">${text}</span>`;
+  return ` <span class="avatar-decision" data-state="${esc(decision.state)}">${body}${decision.reason ? policyTip(decision.reason) : ''}</span>`;
+}
+// Who decided a settled request: the Avatār's chip when it was the Avatār, else "by <who>".
+function decisionHtml(request) {
+  const decision = request.avatarDecision;
+  // (Its row already says how far — "Allowed for this task" — so no scope twice.)
+  return decision && (decision.state === 'approved' || decision.state === 'denied') ? avatarDecisionHtml({ ...decision, scope: undefined }) : decidedByHtml(request);
+}
+
 // The vault item chosen for each unbound credential request, by request id. It
 // lives outside the row so a re-render of the approvals list keeps the choice.
 const credentialRequestBindings = new Map();
@@ -29339,7 +29572,7 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
         <div class="approval-request-main">
           <div class="approval-request-title">${title}
             ${request.itemId ? '' : '<span class="chip approval-needed">Not in vault</span>'}
-            ${request.dismissed ? ignoredChip() : ''}
+            ${request.dismissed ? ignoredChip() : ''}${avatarDecisionHtml(request.avatarDecision)}
           </div>
           ${requestReasonLine(request, request.why, inTask)}
           ${request.asksAgain ? `<div class="approval-request-help">Asked again: ${esc(request.asksAgain)}</div>` : ''}
@@ -29365,7 +29598,7 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
       `<div class="approval-history-row"><span class="chip ${request.status === 'denied' ? 'failed' : 'done'}">${esc(request.status)}</span>
         <span>${request.itemId ? esc(itemLabel(request.itemId)) : esc(request.domain || request.name || '?')}</span>
         <span class="task-sub">${esc(({ once: 'Allowed once', task: 'Allowed for this task', always: 'Always allowed', deny: 'Denied', dismiss: 'Ignored' })[request.resolution?.action] || request.resolution?.action || '')}</span>
-        ${decidedByHtml(request)}</div>`).join('')}</div>`
+        ${decisionHtml(request)}</div>`).join('')}</div>`
     : '';
   return pendingHtml + history;
 }
@@ -29416,7 +29649,7 @@ function permissionRequestRows(requests, { historyLimit = 20, inTask = false } =
   const pendingHtml = pending.map((request) => `<div class="approval-request${request.dismissed ? ' approval-request-dismissed' : ''}" data-preq="${esc(request.id)}">
     <div class="approval-request-main">
       <div class="approval-request-title">${permissionAskHtml(request, 'approval-request-ask')}
-        ${request.dismissed ? ignoredChip() : ''}
+        ${request.dismissed ? ignoredChip() : ''}${avatarDecisionHtml(request.avatarDecision)}
       </div>
       ${requestReasonLine(request, request.reason, inTask)}
       ${subTaskAskLine(request)}
@@ -29435,7 +29668,7 @@ function permissionRequestRows(requests, { historyLimit = 20, inTask = false } =
     ? `<div class="approval-history"><div class="section-h">Recent permission decisions</div>${recent.map((request) =>
       `<div class="approval-history-row"><span class="chip ${request.status === 'denied' ? 'failed' : request.status === 'withdrawn' ? '' : 'done'}"${request.withdrawn ? ` title="${esc(`Withdrawn: ${request.withdrawn.reason}`)}"` : ''}>${esc(request.status)}</span>
         <span class="mono">${[...request.capabilities, ...(request.projectIds || []).map((id) => `+ ${projectById(id)?.name || id}`)].map(esc).join(', ')}</span>
-        ${decidedByHtml(request)}</div>`).join('')}</div>`
+        ${decisionHtml(request)}</div>`).join('')}</div>`
     : '';
   return pendingHtml + history;
 }
@@ -29468,7 +29701,7 @@ function approvalBannerHtml(requests, items = []) {
     return `<div class="tf-approval-row" data-areq="${esc(request.id)}">
       <span class="tf-ready-mark" aria-hidden="true">!</span>
       <div class="tf-approval-main">
-        <div class="tf-approval-what">${authorizationAskHtml(request, items, 'approval-request-ask', { link: true })}</div>
+        <div class="tf-approval-what">${authorizationAskHtml(request, items, 'approval-request-ask', { link: true })}${avatarDecisionHtml(request.avatarDecision)}</div>
         ${request.reason ? `<div class="tf-approval-reason" title="${esc(request.reason)}">${esc(request.reason)}</div>` : ''}
       </div>
       <div class="tf-approval-actions">${canResolve
@@ -29489,7 +29722,7 @@ function authorizationRequestRows(requests, { historyLimit = 20 } = {}) {
     return `<div class="approval-request${request.dismissed ? ' approval-request-dismissed' : ''}" data-areq="${esc(request.id)}">
     <div class="approval-request-main">
       <div class="approval-request-title">${authorizationAskHtml(request, S.approvalItems, 'approval-request-ask')}
-        ${request.dismissed ? ignoredChip() : ''}
+        ${request.dismissed ? ignoredChip() : ''}${avatarDecisionHtml(request.avatarDecision)}
       </div>
       <div class="task-sub">${esc(request.reason)}</div>
       <div class="approval-request-help">Requested from ${request.audience.map((selector) => {
@@ -29507,7 +29740,7 @@ function authorizationRequestRows(requests, { historyLimit = 20 } = {}) {
   const history = recent.length ? `<div class="approval-history"><div class="section-h">Recent authorization decisions</div>${recent.map((request) =>
     `<div class="approval-history-row"><span class="chip ${request.status === 'denied' ? 'failed' : request.status === 'withdrawn' ? '' : 'done'}"${request.withdrawn ? ` title="${esc(request.withdrawn.reason)}"` : ''}>${esc(request.status)}</span>
       <span>${esc(authorizationSummary(request.authorization, S.projects))}</span>
-      ${decidedByHtml(request)}</div>`).join('')}</div>` : '';
+      ${decisionHtml(request)}</div>`).join('')}</div>` : '';
   return pendingHtml + history;
 }
 
@@ -29696,7 +29929,7 @@ function connectionRows(connections, inTask = false) {
     const open = ['requested', 'connecting'].includes(c.status);
     const attemptError = c.attempt?.error && (unfinished || c.status === 'requested') ? c.attempt.error : '';
     if (unfinished) return `<div class="approval-request" data-connection="${esc(c.id)}">
-      <div class="approval-request-main"><div class="approval-request-title">${esc(c.label)} <span class="chip" title="Nobody finished signing in. Try again; the task waits for it.">${esc(status)}</span></div>
+      <div class="approval-request-main"><div class="approval-request-title">${esc(c.label)} <span class="chip" title="Nobody finished signing in. Try again; the task waits for it.">${esc(status)}</span>${avatarDecisionHtml(c.avatarDecision)}</div>
         ${c.why && inTask ? `<p class="task-sub">${esc(c.why)}</p>` : ''}
         ${connectionAddsHtml(c)}
         ${attemptError ? `<p class="task-sub connection-attempt-error">${esc(attemptError)}</p>` : ''}
@@ -29705,7 +29938,7 @@ function connectionRows(connections, inTask = false) {
         ${canConnect ? '<button type="button" class="btn sm primary" data-connection-action="connect">Try again</button>' : c.waitingOn ? waitingOnHtml(c) : ''}
       </div></div>`;
     return `<div class="approval-request${open && c.dismissed ? ' approval-request-dismissed' : ''}" data-connection="${esc(c.id)}">
-      <div class="approval-request-main"><div class="approval-request-title">${esc(c.label)} <span class="chip">${esc(status)}</span>${open && c.dismissed ? ` ${ignoredChip()}` : ''}</div>
+      <div class="approval-request-main"><div class="approval-request-title">${esc(c.label)} <span class="chip">${esc(status)}</span>${open && c.dismissed ? ` ${ignoredChip()}` : ''}${avatarDecisionHtml(c.avatarDecision)}</div>
         ${c.why && (inTask || (c.reconnects && open)) ? `<p class="task-sub">${esc(c.why)}</p>` : ''}
         ${open ? connectionAddsHtml(c) : ''}
         ${attemptError ? `<p class="task-sub connection-attempt-error">Last sign-in: ${esc(attemptError)}</p>` : ''}
@@ -29745,6 +29978,7 @@ function elicitationRows(cards, { history = false } = {}) {
   const settled = history ? cards.filter((card) => card.status !== 'open').slice(-20).reverse() : [];
   S.elicitDrafts ||= {};
   const row = (card) => {
+    if (card.source?.kind === 'browser') return browserAskRow(card);
     const may = card.mayDecide === true;
     const app = card.source?.label || 'this app';
     // "Always allow from <app>": until someone chooses who answers its account's questions (Settings → Connected apps).
@@ -29767,8 +30001,27 @@ function elicitationRows(cards, { history = false } = {}) {
     : card.decidedAs === 'avatar' ? [{ accepted: 'Approved by the Avatār', declined: 'Declined by the Avatār', cancelled: 'Cancelled by the Avatār' }[card.status] || card.status, card.status === 'accepted' ? 'done' : card.status === 'declined' ? 'failed' : '']
     : ({ accepted: ['Accepted', 'done'], declined: ['Declined', 'failed'], cancelled: ['Cancelled', ''], expired: ['Expired', ''] }[card.status] || [card.status, '']);
   const historyHtml = settled.length ? `<div class="approval-history"><div class="section-h">Apps' questions</div>${settled.map((card) =>
-    `<div class="approval-history-row"><span class="chip ${done(card)[1]}">${esc(done(card)[0])}</span><span>${esc(card.source?.label || '')}: ${esc(String(card.message || '').replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim())}</span></div>`).join('')}</div>` : '';
+    `<div class="approval-history-row">${card.decidedAs === 'avatar' && card.avatarDecision ? avatarDecisionHtml(card.avatarDecision) : `<span class="chip ${done(card)[1]}">${esc(done(card)[0])}</span>`}<span>${esc(card.source?.label || '')}: ${esc(String(card.message || '').replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim())}</span></div>`).join('')}</div>` : '';
   return open.map(row).join('') + historyHtml;
+}
+
+// A person's own browser asks them (wiki features/browser-extension): a site to allow, a task of
+// someone else's to let in, or an action that sends, buys, deletes, changes an account, posts or uploads.
+// Allow answers it: a site stays allowed, another person's task may use the browser until it ends, an action happens once.
+const BROWSER_ASK_ALLOW = { site: ['Allow site', 'Agents may use this site in your browser from now on. Change it in the extension or Profile → Personal.'],
+  share: ['Allow for this task', 'This task may use your browser until it ends.'], action: ['Allow once', 'Only this action, this once.'] };
+function browserAskRow(card) {
+  const [, kind = 'action', owner] = String(card.source?.connectionId || '').match(/^browser-(\w+):(.*)$/) || [];
+  const mine = owner && owner === (typeof S.user === 'string' ? S.user : S.user?.id);
+  const [allow, tip] = BROWSER_ASK_ALLOW[kind] || BROWSER_ASK_ALLOW.action;
+  const may = card.mayDecide === true;
+  const actions = may ? `<button type="button" class="btn sm primary" data-elicit-act="accept" title="${esc(tip)}">${esc(allow)}</button>
+      <button type="button" class="btn sm" data-elicit-act="decline">Deny</button>`
+    : `<span class="task-sub">Waiting on ${esc(card.waitingOn || 'its owner')}</span>`;
+  return `<div class="approval-request elicitation browser-ask" data-elicitation="${esc(card.id)}">
+    <div class="approval-request-main"><div class="approval-request-title">${mine ? 'Your browser' : esc(card.source?.label || 'Browser')} ${policyTip('An agent working in your own browser asks before this. It works only in its own tabs, on sites you allow.')}${elicitationRouteChip(card)}${card.dismissed ? ignoredChip() : ''}</div>
+      <div class="elicit-message md">${KarmaxMarkdown.renderMarkdown(card.message)}</div></div>
+    <div class="approval-request-actions">${actions}</div></div>`;
 }
 
 // Who answers an app account's questions: its answer policy (wiki features/mcp-elicitation § Answer policy).
@@ -29779,9 +30032,11 @@ function elicitationPolicyTip(app) {
 const ELICITATION_PERSON_ONLY = { url: 'it opens a page only you can use', secret: 'it asks for a secret', personal: 'it asks for personal details' };
 // On an open card: that the Avatār is deciding it, or that it came to the person although the account answers without them.
 function elicitationRouteChip(card) {
+  // Called in: the Avatār's own chip, linked to the task it decides in (src/platform/avatar-decisions.ts).
+  if (card.avatarDecision && (card.status === 'open' || ['approved', 'denied'].includes(card.avatarDecision.state))) return avatarDecisionHtml(card.avatarDecision);
   if (card.status !== 'open') return '';
   const app = card.source?.label || 'This app';
-  if (card.avatar) return ` <span class="chip" title="${esc(`${app}'s account lets the project's Avatār decide. You can still answer.`)}">Avatār deciding</span>`;
+  if (card.avatar) return ` <span class="chip" title="${esc(card.source?.kind === 'browser' ? 'You let your Avatār approve actions on this site. You can still answer.' : `${app}'s account lets the project's Avatār decide. You can still answer.`)}">Avatār deciding</span>`;
   if (card.personOnly && card.policy && card.policy !== 'ask') return ` <span class="chip" title="${esc(`Never answered without you: ${ELICITATION_PERSON_ONLY[card.personOnly] || 'only you can answer it'}.`)}">Needs you</span>`;
   return '';
 }
@@ -29801,7 +30056,7 @@ function wireElicitationActions(root, taskId, onDone) {
         await api(`/api/tasks/${encodeURIComponent(taskId)}/elicitations/${encodeURIComponent(id)}${action === 'dismiss' ? '/dismiss' : ''}`,
           { method: 'POST', body: JSON.stringify(body) });
         delete S.elicitDrafts?.[id];
-        toast({ accept: card?.mode === 'url' ? 'Opened' : 'Sent', always: `Allowed — ${card?.source?.label || 'this app'} won't ask again`, decline: 'Declined', cancel: 'Cancelled', dismiss: 'Request ignored' }[action]);
+        toast({ accept: card?.source?.kind === 'browser' ? 'Allowed' : card?.mode === 'url' ? 'Opened' : 'Sent', always: `Allowed — ${card?.source?.label || 'this app'} won't ask again`, decline: card?.source?.kind === 'browser' ? 'Denied' : 'Declined', cancel: 'Cancelled', dismiss: 'Request ignored' }[action]);
         await onDone?.();
       } catch (error) {
         row.querySelectorAll('button, input, select, textarea').forEach((el) => { el.disabled = false; });
@@ -30031,6 +30286,105 @@ async function hydratePersonalApps(card) {
   }));
 }
 
+// ── Profile → Personal → Browser (wiki features/browser-extension): the
+// browsers signed in with the tavya extension, who may use them, one Stop for
+// every agent in them, the sites agents may use and what they did there.
+const BROWSER_ACTION_WORDS = { new_page: 'opened', navigate_page: 'went to', close_page: 'closed a page', take_snapshot: 'read', click: 'clicked', fill: 'filled',
+  type_text: 'typed', take_screenshot: 'took a screenshot', list_console_messages: 'read the console', wait_for: 'waited', upload_file: 'uploaded', list_pages: 'listed pages' };
+const BROWSER_OUTCOME_CHIP = { approved: ['approved', 'done'], asked: ['asked', ''], refused: ['refused', 'failed'], declined: ['you said no', 'failed'], failed: ['failed', 'failed'] };
+async function hydratePersonalBrowser(card) {
+  const box = card.querySelector('.personal-browser');
+  if (!box) return;
+  let view;
+  try { view = await api('/api/user/browser'); }
+  catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
+  const refresh = () => hydratePersonalBrowser(card);
+  const send = async (path, init, done) => {
+    try { await api(path, init); if (done) toast(done); } catch (error) { toast(plainError(error.message), true); }
+    await refresh();
+  };
+  view = { browsers: [], sites: {}, log: [], sharing: {}, otherSites: 'ask', ...view };
+  const browsers = view.browsers.map((b) => `<div class="setting-row personal-row">
+      <span class="setting-label"><span class="presence-dot${b.online ? ' on' : ''}" title="${b.online ? 'Connected' : `Last seen ${esc(fmtAgo(b.lastSeenAt))}`}"></span><span class="personal-what"><span class="personal-name">${esc(b.browser)}</span><span class="personal-sites setting-muted">${b.online ? 'Connected' : `Last seen ${esc(fmtAgo(b.lastSeenAt))}`}${b.version ? ` · ${esc(b.version)}` : ''}</span></span></span>
+      <span class="setting-value"></span>
+      <span class="setting-actions"><button type="button" class="icon-btn" data-browser-signout="${esc(b.id)}" aria-label="Sign ${esc(b.browser)} out" title="Sign this browser out of tavya">${trashIcon()}</button></span>
+    </div>`).join('');
+  const attr = 'data-pb';
+  const sites = Object.entries(view.sites || {}).sort(([a], [b]) => a.localeCompare(b));
+  const toggle = (site, key, on, glyph, tip) => `<button type="button" class="btn sm icon-btn browser-toggle" data-site="${esc(site)}" data-site-toggle="${key}" aria-pressed="${on}" title="${esc(tip)}" aria-label="${esc(tip)}">${glyph}</button>`;
+  const siteRows = sites.map(([site, rule]) => `<div class="setting-row personal-row browser-site" data-site-row="${esc(site)}">
+      <span class="setting-label mono" title="${esc(site)}">${esc(site)}</span>
+      <span class="setting-value"><select class="personal-select" data-site="${esc(site)}" data-site-access aria-label="${esc(`Agents on ${site}`)}">
+        <option value="allowed"${rule.access === 'allowed' ? ' selected' : ''}>Allowed</option><option value="blocked"${rule.access === 'blocked' ? ' selected' : ''}>Blocked</option></select>
+        ${toggle(site, 'approvals', rule.approvals === 'avatar', 'A', 'My Avatār approves sending, buying, deleting and account changes here')}
+        ${toggle(site, 'downloads', !!rule.downloads, '↓', 'Allow downloads from this site')}
+        ${toggle(site, 'uploads', !!rule.uploads, '↑', 'Let agents upload files here without asking')}</span>
+      <span class="setting-actions"><button type="button" class="icon-btn" data-site-forget="${esc(site)}" aria-label="${esc(`Forget ${site}`)}" title="Forget: agents ask again">×</button></span>
+    </div>`).join('');
+  const log = (view.log || []).slice(0, 30).map((entry) => {
+    const project = projectById(entry.projectId);
+    const task = entry.taskNum != null && project ? `<a href="${esc(taskAddress(projectBase(project.id), { id: entry.taskId, num: entry.taskNum }))}" data-spa>#${esc(entry.taskNum)}</a>` : `#${esc(entry.taskNum ?? '?')}`;
+    const [chip, tone] = BROWSER_OUTCOME_CHIP[entry.outcome] || [];
+    return `<div class="browser-log-row"><time class="setting-muted" title="${esc(new Date(entry.ts).toLocaleString())}">${esc(fmtAgo(entry.ts))}</time>${task}
+      <span>${esc(BROWSER_ACTION_WORDS[entry.action] || entry.action)}${entry.site ? ` <span class="mono">${esc(entry.site)}</span>` : ''}${entry.personName ? ` <span class="setting-muted">· ${esc(entry.personName)}’s task</span>` : ''}</span>
+      ${chip ? `<span class="chip ${tone}">${esc(chip)}</span>` : '<span></span>'}</div>`;
+  }).join('');
+  // Sign-ins the person gave tasks from the extension (wiki features/browser-extension § Sign-in handover).
+  const signIns = (view.signIns || []).map((g) => {
+    const project = g.task?.projectId ? projectById(g.task.projectId) : undefined;
+    const to = g.scope === 'task'
+      ? (g.task?.num != null && project ? `<a href="${esc(taskAddress(projectBase(project.id), { id: g.task.id, num: g.task.num }))}" data-spa>#${esc(g.task.num)}</a>` : `#${esc(g.task?.num ?? '?')}`)
+      : 'All my tasks';
+    const last = g.lastUse?.outcome === 'rejected' ? ' · <span class="chip failed" title="The site turned it away on the task’s computer">Signed out</span>'
+      : g.lastUse?.outcome === 'restored' ? ' · in use' : '';
+    return `<div class="setting-row personal-row" data-sign-in="${esc(g.itemId)}">
+      <span class="setting-label"><span class="personal-what"><span class="personal-name mono">${esc(g.site)}</span><span class="personal-sites setting-muted">${to} · ${esc(fmtAgo(g.givenAt))}${last}</span></span></span>
+      <span class="setting-value">${g.sealed ? '<span class="chip" title="Locked in your browser so only that task’s computer can open it. Deleted when the task ends.">Locked to its computer</span>'
+        : '<span class="chip" title="Kept in your tavya vault, encrypted by tavya, for any of your tasks until you take it back.">In your vault</span>'}</span>
+      <span class="setting-actions"><button type="button" class="icon-btn" data-sign-in-back="${esc(g.itemId)}" aria-label="${esc(`Take back the ${g.site} sign-in`)}" title="Take back: delete it and sign the task out of this site">${trashIcon()}</button></span>
+    </div>`;
+  }).join('');
+  box.innerHTML = (browsers || `<div class="setting-row"><span class="setting-label setting-muted">No browser yet</span><span class="setting-value"></span>
+      <span class="setting-actions"><a class="btn sm" href="/download#in-your-browser" data-spa>Get the extension</a></span></div>`)
+    + `<div class="setting-row personal-row">
+        <span class="setting-label">${view.stopped ? '<span class="chip failed">Agents stopped</span>' : 'Who may use it'}</span>
+        <span class="setting-value">${personalSharingSelects(view.sharing, attr)}${personalPeopleHtml(view.sharing, attr, view.peopleNames)}</span>
+        <span class="setting-actions">${view.stopped ? '<button type="button" class="btn sm" data-browser-stop="resume">Let agents back in</button>'
+          : `<button type="button" class="btn sm danger" data-browser-stop="stop" title="Stop every agent in all your browsers now">Stop agents</button>`}</span></div>
+      <div class="setting-row"><span class="setting-label">Other sites ${policyTip('Sites you have not decided on. Email, banking, payments, password managers, government and sign-in sites wait for you either way, and tavya itself is never open to agents.')}</span>
+        <span class="setting-value"><select class="personal-select" data-other-sites aria-label="Other sites"><option value="ask"${view.otherSites === 'ask' ? ' selected' : ''}>Ask me first</option><option value="allow"${view.otherSites === 'allow' ? ' selected' : ''}>Allow</option></select></span><span class="setting-actions"></span></div>
+      ${siteRows}
+      ${signIns ? `<div class="setting-row"><span class="setting-label">Sign-ins given ${policyTip('Sites you signed your tasks into from the extension (Give this sign-in). Taking one back deletes it and signs the task out of that site; to end it everywhere, sign out on the site itself.')}</span><span class="setting-value"></span><span class="setting-actions"></span></div>${signIns}` : ''}
+      <details class="browser-log"><summary>Activity ${policyTip('Which task used which site and what it did there. Never what the pages said.')}</summary>${log || '<div class="queue-empty">Nothing yet.</div>'}</details>`;
+  box.querySelectorAll('[data-browser-signout]').forEach((button) => button.addEventListener('click', () =>
+    send(`/api/user/browser/devices/${encodeURIComponent(button.dataset.browserSignout)}`, { method: 'DELETE' }, 'Signed out')));
+  box.querySelector('[data-browser-stop]')?.addEventListener('click', (event) => {
+    const stop = event.currentTarget.dataset.browserStop === 'stop';
+    void send('/api/user/browser/stop', { method: 'POST', body: JSON.stringify({ stopped: stop }) }, stop ? 'Agents stopped' : 'Agents may work again');
+  });
+  box.querySelectorAll(`select[${attr}][data-sharing]`).forEach((select) => select.addEventListener('change', () =>
+    send('/api/user/browser', { method: 'PATCH', body: JSON.stringify({ sharing: { [select.dataset.sharing]: select.value } }) }, 'Saved')));
+  box.querySelectorAll(`[${attr}][data-unshare]`).forEach((button) => button.addEventListener('click', () => {
+    const people = { ...view.sharing?.people };
+    delete people[button.dataset.unshare];
+    void send('/api/user/browser', { method: 'PATCH', body: JSON.stringify({ sharing: { people } }) }, 'Saved');
+  }));
+  box.querySelector('[data-other-sites]')?.addEventListener('change', (event) =>
+    send('/api/user/browser', { method: 'PATCH', body: JSON.stringify({ otherSites: event.currentTarget.value }) }, 'Saved'));
+  const putSite = (site, rule) => send(`/api/user/browser/sites/${encodeURIComponent(site)}`, { method: 'PUT', body: JSON.stringify(rule) }, 'Saved');
+  box.querySelectorAll('[data-site-access]').forEach((select) => select.addEventListener('change', () =>
+    putSite(select.dataset.site, { ...view.sites[select.dataset.site], access: select.value })));
+  box.querySelectorAll('[data-site-toggle]').forEach((button) => button.addEventListener('click', () => {
+    const rule = view.sites[button.dataset.site] || {};
+    const key = button.dataset.siteToggle;
+    void putSite(button.dataset.site, { ...rule, [key]: key === 'approvals' ? (rule.approvals === 'avatar' ? 'me' : 'avatar') : !rule[key] });
+  }));
+  box.querySelectorAll('[data-sign-in-back]').forEach((button) => button.addEventListener('click', () =>
+    send(`/api/user/browser/sign-ins/${encodeURIComponent(button.dataset.signInBack)}`, { method: 'DELETE' }, 'Taken back')));
+  box.querySelectorAll('[data-site-forget]').forEach((button) => button.addEventListener('click', () =>
+    send(`/api/user/browser/sites/${encodeURIComponent(button.dataset.siteForget)}`, { method: 'DELETE' }, 'Forgotten')));
+}
+
 // A project's Connected apps: the accounts it owns, and those people shared with it.
 // An account connected here is the project's (its maintainers manage it).
 async function hydrateProjectConnections(proj) {
@@ -30249,7 +30603,7 @@ async function hydratePersonalManagers(card) {
 // credentials, which its maintainers manage, and the organization's it may use.
 function passwordsCard({ projectId } = {}) {
   return `<div class="card" id="vault-card"${projectId ? ` data-project="${esc(projectId)}"` : ''}>
-    <div class="section-h">Passwords${projectId ? ` ${policyTip('This project’s credentials and the organization’s its tasks may use. Its maintainers manage, view and approve requests for the project’s own; only its tasks use them, and they are deleted with it.')}` : ''}</div>
+    <div class="section-h">Passwords${projectId ? '' : ` ${conceptTip('vault')}`}${projectId ? ` ${policyTip('This project’s credentials and the organization’s its tasks may use. Its maintainers manage, view and approve requests for the project’s own; only its tasks use them, and they are deleted with it.')}` : ''}</div>
     <div class="vault-risk" role="note">
       <span class="vault-risk-mark" aria-hidden="true">!</span>
       <span>At your own risk: an agent can leak any password it may see or use. Prefer <a href="${projectId ? '#project-connections' : '#settings-connections'}">MCP or Composio</a>. ${policyTip(VAULT_RISK_TIP)}</span>
@@ -30260,7 +30614,7 @@ function passwordsCard({ projectId } = {}) {
     </button>
 
     <div class="section-sub vault-import-h">Live from a password manager
-      ${policyTip(`Link 1Password or Bitwarden and add items from it: ${siteName()} reads each one from the password manager only when a task uses it, and keeps it only until that task ends, encrypted, to hide it from what the task shows.${projectId ? ' A link made here is this project’s own.' : ''}`)}</div>
+      ${policyTip(`${conceptText('password-manager')} It is kept to hide it from what the task shows.${projectId ? ' A link made here is this project’s own.' : ''}`)}</div>
     <div class="setting-rows ruled vault-managers">Loading…</div>
 
     ${projectId ? '' : `<div class="section-sub vault-import-h">Import from a password manager
@@ -31454,7 +31808,7 @@ function inboxTitle(item, fallback = item.kind) {
 // Every priority is explicit; color and bars make the urgent levels scannable.
 function urgencyChip(urgency) {
   const level = URGENCY_LEVELS[urgencyRank(urgency)];
-  return `<span class="urgency-chip ${level}" aria-label="${level} priority"><span class="priority-bars" aria-hidden="true">${'▮'.repeat(urgencyRank(level) + 1)}</span> ${level}</span>`;
+  return `<span class="urgency-chip ${level}" aria-label="${level} urgency"><span class="priority-bars" aria-hidden="true">${'▮'.repeat(urgencyRank(level) + 1)}</span> ${level}</span>`;
 }
 
 // Asks that are not a task's — a sign-in to renew, storage over its limit, an
@@ -32399,7 +32753,9 @@ const APP_REDIRECT_URI = 'io.tavya.app://signed-in';
 const DESKTOP_CLIENT_ID = 'tavya-desktop';
 const DESKTOP_REDIRECT_URI = 'http://127.0.0.1/signed-in';
 // The apps' clients, as the consent page and Apps and tokens name them.
-const APP_CLIENTS = { [APP_CLIENT_ID]: { label: 'Phone', where: 'on your phone' }, [DESKTOP_CLIENT_ID]: { label: 'Desktop', where: 'on your computer' } };
+const APP_CLIENTS = { [APP_CLIENT_ID]: { label: 'Phone', where: 'on your phone' }, [DESKTOP_CLIENT_ID]: { label: 'Desktop', where: 'on your computer' },
+  // The browser extension (wiki features/browser-extension): agents in this browser, on the sites you allow.
+  'tavya-browser': { label: 'Browser', where: 'in this browser', who: 'Agents work here only on sites you allow' } };
 function renderAppSignIn(error = '') {
   document.body.classList.remove('landing-active');
   document.title = `Sign in · ${siteName()}`;
@@ -32828,7 +33184,6 @@ function profileWalkthroughRow(userId) {
 // ── Profile → Personal: a person's own logins, keys, cards, app accounts
 // and password managers (wiki features/personal-items). Each section is one
 // `.personal-section` the card hydrates; a section's rows save on change.
-const PERSONAL_TIP = 'Yours, in every organization you belong to. Your tasks use them as you choose; anyone else’s task asks you (or your Avatār) first. Nobody else decides, not even an organization’s admins. Leaving an organization takes them with you.';
 const PERSONAL_VISIBILITY = [['organization', 'Visible to my organizations', 'Other members’ tasks see its name, sites and that it is yours (never the secret), and may ask you for it.'],
   ['private', 'Only my tasks', 'Nobody else’s task sees it at all.']];
 const PERSONAL_OWN_TASKS = [['allow', 'My tasks: allow', 'Your own tasks use it without asking.'], ['ask', 'My tasks: ask', 'Your own tasks ask first, too.']];
@@ -32843,8 +33198,13 @@ function personalSections() {
       typeof hydratePersonalCards === 'function' ? hydratePersonalCards : undefined],
     ['apps', 'Apps', 'Your own app accounts (MCP or Composio), in each organization where you connected them.',
       typeof hydratePersonalApps === 'function' ? hydratePersonalApps : undefined],
-    ['managers', 'Password managers', 'Link 1Password or Bitwarden: tavya fetches a secret from it only when a task uses it, and never keeps a copy.',
+    ['managers', 'Password managers', conceptText('password-manager'),
       typeof hydratePersonalManagers === 'function' ? hydratePersonalManagers : undefined],
+    ['browser', 'Browser', 'Agents can work in your own browser, with your sign-ins, through the tavya extension: in tab groups of their own, only on sites you allow, asking before they send, buy, delete, post or change an account.',
+      // Where an organization of theirs has it (Early access: person-browser).
+      (S.organizations || []).some((o) => (o.features || []).includes('person-browser')) && typeof hydratePersonalBrowser === 'function' ? hydratePersonalBrowser : undefined],
+    ['relay', 'My computer', 'Agents’ browsing can go through your computer when you turn it on in the tavya app (or run tavya relay): sites that block cloud servers then see your home IP. It never reaches your home network. The log shows which task reached which site.',
+      typeof hydratePersonalRelay === 'function' ? hydratePersonalRelay : undefined],
   ].filter(([, , , hydrate]) => hydrate);
 }
 
@@ -32866,7 +33226,7 @@ function personalPeopleHtml(sharing, attr, names = {}) {
 
 function personalCard() {
   return `<div class="card" id="profile-personal">
-    <div class="section-h">Personal ${policyTip(PERSONAL_TIP)}</div>
+    <div class="section-h">Personal ${conceptTip('personal', 'Not even an organization’s admins decide for them.')}</div>
     <div class="personal-section" data-personal="logins">
       <div class="section-sub">Logins and keys ${policyTip('Passwords, API keys, SSH keys and .env files of your own. Stored encrypted under your own key; agents use them without seeing them unless you allow it.')}</div>
       <div class="setting-rows ruled personal-items">Loading…</div>
@@ -33165,7 +33525,7 @@ function notificationsCard() {
   // Loudest first, the same order the inbox itself is in.
   const levels = [...URGENCY_LEVELS].reverse();
   return `<div class="card" id="notifications">
-    <div class="section-h">Notifications ${policyTip('Agents set an urgency when they need you; approvals arrive as high. Choose what each level does. Everything except email and push applies to this browser only.')}</div>
+    <div class="section-h">Notifications ${conceptTip('urgency', 'Approvals arrive as high. Choose what each level does. Everything except email and push applies to this browser only.')}</div>
     <div class="notify-grid" style="--notify-columns:${behaviours.length}">
       <div class="notify-row notify-head"><span>Urgency</span>${behaviours.map((behaviour) =>
     behaviour.key === 'email' && !emailReady ? `<span class="notify-off">${behaviour.label} ${policyTip(headTip.email)}</span>`
@@ -33343,9 +33703,52 @@ function thisAppCard() {
         <span class="setting-value"></span>
         <span class="setting-actions"><input class="toggle" type="checkbox" id="app-login" /></span>
       </label>
+      <div class="setting-row" id="app-relay-row" hidden>
+        <label class="setting-label" for="app-relay">Route agents’ browsing through this computer ${policyTip(RELAY_TOGGLE_TIP)}</label>
+        <span class="setting-value setting-muted" id="app-relay-note"></span>
+        <span class="setting-actions"><input class="toggle" type="checkbox" id="app-relay" /></span>
+      </div>
       <div class="setting-row" id="app-update"><span class="setting-label">Version</span><span class="setting-value setting-muted">…</span><span class="setting-actions"></span></div>
     </div>
   </div>`;
+}
+// Route agents' browsing through this computer (wiki features/browsing-relay):
+// the desktop app's switch (its shell, TavyaRelay), and what it carries now.
+const RELAY_TOGGLE_TIP = 'Sites will see your home IP for agents’ browsing, so their actions look like yours.';
+function relayStateText(state) {
+  if (!state?.enabled) return '';
+  const tasks = (state.tasks || []).map((task) => (task.num != null ? `#${task.num}` : 'a task'));
+  if (state.status === 'online') return tasks.length ? `Browsing for ${tasks.slice(0, 4).join(', ')}${tasks.length > 4 ? ` +${tasks.length - 4}` : ''}` : 'On';
+  return { connecting: 'Connecting…', offline: state.detail || 'Offline', replaced: state.detail, refused: state.detail, stopped: 'Off' }[state.status] || '';
+}
+function paintAppRelay(state) {
+  const toggle = $('#app-relay'), note = $('#app-relay-note');
+  if (!toggle || !state) return;
+  toggle.checked = !!state.enabled;
+  if (note) { note.textContent = relayStateText(state); note.title = state.detail || ''; }
+}
+async function wireAppRelay() {
+  const relay = nativePlugin('TavyaRelay'), row = $('#app-relay-row');
+  if (!relay || !row) return;
+  row.hidden = false;
+  paintAppRelay(await relay.get().catch(() => null));
+  const toggle = $('#app-relay');
+  toggle.addEventListener('change', async () => {
+    toggle.disabled = true;
+    try { paintAppRelay(await relay.set({ enabled: toggle.checked })); }
+    catch (error) { toggle.checked = !toggle.checked; toast(plainError(error), true); }
+    finally { toggle.disabled = false; }
+  });
+  let shown = '';
+  await relay.addListener?.('relayStatus', (state) => {
+    paintAppRelay(state);
+    // Profile → Personal says what tavya sees of it; read it again once it settles.
+    if (state?.status !== shown && ['online', 'stopped', 'offline'].includes(state?.status)) {
+      shown = state.status;
+      const card = $('#profile-personal');
+      if (card) setTimeout(() => { if (card.isConnected) void hydratePersonalRelay(card); }, 600);
+    }
+  });
 }
 // A phone app's own settings: on Android, whether tavya is the phone's digital
 // assistant (the system's setting; the app can only open it). Hidden where the
@@ -33474,6 +33877,7 @@ function wireProfileView() {
   if (S.profileUserId && S.profileUserId !== S.user?.id) return;
   wireNotificationsCard();
   wireThisApp().catch(() => {});
+  wireAppRelay().catch(() => {});
   wirePhoneApp().catch(() => {});
   void hydrateProfilePlans();
   wirePersonalCard();
@@ -34073,7 +34477,7 @@ function installationView() {
       <div class="card site-traffic" id="site-traffic-card"><span class="task-sub">Loading…</span></div>
       <div class="settings-section-title" id="installation-errors"><div>Error reports ${policyTip(`Unexpected errors of ${siteName()}’s own start a task in this project that finds the cause and fixes it. One runs at a time; it hears of further errors while it works.`)}</div></div>
       <div class="card" id="error-reports-card"><span class="task-sub">Loading…</span></div>
-      <div class="settings-section-title" id="installation-early-access"><div>Early access ${policyTip('New features reach organizations that turned on Early access first, then everyone.')}</div></div>
+      <div class="settings-section-title" id="installation-early-access"><div>Early access ${conceptTip('early-access')}</div></div>
       <div class="card" id="early-access-card"><span class="task-sub">Loading…</span></div>
       <div class="settings-section-title" id="installation-limits"><div>Service limits ${policyTip(`Shared accounts and this server against their plans`)}</div></div>
       <div class="card service-limits" id="service-limits-card"><span class="task-sub">Loading…</span></div>
@@ -35325,18 +35729,19 @@ function organizationView() {
     <div class="settings-section-title" id="settings-people"><div>People &amp; authorization</div></div>
     <div class="card"><div class="section-h">People</div><div id="org-members">Loading…</div>
       <div class="authz-invite-row"><input id="invite-email" type="email" placeholder="teammate@company.com" aria-label="Email to invite">${authorizationEditorHtml('invite-authorization', { level: 'developer', scope: 'organization' }, authorizationProjects)}<button class="btn sm primary" id="invite-member">Invite</button></div><div id="invite-result" class="task-sub"></div></div>
-    <div class="card"><div class="section-h">Teams ${policyTip('Teams are reusable review routes: a team named Leaders is available to workflows as @team:leaders.')}</div><div id="org-teams">Loading…</div><datalist id="org-people-options"></datalist><div class="inline-form team-create"><input id="team-name" placeholder="New team name" aria-label="New team name"><button class="btn sm" id="create-team">Create team</button></div></div>
+    <div class="card"><div class="section-h">Teams ${conceptTip('team')}</div><div id="org-teams">Loading…</div><datalist id="org-people-options"></datalist><div class="inline-form team-create"><input id="team-name" placeholder="New team name" aria-label="New team name"><button class="btn sm" id="create-team">Create team</button></div></div>
     <div class="card"><div class="setting-rows"><div class="setting-row"><span class="setting-label">Name visibility ${policyTip('Whether this organization’s name appears in organization search. Joining still needs an invitation, and the operator can always find every organization.')}</span>
       <span class="setting-value"><select id="organization-name-visibility" aria-label="Organization name visibility" disabled>
         <option value="members" ${org?.nameVisibility !== 'public' ? 'selected' : ''}>Members only</option>
         <option value="public" ${org?.nameVisibility === 'public' ? 'selected' : ''}>Everyone signed in</option>
       </select></span></div>
       <div id="organization-conversation-sharing"><div class="setting-row setting-muted">Loading…</div></div>
-      <div id="organization-early-access"><div class="setting-row setting-muted">Loading…</div></div></div></div>
+      <div id="organization-early-access"><div class="setting-row setting-muted">Loading…</div></div>
+      <div id="organization-relays"><div class="setting-row setting-muted">Loading…</div></div></div></div>
     <div class="card" id="organization-roles"><div class="setting-muted">Loading roles…</div></div>
     <div class="settings-section-title" id="settings-code"><div>Resources</div></div>
-    <div class="card"><div class="section-h">Git &amp; GitHub</div><div id="org-github">Loading…</div></div>
-    <div class="card"><div class="section-h" id="settings-computers">Computers ${policyTip('The cloud computers tasks run on. Each task’s computer—its size, experience and network—is set in the task form and Task defaults.')}</div><div id="org-computers">Loading…</div></div>
+    <div class="card"><div class="section-h">Git &amp; GitHub ${conceptTip('repository')}</div><div id="org-github">Loading…</div></div>
+    <div class="card"><div class="section-h" id="settings-computers">Computers ${conceptTip('computer', 'Each task’s size, experience and network are set in the task form and Task defaults.')}</div><div id="org-computers">Loading…</div></div>
     <div class="card"><div class="section-h" id="settings-storage">Data storage ${policyTip(`Where project data, saved task workspaces and review files are kept, and what uses the space. For live or fast-changing data, add the bucket to a project as a service instead of copying it into ${siteName()}.`)}</div><div id="org-storage">Loading…</div></div>
 
     ${globalSettingsView(true)}
@@ -35354,7 +35759,7 @@ function organizationView() {
         <span class="setting-actions"><button class="btn sm danger" id="delete-organization">Delete…</button></span></div>` : ''}
     </div></div>
     <details class="card settings-disclosure" data-settings-access="organization" hidden><summary><b>Single sign-on &amp; directory sync ${policyTip('For companies with an identity provider: OIDC signs employees in through your company; SCIM adds, removes and groups them. Use the values your identity administrator gives you.')}</b></summary><div id="org-identity" data-unsaved>Loading…</div></details>
-    <div class="card" id="settings-experimental"><div class="section-h">Experimental</div><div id="organization-avatar-settings">Loading…</div></div>
+    <div class="card" id="settings-experimental"><div class="section-h">Experimental</div><div id="organization-avatar-settings">Loading…</div><div id="organization-browser-settings"></div></div>
     <div id="org-misc-slot"></div>
     </div></div></div>`;
 }
@@ -35398,15 +35803,15 @@ function renderOrganizationRoles() {
   const roles = catalog.profiles.slice().sort((a, b) => levels.findIndex((level) => level.id === a.id) - levels.findIndex((level) => level.id === b.id));
   // Folded: a reference most people open rarely. A role's description is its
   // tip; its capabilities show their ids, and its exact grant patterns fold under it.
-  root.innerHTML = `<details class="settings-disclosure roles-fold"><summary><b>Roles ${policyTip('Expand a role, then a category, to see what it may do. Access is limited by the selected projects or organization and by the person granting it; task actions also depend on workflow state.')}</b><span>${roles.length}</span></summary>
+  root.innerHTML = `<details class="settings-disclosure roles-fold"><summary><b>Roles ${conceptTip('level', 'Expand one to see what it may do. Access is also limited by the projects chosen and by the person granting it.')}</b><span>${roles.length}</span></summary>
     ${roles.map((role) => `<details class="authorization-role">
       <summary><b>${esc(role.name)}</b>${policyTip(role.description)}${role.builtin ? '' : '<span class="chip">Custom</span>'}</summary>
       ${roleCapabilityTree(catalog.capabilityGroups, role.capabilities)}
-      <details class="role-capability-group"><summary>Exact grant patterns ${policyTip('A * grants every matching capability, including future ones. Scope limits still apply; for example, project scope excludes Review-gate approval.')}</summary><ul>${role.capabilities.map((cap) => `<li><code>${esc(cap)}</code></li>`).join('')}</ul></details>
+      <details class="role-capability-group"><summary>Exact grant patterns ${conceptTip('capability', 'A * grants every matching one, future ones too; scope limits still apply.')}</summary><ul>${role.capabilities.map((cap) => `<li><code>${esc(cap)}</code></li>`).join('')}</ul></details>
     </details>`).join('')}
     ${catalog.canCreate ? `<details class="authorization-role"><summary><b>Create role</b>${policyTip('Choose specific capabilities. Only permissions you can grant within this organization are offered. New roles are available for people and tasks; existing grants stay unchanged.')}</summary>
       <form id="create-authorization-role">
-        <label class="form-row">Role name<input name="name" required maxlength="80" placeholder="Release coordinator"></label>
+        <label class="form-row">Role name<input name="name" required maxlength="80" placeholder="Release co-ordinator"></label>
         <label class="form-row">Description<input name="description" required maxlength="240" placeholder="What this role can do"></label>
         ${roleCapabilityTree(catalog.capabilityGroups, catalog.creatableCapabilities, true)}
         <p class="task-sub" id="role-selection-count" aria-live="polite">0 capabilities selected</p>
@@ -35458,8 +35863,10 @@ async function hydrateOrganizationView(panes = ORGANIZATION_PANES) {
     hydrateSettingsAccess({ organizationId });
     hydrateConversationSharing('organization', organizationId);
     hydrateEarlyAccess(organizationId);
+    hydrateOrganizationRelays(organizationId);
     hydrateAskTarget(organizationId);
     hydrateAvatarAvailability('organization', organizationId);
+    void hydrateBrowserAvailability(organizationId);
     setEventHandler($('#export-organization'), 'click', () => location.assign(`/api/organizations/${encodeURIComponent(S.organizationId)}/export`));
     const renameOrganization = async () => {
       const name = $('#organization-name')?.value.trim();
@@ -35705,7 +36112,7 @@ async function hydrateOrganizationView(panes = ORGANIZATION_PANES) {
   await Promise.all(panes.map((pane) => paint[pane]()));
 }
 async function createOrganization() {
-  const answer = await promptText('Organization name', '', { toggle: { label: 'Fully autonomous organization', tip: AUTONOMOUS_ORGANIZATION_TIP } });
+  const answer = await promptText('Organization name', '', { toggle: { label: 'Fully autonomous organization', tip: conceptText('autonomous', AUTONOMOUS_ORGANIZATION_TIP) } });
   const name = answer?.value?.trim();
   if (!name) { syncOrganizationSwitcher(); return; }
   try {
@@ -35781,8 +36188,9 @@ function repositoryCheckoutName(source) {
 const commandLines = (text) => text.split('\n').map((line) => line.trim()).filter(Boolean);
 
 /** What the "Fully autonomous" switches mean (wiki features/autonomy). */
-const AUTONOMOUS_TIP = 'Agents run it with nobody asked: a co-ordinator plans and steers the work, and agents answer questions and review work, and an Avatār with full authority in this project decides requests. Spending starts at a $50 budget.';
-const AUTONOMOUS_ORGANIZATION_TIP = 'Agents run it with nobody asked: a co-ordinator creates and steers every project, and agents answer questions and review work, and an Avatār with Super-administrator authority decides requests. Spending starts at a $50 budget.';
+// The glossary's autonomous project, then what each switch sets up.
+const AUTONOMOUS_TIP = 'Its Avatār holds Project maintainer in this project. Spending starts at a $50 budget.';
+const AUTONOMOUS_ORGANIZATION_TIP = 'Here the CEO starts and steers every project, and the Avatār holds Super-administrator. Spending starts at a $50 budget.';
 
 // New project: the name, the project's GitHub repository, and folded Secrets
 // and Environment — what Project settings holds that a project needs to start.
@@ -35810,7 +36218,7 @@ function newProject(options) {
       <div class="np-install"></div>
       <label class="form-row"><span>Boot ${policyTip('Runs as each task starts.')}</span><textarea class="np-boot" aria-label="Boot" rows="2" spellcheck="false" placeholder="npm run db:migrate"></textarea></label>
     </div></details>
-    <label class="np-autonomous"><input type="checkbox" class="toggle" id="np-autonomous" aria-label="Fully autonomous project"><span>Fully autonomous project</span>${policyTip(AUTONOMOUS_TIP)}</label>
+    <label class="np-autonomous"><input type="checkbox" class="toggle" id="np-autonomous" aria-label="Fully autonomous project"><span>Fully autonomous project</span>${conceptTip('autonomous', AUTONOMOUS_TIP)}</label>
     <div class="form-error new-project-error" role="alert" hidden></div>
     <div class="new-project-actions"><button class="btn new-project-cancel" type="button">Cancel</button><button class="btn primary" type="submit">Create project</button></div>
   </form></div>`;
@@ -36967,7 +37375,8 @@ async function renderSitePage(path = '/docs') {
   const response = await feedbackFetch(`/${page.file}`).catch(() => null);
   if (location.pathname.replace(/\/$/, '') !== page.path) return; // navigated on meanwhile
   const source = (response?.ok ? await response.text() : `# ${page.title}\n\nThis page could not be loaded. Reload to try again.`)
-    .replaceAll('{{comparison}}', () => globalThis.KarmaxSite.comparisonTable());
+    .replaceAll('{{comparison}}', () => globalThis.KarmaxSite.comparisonTable())
+    .replaceAll('{{glossary}}', () => globalThis.KarmaxSite.glossaryList());
   const template = document.createElement('template');
   template.innerHTML = renderMarkdown(source.replaceAll('{{origin}}', location.origin));
   // Every section is linkable (the console points at them), links between
@@ -38280,7 +38689,7 @@ async function renderOAuthConsent() {
   const app = APP_CLIENTS[client.id];
   const phone = !!app;
   grantFrame(`<h1 class="grant-title">${phone ? `${siteNameMarkup()} ${app.where}` : esc(client.name || 'An app')}</h1>
-    <p class="grant-who">${grantClientChip(client)} <span class="task-sub" title="${esc(`Returns to ${request.redirectHost || ''}`)}">${phone ? 'Sign the app in as you' : `will act as you${client.kind === 'metadata' ? '' : ` · ${esc(request.redirectHost || '')}`}`}</span></p>
+    <p class="grant-who">${grantClientChip(client)} <span class="task-sub" title="${esc(`Returns to ${request.redirectHost || ''}`)}">${phone ? app.who || 'Sign the app in as you' : `will act as you${client.kind === 'metadata' ? '' : ` · ${esc(request.redirectHost || '')}`}`}</span></p>
     <div id="consent-limit">${phone ? '' : grantLimitMarkup(request.levels || [], projects, request.requested || {})}</div>
     <div class="grant-actions"><button class="btn primary" id="consent-allow">Allow</button><button class="btn" id="consent-deny">Deny</button></div>
     <p class="grant-msg" id="grant-msg" role="alert"></p>`);
@@ -38367,7 +38776,7 @@ async function hydrateAppGrants() {
   const levels = result.levels || [];
   const day = (epoch) => new Date(epoch).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
   box.innerHTML = result.grants.length ? result.grants.map((grant) => `<div class="member-row app-grant-row" data-grant="${esc(grant.id)}">
-      <div><b>${esc(grant.name)}</b> <span class="chip">${(grant.kind === 'app' && APP_CLIENTS[grant.clientId]?.label) || GRANT_KIND_LABEL[grant.kind] || esc(grant.kind)}</span>${grant.current ? ' <span class="chip active">This one</span>' : ''}
+      <div><b>${esc(grant.name)}</b> <span class="chip">${((grant.kind === 'app' || grant.kind === 'browser') && APP_CLIENTS[grant.clientId]?.label) || GRANT_KIND_LABEL[grant.kind] || esc(grant.kind)}</span>${grant.current ? ' <span class="chip active">This one</span>' : ''}
         <p class="task-sub">${esc(grantLimitSummary(levels, projects, grant.ceiling || {}))}${grant.limitedByCreator ? ` ${policyTip('Created by an agent: also limited to what that agent could do.')}` : ''}
           · ${grant.lastUsedAt ? `used ${esc(fmtAgo(grant.lastUsedAt))}` : 'never used'}
           · <span title="${esc(`Created ${new Date(grant.createdAt).toLocaleString()}`)}">${grant.kind === 'token' ? 'expires' : 'expires if unused by'} ${esc(day(grant.expiresAt))}</span></p></div>

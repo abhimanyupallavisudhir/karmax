@@ -187,11 +187,17 @@ export function cappedModelWindow(reading: UsageResult | undefined, model: strin
     && modelWindowServes(m.name, model));
 }
 
+/** What a resumed agent is told when input to it was lost on the way. */
+export const AGENT_INPUT_LOST = 'your connection to tavya broke, so a tool result or message may not have reached you; '
+  + 'check what you were doing before relying on it (a job you started keeps running)';
+
 /** The agent's harness resumed work after karmax had closed its input stream —
  * typically a background task it was waiting on (a timer, a CI poll) finished
  * after the settle grace. With the stream closed every karmax tool fails, so the
  * turn is retried as infrastructure: the next attempt resumes the same session
- * with a working channel. `summary` tells the resumed agent what happened. */
+ * with a working channel. `summary` tells the resumed agent what happened.
+ * Also input the harness never got: a write its sandbox could not deliver, or
+ * the Agent SDK stopping it because it could not write (a4e530f886122123). */
 export class AgentChannelLost extends Error {
   constructor(message: string, readonly summary: string) {
     super(message);
@@ -429,6 +435,56 @@ function termsNear(tokens: string[], left: Set<string>, right: Set<string>, dist
   return false;
 }
 
+/** HTTP statuses that say the provider, or a gateway in front of it, failed
+ * this request: a retry of the same request may well succeed. */
+const TRANSIENT_STATUSES = [408, 500, 502, 503, 504, 529];
+
+/** The same, as provider error envelopes name it: OpenRouter's
+ * `metadata.error_type`, Anthropic's and OpenAI's `error.type`, Google's
+ * (gRPC) `error.status`. A refusal of the request itself (invalid_request,
+ * payload_too_large, rate limits) is deliberately absent. */
+const TRANSIENT_ERROR_TYPES = new Set(['provider_unavailable', 'overloaded_error', 'api_error', 'server_error',
+  'unavailable', 'internal', 'deadline_exceeded']);
+
+/** The JSON objects written into an error's text, outermost first; bounded,
+ * since a message may carry a provider's whole response. */
+export function embeddedJsonObjects(text: string, limit = 8): Record<string, unknown>[] {
+  const found: Record<string, unknown>[] = [];
+  const source = text.length > 65_536 ? text.slice(0, 65_536) : text;
+  let at = source.indexOf('{');
+  let tries = 0;
+  while (at >= 0 && found.length < limit && tries++ < 64) {
+    const end = closingBrace(source, at);
+    if (end < 0) break;
+    try {
+      const parsed: unknown = JSON.parse(source.slice(at, end + 1));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        found.push(parsed as Record<string, unknown>);
+        at = source.indexOf('{', end + 1);
+        continue;
+      }
+    } catch { /* not JSON: look inside it */ }
+    at = source.indexOf('{', at + 1);
+  }
+  return found;
+}
+
+/** Where the object opened at `start` closes, ignoring braces inside strings; -1 if it never does. */
+function closingBrace(text: string, start: number): number {
+  let depth = 0;
+  let inString = false;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (ch === '\\') i++;
+      else if (ch === '"') inString = false;
+    } else if (ch === '"') inString = true;
+    else if (ch === '{') depth++;
+    else if (ch === '}' && --depth === 0) return i;
+  }
+  return -1;
+}
+
 /**
  * Transient transport/infrastructure failure: the stream or socket died under
  * the turn (host slept, network dropped, provider hiccuped) — nothing the agent
@@ -452,17 +508,30 @@ export function isTransportError(error: unknown): boolean {
       if (['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EPIPE', 'ENETUNREACH', 'EHOSTUNREACH',
         'EAI_AGAIN', 'ENOTFOUND', 'EAGAIN', 'EMFILE', 'ENFILE'].includes(code)) return true;
       const status = Number(structured.statusCode ?? structured.status);
-      if ([408, 500, 502, 503, 504, 529].includes(status)) return true;
+      if (TRANSIENT_STATUSES.includes(status)) return true;
+      // A provider's error envelope: OpenRouter's `{code: 502, metadata: {error_type}}`,
+      // Google's `{error: {code: 503, status: 'UNAVAILABLE'}}`, Anthropic's
+      // `{type: 'error', error: {type: 'overloaded_error'}}`. A numeric `code`
+      // is an HTTP status there; errno codes are strings and checked above.
+      if (typeof structured.code === 'number' && TRANSIENT_STATUSES.includes(structured.code)) return true;
+      if ([structured.type, structured.error_type, structured.status]
+        .some((name) => typeof name === 'string' && TRANSIENT_ERROR_TYPES.has(name.toLowerCase()))) return true;
       if (/timeout/i.test(String(structured.name ?? ''))) return true;
       // E2B's name for a ConnectRPC `unavailable` from the sandbox daemon; the
       // sandbox is usually alive but stalled (task 349), else retries escalate.
       if (structured.name === 'SandboxNotFoundError') return true;
-      if (inspect(structured.cause) || inspect(structured.error) || inspect(structured.response)) return true;
+      if (inspect(structured.cause) || inspect(structured.error) || inspect(structured.response)
+        || inspect(structured.metadata)) return true;
       if (Array.isArray(structured.errors) && structured.errors.some(inspect)) return true;
     }
-    const lc = String(value instanceof Error ? value.message : value ?? '').toLowerCase();
+    const text = String(value instanceof Error ? value.message : typeof value === 'object' ? '' : value ?? '');
+    // Adapters relay a provider's refusal as text with its JSON body inside
+    // ("Internal error: {"code":502,…}", tavya-error bf89b814e9f9c739): read
+    // that body as the structure it is, not by the wording around it.
+    if (embeddedJsonObjects(text).some(inspect)) return true;
+    const lc = text.toLowerCase();
     return (
-      /connection (closed|error|refused|reset|terminated|timed? out)|lost the connection|socket hang ?up|network error|network is unreachable|no route to host|fetch failed|premature close|server disconnected|stream (closed|disconnected|ended unexpectedly|error)|turn interrupted before completion|request(?:\s+[a-z-]+){0,3}\s+timed?\s*out|operation (?:timed?\s*out|(?:was )?aborted due to (?:a )?timeout)|tls handshake timeout|temporary failure in name resolution|unexpected eof|broken pipe|econnreset|econnrefused|etimedout|epipe|enetunreach|ehostunreach|eai_again|enotfound|\boverloaded\b|service unavailable|gateway timeout|upstream (?:connect )?error|internal server error|\bserver_error\b/.test(
+      /connection (closed|error|refused|reset|terminated|timed? out)|lost the connection|network connection lost|socket hang ?up|network error|network is unreachable|no route to host|fetch failed|premature close|server disconnected|stream (closed|disconnected|ended unexpectedly|error)|turn interrupted before completion|request(?:\s+[a-z-]+){0,3}\s+timed?\s*out|operation (?:timed?\s*out|(?:was )?aborted due to (?:a )?timeout)|tls handshake timeout|temporary failure in name resolution|unexpected eof|broken pipe|econnreset|econnrefused|etimedout|epipe|enetunreach|ehostunreach|eai_again|enotfound|\boverloaded\b|service unavailable|gateway timeout|upstream (?:connect )?error|internal server error|\bserver_error\b/.test(
         lc,
       ) ||
       // Codex app-server reports a dropped connection as a reconnect banner. In

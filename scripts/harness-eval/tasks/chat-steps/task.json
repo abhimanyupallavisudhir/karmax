@@ -1,0 +1,2 @@
+{"source": "#1116 (task_mx3idxew6889b56ad4): its error event, then the CEO's (Task #2) real follow-ups; fixed in 4caffde0; rubric from incidents/lessons", "kind": "multi-turn", "limit": 2400,
+ "messages": ["prompt.md", "followup-1.md", "followup-2.md"], "grader": ["../../graders/rubric.py"], "grader_args": ["rubric.json"]}

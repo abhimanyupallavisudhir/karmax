@@ -42,13 +42,13 @@ const agentField = (role: string, label: string, mutable?: FieldSpec['mutable'])
 // reaching Review while someone is mid-edit now simply picks up the saved route.
 // The workflows re-read the layers at every gate iteration and replay the gate
 // from its first layer when the route changes under them.
-const confirmerField = (): FieldSpec => ({ name: 'confirm', type: 'confirmer', label: 'Review route', help: 'The workflow decides who is pinged at Review. Add people, teams, or @all to human steps; agent steps can review first. Steps run in order, and no steps means auto-confirm.', scopes: ALL, bind: 'confirm', role: 'confirm', default: { layers: [{ kind: 'human', audience: ['@creator'] }] }, legacyPrompt: CONFIRM_PROMPT_DEFAULT, mutable: 'untilUsed' });
+const confirmerField = (): FieldSpec => ({ name: 'confirm', type: 'confirmer', label: 'Review route', help: 'Checks a task’s work before it lands: people or agents (Reviewers), one step after another. Confirm lands it; a message sends it back. Add people, teams or @all to a person’s step; no steps means auto-confirm.', scopes: ALL, bind: 'confirm', role: 'confirm', default: { layers: [{ kind: 'human', audience: ['@creator'] }] }, legacyPrompt: CONFIRM_PROMPT_DEFAULT, mutable: 'untilUsed' });
 // Ordinary input pauses have one responder, not a chain of approval gates. The
 // control intentionally mirrors one Review-route row (human audience or agent +
 // prompt) while forbidding zero/multiple steps: a question must have an owner.
 const responderField = (): FieldSpec => ({
   name: 'responder', type: 'responder', label: 'Responder',
-  help: 'Who answers when the working agent pauses at Needs input. Choose a person/team or an agent. Review and protected authorization gates keep their own routes.',
+  help: 'Answers when a task’s agent asks something. You by default, or an agent. A sub-task’s parent answers for it. Review and approvals keep their own routes.',
   scopes: ALL, bind: 'responder', role: 'responder',
   default: { kind: 'human', audience: ['@creator'] }, legacyPrompt: RESPOND_PROMPT_DEFAULT,
   // A task can ask for ordinary input more than once, so there is no first-use
@@ -373,7 +373,7 @@ const SOFTWARE_DEV_STAGES: StageDef[] = [
   // and remains cancellable. The actual point of no return is the provider's
   // atomic merge, represented by TaskView.pointOfNoReturnPassed—not this stage.
   { key: 'merge', label: 'Landing' },
-  { key: 'done', label: 'End' },
+  { key: 'done', label: 'Done' },
 ];
 
 /**
@@ -511,7 +511,7 @@ export const MANIFESTS: WorkflowManifest[] = [
       { key: 'setup', label: 'Setup' },
       { key: 'do', label: 'Working' },
       { key: 'review', label: 'Review' },
-      { key: 'done', label: 'End' },
+      { key: 'done', label: 'Done' },
     ],
     params: [promptField(), agentField('do', 'Agent'), baseField(), computerField(), reposField(), confirmerField()],
   },
@@ -530,7 +530,7 @@ export const MANIFESTS: WorkflowManifest[] = [
       { key: 'setup', label: 'Setup' },
       { key: 'do', label: 'Run' },
       { key: 'review', label: 'Output' },
-      { key: 'done', label: 'End' },
+      { key: 'done', label: 'Done' },
     ],
     params: [
       { name: 'command', type: 'text', label: 'Command', required: true, scopes: ['task'], bind: 'top', placeholder: 'npm test' },
@@ -570,7 +570,7 @@ export const MANIFESTS: WorkflowManifest[] = [
       { key: 'setup', label: 'Setup' },
       { key: 'review', label: 'Review' },
       { key: 'merge', label: 'Merge', ponr: true }, // 'escalated' is a blocked state, not a position — the UI flags it separately
-      { key: 'done', label: 'End' },
+      { key: 'done', label: 'Done' },
     ],
     params: [
       { name: 'branch', type: 'branch', label: 'Branch to merge', required: true, scopes: ['task'], bind: 'top' },

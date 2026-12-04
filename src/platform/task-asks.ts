@@ -10,6 +10,8 @@ import type { RequestKind } from '../domain/decision-kinds.js';
 import { ELICITATION_PREFIX, type McpElicitation } from './mcp-elicitations.js';
 import { personalAskText } from '../domain/personal-items.js';
 import { personalSpendAsk } from './personal-owner.js';
+import { avatarDecision } from './avatar-decisions.js';
+import { relayRequests, type RelayRequest } from './relays.js';
 
 /** A task's spend request as the to-do list reads it (Store.taskSpendRequests). */
 export interface SpendRequestRow { id: string; taskId?: string; cardId?: string; amount: number; currency: string; merchant?: string; why?: string;
@@ -23,10 +25,11 @@ export type RawRequest =
   | { kind: 'connection' | 'account' | 'project-account'; request: ServiceConnection }
   | { kind: 'repository-access'; request: RepositoryAccessRequest }
   | { kind: 'spend'; request: SpendRequestRow }
-  | { kind: 'elicitation'; request: McpElicitation };
+  | { kind: 'elicitation'; request: McpElicitation }
+  | { kind: 'relay'; request: RelayRequest };
 
 /** For an open request: whether the reader may decide it, whom it waits on otherwise, and its Ignore if theirs to use. */
-export type DecideRequest = (raw: RawRequest) => Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'dismissRoute'>>;
+export type DecideRequest = (raw: RawRequest) => Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'dismissRoute' | 'actions'>>;
 
 /**
  * A task's requests of people, every kind of task #1093's catalogue
@@ -48,7 +51,11 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     ? { decidedBy: actor(resolution.by), decidedAt: resolution.at, ...(resolution.action === 'deny' ? { declined: true } : {}) } : {};
   const read = async <T>(load: () => Promise<T[]>): Promise<T[]> => load().catch(() => []);
   const push = async (record: RequestRecord, raw: RawRequest) => {
-    records.push(record.state === 'open' && decide ? { ...record, ...(await decide(raw).catch(() => ({}))) } : record);
+    // An Avatār called in to decide it: its chip on the item (avatar-decisions.ts, task #1205).
+    const avatar = record.state === 'closed' ? undefined : await avatarDecision(store, { taskId, requestId: record.id },
+      { open: record.state === 'open', ...(record.decidedBy ? { by: record.decidedBy } : {}), ...(record.declined ? { declined: true } : {}) }).catch(() => undefined);
+    const shown = avatar ? { ...record, avatarDecision: avatar } : record;
+    records.push(record.state === 'open' && decide ? { ...shown, ...(await decide(raw).catch(() => ({}))) } : shown);
   };
 
   for (const request of await read(() => new PermissionRequests(store, organizationId).requests({ taskId }))) {
@@ -65,7 +72,7 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
       : `${request.mode === 'reveal' ? 'Reveal' : 'Use'} ${what}`;
     await push({ kind: 'credential', id: request.id, title,
       ...(request.why ? { why: request.why } : {}),
-      state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : 'done',
+      state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
       ...decided(request.resolution), createdAt: Number((request as { createdAt?: number }).createdAt ?? 0) }, { kind: 'credential', request });
   }
   for (const request of await read(() => new AuthorizationRequests(store, organizationId).requests({ taskId }))) {
@@ -105,7 +112,8 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     if (r.organizationId !== organizationId) continue;
     const open = r.status === 'open';
     const question = r.request.message.replace(/\s+/g, ' ').trim();
-    await push({ kind: 'elicitation', id: r.id, title: `${r.source.label}: ${question}`,
+    // A person's browser asks in its own words ("Click “Send” on … in your browser?", wiki features/browser-extension).
+    await push({ kind: 'elicitation', id: r.id, title: r.source.kind === 'browser' ? question.replace(/\*\*/g, '') : `${r.source.label}: ${question}`,
       ...(r.request.mode === 'url' ? { why: `Opens ${hostOf(r.request.url)}` } : {}),
       state: open ? (r.dismissed ? 'closed' : 'open') : r.status === 'expired' ? 'closed' : 'done',
       ...(r.decidedBy ? { decidedBy: r.decidedBy } : {}), ...(r.decidedAt ? { decidedAt: r.decidedAt } : {}),
@@ -126,6 +134,14 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
       state: asked ? 'open' : request.status === 'expired' || request.status === 'canceled' ? 'closed' : 'done',
       ...(!asked && person ? { decidedBy: actor(request.resolvedBy), decidedAt: request.updatedAt } : {}),
       ...(request.status === 'denied' ? { declined: true } : {}), createdAt: request.createdAt }, { kind: 'spend', request });
+  }
+  // Browsing through another person's computer (wiki features/browsing-relay): its owner decides.
+  for (const request of await read(() => relayRequests(store, { taskId }))) {
+    if (request.organizationId !== organizationId) continue;
+    const title = await personalRequestTitle(store, taskId, 'use', request.owner, 'computer to browse');
+    await push({ kind: 'relay', id: request.id, title, ...(request.why ? { why: request.why } : {}),
+      state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
+      ...decided(request.resolution), createdAt: request.createdAt }, { kind: 'relay', request });
   }
   return records.sort((a, b) => a.createdAt - b.createdAt);
 }

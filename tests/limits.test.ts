@@ -332,6 +332,37 @@ describe('isTransportError', () => {
     expect(isTransportError('Anthropic API 429: too many requests')).toBe(false);
   });
 
+  // tavya-error bf89b814e9f9c739 (2026-12-03): OpenRouter's error envelope, relayed by
+  // OpenCode as a JSON-RPC "Internal error", names its status only as a JSON field.
+  // The text matcher wants "HTTP 502"/"status 502", so the turn stopped for a person.
+  it.each([
+    ['OpenRouter (the production message)', 'opencode ACP turn failed: Internal error: {"code":502,"message":"Network connection lost.","metadata":{"error_type":"provider_unavailable"}}'],
+    ['OpenRouter, a type alone', 'Internal error: {"message":"Upstream went away","metadata":{"error_type":"provider_unavailable"}}'],
+    ['OpenRouter, nested error', 'Provider returned error {"error":{"code":503,"message":"No instances available"}}'],
+    ['Google', 'Internal error: [Google] {"error":{"code":503,"message":"The model is temporarily busy.","status":"UNAVAILABLE"}}'],
+    ['Google, deadline', '{"error":{"code":504,"status":"DEADLINE_EXCEEDED","message":"Deadline expired before operation could complete."}}'],
+    ['Anthropic api_error', 'Internal error: {"type":"error","error":{"type":"api_error","message":"Unexpected problem"}}'],
+    ['a status field', 'request failed {"status":502,"detail":"bad upstream"}'],
+  ])('recognizes a provider\'s JSON error envelope that names a transient failure: %s', (_name, message) => {
+    expect(isTransportError(message)).toBe(true);
+    expect(isTransportError(new ProviderStreamError(message))).toBe(true);
+  });
+
+  it.each([
+    ['a refused payload', 'Internal error: {"code":413,"message":"Downloaded image content cannot exceed 30MB","metadata":{"error_type":"payload_too_large"}}'],
+    ['a bad request', 'Internal error: {"code":400,"message":"Invalid model","metadata":{"error_type":"invalid_request"}}'],
+    ['a JSON-RPC internal error code', 'ACP error {"code":-32603,"message":"Internal error"}'],
+    ['a 5xx number in an unrelated field', 'tool output {"rows":503,"elapsed":502}'],
+    ['a code that is a string 5xx', '{"code":"502-B","message":"form field"}'],
+    ['broken JSON', 'Internal error: {"code":502, "message": oops'],
+  ])('does not read other JSON as a transient provider failure: %s', (_name, message) => {
+    expect(isTransportError(message)).toBe(false);
+  });
+
+  it('leaves a JSON 429 to the limit classifier', () => {
+    expect(isTransportError('Internal error: {"code":429,"message":"Rate limit exceeded","metadata":{"error_type":"rate_limit"}}')).toBe(false);
+  });
+
   it('recognizes E2B ConnectRPC stream termination as transport failure', () => {
     expect(isTransportError('2: [unknown] terminated')).toBe(true);
     expect(isTransportError('process terminated')).toBe(false);

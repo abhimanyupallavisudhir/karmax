@@ -1,4 +1,5 @@
 /** The `update_status` tool (wiki features/task-status; `update_todo` is its name from before), shared by every agent surface. */
+import { avatarDecisionWords, type AvatarDecision } from '../domain/avatar-decision.js';
 type PlatformRequester = (method: string, path: string, body?: unknown) => Promise<unknown>;
 
 const FIELDS = ['title', 'body', 'section', 'owner', 'status', 'done', 'group', 'note', 'waits_on'] as const;
@@ -32,8 +33,10 @@ export async function updateTodos(request: PlatformRequester, taskId: string, ra
   // read-only: it ticks itself when answered, so the agent never adds it.
   return {
     ...(list.now?.text ? { now: list.now.text } : {}),
-    items: (list.items ?? []).map(({ id, title, body, section, status, group, note, waitsOn, done, createdByLabel, doneByLabel, kind, waitingOn, dismissed }) =>
-      kind ? { id, kind, section: 'you', title, done, ...(dismissed ? { notNow: true } : {}), ...(waitingOn ? { waitingOn } : {}), readOnly: true }
+    items: (list.items ?? []).map(({ id, title, body, section, status, group, note, waitsOn, done, createdByLabel, doneByLabel, kind, waitingOn, dismissed, avatarDecision }) =>
+      kind ? { id, kind, section: 'you', title, done, ...(dismissed ? { notNow: true } : {}), ...(waitingOn ? { waitingOn } : {}),
+        // An Avatār called in to decide it (task #1205): which task, and why.
+        ...(avatarDecision ? { avatar: avatarDecisionWords(avatarDecision as AvatarDecision) } : {}), readOnly: true }
         : { id, section, title, ...(body ? { body } : {}), ...(status ? { status } : section === 'you' ? { done } : {}),
           ...(group ? { group } : {}), ...(note ? { note } : {}), ...(waitsOn ? { waits_on: waitsOn } : {}),
           ...(createdByLabel !== 'Agent' ? { addedBy: createdByLabel } : {}),
