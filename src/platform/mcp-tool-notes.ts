@@ -64,6 +64,7 @@ export const TOOL_NOTES: Readonly<Record<string, ToolNote>> = {
   my_authorization: reads('Read my authorization'),
   request_permission: changes('Ask for more authority'),
   withdraw_permission_request: changes('Withdraw an ask for authority', { idempotent: true }),
+  withdraw_ask: changes('Withdraw a question or request', { idempotent: true }),
   escalate_to_human: changes('Ask a person'),
   notify: changes('Notify people or agents'),
   escalate: changes('Pass a request on to people'),
@@ -88,6 +89,8 @@ export const TOOL_NOTES: Readonly<Record<string, ToolNote>> = {
   use_passkey: changes('Sign in with a passkey', { openWorld: true }),
   save_session: changes('Save a browser session'),
   use_session: changes('Use a saved browser session', { openWorld: true }),
+  // It can click, type and upload on the person's sites (consequential actions ask them first).
+  person_browser: removes('Use a person’s own browser', { openWorld: true }),
   publish_task_branch: changes('Publish this task’s branch', { idempotent: true, openWorld: true }),
   import_task_branch: changes('Import another task’s branch', { idempotent: true, openWorld: true }),
   refresh_upstream: changes('Fetch the upstream branch', { idempotent: true, openWorld: true }),

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { Message, ImageRef } from '../domain/types.js';
+import { promptSegments } from './history.js';
 import { AttachmentStore, ALLOWED_IMAGE_TYPES } from '../store/attachments.js';
 import type { ContentBlock } from '@agentclientprotocol/sdk';
 
@@ -55,32 +56,44 @@ export function anthropicUserContent(m: Message): string | any[] {
 }
 
 /**
- * Collect Anthropic image content blocks across all user messages — for the
- * Agent SDK's single streamed prompt, where the whole conversation collapses to
- * one user turn (text is concatenated separately by the caller).
+ * The `content` of ONE user message carrying several conversation messages —
+ * the Agent SDK's first message of a turn, which on a fresh session is the
+ * whole conversation: their text, with each message's images right after that
+ * message's own text (promptSegments), never gathered after the newest one.
+ * A plain string when no image resolves, so the text-only path is unchanged.
  */
-export function collectAnthropicImageBlocks(messages: Message[]): any[] {
-  const blocks: any[] = [];
-  for (const m of messages) {
-    if (m.role === 'system' || !m.images?.length) continue;
-    for (const ref of m.images) {
-      const b = anthropicImageBlock(ref);
-      if (b) blocks.push(b);
-    }
-  }
-  return blocks;
+export function anthropicPromptContent(messages: Message[], frame: { before?: string; empty?: string } = {}): string | any[] {
+  return promptBlocks(messages, frame, (text) => ({ type: 'text', text }), anthropicImageBlock);
 }
 
-/** ACP v1 image content blocks for agents that advertise prompt image support. */
-export function collectAcpImageBlocks(messages: Message[]): ContentBlock[] {
-  const blocks: ContentBlock[] = [];
-  for (const m of messages) {
-    if (m.role === 'system' || !m.images?.length) continue;
-    for (const ref of m.images) {
-      const got = attachments().readBase64(ref.id);
-      if (got) blocks.push({ type: 'image', data: got.base64, mimeType: got.mediaType });
+/** ACP v1 prompt blocks for several messages, each message's images after its own text. */
+export function acpPromptBlocks(messages: Message[], frame: { before?: string; empty?: string } = {}): ContentBlock[] {
+  const blocks = promptBlocks<ContentBlock>(messages, frame, (text) => ({ type: 'text', text }), (ref) => {
+    const got = attachments().readBase64(ref.id);
+    return got ? { type: 'image', data: got.base64, mimeType: got.mediaType } : undefined;
+  });
+  return typeof blocks === 'string' ? [{ type: 'text', text: blocks }] : blocks;
+}
+
+function promptBlocks<B extends { type: string }>(messages: Message[], frame: { before?: string; empty?: string },
+  text: (text: string) => B, image: (ref: ImageRef) => B | undefined): string | B[] {
+  const segments = promptSegments(messages, frame);
+  const blocks: B[] = [];
+  let pending: string[] = [];
+  let images = 0;
+  const flush = () => { if (pending.length) blocks.push(text(pending.join('\n\n'))); pending = []; };
+  for (const segment of segments) {
+    if (segment.text) pending.push(segment.text);
+    for (const ref of segment.images) {
+      const block = image(ref);
+      if (!block) continue;
+      flush();
+      blocks.push(block);
+      images++;
     }
   }
+  if (!images) return segments.map((segment) => segment.text).join('\n\n');
+  flush();
   return blocks;
 }
 
@@ -116,6 +129,11 @@ export function openaiUserContent(m: Message): string | any[] {
 export function materializeImageFiles(messages: Message[]): { files: string[]; cleanup: () => void } {
   const refs: ImageRef[] = [];
   for (const m of messages) if (m.role !== 'system' && m.images?.length) refs.push(...m.images);
+  return materializeImages(refs);
+}
+
+/** {@link materializeImageFiles} for given image references, in their order. */
+export function materializeImages(refs: ImageRef[]): { files: string[]; cleanup: () => void } {
   if (!refs.length) return { files: [], cleanup: () => {} };
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-img-'));

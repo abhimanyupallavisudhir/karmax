@@ -23,6 +23,7 @@ import { MIME, ARTIFACT_MIME } from '../store/artifact-mime.js';
 import { assetExists, MATHJAX_SCRIPT_SOURCE, serveStaticAsset, staticAssetRevision, unpublishedAsset, versionedAssets } from './static-assets.js';
 import { announceChangedPages, indexNowKeyFile } from './indexnow.js';
 import { DesktopReleases, serveDesktopDownload } from './desktop-downloads.js';
+import { serveExtensionDownload } from './extension-download.js';
 import { LANDING_TAGLINE, llmsFullText, llmsPageList, markdownSource, policySlugOf, publicBody, publicEntries, publicHead, publicPath, resolvePublicRoute, robotsTxt, sitemapXml, type PublicPageContext, type PublicRoute } from './public-pages.js';
 import { SwrCache } from '../util/swr-cache.js';
 import { MAX_REVIEW_ARTIFACT_BYTES, savedReviewArtifact } from '../store/review-artifacts.js';
@@ -40,6 +41,10 @@ import { AppGrants, isAppBearer, sessionCapabilities, type AppGrant } from '../a
 import { SignOutEverywhere } from '../platform/sign-out-everywhere.js';
 import { OAuthServer } from '../auth/oauth-server.js';
 import { OAuthRoutes, appGrantRouteCapability } from './oauth-routes.js';
+import { PersonBrowserRoutes, BROWSER_SOCKET_PATH, consoleHosts, personBrowserRouteCapability } from './person-browser-routes.js';
+import { SignInHandovers, type TaskComputer } from '../platform/sign-in-handover.js';
+import { BrowserHub } from './browser-hub.js';
+import { PersonBrowser } from '../platform/person-browser.js';
 import { publicModelFetch, publicUrl } from '../mcp/connections/http.js';
 import { sharingPolicy, currentShare, createShare, revokeShare, publicShare, publicConversationHtml } from './conversation-sharing.js';
 import http from 'node:http';
@@ -53,6 +58,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { WebSocket as WebSocketClient, WebSocketServer } from 'ws';
+import { RelayHub } from './relay-hub.js';
 import type { Client } from '@temporalio/client';
 import { KarmaxApi, CapabilityError, NotFoundError, ValidationError } from '../platform/api.js';
 import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PushSubscriptionRecord, TaskRecord, TaskView, WorldProviderConnection } from '../domain/types.js';
@@ -72,7 +78,7 @@ import { CONVERSATION_WINDOW_MAX, conversationAfter, conversationAround, convers
 import { ContributionRegistry } from '../contrib/registry.js';
 import { Overlays } from '../store/overlays.js';
 import { manifest } from '../contrib/manifests.js';
-import { LOCAL_WORLD_KINDS, NO_COMPUTER, isComputerless, machineShape, runsOnHost } from '../domain/computer.js';
+import { LOCAL_WORLD_KINDS, NO_COMPUTER, browseViaOf, isComputerless, machineShape, runsOnHost } from '../domain/computer.js';
 import { projectSettingsFor, globalSettingsFor, settingsToProjectConfig, resolveParams, effectiveRepos } from '../platform/params.js';
 import { defaultProvider } from '../agent/adapters.js';
 import { exportLocalOpenCodeSession } from '../agent/fork-at.js';
@@ -163,7 +169,8 @@ import { ensureProjectWikiRemote, moveProjectWikiToGithub } from '../wiki/projec
 import { worldRepos, worldWorkingDirectory, worldWorkingRelativePath, type WorldHandle } from '../world/types.js';
 import { enumerateCredentials, normalizePolicy, resolveCredentials } from '../platform/credentials.js';
 import { clientWentAway, errorStatus } from './error-status.js';
-import { decidedText, decidingPrincipal, withDecisionMaker } from '../platform/decision-maker.js';
+import { avatarDecidedLine, decidedText, decidingPrincipal, withDecisionMaker } from '../platform/decision-maker.js';
+import { avatarDecision, recordAvatarDecision } from '../platform/avatar-decisions.js';
 import { ELICITATION_POLICY_LABELS, elicitationPolicy, isElicitationPolicy, loosens, setElicitationPolicy } from '../platform/elicitation-policy.js';
 import { defaultAgentProfile, projectReadiness, usableAgentCredentials, type ReadinessDeps } from '../platform/readiness.js';
 import { ComputeQuoteChanged } from '../platform/computer-route.js';
@@ -302,6 +309,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (p === '/api/meta' || p === '/api/session' || p.startsWith('/api/health/')) return 'none';
   const appGrantRoute = appGrantRouteCapability(p);
   if (appGrantRoute) return appGrantRoute;
+  const personBrowserRoute = personBrowserRouteCapability(p, read);
+  if (personBrowserRoute) return personBrowserRoute as KnownCapability | 'none';
   if (p === '/api/settings/access') return url?.searchParams.get('projectId') ? 'project:read' : 'organization:read';
   if (p === '/api/platform') return 'workflow:read';
   if (p === '/api/resource-drivers') return 'workflow:read';
@@ -332,6 +341,11 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/user\/connections(?:\/[^/]+)?$/.test(p)) return 'none';
   if (/^\/api\/user\/password-managers(?:\/[^/]+(?:\/items)?)?$/.test(p)) return 'none';
   if (/^\/api\/user\/cards(?:\/[^/]+)?$/.test(p)) return 'none';
+  // A person's browsing relay (wiki features/browsing-relay): theirs; only its
+  // owner (or their Avatār) decides a request for it — the handlers check.
+  if (p === '/api/user/relay' || /^\/api\/relay\/requests\/[^/]+\/(?:allow|deny)$/.test(p)) return 'none';
+  if (/^\/api\/tasks\/[^/]+\/relay\/requests$/.test(p)) return read ? 'task:read' : 'none';
+  if (/^\/api\/organizations\/[^/]+\/relay-settings$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   // A spend is decided by who decides its card: payment:write for an
   // organization's or project's, only its owner for a person's (the handler checks).
   if (/^\/api\/payments\/requests\/[^/]+\/(?:approve|deny|route)$/.test(p)
@@ -577,7 +591,7 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/tasks\/[^/]+\/template$/.test(p)) return 'task:read';
   if (/^\/api\/projects\/[^/]+\/workflow-pins$/.test(p)) return read ? 'workflow:read' : 'workflow:edit';
   if (/^\/api\/projects\/[^/]+\/propose-workflow-edit$/.test(p)) return 'workflow:edit';
-  if (/\/(events|timing)$/.test(p) || p === '/api/activity') return 'task:event:read';
+  if (/\/(events|timing)$/.test(p) || /^\/api\/tasks\/[^/]+\/usage$/.test(p) || p === '/api/activity') return 'task:event:read';
   if (/\/(sessions|agents|conversation(?:\.jsonl)?|fork-history)$/.test(p)) return 'task:conversation:read';
   if (/\/fork-agent$/.test(p)) return 'task:conversation:fork';
   if (p === '/api/agent/git/publish') return 'task:git:publish';
@@ -586,6 +600,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (p === '/api/agent/resource-candidates') return 'task:review:write';
   if (p === '/api/agent/escalate' || p === '/api/agent/escalation-targets'
     || p === '/api/agent/permission-requests' || /^\/api\/agent\/permission-requests\/[^/]+\/withdraw$/.test(p)) return 'task:escalate';
+  // A task takes back a question or request it asked (withdraw_ask).
+  if (/^\/api\/agent\/asks\/[^/]+\/withdraw$/.test(p)) return 'task:escalate';
   if (p === '/api/permission-requests' || /^\/api\/permission-requests\/[^/]+\/resolve$/.test(p)) return 'task:read';
   if (p === '/api/repository-access-requests' || /^\/api\/repository-access-requests\/[^/]+\/resolve$/.test(p)) return 'task:read';
   if (p === '/api/agent/notify') return 'task:conversation:message';
@@ -962,6 +978,8 @@ export class Gateway {
   private sessions = new Map<string, Session>();
   private passwordlessSession?: Promise<{ sid: string; session: Session }>;
   private closing = false;
+  /** Browsing relays and the task computers they serve (wiki features/browsing-relay). */
+  relayHub?: RelayHub;
   private terminalStarts = new Set<Promise<void>>();
   private terminalStops = new Set<() => Promise<void>>();
   private requestGuards = new WeakMap<http.IncomingMessage, () => Promise<void>>();
@@ -1034,6 +1052,12 @@ export class Gateway {
     } catch (error) { console.error('[sign-out] notice failed:', error instanceof Error ? error.message : error); }
   }
   private oauthRoutes!: OAuthRoutes;
+  /** People's own browsers, through the tavya extension (wiki features/browser-extension). */
+  browserHub!: BrowserHub;
+  personBrowser!: PersonBrowser;
+  private personBrowserRoutes!: PersonBrowserRoutes;
+  /** Sign-ins people give their tasks from the extension (wiki features/browser-extension § Sign-in handover). */
+  handovers!: SignInHandovers;
   private desktopReleases!: DesktopReleases;
   /** Marks the remote MCP server's loopback `/api` calls as this gateway's own. */
   private loopbackSecret = crypto.randomBytes(24).toString('hex');
@@ -1077,6 +1101,21 @@ export class Gateway {
       loopback: () => this.loopbackUrl ? { baseUrl: this.loopbackUrl, headers: { 'x-karmax-loopback': this.loopbackSecret } } : undefined,
       userName: async (userId) => deps.identity?.userById(userId),
       startAppSession: identity ? (userId, headers) => identity.startAppSession(userId, headers) : undefined });
+    const hosts = () => consoleHosts(process.env.KARMAX_PUBLIC_URL?.trim() || undefined, this.loopbackUrl ? [new URL(this.loopbackUrl).host] : []);
+    let routes: PersonBrowserRoutes | undefined;
+    this.browserHub = new BrowserHub({ hello: (c, stopped) => routes!.hubEvents().hello(c, stopped),
+      message: (c, m) => routes!.hubEvents().message(c, m), grantLive: (id) => routes!.hubEvents().grantLive(id),
+      request: (c, m) => routes!.hubEvents().request(c, m) });
+    this.personBrowser = new PersonBrowser({ store: deps.store, hub: this.browserHub, elicitations: () => this.elicitations(), consoleHosts: hosts,
+      ...(deps.api && 'elicitationAvatar' in deps.api ? { avatar: (token, taskId, account) => deps.api.elicitationAvatar(token, taskId, account) } : {}) });
+    this.handovers = new SignInHandovers({ store: deps.store, broker: deps.broker,
+      taskComputer: (taskId, opts) => this.taskComputer(taskId, opts),
+      computerRunning: async (taskId) => { const handle = await this.taskWorldHandle(taskId); return !!handle && (await deps.store.worldState(handle.id)) === 'ready'; },
+      tell: async (taskId, text) => deps.api && 'resumeAfterCredentialDecision' in deps.api ? deps.api.resumeAfterCredentialDecision(taskId, text) : undefined,
+      relayOnline: (userId) => this.relayHub?.relayStatus(userId).online ?? false,
+      organizationEnabled: (organizationId) => this.personBrowser.organizationEnabled(organizationId), consoleHosts: hosts });
+    this.personBrowserRoutes = routes = new PersonBrowserRoutes({ store: deps.store, grants: this.appGrants, service: this.personBrowser, hub: this.browserHub, consoleHosts: hosts,
+      handovers: this.handovers });
     if (deps.identity) {
       // A principal token minted for an app grant names the grant as its session.
       deps.tokens.connectIdentitySessions((sessionId, userId) => sessionId.startsWith('grant_')
@@ -1455,13 +1494,20 @@ export class Gateway {
     if (service && !service.elicitations) service.elicitations = this.elicitations();
     return service;
   }
+  /** " Decided by Avatār Atlas in task #16 (…)." for an agent's note, when an Avatār decided `requestId` (avatar-decisions.ts). */
+  private async avatarDecisionLine(taskId: string | undefined, requestId: string, by?: string): Promise<string> {
+    return taskId ? avatarDecidedLine(this.deps.store, { taskId, requestId }, by).catch(() => '') : '';
+  }
   private elicitationService?: McpElicitations;
   /** MCP servers' questions to people (wiki features/mcp-elicitation): cards, answers, and telling the agent. */
   private elicitations(): McpElicitations | undefined {
     if (!this.deps.broker) return undefined;
     return this.elicitationService ??= new McpElicitations({ store: this.deps.store, broker: this.deps.broker, authorization: this.deps.authorization,
       emit: (event) => this.emitTaskEvent(event),
-      tell: (taskId, role, text) => this.deps.api.resumeAfterCredentialDecision(taskId, text, role) });
+      tell: (taskId, role, text) => this.deps.api.resumeAfterCredentialDecision(taskId, text, role),
+      // A person's browser keeps its own answer policy (per site) and what an answer grants (wiki features/browser-extension).
+      policyFor: (source) => this.personBrowser.answerPolicy(source),
+      decided: (record, action, by) => this.personBrowser.decided(record, action, by) });
   }
   private sweepConnections(): void {
     if (!this.githubWebhookSweep && this.deps.githubApp?.retryWebhooks) {
@@ -1487,7 +1533,7 @@ export class Gateway {
         : unfinished
         ? `${c.label}: ${unfinished}. ${stays} Continue independent work, or tell the person what stops the sign-in.`
         : `${c.label} connection is ${c.status}. Continue without it or explain the remaining connection step.`;
-      const result = await this.deps.api.resumeAfterCredentialDecision(c.taskId!, message, c.role ?? 'do');
+      const result = await this.deps.api.resumeAfterCredentialDecision(c.taskId!, `${message}${await this.avatarDecisionLine(c.taskId, c.id)}`, c.role ?? 'do');
       if (result.resumed) (await this.emitTaskEvent({ taskId: c.taskId!, type: 'connection.resolved', ts: Date.now(),
         payload: { requestId: c.id, connectionId: c.id, status: c.status } }));
       return result.resumed;
@@ -1773,6 +1819,31 @@ export class Gateway {
     return this.githubEventsIngest ??= new GithubEvents({ api: this.deps.api, store: this.deps.store, tokens: this.deps.tokens });
   }
 
+  /**
+   * Who opens a browsing-relay socket (wiki features/browsing-relay): a person
+   * for `/ws/relay` — their session, the CLI's or the desktop app's sign-in,
+   * never a task's token (an agent cannot turn a person's computer into its
+   * relay) — or a task's turn token for `/ws/relay/task`.
+   */
+  private async relayAdmission(req: http.IncomingMessage, url: URL): Promise<{ kind: 'relay'; userId: string } | { kind: 'task'; taskId: string; token: string } | undefined> {
+    if (!this.sameOriginRequest(req)) return undefined;
+    if (url.pathname === '/ws/relay') {
+      const auth = await this.auth(req);
+      if (!auth) return undefined;
+      // A person's own session token (not a task's): its human subject.
+      const record = auth.userId ? undefined : await this.deps.tokens.verify(auth.apiToken);
+      const userId = auth.userId ?? (record?.kind === 'human' && record.taskId === '*' ? record.humanSubject?.userId : undefined);
+      if (!userId || await this.deps.store.kvGet(`account-closed:${userId}`)) return undefined;
+      return { kind: 'relay', userId };
+    }
+    const header = req.headers.authorization;
+    const token = header?.startsWith('Bearer ') ? header.slice(7) : '';
+    if (!token || isAppBearer(token)) return undefined;
+    const record = await this.deps.tokens.verify(token);
+    if (!record?.taskId || record.kind !== 'agent') return undefined;
+    return { kind: 'task', taskId: record.taskId, token };
+  }
+
   private async upgradePrincipal(req: http.IncomingMessage, url: URL): Promise<string | undefined> {
     const preview = await this.previewTarget(req, url);
     if (preview) {
@@ -1789,6 +1860,8 @@ export class Gateway {
       }
       return `preview:${lease.id}`;
     }
+    // The browser extension: its own grant's token, from its own origin (person-browser-routes.ts).
+    if (url.pathname === BROWSER_SOCKET_PATH) return this.personBrowserRoutes.upgradePrincipal(req);
     if (!['/ws', '/ws/terminal', '/ws/review-action'].includes(url.pathname) || !this.sameOriginRequest(req)) return;
     const ticket = url.pathname === '/ws/terminal' ? this.terminalTickets.get(url.searchParams.get('ticket') ?? '') : undefined;
     // A live ticket admits its person while the session that asked for it is
@@ -1821,22 +1894,48 @@ export class Gateway {
     const wssTerm = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
     const wssAction = new WebSocketServer({ noServer: true, maxPayload: 4096 });
     const wssPreview = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
+    // Screenshots and uploads cross it: up to 24 MiB a message.
+    const wssBrowser = new WebSocketServer({ noServer: true, maxPayload: 24 * 1024 * 1024, handleProtocols: PersonBrowserRoutes.handleProtocols });
+    // Browsing relays (wiki features/browsing-relay): a person's computer and
+    // each task's computer, paired by the hub. Frames carry at most 32 KB of data.
+    const wssRelay = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024, perMessageDeflate: false });
+    this.relayHub = new RelayHub({ store: this.deps.store, tokens: this.deps.tokens });
     let pendingUpgrades = 0;
     const socketCounts = new Map<string, number>();
     server.on('upgrade', (req, socket, head) => {
-      const total = wssEvents.clients.size + wssTerm.clients.size + wssAction.clients.size + wssPreview.clients.size;
+      const total = wssEvents.clients.size + wssTerm.clients.size + wssAction.clients.size + wssPreview.clients.size + wssRelay.clients.size + wssBrowser.clients.size;
       if (this.closing || this.deps.runtimeReady?.() === false || pendingUpgrades >= 64 || total + pendingUpgrades >= 1024) {
         socket.destroy(); return;
       }
       pendingUpgrades++;
       void (async () => {
         const url = new URL(req.url ?? '/', 'http://localhost');
+        if (url.pathname === '/ws/relay' || url.pathname === '/ws/relay/task') {
+          // Answered on the socket (a 4401 close says "sign in again"), so a relay never retries blindly.
+          const admitted = await withTimeout(this.relayAdmission(req, url), 5000).catch(() => undefined);
+          const principal = admitted ? (admitted.kind === 'relay' ? `relay:${admitted.userId}` : `relay-task:${admitted.taskId}`) : `relay-refused:${clientAddress(req)}`;
+          if (socket.destroyed || this.closing || (socketCounts.get(principal) ?? 0) >= (admitted ? 8 : 4)) { socket.destroy(); return; }
+          socketCounts.set(principal, (socketCounts.get(principal) ?? 0) + 1);
+          socket.once('close', () => {
+            const count = (socketCounts.get(principal) ?? 1) - 1;
+            if (count) socketCounts.set(principal, count); else socketCounts.delete(principal);
+          });
+          wssRelay.handleUpgrade(req, socket, head, (ws) => {
+            ws.on('error', () => {});
+            if (!admitted) { ws.close(4401, 'sign in to tavya'); return; }
+            if (admitted.kind === 'relay') this.relayHub!.acceptRelay(ws, admitted.userId,
+              async () => (await this.relayAdmission(req, url).catch(() => undefined))?.kind === 'relay');
+            else void this.relayHub!.acceptTask(ws, admitted.token, admitted.taskId).catch(() => { try { ws.close(1011, 'relay unavailable'); } catch {} });
+          });
+          return;
+        }
         const principal = await withTimeout(this.upgradePrincipal(req, url), 5000);
         if (!principal || socket.destroyed || this.closing || (socketCounts.get(principal) ?? 0) >= 32) { socket.destroy(); return; }
         const onPreviewOrigin = Boolean(configuredPreviewOrigin() && this.requestIsPreviewOrigin(req));
         const wss = onPreviewOrigin || (url.pathname.startsWith('/preview/') && !configuredPreviewOrigin()) ? wssPreview
           : url.pathname === '/ws' ? wssEvents
-          : url.pathname === '/ws/terminal' ? wssTerm : url.pathname === '/ws/review-action' ? wssAction : undefined;
+          : url.pathname === '/ws/terminal' ? wssTerm : url.pathname === '/ws/review-action' ? wssAction
+          : url.pathname === BROWSER_SOCKET_PATH ? wssBrowser : undefined;
         if (!wss) { socket.destroy(); return; }
         socketCounts.set(principal, (socketCounts.get(principal) ?? 0) + 1);
         socket.once('close', () => {
@@ -1859,6 +1958,10 @@ export class Gateway {
     wssAction.on('connection', (ws, req) => {
       ws.on('error', () => {});
       void this.reviewActionStream(ws, req).catch(() => { try { ws.close(); } catch {} });
+    });
+    wssBrowser.on('connection', (ws, req) => {
+      ws.on('error', () => {});
+      this.personBrowserRoutes.connection(ws, req);
     });
     wssPreview.on('connection', (ws, req) => {
       ws.on('error', () => {});
@@ -1927,13 +2030,17 @@ export class Gateway {
           // browser/test connection therefore used to wedge shutdown and leave
           // the Temporal worker/runtime installed. Close clients explicitly,
           // then force any remaining HTTP keep-alive sockets to drain.
-          for (const wss of [wssEvents, wssTerm, wssAction, wssPreview]) {
+          this.browserHub.close();
+          await this.relayHub?.close().catch(() => undefined);
+          for (const wss of [wssEvents, wssTerm, wssAction, wssPreview, wssRelay, wssBrowser]) {
             for (const ws of wss.clients) ws.terminate();
           }
+          wssRelay.close();
           wssEvents.close();
           wssTerm.close();
           wssAction.close();
           wssPreview.close();
+          wssBrowser.close();
           await Promise.all([
             new Promise<void>((resolve, reject) => {
               server.close(error => error && (error as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING' ? reject(error) : resolve());
@@ -2274,6 +2381,7 @@ export class Gateway {
     if (p.startsWith('/brand/')) return this.brand(p, res, req);
     // The desktop apps' downloads and update feed (wiki features/desktop-apps).
     if (await serveDesktopDownload(req, res, p, this.desktopReleases)) return;
+    if (serveExtensionDownload(req, res, p)) return;
     if (p === '/app.webmanifest' && req.method === 'GET') return (await this.webManifest(res));
     // A CLI older than this server speaks to is told to update, not left to misread a newer API.
     const cliVersion = cliVersionOf(req.headers['user-agent']);
@@ -3015,6 +3123,8 @@ export class Gateway {
     }
     try {
       if (await this.oauthRoutes.handleApi(req, res, url, { session, record: authRecord, identity: callerIdentity })) return;
+      if (await this.personBrowserRoutes.handleApi(req, res, url, { record: authRecord, identity: callerIdentity, token,
+        json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r, p === '/api/person-browser' ? 16 * 1024 * 1024 : undefined) })) return;
       const sharingSettings = p.match(/^\/api\/(organizations|projects)\/([^/]+)\/conversation-sharing$/);
       if (sharingSettings) {
         const [, scope, id] = sharingSettings;
@@ -6638,6 +6748,13 @@ export class Gateway {
           return this.json(res, 201, await api.runStoreTask(token, storeMatch[1]!, storeMatch[2], overrides));
         }
       }
+      // withdraw_ask: the calling task takes back a question or request it asked.
+      const withdrawMatch = p.match(/^\/api\/agent\/asks\/([^/]+)\/withdraw$/);
+      if (withdrawMatch) {
+        if (method !== 'POST') return this.json(res, 405, { error: 'POST /api/agent/asks/:itemId/withdraw' });
+        const b = await this.body(req);
+        return this.json(res, 200, await api.withdrawAsk(token, decodeURIComponent(withdrawMatch[1]!), { reason: b.reason, replaced: b.replaced }));
+      }
       const todosMatch = p.match(/^\/api\/tasks\/([^/]+)\/todos(?:\/([^/]+))?(\/dismiss)?$/);
       if (todosMatch) {
         const taskId = todosMatch[1]!;
@@ -6703,7 +6820,8 @@ export class Gateway {
               if (refusal) return this.json(res, 403, { error: refusal });
               const avatarRouted = !!agentReader.avatarId && record.route?.avatar === agentReader.avatarId;
               return this.json(res, 200, await service.answer(task.id, elicitationId,
-                avatarRouted ? { avatarId: agentReader.avatarId! } : { auto: true, requestedBy: decidingPrincipal(authRecord) }, b.action, content));
+                avatarRouted ? { avatarId: agentReader.avatarId!, taskId: agentReader.taskId, reason: b.reason }
+                  : { auto: true, requestedBy: decidingPrincipal(authRecord) }, b.action, content));
             }
             // A person decides only from a live session of one of the people it asks.
             const subject = requireInteractiveHuman(callerIdentity);
@@ -7561,6 +7679,7 @@ export class Gateway {
             audience: Array.isArray(b.audience) ? b.audience.map(String) : [],
             message: String(b.message ?? ''),
             ...(b.urgency ? { urgency: normalizeUrgency(b.urgency) } : {}),
+            ...(typeof b.replaces === 'string' && b.replaces ? { replaces: b.replaces } : {}),
           }));
         } catch (error) {
           return this.json(res, 409, { error: error instanceof Error ? error.message : String(error) });
@@ -7668,7 +7787,7 @@ export class Gateway {
           return this.json(res, 400, { error: 'action must be approve | deny | dismiss' });
         try {
           return this.json(res, 200, await api.resolveAuthorizationRequest(token, {
-            organizationId, requestId: authorizationResolution[1]!, action: b.action,
+            organizationId, requestId: authorizationResolution[1]!, action: b.action, reason: b.reason,
           }));
         } catch (error) {
           return this.json(res, Number((error as any)?.status ?? 400), { error: error instanceof Error ? error.message : String(error) });
@@ -7734,6 +7853,7 @@ export class Gateway {
             organizationId,
             requestId: permissionResolution[1]!,
             action,
+            reason: b.reason,
           }));
         } catch (error) {
           // 403 not routed to you, 404 no such request, 409 already decided.
@@ -8014,6 +8134,8 @@ export class Gateway {
       }
       const timingMatch = p.match(/^\/api\/tasks\/([^/]+)\/timing$/);
       if (timingMatch && method === 'GET') return this.json(res, 200, await api.taskTiming(token, timingMatch[1]!));
+      const usageMatch = p.match(/^\/api\/tasks\/([^/]+)\/usage$/);
+      if (usageMatch && method === 'GET') return this.json(res, 200, await api.taskUsage(token, usageMatch[1]!));
       const eventsMatch = p.match(/^\/api\/tasks\/([^/]+)\/events$/);
       if (eventsMatch && method === 'GET' && url.searchParams.has('steps')) {
         // `steps=N`: the console's task page reads steps, not events (src/platform/step-window.ts).
@@ -8810,7 +8932,7 @@ export class Gateway {
           return this.json(res, routed.status, routed.body);
         }
         const b = await this.body(req);
-        const decided = await this.decideSpend(token, caller, callerIdentity, request, paymentResolve[3] as 'approve' | 'deny', { always: b.always === true });
+        const decided = await this.decideSpend(token, caller, callerIdentity, request, paymentResolve[3] as 'approve' | 'deny', { always: b.always === true, reason: b.reason });
         const body = decided.body.result ? { ...(decided.body.result as object), resumed: decided.body.resumed,
           ...(decided.body.alreadyResolved ? { alreadyResolved: true } : {}) } : decided.body;
         return this.json(res, decided.status, body);
@@ -8872,7 +8994,10 @@ export class Gateway {
                 : (await store.userDisplayName(c.ownerId!)) ?? undefined);
               // Who answers its app's questions (wiki features/mcp-elicitation § Answer policy): an account's own setting.
               const answers = c.mcp && !c.grantedConnectionId && !c.instant && (c.ownerId || c.ownerProjectId) ? (await elicitationPolicy(store, c.id)).policy : undefined;
+              // An Avatār called in to decide it (avatar-decisions.ts), for its card.
+              const decision = c.taskId ? await avatarDecision(store, { taskId: c.taskId, requestId: c.id }, { open: OPEN_CONNECTION.includes(c.status), declined: c.status === 'denied' }) : undefined;
               return { ...c, canManage, ...(waitingOn ? { waitingOn } : {}), ...(answers ? { elicitationPolicy: answers } : {}),
+                ...(decision ? { avatarDecision: decision } : {}),
                 // Whose it is, as an agent is told (wiki features/personal-items § Resolution).
                 ...(callerTaskId ? { owner: await this.connectionOwnerView(c, callerTaskId),
                   usable: c.status === 'active' && await service.usableBy(c as ServiceConnection, callerTaskId, projectId ?? '') } : {}) };
@@ -8928,12 +9053,12 @@ export class Gateway {
             const refreshed = cards.has(c.id) && CONNECTION_CARD.includes(c.status);
             return this.json(res, 200, { status: c.status === 'denied' || c.status === 'disconnected' ? 'denied' : 'needs_connection',
               connection: service.view(c), ...(refreshed ? { refreshed: true } : {}), detail: refreshed
-                ? `You already asked for this: the same request (${c.id}) is in this task’s Approval Requests${cards.get(c.id) === 'expired' ? ', asking again after its last sign-in did not finish' : ''}, now with your reason. Do not ask again; continue independent work, and the task resumes after sign-in.`
+                ? `You already asked for this: the same request (${c.id}) is in this task’s Approval requests${cards.get(c.id) === 'expired' ? ', asking again after its last sign-in did not finish' : ''}, now with your reason. Do not ask again; continue independent work, and the task resumes after sign-in.`
                 : c.offers?.length
-                ? `${await this.offeredText(c)} asked to allow it from this task’s Approval Requests: only they (or the Avatār they chose) decide. Continue independent work; the task resumes once it is allowed.`
+                ? `${await this.offeredText(c)} asked to allow it from this task’s Approval requests: only they (or the Avatār they chose) decide. Continue independent work; the task resumes once it is allowed.`
                 : c.reconnects
-                ? 'The account’s owner is asked to sign in again from this task’s Approval Requests; the account keeps working meanwhile. Continue independent work; the task resumes after sign-in.'
-                : 'A Connect button is available in this task’s Approval Requests. Continue independent work; the task resumes after sign-in.' });
+                ? 'The account’s owner is asked to sign in again from this task’s Approval requests; the account keeps working meanwhile. Continue independent work; the task resumes after sign-in.'
+                : 'A Connect button is available in this task’s Approval requests. Continue independent work; the task resumes after sign-in.' });
           }
           if (p === '/api/connections/connect' && method === 'POST') {
             const target = b.id ? (await service.get(org, String(b.id))) : undefined;
@@ -8947,6 +9072,7 @@ export class Gateway {
               const origin = process.env.KARMAX_PUBLIC_URL ?? (hostLocal() ? url.origin : undefined);
               const result = await service.connect(org, callerTaskId ? undefined : ownerId, { id: b.id, toolkit: b.toolkit, label: b.label, restart: b.restart === true,
                 ownerProjectId, redirect: origin ? new URL('/mcp-callback', origin).href : undefined });
+              if (target?.taskId) await recordAvatarDecision(store, authRecord, { taskId: target.taskId, requestId: target.id }, 'connect', b.reason).catch(() => false);
               if (result.connection.status === 'active') this.sweepConnections();
               return this.json(res, 200, result);
             }
@@ -9027,6 +9153,7 @@ export class Gateway {
               const by = decidingPrincipal(authRecord);
               const result = answer === 'deny' ? await service.declineOffer(org, id, account.id, by)
                 : await service.allow(org, id, account.id, { by, always: answer === 'always' });
+              if (c.taskId) await recordAvatarDecision(store, authRecord, { taskId: c.taskId, requestId: id }, String(answer), b.reason).catch(() => false);
               this.sweepConnections();
               return this.json(res, 200, result);
             }
@@ -9091,7 +9218,11 @@ export class Gateway {
               }
               if (action === 'refresh' && method === 'POST') { const result = await service.refresh(org, id); this.sweepConnections(); return this.json(res, 200, service.view(result)); }
               if (action === 'access' && method === 'PUT') return this.json(res, 200, await service.share(org, id, ownerId ?? '', []));
-              if (action === 'disconnect' && method === 'POST') { const result = await service.disconnect(org, id, actingPrincipal); this.sweepConnections(); return this.json(res, 200, result); }
+              if (action === 'disconnect' && method === 'POST') {
+                const result = await service.disconnect(org, id, actingPrincipal);
+                if (c.taskId) await recordAvatarDecision(store, authRecord, { taskId: c.taskId, requestId: id }, 'disconnect', b.reason).catch(() => false);
+                this.sweepConnections(); return this.json(res, 200, result);
+              }
               if (action === 'dismiss' && method === 'POST') {
                 const dismissed = (await service.dismiss(org, id, actingPrincipal ? (callerTaskId ? actingPrincipal : `user:${actingPrincipal}`) : 'system'));
                 if (dismissed.taskId) (await this.deps.api.connectionsChanged(dismissed.taskId).catch(() => undefined));
@@ -9105,7 +9236,11 @@ export class Gateway {
               && OPEN_CONNECTION.includes(c.status) && (await maintains((await store.getTask(c.taskId))?.projectId))) {
               // A request of a project's task is also its maintainers' to decline or ignore —
               // an autonomous project's Avatār among them (wiki features/autonomy).
-              if (action === 'disconnect') return this.json(res, 200, await service.disconnect(org, id, `task:${callerTaskId}`));
+              if (action === 'disconnect') {
+                const declined = await service.disconnect(org, id, `task:${callerTaskId}`);
+                if (c.taskId) await recordAvatarDecision(store, authRecord, { taskId: c.taskId, requestId: id }, 'disconnect', b.reason).catch(() => false);
+                return this.json(res, 200, declined);
+              }
               const dismissed = (await service.dismiss(org, id, `task:${callerTaskId}`));
               (await this.deps.api.connectionsChanged(c.taskId).catch(() => undefined));
               return this.json(res, 200, dismissed);
@@ -9706,11 +9841,13 @@ export class Gateway {
           }
           try {
             const resolved = (await vault.resolve(vres[1]!, { action: action as any, by: personalOwner && authRecord ? decidingPrincipal(authRecord) : principal, itemId: b.itemId ? String(b.itemId) : undefined }));
+            await recordAvatarDecision(store, authRecord, { taskId: resolved.taskId, requestId: resolved.id }, action, b.reason).catch(() => false);
             const item = resolved.itemId ? (await vault.decisionItem(resolved.itemId)) : undefined;
             const label = item?.label ?? resolved.domain ?? 'credential';
+            const decidedBy = await this.avatarDecisionLine(resolved.taskId, resolved.id, resolved.resolution?.by);
             const message = action === 'deny'
-              ? `[${(await this.siteName)} credential decision]\n\nAccess to "${label}" was denied. Do not request it again; continue without it or explain why the task cannot proceed.`
-              : `[${(await this.siteName)} credential decision]\n\nAccess to "${label}" was approved (${action}). Retry the blocked ${resolved.mode} operation now; the grant is already active.`;
+              ? `[${(await this.siteName)} credential decision]\n\nAccess to "${label}" was denied.${decidedBy} Do not request it again; continue without it or explain why the task cannot proceed.`
+              : `[${(await this.siteName)} credential decision]\n\nAccess to "${label}" was approved (${action}).${decidedBy} Retry the blocked ${resolved.mode} operation now; the grant is already active.`;
             const resume = await api.resumeAfterCredentialDecision(resolved.taskId, message);
             const task = (await store.getTask(resolved.taskId));
             if (task && (await store.getProject(task.projectId))?.organizationId === organizationId) {
@@ -9858,8 +9995,10 @@ export class Gateway {
                 indexedDB: (storage?.indexedDB ?? []).map((db) => db.name),
                 ...(saved.exclusive ? { exclusive: true } : {}), ...(captured.omitted.length ? { omitted: captured.omitted } : {}) });
             }
+            // A sign-in given to this very task first, then one its person gave all their tasks, then any.
+            const sessions = b.domain && !b.itemId ? (await vault.findByDomain(String(b.domain))).filter((i) => i.type === 'session') : [];
             const item = b.itemId ? (await vault.get(String(b.itemId)))
-              : b.domain ? (await vault.findByDomain(String(b.domain))).find((i) => i.type === 'session') : undefined;
+              : sessions.find((i) => i.handover?.taskId === callerTaskId) ?? sessions.find((i) => i.handover) ?? sessions[0];
             if (!item || item.type !== 'session')
               return this.json(res, 200, { status: 'not_in_vault', reason: `no saved session${b.domain ? ` for ${b.domain}` : ''}; sign in on the site, then call save_session` });
             const domains = item.domains ?? [];
@@ -9871,6 +10010,7 @@ export class Gateway {
               : `sign in again (or ask a person to, through this task's desktop), then call save_session with itemId ${item.id}`;
             const checked = (await vault.access(caps, callerTaskId, item, 'use'));
             if (checked.status !== 'granted') return this.json(res, 200, await raise(checked, item));
+            if (item.handover) return this.json(res, 200, await this.useHandedOverSession({ vault, item, caps, taskId: callerTaskId, principal, raise }));
             const stored = await vault.readSecret(item, 'session');
             if (!stored || !sessionState(parseSavedSession(stored), domains).usable)
               return this.json(res, 200, { status: 'expired', itemId: item.id, ...(fallback.length ? { fallback } : {}), next: `the saved session has expired: ${signInAgain}` });
@@ -10543,6 +10683,9 @@ export class Gateway {
       if (userManager) return this.personalManagersRoute(req, res, method, url, callerIdentity, userManager);
       const userCards = p.match(/^\/api\/user\/cards(?:\/([^/]+))?$/);
       if (userCards) return this.personalCardsRoute(req, res, method, callerIdentity, userCards[1]);
+      if (p === '/api/user/relay' || /^\/api\/relay\/requests\/[^/]+\/(?:allow|deny)$/.test(p) || /^\/api\/tasks\/[^/]+\/relay\/requests$/.test(p)
+        || /^\/api\/organizations\/[^/]+\/relay-settings$/.test(p))
+        return this.relayRoute(req, res, method, p, callerIdentity, token, authRecord);
 
       // Git profiles: a person's development identity lives at /api/user/…;
       // organization profiles remain a distinct service/automation credential.
@@ -12303,7 +12446,9 @@ export class Gateway {
    * person's card) lets the asking task's person pay with it from now on.
    */
   private async decideSpend(token: string, caller: ScopedToken, identity: CallerIdentity, request: any,
-    decision: 'approve' | 'deny', opts: { always?: boolean } = {}): Promise<{ status: number; body: Record<string, unknown> }> {
+    decision: 'approve' | 'deny', opts: { always?: boolean;
+      /** An Avatār's one-sentence reason (avatar-decisions.ts); ignored from anyone else. */
+      reason?: unknown } = {}): Promise<{ status: number; body: Record<string, unknown> }> {
     const store = this.deps.store;
     if (!this.deps.paymentRegistry && !this.deps.payments) return { status: 503, body: { error: 'payments are unavailable' } };
     const { BudgetService } = await import('../autonomy/payments.js');
@@ -12344,9 +12489,10 @@ export class Gateway {
       throw error;
     }
     if (!waiting) return { status: 200, body: { result, resumed: false, alreadyResolved: true } };
+    await recordAvatarDecision(store, caller, { taskId: request.taskId, requestId: request.id }, decision === 'deny' ? 'deny' : opts.always ? 'always' : 'pay', opts.reason).catch(() => false);
     let resumed = false;
     if (result.status === 'granted') {
-      const text = `Payment request ${request.id} is approved and ready. Continue the purchase using the same request.`;
+      const text = `Payment request ${request.id} is approved and ready.${await this.avatarDecisionLine(request.taskId, request.id)} Continue the purchase using the same request.`;
       // The owner of a person's card need not be able to signal the task: tavya tells it.
       resumed = owner ? (await this.deps.api!.resumeAfterCredentialDecision(request.taskId, text)).resumed
         : await this.deps.api!.signalTask(token, request.taskId, 'followUp', text).then(() => true, () => false);
@@ -12384,6 +12530,113 @@ export class Gateway {
     if (await this.deps.store.kvGet(key)) return undefined;
     await this.deps.store.kvSet(key, String(Date.now()));
     return this.deps.api!.routePersonalSpend(request, card);
+  }
+
+  /**
+   * Browsing relays (wiki features/browsing-relay):
+   * - `GET|PATCH /api/user/relay`: a person's relay — whether it is online,
+   *   who it serves (widening needs them themself), its log, requests for it;
+   * - `GET|PUT /api/organizations/:id/relay-settings {allowed}`: the
+   *   organization's switch (organization:edit, the route checks);
+   * - `GET|POST /api/tasks/:id/relay/requests {owner, why?}`: a task asks
+   *   another person to let it use their relay (its own agent, or whoever may
+   *   edit it);
+   * - `POST /api/relay/requests/:id/allow {always?, reason?}` | `/deny {reason?}`: only the
+   *   relay's owner, or the Avatār they chose, decides (reason: its one sentence).
+   */
+  private async relayRoute(req: http.IncomingMessage, res: http.ServerResponse, method: string, p: string,
+    identity: CallerIdentity, token: string, authRecord: ScopedToken) {
+    const store = this.deps.store;
+    const relays = await import('../platform/relays.js');
+    const failed = (error: unknown) => this.json(res, error instanceof NotFoundError ? 404 : error instanceof CapabilityError ? 403 : 400,
+      { error: error instanceof Error ? error.message : String(error) });
+    const orgSettings = p.match(/^\/api\/organizations\/([^/]+)\/relay-settings$/);
+    if (orgSettings) {
+      const organizationId = orgSettings[1]!;
+      if (!(await store.getOrganization(organizationId))) return this.json(res, 404, { error: 'organization not found' });
+      if (method === 'PUT') {
+        const body = await this.body(req);
+        if (typeof body.allowed !== 'boolean') return this.json(res, 400, { error: 'allowed must be true or false' });
+        await relays.setOrganizationRelays(store, organizationId, body.allowed);
+        await store.appendAudit({ principalId: actorPrincipal(identity.actor), action: 'relay.organization-setting', scopeKey: `organization:${organizationId}`, detail: { allowed: body.allowed } });
+        void this.relayHub?.recheckAll();
+      } else if (method !== 'GET') return this.json(res, 405, { error: 'GET or PUT' });
+      return this.json(res, 200, { allowed: await relays.organizationAllowsRelays(store, organizationId),
+        canManage: (await this.deps.tokens.check(token, 'organization:edit', { organizationId })).ok });
+    }
+    const taskAsk = p.match(/^\/api\/tasks\/([^/]+)\/relay\/requests$/);
+    if (taskAsk) {
+      const taskId = taskAsk[1]!;
+      const task = await store.getTask(taskId);
+      if (!task) return this.json(res, 404, { error: 'task not found' });
+      // The tenant is the task's organization, named explicitly: a token of
+      // another organization is refused even where the authority cannot look
+      // the task's organization up itself (tenancy matrix).
+      const scope = { projectId: task.projectId, taskId, organizationId: (await store.getProject(task.projectId))?.organizationId ?? 'org_personal' };
+      if (method === 'GET') {
+        if (!(await this.deps.tokens.check(token, 'task:read', scope)).ok) return this.json(res, 404, { error: 'task not found' });
+        return this.json(res, 200, { requests: await relays.relayRequests(store, { taskId }) });
+      }
+      if (method !== 'POST') return this.json(res, 405, { error: 'GET or POST' });
+      const own = authRecord.kind === 'agent' && authRecord.taskId === taskId;
+      if (!own && !(await this.deps.tokens.check(token, 'task:edit', scope)).ok)
+        return this.json(res, 403, { error: 'only the task’s own agent, or someone who may edit it, asks for a relay for it' });
+      const body = await this.body(req);
+      try {
+        const answer = await this.deps.api!.requestRelay(taskId, { owner: typeof body.owner === 'string' ? body.owner : undefined,
+          why: typeof body.why === 'string' ? body.why.slice(0, 500) : undefined });
+        void this.relayHub?.recheckAll(taskId);
+        return this.json(res, 200, answer);
+      } catch (error) { return failed(error); }
+    }
+    const decide = p.match(/^\/api\/relay\/requests\/([^/]+)\/(allow|deny)$/);
+    if (decide) {
+      if (method !== 'POST') return this.json(res, 405, { error: 'POST' });
+      const body = await this.body(req);
+      try {
+        const request = await this.deps.api!.decideRelayRequest(authRecord, decide[1]!,
+          decide[2] === 'deny' ? (body.dismiss === true ? 'dismiss' : 'deny') : body.always === true ? 'always' : 'task', body.reason);
+        void this.relayHub?.recheckAll(request.taskId);
+        return this.json(res, 200, request);
+      } catch (error) { return failed(error); }
+    }
+    // /api/user/relay
+    let userId: string;
+    try { userId = requireHumanSubject(identity).userId; }
+    catch { return this.json(res, 403, { error: 'a person (or an agent acting for one) is required' }); }
+    if (method === 'PATCH') {
+      const body = await this.body(req);
+      try { await relays.saveRelaySharing(store, userId, body.sharing, { person: identity.actor.kind === 'interactive-human' }); }
+      catch (error) { return failed(error); }
+      await store.appendAudit({ principalId: actorPrincipal(identity.actor), action: 'relay.sharing-updated', detail: { owner: userId } });
+      void this.relayHub?.recheckAll();
+    } else if (method !== 'GET') return this.json(res, 405, { error: 'GET or PATCH /api/user/relay' });
+    return this.json(res, 200, await this.relayView(userId));
+  }
+
+  /** What a person's profile shows of their relay. */
+  private async relayView(userId: string) {
+    const store = this.deps.store;
+    const relays = await import('../platform/relays.js');
+    const tasks = new Map<string, { num?: number; title?: string; projectId?: string } | undefined>();
+    const taskOf = async (taskId: string) => {
+      if (!tasks.has(taskId)) { const t = await store.getTask(taskId).catch(() => undefined); tasks.set(taskId, t ? { num: t.num ?? undefined, title: t.title, projectId: t.projectId } : undefined); }
+      return tasks.get(taskId);
+    };
+    const log = await Promise.all((await relays.relayLog(store, userId, 200)).map(async (entry) => {
+      const t = await taskOf(entry.taskId);
+      return { ...entry, ...(t?.num != null ? { taskNum: t.num } : {}), ...(t?.title ? { taskTitle: t.title } : {}) };
+    }));
+    const pending = await Promise.all((await relays.relayRequests(store, { owner: userId })).filter((r) => r.status === 'pending' && !r.dismissed)
+      .map(async (r) => {
+        const num = (await taskOf(r.taskId))?.num;
+        return { id: r.id, taskId: r.taskId, ...(num != null ? { taskNum: num } : {}),
+          requester: r.requester ? (await store.userDisplayName(r.requester)) ?? undefined : undefined, why: r.why, createdAt: r.createdAt };
+      }));
+    const settings = await relays.relaySettings(store, userId);
+    const peopleNames = Object.fromEntries(await Promise.all(Object.keys(settings.sharing.people ?? {})
+      .map(async (id) => [id, (await store.userDisplayName(id)) ?? 'Someone'] as const)));
+    return { relay: this.relayHub?.relayStatus(userId) ?? { online: false }, ...settings, peopleNames, log, requests: pending };
   }
 
   /**
@@ -12718,6 +12971,60 @@ export class Gateway {
     try { browser = localTaskBrowserUrl(callerTaskId); }
     catch (e) { return { error: e instanceof Error ? e.message : String(e) }; }
     return { open: async (domains) => (await import('../autonomy/cdp.js')).openPage(browser, { expectDomains: domains }) };
+  }
+
+  /**
+   * `use_session` with a sign-in a person handed over from their browser (wiki
+   * features/browser-extension § Sign-in handover): restored from inside the
+   * task's computer, where a sealed one is opened; the site routed through the
+   * person's computer unless the task browses directly. What the site did with
+   * it is the agent's answer, with what to do next.
+   */
+  private async useHandedOverSession(args: { vault: VaultItems; item: VaultItem; caps: Capability[]; taskId: string; principal: string;
+    raise: (decision: { status: AccessStatus; reason?: string }, item: VaultItem) => Promise<unknown> }) {
+    const { vault, item, taskId } = args;
+    const h = item.handover!;
+    const owner = (item.ownerUserId && (await this.deps.store.userDisplayName(item.ownerUserId))) || 'its owner';
+    const again = `ask ${owner} to give it again from their browser (the tavya extension: Give this sign-in)`;
+    const task = await this.deps.store.getTask(taskId);
+    const route = !!task && browseViaOf(await this.deps.store.effectiveTaskConfig(task.projectId, taskId).catch(() => undefined)) !== 'off';
+    const computer = await this.taskComputer(taskId);
+    if (!computer) return { status: 'failed', itemId: item.id, reason: 'this task has no computer with a browser' };
+    try {
+      const decision = await vault.access(args.caps, taskId, item, 'use', { consume: true });
+      if (decision.status !== 'granted') return args.raise(decision, item);
+      const secret = await vault.resolveField(item, 'session', { taskId, principal: args.principal, mode: 'use' });
+      const result = await this.handovers.restore(item, { taskId, computer, route,
+        ...(h.sealed ? { envelope: JSON.parse(secret) } : { session: (await import('../autonomy/browser-session.js')).parseSavedSession(secret) }) });
+      const via = 'route' in result && result.route ? (result.route.routed && result.route.relay === 'online'
+        ? { through: `${owner}’s computer` } : { through: 'this task’s own connection', why: result.route.relay === 'no proxy' ? 'no relay proxy runs here' : `${owner}’s relay is ${result.route.relay ?? 'offline'}` }) : undefined;
+      if (result.status === 'expired') return { status: 'expired', itemId: item.id, next: `the sign-in ${owner} gave has expired: ${again}` };
+      if (result.status === 'failed') {
+        if (result.code === 'no_key') return { status: 'expired', itemId: item.id, next: `the sign-in was sealed to this task’s earlier computer (it has been replaced since): ${again}` };
+        if (result.code === 'no_page') return { status: 'failed', itemId: item.id, reason: result.reason, next: `open ${h.site} in your browser (navigate_page), then call use_session again` };
+        return { status: 'failed', itemId: item.id, reason: result.reason };
+      }
+      const { status: _status, rejected, route: _route, ...counts } = result;
+      if (rejected) return { status: 'rejected', itemId: item.id, site: h.site, why: rejected, ...counts, ...(via ? { via } : {}),
+        next: `${h.site} turned the moved sign-in away (sites often tie a sign-in to its computer or address). Do not retry it: work on ${h.site} in ${owner}’s own browser with person_browser, or ${again}${via && !('why' in via) ? '' : ' with browsing through their computer turned on'}.` };
+      return { status: 'granted', itemId: item.id, site: h.site, from: owner, ...counts, ...(via ? { via } : {}),
+        next: `the page reloaded with ${owner}’s sign-in. If it still shows signed out, call use_session once more; if that fails too, work on ${h.site} in ${owner}’s own browser with person_browser.` };
+    } finally { await computer.release(); }
+  }
+
+  /** A task's computer for a sign-in handover: its world (woken only when asked) and its browser's CDP address. */
+  private async taskComputer(taskId: string, opts: { wake?: boolean } = {}): Promise<TaskComputer | undefined> {
+    const handle = await this.taskWorldHandle(taskId);
+    if (!handle) return undefined;
+    const wake = opts.wake !== false;
+    const access = this.deps.worldAccess ? await this.deps.worldAccess.open(taskId, handle, { wake }) : undefined;
+    try {
+      const world = access?.world ?? await this.deps.worlds.open(handle, { wake });
+      let cdpUrl: string | undefined;
+      if (this.agentRunsInWorld(handle)) cdpUrl = WORLD_CDP_URL;
+      else { try { cdpUrl = localTaskBrowserUrl(taskId); } catch { /* its agent's browser is not running */ } }
+      return { world, ...(cdpUrl ? { cdpUrl } : {}), release: async () => { await access?.release(); } };
+    } catch (error) { await access?.release(); throw error; }
   }
 
   private async openTaskWorldPage(taskId: string, handle: WorldHandle, expectDomains: string[]) {
@@ -13407,6 +13714,8 @@ export class Gateway {
   private async appGrantAuth(bearer: string, projectId?: string, organizationId?: string): Promise<Session | undefined> {
     if (!this.deps.identity) return undefined;
     const grant = await this.appGrants.authenticate(bearer);
+    // The browser extension's tokens open its socket only (person-browser-routes.ts), never the API.
+    if (grant?.kind === 'browser') return undefined;
     const user = grant && await this.deps.identity.userById(grant.userId);
     if (!grant || !user) return undefined;
     if (((await this.deps.paidLaunchSettings?.publicLaunchInfo()) ?? publicLaunchInfo()).paidLaunch && !await this.deps.store.hasSignupAcceptanceAsync(user.id)) return undefined;

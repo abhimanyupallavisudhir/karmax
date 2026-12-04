@@ -26,6 +26,12 @@
  *   KARMAX_CDP_USER_DATA_DIR  Chrome profile dir (default a temp dir)
  *   KARMAX_CDP_KEEP_ALIVE=1  keep Chrome until its isolated world is stopped
  *   KARMAX_CDP_HEADFUL=1     launch a visible browser, else headless (default headless=new)
+ *   KARMAX_RELAY_PROXY      the task computer's relay proxy (src/relay/world-proxy.mjs): when
+ *                           set, the browser goes through it (wiki features/browsing-relay)
+ *   KARMAX_RELAY_PORT       its loopback port (default 18233)
+ *   KARMAX_RELAY_SESSION    the turn's relay session file it reads
+ *   KARMAX_HANDOVER_DIR     where sign-in handovers live (session-handover.mjs): sites whose
+ *                           sign-in was taken back are cleared from a new browser first
  * Any extra argv is forwarded to chrome-devtools-mcp.
  */
 import { spawn, spawnSync } from 'node:child_process';
@@ -44,6 +50,8 @@ const MCP_BIN = process.env.KARMAX_CDP_MCP_BIN || '';
 const KEEP_ALIVE = process.env.KARMAX_CDP_KEEP_ALIVE === '1';
 const EXTRA = process.argv.slice(2);
 const npx = process.platform === 'win32' ? 'npx.cmd' : 'npx';
+const RELAY_PROXY = process.env.KARMAX_RELAY_PROXY || '';
+const RELAY_PORT = Number(process.env.KARMAX_RELAY_PORT) || 18233;
 
 function log(msg) { process.stderr.write(`[chrome-cdp-launcher] ${msg}\n`); }
 
@@ -137,6 +145,147 @@ function ensureOvercommit() {
   } catch { /* best-effort; Chrome may still fail and the launcher falls back */ }
   const now = (() => { try { return fs.readFileSync('/proc/sys/vm/overcommit_memory', 'utf8').trim(); } catch { return '?'; } })();
   log(`vm.overcommit_memory now ${now} (was ${already || '?'})`);
+}
+
+// ── browsing through the person's computer (wiki features/browsing-relay) ──
+
+/** The relay proxy's loopback control API; undefined when it does not answer. */
+async function relayCall(pathname, body) {
+  try {
+    const response = await fetch(`http://127.0.0.1:${RELAY_PORT}${pathname}`, { method: body ? 'POST' : 'GET', signal: AbortSignal.timeout(body ? 25_000 : 800),
+      ...(body ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}) });
+    return await response.json();
+  } catch { return undefined; }
+}
+
+/**
+ * The task computer's relay proxy, running: started here when it is not. It
+ * outlives this launcher exactly when the browser does (KEEP_ALIVE), since the
+ * browser was opened pointing at it. Without it the browser still works: its
+ * proxy setting falls back to a direct connection.
+ */
+async function ensureRelayProxy() {
+  if (!RELAY_PROXY) return false;
+  if (await relayCall('/status')) return true;
+  try {
+    const child = spawn(process.execPath, [RELAY_PROXY], { stdio: ['ignore', 'ignore', 'inherit'], detached: KEEP_ALIVE,
+      env: { ...process.env, KARMAX_RELAY_PORT: String(RELAY_PORT) } });
+    if (KEEP_ALIVE) child.unref(); else process.on('exit', () => { try { child.kill(); } catch { /* gone */ } });
+  } catch (error) { log(`relay proxy did not start: ${error?.message ?? error}`); return false; }
+  for (let i = 0; i < 40; i++) {
+    if (await relayCall('/status')) return true;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  log('relay proxy did not answer; the browser connects directly');
+  return false;
+}
+
+/** Chrome's proxy setting: the relay proxy, else (it is not running) a direct connection. */
+function relayProxyArgs() {
+  if (!RELAY_PROXY) return [];
+  const pac = `function FindProxyForURL(url, host) { return "SOCKS5 127.0.0.1:${RELAY_PORT}; DIRECT"; }`;
+  return [`--proxy-pac-url=data:application/x-ns-proxy-autoconfig;base64,${Buffer.from(pac).toString('base64')}`];
+}
+
+/** A main-frame answer that is a site turning a datacenter browser away. */
+function blockedAnswer(response) {
+  const headers = Object.fromEntries(Object.entries(response.headers ?? {}).map(([k, v]) => [k.toLowerCase(), String(v)]));
+  if (headers['cf-mitigated']) return `${response.status}, a challenge`;
+  if (response.status === 403 || response.status === 429) return String(response.status);
+  if (response.status === 503 && (headers['cf-ray'] || /cloudflare|akamai/i.test(headers.server ?? ''))) return '503, a challenge';
+  return undefined;
+}
+
+/**
+ * Watch the browser's pages: when a site answers a page load with a block
+ * (403/429/a challenge), ask the relay proxy whether to route that site
+ * through the person's computer ("When blocked"), and reload the page if so.
+ * Each site is reported once per launcher.
+ */
+async function watchBlocks() {
+  if (!RELAY_PROXY || typeof WebSocket !== 'function') return;
+  let socket;
+  try {
+    const version = await fetch(`http://127.0.0.1:${PORT}/json/version`, { signal: AbortSignal.timeout(3000) }).then((r) => r.json());
+    socket = new WebSocket(version.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
+  } catch (error) { log(`block watch unavailable: ${error?.message ?? error}`); return; }
+  let next = 0;
+  const pending = new Map();
+  const sessions = new Map(); // sessionId → targetId
+  const attached = new Set();
+  const reported = new Set();
+  const send = (method, params = {}, sessionId) => new Promise((resolve) => {
+    const id = ++next;
+    pending.set(id, resolve);
+    try { socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) })); } catch { pending.delete(id); resolve(undefined); }
+    setTimeout(() => { if (pending.delete(id)) resolve(undefined); }, 10_000).unref?.();
+  });
+  const attach = async (info) => {
+    if (info.type !== 'page' || attached.has(info.targetId)) return;
+    attached.add(info.targetId);
+    const sessionId = (await send('Target.attachToTarget', { targetId: info.targetId, flatten: true }))?.result?.sessionId;
+    if (!sessionId) { attached.delete(info.targetId); return; }
+    sessions.set(sessionId, info.targetId);
+    await send('Network.enable', {}, sessionId);
+  };
+  socket.onmessage = (event) => {
+    const message = parse(String(event.data));
+    if (!message) return;
+    if (message.id && pending.has(message.id)) { pending.get(message.id)(message); pending.delete(message.id); return; }
+    if (message.method === 'Target.targetCreated' || message.method === 'Target.targetInfoChanged') void attach(message.params.targetInfo);
+    if (message.method === 'Target.detachedFromTarget') { attached.delete(sessions.get(message.params.sessionId)); sessions.delete(message.params.sessionId); }
+    if (message.method === 'Network.responseReceived' && message.params?.type === 'Document' && message.sessionId) {
+      const targetId = sessions.get(message.sessionId);
+      if (message.params.frameId !== targetId) return; // main frame only (its id is the target's)
+      const why = blockedAnswer(message.params.response ?? {});
+      let host;
+      try { host = new URL(message.params.response.url).hostname; } catch { return; }
+      if (!why || reported.has(host)) return;
+      reported.add(host);
+      void relayCall('/blocked', { host, status: why }).then((answer) => {
+        // Load the blocked address again (a reload of Chrome's error page for it would not fetch anything).
+        if (answer?.retry) { log(`${host} answered ${why}; loading it again through the person's computer`); void send('Page.navigate', { url: message.params.response.url }, message.sessionId); }
+      });
+    }
+  };
+  socket.onclose = () => { for (const resolve of pending.values()) resolve(undefined); pending.clear(); };
+  await send('Target.setDiscoverTargets', { discover: true });
+  for (const info of (await send('Target.getTargets'))?.result?.targetInfos ?? []) void attach(info);
+}
+
+/** The browser tool the launcher adds beside chrome-devtools-mcp's own. */
+const RELAY_TOOL = {
+  name: 'use_person_computer',
+  description: 'Load a site through the computer of the person this task acts for, so it reaches the site over their home connection. '
+    + 'Use it when a site turns this cloud computer away (403, 429, "access denied", a captcha or bot check): many sites block datacenter addresses. '
+    + 'The site then sees their IP address, so act as they would. Sites that turned the browser away are switched automatically when their computer is online; '
+    + 'this tool switches one yourself (stop: true switches it back), and says whether their computer is online. '
+    + 'If the answer lists other people’s computers, `ask` (a userId from it) asks that person to let this task use theirs.',
+  inputSchema: { type: 'object', properties: {
+    site: { type: 'string', description: 'The site or a URL on it, e.g. "example.com".' },
+    stop: { type: 'boolean', description: 'Load the site through the task’s own computer again.' },
+    ask: { type: 'string', description: 'The userId of another person whose computer this task asks to use.' },
+    why: { type: 'string', description: 'With ask: why, in a sentence they will read.' },
+  }, required: ['site'] },
+};
+
+async function relayToolCall(args = {}) {
+  const text = (value) => ({ content: [{ type: 'text', text: value }] });
+  if (!await ensureRelayProxy()) return { ...text('Routing through the person’s computer is not available in this browser.'), isError: true };
+  if (args.ask) {
+    const answer = await relayCall('/ask', { owner: String(args.ask), why: args.why ? String(args.why) : undefined });
+    if (!answer) return { ...text('Could not reach tavya to ask.'), isError: true };
+    if (answer.status !== 'pending' && answer.status !== 'allowed') return { ...text(answer.error ?? answer.message ?? 'The ask failed.'), isError: true };
+    await relayCall('/route', { site: args.site, through: 'relay' });
+    return text(`${answer.message} ${String(args.site)} goes through their computer once they do; until then it loads through the task’s own connection.`);
+  }
+  const answer = await relayCall('/route', { site: String(args.site ?? ''), through: args.stop ? 'direct' : 'relay' });
+  if (!answer) return { ...text('The relay proxy did not answer.'), isError: true };
+  const status = await relayCall('/status');
+  const others = status?.relay?.others?.length && status.relay.state !== 'online'
+    ? ` Other people’s computers this task may ask to use: ${status.relay.others.map((o) => `${o.name} (ask: "${o.userId}")`).join(', ')}.` : '';
+  return { ...text(`${answer.message}${others}`.replace(/\s+/g, ' ').trim()), ...(answer.ok ? {} : { isError: true }) };
 }
 
 /** Its 'close' (not 'exit') ends the launcher: output still in the relay is sent first. */
@@ -265,8 +414,29 @@ function watchCalls(mcp) {
   let probing = false;
   const reply = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
 
+  /** tools/list requests whose answers get the relay tool. */
+  const lists = new Set();
+  let lastNote;
+  /** What happened with the relay since the agent last heard (a site switched, the relay went offline). */
+  const withNotes = async (message) => {
+    if (!RELAY_PROXY || !message?.result || !Array.isArray(message.result.content)) return message;
+    const answer = await relayCall(`/notes?after=${lastNote ?? 0}`);
+    if (!answer) return message;
+    const fresh = lastNote === undefined ? [] : answer.notes ?? [];
+    lastNote = answer.last;
+    if (!fresh.length) return message;
+    return { ...message, result: { ...message.result, content: [...message.result.content,
+      { type: 'text', text: `Browsing: ${fresh.map((n) => n.text).join(' ')}` }] } };
+  };
+  if (RELAY_PROXY) void relayCall('/notes?after=0').then((answer) => { if (answer && lastNote === undefined) lastNote = answer.last; });
+
   eachLine(process.stdin, (line) => {
     const message = parse(line);
+    if (RELAY_PROXY && message?.method === 'tools/list' && message.id !== undefined) lists.add(JSON.stringify(message.id));
+    if (RELAY_PROXY && message?.method === 'tools/call' && message.params?.name === RELAY_TOOL.name && message.id !== undefined) {
+      void relayToolCall(message.params.arguments ?? {}).then(async (result) => reply(await withNotes({ jsonrpc: '2.0', id: message.id, result })));
+      return;
+    }
     if (message?.method === 'tools/call' && message.id !== undefined && message.id !== null) {
       if (!calls.length) headSince = Date.now();
       calls.push({ key: JSON.stringify(message.id), id: message.id, tool: message.params?.name ?? 'browser call', probedAt: 0, answered: false });
@@ -279,12 +449,17 @@ function watchCalls(mcp) {
   eachLine(mcp.stdout, (line) => {
     const message = parse(line);
     const isAnswer = message && message.id !== undefined && message.id !== null && !message.method;
+    if (isAnswer && lists.delete(JSON.stringify(message.id)) && Array.isArray(message.result?.tools)) {
+      reply({ ...message, result: { ...message.result, tools: [...message.result.tools, RELAY_TOOL] } });
+      return;
+    }
     const index = isAnswer ? calls.findIndex((call) => call.key === JSON.stringify(message.id)) : -1;
     if (index < 0) { process.stdout.write(`${line}\n`); return; }
     const [call] = calls.splice(index, 1);
     if (index === 0) headSince = Date.now();
     if (call.answered) return; // answered already, when its page was closed
-    reply(explained(message));
+    if (RELAY_PROXY) void withNotes(explained(message)).then(reply);
+    else reply(explained(message));
   });
 
   setInterval(async () => {
@@ -334,20 +509,30 @@ async function main() {
     let owner;
     try { owner = JSON.parse(fs.readFileSync(ownerFile, 'utf8')); } catch { /* unowned endpoint */ }
     const recorded = KEEP_ALIVE && owner?.port === PORT && Number.isSafeInteger(owner?.pid) && alive(owner.pid);
-    if (recorded) {
+    // A browser opened before relays (or with another proxy port) is replaced once, keeping its profile:
+    // its proxy setting is fixed at launch.
+    const proxied = !RELAY_PROXY || owner?.relay === RELAY_PORT;
+    if (recorded && proxied) {
       log(`reusing existing CDP browser on :${PORT}`);
+      await ensureRelayProxy();
       const mcp = runMcp(`http://127.0.0.1:${PORT}`);
+      void watchBlocks().catch(() => {});
       mcp.on('close', (code) => process.exit(code ?? 0));
       return;
     }
-    // A browser serving this port from the world's own profile is this world's,
-    // opened by a launcher that predates the owner record or whose record was
-    // lost. Reusing it would keep that launcher's flags (it allowed any Origin),
-    // so stop it and open a fresh one below; the profile, and its logins, stay.
-    const stale = KEEP_ALIVE && profile ? profileBrowsers(PORT, profile) : [];
-    if (!stale.length) throw new Error(`CDP port ${PORT} is already in use by an unowned browser`);
-    log(`replacing the unrecorded browser on :${PORT} (pid ${stale.join(', ')})`);
-    if (!await stop(stale)) throw new Error(`CDP port ${PORT} is still held by a browser that would not stop`);
+    if (recorded && !proxied) {
+      log(`replacing the browser on :${PORT} (pid ${owner.pid}) so it browses through the relay proxy; its profile stays`);
+      if (!await stop([owner.pid])) throw new Error(`CDP port ${PORT} is still held by a browser that would not stop`);
+    } else {
+      // A browser serving this port from the world's own profile is this world's,
+      // opened by a launcher that predates the owner record or whose record was
+      // lost. Reusing it would keep that launcher's flags (it allowed any Origin),
+      // so stop it and open a fresh one below; the profile, and its logins, stay.
+      const stale = KEEP_ALIVE && profile ? profileBrowsers(PORT, profile) : [];
+      if (!stale.length) throw new Error(`CDP port ${PORT} is already in use by an unowned browser`);
+      log(`replacing the unrecorded browser on :${PORT} (pid ${stale.join(', ')})`);
+      if (!await stop(stale)) throw new Error(`CDP port ${PORT} is still held by a browser that would not stop`);
+    }
   }
 
   const chrome = findChrome();
@@ -364,10 +549,11 @@ async function main() {
   const createdProfile = !profile || !fs.existsSync(userDataDir);
   fs.mkdirSync(userDataDir, { recursive: true, mode: 0o700 });
   if (!KEEP_ALIVE && createdProfile) process.on('exit', () => fs.rmSync(userDataDir, { recursive: true, force: true }));
+  const relayed = await ensureRelayProxy();
   const baseArgs = [
     `--remote-debugging-port=${PORT}`, '--remote-debugging-address=127.0.0.1',
     `--user-data-dir=${userDataDir}`, '--no-first-run', '--no-default-browser-check',
-    '--disable-features=Translate', 'about:blank',
+    '--disable-features=Translate', ...relayProxyArgs(), 'about:blank',
   ];
   // --no-sandbox is required when running as root (common in containers/sandboxes)
   // or when the caller forces it (remote worlds pass KARMAX_CDP_NO_SANDBOX=1).
@@ -407,12 +593,24 @@ async function main() {
     return;
   }
 
-  if (KEEP_ALIVE && ownerFile) fs.writeFileSync(ownerFile, JSON.stringify({ port: PORT, pid: browser.pid }), { mode: 0o600 });
-  log(`Chrome ready on :${PORT}; attaching chrome-devtools-mcp`);
+  if (KEEP_ALIVE && ownerFile) fs.writeFileSync(ownerFile, JSON.stringify({ port: PORT, pid: browser.pid, ...(RELAY_PROXY ? { relay: RELAY_PORT } : {}) }), { mode: 0o600 });
+  signOutPending();
+  log(`Chrome ready on :${PORT}${RELAY_PROXY ? `, through the relay proxy on :${RELAY_PORT}${relayed ? '' : ' (not answering yet: direct until it does)'}` : ''}; attaching chrome-devtools-mcp`);
   const mcp = runMcp(`http://127.0.0.1:${PORT}`);
+  void watchBlocks().catch(() => {});
   const killChrome = () => { try { browser.kill('SIGKILL'); } catch { /* ignore */ } };
   if (!KEEP_ALIVE) process.on('exit', killChrome);
   mcp.on('close', (code) => { if (!KEEP_ALIVE) killChrome(); process.exit(code ?? 0); });
+}
+
+/** Sign-ins a person took back while no browser ran (wiki features/browser-extension
+ * § Sign-in handover): the profile still holds them, so the new browser is signed
+ * out of those sites before the agent gets it. */
+function signOutPending() {
+  const dir = process.env.KARMAX_HANDOVER_DIR;
+  if (!dir || !fs.existsSync(path.join(dir, 'sign-outs.json')) || !fs.existsSync(path.join(dir, 'session-handover.mjs'))) return;
+  const done = spawnSync(process.execPath, [path.join(dir, 'session-handover.mjs'), 'clear', '--pending', `http://127.0.0.1:${PORT}`], { encoding: 'utf8', timeout: 30_000 });
+  log(`signed out of sites whose sign-in was taken back: ${(done.stdout || done.stderr || '').trim().split('\n').at(-1)}`);
 }
 
 main().catch((e) => { log(`fatal: ${e?.message ?? e}`); process.exit(1); });

@@ -562,7 +562,14 @@ describe('software-dev pipeline: sub-tasks and in-harness sub-agents (real Tempo
       .toContainEqual(expect.objectContaining({ waitingFor: 'human', waitingDetail: 'Which region?', urgency: 'high' }));
     // Nobody answers: the agent is told so and carries on.
     await expect.poll(async () => (await view(unanswered)).stage, { timeout: 30_000 }).toBe('review');
-    expect((await view(unanswered)).messages.some((m: any) => m.role === 'user' && /nobody answered within your 2-minute limit/.test(m.text))).toBe(true);
+    // …told its question is still open (by its id), never to ask it again (#1190 asked one form three times).
+    const after = (await view(unanswered)).messages;
+    const asked = after.find((m: any) => m.role === 'agent' && m.text === 'Which region?');
+    expect(asked).toMatchObject({ asks: true });
+    const told = after.find((m: any) => m.role === 'user' && /nobody has answered yet within your 2-minute limit/.test(m.text));
+    expect(told?.text).toContain(`Your question ("question:${asked.id}") is still open`);
+    expect(told?.text).toContain('Do not ask it again');
+    expect(told?.text).toContain(`replaces: "question:${asked.id}"`);
     await unanswered.signal('cancel');
     await unanswered.result();
 

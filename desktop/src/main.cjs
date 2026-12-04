@@ -20,6 +20,7 @@ const { Updates, updateKind } = require('./updates.cjs');
 const { DeviceToken } = require('./device-token.cjs');
 const { Bridge } = require('./bridge.cjs');
 const { offlineFilesPlugin, registerOfflineScheme } = require('./plugins/offline-files.cjs');
+const { createRelay, relayTrayItems, relayTooltip } = require('./plugins/relay.cjs');
 const { integrateAppImage } = require('./appimage.cjs');
 
 const MAC = process.platform === 'darwin';
@@ -218,9 +219,16 @@ function start() {
         app.setBadgeCount(forMe);
         if (dotChanged) tray?.setImage(trayImage(forMe > 0));
       }
-      tray?.setToolTip(forMe ? `tavya · ${forMe} for you` : 'tavya');
+      refreshTooltip();
       refreshMenus();
     }
+    const tooltip = () => `${forMe ? `tavya · ${forMe} for you` : 'tavya'}${relayTooltip(relay.view())}`;
+    function refreshTooltip() { tray?.setToolTip(tooltip()); }
+
+    // ── route agents' browsing through this computer (wiki features/browsing-relay) ──
+    const relay = createRelay({ origin: ORIGIN, settings, deviceToken, session: session.defaultSession, version: app.getVersion(), log,
+      onChange: (state) => { bridge.emit(win?.webContents, 'TavyaRelay', 'relayStatus', state); refreshTooltip(); refreshMenus(); } });
+    app.on('before-quit', () => relay.stop());
 
     // ── shortcut, launch at login, updates ──
     const hotkey = new Hotkey({ globalShortcut, platform: process.platform, portal: LINUX, onPress: () => openTarget({ path: null, url: null, ask: true }) });
@@ -260,9 +268,13 @@ function start() {
           try { return await attempt.promise; } finally { if (signIn === attempt) signIn = null; }
         },
         // Offered only where the OS keychain can hold it, so the console never asks for a token nobody can keep.
-        ...(deviceToken.secure() ? { saveDeviceToken: async ({ token }) => { await deviceToken.save(token); } } : {}),
+        ...(deviceToken.secure() ? { saveDeviceToken: async ({ token }) => { await deviceToken.save(token); relay.reconnect(); } } : {}),
         clearDeviceToken: async () => { await deviceToken.clear(); },
       },
+    });
+    bridge.register('TavyaRelay', {
+      methods: { get: async () => relay.get(), set: async (options) => relay.set(options) },
+      events: ['relayStatus'],
     });
     bridge.register('TavyaDesktop', {
       methods: {
@@ -307,6 +319,8 @@ function start() {
           click: () => openTarget({ path: null, url: null, ask: true }) },
         { label: forMe ? `For me (${forMe})` : 'For me', click: () => openTarget({ path: '/', url: null, ask: false }) },
         { type: 'separator' },
+        ...relayTrayItems(relay.view(), (enabled) => { void relay.set({ enabled }).catch((error) => log('relay', error.message)); }),
+        { type: 'separator' },
         { label: 'Launch at login', type: 'checkbox', checked: launchAtLogin.get(), click: (item) => { launchAtLogin.set(item.checked); refreshMenus(); } },
         ...(update ? [update] : []),
         { type: 'separator' },
@@ -346,6 +360,7 @@ function start() {
     Menu.setApplicationMenu(appMenu());
     tray = new Tray(trayImage(false));
     tray.setToolTip('tavya');
+    relay.resume();
     if (!MAC) tray.on('click', () => showWindow());
     refreshMenus();
     // Started by a link (or a Mac open-url before ready): open that page; Ask waits for the console to listen.
@@ -354,7 +369,8 @@ function start() {
     createWindow(initial?.path);
     // What the tray and menus show, for diagnostics and tests (main process only; pages can't reach it).
     globalThis.tavyaDesktop = {
-      tray: () => ({ tooltip: forMe ? `tavya · ${forMe} for you` : 'tavya', forMe, items: trayMenu().items.map((item) => item.label || item.type) }),
+      tray: () => ({ tooltip: tooltip(), forMe, items: trayMenu().items.map((item) => item.label || item.type) }),
+      relay: () => relay.view(),
       hotkey: () => hotkey.status(),
       deviceToken: () => ({ secure: deviceToken.secure(), saved: deviceToken.has() }),
       updates: () => updates.status(),

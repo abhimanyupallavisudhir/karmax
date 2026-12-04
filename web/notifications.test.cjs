@@ -51,6 +51,7 @@ global.nativeApp = () => false;
 global.storeApp = () => false;
 for (const name of ['urgencyRank', 'notifyPrefs', 'setNotifyPref', 'inboxArrivals', 'announceInbox',
   'notificationSoundPrefs', 'siteName', 'showSystemNotification', 'unlockNotificationAudio', 'inboxEventChanges', 'playNotificationSound', 'inboxRowLabel', 'inboxTitle', 'policyTip', 'notificationsCard']) eval(extractFn(name));
+Object.assign(global, require('../tests/helpers/console-glossary.cjs')(policyTip));
 
 let pass = 0;
 let fail = 0;

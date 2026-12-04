@@ -771,6 +771,10 @@ export interface ProjectConfig {
   /** A task's price ceiling: the most an hour of its computer may take from
    * the compute credit, in USD micros (ComputerSpec.maxPriceMicrosPerHour). */
   maxPriceMicrosPerHour?: number;
+  /** When the agents' browser goes through the task's person's computer (wiki
+   * features/browsing-relay): off, for sites that turn the computer away
+   * (`blocked`, the default), or always. */
+  browseVia?: 'off' | 'blocked' | 'always';
 }
 
 // ─── Project resources (SPEC §11.4) ────────────────────────────────────────
@@ -987,6 +991,7 @@ export interface OrganizationExecutionPolicy {
   monthlyBudgetMicros?: number;
   hibernateAfterMs?: number;
   region?: ProjectConfig['region'];
+  browseVia?: ProjectConfig['browseVia'];
 }
 
 /** Trusted admission policy for hosted, organization-attributed work. Empty
@@ -1636,6 +1641,13 @@ export interface Message {
    * of folding the agent's report away (web/app.js returnsWork).
    */
   returnsWork?: true;
+  /**
+   * An agent's question to people (a `needs_input` pause, escalate_to_human):
+   * open on the task's list until a person replies, it is withdrawn or asked
+   * again, or the task ends — also after a timed ask's minutes have passed
+   * (src/domain/task-asks.ts). A form in any agent message is a question by itself.
+   */
+  asks?: true;
 }
 
 /**
@@ -1695,6 +1707,8 @@ export interface ReviewAction {
   operation?: 'approve' | 'deny' | 'always';
   /** Set when served: its spend request was already decided, so nobody is asked any more. */
   resolved?: 'approved' | 'denied';
+  /** Set when served: the Avatār called in to decide its spend request (src/platform/avatar-decisions.ts). */
+  avatarDecision?: import('./avatar-decision.js').AvatarDecision;
   /** Set when served: the saved copy (its artifact id, which names its content)
    * an `open` file shows now, so a page can tell that it was attached again. */
   artifact?: string;

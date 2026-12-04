@@ -62,6 +62,8 @@ export type TodoAskKind = DecisionKind;
 
 /** A call that acts on a derived item, through the ask's own route. */
 export interface TodoRoute { method: 'POST' | 'PUT' | 'PATCH' | 'DELETE'; path: string; body?: Record<string, unknown> }
+/** An answer offered on a derived item: its label and the call it makes. */
+export interface TodoAction { label: string; route: TodoRoute; primary?: boolean; tip?: string }
 
 /** An item as a reader sees it: names for its actors, and whether they may edit it. */
 export interface TodoItemView extends TodoItem {
@@ -86,12 +88,23 @@ export interface TodoItemView extends TodoItem {
    *  buttons'); false: it waits on someone else, named in `waitingOn`. */
   mayDecide?: boolean;
   waitingOn?: string;
+  /** A request an Avatār was called in to decide: deciding, what it decided,
+   *  or that it stopped (src/platform/avatar-decisions.ts, task #1205). */
+  avatarDecision?: import('./avatar-decision.js').AvatarDecision;
   /** What its ✕ does for this reader (src/domain/decision-kinds.ts), and the
    *  call that does it: a request's own Ignore, or a question's Not now. */
   dismiss?: 'ignore' | 'not-now';
   dismissRoute?: TodoRoute;
+  /** A request decided right on the item: its answers, each through the
+   *  request's own route (a person's relay: Allow, Always, Decline). */
+  actions?: TodoAction[];
   /** Put aside without an answer ("Not now"): folded with the done ones. */
   dismissed?: { by: string; at: number; byLabel?: string };
+  /** A question asked again, the same or explicitly replaced: `by` is the item
+   *  that took its place. Closed (folded, not counted, not answerable). */
+  replaced?: { by?: string; at: number };
+  /** Taken back by whoever asked it: closed, as a replaced one. */
+  withdrawn?: { by: string; at: number; byLabel?: string; reason?: string };
 }
 
 /** `GET /api/tasks/:id/todos`, and `todos` on the task's view. */

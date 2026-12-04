@@ -4,7 +4,7 @@ import {
   OWN_AGENT, TODO_ITEMS_MAX, mergedNotice, openTodos, sortTodos, todoBody, todoNoticeText, todoOwner, todoTitle, validTodoId,
   type TodoActor, type TodoChange, type TodoItem, type TodoItemView, type TodoList, type TodoOwner, type TodoRoute, type TodoRow,
 } from '../domain/todos.js';
-import { conversationAsks, requestAsks, withDismissals, type AskDismissals, type RequestRecord, type TodoAsk } from '../domain/task-asks.js';
+import { askOpen, conversationAsks, requestAsks, withDismissals, type AskClosures, type AskDismissals, type RequestRecord, type TodoAsk } from '../domain/task-asks.js';
 import type { ChildTaskSummary, TaskView } from '../domain/types.js';
 
 /**
@@ -48,6 +48,8 @@ export interface TodoAskContext {
   path?: string;
   requests?: RequestRecord[];
   dismissals?: AskDismissals;
+  /** Questions their asker withdrew or replaced (kv `todo-asks-closed:<task>`). */
+  closures?: AskClosures;
   /** The current wait's question: whether this reader is whom it asks. */
   question?: { mayDecide: boolean; waitingOn?: string };
   /** The Review: named reviewers decide it (a confirmation policy), and whom it waits on when not on the reader. */
@@ -128,11 +130,14 @@ export class TaskTodos {
     const derived = await Promise.all(asks.map(async (ask): Promise<TodoItemView> => {
       const doneByLabel = ask.doneByLabel ?? await this.label(ask.doneBy);
       const dismissed = ask.dismissed && { ...ask.dismissed, byLabel: ask.dismissed.byLabel ?? await this.label(ask.dismissed.by) };
-      return { ...ask, owner: 'you', createdBy: 'system:asks', updatedAt: ask.dismissed?.at ?? ask.doneAt ?? ask.createdAt,
-        ...(doneByLabel ? { doneByLabel } : {}), ...(dismissed ? { dismissed } : {}), ...(asked.path ? { path: asked.path } : {}) };
+      const withdrawnByLabel = ask.withdrawn && (ask.withdrawn.byLabel ?? await this.label(ask.withdrawn.by as TodoActor));
+      const withdrawn = ask.withdrawn && { ...ask.withdrawn, ...(withdrawnByLabel ? { byLabel: withdrawnByLabel } : {}) };
+      return { ...ask, owner: 'you', createdBy: 'system:asks',
+        updatedAt: ask.withdrawn?.at ?? ask.replaced?.at ?? ask.dismissed?.at ?? ask.doneAt ?? ask.createdAt,
+        ...(doneByLabel ? { doneByLabel } : {}), ...(dismissed ? { dismissed } : {}), ...(withdrawn ? { withdrawn } : {}), ...(asked.path ? { path: asked.path } : {}) };
     }));
     const you = (done: boolean) => items.filter((item) => item.owner === 'you' && item.done === done);
-    const closed = (item: TodoItemView) => item.done || !!item.dismissed;
+    const closed = (item: TodoItemView) => !askOpen(item);
     const askedOpen = derived.filter((item) => !closed(item));
     return { items: [...askedOpen, ...you(false), ...derived.filter(closed), ...you(true), ...items.filter((item) => item.owner === 'agent')], reviewsForYou };
   }
@@ -142,9 +147,9 @@ export class TaskTodos {
     const requests = requestAsks(asked.requests ?? []);
     const questions = (view?.messages || view?.waitingFor
       ? conversationAsks({ messages: view.messages ?? [], waitingFor: view.waitingFor, status: view.status ?? 'active' },
-        { requestsOpen: requests.some((ask) => !ask.done) }) : [])
+        { requestsOpen: requests.some((ask) => !ask.done), ...(asked.closures ? { closed: asked.closures } : {}) }) : [])
       .map((ask): TodoAsk => {
-        if (ask.done) return ask;
+        if (!askOpen(ask)) return ask;
         const decision = ask.wait ? asked.question : undefined;
         return { ...ask, ...(decision ? { mayDecide: decision.mayDecide, ...(decision.waitingOn ? { waitingOn: decision.waitingOn } : {}) } : {}),
           ...(asked.notNowRoute && decision?.mayDecide !== false ? { dismiss: 'not-now' as const, dismissRoute: asked.notNowRoute(ask.id) } : {}) };

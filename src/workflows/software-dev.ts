@@ -86,7 +86,7 @@ import { taskBranch } from '../domain/brand.js';
 import { withChangedFiles } from '../domain/changed-files.js';
 import { asksWithForm } from '../domain/message-forms.js';
 import { conversationPublisher, OUT_OF_CREDITS, type TurnConversationBase } from '../domain/view-publication.js';
-import { unattendedJobsReminder, waitForAgent } from './agent-wait.js';
+import { markAsked, unattendedJobsReminder, waitForAgent } from './agent-wait.js';
 import { ADOPT_ATTACHED_REPOSITORIES, KEEP_FINAL_WORKSPACE, adoptedProjectConfig, adoptedRepositoriesNote, keptWorkspaceNote } from '../domain/adopted-repositories.js';
 
 const coreChild = proxyActivities<childActivities>({ startToCloseTimeout: '20 seconds' });
@@ -391,6 +391,47 @@ const LIVE_REVIEW_BLOCKED_CHECKS = 2;
  *   person is asked, told that the agent reviewer did not decide.
  */
 const REVIEW_HANDOFF = 'software-dev-review-handoff-v1';
+/**
+ * A landing hold goes first to the agent the task answers to (#1230): a
+ * sub-task's parent, as any request it raises; a task an agent created (its
+ * Review route resumes that agent) to that agent, as #1121 hands it a Review:
+ * asked in its conversation with an id no run repeats, rechecked every
+ * LIVE_REVIEW_CHECK_MS, and decided by a fork of it once it no longer works,
+ * never got the request or stays stuck on a failed turn. It answers with
+ * respond_to_sub_task — "confirm" lands again (Retry CI on a CI hold),
+ * "comment" sends its guidance to the task's agent, "cancel" abandons it —
+ * or escalates it to people. People are asked only when it cannot decide,
+ * never at the same time.
+ */
+const LANDING_HOLD_TO_AGENT = 'software-dev-landing-hold-to-agent-v1';
+/**
+ * GitHub errors while landing (a 5xx, a timeout, an inspection GitHub could
+ * not answer) back off from the poll interval up to GITHUB_ERROR_BACKOFF_MAX_MS
+ * for MAX_GITHUB_ERROR_BACKOFF_POLLS attempts (about 5½ hours) instead of
+ * holding the task on a person after three (#1210, #1214). Only then is it
+ * held, through LANDING_HOLD_TO_AGENT.
+ */
+const GITHUB_ERROR_BACKOFF = 'software-dev-github-error-backoff-v1';
+/** A run recovered into landing runs Do when it returns there: after a repair
+ * request, and after a follow-up to a landing hold (#1230). */
+const RECOVERED_LANDING_DO = 'software-dev-recovered-landing-do-v1';
+const MAX_GITHUB_ERROR_BACKOFF_POLLS = 16;
+const GITHUB_ERROR_BACKOFF_MAX_MS = 30 * 60_000;
+/** What a fork deciding a landing hold in place of the agent that created the
+ * task is told (LANDING_HOLD_TO_AGENT), in words a model reads. */
+export function landingHoldForkNote(agent: string, why: string, task: string, title: string, hold: string, ci: boolean): string {
+  return `${agent} ${why}, so you decide in its place why ${task} "${title}", which it created, can't land. You are a fork of `
+    + `that agent, but here you are not it: you decide this one landing hold of ${task}, and nothing else is asked of you.\n\n`
+    + `${hold}\n\nEnd by calling confirm_decision: "confirm" to ${ci ? 'run its failed CI jobs again' : 'try landing it again'}, `
+    + '"revise" with guidance to send it back to its agent, or "reject" to cancel it. '
+    + 'If only a person can resolve it, say exactly what they must do and do not decide: it then goes to them.';
+}
+/** "45 s", "8 min": how long a retry waits, said to people. */
+function waitPhrase(ms: number): string {
+  return ms < 60_000 ? `${Math.max(1, Math.round(ms / 1000))} s` : `${Math.round(ms / 60_000)} min`;
+}
+/** What the person is told when that agent did not decide a landing hold. */
+export const LANDING_HOLD_UNDECIDED = "Its agent didn't decide";
 /** What a fork reviewing in place of a live reviewer is told: the system note
  * saying so never reaches a model (adapters drop system messages). It carries
  * that agent's whole conversation, so it is told whose role it now has. */
@@ -912,6 +953,8 @@ async function softwareDevImpl(
   const proposalBeforeReview = !repositoryless && minor >= 12;
   const explicitPrCycle = !repositoryless && minor >= 13;
   const classifiedGithubStates = minor >= 14;
+  /** Waiting out GitHub errors with backoff (GITHUB_ERROR_BACKOFF), which takes a follow-up. */
+  let githubBackoffWait = false;
   const intentAuthorizedLanding = !repositoryless && minor >= 16;
   // v1.17-v1.19 made Karmax's front-held queue authoritative. v1.20 replaces
   // that model with provider ownership and a fair fallback admission turn;
@@ -1599,6 +1642,8 @@ async function softwareDevImpl(
       case 'pr':
         return [cancel];
       case 'merge':
+        // Backing off GitHub errors for hours (GITHUB_ERROR_BACKOFF): a message returns it to Do.
+        if (waitingFor?.kind === 'github' && githubBackoffWait) return [followUp, cancel];
         // A CI hold: Retry CI (Confirm), Send to the agent, Cancel.
         return waitingFor?.kind === 'human'
           ? [confirm, ...(waitingFor.reason === 'ci' ? [{ name: SIG.repairCi, kind: 'signal' as const, label: 'Send to the agent', enabled: true }] : []),
@@ -3867,6 +3912,164 @@ async function softwareDevImpl(
     return 'do';
   }
 
+  /**
+   * A landing hold, first for the agent this task answers to (LANDING_HOLD_TO_AGENT).
+   * `decided`: that agent decided, by the flags a person's answer sets —
+   * `confirmed` (land again), `cancelled`, or its guidance in `msgs` (`revise`,
+   * with `ciRepairRequested` on a CI hold). `rerouted`: it passed the hold on
+   * to people (escalate), whose wait is now `waitingFor`. `people`: there is no
+   * such agent, or it did not decide (`undecided`: its last report).
+   */
+  async function landingHoldByAgent(hold: { detail: string; summary?: string; ci?: boolean })
+    : Promise<{ to: 'decided'; revise: boolean } | { to: 'rerouted' } | { to: 'people'; undecided?: string }> {
+    const asked = msgs.length;
+    // Guidance for this task's agent (its answer, or a person's message) is
+    // an answer too.
+    const flagged = () => confirmed || retryRequested || cancelled || ciRepairRequested;
+    const decided = () => flagged() || mainUnreadSince(asked);
+    const rerouted = () => waitingFor?.kind === 'human';
+    // `revise`: whether this task's agent now has guidance to act on.
+    const settle = (revise = mainUnreadSince(asked)): { to: 'decided'; revise: boolean } | { to: 'rerouted' } => {
+      const { reviewerTask: _asked, ...rest } = waitingFor ?? { kind: 'human' as const };
+      if (rerouted() && !decided()) {
+        waitingFor = { ...rest, kind: 'human', detail: rest.detail && rest.detail !== hold.detail
+          ? `${rest.detail}\n\n${hold.detail}` : hold.detail };
+        return { to: 'rerouted' };
+      }
+      // A sub-task's parent answers `retry` to land again.
+      if (retryRequested && !revise) confirmed = true;
+      retryRequested = false;
+      if (revise && hold.ci) ciRepairRequested = true;
+      return { to: 'decided', revise };
+    };
+    retryRequested = false;
+    if (managedByParent) {
+      waitingFor = { kind: 'parent', ...(hold.summary ? { summary: hold.summary } : {}), detail: hold.detail };
+      const raised = await notifyParent('blocked', `${hold.detail}\n\nAnswer with respond_to_sub_task: "retry" to `
+        + `${hold.ci ? 'run its failed CI jobs again' : 'try landing it again'}, "comment" with guidance to send it back to its agent, `
+        + 'or "cancel" to abandon it. If only a person can resolve it, escalate it to them.');
+      if (!raised) { waitingFor = undefined; return { to: 'people' }; }
+      await publish();
+      await condition(() => decided() || rerouted());
+      return settle();
+    }
+    const agentLayers = softwareDevConfirmLayers.filter((layer) => layer.kind === 'agent');
+    const index = agentLayers.findIndex((layer) => !!layer.resumeFrom?.taskId);
+    const layer = agentLayers[index];
+    if (!liveReviews || !layer?.resumeFrom?.taskId) return { to: 'people' };
+    const agentTask = layer.resumeFrom.taskId;
+    const reviewer = reviewerKey(index);
+    const names = await coreChild.liveReviewer(agentTask, taskId, {});
+    let fork: string | undefined = layer.live ? undefined : 'is not working now';
+    if (!fork && !names.live) fork = 'is not working now';
+    const shown = { ...(hold.summary ? { summary: hold.summary } : {}), detail: hold.detail };
+    if (!fork) {
+      const ask: Message = {
+        // Unique across runs, as a Review's request (REVIEW_HANDOFF).
+        id: `u-hold-${taskId}-${workflowInfo().runId}-${++liveReviewAsks}`,
+        role: 'user', author: `task:${taskId}`, authorLabel: names.task,
+        to: [agentSelector(layer.resumeFrom.role ?? MAIN_AGENT)], ts: Date.now(),
+        text: `${names.task} "${input.title}", which you created, can't land by itself:\n\n${hold.detail}\n\n`
+          + `Decide with respond_to_sub_task (child_task_id: "${taskId}"): "confirm" to `
+          + `${hold.ci ? 'run its failed CI jobs again' : 'try landing it again'}, "comment" with guidance to send it back to its agent, `
+          + `or "cancel" to abandon it. If only a person can resolve it, escalate it to them (escalate with task_id: "${taskId}").`,
+      };
+      try {
+        await getExternalWorkflowHandle(agentTask).signal(followUpSignal, ask, layer.resumeFrom.role ?? MAIN_AGENT);
+      } catch { fork = 'could not be asked'; }
+      if (!fork) {
+        liveReview = { taskId: agentTask };
+        status = 'waiting';
+        waitingFor = { kind: 'parent', reviewerTask: agentTask, ...shown };
+        await publish();
+        const answered = () => !!liveReview?.decision || decided() || rerouted();
+        const checkMs = input.liveReviewCheckMs ?? LIVE_REVIEW_CHECK_MS;
+        let blockedSince = 'blocked' in names && names.blocked ? Date.now() : undefined;
+        while (!(await waitServing(answered, checkMs))) {
+          const now = await coreChild.liveReviewer(agentTask, taskId, { askId: ask.id });
+          if (!now.live) { fork = 'stopped working before it answered'; break; }
+          if ('delivered' in now && now.delivered === false) { fork = "didn't get the request"; break; }
+          if (!('blocked' in now && now.blocked)) blockedSince = undefined;
+          else if (blockedSince === undefined) blockedSince = Date.now();
+          else if (Date.now() - blockedSince >= LIVE_REVIEW_BLOCKED_CHECKS * checkMs) { fork = 'is stuck on a failed turn'; break; }
+        }
+        const decision = liveReview.decision;
+        liveReview = undefined;
+        if (decision) applyHoldDecision(decision, names.reviewer, agentTask);
+        if (!fork || decided() || rerouted()) return settle();
+        status = 'active';
+      }
+    }
+    // A fork of it decides; the agent itself may still answer first.
+    msgs.push({ id: `hold-fork-${msgs.length}`, role: 'user', to: [agentSelector(reviewer)], ts: Date.now(),
+      text: landingHoldForkNote(names.reviewer, fork!, names.task, input.title, hold.detail, !!hold.ci) });
+    const forkAsked = msgs.length;
+    const forkDecided = () => flagged() || mainUnreadSince(forkAsked);
+    liveReview = { taskId: agentTask, fork: reviewer, label: names.reviewer };
+    status = 'waiting';
+    waitingFor = { kind: 'parent', reviewerTask: agentTask, ...shown };
+    await publish();
+    reviewerTurnEnded = undefined;
+    let verdict = await confirmTurn(layer, reviewer);
+    if (!verdict && lastReviewerTurn() && !liveReview?.decision && !forkDecided() && !rerouted()) {
+      msgs.push({ id: `hold-undecided-${msgs.length}`, role: 'user', to: [agentSelector(reviewer)], ts: Date.now(),
+        text: 'Your turn ended without a decision on this landing hold. Decide now by calling confirm_decision: "confirm", '
+          + '"revise" with guidance, or "reject". Only a report that says what only a person can do stays undecided: it goes to them.' });
+      reviewerTurnEnded = undefined;
+      verdict = await confirmTurn(layer, reviewer);
+    }
+    const handedOff = liveReview;
+    liveReview = undefined;
+    // The live agent decided first: its fork was stopped, or had not decided.
+    if (handedOff?.decision && (!verdict || handedOff.stopped)) {
+      applyHoldDecision(handedOff.decision, names.reviewer, agentTask);
+      return settle(handedOff.decision.action === 'comment');
+    }
+    // Its "revise" reached this task's agent as its reply (confirmTurn); the
+    // fork's other messages are not guidance.
+    if (verdict?.action === 'confirm') confirmed = true;
+    else if (verdict?.action === 'reject' && !pointOfNoReturnPassed) cancelled = true;
+    if (verdict || forkDecided() || rerouted()) return settle(verdict?.action === 'revise' || mainUnreadSince(forkAsked));
+    return { to: 'people', undecided: lastReviewerTurn()?.report ?? '' };
+  }
+
+  /** The agent a landing hold asked decided it (respond_to_sub_task). */
+  function applyHoldDecision(decision: ParentResponse, agent: string, agentTaskId: string): void {
+    if (decision.action === 'confirm' || decision.action === 'retry') confirmed = true;
+    else if (decision.action === 'cancel') {
+      if (!pointOfNoReturnPassed) cancelled = true;
+    } else if (decision.action === 'comment')
+      msgs.push({ id: `hold-${msgs.length}`, role: 'user', author: `task:${agentTaskId}`, authorLabel: agent,
+        to: [agentSelector(MAIN_AGENT)], ts: Date.now(), text: decision.text || 'Please repair the proposal so it can land.' });
+  }
+
+  /**
+   * Holds landing until it is decided: by the agent this task answers to when
+   * `toAgent` (LANDING_HOLD_TO_AGENT), else — or when it cannot decide — by
+   * people, waiting as `peopleWait`. Returns the message count from which a
+   * message is a follow-up that returns the task to Do.
+   */
+  async function landingHold(peopleWait: NonNullable<typeof waitingFor>, toAgent: boolean, ci: boolean, waitSeen: number): Promise<number> {
+    // Not shown while its agent may still decide: never both at once.
+    if (toAgent) waitingFor = undefined;
+    const routed = toAgent
+      ? await landingHoldByAgent({ detail: peopleWait.detail ?? 'The pull request needs attention before it can land.',
+        ...(peopleWait.summary ? { summary: peopleWait.summary } : {}), ci })
+      : { to: 'people' as const };
+    if (routed.to === 'decided') return routed.revise ? waitSeen : msgs.length;
+    if (routed.to === 'people') {
+      if (toAgent) waitSeen = msgs.length;
+      waitingFor = 'undecided' in routed && routed.undecided !== undefined
+        ? { ...peopleWait, summary: LANDING_HOLD_UNDECIDED,
+          detail: `${peopleWait.detail ?? ''}${routed.undecided.trim() ? `\n\n${routed.undecided.trim()}` : ''}`.trim() }
+        : peopleWait;
+      status = 'waiting';
+    }
+    await publish();
+    await condition(() => confirmed || cancelled || msgs.length > waitSeen || ciRepairRequested);
+    return waitSeen;
+  }
+
   async function confirmTurn(layer: ConfirmLayer, reviewer?: string): Promise<import('./contract.js').ConfirmDecision | undefined> {
     if (multiAgent && reviewer) {
       // The Reviewer reads the conversation and says what it thinks; its verdict
@@ -5171,8 +5374,11 @@ Inspect the complete current diff and specifically compare its delta from the re
         if (base === adjustment.requestedBase) base = adjustment.base;
         if (target === (adjustment.requestedTarget ?? adjustment.requestedBase)) target = adjustment.target;
       }
+      // tavya's notice, not the agent's words: one recorded as the agent's
+      // ended a stateless rail's request on an assistant message (#1220).
+      const role = patched('software-dev-setup-notices-v1') ? 'user' : 'agent';
       for (const repo of development) {
-        if (repo.branchAdjustment) msgs.push({ id: `branch-warning-${msgs.length}`, role: 'agent',
+        if (repo.branchAdjustment) msgs.push({ id: `branch-warning-${msgs.length}`, role,
           text: `Setup warning: ${repo.branchAdjustment.warning}`, ts: Date.now() });
       }
     }
@@ -5330,6 +5536,12 @@ Inspect the complete current diff and specifically compare its delta from the re
   // Otherwise every `continue proposalCycle` silently resubmits the unchanged
   // stale head and exact-candidate verification repeats forever.
   let recoveredLandingNeedsDo = false;
+  /** The approval a recovered landing restored stood for good, so a return to
+   * Do (recoveredLandingNeedsDo) still skipped Do and landed the unchanged head
+   * again (#1230). It now ends with that return, as an approval does. */
+  const reopenRecoveredDo = () => {
+    if (recoveredLandingNeedsDo && restoredReviewApproved && patched(RECOVERED_LANDING_DO)) restoredReviewApproved = false;
+  };
   /** v1.30: the agent finished and every pull request it opened has settled. */
   let pullRequestsSettled = false;
   proposalCycle: for (;;) {
@@ -5460,7 +5672,7 @@ Inspect the complete current diff and specifically compare its delta from the re
         if (questionSaid || !needsInput?.message || needsInput.message.trim() === turn.output?.trim()) return;
         questionSaid = true;
         const caughtUp = !mainUnread();
-        msgs.push({ id: `ask-${msgs.length}`, role: 'agent', text: needsInput.message, ts: Date.now() });
+        msgs.push({ id: `ask-${msgs.length}`, role: 'agent', text: needsInput.message, ts: Date.now(), asks: true });
         if (caughtUp) seen = msgs.length;
       };
       const routed = !!needsInput && !needsInput.audience?.length;
@@ -5493,6 +5705,8 @@ Inspect the complete current diff and specifically compare its delta from the re
         const rerouted = pendingReroute;
         pendingReroute = undefined;
         if (needsInput && patched(ASK_IN_CONVERSATION)) sayQuestion();
+        // The question stays open after the wait: marked as one, its items named if nobody answers in time.
+        const askItems = needsInput ? markAsked(msgs, needsInput.message ?? question) : [];
         // A paused agent can be stopped too: its pause ends without resuming it.
         if (multiAgent) turnOwners.push(MAIN_AGENT);
         const rerouting = () => reroutable && responderEpoch !== routeEpoch;
@@ -5501,9 +5715,10 @@ Inspect the complete current diff and specifically compare its delta from the re
           // A pause that is not an ask goes on after an interruption (PAUSE_GOES_ON).
           ...(!needsInput && patched(PAUSE_GOES_ON) ? { goesOn: (until: number) => { interruptedPause = { wait: pauseWait!, until }; } } : {}),
           ...(input.waitMinuteMs ? { minuteMs: input.waitMinuteMs } : {}),
-          ...(askedParent ? { ask: { kind: 'parent' as const, detail: question } }
+          ...(askedParent ? { ask: { kind: 'parent' as const, detail: question, items: askItems } }
             : needsInput ? { ask: {
               kind: 'human' as const,
+              items: askItems,
               audience: needsInput.audience?.length ? needsInput.audience
                 : rerouted ? rerouted.audience
                 : asked(route?.kind === 'human' && route.audience?.length ? route.audience : ['@creator']),
@@ -5674,7 +5889,7 @@ Inspect the complete current diff and specifically compare its delta from the re
       let checkedEpoch = connectionEpoch;
       while (await core.pendingServiceConnections(taskId) && !cancelled && !mainUnread()) {
         status = 'waiting';
-        waitingFor = { kind: 'human', detail: 'Connect the requested app in Approval Requests to continue.' };
+        waitingFor = { kind: 'human', detail: 'Connect the requested app in Approval requests to continue.' };
         openPrInert = true;
         await publish();
         const epoch = checkedEpoch;
@@ -6949,7 +7164,7 @@ Inspect the complete current diff and specifically compare its delta from the re
             if (frontHeldLanding) await releaseRetainedLandingDomains();
             confirmed = false;
             status = 'waiting';
-            const waitSeen = msgs.length;
+            let waitSeen = msgs.length;
             // CI failures that used up the repairs: a CI hold. Retry CI reruns
             // the failed jobs on this same head, uncharged; Send to the agent
             // is one more repair (#1140).
@@ -6967,8 +7182,7 @@ Inspect the complete current diff and specifically compare its delta from the re
                 : landingRepairExhaustionDetail(attempts, decision.repair!, decision.brief ?? decision.detail, frontHeldLanding),
             };
             ciRepairRequested = false;
-            await publish();
-            await condition(() => confirmed || cancelled || msgs.length > waitSeen || ciRepairRequested);
+            waitSeen = await landingHold(waitingFor, patched(LANDING_HOLD_TO_AGENT), ciExhausted, waitSeen);
             waitingFor = undefined;
             if (cancelled) return await abort();
             if (ciExhausted && confirmed && !ciRepairRequested && msgs.length === waitSeen) {
@@ -7023,6 +7237,7 @@ Inspect the complete current diff and specifically compare its delta from the re
         if ((recoveryStage === 'pr' || recoveryStage === 'merge')
           && patched('software-dev-recovered-landing-repair-do-v1'))
           recoveredLandingNeedsDo = true;
+        reopenRecoveredDo();
         continue proposalCycle;
       }
       if (intentAuthorizedLanding && decision.status === 'queued') {
@@ -7043,18 +7258,52 @@ Inspect the complete current diff and specifically compare its delta from the re
         if (cancelled) return await abort();
         continue;
       }
+      /** A message to a held landing returns the preserved proposal to Do. */
+      const returnLandingToDo = () => {
+        confirmed = false;
+        prRequested = false;
+        branchPreparedForPr = false;
+        if (intentAuthorizedLanding && landing.authorization !== 'none') repairValidationPending = true;
+        else checkoutApprovals = {};
+        githubErrorPolls = 0;
+        stage = 'do';
+        status = 'active';
+        // A run recovered into landing skipped Do on its way back, and
+        // landed again without the agent reading the message (#1230).
+        if ((recoveryStage === 'pr' || recoveryStage === 'merge') && patched(RECOVERED_LANDING_DO)) {
+          recoveredLandingNeedsDo = true;
+          reopenRecoveredDo();
+        }
+      };
+      const backsOff = decision.status === 'retryable-error' && patched(GITHUB_ERROR_BACKOFF);
       if (decision.status === 'retryable-error'
-        && ++githubErrorPolls < MAX_GITHUB_ERROR_POLLS) {
+        && ++githubErrorPolls < (backsOff ? MAX_GITHUB_ERROR_BACKOFF_POLLS : MAX_GITHUB_ERROR_POLLS)) {
         status = 'waiting';
+        const pollMs = input.githubPollMs ?? MERGE_POLL;
+        const delay = backsOff
+          ? Math.min(msToNumber(pollMs as Duration) * 2 ** (githubErrorPolls - 1), GITHUB_ERROR_BACKOFF_MAX_MS) : pollMs;
         waitingFor = {
           kind: 'github',
-          detail: `${decision.detail ?? 'GitHub is temporarily unavailable'} Retrying automatically (${githubErrorPolls}/${MAX_GITHUB_ERROR_POLLS}).`,
+          detail: backsOff
+            ? `${decision.detail ?? 'GitHub is temporarily unavailable'} Trying again in ${waitPhrase(delay as number)} (attempt ${githubErrorPolls + 1}).`
+            : `${decision.detail ?? 'GitHub is temporarily unavailable'} Retrying automatically (${githubErrorPolls}/${MAX_GITHUB_ERROR_POLLS}).`,
         };
+        // A backoff lasts hours, so it takes a message: one returns the task
+        // to Do, as a follow-up to a landing hold does.
+        const backoffSeen = msgs.length;
+        githubBackoffWait = backsOff;
         await publish();
         const providerSeen = providerChangeEpoch;
-        await condition(() => cancelled || (fairLanding && providerChangeEpoch > providerSeen), input.githubPollMs ?? MERGE_POLL);
+        await condition(() => cancelled || (fairLanding && providerChangeEpoch > providerSeen)
+          || (backsOff && mainUnreadSince(backoffSeen)), delay);
+        githubBackoffWait = false;
         waitingFor = undefined;
         if (cancelled) return await abort();
+        if (backsOff && mainUnreadSince(backoffSeen)) {
+          if (frontHeldLanding) await releaseRetainedLandingDomains();
+          returnLandingToDo();
+          continue proposalCycle;
+        }
         continue;
       }
       if (decision.status === 'needs-authorizer'
@@ -7072,7 +7321,7 @@ Inspect the complete current diff and specifically compare its delta from the re
           ...(decision.actorUserId ? [`user:${decision.actorUserId}`] : []),
           '@creator',
         ])];
-        const waitSeen = msgs.length;
+        let waitSeen = msgs.length;
         const exhausted = decision.status === 'retryable-error'
           ? ` GitHub failed ${githubErrorPolls} consecutive times; retry after fixing the connection, or send a follow-up to return this task to Do.`
           : '';
@@ -7085,9 +7334,9 @@ Inspect the complete current diff and specifically compare its delta from the re
             ? 'A connected human with GitHub merge access must confirm this merge.'
             : 'The pull request needs human attention on GitHub.')}${exhausted}`,
         };
+        const strictReapproval = decision.status === 'needs-human' && /fresh human approval|requires a GitHub review/i.test(decision.detail ?? '');
         if (intentAuthorizedLanding) {
           providerQueueAccepted = false;
-          const strictReapproval = decision.status === 'needs-human' && /fresh human approval|requires a GitHub review/i.test(decision.detail ?? '');
           landing = {
             ...landing,
             authorization: strictReapproval ? 'reapproval-required' : landing.authorization,
@@ -7097,8 +7346,9 @@ Inspect the complete current diff and specifically compare its delta from the re
           };
         }
         ciRepairRequested = false;
-        await publish();
-        await condition(() => confirmed || cancelled || msgs.length > waitSeen || ciRepairRequested);
+        // Merge access and a fresh human approval are only a person's to give.
+        const toAgent = decision.status !== 'needs-authorizer' && !strictReapproval && patched(LANDING_HOLD_TO_AGENT);
+        waitSeen = await landingHold(waitingFor, toAgent, !!decision.ci, waitSeen);
         waitingFor = undefined;
         if (cancelled) return await abort();
         if (ciRepairRequested && decision.ci) msgs.push({
@@ -7109,14 +7359,7 @@ Inspect the complete current diff and specifically compare its delta from the re
         });
         ciRepairRequested = false;
         if (msgs.length > waitSeen) {
-          confirmed = false;
-          prRequested = false;
-          branchPreparedForPr = false;
-          if (intentAuthorizedLanding && landing.authorization !== 'none') repairValidationPending = true;
-          else checkoutApprovals = {};
-          githubErrorPolls = 0;
-          stage = 'do';
-          status = 'active';
+          returnLandingToDo();
           continue proposalCycle;
         }
         confirmed = false;
@@ -7184,14 +7427,13 @@ Inspect the complete current diff and specifically compare its delta from the re
         if (attempts >= MAX_AUTOMATED_LANDING_REPAIRS) {
           confirmed = false;
           status = 'waiting';
-          const waitSeen = msgs.length;
           waitingFor = {
             kind: 'human',
             audience: ['@creator'],
             detail: `This proposal exhausted ${attempts} substantive merge-conflict or dirty-worktree repairs. Last refusal: ${result.note ?? detail}. It is outside every queue and blocks nothing. Confirm to authorize another automated repair attempt, or send guidance to the Do agent.`,
           };
-          await publish();
-          await condition(() => confirmed || cancelled || msgs.length > waitSeen);
+          ciRepairRequested = false;
+          await landingHold(waitingFor, patched(LANDING_HOLD_TO_AGENT), false, msgs.length);
           waitingFor = undefined;
           if (cancelled) return await abort();
           if (confirmed) {

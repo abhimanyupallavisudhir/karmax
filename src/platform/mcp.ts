@@ -9,7 +9,7 @@ import { URGENCY_LEVELS, type AgentSpec, type AuthorizationSelection, type Provi
 import {
   AGENT_ROLE_NAMES, PLATFORM_REQUEST_BODY_SCHEMA, PLATFORM_REQUEST_EXCLUDED_PATHS,
   PRIORITY_NAMES, compactSearch, compactOrganizationSearch, compactTags, normalizePlatformPath, normalizeRequestBody,
-  platformRequestPathError, FIELDS_PARAMETER, UNSTARTED_TASK_READ, agentPlatformResponse, agentTaskView, CREATE_TASK_GRANTS, REQUEST_FOR_TASK, PERMISSION_ROUTING, WITHDRAW_PERMISSION_REQUEST, QUEUE_TASK_DESCRIPTION, queuedTaskReply,
+  platformRequestPathError, FIELDS_PARAMETER, UNSTARTED_TASK_READ, agentPlatformResponse, agentTaskView, CREATE_TASK_GRANTS, REQUEST_FOR_TASK, PERMISSION_ROUTING, WITHDRAW_PERMISSION_REQUEST, WITHDRAW_ASK, ASK_ONCE, QUEUE_TASK_DESCRIPTION, queuedTaskReply,
   type CompactTask,
 } from './platform-request.js';
 import os from 'node:os';
@@ -26,6 +26,16 @@ const wikiSelector = (version?: WikiVersion) => (version?.task ? { task: version
 import { paths } from '../config/paths.js';
 import { continuedReply } from '../domain/forks.js';
 import { CLOUD_WORLD_PROVIDERS, COMPUTER_ROUTE_DESCRIPTION, computerRouteQuery, type CloudWorldProvider } from '../domain/computer.js';
+import { PERSON_BROWSER_ACTIONS, PERSON_BROWSER_CONSEQUENCES, PERSON_BROWSER_DESCRIPTION, PERSON_BROWSER_UPLOAD_MAX_BYTES, uploadMediaType } from '../domain/person-browser-tool.js';
+
+/** person_browser's arguments as zod (its JSON Schema is PERSON_BROWSER_PARAMETERS). */
+function personBrowserShape() {
+  return { action: z.enum(PERSON_BROWSER_ACTIONS), page_id: z.number().optional(), url: z.string().optional(),
+    type: z.enum(['url', 'back', 'forward', 'reload']).optional(), uid: z.string().optional(), value: z.string().optional(),
+    elements: z.array(z.object({ uid: z.string(), value: z.string() })).optional(), text: z.string().optional(), key: z.string().optional(),
+    dbl_click: z.boolean().optional(), consequence: z.enum(PERSON_BROWSER_CONSEQUENCES).optional(), file_path: z.string().optional(),
+    full_page: z.boolean().optional(), timeout_ms: z.number().optional(), person: z.string().optional() };
+}
 
 // Re-exported so the platform MCP module stays the one place a reader looks for
 // the agent-facing contract; `src/agent/tools.ts` imports the same definitions
@@ -84,7 +94,8 @@ export interface PlatformOps {
   signalTask(taskId: string, signal: string, text?: string, role?: string, otherAttempts?: 'keep' | 'cancel', saveOtherAttemptsDefault?: boolean): Promise<void>;
   messageAgent(taskId: string, text: string, role?: string): Promise<string>;
   stopAgent(taskId: string, agent: string): Promise<unknown>;
-  escalateToHuman(a: { taskId?: string; audience: string[]; message: string; urgency?: Urgency }): Promise<unknown>;
+  escalateToHuman(a: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; replaces?: string }): Promise<unknown>;
+  withdrawAsk(a: { id: string; reason?: string }): Promise<unknown>;
   notify(a: { to?: string[]; message: string; urgency?: Urgency; agents?: AgentSpec[] }): Promise<unknown>;
   requestPermission(a: { capabilities?: string[]; projectIds?: string[]; taskId?: string; audience?: string[]; reason: string; urgency?: Urgency }): Promise<unknown>;
   requestAgentAction(a: { taskId: string; role?: string; action: 'publish_branch'; message?: string }): Promise<unknown>;
@@ -188,6 +199,7 @@ export function apiOps(api: KarmaxApi, getToken: () => string): PlatformOps {
     requestPermission: (a) => api.requestPermission(getToken(), a),
     requestAgentAction: (a) => api.requestAgentAction(getToken(), a),
     withdrawPermissionRequest: (a) => api.withdrawPermissionRequest(getToken(), a),
+    withdrawAsk: (a) => api.withdrawAsk(getToken(), a.id, { reason: a.reason }),
     cancelAgentAction: (requestId) => api.cancelAgentAction(getToken(), requestId),
     reorderQueue: (domain, id) => api.reorderQueue(getToken(), domain, id),
     saveSkill: (a) => api.saveSkill(getToken(), a) as Promise<unknown>,
@@ -301,6 +313,9 @@ export function httpOps(baseUrl: string, token: string | (() => Promise<string |
     requestPermission: (a) => req('/api/agent/permission-requests', { method: 'POST', body: JSON.stringify(a) }),
     requestAgentAction: (a) => req('/api/agent/collaboration/request', { method: 'POST', body: JSON.stringify(a) }),
     withdrawPermissionRequest: (a) => req(`/api/agent/permission-requests/${encodeURIComponent(a.requestId)}/withdraw`, {
+      method: 'POST', body: JSON.stringify(a.reason ? { reason: a.reason } : {}),
+    }),
+    withdrawAsk: (a) => req(`/api/agent/asks/${encodeURIComponent(a.id)}/withdraw`, {
       method: 'POST', body: JSON.stringify(a.reason ? { reason: a.reason } : {}),
     }),
     cancelAgentAction: (requestId) => req(`/api/agent/collaboration/${encodeURIComponent(requestId)}/cancel`, {
@@ -612,12 +627,13 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         'Audience selectors: avatar:<task id>, user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all. ' +
         'Discover valid choices with platform_request GET /api/agent/escalation-targets. ' +
         'urgency orders the human\'s inbox and decides whether their device alerts them: use high only when the ' +
-        'person is genuinely blocking progress, and critical only for something that goes wrong if it waits.',
+        'person is genuinely blocking progress, and critical only for something that goes wrong if it waits. ' + ASK_ONCE,
       inputSchema: {
         // Required, but checked by the platform, whose refusal lists who can be asked.
         audience: z.array(z.string()).max(32).optional().describe('Required. Who to ask: person/team/Avatār selectors; any of them may answer.'),
         message: z.string().trim().min(1).max(4_000),
         urgency: z.enum(URGENCY_LEVELS as [Urgency, ...Urgency[]]).optional(),
+        replaces: z.string().trim().min(1).optional().describe('The id of an open question of yours this one replaces (as update_todo lists it, e.g. "question:ask-7"); it is closed as Replaced.'),
       },
     },
     async (a) => wrap(async () => (await ops.escalateToHuman({ ...a, audience: a.audience ?? [] }))),
@@ -682,11 +698,11 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     'request_permission',
     {
       description:
-        'Request exact capabilities and/or additional projectIds for this task. Project expansion retains existing projects and applies the task authorization in added projects. The request appears in the task Approval Requests tab ' +
+        'Request exact capabilities and/or additional projectIds for this task. Project expansion retains existing projects and applies the task authorization in added projects. The request appears in the task Approval requests ' +
         'and is routed to the selected tasks, people, teams, or Avatārs. ' + PERMISSION_ROUTING +
         'Routing decides who is told: anyone who holds the requested capabilities across the expanded scope may approve it, told or not; approval resumes the task ' +
         'with a newly scoped token. Do not request wildcards. Approval requests are high urgency by default; ' +
-        'pass urgency to raise or lower how loudly the human is alerted. ' + REQUEST_FOR_TASK,
+        'pass urgency to raise or lower how loudly the human is alerted. ' + REQUEST_FOR_TASK + ' ' + ASK_ONCE,
       inputSchema: {
         capabilities: z.array(z.string().trim().min(1)).max(32).optional(),
         projectIds: z.array(z.string().trim().min(1)).max(32).optional(),
@@ -697,6 +713,17 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
       },
     },
     async (a) => wrap(async () => (await ops.requestPermission(a))),
+  );
+  server.registerTool(
+    'withdraw_ask',
+    {
+      description: WITHDRAW_ASK,
+      inputSchema: {
+        id: z.string().trim().min(1).describe('The question\'s or request\'s id, as update_todo lists it under "You".'),
+        reason: z.string().trim().max(1_000).optional().describe('Why it is no longer needed (shown to the people asked).'),
+      },
+    },
+    async (a) => wrap(async () => (await ops.withdrawAsk(a))),
   );
   server.registerTool(
     'withdraw_permission_request',
@@ -891,7 +918,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     'request_credential',
     {
       description:
-        `Ask for access to a credential in the user's vault (site login, API key, SSH key, .env bag) that list_credentials does not show, by itemId or site domain. granted → proceed (fill_credential/get_credential); needs_approval or not_in_vault → a request is parked for the human and this turn may stop — ${BRAND} automatically resumes the task with the decision; denied → do not re-ask. If a stored credential turns out to be WRONG (the site rejects it) and you cannot self-reset (recovery goes to the human's own inbox, not the agent mailbox), report it with kind: "reset" — the human fixes the item or sends the reset code, then ${BRAND} resumes the task. Prefer an app connection (request_connection) when the service offers one, and ask for reveal only when use cannot work: a revealed secret is sent to your model provider.`,
+        `Ask for access to a credential in the user's vault (site login, API key, SSH key, .env bag) that list_credentials does not show, by itemId or site domain. granted → proceed (fill_credential/get_credential); needs_approval or not_in_vault → a request is parked for the human and this turn may stop — ${BRAND} automatically resumes the task with the decision; denied → do not re-ask. If a stored credential turns out to be WRONG (the site rejects it) and you cannot self-reset (recovery goes to the human's own inbox, not the agent mailbox), report it with kind: "reset" — the human fixes the item or sends the reset code, then ${BRAND} resumes the task. Prefer an app connection (request_connection) when the service offers one, and ask for reveal only when use cannot work: a revealed secret is sent to your model provider.` + ' ' + ASK_ONCE,
       inputSchema: { itemId: z.string().optional(), domain: z.string().optional(), mode: z.enum(['use', 'reveal']).optional(), kind: z.enum(['access', 'reset']).optional(), why: z.string(), urgency: z.enum(URGENCY_LEVELS as [Urgency, ...Urgency[]]).optional() },
     },
     async (a) => wrap(async () => (await ops.platformRequest('POST', '/api/vault/requests', a))),
@@ -1035,10 +1062,33 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     'use_session',
     {
       description:
-        `Sign your browser into a site with a saved session (see save_session). Navigate to the site first; ${BRAND} restores its cookies and storage and reloads the page signed in, without the values entering your context. Returns granted; needs_approval (a request was raised; you are resumed when it is decided); busy (the session works in one task at a time and another task has it: pause, then retry); expired or not_in_vault. When it no longer works, the result names the site's saved password or passkey to sign in with; then call save_session with the itemId.`,
+        `Sign your browser into a site with a saved session (see save_session), or with the sign-in a person gave this task from their own browser. Navigate to the site first; ${BRAND} restores its cookies and storage and reloads the page signed in, without the values entering your context. Returns granted; needs_approval (a request was raised; you are resumed when it is decided); busy (the session works in one task at a time and another task has it: pause, then retry); rejected (the site turned a sign-in moved from the person's browser away: do not retry; the result says what to do); expired or not_in_vault. When it no longer works, the result names the site's saved password or passkey to sign in with; then call save_session with the itemId.`,
       inputSchema: { itemId: z.string().optional(), domain: z.string().optional(), why: z.string().optional() },
     },
     async (a) => wrap(async () => (await ops.platformRequest('POST', '/api/vault/session/use', a))),
+  );
+  // A person's own browser (wiki features/browser-extension): the same contract as the turn tool,
+  // with a screenshot returned as an image and an upload read from this process's files.
+  server.registerTool(
+    'person_browser',
+    { description: PERSON_BROWSER_DESCRIPTION, inputSchema: personBrowserShape() },
+    async (a: Record<string, unknown>) => {
+      try {
+        const { file_path: filePath, ...rest } = a;
+        if (rest.action === 'upload_file') {
+          const fs = await import('node:fs/promises');
+          const where = String(filePath ?? '');
+          const bytes = await fs.readFile(where);
+          if (bytes.length > PERSON_BROWSER_UPLOAD_MAX_BYTES) return ok(JSON.stringify({ status: 'refused', code: 'bad_request', reason: 'Files up to 10 MB can be uploaded.' }));
+          const name = where.split('/').pop() || 'file';
+          Object.assign(rest, { name, mime: uploadMediaType(name), data: bytes.toString('base64') });
+        }
+        const result = await ops.platformRequest('POST', '/api/person-browser', rest) as Record<string, unknown>;
+        if (typeof result?.png !== 'string') return ok(JSON.stringify(result));
+        const { png, ...text } = result;
+        return { content: [{ type: 'text' as const, text: JSON.stringify(text) }, { type: 'image' as const, data: png as string, mimeType: 'image/png' }] };
+      } catch (error) { return wrap(async () => { throw error; }); }
+    },
   );
   server.registerTool(
     'describe_platform',

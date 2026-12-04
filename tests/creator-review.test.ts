@@ -76,6 +76,23 @@ describe('the Review of a task an agent creates', () => {
     expect((task.params.confirm as any).layers[0]).toMatchObject({ kind: 'agent', resumeFrom: { taskId: f.creator.id, role: 'agent-2' }, live: true });
   });
 
+  it('is the agent that created it in another project too, its Reviewer — not the task — holding the creator\'s project', async () => {
+    const f = await fixture();
+    const organizationId = (await f.store.getProject(f.project.id))!.organizationId!;
+    const shop = await f.store.createProject('Shop', {}, organizationId);
+    const authorization = await AuthorizationService.create(f.store);
+    await authorization.grant('system:test', { principalId: 'user:dev', scopeKey: projectScope(shop.id), profileId: 'developer' });
+    const held = await authorization.capabilities('user:dev', shop.id, organizationId);
+    const tokens = new TokenAuthority(f.store);
+    const agent = (await tokens.mint({ taskId: f.creator.id, profileId: 'do', role: 'do', participant: 'do',
+      principal: 'user:dev', projectIds: [f.project.id, shop.id], organizationId, ceiling: held, grantorCaps: held })).token;
+    const task = await f.api.createTask(agent, { projectId: shop.id, prompt: 'follow up',
+      authorization: { level: 'developer', scope: 'projects', projectIds: [shop.id] } });
+    expect(task.params.confirm).toEqual({ layers: [creatorLayer(f.creator.id)] });
+    expect((task.params._authorization as any).projectIds).toEqual([shop.id]);
+    expect((task.params._agentAuthorization as any).confirm).toMatchObject({ scope: 'projects', projectIds: [shop.id, f.project.id] });
+  });
+
   it('is left to the defaults for a person', async () => {
     const f = await fixture();
     const task = await f.api.createTask(await f.human(), { projectId: f.project.id, prompt: 'mine' });
