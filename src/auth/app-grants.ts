@@ -20,7 +20,8 @@ import type { AuthorizationProfileId } from '../platform/authorization.js';
  * closing the account) kills every token at once on every gateway replica: each
  * request reads durable state, as `TokenAuthority.verify` does.
  */
-export type AppGrantKind = 'cli' | 'mcp' | 'token' | 'app';
+/** `browser`: the tavya extension in a person's browser (wiki features/browser-extension): its tokens open only its socket. */
+export type AppGrantKind = 'cli' | 'mcp' | 'token' | 'app' | 'browser';
 
 /**
  * The identity provider's browser sessions, as seen by an `app` grant: the
@@ -324,7 +325,7 @@ export class AppGrants {
 
 /** `cli` and `mcp` grants live while used; a personal token's expiry is fixed,
  * and an app grant lives exactly as long as its console session. */
-const slides = (grant: AppGrant) => grant.kind === 'cli' || grant.kind === 'mcp';
+const slides = (grant: AppGrant) => grant.kind === 'cli' || grant.kind === 'mcp' || grant.kind === 'browser';
 
 function normalizeCeiling(ceiling: AppGrantCeiling | undefined): AppGrantCeiling | undefined {
   if (!ceiling) return undefined;
