@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<title>tavya</title>
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+<header>
+  <img src="icons/32.png" width="20" height="20" alt="">
+  <span class="brand">tavya</span>
+  <span class="who" id="who"></span>
+  <button type="button" class="link" id="sign-out" hidden title="Sign this browser out of tavya">Sign out</button>
+</header>
+
+<main id="signed-out" hidden>
+  <p class="lead">Let your tavya agents work here, with your sign-ins, on the sites you allow.</p>
+  <button type="button" class="primary" id="sign-in">Sign in to tavya</button>
+  <details class="server"><summary>Server</summary>
+    <input id="server" type="url" spellcheck="false" aria-label="tavya address" placeholder="https://tavya.io">
+  </details>
+  <p class="error" id="sign-in-error" role="alert"></p>
+</main>
+
+<main id="signed-in" hidden>
+  <section class="live" aria-live="polite">
+    <div class="groups" id="groups"></div>
+    <button type="button" class="stop" id="stop">Stop agents</button>
+    <button type="button" class="resume" id="resume" hidden>Let agents back in</button>
+  </section>
+
+  <section class="here" id="here" hidden>
+    <span class="label">This site</span>
+    <span class="site mono" id="here-site"></span>
+    <select id="here-access" aria-label="Agents on this site">
+      <option value="allowed">Allowed</option>
+      <option value="blocked">Blocked</option>
+    </select>
+    <span class="hint" id="here-hint"></span>
+  </section>
+
+  <details class="panel" id="sites-panel">
+    <summary>Sites <span class="count" id="sites-count"></span></summary>
+    <div class="row">
+      <span class="label" title="Sites you have not decided on. Email, banking, payments, password managers, government and sign-in sites always wait for you.">Other sites</span>
+      <select id="other-sites" aria-label="Other sites">
+        <option value="ask">Ask me first</option>
+        <option value="allow">Allow</option>
+      </select>
+    </div>
+    <div id="sites"></div>
+  </details>
+
+  <details class="panel" id="log-panel">
+    <summary>Activity</summary>
+    <ol class="log" id="log"></ol>
+  </details>
+  <p class="error" id="error" role="alert"></p>
+</main>
+<script type="module" src="popup.js"></script>
+</body>
+</html>

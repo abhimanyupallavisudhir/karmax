@@ -69,7 +69,10 @@ module.exports = {
     ...(profile && team ? { provisioningProfile: profile } : {}),
     extendInfo: { NSMicrophoneUsageDescription: 'tavya listens only while you dictate, to type what you say into a task or message.' },
   },
-  dmg: { artifactName: 'tavya-${version}-universal.${ext}' },
+  // The DMG is signed here and notarized and stapled by desktop.yml afterwards (electron-builder
+  // notarizes only the app). Stapling changes the file, so the DMG stays out of latest-mac.yml:
+  // updates come from the zip, and a checksum taken before stapling would be wrong.
+  dmg: { artifactName: 'tavya-${version}-universal.${ext}', sign: true, writeUpdateInfo: false },
   linux: {
     target: [{ target: 'AppImage', arch: ['x64', 'arm64'] }, { target: 'deb', arch: ['x64', 'arm64'] }],
     icon: 'build/icons',

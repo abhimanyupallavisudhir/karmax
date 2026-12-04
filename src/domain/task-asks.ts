@@ -8,13 +8,13 @@
  */
 import { formFences, parseForm, type MessageForm } from './message-forms.js';
 import type { Message, TaskView } from './types.js';
-import type { TodoAskKind, TodoItemView, TodoRoute } from './todos.js';
+import type { TodoAction, TodoAskKind, TodoItemView, TodoRoute } from './todos.js';
 import { TODO_TITLE_SPLIT } from './todos.js';
 import { DECISION_KINDS, type RequestKind } from './decision-kinds.js';
 
 /** A derived "You" item before the reader's labels: what the list shows of an ask. */
 export type TodoAsk = Pick<TodoItemView, 'id' | 'title' | 'body' | 'done' | 'doneBy' | 'doneByLabel' | 'doneAt' | 'createdAt' | 'form'
-  | 'messageId' | 'requestId' | 'wait' | 'mayDecide' | 'waitingOn' | 'dismiss' | 'dismissRoute' | 'dismissed' | 'avatarDecision'>
+  | 'messageId' | 'requestId' | 'wait' | 'mayDecide' | 'waitingOn' | 'dismiss' | 'dismissRoute' | 'dismissed' | 'actions' | 'avatarDecision'>
   & { kind: TodoAskKind };
 
 /** Questions a person put aside ("Not now"), by their item's id. */
@@ -156,6 +156,8 @@ export interface RequestRecord {
   waitingOn?: string;
   /** Its own Ignore, when the reader may use it. */
   dismissRoute?: TodoRoute;
+  /** Its answers, when the reader may give them on the item itself. */
+  actions?: TodoAction[];
   /** The Avatār called in to decide it (src/platform/avatar-calls.ts). */
   avatarDecision?: import('./avatar-decision.js').AvatarDecision;
 }
@@ -173,6 +175,7 @@ export function requestAsks(requests: readonly RequestRecord[]): TodoAsk[] {
       ...(open && request.mayDecide !== undefined ? { mayDecide: request.mayDecide } : {}),
       ...(open && request.waitingOn ? { waitingOn: request.waitingOn } : {}),
       ...(open && request.dismissRoute ? { dismiss: 'ignore' as const, dismissRoute: request.dismissRoute } : {}),
+      ...(open && request.mayDecide && request.actions?.length ? { actions: request.actions } : {}),
       ...(request.avatarDecision ? { avatarDecision: request.avatarDecision } : {}),
     };
   });

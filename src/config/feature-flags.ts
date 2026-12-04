@@ -37,6 +37,12 @@ export function flagTermsTip(flag: Pick<FeatureFlag, 'terms'>): string | undefin
  * (provider-registry.ts `planFlag`).
  */
 export const FEATURE_FLAGS: Record<string, FeatureFlag> = {
+  // Agents in people's own browsers through the tavya extension (wiki features/browser-extension).
+  'person-browser': {
+    title: 'Agents in your own browser',
+    description: 'Install the tavya extension in Chrome or Edge, and agents can work in your own browser, with your sign-ins, on the sites you allow.',
+    stage: 'early',
+  },
   'supergrok-login': {
     title: 'SuperGrok sign-in',
     description: 'Add a SuperGrok or X Premium subscription in Settings → Agents and run Grok models on it.',

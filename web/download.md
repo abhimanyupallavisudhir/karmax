@@ -15,6 +15,12 @@ tavya in its own window on your Mac or Linux computer: what's for you in the men
 
 Install the .deb with `sudo apt install ./tavya_*.deb`. On Ubuntu 24.04 and later prefer it to the AppImage: Ubuntu lets only installed apps use the sandbox Chromium protects web pages with, so the AppImage turns it off there. Make the AppImage executable (`chmod +x tavya-*.AppImage`) and open it; it needs FUSE 2 (`sudo apt install libfuse2t64`, or `libfuse2` before Ubuntu 24.04).
 
+## In your browser
+
+[Download the extension](/download/browser-extension.zip) — Chrome, Edge, Brave and other Chromium browsers.
+
+Agents work in your own browser, with your sign-ins: in a tab group of their own, only on sites you allow, and they ask before sending, buying, deleting, posting or changing an account. One click stops them. Unzip it, open `chrome://extensions` (Edge: `edge://extensions`), turn on Developer mode and choose **Load unpacked** with the `tavya-extension` folder. Then sign in from its toolbar button.
+
 ## Using it
 
 - **Ask from anywhere**: ⌥⌘Space on a Mac, Ctrl+Alt+Space on Linux. Change it in Profile.

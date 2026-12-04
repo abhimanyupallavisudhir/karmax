@@ -242,7 +242,7 @@ describe('platform catalog covers the gateway route table', () => {
   it('documents every /api route the gateway serves', async () => {
     const fs = await import('node:fs');
     // Routes split out of server.ts into their own modules count too.
-    const source = ['../src/gateway/server.ts', '../src/gateway/oauth-routes.ts']
+    const source = ['../src/gateway/server.ts', '../src/gateway/oauth-routes.ts', '../src/gateway/person-browser-routes.ts']
       .map((file) => fs.readFileSync(new URL(file, import.meta.url), 'utf8')).join('\n');
     // Both spellings the router uses: `p === '/api/x'` and `p.match(/^\/api\/x\/...$/)`.
     const found = new Set<string>();

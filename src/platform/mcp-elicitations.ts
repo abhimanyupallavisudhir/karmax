@@ -44,8 +44,9 @@ const answerHandle = (id: string) => `${ELICITATION_PREFIX}${id}`;
 
 /** Where the question comes from: the connection, as the person knows it. */
 export interface ElicitationSource {
-  /** `account`: a Connected app (gateway); `tools`: a Tools connection running in the task's computer. */
-  kind: 'account' | 'tools';
+  /** `account`: a Connected app (gateway); `tools`: a Tools connection running in the task's computer;
+   * `browser`: a person's own browser, asking them before an agent uses a site or acts there (wiki features/browser-extension). */
+  kind: 'account' | 'tools' | 'browser';
   connectionId: string;
   label: string;
   /** The server's host (or command, for a local process). */
@@ -150,6 +151,10 @@ export interface ElicitationDeps {
   pollMs?: number;
   /** How long a call waits for the person (default ELICITATION_WAIT_MS). */
   waitMs?: number;
+  /** Who answers a source that keeps its own policy (a person's browser: per site), instead of an app account's answer policy. */
+  policyFor?(source: ElicitationSource): Promise<{ policy: ElicitationPolicy; set: boolean; by?: string } | undefined>;
+  /** A card was decided (after it is recorded): what the answer grants, for sources that keep it (a site allowed). */
+  decided?(record: McpElicitation, action: ElicitAction, by: string): Promise<void>;
 }
 
 export interface AskInput {
@@ -175,6 +180,12 @@ const hostOf = (url: string) => { try { return new URL(url).host; } catch { retu
 export class McpElicitations {
   constructor(private deps: ElicitationDeps) {}
 
+  /** The answer policy for a card's source: its own (a browser's site), else its app account's; none without an account. */
+  private async policyOf(source: ElicitationSource): Promise<{ policy: ElicitationPolicy; set: boolean; by?: string } | undefined> {
+    if (source.kind === 'browser') return (await this.deps.policyFor?.(source)) ?? { policy: 'ask', set: true };
+    return source.accountId ? elicitationPolicy(this.deps.store, source.accountId) : undefined;
+  }
+
   /**
    * A server's `elicitation/create`, during a tool call of a task: answered
    * from a kept answer to exactly this call, else asked on a card (one per
@@ -195,7 +206,7 @@ export class McpElicitations {
       if (kept) { const answer = await this.use(kept); if (answer) return { answer }; }
     }
     // The account's answer policy (wiki features/mcp-elicitation § Answer policy); a question only the person may answer is theirs whatever it says.
-    const policy = input.source.accountId ? (await elicitationPolicy(this.deps.store, input.source.accountId)).policy : undefined;
+    const policy = (await this.policyOf(input.source))?.policy;
     const only = personOnly(request);
     let record = records.find((r) => r.fingerprint === fingerprint && r.status === 'open');
     // A repeat of a call that stopped waiting waits again: its answer goes to this call, not to a message.
@@ -326,7 +337,7 @@ export class McpElicitations {
    * any, and its task), for whom `mayDecide` follows the agents' rule. */
   async view(record: McpElicitation, reader?: string | ElicitationReader): Promise<McpElicitationView> {
     const open = record.status === 'open';
-    const policy = record.source.accountId ? await elicitationPolicy(this.deps.store, record.source.accountId) : undefined;
+    const policy = await this.policyOf(record.source);
     const may = open && reader ? await this.readerMay(record, reader) : undefined;
     const decidedAs = !record.decidedBy || record.status === 'expired' ? undefined
       : record.decidedBy === AUTO_DECIDER ? 'auto' as const : record.decidedBy.startsWith('avatar:') ? 'avatar' as const : 'person' as const;
@@ -375,7 +386,7 @@ export class McpElicitations {
       return `This task's own agent can't answer ${app}'s request: it is the one being checked. It waits for ${await this.decidersText(record)}.`;
     if (record.personOnly)
       return `Only ${await this.peopleText(record)} can answer ${app}'s request: ${PERSON_ONLY_TEXT[record.personOnly.reason]}.`;
-    const policy = record.source.accountId ? (await elicitationPolicy(this.deps.store, record.source.accountId)).policy : 'ask';
+    const policy = (await this.policyOf(record.source))?.policy ?? 'ask';
     if (agent.avatarId && record.route?.avatar === agent.avatarId && policy === 'avatar') return undefined;
     if (policy === 'auto' && automaticAnswer(record.request))
       return !action || action === 'accept' ? undefined
@@ -478,7 +489,7 @@ export class McpElicitations {
     if (!['accept', 'decline', 'cancel'].includes(action)) throw new ElicitationError('action must be accept, decline or cancel', 400);
     if (options.always) {
       if (!('userId' in who) || action !== 'accept') throw new ElicitationError('Only a person accepting can choose "Always allow"', 400);
-      if (!record.source.accountId) throw new ElicitationError(`${record.source.label} has no answer policy to set`, 400);
+      if (!record.source.accountId || record.source.kind === 'browser') throw new ElicitationError(`${record.source.label} has no answer policy to set`, 400);
       if (record.personOnly || !automaticAnswer(record.request))
         throw new ElicitationError(`${record.source.label}'s request can't be answered automatically${record.personOnly ? `: ${PERSON_ONLY_TEXT[record.personOnly.reason]}` : ''}; accept it yourself`, 400);
       const current = await elicitationPolicy(this.deps.store, record.source.accountId);
@@ -509,7 +520,7 @@ export class McpElicitations {
     if (!next) { await this.forget(record.id); throw new ElicitationError('This request was already answered', 409); }
     await this.noteAvatar(who, record, action);
     const schema = record.request.mode === 'form' ? record.request.requestedSchema : undefined;
-    const policy = 'auto' in who && record.source.accountId ? await elicitationPolicy(this.deps.store, record.source.accountId) : undefined;
+    const policy = 'auto' in who ? await this.policyOf(record.source) : undefined;
     // Who or what decided, and the names of the fields only — never their values.
     await this.deps.store.appendAudit({ principalId: by, action: `mcp.elicitation.${action}`, scopeKey: record.organizationId,
       detail: { taskId: record.taskId, elicitationId: record.id, connectionId: record.source.connectionId, server: record.source.server, ...(record.tool ? { tool: record.tool } : {}),
@@ -519,6 +530,7 @@ export class McpElicitations {
         ...(content ? { fields: Object.keys(content),
           secretFields: Object.entries(schema!.properties).filter(([name, prop]) => secretProperty(name, prop)).map(([name]) => name) } : {}) } });
     await this.resolved(next, action);
+    await this.deps.decided?.(next, action, by).catch((error) => console.warn('[elicitation] after the answer:', error instanceof Error ? error.message : error));
     if (next.waiting) await this.deps.tell?.(record.taskId, next.role, await this.answeredText(next, action, by)).catch(() => undefined);
     return this.view(next, readerUserId);
   }
