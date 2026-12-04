@@ -769,6 +769,10 @@ export interface ProjectConfig {
   /** A task's price ceiling: the most an hour of its computer may take from
    * the compute credit, in USD micros (ComputerSpec.maxPriceMicrosPerHour). */
   maxPriceMicrosPerHour?: number;
+  /** When the agents' browser goes through the task's person's computer (wiki
+   * features/browsing-relay): off, for sites that turn the computer away
+   * (`blocked`, the default), or always. */
+  browseVia?: 'off' | 'blocked' | 'always';
 }
 
 // ─── Project resources (SPEC §11.4) ────────────────────────────────────────
@@ -985,6 +989,7 @@ export interface OrganizationExecutionPolicy {
   monthlyBudgetMicros?: number;
   hibernateAfterMs?: number;
   region?: ProjectConfig['region'];
+  browseVia?: ProjectConfig['browseVia'];
 }
 
 /** Trusted admission policy for hosted, organization-attributed work. Empty

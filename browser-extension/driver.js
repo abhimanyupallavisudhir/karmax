@@ -1,0 +1,262 @@
+// The Chrome DevTools Protocol, through chrome.debugger, for the tabs an agent
+// drives (wiki features/browser-extension § Mechanism). Only ever called with a
+// tab the extension opened for a task: background.js checks that first.
+
+export const send = (tabId, method, params = {}) => chrome.debugger.sendCommand({ tabId }, method, params);
+
+/** Per tab, in memory (a restarted service worker rebuilds it on the next command): frames, uids, console, waiters. */
+export const tabs = new Map();
+export function state(tabId) {
+  let entry = tabs.get(tabId);
+  if (!entry) tabs.set(tabId, entry = { attached: false, mainFrameId: '', uids: new Map(), console: [], notes: [], loading: false, waiters: [] });
+  return entry;
+}
+
+/** Attach and turn on what the commands need. `onRequest(url)` decides each main-frame navigation: true continues it. */
+export async function attach(tabId) {
+  const entry = state(tabId);
+  if (entry.attached) return entry;
+  try { await chrome.debugger.attach({ tabId }, '1.3'); }
+  catch (error) { if (!/already attached/i.test(String(error?.message ?? error))) throw error; }
+  entry.attached = true;
+  await send(tabId, 'Page.enable');
+  await send(tabId, 'Page.setLifecycleEventsEnabled', { enabled: true });
+  await send(tabId, 'Runtime.enable');
+  await send(tabId, 'DOM.enable');
+  // A file input opens no dialog on the person's screen: upload_file sets files instead.
+  await send(tabId, 'Page.setInterceptFileChooserDialog', { enabled: true });
+  // Every document request of the page pauses here first, so a blocked site never loads in it.
+  await send(tabId, 'Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document', requestStage: 'Request' }] });
+  entry.mainFrameId = (await send(tabId, 'Page.getFrameTree')).frameTree.frame.id;
+  return entry;
+}
+
+export async function detach(tabId) {
+  const entry = tabs.get(tabId);
+  if (entry) { entry.attached = false; for (const waiter of entry.waiters.splice(0)) waiter(); }
+  await chrome.debugger.detach({ tabId }).catch(() => {});
+}
+
+/** The page's current address and title (from its history: no page script runs). */
+export async function location(tabId) {
+  const history = await send(tabId, 'Page.getNavigationHistory');
+  const entry = history.entries[history.currentIndex] ?? {};
+  return { url: entry.url ?? '', title: entry.title ?? '', history };
+}
+
+/** Wait until a navigation that started settles (load, or `ms`). */
+export async function settle(tabId, ms = 15_000) {
+  const entry = state(tabId);
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  if (!entry.loading) return;
+  await new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    entry.waiters.push(() => { clearTimeout(timer); resolve(); });
+  });
+}
+
+/** An isolated world (its own JavaScript, the page's DOM): page scripts cannot change what tavya reads there. */
+async function isolated(tabId) {
+  const entry = state(tabId);
+  return (await send(tabId, 'Page.createIsolatedWorld', { frameId: entry.mainFrameId, worldName: 'tavya', grantUniveralAccess: false })).executionContextId;
+}
+
+/** Call `fn` on a DOM node (by backend id) in the isolated world; its result by value. */
+export async function callOn(tabId, backendNodeId, fn, args = []) {
+  const contextId = await isolated(tabId);
+  const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId, executionContextId: contextId });
+  const result = await send(tabId, 'Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: fn.toString(),
+    arguments: args.map((value) => ({ value })), returnByValue: true, awaitPromise: true });
+  if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? 'the page refused');
+  return result.result.value;
+}
+
+/** Evaluate an expression in the isolated world. */
+export async function evaluate(tabId, expression) {
+  const contextId = await isolated(tabId);
+  const result = await send(tabId, 'Runtime.evaluate', { expression, contextId, returnByValue: true, awaitPromise: true });
+  if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? 'the page refused');
+  return result.result.value;
+}
+
+/** The focused element's backend node id, or undefined. */
+export async function activeNode(tabId) {
+  const contextId = await isolated(tabId);
+  const result = await send(tabId, 'Runtime.evaluate', { expression: 'document.activeElement', contextId });
+  if (!result.result?.objectId) return undefined;
+  return (await send(tabId, 'DOM.describeNode', { objectId: result.result.objectId })).node.backendNodeId;
+}
+
+/** What an action would land on, for classify.js (runs in the isolated world, as `this` = the node). */
+export function DESCRIBE() {
+  const element = this.nodeType === 1 ? this : this.parentElement;
+  if (!element) return { tag: '', url: location.href };
+  const target = element.closest('button, a, input, select, textarea, summary, label, [role=button], [role=link], [role=menuitem], [role=tab], [role=checkbox], [role=switch], [contenteditable=""], [contenteditable=true]') || element;
+  const words = (e) => (e.getAttribute('aria-label') || e.innerText || (e.tagName === 'INPUT' && e.type !== 'password' ? e.value : '') || e.getAttribute('title') || e.getAttribute('alt') || '').replace(/\s+/g, ' ').trim();
+  const form = target.form || target.closest('form');
+  const fields = form ? [...form.elements] : [];
+  const named = (f) => `${f.name || ''} ${f.id || ''} ${f.getAttribute('autocomplete') || ''}`;
+  const submit = form && form.querySelector('[type=submit], button:not([type])');
+  return {
+    tag: target.tagName.toLowerCase(), role: (target.getAttribute('role') || '').toLowerCase(), label: words(target).slice(0, 200),
+    inputType: target.tagName === 'INPUT' ? (target.type || 'text').toLowerCase() : undefined,
+    autocomplete: target.getAttribute('autocomplete') || '', href: target.tagName === 'A' ? target.href : '',
+    editable: target.isContentEditable, checked: 'checked' in target ? target.checked : undefined, url: location.href,
+    form: form ? {
+      action: form.action || '', method: (form.method || 'get').toLowerCase(),
+      hasPassword: fields.some((f) => f.type === 'password'), passwordFields: fields.filter((f) => f.type === 'password').length,
+      hasCard: fields.some((f) => /\bcc-|card.?num|cc.?num|cvc|cvv|security.?code/i.test(named(f))),
+      hasRecipients: fields.some((f) => /\b(to|cc|bcc|recipients?)\b/i.test(named(f))),
+      hasMessage: fields.some((f) => f.tagName === 'TEXTAREA') || !!form.querySelector('[contenteditable=""], [contenteditable=true]'),
+      hasFile: fields.some((f) => f.type === 'file'), submitLabel: submit ? words(submit).slice(0, 120) : '',
+    } : undefined,
+  };
+}
+
+/** The accessibility tree as text: one line per node, with the uids actions take. Passwords and card numbers never appear. */
+export async function snapshot(tabId) {
+  const entry = state(tabId);
+  const { nodes } = await send(tabId, 'Accessibility.getFullAXTree', {});
+  const byId = new Map(nodes.map((node) => [node.nodeId, node]));
+  const root = nodes.find((node) => !node.parentId) ?? nodes[0];
+  // Masked fields: what the person's password manager or they typed stays theirs.
+  const masked = new Set();
+  for (const node of nodes) {
+    if (node.ignored || !node.backendDOMNodeId || !node.value?.value || !['textbox', 'searchbox', 'combobox'].includes(node.role?.value)) continue;
+    const described = await send(tabId, 'DOM.describeNode', { backendNodeId: node.backendDOMNodeId }).catch(() => undefined);
+    const attributes = described?.node?.attributes ?? [];
+    const attr = (name) => { const i = attributes.indexOf(name); return i >= 0 ? attributes[i + 1] : undefined; };
+    if (attr('type') === 'password' || /^cc-(number|csc|exp)/.test(attr('autocomplete') ?? '')) masked.add(node.nodeId);
+  }
+  entry.uids = new Map();
+  const lines = [];
+  const clip = (text) => { const value = String(text).replace(/\s+/g, ' ').trim(); return value.length > 160 ? `${value.slice(0, 159)}…` : value; };
+  let next = 0;
+  const walk = (node, depth, parentName) => {
+    if (!node || lines.length > 4000) return;
+    const role = node.role?.value ?? '';
+    const name = node.name?.value ?? '';
+    const children = (node.childIds ?? []).map((id) => byId.get(id));
+    const flat = node.ignored || role === 'InlineTextBox' || ((role === 'generic' || role === 'none' || role === 'LineBreak') && !name)
+      || (role === 'StaticText' && clip(name) === clip(parentName ?? ''));
+    if (flat) { if (role !== 'InlineTextBox') for (const child of children) walk(child, depth, parentName); return; }
+    const uid = String(++next);
+    if (node.backendDOMNodeId) entry.uids.set(uid, node.backendDOMNodeId);
+    const props = [];
+    if (node.value?.value) props.push(`value="${masked.has(node.nodeId) ? '••••' : clip(node.value.value)}"`);
+    for (const property of node.properties ?? []) {
+      const value = property.value?.value;
+      if (['focused', 'disabled', 'required', 'selected', 'expanded', 'modal'].includes(property.name) && value === true) props.push(property.name);
+      if (property.name === 'checked' && value !== undefined && value !== 'false') props.push(value === 'mixed' ? 'mixed' : 'checked');
+      if (property.name === 'url' && value && role === 'link') props.push(`url="${clip(value)}"`);
+    }
+    lines.push(`${'  '.repeat(depth)}uid=${uid} ${role === 'StaticText' ? 'text' : role}${name ? ` "${clip(name)}"` : ''}${props.length ? ` ${props.join(' ')}` : ''}`);
+    for (const child of children) walk(child, depth + 1, name);
+  };
+  walk(root, 0, '');
+  return lines.join('\n');
+}
+
+/** A trusted click at the node's centre (scrolled into view first). */
+export async function click(tabId, backendNodeId, clickCount = 1) {
+  await send(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId }).catch(() => {});
+  const { quads } = await send(tabId, 'DOM.getContentQuads', { backendNodeId });
+  if (!quads?.length) throw new Error('That element is not visible on the page');
+  const q = quads[0];
+  const x = (q[0] + q[2] + q[4] + q[6]) / 4, y = (q[1] + q[3] + q[5] + q[7]) / 4;
+  await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+  for (let i = 1; i <= clickCount; i++) {
+    await send(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: i });
+    await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: i });
+  }
+}
+
+const KEYS = {
+  Enter: [13, 'Enter', '\r'], Tab: [9, 'Tab'], Escape: [27, 'Escape'], Backspace: [8, 'Backspace'], Delete: [46, 'Delete'],
+  ArrowUp: [38, 'ArrowUp'], ArrowDown: [40, 'ArrowDown'], ArrowLeft: [37, 'ArrowLeft'], ArrowRight: [39, 'ArrowRight'],
+  Home: [36, 'Home'], End: [35, 'End'], PageUp: [33, 'PageUp'], PageDown: [34, 'PageDown'], Space: [32, 'Space', ' '],
+};
+const MODIFIERS = { Alt: 1, Control: 2, Meta: 4, Shift: 8 };
+
+/** "Control+Shift+K" → {key, modifiers}. */
+export function parseKey(combo) {
+  const parts = String(combo).split('+').map((part) => part.trim()).filter(Boolean);
+  const key = parts.pop() ?? '';
+  const modifiers = parts.map((part) => ({ ctrl: 'Control', cmd: 'Meta', command: 'Meta', option: 'Alt' }[part.toLowerCase()] ?? part));
+  for (const modifier of modifiers) if (!(modifier in MODIFIERS)) throw new Error(`Unknown modifier ${modifier}`);
+  return { key, modifiers };
+}
+
+export async function press(tabId, combo) {
+  const { key, modifiers } = parseKey(combo);
+  const bits = modifiers.reduce((sum, modifier) => sum | MODIFIERS[modifier], 0);
+  const named = KEYS[key];
+  const single = !named && [...key].length === 1;
+  if (!named && !single) throw new Error(`Unknown key ${key}`);
+  const code = named ? named[1] : /[a-z]/i.test(key) ? `Key${key.toUpperCase()}` : /\d/.test(key) ? `Digit${key}` : '';
+  const keyCode = named ? named[0] : key.toUpperCase().charCodeAt(0);
+  const text = bits & (MODIFIERS.Control | MODIFIERS.Meta | MODIFIERS.Alt) ? undefined : named ? named[2] : key;
+  const base = { key: named ? (key === 'Space' ? ' ' : key) : key, code, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode, modifiers: bits };
+  await send(tabId, 'Input.dispatchKeyEvent', { type: text ? 'keyDown' : 'rawKeyDown', ...base, ...(text ? { text, unmodifiedText: text } : {}) });
+  await send(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', ...base });
+}
+
+/** Set a field: a select's option, a checkbox's state, else its text (selected and replaced, as typing does). */
+export async function fill(tabId, backendNodeId, value) {
+  const kind = await callOn(tabId, backendNodeId, function () {
+    const el = this.nodeType === 1 ? this : this.parentElement;
+    if (el.tagName === 'SELECT') return 'select';
+    if (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) return 'check';
+    return 'text';
+  });
+  if (kind === 'select') {
+    const ok = await callOn(tabId, backendNodeId, function (wanted) {
+      const option = [...this.options].find((o) => o.value === wanted || o.label.trim() === wanted || o.text.trim() === wanted);
+      if (!option) return false;
+      this.value = option.value;
+      this.dispatchEvent(new Event('input', { bubbles: true })); this.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    }, [String(value)]);
+    if (!ok) throw new Error(`No option “${value}”`);
+    return;
+  }
+  if (kind === 'check') {
+    const checked = await callOn(tabId, backendNodeId, function () { return this.checked; });
+    if (checked !== /^(true|on|yes|1|checked)$/i.test(String(value))) await click(tabId, backendNodeId);
+    return;
+  }
+  await send(tabId, 'DOM.focus', { backendNodeId });
+  await callOn(tabId, backendNodeId, function () {
+    const el = this.nodeType === 1 ? this : this.parentElement;
+    if (typeof el.select === 'function') el.select();
+    else { const range = document.createRange(); range.selectNodeContents(el); const s = getSelection(); s.removeAllRanges(); s.addRange(range); }
+  });
+  if (value === '') await press(tabId, 'Delete');
+  else await send(tabId, 'Input.insertText', { text: String(value) });
+}
+
+/** Put a file into a file input (no dialog; the page sees an ordinary choice). */
+export async function upload(tabId, backendNodeId, name, type, base64) {
+  return callOn(tabId, backendNodeId, function (data, fileName, mime) {
+    if (!(this instanceof HTMLInputElement) || this.type !== 'file') throw new Error('That element is not a file input');
+    const binary = atob(data);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([bytes], fileName, { type: mime || 'application/octet-stream' }));
+    this.files = transfer.files;
+    this.dispatchEvent(new Event('input', { bubbles: true }));
+    this.dispatchEvent(new Event('change', { bubbles: true }));
+    return this.files.length;
+  }, [base64, name, type]);
+}
+
+export async function screenshot(tabId, fullPage) {
+  const params = { format: 'png' };
+  if (fullPage) {
+    const metrics = await send(tabId, 'Page.getLayoutMetrics');
+    const size = metrics.cssContentSize ?? metrics.contentSize;
+    Object.assign(params, { captureBeyondViewport: true, clip: { x: 0, y: 0, width: Math.min(size.width, 4000), height: Math.min(size.height, 16000), scale: 1 } });
+  }
+  return (await send(tabId, 'Page.captureScreenshot', params)).data;
+}

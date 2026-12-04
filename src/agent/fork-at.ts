@@ -23,7 +23,8 @@ export interface TurnEnd {
   provider: Provider;
   model?: string;
   effort?: AgentSpec['effort'];
-  session: string;
+  /** None on a stateless rail (an API key's Messages or Responses loop). */
+  session?: string;
   home?: string;
   /** The last record the harness wrote (`lastSessionPoint`). */
   point?: string;
