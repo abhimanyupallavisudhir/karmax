@@ -1386,12 +1386,13 @@ const NODES = [
 // Harness → model choices for the model field (free text also allowed).
 // `mock` is a hermetic test adapter, not a user-selectable agent; Grok Build is
 // not admitted by the server, so its models run through OpenCode. Kimi Code and
-// Antigravity are offered only where their plans' switches are on (PLAN_FLAGS).
-const AGENT_PROVIDERS = ['claude', 'codex', 'opencode', 'kimi', 'antigravity'];
+// Antigravity are offered only where their plans' switches are on (PLAN_FLAGS),
+// and Freehand only where its own rollout switch is.
+const AGENT_PROVIDERS = ['claude', 'codex', 'opencode', 'kimi', 'antigravity', 'freehand'];
 // Plans the operator turns on one by one (server: feature-flags.ts, planFlag):
 // a harness, an API-key vendor, or a subscription signed in through OpenCode.
 const PLAN_FLAGS = {
-  harness: { kimi: 'kimi-code-login', antigravity: 'antigravity-login' },
+  harness: { kimi: 'kimi-code-login', antigravity: 'antigravity-login', freehand: 'freehand-harness' },
   key: { kimi: 'kimi-code-login', 'alibaba-coding-plan': 'qwen-coding-plan', 'alibaba-coding-plan-cn': 'qwen-coding-plan' },
   opencode: { xai: 'supergrok-login', openai: 'chatgpt-opencode-login' },
 };
@@ -1405,6 +1406,9 @@ const MODELS = {
   kimi: [{ id: 'kimi-for-coding', displayName: 'Kimi for coding' }],
   antigravity: [{ id: 'gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen' }, { id: 'gemini-4-carbon', displayName: 'Gemini 4 Carbon' },
     { id: 'gemini-4-neon', displayName: 'Gemini 4 Neon' }, { id: 'gemini-3.8-flash', displayName: 'Gemini 3.8 Flash' }],
+  // API keys only, `vendor/model` as OpenCode names them (server: freehandModelCatalog).
+  freehand: [{ id: 'anthropic/claude-opus-5-5', displayName: 'Claude Opus 5.5' }, { id: 'openai/gpt-6.2-astra', displayName: 'GPT-6.2 Astra' },
+    { id: 'openrouter/google/gemini-4-neon', displayName: 'Gemini 4 Neon (OpenRouter)' }],
 };
 const agentProviderChoice = (provider) => AGENT_PROVIDERS.includes(provider) ? provider : AGENT_PROVIDERS[0];
 function modelOptions(provider) {
@@ -1475,7 +1479,7 @@ function parseModelRef(text, fallbackProvider) {
 const formatModelRef = (spec) => [spec?.provider, spec?.model, spec?.effort].filter(Boolean).join(':');
 const modelRefKey = (spec) => `${spec.provider}:${spec.model || ''}:${spec.effort || ''}`;
 // Harnesses by their product names (the stored key stays lowercase).
-const HARNESS_LABELS = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', kimi: 'Kimi Code', antigravity: 'Antigravity' };
+const HARNESS_LABELS = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', kimi: 'Kimi Code', antigravity: 'Antigravity', freehand: 'Freehand' };
 const harnessLabel = (provider) => HARNESS_LABELS[provider] || provider;
 function modelLabel(provider, model) {
   if (!model) return 'Default model';

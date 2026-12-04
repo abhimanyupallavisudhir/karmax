@@ -130,6 +130,14 @@ jobs:
           KARMAX_RUN_LIVE: '1'
           ANTHROPIC_API_KEY: ${{ secrets.LIVE_ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.LIVE_OPENAI_API_KEY }}
+      # Freehand (behind `freehand-harness`) in a local world: tavya's tools
+      # from bash, resume, native fork (about $0.10 of Haiku). Its E2B and
+      # Daytona cases skip here: those keys belong to their own suites.
+      - run: npx vitest run tests/freehand-live.test.ts
+        if: ${{ !cancelled() }}
+        env:
+          KARMAX_RUN_LIVE: '1'
+          ANTHROPIC_API_KEY: ${{ secrets.LIVE_ANTHROPIC_API_KEY }}
 
   agent:
     name: agent task on Temporal

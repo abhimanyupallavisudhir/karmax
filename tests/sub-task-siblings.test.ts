@@ -13,7 +13,8 @@ it('a sub-task is told its siblings at work and how to reach them', async () => 
   const child = prompt({ parentTaskId: 'task_parent' }, [{ id: 'task_a2', title: 'A2', num: 12 }, { id: 'task_a4', title: 'A4' }]);
   expect(child).toContain('You are a sub-task of task task_parent');
   expect(child).toContain('#12 "A2" (task_a2), "A4" (task_a4)');
-  expect(child).toMatch(/message_agent\(task_id, message\)/);
-  expect(prompt({ parentTaskId: 'task_parent' })).not.toContain('message_agent(task_id');
+  expect(child).toMatch(/Its other sub-tasks at work: .*use message_agent\(task_id, message\)/);
+  // Every prompt's tool list names message_agent; only one with siblings has their sentence.
+  expect(prompt({ parentTaskId: 'task_parent' })).not.toContain('Its other sub-tasks at work');
   expect(prompt({})).not.toContain('You are a sub-task');
 });

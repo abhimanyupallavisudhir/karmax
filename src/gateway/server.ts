@@ -121,7 +121,7 @@ import { cliVersionOf, olderVersion } from '../domain/cli-version.js';
 import { ResourceTooLargeError, WorkspaceConflict, WorldNotRunningError, changesToPublish, reviewedResource } from '../world/resources.js';
 import { acpModels, ANTIGRAVITY_MODELS, KIMI_CODE_MODELS, claudeModelCatalog, claudeModels, codexModelCatalog, codexModels, KIMI_HARNESS_MODELS, opencodeModels,
   openCodeKeyModels, openCodeLoginModels, mergeModels,
-  modelDiscoveryFailureReason, type ModelCatalog } from '../agent/models.js';
+  modelDiscoveryFailureReason, freehandModelCatalog, type ModelCatalog } from '../agent/models.js';
 import { ARTIFICIAL_ANALYSIS_KEY_ENV, ArtificialAnalysis, toBenchmarks, type ModelBenchmarks } from '../agent/model-benchmarks.js';
 import type { IdentityService } from '../auth/identity.js';
 import type { RepositoryFiles } from '../store/project-environment.js';
@@ -11394,6 +11394,7 @@ export class Gateway {
         provider === 'claude' ? claudeModels
         : provider === 'codex' ? codexModels
         : provider === 'opencode' ? opencodeModels
+        : provider === 'freehand' ? async () => []
         : (home?: string) => acpModels(provider, home);
       const results = await Promise.all(homes(provider).map((home) => fn(home).catch((error) => {
         // Discovery is best-effort, but a silent auth failure made connected
@@ -11413,7 +11414,7 @@ export class Gateway {
     const included = await includedModel(this.deps.store, this.deps.broker);
     const keyVendors = [...new Set([...creds.filter((c) => c.kind === 'key').map((c) => canonicalModelProvider(c.provider)),
       ...(included ? ['openrouter'] : [])])].filter((vendor) => (MODEL_PROVIDERS as readonly string[]).includes(vendor));
-    const harnessOn = (provider: 'kimi' | 'antigravity') => features.includes(HARNESS_FLAGS[provider]!);
+    const harnessOn = (provider: 'kimi' | 'antigravity' | 'freehand') => features.includes(HARNESS_FLAGS[provider]!);
     const [claude, codex, opencodeLogins, opencodeKeys, kimi, antigravity] = await Promise.all([
       settled('claude'), settled('codex'), openCodeLoginModels(creds), openCodeKeyModels(keyVendors).catch(() => []),
       harnessOn('kimi') ? settled('kimi') : [], harnessOn('antigravity') ? settled('antigravity') : [],
@@ -11445,6 +11446,9 @@ export class Gateway {
       // their logins list, else their known models.
       kimi: harnessOn('kimi') ? mergeModels([kimi, KIMI_HARNESS_MODELS]) : [],
       antigravity: harnessOn('antigravity') ? mergeModels([antigravity, ANTIGRAVITY_MODELS]) : [],
+      // Freehand, where its switch is on: the API-key models of the vendors it
+      // speaks to, named as OpenCode names them (freehand.ts FREEHAND_VENDORS).
+      freehand: harnessOn('freehand') ? freehandModelCatalog(opencodeKeys) : [],
       // Retained only for stored-profile/backward-compatible typing. Grok's
       // current ACP server does not advertise session/fork.
       grok: [],
