@@ -45,6 +45,14 @@ export function isCapacityEscalation(error: string | undefined): boolean {
   return typeof error === 'string' && error.startsWith(NO_MACHINE_FOR_A_DAY);
 }
 
+/** How a turn says its model provider stayed unavailable through every wait
+ * (workflows/failures.ts providerOutageGiveUp): the provider's, not tavya's. */
+export const PROVIDER_OUTAGE = 'Model provider unavailable';
+
+export function isProviderOutageEscalation(error: string | undefined): boolean {
+  return typeof error === 'string' && error.startsWith(PROVIDER_OUTAGE);
+}
+
 /** How a task says its permission to act for its person was withdrawn, or
  * that the person no longer has access where it acts
  * (platform/tokens.ts HumanDelegationWithdrawn): a person's or an

@@ -566,6 +566,7 @@
   "tests/opencode-effort.test.ts": 34.8,
   "tests/opencode-logins.test.ts": 0.4,
   "tests/opencode-startup.test.ts": 19.3,
+  "tests/opencode-stall.test.ts": 43,
   "tests/opencode-subscription-live.test.ts": 0.1,
   "tests/opencode-tools.test.ts": 19,
   "tests/organization-ask.test.ts": 0.7,

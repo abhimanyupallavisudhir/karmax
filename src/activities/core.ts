@@ -48,7 +48,7 @@ import { capacityCause, ComputeRouter, type RouterConnections } from '../world/c
 import { accountKey, dequeue, enqueue, wakeFullKey } from '../world/compute-queue.js';
 import { MachineQueued, leaseWaitDeadline } from '../world/machine-wait.js';
 import { SetupClock } from '../world/setup-clock.js';
-import { AgentChannelLost, AgentToolsUnavailable, ModelRequestStalled, toolsUnavailableActivity, toolsUnavailableNotice, ProviderCapacityFull, ProviderOutage, ProviderPolicyFailure, SandboxProviderFailure, confirmSandboxFailure, isProviderPolicyRejection, classifyProviderTurnError, isTransportError, isResourceKill, agentStopSignal, isUnsendableSession, freshSessionNotice, type LimitClassification } from '../agent/limits.js';
+import { AgentChannelLost, AgentToolsUnavailable, modelProviderUnavailable, toolsUnavailableActivity, toolsUnavailableNotice, ProviderCapacityFull, ProviderOutage, ProviderPolicyFailure, SandboxProviderFailure, confirmSandboxFailure, isProviderPolicyRejection, classifyProviderTurnError, isTransportError, isResourceKill, agentStopSignal, isUnsendableSession, freshSessionNotice, type LimitClassification } from '../agent/limits.js';
 import { cacheUsageReading, cappedModelLogins, probeClaudeUsage, probeCodexUsage, type UsageResult } from '../agent/usage.js';
 import { clearBranchUnpublished, markBranchUnpublished, markCheckpointStale } from '../world/checkpoint-staleness.js';
 import { usageAdmissionId as admissionIdFor } from '../domain/turn-admission.js';
@@ -219,7 +219,7 @@ import {
 import { lifecycleReplacementKey, lifecycleReplacementMatches } from '../platform/lifecycle-replacement.js';
 import { BRAND } from '../domain/brand.js';
 import { ERROR_EVENT_TYPE, errorFingerprint, reportError, taskFailure } from '../platform/error-reports.js';
-import { isCapacityEscalation, isComputerChoiceEscalation, isDelegationWithdrawal } from '../domain/escalation.js';
+import { isCapacityEscalation, isComputerChoiceEscalation, isDelegationWithdrawal, isProviderOutageEscalation } from '../domain/escalation.js';
 import { screenEnvironment, skippedEnvNotice, type SkippedEnv } from '../util/work-env.js';
 import { SESSION_RENEWED_TITLES, longRunningOn } from '../domain/long-running.js';
 import { NOTES_MARKER, addCost, addUsage, briefingFor, notesNoticeKey, notesPinFor, pinNotes, pinnedNotes, planLongRunningTurn, readMeter, recordMeter } from './long-running.js';
@@ -324,11 +324,6 @@ function classifyTurnError(err: unknown, provider?: Provider, sandbox?: { diagno
     || err instanceof AgentToolsUnavailable) {
     return ApplicationFailure.create({ message: msg, type: 'agent-infra', nonRetryable: false, cause });
   }
-  // A provider silent through a request and its retry (task #1243): the
-  // task stops with what happened, for a person's Retry, rather than waiting
-  // on through more silent attempts or asking a Resolve agent that can do
-  // nothing about a provider.
-  if (err instanceof ModelRequestStalled) return ApplicationFailure.create({ message: msg, type: 'agent-stalled', nonRetryable: true, cause });
   if (err instanceof ProviderPolicyFailure || isProviderPolicyRejection(err)) {
     const failure = err instanceof ProviderPolicyFailure ? err : new ProviderPolicyFailure(err, provider);
     return ApplicationFailure.create({
@@ -370,8 +365,46 @@ function classifyTurnError(err: unknown, provider?: Provider, sandbox?: { diagno
   // resumes the interrupted session. isResourceKill is the shared predicate
   // (src/agent/limits.ts) the software-dev auto-resolve task reuses.
   if (isResourceKill(msg)) return ApplicationFailure.create({ message: signalKillMessage(msg), type: 'agent-infra', nonRetryable: false, cause });
+  // The model provider was unavailable (a 5xx, overloaded, a dropped provider
+  // stream, a request left silent through its retry: task #1243): the harness
+  // has already retried the request, so the activity does not retry it at
+  // once; the workflow waits it out and continues the session
+  // (failures.ts PROVIDER_WAIT_MS), and asks a person only after that.
+  const outage = modelProviderUnavailable(err);
+  if (outage !== undefined) return providerOutageFailure(msg, outage, cause);
   if (isTransportError(err)) return ApplicationFailure.create({ message: msg, type: 'agent-infra', nonRetryable: false, cause });
   return ApplicationFailure.create({ message: msg, type: 'agent-error', nonRetryable: true, cause });
+}
+
+/** A turn stopped mid-run whose session the workflow's next turn of the same
+ * agent continues (out of compute credit, or its model provider unavailable).
+ * kv `turn-stopped:<task>:<agent>`; `compute-stopped:` before task #1250. */
+interface StoppedTurn {
+  role: string;
+  session: string;
+  /** The session the stopped turn started from: a turn from another one is not its continuation. */
+  baseSession: string | null;
+  journalKey?: string;
+  /** How many of the conversation's messages the stopped turn had read. */
+  seen: number;
+  at: number;
+  reason?: 'compute' | 'provider';
+  detail?: string;
+}
+const stoppedTurnKey = (taskId: string, speaker: string) => `turn-stopped:${taskId}:${speaker}`;
+
+/** A turn its model provider failed temporarily: infrastructure, waited out by
+ * the workflow rather than retried at once (`providerOutage` in failures.ts). */
+function providerOutageFailure(message: string, reason: string, cause?: Error): ApplicationFailure {
+  return ApplicationFailure.create({ message, type: 'agent-infra', nonRetryable: true, cause,
+    details: [{ outage: 'provider', reason }] });
+}
+
+/** A classified turn failure's provider outage (providerOutageFailure): its reason, else undefined. */
+function providerOutageReason(failure: unknown): string | undefined {
+  if (!(failure instanceof ApplicationFailure) || failure.type !== 'agent-infra') return undefined;
+  const detail = failure.details?.[0] as { outage?: string; reason?: string } | undefined;
+  return detail?.outage === 'provider' ? detail.reason ?? '' : undefined;
 }
 
 /** The machine a world runs on, as holds price it: what the provider made
@@ -796,14 +829,16 @@ async function commitInto(world: World, root: string, head: string, source: stri
  * (people's to free or raise), its permission to act for a person was
  * withdrawn (a person's doing), its computer cannot reach tavya for the project's data
  * (another computer is theirs to choose), or the task is itself fixing a reported error
- * (it would report itself in a loop).
+ * (it would report itself in a loop), or its model provider stayed unavailable
+ * through every wait (the provider's outage, not tavya's bug).
  */
 function reportEscalation(task: { id: string; projectId: string; params: Record<string, unknown>; lastView?: TaskView }, view: TaskView): void {
   const before = task.lastView;
   if (before?.status === 'blocked' && before.error === view.error) return;
   const audience = (view.waitingFor as { audience?: string[] } | undefined)?.audience;
   if (audience?.length === 1 && audience[0] === '@admins') return;
-  if (isCapacityEscalation(view.error) || isDelegationWithdrawal(view.error) || isComputerChoiceEscalation(view.error)) return;
+  if (isCapacityEscalation(view.error) || isDelegationWithdrawal(view.error) || isComputerChoiceEscalation(view.error)
+    || isProviderOutageEscalation(view.error)) return;
   if ((task.params?.trigger as { type?: string } | undefined)?.type === ERROR_EVENT_TYPE) return;
   // The task says what failed; the activity that failed says where (its stack),
   // which is what tells one bug from another.
@@ -3512,16 +3547,19 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       } catch {
         /* not running inside a Temporal activity (e.g. a direct unit test) */
       }
-      // A turn stopped when its compute hold ran out (watchComputeHold) is
-      // started again by the workflow's Out of compute wait, from the session it
-      // had started from. Continue the stopped session instead, with what it
-      // recorded; follow-ups it never read stay undelivered for the next turn.
-      let computeResumed: { seen: number } | undefined;
+      // A turn stopped mid-run — its compute hold ran out (watchComputeHold), or
+      // its model provider was unavailable (modelProviderUnavailable) — is started
+      // again by the workflow once its wait ends: continue the stopped session
+      // with what it recorded, instead of handing it the turn's input again. What
+      // reached the conversation meanwhile (a person's message ending the wait)
+      // follows the notice, so it is read now, not after the continued work.
+      let stoppedResumed: { seen: number } | undefined;
       if (!resumedActivityAttempt) {
-        const stoppedKey = `compute-stopped:${args.taskId}:${speaker}`;
-        let stopped: { role?: string; session?: string; baseSession?: string | null; journalKey?: string; seen?: number; at?: number } | undefined;
-        try { stopped = JSON.parse((await store.kvGet(stoppedKey)) ?? 'null') ?? undefined; } catch { stopped = undefined; }
-        if (stopped) (await store.kvDelete(stoppedKey));
+        let stopped: StoppedTurn | undefined;
+        for (const key of [stoppedTurnKey(args.taskId, speaker), `compute-stopped:${args.taskId}:${speaker}`]) {
+          try { stopped = JSON.parse((await store.kvGet(key)) ?? 'null') ?? undefined; } catch { stopped = undefined; }
+          if (stopped) { (await store.kvDelete(key)); break; }
+        }
         if (stopped?.session && stopped.role === args.role && (stopped.baseSession ?? null) === (args.session ?? null)
           && Date.now() - Number(stopped.at) < 7 * 24 * 60 * 60_000) {
           try { restoredJournal = stopped.journalKey ? JSON.parse((await store.kvGet(stopped.journalKey)) ?? 'null') ?? undefined : undefined; }
@@ -3530,10 +3568,15 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           hbSession = stopped.session;
           liveChannel = false;
           deliveredMessages = 0;
-          computeResumed = { seen: Math.max(Number(stopped.seen) || 0, restoredJournal?.delivered ?? 0) };
-          messages = [{ id: `compute-resumed-${Date.now()}`, role: 'user', ts: Date.now(),
-            text: `(This turn was stopped because the organization ran out of ${BRAND} credits, and the computer was parked; there are credits again. ${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})` }];
-          (await record(args.taskId, 'turn.resumed', { role: args.role, reason: 'compute' }));
+          const read = Math.min(Math.max(Number(stopped.seen) || 0, restoredJournal?.delivered ?? 0), messages.length);
+          stoppedResumed = { seen: messages.length };
+          const provider = stopped.reason === 'provider';
+          messages = [{ id: `${provider ? 'provider' : 'compute'}-resumed-${Date.now()}`, role: 'user', ts: Date.now(),
+            text: provider
+              ? `(This turn was interrupted mid-run because the model provider was unavailable${stopped.detail ? ` (${stopped.detail.replace(/[.\s]+$/, '')})` : ''}; ${BRAND} waited and is continuing it. ${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})`
+              : `(This turn was stopped because the organization ran out of ${BRAND} credits, and the computer was parked; there are credits again. ${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})` },
+          ...messages.slice(read)];
+          (await record(args.taskId, 'turn.resumed', { role: args.role, reason: provider ? 'provider' : 'compute' }));
         }
       }
 
@@ -4130,7 +4173,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // its session began: editing them never invalidates a running session's
       // prompt cache. The marker is filled in just before the provider call.
       const notesPin = longRunning ? await notesPinFor(store, deps.contentDir ?? paths().content, args.taskId, args.task.projectId).catch(() => undefined) : undefined;
-      const longRunningPlan = longRunning && !resumedActivityAttempt && !computeResumed && !fork && !forkNotice
+      const longRunningPlan = longRunning && !resumedActivityAttempt && !stoppedResumed && !fork && !forkNotice
         ? await planLongRunningTurn(store, { taskId: conversationTaskId, speaker, params: turnParams,
           messages, ...(session ? { session } : {}), ...(deliveredMessages !== undefined ? { deliveredMessages } : {}), now: turnStartedAt,
           notesEmpty: !(await notesPin?.read().catch(() => undefined))?.body })
@@ -5054,7 +5097,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         if (resumedActivityAttempt && (args.role !== 'confirm' || sharedConversation)) {
           result.delivered = Math.max(restoredJournal?.delivered ?? 0, args.messages.length);
         }
-        if (computeResumed && (args.role !== 'confirm' || sharedConversation)) result.delivered = computeResumed.seen;
+        if (stoppedResumed && (args.role !== 'confirm' || sharedConversation)) result.delivered = stoppedResumed.seen;
         if (args.role === 'confirm' && result.confirmDecision?.action === 'confirm' && result.confirmDecision.otherAttempts) {
           (await store.kvSet(`attempt-choice:${args.taskId}`, result.confirmDecision.otherAttempts));
         }
@@ -5077,11 +5120,19 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // Its compute hold ran out (watchComputeHold): keep the stopped session,
         // so the turn the Out of compute wait starts once there is credit
         // continues it rather than starting this one over.
-        if (computeStop.signal.aborted && !signal?.aborted) {
-          (await store.kvSet(`compute-stopped:${args.taskId}:${speaker}`, JSON.stringify({ role: args.role,
-            session: hbSession ?? session, baseSession: args.session ?? null,
+        // The same when its model provider was unavailable: the workflow's wait
+        // ends in a turn that continues this session (stoppedTurnKey).
+        const rememberStopped = async (reason: StoppedTurn['reason'], detail?: string) => {
+          const session_ = hbSession ?? session;
+          if (!session_) return;
+          const record: StoppedTurn = { role: args.role, session: session_, baseSession: args.session ?? null,
             journalKey: turnSessionKey ? `${turnSessionKey}:journal` : undefined,
-            seen: Math.max(computeResumed?.seen ?? args.messages.length, restoredJournal?.delivered ?? 0), at: Date.now() })));
+            seen: Math.max(stoppedResumed?.seen ?? args.messages.length, restoredJournal?.delivered ?? 0), at: Date.now(),
+            reason, ...(detail ? { detail } : {}) };
+          (await store.kvSet(stoppedTurnKey(args.taskId, speaker), JSON.stringify(record)));
+        };
+        if (computeStop.signal.aborted && !signal?.aborted) {
+          await rememberStopped('compute');
           throw capacityFailure(computeStop.signal.reason) ?? computeStop.signal.reason;
         }
         // Providers often surface their own generic AbortError after the activity
@@ -5147,7 +5198,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                 detail: turnError instanceof Error ? turnError.message : String(turnError) }) });
           }
         }
-        if (!diagnosing) throw failure;
+        if (!diagnosing) {
+          const outage = providerOutageReason(failure);
+          if (outage !== undefined) await rememberStopped('provider', outage);
+          throw failure;
+        }
         const diagnosis = await diagnosing;
         if (diagnosis && turnSessionKey) (await store.kvSet(`${turnSessionKey}:interruption`, JSON.stringify(diagnosis)));
         // Out of memory: the project learns it, and an Auto-sized task asks for
@@ -5156,7 +5211,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           await noteWorldUsage(world.handle, args.taskId, { outOfMemory: true }).catch(() => undefined);
           await outgrewMemory(world.handle, args.taskId, false).catch(() => undefined);
         }
-        throw classifyTurnError(turnError, profile.provider, { diagnosis });
+        const diagnosed = classifyTurnError(turnError, profile.provider, { diagnosis });
+        const outage = providerOutageReason(diagnosed);
+        if (outage !== undefined) await rememberStopped('provider', outage);
+        throw diagnosed;
       } finally {
         stopDiskWatch?.();
         stopComputeWatch?.();

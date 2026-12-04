@@ -8,6 +8,8 @@ const wf = vi.hoisted(() => ({
   // Patch ids that answer false even when `patches` is true.
   absentPatches: new Set<string>(),
   timeout: undefined as unknown,
+  // How each timed wait ended: true when its predicate came true, false at its timer.
+  woke: [] as boolean[],
   childSignal: vi.fn(async () => undefined),
   startChild: undefined as undefined | ((...args: any[]) => any),
   info: { runId: 'run', historyLength: 1, historySize: 0 },
@@ -41,6 +43,7 @@ vi.mock('@temporalio/workflow', async (importOriginal) => ({
   condition: async (predicate: () => boolean, timeout?: unknown) => {
     wf.timeout = timeout;
     if (!predicate()) wf.wait?.();
+    if (timeout !== undefined) wf.woke.push(predicate());
     if (!predicate() && timeout !== undefined) return false;
     // A handler may wait for the main flow (a continued run's conversation load).
     // A pending wake (the barrier's hoisted one) stays pending while the flow runs on.
@@ -68,6 +71,7 @@ const input = { taskId: 'task', projectId: 'project', title: 'T', prompt: 'work'
 beforeEach(() => {
   wf.childSignal.mockClear(); wf.handlers.clear(); wf.wait = undefined; wf.patches = true; wf.startChild = undefined;
   wf.buffered = [];
+  wf.woke = [];
   wf.absentPatches = new Set();
   wf.info = { runId: 'run', historyLength: 1, historySize: 0 };
   wf.activities = {
@@ -1221,10 +1225,145 @@ describe('out of disk', () => {
   });
 });
 
+// Task #1250: the model provider unavailable (nonvf#6: an OpenRouter 502 after
+// 98 minutes of work sat 21 h for a person). The task waits 1, 5, 15 and 30
+// minutes (±20%), quietly, each time continuing the session; a person's message
+// or Retry ends a wait at once; after the last it asks, in one plain line.
+describe('a model provider outage', () => {
+  const outage = async (reason = '502 Network connection lost.') => {
+    const { ActivityFailure, ApplicationFailure } = await import('@temporalio/workflow');
+    return new ActivityFailure('activity failed', 'runAgentTurn', '1', 'NON_RETRYABLE_FAILURE' as any, 'worker',
+      ApplicationFailure.create({ type: 'agent-infra', nonRetryable: true, details: [{ outage: 'provider', reason }],
+        message: `opencode ACP turn failed: Internal error: {"code":502,"message":"Network connection lost."}` }));
+  };
+  const child = { ...input, taskId: 'child', parentTaskId: 'parent' };
+  /** Each wait the task published, with the timer it set. */
+  let waits: { view: any; timeout: unknown }[];
+  beforeEach(() => {
+    waits = [];
+    wf.activities.accountPoolSize.mockResolvedValue(0);
+    wf.activities.pendingResourceCandidates = vi.fn(async () => 0);
+    wf.activities.autoResolve = vi.fn(async () => ({ resolved: false }));
+    wf.activities.publishView.mockImplementation(async (_id: string, view: any) => {
+      if (view.stage === 'review' && view.waitingFor?.kind === 'parent') wf.handlers.get('parentResponse')!({ action: 'confirm' });
+    });
+  });
+  const noteWait = () => {
+    const view = wf.handlers.get('view')!();
+    if (view.waitingFor?.summary === 'Provider unavailable') waits.push({ view, timeout: undefined });
+    return view;
+  };
+
+  it('waits quietly with backoff and jitter, then continues on the retry that works', async () => {
+    wf.activities.runAgentTurn = vi.fn()
+      .mockRejectedValueOnce(await outage())
+      .mockRejectedValueOnce(await outage())
+      .mockResolvedValue({ openPrRequested: true, completed: true });
+    const timers: unknown[] = [];
+    wf.wait = () => { if (noteWait().waitingFor?.summary === 'Provider unavailable') queueMicrotask(() => timers.push(wf.timeout)); };
+    const result = await softwareDevV1_27(child);
+    expect(result.stage).toBe('done');
+    expect(wf.activities.runAgentTurn).toHaveBeenCalledTimes(3);
+    expect(wf.activities.autoResolve).not.toHaveBeenCalled();
+    expect(waits).toHaveLength(2);
+    for (const { view } of waits) {
+      // Quiet: waiting, not blocked, nobody asked, no error box.
+      expect(view).toMatchObject({ status: 'waiting', waitingFor: { kind: 'retry', summary: 'Provider unavailable' } });
+      expect(view.error).toBeUndefined();
+      expect(view.waitingFor.until).toBeGreaterThan(Date.now() - 1000);
+    }
+    expect(waits[0]!.view.waitingFor.detail).toBe('502 Network connection lost. (retry 1 of 4)');
+    expect(waits[1]!.view.waitingFor.detail).toBe('502 Network connection lost. (retry 2 of 4)');
+    // 1 minute, then 5, each within ±20%.
+    expect(timers[0]).toBeGreaterThanOrEqual(48_000); expect(timers[0]).toBeLessThanOrEqual(72_000);
+    expect(timers[1]).toBeGreaterThanOrEqual(240_000); expect(timers[1]).toBeLessThanOrEqual(360_000);
+    expect(wf.handlers.get('view')!().waitingFor).toBeUndefined();
+  });
+
+  it('asks a person in one plain line once the four waits are spent, and Retry continues', async () => {
+    wf.activities.runAgentTurn = vi.fn()
+      .mockRejectedValueOnce(await outage()).mockRejectedValueOnce(await outage())
+      .mockRejectedValueOnce(await outage()).mockRejectedValueOnce(await outage())
+      .mockRejectedValueOnce(await outage())
+      .mockResolvedValue({ openPrRequested: true, completed: true });
+    let stopped: any;
+    wf.wait = () => {
+      const view = noteWait();
+      if (view.status !== 'blocked' || stopped) return;
+      stopped = view;
+      wf.handlers.get('parentResponse')!({ action: 'retry' });
+    };
+    const result = await softwareDevV1_27(child);
+    expect(waits.map(({ view }) => view.waitingFor.detail.match(/retry (\d) of 4/)?.[1])).toEqual(['1', '2', '3', '4']);
+    expect(stopped).toMatchObject({ status: 'blocked', waitingFor: { kind: 'parent' } });
+    expect(stopped.error).toMatch(/^Model provider unavailable \(502 Network connection lost\): still failing after 4 retries over \d+ minutes?\. Retry continues where the agent left off, or choose another model\.$/);
+    expect(wf.activities.autoResolve).not.toHaveBeenCalled();
+    expect(wf.childSignal).toHaveBeenCalledWith('raiseFromChild', expect.objectContaining({ type: 'blocked' }));
+    expect(wf.activities.runAgentTurn).toHaveBeenCalledTimes(6);
+    expect(result.stage).toBe('done');
+  });
+
+  it('runs at once when a person writes during the wait, with their message', async () => {
+    wf.activities.runAgentTurn = vi.fn()
+      .mockRejectedValueOnce(await outage())
+      .mockResolvedValue({ openPrRequested: true, completed: true });
+    let interrupted = false;
+    let wokeAt = -1;
+    wf.wait = () => {
+      const view = noteWait();
+      if (view.waitingFor?.summary !== 'Provider unavailable' || interrupted) return;
+      interrupted = true;
+      wokeAt = wf.woke.length;
+      wf.handlers.get('followUp')!({ id: 'u-wait', role: 'user', text: 'Is it back?', ts: Date.now() });
+    };
+    const result = await softwareDevV1_27(child);
+    expect(interrupted).toBe(true);
+    expect(waits).toHaveLength(1);
+    // Its message ended the minute's wait: not its timer.
+    expect(wf.woke[wokeAt]).toBe(true);
+    // The wait ended by the message, not its timer: the second turn ran with it.
+    // (The conversation goes by reference: its published prefix, then what follows.)
+    const handed = (call: any) => (call.messagesBase?.count ?? 0) + call.messages.length;
+    const [first, second] = wf.activities.runAgentTurn.mock.calls.map((call: any[]) => call[0]);
+    expect(handed(second)).toBe(handed(first) + 1);
+    expect(wf.handlers.get('view')!().messages.map((m: any) => m.text)).toContain('Is it back?');
+    expect(result.stage).toBe('done');
+  });
+
+  it('starts the schedule again once a retry worked a while (the provider came back)', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      let calls = 0;
+      wf.activities.runAgentTurn = vi.fn(async () => {
+        calls++;
+        // The third attempt works 20 minutes before the provider fails again.
+        if (calls === 3) vi.setSystemTime(Date.now() + 20 * 60_000);
+        if (calls <= 4) throw await outage();
+        return { openPrRequested: true, completed: true };
+      });
+      wf.wait = () => { noteWait(); };
+      const result = await softwareDevV1_27(child);
+      expect(result.stage).toBe('done');
+      expect(waits.map(({ view }) => view.waitingFor.detail.match(/retry (\d) of 4/)?.[1])).toEqual(['1', '2', '1', '2']);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('waits and continues in a just-do task too', async () => {
+    wf.activities.accountPoolSize.mockResolvedValue(0);
+    wf.activities.runAgentTurn = vi.fn()
+      .mockRejectedValueOnce(await outage('529 overloaded_error'))
+      .mockResolvedValue({ output: 'done', providerCompleted: true, completed: true });
+    wf.wait = () => { noteWait(); };
+    await justDoV1_7(input);
+    expect(waits).toHaveLength(1);
+    expect(waits[0]!.view.waitingFor).toMatchObject({ kind: 'retry', summary: 'Provider unavailable', detail: '529 overloaded_error (retry 1 of 4)' });
+    expect(wf.activities.runAgentTurn).toHaveBeenCalledTimes(2);
+  });
+});
+
 // Task #1243: a model provider that sent nothing through a request and its
-// retry. A Resolve agent cannot reach the provider and blind retries were half
-// an hour of silence each, so the task says what happened and waits; Retry
-// continues the session.
+// retry, as recorded before task #1250 (a stall is now a provider outage,
+// above). Such a history still stops for a person; Retry continues the session.
 describe('a stalled model request', () => {
   it('stops the task with the plain message, without a Resolve turn, and a retry continues it', async () => {
     const { ActivityFailure, ApplicationFailure } = await import('@temporalio/workflow');
