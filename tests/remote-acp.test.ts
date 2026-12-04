@@ -80,7 +80,8 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     if (fs.existsSync(authFile)) record({ auth: JSON.parse(fs.readFileSync(authFile, 'utf8')) });
     record({ initialize: msg.params.clientCapabilities, env: { XDG_DATA_HOME: process.env.XDG_DATA_HOME,
       XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, KARMAX_TOKEN: process.env.KARMAX_TOKEN,
-      MODEL_KEY: process.env.ANTHROPIC_API_KEY, CODING_PLAN_KEY: process.env.ALIBABA_CODING_PLAN_API_KEY, DATABASE_URL: process.env.DATABASE_URL },
+      MODEL_KEY: process.env.ANTHROPIC_API_KEY, CODING_PLAN_KEY: process.env.ALIBABA_CODING_PLAN_API_KEY, DATABASE_URL: process.env.DATABASE_URL,
+      KARMAX_OPENCODE_STALL_FILE: process.env.KARMAX_OPENCODE_STALL_FILE },
       provider: config.provider, model: config.model });
     record({ plugins: config.plugin || [], enableExa: process.env.OPENCODE_ENABLE_EXA });
     // What OpenCode's Npm.install reads before it installs @opencode-ai/plugin
@@ -290,7 +291,8 @@ describe('remote OpenCode (ACP in a cloud sandbox)', () => {
     const init = records(world.handle.root).find((r) => r.initialize);
     expect(init.env.CODING_PLAN_KEY).toBe('sk-sp-test-plan-key');
     expect(init.model).toBe('alibaba-coding-plan/qwen3-coder-next');
-    expect(init.provider).toEqual({ 'alibaba-coding-plan': { options: { apiKey: '{env:ALIBABA_CODING_PLAN_API_KEY}' } } });
+    expect(init.provider).toEqual({ 'alibaba-coding-plan': { options: { apiKey: '{env:ALIBABA_CODING_PLAN_API_KEY}',
+      headerTimeout: 300_000, chunkTimeout: 300_000 } } });
   });
 
   it('runs a turn in the sandbox: relay, a control tool round trip, a 128 KiB+ prompt, and the session kept on the host', async () => {
@@ -320,6 +322,9 @@ describe('remote OpenCode (ACP in a cloud sandbox)', () => {
     expect(loaded.enableExa).toBe('1');
     const check = loaded.plugins.find((url: string) => url.endsWith('/opencode-attachments.mjs'));
     expect(check).toBe(`file://${world.handle.root}/.karmax-injection/agent/acp/opencode-attachments.mjs`);
+    // …and its stall guard (task #1243), leaving its record with the turn's private files.
+    expect(loaded.plugins).toContain(`file://${world.handle.root}/.karmax-injection/agent/acp/opencode-stall-guard.mjs`);
+    expect(init.env.KARMAX_OPENCODE_STALL_FILE).toMatch(new RegExp(`^${world.handle.root}/.*/karmax-turn/[0-9a-f-]+/model-stall\\.json$`));
     // …with nothing for OpenCode to npm-install first, which a turn with a
     // plugin would wait for (CI #3411).
     expect(seen.find((r) => 'pluginInstalled' in r)).toEqual({

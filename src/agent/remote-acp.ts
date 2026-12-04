@@ -65,6 +65,14 @@ const controlSource = () => fs.readFileSync(fileURLToPath(new URL('./control-mcp
 const sessionFilesSource = () => fs.readFileSync(fileURLToPath(new URL('./acp-session-files.mjs', import.meta.url)));
 const SESSION_FILES_SCRIPT = `${REMOTE_TOOLS}/acp-session-files.mjs`;
 const attachmentsPluginSource = () => fs.readFileSync(fileURLToPath(OPENCODE_ATTACHMENTS_PLUGIN));
+/** tavya's OpenCode plugin (`opencode-stall-guard.mjs`): a model request the
+ * provider leaves silent through its retry ends the turn (task #1243). */
+export const OPENCODE_STALL_GUARD_PLUGIN = new URL('./opencode-stall-guard.mjs', import.meta.url);
+/** OpenCode's plugins in a sandbox, each with its source. */
+const OPENCODE_PLUGINS = [
+  { relative: `${REMOTE_TOOLS}/opencode-attachments.mjs`, source: attachmentsPluginSource },
+  { relative: `${REMOTE_TOOLS}/opencode-stall-guard.mjs`, source: () => fs.readFileSync(fileURLToPath(OPENCODE_STALL_GUARD_PLUGIN)) },
+];
 /** The largest session export the host takes from a sandbox. */
 const EXPORT_BYTES = 256 * 1024 * 1024;
 
@@ -142,6 +150,9 @@ export interface RemoteAcpTurn {
   promptFile: string;
   /** OpenCode plugins every turn loads, as sandbox `file://` URLs. */
   plugins: string[];
+  /** Where the stall guard leaves its record (KARMAX_OPENCODE_STALL_FILE),
+   * in the turn's private files. */
+  stallFile: string;
   /** Imports the session before the harness starts, when the sandbox lacks it. */
   prelude?: string;
   /** Removes the turn's private files. */
@@ -163,11 +174,11 @@ export async function prepareRemoteAcpTurn(world: World, opts: { provider: Provi
   const promptFile = path.posix.join(world.handle.root, turnRelative, 'system-prompt.md');
   const relayRelative = `${REMOTE_TOOLS}/acp-relay.mjs`;
   const controlRelative = `${REMOTE_TOOLS}/control-mcp.mjs`;
-  const pluginRelatives = opts.provider === 'opencode' ? [`${REMOTE_TOOLS}/opencode-attachments.mjs`] : [];
+  const plugins = opts.provider === 'opencode' ? OPENCODE_PLUGINS : [];
   const uploads: Array<{ relative: string; content: Buffer }> = [
     { relative: relayRelative, content: relaySource() },
     { relative: controlRelative, content: controlSource() },
-    ...pluginRelatives.map((relative) => ({ relative, content: attachmentsPluginSource() })),
+    ...plugins.map((plugin) => ({ relative: plugin.relative, content: plugin.source() })),
     { relative: `${turnRelative}/system-prompt.md`, content: Buffer.from(opts.systemPrompt) },
     ...(opts.controlTools ? [{ relative: `${turnRelative}/control-tools.json`, content: Buffer.from(JSON.stringify(opts.controlTools)) }] : []),
     ...(fileSessions(opts.provider) ? [{ relative: SESSION_FILES_SCRIPT, content: sessionFilesSource() }] : []),
@@ -207,7 +218,8 @@ export async function prepareRemoteAcpTurn(world: World, opts: { provider: Provi
     control: { command: node, args: [path.posix.join(world.handle.root, controlRelative)],
       ...(opts.controlTools ? { toolsFile: path.posix.join(world.handle.root, turnRelative, 'control-tools.json') } : {}) },
     promptFile,
-    plugins: pluginRelatives.map((relative) => `file://${path.posix.join(world.handle.root, relative)}`),
+    plugins: plugins.map((plugin) => `file://${path.posix.join(world.handle.root, plugin.relative)}`),
+    stallFile: path.posix.join(world.handle.root, turnRelative, 'model-stall.json'),
     ...(prelude ? { prelude } : {}),
     async cleanup() {
       await world.exec('rm', ['-rf', '--', path.posix.join(world.handle.root, turnRelative)]).catch(() => undefined);

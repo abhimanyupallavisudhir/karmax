@@ -247,6 +247,23 @@ export class ProviderOutage extends Error {
   }
 }
 
+/** A model request the provider answered with nothing at all, neither headers
+ * nor a byte of the stream, for the harness's whole timeout, and again on its
+ * one retry (OpenCode: opencode-stall-guard.mjs, task #1243). The turn ends
+ * here rather than waiting on: a person's Retry continues the session. Not
+ * retried by itself: two silent windows in a row say the provider is down or
+ * stuck on this request, and five more were half an hour of nothing. */
+export class ModelRequestStalled extends Error {
+  constructor(readonly vendor: string, readonly silentMs: number, readonly detail?: string) {
+    const minutes = Math.round(silentMs / 60_000);
+    const span = silentMs < 90_000 ? `${Math.max(1, Math.round(silentMs / 1000))} seconds` : `${minutes} minutes`;
+    super(`${vendor} sent nothing for ${span} on a model request, and again when it was retried, `
+      + `so the agent stopped waiting. Retry continues where it left off; if this happens again, ${vendor} may be down: `
+      + `try later or choose another model.${detail ? ` [${detail.slice(0, 200)}]` : ''}`);
+    this.name = 'ModelRequestStalled';
+  }
+}
+
 /** The provider's own name for messages. */
 const PROVIDER_NAMES: Record<string, string> = { claude: 'Anthropic', codex: 'OpenAI', opencode: 'The model provider', kimi: 'Moonshot', grok: 'xAI' };
 

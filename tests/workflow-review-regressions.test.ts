@@ -1221,6 +1221,42 @@ describe('out of disk', () => {
   });
 });
 
+// Task #1243: a model provider that sent nothing through a request and its
+// retry. A Resolve agent cannot reach the provider and blind retries were half
+// an hour of silence each, so the task says what happened and waits; Retry
+// continues the session.
+describe('a stalled model request', () => {
+  it('stops the task with the plain message, without a Resolve turn, and a retry continues it', async () => {
+    const { ActivityFailure, ApplicationFailure } = await import('@temporalio/workflow');
+    const child = { ...input, taskId: 'child', parentTaskId: 'parent' };
+    wf.activities.accountPoolSize.mockResolvedValue(0);
+    wf.activities.pendingResourceCandidates = vi.fn(async () => 0);
+    const message = 'OpenRouter sent nothing for 5 minutes on a model request, and again when it was retried, so the agent stopped waiting. '
+      + 'Retry continues where it left off; if this happens again, OpenRouter may be down: try later or choose another model.';
+    wf.activities.runAgentTurn = vi.fn()
+      .mockRejectedValueOnce(new ActivityFailure('activity failed', 'runAgentTurn', '1', 'NON_RETRYABLE_FAILURE' as any, 'worker',
+        ApplicationFailure.nonRetryable(message, 'agent-stalled')))
+      .mockResolvedValue({ openPrRequested: true, completed: true });
+    wf.activities.autoResolve = vi.fn(async () => ({ resolved: false }));
+    wf.activities.publishView.mockImplementation(async (_id: string, view: any) => {
+      if (view.stage === 'review' && view.waitingFor?.kind === 'parent') wf.handlers.get('parentResponse')!({ action: 'confirm' });
+    });
+    let stopped: any;
+    wf.wait = () => {
+      const view = wf.handlers.get('view')!();
+      if (view.status !== 'blocked' || stopped) return;
+      stopped = view;
+      wf.handlers.get('parentResponse')!({ action: 'retry' });
+    };
+    const result = await softwareDevV1_27(child);
+    expect(stopped).toMatchObject({ status: 'blocked', waitingFor: { kind: 'parent' } });
+    expect(stopped.error).toContain(message);
+    expect(wf.activities.autoResolve).not.toHaveBeenCalled();
+    expect(wf.activities.runAgentTurn).toHaveBeenCalledTimes(2);
+    expect(result.stage).toBe('done');
+  });
+});
+
 // pramana#22: preparing a sub-task saves the parent's writable data first. A
 // process writing into it made that save fail every attempt, and the failed
 // activity failed the parent's whole workflow ("workflow failed").

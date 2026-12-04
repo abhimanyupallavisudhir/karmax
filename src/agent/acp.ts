@@ -49,7 +49,7 @@ import { CONTROL_SERVER_NAME, CONTROL_SOCKET_ENV, CONTROL_TOKEN_ENV, CONTROL_TOO
   startControlBridge, type ControlBridge, type RemoteControlBridge } from './control-bridge.js';
 import { trackProcess } from '../util/processes.js';
 import { isRemoteAgentWorld, remoteAgentEnv, spawnRemoteAgentProcess, turnAgent, type RemoteSpawnedProcess } from './remote-process.js';
-import { exportRemoteAcpSession, multiplexAcpChannel, OPENCODE_ATTACHMENTS_PLUGIN, prepareRemoteAcpTurn, remoteAcpSupported, type RemoteAcpTurn } from './remote-acp.js';
+import { exportRemoteAcpSession, multiplexAcpChannel, OPENCODE_ATTACHMENTS_PLUGIN, OPENCODE_STALL_GUARD_PLUGIN, prepareRemoteAcpTurn, remoteAcpSupported, type RemoteAcpTurn } from './remote-acp.js';
 import { worldWorkingDirectory } from '../world/types.js';
 import type { AdapterTurn, AgentAdapter, PlatformToolContext, TurnInput } from './types.js';
 import type { World } from '../world/types.js';
@@ -57,7 +57,7 @@ import { runChatCompletionsTurn } from './computerless.js';
 import { ClaudeAdapter } from './claude.js';
 import { BRAND } from '../domain/brand.js';
 import { KIMI_CODE_EFFORT, OPENCODE_REFUSED_EFFORT } from './effort.js';
-import { ProviderOutage, ProviderStreamError, SandboxProviderFailure } from './limits.js';
+import { ModelRequestStalled, ProviderOutage, ProviderStreamError, SandboxProviderFailure } from './limits.js';
 import { ensureOpenCodeLoginFresh, OPENCODE_SANDBOX_REFRESH_MARGIN_MS, openCodeRefresher, staleOpenCodeEntries } from './opencode-logins.js';
 
 interface HarnessSpec {
@@ -180,10 +180,40 @@ function openCodeModel(profile: AgentProfile): string | undefined {
   return profile.modelProvider ? `${provider}/${profile.model}` : profile.model;
 }
 
+/** How long OpenCode waits on a provider that sends nothing at all before it
+ * drops the request and retries it: no response headers within
+ * `headerTimeout`, no byte of the stream within `chunkTimeout` (OpenCode
+ * 1.18's provider options, applied at its fetch). Any byte resets the wait, a
+ * keep-alive or a thinking delta included, so a model thinking for an hour is
+ * never cut off; only a provider that has gone silent is. Five minutes is
+ * OpenCode's own default, stated here because the stall guard's message and
+ * timing depend on it (opencode-stall-guard.mjs). Gemini and DeepSeek may hold
+ * a long thought before their first byte, so their headers get ten minutes, as
+ * OpenCode 2.4.4 gives them. `KARMAX_OPENCODE_SILENCE_MS` sets both (tests). */
+export const OPENCODE_SILENCE_MS = 5 * 60_000;
+
+const VENDOR_NAMES: Record<string, string> = {
+  anthropic: 'Anthropic', openai: 'OpenAI', openrouter: 'OpenRouter', google: 'Google', deepseek: 'DeepSeek',
+  xai: 'xAI', kimi: 'Moonshot', moonshotai: 'Moonshot', 'github-copilot': 'GitHub Copilot', mistral: 'Mistral', groq: 'Groq',
+};
+/** A model provider's name for a person, from OpenCode's id for it. */
+function vendorName(provider: string): string {
+  return VENDOR_NAMES[provider] ?? (provider ? `The model provider (${provider})` : 'The model provider');
+}
+export const OPENCODE_SLOW_HEADERS_MS = 10 * 60_000;
+
+export function openCodeTimeouts(model: string | undefined, env: NodeJS.ProcessEnv = process.env): { headerTimeout: number; chunkTimeout: number } {
+  const override = Number(env.KARMAX_OPENCODE_SILENCE_MS);
+  if (Number.isFinite(override) && override > 0) return { headerTimeout: override, chunkTimeout: override };
+  const slowHeaders = /gemini|deepseek/i.test(model ?? '');
+  return { headerTimeout: slowHeaders ? OPENCODE_SLOW_HEADERS_MS : OPENCODE_SILENCE_MS, chunkTimeout: OPENCODE_SILENCE_MS };
+}
+
 function openCodeConfig(profile: AgentProfile, hasApiKey: boolean, systemPrompt: string,
   modelOptions?: Record<string, unknown>): Record<string, unknown> {
   const model = openCodeModel(profile);
   const provider = credentialProvider(profile);
+  const timeouts = openCodeTimeouts(model);
   const config: Record<string, unknown> = {
     ...(model ? { model } : {}),
     // Karmax's world is the security boundary; provider-side prompts would park
@@ -211,6 +241,7 @@ function openCodeConfig(profile: AgentProfile, hasApiKey: boolean, systemPrompt:
         options: {
           baseURL: process.env.KARMAX_KIMI_BASE_URL ?? 'https://api.kimi.com/coding/v1',
           apiKey: '{env:KIMI_API_KEY}',
+          ...timeouts,
         },
         // Their effort levels too: OpenCode knows a model's levels only from
         // models.dev, which has no `kimi` provider, so without them every
@@ -243,10 +274,13 @@ function openCodeConfig(profile: AgentProfile, hasApiKey: boolean, systemPrompt:
     };
     config.provider = {
       [provider]: {
-        options: { apiKey: `{env:${apiKeyEnv(provider)}}` },
+        options: { apiKey: `{env:${apiKeyEnv(provider)}}`, ...timeouts },
         ...(id && Object.keys(modelConfig).length ? { models: { [id]: modelConfig } } : {}),
       },
     };
+  } else {
+    // A sign-in (Copilot, ChatGPT, SuperGrok): OpenCode's own provider, with tavya's waits.
+    config.provider = { [provider]: { options: timeouts } };
   }
   return config;
 }
@@ -618,10 +652,12 @@ export class AcpAdapter implements AgentAdapter {
     let remoteEnv: Record<string, string> | undefined;
     let control: ControlBridge | undefined;
     let promptDirectory: string | undefined;
+    let stallDirectory: string | undefined;
     const release = async () => {
       (await control?.close());
       remoteBridge?.close();
       if (promptDirectory) fs.rmSync(promptDirectory, { recursive: true, force: true });
+      if (stallDirectory) fs.rmSync(stallDirectory, { recursive: true, force: true });
       await remoteTurn?.cleanup();
     };
     let spec: HarnessSpec;
@@ -658,10 +694,16 @@ export class AcpAdapter implements AgentAdapter {
       if (this.provider === 'opencode') {
         // A sandbox's home is marked with the turn's files (prepareRemoteAcpTurn).
         if (!remote && home) markOpenCodeDependencies(openCodeConfigDir(home));
-        const plugins = [...(remoteTurn ? remoteTurn.plugins : [OPENCODE_ATTACHMENTS_PLUGIN.href]), ...(workPlugin ? [workPlugin] : [])];
+        const plugins = [...(remoteTurn ? remoteTurn.plugins : [OPENCODE_ATTACHMENTS_PLUGIN.href, OPENCODE_STALL_GUARD_PLUGIN.href]),
+          ...(workPlugin ? [workPlugin] : [])];
         const config = JSON.parse(spec.env.OPENCODE_CONFIG_CONTENT!);
         config.plugin = [...(config.plugin ?? []), ...plugins];
         spec.env.OPENCODE_CONFIG_CONTENT = JSON.stringify(config);
+        if (!remoteTurn) {
+          stallDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'kx-acp-stall-'));
+          fs.chmodSync(stallDirectory, 0o700);
+        }
+        spec.env.KARMAX_OPENCODE_STALL_FILE = remoteTurn ? remoteTurn.stallFile : path.join(stallDirectory!, 'model-stall.json');
       }
       // Turn-local controls for a local harness (a sandbox's are made above).
       if (!remote) control = await startControlBridge(handlers);
@@ -740,6 +782,21 @@ export class AcpAdapter implements AgentAdapter {
       thought = undefined;
     };
     const finalText = () => { endThought(); endMessage(); return messages.join('\n\n'); };
+    /** The stall guard's record of this session (opencode-stall-guard.mjs), as
+     * the turn's failure; undefined when it left none. */
+    const modelRequestStalled = async (): Promise<ModelRequestStalled | undefined> => {
+      const file = this.provider === 'opencode' ? spec.env.KARMAX_OPENCODE_STALL_FILE : undefined;
+      if (!file || !sessionId) return undefined;
+      let record: { sessionID?: unknown; message?: unknown } | undefined;
+      try {
+        const text = remote ? (await runtimeWorld.exec('cat', ['--', file], { timeoutMs: 30_000 })).stdout : fs.readFileSync(file, 'utf8');
+        record = JSON.parse(text);
+      } catch { return undefined; }
+      if (record?.sessionID !== sessionId) return undefined;
+      const message = typeof record.message === 'string' ? record.message : '';
+      const waited = Number(/after (\d+)\s*ms/i.exec(message)?.[1]) || openCodeTimeouts(openCodeModel(input.profile)).chunkTimeout;
+      return new ModelRequestStalled(vendorName(credentialProvider(input.profile)), waited, message || undefined);
+    };
     let delivered = input.messages.length;
     let prompting = false; // this turn's prompt was sent
     let replayAll = false; // the stored session could not be continued (see `continued`)
@@ -1045,6 +1102,12 @@ export class AcpAdapter implements AgentAdapter {
         return result;
       });
       if (ctx.signal?.aborted) throw new Error(`${this.provider} ACP turn cancelled`);
+      // tavya's stall guard stopped a request the provider never answered: a
+      // cancelled prompt, or one that ends with nothing said.
+      if (!steered && (response.stopReason !== 'end_turn' || !finalText())) {
+        const stalled = await modelRequestStalled();
+        if (stalled) throw stalled;
+      }
       if (response.stopReason === 'cancelled') {
         if (steered) {
           (await (await currentTiming())?.mark('provider.interrupted', { operation: 'followup-steering' }));
@@ -1088,6 +1151,9 @@ export class AcpAdapter implements AgentAdapter {
       // it produced; the retry resumes the session (task 348).
       if (remoteProcess?.lost) throw remoteProcess.lost;
       if (remoteProcess?.unavailable) throw remoteProcess.unavailable;
+      if (error instanceof ModelRequestStalled) throw error;
+      const stalled = ctx.signal?.aborted ? undefined : await modelRequestStalled();
+      if (stalled) throw stalled;
       const detail = stderr.trim();
       const message = error instanceof Error ? error.message : String(error);
       if (error instanceof ProviderStreamError) {

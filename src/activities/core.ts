@@ -44,7 +44,7 @@ import { capacityCause, ComputeRouter, type RouterConnections } from '../world/c
 import { accountKey, dequeue, enqueue, wakeFullKey } from '../world/compute-queue.js';
 import { MachineQueued, leaseWaitDeadline } from '../world/machine-wait.js';
 import { SetupClock } from '../world/setup-clock.js';
-import { AgentChannelLost, AgentToolsUnavailable, toolsUnavailableActivity, toolsUnavailableNotice, ProviderCapacityFull, ProviderOutage, ProviderPolicyFailure, SandboxProviderFailure, confirmSandboxFailure, isProviderPolicyRejection, classifyProviderTurnError, isTransportError, isResourceKill, agentStopSignal, isUnsendableSession, freshSessionNotice, type LimitClassification } from '../agent/limits.js';
+import { AgentChannelLost, AgentToolsUnavailable, ModelRequestStalled, toolsUnavailableActivity, toolsUnavailableNotice, ProviderCapacityFull, ProviderOutage, ProviderPolicyFailure, SandboxProviderFailure, confirmSandboxFailure, isProviderPolicyRejection, classifyProviderTurnError, isTransportError, isResourceKill, agentStopSignal, isUnsendableSession, freshSessionNotice, type LimitClassification } from '../agent/limits.js';
 import { cacheUsageReading, cappedModelLogins, probeClaudeUsage, probeCodexUsage, type UsageResult } from '../agent/usage.js';
 import { clearBranchUnpublished, markBranchUnpublished, markCheckpointStale } from '../world/checkpoint-staleness.js';
 import { usageAdmissionId as admissionIdFor } from '../domain/turn-admission.js';
@@ -316,6 +316,11 @@ function classifyTurnError(err: unknown, provider?: Provider, sandbox?: { diagno
     || err instanceof AgentToolsUnavailable) {
     return ApplicationFailure.create({ message: msg, type: 'agent-infra', nonRetryable: false, cause });
   }
+  // A provider silent through a request and its retry (task #1243): the
+  // task stops with what happened, for a person's Retry, rather than waiting
+  // on through more silent attempts or asking a Resolve agent that can do
+  // nothing about a provider.
+  if (err instanceof ModelRequestStalled) return ApplicationFailure.create({ message: msg, type: 'agent-stalled', nonRetryable: true, cause });
   if (err instanceof ProviderPolicyFailure || isProviderPolicyRejection(err)) {
     const failure = err instanceof ProviderPolicyFailure ? err : new ProviderPolicyFailure(err, provider);
     return ApplicationFailure.create({

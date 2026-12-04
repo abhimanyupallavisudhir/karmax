@@ -28,6 +28,7 @@ record({ env: {
   OPENCODE_CONFIG_CONTENT: process.env.OPENCODE_CONFIG_CONTENT,
   OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX: process.env.OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX,
   OPENCODE_ENABLE_EXA: process.env.OPENCODE_ENABLE_EXA,
+  KARMAX_OPENCODE_STALL_FILE: process.env.KARMAX_OPENCODE_STALL_FILE,
   XDG_DATA_HOME: process.env.XDG_DATA_HOME,
   XAI_API_KEY: process.env.XAI_API_KEY,
   GROK_HOME: process.env.GROK_HOME,
@@ -294,7 +295,8 @@ describe('generic ACP agent adapter', () => {
       expect(records.find(r => r.nativeShellEnv).nativeShellEnv).toEqual({ XAI_API_KEY: 'project-xai', DATABASE_URL: 'project-db' });
       expect(fs.readdirSync(path.join(dir!, '.karmax-injection/work-env'))).toEqual([]);
       expect(harness.OPENCODE_CONFIG_CONTENT).not.toContain('project-xai');
-      expect(JSON.parse(harness.OPENCODE_CONFIG_CONTENT).provider).toBeUndefined();
+      // No key in the config: only how long to wait on a silent provider (task #1243).
+      expect(JSON.parse(harness.OPENCODE_CONFIG_CONTENT).provider).toEqual({ xai: { options: { headerTimeout: 300_000, chunkTimeout: 300_000 } } });
       expect(records.find(r => r.id === 903).result.output).toContain(':work:project-db:project-xai');
     } finally {
       if (prior === undefined) delete process.env.XAI_API_KEY; else process.env.XAI_API_KEY = prior;
@@ -436,6 +438,21 @@ describe('generic ACP agent adapter', () => {
     expect(records[0].env.OPENCODE_ENABLE_EXA).toBe('1');
     const plugins: string[] = records.find((r) => r.plugins).plugins;
     expect(plugins.some((url) => url.endsWith('/src/agent/opencode-attachments.mjs'))).toBe(true);
+  });
+
+  // Task #1243: a provider that never answers ends the turn after one retry
+  // (tests/opencode-stall.test.ts runs it on the real OpenCode).
+  it('tells OpenCode how long to wait on a silent provider, and loads tavya\'s stall guard', async () => {
+    const gemini = await run({ model: 'openrouter/google/gemini-4-neon', modelProvider: 'openrouter' });
+    expect(JSON.parse(gemini.records[0].env.OPENCODE_CONFIG_CONTENT).provider.openrouter.options)
+      .toMatchObject({ headerTimeout: 600_000, chunkTimeout: 300_000 });
+    const plugins: string[] = gemini.records.find((r) => r.plugins).plugins;
+    expect(plugins.some((url) => url.endsWith('/src/agent/opencode-stall-guard.mjs'))).toBe(true);
+    expect(gemini.records[0].env.KARMAX_OPENCODE_STALL_FILE).toMatch(/model-stall\.json$/);
+    // A sign-in has no key in the config, and gets the same waits.
+    const signedIn = await run({ model: 'openai/gpt-6.1-sol', modelProvider: 'openai', subscription: true });
+    expect(JSON.parse(signedIn.records[0].env.OPENCODE_CONFIG_CONTENT).provider)
+      .toEqual({ openai: { options: { headerTimeout: 300_000, chunkTimeout: 300_000 } } });
   });
 
   it('starts OpenCode with nothing to install first, though it loads plugins (CI #3411)', async () => {
