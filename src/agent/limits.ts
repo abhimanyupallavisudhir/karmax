@@ -250,16 +250,15 @@ export class ProviderOutage extends Error {
 /** A model request the provider answered with nothing at all, neither headers
  * nor a byte of the stream, for the harness's whole timeout, and again on its
  * one retry (OpenCode: opencode-stall-guard.mjs, task #1243). The turn ends
- * here rather than waiting on: a person's Retry continues the session. Not
- * retried by itself: two silent windows in a row say the provider is down or
- * stuck on this request, and five more were half an hour of nothing. */
+ * here rather than waiting on through five more silent windows (half an hour
+ * of nothing): it is a provider outage (modelProviderUnavailable), which the
+ * workflow waits out and continues, then puts to a person (task #1250). */
 export class ModelRequestStalled extends Error {
   constructor(readonly vendor: string, readonly silentMs: number, readonly detail?: string) {
     const minutes = Math.round(silentMs / 60_000);
     const span = silentMs < 90_000 ? `${Math.max(1, Math.round(silentMs / 1000))} seconds` : `${minutes} minutes`;
-    super(`${vendor} sent nothing for ${span} on a model request, and again when it was retried, `
-      + `so the agent stopped waiting. Retry continues where it left off; if this happens again, ${vendor} may be down: `
-      + `try later or choose another model.${detail ? ` [${detail.slice(0, 200)}]` : ''}`);
+    super(`${vendor} sent nothing for ${span} on a model request, and again when it was retried.`
+      + `${detail ? ` [${detail.slice(0, 200)}]` : ''}`);
     this.name = 'ModelRequestStalled';
   }
 }
@@ -568,6 +567,101 @@ export function isTransportError(error: unknown): boolean {
     );
   };
   return inspect(error);
+}
+
+/** Provider wording for "temporarily unavailable", as a harness relays it in
+ * text: Anthropic's `overloaded_error` and "API Error: 529 …", Claude Code's
+ * "API Error: Connection error." / "Request timed out.", OpenAI's and
+ * OpenRouter's gateway phrases, Codex's reconnect banner and CodexErrorInfo, OpenCode's silent-
+ * request timeouts. Deliberately absent: a bare "connection reset" or
+ * "terminated", which a sandbox's own transport says too. */
+const PROVIDER_UNAVAILABLE_TEXT = new RegExp([
+  String.raw`\boverloaded(?:_error)?\b`,
+  String.raw`\bprovider[_ ]unavailable\b`,
+  String.raw`service (?:temporarily )?unavailable`,
+  String.raw`bad gateway`,
+  String.raw`gateway time-?out`,
+  String.raw`internal server error`,
+  String.raw`\bserver_error\b`,
+  String.raw`upstream (?:connect )?error|upstream request timeout`,
+  String.raw`\bapi error:\s*(?:connection error|connection closed|request timed out|terminated)`,
+  String.raw`\b(?:http(?:\/\d(?:\.\d)?)?|(?:unexpected\s+)?status(?:\s+code)?|api(?:\s+error)?)\s*[:=]?\s*(?:408|50[0234]|529)\b`,
+  String.raw`stream disconnected before completion`,
+  // Codex's CodexErrorInfo for the provider failing a turn (app-server protocol 0.171).
+  String.raw`\b(?:serverOverloaded|internalServerError|responseStreamDisconnected|responseStreamConnectionFailed|responseTooManyFailedAttempts)\b`,
+  String.raw`\breconnecting(?:\.{3}|\s)*\s*\d+\s*\/\s*\d+\b`,
+  String.raw`provider response headers timed out|sse read timed out`,
+].join('|'), 'i');
+
+/** Errors of the world layer, which name the computer's provider or its parts. */
+const WORLD_TRANSPORT = /\b(?:E2B|Daytona|envd|Agent37|Hetzner|Fly\.io)\b|\bsandbox\b|\bthe VM\b/i;
+
+/**
+ * Whether a failed turn's error says its model provider was temporarily
+ * unavailable, and if so the few words that say how ("502 Network connection
+ * lost.", "529 overloaded_error", "sent nothing for 5 minutes"). Such a turn is
+ * waited out and continued (workflows/failures.ts PROVIDER_WAIT_MS), never put
+ * to a Resolve agent, which cannot reach the provider (nonvf#6, 2026-12-03: an
+ * OpenRouter 502 waited 21 hours for a person).
+ *
+ * Positive evidence only, read from the structure first: a status or code of
+ * 408/5xx/529 or a provider error type (`provider_unavailable`,
+ * `overloaded_error`, Google's `UNAVAILABLE`) on the error, its causes or a
+ * JSON body quoted in its text; then provider wording (PROVIDER_UNAVAILABLE_TEXT);
+ * then a transport failure of the provider's own stream (ProviderStreamError).
+ * A request the provider left silent through its retry (ModelRequestStalled)
+ * counts too. Limits, sign-ins, invalid requests, policy and context errors are
+ * not provider outages: callers classify those first, and this refuses a
+ * policy rejection or an account limit itself. A sandbox or VM transport
+ * failure is not one either (no provider evidence), and keeps the shorter
+ * infrastructure waits. Pure.
+ */
+export function modelProviderUnavailable(error: unknown): string | undefined {
+  if (error instanceof ModelRequestStalled)
+    return `no answer for ${Math.max(1, Math.round(error.silentMs / 60_000))} minutes`;
+  // A network edge's block of this computer (isNetworkEdgeBlock) keeps the
+  // infrastructure waits, which outlast such a block (2026-11-13: 4 minutes).
+  if (error instanceof ProviderPolicyFailure || error instanceof ProviderFailure || error instanceof ProviderOutage
+    || isNetworkEdgeBlock(error) || isProviderPolicyRejection(error, { providerOrigin: true })) return undefined;
+  const text = error instanceof Error ? error.message : String(error ?? '');
+  if (classifyLimitError(text, { providerOrigin: true }).limited || isUnsendableSession(text)) return undefined;
+  // The task's computer, not the model: its provider's control plane answering
+  // 503 ("E2B file write failed: HTTP 503: upstream connect error", 2026-11)
+  // keeps the infrastructure waits.
+  for (let e: unknown = error, depth = 0; e && depth < 8; e = (e as { cause?: unknown }).cause, depth++)
+    if (WORLD_TRANSPORT.test(e instanceof Error ? e.message : String(e))) return undefined;
+  const seen = new Set<unknown>();
+  let reason: string | undefined;
+  const inspect = (value: unknown, depth: number): boolean => {
+    if (!value || typeof value !== 'object' || seen.has(value) || depth > 8) return false;
+    seen.add(value);
+    const o = value as Record<string, unknown>;
+    const status = [o.status, o.statusCode, o.code].map(Number).find((n) => TRANSIENT_STATUSES.includes(n));
+    const named = [o.type, o.error_type, o.status, o.code]
+      .find((n): n is string => typeof n === 'string' && TRANSIENT_ERROR_TYPES.has(n.toLowerCase()));
+    if (status !== undefined || named) {
+      const said = typeof o.message === 'string' ? o.message.trim()
+        : typeof (o.error as { message?: unknown } | undefined)?.message === 'string' ? String((o.error as { message: string }).message).trim() : '';
+      reason = [status, named && named !== said ? named : undefined, said].filter(Boolean).join(' ').slice(0, 120);
+      return true;
+    }
+    return inspect(o.error, depth + 1) || inspect(o.metadata, depth + 1) || inspect(o.response, depth + 1)
+      || inspect(o.cause, depth + 1)
+      || (typeof o.message === 'string' && embeddedJsonObjects(o.message).some((json) => inspect(json, depth + 1)));
+  };
+  if (inspect(error, 0) || embeddedJsonObjects(text).some((json) => inspect(json, 0))) return reason || 'unavailable';
+  const chain: string[] = [];
+  let fromStream = false;
+  for (let e: unknown = error, depth = 0; e && depth < 8; e = (e as { cause?: unknown }).cause, depth++) {
+    if (e instanceof ProviderStreamError) fromStream = true;
+    chain.push(e instanceof Error ? e.message : String(e));
+  }
+  const words = chain.find((m) => PROVIDER_UNAVAILABLE_TEXT.test(m))?.match(PROVIDER_UNAVAILABLE_TEXT)?.[0];
+  if (words) return words.trim().slice(0, 120);
+  // The provider's stream itself broke ("ACP connection closed" is OpenCode's
+  // relay, not its provider, and stays infrastructure).
+  if (fromStream && isTransportError(error) && !/\bacp connection closed\b/i.test(text)) return 'its connection dropped';
+  return undefined;
 }
 
 /**

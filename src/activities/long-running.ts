@@ -1,7 +1,7 @@
 import type { Store } from '../store/db.js';
 import { readWikiPage, wikiRoot, pageRevision } from '../wiki/wiki.js';
 import type { Message } from '../domain/types.js';
-import { sortTodos, type TodoRow } from '../domain/todos.js';
+import { sortTodos, todoClosed, type TodoRow } from '../domain/todos.js';
 import {
   briefingText, longRunningOn, meterText, notesPath, pageBodyOf, rolloverReason, upkeepText,
   type RenewalReason, type SessionMeter,
@@ -72,18 +72,21 @@ export async function readMeter(store: Pick<Store, 'kvGet'>, taskId: string, spe
   catch { return undefined; }
 }
 
-/** The to-do list as a fresh session reads it: what is open, in full; what is
- *  done, counted (update_todo with no items lists it). */
+/** The Status card as a fresh session reads it: what is open, in full, with
+ *  its section and work status; what is finished, counted (update_status with
+ *  no items lists it). */
 export function statusText(rows: readonly TodoRow[]): string {
   const sorted = sortTodos(rows.filter((row) => !row.deletedAt));
-  const open = sorted.filter((row) => !row.done);
+  const open = sorted.filter((row) => !todoClosed(row));
   const done = sorted.length - open.length;
   const line = (row: TodoRow) => {
     const body = row.body?.trim();
     const short = body && body.length > 600 ? `${body.slice(0, 600)}…` : body;
-    return `- [${row.owner}] ${row.title} (id ${row.id})${short ? `\n  ${short.replace(/\n/g, '\n  ')}` : ''}`;
+    const where = row.section === 'work' ? `work: ${row.status ?? 'todo'}` : row.section === 'you' ? 'needs you' : row.section;
+    const note = row.note && ['blocked', 'dropped'].includes(row.status ?? '') ? ` — ${row.note}` : '';
+    return `- [${where}] ${row.title}${note} (id ${row.id})${short ? `\n  ${short.replace(/\n/g, '\n  ')}` : ''}`;
   };
-  return [open.length ? open.map(line).join('\n') : 'Nothing open.', done ? `${done} done (update_todo with no items lists them).` : '']
+  return [open.length ? open.map(line).join('\n') : 'Nothing open.', done ? `${done} done (update_status with no items lists them).` : '']
     .filter(Boolean).join('\n');
 }
 
@@ -137,7 +140,7 @@ export async function planLongRunningTurn(store: Store, args: PlanArgs): Promise
   const boundary = args.session ? Math.min(args.deliveredMessages ?? 0, args.messages.length)
     : args.deliveredMessages ? Math.min(args.deliveredMessages, args.messages.length) : answered + 1;
   const written = Number(await store.kvGet(notesWrittenKey(args.taskId)).catch(() => undefined)) || 0;
-  // The old session gets one step to bring Notes and the to-do list up to
+  // The old session gets one step to bring Notes and the Status card up to
   // date — unless it already wrote Notes during its last turn.
   const upkeep = args.session && reason && !(meter && !args.notesEmpty && written >= meter.turnStartedAt)
     ? upkeepText(reason, args.notesEmpty) : undefined;

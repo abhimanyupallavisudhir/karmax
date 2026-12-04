@@ -43,7 +43,7 @@ import {
 import { resetAtFromHint } from '../agent/limits.js';
 import { innermostMessage } from '../domain/failure-text.js';
 import { coordinatorSetting, coordinatorCheckIn, coordinatorRetryMinutes, wakeIntervalText } from '../domain/coordinator.js';
-import { isCapacityFailure, isInfraFailure, limitFailureClassification, CAPACITY_WAIT_MS, CAPACITY_WAIT_LIMIT_MS, INFRA_BACKOFF_MS, WORLD_WAIT_MS, WORLD_WAIT_LIMIT_MS } from './failures.js';
+import { isCapacityFailure, isInfraFailure, limitFailureClassification, providerOutage, providerOutageGiveUp, jitteredWait, CAPACITY_WAIT_MS, CAPACITY_WAIT_LIMIT_MS, INFRA_BACKOFF_MS, PROVIDER_WAIT_MS, PROVIDER_RECOVERED_MS, PROVIDER_UNAVAILABLE, WORLD_WAIT_MS, WORLD_WAIT_LIMIT_MS } from './failures.js';
 import {
   TaskInput,
   TaskView,
@@ -332,7 +332,8 @@ export interface SoftwareDevInput extends TaskInput {
    *  sub-agents were still running when its turn returned — interruptible by a human
    *  follow-up. Overridable so tests don't wait the full interval. */
   subagentWaitMs?: number;
-  /** Length of one `pause` minute (ms). Overridable so tests don't wait real minutes. */
+  /** Length of one `pause` minute (ms), and of a minute of the waits for an
+   * unavailable model provider (PROVIDER_WAIT_MS). Overridable so tests don't wait real minutes. */
   waitMinuteMs?: number;
   /** How long a stage waits for room in a full provider limit before asking
    * (CAPACITY_WAIT_LIMIT_MS, a day). Overridable so tests don't wait a day. */
@@ -474,6 +475,9 @@ const RESOURCES_WAIT_FOR_WORLD = 'resources-wait-for-world-v1';
 const STAGES_WAIT_FOR_CAPACITY = 'stages-wait-for-capacity-v1';
 /** …for a day of wall-clock time, and once it is spent asks at once instead of waiting out outage retries too. */
 const CAPACITY_WAIT_ENDS_IN_ASK = 'stages-capacity-wait-ends-in-ask-v1';
+/** A turn whose model provider was unavailable waits PROVIDER_WAIT_MS and
+ * continues its session, then asks a person (failures.ts providerOutage). */
+const PROVIDER_OUTAGE_WAITS = 'provider-outage-waits-v1';
 /** A pause a message interrupted goes on after the turn that answered it. */
 const PAUSE_GOES_ON = 'pause-goes-on-after-interruption-v1';
 /** A `needs_input` question asked only through pause's `message` is said in
@@ -2802,13 +2806,52 @@ async function softwareDevImpl(
       /** When this stage first met a full limit: its day of waiting is wall-clock time. */
       let capacitySince: number | undefined;
       let freshContext = false;
+      // Waits for an unavailable model provider (PROVIDER_WAIT_MS), and how long they took.
+      let providerRetries = 0;
+      let providerSince: number | undefined;
       for (; attempt <= MAX_RESOLVE_ATTEMPTS; attempt++) {
         limitReportedToCoordinator = false;
         taskScopedLimitAccount = undefined;
+        const tried = Date.now();
         try {
           return await fn();
         } catch (err) {
           if (cancelled || halted() || isCancellation(err)) throw err; // mid-turn cancel or stop: don't resolve/retry
+          // The model provider was unavailable (task #1250: an OpenRouter 502 sat
+          // 21 h waiting for a person). No agent can fix that and the harness has
+          // retried the request already: wait 1, 5, 15, 30 minutes (±20%), each
+          // time continuing the session where it stopped (the activity's
+          // stopped-turn record), then ask a person. The wait shows quietly as
+          // "Provider unavailable"; a Retry, a cancel or a message for the agent
+          // ends it at once. A retry that worked a while before failing again
+          // shows the provider came back: the next outage starts over.
+          const outage = providerOutage(err);
+          if (outage && patched(PROVIDER_OUTAGE_WAITS)) {
+            const minute = (input.waitMinuteMs ?? 60_000) / 60_000;
+            if (providerRetries && Date.now() - tried >= PROVIDER_RECOVERED_MS * minute) { providerRetries = 0; providerSince = undefined; }
+            providerSince ??= tried;
+            if (providerRetries < PROVIDER_WAIT_MS.length) {
+              const wait = jitteredWait(PROVIDER_WAIT_MS[providerRetries++]! * minute, Math.random);
+              attempt--; // waiting out a provider is not a resolve attempt
+              const resume = { status, waitingFor };
+              const heard = msgs.length;
+              status = 'waiting';
+              waitingFor = { kind: 'retry', summary: PROVIDER_UNAVAILABLE, until: Date.now() + wait,
+                detail: `${outage.reason || innermostMessage(err)} (retry ${providerRetries} of ${PROVIDER_WAIT_MS.length})` };
+              retryRequested = false;
+              await publish();
+              await condition(() => cancelled || retryRequested || halted() || mainUnreadSince(heard), wait);
+              ({ status, waitingFor } = resume);
+              if (cancelled || halted()) throw new Cancelled();
+              retryRequested = false;
+              await publishRetried();
+              continue;
+            }
+            cause = 'infrastructure';
+            lastError = providerOutageGiveUp(outage.reason, Date.now() - providerSince);
+            error = lastError;
+            break; // → a person, with Retry; Resolve can't reach a provider
+          }
           // This new failure type has no historical command sequence. A safety
           // decision is task-local: never rotate accounts or ask Resolve to retry.
           if (failureHasType(err, 'agent-policy')) {
@@ -2817,10 +2860,10 @@ async function softwareDevImpl(
             error = lastError;
             break;
           }
-          // A model provider that sent nothing through a request and its retry
-          // (task #1243): the task says so and waits for a person's Retry, which
-          // continues the session; a Resolve turn cannot reach the provider. A
-          // new type, so it has no historical command sequence either.
+          // A model provider that sent nothing through a request and its retry,
+          // as recorded between tasks #1243 and #1250: the task says so and waits
+          // for a person's Retry, which continues the session. Turns since fail
+          // as a provider outage and wait above.
           if (failureHasType(err, 'agent-stalled')) {
             cause = 'task';
             lastError = describeError(err);

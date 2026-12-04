@@ -39,6 +39,15 @@ describe('VM provisioning script', () => {
 
   // f53f650e6ca76f9f: Fly's 8 GB root disk, kept by persist_rootfs, held 1.1 GB
   // of npm's cache from earlier provisioning versions when it filled.
+  it('keeps its own browsers out of the world user\'s shells, so a project\'s `playwright install` works as on E2B', () => {
+    // Live on Agent37, 2026-12-04: the profile exported PLAYWRIGHT_BROWSERS_PATH=/opt/karmax/browsers
+    // (root's), so tavya's own install commands failed: "EACCES: permission denied, mkdir
+    // '/opt/karmax/browsers/__dirlock'". tavya's browser tools name that folder themselves (remote-process.ts).
+    const profile = /cat > \/etc\/profile\.d\/karmax\.sh << 'EOF'\n([\s\S]*?)\nEOF/.exec(script)?.[1];
+    expect(profile).toContain('export PATH=/opt/karmax/bin:$PATH');
+    expect(profile).not.toContain('PLAYWRIGHT_BROWSERS_PATH');
+  });
+
   it('leaves no download cache on the root disk, after its last install', () => {
     const last = Math.max(script.lastIndexOf('npm install'), script.lastIndexOf('apt-get install'), script.lastIndexOf('playwright install'));
     expect(script.indexOf('npm cache clean --force')).toBeGreaterThan(last);
