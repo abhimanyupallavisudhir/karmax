@@ -1,3 +1,4 @@
+import { reviewedBy } from '../domain/sub-task-responses.js';
 import * as __asyncCollections from '../util/async-collections.js';
 import { CEO_KEY, RETIRE_NEEDS_PERSON, RETIRE_NOT_CANCEL, RETIRE_TARGET, retireLabel } from '../domain/coordinator.js';
 import { cleanedReviewFiles } from '../domain/changed-files.js';
@@ -6685,8 +6686,10 @@ export class KarmaxApi {
     }
     // A task agent escalates its own task's requests, and those its sub-tasks
     // routed to it (it is their default audience).
-    if (caller.taskId !== '*' && caller.taskId !== taskId && task?.parentTaskId !== caller.taskId)
-      throw new CapabilityError('a task agent may only escalate its own task or a request from its sub-task');
+    // …and a task waiting on its decision (a Review, or a landing hold, of a task it created).
+    if (caller.taskId !== '*' && caller.taskId !== taskId && task?.parentTaskId !== caller.taskId
+      && !reviewedBy(task?.lastView, caller.taskId))
+      throw new CapabilityError('a task agent may only escalate its own task, a request from its sub-task, or a task waiting on its decision');
     if (caller.taskId === '*' || caller.taskId === taskId)
       (await this.require(token, 'escalate_to_human', { projectId: task?.projectId, taskId }));
     if (!task) throw new Error(`no task ${taskId}`);
