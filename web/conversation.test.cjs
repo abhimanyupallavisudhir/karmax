@@ -294,6 +294,7 @@ ok(ordered.join(',') === 'm0,a1,u1,a2', 'sequence-numbered replies sort after th
 
 // Forking addresses the conversation being viewed, including completed agents
 // and sessions without a native CLI/config home.
+eval(extractFn('avatarDecisionHtml'));
 for (const fn of ['reviewActionBtn', 'isReviewTile', 'reviewTileKind', 'reviewTile']) eval(extractFn(fn));
 eval(extractFn('conversationReviewInfo'));
 eval(extractFn('conversationError'));
