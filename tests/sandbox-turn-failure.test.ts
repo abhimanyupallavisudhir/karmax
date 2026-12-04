@@ -6,7 +6,7 @@ import { Store } from '../src/store/db.js';
 import { WorldRegistry } from '../src/world/registry.js';
 import type { WorldDiagnosis } from '../src/world/types.js';
 import { withClaudeStartupDeadline } from '../src/agent/sdk-stream.js';
-import { AgentToolsUnavailable, NetworkEdgeBlock, providerFailure, ProviderOutage, ProviderStreamError } from '../src/agent/limits.js';
+import { AgentToolsUnavailable, NetworkEdgeBlock, providerFailure, ProviderOutage, ProviderStreamError, SandboxProviderFailure } from '../src/agent/limits.js';
 
 /**
  * Tasks 348 and 349 escalated to a human because a sandbox frozen by memory
@@ -208,6 +208,15 @@ describe('sandbox-caused turn failures', () => {
     const failure = make();
     const { error } = await failTurn(failure, undefined);
     expect(error).toMatchObject({ type: 'agent-infra', nonRetryable: false, message: failure.message });
+  });
+
+  // tavya-error bf89b814e9f9c739: an OpenCode turn in a cloud world ended on
+  // OpenRouter's 502 envelope and stopped for a person on its first attempt.
+  it('retries a provider 5xx relayed as a JSON envelope from a sandbox', async () => {
+    const message = 'opencode ACP turn failed: Internal error: {"code":502,"message":"Network connection lost.","metadata":{"error_type":"provider_unavailable"}}';
+    const failure = new SandboxProviderFailure(new ProviderStreamError(message));
+    const { error } = await failTurn(failure, undefined);
+    expect(error).toMatchObject({ type: 'agent-infra', nonRetryable: false, message });
   });
 });
 
