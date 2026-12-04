@@ -10,7 +10,7 @@ import type { RequestKind } from '../domain/decision-kinds.js';
 import { ELICITATION_PREFIX, type McpElicitation } from './mcp-elicitations.js';
 import { personalAskText } from '../domain/personal-items.js';
 import { personalSpendAsk } from './personal-owner.js';
-import { avatarDecision } from './avatar-calls.js';
+import { avatarDecision } from './avatar-decisions.js';
 import { relayRequests, type RelayRequest } from './relays.js';
 
 /** A task's spend request as the to-do list reads it (Store.taskSpendRequests). */
@@ -51,7 +51,7 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     ? { decidedBy: actor(resolution.by), decidedAt: resolution.at, ...(resolution.action === 'deny' ? { declined: true } : {}) } : {};
   const read = async <T>(load: () => Promise<T[]>): Promise<T[]> => load().catch(() => []);
   const push = async (record: RequestRecord, raw: RawRequest) => {
-    // An Avatār called in to decide it: its chip on the item (avatar-calls.ts, task #1205).
+    // An Avatār called in to decide it: its chip on the item (avatar-decisions.ts, task #1205).
     const avatar = record.state === 'closed' ? undefined : await avatarDecision(store, { taskId, requestId: record.id },
       { open: record.state === 'open', ...(record.decidedBy ? { by: record.decidedBy } : {}), ...(record.declined ? { declined: true } : {}) }).catch(() => undefined);
     const shown = avatar ? { ...record, avatarDecision: avatar } : record;
@@ -72,7 +72,7 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
       : `${request.mode === 'reveal' ? 'Reveal' : 'Use'} ${what}`;
     await push({ kind: 'credential', id: request.id, title,
       ...(request.why ? { why: request.why } : {}),
-      state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : 'done',
+      state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
       ...decided(request.resolution), createdAt: Number((request as { createdAt?: number }).createdAt ?? 0) }, { kind: 'credential', request });
   }
   for (const request of await read(() => new AuthorizationRequests(store, organizationId).requests({ taskId }))) {

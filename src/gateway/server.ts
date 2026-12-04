@@ -169,7 +169,7 @@ import { worldRepos, worldWorkingDirectory, worldWorkingRelativePath, type World
 import { enumerateCredentials, normalizePolicy, resolveCredentials } from '../platform/credentials.js';
 import { clientWentAway, errorStatus } from './error-status.js';
 import { avatarDecidedLine, decidedText, decidingPrincipal, withDecisionMaker } from '../platform/decision-maker.js';
-import { avatarDecision, recordAvatarDecision } from '../platform/avatar-calls.js';
+import { avatarDecision, recordAvatarDecision } from '../platform/avatar-decisions.js';
 import { ELICITATION_POLICY_LABELS, elicitationPolicy, isElicitationPolicy, loosens, setElicitationPolicy } from '../platform/elicitation-policy.js';
 import { defaultAgentProfile, projectReadiness, usableAgentCredentials, type ReadinessDeps } from '../platform/readiness.js';
 import { ComputeQuoteChanged } from '../platform/computer-route.js';
@@ -590,7 +590,7 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/tasks\/[^/]+\/template$/.test(p)) return 'task:read';
   if (/^\/api\/projects\/[^/]+\/workflow-pins$/.test(p)) return read ? 'workflow:read' : 'workflow:edit';
   if (/^\/api\/projects\/[^/]+\/propose-workflow-edit$/.test(p)) return 'workflow:edit';
-  if (/\/(events|timing)$/.test(p) || p === '/api/activity') return 'task:event:read';
+  if (/\/(events|timing)$/.test(p) || /^\/api\/tasks\/[^/]+\/usage$/.test(p) || p === '/api/activity') return 'task:event:read';
   if (/\/(sessions|agents|conversation(?:\.jsonl)?|fork-history)$/.test(p)) return 'task:conversation:read';
   if (/\/fork-agent$/.test(p)) return 'task:conversation:fork';
   if (p === '/api/agent/git/publish') return 'task:git:publish';
@@ -599,6 +599,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (p === '/api/agent/resource-candidates') return 'task:review:write';
   if (p === '/api/agent/escalate' || p === '/api/agent/escalation-targets'
     || p === '/api/agent/permission-requests' || /^\/api\/agent\/permission-requests\/[^/]+\/withdraw$/.test(p)) return 'task:escalate';
+  // A task takes back a question or request it asked (withdraw_ask).
+  if (/^\/api\/agent\/asks\/[^/]+\/withdraw$/.test(p)) return 'task:escalate';
   if (p === '/api/permission-requests' || /^\/api\/permission-requests\/[^/]+\/resolve$/.test(p)) return 'task:read';
   if (p === '/api/repository-access-requests' || /^\/api\/repository-access-requests\/[^/]+\/resolve$/.test(p)) return 'task:read';
   if (p === '/api/agent/notify') return 'task:conversation:message';
@@ -1481,7 +1483,7 @@ export class Gateway {
     if (service && !service.elicitations) service.elicitations = this.elicitations();
     return service;
   }
-  /** " Decided by Avatār Atlas in task #16 (…)." for an agent's note, when an Avatār decided `requestId` (avatar-calls.ts). */
+  /** " Decided by Avatār Atlas in task #16 (…)." for an agent's note, when an Avatār decided `requestId` (avatar-decisions.ts). */
   private async avatarDecisionLine(taskId: string | undefined, requestId: string, by?: string): Promise<string> {
     return taskId ? avatarDecidedLine(this.deps.store, { taskId, requestId }, by).catch(() => '') : '';
   }
@@ -6735,6 +6737,13 @@ export class Gateway {
           return this.json(res, 201, await api.runStoreTask(token, storeMatch[1]!, storeMatch[2], overrides));
         }
       }
+      // withdraw_ask: the calling task takes back a question or request it asked.
+      const withdrawMatch = p.match(/^\/api\/agent\/asks\/([^/]+)\/withdraw$/);
+      if (withdrawMatch) {
+        if (method !== 'POST') return this.json(res, 405, { error: 'POST /api/agent/asks/:itemId/withdraw' });
+        const b = await this.body(req);
+        return this.json(res, 200, await api.withdrawAsk(token, decodeURIComponent(withdrawMatch[1]!), { reason: b.reason, replaced: b.replaced }));
+      }
       const todosMatch = p.match(/^\/api\/tasks\/([^/]+)\/todos(?:\/([^/]+))?(\/dismiss)?$/);
       if (todosMatch) {
         const taskId = todosMatch[1]!;
@@ -7659,6 +7668,7 @@ export class Gateway {
             audience: Array.isArray(b.audience) ? b.audience.map(String) : [],
             message: String(b.message ?? ''),
             ...(b.urgency ? { urgency: normalizeUrgency(b.urgency) } : {}),
+            ...(typeof b.replaces === 'string' && b.replaces ? { replaces: b.replaces } : {}),
           }));
         } catch (error) {
           return this.json(res, 409, { error: error instanceof Error ? error.message : String(error) });
@@ -8113,6 +8123,8 @@ export class Gateway {
       }
       const timingMatch = p.match(/^\/api\/tasks\/([^/]+)\/timing$/);
       if (timingMatch && method === 'GET') return this.json(res, 200, await api.taskTiming(token, timingMatch[1]!));
+      const usageMatch = p.match(/^\/api\/tasks\/([^/]+)\/usage$/);
+      if (usageMatch && method === 'GET') return this.json(res, 200, await api.taskUsage(token, usageMatch[1]!));
       const eventsMatch = p.match(/^\/api\/tasks\/([^/]+)\/events$/);
       if (eventsMatch && method === 'GET' && url.searchParams.has('steps')) {
         // `steps=N`: the console's task page reads steps, not events (src/platform/step-window.ts).
@@ -8971,7 +8983,7 @@ export class Gateway {
                 : (await store.userDisplayName(c.ownerId!)) ?? undefined);
               // Who answers its app's questions (wiki features/mcp-elicitation § Answer policy): an account's own setting.
               const answers = c.mcp && !c.grantedConnectionId && !c.instant && (c.ownerId || c.ownerProjectId) ? (await elicitationPolicy(store, c.id)).policy : undefined;
-              // An Avatār called in to decide it (avatar-calls.ts), for its card.
+              // An Avatār called in to decide it (avatar-decisions.ts), for its card.
               const decision = c.taskId ? await avatarDecision(store, { taskId: c.taskId, requestId: c.id }, { open: OPEN_CONNECTION.includes(c.status), declined: c.status === 'denied' }) : undefined;
               return { ...c, canManage, ...(waitingOn ? { waitingOn } : {}), ...(answers ? { elicitationPolicy: answers } : {}),
                 ...(decision ? { avatarDecision: decision } : {}),
@@ -9030,12 +9042,12 @@ export class Gateway {
             const refreshed = cards.has(c.id) && CONNECTION_CARD.includes(c.status);
             return this.json(res, 200, { status: c.status === 'denied' || c.status === 'disconnected' ? 'denied' : 'needs_connection',
               connection: service.view(c), ...(refreshed ? { refreshed: true } : {}), detail: refreshed
-                ? `You already asked for this: the same request (${c.id}) is in this task’s Approval Requests${cards.get(c.id) === 'expired' ? ', asking again after its last sign-in did not finish' : ''}, now with your reason. Do not ask again; continue independent work, and the task resumes after sign-in.`
+                ? `You already asked for this: the same request (${c.id}) is in this task’s Approval requests${cards.get(c.id) === 'expired' ? ', asking again after its last sign-in did not finish' : ''}, now with your reason. Do not ask again; continue independent work, and the task resumes after sign-in.`
                 : c.offers?.length
-                ? `${await this.offeredText(c)} asked to allow it from this task’s Approval Requests: only they (or the Avatār they chose) decide. Continue independent work; the task resumes once it is allowed.`
+                ? `${await this.offeredText(c)} asked to allow it from this task’s Approval requests: only they (or the Avatār they chose) decide. Continue independent work; the task resumes once it is allowed.`
                 : c.reconnects
-                ? 'The account’s owner is asked to sign in again from this task’s Approval Requests; the account keeps working meanwhile. Continue independent work; the task resumes after sign-in.'
-                : 'A Connect button is available in this task’s Approval Requests. Continue independent work; the task resumes after sign-in.' });
+                ? 'The account’s owner is asked to sign in again from this task’s Approval requests; the account keeps working meanwhile. Continue independent work; the task resumes after sign-in.'
+                : 'A Connect button is available in this task’s Approval requests. Continue independent work; the task resumes after sign-in.' });
           }
           if (p === '/api/connections/connect' && method === 'POST') {
             const target = b.id ? (await service.get(org, String(b.id))) : undefined;
@@ -12417,7 +12429,7 @@ export class Gateway {
    */
   private async decideSpend(token: string, caller: ScopedToken, identity: CallerIdentity, request: any,
     decision: 'approve' | 'deny', opts: { always?: boolean;
-      /** An Avatār's one-sentence reason (avatar-calls.ts); ignored from anyone else. */
+      /** An Avatār's one-sentence reason (avatar-decisions.ts); ignored from anyone else. */
       reason?: unknown } = {}): Promise<{ status: number; body: Record<string, unknown> }> {
     const store = this.deps.store;
     if (!this.deps.paymentRegistry && !this.deps.payments) return { status: 503, body: { error: 'payments are unavailable' } };
@@ -12511,8 +12523,8 @@ export class Gateway {
    * - `GET|POST /api/tasks/:id/relay/requests {owner, why?}`: a task asks
    *   another person to let it use their relay (its own agent, or whoever may
    *   edit it);
-   * - `POST /api/relay/requests/:id/allow {always?}` | `/deny`: only the
-   *   relay's owner, or the Avatār they chose, decides.
+   * - `POST /api/relay/requests/:id/allow {always?, reason?}` | `/deny {reason?}`: only the
+   *   relay's owner, or the Avatār they chose, decides (reason: its one sentence).
    */
   private async relayRoute(req: http.IncomingMessage, res: http.ServerResponse, method: string, p: string,
     identity: CallerIdentity, token: string, authRecord: ScopedToken) {
@@ -12565,7 +12577,7 @@ export class Gateway {
       const body = await this.body(req);
       try {
         const request = await this.deps.api!.decideRelayRequest(authRecord, decide[1]!,
-          decide[2] === 'deny' ? (body.dismiss === true ? 'dismiss' : 'deny') : body.always === true ? 'always' : 'task');
+          decide[2] === 'deny' ? (body.dismiss === true ? 'dismiss' : 'deny') : body.always === true ? 'always' : 'task', body.reason);
         void this.relayHub?.recheckAll(request.taskId);
         return this.json(res, 200, request);
       } catch (error) { return failed(error); }

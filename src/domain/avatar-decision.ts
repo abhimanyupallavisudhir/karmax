@@ -1,5 +1,5 @@
 /** What a request's card shows of the Avatār called in to decide it (the GET
- * routes' `avatarDecision`, src/platform/avatar-calls.ts; task #1205). */
+ * routes' `avatarDecision`, src/platform/avatar-decisions.ts; task #1205). */
 export interface AvatarDecision {
   state: 'deciding' | 'approved' | 'denied' | 'stopped';
   avatarId: string;

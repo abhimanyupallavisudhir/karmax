@@ -15,7 +15,7 @@ const freshness = src.slice(src.indexOf('function beginAsyncElementRender('), sr
     await page.addScriptTag({ content: `
       const resourceReviewCache = new Map(), resourceInventoryCache = new Map(), resourceChoiceWrites = new Map(), asyncElementRenderEpoch = new WeakMap();
       const esc = (s) => String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;');
-      const formatBytes = String, toast = () => {};
+      const formatBytes = String, toast = () => {}, conceptTip = () => '';
       const view = {taskId:'task', stage:'review'};
       const items = ['Training dataset', 'Model weights', 'Application database'].map((name, i) => ({resource:{id:'r'+i,name,target:{kind:'path',path:'resources/'+i},publish:'review'},summary:{added:1200*i,modified:3,deleted:i,changedPaths:['train/part-1.parquet','train/part-2.parquet']}}));
       items.push({resource:{id:'same',name:'Unchanged',target:{kind:'path',path:'resources/same'},publish:'review'},summary:{added:0,modified:0,deleted:0,changedPaths:[]}});

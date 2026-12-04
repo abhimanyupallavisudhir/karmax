@@ -6442,7 +6442,8 @@ export class Store {
     // A question a person put aside ("Not now", wiki features/task-todos): off
     // For me, and kept off while the task waits on that same ask; asked again
     // (another question or deadline), it is an ask again.
-    if (ev.type === 'ask.dismissed') {
+    // …and one its asker withdrew or replaced (KarmaxApi.withdrawAsk): asks nobody now.
+    if (ev.type === 'ask.dismissed' || ev.type === 'ask.withdrawn') {
       if (ev.payload.wait) (await this.deleteInbox("taskId=? AND kind='escalated'", [task.id]));
       return;
     }
@@ -7592,8 +7593,8 @@ export class Store {
       for (const value of [`session:${taskId}:`, `sessionmeta:${taskId}:`, `turnsession:${taskId}#`, `turnsession:${taskId}:`, `turnresult:${taskId}:`, `task-create:${taskId}:`,
         `turnend:${taskId}:`, `view-conversation:${taskId}:`, `view-publication-fence:${taskId}:`, `resource-checkpoint:${taskId}:`, `resource-stamp:${taskId}:`, `resource-changes:${taskId}:`,
         `secretref:${taskId}:`,
-        // An Avatār called in to decide its requests (src/platform/avatar-calls.ts).
-        `avatar-call:${taskId}:`]) await this.kvDeletePrefix(value);
+        // An Avatār called in to decide its requests (src/platform/avatar-decisions.ts).
+        `avatar-decision:${taskId}:`]) await this.kvDeletePrefix(value);
     }
   
     });
@@ -10309,6 +10310,21 @@ export class Store {
   async pruneComputeHolds(now = Date.now()): Promise<number> {
     return Number((await this.db.prepare('DELETE FROM compute_holds WHERE COALESCE(closedAt, endsAt)<?')
       .run(now - 7 * 24 * 60 * 60_000)).changes ?? 0);
+  }
+
+  /** A task's usage rows, oldest first: each agent turn's reported tokens
+   * (`agent.tokens`) and each stretch of its computer (`world.*`). What a task
+   * cost to run (GET /api/tasks/:id/usage; the canary's per-run cost). */
+  async taskUsageRows(organizationId: string, taskId: string): Promise<Array<{ kind: string; provider: string; unit: string;
+    quantity: number; costMicros: number; startedAt: number; endedAt: number; metadata: Record<string, unknown> }>> {
+    const rows = (await this.db.prepare(`SELECT kind, provider, unit, quantity, costMicros, startedAt, endedAt, metadata FROM usage_events
+      WHERE organizationId=? AND taskId=? ORDER BY startedAt LIMIT 20000`).all(organizationId, taskId)) as Array<Record<string, unknown>>;
+    return rows.map((row) => {
+      let metadata: Record<string, unknown> = {};
+      try { metadata = JSON.parse(String(row.metadata ?? '{}')) ?? {}; } catch { /* unreadable metadata */ }
+      return { kind: String(row.kind), provider: String(row.provider ?? ''), unit: String(row.unit ?? ''), quantity: Number(row.quantity) || 0,
+        costMicros: Number(row.costMicros) || 0, startedAt: Number(row.startedAt), endedAt: Number(row.endedAt), metadata };
+    });
   }
 
   /** The task's latest booked managed usage on `provider`, per kind, within

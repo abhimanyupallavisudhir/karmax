@@ -13,7 +13,7 @@
 import { BRAND } from '../domain/brand.js';
 import { isParticipantKey, MAIN_AGENT, participantLabel } from '../domain/participants.js';
 import type { Store } from '../store/db.js';
-import { avatarDecision, readAvatarCall, type AvatarDecision, type RequestRef } from './avatar-calls.js';
+import { avatarDecision, readAvatarCall, type AvatarDecision, type RequestRef } from './avatar-decisions.js';
 import { actorPrincipal, legacyActor } from './identity.js';
 import type { ScopedToken } from './tokens.js';
 
@@ -40,10 +40,10 @@ export interface DecisionMaker {
   /** In words: "Ada Lovelace", "Task #1064's agent", "Avatār Bob", "tavya". */
   label: string;
   /** The task whose agent decided, for a link — for an Avatār called in to
-   * decide (avatar-calls.ts), the task it decided in. */
+   * decide (avatar-decisions.ts), the task it decided in. */
   taskId?: string;
   num?: number;
-  /** An Avatār's one-sentence reason (avatar-calls.ts). */
+  /** An Avatār's one-sentence reason (avatar-decisions.ts). */
   reason?: string;
 }
 
@@ -90,7 +90,7 @@ export async function withDecisionMaker<T extends Asking & { status?: string; re
   store: MakerStore, request: T): Promise<T & { decidedBy?: DecisionMaker; avatarDecision?: AvatarDecision }> {
   const ref = requestRef(request);
   const decidedBy = await decisionMaker(store, request.resolution?.by ?? request.withdrawn?.by, ref);
-  // An Avatār called in to decide it: deciding, what it decided, or that it stopped (avatar-calls.ts).
+  // An Avatār called in to decide it: deciding, what it decided, or that it stopped (avatar-decisions.ts).
   const called = ref && store.kvGet ? await avatarDecision(store as Pick<Store, 'kvGet' | 'getTask'>, ref, {
     open: request.status === 'pending', by: request.resolution?.by, declined: request.resolution?.action === 'deny' }) : undefined;
   return { ...request, ...(decidedBy ? { decidedBy } : {}), ...(called ? { avatarDecision: called } : {}) };

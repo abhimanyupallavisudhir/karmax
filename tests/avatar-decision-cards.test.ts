@@ -16,7 +16,7 @@ import { CredentialBroker } from '../src/autonomy/broker.js';
 import { VaultItems } from '../src/autonomy/vault-items.js';
 import { setPersonalAvatar } from '../src/platform/personal-owner.js';
 import { findFreePortFrom } from '../src/util/ports.js';
-import { avatarDecision, avatarTitle, oneLineReason, readAvatarCall, recordAvatarCall, recordAvatarDecision } from '../src/platform/avatar-calls.js';
+import { avatarDecision, avatarTitle, oneLineReason, readAvatarCall, recordAvatarCall, recordAvatarDecision } from '../src/platform/avatar-decisions.js';
 import { avatarDecisionWords } from '../src/domain/avatar-decision.js';
 import { requestAsks } from '../src/domain/task-asks.js';
 
@@ -26,7 +26,7 @@ import { requestAsks } from '../src/domain/task-asks.js';
  * by the Avatār" (or denied) with how far and its one-sentence reason, or that
  * it didn't decide (the request is the people's, as always, link kept) — on
  * every route that serves the request, and the asking agent is told which
- * task decided and why. Recorded beside the request (src/platform/avatar-calls.ts),
+ * task decided and why. Recorded beside the request (src/platform/avatar-decisions.ts),
  * so it survives restarts.
  */
 let directory: string;
@@ -179,10 +179,12 @@ describe('a request an Avatār decides', () => {
     await store.saveView(next.id, { taskId: next.id, title: next.title, workflow: 'just-do', stage: 'done', status: 'done', messages: [], actions: [], state: {} } as any);
     const stopped = await listed(janes.id, second);
     expect(stopped).toMatchObject({ status: 'pending', mayApprove: true, avatarDecision: { state: 'stopped', stopped: 'undecided', taskId: next.id } });
-    // Its end tells the asking task's open pages once.
-    await (api as any).avatarDecisionEnded(next.id);
-    await (api as any).avatarDecisionEnded(next.id);
-    expect((await store.eventsOfType(janes.id, 'avatar.decision-ended')).map((event) => event.payload)).toEqual([{ requestId: second, decisionTaskId: next.id }]);
+    // The sweep leaves it to people once (#1208), telling the asking task's open pages; the card keeps the link.
+    expect(await api.settleAvatarCalls()).toBe(1);
+    expect(await api.settleAvatarCalls()).toBe(0);
+    expect((await store.eventsOfType(janes.id, 'avatar.decision-missing')).map((event) => event.payload)).toMatchObject([{ subject: { kind: 'credential', id: second }, forkTaskId: next.id }]);
+    expect(await readAvatarCall(store, { taskId: janes.id, requestId: second })).toMatchObject({ taskId: next.id, ended: expect.any(Number) });
+    expect(await listed(janes.id, second)).toMatchObject({ avatarDecision: { state: 'stopped', stopped: 'undecided', taskId: next.id } });
     // Abhi still decides it himself, as he always could; the card then says he did, not the Avatār.
     expect((await call(await person('abhi', shop.id), 'POST', `/api/vault/requests/${second}/resolve`, { action: 'once' })).status).toBe(200);
     const byAbhi = await listed(janes.id, second);
@@ -202,6 +204,46 @@ describe('a request an Avatār decides', () => {
     expect(await listed(janes.id, asked.requestId)).toMatchObject({ status: 'pending', mayApprove: true,
       avatarDecision: { state: 'stopped', stopped: 'failed', error: 'the project is out of compute' } });
     expect((await store.eventsOfType(janes.id, 'avatar.decision-called'))[0]?.payload).toMatchObject({ requestId: asked.requestId, error: 'the project is out of compute' });
+  });
+});
+
+describe('an Avatār whose decision task fails, and a browsing relay it decides (with #1208’s follow-up)', () => {
+  it('a failed decision task is still deciding: called again, the card links the new task; failing twice, it is the people’s with the link kept', async () => {
+    await abhisAvatar();
+    const item = await VaultItems.personal(store, broker, 'abhi', directory).save({ type: 'api-key', label: 'Shipping key',
+      sharing: { decides: 'avatar' }, secrets: { secret: 'k' } });
+    const janes = await running('jane', 'Ship parcel 9');
+    const asked = (await call(await agent(janes.id, 'jane'), 'POST', '/api/vault/requests', { itemId: item.id, mode: 'use' })).body;
+    const [first] = await deciders();
+    const fail = (id: string) => store.saveView(id, { taskId: id, title: 't', workflow: 'just-do', stage: 'failed', status: 'failed', messages: [], actions: [], state: {} } as any);
+    await fail(first!.id);
+    // A failure is called again, so the card does not say "didn't decide" in between.
+    expect(await listed(janes.id, asked.requestId)).toMatchObject({ avatarDecision: { state: 'deciding', taskId: first!.id } });
+    expect(await api.settleAvatarCalls()).toBe(1);
+    const second = (await deciders()).find((task) => task.id !== first!.id)!;
+    expect(second.title).toBe(first!.title);
+    expect(await listed(janes.id, asked.requestId)).toMatchObject({ status: 'pending', avatarDecision: { state: 'deciding', taskId: second.id } });
+    await fail(second.id);
+    expect(await api.settleAvatarCalls()).toBe(1);
+    expect(await listed(janes.id, asked.requestId)).toMatchObject({ status: 'pending', mayApprove: true,
+      avatarDecision: { state: 'stopped', stopped: 'undecided', taskId: second.id } });
+    expect((await store.eventsOfType(janes.id, 'avatar.decision-called')).map((event) => event.payload.decisionTaskId)).toEqual([first!.id, second.id]);
+  });
+
+  it('a browsing relay a person’s Avatār decides: named for what it decides, deciding, then approved for this task with its reason', async () => {
+    const avatar = await abhisAvatar();
+    await store.kvSet('relay:settings:abhi', JSON.stringify({ sharing: { decides: 'avatar' } }));
+    const janes = await running('jane', 'Price check');
+    const asked = await api.requestRelay(janes.id, { owner: 'abhi', why: 'The shop blocks cloud servers.' });
+    expect(asked.status).toBe('pending');
+    const [decider] = await deciders();
+    expect(decider!.title).toBe(`Avatār: Let Jane’s task #${janes.num} use Abhimanyu’s computer to browse?`);
+    const item = async () => (await api.listTodos(await person('abhi', shop.id), janes.id)).items.find((todo) => todo.requestId === asked.requestId);
+    expect((await item())?.avatarDecision).toMatchObject({ state: 'deciding', taskId: decider!.id });
+    const decided = await call(await agent(decider!.id, 'abhi', `avatar:${avatar.id}`), 'POST', `/api/relay/requests/${asked.requestId}/allow`,
+      { reason: 'Jane’s price check needs a home connection.' });
+    expect(decided.status).toBe(200);
+    expect((await item())?.avatarDecision).toMatchObject({ state: 'approved', scope: 'for this task', reason: 'Jane’s price check needs a home connection.', taskId: decider!.id });
   });
 });
 

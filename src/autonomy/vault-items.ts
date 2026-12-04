@@ -182,8 +182,10 @@ export interface CredentialAccessRequest {
    *  (or send the reset code as a follow-up), then grant to let it retry. */
   kind?: 'access' | 'reset';
   why?: string;
-  status: 'pending' | 'granted' | 'denied';
+  /** `withdrawn`: the task that asked took it back (withdraw_ask): nobody decides it any more. */
+  status: 'pending' | 'granted' | 'denied' | 'withdrawn';
   resolution?: { action: 'once' | 'task' | 'always' | 'deny'; by: string; at: number };
+  withdrawn?: { by: string; at: number; reason: string };
   /** Ignored by a person: it no longer notifies anyone, but stays pending. */
   dismissed?: { by: string; at: number };
   /** Whom it asks, when its parent named them (sub-task-asks.ts); absent ⇒
@@ -1605,6 +1607,21 @@ export class VaultItems {
       for (const req of ignored)
         (await this.store.appendAudit({ principalId: by, action: 'vault.request.dismissed', detail: { requestId: req.id, taskId } }));
       return ignored;
+    });
+  }
+
+  /** The task that asked takes a pending request back: it asks nobody any more and can no longer be granted. */
+  async withdraw(requestId: string, by: string, reason: string): Promise<CredentialAccessRequest | undefined> {
+    return this.store.transaction(async () => {
+      await this.lockVault();
+      const all = (await this.requests());
+      const request = all.find((r) => r.id === requestId);
+      if (!request || request.status !== 'pending') return request;
+      request.status = 'withdrawn';
+      request.withdrawn = { by, at: Date.now(), reason };
+      (await this.saveRequests(all));
+      (await this.store.appendAudit({ principalId: by, action: 'vault.request.withdrawn', detail: { requestId, taskId: request.taskId, reason } }));
+      return request;
     });
   }
 

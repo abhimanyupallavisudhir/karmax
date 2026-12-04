@@ -4,7 +4,7 @@
  * it decided and why, in one sentence.
  *
  * Kept beside the request, under the asking task and the request's id
- * (`avatar-call:<task>:<request>`, deleted with the task), rather than in each kind's own record
+ * (`avatar-decision:<task>:<request>`, deleted with the task), rather than in each kind's own record
  * (permission, authorization, vault, app connection, app question, payment):
  * it is written by the platform when it calls the Avatār in, and by the
  * Avatār's own decision, never by the request's store, so neither write can
@@ -34,7 +34,7 @@ export interface AvatarCall {
   error?: string;
   /** What it decided, recorded by its own decision (recordAvatarDecision). */
   decided?: { action: string; reason?: string; at: number };
-  /** When its task ended (markAvatarCallEnded): the asking task's pages were told once. */
+  /** When the sweep left the request to people (markAvatarCallEnded, KarmaxApi.settleAvatarCalls). */
   ended?: number;
 }
 
@@ -47,7 +47,7 @@ export const AVATAR_REASON_ASK = 'In the body of your decision, add "reason": on
 /** A request, by the task that asked and its own id. */
 export interface RequestRef { taskId: string; requestId: string }
 /** Where a task's calls live: deleted with it (Store.deleteProjectTasks). */
-export const avatarCallPrefix = (taskId: string) => `avatar-call:${taskId}:`;
+export const avatarCallPrefix = (taskId: string) => `avatar-decision:${taskId}:`;
 const key = (ref: RequestRef) => `${avatarCallPrefix(ref.taskId)}${ref.requestId}`;
 /** One reason, one line: what the card's tooltip and the agent's note carry. */
 export const AVATAR_REASON_MAX = 280;
@@ -79,7 +79,7 @@ export async function recordAvatarCall(store: CallStore, call: Omit<AvatarCall, 
   }));
 }
 
-/** Its task ended: true the first time, so the asking task's pages are told once. */
+/** The Avatār did not decide and the request went to people: true the first time. */
 export async function markAvatarCallEnded(store: CallStore, ref: RequestRef): Promise<boolean> {
   const next = await update(store, ref, (current) => current && !current.ended ? { ...current, ended: Date.now() } : undefined);
   return !!next;
@@ -151,8 +151,11 @@ export async function avatarDecision(store: Pick<Store, 'kvGet' | 'getTask'>, re
   // Someone else decided (or it was withdrawn): the card says who; the Avatār has nothing to add.
   if (!request.open) return undefined;
   if (call.error) return { ...base, state: 'stopped', stopped: 'failed', error: call.error };
+  // Its task ended undecided: done or cancelled (people decide from here), gone, or
+  // left to people by the sweep after failing twice. A first failure is called
+  // again on a computer (KarmaxApi.settleAvatarCalls), so it is still deciding.
   const status = task?.lastView?.status;
-  if (!call.taskId || !task || status === 'done' || status === 'failed' || status === 'cancelled')
+  if (call.ended || !call.taskId || !task || status === 'done' || status === 'cancelled')
     return { ...base, state: 'stopped', stopped: 'undecided' };
   return base;
 }

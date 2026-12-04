@@ -735,6 +735,7 @@
   "tests/review-info-turns-workflow.test.ts": 16.1,
   "tests/review-reattach.browser.test.ts": 6.1,
   "tests/review-video.browser.test.ts": 6.9,
+  "tests/reviewer-fork-across-projects.test.ts": 10,
   "tests/role-defaults.test.ts": 1,
   "tests/roles.test.ts": 0.2,
   "tests/row-asks-live.browser.test.ts": 3.4,

@@ -1,6 +1,6 @@
 import type { TaskView } from '../domain/types.js';
 import type { Store } from '../store/db.js';
-import { avatarDecision, type AvatarDecision } from './avatar-calls.js';
+import { avatarDecision, type AvatarDecision } from './avatar-decisions.js';
 
 const WAITING = new Set(['pending_approval', 'needs_funding']);
 
@@ -19,7 +19,7 @@ export async function withSpendResolutions(
   const ids = [...new Set((actions ?? []).map((action) => action.requestId).filter((id): id is string => !!id))];
   if (!actions || !ids.length) return view;
   const resolved = new Map<string, 'approved' | 'denied'>();
-  // An Avatār called in to decide it (a person's card whose owner lets their Avatār decide, avatar-calls.ts).
+  // An Avatār called in to decide it (a person's card whose owner lets their Avatār decide, avatar-decisions.ts).
   const avatars = new Map<string, AvatarDecision>();
   for (const id of ids) {
     const request = await store.getPaymentSpendRequest(id);

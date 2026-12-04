@@ -1,4 +1,4 @@
-// An Avatār at work on a request (task #1205, src/platform/avatar-calls.ts):
+// An Avatār at work on a request (task #1205, src/platform/avatar-decisions.ts):
 // one compact chip wherever the request shows — deciding, what it decided and
 // how far, or that it stopped — linked to the task it decides in, its reason
 // an ⓘ (hover, or a tap on a phone), never a paragraph.

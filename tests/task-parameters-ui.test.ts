@@ -31,6 +31,7 @@ const paramsSection = new Function(
   'policyTip',
   'agentAuthorityHtml',
   'mainAuthorityParams',
+  'conceptTip',
   `${source}; return paramsSection;`,
 )(
   () => ({ params: { prompt: 'Ship the retained configuration' } }),
@@ -53,6 +54,7 @@ const paramsSection = new Function(
   () => '',
   () => '',
   () => ({ html: '', summary: '' }),
+  () => '',
 ) as (view: Record<string, unknown>) => string;
 
 describe('completed task parameters', () => {

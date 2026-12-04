@@ -55,7 +55,8 @@ export interface ServiceConnection {
   taskId?: string;
   role?: string;
   why?: string;
-  status: 'requested' | 'connecting' | 'active' | 'expired' | 'denied' | 'disconnected';
+  /** `withdrawn`: the task that asked took the request back (withdraw_ask) before anyone connected it. */
+  status: 'requested' | 'connecting' | 'active' | 'expired' | 'denied' | 'disconnected' | 'withdrawn';
   createdAt: number;
   updatedAt: number;
   accountId?: string;
@@ -86,6 +87,8 @@ export interface ServiceConnection {
   notifiedAt?: number;
   /** An open request a person ignored: it no longer notifies anyone, but stays open. */
   dismissed?: { by: string; at: number };
+  /** Taken back by the task that asked (status `withdrawn`). */
+  withdrawn?: { by: string; at: number; reason: string };
   /** The last sign-in that ended without an account: it timed out, or the
    *  person came back from the provider with an error (in plain words). The
    *  card stays, to try again; cleared once the connection is active. */

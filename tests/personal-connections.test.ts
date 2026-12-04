@@ -209,7 +209,7 @@ describe('a person’s own app account', () => {
     const [chosen, role, , prompt, , opts] = called.mock.calls[0]! as any[];
     expect(chosen.id).toBe(avatar);
     expect(role).toBe('decide');
-    expect(opts).toEqual({ person: 'abhi' });
+    expect(opts).toEqual({ person: 'abhi', subject: { kind: 'connection', id: second } });
     expect(prompt).toContain(`POST /api/connections/${second}/allow?organizationId=${org}`);
     const decided = await call(fork, 'POST', `/api/connections/${second}/allow?organizationId=${org}`, { account: id });
     expect(decided.body).toMatchObject({ status: 'active', grantedBy: `avatar:${avatar}` });
@@ -233,7 +233,7 @@ describe('a person’s own app account', () => {
     expect(await chosen.judge()).toBe(avatar);
     expect(await chosen.call({ id: 'el_1', request: { mode: 'form', message: 'Archive?', requestedSchema: { type: 'object', properties: {} } },
       source: { label: 'Gmail', server: 'mail.example' }, tool: 'archive' } as any)).toBe(true);
-    expect(called.mock.calls[0]![5]).toEqual({ person: 'abhi' });
+    expect(called.mock.calls[0]![5]).toEqual({ person: 'abhi', subject: { kind: 'elicitation', id: 'el_1' } });
   });
 });
 

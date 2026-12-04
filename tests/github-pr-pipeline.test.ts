@@ -2678,7 +2678,9 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     expect(await handle.result()).toMatchObject({ stage: 'done', sha: prs[0].merge_commit_sha });
   }, 120_000);
 
-  it('v1.14 bounds transient GitHub errors and lets a Merge wait follow-up return to Do', async () => {
+  // #1230: GitHub errors back off for hours instead of holding a person after
+  // three, and that wait takes a follow-up, which returns the task to Do.
+  it('v1.14 backs off transient GitHub errors and lets a follow-up during the backoff return to Do', async () => {
     const repo = await repoWithOrigin('github-error-recovery');
     const project = (await h.store.createProject('GitHub error recovery', { repos: [repo], remote: 'pr' }));
     const connection = (await h.store.upsertGitConnection({ organizationId: project.organizationId!, provider: 'github',
@@ -2705,8 +2707,9 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     await handle.signal('confirm');
     await expect.poll(async () => {
       const current = await view(handle);
-      return `${current.stage}/${current.status}/${current.waitingFor?.kind}/${current.actions.map((action: any) => action.name).join(',')}`;
-    }, { timeout: 30_000 }).toMatch(/merge\/waiting\/human\/.*followUp/);
+      return `${current.stage}/${current.status}/${current.waitingFor?.kind}/${current.actions.map((action: any) => action.name).join(',')}`
+        + `/${/Trying again in \d+ s \(attempt [4-9]\)/.test(current.waitingFor?.detail ?? '')}`;
+    }, { timeout: 30_000 }).toBe('merge/waiting/github/followUp,cancel/true');
 
     mergeHttpStatus = undefined;
     await handle.signal('followUp', { id: 'repair-github', role: 'user', text: 'Retry from Do after the GitHub outage.', ts: Date.now() }, 'do');
