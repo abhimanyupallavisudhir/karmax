@@ -213,8 +213,9 @@ describeIf('sign-in handover', () => {
     await popup.locator('#give-task').selectOption(value!);
     await popup.locator('#give-scope').selectOption(scope);
     if (shotName) await popup.locator('body').screenshot({ path: path.join(SHOTS ?? dir, `${shotName}.png`) }).catch(() => {});
-    await popup.locator('#give-go').click();
-    await popup.waitForTimeout(1200);
+    // Chrome's prompt may close the popup during or right after the click: from here on, nothing waits on the popup.
+    await popup.locator('#give-go').click().catch((error) => { if (!popup.isClosed()) throw error; });
+    await new Promise((resolve) => setTimeout(resolve, 1200));
     // Chrome's prompt belongs to the browser window; inspecting the popup can open a DevTools window that takes the keyboard.
     const browserWindow = windows().find((w) => / - (Google Chrome|Chromium)/.test(w) && !w.split(':')[1]!.startsWith('DevTools'))?.split(':')[0];
     if (browserWindow) x('windowfocus', '--sync', browserWindow);
