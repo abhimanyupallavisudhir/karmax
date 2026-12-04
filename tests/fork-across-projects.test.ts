@@ -8,6 +8,7 @@ import { KarmaxApi } from '../src/platform/api.js';
 import { TokenAuthority } from '../src/platform/tokens.js';
 import { AppGrants, sessionCapabilities } from '../src/auth/app-grants.js';
 import { stubGateway } from './helpers/stub-gateway.js';
+import { personGrantNow } from '../src/platform/task-authority.js';
 
 /**
  * A person's API token is narrowed to the project of the route they called
@@ -137,18 +138,122 @@ describe('starting a fork whose authorization does not reach its source', () => 
     (await f.store.close());
   });
 
-  it('judges another agent by its own authority', async () => {
+  it('judges another agent by the Authorization it names, and gives one that names none the project it forks from', async () => {
     const f = (await fixture());
     const token = (await f.routeToken('owner', f.target.id));
     const called = (own?: string[]) => ({ prompt: 'continue here',
       'agent:agent-1': { provider: 'mock', resumeFrom: { taskId: f.task.id, role: 'do' },
         ...(own ? { authority: { authorization: authorization(...own) } } : {}) } });
     await expect(f.api.createTask(token, { projectId: f.target.id, authorization: authorization(f.target.id, f.source.id),
-      params: called([f.target.id]) })).rejects.toThrow('Add project "Pramana" to the Agent 1’s Authorization');
-    await expect(f.api.createTask(token, { projectId: f.target.id, authorization: authorization(f.target.id),
-      params: called() })).rejects.toThrow('Add project "Pramana" to this task’s Authorization');
+      params: called([f.target.id]) })).rejects.toThrow('Add project "Pramana" to the Agent 1’s Authorization to fork #1, or leave it unset');
+    // Named none: it gets the task's, plus the project it forks from; the task does not.
+    const plain = (await f.api.createTask(token, { projectId: f.target.id, authorization: authorization(f.target.id), params: called() }));
+    expect((plain.params._authorization as any).projectIds).toEqual([f.target.id]);
+    expect((plain.params._agentAuthorization as any)['agent-1']).toMatchObject({ level: 'developer', scope: 'projects',
+      projectIds: [f.target.id, f.source.id], principal: 'user:owner' });
     expect((await f.api.createTask(token, { projectId: f.target.id, authorization: authorization(f.target.id),
       params: called([f.target.id, f.source.id]) })).params.draft).toBe(false);
+    (await f.store.close());
+  });
+});
+
+/**
+ * A Reviewer (or Responder, or agent called in) that forks an agent of another
+ * project — the organization's CEO reviewing the tasks it makes in the
+ * organization's projects — acts with an authority of its own: the task's,
+ * plus the project it forks from, granted by whoever set it up and re-checked
+ * every turn. The task's own agent is not given that project (#1219, #1221
+ * were given Maintainer in the CEO project only so their Reviewer could fork
+ * the CEO).
+ */
+describe('a Reviewer that forks an agent of another project', () => {
+  const review = (taskId: string) => ({ layers: [{ kind: 'agent', live: true, resumeFrom: { role: 'do', taskId } }] });
+  const authorization = (...projectIds: string[]) => ({ level: 'maintainer', scope: 'projects' as const, projectIds });
+  /** The token a turn of `participant` mints from what the task stores (activities/core.ts turnAuthority). */
+  const turnToken = async (f: Awaited<ReturnType<typeof fixture>>, taskId: string, participant: string) => {
+    const params = (await f.store.getTask(taskId))!.params;
+    const stored = (participant === 'do' ? params._authorization : (params._agentAuthorization as any)?.[participant]) as {
+      scope?: string; projectIds?: string[]; capabilities: string[]; delegationId?: string; principal?: string };
+    return (await f.tokens.mint({ taskId, profileId: 'maintainer', role: participant === 'do' ? 'do' : 'confirm', participant,
+      principal: stored.principal ?? 'user:owner', projectIds: stored.scope === 'projects' ? stored.projectIds : undefined,
+      organizationId: 'org_personal', audience: 'karmax-platform', delegationId: stored.delegationId,
+      ceiling: stored.capabilities, grantorCaps: stored.capabilities } as any)).token;
+  };
+  const reads = async (f: Awaited<ReturnType<typeof fixture>>, token: string) =>
+    (await f.tokens.check(token, 'task:conversation:read', { taskId: f.task.id })).ok;
+  /** The CEO's own turn token: an organization-wide agent bearer acting for its person. */
+  const ceoToken = async (f: Awaited<ReturnType<typeof fixture>>) => {
+    const held = (await f.authorization.capabilities('user:owner', f.source.id, 'org_personal'));
+    return (await f.tokens.mint({ taskId: f.task.id, profileId: 'maintainer', role: 'do', participant: 'do', principal: 'user:owner',
+      organizationId: 'org_personal', ceiling: held, grantorCaps: held } as any)).token;
+  };
+
+  it('starts a task the CEO makes with only its own project, the Reviewer holding the CEO project', async () => {
+    const f = (await fixture());
+    const task = (await f.api.createTask((await ceoToken(f)), { projectId: f.target.id, title: 'Work',
+      authorization: authorization(f.target.id), params: { prompt: 'work', confirm: review(f.task.id) } }));
+    expect(task.params.draft).toBe(false);
+    expect((task.params._authorization as any)).toMatchObject({ scope: 'projects', projectIds: [f.target.id] });
+    expect((task.params._agentAuthorization as any).confirm).toMatchObject({ level: 'maintainer', scope: 'projects',
+      projectIds: [f.target.id, f.source.id], principal: 'user:owner' });
+    // The Reviewer's turns read the CEO's conversation; the task's own agent's do not.
+    expect(await reads(f, (await turnToken(f, task.id, 'confirm')))).toBe(true);
+    expect(await reads(f, (await turnToken(f, task.id, 'do')))).toBe(false);
+    (await f.store.close());
+  });
+
+  it('starts it for a person who may read the source too, and queues a draft of it', async () => {
+    const f = (await fixture());
+    const token = (await f.routeToken('owner', f.target.id));
+    const started = (await f.api.createTask(token, { projectId: f.target.id, authorization: authorization(f.target.id),
+      params: { prompt: 'work', confirm: review(f.task.id) } }));
+    expect((started.params._agentAuthorization as any).confirm.projectIds).toEqual([f.target.id, f.source.id]);
+    const draft = (await f.api.createTask(token, { projectId: f.target.id, draft: true, authorization: authorization(f.target.id),
+      params: { prompt: 'work', confirm: review(f.task.id) } }));
+    const queued = (await f.api.queueTask(token, draft.id));
+    expect(queued.params.draft).toBe(false);
+    expect(((await f.store.getTask(draft.id))!.params._agentAuthorization as any).confirm.projectIds).toEqual([f.target.id, f.source.id]);
+    expect(((await f.store.getTask(draft.id))!.params._authorization as any).projectIds).toEqual([f.target.id]);
+    (await f.store.close());
+  });
+
+  it('re-checks every turn: once its setter loses the source project, the Reviewer acts with nothing of it', async () => {
+    const f = (await fixture());
+    const task = (await f.api.createTask((await f.routeToken('owner', f.target.id)), { projectId: f.target.id,
+      authorization: authorization(f.target.id), params: { prompt: 'work', confirm: review(f.task.id) } }));
+    const stored = (task.params._agentAuthorization as any).confirm;
+    // What turnAuthority grants a turn of the Reviewer now (activities/core.ts).
+    const now = async () => personGrantNow(f.authorization, stored, f.target.id, stored.capabilities, f.store);
+    expect(await now()).toContain('task:conversation:read');
+    (await f.authorization.revoke('system:test', 'user:owner', projectScope(f.source.id)));
+    expect(await now()).toEqual([]);
+    (await f.store.close());
+  });
+
+  it('refuses someone who cannot read the source project, saying who can fix it', async () => {
+    const f = (await fixture());
+    const create = async () => f.api.createTask((await f.routeToken('dev', f.target.id)), { projectId: f.target.id,
+      authorization: { level: 'developer', scope: 'projects', projectIds: [f.target.id] }, params: { prompt: 'work', confirm: review(f.task.id) } });
+    await expect(create()).rejects.toThrow('You can’t fork #1: its conversation is in project "Pramana", which you can’t read. An administrator of this organization can give you access to "Pramana"');
+    expect((await f.store.listTasks(f.target.id))).toEqual([]);
+    (await f.store.close());
+  });
+
+  it('refuses an agent that names an Authorization without the source project, as it chose', async () => {
+    const f = (await fixture());
+    const layer = { kind: 'agent', resumeFrom: { role: 'do', taskId: f.task.id },
+      authority: { authorization: authorization(f.target.id) } };
+    await expect(f.api.createTask((await ceoToken(f)), { projectId: f.target.id, authorization: authorization(f.target.id),
+      params: { prompt: 'work', confirm: { layers: [layer] } } }))
+      .rejects.toThrow('Add project "Pramana" to the Reviewer’s Authorization to fork #1, or leave it unset');
+    (await f.store.close());
+  });
+
+  it('still needs the task’s own Authorization to reach the source when its main agent forks it', async () => {
+    const f = (await fixture());
+    await expect(f.api.createTask((await ceoToken(f)), { projectId: f.target.id, authorization: authorization(f.target.id),
+      params: { prompt: 'work', 'agent:do': { resumeFrom: { taskId: f.task.id, role: 'do' } } } }))
+      .rejects.toThrow('Add project "Pramana" to this task’s Authorization to fork #1');
     (await f.store.close());
   });
 });

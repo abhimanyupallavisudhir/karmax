@@ -2895,10 +2895,11 @@ function previousGrantsSummary(task) {
 // hidden: the grants land in the same controls the user would otherwise fill by
 // hand, so what will be granted stays visible and editable, and it is persisted
 // exactly like a manual selection.
-// A fork source or a dependency in another project also needs that project
-// (`af-other-project`): the fork's agent reads the source conversation with the
-// task's own grants, and an armed task watches its dependency; either is refused
-// at Run without it. It is added while such a task is chosen (removed again with
+// A main agent's fork source or a dependency in another project also needs
+// that project (`af-other-project`): the fork's agent reads the source
+// conversation with the task's own grants, and an armed task watches its
+// dependency; either is refused at Run without it. (Another agent's fork gets
+// the project itself: KarmaxApi.withForkReach.) It is added while such a task is chosen (removed again with
 // the last one, unless the user had it already), and kept, with the task's own
 // project, when a fork source's grants are applied.
 function wireResumeReauthorization(root, host) {
@@ -3970,12 +3971,16 @@ function wireAgentBox(box) {
   const sessionInput = box.querySelector('.af-resume-session');
   const uploadInput = box.querySelector('.af-resume-upload input');
   const uploaded = box.querySelector('.af-resume-uploaded');
+  // Only the main agent's fork acts as the task: its source's project, grants
+  // and completion are the task's business. Another agent (a Reviewer forking
+  // the CEO) is given the source's project itself, never the task (#1222).
+  const mainAgent = ['do', 'unified'].includes(box.dataset.agent ?? '');
   const syncForkState = () => {
     if (panel) panel.hidden = !enabled?.checked;
     // The re-authorize option needs a host with grant controls (task form / task
     // page); elsewhere the chip stays a plain label.
     const option = chosen?.querySelector('.af-resume-reauth');
-    if (option) option.hidden = !box.closest('[data-reauthorize-host]');
+    if (option) option.hidden = !mainAgent || !box.closest('[data-reauthorize-host]');
     box.closest('[data-dependency-host]')?._syncForkDependencies();
   };
   // "Re-authorize previous grants?" belongs to the agent box but acts on the
@@ -4041,6 +4046,7 @@ function wireAgentBox(box) {
   box.addEventListener('change', releaseModel, { signal });
   // Dropping the source also withdraws the grants, project and model it brought along.
   const withdrawReauthorize = () => {
+    if (!mainAgent) return;
     if (chosen?.querySelector('.af-resume-reauthorize')?.checked) announceReauthorize(false);
     box.dispatchEvent(new CustomEvent('af-other-project', { bubbles: true, detail: { enabled: false } }));
   };
@@ -4049,6 +4055,7 @@ function wireAgentBox(box) {
   // the source's grants and waiting for it — both still optional. A source that
   // failed or was cancelled may never succeed, so the fork does not wait on it.
   const applyForkDefaults = (task) => {
+    if (!mainAgent) return;
     box.dispatchEvent(new CustomEvent('af-other-project', { bubbles: true, detail: { enabled: true, projectId: task.projectId } }));
     const reauthorize = chosen.querySelector('.af-resume-reauthorize');
     if (reauthorize && !chosen.querySelector('.af-resume-reauth')?.hidden) {
@@ -10924,7 +10931,8 @@ function wireDepPicker(values, selfId) {
     root._syncForkDependencies = () => {
       const ids = selectedDepIds();
       root.querySelectorAll('.af-resume-add-dependency').forEach((input) => {
-        input.closest('.af-resume-dependency').hidden = input.dataset.taskId === selfId;
+        input.closest('.af-resume-dependency').hidden = input.dataset.taskId === selfId
+          || !['do', 'unified'].includes(input.closest('.agent-field')?.dataset.agent ?? '');
         input.checked = ids.includes(input.dataset.taskId);
       });
     };
