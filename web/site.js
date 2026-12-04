@@ -196,7 +196,7 @@
       ['level', 'Permission level', 'A named set of permissions, such as Developer or Maintainer, given to people and to tasks alike.', 'role'],
       ['capability', 'Capability', 'One permission inside a level, such as task:create. Requests name them when a level isn’t enough.', 'capability id'],
       ['team', 'Team', 'A named group of people that can be given access, asked or set to review as one, e.g. @team:leaders.'],
-      ['autonomous', 'Autonomous project', 'Nobody is asked: a CEO plans the work, agents answer and review, and an Avatār decides requests within a budget.'],
+      ['autonomous', 'Autonomous project', 'Nobody is asked: a co-ordinator (CEO) plans the work, agents answer and review, and an Avatār decides requests within a budget.'],
       ['early-access', 'Early access', 'New features reach organizations that turned this on first, then everyone. They may still change.', 'feature flags'],
     ]],
     ['What agents can use', [
