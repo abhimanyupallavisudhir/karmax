@@ -188,7 +188,7 @@ describe.skipIf(!haveOpenCode)('an OpenCode turn whose model request the provide
       expect(ended.waiting, `the turn was still waiting after ${ended.ms} ms`).toBeUndefined();
       expect(ended.error).toBeInstanceOf(ModelRequestStalled);
       expect((ended.error as Error).message).toMatch(
-        /^OpenRouter sent nothing for 3 seconds on a model request, and again when it was retried, so the agent stopped waiting\. Retry continues where it left off/);
+        /^OpenRouter sent nothing for 3 seconds on a model request, and again when it was retried\./);
       // The request and its one retry; OpenCode alone would have sent six.
       expect(requests).toBe(2);
     }, 90_000);
@@ -205,8 +205,12 @@ describe.skipIf(!haveOpenCode)('an OpenCode turn whose model request the provide
   }, 90_000);
 });
 
+// Since task #1250 a stalled request is a provider outage like a 502: the
+// activity does not retry it at once (the stall guard already did), the
+// workflow waits it out (tests/provider-outage.test.ts), and the next turn
+// continues the stopped session rather than starting the turn over.
 describe('a turn whose model request stalled', () => {
-  it('stops for a person with the plain message: no blind retry, no Resolve agent', async () => {
+  it('fails as a provider outage, waited out by the workflow, and the next turn continues its session', async () => {
     const { makeCoreActivities } = await import('../src/activities/core.js');
     const { ProfileResolver } = await import('../src/agent/profiles.js');
     const { Store } = await import('../src/store/db.js');
@@ -221,17 +225,42 @@ describe('a turn whose model request stalled', () => {
     const worlds = new WorldRegistry();
     worlds.register({ kind: 'worktree', async create() { throw new Error('unused'); }, async open() { return world; }, async destroy() {} } as any);
     const stalled = new ModelRequestStalled('OpenRouter', 300_000, 'Provider response headers timed out after 300000ms');
-    const adapters = new Map([['mock', { provider: 'mock', runTurn: async () => { throw stalled; } }]]) as any;
+    const heard: { session?: string; texts: string[] }[] = [];
+    let fail = true;
+    const adapters = new Map([['mock', { provider: 'mock', runTurn: async (input: any, ctx: any) => {
+      heard.push({ session: input.session, texts: input.messages.slice(input.deliveredMessages ?? 0).map((m: any) => m.text) });
+      if (fail) { await ctx.onSession?.('sess-stalled'); throw stalled; }
+      return { termination: { kind: 'success' }, session: input.session ?? 'sess-new', output: 'done' };
+    } }]]) as any;
     const core = makeCoreActivities({ store, worlds, adapters, profiles: new ProfileResolver(store, 'mock') });
+    const task = { taskId: 'stalled-task', projectId: 'project', title: 'Fix', prompt: 'fix it', project: {}, workflow: 'software-dev' };
+    const asked = { id: 'm0', role: 'user', text: 'fix it', ts: 0 };
     try {
-      const error = await core.runAgentTurn({
-        taskId: 'stalled-task', role: 'do', worldHandle: handle,
-        messages: [{ id: 'm0', role: 'user', text: 'fix it', ts: 0 }],
-        task: { taskId: 'stalled-task', projectId: 'project', title: 'Fix', prompt: 'fix it', project: {}, workflow: 'software-dev' },
-      } as any).then(() => undefined, (caught) => caught);
-      expect(error).toMatchObject({ type: 'agent-stalled', nonRetryable: true });
+      const error = await core.runAgentTurn({ taskId: 'stalled-task', role: 'do', worldHandle: handle, messages: [asked], task } as any)
+        .then(() => undefined, (caught) => caught);
+      expect(error).toMatchObject({ type: 'agent-infra', nonRetryable: true, details: [{ outage: 'provider', reason: 'no answer for 5 minutes' }] });
       expect(error.message).toBe(stalled.message);
-      expect(error.message).toMatch(/^OpenRouter sent nothing for 5 minutes on a model request, and again when it was retried, so the agent stopped waiting\. Retry continues where it left off; if this happens again, OpenRouter may be down: try later or choose another model\./);
+      expect(error.message).toMatch(/^OpenRouter sent nothing for 5 minutes on a model request, and again when it was retried\./);
+
+      // The workflow's retry after its wait: the same agent, from the session it
+      // started from (none: the first turn), with a person's message that ended
+      // the wait. It continues the stalled session with a notice and that message,
+      // not the turn's input again.
+      fail = false;
+      const said = { id: 'm1', role: 'user', text: 'any news?', ts: 1 };
+      const result = await core.runAgentTurn({ taskId: 'stalled-task', role: 'do', worldHandle: handle, messages: [asked, said], task } as any);
+      expect(heard[1]!.session).toBe('sess-stalled');
+      expect(heard[1]!.texts).toHaveLength(2);
+      expect(heard[1]!.texts[0]).toMatch(/^\(This turn was interrupted mid-run because the model provider was unavailable \(no answer for 5 minutes\); tavya waited and is continuing it\./);
+      expect(heard[1]!.texts[1]).toBe('any news?');
+      // Both messages count as read: neither is handed to the next turn again.
+      expect(result.delivered).toBe(2);
+      // Continued once: a later turn starts as usual.
+      const later = await core.runAgentTurn({ taskId: 'stalled-task', role: 'do', worldHandle: handle, messages: [asked, said],
+        session: 'sess-stalled', deliveredMessages: 2, task } as any);
+      expect(later.output).toBe('done');
+      expect(heard[2]!.texts).toEqual([]);
+      expect(await store.eventsOfType('stalled-task', 'turn.resumed')).toHaveLength(1);
     } finally {
       await new Promise((resolve) => setTimeout(resolve, 100));
       await store.close();

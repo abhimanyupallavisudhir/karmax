@@ -1,5 +1,6 @@
 import { ActivityFailure, ApplicationFailure, TimeoutFailure } from '@temporalio/workflow';
 import { classifyLimitError, type LimitClassification, type ProviderFailureMetadata } from '../agent/limits.js';
+import { PROVIDER_OUTAGE } from '../domain/escalation.js';
 
 /**
  * Turn-failure taxonomy (SPEC §5.2). `runAgentTurn` tags what it throws so the
@@ -8,13 +9,17 @@ import { classifyLimitError, type LimitClassification, type ProviderFailureMetad
  *
  *   'agent-infra'  transport/stream death — retryable; Temporal re-runs the
  *                  turn, and the next attempt resumes the interrupted session
- *                  from heartbeat details (a "continue", not a re-run)
+ *                  from heartbeat details (a "continue", not a re-run).
+ *                  With details `{outage: 'provider', reason}` the model
+ *                  provider was unavailable: non-retryable here, the harness
+ *                  having retried the request; the workflow waits
+ *                  PROVIDER_WAIT_MS and continues the session (`providerOutage`)
  *   'agent-limit'  usage/session/billing limit — non-retryable; typed metadata in
  *                  details tells account leasing whether to rotate/park/escalate
  *   'agent-policy' provider safety rejection — non-retryable, task-local human escalation
- *   'agent-stalled' the model provider sent nothing through a request and its
- *                  retry — non-retryable, task-local human escalation (Retry
- *                  continues the session)
+ *   'agent-stalled' (recorded before task #1250) the model provider sent
+ *                  nothing through a request and its retry; now a provider
+ *                  outage ('agent-infra' above), waited out like the others
  *   'agent-error'  everything else — non-retryable; the Resolve path
  *   'world-infra'  cloud world create/connect transport failure — retryable;
  *                  setup uses the same outage backoff instead of Resolve
@@ -72,6 +77,52 @@ export function limitFailureClassification(err: unknown): LimitClassification | 
  * then escalate to a human once the schedule is exhausted.
  */
 export const INFRA_BACKOFF_MS = [30_000, 60_000, 120_000, 300_000, 600_000] as const;
+
+/**
+ * How a turn waits out its model provider being unavailable (a 5xx, 529
+ * overloaded, OpenRouter's `provider_unavailable`, a dropped provider stream,
+ * a request left silent: agent/limits.ts modelProviderUnavailable), each wait then
+ * continuing the same session: 1, 5, 15 and 30 minutes, ±20%, then a person.
+ *
+ * Why these: every harness has already retried the request itself before the
+ * turn fails (Claude Code up to ten times, OpenCode and Codex five, over a
+ * minute or two), so a retry seconds later is wasted: the first wait is a
+ * minute, and the activity does not retry such a failure at once. Provider
+ * incidents mostly end within the hour, so the four waits cover 51 minutes;
+ * past that a person choosing another model beats waiting on. The jitter keeps
+ * the tasks one outage stopped together from all retrying in the same second.
+ *
+ * What it can cost: one resumed request per wait — four per outage, however
+ * long the provider stays down — and a refused request is not billed. A retry
+ * that then works for 10 minutes or more (PROVIDER_RECOVERED_MS) shows the
+ * provider was back, so a later outage starts the schedule again.
+ */
+export const PROVIDER_WAIT_MS = [60_000, 300_000, 900_000, 1_800_000] as const;
+export const PROVIDER_RECOVERED_MS = 600_000;
+/** The wait's `summary`: the console shows "Provider unavailable, trying at 14:05". */
+export const PROVIDER_UNAVAILABLE = 'Provider unavailable';
+/** ±20% around each wait. */
+export function jitteredWait(ms: number, random: () => number): number {
+  return Math.round(ms * (0.8 + 0.4 * random()));
+}
+
+/** What a failed turn says about its model provider being unavailable
+ * (runAgentTurn's `agent-infra` failure with `{outage: 'provider'}`
+ * details), or undefined for any other failure. */
+export function providerOutage(err: unknown): { reason: string } | undefined {
+  if (!(err instanceof ActivityFailure)) return undefined;
+  const cause = err.cause;
+  if (!(cause instanceof ApplicationFailure) || cause.type !== 'agent-infra') return undefined;
+  const detail = cause.details?.[0] as { outage?: string; reason?: string } | undefined;
+  return detail?.outage === 'provider' ? { reason: typeof detail.reason === 'string' ? detail.reason : '' } : undefined;
+}
+
+/** The one line a person reads once the waits are spent. */
+export function providerOutageGiveUp(reason: string, waitedMs: number): string {
+  const minutes = Math.max(1, Math.round(waitedMs / 60_000));
+  return `${PROVIDER_OUTAGE}${reason ? ` (${reason.replace(/[.\s]+$/, '')})` : ''}: still failing after `
+    + `${PROVIDER_WAIT_MS.length} retries over ${minutes} minutes. Retry continues where the agent left off, or choose another model.`;
+}
 
 /**
  * How a task waits for a machine its provider cannot start right now (an
