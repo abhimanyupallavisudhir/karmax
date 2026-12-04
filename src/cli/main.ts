@@ -17,6 +17,7 @@ import { diagnose, exec, preview } from './commands/world.js';
 import { gitCredential } from './commands/git-credential.js';
 import { emit } from './commands/events.js';
 import { glossary } from './commands/glossary.js';
+import { relay, RELAY_HELP } from './commands/relay.js';
 import { updateCheck, updateCheckWanted } from './update.js';
 import { VERSION } from './version.js';
 
@@ -90,6 +91,7 @@ Account
   logout --everywhere [--yes]            End every session and sign-in of yours, and stop the tasks acting for you
   token create|list|revoke               Tokens for CI and scripts (--level, --project, --expires <days>)
 ${PERSONAL_HELP.trimEnd()}
+${RELAY_HELP.trimEnd()}
   api <METHOD> <path> [-d <json>|@file]  Any API call (--list prints the catalog)
   glossary [<word>]                      What a tavya word means: the same words as the console's ⓘ tips
   git-credential                         Git credential helper (organizations that allow it)
@@ -113,6 +115,7 @@ const OPTIONS = {
   type: { type: 'string' }, site: { type: 'string', multiple: true }, user: { type: 'string' }, private: { type: 'boolean' },
   visible: { type: 'string' }, own: { type: 'string' }, decides: { type: 'string' }, unshare: { type: 'string' }, 'bitwarden-org': { type: 'string' },
   limit: { type: 'string' }, currency: { type: 'string' }, always: { type: 'boolean' },
+  'allow-lan': { type: 'string', multiple: true }, 'max-connections': { type: 'string' }, 'max-mbps': { type: 'string' }, 'daily-gb': { type: 'string' },
   computer: { type: 'string' }, cpu: { type: 'string' }, memory: { type: 'string' }, disk: { type: 'string' }, region: { type: 'string' }, network: { type: 'string' }, 'max-price': { type: 'string' },
 } as const;
 
@@ -161,6 +164,7 @@ async function dispatch(command: string, args: string[], flags: Record<string, a
     case 'whoami': await whoami(await api(), out); return 0;
     case 'token': case 'tokens': await token(await api(), args, out, flags); return 0;
     case 'personal': case 'mine': await personal(await api(), args, out, flags); return 0;
+    case 'relay': return relay(await api(), args, out, flags);
     case 'clone':
       if (!args[0]) throw new CliError('usage: tavya clone <organization>/<project>[#<task>] [directory]', EXIT.usage);
       await clone(await api(), args[0], args[1], out, { resources: flags.resources !== false, secrets: flags.secrets !== false,

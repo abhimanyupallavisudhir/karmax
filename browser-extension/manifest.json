@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "tavya",
+  "short_name": "tavya",
+  "version": "1.0.0",
+  "description": "Let your tavya agents work in your own browser: their own tab group, only the sites you allow, and they ask before sending, buying or deleting.",
+  "homepage_url": "https://tavya.io/docs/browser-extension",
+  "minimum_chrome_version": "125",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAnebYLm0O64CiwuswRW9gBvnjSM/4JFWMZc4+Nh8eIjH+ZJNMig/0ip/fLuoLPb1p2H81Dx64cgwunFhcXqE6iRWRzffhEUnmuMpSvz38sv7uFbsm2NnjyDjEP303tPknCSlgtkZGbNcBgJCIyx+kr+Ntgxt70TO0IeJNRpIj5BgjmXyt4VuxfS53bjtEdmnpyOv6NlWCrsrqaLVrLxJlIonTpYuFNIphJROO6AfJ7La+v2TsYFDX4Fh6UzgcRmITRFidsnpmD7+bsfc1pmMNTG56faR+bV9EhG/4WpGaPHmvV51+PZcYT3osMp/hOMAHL2qHwd7P9SeKxXbyY2ZZ0QIDAQAB",
+  "background": { "service_worker": "background.js", "type": "module" },
+  "action": { "default_popup": "popup.html", "default_title": "tavya", "default_icon": { "16": "icons/16.png", "32": "icons/32.png" } },
+  "icons": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" },
+  "permissions": ["debugger", "tabGroups", "storage", "identity", "alarms", "downloads", "activeTab"]
+}

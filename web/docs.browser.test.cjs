@@ -120,7 +120,7 @@ const site = globalThis.KarmaxSite;
       for (const [href, inPlace] of links) {
         const [route, hash] = href.split('#');
         // The desktop apps' files (/download/desktop/<file>) are downloads the gateway serves, never pages.
-        if (route.startsWith('/download/desktop/')) { assert.ok(!inPlace, `${entry.path}: download ${href} is not swapped in place`); continue; }
+        if (route.startsWith('/download/desktop/') || route === '/download/browser-extension.zip') { assert.ok(!inPlace, `${entry.path}: download ${href} is not swapped in place`); continue; }
         const known = byPath.has(route) || ['/pricing', '/legal', '/signup', '/login'].includes(route) || /^\/legal\/[a-z-]+$/.test(route);
         assert.ok(known, `${entry.path}: link ${href} goes to a page`);
         if (!['/signup', '/login'].includes(route)) assert.ok(inPlace, `${entry.path}: link ${href} opens in place`);

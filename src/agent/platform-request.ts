@@ -33,7 +33,8 @@ export async function turnPlatformRequest(options: {
 
 /** The most the agent reads of one gateway answer: an app's resource (up to 8 MB, as base64 in JSON) may be larger than anything else. */
 export function platformResponseLimit(path: string): number {
-  return /^\/api\/connections\/[^/]+\/resources\/read$/.test(path) ? 12 * 1024 * 1024 : 2 * 1024 * 1024;
+  // A screenshot of a person's browser comes back whole (wiki features/browser-extension).
+  return /^\/api\/connections\/[^/]+\/resources\/read$/.test(path) || path === '/api/person-browser' ? 12 * 1024 * 1024 : 2 * 1024 * 1024;
 }
 
 /**
@@ -43,5 +44,6 @@ export function platformResponseLimit(path: string): number {
  * features/mcp-elicitation) — so it must not give up before the gateway does.
  */
 export function platformRequestTimeout(method: string, path: string): number {
-  return method === 'POST' && /^\/api\/connections\/[^/]+\/execute$/.test(path) ? 360_000 : 30_000;
+  // A person's browser may ask them first, and waits for them as an app's question does.
+  return method === 'POST' && (/^\/api\/connections\/[^/]+\/execute$/.test(path) || path === '/api/person-browser') ? 360_000 : 30_000;
 }

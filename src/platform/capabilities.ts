@@ -369,7 +369,7 @@ export const TOOL_CAPABILITY: Record<string, KnownCapability> = {
   request_credential: 'credential:read', store_credential: 'vault:store',
   check_agent_mail: 'credential:read', enroll_passkey: 'credential:read', generate: 'connection:use',
   use_passkey: 'credential:read', save_passkey: 'vault:store',
-  use_session: 'credential:read', save_session: 'vault:store',
+  use_session: 'credential:read', save_session: 'vault:store', person_browser: 'connection:use',
   list_payments: 'payment:read', manage_payments: 'payment:write',
   list_users: 'user:read', manage_users: 'user:write',
   list_authorization: 'authorization:read', manage_authorization: 'authorization:write',
