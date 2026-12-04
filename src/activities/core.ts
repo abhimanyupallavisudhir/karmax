@@ -73,7 +73,7 @@ import {
 } from '../agent/provider-registry.js';
 import { enabledFeatures } from '../platform/early-access.js';
 import { AgentAdapter, type TurnResult, type AdapterTurn, type TurnInput } from '../agent/types.js';
-import { KARMAX_RUNTIME_PROTOCOL, runRuntimeTurn } from '../agent/runtime.js';
+import { KARMAX_RUNTIME_PROTOCOL, runRuntimeTurn, type RunTurnDeps } from '../agent/runtime.js';
 import { TaskSecrets, cardRef, handleRef, paymentCardDetails, recordSecretRefs, secretScope, taskRef } from '../autonomy/task-secrets.js';
 import { gateFollowUps } from './follow-up-gate.js';
 import { FOLLOW_UP_JOURNAL_TYPES, followUpMark } from './follow-up-wakes.js';
@@ -216,6 +216,8 @@ import { BRAND } from '../domain/brand.js';
 import { ERROR_EVENT_TYPE, errorFingerprint, reportError, taskFailure } from '../platform/error-reports.js';
 import { isCapacityEscalation, isComputerChoiceEscalation, isDelegationWithdrawal } from '../domain/escalation.js';
 import { screenEnvironment, skippedEnvNotice, type SkippedEnv } from '../util/work-env.js';
+import { SESSION_RENEWED_TITLES, longRunningOn } from '../domain/long-running.js';
+import { NOTES_MARKER, addCost, addUsage, briefingFor, notesNoticeKey, notesPinFor, pinNotes, pinnedNotes, planLongRunningTurn, readMeter, recordMeter } from './long-running.js';
 
 /** How often staging records its progress as a task event. */
 const STAGING_PROGRESS_EVERY_MS = 5_000;
@@ -3997,6 +3999,25 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // (an activity) and snapshotted into the journaled turn input — content
       // is free to edit between turns, never mid-turn. If the wiki is ever
       // unreadable, the agent still gets the built-in instructions.
+      // Long-running mode (wiki features/long-running): the Do agent works from
+      // its Notes and fresh sessions. Read as stored now: an agent may switch it
+      // on. At this turn boundary — never mid-turn; a retried or resumed attempt
+      // keeps the session it had — resume the session, or start a fresh one
+      // from a briefing (after one upkeep step in the old one).
+      const turnParams = preparationTask?.params as Record<string, unknown> | undefined;
+      const longRunning = args.role === 'do' && longRunningOn(turnParams);
+      const turnStartedAt = Date.now();
+      const previousMeter = args.role === 'do' ? await readMeter(store, conversationTaskId, speaker).catch(() => undefined) : undefined;
+      // Its Notes ride in the project's inlined wiki pages, as they stood when
+      // its session began: editing them never invalidates a running session's
+      // prompt cache. The marker is filled in just before the provider call.
+      const notesPin = longRunning ? await notesPinFor(store, deps.contentDir ?? paths().content, args.taskId, args.task.projectId).catch(() => undefined) : undefined;
+      const longRunningPlan = longRunning && !resumedActivityAttempt && !computeResumed && !fork && !forkNotice
+        ? await planLongRunningTurn(store, { taskId: conversationTaskId, speaker, params: turnParams,
+          messages, ...(session ? { session } : {}), ...(deliveredMessages !== undefined ? { deliveredMessages } : {}), now: turnStartedAt,
+          notesEmpty: !(await notesPin?.read().catch(() => undefined))?.body })
+          .catch((error) => { console.warn(`[karmax] ${args.taskId}: long-running plan failed, resuming as before:`, error instanceof Error ? error.message : error); return undefined; })
+        : undefined;
       let projectInstructions: string | undefined;
       let globalInstructions: string | undefined;
       let wikiSnapshot: { root: string; release(): void } | undefined;
@@ -4022,6 +4043,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           builtinInstructions,
           taggedText,
           contextTokens: Array.isArray(wikiContext) ? wikiContext.map(String) : undefined,
+          ...(notesPin ? { pinnedProjectPages: [{ path: notesPin.path, body: NOTES_MARKER }] } : {}),
         }) || undefined;
         if (goalSuffix) projectInstructions = `${projectInstructions ?? ''}${goalSuffix}`;
       } catch {
@@ -4147,6 +4169,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const systemPrompt = assemblePrompt({
         ...reach,
         ...(links ? { links } : {}),
+        ...(longRunning ? { longRunning } : {}),
         profile,
         role: args.role,
         task: promptTask,
@@ -4219,6 +4242,23 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           messages = shared;
           session = undefined;
           deliveredMessages = 0;
+        }
+      }
+      // Long-running mode (planned above, before the wiki context).
+      // What the agent should hear about its context and its Notes, on the newest message it has not read.
+      if (args.role === 'do' && !resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
+        const notes: string[] = [];
+        if (longRunningPlan?.meter && !longRunningPlan.reason && !deps.adapters.get(profile.provider)?.ownContextMeter) notes.push(longRunningPlan.meter);
+        const edited = longRunning && !longRunningPlan?.reason ? await store.kvGet(notesNoticeKey(args.taskId)).catch(() => undefined) : undefined;
+        if (edited) { notes.push(`${edited} edited your Notes since you last read them (read_notes shows them).`); await store.kvDelete(notesNoticeKey(args.taskId)); }
+        // A session compacted outside long-running mode: suggest it, once.
+        if (!longRunning && previousMeter?.compacted && previousMeter.session === session && !(await store.kvGet(`long-running-suggested:${args.taskId}`))) {
+          notes.push('Your session was compacted (its history replaced by a summary). If this work goes on for days or many turns, switch to long-running mode: long_running(enabled: true, notes: your plan, open threads, decisions, how-tos).');
+          await store.kvSet(`long-running-suggested:${args.taskId}`, String(Date.now()));
+        }
+        if (notes.length) {
+          const last = messages.length - 1;
+          messages = messages.map((message, index) => index === last ? { ...message, text: `${message.text}\n\n(${notes.join(' ')})` } : message);
         }
       }
       // A checkpoint refused (or incomplete) since the agent last worked: name the
@@ -4592,7 +4632,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             relayNote = relayPromptNote(session.mode);
           } catch (error) { warn(error); }
         }
-        result = await runRuntimeTurn({ version: KARMAX_RUNTIME_PROTOCOL, input: {
+        let priorUsage: AdapterTurn['usage'];
+        const turnInput: TurnInput = {
           profile,
           world,
           ...(harnessWorld ? { harnessWorld } : {}),
@@ -4611,7 +4652,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           ...(activityAttempt > 1 ? { toolsOptional: true } : {}),
           // Codex picks a model itself when its login lacks the one asked for.
           ...(profile.provider === 'codex' ? { allowedModels: (await store.getOrganizationUsagePolicy(organizationId)).allowedModels } : {}),
-        } }, {
+        };
+        const turnDeps: RunTurnDeps = {
           adapters: deps.adapters,
           onProviderStart: async () => {
             // What the provider reported so far survives a killed worker that cannot run finally.
@@ -4627,9 +4669,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                 ...(reading.resetsAt ? { resetsAt: reading.resetsAt } : {}), at: Date.now() }))
               .catch(() => undefined);
           },
-          onProviderResult: turn => { providerUsage = turn.usage; },
+          onProviderResult: turn => { providerUsage = addUsage(priorUsage, turn.usage); },
           // A turn the usage limit ends spent tokens too: meter them (funding-analysis#2).
-          onProviderUsage: usage => { if (usage) providerUsage = usage; },
+          onProviderUsage: usage => { if (usage) providerUsage = addUsage(priorUsage, usage); },
           signal: computeHold ? AbortSignal.any([...(signal ? [signal] : []), computeStop.signal]) : signal,
           heartbeat,
           pullFollowUps,
@@ -4811,8 +4853,52 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                   signal }) as { id: string }).id,
               }
             : {}),
-        },
-        );
+        };
+        // The Notes as this session began (or now, for a fresh one), where the marker stands.
+        const withNotes = (prompt: string, text: string | undefined) => notesPin ? prompt.replace(NOTES_MARKER, text ?? notesPin.section(undefined)) : prompt;
+        let pinnedText = notesPin ? await pinnedNotes(store, conversationTaskId, speaker, session) : undefined;
+        if (longRunningPlan?.reason) {
+          // One short step for the old session to bring its Notes and the to-do list up to date.
+          if (longRunningPlan.upkeep && session) {
+            const upkeep = await runRuntimeTurn({ version: KARMAX_RUNTIME_PROTOCOL, input: { ...turnInput,
+              systemPrompt: withNotes(turnInput.systemPrompt, pinnedText ?? notesPin?.section(await notesPin.read())),
+              messages: [{ id: `upkeep-${turnStartedAt}`, role: 'user', text: longRunningPlan.upkeep, ts: Date.now() }],
+              session, deliveredMessages: 0, fork: false } }, { ...turnDeps, pullFollowUps: undefined, journal: undefined,
+              shipBranch: undefined, onReviewInfo: undefined, createSubTaskDraft: undefined,
+              // Not this turn's session: a retry must start the fresh one, never resume this.
+              onSession: undefined,
+              onActivity: (activity) => turnDeps.onActivity?.({ ...activity, id: `upkeep:${activity.id}` }) });
+            priorUsage = upkeep.usage;
+            (await record(args.taskId, 'session.upkeep', { role: args.role, reason: longRunningPlan.reason, session }));
+          }
+          finalActivity = undefined;
+          // The fresh session: its memory first, then what the old one never read.
+          turnInput.session = undefined;
+          turnInput.fork = false;
+          turnInput.deliveredMessages = longRunningPlan.boundary;
+          turnInput.briefing = await briefingFor(store, { taskId: conversationTaskId, messages: turnInput.messages, plan: longRunningPlan,
+            ...(previousMeter?.contextTokens !== undefined ? { previousTokens: previousMeter.contextTokens } : {}) });
+          pinnedText = notesPin?.section(await notesPin.read());
+          // The conversation's marker where the new session began (one thread for people).
+          (await record(args.taskId, 'agent.activity', { id: 'session-renewed', kind: 'status', phase: 'completed',
+            title: SESSION_RENEWED_TITLES[longRunningPlan.reason],
+            detail: `Fresh session ${longRunningPlan.number}: it starts from the agent's Notes, the to-do list, the last exchanges word for word and the new messages${
+              previousMeter?.contextTokens ? ` (the last session held about ${Math.round(previousMeter.contextTokens / 1000)}k tokens)` : ''}.`,
+            role: args.role, ...(sharedConversation ? { participant: speaker } : {}), attempt: activityAttempt, workflowRunId,
+            ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) }));
+          (await record(args.taskId, 'session.renewed', { role: args.role, ...(sharedConversation ? { participant: speaker } : {}),
+            reason: longRunningPlan.reason, number: longRunningPlan.number, upkeep: !!longRunningPlan.upkeep,
+            ...(previousMeter?.contextTokens !== undefined ? { previousTokens: previousMeter.contextTokens } : {}),
+            briefingChars: turnInput.briefing.length, ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) }));
+        }
+        if (notesPin) {
+          pinnedText ??= notesPin.section(await notesPin.read());
+          turnInput.systemPrompt = withNotes(turnInput.systemPrompt, pinnedText);
+        }
+        result = await runRuntimeTurn({ version: KARMAX_RUNTIME_PROTOCOL, input: turnInput }, turnDeps);
+        if (priorUsage) result = { ...result, usage: addUsage(priorUsage, result.usage) };
+        if (notesPin && pinnedText !== undefined && result.session)
+          await pinNotes(store, conversationTaskId, speaker, result.session, pinnedText).catch(() => undefined);
         // The result goes to workflow history: the final answer becomes a
         // conversation message (and later turns' input), review info, raises,
         // sub-task prompts and skills are stored. Read once more what the task
@@ -4981,6 +5067,19 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             ...(profile.effort ? { effort: profile.effort } : {}),
           }),
         ));
+      }
+
+      // What this Do session is now, for the next turn's long-running choice
+      // (kept for every task, so one switched on later already knows), and
+      // the task's running model spend for the context meter.
+      if (args.role === 'do') {
+        (await recordMeter(store, { taskId: conversationTaskId, speaker, ...(result.session ? { session: result.session } : {}),
+          ...(previousMeter ? { previous: previousMeter } : {}), ...(result.context ? { context: result.context } : {}),
+          turnStartedAt, now: Date.now(), renewed: !!longRunningPlan?.reason }).catch(() => undefined));
+        if (result.usage) {
+          const usage = result.usage;
+          (await import('../scheduling/costs.js').then(({ usageCostUsd }) => addCost(store, args.taskId, usageCostUsd(usage, profile.model))).catch(() => undefined));
+        }
       }
 
       // Where this turn left the session and the code, for a fork at its reply

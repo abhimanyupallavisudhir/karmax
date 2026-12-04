@@ -25,6 +25,7 @@ import { REPLY_ONCE } from './turn-answer.js';
 import { WIKI_ATTEMPT_DESCRIPTION, WIKI_TASK_DESCRIPTION, wikiToolAnswer, wikiVersionQuery } from '../domain/wiki-versions.js';
 import { IMPORT_TASK_BRANCH, LIST_TASK_FILES, READ_TASK_FILE, SEARCH_TASK_FILES, TASK_FILES_ATTEMPT, TASK_FILES_PATH, TASK_FILES_TASK,
   taskFileToolAnswer, taskFilesQuery, taskFilesRoute } from '../domain/task-files.js';
+import { HISTORY_KIND, HISTORY_TASK, READ_HISTORY, SEARCH_HISTORY, historyRoute, historyToolAnswer } from '../domain/task-history.js';
 import { CLOUD_WORLD_PROVIDERS, COMPUTER_ROUTE_DESCRIPTION, computerRouteQuery, isComputerless } from '../domain/computer.js';
 import { NO_COMPUTER_MESSAGE } from '../world/none.js';
 import { PERSON_BROWSER_DESCRIPTION, PERSON_BROWSER_PARAMETERS, PERSON_BROWSER_SHOTS, PERSON_BROWSER_UPLOAD_MAX_BYTES, uploadMediaType } from '../domain/person-browser-tool.js';
@@ -384,6 +385,39 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         attempt: { type: 'number', description: TASK_FILES_ATTEMPT },
       },
       required: ['task', 'query'],
+    },
+  },
+  {
+    name: 'search_history',
+    description: SEARCH_HISTORY,
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'What to find.' },
+        task: { type: 'string', description: HISTORY_TASK },
+        kind: { type: 'string', enum: ['message', 'step'], description: HISTORY_KIND },
+        limit: { type: 'number', description: 'How many hits (default 20, at most 100).' },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'read_history',
+    description: READ_HISTORY,
+    parameters: {
+      type: 'object',
+      properties: {
+        task: { type: 'string', description: HISTORY_TASK },
+        around: { type: 'string', description: 'A ref (from search_history) to read around.' },
+        before: { type: 'number', description: 'Entries before it (default 5).' },
+        after: { type: 'number', description: 'Entries after it (default 5).' },
+        from: { type: 'string', description: 'From this time (ISO, or epoch ms).' },
+        to: { type: 'string', description: 'Up to this time (ISO, or epoch ms).' },
+        last: { type: 'number', description: 'The newest N entries (the default: 20).' },
+        ref: { type: 'string', description: 'One entry whole, read on from offset.' },
+        offset: { type: 'number', description: 'With ref: the character to read on from.' },
+        kind: { type: 'string', enum: ['message', 'step'], description: HISTORY_KIND },
+      },
     },
   },
   {
@@ -769,6 +803,29 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       },
       required: ['task_id'],
     },
+  },
+  {
+    name: 'read_notes',
+    description: 'Read a task\'s Notes: its agent\'s working memory (plan, open threads, decisions, how-tos), the wiki page tasks/<num>/notes of its project, always as the main wiki has it. Returns the markdown and its revision (what a whole rewrite names). Defaults to your own task.',
+    parameters: { type: 'object', properties: { task: { type: 'string', description: 'A task id or its number in your project; omit for your own.' } } },
+  },
+  {
+    name: 'update_notes',
+    description: 'Write your task\'s Notes, saved at once to the main wiki (no pull request; every version kept in its history; people read and can edit them too). Prefer edits: [{old, new}], each replacing text found exactly once in the Notes as they are now. To replace them whole, send content with base_revision (the revision you read; "" when there are none yet): refused if someone changed them since. Keep them what a fresh session needs (at most 64000 characters): the plan, every open thread with its task and what it waits on, decisions people made (who, when), how-tos.',
+    parameters: { type: 'object', properties: {
+      task: { type: 'string', description: 'Omit for your own task.' },
+      edits: { type: 'array', items: { type: 'object', properties: { old: { type: 'string' }, new: { type: 'string' } }, required: ['old', 'new'] } },
+      content: { type: 'string', description: 'The whole Notes (markdown, no frontmatter).' },
+      base_revision: { type: 'string' },
+    } },
+  },
+  {
+    name: 'long_running',
+    description: 'Switch your task to (or from) long-running mode: you then work from your Notes and the to-do list, and when your session grows large or sits idle past its cache your next turn starts a fresh session given your Notes, the to-do list, the last few exchanges word for word and the new messages, instead of one ever-growing session. Use it when the work spans days or many turns, or your context was compacted. Pass notes (your plan, open threads, decisions, how-tos, written from everything you know now) when switching on, unless you already keep them.',
+    parameters: { type: 'object', properties: {
+      enabled: { type: 'boolean' },
+      notes: { type: 'string', description: 'Your Notes in full (markdown); replaces any there.' },
+    }, required: ['enabled'] },
   },
   {
     name: 'get_task',
@@ -1639,6 +1696,15 @@ export function platformToolHandlers(
       return taskFileToolAnswer('search', await platformRequest('GET', taskFilesRoute(args?.task,
         `/search${taskFilesQuery({ q: args?.query, path: args?.path, attempt: args?.attempt }, ['q', 'path', 'attempt'])}`)));
     },
+    async search_history(args) {
+      return historyToolAnswer('search', await platformRequest('GET', historyRoute(args?.task, '/search',
+        { q: args?.query, kind: args?.kind, limit: args?.limit })));
+    },
+    async read_history(args) {
+      return historyToolAnswer('read', await platformRequest('GET', historyRoute(args?.task, '',
+        { around: args?.around, before: args?.before, after: args?.after, from: args?.from, to: args?.to, last: args?.last,
+          ref: args?.ref, offset: args?.offset, kind: args?.kind })));
+    },
     async request_spend(args) {
       const r = await ctx.requestSpend({
         amount: Number(args?.amount ?? 0),
@@ -1894,6 +1960,31 @@ export function platformToolHandlers(
     },
     async update_todo(args) {
       return JSON.stringify(await updateTodos(platformRequest, String(args?.task_id ?? ''), args?.items));
+    },
+    async read_notes(args) {
+      const task = encodeURIComponent(String(args?.task ?? ctx.taskId ?? ''));
+      const notes = await platformRequest('GET', `/api/tasks/${task}/agent-notes`) as { path: string; content: string; revision: string; exists: boolean; longRunning: boolean };
+      return JSON.stringify({ path: notes.path, revision: notes.revision, longRunning: notes.longRunning, content: notes.exists ? notes.content : '(none yet)' });
+    },
+    async update_notes(args) {
+      const task = encodeURIComponent(String(args?.task ?? ctx.taskId ?? ''));
+      return JSON.stringify(await platformRequest('PUT', `/api/tasks/${task}/agent-notes`, {
+        ...(Array.isArray(args?.edits) ? { edits: args.edits } : {}),
+        ...(typeof args?.content === 'string' ? { content: args.content } : {}),
+        ...(typeof args?.base_revision === 'string' ? { baseRevision: args.base_revision } : {}),
+      }));
+    },
+    async long_running(args) {
+      const task = encodeURIComponent(String(ctx.taskId ?? ''));
+      if (!task) throw new Error('long_running switches your own task; this agent has none');
+      let saved: unknown;
+      if (typeof args?.notes === 'string' && args.notes.trim()) {
+        const current = await platformRequest('GET', `/api/tasks/${task}/agent-notes`) as { revision: string };
+        saved = await platformRequest('PUT', `/api/tasks/${task}/agent-notes`, { content: args.notes, baseRevision: current.revision });
+      }
+      await platformRequest('PATCH', `/api/tasks/${task}/params`, { params: { longRunning: args?.enabled === true } });
+      return JSON.stringify({ longRunning: args?.enabled === true, ...(saved ? { notes: saved } : {}),
+        note: args?.enabled === true ? 'This session goes on; a fresh one starts once it grows large or idles past its cache. Keep your Notes current.' : 'Back to one ongoing session.' });
     },
     async get_task(args) {
       const id = encodeURIComponent(String(args?.task_id ?? ''));

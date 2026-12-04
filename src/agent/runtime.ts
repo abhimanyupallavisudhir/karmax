@@ -585,6 +585,7 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
     ...(openPrRequested ? { openPrRequested: true } : {}),
     ...(said ? { output: said.text, outputActivities: said.ids } : { output: turn.output }),
     usage: turn.usage,
+    ...(turn.context ? { context: turn.context } : {}),
     delivered: turn.delivered,
     reviewInfo,
     resolution,

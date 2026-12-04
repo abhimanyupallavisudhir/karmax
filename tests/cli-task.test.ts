@@ -176,6 +176,25 @@ it('a permanent co-ordinator has no `task cancel`: a person retires it with `tas
   expect((await f.store.getTask(task.id))!.lastView).toMatchObject({ status: 'cancelled', stage: 'cancelled' });
 });
 
+it('searches and reads a task\'s history from the command line (wiki features/history-search)', async () => {
+  const f = await cliFixture(cleanups);
+  const task = await f.store.createTask({ projectId: f.project.id, title: 'Tune', workflow: 'software-dev', workflowVersion: '1.30.0', params: { prompt: 'tune it' } });
+  const T = Date.UTC(2026, 11, 1, 12);
+  await f.store.saveView(task.id, { taskId: task.id, title: 'Tune', workflow: 'software-dev', stage: 'do', status: 'running', actions: [], state: {},
+    messages: [{ id: 'm0', role: 'user', text: 'Tune the walrus cache.', ts: T }, { id: 'a1', role: 'agent', text: 'The walrus cache is tuned.', ts: T + 2 }] } as any);
+  await f.store.appendEvent({ type: 'agent.activity', taskId: task.id, ts: T + 1, payload: { role: 'do', turnId: 't', attempt: 1, id: 'c1',
+    kind: 'command', phase: 'completed', title: 'npm run bench', detail: 'walrus hit rate 97%' } });
+  const ref = `${f.project.id}#${(await f.store.getTask(task.id))!.num}`;
+  const found = await f.tavya(f.laptop, ['task', 'history', ref, 'walrus', '--type', 'step']);
+  expect(found.code, found.stderr).toBe(0);
+  expect(found.stdout).toMatch(/^1 match; read one in context with read_history\(around: ref\):\ne:\d+ · 2026-12-01 12:00 UTC · step command\n {2}.*«walrus» hit rate 97%/);
+  const around = await f.tavya(f.laptop, ['task', 'history', ref, '--at', 'm:a1', '--json']);
+  expect(JSON.parse(around.stdout)).toMatchObject({ entries: [{ ref: 'm:m0' }, { kind: 'step' }, { ref: 'm:a1' }], more: { before: false, after: false } });
+  const newest = await f.tavya(f.laptop, ['task', 'history', ref, '--limit', '1']);
+  expect(newest.stdout).toBe('[earlier entries: read_history(around: "m:a1", after: 0)]\n── m:a1 · 2026-12-01 12:00 UTC · agent\nThe walrus cache is tuned.\n');
+  expect((await f.tavya(f.laptop, ['task', 'history', ref, '--type', 'file'])).code).toBe(2);
+});
+
 it('reads another task\'s files from the command line, as it has them, never its secrets (wiki features/task-files)', async () => {
   const f = await cliFixture(cleanups);
   const { world, num } = await f.cloudTask('Write the proof');

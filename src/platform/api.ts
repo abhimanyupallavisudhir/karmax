@@ -85,10 +85,12 @@ import fs from 'node:fs';
 import { paths } from '../config/paths.js';
 import { defaultProvider } from '../agent/adapters.js';
 import { MAX_FILE_BYTES, MAX_FILES_BYTES_PER_MESSAGE, MAX_FILES_PER_MESSAGE, sanitizeAttachmentName } from '../store/attachments.js';
-import { WikiScope, wikiRoot, listWiki, readWikiPage, writeWikiPage, deleteWikiPage, moveWikiPage, collectDefaultPages, isDefaultDelivered, searchWiki, suggestWiki, safeWikiPath, parseFrontmatter, renderWikiToc, resolveBuiltins, BUILTIN_WIKI_ENTRIES, BUILTIN_WIKI_PREFIX } from '../wiki/wiki.js';
+import { WikiScope, wikiRoot, listWiki, readWikiPage, writeWikiPage, deleteWikiPage, moveWikiPage, collectDefaultPages, isDefaultDelivered, searchWiki, suggestWiki, safeWikiPath, parseFrontmatter, renderWikiToc, resolveBuiltins, BUILTIN_WIKI_ENTRIES, BUILTIN_WIKI_PREFIX, WikiConflict } from '../wiki/wiki.js';
+import { NOTES_MAX_CHARS, longRunningOn, notesPageContent, notesPath, pageBodyOf, taskLabel } from '../domain/long-running.js';
+import { notesNoticeKey, notesWrittenKey } from '../activities/long-running.js';
 import { copyRemoteWiki, RemoteWikiSnapshots } from '../wiki/remote-snapshot.js';
 import { ensureOrganizationWiki, organizationWikiPublishTarget } from '../wiki/organization-wiki.js';
-import { commitProjectWiki, ensureProjectWikiRepository, fetchProjectWikiBranch, mutateAndPublishProjectWiki, projectWikiBranches, projectWikiBranchView, removeProjectWikiRepository, serializeProjectWikiOperation, WikiBranchMissing, PROJECT_WIKI_BRANCH } from '../wiki/repository.js';
+import { commitProjectWiki, wikiPageAt, ensureProjectWikiRepository, fetchProjectWikiBranch, mutateAndPublishProjectWiki, projectWikiBranches, projectWikiBranchView, removeProjectWikiRepository, serializeProjectWikiOperation, WikiBranchMissing, PROJECT_WIKI_BRANCH } from '../wiki/repository.js';
 import { applyAgentSpec, defaultModel, defaultEffort, ProfileResolver, profileVisibleTo } from '../agent/profiles.js';
 import { defaultAgentProfile } from './readiness.js';
 import { computerRoute, quotedComputer, readQuote, type ComputeQuote } from './computer-route.js';
@@ -138,6 +140,8 @@ import type { ServiceConnection } from '../integrations/service-connections.js';
 import { itemHandle, loosensPolicy } from '../autonomy/vault-items.js';
 import { avatarAllows, avatarAuthorizationCapabilities, avatarCallableBy, avatarEnabled, avatarPrincipal, avatarRoleOf, avatarSetting, forkedAvatar, notCallableReason,
   normalizeAvatarSetting, AVATAR_ROLE_LABELS, type AvatarRole } from './avatars.js';
+import { principalName, TaskHistoryService, type HistoryScope, type HistoryScopeTask } from './task-history.js';
+import type { HistoryKind } from '../store/task-history.js';
 import { CapabilityError, ConflictError, NotFoundError, TaskStartedError, ValidationError, WouldDisarmError } from './errors.js';
 import { decidedText, decidersText, decidingPrincipal, decisionMaker, makerWords, principalTaskId, requestRef, withDecisionMaker } from './decision-maker.js';
 import { AVATAR_REASON_ASK, avatarTitle, markAvatarCallEnded, recordAvatarCall, recordAvatarDecision, taskRef } from './avatar-decisions.js';
@@ -620,7 +624,10 @@ export interface PersonAutomations { stopping: StoppingTask[]; total: number }
  * task's version (`taskId`, or `task` as `?task=` takes it — its number or an
  * attempt's id — with `attempt` to pick another attempt), a branch, or `from`
  * a task's link. */
-type WikiSelector = { taskId?: string; task?: string; attempt?: number; branch?: string; from?: string };
+/** Which version of a wiki a call reads or writes. `mainline` is set only by
+ * tavya itself (never from a request): the canonical wiki even for a task with
+ * a checkout of its own — where a task's Notes live (wiki features/long-running). */
+type WikiSelector = { taskId?: string; task?: string; attempt?: number; branch?: string; from?: string; mainline?: boolean };
 
 /** How long what the wiki's remote said of a branch is trusted before it is asked again. */
 const WIKI_REMOTE_BRANCH_MS = 30_000;
@@ -1104,7 +1111,7 @@ export class KarmaxApi {
    * answers as one that does not exist (#1102): only someone who can see it
    * is told which right they lack.
    */
-  private async readableTask(token: string, key: string, options: { attempt?: number; projectId?: string } = {}) {
+  private async readableTask(token: string, key: string, options: { attempt?: number; projectId?: string; reading?: string } = {}) {
     const named = String(key ?? '').trim();
     if (!named) throw new ValidationError('Name the task: its number or id.');
     const numbered = /^#?\d+$/.test(named);
@@ -1125,7 +1132,7 @@ export class KarmaxApi {
     const task = options.attempt === undefined ? found : await projectTaskByKey(this.deps.store, found.projectId, found.id, options.attempt);
     if (!task) throw new NotFoundError(`Task ${asked} has no attempt ${options.attempt}`);
     if (!(await sees('read_task_file')))
-      throw new CapabilityError(`Reading task ${asked}'s files needs the right to read its conversation (task:conversation:read) in its project.`);
+      throw new CapabilityError(`Reading task ${asked}'s ${options.reading ?? 'files'} needs the right to read its conversation (task:conversation:read) in its project.`);
     return { task, data: await sees('project:settings:read') };
   }
 
@@ -1152,6 +1159,54 @@ export class KarmaxApi {
   async searchTaskFiles(token: string, key: string, input: { query: string; path?: string; attempt?: number; projectId?: string }) {
     const { task, data } = await this.readableTask(token, key, input);
     return this.fileAnswer(() => this.taskFiles().search(task, input.query, input.path ?? '', data));
+  }
+
+  // ── A task's whole history: search_history / read_history (wiki features/history-search) ──
+
+  private taskHistoryService?: TaskHistoryService;
+  private taskHistory(): TaskHistoryService {
+    // A scrubber per call, as for task files: no secret stays in memory between reads.
+    return this.taskHistoryService ??= new TaskHistoryService({ store: this.deps.store, secrets: async (taskIds) => {
+      const roots = [...new Set((await Promise.all(taskIds.map((id) => secretScope(this.deps.store, id)))).flat())];
+      return new TaskSecrets({ store: this.deps.store, broker: this.deps.broker }, roots).refresh();
+    } });
+  }
+
+  /** The tasks a history read covers: the task (`key`, its id or number; none
+   * names the caller's own), every attempt of it and the part of its fork
+   * sources it inherited, each only if the caller may read its conversation. */
+  private async historyScope(token: string, key: string, projectId?: string): Promise<HistoryScope> {
+    let named = String(key ?? '').trim();
+    if (!named) {
+      const caller = await this.deps.tokens.verify(token);
+      if (!caller?.taskId || caller.taskId === '*') throw new ValidationError('Name the task: its number or id.');
+      named = caller.taskId;
+    }
+    const { task } = await this.readableTask(token, named, { ...(projectId ? { projectId } : {}), reading: 'history' });
+    const readable = (other: TaskRecord) => this.requireAsPerson(token, 'get_conversation', { projectId: other.projectId, taskId: other.id })
+      .then(() => true, (error) => { if (error instanceof CapabilityError) return false; throw error; });
+    const attempts = task.intentId ? await this.deps.store.attemptsOf(task.id) : [];
+    const several = attempts.length > 1;
+    const tasks: HistoryScopeTask[] = [];
+    for (const attempt of [task, ...attempts.filter((other) => other.id !== task.id)])
+      if (attempt === task || await readable(attempt)) tasks.push({ taskId: attempt.id, ...(attempt.num != null ? { num: attempt.num } : {}),
+        ...(several && attempt.attemptNumber ? { attempt: attempt.attemptNumber } : {}), creator: principalName(attempt.createdBy) });
+    const lineage = await this.taskForkHistory(token, task.id)
+      .catch((error) => { if (error instanceof CapabilityError) return []; throw error; });
+    for (const source of lineage) {
+      if (tasks.some((other) => other.taskId === source.taskId)) continue;
+      tasks.push({ taskId: source.taskId, ...(source.num != null ? { num: source.num } : {}), ...(source.attempt ? { attempt: source.attempt } : {}),
+        until: source.until, creator: principalName((await this.deps.store.getTask(source.taskId))?.createdBy) });
+    }
+    return { named: task.id, tasks };
+  }
+
+  async searchTaskHistory(token: string, key: string, input: { query: string; kind?: HistoryKind; limit?: number; projectId?: string }) {
+    return this.taskHistory().search(await this.historyScope(token, key, input.projectId), input);
+  }
+
+  async readTaskHistory(token: string, key: string, input: Parameters<TaskHistoryService['read']>[1] & { projectId?: string }) {
+    return this.taskHistory().read(await this.historyScope(token, key, input.projectId), input);
   }
 
   /**
@@ -5689,6 +5744,12 @@ export class KarmaxApi {
       view = await withReviewArtifacts(this.deps.store, taskId, view);
       if (computerResizable(view) && !(view.editableParams ?? []).includes('computer'))
         view = { ...view, editableParams: [...(view.editableParams ?? []), 'computer'] };
+      // Long-running mode (wiki features/long-running): the platform's, switchable until the task ends.
+      if (rec && !rec.params?.draft) {
+        if (longRunningOn(rec.params as Record<string, unknown>)) view = { ...view, longRunning: true };
+        if (!['done', 'cancelled'].includes(view.status) && !(view.editableParams ?? []).includes('longRunning'))
+          view = { ...view, editableParams: [...(view.editableParams ?? []), 'longRunning'] };
+      }
       if (computerResizable(view)) {
         const computerChange = await this.computerChange(taskId).catch(() => undefined);
         if (computerChange) view = { ...view, computerChange };
@@ -8880,6 +8941,102 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     }));
   }
 
+  // ─── Notes (wiki features/long-running) ───────────────────────────────────────
+
+  /** The task a Notes call names: its id, or its number in the caller's project. */
+  private async notesTask(token: string, key: string): Promise<TaskRecord> {
+    const named = String(key ?? '').trim();
+    if (!named) throw new ValidationError('Name the task: its number or id.');
+    if (!/^#?\d+$/.test(named)) {
+      const task = await this.deps.store.getTask(named);
+      if (!task) throw new NotFoundError(`There is no task ${named}`);
+      return task;
+    }
+    const caller = await this.deps.tokens.verify(token);
+    const projectId = caller?.taskId && caller.taskId !== '*' ? (await this.deps.store.getTask(caller.taskId))?.projectId : caller?.projectId;
+    if (!projectId) throw new ValidationError(`Task #${named.replace(/^#/, '')}: name it by its id.`);
+    const task = await projectTaskByKey(this.deps.store, projectId, named);
+    if (!task) throw new NotFoundError(`There is no task #${named.replace(/^#/, '')} in this project`);
+    return task;
+  }
+
+  /** Where a task's Notes page is: by its number (shared by its attempts), else its id. */
+  private async notesPlace(task: TaskRecord): Promise<{ key: string; path: string; projectId: string }> {
+    const pointer = await this.deps.store.taskPointerAsync(task.id);
+    const key = pointer?.num != null ? String(pointer.num) : task.id;
+    return { key, path: notesPath(key), projectId: task.projectId };
+  }
+
+  /**
+   * A task's Notes: the page `tasks/<num>/notes` of its project wiki as the
+   * main wiki has it (never a task branch's copy). Read as any wiki page is:
+   * `project:read`. `revision` is what a full rewrite names (`baseRevision`).
+   */
+  async taskNotes(token: string, key: string): Promise<{ taskId: string; projectId: string; path: string; label: string;
+    content: string; revision: string; exists: boolean; longRunning: boolean; labels?: string[] }> {
+    const task = await this.notesTask(token, key);
+    const place = await this.notesPlace(task);
+    const read = await this.readWikiResolved(token, 'project', place.projectId, place.path, { mainline: true });
+    const page = 'page' in read ? read.page as { content: string; revision?: string; labels?: string[]; kind?: string } : undefined;
+    const exists = !!page && page.kind !== undefined;
+    return { taskId: task.id, projectId: place.projectId, path: place.path, label: taskLabel(place.key),
+      content: exists ? pageBodyOf(page!.content) : '', revision: exists ? page!.revision ?? '' : '', exists,
+      longRunning: longRunningOn(task.params as Record<string, unknown> | undefined), ...(page?.labels ? { labels: page.labels } : {}) };
+  }
+
+  /**
+   * Write a task's Notes straight to the main wiki (no pull request; the
+   * wiki's Git history keeps every version). `edits` replace text in the
+   * Notes as they are now, each `old` found exactly once; `content` replaces
+   * them whole and must name the `baseRevision` it read ('' for none yet),
+   * so a person's edit and the agent's never silently overwrite each other
+   * (409). Written by anyone who may edit the project wiki (`skill:write`).
+   * Someone other than the task's own agent: its agent hears of it next turn.
+   */
+  async saveTaskNotes(token: string, key: string, args: { content?: string; edits?: Array<{ old: string; new: string }>; baseRevision?: string }) {
+    const task = await this.notesTask(token, key);
+    const place = await this.notesPlace(task);
+    if (args.content === undefined && !args.edits?.length) throw new ValidationError('Send content (the whole Notes) or edits ([{old, new}]).');
+    if (args.content !== undefined && args.edits?.length) throw new ValidationError('Send content or edits, not both.');
+    if (args.content !== undefined && args.baseRevision === undefined)
+      throw Object.assign(new ValidationError('Replacing the whole Notes needs baseRevision: the revision you read (read_notes gives it; "" when there are none yet). Or send edits, which apply to the Notes as they are now.'), { status: 409 });
+    for (let attempt = 0; ; attempt++) {
+      const current = await this.taskNotes(token, task.id);
+      let body = args.content ?? current.content;
+      for (const edit of args.edits ?? []) {
+        const old = String(edit?.old ?? '');
+        if (!old) throw new ValidationError('Each edit needs the text to replace (old).');
+        const at = body.indexOf(old);
+        if (at < 0) throw new ValidationError(`Not found in the Notes: ${JSON.stringify(old.slice(0, 80))}. read_notes shows them as they are now.`);
+        if (body.indexOf(old, at + 1) >= 0) throw new ValidationError(`Found more than once in the Notes: ${JSON.stringify(old.slice(0, 80))}. Include more of its surroundings.`);
+        body = body.slice(0, at) + String(edit.new ?? '') + body.slice(at + old.length);
+      }
+      if (body.length > NOTES_MAX_CHARS) throw new ValidationError(`Notes may be at most ${NOTES_MAX_CHARS} characters (these are ${body.length}): keep what a fresh session needs; finished threads can go (search_history finds them).`);
+      const content = notesPageContent({ task: place.key, title: task.title, body, labels: current.labels });
+      try {
+        const page = await this.saveWikiPageResolved(token, 'project', place.projectId,
+          { path: place.path, content, kind: 'memory', baseRevision: args.content !== undefined ? args.baseRevision! : current.revision }, { mainline: true });
+        await this.deps.store.kvSet(notesWrittenKey(task.id), String(Date.now()));
+        const caller = await this.deps.tokens.verify(token);
+        const attempts = new Set((await this.deps.store.attemptsOf(task.id).catch(() => [task])).map((t) => t.id));
+        if (!(caller?.taskId && attempts.has(caller.taskId))) {
+          const who = caller?.principal?.startsWith('user:') ? await this.deps.store.userDisplayName(caller.principal.slice(5)).catch(() => undefined) : undefined;
+          await this.deps.store.kvSet(notesNoticeKey(task.id), who || 'Someone');
+        }
+        // Open task pages re-read their Notes card (live updates).
+        const event = { taskId: task.id, type: 'notes.updated', ts: Date.now(),
+          payload: { path: place.path, revision: (page as { revision?: string }).revision, chars: body.length } };
+        const seq = await this.deps.store.appendEvent(event);
+        this.deps.bus?.emit({ ...event, seq });
+        return { path: place.path, revision: (page as { revision?: string }).revision ?? '', chars: body.length };
+      } catch (error) {
+        // Edits apply to what is there now: read it again once.
+        if (error instanceof WikiConflict && args.content === undefined && attempt === 0) continue;
+        throw error;
+      }
+    }
+  }
+
   async taskConversation(token: string, taskId: string, role = 'do'): Promise<{ role: string; session?: string; messages: Message[] }> {
     const task = (await this.deps.store.getTask(taskId));
     (await this.require(token, 'get_conversation', { projectId: task?.projectId, taskId }));
@@ -9028,6 +9185,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       ...(previous ? { credentialGrants: previous.credentialGrants, credentialPolicies: previous.credentialPolicies,
         permissionGrants: previous.permissionGrants } : {}),
     });
+    await this.copyNotesToFork(token, source, created, cut ? await this.forkPointTime(args.taskId, role, cut) : undefined);
     if (!cut) return created;
     const start = created.params._forkWorld as ForkWorldSource | undefined;
     return { ...created, fork: {
@@ -9035,6 +9193,41 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       ...(cut.skipped.length ? { skipped: cut.skipped.map((message) => message.id) } : {}),
       ...(start?.files && start.base === created.params.base ? { files: start.files } : {}),
     } };
+  }
+
+  /** A fork starts from a copy of its source's Notes (wiki features/long-running):
+   *  they are its agent's memory as much as its session is. As they stood at
+   *  its fork point (`until`, ms; absent: now) — never what was written after
+   *  (wiki features/fork-from-here § One rule): the current page when nothing
+   *  was written since, else the version the wiki's Git history holds, else
+   *  none. Its own page from then on. Best effort: a caller who may not write
+   *  the wiki forks without them, and the fork's agent writes its own. */
+  private async copyNotesToFork(token: string, source: TaskRecord, fork: TaskRecord, until?: number): Promise<void> {
+    try {
+      const notes = await this.taskNotes(token, source.id);
+      if (!notes.exists) return;
+      let body = notes.content;
+      const written = Number(await this.deps.store.kvGet(notesWrittenKey(source.id))) || 0;
+      if (until !== undefined && written > until) {
+        const then = wikiPageAt(ensureProjectWikiRepository(this.deps.contentDir ?? paths().content, notes.projectId), notes.path, until);
+        body = then === undefined ? '' : pageBodyOf(then);
+      }
+      if (!body.trim()) return;
+      await this.saveTaskNotes(token, fork.id, { content: body, baseRevision: '' });
+      // Not an edit its agent must hear about: they are where it starts.
+      await this.deps.store.kvDelete(notesNoticeKey(fork.id));
+    } catch (error) {
+      console.warn(`[karmax] ${fork.id}: could not copy the Notes of ${source.id}:`, error instanceof Error ? error.message : error);
+    }
+  }
+
+  /** When a fork's source stood where the fork is cut: when the first message
+   *  it does not keep arrived (absent: nothing after the cut, so now). */
+  private async forkPointTime(taskId: string, role: string, cut: ForkCut): Promise<number | undefined> {
+    const { messages } = await sourceConversation(this.deps.store, taskId, role);
+    const last = cut.kept.at(-1);
+    const next = last ? messages[messages.findIndex((message) => message.id === last.id) + 1] : messages[0];
+    return next ? next.ts : undefined;
   }
 
   /** What a task's agent had before its own first message: nothing, or, when
@@ -11064,6 +11257,15 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       followUpTriggers = await this.checkedFollowUpTriggers(patch.followUpTriggers, task.projectId, taskId);
       delete patch.followUpTriggers;
     }
+    // Long-running mode (wiki features/long-running) is read by each turn from
+    // the stored params, never by the workflow: switchable while the task runs.
+    let longRunning: boolean | undefined;
+    if (Object.hasOwn(patch, 'longRunning')) {
+      if (typeof patch.longRunning !== 'boolean') throw new ValidationError('longRunning is true or false');
+      if (['done', 'cancelled'].includes(task.lastView?.status ?? '')) throw new ValidationError('This task has ended: its mode no longer changes');
+      longRunning = patch.longRunning;
+      delete patch.longRunning;
+    }
     this.assertBranchParams(patch);
     // A permanent co-ordinator's interval changes at any time; being one doesn't.
     const coordinatorEdit = Object.hasOwn(patch, 'coordinator');
@@ -11189,6 +11391,13 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
           (await this.deliverWorkflowMessage(taskId, diskGrownNotice(grown.machine.diskGb)).catch(() => undefined));
         else if (grown?.restart && live && caller.taskId !== taskId && !task.lastView?.outOfDisk)
           (await this.deliverWorkflowMessage(taskId, diskAtStartNotice(grown.machine.diskGb)).catch(() => undefined));
+      }
+      if (longRunning !== undefined) {
+        (await this.deps.store.patchTaskParams(taskId, { longRunning }));
+        result.applied = [...result.applied, 'longRunning'];
+        const event = { taskId, type: 'long-running.changed', ts: Date.now(), payload: { longRunning, by: caller.principal } };
+        const seq = await this.deps.store.appendEvent(event);
+        this.deps.bus?.emit({ ...event, seq });
       }
       // Read at each spend, so it applies from the next one.
       if (paymentPolicy !== undefined) {
@@ -11877,7 +12086,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     scope: string,
     id: string,
     write: boolean,
-    selector: { taskId?: string; branch?: string } = {},
+    selector: { taskId?: string; branch?: string; mainline?: boolean } = {},
   ): Promise<{ root: string; branch?: string; taskId?: string; writable: boolean; principal: string }> {
     if (scope !== 'organization' && scope !== 'project') throw new Error('wiki scope must be organization or project');
     let caller;
@@ -11886,7 +12095,9 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       if (!project) throw new NotFoundError(`no project ${id}`);
       caller = (await this.require(token, write ? 'skill:write' : 'project:read', { projectId: id, organizationId: project.organizationId }));
       const canonical = ensureProjectWikiRepository(this.deps.contentDir ?? paths().content, id);
-      const requestedTask = selector.taskId ?? (caller.taskId && caller.taskId !== '*' ? caller.taskId : undefined);
+      // `mainline` (never from a request): the canonical wiki, also for a task
+      // with a checkout of its own — a task's Notes (wiki features/long-running).
+      const requestedTask = selector.mainline ? undefined : selector.taskId ?? (caller.taskId && caller.taskId !== '*' ? caller.taskId : undefined);
       if (requestedTask) {
         const task = (await this.deps.store.getTask(requestedTask));
         if ((!task || task.projectId !== id) && selector.taskId) throw new NotFoundError('That task is not in this project');
@@ -11973,8 +12184,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     token: string,
     scope: WikiScope,
     id: string,
-    args: { path: string; content: string; kind?: 'skill' | 'memory'; create?: boolean; prevPath?: string },
-    selector: { taskId?: string; branch?: string } = {},
+    args: { path: string; content: string; kind?: 'skill' | 'memory'; create?: boolean; prevPath?: string; baseRevision?: string },
+    selector: { taskId?: string; branch?: string; mainline?: boolean } = {},
   ) {
     const view = (await this.wikiScope(token, scope, id, true, selector));
     const root = view.root;
@@ -11997,7 +12208,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
         }));
     }
     if (previousPath && previousPath !== nextPath) moveWikiPage(root, previousPath, nextPath);
-    const page = writeWikiPage(root, args.path, args.content, args.kind, { create: args.create });
+    const page = writeWikiPage(root, args.path, args.content, args.kind, { create: args.create,
+      ...(args.baseRevision !== undefined ? { baseRevision: args.baseRevision } : {}) });
     // Scope the commit to the page(s) this edit touched. The canonical wiki root is
     // shared by every browser tab and every agent editing this project's wiki, so a
     // whole-tree `git add -A` attributed a concurrent editor's half-written page to
@@ -12191,7 +12403,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
   async readWikiResolved(token: string, scope: WikiScope, id: string, rel = '', asked: WikiSelector = {}) {
     const { selector, gone, notice } = await this.openWikiSelector(token, scope, id, asked, false);
     const said = <R extends { view?: object }>(read: R): R => (gone ? { ...read, view: { ...read.view, gone, notice } } : read);
-    const remote = scope === 'project' ? await this.remoteWikiSnapshot(token, id, false, selector) : undefined;
+    const remote = scope === 'project' && !asked.mainline ? await this.remoteWikiSnapshot(token, id, false, selector) : undefined;
     if (!remote) return said(await this.readWiki(token, scope, id, rel, selector));
     try {
       return said(this.readWikiFromRoot(scope, id, rel, remote.root, {
@@ -12248,10 +12460,10 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
   }
 
   async saveWikiPageResolved(token: string, scope: WikiScope, id: string,
-    args: { path: string; content: string; kind?: 'skill' | 'memory'; create?: boolean; prevPath?: string },
+    args: { path: string; content: string; kind?: 'skill' | 'memory'; create?: boolean; prevPath?: string; baseRevision?: string },
     asked: WikiSelector = {}) {
     const { selector } = await this.openWikiSelector(token, scope, id, asked, true);
-    const remote = scope === 'project' ? await this.remoteWikiSnapshot(token, id, true, selector) : undefined;
+    const remote = scope === 'project' && !asked.mainline ? await this.remoteWikiSnapshot(token, id, true, selector) : undefined;
     if (!remote) {
       if (scope === 'organization') return this.inOrganizationWiki(token, id, () => this.saveWikiPage(token, scope, id, args, selector));
       if (scope !== 'project') return (await this.saveWikiPage(token, scope, id, args, selector));
@@ -12268,7 +12480,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     try {
       if (args.prevPath && safeWikiPath(args.prevPath) !== safeWikiPath(args.path))
         moveWikiPage(remote.root, args.prevPath, args.path);
-      const page = writeWikiPage(remote.root, args.path, args.content, args.kind, { create: args.create });
+      const page = writeWikiPage(remote.root, args.path, args.content, args.kind, { create: args.create,
+        ...(args.baseRevision !== undefined ? { baseRevision: args.baseRevision } : {}) });
       await remote.flush(`wiki: update ${page.path}`);
       return page;
     } finally { await remote.release(); }
