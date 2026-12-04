@@ -169,6 +169,13 @@ describe('the scrubber', () => {
     expect(scrubberFor(JSON.stringify({ number: 5555555555554444 })).scrub('5555555555554444')).toBe('[redacted]');
   });
 
+  it('keeps a timestamp that happens to pass Luhn: its key names a time, not a card', () => {
+    // 1764800000002 passes the Luhn check, as about one 13-digit timestamp in ten does.
+    const scrubber = scrubberFor(JSON.stringify({ version: 1, capturedAt: 1764800000002, cookies: [{ name: 'sid', value: 'Zq8xW2vB7nK4mR9tL3pY6cH1dF5gJ0sA' }] }));
+    expect(scrubber.scrub('{"capturedAt":1764800000002}')).toBe('{"capturedAt":1764800000002}');
+    expect(scrubber.scrub('Zq8xW2vB7nK4mR9tL3pY6cH1dF5gJ0sA')).toBe('[redacted]');
+  });
+
   it('scrubs a .env bag\'s secrets, not its configuration', () => {
     // Assembled, so the file holds nothing GitHub push protection takes for a live Stripe key.
     const stripeKey = 'sk_' + 'live_51Hx0123456789abcdefABCDEF';

@@ -314,3 +314,35 @@ describe('insights: model logins', () => {
   });
 });
 });
+
+describe('one task\'s usage (GET /api/tasks/:id/usage)', () => {
+  it('adds up its turns per model at list price and its computer time, and reads only its own rows', async () => {
+    const { Store } = await import('../src/store/db.js');
+    const { taskUsageSummary } = await import('../src/platform/insights-usage.js');
+    const store = await Store.create(':memory:');
+    try {
+      const organization = await store.createOrganization({ name: 'Canary', ownerUserId: 'user_1' } as any);
+      const project = await store.createProject('Run', {}, organization.id);
+      const task = await store.createTask({ projectId: project.id, title: 't', workflow: 'software-dev', workflowVersion: '1.0.0', params: { prompt: 't' } as any });
+      const other = await store.createTask({ projectId: project.id, title: 'o', workflow: 'software-dev', workflowVersion: '1.0.0', params: { prompt: 'o' } as any });
+      const tokens = (id: string, taskId: string, model: string, inputTokens: number, outputTokens: number) => store.recordUsage({
+        id, organizationId: organization.id, projectId: project.id, taskId, provider: 'anthropic', kind: 'agent.tokens',
+        quantity: inputTokens + outputTokens, unit: 'token', costMicros: 0, startedAt: 1, endedAt: 1, fundingSource: 'byok',
+        metadata: { model, inputTokens, outputTokens } } as any);
+      await tokens('a', task.id, 'claude-haiku-5-5', 1_000_000, 100_000);
+      await tokens('b', task.id, 'claude-haiku-5-5', 1_000_000, 100_000);
+      await tokens('c', other.id, 'claude-opus-5-5', 1_000_000, 100_000);
+      await store.recordUsage({ organizationId: organization.id, projectId: project.id, taskId: task.id, provider: 'e2b',
+        kind: 'world.active', quantity: 600, unit: 'second', costMicros: 222_000, startedAt: 1, endedAt: 601 } as any);
+      const summary = taskUsageSummary(await store.taskUsageRows(organization.id, task.id));
+      expect(Object.keys(summary.models)).toEqual(['claude-haiku-5-5']);
+      expect(summary.models['claude-haiku-5-5']).toMatchObject({ turns: 2, inputTokens: 2_000_000, outputTokens: 200_000 });
+      expect(summary.modelUsd).toBeGreaterThan(0);
+      expect(summary.modelUsd).toBeCloseTo(summary.models['claude-haiku-5-5']!.usd);
+      expect(summary.compute).toEqual({ 'e2b:world.active': { seconds: 600, costMicros: 222_000 } });
+      expect(summary.computeUsd).toBeCloseTo(0.222);
+      // Another organization's rows for the same task id are not this task's.
+      expect(await store.taskUsageRows('org_other', task.id)).toEqual([]);
+    } finally { await store.close(); }
+  });
+});

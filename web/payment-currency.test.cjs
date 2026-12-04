@@ -20,7 +20,7 @@ function extractFn(name) {
 global.esc = (value) => String(value ?? '').replace(/[&<>"]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[char]);
 eval(src.match(/^const usd = .*$/m)[0].replace('const usd', 'global.usd'));
 eval(src.match(/^const PAYMENT_STATUS_LABELS = [\s\S]*?};$/m)[0].replace('const PAYMENT_STATUS_LABELS', 'global.PAYMENT_STATUS_LABELS'));
-for (const name of ['currencyDigits', 'money', 'toMinorUnits', 'fromMinorUnits', 'paymentStatusLabel', 'spendRequestRow', 'readTaskPayments']) eval(`global.${name} = ${extractFn(name)}`);
+for (const name of ['currencyDigits', 'money', 'toMinorUnits', 'fromMinorUnits', 'paymentStatusLabel', 'spendRequestRow', 'readTaskPayments', 'mayApproveRequest', 'waitingOnHtml']) eval(`global.${name} = ${extractFn(name)}`);
 
 let pass = 0;
 let fail = 0;
@@ -35,9 +35,13 @@ ok(money(1234, 'kwd') === format(1.234, 'kwd'), 'dinars have three decimals');
 ok(toMinorUnits('1000', 'jpy') === 1000 && toMinorUnits('7.5', 'eur') === 750 && toMinorUnits('1.25', 'kwd') === 1250, 'budgets convert by the currency exponent');
 ok(fromMinorUnits(1000, 'jpy') === '1000' && fromMinorUnits(750, 'eur') === '7.50', 'budgets display by the currency exponent');
 
-const row = spendRequestRow({ id: 'r1', amount: 5000, currency: 'jpy', merchant: 'shop.example.jp', status: 'pending_approval' });
+const row = spendRequestRow({ id: 'r1', amount: 5000, currency: 'jpy', merchant: 'shop.example.jp', status: 'pending_approval', mayApprove: true });
 ok(row.includes(esc(format(5000, 'jpy'))) && !row.includes('$'), 'an approval shows the request\'s own currency');
 ok(spendRequestRow({ id: 'r2', amount: 250, status: 'pending_approval' }).includes('$2.50'), 'a request without a currency is dollars');
+// Its Approve/Deny only for whoever the server says may decide it (the permission engine); else whom it waits on.
+ok(row.includes('data-payapprove="r1"'), 'a request its reader may decide offers Approve');
+const waiting = spendRequestRow({ id: 'r3', amount: 250, status: 'pending_approval', mayApprove: false, waitingOn: 'Ada Owner' });
+ok(!waiting.includes('data-payapprove') && waiting.includes('Waiting on Ada Owner'), 'a request its reader may not decide says whom it waits on');
 
 const box = { dataset: { policy: JSON.stringify({ cardIds: ['c1'] }) }, querySelector: (selector) => selector === '.payment-budget'
   ? { value: '1000', checkValidity: () => true } : { value: 'jpy' } };

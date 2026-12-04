@@ -265,7 +265,7 @@ const EMPTY = { ...fixture(), totals: { ...fixture().totals, shipped: 0, created
 
     // Storage lens: stored bytes by kind; the quota is far above, so it is named, not drawn.
     await page.locator('[data-ins-lens="storage"]').click();
-    assert.deepEqual(await page.$$eval('.ins-chart .ins-legend span', els => els.map(e => e.textContent)), ['Data versions', 'Task workspaces', 'Review files', 'Quota']);
+    assert.deepEqual(await page.$$eval('.ins-chart .ins-legend span', els => els.map(e => e.textContent)), ['Data versions', 'Task workspaces', 'Artifacts', 'Quota']);
     assert.equal(await page.locator('.ins-svg .ins-limit line').count(), 0);
     assert.equal(await page.locator('.ins-svg .ins-limit.off text').textContent(), 'Quota 150 GB ↑');
     {

@@ -1,0 +1,2 @@
+{"source": "#1101 (task_mx2wex7nf8461abcd2), fixed in 95d88fdb; rubric from incidents/lessons", "kind": "write-up", "limit": 1500,
+ "messages": ["prompt.md"], "grader": ["../../graders/rubric.py"], "grader_args": ["rubric.json"]}

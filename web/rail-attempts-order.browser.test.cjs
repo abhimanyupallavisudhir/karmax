@@ -30,12 +30,12 @@ const { fakeConsole, launch, taskView } = require('../tests/helpers/fake-console
       forkSourceSummaries: [{ id: source.id, num: source.num, title: source.title, lastView: source.lastView }],
     });
 
-    // The rail's sections, top to bottom, by what each one is (a heading's count left out).
+    // The rail's sections, top to bottom, by what each one is (a heading's ⓘ and count left out).
     const railOrder = (page) => page.locator('#tp-rail .rail-inner > *').evaluateAll((sections) => sections.map((el) => {
       if (el.matches('.rail-links')) return 'links';
       if (el.querySelector('.attempts, #add-attempt')) return 'Attempts';
       if (el.querySelector('.checkout-list')) return 'Branches';
-      return el.querySelector('.rail-h')?.textContent.replace(/\s*\d+\/\d+\s*$/, '').trim() || (el.querySelector('.rail-meta, .org-priority') ? 'meta' : el.className);
+      return el.querySelector('.rail-h')?.textContent.replace(/ⓘ/g, '').replace(/\s*\d+\/\d+\s*$/, '').trim() || (el.querySelector('.rail-meta, .org-priority') ? 'meta' : el.className);
     }).filter((name) => name));
     const expectOrder = async (page, label) => {
       const order = await railOrder(page);

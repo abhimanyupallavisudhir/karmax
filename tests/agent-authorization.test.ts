@@ -200,6 +200,8 @@ describe('my_authorization tool', () => {
   it('is offered to every agent next to request_permission', () => {
     const tool = TOOL_SCHEMAS.find((schema) => schema.name === 'my_authorization');
     expect(tool).toBeDefined();
-    expect(Object.keys((tool!.parameters as any).properties)).toEqual(['method', 'path']);
+    expect(Object.keys((tool!.parameters as any).properties)).toEqual(['method', 'path',
+      // explain arguments: the same decision as GET /api/authorization/explain
+      'capability', 'task_id', 'project_id', 'avatar_id', 'request', 'verb']);
   });
 });

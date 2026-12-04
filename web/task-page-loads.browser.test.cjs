@@ -20,7 +20,7 @@ const wait = (ms) => new Promise(resolve => setTimeout(resolve, ms));
       ({ id: `t${n}`, projectId: 'p', num: n, title: `Task ${n}`, workflow: 'software-dev', params: {}, tags: [], lastView });
     const tasks = [1, 2, 3, 4, 5, 6].map(n => task(n));
     const schema = [{ name: 'software-dev', params: [], stages: [{ key: 'do', label: 'Working' }, { key: 'review', label: 'Review' }] }];
-    const permission = (id, fields = {}) => ({ id, taskId: 't1', status: 'pending', role: 'do', capabilities: ['task:read'], audience: ['@owners'], reason: 'needs it', ...fields });
+    const permission = (id, fields = {}) => ({ id, taskId: 't1', status: 'pending', mayApprove: true, mayDeny: true, role: 'do', capabilities: ['task:read'], audience: ['@owners'], reason: 'needs it', ...fields });
     const permissions = {
       t1: [permission('dismissed', { dismissed: { by: 'u' } })],
       t2: [permission('raced', { taskId: 't2' })],

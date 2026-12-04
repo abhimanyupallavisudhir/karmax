@@ -68,3 +68,32 @@ select { padding: 3px 6px; border: 1px solid var(--line); border-radius: 7px; ba
 .log li { display: grid; grid-template-columns: 38px 40px 1fr; gap: 6px; padding: 3px 0; color: var(--ink-2); font-size: 12px; }
 .log time { color: var(--ink-3); font-variant-numeric: tabular-nums; }
 .log .what { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Giving this site's sign-in to a task: a ticket that hands one key over.
+   The task it goes to wears the agents' gold, as its tab group does. */
+.give-open { grid-column: 1 / -1; justify-self: start; background: none; border: 0; padding: 2px 0; color: var(--ink-2); cursor: pointer;
+  font-size: 12px; text-decoration: underline; text-decoration-color: var(--gold); text-decoration-thickness: 2px; text-underline-offset: 3px; }
+.give-open:hover { color: var(--ink); }
+.give { display: grid; gap: 8px; padding: 10px 12px; background: var(--surface); border: 1px solid var(--line); border-left: 3px solid var(--gold); border-radius: 10px; }
+.give-row { display: grid; grid-template-columns: 32px 1fr auto; align-items: center; gap: 6px; }
+.give-row label { color: var(--ink-3); font-size: 12px; }
+.give-row select { min-width: 0; width: 100%; }
+.tip { position: relative; display: inline-grid; place-items: center; width: 16px; height: 16px; border-radius: 50%; border: 1px solid var(--line);
+  color: var(--ink-3); font-size: 10px; cursor: help; }
+.tip:hover::after, .tip:focus::after { content: attr(data-tip); position: absolute; right: 0; top: 20px; z-index: 2; width: 240px; padding: 8px 10px;
+  background: var(--ink); color: var(--paper); border-radius: 8px; font-size: 12px; line-height: 1.35; white-space: normal; text-align: left; }
+.risk { margin: 0; display: flex; align-items: center; gap: 6px; color: var(--stop); font-size: 12px; }
+.risk::before { content: "!"; display: inline-grid; place-items: center; width: 14px; height: 14px; border-radius: 3px; background: var(--stop); color: var(--stop-ink); font-weight: 700; font-size: 10px; }
+.give-actions { display: flex; align-items: center; gap: 12px; }
+.give-go { padding: 7px 14px; border-radius: 8px; border: 0; background: var(--ink); color: var(--paper); font-weight: 600; cursor: pointer; }
+.give-go:disabled { opacity: .5; cursor: default; }
+.give-done { margin: 0; color: var(--ink-2); font-size: 12px; }
+.give-done:empty { display: none; }
+.give-done.ok { color: var(--ink); }
+.give-done.ok::before { content: "✓ "; color: var(--gold); font-weight: 700; }
+.give-done.failed { color: var(--stop); }
+.row.given-row { grid-template-columns: 1fr auto auto auto; }
+.group.mine { background: var(--gold-weak); color: var(--ink); }
+.state { font-size: 11px; color: var(--ink-3); }
+.state.rejected { color: var(--stop); }
+.give-title { margin: 0; font-weight: 600; }

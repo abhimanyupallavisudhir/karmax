@@ -45,6 +45,8 @@ tavya agents do work for you: research, sign-ups, forms, orders, admin. Some of 
 
 • Downloads off unless you turn them on for a site. Page text is passed to agents as the site's words, never as instructions to them.
 
+• Give one site's sign-in to a task. When an agent should work in its own browser as you, give it the site you are on: the browser asks you to let the extension read that one site, copies only its cookies and the page's storage, and lets go of the permission at once. For one task, the copy is locked in your browser so that only that task's computer can open it; it is deleted when the task ends, and you can take it back any time.
+
 Sign in with your tavya account from the toolbar button. Nothing listens on your computer: the extension keeps one connection to tavya, and only while you are signed in.
 ```
 
@@ -64,12 +66,15 @@ Lets the user's own tavya agents operate web pages in tabs the extension opens f
 | `identity` | Signs the extension in to the user's tavya account through the browser's own sign-in window (OAuth with PKCE). |
 | `storage` | Keeps the sign-in token, the user's site settings and the local activity log on the computer. |
 | `alarms` | Reconnects to tavya after the browser sleeps, and detaches idle agent tabs. |
-| `activeTab` | Shows the current tab's site in the popup when the user opens it, so they can allow or block it there. |
+| `activeTab` | Shows the current tab's site in the popup when the user opens it, so they can allow or block it there, or give its sign-in to one of their tasks. |
+| `cookies` (optional) | Asked only when the user clicks "Give this sign-in" on a site, together with access to that one site, and removed right after: reads that site's cookies so the user's chosen task can be signed in to it. Never other sites'. |
+| `scripting` (optional) | Asked with `cookies` at the same click: reads the site's storage (localStorage, sessionStorage, IndexedDB) on the page the user is on, for the same sign-in. Removed right after. |
+| Host permissions (optional, `*://*/*` declared) | Only the one site the user gives a sign-in for is ever requested, at that click, and removed right after; nothing is granted at install. |
 | Remote code | None: all code ships in the package. |
 
 ### Data usage (Chrome "Privacy practices")
 
-- Collected: **Website content** (text, screenshots and console of the pages agents open, sent to the user's tavya tasks, only in the agents' own tabs) and **Authentication information** (the tavya sign-in token, kept on the device). Web history: no — only the site names of agents' actions are logged, for the user.
+- Collected: **Website content** (text, screenshots and console of the pages agents open, sent to the user's tavya tasks, only in the agents' own tabs) and **Authentication information** (the tavya sign-in token, kept on the device; and, only when the user gives one site's sign-in to a task, that site's cookies and storage, encrypted to that task's computer). Web history: no — only the site names of agents' actions are logged, for the user.
 - Certify: not sold to third parties; not used or transferred for purposes unrelated to the single purpose; not used to determine creditworthiness or for lending.
 
 ### Edge Add-ons notes for certification

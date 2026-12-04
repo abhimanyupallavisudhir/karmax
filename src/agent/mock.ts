@@ -1,10 +1,12 @@
 import { AdapterTurn, AgentAdapter, PlatformToolContext, TurnInput } from './types.js';
+import { briefed } from './history.js';
 import { parseTransition } from '../resolve/transitions.js';
 import { ProviderCapacityFull, providerErrorFromMessage } from './limits.js';
 import { worldRepoTarget, worldRepos, worldWorkingRelativePath } from '../world/types.js';
 import { computerlessToolHandlers, platformToolHandlers as allToolHandlers } from './tools.js';
 import type { World } from '../world/types.js';
 import { isComputerless } from '../domain/computer.js';
+import { isSetupNotice } from '../domain/participants.js';
 
 /** The mock's tools, as a real adapter offers them: in a world, every
  * platform tool; without a computer, tavya's own only. */
@@ -14,6 +16,7 @@ function platformToolHandlers(world: World, ctx: PlatformToolContext) {
 import { SUB_TASK_ACTIONS, type SubTaskAction } from '../domain/types.js';
 import { readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
+import type { SDKUserMessage, SpawnedProcess } from '@anthropic-ai/claude-agent-sdk';
 
 /**
  * Deterministic mock agent for hermetic tests. It executes simple directives
@@ -56,6 +59,9 @@ import { spawn } from 'node:child_process';
  *   @sigtermonce                    the FIRST time per world, SIGTERM a stand-in harness
  *                                   process from outside mid-turn, failing as Claude Code
  *                                   does ("process exited with code 143"; #1079)
+ *   @inputlostonce                  the FIRST time per world, run the real Agent SDK over an
+ *                                   agent in a sandbox whose input fails once, failing as the
+ *                                   Claude adapter does (a lost channel; tavya-error a4e530f886122123)
  *   @failworld <message>            throw on this and every later turn in this world, the
  *                                   retries' resume prompts included (a fault that persists)
  *   @capacityfull <n> <message>     fail this and the next n-1 turns in this world as a
@@ -73,6 +79,7 @@ import { spawn } from 'node:child_process';
  *                                   `role: first line` entry per message (shared conversations)
  *   @heardlast                      report the newest message this turn was handed, in full
  *   @instructed <text>              report whether this turn's system prompt contains <text>
+ *   @context <tokens> [compacted]   report the session's size (and a compaction), as a harness does
  *   @say <markdown>                 the turn's reply (\n decoded); replaces the directive log
  *   @summary <text>                 the completion summary Review shows (default: none)
  *   @step <kind> <title> [:: detail]  show one activity row (read/edit/command/search/tool)
@@ -116,6 +123,61 @@ async function stoppedFromOutside(): Promise<Error> {
   return new Error(`Claude Code process exited with code ${await exited}`);
 }
 
+/** The real Agent SDK over a stand-in agent in a sandbox whose input fails
+ * once, as envd's did (tavya-error a4e530f886122123): a message sent to the
+ * working agent cannot be delivered. The turn fails as the Claude adapter's
+ * does, with what `RemoteSpawnedProcess` reports of the process. */
+async function inputLost(): Promise<Error> {
+  const [{ query }, { RemoteSpawnedProcess }] = await Promise.all([import('@anthropic-ai/claude-agent-sdk'), import('./remote-process.js')]);
+  let out!: (chunk: string) => void;
+  let exit!: (code: number | null, termination?: { signal: NodeJS.Signals }) => void;
+  let users = 0;
+  const say = (message: Record<string, unknown>) => out(`${JSON.stringify(message)}\n`);
+  const world = {
+    handle: { id: 'mock_input_lost', root: '/workspace' },
+    async openPty() {
+      return {
+        onData(listener: typeof out) { out = listener; queueMicrotask(() => out('\x1eKARMAX_AGENT_READY\x1e\n')); return () => {}; },
+        onExit(listener: typeof exit) { exit = listener; return () => {}; },
+        async write(data: string) {
+          for (const line of data.split('\n').filter(Boolean)) {
+            let frame: any;
+            try { frame = JSON.parse(line); } catch { continue; }
+            if (frame.type === 'control_request')
+              say({ type: 'control_response', response: { subtype: 'success', request_id: frame.request_id, response: {} } });
+            if (frame.type !== 'user') continue;
+            if (++users > 1) throw new Error('[unavailable] sandbox input could not be sent');
+            say({ type: 'system', subtype: 'init', session_id: 'mock-input-lost', mcp_servers: [] });
+            say({ type: 'assistant', session_id: 'mock-input-lost', message: { role: 'assistant', content: [{ type: 'text', text: 'Working.' }] } });
+          }
+        },
+        async resize() {},
+        async close() { queueMicrotask(() => exit(null, { signal: 'SIGHUP' })); },
+      };
+    },
+    async exec() { return { code: 0, stdout: '', stderr: '' }; },
+  } as unknown as World;
+  let child: InstanceType<typeof RemoteSpawnedProcess> | undefined;
+  const stop = new AbortController();
+  let followUp!: () => void;
+  const followUpSent = new Promise<void>((resolve) => { followUp = resolve; });
+  const user = (content: string): SDKUserMessage => ({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null });
+  async function* prompt() {
+    yield user('work');
+    await followUpSent;
+    yield user('status check');
+    await new Promise<void>((resolve) => stop.signal.addEventListener('abort', () => resolve(), { once: true }));
+  }
+  try {
+    for await (const message of query({ prompt: prompt(), options: { abortController: stop,
+      spawnClaudeCodeProcess: (spawned) => (child = new RemoteSpawnedProcess(world, 'agent', '/workspace', {}, spawned.signal)) as unknown as SpawnedProcess } }))
+      if (message.type === 'assistant') followUp();
+    return new Error('the agent ended although its input failed');
+  } catch (error) {
+    return child?.lost ?? (error instanceof Error ? error : new Error(String(error)));
+  } finally { stop.abort(); }
+}
+
 export class MockAdapter implements AgentAdapter {
   readonly provider = 'mock' as const;
 
@@ -130,7 +192,11 @@ export class MockAdapter implements AgentAdapter {
     // Mirror the real adapters: publish the session id the moment it exists and
     // beat once, so an interrupted turn's retry can resume it (heartbeat details
     // carry the session — see runAgentTurn) and pending cancellations deliver.
-    const session = input.session ?? `mock-${input.world.handle.id}`;
+    // A long-running task's fresh session is a new one, as a real harness's is.
+    const session = input.session ?? (input.briefing !== undefined ? `mock-${input.world.handle.id}-${Date.now().toString(36)}` : `mock-${input.world.handle.id}`);
+    // What the agent is handed: a fresh long-running session reads its briefing, then what is new.
+    const handed = input.briefing !== undefined ? briefed(input) : input.messages;
+    let context: import('./types.js').SessionContext | undefined;
     ctx.onSession?.(session);
     ctx.heartbeat?.();
 
@@ -399,6 +465,12 @@ export class MockAdapter implements AgentAdapter {
           outputs.push(told ? 'fresh session, told why' : 'fresh session');
           break;
         }
+        case 'inputlostonce': {
+          const key = `${input.world.handle.id}:inputlost`;
+          if (failedOnce.has(key)) break;
+          failedOnce.add(key);
+          throw await inputLost();
+        }
         case 'sigtermonce': {
           const key = `${input.world.handle.id}:sigterm`;
           if (failedOnce.has(key)) break;
@@ -500,11 +572,17 @@ export class MockAdapter implements AgentAdapter {
           outputs.push(`${input.systemPrompt.includes(rest) ? 'instructed' : 'not instructed'}: ${rest}`);
           break;
         case 'heardlast':
-          outputs.push(`heard last: ${input.messages.at(-1)?.text ?? ''}`);
+          outputs.push(`heard last: ${handed.at(-1)?.text ?? ''}`);
           break;
         case 'heard':
-          outputs.push(`heard: ${input.messages.map((m) => `${m.role}: ${m.text.split('\n')[0]}`).join(' | ')}`);
+          outputs.push(`heard: ${handed.map((m) => `${m.role}: ${m.text.split('\n')[0]}`).join(' | ')}`);
           break;
+        case 'context': {
+          // @context <tokens> [compacted]: the session's size the harness reports.
+          const [tokens, flag] = rest.trim().split(/\s+/);
+          context = { ...(Number(tokens) ? { tokens: Number(tokens) } : {}), ...(flag === 'compacted' ? { compacted: true } : {}) };
+          break;
+        }
         case 'profile':
           // Echo the model/effort this turn actually ran with, so tests can assert
           // an in-flight retune (SPEC §5.5) reaches the agent on its next turn.
@@ -524,7 +602,8 @@ export class MockAdapter implements AgentAdapter {
     // injected as a system message that never reaches the parent agent.
     const persistent = failingWorlds.get(input.world.handle.id);
     if (persistent) throw providerErrorFromMessage('mock', persistent);
-    const recent = input.messages.filter((m) => m.role === 'user');
+    // tavya's setup notice after the prompt is read with it, not instead of it.
+    const recent = handed.filter((m) => m.role === 'user' && !isSetupNotice(m));
     const initialText = recent.length ? recent[recent.length - 1]!.text : input.systemPrompt;
     const full = initialText.match(/^@capacityfull\s+(\d+)\s*(.*)$/m);
     if (full && !capacityFull.has(input.world.handle.id))
@@ -609,6 +688,7 @@ done < unresolved
       session,
       output: reply,
       delivered: deliveredIndex,
+      ...(context ? { context } : {}),
       ...(pendingSubagents ? { pendingSubagents } : {}),
       ...(pendingBackgroundShells ? { pendingBackgroundShells } : {}),
     };

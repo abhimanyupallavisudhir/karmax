@@ -111,6 +111,8 @@ describe('Daytona cloud world provider', () => {
 
     expect(createOptions).toMatchObject({ snapshot: 'snapshot-v1', public: false, autoStopInterval: 2,
       domainAllowList: expect.stringContaining('registry.npmjs.org') });
+    // The harnesses tavya installs: npm's, and Freehand's from PyPI.
+    expect(String((createOptions as any).domainAllowList).split(',')).toEqual(expect.arrayContaining(['pypi.org', 'files.pythonhosted.org']));
     expect(createOptions).not.toHaveProperty('resources');
     expect(createOptions).not.toHaveProperty('networkBlockAll');
     expect(world.handle).toMatchObject({ version: 2, kind: 'daytona', provider: 'daytona', root: '/home/daytona/karmax' });

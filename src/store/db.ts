@@ -143,6 +143,7 @@ import { coordinatorSetting } from '../domain/coordinator.js';
 import { agentHistoryArchive, type AgentHistoryArchive, type AgentHistoryRow } from './agent-histories.js';
 import { noteExternalEffect } from './transaction-effects.js';
 import { STEP_ID_MAX_BYTES, type AgentStep, type StepTurn } from '../domain/agent-steps.js';
+import { TASK_HISTORY_TABLE_NAMES, forgetHistorySteps, taskHistoryTables } from './task-history.js';
 import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, countSteps, countTurns, eventTurns, mergeCountedSteps, postgresStepTriggers,
   sqliteStepTriggers, stepOf, turnOf } from './agent-steps.js';
 import { ATTENTION_TABLES, ATTENTION_TABLE_NAMES } from './attention.js';
@@ -1483,6 +1484,8 @@ export class Store {
     // People's attention (src/store/attention.ts): derived, rebuilt from events.
     await this.db.exec(ATTENTION_TABLES);
     await this.migrateBoundedStepKeys();
+    // A task's searchable history (wiki features/history-search): derived, indexed on demand.
+    for (const sql of taskHistoryTables(this.db.dialect)) await (this.db.dialect === 'postgres' ? this.db.exec(sql) : this.db.prepare(sql).run());
     if (!(await this.kvGet('migration:delegations-without-expiry'))) {
       await this.extendDelegationsWithoutExpiry();
       await this.kvSet('migration:delegations-without-expiry', '1');
@@ -2391,7 +2394,8 @@ export class Store {
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
-      for (const table of [...AGENT_STEP_TABLE_NAMES, ...ATTENTION_TABLE_NAMES]) (await deleteRows(this.db, table, 'taskId', taskIds));
+      for (const table of AGENT_STEP_TABLE_NAMES) (await deleteRows(this.db, table, 'taskId', taskIds));
+      for (const table of [...TASK_HISTORY_TABLE_NAMES, ...ATTENTION_TABLE_NAMES]) (await deleteRows(this.db, table, 'taskId', taskIds));
       (await deleteRows(this.db, 'world_instances', 'worldId', taskIds));
       (await deleteRows(this.db, 'task_intents', 'id', intentIds));
       (await this.db.prepare('DELETE FROM inbox WHERE taskId IN (SELECT id FROM tasks WHERE projectId=?)').run(id));
@@ -3365,7 +3369,8 @@ export class Store {
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
-      for (const table of [...AGENT_STEP_TABLE_NAMES, ...ATTENTION_TABLE_NAMES]) (await deleteRows(this.db, table, 'taskId', taskIds));
+      for (const table of AGENT_STEP_TABLE_NAMES) (await deleteRows(this.db, table, 'taskId', taskIds));
+      for (const table of [...TASK_HISTORY_TABLE_NAMES, ...ATTENTION_TABLE_NAMES]) (await deleteRows(this.db, table, 'taskId', taskIds));
       (await deleteRows(this.db, 'world_instances', 'worldId', taskIds));
       (await deleteRows(this.db, 'task_intents', 'id', intentIds));
       (await deleteRows(this.db, 'settings', 'scopeKey', projectSettingKeys));
@@ -5733,7 +5738,8 @@ export class Store {
       (await deleteRows(this.db, 'delivery_outbox', 'inboxId', inboxIds));
       (await this.db.prepare('DELETE FROM inbox WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM events WHERE taskId = ?').run(taskId));
-      for (const table of [...AGENT_STEP_TABLE_NAMES, ...ATTENTION_TABLE_NAMES]) (await this.db.prepare(`DELETE FROM ${table} WHERE taskId = ?`).run(taskId));
+      for (const table of AGENT_STEP_TABLE_NAMES) (await this.db.prepare(`DELETE FROM ${table} WHERE taskId = ?`).run(taskId));
+      for (const table of [...TASK_HISTORY_TABLE_NAMES, ...ATTENTION_TABLE_NAMES]) (await this.db.prepare(`DELETE FROM ${table} WHERE taskId = ?`).run(taskId));
       (await this.db.prepare('DELETE FROM task_tags WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_todos WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_bookmarks WHERE taskId = ?').run(taskId));
@@ -5880,6 +5886,12 @@ export class Store {
     (await this.db.prepare('DELETE FROM task_subscribers WHERE taskId=? AND principalKey=?').run(taskId, principalKey(principal)));
   
     });
+  }
+
+  /** The tasks a person follows (their own, the ones they were added to), newest first. */
+  async subscribedTaskIds(userId: string, limit = 200): Promise<string[]> {
+    return ((await this.db.prepare('SELECT taskId FROM task_subscribers WHERE principalKey=? ORDER BY createdAt DESC LIMIT ?')
+      .all(`user:${userId}`, Math.max(1, Math.min(limit, 1000)))) as Array<{ taskId: unknown }>).map((r) => String(r.taskId));
   }
 
   async subscribersFor(taskId: string): Promise<PrincipalRef[]> {
@@ -6445,7 +6457,8 @@ export class Store {
     // A question a person put aside ("Not now", wiki features/task-todos): off
     // For me, and kept off while the task waits on that same ask; asked again
     // (another question or deadline), it is an ask again.
-    if (ev.type === 'ask.dismissed') {
+    // …and one its asker withdrew or replaced (KarmaxApi.withdrawAsk): asks nobody now.
+    if (ev.type === 'ask.dismissed' || ev.type === 'ask.withdrawn') {
       if (ev.payload.wait) (await this.deleteInbox("taskId=? AND kind='escalated'", [task.id]));
       return;
     }
@@ -7025,6 +7038,21 @@ export class Store {
     });
   }
 
+  /** What a task's agents have spent on model tokens, at list prices (the
+   *  quota scheduler's pricing): the context meter's starting total. */
+  async taskModelSpendUsd(taskId: string): Promise<number> {
+    const { usageCostUsd } = await import('../scheduling/costs.js');
+    const rows = (await this.db.prepare(`SELECT metadata FROM usage_events WHERE taskId=? AND kind='agent.tokens'`).all(taskId)) as Array<{ metadata: string | null }>;
+    let usd = 0;
+    for (const row of rows) {
+      try {
+        const m = typeof row.metadata === 'string' ? JSON.parse(row.metadata) : row.metadata;
+        if (m && Number.isFinite(m.inputTokens)) usd += usageCostUsd(m, m.model);
+      } catch { /* a row without readable metadata adds nothing */ }
+    }
+    return usd;
+  }
+
   // ─── Bookmarks (wiki features/bookmarks) ───────────────────────────────────────
 
   /** A task's bookmarks, in the order they were added. */
@@ -7594,7 +7622,9 @@ export class Store {
       // turn's session checkpoint and journal.
       for (const value of [`session:${taskId}:`, `sessionmeta:${taskId}:`, `turnsession:${taskId}#`, `turnsession:${taskId}:`, `turnresult:${taskId}:`, `task-create:${taskId}:`,
         `turnend:${taskId}:`, `view-conversation:${taskId}:`, `view-publication-fence:${taskId}:`, `resource-checkpoint:${taskId}:`, `resource-stamp:${taskId}:`, `resource-changes:${taskId}:`,
-        `secretref:${taskId}:`]) await this.kvDeletePrefix(value);
+        `secretref:${taskId}:`,
+        // An Avatār called in to decide its requests (src/platform/avatar-decisions.ts).
+        `avatar-decision:${taskId}:`]) await this.kvDeletePrefix(value);
     }
   
     });
@@ -8099,6 +8129,8 @@ export class Store {
         deleted += Number((await this.db.prepare(`DELETE FROM events WHERE taskId = ? AND seq IN (${some.map(() => '?').join(', ')})`)
           .run(taskId, ...some)).changes);
       }
+      // A step indexed under an event that aged out goes with it.
+      (await forgetHistorySteps(this, taskId, events.map((event) => event.seq)));
       // Deleting marked the task pending. It is not, once its turns match
       // again; one that was already stays so, and is counted whole.
       if (pending || !events.some((event) => event.turn !== undefined)) return deleted;
@@ -10310,6 +10342,21 @@ export class Store {
   async pruneComputeHolds(now = Date.now()): Promise<number> {
     return Number((await this.db.prepare('DELETE FROM compute_holds WHERE COALESCE(closedAt, endsAt)<?')
       .run(now - 7 * 24 * 60 * 60_000)).changes ?? 0);
+  }
+
+  /** A task's usage rows, oldest first: each agent turn's reported tokens
+   * (`agent.tokens`) and each stretch of its computer (`world.*`). What a task
+   * cost to run (GET /api/tasks/:id/usage; the canary's per-run cost). */
+  async taskUsageRows(organizationId: string, taskId: string): Promise<Array<{ kind: string; provider: string; unit: string;
+    quantity: number; costMicros: number; startedAt: number; endedAt: number; metadata: Record<string, unknown> }>> {
+    const rows = (await this.db.prepare(`SELECT kind, provider, unit, quantity, costMicros, startedAt, endedAt, metadata FROM usage_events
+      WHERE organizationId=? AND taskId=? ORDER BY startedAt LIMIT 20000`).all(organizationId, taskId)) as Array<Record<string, unknown>>;
+    return rows.map((row) => {
+      let metadata: Record<string, unknown> = {};
+      try { metadata = JSON.parse(String(row.metadata ?? '{}')) ?? {}; } catch { /* unreadable metadata */ }
+      return { kind: String(row.kind), provider: String(row.provider ?? ''), unit: String(row.unit ?? ''), quantity: Number(row.quantity) || 0,
+        costMicros: Number(row.costMicros) || 0, startedAt: Number(row.startedAt), endedAt: Number(row.endedAt), metadata };
+    });
   }
 
   /** The task's latest booked managed usage on `provider`, per kind, within
@@ -12552,7 +12599,7 @@ export async function openStore(sqliteFile: string, databaseUrl?: string,
     const migration = (await importSqliteDatabase(sqliteFile, store.db, 'store', {
       sentinelTable: 'tasks',
       // Counted from the events as they are copied.
-      skipTables: [...AGENT_STEP_TABLE_NAMES, ...ATTENTION_TABLE_NAMES],
+      skipTables: [...AGENT_STEP_TABLE_NAMES, ...TASK_HISTORY_TABLE_NAMES, ...ATTENTION_TABLE_NAMES],
       transformRows: (table, rows) => table === 'organizations'
         ? disambiguateLegacyOrganizationNames(rows as LegacyOrganizationNameRow[])
         : rows,

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 // @ts-expect-error plain ESM script without types
-import { choosePromotion, PRODUCTION, STAGING } from '../scripts/promote.mjs';
+import { CANARY, choosePromotion, PRODUCTION, STAGING } from '../scripts/promote.mjs';
 
 const NOW = Date.parse('2026-11-10T12:00:00Z');
 const minutesAgo = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
@@ -8,8 +8,12 @@ const image = (n: number) => `ghcr.io/owner/karmax-app@sha256:${String(n).repeat
 const sha = (n: number) => String(n).repeat(40).slice(0, 40);
 type Status = { state: string; createdAt: string; description: string };
 const commit = (n: number, statuses: Record<string, Status> = {}) => ({ sha: sha(n), statuses });
-const staged = (n: number, minutes: number, state = 'success') =>
-  ({ [STAGING]: { state, createdAt: minutesAgo(minutes), description: state === 'success' ? image(n) : 'smoke failed' } });
+// Passed staging's deploy and smoke check, and (unless `canary` says otherwise) the canary.
+const staged = (n: number, minutes: number, state = 'success', canary: string | null = 'success') => ({
+  [STAGING]: { state, createdAt: minutesAgo(minutes), description: state === 'success' ? image(n) : 'smoke failed' },
+  ...(state === 'success' && canary ? { [CANARY]: { state: canary, createdAt: minutesAgo(minutes - 1),
+    description: canary === 'success' ? '14 scenarios passed' : 'land-single failed at "lands"' } } : {}),
+});
 const live = (minutes: number) => ({ [PRODUCTION]: { state: 'success', createdAt: minutesAgo(minutes), description: image(1) } });
 
 describe('promotion', () => {
@@ -69,5 +73,36 @@ describe('promotion', () => {
 
   it('starts from the recent history when production has no record yet', () => {
     expect(choosePromotion({ commits: [commit(2, staged(2, 200)), commit(1)], now: NOW })).toMatchObject({ sha: sha(2) });
+  });
+
+  it('promotes only what passed the canary on staging', () => {
+    // 3 is newer and soaked but its canary failed; 2 never had one: neither goes.
+    const commits = [commit(3, staged(3, 90, 'success', 'failure')), commit(2, staged(2, 120, 'success', null)), commit(1, live(300))];
+    expect(choosePromotion({ commits, now: NOW })).toMatchObject({ sha: '',
+      reason: expect.stringContaining(`has passed the canary on staging (newest: ${sha(3)}, canary failure: land-single failed`) });
+    // An older commit that passed it is promoted instead.
+    const older = [commit(4, staged(4, 70, 'success', null)), ...commits.slice(0, 2), commit(9, staged(9, 200)), commit(1, live(300))];
+    expect(choosePromotion({ commits: older, now: NOW })).toMatchObject({ sha: sha(9), image: image(9) });
+    // Promote now waives the soak, never the canary.
+    expect(choosePromotion({ commits, now: NOW, immediate: true })).toMatchObject({ sha: '' });
+    // A canary still running is not a pass.
+    expect(choosePromotion({ commits: [commit(2, staged(2, 120, 'success', 'pending')), commit(1, live(300))], now: NOW }))
+      .toMatchObject({ sha: '' });
+  });
+
+  it('promotes a named commit without the canary only with skip_canary, and says so', () => {
+    const commits = [commit(3, staged(3, 5, 'success', 'failure')), commit(1, live(10))];
+    expect(choosePromotion({ commits, now: NOW, requested: sha(3) })).toMatchObject({ sha: '',
+      reason: expect.stringContaining('has not passed the canary on staging (canary failure') });
+    expect(choosePromotion({ commits, now: NOW, requested: sha(3), skipCanary: true }))
+      .toMatchObject({ sha: sha(3), image: image(3), canaried: false, reason: expect.stringContaining('without a passing canary') });
+    // Never staging itself, nor an unnamed commit.
+    const unstaged = [commit(3, staged(3, 5, 'failure')), commit(1, live(10))];
+    expect(choosePromotion({ commits: unstaged, now: NOW, requested: sha(3), skipCanary: true }).reason).toContain('has not passed staging');
+    expect(choosePromotion({ commits, now: NOW, immediate: true, skipCanary: true }))
+      .toMatchObject({ sha: '', reason: expect.stringContaining('named commit only') });
+    // A named commit that passed it needs no override.
+    expect(choosePromotion({ commits: [commit(3, staged(3, 5)), commit(1, live(10))], now: NOW, requested: sha(3), skipCanary: true }))
+      .toMatchObject({ sha: sha(3), canaried: true });
   });
 });

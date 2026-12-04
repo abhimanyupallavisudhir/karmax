@@ -34,11 +34,35 @@
     <span class="label">This site</span>
     <span class="site mono" id="here-site"></span>
     <select id="here-access" aria-label="Agents on this site">
+      <option value="" hidden>Ask first</option>
       <option value="allowed">Allowed</option>
       <option value="blocked">Blocked</option>
     </select>
     <span class="hint" id="here-hint"></span>
+    <button type="button" class="give-open" id="give-open" hidden title="Copy your sign-in to this site to one of your running tasks">Give this sign-in to an agent</button>
   </section>
+
+  <form class="give" id="give" hidden aria-labelledby="give-title">
+    <p class="give-title" id="give-title">Your <span class="mono" id="give-site"></span> sign-in</p>
+    <div class="give-row">
+      <label for="give-task">To</label>
+      <select id="give-task"></select>
+    </div>
+    <div class="give-row">
+      <label for="give-scope">Use</label>
+      <select id="give-scope">
+        <option value="task">This task only</option>
+        <option value="mine">All my tasks</option>
+      </select>
+      <span class="tip" id="give-scope-tip" tabindex="0" role="note" aria-label="About this choice">?</span>
+    </div>
+    <p class="risk" id="give-risk" hidden><span id="give-risk-text"></span> <span class="tip" id="give-risk-tip" tabindex="0" role="note" aria-label="Why">?</span></p>
+    <div class="give-actions">
+      <button type="submit" class="give-go" id="give-go">Give sign-in</button>
+      <button type="button" class="link" id="give-cancel">Cancel</button>
+    </div>
+    <p class="give-done" id="give-done" role="status"></p>
+  </form>
 
   <details class="panel" id="sites-panel">
     <summary>Sites <span class="count" id="sites-count"></span></summary>
@@ -50,6 +74,11 @@
       </select>
     </div>
     <div id="sites"></div>
+  </details>
+
+  <details class="panel" id="given-panel" hidden>
+    <summary>Sign-ins given <span class="count" id="given-count"></span></summary>
+    <div id="given"></div>
   </details>
 
   <details class="panel" id="log-panel">
