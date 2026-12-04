@@ -3538,11 +3538,16 @@ export class Gateway {
         return this.json(res, explained.status, explained.body);
       }
       if (p === '/api/authorization/engine' && method === 'GET') {
-        const { shadowCounts } = await import('../platform/authz/shadow.js');
+        const { shadowCounts, flushShadowCounts, storedShadowCounts } = await import('../platform/authz/shadow.js');
+        const since = url.searchParams.get('since') ?? undefined;
+        if (since !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(since)) return this.json(res, 400, { error: 'since must be a UTC day, YYYY-MM-DD' });
         const { stats } = this.authz;
+        // Since boot (`shadow`), and as stored per UTC day across restarts and processes; this process's last minute is flushed first.
+        await flushShadowCounts(store);
+        const stored = await storedShadowCounts(store, since);
         return this.json(res, 200, { calls: stats.calls, meanMs: stats.calls ? stats.totalMs / stats.calls : 0, maxMs: stats.maxMs,
           byAction: Object.fromEntries(Object.entries(stats.byAction).map(([kind, entry]) => [kind, { calls: entry.calls, meanMs: entry.totalMs / entry.calls }])),
-          shadow: shadowCounts() });
+          shadow: shadowCounts(), shadowByDay: stored.byDay, shadowTotal: stored.total });
       }
       if (p === '/api/authorization/me' && method === 'GET') {
         const target = url.searchParams.get('path');
