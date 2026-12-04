@@ -14,7 +14,7 @@ import { DECISION_KINDS, type RequestKind } from './decision-kinds.js';
 
 /** A derived "You" item before the reader's labels: what the list shows of an ask. */
 export type TodoAsk = Pick<TodoItemView, 'id' | 'title' | 'body' | 'done' | 'doneBy' | 'doneByLabel' | 'doneAt' | 'createdAt' | 'form'
-  | 'messageId' | 'requestId' | 'wait' | 'mayDecide' | 'waitingOn' | 'dismiss' | 'dismissRoute' | 'dismissed' | 'replaced' | 'withdrawn' | 'actions'>
+  | 'messageId' | 'requestId' | 'wait' | 'mayDecide' | 'waitingOn' | 'dismiss' | 'dismissRoute' | 'dismissed' | 'replaced' | 'withdrawn' | 'actions' | 'avatarDecision'>
   & { kind: TodoAskKind };
 
 /** Questions a person put aside ("Not now"), by their item's id. */
@@ -270,6 +270,8 @@ export interface RequestRecord {
   dismissRoute?: TodoRoute;
   /** Its answers, when the reader may give them on the item itself. */
   actions?: TodoAction[];
+  /** The Avatār called in to decide it (src/platform/avatar-decisions.ts). */
+  avatarDecision?: import('./avatar-decision.js').AvatarDecision;
 }
 
 /** A request as a "You" item: open while it waits, done once decided; withdrawn or ignored ones are closed (not listed). */
@@ -286,6 +288,7 @@ export function requestAsks(requests: readonly RequestRecord[]): TodoAsk[] {
       ...(open && request.waitingOn ? { waitingOn: request.waitingOn } : {}),
       ...(open && request.dismissRoute ? { dismiss: 'ignore' as const, dismissRoute: request.dismissRoute } : {}),
       ...(open && request.mayDecide && request.actions?.length ? { actions: request.actions } : {}),
+      ...(request.avatarDecision ? { avatarDecision: request.avatarDecision } : {}),
     };
   });
 }

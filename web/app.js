@@ -5966,7 +5966,8 @@ function inboxEventChanges(ev) {
       'connection.requested', 'connection.resolved', 'connection.dismissed', 'permission.approval-requested', 'permission.approval-resolved', 'permission.approval-dismissed',
       'authorization.approval-requested', 'authorization.approval-resolved', 'authorization.approval-dismissed',
       'repository-access.approval-requested', 'repository-access.approval-resolved',
-      'mcp.elicitation-requested', 'mcp.elicitation-resolved', 'mcp.elicitation-dismissed'].includes(ev.type);
+      'mcp.elicitation-requested', 'mcp.elicitation-resolved', 'mcp.elicitation-dismissed',
+      'avatar.decision-called', 'avatar.decision-missing'].includes(ev.type);
 }
 // How long until `owner`'s next background read: `delay` gathers a burst, and
 // reads start at least `gap` apart, so a steady stream costs the same however
@@ -6490,6 +6491,8 @@ const LIST_RELOAD_EVENTS = new Set([
   'repository-access.approval-requested',
   'repository-access.approval-resolved',
   'mcp.elicitation-requested', 'mcp.elicitation-resolved', 'mcp.elicitation-dismissed',
+  // An Avatār called in to decide a request, or its task ended (src/platform/avatar-decisions.ts).
+  'avatar.decision-called', 'avatar.decision-missing',
   // A task started or stopped waiting for a machine (its runner lease): rows read it from the server.
   'world.machine-wait',
 ]);
@@ -6798,8 +6801,9 @@ function connectWs() {
       if (ev.type === 'conversation.pending') for (const { messageId, task } of ev.payload?.continued || [])
         if (S.view?.pendingMessages?.some((p) => p.mine && p.message.id === messageId)) toast(`Continued in #${task.num ?? task.id}`);
       if (ev.type === 'view.updated' || ev.type.includes('stage') || ev.type === 'merge.result' || ev.type === 'turn.result'
-        || ev.type.endsWith('.approval-requested') || ev.type.endsWith('.approval-resolved') || ev.type.startsWith('mcp.elicitation-')) {
-        if (ev.type.startsWith('mcp.elicitation-')) ensureTaskApprovals(ev.taskId, { force: true });
+        || ev.type.endsWith('.approval-requested') || ev.type.endsWith('.approval-resolved') || ev.type.startsWith('mcp.elicitation-')
+        || ev.type.startsWith('avatar.decision-')) {
+        if (ev.type.startsWith('mcp.elicitation-') || ev.type.startsWith('avatar.decision-')) ensureTaskApprovals(ev.taskId, { force: true });
         refreshTaskSoon(ev.type);
       } else if (ev.type === 'session.started' || ev.type === 'review.updated' || ev.type.startsWith('connection.') || ev.type.endsWith('.approval-dismissed')
         // A draft sub-task saved, queued or started: only the server's summaries know it.
@@ -9057,7 +9061,8 @@ let rowAskEpoch = 0; // a stream that dropped may have missed some
 const rowAnswering = new Set(); // request ids whose answer is on its way
 const rowAnswered = new Set(); // and answered: gone from the row before its reload says so
 function rowDecisionKey(t) { return `${t.lastView?.pendingDecisions ?? ''}:${rowAskVersions.get(t.id) ?? 0}:${rowAskEpoch}`; }
-const ROW_ASK_EVENT = /\.approval-(?:requested|resolved|dismissed)$|^connection\.(?:requested|resolved|updated|dismissed)$/;
+// (`avatar.decision-called|missing`: an Avatār called in to decide one of its requests, or it left one to people, src/platform/avatar-decisions.ts.)
+const ROW_ASK_EVENT = /\.approval-(?:requested|resolved|dismissed)$|^connection\.(?:requested|resolved|updated|dismissed)$|^avatar\.decision-(?:called|missing)$/;
 function noteRowAskEvent(ev) {
   if (ev.taskId && ROW_ASK_EVENT.test(ev.type || '')) rowAskVersions.set(ev.taskId, (rowAskVersions.get(ev.taskId) ?? 0) + 1);
 }
@@ -9107,23 +9112,23 @@ function rowAskHtml(t) {
         ? credentialChoices(request, item).filter(([act]) => act !== 'always')
           .map(([act, label, tip, cls]) => `<button type="button" class="btn sm${cls ? ` ${cls}` : ''}" data-vreq-act="${act}" title="${esc(tip)}">${label}</button>`).join('')
         : '';
-      return `<div class="row-decision" data-vreq="${esc(request.id)}"><span class="row-ask-q">${request.itemId ? esc(question) : `Use a sign-in for ${esc(request.domain || request.name || 'a site')}?`}</span>
+      return `<div class="row-decision" data-vreq="${esc(request.id)}"><span class="row-ask-q">${request.itemId ? esc(question) : `Use a sign-in for ${esc(request.domain || request.name || 'a site')}?`}${avatarDecisionHtml(request.avatarDecision, { compact: true })}</span>
         <span class="row-ask-actions">${answers || '<span class="task-sub">Open to choose</span>'}</span></div>`;
     }),
     ...(loaded.connections || []).filter((c) => !c.dismissed && ['requested', 'connecting'].includes(c.status) && rowCanConnect(c, signedIn)).map((c) => {
       // Signing in happens in a new tab, as on the task page; Allow reuses an account already connected.
       const reusable = c.status === 'requested' ? c.reusable || [] : [];
       return `<div class="row-decision" data-connection="${esc(c.id)}">
-      <span class="row-ask-q"${c.why ? ` title="${esc(c.why)}"` : ''}>Connect ${esc(c.label)}?</span>
+      <span class="row-ask-q"${c.why ? ` title="${esc(c.why)}"` : ''}>Connect ${esc(c.label)}?${avatarDecisionHtml(c.avatarDecision, { compact: true })}</span>
       <span class="row-ask-actions">${reusable.length ? `<button type="button" class="btn sm primary" data-connection-action="allow" data-use-connection="${esc(reusable[0].id)}" title="Use your connected ${esc(connectionAccountNames(reusable)[0])} account">Allow</button>` : ''}<button type="button" class="btn sm${reusable.length ? '' : ' primary'}" data-connection-action="connect"${reusable.length ? ' title="Sign in with another account"' : ''}>${reusable.length ? 'Other account' : 'Connect'}</button></span>
       <span data-connection-result hidden></span></div>`;
     }),
     // Anyone who may decide answers here, routed or not (task #1093).
     ...pending(loaded.permission).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-preq="${esc(request.id)}">
-      ${permissionAskHtml(request, 'row-ask-q')}
+      ${permissionAskHtml(request, 'row-ask-q')}${avatarDecisionHtml(request.avatarDecision, { compact: true })}
       <span class="row-ask-actions"><button type="button" class="btn sm primary" data-preq-act="approve">Allow</button><button type="button" class="btn sm" data-preq-act="deny">Deny</button></span></div>`),
     ...pending(loaded.authorization).filter((request) => request.mayApprove ?? request.recipients?.includes(signedIn)).map((request) => `<div class="row-decision" data-areq="${esc(request.id)}">
-      ${authorizationAskHtml(request, loaded.items, 'row-ask-q')}
+      ${authorizationAskHtml(request, loaded.items, 'row-ask-q')}${avatarDecisionHtml(request.avatarDecision, { compact: true })}
       <span class="row-ask-actions"><button type="button" class="btn sm primary" data-areq-act="approve" title="${authorizationApproveTip(request)}">${authorizationApproveLabel(request)}</button><button type="button" class="btn sm" data-areq-act="deny">Deny</button></span></div>`),
     ...pending(loaded.repository).filter((request) => request.recipients?.includes(signedIn)).map((request) => `<div class="row-decision" data-raccess="${esc(request.id)}">
       <span class="row-ask-q">Give <span class="mono">${esc(request.login)}</span> access to <span class="mono">${esc(request.slug)}</span>?</span>
@@ -14547,7 +14552,8 @@ function reviewActionBtn(a, i, v) {
   // A decided spend asks nothing more: its approve button becomes the outcome,
   // its deny button and funding link go (#960).
   if (a.resolved) return a.kind === 'payment' && a.operation === 'approve'
-    ? `<span class="review-resolved" role="status">${a.resolved === 'denied' ? '✕ Spend denied' : '✓ Spend approved'}</span>` : '';
+    ? ['approved', 'denied'].includes(a.avatarDecision?.state) ? `<span class="review-resolved" role="status">${avatarDecisionHtml(a.avatarDecision)}</span>`
+      : `<span class="review-resolved" role="status">${a.resolved === 'denied' ? '✕ Spend denied' : '✓ Spend approved'}</span>` : '';
   const isRun = a.kind === 'run';
   const isPayment = a.kind === 'payment';
   const icon = isPayment ? (a.operation === 'deny' ? '✕' : '✓') : isRun ? (a.server ? '▶' : '⚡') : '↗';
@@ -14558,7 +14564,7 @@ function reviewActionBtn(a, i, v) {
     return `<a class="btn sm" href="${esc(safeHref(taskLinkHref(a.target, taskLinkWriter(v))))}" target="_blank" rel="noopener" title="${title}">${label}</a>`;
   // A spend asked of people can be ignored like any request (its to-do item's ✕).
   const ignore = isPayment && a.operation === 'approve' ? waitDismissHtml(v, (item) => item.kind === 'spend' && item.requestId === a.requestId) : '';
-  return `<button class="btn sm review-action" data-idx="${i}" data-kind="${esc(a.kind)}" title="${title}">${label}</button>${ignore}`;
+  return `<button class="btn sm review-action" data-idx="${i}" data-kind="${esc(a.kind)}" title="${title}">${label}</button>${ignore}${isPayment && a.operation === 'approve' ? avatarDecisionHtml(a.avatarDecision) : ''}`;
 }
 
 /** Ask for one line of text. With `options.toggle` ({label, tip}) it also offers
@@ -19001,7 +19007,7 @@ function todoItemHtml(item) {
   return `<li class="todo-item${todoClosed(item) ? ' done' : ''}${muted ? ' muted' : ''}" data-todo-id="${esc(item.id)}"${by ? ` title="${esc(by)}"` : ''}>
     ${todoMarkHtml(item, 'card')}
     <button type="button" class="todo-text" data-todo-open="${esc(item.id)}">${esc(item.title)}</button>
-    ${todoClosedTagHtml(item)}
+    ${todoClosedTagHtml(item)}${avatarDecisionHtml(item.avatarDecision, { compact: true })}
   </li>`;
 }
 
@@ -19065,7 +19071,7 @@ function todoSection(v) {
       <button type="button" class="todo-owner" id="todo-owner" data-owner="${adding.owner}" title="Who does it">${adding.owner === 'you' ? 'You' : 'Agent'}</button>
       <input class="todo-input" id="todo-new" value="${esc(adding.text || '')}" maxlength="${TODO_TITLE_MAX}" placeholder="Add a to-do" aria-label="New to-do">
     </div>` : '';
-  const key = JSON.stringify([items.map((item) => [item.id, item.title, item.done, todoClosedTag(item), item.owner, item.mayDecide, item.waitingOn]),
+  const key = JSON.stringify([items.map((item) => [item.id, item.title, item.done, todoClosedTag(item), item.owner, item.mayDecide, item.waitingOn, item.avatarDecision]),
     targets, adding?.owner ?? null, showDone, S.todoPrsOpen === v.taskId]);
   return `<section class="rail-sec todo-card" id="task-todos" data-live-key="${esc(key)}">
     <div class="rail-h">To-do ${conceptTip('todo')}<span class="todo-h-tools">${items.length ? `<button type="button" class="todo-plus" id="todo-expand" title="Open the list" aria-label="Open the to-do list">${ICON.expand}</button>` : ''}<button type="button" class="todo-plus" id="todo-plus" title="Add a to-do" aria-label="Add a to-do">+</button></span></div>
@@ -19321,18 +19327,18 @@ function todoOverlayItemHtml(v, item, state) {
     detail = `<div class="todo-detail">
       ${item.body ? todoMarkdownHtml(item.body) : ''}
       ${form ? `<div class="todo-form" data-form-author="${esc(item.formAuthor || '')}">${form}</div>` : ''}
-      <div class="todo-detail-foot">${act}${waiting}${meta}<span class="q-spacer"></span>${own}</div>
+      <div class="todo-detail-foot">${act}${waiting}${avatarDecisionHtml(item.avatarDecision)}${meta}<span class="q-spacer"></span>${own}</div>
     </div>`;
   }
   const key = JSON.stringify([item.id, item.title, item.body, item.done, todoClosedTag(item), item.mayDecide, item.waitingOn, item.form, item.mine,
-    item.doneByLabel, expanded, editing && `editing:${!!state.edit.preview}`, item.position]);
+    item.doneByLabel, item.avatarDecision, expanded, editing && `editing:${!!state.edit.preview}`, item.position]);
   return `<li class="todo-ov-item${todoClosed(item) ? ' done' : ''}${muted ? ' muted' : ''}${expanded ? ' open' : ''}" data-todo-id="${esc(item.id)}" data-owner="${esc(item.owner)}"
       data-key="${esc(key)}" tabindex="-1" role="treeitem" aria-expanded="${expanded}"${draggable ? ' data-draggable' : ''}>
     <div class="todo-ov-row">
       ${draggable ? '<span class="todo-grip" title="Drag to reorder (Alt+↑/↓)" aria-hidden="true">⋮⋮</span>' : '<span class="todo-grip-gap"></span>'}
       ${todoMarkHtml(item, 'overlay')}
       <button type="button" class="todo-ov-title" data-todo-toggle="${esc(item.id)}" tabindex="-1"${muted && item.waitingOn ? ` title="${esc(`Waiting on ${item.waitingOn}`)}"` : ''}>${esc(item.title)}</button>
-      ${todoClosedTagHtml(item)}
+      ${todoClosedTagHtml(item)}${avatarDecisionHtml(item.avatarDecision, { compact: true })}
       ${dismiss}
       <span class="todo-chevron" aria-hidden="true">${expanded ? '▾' : '▸'}</span>
     </div>
@@ -29134,6 +29140,40 @@ function decidedByHtml(request) {
   return `<span class="task-sub">by ${who}</span>`;
 }
 
+// An Avatār called in to decide a request (the GET routes' `avatarDecision`,
+// src/platform/avatar-decisions.ts): one compact chip wherever the request shows —
+// deciding, what it decided and how far, or that it stopped and the request is
+// the people's again. It links the task it decides in; its reason is an ⓘ
+// (hover, or a tap on a phone), never a paragraph.
+function avatarDecisionHtml(decision, options) {
+  if (!decision?.state) return '';
+  const compact = !!options?.compact;
+  const where = decision.num != null ? `#${decision.num}` : 'its task';
+  let [label, tip] = ({
+    deciding: ['Avatār deciding…', `${where} is deciding. You can still answer.`],
+    approved: [compact ? 'Avatār approved' : 'Approved by the Avatār', `Decided in ${where}.`],
+    denied: [compact ? 'Avatār denied' : 'Denied by the Avatār', `Decided in ${where}.`],
+    stopped: decision.stopped === 'failed'
+      ? ['Avatār couldn’t decide', `It couldn’t be called in${decision.error ? ` (${decision.error})` : ''}. It’s yours to decide.`]
+      : ['Avatār didn’t decide', `${where} ended without deciding. It’s yours to decide.`],
+  })[decision.state] || [];
+  if (!label) return '';
+  // Compact (a list's narrow row): the reason joins the tooltip instead of an ⓘ.
+  if (compact) return ` <span class="avatar-decision compact" data-state="${esc(decision.state)}" title="${esc([decision.reason && `“${decision.reason}”`, tip].filter(Boolean).join(' '))}"><span class="avatar-decision-mark" aria-hidden="true">✦</span>${esc(label)}</span>`;
+  const href = decision.taskId ? taskUrl(decision.taskId, { id: decision.taskId, num: decision.num, projectId: decision.projectId }) : '';
+  const linked = href && href !== currentPath();
+  const text = `<span class="avatar-decision-mark" aria-hidden="true">✦</span>${esc(label)}${decision.scope ? `<span class="avatar-decision-scope"> · ${esc(decision.scope)}</span>` : ''}`;
+  const body = linked ? `<a class="avatar-decision-link" data-spa href="${esc(href)}" title="${esc(tip)}">${text}</a>`
+    : `<span class="avatar-decision-link" title="${esc(tip)}">${text}</span>`;
+  return ` <span class="avatar-decision" data-state="${esc(decision.state)}">${body}${decision.reason ? policyTip(decision.reason) : ''}</span>`;
+}
+// Who decided a settled request: the Avatār's chip when it was the Avatār, else "by <who>".
+function decisionHtml(request) {
+  const decision = request.avatarDecision;
+  // (Its row already says how far — "Allowed for this task" — so no scope twice.)
+  return decision && (decision.state === 'approved' || decision.state === 'denied') ? avatarDecisionHtml({ ...decision, scope: undefined }) : decidedByHtml(request);
+}
+
 // The vault item chosen for each unbound credential request, by request id. It
 // lives outside the row so a re-render of the approvals list keeps the choice.
 const credentialRequestBindings = new Map();
@@ -29179,7 +29219,7 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
         <div class="approval-request-main">
           <div class="approval-request-title">${title}
             ${request.itemId ? '' : '<span class="chip approval-needed">Not in vault</span>'}
-            ${request.dismissed ? ignoredChip() : ''}
+            ${request.dismissed ? ignoredChip() : ''}${avatarDecisionHtml(request.avatarDecision)}
           </div>
           ${requestReasonLine(request, request.why, inTask)}
           ${request.asksAgain ? `<div class="approval-request-help">Asked again: ${esc(request.asksAgain)}</div>` : ''}
@@ -29205,7 +29245,7 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
       `<div class="approval-history-row"><span class="chip ${request.status === 'denied' ? 'failed' : 'done'}">${esc(request.status)}</span>
         <span>${request.itemId ? esc(itemLabel(request.itemId)) : esc(request.domain || request.name || '?')}</span>
         <span class="task-sub">${esc(({ once: 'Allowed once', task: 'Allowed for this task', always: 'Always allowed', deny: 'Denied', dismiss: 'Ignored' })[request.resolution?.action] || request.resolution?.action || '')}</span>
-        ${decidedByHtml(request)}</div>`).join('')}</div>`
+        ${decisionHtml(request)}</div>`).join('')}</div>`
     : '';
   return pendingHtml + history;
 }
@@ -29256,7 +29296,7 @@ function permissionRequestRows(requests, { historyLimit = 20, inTask = false } =
   const pendingHtml = pending.map((request) => `<div class="approval-request${request.dismissed ? ' approval-request-dismissed' : ''}" data-preq="${esc(request.id)}">
     <div class="approval-request-main">
       <div class="approval-request-title">${permissionAskHtml(request, 'approval-request-ask')}
-        ${request.dismissed ? ignoredChip() : ''}
+        ${request.dismissed ? ignoredChip() : ''}${avatarDecisionHtml(request.avatarDecision)}
       </div>
       ${requestReasonLine(request, request.reason, inTask)}
       ${subTaskAskLine(request)}
@@ -29275,7 +29315,7 @@ function permissionRequestRows(requests, { historyLimit = 20, inTask = false } =
     ? `<div class="approval-history"><div class="section-h">Recent permission decisions</div>${recent.map((request) =>
       `<div class="approval-history-row"><span class="chip ${request.status === 'denied' ? 'failed' : request.status === 'withdrawn' ? '' : 'done'}"${request.withdrawn ? ` title="${esc(`Withdrawn: ${request.withdrawn.reason}`)}"` : ''}>${esc(request.status)}</span>
         <span class="mono">${[...request.capabilities, ...(request.projectIds || []).map((id) => `+ ${projectById(id)?.name || id}`)].map(esc).join(', ')}</span>
-        ${decidedByHtml(request)}</div>`).join('')}</div>`
+        ${decisionHtml(request)}</div>`).join('')}</div>`
     : '';
   return pendingHtml + history;
 }
@@ -29308,7 +29348,7 @@ function approvalBannerHtml(requests, items = []) {
     return `<div class="tf-approval-row" data-areq="${esc(request.id)}">
       <span class="tf-ready-mark" aria-hidden="true">!</span>
       <div class="tf-approval-main">
-        <div class="tf-approval-what">${authorizationAskHtml(request, items, 'approval-request-ask', { link: true })}</div>
+        <div class="tf-approval-what">${authorizationAskHtml(request, items, 'approval-request-ask', { link: true })}${avatarDecisionHtml(request.avatarDecision)}</div>
         ${request.reason ? `<div class="tf-approval-reason" title="${esc(request.reason)}">${esc(request.reason)}</div>` : ''}
       </div>
       <div class="tf-approval-actions">${canResolve
@@ -29329,7 +29369,7 @@ function authorizationRequestRows(requests, { historyLimit = 20 } = {}) {
     return `<div class="approval-request${request.dismissed ? ' approval-request-dismissed' : ''}" data-areq="${esc(request.id)}">
     <div class="approval-request-main">
       <div class="approval-request-title">${authorizationAskHtml(request, S.approvalItems, 'approval-request-ask')}
-        ${request.dismissed ? ignoredChip() : ''}
+        ${request.dismissed ? ignoredChip() : ''}${avatarDecisionHtml(request.avatarDecision)}
       </div>
       <div class="task-sub">${esc(request.reason)}</div>
       <div class="approval-request-help">Requested from ${request.audience.map((selector) => {
@@ -29347,7 +29387,7 @@ function authorizationRequestRows(requests, { historyLimit = 20 } = {}) {
   const history = recent.length ? `<div class="approval-history"><div class="section-h">Recent authorization decisions</div>${recent.map((request) =>
     `<div class="approval-history-row"><span class="chip ${request.status === 'denied' ? 'failed' : request.status === 'withdrawn' ? '' : 'done'}"${request.withdrawn ? ` title="${esc(request.withdrawn.reason)}"` : ''}>${esc(request.status)}</span>
       <span>${esc(authorizationSummary(request.authorization, S.projects))}</span>
-      ${decidedByHtml(request)}</div>`).join('')}</div>` : '';
+      ${decisionHtml(request)}</div>`).join('')}</div>` : '';
   return pendingHtml + history;
 }
 
@@ -29536,7 +29576,7 @@ function connectionRows(connections, inTask = false) {
     const open = ['requested', 'connecting'].includes(c.status);
     const attemptError = c.attempt?.error && (unfinished || c.status === 'requested') ? c.attempt.error : '';
     if (unfinished) return `<div class="approval-request" data-connection="${esc(c.id)}">
-      <div class="approval-request-main"><div class="approval-request-title">${esc(c.label)} <span class="chip" title="Nobody finished signing in. Try again; the task waits for it.">${esc(status)}</span></div>
+      <div class="approval-request-main"><div class="approval-request-title">${esc(c.label)} <span class="chip" title="Nobody finished signing in. Try again; the task waits for it.">${esc(status)}</span>${avatarDecisionHtml(c.avatarDecision)}</div>
         ${c.why && inTask ? `<p class="task-sub">${esc(c.why)}</p>` : ''}
         ${connectionAddsHtml(c)}
         ${attemptError ? `<p class="task-sub connection-attempt-error">${esc(attemptError)}</p>` : ''}
@@ -29545,7 +29585,7 @@ function connectionRows(connections, inTask = false) {
         ${canConnect ? '<button type="button" class="btn sm primary" data-connection-action="connect">Try again</button>' : c.waitingOn ? waitingOnHtml(c) : ''}
       </div></div>`;
     return `<div class="approval-request${open && c.dismissed ? ' approval-request-dismissed' : ''}" data-connection="${esc(c.id)}">
-      <div class="approval-request-main"><div class="approval-request-title">${esc(c.label)} <span class="chip">${esc(status)}</span>${open && c.dismissed ? ` ${ignoredChip()}` : ''}</div>
+      <div class="approval-request-main"><div class="approval-request-title">${esc(c.label)} <span class="chip">${esc(status)}</span>${open && c.dismissed ? ` ${ignoredChip()}` : ''}${avatarDecisionHtml(c.avatarDecision)}</div>
         ${c.why && (inTask || (c.reconnects && open)) ? `<p class="task-sub">${esc(c.why)}</p>` : ''}
         ${open ? connectionAddsHtml(c) : ''}
         ${attemptError ? `<p class="task-sub connection-attempt-error">Last sign-in: ${esc(attemptError)}</p>` : ''}
@@ -29608,7 +29648,7 @@ function elicitationRows(cards, { history = false } = {}) {
     : card.decidedAs === 'avatar' ? [{ accepted: 'Approved by the Avatār', declined: 'Declined by the Avatār', cancelled: 'Cancelled by the Avatār' }[card.status] || card.status, card.status === 'accepted' ? 'done' : card.status === 'declined' ? 'failed' : '']
     : ({ accepted: ['Accepted', 'done'], declined: ['Declined', 'failed'], cancelled: ['Cancelled', ''], expired: ['Expired', ''] }[card.status] || [card.status, '']);
   const historyHtml = settled.length ? `<div class="approval-history"><div class="section-h">Apps' questions</div>${settled.map((card) =>
-    `<div class="approval-history-row"><span class="chip ${done(card)[1]}">${esc(done(card)[0])}</span><span>${esc(card.source?.label || '')}: ${esc(String(card.message || '').replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim())}</span></div>`).join('')}</div>` : '';
+    `<div class="approval-history-row">${card.decidedAs === 'avatar' && card.avatarDecision ? avatarDecisionHtml(card.avatarDecision) : `<span class="chip ${done(card)[1]}">${esc(done(card)[0])}</span>`}<span>${esc(card.source?.label || '')}: ${esc(String(card.message || '').replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim())}</span></div>`).join('')}</div>` : '';
   return open.map(row).join('') + historyHtml;
 }
 
@@ -29639,6 +29679,8 @@ function elicitationPolicyTip(app) {
 const ELICITATION_PERSON_ONLY = { url: 'it opens a page only you can use', secret: 'it asks for a secret', personal: 'it asks for personal details' };
 // On an open card: that the Avatār is deciding it, or that it came to the person although the account answers without them.
 function elicitationRouteChip(card) {
+  // Called in: the Avatār's own chip, linked to the task it decides in (src/platform/avatar-decisions.ts).
+  if (card.avatarDecision && (card.status === 'open' || ['approved', 'denied'].includes(card.avatarDecision.state))) return avatarDecisionHtml(card.avatarDecision);
   if (card.status !== 'open') return '';
   const app = card.source?.label || 'This app';
   if (card.avatar) return ` <span class="chip" title="${esc(card.source?.kind === 'browser' ? 'You let your Avatār approve actions on this site. You can still answer.' : `${app}'s account lets the project's Avatār decide. You can still answer.`)}">Avatār deciding</span>`;
