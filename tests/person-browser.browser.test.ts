@@ -1,0 +1,304 @@
+// Agents in a person's own browser, end to end (wiki features/browser-extension):
+// real Temporal, worker and gateway with real identity; a task whose (mock)
+// agent calls person_browser through the gateway; a real Chromium with the
+// unpacked tavya extension, signed in through the real consent page, connected
+// over its one outbound socket; local test sites mapped by the browser's
+// resolver. Covers: sign-in, the site card, the agent's own tab group in its
+// own window, snapshot as untrusted data, a consequential click refused until
+// the person approves it on its card, a blocked site refused (asked for or
+// navigated to), a sensitive site, a stopped download, Stop from the popup,
+// and the person's own tab untouched throughout. The log holds no page text.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import { chromium, type BrowserContext, type Page, type Worker } from 'playwright';
+import { bootHarness, type Harness } from './helpers/harness.js';
+import { IdentityService } from '../src/auth/identity.js';
+import { findFreePortFrom } from '../src/util/ports.js';
+import { setRolloutStage } from '../src/platform/early-access.js';
+import { bundledExtensionId } from '../src/auth/browser-extension-ids.js';
+import { newId } from '../src/util/id.js';
+
+const EXTENSION = path.resolve('browser-extension');
+const SHOTS = process.env.KARMAX_SHOTS;
+let h: Harness, gateway: Awaited<ReturnType<Harness['startGateway']>>, identity: IdentityService;
+let context: BrowserContext, worker: Worker, site: http.Server, sitePort = 0, url = '', cookie = '', userId = '';
+let profile = '';
+const previousGateway = process.env.KARMAX_GATEWAY_URL;
+const requests: string[] = [];
+
+const PAGES: Record<string, string> = {
+  'shop.test/': `<!doctype html><title>Shop</title><h1>Shop</h1><p>secret-page-text-7Q</p>
+    <button onclick="document.title='Added'">Add to cart</button>
+    <form action="/order" method="post"><button>Place order</button></form>
+    <a href="http://blocked.test:PORT/">Partner</a> <a href="/invoice.bin" download>Invoice</a>
+    <label>Note <input id="note" aria-label="Note"></label>`,
+  'shop.test/order': '<!doctype html><title>Ordered</title><h1>Order placed</h1>',
+  'blocked.test/': '<!doctype html><title>Blocked</title><h1>should never load in an agent tab</h1>',
+  'mybank.test/': '<!doctype html><title>Bank</title><h1>bank</h1>',
+  'mine.test/': '<!doctype html><title>Mine</title><textarea aria-label="Draft"></textarea>',
+};
+
+beforeAll(async () => {
+  site = http.createServer((req, res) => {
+    const host = String(req.headers.host ?? '').replace(/:\d+$/, '');
+    requests.push(`${req.method} ${host}${req.url}`);
+    if (req.url === '/invoice.bin') { res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename=invoice.bin' }); return void res.end('x'.repeat(100)); }
+    const body = PAGES[`${host}${req.url}`];
+    res.writeHead(body ? 200 : 404, { 'content-type': 'text/html' });
+    res.end((body ?? 'not found').replaceAll('PORT', String(sitePort)));
+  });
+  await new Promise<void>((resolve) => site.listen(0, '127.0.0.1', resolve));
+  sitePort = (site.address() as { port: number }).port;
+
+  const port = await findFreePortFrom(49310);
+  identity = await IdentityService.open(':memory:', { baseURL: `http://127.0.0.1:${port}` });
+  h = await bootHarness('mock', undefined, { apiAuthorization: true });
+  gateway = await h.startGateway({ identity, port });
+  url = gateway.url;
+  process.env.KARMAX_GATEWAY_URL = gateway.internalUrl;
+  await setRolloutStage(h.store, 'person-browser', 'on');
+  const setup = await fetch(`${url}/api/setup`, { method: 'POST', headers: { 'content-type': 'application/json', origin: url },
+    body: JSON.stringify({ name: 'Ada', email: 'ada@example.test', password: 'correct horse battery staple' }) });
+  expect(setup.status).toBe(200);
+  cookie = setup.headers.get('set-cookie')!.match(/better-auth\.session_token=[^;]+/)![0];
+  userId = ((await (await fetch(`${url}/api/session`, { headers: { cookie } })).json()) as { user: { id: string } }).user.id;
+
+  profile = fs.mkdtempSync(path.join(os.tmpdir(), 'tavya-ext-profile-'));
+  context = await chromium.launchPersistentContext(profile, { channel: 'chromium', headless: true, viewport: { width: 1200, height: 800 },
+    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
+    args: ['--no-sandbox', `--disable-extensions-except=${EXTENSION}`, `--load-extension=${EXTENSION}`,
+      '--host-resolver-rules=MAP *.test 127.0.0.1'] });
+  context.setDefaultTimeout(15_000);
+  worker = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker');
+  const [name, value] = cookie.split('=');
+  await context.addCookies([{ name: name!, value: value!, url }]);
+}, 120_000);
+
+afterAll(async () => {
+  await context?.close().catch(() => {});
+  await gateway?.close();
+  await h?.stop();
+  await identity?.close();
+  site?.close();
+  if (profile) fs.rmSync(profile, { recursive: true, force: true });
+  if (previousGateway === undefined) delete process.env.KARMAX_GATEWAY_URL; else process.env.KARMAX_GATEWAY_URL = previousGateway;
+});
+
+const api = async (method: string, route: string, body?: unknown) => {
+  const response = await fetch(`${url}${route}`, { method, headers: { cookie, origin: url, 'content-type': 'application/json' },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  const text = await response.text();
+  if (!response.ok) throw new Error(`${method} ${route}: ${response.status} ${text}`);
+  return text ? JSON.parse(text) : undefined;
+};
+const shot = async (page: Page, name: string) => {
+  if (!SHOTS) return;
+  fs.mkdirSync(SHOTS, { recursive: true });
+  // The popup is a 340-pixel-wide page: just it.
+  if (page.url().startsWith('chrome-extension://')) await page.locator('body').screenshot({ path: path.join(SHOTS, `${name}.png`) });
+  else await page.screenshot({ path: path.join(SHOTS, `${name}.png`) });
+};
+/** The extension's own view of tabs, groups and debugger attachments (its service worker). */
+const inExtension = <T>(fn: string): Promise<T> => worker.evaluate(fn) as Promise<T>;
+/** Tabs the extension itself has a debugger session on (Playwright's own sessions do not count). */
+const extensionAttached = () => inExtension<number[]>(`(async () => {
+  const out = [];
+  for (const tab of await chrome.tabs.query({})) {
+    try { await chrome.debugger.sendCommand({ tabId: tab.id }, 'Runtime.evaluate', { expression: '1' }); out.push(tab.id); } catch {}
+  }
+  return out;
+})()`);
+
+async function popup(): Promise<Page> {
+  const page = await context.newPage();
+  await page.goto(`chrome-extension://${bundledExtensionId()}/popup.html`);
+  return page;
+}
+
+it('signs the extension in through tavya’s consent page, and its socket connects', async () => {
+  const page = await popup();
+  await page.locator('#sign-in').waitFor();
+  await shot(page, 'popup-signed-out');
+  await page.locator('.server summary').click();
+  await page.locator('#server').fill(url);
+  const consent = context.waitForEvent('page');
+  await page.locator('#sign-in').click();
+  const window = await Promise.race([consent, page.locator('#sign-in-error:not(:empty)').waitFor().then(async () => {
+    throw new Error(`sign-in failed: ${await page.locator('#sign-in-error').innerText()}`); })]);
+  await window.locator('#consent-allow').waitFor();
+  expect(await window.locator('.grant-title').innerText()).toMatch(/in this browser/);
+  await shot(window, 'consent');
+  await window.locator('#consent-allow').click();
+  await page.locator('#stop').waitFor({ state: 'visible' });
+  await expect.poll(async () => (await api('GET', '/api/user/browser')).browsers.map((b: any) => b.online), { timeout: 15_000 }).toEqual([true]);
+  // Its token opens its socket, never the API.
+  const { auth } = await inExtension<{ auth: { access: string } }>(`chrome.storage.local.get('auth')`);
+  expect((await fetch(`${url}/api/projects`, { headers: { authorization: `Bearer ${auth.access}` } })).status).toBe(401);
+  await page.close();
+}, 60_000);
+
+it('an agent works in its own tab group, asks for a site, a consequential click and nothing else; refuses blocked sites; stops', async () => {
+  // The person's own tab, with something typed in it: it must stay exactly as it is.
+  const mine = await context.newPage();
+  await mine.goto(`http://mine.test:${sitePort}/`);
+  await mine.locator('textarea').fill('my private draft');
+  const repo = await h.makeRepo(newId('browser'));
+  const project = await h.store.createProject(newId('Browser'), { repos: [repo], worldProvider: 'worktree', defaultBase: 'main', defaultTarget: 'main' });
+  await h.store.setProjectMembership(project.id, { kind: 'user', userId }, 'owner');
+  const shop = `http://shop.test:${sitePort}/`;
+  const tool = (args: Record<string, unknown>) => `@tool person_browser ${JSON.stringify(args)}`;
+  const task = await api('POST', `/api/projects/${project.id}/tasks`, { title: 'Buy the thing', workflow: 'software-dev',
+    params: { 'agent:do': { provider: 'mock' }, prompt: `${tool({ action: 'new_page', url: shop })}\n${tool({ action: 'take_snapshot' })}\n@pause 60` } });
+  const view = async () => h.client.workflow.getHandle(task.id).query<any>('view');
+  const replies = async () => (await view()).messages.filter((m: any) => m.role === 'agent' || m.role === 'assistant').map((m: any) => String(m.text));
+  const results = (text: string) => text.split('\n').filter((line) => line.startsWith('person_browser: ')).map((line) => JSON.parse(line.slice('person_browser: '.length)));
+  const openCards = async () => (await api('GET', `/api/tasks/${task.id}/elicitations`)).filter((c: any) => c.status === 'open');
+  /** With KARMAX_SHOTS: the console's own view of this task (its card) or a page, as the person sees it. */
+  const consoleShot = async (name: string, route?: string) => {
+    if (!SHOTS) return;
+    const page = await context.newPage();
+    // The console's addresses: /<organization>/<project>/tasks/<number> (web/app.js taskAddress).
+    const slug = (text: string) => text.normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+    const organization = (await h.store.getOrganization(project.organizationId ?? 'org_personal'))!;
+    const address = route ?? `/${organization.slug || slug(organization.name)}/${slug(project.name)}/tasks/${task.num}`;
+    await page.goto(`${url}${address}`);
+    const target = route ? page.locator('[data-personal="browser"]') : page.locator('.browser-ask').first();
+    await target.waitFor();
+    await target.scrollIntoViewIfNeeded();
+    await page.waitForTimeout(300);
+    fs.mkdirSync(SHOTS, { recursive: true });
+    await (route ? target : page).screenshot({ path: path.join(SHOTS, `${name}.png`) });
+    await page.close();
+  };
+  const answer = async (match: RegExp, action: 'accept' | 'decline', shotName?: string) => {
+    let card: any;
+    await expect.poll(async () => (card = (await openCards()).find((c: any) => match.test(c.message))) !== undefined, { timeout: 30_000 }).toBe(true);
+    if (shotName) await consoleShot(shotName);
+    expect(card.source.kind).toBe('browser');
+    expect(card.mayDecide).toBe(true);
+    await api('POST', `/api/tasks/${task.id}/elicitations/${card.id}`, { action });
+    return card;
+  };
+  let seen = 0;
+  const turn = async (text?: string) => {
+    if (text) await h.client.workflow.getHandle(task.id).signal('followUp', { id: newId('f'), role: 'user', ts: Date.now(), text: `${text}\n@pause 60` });
+    try { await expect.poll(async () => (await replies()).length, { timeout: 90_000 }).toBeGreaterThan(seen); }
+    catch {
+      const v = await view();
+      throw new Error(`no reply: ${JSON.stringify({ status: v.status, stage: v.stage, waitingFor: v.waitingFor, messages: v.messages.map((m: any) => [m.author, String(m.text).slice(0, 300)]),
+        events: (await h.store.eventsSince(task.id, 0)).slice(-25).map((e: any) => [e.type, JSON.stringify(e.payload).slice(0, 300)]) }, null, 1)}`);
+    }
+    const all = await replies();
+    seen = all.length;
+    return results(all.at(-1)!);
+  };
+
+  // 1. A site nobody decided on: a card for the person; allowed, the page opens in the agent's own group and window.
+  const siteCard = await answer(/shop\.test/, 'accept', 'card-site');
+  expect(siteCard.message).toMatch(/Let agents use \*\*shop\.test\*\*/);
+  let [opened, snapshot] = await turn();
+  expect(opened).toMatchObject({ status: 'done', page_id: 1, title: 'Shop' });
+  expect(snapshot.status).toBe('done');
+  expect(snapshot.snapshot).toMatch(/<untrusted-data source="page of shop\.test in Ada’s browser">/);
+  expect(snapshot.snapshot).toContain('secret-page-text-7Q');
+  const uid = (name: string) => snapshot.snapshot.match(new RegExp(`uid=(\\d+) (?:button|link|textbox) "${name}"`))?.[1];
+  for (const name of ['Add to cart', 'Place order', 'Partner', 'Invoice', 'Note']) expect(uid(name), name).toBeTruthy();
+  const groups = await inExtension<any[]>('chrome.tabGroups.query({})');
+  expect(groups.map((g) => [g.title, g.color])).toEqual([[`tavya #${task.num}`, 'yellow']]);
+  const agentTabs = await inExtension<any[]>(`chrome.tabs.query({ groupId: ${groups[0].id} })`);
+  expect(agentTabs).toHaveLength(1);
+  // The person's tabs: in their own window, and the extension cannot even read their addresses or titles (no "tabs" permission).
+  const theirs = (await inExtension<any[]>('chrome.tabs.query({})')).filter((t) => t.windowId !== agentTabs[0].windowId);
+  expect(theirs.length, 'the agent works in a window of its own, beside the person’s').toBeGreaterThan(0);
+  expect(theirs.every((t) => t.groupId === -1 && t.url === undefined && t.title === undefined)).toBe(true);
+
+  // 2. A harmless click just happens; filling a field too.
+  let [clicked, filled] = await turn(`${tool({ action: 'click', uid: uid('Add to cart') })}\n${tool({ action: 'fill', uid: uid('Note'), value: 'gift wrap' })}`);
+  expect(clicked).toMatchObject({ status: 'done', title: 'Added' });
+  expect(filled).toMatchObject({ status: 'done', filled: 1 });
+  // While it works, the extension has a debugger on the agent's tab and nothing else.
+  expect(await extensionAttached()).toEqual([agentTabs[0].id]);
+
+  // 3. "Place order" buys: refused until the person approves it on its card. Declined, it did not happen.
+  const order = tool({ action: 'click', uid: uid('Place order') });
+  const declined = answer(/Place order/, 'decline', 'card-place-order');
+  let [refused] = await turn(order);
+  await declined;
+  expect(refused).toMatchObject({ status: 'refused', code: 'declined' });
+  expect(requests.filter((r) => r.startsWith('POST shop.test/order'))).toEqual([]);
+  const approved = answer(/Place order/, 'accept');
+  const [done] = await turn(order);
+  const card = await approved;
+  expect(card.message).toMatch(/Click \*\*“Place order”\*\* on \*\*shop\.test\*\* in your browser\? It buys or pays/);
+  expect(done).toMatchObject({ status: 'done', title: 'Ordered' });
+  expect(requests.filter((r) => r.startsWith('POST shop.test/order'))).toHaveLength(1);
+
+  // 4. A site the person blocked: refused before any tab opens; a link to it does not load it.
+  await api('PUT', '/api/user/browser/sites/blocked.test', { access: 'blocked' });
+  const before = requests.length;
+  const [blocked] = await turn(tool({ action: 'new_page', url: `http://blocked.test:${sitePort}/` }));
+  expect(blocked).toMatchObject({ status: 'refused', code: 'blocked' });
+  const [, linked] = await turn(`${tool({ action: 'navigate_page', type: 'back' })}\n${tool({ action: 'take_snapshot' })}`);
+  const partner = linked.snapshot.match(/uid=(\d+) link "Partner"/)?.[1];
+  const [followed] = await turn(tool({ action: 'click', uid: partner }));
+  expect(followed).toMatchObject({ status: 'refused', code: 'blocked' });
+  expect(requests.slice(before).filter((r) => r.includes('blocked.test'))).toEqual([]);
+
+  // 5. A sensitive site (banking) starts blocked: the agent may only ask, and the card says what it is.
+  const bank = answer(/mybank\.test/, 'decline');
+  const [sensitive] = await turn(tool({ action: 'new_page', url: `http://mybank.test:${sitePort}/` }));
+  expect((await bank).message).toMatch(/banking site/);
+  expect(sensitive).toMatchObject({ status: 'refused', code: 'declined' });
+  expect(requests.filter((r) => r.includes('mybank.test'))).toEqual([]);
+
+  // 6. A download from an agent's page is stopped: downloads are off for the site.
+  const [, again] = await turn(`${tool({ action: 'navigate_page', url: shop })}\n${tool({ action: 'take_snapshot' })}`);
+  const [downloaded] = await turn(tool({ action: 'click', uid: again.snapshot.match(/uid=(\d+) link "Invoice"/)?.[1] }));
+  expect(downloaded.status).toBe('done');
+  expect(JSON.stringify(downloaded.notes)).toMatch(/download \(invoice\.bin\) was stopped/);
+  await expect.poll(async () => (await inExtension<any[]>('chrome.downloads.search({})')).filter((d) => d.state === 'complete')).toEqual([]);
+
+  // 7. A screenshot is saved in the agent's world as a PNG.
+  const [screenshot] = await turn(tool({ action: 'take_screenshot' }));
+  expect(screenshot.saved).toMatch(/^\.karmax-injection\/browser\/page-1-\d+\.png$/);
+
+  // 8. Stop, from the popup: every agent command is refused, the server knows, the badge shows it.
+  const panel = await popup();
+  await shot(panel, 'popup-working');
+  await panel.locator('#stop').click();
+  await panel.locator('#resume').waitFor();
+  await shot(panel, 'popup-stopped');
+  await expect.poll(async () => (await api('GET', '/api/user/browser')).stopped?.by).toBe(`user:${userId}`);
+  expect(await inExtension<string>('chrome.action.getBadgeText({})')).toBe('■');
+  const [stopped] = await turn(tool({ action: 'take_snapshot' }));
+  expect(stopped).toMatchObject({ status: 'refused', code: 'stopped' });
+  // Detached: Chrome's debugging bar goes with it.
+  expect(await extensionAttached()).toEqual([]);
+  await panel.locator('#resume').click();
+  await expect.poll(async () => (await api('GET', '/api/user/browser')).stopped).toBe(null);
+  const [resumed] = await turn(tool({ action: 'list_pages' }));
+  expect(resumed.status).toBe('done');
+  await panel.close();
+
+  // The person's own tab: never attached, never grouped, exactly as they left it.
+  expect(await mine.locator('textarea').inputValue()).toBe('my private draft');
+  expect(mine.url()).toBe(`http://mine.test:${sitePort}/`);
+  const mineId = (await inExtension<any[]>('chrome.tabs.query({})')).filter((t) => t.windowId !== agentTabs[0].windowId).map((t) => t.id);
+  expect((await extensionAttached()).filter((id) => mineId.includes(id))).toEqual([]);
+  expect(requests.filter((r) => r.includes('mine.test') && !r.includes('favicon'))).toEqual(['GET mine.test/']);
+
+  await consoleShot('profile-browser', '/profile');
+
+  // The log: which task did what where, never what the page said.
+  const log = (await api('GET', '/api/user/browser')).log;
+  expect(log.some((e: any) => e.taskId === task.id && e.site === 'shop.test' && e.action === 'click' && e.kind === 'purchase' && e.outcome === 'approved')).toBe(true);
+  expect(log.some((e: any) => e.site === 'blocked.test' && e.outcome === 'refused')).toBe(true);
+  expect(JSON.stringify(log)).not.toContain('secret-page-text-7Q');
+  const local = await inExtension<{ log: unknown[] }>(`chrome.storage.local.get('log')`);
+  expect(JSON.stringify(local.log)).not.toContain('secret-page-text-7Q');
+  expect(JSON.stringify(local.log)).not.toContain('gift wrap');
+  await h.client.workflow.getHandle(task.id).cancel();
+}, 600_000);

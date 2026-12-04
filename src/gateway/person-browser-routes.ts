@@ -1,0 +1,250 @@
+/**
+ * HTTP and WebSocket surface of agents in people's own browsers (wiki
+ * features/browser-extension):
+ * - `/ws/browser`: the tavya extension's one outbound socket, authenticated by
+ *   its own grant's access token (sent as a WebSocket subprotocol: browsers
+ *   cannot set headers on a WebSocket). Those tokens open nothing else.
+ * - `POST /api/person-browser`: the `person_browser` tool, for a task's agent.
+ * - `/api/user/browser…`: Profile → Personal → Browser (the person, their CLI,
+ *   or an agent acting for them, which may only narrow).
+ * - `/api/organizations/:id/browser-settings`: admins may turn it off.
+ */
+import type http from 'node:http';
+import type { WebSocket } from 'ws';
+import type { Store } from '../store/db.js';
+import type { AppGrants } from '../auth/app-grants.js';
+import { BROWSER_CLIENT_ID } from '../auth/oauth-server.js';
+import { requireHumanSubject, actorPrincipal, type CallerIdentity } from '../platform/identity.js';
+import type { ScopedToken } from '../platform/tokens.js';
+import { normalizeSharing, widensSharing } from '../domain/personal-items.js';
+import { ValidationError } from '../platform/errors.js';
+import { organizationSettingKey, type PersonBrowser } from '../platform/person-browser.js';
+import type { BrowserConnection, BrowserHub } from './browser-hub.js';
+import { hostOf } from '../../browser-extension/lib/policy.js';
+
+export const BROWSER_SOCKET_PATH = '/ws/browser';
+export const BROWSER_PROTOCOL = 'tavya-browser.v1';
+
+/** Route → capability, for the gateway's table. */
+export function personBrowserRouteCapability(p: string, read: boolean): string | undefined {
+  // An agent using a person's browser uses one of their accounts, as an app connection does.
+  if (p === '/api/person-browser') return 'connection:use';
+  // The person's own settings: the handler checks the subject.
+  if (p === '/api/user/browser' || p.startsWith('/api/user/browser/')) return 'none';
+  if (/^\/api\/organizations\/[^/]+\/browser-settings$/.test(p)) return read ? 'organization:read' : 'organization:edit';
+  return undefined;
+}
+
+export interface PersonBrowserRouteDeps {
+  store: Store;
+  grants: AppGrants;
+  service: PersonBrowser;
+  hub: BrowserHub;
+  /** tavya's own hosts, for the extension's never-open list. */
+  consoleHosts(): string[];
+}
+
+type Json = (res: http.ServerResponse, status: number, body: unknown) => void;
+type Body = (req: http.IncomingMessage) => Promise<any>;
+
+const grantsOnUpgrade = new WeakMap<http.IncomingMessage, { id: string; userId: string }>();
+
+export class PersonBrowserRoutes {
+  constructor(private deps: PersonBrowserRouteDeps) {}
+
+  /** The extension's socket: its access token among the offered subprotocols. */
+  async upgradePrincipal(req: http.IncomingMessage): Promise<string | undefined> {
+    const offered = String(req.headers['sec-websocket-protocol'] ?? '').split(',').map((part) => part.trim());
+    if (!offered.includes(BROWSER_PROTOCOL)) return undefined;
+    const token = offered.find((part) => part.startsWith('tva_'));
+    const grant = token ? await this.deps.grants.authenticate(token) : undefined;
+    if (!grant || grant.clientId !== BROWSER_CLIENT_ID || grant.kind !== 'browser') return undefined;
+    grantsOnUpgrade.set(req, { id: grant.id, userId: grant.userId });
+    return `browser:${grant.id}`;
+  }
+
+  /** The subprotocol the server answers with (the token is never echoed). */
+  static handleProtocols(protocols: Set<string>): string | false {
+    return protocols.has(BROWSER_PROTOCOL) ? BROWSER_PROTOCOL : false;
+  }
+
+  connection(ws: WebSocket, req: http.IncomingMessage): void {
+    const grant = grantsOnUpgrade.get(req);
+    if (!grant) { ws.close(4001, 'unauthorized'); return; }
+    this.deps.hub.accept(ws, grant);
+  }
+
+  /** Hub events: tell a new extension who and what; take the person's changes from it. */
+  hubEvents() {
+    const { service, store, grants } = this.deps;
+    return {
+      hello: async (connection: BrowserConnection, stopped: boolean) => {
+        await service.rememberDevice(connection.grantId, connection.device);
+        // Stopped there while offline: everywhere now (the safe side).
+        let settings = await service.settings(connection.userId);
+        if (stopped && !settings.stopped) settings = await service.setStopped(connection.userId, true, `user:${connection.userId}`);
+        const name = (await store.userDisplayName(connection.userId)) ?? '';
+        this.deps.hub.send(connection, { type: 'welcome', user: { id: connection.userId, name }, policy: service.policyFor(settings), consoleHosts: this.deps.consoleHosts() });
+      },
+      message: async (connection: BrowserConnection, message: Record<string, unknown>) => {
+        const by = `user:${connection.userId}`;
+        const audit = (action: string, detail: Record<string, unknown>) => store.appendAudit({ principalId: by, action: `person-browser.${action}`,
+          detail: { via: { kind: 'browser', grantId: connection.grantId }, ...detail } });
+        try {
+          if (message.type === 'stop' || message.type === 'resume') {
+            await service.setStopped(connection.userId, message.type === 'stop', by);
+            await audit(message.type, {});
+          } else if (message.type === 'set-site' && typeof message.site === 'string' && message.rule && typeof message.rule === 'object') {
+            await service.setSite(connection.userId, message.site, message.rule as Parameters<PersonBrowser['setSite']>[2], by);
+            await audit('site', { site: message.site, rule: message.rule });
+          } else if (message.type === 'set-other-sites') {
+            await service.setOtherSites(connection.userId, message.value as 'ask' | 'allow');
+            await audit('other-sites', { value: message.value });
+          }
+        } catch (error) {
+          this.deps.hub.send(connection, { type: 'error', error: error instanceof Error ? error.message : String(error) });
+        }
+      },
+      grantLive: async (grantId: string) => !!(await grants.get(grantId)),
+    };
+  }
+
+  /**
+   * The routes behind the session gate. Returns false for paths that are not
+   * its own. `record`: the caller's verified token; `identity`: who it is.
+   */
+  async handleApi(req: http.IncomingMessage, res: http.ServerResponse, url: URL,
+    ctx: { record: ScopedToken; identity: CallerIdentity; token: string; json: Json; body: Body }): Promise<boolean> {
+    const p = url.pathname;
+    const method = req.method ?? 'GET';
+    const { json } = ctx;
+    const { service, store, hub } = this.deps;
+    try {
+      if (p === '/api/person-browser') {
+        if (method !== 'POST') return json(res, 405, { error: 'POST /api/person-browser {action, …}' }), true;
+        const taskId = ctx.record.taskId && ctx.record.taskId !== '*' ? ctx.record.taskId : undefined;
+        if (!taskId) return json(res, 400, { error: 'person_browser is a task agent’s tool: call it with a task’s token' }), true;
+        const b = await ctx.body(req);
+        const role = ctx.identity.actor.kind === 'task-agent' ? String(ctx.identity.actor.role ?? 'do') : 'do';
+        const abort = new AbortController();
+        res.once('close', () => { if (!res.writableEnded) abort.abort(); });
+        const { action, ...args } = (b ?? {}) as Record<string, unknown>;
+        return json(res, 200, await service.run({ taskId, role, token: ctx.token, action: String(action ?? ''), args, signal: abort.signal })), true;
+      }
+
+      const organizationSettings = p.match(/^\/api\/organizations\/([^/]+)\/browser-settings$/);
+      if (organizationSettings) {
+        const organizationId = decodeURIComponent(organizationSettings[1]!);
+        if (!(await store.getOrganization(organizationId))) return json(res, 404, { error: 'organization not found' }), true;
+        if (method === 'PUT') {
+          const b = await ctx.body(req);
+          if (typeof b?.enabled !== 'boolean') return json(res, 400, { error: 'enabled must be a boolean' }), true;
+          await store.kvSet(organizationSettingKey(organizationId), b.enabled ? 'enabled' : 'disabled');
+          await store.appendAudit({ principalId: actorPrincipal(ctx.identity.actor), action: 'person-browser.organization-policy.changed',
+            scopeKey: `organization:${organizationId}`, detail: { enabled: b.enabled } });
+        } else if (method !== 'GET') return json(res, 405, { error: 'GET or PUT {enabled}' }), true;
+        return json(res, 200, { enabled: await service.organizationEnabled(organizationId) }), true;
+      }
+
+      if (p !== '/api/user/browser' && !p.startsWith('/api/user/browser/')) return false;
+      let userId: string;
+      try { userId = requireHumanSubject(ctx.identity).userId; }
+      catch { return json(res, 403, { error: 'a person (or an agent acting for one) is required' }), true; }
+      // The person themself: their session or their CLI. An agent acting for them may only narrow.
+      const themself = ctx.identity.actor.kind === 'interactive-human';
+      const by = actorPrincipal(ctx.identity.actor);
+      const audit = (action: string, detail: Record<string, unknown>) => store.appendAudit({ principalId: by, action: `person-browser.${action}`, detail: { owner: userId, ...detail } });
+
+      if (p === '/api/user/browser') {
+        if (method === 'PATCH') {
+          const b = await ctx.body(req);
+          const prior = await service.settings(userId);
+          if (b.sharing !== undefined) {
+            const next = normalizeSharing(b.sharing, prior.sharing);
+            const widens = widensSharing(prior.sharing, next);
+            if (widens && !themself) return json(res, 403, { error: `Only you can ${widens}, from your own session or the CLI; an agent acting for you cannot.` }), true;
+            await service.setSharing(userId, next);
+            await audit('sharing', { sharing: next });
+          }
+          if (b.otherSites !== undefined) { await service.setOtherSites(userId, b.otherSites, { narrowOnly: !themself }); await audit('other-sites', { value: b.otherSites }); }
+        } else if (method !== 'GET') return json(res, 405, { error: 'GET or PATCH /api/user/browser' }), true;
+        return json(res, 200, await this.view(userId)), true;
+      }
+      if (p === '/api/user/browser/stop') {
+        if (method !== 'POST') return json(res, 405, { error: 'POST {stopped}' }), true;
+        const b = await ctx.body(req);
+        const stopped = b?.stopped !== false;
+        if (!stopped && !themself) return json(res, 403, { error: 'Only you can let agents back into your browser.' }), true;
+        await service.setStopped(userId, stopped, by);
+        await audit(stopped ? 'stop' : 'resume', {});
+        return json(res, 200, await this.view(userId)), true;
+      }
+      const site = p.match(/^\/api\/user\/browser\/sites\/([^/]+)$/);
+      if (site) {
+        if (method !== 'PUT' && method !== 'DELETE') return json(res, 405, { error: 'PUT {access, approvals?, downloads?, uploads?} or DELETE' }), true;
+        const b = method === 'DELETE' ? { access: 'ask' } : await ctx.body(req);
+        await service.setSite(userId, decodeURIComponent(site[1]!), b, by, { narrowOnly: !themself });
+        await audit('site', { site: decodeURIComponent(site[1]!), rule: b });
+        return json(res, 200, await this.view(userId)), true;
+      }
+      const device = p.match(/^\/api\/user\/browser\/devices\/([^/]+)$/);
+      if (device) {
+        if (method !== 'DELETE') return json(res, 405, { error: 'DELETE signs that browser out' }), true;
+        const grantId = decodeURIComponent(device[1]!);
+        const grant = await this.deps.grants.get(grantId);
+        if (!grant || grant.userId !== userId || grant.kind !== 'browser') return json(res, 404, { error: 'no such browser of yours' }), true;
+        await this.deps.grants.revoke(grantId, userId);
+        hub.disconnectGrant(grantId);
+        await audit('signed-out', { grantId });
+        return json(res, 200, await this.view(userId)), true;
+      }
+      if (p === '/api/user/browser/log') {
+        const limit = Math.min(Math.max(Number(url.searchParams.get('limit')) || 100, 1), 500);
+        return json(res, 200, { log: await this.logView(userId, limit) }), true;
+      }
+      return json(res, 404, { error: 'not found' }), true;
+    } catch (error) {
+      if (error instanceof ValidationError) return json(res, 400, { error: error.message }), true;
+      throw error;
+    }
+  }
+
+  /** Profile → Personal → Browser: its browsers, sharing, sites, Stop, and recent activity. */
+  async view(userId: string) {
+    const { service, store, hub, grants } = this.deps;
+    const settings = await service.settings(userId);
+    const online = hub.online(userId);
+    const browsers = [];
+    for (const grant of (await grants.list(userId)).filter((g) => g.kind === 'browser')) {
+      const live = online.find((connection) => connection.grantId === grant.id);
+      const stored = await service.device(grant.id);
+      const device = live?.device ?? stored;
+      browsers.push({ id: grant.id, browser: device?.browser || 'Browser', version: device?.version ?? '', online: !!live,
+        signedInAt: grant.createdAt, lastSeenAt: live ? Date.now() : (stored?.lastSeenAt ?? grant.lastUsedAt ?? grant.createdAt) });
+    }
+    const people = Object.keys(settings.sharing.people ?? {});
+    return { sharing: settings.sharing, otherSites: settings.otherSites, sites: settings.sites, stopped: settings.stopped ?? null, browsers,
+      ...(people.length ? { peopleNames: Object.fromEntries(await Promise.all(people.map(async (id) => [id, (await store.userDisplayName(id)) ?? 'a former member'] as const))) } : {}),
+      log: await this.logView(userId, 50) };
+  }
+
+  private async logView(userId: string, limit: number) {
+    const { store, service } = this.deps;
+    const names = new Map<string, string>();
+    return Promise.all((await service.log(userId, limit)).map(async (entry) => {
+      if (entry.personUserId && !names.has(entry.personUserId)) names.set(entry.personUserId, (await store.userDisplayName(entry.personUserId)) ?? 'Someone');
+      return { ...entry, ...(entry.personUserId ? { personName: names.get(entry.personUserId) } : {}) };
+    }));
+  }
+}
+
+/** tavya's own hosts, never open to agents: this installation's public address and tavya.io. */
+export function consoleHosts(publicUrl: string | undefined, extra: string[] = []): string[] {
+  const out = new Set<string>(['tavya.io', ...extra]);
+  if (publicUrl) {
+    const host = hostOf(publicUrl);
+    const port = (() => { try { return new URL(publicUrl).port; } catch { return ''; } })();
+    if (host) out.add(port && (/^\d|^localhost$/.test(host) || host.includes(':')) ? `${host}:${port}` : host);
+  }
+  return [...out];
+}
