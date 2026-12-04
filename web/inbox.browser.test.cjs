@@ -72,7 +72,7 @@ function constant(name) {
       constant('URGENCY_LEVELS'), 'const systemNotifications = new Map();', 'function syncDocumentTitle() {}',
       ...['updateBell', 'syncNotificationAlerts', 'urgencyRank', 'inboxUnreadCount', 'taskHasUnreadAsk', 'unreadRow', 'inboxRowLabel', 'inboxTitle', 'urgencyChip',
         'inboxNotices', 'inboxNoticesHtml', 'wireInboxNotices', 'isNewTabClick', 'wireRowLink', 'markInboxItemRead', 'slugify', 'projectSlug', 'projectPath', 'orgSlug', 'projectLabel',
-        'rowKey', 'cursorRows', 'applyCursor', 'moveCursor', 'openListRow', 'isSeries', 'rowTime', 'fmtWhen', 'rowWhen', 'rowQuickQuestion', 'rowAskHtml', 'accountWaitReason', 'statusTone', 'statusHtml', 'viewStatusHtml', 'taskRow'].map(fn),
+        'rowKey', 'cursorRows', 'applyCursor', 'moveCursor', 'openListRow', 'isSeries', 'rowTime', 'fmtWhen', 'rowWhen', 'rowQuickQuestion', 'rowAskHtml', 'rowAskDecisionsHtml', 'rowStatusSteps', 'statusUnseenChip', 'accountWaitReason', 'statusTone', 'statusHtml', 'viewStatusHtml', 'taskRow'].map(fn),
       src.match(/const PARKED_WAITS = [^\n]*/)[0],
       'renderMain();',
     ].join('\n') });

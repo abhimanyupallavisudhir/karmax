@@ -4408,7 +4408,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       }
       // What people changed on the task's to-do list since the agent was last
       // told: a quiet note on the newest message it has not read, never a wake
-      // of its own (wiki features/task-todos). Read once: a retried attempt
+      // of its own (wiki features/task-status). Read once: a retried attempt
       // resumes a session that already has it.
       if (args.role === 'do' && !resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
         const notice = await new TaskTodos(store).takeNotice(args.taskId).catch(() => undefined);
@@ -4971,7 +4971,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const withNotes = (prompt: string, text: string | undefined) => notesPin ? prompt.replace(NOTES_MARKER, text ?? notesPin.section(undefined)) : prompt;
         let pinnedText = notesPin ? await pinnedNotes(store, conversationTaskId, speaker, session) : undefined;
         if (longRunningPlan?.reason) {
-          // One short step for the old session to bring its Notes and the to-do list up to date.
+          // One short step for the old session to bring its Notes and the Status card up to date.
           if (longRunningPlan.upkeep && session) {
             const upkeep = await runRuntimeTurn({ version: KARMAX_RUNTIME_PROTOCOL, input: { ...turnInput,
               systemPrompt: withNotes(turnInput.systemPrompt, pinnedText ?? notesPin?.section(await notesPin.read())),
@@ -4995,7 +4995,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           // The conversation's marker where the new session began (one thread for people).
           (await record(args.taskId, 'agent.activity', { id: 'session-renewed', kind: 'status', phase: 'completed',
             title: SESSION_RENEWED_TITLES[longRunningPlan.reason],
-            detail: `Fresh session ${longRunningPlan.number}: it starts from the agent's Notes, the to-do list, the last exchanges word for word and the new messages${
+            detail: `Fresh session ${longRunningPlan.number}: it starts from the agent's Notes, the Status card, the last exchanges word for word and the new messages${
               previousMeter?.contextTokens ? ` (the last session held about ${Math.round(previousMeter.contextTokens / 1000)}k tokens)` : ''}.`,
             role: args.role, ...(sharedConversation ? { participant: speaker } : {}), attempt: activityAttempt, workflowRunId,
             ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) }));
