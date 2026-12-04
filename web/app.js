@@ -29976,6 +29976,21 @@ async function hydratePersonalBrowser(card) {
       <span>${esc(BROWSER_ACTION_WORDS[entry.action] || entry.action)}${entry.site ? ` <span class="mono">${esc(entry.site)}</span>` : ''}${entry.personName ? ` <span class="setting-muted">· ${esc(entry.personName)}’s task</span>` : ''}</span>
       ${chip ? `<span class="chip ${tone}">${esc(chip)}</span>` : '<span></span>'}</div>`;
   }).join('');
+  // Sign-ins the person gave tasks from the extension (wiki features/browser-extension § Sign-in handover).
+  const signIns = (view.signIns || []).map((g) => {
+    const project = g.task?.projectId ? projectById(g.task.projectId) : undefined;
+    const to = g.scope === 'task'
+      ? (g.task?.num != null && project ? `<a href="${esc(taskAddress(projectBase(project.id), { id: g.task.id, num: g.task.num }))}" data-spa>#${esc(g.task.num)}</a>` : `#${esc(g.task?.num ?? '?')}`)
+      : 'All my tasks';
+    const last = g.lastUse?.outcome === 'rejected' ? ' · <span class="chip failed" title="The site turned it away on the task’s computer">Signed out</span>'
+      : g.lastUse?.outcome === 'restored' ? ' · in use' : '';
+    return `<div class="setting-row personal-row" data-sign-in="${esc(g.itemId)}">
+      <span class="setting-label"><span class="personal-what"><span class="personal-name mono">${esc(g.site)}</span><span class="personal-sites setting-muted">${to} · ${esc(fmtAgo(g.givenAt))}${last}</span></span></span>
+      <span class="setting-value">${g.sealed ? '<span class="chip" title="Locked in your browser so only that task’s computer can open it. Deleted when the task ends.">Locked to its computer</span>'
+        : '<span class="chip" title="Kept in your tavya vault, encrypted by tavya, for any of your tasks until you take it back.">In your vault</span>'}</span>
+      <span class="setting-actions"><button type="button" class="icon-btn" data-sign-in-back="${esc(g.itemId)}" aria-label="${esc(`Take back the ${g.site} sign-in`)}" title="Take back: delete it and sign the task out of this site">${trashIcon()}</button></span>
+    </div>`;
+  }).join('');
   box.innerHTML = (browsers || `<div class="setting-row"><span class="setting-label setting-muted">No browser yet</span><span class="setting-value"></span>
       <span class="setting-actions"><a class="btn sm" href="/download#in-your-browser" data-spa>Get the extension</a></span></div>`)
     + `<div class="setting-row personal-row">
@@ -29986,6 +30001,7 @@ async function hydratePersonalBrowser(card) {
       <div class="setting-row"><span class="setting-label">Other sites ${policyTip('Sites you have not decided on. Email, banking, payments, password managers, government and sign-in sites wait for you either way, and tavya itself is never open to agents.')}</span>
         <span class="setting-value"><select class="personal-select" data-other-sites aria-label="Other sites"><option value="ask"${view.otherSites === 'ask' ? ' selected' : ''}>Ask me first</option><option value="allow"${view.otherSites === 'allow' ? ' selected' : ''}>Allow</option></select></span><span class="setting-actions"></span></div>
       ${siteRows}
+      ${signIns ? `<div class="setting-row"><span class="setting-label">Sign-ins given ${policyTip('Sites you signed your tasks into from the extension (Give this sign-in). Taking one back deletes it and signs the task out of that site; to end it everywhere, sign out on the site itself.')}</span><span class="setting-value"></span><span class="setting-actions"></span></div>${signIns}` : ''}
       <details class="browser-log"><summary>Activity ${policyTip('Which task used which site and what it did there. Never what the pages said.')}</summary>${log || '<div class="queue-empty">Nothing yet.</div>'}</details>`;
   box.querySelectorAll('[data-browser-signout]').forEach((button) => button.addEventListener('click', () =>
     send(`/api/user/browser/devices/${encodeURIComponent(button.dataset.browserSignout)}`, { method: 'DELETE' }, 'Signed out')));
@@ -30010,6 +30026,8 @@ async function hydratePersonalBrowser(card) {
     const key = button.dataset.siteToggle;
     void putSite(button.dataset.site, { ...rule, [key]: key === 'approvals' ? (rule.approvals === 'avatar' ? 'me' : 'avatar') : !rule[key] });
   }));
+  box.querySelectorAll('[data-sign-in-back]').forEach((button) => button.addEventListener('click', () =>
+    send(`/api/user/browser/sign-ins/${encodeURIComponent(button.dataset.signInBack)}`, { method: 'DELETE' }, 'Taken back')));
   box.querySelectorAll('[data-site-forget]').forEach((button) => button.addEventListener('click', () =>
     send(`/api/user/browser/sites/${encodeURIComponent(button.dataset.siteForget)}`, { method: 'DELETE' }, 'Forgotten')));
 }

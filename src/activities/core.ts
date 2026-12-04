@@ -1,4 +1,5 @@
 import { prepareRelaySession, relayBrowser, relayPromptNote } from '../agent/relay-session.js';
+import { SignInHandovers } from '../platform/sign-in-handover.js';
 import { reviewedBy } from '../domain/sub-task-responses.js';
 import { applyComputer, isAnyProvider, isCloudProvider, isComputerless, machineShape, normalizeComputer, withoutCheckoutsIfComputerless, worldMachine } from '../domain/computer.js';
 import { computerlessApiKey, computerlessModelNeed, runsLoginCli } from '../agent/computerless.js';
@@ -878,6 +879,16 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     } catch (error) {
       console.warn(`[vault] saved sessions of ${taskId} not settled: ${error instanceof Error ? error.message : String(error)}`);
     }
+  };
+  /** Sign-ins people gave this installation's tasks (wiki features/browser-extension § Sign-in handover): what activities do with them. */
+  let handoverService: import('../platform/sign-in-handover.js').SignInHandovers | undefined;
+  const taskHandovers = () => handoverService ??= new SignInHandovers({ store, broker: deps.broker,
+    taskComputer: async () => undefined, computerRunning: async () => false, tell: async () => undefined,
+    relayOnline: () => false, organizationEnabled: async () => true });
+  /** The task ended: sign-ins given to it alone are deleted with it. */
+  const endHandovers = async (taskId: string) => {
+    try { await taskHandovers().taskEnded(taskId); }
+    catch (error) { console.warn(`[handover] ${taskId}: sign-ins not deleted at task end:`, error instanceof Error ? error.message : error); }
   };
   const activeGithubAccountId = async (userId: string) => typeof deps.githubApp?.activeUserAccountId === 'function'
     ? (await deps.githubApp.activeUserAccountId(userId)) : undefined;
@@ -4562,6 +4573,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           try { harnessWorld = (await timed('login-sandbox.ready', () => loginSandboxOpening!)).world; }
           catch (error) { throw capacityFailure(error) ?? error; }
         }
+        // Sign-ins a person took back while this world slept: signed out before the agent works (wiki features/browser-extension § Sign-in handover).
+        if (!computerless) await taskHandovers().beforeTurn(args.taskId, () => ({ world, release: async () => {},
+          cdpUrl: isRemoteAgentWorld(world) ? WORLD_CDP_URL : (() => { try { return localTaskBrowserUrl(args.taskId); } catch { return 'http://127.0.0.1:0'; } })() }))
+          .catch((error) => console.warn(`[handover] ${args.taskId}: sign-outs not done:`, error instanceof Error ? error.message : error));
         // Browsing through the task's person's computer (wiki features/browsing-relay): this turn's session for the proxy.
         let relayNote = '';
         if (!computerless && token && relayBrowser(profile.mcpConnections)) {
@@ -5625,6 +5640,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         }
         try {
           if (!(await owns()) || alreadyReleased) return;
+          await endHandovers(handle.id);
           if ((await store.taskMetadata(handle.id))?.lastView?.status === 'cancelled')
             await deps.resources?.discardTaskCandidates(handle.id, 'system:task-cancel');
           if (!(await owns())) return;
@@ -5686,6 +5702,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       };
       try {
         if (!(await valid())) return;
+        // Cancelled: the task has ended, and the sign-ins given to it with it.
+        await endHandovers(handle.id);
         let current = (await store.currentWorld(handle.id)) as WorldHandle;
         // A parked VM is already what this makes of a world: parking pushed its
         // branch, took its checkpoint, released its capacity and stopped every

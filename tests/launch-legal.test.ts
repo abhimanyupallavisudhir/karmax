@@ -219,14 +219,28 @@ describe('paid-launch policies', () => {
     expect(privacy.version).toBe(POLICY_VERSION);
   });
 
-  it('says what the browser extension reads, keeps and asks first, as a new policy version (2026-12-04.1)', () => {
+  it('says what the browser extension reads, keeps and asks first (2026-12-04.1)', () => {
     const privacy = policyDocument('privacy')!;
     const found = privacy.sections.find((entry) => entry.heading === 'Browser extension')!;
     const text = [...found.paragraphs, ...(found.bullets ?? [])].join(' ');
     expect(text).toContain('cannot read your other tabs, your history, bookmarks, saved passwords or cookies');
     expect(text).toContain('without the pages’ contents or what was typed');
     expect(text).toContain('tavya itself is never open to agents');
-    expect(privacy.version).toBe('2026-12-04.1');
+    expect(privacy.version).toBe(POLICY_VERSION);
+  });
+
+  it('says what giving a site’s sign-in copies, who can read it and how it is taken back, as a new policy version (2026-12-04.2)', () => {
+    const privacy = policyDocument('privacy')!;
+    const found = privacy.sections.find((entry) => entry.heading === 'Browser extension')!;
+    const text = [...found.paragraphs, ...(found.bullets ?? [])].join(' ');
+    expect(text).toContain('except one site’s sign-in at the moment you give it');
+    expect(text).toContain('only that site’s cookies and the storage of the page you are on, and gives the permission back at once');
+    expect(text).toContain('encrypted in your browser to a key that only that task’s computer holds');
+    expect(text).toContain('tavya stores and passes on only the encrypted copy and cannot read it');
+    expect(text).toContain('For all your tasks, it is kept like your other saved passwords, encrypted by tavya');
+    expect(text).toContain('which also signs the task’s browser out of that site');
+    expect(text).toContain('the task’s computer can read what its browser holds');
+    expect(privacy.version).toBe('2026-12-04.2');
   });
 
   it('says what the desktop app and the apps’ offline copies keep, and names GitHub for desktop downloads (2026-11-28.2)', () => {

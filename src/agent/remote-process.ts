@@ -28,6 +28,7 @@ import { ANTIGRAVITY_BUILDS, ANTIGRAVITY_VERSION, KIMI_CODE_PACKAGE, OPENCODE_PA
 import { isKimiCredential, kimiSandboxCredential } from './acp-harnesses.js';
 import { antigravitySandboxCredential } from './antigravity-logins.js';
 import { ANTIGRAVITY_TOKEN_FILE } from './provider-registry.js';
+import { HANDOVER_DIR } from '../autonomy/world-handover.js';
 
 // CheckpointService already excludes this injection surface. Keep it under the
 // world root only because every remote provider exposes that portable write API.
@@ -1912,6 +1913,8 @@ function browserServers(world: World, browser: BrowserKind, tools: BrowserTools,
       // Browsing through the task's person's computer (wiki features/browsing-relay).
       KARMAX_RELAY_PROXY: path.posix.join(world.handle.root, RELAY_DIR, 'world-proxy.mjs'),
       KARMAX_RELAY_SESSION: path.posix.join(world.handle.root, RELAY_SESSION_FILE),
+      // Sign-ins a person handed over and took back (wiki features/browser-extension § Sign-in handover).
+      KARMAX_HANDOVER_DIR: path.posix.join(world.handle.root, HANDOVER_DIR),
       // On a desktop world the agent's browser is the one on screen, so a
       // person can sign in for it through the desktop view (then save_session
       // keeps the sign-in). E2B Desktop and Daytona Computer Use draw on :0.

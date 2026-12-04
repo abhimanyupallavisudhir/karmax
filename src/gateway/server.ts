@@ -42,6 +42,7 @@ import { SignOutEverywhere } from '../platform/sign-out-everywhere.js';
 import { OAuthServer } from '../auth/oauth-server.js';
 import { OAuthRoutes, appGrantRouteCapability } from './oauth-routes.js';
 import { PersonBrowserRoutes, BROWSER_SOCKET_PATH, consoleHosts, personBrowserRouteCapability } from './person-browser-routes.js';
+import { SignInHandovers, type TaskComputer } from '../platform/sign-in-handover.js';
 import { BrowserHub } from './browser-hub.js';
 import { PersonBrowser } from '../platform/person-browser.js';
 import { publicModelFetch, publicUrl } from '../mcp/connections/http.js';
@@ -77,7 +78,7 @@ import { CONVERSATION_WINDOW_MAX, conversationAfter, conversationAround, convers
 import { ContributionRegistry } from '../contrib/registry.js';
 import { Overlays } from '../store/overlays.js';
 import { manifest } from '../contrib/manifests.js';
-import { LOCAL_WORLD_KINDS, NO_COMPUTER, isComputerless, machineShape, runsOnHost } from '../domain/computer.js';
+import { LOCAL_WORLD_KINDS, NO_COMPUTER, browseViaOf, isComputerless, machineShape, runsOnHost } from '../domain/computer.js';
 import { projectSettingsFor, globalSettingsFor, settingsToProjectConfig, resolveParams, effectiveRepos } from '../platform/params.js';
 import { defaultProvider } from '../agent/adapters.js';
 import { exportLocalOpenCodeSession } from '../agent/fork-at.js';
@@ -1055,6 +1056,8 @@ export class Gateway {
   browserHub!: BrowserHub;
   personBrowser!: PersonBrowser;
   private personBrowserRoutes!: PersonBrowserRoutes;
+  /** Sign-ins people give their tasks from the extension (wiki features/browser-extension § Sign-in handover). */
+  handovers!: SignInHandovers;
   private desktopReleases!: DesktopReleases;
   /** Marks the remote MCP server's loopback `/api` calls as this gateway's own. */
   private loopbackSecret = crypto.randomBytes(24).toString('hex');
@@ -1101,10 +1104,18 @@ export class Gateway {
     const hosts = () => consoleHosts(process.env.KARMAX_PUBLIC_URL?.trim() || undefined, this.loopbackUrl ? [new URL(this.loopbackUrl).host] : []);
     let routes: PersonBrowserRoutes | undefined;
     this.browserHub = new BrowserHub({ hello: (c, stopped) => routes!.hubEvents().hello(c, stopped),
-      message: (c, m) => routes!.hubEvents().message(c, m), grantLive: (id) => routes!.hubEvents().grantLive(id) });
+      message: (c, m) => routes!.hubEvents().message(c, m), grantLive: (id) => routes!.hubEvents().grantLive(id),
+      request: (c, m) => routes!.hubEvents().request(c, m) });
     this.personBrowser = new PersonBrowser({ store: deps.store, hub: this.browserHub, elicitations: () => this.elicitations(), consoleHosts: hosts,
       ...(deps.api && 'elicitationAvatar' in deps.api ? { avatar: (token, taskId, account) => deps.api.elicitationAvatar(token, taskId, account) } : {}) });
-    this.personBrowserRoutes = routes = new PersonBrowserRoutes({ store: deps.store, grants: this.appGrants, service: this.personBrowser, hub: this.browserHub, consoleHosts: hosts });
+    this.handovers = new SignInHandovers({ store: deps.store, broker: deps.broker,
+      taskComputer: (taskId, opts) => this.taskComputer(taskId, opts),
+      computerRunning: async (taskId) => { const handle = await this.taskWorldHandle(taskId); return !!handle && (await deps.store.worldState(handle.id)) === 'ready'; },
+      tell: async (taskId, text) => deps.api && 'resumeAfterCredentialDecision' in deps.api ? deps.api.resumeAfterCredentialDecision(taskId, text) : undefined,
+      relayOnline: (userId) => this.relayHub?.relayStatus(userId).online ?? false,
+      organizationEnabled: (organizationId) => this.personBrowser.organizationEnabled(organizationId), consoleHosts: hosts });
+    this.personBrowserRoutes = routes = new PersonBrowserRoutes({ store: deps.store, grants: this.appGrants, service: this.personBrowser, hub: this.browserHub, consoleHosts: hosts,
+      handovers: this.handovers });
     if (deps.identity) {
       // A principal token minted for an app grant names the grant as its session.
       deps.tokens.connectIdentitySessions((sessionId, userId) => sessionId.startsWith('grant_')
@@ -9984,8 +9995,10 @@ export class Gateway {
                 indexedDB: (storage?.indexedDB ?? []).map((db) => db.name),
                 ...(saved.exclusive ? { exclusive: true } : {}), ...(captured.omitted.length ? { omitted: captured.omitted } : {}) });
             }
+            // A sign-in given to this very task first, then one its person gave all their tasks, then any.
+            const sessions = b.domain && !b.itemId ? (await vault.findByDomain(String(b.domain))).filter((i) => i.type === 'session') : [];
             const item = b.itemId ? (await vault.get(String(b.itemId)))
-              : b.domain ? (await vault.findByDomain(String(b.domain))).find((i) => i.type === 'session') : undefined;
+              : sessions.find((i) => i.handover?.taskId === callerTaskId) ?? sessions.find((i) => i.handover) ?? sessions[0];
             if (!item || item.type !== 'session')
               return this.json(res, 200, { status: 'not_in_vault', reason: `no saved session${b.domain ? ` for ${b.domain}` : ''}; sign in on the site, then call save_session` });
             const domains = item.domains ?? [];
@@ -9997,6 +10010,7 @@ export class Gateway {
               : `sign in again (or ask a person to, through this task's desktop), then call save_session with itemId ${item.id}`;
             const checked = (await vault.access(caps, callerTaskId, item, 'use'));
             if (checked.status !== 'granted') return this.json(res, 200, await raise(checked, item));
+            if (item.handover) return this.json(res, 200, await this.useHandedOverSession({ vault, item, caps, taskId: callerTaskId, principal, raise }));
             const stored = await vault.readSecret(item, 'session');
             if (!stored || !sessionState(parseSavedSession(stored), domains).usable)
               return this.json(res, 200, { status: 'expired', itemId: item.id, ...(fallback.length ? { fallback } : {}), next: `the saved session has expired: ${signInAgain}` });
@@ -12953,6 +12967,60 @@ export class Gateway {
     try { browser = localTaskBrowserUrl(callerTaskId); }
     catch (e) { return { error: e instanceof Error ? e.message : String(e) }; }
     return { open: async (domains) => (await import('../autonomy/cdp.js')).openPage(browser, { expectDomains: domains }) };
+  }
+
+  /**
+   * `use_session` with a sign-in a person handed over from their browser (wiki
+   * features/browser-extension § Sign-in handover): restored from inside the
+   * task's computer, where a sealed one is opened; the site routed through the
+   * person's computer unless the task browses directly. What the site did with
+   * it is the agent's answer, with what to do next.
+   */
+  private async useHandedOverSession(args: { vault: VaultItems; item: VaultItem; caps: Capability[]; taskId: string; principal: string;
+    raise: (decision: { status: AccessStatus; reason?: string }, item: VaultItem) => Promise<unknown> }) {
+    const { vault, item, taskId } = args;
+    const h = item.handover!;
+    const owner = (item.ownerUserId && (await this.deps.store.userDisplayName(item.ownerUserId))) || 'its owner';
+    const again = `ask ${owner} to give it again from their browser (the tavya extension: Give this sign-in)`;
+    const task = await this.deps.store.getTask(taskId);
+    const route = !!task && browseViaOf(await this.deps.store.effectiveTaskConfig(task.projectId, taskId).catch(() => undefined)) !== 'off';
+    const computer = await this.taskComputer(taskId);
+    if (!computer) return { status: 'failed', itemId: item.id, reason: 'this task has no computer with a browser' };
+    try {
+      const decision = await vault.access(args.caps, taskId, item, 'use', { consume: true });
+      if (decision.status !== 'granted') return args.raise(decision, item);
+      const secret = await vault.resolveField(item, 'session', { taskId, principal: args.principal, mode: 'use' });
+      const result = await this.handovers.restore(item, { taskId, computer, route,
+        ...(h.sealed ? { envelope: JSON.parse(secret) } : { session: (await import('../autonomy/browser-session.js')).parseSavedSession(secret) }) });
+      const via = 'route' in result && result.route ? (result.route.routed && result.route.relay === 'online'
+        ? { through: `${owner}’s computer` } : { through: 'this task’s own connection', why: result.route.relay === 'no proxy' ? 'no relay proxy runs here' : `${owner}’s relay is ${result.route.relay ?? 'offline'}` }) : undefined;
+      if (result.status === 'expired') return { status: 'expired', itemId: item.id, next: `the sign-in ${owner} gave has expired: ${again}` };
+      if (result.status === 'failed') {
+        if (result.code === 'no_key') return { status: 'expired', itemId: item.id, next: `the sign-in was sealed to this task’s earlier computer (it has been replaced since): ${again}` };
+        if (result.code === 'no_page') return { status: 'failed', itemId: item.id, reason: result.reason, next: `open ${h.site} in your browser (navigate_page), then call use_session again` };
+        return { status: 'failed', itemId: item.id, reason: result.reason };
+      }
+      const { status: _status, rejected, route: _route, ...counts } = result;
+      if (rejected) return { status: 'rejected', itemId: item.id, site: h.site, why: rejected, ...counts, ...(via ? { via } : {}),
+        next: `${h.site} turned the moved sign-in away (sites often tie a sign-in to its computer or address). Do not retry it: work on ${h.site} in ${owner}’s own browser with person_browser, or ${again}${via && !('why' in via) ? '' : ' with browsing through their computer turned on'}.` };
+      return { status: 'granted', itemId: item.id, site: h.site, from: owner, ...counts, ...(via ? { via } : {}),
+        next: `the page reloaded with ${owner}’s sign-in. If it still shows signed out, call use_session once more; if that fails too, work on ${h.site} in ${owner}’s own browser with person_browser.` };
+    } finally { await computer.release(); }
+  }
+
+  /** A task's computer for a sign-in handover: its world (woken only when asked) and its browser's CDP address. */
+  private async taskComputer(taskId: string, opts: { wake?: boolean } = {}): Promise<TaskComputer | undefined> {
+    const handle = await this.taskWorldHandle(taskId);
+    if (!handle) return undefined;
+    const wake = opts.wake !== false;
+    const access = this.deps.worldAccess ? await this.deps.worldAccess.open(taskId, handle, { wake }) : undefined;
+    try {
+      const world = access?.world ?? await this.deps.worlds.open(handle, { wake });
+      let cdpUrl: string | undefined;
+      if (this.agentRunsInWorld(handle)) cdpUrl = WORLD_CDP_URL;
+      else { try { cdpUrl = localTaskBrowserUrl(taskId); } catch { /* its agent's browser is not running */ } }
+      return { world, ...(cdpUrl ? { cdpUrl } : {}), release: async () => { await access?.release(); } };
+    } catch (error) { await access?.release(); throw error; }
   }
 
   private async openTaskWorldPage(taskId: string, handle: WorldHandle, expectDomains: string[]) {
