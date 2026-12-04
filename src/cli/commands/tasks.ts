@@ -8,6 +8,7 @@ import { projectPath, taskPath } from '../../domain/console-links.js';
 import { namesOrganization, resolveTarget, slug, type Target } from '../refs.js';
 import { CliError, EXIT, readStdin, table, type Output } from '../util.js';
 import { taskFileToolAnswer } from '../../domain/task-files.js';
+import { historyRoute, historyToolAnswer } from '../../domain/task-history.js';
 import type { Workspace } from '../workspace.js';
 
 /** A task named on the command line, or the workspace's own task. `#12` and
@@ -269,8 +270,23 @@ export async function task(api: Api, args: string[], out: Output, flags: Record<
       }
       return 0;
     }
+    // A task's whole history: searched with words, else its newest entries or those around --at (wiki features/history-search).
+    case 'history': {
+      const [ref, ...words] = namesTask(rest[0]) ? rest : [undefined, ...rest];
+      const target = await resolveTask(api, ref, workspace);
+      const kind = flags.type === undefined ? undefined : String(flags.type);
+      if (kind !== undefined && kind !== 'message' && kind !== 'step') throw new CliError('--type is message or step', EXIT.usage);
+      if (words.length) {
+        const found = await api.get(historyRoute(target.taskId, '/search', { q: words.join(' '), kind, limit: flags.limit }));
+        out.result(found, historyToolAnswer('search', found));
+      } else {
+        const read = await api.get(historyRoute(target.taskId, '', flags.at ? { around: flags.at, kind } : { last: flags.limit ?? 20, kind }));
+        out.result(read, historyToolAnswer('read', read));
+      }
+      return 0;
+    }
     default:
-      throw new CliError('usage: tavya task new|list|show|open|logs|say|confirm|cancel|retry|retire|files|cat|grep', EXIT.usage);
+      throw new CliError('usage: tavya task new|list|show|open|logs|say|confirm|cancel|retry|retire|files|cat|grep|history', EXIT.usage);
   }
 }
 

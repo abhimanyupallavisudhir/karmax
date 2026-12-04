@@ -48,6 +48,8 @@ it('shows the Avatār deciding, then what it decided, how far and why', async ()
         const request = { id: 'vreq', taskId: 'task_1190', itemId: 'item', mode: 'use', why: 'Sign in to App Store Connect to upload the build',
           ask: 'Let Jane’s task #1190 use Abhimanyu’s general/apple_id login?', owner: { name: 'Abhimanyu' }, requester: { name: 'Jane' },
           status: settled ? 'granted' : 'pending', avatarDecision: decision,
+          // What the server says the owner may do (the permission engine's flags; none shows no button).
+          ...(settled ? {} : { mayApprove: true, mayDeny: true }),
           ...(settled ? { resolution: { action: 'task', by: 'avatar:task_judge' }, decidedBy: { by: 'avatar:task_judge', label: 'Avatār Approve agent requests on your behalf (risky)', taskId: 'task_16', num: 16 } } : {}) };
         S.approvalRequests = [request];
         const item = { id: 'credential:vreq', kind: 'credential', requestId: 'vreq', owner: 'you', title: request.ask, done: settled,

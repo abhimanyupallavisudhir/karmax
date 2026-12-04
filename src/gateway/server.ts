@@ -1,4 +1,5 @@
 import type { HistoryArchive } from '../agent/history-archive.js';
+import { historyTime } from '../platform/task-history.js';
 import { once } from 'node:events';
 import { computerDefaults, saveOrganizationComputer, saveProjectComputer, splitComputerValues } from '../platform/computer-settings.js';
 import { ASK_SETTINGS, ASK_TARGETS, askTarget, coordinatorRolePrompt, COORDINATOR_ROLE_VERSION } from '../domain/coordinator.js';
@@ -131,6 +132,7 @@ import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } fro
 import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
 import { DEFAULT_SHARING, normalizeSharing, sharingShows, widensSharing, type OwnerView } from '../domain/personal-items.js';
 import { TOOL_CAPABILITY, CAPABILITY_GROUPS, OWN_TASK_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, type Capability, type KnownCapability } from '../platform/capabilities.js';
+import { engineFor, type Decision, type Principal } from '../platform/authz/index.js';
 import { PLATFORM_API_CATALOG } from '../platform/catalog.js';
 import { EXPLANATIONS_ENABLED, RESOLVE_AGENT_ENABLED } from '../config/features.js';
 import { hostLocal } from '../config/deployment.js';
@@ -442,6 +444,10 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/tasks\/[^/]+\/explanations$/.test(p)) return read ? 'task:conversation:read' : 'task:conversation:message';
   // Every caller may learn its own authority; the answer never widens it.
   if (p === '/api/authorization/me') return read ? 'none' : undefined;
+  // Why the caller may (or may not) do something: it explains only what the caller may already see.
+  if (p === '/api/authorization/explain') return read ? 'none' : undefined;
+  // The engine's measured cost (and, on staging, its shadow comparisons): the installation's operators.
+  if (p === '/api/authorization/engine') return read ? 'diagnostic:read' : undefined;
   if (p === '/api/authorization/profiles' && read) return 'task:create';
   if (p === '/api/authorization/escalation-targets' || p === '/api/authorization-requests')
     return read ? 'task:read' : 'task:create';
@@ -538,6 +544,10 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/tasks\/[^/]+\/file-location$/.test(p)) return 'task:read';
   // Another task's files: whoever may read its conversation, decided in the service (a task it cannot see answers as none).
   if (/^\/api\/tasks\/[^/]+\/files(?:\/read|\/search)?$/.test(p) && read) return 'none';
+  // A task's Notes: a page of its project's wiki, read and written by the wiki's own rule in the service.
+  if (/^\/api\/tasks\/[^/]+\/agent-notes$/.test(p) && (method === 'GET' || method === 'PUT')) return 'none';
+  // A task's history: the same, for the task, each attempt and each fork source (wiki features/history-search).
+  if (/^\/api\/(?:tasks\/[^/]+|agent)\/history(?:\/search)?$/.test(p) && read) return 'none';
   if (/^\/api\/projects\/[^/]+\/artifacts$/.test(p)) return 'task:read';
   // Public links to a snapshot of a path: anyone who reads Files sees them; making or revoking one is its own capability.
   if (/^\/api\/projects\/[^/]+\/file-shares$/.test(p)) return read ? 'repository:read' : 'project:files:share';
@@ -1074,6 +1084,9 @@ export class Gateway {
    *  organization in flight. A push arriving mid-sync queues one more refresh. */
   private gitPassAutoSyncRuns = new Map<string, Promise<void>>();
 
+  /** The permission engine (src/platform/authz): every access decision here goes through it. */
+  private get authz() { return this.deps.api?.engine ?? engineFor(this.deps); }
+
   constructor(private deps: GatewayDeps) {
   }
 
@@ -1317,7 +1330,7 @@ export class Gateway {
         // token keeps the capabilities it was minted with for ten minutes, so
         // a narrowed grant would otherwise wait for it to rotate (GW-13).
         if (person) return !!projectId && allows((await this.personCaps(auth, projectId)), 'task:event:read');
-        return (await this.deps.tokens.check(auth.apiToken, 'task:event:read', projectId ? { projectId, taskId } : undefined)).ok;
+        return (await this.authz.check(auth.apiToken, 'task:event:read', projectId ? { projectId, taskId } : undefined)).ok;
       })();
       // A failed lookup is not a decision: the next event asks again.
       allowed.catch(() => { if (decisions.get(key)?.allowed === allowed) decisions.delete(key); });
@@ -1856,7 +1869,7 @@ export class Gateway {
         if (!previewTokenMatches(lease.tokenHash, previewCookieValue(req.headers.cookie, lease.id))) return;
       } else {
         const auth = await this.auth(req, lease.projectId, lease.organizationId);
-        if (!auth || !(await this.deps.tokens.check(auth.apiToken, 'task:read', { projectId: lease.projectId, taskId: lease.taskId })).ok) return;
+        if (!auth || !(await this.authz.check(auth.apiToken, 'task:read', { projectId: lease.projectId, taskId: lease.taskId })).ok) return;
       }
       return `preview:${lease.id}`;
     }
@@ -2236,7 +2249,7 @@ export class Gateway {
     const task = (await this.deps.store.getTask(rec.taskId));
     const auth = await this.socketAuth(req, url, task?.projectId);
     if (!auth) { ws.close(4401, 'unauthorized'); return; }
-    if (!(await this.deps.tokens.check(auth.apiToken, 'task:review:execute', { projectId: task?.projectId, taskId: rec.taskId })).ok) {
+    if (!(await this.authz.check(auth.apiToken, 'task:review:execute', { projectId: task?.projectId, taskId: rec.taskId })).ok) {
       ws.close(4403, 'forbidden'); return;
     }
     const send = (obj: unknown) => { try { ws.send(JSON.stringify(obj)); } catch {} };
@@ -3005,7 +3018,7 @@ export class Gateway {
       const projectId = url.searchParams.get('projectId') ?? undefined;
       const attachmentSession = await this.auth(req, projectId);
       if (!attachmentSession) return this.json(res, 401, { error: 'unauthorized' });
-      if (projectId && !(await this.deps.tokens.check(attachmentSession.apiToken, 'task:read', { projectId })).ok)
+      if (projectId && !(await this.authz.check(attachmentSession.apiToken, 'task:read', { projectId })).ok)
         return this.json(res, 403, { error: 'missing capability task:read' });
       // New uploads are project-scoped. Unscoped rows are legacy attachments
       // created before the ACL table existed and remain readable for migration.
@@ -3117,7 +3130,7 @@ export class Gateway {
       this.requestGuards.set(req, async () => {
         if ((await store.getProject(requestedScope.projectId!))?.organizationId !== originalOrganization)
           throw new ProjectTransferError('Project moved while this request was being prepared. Reload and retry.');
-        const checked = await this.deps.tokens.check(token, required, requestedScope);
+        const checked = await this.authz.check(token, required, requestedScope);
         if (!checked.ok) throw new CapabilityError(checked.reason ?? 'Access changed. Reload and retry.');
       });
     }
@@ -3138,14 +3151,14 @@ export class Gateway {
           (await store.kvSet(key, organization ? (body.enabled ? 'enabled' : 'disabled') : body.value));
         } else if (method !== 'GET') return this.json(res, 405, { error: 'method not allowed' });
         return this.json(res, 200, { ...(organization ? { enabled: (await store.kvGet(key)) === 'enabled' } : (await sharingPolicy(store, id!))),
-          canManage: (await this.deps.tokens.check(token, organization ? 'organization:edit' : 'project:settings:write', requestedScope)).ok });
+          canManage: (await this.authz.check(token, organization ? 'organization:edit' : 'project:settings:write', requestedScope)).ok });
       }
       // Early access (wiki features/early-access): the stage of each feature
       // flag, set by the operator, and an organization's opt-in.
       if (p === '/api/settings/feature-flags') {
         if (method !== 'GET' && method !== 'PUT') return this.json(res, 405, { error: 'method not allowed' });
         const write = method === 'PUT';
-        if (!(await this.deps.tokens.check(token, write ? 'settings:write' : 'settings:read')).ok)
+        if (!(await this.authz.check(token, write ? 'settings:write' : 'settings:read')).ok)
           return this.json(res, 403, { error: `Only a ${(await this.siteName)} installation operator can ${write ? 'change' : 'see'} feature rollouts` });
         if (write) {
           const body = await this.body(req);
@@ -3159,7 +3172,7 @@ export class Gateway {
             ...(flag.terms ? { terms: flagTermsTip(flag), termsUrl: flag.terms.url } : {}),
             stage: stages[name], shippedStage: flag.stage })),
           earlyAccessOrganizations: (await store.kvEntries('early-access:organization:')).length,
-          canManage: write || (await this.deps.tokens.check(token, 'settings:write')).ok,
+          canManage: write || (await this.authz.check(token, 'settings:write')).ok,
         });
       }
       const earlyAccess = p.match(/^\/api\/organizations\/([^/]+)\/early-access$/);
@@ -3173,7 +3186,7 @@ export class Gateway {
         } else if (method !== 'GET') return this.json(res, 405, { error: 'method not allowed' });
         return this.json(res, 200, { enabled: (await hasEarlyAccess(store, organizationId)),
           features: (await enabledFeatures(store, organizationId)),
-          canManage: (await this.deps.tokens.check(token, 'organization:edit', { organizationId })).ok });
+          canManage: (await this.authz.check(token, 'organization:edit', { organizationId })).ok });
       }
       const conversationShare = p.match(/^\/api\/tasks\/([^/]+)\/conversation-share$/);
       if (conversationShare) {
@@ -3183,7 +3196,7 @@ export class Gateway {
         // Bind mutations and link discovery to the record itself, even when a
         // caller supplies a conflicting projectId query parameter.
         const actualScope = { taskId, projectId: task.projectId, organizationId: (await store.getProject(task.projectId))?.organizationId };
-        if (!(await this.deps.tokens.check(token, 'task:conversation:share', actualScope)).ok)
+        if (!(await this.authz.check(token, 'task:conversation:share', actualScope)).ok)
           return this.json(res, 403, { error: 'conversation sharing is not allowed in this project' });
         const role = url.searchParams.get('role') ?? 'do';
         const policy = (await sharingPolicy(store, task.projectId));
@@ -3203,9 +3216,9 @@ export class Gateway {
         // Give the dialog an actionable destination for the policy that blocks
         // sharing. Match the settings endpoint's scope when checking management.
         const settings = policy.effective ? null : !policy.organization
-          ? { scope: 'organization', id: actualScope.organizationId!, canManage: (await this.deps.tokens.check(token,
+          ? { scope: 'organization', id: actualScope.organizationId!, canManage: (await this.authz.check(token,
             'organization:edit', { organizationId: actualScope.organizationId })).ok }
-          : { scope: 'project', id: task.projectId, canManage: (await this.deps.tokens.check(token,
+          : { scope: 'project', id: task.projectId, canManage: (await this.authz.check(token,
             'project:settings:write', { projectId: task.projectId, organizationId: actualScope.organizationId })).ok };
         return this.json(res, 200, { enabled: policy.effective, settings,
           url: share ? `/share/conversations/${share.id}` : null, createdAt: share?.createdAt });
@@ -3299,7 +3312,7 @@ export class Gateway {
           const membership = await store.organizationMembership(organization.id, subject.userId);
           const paymentAllowed = this.deps.identity && session.userId === subject.userId && this.deps.authorization
             ? allows(await this.personCaps(session, undefined, organization.id), 'payment:write')
-            : (await this.deps.tokens.check(token, 'payment:write', { organizationId: organization.id })).ok;
+            : (await this.authz.check(token, 'payment:write', { organizationId: organization.id })).ok;
           const canManage = membership?.role === 'owner' && paymentAllowed;
           subscriptions.push({ ...subscription, organizationName: organization.name, canManage: Boolean(canManage),
             settingsUrl: membership ? `${await organizationSettingsPath(store, organization.id)}#settings-plan` : null });
@@ -3322,7 +3335,7 @@ export class Gateway {
           const entitlements = await store.organizationEntitlements(organization.id);
           const paymentAllowed = this.deps.identity && session.userId === subject.userId && this.deps.authorization
             ? allows(await this.personCaps(session, undefined, organization.id), 'payment:write')
-            : (await this.deps.tokens.check(token, 'payment:write', { organizationId: organization.id })).ok;
+            : (await this.authz.check(token, 'payment:write', { organizationId: organization.id })).ok;
           const credit = entitlements.deployment === 'hosted' && managedProviders.length ? await computeCredit(store, organization.id) : null;
           organizations.push({ organizationId: organization.id, name: organization.name, slug: organization.slug, role: membership.role,
             plan: entitlements.plan, planName: entitlements.planName,
@@ -3409,7 +3422,7 @@ export class Gateway {
           const found = await store.taskMetadata(b.taskId);
           const project = found ? await store.getProject(found.projectId) : undefined;
           const inTask = found ? (await this.auth(req, found.projectId, project?.organizationId))?.apiToken ?? token : token;
-          if (!found || !(await this.deps.tokens.check(inTask, 'task:read',
+          if (!found || !(await this.authz.check(inTask, 'task:read',
             { taskId: found.id, projectId: found.projectId, organizationId: project?.organizationId })).ok)
             return this.json(res, 404, { error: `no task ${b.taskId}` });
           const view = await api.getTaskView(inTask, found.id);
@@ -3519,6 +3532,18 @@ export class Gateway {
           .split('@')[0]!.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-|-$/g, '').slice(0, 48) || 'user';
         return this.downloadJson(res, `${BRAND}-${label}-export-${new Date().toISOString().slice(0, 10)}.json`, value);
       }
+      if (p === '/api/authorization/explain' && method === 'GET') {
+        const reader = await this.authz.principalOf(authRecord, token);
+        const explained = await this.explainAuthorization(reader, token, url);
+        return this.json(res, explained.status, explained.body);
+      }
+      if (p === '/api/authorization/engine' && method === 'GET') {
+        const { shadowCounts } = await import('../platform/authz/shadow.js');
+        const { stats } = this.authz;
+        return this.json(res, 200, { calls: stats.calls, meanMs: stats.calls ? stats.totalMs / stats.calls : 0, maxMs: stats.maxMs,
+          byAction: Object.fromEntries(Object.entries(stats.byAction).map(([kind, entry]) => [kind, { calls: entry.calls, meanMs: entry.totalMs / entry.calls }])),
+          shadow: shadowCounts() });
+      }
       if (p === '/api/authorization/me' && method === 'GET') {
         const target = url.searchParams.get('path');
         const targetMethod = (url.searchParams.get('method') ?? 'GET').toUpperCase();
@@ -3544,7 +3569,7 @@ export class Gateway {
         if (!requestedScope.projectId && !requestedScope.organizationId)
           return this.json(res, 400, { error: 'Choose a project or organization.' });
         const allowed = async (capability: string, scope: { projectId?: string; organizationId?: string } = {}) =>
-          (await this.deps.tokens.check(token, capability, scope)).ok;
+          (await this.authz.check(token, capability, scope)).ok;
         return this.json(res, 200, {
           organization: requestedScope.organizationId
             ? (await allowed('organization:edit', { organizationId: requestedScope.organizationId })) : false,
@@ -3557,7 +3582,7 @@ export class Gateway {
         });
       }
       if (p === '/api/settings/installation' && method === 'GET') {
-        return this.json(res, 200, { canManage: (await this.deps.tokens.check(token, 'settings:write')).ok,
+        return this.json(res, 200, { canManage: (await this.authz.check(token, 'settings:write')).ok,
           hostLocal: this.hostLocal, siteName: (await this.siteName) });
       }
       if (p === '/api/settings/installation' && method === 'PUT') {
@@ -3577,7 +3602,7 @@ export class Gateway {
         const write = method !== 'GET';
         if (!['GET', 'PUT', 'POST'].includes(method) || (p.endsWith('/check') ? method !== 'POST' : method === 'POST'))
           return this.json(res, 405, { error: 'method not allowed' });
-        if (!(await this.deps.tokens.check(token, write ? 'settings:write' : 'settings:read')).ok)
+        if (!(await this.authz.check(token, write ? 'settings:write' : 'settings:read')).ok)
           return this.json(res, 403, { error: `Only a ${(await this.siteName)} installation operator can ${write ? 'change' : 'see'} service limits` });
         if (method === 'PUT') {
           const { ServiceLimitsInputError } = await import('../ops/service-limits.js');
@@ -3588,7 +3613,7 @@ export class Gateway {
           }
         }
         const view = method === 'GET' ? (await service.view()) : (await service.run());
-        return this.json(res, 200, { ...view, canManage: write || (await this.deps.tokens.check(token, 'settings:write')).ok });
+        return this.json(res, 200, { ...view, canManage: write || (await this.authz.check(token, 'settings:write')).ok });
       }
       // Web analytics of the public site (wiki features/site-analytics):
       // installation operators (settings:read, the route table) read what this
@@ -3828,7 +3853,7 @@ export class Gateway {
         const reconciler = this.deps.storageReconciler;
         if (!reconciler) return this.json(res, 503, { error: 'storage reconciliation is unavailable' });
         if (method !== 'GET' && method !== 'POST') return this.json(res, 405, { error: 'method not allowed' });
-        if (!(await this.deps.tokens.check(token, method === 'GET' ? 'settings:read' : 'settings:write')).ok)
+        if (!(await this.authz.check(token, method === 'GET' ? 'settings:read' : 'settings:write')).ok)
           return this.json(res, 403, { error: `Only a ${(await this.siteName)} installation operator can reconcile storage` });
         if (method === 'GET') return this.json(res, 200, { report: (await reconciler.report()) ?? null });
         const body = (await this.body(req).catch(() => ({}))) as { dryRun?: unknown } | undefined;
@@ -3846,7 +3871,7 @@ export class Gateway {
         const histories = this.deps.histories;
         if (!histories) return this.json(res, 503, { error: 'agent history archiving is unavailable' });
         if (method !== 'GET' && method !== 'POST') return this.json(res, 405, { error: 'method not allowed' });
-        if (!(await this.deps.tokens.check(token, method === 'GET' ? 'settings:read' : 'settings:write')).ok)
+        if (!(await this.authz.check(token, method === 'GET' ? 'settings:read' : 'settings:write')).ok)
           return this.json(res, 403, { error: `Only a ${(await this.siteName)} installation operator can manage agent conversation records` });
         const { historyArchiveDays } = await import('../agent/history-archive.js');
         const days = historyArchiveDays();
@@ -3862,7 +3887,7 @@ export class Gateway {
         const managed = this.deps.managedStorage;
         if (!managed) return this.json(res, 503, { error: 'managed storage is unavailable' });
         if (method !== 'GET' && method !== 'POST') return this.json(res, 405, { error: 'method not allowed' });
-        if (!(await this.deps.tokens.check(token, method === 'GET' ? 'settings:read' : 'settings:write')).ok)
+        if (!(await this.authz.check(token, method === 'GET' ? 'settings:read' : 'settings:write')).ok)
           return this.json(res, 403, { error: `Only a ${(await this.siteName)} installation operator can release stored data` });
         // ?keep=<version id>,…: versions to keep (a production test fixture): the holds keeping them stay.
         if (method === 'GET') return this.json(res, 200, await managed.previewEarlierHolds(Date.now(),
@@ -3875,7 +3900,7 @@ export class Gateway {
           { dryRun: body?.dryRun === true, ...(typeof body?.batch === 'number' ? { batch: body.batch } : {}) }));
       }
       if (p === '/api/settings/paid-launch/paddle/provision' && method === 'POST') {
-        if (!(await this.deps.tokens.check(token, 'settings:write')).ok)
+        if (!(await this.authz.check(token, 'settings:write')).ok)
           return this.json(res, 403, { error: 'installation administrator access is required' });
         if (!this.deps.paidLaunchSettings) return this.json(res, 503, { error: 'paid-launch settings are unavailable' });
         try {
@@ -3888,10 +3913,10 @@ export class Gateway {
         const publicUrl = this.publicUrl(req);
         if (method === 'GET') return this.json(res, 200, {
           ...(await this.deps.paidLaunchSettings.status(publicUrl)),
-          canManage: (await this.deps.tokens.check(token, 'settings:write')).ok,
+          canManage: (await this.authz.check(token, 'settings:write')).ok,
         });
         if (method === 'PUT') {
-          if (!(await this.deps.tokens.check(token, 'settings:write')).ok)
+          if (!(await this.authz.check(token, 'settings:write')).ok)
             return this.json(res, 403, { error: `Only a ${(await this.siteName)} installation administrator can configure paid launch` });
           try {
             return this.json(res, 200, { ...(await this.deps.paidLaunchSettings.configure(await this.body(req), publicUrl)),
@@ -4071,9 +4096,9 @@ export class Gateway {
           if (method !== 'GET') return this.json(res, 405, { error: 'method not allowed' });
           const billingUserId = callerIdentity.humanSubject?.userId;
           const canManage = Boolean(billingUserId
-            && (await this.deps.tokens.check(token, 'payment:write', { organizationId })).ok
+            && (await this.authz.check(token, 'payment:write', { organizationId })).ok
             && (await store.organizationMembership(organizationId, billingUserId))?.role === 'owner');
-          const canGift = (await this.deps.tokens.check(token, 'subscription:gift', { organizationId })).ok;
+          const canGift = (await this.authz.check(token, 'subscription:gift', { organizationId })).ok;
           const autoTopUp = (await this.deps.computeTopUps?.status(organizationId)) ?? null;
           return this.json(res, 200, { ...(await billing.current(organizationId)), autoTopUp, canManage, canGift });
         }
@@ -4526,7 +4551,7 @@ export class Gateway {
           return this.json(res, 200, { ...status, ...(permissionStatus ? { permissionStatus } : {}) });
         }
         if (method === 'PUT') {
-          if (!(await this.deps.tokens.check(token, 'settings:write')).ok)
+          if (!(await this.authz.check(token, 'settings:write')).ok)
             return this.json(res, 403, { error: `Only a ${(await this.siteName)} installation administrator can configure the shared GitHub App` });
           const b = await this.body(req);
           try {
@@ -4540,7 +4565,7 @@ export class Gateway {
       if (githubManifest && method === 'POST') {
         const subject = requireHumanSubject(callerIdentity);
         if (!this.deps.githubApp) return this.json(res, 503, { error: 'GitHub integration is unavailable' });
-        if (!(await this.deps.tokens.check(token, 'settings:write')).ok)
+        if (!(await this.authz.check(token, 'settings:write')).ok)
           return this.json(res, 403, { error: `Only a ${(await this.siteName)} installation administrator can create the shared GitHub App` });
         if (await this.deps.githubApp.configured()) return this.json(res, 409, { error: 'a GitHub App is already configured' });
         const b = await this.body(req);
@@ -4795,9 +4820,9 @@ export class Gateway {
         // a read never makes one, so null when that failed (POST …/ask makes it).
         const project = await store.organizationCoordinatorProject(organizationId);
         return this.json(res, 200, { target: askTarget(await store.getSettings(scopeKey, ASK_SETTINGS)),
-          canManage: (await this.deps.tokens.check(token, 'organization:edit', { organizationId })).ok,
+          canManage: (await this.authz.check(token, 'organization:edit', { organizationId })).ok,
           // Whether POST …/ask lets them (its route's check): without it, Ask goes to a project of their own.
-          projectId: project?.id ?? null, canAsk: (await this.deps.tokens.check(token, 'task:create', { organizationId })).ok });
+          projectId: project?.id ?? null, canAsk: (await this.authz.check(token, 'task:create', { organizationId })).ok });
       }
       const organizationProjects = p.match(/^\/api\/organizations\/([^/]+)\/projects$/);
       if (organizationProjects) {
@@ -4921,7 +4946,7 @@ export class Gateway {
       if (insights && method === 'GET') {
         const organizationId = insights[1]!;
         const { organizationInsights } = await import('../platform/insights.js');
-        const may = async (capability: Capability, scope?: { organizationId: string }) => (await this.deps.tokens.check(token, capability, scope)).ok;
+        const may = async (capability: Capability, scope?: { organizationId: string }) => (await this.authz.check(token, capability, scope)).ok;
         // Managed compute (wiki features/insights): the month's credit where it is
         // offered; each account's budget only for the installation's operators.
         const managed = (await this.deps.providerConnections?.managedConnections()) ?? [];
@@ -5126,7 +5151,7 @@ export class Gateway {
           if (!b.projectId && (authRecord.projectId || authRecord.projectIds?.length || authRecord.organizationId))
             return this.json(res, 403, { error: 'this token cannot delegate global access' });
           for (const capability of profile.capabilities) {
-            if (!(await this.deps.tokens.check(token, capability, { projectId: b.projectId,
+            if (!(await this.authz.check(token, capability, { projectId: b.projectId,
               organizationId: b.projectId ? (await store.getProject(String(b.projectId)))?.organizationId : undefined })).ok)
               return this.json(res, 403, { error: `you cannot delegate ${capability}` });
           }
@@ -5234,7 +5259,7 @@ export class Gateway {
           if (!projectId || (requestedScope.projectId && requestedScope.projectId !== projectId)) return false;
           const organizationId = await store.projectOrganizationAsync(projectId);
           if (requestedScope.organizationId && requestedScope.organizationId !== organizationId) return false;
-          return (await this.deps.tokens.check(token, 'process:read', { projectId, organizationId })).ok;
+          return (await this.authz.check(token, 'process:read', { projectId, organizationId })).ok;
         }) : sample.groups;
         return this.json(res, 200, { ...sample, groups,
           canKill: !scoped && allows(authRecord.caps, 'process:kill'),
@@ -5359,7 +5384,7 @@ export class Gateway {
         const projectId = avatarsMatch[1]!;
         const project = (await store.getProject(projectId));
         if (!project) return this.json(res, 404, { error: 'project not found' });
-        if (!(await this.deps.tokens.check(token, 'task:read', { projectId, organizationId: project.organizationId ?? 'org_personal' })).ok)
+        if (!(await this.authz.check(token, 'task:read', { projectId, organizationId: project.organizationId ?? 'org_personal' })).ok)
           return this.json(res, 403, { error: 'you cannot see this project\'s tasks' });
         const subjectId = callerIdentity.humanSubject?.userId;
         const avatars = await __asyncCollections.map((await store.listAvatars(projectId)), async (avatar) => ({
@@ -5454,7 +5479,7 @@ export class Gateway {
         }
         const authorize = async (cap: string, org: string) => {
           const scoped = orgSessions.get(org);
-          const checked = scoped && await this.deps.tokens.check(scoped.apiToken, cap, { organizationId: org });
+          const checked = scoped && await this.authz.check(scoped.apiToken, cap, { organizationId: org });
           if (!checked?.ok || checked.record?.projectId || checked.record?.projectIds?.length)
             throw new CapabilityError(`Missing organization permission ${cap}.`);
           if (scoped?.userId && this.deps.identity && this.deps.authorization
@@ -5554,7 +5579,7 @@ export class Gateway {
           const forbidden = (await __asyncCollections.find(projects, async (project) => {
             if (session.userId && this.deps.authorization)
               return !allows((await this.personCaps(session, project.id, project.organizationId)), 'project:edit');
-            return !(await this.deps.tokens.check(token, 'project:edit', {
+            return !(await this.authz.check(token, 'project:edit', {
               projectId: project.id,
               organizationId: project.organizationId,
             })).ok;
@@ -5933,7 +5958,7 @@ export class Gateway {
         const revision = (await store.getResourceRevision(revisionId!));
         const project = (await store.getProject(projectId!));
         // Use canonical ownership here, regardless of optional scope query parameters.
-        if (project && !(await this.deps.tokens.check(token, 'project:settings:read',
+        if (project && !(await this.authz.check(token, 'project:settings:read',
           { projectId: project.id, organizationId: project.organizationId })).ok)
           return this.json(res, 403, { error: 'forbidden' });
         if (!project || !resource || resource.projectId !== project.id
@@ -6289,7 +6314,7 @@ export class Gateway {
         const repository = [...(await store.listProjectRepositories(project.id)).map((entry) => entry.repository), ...(wiki ? [wiki] : [])]
           .find((candidate) => { try { return sameRepository(candidate.sshUrl, wanted); } catch { return false; } });
         if (!repository) return this.json(res, 404, { error: 'repository is not part of this project' });
-        const access = (await this.deps.tokens.check(token, 'repository:write', { projectId: project.id })).ok ? 'write' : 'read';
+        const access = (await this.authz.check(token, 'repository:write', { projectId: project.id })).ok ? 'write' : 'read';
         try {
           const credential = await this.deps.githubApp.repositoryCredential(repository, access);
           (await store.appendAudit({ principalId: actorPrincipal(callerIdentity.actor), action: 'github:cli-credential',
@@ -6346,7 +6371,7 @@ export class Gateway {
         let share = await currentFileShare(store, projectId, filePath);
         if (method === 'POST') {
           if (!policy.effective) return this.json(res, 403, { error: 'Public links are turned off in organization or project settings' });
-          const data = (await this.deps.tokens.check(token, 'project:settings:read', scope)).ok;
+          const data = (await this.authz.check(token, 'project:settings:read', scope)).ok;
           try {
             share = await createFileShare(store, projectId, filePath, actorPrincipal(callerIdentity.actor), async () => {
               const { pins, node } = await this.projectFiles().snapshot(projectId, filePath, { data });
@@ -6360,10 +6385,10 @@ export class Gateway {
         } else if (method !== 'GET') return this.json(res, 405, { error: 'method not allowed' });
         // Where to turn links on, for the dialog, when they are off.
         const settings = policy.effective ? null : !policy.organization
-          ? { scope: 'organization', id: project.organizationId!, canManage: (await this.deps.tokens.check(token,
+          ? { scope: 'organization', id: project.organizationId!, canManage: (await this.authz.check(token,
             'organization:edit', { organizationId: project.organizationId })).ok }
-          : { scope: 'project', id: projectId, canManage: (await this.deps.tokens.check(token, 'project:settings:write', scope)).ok };
-        return this.json(res, 200, { enabled: policy.effective, canShare: (await this.deps.tokens.check(token, 'project:files:share', scope)).ok,
+          : { scope: 'project', id: projectId, canManage: (await this.authz.check(token, 'project:settings:write', scope)).ok };
+        return this.json(res, 200, { enabled: policy.effective, canShare: (await this.authz.check(token, 'project:files:share', scope)).ok,
           settings, url: share ? shareUrl(share) : null, createdAt: share?.createdAt ?? null, kind: share?.kind ?? null });
       }
       // Files Review attached that nothing superseded (wiki features/project-files).
@@ -6404,7 +6429,7 @@ export class Gateway {
           .filter((item: any) => typeof item?.path === 'string').map((item: any) => ({ path: String(item.path), size: Number(item.size) || 0 }));
         try {
           return this.json(res, 200, { items: await this.fileChanges().plan(projectId, view, items),
-            canKeep: view.kind !== 'task' && (await this.deps.tokens.check(session.apiToken, 'project:settings:write', { projectId })).ok });
+            canKeep: view.kind !== 'task' && (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok });
         } catch (error) {
           return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403 : 502,
             { error: error instanceof Error ? error.message : String(error) });
@@ -6437,10 +6462,10 @@ export class Gateway {
           const origin = merging ? offlineEditOrigin(list[0]?.merge) : undefined;
           if (merging && (list.length !== 1 || changes[0]!.op !== 'write' || typeof (changes[0] as { expect?: unknown }).expect !== 'string' || !origin || view.kind === 'task'))
             return this.json(res, 400, { error: 'merge is one write of the default or a branch view, with expect: the version it started from, and merge: {device?, at?, tz?}' });
-          const data = (await this.deps.tokens.check(session.apiToken, 'project:settings:read', { projectId })).ok;
+          const data = (await this.authz.check(session.apiToken, 'project:settings:read', { projectId })).ok;
           const applyOptions = {
-            data, mayCommit: async (branch: string) => (await this.deps.tokens.check(session.apiToken, `merge-into:${branch}`, { projectId })).ok,
-            mayKeep: async () => (await this.deps.tokens.check(session.apiToken, 'project:settings:write', { projectId })).ok };
+            data, mayCommit: async (branch: string) => (await this.authz.check(session.apiToken, `merge-into:${branch}`, { projectId })).ok,
+            mayKeep: async () => (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok };
           const changer = this.fileChanges(() => actorPrincipal(callerIdentity.actor));
           const author = await this.commitAuthor(session);
           const result = origin
@@ -6468,8 +6493,8 @@ export class Gateway {
         const access = new Map<string, Promise<{ read: boolean; data: boolean } | undefined>>();
         const accessTo = (projectId: string) => access.get(projectId) ?? access.set(projectId, (async () => {
           if (!(await store.getProject(projectId))) return undefined;
-          const [read, data] = await Promise.all([this.deps.tokens.check(session.apiToken, 'repository:read', { projectId }),
-            this.deps.tokens.check(session.apiToken, 'project:settings:read', { projectId })]);
+          const [read, data] = await Promise.all([this.authz.check(session.apiToken, 'repository:read', { projectId }),
+            this.authz.check(session.apiToken, 'project:settings:read', { projectId })]);
           return { read: read.ok, data: data.ok };
         })()).get(projectId)!;
         const checkedAt = Date.now();
@@ -6485,13 +6510,13 @@ export class Gateway {
           if (!(await store.getProject(projectId))) return this.json(res, 404, { error: 'project not found' });
           const [repositories, tasks] = await Promise.all([
             this.projectFiles().branches(projectId).catch((error) => ({ error: error instanceof Error ? error.message : String(error) })),
-            (await this.deps.tokens.check(session.apiToken, 'task:read', { projectId })).ok
+            (await this.authz.check(session.apiToken, 'task:read', { projectId })).ok
               ? listTaskBranchViews(this.deps.store, projectId, filesViewOpens, { limit: 100 })
                 .then((views) => views.map((task) => ({ ...task, live: task.state === 'ready' }))) : []]);
           res.setHeader('cache-control', 'private, no-cache');
           return this.json(res, 200, Array.isArray(repositories) ? { repositories, tasks } : { repositories: [], tasks, error: repositories.error });
         }
-        const data = (await this.deps.tokens.check(session.apiToken, 'project:settings:read', { projectId })).ok;
+        const data = (await this.authz.check(session.apiToken, 'project:settings:read', { projectId })).ok;
         let relative = url.searchParams.get('path') ?? '';
         const view = await this.filesView(session.apiToken, projectId, url);
         if ('error' in view) return this.json(res, view.status, { error: view.error });
@@ -6806,7 +6831,7 @@ export class Gateway {
         const service = this.elicitations();
         if (!service) return this.json(res, 503, { error: 'Credential vault unavailable' });
         const task = await store.getTask(elicitationMatch[1]!);
-        if (!task || !(await this.deps.tokens.check(token, 'task:read', { projectId: task.projectId })).ok) return this.json(res, 404, { error: 'Task not found' });
+        if (!task || !(await this.authz.check(token, 'task:read', { projectId: task.projectId })).ok) return this.json(res, 404, { error: 'Task not found' });
         // A person reads it as one of those it asks (or not); an agent, by the agents' rule (wiki features/mcp-elicitation § Who answers).
         // An Avatār's principal alone proves nothing (every fork of it has it, whoever
         // started it): only a fork tavya started to decide answers as the Avatār.
@@ -7190,7 +7215,7 @@ export class Gateway {
           .map(({ id, label, last4, status, currency }) => ({ id, label, last4, status, currency }));
         return this.json(res, 200, { ...policy, cards,
           canEdit: (!!task.params?.avatar || !['done', 'cancelled', 'failed'].includes(task.lastView?.status ?? ''))
-            && (await this.deps.tokens.check(token, 'payment:write', { projectId: task.projectId })).ok,
+            && (await this.authz.check(token, 'payment:write', { projectId: task.projectId })).ok,
           // An Avatār's budget is shared by its forks: what all of them spent.
           spent: (await store.paymentSpent(task.id, !!task.params?.avatar, policy.currency)), released });
       }
@@ -7469,7 +7494,7 @@ export class Gateway {
         const task = await store.getTask(taskId);
         if (!task) return this.json(res, 404, { error: 'task not found' });
         // diagnostic:read is the route's; seeing the task at all is task:read's.
-        if (!(await this.deps.tokens.check(token, 'task:read', { projectId: task.projectId, taskId })).ok)
+        if (!(await this.authz.check(token, 'task:read', { projectId: task.projectId, taskId })).ok)
           return this.json(res, 403, { error: 'missing capability task:read' });
         const viewHandle = worldHandleForView(task.lastView, taskId, await store.effectiveProjectConfig(task.projectId));
         if (!viewHandle) return this.json(res, 404, { error: 'this task has no world yet' });
@@ -7652,6 +7677,24 @@ export class Gateway {
         try { return this.json(res, 200, await api.importTaskBranch(token, String(b.sourceTaskId ?? ''), Number.isInteger(attempt) ? { attempt } : {})); }
         catch (error) { return this.json(res, errorStatus(error, 409), { error: error instanceof Error ? error.message : String(error) }); }
       }
+      // A task's Notes (wiki features/long-running): its project wiki's tasks/<num>/notes, on the main wiki.
+      const taskNotes = p.match(/^\/api\/tasks\/([^/]+)\/agent-notes$/);
+      if (taskNotes && (method === 'GET' || method === 'PUT')) {
+        const key = decodeURIComponent(taskNotes[1]!);
+        try {
+          res.setHeader('cache-control', 'private, no-store');
+          if (method === 'GET') return this.json(res, 200, await api.taskNotes(token, key));
+          const b = await this.body(req);
+          return this.json(res, 200, await api.saveTaskNotes(token, key, {
+            ...(typeof b.content === 'string' ? { content: b.content } : {}),
+            ...(Array.isArray(b.edits) ? { edits: b.edits.map((edit: { old?: unknown; new?: unknown }) => ({ old: String(edit?.old ?? ''), new: String(edit?.new ?? '') })) } : {}),
+            ...(typeof b.baseRevision === 'string' ? { baseRevision: b.baseRevision } : {}),
+          }));
+        } catch (error) {
+          if (error instanceof CapabilityError) throw error;
+          return this.json(res, errorStatus(error, 400), { error: error instanceof Error ? error.message : String(error) });
+        }
+      }
       // Another task's files, read-only, from its latest state (wiki features/task-files).
       const taskFiles = p.match(/^\/api\/tasks\/([^/]+)\/files(?:\/(read|search))?$/);
       if (taskFiles && method === 'GET') {
@@ -7670,6 +7713,28 @@ export class Gateway {
           return this.json(res, 200, await api.listTaskFiles(token, key, { ...common, path }));
         } catch (error) {
           return this.json(res, errorStatus(error, 502), { error: error instanceof Error ? error.message : String(error) });
+        }
+      }
+      // A task's whole history, searched or read (wiki features/history-search);
+      // /api/agent/history is the caller's own task.
+      const taskHistory = p.match(/^\/api\/(?:tasks\/([^/]+)|agent)\/history(\/search)?$/);
+      if (taskHistory && method === 'GET') {
+        const key = taskHistory[1] ? decodeURIComponent(taskHistory[1]) : '';
+        const param = (name: string) => url.searchParams.get(name) ?? undefined;
+        const count = (name: string) => { const value = param(name); return value === undefined || value === '' ? undefined : Number(value); };
+        try {
+          const kind = param('kind');
+          if (kind !== undefined && kind !== 'message' && kind !== 'step') return this.json(res, 400, { error: 'kind must be message or step' });
+          for (const name of ['limit', 'before', 'after', 'last', 'offset'])
+            if (count(name) !== undefined && !(Number.isInteger(count(name)) && count(name)! >= 0)) return this.json(res, 400, { error: `${name} must be a whole number` });
+          const common = { ...(kind ? { kind: kind as 'message' | 'step' } : {}), ...(param('projectId') ? { projectId: param('projectId') } : {}) };
+          res.setHeader('cache-control', 'private, no-store');
+          if (taskHistory[2]) return this.json(res, 200, await api.searchTaskHistory(token, key, { ...common, query: param('q') ?? '', limit: count('limit') }));
+          return this.json(res, 200, await api.readTaskHistory(token, key, { ...common, around: param('around'), before: count('before'), after: count('after'),
+            from: historyTime(param('from'), 'from'), to: historyTime(param('to'), 'to'), last: count('last'), limit: count('limit'),
+            ref: param('ref'), offset: count('offset') }));
+        } catch (error) {
+          return this.json(res, errorStatus(error, 500), { error: error instanceof Error ? error.message : String(error) });
         }
       }
       if (p === '/api/agent/git/refresh-upstream' && method === 'POST') {
@@ -7955,7 +8020,7 @@ export class Gateway {
         const opensFile = requested(shown)?.kind === 'open';
         // Skipping the query must not skip what it checks: reading the task.
         if (opensFile) {
-          const readable = await this.deps.tokens.check(token, 'task:read', { projectId: record!.projectId, taskId });
+          const readable = await this.authz.check(token, 'task:read', { projectId: record!.projectId, taskId });
           if (!readable.ok) throw new CapabilityError(readable.reason ?? 'denied: task:read');
         }
         const view = opensFile ? shown
@@ -8339,7 +8404,7 @@ export class Gateway {
         // explaining a message may switch between known providers' own APIs, but
         // any other endpoint needs the authority that could save it as the default.
         if (settings.endpoint !== defaults.endpoint && !knownProviderEndpoint(settings.endpoint)
-          && !(await this.deps.tokens.check(token, 'project:settings:write',
+          && !(await this.authz.check(token, 'project:settings:write',
             { projectId: project.id, organizationId: project.organizationId, taskId })).ok)
           return this.json(res, 403, { error: 'Only someone who can change this project\'s explanation settings can use another endpoint' });
         const apiKey = (await this.explanationApiKey(provider, project.organizationId ?? 'org_personal', project.id, taskId));
@@ -8557,6 +8622,7 @@ export class Gateway {
               return this.json(res, 200, await api.saveWikiPageResolved(token, scope, id, {
                 path: String(b.path ?? ''), content: String(b.content ?? ''), kind: b.kind === 'memory' ? 'memory' : 'skill',
                 create: b.create === true, prevPath: b.prevPath ? String(b.prevPath) : undefined,
+                ...(typeof b.baseRevision === 'string' ? { baseRevision: b.baseRevision } : {}),
               }, selector));
             }
             // `recursive=1` is the caller's explicit confirmation that removing a
@@ -8817,12 +8883,12 @@ export class Gateway {
         const publicUrl = this.publicUrl(req);
         if (method === 'GET') return this.json(res, 200, {
           ...await provider.platformStatus(),
-          canManage: (await this.deps.tokens.check(token, 'settings:write')).ok,
+          canManage: (await this.authz.check(token, 'settings:write')).ok,
           callbackUrl: `${publicUrl}/api/payments/stripe/callback`,
           webhookUrl: `${publicUrl}/api/payments/stripe/webhook`,
         });
         if (method === 'PUT') {
-          if (!(await this.deps.tokens.check(token, 'settings:write')).ok)
+          if (!(await this.authz.check(token, 'settings:write')).ok)
             return this.json(res, 403, { error: `Only a ${(await this.siteName)} installation administrator can configure the shared Stripe Connect application` });
           const b = await this.body(req);
           try {
@@ -8925,8 +8991,19 @@ export class Gateway {
         }
       }
       const paymentRequests = p.match(/^\/api\/organizations\/([^/]+)\/payments\/requests$/);
-      if (paymentRequests && method === 'GET')
-        return this.json(res, 200, (await store.listPaymentSpendRequests({ organizationId: paymentRequests[1]! })));
+      if (paymentRequests && method === 'GET') {
+        // Each open one says whether the reader may decide it, by the rule decideSpend keeps (the permission engine).
+        const reader = await this.authz.principalOf(authRecord, token);
+        const requests = await store.listPaymentSpendRequests({ organizationId: paymentRequests[1]! });
+        return this.json(res, 200, await __asyncCollections.map(requests, async (request: any) => {
+          if (!['pending_approval', 'needs_funding'].includes(request.status)) return request;
+          const card = request.cardId ? await store.getCard(request.cardId).catch(() => undefined) : undefined;
+          const decision = await this.authz.authorize(reader, { kind: 'decide-request', type: 'spend', verb: 'approve',
+            organizationId: paymentRequests[1]!, request, ...(card ? { card } : {}) } as never);
+          return { ...request, mayApprove: decision.allow, mayDeny: decision.allow,
+            ...(!decision.allow && decision.whoCanGrantText ? { waitingOn: decision.whoCanGrantText } : {}) };
+        }));
+      }
       const paymentTransactions = p.match(/^\/api\/organizations\/([^/]+)\/payments\/transactions$/);
       if (paymentTransactions && method === 'GET')
         return this.json(res, 200, (await store.listPaymentTransactions(paymentTransactions[1]!)));
@@ -8960,17 +9037,17 @@ export class Gateway {
         const taskId = callerTaskId ?? url.searchParams.get('taskId') ?? undefined;
         const task = taskId ? (await store.getTask(taskId)) : undefined;
         if (taskId && (!task || (await store.getProject(task.projectId))?.organizationId !== org ||
-          !(await this.deps.tokens.check(token, 'task:read', { projectId: task.projectId, organizationId: org })).ok))
+          !(await this.authz.check(token, 'task:read', { projectId: task.projectId, organizationId: org })).ok))
           return this.json(res, 403, { error: 'Task access denied' });
         const ownerId = callerIdentity.humanSubject?.userId;
         const requireOwner = () => requireHumanSubject(callerIdentity).userId;
         const projectId = task?.projectId ?? url.searchParams.get('projectId') ?? undefined;
-        if (!task && projectId && ((await store.getProject(projectId))?.organizationId !== org || !(await this.deps.tokens.check(token, 'project:read', { projectId, organizationId: org })).ok)) return this.json(res, 403, { error: 'Project access denied' });
+        if (!task && projectId && ((await store.getProject(projectId))?.organizationId !== org || !(await this.authz.check(token, 'project:read', { projectId, organizationId: org })).ok)) return this.json(res, 403, { error: 'Project access denied' });
         const b = ['POST', 'PUT'].includes(method) ? await this.body(req) : {};
         // A project's own accounts are its maintainers' — people and agents alike
         // (owner-authority.ts): whoever may write that project's settings.
         const maintains = async (owner: string | undefined) => !!owner
-          && (await this.deps.tokens.check(token, PROJECT_OWNER_CAPABILITY, { projectId: owner, organizationId: org })).ok;
+          && (await this.authz.check(token, PROJECT_OWNER_CAPABILITY, { projectId: owner, organizationId: org })).ok;
         const actingPrincipal = callerTaskId ? `task:${callerTaskId}` : ownerId;
         /** A task's new card for an app: told to its parent and its project's Avatār, if any. */
         const routeRequest = async (asking: string, c: ServiceConnection) => {
@@ -8987,15 +9064,22 @@ export class Gateway {
             if (method === 'PUT' && (b.apiKey !== undefined || b.instant === undefined)) await service.configure(String(b.apiKey ?? ''));
             if (method === 'PUT' && b.instant !== undefined) await service.setInstant(b.instant === true);
             if (method === 'GET' || method === 'PUT') return this.json(res, 200, { configured: await service.configured(), instant: await service.instantEnabled(),
-              canConfigure: (await this.deps.tokens.check(token, 'settings:write')).ok });
+              canConfigure: (await this.authz.check(token, 'settings:write')).ok });
           }
           if (p === '/api/connections/catalog' && method === 'GET')
             return this.json(res, 200, await service.catalog(url.searchParams.get('search') ?? ''));
           if (p === '/api/connections' && method === 'GET') {
             // A person lists their own accounts; anyone reading a project, the project's.
             if (!taskId && !ownerId && !projectId) requireOwner();
+            const reader = await this.authz.principalOf(authRecord, token);
             const listed = await Promise.all((await service.list(org, { ownerId, taskId, projectId })).map(async (c) => {
               const canManage = c.ownerProjectId ? await maintains(c.ownerProjectId) : !!ownerId && c.ownerId === ownerId;
+              // An open request of a task: whether the reader may connect it, by the rule its connect route keeps
+              // (src/platform/authz/rules/requests.ts), so the console shows Connect only where it works.
+              const mayConnect = c.taskId && OPEN_CONNECTION.includes(c.status) && !c.grantedConnectionId
+                ? (await this.authz.authorize(reader, { kind: 'decide-request', type: 'connection', verb: 'approve', organizationId: org,
+                  request: { id: c.id, taskId: c.taskId, ownerId: c.ownerId, ownerProjectId: c.ownerProjectId, label: c.label } } as never)).allow
+                : undefined;
               // An open request someone else must answer says whom it waits on (task #1093):
               // a person's own account is theirs alone; a project's, its maintainers'.
               // A request for people's accounts waits on their owners (wiki features/personal-items).
@@ -9008,7 +9092,7 @@ export class Gateway {
               const answers = c.mcp && !c.grantedConnectionId && !c.instant && (c.ownerId || c.ownerProjectId) ? (await elicitationPolicy(store, c.id)).policy : undefined;
               // An Avatār called in to decide it (avatar-decisions.ts), for its card.
               const decision = c.taskId ? await avatarDecision(store, { taskId: c.taskId, requestId: c.id }, { open: OPEN_CONNECTION.includes(c.status), declined: c.status === 'denied' }) : undefined;
-              return { ...c, canManage, ...(waitingOn ? { waitingOn } : {}), ...(answers ? { elicitationPolicy: answers } : {}),
+              return { ...c, canManage, ...(mayConnect === undefined ? {} : { mayConnect }), ...(waitingOn ? { waitingOn } : {}), ...(answers ? { elicitationPolicy: answers } : {}),
                 ...(decision ? { avatarDecision: decision } : {}),
                 // Whose it is, as an agent is told (wiki features/personal-items § Resolution).
                 ...(callerTaskId ? { owner: await this.connectionOwnerView(c, callerTaskId),
@@ -9099,7 +9183,7 @@ export class Gateway {
               }
               if (c.taskId) {
                 const t = (await store.getTask(c.taskId));
-                if (!t || !(await this.deps.tokens.check(token, 'task:edit', { projectId: t.projectId, organizationId: org })).ok)
+                if (!t || !(await this.authz.check(token, 'task:edit', { projectId: t.projectId, organizationId: org })).ok)
                   return this.json(res, 403, { error: 'Task access denied' });
               }
             }
@@ -9153,13 +9237,20 @@ export class Gateway {
               const account = (await service.get(org, accountId));
               if (!account.ownerId || account.grantedConnectionId || account.ownerProjectId)
                 return this.json(res, 400, { error: 'Only a person’s own account is allowed this way; a project’s is used by its tasks already' });
-              const decides = authRecord ? await personalDecider(store, authRecord, account.ownerId, org) : undefined;
-              // Their Avatār decides only what the request asks of them, as their sharing lets it.
-              // (And only while its owner still shows it to the asking task's person: they may have hidden it since.)
-              const asker = c.taskId ? await store.taskPersonUserId(c.taskId) : undefined;
-              const fits = decides === 'owner' || (decides === 'avatar' && !!c.offers?.includes(account.id) && accountSharing(account).decides === 'avatar'
-                && sharingShows(accountSharing(account), account.ownerId, asker ?? undefined));
-              if (!fits) return this.json(res, 403, { error: await ownerOnlyText(store, account.ownerId, `${account.label} account`) });
+              // Its owner decides, or their Avatār — only what the request asks of them, as their sharing lets it,
+              // and only while they still show it to the asking task's person (src/platform/authz/rules/requests.ts).
+              const answer0 = b.action ?? 'task';
+              const decider = await this.authz.principalOf(authRecord, token);
+              const judged = await this.authz.authorize(decider, { kind: 'decide-request', type: 'connection', organizationId: org,
+                verb: answer0 === 'deny' ? 'deny' : 'approve', request: { id: c.id, taskId: c.taskId, offers: c.offers, label: c.label },
+                account: { id: account.id, ownerId: account.ownerId, label: account.label, sharing: accountSharing(account) } } as never);
+              await this.authz.shadow('connection.allow', judged, async () => {
+                const decides = authRecord ? await personalDecider(store, authRecord, account.ownerId!, org) : undefined;
+                const asker = c.taskId ? await store.taskPersonUserId(c.taskId) : undefined;
+                return decides === 'owner' || (decides === 'avatar' && !!c.offers?.includes(account.id) && accountSharing(account).decides === 'avatar'
+                  && sharingShows(accountSharing(account), account.ownerId!, asker ?? undefined));
+              }, { requestId: c.id, accountId: account.id });
+              if (!judged.allow) return this.json(res, 403, { error: await this.authz.refusal(decider, judged) });
               const answer = b.action ?? 'task';
               if (!['task', 'always', 'deny'].includes(answer)) return this.json(res, 400, { error: 'action must be task, always or deny' });
               const by = decidingPrincipal(authRecord);
@@ -9258,7 +9349,7 @@ export class Gateway {
               return this.json(res, 200, dismissed);
             } else {
               const userId = requireOwner();
-              if (callerTaskId || (c.ownerId !== userId && !(['disconnect', 'dismiss'].includes(action) && !c.ownerId && c.taskId && (await this.deps.tokens.check(token, 'task:edit', { projectId: (await store.getTask(c.taskId))?.projectId, organizationId: org })).ok))) {
+              if (callerTaskId || (c.ownerId !== userId && !(['disconnect', 'dismiss'].includes(action) && !c.ownerId && c.taskId && (await this.authz.check(token, 'task:edit', { projectId: (await store.getTask(c.taskId))?.projectId, organizationId: org })).ok))) {
                 // A person's own account is owner-based: nobody else signs in to it,
                 // whatever their rank (task #1093). Say who can.
                 const owner = c.ownerId ? (await store.userDisplayName(c.ownerId)) : undefined;
@@ -9280,7 +9371,7 @@ export class Gateway {
               if (action === 'access' && method === 'PUT') {
                 if (!Array.isArray(b.projectIds) || b.projectIds.some((id: unknown) => typeof id !== 'string'))
                   return this.json(res, 400, { error: 'projectIds must be an array of project IDs' });
-                for (const projectId of b.projectIds) if (!(await this.deps.tokens.check(token, 'project:settings:write', { projectId, organizationId: org })).ok)
+                for (const projectId of b.projectIds) if (!(await this.authz.check(token, 'project:settings:write', { projectId, organizationId: org })).ok)
                   return this.json(res, 403, { error: 'Project settings access required to share an account' });
                 return this.json(res, 200, await service.share(org, id, userId, b.projectIds));
               }
@@ -9321,8 +9412,8 @@ export class Gateway {
         // organization's vault capability, or for a project's own item writing
         // that project's settings.
         const ownerPower = async (owner: string | undefined, power: OwnerPower) =>
-          (await this.deps.tokens.check(token, ORGANIZATION_OWNER_CAPABILITY[power], { organizationId })).ok
-          || (!!owner && (await this.deps.tokens.check(token, PROJECT_OWNER_CAPABILITY, { projectId: owner, organizationId })).ok);
+          (await this.authz.check(token, ORGANIZATION_OWNER_CAPABILITY[power], { organizationId })).ok
+          || (!!owner && (await this.authz.check(token, PROJECT_OWNER_CAPABILITY, { projectId: owner, organizationId })).ok);
         const ownerRefusal = async (owner: string | undefined, power: OwnerPower, doing: string) => {
           if (await ownerPower(owner, power)) return undefined;
           const refused = (await this.refusal(token, ORGANIZATION_OWNER_CAPABILITY[power], { organizationId }))
@@ -9790,38 +9881,61 @@ export class Gateway {
           // A person's item is decided by its owner (or the Avatār they chose)
           // alone, never by organization authority (wiki features/personal-items).
           // The asking task's parent may still decline, and anyone it asks may Ignore.
+          // Who decides is the engine's (src/platform/authz/rules/requests.ts): the same rule the
+          // request's buttons are shown by (credentialDecisionView).
           const personalItem = asking?.itemId ? (await vault.decisionItem(asking.itemId)) : undefined;
           const personalOwner = personalItem?.ownerUserId ?? asking?.ownerUserId;
-          const ownerDecides = personalOwner && authRecord ? (await personalDecider(store, authRecord, personalOwner, organizationId)) : undefined;
-          if (personalOwner && !ownerDecides) {
-            const parentDeclines = action === 'deny' && !!callerTaskId && !!asking
-              && (await store.getTask(asking.taskId))?.parentTaskId === callerTaskId;
-            const told = action === 'dismiss' && !!authRecord?.humanSubject && callerTaskId !== asking?.taskId
-              && (asking?.audience ?? []).includes(`user:${authRecord.humanSubject.userId}`);
-            if (!parentDeclines && !told)
-              return this.json(res, 403, { error: await ownerOnlyText(store, personalOwner, personalItem?.label ?? 'item') });
-          }
-          if (!personalOwner) {
-            const unreadable = (await this.refusal(token, 'credential:read', requestedScope));
-            if (unreadable) return this.json(res, 403, { error: unreadable });
-          }
-          const unwritable = personalOwner ? undefined : (await this.refusal(token, 'credential:write', requestedScope));
-          if (unwritable) {
-            const parentDeclines = action === 'deny' && !!callerTaskId && !!asking
-              && (await store.getTask(asking.taskId))?.parentTaskId === callerTaskId;
-            // A project's maintainers decide what its tasks ask for: they may
-            // refuse anything, and approve what the project owns (below).
-            const askerProject = asking ? await store.taskProjectIdAsync(asking.taskId) : undefined;
-            const maintainsAsker = !!asking && (await this.deps.tokens.check(token, PROJECT_OWNER_CAPABILITY,
-              { projectId: askerProject, organizationId })).ok;
-            // The vault's request is authority-based: anyone who holds it may decide,
-            // and the refusal names them (task #1093).
-            if (!parentDeclines && !maintainsAsker) {
-              const who = await api.holdersText(organizationId, [{ capabilities: [ORGANIZATION_OWNER_CAPABILITY.manage] },
-                ...(askerProject ? [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: askerProject }] : [])]);
-              return this.json(res, 403, { error: who ? `Only ${who} can decide this credential request (${unwritable}).` : unwritable });
+          const verb = action === 'deny' ? 'deny' : action === 'dismiss' ? 'dismiss' : 'approve';
+          const asker = authRecord ? await this.authz.principalOf(authRecord, token) : undefined;
+          const chosenItemId = b.itemId ? String(b.itemId) : undefined;
+          if (!asking) return this.json(res, 404, { error: `no credential request ${vres[1]}` });
+          if (!asker) return this.json(res, 401, { error: 'unauthorized' });
+          if (verb === 'approve' && !personalOwner && !(asking.itemId ?? chosenItemId))
+            return this.json(res, 400, { error: 'bind this request to a vault item first (add the item, then resolve with its itemId)' });
+          const decision = await this.authz.authorize(asker, { kind: 'decide-request', type: 'credential', request: asking, organizationId, verb,
+            ...(chosenItemId ? { itemId: chosenItemId } : {}) } as never);
+          await this.authz.shadow('vault.request.resolve', decision, async () => {
+            const legacyItem = asking?.itemId ? (await vault.decisionItem(asking.itemId)) : undefined;
+            const legacyOwner = legacyItem?.ownerUserId ?? asking?.ownerUserId;
+            const legacyDecides = legacyOwner && authRecord ? (await personalDecider(store, authRecord, legacyOwner, organizationId)) : undefined;
+            if (legacyOwner && !legacyDecides) {
+              const parentDeclines = action === 'deny' && !!callerTaskId && !!asking
+                && (await store.getTask(asking.taskId))?.parentTaskId === callerTaskId;
+              const told = action === 'dismiss' && !!authRecord?.humanSubject && callerTaskId !== asking?.taskId
+                && (asking?.audience ?? []).includes(`user:${authRecord.humanSubject.userId}`);
+              if (!parentDeclines && !told)
+                return false;
             }
-          }
+            if (!legacyOwner) {
+              const unreadable = (await this.refusal(token, 'credential:read', requestedScope));
+              if (unreadable) return false;
+            }
+            const unwritable = legacyOwner ? undefined : (await this.refusal(token, 'credential:write', requestedScope));
+            if (unwritable) {
+              const parentDeclines = action === 'deny' && !!callerTaskId && !!asking
+                && (await store.getTask(asking.taskId))?.parentTaskId === callerTaskId;
+              // A project's maintainers decide what its tasks ask for: they may
+              // refuse anything, and approve what the project owns (below).
+              const askerProject = asking ? await store.taskProjectIdAsync(asking.taskId) : undefined;
+              const maintainsAsker = !!asking && (await this.authz.check(token, PROJECT_OWNER_CAPABILITY,
+                { projectId: askerProject, organizationId })).ok;
+              // The vault's request is authority-based: anyone who holds it may decide,
+              // and the refusal names them (task #1093).
+              if (!parentDeclines && !maintainsAsker) {
+                return false;
+              }
+            }
+            // (In the old route Ignore returned before this: only approving needs the item's reveal authority.)
+            if (action !== 'deny' && action !== 'dismiss' && !legacyOwner) {
+              const itemId = asking?.itemId ?? chosenItemId;
+              const item = itemId ? (await vault.get(itemId)) : undefined;
+              if (item?.ownerUserId || !item) return false;
+              if (!(await ownerPower(item.ownerProjectId, 'reveal'))) return false;
+            }
+            if (action === 'dismiss' && callerTaskId === asking.taskId) return false;
+            return true;
+          }, { requestId: asking.id, verb, principal: asker.id });
+          if (!decision.allow) return this.json(res, 403, { error: await this.authz.refusal(asker, decision) });
           if (action === 'dismiss') {
             // Silencing an ask is for whoever it would notify, never the agent asking.
             const request = (await vault.requests()).find((candidate) => candidate.id === vres[1]);
@@ -9835,20 +9949,6 @@ export class Gateway {
               return this.json(res, 200, (await this.credentialRequestView(dismissed, organizationId)));
             } catch (e) {
               return this.json(res, 400, { error: e instanceof Error ? e.message : String(e) });
-            }
-          }
-          // Approving hands the requester the secret: its owner's read authority.
-          // Anyone who decides for the asking task may refuse.
-          if (action !== 'deny' && !personalOwner) {
-            const itemId = asking?.itemId ?? (b.itemId ? String(b.itemId) : undefined);
-            const item = itemId ? (await vault.get(itemId)) : undefined;
-            if (item?.ownerUserId) return this.json(res, 403, { error: 'a request may be answered with a personal item only when the task asked for it itself' });
-            if (!item) return this.json(res, 400, { error: 'bind this request to a vault item first (add the item, then resolve with its itemId)' });
-            if (!(await ownerPower(item.ownerProjectId, 'reveal'))) {
-              const who = await api.holdersText(organizationId, [{ capabilities: [ORGANIZATION_OWNER_CAPABILITY.reveal] },
-                ...(item.ownerProjectId ? [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: item.ownerProjectId }] : [])]);
-              const refused = (await ownerRefusal(item.ownerProjectId, 'reveal', 'approve credential requests'))!;
-              return this.json(res, 403, { error: who ? `Only ${who} can approve use of “${item.label}”. ${refused}` : refused });
             }
           }
           try {
@@ -10260,7 +10360,7 @@ export class Gateway {
           const { defaultMailboxRegistry } = await import('../autonomy/mailbox.js');
           const { ingestSecret, cloudflareWorkerScript } = await import('../autonomy/agent-mail.js');
           const config = (await this.mailboxConfig(organizationId));
-          if (!(await this.deps.tokens.check(token, 'credential:write')).ok)
+          if (!(await this.authz.check(token, 'credential:write')).ok)
             return this.json(res, 200, { providers: defaultMailboxRegistry().list(config), active: config.provider });
           // The push webhook URL (secret included) + Cloudflare worker are still
           // returned for the operator who wants them; the UI hides them for now.
@@ -10316,7 +10416,7 @@ export class Gateway {
         return this.json(res, 200, {
           provider: config.provider, from: config.from,
           configured: (await this.deps.email?.configured()) ?? false,
-          canManage: (await this.deps.tokens.check(token, 'settings:write')).ok,
+          canManage: (await this.authz.check(token, 'settings:write')).ok,
           providers: describeOutboundProviders(config),
         });
       }
@@ -10372,6 +10472,9 @@ export class Gateway {
         // `available` is not what is left on the card — on an issuing rail it is
         // the organization's whole balance. Report the ceiling and what has been
         // counted against it, so the surface cannot claim more than the cap.
+        // Whether the reader may raise its limit or revoke it — what those routes need (payment:write there) — so the
+        // console shows the buttons only where they work. A person's card is theirs to manage from Profile → Personal.
+        const manages = await this.authz.can(token, 'payment:write', { ...(pid ? { projectId: pid } : {}), ...(cardOrg ? { organizationId: cardOrg } : {}) });
         return this.json(res, 200, (await __asyncCollections.map(listed, async ({ card, owner }) => {
           const spent = (await store.cardPaymentSpent(card.id));
           // An unregistered rail (a card left behind by a provider this
@@ -10380,7 +10483,8 @@ export class Gateway {
           try { enforces = card.scope === 'user' || this.deps.paymentRegistry?.forCard(card).enforcesCardCap !== false; } catch {}
           // A person's card says only what a task may know of it.
           const { sharing, ...shown } = card as typeof card & { sharing?: unknown };
-          return { ...(card.scope === 'user' ? shown : card), owner, spent, remaining: cardRemaining(card, spent, enforces) };
+          return { ...(card.scope === 'user' ? shown : card), owner, spent, remaining: cardRemaining(card, spent, enforces),
+            canManage: manages && card.scope !== 'user' };
         })));
       }
       if (p === '/api/cards' && method === 'POST') {
@@ -10714,7 +10818,7 @@ export class Gateway {
       if (gitResourcePath === '/api/git-profiles' && method === 'GET') {
         const gp = new GitProfiles(store, this.deps.broker, undefined, gitScope!);
         const canManage = userGitResource ? true
-          : (await this.deps.tokens.check(token, 'credential:write', { organizationId: resourceOrganizationId })).ok;
+          : (await this.authz.check(token, 'credential:write', { organizationId: resourceOrganizationId })).ok;
         return this.json(res, 200, {
           profiles: (await gp.list()), defaultProfile: (await gp.defaultProfile()) ?? null, canManage,
           ...(userGitResource && userGitSubject && this.deps.githubApp
@@ -12026,7 +12130,7 @@ export class Gateway {
       if (queryToken) res.setHeader('set-cookie', previewCookieHeader(lease.id, queryToken, lease.expiresAt, target.ownHost));
     } else {
       const session = await this.auth(req, lease.projectId, lease.organizationId);
-      if (!session || !(await this.deps.tokens.check(session.apiToken, 'task:read', { projectId: lease.projectId, taskId: lease.taskId })).ok)
+      if (!session || !(await this.authz.check(session.apiToken, 'task:read', { projectId: lease.projectId, taskId: lease.taskId })).ok)
         return this.json(res, 401, { error: 'unauthorized' });
       if (moved && navigation) {
         res.writeHead(303, { location: appPath, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
@@ -12063,7 +12167,7 @@ export class Gateway {
         const current = task && await this.socketAuth(req, url, task.projectId);
         return !!current && await this.sessionMay(current, 'task:review:execute', task!.projectId, taskId);
       };
-      if (!task || !auth || !(await this.deps.tokens.check(auth.apiToken, 'task:review:execute', { projectId: task.projectId, taskId })).ok) {
+      if (!task || !auth || !(await this.authz.check(auth.apiToken, 'task:review:execute', { projectId: task.projectId, taskId })).ok) {
         browser.close(4403, 'forbidden'); return;
       }
       const query = new URLSearchParams(url.searchParams); query.delete('token');
@@ -12092,7 +12196,7 @@ export class Gateway {
         }
       } else {
         const auth = await this.auth(req, lease.projectId, lease.organizationId);
-        if (!auth || !(await this.deps.tokens.check(auth.apiToken, 'task:read', { projectId: lease.projectId, taskId: lease.taskId })).ok) {
+        if (!auth || !(await this.authz.check(auth.apiToken, 'task:read', { projectId: lease.projectId, taskId: lease.taskId })).ok) {
           browser.close(4401, 'unauthorized'); return;
         }
       }
@@ -12173,7 +12277,7 @@ export class Gateway {
    */
   private async sessionMay(session: Session, capability: Capability, projectId: string | undefined, taskId: string): Promise<boolean> {
     if (!session.userId || !this.deps.authorization || !projectId)
-      return (await this.deps.tokens.check(session.apiToken, capability, { projectId, taskId })).ok;
+      return (await this.authz.check(session.apiToken, capability, { projectId, taskId })).ok;
     const userId = session.userId;
     // Shared: what the person may do in the project. Per call: the task.
     const caps = await this.personCapabilities(session, projectId);
@@ -12478,18 +12582,26 @@ export class Gateway {
     const gone = card ? await budget.retireUnreachable(request, card) : undefined;
     if (gone) return { status: 200, body: { result: gone, resumed: false } };
     let principal = actorPrincipal(identity.actor);
-    if (owner) {
-      const decider = await personalDecider(store, caller, owner, request.organizationId);
-      const decides = decider === 'owner' || (decider === 'avatar' && normalizeSharing(card!.sharing).decides === 'avatar');
-      const declines = decision === 'deny' && !!caller.taskId && caller.taskId !== '*'
-        && (await store.getTask(request.taskId))?.parentTaskId === caller.taskId;
-      if (!decides && !declines) return { status: 403, body: { error: await ownerOnlyText(store, owner, card!.label, 'payments on') } };
-      principal = decidingPrincipal(caller);
-    } else {
-      const permission = (await this.deps.tokens.check(token, 'payment:write',
-        { organizationId: request.organizationId, projectId: request.projectId, taskId: request.taskId }));
-      if (!permission.ok) return { status: 403, body: { error: permission.reason ?? 'missing capability payment:write' } };
-    }
+    // Who decides is the engine's (src/platform/authz/rules/requests.ts), as the request's buttons show it.
+    const decider = await this.authz.principalOf(caller, token);
+    const judged = await this.authz.authorize(decider, { kind: 'decide-request', type: 'spend', verb: decision,
+      organizationId: request.organizationId, request, ...(card ? { card } : {}) } as never);
+    await this.authz.shadow('spend.decide', judged, async () => {
+      if (owner) {
+        const legacyDecider = await personalDecider(store, caller, owner, request.organizationId);
+        const decides = legacyDecider === 'owner' || (legacyDecider === 'avatar' && normalizeSharing(card!.sharing).decides === 'avatar');
+        const declines = decision === 'deny' && !!caller.taskId && caller.taskId !== '*'
+          && (await store.getTask(request.taskId))?.parentTaskId === caller.taskId;
+        if (!decides && !declines) return false;
+      } else {
+        const permission = (await this.authz.check(token, 'payment:write',
+          { organizationId: request.organizationId, projectId: request.projectId, taskId: request.taskId }));
+        if (!permission.ok) return false;
+      }
+      return true;
+    }, { requestId: request.id, verb: decision });
+    if (!judged.allow) return { status: 403, body: { error: await this.authz.refusal(decider, judged) } };
+    if (owner) principal = decidingPrincipal(caller);
     const waiting = ['pending_approval', 'needs_funding'].includes(request.status);
     let result;
     try {
@@ -12574,7 +12686,7 @@ export class Gateway {
         void this.relayHub?.recheckAll();
       } else if (method !== 'GET') return this.json(res, 405, { error: 'GET or PUT' });
       return this.json(res, 200, { allowed: await relays.organizationAllowsRelays(store, organizationId),
-        canManage: (await this.deps.tokens.check(token, 'organization:edit', { organizationId })).ok });
+        canManage: (await this.authz.check(token, 'organization:edit', { organizationId })).ok });
     }
     const taskAsk = p.match(/^\/api\/tasks\/([^/]+)\/relay\/requests$/);
     if (taskAsk) {
@@ -12586,12 +12698,12 @@ export class Gateway {
       // the task's organization up itself (tenancy matrix).
       const scope = { projectId: task.projectId, taskId, organizationId: (await store.getProject(task.projectId))?.organizationId ?? 'org_personal' };
       if (method === 'GET') {
-        if (!(await this.deps.tokens.check(token, 'task:read', scope)).ok) return this.json(res, 404, { error: 'task not found' });
+        if (!(await this.authz.check(token, 'task:read', scope)).ok) return this.json(res, 404, { error: 'task not found' });
         return this.json(res, 200, { requests: await relays.relayRequests(store, { taskId }) });
       }
       if (method !== 'POST') return this.json(res, 405, { error: 'GET or POST' });
       const own = authRecord.kind === 'agent' && authRecord.taskId === taskId;
-      if (!own && !(await this.deps.tokens.check(token, 'task:edit', scope)).ok)
+      if (!own && !(await this.authz.check(token, 'task:edit', scope)).ok)
         return this.json(res, 403, { error: 'only the task’s own agent, or someone who may edit it, asks for a relay for it' });
       const body = await this.body(req);
       try {
@@ -13112,8 +13224,8 @@ export class Gateway {
   /** The artifact galleries of `projectIds` the caller may read the tasks of, as one, newest first. */
   private async artifactGallery(token: string, projectIds: string[]): Promise<GalleryEntry[]> {
     const galleries = await Promise.all(projectIds.map(async (projectId): Promise<GalleryEntry[]> => {
-      if (!(await this.deps.tokens.check(token, 'task:read', { projectId })).ok) return [];
-      const repository = (await this.deps.tokens.check(token, 'repository:read', { projectId })).ok;
+      if (!(await this.authz.check(token, 'task:read', { projectId })).ok) return [];
+      const repository = (await this.authz.check(token, 'repository:read', { projectId })).ok;
       // Files tasks attached for review, and messages people bookmarked (wiki features/bookmarks).
       const [files, messages] = await Promise.all([projectArtifactGallery({ store: this.deps.store, files: this.projectFiles() }, projectId, { repository }),
         projectBookmarkGallery(this.deps.store, projectId)]);
@@ -13326,11 +13438,11 @@ export class Gateway {
       return this.projectFiles().writePlaces(projectId, view).then(() => node.source.kind !== 'data' || node.source.access === 'write', () => false);
     }
     // Data shows its current version in every view: changing it is a settings write.
-    if (node.source.kind === 'data') return (await this.deps.tokens.check(session.apiToken, 'project:settings:write', { projectId })).ok;
+    if (node.source.kind === 'data') return (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok;
     if (node.source.kind !== 'repository') return false;
     // A branch view writes only to repositories that have that branch.
     if (view.kind === 'branch' && node.source.branch !== view.name) return false;
-    return (await this.deps.tokens.check(session.apiToken, `merge-into:${node.source.branch}`, { projectId })).ok;
+    return (await this.authz.check(session.apiToken, `merge-into:${node.source.branch}`, { projectId })).ok;
   }
 
   /** What `?task=` (a number or id) or `?branch=` asks the Files page to show,
@@ -13347,13 +13459,13 @@ export class Gateway {
       const task = await projectTaskByKey(this.deps.store, projectId, taskKey, attempt ? attemptParam(attempt) : undefined);
       if (!task) return { error: attempt && await projectTaskByKey(this.deps.store, projectId, taskKey)
         ? `That task has no attempt ${attempt}.` : 'No such task in this project.', status: 404 };
-      if (!(await this.deps.tokens.check(token, 'task:read', { projectId, taskId: task.id })).ok) return { error: 'missing capability task:read', status: 403 };
+      if (!(await this.authz.check(token, 'task:read', { projectId, taskId: task.id })).ok) return { error: 'missing capability task:read', status: 403 };
       return { kind: 'task', taskId: task.id };
     }
     if (branch) return validGitBranch(branch) ? { kind: 'branch', name: branch } : { error: 'invalid branch', status: 400 };
     if (from) {
       const linked = await linkedTaskView(this.deps.store, projectId, from, filesViewOpens);
-      if (linked && (await this.deps.tokens.check(token, 'task:read', { projectId, taskId: linked.id })).ok) return { kind: 'task', taskId: linked.id };
+      if (linked && (await this.authz.check(token, 'task:read', { projectId, taskId: linked.id })).ok) return { kind: 'task', taskId: linked.id };
     }
     return { kind: 'default' };
   }
@@ -13368,7 +13480,7 @@ export class Gateway {
   /** Where a path an agent cited (absolute in its world, or relative to its
    * working folder or a checkout) sits in its task's view of Files. */
   private async citedFilePath(token: string, task: import('../domain/types.js').TaskRecord, cited: string): Promise<string> {
-    const data = (await this.deps.tokens.check(token, 'project:settings:read', { projectId: task.projectId })).ok;
+    const data = (await this.authz.check(token, 'project:settings:read', { projectId: task.projectId })).ok;
     return this.projectFiles().citedPath(task.projectId, task.id, cited, data);
   }
 
@@ -13663,8 +13775,8 @@ export class Gateway {
           || !(await this.ssoAdmits(member, session.email, projectOrganization))) continue;
       } else {
         const scope = { projectId: project.id, organizationId: projectOrganization };
-        if (!(await tokens.check(session.apiToken, 'project:read', scope)).ok
-          || !(await tokens.check(session.apiToken, 'task:read', scope)).ok) continue;
+        if (!(await this.authz.check(session.apiToken, 'project:read', scope)).ok
+          || !(await this.authz.check(session.apiToken, 'task:read', scope)).ok) continue;
       }
       out.push(project);
     }
@@ -13683,7 +13795,7 @@ export class Gateway {
     for (const projectId of [...await this.deps.store.projectIdsForRepository(repository.id), undefined]) {
       const capability = projectId ? (access === 'write' ? 'task:create' : 'project:read') : `repository:${access}`;
       const session = await this.auth(request, projectId, organizationId).catch(() => undefined);
-      if (session?.apiToken && (await this.deps.tokens.check(session.apiToken, capability, { organizationId, ...(projectId ? { projectId } : {}) })).ok)
+      if (session?.apiToken && (await this.authz.check(session.apiToken, capability, { organizationId, ...(projectId ? { projectId } : {}) })).ok)
         return true;
     }
     return false;
@@ -13988,6 +14100,70 @@ export class Gateway {
   }
 
   /**
+   * `GET /api/authorization/explain`: why the caller may or may not do one
+   * thing, as the decision path in words (wiki features/permission-engine).
+   * One of: `capability` (in `projectId`/`taskId`/`organizationId`), for the
+   * caller or — with `task=<id>` — for that task as its next turn holds it;
+   * `avatar=<id>` (may the caller, or `task`, call it in); `request=<kind>:<id>`
+   * with `verb` (approve | deny | dismiss). It explains only what the caller
+   * may see: another task, an Avatār or a request it cannot read is "not found".
+   */
+  private async explainAuthorization(reader: Principal, token: string, url: URL): Promise<{ status: number; body: unknown }> {
+    const store = this.deps.store;
+    const q = (name: string) => url.searchParams.get(name) ?? undefined;
+    const readable = async (taskId: string) => !!(await store.getTask(taskId)) && await this.authz.can(token, 'task:read', { taskId });
+    const subject = q('task');
+    if (subject && !(await readable(subject))) return { status: 404, body: { error: `no task ${subject} you can read` } };
+    const explained = async (decision: Decision) => ({ status: 200, body: await this.authz.explain(reader, decision) });
+    const capability = q('capability');
+    const avatarId = q('avatar');
+    const requested = q('request');
+    if ([capability, avatarId, requested].filter(Boolean).length !== 1)
+      return { status: 400, body: { error: 'name one of capability, avatar or request (kind:id)' } };
+    if (capability) {
+      if (subject) return explained(await this.authz.authorize(reader, { kind: 'task-can', taskId: subject, capability,
+        ...(q('projectId') ? { projectId: q('projectId') } : {}) } as never));
+      return explained(await this.authz.authorize(reader, capability, { ...(q('projectId') ? { projectId: q('projectId') } : {}),
+        ...(q('taskId') ? { taskId: q('taskId') } : {}), ...(q('organizationId') ? { organizationId: q('organizationId') } : {}) }));
+    }
+    if (avatarId) {
+      const avatar = await store.getAvatar(avatarId);
+      if (!avatar || !(await readable(avatarId))) return { status: 404, body: { error: `no Avatār ${avatarId} you can see` } };
+      const { avatarEnabled } = await import('../platform/avatars.js');
+      const task = subject ? await store.getTask(subject) : undefined;
+      const person = task ? (await store.taskPersonUserId(task.id)) ?? null : undefined;
+      return explained(await this.authz.authorize(reader, { kind: 'call-avatar', avatar, forPerson: person,
+        projectId: task?.projectId ?? avatar.projectId, enabled: await avatarEnabled(store, avatar) } as never));
+    }
+    const [kind, id] = [requested!.slice(0, requested!.indexOf(':')), requested!.slice(requested!.indexOf(':') + 1)];
+    const verb = q('verb') ?? 'approve';
+    if (!['approve', 'deny', 'dismiss'].includes(verb)) return { status: 400, body: { error: 'verb must be approve, deny or dismiss' } };
+    const organizationId = q('organizationId') ?? reader.token.organizationId ?? 'org_personal';
+    const notFound = { status: 404, body: { error: `no ${kind} request ${id} you can see` } };
+    let action: Record<string, unknown> | undefined;
+    if (kind === 'credential') {
+      const request = (await new VaultItems(store, undefined, undefined, organizationId).requests()).find((candidate) => candidate.id === id);
+      if (request) action = { type: 'credential', request };
+      if (request && !(await readable(request.taskId))) return notFound;
+    } else if (kind === 'spend') {
+      const request = await store.getPaymentSpendRequest(id).catch(() => undefined);
+      if (!request || !(await readable(request.taskId))) return notFound;
+      const card = request.cardId ? await store.getCard(request.cardId).catch(() => undefined) : undefined;
+      action = { type: 'spend', request, ...(card ? { card } : {}) };
+    } else if (kind === 'permission') {
+      const request = (await new PermissionRequests(store, organizationId).requests()).find((candidate) => candidate.id === id);
+      if (request) action = { type: 'permission', request, task: await store.getTask(request.taskId) };
+      if (request && !(await readable(request.taskId))) return notFound;
+    } else if (kind === 'authorization') {
+      const request = (await new AuthorizationRequests(store, organizationId).requests()).find((candidate) => candidate.id === id);
+      if (request) action = { type: 'authorization', request };
+      if (request && !(await readable(request.target.taskId))) return notFound;
+    } else return { status: 400, body: { error: 'request kinds: credential, spend, permission, authorization' } };
+    if (!action) return notFound;
+    return explained(await this.authz.authorize(reader, { kind: 'decide-request', organizationId, verb, ...action } as never));
+  }
+
+  /**
    * The gateway's authorization decision for one request: the capability its
    * route needs, the scope it is checked in, and whether the caller holds it.
    * The gate enforces it; `GET /api/authorization/me` reports it without
@@ -14004,7 +14180,7 @@ export class Gateway {
       || /^\/api\/agent\/collaboration\/[^/]+\/cancel$/.test(p);
     const scope = callingTaskRoute && authRecord.taskId && authRecord.taskId !== '*'
       ? { ...requestedScope, taskId: authRecord.taskId } : requestedScope;
-    const checked = (await this.deps.tokens.check(token, required, scope));
+    const checked = (await this.authz.check(token, required, scope));
     // The project collection has no single scope. A project-only human may
     // enter it when at least one project grant permits discovery; the response
     // below is filtered project-by-project. No other unscoped route gets this
@@ -14073,7 +14249,7 @@ export class Gateway {
   /** The 403 message when the caller lacks `capability`, or undefined when it holds it. */
   private async refusal(token: string, capability: string,
     scope: { projectId?: string; organizationId?: string; taskId?: string }): Promise<string | undefined> {
-    const checked = await this.deps.tokens.check(token, capability, scope);
+    const checked = await this.authz.check(token, capability, scope);
     if (checked.ok) return undefined;
     return `${checked.reason ?? `missing capability ${capability}`}${checked.missing ? (await this.capabilityHint(checked.missing, checked.record, scope)) : ''}`;
   }

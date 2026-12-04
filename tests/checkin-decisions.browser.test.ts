@@ -10,9 +10,9 @@ it.each([true, false])('resolves approvals and resource decisions inside the rea
     const errors: string[] = [];
     page.on('pageerror', error => errors.push(error.message));
     const state = {
-      approvalRequests: [{ id: 'credential', itemId: 'item', status: 'pending', mode: 'use' }],
-      permissionRequests: [{ id: 'permission', status: 'pending', capabilities: ['task:read'], audience: ['@owners'] }],
-      authorizationRequests: [{ id: 'authorization', status: 'pending', recipients: ['user'], target: { kind: 'task' }, audience: ['@owners'] }],
+      approvalRequests: [{ id: 'credential', itemId: 'item', status: 'pending', mayApprove: true, mayDeny: true, mode: 'use' }],
+      permissionRequests: [{ id: 'permission', status: 'pending', mayApprove: true, mayDeny: true, capabilities: ['task:read'], audience: ['@owners'] }],
+      authorizationRequests: [{ id: 'authorization', status: 'pending', mayApprove: true, mayDeny: true, recipients: ['user'], target: { kind: 'task' }, audience: ['@owners'] }],
       connections: [{ id: 'connection', status: 'connecting', ownerId: 'user' }],
     };
     const resources: any[] = [{ automaticReview, excluded: false, resource: { id: 'resource', name: 'Dataset' }, candidate: { id: 'candidate', state: 'pending', sourceKind: 'path' } }];

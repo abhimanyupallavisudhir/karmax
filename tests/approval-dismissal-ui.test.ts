@@ -28,9 +28,13 @@ describe('ignored approval rows', () => {
   });
 
   it.each(['permission', 'authorization'])('keeps %s decisions available without an approval badge', (kind) => {
-    const request = { id: 'request', role: 'do', status: 'pending', capabilities: ['task:read'],
+    const request = { id: 'request', role: 'do', status: 'pending', capabilities: ['task:read'], mayApprove: true, mayDeny: true,
       recipients: ['approver'], audience: ['@owners'], target: { kind: 'task' }, reason: 'Read task' };
     const render = context[`${kind}RequestRows`];
+    // The engine's flags decide the buttons; a row without them offers none (fail-closed).
+    const unflagged = render([{ ...request, mayApprove: undefined, mayDeny: undefined }]);
+    expect(unflagged).not.toContain(IGNORE);
+    expect(unflagged).not.toContain('act="approve"');
     expect(render([request])).toContain(IGNORE);
     // A pending request asks its question with Allow / Deny; no separate "approval needed" badge.
     expect(render([request])).toMatch(/approval-request-title">(<span[^>]*>)?[^<]*\?/);
@@ -45,7 +49,7 @@ describe('ignored approval rows', () => {
   });
 
   it('lets a credential request be ignored and still decided', () => {
-    const request = { id: 'vreq', taskId: 't', itemId: 'item', mode: 'use', status: 'pending' };
+    const request = { id: 'vreq', taskId: 't', itemId: 'item', mode: 'use', status: 'pending', mayApprove: true, mayDeny: true };
     const items = [{ id: 'item', label: 'GitHub', type: 'login' }];
     expect(context.credentialRequestRows([request], items)).toContain(IGNORE);
     const ignored = context.credentialRequestRows([{ ...request, dismissed: { by: 'approver', at: 1 } }], items);

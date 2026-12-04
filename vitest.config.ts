@@ -4,7 +4,7 @@ import { DurationSequencer } from './tests/helpers/duration-sequencer.js';
 export default defineConfig({
   test: {
     include: ['tests/**/*.test.ts', 'src/**/*.test.ts'],
-    setupFiles: ['./tests/helpers/isolated-home.ts', './tests/helpers/file-isolation.ts'],
+    setupFiles: ['./tests/helpers/isolated-home.ts', './tests/helpers/file-isolation.ts', './tests/helpers/authz-shadow.ts'],
     // Integration tests run mock agents inside the Vitest worker. Production
     // host pressure must not park them based on the CI runner's live RAM/load;
     // agent-slots.test.ts enables each gate explicitly when exercising it.
@@ -13,6 +13,8 @@ export default defineConfig({
       KARMAX_AGENT_PROVIDER: 'mock',
       KARMAX_AGENT_MIN_FREE_MB: '0',
       KARMAX_AGENT_MAX_LOAD_FACTOR: '0',
+      // Every engine call site that still keeps the code it replaces compares the two (tests/helpers/authz-shadow.ts).
+      KARMAX_AUTHZ_SHADOW: '1',
     },
     testTimeout: 30_000,
     // A hook here is not "some setup" — for every integration file it boots or

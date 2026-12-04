@@ -13,7 +13,7 @@ afterAll(async () => { await browser?.close(); });
 const TASK = 'task_mwztpleze6552c35fa';
 // What GET /api/permission-requests lists (KarmaxApi.listPermissionRequests).
 const projectOnly = {
-  id: 'preq_mx07uw7p312057c6ae', type: 'permission', taskId: TASK, status: 'pending', role: 'do',
+  id: 'preq_mx07uw7p312057c6ae', type: 'permission', taskId: TASK, status: 'pending', mayApprove: true, mayDeny: true, role: 'do',
   capabilities: [], projectIds: ['proj_mu2toqh78fe22543eb'], audience: ['@owners'], reason: 'Publish the admin docs.',
   baseAuthorization: { level: 'developer', scope: 'projects', projectIds: ['tavya'] },
   ask: permissionAsk({ agent: '#1060\'s agent', capabilities: [], projects: ['admin_docs'], level: 'Developer' }),

@@ -6808,6 +6808,11 @@ function connectWs() {
       }
       // The fork happened (its first turn copied the session): what it inherited is cut there.
       if (ev.type === 'session.forked') S.forkHistory = {};
+      // Its Notes or its mode changed (wiki features/long-running).
+      if ((ev.type === 'notes.updated' || ev.type === 'long-running.changed') && S.view?.taskId === ev.taskId) {
+        if (S.view.longRunning || ev.payload?.longRunning) loadAgentNotes(S.view, true);
+        if (ev.type === 'long-running.changed') refreshTask('params');
+      }
       // A message of mine that waited carried the work on in a new task (after Confirm).
       if (ev.type === 'conversation.pending') for (const { messageId, task } of ev.payload?.continued || [])
         if (S.view?.pendingMessages?.some((p) => p.mine && p.message.id === messageId)) toast(`Continued in #${task.num ?? task.id}`);
@@ -9078,7 +9083,7 @@ function noteRowAskEvent(ev) {
   if (ev.taskId && ROW_ASK_EVENT.test(ev.type || '')) rowAskVersions.set(ev.taskId, (rowAskVersions.get(ev.taskId) ?? 0) + 1);
 }
 /** Whether the signed-in person can connect an account for this request (connectionRows' rule). */
-function rowCanConnect(c, userId) { return c.ownerProjectId ? c.canManage !== false : !c.ownerId || c.ownerId === userId; }
+function rowCanConnect(c, userId) { return typeof c.mayConnect === 'boolean' ? c.mayConnect : c.ownerProjectId ? c.canManage === true : c.ownerId === userId; }
 function rowDecisionId(row) { return row.dataset.vreq || row.dataset.preq || row.dataset.areq || row.dataset.raccess; }
 function rowOrganizationId(t) {
   return projectById(t.projectId)?.organizationId || S.searchResult?.projects?.find((p) => p.id === t.projectId)?.organizationId || S.organizationId;
@@ -9138,10 +9143,10 @@ function rowAskHtml(t) {
     ...pending(loaded.permission).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-preq="${esc(request.id)}">
       ${permissionAskHtml(request, 'row-ask-q')}${avatarDecisionHtml(request.avatarDecision, { compact: true })}
       <span class="row-ask-actions"><button type="button" class="btn sm primary" data-preq-act="approve">Allow</button><button type="button" class="btn sm" data-preq-act="deny">Deny</button></span></div>`),
-    ...pending(loaded.authorization).filter((request) => request.mayApprove ?? request.recipients?.includes(signedIn)).map((request) => `<div class="row-decision" data-areq="${esc(request.id)}">
+    ...pending(loaded.authorization).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-areq="${esc(request.id)}">
       ${authorizationAskHtml(request, loaded.items, 'row-ask-q')}${avatarDecisionHtml(request.avatarDecision, { compact: true })}
       <span class="row-ask-actions"><button type="button" class="btn sm primary" data-areq-act="approve" title="${authorizationApproveTip(request)}">${authorizationApproveLabel(request)}</button><button type="button" class="btn sm" data-areq-act="deny">Deny</button></span></div>`),
-    ...pending(loaded.repository).filter((request) => request.recipients?.includes(signedIn)).map((request) => `<div class="row-decision" data-raccess="${esc(request.id)}">
+    ...pending(loaded.repository).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-raccess="${esc(request.id)}">
       <span class="row-ask-q">Give <span class="mono">${esc(request.login)}</span> access to <span class="mono">${esc(request.slug)}</span>?</span>
       <span class="row-ask-actions"><button type="button" class="btn sm primary" data-raccess-act="approve">Give access</button><button type="button" class="btn sm" data-raccess-act="deny">Deny</button></span></div>`),
   ];
@@ -11530,7 +11535,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
             </div>`}
             ${judgeForm ? '' : `<section class="tf-section tf-triggers">${triggersSection(values, draft?.id)}</section>`}
             ${templateEdit || judgeForm ? '' : avatarSectionTag}
-            ${coordinatorSelectable(fields) && !judgeForm ? `<section class="tf-section tf-coordinator">${coordinatorSectionHtml(values.coordinator)}</section>` : ''}
+            ${coordinatorSelectable(fields) && !judgeForm ? `<section class="tf-section tf-coordinator">${coordinatorSectionHtml(values.coordinator, values.longRunning)}</section>` : ''}
           </div>
           <aside class="tf-side">
             <div class="form-row" data-row="__org">
@@ -11850,6 +11855,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     if (judgeForm) body.judge = avatar ? readJudgeSection($('#tf-body')) : false;
     const coordinator = readCoordinatorSection($('#tf-body'));
     if (coordinator) body.coordinator = coordinator;
+    const longRunning = readLongRunningSection($('#tf-body'));
+    if (longRunning !== undefined) body.longRunning = longRunning;
     // Where it came from in the Task store, which counts what the project took.
     if (values.template) body.template = values.template;
     // The wiki-context row. Always sent — even empty,
@@ -15515,6 +15522,7 @@ function taskRail(v, rec = taskRecord(v.taskId)) {
   const todos = todoSection(v);
   return `<div class="rail-inner">
     ${todos}
+    ${agentNotesSection(v, rec)}
     ${attempts > 1 ? section('Attempts', taskAttempts(v)) : attempts === 1 ? `<div class="rail-sec rail-new-attempt">${addAttemptButton('rail-link')}</div>` : ''}
     ${branches}
     ${subTasksSection(v)}
@@ -15525,6 +15533,8 @@ function taskRail(v, rec = taskRecord(v.taskId)) {
     ${notesSection(v)}
     <div class="rail-links">
       ${rec?.params?.draft || todos ? '' : '<button type="button" class="btn tool rail-link" id="todo-plus" title="Add a to-do">+ To-do</button>'}
+      ${!v.longRunning && (v.editableParams || []).includes('longRunning')
+        ? '<button type="button" class="btn tool rail-link" id="long-running-on" title="Its agent works from Notes it keeps, starting fresh sessions as its work goes on for days">Long-running</button>' : ''}
       ${rec?.params?.draft ? '' : approvalHistoryLink(v)}
       ${railDesktop(v)}
       ${railTerminal(v)}
@@ -15632,6 +15642,7 @@ function wireTaskRail(v) {
   });
   wireTaskOrg(v);
   wireNotes(v);
+  wireAgentNotes(v);
   wireTodos();
   restoreTodoFocus();
   wireWaitDismiss(document.getElementById('main'), v);
@@ -16739,6 +16750,8 @@ function conversationOutline(entries, options) {
     if (entry.type === 'explanation') return 'note';
     if (entry.type === 'earlier-steps') return 'work';
     if (entry.type === 'gap') return 'gap';
+    // Where a long-running task's fresh session began: one quiet line, never folded.
+    if (entry.type === 'activity' && entry.activity?.id === 'session-renewed') return 'spine';
     if (entry.type === 'activity') return entry.activity?.kind !== 'message' ? 'work' : entry.answer ? 'answer' : 'said';
     const m = entry.message || {};
     const origin = messageOrigin(m);
@@ -17517,6 +17530,8 @@ function renderConversationEntry(entry, v = S.view) {
     const mark = bookmarkMark(entry, v);
     return `<div class="msg agent${entry.speaker && entry.speaker !== 'do' ? ' other-agent' : ''}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(speaker)}</span>${conversationTimeHtml(entry.ts)}<span class="msg-meta-gap"></span>${mark.html}${messageForkButton(entry, v)}${messageCopyButton(a.title)}</div><div class="msg-text${md}">${renderAgentMessageBody(a.title, v, math, formContext(entry))}</div>${explainMessageAffordance(entry, v)}</div>`;
   }
+  // A long-running task's agent started a fresh session here (wiki features/long-running).
+  if (a.id === 'session-renewed') return `<div class="session-marker" role="separator" title="${esc(a.detail || '')}"><span>${esc(a.title)}</span>${conversationTimeHtml(entry.ts)}</div>`;
   const icons = { reasoning: '◇', command: '›_', file: '±', tool: '⚙', search: '⌕', subagent: '⑂', status: '·', turn: '●', error: '!' };
   const detail = a.detail
     ? `<details class="activity-detail"><summary>Details</summary><pre>${esc(a.detail)}</pre></details>`
@@ -18881,9 +18896,85 @@ async function loadParamDefaults(taskId) {
 // One tip wherever a task's notes are written: the rail, the task form, a series.
 function notesSection(v) {
   return `<section class="rail-sec" id="task-notes-box">
-    <div class="rail-h">Notes</div>
-    <textarea id="task-notes" rows="2" aria-label="Notes" placeholder="Only you see this — never sent to the agent">${esc(v.notes || '')}</textarea>
+    <div class="rail-h">Scratchpad</div>
+    <textarea id="task-notes" rows="2" aria-label="Scratchpad" placeholder="Never sent to the agent">${esc(v.notes || '')}</textarea>
   </section>`;
+}
+
+// ── Notes: the agent's memory (wiki features/long-running) ──
+// A page of the project wiki (tasks/<num>/notes), shown at the top of the rail
+// for a long-running task or one that has them; people read and edit them here.
+function agentNotesOf(v) { return S.agentNotes?.[v.taskId]; }
+function loadAgentNotes(v, force) {
+  S.agentNotes ||= {};
+  S.agentNotesLoading ||= {};
+  if ((!force && S.agentNotes[v.taskId]) || S.agentNotesLoading[v.taskId]) return;
+  S.agentNotesLoading[v.taskId] = true;
+  api(`/api/tasks/${encodeURIComponent(v.taskId)}/agent-notes`)
+    .then((notes) => { S.agentNotes[v.taskId] = notes; })
+    .catch(() => { S.agentNotes[v.taskId] = { exists: false, failed: true }; })
+    .finally(() => { delete S.agentNotesLoading[v.taskId]; if (S.view?.taskId === v.taskId) scheduleTaskPageRender(); });
+}
+function agentNotesSection(v, rec) {
+  // Only a long-running task's page reads them: opening any other task costs no extra request.
+  if (rec?.params?.draft || !v.longRunning) return '';
+  const notes = agentNotesOf(v);
+  if (!notes) { loadAgentNotes(v); return ''; }
+  const editing = S.agentNotesEditing?.taskId === v.taskId ? S.agentNotesEditing : null;
+  const pid = notes.projectId || rec?.projectId || S.projectId;
+  const mode = (v.editableParams || []).includes('longRunning')
+    ? `<label class="switch notes-mode" title="${esc(v.longRunning ? 'Its agent works from these Notes, starting a fresh session when its session grows large or sits idle' : 'Let its agent work from these Notes and fresh sessions')}"><input type="checkbox" id="long-running-toggle" ${v.longRunning ? 'checked' : ''}><span>Long-running</span></label>`
+    : v.longRunning ? '<span class="notes-mode" title="Its agent worked from these Notes and fresh sessions">Long-running</span>' : '';
+  const tools = editing ? '' : `<span class="todo-h-tools">${notes.path ? `<a class="todo-plus" href="${esc(wikiRoute(pid, '', notes.path))}" data-spa title="Open in the wiki" aria-label="Open the Notes in the wiki">${ICON.wiki}</a>` : ''}<button type="button" class="todo-plus" id="agent-notes-edit" title="Edit" aria-label="Edit the Notes">✎</button></span>`;
+  const body = editing
+    ? `<textarea id="agent-notes-text" class="notes-edit" rows="12" aria-label="Notes">${esc(editing.text)}</textarea>
+      <div class="notes-edit-actions"><button type="button" class="btn" id="agent-notes-cancel">Cancel</button><button type="button" class="btn primary" id="agent-notes-save" data-submit title="Save (⌘/Ctrl+Enter)">Save</button></div>`
+    : notes.exists && notes.content ? `<div class="notes-body msg-text md">${renderMessageBody(notes.content)}</div>`
+      : `<div class="notes-empty">${notes.failed ? 'Couldn’t load the Notes' : 'None yet: its agent writes them as it works'}</div>`;
+  return `<section class="rail-sec notes-card" id="agent-notes" data-live-key="${esc(JSON.stringify([notes.revision, v.longRunning, !!editing]))}">
+    <div class="rail-h">Notes<span class="tip" title="The agent’s memory: its plan, open threads, decisions and how-tos. A page of the project wiki.">ⓘ</span>${tools}</div>
+    ${mode ? `<div class="notes-mode-row">${mode}</div>` : ''}
+    ${body}
+  </section>`;
+}
+async function setLongRunning(v, on) {
+  try {
+    await api(`/api/tasks/${encodeURIComponent(v.taskId)}/params`, { method: 'PATCH', body: JSON.stringify({ params: { longRunning: on } }) });
+    toast(on ? 'Long-running: its agent works from Notes and fresh sessions' : 'Back to one ongoing session');
+  } catch (e) { toast(e.message, true); }
+  await refreshTask('params');
+  loadAgentNotes(v, true);
+}
+function wireAgentNotes(v) {
+  document.getElementById('long-running-on')?.addEventListener('click', () => setLongRunning(v, true));
+  document.getElementById('long-running-toggle')?.addEventListener('change', (e) => setLongRunning(v, e.target.checked));
+  document.getElementById('agent-notes-edit')?.addEventListener('click', () => {
+    const notes = agentNotesOf(v);
+    S.agentNotesEditing = { taskId: v.taskId, text: notes?.content || '', revision: notes?.revision ?? '' };
+    renderTaskPage();
+    document.getElementById('agent-notes-text')?.focus();
+  });
+  const text = document.getElementById('agent-notes-text');
+  text?.addEventListener('input', () => { if (S.agentNotesEditing) S.agentNotesEditing.text = text.value; });
+  document.getElementById('agent-notes-cancel')?.addEventListener('click', () => { S.agentNotesEditing = null; renderTaskPage(); });
+  document.getElementById('agent-notes-save')?.addEventListener('click', async () => {
+    const editing = S.agentNotesEditing;
+    if (!editing) return;
+    try {
+      await api(`/api/tasks/${encodeURIComponent(v.taskId)}/agent-notes`, { method: 'PUT', body: JSON.stringify({ content: editing.text, baseRevision: editing.revision }) });
+      S.agentNotesEditing = null;
+      toast('Notes saved');
+    } catch (e) {
+      // Someone (often the agent) changed them meanwhile: the text stays; Save
+      // again replaces their version, knowingly, or Cancel keeps it.
+      if (!/changed since/.test(e.message)) { toast(e.message, true); return; }
+      const current = await api(`/api/tasks/${encodeURIComponent(v.taskId)}/agent-notes`).catch(() => undefined);
+      if (current) { S.agentNotes[v.taskId] = current; S.agentNotesEditing = { ...editing, revision: current.revision }; }
+      toast('The Notes changed while you edited. Save again to replace them with yours, or Cancel to keep theirs', true);
+      return;
+    }
+    loadAgentNotes(v, true);
+  });
 }
 
 function wireNotes(v) {
@@ -23067,16 +23158,28 @@ const COORDINATOR_TIP = 'It lands its own changes as separate pull requests. Whe
 function coordinatorSelectable(fields) {
   return (fields || []).some((f) => f.name === 'multiPr');
 }
-function coordinatorSectionHtml(value) {
+// Long-running mode (wiki features/long-running): on by default for a co-ordinator.
+function coordinatorSectionHtml(value, longRunning) {
   const setting = value === true ? {} : value && typeof value === 'object' ? value : null;
   const hours = Number(setting?.wakeHours) > 0 ? Number(setting.wakeHours) : COORDINATOR_DEFAULT_HOURS;
+  const long = typeof longRunning === 'boolean' ? longRunning : !!setting;
   return `<div class="form-row" data-row="__coordinator">
     <div class="tf-coordinator-line">
       <label class="tf-coordinator-toggle"><input type="checkbox" class="toggle" id="tf-coordinator" ${setting ? 'checked' : ''}> Permanent co-ordinator</label>${conceptTip('coordinator', COORDINATOR_TIP)}
       <label class="tf-coordinator-wake" ${setting ? '' : 'hidden'}>Checks in every
         <input type="number" id="tf-coordinator-hours" min="0.02" max="8760" step="any" inputmode="decimal" value="${esc(String(hours))}" aria-label="Check-in interval (hours)"> h</label>
     </div>
+    <div class="tf-coordinator-line">
+      <label class="tf-coordinator-toggle"><input type="checkbox" class="toggle" id="tf-long-running" ${long ? 'checked' : ''}> Long-running</label>${conceptTip('long-running')}
+    </div>
   </div>`;
+}
+// params.longRunning only when it differs from the default (on for a co-ordinator), so the default can still change.
+function readLongRunningSection(root) {
+  const box = root?.querySelector('#tf-long-running');
+  if (!box) return undefined;
+  const coordinator = !!root.querySelector('#tf-coordinator')?.checked;
+  return box.checked === coordinator ? undefined : box.checked;
 }
 function readCoordinatorSection(root) {
   if (!root?.querySelector('#tf-coordinator')?.checked) return undefined;
@@ -23106,6 +23209,11 @@ function wireCoordinatorSection(root) {
   };
   box.addEventListener('change', apply);
   apply();
+  // Long-running follows the co-ordinator box until someone sets it.
+  const long = root.querySelector('#tf-long-running');
+  let longChosen = false;
+  long?.addEventListener('change', () => { longChosen = true; });
+  box.addEventListener('change', () => { if (long && !longChosen) long.checked = box.checked; });
 }
 // A co-ordinator's prompt is its role (wiki features/coordinator § Role prompt):
 // ticking the box puts it in the prompt — above anything written there —
@@ -28825,7 +28933,9 @@ function toMinorUnits(value, currency = 'usd') { return Math.round(Number(value)
 function fromMinorUnits(minor, currency = 'usd') { const digits = currencyDigits(currency); return (minor / 10 ** digits).toFixed(digits); }
 function spendRequestRow(r) {
   return `<div class="queue-item"><div style="flex:1"><b>${esc(money(r.amount, r.currency))}</b> ${r.merchant ? `at ${esc(r.merchant)}` : ''} <span class="chip">${esc(paymentStatusLabel(r.status))}</span><div class="task-sub">${esc(r.why || r.reason || '')}</div></div>
-          ${['pending_approval', 'needs_funding'].includes(r.status) ? `<button class="btn sm" data-payapprove="${r.id}">${r.status === 'needs_funding' ? 'Retry' : 'Approve'}</button><button class="btn sm danger" data-paydeny="${r.id}">Deny</button>` : ''}</div>`;
+          ${['pending_approval', 'needs_funding'].includes(r.status) ? (mayApproveRequest(r)
+    ? `<button class="btn sm" data-payapprove="${r.id}">${r.status === 'needs_funding' ? 'Retry' : 'Approve'}</button><button class="btn sm danger" data-paydeny="${r.id}">Deny</button>`
+    : waitingOnHtml(r)) : ''}</div>`;
 }
 async function wirePaymentProviders(box, organizationId, onChange) {
   const list = box.querySelector('.pay-providers-list');
@@ -28956,8 +29066,8 @@ async function wirePaymentsCard(scope, projectId, organizationId) {
     list.innerHTML = cards.length
       ? cards.map((c) => `<div class="queue-item"><div style="flex:1"><b>${esc(c.label)}</b> ${c.last4 ? `<span class="mono">•••• ${esc(c.last4)}</span>` : ''}${c.status && c.status !== 'active' ? ` <span class="chip">${esc(paymentStatusLabel(c.status))}</span>` : ''}
           <div class="task-sub">${esc(money(c.remaining ?? c.available, c.currency))} of ${esc(money(c.cap, c.currency))} left${c.merchantLock?.length ? ` · ${c.merchantLock.map(esc).join(', ')} only` : ''}</div></div>
-        ${c.provider === 'vault-card' && c.status !== 'canceled' ? `<button class="btn sm" data-fund="${c.id}" data-currency="${esc(c.currency || 'usd')}" title="Match the limit you set with your bank">Raise limit</button>` : ''}
-        ${c.status !== 'canceled' ? `<button class="btn sm danger" data-revoke="${c.id}">Revoke</button>` : ''}</div>`).join('')
+        ${c.canManage && c.provider === 'vault-card' && c.status !== 'canceled' ? `<button class="btn sm" data-fund="${c.id}" data-currency="${esc(c.currency || 'usd')}" title="Match the limit you set with your bank">Raise limit</button>` : ''}
+        ${c.canManage && c.status !== 'canceled' ? `<button class="btn sm danger" data-revoke="${c.id}">Revoke</button>` : ''}</div>`).join('')
       : '<div class="setting-muted">No cards</div>';
     list.querySelectorAll('[data-fund]').forEach((b) => b.addEventListener('click', async () => {
       const currency = b.dataset.currency || 'usd';
@@ -29329,8 +29439,9 @@ function authorizationApproveTip(request) { return request.target?.queueAfterApp
 // Who may answer a request, as its GET route says for the reader (task #1093):
 // anyone whose authority covers it, routed or not. A reader who may not sees
 // whom it waits on instead of buttons that would be refused.
-function mayApproveRequest(request) { return request.mayApprove !== false; }
-function mayDenyRequest(request) { return request.mayDeny !== false; }
+// The server decides who may (the permission engine): a request it sent no answer for shows no button.
+function mayApproveRequest(request) { return request.mayApprove === true; }
+function mayDenyRequest(request) { return request.mayDeny === true; }
 function waitingOnHtml(request) {
   return request.waitingOn ? `<span class="task-sub" title="Only they can decide this">Waiting on ${esc(request.waitingOn)}</span>` : '';
 }
@@ -29387,9 +29498,8 @@ function autonomyIntroHtml(autonomy, projectId) {
 }
 
 function approvalBannerHtml(requests, items = []) {
-  const signedInUserId = typeof S.user === 'string' ? S.user : S.user?.id;
   return requests.map((request) => {
-    const canResolve = request.mayApprove ?? (signedInUserId && request.recipients.includes(signedInUserId));
+    const canResolve = mayApproveRequest(request);
     return `<div class="tf-approval-row" data-areq="${esc(request.id)}">
       <span class="tf-ready-mark" aria-hidden="true">!</span>
       <div class="tf-approval-main">
@@ -29405,12 +29515,11 @@ function approvalBannerHtml(requests, items = []) {
 }
 
 function authorizationRequestRows(requests, { historyLimit = 20 } = {}) {
-  const signedInUserId = typeof S.user === 'string' ? S.user : S.user?.id;
   const pending = requests.filter((request) => request.status === 'pending');
   const recent = requests.filter((request) => request.status !== 'pending').slice(-historyLimit).reverse();
   const pendingHtml = pending.map((request) => {
-    const canResolve = request.mayApprove ?? (signedInUserId && request.recipients.includes(signedInUserId));
-    const canDeny = request.mayDeny ?? canResolve;
+    const canResolve = mayApproveRequest(request);
+    const canDeny = mayDenyRequest(request);
     return `<div class="approval-request${request.dismissed ? ' approval-request-dismissed' : ''}" data-areq="${esc(request.id)}">
     <div class="approval-request-main">
       <div class="approval-request-title">${authorizationAskHtml(request, S.approvalItems, 'approval-request-ask')}
@@ -29438,12 +29547,11 @@ function authorizationRequestRows(requests, { historyLimit = 20 } = {}) {
 
 // A task's creator cannot see a repository on GitHub; its GitHub admins decide.
 function repositoryAccessRequestRows(requests, { historyLimit = 20 } = {}) {
-  const signedInUserId = typeof S.user === 'string' ? S.user : S.user?.id;
   const pending = requests.filter((request) => request.status === 'pending');
   const recent = requests.filter((request) => request.status !== 'pending').slice(-historyLimit).reverse();
   const asked = (request) => request.approvers.map((approver) => esc(approver.login)).join(', ');
   const pendingHtml = pending.map((request) => {
-    const canResolve = signedInUserId && request.recipients.includes(signedInUserId);
+    const canResolve = mayApproveRequest(request);
     return `<div class="approval-request${request.dismissed ? ' approval-request-dismissed' : ''}" data-raccess="${esc(request.id)}">
     <div class="approval-request-main">
       <div class="approval-request-title">Give <span class="mono">${esc(request.login)}</span> access to <span class="mono">${esc(request.slug)}</span> on GitHub? ${request.dismissed ? ignoredChip() : ''}</div>
@@ -29610,7 +29718,8 @@ function connectionRows(connections, inTask = false) {
     const own = c.ownerId === userId;
     // A project's account is its maintainers' to manage (the server says who).
     const mine = c.ownerProjectId ? c.canManage !== false : own;
-    const canConnect = c.ownerProjectId ? mine : !c.ownerId || own;
+    // An open request: the server says whether the reader may connect it (the permission engine).
+    const canConnect = typeof c.mayConnect === 'boolean' ? c.mayConnect : c.ownerProjectId ? mine : !c.ownerId || own;
     // The person's own connected accounts, newest first; Allow uses the one picked.
     const reusable = canConnect && c.status === 'requested' ? c.reusable || [] : [];
     const accountNames = connectionAccountNames(reusable);
