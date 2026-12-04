@@ -103,10 +103,12 @@ function renderMarkdown(staticDir: string, source: string): string {
 type Compared = 'yes' | 'no' | string | string[];
 type LandingPart = [shot: string, title: string, line: string, alt: string];
 
-/** web/site.js: the pages beside the console and the landing's words, shared with web/app.js. */
+/** web/site.js: the pages beside the console, the landing's words and the glossary, shared with web/app.js. */
 export interface Site {
   /** `label` is a page's name in the console's sidebar. */
   pages: Array<{ path: string; file: string; title: string; group: string; updated?: string; label: string }>;
+  /** tavya's ideas in plain words: the console's ⓘ tips, /docs/glossary and `tavya glossary` say these. */
+  glossary: Array<{ id: string; term: string; tip: string; group: string; also?: string }>;
   landing: {
     steps: [string, LandingPart[]];
     autonomy: [string, string, LandingPart[]];
@@ -125,6 +127,8 @@ export interface Site {
 interface SiteScript extends Site {
   /** The comparison as a Markdown table: a page's `{{comparison}}`. */
   comparisonTable(): string;
+  /** The glossary as Markdown lists, one per group: a page's `{{glossary}}`. */
+  glossaryList(): string;
   /** The landing's questions with an installation's numbers; one that lacks a number is left out. */
   answers(values?: Record<string, string>): Array<[string, string]>;
 }
@@ -156,7 +160,9 @@ export function markdownPages(staticDir: string): MarkdownPage[] {
     try { source = fs.readFileSync(path.join(staticDir, entry.file), 'utf8'); } catch { return []; }
     const title = source.match(/^# (.+)$/m)?.[1]?.trim() ?? entry.title;
     const lede = source.replace(/^# .+$/m, '').trim().split(/\n\s*\n/)[0] ?? '';
-    return [{ ...entry, title, lede: plainText(lede), source: source.replaceAll('{{comparison}}', () => siteScript(staticDir).script.comparisonTable()) }];
+    const { script } = siteScript(staticDir);
+    return [{ ...entry, title, lede: plainText(lede), source: source.replaceAll('{{comparison}}', () => script.comparisonTable())
+      .replaceAll('{{glossary}}', () => script.glossaryList()) }];
   });
 }
 

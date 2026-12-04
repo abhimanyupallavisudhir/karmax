@@ -49,6 +49,7 @@ const S = {
   views: [{ id: 'V1', name: 'Bugs', query: { filters: [{ field: 'tag', op: 'is', values: ['bug'] }] } }],
 };
 global.S = S;
+Object.assign(global, require('../tests/helpers/console-glossary.cjs')());
 
 eval(extractConst('TASK_TABS'));
 eval(extractConst('TASK_TAB_ALIASES'));

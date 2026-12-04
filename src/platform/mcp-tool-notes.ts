@@ -69,6 +69,7 @@ export const TOOL_NOTES: Readonly<Record<string, ToolNote>> = {
   my_authorization: reads('Read my authorization'),
   request_permission: changes('Ask for more authority'),
   withdraw_permission_request: changes('Withdraw an ask for authority', { idempotent: true }),
+  withdraw_ask: changes('Withdraw a question or request', { idempotent: true }),
   escalate_to_human: changes('Ask a person'),
   notify: changes('Notify people or agents'),
   escalate: changes('Pass a request on to people'),

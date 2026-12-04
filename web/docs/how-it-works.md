@@ -1,6 +1,6 @@
 # How it works
 
-The few ideas behind tavya — organizations, projects, tasks, agents, worlds, the wiki and authorization — each in a paragraph.
+The few ideas behind tavya — organizations, projects, tasks, agents, computers, the wiki and authorization — each in a paragraph. The [glossary](/docs/glossary) says every other word in a sentence.
 
 ## Organizations and projects
 
@@ -14,13 +14,13 @@ A **task** is one piece of work, done by an agent or a person. It moves through 
 
 A task's main agent does the work. Its questions go to the **Responder**, which is you by default or an agent you choose. At **Review**, each review step is a person or an agent. Anyone can call in more agents with **@**. They all share one conversation and take turns. Claude Code, Codex and OpenCode are supported, using your subscriptions or API keys.
 
-## Worlds
+## Computers
 
-Each task runs in its own **world**: a cloud computer with the project's repositories, wiki, data and secrets, including the files Git ignores. Choose its size per task, or grow it while the task runs. An idle world is saved and stopped, then restored where it left off. Open a world's web server in your browser with **Live preview**.
+Each task runs on its own cloud **computer** (its *world*, in the API) with the project's repositories, wiki, data and secrets, including the files Git ignores. Choose its size per task, or grow it while the task runs. An idle computer is saved and stopped, then restored where it left off. Open a world's web server in your browser with **Live preview**.
 
-## Resources
+## Data
 
-**Resources** are a project's files that do not belong in Git: datasets, databases, model weights. They are versioned. A task works on its own copy, and its changes become the next version when the task lands.
+**Data** is a project's files that do not belong in Git: datasets, databases, model weights. It is versioned. A task works on its own copy, and its changes become the next version when the task lands.
 
 ## Wiki
 
@@ -31,7 +31,7 @@ Each project and organization has a **wiki** of skills, memories and prompts tha
 Agents work with real accounts, within limits you set:
 
 - **Passwords**: logins, saved browser sessions and passkeys from the vault, or from a connected password manager.
-- **Your 1Password or Bitwarden, live**: link one on **Profile → Personal** (or, for the team, on the Passwords page) and add items from it. tavya reads an item from the password manager only when a task uses it, and keeps it only until that task ends, encrypted, so it can be hidden from the conversation. 1Password needs a *service account* token (1Password → Developer → Service accounts) that can read only the vaults tavya should see. Bitwarden needs a *Secrets Manager machine account* access token, with read access to only the projects tavya should see, and your Bitwarden organization ID (in the Secrets Manager address, `…/sm/<ID>`).
+- **Your 1Password or Bitwarden, live**: link one on **Profile → Personal** (or, for the team, under **Settings → Passwords & payments**) and add items from it. tavya reads an item from the password manager only when a task uses it, and keeps it only until that task ends, encrypted, so it can be hidden from the conversation. 1Password needs a *service account* token (1Password → Developer → Service accounts) that can read only the vaults tavya should see. Bitwarden needs a *Secrets Manager machine account* access token, with read access to only the projects tavya should see, and your Bitwarden organization ID (in the Secrets Manager address, `…/sm/<ID>`).
 - **Payments**: cards with a budget per task; spending above it waits for approval.
 - **Apps**: connected services (GitHub, Slack, Google…) through MCP or Composio.
 

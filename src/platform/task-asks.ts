@@ -67,7 +67,7 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
       : `${request.mode === 'reveal' ? 'Reveal' : 'Use'} ${what}`;
     await push({ kind: 'credential', id: request.id, title,
       ...(request.why ? { why: request.why } : {}),
-      state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : 'done',
+      state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
       ...decided(request.resolution), createdAt: Number((request as { createdAt?: number }).createdAt ?? 0) }, { kind: 'credential', request });
   }
   for (const request of await read(() => new AuthorizationRequests(store, organizationId).requests({ taskId }))) {
