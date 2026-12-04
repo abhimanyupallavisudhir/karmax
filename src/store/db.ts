@@ -146,6 +146,7 @@ import { STEP_ID_MAX_BYTES, type AgentStep, type StepTurn } from '../domain/agen
 import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, countSteps, countTurns, eventTurns, mergeCountedSteps, postgresStepTriggers,
   sqliteStepTriggers, stepOf, turnOf } from './agent-steps.js';
 import { ATTENTION_TABLES, ATTENTION_TABLE_NAMES } from './attention.js';
+import { METRIC_TABLES, METRIC_TABLE_NAMES, METRIC_TASK_TABLE_NAMES } from './metrics.js';
 import type { SiteAnalyticsCount, SiteAnalyticsRow, SiteVisitorMark } from '../domain/site-analytics.js';
 
 /** How many dismissals a person's preferences keep (the newest). */
@@ -1482,6 +1483,8 @@ export class Store {
     await this.migrateAgentSteps();
     // People's attention (src/store/attention.ts): derived, rebuilt from events.
     await this.db.exec(ATTENTION_TABLES);
+    // Operational metrics (src/store/metrics.ts): rollups derived from events and usage.
+    await this.db.exec(METRIC_TABLES);
     await this.migrateBoundedStepKeys();
     if (!(await this.kvGet('migration:delegations-without-expiry'))) {
       await this.extendDelegationsWithoutExpiry();
@@ -2391,7 +2394,9 @@ export class Store {
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
-      for (const table of [...AGENT_STEP_TABLE_NAMES, ...ATTENTION_TABLE_NAMES]) (await deleteRows(this.db, table, 'taskId', taskIds));
+      for (const table of [...AGENT_STEP_TABLE_NAMES, ...ATTENTION_TABLE_NAMES, ...METRIC_TASK_TABLE_NAMES]) (await deleteRows(this.db, table, 'taskId', taskIds));
+      (await this.db.prepare('DELETE FROM metric_days WHERE projectId=?').run(id));
+      (await this.db.prepare('DELETE FROM metric_incidents WHERE projectId=?').run(id));
       (await deleteRows(this.db, 'world_instances', 'worldId', taskIds));
       (await deleteRows(this.db, 'task_intents', 'id', intentIds));
       (await this.db.prepare('DELETE FROM inbox WHERE taskId IN (SELECT id FROM tasks WHERE projectId=?)').run(id));
@@ -3363,7 +3368,9 @@ export class Store {
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
-      for (const table of [...AGENT_STEP_TABLE_NAMES, ...ATTENTION_TABLE_NAMES]) (await deleteRows(this.db, table, 'taskId', taskIds));
+      for (const table of [...AGENT_STEP_TABLE_NAMES, ...ATTENTION_TABLE_NAMES, ...METRIC_TASK_TABLE_NAMES]) (await deleteRows(this.db, table, 'taskId', taskIds));
+      (await this.db.prepare('DELETE FROM metric_days WHERE organizationId=?').run(organizationId));
+      (await this.db.prepare('DELETE FROM metric_incidents WHERE organizationId=?').run(organizationId));
       (await deleteRows(this.db, 'world_instances', 'worldId', taskIds));
       (await deleteRows(this.db, 'task_intents', 'id', intentIds));
       (await deleteRows(this.db, 'settings', 'scopeKey', projectSettingKeys));
@@ -5731,7 +5738,7 @@ export class Store {
       (await deleteRows(this.db, 'delivery_outbox', 'inboxId', inboxIds));
       (await this.db.prepare('DELETE FROM inbox WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM events WHERE taskId = ?').run(taskId));
-      for (const table of [...AGENT_STEP_TABLE_NAMES, ...ATTENTION_TABLE_NAMES]) (await this.db.prepare(`DELETE FROM ${table} WHERE taskId = ?`).run(taskId));
+      for (const table of [...AGENT_STEP_TABLE_NAMES, ...ATTENTION_TABLE_NAMES, ...METRIC_TASK_TABLE_NAMES]) (await this.db.prepare(`DELETE FROM ${table} WHERE taskId = ?`).run(taskId));
       (await this.db.prepare('DELETE FROM task_tags WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_todos WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_bookmarks WHERE taskId = ?').run(taskId));
@@ -12549,7 +12556,7 @@ export async function openStore(sqliteFile: string, databaseUrl?: string,
     const migration = (await importSqliteDatabase(sqliteFile, store.db, 'store', {
       sentinelTable: 'tasks',
       // Counted from the events as they are copied.
-      skipTables: [...AGENT_STEP_TABLE_NAMES, ...ATTENTION_TABLE_NAMES],
+      skipTables: [...AGENT_STEP_TABLE_NAMES, ...ATTENTION_TABLE_NAMES, ...METRIC_TABLE_NAMES],
       transformRows: (table, rows) => table === 'organizations'
         ? disambiguateLegacyOrganizationNames(rows as LegacyOrganizationNameRow[])
         : rows,

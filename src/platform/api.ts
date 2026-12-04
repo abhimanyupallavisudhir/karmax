@@ -5016,6 +5016,19 @@ export class KarmaxApi {
   }
 
   /**
+   * tavya itself tells a task something (wiki features/metrics: a threshold
+   * that fired or recovered, to the organization's CEO). It goes through the
+   * queue like any message, so it reaches the agent when the task can take it
+   * and waits otherwise; it is nobody's, so it never continues a finished task.
+   */
+  async sayToTask(taskId: string, text: string, authorLabel: string, by = 'system:metrics'): Promise<void> {
+    const message: Message = { id: `u${randomUUID()}`, role: 'user', text, ts: Date.now(), authorLabel };
+    await this.withPendingLock(taskId, async () =>
+      this.writePending(taskId, [...(await this.readPending(taskId)), { message, role: MAIN_AGENT, by }]));
+    await this.flushPendingMessages(taskId);
+  }
+
+  /**
    * A follow-up trigger fired: say so to the task. Every firing goes through
    * the queue, durably, first: whether it reaches the agent now, waits, or
    * forks the finished task is `flushPendingMessages`' one decision, so a

@@ -22391,12 +22391,13 @@ async function renderInsights({ refresh = false } = {}) {
   const organizationId = S.organizationId || 'org_personal';
   const days = insightDays();
   clearTimeout(S.insightsTimer);
-  let data, quota, attention;
+  let data, quota, attention, operations;
   try {
-    [data, quota, attention] = await Promise.all([
+    [data, quota, attention, operations] = await Promise.all([
       api(`/api/organizations/${encodeURIComponent(organizationId)}/insights?days=${days}&utcOffset=${-new Date().getTimezoneOffset()}`),
       loadInsightQuota(organizationId),
       loadAttention(organizationId, days),
+      loadOperations(organizationId, days),
     ]);
   } catch (e) {
     if (renderIsCurrent()) box.innerHTML = `<div class="empty">${inlineErrorHtml(e)}</div>`;
@@ -22406,7 +22407,7 @@ async function renderInsights({ refresh = false } = {}) {
   // A live refresh repaints only when something changed, so hovering the chart
   // or reading a list is never disturbed by an identical redraw.
   const signature = JSON.stringify([data.totals, data.pipeline, data.daily, data.working, data.waiting, data.recent, quota,
-    data.compute, data.storage, data.logins, attention]);
+    data.compute, data.storage, data.logins, attention, operations]);
   if (!refresh || signature !== box.dataset.signature) {
     box.dataset.signature = signature;
     S.insightsData = data;
@@ -22423,6 +22424,7 @@ async function renderInsights({ refresh = false } = {}) {
     } else box.innerHTML = `
       ${insightFlowHtml(data)}
       ${attention ? attentionHtml(attention) : ''}
+      ${operations ? operationsHtml(operations) : ''}
       ${insightKpisHtml(data)}
       <div class="ins-grid">
         <div class="ins-col">
@@ -22519,6 +22521,70 @@ function wireInsights() {
     $('#insights').querySelectorAll('[data-ins-days]').forEach((b) => { const on = b === button; b.classList.toggle('on', on); b.setAttribute('aria-checked', String(on)); });
     renderInsights();
   }));
+}
+
+// ── Operations (wiki features/metrics) ───────────────────────────────────────
+// How the work ran: what landed and failed, restarts, setup and CI failures,
+// spend per landed task — each against the period before, with its days as
+// bars — and the incidents that told the CEO. Data: GET
+// /api/organizations/:id/metrics (UTC days); attention is the section above.
+async function loadOperations(organizationId, days) {
+  try { return await api(`/api/organizations/${encodeURIComponent(organizationId)}/metrics?days=${days}&incidents=open`); } catch { return null; }
+}
+
+function operationsHtml(m) {
+  const t = m.tasks, r = m.reliability, ci = m.ci, days = m.period.days;
+  const quiet = !t.landed.now && !t.failed.now && !t.started.now && !r.turnAttempts.now && !m.incidents.length && !ci.redNow.length;
+  if (quiet) return '';
+  const series = (values) => values?.some((v) => v) ? insMiniSlot({ n: values.length, height: 24,
+    series: [{ values, color: 'var(--viz-1)', bars: true }] }, 'ops-spark') : '';
+  const pct = (v) => v == null ? '—' : `${Math.round(v * 1000) / 10}%`;
+  const hours = (h) => h == null ? '—' : insDuration(h * 3_600_000);
+  const tile = (label, tip, value, delta, sub, bars) => `<div class="ins-kpi ops-kpi" title="${esc(tip)}">
+    <div class="ins-kpi-l">${esc(label)}</div><div class="ins-kpi-n">${value}${delta}</div>
+    <div class="ins-kpi-s">${sub ? esc(sub) : '&nbsp;'}</div>${bars || ''}</div>`;
+  const d = (c, better) => insDelta(c.now, c.prev, days, better);
+  const topCause = r.setupByCause.find((cause) => cause.now);
+  const CAUSE_SHORT = { credit: 'out of credit', capacity: 'no computer free', disk: 'disk full', clone: 'clone failed', branch: 'branch missing',
+    restore: 'restore failed', install: 'install failed', credentials: 'sign-in or secret', provider: 'provider failed', timeout: 'timed out', other: 'other' };
+  const failures = ci.failures;
+  const tiles = [
+    tile('Landed', 'Tasks that reached Done (Ask and co-ordinator chats are not counted)', insNum(t.landed.now ?? 0), d(t.landed, 'up'),
+      `of ${insNum(t.started.now ?? 0)} started`, series(m.daily.series.landed)),
+    tile('Failed', 'Times a task stopped on an error for someone to fix', insNum(t.failed.now ?? 0), d(t.failed, 'down'),
+      t.landedShare.now != null ? `${pct(t.landedShare.now)} landed` : '', series(m.daily.series.failed)),
+    tile('Time to land', 'Median time from a task starting to landing; p90 below', hours(t.hoursToLand.median.now), d(t.hoursToLand.median, 'down'),
+      t.hoursToLand.p90.now != null ? `p90 ${hours(t.hoursToLand.p90.now)}` : ''),
+    tile('Restarts', 'Agent turns killed, lost or crashed and resumed, as a share of turn attempts', pct(r.restartRate.now), d(r.restartRate, 'down'),
+      `${insNum(r.restarts.now ?? 0)} of ${insNum(r.turnAttempts.now ?? 0)} turns`, series(m.daily.series.restarts)),
+    tile('Setup failures', 'Tasks that could not get their computer ready', insNum(r.setupFailures.now ?? 0), d(r.setupFailures, 'down'),
+      topCause ? `mostly ${CAUSE_SHORT[topCause.cause] || topCause.cause}` : '', series(m.daily.series.setupFailures)),
+    tile('CI failures', 'Failed pull-request checks that were the change’s own; shared ones fail on the target branch too, infrastructure ones on GitHub’s side',
+      insNum(failures.own.now ?? 0), d(failures.own, 'down'), `+${insNum(failures.shared.now ?? 0)} shared, ${insNum(failures.infrastructure.now ?? 0)} infra`,
+      series(m.daily.series.ciOwn)),
+    ...(m.cost ? [tile('Per landed task', 'Model tokens at list price plus computers, divided by tasks landed', m.cost.perLandedUsd.now == null ? '—' : `$${m.cost.perLandedUsd.now.toFixed(2)}`,
+      d(m.cost.perLandedUsd, 'down'), `$${insNum(Math.round(m.cost.usd.now ?? 0))} in all`, series(m.daily.series.costUsd))] : []),
+  ].join('');
+  // A link in a summary is shown as one, not as its address.
+  const said = (text) => {
+    const url = /\((https:\/\/[^\s)]+)\)/.exec(text)?.[1];
+    return `${esc(text.replace(/\s*\(https:\/\/[^\s)]+\)/, ''))}${url ? ` · <a href="${esc(url)}" target="_blank" rel="noopener">run</a>` : ''}`;
+  };
+  const alert = (label, text, tip) => `<li class="ops-alert"><span class="ops-alert-k" aria-hidden="true">!</span><b>${esc(label)}</b><span class="ops-alert-t" title="${esc(tip)}">${text}</span></li>`;
+  const alerts = [
+    ...m.incidents.map((incident) => alert(`${incident.label}${incident.rule === 'projectSetup' ? ` · ${incident.scope}` : ''}`, said(incident.summary),
+      `${incident.summary} — open since ${incident.openedAt}`)),
+    ...ci.redNow.filter((red) => !m.incidents.some((incident) => incident.rule === 'masterRed' && incident.scope === red.workflow))
+      .map((red) => alert(red.workflow, `red on the default branch for ${esc(hours(red.hours))}${
+        red.url ? ` · <a href="${esc(red.url)}" target="_blank" rel="noopener">run</a>` : ''}`, 'Not long enough to tell the CEO yet')),
+  ].join('');
+  const tip = `How the organization’s work ran, by UTC day, against the ${days} days before. When a threshold fires, its CEO is told${
+    m.coverage?.from ? `; counted since ${m.coverage.from.slice(0, 10)}` : ''}.`;
+  return `<section class="card ops" aria-label="Operations">
+    <div class="att-h"><h2 class="att-title">Operations ${policyTip(tip)}</h2></div>
+    ${alerts ? `<ul class="ops-alerts" aria-label="Open incidents">${alerts}</ul>` : ''}
+    <div class="ins-kpis ops-kpis">${tiles}</div>
+  </section>`;
 }
 
 // ── Your attention (wiki features/attention) ─────────────────────────────────

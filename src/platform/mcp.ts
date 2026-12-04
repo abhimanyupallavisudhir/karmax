@@ -27,6 +27,7 @@ import { paths } from '../config/paths.js';
 import { continuedReply } from '../domain/forks.js';
 import { CLOUD_WORLD_PROVIDERS, COMPUTER_ROUTE_DESCRIPTION, computerRouteQuery, type CloudWorldProvider } from '../domain/computer.js';
 import { ATTENTION_REPORT_DESCRIPTION, attentionReportPath } from '../domain/attention.js';
+import { METRICS_REPORT_DESCRIPTION, metricsReportPath } from '../domain/metrics.js';
 
 // Re-exported so the platform MCP module stays the one place a reader looks for
 // the agent-facing contract; `src/agent/tools.ts` imports the same definitions
@@ -770,6 +771,11 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     inputSchema: { organization_id: z.string(), days: z.union([z.literal(7), z.literal(30), z.literal(90)]).optional(),
       project_id: z.string().optional(), person: z.string().optional() },
   }, async (a) => wrap(async () => (await ops.platformRequest('GET', attentionReportPath(a)))));
+  server.registerTool('metrics_report', {
+    description: METRICS_REPORT_DESCRIPTION,
+    inputSchema: { organization_id: z.string(), days: z.union([z.literal(1), z.literal(7), z.literal(30), z.literal(90)]).optional(),
+      project_id: z.string().optional(), incidents: z.enum(['open', 'all', 'none']).optional() },
+  }, async (a) => wrap(async () => (await ops.platformRequest('GET', metricsReportPath(a)))));
   server.registerTool('list_github_actions_runs', {
     description: 'List GitHub Actions workflow runs of a repository: the calling task’s project’s, or any other project’s you are authorized in. Requires github:actions:read in the repository’s project. The GitHub credential remains in the control plane.',
     inputSchema: {

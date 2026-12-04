@@ -371,6 +371,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // People's attention (wiki features/attention): counts for every member;
   // task titles and excerpts only of projects the caller may read (handler).
   if (/^\/api\/organizations\/[^/]+\/attention$/.test(p)) return 'organization:read';
+  // Operational metrics (wiki features/metrics): every member reads them; changing the thresholds that wake the CEO is an edit of the organization.
+  if (/^\/api\/organizations\/[^/]+\/metrics(?:\/thresholds)?$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   // Each project's artifacts are then filtered by task:read (and repository:read for their latest version).
   if (/^\/api\/organizations\/[^/]+\/artifacts$/.test(p)) return 'organization:read';
   if (/^\/api\/organizations\/[^/]+\/entitlements$/.test(p)) return 'organization:read';
@@ -4857,6 +4859,43 @@ export class Gateway {
           coverageFrom: (await new AttentionLedger(store).coverage())?.from,
           readable: async (id) => (await this.deps.tokens.check(token, 'task:read', { projectId: id, organizationId })).ok,
         }));
+      }
+      const metrics = p.match(/^\/api\/organizations\/([^/]+)\/metrics(\/thresholds)?$/);
+      if (metrics) {
+        const organizationId = metrics[1]!;
+        if (!(await store.getOrganization(organizationId)) && organizationId !== 'org_personal') return this.json(res, 404, { error: 'organization not found' });
+        const { metricsReport, MetricsLedger, readThresholds, writeThresholds } = await import('../platform/metrics.js');
+        res.setHeader('cache-control', 'private, no-cache');
+        if (metrics[2]) {
+          if (method === 'PUT') {
+            const body = await this.body(req);
+            const { thresholdProblems } = await import('../domain/metrics.js');
+            const problems = thresholdProblems(body);
+            if (problems.length) return this.json(res, 400, { error: problems.join('; ') });
+            return this.json(res, 200, { thresholds: await writeThresholds(store, organizationId, body) });
+          }
+          if (method !== 'GET') return this.json(res, 405, { error: 'method not allowed' });
+          const { DEFAULT_THRESHOLDS, THRESHOLD_RULES } = await import('../domain/metrics.js');
+          return this.json(res, 200, { thresholds: await readThresholds(store, organizationId), defaults: DEFAULT_THRESHOLDS, rules: THRESHOLD_RULES,
+            canManage: (await this.deps.tokens.check(token, 'organization:edit', { organizationId })).ok });
+        }
+        if (method !== 'GET') return this.json(res, 405, { error: 'method not allowed' });
+        const projectId = url.searchParams.get('project') || undefined;
+        if (projectId && (await store.getProject(projectId))?.organizationId !== organizationId
+          && !(organizationId === 'org_personal' && !(await store.getProject(projectId))?.organizationId))
+          return this.json(res, 404, { error: 'project not found in this organization' });
+        const incidents = url.searchParams.get('incidents');
+        const report = await metricsReport(store, organizationId, {
+          days: Number(url.searchParams.get('days') ?? 7),
+          ...(projectId ? { projectId } : {}),
+          ...(incidents === 'all' || incidents === 'none' ? { incidents } : {}),
+          coverageFrom: (await new MetricsLedger(store).coverage())?.from,
+          readable: async (id) => (await this.deps.tokens.check(token, 'project:read', { projectId: id, organizationId })).ok,
+        });
+        // Money only for whoever may see it, as on Insights.
+        const money = (await this.deps.tokens.check(token, 'payment:read', { organizationId })).ok;
+        return this.json(res, 200, money ? report : { ...report, cost: null, daily: { ...report.daily, series: { ...report.daily.series, costUsd: undefined } },
+          weekly: { ...report.weekly, series: { ...report.weekly.series, costUsd: undefined } } });
       }
       // Every project's artifact gallery, as one (each project the caller may read the tasks of).
       const organizationArtifacts = p.match(/^\/api\/organizations\/([^/]+)\/artifacts$/);
