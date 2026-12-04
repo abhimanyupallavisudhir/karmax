@@ -4,7 +4,8 @@ import { canaryDue } from '../scripts/canary/due.mjs';
 // @ts-expect-error plain ESM script without types
 import { markdownReport, summarize } from '../scripts/canary/lib.mjs';
 // @ts-expect-error plain ESM script without types
-import { SCENARIOS } from '../scripts/canary/scenarios.mjs';
+import { SCENARIOS, UNPLACED_AVATAR_CALL } from '../scripts/canary/scenarios.mjs';
+import { readQuarantine } from '../scripts/canary/canary.mjs';
 
 const NOW = Date.parse('2026-12-03T12:00:00Z');
 const ago = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
@@ -61,6 +62,37 @@ describe('the canary report', () => {
     expect(verdict.state).toBe('success');
     expect(verdict.description).toBe('1/1 passed; quarantined: fork-opencode (failed)');
     expect(markdownReport({ url: 'u', startedAt: 0, endedAt: 1, results, quarantine, verdict })).toContain('quarantined: OpenCode fork flakes (#1300)');
+  });
+
+  it('quarantines only the failure an entry names (`when`): any other failure of that scenario still fails the run', () => {
+    const quarantine = { 'avatar-chain': { reason: 'decide fork fails on a full E2B (#1229)', when: UNPLACED_AVATAR_CALL } };
+    const stuck = { ...result('avatar-chain', 'failed', 'C runs with it'), error: `${UNPLACED_AVATAR_CALL} (Organization Avatār: decide authorization request); C never reported what it holds (stage setup, status waiting)` };
+    stuck.steps[1].error = stuck.error;
+    const known = summarize([result('land-single', 'passed'), stuck], quarantine);
+    expect(known.state).toBe('success');
+    expect(known.description).toBe('1/1 passed; quarantined: avatar-chain (failed)');
+
+    // The #1188 regression: C runs, but without what was approved. Not what the entry names, so it blocks Promote.
+    const regression = { ...result('avatar-chain', 'failed', 'C runs with it'), error: 'C\'s own turn lacks what was approved for it ("SETTINGS=no")' };
+    regression.steps[1].error = regression.error;
+    const verdict = summarize([result('land-single', 'passed'), regression], quarantine);
+    expect(verdict.state).toBe('failure');
+    expect(verdict.description).toBe('1/2 passed; failed: avatar-chain at "C runs with it"');
+    expect(markdownReport({ url: 'u', startedAt: 0, endedAt: 1, results: [regression], quarantine, verdict })).not.toContain('(quarantined');
+
+    // Passing, it gates like any scenario, and the status says the entry can come out.
+    const passing = summarize([result('avatar-chain', 'passed')], quarantine);
+    expect(passing.description).toBe('1/1 passed; quarantined: avatar-chain (passed: can come out)');
+  });
+
+  it('keeps every quarantine entry owned and narrow: a task fixing it, and avatar-chain\'s `when` is the scenario\'s own message', () => {
+    const entries = readQuarantine();
+    for (const [id, entry] of Object.entries(entries) as Array<[string, { task?: string; reason?: string; since?: string; when?: string }]>) {
+      expect(SCENARIOS.map((scenario: { id: string }) => scenario.id)).toContain(id);
+      expect(entry.task).toMatch(/^https:\/\/tavya\.io\/.+\/tasks\/\d+$/);
+      expect(entry.reason && entry.since).toBeTruthy();
+    }
+    if (entries['avatar-chain']) expect(entries['avatar-chain'].when).toBe(UNPLACED_AVATAR_CALL);
   });
 
   it('has a scenario for every class the owner asked for, each naming what it would have caught', () => {

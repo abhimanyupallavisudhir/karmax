@@ -176,13 +176,27 @@ export class Scenario {
   }
 }
 
+/** Whether a quarantine entry covers this result. An entry with `when` (a regular expression) covers only a
+ * failure whose message matches it, so the scenario still catches every other way of failing; without it, the
+ * whole scenario. */
+export function isQuarantined(result, quarantine = {}) {
+  const entry = quarantine[result.id];
+  if (!entry) return false;
+  if (!entry.when) return true;
+  const step = result.steps?.find((candidate) => !candidate.ok);
+  return result.status === 'failed' && new RegExp(entry.when).test(String(step?.error ?? result.error ?? ''));
+}
+
+/** Results a quarantine entry speaks of: those it covers, and passing ones (their entry can come out). */
+const quarantineNoted = (result, quarantine) => isQuarantined(result, quarantine) || (quarantine[result.id] && result.status === 'passed');
+
 /** The canary's verdict on a whole run, from its scenarios' results. */
 export function summarize(results, quarantine = {}) {
-  const gating = results.filter((result) => !quarantine[result.id]);
+  const gating = results.filter((result) => !isQuarantined(result, quarantine));
   const failed = gating.filter((result) => result.status === 'failed');
   const skipped = results.filter((result) => result.status === 'skipped');
   const passed = gating.filter((result) => result.status === 'passed');
-  const quarantined = results.filter((result) => quarantine[result.id]);
+  const quarantined = results.filter((result) => quarantineNoted(result, quarantine));
   const state = failed.length ? 'failure' : 'success';
   const parts = [`${passed.length}/${gating.length} passed`];
   if (failed.length) parts.push(`failed: ${failed.map((result) => `${result.id} at "${result.failedStep}"`).join(', ')}`);
@@ -211,7 +225,7 @@ export function markdownReport({ url, revision, startedAt, endedAt, results, qua
   lines.push('| --- | --- | --- | --- | --- | --- |');
   for (const result of results) {
     const mark = result.status === 'passed' ? '✅' : result.status === 'skipped' ? '⏭️' : '❌';
-    const q = quarantine[result.id] ? ` (quarantined: ${quarantine[result.id].reason})` : '';
+    const q = quarantineNoted(result, quarantine) ? ` (quarantined: ${quarantine[result.id].reason})` : '';
     const step = result.status === 'passed' ? `${result.steps.length} steps` : result.status === 'skipped' ? result.error ?? '' : result.failedStep;
     const tasks = result.tasks.map((task) => `[${task.num ? `#${task.num}` : task.label}](${task.url})`).join(' ');
     lines.push(`| ${result.id} | ${mark} ${result.status}${q} | ${String(step).replace(/\|/g, '\\|')} | ${minutes(result.ms)} | ${result.cost ? money(result.cost.totalUsd) : ''} | ${tasks} |`);

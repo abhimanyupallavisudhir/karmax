@@ -32,6 +32,9 @@ async function fileAt(s, ctx, projectName, path) {
 /** The agent's turn ended: it answered and the task waits (Review, a person, a timer…). */
 const turnEnded = (after) => (view) => agentMessages(view?.messages).length > after && turnIsOver(view) ? view : undefined;
 
+
+/** The failure avatar-chain reports when an Avatār decide fork found no computer (#1229); quarantine.json matches it. */
+export const UNPLACED_AVATAR_CALL = 'an Avatār decide call found no computer and failed in setup';
 export const SCENARIOS = [
   {
     id: 'land-single',
@@ -192,6 +195,17 @@ export const SCENARIOS = [
       ].join('\n');
       const ceo = ctx.ceo;
       s.track({ id: ceo.id, num: ceo.num, title: 'CEO' }, { label: 'CEO', project: ctx.ceoProject, cancel: false });
+      // A request stays pending when the Avatār's decide fork failed in setup for want of a computer (#1229).
+      // Named apart, so a quarantine can cover exactly that and nothing else that leaves a request undecided (#1177).
+      const chainStart = Date.now();
+      const stuckBecause = async (why) => {
+        const tasks = await s.api.get(`/api/projects/${ctx.ceoProject.id}/tasks`).catch(() => []);
+        const call = (Array.isArray(tasks) ? tasks : tasks?.tasks ?? []).find((candidate) => String(candidate.title).includes(': decide ')
+          && Number(candidate.createdAt) >= chainStart && candidate.lastView?.status === 'failed' && candidate.lastView?.state?.failedFrom === 'setup');
+        if (!call) return why;
+        s.track(call, { label: 'Avatār decide', project: ctx.ceoProject, cancel: false });
+        return `${UNPLACED_AVATAR_CALL} (${call.title}); ${why}`;
+      };
       await s.step('the CEO makes task A', async () => {
         await s.api.post(`/api/tasks/${ceo.id}/messages`, { text: [
           `Canary run ${ctx.runId}: call create_task now with project_id "${shop.id}", title "A ${ctx.runId}",`,
@@ -235,7 +249,7 @@ export const SCENARIOS = [
             }
             if (view && ['failed', 'cancelled'].includes(view.status)) fail(`C ${view.status}: ${describeView(view)}`);
           }
-          if (Date.now() > deadline) fail(c ? `C never reported what it holds (${describeView(await s.view(c.id))})` : `A made no task C in ${shopName}`);
+          if (Date.now() > deadline) fail(await stuckBecause(c ? `C never reported what it holds (${describeView(await s.view(c.id))})` : `A made no task C in ${shopName}`));
           await sleep(10_000);
         }
       });
@@ -259,7 +273,7 @@ export const SCENARIOS = [
           if (view.waitingFor?.kind === 'human' && !(view.waitingFor.audience ?? []).every((who) => String(who).startsWith('avatar:') || String(who).startsWith('task:')))
             last = `B waits for a person: ${describeView(view)}`;
           if (['failed', 'cancelled'].includes(view.status)) fail(`B ${view.status}: ${describeView(view)}`);
-          if (Date.now() > deadline) fail(`B never reported what it holds (${last || describeView(view)})`);
+          if (Date.now() > deadline) fail(await stuckBecause(`B never reported what it holds (${last || describeView(view)})`));
           await sleep(10_000);
         }
         const people = [];
