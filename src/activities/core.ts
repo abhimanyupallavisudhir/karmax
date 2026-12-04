@@ -6630,6 +6630,39 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           landingOwner: 'karmax',
         };
       };
+      /** Marks a reviewed draft pull request ready with the repository's App
+       * installation. When GitHub refuses, `why` names the permission it
+       * lacks, and where (the App's registration or its installation). */
+      const markDraftReady = async (ref: TaskPullRequest, nodeId: string,
+        inspection: Awaited<ReturnType<typeof inspectionFor>>): Promise<{ ready: true } | { ready: false; why: string }> => {
+        if (!inspection.connectionId)
+          return { ready: false, why: `its GitHub App is not installed on ${ref.slug}, and ${BRAND} never uses a person's GitHub account for this` };
+        let result: Awaited<ReturnType<GithubPrApi['markReadyForReview']>>;
+        try { result = await inspection.api.markReadyForReview(nodeId); }
+        catch (error) {
+          result = { ready: false, message: error instanceof Error ? error.message : String(error),
+            forbidden: error instanceof GithubApiError && [401, 403, 404].includes(error.status) };
+        }
+        if (result.ready) {
+          (await record(handle.id, 'github.pr.marked-ready', { ...ref, by: 'app', connectionId: inspection.connectionId }));
+          return { ready: true };
+        }
+        let missing = '';
+        if (result.forbidden) {
+          const connection = (await store.getGitConnection(inspection.connectionId));
+          const status = connection
+            ? (await deps.githubApp!.permissionStatus(connection).catch(() => undefined)) : undefined;
+          const pulls = status?.permissions.find((permission) => permission.key === 'pull_requests');
+          missing = !pulls ? ' It needs Pull requests: Read and write on this repository.'
+            : pulls.app !== 'write'
+              ? ` Its App registration lacks Pull requests: Read and write${status!.appSettingsUrl ? ` (${status!.appSettingsUrl})` : ''}.`
+              : pulls.installation !== undefined && pulls.installation !== 'write'
+                ? ` Its installation on ${connection!.accountLogin} has not approved Pull requests: Read and write${status!.installationSettingsUrl ? ` (${status!.installationSettingsUrl})` : ''}.`
+                : ' Its App holds Pull requests: Read and write, so GitHub refused for another reason.';
+        }
+        (await record(handle.id, 'github.pr.mark-ready-failed', { ...ref, detail: result.message }));
+        return { ready: false, why: `GitHub answered "${result.message}".${missing}` };
+      };
       // `brief` is for people: a line of each check's output, not its log.
       const ciFailureDetail = (ref: TaskPullRequest, readiness: GithubPullRequestReadiness, brief = false) => {
         const failures = (readiness.failedChecks ?? []).slice(0, 12).map((check) => {
@@ -7388,10 +7421,18 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                 ...(repairFingerprint('conflict') ? { fingerprint: repairFingerprint('conflict') } : {}) } } : {}),
             };
           }
+          // A reviewed draft is marked ready by tavya's GitHub App, never a
+          // person's account (#1202): the task's agent cannot (no `gh`
+          // login), and nothing a person decides is left in it.
           if (readiness?.draft) {
+            const marked = reviewCi ? undefined : (await markDraftReady(ref, live.nodeId, inspection));
+            if (marked?.ready) return {
+              status: 'waiting', prs: current, actorUserId,
+              detail: `${BRAND} marked pull request ${ref.slug}#${ref.number} ready for review; waiting for its checks.`,
+            };
             return {
               status: 'needs-human', prs: current, actorUserId,
-              detail: `Pull request ${ref.slug}#${ref.number} is a draft. Mark it ready for review on GitHub and retry, send it back to Do, or cancel it.`,
+              detail: `Pull request ${ref.slug}#${ref.number} is a draft${marked ? ` and ${BRAND} could not mark it ready: ${marked.why}` : ''}. Mark it ready for review on GitHub and retry, send it back to Do, or cancel it.`,
             };
           }
           if (readiness?.checks === 'FAILURE' || readiness?.checks === 'ERROR') {
