@@ -1,3 +1,4 @@
+import { explainQuery } from '../domain/authorization-explain.js';
 import type { GithubActionsInspectOptions } from '../integrations/github-actions.js';
 import { McpServer, type CallToolResult } from '@modelcontextprotocol/server';
 import { TOOL_NOTES, TOOL_OUTPUTS, structuredResult, toolAnnotations } from './mcp-tool-notes.js';
@@ -703,14 +704,23 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
   server.registerTool(
     'my_authorization',
     {
-      description: 'What your authorization covers: level, projects/organization, the capabilities you hold and the exact ones you lack (ask for those with request_permission). Pass method and path to learn whether that platform_request would be allowed, and what to request if not, without making it. Check here before asking a person to do something for you.',
+      description: 'What your authorization covers: level, projects/organization, the capabilities you hold and the exact ones you lack (ask for those with request_permission). Pass method and path to learn whether that platform_request would be allowed, and what to request if not, without making it. Pass capability (optionally with task_id for another task you can read, and project_id), avatar_id, or request (credential:<id>, spend:<id>, permission:<id>, authorization:<id>) with verb to get why it is allowed or refused, step by step, with what is missing and who could grant it. Check here before asking a person to do something for you.',
       inputSchema: {
         method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']).optional(),
         path: z.string().startsWith('/api/').optional(),
+        capability: z.string().optional(),
+        task_id: z.string().optional(),
+        project_id: z.string().optional(),
+        avatar_id: z.string().optional(),
+        request: z.string().optional(),
+        verb: z.enum(['approve', 'deny', 'dismiss']).optional(),
       },
     },
-    async (a) => wrap(async () => (await ops.platformRequest('GET',
-      `/api/authorization/me${a.path ? `?${new URLSearchParams({ method: a.method ?? 'GET', path: a.path })}` : ''}`))),
+    async (a) => wrap(async () => {
+      const explain = explainQuery(a);
+      if (explain) return ops.platformRequest('GET', `/api/authorization/explain?${explain}`);
+      return ops.platformRequest('GET', `/api/authorization/me${a.path ? `?${new URLSearchParams({ method: a.method ?? 'GET', path: a.path })}` : ''}`);
+    }),
   );
   server.registerTool(
     'request_permission',

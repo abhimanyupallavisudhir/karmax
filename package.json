@@ -85,6 +85,7 @@
     "@vitest/coverage-v8": "^4.1.11",
     "axe-core": "^4.14.0",
     "dotenv": "^17.4.2",
+    "fast-check": "^4.11.0",
     "oxlint": "1.85.0",
     "playwright": "1.63.0",
     "typescript": "^5.7.2",
@@ -92,11 +93,10 @@
   },
   "overrides": {
     "cross-spawn": "^7.1.2",
-    "ws": "$ws",
+    "ws": "^8.23.1",
     "e2b": {
       "undici8": "npm:undici@8.12.3"
-    },
-    "ws": "^8.23.1"
+    }
   },
   "optionalDependencies": {
     "opencode-darwin-arm64": "1.18.35",

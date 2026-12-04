@@ -92,9 +92,10 @@ import type { AuthorizationService } from '../platform/authorization.js';
 import { CredentialBroker } from '../autonomy/broker.js';
 import { VaultItems, removeTurnKeys, turnKeyDirectory } from '../autonomy/vault-items.js';
 import { PermissionRequests } from '../platform/permission-requests.js';
+import { engineFor } from '../platform/authz/index.js';
 import { authorizingAvatar, avatarAllows, avatarAuthorizationCapabilities, avatarForRole, avatarPrincipal, avatarRoleFor, avatarRoleOf } from '../platform/avatars.js';
 import { DELEGATED_PROFILE, delegatedFromParent } from '../platform/delegation.js';
-import { baseTaskAuthority, delegationReaching, personGrantNow, taskAuthorityNow, tokenScopeOf } from '../platform/task-authority.js';
+import { baseTaskAuthority, beyondPerson as beyondPersonOf, delegationReaching, personGrantNow, taskAuthorityNow, tokenScopeOf } from '../platform/task-authority.js';
 import { restoreLapsedDelegations } from '../platform/delegation-restore.js';
 import { followActiveGithubAccount, recordGithubAccountKept } from '../platform/coordinator-github-account.js';
 import { GitProfiles, userGitScope } from '../autonomy/git-profiles.js';
@@ -1870,7 +1871,20 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       if (parentTask) await restoreLapsedDelegations(store, deps.tokens, parentTask);
       Object.assign(mintScope, await delegationReaching(store, deps.tokens, preparationTask!, mintScope));
     }
-    return { participant, preparationTask, orgVaultItems, grant, ceiling, effective, mintScope };
+    // A turn acting for a person holds what came from them only while they still do: every check of
+    // it asks again (TokenAuthority.check, `personBound`). What others gave it — approved permissions and
+    // credentials, what it holds that its person did not hold even now — is kept
+    // for the turn. An Avatār's fork, or a task an Avatār authorized, is bounded by the Avatār instead.
+    let beyondPerson: string[] | undefined;
+    if (!avatar && !authorizingAvatarId && mintScope.delegationId && deps.authorization && deps.tokens) {
+      const person = (await deps.tokens.delegationIdentity(mintScope.delegationId))?.humanUserId;
+      if (person) {
+        beyondPerson = await beyondPersonOf(deps.authorization, store, person, { projectId: args.task.projectId, organizationId },
+          effective, [...approvedPermissions, ...(await orgVaultItems.extensionCaps(args.taskId))]);
+      }
+    }
+    return { participant, preparationTask, orgVaultItems, grant, ceiling, effective,
+      mintScope: { ...mintScope, ...(beyondPerson ? { beyondPerson } : {}) } };
   }
 
   /** `recover: false` opens only a sandbox that is still there: a reader such
@@ -3624,7 +3638,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           const sourceOrganization = source ? (await store.getProject(source.projectId))?.organizationId ?? 'org_personal' : undefined;
           const readable = !!source && sourceOrganization === organizationId
             && (!deps.tokens || !token
-              || (await deps.tokens.check(token, 'task:conversation:read', { taskId: source.id })).ok);
+              || (await engineFor({ store, tokens: deps.tokens, authorization: deps.authorization }).check(token, 'task:conversation:read', { taskId: source.id })).ok);
           if (!readable) {
             (await record(args.taskId, 'session.fork-failed', { from: spec.resumeFrom, role: args.role, reason: 'source-not-authorized' }));
             const sourceProject = source && sourceOrganization === organizationId ? (await store.getProject(source.projectId)) : undefined;

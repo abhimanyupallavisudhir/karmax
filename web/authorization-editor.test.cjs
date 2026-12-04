@@ -92,9 +92,11 @@ ok(!/api\('\/api\/authorization-requests', \{ method: 'POST'/.test(source)
 ok(source.includes("target: { kind: 'task'") && !source.includes("target: { kind: 'avatar'"),
   'approval is routed to the task it is for (an Avatar is a task)');
 // Who may decide is whoever could grant it all, routed or not (task #1093): the
-// gateway says so per reader (mayApprove/mayDeny), and else whom it waits on.
-ok(!source.includes('Awaiting a routed approver') && (source.match(/request\.mayApprove \?\?/g) || []).length >= 2
-  && source.includes('waitingOnHtml(request)'),
+// gateway says so per reader (mayApprove/mayDeny, the permission engine), and else whom it waits on —
+// with no fallback of the page's own: a request it sent no answer for shows no button.
+ok(!source.includes('Awaiting a routed approver') && !/request\.mayApprove \?\?/.test(source)
+  && (source.match(/const canResolve = mayApproveRequest\(request\)/g) || []).length >= 2
+  && source.includes('return request.mayApprove === true;') && source.includes('waitingOnHtml(request)'),
   'an authorization request shows Allow to whoever may decide it, and whom it waits on to anyone else');
 
 // Stacked, and styled from inside .authz-editor: the generic `.form-row input`

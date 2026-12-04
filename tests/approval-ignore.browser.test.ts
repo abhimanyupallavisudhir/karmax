@@ -13,11 +13,11 @@ it('ignores each kind of approval request without deciding it', async () => {
     const errors: string[] = [];
     page.on('pageerror', error => errors.push(error.message));
     const state: Record<string, any[]> = {
-      approvalRequests: [{ id: 'credential', taskId: 'task', itemId: 'item', status: 'pending', mode: 'use', why: 'Sign in to GitHub' }],
-      permissionRequests: [{ id: 'permission', role: 'do', status: 'pending', capabilities: ['settings:read'], audience: ['@owners'], reason: 'Read email settings' }],
-      authorizationRequests: [{ id: 'authorization', status: 'pending', recipients: ['user'], target: { kind: 'task' }, audience: ['@owners'], reason: 'Deploy', authorization: { level: 'developer', scope: 'projects', projectIds: [] } }],
+      approvalRequests: [{ id: 'credential', taskId: 'task', itemId: 'item', status: 'pending', mayApprove: true, mayDeny: true, mode: 'use', why: 'Sign in to GitHub' }],
+      permissionRequests: [{ id: 'permission', role: 'do', status: 'pending', mayApprove: true, mayDeny: true, capabilities: ['settings:read'], audience: ['@owners'], reason: 'Read email settings' }],
+      authorizationRequests: [{ id: 'authorization', status: 'pending', mayApprove: true, mayDeny: true, recipients: ['user'], target: { kind: 'task' }, audience: ['@owners'], reason: 'Deploy', authorization: { level: 'developer', scope: 'projects', projectIds: [] } }],
       connections: [{ id: 'connection', label: 'Gmail', status: 'requested', taskId: 'task', projectIds: [], why: 'Read mail' }],
-      repositoryAccessRequests: [{ id: 'access', status: 'pending', recipients: ['user'], approvers: [{ userId: 'user', login: 'srajma' }],
+      repositoryAccessRequests: [{ id: 'access', status: 'pending', mayApprove: true, mayDeny: true, recipients: ['user'], approvers: [{ userId: 'user', login: 'srajma' }],
         login: 'dharmaarthamaxxer-damx', slug: 'srajma/dam-videos' }],
     };
     const dismissed: string[] = [];

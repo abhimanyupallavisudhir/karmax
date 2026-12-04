@@ -23,6 +23,7 @@ import { WorkflowIdReusePolicy } from '@temporalio/common';
 import { Store, slugify, type CollaborationRequest, type PersonDelegationScope } from '../store/db.js';
 import { TokenAuthority, type HumanDelegationArgs, type RevokedBy, type ScopedToken } from './tokens.js';
 import { TOOL_CAPABILITY, Capability, IRREVERSIBLE_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, attenuate, heldBackCapabilities, withoutCapabilities } from './capabilities.js';
+import { engineFor, type Decision } from './authz/index.js';
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, ownerAuthority } from './owner-authority.js';
 import { AppGrants, sessionCapabilities } from '../auth/app-grants.js';
 import { WORKFLOW_TYPE, SIG, pinnedType, TASK_WORKFLOW_TASK_TIMEOUT } from '../workflows/names.js';
@@ -691,6 +692,51 @@ export class KarmaxApi {
   private armer?: TriggerArmer;
   private chatReplies?: ChatReplies;
   private collaborationNotificationRetries = new Map<string, number>();
+  /** The permission engine (src/platform/authz): every access decision here goes through it. */
+  /** The engine with this API's request rules registered (the gateway shares it). */
+  get engine() { return this.authz; }
+
+  private get authz() {
+    const engine = engineFor(this.deps);
+    if (!engine.requestRule('permission')) this.registerRequestRules(engine);
+    return engine;
+  }
+
+  /**
+   * Who may decide a permission or an authorization request is judged with
+   * the task-grant machinery here (what deciding takes in each project, the
+   * GitHub account it keeps, the grant it would make); the engine dispatches
+   * and explains it like every other request kind, so the resolve routes and
+   * the buttons (`mayApprove`, `mayDeny`, `waitingOn`) ask the same rule.
+   */
+  private registerRequestRules(engine: ReturnType<typeof engineFor>): void {
+    const judged = async (decide: () => Promise<void>): Promise<Decision> => {
+      try { await decide(); return { allow: true, reasons: [{ rule: 'request.decide', ok: true, text: 'may decide it' }] }; }
+      catch (error) {
+        if (!(error instanceof CapabilityError)) throw error;
+        return { allow: false, reasons: [{ rule: 'request.decide', ok: false, text: error.message }], summary: error.message };
+      }
+    };
+    engine.registerRequest<{ request: PermissionRequest; task?: TaskRecord; organizationId: string; verb: 'approve' | 'deny' | 'dismiss' }>('permission',
+      async (_engine, principal, action) => judged(() => this.assertMayDecidePermission(principal.bearer ?? '', principal.token, action.request,
+        action.task, action.organizationId, action.verb)));
+    engine.registerRequest<{ request: AuthorizationRequest; organizationId: string; verb: 'approve' | 'deny' | 'dismiss' }>('authorization',
+      async (_engine, principal, action) => judged(() => this.assertMayDecideAuthorization(principal.bearer ?? '', principal.token, action.request,
+        action.organizationId, action.verb)));
+  }
+
+  /** `decide-request` for a permission or authorization request, thrown as its refusal. */
+  private async mayDecide(token: string, caller: ScopedToken, action: Record<string, unknown>): Promise<boolean> {
+    const decision = await this.authz.authorize(await this.authz.principalOf(caller, token), { kind: 'decide-request', ...action } as never);
+    return decision.allow;
+  }
+
+  private async requireDecide(token: string, caller: ScopedToken, action: Record<string, unknown>): Promise<void> {
+    const reader = await this.authz.principalOf(caller, token);
+    const decision = await this.authz.authorize(reader, { kind: 'decide-request', ...action } as never);
+    if (!decision.allow) throw new CapabilityError(await this.authz.refusal(reader, decision));
+  }
+
   constructor(private deps: KarmaxApiDeps) {
     deps.bus?.onAny((event) => {
       void this.routeCollaborationEvent(event).catch(() => {
@@ -1380,7 +1426,7 @@ export class KarmaxApi {
 
   private async require(token: string, tool: string, scope?: { projectId?: string; taskId?: string; organizationId?: string }) {
     const cap = TOOL_CAPABILITY[tool] ?? tool;
-    const r = (await this.deps.tokens.check(token, cap, scope));
+    const r = (await this.authz.check(token, cap, scope));
     if (!r.ok) throw new CapabilityError(r.reason ?? `denied: ${cap}`);
     return r.record!;
   }
@@ -1909,7 +1955,7 @@ export class KarmaxApi {
    * changing its settings needs): what the judge's duties change. */
   private async maySetRoutes(token: string, projectId: string): Promise<boolean> {
     const organizationId = (await this.deps.store.getProject(projectId))?.organizationId ?? 'org_personal';
-    return (await this.deps.tokens.check(token, 'project:settings:write', { projectId, organizationId })).ok;
+    return (await this.authz.check(token, 'project:settings:write', { projectId, organizationId })).ok;
   }
 
   /** Validate the task's agent fields (shared with create_sub_task) and resolve
@@ -2270,7 +2316,7 @@ export class KarmaxApi {
       catch (error) { throw new ValidationError(error instanceof Error ? error.message : String(error)); }
     }))];
     for (const capability of permissionGrants) {
-      const checked = (await this.deps.tokens.check(token, capability, { projectId: project.id, organizationId }));
+      const checked = (await this.authz.check(token, capability, { projectId: project.id, organizationId }));
       if (!checked.ok) throw new CapabilityError(`you cannot grant ${capability}: ${checked.reason ?? 'permission denied'}`);
     }
 
@@ -2335,7 +2381,7 @@ export class KarmaxApi {
       const reviewer = review?.layers?.[0]?.resumeFrom?.taskId;
       const reviewerProject = reviewer ? (await this.deps.store.getTask(reviewer))?.projectId : undefined;
       if (review && (!reviewerProject || authorizationReaches(selectionOf(authorization, args.projectId), reviewerProject, args.projectId)
-        || (await this.deps.tokens.check(token, 'task:create', { projectId: reviewerProject, organizationId })).ok))
+        || (await this.authz.check(token, 'task:create', { projectId: reviewerProject, organizationId })).ok))
         taskOverrides.confirm = review as unknown as ValueMap[string];
     }
     (await this.validateAndAuthorizeResumeSources(token, taskOverrides, args.projectId));
@@ -3128,7 +3174,7 @@ export class KarmaxApi {
     const person = (task.params?._authorization as { principal?: string } | undefined)?.principal;
     const own = !!caller.humanSubject && caller.humanSubject.presence === 'interactive' && person === `user:${caller.humanSubject.userId}`;
     const scope = { projectId: task.projectId, taskId: task.id };
-    return (await this.deps.tokens.check(token, own ? 'task:read' : 'task:edit', scope)).ok ? caller : undefined;
+    return (await this.authz.check(token, own ? 'task:read' : 'task:edit', scope)).ok ? caller : undefined;
   }
 
   /** GET /api/tasks/:id/delegation: whether the task acts for a person now,
@@ -4301,7 +4347,7 @@ export class KarmaxApi {
     if (!requested || typeof requested === 'string') return caller.caps;
     if (requested.scope === 'projects') {
       for (const projectId of requested.projectIds ?? []) {
-        const checked = (await this.deps.tokens.check(token, 'task:create', { projectId, organizationId }));
+        const checked = (await this.authz.check(token, 'task:create', { projectId, organizationId }));
         if (!checked.ok) throw new CapabilityError(`you cannot delegate access to project ${projectId}: ${checked.reason}`);
       }
     } else if (requested.scope === 'organization') {
@@ -4852,7 +4898,7 @@ export class KarmaxApi {
     const resolve = (base: string, id: string): TodoRoute => ({ method: 'POST', path: `${base}/${encodeURIComponent(id)}/resolve${org}`, body: { action: 'dismiss' } });
     const userId = speakingUser(reader);
     const check = async (capability: Capability, scope: { projectId?: string; organizationId?: string }) =>
-      (await this.deps.tokens.check(token, capability, { organizationId, ...scope })).ok;
+      (await this.authz.check(token, capability, { organizationId, ...scope })).ok;
     switch (raw.kind) {
       case 'permission': {
         const view = await this.permissionDecisionView(token, reader, raw.request, task, organizationId);
@@ -4867,32 +4913,43 @@ export class KarmaxApi {
       case 'credential': {
         const view = await this.credentialDecisionView(token, reader, raw.request, organizationId);
         return { mayDecide: !!(view.mayApprove || view.mayDeny), ...(view.waitingOn ? { waitingOn: view.waitingOn } : {}),
-          ...(view.mayDeny && reader.taskId !== raw.request.taskId ? { dismissRoute: { method: 'POST', path: `/api/vault/requests/${encodeURIComponent(raw.request.id)}/resolve${org}`, body: { action: 'dismiss' } } } : {}) };
+          ...(view.mayDismiss ? { dismissRoute: { method: 'POST', path: `/api/vault/requests/${encodeURIComponent(raw.request.id)}/resolve${org}`, body: { action: 'dismiss' } } } : {}) };
       }
       case 'connection': case 'account': case 'project-account': {
         const c = raw.request;
-        // A request for people's own accounts: their owners decide (wiki features/personal-items).
+        // A request for people's own accounts: their owners decide (wiki features/personal-items);
+        // a person's account: its owner; a project's: its maintainers; a task's new one: who may edit it.
+        // The rule the connection routes decide by (src/platform/authz/rules/requests.ts).
         const owners = raw.kind === 'connection' && c.offers?.length ? await offeredOwners(this.deps.store, c) : undefined;
-        if (owners?.length) {
-          const mine = !!userId && owners.includes(userId);
-          const names = mine ? undefined : (await Promise.all(owners.map(async (id) => (await this.deps.store.userDisplayName(id)) ?? 'a member'))).join(', ');
-          return { mayDecide: mine, ...(names ? { waitingOn: names } : {}),
-            ...(mine ? { dismissRoute: { method: 'POST', path: `/api/connections/${encodeURIComponent(c.id)}/dismiss${org}` } } : {}) };
-        }
-        const may = raw.kind === 'account' ? !!userId && c.ownerId === userId
-          : raw.kind === 'project-account' ? await check(PROJECT_OWNER_CAPABILITY, { projectId: c.ownerProjectId })
-          : await check('task:edit', { projectId: task.projectId });
-        const waitingOn = may ? undefined : raw.kind === 'account' ? (await this.deps.store.userDisplayName(c.ownerId!)) ?? undefined
-          : await this.holdersText(organizationId, [{ capabilities: [raw.kind === 'project-account' ? PROJECT_OWNER_CAPABILITY : 'task:edit'],
-            projectId: raw.kind === 'project-account' ? c.ownerProjectId : task.projectId }]);
-        return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}),
-          ...(may ? { dismissRoute: { method: 'POST', path: `/api/connections/${encodeURIComponent(c.id)}/dismiss${org}` } } : {}) };
+        const asker = await this.authz.principalOf(reader, token);
+        const judge = (verb: 'approve' | 'dismiss') => this.authz.authorize(asker, { kind: 'decide-request', type: 'connection', verb, organizationId,
+          request: { id: c.id, taskId: c.taskId ?? task.id, ownerId: raw.kind === 'account' ? c.ownerId : undefined,
+            ownerProjectId: raw.kind === 'project-account' ? c.ownerProjectId : undefined, offers: c.offers, label: c.label },
+          ...(owners?.length ? { offeredOwners: owners } : {}) } as never);
+        const decide = await judge('approve');
+        await this.authz.shadow('connection.view', decide, async () => {
+          // A request for people's own accounts: their owners decide (wiki features/personal-items).
+          const owners = raw.kind === 'connection' && c.offers?.length ? await offeredOwners(this.deps.store, c) : undefined;
+          if (owners?.length) {
+            return !!userId && owners.includes(userId);
+          }
+          const may = raw.kind === 'account' ? !!userId && c.ownerId === userId
+            : raw.kind === 'project-account' ? await check(PROJECT_OWNER_CAPABILITY, { projectId: c.ownerProjectId })
+            : await check('task:edit', { projectId: task.projectId });
+          return may;
+        }, { requestId: c.id, kind: raw.kind });
+        const ignore = decide.allow ? decide : await judge('dismiss');
+        const waitingOn = decide.allow ? undefined : decide.whoCanGrantText ?? (decide.whoCanGrant?.length ? await this.authz.names(decide.whoCanGrant) : undefined);
+        return { mayDecide: decide.allow, ...(waitingOn ? { waitingOn } : {}),
+          ...(ignore.allow ? { dismissRoute: { method: 'POST', path: `/api/connections/${encodeURIComponent(c.id)}/dismiss${org}` } } : {}) };
       }
       case 'repository-access': {
-        const may = !!userId && raw.request.approvers.some((approver) => approver.userId === userId);
-        const waitingOn = may ? undefined : await decidersText(this.deps.store, raw.request.approvers.map((approver) => `user:${approver.userId}`));
-        return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}),
-          ...(may ? { dismissRoute: resolve('/api/repository-access-requests', raw.request.id) } : {}) };
+        const decision = await this.authz.authorize(await this.authz.principalOf(reader, token), { kind: 'decide-request',
+          type: 'repository-access', verb: 'approve', organizationId, request: raw.request } as never);
+        await this.authz.shadow('repository-access.view', decision, async () => !!userId && raw.request.approvers.some((approver) => approver.userId === userId),
+          { requestId: raw.request.id });
+        return { mayDecide: decision.allow, ...(!decision.allow && decision.whoCanGrantText ? { waitingOn: decision.whoCanGrantText } : {}),
+          ...(decision.allow ? { dismissRoute: resolve('/api/repository-access-requests', raw.request.id) } : {}) };
       }
       case 'elicitation': {
         // The person whose connection it is; a project's or a Tools connection's: who keeps it (wiki features/mcp-elicitation).
@@ -4908,20 +4965,22 @@ export class KarmaxApi {
           ...(may ? { dismissRoute: { method: 'POST', path: `/api/tasks/${encodeURIComponent(r.taskId)}/elicitations/${encodeURIComponent(r.id)}/dismiss` } } : {}) };
       }
       case 'spend': {
-        // A person's card: its owner (or the Avatār they chose for it) alone
-        // decides — never payment:write (wiki features/personal-items § Cards).
+        // A person's card: its owner (or the Avatār they chose for it) alone decides — never payment:write;
+        // an organization's or a project's card: payment:write there (wiki features/personal-items § Cards).
         const card = raw.request.cardId ? await this.deps.store.getCard(raw.request.cardId).catch(() => undefined) : undefined;
-        if (card?.scope === 'user' && card.scopeId) {
-          const decider = await personalDecider(this.deps.store, reader, card.scopeId, organizationId);
-          const may = decider === 'owner' || (decider === 'avatar' && normalizeSharing(card.sharing).decides === 'avatar');
-          const waitingOn = may ? undefined : (await this.deps.store.userDisplayName(card.scopeId)) ?? 'the card’s owner';
-          return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}), ...(may ? { dismissRoute: notNowRoute(`spend:${raw.request.id}`) } : {}) };
-        }
-        // An organization's or a project's card: payment:write there decides (SPEC §8).
-        const may = await check('payment:write', { projectId: task.projectId });
-        const waitingOn = may ? undefined : await this.holdersText(organizationId, [{ capabilities: ['payment:write'], projectId: task.projectId }]);
+        const asker = await this.authz.principalOf(reader, token);
+        const decide = await this.authz.authorize(asker, { kind: 'decide-request', type: 'spend', verb: 'approve', organizationId,
+          request: { ...raw.request, projectId: task.projectId }, ...(card ? { card } : {}) } as never);
+        await this.authz.shadow('spend.view', decide, async () => {
+          if (card?.scope === 'user' && card.scopeId) {
+            const decider = await personalDecider(this.deps.store, reader, card.scopeId, organizationId);
+            return decider === 'owner' || (decider === 'avatar' && normalizeSharing(card.sharing).decides === 'avatar');
+          }
+          return check('payment:write', { projectId: task.projectId });
+        }, { requestId: raw.request.id });
+        const waitingOn = decide.allow ? undefined : decide.whoCanGrantText ?? (decide.whoCanGrant?.length ? await this.authz.names(decide.whoCanGrant) : undefined);
         // A spend has no Ignore of its own: it is put aside on the list, as a question is.
-        return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}), ...(may ? { dismissRoute: notNowRoute(`spend:${raw.request.id}`) } : {}) };
+        return { mayDecide: decide.allow, ...(waitingOn ? { waitingOn } : {}), ...(decide.allow ? { dismissRoute: notNowRoute(`spend:${raw.request.id}`) } : {}) };
       }
       case 'relay': {
         // A person's computer: they alone (or the Avatār they chose) decide (wiki features/browsing-relay).
@@ -4948,6 +5007,24 @@ export class KarmaxApi {
    * decline. Else whom it waits on.
    */
   async credentialDecisionView(token: string, caller: ScopedToken, request: CredentialAccessRequest, organizationId: string,
+    scope: { projectId?: string; organizationId?: string } = { organizationId }): Promise<{ mayApprove?: boolean; mayDeny?: boolean; mayDismiss?: boolean; waitingOn?: string }> {
+    if (request.status !== 'pending') return {};
+    // The rule the resolve route decides by (src/platform/authz/rules/requests.ts).
+    const reader = await this.authz.principalOf(caller, token);
+    const judge = (verb: 'approve' | 'deny' | 'dismiss') => this.authz.authorize(reader,
+      { kind: 'decide-request', type: 'credential', request, organizationId, verb } as never);
+    const [approve, deny, dismiss] = [await judge('approve'), await judge('deny'), await judge('dismiss')];
+    await this.authz.shadow('vault.request.view', approve, async () => !!(await this.legacyCredentialDecisionView(token, caller, request, organizationId, scope)).mayApprove,
+      { requestId: request.id, verb: 'approve' });
+    await this.authz.shadow('vault.request.view.deny', deny, async () => !!(await this.legacyCredentialDecisionView(token, caller, request, organizationId, scope)).mayDeny,
+      { requestId: request.id, verb: 'deny' });
+    const waitingOn = approve.allow ? undefined : approve.whoCanGrantText
+      ?? (approve.whoCanGrant?.length ? await this.authz.names(approve.whoCanGrant) : undefined);
+    return { mayApprove: approve.allow, mayDeny: deny.allow, mayDismiss: dismiss.allow, ...(waitingOn ? { waitingOn } : {}) };
+  }
+
+  /** The view before the permission engine, kept for its shadow comparison (features/permission-engine § Migration). */
+  private async legacyCredentialDecisionView(token: string, caller: ScopedToken, request: CredentialAccessRequest, organizationId: string,
     scope: { projectId?: string; organizationId?: string } = { organizationId }): Promise<{ mayApprove?: boolean; mayDeny?: boolean; waitingOn?: string }> {
     if (request.status !== 'pending') return {};
     const store = this.deps.store;
@@ -4963,7 +5040,7 @@ export class KarmaxApi {
     }
     const askerProject = await store.taskProjectIdAsync(request.taskId);
     const check = async (capability: Capability, at: { projectId?: string; organizationId?: string }) =>
-      (await this.deps.tokens.check(token, capability, at)).ok;
+      (await this.authz.check(token, capability, at)).ok;
     const writes = await check('credential:write', scope) || await check(PROJECT_OWNER_CAPABILITY, { projectId: askerProject, organizationId });
     const parentDeclines = caller.kind === 'agent' && (await store.getTask(request.taskId))?.parentTaskId === caller.taskId;
     const item = request.itemId ? await new VaultItems(store, undefined, undefined, organizationId).get(request.itemId).catch(() => undefined) : undefined;
@@ -5804,7 +5881,7 @@ export class KarmaxApi {
         .catch(() => undefined);
       // Its bookmarks (wiki features/bookmarks), likewise kept current by every re-read.
       const bookmarks = await this.bookmarks.list(taskId, { ...(viewer ? { caller: this.bookmarkCaller(viewer, taskId) } : {}), view }).catch(() => []);
-      const mayBookmark = !!task && (await this.deps.tokens.check(token, 'task:conversation:message', { projectId: task.projectId, taskId })).ok;
+      const mayBookmark = !!task && (await this.authz.check(token, 'task:conversation:message', { projectId: task.projectId, taskId })).ok;
       return {
         ...view,
         ...(creator ? { creator } : {}),
@@ -6084,7 +6161,7 @@ export class KarmaxApi {
       ...group,
       otherAttemptsChoiceAvailable: !!task && (await this.attemptsReachMerge(task)),
       otherAttemptsDefault: (await this.deps.store.otherAttemptsDefault(taskId)),
-      canSaveOtherAttemptsDefault: (await this.deps.tokens.check(token, 'project:settings:write', { projectId: task?.projectId })).ok,
+      canSaveOtherAttemptsDefault: (await this.authz.check(token, 'project:settings:write', { projectId: task?.projectId })).ok,
       attempts: (await __asyncCollections.map(group.attempts, async (attempt) => attempt.params.draft
         ? { ...attempt, lastView: (await this.getDraftView(token, attempt.id, group)) }
         : attempt.lastView
@@ -8373,8 +8450,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
   private async authorizationDecisionView(token: string, caller: ScopedToken, request: AuthorizationRequest)
     : Promise<{ mayApprove?: boolean; mayDeny?: boolean; waitingOn?: string }> {
     if (request.status !== 'pending') return {};
-    const may = (action: 'approve' | 'deny') => this.assertMayDecideAuthorization(token, caller, request, request.organizationId, action)
-      .then(() => true, (error) => { if (error instanceof CapabilityError) return false; throw error; });
+    const may = (verb: 'approve' | 'deny') => this.mayDecide(token, caller, { type: 'authorization', request, organizationId: request.organizationId, verb });
     const mayApprove = await may('approve');
     const mayDeny = mayApprove || await may('deny');
     const waitingOn = mayApprove ? undefined : await decidersText(this.deps.store, await this.authorizationDeciders(request));
@@ -8394,7 +8470,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     if (request.status !== 'pending') throw await this.alreadyDecided('authorization', request);
     const decider = decidingPrincipal(caller);
     // Anyone whose authority covers it may decide, whoever it was routed to (task #1093).
-    (await this.assertMayDecideAuthorization(token, caller, request, input.organizationId, input.action));
+    (await this.requireDecide(token, caller, { type: 'authorization', request, organizationId: input.organizationId, verb: input.action }));
     if (input.action === 'dismiss') {
       const dismissed = (await service.dismiss(request.id, decider));
       const event = { taskId: request.target.taskId,
@@ -8478,8 +8554,16 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     (await this.require(token, 'task:read', { taskId: input.taskId, projectId: task?.projectId, organizationId: input.organizationId }));
     if (!task || project?.organizationId !== input.organizationId || !this.deps.githubApp) return [];
     const summary = { id: task.id, ...(task.num != null ? { num: task.num } : {}), title: task.title, projectId: task.projectId };
-    return (await this.repositoryAccess().requests(input.organizationId, { taskId: task.id }))
-      .map((request) => ({ ...request, task: summary }));
+    const caller = (await this.deps.tokens.verify(token))!;
+    const reader = await this.authz.principalOf(caller, token);
+    return __asyncCollections.map(await this.repositoryAccess().requests(input.organizationId, { taskId: task.id }), async (request) => {
+      if (request.status !== 'pending') return { ...request, task: summary };
+      // Its buttons, by the rule the to-do list reads too (src/platform/authz/rules/requests.ts).
+      const decision = await this.authz.authorize(reader, { kind: 'decide-request', type: 'repository-access', verb: 'approve',
+        organizationId: input.organizationId, request } as never);
+      return { ...request, task: summary, mayApprove: decision.allow, mayDeny: decision.allow,
+        ...(!decision.allow && decision.whoCanGrantText ? { waitingOn: decision.whoCanGrantText } : {}) };
+    });
   }
 
   /** A repository's GitHub admin decides; approval gives access and retries the task. */
@@ -8547,7 +8631,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       const current = (await service.requests({ taskId: request.taskId })).find((candidate) => candidate.id === request.id);
       if (current && current.status !== 'pending') throw await this.alreadyDecided('permission', current);
       // Anyone whose authority covers it may decide, whoever it was routed to (task #1093).
-      (await this.assertMayDecidePermission(token, caller, request, task, input.organizationId, input.action));
+      (await this.requireDecide(token, caller, { type: 'permission', request, task, organizationId: input.organizationId, verb: input.action }));
       return await this.decidePermission(token, input, service, request, task, caller, claim);
     } finally {
       (await service.release(request.id, claim));
@@ -8602,7 +8686,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     if (human && perProject) return { ok: true };
     // The task's id goes only with its own project: paired with another of its
     // projects it read as "task belongs to another project" (preq_mwzzs9mwfe0322d123).
-    return this.deps.tokens.check(token, capability, { ...(taskId ? { taskId } : {}), projectId, organizationId });
+    return this.authz.check(token, capability, { ...(taskId ? { taskId } : {}), projectId, organizationId });
   }
 
   /** Whom a permission request may be decided by now, as recorded principals, nearest first. */
@@ -8676,9 +8760,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
   private async permissionDecisionView(token: string, caller: ScopedToken, request: PermissionRequest,
     task: TaskRecord | undefined, organizationId: string): Promise<{ mayApprove?: boolean; mayDeny?: boolean; waitingOn?: string }> {
     if (request.status !== 'pending') return {};
-    const may = (action: 'approve' | 'deny') => this.assertMayDecidePermission(token, caller, request, task, organizationId, action)
-      .then(() => true, (error) => {
-        if (error instanceof CapabilityError) return false;
+    const may = (verb: 'approve' | 'deny') => this.mayDecide(token, caller, { type: 'permission', request, task, organizationId, verb })
+      .catch((error) => {
         // Stale: its button answers why, as it would for anyone.
         if (error instanceof ValidationError) return true;
         throw error;
@@ -9504,13 +9587,13 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const readable: Project[] = [];
     for (const project of all) {
       const scope = { projectId: project.id, organizationId };
-      if ((await this.deps.tokens.check(token, 'project:read', scope)).ok && (await this.deps.tokens.check(token, 'task:read', scope)).ok)
+      if ((await this.authz.check(token, 'project:read', scope)).ok && (await this.authz.check(token, 'task:read', scope)).ok)
         readable.push(project);
     }
     // An empty list is an answer only to a caller who may read the organization's
     // tasks: inside its own organization, or with installation-wide authority.
     if (!readable.length && !(caller.organizationId === organizationId && allows(caller.caps, 'task:read'))
-      && !(await this.deps.tokens.check(token, 'task:read', { organizationId })).ok)
+      && !(await this.authz.check(token, 'task:read', { organizationId })).ok)
       throw new CapabilityError(`denied: task:read in no project of organization ${organizationId}`);
     return { readable, principal: caller.principal };
   }
@@ -10315,7 +10398,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     // A budget is money for the task it is set on: the source's (often just the
     // defaults it started with) carries on only for someone who may set one.
     // Anyone else's continuation spends under today's defaults, and asks above them.
-    if (triggered || !(await this.deps.tokens.check(token, 'payment:write', { projectId: source.projectId, taskId })).ok)
+    if (triggered || !(await this.authz.check(token, 'payment:write', { projectId: source.projectId, taskId })).ok)
       delete params.paymentPolicy;
     if (triggered?.context) params.trigger = triggered.context as unknown as ValueMap[string];
     if (triggered?.followUpTriggers.length) params.followUpTriggers = triggered.followUpTriggers as unknown as ValueMap[string];
@@ -11566,7 +11649,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     const projects = await this.deps.store.listOrganizationProjects(organizationId);
     const readable: Project[] = [];
     for (const project of projects)
-      if ((await this.deps.tokens.check(token, 'task:read', { projectId: project.id, organizationId })).ok) readable.push(project);
+      if ((await this.authz.check(token, 'task:read', { projectId: project.id, organizationId })).ok) readable.push(project);
     if (!readable.length) {
       (await this.require(token, 'get_task', { organizationId }));
       return { computers: [] };
@@ -11577,7 +11660,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     for (const held of await this.deps.store.heldWorlds(readable.map((project) => project.id))) {
       if (!isRemoteWorldKind(held.handle.kind)) continue; // a host's own worktree holds nothing at a provider
       if (!editable.has(held.task.projectId))
-        editable.set(held.task.projectId, (await this.deps.tokens.check(token, 'task:edit', { projectId: held.task.projectId, taskId: held.task.id })).ok);
+        editable.set(held.task.projectId, (await this.authz.check(token, 'task:edit', { projectId: held.task.projectId, taskId: held.task.id })).ok);
       const machine = held.handle.meta?.computer as MachineShape | undefined;
       computers.push({
         taskId: held.task.id, ...(held.task.num != null ? { num: held.task.num } : {}),
@@ -11748,7 +11831,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
         const task = id ? (await this.deps.store.taskMetadataAsync(id)) : undefined;
         if (!task || (projectId && task.projectId !== projectId)) return false;
         const organizationId = (await this.deps.store.getProject(task.projectId))?.organizationId ?? 'org_personal';
-        return (await this.deps.tokens.check(token, 'queue:read', { projectId: task.projectId, taskId: task.id, organizationId })).ok;
+        return (await this.authz.check(token, 'queue:read', { projectId: task.projectId, taskId: task.id, organizationId })).ok;
       };
       return { queue: (await __asyncCollections.filter(view.queue, async (id) => (await belongs(id)))), ...((await belongs(view.current)) ? { current: view.current } : {}) };
     } catch {
@@ -11842,7 +11925,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       const tree = await this.deps.store.taskTree(taskId);
       const task = tree && tree.organizationId === organizationId ? await this.deps.store.taskMetadataAsync(taskId) : undefined;
       let row: SchedulingQueueTask | null = null;
-      if (tree && task && (await this.deps.tokens.check(token, 'queue:read', { projectId: task.projectId, taskId, organizationId })).ok) {
+      if (tree && task && (await this.authz.check(token, 'queue:read', { projectId: task.projectId, taskId, organizationId })).ok) {
         const root = tree.root === taskId ? task : await this.deps.store.taskMetadataAsync(tree.root);
         row = { taskId, root: tree.root, projectId: task.projectId, title: task.title, ...(task.num != null ? { num: task.num } : {}),
           ...(root && tree.root !== taskId ? { rootTitle: root.title, ...(root.num != null ? { rootNum: root.num } : {}) } : {}),
@@ -11999,10 +12082,10 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       ?? 'org_personal';
     const contentDir = this.deps.contentDir ?? paths().content;
     let scope: 'project' | 'organization', skillsDir: string;
-    if ((await this.deps.tokens.check(token, 'organization:wiki:write', { organizationId })).ok) {
+    if ((await this.authz.check(token, 'organization:wiki:write', { organizationId })).ok) {
       scope = 'organization';
       skillsDir = organizationSkillsDir(contentDir, organizationId);
-    } else if (projectId && (await this.deps.tokens.check(token, 'skill:write', { projectId })).ok) {
+    } else if (projectId && (await this.authz.check(token, 'skill:write', { projectId })).ok) {
       scope = 'project';
       skillsDir = projectSkillsDir(contentDir, projectId);
     } else throw new CapabilityError('save_skill saves to your task\'s project (needs skill:write there) or, with '
@@ -12050,7 +12133,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
   // All paths are traversal-checked inside src/wiki.
 
   private async requireOrganizationWikiWrite(token: string, organizationId: string) {
-    const checked = (await this.deps.tokens.check(token, 'organization:wiki:write', { organizationId }));
+    const checked = (await this.authz.check(token, 'organization:wiki:write', { organizationId }));
     if (!checked.ok) throw new CapabilityError(checked.missing === 'organization:wiki:write'
       ? ORGANIZATION_WIKI_WRITE_DENIED : checked.reason ?? 'denied: organization:wiki:write');
     return checked.record!;
@@ -12062,7 +12145,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
   private async organizationWikiEntryWritable(token: string, organizationId: string, writable: boolean,
     entry: { path: string; labels?: string[] }): Promise<boolean> {
     if (!writable || !(entry.path.startsWith(`${BUILTIN_WIKI_PREFIX}/`) || isDefaultDelivered(entry))) return writable;
-    return (await this.deps.tokens.check(token, 'organization:edit', { organizationId })).ok;
+    return (await this.authz.check(token, 'organization:edit', { organizationId })).ok;
   }
 
   /**
@@ -12130,7 +12213,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       return { root: canonical, branch: PROJECT_WIKI_BRANCH, writable: true, principal: caller.principal };
     } else {
       caller = write ? (await this.requireOrganizationWikiWrite(token, id)) : (await this.require(token, 'organization:read', { organizationId: id }));
-      const writable = write || (await this.deps.tokens.check(token, 'organization:wiki:write', { organizationId: id })).ok;
+      const writable = write || (await this.authz.check(token, 'organization:wiki:write', { organizationId: id })).ok;
       return { root: wikiRoot(this.deps.contentDir ?? paths().content, scope, id), writable, principal: caller.principal };
     }
   }
