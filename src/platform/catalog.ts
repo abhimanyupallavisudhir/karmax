@@ -36,6 +36,8 @@ export const PLATFORM_API_CATALOG = {
       'POST /api/organizations/:organizationId/subscription/checkout|portal|change|cancel|resume|seats|sync-seats|storage-packs|compute-packs (owner only)',
       'POST /api/connections/connect', 'POST /api/connections/:id/refresh|disconnect|dismiss',
       'PUT /api/connections/:id/access (verified owner)',
+      'POST /api/person-browser {action, …} (a task agent: the person_browser tool, wiki features/browser-extension)',
+      'GET|PATCH /api/user/browser (widening: you, not an agent acting for you)', 'POST /api/user/browser/stop {stopped} (letting agents back in: you)', 'PUT|DELETE /api/user/browser/sites/:site (allowing: you)', 'DELETE /api/user/browser/devices/:id', 'GET /api/user/browser/log', 'GET|PUT /api/organizations/:id/browser-settings',
       'GET /api/user/connections', 'PATCH /api/user/connections/:id (widening: you, not an agent acting for you)', 'POST /api/connections/:id/allow (the account\'s owner or the Avatār they chose)',
       'POST /api/organizations/:organizationId/github/app-manifest|install-url|authorize',
       'POST /api/organizations/:organizationId/payments/connect',
@@ -383,6 +385,15 @@ export const PLATFORM_API_CATALOG = {
     'POST /api/vault/connectors/:name/connect|config|list|sync|write-back|retry-writes|discard-writes (selective mirror + opt-in write-back; connect returns {connector, newStore}; sync body {externalIds, policy?, writeBack?}; list items carry folder for grouping)',
     'POST /api/vault/passkey/enroll|save|login|release (agent-enrolled passkeys via CDP virtual authenticator)',
     'POST /api/vault/session/save|use (signed-in browser sessions: save the site open in the task browser; restore it into another task\'s browser)',
+  ],
+  // A person's own browser through the tavya extension (wiki features/browser-extension).
+  personBrowser: [
+    'POST /api/person-browser {action, page_id?, url?, uid?, value?, elements?, text?, key?, consequence?, …} (a task agent only: the person_browser tool; status done | refused {code, reason} | waiting {card, reason})',
+    'GET|PATCH /api/user/browser (your browsers, sharing, otherSites ask|allow, sites, stopped, recent log; widening sharing or allowing other sites: you, not an agent acting for you)',
+    'POST /api/user/browser/stop {stopped} (stop every agent in all your browsers; letting them back in: you)',
+    'PUT|DELETE /api/user/browser/sites/:site {access: allowed|blocked|ask, approvals?: me|avatar, downloads?, uploads?} (allowing: you; an agent acting for you may block)',
+    'DELETE /api/user/browser/devices/:id (sign a browser out)', 'GET /api/user/browser/log?limit=',
+    'GET|PUT /api/organizations/:organizationId/browser-settings {enabled} (admins turn agents in people\'s browsers off for the organization)',
   ],
   agentMail: [
     'POST /api/organizations/:organizationId/generations (text, an image, a video or speech from any OpenRouter model, on the organization\'s credit or its own OpenRouter key; quoted from the model\'s price list first and the quote held on the credit; body {kind: text|image|video|speech, prompt, model?, maxCostUsd?, system?, maxTokens?, effort?, aspectRatio?, resolution?, size?, count?, duration?, audio?, seed?, voice?, instructions?, speed?, format?, references?: [{url, role?: first_frame|last_frame|reference}]}; text → {text}, image/speech → files [{mediaType, base64}], video → 202 {jobId}; each with quoteUsd, costUsd)',

@@ -23,6 +23,7 @@ import { MIME, ARTIFACT_MIME } from '../store/artifact-mime.js';
 import { assetExists, MATHJAX_SCRIPT_SOURCE, serveStaticAsset, staticAssetRevision, unpublishedAsset, versionedAssets } from './static-assets.js';
 import { announceChangedPages, indexNowKeyFile } from './indexnow.js';
 import { DesktopReleases, serveDesktopDownload } from './desktop-downloads.js';
+import { serveExtensionDownload } from './extension-download.js';
 import { LANDING_TAGLINE, llmsFullText, llmsPageList, markdownSource, policySlugOf, publicBody, publicEntries, publicHead, publicPath, resolvePublicRoute, robotsTxt, sitemapXml, type PublicPageContext, type PublicRoute } from './public-pages.js';
 import { SwrCache } from '../util/swr-cache.js';
 import { MAX_REVIEW_ARTIFACT_BYTES, savedReviewArtifact } from '../store/review-artifacts.js';
@@ -40,6 +41,9 @@ import { AppGrants, isAppBearer, sessionCapabilities, type AppGrant } from '../a
 import { SignOutEverywhere } from '../platform/sign-out-everywhere.js';
 import { OAuthServer } from '../auth/oauth-server.js';
 import { OAuthRoutes, appGrantRouteCapability } from './oauth-routes.js';
+import { PersonBrowserRoutes, BROWSER_SOCKET_PATH, consoleHosts, personBrowserRouteCapability } from './person-browser-routes.js';
+import { BrowserHub } from './browser-hub.js';
+import { PersonBrowser } from '../platform/person-browser.js';
 import { publicModelFetch, publicUrl } from '../mcp/connections/http.js';
 import { sharingPolicy, currentShare, createShare, revokeShare, publicShare, publicConversationHtml } from './conversation-sharing.js';
 import http from 'node:http';
@@ -303,6 +307,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (p === '/api/meta' || p === '/api/session' || p.startsWith('/api/health/')) return 'none';
   const appGrantRoute = appGrantRouteCapability(p);
   if (appGrantRoute) return appGrantRoute;
+  const personBrowserRoute = personBrowserRouteCapability(p, read);
+  if (personBrowserRoute) return personBrowserRoute as KnownCapability | 'none';
   if (p === '/api/settings/access') return url?.searchParams.get('projectId') ? 'project:read' : 'organization:read';
   if (p === '/api/platform') return 'workflow:read';
   if (p === '/api/resource-drivers') return 'workflow:read';
@@ -1042,6 +1048,10 @@ export class Gateway {
     } catch (error) { console.error('[sign-out] notice failed:', error instanceof Error ? error.message : error); }
   }
   private oauthRoutes!: OAuthRoutes;
+  /** People's own browsers, through the tavya extension (wiki features/browser-extension). */
+  browserHub!: BrowserHub;
+  personBrowser!: PersonBrowser;
+  private personBrowserRoutes!: PersonBrowserRoutes;
   private desktopReleases!: DesktopReleases;
   /** Marks the remote MCP server's loopback `/api` calls as this gateway's own. */
   private loopbackSecret = crypto.randomBytes(24).toString('hex');
@@ -1085,6 +1095,13 @@ export class Gateway {
       loopback: () => this.loopbackUrl ? { baseUrl: this.loopbackUrl, headers: { 'x-karmax-loopback': this.loopbackSecret } } : undefined,
       userName: async (userId) => deps.identity?.userById(userId),
       startAppSession: identity ? (userId, headers) => identity.startAppSession(userId, headers) : undefined });
+    const hosts = () => consoleHosts(process.env.KARMAX_PUBLIC_URL?.trim() || undefined, this.loopbackUrl ? [new URL(this.loopbackUrl).host] : []);
+    let routes: PersonBrowserRoutes | undefined;
+    this.browserHub = new BrowserHub({ hello: (c, stopped) => routes!.hubEvents().hello(c, stopped),
+      message: (c, m) => routes!.hubEvents().message(c, m), grantLive: (id) => routes!.hubEvents().grantLive(id) });
+    this.personBrowser = new PersonBrowser({ store: deps.store, hub: this.browserHub, elicitations: () => this.elicitations(), consoleHosts: hosts,
+      ...(deps.api && 'elicitationAvatar' in deps.api ? { avatar: (token, taskId, account) => deps.api.elicitationAvatar(token, taskId, account) } : {}) });
+    this.personBrowserRoutes = routes = new PersonBrowserRoutes({ store: deps.store, grants: this.appGrants, service: this.personBrowser, hub: this.browserHub, consoleHosts: hosts });
     if (deps.identity) {
       // A principal token minted for an app grant names the grant as its session.
       deps.tokens.connectIdentitySessions((sessionId, userId) => sessionId.startsWith('grant_')
@@ -1469,7 +1486,10 @@ export class Gateway {
     if (!this.deps.broker) return undefined;
     return this.elicitationService ??= new McpElicitations({ store: this.deps.store, broker: this.deps.broker, authorization: this.deps.authorization,
       emit: (event) => this.emitTaskEvent(event),
-      tell: (taskId, role, text) => this.deps.api.resumeAfterCredentialDecision(taskId, text, role) });
+      tell: (taskId, role, text) => this.deps.api.resumeAfterCredentialDecision(taskId, text, role),
+      // A person's browser keeps its own answer policy (per site) and what an answer grants (wiki features/browser-extension).
+      policyFor: (source) => this.personBrowser.answerPolicy(source),
+      decided: (record, action, by) => this.personBrowser.decided(record, action, by) });
   }
   private sweepConnections(): void {
     if (!this.githubWebhookSweep && this.deps.githubApp?.retryWebhooks) {
@@ -1822,6 +1842,8 @@ export class Gateway {
       }
       return `preview:${lease.id}`;
     }
+    // The browser extension: its own grant's token, from its own origin (person-browser-routes.ts).
+    if (url.pathname === BROWSER_SOCKET_PATH) return this.personBrowserRoutes.upgradePrincipal(req);
     if (!['/ws', '/ws/terminal', '/ws/review-action'].includes(url.pathname) || !this.sameOriginRequest(req)) return;
     const ticket = url.pathname === '/ws/terminal' ? this.terminalTickets.get(url.searchParams.get('ticket') ?? '') : undefined;
     // A live ticket admits its person while the session that asked for it is
@@ -1854,6 +1876,8 @@ export class Gateway {
     const wssTerm = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
     const wssAction = new WebSocketServer({ noServer: true, maxPayload: 4096 });
     const wssPreview = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
+    // Screenshots and uploads cross it: up to 24 MiB a message.
+    const wssBrowser = new WebSocketServer({ noServer: true, maxPayload: 24 * 1024 * 1024, handleProtocols: PersonBrowserRoutes.handleProtocols });
     // Browsing relays (wiki features/browsing-relay): a person's computer and
     // each task's computer, paired by the hub. Frames carry at most 32 KB of data.
     const wssRelay = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024, perMessageDeflate: false });
@@ -1861,7 +1885,7 @@ export class Gateway {
     let pendingUpgrades = 0;
     const socketCounts = new Map<string, number>();
     server.on('upgrade', (req, socket, head) => {
-      const total = wssEvents.clients.size + wssTerm.clients.size + wssAction.clients.size + wssPreview.clients.size + wssRelay.clients.size;
+      const total = wssEvents.clients.size + wssTerm.clients.size + wssAction.clients.size + wssPreview.clients.size + wssRelay.clients.size + wssBrowser.clients.size;
       if (this.closing || this.deps.runtimeReady?.() === false || pendingUpgrades >= 64 || total + pendingUpgrades >= 1024) {
         socket.destroy(); return;
       }
@@ -1892,7 +1916,8 @@ export class Gateway {
         const onPreviewOrigin = Boolean(configuredPreviewOrigin() && this.requestIsPreviewOrigin(req));
         const wss = onPreviewOrigin || (url.pathname.startsWith('/preview/') && !configuredPreviewOrigin()) ? wssPreview
           : url.pathname === '/ws' ? wssEvents
-          : url.pathname === '/ws/terminal' ? wssTerm : url.pathname === '/ws/review-action' ? wssAction : undefined;
+          : url.pathname === '/ws/terminal' ? wssTerm : url.pathname === '/ws/review-action' ? wssAction
+          : url.pathname === BROWSER_SOCKET_PATH ? wssBrowser : undefined;
         if (!wss) { socket.destroy(); return; }
         socketCounts.set(principal, (socketCounts.get(principal) ?? 0) + 1);
         socket.once('close', () => {
@@ -1915,6 +1940,10 @@ export class Gateway {
     wssAction.on('connection', (ws, req) => {
       ws.on('error', () => {});
       void this.reviewActionStream(ws, req).catch(() => { try { ws.close(); } catch {} });
+    });
+    wssBrowser.on('connection', (ws, req) => {
+      ws.on('error', () => {});
+      this.personBrowserRoutes.connection(ws, req);
     });
     wssPreview.on('connection', (ws, req) => {
       ws.on('error', () => {});
@@ -1983,8 +2012,9 @@ export class Gateway {
           // browser/test connection therefore used to wedge shutdown and leave
           // the Temporal worker/runtime installed. Close clients explicitly,
           // then force any remaining HTTP keep-alive sockets to drain.
+          this.browserHub.close();
           await this.relayHub?.close().catch(() => undefined);
-          for (const wss of [wssEvents, wssTerm, wssAction, wssPreview, wssRelay]) {
+          for (const wss of [wssEvents, wssTerm, wssAction, wssPreview, wssRelay, wssBrowser]) {
             for (const ws of wss.clients) ws.terminate();
           }
           wssRelay.close();
@@ -1992,6 +2022,7 @@ export class Gateway {
           wssTerm.close();
           wssAction.close();
           wssPreview.close();
+          wssBrowser.close();
           await Promise.all([
             new Promise<void>((resolve, reject) => {
               server.close(error => error && (error as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING' ? reject(error) : resolve());
@@ -2332,6 +2363,7 @@ export class Gateway {
     if (p.startsWith('/brand/')) return this.brand(p, res, req);
     // The desktop apps' downloads and update feed (wiki features/desktop-apps).
     if (await serveDesktopDownload(req, res, p, this.desktopReleases)) return;
+    if (serveExtensionDownload(req, res, p)) return;
     if (p === '/app.webmanifest' && req.method === 'GET') return (await this.webManifest(res));
     // A CLI older than this server speaks to is told to update, not left to misread a newer API.
     const cliVersion = cliVersionOf(req.headers['user-agent']);
@@ -3073,6 +3105,8 @@ export class Gateway {
     }
     try {
       if (await this.oauthRoutes.handleApi(req, res, url, { session, record: authRecord, identity: callerIdentity })) return;
+      if (await this.personBrowserRoutes.handleApi(req, res, url, { record: authRecord, identity: callerIdentity, token,
+        json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r, p === '/api/person-browser' ? 16 * 1024 * 1024 : undefined) })) return;
       const sharingSettings = p.match(/^\/api\/(organizations|projects)\/([^/]+)\/conversation-sharing$/);
       if (sharingSettings) {
         const [, scope, id] = sharingSettings;
@@ -13571,6 +13605,8 @@ export class Gateway {
   private async appGrantAuth(bearer: string, projectId?: string, organizationId?: string): Promise<Session | undefined> {
     if (!this.deps.identity) return undefined;
     const grant = await this.appGrants.authenticate(bearer);
+    // The browser extension's tokens open its socket only (person-browser-routes.ts), never the API.
+    if (grant?.kind === 'browser') return undefined;
     const user = grant && await this.deps.identity.userById(grant.userId);
     if (!grant || !user) return undefined;
     if (((await this.deps.paidLaunchSettings?.publicLaunchInfo()) ?? publicLaunchInfo()).paidLaunch && !await this.deps.store.hasSignupAcceptanceAsync(user.id)) return undefined;
