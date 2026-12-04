@@ -1,0 +1,14 @@
+{
+ "source": "#844 (task_mw3b5bifce4382f753): its title rule before f8cc9f70; the Do agent's fix, to-do ticks and open_pr",
+ "kind": "tools",
+ "limit": 900,
+ "mcp": true,
+ "preamble": true,
+ "messages": [
+  "prompt.md"
+ ],
+ "grader": [
+  "../../graders/tools.py",
+  "pr"
+ ]
+}

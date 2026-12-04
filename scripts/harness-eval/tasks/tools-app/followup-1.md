@@ -1,0 +1,1 @@
+The person accepted Gmail (owner@example.com)'s request (“Create a filter in owner@example.com: from:billing@paddle.com → label Billing, skip the inbox?”). Make create_filter on Gmail (owner@example.com) again now with exactly the same arguments: the answer is applied without asking again.
