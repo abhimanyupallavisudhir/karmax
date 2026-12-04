@@ -9,7 +9,7 @@ const assert = require('node:assert/strict');
 
 const items = Array.from({ length: 40 }, (_, i) => ({ id: `vi_${i}`, type: 'login', label: `Service ${i}`, domains: [`s${i}.example`], policy: {} }))
   .concat([{ id: 'vi_staging', type: 'login', label: 'Staging login', username: 'agent@example.test', domains: ['staging.example.test'], policy: {} }]);
-const request = { id: 'vreq_1', taskId: 'task_1', domain: 'staging.example.test', mode: 'use', why: 'sign in', status: 'pending',
+const request = { id: 'vreq_1', taskId: 'task_1', domain: 'staging.example.test', mode: 'use', why: 'sign in', status: 'pending', mayApprove: true, mayDeny: true,
   task: { id: 'task_1', num: 7, title: 'Sign in', projectId: 'project_1' } };
 
 async function open(browser, { settings = false } = {}) {

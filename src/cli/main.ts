@@ -62,6 +62,9 @@ Tasks
   task files [<task>] [path]             A task's files, read-only, from its latest state (live, else as
   task cat [<task>] <path>               last saved, else its branch); never wakes it [--attempt <n>]
   task grep [<task>] <pattern> [path]    … [--offset <line> --limit <lines>] for cat
+  task history [<task>] [words]          Search a task's whole history (messages, steps, every attempt, a fork's
+                                         inherited part); without words its newest [--limit <n>], or --at <ref>
+                                         to read around a hit [--type message|step]
   task status [<task>] [--all]           The task's Status card: Needs you, Answers, Info, the agent's work (also: todo)
   task status show [<task>] <id>         One item in full, its markdown body
   task status add [<task>] <title> [--you|--info]   Add one (default the agent's work) [--body <md>|--body-file <f>]

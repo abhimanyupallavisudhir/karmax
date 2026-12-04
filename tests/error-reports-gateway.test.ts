@@ -43,8 +43,11 @@ describe('error reports through the gateway', () => {
     store = await Store.create(':memory:');
     configureErrorReports(store, { role: 'gateway' });
     ops = await store.createProject('tavya');
-    // Every other API call fails as an unexpected bug would.
+    // Every other API call fails as an unexpected bug would. `engine` is the
+    // API's permission engine, a property the gateway shares, not a call: with
+    // none, the gateway uses the one for its own services.
     const api = new Proxy({
+      engine: undefined,
       getTaskView: async (_token: string, taskId: string) => (await store.getTask(taskId))?.lastView,
       createTask: async (token: string, input: any) => {
         made.push({ token, input });
@@ -229,6 +232,7 @@ describe('reporting a task\'s error from a browser session', () => {
       connectOrganizationNames: () => undefined,
     };
     const api = new Proxy({
+      engine: undefined, // the gateway's permission engine is then the one for its own services
       getTaskView: async (_token: string, taskId: string) => (await store.getTask(taskId))?.lastView,
       createTask: async (_token: string, input: any) => store.createTask({ projectId: input.projectId, title: input.title,
         workflow: 'software-dev', workflowVersion: '1.30.0', params: { prompt: input.prompt, ...input.params } }),

@@ -5,6 +5,7 @@ import type { AuthorizationService } from './authorization.js';
 import { ValidationError } from './errors.js';
 import { NO_DUTIES, type JudgeDuties } from '../domain/judge.js';
 import { organizationJudgeReaching, projectJudge } from './judge.js';
+import { EVERYONE, judgeAvatarCall } from './authz/rules/avatars.js';
 
 /**
  * An Avatar is a task marked Avatar (`params.avatar`, wiki features/avatars):
@@ -28,7 +29,7 @@ export const DEFAULT_AVATAR_CALLERS = ['@project'];
  * logs, error reports), so a prompt injection there reaches the Avatār: off
  * unless chosen, on for an autonomous project's, where nobody else could be
  * asked (wiki features/avatars § Who calls an Avatār). */
-export const EVERYONE = '@everyone';
+export { EVERYONE };
 
 /** The roles a fork can play, as an Avatār's setting lists them ("Forked
  * as"): the main agent, a Responder (or an escalation answered), a Reviewer,
@@ -185,12 +186,8 @@ export async function avatarAuthorizationCapabilities(
  * person's (`Store.taskPersonUserId`); "Everyone" is every task, a person
  * behind it or not. Its own person always may. Groups and teams are resolved
  * live, so a change of membership changes who can call it at once. */
-export async function avatarCallableBy(store: Store, avatar: Pick<Avatar, 'id' | 'ownerUserId' | 'callableBy'>, userId: string | undefined): Promise<boolean> {
-  if (avatar.callableBy.includes(EVERYONE)) return true;
-  if (!userId) return false;
-  if (avatar.ownerUserId === userId) return true;
-  if (!avatar.callableBy.length) return false;
-  return (await store.humanAudience(avatar.id, avatar.callableBy)).includes(userId);
+export async function avatarCallableBy(store: Store, avatar: Pick<Avatar, 'id' | 'name' | 'ownerUserId' | 'callableBy'>, userId: string | undefined): Promise<boolean> {
+  return (await judgeAvatarCall(store, { avatar }, userId)).allow;
 }
 
 /** Why a task acting for `userId` (none: tavya made it for nobody) can't call
@@ -208,8 +205,8 @@ export async function callableAvatar(store: Store, projectId: string, id: string
   userId: string | undefined): Promise<Avatar | undefined> {
   if (!id) return undefined;
   const avatar = (await store.getAvatar(id));
-  if (!avatar || avatar.projectId !== projectId || !(await avatarEnabled(store, avatar))) return undefined;
-  return (await avatarCallableBy(store, avatar, userId)) ? avatar : undefined;
+  if (!avatar || avatar.projectId !== projectId) return undefined;
+  return (await judgeAvatarCall(store, { avatar, projectId, enabled: await avatarEnabled(store, avatar) }, userId)).allow ? avatar : undefined;
 }
 
 /** The Avatar an agent spec forks and may act for: the task it resumes from,

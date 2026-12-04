@@ -213,7 +213,8 @@ describe('Computer defaults', () => {
     const view = { taskId: task.id, workflow: 'software-dev', stage: 'do', status: 'waiting', actions: [], editableParams: ['target'] } as any;
     await store.saveView(task.id, view);
     const editor = (await tokens.mintPrincipal('user:editor', ['task:edit', 'task:read'], project.id)).token;
-    expect((await api.getTaskView(editor, task.id))?.editableParams).toEqual(['target', 'computer']);
+    // Long-running mode is the platform's, switchable on any task until it ends (wiki features/long-running).
+    expect((await api.getTaskView(editor, task.id))?.editableParams).toEqual(['target', 'computer', 'longRunning']);
     updates.length = 0;
     // The old workflow would refuse a patch naming `computer`; it never sees one.
     expect((await api.updateParams(editor, task.id, { computer: { diskGb: 25 } })).applied).toEqual(['computer']);
