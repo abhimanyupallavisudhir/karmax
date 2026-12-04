@@ -1,5 +1,6 @@
 import type { ProjectConfig } from './types.js';
 import { providerFeatures, providerLabel } from './computer-limits.js';
+import { BROWSE_VIA, BROWSE_VIA_DEFAULT, isBrowseVia, type BrowseVia } from './browsing-relay.js';
 
 /**
  * The computer a task runs on — one value, edited as one block wherever an
@@ -33,6 +34,9 @@ export interface ComputerSpec {
    * and moves never pick a dearer machine; with none at or below it the task
    * waits for a machine. A task's own setting only (not a default). */
   maxPriceMicrosPerHour?: number;
+  /** When the agents' browser goes through the task's person's computer (wiki
+   * features/browsing-relay); absent ⇒ inherited, finally `blocked`. */
+  browseVia?: BrowseVia;
 }
 
 /** The provider of a task without a computer (wiki features/computerless-tasks):
@@ -83,7 +87,7 @@ export function isVmWorldProvider(provider: string | undefined): boolean {
 /** What a task may still change once its world exists: the machine's size and
  * how long it sleeps. A different provider, experience or network policy is a
  * different computer, not a resize. */
-export const IN_FLIGHT_COMPUTER_KEYS = ['cpu', 'memoryMb', 'diskGb', 'hibernateAfterDays', 'maxPriceMicrosPerHour'] as const;
+export const IN_FLIGHT_COMPUTER_KEYS = ['cpu', 'memoryMb', 'diskGb', 'hibernateAfterDays', 'maxPriceMicrosPerHour', 'browseVia'] as const;
 
 /** The size karmax's default E2B template is built with. A shape equal to it
  * needs no sized template; anything else does (see `e2b-template.ts`). */
@@ -139,6 +143,10 @@ export function normalizeComputer(raw: unknown): ComputerSpec | undefined {
     if (!(COMPUTE_REGIONS as readonly unknown[]).includes(value.region)) throw new Error(`region must be ${COMPUTE_REGIONS.join(' or ')}`);
     out.region = value.region as ComputeRegion;
   }
+  if (value.browseVia != null && value.browseVia !== '') {
+    if (!isBrowseVia(value.browseVia)) throw new Error(`browsing must be ${BROWSE_VIA.join(', ')}`);
+    out.browseVia = value.browseVia;
+  }
   return Object.keys(out).length ? out : undefined;
 }
 
@@ -155,6 +163,7 @@ export function computerOf(config: Partial<ProjectConfig> | undefined): Computer
   if (config.network) out.network = { ...config.network };
   if (config.region) out.region = config.region;
   if (config.maxPriceMicrosPerHour != null) out.maxPriceMicrosPerHour = config.maxPriceMicrosPerHour;
+  if (config.browseVia) out.browseVia = config.browseVia;
   return out;
 }
 
@@ -175,7 +184,13 @@ export function computerConfig(spec: ComputerSpec | undefined): Partial<ProjectC
   if (spec.network) out.network = { ...spec.network };
   if (spec.region) out.region = spec.region;
   if (spec.maxPriceMicrosPerHour != null) out.maxPriceMicrosPerHour = spec.maxPriceMicrosPerHour;
+  if (spec.browseVia) out.browseVia = spec.browseVia;
   return out;
+}
+
+/** When a task's browser goes through its person's computer, from its effective config. */
+export function browseViaOf(config: Partial<ProjectConfig> | undefined): BrowseVia {
+  return isBrowseVia(config?.browseVia) ? config.browseVia : BROWSE_VIA_DEFAULT;
 }
 
 /** A task without a computer has nowhere to check a repository out: its
