@@ -30,7 +30,7 @@ import { transferResourceChunk } from './resource-transfer.js';
 import { isPullRequestView, proposalCheckouts } from './pr-view.js';
 import { reachesTavya } from './tavya-reach.js';
 import { setupDataNeed } from './data-disk.js';
-import { sizedTaskConfig } from './auto-size.js';
+import { fitAutoFill, sizedTaskConfig } from './auto-size.js';
 import { isPlatformPath, PLATFORM_DIR } from '../domain/changed-files.js';
 
 import type { PortableDelta } from './checkpoint-encoding.js';
@@ -337,14 +337,17 @@ export class WorldCheckpointService {
     const checkpoint = await this.store.getWorldCheckpoint(checkpointId);
     const project = checkpoint ? await this.store.getProject(checkpoint.projectId) : undefined;
     if (!project?.organizationId) return undefined;
-    const config = (await sizedTaskConfig(this.store, project, handle.id)).config;
+    const sized = await sizedTaskConfig(this.store, project, handle.id);
+    const config = sized.config;
     const organizationId = project.organizationId;
     const tavyaNeed = await reachesTavya(this.store, checkpoint!.projectId);
     const dataNeed = await setupDataNeed(this.store, checkpoint!.projectId, checkpointRevisions(checkpoint!));
     const more = { ...(tavyaNeed ? { reachesTavya: tavyaNeed } : {}), ...(dataNeed ? { holdsData: dataNeed } : {}) };
+    // Auto's sizes (its world's own) never keep it off an account that allows less: that one gives its most.
+    const autoNeeds = { ...more, ...(sized.auto ? { auto: sized.auto.dimensions } : {}) };
     const gaveWay = isAnyProvider(config.worldProvider) ? undefined : await this.router!.cannotServe(organizationId, handle.kind, more);
     if (!isAnyProvider(config.worldProvider) && !gaveWay) return undefined;
-    const route = await this.router!.route(organizationId, config, handle.kind, { taskId: handle.id, worldId: handle.id }, more);
+    const route = await this.router!.route(organizationId, config, handle.kind, { taskId: handle.id, worldId: handle.id }, autoNeeds);
     const { value: restored } = await this.router!.run(organizationId, route,
       (candidate, reason) => this.restore(checkpointId, candidate.provider as WorldKind, { ...ambientActivityHooks(), routed: reason }),
       (decision) => this.store.appendEvent({ taskId: handle.id, type: 'world.routed', ts: Date.now(),
@@ -372,10 +375,12 @@ export class WorldCheckpointService {
     const checkpoint = await this.store.getWorldCheckpoint(checkpointId);
     const project = checkpoint ? await this.store.getProject(checkpoint.projectId) : undefined;
     if (!project?.organizationId) return;
-    const config = (await sizedTaskConfig(this.store, project, taskId)).config;
+    const sized = await sizedTaskConfig(this.store, project, taskId);
+    const config = sized.config;
     if (config.maxPriceMicrosPerHour == null) return;
     const dataNeed = await setupDataNeed(this.store, checkpoint!.projectId, checkpointRevisions(checkpoint!));
-    const above = await this.router.aboveCeiling(project.organizationId, provider, config, dataNeed ? { holdsData: dataNeed } : {});
+    const above = await this.router.aboveCeiling(project.organizationId, provider, config,
+      { ...(dataNeed ? { holdsData: dataNeed } : {}), ...(sized.auto ? { auto: sized.auto.dimensions } : {}) });
     if (above) throw above;
   }
 
@@ -386,9 +391,10 @@ export class WorldCheckpointService {
     if (!this.router || await taskProvider(this.store, handle.id)) return false;
     const project = await this.store.getProject(String(handle.meta?.projectId ?? (await this.store.taskProjectIdAsync(handle.id)) ?? ''));
     if (!project?.organizationId) return false;
-    const config = (await sizedTaskConfig(this.store, project, handle.id)).config;
+    const sized = await sizedTaskConfig(this.store, project, handle.id);
+    const config = sized.config;
     if (!isAnyProvider(config.worldProvider)) return false;
-    const needs = computeNeeds(config);
+    const needs = { ...computeNeeds(config), ...(sized.auto ? { auto: sized.auto.dimensions } : {}) };
     const route = rankComputeOptions(needs, await this.router.options(project.organizationId, needs));
     return route.candidates.some((candidate) => candidate.provider !== handle.kind && !candidate.doubt);
   }
@@ -426,7 +432,11 @@ export class WorldCheckpointService {
     // away (or the reason it went away) applies to the restored machine.
     // Auto's sizes are the ones its world was given, raised by a bump when it
     // ran out of memory (auto-size.ts): history never resizes a running task.
-    const sized = await sizedTaskConfig(this.store, project, checkpoint.worldId);
+    const unfitted = await sizedTaskConfig(this.store, project, checkpoint.worldId);
+    const selected = provider ?? unfitted.config.worldProvider ?? 'worktree';
+    // On the account it comes back on, each size Auto chose is at most what
+    // that account allows (a move, or "Any" routing it elsewhere), as createWorld fits it.
+    const sized = unfitted.auto && this.router ? fitAutoFill(unfitted, await this.router.limits(project.organizationId, selected)) : unfitted;
     const executionConfig = sized.config;
     // Read (and verify) the manifest before provisioning a billable sandbox.
     const delta = await this.deltaFiles(checkpoint, project.organizationId);
@@ -448,7 +458,6 @@ export class WorldCheckpointService {
     const organizationRepositories = (await this.store.listRepositories(project.organizationId));
     const repositories = (await __asyncCollections.map(checkpoint.repos, async (repo, index) => (await this.store.getRepository(repo.repositoryId))
       ?? organizationRepositories.find((candidate) => sameRepository(candidate.sshUrl, sources[index]!))));
-    const selected = provider ?? executionConfig.worldProvider ?? 'worktree';
     const remote = this.worlds.get(selected).capabilities?.remote === true;
     // A disk that holds the project data it restores (data-disk.ts), as createWorld asks.
     const revisions = checkpointRevisions(checkpoint);

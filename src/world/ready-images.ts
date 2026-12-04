@@ -3,7 +3,7 @@ import type { Store } from '../store/db.js';
 import type { ProjectEnvironmentSpec, Repository } from '../domain/types.js';
 import { isAnyProvider, machineShape, describeMachine, type MachineShape } from '../domain/computer.js';
 import { computerLimits, diskHolding, providerDefaults, readyImageFit, type ComputerLimits } from '../domain/computer-limits.js';
-import { MANAGED_COMPUTE, anyLimits } from './connections.js';
+import { MANAGED_COMPUTE } from './connections.js';
 import {
   READY_IMAGE_ACTIVE_MS, READY_IMAGE_BUILD_LIMIT_MS, READY_IMAGE_BUILD_STALE_MS, READY_IMAGE_HISTORY, READY_IMAGE_MAX_AGE_MS,
   buildOfBuilder, builderTaskId, dependencyHashCommand, describeAge, imageInputsDigest, materialDataChange, readyImageBuildOf,
@@ -244,10 +244,11 @@ export class ReadyImages {
     const project = await this.deps.store.getProject(projectId);
     if (!project) throw new Error('project not found');
     const config = await this.deps.store.effectiveProjectConfig(project);
-    const asked = isAnyProvider(config.worldProvider) ? config.worldProvider! : provider;
     const organizationId = project.organizationId ?? 'org_personal';
+    // On `provider`'s account, as a task's world there gets it: Auto's sizes
+    // at most what that account allows (createWorld's fitAutoFill), "Any" or not.
     const filled = await fillAutoSize(this.deps.store, { project, taskId: '', config: { ...config, worldProvider: provider },
-      ...(this.deps.limits ? { limits: () => this.deps.limits!(organizationId, asked) } : {}) });
+      ...(this.deps.limits ? { limits: () => this.deps.limits!(organizationId, provider) } : {}) });
     const need = await setupDataNeed(this.deps.store, projectId);
     const shape = machineShape(filled.config);
     // An image whose disk is a floor (Agent37) records the disk it was built on, chosen or not.
@@ -555,16 +556,15 @@ function quote(value: string): string { return `'${value.replace(/'/g, `'\\''`)}
 /** The service as a process builds it (main.ts, the activity worker): limits as world setup reads them (autoSizeLimits in core.ts). */
 export function readyImagesFor(deps: { store: Store; worlds: WorldRegistry; resources?: ReadyImagesDeps['resources'];
   githubApp?: { repositoryCloneToken(repository: Repository): Promise<string> };
-  providerConnections?: { list?(organizationId: string): Promise<Array<{ enabled: boolean; credentialConfigured: boolean;
-    limits: ComputerLimits & { source?: import('../domain/computer-limits.js').EffectiveComputerLimits['source'] } }>> };
+  providerConnections?: { limits?(organizationId: string, provider: string): Promise<ComputerLimits> };
   log?: (line: string) => void }): ReadyImages {
   return new ReadyImages({ store: deps.store, worlds: deps.worlds, resources: deps.resources, log: deps.log,
     cloneCredentials: readyImageCloneCredentials({ store: deps.store, githubApp: deps.githubApp }),
     limits: async (organizationId, kind) => {
-      if (isAnyProvider(kind)) {
-        const list = deps.providerConnections?.list;
-        return list ? anyLimits((await list(organizationId)).filter((view) => view.enabled && view.credentialConfigured)) : undefined;
-      }
+      // Called as a method: the caps its account is judged by (WorldProviderConnectionService.limits).
+      const connections = deps.providerConnections;
+      if (connections?.limits) return connections.limits(organizationId, kind);
+      if (isAnyProvider(kind)) return undefined;
       const connection = await deps.store.getWorldProviderConnection(organizationId, kind).catch(() => undefined)
         ?? await deps.store.getWorldProviderConnection(MANAGED_COMPUTE, kind).catch(() => undefined);
       return computerLimits(kind, connection?.measuredLimits, connection?.config.limits);

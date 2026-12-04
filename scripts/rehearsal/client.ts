@@ -168,8 +168,13 @@ async function view(session: Session, taskId: string): Promise<JsonObject> {
   return obj(await session.call('GET', `/api/tasks/${taskId}`));
 }
 
-const describeView = (task: JsonObject) =>
-  `stage=${str(task.stage)} status=${str(task.status)} waitingFor=${str(obj(task.waitingFor).kind) || '-'}`;
+// What a stuck task waits on, and why: a blocked one carries its error, a
+// wait its own words (a setup failure handed to a person says nothing else).
+const describeView = (task: JsonObject) => {
+  const waiting = obj(task.waitingFor);
+  const why = [str(waiting.summary), str(waiting.detail), str(task.error)].filter(Boolean).map((text) => text.slice(0, 600));
+  return `stage=${str(task.stage)} status=${str(task.status)} waitingFor=${str(waiting.kind) || '-'}${why.length ? ` — ${[...new Set(why)].join(' | ')}` : ''}`;
+};
 
 async function settle(session: Session, taskId: string, what: string, wanted: (task: JsonObject) => boolean,
   timeoutMs = 180_000): Promise<JsonObject> {
@@ -193,10 +198,15 @@ const parkedForInput = (task: JsonObject) => str(task.stage) === 'do' && str(tas
 // template bakes in and the rehearsal's sandbox image does not.
 const mockAgentSpec = { provider: 'mock', mcpConnections: [] };
 const mockAgent = { 'agent:do': mockAgentSpec };
+// Each task names its disk: the stand-in's sandboxes are containers that see
+// the runner's whole disk, so Auto (wiki features/auto-computers) would size
+// the next task from tens of GB "used" and ask E2B for more than its 22 GB
+// (production's E2B sandboxes are 22 GB, which is what they ask for here).
+const seedParams = { ...mockAgent, computer: { diskGb: 22 } };
 
 async function createTask(session: Session, projectId: string, title: string, prompt: string, extra: JsonObject = {}): Promise<string> {
   const task = obj(await session.call('POST', `/api/projects/${projectId}/tasks`,
-    { title, prompt, params: mockAgent, ...extra }));
+    { title, prompt, params: seedParams, ...extra }));
   const id = str(task.id);
   if (!id) throw new Error(`creating "${title}" returned no id: ${JSON.stringify(task)}`);
   console.log(`  task ${id} "${title}"`);

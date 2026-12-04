@@ -40,8 +40,9 @@ import { ServiceError, WorkflowNotFoundError, WorkflowUpdateFailedError, isGrpcS
 import { Context as activityContext } from '@temporalio/activity';
 import { ApplicationFailure } from '@temporalio/common';
 import { COMPUTE_HOLD, computeCredit, creditsUrl, holdManagedCompute, outOfCompute, type ComputeHoldRequest } from '../world/managed-compute.js';
-import { MANAGED_COMPUTE, anyLimits, type ComputerFitSpec } from '../world/connections.js';
-import { autoBumpNotice, bumpAutoSize, fillAutoSize, sizedTaskConfig } from '../world/auto-size.js';
+import { MANAGED_COMPUTE, type ComputerFitSpec } from '../world/connections.js';
+import { autoBumpNotice, bumpAutoSize, fillAutoSize, fitAutoFill, sizedTaskConfig } from '../world/auto-size.js';
+import type { AutoSizeMeta } from '../domain/auto-size.js';
 import { recordWorldUsage } from '../store/world-usage.js';
 import { capacityCause, ComputeRouter, type RouterConnections } from '../world/compute-router.js';
 import { accountKey, dequeue, enqueue, wakeFullKey } from '../world/compute-queue.js';
@@ -966,14 +967,15 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     return computerLimits(kind, connection?.measuredLimits, connection?.config.limits);
   }
 
-  /** What Auto may give a computer on `kind`: the account's limits, or for
-   * "Any" the largest any reachable account allows (auto-size.ts). */
+  /** What Auto may give a computer on `kind`: the caps its account is judged
+   * by (WorldProviderConnectionService.limits, which assertFits and "Any"'s
+   * router use), or for "Any" each size's most on some reachable account
+   * (auto-size.ts). Called as a method: a detached `list` lost its `this`,
+   * threw, and left every "Any" task unbounded (#1202's rehearsal). */
   async function autoSizeLimits(organizationId: string, kind: string): Promise<ComputerLimits | undefined> {
-    if (isAnyProvider(kind)) {
-      const list = deps.providerConnections?.list;
-      return list ? anyLimits((await list(organizationId)).filter((view) => view.enabled && view.credentialConfigured)) : undefined;
-    }
-    return accountLimits(organizationId, kind);
+    const connections = deps.providerConnections;
+    if (connections?.limits) return connections.limits(organizationId, kind);
+    return isAnyProvider(kind) ? undefined : accountLimits(organizationId, kind);
   }
   const organizationId0 = (project: { organizationId?: string }) => project.organizationId ?? 'org_personal';
 
@@ -2732,11 +2734,15 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         gaveWay = await servedHere({ holdsData: dataNeed });
         if (gaveWay) routed = true;
       }
-      /** The task's Computer on `kind`, its disk large enough for the data. */
-      const sizedFor = (kind: WorldKind): typeof executionConfig => {
-        const diskGb = diskHolding(kind, executionConfig?.resources?.diskGb, dataNeed?.diskGb);
-        return !executionConfig || diskGb === executionConfig.resources?.diskGb ? executionConfig
-          : { ...executionConfig, resources: { ...executionConfig.resources, diskGb } };
+      /** The task's Computer on `kind`'s account: each size Auto chose at
+       * most what that account allows (fitAutoFill), never a reason to refuse it. */
+      const fittedFor = async (kind: WorldKind): Promise<{ config: typeof executionConfig; auto?: AutoSizeMeta }> =>
+        autoSized?.auto ? fitAutoFill(autoSized, await autoSizeLimits(organizationId, kind)) : { config: executionConfig };
+      /** `config` (the task's Computer on `kind`), its disk large enough for the data. */
+      const sizedFor = (kind: WorldKind, config: typeof executionConfig = executionConfig): typeof executionConfig => {
+        const diskGb = diskHolding(kind, config?.resources?.diskGb, dataNeed?.diskGb);
+        return !config || diskGb === config.resources?.diskGb ? config
+          : { ...config, resources: { ...config.resources, diskGb } };
       };
       const githubIsAuthority = remotePolicyOf(executionConfig) === 'pr';
       // Remote providers always need a network transport. Local PR worlds also
@@ -2873,7 +2879,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       }
       const provisionOn = async (kind: WorldKind, routedReason?: string): Promise<WorldHandle> => {
         startCancellationHeartbeat(kind);
-        const sized = sizedFor(kind);
+        const fitted = await fittedFor(kind);
+        const sized = sizedFor(kind, fitted.config);
         const environmentSelection = projectId
           ? (await selectProjectEnvironment(store, projectId, kind, executionConfig?.environment, forkCheckpoint?.environment, sized?.resources))
           : { built: false, environment: executionConfig?.environment };
@@ -3022,10 +3029,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             // when the task's Computer later asks for another (src/world/runners.ts).
             // The Computer as asked, not as sized for the data: the sweep must
             // not take a disk raised for the data for a change of size.
-            if (remote && executionConfig) world.handle.meta = { ...world.handle.meta, computer: machineShape(executionConfig) };
-            if (remote && autoSized?.auto) {
-              world.handle.meta = { ...world.handle.meta, autoSize: autoSized.auto };
-              (await record(args.taskId, 'world.auto-sized', { ...autoSized.auto, machine: machineShape(executionConfig) }));
+            if (remote && fitted.config) world.handle.meta = { ...world.handle.meta, computer: machineShape(fitted.config) };
+            if (remote && fitted.auto) {
+              world.handle.meta = { ...world.handle.meta, autoSize: fitted.auto };
+              (await record(args.taskId, 'world.auto-sized', { ...fitted.auto, machine: machineShape(fitted.config) }));
             }
             // Where "Any" put it and why: the task page and the World prompt say so.
             if (routedReason) world.handle.meta = { ...world.handle.meta, routed: routedReason };
@@ -3089,7 +3096,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // (wiki features/compute-routing § Quote).
         const above = remote && executionConfig?.maxPriceMicrosPerHour != null && deps.providerConnections?.list && deps.providerConnections.managedConnections
           ? await new ComputeRouter(store, deps.providerConnections as RouterConnections).aboveCeiling(organizationId, kind, sizedFor(kind),
-            tavyaNeed ? { reachesTavya: tavyaNeed } : {}) : undefined;
+            { ...(tavyaNeed ? { reachesTavya: tavyaNeed } : {}), ...(autoSized?.auto ? { auto: autoSized.auto.dimensions } : {}) }) : undefined;
         if (above) { stopCancellationHeartbeat(); throw capacityFailure(above)!; }
         // A named provider: its own refusal queues the task for that account,
         // as admission's does (account-room.ts); a machine takes it off.
@@ -3100,7 +3107,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         } catch (error) {
           if (capacityCause(error)?.name === 'ProviderCapacityFull' && remote) {
             const funding = await deps.providerConnections?.funding?.(organizationId, kind).catch(() => undefined);
-            const shape = machineShape(sizedFor(kind));
+            const shape = machineShape(sizedFor(kind, (await fittedFor(kind)).config));
             await enqueue(store, { taskId: args.taskId, organizationId, account: accountKey(funding === 'managed' ? MANAGED_COMPUTE : organizationId, kind),
               ...(shape.cpu !== undefined ? { cpu: shape.cpu } : {}), ...(shape.diskGb !== undefined ? { diskGb: shape.diskGb } : {}) }).catch(() => undefined);
           }
@@ -3113,7 +3120,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         ? new ComputeRouter(store, deps.providerConnections as RouterConnections) : undefined;
       if (!router || !project) throw new Error('provider "Any" needs a project and connected computers');
       const route = await router.route(organizationId, executionConfig, undefined, { taskId: args.taskId, worldId: args.taskId },
-        { ...(tavyaNeed ? { reachesTavya: tavyaNeed } : {}), ...(dataNeed ? { holdsData: dataNeed } : {}) });
+        { ...(tavyaNeed ? { reachesTavya: tavyaNeed } : {}), ...(dataNeed ? { holdsData: dataNeed } : {}),
+          ...(autoSized?.auto ? { auto: autoSized.auto.dimensions } : {}) });
       const instead = gaveWay ? `${providerLabel(kind)}, the default, ${gaveWay.includes(DISK_CANNOT_HOLD_DATA)
         ? DISK_CANNOT_HOLD_DATA : `can't reach ${BRAND}`}` : undefined;
       try {
@@ -4408,7 +4416,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       }
       // What people changed on the task's to-do list since the agent was last
       // told: a quiet note on the newest message it has not read, never a wake
-      // of its own (wiki features/task-todos). Read once: a retried attempt
+      // of its own (wiki features/task-status). Read once: a retried attempt
       // resumes a session that already has it.
       if (args.role === 'do' && !resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
         const notice = await new TaskTodos(store).takeNotice(args.taskId).catch(() => undefined);
@@ -4971,7 +4979,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const withNotes = (prompt: string, text: string | undefined) => notesPin ? prompt.replace(NOTES_MARKER, text ?? notesPin.section(undefined)) : prompt;
         let pinnedText = notesPin ? await pinnedNotes(store, conversationTaskId, speaker, session) : undefined;
         if (longRunningPlan?.reason) {
-          // One short step for the old session to bring its Notes and the to-do list up to date.
+          // One short step for the old session to bring its Notes and the Status card up to date.
           if (longRunningPlan.upkeep && session) {
             const upkeep = await runRuntimeTurn({ version: KARMAX_RUNTIME_PROTOCOL, input: { ...turnInput,
               systemPrompt: withNotes(turnInput.systemPrompt, pinnedText ?? notesPin?.section(await notesPin.read())),
@@ -4995,7 +5003,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           // The conversation's marker where the new session began (one thread for people).
           (await record(args.taskId, 'agent.activity', { id: 'session-renewed', kind: 'status', phase: 'completed',
             title: SESSION_RENEWED_TITLES[longRunningPlan.reason],
-            detail: `Fresh session ${longRunningPlan.number}: it starts from the agent's Notes, the to-do list, the last exchanges word for word and the new messages${
+            detail: `Fresh session ${longRunningPlan.number}: it starts from the agent's Notes, the Status card, the last exchanges word for word and the new messages${
               previousMeter?.contextTokens ? ` (the last session held about ${Math.round(previousMeter.contextTokens / 1000)}k tokens)` : ''}.`,
             role: args.role, ...(sharedConversation ? { participant: speaker } : {}), attempt: activityAttempt, workflowRunId,
             ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) }));
