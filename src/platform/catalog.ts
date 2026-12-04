@@ -12,6 +12,7 @@ import { EXPLANATIONS_ENABLED } from '../config/features.js';
 export const ACTIONS_REPOSITORY = 'Repository id, name, or owner/name: of this task’s project, or of any other project you are authorized in. Omit it only when this task’s project has exactly one.';
 
 export const PLATFORM_API_CATALOG = {
+  glossary: 'What tavya’s words mean, one sentence each (Avatār, Responder, repeatable task, data, …): GET /docs/glossary.md, public. The console’s ⓘ tips and `tavya glossary` say the same; the API’s names for each are under “Also”.',
   note: 'Every route is authenticated and capability checked. Identity requirements are independent: personal operations require an authority-verified user subject and accept secure task-agent delegation. Administrative operations accept any actor with sufficient scoped capabilities. Colon-prefixed names are path parameters.',
   authorizationParity: 'The same authorization level and scope permit the same operations for humans and agents. All declared agent roles preserve the selected task grant. Account ownership and workflow-stage validation apply independently of actor type.',
   identityRequirements: {
@@ -248,7 +249,7 @@ export const PLATFORM_API_CATALOG = {
     'POST /api/repository-access-requests/:id/resolve?organizationId= (a routed person who is still an admin of the repository on GitHub: body {action: approve|deny|dismiss}; dismiss only silences the request; approve adds the creator as a collaborator with write access, accepts the invitation as them and retries the task)',
     'POST /api/authorization/escalation-targets?projectId= (who can grant a package; body {authorization}; answers missingCapabilities, eligible users/teams/Avatārs/groups and `summon`)',
     'GET|POST /api/authorization-requests (GET by taskId: a pending one has `ask` {question, detail}, what it grants in words; POST ?projectId= body {target: {kind: task, taskId, participant?, queueAfterApproval?}, authorization, audience, reason?} routes an over-authorization request; only the task creator — the person, or the agent whose task created it)',
-    'POST /api/authorization-requests/:id/resolve?organizationId= (routed user delegate or authorizer Avatar: body {action: approve|deny|dismiss}; dismiss only silences the request)',
+    'POST /api/authorization-requests/:id/resolve?organizationId= (routed user delegate or authorizer Avatār: body {action: approve|deny|dismiss}; dismiss only silences the request)',
     'POST /api/agent/collaboration/request',
   ],
   conversations: [

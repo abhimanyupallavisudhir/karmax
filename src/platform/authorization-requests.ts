@@ -80,7 +80,7 @@ export class AuthorizationRequests {
     const recipients = [...new Set(input.recipients.map(String).filter(Boolean))];
     const avatarRecipients = [...new Set((input.avatarRecipients ?? []).map(String).filter(Boolean))];
     if (!audience.length || (!recipients.length && !avatarRecipients.length))
-      throw new Error('choose at least one eligible person, team, or Avatar');
+      throw new Error('choose at least one eligible person, team, or Avatār');
     const all = (await this.requests());
     const keyOf = (target: AuthorizationRequestTarget) => `task:${target.taskId}${target.participant ? `#${target.participant}` : ''}`;
     const existing = all.find((request) => request.status === 'pending' && keyOf(request.target) === keyOf(input.target));

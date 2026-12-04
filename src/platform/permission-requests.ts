@@ -246,7 +246,7 @@ export class PermissionRequests {
     const avatarRecipients = [...new Set((input.avatarRecipients ?? []).map(String).filter(Boolean))];
     const taskRecipients = [...new Set((input.taskRecipients ?? []).map(String).filter(Boolean))];
     if (!audience.length || (!recipients.length && !avatarRecipients.length && !taskRecipients.length))
-      throw new Error('choose at least one task, person, team, or Avatar');
+      throw new Error('choose at least one task, person, team, or Avatār');
     const reason = String(input.reason).trim();
     if (!reason) throw new Error('reason is required');
     if ([...reason].length > 4_000) throw new Error('reason must be at most 4000 characters');
@@ -320,7 +320,7 @@ export class PermissionRequests {
       const request = (await this.lockedRequest(id));
       if (!request) throw new Error(`no permission request ${id}`);
       if (request.status !== 'pending') throw new ConflictError(`request ${id} is already ${request.status}`);
-      if (!input.recipients.length && !input.avatarRecipients.length) throw new Error('choose at least one person, team, or Avatar');
+      if (!input.recipients.length && !input.avatarRecipients.length) throw new Error('choose at least one person, team, or Avatār');
       request.audience = [...new Set([...request.audience, ...input.audience])];
       request.recipients = [...new Set(input.recipients)];
       request.avatarRecipients = [...new Set(input.avatarRecipients)];

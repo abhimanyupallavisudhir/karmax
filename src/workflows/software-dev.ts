@@ -5886,7 +5886,7 @@ Inspect the complete current diff and specifically compare its delta from the re
       let checkedEpoch = connectionEpoch;
       while (await core.pendingServiceConnections(taskId) && !cancelled && !mainUnread()) {
         status = 'waiting';
-        waitingFor = { kind: 'human', detail: 'Connect the requested app in Approval Requests to continue.' };
+        waitingFor = { kind: 'human', detail: 'Connect the requested app in Approval requests to continue.' };
         openPrInert = true;
         await publish();
         const epoch = checkedEpoch;

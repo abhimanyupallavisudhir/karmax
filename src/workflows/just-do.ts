@@ -443,7 +443,7 @@ async function justDoImpl(
       let checkedEpoch = connectionEpoch;
       while (await core.pendingServiceConnections(taskId) && !cancelled && msgs.length === seen) {
         status = 'waiting';
-        waitingFor = { kind: 'human', detail: 'Connect the requested app in Approval Requests to continue.' };
+        waitingFor = { kind: 'human', detail: 'Connect the requested app in Approval requests to continue.' };
         await publish();
         const epoch = checkedEpoch;
         if (patched('service-connections-signal-wait-v1')) await condition(() => cancelled || msgs.length > seen || connectionEpoch !== epoch);

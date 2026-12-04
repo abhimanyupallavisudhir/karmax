@@ -100,7 +100,7 @@ ok(!html.includes('need not text-match'), 'the linked workflow transcript copy i
 ok(entries.find((e) => e.activity?.id === 'reply')?.messageId === 'a1', 'an answer drawn from its step stands for its transcript message');
 ok(!entries.find((e) => e.activity?.id === 'cmd')?.messageId, 'a step that is no message is not bookmarkable');
 global.ICON.bookmark = '<svg data-icon="bookmark"></svg>';
-global.BOOKMARK_TIP = 'Bookmark';
+global.conceptText = () => 'pins it for everyone on this task';
 const markView = { taskId: 'task-1', mayBookmark: true, bookmarks: [{ messageId: 'a1', role: 'do', at: 2, createdByLabel: 'Ann' }] };
 const marked = entries.map((entry) => renderConversationEntry(entry, markView)).join('');
 ok(/class="msg agent bookmarked" data-message-id="a1"/.test(marked), 'the bookmarked answer carries its mark and its message id');

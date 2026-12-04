@@ -141,7 +141,7 @@ const stage = (t: SearchTask) => t.lastView?.stage ?? (restingAvatar(t) ? 'avata
 const lc = (s: unknown) => String(s ?? '').toLowerCase();
 
 const STATUS_OPTIONS: FieldOption[] = [
-  { value: 'armed', label: 'Armed (waiting for trigger)' },
+  { value: 'armed', label: 'Waiting for trigger' },
   { value: 'active', label: 'Active' },
   { value: 'waiting', label: 'Waiting' },
   { value: 'blocked', label: 'Blocked' },
@@ -178,11 +178,11 @@ export const FACET_OPTIONS: FieldOption[] = [
   { value: 'my-review', label: 'Needs my review' },
   // ── trigger / schedule / series facets (dependencies, cron, repeatable) ──
   { value: 'triggered', label: 'Has a trigger' },
-  { value: 'armed', label: 'Armed (waiting for a trigger)' },
+  { value: 'armed', label: 'Waiting for trigger' },
   { value: 'scheduled', label: 'Scheduled (cron / one-shot)' },
   { value: 'recurring', label: 'Recurring (cron or repeatable)' },
   { value: 'blocked-on-deps', label: 'Waiting on a dependency' },
-  { value: 'series', label: 'Repeatable (template)' },
+  { value: 'series', label: 'Repeatable task' },
   { value: 'run', label: 'A run of a repeatable task' },
   { value: 'folded', label: 'Folded (a sub-task or run with nothing for you)' },
 ];
