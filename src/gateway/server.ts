@@ -84,6 +84,7 @@ import { projectSettingsFor, globalSettingsFor, settingsToProjectConfig, resolve
 import { defaultProvider } from '../agent/adapters.js';
 import { exportLocalOpenCodeSession } from '../agent/fork-at.js';
 import { hostAcpSessionFile, readHostAcpSession } from '../agent/remote-acp.js';
+import { isMessagesSession } from '../agent/messages-session.js';
 import { validAcpSessionId } from '../agent/remote-process.js';
 import { findProviderSession } from '../agent/fork.js';
 import { localCodexFiles } from '../agent/codex-history-files.js';
@@ -691,7 +692,9 @@ async function storedConversationSession(store: Store, taskId: string, intentId:
     metadataProvider = downloadableProvider(meta.provider);
   } catch { /* legacy metadata can be incomplete or malformed */ }
   const hinted = downloadableProvider(providerHint);
-  if (!id) return { provider: hinted ?? metadataProvider, home };
+  // The Messages API loop's own session (an API key) is no Claude Code
+  // session: its download is the conversation's export, as before it was kept.
+  if (!id || isMessagesSession(id)) return { provider: hinted ?? metadataProvider, home };
   // A record moved to the object store is fetched back to be read, but only
   // looked up to say whether it can be (wiki features/agent-history-archive).
   if (metadataOnly) {
