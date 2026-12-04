@@ -16,6 +16,7 @@ import { acpSessionDigestFile, installMemoryGuard, isControlPlaneAuth, prepareRe
   remoteAuthProjection, validAcpSessionId, type RemoteAcpHome } from './remote-process.js';
 import { fileSessions, sandboxLoginFiles, sessionFiles, validSessionFilesExport } from './acp-harnesses.js';
 import { openCodeDependencyMark } from './opencode-dependencies.js';
+import { FREEHAND_REMOTE_ASSETS, freehandAssets } from './freehand-install.js';
 
 /**
  * ACP harnesses (OpenCode) in a cloud sandbox (E2B, Daytona) — SPEC §7.3, wiki
@@ -152,11 +153,13 @@ export interface RemoteAcpTurn {
  * the relay and control child, the system prompt and, when the sandbox lacks
  * it, the session the turn resumes or forks. */
 export async function prepareRemoteAcpTurn(world: World, opts: { provider: Provider; localHome?: string; session?: string;
-  systemPrompt: string; controlTools?: ToolSchema[]; onStartupStep?: (step: string) => Promise<void> | void }): Promise<RemoteAcpTurn> {
+  systemPrompt: string; controlTools?: ToolSchema[]; onStartupStep?: (step: string) => Promise<void> | void;
+  /** The home, relative to the world root, when not the login's or the shared API-key one (Freehand's, per agent). */
+  home?: string }): Promise<RemoteAcpTurn> {
   if (!world.writeFileBuffer) throw new Error('remote world cannot receive agent files');
   const write = world.writeFileBuffer.bind(world);
   await opts.onStartupStep?.('prepare-runtime');
-  const relative = remoteAcpHomeRelative(opts.provider, opts.localHome);
+  const relative = opts.home ?? remoteAcpHomeRelative(opts.provider, opts.localHome);
   const home = await prepareRemoteAcpHome(world, opts.provider, relative, opts.session);
   await opts.onStartupStep?.('prepare-config');
   const turnRelative = `${relative}/karmax-turn/${crypto.randomUUID()}`;
@@ -171,6 +174,8 @@ export async function prepareRemoteAcpTurn(world: World, opts: { provider: Provi
     { relative: `${turnRelative}/system-prompt.md`, content: Buffer.from(opts.systemPrompt) },
     ...(opts.controlTools ? [{ relative: `${turnRelative}/control-tools.json`, content: Buffer.from(JSON.stringify(opts.controlTools)) }] : []),
     ...(fileSessions(opts.provider) ? [{ relative: SESSION_FILES_SCRIPT, content: sessionFilesSource() }] : []),
+    // What the launcher installs Freehand from (freehand-install.ts).
+    ...(opts.provider === 'freehand' ? freehandAssets().map((asset) => ({ relative: `${FREEHAND_REMOTE_ASSETS}/${asset.name}`, content: asset.content })) : []),
     ...homeFiles(opts.provider, opts.localHome).map((file) => ({
       relative: `${relative}/${file.relative}`,
       content: isControlPlaneAuth(opts.provider, file.relative) ? remoteAuthProjection(opts.provider, file.relative, file.content) : file.content,

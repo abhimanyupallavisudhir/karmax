@@ -30,13 +30,17 @@ export interface SessionFiles {
 const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /** Whether a harness's sessions are files of its own (Kimi Code, Antigravity). */
-export const fileSessions = (provider: Provider) => provider === 'kimi' || provider === 'antigravity';
+export const fileSessions = (provider: Provider) => provider === 'kimi' || provider === 'antigravity' || provider === 'freehand';
 
 /** The files of one session of a file-session harness. */
 export function sessionFiles(provider: Provider, session: string): SessionFiles | undefined {
   const id = escapeRegExp(session);
   if (provider === 'kimi')
     return { paths: [`sessions/*/${session}`], pattern: `^sessions/w[dm]_[A-Za-z0-9._-]{1,200}/${id}/[^\\0]+$` };
+  // Freehand (freehand.ts): a session is its directory; its lock is the
+  // running process's, never carried to another home.
+  if (provider === 'freehand')
+    return { paths: [`sessions/${session}`], pattern: `^sessions/${id}/(?!\\.state/session\\.lock$)[^\\0]+$` };
   if (provider === 'antigravity') {
     const base = 'gemini/antigravity-cli';
     return {

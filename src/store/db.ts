@@ -5885,6 +5885,12 @@ export class Store {
     });
   }
 
+  /** The tasks a person follows (their own, the ones they were added to), newest first. */
+  async subscribedTaskIds(userId: string, limit = 200): Promise<string[]> {
+    return ((await this.db.prepare('SELECT taskId FROM task_subscribers WHERE principalKey=? ORDER BY createdAt DESC LIMIT ?')
+      .all(`user:${userId}`, Math.max(1, Math.min(limit, 1000)))) as Array<{ taskId: unknown }>).map((r) => String(r.taskId));
+  }
+
   async subscribersFor(taskId: string): Promise<PrincipalRef[]> {
     return ((await this.db.prepare('SELECT principal FROM task_subscribers WHERE taskId=? ORDER BY createdAt, rowid').all(taskId)) as any[])
       .map((r) => JSON.parse(r.principal));
