@@ -1425,10 +1425,14 @@ export class KarmaxApi {
   }
 
   private async require(token: string, tool: string, scope?: { projectId?: string; taskId?: string; organizationId?: string }) {
-    const cap = TOOL_CAPABILITY[tool] ?? tool;
-    const r = (await this.authz.check(token, cap, scope));
-    if (!r.ok) throw new CapabilityError(r.reason ?? `denied: ${cap}`);
+    const r = await this.checkTool(token, tool, scope);
+    if (!r.ok) throw new CapabilityError(r.reason ?? `denied: ${TOOL_CAPABILITY[tool] ?? tool}`);
     return r.record!;
+  }
+
+  /** `require`'s check, answered instead of thrown (a flag the console shows a control by). */
+  private checkTool(token: string, tool: string, scope?: { projectId?: string; taskId?: string; organizationId?: string }) {
+    return this.authz.check(token, TOOL_CAPABILITY[tool] ?? tool, scope);
   }
 
   /** Only operations that act on the calling task may infer their object scope. */
@@ -9911,12 +9915,20 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
   }
 
   // `/api/templates/:id` names no scope: the template's own decides.
+  private templateScope(template: TaskTemplate | undefined) {
+    return template?.projectId ? { projectId: template.projectId } : { organizationId: template?.organizationId ?? '' };
+  }
   private async requireTemplateScope(token: string, id: string): Promise<TaskTemplate> {
     const template = (await this.deps.store.getTaskTemplate(id));
-    (await this.require(token, 'manage_template', template?.projectId ? { projectId: template.projectId }
-      : { organizationId: template?.organizationId ?? '' }));
+    (await this.require(token, 'manage_template', this.templateScope(template)));
     if (!template) throw new NotFoundError(`no such template ${id}`);
     return template;
+  }
+
+  /** Whether `updateTemplate` / `deleteTemplate` would let `token` change template `id` (the console's Edit and Delete). */
+  async mayManageTemplate(token: string, id: string): Promise<boolean> {
+    const template = (await this.deps.store.getTaskTemplate(id));
+    return !!template && (await this.checkTool(token, 'manage_template', this.templateScope(template))).ok;
   }
 
   /** Renames a template, and with `workflow`/`params` replaces its contents as a whole. */
