@@ -13,10 +13,10 @@ const items = [
 ];
 const task = { id: 'task_1', num: 7, title: 'Sign in', projectId: 'project_1' };
 const requests = [
-  { id: 'vreq_reveal', taskId: 'task_1', itemId: 'vi_login', mode: 'reveal', why: 'paste the key', status: 'pending', task },
-  { id: 'vreq_use', taskId: 'task_1', itemId: 'vi_login', mode: 'use', why: 'sign in', status: 'pending', task },
-  { id: 'vreq_passkey', taskId: 'task_1', itemId: 'vi_passkey', mode: 'use', why: 'sign in', status: 'pending', task },
-  { id: 'vreq_reset', taskId: 'task_1', itemId: 'vi_login', mode: 'use', kind: 'reset', why: 'rejected', status: 'pending', task },
+  { id: 'vreq_reveal', taskId: 'task_1', itemId: 'vi_login', mode: 'reveal', why: 'paste the key', status: 'pending', mayApprove: true, mayDeny: true, task },
+  { id: 'vreq_use', taskId: 'task_1', itemId: 'vi_login', mode: 'use', why: 'sign in', status: 'pending', mayApprove: true, mayDeny: true, task },
+  { id: 'vreq_passkey', taskId: 'task_1', itemId: 'vi_passkey', mode: 'use', why: 'sign in', status: 'pending', mayApprove: true, mayDeny: true, task },
+  { id: 'vreq_reset', taskId: 'task_1', itemId: 'vi_login', mode: 'use', kind: 'reset', why: 'rejected', status: 'pending', mayApprove: true, mayDeny: true, task },
 ];
 
 (async () => {

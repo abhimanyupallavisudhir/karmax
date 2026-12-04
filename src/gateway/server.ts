@@ -10274,6 +10274,9 @@ export class Gateway {
         // `available` is not what is left on the card — on an issuing rail it is
         // the organization's whole balance. Report the ceiling and what has been
         // counted against it, so the surface cannot claim more than the cap.
+        // Whether the reader may raise its limit or revoke it — what those routes need (payment:write there) — so the
+        // console shows the buttons only where they work. A person's card is theirs to manage from Profile → Personal.
+        const manages = await this.authz.can(token, 'payment:write', { ...(pid ? { projectId: pid } : {}), ...(cardOrg ? { organizationId: cardOrg } : {}) });
         return this.json(res, 200, (await __asyncCollections.map(listed, async ({ card, owner }) => {
           const spent = (await store.cardPaymentSpent(card.id));
           // An unregistered rail (a card left behind by a provider this
@@ -10282,7 +10285,8 @@ export class Gateway {
           try { enforces = card.scope === 'user' || this.deps.paymentRegistry?.forCard(card).enforcesCardCap !== false; } catch {}
           // A person's card says only what a task may know of it.
           const { sharing, ...shown } = card as typeof card & { sharing?: unknown };
-          return { ...(card.scope === 'user' ? shown : card), owner, spent, remaining: cardRemaining(card, spent, enforces) };
+          return { ...(card.scope === 'user' ? shown : card), owner, spent, remaining: cardRemaining(card, spent, enforces),
+            canManage: manages && card.scope !== 'user' };
         })));
       }
       if (p === '/api/cards' && method === 'POST') {

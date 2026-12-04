@@ -5,7 +5,6 @@ import { AuthorizationService, projectScope } from '../src/platform/authorizatio
 import { KarmaxApi } from '../src/platform/api.js';
 import { TokenAuthority, connectLiveAuthority } from '../src/platform/tokens.js';
 import { VaultItems } from '../src/autonomy/vault-items.js';
-import { engineFor } from '../src/platform/authz/index.js';
 import type { AuthorizationSelection } from '../src/domain/types.js';
 import { storeBackends } from './helpers/store-backends.js';
 

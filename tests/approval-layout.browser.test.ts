@@ -28,10 +28,10 @@ it.each([560, 980])('lays out approval requests in a %ipx conversation without c
         tasks: [{ id: 'task', num: 2, projectId: 'proj', title: 'Remove the unused GitHub workflow and its secrets' }],
         approvalItems: [{ id: 'item', label: 'GitHub', type: 'login' }],
         approvalRequests: [
-          { id: 'unbound', taskId: 'task', status: 'pending', mode: 'use', domain: 'github.com', why: 'Sign in to delete the workflow' },
-          { id: 'bound', taskId: 'task', itemId: 'item', status: 'pending', mode: 'use' },
+          { id: 'unbound', taskId: 'task', status: 'pending', mayApprove: true, mayDeny: true, mode: 'use', domain: 'github.com', why: 'Sign in to delete the workflow' },
+          { id: 'bound', taskId: 'task', itemId: 'item', status: 'pending', mayApprove: true, mayDeny: true, mode: 'use' },
         ],
-        permissionRequests: [{ id: 'permission', taskId: 'task', status: 'pending', role: 'do', capabilities: ['task:read'], audience: ['@owners'], reason: 'Read the parent task' }],
+        permissionRequests: [{ id: 'permission', taskId: 'task', status: 'pending', mayApprove: true, mayDeny: true, role: 'do', capabilities: ['task:read'], audience: ['@owners'], reason: 'Read the parent task' }],
         authorizationRequests: [], repositoryAccessRequests: [], connections: [] });
       S.view = { taskId: 'task' };
       document.getElementById('app').innerHTML = conversationApprovalRequests();

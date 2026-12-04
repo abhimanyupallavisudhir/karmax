@@ -227,9 +227,14 @@ export function refusalText(decision: Decision): string {
   return `${failed || decision.missing?.text || 'not allowed'}${decision.whoCanGrantText ? `. ${decision.whoCanGrantText} can.` : ''}`;
 }
 
-const SHADOW_DEFAULT = process.env.KARMAX_AUTHZ_SHADOW;
-/** Shadow comparisons run in tests and on staging (`KARMAX_AUTHZ_SHADOW=1`); off elsewhere: they double the cost. */
+/**
+ * Shadow comparisons run in tests (vitest.config.ts) and on staging (`KARMAX_INSTANCE=staging`, or
+ * `KARMAX_AUTHZ_SHADOW=1` anywhere); off elsewhere: they double the cost of the sites they compare.
+ * `KARMAX_AUTHZ_SHADOW=0` turns them off on staging too.
+ */
 export function shadowEnabled(): boolean {
-  const value = process.env.KARMAX_AUTHZ_SHADOW ?? SHADOW_DEFAULT;
-  return value === '1' || value === 'true';
+  const value = process.env.KARMAX_AUTHZ_SHADOW;
+  if (value === '1' || value === 'true') return true;
+  if (value === '0' || value === 'false') return false;
+  return process.env.KARMAX_INSTANCE === 'staging';
 }
