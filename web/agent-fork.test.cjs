@@ -49,6 +49,7 @@ eval(extractFn('resumeReadLabel'));
 eval(extractFn('mcpPickerHtml'));
 eval(extractFn('renderAgentField'));
 eval(extractFn('agentBlockHtml'));
+Object.assign(global, require('../tests/helpers/console-glossary.cjs')());
 eval(extractFn('agentInstructions'));
 eval(extractFn('agentAuthorityHtml'));
 eval(extractFn('forkBranchDefaults'));

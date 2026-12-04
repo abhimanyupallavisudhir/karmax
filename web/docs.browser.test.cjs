@@ -45,7 +45,7 @@ const site = globalThis.KarmaxSite;
     assert.equal(await page.locator('.docs-page h1').textContent(), 'Getting started');
     assert.ok(!requests.includes('GET /api/session'), 'a public page does not read (and so provision) a session');
     assert.deepEqual(await nav(), [
-      ['Getting started', '/docs'], ['How it works', '/docs/how-it-works'], ['Cloud computers', '/docs/computers'], ['Chat bots', '/docs/chat-bots'], ['tavya CLI', '/docs/cli'],
+      ['Getting started', '/docs'], ['How it works', '/docs/how-it-works'], ['Cloud computers', '/docs/computers'], ['Chat bots', '/docs/chat-bots'], ['tavya CLI', '/docs/cli'], ['Glossary', '/docs/glossary'],
       ['Claude Code in the cloud', '/docs/claude-code-in-the-cloud'], ['Parallel agents', '/docs/parallel-agents'], ['Schedules and events', '/docs/scheduled-tasks'],
       ['Agent review', '/docs/agent-review'], ['Agent payments', '/docs/agent-payments'], ['Files Git ignores', '/docs/ignored-files'], ['Self-hosting', '/docs/self-hosting'],
       ['Compare', '/compare'],
@@ -91,12 +91,12 @@ const site = globalThis.KarmaxSite;
     assert.equal(await current(), 'Terms of Service');
 
     // Every section has a stable anchor, so the console can link straight to it.
-    await page.goto('http://console.test/docs/how-it-works#worlds');
+    await page.goto('http://console.test/docs/how-it-works#computers');
     await page.locator('.docs-page h1', { hasText: 'How it works' }).waitFor();
     const anchors = await page.locator('.docs-page h2').evaluateAll((hs) => hs.map((h) => h.id));
-    for (const id of ['tasks', 'agents', 'worlds', 'resources', 'wiki', 'access', 'authorization'])
+    for (const id of ['tasks', 'agents', 'computers', 'data', 'wiki', 'access', 'authorization'])
       assert.ok(anchors.includes(id), `How it works has #${id} (has ${anchors.join(', ')})`);
-    await page.waitForFunction(() => document.getElementById('worlds')?.getBoundingClientRect().top < 200, null, { timeout: 3000 });
+    await page.waitForFunction(() => document.getElementById('computers')?.getBoundingClientRect().top < 200, null, { timeout: 3000 });
     if (shots) await page.screenshot({ path: path.join(shots, 'docs-how-it-works.png'), fullPage: true });
 
     // Every in-docs link goes somewhere real.

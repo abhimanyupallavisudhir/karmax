@@ -172,7 +172,7 @@ export const CAPABILITY_GROUPS: CapabilityGroup[] = [
       ['repository:write', 'Manage repositories', 'Connect GitHub installations and attach repositories to projects.'],
       ['github:actions:read', 'Inspect GitHub Actions', 'List workflow runs and read bounded failure diagnostics for repositories attached to projects this grant covers.'],
       ['github:actions:write', 'Operate GitHub Actions', 'Rerun or cancel workflow runs and dispatch workflows for repositories attached to projects this grant covers.'],
-      ['inbox:read', 'View inbox', 'Read the signed-in user’s organization inbox.'],
+      ['inbox:read', 'View inbox', 'Read the signed-in user’s inbox.'],
       ['inbox:write', 'Manage inbox', 'Mark inbox items and set delivery preferences.'],
     ].map((entry) => definition(entry as [KnownCapability, string, string])),
   },

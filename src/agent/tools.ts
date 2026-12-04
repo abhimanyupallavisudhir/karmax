@@ -1075,7 +1075,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'request_permission',
     description:
-      `Request exact ${BRAND} capabilities and/or additional projectIds for this task. Project expansion retains existing projects and applies the task authorization in added projects. The request appears in Approval Requests and is routed ` +
+      `Request exact ${BRAND} capabilities and/or additional projectIds for this task. Project expansion retains existing projects and applies the task authorization in added projects. The request appears in Approval requests and is routed ` +
       'to the selected tasks, people, teams, or Avatārs. ' + PERMISSION_ROUTING + 'Routing decides who is told: anyone who ' +
       'holds the requested capabilities across the expanded scope may approve it, told or not. Do not request wildcards. An approval or denial resumes the task. '
       + REQUEST_FOR_TASK,
@@ -1223,7 +1223,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       properties: {
         branch: { type: 'string', description: 'Several-branch tasks: a branch (checkout) name — a repository\'s checkout counts — to open or update its own pull request now while you keep working. Omit when you are finished: what was not opened this way is reviewed and lands together.' },
         title: { type: 'string', description: 'With `branch`: a title for that pull request (default: the branch name and this task\'s title).' },
-        data: { type: 'boolean', description: 'With `branch`: true makes the pull request also publish this task\'s data (its changes to writable project resources) as it is now, when approved and before its code lands; use it when that code needs the data. false removes it. Omit to keep what the pull request has; data not published this way publishes when you finish.' },
+        data: { type: 'boolean', description: 'With `branch`: true makes the pull request also publish this task\'s data (its changes to writable project data) as it is now, when approved and before its code lands; use it when that code needs the data. false removes it. Omit to keep what the pull request has; data not published this way publishes when you finish.' },
       },
     },
   },

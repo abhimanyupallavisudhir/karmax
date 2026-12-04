@@ -1,5 +1,5 @@
-// The public site in one place: which pages sit beside the console, and the
-// landing's words. The console (web/app.js) draws them; the gateway
+// The public site in one place: which pages sit beside the console, the
+// landing's words and the glossary. The console (web/app.js) draws them; the gateway
 // (src/gateway/public-pages.ts) renders the same for search engines, link
 // previews and agents that run no script — so the two cannot disagree.
 (function (root) {
@@ -13,6 +13,7 @@
     page('/docs/computers', 'docs/computers.md', 'Cloud computers', 'Docs', '2026-11-17'),
     page('/docs/chat-bots', 'docs/chat-bots.md', 'Chat bots', 'Docs', '2026-10-27'),
     page('/docs/cli', 'docs/cli.md', 'tavya CLI', 'Docs', '2026-10-18'),
+    page('/docs/glossary', 'docs/glossary.md', 'Glossary', 'Docs', '2026-12-04'),
     page('/docs/claude-code-in-the-cloud', 'docs/claude-code-in-the-cloud.md', 'Run Claude Code in the cloud', 'Guides', '2026-11-14', 'Claude Code in the cloud'),
     page('/docs/parallel-agents', 'docs/parallel-agents.md', 'Run many agents in parallel', 'Guides', '2026-11-14', 'Parallel agents'),
     page('/docs/scheduled-tasks', 'docs/scheduled-tasks.md', 'Schedule tasks and react to events', 'Guides', '2026-11-14', 'Schedules and events'),
@@ -157,8 +158,79 @@
     return complete ? [[question, filled]] : [];
   });
 
+  // The glossary (/docs/glossary): tavya's ideas in plain words, one or two short
+  // sentences each. The console's ⓘ beside an idea (conceptTip in web/app.js), this
+  // page, `tavya glossary` and the agents all say these same words, so a change here
+  // changes them everywhere. `also` lists the other names a person meets for it (in the
+  // API, the CLI, search or the code); `see` points at where to read more.
+  // Keep a tip under 160 characters: it is a tooltip, not documentation.
+  const glossary = [
+    ['Work', [
+      ['task', 'Task', 'One piece of work for an agent or a person, from its prompt until it is done.'],
+      ['stage', 'Stages', 'A task moves through Setup, Working, PR, Review and Landing (merging), then Done. Its status says whose move it is.', 'setup, do, pr, review, merge (API)'],
+      ['sub-task', 'Sub-task', 'A task another task started. Its parent waits for it and reviews its work.', 'is:subtask, create_sub_task'],
+      ['draft', 'Draft', 'A task saved but not started. Edit it, then Run it when ready.', 'is:draft, queue (API)'],
+      ['attempt', 'Attempt', 'Another try at the same task, side by side on its own computer. At Review you keep one, or several.', '?attempt=N'],
+      ['fork', 'Fork', 'A new task whose agent starts out remembering another agent’s conversation: all of it, or up to one message (Fork from here).', 'fork_agent, resumeFrom, tavya fork'],
+      ['template', 'Template', 'A saved task form to start similar tasks from (n). Tasks made from it don’t change when it does.', 'templateId, tavya task new --template'],
+      ['computer', 'Computer', 'The cloud computer a task works on, with the project’s repositories, wiki, data and secrets. Saved and stopped while idle.', 'world (API), computer provider'],
+      ['wiki', 'Wiki', 'Skills and memories that agents read before working and update as they learn. Each project and organization has one.', '[[ in a prompt'],
+      ['ask', 'Ask tavya', 'A question or errand for tavya. It goes to your organization’s CEO, or to a quick task with no computer, as Settings says.', 'Ask (A), /ask'],
+    ]],
+    ['Starting work later', [
+      ['trigger', 'Trigger', 'What starts a task later: other tasks finishing, a schedule, or an event. Without one, a task starts now.', 'dependency, schedule, event'],
+      ['armed', 'Waiting for trigger', 'A task that starts by itself when its trigger fires. Run now starts it at once.', 'armed, is:armed'],
+      ['repeatable', 'Repeatable task', 'A task that starts a fresh run each time its trigger fires or you press Run again. Each run is a task of its own.', 'series, is:series, is:run, repeatable'],
+      ['follow-up-trigger', 'Follow-up trigger', 'Tells a started task’s agent something later: an event, a time, another task finishing. If the task is done, a fork carries on.', 'add_follow_up_trigger'],
+      ['event', 'Event', 'Something that happened outside a task: GitHub activity, a webhook, a chat message, or an event a task emitted.', 'emit_event, tavya emit'],
+      ['task-store', 'Task store', 'Ready-made tasks and automations to run or install in a project.', 'task-store (API), automations'],
+      ['coordinator', 'Co-ordinator (CEO)', 'A task that never finishes: it runs its project or organization like a CEO, starting and steering other tasks, and checks in on a schedule.', 'permanent co-ordinator, params.coordinator'],
+    ]],
+    ['Who decides', [
+      ['responder', 'Responder', 'Answers when a task’s agent asks something. You by default, or an agent. A sub-task’s parent answers for it.'],
+      ['review', 'Review', 'Checks a task’s work before it lands: people or agents (Reviewers), one step after another. Confirm lands it; a message sends it back.', 'Review route, confirm (API, CLI)'],
+      ['request', 'Request', 'An agent asks to use something it wasn’t given: a password, an app, a permission or money. Whoever owns it decides.', 'approval'],
+      ['escalation', 'Escalation', 'A task asks named people for something only a person can give: an approval, a secret, a real-world action.', 'escalate_to_human'],
+      ['avatar', 'Avatār', 'A task others can call in. Agents forked from it act with its authorization and spend from its budget, without asking anyone again.', 'avatar, is:avatar, Callable by'],
+      ['authorization', 'Authorization', 'What a task’s agents may do: a permission level in some projects, plus passwords, apps and cards granted to it.', '_authorization, grants'],
+      ['level', 'Permission level', 'A named set of permissions, such as Developer or Maintainer, given to people and to tasks alike.', 'role'],
+      ['capability', 'Capability', 'One permission inside a level, such as task:create. Requests name them when a level isn’t enough.', 'capability id'],
+      ['team', 'Team', 'A named group of people that can be given access, asked or set to review as one, e.g. @team:leaders.'],
+      ['autonomous', 'Autonomous project', 'Nobody is asked: a CEO plans the work, agents answer and review, and an Avatār decides requests within a budget.'],
+      ['early-access', 'Early access', 'New features reach organizations that turned this on first, then everyone. They may still change.', 'feature flags'],
+    ]],
+    ['What agents can use', [
+      ['vault', 'Vault', 'Encrypted passwords, keys and notes. Agents use them without seeing them, unless you allow it.', 'vault item, credential, Passwords'],
+      ['personal', 'Personal', 'Your own passwords, cards and app accounts. They go with you, and only you or your Avatār decide who uses them.', 'personal item, Only my tasks'],
+      ['password-manager', 'Password manager', '1Password or Bitwarden, read live when a task uses a secret. tavya keeps that value, encrypted, only until the task ends.'],
+      ['app', 'Connected app', 'An account in another app, such as Gmail or GitHub, that agents use through its tools.', 'connection, app account, MCP, Composio'],
+      ['secret', 'Project secret', 'A value every task of a project gets as an environment variable, a .env line or a file.', 'tavya secrets'],
+      ['card', 'Payment card', 'A card agents may pay with, up to a budget.', 'request_spend'],
+      ['agent-account', 'Agent account', 'A Claude, Codex or other model login (or API key) that agents run on.', 'model login'],
+    ]],
+    ['Files and results', [
+      ['repository', 'Repository', 'A Git repository of the project. Each task works on its own branch and lands through a pull request.'],
+      ['data', 'Data', 'A project’s files that don’t belong in Git: datasets, databases, models. Versioned; a task’s changes become the next version when it lands.', 'resource (API, CLI), tavya diff'],
+      ['files', 'Files', 'The project’s repositories, wiki and data as one folder tree, as a task’s computer has them.'],
+      ['artifact', 'Artifact', 'A file a task attached for review, such as a report, an image or a video. Files lists them under Artifacts.', 'review info, review files'],
+      ['bookmark', 'Bookmark', 'A pin on a message, shared with everyone on the task and listed under Artifacts.'],
+    ]],
+    ['Where to look', [
+      ['for-me', 'For me', 'Tasks in this organization waiting on you: questions, reviews, approvals, assignments, mentions, and your drafts.', 'for:me'],
+      ['inbox', 'Inbox', 'What needs you in every organization, plus notices. The bell counts what you haven’t read.', 'bell, notifications, /api/inbox'],
+      ['todo', 'To-do list', 'A task’s checklist: what its agent still has to do, and under You, what it waits on from you.'],
+      ['parameters', 'Parameters', 'A task’s settings: its agents, computer, authorization, triggers and budget. Some stay editable while it runs.'],
+      ['priority', 'Priority', 'Which task gets model quota first when logins are busy; quota is kept back for higher priorities.', 'priority:>=2'],
+      ['urgency', 'Urgency', 'How loudly a notification alerts you. Agents set it when they need you.'],
+    ]],
+  ].flatMap(([group, entries]) => entries.map(([id, term, tip, also]) => ({ id, term, tip, group, ...(also ? { also } : {}) })));
+  // The glossary as Markdown: what `{{glossary}}` in a page stands for.
+  const glossaryList = () => [...new Set(glossary.map((entry) => entry.group))].map((group) => `## ${group}\n\n${glossary
+    .filter((entry) => entry.group === group)
+    .map((entry) => `- **${entry.term}**: ${entry.tip}${entry.also ? ` *Also: ${entry.also}.*` : ''}`).join('\n')}`).join('\n\n');
+
   const source = 'https://github.com/abhimanyupallavisudhir/karmax';
   // Where else this product lives (schema.org sameAs).
   const sameAs = [source, 'https://www.npmjs.com/package/@tavya/cli', 'https://registry.modelcontextprotocol.io/v0/servers?search=io.tavya/tavya'];
-  root.KarmaxSite = { pages, landing, compare, comparisonTable, answers, source, sameAs };
+  root.KarmaxSite = { pages, landing, compare, comparisonTable, answers, glossary, glossaryList, source, sameAs };
 })(typeof globalThis === 'object' ? globalThis : this);
