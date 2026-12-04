@@ -390,11 +390,13 @@ export class Agent37Driver implements VmDriver {
     const api = this.api(connection);
     const saved = await this.retrying(() => api('POST', `/instances/${ref.instance}/snapshot`,
       { name, description: 'tavya ready image (wiki features/ready-images)' }, 5 * 60_000)) as Agent37Template;
-    const until = Date.now() + 30 * 60_000;
+    // Saving measured ~26 s per GB held (2.5 GB in 86 s, 11 GB in 294 s, 2026-12-04): a full
+    // 100 GB disk takes ~45 minutes. The build runs in the background, so wait generously.
+    const until = Date.now() + 120 * 60_000;
     for (let template = saved; ; template = await api('GET', `/templates/${encodeURIComponent(name)}`) as Agent37Template) {
       if (template.status === 'failed') throw new Agent37Error(`Agent37 could not save the snapshot ${name}`);
       if (template.status === 'ready' || template.status === undefined) return { ref: `${name}@${saved.revision ?? template.revision ?? 1}` };
-      if (Date.now() > until) throw new Error(`Agent37's snapshot ${name} was still saving after 30 minutes`);
+      if (Date.now() > until) throw new Error(`Agent37's snapshot ${name} was still saving after 2 hours`);
       signal?.throwIfAborted();
       await sleep(this.pollMs);
     }
