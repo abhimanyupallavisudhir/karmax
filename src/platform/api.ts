@@ -136,6 +136,8 @@ import type { ServiceConnection } from '../integrations/service-connections.js';
 import { itemHandle, loosensPolicy } from '../autonomy/vault-items.js';
 import { avatarAllows, avatarAuthorizationCapabilities, avatarCallableBy, avatarEnabled, avatarPrincipal, avatarRoleOf, avatarSetting, forkedAvatar, notCallableReason,
   normalizeAvatarSetting, AVATAR_ROLE_LABELS, type AvatarRole } from './avatars.js';
+import { principalName, TaskHistoryService, type HistoryScope, type HistoryScopeTask } from './task-history.js';
+import type { HistoryKind } from '../store/task-history.js';
 import { CapabilityError, ConflictError, NotFoundError, TaskStartedError, ValidationError, WouldDisarmError } from './errors.js';
 import { decidedText, decidersText, decidingPrincipal, decisionMaker, principalTaskId, withDecisionMaker } from './decision-maker.js';
 import { CEO_PRINCIPAL, ensureCeo, untouchedCeoDraft } from './ceo.js';
@@ -1089,7 +1091,7 @@ export class KarmaxApi {
    * answers as one that does not exist (#1102): only someone who can see it
    * is told which right they lack.
    */
-  private async readableTask(token: string, key: string, options: { attempt?: number; projectId?: string } = {}) {
+  private async readableTask(token: string, key: string, options: { attempt?: number; projectId?: string; reading?: string } = {}) {
     const named = String(key ?? '').trim();
     if (!named) throw new ValidationError('Name the task: its number or id.');
     const numbered = /^#?\d+$/.test(named);
@@ -1110,7 +1112,7 @@ export class KarmaxApi {
     const task = options.attempt === undefined ? found : await projectTaskByKey(this.deps.store, found.projectId, found.id, options.attempt);
     if (!task) throw new NotFoundError(`Task ${asked} has no attempt ${options.attempt}`);
     if (!(await sees('read_task_file')))
-      throw new CapabilityError(`Reading task ${asked}'s files needs the right to read its conversation (task:conversation:read) in its project.`);
+      throw new CapabilityError(`Reading task ${asked}'s ${options.reading ?? 'files'} needs the right to read its conversation (task:conversation:read) in its project.`);
     return { task, data: await sees('project:settings:read') };
   }
 
@@ -1137,6 +1139,54 @@ export class KarmaxApi {
   async searchTaskFiles(token: string, key: string, input: { query: string; path?: string; attempt?: number; projectId?: string }) {
     const { task, data } = await this.readableTask(token, key, input);
     return this.fileAnswer(() => this.taskFiles().search(task, input.query, input.path ?? '', data));
+  }
+
+  // ── A task's whole history: search_history / read_history (wiki features/history-search) ──
+
+  private taskHistoryService?: TaskHistoryService;
+  private taskHistory(): TaskHistoryService {
+    // A scrubber per call, as for task files: no secret stays in memory between reads.
+    return this.taskHistoryService ??= new TaskHistoryService({ store: this.deps.store, secrets: async (taskIds) => {
+      const roots = [...new Set((await Promise.all(taskIds.map((id) => secretScope(this.deps.store, id)))).flat())];
+      return new TaskSecrets({ store: this.deps.store, broker: this.deps.broker }, roots).refresh();
+    } });
+  }
+
+  /** The tasks a history read covers: the task (`key`, its id or number; none
+   * names the caller's own), every attempt of it and the part of its fork
+   * sources it inherited, each only if the caller may read its conversation. */
+  private async historyScope(token: string, key: string, projectId?: string): Promise<HistoryScope> {
+    let named = String(key ?? '').trim();
+    if (!named) {
+      const caller = await this.deps.tokens.verify(token);
+      if (!caller?.taskId || caller.taskId === '*') throw new ValidationError('Name the task: its number or id.');
+      named = caller.taskId;
+    }
+    const { task } = await this.readableTask(token, named, { ...(projectId ? { projectId } : {}), reading: 'history' });
+    const readable = (other: TaskRecord) => this.requireAsPerson(token, 'get_conversation', { projectId: other.projectId, taskId: other.id })
+      .then(() => true, (error) => { if (error instanceof CapabilityError) return false; throw error; });
+    const attempts = task.intentId ? await this.deps.store.attemptsOf(task.id) : [];
+    const several = attempts.length > 1;
+    const tasks: HistoryScopeTask[] = [];
+    for (const attempt of [task, ...attempts.filter((other) => other.id !== task.id)])
+      if (attempt === task || await readable(attempt)) tasks.push({ taskId: attempt.id, ...(attempt.num != null ? { num: attempt.num } : {}),
+        ...(several && attempt.attemptNumber ? { attempt: attempt.attemptNumber } : {}), creator: principalName(attempt.createdBy) });
+    const lineage = await this.taskForkHistory(token, task.id)
+      .catch((error) => { if (error instanceof CapabilityError) return []; throw error; });
+    for (const source of lineage) {
+      if (tasks.some((other) => other.taskId === source.taskId)) continue;
+      tasks.push({ taskId: source.taskId, ...(source.num != null ? { num: source.num } : {}), ...(source.attempt ? { attempt: source.attempt } : {}),
+        until: source.until, creator: principalName((await this.deps.store.getTask(source.taskId))?.createdBy) });
+    }
+    return { named: task.id, tasks };
+  }
+
+  async searchTaskHistory(token: string, key: string, input: { query: string; kind?: HistoryKind; limit?: number; projectId?: string }) {
+    return this.taskHistory().search(await this.historyScope(token, key, input.projectId), input);
+  }
+
+  async readTaskHistory(token: string, key: string, input: Parameters<TaskHistoryService['read']>[1] & { projectId?: string }) {
+    return this.taskHistory().read(await this.historyScope(token, key, input.projectId), input);
   }
 
   /**

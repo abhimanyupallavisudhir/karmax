@@ -25,6 +25,7 @@ import { REPLY_ONCE } from './turn-answer.js';
 import { WIKI_ATTEMPT_DESCRIPTION, WIKI_TASK_DESCRIPTION, wikiToolAnswer, wikiVersionQuery } from '../domain/wiki-versions.js';
 import { IMPORT_TASK_BRANCH, LIST_TASK_FILES, READ_TASK_FILE, SEARCH_TASK_FILES, TASK_FILES_ATTEMPT, TASK_FILES_PATH, TASK_FILES_TASK,
   taskFileToolAnswer, taskFilesQuery, taskFilesRoute } from '../domain/task-files.js';
+import { HISTORY_KIND, HISTORY_TASK, READ_HISTORY, SEARCH_HISTORY, historyRoute, historyToolAnswer } from '../domain/task-history.js';
 import { CLOUD_WORLD_PROVIDERS, COMPUTER_ROUTE_DESCRIPTION, computerRouteQuery, isComputerless } from '../domain/computer.js';
 import { NO_COMPUTER_MESSAGE } from '../world/none.js';
 
@@ -382,6 +383,39 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         attempt: { type: 'number', description: TASK_FILES_ATTEMPT },
       },
       required: ['task', 'query'],
+    },
+  },
+  {
+    name: 'search_history',
+    description: SEARCH_HISTORY,
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'What to find.' },
+        task: { type: 'string', description: HISTORY_TASK },
+        kind: { type: 'string', enum: ['message', 'step'], description: HISTORY_KIND },
+        limit: { type: 'number', description: 'How many hits (default 20, at most 100).' },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'read_history',
+    description: READ_HISTORY,
+    parameters: {
+      type: 'object',
+      properties: {
+        task: { type: 'string', description: HISTORY_TASK },
+        around: { type: 'string', description: 'A ref (from search_history) to read around.' },
+        before: { type: 'number', description: 'Entries before it (default 5).' },
+        after: { type: 'number', description: 'Entries after it (default 5).' },
+        from: { type: 'string', description: 'From this time (ISO, or epoch ms).' },
+        to: { type: 'string', description: 'Up to this time (ISO, or epoch ms).' },
+        last: { type: 'number', description: 'The newest N entries (the default: 20).' },
+        ref: { type: 'string', description: 'One entry whole, read on from offset.' },
+        offset: { type: 'number', description: 'With ref: the character to read on from.' },
+        kind: { type: 'string', enum: ['message', 'step'], description: HISTORY_KIND },
+      },
     },
   },
   {
@@ -1637,6 +1671,15 @@ export function platformToolHandlers(
     async search_task_files(args) {
       return taskFileToolAnswer('search', await platformRequest('GET', taskFilesRoute(args?.task,
         `/search${taskFilesQuery({ q: args?.query, path: args?.path, attempt: args?.attempt }, ['q', 'path', 'attempt'])}`)));
+    },
+    async search_history(args) {
+      return historyToolAnswer('search', await platformRequest('GET', historyRoute(args?.task, '/search',
+        { q: args?.query, kind: args?.kind, limit: args?.limit })));
+    },
+    async read_history(args) {
+      return historyToolAnswer('read', await platformRequest('GET', historyRoute(args?.task, '',
+        { around: args?.around, before: args?.before, after: args?.after, from: args?.from, to: args?.to, last: args?.last,
+          ref: args?.ref, offset: args?.offset, kind: args?.kind })));
     },
     async request_spend(args) {
       const r = await ctx.requestSpend({

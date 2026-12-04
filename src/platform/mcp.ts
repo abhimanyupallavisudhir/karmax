@@ -19,6 +19,8 @@ import { publicErrorMessage } from '../domain/public-error.js';
 import { WIKI_ATTEMPT_DESCRIPTION, WIKI_TASK_DESCRIPTION, wikiToolAnswer, wikiVersionQuery } from '../domain/wiki-versions.js';
 import { IMPORT_TASK_BRANCH, LIST_TASK_FILES, READ_TASK_FILE, SEARCH_TASK_FILES, TASK_FILES_ATTEMPT, TASK_FILES_PATH, TASK_FILES_TASK,
   taskFileToolAnswer, taskFilesQuery, taskFilesRoute } from '../domain/task-files.js';
+import { HISTORY_KIND, HISTORY_TASK, READ_HISTORY, SEARCH_HISTORY, historyRoute, historyToolAnswer } from '../domain/task-history.js';
+import { historyTime } from './task-history.js';
 
 /** Which version of a wiki a tool call reads: another task's, as `?task=` names it. */
 type WikiVersion = { task?: string; attempt?: number };
@@ -117,6 +119,9 @@ export interface PlatformOps {
   listTaskFiles(task: string, a: { path?: string; attempt?: number }): Promise<unknown>;
   readTaskFile(task: string, a: { path: string; attempt?: number; offset?: number; limit?: number }): Promise<unknown>;
   searchTaskFiles(task: string, a: { query: string; path?: string; attempt?: number }): Promise<unknown>;
+  searchHistory(a: { task?: string; query: string; kind?: 'message' | 'step'; limit?: number }): Promise<unknown>;
+  readHistory(a: { task?: string; around?: string; before?: number; after?: number; from?: string; to?: string; last?: number;
+    ref?: string; offset?: number; kind?: 'message' | 'step' }): Promise<unknown>;
   refreshUpstream(branch?: string): Promise<unknown>;
   proposeProjectResource(a: { source: { kind: 'path'; path: string } | { kind: 'vault-item'; itemId: string; field?: string };
     name: string; driver?: 'volume@1' | 'object-tree@1' | 'secret@1' | 'service@1' | 'database@1';
@@ -215,6 +220,9 @@ export function apiOps(api: KarmaxApi, getToken: () => string): PlatformOps {
     listTaskFiles: (task, a) => api.listTaskFiles(getToken(), task, a),
     readTaskFile: (task, a) => api.readTaskFile(getToken(), task, a),
     searchTaskFiles: (task, a) => api.searchTaskFiles(getToken(), task, a),
+    searchHistory: ({ task, ...a }) => api.searchTaskHistory(getToken(), task ?? '', a),
+    readHistory: ({ task, from, to, ...a }) => api.readTaskHistory(getToken(), task ?? '',
+      { ...a, from: historyTime(from, 'from'), to: historyTime(to, 'to') }),
     refreshUpstream: (branch) => api.refreshUpstream(getToken(), branch),
     proposeProjectResource: (a) => api.proposeProjectResource(getToken(), a),
     listWorldProviders: async (organizationId) => Promise.resolve((await api.listWorldProviderConnections(getToken(), organizationId))),
@@ -356,6 +364,8 @@ export function httpOps(baseUrl: string, token: string | (() => Promise<string |
     listTaskFiles: (task, a) => req(taskFilesRoute(task, taskFilesQuery(a, ['path', 'attempt']))),
     readTaskFile: (task, a) => req(taskFilesRoute(task, `/read${taskFilesQuery(a, ['path', 'attempt', 'offset', 'limit'])}`)),
     searchTaskFiles: (task, a) => req(taskFilesRoute(task, `/search${taskFilesQuery({ q: a.query, path: a.path, attempt: a.attempt }, ['q', 'path', 'attempt'])}`)),
+    searchHistory: ({ task, query, ...a }) => req(historyRoute(task, '/search', { q: query, ...a })),
+    readHistory: ({ task, ...a }) => req(historyRoute(task, '', a)),
     refreshUpstream: (branch) => req('/api/agent/git/refresh-upstream', { method: 'POST', body: JSON.stringify({ branch }) }),
     proposeProjectResource: (a) => req('/api/agent/resource-candidates', { method: 'POST', body: JSON.stringify(a) }),
     listWorldProviders: (organizationId) => req(`/api/organizations/${organizationId}/world-providers`),
@@ -848,6 +858,25 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
       path: z.string().optional().describe('Only under this folder (or this one file); omit for everything.'),
       attempt: z.number().int().positive().optional().describe(TASK_FILES_ATTEMPT) },
   }, async (a) => wrap(async () => taskFileToolAnswer('search', await ops.searchTaskFiles(a.task, a))));
+  server.registerTool('search_history', {
+    description: SEARCH_HISTORY,
+    inputSchema: { query: z.string().describe('What to find.'), task: z.string().optional().describe(HISTORY_TASK),
+      kind: z.enum(['message', 'step']).optional().describe(HISTORY_KIND),
+      limit: z.number().int().positive().max(100).optional().describe('How many hits (default 20).') },
+  }, async (a) => wrap(async () => historyToolAnswer('search', await ops.searchHistory(a))));
+  server.registerTool('read_history', {
+    description: READ_HISTORY,
+    inputSchema: { task: z.string().optional().describe(HISTORY_TASK),
+      around: z.string().optional().describe('A ref (from search_history) to read around.'),
+      before: z.number().int().min(0).optional().describe('Entries before it (default 5).'),
+      after: z.number().int().min(0).optional().describe('Entries after it (default 5).'),
+      from: z.string().optional().describe('From this time (ISO, or epoch ms).'),
+      to: z.string().optional().describe('Up to this time (ISO, or epoch ms).'),
+      last: z.number().int().positive().optional().describe('The newest N entries (the default: 20).'),
+      ref: z.string().optional().describe('One entry whole, read on from offset.'),
+      offset: z.number().int().min(0).optional().describe('With ref: the character to read on from.'),
+      kind: z.enum(['message', 'step']).optional().describe(HISTORY_KIND) },
+  }, async (a) => wrap(async () => historyToolAnswer('read', await ops.readHistory(a))));
   server.registerTool('refresh_upstream', {
     description: 'Fetch the latest upstream base/target branch into refs/remotes/origin without placing Git credentials in this world. Returns refreshed refs plus per-repository skipped/errors diagnostics for any partial failure.',
     inputSchema: { branch: z.string().optional() },
