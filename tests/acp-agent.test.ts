@@ -540,7 +540,7 @@ describe('tools offered to a harness with a tool budget', () => {
     const { PLATFORM_TOOL_SCHEMAS, SDK_CONTROL_TOOL_NAMES } = await import('../src/agent/tools.js');
     const offered = harnessTools('antigravity', PLATFORM_TOOL_SCHEMAS, SDK_CONTROL_TOOL_NAMES);
     const names = offered.map((tool) => tool.name);
-    expect(names).toEqual(expect.arrayContaining([...SDK_CONTROL_TOOL_NAMES, 'platform_request', 'notify', 'escalate_to_human', 'update_todo']));
+    expect(names).toEqual(expect.arrayContaining([...SDK_CONTROL_TOOL_NAMES, 'platform_request', 'notify', 'escalate_to_human', 'update_status']));
     expect(offered.reduce((sum, tool) => sum + toolBytes(tool), 0)).toBeLessThanOrEqual(ANTIGRAVITY_TOOL_BYTES);
     expect(offered.length).toBeLessThan(PLATFORM_TOOL_SCHEMAS.length);
     // In the catalog's own order, and every other harness gets them all.

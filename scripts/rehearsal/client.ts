@@ -168,8 +168,21 @@ async function view(session: Session, taskId: string): Promise<JsonObject> {
   return obj(await session.call('GET', `/api/tasks/${taskId}`));
 }
 
-const describeView = (task: JsonObject) =>
-  `stage=${str(task.stage)} status=${str(task.status)} waitingFor=${str(obj(task.waitingFor).kind) || '-'}`;
+// What a stuck task waits on, and why: a blocked one carries its error, a
+// wait its own words (a setup failure handed to a person says nothing else).
+const describeView = (task: JsonObject) => {
+  const waiting = obj(task.waitingFor);
+  const why = [str(waiting.summary), str(waiting.detail), str(task.error)].filter(Boolean).map((text) => text.slice(0, 600));
+  return `stage=${str(task.stage)} status=${str(task.status)} waitingFor=${str(waiting.kind) || '-'}${why.length ? ` — ${[...new Set(why)].join(' | ')}` : ''}`;
+};
+
+// How Auto sized a task's computer (world.auto-sized), as the log's evidence.
+async function logAutoSize(session: Session, taskId: string) {
+  const events = arr(await session.call('GET', `/api/tasks/${taskId}/events`)).map(obj);
+  const sized = events.filter((event) => str(event.type) === 'world.auto-sized').map((event) => obj(event.payload));
+  const last = sized.at(-1);
+  console.log(`  task ${taskId} computer: ${last ? `${JSON.stringify(last.machine)} (${str(last.reason)})` : 'not sized by Auto'}`);
+}
 
 async function settle(session: Session, taskId: string, what: string, wanted: (task: JsonObject) => boolean,
   timeoutMs = 180_000): Promise<JsonObject> {
@@ -317,6 +330,7 @@ async function seed() {
   tasks.review = { id: reviewId, projectId: web.id, title: 'Rehearsal at review', texts: ['wrote notes/review.md'], expect: 'review' };
   save();
   await settle(owner, reviewId, 'Review', atReview);
+  await logAutoSize(owner, reviewId);
 
   // One done: two turns (a follow-up at Review sends it back to Do), then approved.
   const doneId = await createTask(owner, web.id, 'Rehearsal done', 'First draft.\n@write notes/done.md :: first');
@@ -324,6 +338,7 @@ async function seed() {
     texts: ['wrote notes/done.md', 'Second turn: tighten the wording.'] };
   save();
   await settle(owner, doneId, 'Review', atReview);
+  await logAutoSize(owner, doneId);
   await followUp(owner, doneId, 'Second turn: tighten the wording.\n@write notes/done.md :: second');
   await settle(owner, doneId, 'the second turn to reach Review', (task) => atReview(task)
     && arr(task.messages).filter((message) => str(obj(message).role) === 'user').length >= 2);

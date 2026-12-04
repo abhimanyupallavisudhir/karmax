@@ -1002,9 +1002,10 @@ describe('software-dev pipeline: follow-ups, confirmation modes and recovery (re
     const handle = await h.client.workflow.start('softwareDev', {
       taskQueue: TASK_QUEUE,
       workflowId: taskId,
-      // Exact terminal shape from task #225: Codex had already tried reconnecting,
-      // then its model-refresh child timed out while the internet was down.
-      args: [input({ taskId, repo, title: 'Flaky', prompt: '@write ok.txt :: hi\n@failonce codex app-server turn failed: Reconnecting... 1/5 · failed to refresh available models: timeout waiting for child process to exit' })],
+      // A socket that dropped under the turn. (Task #225's Codex reconnect banner
+      // is the model provider unreachable since task #1250: waited out by the
+      // workflow, below, rather than retried here at once.)
+      args: [input({ taskId, repo, title: 'Flaky', prompt: '@write ok.txt :: hi\n@failonce agent stream failed: read ECONNRESET' })],
     });
     // the turn dies once (tagged 'agent-infra' → retryable), Temporal re-runs it
     // (~10s backoff) and the task reaches Review normally
@@ -1037,4 +1038,38 @@ describe('software-dev pipeline: follow-ups, confirmation modes and recovery (re
     const result = await handle.result();
     expect(result.stage).toBe('done');
   }, 75_000);
+
+  // Task #1250 (nonvf#6: OpenRouter's 502 after 98 minutes of work waited 21 h
+  // for a person). The real activity classifies the provider's refusal, the
+  // workflow waits (minutes shortened to 50 ms) and the next turn continues the
+  // same session, told why: nobody is asked and no Resolve agent runs.
+  it('waits out an unavailable model provider and continues the turn — nobody asked, Resolve never runs', async () => {
+    const repo = await h.makeRepo('app-provider-down');
+    const taskId = newId('task');
+    const handle = await h.client.workflow.start('softwareDev', {
+      taskQueue: TASK_QUEUE,
+      workflowId: taskId,
+      args: [input({ taskId, repo, title: 'Outage', prompt: '@write ok.txt :: hi\n@providerdown 2', waitMinuteMs: 50 })],
+    });
+    await expect.poll(async () => (await view(handle)).stage, { timeout: 60_000 }).toBe('review');
+    const v = await view(handle);
+    expect((v.transcripts ?? []).find((t: any) => t.role === 'resolve')?.messages?.length ?? 0).toBe(0);
+    const events = (await h.store.eventsSince(taskId, 0));
+    // Two failed turns, each failed once: not retried at once by the activity.
+    const failed = events.filter((e) => e.type === 'agent.activity' && e.payload.id === 'turn' && e.payload.phase === 'failed');
+    expect(failed).toHaveLength(2);
+    expect(failed.every((e) => e.payload.attempt === 1)).toBe(true);
+    // It waited quietly, saying why, and never asked anyone.
+    const views = events.filter((e) => e.type === 'view.updated').map((e) => e.payload as any);
+    expect(views.filter((p) => p.waitingSummary === 'Provider unavailable').length).toBeGreaterThanOrEqual(2);
+    expect(views.filter((p) => p.stage !== 'review')
+      .some((p) => p.waitingFor === 'human' || p.waitingFor === 'parent' || p.status === 'blocked')).toBe(false);
+    // Each retry continued the stopped session, and the agent was told why.
+    expect(events.filter((e) => e.type === 'turn.resumed').map((e) => e.payload.reason)).toEqual(['provider', 'provider']);
+    expect(v.messages.some((m: any) => m.role === 'agent' && m.text.includes('continued after the provider outage'))).toBe(true);
+    // The prompt was not handed to the agent again: its first directive ran once.
+    expect(events.filter((e) => e.type === 'agent.activity' && e.payload.id === 'write-ok.txt' && e.payload.phase === 'completed')).toHaveLength(1);
+    await handle.signal('confirm');
+    expect((await handle.result()).stage).toBe('done');
+  }, 90_000);
 });

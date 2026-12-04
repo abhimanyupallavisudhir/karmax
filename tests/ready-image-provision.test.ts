@@ -9,6 +9,7 @@ import { ReadyImageUnusable } from '../src/world/types.js';
 import { ensureIdentity, gitOrThrow } from '../src/world/git.js';
 import { DEPENDENCY_FILES, dependencyFilePattern, dependencyHashCommand, imageInputsDigest, materialDataChange,
   readyImageBuildOf, readyImageName, shapeMismatch } from '../src/domain/ready-image.js';
+import { readyImageFit } from '../src/domain/computer-limits.js';
 
 // Ready images (wiki features/ready-images): what a task world does on top of
 // a snapshot that already has its checkouts, against real Git.
@@ -163,6 +164,23 @@ describe('ready image rules', () => {
     expect(shapeMismatch({ cpu: 2, memoryMb: 4096 }, { cpu: 2, memoryMb: 4096 })).toBeUndefined();
     expect(shapeMismatch({ cpu: 2, memoryMb: 4096 }, { cpu: 2, memoryMb: 8192 }))
       .toBe('ready image is 2 CPU · 4 GB; this task\'s computer is 2 CPU · 8 GB');
+  });
+
+  it('takes an image\'s size as exact on E2B, and on Agent37 only its disk as a floor', () => {
+    expect(readyImageFit('e2b')).toBe('exact');
+    expect(readyImageFit('agent37')).toBe('disk-floor');
+    expect(readyImageFit('hetzner')).toBe('exact');
+    // E2B keeps a snapshot at the size of the sandbox it was taken from.
+    expect(shapeMismatch({ cpu: 2, memoryMb: 4096, diskGb: 22 }, { cpu: 4, memoryMb: 4096, diskGb: 22 }, 'e2b'))
+      .toBe('ready image is 2 CPU · 4 GB · 22 GB disk; this task\'s computer is 4 CPU · 4 GB · 22 GB disk');
+    // Agent37 starts an instance from a snapshot at any CPU and memory, on a disk at least as large.
+    expect(shapeMismatch({ cpu: 2, memoryMb: 4096, diskGb: 50 }, { cpu: 8, memoryMb: 65_536, diskGb: 50 }, 'agent37')).toBeUndefined();
+    expect(shapeMismatch({ cpu: 4, memoryMb: 16_384, diskGb: 50 }, { cpu: 2, memoryMb: 4096, diskGb: 60 }, 'agent37')).toBeUndefined();
+    expect(shapeMismatch({ cpu: 2, memoryMb: 4096, diskGb: 50 }, { cpu: 2, memoryMb: 4096, diskGb: 40 }, 'agent37'))
+      .toBe('ready image\'s disk is 50 GB; this task\'s computer has 40 GB');
+    // A disk nobody chose is the provider's default (Agent37: 20 GB).
+    expect(shapeMismatch({ cpu: 2, memoryMb: 4096 }, { cpu: 4, memoryMb: 8192, diskGb: 20 }, 'agent37')).toBeUndefined();
+    expect(shapeMismatch({ diskGb: 30 }, {}, 'agent37')).toBe('ready image\'s disk is 30 GB; this task\'s computer has 20 GB');
   });
 
   it('rebuilds for the environment, install commands included, but not for boot commands', () => {

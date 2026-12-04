@@ -2051,7 +2051,7 @@ export interface TaskView {
    * even for a task not currently in the loaded list. Not produced by the workflow.
    */
   notes?: string;
-  /** Its to-do list as the reader sees it (wiki features/task-todos), mirrored
+  /** Its to-do list as the reader sees it (wiki features/task-status), mirrored
    *  from the database; absent while it has never had an item and no Review waits on them. */
   todos?: TodoList;
   /** Its bookmarked messages (wiki features/bookmarks), in conversation order, without

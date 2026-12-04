@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { AUTO_SIZE, autoDimensions, autoSizeLabel, estimateComputer, sizeUp, type UsageRecord } from '../src/domain/auto-size.js';
+import { AUTO_SIZE, autoDimensions, autoSizeLabel, estimateComputer, fitAuto, sizeUp, type UsageRecord } from '../src/domain/auto-size.js';
 import { autoBumpKey, autoBumpNotice, bumpAutoSize, fillAutoSize } from '../src/world/auto-size.js';
 import { projectUsage, recordWorldUsage, worldUsageRow } from '../src/store/world-usage.js';
 import { diskCheckCommand, parseDiskCheck } from '../src/world/disk.js';
@@ -78,7 +78,27 @@ describe('Auto estimate', () => {
     const big = Array.from({ length: 6 }, () => used(12_000, { peakDiskMb: 200 * 1024 }));
     const choice = estimateComputer(big, { now: NOW, limits: { cpu: 8, memoryMb: 8192, diskGb: 29 } });
     expect(choice.shape).toEqual({ cpu: 2, memoryMb: 8192, diskGb: 29 });
-    expect(choice.reason).toBe('8 GB, the most this account allows');
+    expect(choice.reason).toBe('8 GB, the most this account allows; 29 GB disk, the most this account allows');
+    // A disk cut alone says so, without claiming the memory is the account's most.
+    const disky = estimateComputer(Array.from({ length: 6 }, () => used(800, { peakDiskMb: 40 * 1024 })), { now: NOW, limits: { diskGb: 22 } });
+    expect(disky.shape).toEqual({ cpu: 2, memoryMb: 2048, diskGb: 22 });
+    expect(disky.reason).toBe('2 GB, from the last 6 tasks; 22 GB disk, the most this account allows');
+  });
+
+  // "Any"'s ceiling is each size's most on some account; the account a world
+  // is made on may allow less of one, and then gives its most (#1202).
+  it('fits the sizes it chose to one account, never the ones someone set, and says what the account cut', () => {
+    const all = ['cpu', 'memoryMb', 'diskGb'] as const;
+    const e2b = { cpu: 8, memoryMb: 8192, diskGb: 22 };
+    expect(fitAuto({ cpu: 8, memoryMb: 4096, diskGb: 50 }, [...all], e2b, '4 GB, from the last 6 tasks'))
+      .toEqual({ shape: { cpu: 8, memoryMb: 4096, diskGb: 22 }, capped: ['diskGb'], reason: '4 GB, from the last 6 tasks; 22 GB disk, the most this account allows' });
+    // A disk someone set stays as asked: the account may still refuse it.
+    expect(fitAuto({ cpu: 8, memoryMb: 4096, diskGb: 50 }, ['cpu', 'memoryMb'], e2b).shape.diskGb).toBe(50);
+    // Memory cut too, after a disk cut on a larger account ("Any"'s ceiling).
+    expect(fitAuto({ cpu: 4, memoryMb: 16_384, diskGb: 100 }, [...all], e2b, '16 GB, from the last 6 tasks; 100 GB disk, the most this account allows').reason)
+      .toBe('8 GB, the most this account allows; 22 GB disk, the most this account allows');
+    // Within the account: nothing changes.
+    expect(fitAuto({ cpu: 2, memoryMb: 4096 }, [...all], e2b, 'x')).toEqual({ shape: { cpu: 2, memoryMb: 4096 }, capped: [], reason: 'x' });
   });
 
   it('moves a size up, never past the account', () => {

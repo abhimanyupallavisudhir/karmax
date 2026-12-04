@@ -20,7 +20,7 @@ import { BRAND } from '../domain/brand.js';
  * directories of MCP servers (Claude's among them) require the hints of every
  * tool, and clients ask the person before a call accordingly. */
 export const REMOTE_MCP_TOOL_NAMES = ['create_task', 'list_tasks', 'get_task', 'search_tasks', 'find_task', 'list_tags', 'tag_task', 'set_task_priority',
-  'signal_task', 'stop_agent', 'message_agent', 'get_conversation', 'list_agents', 'fork_agent', 'list_events', 'attention_report', 'update_todo', 'read_notes', 'update_notes', 'long_running', 'reorder_queue',
+  'signal_task', 'stop_agent', 'message_agent', 'get_conversation', 'list_agents', 'fork_agent', 'list_events', 'attention_report', 'update_status', 'read_notes', 'update_notes', 'long_running', 'reorder_queue',
   'read_wiki', 'search_wiki', 'describe_platform', 'platform_request', 'list_connections', 'generate', 'verify_resource_revision',
   'list_world_providers', 'computer_route', 'connect_world_provider', 'test_world_provider', 'disconnect_world_provider', 'get_execution_policy', 'set_execution_policy'] as const;
 

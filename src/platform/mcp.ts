@@ -82,7 +82,7 @@ export interface PlatformOps {
   /** Follow project events: each match reaches the task's conversation as a message. */
   addFollowUpTrigger(taskId: string, trigger: Record<string, unknown>): Promise<unknown>;
   removeFollowUpTrigger(taskId: string, triggerId: string): Promise<unknown>;
-  /** A task's to-do list routes (wiki features/task-todos), as `update_todo` uses them. */
+  /** A task's Status card routes (wiki features/task-status), as `update_status` uses them. */
   todoRequest(method: string, path: string, body?: unknown): Promise<unknown>;
   /** A task's Notes (wiki features/long-running): GET reads them, PUT writes `{edits} | {content, baseRevision}`. */
   taskNotes(method: 'GET' | 'PUT', taskId: string, body?: { content?: string; edits?: Array<{ old: string; new: string }>; baseRevision?: string }): Promise<unknown>;
@@ -175,14 +175,15 @@ export function apiOps(api: KarmaxApi, getToken: () => string): PlatformOps {
     emitEvent: ({ projectId, ...event }) => api.emitProjectEvent(getToken(), projectId, event),
     addFollowUpTrigger: (taskId, trigger) => api.addFollowUpTrigger(getToken(), taskId, trigger),
     todoRequest: async (method, path, body) => {
-      const [, taskId, itemId] = path.match(/^\/api\/tasks\/([^/]+)\/todos(?:\/([^/]+))?$/) ?? [];
-      if (!taskId) throw new Error(`not a to-do route: ${path}`);
+      const [, taskId, itemId] = path.match(/^\/api\/tasks\/([^/]+)\/(?:status|todos)(?:\/([^/]+))?$/) ?? [];
+      if (!taskId) throw new Error(`not a Status route: ${path}`);
       const task = decodeURIComponent(taskId), item = itemId ? decodeURIComponent(itemId) : undefined;
       if (method === 'GET' && !item) return api.listTodos(getToken(), task);
+      if (method === 'PUT' && item === 'now') return api.setStatusNow(getToken(), task, (body as { text?: unknown } | undefined)?.text);
       if (method === 'POST' && !item) return (await api.addTodo(getToken(), task, (body ?? {}) as Record<string, unknown>)).item;
       if (method === 'PATCH' && item) return api.updateTodo(getToken(), task, item, (body ?? {}) as Record<string, unknown>);
       if (method === 'DELETE' && item) { await api.deleteTodo(getToken(), task, item); return { ok: true }; }
-      throw new Error(`${method} ${path} is not a to-do operation`);
+      throw new Error(`${method} ${path} is not a Status operation`);
     },
     removeFollowUpTrigger: async (taskId, triggerId) => {
       await api.removeFollowUpTrigger(getToken(), taskId, triggerId);
@@ -653,7 +654,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         audience: z.array(z.string()).max(32).optional().describe('Required. Who to ask: person/team/Avatār selectors; any of them may answer.'),
         message: z.string().trim().min(1).max(4_000),
         urgency: z.enum(URGENCY_LEVELS as [Urgency, ...Urgency[]]).optional(),
-        replaces: z.string().trim().min(1).optional().describe('The id of an open question of yours this one replaces (as update_todo lists it, e.g. "question:ask-7"); it is closed as Replaced.'),
+        replaces: z.string().trim().min(1).optional().describe('The id of an open question of yours this one replaces (as update_status lists it, e.g. "question:ask-7"); it is closed as Replaced.'),
       },
     },
     async (a) => wrap(async () => (await ops.escalateToHuman({ ...a, audience: a.audience ?? [] }))),
@@ -748,7 +749,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     {
       description: WITHDRAW_ASK,
       inputSchema: {
-        id: z.string().trim().min(1).describe('The question\'s or request\'s id, as update_todo lists it under "You".'),
+        id: z.string().trim().min(1).describe('The question\'s or request\'s id, as update_status lists it under "Needs you".'),
         reason: z.string().trim().max(1_000).optional().describe('Why it is no longer needed (shown to the people asked).'),
       },
     },
@@ -801,20 +802,25 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
       trigger: z.record(z.string(), z.unknown()).describe('Same shapes as a task\'s start triggers, plus `subject`: {kind:"event", type:"github.issues.*", source?, subject?, where?, includeSelf?, recurring?}; {kind:"schedule", cron:"0 9 * * *" or at:<epoch ms>}; {kind:"dependency", tasks:[id], on?, mode?}. One-shot unless recurring (a cron always recurs); dependencies are prerequisites of the rest. whileRunning:true drops it when the task ends instead of forking.'),
     },
   }, async ({ taskId, trigger }) => wrap(async () => (await ops.addFollowUpTrigger(taskId, trigger))));
-  server.registerTool('update_todo', {
-    description: 'Keep a task\'s to-do list current: the list beside its conversation that people tick. Each item is applied in order: a new id adds it, a known id updates it (so saying it again never duplicates it), delete: true removes one you added. Returns the whole list, with what the task waits on from people (your forms and questions, its requests, its Review) as read-only items that tick themselves when answered; pass no items to just read it.',
+  server.registerTool('update_status', {
+    description: "Keep a task's Status card current: the one card beside its conversation that tells the people it works for everything they need to know now, since what matters gets lost in single messages. Sections: you (Needs you: a step a person takes outside tavya; never a question), answers (title = their question, body = your current answer), info (plans, designs, trade-offs; group names a sub-section), work (Agent's work: one user-facing item per thing asked for, with a status). Each item is applied in order: a new id adds it, a known id updates it in place (so saying it again never duplicates it: replace an answer, never append), delete: true removes one you added. now sets the one line at the top: what you are doing, waiting on or blocked on. Returns the card, with what the task waits on from people (your forms and questions, its requests, its Review) as read-only Needs-you items that tick themselves when answered; pass nothing to just read it.",
     inputSchema: {
       taskId: z.string().describe('Usually your own task.'),
+      now: z.string().optional().describe('The line at the top of the card (≤120 characters); "" clears it. It stands until the task\'s state changes.'),
       items: z.array(z.object({
         id: z.string().describe('Your stable name for it, e.g. "fix-login" (letters, digits, . _ -).'),
-        title: z.string().optional().describe('A few words, imperative: "Add the DNS record". Needed to add an item.'),
-        body: z.string().optional().describe('Optional markdown: the how, links, steps. A "you" item needs one saying exactly how to do it.'),
-        owner: z.enum(['agent', 'you']).optional().describe('"agent": yours to do; "you": a step a person must take outside tavya (never a question: ask those with a form or pause with needs_input).'),
-        done: z.boolean().optional(),
+        section: z.enum(['work', 'answers', 'info', 'you']).optional().describe('Where it goes (default work). "you": only a step a person must take outside tavya, with a body saying exactly how.'),
+        title: z.string().optional().describe('A succinct heading, all people see folded (≤120 characters); an answer: the question, short. Needed to add an item.'),
+        body: z.string().optional().describe('Markdown: details, links, tables, images, math. For work, the how goes here, not into more items.'),
+        status: z.enum(['todo', 'working', 'blocked', 'done', 'dropped']).optional().describe('work only: Not started, Working, Blocked (with waits_on and/or note), Done, Dropped (with note: why).'),
+        note: z.string().optional().describe('Blocked: on what; Dropped: why. One line.'),
+        waits_on: z.string().optional().describe('Blocked: the Needs-you item (its id) or the task ("#12") it waits on.'),
+        group: z.string().optional().describe('info only: a sub-section, e.g. "Trade-offs".'),
+        done: z.boolean().optional().describe('you: ticked. work: same as status done.'),
         delete: z.boolean().optional(),
       })).optional(),
     },
-  }, async ({ taskId, items }) => wrap(async () => (await updateTodos((method, path, body) => ops.todoRequest(method, path, body), taskId, items))));
+  }, async ({ taskId, items, now }) => wrap(async () => (await updateTodos((method, path, body) => ops.todoRequest(method, path, body), taskId, items, now))));
   server.registerTool('read_notes', {
     description: 'Read a task\'s Notes: its agent\'s working memory (plan, open threads, decisions, how-tos), the wiki page tasks/<num>/notes of its project, as the main wiki has it. Returns the markdown and its revision.',
     inputSchema: { taskId: z.string().describe('A task id, or its number in your project.') },
@@ -829,7 +835,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     },
   }, async ({ taskId, ...body }) => wrap(async () => (await ops.taskNotes('PUT', taskId, body))));
   server.registerTool('long_running', {
-    description: 'Switch a task to or from long-running mode: its agent then works from its Notes and the to-do list, starting a fresh session when its session grows large or idles past its cache, instead of one ever-growing session.',
+    description: 'Switch a task to or from long-running mode: its agent then works from its Notes and the Status card, starting a fresh session when its session grows large or idles past its cache, instead of one ever-growing session.',
     inputSchema: { taskId: z.string(), enabled: z.boolean() },
   }, async ({ taskId, enabled }) => wrap(async () => (await ops.setLongRunning(taskId, enabled))));
   server.registerTool('remove_follow_up_trigger', {

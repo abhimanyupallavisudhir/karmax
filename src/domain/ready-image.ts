@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { ProjectEnvironmentSpec } from './types.js';
 import { describeMachine, sameMachine, type MachineShape } from './computer.js';
+import { providerDefaults, readyImageFit } from './computer-limits.js';
 
 /**
  * Ready images (wiki features/ready-images): a snapshot of a set-up computer
@@ -80,8 +81,18 @@ export interface ReadyImageRepo {
 /** One project resource an image holds, restored at its current version. */
 export interface ReadyImageResource { revisionId: string; target: string; bytes: number }
 
-/** Why a task did not start from an image, for `world.ready-image`. */
-export function shapeMismatch(image: MachineShape, task: MachineShape): string | undefined {
+/**
+ * Why a task's machine cannot start from an image of `provider` taken on a
+ * machine of shape `image`, for `world.ready-image`; undefined when it can.
+ * The provider says how they must match (`readyImageFit`): exactly, or (Agent37)
+ * only by a disk at least the image's, a disk nobody chose being the provider's default.
+ */
+export function shapeMismatch(image: MachineShape, task: MachineShape, provider?: string): string | undefined {
+  if (provider && readyImageFit(provider) === 'disk-floor') {
+    const fallback = providerDefaults(provider)?.diskGb ?? 0;
+    const imageDisk = image.diskGb ?? fallback, taskDisk = task.diskGb ?? fallback;
+    return taskDisk >= imageDisk ? undefined : `ready image's disk is ${imageDisk} GB; this task's computer has ${taskDisk} GB`;
+  }
   if (sameMachine(image, task)) return undefined;
   const memory = (shape: MachineShape) => describeMachine({ memoryMb: shape.memoryMb, cpu: shape.cpu, diskGb: shape.diskGb });
   return `ready image is ${memory(image)}; this task's computer is ${memory(task)}`;

@@ -35,6 +35,12 @@ the `world.ready-image` event, retries and fallbacks. Wiki `features/ready-image
 - [ready-image-live-0mb-2026-12-04.json](ready-image-live-0mb-2026-12-04.json) — no project data (task #1224).
 - [ready-image-live-2048mb-2026-12-04.json](ready-image-live-2048mb-2026-12-04.json) — 2 GB of project data, then a data change (task #1224).
 
+`ready-image-live-agent37-<MB>mb-<date>.json`: the same on the real Agent37 (`KARMAX_LIVE_READY_IMAGE_PROVIDER=agent37`,
+an image is a revision-pinned template; a world of another CPU/memory from it too). Wiki `features/ready-images` § Agent37.
+
+- [ready-image-live-agent37-0mb-2026-12-04.json](ready-image-live-agent37-0mb-2026-12-04.json) — no project data, one start each way (task #1232).
+- [ready-image-live-agent37-8192mb-2026-12-04.json](ready-image-live-agent37-8192mb-2026-12-04.json) — 8 GB of project data, three starts each way, then a data change (task #1232).
+
 ## Generated reports
 
 - [latency-fixture-results.md](latency-fixture-results.md) — offline fixture run (`latency-fixture-2026-09-17.json.gz`).

@@ -114,11 +114,39 @@ export function estimateComputer(all: UsageRecord[], options: { limits?: Compute
   let diskGb = disk > AUTO_SIZE.defaultDiskGb ? Math.ceil(disk / 10) * 10 : undefined;
   if (limits.diskGb != null && diskGb != null && diskGb > limits.diskGb) { diskGb = limits.diskGb; limited.push('disk'); }
   const basis = records.length;
-  const why = limited.length ? 'the most this account allows'
+  const why = limited.includes('memory') ? MOST_ALLOWED
     : basis === 0 ? 'no history yet'
       : !trusted ? `at least ${gbText(AUTO_SIZE.floor.memoryMb)} until ${AUTO_SIZE.trusted} tasks are measured`
         : `from the last ${basis} task${basis === 1 ? '' : 's'}`;
-  return { shape: { cpu, memoryMb, ...(diskGb != null ? { diskGb } : {}) }, basis, reason: `${gbText(memoryMb)}, ${why}` };
+  const reason = `${gbText(memoryMb)}, ${why}${limited.includes('disk') ? diskNote(diskGb!) : ''}`;
+  return { shape: { cpu, memoryMb, ...(diskGb != null ? { diskGb } : {}) }, basis, reason };
+}
+
+const MOST_ALLOWED = 'the most this account allows';
+const diskNote = (diskGb: number) => `; ${diskGb} GB disk, ${MOST_ALLOWED}`;
+const DISK_NOTE = new RegExp(`; \\d+ GB disk, ${MOST_ALLOWED}$`);
+
+export type AutoDimension = 'cpu' | 'memoryMb' | 'diskGb';
+
+/**
+ * `shape` on an account that allows at most `limits`: each size Auto chose
+ * (`dimensions`) above it becomes the account's most — never a reason to
+ * refuse the account. A size someone set is left alone: that one may still
+ * not fit, and people are told so. `reason` (what Auto said) says what the
+ * account cut, as estimateComputer does.
+ */
+export function fitAuto<T extends MachineShape>(shape: T, dimensions: readonly AutoDimension[], limits: ComputerLimits | undefined,
+  reason?: string): { shape: T; capped: AutoDimension[]; reason?: string } {
+  const capped: AutoDimension[] = [];
+  const out = { ...shape };
+  for (const key of dimensions) {
+    const most = limits?.[key];
+    if (most != null && out[key] != null && out[key]! > most) { out[key] = most as T[typeof key]; capped.push(key); }
+  }
+  if (!capped.length || reason == null) return { shape: capped.length ? out : shape, capped, ...(reason != null ? { reason } : {}) };
+  let said = capped.includes('memoryMb') ? `${gbText(out.memoryMb!)}, ${MOST_ALLOWED}${DISK_NOTE.exec(reason)?.[0] ?? ''}` : reason;
+  if (capped.includes('diskGb')) said = said.replace(DISK_NOTE, '') + diskNote(out.diskGb!);
+  return { shape: out, capped, reason: said };
 }
 
 /** The next size up for a task that ran out of memory on `machine`, or
@@ -135,7 +163,7 @@ export function sizeUp(machine: MachineShape, limits: ComputerLimits = {}): (Req
 }
 
 /** Which of a Computer's sizes Auto chooses: those nobody set. */
-export function autoDimensions(asked: MachineShape | undefined): Array<'cpu' | 'memoryMb' | 'diskGb'> {
+export function autoDimensions(asked: MachineShape | undefined): AutoDimension[] {
   return (['cpu', 'memoryMb', 'diskGb'] as const).filter((key) => asked?.[key] == null);
 }
 
@@ -143,7 +171,7 @@ export function autoDimensions(asked: MachineShape | undefined): Array<'cpu' | '
  * and shown on the task page: "Auto: 8 GB, from the last 20 tasks". */
 export interface AutoSizeMeta {
   /** The dimensions Auto chose (the rest were set by someone). */
-  dimensions: Array<'cpu' | 'memoryMb' | 'diskGb'>;
+  dimensions: AutoDimension[];
   reason: string;
   basis: number;
 }
