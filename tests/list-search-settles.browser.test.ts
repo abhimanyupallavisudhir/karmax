@@ -228,7 +228,8 @@ it('a write landing while a deep link\'s first reads are in flight still shows',
     await page.route(/\/api\/user\/onboarding/, async (route) => { await done; await route.continue(); });
     await step('the deep link drops the task archived meanwhile', async () => {
       await page.goto(`${g.url}/essen/lab`);
-      await expect.poll(() => archived).toBe(true);
+      // Not Vitest's default 5 s: a loaded runner can take longer to send the project search (wiki ops/ci, CI #3512, #3722, #3727).
+      await expect.poll(() => archived, { timeout: 20_000 }).toBe(true);
       await page.locator('#main .search-count').waitFor();
       await expect.poll(() => page.locator(`#main .task-row[data-draft="${calibrate.id}"], #main .task-row[data-id="${calibrate.id}"]`).count(), { timeout: 8000 }).toBe(0);
     });
