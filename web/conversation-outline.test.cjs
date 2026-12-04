@@ -41,7 +41,7 @@ ok(messageOrigin({ id: 'ux', role: 'user', author: 'user:me' }) === 'person', 'a
 ok(messageOrigin({ id: 'ux', role: 'user', author: 'task:t2', authorLabel: 'Task #2' }) === 'person', 'another task speaking is not tavya');
 ok(messageOrigin({ id: 'u0f0e0d0c-1111-2222-3333-444455556666', role: 'user' }) === 'person', 'an unsigned follow-up from before 1.27 stays a person\'s');
 ok(messageOrigin({ id: 'n0f0e0d0c-1111-2222-3333-444455556666', role: 'user' }) === 'platform', 'a gateway notice is tavya\'s');
-for (const id of ['wait-4', 'merge-revise-6', 'review-ci-3', 'pr-conflict-9', 'st-2', 'jobs-5', 'prn-12', 'cv3', 'sh-8', 'silent-7'])
+for (const id of ['wait-4', 'merge-revise-6', 'review-ci-3', 'pr-conflict-9', 'st-2', 'jobs-5', 'prn-12', 'cv3', 'sh-8', 'silent-7', 'branch-warning-1'])
   ok(messageOrigin({ id, role: 'user' }) === 'platform', `${id} is one of tavya's prompts`);
 ok(messageOrigin({ id: 'p-3', role: 'user' }) === 'person', 'an answer relayed from above is not tavya\'s');
 ok(messageOrigin({ id: 'm1', role: 'user' }) === 'person' && messageOrigin({ id: 'x7', role: 'user' }) === 'person', 'an unsigned message tavya does not recognise as its own stays a person\'s');

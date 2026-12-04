@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   addressedTo, calledAgents, composeRecipients, conversationFor, enqueueAgents, isParticipantKey,
-  mentionedPeople, nextAgentKey, participantLabel, participantRole, reviewerKey,
+  mentionedPeople, nextAgentKey, participantLabel, participantRole, reviewerKey, withPlatformNotices,
 } from '../src/domain/participants.js';
 import type { Message } from '../src/domain/types.js';
 
@@ -92,5 +92,21 @@ describe('what agents see of each other', () => {
     const thread: Message[] = [msg({ role: 'agent', author: 'confirm', text: 'Looks good.', sourceActivity: { turnId: 't', id: 'x', attempt: 1 } }, 0)];
     expect(conversationFor(thread, 'do', undefined, () => '(ran `npm test`)')[0]!.text).toBe('Reviewer: (ran `npm test`)\nLooks good.');
     expect(conversationFor(thread, 'confirm', undefined, () => '(ran `npm test`)')[0]!.text).toBe('Looks good.');
+  });
+});
+
+describe("tavya's notices in an agent's conversation", () => {
+  it("a setup warning recorded as the agent's words reaches it as tavya's notice", () => {
+    const thread: Message[] = [
+      { id: 'm0', role: 'user', text: 'List every word.', ts: 0 },
+      { id: 'branch-warning-1', role: 'agent', text: 'Setup warning: Base branch changed to "master".', ts: 1 },
+      { id: 'a2', role: 'agent', text: 'ALPHA', ts: 2 },
+    ];
+    const seen = withPlatformNotices(thread);
+    expect(seen.map((m) => m.role)).toEqual(['user', 'user', 'agent']);
+    expect(seen[1]).toEqual({ id: 'branch-warning-1', role: 'user', text: 'Setup warning: Base branch changed to "master".', ts: 1 });
+    // Unlabelled, as every notice of tavya's: not "Agent: …" to another agent.
+    expect(conversationFor(seen, 'confirm')[1]!.text).toBe('Setup warning: Base branch changed to "master".');
+    expect(withPlatformNotices([thread[2]!])[0]).toBe(thread[2]);
   });
 });
