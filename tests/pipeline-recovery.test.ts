@@ -698,6 +698,35 @@ describe('software-dev pipeline: follow-ups, confirmation modes and recovery (re
     expect((await handle.result()).stage).toBe('done');
   }, 90_000);
 
+  // tavya-error a4e530f886122123 (2026-12-04): a write into a sandbox failed
+  // once; the agent waited 5 h for a tool result it was never sent, then the
+  // Agent SDK aborted itself and the task stopped for its parent on "Claude
+  // Code process aborted by user". A lost channel resumes the session at once,
+  // asks nobody, and tells the agent what may not have reached it.
+  it('resumes a turn whose input to the agent was lost, asking nobody', async () => {
+    const repo = await h.makeRepo('app-agent-input-lost');
+    const taskId = newId('task');
+    const handle = await h.client.workflow.start('softwareDev', {
+      taskQueue: TASK_QUEUE,
+      workflowId: taskId,
+      args: [input({ taskId, repo, title: 'Input lost', prompt: '@write ok.txt :: hi\n@inputlostonce',
+        resolveAgentEnabled: false })],
+    });
+    await expect.poll(async () => (await view(handle)).stage, { timeout: 45_000 }).toBe('review');
+    expect((await view(handle)).error).toBeUndefined();
+    const events = await h.store.eventsSince(taskId, 0);
+    expect(events.some((e) => e.type === 'resolve.auto')).toBe(false);
+    expect(events.filter((e) => e.type === 'turn.resumed')).toEqual([
+      expect.objectContaining({ payload: expect.objectContaining({ role: 'do', attempt: 2 }) })]);
+    expect(events.filter((e) => e.type === 'view.updated').map((e) => e.payload as any)
+      .some((p) => p.stage === 'escalated' || (p.stage === 'do' && (p.waitingFor === 'human' || p.waitingFor === 'parent')))).toBe(false);
+    // What the resumed agent is told.
+    const told = (await h.store.kvEntries(`turnsession:${taskId}`)).filter((entry) => entry.key.endsWith(':interruption'));
+    expect(told.map((entry) => JSON.parse(entry.value).summary)).toEqual([expect.stringMatching(/may not have reached you/)]);
+    await handle.signal('confirm');
+    expect((await handle.result()).stage).toBe('done');
+  }, 90_000);
+
   it('escalates when the Resolve agent itself fails instead of failing the workflow', async () => {
     const repo = await h.makeRepo('app-resolver-fail');
     const taskId = newId('task');

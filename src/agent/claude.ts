@@ -21,6 +21,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { newSubagentTracker, trackTaskMessage, pendingSubagentCount, pendingBackgroundShellCount, backgroundShellDescriptions } from './subagents.js';
 import {
+  AGENT_INPUT_LOST,
   AgentChannelLost,
   AgentToolsUnavailable,
   toolsUnavailableActivity,
@@ -634,7 +635,12 @@ export class ClaudeAdapter implements AgentAdapter {
     // first given.
     let streamDue: (() => unknown) | undefined;
     let expectStreamEnd = (reason: () => unknown) => { streamDue ??= reason; };
+    // Whether this adapter stopped the harness. The SDK also aborts this
+    // controller itself, when it cannot write the prompt stream to the
+    // harness, and then reports "Claude Code process aborted by user".
+    let stopRequested = false;
     const onAbort = () => {
+      stopRequested = true;
       try { abortController.abort(); } catch { /* already aborted */ }
       expectStreamEnd(() => Object.assign(new Error('The agent was stopped, but the Agent SDK\'s stream did not end'), { name: 'AbortError' }));
     };
@@ -1213,6 +1219,10 @@ export class ClaudeAdapter implements AgentAdapter {
         if (e instanceof ProviderFailure || e instanceof AgentChannelLost) throw e;
         if (remoteProcess?.lost) throw remoteProcess.lost;
         if (remoteProcess?.unavailable) throw remoteProcess.unavailable;
+        // Nobody stopped this turn: the SDK did, having lost its way to write
+        // to the harness (tavya-error a4e530f886122123). A channel lost, not
+        // the agent's error: the turn retries and resumes its session.
+        if (abortController.signal.aborted && !stopRequested) throw sdkStoppedAgent(abortController.signal.reason);
         throw e; // preserve the original stack for unrelated SDK failures
       }
     } finally {
@@ -1371,6 +1381,13 @@ export function claudeToolSurface(options: { platformOnly: boolean; remote: bool
 } {
   if (options.platformOnly) return { controls: COMPUTERLESS_TOOL_SCHEMAS, stdioPlatform: false, builtIns: [] };
   return { controls: options.remote ? PLATFORM_TOOL_SCHEMAS : SDK_CONTROL_TOOL_SCHEMAS, stdioPlatform: !options.remote };
+}
+
+/** The Agent SDK stopped the harness by itself: it aborts its controller when
+ * writing the prompt stream to the harness fails (`streamInput`). */
+function sdkStoppedAgent(reason: unknown): AgentChannelLost {
+  const why = reason instanceof Error ? reason.message : reason === undefined ? '' : String(reason);
+  return new AgentChannelLost(`The Agent SDK stopped the agent: it could not write to it${why ? ` (${why})` : ''}; resuming the session`, AGENT_INPUT_LOST);
 }
 
 /**

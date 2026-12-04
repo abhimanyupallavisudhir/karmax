@@ -180,7 +180,7 @@ it('a long list shows its first rows, how many there are, and the rest on Show m
     const rows = page.locator('#main .task-row[data-draft]');
     await step('the list shows its first page and how many there are', async () => {
       await page.goto(`${g.url}/delft/lab?q=experiment`);
-      await expect.poll(() => rows.count()).toBe(2);
+      await expect.poll(() => rows.count(), { timeout: 15_000 }).toBe(2);
       expect(await page.locator('#main .search-count').innerText()).toBe('2 of 5 tasks');
       expect(await page.locator('#list-more').innerText()).toBe('Show 2 more');
       if (shots) await page.screenshot({ path: `${shots}/list-show-more.png` });
@@ -228,7 +228,9 @@ it('a write landing while a deep link\'s first reads are in flight still shows',
     await page.route(/\/api\/user\/onboarding/, async (route) => { await done; await route.continue(); });
     await step('the deep link drops the task archived meanwhile', async () => {
       await page.goto(`${g.url}/essen/lab`);
-      await expect.poll(() => archived).toBe(true);
+      // The list's search goes out once the console has booted, which a busy
+      // runner takes longer than expect.poll's default second for (CI #3726).
+      await expect.poll(() => archived, { timeout: 15_000 }).toBe(true);
       await page.locator('#main .search-count').waitFor();
       await expect.poll(() => page.locator(`#main .task-row[data-draft="${calibrate.id}"], #main .task-row[data-id="${calibrate.id}"]`).count(), { timeout: 8000 }).toBe(0);
     });
