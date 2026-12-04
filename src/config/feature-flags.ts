@@ -78,4 +78,10 @@ export const FEATURE_FLAGS: Record<string, FeatureFlag> = {
     terms: { line: 'Alibaba Cloud rules out “automated scripts, custom application backends, or any non-interactive batch calling scenarios.”',
       url: 'https://www.alibabacloud.com/help/en/model-studio/coding-plan' },
   },
+  // A rollout, not a plan: Freehand runs on API keys only (wiki features/freehand-harness).
+  'freehand-harness': {
+    title: 'Freehand',
+    description: 'Run Microsoft Research’s Freehand harness as an agent, on an Anthropic, OpenAI, OpenRouter or Gemini API key.',
+    stage: 'off',
+  },
 };

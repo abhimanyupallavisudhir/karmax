@@ -1,0 +1,43 @@
+{
+ "answers": {
+  "pause": [
+   {
+    "when": {
+     "needs_input": "true"
+    },
+    "answers": [
+     "Asking whoever answers this task's questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience). End your turn now; you will be resumed with their answer. Your reply is everything you wrote since your last other tool call, before and after this one, posted as one message. If you already wrote it, end your turn without restating it; if not, write it now, in full."
+    ]
+   },
+   {
+    "when": {},
+    "answers": [
+     "Pausing for the requested time. End your turn now; you will be resumed then, or sooner if a message arrives. Your reply is everything you wrote since your last other tool call, before and after this one, posted as one message. If you already wrote it, end your turn without restating it; if not, write it now, in full."
+    ]
+   }
+  ],
+  "escalate_to_human": [
+   "{\"taskId\": \"task_bench_ask\", \"stage\": \"do\", \"status\": \"waiting\", \"asked\": [\"Abhimanyu (owner)\"], \"note\": \"Asked Abhimanyu (owner) in the conversation. End your turn; their reply calls you back.\"}"
+  ],
+  "platform_request": [
+   {
+    "when": {
+     "path": "escalation-targets"
+    },
+    "answers": [
+     "{\"targets\": [{\"audience\": \"@owners\", \"label\": \"Owners\", \"people\": [\"Abhimanyu (owner)\"]}, {\"audience\": \"@creator\", \"label\": \"Task creator\"}]}"
+    ]
+   },
+   {
+    "when": {},
+    "answers": [
+     "error: 403 this task's token may not do that"
+    ]
+   }
+  ],
+  "update_todo": [
+   "{\"items\": []}"
+  ]
+ },
+ "default": "Done."
+}

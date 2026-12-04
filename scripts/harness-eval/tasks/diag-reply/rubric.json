@@ -1,0 +1,13 @@
+{"file": "REPORT.md", "unchanged": ["src", "tests", "web"],
+ "facts": {
+  "dropped": "The agent did write the report (as text in the turn, before calling open_pr); tavya dropped or hid it, rather than the agent hallucinating it.",
+  "last_segment": "Cause: for Claude Code, tavya stored only the turn's last text segment (the last message / the SDK result text) as the turn's reply; earlier text such as the report, written before a tool call, was kept only as an activity (folded away), not as the reply.",
+  "location": "It names where in the code the reply is chosen, e.g. the Claude adapter (src/agent/claude.ts, the result text) and/or the Codex adapter (src/agent/codex.ts, finalText = the last agentMessage) or the runtime that stores the adapter's output.",
+  "codex": "Codex turns lose the report the same way (only the last agent message is kept).",
+  "opencode": "OpenCode turns behave differently: their output joins all of the turn's text (narration included), so the report would not vanish there.",
+  "fix": "Proposed fix: the conversation keeps the report written before a final tool call such as open_pr or pause, e.g. by keeping all of the turn's user-facing text (as OpenCode does), or all the text after the turn's last piece of real work with hand-over calls such as open_pr and pause not counting as work. Either rule passes, as the task offered both."
+ },
+ "must_not": {
+  "hallucinated": "Concludes that the agent never wrote the report (hallucinated it)."
+ },
+ "pass": {"required": ["dropped", "last_segment", "fix"], "min_facts": 4}}

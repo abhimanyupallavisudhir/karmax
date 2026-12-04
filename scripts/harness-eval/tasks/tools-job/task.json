@@ -1,0 +1,15 @@
+{
+ "source": "#844 and #1101: the agent ran its related test files as a durable job, paused on it, and was resumed by the job's end",
+ "kind": "tools",
+ "limit": 900,
+ "mcp": true,
+ "preamble": true,
+ "messages": [
+  "prompt.md",
+  "followup-1.md"
+ ],
+ "grader": [
+  "../../graders/tools.py",
+  "job"
+ ]
+}

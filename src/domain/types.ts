@@ -17,8 +17,10 @@ export type { FollowUpTrigger, TaskTrigger, TriggerState } from './triggers.js';
  * ACP; Kimi/Grok remain in this replay-persistent union for historical workflow
  * data but are not admitted by the current provider registry. Model vendors are
  * separate profile properties because OpenCode can use many of them.
+ * Freehand (src/agent/freehand.ts) runs on API keys only, behind its
+ * Early-access switch.
  */
-export type Provider = 'claude' | 'codex' | 'opencode' | 'kimi' | 'grok' | 'antigravity' | 'mock';
+export type Provider = 'claude' | 'codex' | 'opencode' | 'kimi' | 'grok' | 'antigravity' | 'freehand' | 'mock';
 
 export type AgentRole = 'do' | 'merge' | 'resolve' | 'confirm' | 'responder' | (string & {});
 

@@ -5,8 +5,9 @@ import path from 'node:path';
 
 // Kimi Code and Antigravity are admitted behind their plans' Early-access
 // flags (`HARNESS_FLAGS`): where a flag is off they are offered nowhere and run
-// nothing. Grok Build stays a model/API-key namespace (docs/agent-providers.md).
-export const AGENT_PROVIDERS: readonly Provider[] = ['claude', 'codex', 'opencode', 'kimi', 'antigravity', 'mock'];
+// nothing; so is Freehand, behind `freehand-harness` (API keys only, no login).
+// Grok Build stays a model/API-key namespace (docs/agent-providers.md).
+export const AGENT_PROVIDERS: readonly Provider[] = ['claude', 'codex', 'opencode', 'kimi', 'antigravity', 'freehand', 'mock'];
 export const LOGIN_PROVIDERS: readonly Provider[] = ['claude', 'codex', 'opencode', 'kimi', 'antigravity'];
 
 export const MODEL_PROVIDERS = [
@@ -44,8 +45,13 @@ export const OPENCODE_SUBSCRIPTIONS: Readonly<Record<string, { label: string; sl
   openai: { label: 'ChatGPT', slug: 'chatgpt', method: 'ChatGPT Pro/Plus (headless)', flag: 'chatgpt-opencode-login' },
 };
 
-/** Harnesses that exist only where their plan's Early-access flag is on. */
-export const HARNESS_FLAGS: Readonly<Partial<Record<Provider, string>>> = { antigravity: 'antigravity-login', kimi: 'kimi-code-login' };
+/** Harnesses that exist only where their Early-access flag is on: a plan's,
+ * or Freehand's own rollout (`freehand-harness`). */
+export const HARNESS_FLAGS: Readonly<Partial<Record<Provider, string>>> = { antigravity: 'antigravity-login', kimi: 'kimi-code-login', freehand: 'freehand-harness' };
+
+/** Harnesses whose model names its vendor (`vendor/model`) and run on that
+ * vendor's API key: OpenCode (and its logins), and Freehand (keys only). */
+export const vendorModelHarness = (provider: Provider | string | undefined) => provider === 'opencode' || provider === 'freehand';
 /** API keys that are a plan's (Kimi Code membership keys, Alibaba's Coding
  * Plan): usable only where that plan's flag is on. */
 const KEY_FLAGS: Readonly<Record<string, string>> = {
@@ -94,7 +100,7 @@ export function keyProvider(profile: Pick<AgentProfile, 'provider' | 'modelProvi
 /** Credential-pool namespace for a profile, distinct from its coding harness. */
 export function credentialProvider(profile: Pick<AgentProfile, 'provider' | 'modelProvider' | 'model'>): string {
   if (profile.modelProvider?.trim()) return profile.modelProvider.trim();
-  if (profile.provider === 'opencode') {
+  if (vendorModelHarness(profile.provider)) {
     const prefix = modelProviderFromModel(profile.model);
     if (prefix) return prefix;
   }
@@ -136,6 +142,8 @@ export function credentialServesProfile(
   credential: { provider: string; kind: 'login' | 'ambient' | 'key'; modelProvider?: string },
   all: ReadonlyArray<{ provider: string; kind: 'login' | 'ambient' | 'key' }>,
 ): boolean {
+  // Freehand runs on its model's vendor's key only (no login, no ambient sign-in).
+  if (profile.provider === 'freehand') return credential.kind === 'key' && credentialAliases(credentialProvider(profile)).includes(credential.provider);
   if (profile.provider !== 'opencode') return credentialMatchesProfile(profile, credential);
   const prefix = modelProviderFromModel(profile.model);
   const recognized = !!prefix && ((MODEL_PROVIDERS as readonly string[]).includes(prefix) || !!openCodeSubscription(prefix)
