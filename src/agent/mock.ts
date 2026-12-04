@@ -15,6 +15,7 @@ function platformToolHandlers(world: World, ctx: PlatformToolContext) {
 import { SUB_TASK_ACTIONS, type SubTaskAction } from '../domain/types.js';
 import { readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
+import type { SDKUserMessage, SpawnedProcess } from '@anthropic-ai/claude-agent-sdk';
 
 /**
  * Deterministic mock agent for hermetic tests. It executes simple directives
@@ -57,6 +58,9 @@ import { spawn } from 'node:child_process';
  *   @sigtermonce                    the FIRST time per world, SIGTERM a stand-in harness
  *                                   process from outside mid-turn, failing as Claude Code
  *                                   does ("process exited with code 143"; #1079)
+ *   @inputlostonce                  the FIRST time per world, run the real Agent SDK over an
+ *                                   agent in a sandbox whose input fails once, failing as the
+ *                                   Claude adapter does (a lost channel; tavya-error a4e530f886122123)
  *   @failworld <message>            throw on this and every later turn in this world, the
  *                                   retries' resume prompts included (a fault that persists)
  *   @capacityfull <n> <message>     fail this and the next n-1 turns in this world as a
@@ -115,6 +119,61 @@ async function stoppedFromOutside(): Promise<Error> {
   const exited = new Promise<number | null>((resolve) => harness.once('exit', (code) => resolve(code)));
   process.kill(harness.pid!, 'SIGTERM');
   return new Error(`Claude Code process exited with code ${await exited}`);
+}
+
+/** The real Agent SDK over a stand-in agent in a sandbox whose input fails
+ * once, as envd's did (tavya-error a4e530f886122123): a message sent to the
+ * working agent cannot be delivered. The turn fails as the Claude adapter's
+ * does, with what `RemoteSpawnedProcess` reports of the process. */
+async function inputLost(): Promise<Error> {
+  const [{ query }, { RemoteSpawnedProcess }] = await Promise.all([import('@anthropic-ai/claude-agent-sdk'), import('./remote-process.js')]);
+  let out!: (chunk: string) => void;
+  let exit!: (code: number | null, termination?: { signal: NodeJS.Signals }) => void;
+  let users = 0;
+  const say = (message: Record<string, unknown>) => out(`${JSON.stringify(message)}\n`);
+  const world = {
+    handle: { id: 'mock_input_lost', root: '/workspace' },
+    async openPty() {
+      return {
+        onData(listener: typeof out) { out = listener; queueMicrotask(() => out('\x1eKARMAX_AGENT_READY\x1e\n')); return () => {}; },
+        onExit(listener: typeof exit) { exit = listener; return () => {}; },
+        async write(data: string) {
+          for (const line of data.split('\n').filter(Boolean)) {
+            let frame: any;
+            try { frame = JSON.parse(line); } catch { continue; }
+            if (frame.type === 'control_request')
+              say({ type: 'control_response', response: { subtype: 'success', request_id: frame.request_id, response: {} } });
+            if (frame.type !== 'user') continue;
+            if (++users > 1) throw new Error('[unavailable] sandbox input could not be sent');
+            say({ type: 'system', subtype: 'init', session_id: 'mock-input-lost', mcp_servers: [] });
+            say({ type: 'assistant', session_id: 'mock-input-lost', message: { role: 'assistant', content: [{ type: 'text', text: 'Working.' }] } });
+          }
+        },
+        async resize() {},
+        async close() { queueMicrotask(() => exit(null, { signal: 'SIGHUP' })); },
+      };
+    },
+    async exec() { return { code: 0, stdout: '', stderr: '' }; },
+  } as unknown as World;
+  let child: InstanceType<typeof RemoteSpawnedProcess> | undefined;
+  const stop = new AbortController();
+  let followUp!: () => void;
+  const followUpSent = new Promise<void>((resolve) => { followUp = resolve; });
+  const user = (content: string): SDKUserMessage => ({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null });
+  async function* prompt() {
+    yield user('work');
+    await followUpSent;
+    yield user('status check');
+    await new Promise<void>((resolve) => stop.signal.addEventListener('abort', () => resolve(), { once: true }));
+  }
+  try {
+    for await (const message of query({ prompt: prompt(), options: { abortController: stop,
+      spawnClaudeCodeProcess: (spawned) => (child = new RemoteSpawnedProcess(world, 'agent', '/workspace', {}, spawned.signal)) as unknown as SpawnedProcess } }))
+      if (message.type === 'assistant') followUp();
+    return new Error('the agent ended although its input failed');
+  } catch (error) {
+    return child?.lost ?? (error instanceof Error ? error : new Error(String(error)));
+  } finally { stop.abort(); }
 }
 
 export class MockAdapter implements AgentAdapter {
@@ -399,6 +458,12 @@ export class MockAdapter implements AgentAdapter {
           const told = input.messages.some((m) => m.text.includes('Your previous session ended'));
           outputs.push(told ? 'fresh session, told why' : 'fresh session');
           break;
+        }
+        case 'inputlostonce': {
+          const key = `${input.world.handle.id}:inputlost`;
+          if (failedOnce.has(key)) break;
+          failedOnce.add(key);
+          throw await inputLost();
         }
         case 'sigtermonce': {
           const key = `${input.world.handle.id}:sigterm`;
