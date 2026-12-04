@@ -5002,7 +5002,7 @@ export class Gateway {
           ...(projectId ? { projectId } : {}),
           ...(person ? { userId: person.startsWith('user:') ? person : `user:${person}` } : {}),
           coverageFrom: (await new AttentionLedger(store).coverage())?.from,
-          readable: async (id) => (await this.deps.tokens.check(token, 'task:read', { projectId: id, organizationId })).ok,
+          readable: async (id) => await this.authz.can(token, 'task:read', { projectId: id, organizationId }),
         }));
       }
       const metrics = p.match(/^\/api\/organizations\/([^/]+)\/metrics(\/thresholds)?$/);
@@ -5022,7 +5022,7 @@ export class Gateway {
           if (method !== 'GET') return this.json(res, 405, { error: 'method not allowed' });
           const { DEFAULT_THRESHOLDS, THRESHOLD_RULES } = await import('../domain/metrics.js');
           return this.json(res, 200, { thresholds: await readThresholds(store, organizationId), defaults: DEFAULT_THRESHOLDS, rules: THRESHOLD_RULES,
-            canManage: (await this.deps.tokens.check(token, 'organization:edit', { organizationId })).ok });
+            canManage: await this.authz.can(token, 'organization:edit', { organizationId }) });
         }
         if (method !== 'GET') return this.json(res, 405, { error: 'method not allowed' });
         const projectId = url.searchParams.get('project') || undefined;
@@ -5035,10 +5035,10 @@ export class Gateway {
           ...(projectId ? { projectId } : {}),
           ...(incidents === 'all' || incidents === 'none' ? { incidents } : {}),
           coverageFrom: (await new MetricsLedger(store).coverage())?.from,
-          readable: async (id) => (await this.deps.tokens.check(token, 'project:read', { projectId: id, organizationId })).ok,
+          readable: async (id) => await this.authz.can(token, 'project:read', { projectId: id, organizationId }),
         });
         // Money only for whoever may see it, as on Insights.
-        const money = (await this.deps.tokens.check(token, 'payment:read', { organizationId })).ok;
+        const money = await this.authz.can(token, 'payment:read', { organizationId });
         return this.json(res, 200, money ? report : { ...report, cost: null, daily: { ...report.daily, series: { ...report.daily.series, costUsd: undefined } },
           weekly: { ...report.weekly, series: { ...report.weekly.series, costUsd: undefined } } });
       }
