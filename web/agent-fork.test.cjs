@@ -412,7 +412,8 @@ let depIds = [], depHtml = '', depChange, depPickerClick;
 const depLabel = { hidden: true };
 const depInput = {
   dataset: { taskId: source.id }, checked: false,
-  closest: (selector) => selector === '.af-resume-dependency' ? depLabel : selector === '.af-resume-add-dependency' ? depInput : { _sourceTask: source },
+  closest: (selector) => selector === '.af-resume-dependency' ? depLabel : selector === '.af-resume-add-dependency' ? depInput
+    : selector === '.agent-field' ? { dataset: { agent: 'do' } } : { _sourceTask: source },
 };
 const depRoot = {
   dataset: {}, querySelectorAll: () => [depInput], querySelector: () => null,

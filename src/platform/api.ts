@@ -1440,7 +1440,14 @@ export class KarmaxApi {
       if (typeof sourceId !== 'string' || !sourceId) continue;
       const source = (await this.deps.store.getTask(sourceId));
       if (!source) throw new NotFoundError(`no task ${sourceId} to resume from`);
-      (await this.requireAsPerson(token, 'get_conversation', { projectId: source.projectId, taskId: sourceId }));
+      // Nobody sets up a fork of an agent whose conversation they could not read themselves.
+      (await this.requireAsPerson(token, 'get_conversation', { projectId: source.projectId, taskId: sourceId }).catch(async (error) => {
+        if (!(error instanceof CapabilityError)) throw error;
+        const sourceProject = (await this.deps.store.getProject(source.projectId));
+        const name = JSON.stringify(sourceProject?.name ?? source.projectId);
+        const reference = source.num != null ? `#${source.num}` : JSON.stringify(source.title);
+        throw new CapabilityError(`You can’t fork ${reference}: its conversation is in project ${name}, which you can’t read. An administrator of this organization can give you access to ${name} (${error.message})`);
+      }));
       const at = (resumeFrom as Record<string, unknown>).at;
       if (at === undefined) continue;
       if (typeof at !== 'string' || !(await this.sourceCut(resumeFrom as { taskId: string; role?: string; at: string })).cut.last)
@@ -1944,8 +1951,14 @@ export class KarmaxApi {
       const held: Partial<AuthorizationSelection> | undefined = avatar ? avatar.authorization
         : own ?? task.params._authorization as Partial<AuthorizationSelection> | undefined;
       if (authorizationReaches(held, source.projectId, task.projectId)) continue;
-      const whose = avatar ? `${JSON.stringify(avatar.name)}’s` : own ? `the ${participantLabel(participant)}’s` : 'this task’s';
-      throw new ValidationError(`Add project ${JSON.stringify(sourceProject?.name ?? source.projectId)} to ${whose} Authorization to fork ${reference}`);
+      // Each names what to change and who may: the task's Authorization (its
+      // main agent's fork is the task's own), the agent's (it named one; left
+      // unset, `withForkReach` adds the project), or the Avatār's.
+      const name = JSON.stringify(sourceProject?.name ?? source.projectId);
+      throw new ValidationError(avatar
+        ? `Add project ${name} to ${JSON.stringify(avatar.name)}’s Authorization to fork ${reference}; whoever manages that Avatār can`
+        : own ? `Add project ${name} to the ${participantLabel(participant)}’s Authorization to fork ${reference}, or leave it unset: it then gets this task’s Authorization plus ${name}`
+          : `Add project ${name} to this task’s Authorization to fork ${reference}: its agent reads that conversation as this task (only someone with access to ${name} can add it)`);
     }
   }
 
@@ -2239,13 +2252,15 @@ export class KarmaxApi {
     // Review route: the project's Task defaults are written for people's tasks.
     if (!args.createdBy && !Object.hasOwn(taskOverrides, 'confirm') && manifest.params.some((field) => field.name === 'confirm')) {
       const review = await this.creatorReview(caller);
-      // Only where its fork could read that agent's conversation: an agent in
-      // another project the task's authorization does not reach (an
-      // organization's CEO making a task in one of its projects) leaves the
-      // project's own Review route, rather than refusing the task.
+      // In another project too (an organization's CEO making a task in one of
+      // its projects): its Reviewer is given that project (`withForkReach`),
+      // not the task. Only an agent that could not grant it — a token without
+      // task:create in its own project — leaves the project's own Review route,
+      // rather than refusing the task.
       const reviewer = review?.layers?.[0]?.resumeFrom?.taskId;
       const reviewerProject = reviewer ? (await this.deps.store.getTask(reviewer))?.projectId : undefined;
-      if (review && (!reviewerProject || authorizationReaches(selectionOf(authorization, args.projectId), reviewerProject, args.projectId)))
+      if (review && (!reviewerProject || authorizationReaches(selectionOf(authorization, args.projectId), reviewerProject, args.projectId)
+        || (await this.deps.tokens.check(token, 'task:create', { projectId: reviewerProject, organizationId })).ok))
         taskOverrides.confirm = review as unknown as ValueMap[string];
     }
     (await this.validateAndAuthorizeResumeSources(token, taskOverrides, args.projectId));
@@ -3956,7 +3971,11 @@ export class KarmaxApi {
     const taskId = task.id;
     const editInPlace = !!task.params?.draft || task.params?.triggerState === 'armed' || !!task.params?.repeatable;
     const next = { ...this.storedAgentAuthorizations(task) };
-    const requested = normalizeAgentAuthority(authority, participantLabel(key));
+    const own = normalizeAgentAuthority(authority, participantLabel(key));
+    // Cleared, an agent forking another project's agent still reaches it (`withForkReach`).
+    const spec = (await this.taskAgentSpecs(task)).specs.get(key);
+    const forksAvatar = !!spec && !!(await forkedAvatar(this.deps.store, task.projectId, spec, (await this.deps.store.taskPersonUserId(task.id))));
+    const requested = spec && !forksAvatar ? (await this.withForkReach(task, spec, own)) : own;
     if (requested) next[key] = await this.agentAuthorizationFor(token, caller, task, key, requested, {
       mayAttenuate: editInPlace && options.allowAttenuation === true,
       accepted: options.acceptAttenuation === true, prior: next[key], force: true,
@@ -4003,11 +4022,12 @@ export class KarmaxApi {
     for (const key of keys) {
       delete next[key];
       const spec = specs.get(key);
-      const requested = spec ? normalizeAgentAuthority(spec.authority, participantLabel(key)) : undefined;
-      if (!requested) continue;
+      const own = spec ? normalizeAgentAuthority(spec.authority, participantLabel(key)) : undefined;
       // An agent that forks an Avatār it may call acts with what it asks for of
       // the Avatār's authority (all of it when it asks for nothing).
-      const avatar = (await forkedAvatar(this.deps.store, task.projectId, spec, (await this.deps.store.taskPersonUserId(task.id))));
+      const avatar = spec && (await forkedAvatar(this.deps.store, task.projectId, spec, (await this.deps.store.taskPersonUserId(task.id))));
+      const requested = avatar || !spec ? own : (await this.withForkReach(task, spec, own));
+      if (!requested) continue;
       if (avatar) {
         const granted = (await this.avatarGrant(avatar, task.projectId, requested.authorization, requested.credentialGrants));
         next[key] = { ...granted, ...(requested.paymentPolicy ? { paymentPolicy: requested.paymentPolicy } : {}), requested } as StoredAgentAuthorization;
@@ -4025,6 +4045,32 @@ export class KarmaxApi {
       });
     }
     return next;
+  }
+
+  /**
+   * The authority an agent other than the main one asks for when it forks an
+   * agent of another project (a Reviewer forking the organization's CEO): its
+   * own, and — when it names no Authorization and the task's does not reach
+   * the project it forks from — the task's, plus that project. It is then
+   * granted like any agent's own authority (`agentAuthorizationFor`): by
+   * whoever sets the agent up, never more than they hold, delegated from them
+   * and re-checked on every turn; the task's own agent does not get the
+   * project. A main agent's fork is the task's own (`assertForkSourcesReadable`),
+   * and an Avatār's fork acts with the Avatār's authority.
+   */
+  private async withForkReach(task: TaskRecord, spec: Partial<AgentSpec>, own: AgentAuthority | undefined)
+    : Promise<AgentAuthority | undefined> {
+    const sourceId = spec.resumeFrom?.taskId;
+    if (own?.authorization || !sourceId) return own;
+    const source = (await this.deps.store.taskMetadataAsync(sourceId));
+    if (!source || source.projectId === task.projectId) return own;
+    const organizationId = (await this.deps.store.projectOrganizationAsync(task.projectId)) ?? 'org_personal';
+    if (((await this.deps.store.projectOrganizationAsync(source.projectId)) ?? 'org_personal') !== organizationId) return own;
+    const project = (await this.deps.store.getProject(task.projectId));
+    const selection = (await this.taskGrants(task)).authorization ?? (project ? (await this.authorizationDefault(project)) : undefined);
+    if (!selection || authorizationReaches(selection, source.projectId, task.projectId)) return own;
+    return { ...own, authorization: { level: selection.level, scope: 'projects',
+      projectIds: [...new Set([...(selection.projectIds?.length ? selection.projectIds : [task.projectId]), source.projectId])] } };
   }
 
   /** One agent's effective authorization, computed exactly like the task's in
