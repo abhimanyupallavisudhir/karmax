@@ -198,10 +198,15 @@ const parkedForInput = (task: JsonObject) => str(task.stage) === 'do' && str(tas
 // template bakes in and the rehearsal's sandbox image does not.
 const mockAgentSpec = { provider: 'mock', mcpConnections: [] };
 const mockAgent = { 'agent:do': mockAgentSpec };
+// Each task names its disk: the stand-in's sandboxes are containers that see
+// the runner's whole disk, so Auto (wiki features/auto-computers) would size
+// the next task from tens of GB "used" and ask E2B for more than its 22 GB
+// (production's E2B sandboxes are 22 GB, which is what they ask for here).
+const seedParams = { ...mockAgent, computer: { diskGb: 22 } };
 
 async function createTask(session: Session, projectId: string, title: string, prompt: string, extra: JsonObject = {}): Promise<string> {
   const task = obj(await session.call('POST', `/api/projects/${projectId}/tasks`,
-    { title, prompt, params: mockAgent, ...extra }));
+    { title, prompt, params: seedParams, ...extra }));
   const id = str(task.id);
   if (!id) throw new Error(`creating "${title}" returned no id: ${JSON.stringify(task)}`);
   console.log(`  task ${id} "${title}"`);
