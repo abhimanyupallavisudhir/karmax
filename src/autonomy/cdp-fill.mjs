@@ -271,5 +271,9 @@ async function main() {
   }
 }
 
-if (process.argv[2] === '--bridge') void bridge(process.argv[3] ?? '', process.argv[4] ?? '', process.argv[5] ?? '', process.argv[6] === '--any');
+// The sign-in handover helper (session-handover.mjs) imports this file for its
+// CDP client and sets the flag first: as a library it runs nothing.
+export { wsClient, findPage, assertLoopback };
+if (globalThis.KARMAX_CDP_FILL_LIBRARY) { /* imported */ }
+else if (process.argv[2] === '--bridge') void bridge(process.argv[3] ?? '', process.argv[4] ?? '', process.argv[5] ?? '', process.argv[6] === '--any');
 else main().then(() => process.exit(0)).catch((e) => fail(e?.message ?? String(e)));

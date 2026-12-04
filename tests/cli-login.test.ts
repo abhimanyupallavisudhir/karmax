@@ -120,7 +120,8 @@ it('keeps the sign-in when the server cannot refresh it right now, and says why 
     expect(outage.code).not.toBe(0);
     expect(outage.stderr).not.toContain('expired');
     expect(outage.stderr).toContain('busy or restarting');
-    expect(outage.stderr).not.toMatch(/HTTP|502/);
+    // Without the server's address: its random port may hold "502" (CI run 47294015594, port 45027).
+    expect(outage.stderr.replaceAll(url, '')).not.toMatch(/HTTP|502/);
     expect(storedCredential(url)?.refreshToken).toBe('tvr_grant_x.secret');
 
     reply = { status: 400, type: 'application/json',

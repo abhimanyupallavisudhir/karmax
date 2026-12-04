@@ -13,14 +13,15 @@ import { AdapterTurn, AgentAdapter, PlatformToolContext, TurnInput, RUNAWAY_BACK
 import { TOOL_SCHEMAS, PLATFORM_TOOL_SCHEMAS, SDK_CONTROL_TOOL_SCHEMAS, COMPUTERLESS_TOOL_SCHEMAS, computerlessToolHandlers, platformToolHandlers } from './tools.js';
 import { AskToolset, isComputerlessWorld, loginNeedsComputer, platformOnlyHarness } from './computerless.js';
 import { CLAUDE_DEFAULT_MODEL, claudeMaxTokens, claudeMessagesEffort } from './effort.js';
-import { anthropicUserContent, collectAnthropicImageBlocks } from './images.js';
-import { messagesToDeliver, conversationToPromptText } from './history.js';
+import { anthropicPromptContent, anthropicUserContent } from './images.js';
+import { messagesToDeliver } from './history.js';
 import { createFollowUpInjector, toSdkUserMessage, followUpContent, withClaudeStartupDeadline, endBoundedStream } from './sdk-stream.js';
 import { agentMcpToConfig } from '../contrib/manifests.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { newSubagentTracker, trackTaskMessage, pendingSubagentCount, pendingBackgroundShellCount, backgroundShellDescriptions } from './subagents.js';
 import {
+  AGENT_INPUT_LOST,
   AgentChannelLost,
   AgentToolsUnavailable,
   toolsUnavailableActivity,
@@ -505,14 +506,11 @@ export class ClaudeAdapter implements AgentAdapter {
     // Attribute agent turns (`assistant:`) so a replayed full transcript — a fork, or
     // a resume whose provider session couldn't be reattached — never folds the agent's
     // OWN prior replies back in as fresh user input (§7.2). The initial delta collapses
-    // to one user turn (text concatenated, images appended); later follow-ups arrive as
-    // their own user messages via in-flight injection below.
-    const userText = conversationToPromptText(convo) ||
-      (input.session ? 'Continue from the latest instruction.' : 'Begin the task described in the system prompt.');
-    const imageBlocks = collectAnthropicImageBlocks(convo);
-    const initialContent: string | any[] = imageBlocks.length
-      ? [...(userText ? [{ type: 'text', text: userText }] : []), ...imageBlocks]
-      : userText;
+    // to one user turn (each message's images right after its own text, never gathered
+    // after the newest message); later follow-ups arrive as their own user messages via
+    // in-flight injection below.
+    const initialContent = anthropicPromptContent(convo,
+      { empty: input.session ? 'Continue from the latest instruction.' : 'Begin the task described in the system prompt.' });
 
     // Streaming-input mode (SPEC §5.6): the SDK's `prompt` is a live async iterable.
     // We yield the initial delta, keep the stream open, and inject follow-ups that land
@@ -637,7 +635,12 @@ export class ClaudeAdapter implements AgentAdapter {
     // first given.
     let streamDue: (() => unknown) | undefined;
     let expectStreamEnd = (reason: () => unknown) => { streamDue ??= reason; };
+    // Whether this adapter stopped the harness. The SDK also aborts this
+    // controller itself, when it cannot write the prompt stream to the
+    // harness, and then reports "Claude Code process aborted by user".
+    let stopRequested = false;
     const onAbort = () => {
+      stopRequested = true;
       try { abortController.abort(); } catch { /* already aborted */ }
       expectStreamEnd(() => Object.assign(new Error('The agent was stopped, but the Agent SDK\'s stream did not end'), { name: 'AbortError' }));
     };
@@ -1216,6 +1219,10 @@ export class ClaudeAdapter implements AgentAdapter {
         if (e instanceof ProviderFailure || e instanceof AgentChannelLost) throw e;
         if (remoteProcess?.lost) throw remoteProcess.lost;
         if (remoteProcess?.unavailable) throw remoteProcess.unavailable;
+        // Nobody stopped this turn: the SDK did, having lost its way to write
+        // to the harness (tavya-error a4e530f886122123). A channel lost, not
+        // the agent's error: the turn retries and resumes its session.
+        if (abortController.signal.aborted && !stopRequested) throw sdkStoppedAgent(abortController.signal.reason);
         throw e; // preserve the original stack for unrelated SDK failures
       }
     } finally {
@@ -1374,6 +1381,13 @@ export function claudeToolSurface(options: { platformOnly: boolean; remote: bool
 } {
   if (options.platformOnly) return { controls: COMPUTERLESS_TOOL_SCHEMAS, stdioPlatform: false, builtIns: [] };
   return { controls: options.remote ? PLATFORM_TOOL_SCHEMAS : SDK_CONTROL_TOOL_SCHEMAS, stdioPlatform: !options.remote };
+}
+
+/** The Agent SDK stopped the harness by itself: it aborts its controller when
+ * writing the prompt stream to the harness fails (`streamInput`). */
+function sdkStoppedAgent(reason: unknown): AgentChannelLost {
+  const why = reason instanceof Error ? reason.message : reason === undefined ? '' : String(reason);
+  return new AgentChannelLost(`The Agent SDK stopped the agent: it could not write to it${why ? ` (${why})` : ''}; resuming the session`, AGENT_INPUT_LOST);
 }
 
 /**

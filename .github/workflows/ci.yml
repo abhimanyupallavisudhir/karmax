@@ -138,10 +138,13 @@ jobs:
         if: steps.browsers.outputs.cache-hit == 'true'
         run: npx playwright install-deps chromium
 
+      # xvfb and xdotool: the sign-in handover test presses keys in a real
+      # Chrome window (its permission prompt; tests/sign-in-handover.browser.test.ts);
+      # they come with this step so its name, which CI triage knows, stays.
       - name: Install password-store interoperability tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends age gnupg oathtool pass pass-extension-otp
+          sudo apt-get install -y --no-install-recommends age gnupg oathtool pass pass-extension-otp xvfb xdotool
       - uses: ./.github/actions/pinned-download
         with:
           url: https://github.com/gopasspw/gopass/releases/download/v1.17.2/gopass-1.17.2-linux-amd64.tar.gz

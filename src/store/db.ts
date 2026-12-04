@@ -5879,6 +5879,12 @@ export class Store {
     });
   }
 
+  /** The tasks a person follows (their own, the ones they were added to), newest first. */
+  async subscribedTaskIds(userId: string, limit = 200): Promise<string[]> {
+    return ((await this.db.prepare('SELECT taskId FROM task_subscribers WHERE principalKey=? ORDER BY createdAt DESC LIMIT ?')
+      .all(`user:${userId}`, Math.max(1, Math.min(limit, 1000)))) as Array<{ taskId: unknown }>).map((r) => String(r.taskId));
+  }
+
   async subscribersFor(taskId: string): Promise<PrincipalRef[]> {
     return ((await this.db.prepare('SELECT principal FROM task_subscribers WHERE taskId=? ORDER BY createdAt, rowid').all(taskId)) as any[])
       .map((r) => JSON.parse(r.principal));
@@ -7592,7 +7598,9 @@ export class Store {
       // turn's session checkpoint and journal.
       for (const value of [`session:${taskId}:`, `sessionmeta:${taskId}:`, `turnsession:${taskId}#`, `turnsession:${taskId}:`, `turnresult:${taskId}:`, `task-create:${taskId}:`,
         `turnend:${taskId}:`, `view-conversation:${taskId}:`, `view-publication-fence:${taskId}:`, `resource-checkpoint:${taskId}:`, `resource-stamp:${taskId}:`, `resource-changes:${taskId}:`,
-        `secretref:${taskId}:`]) await this.kvDeletePrefix(value);
+        `secretref:${taskId}:`,
+        // An Avatār called in to decide its requests (src/platform/avatar-decisions.ts).
+        `avatar-decision:${taskId}:`]) await this.kvDeletePrefix(value);
     }
   
     });

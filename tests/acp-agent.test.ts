@@ -183,6 +183,8 @@ describe('generic ACP agent adapter', () => {
     session?: string;
     fork?: boolean;
     image?: boolean;
+    /** Earlier messages ahead of the new one: an image on the first, as a replay hands them over. */
+    replay?: boolean;
     provider?: 'opencode' | 'kimi' | 'grok';
     model?: string;
     modelProvider?: string;
@@ -216,7 +218,10 @@ describe('generic ACP agent adapter', () => {
         model, effort: 'high', maxTurns: 7, role: 'do',
       },
       world: { handle: { id: 'w', root: dir, branch: 'task', base: 'main' } },
-      messages: [{ id: 'm', role: 'user', text: 'make it beautiful', ts: 0, ...(image ? { images: [image] } : {}) }],
+      messages: opts.replay
+        ? [{ id: 'old', role: 'user', text: 'here is the error', ts: 0, ...(image ? { images: [image] } : {}) },
+          { id: 'a1', role: 'agent', text: 'noted', ts: 1 }, { id: 'm', role: 'user', text: 'make it beautiful', ts: 2 }]
+        : [{ id: 'm', role: 'user', text: 'make it beautiful', ts: 0, ...(image ? { images: [image] } : {}) }],
       systemPrompt: opts.systemPrompt ?? 'Work carefully.',
       role: 'do',
       resolvedAuth: { ...(opts.subscription ? {} : { apiKey: 'secret-kimi-key' }), configHome: path.join(dir, 'home'),
@@ -294,6 +299,15 @@ describe('generic ACP agent adapter', () => {
     } finally {
       if (prior === undefined) delete process.env.XAI_API_KEY; else process.env.XAI_API_KEY = prior;
     }
+  });
+
+  // ceo #2: a fresh session's replay must not hand an earlier message's image over as the newest one's.
+  it('replays an earlier message\'s image after that message, not after the newest one', async () => {
+    const { records } = await run({ image: true, replay: true });
+    const prompt = records.find((r) => r.method === 'session/prompt').params.prompt;
+    expect(prompt.map((block: any) => block.type)).toEqual(['text', 'image', 'text']);
+    expect(prompt[0].text).toMatch(/here is the error$/);
+    expect(prompt[2].text).toBe('assistant: noted\n\nmake it beautiful');
   });
 
   it('negotiates ACP, configures the advertised model/effort, passes MCP, and verifies end_turn', async () => {

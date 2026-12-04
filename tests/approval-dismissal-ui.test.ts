@@ -13,7 +13,7 @@ const slice = (from: string, to: string) => {
   const start = app.indexOf(from);
   vm.runInContext(app.slice(start, app.indexOf(to, start)), context);
 };
-slice('function credentialChoices(', 'function wireAuthorizationRequestActions(');
+slice('function decidedByHtml(', 'function wireAuthorizationRequestActions(');
 slice('function connectionRows(', '/** Distinct names for a person');
 slice('function approvalHistoryLink(', '// The shell, last in the rail');
 slice('function inboxEventChanges(', 'let inboxRefreshTimer');

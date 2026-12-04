@@ -197,7 +197,7 @@ describe('autonomous project', () => {
     const agent = await agentToken(f, task.id, 'dev');
     const asked = await f.api.requestPermission(agent, { capabilities: ['review:approve'], reason: 'Approve my own release review' });
     expect(asked).toMatchObject({ status: 'needs_approval', audience: [`avatar:${autonomy.avatarTaskId}`] });
-    const decider = (await f.store.listTasks(f.project.id)).find((candidate) => candidate.title.endsWith('decide permission request'))!;
+    const decider = (await f.store.listTasks(f.project.id)).find((candidate) => candidate.params?._avatarRole === 'decide' && candidate.title.startsWith('Avatār: Let '))!;
     expect(decider.params).toMatchObject({ _avatarRole: 'decide', 'agent:do': { resumeFrom: { taskId: autonomy.avatarTaskId } } });
     expect(String(decider.params.prompt)).toMatch(/Approve my own release review/);
   });
@@ -211,7 +211,7 @@ describe('autonomous project', () => {
       const own = await vault.save({ type: 'note', label: 'Shop admin', domains: ['shop.example'], ownerProjectId: f.project.id, policy: { use: 'ask', reveal: 'ask' } });
       const task = await f.api.createTask(f.owner, { projectId: f.project.id, prompt: 'Refund the order', draft: true });
       const agent = await agentToken(f, task.id, 'owner');
-      const deciders = async () => (await f.store.listTasks(f.project.id)).filter((candidate) => candidate.title.endsWith('decide credential request'));
+      const deciders = async () => (await f.store.listTasks(f.project.id)).filter((candidate) => candidate.params?._avatarRole === 'decide' && /^Avatār: (#\d+|a task) may (use|see) /.test(candidate.title));
       await f.api.routeCredentialRequest(agent, { id: 'vreq_1', taskId: task.id, itemId: shared.id, mode: 'use', status: 'pending',
         why: 'to refund order 42', createdAt: Date.now() });
       if (scope === 'project') expect(await deciders()).toEqual([]);
@@ -231,7 +231,7 @@ describe('autonomous project', () => {
     const agent = await agentToken(f, task.id, 'dev');
     await f.api.routeConnectionRequest(agent, { id: 'conn_1', organizationId: 'org_personal', toolkit: 'gmail', label: 'gmail', projectIds: [],
       taskId: task.id, why: 'to answer customers', status: 'requested', createdAt: Date.now(), updatedAt: Date.now() });
-    const decider = (await f.store.listTasks(f.project.id)).find((candidate) => candidate.title.endsWith('decide app connection request'))!;
+    const decider = (await f.store.listTasks(f.project.id)).find((candidate) => candidate.params?._avatarRole === 'decide' && /^Avatār: (#\d+|a task) may connect /.test(candidate.title))!;
     expect(decider.params).toMatchObject({ _avatarRole: 'decide' });
     const prompt = String(decider.params.prompt);
     expect(prompt).toMatch(/gmail/);

@@ -1,0 +1,2 @@
+{"source": "#774 (task_mvtyfbml95eb3e6287), commit a66b9f91", "kind": "code", "limit": 1800,
+ "messages": ["prompt.md"], "grader": ["./check.sh"]}

@@ -74,15 +74,20 @@ export async function consolePage(options: { api?: ApiHandler; viewport?: { widt
   // Fail a missing element within a test's budget instead of Playwright's 30 s default.
   page.setDefaultTimeout(8_000);
   page.on('pageerror', (error) => errors.push(error.message));
-  await page.goto(`http://console.test${options.path ?? '/'}`);
-  await page.addStyleTag({ content: fs.readFileSync(path.join(WEB, 'styles.css'), 'utf8') });
-  for (const script of scripts) {
-    let source = fs.readFileSync(path.join(WEB, script), 'utf8');
-    if (script === 'app.js') source = source.replace(/^boot\(\)\.catch\(.*$/m, '');
-    await page.addScriptTag({ content: source });
-  }
+  const load = async () => {
+    await page.goto(`http://console.test${options.path ?? '/'}`);
+    await page.addStyleTag({ content: fs.readFileSync(path.join(WEB, 'styles.css'), 'utf8') });
+    for (const script of scripts) {
+      let source = fs.readFileSync(path.join(WEB, script), 'utf8');
+      if (script === 'app.js') source = source.replace(/^boot\(\)\.catch\(.*$/m, '');
+      await page.addScriptTag({ content: source });
+    }
+  };
+  await load();
   return {
     page, calls, errors,
+    /** Load the page again (its storage stays, as a reload keeps it); state is set up afresh. */
+    reload: load,
     /** Evaluate console code in the page, where its globals are in scope. */
     run: <T = unknown>(source: string) => page.evaluate((code) => (0, eval)(code), source) as Promise<T>,
     /** Toast messages shown so far. */

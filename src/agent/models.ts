@@ -1,3 +1,4 @@
+import { FREEHAND_VENDORS } from './freehand-install.js';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -438,3 +439,18 @@ export function mergeModels(groups: AvailableModel[][]): AvailableModel[] {
   }
   return [...byId.values()];
 }
+
+/** Freehand's models (wiki features/freehand-harness): OpenCode's API-key
+ * models of the vendors Freehand speaks to, named alike so one model reads the
+ * same in both harnesses; with no such key, a few real ones to show what a key
+ * would unlock (a task on one waits for it). */
+export function freehandModelCatalog(keyModels: AvailableModel[]): AvailableModel[] {
+  const runs = (model: AvailableModel) => Object.hasOwn(FREEHAND_VENDORS, model.id.slice(0, Math.max(0, model.id.indexOf('/'))));
+  const listed = keyModels.filter(runs);
+  return listed.length ? listed : [
+    { id: 'anthropic/claude-opus-5-5', displayName: 'Claude Opus 5.5' },
+    { id: 'openai/gpt-6.2-astra', displayName: 'GPT-6.2 Astra' },
+    { id: 'openrouter/google/gemini-4-neon', displayName: 'Gemini 4 Neon (OpenRouter)' },
+  ];
+}
+

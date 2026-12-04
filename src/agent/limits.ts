@@ -187,11 +187,17 @@ export function cappedModelWindow(reading: UsageResult | undefined, model: strin
     && modelWindowServes(m.name, model));
 }
 
+/** What a resumed agent is told when input to it was lost on the way. */
+export const AGENT_INPUT_LOST = 'your connection to tavya broke, so a tool result or message may not have reached you; '
+  + 'check what you were doing before relying on it (a job you started keeps running)';
+
 /** The agent's harness resumed work after karmax had closed its input stream —
  * typically a background task it was waiting on (a timer, a CI poll) finished
  * after the settle grace. With the stream closed every karmax tool fails, so the
  * turn is retried as infrastructure: the next attempt resumes the same session
- * with a working channel. `summary` tells the resumed agent what happened. */
+ * with a working channel. `summary` tells the resumed agent what happened.
+ * Also input the harness never got: a write its sandbox could not deliver, or
+ * the Agent SDK stopping it because it could not write (a4e530f886122123). */
 export class AgentChannelLost extends Error {
   constructor(message: string, readonly summary: string) {
     super(message);
