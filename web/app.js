@@ -6779,7 +6779,7 @@ function connectWs() {
       if (ev.type === 'session.forked') S.forkHistory = {};
       // Its Notes or its mode changed (wiki features/long-running).
       if ((ev.type === 'notes.updated' || ev.type === 'long-running.changed') && S.view?.taskId === ev.taskId) {
-        loadAgentNotes(S.view, true);
+        if (S.view.longRunning || ev.payload?.longRunning) loadAgentNotes(S.view, true);
         if (ev.type === 'long-running.changed') refreshTask('params');
       }
       // A message of mine that waited carried the work on in a new task (after Confirm).
@@ -11501,7 +11501,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
             </div>`}
             ${judgeForm ? '' : `<section class="tf-section tf-triggers">${triggersSection(values, draft?.id)}</section>`}
             ${templateEdit || judgeForm ? '' : avatarSectionTag}
-            ${coordinatorSelectable(fields) && !judgeForm ? `<section class="tf-section tf-coordinator">${coordinatorSectionHtml(values.coordinator)}</section>` : ''}
+            ${coordinatorSelectable(fields) && !judgeForm ? `<section class="tf-section tf-coordinator">${coordinatorSectionHtml(values.coordinator, values.longRunning)}</section>` : ''}
           </div>
           <aside class="tf-side">
             <div class="form-row" data-row="__org">
@@ -11821,6 +11821,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     if (judgeForm) body.judge = avatar ? readJudgeSection($('#tf-body')) : false;
     const coordinator = readCoordinatorSection($('#tf-body'));
     if (coordinator) body.coordinator = coordinator;
+    const longRunning = readLongRunningSection($('#tf-body'));
+    if (longRunning !== undefined) body.longRunning = longRunning;
     // Where it came from in the Task store, which counts what the project took.
     if (values.template) body.template = values.template;
     // The wiki-context row. Always sent — even empty,
@@ -15496,7 +15498,7 @@ function taskRail(v, rec = taskRecord(v.taskId)) {
     ${notesSection(v)}
     <div class="rail-links">
       ${rec?.params?.draft || todos ? '' : '<button type="button" class="btn tool rail-link" id="todo-plus" title="Add a to-do">+ To-do</button>'}
-      ${!v.longRunning && (v.editableParams || []).includes('longRunning') && !agentNotesOf(v)?.exists
+      ${!v.longRunning && (v.editableParams || []).includes('longRunning')
         ? '<button type="button" class="btn tool rail-link" id="long-running-on" title="Its agent works from Notes it keeps, starting fresh sessions as its work goes on for days">Long-running</button>' : ''}
       ${rec?.params?.draft ? '' : approvalHistoryLink(v)}
       ${railDesktop(v)}
@@ -18839,10 +18841,10 @@ function loadAgentNotes(v, force) {
     .finally(() => { delete S.agentNotesLoading[v.taskId]; if (S.view?.taskId === v.taskId) scheduleTaskPageRender(); });
 }
 function agentNotesSection(v, rec) {
-  if (rec?.params?.draft) return '';
+  // Only a long-running task's page reads them: opening any other task costs no extra request.
+  if (rec?.params?.draft || !v.longRunning) return '';
   const notes = agentNotesOf(v);
   if (!notes) { loadAgentNotes(v); return ''; }
-  if (!v.longRunning && !notes.exists) return '';
   const editing = S.agentNotesEditing?.taskId === v.taskId ? S.agentNotesEditing : null;
   const pid = notes.projectId || rec?.projectId || S.projectId;
   const mode = (v.editableParams || []).includes('longRunning')
@@ -23058,16 +23060,29 @@ const COORDINATOR_TIP = 'Runs the project like its CEO: creates and steers other
 function coordinatorSelectable(fields) {
   return (fields || []).some((f) => f.name === 'multiPr');
 }
-function coordinatorSectionHtml(value) {
+// Long-running mode (wiki features/long-running): on by default for a co-ordinator.
+const LONG_RUNNING_TIP = 'Its agent works from Notes it keeps and starts fresh sessions as the work goes on for days, instead of one ever-growing session.';
+function coordinatorSectionHtml(value, longRunning) {
   const setting = value === true ? {} : value && typeof value === 'object' ? value : null;
   const hours = Number(setting?.wakeHours) > 0 ? Number(setting.wakeHours) : COORDINATOR_DEFAULT_HOURS;
+  const long = typeof longRunning === 'boolean' ? longRunning : !!setting;
   return `<div class="form-row" data-row="__coordinator">
     <div class="tf-coordinator-line">
       <label class="tf-coordinator-toggle"><input type="checkbox" class="toggle" id="tf-coordinator" ${setting ? 'checked' : ''}> Permanent co-ordinator</label>${policyTip(COORDINATOR_TIP)}
       <label class="tf-coordinator-wake" ${setting ? '' : 'hidden'}>Checks in every
         <input type="number" id="tf-coordinator-hours" min="0.02" max="8760" step="any" inputmode="decimal" value="${esc(String(hours))}" aria-label="Check-in interval (hours)"> h</label>
     </div>
+    <div class="tf-coordinator-line">
+      <label class="tf-coordinator-toggle"><input type="checkbox" class="toggle" id="tf-long-running" ${long ? 'checked' : ''}> Long-running</label>${policyTip(LONG_RUNNING_TIP)}
+    </div>
   </div>`;
+}
+// params.longRunning only when it differs from the default (on for a co-ordinator), so the default can still change.
+function readLongRunningSection(root) {
+  const box = root?.querySelector('#tf-long-running');
+  if (!box) return undefined;
+  const coordinator = !!root.querySelector('#tf-coordinator')?.checked;
+  return box.checked === coordinator ? undefined : box.checked;
 }
 function readCoordinatorSection(root) {
   if (!root?.querySelector('#tf-coordinator')?.checked) return undefined;
@@ -23097,6 +23112,11 @@ function wireCoordinatorSection(root) {
   };
   box.addEventListener('change', apply);
   apply();
+  // Long-running follows the co-ordinator box until someone sets it.
+  const long = root.querySelector('#tf-long-running');
+  let longChosen = false;
+  long?.addEventListener('change', () => { longChosen = true; });
+  box.addEventListener('change', () => { if (long && !longChosen) long.checked = box.checked; });
 }
 // A co-ordinator's prompt is its role (wiki features/coordinator § Role prompt):
 // ticking the box puts it in the prompt — above anything written there —

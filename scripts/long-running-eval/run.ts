@@ -7,6 +7,7 @@
  *   npx tsx scripts/long-running-eval/run.ts fetch   --task <id> --name ceo [--notes-page <projectId>:<path>] [--events-since <seq>]
  *   npx tsx scripts/long-running-eval/run.ts propose --name ceo
  *   npx tsx scripts/long-running-eval/run.ts run     --name ceo [--arms replay,brief,tools] [--model claude-opus-5-5] [--effort medium]
+ *   npx tsx scripts/long-running-eval/run.ts summary --name ceo
  *
  * fetch reads a task's conversation, to-do list, prompt (and a wiki page to
  * stand for its Notes) from tavya with KARMAX_GATEWAY_URL / KARMAX_TOKEN into
@@ -137,7 +138,8 @@ async function turn(arm: string, system: Anthropic.TextBlockParam[], prompt: str
   for (let round = 0; round < 10; round++) {
     const t0 = Date.now();
     let first = 0;
-    const stream = client.messages.stream({ model, max_tokens: 16_000, system, messages, output_config: { effort },
+    // An answer is short; a turn that writes more has gone wrong (counted, not hidden).
+    const stream = client.messages.stream({ model, max_tokens: 4_000, system, messages, output_config: { effort },
       ...(tools.length ? { tools } : {}) });
     stream.on('streamEvent', (event) => { if (!first && event.type === 'content_block_start') first = Date.now() - t0; });
     const message = await stream.finalMessage();
@@ -217,7 +219,12 @@ async function run() {
   const done = new Set(fs.existsSync(out) ? fs.readFileSync(out, 'utf8').split('\n').filter(Boolean)
     .map((line) => { const call = JSON.parse(line); return `${call.question ?? ''}/${call.arm}`; }) : []);
   const record = (call: object) => fs.appendFileSync(out, `${JSON.stringify(call)}\n`);
-  const instruction = 'Answer the newest message from what you know and your tools; do not start other work.';
+  // Said to every arm: answer only. An arm without tools is told so — its
+  // Notes and briefing name search_history, and a model told of a tool it
+  // lacks writes the calls out as text until its output runs out.
+  const instruction = (tools: boolean) => tools
+    ? 'Answer the newest message from what you know and your tools; do not start other work.'
+    : 'You have no tools in this turn: answer the newest message from what is in your context, and say so if it is not there; do not start other work.';
 
   // Notes: the page that stands for them, or written as a switch to the mode writes them.
   const given = path.join(dataDir, 'notes.md'), generated = path.join(dataDir, 'notes.generated.md');
@@ -233,10 +240,10 @@ async function run() {
   const tools = arms.includes('tools') ? await historyService(conversation, steps) : noTools;
 
   for (const q of questions) {
-    const asked: Message = { id: `u-eval-${q.id}`, role: 'user', text: `Owner: ${q.question}\n\n(${instruction})`, author: 'user:owner', authorLabel: 'Owner', ts: Date.now() };
-    const all = [...conversation, asked];
     for (const arm of arms) {
       if (done.has(`${q.id}/${arm}`)) continue;
+      const asked: Message = { id: `u-eval-${q.id}`, role: 'user', text: `Owner: ${q.question}\n\n(${instruction(arm === 'tools')})`, author: 'user:owner', authorLabel: 'Owner', ts: Date.now() };
+      const all = [...conversation, asked];
       let call: Call;
       let sizes: Record<string, number>;
       if (arm === 'replay') {
@@ -296,7 +303,30 @@ async function propose() {
   console.log(`kept ${kept.length} questions: data/${name}/questions.proposed.json (review, then save the chosen ones as questions.json)`);
 }
 
+// ── summary ──
+function summary() {
+  const file = path.join(here, 'results', `${name}.jsonl`);
+  const calls = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  const median = (xs: number[]) => { const v = [...xs].sort((a, b) => a - b); return v.length ? v[Math.floor((v.length - 1) / 2)]! : 0; };
+  const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / Math.max(1, xs.length);
+  console.log(`| ${name} | turns | input tokens (median) | output | first event (median) | cold $/turn | billed $/turn | tool calls |`);
+  console.log('|---|---|---|---|---|---|---|---|');
+  for (const arm of ['switch', 'replay', 'brief', 'tools']) {
+    const of = calls.filter((call) => call.arm === arm);
+    if (!of.length) continue;
+    const input = of.map((call) => call.inputTokens + call.cacheWrite + call.cacheRead);
+    console.log(`| ${arm} | ${of.length} | ${Math.round(median(input)).toLocaleString('en')} | ${Math.round(mean(of.map((c) => c.outputTokens)))} | ${(median(of.map((c) => c.firstEventMs)) / 1000).toFixed(1)} s | $${mean(of.map((c) => c.coldUsd)).toFixed(3)} | $${mean(of.map((c) => c.billedUsd)).toFixed(3)} | ${mean(of.map((c) => c.toolCalls.length)).toFixed(1)} |`);
+  }
+  const kinds = [...new Set(calls.filter((call) => call.kind).map((call) => call.kind))];
+  console.log(`\n| correct | ${kinds.join(' | ')} |\n|---|${kinds.map(() => '---').join('|')}|`);
+  for (const arm of ['replay', 'brief', 'tools']) {
+    const cells = kinds.map((kind) => { const of = calls.filter((call) => call.arm === arm && call.kind === kind); return `${of.filter((call) => call.pass).length}/${of.length}`; });
+    if (calls.some((call) => call.arm === arm)) console.log(`| ${arm} | ${cells.join(' | ')} |`);
+  }
+}
+
 if (command === 'fetch') await fetchTask();
+else if (command === 'summary') summary();
 else if (command === 'propose') await propose();
 else if (command === 'run') await run();
-else console.log('commands: fetch | propose | run (see the header of this file)');
+else console.log('commands: fetch | propose | run | summary (see the header of this file)');

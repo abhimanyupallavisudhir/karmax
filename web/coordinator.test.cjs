@@ -19,7 +19,7 @@ function context() {
     esc: (text) => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;'),
     policyTip: (text) => `<button class="info-dot" title="${text}">ⓘ</button>`,
   });
-  vm.runInContext([constant('COORDINATOR_DEFAULT_HOURS'), constant('COORDINATOR_TIP'), fn('coordinatorSelectable'),
+  vm.runInContext([constant('COORDINATOR_DEFAULT_HOURS'), constant('COORDINATOR_TIP'), constant('LONG_RUNNING_TIP'), fn('coordinatorSelectable'), fn('readLongRunningSection'),
     fn('coordinatorSectionHtml'), fn('coordinatorHoursValue'), fn('readCoordinatorSection'), fn('coordinatorIntervalText')].join('\n'), ctx);
   return ctx;
 }
@@ -55,6 +55,24 @@ test('reading the row: nothing unticked; the hours, decimals and commas included
   assert.deepEqual(read('0.5'), { wakeHours: 0.5 });
   assert.deepEqual(read('2,5'), { wakeHours: 2.5 });
   assert.deepEqual(read(''), { wakeHours: 24 });
+});
+
+test('a Long-running switch beside it: on by default for a co-ordinator, a tooltip and no paragraph', () => {
+  const { coordinatorSectionHtml } = context();
+  assert.match(coordinatorSectionHtml(undefined), /<input type="checkbox" class="toggle" id="tf-long-running" > Long-running<\/label><button class="info-dot" title="Its agent works from Notes/);
+  assert.match(coordinatorSectionHtml({ wakeHours: 24 }), /id="tf-long-running" checked/);
+  assert.doesNotMatch(coordinatorSectionHtml({ wakeHours: 24 }, false), /id="tf-long-running" checked/);
+  assert.match(coordinatorSectionHtml(undefined, true), /id="tf-long-running" checked/);
+});
+
+test('reading the switch: only a choice that differs from the default is saved', () => {
+  const { readLongRunningSection } = context();
+  const root = (coordinator, longRunning) => ({ querySelector: (selector) => ({ '#tf-coordinator': { checked: coordinator }, '#tf-long-running': { checked: longRunning } })[selector] });
+  assert.equal(readLongRunningSection(root(true, true)), undefined);
+  assert.equal(readLongRunningSection(root(false, false)), undefined);
+  assert.equal(readLongRunningSection(root(true, false)), false);
+  assert.equal(readLongRunningSection(root(false, true)), true);
+  assert.equal(readLongRunningSection({ querySelector: () => null }), undefined);
 });
 
 test('the Parameters tab reads its interval the same way, and refuses empty', () => {

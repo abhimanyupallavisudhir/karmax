@@ -89,11 +89,14 @@ it('shows, edits and follows a long-running task\'s Notes, its mode and its new-
     await card.locator('.notes-body', { hasText: 'Ann wants it by Friday' }).waitFor();
     if (screenshots) await page.locator('#tp-rail').screenshot({ path: path.join(screenshots, 'long-running-notes.png') });
 
-    // The mode switches off and back on from the card.
+    // The mode switches off from the card, which goes (the Notes stay in the
+    // wiki); the rail's Long-running link switches it back on.
     await card.locator('#long-running-toggle').uncheck();
     await expect.poll(async () => (await store.getTask(task.id))?.params.longRunning).toBe(false);
-    await card.locator('#long-running-toggle').check();
+    await card.waitFor({ state: 'detached' });
+    await page.locator('#long-running-on').click();
     await expect.poll(async () => (await store.getTask(task.id))?.params.longRunning).toBe(true);
+    await card.locator('#long-running-toggle:checked').waitFor();
     expect(errors).toEqual([]);
   } finally {
     await browser.close();
