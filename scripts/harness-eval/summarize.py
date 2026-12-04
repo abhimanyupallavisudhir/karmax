@@ -21,7 +21,8 @@ def family(model):
 def load(paths):
     if not paths:
         runs = os.environ.get('HARNESS_EVAL_RUNS', os.path.join(HERE, 'runs'))
-        return [json.load(open(p)) for p in sorted(glob.glob(f'{runs}/*/*/*/result.json'))]
+        found = [json.load(open(p)) for p in sorted(glob.glob(f'{runs}/*/*/*/result.json'))]
+        return [r for r in found if not r.get('placeholder')]
     return [json.loads(line) for p in paths for line in open(p) if line.strip()]
 
 
@@ -35,6 +36,11 @@ def spread(values, fmt):
 def tokens(r):
     t = r['tokens']
     return t['input'] + t['cache_read'] + t['cache_write'] + t.get('cache_write_1h', 0) + t['output']
+
+
+def sequence_right(r):
+    """A tool scenario's checks of the tavya calls alone (tools-pr's hidden test of the code left out)."""
+    return all(v for k, v in (r.get('checks') or {}).items() if k != 'fix_passes_hidden_test') and bool(r.get('checks'))
 
 
 def table(rows, title):
@@ -92,15 +98,18 @@ def main():
         tools = sorted(t for t in common if t.startswith('tools-'))
         if tools:
             print(f'\nTool use ({", ".join(tools)}):\n')
-            print('| Harness | Correct sequence | Invalid-argument calls | Lookups (ToolSearch / `mcp tools`) | Model calls per run | Tokens per run (k) | $ per run |')
-            print('|---|---|---|---|---|---|---|')
+            print('| Harness | Passed | Tool sequence right | tavya calls per run | Invalid-argument calls | Lookups per run (ToolSearch / `mcp tools`) '
+                  '| Failed tavya-tool attempts | Model calls per run | Tokens per run (k) | $ per run |')
+            print('|---|---|---|---|---|---|---|---|---|---|')
             for h in order:
                 if h not in harnesses:
                     continue
                 runs = [r for r in harnesses[h] if r['task'] in tools]
-                print(f"| {HARNESS[h]} | {sum(r['passed'] for r in runs)}/{len(runs)} | {sum(r.get('invalid_calls') or 0 for r in runs)} "
-                      f"| {statistics.mean(r['lookups'] for r in runs):.1f} | {statistics.mean(r['model_calls'] for r in runs):.1f} "
-                      f"| {statistics.mean(tokens(r) for r in runs) / 1000:.0f} | {statistics.mean(r['cost'] for r in runs):.3f} |")
+                mean = lambda f: statistics.mean(f(r) for r in runs)
+                print(f"| {HARNESS[h]} | {sum(r['passed'] for r in runs)}/{len(runs)} | {sum(sequence_right(r) for r in runs)}/{len(runs)} "
+                      f"| {mean(lambda r: len(r.get('tavya_calls') or [])):.1f} | {sum(r.get('invalid_calls') or 0 for r in runs)} "
+                      f"| {mean(lambda r: r['lookups']):.1f} | {sum(r.get('tavya_errors') or 0 for r in runs)} | {mean(lambda r: r['model_calls']):.1f} "
+                      f"| {mean(tokens) / 1000:.0f} | {mean(lambda r: r['cost']):.3f} |")
         print('\nInterventions:\n')
         for h in order:
             for r in sorted(harnesses.get(h, []), key=lambda r: (r['task'], r['rep'])):

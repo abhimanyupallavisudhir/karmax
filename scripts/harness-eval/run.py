@@ -345,7 +345,7 @@ class Freehand(Harness):
                     turn['steps'].append(('tool', called[-1] if called else 'MCP tools' if looked else 'bash'))
                 if kind == 'result':
                     result = e
-            elif kind == 'tool_end' and str(e.get('result', '')).startswith(('Exit code 1', 'error')):
+            elif kind == 'tool_end' and re.search(r'\[exit [1-9]\d*, [\d.]+s\]\s*$', str(e.get('result', ''))):
                 turn['tool_errors'] += 1
         if result:
             used = result.get('usage') or {}
@@ -371,6 +371,38 @@ class Freehand(Harness):
 
 
 HARNESSES = {'claude': Claude, 'codex': Codex, 'opencode': OpenCode, 'freehand': Freehand}
+
+
+def tavya_errors(harness, events):
+    """Attempts to use a tavya tool that came back as an error, as the harness saw them: a native MCP
+    call answered with an error (bad arguments included), or for Freehand a bash command running
+    `freehand mcp call|tools karmax_control` that exited nonzero (a wrong path, broken quoting, a
+    refused call). The tool plumbing's own failures, comparable across harnesses."""
+    count, names, command = 0, {}, ''
+    for e in events:
+        if harness == 'claude':
+            for block in (e.get('message') or {}).get('content') or []:
+                if not isinstance(block, dict):
+                    continue
+                if block.get('type') == 'tool_use':
+                    names[block.get('id')] = block.get('name', '')
+                elif block.get('type') == 'tool_result' and block.get('is_error') and tavya_tool(names.get(block.get('tool_use_id'), '')):
+                    count += 1
+        elif harness == 'codex':
+            item = e.get('item') or {}
+            if e.get('type') == 'item.completed' and item.get('type') == 'mcp_tool_call' and (item.get('status') == 'failed' or item.get('error')):
+                count += 1
+        elif harness == 'opencode':
+            part = e.get('part') or {}
+            if part.get('type') == 'tool' and tavya_tool(part.get('tool', '')) and (part.get('state') or {}).get('status') == 'error':
+                count += 1
+        elif harness == 'freehand':
+            if e.get('type') == 'tool_start':
+                command = str((e.get('args') or {}).get('command') or '')
+            elif e.get('type') == 'tool_end' and re.search(r'\bmcp\s+(call|tools)\s+karmax_control\b', command) \
+                    and re.search(r'\[exit [1-9]\d*, [\d.]+s\]\s*$', str(e.get('result', ''))):
+                count += 1
+    return count
 
 
 def tavya_tool(name):
@@ -455,6 +487,24 @@ def regrade(path):
     print(f"regraded {out}: {'PASS' if before[0] else 'fail'} -> {'PASS' if passed else 'fail'} (judge ${verdict.get('grading_cost') or 0:.3f})", flush=True)
 
 
+def backfill(path):
+    """Recount, from a recorded run's raw events, what an older run.py did not count (or miscounted)."""
+    out = os.path.dirname(os.path.abspath(path))
+    result = json.load(open(path))
+    if result.get('placeholder'):
+        return
+    for i, turn in enumerate(result['turn_details']):
+        events = [json.loads(l) for l in open(f'{out}/turn-{i + 1}.jsonl', errors='replace') if l.strip().startswith('{')]
+        turn['tavya_errors'] = tavya_errors(result['harness'], events)
+        if result['harness'] == 'freehand':
+            turn['tool_errors'] = sum(1 for e in events if e.get('type') == 'tool_end'
+                                      and re.search(r'\[exit [1-9]\d*, [\d.]+s\]\s*$', str(e.get('result', ''))))
+    result['tavya_errors'] = sum(t['tavya_errors'] for t in result['turn_details'])
+    result['tool_errors'] = sum(t['tool_errors'] for t in result['turn_details'])
+    with open(path, 'w') as f:
+        json.dump(result, f, indent=1)
+
+
 def run(name, task, spec, rep, args):
     harness_name, _, model = spec.partition(':')
     out = f'{args.runs_dir}/{name}/{spec.replace("/", "_").replace(":", "_")}/{rep}'
@@ -474,6 +524,9 @@ def run(name, task, spec, rep, args):
     shutil.copy(FIXTURE, f'{box}/mcp/karmax_control.py')
     if os.path.exists(f'{task["dir"]}/scenario.json'):
         shutil.copy(f'{task["dir"]}/scenario.json', f'{box}/mcp/scenario.json')
+    # Production configures each checkout's identity (src/world/git-broker.ts: tavya, tavya@localhost).
+    subprocess.run(['git', '-C', work, 'config', 'user.name', 'tavya'], check=True)
+    subprocess.run(['git', '-C', work, 'config', 'user.email', 'tavya@localhost'], check=True)
     harness = HARNESSES[harness_name](box, work, model, args.effort, task)
     harness.prepare()
     subprocess.run(['sudo', 'chown', '-R', 'agent:agent', box], check=True)
@@ -499,6 +552,7 @@ def run(name, task, spec, rep, args):
                 except ValueError: pass
         subprocess.run(['sudo', 'chmod', '-R', 'a+rX', box])
         turn = harness.read(events, open(f'{out}/turn-{i + 1}.stderr.txt', errors='replace').read())
+        turn['tavya_errors'] = tavya_errors(harness_name, events)
         turn.update(exit=code, timed_out=timed_out, seconds=round(time.time() - t0), started=t0, ended=time.time(),
                     reply=closing_text(turn['steps']))
         turn['tools'] = [step[1] for step in turn.pop('steps') if step[0] == 'tool']
@@ -539,6 +593,7 @@ def run(name, task, spec, rep, args):
                   interventions=interventions, invalid_calls=verdict.get('invalid_calls'), tavya_calls=verdict.get('tavya_calls'), seconds=round(seconds), turns=len(turns), messages=len(messages),
                   model_calls=sum(t['model_calls'] or 0 for t in turns), tool_calls=sum(t['tool_calls'] for t in turns),
                   tool_errors=sum(t['tool_errors'] for t in turns), lookups=sum(t['lookups'] for t in turns),
+                  tavya_errors=sum(t['tavya_errors'] for t in turns),
                   tokens=tokens, tokens_by_model=tokens_by_model, cost=round(usd, 5), max_prompt=max_prompt or None,
                   long_context=max_prompt >= tier, unpriced=[m for m, v in priced.items() if v is None],
                   harness_cost=round(sum(t.get('harness_cost') or 0 for t in turns), 5) if harness_name in ('claude', 'freehand') else None,
@@ -556,8 +611,9 @@ def run(name, task, spec, rep, args):
 
 
 def recorded_spend(runs_dir):
-    """Model spend of every recorded run: the agent's and its grading judge's."""
-    runs = [json.load(open(p)) for p in glob.glob(f'{runs_dir}/*/*/*/result.json')]
+    """Model spend of every recorded run, the agent's and its grading judge's: also the pilots
+    set aside in runs-pilot/ (spent, but not results)."""
+    runs = [json.load(open(p)) for d in (runs_dir, f'{HERE}/runs-pilot') for p in glob.glob(f'{d}/*/*/*/result.json')]
     return sum(r.get('cost', 0) + (r.get('grading_cost') or 0) for r in runs)
 
 
@@ -565,6 +621,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--runs', help='comma-separated <harness>:<model>')
     parser.add_argument('--regrade', nargs='+', metavar='RESULT', help="grade recorded runs again (their result.json); rubric and call graders only")
+    parser.add_argument('--backfill', nargs='+', metavar='RESULT', help='recount tavya_errors (and Freehand failed commands) from recorded raw events')
     parser.add_argument('--reps', type=int, default=2)
     parser.add_argument('--tasks')
     parser.add_argument('--parallel', type=int, default=3)
@@ -573,6 +630,10 @@ def main():
                         help='stop launching runs once all recorded runs cost this much (USD at list price)')
     parser.add_argument('--runs-dir', default=os.environ.get('HARNESS_EVAL_RUNS', os.path.join(HERE, 'runs')))
     args = parser.parse_args()
+    if args.backfill:
+        for path in args.backfill:
+            backfill(path)
+        return
     if args.regrade:
         for path in args.regrade:
             regrade(path)

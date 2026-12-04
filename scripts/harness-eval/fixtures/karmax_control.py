@@ -80,6 +80,28 @@ def rule_for(name, arguments):
     return None, [SCENARIO.get('default', 'Done.')]
 
 
+REPLY_ONCE = ('Your reply is everything you wrote since your last other tool call, before and after this one, '
+              'posted as one message. If you already wrote it, end your turn without restating it; if not, write it now, in full.')
+ASK_WHO = "whoever answers this task's questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience)"
+
+
+def pause_check(arguments):
+    """tavya's own checks of pause (src/agent/tools.ts pause), before any scenario answer: a deadline
+    is required except for an ask without jobs. Returns (error or None, production's answer)."""
+    jobs, ask = arguments.get('jobs') or [], arguments.get('needs_input') is True
+    minutes = arguments.get('minutes')
+    if minutes is None and ask and not jobs:
+        question = '' if arguments.get('message') else ': your reply is the question'
+        return None, f'Asking {ASK_WHO}. End your turn now{question}; you will be resumed with their answer. {REPLY_ONCE}'
+    if not isinstance(minutes, (int, float)) or isinstance(minutes, bool) or not 1 <= minutes <= 7 * 24 * 60:
+        return ('minutes must be between 1 and 10080' + (' (an ask without jobs may omit it, to wait until answered)' if ask else ''),) * 2
+    if ask:
+        return None, f'Asking {ASK_WHO}. End your turn now; you will be resumed with their answer, or after {round(minutes)} min to carry on without it. {REPLY_ONCE}'
+    return None, (f'Pausing for {round(minutes)} min. End your turn now; you will be resumed then, or sooner if a message arrives. {REPLY_ONCE} '
+                  'It answers anything you were just asked, and alerts nobody: if it asks something, call pause again with needs_input: true '
+                  '(a question in prose alone is never answered); if someone must act on it, notify them.')
+
+
 def call(name, arguments):
     with open(LOG, 'a+') as log:
         fcntl.flock(log, fcntl.LOCK_EX)
@@ -87,8 +109,13 @@ def call(name, arguments):
         earlier = [json.loads(line) for line in log if line.strip()]
         tool = BY_NAME.get(name)
         errors = [f'unknown tool {name}'] if tool is None else problems(arguments, tool.get('parameters') or {})
+        checked = pause_check(arguments) if name == 'pause' and not errors else (None, None)
         if errors:
             text, is_error = 'error: invalid arguments: ' + '; '.join(errors), True
+        elif checked[0]:  # refused as tavya refuses it, in its words (a text answer, as tavya gives)
+            errors, rule, text, is_error = [checked[0]], None, f'error: {checked[0]}', False
+        elif name == 'pause' and not SCENARIO.get('answers', {}).get('pause'):
+            rule, text, is_error = None, checked[1], False
         else:
             rule, answers = rule_for(name, arguments)
             n = sum(1 for c in earlier if c['tool'] == name and not c['errors'] and c.get('rule') == rule)
