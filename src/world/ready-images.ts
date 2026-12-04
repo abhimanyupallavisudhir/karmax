@@ -12,7 +12,7 @@ import {
 import {
   clearReadyImageDue, deletedReadyImage, failReadyImage, finishReadyImage, getReadyImage, heartbeatReadyImage, listReadyImages,
   markReadyImageDue, newestReadyImage, pruneReadyImages, readyImagePlan, readyImagePlans, readyImagesIn, recordReadyImagePlan,
-  startReadyImage, type ReadyImage, type ReadyImageDetail, type ReadyImagePlan,
+  startReadyImage, type ReadyImage, type ReadyImageDb, type ReadyImageDetail, type ReadyImagePlan,
 } from '../store/ready-images.js';
 import { ProjectEnvironment } from '../store/project-environment.js';
 import { featureEnabled } from '../platform/early-access.js';
@@ -25,6 +25,7 @@ import { sameRepository } from './repository-identity.js';
 import { hostedCloneCredential, isHostedRepository } from './hosted-git.js';
 import type { WorldRegistry } from './registry.js';
 import { worldLocationPath, worldRepos, type World, type WorldHandle, type WorldSpec } from './types.js';
+import { selectWorkdir } from './workdir.js';
 
 /**
  * Ready images (wiki features/ready-images): a snapshot of a set-up computer
@@ -85,11 +86,11 @@ export class ReadyImages {
   constructor(private deps: ReadyImagesDeps) { this.home = deps.home ?? serviceHomeLabel(); }
 
   private now(): number { return this.deps.now?.() ?? Date.now(); }
-  private get db() { return this.deps.store.db as any; }
+  private get db(): ReadyImageDb { return this.deps.store.db as unknown as ReadyImageDb; }
 
   /** Whether `provider` can keep images (it can snapshot a running world). */
   supports(provider: string): boolean {
-    try { return typeof this.deps.worlds.get(provider as any).captureImage === 'function'; } catch { return false; }
+    try { return typeof this.deps.worlds.get(provider).captureImage === 'function'; } catch { return false; }
   }
 
   /** Images are on for the organization (Early access) and kept on its own account: never on managed compute, whose operator would pay. */
@@ -283,7 +284,7 @@ export class ReadyImages {
   }
 
   /** Builds this process runs, to wait for (tests, shutdown). */
-  async settled(): Promise<void> { await Promise.allSettled([...this.running.values()]); }
+  async settled(): Promise<void> { await Promise.allSettled(this.running.values()); }
 
   async stop(): Promise<void> {
     for (const abort of this.aborts.values()) abort.abort(new Error('the server is stopping'));
@@ -344,7 +345,7 @@ export class ReadyImages {
     const plan = await readyImagePlan(this.db, projectId, provider);
     if (!project || !plan) return undefined;
     const organizationId = project.organizationId ?? 'org_personal';
-    const providerImpl = this.deps.worlds.get(provider as any);
+    const providerImpl = this.deps.worlds.get(provider);
     if (!providerImpl.captureImage) throw new Error(`${provider} cannot keep ready images`);
     const spec = await new ProjectEnvironment(store).spec(projectId);
     const shape = await this.desiredShape(projectId, provider);
@@ -371,9 +372,12 @@ export class ReadyImages {
         repositoryBranches: Object.fromEntries(sources.map((source) => [source, { base: plan.plan.bases[source] ?? 'main' }])),
         ...(plan.plan.nested ? { layout: 'nested' as const } : {}),
         ...(gitCredentials ? { gitCredentials } : {}),
-        environment: selection.environment, resources: shape,
+        // The project's network policy, as its tasks get it (createWorld): the default allowlist lacks what installs reach.
+        network: config.network, environment: selection.environment, resources: shape,
       };
-      world = await timed('create', () => this.deps.worlds.create(provider as any, worldSpec));
+      world = await timed('create', () => this.deps.worlds.create(provider, worldSpec));
+      // Its working folder as a task world's (createWorld): resource paths resolve against it.
+      selectWorkdir(world.handle, plan.plan.wiki);
       await heartbeatReadyImage(this.db, started.id, { builderId: world.handle.id }, this.now());
       const run = async (command: string, cwd: string) => {
         signal?.throwIfAborted();
@@ -395,7 +399,7 @@ export class ReadyImages {
           if (!repo || !commands.length) continue;
           const result = await run(commands.join(' && '), repo.root);
           if (result.code === 0) installed.add(name);
-          else warnings.push(`install in ${name} failed: ${(result.stderr || result.stdout).slice(-300)}`);
+          else warnings.push(`install in ${name} failed: ${(result.stderr || result.stdout).slice(-3000)}`);
         }
       });
       const resources = this.deps.resources ? await timed('data', () => this.deps.resources!.materializeImage(projectId, world!, { signal })) : {};
@@ -445,7 +449,7 @@ export class ReadyImages {
     const ready = (await listReadyImages(this.db, projectId, provider)).filter((build) => build.state === 'ready');
     const newest = ready.reduce<ReadyImage | undefined>((best, build) => !best || (build.readyAt ?? 0) > (best.readyAt ?? 0) ? build : best, undefined);
     if (!newest || now - (newest.readyAt ?? 0) < 10 * 60_000) return;
-    const providerImpl = this.deps.worlds.get(provider as any);
+    const providerImpl = this.deps.worlds.get(provider);
     for (const old of ready) {
       if (old.id === newest.id) continue;
       if (old.ref) await providerImpl.deleteImage?.(old.ref, old.organizationId);
@@ -459,7 +463,7 @@ export class ReadyImages {
     const organizations = await this.deps.store.listOrganizations();
     for (const provider of new Set((await readyImagePlans(this.db)).map((plan) => plan.provider).concat(['e2b']))) {
       if (!this.supports(provider)) continue;
-      const providerImpl = this.deps.worlds.get(provider as any);
+      const providerImpl = this.deps.worlds.get(provider);
       const seen = new Set<string>();
       for (const organization of organizations) {
         if (!(await this.deps.store.getWorldProviderConnection(organization.id, provider).catch(() => undefined))?.enabled) continue;

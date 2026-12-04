@@ -25,6 +25,7 @@ import { mapBatches } from '../util/async-batch.js';
 import { ResourceConflictError, type ResourceRefresh, type ResourceSaveProgress, type StagingProgress } from '../world/resources.js';
 import { ResourceKeptChangingError } from '../world/resource-conflict.js';
 import { timingEnabled, installationTiming, withTiming, timed } from '../timing/index.js';
+import { selectWorkdir } from '../world/workdir.js';
 import { McpConnections, type McpConnection } from '../mcp/connections/store.js';
 import { McpElicitations } from '../platform/mcp-elicitations.js';
 import { PROJECT_OWNER_CAPABILITY } from '../platform/owner-authority.js';
@@ -2859,7 +2860,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // world will look like is the plan of the next one; whether it may
         // start from the current one, or why not, is recorded either way.
         const readyPlan = { sources: worldSources, bases: Object.fromEntries(worldSources.map((source) =>
-          [source, repositoryBranches[source]?.base ?? args.base])), ...(args.multiPr ? { nested: true } : {}) };
+          [source, repositoryBranches[source]?.base ?? args.base])), ...(args.multiPr ? { nested: true } : {}),
+          ...(wikiCheckedOut && remote ? { wiki: worldSources[worldSources.length - 1] } : {}) };
         if (remote && projectId && deps.readyImages && !forkSource && !childStack)
           await deps.readyImages.recordPlan({ projectId, organizationId, provider: kind, plan: readyPlan }).catch(() => undefined);
         const readyChoice = remote && projectId && project && deps.readyImages ? await deps.readyImages.choose({ projectId,
@@ -2918,19 +2920,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             throw error;
           }
           try {
-            if (wikiRoot && requestedSources.includes(wikiRoot) && world.handle.repos?.length) {
-              const wikiSource = remote ? worldSources[worldSources.length - 1] : wikiRoot;
-              const wiki = wikiSource && world.handle.repos.find((repo) => sameRepository(worldRepoSource(repo), wikiSource)
-                || sameRepository(repo.repo, wikiSource));
-              if (wiki) wiki.role = 'project-wiki';
-            }
-            // A platform-owned companion must not unexpectedly move agents out of
-            // the project's only development repository. Keep `root` as the world
-            // boundary so the wiki remains accessible, and select that development
-            // checkout as the default cwd. Genuine multi-development-repo projects
-            // retain the encompassing root as their working directory.
-            const developmentRepos = worldRepos(world.handle).filter((repo) => repo.role !== 'project-wiki');
-            if (developmentRepos.length === 1) world.handle.workdir = developmentRepos[0]!.root;
+            // The wiki's role and the agent's working folder (world/workdir.ts; a ready image's builder does the same).
+            const developmentRepos = selectWorkdir(world.handle,
+              wikiRoot && requestedSources.includes(wikiRoot) ? (remote ? worldSources[worldSources.length - 1] : wikiRoot) : undefined);
             // Provisioning may have replaced a missing base with an actual named
             // branch. Persist that fact, so views, retries and new attempts do not
             // reintroduce the missing name. Never let a companion wiki set task policy.

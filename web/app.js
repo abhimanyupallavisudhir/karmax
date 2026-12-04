@@ -26826,9 +26826,10 @@ function readyImagesHtml(images) {
     return minutes < 60 ? `${minutes} min ago` : minutes < 2880 ? `${Math.round(minutes / 60)} h ago` : `${Math.round(minutes / 1440)} d ago`; };
   const row = (image) => {
     const ready = image.ready, building = image.building, failure = image.lastFailure;
-    const facts = ready ? [`built ${ago(ready.readyAt)}`, machine(ready.shape), ...(ready.bytes ? [formatBytes(ready.bytes)] : []), providerName(image.provider)]
+    const facts = ready ? [`built ${ago(ready.readyAt)}`, machine(ready.shape), providerName(image.provider)]
       : [building ? 'building…' : failure ? 'build failed' : 'not built yet', providerName(image.provider)];
     const why = [ready?.reason && `Built for: ${ready.reason}${ready.seconds ? ` (${ready.seconds} s)` : ''}`,
+      ready?.bytes && `Holds ${formatBytes(ready.bytes)}`,
       building && ready && 'A newer one is building', failure && `Last build failed: ${failure.error || 'unknown error'}`,
       image.due && `Rebuilds soon: ${image.due}`, !image.enabled && 'Off: needs Early access and your own account for this provider']
       .filter(Boolean).join('\n');

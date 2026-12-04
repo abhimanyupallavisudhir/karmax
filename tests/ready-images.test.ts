@@ -91,6 +91,7 @@ async function fixture(options: FakeOptions & { flag?: boolean; connection?: boo
   worlds.register(fake.provider as any);
   let now = Date.now();
   const materialized: Array<Record<string, unknown>> = [];
+  const imageWorkdirs: Array<string | undefined> = [];
   let failOverImage: Error | undefined;
   const resources = {
     async materialize(_projectId: string, _taskId: string, world: World, _generation: number, _revisions: unknown, opts: Record<string, unknown>) {
@@ -99,7 +100,7 @@ async function fixture(options: FakeOptions & { flag?: boolean; connection?: boo
       return world.handle;
     },
     async release() {},
-    async materializeImage() { return { res_1: { revisionId: 'rev_1', target: 'data', bytes: 10 } }; },
+    async materializeImage(_projectId: string, world: World) { imageWorkdirs.push(world.handle.workdir); return { res_1: { revisionId: 'rev_1', target: 'data', bytes: 10 } }; },
   };
   const readyImages = new ReadyImages({ store, worlds, now: () => now, home: 'testhome', resources });
   const core = makeCoreActivities({ store, worlds, adapters: new Map(), profiles: new ProfileResolver(store, 'mock'),
@@ -117,7 +118,7 @@ async function fixture(options: FakeOptions & { flag?: boolean; connection?: boo
       now - 59 * 60_000);
     return (await getReadyImage(store.db as any, started.id))!;
   };
-  return { store, project, environment, fake, worlds, readyImages, core, newTask, createWorld, events, seedImage, materialized,
+  return { store, project, environment, fake, worlds, readyImages, core, newTask, createWorld, events, seedImage, materialized, imageWorkdirs,
     failOverImage: (error: Error) => { failOverImage = error; }, advance: (ms: number) => { now += ms; }, at: () => now };
 }
 
@@ -129,6 +130,16 @@ describe('choosing a ready image for a new world', () => {
     expect(await f.events(task.id)).toEqual([{ used: false, reason: 'the project has no ready image yet' }]);
     expect(f.fake.specs[0]!.readyImage).toBeUndefined();
     expect(await readyImagePlan(f.store.db as any, f.project.id, 'e2b')).toMatchObject({ plan: { sources: [], bases: {} } });
+  });
+
+  it('records that the first image is still being built, and starts as always meanwhile', async () => {
+    const f = await fixture();
+    await startReadyImage(f.store.db as any, { projectId: f.project.id, organizationId: f.project.organizationId!, provider: 'e2b',
+      reason: 'first image', shape: await f.readyImages.desiredShape(f.project.id, 'e2b'), inputs: imageInputsDigest(f.environment) });
+    const task = await f.newTask();
+    await f.createWorld(task.id);
+    expect(f.fake.specs[0]!.readyImage).toBeUndefined();
+    expect(await f.events(task.id)).toEqual([{ used: false, reason: 'the project\'s first ready image is being built' }]);
   });
 
   it('starts from the image, ran installs and setup there, and restores data on top of its copy', async () => {
@@ -257,6 +268,9 @@ describe('building ready images', () => {
     expect(image.shape).toEqual(await f.readyImages.desiredShape(f.project.id, 'e2b'));
     const spec = f.fake.specs[0]!;
     expect(spec).toMatchObject({ taskId: builderTaskId(image.id), repos: ['git@github.com:acme/app.git'], resources: image.shape });
+    // The project's network policy, as its tasks get it: the default allowlist lacks what installs reach (nodejs.org for node-gyp).
+    expect(spec.network).toEqual((await f.store.effectiveProjectConfig(f.project)).network);
+    expect(spec.network).toBeDefined();
     expect(image.detail.repos).toEqual([expect.objectContaining({ name: 'app', base: 'main', dependencies: HASH, installed: true,
       root: '/home/user/workspace/app' })]);
     expect(image.detail.resources).toEqual({ res_1: { revisionId: 'rev_1', target: 'data', bytes: 10 } });
@@ -267,6 +281,16 @@ describe('building ready images', () => {
     expect(ran).toMatch(/branch -D 'tavya\/ready-image-rimg_[0-9a-f]+'/);
     expect(ran).toContain('karmax-auth');
     expect(f.fake.destroyed).toEqual(['sbx-1']);
+  });
+
+  it('gives its builder the working folder a task world gets, so the data lands where tasks look for it', async () => {
+    const f = await fixture();
+    const app = 'git@github.com:acme/app.git', wiki = 'git@github.com:acme/app-wiki.git';
+    // One development repository beside the wiki: a task's working folder is that checkout, and data paths resolve in it.
+    await recordReadyImagePlan(f.store.db as any, { projectId: f.project.id, provider: 'e2b', organizationId: f.project.organizationId!,
+      plan: { sources: [app, wiki], bases: { [app]: 'main', [wiki]: 'main' }, wiki } });
+    await f.readyImages.build(f.project.id, 'e2b', 'first image');
+    expect(f.imageWorkdirs).toEqual(['/home/user/workspace/app']);
   });
 
   it('records a failed build, deletes its builder, and rests an hour before trying again', async () => {

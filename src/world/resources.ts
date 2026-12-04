@@ -534,8 +534,8 @@ export class ProjectResourceService {
    * The caller must select the agent workdir before resolving path targets. */
   async materialize(projectId: string, taskId: string, world: World, generation = world.handle.generation ?? 1,
     revisions: Record<string, string | undefined> = {}, options: { signal?: AbortSignal; clock?: SetupTime;
-      /** Copies a ready image already holds (wiki features/ready-images): restored on top, only what differs. */
-      overImage?: Record<string, { target: string }> } = {}): Promise<WorldHandle> {
+      /** Copies a ready image already holds (wiki features/ready-images): kept when of the same version, else restored on top, only what differs. */
+      overImage?: Record<string, { target: string; revisionId?: string }> } = {}): Promise<WorldHandle> {
     const ephemeralPaths = new Set<string>(Array.isArray(world.handle.meta?.ephemeralPaths)
       ? world.handle.meta!.ephemeralPaths as string[] : []);
     const projections: Record<string, { target: string; revisionId?: string; access: string; onDemand?: true; name?: string;
@@ -665,8 +665,19 @@ export class ProjectResourceService {
         throw error;
       }
     };
-    const restic = restores.filter((entry) => entry.revision.engine === RESTIC_ENGINE);
+    // A ready image's copy of the very version this world restores is that version already
+    // (restored by restic into this place, then captured): nothing to do but say so.
+    const held = (entry: Restore) => {
+      const image = options.overImage?.[entry.attachment.id];
+      return Boolean(image && image.target === entry.target && image.revisionId === entry.revisionId);
+    };
+    const kept = restores.filter((entry) => entry.revision.engine === RESTIC_ENGINE && held(entry));
+    const restic = restores.filter((entry) => entry.revision.engine === RESTIC_ENGINE && !held(entry));
     const restoreAll = async (progress: () => void) => {
+      for (const entry of kept) {
+        await announce(entry, Date.now());
+        await restored(entry, 0, true);
+      }
       await timed('resource.restore-many', () => this.restic.restoreMany(world, restic.map((entry) => {
         const ref = storedRef(entry.revision);
         return { repository: this.restic.of(entry.attachment, entry.revision), path: path.posix.join(world.handle.root, entry.target),

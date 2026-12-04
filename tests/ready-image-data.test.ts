@@ -99,6 +99,21 @@ it('restores a new version on top of the image\'s copy: only changed files writt
   expect(fs.statSync(path.join(root, 'data/keep.txt')).ino).toBe(keep.ino);
 }, REAL_RESTIC_MS);
 
+it('keeps the image\'s copy of the very version a world restores, running no restore at all', async () => {
+  const f = await fixture();
+  await f.resources.importFiles(f.attachment.id, [{ path: 'a.txt', data: Buffer.from('a') }]);
+  const { task, world } = await f.sandbox('Image');
+  const held = await f.resources.materializeImage(f.project.id, world);
+  const restic = (f.resources as any).restic;
+  const restoreMany = vi.spyOn(restic, 'restoreMany');
+  world.handle = await f.resources.materialize(f.project.id, task.id, world, 1, {}, { overImage: held });
+  expect(restoreMany).toHaveBeenCalledWith(world, [], expect.anything());
+  expect(fs.readFileSync(path.join(world.handle.root, 'data/a.txt'), 'utf8')).toBe('a');
+  // Recorded as restored, as any other, so the task's lease and later saves treat it alike.
+  expect((await f.store.eventsOfType(task.id, 'world.resource-restored')).map((event) => event.payload))
+    .toEqual([expect.objectContaining({ attachmentId: f.attachment.id, revisionId: held[f.attachment.id]!.revisionId, durationMs: 0 })]);
+}, REAL_RESTIC_MS);
+
 it('restores a read-only resource on top of the image\'s read-only copy', async () => {
   const f = await fixture();
   const readOnly = await f.store.createResourceAttachment({ organizationId: f.project.organizationId!, projectId: f.project.id,
