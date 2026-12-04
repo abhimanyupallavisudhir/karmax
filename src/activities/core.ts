@@ -990,12 +990,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
   /** A cloud world whose Auto-sized memory ran out asks for the next size up
    * (auto-size.ts bumpAutoSize); a running Do agent is told to pause so it
    * moves, through the conversation, so people see it too. */
-  async function outgrewMemory(handle: WorldHandle, taskId: string, tell: boolean): Promise<void> {
+  async function outgrewMemory(handle: WorldHandle, taskId: string, tell: boolean, kills?: number): Promise<void> {
     const project = await store.getProject(String(handle.meta?.projectId ?? (await store.taskProjectIdAsync(taskId)) ?? ''));
     if (!project) return;
     const provider = (await store.effectiveTaskConfig(project, taskId)).worldProvider ?? handle.kind;
     const limits = await autoSizeLimits(organizationId0(project), isAnyProvider(provider) ? provider : handle.kind);
-    const change = await bumpAutoSize(store, taskId, handle, limits);
+    const change = await bumpAutoSize(store, taskId, handle, limits, kills != null ? { kills } : {});
     if (!change) return;
     (await record(taskId, 'world.auto-sized', { bump: true, from: change.from, to: change.to, reason: change.reason }));
     if (!tell || !deps.client) return;
@@ -1042,7 +1042,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       void (async () => {
         const check = await measureWorldDisk(world, taskId);
         if (!check || stopped) return;
-        if ((check.peak?.guardKills ?? 0) > 0) await outgrewMemory(world.handle, taskId, true).catch(() => undefined);
+        if ((check.peak?.guardKills ?? 0) > 0) await outgrewMemory(world.handle, taskId, true, check.peak!.guardKills).catch(() => undefined);
         const ratio = diskRatio(check.disk);
         if (ratio < DISK_REARM_RATIO) { (await store.kvDelete(`disk-alert:${taskId}`)); return; }
         if (ratio < DISK_WARN_RATIO || (await store.kvGet(`disk-alert:${taskId}`))) return;

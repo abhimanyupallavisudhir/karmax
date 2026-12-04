@@ -1,4 +1,5 @@
 import { describeMachine, isComputerless, isVmWorldProvider, sameMachine, worldMachine, type MachineShape } from '../domain/computer.js';
+import { autoReason } from '../domain/auto-size.js';
 import { computerLimits, diskGrowsAtStart, providerFeatures as computerFeatures, providerLabel, type ComputerLimits, type EffectiveComputerLimits } from '../domain/computer-limits.js';
 import type { DiskSpace } from '../world/disk.js';
 import { AgentProfile, AgentRole, TaskInput } from '../domain/types.js';
@@ -348,7 +349,9 @@ function describeMachineAndRoom(world: WorldHandle, taskId: string, requested?: 
   // Provider "Any" (wiki features/compute-routing): where it landed and why.
   const routed = typeof world.meta?.routed === 'string'
     ? ` It runs on ${providerLabel(world.kind)}, which ${BRAND} chose because this task's Computer lets it (${world.meta.routed}).` : '';
-  const allows = routed + (allowed.length ? ` This ${providerLabel(world.kind)} account allows up to ${allowed.length > 1
+  // Auto (wiki features/auto-computers): why it has this size; a size it asks for wins.
+  const auto = autoReason(world.meta);
+  const allows = (auto ? ` ${BRAND} sized it automatically (${auto}); a size you ask for replaces that.` : '') + routed + (allowed.length ? ` This ${providerLabel(world.kind)} account allows up to ${allowed.length > 1
     ? `${allowed.slice(0, -1).join(', ')} and ${allowed.at(-1)}` : allowed[0]}.` : '')
     // Daytona's Tiers 1 and 2: a fixed list of essential services, nothing else.
     + (given?.network === 'basic' ? ' Its internet is basic: it reaches package registries, Git hosts and AI and cloud APIs, not arbitrary websites.' : '');

@@ -27,8 +27,9 @@ describe('runner capacity and world lifecycle', () => {
     const organization = (await store.createOrganization({ name: 'Infrastructure', ownerUserId: 'owner' }));
     const project = (await store.createProject('Product', {}, organization.id));
 
+    // No CPU or memory by default: Auto sizes a cloud computer (wiki features/auto-computers).
     expect((await store.effectiveProjectConfig(project))).toMatchObject({
-      worldProvider: 'worktree', resources: { cpu: 2, memoryMb: 2048, gpu: 0 },
+      worldProvider: 'worktree', resources: { gpu: 0 },
       network: { unrestricted: true }, hibernateAfterMs: 7 * 24 * 60 * 60 * 1000,
     });
     (await store.createRunnerPool({ id: 'shared', organizationId: organization.id, name: 'Shared', provider: 'daytona',
@@ -873,7 +874,8 @@ describe('a world\'s extra leases', () => {
   async function world(state: 'ready' | 'degraded', options: { owner?: 'active' | 'released'; worlds?: WorldRegistry } = {}) {
     const store = (await Store.create(':memory:'));
     const organization = (await store.createOrganization({ name: 'Extra leases', ownerUserId: 'owner' }));
-    const project = (await store.createProject('Cloud', { worldProvider: 'e2b' }, organization.id));
+    // 2 GB each, chosen: 24 leases fit the pool (Auto would give 4 GB).
+    const project = (await store.createProject('Cloud', { worldProvider: 'e2b', resources: { cpu: 2, memoryMb: 2048 } }, organization.id));
     const task = (await createTask(store, project.id, 'Working'));
     (await store.createRunnerPool({ id: `${organization.id}:managed-e2b`, organizationId: organization.id, name: 'E2B', provider: 'e2b',
       mode: 'customer', capacity: { activeWorlds: 40, cpu: 80, memoryMb: 81_920, gpu: 0 }, enabled: true }));

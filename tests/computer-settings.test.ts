@@ -71,10 +71,12 @@ describe('Computer defaults', () => {
     const organizationId = project.organizationId!;
     const defaults = async () => (await json('GET', `/api/defaults/${project.id}/software-dev`)).body;
     let shown = await defaults();
-    expect(shown.global.inherited.computer).toEqual({ provider: 'worktree', cpu: 2, memoryMb: 2048, flavor: 'headless',
+    // No CPU or memory by default: Auto sizes each task (wiki features/auto-computers).
+    expect(shown.global.inherited.computer).toEqual({ provider: 'worktree', flavor: 'headless',
       hibernateAfterDays: 7, network: { unrestricted: true } });
     expect(shown.project.own.computer).toEqual({});
-    expect(shown.task.inherited.computer).toMatchObject({ provider: 'worktree', cpu: 2 });
+    expect(shown.task.inherited.computer).toMatchObject({ provider: 'worktree' });
+    expect(shown.task.inherited.computer).not.toHaveProperty('memoryMb');
     // The old Agent-environment field is gone from every layer.
     expect(shown.task.inherited).not.toHaveProperty('worldProvider');
 

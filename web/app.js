@@ -1903,6 +1903,7 @@ const NO_COMPUTER = 'none';
 const NO_COMPUTER_TIP = 'No computer: the agent can only use tavya itself. On an API key it starts in seconds and uses no compute; '
   + 'a Claude Code or Codex login replies from a small cloud computer of its own, a few at a time per organization.';
 const CLOUD_COMPUTERS = ['e2b', 'daytona', 'fly', 'hetzner', 'aws', 'gcp', 'agent37'];
+const AUTO_SIZE_TIP = 'Blank: Auto, sized from what this project’s recent tasks used, and a size up if it runs out';
 const COMPUTER_REGION_LABELS = { eu: 'EU', us: 'US' };
 // Provider "Any" (wiki features/compute-routing): the cloud accounts it can
 // choose among — the organization's own, and the managed compute it may use.
@@ -1972,10 +1973,13 @@ function computerLimitTip(provider, limits, key) {
 function computerSizeAttrs(provider) {
   const limits = computerLimitsFor(provider);
   const defaults = COMPUTER_DEFAULTS[provider] || {};
+  // A cloud computer's blank size is Auto: what this project's recent tasks used.
+  const auto = provider === 'any' || CLOUD_COMPUTERS.includes(provider);
+  const title = (key) => [auto ? AUTO_SIZE_TIP : '', computerLimitTip(provider, limits, key)].filter(Boolean).join('. ');
   return {
-    cpu: { max: limits?.cpu ?? 64, placeholder: defaults.cpu ?? 2, title: computerLimitTip(provider, limits, 'cpu') },
-    memory: { max: limits?.memoryMb != null ? gbOf(limits.memoryMb) : 256, placeholder: gbOf(defaults.memoryMb ?? 2048), title: computerLimitTip(provider, limits, 'memoryMb') },
-    disk: { max: limits?.diskGb ?? 2048, placeholder: defaults.diskGb ?? 'Default', title: computerLimitTip(provider, limits, 'diskGb') },
+    cpu: { max: limits?.cpu ?? 64, placeholder: auto ? 'Auto' : defaults.cpu ?? 2, title: title('cpu') },
+    memory: { max: limits?.memoryMb != null ? gbOf(limits.memoryMb) : 256, placeholder: auto ? 'Auto' : gbOf(defaults.memoryMb ?? 2048), title: title('memoryMb') },
+    disk: { max: limits?.diskGb ?? 2048, placeholder: auto ? 'Auto' : defaults.diskGb ?? 'Default', title: title('diskGb') },
   };
 }
 // The providers a task can run on here: the organization's connected cloud
@@ -2066,9 +2070,9 @@ function runsOnChip(v) {
   const at = v?.runsOn;
   if (!at) return '';
   const label = COMPUTER_PROVIDER_LABELS[at.provider] || at.provider;
-  const tip = [`Runs on ${at.managed ? `${siteName()}’s ${label}, from this organization’s compute` : `your ${label} account`}.`,
+  const tip = [at.auto ? `Auto: ${at.auto}.` : '', `Runs on ${at.managed ? `${siteName()}’s ${label}, from this organization’s compute` : `your ${label} account`}.`,
     at.routed ? `Chosen by Any: ${at.routed}.` : ''].filter(Boolean).join(' ');
-  return `<span class="runs-on" title="${esc(tip)}" aria-label="${esc(tip)}">${esc([label, ...(at.machine ? [describeMachineShape(at.machine)] : [])].join(' · '))}</span>`;
+  return `<span class="runs-on" title="${esc(tip)}" aria-label="${esc(tip)}">${esc([label, ...(at.machine ? [describeMachineShape(at.machine)] : []), ...(at.auto ? ['Auto'] : [])].join(' · '))}</span>`;
 }
 // Free computer: a task that is not working gives back the machine and disk
 // it holds at its provider, which count against that account's limits.
@@ -2164,14 +2168,17 @@ function computerQuoteView(route) {
   const m = route.machine || {};
   const own = route.funding === 'own';
   const cost = own ? 'your account' : route.priceMicrosPerHour ? `${hourlyPrice(route.priceMicrosPerHour)} of credits` : 'included';
+  // Auto (wiki features/auto-computers): the sizes nobody set, and why.
+  const auto = route.auto?.reason && route.auto.dimensions?.some((key) => key !== 'diskGb') ? route.auto.reason : '';
   const tip = [
+    auto ? `Auto: ${auto}.` : '',
     `Chosen: ${route.reason}.`,
     own ? `On your ${quoteName(route)} account${route.listMicrosPerHour ? `, about ${hourlyPrice(route.listMicrosPerHour)} on its bill` : ''}; nothing from credits.`
       : route.priceMicrosPerHour ? `At most ${hourlyPrice(route.priceMicrosPerHour)} of credits: it never runs on a dearer computer, and waits instead.` : '',
     route.next?.length ? `Next: ${others(route.next, true)}.` : '',
     cantUse,
   ].filter(Boolean).join(' ');
-  return { text: [quoteName(route), describeMachineShape(m), cost].join(' · '), tip };
+  return { text: [quoteName(route), describeMachineShape(m), ...(auto ? ['Auto'] : []), cost].join(' · '), tip };
 }
 function computerQuoteHtml() {
   return '<button type="button" class="computer-quote" id="tf-quote" aria-live="polite" hidden></button>';
