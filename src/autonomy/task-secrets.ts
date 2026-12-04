@@ -89,7 +89,8 @@ export function secretValues(plaintext: string, depth = 0): string[] {
   if (depth > 8) return values;
   const leaf = (value: string, secret: boolean | undefined) => {
     if (secret && !publicShape(value)) values.push(...secretValues(value, depth + 1));
-    values.push(...generatedParts(value));
+    // A key naming metadata (capturedAt, expires) holds a time, not a card: one 13-digit timestamp in ten passes Luhn.
+    values.push(...generatedParts(value, secret !== false));
   };
   let json: unknown;
   try { json = JSON.parse(plaintext); } catch { /* not JSON */ }
@@ -155,9 +156,9 @@ function publicShape(value: string): boolean {
  * URL's password, and its user when that looks generated (a Sentry DSN);
  * a card number (13–19 digits passing Luhn). URLs, e-mail addresses, dates,
  * domains, names, numbers and short words never are. */
-function generatedParts(value: string): string[] {
+function generatedParts(value: string, card = true): string[] {
   const v = value.trim();
-  if (/^\d(?:[ -]?\d){12,18}$/.test(v) && luhn(v.replace(/\D/g, ''))) return [v];
+  if (/^\d(?:[ -]?\d){12,18}$/.test(v)) return card && luhn(v.replace(/\D/g, '')) ? [v] : [];
   if (!v || /\s/.test(v)) return [];
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(v)) {
     try {
