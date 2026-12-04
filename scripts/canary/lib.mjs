@@ -71,7 +71,7 @@ export function describeView(view) {
 
 /** Agent messages of a view or conversation, newest last; tavya's own setup notices are not the agent's. */
 export const agentMessages = (messages) => (messages ?? []).filter((message) => message?.role === 'agent'
-  && !/^Setup warning:/.test(String(message?.text ?? '')));
+  && !String(message?.text ?? '').startsWith('Setup warning:'));
 /** The task's agent is done with its turn: it waits for a person, a Review or Confirm, or it is finished. Not a
  * queue (agentSlot, credential, retry), a job or a timer: those resume the same turn's work. */
 export const turnIsOver = (view) => view && view.status !== 'active' && (['review', 'done'].includes(view.stage)
