@@ -89,7 +89,7 @@ import { NOTES_MAX_CHARS, longRunningOn, notesPageContent, notesPath, pageBodyOf
 import { notesNoticeKey, notesWrittenKey } from '../activities/long-running.js';
 import { copyRemoteWiki, RemoteWikiSnapshots } from '../wiki/remote-snapshot.js';
 import { ensureOrganizationWiki, organizationWikiPublishTarget } from '../wiki/organization-wiki.js';
-import { commitProjectWiki, ensureProjectWikiRepository, fetchProjectWikiBranch, mutateAndPublishProjectWiki, projectWikiBranches, projectWikiBranchView, removeProjectWikiRepository, serializeProjectWikiOperation, WikiBranchMissing, PROJECT_WIKI_BRANCH } from '../wiki/repository.js';
+import { commitProjectWiki, wikiPageAt, ensureProjectWikiRepository, fetchProjectWikiBranch, mutateAndPublishProjectWiki, projectWikiBranches, projectWikiBranchView, removeProjectWikiRepository, serializeProjectWikiOperation, WikiBranchMissing, PROJECT_WIKI_BRANCH } from '../wiki/repository.js';
 import { applyAgentSpec, defaultModel, defaultEffort, ProfileResolver, profileVisibleTo } from '../agent/profiles.js';
 import { defaultAgentProfile } from './readiness.js';
 import { computerRoute, quotedComputer, readQuote, type ComputeQuote } from './computer-route.js';
@@ -8641,7 +8641,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
         // Open task pages re-read their Notes card (live updates).
         const event = { taskId: task.id, type: 'notes.updated', ts: Date.now(),
           payload: { path: place.path, revision: (page as { revision?: string }).revision, chars: body.length } };
-        this.deps.bus?.emit({ ...event, seq: await this.deps.store.appendEvent(event) });
+        const seq = await this.deps.store.appendEvent(event);
+        this.deps.bus?.emit({ ...event, seq });
         return { path: place.path, revision: (page as { revision?: string }).revision ?? '', chars: body.length };
       } catch (error) {
         // Edits apply to what is there now: read it again once.
@@ -8799,6 +8800,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       ...(previous ? { credentialGrants: previous.credentialGrants, credentialPolicies: previous.credentialPolicies,
         permissionGrants: previous.permissionGrants } : {}),
     });
+    await this.copyNotesToFork(token, source, created, cut ? await this.forkPointTime(args.taskId, role, cut) : undefined);
     if (!cut) return created;
     const start = created.params._forkWorld as ForkWorldSource | undefined;
     return { ...created, fork: {
@@ -8806,6 +8808,41 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       ...(cut.skipped.length ? { skipped: cut.skipped.map((message) => message.id) } : {}),
       ...(start?.files && start.base === created.params.base ? { files: start.files } : {}),
     } };
+  }
+
+  /** A fork starts from a copy of its source's Notes (wiki features/long-running):
+   *  they are its agent's memory as much as its session is. As they stood at
+   *  its fork point (`until`, ms; absent: now) — never what was written after
+   *  (wiki features/fork-from-here § One rule): the current page when nothing
+   *  was written since, else the version the wiki's Git history holds, else
+   *  none. Its own page from then on. Best effort: a caller who may not write
+   *  the wiki forks without them, and the fork's agent writes its own. */
+  private async copyNotesToFork(token: string, source: TaskRecord, fork: TaskRecord, until?: number): Promise<void> {
+    try {
+      const notes = await this.taskNotes(token, source.id);
+      if (!notes.exists) return;
+      let body = notes.content;
+      const written = Number(await this.deps.store.kvGet(notesWrittenKey(source.id))) || 0;
+      if (until !== undefined && written > until) {
+        const then = wikiPageAt(ensureProjectWikiRepository(this.deps.contentDir ?? paths().content, notes.projectId), notes.path, until);
+        body = then === undefined ? '' : pageBodyOf(then);
+      }
+      if (!body.trim()) return;
+      await this.saveTaskNotes(token, fork.id, { content: body, baseRevision: '' });
+      // Not an edit its agent must hear about: they are where it starts.
+      await this.deps.store.kvDelete(notesNoticeKey(fork.id));
+    } catch (error) {
+      console.warn(`[karmax] ${fork.id}: could not copy the Notes of ${source.id}:`, error instanceof Error ? error.message : error);
+    }
+  }
+
+  /** When a fork's source stood where the fork is cut: when the first message
+   *  it does not keep arrived (absent: nothing after the cut, so now). */
+  private async forkPointTime(taskId: string, role: string, cut: ForkCut): Promise<number | undefined> {
+    const { messages } = await sourceConversation(this.deps.store, taskId, role);
+    const last = cut.kept.at(-1);
+    const next = last ? messages[messages.findIndex((message) => message.id === last.id) + 1] : messages[0];
+    return next ? next.ts : undefined;
   }
 
   /** What a task's agent had before its own first message: nothing, or, when
@@ -10963,7 +11000,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
         (await this.deps.store.patchTaskParams(taskId, { longRunning }));
         result.applied = [...result.applied, 'longRunning'];
         const event = { taskId, type: 'long-running.changed', ts: Date.now(), payload: { longRunning, by: caller.principal } };
-        this.deps.bus?.emit({ ...event, seq: await this.deps.store.appendEvent(event) });
+        const seq = await this.deps.store.appendEvent(event);
+        this.deps.bus?.emit({ ...event, seq });
       }
       // Read at each spend, so it applies from the next one.
       if (paymentPolicy !== undefined) {

@@ -299,7 +299,7 @@ export function httpOps(baseUrl: string, token: string | (() => Promise<string |
     emitEvent: ({ projectId, ...event }) => req(`/api/projects/${encodeURIComponent(projectId)}/events`, { method: 'POST', body: JSON.stringify(event) }),
     addFollowUpTrigger: (taskId, trigger) => req(`/api/tasks/${encodeURIComponent(taskId)}/follow-up-triggers`, { method: 'POST', body: JSON.stringify(trigger) }),
     todoRequest: (method, path, body) => req(path, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }),
-    taskNotes: (method, taskId, body) => req(`/api/tasks/${encodeURIComponent(taskId)}/notes`, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }),
+    taskNotes: (method, taskId, body) => req(`/api/tasks/${encodeURIComponent(taskId)}/agent-notes`, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }),
     setLongRunning: (taskId, enabled) => req(`/api/tasks/${encodeURIComponent(taskId)}/params`, { method: 'PATCH', body: JSON.stringify({ params: { longRunning: enabled } }) }),
     removeFollowUpTrigger: async (taskId, triggerId) => {
       await req(`/api/tasks/${encodeURIComponent(taskId)}/follow-up-triggers/${encodeURIComponent(triggerId)}`, { method: 'DELETE' });

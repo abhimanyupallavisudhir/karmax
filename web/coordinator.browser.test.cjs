@@ -122,7 +122,7 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     assert.equal(await several.isChecked(), false, 'and unticking restores what was chosen');
     await box.check();
     await hours.fill('1.5');
-    assert.equal(await page.locator('.tf-coordinator .info-dot').count(), 1, 'what it does is a tooltip');
+    assert.equal(await page.locator('.tf-coordinator .info-dot').count(), 2, 'what each switch does is a tooltip');
     if (shots) {
       await page.locator('.tf-coordinator').scrollIntoViewIfNeeded();
       await page.locator('.tf-main').screenshot({ path: `${shots}/coordinator-form.png` });

@@ -82,7 +82,7 @@ describe('a task\'s Notes', () => {
     // Read by number too, and as the wiki shows it to anyone who reads the project.
     expect((await f.api.taskNotes(await f.tokenFor('user:viewer'), f.task.id)).content).toBe('# Plan\n- ship it');
     const read = await f.api.readWikiResolved(await f.tokenFor('user:owner'), 'project', f.project.id, `tasks/${f.num}/notes`);
-    expect('page' in read && read.page.content).toContain('- ship it');
+    expect('page' in read ? read.page?.content : '').toContain('- ship it');
   });
 
   it('never lose a concurrent edit: a whole rewrite names its revision, edits apply to what is there', async () => {
@@ -103,6 +103,8 @@ describe('a task\'s Notes', () => {
     // The agent hears that a person edited them; its own writes say nothing.
     expect(await f.store.kvGet(notesNoticeKey(f.task.id))).toBe('Ann');
     expect(Number(await f.store.kvGet(notesWrittenKey(f.task.id)))).toBeGreaterThan(0);
+    // Each write is an event: open task pages re-read their Notes card.
+    expect((await f.store.eventsOfType(f.task.id, 'notes.updated')).length).toBe(3);
     // Only who may edit the project wiki writes them.
     await expect(f.api.saveTaskNotes(await f.tokenFor('user:viewer'), f.task.id, { edits: [{ old: 'A', new: 'Z' }] })).rejects.toThrow();
   });
@@ -119,8 +121,8 @@ describe('a task\'s Notes', () => {
   it('the agent\'s tools read, edit and switch, defaulting to its own task', async () => {
     const f = await fixture();
     const ctx = { taskId: f.task.id, platformRequest: async (method: string, requestPath: string, body?: unknown) => {
-      const [, key] = requestPath.match(/^\/api\/tasks\/([^/]+)\/(?:notes|params)$/) ?? [];
-      if (requestPath.endsWith('/notes')) return method === 'GET' ? f.api.taskNotes(f.agentToken, decodeURIComponent(key!))
+      const [, key] = requestPath.match(/^\/api\/tasks\/([^/]+)\/(?:agent-notes|params)$/) ?? [];
+      if (requestPath.endsWith('/agent-notes')) return method === 'GET' ? f.api.taskNotes(f.agentToken, decodeURIComponent(key!))
         : f.api.saveTaskNotes(f.agentToken, decodeURIComponent(key!), body as any);
       return f.api.updateParams(f.agentToken, decodeURIComponent(key!), (body as { params: Record<string, unknown> }).params);
     } } as any;
@@ -136,7 +138,42 @@ describe('a task\'s Notes', () => {
     // The MCP surface reaches the same service.
     const ops = apiOps(f.api, () => f.agentToken);
     expect(await ops.taskNotes('GET', String(f.num))).toMatchObject({ content: '# Plan\n- one\n- two' });
-    expect(JSON.stringify(PLATFORM_API_CATALOG)).toContain('/api/tasks/:task/notes');
+    expect(JSON.stringify(PLATFORM_API_CATALOG)).toContain('/api/tasks/:task/agent-notes');
+  });
+  it('a fork starts from a copy of its source\'s Notes, its own page from then on', async () => {
+    const f = await fixture();
+    await f.api.saveTaskNotes(f.agentToken, f.task.id, { content: '# Plan\n- ship it', baseRevision: '' });
+    await f.store.saveView(f.task.id, { taskId: f.task.id, title: 'Run the firm', workflow: 'software-dev', stage: 'do', status: 'active',
+      messages: [{ id: 'm0', role: 'user', text: 'run', ts: 1 }, { id: 'a1', role: 'agent', text: 'running', ts: 2 }], actions: [], state: {}, updatedAt: 2 } as any);
+    const owner = await f.tokenFor('user:owner');
+    const fork = await f.api.forkTaskAgent(owner, { taskId: f.task.id, message: 'try the other way' });
+    const notes = await f.api.taskNotes(owner, fork.id);
+    expect(notes).toMatchObject({ exists: true, content: '# Plan\n- ship it' });
+    expect(notes.path).not.toBe(`tasks/${f.num}/notes`);
+    // Its agent is not told someone edited them: they are where it starts.
+    expect(await f.store.kvGet(notesNoticeKey(fork.id))).toBeUndefined();
+    // A fork at an earlier message takes the Notes as they stood then (the
+    // wiki's Git history), never what was written after (features/fork-from-here § One rule).
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    const later = Date.now();
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    const current = await f.api.taskNotes(owner, f.task.id);
+    await f.api.saveTaskNotes(f.agentToken, f.task.id, { content: '# Plan\n- ship it\n- and the secret plan B', baseRevision: current.revision });
+    await f.store.saveView(f.task.id, { taskId: f.task.id, title: 'Run the firm', workflow: 'software-dev', stage: 'do', status: 'active',
+      messages: [{ id: 'm0', role: 'user', text: 'run', ts: 1 }, { id: 'a1', role: 'agent', text: 'running', ts: 2 },
+        { id: 'u2', role: 'user', text: 'and B?', ts: later, author: 'user:owner' }, { id: 'a3', role: 'agent', text: 'B too', ts: Date.now() }],
+      actions: [], state: {}, updatedAt: 3 } as any);
+    const early = await f.api.forkTaskAgent(owner, { taskId: f.task.id, at: 'a1', message: 'instead, C' });
+    expect((await f.api.taskNotes(owner, early.id)).content).toBe('# Plan\n- ship it');
+    const late = await f.api.forkTaskAgent(owner, { taskId: f.task.id, at: 'a3', message: 'go on' });
+    expect((await f.api.taskNotes(owner, late.id)).content).toContain('plan B');
+    // A source without Notes gives its fork none.
+    const bare = await f.store.createTask({ projectId: f.project.id, title: 'Plain', workflow: 'software-dev', workflowVersion: '1.30.0',
+      createdBy: { kind: 'user', userId: 'owner' }, params: { prompt: 'x', 'agent:do': { provider: 'mock' } } as any });
+    await f.store.saveView(bare.id, { taskId: bare.id, title: 'Plain', workflow: 'software-dev', stage: 'do', status: 'active',
+      messages: [{ id: 'm0', role: 'user', text: 'x', ts: 1 }], actions: [], state: {}, updatedAt: 2 } as any);
+    const plain = await f.api.forkTaskAgent(owner, { taskId: bare.id, message: 'again' });
+    expect((await f.api.taskNotes(owner, plain.id)).exists).toBe(false);
   });
 });
 

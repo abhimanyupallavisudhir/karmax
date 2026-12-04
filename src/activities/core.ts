@@ -214,7 +214,7 @@ import { BRAND } from '../domain/brand.js';
 import { ERROR_EVENT_TYPE, errorFingerprint, reportError, taskFailure } from '../platform/error-reports.js';
 import { isCapacityEscalation, isComputerChoiceEscalation, isDelegationWithdrawal } from '../domain/escalation.js';
 import { screenEnvironment, skippedEnvNotice, type SkippedEnv } from '../util/work-env.js';
-import { longRunningOn } from '../domain/long-running.js';
+import { SESSION_RENEWED_TITLES, longRunningOn } from '../domain/long-running.js';
 import { NOTES_MARKER, addCost, addUsage, briefingFor, notesNoticeKey, notesPinFor, pinNotes, pinnedNotes, planLongRunningTurn, readMeter, recordMeter } from './long-running.js';
 
 /** How often staging records its progress as a task event. */
@@ -3988,7 +3988,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // on. At this turn boundary — never mid-turn; a retried or resumed attempt
       // keeps the session it had — resume the session, or start a fresh one
       // from a briefing (after one upkeep step in the old one).
-      const turnParams = (await store.getTask(args.taskId))?.params as Record<string, unknown> | undefined;
+      const turnParams = preparationTask?.params as Record<string, unknown> | undefined;
       const longRunning = args.role === 'do' && longRunningOn(turnParams);
       const turnStartedAt = Date.now();
       const previousMeter = args.role === 'do' ? await readMeter(store, conversationTaskId, speaker).catch(() => undefined) : undefined;
@@ -4232,7 +4232,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // What the agent should hear about its context and its Notes, on the newest message it has not read.
       if (args.role === 'do' && !resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
         const notes: string[] = [];
-        if (longRunningPlan?.meter && !longRunningPlan.reason) notes.push(longRunningPlan.meter);
+        if (longRunningPlan?.meter && !longRunningPlan.reason && !deps.adapters.get(profile.provider)?.ownContextMeter) notes.push(longRunningPlan.meter);
         const edited = longRunning && !longRunningPlan?.reason ? await store.kvGet(notesNoticeKey(args.taskId)).catch(() => undefined) : undefined;
         if (edited) { notes.push(`${edited} edited your Notes since you last read them (read_notes shows them).`); await store.kvDelete(notesNoticeKey(args.taskId)); }
         // A session compacted outside long-running mode: suggest it, once.
@@ -4859,6 +4859,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           turnInput.briefing = await briefingFor(store, { taskId: conversationTaskId, messages: turnInput.messages, plan: longRunningPlan,
             ...(previousMeter?.contextTokens !== undefined ? { previousTokens: previousMeter.contextTokens } : {}) });
           pinnedText = notesPin?.section(await notesPin.read());
+          // The conversation's marker where the new session began (one thread for people).
+          (await record(args.taskId, 'agent.activity', { id: 'session-renewed', kind: 'status', phase: 'completed',
+            title: SESSION_RENEWED_TITLES[longRunningPlan.reason],
+            detail: `Fresh session ${longRunningPlan.number}: it starts from the agent's Notes, the to-do list, the last exchanges word for word and the new messages${
+              previousMeter?.contextTokens ? ` (the last session held about ${Math.round(previousMeter.contextTokens / 1000)}k tokens)` : ''}.`,
+            role: args.role, ...(sharedConversation ? { participant: speaker } : {}), attempt: activityAttempt, workflowRunId,
+            ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) }));
           (await record(args.taskId, 'session.renewed', { role: args.role, ...(sharedConversation ? { participant: speaker } : {}),
             reason: longRunningPlan.reason, number: longRunningPlan.number, upkeep: !!longRunningPlan.upkeep,
             ...(previousMeter?.contextTokens !== undefined ? { previousTokens: previousMeter.contextTokens } : {}),
