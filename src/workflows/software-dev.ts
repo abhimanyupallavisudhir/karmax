@@ -2817,6 +2817,16 @@ async function softwareDevImpl(
             error = lastError;
             break;
           }
+          // A model provider that sent nothing through a request and its retry
+          // (task #1243): the task says so and waits for a person's Retry, which
+          // continues the session; a Resolve turn cannot reach the provider. A
+          // new type, so it has no historical command sequence either.
+          if (failureHasType(err, 'agent-stalled')) {
+            cause = 'task';
+            lastError = describeError(err);
+            error = lastError;
+            break;
+          }
           // A full disk is the computer's, not the code's: no Resolve turn and no
           // blind retry, which would only fail again. Like a policy rejection this
           // type has no historical command sequence, so no patch marker is needed.
