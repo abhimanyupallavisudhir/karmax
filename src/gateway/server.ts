@@ -12480,10 +12480,17 @@ export class Gateway {
       const taskId = taskAsk[1]!;
       const task = await store.getTask(taskId);
       if (!task) return this.json(res, 404, { error: 'task not found' });
-      if (method === 'GET') return this.json(res, 200, { requests: await relays.relayRequests(store, { taskId }) });
+      // The tenant is the task's organization, named explicitly: a token of
+      // another organization is refused even where the authority cannot look
+      // the task's organization up itself (tenancy matrix).
+      const scope = { projectId: task.projectId, taskId, organizationId: (await store.getProject(task.projectId))?.organizationId ?? 'org_personal' };
+      if (method === 'GET') {
+        if (!(await this.deps.tokens.check(token, 'task:read', scope)).ok) return this.json(res, 404, { error: 'task not found' });
+        return this.json(res, 200, { requests: await relays.relayRequests(store, { taskId }) });
+      }
       if (method !== 'POST') return this.json(res, 405, { error: 'GET or POST' });
       const own = authRecord.kind === 'agent' && authRecord.taskId === taskId;
-      if (!own && !(await this.deps.tokens.check(token, 'task:edit', { projectId: task.projectId, taskId })).ok)
+      if (!own && !(await this.deps.tokens.check(token, 'task:edit', scope)).ok)
         return this.json(res, 403, { error: 'only the task’s own agent, or someone who may edit it, asks for a relay for it' });
       const body = await this.body(req);
       try {

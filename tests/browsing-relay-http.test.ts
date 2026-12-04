@@ -240,4 +240,20 @@ describe('browsing relays through the gateway', () => {
     expect(own.p.status().relay.message).toBe('Firm turned off browsing through people’s computers.');
     expect((await call(await agent(mine.id, 'abhi'), 'POST', `/api/tasks/${mine.id}/relay/requests`, {})).status).toBe(400);
   }, 30_000);
+
+  it('another organization’s agent can neither read nor make a task’s relay requests', async () => {
+    const janes = await task('jane', 'Price check');
+    expect((await call(await agent(janes.id, 'jane'), 'POST', `/api/tasks/${janes.id}/relay/requests`, { owner: 'abhi' })).status).toBe(200);
+    const elsewhere = (await store.createOrganization({ name: 'Elsewhere', ownerUserId: 'mallory' })).id;
+    const theirs = await store.createProject('Theirs', {}, elsewhere);
+    const theirTask = await store.createTask({ projectId: theirs.id, title: 'Theirs', workflow: 'just-do', workflowVersion: '1',
+      params: { prompt: '' }, createdBy: { kind: 'user', userId: 'mallory' } });
+    const caps = ['task:*', 'project:read', 'organization:*'] as any;
+    const outsider = (await tokens.mint({ taskId: theirTask.id, profileId: 'administrator', principal: 'user:mallory',
+      organizationId: elsewhere, ceiling: caps, grantorCaps: caps })).token;
+    const read = await call(outsider, 'GET', `/api/tasks/${janes.id}/relay/requests`);
+    expect([403, 404]).toContain(read.status);
+    expect(JSON.stringify(read.body)).not.toContain('abhi');
+    expect((await call(outsider, 'POST', `/api/tasks/${janes.id}/relay/requests`, { owner: 'abhi' })).status).toBe(403);
+  }, 30_000);
 });
