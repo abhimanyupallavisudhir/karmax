@@ -6820,38 +6820,54 @@ export class Gateway {
         if (!service) return this.json(res, 503, { error: 'Credential vault unavailable' });
         const task = await store.getTask(elicitationMatch[1]!);
         if (!task || !(await this.authz.check(token, 'task:read', { projectId: task.projectId })).ok) return this.json(res, 404, { error: 'Task not found' });
-        // A person reads it as one of those it asks (or not); an agent, by the agents' rule (wiki features/mcp-elicitation § Who answers).
-        // An Avatār's principal alone proves nothing (every fork of it has it, whoever
+        // Who may answer is the engine's rule (decide-request `elicitation`, wiki features/mcp-elicitation § Who answers):
+        // the card's mayDecide/waitingOn and this route ask it alike. A person reads it as one of those it asks (or not);
+        // an agent by the agents' rule. An Avatār's principal alone proves nothing (every fork of it has it, whoever
         // started it): only a fork tavya started to decide answers as the Avatār.
-        const decisionFork = authRecord.kind !== 'human' && authRecord.principal.startsWith('avatar:') && authRecord.taskId && authRecord.taskId !== '*'
-          && (await store.getTask(authRecord.taskId))?.params?._avatarRole === 'decide';
+        const asker = await this.authz.principalOf(authRecord, token);
+        const decisionFork = asker.kind === 'avatar' && asker.avatarRole === 'decide' && !!asker.taskId;
         const agentReader = authRecord.kind !== 'human' && authRecord.taskId && authRecord.taskId !== '*'
-          ? { taskId: authRecord.taskId, ...(decisionFork ? { avatarId: authRecord.principal.slice(7) } : {}) } : undefined;
+          ? { taskId: authRecord.taskId, ...(decisionFork ? { avatarId: asker.avatarId! } : {}) } : undefined;
         const reader = agentReader ?? callerIdentity.humanSubject?.userId;
+        const judge = async (record: McpElicitation, verb: 'approve' | 'deny' | 'dismiss') => this.authz.authorize(asker, { kind: 'decide-request',
+          type: 'elicitation', verb, organizationId: record.organizationId, request: record, policy: (await service.policy(record.source))?.policy ?? 'ask' } as never);
+        // The code it replaced, as the shadow comparator (wiki features/permission-engine § Migration).
+        const legacy = (record: McpElicitation, action?: string) => async () => agentReader
+          ? !(action === 'dismiss') && await service.legacyAgentMay(record, agentReader, action)
+          : !!reader && typeof reader === 'string' && await service.legacyMayDecide(reader, record);
         if (!elicitationMatch[2] && method === 'GET')
-          return this.json(res, 200, await Promise.all((await service.records(task.id)).map((record) => service.view(record, reader))));
+          return this.json(res, 200, await Promise.all((await service.records(task.id)).map(async (record) => {
+            if (record.status !== 'open' || !reader) return service.view(record, reader);
+            const decision = await judge(record, 'approve');
+            await this.authz.shadow('elicitation.view', decision, legacy(record), { taskId: task.id, elicitationId: record.id });
+            return service.view(record, reader, { mayDecide: decision.allow,
+              ...(!decision.allow && decision.whoCanGrantText ? { waitingOn: decision.whoCanGrantText } : {}) });
+          })));
         if (elicitationMatch[2] && method === 'POST') {
           const b = elicitationMatch[3] ? {} : await this.body(req);
           const elicitationId = decodeURIComponent(elicitationMatch[2]);
           const content = b.content && typeof b.content === 'object' && !Array.isArray(b.content) ? b.content : undefined;
+          const verb = elicitationMatch[3] ? 'dismiss' as const : !b.action || b.action === 'accept' ? 'approve' as const : 'deny' as const;
           try {
+            // A person decides only from a live session of one of the people it asks (an identity requirement, not authority).
+            const subject = agentReader ? undefined : requireInteractiveHuman(callerIdentity);
+            const record = await service.get(task.id, elicitationId);
+            if (!record) return this.json(res, 404, { error: 'Request not found' });
+            if (!agentReader && record.status !== 'open')
+              return this.json(res, 409, { error: record.status === 'expired' ? 'This request expired' : 'This request was already answered' });
+            const decision = await judge(record, verb);
+            await this.authz.shadow('elicitation.decide', decision, legacy(record, elicitationMatch[3] ? 'dismiss' : b.action),
+              { taskId: task.id, elicitationId, verb });
+            if (!decision.allow) return this.json(res, 403, { error: await this.authz.refusal(asker, decision) });
             if (agentReader) {
-              // An agent answers only as the Avatār the card was routed to, or for an approval the account's policy makes automatic;
-              // never the asking task's own agent, which is the party being checked.
-              const record = await service.get(task.id, elicitationId);
-              if (!record) return this.json(res, 404, { error: 'Request not found' });
-              if (elicitationMatch[3]) return this.json(res, 403, { error: 'An agent cannot ignore an app\'s request; it stays for the people it asks.' });
-              const refusal = await service.agentRefusal(record, agentReader, b.action);
-              if (refusal) return this.json(res, 403, { error: refusal });
+              // An agent answers only as the Avatār the card was routed to, or for an approval the account's policy makes automatic.
               const avatarRouted = !!agentReader.avatarId && record.route?.avatar === agentReader.avatarId;
               return this.json(res, 200, await service.answer(task.id, elicitationId,
                 avatarRouted ? { avatarId: agentReader.avatarId!, taskId: agentReader.taskId, reason: b.reason }
                   : { auto: true, requestedBy: decidingPrincipal(authRecord) }, b.action, content));
             }
-            // A person decides only from a live session of one of the people it asks.
-            const subject = requireInteractiveHuman(callerIdentity);
-            if (elicitationMatch[3]) return this.json(res, 200, await service.dismiss(task.id, elicitationId, subject.userId));
-            return this.json(res, 200, await service.answer(task.id, elicitationId, subject.userId, b.action, content, { always: b.always === true }));
+            if (elicitationMatch[3]) return this.json(res, 200, await service.dismiss(task.id, elicitationId, subject!.userId));
+            return this.json(res, 200, await service.answer(task.id, elicitationId, subject!.userId, b.action, content, { always: b.always === true }));
           } catch (error) {
             const status = (error as { status?: number }).status;
             if (status) return this.json(res, status, { error: (error as Error).message });
@@ -14093,7 +14109,10 @@ export class Gateway {
    * One of: `capability` (in `projectId`/`taskId`/`organizationId`), for the
    * caller or — with `task=<id>` — for that task as its next turn holds it;
    * `avatar=<id>` (may the caller, or `task`, call it in); `request=<kind>:<id>`
-   * with `verb` (approve | deny | dismiss). It explains only what the caller
+   * with `verb` (approve | deny | dismiss): a credential, spend, permission or
+   * authorization request, an app's question (`elicitation:<card id>`) or a
+   * task waiting on a person (`confirmation:<task id>`, `signal=openPr` for
+   * opening its held proposal). It explains only what the caller
    * may see: another task, an Avatār or a request it cannot read is "not found".
    */
   private async explainAuthorization(reader: Principal, token: string, url: URL): Promise<{ status: number; body: unknown }> {
@@ -14146,7 +14165,18 @@ export class Gateway {
       const request = (await new AuthorizationRequests(store, organizationId).requests()).find((candidate) => candidate.id === id);
       if (request) action = { type: 'authorization', request };
       if (request && !(await readable(request.target.taskId))) return notFound;
-    } else return { status: 400, body: { error: 'request kinds: credential, spend, permission, authorization' } };
+    } else if (kind === 'elicitation') {
+      // An app's question during a tool call (wiki features/mcp-elicitation): its card id.
+      const row = (await store.kvEntries(ELICITATION_PREFIX)).find((entry) => entry.key.endsWith(`:${id}`));
+      const record = row ? (() => { try { return JSON.parse(row.value) as McpElicitation; } catch { return undefined; } })() : undefined;
+      if (!record || !(await readable(record.taskId))) return notFound;
+      const policy = (await this.elicitations()?.policy(record.source))?.policy;
+      action = { type: 'elicitation', request: record, organizationId: record.organizationId, ...(policy ? { policy } : {}) };
+    } else if (kind === 'confirmation') {
+      // A task waiting on a person: its id (Review's Confirm, escalate_to_human, a pause with needs_input).
+      if (!(await readable(id))) return notFound;
+      action = { type: 'confirmation', request: { taskId: id }, ...(q('signal') === 'openPr' ? { signal: 'openPr' } : {}) };
+    } else return { status: 400, body: { error: 'request kinds: credential, spend, permission, authorization, elicitation, confirmation' } };
     if (!action) return notFound;
     return explained(await this.authz.authorize(reader, { kind: 'decide-request', organizationId, verb, ...action } as never));
   }

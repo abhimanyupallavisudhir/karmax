@@ -5,14 +5,23 @@
  * (`mayApprove`, `mayDeny`, `waitingOn`, a to-do item's `mayDecide` and
  * Ignore), so what is shown and what works cannot disagree.
  *
- * Kinds judged here: a vault credential, a spend, and a task's app account
- * (a person's own account offered to it, or a new connection it asked for).
+ * Kinds judged here: a vault credential, a spend, a task's app account
+ * (a person's own account offered to it, or a new connection it asked for),
+ * an app's question during a tool call (`elicitation`) and a task waiting on
+ * a person (`confirmation`: Review's Confirm, escalate_to_human, a pause with
+ * needs_input).
  * Permission and authorization requests need the task-grant machinery of the
  * API; it registers their rules (`KarmaxApi.registerRequestRules`) under the
  * same action kind, so they are dispatched and explained the same way.
  */
 import type { CredentialAccessRequest, VaultItem } from '../../../autonomy/vault-items.js';
 import { normalizeSharing, sharingShows, type PersonalSharing } from '../../../domain/personal-items.js';
+import { automaticAnswer, type PersonOnlyReason } from '../../../mcp/elicitation.js';
+import type { Store } from '../../../store/db.js';
+import type { TaskRecord } from '../../../domain/types.js';
+import type { Capability } from '../../capabilities.js';
+import { elicitationPolicy, type ElicitationPolicy } from '../../elicitation-policy.js';
+import type { McpElicitation } from '../../mcp-elicitations.js';
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY } from '../../owner-authority.js';
 import { allowed, refused, step, type Decision } from '../decision.js';
 import type { AuthorizationEngine, Rule } from '../engine.js';
@@ -55,7 +64,27 @@ export interface DecideRepositoryAccess extends Base {
   request: { id: string; approvers: Array<{ userId: string }> };
 }
 
-export type DecideRequest = DecideCredential | DecideSpend | DecideConnection | DecideRepositoryAccess;
+/** An MCP server's question to a person during a tool call (wiki features/mcp-elicitation § Who answers).
+ * `approve` is Accept, `deny` Decline or Cancel, `dismiss` Ignore. */
+export interface DecideElicitation extends Base {
+  type: 'elicitation';
+  request: McpElicitation;
+  /** Its source's answer policy now (`McpElicitations.policy`: a person's browser keeps its own);
+   * absent: its app account's, read here, else Ask me. */
+  policy?: ElicitationPolicy;
+}
+
+/** A task waiting on a person (`waitingFor.kind: 'human'`): who may answer it — Review's Confirm,
+ * or opening the proposal a hold keeps (`signal: 'openPr'`). Only `approve` is a decision here. */
+export interface DecideConfirmation extends Base {
+  type: 'confirmation';
+  /** `waitingFor`: the wait the caller shows (a live view, which the stored one may lag); absent: the stored view's. */
+  request: { taskId: string; waitingFor?: NonNullable<TaskRecord['lastView']>['waitingFor'] };
+  /** What answering sends: Confirm (default; an agent needs review:approve for it) or Open PR. */
+  signal?: 'confirm' | 'openPr';
+}
+
+export type DecideRequest = DecideCredential | DecideSpend | DecideConnection | DecideRepositoryAccess | DecideElicitation | DecideConfirmation;
 
 const may = async (engine: AuthorizationEngine, principal: Principal, capability: string,
   scope: { projectId?: string; organizationId?: string; taskId?: string }) =>
@@ -222,12 +251,203 @@ async function connection(engine: AuthorizationEngine, principal: Principal, act
       () => engine.holders(organizationId, [{ capabilities: ['task:edit'], ...(projectId ? { projectId } : {}) }]));
 }
 
+// ── An app's question during a tool call ──────────────────────────────────────
+
+/** Why only the person may answer, whatever the policy (`personOnly`). */
+export const PERSON_ONLY_TEXT: Record<PersonOnlyReason, string> = {
+  url: 'it opens a page only the person can use',
+  secret: 'it asks for a secret',
+  personal: 'it asks for personal details',
+};
+
+/** Who would answer it, read by the rule: the people it asks, and words for them. */
+export interface ElicitationAudience {
+  /** The account's owner; else the organization's members holding its deciders' capability where the connection is kept, now. */
+  people(): Promise<string[]>;
+  store: Pick<Store, 'userDisplayName' | 'getAvatar'>;
+}
+
+/** Who is answering, as facts: a person (and whether they hold a capability, where), an agent of a task
+ * (the Avatār it decides as, when it is a fork tavya started to decide), or nobody tavya knows. */
+export type ElicitationAnswerer =
+  | { kind: 'person'; userId: string; holds(capability: Capability, projectId?: string): Promise<boolean> }
+  | { kind: 'agent'; taskId: string; avatarId?: string }
+  | { kind: 'nobody' };
+
+/** The people a card asks, in words: the account's owner by name, else up to three of those who keep the connection. */
+export async function elicitationPeopleText(audience: ElicitationAudience, record: Pick<McpElicitation, 'deciders'>): Promise<string> {
+  const { deciders } = record;
+  if ('userId' in deciders) return (await audience.store.userDisplayName(deciders.userId)) ?? 'the account’s owner';
+  const names = (await Promise.all((await audience.people().catch(() => [] as string[])).slice(0, 3)
+    .map((id) => audience.store.userDisplayName(id)))).filter(Boolean) as string[];
+  return names.length ? names.join(' or ') : deciders.projectId ? 'a project maintainer' : 'an organization admin';
+}
+
+/** Whom a card waits on, in words: the Avatār it was routed to (or the people), else the people. */
+export async function elicitationDecidersText(audience: ElicitationAudience, record: Pick<McpElicitation, 'deciders' | 'route'>): Promise<string> {
+  const people = await elicitationPeopleText(audience, record);
+  if (!record.route) return people;
+  const name = (await audience.store.getAvatar(record.route.avatar).catch(() => undefined))?.name;
+  return `${name ? `Avatār ${name}` : 'the project’s Avatār'} (or ${people})`;
+}
+
+/**
+ * Who may answer an app's question, judged from facts (no bearer needed): the
+ * rule `decide-request` `elicitation` asks, and what `McpElicitations`'
+ * `mayDecide` / `agentRefusal` wrap. A person: the account's owner, or whoever
+ * holds the connection's settings authority where it is kept. An agent: never
+ * the asking task's own (it is the party being checked), never to Ignore;
+ * otherwise only the Avatār the card was routed to while the account's policy
+ * still says so, or anyone for an approval the policy makes automatic anyway —
+ * never for a question only the person may answer.
+ */
+export async function judgeElicitation(audience: ElicitationAudience, record: McpElicitation, policy: ElicitationPolicy,
+  verb: Verb, who: ElicitationAnswerer): Promise<Decision> {
+  const app = record.source.label;
+  const { deciders } = record;
+  const ids = async () => [...(await audience.people().catch(() => [] as string[])).map((id) => `user:${id}`),
+    ...(record.route ? [`avatar:${record.route.avatar}`] : [])];
+  const refuse = async (reasons: Decision['reasons'], summary: string, words: 'deciders' | 'people' = 'deciders'): Promise<Decision> => ({
+    ...refused(reasons, { text: 'one of those it asks' }, words === 'people' ? (await ids()).filter((id) => id.startsWith('user:')) : await ids(),
+      words === 'people' ? await elicitationPeopleText(audience, record) : await elicitationDecidersText(audience, record)),
+    summary });
+  if (who.kind === 'person') {
+    const answer = verb === 'dismiss' ? 'ignore' : 'answer';
+    if ('userId' in deciders) return deciders.userId === who.userId
+      ? allowed(step('elicitation.owner', true, `{user:${who.userId}} owns the ${app} account it asks for`))
+      : refuse([step('elicitation.owner', false, `only its account's owner answers ${app}'s request`)], `only {grantors} can ${answer} ${app}'s request`);
+    const where = deciders.projectId ? `{project:${deciders.projectId}}` : 'the organization';
+    return await who.holds(deciders.capability, deciders.projectId)
+      ? allowed(step('capability', true, `${deciders.capability} is held in ${where}, where ${app} is kept`))
+      : refuse([step('capability', false, `${deciders.capability} is not held in ${where}, where ${app} is kept`)], `only {grantors} can ${answer} ${app}'s request`);
+  }
+  if (who.kind === 'nobody')
+    return refuse([step('elicitation.person', false, `${app}'s request is answered by a person it asks, or an agent the account's policy lets`)],
+      `only {grantors} can answer ${app}'s request`);
+  if (verb === 'dismiss')
+    return refuse([step('elicitation.ignore', false, 'an agent cannot ignore an app\'s request')],
+      'an agent cannot ignore an app\'s request; it stays for the people it asks');
+  if (who.taskId === record.taskId)
+    return refuse([step('elicitation.own', false, `{task:${who.taskId}}'s own agent is the one ${app}'s request checks`)],
+      `this task's own agent can't answer ${app}'s request: it is the one being checked. It waits for {grantors}`);
+  if (record.personOnly)
+    return refuse([step('elicitation.person-only', false, `only a person it asks may answer: ${PERSON_ONLY_TEXT[record.personOnly.reason]}`)],
+      `only {grantors} can answer ${app}'s request: ${PERSON_ONLY_TEXT[record.personOnly.reason]}`, 'people');
+  const routed = !!who.avatarId && record.route?.avatar === who.avatarId;
+  if (routed && policy === 'avatar')
+    return allowed(step('elicitation.avatar', true, `{avatar:${who.avatarId}} decides ${app}'s request: it was routed to it, and its account lets the Avatār decide`));
+  if (policy === 'auto' && automaticAnswer(record.request))
+    return verb === 'approve' ? allowed(step('elicitation.auto', true, `${app}'s account approves automatically; an agent may accept with what tavya would send`))
+      : refuse([step('elicitation.auto', false, `${app}'s account approves automatically: an agent may only accept`)],
+        `${app}'s account approves automatically: an agent may only accept its request, with what tavya would send`, 'people');
+  if (routed)
+    return refuse([step('elicitation.avatar', false, `${app}'s account no longer lets the Avatār decide`)],
+      `${app}'s account no longer lets the Avatār decide; it waits for {grantors}`, 'people');
+  return refuse([step('elicitation.policy', false, `${app}'s account's answer policy is "${policy === 'avatar' ? 'Let the Avatār decide' : 'Ask me'}"`
+    + (policy === 'avatar' && !record.route ? ', and no Avatār that approves requests took it' : ''))],
+  `only {grantors} can answer ${app}'s request: its account's answer policy is "${policy === 'avatar' ? 'Let the Avatār decide' : 'Ask me'}"`
+    + (policy === 'avatar' && !record.route ? ', and no Avatār that approves requests took it' : ''));
+}
+
+/** The principal as an elicitation's answerer (the gateway's reading: a person's token, or an agent's task). */
+export function elicitationAnswerer(engine: AuthorizationEngine, principal: Principal, organizationId: string): ElicitationAnswerer {
+  if (principal.kind === 'person' && principal.person) {
+    const person = principal.person;
+    return { kind: 'person', userId: person,
+      holds: (capability, projectId) => may(engine, principal, capability, projectId ? { projectId, organizationId } : { organizationId }) };
+  }
+  if (principal.taskId && principal.kind !== 'system' && principal.kind !== 'person') {
+    // An Avatār's principal alone proves nothing (every fork of it has it, whoever started it):
+    // only a fork tavya started to decide answers as the Avatār.
+    const avatarId = principal.kind === 'avatar' && principal.avatarRole === 'decide' ? principal.avatarId : undefined;
+    return { kind: 'agent', taskId: principal.taskId, ...(avatarId ? { avatarId } : {}) };
+  }
+  return { kind: 'nobody' };
+}
+
+async function elicitation(engine: AuthorizationEngine, principal: Principal, action: DecideElicitation): Promise<Decision> {
+  const { request, organizationId, verb } = action;
+  const store = engine.store!;
+  const deciders = request.deciders;
+  const audience: ElicitationAudience = { store, people: async () => 'userId' in deciders ? [deciders.userId]
+    : (await engine.holders(request.organizationId ?? organizationId, [{ capabilities: [deciders.capability], ...(deciders.projectId ? { projectId: deciders.projectId } : {}) }]))
+      .map((holder) => holder.slice('user:'.length)) };
+  const policy = action.policy ?? (request.source.accountId && request.source.kind !== 'browser'
+    ? (await elicitationPolicy(store, request.source.accountId)).policy : 'ask');
+  return judgeElicitation(audience, request, policy, verb, elicitationAnswerer(engine, principal, request.organizationId ?? organizationId));
+}
+
+// ── A task waiting on a person ──────────────────────────────────────────────
+
+/** Who is answering a task's wait, as facts: whether they may act on the task at all (task:signal there, now),
+ * the person speaking (a session's, or the one an agent's token carries), and — an agent — its task and whether
+ * it holds review:approve there now. */
+export interface ConfirmationAnswerer { signals: boolean; person?: string; agent?: { taskId?: string; reviewer: boolean } }
+
+/**
+ * Who may answer a task waiting on a person (SPEC §8; wiki
+ * features/permission-engine): one of the people its wait names
+ * (`humanAudience`: its audience, else its creator), whatever their rank
+ * (task #1093). An agent answers only for the person it acts for, so only
+ * where they would, and only with review:approve (maintainer and above) —
+ * always to Confirm, and to open a held proposal when its token speaks for
+ * nobody (its task's person stands in). Answering is acting on the task, so
+ * it needs task:signal there too (the route's own capability). Judged from
+ * facts (no bearer needed): what `confirmManualPr` asks for a person who
+ * merged on GitHub.
+ */
+export async function judgeConfirmation(store: Pick<Store, 'humanAudience' | 'taskPersonUserId'>, task: Pick<TaskRecord, 'id' | 'lastView'>,
+  who: ConfirmationAnswerer, signal: 'confirm' | 'openPr', names: (principals: string[]) => Promise<string | undefined>): Promise<Decision> {
+  if (task.lastView?.waitingFor?.kind !== 'human')
+    return refused([step('confirmation.waiting', false, `{task:${task.id}} isn't waiting on a person`)], { text: 'a task waiting on a person' });
+  const audience = await store.humanAudience(task.id);
+  const asked = audience.map((id) => `user:${id}`);
+  const whoCan = asked.length ? await names(asked) : undefined;
+  const refuse = (reasons: Decision['reasons'], summary: string, missing: Decision['missing'] = { text: 'a place among those it waits on' }): Decision =>
+    ({ ...refused(reasons, missing, asked, whoCan), summary });
+  const { agent } = who;
+  if (!who.signals)
+    return refuse([step('capability', false, `task:signal is not held on {task:${task.id}}`)], 'answering it acts on the task, which needs task:signal there',
+      { capability: 'task:signal', text: 'task:signal' });
+  if (agent && signal === 'confirm' && !agent.reviewer)
+    return refuse([step('review.approve', false, 'confirming a Review gate needs review:approve (a maintainer-level authorization)')],
+      'confirming a Review gate needs review:approve (a maintainer-level authorization); an agent reviewing a task records its verdict with confirm_decision',
+      { capability: 'review:approve', text: 'review:approve' });
+  if (!who.person && !agent?.reviewer)
+    return refuse([step('confirmation.person', false, 'only a person it waits on, or an agent authorized with review:approve, answers it')],
+      'only a human selected by this workflow step, or an agent authorized with review:approve, can confirm');
+  // An undelegated agent stands in for the person its task works for, so it passes only where they would.
+  const acting = who.person ?? (agent?.taskId ? await store.taskPersonUserId(agent.taskId) : undefined);
+  const standIn = !who.person && agent?.taskId
+    ? [step('confirmation.reviewer', true, `{task:${agent.taskId}}'s agent holds review:approve and stands in for ${acting ? `{user:${acting}}` : 'no person'}`)] : [];
+  if (acting && audience.includes(acting))
+    return allowed(...standIn, step('confirmation.audience', true, `{task:${task.id}} waits on {user:${acting}}`));
+  return refuse([...standIn, step('confirmation.audience', false, acting ? `{task:${task.id}} doesn't wait on {user:${acting}}` : 'no person is behind it')],
+    asked.length ? 'this is waiting on {grantors}; only they can answer it' : 'this workflow confirmation step is assigned to someone else');
+}
+
+async function confirmation(engine: AuthorizationEngine, principal: Principal, action: DecideConfirmation): Promise<Decision> {
+  const store = engine.store!;
+  const task = await store.getTask(action.request.taskId);
+  if (!task) return refused([step('confirmation.task', false, 'no such task')], { text: 'a task waiting on a person' });
+  const { token } = principal;
+  const agent = token.kind === 'agent'
+    ? { ...(principal.taskId ? { taskId: principal.taskId } : {}), reviewer: await may(engine, principal, 'review:approve', { projectId: task.projectId, taskId: task.id }) }
+    : undefined;
+  const signals = await may(engine, principal, 'task:signal', { projectId: task.projectId, taskId: task.id });
+  const shown = action.request.waitingFor ? { ...task, lastView: { ...task.lastView!, waitingFor: action.request.waitingFor } } : task;
+  return judgeConfirmation(store, shown, { signals, ...(token.humanSubject?.userId ? { person: token.humanSubject.userId } : {}), ...(agent ? { agent } : {}) },
+    action.signal ?? 'confirm', (principals) => engine.names(principals));
+}
+
 export const decideRequestRule: Rule<DecideRequest | { type: string; kind: 'decide-request' }> = async (engine, principal, action) => {
   if (!engine.store) throw new Error('deciding a request needs the store');
   switch (action.type) {
     case 'credential': return credential(engine, principal, action as DecideCredential);
     case 'spend': return spend(engine, principal, action as DecideSpend);
     case 'connection': return connection(engine, principal, action as DecideConnection);
+    case 'elicitation': return elicitation(engine, principal, action as DecideElicitation);
+    case 'confirmation': return confirmation(engine, principal, action as DecideConfirmation);
     case 'repository-access': {
       const { request } = action as DecideRepositoryAccess;
       const person = principal.kind === 'person' ? principal.person : undefined;

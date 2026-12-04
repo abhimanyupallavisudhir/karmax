@@ -52,8 +52,9 @@ export interface TodoAskContext {
   closures?: AskClosures;
   /** The current wait's question: whether this reader is whom it asks. */
   question?: { mayDecide: boolean; waitingOn?: string };
-  /** The Review: named reviewers decide it (a confirmation policy), and whom it waits on when not on the reader. */
-  review?: { named?: boolean; waitingOn?: string };
+  /** The Review: named reviewers decide it (a confirmation policy), and whom it waits on when not on the reader.
+   * `mayDecide`: while it waits on people, whether the reader may Confirm it (the engine's `confirmation` rule). */
+  review?: { named?: boolean; waitingOn?: string; mayDecide?: boolean };
   /** A question's Not now, for a reader who may put it aside. */
   notNowRoute?: (itemId: string) => TodoRoute;
 }
@@ -126,6 +127,8 @@ export class TaskTodos {
         ...children.filter((child) => child.pullRequest).map((child) => child.id)];
       reviewsForYou = await this.store.reviewAsksFor(caller.userId, candidates);
     }
+    // Asked to review, but not among those its wait now names (shown = works): it is someone else's.
+    if (asked.review?.mayDecide === false) reviewsForYou = reviewsForYou.filter((id) => id !== taskId);
     const asks = await this.asks(taskId, view, reviewsForYou, asked);
     const derived = await Promise.all(asks.map(async (ask): Promise<TodoItemView> => {
       const doneByLabel = ask.doneByLabel ?? await this.label(ask.doneBy);

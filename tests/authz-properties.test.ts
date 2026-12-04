@@ -35,6 +35,20 @@ import type { AuthorizationEngine } from '../src/platform/authz/index.js';
 import type { AuthorizationSelection, TaskRecord, TaskView } from '../src/domain/types.js';
 import type { Store } from '../src/store/db.js';
 import { storeBackends } from './helpers/store-backends.js';
+import { CapabilityError } from '../src/platform/errors.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Gateway } from '../src/gateway/server.js';
+import { Vault } from '../src/autonomy/vault.js';
+import { CredentialBroker } from '../src/autonomy/broker.js';
+import { KarmaxBus } from '../src/contrib/bus.js';
+import { ContributionRegistry } from '../src/contrib/registry.js';
+import { Overlays } from '../src/store/overlays.js';
+import { WorldRegistry } from '../src/world/registry.js';
+import { findFreePortFrom } from '../src/util/ports.js';
+import { ELICITATION_PREFIX, type McpElicitation } from '../src/platform/mcp-elicitations.js';
+import { setElicitationPolicy } from '../src/platform/elicitation-policy.js';
 
 const SEED = Number(process.env.KARMAX_AUTHZ_SEED ?? 20261203);
 const RUNS = process.env.KARMAX_AUTHZ_RUNS ? Number(process.env.KARMAX_AUTHZ_RUNS) : undefined;
@@ -429,6 +443,104 @@ type Decider = 'owner' | 'owner-agent' | 'org-owner' | 'admin' | 'other' | 'chos
 const DECIDERS: Decider[] = ['owner', 'owner-agent', 'org-owner', 'admin', 'other', 'chosen-decide', 'chosen-decide-for-other', 'chosen-do',
   'other-avatar-decide', 'no-person'];
 
+
+// ── Who decides an app's question, and a task's wait (decide-request elicitation, confirmation) ──────
+
+let gateways = 0;
+/** The gateway over these services, listening: the routes the engine's flags must agree with. */
+async function gatewayOf(s: Services) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'authz-gateway-'));
+  const broker = new CredentialBroker(new Vault(path.join(home, 'vault')));
+  const client = { workflow: { getHandle: () => ({ signal: async () => undefined, query: async () => ({ status: 'waiting', stage: 'do' }) }) } } as any;
+  const gateway = await Gateway.create({ store: s.store, tokens: s.tokens, api: s.api, client, worlds: new WorldRegistry(), broker,
+    bus: new KarmaxBus(), contributions: new ContributionRegistry(), overlays: new Overlays(), taskQueue: 'test', staticDir: home,
+    agentInfo: { provider: 'mock', reason: 'test' }, authorization: s.authorization,
+    identity: { sessionActive: async (id: string, userId: string) => id === userId, connectOrganizationNames: () => {}, listUsers: () => [],
+      session: async (headers: Headers) => {
+        const user = headers.get('cookie')?.split('=')[1];
+        return user ? { user: { id: user, name: user, email: `${user}@test.invalid` }, session: { id: user } } : undefined;
+      } } as any } as any);
+  // A port of its own: fetch keeps sockets to an earlier gateway's port alive, and would reuse one closed with it.
+  const running = await gateway.listen(await findFreePortFrom(49_700 + (++gateways) * 7));
+  /** As a reader: a person from their browser session (as the console calls), an agent with its token. */
+  const call = async (method: string, p: string, reader: string | { user: string }, body?: unknown) => {
+    const res = await fetch(running.url + p, { method, headers: { 'content-type': 'application/json',
+      ...(typeof reader === 'string' ? { authorization: `Bearer ${reader}` } : { cookie: `test-user=${reader.user}` }) },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+    return { status: res.status, body: await res.json().catch(() => undefined) as any };
+  };
+  return { call, close: async () => { await running.close(); fs.rmSync(home, { recursive: true, force: true }); } };
+}
+
+/** A fork of an Avatār holding what a call-in gives it to read and decide (`callAvatar`), within the Avatār's authority now. */
+async function readingFork(s: Services, avatarId: string, projectId: string, calledFor: string, role: string) {
+  return s.store.createTask({ projectId, title: 'Fork', workflow: 'just-do', workflowVersion: '1', params: { prompt: 'decide',
+    'agent:do': { resumeFrom: { taskId: avatarId, role: 'do' } }, _avatarRole: role,
+    _authorization: { principal: `avatar:${avatarId}`, calledFor, capabilities: ['project:read', 'task:read', 'task:signal'] } } });
+}
+
+/** An app's question as tavya keeps it (McpElicitations.ask): a confirmation form the policy could answer automatically. */
+async function elicitationCard(s: Services, world: World, task: { id: string; projectId: string }, shape: {
+  deciders: McpElicitation['deciders']; accountId: string; routed?: string; personOnly?: boolean }): Promise<McpElicitation> {
+  const record: McpElicitation = { id: unique('el_'), organizationId: world.organizationId, projectId: task.projectId, taskId: task.id, role: 'do',
+    source: { kind: 'account', connectionId: shape.accountId, label: 'Mail', server: 'mail.example', accountId: shape.accountId },
+    deciders: shape.deciders, tool: 'create_filter',
+    request: { mode: 'form', message: 'Create this filter?', requestedSchema: { type: 'object',
+      properties: { confirm: { type: 'boolean', title: 'Create it', default: true } }, required: ['confirm'] } } as never,
+    fingerprint: 'f', status: 'open', createdAt: Date.now(),
+    ...(shape.personOnly ? { personOnly: { reason: 'secret' as const } } : {}), ...(shape.routed ? { route: { avatar: shape.routed } } : {}) };
+  await s.store.kvSet(`${ELICITATION_PREFIX}${task.id}:${record.id}`, JSON.stringify(record));
+  return record;
+}
+
+/** Everyone who could read a task's cards and lists: each person's session, each task's turn, an Avatār's decide and do forks. */
+async function everyReader(s: Services, world: World, projectId: string, avatarId?: string) {
+  const readers: Array<{ label: string; token: string; kind: 'person' | 'agent'; as: string | { user: string } }> = [];
+  for (const person of world.people) {
+    const token = await world.session(person, projectId);
+    readers.push({ label: `session ${person}`, token, kind: 'person', as: { user: person } });
+  }
+  for (const task of world.tasks) {
+    const turn = await turnToken(s, world, task.id).catch(() => undefined);
+    if (turn) readers.push({ label: `agent of ${task.id}`, token: turn.token, kind: 'agent', as: turn.token });
+  }
+  if (avatarId) for (const role of ['decide', 'do']) {
+    const fork = await readingFork(s, avatarId, projectId, world.owner, role);
+    const token = await forkToken(s, world, avatarId, fork.id);
+    readers.push({ label: `Avatār ${role} fork`, token, kind: 'agent', as: token });
+  }
+  return readers;
+}
+
+const elicitationShape = fc.record({
+  asker: fc.nat(5), deciders: fc.constantFrom('owner' as const, 'project' as const, 'organization' as const), owner: fc.nat(4),
+  policy: fc.constantFrom('ask' as const, 'avatar' as const, 'auto' as const), routed: fc.boolean(), personOnly: fc.boolean(),
+});
+
+/** A task waiting on people, as the workflows publish one: Review's Confirm, or a hold that keeps a proposal (Open PR). */
+const waitShape = fc.record({
+  creator: fc.nat(4), signal: fc.constantFrom('confirm' as const, 'openPr' as const),
+  audience: fc.subarray(['@creator', 'user:0', 'user:1', 'user:2', '@project', 'team:0', '@maintainers', '@admins'], { maxLength: 2 }),
+});
+
+async function waitingTask(s: Services, world: World, shape: { creator: number; signal: 'confirm' | 'openPr'; audience: string[] }) {
+  const projectId = world.projects[0]!;
+  const creator = world.people[shape.creator % world.people.length]!;
+  const task = await s.store.createTask({ projectId, title: 'Waits on people', workflow: 'software-dev', workflowVersion: '1.4.0',
+    createdBy: { kind: 'user', userId: creator }, params: { prompt: 'work' } });
+  const audience = shape.audience.map((selector) => selector.startsWith('user:') ? `user:${world.people[Number(selector.slice(5)) % world.people.length]}`
+    : selector.startsWith('team:') ? (world.teams[0] ? `team:${world.teams[0]}` : '@creator') : selector);
+  let version = 0;
+  /** A fresh view each time: a decision already taken on one view is not taken again (acceptedAction). */
+  const publish = async () => s.store.saveView(task.id, {
+    taskId: task.id, workflow: 'software-dev', stage: shape.signal === 'confirm' ? 'review' : 'do', status: 'waiting', messages: [],
+    waitingFor: { kind: 'human', detail: 'Please decide this.', ...(audience.length ? { audience } : {}) },
+    actions: [{ name: shape.signal, kind: 'signal', label: shape.signal === 'confirm' ? 'Confirm' : 'Open PR', enabled: true }],
+    updatedAt: ++version } as unknown as TaskView);
+  await publish();
+  return { task, publish, projectId };
+}
+
 // ── What the engine costs ─────────────────────────────────────────────────────────
 
 describe('the engine\'s cost per call (SQLite)', () => {
@@ -733,6 +845,96 @@ describe.each(storeBackends)('permission engine properties ($name)', ({ name, op
       expect(found.map((outcome) => outcome.site)).toEqual([]);
     }
   }, 180_000);
+
+  /**
+   * 5c. Shown = works for an app's question (decide-request `elicitation`): for every reader — people, every task's
+   * agent (the asking one too), an Avatār's decide and do forks — the card's `mayDecide` (GET …/elicitations) is
+   * what Accept then does (POST), explain says the same for Decline as the route does, and a person's "You" item
+   * shows what their card shows (an agent's none: a "You" item is a person's ask).
+   */
+  it.skipIf(postgres)('5c. "shown" equals "works": an app\'s question — the card\'s mayDecide is what Accept and Decline do', async () => {
+    const s = await services(open);
+    const gateway = await gatewayOf(s);
+    let judged = 0, acceptedOk = 0, declinedOk = 0;
+    try {
+      await fc.assert(fc.asyncProperty(worldSpec, elicitationShape, async (spec, shape) => {
+        const world = await buildWorld(s, spec);
+        if (!world.tasks.length) return;
+        const asking = world.tasks[shape.asker % world.tasks.length]!;
+        const avatar = await makeAvatar(s, world, world.owner, asking.projectId, { callableBy: ['@everyone'] });
+        const accountId = unique('conn_');
+        await setElicitationPolicy(s.store, { connectionId: accountId, organizationId: world.organizationId, policy: shape.policy, by: 'user:test', from: 'ask' });
+        const deciders: McpElicitation['deciders'] = shape.deciders === 'owner' ? { userId: world.people[shape.owner % world.people.length]! }
+          : shape.deciders === 'project' ? { capability: PROJECT_OWNER_CAPABILITY, projectId: asking.projectId } : { capability: 'organization:edit' as never };
+        const card = () => elicitationCard(s, world, asking, { deciders, accountId, personOnly: shape.personOnly,
+          ...(shape.routed && avatar ? { routed: avatar.id } : {}) });
+        for (const reader of await everyReader(s, world, asking.projectId, avatar?.id)) {
+          if (!(await s.tokens.verify(reader.token))) continue;
+          const accept = await card();
+          const listed = await gateway.call('GET', `/api/tasks/${asking.id}/elicitations`, reader.as);
+          if (listed.status === 404 || listed.status === 403) continue; // a task it cannot read: nothing shown, nothing to do
+          expect(listed.status, `${reader.label}: ${JSON.stringify(listed.body)}`).toBe(200);
+          const shown = (listed.body as any[]).find((view) => view.id === accept.id);
+          const accepted = await gateway.call('POST', `/api/tasks/${asking.id}/elicitations/${accept.id}`, reader.as,
+            { action: 'accept', content: { confirm: true } });
+          expect([200, 403], `${reader.label} accept: ${JSON.stringify(accepted.body)}`).toContain(accepted.status);
+          expect(shown.mayDecide, `${reader.label} (${JSON.stringify(shape)}): shown ${shown.mayDecide}, accept ${accepted.status} ${JSON.stringify(accepted.body)}`)
+            .toBe(accepted.status === 200);
+          if (!shown.mayDecide) expect(shown.waitingOn, reader.label).toBeTruthy();
+          if (accepted.status === 200) acceptedOk++;
+          const decline = await card();
+          const todos = await s.api.listTodos(reader.token, asking.id).catch(() => undefined);
+          const item = todos?.items.find((candidate: any) => candidate.kind === 'elicitation' && candidate.requestId === decline.id) as any;
+          if (item) expect(item.mayDecide, `${reader.label} "You" item`).toBe(reader.kind === 'person' && shown.mayDecide);
+          const explained = await gateway.call('GET', `/api/authorization/explain?request=elicitation:${decline.id}&verb=deny&taskId=${asking.id}`, reader.as);
+          const declined = await gateway.call('POST', `/api/tasks/${asking.id}/elicitations/${decline.id}`, reader.as, { action: 'decline' });
+          expect(explained.body?.allow, `${reader.label} decline: explain ${JSON.stringify(explained.body)}, route ${declined.status}`).toBe(declined.status === 200);
+          if (declined.status === 200) declinedOk++;
+          for (const id of [accept.id, decline.id]) await s.store.kvDelete(`${ELICITATION_PREFIX}${asking.id}:${id}`);
+          judged++;
+        }
+      }), options(name, 12));
+    } finally { await gateway.close(); }
+    process.stderr.write(`[authz properties ${name}] 5c: ${judged} readers of app questions (${acceptedOk} accepted, ${declinedOk} declined)\n`);
+    expect(acceptedOk).toBeGreaterThan(0);
+    expect(declinedOk).toBeGreaterThan(0);
+  }, 600_000);
+
+  /**
+   * 5d. Shown = works for a task waiting on people (decide-request `confirmation`): for every reader, the to-do
+   * list's question (`mayDecide`) is what Confirm (in Review) or Open PR (a hold) then does, and explain agrees.
+   */
+  it.skipIf(postgres)('5d. "shown" equals "works": a task waiting on people — the question\'s mayDecide is what Confirm or Open PR does', async () => {
+    const s = await services(open);
+    let judged = 0, answered = 0;
+    await fc.assert(fc.asyncProperty(worldSpec, waitShape, async (spec, shape) => {
+      const world = await buildWorld(s, spec);
+      const { task, publish, projectId } = await waitingTask(s, world, shape);
+      for (const reader of await everyReader(s, world, projectId)) {
+        const record = await s.tokens.verify(reader.token);
+        if (!record) continue;
+        await publish();
+        const todos = await s.api.listTodos(reader.token, task.id).catch(() => undefined);
+        if (!todos) continue; // a task it cannot read
+        const question = todos.items.find((item: any) => item.wait && item.kind === 'question') as any;
+        expect(question, reader.label).toBeTruthy();
+        const outcome: 'done' | Error = await s.api.signalTask(reader.token, task.id, shape.signal).then(() => 'done' as const, (error: Error) => error);
+        if (outcome !== 'done') expect(outcome instanceof CapabilityError, `${reader.label}: ${outcome.message}`).toBe(true);
+        expect(question.mayDecide, `${reader.label} (${JSON.stringify(shape)}): shown ${question.mayDecide}, ${shape.signal} ${outcome === 'done' ? 'done' : outcome.message}`)
+          .toBe(outcome === 'done');
+        if (!question.mayDecide && outcome !== 'done' && /waiting on/i.test(outcome.message)) expect(question.waitingOn).toBeTruthy();
+        const principal = await s.engine.principalOf(record, reader.token);
+        await publish();
+        const explained = await s.engine.authorize(principal, { kind: 'decide-request', type: 'confirmation', verb: 'approve',
+          organizationId: world.organizationId, request: { taskId: task.id }, signal: shape.signal } as never);
+        expect(explained.allow, `${reader.label} explain`).toBe(outcome === 'done');
+        if (outcome === 'done') answered++;
+        judged++;
+      }
+    }), options(name, 20));
+    process.stderr.write(`[authz properties ${name}] 5d: ${judged} readers of waits on people (${answered} answered)\n`);
+    expect(answered).toBeGreaterThan(0);
+  }, 600_000);
 
   it.skipIf(postgres)('6. a decision is recorded as the one who decided: an agent\'s principal is its own, never its person\'s (#1071)', async () => {
     const s = await services(open);
@@ -1262,4 +1464,101 @@ describe('the eight bugs of the week (fixed examples)', () => {
     expect((await taskCan(f, reader, task.id, cap)).allow).toBe(false);
     expect((await f.engine.check((await turnToken(f, world, task.id)).token, cap as never, { projectId: f.site.id })).ok).toBe(false);
   });
+});
+
+describe('who decides an app\'s question and a task\'s wait (fixed examples)', () => {
+  const twoPeople = (): WorldSpec => ({ projects: 1, teams: [],
+    people: [{ grants: ['maintainer'], member: [true], teams: [] }, { grants: ['developer'], member: [true], teams: [] }],
+    tasks: [{ by: 2, project: 0, level: 'developer', scope: 'projects', sub: false }, { by: 1, project: 0, level: 'maintainer', scope: 'projects', sub: false }] });
+
+  it('an agent answers an app\'s question only for an approval its account makes automatic, never its own task\'s', async () => {
+    const s = await services(() => storeBackends[0]!.open());
+    const gateway = await gatewayOf(s);
+    try {
+      const world = await buildWorld(s, twoPeople());
+      const [asking, other] = world.tasks;
+      const dev = world.people[2]!;
+      s.store.connectUserNames(() => [{ id: dev, name: 'Dana Dev' }]);
+      const accountId = unique('conn_');
+      await setElicitationPolicy(s.store, { connectionId: accountId, organizationId: world.organizationId, policy: 'auto', by: `user:${dev}`, from: 'ask' });
+      const card = () => elicitationCard(s, world, asking!, { deciders: { userId: dev }, accountId });
+      const own = (await turnToken(s, world, asking!.id)).token;
+      const theirs = (await turnToken(s, world, other!.id)).token;
+      const first = await card();
+      const mine = await gateway.call('POST', `/api/tasks/${asking!.id}/elicitations/${first.id}`, own, { action: 'accept' });
+      expect(mine.status).toBe(403);
+      expect(mine.body.error).toBe('This task\'s own agent can\'t answer Mail\'s request: it is the one being checked. It waits for Dana Dev.');
+      expect((await gateway.call('GET', `/api/tasks/${asking!.id}/elicitations`, own)).body.find((view: any) => view.id === first.id))
+        .toMatchObject({ mayDecide: false, waitingOn: 'Dana Dev' });
+      // Another task's agent: Accept (what tavya would send anyway), never Decline.
+      expect((await gateway.call('GET', `/api/tasks/${asking!.id}/elicitations`, theirs)).body.find((view: any) => view.id === first.id))
+        .toMatchObject({ mayDecide: true });
+      const declined = await gateway.call('POST', `/api/tasks/${asking!.id}/elicitations/${first.id}`, theirs, { action: 'decline' });
+      expect(declined.status).toBe(403);
+      expect(declined.body.error).toMatch(/^Mail's account approves automatically: an agent may only accept its request, with what tavya would send\. Dana Dev can\.$/);
+      const explained = await gateway.call('GET', `/api/authorization/explain?request=elicitation:${first.id}&verb=deny`, theirs);
+      expect(explained.body).toMatchObject({ allow: false, whoCanGrant: 'Dana Dev' });
+      expect((await gateway.call('POST', `/api/tasks/${asking!.id}/elicitations/${first.id}`, theirs, { action: 'accept' })).body)
+        .toMatchObject({ status: 'accepted', decidedAs: 'auto' });
+      // Its "You" item is a person's ask: no agent decides it there.
+      const second = await card();
+      const item = (await s.api.listTodos(theirs, asking!.id)).items.find((candidate: any) => candidate.requestId === second.id) as any;
+      expect(item).toMatchObject({ mayDecide: false, waitingOn: 'Dana Dev' });
+      const own2 = (await s.api.listTodos(await world.session(dev, asking!.projectId), asking!.id)).items.find((candidate: any) => candidate.requestId === second.id);
+      expect(own2).toMatchObject({ mayDecide: true });
+    } finally { await gateway.close(); }
+  }, 120_000);
+
+  it('an Avatār answers an app\'s question as the fork tavya started to decide it, while its account lets it', async () => {
+    const s = await services(() => storeBackends[0]!.open());
+    const gateway = await gatewayOf(s);
+    try {
+      const world = await buildWorld(s, twoPeople());
+      const [asking] = world.tasks;
+      const avatar = (await makeAvatar(s, world, world.owner, asking!.projectId, { callableBy: ['@everyone'] }))!;
+      const accountId = unique('conn_');
+      await setElicitationPolicy(s.store, { connectionId: accountId, organizationId: world.organizationId, policy: 'avatar', by: 'user:test', from: 'ask' });
+      const decide = await forkToken(s, world, avatar.id, (await readingFork(s, avatar.id, asking!.projectId, world.owner, 'decide')).id);
+      const doFork = await forkToken(s, world, avatar.id, (await readingFork(s, avatar.id, asking!.projectId, world.owner, 'do')).id);
+      expect((await s.tokens.verify(decide))?.caps).toContain('task:read');
+      const card = await elicitationCard(s, world, asking!, { deciders: { capability: PROJECT_OWNER_CAPABILITY, projectId: asking!.projectId }, accountId, routed: avatar.id });
+      // Any other fork carries the Avatār's principal too, and proves nothing.
+      const other = await gateway.call('POST', `/api/tasks/${asking!.id}/elicitations/${card.id}`, doFork, { action: 'accept', content: { confirm: true } });
+      expect(other.status).toBe(403);
+      expect(other.body.error).toMatch(/^Only Avatār .+ \(or .+\) can answer Mail's request: its account's answer policy is "Let the Avatār decide"\./);
+      expect((await gateway.call('GET', `/api/authorization/explain?request=elicitation:${card.id}&verb=approve`, decide)).body)
+        .toMatchObject({ allow: true, steps: [expect.objectContaining({ rule: 'elicitation.avatar', ok: true })] });
+      expect((await gateway.call('POST', `/api/tasks/${asking!.id}/elicitations/${card.id}`, decide, { action: 'accept', content: { confirm: true } })).body)
+        .toMatchObject({ status: 'accepted', decidedAs: 'avatar', decidedBy: `avatar:${avatar.id}` });
+      // Once the account asks its people again, the Avatār no longer decides.
+      const later = await elicitationCard(s, world, asking!, { deciders: { capability: PROJECT_OWNER_CAPABILITY, projectId: asking!.projectId }, accountId, routed: avatar.id });
+      await setElicitationPolicy(s.store, { connectionId: accountId, organizationId: world.organizationId, policy: 'ask', by: 'user:test', from: 'avatar' });
+      const refused = await gateway.call('POST', `/api/tasks/${asking!.id}/elicitations/${later.id}`, decide, { action: 'accept', content: { confirm: true } });
+      expect(refused.status).toBe(403);
+      expect(refused.body.error).toMatch(/^Mail's account no longer lets the Avatār decide; it waits for .+\.$/);
+    } finally { await gateway.close(); }
+  }, 120_000);
+
+  it('a maintainer the wait does not name is refused Confirm, told who can', async () => {
+    const s = await services(() => storeBackends[0]!.open());
+    const world = await buildWorld(s, twoPeople());
+    const [maintainer, dev] = [world.people[1]!, world.people[2]!];
+    s.store.connectUserNames(() => [{ id: dev, name: 'Dana Dev' }, { id: maintainer, name: 'Max Maintainer' }]);
+    const { task, publish } = await waitingTask(s, world, { creator: 2, signal: 'confirm', audience: ['@creator'] });
+    const session = await world.session(maintainer, world.projects[0]);
+    await expect(s.api.signalTask(session, task.id, 'confirm')).rejects.toThrow('This is waiting on Dana Dev; only they can answer it.');
+    const question = (await s.api.listTodos(session, task.id)).items.find((item: any) => item.wait) as any;
+    expect(question).toMatchObject({ mayDecide: false, waitingOn: 'Dana Dev' });
+    const principal = (await s.engine.principal(session))!;
+    const explained = await s.engine.explain(principal, await s.engine.authorize(principal, { kind: 'decide-request', type: 'confirmation', verb: 'approve',
+      organizationId: world.organizationId, request: { taskId: task.id } } as never));
+    expect(explained).toMatchObject({ allow: false, whoCanGrant: 'Dana Dev' });
+    expect(explained.text).toMatch(/Task #\d+ doesn't wait on you → refused; Dana Dev can allow it\.$/);
+    // The maintainer's agent stands in for them, so it is refused alike; Dana's own session confirms.
+    const agent = (await turnToken(s, world, world.tasks.find((t) => t.person === maintainer)!.id)).token;
+    await publish();
+    await expect(s.api.signalTask(agent, task.id, 'confirm')).rejects.toThrow('This is waiting on Dana Dev; only they can answer it.');
+    await publish();
+    await expect(s.api.signalTask(await world.session(dev, world.projects[0]), task.id, 'confirm')).resolves.toBeUndefined();
+  }, 60_000);
 });

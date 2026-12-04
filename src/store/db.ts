@@ -6320,10 +6320,6 @@ export class Store {
       async (sql, params) => (await this.db.prepare(sql).all(...params)));
   }
 
-  async humanMayAct(taskId: string, userId: string): Promise<boolean> {
-    return (await this.humanAudience(taskId)).includes(userId);
-  }
-
   /** The people a task's Review confirmation waits on (its reviewers). */
   async reviewAudienceOf(taskId: string): Promise<string[]> {
     const task = (await this.getTask(taskId));
