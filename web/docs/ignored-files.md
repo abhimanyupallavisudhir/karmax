@@ -34,7 +34,7 @@ The task's computer has the repositories, wiki, data and secrets. Secret files a
 
 The agent runs the project's install commands before it builds or tests. Set them in the project's **Settings → Environment**, in each repository's **Install in …** field.
 
-When a task changes a writable copy of data, **Review** lists it under **Resources**. It becomes the next version when you confirm, unless you press **Exclude**.
+When a task changes a writable copy of data, **Review** lists it under **Data**. It becomes the next version when you confirm, unless you press **Exclude**.
 
 ## When the computer stops
 

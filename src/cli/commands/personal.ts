@@ -28,7 +28,7 @@ export const PERSONAL_HELP = `  personal [list]                        Your own 
   personal managers browse <manager id> [query]   Its items: titles, sites, vaults (never a value)
   personal managers add <manager id> <ref> [--type …] [--name <label>] [--private]
                                          Reference one (op://vault/item[/field], or a Bitwarden secret id):
-                                         fetched from the manager at each use, never copied
+                                         fetched at each use; tavya keeps it only until that task ends
   personal managers rm <manager id>      Unlink it; the items referencing it go too
   personal cards [list]                  Your own payment cards (every organization you belong to)
   personal cards add <name> --limit <amount> [--currency usd] [--private]

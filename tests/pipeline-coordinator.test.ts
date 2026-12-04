@@ -66,7 +66,7 @@ describe('software-dev: a permanent co-ordinator', () => {
         .toMatchObject({ kind: 'human', detail: 'Which market first?' });
       expect((await view(handle)).waitingFor.until).toBeGreaterThan(Date.now());
       // Nobody answered: it carries on without the answer.
-      await expect.poll(async () => (await view(handle)).messages.some((m: any) => m.role === 'user' && /nobody answered/.test(m.text)),
+      await expect.poll(async () => (await view(handle)).messages.some((m: any) => m.role === 'user' && /nobody has answered yet.*still open/s.test(m.text)),
         { timeout: 30_000, interval: 200 }).toBe(true);
       expect((await view(handle)).stage).toBe('do');
     } finally {

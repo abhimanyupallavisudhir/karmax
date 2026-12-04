@@ -189,7 +189,7 @@ describe('the Avatār from the Task store', () => {
     const item = await vault.save({ type: 'note', label: 'Stripe', domains: ['stripe.com'], policy: { use: 'ask', reveal: 'never' } });
     const task = await f.api.createTask(f.owner, { projectId: ceo.id, prompt: 'Refund', draft: true });
     await f.api.routeCredentialRequest(f.owner, { id: 'vreq_1', taskId: task.id, itemId: item.id, mode: 'use', status: 'pending', createdAt: Date.now() });
-    expect((await f.store.listTasks(ceo.id)).some((t) => t.title.endsWith('decide credential request'))).toBe(true);
+    expect((await f.store.listTasks(ceo.id)).some((t) => t.params?._avatarRole === 'decide' && /^Avatār: (#\d+|a task) may (use|see) /.test(t.title))).toBe(true);
     // The other projects are their own: nothing changed there.
     expect((await entry(f)).installed).toEqual([]);
   });
@@ -336,7 +336,7 @@ describe('Approves requests', () => {
     expect(await route.judge()).toBe(avatar.id);
     expect(await route.call(card)).toBe(true);
     // Its fork decides it, through the card's own route.
-    const decider = (await f.store.listTasks(f.project.id)).find((t) => t.title.endsWith('decide Gmail\'s question'))!;
+    const decider = (await f.store.listTasks(f.project.id)).find((t) => t.title === 'Avatār: a task may run archive_thread on Gmail?')!;
     expect(decider.params).toMatchObject({ _avatarRole: 'decide', 'agent:do': fork(avatar.id) });
     expect(String(decider.params.prompt)).toContain(`POST /api/tasks/${task.id}/elicitations/el_1`);
     expect(String(decider.params.prompt)).toContain('"action":"defer"');
