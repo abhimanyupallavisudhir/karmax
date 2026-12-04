@@ -477,6 +477,8 @@ describe('the engine\'s cost per call (SQLite)', () => {
 describe.each(storeBackends)('permission engine properties ($name)', ({ name, open }) => {
   /** PostgreSQL runs the properties whose answers read its JSON and SQL paths (1–4, 10), with fewer runs. */
   const postgres = name === 'PostgreSQL';
+  /** A known gap kept as an expected failure on SQLite; skipped on PostgreSQL (vitest types no `it.fails.skipIf`). */
+  const knownGap = postgres ? it.skip : it.fails;
   it('1. a task never exceeds its person\'s current access (task-can, taskAuthorityNow, credential grants)', async () => {
     const s = await services(open);
     let combinations = 0;
@@ -543,7 +545,7 @@ describe.each(storeBackends)('permission engine properties ($name)', ({ name, op
    * Maintainer task; its turn token is minted; the Administrator grant is withdrawn (they are a Developer
    * through the membership): `engine.check(token, 'task:edit', { taskId: <the owner's task> })` stays ok.
    */
-  it.fails.skipIf(postgres)('2c. revoking access removes a running turn\'s task capabilities on others\' tasks at the next check (known gap)', async () => {
+  knownGap('2c. revoking access removes a running turn\'s task capabilities on others\' tasks at the next check (known gap)', async () => {
     const s = await services(open);
     await fc.assert(fc.asyncProperty(gapWorld, fc.array(mutation, { maxLength: 1 }), async (spec, more) => {
       const world = await buildWorld(s, spec);
@@ -727,7 +729,7 @@ describe.each(storeBackends)('permission engine properties ($name)', ({ name, op
    * organization's item; the parent's turn reads it: mayDeny false. The disagreements are taken and
    * asserted here, so they fail this test (and not the next one) until the parent decides which is right.
    */
-  it.fails.skipIf(postgres)('5b. a parent without credential:read may decline its sub-task\'s vault request (known disagreement)', async () => {
+  knownGap('5b. a parent without credential:read may decline its sub-task\'s vault request (known disagreement)', async () => {
     const s = await services(open);
     const parentOfViewer = worldSpec.map((spec) => ({ ...spec, tasks: [{ by: 0, project: 0, level: 'viewer' as const, scope: 'projects' as const, sub: true }, ...spec.tasks] }));
     try {
