@@ -408,6 +408,33 @@ describe('build once, staging, promotion', () => {
     expect(workflow.on.workflow_dispatch.inputs.canary.options).toEqual(['due', 'always', 'never']);
   });
 
+  // A workflow_run runs master head's deploy.yml but checks out the commit CI
+  // validated, which may be older: the first deploy after the canary landed ran
+  // its steps against a commit without scripts/canary (run 47281350289).
+  it('skips the canary, without failing, for a deployed commit that predates it', () => {
+    const run = step('Is a canary due?').run as string;
+    const decide = (withScript: boolean) => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'canary-due-'));
+      try {
+        if (withScript) {
+          fs.mkdirSync(path.join(root, 'scripts', 'canary'), { recursive: true });
+          fs.writeFileSync(path.join(root, 'scripts', 'canary', 'due.mjs'), "console.log('ran due.mjs')\n");
+        }
+        const output = path.join(root, 'output');
+        const result = spawnSync('bash', ['-e', '-c', run], { cwd: root, encoding: 'utf8',
+          env: { ...process.env, GITHUB_OUTPUT: output, DEPLOY_SHA: 'a'.repeat(40) } });
+        return { status: result.status, stdout: result.stdout, output: fs.existsSync(output) ? fs.readFileSync(output, 'utf8') : '' };
+      } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    };
+    const old = decide(false);
+    expect(old.status).toBe(0);
+    expect(old.output).toContain('due=false');
+    expect(old.stdout).toContain('predates the canary');
+    const current = decide(true);
+    expect(current.status).toBe(0);
+    expect(current.stdout).toContain('ran due.mjs');
+  });
+
   it('promotes only what passed the canary, and records who promoted without it', () => {
     const choose = promote.jobs.choose.steps.find((candidate: any) => candidate.id === 'choose');
     expect(promote.on.workflow_dispatch.inputs.skip_canary).toMatchObject({ type: 'boolean', default: false });
