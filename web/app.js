@@ -19248,7 +19248,7 @@ function statusSection(v) {
   const key = JSON.stringify([items.map((item) => [item.id, item.title, item.done, item.status, item.note, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
     item.mayDecide, item.waitingOn, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.archived]), targets, now, [...(S.statusFolds?.[v.taskId] || [])], S.todoPrsOpen === v.taskId]);
   return `<section class="rail-sec todo-card status-card" id="task-status" data-live-key="${esc(key)}">
-    <div class="rail-h"><span class="status-h">Status${unseen ? `<span class="status-new" title="New since you last looked" aria-label="${unseen} new">${unseen}</span>` : ''}</span><span class="todo-h-tools"><button type="button" class="todo-plus" id="todo-expand" title="Open Status" aria-label="Open the Status card">${ICON.expand}</button><button type="button" class="todo-plus" id="todo-plus" title="Add to Status" aria-label="Add to the Status card">+</button></span></div>
+    <div class="rail-h"><span class="status-h">Status${conceptTip('todo')}${unseen ? `<span class="status-new" title="New since you last looked" aria-label="${unseen} new">${unseen}</span>` : ''}</span><span class="todo-h-tools"><button type="button" class="todo-plus" id="todo-expand" title="Open Status" aria-label="Open the Status card">${ICON.expand}</button><button type="button" class="todo-plus" id="todo-plus" title="Add to Status" aria-label="Add to the Status card">+</button></span></div>
     ${statusNowHtml(v, 'card')}
     ${sections}${archive}
     ${allDone ? todoAllDoneHtml(v, targets) : ''}
