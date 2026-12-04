@@ -530,6 +530,8 @@
   "tests/message-forms-gateway.test.ts": 0.1,
   "tests/message-forms.test.ts": 0,
   "tests/message-other-tasks.test.ts": 0.1,
+  "tests/messages-session-workflow.test.ts": 38.0,
+  "tests/messages-session.test.ts": 0.4,
   "tests/mock-agent.test.ts": 0,
   "tests/mock-scripted-demo.test.ts": 0,
   "tests/model-benchmarks.test.ts": 0,
