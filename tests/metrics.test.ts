@@ -129,6 +129,9 @@ for (const name of BACKENDS) {
       await f.view(shipped.id, { stage: 'do' }, NOW - 2 * DAY + HOUR);
       await f.event(shipped.id, 'world.hibernated', { resize: { from: { cpu: 2, memoryMb: 2048 }, to: { cpu: 2, memoryMb: 8192 } } }, NOW - 2 * DAY + 2 * HOUR);
       await f.event(shipped.id, 'world.resized', { from: { diskGb: 10 }, to: { diskGb: 30 }, inPlace: true }, NOW - 2 * DAY + 3 * HOUR);
+      // Auto's move up a size after running out of memory is a memory resize; its sizing at creation is not.
+      await f.event(shipped.id, 'world.auto-sized', { bump: true, from: { memoryMb: 4096 }, to: { memoryMb: 8192 }, reason: '8 GB' }, NOW - 2 * DAY + 4 * HOUR);
+      await f.event(shipped.id, 'world.auto-sized', { dimensions: ['memoryMb'], machine: { memoryMb: 8192 } }, NOW - 2 * DAY + 5 * HOUR);
       // Landing: an infrastructure failure rerun, a failure shared with master it waited on, then its own.
       await f.view(shipped.id, { stage: 'merge', status: 'waiting' }, NOW - DAY - 6 * HOUR);
       await f.event(shipped.id, 'github.ci.rerun-requested', { key: 'k1', runId: 7, observedAttempt: 1, reason: 'infrastructure' }, NOW - DAY - 5 * HOUR);
@@ -164,7 +167,7 @@ for (const name of BACKENDS) {
       expect(await f.total('task.failed', 'setup')).toBe(2);
       expect(await f.total('setup.failed', 'install')).toBe(1);
       expect(await f.total('setup.failed', 'capacity')).toBe(1);
-      expect(await f.total('world.resized', 'memory')).toBe(1);
+      expect(await f.total('world.resized', 'memory')).toBe(2);
       expect(await f.total('world.resized', 'disk')).toBe(1);
       expect(await f.total('ci.failure', 'infrastructure')).toBe(2);
       expect(await f.total('ci.failure', 'shared')).toBe(1);

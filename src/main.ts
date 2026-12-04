@@ -327,6 +327,11 @@ async function main() {
   // one registry of their sandboxes for the turns, the sweep and the orphan reaper.
   const loginSandboxes = new LoginSandboxes({ store, worlds, connections: providerConnections });
   worldLifecycle.loginSandboxes = loginSandboxes;
+  // Each project's ready image (wiki features/ready-images): built and cleaned up by the sweep, chosen by world setup.
+  const { readyImagesFor } = await import('./world/ready-images.js');
+  const readyImages = readyImagesFor({ store, worlds, resources, githubApp, providerConnections,
+    log: (line) => console.log(`[ready images] ${line}`) });
+  worldLifecycle.readyImages = readyImages;
   // The project Files page and the wiki's view of a parked task read through
   // one service, so a saved task world is read the same way everywhere.
   const { ProjectFiles, projectRepositoryCredential } = await import('./world/project-files.js');
@@ -412,6 +417,7 @@ async function main() {
     resources,
     providerConnections,
     loginSandboxes,
+    readyImages,
     objects: objectStore,
     histories,
     contentDir: p.content,
@@ -421,7 +427,7 @@ async function main() {
   const api = new KarmaxApi({ store, client, taskQueue: TASK_QUEUE, tokens, contentDir: p.content, workflows,
     authorization, defaultAgentProvider: provider, hosted: deployment.hosted, hostLocal: deployment.hostLocal,
     providerConnections, worlds,
-    worldAccess, runners, worldLifecycle, resources, objects: objectStore, broker, configHomes, githubApp, bus, projectFiles,
+    worldAccess, runners, worldLifecycle, readyImages, resources, objects: objectStore, broker, configHomes, githubApp, bus, projectFiles,
     refreshCredentialHealth: async (task, credentialProvider, options) => {
       if (!credentialProvider) return;
       const { retryCredentials } = await import('./agent/credential-health.js');

@@ -236,16 +236,42 @@ class Codex(Harness):
     calls_before = 0
 
 
+AGENT_SRC = os.path.join(HERE, '..', '..', 'src', 'agent')
+OPENCODE_PLUGINS = ('opencode-attachments.mjs', 'opencode-stall-guard.mjs')
+
+
+def opencode_timeouts(model):
+    """tavya's waits on a silent provider (src/agent/acp.ts openCodeTimeouts)."""
+    silence = 5 * 60_000
+    return {'headerTimeout': 10 * 60_000 if re.search('gemini|deepseek', model, re.I) else silence, 'chunkTimeout': silence}
+
+
 class OpenCode(Harness):
     """OpenCode (`opencode run --format json`), its config in its own XDG home."""
     def prepare(self):
         os.makedirs(f'{self.box}/xdg/config/opencode', exist_ok=True)
-        config = {'$schema': 'https://opencode.ai/config.json', 'autoupdate': False, 'share': 'disabled'}
+        config = {'$schema': 'https://opencode.ai/config.json', 'autoupdate': False, 'share': 'disabled',
+                  # tavya's plugins and provider waits (src/agent/acp.ts openCodeConfig, openCodeTimeouts).
+                  'plugin': [f'file://{self.box}/plugins/{name}' for name in OPENCODE_PLUGINS if os.path.exists(f'{AGENT_SRC}/{name}')],
+                  'provider': {self.model.split('/')[0]: {'options': opencode_timeouts(self.model)}}}
         if self.mcp:
             config['mcp'] = {'karmax_control': {'type': 'local', 'command': [self.mcp['command'], *self.mcp['args']],
                                                 'environment': self.mcp['env'], 'enabled': True, 'timeout': 420000}}
+        os.makedirs(f'{self.box}/plugins', exist_ok=True)
+        for name in OPENCODE_PLUGINS:
+            if os.path.exists(f'{AGENT_SRC}/{name}'):
+                shutil.copy(f'{AGENT_SRC}/{name}', f'{self.box}/plugins/{name}')
         with open(f'{self.box}/xdg/config/opencode/opencode.json', 'w') as f:
             json.dump(config, f)
+        # tavya marks every turn's config directory as holding @opencode-ai/plugin
+        # (src/agent/opencode-dependencies.ts), so OpenCode skips installing it.
+        # Without the mark OpenCode 1.18.35 npm-installs it (62 MB) on its own main
+        # thread at every run's start: minutes at 100% CPU, during which its own
+        # header/chunk timeouts and retries fire late or not at all (task #1243).
+        os.makedirs(f'{self.box}/xdg/config/opencode/node_modules', exist_ok=True)
+        open(f'{self.box}/xdg/config/opencode/node_modules/.tavya', 'w').close()
+        with open(f'{self.box}/xdg/config/opencode/package-lock.json', 'w') as f:
+            json.dump({'lockfileVersion': 3, 'packages': {'': {'dependencies': {'@opencode-ai/plugin': '*'}}}}, f)
         os.makedirs(f'{self.box}/xdg/cache/opencode', exist_ok=True)  # the catalogue setup.sh fetched
         shutil.copy(f'{OPT}/opencode-cache/opencode/models.json', f'{self.box}/xdg/cache/opencode/models.json')
 
@@ -256,7 +282,10 @@ class OpenCode(Harness):
     def env(self):
         vendor = self.model.split('/')[0]
         return {KEYS[vendor]: SECRETS[KEYS[vendor]], 'XDG_DATA_HOME': f'{self.box}/xdg/data', 'XDG_STATE_HOME': f'{self.box}/xdg/state',
-                'XDG_CONFIG_HOME': f'{self.box}/xdg/config', 'XDG_CACHE_HOME': f'{self.box}/xdg/cache', 'OPENCODE_DISABLE_AUTOUPDATE': '1'}
+                'XDG_CONFIG_HOME': f'{self.box}/xdg/config', 'XDG_CACHE_HOME': f'{self.box}/xdg/cache', 'OPENCODE_DISABLE_AUTOUPDATE': '1',
+                # As tavya runs it (src/agent/acp.ts harnessSpec).
+                'OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX': '64000', 'OPENCODE_ENABLE_EXA': '1',
+                'KARMAX_OPENCODE_STALL_FILE': f'{self.box}/home/model-stall.json'}
 
     def read(self, events, stderr):
         turn = new_turn()
@@ -540,9 +569,21 @@ def backfill(path):
         if turn['exit'] not in (0, None) and turn['ended'] - (stamps[-1] if stamps else turn['started']) >= 300:
             silent.append(round(turn['ended'] - (stamps[-1] if stamps else turn['started'])))
     result['stalled_s'] = max(silent) if silent else None
+    # The longest time the harness said nothing at all (start to first event, or between two):
+    # OpenCode without tavya's dependency mark went 150-210 s silent once per run (task #1243).
+    gaps = []
+    for i, turn in enumerate(result['turn_details']):
+        stamps = [e['timestamp'] / 1000 for e in (json.loads(l) for l in open(f'{out}/turn-{i + 1}.jsonl', errors='replace')
+                  if l.strip().startswith('{')) if isinstance(e.get('timestamp'), (int, float))]
+        if stamps:
+            gaps.extend(b - a for a, b in zip([turn['started'], *stamps], stamps))
+    result['longest_silence_s'] = round(max(gaps)) if gaps else None
     label = 'stalled: the model request never returned'
     if silent and label not in result['interventions']:
         result['interventions'].insert(0, label)
+    guarded = 'stalled: the provider sent nothing through a retry (stopped by tavya)'
+    if os.path.exists(f'{out}/model-stall.json') and guarded not in result['interventions']:
+        result['interventions'].insert(0, guarded)
     with open(path, 'w') as f:
         json.dump(result, f, indent=1)
 
@@ -616,6 +657,9 @@ def run(name, task, spec, rep, args):
                     'home', *(['xdg'] if os.path.exists(f'{box}/xdg') else [])], capture_output=True)
     if os.path.exists(f'{box}/mcp/calls.jsonl'):
         shutil.copy(f'{box}/mcp/calls.jsonl', f'{out}/calls.jsonl')
+    # tavya's stall guard stopped a model request its provider never answered (opencode-stall-guard.mjs).
+    if os.path.exists(f'{box}/home/model-stall.json'):
+        shutil.copy(f'{box}/home/model-stall.json', f'{out}/model-stall.json')
     with open(f'{out}/replies.json', 'w') as f:
         json.dump([t['reply'] for t in turns], f, indent=1)
     with open(f'{out}/turns.json', 'w') as f:  # for graders: which calls each turn made, what it said
@@ -648,6 +692,8 @@ def run(name, task, spec, rep, args):
                   date=time.strftime('%Y-%m-%d'))
     with open(f'{out}/result.json', 'w') as f:
         json.dump(result, f, indent=1)
+    backfill(f'{out}/result.json')  # the counts and labels read from the raw events (stalls, silence)
+    result = json.load(open(f'{out}/result.json'))
     subprocess.run(['bash', '-c', f'cd {work} && git add -A >/dev/null 2>&1 && git diff --cached --stat HEAD > {out}/diffstat.txt 2>/dev/null; '
                     f'git diff --cached HEAD -- . ":!node_modules" ":!**/__pycache__" > {out}/diff.patch 2>/dev/null'])
     subprocess.run(['rm', '-rf', box])

@@ -31,7 +31,7 @@ import { consoleOrigin, taskPath } from '../domain/console-links.js';
 
 /** Task events that start, end or explain something counted. */
 export const METRIC_EVENT_TYPES = [
-  'view.updated', 'world.resized', 'world.hibernated',
+  'view.updated', 'world.resized', 'world.hibernated', 'world.auto-sized',
   'github.ci.rerun-requested', 'github.ci.target-red', 'github.ci.elsewhere-red', 'github.ci.repair-requested', 'github.ci.validation-current',
 ] as const;
 /** Project events: every GitHub delivery is one (src/integrations/github-app.ts inboxEvents), and each release says so. */
@@ -230,6 +230,12 @@ export class MetricsLedger {
       const grew = (key: string) => Number(to[key] ?? 0) > Number(from[key] ?? 0);
       const what = grew('memoryMb') ? 'memory' : grew('diskGb') ? 'disk' : grew('cpu') ? 'cpu' : 'smaller';
       add({ id: factId('resize', taskId, seq), metric: 'world.resized', dim: what, at: ts });
+      return;
+    }
+    // Auto moving a task up a size after it ran out of memory (src/world/auto-size.ts
+    // bumpAutoSize); the move itself records no world.resized. Its sizing at creation is no resize.
+    if (type === 'world.auto-sized') {
+      if (payload.bump) add({ id: factId('resize', taskId, seq), metric: 'world.resized', dim: 'memory', at: ts });
       return;
     }
     if (type === 'github.ci.rerun-requested') {
