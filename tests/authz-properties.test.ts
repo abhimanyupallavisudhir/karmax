@@ -22,7 +22,7 @@ import { KarmaxApi } from '../src/platform/api.js';
 import { TokenAuthority, connectLiveAuthority } from '../src/platform/tokens.js';
 import { VaultItems, type CredentialAccessRequest, type VaultItem } from '../src/autonomy/vault-items.js';
 import { PermissionRequests } from '../src/platform/permission-requests.js';
-import { baseTaskAuthority, personGrantNow, taskAuthorityNow, delegationReaching } from '../src/platform/task-authority.js';
+import { baseTaskAuthority, beyondPerson, personGrantNow, taskAuthorityNow, delegationReaching } from '../src/platform/task-authority.js';
 import { allows, attenuate, OWN_TASK_CAPABILITIES } from '../src/platform/capabilities.js';
 import { PROJECT_OWNER_CAPABILITY } from '../src/platform/owner-authority.js';
 import { delegatedFromParent, DELEGATED_PROFILE } from '../src/platform/delegation.js';
@@ -40,9 +40,8 @@ const SEED = Number(process.env.KARMAX_AUTHZ_SEED ?? 20261203);
 const RUNS = process.env.KARMAX_AUTHZ_RUNS ? Number(process.env.KARMAX_AUTHZ_RUNS) : undefined;
 /** Runs per property: SQLite gets the full count, PostgreSQL a few (its round trips are ~10× dearer). */
 const runs = (backend: string, sqlite: number) => RUNS ?? (backend === 'SQLite' ? sqlite : Math.max(5, Math.round(sqlite / 10)));
-/** A failure is shrunk to its smallest counterexample (fast-check prints it with the seed and path to replay it);
- * an `it.fails` property stops at its first one instead. */
-const options = (backend: string, sqlite: number, extra: { endOnFailure?: boolean } = {}) => ({ numRuns: runs(backend, sqlite), seed: SEED, ...extra });
+/** A failure is shrunk to its smallest counterexample (fast-check prints it with the seed and path to replay it). */
+const options = (backend: string, sqlite: number) => ({ numRuns: runs(backend, sqlite), seed: SEED });
 
 const PROJECT_LEVELS = ['viewer', 'developer', 'maintainer'] as const;
 const ORG_LEVELS = ['administrator', 'superadmin'] as const;
@@ -92,8 +91,8 @@ const worldSpec: fc.Arbitrary<WorldSpec> = fc.record({
   tasks: fc.array(taskSpec, { minLength: 1, maxLength: 4 }),
 });
 /**
- * A world that always holds the shape of the known gaps (2b, 2c), so their `it.fails` find it on any backend
- * at once: an Administrator who is also a member of every project grants a Maintainer task the organization's
+ * A world that always holds the shape of the gaps 2b and 2c found (now fixed), so a regression shows on any
+ * backend at once: an Administrator who is also a member of every project grants a Maintainer task the organization's
  * credential, then loses the Administrator grant — beside whatever else the run generates.
  */
 const gapWorld: fc.Arbitrary<WorldSpec> = worldSpec.map((spec) => ({ ...spec,
@@ -312,9 +311,8 @@ async function turnToken(s: Services, world: World, taskId: string): Promise<{ t
   let beyond: string[] = [];
   if (scope.delegationId) {
     const person = (await tokens.delegationIdentity(scope.delegationId))?.humanUserId;
-    const now = person ? await authorization.capabilities(`user:${person}`, task.projectId, organizationId) : [];
-    beyond = [...new Set([...approvedPermissions, ...vaultExtensions, 'task:escalate',
-      ...effective.filter((capability) => capability.startsWith('use-credential:') || !allows(now, capability))])];
+    if (person) beyond = await beyondPerson(authorization, store, person, { projectId: task.projectId, organizationId },
+      effective, [...approvedPermissions, ...vaultExtensions]);
   }
   const { token } = await tokens.mint({ ...scope, taskId, profileId: 'do-default', role: 'do',
     principal: task.parentTaskId ? `task:${task.parentTaskId}` : stored.principal ?? 'system:legacy-task',
@@ -510,18 +508,15 @@ describe.each(storeBackends)('permission engine properties ($name)', ({ name, op
   }, 180_000);
 
   /**
-   * 2b. The same for vault credentials a person granted with the task (credential_grants): their task's
-   * next turn drops one they could no longer grant (credentialGrantsNow), but a turn already running
-   * keeps it until it ends — `turnAuthority` puts every `use-credential:` of the grant in `beyondPerson`,
-   * so the person-bound check never asks again. The parent's design note says "what others gave it — …
-   * its credential grants — is kept for the turn"; a grant the person themself gave is not something
-   * others gave, so this is the gap #1209 asked about. Counterexample (seed 20261203, shrunk): an Administrator
-   * creates a Viewer task with credential_grants [use-credential:item:<organization item>]; its turn token is
-   * minted; the Administrator grant is withdrawn: `engine.check(token, 'use-credential:item:<item>')` is still
-   * ok (it is in `beyondPerson`), while taskAuthorityNow and task-can refuse it at once. Removed from a
-   * project instead, every `beyond` capability also stays usable for up to 5 s (personActs' cache).
+   * 2b. The same for vault credentials a person granted with the task (credential_grants): a turn already
+   * running drops one its person could no longer grant (`credentialGrantsNow`) at its next use, as the task's
+   * next turn does. Found by this property (seed 20261203, shrunk): an Administrator creates a Viewer task with
+   * credential_grants [use-credential:item:<organization item>]; its turn token is minted; the Administrator
+   * grant is withdrawn — `engine.check(token, 'use-credential:item:<item>')` stayed ok because `turnAuthority`
+   * put every `use-credential:` in `beyondPerson`. Fixed: only credentials others approved are kept for the turn
+   * (`beyondPerson` in task-authority.ts); the rest are person-bound (TokenAuthority.check).
    */
-  it.fails('2b. revoking access removes a running turn\'s vault credential grants at the next check (known gap)', async () => {
+  it('2b. revoking access removes a running turn\'s vault credential grants at the next check', async () => {
     const s = await services(open);
     await fc.assert(fc.asyncProperty(gapWorld, fc.array(mutation, { maxLength: 1 }), async (spec, more) => {
       const world = await buildWorld(s, spec);
@@ -530,20 +525,18 @@ describe.each(storeBackends)('permission engine properties ($name)', ({ name, op
         const what = await mutate(s, world, change);
         if (what) await assertRevoked(s, world, turns, what, { credentials: true });
       }
-    }), options(name, 10, { endOnFailure: true }));
+    }), options(name, 10));
   }, 180_000);
 
   /**
    * 2c. The same on someone else's task, for the capabilities task:manage-own stands in for (task:edit,
-   * task:signal, …). Known gap: the person-bound step of TokenAuthority.check accepts the person's
-   * task:manage-own for any of them without asking whether the turn owns the task (`ownsTask` is asked only
-   * when the token itself lacks the capability). So a turn minted while its person was a Project maintainer
-   * (task:*) keeps task:edit on every task of the project after they drop to Developer, until it ends.
-   * Counterexample (seed 20261203; minimal): an Administrator who is also a member of the project creates a
-   * Maintainer task; its turn token is minted; the Administrator grant is withdrawn (they are a Developer
-   * through the membership): `engine.check(token, 'task:edit', { taskId: <the owner's task> })` stays ok.
+   * task:signal, …). Found by this property (seed 20261203; minimal): an Administrator who is also a member of
+   * the project creates a Maintainer task; its turn token is minted; the Administrator grant is withdrawn (a
+   * Developer through the membership) — `engine.check(token, 'task:edit', { taskId: <the owner's task> })`
+   * stayed ok: the person-bound step took the person's task:manage-own for any task. Fixed: it counts only for
+   * the turn's own tasks or tasks its person created (TokenAuthority.check).
    */
-  it.fails.skipIf(postgres)('2c. revoking access removes a running turn\'s task capabilities on others\' tasks at the next check (known gap)', async () => {
+  it.skipIf(postgres)('2c. revoking access removes a running turn\'s task capabilities on others\' tasks at the next check', async () => {
     const s = await services(open);
     await fc.assert(fc.asyncProperty(gapWorld, fc.array(mutation, { maxLength: 1 }), async (spec, more) => {
       const world = await buildWorld(s, spec);
@@ -552,7 +545,7 @@ describe.each(storeBackends)('permission engine properties ($name)', ({ name, op
         const what = await mutate(s, world, change);
         if (what) await assertRevoked(s, world, turns, what, { credentials: false, foreign: true });
       }
-    }), options(name, 10, { endOnFailure: true }));
+    }), options(name, 10));
   }, 180_000);
 
   it('3. owner-only items are decided only by their owner, or their chosen Avatār\'s decision fork', async () => {
@@ -692,8 +685,6 @@ describe.each(storeBackends)('permission engine properties ($name)', ({ name, op
         for (const reader of readers) {
           const record = await s.tokens.verify(reader.token);
           if (!record) continue;
-          // A parent without credential:read declining its sub-task's request is 5b (a known disagreement).
-          if (reader.role === 'parent' && !(await can(reader.token, 'credential:read'))) continue;
           const view = await s.api.credentialDecisionView(reader.token, record, request, world.organizationId);
           const principal = await s.engine.principalOf(record, reader.token);
           const judge = async (verb: 'approve' | 'deny' | 'dismiss') => (await s.engine.authorize(principal,
@@ -716,18 +707,14 @@ describe.each(storeBackends)('permission engine properties ($name)', ({ name, op
   }, 180_000);
 
   /**
-   * 5b. The asking task's parent may decline its sub-task's vault request (SPEC §8.2, the rule's own doc:
-   * "the asking task's parent may decline"; a decline widens nothing). Known disagreement: the engine's
-   * credential rule refuses any reader without credential:read before it reaches the parent step, so a
-   * parent whose level has no credential:read (a Viewer's task) is shown no Deny and its Deny is refused,
-   * while the code it replaces (legacyCredentialDecisionView) showed Deny — the shadow records
-   * `vault.request.view.deny: engine refuses, legacy allows`. (The legacy *route* refused it too, so the
-   * old view and route disagreed; the engine picks the route's answer.) Counterexample (seed 20261203;
-   * minimal): an Administrator makes a Viewer task and a sub-task of it; the sub-task asks for the
-   * organization's item; the parent's turn reads it: mayDeny false. The disagreements are taken and
-   * asserted here, so they fail this test (and not the next one) until the parent decides which is right.
+   * 5b. The asking task's parent may decline its sub-task's vault request (SPEC §8.2; a decline widens nothing),
+   * whatever it holds in the vault. Found as a shadow disagreement (seed 20261203; minimal): an Administrator
+   * makes a Viewer task and a sub-task of it; the sub-task asks for the organization's item; the parent's turn
+   * was shown no Deny — the engine's credential rule refused anyone without credential:read before its parent
+   * step, while the legacy view showed Deny (and the legacy route refused it: an old disagreement of its own).
+   * Fixed in the rule (rules/requests.ts): the parent step comes first, so view and route both allow it.
    */
-  it.fails.skipIf(postgres)('5b. a parent without credential:read may decline its sub-task\'s vault request (known disagreement)', async () => {
+  it.skipIf(postgres)('5b. a parent without credential:read may decline its sub-task\'s vault request', async () => {
     const s = await services(open);
     const parentOfViewer = worldSpec.map((spec) => ({ ...spec, tasks: [{ by: 0, project: 0, level: 'viewer' as const, scope: 'projects' as const, sub: true }, ...spec.tasks] }));
     try {
@@ -739,7 +726,7 @@ describe.each(storeBackends)('permission engine properties ($name)', ({ name, op
           const view = await s.api.credentialDecisionView(reader.token, record, ask.request, ask.world.organizationId);
           expect(!!view.mayDeny, `${reader.label} declining its sub-task's request`).toBe(true);
         }
-      }), options(name, 20, { endOnFailure: true }));
+      }), options(name, 20));
     } finally {
       const found = takeDisagreements();
       expect(found.map((outcome) => outcome.site)).toEqual([]);

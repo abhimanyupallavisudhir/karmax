@@ -72,7 +72,7 @@ const isCredentialGrant = (capability: Capability) => capability.startsWith('use
  * manages it (owner-authority.ts: its maintainers; the item a task of the
  * project stored, which that task passed on — task #716).
  */
-async function credentialGrantsNow(grants: Capability[], held: Capability[], projectId: string, store?: Store): Promise<Capability[]> {
+export async function credentialGrantsNow(grants: Capability[], held: Capability[], projectId: string, store?: Store): Promise<Capability[]> {
   const organizationId = store ? (await store.getProject(projectId))?.organizationId ?? 'org_personal' : undefined;
   const vault = store ? new VaultItems(store, undefined, undefined, organizationId) : undefined;
   const kept: Capability[] = [];
@@ -83,6 +83,21 @@ async function credentialGrantsNow(grants: Capability[], held: Capability[], pro
     if (item?.ownerProjectId === projectId && (allows(held, PROJECT_OWNER_CAPABILITY) || item.provenance.taskId)) kept.push(grant);
   }
   return kept;
+}
+
+/**
+ * What a turn acting for `person` keeps for the turn whatever they hold later (a token's `personBound.beyond`):
+ * what others gave it (`given`: approved permissions and credentials) and what of `effective` the person did not
+ * hold even when it was minted. Everything else came from them and is held only while they still hold it, a vault
+ * credential while they could still grant it (TokenAuthority.check asks at every use). Shared by the turn
+ * (`turnAuthority`) and its tests.
+ */
+export async function beyondPerson(authorization: AuthorizationService, store: Store, person: string,
+  where: { projectId: string; organizationId?: string }, effective: Capability[], given: Capability[]): Promise<Capability[]> {
+  const personNow = await authorization.capabilities(`user:${person}`, where.projectId, where.organizationId).catch(() => [] as Capability[]);
+  const theirs = new Set(await credentialGrantsNow(effective.filter(isCredentialGrant), personNow, where.projectId, store));
+  return [...new Set([...given, 'task:escalate',
+    ...effective.filter((capability) => !allows(personNow, capability) && !theirs.has(capability))])];
 }
 
 /**
