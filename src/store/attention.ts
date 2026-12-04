@@ -26,6 +26,8 @@ export const ATTENTION_TABLE_NAMES = ['attention_touches', 'attention_tasks'] as
 
 export type TouchRow = Touch & { subject?: string };
 
+/** A row as the driver returns it. */
+type Row = Record<string, unknown>;
 const num = (value: unknown) => Number(value ?? 0);
 function fromRow(row: any): TouchRow {
   const cause: Cause = isCause(row.cause) ? row.cause : 'unclassified';
@@ -51,7 +53,7 @@ export async function insertTouch(db: SqlDatabase, touch: TouchRow): Promise<boo
 
 /** Fold one more act into a touch: a burst of messages, Confirm's two records. */
 export async function foldIntoTouch(db: SqlDatabase, id: string, fold: { userId?: string; detail?: string; judgment?: Judgment }): Promise<void> {
-  const row = await db.prepare('SELECT userId, detail, cause, confidence, judgedBy FROM attention_touches WHERE id = ?').get(id) as any;
+  const row = await db.prepare('SELECT userId, detail, cause, confidence, judgedBy FROM attention_touches WHERE id = ?').get(id) as Row | undefined;
   if (!row) return;
   // A sure judgment replaces an unsure one; a rule's word is never replaced by a guess.
   const judgment = fold.judgment && (row.judgedBy === 'none' || num(row.confidence) < fold.judgment.confidence) ? fold.judgment : undefined;
@@ -87,7 +89,7 @@ export async function unjudgedTouches(db: SqlDatabase, organizationId: string, s
 
 /** Organizations with touches nobody judged since `since`. */
 export async function organizationsToJudge(db: SqlDatabase, since: number): Promise<string[]> {
-  const rows = await db.prepare(`SELECT DISTINCT organizationId FROM attention_touches WHERE answeredAt >= ? AND judgedBy = 'none'`).all(since) as any[];
+  const rows = await db.prepare(`SELECT DISTINCT organizationId FROM attention_touches WHERE answeredAt >= ? AND judgedBy = 'none'`).all(since) as Row[];
   return rows.map((row) => String(row.organizationId));
 }
 
@@ -102,7 +104,7 @@ export async function readTaskStates(db: SqlDatabase, taskIds: string[]): Promis
   const states = new Map<string, string>();
   for (let i = 0; i < taskIds.length; i += 200) {
     const ids = taskIds.slice(i, i + 200);
-    const rows = await db.prepare(`SELECT taskId, state FROM attention_tasks WHERE taskId IN (${ids.map(() => '?').join(',')})`).all(...ids) as any[];
+    const rows = await db.prepare(`SELECT taskId, state FROM attention_tasks WHERE taskId IN (${ids.map(() => '?').join(',')})`).all(...ids) as Row[];
     for (const row of rows) states.set(String(row.taskId), String(row.state));
   }
   return states;
@@ -117,14 +119,14 @@ export async function writeTaskState(db: SqlDatabase, taskId: string, state: str
 export async function attentionEvents(db: SqlDatabase, after: number, through: number, types: readonly string[]):
   Promise<Array<{ seq: number; taskId: string; type: string; ts: number; payload: string }>> {
   const rows = await db.prepare(`SELECT seq, taskId, type, ts, payload FROM events WHERE seq > ? AND seq <= ?
-    AND type IN (${types.map(() => '?').join(',')}) ORDER BY seq`).all(after, through, ...types) as any[];
+    AND type IN (${types.map(() => '?').join(',')}) ORDER BY seq`).all(after, through, ...types) as Row[];
   return rows.map((row) => ({ seq: num(row.seq), taskId: String(row.taskId), type: String(row.type), ts: num(row.ts), payload: String(row.payload) }));
 }
 
 /** The highest seq, and the first seq at or after `ts`. */
 export async function eventBounds(db: SqlDatabase, ts: number): Promise<{ max: number; firstAt?: number }> {
-  const max = num(((await db.prepare('SELECT MAX(seq) AS seq FROM events').get()) as any)?.seq);
-  const first = ((await db.prepare('SELECT MIN(seq) AS seq FROM events WHERE ts >= ?').get(ts)) as any)?.seq;
+  const max = num(((await db.prepare('SELECT MAX(seq) AS seq FROM events').get()) as Row | undefined)?.seq);
+  const first = ((await db.prepare('SELECT MIN(seq) AS seq FROM events WHERE ts >= ?').get(ts)) as Row | undefined)?.seq;
   return { max, ...(first == null ? {} : { firstAt: num(first) }) };
 }
 
@@ -134,10 +136,10 @@ export async function attentionTasks(db: SqlDatabase, taskIds: string[]): Promis
   for (let i = 0; i < taskIds.length; i += 200) {
     const ids = taskIds.slice(i, i + 200);
     const rows = await db.prepare(`SELECT t.id, t.projectId, t.params, COALESCE(p.organizationId, 'org_personal') AS organizationId
-      FROM tasks t JOIN projects p ON p.id = t.projectId WHERE t.id IN (${ids.map(() => '?').join(',')})`).all(...ids) as any[];
+      FROM tasks t JOIN projects p ON p.id = t.projectId WHERE t.id IN (${ids.map(() => '?').join(',')})`).all(...ids) as Row[];
     for (const row of rows) {
       let params: Record<string, unknown> = {};
-      try { params = typeof row.params === 'string' ? JSON.parse(row.params) : row.params ?? {}; } catch { /* none */ }
+      try { params = typeof row.params === 'string' ? JSON.parse(row.params) : (row.params as Record<string, unknown> | null) ?? {}; } catch { /* none */ }
       tasks.set(String(row.id), { organizationId: String(row.organizationId), projectId: String(row.projectId), params });
     }
   }
@@ -148,7 +150,7 @@ export async function attentionTasks(db: SqlDatabase, taskIds: string[]): Promis
 export async function tickedYouSteps(db: SqlDatabase, since: number): Promise<Array<{ taskId: string; id: string; text: string;
   doneBy: string; doneAt: number; createdAt: number }>> {
   const rows = await db.prepare(`SELECT taskId, id, text, doneBy, doneAt, createdAt FROM task_todos
-    WHERE owner = 'you' AND done = 1 AND doneAt >= ? AND doneBy LIKE 'user:%' AND deletedAt IS NULL`).all(since) as any[];
+    WHERE owner = 'you' AND done = 1 AND doneAt >= ? AND doneBy LIKE 'user:%' AND deletedAt IS NULL`).all(since) as Row[];
   return rows.map((row) => ({ taskId: String(row.taskId), id: String(row.id), text: String(row.text), doneBy: String(row.doneBy),
     doneAt: num(row.doneAt), createdAt: num(row.createdAt) }));
 }
@@ -158,6 +160,6 @@ export async function completedTasks(db: SqlDatabase, organizationId: string, fr
   Promise<Array<{ taskId: string; projectId: string; doneAt: number }>> {
   const rows = await db.prepare(`SELECT t.id AS taskId, t.projectId AS projectId, t.completedAt AS doneAt FROM tasks t
     JOIN projects p ON p.id = t.projectId WHERE COALESCE(p.organizationId, 'org_personal') = ? AND t.completedAt >= ? AND t.completedAt < ?
-    ${projectId ? 'AND t.projectId = ?' : ''}`).all(organizationId, from, to, ...(projectId ? [projectId] : [])) as any[];
+    ${projectId ? 'AND t.projectId = ?' : ''}`).all(organizationId, from, to, ...(projectId ? [projectId] : [])) as Row[];
   return rows.map((row) => ({ taskId: String(row.taskId), projectId: String(row.projectId), doneAt: num(row.doneAt) }));
 }
