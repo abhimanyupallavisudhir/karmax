@@ -40,7 +40,7 @@ import { fileSessions, harnessTools } from './acp-harnesses.js';
 import { PLATFORM_MCP_TOOLS_ENV } from '../mcp/tool-filter.js';
 import { antigravityTokenStale, ensureAntigravityLoginFresh } from './antigravity-logins.js';
 import { withTimeout } from '../util/timeout.js';
-import { messagesToDeliver } from './history.js';
+import { briefed, messagesToDeliver } from './history.js';
 import { acpPromptBlocks } from './images.js';
 import { activityDetail, toolActivityDetail } from './activity.js';
 import { createCustodyEnv, registerAgent, unregisterAgent, killAgent } from './custody.js';
@@ -798,6 +798,8 @@ export class AcpAdapter implements AgentAdapter {
       return new ModelRequestStalled(vendorName(credentialProvider(input.profile)), waited, message || undefined);
     };
     let delivered = input.messages.length;
+    // The session's size, when the agent reports it (long-running mode).
+    const sessionContext: import('./types.js').SessionContext = {};
     let prompting = false; // this turn's prompt was sent
     let replayAll = false; // the stored session could not be continued (see `continued`)
     let steered = false; // a mid-turn follow-up cancelled this prompt to hand it to the next turn
@@ -909,6 +911,12 @@ export class AcpAdapter implements AgentAdapter {
           if (thought && thought.id !== id) endThought();
           thought ??= { id, text: '' };
           thought.text += textOf(update.content);
+          return;
+        }
+        // ACP's usage update (when the agent sends one): the context in use now.
+        if ((update as { sessionUpdate?: string }).sessionUpdate === 'usage_update') {
+          const used = Number((update as { used?: unknown }).used);
+          if (Number.isFinite(used) && used > 0) sessionContext.tokens = used;
           return;
         }
         endThought();
@@ -1045,7 +1053,7 @@ export class AcpAdapter implements AgentAdapter {
         await configureSession(agent, sessionId, configOptions, input.profile, (title) =>
           ctx.emitActivity({ id: 'acp-effort', kind: 'status', phase: 'completed', title }));
 
-        const delta = (replayAll ? input.messages : messagesToDeliver(input)).filter((m) => m.role !== 'system');
+        const delta = (replayAll ? (input.briefing !== undefined ? briefed(input) : input.messages) : messagesToDeliver(input)).filter((m) => m.role !== 'system');
         // One prompt; each message's images right after its own text.
         const instructed = (!input.session || input.fork || replayAll) && this.provider !== 'opencode';
         const promptBlocks: ContentBlock[] = acpPromptBlocks(delta, instructed
@@ -1145,6 +1153,7 @@ export class AcpAdapter implements AgentAdapter {
         session: sessionId,
         output,
         delivered,
+        ...(sessionContext.tokens ? { context: sessionContext } : {}),
       };
     } catch (error) {
       // A dropped sandbox stream is the cause, not the closed ACP connection

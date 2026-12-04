@@ -46,8 +46,9 @@ describe('console links', () => {
     }
     expect(messageAnchor('do', 'a12')).toBe('#message-a12');
     // Nothing else puts a task's address together: not the console, the server, nor the CLI.
+    // (A task's Notes page, wiki path tasks/<num>/notes, is a wiki page, not a console address.)
     const built = (text: string) => text.split('\n').filter((line) => /(?:^|[^i])\/tasks\/\$\{|[`'"]tasks\/\$\{|\/checkin['"`]/.test(line)
-      && !/\/api\/|\/v1\/tasks|refs\/tavya/.test(line));
+      && !/\/api\/|\/v1\/tasks|refs\/tavya|notesPath =/.test(line));
     expect(built(app.replace(source, ''))).toEqual([]);
     const files = fs.readdirSync('src', { recursive: true, encoding: 'utf8' }).filter((file) => file.endsWith('.ts') && !file.endsWith('console-links.ts'));
     expect(files.flatMap((file) => built(fs.readFileSync(`src/${file}`, 'utf8')).map((line) => `${file}: ${line.trim()}`))).toEqual([]);

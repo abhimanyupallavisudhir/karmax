@@ -367,3 +367,21 @@ export async function mutateAndPublishProjectWiki<T>(
     return result;
   });
 }
+
+/**
+ * A project wiki page's content as the last commit at or before `at` (ms)
+ * left it, from the canonical wiki's Git history; undefined when the page did
+ * not exist then or the history cannot be read. A fork's Notes as they stood
+ * at its fork point (wiki features/long-running).
+ */
+export function wikiPageAt(root: string, pagePath: string, at: number): string | undefined {
+  const safe = pagePath.replace(/^\/+|\/+$/g, '');
+  if (!safe || safe.split('/').some((part) => !part || part === '..' || part.startsWith('-'))) return undefined;
+  try {
+    const commit = git(root, ['log', '-1', '--format=%H', `--before=@${Math.floor(at / 1000)}`, '--', `${safe}/`]).trim();
+    if (!/^[0-9a-f]{40,64}$/.test(commit)) return undefined;
+    const names = git(root, ['ls-tree', '--name-only', `${commit}:${safe}`]).split('\n');
+    const file = ['SKILL.md', 'MEMORY.md'].find((name) => names.includes(name));
+    return file ? git(root, ['show', `${commit}:${safe}/${file}`]) : undefined;
+  } catch { return undefined; }
+}

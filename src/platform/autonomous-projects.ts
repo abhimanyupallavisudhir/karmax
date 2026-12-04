@@ -15,6 +15,7 @@ import {
   autonomyWikiPage, organizationCoordinatorPrompt, type AutonomyScope, type ProjectAutonomy,
 } from '../domain/autonomous-projects.js';
 import { CapabilityError, NotFoundError } from './errors.js';
+import { engineFor } from './authz/index.js';
 
 /** An autonomous project's judge: the store's, callable by Everyone. */
 export const AUTONOMOUS_JUDGE_AVATAR = { ...JUDGE_AVATAR, callableBy: [EVERYONE] };
@@ -55,7 +56,7 @@ export async function setUpAutonomy(
   const project = await store.getProject(projectId);
   if (!project) throw new NotFoundError(`no project ${projectId}`);
   const organizationId = project.organizationId ?? 'org_personal';
-  const allowed = await tokens.check(token, 'project:settings:write', { projectId, organizationId });
+  const allowed = await engineFor({ store, tokens }).check(token, 'project:settings:write', { projectId, organizationId });
   if (!allowed.ok) throw new CapabilityError(allowed.reason ?? 'denied: project:settings:write');
   const existing = await projectAutonomy(store, projectId);
   if (existing) return existing;
@@ -161,7 +162,7 @@ async function agentRoutes(store: Store, projectId: string): Promise<Record<stri
 async function writeDefaultBudget(store: Store, tokens: TokenAuthority, token: string, projectId: string,
   organizationId: string, scope: AutonomyScope): Promise<{ budget: AutonomyBudget; undo: { scopeKey: string; previous: Record<string, unknown> } } | undefined> {
   const scopeKey = scope === 'organization' ? `organization:${organizationId}` : projectId;
-  if (scope === 'organization' && !(await tokens.check(token, 'payment:write', { projectId, organizationId })).ok) return undefined;
+  if (scope === 'organization' && !(await engineFor({ store, tokens }).check(token, 'payment:write', { projectId, organizationId })).ok) return undefined;
   const previous = (await store.getSettings(scopeKey, 'payments')) ?? {};
   if (Object.hasOwn(previous, 'budget') || previous.allowance != null) return undefined;
   const budget: AutonomyBudget = { scope: scope === 'organization' ? 'organization' : 'project', ...AUTONOMY_DEFAULT_BUDGET };

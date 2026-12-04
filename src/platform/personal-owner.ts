@@ -15,6 +15,7 @@ import { avatarAllows, avatarEnabled } from './avatars.js';
 import { decidingPrincipal } from './decision-maker.js';
 import { NotFoundError, ValidationError } from './errors.js';
 import type { ScopedToken } from './tokens.js';
+import { judgePersonal } from './authz/rules/personal.js';
 
 type AvatarStore = Pick<Store, 'kvGet' | 'getAvatar' | 'avatarAvailability' | 'hasOrganizationMembershipAsync'>;
 type DeciderStore = AvatarStore & Pick<Store, 'getTask'>;
@@ -62,11 +63,8 @@ export async function setPersonalAvatar(store: Pick<Store, 'kvGet' | 'kvSet' | '
  * set, and `calledFor` names the person it was called for). */
 export async function personalDecider(store: DeciderStore, caller: ScopedToken, owner: string,
   organizationId: string): Promise<'owner' | 'avatar' | undefined> {
-  const by = decidingPrincipal(caller);
-  if (by === `user:${owner}`) return (await store.hasOrganizationMembershipAsync(organizationId, owner)) ? 'owner' : undefined;
-  if (!by.startsWith('avatar:')) return undefined;
-  if ((await personalAvatar(store, owner, organizationId))?.id !== by.slice('avatar:'.length)) return undefined;
-  return (await isOwnersDecisionFork(store, caller.taskId, owner)) ? 'avatar' : undefined;
+  return (await judgePersonal(store, { id: decidingPrincipal(caller), taskId: caller.taskId }, { owner, organizationId },
+    () => personalAvatar(store, owner, organizationId))).decider;
 }
 
 /** Whether `taskId` is a fork tavya started for `owner`'s Avatār to decide a request of theirs. */

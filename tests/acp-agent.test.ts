@@ -178,6 +178,8 @@ describe('generic ACP agent adapter', () => {
 
   async function run(opts: {
     hugeOutput?: boolean;
+    briefing?: string;
+    deliveredMessages?: number;
     subscription?: boolean;
     modelOptions?: Record<string, unknown>;
     secretEnv?: Record<string, string>;
@@ -232,6 +234,7 @@ describe('generic ACP agent adapter', () => {
       agentMcp: [{ name: 'extra', command: process.execPath, args: ['server.js'] }],
       ...(opts.session ? { session: opts.session } : {}),
       ...(opts.fork ? { fork: true } : {}),
+      ...(opts.briefing !== undefined ? { briefing: opts.briefing, deliveredMessages: opts.deliveredMessages } : {}),
     } as any, {
       emit(text: string) { output.push(text); },
       emitActivity(activity: any) { activities.push(activity); },
@@ -310,6 +313,16 @@ describe('generic ACP agent adapter', () => {
     expect(prompt.map((block: any) => block.type)).toEqual(['text', 'image', 'text']);
     expect(prompt[0].text).toMatch(/here is the error$/);
     expect(prompt[2].text).toBe('assistant: noted\n\nmake it beautiful');
+  });
+
+  // Long-running mode: a fresh session starts from its briefing and the messages the
+  // old session never held, never the whole transcript nor an old message's image.
+  it('starts a fresh long-running session from its briefing, not the whole transcript', async () => {
+    const { records } = await run({ image: true, replay: true, briefing: 'MEMORY', deliveredMessages: 2 });
+    const prompt = records.find((r) => r.method === 'session/prompt').params.prompt;
+    expect(prompt.map((block: any) => block.type)).toEqual(['text']);
+    expect(prompt[0].text).toMatch(/MEMORY\n\nmake it beautiful$/);
+    expect(prompt[0].text).not.toMatch(/here is the error|noted/);
   });
 
   it('negotiates ACP, configures the advertised model/effort, passes MCP, and verifies end_turn', async () => {

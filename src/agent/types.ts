@@ -137,6 +137,10 @@ export interface TurnInput {
    *  folds the agent's own past replies back in as user input. Ignored on a fresh
    *  session / fork (the full transcript is sent). See `messagesToDeliver`. */
   deliveredMessages?: number;
+  /** A fresh session's memory (long-running mode, wiki features/long-running):
+   *  sent first, then only the messages after `deliveredMessages` — the old
+   *  session held the rest. Set only with no `session`. */
+  briefing?: string;
   /** Fork `session` into a NEW session instead of continuing it (SPEC §10.5): the
    *  source is left untouched. Claude → `--fork-session`; Codex → resume a copied rollout. */
   fork?: boolean;
@@ -315,6 +319,8 @@ export interface TurnResult {
    *  the turn's journal keeps of it. */
   shipped?: Array<{ checkout: string; childTaskId: string; branch: string }>;
   needsInput?: boolean;
+  /** See AdapterTurn.context. */
+  context?: SessionContext;
   /** Absolute count of conversation messages the turn delivered (see AdapterTurn.delivered). */
   delivered?: number;
   error?: string;

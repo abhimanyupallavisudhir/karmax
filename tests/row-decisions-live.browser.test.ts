@@ -11,7 +11,7 @@ beforeAll(async () => { browser = await chromium.launch({ headless: true }); });
 afterAll(async () => { await browser?.close(); });
 
 const TASK = 'task_live';
-type Pending = { id: string; itemId: string; status: string; mode: string };
+type Pending = { id: string; itemId: string; status: string; mode: string; mayApprove?: boolean; mayDeny?: boolean };
 
 async function openList(page: Page, requests: Pending[], { slowLoads = 0, slowAnswer = 0, forMe = true } = {}) {
   const resolved: string[] = [];
@@ -88,9 +88,9 @@ async function press(page: Page, selector: string) {
 }
 
 const pendingRequests = (): Pending[] => [
-  { id: 'vreq_one', itemId: 'one', status: 'pending', mode: 'use' },
-  { id: 'vreq_github', itemId: 'github', status: 'pending', mode: 'use' },
-  { id: 'vreq_r2', itemId: 'r2', status: 'pending', mode: 'reveal' },
+  { id: 'vreq_one', itemId: 'one', status: 'pending', mayApprove: true, mayDeny: true, mode: 'use' },
+  { id: 'vreq_github', itemId: 'github', status: 'pending', mayApprove: true, mayDeny: true, mode: 'use' },
+  { id: 'vreq_r2', itemId: 'r2', status: 'pending', mayApprove: true, mayDeny: true, mode: 'reveal' },
 ];
 
 it('answers from a row in any list, not only For me', async () => {
@@ -183,7 +183,7 @@ it('shows an ask that replaced an answered one, though the count is the same', a
   await page.locator('[data-vreq="vreq_one"]').waitFor();
   // Answered elsewhere, and the agent asks for another: still three.
   requests[0]!.status = 'granted';
-  requests.push({ id: 'vreq_new', itemId: 'r2', status: 'pending', mode: 'use' });
+  requests.push({ id: 'vreq_new', itemId: 'r2', status: 'pending', mayApprove: true, mayDeny: true, mode: 'use' });
   await page.evaluate(() => (globalThis as any).eval(`
     noteRowAskEvent({ type: 'credential.approval-resolved', taskId: 'task_live' });
     noteRowAskEvent({ type: 'credential.approval-requested', taskId: 'task_live' });
