@@ -5,6 +5,7 @@ import { worldRepoTarget, worldRepos, worldWorkingRelativePath } from '../world/
 import { computerlessToolHandlers, platformToolHandlers as allToolHandlers } from './tools.js';
 import type { World } from '../world/types.js';
 import { isComputerless } from '../domain/computer.js';
+import { isSetupNotice } from '../domain/participants.js';
 
 /** The mock's tools, as a real adapter offers them: in a world, every
  * platform tool; without a computer, tavya's own only. */
@@ -524,9 +525,8 @@ export class MockAdapter implements AgentAdapter {
     // injected as a system message that never reaches the parent agent.
     const persistent = failingWorlds.get(input.world.handle.id);
     if (persistent) throw providerErrorFromMessage('mock', persistent);
-    // tavya's own setup notices (`branch-warning-N`, role user since #1220) are not
-    // instructions: a real agent reads them beside the person's, never instead.
-    const recent = input.messages.filter((m) => m.role === 'user' && !/^branch-warning-\d+$/.test(m.id));
+    // tavya's setup notice after the prompt is read with it, not instead of it.
+    const recent = input.messages.filter((m) => m.role === 'user' && !isSetupNotice(m));
     const initialText = recent.length ? recent[recent.length - 1]!.text : input.systemPrompt;
     const full = initialText.match(/^@capacityfull\s+(\d+)\s*(.*)$/m);
     if (full && !capacityFull.has(input.world.handle.id))
