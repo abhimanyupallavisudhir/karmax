@@ -100,6 +100,9 @@ async function credential(engine: AuthorizationEngine, principal: Principal, act
     return { ...decided, whoCanGrant: [`user:${owner}`] };
   }
   const scope = { organizationId };
+  // The asking task's parent may decline it whatever it holds in the vault (SPEC; the legacy view showed it).
+  if (verb === 'deny' && await parentOf(engine, principal, asking.taskId))
+    return allowed(step('request.parent', true, `{task:${principal.taskId}} is the asking task's parent, which may decline it`));
   if (!(await may(engine, principal, 'credential:read', scope)))
     return engine.withGrantors(refused([step('capability', false, 'credential:read is not held')], { capability: 'credential:read', text: 'credential:read' }),
       async () => []);
@@ -113,8 +116,6 @@ async function credential(engine: AuthorizationEngine, principal: Principal, act
     ...(askerProject ? [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: askerProject }] : [])]);
   if (verb === 'deny') {
     if (decides) return allowed(how);
-    if (await parentOf(engine, principal, asking.taskId))
-      return allowed(step('request.parent', true, `{task:${principal.taskId}} is the asking task's parent, which may decline it`));
     return engine.withGrantors(refused([how], { capability: ORGANIZATION_OWNER_CAPABILITY.manage, text: 'credential:write, or the asking project\'s maintainers' }), vaultDeciders);
   }
   if (verb === 'dismiss') {

@@ -79,16 +79,17 @@ test('a slower superseded reload never overwrites a newer one', async () => {
 // the repository's GitHub admins the request was routed to may decide it.
 test('a GitHub access request offers its decision only to the admins it was routed to', () => {
   const ctx = vm.createContext({ S: { user: 'owner' }, esc: (value) => String(value) });
-  vm.runInContext(['repositoryAccessRequestRows', 'ignoredChip', 'ignoreRequestButton'].map(fn).join('\n'), ctx);
+  vm.runInContext(['repositoryAccessRequestRows', 'ignoredChip', 'ignoreRequestButton', 'mayApproveRequest'].map(fn).join('\n'), ctx);
+  // The server says who may decide (the permission engine's mayApprove); the page shows what it says.
   const request = { id: 'r1', status: 'pending', login: 'dharmaarthamaxxer-damx', slug: 'srajma/dam-videos',
-    recipients: ['owner'], approvers: [{ userId: 'owner', login: 'srajma' }] };
+    recipients: ['owner'], approvers: [{ userId: 'owner', login: 'srajma' }], mayApprove: true, mayDeny: true };
   const admin = ctx.repositoryAccessRequestRows([request]);
   assert.match(admin, /Give <span class="mono">dharmaarthamaxxer-damx<\/span> access to <span class="mono">srajma\/dam-videos<\/span> on GitHub?/);
   assert.match(admin, /data-raccess-act="approve"[^>]*>Give access</);
   assert.match(admin, /data-raccess-act="dismiss"/);
   assert.doesNotMatch(ctx.repositoryAccessRequestRows([{ ...request, dismissed: { by: 'user:owner', at: 1 } }]), /data-raccess-act="dismiss"/);
   ctx.S.user = 'member';
-  const creator = ctx.repositoryAccessRequestRows([request]);
+  const creator = ctx.repositoryAccessRequestRows([{ ...request, mayApprove: false, mayDeny: false }]);
   assert.doesNotMatch(creator, /data-raccess-act/);
   assert.match(creator, /Asked srajma/);
   assert.match(ctx.repositoryAccessRequestRows([{ ...request, status: 'granted' }]), /granted<\/span>\s*<span class="mono">dharmaarthamaxxer-damx → srajma\/dam-videos/);

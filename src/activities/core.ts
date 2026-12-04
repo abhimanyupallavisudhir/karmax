@@ -92,7 +92,7 @@ import { PermissionRequests } from '../platform/permission-requests.js';
 import { engineFor } from '../platform/authz/index.js';
 import { authorizingAvatar, avatarAllows, avatarAuthorizationCapabilities, avatarForRole, avatarPrincipal, avatarRoleFor, avatarRoleOf } from '../platform/avatars.js';
 import { DELEGATED_PROFILE, delegatedFromParent } from '../platform/delegation.js';
-import { baseTaskAuthority, delegationReaching, personGrantNow, taskAuthorityNow, tokenScopeOf } from '../platform/task-authority.js';
+import { baseTaskAuthority, beyondPerson as beyondPersonOf, delegationReaching, personGrantNow, taskAuthorityNow, tokenScopeOf } from '../platform/task-authority.js';
 import { restoreLapsedDelegations } from '../platform/delegation-restore.js';
 import { followActiveGithubAccount, recordGithubAccountKept } from '../platform/coordinator-github-account.js';
 import { GitProfiles, userGitScope } from '../autonomy/git-profiles.js';
@@ -1858,15 +1858,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     }
     // A turn acting for a person holds what came from them only while they still do: every check of
     // it asks again (TokenAuthority.check, `personBound`). What others gave it — approved permissions and
-    // credentials, its credential grants, what it holds that its person did not hold even now — is kept
+    // credentials, what it holds that its person did not hold even now — is kept
     // for the turn. An Avatār's fork, or a task an Avatār authorized, is bounded by the Avatār instead.
     let beyondPerson: string[] | undefined;
     if (!avatar && !authorizingAvatarId && mintScope.delegationId && deps.authorization && deps.tokens) {
       const person = (await deps.tokens.delegationIdentity(mintScope.delegationId))?.humanUserId;
       if (person) {
-        const personNow = await deps.authorization.capabilities(`user:${person}`, args.task.projectId, organizationId).catch(() => [] as string[]);
-        beyondPerson = [...new Set([...approvedPermissions, ...(await orgVaultItems.extensionCaps(args.taskId)), 'task:escalate',
-          ...effective.filter((capability) => capability.startsWith('use-credential:') || !allows(personNow, capability))])];
+        beyondPerson = await beyondPersonOf(deps.authorization, store, person, { projectId: args.task.projectId, organizationId },
+          effective, [...approvedPermissions, ...(await orgVaultItems.extensionCaps(args.taskId))]);
       }
     }
     return { participant, preparationTask, orgVaultItems, grant, ceiling, effective,

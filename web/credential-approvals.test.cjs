@@ -41,7 +41,9 @@ let pass = 0;
 let fail = 0;
 const ok = (condition, message) => condition ? pass++ : (fail++, console.error('FAIL:', message));
 
+// The server says who may decide each request (the permission engine): these readers may.
 const request = {
+  mayApprove: true, mayDeny: true,
   id: 'vreq_1',
   taskId: 'task_opaque',
   itemId: 'vi_1',
@@ -72,6 +74,7 @@ ok(/Allow once: Signs the agent's browser in to this site once/.test(sessionRows
 
 // Each request as the gateway lists it: with `ask`, its words (src/domain/permission-ask.ts).
 const permission = {
+  mayApprove: true, mayDeny: true,
   id: 'preq_1',
   type: 'permission',
   taskId: 'task_opaque',
