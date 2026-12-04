@@ -1,0 +1,1 @@
+{"name": "task-title", "type": "module", "private": true, "scripts": {"test": "node --test test/"}}
