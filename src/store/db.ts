@@ -7019,6 +7019,21 @@ export class Store {
     });
   }
 
+  /** What a task's agents have spent on model tokens, at list prices (the
+   *  quota scheduler's pricing): the context meter's starting total. */
+  async taskModelSpendUsd(taskId: string): Promise<number> {
+    const { usageCostUsd } = await import('../scheduling/costs.js');
+    const rows = (await this.db.prepare(`SELECT metadata FROM usage_events WHERE taskId=? AND kind='agent.tokens'`).all(taskId)) as Array<{ metadata: string | null }>;
+    let usd = 0;
+    for (const row of rows) {
+      try {
+        const m = typeof row.metadata === 'string' ? JSON.parse(row.metadata) : row.metadata;
+        if (m && Number.isFinite(m.inputTokens)) usd += usageCostUsd(m, m.model);
+      } catch { /* a row without readable metadata adds nothing */ }
+    }
+    return usd;
+  }
+
   // ─── Bookmarks (wiki features/bookmarks) ───────────────────────────────────────
 
   /** A task's bookmarks, in the order they were added. */

@@ -2160,6 +2160,8 @@ export interface TaskView {
    * by the gateway from the manifest schema (the workflow needn't know its schema).
    */
   editableParams?: string[];
+  /** Its agent works from Notes and fresh sessions (wiki features/long-running). */
+  longRunning?: boolean;
   /** The machine this task's Computer now asks for, while its world still runs
    * on the one it was made on: it moves when the world parks (wiki
    * features/computers). Enriched by the API. */

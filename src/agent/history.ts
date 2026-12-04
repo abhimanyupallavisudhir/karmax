@@ -26,6 +26,8 @@ import type { TurnInput } from './types.js';
  */
 export function messagesToDeliver(input: TurnInput): Message[] {
   const resuming = !!input.session && !input.fork;
+  // A fresh session of a long-running task: its memory, then what is new.
+  if (!resuming && input.briefing !== undefined) return briefed(input);
   if (!resuming) return input.messages;
   const delivered = Math.min(Math.max(input.deliveredMessages ?? 0, 0), input.messages.length);
   return input.messages.slice(delivered);
@@ -45,4 +47,12 @@ export function messagesToDeliver(input: TurnInput): Message[] {
  */
 export function conversationToPromptText(messages: Message[]): string {
   return messages.map((m) => (m.role === 'agent' ? `assistant: ${m.text}` : m.text)).join('\n\n');
+}
+
+/** A fresh long-running session's transcript: its briefing as the first
+ *  message, then the messages the old session never held. The workflow's
+ *  `delivered` indices still count `input.messages`, which is unchanged. */
+export function briefed(input: Pick<TurnInput, 'messages' | 'deliveredMessages' | 'briefing'>): Message[] {
+  const delivered = Math.min(Math.max(input.deliveredMessages ?? 0, 0), input.messages.length);
+  return [{ id: 'briefing', role: 'user', text: input.briefing ?? '', ts: Date.now() }, ...input.messages.slice(delivered)];
 }

@@ -524,6 +524,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/tasks\/[^/]+\/file-location$/.test(p)) return 'task:read';
   // Another task's files: whoever may read its conversation, decided in the service (a task it cannot see answers as none).
   if (/^\/api\/tasks\/[^/]+\/files(?:\/read|\/search)?$/.test(p) && read) return 'none';
+  // A task's Notes: a page of its project's wiki, read and written by the wiki's own rule in the service.
+  if (/^\/api\/tasks\/[^/]+\/notes$/.test(p) && (method === 'GET' || method === 'PUT')) return 'none';
   if (/^\/api\/projects\/[^/]+\/artifacts$/.test(p)) return 'task:read';
   // Public links to a snapshot of a path: anyone who reads Files sees them; making or revoking one is its own capability.
   if (/^\/api\/projects\/[^/]+\/file-shares$/.test(p)) return read ? 'repository:read' : 'project:files:share';
@@ -7522,6 +7524,24 @@ export class Gateway {
         try { return this.json(res, 200, await api.importTaskBranch(token, String(b.sourceTaskId ?? ''), Number.isInteger(attempt) ? { attempt } : {})); }
         catch (error) { return this.json(res, errorStatus(error, 409), { error: error instanceof Error ? error.message : String(error) }); }
       }
+      // A task's Notes (wiki features/long-running): its project wiki's tasks/<num>/notes, on the main wiki.
+      const taskNotes = p.match(/^\/api\/tasks\/([^/]+)\/notes$/);
+      if (taskNotes && (method === 'GET' || method === 'PUT')) {
+        const key = decodeURIComponent(taskNotes[1]!);
+        try {
+          res.setHeader('cache-control', 'private, no-store');
+          if (method === 'GET') return this.json(res, 200, await api.taskNotes(token, key));
+          const b = await this.body(req);
+          return this.json(res, 200, await api.saveTaskNotes(token, key, {
+            ...(typeof b.content === 'string' ? { content: b.content } : {}),
+            ...(Array.isArray(b.edits) ? { edits: b.edits.map((edit: { old?: unknown; new?: unknown }) => ({ old: String(edit?.old ?? ''), new: String(edit?.new ?? '') })) } : {}),
+            ...(typeof b.baseRevision === 'string' ? { baseRevision: b.baseRevision } : {}),
+          }));
+        } catch (error) {
+          if (error instanceof CapabilityError) throw error;
+          return this.json(res, errorStatus(error, 400), { error: error instanceof Error ? error.message : String(error) });
+        }
+      }
       // Another task's files, read-only, from its latest state (wiki features/task-files).
       const taskFiles = p.match(/^\/api\/tasks\/([^/]+)\/files(?:\/(read|search))?$/);
       if (taskFiles && method === 'GET') {
@@ -8423,6 +8443,7 @@ export class Gateway {
               return this.json(res, 200, await api.saveWikiPageResolved(token, scope, id, {
                 path: String(b.path ?? ''), content: String(b.content ?? ''), kind: b.kind === 'memory' ? 'memory' : 'skill',
                 create: b.create === true, prevPath: b.prevPath ? String(b.prevPath) : undefined,
+                ...(typeof b.baseRevision === 'string' ? { baseRevision: b.baseRevision } : {}),
               }, selector));
             }
             // `recursive=1` is the caller's explicit confirmation that removing a

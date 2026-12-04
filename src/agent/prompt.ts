@@ -7,6 +7,7 @@ import { agentRoleDef, manifest } from '../contrib/manifests.js';
 import { untrustedBlock } from '../domain/untrusted.js';
 import { BRAND } from '../domain/brand.js';
 import { coordinatorBrief, coordinatorSetting } from '../domain/coordinator.js';
+import { LONG_RUNNING_GUIDE, LONG_RUNNING_HINT } from '../domain/long-running.js';
 
 /**
  * Prompt assembly (SPEC §5.4). Fills the role template (owned by the profile)
@@ -69,6 +70,8 @@ const TOOLS_PREAMBLE = `You are running inside ${BRAND}, an agent-orchestration 
 - escalate(to, note, task_id?): pass a request you received but cannot answer (as Responder, or from a sub-task: its question, or its credential, permission and app requests that came through you) to people who can, with a note giving them the context they lack.
 - escalate_to_human(audience, message, urgency?): ask named people, teams or Avatārs for what only a person can give (an approval, a secret, an action in the real world, a personal decision), pausing without opening a PR; discover who you can ask with platform_request(GET, "/api/agent/escalation-targets"). For anything an agent could answer, ask with pause(needs_input) instead: it goes to your task's usual input route (a sub-task's parent, else its Responder).
 - update_todo(task_id, items?): add, update, tick or delete items (a title, a markdown body) of a task's to-do list, by ids you choose; it returns the list.
+- read_notes(task_id?) and update_notes(content? | edits?, base_version?): your task's Notes, its agent's own working memory (plan, open threads, decisions, how-tos), saved instantly with every version kept. long_running(enabled, notes?): switch your task to or from long-running mode (see below).
+- search_history(query, task?) and read_history(task?, around | from/to | last): search and read a task's full history — every message, the agent's steps and tool output, all attempts, a fork's inherited part — for your own task or any you may read.
 - signal_completion(summary?): optional structured completion summary. Provider-reported successful turn completion is authoritative; this tool is not required.
 Do real work directly in the working directory (create/edit files, run commands), verify it, and report the result in your final response. If you are the Do agent and the work is ready for review, call open_pr as your final action. To get an answer, ask explicitly (pause with needs_input, or escalate_to_human for what only a person can give); a turn that ends otherwise goes to Review, as a report with no changes if you opened no PR.
 Forms: when a question has set answers or several parts, put a form in it (a needs_input or escalate_to_human message, or your final response, where a form is an ask too) instead of "reply A, B or C": a \`\`\`form fence holding JSON. {"label": "Which database?", "options": ["Postgres", "SQLite"]} is answered in one click; otherwise {"title"?, "fields": [{name, label, type?: text|paragraph|number|date|email|url|choice|toggle|secret, options?, multiple?, optional?, placeholder?, default?, hint?}], "submit"?}. The answer reaches you as the person's reply, one "- Label: value" line per field. For a secret or a setting (an API key, a project secret, a provider key), add "save": {method, path, body} — a settings write made with the person's own authority, "{{field}}" in the body replaced by that field's value — so the secret never enters the conversation: you are told only "saved". E.g. {"fields": [{"name": "key", "label": "OpenAI API key", "type": "secret"}], "save": {"method": "POST", "path": "/api/projects/<projectId>/secrets", "body": {"name": "OPENAI_API_KEY", "value": "{{key}}"}}}. Saves go only to settings routes (secrets, environment, task defaults, project/organization/installation settings, agent accounts, computer providers, storage, vault items, MCP servers), and a secret field only as the whole value of a write-only secret field; a form that breaks these rules is refused, saying why.`;
@@ -144,6 +147,8 @@ export interface AssembleArgs {
    *  can reach there, so a request naming another project needs no lookup. */
   organizationId?: string;
   projects?: Array<{ id: string; name: string }>;
+  /** The task is in long-running mode (wiki features/long-running). */
+  longRunning?: boolean;
   /** The console pages of this task, its project and organization (src/domain/console-links.ts),
    *  so the agent links what it mentions without looking anything up. */
   links?: PromptLinks;
@@ -172,6 +177,8 @@ Input routing for this task: its ordinary Waiting-for-input Responder is an agen
   const coordinator = args.role === 'do' && !args.task.parentTaskId ? coordinatorSetting({ coordinator: args.task.coordinator }) : undefined;
   if (coordinator) preamble += coordinatorBrief(coordinator, BRAND);
   if (args.role === 'do') preamble += TODO_GUIDE;
+  // Long-running mode (wiki features/long-running): how it works, or when to switch.
+  if (args.role === 'do') preamble += args.longRunning ? LONG_RUNNING_GUIDE : computerless ? '' : LONG_RUNNING_HINT;
   if (args.role === 'do' && args.task.parentTaskId) preamble += describeSiblings(args.task.parentTaskId, args.siblings ?? []);
   if (args.links) preamble += describeLinks(args.links);
   const target = args.task.target ?? args.world.target ?? args.world.base;

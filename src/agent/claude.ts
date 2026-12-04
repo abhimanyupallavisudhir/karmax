@@ -1263,6 +1263,7 @@ export class ClaudeAdapter implements AgentAdapter {
       output: finalText,
       delivered: deliveredIndex,
       usage: meter.total(),
+      ...(meter.context() ? { context: meter.context() } : {}),
       ...(pending ? { pendingSubagents: pending } : {}),
       ...(pendingShells ? { pendingBackgroundShells: pendingShells } : {}),
       ...(stoppedShells.length ? { stoppedBackgroundShells: stoppedShells } : {}),
