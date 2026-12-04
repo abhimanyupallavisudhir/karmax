@@ -444,6 +444,7 @@ export class Store {
    hosted!: boolean;
   private userNames?: () => Array<{ id: string; name: string; email?: string }> | Promise<Array<{ id: string; name: string; email?: string }>>;
   private organizationEntitlementListeners = new Set<(organizationId: string) => unknown>();
+  private closeListeners = new Set<() => Promise<unknown> | unknown>();
   private recordedEventListeners = new Set<(event: KarmaxEvent & { seq: number }) => unknown>();
   private accessListeners = new Set<(scopeKey: string) => unknown>();
 
@@ -12568,7 +12569,18 @@ export class Store {
         commercialTerms: row.commercialTermsJson ? JSON.parse(String(row.commercialTermsJson)) : undefined }));
   }
 
+  /** Run `listener` once, just before this store closes (a process's shutdown): write-behind buffers flush here. */
+  onClose(listener: () => Promise<unknown> | unknown): () => void {
+    this.closeListeners.add(listener);
+    return () => this.closeListeners.delete(listener);
+  }
+
   async close() {
+    const listeners = [...this.closeListeners];
+    this.closeListeners.clear();
+    for (const listener of listeners) {
+      try { await listener(); } catch (error) { console.warn('[store] a close listener failed:', error instanceof Error ? error.message : error); }
+    }
     this.organizationEntitlementListeners.clear();
     (await this.db.close());
   }
