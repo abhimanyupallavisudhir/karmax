@@ -40,8 +40,8 @@ import { fileSessions, harnessTools } from './acp-harnesses.js';
 import { PLATFORM_MCP_TOOLS_ENV } from '../mcp/tool-filter.js';
 import { antigravityTokenStale, ensureAntigravityLoginFresh } from './antigravity-logins.js';
 import { withTimeout } from '../util/timeout.js';
-import { briefed, messagesToDeliver, conversationToPromptText } from './history.js';
-import { collectAcpImageBlocks } from './images.js';
+import { briefed, messagesToDeliver } from './history.js';
+import { acpPromptBlocks } from './images.js';
 import { activityDetail, toolActivityDetail } from './activity.js';
 import { createCustodyEnv, registerAgent, unregisterAgent, killAgent } from './custody.js';
 import { PLATFORM_TOOL_SCHEMAS, SDK_CONTROL_TOOL_NAMES, platformToolHandlers } from './tools.js';
@@ -997,16 +997,14 @@ export class AcpAdapter implements AgentAdapter {
           ctx.emitActivity({ id: 'acp-effort', kind: 'status', phase: 'completed', title }));
 
         const delta = (replayAll ? (input.briefing !== undefined ? briefed(input) : input.messages) : messagesToDeliver(input)).filter((m) => m.role !== 'system');
-        let prompt = conversationToPromptText(delta);
-        if ((!input.session || input.fork || replayAll) && this.provider !== 'opencode') {
-          prompt = `<${BRAND}_instructions>\n${input.systemPrompt}\n</${BRAND}_instructions>\n\n${prompt || 'Begin the task.'}`;
-        }
-        const promptBlocks: ContentBlock[] = [{ type: 'text', text: prompt || 'Continue.' }];
-        const images = collectAcpImageBlocks(delta);
-        if (images.length && !capabilities.promptCapabilities?.image) {
+        // One prompt; each message's images right after its own text.
+        const instructed = (!input.session || input.fork || replayAll) && this.provider !== 'opencode';
+        const promptBlocks: ContentBlock[] = acpPromptBlocks(delta, instructed
+          ? { before: `<${BRAND}_instructions>\n${input.systemPrompt}\n</${BRAND}_instructions>`, empty: 'Begin the task.' }
+          : { empty: 'Continue.' });
+        if (promptBlocks.some((block) => block.type === 'image') && !capabilities.promptCapabilities?.image) {
           throw new Error(`${this.provider} ACP agent does not advertise image prompt support`);
         }
-        promptBlocks.push(...images);
         // Cancel-to-boundary steering (SPEC §7.1). ACP v1 has no in-turn steer, so
         // while the turn runs we watch for a queued follow-up; on a new one we send
         // session/cancel (the agent then returns stopReason 'cancelled') and return

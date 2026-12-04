@@ -13,8 +13,8 @@ import { AdapterTurn, AgentAdapter, PlatformToolContext, TurnInput, RUNAWAY_BACK
 import { TOOL_SCHEMAS, PLATFORM_TOOL_SCHEMAS, SDK_CONTROL_TOOL_SCHEMAS, COMPUTERLESS_TOOL_SCHEMAS, computerlessToolHandlers, platformToolHandlers } from './tools.js';
 import { AskToolset, isComputerlessWorld, loginNeedsComputer, platformOnlyHarness } from './computerless.js';
 import { CLAUDE_DEFAULT_MODEL, claudeMaxTokens, claudeMessagesEffort } from './effort.js';
-import { anthropicUserContent, collectAnthropicImageBlocks } from './images.js';
-import { messagesToDeliver, conversationToPromptText } from './history.js';
+import { anthropicPromptContent, anthropicUserContent } from './images.js';
+import { messagesToDeliver } from './history.js';
 import { createFollowUpInjector, toSdkUserMessage, followUpContent, withClaudeStartupDeadline, endBoundedStream } from './sdk-stream.js';
 import { agentMcpToConfig } from '../contrib/manifests.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -505,14 +505,11 @@ export class ClaudeAdapter implements AgentAdapter {
     // Attribute agent turns (`assistant:`) so a replayed full transcript — a fork, or
     // a resume whose provider session couldn't be reattached — never folds the agent's
     // OWN prior replies back in as fresh user input (§7.2). The initial delta collapses
-    // to one user turn (text concatenated, images appended); later follow-ups arrive as
-    // their own user messages via in-flight injection below.
-    const userText = conversationToPromptText(convo) ||
-      (input.session ? 'Continue from the latest instruction.' : 'Begin the task described in the system prompt.');
-    const imageBlocks = collectAnthropicImageBlocks(convo);
-    const initialContent: string | any[] = imageBlocks.length
-      ? [...(userText ? [{ type: 'text', text: userText }] : []), ...imageBlocks]
-      : userText;
+    // to one user turn (each message's images right after its own text, never gathered
+    // after the newest message); later follow-ups arrive as their own user messages via
+    // in-flight injection below.
+    const initialContent = anthropicPromptContent(convo,
+      { empty: input.session ? 'Continue from the latest instruction.' : 'Begin the task described in the system prompt.' });
 
     // Streaming-input mode (SPEC §5.6): the SDK's `prompt` is a live async iterable.
     // We yield the initial delta, keep the stream open, and inject follow-ups that land
