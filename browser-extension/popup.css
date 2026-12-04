@@ -1,0 +1,70 @@
+/* The popup: is an agent in this browser, and stop it. The agents' colour is
+   their Chrome tab group's gold, so the chip here and the group in the tab strip
+   read as the same thing. */
+:root {
+  --paper: #f8f8f9; --surface: #fff; --ink: #18181b; --ink-2: #4f4f58; --ink-3: #686872; --line: #e4e4e8;
+  --gold: #f9ab00; --gold-ink: #202124; --gold-weak: #fef1cc;
+  --stop: #b5322a; --stop-ink: #fff; --focus: #5454d4;
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --paper: #141416; --surface: #1d1d20; --ink: #ececef; --ink-2: #b4b4bc; --ink-3: #8d8d96; --line: #2e2e33;
+    --gold: #fdd663; --gold-ink: #202124; --gold-weak: #3a3220; --stop: #e0574e; --focus: #9a9af0; }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; }
+body { width: 340px; background: var(--paper); color: var(--ink); font: 13px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+.mono { font-family: var(--mono); font-size: 12px; }
+button, select, input { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+@media (prefers-reduced-motion: no-preference) { button, select { transition: background-color .12s, border-color .12s; } }
+
+header { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.brand { font-weight: 650; letter-spacing: -.01em; }
+.who { margin-left: auto; color: var(--ink-3); max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.link { background: none; border: 0; padding: 2px 0; color: var(--ink-3); cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+
+main { padding: 12px 14px 14px; display: grid; gap: 12px; }
+.lead { margin: 0; color: var(--ink-2); }
+.primary { width: 100%; padding: 9px 12px; border-radius: 999px; border: 0; background: var(--ink); color: var(--paper); font-weight: 600; cursor: pointer; }
+.server summary { color: var(--ink-3); cursor: pointer; }
+.server input { width: 100%; margin-top: 6px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+.error { margin: 0; color: var(--stop); min-height: 0; }
+.error:empty { display: none; }
+
+/* The signature: Chrome's own tab-group label, in the agents' gold. */
+.live { display: grid; gap: 10px; padding: 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; }
+.groups { display: flex; flex-wrap: wrap; gap: 6px; min-height: 22px; align-items: center; }
+.group { display: inline-flex; align-items: center; height: 22px; padding: 0 9px; border-radius: 6px; background: var(--gold); color: var(--gold-ink);
+  font-size: 12px; font-weight: 600; letter-spacing: .01em; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.group.stopped { background: var(--line); color: var(--ink-2); }
+.idle { color: var(--ink-3); }
+.stop { width: 100%; padding: 10px 12px; border-radius: 10px; border: 0; background: var(--stop); color: var(--stop-ink); font-weight: 650; cursor: pointer; }
+.stop:hover { filter: brightness(.95); }
+.resume { width: 100%; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--paper); font-weight: 600; cursor: pointer; }
+
+.here { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 4px 8px; }
+.here .hint { grid-column: 1 / -1; color: var(--ink-3); font-size: 12px; }
+.hint:empty { display: none; }
+.label { color: var(--ink-2); }
+.site { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+select { padding: 3px 6px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); }
+
+.panel { border-top: 1px solid var(--line); padding-top: 8px; }
+.panel summary { cursor: pointer; font-weight: 600; list-style: none; display: flex; align-items: center; gap: 6px; }
+.panel summary::-webkit-details-marker { display: none; }
+.panel summary::after { content: "›"; margin-left: auto; color: var(--ink-3); transform: rotate(90deg); }
+.panel[open] summary::after { transform: rotate(-90deg); }
+.count { color: var(--ink-3); font-weight: 400; }
+.row { display: grid; grid-template-columns: 1fr auto auto auto auto; align-items: center; gap: 6px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.row:first-of-type { grid-template-columns: 1fr auto; }
+.row:last-child { border-bottom: 0; }
+.toggle { width: 24px; height: 24px; border-radius: 6px; border: 1px solid var(--line); background: var(--surface); cursor: pointer; padding: 0; font-size: 12px; color: var(--ink-3); }
+.toggle[aria-pressed="true"] { background: var(--gold-weak); border-color: var(--gold); color: var(--ink); }
+.empty { color: var(--ink-3); padding: 6px 0; }
+
+.log { list-style: none; margin: 6px 0 0; padding: 0; max-height: 180px; overflow: auto; }
+.log li { display: grid; grid-template-columns: 38px 40px 1fr; gap: 6px; padding: 3px 0; color: var(--ink-2); font-size: 12px; }
+.log time { color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.log .what { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

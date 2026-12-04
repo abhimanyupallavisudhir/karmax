@@ -54,6 +54,7 @@ export async function saveOrganizationComputer(store: Store, organizationId: str
     network: chosen.network ?? fallback.network,
     hibernateAfterMs: chosen.hibernateAfterMs ?? fallback.hibernateAfterMs,
     region: chosen.region,
+    browseVia: chosen.browseVia,
   });
 }
 
@@ -79,6 +80,7 @@ export async function saveProjectComputer(store: Store, project: Project, raw: u
     network: chosen.network ?? null,
     hibernateAfterMs: chosen.hibernateAfterMs ?? null,
     region: chosen.region ?? null,
+    browseVia: chosen.browseVia ?? null,
   });
 }
 
