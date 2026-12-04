@@ -577,6 +577,26 @@ async function main() {
   }, 3600_000);
   stepCountTimer.unref();
   startupJobs.push(async () => { void stepCountTimer.run(); });
+  // People's attention (wiki features/attention): events become touches as they
+  // are written, a few seconds behind, and the first run backfills 30 days.
+  // The cheap model then judges what no rule could, with the organization's key.
+  const { AttentionLedger, ATTENTION_EVENT_TYPES } = await import('./platform/attention.js');
+  const attention = new AttentionLedger(store);
+  const attentionStop = new AbortController();
+  const attentionTimer = new AsyncInterval(async () => {
+    const projected = await attention.project({ signal: attentionStop.signal });
+    if (projected.touches && !projected.caughtUp) console.log(`  • Attention: recorded ${projected.touches} touch(es), catching up (event ${projected.seq})`);
+    if (projected.caughtUp) await attention.judge((organizationId, touch, prompt, input) => gateway.judgeAttention(organizationId, touch, prompt, input));
+  }, 30_000, (error) => console.warn('  • Attention record failed (the next pass retries):', error instanceof Error ? error.message : String(error)));
+  attentionTimer.unref();
+  const attentionTypes = new Set<string>(ATTENTION_EVENT_TYPES);
+  let attentionNudge: NodeJS.Timeout | undefined;
+  bus.onAny((event) => {
+    if (!attentionTypes.has(event.type) || attentionNudge) return;
+    attentionNudge = setTimeout(() => { attentionNudge = undefined; void attentionTimer.run(); }, 3_000);
+    attentionNudge.unref();
+  });
+  startupJobs.push(async () => { void attentionTimer.run(); });
   // Delegations that lapsed only by the old 30-day clock are re-made from their
   // tasks' recorded grants; the tasks that stopped on them in the last week
   // are retried (#1078/#1080, wiki incidents/lessons), older ones wait for
@@ -972,8 +992,9 @@ async function main() {
     // service cannot consume the worker's shutdown grace period. The existing
     // process-exit backstop bounds shutdown; do not close Store under these jobs.
     stepCountStop.abort();
+    attentionStop.abort();
     const maintenanceDrain = Promise.allSettled([
-      startupMaintenance, stepCountTimer.stop(),
+      startupMaintenance, stepCountTimer.stop(), attentionTimer.stop(),
       retentionTimer.stop(), serviceLimitsTimer.stop(), computeQueueTimer.stop(), inboxCleanup.stop(), credentialAttentionTimer.stop(), subscriptionEntitlementTimer.stop(),
       subscriptionSeatTimer.stop(),
       reconcileSweep.stop(), deploymentSweep.stop(), sharedCiRepairTimer.stop(),

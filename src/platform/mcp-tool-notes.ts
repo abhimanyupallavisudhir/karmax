@@ -45,6 +45,7 @@ export const TOOL_NOTES: Readonly<Record<string, ToolNote>> = {
   list_agents: reads('List a task’s agents'),
   fork_agent: changes('Fork an agent into a task'),
   list_events: reads('Read a task’s events'),
+  attention_report: reads('Read when people had to step in'),
   emit_event: changes('Record a project event', { idempotent: true }),
   add_follow_up_trigger: changes('Hear about something later'),
   remove_follow_up_trigger: removes('Stop hearing about something', { idempotent: true }),

@@ -10081,7 +10081,10 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
         }
       }
       if (ACCEPTED_ACTIONS.has(signal)) {
-        await this.deps.store.appendEvent({ taskId, type: 'task.transition-requested', ts: Date.now(), payload: { signal } });
+        // Who acted, and whether a person did (wiki features/attention): an agent standing in is not a person stepping in.
+        const person = speakingUser(caller);
+        await this.deps.store.appendEvent({ taskId, type: 'task.transition-requested', ts: Date.now(),
+          payload: { signal, by: decidingPrincipal(caller), ...(person ? { person: `user:${person}` } : {}) } });
         // Against the view it answered: any later publication supersedes it.
         if (heldView) (await this.deps.store.kvSet(acceptedActionKey(taskId),
           JSON.stringify({ name: signal, at: Date.now(), view: heldView.updatedAt })));
