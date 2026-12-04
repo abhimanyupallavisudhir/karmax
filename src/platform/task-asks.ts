@@ -10,6 +10,7 @@ import type { RequestKind } from '../domain/decision-kinds.js';
 import { ELICITATION_PREFIX, type McpElicitation } from './mcp-elicitations.js';
 import { personalAskText } from '../domain/personal-items.js';
 import { personalSpendAsk } from './personal-owner.js';
+import { relayRequests, type RelayRequest } from './relays.js';
 
 /** A task's spend request as the to-do list reads it (Store.taskSpendRequests). */
 export interface SpendRequestRow { id: string; taskId?: string; cardId?: string; amount: number; currency: string; merchant?: string; why?: string;
@@ -23,10 +24,11 @@ export type RawRequest =
   | { kind: 'connection' | 'account' | 'project-account'; request: ServiceConnection }
   | { kind: 'repository-access'; request: RepositoryAccessRequest }
   | { kind: 'spend'; request: SpendRequestRow }
-  | { kind: 'elicitation'; request: McpElicitation };
+  | { kind: 'elicitation'; request: McpElicitation }
+  | { kind: 'relay'; request: RelayRequest };
 
 /** For an open request: whether the reader may decide it, whom it waits on otherwise, and its Ignore if theirs to use. */
-export type DecideRequest = (raw: RawRequest) => Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'dismissRoute'>>;
+export type DecideRequest = (raw: RawRequest) => Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'dismissRoute' | 'actions'>>;
 
 /**
  * A task's requests of people, every kind of task #1093's catalogue
@@ -126,6 +128,14 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
       state: asked ? 'open' : request.status === 'expired' || request.status === 'canceled' ? 'closed' : 'done',
       ...(!asked && person ? { decidedBy: actor(request.resolvedBy), decidedAt: request.updatedAt } : {}),
       ...(request.status === 'denied' ? { declined: true } : {}), createdAt: request.createdAt }, { kind: 'spend', request });
+  }
+  // Browsing through another person's computer (wiki features/browsing-relay): its owner decides.
+  for (const request of await read(() => relayRequests(store, { taskId }))) {
+    if (request.organizationId !== organizationId) continue;
+    const title = await personalRequestTitle(store, taskId, 'use', request.owner, 'computer to browse');
+    await push({ kind: 'relay', id: request.id, title, ...(request.why ? { why: request.why } : {}),
+      state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
+      ...decided(request.resolution), createdAt: request.createdAt }, { kind: 'relay', request });
   }
   return records.sort((a, b) => a.createdAt - b.createdAt);
 }

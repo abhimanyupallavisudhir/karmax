@@ -1951,6 +1951,9 @@ function computerFeaturesFor(provider) {
 // enough" only where it changes where Any may run the task.
 const COMPUTER_NETWORKS = { unrestricted: 'Full internet', basic: 'Basic internet is enough', restricted: 'Allowlist only' };
 const NETWORK_TIP = 'Basic: package registries, Git hosts, AI and cloud APIs, not other websites; it lets Any also use computers limited to those. Allowlist only: just what you list.';
+// Browsing through the task's person's computer (wiki features/browsing-relay).
+const BROWSE_VIA = { blocked: 'When a site blocks it', always: 'Always', off: 'Never' };
+const BROWSE_VIA_TIP = 'The agent’s browser can reach sites through the computer of the person the task works for, where the tavya app routes browsing (or tavya relay runs). Sites then see their home IP, so the agent’s actions look like theirs. Commands such as git and installs stay on the task’s computer.';
 function computerNetworks(features) {
   return ['unrestricted', ...(features.basic ? ['basic'] : []), ...(features.allowlist ? ['restricted'] : [])];
 }
@@ -2026,6 +2029,8 @@ function computerBlockHtml(name, value, inherited, opts = {}) {
         <input class="cf-hibernate" type="number" min="0" max="365" step="1" value="${esc(v.hibernateAfterDays ?? '')}" placeholder="7"></label>
       <label class="form-row"${opts.price ? '' : ' hidden'}><span>Max price ($/h) ${policyTip(opts.inFlight ? MAX_PRICE_TIP_RUNNING : MAX_PRICE_TIP)}</span>
         <input class="cf-max-price" type="number" min="0" step="0.001" inputmode="decimal" value="${esc(v.maxPriceMicrosPerHour != null ? v.maxPriceMicrosPerHour / 1e6 : '')}"${v.maxPriceMicrosPerHour != null ? ' data-had-price="1"' : ''} placeholder="${opts.inFlight ? 'None' : 'As shown'}" aria-label="Max price in dollars an hour"></label>
+      <label class="form-row"><span>Browse through your computer ${policyTip(BROWSE_VIA_TIP)}</span><select class="cf-browse">
+        ${Object.entries(BROWSE_VIA).map(([key, label]) => `<option value="${key}" ${(v.browseVia || 'blocked') === key ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
       <label class="form-row"${computerNetworks(features).length > 1 ? '' : ' hidden'}><span>Outbound network ${policyTip(NETWORK_TIP)}</span><select class="cf-network" ${fixed}>
         ${Object.entries(COMPUTER_NETWORKS).map(([key, label]) => `<option value="${key}" ${network === key ? 'selected' : ''}${computerNetworks(features).includes(key) ? '' : ' hidden'}>${label}</option>`).join('')}</select></label>
       <div class="cf-allowlist" ${restricted && features.allowlist ? '' : 'hidden'}>
@@ -2121,6 +2126,9 @@ function readComputerBlock(box) {
     network: features.allowlist && value('.cf-network') === 'restricted'
       ? { unrestricted: false, allowDomains: list('.cf-domains'), allowCidrs: list('.cf-cidrs') }
       : features.basic && value('.cf-network') === 'basic' ? { unrestricted: true, basic: true } : { unrestricted: true },
+    // Only when it differs from what the block inherits (the default: when a site blocks it), so a task follows its project's choice.
+    browseVia: value('.cf-browse') && value('.cf-browse') !== ((JSON.parse(box.getAttribute('data-inherit') || 'null') || {}).browseVia || 'blocked')
+      ? value('.cf-browse') : undefined,
   };
   return Object.fromEntries(Object.entries(out).filter(([, item]) => item !== undefined));
 }
@@ -2132,7 +2140,8 @@ function computerOverride(box, attr = 'data-inherit') {
   const network = (n) => JSON.stringify(n?.unrestricted === false
     ? { unrestricted: false, allowDomains: n.allowDomains || [], allowCidrs: n.allowCidrs || [] } : n?.basic ? { unrestricted: true, basic: true } : { unrestricted: true });
   return Object.fromEntries(Object.entries(read).filter(([key, item]) => key === 'network'
-    ? network(item) !== network(inh.network) : (key === 'maxPriceMicrosPerHour' && item === null) || !sameJson(item, inh[key])));
+    ? network(item) !== network(inh.network) : key === 'browseVia' ? item !== (inh.browseVia || 'blocked')
+    : (key === 'maxPriceMicrosPerHour' && item === null) || !sameJson(item, inh[key])));
 }
 // ── computer quote (wiki features/compute-routing § Quote) ──
 // One line under the task form's Computer: where the task would run if it
@@ -2239,6 +2248,7 @@ function resetComputerBlock(box, attr = 'data-inherit') {
   set('.cf-flavor', inh.flavor || 'headless'); set('.cf-hibernate', inh.hibernateAfterDays);
   set('.cf-max-price', inh.maxPriceMicrosPerHour != null ? inh.maxPriceMicrosPerHour / 1e6 : '');
   set('.cf-network', networkChoice(inh.network));
+  set('.cf-browse', inh.browseVia || 'blocked');
   set('.cf-region', inh.region);
   set('.cf-domains', (inh.network?.allowDomains || []).join(', ')); set('.cf-cidrs', (inh.network?.allowCidrs || []).join(', '));
   syncComputerBlock(box);
@@ -18851,6 +18861,7 @@ const TODO_KINDS = {
   'project-account': ['⇄', "Project's app account"],
   spend: ['$', 'Spending request'],
   'repository-access': ['⎇', 'GitHub access request'],
+  relay: ['⌂', 'Browsing through your computer'],
   review: ['✓', 'Review'],
   'review-named': ['✓', 'Review'],
 };
@@ -19046,6 +19057,19 @@ async function dismissTodo(v, item) {
   await refreshTask('todos');
 }
 
+// A request answered on its item (its `actions`): the request's own route.
+async function answerTodo(v, item, index, button) {
+  const action = item?.actions?.[index];
+  if (!action?.route?.path) return;
+  if (button) button.disabled = true;
+  try {
+    await api(action.route.path, { method: action.route.method || 'POST', body: JSON.stringify(action.route.body ?? {}) });
+    todoPatchLocal(v, item.id, { done: true, doneByLabel: 'You', doneAt: Date.now() });
+    toast(action.label === 'Decline' ? 'Declined' : 'Allowed');
+  } catch (e) { toast(e.message, true); if (button) button.disabled = false; }
+  await refreshTask('todos');
+}
+
 // Put list items in this order (derived ones keep their place): shown at once, saved.
 async function reorderTodos(v, order) {
   const items = v.todos?.items || [];
@@ -19234,6 +19258,8 @@ function todoOverlayItemHtml(v, item, state) {
     const act = derived && !todoClosed(item) && item.mayDecide !== false && !form
       ? (item.kind === 'question' || item.kind === 'attention'
         ? '<button type="button" class="btn sm" data-todo-reply>Reply</button>'
+        // Decided right here, through the request's own routes.
+        : item.actions?.length ? item.actions.map((action, index) => `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" data-todo-action="${index}" data-todo-of="${esc(item.id)}"${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)}</button>`).join('')
         : item.path ? `<a class="btn sm" data-spa href="${esc(item.path)}" data-todo-go>Open</a>` : '') : '';
     const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>` : '';
     const own = item.mine && !derived
@@ -19427,6 +19453,7 @@ function wireTodoOverlay(host) {
     else if (button.id === 'todo-ov-add') { st.add = st.add || { owner: 'agent', title: '', body: '' }; st.focusField = 'add'; repaint(); list.querySelector('.todo-ov-add')?.scrollIntoView({ block: 'nearest' }); }
     else if (button.dataset.todoToggle) toggle(button.dataset.todoToggle);
     else if (button.dataset.todoDismiss) await dismissTodo(v(), todoOverlayItem(button.dataset.todoDismiss));
+    else if (button.dataset.todoAction !== undefined) await answerTodo(v(), todoOverlayItem(button.dataset.todoOf), Number(button.dataset.todoAction), button);
     else if (button.dataset.todoEdit) {
       const item = todoOverlayItem(button.dataset.todoEdit);
       st.edit = { id: item.id, title: item.title, body: item.body || '' };
@@ -26424,6 +26451,26 @@ async function hydrateEarlyAccess(organizationId) {
   } catch (error) { paneError(box, error, () => hydrateEarlyAccess(organizationId)); }
 }
 
+// Whether members' computers may carry this organization's tasks' browsing (wiki features/browsing-relay).
+async function hydrateOrganizationRelays(organizationId) {
+  const box = $('#organization-relays');
+  if (!box) return;
+  const url = `/api/organizations/${encodeURIComponent(organizationId)}/relay-settings`;
+  try {
+    const settings = await api(url);
+    if (!box.isConnected) return;
+    box.innerHTML = `<div class="setting-row"><label class="setting-label" for="organization-relays-toggle">Browsing through members’ computers ${policyTip('Members can let agents’ browsing for their own tasks go through their computer (the tavya app or tavya relay), for sites that block cloud servers. Off, no task here uses anyone’s computer.')}</label>
+      <span class="setting-value"><input type="checkbox" class="toggle" id="organization-relays-toggle" ${settings.allowed ? 'checked' : ''} ${settings.canManage ? '' : 'disabled'}></span></div>`;
+    const input = box.querySelector('input');
+    input.onchange = async () => {
+      input.disabled = true;
+      try { const saved = await api(url, { method: 'PUT', body: JSON.stringify({ allowed: input.checked }) }); toast(saved.allowed ? 'Members’ computers allowed' : 'Members’ computers turned off'); }
+      catch (error) { input.checked = !input.checked; toast(error.message, true); }
+      finally { input.disabled = false; }
+    };
+  } catch (error) { paneError(box, error, () => hydrateOrganizationRelays(organizationId)); }
+}
+
 // Where Ask goes (wiki features/computerless-tasks § Ask): a quick task per
 // question, or the organization's CEO.
 const ASK_CEO_TIP = 'Goes to the organization’s CEO: it can do any work and remembers every Ask.';
@@ -28208,6 +28255,68 @@ async function hydratePersonalCards(card) {
     } catch (error) { toast(plainError(error.message), true); }
     finally { add.disabled = false; }
   });
+}
+
+// Profile → Personal → My computer (wiki features/browsing-relay): whether a
+// computer of yours routes agents' browsing now, whose tasks it serves (the
+// sharing every personal item has), asks from others' tasks, and the log of
+// which task reached which host.
+function relayLogRows(log) {
+  return log.map((row) => {
+    const task = row.taskNum != null ? `#${row.taskNum}` : 'a task';
+    const when = new Date(row.last).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    const what = `${row.connections} connection${row.connections === 1 ? '' : 's'}${row.refused ? ` · ${row.refused} refused` : ''}`;
+    return `<tr><td class="relay-host" title="${esc(row.host)}">${esc(row.host)}</td>
+      <td><a href="#" data-relay-task="${esc(row.taskId)}" title="${esc(row.taskTitle || '')}">${esc(task)}</a></td>
+      <td class="setting-muted${!row.connections && row.refused ? ' relay-refused' : ''}" title="${esc(what)}">${esc(!row.connections && row.refused ? 'Refused' : formatBytes(row.bytes))}</td><td class="setting-muted">${esc(when)}</td></tr>`;
+  }).join('');
+}
+async function hydratePersonalRelay(card) {
+  const box = card?.querySelector('.personal-relay');
+  if (!box) return;
+  let view;
+  try { view = await api('/api/user/relay'); }
+  catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
+  const r = view.relay || {};
+  const attr = 'data-relay-sharing';
+  const since = r.since ? new Date(r.since).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+  const status = r.online
+    ? `<span class="relay-dot on" aria-hidden="true"></span><span class="personal-what"><span class="personal-name" title="${esc(r.version || '')}">${esc(r.label || 'A computer')}</span><span class="personal-sites setting-muted">${esc(r.connections ? `${r.connections} connection${r.connections === 1 ? '' : 's'} now` : `On since ${since}`)}</span></span>`
+    : `<span class="relay-dot" aria-hidden="true"></span><span class="personal-what"><span class="personal-name">Off</span><span class="personal-sites setting-muted">${desktopShell() ? 'Turn it on in This app' : 'Turn it on in the tavya app, or run tavya relay'}</span></span>`;
+  box.innerHTML = `<div class="setting-row personal-row">
+      <span class="setting-label">${status}</span>
+      <span class="setting-value">${personalSharingSelects(view.sharing, attr)}${personalPeopleHtml(view.sharing, attr, view.peopleNames)}</span>
+      <span class="setting-actions"></span></div>
+    ${(view.requests || []).map((q) => `<div class="setting-row personal-row" data-relay-request="${esc(q.id)}">
+      <span class="setting-label"><span class="personal-what"><span class="personal-name">${esc(`${q.requester ? `${q.requester}’s` : 'A'} task ${q.taskNum != null ? `#${q.taskNum}` : ''} asks to browse through it`)}</span>${q.why ? `<span class="personal-sites setting-muted" title="${esc(q.why)}">${esc(q.why)}</span>` : ''}</span></span>
+      <span class="setting-value"></span>
+      <span class="setting-actions"><button class="btn sm primary" type="button" data-relay-allow>Allow</button><button class="btn sm" type="button" data-relay-allow="always" title="${esc(`${q.requester || 'Their'} tasks use it from now on, without asking`)}">Always</button><button class="btn sm ghost" type="button" data-relay-deny>Decline</button></span></div>`).join('')}
+    ${view.log?.length ? `<details class="relay-log"><summary>Log · ${view.log.length} ${view.log.length === 1 ? 'site' : 'sites'}</summary>
+      <table class="relay-log-table"><thead><tr><th>Site</th><th>Task</th><th>Data</th><th>Last</th></tr></thead><tbody>${relayLogRows(view.log)}</tbody></table></details>` : ''}`;
+  const refresh = () => hydratePersonalRelay(card);
+  const save = async (sharing, control) => {
+    if (control) control.disabled = true;
+    try { await api('/api/user/relay', { method: 'PATCH', body: JSON.stringify({ sharing }) }); toast('Saved'); }
+    catch (error) { toast(plainError(error.message), true); }
+    finally { await refresh(); }
+  };
+  box.querySelectorAll('select[data-sharing]').forEach((select) => select.addEventListener('change', () => save({ [select.dataset.sharing]: select.value }, select)));
+  box.querySelectorAll('[data-unshare]').forEach((button) => button.addEventListener('click', () => {
+    const people = { ...view.sharing?.people };
+    delete people[button.dataset.unshare];
+    void save({ people }, button);
+  }));
+  box.querySelectorAll('[data-relay-request]').forEach((row) => {
+    const decide = async (path, body, control) => {
+      control.disabled = true;
+      try { await api(`/api/relay/requests/${encodeURIComponent(row.dataset.relayRequest)}/${path}`, { method: 'POST', body: JSON.stringify(body) }); toast(path === 'deny' ? 'Declined' : 'Allowed'); }
+      catch (error) { toast(plainError(error.message), true); }
+      finally { await refresh(); }
+    };
+    row.querySelectorAll('[data-relay-allow]').forEach((button) => button.addEventListener('click', () => decide('allow', button.dataset.relayAllow === 'always' ? { always: true } : {}, button)));
+    row.querySelector('[data-relay-deny]')?.addEventListener('click', (event) => decide('deny', {}, event.currentTarget));
+  });
+  box.querySelectorAll('[data-relay-task]').forEach((link) => link.addEventListener('click', (event) => { event.preventDefault(); void openTask(link.dataset.relayTask); }));
 }
 
 function paymentsCard(scope) {
@@ -32496,6 +32605,8 @@ function personalSections() {
       typeof hydratePersonalApps === 'function' ? hydratePersonalApps : undefined],
     ['managers', 'Password managers', 'Link 1Password or Bitwarden: tavya fetches a secret from it only when a task uses it, and never keeps a copy.',
       typeof hydratePersonalManagers === 'function' ? hydratePersonalManagers : undefined],
+    ['relay', 'My computer', 'Agents’ browsing can go through your computer when you turn it on in the tavya app (or run tavya relay): sites that block cloud servers then see your home IP. It never reaches your home network. The log shows which task reached which site.',
+      typeof hydratePersonalRelay === 'function' ? hydratePersonalRelay : undefined],
   ].filter(([, , , hydrate]) => hydrate);
 }
 
@@ -32994,9 +33105,52 @@ function thisAppCard() {
         <span class="setting-value"></span>
         <span class="setting-actions"><input class="toggle" type="checkbox" id="app-login" /></span>
       </label>
+      <div class="setting-row" id="app-relay-row" hidden>
+        <label class="setting-label" for="app-relay">Route agents’ browsing through this computer ${policyTip(RELAY_TOGGLE_TIP)}</label>
+        <span class="setting-value setting-muted" id="app-relay-note"></span>
+        <span class="setting-actions"><input class="toggle" type="checkbox" id="app-relay" /></span>
+      </div>
       <div class="setting-row" id="app-update"><span class="setting-label">Version</span><span class="setting-value setting-muted">…</span><span class="setting-actions"></span></div>
     </div>
   </div>`;
+}
+// Route agents' browsing through this computer (wiki features/browsing-relay):
+// the desktop app's switch (its shell, TavyaRelay), and what it carries now.
+const RELAY_TOGGLE_TIP = 'Sites will see your home IP for agents’ browsing, so their actions look like yours.';
+function relayStateText(state) {
+  if (!state?.enabled) return '';
+  const tasks = (state.tasks || []).map((task) => (task.num != null ? `#${task.num}` : 'a task'));
+  if (state.status === 'online') return tasks.length ? `Browsing for ${tasks.slice(0, 4).join(', ')}${tasks.length > 4 ? ` +${tasks.length - 4}` : ''}` : 'On';
+  return { connecting: 'Connecting…', offline: state.detail || 'Offline', replaced: state.detail, refused: state.detail, stopped: 'Off' }[state.status] || '';
+}
+function paintAppRelay(state) {
+  const toggle = $('#app-relay'), note = $('#app-relay-note');
+  if (!toggle || !state) return;
+  toggle.checked = !!state.enabled;
+  if (note) { note.textContent = relayStateText(state); note.title = state.detail || ''; }
+}
+async function wireAppRelay() {
+  const relay = nativePlugin('TavyaRelay'), row = $('#app-relay-row');
+  if (!relay || !row) return;
+  row.hidden = false;
+  paintAppRelay(await relay.get().catch(() => null));
+  const toggle = $('#app-relay');
+  toggle.addEventListener('change', async () => {
+    toggle.disabled = true;
+    try { paintAppRelay(await relay.set({ enabled: toggle.checked })); }
+    catch (error) { toggle.checked = !toggle.checked; toast(plainError(error), true); }
+    finally { toggle.disabled = false; }
+  });
+  let shown = '';
+  await relay.addListener?.('relayStatus', (state) => {
+    paintAppRelay(state);
+    // Profile → Personal says what tavya sees of it; read it again once it settles.
+    if (state?.status !== shown && ['online', 'stopped', 'offline'].includes(state?.status)) {
+      shown = state.status;
+      const card = $('#profile-personal');
+      if (card) setTimeout(() => { if (card.isConnected) void hydratePersonalRelay(card); }, 600);
+    }
+  });
 }
 // A phone app's own settings: on Android, whether tavya is the phone's digital
 // assistant (the system's setting; the app can only open it). Hidden where the
@@ -33125,6 +33279,7 @@ function wireProfileView() {
   if (S.profileUserId && S.profileUserId !== S.user?.id) return;
   wireNotificationsCard();
   wireThisApp().catch(() => {});
+  wireAppRelay().catch(() => {});
   wirePhoneApp().catch(() => {});
   void hydrateProfilePlans();
   wirePersonalCard();
@@ -34983,7 +35138,8 @@ function organizationView() {
         <option value="public" ${org?.nameVisibility === 'public' ? 'selected' : ''}>Everyone signed in</option>
       </select></span></div>
       <div id="organization-conversation-sharing"><div class="setting-row setting-muted">Loading…</div></div>
-      <div id="organization-early-access"><div class="setting-row setting-muted">Loading…</div></div></div></div>
+      <div id="organization-early-access"><div class="setting-row setting-muted">Loading…</div></div>
+      <div id="organization-relays"><div class="setting-row setting-muted">Loading…</div></div></div></div>
     <div class="card" id="organization-roles"><div class="setting-muted">Loading roles…</div></div>
     <div class="settings-section-title" id="settings-code"><div>Resources</div></div>
     <div class="card"><div class="section-h">Git &amp; GitHub</div><div id="org-github">Loading…</div></div>
@@ -35109,6 +35265,7 @@ async function hydrateOrganizationView(panes = ORGANIZATION_PANES) {
     hydrateSettingsAccess({ organizationId });
     hydrateConversationSharing('organization', organizationId);
     hydrateEarlyAccess(organizationId);
+    hydrateOrganizationRelays(organizationId);
     hydrateAskTarget(organizationId);
     hydrateAvatarAvailability('organization', organizationId);
     setEventHandler($('#export-organization'), 'click', () => location.assign(`/api/organizations/${encodeURIComponent(S.organizationId)}/export`));

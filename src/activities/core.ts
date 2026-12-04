@@ -1,3 +1,4 @@
+import { prepareRelaySession, relayBrowser, relayPromptNote } from '../agent/relay-session.js';
 import { reviewedBy } from '../domain/sub-task-responses.js';
 import { applyComputer, isAnyProvider, isCloudProvider, isComputerless, machineShape, normalizeComputer, withoutCheckoutsIfComputerless, worldMachine } from '../domain/computer.js';
 import { computerlessApiKey, computerlessModelNeed, runsLoginCli } from '../agent/computerless.js';
@@ -4560,6 +4561,16 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           try { harnessWorld = (await timed('login-sandbox.ready', () => loginSandboxOpening!)).world; }
           catch (error) { throw capacityFailure(error) ?? error; }
         }
+        // Browsing through the task's person's computer (wiki features/browsing-relay): this turn's session for the proxy.
+        let relayNote = '';
+        if (!computerless && token && relayBrowser(profile.mcpConnections)) {
+          const warn = (error: unknown) => console.warn(`[relay] ${args.taskId}: no relay session this turn:`, error instanceof Error ? error.message : error);
+          try {
+            const session = await prepareRelaySession({ world, store, projectId: args.task.projectId, taskId: args.taskId, token, remote: remoteWorld });
+            session.written.catch(warn);
+            relayNote = relayPromptNote(session.mode);
+          } catch (error) { warn(error); }
+        }
         result = await runRuntimeTurn({ version: KARMAX_RUNTIME_PROTOCOL, input: {
           profile,
           world,
@@ -4569,7 +4580,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           deliveredMessages,
           fork,
           agent,
-          systemPrompt: systemPrompt + diskPromptNotice + skippedEnvNotice(skippedEnv) + (unreadyTools.length ? `\n\n${toolsUnavailableNotice(unreadyTools)}` : '') + (profile.mcpConnections?.some(id => id.startsWith('composio:')) ? '\nSelected app accounts (use list_connections and the connection tools; existing sharing permissions still apply): ' + profile.mcpConnections.filter(id => id.startsWith('composio:')).map(id => id.slice(9)).join(', ') : ''),
+          systemPrompt: systemPrompt + diskPromptNotice + relayNote + skippedEnvNotice(skippedEnv) + (unreadyTools.length ? `\n\n${toolsUnavailableNotice(unreadyTools)}` : '') + (profile.mcpConnections?.some(id => id.startsWith('composio:')) ? '\nSelected app accounts (use list_connections and the connection tools; existing sharing permissions still apply): ' + profile.mcpConnections.filter(id => id.startsWith('composio:')).map(id => id.slice(9)).join(', ') : ''),
           role: args.role,
           maxTurns: profile.maxTurns,
           ...(resolvedAuth ? { resolvedAuth } : {}),

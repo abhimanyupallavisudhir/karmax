@@ -53,6 +53,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { WebSocket as WebSocketClient, WebSocketServer } from 'ws';
+import { RelayHub } from './relay-hub.js';
 import type { Client } from '@temporalio/client';
 import { KarmaxApi, CapabilityError, NotFoundError, ValidationError } from '../platform/api.js';
 import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PushSubscriptionRecord, TaskRecord, TaskView, WorldProviderConnection } from '../domain/types.js';
@@ -332,6 +333,11 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/user\/connections(?:\/[^/]+)?$/.test(p)) return 'none';
   if (/^\/api\/user\/password-managers(?:\/[^/]+(?:\/items)?)?$/.test(p)) return 'none';
   if (/^\/api\/user\/cards(?:\/[^/]+)?$/.test(p)) return 'none';
+  // A person's browsing relay (wiki features/browsing-relay): theirs; only its
+  // owner (or their Avatār) decides a request for it — the handlers check.
+  if (p === '/api/user/relay' || /^\/api\/relay\/requests\/[^/]+\/(?:allow|deny)$/.test(p)) return 'none';
+  if (/^\/api\/tasks\/[^/]+\/relay\/requests$/.test(p)) return read ? 'task:read' : 'none';
+  if (/^\/api\/organizations\/[^/]+\/relay-settings$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   // A spend is decided by who decides its card: payment:write for an
   // organization's or project's, only its owner for a person's (the handler checks).
   if (/^\/api\/payments\/requests\/[^/]+\/(?:approve|deny|route)$/.test(p)
@@ -962,6 +968,8 @@ export class Gateway {
   private sessions = new Map<string, Session>();
   private passwordlessSession?: Promise<{ sid: string; session: Session }>;
   private closing = false;
+  /** Browsing relays and the task computers they serve (wiki features/browsing-relay). */
+  relayHub?: RelayHub;
   private terminalStarts = new Set<Promise<void>>();
   private terminalStops = new Set<() => Promise<void>>();
   private requestGuards = new WeakMap<http.IncomingMessage, () => Promise<void>>();
@@ -1773,6 +1781,31 @@ export class Gateway {
     return this.githubEventsIngest ??= new GithubEvents({ api: this.deps.api, store: this.deps.store, tokens: this.deps.tokens });
   }
 
+  /**
+   * Who opens a browsing-relay socket (wiki features/browsing-relay): a person
+   * for `/ws/relay` — their session, the CLI's or the desktop app's sign-in,
+   * never a task's token (an agent cannot turn a person's computer into its
+   * relay) — or a task's turn token for `/ws/relay/task`.
+   */
+  private async relayAdmission(req: http.IncomingMessage, url: URL): Promise<{ kind: 'relay'; userId: string } | { kind: 'task'; taskId: string; token: string } | undefined> {
+    if (!this.sameOriginRequest(req)) return undefined;
+    if (url.pathname === '/ws/relay') {
+      const auth = await this.auth(req);
+      if (!auth) return undefined;
+      // A person's own session token (not a task's): its human subject.
+      const record = auth.userId ? undefined : await this.deps.tokens.verify(auth.apiToken);
+      const userId = auth.userId ?? (record?.kind === 'human' && record.taskId === '*' ? record.humanSubject?.userId : undefined);
+      if (!userId || await this.deps.store.kvGet(`account-closed:${userId}`)) return undefined;
+      return { kind: 'relay', userId };
+    }
+    const header = req.headers.authorization;
+    const token = header?.startsWith('Bearer ') ? header.slice(7) : '';
+    if (!token || isAppBearer(token)) return undefined;
+    const record = await this.deps.tokens.verify(token);
+    if (!record?.taskId || record.kind !== 'agent') return undefined;
+    return { kind: 'task', taskId: record.taskId, token };
+  }
+
   private async upgradePrincipal(req: http.IncomingMessage, url: URL): Promise<string | undefined> {
     const preview = await this.previewTarget(req, url);
     if (preview) {
@@ -1821,16 +1854,39 @@ export class Gateway {
     const wssTerm = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
     const wssAction = new WebSocketServer({ noServer: true, maxPayload: 4096 });
     const wssPreview = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
+    // Browsing relays (wiki features/browsing-relay): a person's computer and
+    // each task's computer, paired by the hub. Frames carry at most 32 KB of data.
+    const wssRelay = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024, perMessageDeflate: false });
+    this.relayHub = new RelayHub({ store: this.deps.store, tokens: this.deps.tokens });
     let pendingUpgrades = 0;
     const socketCounts = new Map<string, number>();
     server.on('upgrade', (req, socket, head) => {
-      const total = wssEvents.clients.size + wssTerm.clients.size + wssAction.clients.size + wssPreview.clients.size;
+      const total = wssEvents.clients.size + wssTerm.clients.size + wssAction.clients.size + wssPreview.clients.size + wssRelay.clients.size;
       if (this.closing || this.deps.runtimeReady?.() === false || pendingUpgrades >= 64 || total + pendingUpgrades >= 1024) {
         socket.destroy(); return;
       }
       pendingUpgrades++;
       void (async () => {
         const url = new URL(req.url ?? '/', 'http://localhost');
+        if (url.pathname === '/ws/relay' || url.pathname === '/ws/relay/task') {
+          // Answered on the socket (a 4401 close says "sign in again"), so a relay never retries blindly.
+          const admitted = await withTimeout(this.relayAdmission(req, url), 5000).catch(() => undefined);
+          const principal = admitted ? (admitted.kind === 'relay' ? `relay:${admitted.userId}` : `relay-task:${admitted.taskId}`) : `relay-refused:${clientAddress(req)}`;
+          if (socket.destroyed || this.closing || (socketCounts.get(principal) ?? 0) >= (admitted ? 8 : 4)) { socket.destroy(); return; }
+          socketCounts.set(principal, (socketCounts.get(principal) ?? 0) + 1);
+          socket.once('close', () => {
+            const count = (socketCounts.get(principal) ?? 1) - 1;
+            if (count) socketCounts.set(principal, count); else socketCounts.delete(principal);
+          });
+          wssRelay.handleUpgrade(req, socket, head, (ws) => {
+            ws.on('error', () => {});
+            if (!admitted) { ws.close(4401, 'sign in to tavya'); return; }
+            if (admitted.kind === 'relay') this.relayHub!.acceptRelay(ws, admitted.userId,
+              async () => (await this.relayAdmission(req, url).catch(() => undefined))?.kind === 'relay');
+            else void this.relayHub!.acceptTask(ws, admitted.token, admitted.taskId).catch(() => { try { ws.close(1011, 'relay unavailable'); } catch {} });
+          });
+          return;
+        }
         const principal = await withTimeout(this.upgradePrincipal(req, url), 5000);
         if (!principal || socket.destroyed || this.closing || (socketCounts.get(principal) ?? 0) >= 32) { socket.destroy(); return; }
         const onPreviewOrigin = Boolean(configuredPreviewOrigin() && this.requestIsPreviewOrigin(req));
@@ -1927,9 +1983,11 @@ export class Gateway {
           // browser/test connection therefore used to wedge shutdown and leave
           // the Temporal worker/runtime installed. Close clients explicitly,
           // then force any remaining HTTP keep-alive sockets to drain.
-          for (const wss of [wssEvents, wssTerm, wssAction, wssPreview]) {
+          await this.relayHub?.close().catch(() => undefined);
+          for (const wss of [wssEvents, wssTerm, wssAction, wssPreview, wssRelay]) {
             for (const ws of wss.clients) ws.terminate();
           }
+          wssRelay.close();
           wssEvents.close();
           wssTerm.close();
           wssAction.close();
@@ -10543,6 +10601,9 @@ export class Gateway {
       if (userManager) return this.personalManagersRoute(req, res, method, url, callerIdentity, userManager);
       const userCards = p.match(/^\/api\/user\/cards(?:\/([^/]+))?$/);
       if (userCards) return this.personalCardsRoute(req, res, method, callerIdentity, userCards[1]);
+      if (p === '/api/user/relay' || /^\/api\/relay\/requests\/[^/]+\/(?:allow|deny)$/.test(p) || /^\/api\/tasks\/[^/]+\/relay\/requests$/.test(p)
+        || /^\/api\/organizations\/[^/]+\/relay-settings$/.test(p))
+        return this.relayRoute(req, res, method, p, callerIdentity, token, authRecord);
 
       // Git profiles: a person's development identity lives at /api/user/…;
       // organization profiles remain a distinct service/automation credential.
@@ -12380,6 +12441,113 @@ export class Gateway {
     if (await this.deps.store.kvGet(key)) return undefined;
     await this.deps.store.kvSet(key, String(Date.now()));
     return this.deps.api!.routePersonalSpend(request, card);
+  }
+
+  /**
+   * Browsing relays (wiki features/browsing-relay):
+   * - `GET|PATCH /api/user/relay`: a person's relay — whether it is online,
+   *   who it serves (widening needs them themself), its log, requests for it;
+   * - `GET|PUT /api/organizations/:id/relay-settings {allowed}`: the
+   *   organization's switch (organization:edit, the route checks);
+   * - `GET|POST /api/tasks/:id/relay/requests {owner, why?}`: a task asks
+   *   another person to let it use their relay (its own agent, or whoever may
+   *   edit it);
+   * - `POST /api/relay/requests/:id/allow {always?}` | `/deny`: only the
+   *   relay's owner, or the Avatār they chose, decides.
+   */
+  private async relayRoute(req: http.IncomingMessage, res: http.ServerResponse, method: string, p: string,
+    identity: CallerIdentity, token: string, authRecord: ScopedToken) {
+    const store = this.deps.store;
+    const relays = await import('../platform/relays.js');
+    const failed = (error: unknown) => this.json(res, error instanceof NotFoundError ? 404 : error instanceof CapabilityError ? 403 : 400,
+      { error: error instanceof Error ? error.message : String(error) });
+    const orgSettings = p.match(/^\/api\/organizations\/([^/]+)\/relay-settings$/);
+    if (orgSettings) {
+      const organizationId = orgSettings[1]!;
+      if (!(await store.getOrganization(organizationId))) return this.json(res, 404, { error: 'organization not found' });
+      if (method === 'PUT') {
+        const body = await this.body(req);
+        if (typeof body.allowed !== 'boolean') return this.json(res, 400, { error: 'allowed must be true or false' });
+        await relays.setOrganizationRelays(store, organizationId, body.allowed);
+        await store.appendAudit({ principalId: actorPrincipal(identity.actor), action: 'relay.organization-setting', scopeKey: `organization:${organizationId}`, detail: { allowed: body.allowed } });
+        void this.relayHub?.recheckAll();
+      } else if (method !== 'GET') return this.json(res, 405, { error: 'GET or PUT' });
+      return this.json(res, 200, { allowed: await relays.organizationAllowsRelays(store, organizationId),
+        canManage: (await this.deps.tokens.check(token, 'organization:edit', { organizationId })).ok });
+    }
+    const taskAsk = p.match(/^\/api\/tasks\/([^/]+)\/relay\/requests$/);
+    if (taskAsk) {
+      const taskId = taskAsk[1]!;
+      const task = await store.getTask(taskId);
+      if (!task) return this.json(res, 404, { error: 'task not found' });
+      // The tenant is the task's organization, named explicitly: a token of
+      // another organization is refused even where the authority cannot look
+      // the task's organization up itself (tenancy matrix).
+      const scope = { projectId: task.projectId, taskId, organizationId: (await store.getProject(task.projectId))?.organizationId ?? 'org_personal' };
+      if (method === 'GET') {
+        if (!(await this.deps.tokens.check(token, 'task:read', scope)).ok) return this.json(res, 404, { error: 'task not found' });
+        return this.json(res, 200, { requests: await relays.relayRequests(store, { taskId }) });
+      }
+      if (method !== 'POST') return this.json(res, 405, { error: 'GET or POST' });
+      const own = authRecord.kind === 'agent' && authRecord.taskId === taskId;
+      if (!own && !(await this.deps.tokens.check(token, 'task:edit', scope)).ok)
+        return this.json(res, 403, { error: 'only the task’s own agent, or someone who may edit it, asks for a relay for it' });
+      const body = await this.body(req);
+      try {
+        const answer = await this.deps.api!.requestRelay(taskId, { owner: typeof body.owner === 'string' ? body.owner : undefined,
+          why: typeof body.why === 'string' ? body.why.slice(0, 500) : undefined });
+        void this.relayHub?.recheckAll(taskId);
+        return this.json(res, 200, answer);
+      } catch (error) { return failed(error); }
+    }
+    const decide = p.match(/^\/api\/relay\/requests\/([^/]+)\/(allow|deny)$/);
+    if (decide) {
+      if (method !== 'POST') return this.json(res, 405, { error: 'POST' });
+      const body = await this.body(req);
+      try {
+        const request = await this.deps.api!.decideRelayRequest(authRecord, decide[1]!,
+          decide[2] === 'deny' ? (body.dismiss === true ? 'dismiss' : 'deny') : body.always === true ? 'always' : 'task');
+        void this.relayHub?.recheckAll(request.taskId);
+        return this.json(res, 200, request);
+      } catch (error) { return failed(error); }
+    }
+    // /api/user/relay
+    let userId: string;
+    try { userId = requireHumanSubject(identity).userId; }
+    catch { return this.json(res, 403, { error: 'a person (or an agent acting for one) is required' }); }
+    if (method === 'PATCH') {
+      const body = await this.body(req);
+      try { await relays.saveRelaySharing(store, userId, body.sharing, { person: identity.actor.kind === 'interactive-human' }); }
+      catch (error) { return failed(error); }
+      await store.appendAudit({ principalId: actorPrincipal(identity.actor), action: 'relay.sharing-updated', detail: { owner: userId } });
+      void this.relayHub?.recheckAll();
+    } else if (method !== 'GET') return this.json(res, 405, { error: 'GET or PATCH /api/user/relay' });
+    return this.json(res, 200, await this.relayView(userId));
+  }
+
+  /** What a person's profile shows of their relay. */
+  private async relayView(userId: string) {
+    const store = this.deps.store;
+    const relays = await import('../platform/relays.js');
+    const tasks = new Map<string, { num?: number; title?: string; projectId?: string } | undefined>();
+    const taskOf = async (taskId: string) => {
+      if (!tasks.has(taskId)) { const t = await store.getTask(taskId).catch(() => undefined); tasks.set(taskId, t ? { num: t.num ?? undefined, title: t.title, projectId: t.projectId } : undefined); }
+      return tasks.get(taskId);
+    };
+    const log = await Promise.all((await relays.relayLog(store, userId, 200)).map(async (entry) => {
+      const t = await taskOf(entry.taskId);
+      return { ...entry, ...(t?.num != null ? { taskNum: t.num } : {}), ...(t?.title ? { taskTitle: t.title } : {}) };
+    }));
+    const pending = await Promise.all((await relays.relayRequests(store, { owner: userId })).filter((r) => r.status === 'pending' && !r.dismissed)
+      .map(async (r) => {
+        const num = (await taskOf(r.taskId))?.num;
+        return { id: r.id, taskId: r.taskId, ...(num != null ? { taskNum: num } : {}),
+          requester: r.requester ? (await store.userDisplayName(r.requester)) ?? undefined : undefined, why: r.why, createdAt: r.createdAt };
+      }));
+    const settings = await relays.relaySettings(store, userId);
+    const peopleNames = Object.fromEntries(await Promise.all(Object.keys(settings.sharing.people ?? {})
+      .map(async (id) => [id, (await store.userDisplayName(id)) ?? 'Someone'] as const)));
+    return { relay: this.relayHub?.relayStatus(userId) ?? { online: false }, ...settings, peopleNames, log, requests: pending };
   }
 
   /**
