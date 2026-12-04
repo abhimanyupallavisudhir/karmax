@@ -26,6 +26,8 @@ import {
   ElicitationRefused, type ElicitAction, type ElicitAnswer, type ElicitContent, type Elicitation, type PersonOnlyReason,
 } from '../mcp/elicitation.js';
 import { elicitationPolicy, setElicitationPolicy, type ElicitationPolicy } from './elicitation-policy.js';
+import { avatarDecision, recordAvatarDecision, type AvatarDecision } from './avatar-decisions.js';
+import { decisionMaker, makerWords } from './decision-maker.js';
 
 export const ELICITATION_PREFIX = 'mcp-elicitation:';
 /** How long a tool call waits for the person before telling the agent "not done yet". */
@@ -59,7 +61,10 @@ export type ElicitationDeciders = { userId: string } | { capability: Capability;
 /** Who answers this time: one of the people it asks; the Avatār it was routed
  * to (`avatar:<id>` agents only); or the account's policy (`auto`), when an
  * agent other than the asking task's asks for it (`requestedBy`). */
-export type ElicitationDecider = { userId: string } | { avatarId: string } | { auto: true; requestedBy?: string };
+export type ElicitationDecider = { userId: string }
+  /** `taskId`: the task it decides in; `reason`: its one sentence (avatar-decisions.ts). */
+  | { avatarId: string; taskId?: string; reason?: unknown }
+  | { auto: true; requestedBy?: string };
 
 /** The principal recorded for an automatic answer. */
 export const AUTO_DECIDER = 'system:auto-approve';
@@ -110,6 +115,8 @@ export interface McpElicitation {
 export interface McpElicitationView {
   id: string; taskId: string; status: McpElicitation['status']; createdAt: number;
   source: ElicitationSource; tool?: string; mode: 'form' | 'url'; message: string;
+  /** The Avatār called in to decide it, as its card shows (avatar-decisions.ts). */
+  avatarDecision?: AvatarDecision;
   /** Form mode: the message-form source the console draws. */
   form?: string;
   /** URL mode: where the person is sent, and that page's host. */
@@ -231,6 +238,16 @@ export class McpElicitations {
     return this.wait(record, input.waitMs ?? this.deps.waitMs ?? ELICITATION_WAIT_MS, input.signal);
   }
 
+  /** An open card the Avatār it was routed to leaves to people (its "defer",
+   * or a call that ended without an answer: KarmaxApi.settleAvatarCalls):
+   * no longer routed, and its people told. Undefined once it is answered. */
+  async leaveToPeople(taskId: string, id: string): Promise<McpElicitation | undefined> {
+    const record = await this.get(taskId, id);
+    const next = record && await this.update(record, (r) => r.status === 'open' ? { ...r, route: undefined } : undefined);
+    if (next) await this.askPeople(next);
+    return next;
+  }
+
   /** Tell the people a card asks (For me, push). */
   private async askPeople(record: McpElicitation): Promise<void> {
     const recipients = await this.recipients(record).catch(() => [] as string[]);
@@ -334,7 +351,11 @@ export class McpElicitations {
     const may = open && reader ? await this.readerMay(record, reader) : undefined;
     const decidedAs = !record.decidedBy || record.status === 'expired' ? undefined
       : record.decidedBy === AUTO_DECIDER ? 'auto' as const : record.decidedBy.startsWith('avatar:') ? 'avatar' as const : 'person' as const;
+    // The Avatār called in for it (avatar-decisions.ts): deciding, what it decided, or that it left it to people.
+    const decision = await avatarDecision(this.deps.store, { taskId: record.taskId, requestId: record.id },
+      { open, ...(record.decidedBy ? { by: record.decidedBy } : {}), declined: record.status === 'declined' || record.status === 'cancelled' }).catch(() => undefined);
     return {
+      ...(decision ? { avatarDecision: decision } : {}),
       id: record.id, taskId: record.taskId, status: record.status, createdAt: record.createdAt, source: record.source,
       ...(record.tool ? { tool: record.tool } : {}), mode: record.request.mode, message: record.request.message,
       ...(record.request.mode === 'form' ? { form: elicitationFormSource(record.request.requestedSchema,
@@ -415,11 +436,20 @@ export class McpElicitations {
     return `${name ? `Avatār ${name}` : 'the project’s Avatār'} (or ${people})`;
   }
 
-  private async decisionText(by: string): Promise<string> {
+  /** What the Avatār called in for it decided, and why (avatar-decisions.ts). */
+  private async noteAvatar(who: ElicitationDecider, record: Pick<McpElicitation, 'taskId' | 'id'>, action: string): Promise<void> {
+    if (!('avatarId' in who) || !who.taskId) return;
+    await recordAvatarDecision(this.deps.store, { principal: `avatar:${who.avatarId}`, taskId: who.taskId, kind: 'agent' },
+      { taskId: record.taskId, requestId: record.id }, action, who.reason).catch(() => false);
+  }
+
+  private async decisionText(by: string, record?: Pick<McpElicitation, 'taskId' | 'id'>): Promise<string> {
     if (by === AUTO_DECIDER) return 'tavya (the account approves automatically)';
     if (by.startsWith('avatar:')) {
-      const name = (await this.deps.store.getAvatar(by.slice(7)).catch(() => undefined))?.name;
-      return name ? `Avatār ${name}` : 'The project’s Avatār';
+      // Called in for it: the task it decided in, and its reason.
+      const maker = await decisionMaker(this.deps.store, by, record && { taskId: record.taskId, requestId: record.id }).catch(() => undefined);
+      if (maker && maker.label !== 'an Avatār') return makerWords(maker);
+      return 'The project’s Avatār';
     }
     return (await this.deps.store.userDisplayName(by.replace(/^user:/, ''))) ?? 'The person';
   }
@@ -458,11 +488,11 @@ export class McpElicitations {
     }
     if (action === 'defer') {
       if (!('avatarId' in who)) throw new ElicitationError('Only the Avatār it was routed to can leave a request to people', 400);
-      const next = await this.update(record, (r) => r.status === 'open' ? { ...r, route: undefined } : undefined);
+      const next = await this.leaveToPeople(taskId, id);
       if (!next) throw new ElicitationError('This request was already answered', 409);
+      await this.noteAvatar(who, record, 'defer');
       await this.deps.store.appendAudit({ principalId: `avatar:${who.avatarId}`, action: 'mcp.elicitation.defer', scopeKey: record.organizationId,
         detail: { taskId, elicitationId: id, connectionId: record.source.connectionId } });
-      await this.askPeople(next);
       return this.view(next);
     }
     if (!['accept', 'decline', 'cancel'].includes(action)) throw new ElicitationError('action must be accept, decline or cancel', 400);
@@ -497,6 +527,7 @@ export class McpElicitations {
     const status = action === 'accept' ? 'accepted' as const : action === 'decline' ? 'declined' as const : 'cancelled' as const;
     const next = await this.update(record, (r) => r.status === 'open' ? { ...r, status, decidedBy: by, decidedAt: Date.now() } : undefined);
     if (!next) { await this.forget(record.id); throw new ElicitationError('This request was already answered', 409); }
+    await this.noteAvatar(who, record, action);
     const schema = record.request.mode === 'form' ? record.request.requestedSchema : undefined;
     const policy = 'auto' in who ? await this.policyOf(record.source) : undefined;
     // Who or what decided, and the names of the fields only — never their values.
@@ -514,7 +545,7 @@ export class McpElicitations {
   }
 
   private async answeredText(record: McpElicitation, action: ElicitAction, by: string): Promise<string> {
-    const who = await this.decisionText(by);
+    const who = await this.decisionText(by, record);
     const call = record.tool ? `${record.tool} on ${record.source.label}` : `the ${record.source.label} call`;
     const asked = quoted(record.request.message);
     if (action === 'accept') return record.request.mode === 'url'

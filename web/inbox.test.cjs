@@ -75,8 +75,8 @@ ok(inboxRowLabel(item('9', 'review-requested', true)) === 'review requested', 'a
 ok(urgencyRank('critical') > urgencyRank('high') && urgencyRank('high') > urgencyRank('normal')
   && urgencyRank('normal') > urgencyRank('low'), 'the levels rank in order');
 ok(urgencyRank('nonsense') === urgencyRank('normal'), 'an unknown level reads as normal, not as the floor');
-ok(urgencyChip('low').includes('low priority'), 'low priority has an accessible label');
-ok(urgencyChip('invalid').includes('normal priority'), 'unknown priority safely defaults to normal');
+ok(urgencyChip('low').includes('aria-label="low urgency"'), 'low urgency has an accessible label (urgency, not the task’s priority)');
+ok(urgencyChip('invalid').includes('normal urgency'), 'unknown urgency safely defaults to normal');
 
 // Asks that are not a task's head For me, most urgent first.
 const notice = (id, extra) => ({ id, kind: 'approval-requested', unread: true, actionable: true, urgency: 'normal', organizationId: 'o1', createdAt: 1, ...extra });

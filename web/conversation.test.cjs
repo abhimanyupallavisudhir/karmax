@@ -65,7 +65,7 @@ global.S = {
 };
 
 global.DEFAULT_EXPLANATION_SETTINGS = { model: 'google/gemini-3.6-flash' };
-for (const fn of ['wikiMarkdownCodeRanges', 'wikiRefMatches', 'wikiRefHref', 'withWikiRefLinks', 'safeHref', 'attachmentUrl', 'formatAttachmentBytes', 'renderMessageFiles', 'conversationTextKey', 'unreadTurns', 'stepTurn', 'stepKey', 'conversationEntries', 'entryMessageId', 'bookmarkOf', 'bookmarkedBy', 'bookmarkMark', 'conversationBookmarks', 'bookmarkNavHtml', 'withRolePrompt', 'conversationTime', 'conversationTimeHtml', 'worldFileTarget', 'fileTargetQuery', 'taskFileAddress', 'worldFileHref', 'worldWikiHref', 'worldFileAnchor', 'wikiRoute', 'decodeMarkdownAttribute', 'citedFileRaw', 'taskProjectId', 'taskLinkKey', 'taskLinkWriter', 'taskLinkHref', 'messageLinkWriter', 'withTaskLinks', 'renderConversationText', 'plainWithFormBlocks', 'annotateWorldFileLinks', 'renderAgentMessageBody', 'renderWaitDetail', 'explanationModelLabel', 'explanationsEnabled', 'texToggleHtml', 'hasMath', 'plainError', 'permissionSentence', 'plainTaskError', 'toolsDidNotStart', 'storageFull', 'namedPlaces', 'setupFixes', 'setupFix', 'setupFixHtml', 'fixesHtml', 'addLoginFix', 'addAccountHref', 'providerBillingFix', 'reportErrorHtml', 'taskErrorHtml', 'explainMessageAffordance', 'sharedConversation', 'participantLabelOf', 'messageOrigin', 'messageSpeaker', 'recipientLabel', 'recipientsHtml', 'formEntryKey', 'formContext', 'withMessageForms', 'waitDismissHtml', 'todoDismissTip', 'renderConversationEntry']) eval(extractFn(fn));
+for (const fn of ['wikiMarkdownCodeRanges', 'wikiRefMatches', 'wikiRefHref', 'withWikiRefLinks', 'safeHref', 'attachmentUrl', 'formatAttachmentBytes', 'renderMessageFiles', 'conversationTextKey', 'unreadTurns', 'stepTurn', 'stepKey', 'conversationEntries', 'entryMessageId', 'bookmarkOf', 'bookmarkedBy', 'bookmarkMark', 'conversationBookmarks', 'bookmarkNavHtml', 'withRolePrompt', 'conversationTime', 'conversationTimeHtml', 'worldFileTarget', 'fileTargetQuery', 'taskFileAddress', 'worldFileHref', 'worldWikiHref', 'worldFileAnchor', 'wikiRoute', 'decodeMarkdownAttribute', 'citedFileRaw', 'taskProjectId', 'taskLinkKey', 'taskLinkWriter', 'taskLinkHref', 'messageLinkWriter', 'withTaskLinks', 'renderConversationText', 'plainWithFormBlocks', 'annotateWorldFileLinks', 'renderAgentMessageBody', 'renderWaitDetail', 'explanationModelLabel', 'explanationsEnabled', 'texToggleHtml', 'hasMath', 'plainError', 'permissionSentence', 'plainTaskError', 'toolsDidNotStart', 'storageFull', 'namedPlaces', 'setupFixes', 'setupFix', 'setupFixHtml', 'fixesHtml', 'addLoginFix', 'addAccountHref', 'providerBillingFix', 'reportErrorHtml', 'taskErrorHtml', 'explainMessageAffordance', 'sharedConversation', 'participantLabelOf', 'messageOrigin', 'messageSpeaker', 'recipientLabel', 'recipientsHtml', 'formEntryKey', 'formContext', 'askClosedHtml', 'withMessageForms', 'waitDismissHtml', 'todoDismissTip', 'renderConversationEntry']) eval(extractFn(fn));
 
 let pass = 0;
 let fail = 0;
@@ -100,7 +100,7 @@ ok(!html.includes('need not text-match'), 'the linked workflow transcript copy i
 ok(entries.find((e) => e.activity?.id === 'reply')?.messageId === 'a1', 'an answer drawn from its step stands for its transcript message');
 ok(!entries.find((e) => e.activity?.id === 'cmd')?.messageId, 'a step that is no message is not bookmarkable');
 global.ICON.bookmark = '<svg data-icon="bookmark"></svg>';
-global.BOOKMARK_TIP = 'Bookmark';
+global.conceptText = () => 'pins it for everyone on this task';
 const markView = { taskId: 'task-1', mayBookmark: true, bookmarks: [{ messageId: 'a1', role: 'do', at: 2, createdByLabel: 'Ann' }] };
 const marked = entries.map((entry) => renderConversationEntry(entry, markView)).join('');
 ok(/class="msg agent bookmarked" data-message-id="a1"/.test(marked), 'the bookmarked answer carries its mark and its message id');
@@ -294,6 +294,7 @@ ok(ordered.join(',') === 'm0,a1,u1,a2', 'sequence-numbered replies sort after th
 
 // Forking addresses the conversation being viewed, including completed agents
 // and sessions without a native CLI/config home.
+eval(extractFn('avatarDecisionHtml'));
 for (const fn of ['reviewActionBtn', 'isReviewTile', 'reviewTileKind', 'reviewTile']) eval(extractFn(fn));
 eval(extractFn('conversationReviewInfo'));
 eval(extractFn('conversationError'));

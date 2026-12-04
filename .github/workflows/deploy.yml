@@ -230,7 +230,15 @@ jobs:
           CANARY_MODE: ${{ inputs.canary || 'due' }}
           CANARY_INTERVAL_MINUTES: ${{ vars.CANARY_INTERVAL_MINUTES }}
           CANARY_RETRY_MINUTES: ${{ vars.CANARY_RETRY_MINUTES }}
-        run: node scripts/canary/due.mjs
+        # This file is master's newest, but the checkout is the deployed commit,
+        # which a workflow_run or dispatch may name from before the canary existed.
+        run: |
+          if [ ! -f scripts/canary/due.mjs ]; then
+            echo "::notice title=No canary::${DEPLOY_SHA:0:12} predates the canary, so it has none to run"
+            echo 'due=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          node scripts/canary/due.mjs
 
       - name: Install the canary's browser driver
         if: ${{ steps.due.outputs.due == 'true' }}

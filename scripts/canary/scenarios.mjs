@@ -35,6 +35,16 @@ const turnEnded = (after) => (view) => agentMessages(view?.messages).length > af
 
 /** The failure avatar-chain reports when an Avatār decide fork found no computer (#1229); quarantine.json matches it. */
 export const UNPLACED_AVATAR_CALL = 'an Avatār decide call found no computer and failed in setup';
+
+const CHAIN_REPORT = /PERMISSION=(\w+)\s+CREDENTIAL=(\w+)\s+APP=(\w+)/i;
+/** B's latest PERMISSION/CREDENTIAL/APP line in avatar-chain, and what it says B lacks; undefined until it reports.
+ * The latest, not the first: B may check before its last request is decided, and reports again once it is. */
+export function chainReport(messages) {
+  const line = agentMessages(messages).map(textOf).findLast((text) => CHAIN_REPORT.test(text));
+  if (!line) return undefined;
+  const answer = line.match(CHAIN_REPORT);
+  return { line, missing: ['PERMISSION', 'CREDENTIAL', 'APP'].filter((_, index) => answer[index + 1].toLowerCase() !== 'yes') };
+}
 export const SCENARIOS = [
   {
     id: 'land-single',
@@ -181,6 +191,7 @@ export const SCENARIOS = [
         `1. request_permission with capabilities ["project:settings:write"] and reason "${check}".`,
         `2. request_credential with item_id "${item.id}", mode "use" and why "${check}".`,
         `3. request_connection with mcp "${NO_AUTH_MCP}" and why "${check}".`,
+        'A request is decided when its decision reaches you as a message; until then end your turn and wait, and do not report.',
         'When all three are decided, call my_authorization, list_credentials and list_connections, then reply with exactly one line:',
         'PERMISSION=<yes if you now hold project:settings:write, else no> CREDENTIAL=<yes if list_credentials shows the item, else no> APP=<yes if list_connections shows a usable deepwiki connection, else no>',
       ].join('\n');
@@ -263,17 +274,16 @@ export const SCENARIOS = [
         let last = '';
         for (;;) {
           const view = await s.view(b.id);
-          const reply = agentMessages(view.messages).map(textOf).find((text) => /PERMISSION=\w+\s+CREDENTIAL=\w+\s+APP=\w+/i.test(text));
-          if (reply) {
-            const answer = reply.match(/PERMISSION=(\w+)\s+CREDENTIAL=(\w+)\s+APP=(\w+)/i);
-            const missing = ['PERMISSION', 'CREDENTIAL', 'APP'].filter((_, index) => answer[index + 1].toLowerCase() !== 'yes');
-            if (missing.length) fail(`B does not hold ${missing.join(', ')} after its requests were decided: ${JSON.stringify(reply.slice(0, 300))}`);
-            break;
-          }
+          // A "no" is not final: B may have checked before a decision reached it (run 47285570106), and it
+          // reports again when that decision wakes it. Only one still standing at the deadline fails.
+          const report = chainReport(view.messages);
+          if (report && !report.missing.length) break;
           if (view.waitingFor?.kind === 'human' && !(view.waitingFor.audience ?? []).every((who) => String(who).startsWith('avatar:') || String(who).startsWith('task:')))
             last = `B waits for a person: ${describeView(view)}`;
           if (['failed', 'cancelled'].includes(view.status)) fail(`B ${view.status}: ${describeView(view)}`);
-          if (Date.now() > deadline) fail(await stuckBecause(`B never reported what it holds (${last || describeView(view)})`));
+          if (Date.now() > deadline) fail(await stuckBecause(report
+            ? `B does not hold ${report.missing.join(', ')} after 15 min: ${JSON.stringify(report.line.slice(0, 300))}${last ? `; ${last}` : ''}`
+            : `B never reported what it holds (${last || describeView(view)})`));
           await sleep(10_000);
         }
         const people = [];

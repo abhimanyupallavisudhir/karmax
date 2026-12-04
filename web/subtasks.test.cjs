@@ -34,6 +34,7 @@ global.pipeline = (v) => `<i class="test-pipeline">${esc(v.stage || 'setup')}</i
 global.PARKED_WAITS = new Set(['timer', 'job', 'subtask', 'collaboration', 'parent']);
 global.waitDeadline = () => '4:00 PM';
 global.taskUrl = (id, rec) => `/acme/web/tasks/${rec?.num ?? id}`;
+Object.assign(global, require('../tests/helpers/console-glossary.cjs')());
 
 // The real stage vocabulary, not a stub: a child must read exactly as it does in
 // the task list and on its own page.

@@ -6442,7 +6442,8 @@ export class Store {
     // A question a person put aside ("Not now", wiki features/task-todos): off
     // For me, and kept off while the task waits on that same ask; asked again
     // (another question or deadline), it is an ask again.
-    if (ev.type === 'ask.dismissed') {
+    // …and one its asker withdrew or replaced (KarmaxApi.withdrawAsk): asks nobody now.
+    if (ev.type === 'ask.dismissed' || ev.type === 'ask.withdrawn') {
       if (ev.payload.wait) (await this.deleteInbox("taskId=? AND kind='escalated'", [task.id]));
       return;
     }
@@ -7591,7 +7592,9 @@ export class Store {
       // turn's session checkpoint and journal.
       for (const value of [`session:${taskId}:`, `sessionmeta:${taskId}:`, `turnsession:${taskId}#`, `turnsession:${taskId}:`, `turnresult:${taskId}:`, `task-create:${taskId}:`,
         `turnend:${taskId}:`, `view-conversation:${taskId}:`, `view-publication-fence:${taskId}:`, `resource-checkpoint:${taskId}:`, `resource-stamp:${taskId}:`, `resource-changes:${taskId}:`,
-        `secretref:${taskId}:`]) await this.kvDeletePrefix(value);
+        `secretref:${taskId}:`,
+        // An Avatār called in to decide its requests (src/platform/avatar-decisions.ts).
+        `avatar-decision:${taskId}:`]) await this.kvDeletePrefix(value);
     }
   
     });

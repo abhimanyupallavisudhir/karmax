@@ -4,7 +4,7 @@ import { canaryDue } from '../scripts/canary/due.mjs';
 // @ts-expect-error plain ESM script without types
 import { markdownReport, summarize } from '../scripts/canary/lib.mjs';
 // @ts-expect-error plain ESM script without types
-import { SCENARIOS, UNPLACED_AVATAR_CALL } from '../scripts/canary/scenarios.mjs';
+import { SCENARIOS, UNPLACED_AVATAR_CALL, chainReport } from '../scripts/canary/scenarios.mjs';
 // @ts-expect-error plain ESM script without types
 import { readQuarantine } from '../scripts/canary/canary.mjs';
 
@@ -94,6 +94,19 @@ describe('the canary report', () => {
       expect(entry.reason && entry.since).toBeTruthy();
     }
     if (entries['avatar-chain']) expect(entries['avatar-chain'].when).toBe(UNPLACED_AVATAR_CALL);
+  });
+
+  // Run 47285570106: B replied APP=no while its app request was still open; the Avatār approved it seconds later,
+  // and B, woken by that, would have reported again. The step judged B's first line and failed.
+  it('judges what B holds by its latest report, not its first', () => {
+    const said = (...texts: string[]) => texts.map((text) => ({ role: 'agent', text }));
+    expect(chainReport(said('Waiting on the Avatār\'s decision.'))).toBeUndefined();
+    const early = chainReport(said('PERMISSION=yes CREDENTIAL=yes APP=no\n\nThe DeepWiki connection request is still open'));
+    expect(early).toMatchObject({ missing: ['APP'] });
+    expect(early.line).toContain('APP=no');
+    const later = chainReport([...said('PERMISSION=yes CREDENTIAL=yes APP=no'), { role: 'user', text: 'mcp.deepwiki.com is connected.' },
+      ...said('PERMISSION=yes CREDENTIAL=yes APP=yes')]);
+    expect(later).toMatchObject({ missing: [] });
   });
 
   it('has a scenario for every class the owner asked for, each naming what it would have caught', () => {
