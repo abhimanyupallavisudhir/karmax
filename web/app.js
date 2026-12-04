@@ -9062,7 +9062,7 @@ const rowAnswering = new Set(); // request ids whose answer is on its way
 const rowAnswered = new Set(); // and answered: gone from the row before its reload says so
 function rowDecisionKey(t) { return `${t.lastView?.pendingDecisions ?? ''}:${rowAskVersions.get(t.id) ?? 0}:${rowAskEpoch}`; }
 // (`avatar.decision-called|missing`: an Avatār called in to decide one of its requests, or it left one to people, src/platform/avatar-decisions.ts.)
-const ROW_ASK_EVENT = /\.approval-(?:requested|resolved|dismissed)$|^connection\.(?:requested|resolved|updated|dismissed)$|^avatar\.decision-(?:called|ended)$/;
+const ROW_ASK_EVENT = /\.approval-(?:requested|resolved|dismissed)$|^connection\.(?:requested|resolved|updated|dismissed)$|^avatar\.decision-(?:called|missing)$/;
 function noteRowAskEvent(ev) {
   if (ev.taskId && ROW_ASK_EVENT.test(ev.type || '')) rowAskVersions.set(ev.taskId, (rowAskVersions.get(ev.taskId) ?? 0) + 1);
 }

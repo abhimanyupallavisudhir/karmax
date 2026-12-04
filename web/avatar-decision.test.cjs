@@ -82,6 +82,6 @@ test('every request card and list shows it, and open pages re-read when it is ca
   for (const name of ['credentialRequestRows', 'permissionRequestRows', 'authorizationRequestRows', 'approvalBannerHtml', 'connectionRows',
     'elicitationRouteChip', 'reviewActionBtn', 'todoItemHtml', 'rowAskHtml'])
     assert.match(fn(name), /avatarDecisionHtml\(/, `${name} shows the Avatār at work`);
-  assert.match(app, /'avatar\.decision-called', 'avatar\.decision-ended'/);
-  assert.ok(app.includes('|^avatar\\.decision-(?:called|ended)$/'), 'For me rows reload on them');
+  assert.match(app, /'avatar\.decision-called', 'avatar\.decision-missing'/);
+  assert.ok(app.includes('|^avatar\\.decision-(?:called|missing)$/'), 'For me rows reload on them');
 });
