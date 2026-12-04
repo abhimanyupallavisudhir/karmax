@@ -56,4 +56,15 @@ describe('mock agent message visibility (mirrors real adapters)', () => {
     expect(asSystem.completedSummary).toContain('no directives');
     void asUser;
   });
+
+  // software-dev-setup-notices-v1 records tavya's setup warning as a user-role
+  // notice after the prompt. A real agent reads both; the mock must still act
+  // on the prompt, not on the notice (github-pr-pipeline "corrects a missing base").
+  it("acts on the prompt, not on tavya's setup notice that follows it", async () => {
+    const { writes } = await run([
+      { id: 'prompt', role: 'user', text: '@write ok.txt :: hi', ts: 0 },
+      { id: 'branch-warning-1', role: 'user', text: 'Setup warning: Base and target branch changed to "main"', ts: 1 },
+    ]);
+    expect(writes).toEqual(['ok.txt']);
+  });
 });

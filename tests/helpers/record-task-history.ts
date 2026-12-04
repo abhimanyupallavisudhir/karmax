@@ -14,6 +14,10 @@
  * resource-review (softwareDev or justDo): a Do turn opens its proposal, Review
  * begins (with resource review) and a person confirms; recorded once
  * settlement has run.
+ * landing-hold: an agent-created task (a live creator Review step) whose
+ * landing fails on GitHub three times, is held on a person, retried by
+ * Confirm, held again on a draft pull request, sent back to Do by a
+ * follow-up, and held there again.
  */
 import fs from 'node:fs';
 import { ApplicationFailure } from '@temporalio/common';
@@ -46,8 +50,12 @@ const common: StubActivities = {
   }, releaseMerge: async () => {}, cancelMerge: async () => {},
   mergeQueuePosition: async () => ({ position: 2, total: 3 }),
   finalizeMergeActivity: async () => ({ merged: false, conflict: 'CONFLICT (content): Merge conflict in index.js' }),
-  mergeGithubPrs: async () => ({ status: 'needs-revision', prs, detail: 'CI failed on the same head.',
-    repair: { kind: 'ci', preserveAuthorization: true, fingerprint: 'test/repo#1:abc:ci' } }),
+  mergeGithubPrs: async () => scenario === 'landing-hold'
+    ? count('mergeGithubPrs') <= 3
+      ? { status: 'retryable-error', prs, detail: 'GitHub could not be inspected or updated: GitHub Actions API request failed (502): Server Error' }
+      : { status: 'needs-human', prs, detail: 'Pull request test/repo#1 is a draft. Mark it ready for review on GitHub and retry, send it back to Do, or cancel it.' }
+    : { status: 'needs-revision', prs, detail: 'CI failed on the same head.',
+      repair: { kind: 'ci', preserveAuthorization: true, fingerprint: 'test/repo#1:abc:ci' } },
 };
 let turns = 0;
 const replies = (i: number) => `Reply ${i}. ${'r'.repeat(200)}`;
@@ -56,8 +64,12 @@ const review: StubActivities = scenario !== 'resource-review' ? {} : {
   cleanCheckoutHeads: async () => undefined,
   integratePublishedResources: async () => [],
 };
+// A landing that resumes past Review: its pull request is already proposed.
+const landingHold: StubActivities = scenario !== 'landing-hold' ? {} : {
+  proposeUpstream: async () => ({ prs, pending: [] }),
+};
 const counted = Object.fromEntries(Object.entries({
-  ...common, ...review,
+  ...common, ...review, ...landingHold,
   runAgentTurn: async () => {
     if (scenario === 'turn-failed') throw ApplicationFailure.nonRetryable('agent refused the task', 'agent-error');
     if (scenario === 'infra-retry') throw ApplicationFailure.retryable('fetch failed', 'agent-infra');
@@ -88,6 +100,11 @@ const inputs: Record<string, unknown> = {
     project: { repos: ['/fixture'] }, resolveAgentEnabled: false },
   'resource-review': { taskId: workflowId, projectId: 'fixture', title: 'Resource review fixture', prompt: 'Work',
     project: { repos: ['/fixture'] }, resourceCandidateReview: true },
+  'landing-hold': { taskId: workflowId, projectId: 'fixture', title: 'Landing hold fixture', prompt: '',
+    project: { repos: ['/fixture'], remote: 'pr' }, githubPollMs: 200,
+    confirm: { layers: [{ kind: 'agent', provider: 'mock', resumeFrom: { taskId: 'creator-fixture', role: 'do' }, live: true }] },
+    recovery: { resumeStage: 'merge', messages: [], prs, world,
+      landing: { authorization: 'authorized', validation: 'pending', provider: 'admitting', authorizedHeads: { 'test/repo#1': 'abc' } } } },
   long: { taskId: workflowId, projectId: 'fixture', title: 'Long task', prompt: `Start. ${'p'.repeat(500)}`,
     project: { repos: ['/fixture'], remote: 'pr' } },
 };
@@ -109,7 +126,9 @@ try {
       if (missing) throw new Error(`${scenario}: no stub for ${missing.activityType?.name}`);
       if (Date.now() - started > 300_000) {
         const pending = (await handle.describe()).raw.pendingActivities ?? [];
-        throw new Error(`${scenario}: timed out; pending ${JSON.stringify(pending.map((a: any) => [a.activityType?.name, a.lastFailure?.message]))}`);
+        const view: any = await handle.query('view').catch(() => undefined);
+        throw new Error(`${scenario}: timed out; pending ${JSON.stringify(pending.map((a: any) => [a.activityType?.name, a.lastFailure?.message]))}`
+          + `; at ${view?.stage}/${view?.status} waiting ${JSON.stringify(view?.waitingFor)}; calls ${JSON.stringify([...calls])}`);
       }
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
@@ -132,6 +151,17 @@ try {
       return view.stage === 'review' && view.status === 'waiting'; });
     await handle.signal('confirm');
     await wait(() => count('settleResourceReview') >= 1);
+  } else if (scenario === 'landing-hold') {
+    const held = async () => { const view: any = await handle.query('view');
+      return view.stage === 'merge' && view.waitingFor?.kind === 'human'; };
+    await wait(held);
+    await handle.signal('confirm');
+    await wait(() => count('mergeGithubPrs') >= 4);
+    await wait(held);
+    // The follow-up returns it to Do, which (recovered past its turn) lands again.
+    await handle.signal('followUp', { id: 'u1', role: 'user', text: 'Mark it ready and open it again', ts: 1 });
+    await wait(() => count('mergeGithubPrs') >= 5);
+    await wait(held);
   } else await wait(until[scenario]!);
   if (scenario === 'subtask-barrier') {
     // A follow-up wakes the barrier, so the parked wait is followed by events

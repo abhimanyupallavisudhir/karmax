@@ -7,7 +7,7 @@ import { git, gitOrThrow, ensureIdentity } from '../src/world/git.js';
 import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
 import { GithubPrApi, githubSlug, taskIdOfBranch, pullRequestWebhookEvent, reconcilePullRequestView, upstreamPullRequestUrl } from '../src/integrations/github-pr.js';
-import { GithubActionsApiError } from '../src/integrations/github-actions.js';
+import { GithubActionsApi, GithubActionsApiError } from '../src/integrations/github-actions.js';
 import type { TaskPullRequest } from '../src/domain/types.js';
 import { ensureProjectWikiRepository } from '../src/wiki/repository.js';
 import { GitProfiles, userGitScope } from '../src/autonomy/git-profiles.js';
@@ -994,6 +994,171 @@ describe('GitHub-authoritative merge activity', () => {
         detail: expect.stringMatching(/conflicts with its target/i),
       });
     expect(methods).not.toContain('PUT');
+  });
+
+  // #1214 (2026-12-04): its CI failed on a type error in its own new test
+  // file, but GitHub answered 502 to every listing of the run's jobs in pages
+  // of 100, so inspection failed four times and the owner was asked "GitHub
+  // failed 3 consecutive times". With smaller pages the failure is its own,
+  // and goes to its agent as a repair.
+  it('sends an own type error to the agent when GitHub cannot list the run\'s jobs in large pages (#1214)', async () => {
+    const jobs = [
+      { id: 1001, name: 'deploy artifacts', conclusion: 'success', step: 'Publish the release image' },
+      { id: 1002, name: 'workflows + typecheck', conclusion: 'failure', step: 'Run npm run typecheck' },
+      ...Array.from({ length: 9 }, (_, index) => ({ id: 1010 + index, name: `tests ${index + 1}/11`, conclusion: 'success', step: 'Run npm test' })),
+    ].map((job) => ({ id: job.id, run_id: 42, run_attempt: 1, head_sha: 'own-head', name: job.name, status: 'completed',
+      conclusion: job.conclusion, html_url: `https://github.com/${SLUG}/actions/runs/42/job/${job.id}`,
+      started_at: '2026-12-04T00:26:29Z', completed_at: '2026-12-04T00:27:59Z',
+      steps: [{ number: 9, name: job.step, status: 'completed', conclusion: job.conclusion }] }));
+    const run = { id: 42, name: 'CI', workflow_id: 7, run_number: 3623, run_attempt: 1, event: 'pull_request', status: 'completed',
+      conclusion: 'failure', head_branch: 'tavya/task_own', head_sha: 'own-head', html_url: `https://github.com/${SLUG}/actions/runs/42`,
+      created_at: '2026-12-04T00:26:24Z', updated_at: '2026-12-04T00:52:39Z' };
+    const jobPages: number[] = [];
+    const fetcher = (async (input: string | URL | Request, init: RequestInit = {}) => {
+      const url = new URL(String(input));
+      const body = init.body ? JSON.parse(String(init.body)) : {};
+      const method = init.method ?? 'GET';
+      if (method === 'GET' && url.pathname.endsWith('/pulls/94')) return Response.json({
+        number: 94, node_id: 'PR_own', html_url: 'https://github.test/acme/widgets/pull/94', state: 'open',
+        merged: false, head: { ref: 'tavya/task_own', sha: 'own-head' }, base: { ref: 'main' },
+      });
+      if (url.pathname.includes('/compare/')) {
+        const [base] = decodeURIComponent(url.pathname.split('/compare/')[1]!).split('...');
+        return Response.json(base === 'own-head' ? { ahead_by: 0, behind_by: 0, files: [] }
+          : { ahead_by: 1, behind_by: 0, files: [{ filename: 'tests/authz-properties.test.ts' }] });
+      }
+      if (url.pathname === '/graphql' && String(body.query).includes('PullRequestReadiness'))
+        return Response.json({ data: { repository: { pullRequest: {
+          id: 'PR_own', url: 'https://github.test/acme/widgets/pull/94', state: 'OPEN', isDraft: false,
+          merged: false, headRefOid: 'own-head', baseRefOid: 'main-base', viewerCanEnableAutoMerge: false,
+          viewerCanMergeAsAdmin: false, mergeable: 'MERGEABLE', mergeStateStatus: 'UNSTABLE',
+          statusCheckRollup: { state: 'FAILURE', contexts: { nodes: [{
+            __typename: 'CheckRun', name: 'workflows + typecheck', status: 'COMPLETED', conclusion: 'FAILURE',
+            detailsUrl: `https://github.com/${SLUG}/actions/runs/42/job/1002`,
+          }] } },
+        } } } });
+      if (method === 'GET' && /\/check-runs\/\d+/.test(url.pathname)) return Response.json(url.pathname.endsWith('/annotations') ? [] : { output: {} });
+      // GitHub Actions, as it answered for karmax run 47236225432.
+      if (url.pathname === `/repos/${SLUG}/actions/runs/42`) return Response.json(run);
+      if (url.pathname === `/repos/${SLUG}/actions/runs/42/artifacts`) return Response.json({ total_count: 0, artifacts: [] });
+      if (url.pathname === `/repos/${SLUG}/actions/runs/42/jobs`) {
+        const perPage = Number(url.searchParams.get('per_page'));
+        jobPages.push(perPage);
+        if (perPage > 5) return Response.json({ message: 'Server Error' }, { status: 502 });
+        const page = Number(url.searchParams.get('page'));
+        return Response.json({ total_count: jobs.length, jobs: jobs.slice((page - 1) * perPage, page * perPage) });
+      }
+      if (url.pathname === `/repos/${SLUG}/actions/jobs/1002/logs`) return new Response(
+        "tests/authz-properties.test.ts(730,8): error TS2339: Property 'skipIf' does not exist on type 'TypedChainableFunction'.\n##[error]Process completed with exit code 2.\n");
+      if (url.pathname.endsWith('/actions/workflows/7/runs')) return Response.json(url.searchParams.get('event') === 'push'
+        ? { total_count: 0, workflow_runs: [] } : { total_count: 1, workflow_runs: [run] });
+      return Response.json({ message: `unexpected ${method} ${url.pathname}` }, { status: 404 });
+    }) as typeof fetch;
+    const actions = new GithubActionsApi('installation-token', { apiBase: 'https://api.github.test', fetch: fetcher, sleep: async () => {} });
+    const app = {
+      activeUserAccountId: () => 'owner-account',
+      repositoryPermission: async () => ({ slug: SLUG, permission: 'write', canMerge: true }),
+      userAccessToken: async () => 'owner-token',
+      installationToken: async () => 'installation-token',
+      actions: () => actions,
+    };
+    const core = await coreFor({ options: { apiBase: 'https://api.github.test', fetch: fetcher } }, app);
+    (await core.store.claimPersonalOrganization('owner'));
+    const project = (await core.store.createProject('Own type error', { landingAuthority: 'auto' }));
+    const connection = (await core.store.upsertGitConnection({ organizationId: project.organizationId!, provider: 'github',
+      installationId: 'own', accountLogin: 'acme', accountType: 'Organization' }));
+    const repository = (await core.store.upsertRepository({ organizationId: project.organizationId!, provider: 'github',
+      providerId: 'own-repo', owner: 'acme', name: 'widgets', sshUrl: REMOTE, defaultBranch: 'main',
+      private: true, gitConnectionId: connection.id }));
+    (await core.store.attachProjectRepository({ projectId: project.id, repositoryId: repository.id }));
+    const task = (await core.store.createTask({ projectId: project.id, title: 'Own type error', workflow: 'software-dev',
+      workflowVersion: '1.29.0', params: { prompt: 'x', _githubAccountId: 'owner-account' },
+      createdBy: { kind: 'user', userId: 'owner' } }));
+    const handle = { id: task.id, kind: 'worktree', branch: 'tavya/task_own', base: 'main', repo: tmp, root: tmp } as any;
+    const refs: TaskPullRequest[] = [{ repo: 'widgets', slug: SLUG, number: 94, nodeId: 'PR_own',
+      url: 'https://github.test/acme/widgets/pull/94', state: 'open', headSha: 'own-head' }];
+
+    const decision = await core.mergeGithubPrs(handle, refs, { mode: 'preflight' });
+    expect(decision).toMatchObject({ status: 'needs-revision', repair: { kind: 'ci' } });
+    expect(decision.detail).toContain("Property 'skipIf' does not exist");
+    expect((await core.store.eventsOfType(task.id, 'github.ci.inspection-failed'))).toEqual([]);
+    expect(jobPages.slice(0, 3)).toEqual([100, 25, 5]);
+  });
+
+  // #1202 (2026-12-04): PR 1088 was left a draft; landing held it on the
+  // owner, and its agent could not mark it ready (no `gh` login, and tavya
+  // lends no GitHub access to the CLI). Landing marks it ready itself, with
+  // the repository's App installation — never a person's account.
+  it('marks a reviewed draft ready with the App installation, and says which permission GitHub lacks when it refuses', async () => {
+    let draft = true;
+    let refuse = false;
+    const marks: Array<string | undefined> = [];
+    const fetcher = (async (input: string | URL | Request, init: RequestInit = {}) => {
+      const url = new URL(String(input));
+      const body = init.body ? JSON.parse(String(init.body)) : {};
+      const auth = (init.headers as Record<string, string> | undefined)?.authorization;
+      if ((init.method ?? 'GET') === 'GET' && url.pathname.endsWith('/pulls/88')) return Response.json({
+        number: 88, node_id: 'PR_draft', html_url: 'https://github.test/acme/widgets/pull/88', state: 'open',
+        merged: false, head: { ref: 'tavya/task_draft', sha: 'reviewed-head' }, base: { ref: 'main' },
+      });
+      if (url.pathname === '/graphql' && String(body.query).includes('markPullRequestReadyForReview')) {
+        marks.push(auth);
+        if (refuse) return Response.json({ data: { markPullRequestReadyForReview: null },
+          errors: [{ type: 'FORBIDDEN', message: 'Resource not accessible by integration' }] });
+        draft = false;
+        return Response.json({ data: { markPullRequestReadyForReview: { pullRequest: { id: 'PR_draft', isDraft: false } } } });
+      }
+      if (url.pathname === '/graphql' && String(body.query).includes('PullRequestReadiness'))
+        return Response.json({ data: { repository: { pullRequest: {
+          id: 'PR_draft', url: 'https://github.test/acme/widgets/pull/88', state: 'OPEN', isDraft: draft,
+          merged: false, headRefOid: 'reviewed-head', mergeable: 'MERGEABLE', mergeStateStatus: draft ? 'DRAFT' : 'CLEAN',
+          statusCheckRollup: { state: 'PENDING', contexts: { nodes: [] } },
+          viewerCanEnableAutoMerge: false, viewerCanMergeAsAdmin: false,
+        } } } });
+      return Response.json({ message: `unexpected ${init.method ?? 'GET'} ${url.pathname}` }, { status: 500 });
+    }) as typeof fetch;
+    const app = {
+      activeUserAccountId: () => 'owner-account',
+      repositoryPermission: async () => ({ slug: SLUG, permission: 'write', canMerge: true }),
+      userAccessToken: async () => 'owner-token',
+      installationToken: async () => 'installation-token',
+      permissionStatus: async () => ({ ready: false, appSettingsUrl: 'https://github.com/settings/apps/tavya/permissions',
+        installationSettingsUrl: 'https://github.com/organizations/acme/settings/installations/7',
+        permissions: [{ key: 'pull_requests', label: 'Pull requests', required: 'write', app: 'write', installation: 'read', ready: false }],
+        missingApp: [], missingInstallation: ['Pull requests'] }),
+    };
+    const core = await coreFor({ options: { apiBase: 'https://api.github.test', fetch: fetcher } }, app);
+    (await core.store.claimPersonalOrganization('owner'));
+    const project = (await core.store.createProject('Draft at landing', { landingAuthority: 'auto' }));
+    const connection = (await core.store.upsertGitConnection({ organizationId: project.organizationId!, provider: 'github',
+      installationId: 'draft', accountLogin: 'acme', accountType: 'Organization' }));
+    const repository = (await core.store.upsertRepository({ organizationId: project.organizationId!, provider: 'github',
+      providerId: 'draft-repo', owner: 'acme', name: 'widgets', sshUrl: REMOTE, defaultBranch: 'main',
+      private: true, gitConnectionId: connection.id }));
+    (await core.store.attachProjectRepository({ projectId: project.id, repositoryId: repository.id }));
+    const task = (await core.store.createTask({ projectId: project.id, title: 'Draft', workflow: 'software-dev',
+      workflowVersion: '1.29.0', params: { prompt: 'x', _githubAccountId: 'owner-account' },
+      createdBy: { kind: 'user', userId: 'owner' } }));
+    const handle = { id: task.id, kind: 'worktree', branch: 'tavya/task_draft', base: 'main', repo: tmp, root: tmp } as any;
+    const refs: TaskPullRequest[] = [{ repo: 'widgets', slug: SLUG, number: 88, nodeId: 'PR_draft',
+      url: 'https://github.test/acme/widgets/pull/88', state: 'open', headSha: 'reviewed-head' }];
+
+    // While Review waits nothing is changed on GitHub.
+    await expect(core.mergeGithubPrs(handle, refs, { mode: 'review-ci' })).resolves.toMatchObject({ status: 'needs-human' });
+    expect(marks).toEqual([]);
+
+    await expect(core.mergeGithubPrs(handle, refs, { mode: 'preflight' })).resolves.toMatchObject({
+      status: 'waiting', detail: expect.stringMatching(/marked pull request acme\/widgets#88 ready for review; waiting for its checks/) });
+    expect(marks).toEqual(['Bearer installation-token']);
+    expect((await core.store.eventsOfType(task.id, 'github.pr.marked-ready'))).toHaveLength(1);
+
+    draft = true;
+    refuse = true;
+    const refused = await core.mergeGithubPrs(handle, refs, { mode: 'preflight' });
+    expect(refused).toMatchObject({ status: 'needs-human' });
+    expect(refused.detail).toContain('could not mark it ready: GitHub answered "Resource not accessible by integration".');
+    expect(refused.detail).toContain('Its installation on acme has not approved Pull requests: Read and write (https://github.com/organizations/acme/settings/installations/7).');
+    expect(marks).toEqual(['Bearer installation-token', 'Bearer installation-token']);
   });
 
   it('classifies terminal CI, GitHub review, draft/closed PRs, and stale targets instead of polling forever', async () => {
