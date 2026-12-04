@@ -56,6 +56,8 @@ export const TOOL_NOTES: Readonly<Record<string, ToolNote>> = {
   read_task_file: reads('Read another task’s file'),
   list_task_files: reads('List another task’s files'),
   search_task_files: reads('Search another task’s files'),
+  search_history: reads('Search a task’s history'),
+  read_history: reads('Read a task’s history'),
   save_skill: changes('Save a skill to the wiki', { idempotent: true }),
   propose_workflow_edit: changes('Propose a workflow change'),
   describe_platform: reads('Describe the API'),

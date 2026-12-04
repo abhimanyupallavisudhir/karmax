@@ -1,4 +1,5 @@
 import type { HistoryArchive } from '../agent/history-archive.js';
+import { historyTime } from '../platform/task-history.js';
 import { once } from 'node:events';
 import { computerDefaults, saveOrganizationComputer, saveProjectComputer, splitComputerValues } from '../platform/computer-settings.js';
 import { ASK_SETTINGS, ASK_TARGETS, askTarget, coordinatorRolePrompt, COORDINATOR_ROLE_VERSION } from '../domain/coordinator.js';
@@ -524,6 +525,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/tasks\/[^/]+\/file-location$/.test(p)) return 'task:read';
   // Another task's files: whoever may read its conversation, decided in the service (a task it cannot see answers as none).
   if (/^\/api\/tasks\/[^/]+\/files(?:\/read|\/search)?$/.test(p) && read) return 'none';
+  // A task's history: the same, for the task, each attempt and each fork source (wiki features/history-search).
+  if (/^\/api\/(?:tasks\/[^/]+|agent)\/history(?:\/search)?$/.test(p) && read) return 'none';
   if (/^\/api\/projects\/[^/]+\/artifacts$/.test(p)) return 'task:read';
   // Public links to a snapshot of a path: anyone who reads Files sees them; making or revoking one is its own capability.
   if (/^\/api\/projects\/[^/]+\/file-shares$/.test(p)) return read ? 'repository:read' : 'project:files:share';
@@ -7540,6 +7543,28 @@ export class Gateway {
           return this.json(res, 200, await api.listTaskFiles(token, key, { ...common, path }));
         } catch (error) {
           return this.json(res, errorStatus(error, 502), { error: error instanceof Error ? error.message : String(error) });
+        }
+      }
+      // A task's whole history, searched or read (wiki features/history-search);
+      // /api/agent/history is the caller's own task.
+      const taskHistory = p.match(/^\/api\/(?:tasks\/([^/]+)|agent)\/history(\/search)?$/);
+      if (taskHistory && method === 'GET') {
+        const key = taskHistory[1] ? decodeURIComponent(taskHistory[1]) : '';
+        const param = (name: string) => url.searchParams.get(name) ?? undefined;
+        const count = (name: string) => { const value = param(name); return value === undefined || value === '' ? undefined : Number(value); };
+        try {
+          const kind = param('kind');
+          if (kind !== undefined && kind !== 'message' && kind !== 'step') return this.json(res, 400, { error: 'kind must be message or step' });
+          for (const name of ['limit', 'before', 'after', 'last', 'offset'])
+            if (count(name) !== undefined && !(Number.isInteger(count(name)) && count(name)! >= 0)) return this.json(res, 400, { error: `${name} must be a whole number` });
+          const common = { ...(kind ? { kind: kind as 'message' | 'step' } : {}), ...(param('projectId') ? { projectId: param('projectId') } : {}) };
+          res.setHeader('cache-control', 'private, no-store');
+          if (taskHistory[2]) return this.json(res, 200, await api.searchTaskHistory(token, key, { ...common, query: param('q') ?? '', limit: count('limit') }));
+          return this.json(res, 200, await api.readTaskHistory(token, key, { ...common, around: param('around'), before: count('before'), after: count('after'),
+            from: historyTime(param('from'), 'from'), to: historyTime(param('to'), 'to'), last: count('last'), limit: count('limit'),
+            ref: param('ref'), offset: count('offset') }));
+        } catch (error) {
+          return this.json(res, errorStatus(error, 500), { error: error instanceof Error ? error.message : String(error) });
         }
       }
       if (p === '/api/agent/git/refresh-upstream' && method === 'POST') {
