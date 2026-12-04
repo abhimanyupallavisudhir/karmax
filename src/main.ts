@@ -614,7 +614,7 @@ async function main() {
     emit: async (organizationId, projectId, event) => {
       const target = projectId ?? (await store.organizationCoordinatorProject(organizationId))?.id;
       if (!target) return;
-      await api.ingestProjectEvent({ organizationId, projectId: target, source: 'tavya:metrics', origin: 'self', hops: 0 }, event);
+      await api.ingestProjectEvent({ organizationId, projectId: target, source: 'tavya:metrics', origin: 'external', hops: 0 }, event);
     },
   });
   const metricsStop = new AbortController();

@@ -347,3 +347,41 @@ for (const name of BACKENDS) {
     });
   });
 }
+
+describe('metrics over HTTP', () => {
+  it('answers members, keeps money for payment:read, and lets only an organization editor change the thresholds', async () => {
+    const { stubGateway } = await import('./helpers/stub-gateway.js');
+    const { routeCapability } = await import('../src/gateway/server.js');
+    const { PLATFORM_API_CATALOG } = await import('../src/platform/catalog.js');
+    expect(routeCapability('GET', '/api/organizations/o/metrics')).toBe('organization:read');
+    expect(routeCapability('GET', '/api/organizations/o/metrics/thresholds')).toBe('organization:read');
+    expect(routeCapability('PUT', '/api/organizations/o/metrics/thresholds')).toBe('organization:edit');
+    expect(JSON.stringify(PLATFORM_API_CATALOG)).toContain('/api/organizations/:organizationId/metrics/thresholds');
+    const h = await stubGateway();
+    try {
+      const organization = await h.store.createOrganization({ name: 'Acme', ownerUserId: 'owner' } as any);
+      const project = await h.store.createProject('Web', {}, organization.id);
+      const mint = async (caps: string[]) => (await h.tokens.mintPrincipal('user:someone', caps as any)).token;
+      const everything = await mint(['*']);
+      const reader = await mint(['organization:read']);
+      const call = (token: string, path: string, init: RequestInit = {}) => fetch(`${h.base}${path}`, { ...init,
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' } });
+      const full: any = await (await call(everything, `/api/organizations/${organization.id}/metrics?days=30&project=${project.id}`)).json();
+      expect(full).toMatchObject({ organizationId: organization.id, projectId: project.id, period: { days: 30 }, tasks: { landed: { now: 0 } },
+        cost: { usd: { now: 0 } }, incidents: [] });
+      expect(full.daily.series.costUsd).toHaveLength(30);
+      const member: any = await (await call(reader, `/api/organizations/${organization.id}/metrics`)).json();
+      expect(member.cost).toBeNull();
+      expect(member.daily.series).not.toHaveProperty('costUsd');
+      expect((await call(everything, `/api/organizations/${organization.id}/metrics?project=proj_elsewhere`)).status).toBe(404);
+      // Thresholds: read by members, changed by editors, checked.
+      const rules = await (await call(reader, `/api/organizations/${organization.id}/metrics/thresholds`)).json();
+      expect(rules).toMatchObject({ thresholds: DEFAULT_THRESHOLDS, canManage: false });
+      expect((await call(reader, `/api/organizations/${organization.id}/metrics/thresholds`, { method: 'PUT', body: '{"restarts":{"factor":3}}' })).status).toBe(403);
+      expect((await call(everything, `/api/organizations/${organization.id}/metrics/thresholds`, { method: 'PUT', body: '{"restarts":{"hours":3}}' })).status).toBe(400);
+      const saved: any = await (await call(everything, `/api/organizations/${organization.id}/metrics/thresholds`, { method: 'PUT', body: '{"restarts":{"factor":3}}' })).json();
+      expect(saved.thresholds.restarts).toEqual({ enabled: true, factor: 3, min: 5 });
+      expect((await readThresholds(h.store, organization.id)).restarts.factor).toBe(3);
+    } finally { await h.close(); }
+  });
+});
