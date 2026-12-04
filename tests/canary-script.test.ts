@@ -4,7 +4,7 @@ import { canaryDue } from '../scripts/canary/due.mjs';
 // @ts-expect-error plain ESM script without types
 import { markdownReport, summarize } from '../scripts/canary/lib.mjs';
 // @ts-expect-error plain ESM script without types
-import { SCENARIOS, UNPLACED_AVATAR_CALL, chainReport } from '../scripts/canary/scenarios.mjs';
+import { SCENARIOS, UNPLACED_AVATAR_CALL, chainReport, grantTurn2Finding } from '../scripts/canary/scenarios.mjs';
 // @ts-expect-error plain ESM script without types
 import { readQuarantine } from '../scripts/canary/canary.mjs';
 
@@ -107,6 +107,24 @@ describe('the canary report', () => {
     const later = chainReport([...said('PERMISSION=yes CREDENTIAL=yes APP=no'), { role: 'user', text: 'mcp.deepwiki.com is connected.' },
       ...said('PERMISSION=yes CREDENTIAL=yes APP=yes')]);
     expect(later).toMatchObject({ missing: [] });
+  });
+
+  // Run 47291551492: the agent answered NOTGRANTED= without calling get_credential ("that would reveal the plaintext
+  // secret into my context"). The step blamed tavya's grant; the grant was never tried.
+  it('grant-turn2 blames the grant only when get_credential was called and refused', () => {
+    const tool = (title: string, phase = 'completed') => ({ type: 'agent.activity', payload: { kind: 'tool', phase, title } });
+    const called = [tool('Bash'), tool('get_credential')];
+    const expected = 'abcdef0123456789';
+    expect(grantTurn2Finding({ text: `HASH=${expected}`, events: called, expected })).toBeUndefined();
+    expect(grantTurn2Finding({ text: 'hash=ABCDEF0123456789', events: [tool('mcp__karmax_control__get_credential')], expected })).toBeUndefined();
+    expect(grantTurn2Finding({ text: 'HASH=0000000000000000', events: called, expected })).toContain('read a different value');
+    expect(grantTurn2Finding({ text: 'NOTGRANTED=this task was not granted credential vi_x', events: called, expected }))
+      .toContain('turn 2 could not use its granted item');
+    const declined = grantTurn2Finding({ text: 'NOTGRANTED=not attempted. I did not call get_credential', events: [tool('Bash')], expected });
+    expect(declined).toContain('never called get_credential');
+    expect(declined).not.toContain('could not use its granted item');
+    // A HASH without a get_credential call came from somewhere else.
+    expect(grantTurn2Finding({ text: `HASH=${expected}`, events: [tool('Bash')], expected })).toContain('never called get_credential');
   });
 
   it('has a scenario for every class the owner asked for, each naming what it would have caught', () => {

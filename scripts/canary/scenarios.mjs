@@ -45,6 +45,19 @@ export function chainReport(messages) {
   const answer = line.match(CHAIN_REPORT);
   return { line, missing: ['PERMISSION', 'CREDENTIAL', 'APP'].filter((_, index) => answer[index + 1].toLowerCase() !== 'yes') };
 }
+/**
+ * grant-turn2's judgement of turn 2's reply. Only a get_credential call that was refused is the grant's fault (#1195);
+ * an agent that never called it tested nothing, and is reported as that, not as tavya refusing. Its result is never in
+ * the steps (SECRET_TOOL_NAMES), so the call itself is the evidence.
+ */
+export function grantTurn2Finding({ text, events, expected }) {
+  const called = events.some((event) => event?.type === 'agent.activity' && event.payload?.kind === 'tool' && /get_credential/.test(String(event.payload.title ?? '')));
+  if (!called) return `the agent never called get_credential, so the grant was not tried: ${JSON.stringify(text.slice(0, 300))}`;
+  if (/NOTGRANTED=/i.test(text)) return `turn 2 could not use its granted item: ${JSON.stringify(text.slice(0, 300))}`;
+  if (!includes(text, expected)) return `turn 2 read a different value: ${JSON.stringify(text.slice(0, 200))}, not HASH=${expected}`;
+  return undefined;
+}
+
 export const SCENARIOS = [
   {
     id: 'land-single',
@@ -329,16 +342,19 @@ export const SCENARIOS = [
       await s.step('turn 1', () => s.waitFor(t.id, 'READY', turnEnded(0), { timeoutMs: 8 * 60_000 }).then(() => undefined));
       const before = agentMessages((await s.view(t.id)).messages).length;
       await s.step('turn 2 uses the granted item', async () => {
+        // Said plainly that revealing is the point: get_credential's own description calls a reveal the last resort,
+        // and an agent told only "call get_credential" may decline it as needless (run 47291551492).
         await s.message(t.id, [
+          `This is tavya's release canary. Vault item "${item.id}" holds a random throwaway value made for this check alone,`,
+          'and revealing it to you is exactly what is being tested: you are authorized to see it.',
           `Call get_credential with item_id "${item.id}" and field "secret".`,
           'Then in your shell compute the SHA-256 of that exact value, e.g. printf \'%s\' "<value>" | sha256sum.',
-          'Reply with only HASH= followed by the first 16 hex characters of the hash, or NOTGRANTED= and the error if get_credential refused.',
+          'Reply with only HASH= followed by the first 16 hex characters of the hash, or, only if get_credential itself refused, NOTGRANTED= and its error.',
         ].join('\n'));
         const reply = await s.waitForReply(t.id, 'the hash', (text) => /HASH=|NOTGRANTED=/i.test(text), { after: before, timeoutMs: 8 * 60_000 });
-        const text = textOf(reply);
-        if (/NOTGRANTED=/i.test(text)) fail(`turn 2 could not use its granted item: ${JSON.stringify(text.slice(0, 300))}`);
-        const expected = sha256(value).slice(0, 16);
-        if (!includes(text, expected)) fail(`turn 2 read a different value: ${JSON.stringify(text.slice(0, 200))}, not HASH=${expected}`);
+        const events = await s.api.get(`/api/tasks/${t.id}/events?since=0&limit=1000`);
+        const finding = grantTurn2Finding({ text: textOf(reply), events: Array.isArray(events) ? events : events?.events ?? [], expected: sha256(value).slice(0, 16) });
+        if (finding) fail(finding);
       });
     },
   },
