@@ -389,6 +389,36 @@ describe('build once, staging, promotion', () => {
     expect(JSON.stringify(promote.jobs.choose.steps)).toContain('DEPLOYS_PAUSED');
   });
 
+  it('runs the canary on staging only, after its smoke check, inside the deploy job that holds staging', () => {
+    const names = deploy.steps.map((candidate: any) => candidate.name ?? candidate.uses);
+    const due = step('Is a canary due?');
+    const canary = step('Canary');
+    expect(due.if).toBe("${{ env.DEPLOY_ENVIRONMENT == 'staging' }}");
+    expect(due.env.CANARY_MODE).toBe("${{ inputs.canary || 'due' }}");
+    expect(canary.if).toBe("${{ steps.due.outputs.due == 'true' }}");
+    // After the smoke check and its verdict: a failed smoke check skips it (no always()).
+    expect(names.indexOf('Canary')).toBeGreaterThan(names.indexOf('Record the verdict on the commit'));
+    expect(names.indexOf('Is a canary due?')).toBeGreaterThan(names.indexOf('Smoke-check the deployed instance'));
+    // It judges the exact commit staging runs, and records canary/staging on it.
+    expect(canary.run).toContain('--revision "$DEPLOY_SHA" --status "$DEPLOY_SHA"');
+    expect(canary.env.CANARY_TOKEN).toBe('${{ secrets.STAGING_CANARY_TOKEN }}');
+    // In this job, so no deploy changes staging under it; never a job of its own in the group.
+    expect(Object.keys(workflow.jobs)).toEqual(['deploy']);
+    expect(deploy['timeout-minutes']).toBeGreaterThanOrEqual(30 + canary['timeout-minutes']);
+    expect(workflow.on.workflow_dispatch.inputs.canary.options).toEqual(['due', 'always', 'never']);
+  });
+
+  it('promotes only what passed the canary, and records who promoted without it', () => {
+    const choose = promote.jobs.choose.steps.find((candidate: any) => candidate.id === 'choose');
+    expect(promote.on.workflow_dispatch.inputs.skip_canary).toMatchObject({ type: 'boolean', default: false });
+    expect(choose.env.PROMOTE_SKIP_CANARY).toBe("${{ github.event_name == 'workflow_dispatch' && inputs.skip_canary }}");
+    // The override is a commit status, which needs statuses: write in the choosing job's token.
+    expect(promote.permissions.statuses).toBe('write');
+    const script = fs.readFileSync(path.join(repoRoot, 'scripts', 'promote.mjs'), 'utf8');
+    expect(script).toContain("context: CANARY_OVERRIDE");
+    expect(script).toContain('Promoted without a passing canary by ${actor}');
+  });
+
   it('checks production every 15 minutes, and staging when there is one', () => {
     expect(check.on.schedule[0].cron).toBe('*/15 * * * *');
     expect(JSON.stringify(check.jobs.production.steps)).toContain('node scripts/smoke.mjs');

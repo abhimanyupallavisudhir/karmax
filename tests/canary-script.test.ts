@@ -1,0 +1,73 @@
+import { describe, expect, it } from 'vitest';
+// @ts-expect-error plain ESM script without types
+import { canaryDue } from '../scripts/canary/due.mjs';
+// @ts-expect-error plain ESM script without types
+import { markdownReport, summarize } from '../scripts/canary/lib.mjs';
+// @ts-expect-error plain ESM script without types
+import { SCENARIOS } from '../scripts/canary/scenarios.mjs';
+
+const NOW = Date.parse('2026-12-03T12:00:00Z');
+const ago = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
+const sha = (n: number) => String(n).repeat(40).slice(0, 40);
+const commit = (n: number, state?: string, minutes = 0) => ({ sha: sha(n), ...(state ? { canary: { state, createdAt: ago(minutes) } } : {}) });
+
+describe('is a canary due on this staging deploy?', () => {
+  it('runs when none ran, every two hours after a pass, every half hour after a failure', () => {
+    expect(canaryDue({ commits: [commit(3), commit(2)], now: NOW })).toMatchObject({ due: true, reason: 'no canary has run on recent master' });
+    expect(canaryDue({ commits: [commit(3), commit(2, 'success', 60)], now: NOW })).toMatchObject({ due: false });
+    expect(canaryDue({ commits: [commit(3), commit(2, 'success', 121)], now: NOW })).toMatchObject({ due: true });
+    expect(canaryDue({ commits: [commit(3), commit(2, 'failure', 10)], now: NOW }).reason).toContain('runs again after 30 min');
+    expect(canaryDue({ commits: [commit(3), commit(2, 'failure', 31)], now: NOW })).toMatchObject({ due: true });
+    expect(canaryDue({ commits: [commit(3), commit(2, 'error', 40)], now: NOW }).reason).toContain('could not judge');
+    expect(canaryDue({ commits: [commit(3), commit(2, 'success', 60)], now: NOW, intervalMinutes: 30 })).toMatchObject({ due: true });
+  });
+
+  it('never starts a second run beside one in progress, but forgets one abandoned an hour ago', () => {
+    expect(canaryDue({ commits: [commit(3, 'pending', 10), commit(2, 'success', 300)], now: NOW })).toMatchObject({ due: false });
+    expect(canaryDue({ commits: [commit(3, 'pending', 90), commit(2, 'success', 300)], now: NOW })).toMatchObject({ due: true });
+    expect(canaryDue({ commits: [commit(3, 'pending', 90), commit(2, 'success', 30)], now: NOW })).toMatchObject({ due: false });
+  });
+
+  it('obeys a dispatch that says always or never', () => {
+    expect(canaryDue({ commits: [commit(2, 'success', 1)], now: NOW, mode: 'always' })).toMatchObject({ due: true });
+    expect(canaryDue({ commits: [], now: NOW, mode: 'never' })).toMatchObject({ due: false });
+  });
+});
+
+describe('the canary report', () => {
+  const step = (name: string, ok = true, error?: string) => ({ name, ok, ms: 1000, ...(error ? { error } : {}) });
+  const result = (id: string, status: string, failedStep?: string) => ({ id, title: id, status, ms: 60_000, notes: [],
+    steps: status === 'failed' ? [step('create the task'), step(failedStep!, false, 'the task waits for a person instead')] : [step('create the task')],
+    tasks: [{ id: `task_${id}`, num: 7, label: id, url: `https://staging.tavya.io/canary/agents/tasks/7` }],
+    ...(failedStep ? { failedStep, error: 'the task waits for a person instead' } : {}), cost: { modelUsd: 0.01, computeUsd: 0.02, totalUsd: 0.03 } });
+
+  it('fails on any failed scenario, names its step, and links its task', () => {
+    const results = [result('land-single', 'passed'), result('grant-turn2', 'failed', 'turn 2 uses the granted item')];
+    const verdict = summarize(results);
+    expect(verdict.state).toBe('failure');
+    expect(verdict.description).toBe('1/2 passed; failed: grant-turn2 at "turn 2 uses the granted item"');
+    const markdown = markdownReport({ url: 'https://staging.tavya.io', revision: sha(1), startedAt: 0, endedAt: 20 * 60_000, results, verdict,
+      cost: { modelUsd: 0.5, computeUsd: 1, totalUsd: 1.5 } });
+    expect(markdown).toContain('Canary FAILED');
+    expect(markdown).toContain('**grant-turn2** failed at **turn 2 uses the granted item**: the task waits for a person instead');
+    expect(markdown).toContain('https://staging.tavya.io/canary/agents/tasks/7');
+    expect(markdown).toContain('20.0 min, $1.50');
+  });
+
+  it('reports a quarantined scenario without letting it decide, and says so in the status', () => {
+    const results = [result('land-single', 'passed'), result('fork-opencode', 'failed', 'fork at the first turn')];
+    const quarantine = { 'fork-opencode': { reason: 'OpenCode fork flakes (#1300)', owner: 'canary' } };
+    const verdict = summarize(results, quarantine);
+    expect(verdict.state).toBe('success');
+    expect(verdict.description).toBe('1/1 passed; quarantined: fork-opencode (failed)');
+    expect(markdownReport({ url: 'u', startedAt: 0, endedAt: 1, results, quarantine, verdict })).toContain('quarantined: OpenCode fork flakes (#1300)');
+  });
+
+  it('has a scenario for every class the owner asked for, each naming what it would have caught', () => {
+    const ids = SCENARIOS.map((scenario: { id: string }) => scenario.id);
+    for (const id of ['land-single', 'land-several', 'ask-form', 'fork-claude', 'fork-codex', 'fork-opencode', 'avatar-chain',
+      'grant-turn2', 'long-step', 'chat-history', 'resource-restore']) expect(ids).toContain(id);
+    expect(new Set(ids).size).toBe(ids.length);
+    for (const scenario of SCENARIOS) expect(scenario.covers?.length, scenario.id).toBeGreaterThan(0);
+  });
+});

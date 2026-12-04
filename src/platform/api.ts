@@ -8600,6 +8600,17 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     return timingReport((await this.deps.store.eventsOfType(taskId, 'timing')).map(e => e.payload as unknown as import('../timing/index.js').TimingRow));
   }
 
+  /** What a task has cost to run so far: its agents' tokens per model, priced
+   * at list (API-equivalent dollars, whichever login or key paid), and its
+   * computer's time with what tavya booked for it. */
+  async taskUsage(token: string, taskId: string) {
+    const task = (await this.deps.store.getTask(taskId));
+    (await this.require(token, 'list_events', { projectId: task?.projectId, taskId }));
+    const organizationId = task ? (await this.deps.store.getProject(task.projectId))?.organizationId ?? 'org_personal' : 'org_personal';
+    const { taskUsageSummary } = await import('./insights-usage.js');
+    return { taskId, ...taskUsageSummary(await this.deps.store.taskUsageRows(organizationId, taskId)) };
+  }
+
   async taskEvents(token: string, taskId: string, since = 0, limit?: number) {
     const task = (await this.deps.store.getTask(taskId));
     (await this.require(token, 'list_events', { projectId: task?.projectId, taskId }));

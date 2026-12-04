@@ -1,0 +1,10 @@
+{
+  "//": "Scenarios that still run and are reported, but do not decide canary/staging (wiki ops/canary § Quarantine). Each names why, the task fixing it, and since when. Take an entry out in the fix's own pull request; never add one to make a run green without a task that fixes it.",
+  "scenarios": {
+    "avatar-chain": {
+      "reason": "an Avatār decide call that finds E2B full fails in setup and leaves its request pending; fails whenever the shared E2B account is full (#1229)",
+      "task": "https://tavya.io/personal/tavya/tasks/1229",
+      "since": "2026-12-04"
+    }
+  }
+}
