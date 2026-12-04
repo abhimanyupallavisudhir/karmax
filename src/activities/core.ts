@@ -1,5 +1,5 @@
 import { reviewedBy } from '../domain/sub-task-responses.js';
-import { applyComputer, isAnyProvider, isCloudProvider, isComputerless, machineShape, normalizeComputer, withoutCheckoutsIfComputerless, worldMachine } from '../domain/computer.js';
+import { applyComputer, isAnyProvider, isCloudProvider, isComputerless, machineShape, normalizeComputer, withoutCheckoutsIfComputerless, worldMachine, type MachineShape } from '../domain/computer.js';
 import { computerlessApiKey, computerlessModelNeed, runsLoginCli } from '../agent/computerless.js';
 import { LoginSandboxes, type LoginSandbox } from '../agent/login-sandbox.js';
 import { taskEnded } from '../world/task-ended.js';
@@ -37,7 +37,9 @@ import { ServiceError, WorkflowNotFoundError, WorkflowUpdateFailedError, isGrpcS
 import { Context as activityContext } from '@temporalio/activity';
 import { ApplicationFailure } from '@temporalio/common';
 import { COMPUTE_HOLD, computeCredit, creditsUrl, holdManagedCompute, outOfCompute, type ComputeHoldRequest } from '../world/managed-compute.js';
-import { MANAGED_COMPUTE, type ComputerFitSpec } from '../world/connections.js';
+import { MANAGED_COMPUTE, anyLimits, type ComputerFitSpec } from '../world/connections.js';
+import { autoBumpNotice, bumpAutoSize, fillAutoSize, sizedTaskConfig } from '../world/auto-size.js';
+import { recordWorldUsage } from '../store/world-usage.js';
 import { capacityCause, ComputeRouter, type RouterConnections } from '../world/compute-router.js';
 import { accountKey, dequeue, enqueue, wakeFullKey } from '../world/compute-queue.js';
 import { MachineQueued, leaseWaitDeadline } from '../world/machine-wait.js';
@@ -162,7 +164,7 @@ import { publicShare, publicConversationHtml } from '../gateway/conversation-sha
 import { hostHoldsSession, remoteAgentHomeRelative, isRemoteAgentWorld, materializeRemoteSession, prewarmRemoteAgentHome, readRemoteImport, RemoteAgentCliUnavailable } from '../agent/remote-process.js';
 import { checkWorldDisk, diskNotice, diskRatio, diskWasFull, DISK_REARM_RATIO, DISK_WARN_RATIO, isDiskFullMessage, largestWorldPaths,
   outOfDiskMessage, worldUsage, type DiskCheck } from '../world/disk.js';
-import { ComputerUnfit, DISK_CANNOT_HOLD_DATA, computerLimits, diskHolding, providerLabel } from '../domain/computer-limits.js';
+import { ComputerUnfit, DISK_CANNOT_HOLD_DATA, computerLimits, diskHolding, providerLabel, type ComputerLimits } from '../domain/computer-limits.js';
 import { taskProvider } from '../world/task-provider.js';
 import { materializeFileAttachments } from '../agent/files.js';
 import os from 'node:os';
@@ -940,6 +942,17 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     return computerLimits(kind, connection?.measuredLimits, connection?.config.limits);
   }
 
+  /** What Auto may give a computer on `kind`: the account's limits, or for
+   * "Any" the largest any reachable account allows (auto-size.ts). */
+  async function autoSizeLimits(organizationId: string, kind: string): Promise<ComputerLimits | undefined> {
+    if (isAnyProvider(kind)) {
+      const list = deps.providerConnections?.list;
+      return list ? anyLimits((await list(organizationId)).filter((view) => view.enabled && view.credentialConfigured)) : undefined;
+    }
+    return accountLimits(organizationId, kind);
+  }
+  const organizationId0 = (project: { organizationId?: string }) => project.organizationId ?? 'org_personal';
+
   /** The largest disk the account is known to allow; a documented default is
    * not known, and an agent told it has "the largest" would stop asking. */
   async function knownMaxDiskGb(organizationId: string, kind: string): Promise<number | undefined> {
@@ -952,7 +965,41 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
   async function measureWorldDisk(world: World, taskId: string, timeoutMs?: number): Promise<DiskCheck | undefined> {
     const check = await checkWorldDisk(world, timeoutMs).catch(() => undefined);
     if (check) (await store.kvSet(`world-usage:${taskId}`, JSON.stringify(worldUsage(check))).catch(() => undefined));
+    if (check) await noteWorldUsage(world.handle, taskId, { check }).catch(() => undefined);
     return check;
+  }
+
+  /** Remember what a cloud world used at most (store/world-usage.ts): Auto
+   * sizes the project's next tasks from it (wiki features/auto-computers). */
+  async function noteWorldUsage(handle: WorldHandle, taskId: string, reading: { check?: DiskCheck; outOfMemory?: boolean; outOfDisk?: boolean }) {
+    if (!isRemote(handle.kind)) return;
+    const projectId = typeof handle.meta?.projectId === 'string' ? handle.meta.projectId : await store.taskProjectIdAsync(taskId);
+    if (!projectId) return;
+    const check = reading.check;
+    const kb = (value: number | undefined) => value == null ? undefined : value / 1024;
+    const usedMemoryKb = check?.memory ? check.memory.totalKb - check.memory.availKb : undefined;
+    await recordWorldUsage(store.db, { taskId, generation: handle.generation ?? 1, projectId, provider: handle.kind,
+      machine: (handle.meta?.computer as MachineShape | undefined) ?? {}, auto: Boolean(handle.meta?.autoSize),
+      memoryMb: kb(Math.max(check?.peak?.memoryKb ?? 0, usedMemoryKb ?? 0) || undefined), diskMb: kb(check?.disk.usedKb),
+      ...(check?.peak ? { load: check.peak.load, memoryKills: check.peak.guardKills } : {}),
+      ...(reading.outOfMemory ? { outOfMemory: true } : {}), ...(reading.outOfDisk ? { outOfDisk: true } : {}) });
+  }
+
+  /** A cloud world whose Auto-sized memory ran out asks for the next size up
+   * (auto-size.ts bumpAutoSize); a running Do agent is told to pause so it
+   * moves, through the conversation, so people see it too. */
+  async function outgrewMemory(handle: WorldHandle, taskId: string, tell: boolean): Promise<void> {
+    const project = await store.getProject(String(handle.meta?.projectId ?? (await store.taskProjectIdAsync(taskId)) ?? ''));
+    if (!project) return;
+    const provider = (await store.effectiveTaskConfig(project, taskId)).worldProvider ?? handle.kind;
+    const limits = await autoSizeLimits(organizationId0(project), isAnyProvider(provider) ? provider : handle.kind);
+    const change = await bumpAutoSize(store, taskId, handle, limits);
+    if (!change) return;
+    (await record(taskId, 'world.auto-sized', { bump: true, from: change.from, to: change.to, reason: change.reason }));
+    if (!tell || !deps.client) return;
+    const message: Message = { id: `auto-size-${Date.now()}`, role: 'user', ts: Date.now(), text: autoBumpNotice(change, BRAND) };
+    await deps.client.workflow.getHandle(taskId).signal('followUp', message, 'do');
+    (await record(taskId, 'conversation.message', { role: 'do', message }));
   }
 
   /** Before an agent starts in a cloud world: make sure it can start (the
@@ -993,6 +1040,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       void (async () => {
         const check = await measureWorldDisk(world, taskId);
         if (!check || stopped) return;
+        if ((check.peak?.guardKills ?? 0) > 0) await outgrewMemory(world.handle, taskId, true).catch(() => undefined);
         const ratio = diskRatio(check.disk);
         if (ratio < DISK_REARM_RATIO) { (await store.kvDelete(`disk-alert:${taskId}`)); return; }
         if (ratio < DISK_WARN_RATIO || (await store.kvGet(`disk-alert:${taskId}`))) return;
@@ -2626,7 +2674,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // The wiki is checked out beside source work only (see above).
       const wikiCheckedOut = developmentSources.length > 0 && !!wikiRoot && (!remote || !!wikiRepository);
       const requestedSources = [...developmentSources, ...(wikiCheckedOut ? [wikiRoot!] : [])];
-      const executionConfig = project ? (await store.effectiveTaskConfig(project, args.taskId)) : undefined;
+      // Sizes nobody set are Auto's (wiki features/auto-computers): what the
+      // project's recent tasks used, within what this task may run on; on a
+      // Retry, the size its last world had (raised if it ran out of memory).
+      const autoSized = project && remote ? await sizedTaskConfig(store, project, args.taskId, {
+        limits: () => autoSizeLimits(organizationId0(project), kind) }) : undefined;
+      const executionConfig = autoSized?.config ?? (project ? (await store.effectiveTaskConfig(project, args.taskId)) : undefined);
       // The resource versions setup restores: a sub-task starts from its
       // parent's copy of each writable resource, saved when it was created
       // (prepareChildTask), as it starts from its branch; a fork from its source's.
@@ -2921,6 +2974,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             // The Computer as asked, not as sized for the data: the sweep must
             // not take a disk raised for the data for a change of size.
             if (remote && executionConfig) world.handle.meta = { ...world.handle.meta, computer: machineShape(executionConfig) };
+            if (remote && autoSized?.auto) {
+              world.handle.meta = { ...world.handle.meta, autoSize: autoSized.auto };
+              (await record(args.taskId, 'world.auto-sized', { ...autoSized.auto, machine: machineShape(executionConfig) }));
+            }
             // Where "Any" put it and why: the task page and the World prompt say so.
             if (routedReason) world.handle.meta = { ...world.handle.meta, routed: routedReason };
             // The ballast a full disk gives up so the agent can still start, and the first reading.
@@ -4069,10 +4126,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const stored = (await store.currentWorld(args.taskId)) as WorldHandle | undefined;
         if (stored?.meta?.computer && (stored.generation ?? 1) === (args.worldHandle.generation ?? 1))
           promptWorld = { ...args.worldHandle, meta: { ...args.worldHandle.meta, computer: stored.meta.computer,
-            ...(stored.meta.routed ? { routed: stored.meta.routed } : {}) } };
+            ...(stored.meta.routed ? { routed: stored.meta.routed } : {}),
+            ...(stored.meta.autoSize ? { autoSize: stored.meta.autoSize } : {}) } };
         // Only a cloud world has a machine to name; the task was read once above (RT-14).
         const project = promptWorld.meta?.computer ? (await store.getProject(args.task.projectId)) : undefined;
-        const effective = project ? applyComputer(await store.effectiveProjectConfig(project), normalizeComputer(preparationTask?.params.computer)) : undefined;
+        // Auto's sizes are the world's own, raised when it ran out of memory (auto-size.ts).
+        const effective = project ? (await fillAutoSize(store, { project, taskId: args.taskId, world: stored,
+          config: applyComputer(await store.effectiveProjectConfig(project), normalizeComputer(preparationTask?.params.computer)) })).config : undefined;
         if (effective) requestedComputer = machineShape(effective);
         anyProvider = isAnyProvider(effective?.worldProvider);
         if (project?.organizationId) {
@@ -4901,6 +4961,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           const check = remoteWorld ? await measureWorldDisk(world, args.taskId, 20_000) : undefined;
           if (isDiskFullMessage(turnError instanceof Error ? turnError.message : String(turnError)) || diskWasFull(check)) {
             (await store.kvSet(`disk-full:${args.taskId}`, String(Date.now())).catch(() => undefined));
+            if (remoteWorld) await noteWorldUsage(world.handle, args.taskId, { outOfDisk: true }).catch(() => undefined);
             const maxDiskGb = remoteWorld ? await knownMaxDiskGb(organizationId, args.worldHandle.kind) : undefined;
             throw ApplicationFailure.create({ type: 'world-disk-full', nonRetryable: true, cause: turnError instanceof Error ? turnError : undefined,
               message: outOfDiskMessage({ disk: check?.disk, maxDiskGb, taskId: args.taskId,
@@ -4910,6 +4971,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         if (!diagnosing) throw failure;
         const diagnosis = await diagnosing;
         if (diagnosis && turnSessionKey) (await store.kvSet(`${turnSessionKey}:interruption`, JSON.stringify(diagnosis)));
+        // Out of memory: the project learns it, and an Auto-sized task asks for
+        // the next size up, which it moves to at its next park (auto-size.ts).
+        if (diagnosis?.memoryExhausted && remoteWorld) {
+          await noteWorldUsage(world.handle, args.taskId, { outOfMemory: true }).catch(() => undefined);
+          await outgrewMemory(world.handle, args.taskId, false).catch(() => undefined);
+        }
         throw classifyTurnError(turnError, profile.provider, { diagnosis });
       } finally {
         stopDiskWatch?.();

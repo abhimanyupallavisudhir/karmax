@@ -30,6 +30,7 @@ import { transferResourceChunk } from './resource-transfer.js';
 import { isPullRequestView, proposalCheckouts } from './pr-view.js';
 import { reachesTavya } from './tavya-reach.js';
 import { setupDataNeed } from './data-disk.js';
+import { sizedTaskConfig } from './auto-size.js';
 import { isPlatformPath, PLATFORM_DIR } from '../domain/changed-files.js';
 
 import type { PortableDelta } from './checkpoint-encoding.js';
@@ -336,7 +337,7 @@ export class WorldCheckpointService {
     const checkpoint = await this.store.getWorldCheckpoint(checkpointId);
     const project = checkpoint ? await this.store.getProject(checkpoint.projectId) : undefined;
     if (!project?.organizationId) return undefined;
-    const config = await this.store.effectiveTaskConfig(project, handle.id);
+    const config = (await sizedTaskConfig(this.store, project, handle.id)).config;
     const organizationId = project.organizationId;
     const tavyaNeed = await reachesTavya(this.store, checkpoint!.projectId);
     const dataNeed = await setupDataNeed(this.store, checkpoint!.projectId, checkpointRevisions(checkpoint!));
@@ -371,7 +372,7 @@ export class WorldCheckpointService {
     const checkpoint = await this.store.getWorldCheckpoint(checkpointId);
     const project = checkpoint ? await this.store.getProject(checkpoint.projectId) : undefined;
     if (!project?.organizationId) return;
-    const config = await this.store.effectiveTaskConfig(project, taskId);
+    const config = (await sizedTaskConfig(this.store, project, taskId)).config;
     if (config.maxPriceMicrosPerHour == null) return;
     const dataNeed = await setupDataNeed(this.store, checkpoint!.projectId, checkpointRevisions(checkpoint!));
     const above = await this.router.aboveCeiling(project.organizationId, provider, config, dataNeed ? { holdsData: dataNeed } : {});
@@ -385,7 +386,7 @@ export class WorldCheckpointService {
     if (!this.router || await taskProvider(this.store, handle.id)) return false;
     const project = await this.store.getProject(String(handle.meta?.projectId ?? (await this.store.taskProjectIdAsync(handle.id)) ?? ''));
     if (!project?.organizationId) return false;
-    const config = await this.store.effectiveTaskConfig(project, handle.id);
+    const config = (await sizedTaskConfig(this.store, project, handle.id)).config;
     if (!isAnyProvider(config.worldProvider)) return false;
     const needs = computeNeeds(config);
     const route = rankComputeOptions(needs, await this.router.options(project.organizationId, needs));
@@ -423,7 +424,10 @@ export class WorldCheckpointService {
     if (!project?.organizationId) throw new Error('checkpoint project no longer exists');
     // The task's Computer as it is now: a resize requested while the world was
     // away (or the reason it went away) applies to the restored machine.
-    const executionConfig = (await this.store.effectiveTaskConfig(project, checkpoint.worldId));
+    // Auto's sizes are the ones its world was given, raised by a bump when it
+    // ran out of memory (auto-size.ts): history never resizes a running task.
+    const sized = await sizedTaskConfig(this.store, project, checkpoint.worldId);
+    const executionConfig = sized.config;
     // Read (and verify) the manifest before provisioning a billable sandbox.
     const delta = await this.deltaFiles(checkpoint, project.organizationId);
     // A checkpoint must be restorable after its sandbox disappears even when a
@@ -597,6 +601,7 @@ export class WorldCheckpointService {
       // release and the world's cost is attributed to the right pool.
       if (acquired) world.handle.meta = { ...world.handle.meta, worldLeaseId: acquired.leaseId };
       if (remote) world.handle.meta = { ...world.handle.meta, computer: machineShape(executionConfig) };
+      if (remote && sized.auto) world.handle.meta = { ...world.handle.meta, autoSize: sized.auto };
       if (options?.routed) world.handle.meta = { ...world.handle.meta, routed: options.routed };
       const registered = (await this.store.registerWorld({ ...world.handle, checkpointId }, checkpoint.projectId,
         { runnerPoolId: acquired?.runnerPoolId ?? checkpoint.runnerPoolId,

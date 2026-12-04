@@ -143,6 +143,7 @@ import { coordinatorSetting } from '../domain/coordinator.js';
 import { agentHistoryArchive, type AgentHistoryArchive, type AgentHistoryRow } from './agent-histories.js';
 import { noteExternalEffect } from './transaction-effects.js';
 import { STEP_ID_MAX_BYTES, type AgentStep, type StepTurn } from '../domain/agent-steps.js';
+import { WORLD_USAGE_TABLE, WORLD_USAGE_TABLES } from './world-usage.js';
 import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, countSteps, countTurns, eventTurns, mergeCountedSteps, postgresStepTriggers,
   sqliteStepTriggers, stepOf, turnOf } from './agent-steps.js';
 import type { SiteAnalyticsCount, SiteAnalyticsRow, SiteVisitorMark } from '../domain/site-analytics.js';
@@ -598,6 +599,8 @@ export class Store {
    * counted when it is read or by `countPendingSteps`, whichever is first. */
   private async migrateAgentSteps(): Promise<void> {
     await this.db.exec(AGENT_STEP_TABLES);
+    // What each world used at most: Auto sizes new tasks from it (store/world-usage.ts).
+    await this.db.exec(WORLD_USAGE_TABLES);
     if (this.db.dialect === 'postgres') {
       const { functions, triggers } = postgresStepTriggers();
       for (const sql of functions) await this.db.exec(sql);
@@ -1480,6 +1483,10 @@ export class Store {
     }
     await this.migrateAgentSteps();
     await this.migrateBoundedStepKeys();
+    if (!(await this.kvGet('migration:auto-computer-size'))) {
+      await this.autoSizeStoredDefaults();
+      await this.kvSet('migration:auto-computer-size', '1');
+    }
     if (!(await this.kvGet('migration:delegations-without-expiry'))) {
       await this.extendDelegationsWithoutExpiry();
       await this.kvSet('migration:delegations-without-expiry', '1');
@@ -2113,13 +2120,30 @@ export class Store {
       worldProvider: process.env.KARMAX_DEPLOYMENT === 'hosted'
         ? process.env.KARMAX_CLOUD_WORLD_PROVIDER?.trim() || ANY_PROVIDER
         : 'worktree',
-      resources: { cpu: 2, memoryMb: 2048, gpu: 0 },
+      // No CPU or memory: Auto sizes each task from what its project's recent
+      // tasks used (wiki features/auto-computers). A size someone sets wins.
+      resources: { gpu: 0 },
       // General-purpose coding agents need package registries, documentation,
       // web search, and arbitrary APIs. Restriction is an explicit hardening mode.
       network: { unrestricted: true },
       environment: { flavor: 'headless' },
       hibernateAfterMs: 7 * 24 * 60 * 60 * 1000,
     };
+  }
+
+  /** Organization policies saved before Auto (wiki features/auto-computers)
+   * hold 2 CPU / 2 GB because saving any Computer default copied the old
+   * default into them, not because anyone chose it (on tavya.io, all five
+   * held exactly that, 2026-12-04). They become Auto. Stated trade-off: an
+   * organization that really chose 2 CPU / 2 GB gets Auto and must choose again. */
+  private async autoSizeStoredDefaults(): Promise<void> {
+    for (const { key, value } of await this.kvEntries('organization-execution:')) {
+      let saved: OrganizationExecutionPolicy;
+      try { saved = JSON.parse(value) as OrganizationExecutionPolicy; } catch { continue; }
+      if (saved.resources?.cpu !== 2 || saved.resources?.memoryMb !== 2048) continue;
+      const { cpu: _cpu, memoryMb: _memoryMb, ...rest } = saved.resources;
+      await this.kvSet(key, JSON.stringify({ ...saved, resources: rest }));
+    }
   }
 
   async getOrganizationExecutionPolicy(organizationId: string): Promise<OrganizationExecutionPolicy> {
@@ -2389,6 +2413,7 @@ export class Store {
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
       for (const table of AGENT_STEP_TABLE_NAMES) (await deleteRows(this.db, table, 'taskId', taskIds));
+      (await deleteRows(this.db, WORLD_USAGE_TABLE, 'taskId', taskIds));
       (await deleteRows(this.db, 'world_instances', 'worldId', taskIds));
       (await deleteRows(this.db, 'task_intents', 'id', intentIds));
       (await this.db.prepare('DELETE FROM inbox WHERE taskId IN (SELECT id FROM tasks WHERE projectId=?)').run(id));
@@ -3361,6 +3386,7 @@ export class Store {
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
       for (const table of AGENT_STEP_TABLE_NAMES) (await deleteRows(this.db, table, 'taskId', taskIds));
+      (await deleteRows(this.db, WORLD_USAGE_TABLE, 'taskId', taskIds));
       (await deleteRows(this.db, 'world_instances', 'worldId', taskIds));
       (await deleteRows(this.db, 'task_intents', 'id', intentIds));
       (await deleteRows(this.db, 'settings', 'scopeKey', projectSettingKeys));
@@ -5729,6 +5755,7 @@ export class Store {
       (await this.db.prepare('DELETE FROM inbox WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM events WHERE taskId = ?').run(taskId));
       for (const table of AGENT_STEP_TABLE_NAMES) (await this.db.prepare(`DELETE FROM ${table} WHERE taskId = ?`).run(taskId));
+      (await this.db.prepare(`DELETE FROM ${WORLD_USAGE_TABLE} WHERE taskId = ?`).run(taskId));
       (await this.db.prepare('DELETE FROM task_tags WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_todos WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_bookmarks WHERE taskId = ?').run(taskId));

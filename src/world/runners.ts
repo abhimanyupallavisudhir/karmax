@@ -17,6 +17,7 @@ import { expireConversationExports } from '../store/conversation-exports.js';
 import { DeferredDeleteObjectStore } from '../store/deferred-delete.js';
 import { taskEnded } from './task-ended.js';
 import { taskProvider } from './task-provider.js';
+import { sizedTaskConfig } from './auto-size.js';
 import { assertComputeCredit, assertManagedRoom } from './managed-compute.js';
 import { MANAGED_COMPUTE, worldAccountLimits } from './connections.js';
 import { WAKE_RELOCATE_AFTER_MS, wakeFullKey } from './compute-queue.js';
@@ -120,7 +121,8 @@ export class RunnerPoolService {
     heartbeat?: () => void; signal?: AbortSignal; pollMs?: number }): Promise<{ leaseId: string; runnerPoolId: string }> {
     if (input.signal?.aborted)
       throw input.signal.reason ?? new Error('runner lease cancelled');
-    const taskConfig = (await this.store.effectiveTaskConfig(input.project, input.taskId));
+    // Auto's sizes as its world has them (auto-size.ts), so holds and leases count the real machine.
+    const taskConfig = (await sizedTaskConfig(this.store, input.project, input.taskId)).config;
     const config = input.resources ? { ...taskConfig, resources: input.resources } : taskConfig;
     const pool = (await this.ensureDefaultPool(input.project, input.provider));
     if (pool.mode === 'managed') {
@@ -526,7 +528,9 @@ export class WorldLifecycleManager {
       try {
       const projectId = String(candidate.handle.meta?.projectId ?? '');
       const project = (await this.store.getProject(projectId));
-      const config = project ? (await this.store.effectiveTaskConfig(project, candidate.handle.id)) : undefined;
+      // Auto's sizes are the ones this world was given, raised when it ran out
+      // of memory (auto-size.ts): then the resize below moves it up a size.
+      const config = project ? (await sizedTaskConfig(this.store, project, candidate.handle.id, { world: candidate.handle })).config : undefined;
       // A task that ended keeps nothing for long (wiki features/computers): its
       // disk and machine count against the provider's limits, and a Retry
       // restores the checkpoint.

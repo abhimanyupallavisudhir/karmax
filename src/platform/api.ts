@@ -127,6 +127,7 @@ import { enrollWorldRepositories } from '../world/repository-enrollment.js';
 import { ensureTaskBranchAncestry } from '../world/task-branch.js';
 import type { WorldAccessService } from '../world/access.js';
 import type { RunnerPoolService } from '../world/runners.js';
+import { sizedTaskConfig } from '../world/auto-size.js';
 import { machineWaits, withMachineWait, type MachineWait } from '../world/machine-wait.js';
 import { VaultItems, type CredentialAccessRequest, type VaultItem, type VaultItemPolicy, type VaultTaskPolicyOverrides } from '../autonomy/vault-items.js';
 import { accountSharing, CONNECTION_PREFIX, connectionRequestsVia, passOnConnectionRequest } from '../integrations/connection-requests.js';
@@ -10910,7 +10911,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     const task = world && (await this.deps.store.getTask(taskId));
     const project = task && (await this.deps.store.getProject(task.projectId));
     if (!world || !project) return undefined;
-    const config = await this.deps.store.effectiveTaskConfig(project, taskId);
+    // Auto's sizes are the world's own, raised when it ran out of memory (auto-size.ts).
+    const config = (await sizedTaskConfig(this.deps.store, project, taskId, { world })).config;
     const to = machineShape(config);
     const from = (world.meta?.computer as MachineShape | undefined) ?? to;
     const target = await taskProvider(this.deps.store, taskId);
