@@ -97,7 +97,7 @@ describe('what a fresh session is handed', () => {
     expect(messagesToDeliver({ ...input, session: 's1' } as any).map((m) => m.id)).toEqual(['u3']);
   });
   it('lists the open Status items in full, with their section and work status, and counts the finished ones', () => {
-    const row = (over: Partial<TodoRow>): TodoRow => ({ id: 'x', title: 'x', section: 'work', owner: 'agent', done: false, createdBy: 'agent', createdAt: 1, updatedAt: 1, ...over });
+    const row = (over: Partial<TodoRow>): TodoRow => ({ id: 'x', title: 'x', section: 'work', owner: 'agent', done: false, createdBy: 'agent', createdAt: 1, updatedAt: 1, changedAt: 1, ...over });
     expect(statusText([row({ id: 'a', title: 'Ship it', body: 'via CI', status: 'working' }), row({ id: 'b', done: true, status: 'done' }),
       row({ id: 'c', deletedAt: 5 }), row({ id: 'd', title: 'Sign the release', status: 'blocked', note: 'waits on the Apple ID' }),
       row({ id: 'e', status: 'dropped', note: 'not needed' }), row({ id: 'f', section: 'you', owner: 'you', title: 'Approve the DNS change' }),
