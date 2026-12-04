@@ -22,7 +22,11 @@ import { projectUsage } from '../store/world-usage.js';
 
 export const autoBumpKey = (taskId: string) => `auto-size-bump:${taskId}`;
 
-interface Bump extends MachineShape { reason: string; generation: number; at: number }
+interface Bump extends MachineShape {
+  reason: string; generation: number; at: number;
+  /** The memory guard's kills the world had counted when it asked: only more mean it ran out again. */
+  kills?: number;
+}
 
 async function readBump(store: Pick<Store, 'kvGet'>, taskId: string): Promise<Bump | undefined> {
   const raw = await store.kvGet(autoBumpKey(taskId));
@@ -95,27 +99,32 @@ export async function sizedTaskConfig(store: Store, project: Project, taskId: st
 
 /**
  * A world whose Auto-sized memory ran out (the memory guard killed a command,
- * or the sandbox's metrics show it full): the task asks for the next size up,
- * once per world generation. Returns the change, or undefined when its memory
- * was chosen by someone (that size wins), it already moved up from this world,
- * or it is the largest `limits` allow.
+ * or the sandbox's metrics show it full): the task asks for the next size up
+ * from the machine it is on, within `limits`. Returns the change, or undefined
+ * when its memory was chosen by someone (that size wins), a move up is already
+ * pending (the machine is still smaller than the last ask), the guard has
+ * killed nothing since the last ask in this world (`kills`: its running count,
+ * which a VM's disk keeps across a resize in place), or it is the largest `limits` allow.
  */
 export async function bumpAutoSize(store: Pick<Store, 'kvGet' | 'kvSet'>, taskId: string,
-  world: { generation?: number; meta?: Record<string, unknown> }, limits: ComputerLimits = {}):
+  world: { generation?: number; meta?: Record<string, unknown> }, limits: ComputerLimits = {}, evidence: { kills?: number } = {}):
   Promise<{ from: MachineShape; to: MachineShape; reason: string } | undefined> {
   const auto = world.meta?.autoSize as AutoSizeMeta | undefined;
   if (!auto?.dimensions.includes('memoryMb')) return undefined;
-  const generation = world.generation ?? 1;
-  const prior = await readBump(store, taskId);
-  if (prior && prior.generation >= generation) return undefined;
   const from = { ...(world.meta?.computer as MachineShape | undefined) };
+  const prior = await readBump(store, taskId);
+  const current = from.memoryMb ?? AUTO_SIZE.minimum.memoryMb;
+  if (prior?.memoryMb != null && prior.memoryMb > current) return undefined;
+  // The count is the world's own (its log): a new world starts again from zero.
+  if (prior && evidence.kills != null && prior.generation === (world.generation ?? 1) && evidence.kills <= (prior.kills ?? 0)) return undefined;
   const up = sizeUp(from, limits);
   if (!up) return undefined;
   const to: MachineShape = { ...from, memoryMb: up.memoryMb, ...(auto.dimensions.includes('cpu') ? { cpu: up.cpu } : {}) };
   const gb = (mb: number | undefined) => `${Math.round((mb ?? AUTO_SIZE.minimum.memoryMb) / 1024)} GB`;
   const reason = `${gb(to.memoryMb)}, after running out of memory at ${gb(from.memoryMb)}`;
   await store.kvSet(autoBumpKey(taskId), JSON.stringify({ ...(prior ?? {}), memoryMb: to.memoryMb,
-    ...(to.cpu != null ? { cpu: to.cpu } : {}), reason, generation, at: Date.now() } satisfies Bump));
+    ...(to.cpu != null ? { cpu: to.cpu } : {}), reason, generation: world.generation ?? 1, at: Date.now(),
+    ...(evidence.kills != null ? { kills: evidence.kills } : prior?.kills != null ? { kills: prior.kills } : {}) } satisfies Bump));
   return { from, to, reason };
 }
 

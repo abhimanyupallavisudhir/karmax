@@ -128,6 +128,7 @@ import { ensureTaskBranchAncestry } from '../world/task-branch.js';
 import type { WorldAccessService } from '../world/access.js';
 import type { RunnerPoolService } from '../world/runners.js';
 import { sizedTaskConfig } from '../world/auto-size.js';
+import { autoReason } from '../domain/auto-size.js';
 import { machineWaits, withMachineWait, type MachineWait } from '../world/machine-wait.js';
 import { VaultItems, type CredentialAccessRequest, type VaultItem, type VaultItemPolicy, type VaultTaskPolicyOverrides } from '../autonomy/vault-items.js';
 import { accountSharing, CONNECTION_PREFIX, connectionRequestsVia, passOnConnectionRequest } from '../integrations/connection-requests.js';
@@ -5517,7 +5518,8 @@ export class KarmaxApi {
         if (world && held && isRemoteWorldKind(world.kind)) {
           const machine = worldMachine(world.meta);
           view = { ...view, runsOn: { provider: world.kind, ...(world.meta?.funding === 'managed' ? { managed: true } : {}),
-            ...(machine ? { machine } : {}), ...(typeof world.meta?.routed === 'string' ? { routed: world.meta.routed } : {}) } };
+            ...(machine ? { machine } : {}), ...(typeof world.meta?.routed === 'string' ? { routed: world.meta.routed } : {}),
+            ...(autoReason(world.meta) ? { auto: autoReason(world.meta) } : {}) } };
           if (view.status !== 'active')
             view = { ...view, heldComputer: { provider: world.kind, state: held.state as 'ready' | 'parked' | 'degraded' } };
         }

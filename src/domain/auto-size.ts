@@ -103,16 +103,15 @@ export function estimateComputer(all: UsageRecord[], options: { limits?: Compute
   const trusted = memoryNeeds.length >= AUTO_SIZE.trusted;
   const floor = trusted ? AUTO_SIZE.minimum : AUTO_SIZE.floor;
   let memoryMb = stepUp(Math.max(floor.memoryMb, ...memoryNeeds));
-  // CPUs: the busiest recent task's load, in powers of two; never fewer than
-  // one per 4 GB (a machine that needs the memory usually builds with it).
-  let cpu = Math.max(floor.cpu, pow2(Math.max(0, ...loads)), Math.floor(memoryMb / 4096));
-  cpu = pow2(cpu);
-  const disk = disks.length ? Math.max(...disks) : 0;
-  let diskGb = disk > AUTO_SIZE.defaultDiskGb ? Math.ceil(disk / 10) * 10 : undefined;
   const limited: string[] = [];
   const limits = options.limits ?? {};
   if (limits.memoryMb != null && memoryMb > limits.memoryMb) { memoryMb = limits.memoryMb; limited.push('memory'); }
+  // CPUs: the busiest recent task's load, in powers of two; never fewer than
+  // one per 4 GB it is given (a machine that needs the memory usually builds with it).
+  let cpu = pow2(Math.max(floor.cpu, pow2(Math.max(0, ...loads)), Math.floor(memoryMb / 4096)));
   if (limits.cpu != null && cpu > limits.cpu) cpu = limits.cpu;
+  const disk = disks.length ? Math.max(...disks) : 0;
+  let diskGb = disk > AUTO_SIZE.defaultDiskGb ? Math.ceil(disk / 10) * 10 : undefined;
   if (limits.diskGb != null && diskGb != null && diskGb > limits.diskGb) { diskGb = limits.diskGb; limited.push('disk'); }
   const basis = records.length;
   const why = limited.length ? 'the most this account allows'
@@ -147,6 +146,13 @@ export interface AutoSizeMeta {
   dimensions: Array<'cpu' | 'memoryMb' | 'diskGb'>;
   reason: string;
   basis: number;
+}
+
+/** The reason recorded on a world's handle, if Auto chose its memory or CPU
+ * (a disk alone is not worth naming). */
+export function autoReason(meta: Record<string, unknown> | undefined): string | undefined {
+  const auto = meta?.autoSize as AutoSizeMeta | undefined;
+  return auto?.reason && auto.dimensions?.some((key) => key !== 'diskGb') ? auto.reason : undefined;
 }
 
 export function autoSizeLabel(meta: AutoSizeMeta | undefined): string | undefined {
