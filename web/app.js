@@ -18177,7 +18177,8 @@ function waitingLabel(w) {
     case 'collaboration': return 'collaborator';
     case 'subagent': return 'sub-agents';
     case 'shell': return 'command';
-    case 'parent': return 'parent';
+    // A landing hold asks the agent that created the task (it is not its parent).
+    case 'parent': return w.reviewerTask ? 'creator' : 'parent';
     case 'confirm': return 'review';
     case 'responder': return 'responder';
     case 'job': return 'job';
